@@ -124,6 +124,8 @@ struct SegmentInfo {
 struct HostSegmentInfo {
   size_t address = 0;
   size_t size = 0;
+  // Unrounded size of the current, or for a cached block the last, allocation.
+  size_t requested_size = 0;
   bool allocated = false;
   bool active = false;
   MempoolId_t owner_private_pool_id = {0, 0};
@@ -233,6 +235,11 @@ struct AnnotationEntry {
 
 using AllocatorTraceTracker = std::function<void(const TraceEntry&)>;
 
+struct ShareableHandle {
+  ptrdiff_t offset;
+  std::string handle;
+};
+
 } // namespace c10::CachingDeviceAllocator
 
 namespace c10 {
@@ -276,6 +283,19 @@ struct C10_API DeviceAllocator : public c10::Allocator {
   virtual std::pair<size_t, size_t> getMemoryInfo(c10::DeviceIndex /*device*/) {
     TORCH_CHECK_NOT_IMPLEMENTED(
         false, "getMemoryInfo is not implemented for this allocator yet.");
+  }
+
+  // Named `getShareIpcHandle` rather than `shareIpcHandle` to avoid
+  // conflicting return types with out-of-tree DeviceAllocator subclasses that
+  // already define `shareIpcHandle(void*)` returning their own ShareableHandle.
+  virtual CachingDeviceAllocator::ShareableHandle getShareIpcHandle(void* ptr) {
+    TORCH_CHECK_NOT_IMPLEMENTED(
+        false, "getShareIpcHandle is not implemented for this allocator yet.");
+  }
+
+  virtual std::shared_ptr<void> getIpcDevPtr(std::string handle) {
+    TORCH_CHECK_NOT_IMPLEMENTED(
+        false, "getIpcDevPtr is not implemented for this allocator yet.");
   }
 };
 

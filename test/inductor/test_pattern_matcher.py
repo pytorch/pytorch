@@ -17,6 +17,7 @@ from torch._higher_order_ops.auto_functionalize import auto_functionalized
 from torch._higher_order_ops.out_dtype import out_dtype
 from torch._inductor.fx_passes import joint_graph
 from torch._inductor.fx_passes.replace_random import replace_random_passes
+from torch._inductor.fx_utils import get_node_storage
 from torch._inductor.pattern_matcher import (
     Arg,
     CallFunction,
@@ -46,11 +47,10 @@ from torch._subclasses.fake_tensor import FakeTensorMode
 from torch.fx.experimental.proxy_tensor import make_fx
 from torch.fx.experimental.symbolic_shapes import DimDynamic, ShapeEnv
 from torch.testing import FileCheck
-from torch.testing._internal.common_cuda import SM80OrLater, xfailIfSM89
+from torch.testing._internal.common_cuda import PLATFORM_SUPPORTS_BF16, xfailIfSM89
 from torch.testing._internal.common_device_type import skipCUDAIf
 from torch.testing._internal.common_utils import (
     instantiate_parametrized_tests,
-    IS_LINUX,
     parametrize,
     subtest,
 )
@@ -60,6 +60,7 @@ from torch.utils import _pytree as pytree
 
 
 aten = torch.ops.aten
+convert = torch.ops.prims.convert_element_type.default
 
 
 class OpaqueScaleFactor(CustomClassBase):
@@ -171,7 +172,7 @@ class TestPatternMatcher(TestCase):
                 ref[indices], test[indices]
             )  # also checks that dtype is correct
 
-    @skipCUDAIf(not SM80OrLater, "need sm_80")
+    @skipCUDAIf(not PLATFORM_SUPPORTS_BF16, "need sm_80")
     @inductor_config.patch(
         {
             "benchmark_template_fusion": False,
@@ -270,7 +271,7 @@ class TestPatternMatcher(TestCase):
         self.assertEqual(f(inp), f_replaced(inp))
         self.assertEqual(count, 2)
 
-    @skipCUDAIf(not SM80OrLater, "need sm_80")
+    @skipCUDAIf(not PLATFORM_SUPPORTS_BF16, "need sm_80")
     @inductor_config.patch(
         {
             "benchmark_template_fusion": False,
@@ -317,7 +318,7 @@ class TestPatternMatcher(TestCase):
             self._test_fused_int_mm_mul_impl(fn1, args, True)
             self._test_fused_int_mm_mul_impl(fn2, args, True)
 
-    @skipCUDAIf(not SM80OrLater, "need sm_80")
+    @skipCUDAIf(not PLATFORM_SUPPORTS_BF16, "need sm_80")
     @inductor_config.patch(
         {
             "benchmark_template_fusion": False,
@@ -364,7 +365,7 @@ class TestPatternMatcher(TestCase):
                 "triton_tem" if not extern_mm else "extern_kernels.mm"
             ).run(code)
 
-    @skipCUDAIf(not SM80OrLater, "need sm_80")
+    @skipCUDAIf(not PLATFORM_SUPPORTS_BF16, "need sm_80")
     @inductor_config.patch(
         {
             "benchmark_fusion": False,
@@ -400,7 +401,7 @@ class TestPatternMatcher(TestCase):
         for args in args_list:
             self._test_mixed_impl(fn, args, True, False)
 
-    @skipCUDAIf(not SM80OrLater, "need sm_80")
+    @skipCUDAIf(not PLATFORM_SUPPORTS_BF16, "need sm_80")
     @inductor_config.patch(
         {
             "benchmark_fusion": False,
@@ -424,7 +425,7 @@ class TestPatternMatcher(TestCase):
         )
         self._test_mixed_impl(fn, args, True, False, rtol=0.16, atol=1e-4)
 
-    @skipCUDAIf(not SM80OrLater, "need sm_80")
+    @skipCUDAIf(not PLATFORM_SUPPORTS_BF16, "need sm_80")
     @inductor_config.patch(
         {
             "benchmark_fusion": False,
@@ -456,7 +457,7 @@ class TestPatternMatcher(TestCase):
         for args in args_list:
             self._test_mixed_impl(fn, args, True, False)
 
-    @skipCUDAIf(not SM80OrLater, "need sm_80")
+    @skipCUDAIf(not PLATFORM_SUPPORTS_BF16, "need sm_80")
     @inductor_config.patch(
         {
             "benchmark_fusion": False,
@@ -494,7 +495,7 @@ class TestPatternMatcher(TestCase):
         for args in args_list:
             self._test_mixed_impl(fn, args, True, False)
 
-    @skipCUDAIf(not SM80OrLater, "need sm_80")
+    @skipCUDAIf(not PLATFORM_SUPPORTS_BF16, "need sm_80")
     @unittest.skipIf(not IS_BIG_GPU, "templates require big gpu")
     def test_mixed_mm_gating(self):
         def fn(a, b):
@@ -1043,8 +1044,8 @@ class TestPatternMatcher(TestCase):
         self, input_dtype, intermediate_dtype, emulate_precision_casts, expected_calls
     ):
         def fn(x):
-            x = torch.ops.prims.convert_element_type.default(x, intermediate_dtype)
-            x = torch.ops.prims.convert_element_type.default(x, input_dtype)
+            x = convert(x, intermediate_dtype)
+            x = convert(x, input_dtype)
             return x
 
         x = torch.randn(8, device=GPU_TYPE, dtype=input_dtype)
@@ -1055,8 +1056,8 @@ class TestPatternMatcher(TestCase):
         self.assertEqual(count_calls(gm.graph), expected_calls)
 
         def fn_int(x):
-            x = torch.ops.prims.convert_element_type.default(x, torch.int32)
-            x = torch.ops.prims.convert_element_type.default(x, torch.float32)
+            x = convert(x, torch.int32)
+            x = convert(x, torch.float32)
             return x
 
         x = torch.randn(8, device=GPU_TYPE, dtype=torch.float32)
@@ -1064,6 +1065,267 @@ class TestPatternMatcher(TestCase):
         self.assertEqual(count_calls(gm.graph), 2)
         joint_graph.joint_graph_passes(gm)
         self.assertEqual(count_calls(gm.graph), 2)
+
+    @parametrize("dtype", [torch.float16, torch.bfloat16])
+    def test_pointless_convert_keeps_float64_through_float32(self, dtype):
+        # Like eager, it rounds twice, unlike a direct conversion.
+        def fn(x):
+            return convert(convert(x, torch.float32), dtype)
+
+        x = torch.randn(8, device=GPU_TYPE, dtype=torch.float64)
+        gm = make_fx(fn)(x)
+        with inductor_config.patch(emulate_precision_casts=False):
+            joint_graph.joint_graph_passes(gm)
+        self.assertEqual(count_calls(gm.graph), 2)
+
+    def _run_reuse_dtype_conversions(
+        self,
+        gm: torch.fx.GraphModule,
+        *,
+        expected_conversions: int,
+        expected_rewrites: int,
+    ) -> None:
+        counters.clear()
+        torch._inductor.fx_passes.post_grad.reuse_dtype_conversions(gm.graph)
+        gm.recompile()
+
+        self.assertEqual(
+            len(gm.graph.find_nodes(op="call_function", target=convert, sort=False)),
+            expected_conversions,
+        )
+        self.assertEqual(
+            counters["inductor"]["reuse_dtype_conversions"],
+            expected_rewrites,
+        )
+
+    def test_reuse_conversion_across_views(self):
+        def fn(x, lhs, lhs_t):
+            x_bf16 = convert(x, torch.bfloat16)
+            x_t_bf16 = convert(aten.permute.default(x, [0, 2, 1]), torch.bfloat16)
+            out = aten.bmm.default(
+                lhs,
+                aten.expand.default(x_bf16, list(x_bf16.shape)),
+            )
+            out_t = aten.bmm.default(
+                lhs_t,
+                aten.expand.default(x_t_bf16, list(x_t_bf16.shape)),
+            )
+            return out, out_t
+
+        args = (
+            torch.randn(4, 5, 7, device=GPU_TYPE),
+            torch.randn(4, 3, 5, device=GPU_TYPE, dtype=torch.bfloat16),
+            torch.randn(4, 3, 7, device=GPU_TYPE, dtype=torch.bfloat16),
+        )
+        expected = fn(*args)
+        gm = make_fx(fn, tracing_mode="fake")(*args)
+        self._run_reuse_dtype_conversions(
+            gm, expected_conversions=1, expected_rewrites=1
+        )
+        conversion = next(node for node in gm.graph.nodes if node.target is convert)
+        replacement = next(
+            node
+            for node in gm.graph.nodes
+            if node.target is aten.permute.default and node.args[0] is conversion
+        )
+        self.assertEqual(get_node_storage(replacement), get_node_storage(conversion))
+        torch.testing.assert_close(gm(*args), expected)
+
+    @inductor_config.patch(fallback_random=True)
+    def test_reuse_conversion_after_fallback_random_ordering(self):
+        def fn(x):
+            base = x.to(torch.bfloat16)
+            first_random = torch.rand_like(x)
+            viewed = x.permute(1, 0).to(torch.bfloat16)
+            second_random = torch.rand_like(x)
+            return base.sum(), first_random, viewed.sum(), second_random
+
+        x = torch.randn(5, 7, device=GPU_TYPE)
+        torch.manual_seed(0)
+        expected = fn(x)
+        counters.clear()
+        torch.manual_seed(0)
+        actual = torch.compile(fn)(x)
+
+        self.assertEqual(counters["inductor"]["reuse_dtype_conversions"], 1)
+        torch.testing.assert_close(actual, expected)
+
+    # Reuse is safe when at most one conversion storage reaches a graph output,
+    # but must be skipped when both do to preserve output-output aliasing.
+    def test_reuse_conversion_allows_output_candidate_with_internal_base(self):
+        def fn(x):
+            base = convert(x, torch.bfloat16)
+            viewed = convert(aten.permute.default(x, [1, 0]), torch.bfloat16)
+            return aten.sum.default(base), viewed
+
+        x = torch.randn(5, 7, device=GPU_TYPE)
+        expected = fn(x)
+        gm = make_fx(fn, tracing_mode="fake")(x)
+        self._run_reuse_dtype_conversions(
+            gm, expected_conversions=1, expected_rewrites=1
+        )
+        torch.testing.assert_close(gm(x), expected)
+
+    def test_reuse_conversion_allows_output_base_with_internal_candidate(self):
+        def fn(x):
+            base = convert(x, torch.bfloat16)
+            viewed = convert(aten.permute.default(x, [1, 0]), torch.bfloat16)
+            return base, aten.sum.default(viewed)
+
+        x = torch.randn(5, 7, device=GPU_TYPE)
+        expected = fn(x)
+        gm = make_fx(fn, tracing_mode="fake")(x)
+        self._run_reuse_dtype_conversions(
+            gm, expected_conversions=1, expected_rewrites=1
+        )
+        torch.testing.assert_close(gm(x), expected)
+
+    def test_reuse_conversion_across_views_preserves_output_aliasing(self):
+        def fn(x):
+            base = convert(x, torch.bfloat16)
+            viewed = convert(aten.permute.default(x, [1, 0]), torch.bfloat16)
+            return base, viewed
+
+        x = torch.randn(5, 7, device=GPU_TYPE)
+        gm = make_fx(fn, tracing_mode="fake")(x)
+        self._run_reuse_dtype_conversions(
+            gm, expected_conversions=2, expected_rewrites=0
+        )
+
+    def test_reuse_conversion_across_views_bails_on_set(self):
+        def fn(x):
+            base = convert(x, torch.bfloat16)
+            viewed = convert(aten.permute.default(x, [1, 0]), torch.bfloat16)
+            aten.set_.default(x)
+            return aten.sum.default(base), aten.sum.default(viewed)
+
+        x = torch.randn(5, 7, device=GPU_TYPE)
+        gm = make_fx(fn, tracing_mode="fake")(x)
+        self._run_reuse_dtype_conversions(
+            gm, expected_conversions=2, expected_rewrites=0
+        )
+
+    def test_reuse_conversion_across_views_invalid_view_replay(self):
+        def fn(x):
+            base = convert(x, torch.bfloat16)
+            viewed = convert(aten.view.default(x, [2, 4]), torch.bfloat16)
+            return aten.sum.default(base), aten.sum.default(viewed)
+
+        x = torch.empty_strided(
+            (2, 2, 2), (1, 2, 1), device=GPU_TYPE, dtype=torch.float32
+        )
+        expected = fn(x)
+        gm = make_fx(fn, tracing_mode="fake")(x)
+        self._run_reuse_dtype_conversions(
+            gm, expected_conversions=2, expected_rewrites=0
+        )
+        torch.testing.assert_close(gm(x), expected)
+
+    def test_reuse_conversion_allows_different_intermediate_strides(self):
+        def fn(x):
+            x_bf16 = convert(x, torch.bfloat16)
+            x_t_bf16 = convert(aten.permute.default(x, [1, 0]), torch.bfloat16)
+            return aten.sum.default(x_bf16), aten.sum.default(x_t_bf16)
+
+        x = torch.randn(5, 7, device=GPU_TYPE)
+        expected = fn(x)
+        gm = make_fx(fn, tracing_mode="fake")(x)
+        permuted_convert = next(
+            node
+            for node in gm.graph.nodes
+            if node.target is convert
+            and isinstance(node.args[0], torch.fx.Node)
+            and node.args[0].target is aten.permute.default
+        )
+        # Simulate a valid intermediate layout different from
+        # permute(convert(x)); consumers constrain required strides at use.
+        permuted_convert.meta["val"] = torch.empty_strided(
+            (7, 5),
+            (5, 1),
+            dtype=torch.bfloat16,
+            device=GPU_TYPE,
+        )
+        self._run_reuse_dtype_conversions(
+            gm, expected_conversions=1, expected_rewrites=1
+        )
+        torch.testing.assert_close(gm(x), expected)
+
+    @parametrize(
+        "view,input_shape",
+        [
+            subtest(
+                (lambda x: aten.permute.default(x, [1, 0]), (5, 7)),
+                name="permute",
+            ),
+            subtest(
+                (lambda x: aten.transpose.int(x, 0, 1), (5, 7)),
+                name="transpose",
+            ),
+            subtest((lambda x: aten.t.default(x), (5, 7)), name="t"),
+            subtest(
+                (lambda x: aten.view.default(x, [6, 4]), (2, 3, 4)),
+                name="view",
+            ),
+            subtest(
+                (lambda x: aten.squeeze.dim(x, 0), (1, 5, 7)),
+                name="squeeze",
+            ),
+            subtest(
+                (lambda x: aten.unsqueeze.default(x, 0), (5, 7)),
+                name="unsqueeze",
+            ),
+            subtest(
+                (lambda x: aten.slice.Tensor(x, 0, 1, 5), (5, 7)),
+                name="slice",
+            ),
+            subtest(
+                (lambda x: aten.select.int(x, 0, 1), (5, 7)),
+                name="select",
+            ),
+            subtest(
+                (lambda x: aten.narrow.default(x, 0, 1, 3), (5, 7)),
+                name="narrow",
+            ),
+        ],
+    )
+    def test_reuse_conversion_across_supported_views(self, view, input_shape):
+        def fn(x):
+            x_bf16 = convert(x, torch.bfloat16)
+            viewed_bf16 = convert(view(x), torch.bfloat16)
+            return aten.sum.default(x_bf16), aten.sum.default(viewed_bf16)
+
+        x = torch.randn(*input_shape, device=GPU_TYPE)
+        expected = fn(x)
+        gm = make_fx(fn, tracing_mode="fake")(x)
+        self._run_reuse_dtype_conversions(
+            gm, expected_conversions=1, expected_rewrites=1
+        )
+        torch.testing.assert_close(gm(x), expected)
+
+    def test_reuse_conversion_across_views_symbolic_shapes(self):
+        def fn(x):
+            x_bf16 = convert(x, torch.bfloat16)
+            x_t_bf16 = convert(aten.permute.default(x, [1, 0]), torch.bfloat16)
+            return aten.sum.default(x_bf16), aten.sum.default(x_t_bf16)
+
+        x = torch.randn(5, 7, device=GPU_TYPE)
+        gm = make_fx(fn, tracing_mode="symbolic")(x)
+        converted_permute = next(
+            node
+            for node in gm.graph.nodes
+            if node.target is convert
+            and isinstance(node.args[0], torch.fx.Node)
+            and node.args[0].target is aten.permute.default
+        )
+        self.assertTrue(
+            any(
+                isinstance(size, torch.SymInt)
+                for size in converted_permute.meta["val"].size()
+            )
+        )
+        self._run_reuse_dtype_conversions(
+            gm, expected_conversions=1, expected_rewrites=1
+        )
 
     # Constant folding was explicitly turned off due to issue #108388
     # Turn it back on for test
@@ -2303,7 +2565,9 @@ class TestPatternMatcher(TestCase):
                 self.assertEqual(
                     pattern_pp,
                     PatternPrettyPrinter.run(precompiled.search_fn_pattern),
-                    msg=lambda msg: f"{msg}\nFound mismatched pattern {precompiled.search_fn.__name__}. Run torchgen/fuse/gen_patterns.py",
+                    msg=lambda msg: (
+                        f"{msg}\nFound mismatched pattern {precompiled.search_fn.__name__}. Run torchgen/fuse/gen_patterns.py"
+                    ),
                 )
 
                 # Since we've already checked that the serialized patterns match
@@ -2741,6 +3005,59 @@ class TestPatternMatcher(TestCase):
         self.assertEqual(actual[1, 0].item(), float("-inf"))
         self.assertGreaterEqual(counters["inductor"]["pattern_matcher_count"], 1)
 
+    @inductor_config.patch(fx_graph_cache=False)
+    def test_scaled_softmax_constant_scale_nonfinite_guard(self):
+        num_where = 0
+
+        def count_where(graph):
+            nonlocal num_where
+            num_where += sum(n.target is aten.where.self for n in graph.nodes)
+
+        def check(fn, guarded, ref=None):
+            nonlocal num_where
+            torch._dynamo.reset()
+            counters.clear()
+            num_where = 0
+            opts = {"joint_custom_post_pass": count_where}
+            self.assertEqual(torch.compile(fn, options=opts)(x), (ref or fn)(x))
+            self.assertGreaterEqual(counters["inductor"]["pattern_matcher_count"], 1)
+            self.assertEqual(num_where > 0, guarded)
+
+        def bf16_softmax(x):
+            return F.softmax(x.bfloat16() * 0.125, dim=-1, dtype=torch.float32)
+
+        def fp8_softmax(x):
+            x = x.to(torch.float8_e4m3fn)
+            return F.softmax(x * 0.5, dim=-1, dtype=torch.float32)
+
+        # Eager has no float8 mul on CPU; x * 0.5 is exact after the upcast.
+        def fp8_softmax_ref(x):
+            x = x.to(torch.float8_e4m3fn).float()
+            return F.softmax(x * 0.5, dim=-1)
+
+        inf, nan = float("inf"), float("nan")
+        x = torch.tensor(
+            [
+                [1.0, -2.0, 3.0],
+                [inf, 1.0, -inf],
+                [-inf, 1.0, 2.0],
+                [-inf, -inf, -inf],
+                [nan, 1.0, 2.0],
+                [3e38, 0.0, -1.0],
+            ]
+        )
+        # Scales that cannot overflow need no guard; the stable form already
+        # matches eager on nonfinite inputs.
+        check(lambda x: F.softmax(x * 0.125, dim=-1), False)
+        check(lambda x: F.softmax(x * -0.125, dim=-1), False)
+        check(lambda x: F.softmax(x / 8.0, dim=-1), False)
+        check(bf16_softmax, False)
+        check(lambda x: F.softmax(x * 1e38, dim=-1), True)
+        check(lambda x: F.softmax(x / 1e-38, dim=-1), True)
+        check(lambda x: F.softmax(x * 0.0, dim=-1), True)
+        # float8 keeps the guard: it has no type promotion.
+        check(fp8_softmax, True, fp8_softmax_ref)
+
     def test_mutation_op_matching(self):
         def check(type, func_name, args, kwargs, expect=True):
             if type not in ["call_function", "call_method"]:
@@ -2951,7 +3268,8 @@ class TestPatternMatcher(TestCase):
         test, (code,) = run_and_get_code(my_func_static, *inputs)
         self.assertTrue("static_scaled_int8_quant" not in code)
 
-    def test_nested_replacement_args_do_not_percolate_tags(self):
+    @parametrize("symint_layout", ["none", "flat", "nested"])
+    def test_nested_replacement_args_do_not_percolate_tags(self, symint_layout):
         class DummyMatch:
             def __init__(self, outputs):
                 self.nodes = outputs
@@ -2971,7 +3289,7 @@ class TestPatternMatcher(TestCase):
         graph.output(old)
         gm = torch.fx.GraphModule(torch.nn.Module(), graph)
 
-        def replacement(args):
+        def replacement(args, *shape):
             a, b = args
             return torch.mul(a, b)
 
@@ -2980,11 +3298,16 @@ class TestPatternMatcher(TestCase):
         old.meta["recompute"] = torch.utils.checkpoint.CheckpointPolicy.PREFER_RECOMPUTE
         old.meta["ac_graph_id"] = 1
 
+        args = [(sin, y)]
+        if symint_layout != "none":
+            symint = ShapeEnv().create_unbacked_symint()
+            args.append(symint if symint_layout == "flat" else (symint,))
+
         ReplacementPatternEntry.replace_with_graph(
             DummyMatch([old]),
             gm.graph,
             replacement_gm,
-            args=[(sin, y)],
+            args=args,
         )
 
         self.assertFalse(
@@ -2998,6 +3321,11 @@ class TestPatternMatcher(TestCase):
         graph_str = str(gm.graph)
         self.assertIn("torch.mul", graph_str)
         self.assertIn("operator.getitem", graph_str)
+        gm.graph.lint()
+        for node in gm.graph.nodes:
+            if node.op == "call_function" and node is not sin:
+                self.assertEqual(node.meta["recompute"], old.meta["recompute"])
+                self.assertEqual(node.meta["ac_graph_id"], old.meta["ac_graph_id"])
 
     def test_fwd_only_generate_original_aten_meta(self):
         def f(x):
@@ -3126,8 +3454,10 @@ class TestPatternMatcher(TestCase):
         self.assertGreaterEqual(
             view_count_skip_noop,
             view_count_default,
-            lambda msg: f"{msg}\nExpected view count with remove_noop disabled ({view_count_skip_noop}) "
-            f"to be >= view count with remove_noop enabled ({view_count_default})",
+            lambda msg: (
+                f"{msg}\nExpected view count with remove_noop disabled ({view_count_skip_noop}) "
+                f"to be >= view count with remove_noop enabled ({view_count_default})"
+            ),
         )
 
     def test_bound_method_pattern_matcher(self):
@@ -4224,5 +4554,5 @@ class TestPatternMatcherLogging(LoggingTestCase):
 
 
 if __name__ == "__main__":
-    if IS_LINUX and HAS_GPU:
+    if HAS_GPU:
         run_tests()
