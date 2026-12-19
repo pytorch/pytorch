@@ -556,7 +556,10 @@ def memory_allocated(device: "Device" = None) -> int:
         needs to be created on GPU. See :ref:`cuda-memory-management` for more
         details about GPU memory management.
     """
-    return memory_stats(device=device).get("allocated_bytes.all.current", 0)
+    if not is_initialized():
+        return 0
+    device = _get_device_index(device, optional=True)
+    return torch._C._cuda_currentMemoryTotals(device)[0]
 
 
 def max_memory_allocated(device: "Device" = None) -> int:
@@ -592,7 +595,10 @@ def memory_reserved(device: "Device" = None) -> int:
         See :ref:`cuda-memory-management` for more details about GPU memory
         management.
     """
-    return memory_stats(device=device).get("reserved_bytes.all.current", 0)
+    if not is_initialized():
+        return 0
+    device = _get_device_index(device, optional=True)
+    return torch._C._cuda_currentMemoryTotals(device)[1]
 
 
 def max_memory_reserved(device: "Device" = None) -> int:
