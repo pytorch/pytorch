@@ -6824,9 +6824,9 @@ class TestGradients(TestCase):
 
     def _check_helper(self, device, dtype, op, variant, check, *, check_forward_ad=False, check_backward_ad=True,
                       check_batched_grad=None, check_batched_forward_grad=False):
-        if check not in ('gradcheck', 'bwgrad_bwgrad', 'fwgrad_bwgrad'):
+        if check not in ('gradcheck', 'bwgrad_bwgrad', 'fwgrad_bwgrad', 'fwgrad_fwgrad'):
             raise AssertionError(
-                f"check must be one of ('gradcheck', 'bwgrad_bwgrad', 'fwgrad_bwgrad'), got {check!r}"
+                f"check must be one of ('gradcheck', 'bwgrad_bwgrad', 'fwgrad_bwgrad', 'fwgrad_fwgrad'), got {check!r}"
             )
         # NB: check_backward_ad does not affect gradgradcheck (always True)
         if variant is None:
@@ -6907,7 +6907,13 @@ class TestGradients(TestCase):
                     return sample.output_process_fn_grad(output)
                 return output
 
-            if check == 'gradcheck':
+            if check == 'fwgrad_fwgrad':
+                from torch.autograd.gradcheck import _gradgradcheck_fwd_over_fwd
+
+                self.assertTrue(_gradgradcheck_fwd_over_fwd(
+                    fn, gradcheck_args, fast_mode=op.gradcheck_fast_mode
+                ))
+            elif check == 'gradcheck':
                 if check_batched_grad is None:
                     check_batched_grad = op.check_batched_grad
                 self.assertTrue(gradcheck(fn, gradcheck_args,
