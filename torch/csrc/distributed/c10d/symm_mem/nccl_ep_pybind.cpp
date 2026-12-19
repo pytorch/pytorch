@@ -43,7 +43,7 @@ PYBIND11_MODULE(_nccl_ep, m) {
       .def_static(
           "create",
           &nccl_ep_create_group,
-          py::arg("pg"),
+          py::arg("pg").none(false),
           py::arg("num_experts"),
           py::arg("max_dispatch_tokens_per_rank"),
           py::arg("max_recv_tokens_per_rank"),
@@ -55,7 +55,7 @@ PYBIND11_MODULE(_nccl_ep, m) {
       .def_static(
           "create",
           &nccl_ep_create_handle,
-          py::arg("group"),
+          py::arg("group").none(false),
           py::arg("topk_idx"),
           py::arg("recv_expert_counter") = py::none(),
           py::arg("layout"),
@@ -69,14 +69,14 @@ PYBIND11_MODULE(_nccl_ep, m) {
   m.def(
       "_release_process_group",
       &nccl_ep_release_process_group,
-      py::arg("pg"),
+      py::arg("pg").none(false),
       py::arg("abort"),
       ReleaseGil());
 
   m.def(
       "_nccl_ep_update_handle",
       &nccl_ep_update_handle,
-      py::arg("handle"),
+      py::arg("handle").none(false),
       py::arg("topk_idx"),
       py::arg("recv_expert_counter") = py::none(),
       ReleaseGil());
@@ -84,7 +84,7 @@ PYBIND11_MODULE(_nccl_ep, m) {
   m.def(
       "_nccl_ep_dispatch",
       &nccl_ep_dispatch,
-      py::arg("handle"),
+      py::arg("handle").none(false),
       py::arg("tokens"),
       py::arg("topk_weights"),
       py::arg("out_tokens"),
@@ -95,7 +95,7 @@ PYBIND11_MODULE(_nccl_ep, m) {
   m.def(
       "_nccl_ep_dispatch_backward",
       &nccl_ep_dispatch_backward,
-      py::arg("handle"),
+      py::arg("handle").none(false),
       py::arg("grad_tokens"),
       py::arg("out_tokens"),
       ReleaseGil());
@@ -103,7 +103,7 @@ PYBIND11_MODULE(_nccl_ep, m) {
   m.def(
       "_nccl_ep_combine",
       &nccl_ep_combine,
-      py::arg("handle"),
+      py::arg("handle").none(false),
       py::arg("expert_tokens"),
       py::arg("out_tokens"),
       ReleaseGil());
@@ -111,7 +111,7 @@ PYBIND11_MODULE(_nccl_ep, m) {
   m.def(
       "_nccl_ep_combine_backward",
       &nccl_ep_combine_backward,
-      py::arg("handle"),
+      py::arg("handle").none(false),
       py::arg("grad_tokens"),
       py::arg("grad_topk_weights"),
       py::arg("out_tokens"),
@@ -127,7 +127,7 @@ PYBIND11_MODULE(_nccl_ep, m) {
   m.def(
       "_borrow_comm_for_testing",
       &nccl_ep_borrow_comm_for_testing,
-      py::arg("pg"),
+      py::arg("pg").none(false),
       ReleaseGil());
 
   m.def(
@@ -139,7 +139,13 @@ PYBIND11_MODULE(_nccl_ep, m) {
         }
         auto py_fn = std::shared_ptr<py::function>(
             new py::function(std::move(*fn)), [](py::function* p) {
-              if (Py_IsInitialized()) {
+              if (Py_IsInitialized() &&
+#if PY_VERSION_HEX >= 0x030D0000
+                  !Py_IsFinalizing()
+#else
+                  !_Py_IsFinalizing()
+#endif
+              ) {
                 py::gil_scoped_acquire gil;
                 delete p;
               }

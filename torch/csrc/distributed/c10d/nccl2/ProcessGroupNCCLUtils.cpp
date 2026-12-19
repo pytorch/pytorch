@@ -383,30 +383,37 @@ void ProcessGroupNCCL::timeoutWatchdog() noexcept {
       // Detect a communicator-level async error while the comm is still
       // healthy.
       if (comm_state_ == CommState::NORMAL) {
-        ncclResult_t asyncErr{};
-        NCCL_CHECK(
-            nccl_api_,
-            nccl_comm_,
-            nccl_api_->commGetAsyncError(nccl_comm_, &asyncErr),
-            "failed to get async error");
-        if (asyncErr != ncclSuccess && asyncErr != ncclInProgress) {
-          comm_state_ = CommState::ERROR;
-          // Detected here rather than through the work queue, so this needs its
-          // own notification; see checkWorkQueue() for why detection and not
-          // just teardown.
-          runAbortHooks();
-          if (!options_c10d_->enable_reconfigure) {
-            TC_LOG(ERROR, this) << "nccl hit async error on rank " << rank_
-                                << ": " << ncclGetErrorString(asyncErr);
-          } else {
-            // Revoked below by the reconfigurable-mode handler.
-            TC_LOG(ERROR, this)
-                << "Async error on rank " << rank_ << ": "
-                << ncclGetErrorString(asyncErr) << " (reconfigurable mode)";
+        ncclComm_t comm = nullptr;
+        {
+          std::lock_guard<std::mutex> lock(memory_registration_mutex_);
+          comm = nccl_comm_;
+        }
+        if (comm != nullptr) {
+          ncclResult_t asyncErr{};
+          NCCL_CHECK(
+              nccl_api_,
+              comm,
+              nccl_api_->commGetAsyncError(comm, &asyncErr),
+              "failed to get async error");
+          if (asyncErr != ncclSuccess && asyncErr != ncclInProgress) {
+            comm_state_ = CommState::ERROR;
+            // Detected here rather than through the work queue, so this needs
+            // its own notification; see checkWorkQueue() for why detection and
+            // not just teardown.
+            runAbortHooks();
+            if (!options_c10d_->enable_reconfigure) {
+              TC_LOG(ERROR, this) << "nccl hit async error on rank " << rank_
+                                  << ": " << ncclGetErrorString(asyncErr);
+            } else {
+              // Revoked below by the reconfigurable-mode handler.
+              TC_LOG(ERROR, this)
+                  << "Async error on rank " << rank_ << ": "
+                  << ncclGetErrorString(asyncErr) << " (reconfigurable mode)";
+            }
+            handleWatchdogFailure(
+                std::string("error - nccl hit async error: ") +
+                ncclGetErrorString(asyncErr));
           }
-          handleWatchdogFailure(
-              std::string("error - nccl hit async error: ") +
-              ncclGetErrorString(asyncErr));
         }
       }
     }
@@ -453,16 +460,19 @@ void ProcessGroupNCCL::checkAndAbortIfTimedOutOrError() {
   } else if (comm_state_ == CommState::ERROR) {
     // CleanUpOnly may have already removed the communicator on the watchdog
     // thread, so a later collective cannot query the original NCCL error.
-    TORCH_CHECK(
-        nccl_comm_, "NCCL communicator was aborted after a previous error");
+    ncclComm_t comm = nullptr;
+    {
+      std::lock_guard<std::mutex> lock(memory_registration_mutex_);
+      comm = nccl_comm_;
+    }
+    TORCH_CHECK(comm, "NCCL communicator was aborted after a previous error");
     ncclResult_t asyncErr{};
     NCCL_CHECK(
         nccl_api_,
-        nccl_comm_,
-        nccl_api_->commGetAsyncError(nccl_comm_, &asyncErr),
+        comm,
+        nccl_api_->commGetAsyncError(comm, &asyncErr),
         "failed to get async error");
-    NCCLException ncclException(
-        *nccl_api_, "NCCL Async Error", asyncErr, nccl_comm_);
+    NCCLException ncclException(*nccl_api_, "NCCL Async Error", asyncErr, comm);
     if (options_c10d_->enable_reconfigure) {
       // In reconfigurable mode we never abort the process: revoke the comm so
       // it can be reconfigured and surface the error to the caller.
@@ -689,30 +699,41 @@ void ProcessGroupNCCL::detachMemoryHook() {
   memoryRegistrationHandles_.clear();
 }
 
-void ProcessGroupNCCL::abandonNcclComm() {
+ncclComm_t ProcessGroupNCCL::abandonNcclComm() {
+  ncclComm_t comm = nullptr;
   {
     std::lock_guard<std::mutex> lock(memory_registration_mutex_);
-    nccl_comm_ = nullptr;
+    comm = std::exchange(nccl_comm_, nullptr);
     memoryRegistrationHandles_.clear();
   }
   reconfigure_uuid_.store(-1, std::memory_order_release);
   detachMemoryHook();
+  return comm;
 }
 
-void ProcessGroupNCCL::abortCommAndDetachMemory(
+bool ProcessGroupNCCL::abortCommAndDetachMemory(
     std::chrono::milliseconds timeout,
     std::string_view operation,
     bool ignoreErrors) {
+  std::lock_guard<std::mutex> revokeLock(revoke_mutex_);
+  ncclComm_t commToAbort = nullptr;
+  {
+    std::lock_guard<std::mutex> lock(memory_registration_mutex_);
+    commToAbort = nccl_comm_;
+  }
+  if (commToAbort == nullptr) {
+    return false;
+  }
   // Retire outside memory_registration_mutex_: waiting for comm borrows to
   // drain can otherwise deadlock if a borrower allocates/frees CUDA memory
   // through NCCLCachingAllocatorHook.
-  if (!retireComm()) {
+  if (!retireComm(commToAbort)) {
     TC_LOG(ERROR, this)
         << "Skipping ncclCommAbort because a communicator borrow did not "
            "drain before timeout; abandoning communicator to avoid "
            "use-after-free";
     abandonNcclComm();
-    return;
+    return false;
   }
   ncclComm_t comm = nullptr;
   {
@@ -721,24 +742,27 @@ void ProcessGroupNCCL::abortCommAndDetachMemory(
     memoryRegistrationHandles_.clear();
   }
   reconfigure_uuid_.store(-1, std::memory_order_release);
+  if (comm == nullptr) {
+    detachMemoryHook();
+    return false;
+  }
   try {
-    if (comm != nullptr) {
-      waitForNcclCompletion(
-          *nccl_api_,
-          comm,
-          nccl_api_->commAbort(comm),
-          timeout,
-          "NCCL Abort failed");
-    }
+    waitForNcclCompletion(
+        *nccl_api_,
+        comm,
+        nccl_api_->commAbort(comm),
+        timeout,
+        "NCCL Abort failed");
   } catch (const std::exception& e) {
     detachMemoryHook();
     if (!ignoreErrors) {
       throw;
     }
     TC_LOG(ERROR, this) << operation << ": " << e.what();
-    return;
+    return false;
   }
   detachMemoryHook();
+  return true;
 }
 
 void ProcessGroupNCCL::registerAddressLocked(void* addr, size_t len) {
@@ -945,8 +969,11 @@ constexpr const char* kUninitializedCommError =
 } // namespace
 
 void ProcessGroupNCCL::registerMemPool(at::cuda::MemPool* pool, bool symm) {
-  if (nccl_comm_ == nullptr) {
-    C10_THROW_ERROR(DistBackendError, kUninitializedCommError);
+  {
+    std::lock_guard<std::mutex> lock(memory_registration_mutex_);
+    if (nccl_comm_ == nullptr) {
+      C10_THROW_ERROR(DistBackendError, kUninitializedCommError);
+    }
   }
   TORCH_CHECK(
       pool->device() == device_.index(),
@@ -1035,11 +1062,11 @@ void ProcessGroupNCCL::registerMemPool(at::cuda::MemPool* pool, bool symm) {
 }
 
 void ProcessGroupNCCL::deregisterMemPool(at::cuda::MemPool* pool) {
-  if (nccl_comm_ == nullptr) {
-    C10_THROW_ERROR(DistBackendError, kUninitializedCommError);
-  }
   {
     std::lock_guard<std::mutex> lock(memory_registration_mutex_);
+    if (nccl_comm_ == nullptr) {
+      C10_THROW_ERROR(DistBackendError, kUninitializedCommError);
+    }
     TORCH_CHECK(
         registeredMemPools_.erase(pool->id()) == 1,
         "Trying to unregister not previously registered pool");

@@ -56,9 +56,8 @@ class TestTokenSwitchAllocations(TestCase):
         self.assertEqual(score_grads.shape, (4, 2))
         self.assertEqual(torch.count_nonzero(score_grads), 0)
 
-    @parametrize("name", ["dispatch_backward"])
-    def test_receive_initialization_schema_defaults_to_safe_padding(self, name):
-        schema = getattr(torch.ops._nccl_ep, name).default._schema
+    def test_receive_initialization_schema_defaults_to_safe_padding(self):
+        schema = torch.ops._nccl_ep.dispatch_backward.default._schema
         argument = schema.arguments[-1]
         self.assertEqual(argument.name, "initialize_tokens")
         self.assertIs(argument.default_value, True)

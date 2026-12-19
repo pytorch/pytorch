@@ -27,16 +27,17 @@ void setNCCLCommRegistrationHooks(NCCLCommRegistrationHooks h) {
 void publishNCCLComm(
     const std::string& group_name,
     void* comm,
-    c10::Device device) {
+    c10::Device device,
+    bool nonblocking) {
   // Copy the callback out under the lock, then invoke it without the lock held
   // so the consumer's own locking (e.g. NCCLDevCommManager) can't deadlock.
-  std::function<void(const std::string&, void*, c10::Device)> cb;
+  std::function<void(const std::string&, void*, c10::Device, bool)> cb;
   {
     std::lock_guard<std::mutex> lock(hooksMutex());
     cb = hooks().on_register;
   }
   if (cb) {
-    cb(group_name, comm, device);
+    cb(group_name, comm, device, nonblocking);
   }
 }
 
