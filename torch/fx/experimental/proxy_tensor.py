@@ -2217,6 +2217,17 @@ class PreDispatchTorchFunctionMode(TorchFunctionMode):
                 # pyrefly: ignore [bad-argument-type]
                 func(*args, **kwargs)
             return node
+        # Tensor.requires_grad_ bypasses the dispatcher. Use ATen only outside
+        # transforms: even when the Tensor binding allows the mutation, the
+        # operator can fail in functionalize. Export signatures do not track
+        # requires_grad mutations on inputs.
+        if (
+            func is torch.Tensor.requires_grad_
+            and not torch.compiler.is_exporting()
+            and torch._C._functorch.peek_interpreter_stack() is None
+        ):
+            return aten.requires_grad_.default(*args, **kwargs)
+
         # We need more complicated handling here because the inputs
         # to these functions are sometimes tensors or symints where
         # we need to fetch the proxies properly.
