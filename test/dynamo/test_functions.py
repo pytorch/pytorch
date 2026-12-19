@@ -6764,6 +6764,39 @@ class GraphModule(torch.nn.Module):
         self.assertEqual(v, v2)
         self.assertEqual(opt_fn(v), opt_self_fn(v2))
 
+    def test_print_readable_shape_before_inplace_metadata_mutation(self):
+        # See https://github.com/pytorch/pytorch/issues/209907
+        # An in-place view op mutates the FakeTensor shared with earlier nodes,
+        # but print_readable should still show each node's shape at the point
+        # it was created.
+        graphs = []
+
+        def backend(gm, example_inputs):
+            graphs.append(gm.print_readable(print_output=False))
+            return gm
+
+        def out_of_place(x):
+            x = x + 1
+            x = x.unsqueeze(0)
+            return x + 1
+
+        def in_place(x):
+            x = x + 1
+            x.unsqueeze_(0)
+            return x + 1
+
+        torch.compile(out_of_place, backend=backend)(torch.rand(1, 2, 3))
+        torch.compile(in_place, backend=backend)(torch.rand(1, 2, 3))
+        # The node names depend on local variable names, so compare the shape
+        # annotations of the `+ 1` that runs before the unsqueeze.
+        self.assertEqual(graphs[0].count(': "f32[1, 2, 3]" = l_x_ + 1'), 1)
+        self.assertEqual(graphs[1].count(': "f32[1, 2, 3]" = l_x_ + 1'), 1)
+        self.assertEqual(graphs[1].count(': "f32[1, 1, 2, 3]" = l_x_ + 1'), 0)
+        inplace_line = next(
+            line for line in graphs[1].splitlines() if "= " in line and ".unsqueeze_(0)" in line
+        )
+        self.assertIn(': "f32[1, 1, 2, 3]" = ', inplace_line)
+
     def test_enumerate_custom(self):
         class MyClass:
             def __iter__(self):

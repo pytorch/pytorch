@@ -3493,6 +3493,33 @@ def enum_repr(value: Any, local: bool) -> str:
     return local_name
 
 
+def _snapshot_example_value_metadata(example_value: Any) -> Any:
+    """Return a copy of tensor metadata that later metadata mutations cannot change.
+
+    A detached alias shares storage but has its own sizes and strides, so an
+    in-place view op on the original FakeTensor does not update it. Returns
+    None when there is nothing tensor-like to snapshot.
+    """
+
+    def snapshot_one(value: Any) -> Any:
+        if not isinstance(value, torch.Tensor):
+            return value
+        try:
+            return value.detach()
+        except Exception:
+            return value
+
+    if isinstance(example_value, torch.Tensor):
+        snap = snapshot_one(example_value)
+        return snap if snap is not example_value else None
+    if isinstance(example_value, (tuple, list)):
+        if not any(isinstance(v, torch.Tensor) for v in example_value):
+            return None
+        snapped = [snapshot_one(v) for v in example_value]
+        return type(example_value)(snapped)
+    return None
+
+
 def set_example_value(node: torch.fx.Node, example_value: Any) -> None:
     # NB: example_value is a bit of a misnomer, because this is always a fake
     # tensor of some sort.  Furthermore, these example values serve as the
@@ -3501,6 +3528,14 @@ def set_example_value(node: torch.fx.Node, example_value: Any) -> None:
     # this to accurately reflect what the state of the value was at the time
     # the program was traced).
     node.meta["example_value"] = example_value
+    # Keep a snapshot of the metadata as it was when this node was created.
+    # example_value is Dynamo's tracing runtime state, so a later in-place
+    # metadata mutation (e.g. unsqueeze_) changes the shared FakeTensor and
+    # would otherwise make earlier nodes report the post-mutation shape.
+    # See https://github.com/pytorch/pytorch/issues/209907.
+    snapshot = _snapshot_example_value_metadata(example_value)
+    if snapshot is not None:
+        node.meta["example_value_metadata"] = snapshot
     fake_mode = TracingContext.get().fake_mode
     if fake_mode is None:
         raise AssertionError("fake_mode must not be None")
