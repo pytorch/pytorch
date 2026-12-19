@@ -38,6 +38,21 @@ namespace KINETO_NAMESPACE {
 
 namespace XpuFields = libkineto::XpuMetadataFields;
 
+namespace {
+
+// The records this plugin makes for work on the device. Synchronization and
+// collective records are host-side, and overhead records are PTI's own.
+constexpr bool isDeviceWork(ActivityType type) {
+  return type == ActivityType::CONCURRENT_KERNEL ||
+      type == ActivityType::GPU_MEMCPY || type == ActivityType::GPU_MEMSET;
+}
+
+} // namespace
+
+bool XpuptiActivityProfilerSession::isLaunch(ActivityType type) {
+  return type == ActivityType::XPU_RUNTIME || type == ActivityType::XPU_DRIVER;
+}
+
 // =========== Session Private Methods ============= //
 void XpuptiActivityProfilerSession::removeCorrelatedPtiActivities(
     const ITraceActivity* act1) {
@@ -72,9 +87,29 @@ inline bool XpuptiActivityProfilerSession::outOfRange(
     const ITraceActivity* act) {
   bool outOfRange = act->timestamp() < captureWindowStartTime_ ||
       (act->timestamp() + act->duration()) > captureWindowEndTime_;
+  if (act->type() != ActivityType::OVERHEAD) {
+    const bool deviceWork = isDeviceWork(act->type());
+    auto& counts = windowCounts_;
+    counts.records++;
+    counts.deviceWork += deviceWork;
+    if (outOfRange) {
+      const bool beforeWindow = act->timestamp() < captureWindowStartTime_;
+      const auto end = act->timestamp() + act->duration();
+      if (deviceWork) {
+        droppedDeviceWork_.push_back(
+            {act->correlationId(), act->timestamp(), end, beforeWindow});
+      } else {
+        (beforeWindow ? counts.warmup : counts.misplaced)
+            .add(act->timestamp(), end, false);
+        if (isLaunch(act->type())) {
+          droppedLaunches_.emplace(act->correlationId(), beforeWindow);
+        }
+      }
+    }
+  }
   if (outOfRange) {
-    std::string err_msg;
-    err_msg += "TraceActivity outside of profiling window: " + act->name();
+    std::string err_msg(kOutsideWindowError);
+    err_msg += act->name();
     err_msg += " (" + std::to_string(act->timestamp());
     err_msg += " < " + std::to_string(captureWindowStartTime_);
     err_msg += " or " + std::to_string(act->timestamp() + act->duration());
@@ -189,12 +224,9 @@ auto XpuptiActivityProfilerSession::ac2gFlowRole(
       return tracedTypes_.contains(ActivityType::XPU_RUNTIME)
           ? Ac2gFlowRole::None
           : Ac2gFlowRole::Source;
-    case ActivityType::CONCURRENT_KERNEL:
-    case ActivityType::GPU_MEMCPY:
-    case ActivityType::GPU_MEMSET:
-      return Ac2gFlowRole::Destination;
     default:
-      return Ac2gFlowRole::None;
+      return isDeviceWork(activityType) ? Ac2gFlowRole::Destination
+                                        : Ac2gFlowRole::None;
   }
 }
 
