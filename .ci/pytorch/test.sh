@@ -1501,6 +1501,16 @@ test_perf_for_dashboard() {
   done
 }
 
+check_dynamo_results() {
+  local actual="$1" expected="$2" validation_status=0
+  shift 2
+  python benchmarks/dynamo/check_accuracy.py --actual "$actual" --expected "$expected" "$@" \
+    || validation_status=$?
+  python benchmarks/dynamo/check_graph_breaks.py --actual "$actual" --expected "$expected" \
+    || validation_status=$?
+  return "$validation_status"
+}
+
 test_single_dynamo_benchmark() {
   # Usage: test_single_dynamo_benchmark inductor_inference huggingface 0 --args-for-script
 
@@ -1549,16 +1559,8 @@ test_single_dynamo_benchmark() {
       "${DYNAMO_BENCHMARK_FLAGS[@]}" \
       "$@" "${partition_flags[@]}" \
       --output "$TEST_REPORTS_DIR/${name}_${suite}.csv"
-    local validation_status=0
-    python benchmarks/dynamo/check_accuracy.py \
-      --actual "$TEST_REPORTS_DIR/${name}_$suite.csv" \
-      --expected "benchmarks/dynamo/ci_expected_accuracy/${MAYBE_ROCM}${TEST_CONFIG}_${name}.csv" \
-      || validation_status=$?
-    python benchmarks/dynamo/check_graph_breaks.py \
-      --actual "$TEST_REPORTS_DIR/${name}_$suite.csv" \
-      --expected "benchmarks/dynamo/ci_expected_accuracy/${MAYBE_ROCM}${TEST_CONFIG}_${name}.csv" \
-      || validation_status=$?
-    return "$validation_status"
+    check_dynamo_results "$TEST_REPORTS_DIR/${name}_$suite.csv" \
+      "benchmarks/dynamo/ci_expected_accuracy/${MAYBE_ROCM}${TEST_CONFIG}_${name}.csv"
   fi
 }
 
@@ -1740,6 +1742,56 @@ test_dynamo_benchmark() {
       test_single_dynamo_benchmark "training" "$suite" "$shard_id" --training --amp "${extra_args[@]}" "$@"
     fi
   fi
+}
+
+test_huggingface_tp_benchmark() {
+  # Hugging Face tensor-parallel prefill and decode on two GPUs. Without --only,
+  # huggingface.py launches one torchrun worker group per model.
+  TEST_REPORTS_DIR=$(pwd)/test/test-reports
+  mkdir -p "$TEST_REPORTS_DIR"
+
+  local validation_status=0
+  local mode="${1:-accuracy}"
+  local suite="${TEST_CONFIG%_perf}"
+  local tp_size=2
+  local phase
+  for phase in prefill decode; do
+    local tp_args=(
+      --ci --inference --bfloat16 --inductor --disable-cudagraphs --device cuda --nopython
+      --tp-size="$tp_size" --batch-size=1 --hf-inference-mode="$phase"
+    )
+    local expected="benchmarks/dynamo/ci_expected_accuracy/${suite}_${phase}.csv"
+    if [[ "$mode" == "performance" ]]; then
+      local csv="$TEST_REPORTS_DIR/inductor_no_cudagraphs_huggingface_bfloat16_inference_cuda_${phase}_tp${tp_size}_performance.csv"
+      # A failed model leaves a row. A driver crash can leave a partial CSV,
+      # so verify each phase before uploading benchmark results.
+      rm -f "$csv"
+      python benchmarks/dynamo/huggingface.py --performance "${tp_args[@]}" \
+        --output "$csv" || echo "Checking failed TP run for missing results"
+      python - "$csv" "$expected" <<'PYTHON' || validation_status=$?
+import csv
+import math
+import sys
+
+with open(sys.argv[1], newline="") as file:
+    rows = list(csv.DictReader(file))
+with open(sys.argv[2], newline="") as file:
+    expected = sorted(row["name"] for row in csv.DictReader(file))
+actual = sorted(row["name"] for row in rows)
+if not expected or actual != expected:
+    raise SystemExit(f"Incomplete TP performance results: {actual}, expected {expected}")
+if not any(0 < float(row["speedup"]) < math.inf for row in rows):
+    raise SystemExit("No successful TP performance results")
+PYTHON
+      continue
+    fi
+    python benchmarks/dynamo/huggingface.py --accuracy --timing --explain \
+      "${tp_args[@]}" --output "$TEST_REPORTS_DIR/${phase}_huggingface.csv" \
+      || validation_status=$?
+    check_dynamo_results "$TEST_REPORTS_DIR/${phase}_huggingface.csv" "$expected" \
+      --require-complete || validation_status=$?
+  done
+  return "$validation_status"
 }
 
 test_inductor_torchbench_smoketest_perf() {
@@ -2993,6 +3045,10 @@ elif [[ "${TEST_CONFIG}" == *huggingface* ]]; then
   setup_torch_trace
   if [[ "${TEST_CONFIG}" == *unbacked_parity* ]]; then
     test_unbacked_parity_smoketest
+  elif [[ "${TEST_CONFIG}" == "inductor_huggingface_tp_perf" ]]; then
+    test_huggingface_tp_benchmark performance
+  elif [[ "${TEST_CONFIG}" == "inductor_huggingface_tp" ]]; then
+    test_huggingface_tp_benchmark
   else
     test_dynamo_benchmark huggingface "$id"
   fi

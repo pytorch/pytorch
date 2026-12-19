@@ -6,6 +6,7 @@ import csv
 import dataclasses
 import functools
 import importlib.metadata
+import io
 import itertools
 import json
 import os
@@ -1347,6 +1348,28 @@ class TestHuggingFaceTensorParallelOptions(HuggingFaceLLMPhaseTestCase):
             identity = common.tensor_parallel_identity(runner.args)[1]
         self.assertEqual(identity, [mode, 2, 7, 3 if mode == "decode" else 0])
 
+    @parametrize("mode", ("prefill", "decode"))
+    def test_tp_selection_matches_ci_expected_models(self, mode):
+        runner = self.huggingface.HuggingfaceRunner()
+        args = self._tp_args(mode=mode)
+        args.filter, args.exclude, args.exclude_exact = ["."], ["^$"], []
+        runner.args = args
+        selected = set(runner.iter_model_names(args))
+        expected_file = (
+            REPO_ROOT
+            / "benchmarks/dynamo/ci_expected_accuracy"
+            / f"inductor_huggingface_tp_{mode}.csv"
+        )
+        with expected_file.open() as f:
+            expected = {row["name"] for row in csv.DictReader(f)}
+        self.assertEqual(selected, expected)
+        self.assertEqual(selected, self.huggingface.TP_MODELS)
+        # Narrow the TP set independently of each phase's supported models.
+        args.only = min(selected)
+        with mock.patch.object(self.huggingface, "TP_MODELS", selected - {args.only}):
+            with self.assertRaisesRegex(ValueError, f"does not support {args.only}"):
+                runner.validate_args(args)
+
     def test_tp_requires_divisible_heads(self):
         from benchmarks.dynamo import huggingface_llm_models as llm
 
@@ -2212,6 +2235,72 @@ class TestTensorParallelResults(TestCase):
         self.assertEqual(float(row["abs_latency"]), 0.0)
         self.assertEqual(signpost.call_args.kwargs["error"], "performance_failed")
 
+    @parametrize("report_dir", ("test/test-reports", "test-reports"))
+    def test_update_expected_reads_tp_artifacts(self, report_dir):
+        import runpy
+        from zipfile import ZipFile
+
+        import pandas as pd
+
+        archive = io.BytesIO()
+        with ZipFile(archive, "w") as zipped:
+            for phase, status in (("prefill", "pass"), ("decode", "fail_accuracy")):
+                zipped.writestr(
+                    f"{report_dir}/{phase}_huggingface.csv",
+                    "name,accuracy,graph_breaks,batch_size,phase,tp_size\n"
+                    f"model,{status},0,1,{phase},2\n"
+                    f"old,worker_failed,0,1,{phase},2\n"
+                    f"other_size,pass,0,1,{phase},4\n"
+                    "other_phase,pass,0,1,generate,2\n"
+                    f"unreported,missing_result,0,1,{phase},2\n"
+                    f"stalled,timeout,0,1,{phase},2\n"
+                    f"duplicate,pass,0,1,{phase},2\n"
+                    f"duplicate,fail_accuracy,1,1,{phase},2\n",
+                )
+        job = {
+            "workflowName": "inductor-periodic",
+            "jobName": "periodic-dynamo-benchmarks-test / test (inductor_huggingface_tp, 1, 1, a10g-4)",
+            "workflowId": "1",
+            "id": "2",
+            "runAttempt": 1,
+        }
+        script = REPO_ROOT / "benchmarks/dynamo/ci_expected_accuracy/update_expected.py"
+        with (
+            tempfile.TemporaryDirectory() as tmp,
+            mock.patch.dict(os.environ, {"CH_KEY_ID": "test", "CH_KEY_SECRET": "test"}),
+            mock.patch("requests.post") as query,
+            mock.patch(
+                "urllib.request.urlopen", return_value=io.BytesIO(archive.getvalue())
+            ),
+            mock.patch("subprocess.check_output", return_value=b"{}"),
+            mock.patch.object(sys, "argv", [str(script), "test-sha"]),
+        ):
+            query.return_value.json.return_value = {"data": [job]}
+            root = Path(tmp) / "benchmarks/dynamo/ci_expected_accuracy"
+            (root / "rocm").mkdir(parents=True)
+            for phase in ("prefill", "decode"):
+                (root / f"inductor_huggingface_tp_{phase}.csv").write_text(
+                    "name,accuracy,graph_breaks\nold,pass,2\n"
+                )
+            original_dir = os.getcwd()
+            try:
+                os.chdir(tmp)
+                runpy.run_path(str(script), run_name="__main__")
+            finally:
+                os.chdir(original_dir)
+            for phase, status in (("prefill", "pass"), ("decode", "fail_accuracy")):
+                result = pd.read_csv(root / f"inductor_huggingface_tp_{phase}.csv")
+                self.assertEqual(
+                    list(result.columns), ["name", "accuracy", "graph_breaks"]
+                )
+                self.assertEqual(
+                    result.to_dict("records"),
+                    [
+                        {"name": "model", "accuracy": status, "graph_breaks": 0},
+                        {"name": "old", "accuracy": "pass", "graph_breaks": 2},
+                    ],
+                )
+
     @parametrize("tp", (False, True))
     @parametrize("accuracy", (False, True))
     @parametrize("failure_first", (False, True))
@@ -2466,6 +2555,53 @@ class TestTensorParallelResults(TestCase):
                 self.assertEqual(info["world_size"], 2)
                 self.assertEqual(info["only"], row["name"])
                 self.assertEqual(info["batch_size"], int(row["batch_size"]))
+
+    @parametrize("case", ("complete", "missing", "duplicate", "unexpected", "empty"))
+    def test_accuracy_requires_complete_model_set(self, case):
+        import pandas as pd
+
+        from benchmarks.dynamo.check_accuracy import check_accuracy
+
+        expected = pd.DataFrame(
+            {"name": ["first", "second"], "accuracy": ["pass", "pass"]}
+        )
+        names = {
+            "complete": ["first", "second"],
+            "missing": ["first"],
+            "duplicate": ["first", "first", "second"],
+            "unexpected": ["first", "second", "extra"],
+            "empty": [],
+        }[case]
+        actual = pd.DataFrame({"name": names, "accuracy": ["pass"] * len(names)})
+        if case == "duplicate":
+            for source, left, right in (
+                ("actual", actual, expected),
+                ("expected", expected, actual),
+            ):
+                with self.assertRaisesRegex(
+                    ValueError, f"Duplicate {source} results for first"
+                ):
+                    check_accuracy(left, right, "expected.csv", require_complete=True)
+            return
+        failed, _ = check_accuracy(
+            actual, expected, "expected.csv", require_complete=True
+        )
+        self.assertEqual(
+            failed,
+            {
+                "complete": [],
+                "missing": ["second"],
+                "unexpected": ["extra"],
+                "empty": ["first", "second"],
+            }[case],
+        )
+        if case in ("missing", "empty"):
+            failed, _ = check_accuracy(actual, expected, "expected.csv")
+            self.assertFalse(failed)
+        with self.assertRaisesRegex(ValueError, "at least one model"):
+            check_accuracy(
+                actual, expected.iloc[:0], "expected.csv", require_complete=True
+            )
 
 
 @contextlib.contextmanager
