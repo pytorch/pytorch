@@ -5601,7 +5601,10 @@ def _reduction_configs(
 
 
 def filter_reduction_configs_for_determinism(
-    inductor_meta: InductorMeta, configs: list[Config]
+    inductor_meta: InductorMeta,
+    configs: list[Config],
+    *,
+    device_props: DeviceProperties | None = None,
 ) -> list[Config]:
     """
     Filter configs for reduction so the numerics can be deterministic.
@@ -5610,8 +5613,11 @@ def filter_reduction_configs_for_determinism(
     - skip reduction configs with too small RBLOCK
     - skip reduction configs with XBLOCK==1 if we are confident it will not perform well
     - if there is a tie, pick the config with second largest RBLOCK
-    - if there is still a tie, pick the config with second largest num_warps
-    - if there is still a tie, pick the config with second largest XBLOCK
+    - for non-INNER persistent reductions on non-HIP devices, break remaining
+      ties by second largest XBLOCK, then second largest num_warps (see
+      Note [Persistent reduction determinism tie-breaking])
+    - otherwise, break remaining ties by second largest num_warps, then second
+      largest XBLOCK
     """
     configs = unique_configs(configs)
     if len(configs) == 0:
@@ -5670,25 +5676,41 @@ def filter_reduction_configs_for_determinism(
             configs = [*filter(lambda x: accessor(x) == second_max_val, configs)]
         return configs
 
+    # Note [Persistent reduction determinism tie-breaking]
+    # Persistent reductions fix the reduction block at codegen time (no
+    # R0_BLOCK), and for non-INNER hints num_warps is derived from
+    # XBLOCK * rnumel and clamped (e.g. to [2, 8] on CUDA). Breaking ties on
+    # num_warps before XBLOCK therefore ranks a coarsened XBLOCK, which can
+    # collapse to XBLOCK=1 (e.g. CUDA DEFAULT at rnumel=32 or 128) or pick
+    # suboptimal narrow tiles (e.g. XBLOCK=8 vs 32 at rnumel=8). Order XBLOCK
+    # before num_warps directly for non-INNER persistent reductions.
+    # HIP/ROCm keeps the existing num_warps-first order until ROCm
+    # persistent-reduction picks are benchmarked.
+    is_hip = (
+        device_props.type == "hip" or bool(inductor_meta.get("is_hip"))
+        if device_props is not None
+        else bool(inductor_meta.get("is_hip") or torch.version.hip)
+    )
+    use_xblock_before_num_warps = (
+        bool(inductor_meta.get("persistent_reduction"))
+        and inductor_meta.get("reduction_hint") != ReductionHint.INNER
+        and not is_hip
+    )
+
     def _pick_config():
         nonlocal configs
-        if len(configs) == 0:
-            raise AssertionError("No configs available for selection")
         if len(configs) == 1:
             return configs[0]
 
-        # break tie by R0_BLOCK
-        configs = _pick_second_largest(_r0_block)
-        if len(configs) == 1:
-            return configs[0]
-
-        # break tie by num_warps
-        configs = _pick_second_largest(_num_warps)
-        if len(configs) == 1:
-            return configs[0]
-
-        # break tie by XBLOCK
-        configs = _pick_second_largest(_xblock)
+        tie_break_order = (
+            (_r0_block, _xblock, _num_warps)
+            if use_xblock_before_num_warps
+            else (_r0_block, _num_warps, _xblock)
+        )
+        for accessor in tie_break_order:
+            configs = _pick_second_largest(accessor)
+            if len(configs) == 1:
+                return configs[0]
 
         # there is still a tie, pick the first one
         return configs[0]
@@ -5753,7 +5775,9 @@ def reduction(
     )
 
     configs = _maybe_filter_configs_for_tma_restrictions(inductor_meta, configs)
-    configs = filter_reduction_configs_for_determinism(inductor_meta, configs)
+    configs = filter_reduction_configs_for_determinism(
+        inductor_meta, configs, device_props=triton_meta["device"]
+    )
     strict_rblock = inductor_meta.get("strict_reduction_rblock")
     if strict_rblock is not None and any(
         triton_config.kwargs.get("R0_BLOCK", strict_rblock) != strict_rblock
@@ -5798,7 +5822,9 @@ def cooperative_reduction(
     # TODO(jansel): add more configs in max_autotune
 
     configs = _maybe_filter_configs_for_tma_restrictions(inductor_meta, configs)
-    configs = filter_reduction_configs_for_determinism(inductor_meta, configs)
+    configs = filter_reduction_configs_for_determinism(
+        inductor_meta, configs, device_props=triton_meta["device"]
+    )
     return cached_autotune(
         size_hints,
         configs=configs,
@@ -5868,24 +5894,29 @@ def persistent_reduction(
     # This key is not added to the inductor meta as its clear from the heuristic
     # choice that it is persistent. Add it and remove it below so that persistent
     # configs can be filtered appropriately by _maybe_filter_configs_for_tma_restrictions
+    # and filter_reduction_configs_for_determinism.
     persistent_reduction_key = "persistent_reduction"
     inductor_meta[persistent_reduction_key] = True
-    configs = _maybe_filter_configs_for_tma_restrictions(inductor_meta, configs)
-    inductor_meta.pop(persistent_reduction_key)
+    try:
+        configs = _maybe_filter_configs_for_tma_restrictions(inductor_meta, configs)
 
-    if inductor_meta.get("RSPLIT_SIZE"):
-        from torch._inductor.heuristics.registry import get_codegen_heuristic
+        if inductor_meta.get("RSPLIT_SIZE"):
+            from torch._inductor.heuristics.registry import get_codegen_heuristic
 
-        reduction_heuristic = get_codegen_heuristic(
-            "reduction", triton_meta["device"].type
+            reduction_heuristic = get_codegen_heuristic(
+                "reduction", triton_meta["device"].type
+            )
+            configs = reduction_heuristic.apply_rsplit_size(
+                configs,
+                size_hints=size_hints,
+                inductor_meta=inductor_meta,
+            )
+
+        configs = filter_reduction_configs_for_determinism(
+            inductor_meta, configs, device_props=triton_meta["device"]
         )
-        configs = reduction_heuristic.apply_rsplit_size(
-            configs,
-            size_hints=size_hints,
-            inductor_meta=inductor_meta,
-        )
-
-    configs = filter_reduction_configs_for_determinism(inductor_meta, configs)
+    finally:
+        inductor_meta.pop(persistent_reduction_key)
 
     if return_configs:
         return configs
@@ -5928,7 +5959,9 @@ def split_scan(
     )
 
     configs = _maybe_filter_configs_for_tma_restrictions(inductor_meta, configs)
-    configs = filter_reduction_configs_for_determinism(inductor_meta, configs)
+    configs = filter_reduction_configs_for_determinism(
+        inductor_meta, configs, device_props=triton_meta["device"]
+    )
     return cached_autotune(
         size_hints,
         configs=configs,
