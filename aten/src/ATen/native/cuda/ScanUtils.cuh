@@ -3,13 +3,13 @@
 #include <ATen/core/TensorBase.h>
 #include <ATen/cuda/cub.cuh>
 #include <ATen/cuda/CUDAContext.h>
+#include <ATen/cuda/DeviceUtils.cuh>
 
 #include <c10/util/Load.h>
 #include <limits>
 #include <cmath>
 
 #if defined(USE_ROCM)
-#include <ATen/cuda/DeviceUtils.cuh>
 #include <ATen/cuda/detail/ROCmArch.h>
 #include <ATen/detail/CUDAHooksInterface.h>
 #include <c10/cuda/CUDACachingAllocator.h>
@@ -55,6 +55,60 @@ __device__ void binary_op_update(const scalar_t lhs, scalar_t& rhs, const idx_t 
     rhs_idx = lhs_idx;
   }
 }
+
+namespace inner_scan {
+
+// Logical warp width used for shuffles; valid on both CUDA (wave32) and ROCm (wave64).
+constexpr int kLogicalWarp = 32;
+
+template <typename T, typename F>
+__device__ __forceinline__ T shfl_words(const T& v, F f) {
+  constexpr int W = (sizeof(T) + sizeof(int) - 1) / sizeof(int);
+  int w[W] = {};
+  memcpy(w, &v, sizeof(T));
+#pragma unroll
+  for (int i = 0; i < W; ++i) {
+    w[i] = f(w[i]);
+  }
+  T r;
+  memcpy(&r, w, sizeof(T));
+  return r;
+}
+
+template <typename T>
+__device__ __forceinline__ T shfl_up(const T& v, unsigned delta, int width) {
+  return shfl_words(v, [=](int x) { return WARP_SHFL_UP(x, delta, width); });
+}
+
+template <typename T>
+__device__ __forceinline__ T shfl_down(const T& v, unsigned delta, int width) {
+  return shfl_words(v, [=](int x) { return WARP_SHFL_DOWN(x, delta, width); });
+}
+
+template <typename T>
+__device__ __forceinline__ T shfl_idx(const T& v, int src_lane, int width) {
+  return shfl_words(v, [=](int x) { return WARP_SHFL(x, src_lane, width); });
+}
+
+} // namespace inner_scan
+
+__host__ __device__ constexpr inline uint32_t scan_with_indices_warps_per_row(
+    uint32_t num_threads_x) {
+  constexpr uint32_t kWarp = static_cast<uint32_t>(inner_scan::kLogicalWarp);
+  return (num_threads_x + kWarp - 1) / kWarp;
+}
+
+template <typename scalar_t>
+__host__ __device__ constexpr inline uint32_t scan_with_indices_smem_bytes(
+    uint32_t num_threads_x, uint32_t num_threads_y) {
+  const uint32_t warps_per_row = scan_with_indices_warps_per_row(num_threads_x);
+  // 2 chunks/tile * 2 double-buffered slots * warps_per_row * num_threads_y.
+  const uint32_t total_slots = 4 * warps_per_row * num_threads_y;
+  return warps_per_row > 1
+      ? total_slots * (sizeof(int32_t) + sizeof(scalar_t))
+      : 0;
+}
+
 /* Perform an inclusive scan along the innermost dimension of a tensor.
  *
  * - num_rows is the size of the flattened outer dimensions;
@@ -70,80 +124,151 @@ __global__ void tensor_kernel_scan_innermost_dim_with_indices(const scalar_t *se
                                                 int num_rows, int row_size,
                                                 const uint32_t num_threads, const uint32_t log_num_threads_x,
                                                 scalar_t init, BinaryFunction binary_op) {
-  // dynamic memory allocation for vbuf and ibuf
+  static_assert(alignof(scalar_t) <= alignof(double));
+  CUDA_KERNEL_ASSERT(log_num_threads_x <= 9);
+  constexpr uint32_t kLogicalWarp = static_cast<uint32_t>(inner_scan::kLogicalWarp);
   alignas(sizeof(double)) extern __shared__ char buf[];
-  scalar_t* vbuf = reinterpret_cast<scalar_t*>(buf); // the size is num_threads * 2
-  int64_t* ibuf = reinterpret_cast<int64_t*>(vbuf + num_threads * 2);
-  const uint32_t num_threads_x = 1 << log_num_threads_x;
-  scalar_t* row_buf = vbuf + 2 * num_threads_x * threadIdx.y;
-  int64_t* row_idx_buf = ibuf + 2 * num_threads_x * threadIdx.y;
+  const uint32_t num_threads_x = 1u << log_num_threads_x;
+  const uint32_t num_threads_y = num_threads >> log_num_threads_x;
+  const uint32_t warps_per_row = scan_with_indices_warps_per_row(num_threads_x);
+  // Each tile scans two contiguous chunks of num_threads_x elements; double-buffered
+  // across tiles so no extra barrier is needed before overwriting warp totals.
+  const uint32_t totals_per_tile = 2 * warps_per_row; // <= 32 since num_threads_x <= 512
+  const uint32_t row_slots = 2 * totals_per_tile;
+  const uint32_t total_slots = row_slots * num_threads_y;
 
+  // total_slots is a multiple of 4, so total_slots * sizeof(int32_t) is 16-byte aligned,
+  // keeping wvbuf properly aligned for every scalar_t (alignof(scalar_t) <= alignof(double)).
+  int32_t* wibuf = reinterpret_cast<int32_t*>(buf);
+  scalar_t* wvbuf = reinterpret_cast<scalar_t*>(wibuf + total_slots);
+  int32_t* row_wi_base = wibuf + row_slots * threadIdx.y;
+  scalar_t* row_wv_base = wvbuf + row_slots * threadIdx.y;
+
+  const uint32_t lane = threadIdx.x & (kLogicalWarp - 1);
+  const uint32_t warp_id = threadIdx.x / kLogicalWarp;
+  const uint32_t sub_width = num_threads_x < kLogicalWarp ? num_threads_x : kLogicalWarp;
+  const uint32_t sub_lane = threadIdx.x & (sub_width - 1);
+
+  int buf_idx = 0;
   for (int block_row = blockIdx.x * blockDim.y;
        block_row < num_rows;
        block_row += blockDim.y * gridDim.x) {
     int row = block_row + threadIdx.y;
-    const scalar_t *row_self = self_ + row * row_size;
-    scalar_t *row_values = values_ + row * row_size;
-    int64_t *row_indices = indices_ + row * row_size;
+    const scalar_t *row_self = self_ + static_cast<size_t>(row) * row_size;
+    scalar_t *row_values = values_ + static_cast<size_t>(row) * row_size;
+    int64_t *row_indices = indices_ + static_cast<size_t>(row) * row_size;
     scalar_t block_total = init;
-    int64_t block_idx_final = 0;
+    int32_t block_idx_final = 0;
     const bool row_exists = row < num_rows;
-    // Perform scan on one block at a time, keeping track of the total value of
-    // all blocks processed so far.
+
+    // Perform scan on one tile of 2 * num_threads_x elements at a time, keeping track
+    // of the total value and index across all preceding tiles.
     for (int block_col = 0; block_col < row_size; block_col += 2 * num_threads_x) {
-      // Load data into shared memory (two values per thread).
       int col1 = block_col + threadIdx.x;
       int col2 = block_col + num_threads_x + threadIdx.x;
+      scalar_t v1 = init;
+      scalar_t v2 = init;
+      int32_t i1 = 0;
+      int32_t i2 = 0;
       if (row_exists) {
         if (col1 < row_size) {
-          row_buf[threadIdx.x] = c10::load(&row_self[col1]);
-          row_idx_buf[threadIdx.x] = col1;
-        } else {
-          row_buf[threadIdx.x] = init;
-          // No need to set the index here as the value in init will never be selected
+          v1 = c10::load(&row_self[col1]);
+          i1 = col1;
         }
-
         if (col2 < row_size) {
-          row_buf[num_threads_x + threadIdx.x] = c10::load(&row_self[col2]);
-          row_idx_buf[num_threads_x + threadIdx.x] = col2;
-        } else {
-          row_buf[num_threads_x + threadIdx.x] = init;
-          // No need to set the index here as the value in init will never be selected
-        }
-
-        // Add the total value of all previous blocks to the first value of this block.
-        if (threadIdx.x == 0) {
-          binary_op_update(block_total, row_buf[0], block_idx_final, row_idx_buf[0], binary_op);
+          v2 = c10::load(&row_self[col2]);
+          i2 = col2;
         }
       }
-      __syncthreads();
 
-      // Parallel reduction with Sklansky method. The diagram can be seen on this paper:
-      // https://research.nvidia.com/publication/single-pass-parallel-prefix-scan-decoupled-look-back
-      for (uint32_t s = 1; s <= num_threads_x; s <<= 1) {
-        if (row_exists) {
-          uint32_t a = (threadIdx.x / s) * (2 * s) + s;
-          uint32_t ti = a + (threadIdx.x % s);
-          uint32_t si = a - 1;
-          binary_op_update(row_buf[si], row_buf[ti], row_idx_buf[si], row_idx_buf[ti], binary_op);
+      if (warps_per_row == 1) {
+        // Pure register warp-shuffle scan (zero shared memory, zero __syncthreads()).
+#pragma unroll
+        for (uint32_t offset = 1; offset < kLogicalWarp; offset <<= 1) {
+          if (offset < sub_width) {
+            scalar_t lv1 = inner_scan::shfl_up(v1, offset, static_cast<int>(sub_width));
+            int32_t li1 = inner_scan::shfl_up(i1, offset, static_cast<int>(sub_width));
+            scalar_t lv2 = inner_scan::shfl_up(v2, offset, static_cast<int>(sub_width));
+            int32_t li2 = inner_scan::shfl_up(i2, offset, static_cast<int>(sub_width));
+            if (sub_lane >= offset) {
+              binary_op_update(lv1, v1, li1, i1, binary_op);
+              binary_op_update(lv2, v2, li2, i2, binary_op);
+            }
+          }
+        }
+        binary_op_update(block_total, v1, block_idx_final, i1, binary_op);
+        scalar_t c1_v = inner_scan::shfl_idx(v1, static_cast<int>(sub_width - 1), static_cast<int>(sub_width));
+        int32_t c1_i = inner_scan::shfl_idx(i1, static_cast<int>(sub_width - 1), static_cast<int>(sub_width));
+        binary_op_update(c1_v, v2, c1_i, i2, binary_op);
+        block_total = inner_scan::shfl_idx(v2, static_cast<int>(sub_width - 1), static_cast<int>(sub_width));
+        block_idx_final = inner_scan::shfl_idx(i2, static_cast<int>(sub_width - 1), static_cast<int>(sub_width));
+      } else {
+        // Intra-warp inclusive scan for both chunks.
+#pragma unroll
+        for (uint32_t offset = 1; offset < kLogicalWarp; offset <<= 1) {
+          scalar_t lv1 = inner_scan::shfl_up(v1, offset, inner_scan::kLogicalWarp);
+          int32_t li1 = inner_scan::shfl_up(i1, offset, inner_scan::kLogicalWarp);
+          scalar_t lv2 = inner_scan::shfl_up(v2, offset, inner_scan::kLogicalWarp);
+          int32_t li2 = inner_scan::shfl_up(i2, offset, inner_scan::kLogicalWarp);
+          if (lane >= offset) {
+            binary_op_update(lv1, v1, li1, i1, binary_op);
+            binary_op_update(lv2, v2, li2, i2, binary_op);
+          }
+        }
+        scalar_t* row_wv = row_wv_base + buf_idx * totals_per_tile;
+        int32_t* row_wi = row_wi_base + buf_idx * totals_per_tile;
+        if (lane == kLogicalWarp - 1) {
+          row_wv[warp_id] = v1;
+          row_wi[warp_id] = i1;
+          row_wv[warps_per_row + warp_id] = v2;
+          row_wi[warps_per_row + warp_id] = i2;
         }
         __syncthreads();
+
+        // Logical warp 0 scans all 2 * warps_per_row (<= 32) warp totals in registers.
+        if (warp_id == 0) {
+          scalar_t wv = (lane < totals_per_tile) ? row_wv[lane] : init;
+          int32_t wi = (lane < totals_per_tile) ? row_wi[lane] : 0;
+#pragma unroll
+          for (uint32_t offset = 1; offset < kLogicalWarp; offset <<= 1) {
+            if (offset < totals_per_tile) {
+              scalar_t lwv = inner_scan::shfl_up(wv, offset, inner_scan::kLogicalWarp);
+              int32_t lwi = inner_scan::shfl_up(wi, offset, inner_scan::kLogicalWarp);
+              if (lane >= offset) {
+                binary_op_update(lwv, wv, lwi, wi, binary_op);
+              }
+            }
+          }
+          if (lane < totals_per_tile) {
+            binary_op_update(block_total, wv, block_idx_final, wi, binary_op);
+            row_wv[lane] = wv;
+            row_wi[lane] = wi;
+          }
+        }
+        __syncthreads();
+
+        scalar_t p1_v = (warp_id == 0) ? block_total : row_wv[warp_id - 1];
+        int32_t p1_i = (warp_id == 0) ? block_idx_final : row_wi[warp_id - 1];
+        scalar_t p2_v = row_wv[warps_per_row + warp_id - 1];
+        int32_t p2_i = row_wi[warps_per_row + warp_id - 1];
+        binary_op_update(p1_v, v1, p1_i, i1, binary_op);
+        binary_op_update(p2_v, v2, p2_i, i2, binary_op);
+        block_total = row_wv[totals_per_tile - 1];
+        block_idx_final = row_wi[totals_per_tile - 1];
+        buf_idx ^= 1;
       }
 
       // Write back to output.
       if (row_exists) {
-        if (col1 < row_size){
-          row_values[col1] = row_buf[threadIdx.x];
-          row_indices[col1] = row_idx_buf[threadIdx.x];
+        if (col1 < row_size) {
+          row_values[col1] = v1;
+          row_indices[col1] = i1;
         }
         if (col2 < row_size) {
-          row_values[col2] = row_buf[num_threads_x + threadIdx.x];
-          row_indices[col2] = row_idx_buf[num_threads_x + threadIdx.x];
+          row_values[col2] = v2;
+          row_indices[col2] = i2;
         }
       }
-      block_total = row_buf[2 * num_threads_x - 1];
-      block_idx_final = row_idx_buf[2 * num_threads_x - 1];
-      __syncthreads();
     }
   }
 }
@@ -233,12 +358,13 @@ __host__ void scan_innermost_dim_with_indices(
   // assuming max_num_threads per block is 512
   const uint32_t num_threads = 512;
   const uint32_t log_num_threads_x = get_log_num_threads_x_inner_scan(num_rows, row_size);
+  TORCH_INTERNAL_ASSERT(log_num_threads_x <= 9);
   const uint32_t num_threads_x = (1 << log_num_threads_x);
   const uint32_t num_threads_y = num_threads / num_threads_x;
   dim3 threads(num_threads_x, num_threads_y);
   dim3 grid(std::min(at::cuda::getCurrentDeviceProperties()->maxGridSize[0], ceil_div(num_rows, int(threads.y))));
 
-  const uint32_t mem_size = 2 * num_threads * (sizeof(scalar_t) + sizeof(int64_t));
+  const uint32_t mem_size = scan_with_indices_smem_bytes<scalar_t>(num_threads_x, num_threads_y);
   tensor_kernel_scan_innermost_dim_with_indices<scalar_t><<<grid, threads, mem_size,
                                                             at::cuda::getCurrentCUDAStream()>>>(
     self.const_data_ptr<scalar_t>(), values.mutable_data_ptr<scalar_t>(), indices.mutable_data_ptr<int64_t>(),
@@ -415,8 +541,6 @@ __global__ void tensor_kernel_scan_innermost_dim(
 namespace inner_scan {
 
 constexpr int kBlock = 256;
-// Logical warp width used for shuffles; valid on both wave32 and wave64 hardware.
-constexpr int kLogicalWarp = 32;
 // Bytes each thread keeps in flight in reduce_row_chunks.
 constexpr int kReduceBytesInFlight = 128;
 
@@ -449,35 +573,6 @@ template <typename T>
 constexpr size_t kGlobalAlign = alignof(T) > 4 ? alignof(T) : 4;
 template <typename T, int N>
 using GVec = Vec<T, N, kGlobalAlign<T>>;
-
-template <typename T, typename F>
-__device__ __forceinline__ T shfl_words(const T& v, F f) {
-  constexpr int W = (sizeof(T) + sizeof(int) - 1) / sizeof(int);
-  int w[W] = {};
-  memcpy(w, &v, sizeof(T));
-#pragma unroll
-  for (int i = 0; i < W; ++i) {
-    w[i] = f(w[i]);
-  }
-  T r;
-  memcpy(&r, w, sizeof(T));
-  return r;
-}
-
-template <typename T>
-__device__ __forceinline__ T shfl_up(const T& v, unsigned delta, int width) {
-  return shfl_words(v, [=](int x) { return WARP_SHFL_UP(x, delta, width); });
-}
-
-template <typename T>
-__device__ __forceinline__ T shfl_down(const T& v, unsigned delta, int width) {
-  return shfl_words(v, [=](int x) { return WARP_SHFL_DOWN(x, delta, width); });
-}
-
-template <typename T>
-__device__ __forceinline__ T shfl_idx(const T& v, int src_lane, int width) {
-  return shfl_words(v, [=](int x) { return WARP_SHFL(x, src_lane, width); });
-}
 
 // width must be a power of two <= kLogicalWarp.
 template <typename T, typename BinaryFunction>
