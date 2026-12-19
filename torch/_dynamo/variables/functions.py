@@ -2660,6 +2660,9 @@ class NestedUserFunctionVariable(BaseUserFunctionVariable):
             cells = []
 
             for cell_var in self.closure.items:  # type: ignore[attr-defined]
+                if tx.output.side_effects.is_deleted_cell(cell_var):
+                    cells.append(types.CellType())
+                    continue
                 # Get the cell contents from side_effects or pre_existing_contents
                 # load_cell will replay the side-effects
                 cell_contents = tx.output.side_effects.load_cell(cell_var)
