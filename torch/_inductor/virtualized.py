@@ -203,7 +203,14 @@ class NullKernelHandler(NullHandler):
         self.inplaced_to_remove = OrderedSet[Any]()
         self.index_dtype = "tl.int64"
 
-    def get_index_dtype_as_torch_dtype(self):
+    @property
+    def index_dtype_or_placeholder(self) -> str:
+        return self.index_dtype
+
+    def _access_underlying_dtype_unsafe(self):
+        return self.get_index_dtype_and_disable_body_reuse()
+
+    def get_index_dtype_and_disable_body_reuse(self):
         import torch
 
         if self.index_dtype == "tl.int64":
