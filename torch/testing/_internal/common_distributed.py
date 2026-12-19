@@ -2065,18 +2065,6 @@ class MultiProcContinuousTest(TestCase):
             # access class-level attributes.
             device_type = device_type.fget(cls)
 
-        # Honour requires_world_size against the devices this variant really
-        # has. Doing it here rather than in the decorator lets the check use the
-        # resolved device_type instead of the process-wide default accelerator.
-        if test_name is not None:
-            required = cls._required_world_size_for(test_name)
-            if required is not None:
-                available = torch.get_device_module(device_type).device_count()
-                if available < required:
-                    raise unittest.SkipTest(
-                        f"requires {required} {device_type} devices, found {available}"
-                    )
-
         # Get world_size (handles both class variable and property)
         cls.world_size = cls._get_world_size(device_type)
 
@@ -2085,6 +2073,26 @@ class MultiProcContinuousTest(TestCase):
         backend = cls.backend_str(device_type)
         if backend is not None and not c10d.is_backend_available(backend):
             raise unittest.SkipTest(f"Backend '{backend}' is not available")
+
+        # Honour requires_world_size against the devices this variant really
+        # has. Doing it here rather than in the decorator lets the check use the
+        # resolved device_type instead of the process-wide default accelerator.
+        # Run after the backend check so a missing backend is reported before
+        # any device-count mismatch.
+        #
+        # The stamp wins over a world_size override: a subclass may override
+        # world_size (e.g. FSDPTestContinuous hardcodes DEVICE_COUNT), but if
+        # the stamp requests more than the variant actually has, that subclass
+        # would still spawn under-resourced ranks. The stamp is the declared
+        # requirement, so it is the threshold used here.
+        if test_name is not None:
+            required = cls._required_world_size_for(test_name)
+            if required is not None:
+                available = torch.get_device_module(device_type).device_count()
+                if available < required:
+                    raise unittest.SkipTest(
+                        f"requires {required} {device_type} devices, found {available}"
+                    )
 
         logger.info(
             f"Testing class {cls.__name__} on {cls.world_size} {device_type}"  # noqa: G004

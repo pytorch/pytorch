@@ -107,6 +107,61 @@ class TestMultiGpuMarker(TestCase):
         self.assertIsNone(Stamped._required_world_size_for("test_plain"))
         self.assertIsNone(Stamped._required_world_size_for("test_missing"))
 
+    def test_ensure_processes_spawned_without_test_name_keeps_old_behavior(self):
+        # _ensure_processes_spawned(test_name=None) is the pre-PR call path used
+        # by the DTensor override and any out-of-tree harness; it must still
+        # spawn without consulting the stamp.
+        from torch.testing._internal.common_distributed import (
+            MultiProcContinuousTest,
+        )
+
+        class LegacyCall(MultiProcContinuousTest):
+            device_type = "cpu"
+
+            @requires_world_size(999)
+            def test_impossible(self):
+                pass
+
+        captured = {}
+
+        def fake_spawn(world_size):
+            captured["world_size"] = world_size
+
+        with (
+            patch.object(LegacyCall, "_get_world_size", return_value=1),
+            patch.object(LegacyCall, "_spawn_processes", fake_spawn),
+        ):
+            LegacyCall._ensure_processes_spawned()
+
+        # The stamp (999) must be ignored when test_name is omitted, so the
+        # class spawns with whatever world_size _get_world_size resolved to.
+        self.assertEqual(captured.get("world_size"), 1)
+
+    def test_ensure_processes_spawned_skips_after_backend_check(self):
+        # Ordering: a backend that is not available must surface
+        # "Backend ... is not available" before the device-count check fires,
+        # so reviewers see the root cause rather than a "requires N devices"
+        # red herring.
+        from torch.testing._internal.common_distributed import (
+            MultiProcContinuousTest,
+        )
+
+        class MissingBackend(MultiProcContinuousTest):
+            device_type = "cpu"
+
+            @requires_world_size(999)
+            def test_fn(self):
+                pass
+
+        with (
+            patch.object(MissingBackend, "_get_world_size", return_value=1),
+            patch.object(
+                MultiProcContinuousTest, "backend_str", return_value="__missing__"
+            ),
+            self.assertRaisesRegex(unittest.SkipTest, "is not available"),
+        ):
+            MissingBackend._ensure_processes_spawned("test_fn")
+
     def test_undeclared_requirement_is_zero(self):
         # No stamp means no declared requirement, so no threshold is cleared.
         def plain(self):
