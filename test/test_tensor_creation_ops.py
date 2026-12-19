@@ -1174,6 +1174,30 @@ class TestTensorCreation(TestCase):
         z = torch.cat([x, y])
         self.assertEqual(z.size(), (21, SIZE, SIZE))
 
+    @dtypes(torch.float32)
+    def test_cat_transpose_last_dim(self, device, dtype):
+        # #203778: cat along the last dim of transpose(-1, -2) views of
+        # contiguous tensors routes to the copy_-based tiled transpose on CUDA
+        # when every input is >= 4 MiB (1024 * 1024 fp32 elements); 1025 is not
+        # a multiple of 32. Smaller inputs and a non-contiguous out= below take
+        # the generic path.
+        nc = 1024
+        for batch_shape in ((), (2,), (2, 2)):
+            lin = [make_tensor(batch_shape + (hw, nc), device=device, dtype=dtype)
+                   for hw in (1024, 1025)]
+            views = [t.transpose(-1, -2) for t in lin]
+            expected = torch.cat([v.cpu() for v in views], -1)
+            self.assertEqual(torch.cat(views, -1).cpu(), expected)
+
+        hws = (128, 33, 16)
+        lin = [make_tensor((2, hw, 64), device=device, dtype=dtype) for hw in hws]
+        views = [t.transpose(-1, -2) for t in lin]
+        expected = torch.cat([v.cpu() for v in views], -1)
+        self.assertEqual(torch.cat(views, -1).cpu(), expected)
+        out = torch.empty(2, sum(hws), 64, device=device).transpose(1, 2)
+        torch.cat(views, -1, out=out)
+        self.assertEqual(out.cpu(), expected)
+
     @dtypes(torch.float)
     def test_cat_size1(self, device, dtype):
         # create a tensor that has aligned stride along dim - 1 dimension
@@ -3719,6 +3743,22 @@ class TestTensorCreationCudaOnly(TestCase):
             check([t(rows, 1), t(rows, cols - 1)], 1, out=torch.as_tensor(External(), device=device).view(dtype))
             outside = torch.cat([buf[:1], buf[1 + rows * cols * itemsize :]]).cpu()
             self.assertEqual(outside, torch.zeros_like(outside), atol=0, rtol=0)
+
+    def test_cat_transpose_last_dim_fallback_dtypes(self, device):
+        # bool and complex128 are excluded from the fast path and concatenated
+        # by the generic kernel; both must still be correct.
+        for dtype in (torch.bool, torch.complex128):
+            lin = [
+                torch.randint(0, 2, (2, hw, 64), device=device, dtype=torch.bool)
+                if dtype == torch.bool
+                else make_tensor((2, hw, 64), device=device, dtype=dtype)
+                for hw in (128, 33, 16)
+            ]
+            views = [t.transpose(-1, -2) for t in lin]
+            expected = torch.cat([v.cpu() for v in views], -1)
+            self.assertEqual(torch.cat(views, -1).cpu(), expected)
+
+
 # Class for testing random tensor creation ops, like torch.randint
 class TestRandomTensorCreation(TestCase):
     hw_classification = HardwareClassification.ACCELERATOR
