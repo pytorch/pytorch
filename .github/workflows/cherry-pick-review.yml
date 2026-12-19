@@ -15,8 +15,9 @@ name: Cherry-pick request review
 #   review   the model reads the gate's files in the OSDC agent sandbox
 #            (pytorch/ci-infra osdc/modules/agent-sandbox), under the manifest
 #            .github/agent-sandbox/cherry-pick-review.yaml: no shell, no
-#            credential, and the release PR's code. It returns a verdict that
-#            must match the JSON schema below.
+#            credential, the release PR's code, and read-only GitHub through
+#            the sandbox's MCP gateway. It returns a verdict that must match
+#            the JSON schema below.
 #   publish  validates and neutralizes that verdict, applies the deterministic
 #            checks (trunk PR landed, branch, phase, diff read, ...) in Python,
 #            which can lower `likely_approve` to `needs_info` but never raise a

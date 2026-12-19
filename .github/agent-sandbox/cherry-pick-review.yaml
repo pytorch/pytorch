@@ -27,7 +27,7 @@ sandbox:
     - --max-turns
     - "30"
     - --allowedTools
-    - "Read(//workspace/inputs/**),Grep(//workspace/inputs/**),Glob(//workspace/inputs/**),Read(//workspace/repo/**),Grep(//workspace/repo/**),Glob(//workspace/repo/**)"
+    - "Read(//workspace/inputs/**),Grep(//workspace/inputs/**),Glob(//workspace/inputs/**),Read(//workspace/repo/**),Grep(//workspace/repo/**),Glob(//workspace/repo/**),mcp__github__issue_read,mcp__github__pull_request_read"
     - --json-schema
     - '{"type":"object","additionalProperties":false,"required":["verdict","criterion","risk","category_matches_claim","summary","questions_for_author"],"properties":{"verdict":{"type":"string","enum":["likely_approve","needs_info","likely_deny"]},"criterion":{"type":"string","enum":["regression","critical_fix","new_feature_fix","test_ci","docs","build_compat","special_dispensation","phase2_release_blocking","none"]},"risk":{"type":"string","enum":["low","medium","high"]},"category_matches_claim":{"type":"boolean"},"summary":{"type":"string"},"questions_for_author":{"type":"array","items":{"type":"string"},"maxItems":3}}}'
   # The gate's files and the prompt; its diffs are up to 400 KB per PR.
@@ -35,3 +35,7 @@ sandbox:
     max_count: 64
     max_bytes: 8388608
     max_total_bytes: 8388608
+  mcp_services:
+    github:
+      repos: [pytorch/pytorch]
+      toolsets: [issues, pull_requests]
