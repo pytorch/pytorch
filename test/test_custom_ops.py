@@ -715,6 +715,7 @@ class TestCustomOp(CustomOpTestCaseBase):
         self.assertEqual(calls, ["custom"])
 
     @skipIfTorchDynamo("PyObject dispatch test is eager-only")
+    @skipIfCrossRef
     def test_pyobject_dispatch_records_profiler_events(self):
         @torch.library.custom_op(
             f"{self.test_ns}::pyobject_dispatch_profiled", mutates_args=()
@@ -724,12 +725,121 @@ class TestCustomOp(CustomOpTestCaseBase):
 
         op = self.ns().pyobject_dispatch_profiled.default
         self.assertTrue(op._is_pyobj_dispatcher_enabled())
-        x = torch.randn(3)
-        with torch.profiler.profile() as prof:
-            y = f(x)
-        self.assertEqual(y, x)
         name = f"{self.test_ns}::pyobject_dispatch_profiled"
-        self.assertEqual(sum(e.name == name for e in prof.events()), 1)
+        x = torch.randn(3)
+        for enabled in (True, False):
+            op._enable_pyobj_dispatch(enabled)
+            self.assertEqual(op._is_pyobj_dispatcher_enabled(), enabled)
+            with torch.profiler.profile(record_shapes=True) as prof:
+                y = f(x)
+            self.assertEqual(y, x)
+            events = [e for e in prof.events() if e.name == name]
+            self.assertEqual(len(events), 1)
+            self.assertEqual(events[0].input_shapes, [[3]])
+
+        # The fast path records the call itself, without handing it back to
+        # the C++ entry point.
+        handed_back = []
+
+        def cpp_dispatch(*args, **kwargs):
+            handed_back.append(args)
+            return op._cpp_dispatch_handle(*args, **kwargs)
+
+        dispatch = torch._C._dispatch_make_pyobj_dispatch_fns(
+            op._handle, cpp_dispatch, op._handle.redispatch_boxed, op
+        )[0]
+        with torch.profiler.profile(record_shapes=True) as prof:
+            self.assertEqual(dispatch(x), x)
+        events = [e for e in prof.events() if e.name == name]
+        self.assertEqual(len(events), 1)
+        self.assertEqual(handed_back, [])
+        # A call it can't take is handed back.
+        with self.assertRaisesRegex(RuntimeError, "Expected a value of type"):
+            dispatch(1.0)
+        self.assertEqual(handed_back, [(1.0,)])
+
+    @skipIfTorchDynamo("PyObject dispatch test is eager-only")
+    @scoped_load_inline
+    def test_pyobject_dispatch_samples_callbacks_once(self, load_inline):
+        # A sampled RecordFunction callback sees each call with its sampling
+        # probability, whether or not the call takes the PyObject fast path.
+        module = load_inline(
+            name="test_pyobject_dispatch_sampled_callback",
+            cpp_sources="""
+#include <ATen/record_function.h>
+#include <torch/extension.h>
+#include <atomic>
+#include <string>
+
+static std::atomic<int64_t> calls{0};
+static std::string op_name;
+static at::CallbackHandle handle = 0;
+
+void add_callback(const std::string& name, double p) {
+  op_name = name;
+  at::set_record_function_seed_for_testing(0);
+  handle = at::addGlobalCallback(
+      at::RecordFunctionCallback(
+          [](const at::RecordFunction& fn) -> std::unique_ptr<at::ObserverContext> {
+            if (op_name == fn.name()) {
+              calls++;
+            }
+            return nullptr;
+          })
+          .scopes({at::RecordScope::FUNCTION})
+          .samplingProb(p));
+}
+
+void remove_callback() {
+  at::removeCallback(handle);
+}
+
+int64_t count() {
+  return calls.load();
+}
+""",
+            functions=["add_callback", "remove_callback", "count"],
+            verbose=True,
+        )
+
+        @torch.library.custom_op(f"{self.test_ns}::sampled", mutates_args=())
+        def f(x: Tensor) -> Tensor:
+            return x.clone()
+
+        x = torch.randn(2)
+        n = 4000
+        counts = []
+        module.add_callback(f"{self.test_ns}::sampled", 0.5)
+        try:
+            for enabled in (True, False):
+                f._opoverload._enable_pyobj_dispatch(enabled)
+                before = module.count()
+                for _ in range(n):
+                    f(x)
+                counts.append(module.count() - before)
+        finally:
+            module.remove_callback()
+        # ~2000 each, give or take ~32; sampling twice would give ~1000.
+        for count in counts:
+            self.assertGreater(count, 0.4 * n)
+            self.assertLess(count, 0.6 * n)
+
+        # A C++ kernel the fast path calls after recording the call doesn't
+        # record it again. (The profiler can't show this: it merges an event
+        # into a parent of the same name.)
+        neg = torch.ops.aten.neg.default
+        neg_dispatch = torch._C._dispatch_make_pyobj_dispatch_fns(
+            neg._handle, neg._cpp_dispatch_handle, neg._handle.redispatch_boxed, neg
+        )[0]
+        expected = -x
+        module.add_callback("aten::neg", 1.0)
+        try:
+            before = module.count()
+            out = neg_dispatch(x)
+            self.assertEqual(module.count() - before, 1)
+        finally:
+            module.remove_callback()
+        self.assertEqual(out, expected)
 
     @skipIfTorchDynamo("Checks which dispatcher kernels run in eager")
     def test_skip_autograd_kernel_if_no_grad(self):
