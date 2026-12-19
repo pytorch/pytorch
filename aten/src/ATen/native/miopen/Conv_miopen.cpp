@@ -1470,21 +1470,18 @@ void raw_miopen_convolution_backward_weight_out(
     grad_weight.copy_(grad_weight_accumulator);
     return;
   }
-  // If control flow reaches here, this means even splitting N is not enough,
-  // then things starts to become complicated: For example, for conv2d, there
-  // following questions needs to be considered.
-  // - Is the memory layout NCHW or NHWC ?
-  // - If the conv is NCHW -> NC'H'W', then should we
-  //   - split only NC?
-  //   - split only N'C'?
-  //   - split both?
-  // - If the conv is NHWC, then we need to split across H, we need to be very
-  // careful about the boundary condition
-  //   to make sure that the boundary is handled correctly.
-  // - If we decide to make these splits, is the memory contiguous? Do we need
-  // to copy the memory? Considering the complexity of this issue, it is better
-  // not to use cuDNN for this case
-  TORCH_INTERNAL_ASSERT(false, "This case should not be dispatched to cuDNN.");
+  // MIOpen supports 64-bit indexing via miopenSetTensorDescriptorV2 API.
+  raw_miopen_convolution_backward_weight_out_32bit(
+      grad_weight,
+      grad_output,
+      input,
+      padding,
+      stride,
+      dilation,
+      groups,
+      benchmark,
+      deterministic,
+      depthwise);
 }
 
 Tensor miopen_convolution_backward_weight(

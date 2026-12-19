@@ -4900,6 +4900,42 @@ class TestConvolutionNNCUDA(NNTestCase):
         atol = 5e-3 if dtype == torch.half else 5e-2
         self.assertEqual(gradref, x.grad, atol=atol, rtol=1e-3)
 
+    @skipCUDAIfNoMiopen
+    @largeTensorTest("12GB", "cuda")
+    @serialTest()
+    @parametrize_test("large", ["input", "grad_output"])
+    def test_conv3d_64bit_indexing_weight_grad(self, device, large):
+        dtype = torch.bfloat16
+        # One sample of the large tensor has 128 * 256**3 = 2**31 elements, one
+        # more than INT_MAX, so splitting the batch cannot bring it under INT_MAX
+        # and MIOpen gets the full tensors.
+        big = torch.zeros(1, 128, 256, 256, 256, dtype=dtype, device=device)
+        # The large tensor is zero except for a few small integers and the other
+        # one is +-1, so every partial sum is a small integer that bf16 holds
+        # exactly and the result does not depend on how MIOpen accumulates.
+        idx = torch.randint(big.numel(), (4096,), device=device)
+        big.view(-1)[idx] = torch.randint(-3, 4, (4096,), dtype=dtype, device=device)
+        small = torch.randint(0, 2, (1, 8, 256, 256, 256), dtype=dtype, device=device)
+        small.mul_(2).sub_(1)
+
+        def weight_grad(big):
+            if large == "input":
+                input, grad_output = big, small
+            else:
+                input, grad_output = small, big
+            weight_size = (grad_output.size(1), input.size(1), 3, 3, 3)
+            return F.grad.conv3d_weight(input, weight_size, grad_output, padding=1)
+
+        grad_weight = weight_grad(big)
+        # grad_weight[o, i] depends only on channel o of grad_output and channel
+        # i of input, so the reference concatenates the weight gradients of the
+        # two channel halves of the large tensor; each half fits under INT_MAX.
+        expected = torch.cat(
+            [weight_grad(half) for half in big.chunk(2, dim=1)],
+            dim=1 if large == "input" else 0,
+        )
+        self.assertEqual(grad_weight, expected, atol=0, rtol=0)
+
 
 instantiate_device_type_tests(
     TestConvolutionNNDevice, globals(), allow_mps=True, allow_xpu=True
