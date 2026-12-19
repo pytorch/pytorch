@@ -3420,6 +3420,17 @@
       ]
     }
   ],
+  "GB6100": [
+    {
+      "Gb_type": "Unsupported context manager decorator target",
+      "Context": "Target: {target} in {tx.f_code.co_name} ({tx.f_code.co_filename}:{tx.lineno})",
+      "Explanation": "Dynamo supports decorating Python functions and methods, but cannot trace this target.",
+      "Hints": [
+        "Use the same context manager in a with block around the call.",
+        "It may be possible to write Dynamo tracing rules for this code. Please report an issue to PyTorch if you encounter this graph break often and it is causing performance issues."
+      ]
+    }
+  ],
   "GB0182": [
     {
       "Gb_type": "failed to broadcast when attempting Tensor comparison op",
