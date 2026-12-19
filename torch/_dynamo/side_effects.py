@@ -80,6 +80,7 @@ from .variables.base import (
     ValueMutationNew,
     VariableTracker,
 )
+from .variables.sets import BaseSetVariable
 from .variables.user_defined import FrozenDataClassVariable
 
 
@@ -1117,6 +1118,23 @@ class SideEffects:
     def _get_modified_vars(self) -> list[VariableTracker]:
         return [var for var in self.id_to_variable.values() if self.is_modified(var)]
 
+    def _replays_attrs_on_creation(self, var: VariableTracker) -> bool:
+        # The attribute mutations of these are replayed in codegen_save_tempvars
+        # instead of codegen_update_mutated. Containers are excluded since their
+        # replay also refills their contents.
+        return (
+            isinstance(var.mutation_type, AttributeMutationNew)
+            and isinstance(var, variables.UserDefinedObjectVariable)
+            and not isinstance(
+                var,
+                (
+                    variables.ConstDictVariable,
+                    BaseSetVariable,
+                    variables.BaseListVariable,
+                ),
+            )
+        )
+
     def codegen_save_tempvars(self, cg: PyCodegen) -> None:
         # We must codegen modified VT to their source by default, so that
         # mutation and aliasing are properly accounted for.
@@ -1282,6 +1300,23 @@ class SideEffects:
                         cg.extend_output(
                             [*create_call_method(3), create_instruction("POP_TOP")]
                         )
+
+        # Set the attributes of the new objects now that all of them exist,
+        # before anything else can read the attributes, e.g. the __hash__ calls
+        # made while rebuilding a set of these objects.
+        suffixes: list[list[Instruction]] = []
+        for var in self._get_modified_vars():
+            if self._replays_attrs_on_creation(var):
+                replay_ctx = SideEffectReplayContext(
+                    side_effects=self,
+                    codegen=cg,
+                    var=var,
+                    suffixes=suffixes,
+                    log=lambda var: None,
+                )
+                _codegen_attribute_mutation(replay_ctx)
+        for suffix in reversed(suffixes):
+            cg.extend_output(suffix)
 
         for ctx, args in self.save_for_backward:
             cg(ctx.source)
@@ -1489,6 +1524,11 @@ class SideEffects:
             if not config.replay_side_effects and not isinstance(
                 var.source, TempLocalSource
             ):
+                continue
+
+            if self._replays_attrs_on_creation(var):
+                if self.store_attr_mutations.get(var):
+                    _maybe_log_side_effect(var)
                 continue
 
             ctx = SideEffectReplayContext(
