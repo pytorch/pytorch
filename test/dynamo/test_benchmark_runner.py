@@ -6,6 +6,8 @@ import csv
 import dataclasses
 import functools
 import importlib.metadata
+import itertools
+import json
 import os
 import shutil
 import subprocess
@@ -137,6 +139,36 @@ def _tiny_causal_lm(model_type, **config_overrides):
 
 
 class BenchmarkRunnerTests(TestCase):
+    def test_non_tp_json_preserves_metadata(self):
+        with (
+            tempfile.TemporaryDirectory() as tmp,
+            mock.patch.object(common, "current_name", "model"),
+            mock.patch.object(common, "current_device", "cuda"),
+            mock.patch.object(common, "current_batch_size", 32),
+            mock.patch.object(common, "current_dtype", "float32"),
+            mock.patch.object(common, "current_quantization", ""),
+            mock.patch.object(
+                common, "current_settings", {"batch_size": None, "tp_size": 1}
+            ),
+        ):
+            filename = os.path.join(tmp, "torchbench.csv")
+            common.output_json(
+                filename,
+                ["dev", "name", "batch_size", "speedup"],
+                ["cuda", "model", 32, 1.5],
+            )
+            with open(os.path.join(tmp, "torchbench.json")) as f:
+                (record,) = [json.loads(line) for line in f]
+        self.assertEqual(
+            record["benchmark"]["extra_info"],
+            {"device": "cuda", "quantization": "", "batch_size": None},
+        )
+        self.assertEqual(record["benchmark"]["dtype"], "float32")
+        self.assertEqual(record["model"]["name"], "model")
+        self.assertEqual(
+            record["metric"], {"name": "speedup", "benchmark_values": [1.5]}
+        )
+
     def test_timed_excludes_external_setup(self):
         clock = [0.0]
         queued = [0.0]
@@ -188,12 +220,149 @@ class BenchmarkRunnerTests(TestCase):
             "--hf-inference-mode=decode",
             "--prompt-length=8",
             "--decode-length=8",
+            "--tp-size=2",
         ),
     )
     def test_hf_inference_options_require_huggingface(self, flag):
         args = common.parse_args(["--performance", "--inference", flag])
         with self.assertRaisesRegex(ValueError, "requires the huggingface suite"):
             common.BenchmarkRunner().validate_args(args)
+
+    @parametrize("stream", ("stdout", "stderr"))
+    def test_fatal_worker_exit_survives_flush_failure(self, stream):
+        args = types.SimpleNamespace(tp_size=1)
+        with (
+            mock.patch.object(common, "sys") as streams,
+            mock.patch.object(common, "log"),
+            mock.patch.object(os, "_exit", side_effect=SystemExit(1)) as exit_worker,
+        ):
+            output = getattr(streams, stream)
+            output.flush.side_effect = BrokenPipeError
+            common.exit_on_tensor_parallel_error(args)
+            exit_worker.assert_not_called()
+            args.tp_size = 2
+            with self.assertRaisesRegex(SystemExit, "1"):
+                common.exit_on_tensor_parallel_error(args)
+            output.flush.assert_called_once()
+            exit_worker.assert_called_once_with(1)
+
+    @skipIfTorchDynamo("parse_args is slow to trace")
+    @parametrize("rank, signposts", ((0, 1), (1, 0)))
+    def test_tp_signposts_come_from_rank_zero(self, rank, signposts):
+        args = common.parse_args(["--performance", "--inference", "--tp-size=2"])
+        args.rank = rank
+        with mock.patch.object(common, "open_source_signpost") as signpost:
+            common.output_signpost({"name": "model"}, args, "huggingface")
+        self.assertEqual(signpost.call_count, signposts)
+
+    @skipIfTorchDynamo("speedup_experiment calls set_stance")
+    @torch._dynamo.config.patch(repro_tolerance=1e-4)
+    def test_tp_speedup_row_accounting(self):
+        args = common.parse_args(
+            [
+                "--performance",
+                "--inference",
+                "--backend=eager",
+                "--hf-inference-mode=prefill",
+                "--tp-size=2",
+                "--prompt-length=3",
+                "--iterations-per-run=4",
+                "--repeat=1",
+            ]
+        )
+        args.rank = 0
+        group = object()
+        setup = mock.Mock()
+        model = torch.nn.Identity()
+        inputs = {"input_ids": torch.zeros(2, 3, dtype=torch.long)}
+        with (
+            mock.patch.object(common, "current_batch_size", 2),
+            mock.patch.object(
+                common, "current_settings", {"prompt_length": 3, "decode_length": 0}
+            ),
+            mock.patch.object(common, "output_filename", "results.csv"),
+            mock.patch.object(
+                common, "timed", side_effect=[(4.0, None), (2.0, None)]
+            ) as timed,
+            mock.patch.object(torch._dynamo, "run", side_effect=lambda fn: fn),
+            mock.patch.object(common, "write_outputs") as write,
+            mock.patch("torch._dynamo.utils.compile_times", return_value=([], [])),
+            mock.patch.object(common, "output_signpost"),
+        ):
+            common.speedup_experiment(
+                args,
+                mock.Mock(),
+                model,
+                inputs,
+                compile_forward=True,
+                setup_fn=setup,
+                request_tokens={"input_tokens_per_second": 6},
+                report_eager_latency=True,
+                tp_group=group,
+                compilation_latency=1.0,
+                compression_ratio=1.0,
+                eager_peak_mem=2.0,
+                dynamo_peak_mem=1.5,
+                eager_peak_mem_per_rank=[1.0, 2.0],
+                dynamo_peak_mem_per_rank=[1.5, 1.25],
+            )
+        _, headers, values = write.call_args_list[0].args
+        row = dict(zip(headers, values))
+        identity = headers[3:7]
+        self.assertEqual(identity, list(common.TP_IDENTITY_HEADERS))
+        self.assertEqual([row[header] for header in identity], ["prefill", 2, 3, 0])
+        self.assertEqual(row["abs_latency"], 2000.0)
+        self.assertEqual(row["eager_latency"], 4000.0)
+        # Logical tokens only: 4 requests of 2 x 3 tokens, not multiplied by TP size.
+        self.assertEqual(row["input_tokens_per_second"], 12.0)
+        self.assertEqual(row["eager_peak_mem"], 2.0)
+        self.assertEqual(row["eager_peak_mem_per_rank"], "1.000;2.000")
+        self.assertEqual(row["dynamo_peak_mem_per_rank"], "1.500;1.250")
+        for call in timed.call_args_list:
+            self.assertIs(call.kwargs["group"], group)
+            self.assertIs(call.kwargs["setup_fn"], setup)
+
+    @requires_distributed
+    def test_tp_worker_requires_torchrun(self):
+        with mock.patch.dict(os.environ, {}, clear=True):
+            self.assertFalse(common.is_torchrun_worker())
+            os.environ.update(RANK="0", LOCAL_RANK="0", WORLD_SIZE="2")
+            with self.assertRaisesRegex(ValueError, "requires torchrun"):
+                common.is_torchrun_worker()
+            os.environ["TORCHELASTIC_RUN_ID"] = "test"
+            self.assertTrue(common.is_torchrun_worker())
+            del os.environ["LOCAL_RANK"]
+            with self.assertRaisesRegex(ValueError, "incomplete torchrun"):
+                common.is_torchrun_worker()
+
+    @requires_distributed
+    @skipIfTorchDynamo("parse_args is slow to trace")
+    @parametrize(
+        "env, extra, message",
+        [
+            ({"WORLD_SIZE": "4"}, (), "must equal WORLD_SIZE=4"),
+            ({"LOCAL_WORLD_SIZE": "1"}, (), "single node"),
+            ({}, ("--only=",), "require --only"),
+        ],
+    )
+    def test_tensor_parallel_entry_validation(self, env, extra, message):
+        args = common.parse_args(
+            ["--performance", "--inference", "--tp-size=2", "--only=model", *extra]
+        )
+        env = {
+            "RANK": "0",
+            "LOCAL_RANK": "0",
+            "WORLD_SIZE": "2",
+            "LOCAL_WORLD_SIZE": "2",
+            **env,
+        }
+        with (
+            mock.patch.dict(os.environ, env),
+            mock.patch.object(torch.distributed, "init_process_group") as init,
+            self.assertRaisesRegex(ValueError, message),
+        ):
+            common.tensor_parallel_entry(None, None, args)
+        init.assert_not_called()
 
     @requires_distributed
     def test_diffusion_fsdp_policy_imports_current_model_class(self):
@@ -722,6 +891,15 @@ class TestHuggingFaceLLMPhases(HuggingFaceLLMPhaseTestCase):
             )
         expected_length = prompt_length or 1000
         self.assertEqual(inputs["input_ids"].shape, (3, expected_length))
+        self.assertEqual(
+            runner.get_model_metadata(inputs),
+            {
+                "batch_size": 3,
+                "phase": mode,
+                "prompt_length": expected_length,
+                "decode_length": 128 if mode == "decode" else 0,
+            },
+        )
         if mode == "decode":
             self.assertEqual(inputs["decode_ids"].shape, (3, 128))
             for step in range(3):
@@ -738,6 +916,49 @@ class TestHuggingFaceLLMPhases(HuggingFaceLLMPhaseTestCase):
         with self._mock_pretrained(), mock.patch.object(runner, "validate_model"):
             _, _, _, inputs, _ = runner.load_model("cpu", name, batch_size=2)
         self.assertEqual(inputs["decode_ids"].shape, (2, 5))
+
+    @parametrize(
+        "failing_run, mismatch, status",
+        [
+            (2, None, "eager_1st_run_fail"),
+            (3, None, "eager_2nd_run_fail"),
+            (None, 0, "eager_two_runs_differ"),
+            (4, None, "fail_to_run"),
+            (None, 1, "fail_accuracy"),
+        ],
+    )
+    def test_non_tp_accuracy_failure_status(self, failing_run, mismatch, status):
+        runner = self.huggingface.HuggingfaceRunner()
+        runner.args = self._runner_args()
+        runner.args.performance, runner.args.accuracy = False, True
+        runner.hf_llm = True
+        runner.model_iter_fn = runner.forward_pass
+        model = self._make_model("Llama", "cpu")
+        inputs = {"input_ids": torch.randint(0, 32, (2, 4))}
+        # Runs: fp64 reference, two eager runs, compiled run. Comparisons: the two
+        # eager runs, then compiled against eager.
+        run_n_iterations, same = runner.run_n_iterations, common.same
+        runs, comparisons = itertools.count(1), itertools.count()
+
+        def run(*args, **kwargs):
+            if next(runs) == failing_run:
+                raise RuntimeError("injected failure")
+            return run_n_iterations(*args, **kwargs)
+
+        def compare(*args, **kwargs):
+            return next(comparisons) != mismatch and same(*args, **kwargs)
+
+        with (
+            mock.patch.object(runner, "run_n_iterations", run),
+            mock.patch.object(common, "same", compare),
+            mock.patch.object(common, "current_name", "tiny"),
+            mock.patch.object(common, "current_device", "cpu"),
+            mock.patch.object(common, "write_outputs"),
+            mock.patch.object(common, "output_signpost", return_value=0),
+        ):
+            optimize = functools.partial(torch.compile, backend="eager", fullgraph=True)
+            result = runner.check_accuracy("tiny", model, inputs, optimize, None, None)
+        self.assertEqual(result, status)
 
     def test_generate_workload_after_load(self):
         runner = self.huggingface.HuggingfaceRunner()
@@ -874,12 +1095,21 @@ class TestHuggingFaceLLMPhases(HuggingFaceLLMPhaseTestCase):
             self.assertTrue(os.path.exists(trace))
             with open(os.path.join(tmp, f"speedup_eager_{mode}.csv")) as f:
                 (row,) = csv.DictReader(f)
+            with open(os.path.join(tmp, f"speedup_eager_{mode}.json")) as f:
+                records = [json.loads(line) for line in f]
         # validate_model, eager and compiled warmup, timed runs, and profiled runs.
         # Three decode steps per request need only one extra warmup request.
         expected = [(0, 7)] * 15 if mode == "prefill" else [(7, 10)] * 12
         self.assertEqual(cache_lengths, expected)
         self.assertEqual(row["name"], "Qwen/Qwen3-0.6B")
         self.assertEqual(int(row["batch_size"]), 2)
+        self.assertTrue(records)
+        for record in records:
+            info = record["benchmark"]["extra_info"]
+            self.assertEqual(info["batch_size"], 2)
+            self.assertEqual(info["phase"], mode)
+            self.assertEqual(info["prompt_length"], 7)
+            self.assertEqual(info["decode_length"], 3 if mode == "decode" else 0)
         self.assertGreater(float(row["eager_latency"]), 0)
         column, tokens = {
             "prefill": ("input_tokens_per_second", 7),
@@ -930,6 +1160,162 @@ class TestHuggingFaceLLMPhases(HuggingFaceLLMPhaseTestCase):
             self.assertEqual(setup.call_count, run_forward.call_count)
             log = Path(tmp) / "Qwen_Qwen3-0.6B_eval.txt"
             self.assertIn("aten.", log.read_text())
+
+
+class TestHuggingFaceTensorParallelOptions(HuggingFaceLLMPhaseTestCase):
+    def setUp(self):
+        super().setUp()
+        # Validate as with a CPU-only PyTorch build, where -dcpu TP is allowed.
+        patcher = mock.patch.object(
+            torch.accelerator, "current_accelerator", return_value=None
+        )
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def _tp_args(self, *extra, mode="decode"):
+        return self._runner_args(
+            "--tp-size=2", "--float32", "--disable-cudagraphs", *extra, mode=mode
+        )
+
+    @parametrize(
+        "extra, message",
+        [
+            ("--tp-size=0", "--tp-size must be positive"),
+            ("--device-index=0", "does not support --device-index"),
+            ("--warm-start-latency", "does not support --warm-start-latency"),
+            ("--caching-precompile", "does not support --caching-precompile"),
+            ("--save-model-outputs-to=x", "does not support --save-model-outputs-to"),
+            ("--compare-model-outputs-with=x", "support --compare-model-outputs-with"),
+            ("--diff-branch=x", "does not support --diff-branch"),
+            ("--log-operator-inputs", "does not support --log-operator-inputs"),
+            ("--minify", "does not support --minify"),
+        ],
+    )
+    def test_invalid_tp_options(self, extra, message):
+        runner = self.huggingface.HuggingfaceRunner()
+        with self.assertRaisesRegex(ValueError, message):
+            runner.validate_args(self._tp_args(extra))
+
+    def test_tp_requires_prefill_or_decode(self):
+        runner = self.huggingface.HuggingfaceRunner()
+        with self.assertRaisesRegex(ValueError, "requires --hf-inference-mode"):
+            runner.validate_args(self._tp_args(mode="generate"))
+
+    def test_tp_requires_dtype_and_disabled_cudagraphs(self):
+        runner = self.huggingface.HuggingfaceRunner()
+        args = self._runner_args("--tp-size=2", "--float32")
+        with self.assertRaisesRegex(ValueError, "requires --disable-cudagraphs"):
+            runner.validate_args(args)
+        args = self._runner_args("--tp-size=2", "--disable-cudagraphs")
+        with self.assertRaisesRegex(ValueError, "--bfloat16, --float16, or --float32"):
+            runner.validate_args(args)
+        args = self._tp_args("--backend=cudagraphs")
+        with self.assertRaisesRegex(ValueError, "a backend other than cudagraphs"):
+            runner.validate_args(args)
+
+    @parametrize("mode", ("reduce-overhead", "max-autotune"))
+    def test_tp_rejects_cudagraph_compile_modes(self, mode):
+        runner = self.huggingface.HuggingfaceRunner()
+        args = self._tp_args()
+        # As parse_args resolves --inductor.
+        args.backend, args.inductor = "inductor", True
+        args.devices = ["cuda"]
+        args.inductor_compile_mode = mode
+        args.inductor_config = ["triton.cudagraphs=False"]
+        with self.assertRaisesRegex(ValueError, "re-enable CUDA graphs"):
+            runner.validate_args(args)
+        args.inductor_compile_mode = "max-autotune-no-cudagraphs"
+        with mock.patch.object(torch.cuda, "device_count", return_value=2):
+            runner.validate_args(args)
+
+    @parametrize("use_inductor_flag", (False, True))
+    @parametrize("enabled", ("True", "1"))
+    def test_tp_rejects_cudagraph_config(self, use_inductor_flag, enabled):
+        runner = self.huggingface.HuggingfaceRunner()
+        args = self._tp_args()
+        args.devices = ["cuda"]
+        args.backend, args.inductor = "inductor", use_inductor_flag
+        override = f"triton.cudagraphs={enabled}"
+        args.inductor_config = ["triton.cudagraphs=False", override]
+        with self.assertRaisesRegex(ValueError, "re-enable CUDA graphs"):
+            runner.validate_args(args)
+        args.inductor_config.append("triton.cudagraphs=False")
+        with mock.patch.object(torch.cuda, "device_count", return_value=2):
+            runner.validate_args(args)
+
+    def test_cpu_tp_requires_no_accelerator(self):
+        runner = self.huggingface.HuggingfaceRunner()
+        cuda = torch.device("cuda")
+        with (
+            mock.patch.object(
+                torch.accelerator, "current_accelerator", return_value=cuda
+            ),
+            self.assertRaisesRegex(ValueError, "build without accelerator"),
+        ):
+            runner.validate_args(self._tp_args())
+
+    @parametrize("use_inductor_flag", (False, True))
+    def test_inductor_tp_requires_cuda(self, use_inductor_flag):
+        runner = self.huggingface.HuggingfaceRunner()
+        args = self._tp_args()
+        args.backend, args.inductor = "inductor", use_inductor_flag
+        with self.assertRaisesRegex(ValueError, "Inductor TP requires CUDA/NCCL"):
+            runner.validate_args(args)
+        args.devices = []
+        with (
+            mock.patch.object(torch.cuda, "is_available", return_value=False),
+            self.assertRaisesRegex(ValueError, "Inductor TP requires CUDA/NCCL"),
+        ):
+            runner.validate_args(args)
+        args.devices = ["cuda"]
+        with mock.patch.object(torch.cuda, "device_count", return_value=2):
+            runner.validate_args(args)
+
+    def test_tp_rejects_unusable_devices(self):
+        runner = self.huggingface.HuggingfaceRunner()
+        args = self._tp_args()
+        args.devices = ["cuda"]
+        with (
+            mock.patch.object(torch.cuda, "device_count", return_value=1),
+            self.assertRaisesRegex(ValueError, "needs 2 CUDA devices, found 1"),
+        ):
+            runner.validate_args(args)
+        args.devices = ["xpu"]
+        with self.assertRaisesRegex(ValueError, "supports only -dcuda or -dcpu"):
+            runner.validate_args(args)
+
+    @parametrize("mode", ("prefill", "decode"))
+    def test_tp_result_identity(self, mode):
+        runner = self.huggingface.HuggingfaceRunner()
+        runner.args = self._tp_args(mode=mode)
+        runner.validate_args(runner.args)
+        inputs = {"input_ids": torch.zeros(1, 7, dtype=torch.long)}
+        if mode == "decode":
+            inputs["decode_ids"] = torch.zeros(1, 3, dtype=torch.long)
+        with mock.patch.dict(vars(common)):
+            common.current_settings = None
+            # Rows written without a loaded model record the requested dimensions.
+            identity = common.tensor_parallel_identity(runner.args)[1]
+            self.assertEqual(identity, [mode, 2, None, None])
+            metadata = runner.get_model_metadata(inputs)
+            common.set_current_metadata(runner.args, model_metadata=metadata)
+            identity = common.tensor_parallel_identity(runner.args)[1]
+        self.assertEqual(identity, [mode, 2, 7, 3 if mode == "decode" else 0])
+
+    def test_tp_requires_divisible_heads(self):
+        from benchmarks.dynamo import huggingface_llm_models as llm
+
+        config = types.SimpleNamespace(num_attention_heads=8, num_key_value_heads=2)
+        config.get_text_config = lambda decoder: config
+        with (
+            mock.patch.object(llm.AutoConfig, "from_pretrained", return_value=config),
+            mock.patch.object(llm.AutoModelForCausalLM, "from_pretrained") as load,
+            self.assertRaisesRegex(
+                ValueError, "must divide .* 8 attention heads and 2 KV"
+            ),
+        ):
+            llm.load_tensor_parallel_model("Qwen/Qwen3.5-0.8B", torch.bfloat16, 4)
+        load.assert_not_called()
 
 
 def _cache_tensors(model):
@@ -1254,6 +1640,67 @@ def _tp_device():
     return None
 
 
+@skipIfTorchDynamo("drives the benchmark harness, which calls set_stance")
+@requires_distributed
+@launches_processes
+class TestTensorParallelHarness(MultiProcessTestCase):
+    @property
+    def world_size(self):
+        return 2
+
+    def setUp(self):
+        if not torch.distributed.is_gloo_available():
+            raise unittest.SkipTest("requires Gloo")
+        super().setUp()
+        self._spawn_processes()
+
+    def _init_gloo(self):
+        store = torch.distributed.FileStore(self.file_name, self.world_size)
+        torch.distributed.init_process_group(
+            "gloo", rank=self.rank, world_size=self.world_size, store=store
+        )
+
+    def test_timed_takes_slowest_rank_per_request(self):
+        self._init_gloo()
+        durations = iter([[1.0, 5.0], [4.0, 2.0]][self.rank])
+        clock = [0.0]
+
+        def forward(model, inputs, collect_outputs=False):
+            clock[0] += next(durations)
+
+        barrier = torch.distributed.barrier
+        with (
+            mock.patch.object(common, "synchronize"),
+            mock.patch.object(common, "reset_rng_state"),
+            mock.patch.object(common.time, "perf_counter", new=lambda: clock[0]),
+            mock.patch.object(
+                torch.distributed, "barrier", side_effect=barrier
+            ) as barriers,
+        ):
+            elapsed = common.timed(
+                None,
+                forward,
+                (),
+                times=2,
+                setup_fn=lambda model, inputs: None,
+                group=torch.distributed.group.WORLD,
+            )
+        # max(1, 4) + max(5, 2), rather than either rank's own total.
+        self.assertEqual(elapsed, 9.0)
+        self.assertEqual(barriers.call_count, 2)
+
+    @parametrize(
+        "statuses",
+        (("pass", "fail_accuracy"), ("fail_accuracy", "eager_two_runs_differ")),
+    )
+    def test_agree_on_status_takes_first_failure_in_rank_order(self, statuses):
+        self._init_gloo()
+        runner = common.BenchmarkRunner()
+        runner.args = common.parse_args(["--performance", "--inference", "--tp-size=2"])
+        self.assertEqual(runner.agree_on_status(statuses[self.rank]), "fail_accuracy")
+        self.assertEqual(runner.agree_on_status("pass"), "pass")
+
+
 # Divisible by a TP size of 2, with tied embeddings like the benchmarked checkpoints.
 TP_CONFIG = {
     "hidden_size": 32,
@@ -1477,13 +1924,146 @@ class TestHuggingFaceTensorParallel(MultiProcessTestCase):
         self.assertEqual(tokens.stride(), (1, 4))
         self.assertEqual(*self._gather(tokens))
 
+    def test_tp_accuracy_outcomes_agree(self, device):
+        device = self._init_process_group(device)
+        runner = _import_huggingface().HuggingfaceRunner()
+        runner.args = common.parse_args(
+            [
+                f"-d{device}",
+                "--accuracy",
+                "--inference",
+                "--float32",
+                "--backend=eager",
+                "--hf-inference-mode=prefill",
+                "--tp-size=2",
+                "--disable-cudagraphs",
+            ]
+        )
+        runner.hf_llm = True
+        runner.model_iter_fn = runner.forward_pass
+        with self._checkpoint("Llama") as path:
+            model, inputs = self._load(path, device, "prefill")
+        weight = model.model.model.layers[0].self_attn.q_proj.weight
+        original_weight = weight.detach().clone()
+
+        def check_accuracy():
+            with (
+                mock.patch.object(common, "current_name", "tiny"),
+                mock.patch.object(common, "current_device", device),
+                mock.patch.object(common, "write_outputs"),
+                mock.patch.object(common, "output_signpost", return_value=0),
+            ):
+                return runner.check_accuracy(
+                    "tiny",
+                    model,
+                    inputs,
+                    functools.partial(torch.compile, backend="eager", fullgraph=True),
+                    None,
+                    None,
+                )
+
+        self.assertEqual(check_accuracy(), "pass")
+        # The fp64 reference cast the shared shards; check_accuracy casts them back.
+        self.assertEqual(weight.dtype, torch.float32)
+        self.assertEqual(weight, original_weight, atol=0, rtol=0)
+
+        # Only rank 1 sees an accuracy mismatch, yet both ranks report it.
+        same = common.same
+        comparisons = iter(range(100))
+
+        def mismatch_on_rank_1(*args, **kwargs):
+            is_compiled_comparison = next(comparisons) == 1
+            if self.rank == 1 and is_compiled_comparison:
+                return False
+            return same(*args, **kwargs)
+
+        with mock.patch.object(common, "same", mismatch_on_rank_1):
+            self.assertEqual(check_accuracy(), "fail_accuracy")
+
+
+@skipIfTorchDynamo("checks benchmark result files")
+class TestTensorParallelResults(TestCase):
+    @parametrize("mode", ("prefill", "decode"))
+    @parametrize("tp_size", (1, 2))
+    def test_json_result_identity_and_metrics(self, mode, tp_size):
+        args = common.parse_args(
+            [
+                "--performance",
+                "--inference",
+                "--float32",
+                f"--tp-size={tp_size}",
+                f"--hf-inference-mode={mode}",
+            ]
+        )
+        metrics = {
+            "speedup": 1.5,
+            "abs_latency": 2.0,
+            "eager_peak_mem_per_rank": "1.000;2.000",
+            "dynamo_peak_mem_per_rank": "0.500;1.500",
+        }
+        decode_length = 128 if mode == "decode" else 0
+        metadata = {
+            "batch_size": 4,
+            "phase": mode,
+            "prompt_length": 1000,
+            "decode_length": decode_length,
+        }
+        with (
+            tempfile.TemporaryDirectory() as tmp,
+            mock.patch.dict(vars(common)),
+        ):
+            common.set_current_metadata(args, model_metadata=metadata)
+            # Accuracy fallback can enable cosine comparison after model loading.
+            args.cosine = True
+            common.current_name = "Qwen/Qwen3-0.6B"
+            common.current_device = "cuda"
+            common.current_batch_size = 4
+            filename = os.path.join(tmp, "results.csv")
+            headers = ["dev", "name", "batch_size"]
+            identity = ["cuda", common.current_name, 4]
+            if tp_size > 1:
+                headers += common.TP_IDENTITY_HEADERS
+                identity += [mode, tp_size, 1000, decode_length]
+            common.output_json(
+                filename,
+                [*headers, *metrics],
+                [*identity, *metrics.values()],
+            )
+            with open(os.path.join(tmp, "results.json")) as f:
+                records = [json.loads(line) for line in f]
+        names = [record["metric"]["name"] for record in records]
+        self.assertEqual(names, list(metrics))
+        for record in records:
+            self.assertEqual(record["model"]["name"], "Qwen/Qwen3-0.6B")
+            self.assertEqual(record["benchmark"]["dtype"], "float32")
+            info = record["benchmark"]["extra_info"]
+            self.assertEqual(info["device"], "cuda")
+            self.assertTrue(info["cosine"])
+            self.assertEqual(info["batch_size"], 4)
+            self.assertEqual(info["phase"], mode)
+            if tp_size > 1:
+                self.assertEqual(info["tp_size"], tp_size)
+            else:
+                self.assertNotIn("tp_size", info)
+            self.assertEqual(info["prompt_length"], 1000)
+            self.assertEqual(info["decode_length"], decode_length)
+            metric = record["metric"]
+            value = metrics[metric["name"]]
+            expected = {"benchmark_values": [value]}
+            if isinstance(value, str):
+                expected = {"extra_info": expected}
+            self.assertEqual(metric, {"name": metric["name"], **expected})
+
 
 instantiate_parametrized_tests(BenchmarkRunnerTests)
 instantiate_parametrized_tests(TestHuggingFaceLLMPerformance)
 instantiate_parametrized_tests(TestHuggingFaceLLMPhases)
+instantiate_parametrized_tests(TestHuggingFaceTensorParallelOptions)
+instantiate_parametrized_tests(TestTensorParallelHarness)
 instantiate_device_type_tests(
     TestHuggingFaceTensorParallel, globals(), only_for=("cpu", "cuda")
 )
+instantiate_parametrized_tests(TestTensorParallelResults)
 instantiate_device_type_tests(
     TestHuggingFaceLLMPhasesDevice, globals(), only_for=("cpu", "cuda")
 )
