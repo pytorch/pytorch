@@ -143,8 +143,9 @@ class NoTritonConfigsError(RuntimeError):
     pass
 
 
-# No compiled config could be loaded, even with pipelining disabled. Not a
-# NoTritonConfigsError, which benchmark fusion takes to mean the fusion is invalid.
+# No compiled config could be loaded, even with pipelining disabled or smaller
+# reduction blocks. Not a NoTritonConfigsError, which benchmark fusion takes to mean
+# the fusion is invalid.
 class NoTritonLaunchersError(RuntimeError):
     pass
 
@@ -159,6 +160,13 @@ _PINNED_CONFIG_ERRORS = (
     torch.cuda.OutOfMemoryError,
     IntelGPUError,
 )
+
+# Errors that rule out one config at compile time; the other configs are still tried.
+_CONFIG_COMPILE_ERRORS = (OutOfResources, PTXASError, IntelGPUError)
+
+# A config running out of a resource such as shared memory, which the retries in
+# _make_launchers try to avoid.
+_OUT_OF_RESOURCES_ERRORS = (OutOfResources, torch.cuda.OutOfMemoryError)
 
 
 def _should_enable_triton_debug_asserts(inductor_meta: InductorMeta) -> bool:
@@ -729,6 +737,9 @@ class CachingAutotuner(KernelInterface):
 
     # Set for a pinned kernel: builds it unpinned, for the configs to fall back to.
     fallback: Callable[[], CachingAutotuner] | None = None
+    # Rebuilds the kernel from source once fn.fn was dropped for pickling. None
+    # when the kernel cannot be rebuilt, as when torch.compiler.precompile froze it.
+    _reload_kernel: Callable[[], CachingAutotuner] | None = None
     # The state set after __init__ that falling back keeps, rather than taking the
     # unpinned instance's: the held lock, and the launch a lazy precompile from run()
     # is part of.
@@ -1059,7 +1070,7 @@ class CachingAutotuner(KernelInterface):
         for c in self.configs:
             try:
                 compile_results.append(self._precompile_config(c))
-            except (OutOfResources, PTXASError, IntelGPUError) as e:
+            except _CONFIG_COMPILE_ERRORS as e:
                 exc_msg = f"{type(e).__name__}: {e}"
         if len(compile_results) == 0:
             raise NoTritonConfigsError(f"No valid triton configs. {exc_msg}")
@@ -1279,6 +1290,60 @@ class CachingAutotuner(KernelInterface):
         self.compile_results = [result]
         return result.make_launcher()
 
+    def compile_with_smaller_rblock(self, config) -> LauncherType | None:
+        """
+        Looped reductions choose their reduction blocks at runtime. When no
+        config can launch because it runs out of a resource (e.g. tensor
+        descriptor tiles staged in shared memory), recompile `config` with its
+        largest reduction block that can still shrink halved, until a launcher is
+        created. On success this replaces `compile_results` and returns the
+        launcher; it returns None when it does not apply or no candidate
+        launches. Must run under the caller's DeviceGuard.
+        """
+        # Deterministic and strict reductions must keep their reduction order.
+        if (
+            self.heuristic_type != HeuristicType.REDUCTION
+            or self.deterministic_mode
+            or "strict_reduction_rblock" in self.inductor_meta
+        ):
+            return None
+        from torch.compiler._no_compile import is_compilation_forbidden
+
+        # Precompile serving must not compile new configs.
+        frozen = self.fn.fn is None and self._reload_kernel is None
+        if frozen or is_compilation_forbidden():
+            return None
+        cfg = config
+        while True:
+            rblock_names = [
+                name
+                for name, value in cfg.kwargs.items()
+                if "BLOCK" in name
+                and prefix_is_reduction(name.lower())
+                and not self.coordesc_tuner.value_too_small(name, value // 2)
+            ]
+            if not rblock_names:
+                return None
+            largest = max(rblock_names, key=cfg.kwargs.__getitem__)
+            cfg = copy.deepcopy(cfg)
+            cfg.kwargs[largest] //= 2
+            log.debug("Out of resources; trying %s=%d", largest, cfg.kwargs[largest])
+            self._ensure_kernel_loaded()
+            try:
+                result = self._precompile_config(cfg)
+            except _CONFIG_COMPILE_ERRORS:
+                continue
+            launcher, exc = self._make_launcher(result)
+            if launcher is not None:
+                self.compile_results = [result]
+                return launcher
+            log.debug("Launching %s failed: %s", cfg, exc)
+            out_of_resources = isinstance(exc, _OUT_OF_RESOURCES_ERRORS)
+            # A live exception would pin this frame and its callers until cyclic GC.
+            exc = None
+            if not out_of_resources:
+                return None
+
     def _make_launcher(
         self, compile_result: _KernelCompileResult
     ) -> tuple[LauncherType, None] | tuple[None, Exception]:
@@ -1319,8 +1384,9 @@ class CachingAutotuner(KernelInterface):
                 if len(launchers) == 0:
                     result = self.compile_results[-1]
                     config = result.config
+                    out_of_resources = isinstance(exc, _OUT_OF_RESOURCES_ERRORS)
                     if (
-                        isinstance(exc, (OutOfResources, torch.cuda.OutOfMemoryError))
+                        out_of_resources
                         and (
                             config.num_stages > 1
                             or config.kwargs.get("NUM_STAGES", 1) > 1
@@ -1329,6 +1395,11 @@ class CachingAutotuner(KernelInterface):
                     ):
                         log.debug("Retrying with num_stages=1 after: %s", exc)
                         self.launchers = [self.compile_by_disabling_pipelining(config)]
+                        return
+                    if out_of_resources and (
+                        launcher := self.compile_with_smaller_rblock(config)
+                    ):
+                        self.launchers = [launcher]
                         return
                     raise NoTritonLaunchersError(
                         f"No valid triton configs. {type(exc).__name__}: {exc}"
@@ -1374,10 +1445,8 @@ class CachingAutotuner(KernelInterface):
         callback. No-op when the function is already present.
         """
         if self.fn.fn is None:
-            if not hasattr(self, "_reload_kernel"):
-                raise AssertionError("_reload_kernel attribute not set")
-            if not callable(self._reload_kernel):
-                raise AssertionError("_reload_kernel must be callable")
+            if self._reload_kernel is None:
+                raise AssertionError("_reload_kernel must be set")
             self.fn = self._reload_kernel().fn
 
     def prepare_for_pickle(self) -> tuple[Any, ...]:
@@ -2492,13 +2561,7 @@ class CachingAutotuner(KernelInterface):
             from torch._inductor.codegen.cuda import compile_utils as cuda_compile_utils
 
             cuda_arch = cuda_compile_utils._aoti_cuda_target_arch()
-            if inductor_config.cuda.arch is not None:
-                target_cc = cuda_compile_utils._cuda_arch_number(cuda_arch)
-                device_cc = cuda_compile_utils._cuda_arch_number(
-                    str(self.device_props.cc)
-                )
-                if target_cc == device_cc:
-                    target_cc = None
+            target_cc = cuda_compile_utils._aoti_recompile_cc(self.device_props.cc)
 
         if target_cc is not None:
             # Autotuning must run kernels compiled for the actual GPU, but AOTI
@@ -2817,7 +2880,14 @@ class CachingAutotuner(KernelInterface):
         return ret
 
     def _pre_launch(self, launcher, *args, stream, **kwargs):
-        """Pre-launch instrumentation: param/tensor dumping and profiler context entry."""
+        """Pre-launch instrumentation: param/tensor dumping and profiler context entry.
+
+        run calls it right before the launch it makes itself, outside the fast path
+        (except in interpret mode), once precompile, autotuning, and combo and
+        coordinate descent tuning have settled on ``launcher``, and with the args
+        that launch gets. A plugin that launches from pre_autotune calls it too
+        (see pre_autotune). Callers must pair it with ``_post_launch`` in a
+        ``finally`` block."""
         if self.dump_launch_params:
             new_args, grid = self._interpret_args_grid(args, launcher.config)
             _dump_launch_params(new_args, kwargs, launcher, self.fn.__name__, grid)
@@ -3989,6 +4059,10 @@ def end_graph(output_file):
 
 
 class DebugAutotuner(CachingAutotuner):
+    """The autotuner under profile_bandwidth. It launches kernels as CachingAutotuner
+    does. A kernel that profile_bandwidth_regex selects is also timed once, before
+    its first launch, and every call reports that timing to collected_calls."""
+
     def __init__(
         self,
         *args,
@@ -4001,62 +4075,68 @@ class DebugAutotuner(CachingAutotuner):
         self.with_profiler = with_profiler
         self.with_bandwidth_info = with_bandwidth_info
         super().__init__(*args, **kwargs)
+        # Set before the first launch: whether the kernel's name has been checked
+        # against the regex, and its timing if the regex selects it.
+        self.bandwidth_checked = False
         self.cached = None
 
     def run(self, *args, stream, **kwargs):
         if not self.with_bandwidth_info:
-            super().run(*args, stream=stream, **kwargs, benchmark_run=True)
-            return
-        else:
-            possible_names = _find_names(self)
-            if possible_names:
-                kernel_name = f"{max(possible_names, key=len)}"
-            else:
-                # In the AOTI lazy compile path, the CachingAutotuner is not
-                # bound to a module-level name, so _find_names returns empty.
-                # Fall back to the kernel name recorded in inductor_meta.
-                kernel_name = self.inductor_meta.get("kernel_name") or self.fn.__name__
-            if not re.match(self.regex_filter, kernel_name):
-                return
-            if len(self.launchers) != 1:
-                if len(self.launchers) == 0:
-                    start_time = time.time_ns()
-                    self.precompile()
-                    self.precompile_time_taken_ns = time.time_ns() - start_time
-                if len(self.launchers) > 1:
-                    self.autotune_to_one_config(*args, **kwargs)
-            (launcher,) = self.launchers
+            return super().run(*args, stream=stream, **kwargs, benchmark_run=True)
+        result = super().run(*args, stream=stream, **kwargs)
+        if self.cached is not None:
+            collected_calls.append(self.cached)
+        return result
 
-            if launcher.store_cubin:
-                if self.device_props.type == "cpu":
-                    self.save_cpu_kernel(launcher)
-                else:
-                    self.save_gpu_kernel(stream, launcher)
+    def _pre_launch(self, launcher, *args, stream, **kwargs):
+        # See CachingAutotuner._pre_launch for when run calls this.
+        # A pre_autotune plugin may launch before tuning has settled on one launcher.
+        settled = len(self.launchers) == 1
+        if self.with_bandwidth_info and settled and not self.bandwidth_checked:
+            kernel_name = self._kernel_name()
+            if re.match(self.regex_filter, kernel_name):
+                self.cached = self._measure_bandwidth(
+                    launcher, kernel_name, *args, **kwargs
+                )
+            self.bandwidth_checked = True
+        super()._pre_launch(launcher, *args, stream=stream, **kwargs)
 
-            if self.cached is None:
-                ms = self.bench(launcher, *args, with_profiler=self.with_profiler)
-                num_in_out_ptrs = len(
-                    [
-                        arg_name
-                        for arg_name in self.fn.arg_names
-                        if arg_name.startswith("in_out_ptr")
-                    ]
-                )
-                num_gb = self.inductor_meta.get("kernel_num_gb", None)
-                if num_gb is None:
-                    num_gb = get_num_bytes(*args, num_in_out_args=num_in_out_ptrs) / 1e9
-                gb_per_s = num_gb / (ms / 1e3)
-                self.cached = ms, num_gb, gb_per_s, kernel_name
-                collected_calls.append((ms, num_gb, gb_per_s, kernel_name))
-                log.info(
-                    "%s",
-                    create_bandwidth_info_str(
-                        ms, num_gb, gb_per_s, suffix=f" \t {kernel_name}"
-                    ),
-                )
-            else:
-                # in AOTI, we will call the kernel and its timing info has been cached already
-                collected_calls.append(self.cached)
+    def _kernel_name(self) -> str:
+        possible_names = _find_names(self)
+        if possible_names:
+            return f"{max(possible_names, key=len)}"
+        # In the AOTI lazy compile path, the CachingAutotuner is not bound to a
+        # module-level name, so _find_names returns empty. Fall back to the kernel
+        # name recorded in inductor_meta.
+        return self.inductor_meta.get("kernel_name") or self.fn.__name__
+
+    def _measure_bandwidth(self, launcher, kernel_name, /, *args, **kwargs):
+        ms = self.bench(launcher, *args, with_profiler=self.with_profiler, **kwargs)
+        # bench zeroes the reset_to_zero args and launches into them. Zero them again
+        # for the real launch, as benchmark_all_configs does after autotuning. Unlike
+        # cloning and restoring around bench, this also zeroes a non-zero buffer when
+        # tuning did not run (1 config or cache hit), but passing a non-zero buffer to
+        # reset_to_zero already violates Triton's contract and diverges across autotune
+        # cache hits and misses.
+        self.reset_to_zero_args(*args, **kwargs)
+        num_in_out_ptrs = len(
+            [
+                arg_name
+                for arg_name in self.fn.arg_names
+                if arg_name.startswith("in_out_ptr")
+            ]
+        )
+        num_gb = self.inductor_meta.get("kernel_num_gb", None)
+        if num_gb is None:
+            num_gb = get_num_bytes(*args, num_in_out_args=num_in_out_ptrs) / 1e9
+        gb_per_s = num_gb / (ms / 1e3)
+        log.info(
+            "%s",
+            create_bandwidth_info_str(
+                ms, num_gb, gb_per_s, suffix=f" \t {kernel_name}"
+            ),
+        )
+        return ms, num_gb, gb_per_s, kernel_name
 
 
 def hash_configs(configs: list[Config]):
@@ -5321,12 +5401,15 @@ def is_deterministic_mode(inductor_meta: Mapping[str, Any]) -> bool:
 def _add_extra_autotune_configs(
     configs: list[Config], size_hints: dict[str, int], inductor_meta: InductorMeta
 ) -> list[Config]:
-    """Append the configs from InductorChoices.extra_kernel_configs, except in
-    deterministic mode. Block sizes are clamped to the size hints; configs that
-    can't launch are dropped."""
+    """Append the configs from InductorChoices.extra_kernel_configs, or use them
+    instead if one that can launch has "replace" set, except in deterministic
+    mode. Block sizes are clamped to the size hints; configs that can't launch
+    are dropped, and if none is left the generated configs are kept. As for
+    generated configs, waves_per_eu is only passed to Triton on ROCm."""
     if is_deterministic_mode(inductor_meta):
         return configs
     extra = []
+    replace = False
     for kwargs in inductor_meta.get("extra_autotune_configs", ()):
         blocks = {}
         for name, size in kwargs.items():
@@ -5344,8 +5427,14 @@ def _add_extra_autotune_configs(
         ):
             continue
         triton_kwargs = {f"{p.upper()}BLOCK": n for p, n in blocks.items()}
+        if torch.version.hip and "waves_per_eu" in kwargs:
+            triton_kwargs["waves_per_eu"] = kwargs["waves_per_eu"]
         num_warps, num_stages = kwargs["num_warps"], kwargs["num_stages"]
         extra.append(Config(triton_kwargs, num_warps=num_warps, num_stages=num_stages))
+        if kwargs.get("replace"):
+            replace = True
+    if replace:
+        return unique_configs(extra)
     return unique_configs(configs + extra) if extra else configs
 
 
@@ -6011,9 +6100,10 @@ def foreach(
     configs = []
 
     # Naive autotuning path for num_warps
-    if not (
-        inductor_meta.get("max_autotune") or inductor_meta.get("max_autotune_pointwise")
-    ):
+    max_autotune_foreach = inductor_meta.get("max_autotune_foreach")
+    if max_autotune_foreach is None:
+        max_autotune_foreach = inductor_meta.get("max_autotune_pointwise")
+    if not (inductor_meta.get("max_autotune") or max_autotune_foreach):
         configs.append(triton.Config({}, num_stages=1, num_warps=8))
     else:
         for warps in [1, 2, 4, 8]:
