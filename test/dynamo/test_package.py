@@ -4,6 +4,7 @@ import builtins
 import collections
 import contextlib
 import dataclasses
+import enum
 import functools
 import gc
 import importlib
@@ -279,6 +280,11 @@ def _dispatch(y, opaque_layers):
     for _ in range(opaque_layers):
         y = _opaque(y)
     return y.sin()
+
+
+class _Schedule(enum.Enum):
+    WARMUP = 0
+    STEADY = 1
 
 
 @dataclasses.dataclass
@@ -987,6 +993,51 @@ print(eval(f"bbmod.{name}.{path}") is code)
         out = torch.compile(fn, backend="inductor")(*rank1_args)
         self.assertEqual(out, x[2:])
         self.assertEqual(torch._dynamo.utils.counters["frames"]["total"], compiles + 1)
+
+    @parametrize("caching_precompile_at_save", (False, True))
+    def test_caching_precompile_restore_builds_guards_once(
+        self, caching_precompile_at_save
+    ):
+        # The restore keeps the saved guards as they are: it builds them once,
+        # and an ID_MATCH guard kept by a save without caching_precompile still
+        # rejects a different enum member.
+        def fn(x, mode):
+            return x + 1 if mode is _Schedule.WARMUP else x - 1
+
+        x = torch.randn(4)
+        with torch._dynamo.config.patch(caching_precompile=caching_precompile_at_save):
+            package = CompilePackage(fn)
+            torch._dynamo.optimize(backend="eager", package=package)(fn)(
+                x, _Schedule.WARMUP
+            )
+        package, backends = self._reload_eager_package(
+            fn, package, package.cached_backends
+        )
+
+        builds = []
+        build_guards = CheckFunctionManager.build_guards
+
+        def counted(cfm, *args, **kwargs):
+            builds.append(None)
+            return build_guards(cfm, *args, **kwargs)
+
+        with (
+            torch._dynamo.config.patch(caching_precompile=True),
+            patch.object(CheckFunctionManager, "build_guards", counted),
+        ):
+            compiled_fn = torch._dynamo.optimize(package=package)(fn)
+            package.install(backends)
+            self.addCleanup(package.uninstall)
+            with torch.compiler.set_stance("fail_on_recompile"):
+                self.assertEqual(
+                    compiled_fn(x, _Schedule.WARMUP), fn(x, _Schedule.WARMUP)
+                )
+                with self.assertRaisesRegex(RuntimeError, "fail_on_recompile"):
+                    compiled_fn(torch.randn(5), _Schedule.WARMUP)
+                if not caching_precompile_at_save:
+                    with self.assertRaisesRegex(RuntimeError, "fail_on_recompile"):
+                        compiled_fn(x, _Schedule.STEADY)
+        self.assertEqual(len(builds), 1)
 
     def test_partial_guard_does_not_create_partial_dict(self):
         # Pickling the guards must not create a guarded partial's __dict__:
