@@ -22,7 +22,11 @@ from torch.distributed.tensor.debug import CommDebugMode
 from torch.nn import functional as F
 from torch.testing._internal.common_cuda import with_tf32_off
 from torch.testing._internal.common_distributed import run_subtests
-from torch.testing._internal.common_utils import run_tests
+from torch.testing._internal.common_utils import (
+    instantiate_parametrized_tests,
+    parametrize,
+    run_tests,
+)
 from torch.testing._internal.distributed._tensor.common_dtensor import (
     create_local_tensor_test_class,
     DTensorContinuousTestBase,
@@ -110,7 +114,10 @@ class _ConvolutionRedistributeMixin:
         conv = (F.conv1d, F.conv2d, F.conv3d)[x.ndim - 3]
         if transposed:
             conv = F.conv_transpose1d
-        b = torch.randn(w.shape[int(transposed)], device=self.device_type)
+        # Integer values keep every fp32 sum exact, so gradients reduced from
+        # per-rank Partial values match the reference in any summation order.
+        x, w = x.round(), w.round()
+        b = torch.randn(w.shape[int(transposed)], device=self.device_type).round()
         refs = [t.detach().clone().requires_grad_() for t in (x, w, b)]
         ref_out = conv(*refs, **kw)
 
@@ -128,7 +135,7 @@ class _ConvolutionRedistributeMixin:
         self.assertEqual(out.placements, tuple(out_placements))
         self._check_dtensor(out, ref_out)
 
-        grad = torch.randn_like(ref_out)
+        grad = torch.randn_like(ref_out).round()
         grad_dt = distribute_tensor(grad, mesh, out.placements)
         with CommDebugMode() as comm_mode:
             out.backward(grad_dt)
@@ -422,14 +429,14 @@ class DistConvolutionOpsTest(_ConvolutionRedistributeMixin, DTensorContinuousTes
     def test_convolution_last_dim_shard(self):
         run_subtests(
             self,
-            {"conv_dim": [1, 2, 3]},
+            {"conv_dim": [1, 2, 3], "width": [16, 15]},
             self._test_convolution_last_dim_shard,
         )
 
-    def _test_convolution_last_dim_shard(self, conv_dim):
+    def _test_convolution_last_dim_shard(self, conv_dim, width):
         device_mesh = self.build_device_mesh()
         conv_cls = (nn.Conv1d, nn.Conv2d, nn.Conv3d)[conv_dim - 1]
-        spatial_shape = (8,) * (conv_dim - 1) + (16,)
+        spatial_shape = (8,) * (conv_dim - 1) + (width,)
         kernel_size = (3,) * (conv_dim - 1) + (4,)
         stride = (1,) * (conv_dim - 1) + (4,)
         padding = (1,) * (conv_dim - 1) + (0,)
@@ -592,6 +599,69 @@ class DistConvolutionOpsTest(_ConvolutionRedistributeMixin, DTensorContinuousTes
                 else:
                     with self.assertRaisesRegex(ValueError, "same mesh"):
                         op(grad_dt, x_dt, w_dt, *args)
+
+    @with_tf32_off
+    @with_comms
+    def test_convolution_out_last_dim_shard(self):
+        device_mesh = self.build_device_mesh()
+        weight = torch.randn(5, 3, 1, 4, device=self.device_type)
+        w_dt = distribute_tensor(weight, device_mesh, [Replicate()])
+        conv_args = ([1, 4], [0, 0], [1, 1], False, [0, 0], 1)
+
+        def conv_out(width, out_placement):
+            x = torch.randn(2, 3, 4, width, device=self.device_type)
+            expected = torch.convolution(x, weight, None, *conv_args)
+            zeros = torch.zeros_like(expected)
+            out = distribute_tensor(zeros, device_mesh, [out_placement])
+            x_dt = distribute_tensor(x, device_mesh, [Shard(3)])
+            torch.ops.aten.convolution.out(x_dt, w_dt, None, *conv_args, out=out)
+            self.assertEqual(out.placements, (out_placement,))
+            self.assertEqual(out.full_tensor(), expected)
+
+        # Width 15 shards into [8, 7], producing output shards [2, 1].
+        conv_out(16, Shard(3))
+        conv_out(15, Shard(3))
+        conv_out(31, Shard(3))
+        with self.assertRaisesRegex(RuntimeError, "no valid sharding strategy"):
+            conv_out(18, Shard(3))
+        conv_out(18, Replicate())
+        with self.assertRaisesRegex(RuntimeError, "no valid sharding strategy"):
+            conv_out(7, Shard(3))
+        conv_out(7, Replicate())
+
+    @with_tf32_off
+    @with_comms
+    @parametrize("width", [16, 15])
+    def test_convolution_backward_out_last_dim_shard(self, width):
+        mesh = self.build_device_mesh()
+        x = torch.randn(2, 3, 4, width, device=self.device_type)
+        weight = torch.randn(5, 3, 1, 4, device=self.device_type)
+        conv_args = ([1, 4], [0, 0], [1, 1], False, [0, 0], 1)
+        grad = torch.randn_like(torch.convolution(x, weight, None, *conv_args))
+        args = (grad, x, weight, [5], *conv_args, [True, True, True])
+        expected = torch.ops.aten.convolution_backward.default(*args)
+        grad_dt = distribute_tensor(grad, mesh, [Shard(3)])
+        x_dt = distribute_tensor(x, mesh, [Shard(3)])
+        weight_dt = distribute_tensor(weight, mesh, [Replicate()])
+        outs = (
+            distribute_tensor(torch.zeros_like(x), mesh, [Shard(3)]),
+            DTensor.from_local(torch.zeros_like(weight), mesh, [Partial("sum")]),
+            DTensor.from_local(torch.zeros_like(expected[2]), mesh, [Partial("sum")]),
+        )
+        with CommDebugMode() as comm:
+            result = torch.ops.aten.convolution_backward.out(
+                grad_dt,
+                x_dt,
+                weight_dt,
+                *args[3:],
+                out0=outs[0],
+                out1=outs[1],
+                out2=outs[2],
+            )
+        self.assertEqual(comm.get_total_counts(), 0)
+        for actual, out, reference in zip(result, outs, expected):
+            self.assertIs(actual, out)
+            self.assertEqual(actual.full_tensor(), reference)
 
     @with_comms
     def test_conv2d_module_no_bias(self):
@@ -803,6 +873,8 @@ class DistConvolutionCompileTest(DTensorTestBase):
         # Verify numerical correctness
         self.assertEqual(result_compiled.to_local(), result_eager.to_local())
 
+
+instantiate_parametrized_tests(DistConvolutionOpsTest)
 
 DistConvolutionOpsTestWithLocalTensor = create_local_tensor_test_class(
     DistConvolutionOpsTest,
