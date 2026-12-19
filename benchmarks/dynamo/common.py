@@ -2513,6 +2513,7 @@ class BenchmarkRunner:
                 ):
                     is_same = False
             except Exception:
+                exit_on_tensor_parallel_error(self.args)
                 # Sometimes torch.allclose may throw RuntimeError
                 is_same = False
 
@@ -2662,6 +2663,7 @@ class BenchmarkRunner:
                     ):
                         run_passed = False
                 except Exception:
+                    exit_on_tensor_parallel_error(self.args)
                     # Sometimes torch.allclose may throw RuntimeError
                     run_passed = False
 
@@ -4202,7 +4204,18 @@ def tensor_parallel_backend(args):
 
 
 def is_torchrun_worker():
-    return all(key in os.environ for key in ("RANK", "LOCAL_RANK", "WORLD_SIZE"))
+    # A failing worker relies on torchrun to terminate its peers. Never start
+    # independent drivers inside a different launcher's worker group.
+    if not torch.distributed.is_available():
+        raise ValueError("--tp-size requires a build with distributed support")
+    keys = ("RANK", "LOCAL_RANK", "WORLD_SIZE")
+    if torch.distributed.is_torchelastic_launched():
+        if not all(key in os.environ for key in keys):
+            raise ValueError("incomplete torchrun rank environment")
+        return True
+    if any(key in os.environ for key in keys):
+        raise ValueError("--tp-size requires torchrun when rank variables are set")
+    return False
 
 
 def tensor_parallel_entry(runner, original_dir, args):

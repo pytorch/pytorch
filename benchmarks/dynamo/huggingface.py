@@ -484,6 +484,16 @@ class HuggingfaceRunner(BenchmarkRunner):
             )
 
         unsupported = []
+        # The timer synchronizes one current device for the entire run.
+        if args.devices and len(args.devices) > 1:
+            unsupported.append("multiple --devices")
+        elif args.devices and args.devices[0] not in (
+            "cpu",
+            "cuda",
+            "xpu",
+            torch._C._get_privateuse1_backend_name(),
+        ):
+            unsupported.append(f"--device={args.devices[0]}")
         for flag in (
             "amp",
             "aot_precompile",
@@ -500,6 +510,7 @@ class HuggingfaceRunner(BenchmarkRunner):
             "multiprocess",
             "optimus",
             "quantization",
+            "randomize_input",
             "recompile_profiler",
             "tolerance",
             "trace_on_xla",
@@ -513,6 +524,8 @@ class HuggingfaceRunner(BenchmarkRunner):
             raise ValueError(
                 f"--hf-inference-mode={mode} does not support " + ", ".join(unsupported)
             )
+        if args.performance and args.repeat <= 0:
+            raise ValueError("--repeat must be positive")
         if args.iterations_per_run <= 0:
             raise ValueError(f"--iterations-per-run must be positive for {mode}")
         if args.backend is None:
@@ -538,8 +551,6 @@ class HuggingfaceRunner(BenchmarkRunner):
         ]
         if should_diff_branch(args):
             unsupported.append("--diff-branch")
-        if args.devices and len(args.devices) > 1:
-            unsupported.append("multiple --devices")
         if unsupported:
             raise ValueError("--tp-size does not support " + ", ".join(unsupported))
         cudagraphs = False
@@ -571,8 +582,9 @@ class HuggingfaceRunner(BenchmarkRunner):
             tokens = example_inputs[phase.tokens_input].numel()
             # Warm up at least five compiled forwards including the measured
             # request. A single decode request usually covers them all.
-            decode_ids = example_inputs.get("decode_ids")
-            steps = decode_ids.size(1) if decode_ids is not None else 1
+            steps = (
+                example_inputs[phase.steps_input].size(1) if phase.steps_input else 1
+            )
             return BenchmarkWorkload(
                 phase.iter_fn,
                 setup_fn=phase.setup_fn,
