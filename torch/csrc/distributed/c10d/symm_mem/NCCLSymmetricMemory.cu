@@ -22,6 +22,7 @@
 #endif
 #include <c10/cuda/CUDAGuard.h>
 #include <c10/util/error.h>
+#include <memory>
 #include <mutex>
 #include <c10/util/flat_hash_map.h>
 #include <c10/util/hash.h>
@@ -33,6 +34,29 @@ namespace symmetric_memory {
 
 static StoreExchange storeExchange = StoreExchange("NCCLAllocation");
 
+// Keep the original address reserved until the last peer info has torn down
+// its window, even if a rendezvous handle outlives the allocating tensor.
+struct NCCLAllocationOwner {
+  void* alloc_base;
+  int device_idx;
+
+  NCCLAllocationOwner(void* alloc_base, int device_idx)
+      : alloc_base(alloc_base), device_idx(device_idx) {}
+
+  ~NCCLAllocationOwner() {
+    if (should_skip_cuda_cleanup(device_idx)) {
+      return;
+    }
+    c10::cuda::CUDAGuard guard(device_idx);
+    // Single free for the combined buffer + signal pad region.
+    ncclResult_t res = ncclMemFree(alloc_base);
+    if (res != ncclSuccess) {
+      LOG(WARNING) << "ncclMemFree failed in NCCLAllocationOwner dtor: "
+                    << ncclGetErrorString(res);
+    }
+  }
+};
+
 struct NCCLAllocation {
   // Combined ncclMemAlloc region. Layout (signal pad first):
   //   [0, buffer_offset)                            - signal pad
@@ -40,7 +64,7 @@ struct NCCLAllocation {
   // buffer_offset equals the signal pad size (already 16-aligned). alloc_base is
   // the ncclMemAlloc base (== signal pad base); alloc() hands back
   // `alloc_base + buffer_offset` (the data buffer).
-  void* alloc_base;
+  std::shared_ptr<NCCLAllocationOwner> owner;
   // Size of the user-visible data buffer in bytes, as requested by alloc().
   size_t buffer_size;
   // Byte offset from alloc_base to the start of the user buffer; the signal pad
@@ -57,23 +81,10 @@ struct NCCLAllocation {
       size_t buffer_size,
       size_t buffer_offset,
       int device_idx)
-      : alloc_base(alloc_base),
+      : owner(std::make_shared<NCCLAllocationOwner>(alloc_base, device_idx)),
         buffer_size(buffer_size),
         buffer_offset(buffer_offset),
         device_idx(device_idx) {}
-
-  ~NCCLAllocation() {
-    if (should_skip_cuda_cleanup(device_idx)) {
-      return;
-    }
-    c10::cuda::CUDAGuard guard(device_idx);
-    // Single free for the combined buffer + signal pad region.
-    ncclResult_t res = ncclMemFree(alloc_base);
-    if (res != ncclSuccess) {
-        LOG(WARNING) << "ncclMemFree failed in NCCLAllocation dtor: "
-                      << ncclGetErrorString(res);
-    }
-  }
 };
 
 namespace {
@@ -93,7 +104,8 @@ bool pointer_in_allocation(void* ptr, const NCCLAllocation& allocation) {
   auto ptr_int = reinterpret_cast<uintptr_t>(ptr);
   // The data buffer starts `buffer_offset` bytes into the allocation (past the
   // signal pad); only data-region pointers belong to this allocation.
-  auto buffer_ptr = reinterpret_cast<uintptr_t>(allocation.alloc_base) +
+  auto buffer_ptr =
+      reinterpret_cast<uintptr_t>(allocation.owner->alloc_base) +
       allocation.buffer_offset;
   return ptr_int >= buffer_ptr && ptr_int < buffer_ptr + allocation.buffer_size;
 }
@@ -161,7 +173,8 @@ class NCCLPeerAllocInfo : public c10::intrusive_ptr_target {
   NCCLPeerAllocInfo(
       NCCLAllocation* allocation,
       std::string group_name)
-      : buffer_size_(allocation->buffer_size),
+      : owner_(allocation->owner),
+        buffer_size_(allocation->buffer_size),
         buffer_offset_(allocation->buffer_offset),
         device_idx_(allocation->device_idx),
         group_name_(std::move(group_name))
@@ -215,10 +228,10 @@ class NCCLPeerAllocInfo : public c10::intrusive_ptr_target {
     const size_t total_size = buffer_offset_ + aligned_buffer_size;
 #endif
     C10D_NCCL_CHECK(
-      ncclCommWindowRegister(comm_, allocation->alloc_base, total_size, &combined_win_, NCCL_WIN_COLL_SYMMETRIC),
+      ncclCommWindowRegister(comm_, owner_->alloc_base, total_size, &combined_win_, NCCL_WIN_COLL_SYMMETRIC),
       c10::str(
           "Failed to window register segment with ptr ",
-          allocation->alloc_base,
+          owner_->alloc_base,
           ", size ",
           total_size,
           " on rank ",
@@ -437,6 +450,7 @@ class NCCLPeerAllocInfo : public c10::intrusive_ptr_target {
 #endif
 
  private:
+  std::shared_ptr<NCCLAllocationOwner> owner_;
   size_t buffer_size_;
   // Byte offset from the allocation base to the start of the user buffer; the
   // signal pad occupies [0, buffer_offset_).
@@ -824,10 +838,8 @@ class NCCLSymmetricMemoryAllocator : public SymmetricMemoryAllocator {
     C10_CUDA_CHECK(cudaMemset(alloc_base, 0, buffer_offset));
 #endif
     // Hand back the data buffer pointer, not alloc_base; the signal pad stays
-    // hidden in front. Returning the data ptr is safe for free(): the whole
-    // block is owned by the NCCLAllocation keyed below, which ncclMemFree's
-    // alloc_base in its destructor, so free() only needs the data ptr to drop
-    // the allocation entry.
+    // hidden in front. free() uses the data pointer to drop the allocation
+    // entry. Outstanding peer infos share ownership of the combined region.
     void* buffer_ptr = static_cast<char*>(alloc_base) + buffer_offset;
     {
       std::lock_guard<std::mutex> lock(mutex_);
