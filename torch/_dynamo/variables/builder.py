@@ -2164,6 +2164,15 @@ class VariableBuilder:
             frame_locals = frame.f_locals
             closure = tuple(types.CellType(frame_locals[n]) for n in code.co_freevars)
             fn = types.FunctionType(code, frame.f_globals, closure=closure)
+            # The generator's names may differ from co_name/co_qualname (its
+            # function was renamed before creating it, or it was renamed).
+            fn.__name__, fn.__qualname__ = value.__name__, value.__qualname__
+            for attr in ("__name__", "__qualname__"):
+                install_guard(
+                    AttrSource(self.source, attr).make_guard(
+                        GuardBuilder.CONSTANT_MATCH
+                    )
+                )
             args = [
                 VariableTracker.build(self.tx, frame_locals[n])
                 for n in code.co_varnames[: code.co_argcount]
