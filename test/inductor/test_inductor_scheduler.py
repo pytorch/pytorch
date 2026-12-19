@@ -1657,7 +1657,9 @@ class TestScheduler(TestCase):
 
         scheduler.fuse_nodes_once = fuse_nodes_once
         with inductor_config.patch(
-            loop_ordering_after_fusion=False, loop_index_inversion_in_fusion=False
+            loop_ordering_after_fusion=False,
+            loop_index_inversion_in_fusion=False,
+            loop_reindexing_after_fusion=False,
         ):
             nodes = scheduler.fuse_nodes([Mock()] * 4)
         self.assertEqual(len(nodes), 2)
@@ -1679,7 +1681,9 @@ class TestScheduler(TestCase):
 
         scheduler.fuse_nodes_once = fuse_nodes_once
         with inductor_config.patch(
-            loop_ordering_after_fusion=False, loop_index_inversion_in_fusion=False
+            loop_ordering_after_fusion=False,
+            loop_index_inversion_in_fusion=False,
+            loop_reindexing_after_fusion=False,
         ):
             nodes = scheduler.fuse_nodes([Mock()] * 21)
         self.assertEqual(len(nodes), 10)
