@@ -4,6 +4,7 @@
 #include <c10/core/impl/DeviceGuardImplInterface.h>
 #include <c10/core/impl/GPUTrace.h>
 #include <c10/xpu/XPUCachingAllocator.h>
+#include <c10/xpu/XPUEvent.h>
 #include <c10/xpu/XPUFunctions.h>
 #include <c10/xpu/XPUStream.h>
 
@@ -319,6 +320,32 @@ struct XPUGuardImpl final : public c10::impl::DeviceGuardImplInterface {
   bool isStreamCapturing(const Stream& stream) const override {
     const XPUStream xpu_stream{stream};
     return xpu_stream.is_capturing();
+  }
+
+  // ID of the XPU graph currently being captured by this stream.
+  // 0 indicates no active capture; valid graph IDs start at 1.
+  uint64_t getStreamCaptureId(const Stream& stream) const override {
+    const XPUStream xpu_stream{stream};
+    return captureId(xpu_stream.queue());
+  }
+
+  void waitStream(const Stream& waiter, const Stream& source) const override {
+    if (waiter == source) {
+      return;
+    }
+    const XPUStream xpu_waiter{waiter};
+    const XPUStream xpu_source{source};
+    TORCH_CHECK(xpu_waiter.device() == xpu_source.device());
+    if (xpu_waiter.queue() == xpu_source.queue()) {
+      return;
+    }
+    TORCH_CHECK(
+        captureId(xpu_source.queue()) == captureId(xpu_waiter.queue()),
+        "Cannot establish a stream dependency across XPU graph capture "
+        "boundaries; order the operation outside capture first");
+    XPUEvent event;
+    event.record(xpu_source);
+    event.block(xpu_waiter);
   }
 
   void synchronizeEvent(void* event) const override {

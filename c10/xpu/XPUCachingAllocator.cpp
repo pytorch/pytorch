@@ -68,6 +68,7 @@ struct Block {
   void* ptr{nullptr}; // memory address
   bool allocated{false}; // in-use flag
   bool mapped{true}; // True if this Block is backed by physical pages
+  CaptureId_t capture_id{0}; // XPU graph capture in which this was allocated
   Block* prev{nullptr}; // prev block if split from a larger allocation
   Block* next{nullptr}; // next block if split from a larger allocation
   int event_count{0}; // number of outstanding XPU events
@@ -1534,6 +1535,8 @@ class DeviceCachingAllocator {
 
     block->allocated = true;
     block->requested_size = orig_size;
+    block->capture_id =
+        num_active_captures_ > 0 ? c10::xpu::captureId(*queue) : 0;
 
     block->context_when_allocated = std::move(context);
     record_trace(
@@ -2636,6 +2639,21 @@ class NativeCachingAllocator : public XPUAllocator {
 
   void copy_data(void* dest, const void* src, std::size_t count) const final {
     xpu::getCurrentXPUStream().queue().memcpy(dest, src, count);
+  }
+
+  std::optional<AllocationStreamInfo> allocation_stream_info(
+      const void* ptr) const override {
+    auto* block = ptr
+        ? const_cast<NativeCachingAllocator*>(this)->get_allocated_block(
+              const_cast<void*>(ptr))
+        : nullptr;
+    if (!block) {
+      return std::nullopt;
+    }
+    return AllocationStreamInfo{
+        xpu::getStreamFromExternal(block->queue, block->device).unwrap(),
+        block->capture_id,
+        block->pool->owner_PrivatePool != nullptr};
   }
 
   DeviceStats getDeviceStats(DeviceIndex device) override {
