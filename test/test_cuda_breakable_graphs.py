@@ -258,6 +258,8 @@ class TestBreakableCUDAGraph(TestCase):
         self.addCleanup(breakable_graphs._current_breakable_graph_ctx.reset, token)
 
     def assertNotCapturing(self):
+        self.assertFalse(_is_in_breakable_graph())
+        self.assertEqual(breakable_graphs._active_captures, set())
         # A failed capture would leave the capture stream, not the ambient one,
         # capturing.
         self.assertIsNotNone(torch.cuda.graph.default_capture_stream)
@@ -460,7 +462,6 @@ class TestBreakableCUDAGraph(TestCase):
         with self.assertRaisesRegex(TypeError, "<lambda>.*must return None"):
             with breakable_graph(graph):
                 eager(x)
-        self.assertFalse(_is_in_breakable_graph())
         self.assertNotCapturing()
         graph.reset()
 
@@ -842,24 +843,33 @@ class TestBreakableCUDAGraph(TestCase):
         # Subprocess, so that device 0 starts without a CUDA context.
         script = textwrap.dedent(
             """
+            import contextvars
             import threading
             import torch
             from torch.cuda import BreakableCUDAGraph, breakable_graph, no_graph
 
             torch.cuda.set_device(1)
             x = torch.ones(8, device="cuda:1")
+            errors = []
 
             @no_graph
             def eager():
                 pass
 
+            def run():
+                try:
+                    eager()
+                except BaseException as e:
+                    errors.append(e)
+
             with breakable_graph(BreakableCUDAGraph()):
                 x.add_(1)
-                # A new thread starts on device 0, outside the capture.
-                thread = threading.Thread(target=eager)
+                # A new thread starts on device 0, outside the capture. A fresh
+                # context, as threads may inherit the caller's.
+                thread = threading.Thread(target=contextvars.Context().run, args=(run,))
                 thread.start()
                 thread.join()
-            print(torch._C._cuda_hasPrimaryContext(0))
+            print(errors, torch._C._cuda_hasPrimaryContext(0))
             """
         )
         proc = subprocess.run(
@@ -868,7 +878,7 @@ class TestBreakableCUDAGraph(TestCase):
             text=True,
             timeout=300,
         )
-        self.assertEqual(proc.stdout.strip(), "False", msg=proc.stderr)
+        self.assertEqual(proc.stdout.strip(), "[] False", msg=proc.stderr)
 
     @skipIfRocm(msg="ROCm uses user-created pools under cudaMallocAsync")
     def test_user_pool_under_cuda_malloc_async(self, device):
@@ -944,9 +954,7 @@ class TestBreakableCUDAGraph(TestCase):
                     failing()
                 else:
                     raise RuntimeError("intentional failure")
-        self.assertFalse(_is_in_breakable_graph())
         self.assertNotCapturing()
-        self.assertEqual(breakable_graphs._active_captures, set())
         self.assertEqual(torch.cuda.current_stream(), ambient)
         with self.assertRaisesRegex(RuntimeError, "replay"):
             graph.replay()
@@ -1015,9 +1023,7 @@ class TestBreakableCUDAGraph(TestCase):
             cm.exception.__notes__,
             ["breakable_graph cleanup also failed: RuntimeError('cleanup')"],
         )
-        self.assertFalse(_is_in_breakable_graph())
         self.assertNotCapturing()
-        self.assertEqual(breakable_graphs._active_captures, set())
         graph.reset()
         with breakable_graph(graph):
             x.add_(1)
@@ -1223,11 +1229,14 @@ class TestBreakableCUDAGraph(TestCase):
         stream_id, msg = lines[-1].split(" ", 1)
         self.assertIn(f"Unjoined side-stream id(s): [{stream_id}]", msg)
 
-    def test_replay_alias_keeps_inference_flag(self, device):
-        x = torch.ones(8, device=device)
-        with torch.inference_mode():
+    @parametrize("inference", [False, True])
+    def test_replay_alias_keeps_inference_flag(self, device, inference):
+        with torch.inference_mode(inference):
+            x = torch.ones(8, device=device)
+        # Made under the opposite mode, it still matches the original.
+        with torch.inference_mode(not inference):
             alias = breakable_graphs._make_replay_tensor_alias(x)
-        self.assertFalse(alias.is_inference())
+        self.assertEqual(alias.is_inference(), inference)
 
     @parametrize("bits", ["conj", "neg", "conj_neg"])
     def test_replay_with_dead_original(self, device, bits):
@@ -1437,7 +1446,6 @@ class TestBreakableCUDAGraph(TestCase):
             with self.assertRaisesRegex(RuntimeError, "from a thread that did not"):
                 with breakable_graph(graph):
                     fn()
-        self.assertFalse(_is_in_breakable_graph())
         self.assertNotCapturing()
 
     @parametrize(
@@ -1508,7 +1516,6 @@ class TestBreakableCUDAGraph(TestCase):
             with breakable_graph(graph):
                 x.add_(1)
                 call()
-        self.assertFalse(_is_in_breakable_graph())
         self.assertNotCapturing()
 
     @parametrize("reason", ["type", "grad", "signature"])
@@ -1625,7 +1632,6 @@ class TestBreakableCUDAGraph(TestCase):
                 with self.assertRaisesRegex(RuntimeError, "not differentiable"):
                     with breakable_graph(graph):
                         fn()
-                self.assertFalse(_is_in_breakable_graph())
                 self.assertNotCapturing()
                 return
             with breakable_graph(graph):
@@ -1686,7 +1692,6 @@ class TestBreakableCUDAGraph(TestCase):
                 with breakable_graph(BreakableCUDAGraph()):
                     fn()
         self.assertNotCapturing()
-        self.assertEqual(breakable_graphs._active_captures, set())
 
     def test_break_on_side_stream_rejected(self, device):
         x = torch.ones(8, device=device)
@@ -1700,7 +1705,6 @@ class TestBreakableCUDAGraph(TestCase):
                 with torch.cuda.stream(side):
                     force_no_graph()
         self.assertNotCapturing()
-        self.assertEqual(breakable_graphs._active_captures, set())
         graph.reset()
         with breakable_graph(graph):
             x.add_(1)
