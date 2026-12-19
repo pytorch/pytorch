@@ -455,7 +455,10 @@ def make_test(
         stack = ExitStack()
         try:
             # https://github.com/pytorch/pytorch/issues/118715 for capturable Adagrad support
-            # https://github.com/pytorch/pytorch/issues/118018 for capturable SGD support
+            # https://github.com/pytorch/pytorch/issues/118018: no SGD config runs
+            # the cudagraphs check. With momentum, SGD recompiles on its second
+            # step, once its momentum buffers exist, so it records a second graph;
+            # the configs without momentum have not been checked with cudagraphs yet.
             run_cudagraphs = device == "cuda" and optim_cls not in (Adagrad, SGD)
             if run_cudagraphs:
                 stack.enter_context(config.patch({"triton.cudagraphs": True}))
@@ -1304,7 +1307,7 @@ _BITWISE_CAPTURABLE_OPTIMS = (
     RMSprop,
     Rprop,
 )
-# SGD doesn't support capturable but has no item() calls
+# SGD with a float lr has no item() calls even when not capturable,
 # so it compiles without graph breaks and can be tested bitwise.
 _BITWISE_NON_CAPTURABLE_OPTIMS = (SGD,)
 

@@ -38,6 +38,7 @@ class SGD(Optimizer):
         *,
         maximize: bool = False,
         foreach: bool | None = None,
+        capturable: bool = False,
         differentiable: bool = False,
         fused: bool | None = None,
     ) -> None:
@@ -60,6 +61,7 @@ class SGD(Optimizer):
             "nesterov": nesterov,
             "maximize": maximize,
             "foreach": foreach,
+            "capturable": capturable,
             "differentiable": differentiable,
             "fused": fused,
         }
@@ -75,12 +77,24 @@ class SGD(Optimizer):
             if foreach:
                 raise RuntimeError("`fused` and `foreach` cannot be `True` together.")
 
+        for group in self.param_groups:
+            lr = group["lr"]
+            # A CPU lr is read on the host, so a captured step() would keep its
+            # value from capture time. fused ignores capturable.
+            if group["capturable"] and not group["fused"] and isinstance(lr, Tensor):
+                if any(p.device != lr.device for p in group["params"]):
+                    raise ValueError(
+                        "If capturable=True, a Tensor lr must be on the same device "
+                        f"as the params, but lr is on {lr.device}."
+                    )
+
     def __setstate__(self, state):
         super().__setstate__(state)
         for group in self.param_groups:
             group.setdefault("nesterov", False)
             group.setdefault("maximize", False)
             group.setdefault("foreach", None)
+            group.setdefault("capturable", False)
             group.setdefault("differentiable", False)
             group.setdefault("fused", False)
 
@@ -142,6 +156,7 @@ class SGD(Optimizer):
                 fused=group["fused"],
                 grad_scale=getattr(self, "grad_scale", None),
                 found_inf=getattr(self, "found_inf", None),
+                capturable=group["capturable"],
             )
 
             if group["momentum"] != 0:
@@ -194,7 +209,9 @@ SGD.__doc__ = (
     + rf"""
     Args:
         {_params_doc}
-        lr (float, Tensor, optional): learning rate (default: 1e-3)
+        lr (float, Tensor, optional): learning rate (default: 1e-3). To capture
+            step() in a CUDA graph with a Tensor lr, keep lr on the params' device
+            and set capturable=True.
         momentum (float, optional): momentum factor (default: 0)
         dampening (float, optional): dampening for momentum (default: 0)
         weight_decay (float, optional): weight decay (L2 penalty) (default: 0)
@@ -202,6 +219,12 @@ SGD.__doc__ = (
             when momentum is non-zero. (default: False)
         {_maximize_doc}
         {_foreach_doc}
+        capturable (bool, optional): whether step() reads a Tensor lr on the
+            device instead of on the host, so that step() can be captured in a
+            CUDA graph. The Tensor lr must then be on the params' device. With a
+            float lr this flag changes nothing. A Tensor weight_decay is still read
+            on the host, and so is lr for params with sparse gradients.
+            (default: False)
         {_differentiable_doc}
         {_fused_doc}
     """
@@ -263,6 +286,7 @@ def sgd(
     fused: bool | None = None,
     grad_scale: Tensor | None = None,
     found_inf: Tensor | None = None,
+    capturable: bool = False,
     *,
     weight_decay: float,
     momentum: float,
@@ -315,6 +339,7 @@ def sgd(
         maximize=maximize,
         grad_scale=grad_scale,
         found_inf=found_inf,
+        capturable=capturable,
     )
 
 
@@ -335,6 +360,7 @@ def _single_tensor_sgd(
     nesterov: bool,
     maximize: bool,
     has_sparse_grad: bool,
+    capturable: bool,
 ) -> None:
     if grad_scale is not None or found_inf is not None:
         raise AssertionError("Expected grad_scale and found_inf to be None")
@@ -372,7 +398,9 @@ def _single_tensor_sgd(
 
         # Nested if is necessary to bypass jitscript rules
         if isinstance(lr, Tensor):
-            if lr.requires_grad:
+            if lr.requires_grad or (capturable and not grad.is_sparse):
+                # With bf16/fp16 params, addcmul_ and add_(alpha=-lr) can round
+                # lr differently, so their results can differ slightly.
                 param.addcmul_(grad, lr, value=-1)
             else:
                 # pyrefly: ignore [bad-argument-type]
@@ -395,6 +423,7 @@ def _multi_tensor_sgd(
     nesterov: bool,
     maximize: bool,
     has_sparse_grad: bool,
+    capturable: bool,
 ) -> None:
     if grad_scale is not None or found_inf is not None:
         raise AssertionError("Expected grad_scale and found_inf to be None")
@@ -467,7 +496,10 @@ def _multi_tensor_sgd(
 
         if not device_has_sparse_grad:
             # handle internal item() call if lr is a tensor
-            if isinstance(lr, torch.Tensor) and torch.compiler.is_compiling():
+            if isinstance(lr, torch.Tensor) and capturable:
+                # With bf16/fp16 params, grads * lr is rounded to the param dtype
+                # before the add, so the result can differ slightly from the
+                # alpha=-lr path below, which rounds once.
                 grads_x_lr = torch._foreach_mul(device_grads, -lr)
                 torch._foreach_add_(device_params, grads_x_lr)
             else:
@@ -492,6 +524,7 @@ def _fused_sgd(
     nesterov: bool,
     maximize: bool,
     has_sparse_grad: bool,
+    capturable: bool,  # Needed for consistency.
 ) -> None:
     if not params:
         return
