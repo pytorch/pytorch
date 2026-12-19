@@ -927,6 +927,64 @@ class TestNVUniversalGemm(TestCase):
         # scope, with no warp/lane predicate or election around it.
         self.assertIsInstance(parents[release_guard], ast.FunctionDef)
 
+    def test_vendored_tmem_load_fence_before_acc_release(self):
+        """Ensure every TMEM accumulator release waits for prior tcgen05.ld loads."""
+        from torch._inductor.kernel.vendored_templates.cutedsl.dense_blockscaled_gemm_persistent import (
+            Sm100BlockScaledPersistentDenseGemmKernel,
+        )
+        from torch._inductor.kernel.vendored_templates.cutedsl.dense_gemm_efc import (
+            PersistentDenseGemmEFCKernel,
+        )
+
+        def is_call(stmt, attr_chain):
+            if not isinstance(stmt, ast.Expr) or not isinstance(stmt.value, ast.Call):
+                return False
+            node = stmt.value.func
+            parts = []
+            while isinstance(node, ast.Attribute):
+                parts.append(node.attr)
+                node = node.value
+            if isinstance(node, ast.Name):
+                parts.append(node.id)
+            return tuple(reversed(parts)) == attr_chain
+
+        def contains_acc_release(node):
+            return any(
+                isinstance(child, ast.Call)
+                and isinstance(child.func, ast.Attribute)
+                and child.func.attr == "consumer_release"
+                and isinstance(child.func.value, ast.Name)
+                and child.func.value.id == "acc_pipeline"
+                for child in ast.walk(node)
+            )
+
+        for kernel_cls, expected_releases in [
+            (PersistentDenseGemmEFCKernel, 1),
+            (Sm100BlockScaledPersistentDenseGemmKernel, 2),
+        ]:
+            source = textwrap.dedent(inspect.getsource(kernel_cls.kernel))
+            tree = ast.parse(source)
+            found = 0
+            for node in ast.walk(tree):
+                for body_attr in ("body", "orelse"):
+                    stmts = getattr(node, body_attr, None)
+                    if not isinstance(stmts, list):
+                        continue
+                    for idx, stmt in enumerate(stmts):
+                        if isinstance(stmt, ast.With) and contains_acc_release(stmt):
+                            found += 1
+                            has_fence = idx > 0 and is_call(
+                                stmts[idx - 1],
+                                ("cute", "arch", "fence_view_async_tmem_load"),
+                            )
+                            self.assertTrue(
+                                has_fence,
+                                f"{kernel_cls.__name__} acc_pipeline.consumer_release "
+                                f"at line {stmt.lineno} must immediately follow "
+                                "cute.arch.fence_view_async_tmem_load()",
+                            )
+            self.assertEqual(found, expected_releases, msg=kernel_cls.__name__)
+
     def test_compile_propagates_late_pdl_wait_policy(self):
         from torch._inductor.kernel.vendored_templates.cutedsl.wrappers.dense_blockscaled_gemm_kernel import (
             VendoredDenseBlockScaledGemmKernel,
