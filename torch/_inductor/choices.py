@@ -949,8 +949,14 @@ class InductorChoices:
             - config.triton.tiling_prevents_reduction_fusion
             - config.aggressive_fusion (will cause this function to be called more times)
         """
-        if shared_data_score == 0 and (
-            not config.aggressive_fusion or node1.is_reduction() or node2.is_reduction()
+        if (
+            shared_data_score == 0
+            and not scheduler.are_sibling_split_reduction_merges(node1, node2)
+            and (
+                not config.aggressive_fusion
+                or node1.is_reduction()
+                or node2.is_reduction()
+            )
         ):
             if is_metric_table_enabled("fusion_failure_due_to_indexing_mismatch"):
                 common_buf_names: OrderedSet[str] = (
@@ -1025,7 +1031,10 @@ class InductorChoices:
             # For mix order reduction, we disregard shared data or
             # distance.
             return True
-        if shared_data_score < config.score_fusion_memory_threshold:
+        if (
+            shared_data_score < config.score_fusion_memory_threshold
+            and not scheduler.are_sibling_split_reduction_merges(node1, node2)
+        ):
             WhyNoFuse(node1, node2)("score_fusion_memory_threshold")
             return False
         if scheduler.are_long_distant_nodes(node1, node2):
