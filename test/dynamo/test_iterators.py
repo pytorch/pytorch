@@ -1,5 +1,6 @@
 # Owner(s): ["module: dynamo"]
 
+import collections
 import enum
 import sys
 import types
@@ -443,7 +444,6 @@ class TestIterators(torch._dynamo.test_case.TestCase):
     @make_dynamo_test
     def test_yield_from_deque_iterator(self):
         """yield from over a deque iterator still traces after the VT split."""
-        import collections
 
         def gen():
             yield from iter(collections.deque([1, 2, 3]))
@@ -456,8 +456,6 @@ class TestIterators(torch._dynamo.test_case.TestCase):
         In CPython, _deque_reverse_iterator is not a subclass of
         _deque_iterator; the VTs should mirror that.
         """
-        import collections
-
         from torch._dynamo.variables.lists import (
             DequeIteratorVariable,
             DequeReverseIteratorVariable,
@@ -477,7 +475,6 @@ class TestIterators(torch._dynamo.test_case.TestCase):
     @make_dynamo_test
     def test_yield_from_deque_reverse_iterator(self):
         """yield from over a reverse deque iterator still traces after the VT split."""
-        import collections
 
         def gen():
             yield from reversed(collections.deque([1, 2, 3]))
@@ -487,11 +484,220 @@ class TestIterators(torch._dynamo.test_case.TestCase):
     @make_dynamo_test
     def test_deque_reverse_iterator_python_type(self):
         """type(reversed(deque)) inside compile must be _deque_reverse_iterator."""
-        import collections
-
         it = reversed(collections.deque([1, 2, 3]))
         self.assertIs(type(it), type(reversed(collections.deque())))
         self.assertIsNot(type(it), type(iter(collections.deque())))
+
+    @parametrize("factory", [iter, reversed])
+    def test_deque_iterator_reconstruct_return(self, factory):
+        def fn(x):
+            d = collections.deque([1, 2, 3, 4])
+            it = factory(d)
+            first = next(it)
+            d[1] = 99
+            d.reverse()
+            return x + first, d, it
+
+        compiled = torch.compile(fn, backend="eager", fullgraph=True)
+        x = torch.tensor(0)
+        expected, eager_d, eager_it = fn(x)
+        actual, compiled_d, compiled_it = compiled(x)
+        self.assertEqual(actual, expected)
+        self.assertIs(type(compiled_it), type(eager_it))
+        self.assertEqual(compiled_it.__length_hint__(), eager_it.__length_hint__())
+        eager_d[2] = compiled_d[2] = 42
+        self.assertEqual(list(compiled_it), list(eager_it))
+
+    @parametrize("factory", [iter, reversed])
+    def test_deque_iterator_reconstruct_modified_input(self, factory):
+        def fn(x, d):
+            d[0] = 99
+            return x + 1, factory(d)
+
+        counter = torch._dynamo.testing.CompileCounter()
+        compiled = torch.compile(fn, backend=counter, fullgraph=True)
+        x = torch.tensor(0)
+        d = collections.deque([1, 2, 3])
+        actual, it = compiled(x, d)
+        self.assertEqual(counter.frame_count, 1)
+        self.assertEqual(actual, x + 1)
+        self.assertEqual(list(d), [99, 2, 3])
+        self.assertIs(type(it), type(factory(collections.deque())))
+        self.assertEqual(it.__length_hint__(), 3)
+        self.assertEqual(list(it), list(factory(d)))
+
+    @parametrize("factory", [iter, reversed])
+    def test_deque_subclass_iterator_reconstruct(self, factory):
+        class MyDeque(collections.deque):
+            pass
+
+        def fn(x):
+            return x + 1, factory(MyDeque([1, 2]))
+
+        counter = torch._dynamo.testing.CompileCounter()
+        compiled = torch.compile(fn, backend=counter, fullgraph=True)
+        x = torch.tensor(0)
+        actual, it = compiled(x)
+        self.assertEqual(counter.frame_count, 1)
+        self.assertEqual(actual, x + 1)
+        self.assertIs(type(it), type(factory(collections.deque())))
+        self.assertEqual(list(it), list(factory(collections.deque([1, 2]))))
+
+    def test_deque_iterator_reconstruct_exhausted_reverse_modified_input(self):
+        def fn(x, d):
+            it = reversed(d)
+            list(it)
+            d.append(4)
+            return x + 1, it
+
+        counter = torch._dynamo.testing.CompileCounter()
+        compiled = torch.compile(fn, backend=counter, fullgraph=True)
+        x = torch.tensor(0)
+        d = collections.deque([1, 2])
+        actual, it = compiled(x, d)
+        self.assertEqual(counter.frame_count, 1)
+        self.assertEqual(actual, x + 1)
+        self.assertEqual(list(d), [1, 2, 4])
+        self.assertIs(type(it), type(reversed(collections.deque())))
+        self.assertEqual(it.__length_hint__(), 0)
+        with self.assertRaises(StopIteration):
+            next(it)
+
+    def test_deque_iterator_reconstruct_recursive_cycle(self):
+        def fn_advanced(x):
+            d = collections.deque([None, 1])
+            it = iter(d)
+            next(it)
+            d[0] = it
+            return x + 1, d, it
+
+        x = torch.tensor(0)
+        compiled_adv = torch.compile(fn_advanced, backend="eager", fullgraph=True)
+        actual, d, it = compiled_adv(x)
+        self.assertEqual(actual, x + 1)
+        self.assertIs(d[0], it)
+        self.assertEqual(next(it), 1)
+        with self.assertRaises(StopIteration):
+            next(d[0])
+
+        def fn_unadvanced(x):
+            d = collections.deque([None, 1])
+            it = iter(d)
+            d[0] = it
+            return x + 1, d, it
+
+        with self.assertRaisesRegex(
+            torch._dynamo.exc.Unsupported, "Reconstruction failure"
+        ):
+            torch.compile(fn_unadvanced, backend="eager", fullgraph=True)(x)
+
+        actual2, d2, it2 = torch.compile(fn_unadvanced, backend="eager")(x)
+        self.assertEqual(actual2, x + 1)
+        self.assertIs(next(it2), it2)
+        self.assertEqual(next(it2), 1)
+
+    @parametrize("method, expected", [("extend", [1, 2, 1]), ("extendleft", [1, 1, 2])])
+    def test_deque_extend_iterator_alias_transition(self, method, expected):
+        def fn(x, a, b):
+            try:
+                getattr(a, method)(iter(b))
+            except RuntimeError:
+                return x - 1
+            return x + 1
+
+        counter = torch._dynamo.testing.CompileCounter()
+        compiled = torch.compile(fn, backend=counter, fullgraph=True)
+        x = torch.tensor(0)
+        a1 = collections.deque([1, 2])
+        b1 = collections.deque([3, 4])
+        self.assertEqual(compiled(x, a1, b1), x + 1)
+        self.assertEqual(counter.frame_count, 1)
+
+        # Fresh non-aliasing deque inputs must reuse the compiled frame.
+        a2 = collections.deque([1, 2])
+        b2 = collections.deque([3, 4])
+        self.assertEqual(compiled(x, a2, b2), x + 1)
+        self.assertEqual(counter.frame_count, 1)
+
+        # Aliasing inputs must fail the NOT_DUPLICATE_INPUT guard and recompile.
+        b3 = collections.deque([1, 2])
+        self.assertEqual(compiled(x, b3, b3), x - 1)
+        self.assertEqual(counter.frame_count, 2)
+        self.assertEqual(list(b3), expected)
+
+    @parametrize("factory", [iter, reversed])
+    def test_deque_iterator_reconstruct_graph_break(self, factory):
+        def fn(x):
+            d = collections.deque([1, 2, 3, 4])
+            it = factory(d)
+            x = x + next(it)
+            d[1] = 99
+            d.reverse()
+            torch._dynamo.graph_break()
+            return x + next(it), list(it)
+
+        x = torch.tensor(0)
+        self.assertEqual(torch.compile(fn, backend="eager")(x), fn(x))
+
+    def test_deque_iterator_invalidated_input_safe(self):
+        def fn_list(x, it):
+            return x + len(list(it))
+
+        def fn_try(x, it):
+            try:
+                next(it)
+            except RuntimeError:
+                return x + 1
+            return x - 1
+
+        x = torch.tensor(0)
+        d = collections.deque([1])
+        it = iter(d)
+        next(it)
+        d.append(2)
+        with self.assertRaisesRegex(RuntimeError, "deque mutated during iteration"):
+            torch.compile(fn_list, backend="eager")(x, it)
+
+        d2 = collections.deque([1])
+        it2 = iter(d2)
+        next(it2)
+        d2.append(2)
+        self.assertEqual(torch.compile(fn_try, backend="eager")(x, it2), x + 1)
+
+    @parametrize("factory", [iter, reversed])
+    @parametrize("consume", [False, True])
+    def test_deque_iterator_reconstruct_invalidated(self, factory, consume):
+        def fn(x):
+            d = collections.deque([1, 2, 3])
+            it = factory(d)
+            first = next(it)
+            d.clear()
+            if consume:
+                try:
+                    next(it)
+                except RuntimeError:
+                    pass
+            return x + first, it
+
+        x = torch.tensor(0)
+        expected, eager_it = fn(x)
+        actual, compiled_it = torch.compile(fn, backend="eager", fullgraph=True)(x)
+        self.assertEqual(actual, expected)
+        self.assertIs(type(compiled_it), type(eager_it))
+        self.assertEqual(compiled_it.__length_hint__(), eager_it.__length_hint__())
+        for exception in (
+            RuntimeError if not consume or factory is iter else StopIteration,
+            RuntimeError if factory is iter else StopIteration,
+        ):
+            if exception is RuntimeError:
+                with self.assertRaisesRegex(
+                    RuntimeError, "deque mutated during iteration"
+                ):
+                    next(compiled_it)
+            else:
+                with self.assertRaises(StopIteration):
+                    next(compiled_it)
+            self.assertEqual(compiled_it.__length_hint__(), 0)
 
     def test_tuple_iterator_not_a_list_iterator(self):
         """tuple iterators must not subclass ListIteratorVariable (CPython parity).

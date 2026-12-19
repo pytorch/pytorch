@@ -972,6 +972,7 @@ class GuardBuilder(GuardBuilderBase):
         # Save the guard managers to avoid repeatedly traversing sources.
         self._cached_guard_managers: dict[str, GuardManager] = {}
         self._cached_duplicate_input_guards: set[tuple[str, str]] = set()
+        self._cached_not_duplicate_input_guards: set[tuple[str, str]] = set()
         self.object_aliasing_guard_codes: list[tuple[str, str]] = []
         self.guard_nn_modules = config.guard_nn_modules and justknobs_check(
             "pytorch/compiler:guard_nn_modules"
@@ -2972,6 +2973,35 @@ class GuardBuilder(GuardBuilderBase):
                 get_verbose_code_parts(code, guard),
                 guard.user_stack,
             )
+
+    @skip_guard_check_spec
+    def NOT_DUPLICATE_INPUT(self, guard: Guard, source_b: Source) -> None:
+        if is_from_skip_guard_source(
+            guard.originating_source
+        ) or is_from_skip_guard_source(source_b):
+            return
+
+        if self.save_guards:
+            if name := get_local_source_name(source_b):
+                self.check_fn_manager.additional_used_local_vars.add(name)
+            if name := get_global_source_name(source_b):
+                self.check_fn_manager.additional_used_global_vars.add(name)
+
+        ref_a = self.arg_ref(guard)
+        ref_b = self.arg_ref(source_b.name)
+
+        key = (ref_a, ref_b)
+        if key in self._cached_not_duplicate_input_guards:
+            return
+
+        self._cached_not_duplicate_input_guards.add((ref_a, ref_b))
+        self._cached_not_duplicate_input_guards.add((ref_b, ref_a))
+
+        code = [f"{ref_b} is not {ref_a}"]
+        self._set_guard_export_info(guard, code)
+        self.add_python_lambda_leaf_guard_to_root(
+            code, get_verbose_code_parts(code, guard)
+        )
 
     @register_guard_check_spec(
         get_metadata_fn=lambda guard, value: None,
