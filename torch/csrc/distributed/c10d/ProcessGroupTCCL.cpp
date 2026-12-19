@@ -425,10 +425,11 @@ ProcessGroupTCCL::ProcessGroupTCCL(
             qps));
   }
 
-  // 4. Reserve a unique init-sequence number from the Store. The keys we
-  //    use for destination exchange are prefixed with this number.
-  const int64_t initSeq = tcclInitSequence(*store_, rank, options_->timeout);
-  const std::string keyPrefix = "tccl_dest_s" + std::to_string(initSeq) + "_";
+  // 4. Agree on an init-sequence number. The keys we use for destination
+  //    exchange are prefixed with it and the world size.
+  const int64_t initSeq = tcclInitSequence(*store_, size);
+  const std::string keyPrefix = "tccl_dest_n" + std::to_string(size) + "_s" +
+      std::to_string(initSeq) + "_";
 
   // 5. Construct one TCCLConnection per (peer, wire). Each constructor opens
   // its
