@@ -6489,6 +6489,20 @@ torch.save(optimized(*torch.load({inputs_path!r})), {output_path!r})
 
         self.check_model(Model(), inputs)
 
+    @skip_if_device(lambda device: device != GPU_TYPE, "Mixed-device test requires GPU")
+    def test_cross_device_fill_tensor_shim(self):
+        class Model(torch.nn.Module):
+            def forward(self, x, value):
+                return torch.ops.aten.fill.Tensor(x, value)
+
+        inputs = (
+            torch.empty(16, dtype=torch.float16, device=self.device),
+            torch.tensor(1.5),
+        )
+        _, code = run_and_get_cpp_code(AOTIRunnerUtil.compile, Model(), inputs)
+        self.assertIn(f"aoti_torch_{self.device}_fill_Tensor(", code)
+        self.assertNotIn("aoti_torch_proxy_executor_call_function(", code)
+
     def test_fill__fallback(self):
         class Model(torch.nn.Module):
             def __init__(self) -> None:

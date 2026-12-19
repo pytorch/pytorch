@@ -3484,6 +3484,11 @@ class ConstructorMoverPass:
         ):
             return True
 
+        # Moving the CPU scalar makes fill use a same-device copy, bypassing
+        # the overflow check in native cross-device fill.
+        if node.target is aten.fill.Tensor:
+            return True
+
         if is_index_put_and_requires_h2d_sync_for_gpu_value(node):
             return True
 
