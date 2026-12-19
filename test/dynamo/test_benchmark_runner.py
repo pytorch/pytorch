@@ -7,6 +7,7 @@ import dataclasses
 import functools
 import importlib.metadata
 import os
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -16,7 +17,7 @@ from pathlib import Path
 from unittest import mock
 
 import torch
-from torch._dynamo.testing import CompileCounter
+from torch._dynamo.testing import CompileCounter, CompileCounterWithBackend
 from torch._vendor.packaging.version import Version
 from torch.testing._internal.common_device_type import (
     dtypes,
@@ -29,12 +30,23 @@ from torch.testing._internal.common_utils import (
     run_tests,
     skipIfTorchDynamo,
     TEST_CONFIG,
+    TEST_WITH_SLOW,
     TestCase,
 )
 from torch.testing._internal.triton_utils import requires_cuda_and_triton
 
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
+if torch.distributed.is_available():
+    from torch.testing._internal.common_distributed import MultiProcessTestCase
+else:
+    # The distributed classes are skipped, but their bases must still resolve.
+    MultiProcessTestCase = TestCase
+
+BENCHMARK_CI = TEST_CONFIG in ("inductor_benchmark_runner", "inductor_distributed")
+launches_processes = unittest.skipUnless(
+    BENCHMARK_CI or TEST_WITH_SLOW, "launches processes; set PYTORCH_TEST_WITH_SLOW=1"
+)
 # Bind the namespace package explicitly: some CI images install pysbd, whose wheel
 # ships a regular top-level `benchmarks` package that would shadow the repo's.
 sys.modules["benchmarks"] = types.ModuleType("benchmarks")
@@ -45,6 +57,83 @@ from benchmarks.dynamo import common
 requires_distributed = unittest.skipIf(
     not torch.distributed.is_available(), "requires distributed"
 )
+
+
+def _require_transformers():
+    # Dedicated jobs must fail on a missing or mismatched dependency.
+    unavailable = AssertionError if BENCHMARK_CI else unittest.SkipTest
+    try:
+        version = importlib.metadata.version("transformers")
+    except importlib.metadata.PackageNotFoundError:
+        raise unavailable("requires transformers") from None
+    try:
+        with mock.patch(
+            "subprocess.check_call",
+            side_effect=unavailable("requires compatible transformers"),
+        ):
+            from benchmarks.dynamo.huggingface_llm_models import (
+                CACHE_TRANSFORMERS_VERSION,
+            )
+    except ImportError as e:
+        raise unavailable("requires compatible transformers") from e
+    if Version(version) != Version(CACHE_TRANSFORMERS_VERSION):
+        raise unavailable(
+            f"requires transformers == {CACHE_TRANSFORMERS_VERSION}, found {version}"
+        )
+
+
+def _run_phase(mode, model, example_inputs):
+    from benchmarks.dynamo.huggingface_llm_models import INFERENCE_PHASES
+
+    phase = INFERENCE_PHASES[mode]
+    phase.setup_fn(model, example_inputs)
+    return phase.iter_fn(model, example_inputs)
+
+
+def _import_huggingface():
+    from transformers import AutoConfig
+
+    with (
+        mock.patch.object(AutoConfig, "from_pretrained", return_value=None),
+        mock.patch(
+            "subprocess.check_call",
+            side_effect=AssertionError("unexpected install"),
+        ),
+    ):
+        from benchmarks.dynamo import huggingface
+
+    return huggingface
+
+
+def _tiny_causal_lm(model_type, **config_overrides):
+    import transformers
+
+    model_cls = getattr(transformers, model_type + "ForCausalLM")
+    config_name = "Qwen3_5Text" if model_type == "Qwen3_5" else model_type
+    config_cls = getattr(transformers, config_name + "Config")
+    config_kwargs = {
+        "vocab_size": 32,
+        "hidden_size": 16,
+        "intermediate_size": 32,
+        "num_hidden_layers": 3 if model_type == "Qwen3_5" else 2,
+        "num_attention_heads": 2,
+        "num_key_value_heads": 1,
+        "max_position_embeddings": 4096,
+    }
+    if model_type != "Llama":
+        config_kwargs["head_dim"] = 8
+    if model_type == "Gemma2":
+        config_kwargs["sliding_window"] = 8
+    if model_type == "Qwen3_5":
+        config_kwargs.update(
+            layer_types=["linear_attention", "linear_attention", "full_attention"],
+            linear_num_key_heads=1,
+            linear_num_value_heads=2,
+            linear_key_head_dim=8,
+            linear_value_head_dim=8,
+        )
+    config_kwargs.update(config_overrides)
+    return model_cls(config_cls(**config_kwargs))
 
 
 class BenchmarkRunnerTests(TestCase):
@@ -225,44 +314,8 @@ class TestHuggingFaceLLMPerformance(TestCase):
 class HuggingFaceLLMPhaseTestCase(TestCase):
     def setUp(self):
         super().setUp()
-        # The inductor_benchmark_runner CI jobs supply the pinned transformers for these
-        # tests, so a skip there would hide a pin bump.
-        unavailable = (
-            AssertionError
-            if TEST_CONFIG == "inductor_benchmark_runner"
-            else unittest.SkipTest
-        )
-        try:
-            version = importlib.metadata.version("transformers")
-        except importlib.metadata.PackageNotFoundError:
-            raise unavailable("requires transformers") from None
-        try:
-            with mock.patch(
-                "subprocess.check_call",
-                side_effect=unavailable("requires compatible transformers"),
-            ):
-                from benchmarks.dynamo.huggingface_llm_models import (
-                    CACHE_TRANSFORMERS_VERSION,
-                )
-        except ImportError as e:
-            raise unavailable("requires compatible transformers") from e
-        if Version(version) != Version(CACHE_TRANSFORMERS_VERSION):
-            raise unavailable(
-                f"requires transformers == {CACHE_TRANSFORMERS_VERSION}, "
-                f"found {version}"
-            )
-        from transformers import AutoConfig
-
-        with (
-            mock.patch.object(AutoConfig, "from_pretrained", return_value=None),
-            mock.patch(
-                "subprocess.check_call",
-                side_effect=AssertionError("unexpected install"),
-            ),
-        ):
-            from benchmarks.dynamo import huggingface
-
-        self.huggingface = huggingface
+        _require_transformers()
+        self.huggingface = _import_huggingface()
         # common.run() adds the CPU skips to the cached skip list.
         common.load_yaml_file.cache_clear()
         self.addCleanup(common.load_yaml_file.cache_clear)
@@ -280,36 +333,9 @@ class HuggingFaceLLMPhaseTestCase(TestCase):
         )
 
     def _make_model(self, model_type, device, dtype=torch.float32):
-        import transformers
-
         from benchmarks.dynamo.huggingface_llm_models import TextGenerationCacheModel
 
-        model_cls = getattr(transformers, model_type + "ForCausalLM")
-        config_name = "Qwen3_5Text" if model_type == "Qwen3_5" else model_type
-        config_cls = getattr(transformers, config_name + "Config")
-        config_kwargs = {
-            "vocab_size": 32,
-            "hidden_size": 16,
-            "intermediate_size": 32,
-            "num_hidden_layers": 3 if model_type == "Qwen3_5" else 2,
-            "num_attention_heads": 2,
-            "num_key_value_heads": 1,
-            "max_position_embeddings": 4096,
-        }
-        if model_type != "Llama":
-            config_kwargs["head_dim"] = 8
-        if model_type == "Gemma2":
-            config_kwargs["sliding_window"] = 8
-        if model_type == "Qwen3_5":
-            config_kwargs.update(
-                layer_types=["linear_attention", "linear_attention", "full_attention"],
-                linear_num_key_heads=1,
-                linear_num_value_heads=2,
-                linear_key_head_dim=8,
-                linear_value_head_dim=8,
-            )
-        config = config_cls(**config_kwargs)
-        model = model_cls(config).eval().to(device=device, dtype=dtype)
+        model = _tiny_causal_lm(model_type).eval().to(device=device, dtype=dtype)
         return TextGenerationCacheModel(model, 2, 4, 11).eval()
 
     def _decode_inputs(self, device):
@@ -319,11 +345,6 @@ class HuggingFaceLLMPhaseTestCase(TestCase):
             "input_ids": torch.randint(0, 32, (2, 4), device=device),
             "decode_ids": _decode_ids(32, 2, 5, device),
         }
-
-    def _decode(self, model, example_inputs):
-        phase = self.huggingface.INFERENCE_PHASES["decode"]
-        phase.setup_fn(model, example_inputs)
-        return phase.iter_fn(model, example_inputs)
 
     @contextlib.contextmanager
     def _patch_phase(self, mode, **changes):
@@ -529,6 +550,7 @@ class TestHuggingFaceLLMPhases(HuggingFaceLLMPhaseTestCase):
 
         transformers = types.ModuleType("transformers")
         for name in (
+            "AutoConfig",
             "AutoModelForCausalLM",
             "AutoTokenizer",
             "WhisperForConditionalGeneration",
@@ -540,6 +562,23 @@ class TestHuggingFaceLLMPhases(HuggingFaceLLMPhaseTestCase):
         with mock.patch.dict(sys.modules, {"transformers": transformers}):
             spec.loader.exec_module(module)
         self.assertIn("Qwen/Qwen3-0.6B", module.HF_LLM_MODELS)
+
+    @parametrize("dtype", (None, torch.float32))
+    def test_generate_forwards_only_explicit_dtype(self, dtype):
+        from benchmarks.dynamo import huggingface_llm_models as llm
+
+        tokenizer = types.SimpleNamespace(vocab_size=32, eos_token_id=2)
+        with (
+            mock.patch.object(
+                llm.AutoTokenizer, "from_pretrained", return_value=tokenizer
+            ),
+            mock.patch.object(llm.AutoModelForCausalLM, "from_pretrained") as load,
+        ):
+            llm.TextGenerationBenchmark.get_model_and_inputs("tiny", "cpu", dtype=dtype)
+        if dtype is None:
+            load.assert_called_once_with("tiny", device_map="cpu")
+        else:
+            load.assert_called_once_with("tiny", device_map="cpu", dtype=dtype)
 
     def test_invalid_inference_mode_does_not_download(self):
         from benchmarks.dynamo import huggingface_llm_models as llm
@@ -893,6 +932,15 @@ class TestHuggingFaceLLMPhases(HuggingFaceLLMPhaseTestCase):
             self.assertIn("aten.", log.read_text())
 
 
+def _cache_tensors(model):
+    return [
+        (layer.conv_states[0], layer.recurrent_states[0])
+        if is_linear
+        else (layer.keys, layer.values)
+        for layer, is_linear in zip(model.cache.layers, model.cache.is_linear)
+    ]
+
+
 class TestHuggingFaceLLMPhasesDevice(HuggingFaceLLMPhaseTestCase):
     def test_prefill_retries_failed_cache_setup(self, device):
         from transformers import StaticCache
@@ -911,14 +959,6 @@ class TestHuggingFaceLLMPhasesDevice(HuggingFaceLLMPhaseTestCase):
         self.assertIsNone(model.cache)
         model.prepare_for_prefill(inputs)
         self.assertEqual(model(inputs).shape, (2, 32))
-
-    def _cache_tensors(self, model):
-        return [
-            (layer.conv_states[0], layer.recurrent_states[0])
-            if is_linear
-            else (layer.keys, layer.values)
-            for layer, is_linear in zip(model.cache.layers, model.cache.is_linear)
-        ]
 
     @parametrize("model_type", ("Llama", "Gemma2", "Qwen3", "Qwen3_5"))
     @parametrize("length", (4, 7))
@@ -1067,10 +1107,11 @@ class TestHuggingFaceLLMPhasesDevice(HuggingFaceLLMPhaseTestCase):
         torch._dynamo.reset()
         counter = CompileCounter()
         model.forward = torch.compile(model.forward, backend=counter, fullgraph=True)
-        self._decode(model, {**inputs, "decode_ids": inputs["decode_ids"][:, :1]})
+        first_step = {**inputs, "decode_ids": inputs["decode_ids"][:, :1]}
+        _run_phase("decode", model, first_step)
         with torch._dynamo.config.patch(error_on_recompile=True):
             for _ in range(2):
-                self._decode(model, inputs)
+                _run_phase("decode", model, inputs)
         self.assertEqual(counter.frame_count, 1)
 
     @parametrize("mode", ("prefill", "decode"))
@@ -1130,7 +1171,7 @@ class TestHuggingFaceLLMPhasesDevice(HuggingFaceLLMPhaseTestCase):
             ),
         ):
             model.prepare_for_prefill(inputs)
-            cache = self._cache_tensors(model)
+            cache = _cache_tensors(model)
             pointers = [
                 (first.data_ptr(), second.data_ptr()) for first, second in cache
             ]
@@ -1145,7 +1186,7 @@ class TestHuggingFaceLLMPhasesDevice(HuggingFaceLLMPhaseTestCase):
                 self.assertEqual(int(model.cache.get_seq_length()), 0)
                 self.assertEqual(compiled(inputs), expected)
                 self.assertEqual(int(model.cache.get_seq_length()), 4)
-                cache = self._cache_tensors(model)
+                cache = _cache_tensors(model)
                 self.assertEqual(cache, expected_cache)
                 actual_pointers = [(k.data_ptr(), v.data_ptr()) for k, v in cache]
                 self.assertEqual(actual_pointers, pointers)
@@ -1173,8 +1214,8 @@ class TestHuggingFaceLLMPhasesDevice(HuggingFaceLLMPhaseTestCase):
 
         model = self._make_model(model_type, device)
         inputs = self._decode_inputs(device)
-        expected = self._decode(model, inputs)
-        pointers = [(k.data_ptr(), v.data_ptr()) for k, v in self._cache_tensors(model)]
+        expected = _run_phase("decode", model, inputs)
+        pointers = [(k.data_ptr(), v.data_ptr()) for k, v in _cache_tensors(model)]
         # Also resets the cudagraph trees, so the manager only holds this test's graphs.
         torch._dynamo.reset()
         skips_before = counters["inductor"]["cudagraph_skips"]
@@ -1183,8 +1224,8 @@ class TestHuggingFaceLLMPhasesDevice(HuggingFaceLLMPhaseTestCase):
             {"triton.cudagraphs": cudagraphs, "triton.cudagraph_trees": True}
         ):
             for _ in range(3):
-                self.assertEqual(self._decode(model, inputs), expected)
-                cache = self._cache_tensors(model)
+                self.assertEqual(_run_phase("decode", model, inputs), expected)
+                cache = _cache_tensors(model)
                 actual_pointers = [(k.data_ptr(), v.data_ptr()) for k, v in cache]
                 self.assertEqual(actual_pointers, pointers)
         if cudagraphs:
@@ -1196,9 +1237,253 @@ class TestHuggingFaceLLMPhasesDevice(HuggingFaceLLMPhaseTestCase):
         self.assertEqual(counters["inductor"]["cudagraph_skips"], skips_before)
 
 
+def _tp_device():
+    """Device for two-rank TP tests: Hugging Face shards onto the accelerator, if any."""
+    accelerator = torch.accelerator.current_accelerator()
+    if accelerator is None and torch.distributed.is_gloo_available():
+        return "cpu"
+    if (
+        accelerator is not None
+        and accelerator.type == "cuda"
+        and torch.cuda.device_count() >= 2
+        and torch.distributed.is_nccl_available()
+    ):
+        return "cuda"
+    if TEST_CONFIG == "inductor_distributed":
+        raise AssertionError("tensor parallel tests require two GPUs with NCCL")
+    return None
+
+
+# Divisible by a TP size of 2, with tied embeddings like the benchmarked checkpoints.
+TP_CONFIG = {
+    "hidden_size": 32,
+    "intermediate_size": 64,
+    "num_attention_heads": 4,
+    "num_key_value_heads": 2,
+    "tie_word_embeddings": True,
+}
+TP_QWEN3_5_CONFIG = {"linear_num_key_heads": 2, "linear_num_value_heads": 4}
+
+
+@skipIfTorchDynamo("drives the benchmark harness, which calls set_stance")
+@requires_distributed
+@launches_processes
+class TestHuggingFaceTensorParallel(MultiProcessTestCase):
+    @property
+    def world_size(self):
+        return 2
+
+    def setUp(self):
+        _require_transformers()
+        if _tp_device() != self.device_type:
+            raise unittest.SkipTest(
+                "requires CPU with Gloo or two CUDA devices with NCCL"
+            )
+        if "backend_inductor" in self._testMethodName and self.device_type != "cuda":
+            raise unittest.SkipTest("Inductor TP requires CUDA/NCCL")
+        super().setUp()
+        self._spawn_processes()
+
+    def _init_process_group(self, device):
+        device = torch.device(device).type
+        # Hugging Face picks each rank's shard device from LOCAL_RANK.
+        os.environ["LOCAL_RANK"] = str(self.rank)
+        if device == "cuda":
+            torch.cuda.set_device(self.rank)
+        store = torch.distributed.FileStore(self.file_name, self.world_size)
+        torch.distributed.init_process_group(
+            "nccl" if device == "cuda" else "gloo",
+            rank=self.rank,
+            world_size=self.world_size,
+            store=store,
+        )
+        return device
+
+    @contextlib.contextmanager
+    def _checkpoint(self, model_type):
+        path = f"{self.file_name}_{model_type}"
+        if self.rank == 0:
+            torch.manual_seed(0)
+            overrides = dict(TP_CONFIG)
+            if model_type == "Qwen3_5":
+                overrides.update(TP_QWEN3_5_CONFIG)
+            _tiny_causal_lm(model_type, **overrides).save_pretrained(path)
+        torch.distributed.barrier()
+        try:
+            yield path
+        finally:
+            torch.distributed.barrier()
+            if self.rank == 0:
+                shutil.rmtree(path)
+
+    def _load(self, path, device, mode, *, batch_size=2):
+        from benchmarks.dynamo import huggingface_llm_models as llm
+
+        tokenizer = types.SimpleNamespace(vocab_size=32, eos_token_id=2)
+        with mock.patch.object(
+            llm.AutoTokenizer, "from_pretrained", return_value=tokenizer
+        ):
+            return llm.TextGenerationBenchmark.get_model_and_inputs(
+                path,
+                device,
+                batch_size=batch_size,
+                prompt_length=4,
+                inference_mode=mode,
+                decode_length=3,
+                dtype=torch.float32,
+                tp_size=2,
+            )
+
+    @contextlib.contextmanager
+    def _count_eager_all_reduces(self):
+        counts = collections.Counter()
+        all_reduce = torch.distributed.all_reduce
+
+        def counted(*args, **kwargs):
+            counts["all_reduce"] += 1
+            return all_reduce(*args, **kwargs)
+
+        with mock.patch.object(torch.distributed, "all_reduce", counted):
+            yield counts
+
+    def _gather(self, tensor):
+        # NCCL requires contiguous buffers on both sides of the collective.
+        buffer = tensor.contiguous()
+        gathered = [torch.empty_like(buffer) for _ in range(self.world_size)]
+        torch.distributed.all_gather(gathered, buffer)
+        return gathered
+
+    def _check_sharding(self, model, reference):
+        layer_types = getattr(model.model.config, "layer_types", None) or [
+            "full_attention"
+        ]
+        full_attention = layer_types.index("full_attention")
+        sharded = [
+            (f"layers.{full_attention}.self_attn.q_proj.weight", 0),
+            (f"layers.{full_attention}.self_attn.k_proj.weight", 0),
+            (f"layers.{full_attention}.self_attn.o_proj.weight", 1),
+            ("layers.0.mlp.down_proj.weight", 1),
+        ]
+        if "linear_attention" in layer_types:
+            linear = layer_types.index("linear_attention")
+            sharded.append((f"layers.{linear}.linear_attn.in_proj_qkv.weight", 0))
+        local = model.model.model.get_parameter
+        full = reference.model.model.get_parameter
+        for name, dim in sharded:
+            expected = list(full(name).shape)
+            expected[dim] //= 2
+            self.assertEqual(list(local(name).shape), expected, msg=name)
+        # Each rank holds a different shard, so this is not replicated execution.
+        weight = local(sharded[0][0])
+        self.assertNotEqual(*self._gather(weight))
+
+    def _check_cache_shapes(self, model):
+        config = model.model.config
+        for layer, is_linear in zip(model.cache.layers, model.cache.is_linear):
+            if is_linear:
+                # The linear-attention projections gather their outputs, so the
+                # recurrent state keeps every head.
+                key_dim = config.linear_num_key_heads * config.linear_key_head_dim
+                value_dim = config.linear_num_value_heads * config.linear_value_head_dim
+                conv_shape = (2, 2 * key_dim + value_dim, config.linear_conv_kernel_dim)
+                self.assertEqual(layer.conv_states[0].shape, conv_shape)
+                self.assertEqual(layer.recurrent_states[0].shape, (2, 4, 8, 8))
+            else:
+                # One of two KV heads per rank, not divided by the TP size twice.
+                self.assertEqual(layer.keys.shape, (2, 1, model.cache_capacity, 8))
+
+    @parametrize("backend", ("aot_eager", "inductor"))
+    @parametrize("model_type", ("Llama", "Qwen3", "Qwen3_5"))
+    def test_tp_matches_unsharded_reference(self, device, model_type, backend):
+        from benchmarks.dynamo.huggingface_llm_models import TextGenerationCacheModel
+        from transformers import AutoModelForCausalLM
+
+        device = self._init_process_group(device)
+        tolerance = {"atol": 1e-5, "rtol": 1e-4}
+        with self._checkpoint(model_type) as path:
+            # Rank-dependent seeds: the loader must broadcast rank 0's request.
+            torch.manual_seed(self.rank)
+            model, inputs = self._load(path, device, "decode")
+            for tensor in inputs.values():
+                self.assertEqual(*self._gather(tensor))
+            reference_model = AutoModelForCausalLM.from_pretrained(
+                path, dtype=torch.float32
+            )
+            reference = TextGenerationCacheModel(
+                reference_model.to(device).eval(), 2, 4, model.cache_capacity
+            )
+        self._check_sharding(model, reference)
+
+        prompt = {"input_ids": inputs["input_ids"]}
+        with self._count_eager_all_reduces() as counts:
+            prefill = _run_phase("prefill", model, prompt)
+        self.assertGreater(counts["all_reduce"], 0)
+        self.assertEqual(prefill, _run_phase("prefill", reference, prompt), **tolerance)
+        self.assertEqual(int(model.cache.get_seq_length()), 4)
+        self._check_cache_shapes(model)
+        self.assertEqual(_run_phase("prefill", model, prompt), prefill)
+        changed = {"input_ids": (prompt["input_ids"] + 1) % 32}
+        changed_prefill = _run_phase("prefill", model, changed)
+        self.assertNotEqual(changed_prefill, prefill)
+        self.assertEqual(
+            changed_prefill, _run_phase("prefill", reference, changed), **tolerance
+        )
+
+        decode = _run_phase("decode", model, inputs)
+        self.assertEqual(int(model.cache.get_seq_length()), 4 + 3)
+        full_ids = torch.cat([inputs["input_ids"], inputs["decode_ids"]], dim=1)
+        with torch.no_grad():
+            expected = reference.model(full_ids, use_cache=False, logits_to_keep=1)
+        self.assertEqual(decode, expected.logits[:, -1, :], **tolerance)
+        self.assertEqual(_run_phase("decode", model, inputs), decode)
+
+        for mode, mode_inputs, eager_result in (
+            ("prefill", prompt, prefill),
+            ("decode", inputs, decode),
+        ):
+            torch._dynamo.reset()
+            counter = CompileCounterWithBackend(backend)
+            eager_length = int(model.cache.get_seq_length())
+            eager_cache = [(k.clone(), v.clone()) for k, v in _cache_tensors(model)]
+            compiled = model.copy_sharing_weights()
+            compiled.forward = torch.compile(
+                compiled.forward, backend=counter, fullgraph=True
+            )
+            request = functools.partial(_run_phase, mode)
+            self.assertEqual(request(compiled, mode_inputs), eager_result, **tolerance)
+            with torch._dynamo.config.patch(error_on_recompile=True):
+                self.assertEqual(
+                    request(compiled, mode_inputs), eager_result, **tolerance
+                )
+                changed_inputs = {
+                    key: (value + 1) % 32 for key, value in mode_inputs.items()
+                }
+                actual = request(compiled, changed_inputs)
+                # Check isolation before the next eager request resets the cache.
+                self.assertEqual(int(model.cache.get_seq_length()), eager_length)
+                self.assertEqual(_cache_tensors(model), eager_cache)
+                self.assertEqual(actual, request(model, changed_inputs), **tolerance)
+            self.assertEqual(counter.frame_count, 1)
+            (graph,) = counter.graphs
+            self.assertIn("_c10d_functional.all_reduce", graph.code)
+
+    def test_tp_broadcast_padded_decode_ids(self, device):
+        device = self._init_process_group(device)
+        with self._checkpoint("Llama") as path:
+            torch.manual_seed(self.rank)
+            _, inputs = self._load(path, device, "decode", batch_size=3)
+        tokens = inputs["decode_ids"]
+        self.assertEqual(tokens.shape, (3, 3))
+        self.assertEqual(tokens.stride(), (1, 4))
+        self.assertEqual(*self._gather(tokens))
+
+
 instantiate_parametrized_tests(BenchmarkRunnerTests)
 instantiate_parametrized_tests(TestHuggingFaceLLMPerformance)
 instantiate_parametrized_tests(TestHuggingFaceLLMPhases)
+instantiate_device_type_tests(
+    TestHuggingFaceTensorParallel, globals(), only_for=("cpu", "cuda")
+)
 instantiate_device_type_tests(
     TestHuggingFaceLLMPhasesDevice, globals(), only_for=("cpu", "cuda")
 )

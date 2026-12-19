@@ -989,6 +989,8 @@ test_einops() {
 
 
 test_inductor_distributed() {
+  # TP needs two GPUs. The regular benchmark runner has only one.
+  python test/run_test.py -i dynamo/test_benchmark_runner -k "TensorParallelCUDA" --verbose
   # Smuggle a few multi-gpu tests here so that we don't have to request another large node
   echo "Testing dynamo/test_streams multi_gpu"
   python test/run_test.py -i dynamo/test_streams -k "test_cuda_current_stream_other_device or test_cuda_current_stream_queries_distinct_objects" --verbose
