@@ -443,7 +443,8 @@ class TestDistributedReshardOnLoad(MultiProcContinuousTest):
             ],
         )
 
-        device = f"cpu:{dist.get_rank()}"
+        # CPU has no per-rank device index; cpu:1 fails debug device validation.
+        device = "cpu"
         model_to_save = MyShardedModel3(src_spec).to(device)
         model_to_save._register_state_dict_hook(state_dict_hook)
         state_dict_to_save = model_to_save.state_dict()
