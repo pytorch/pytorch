@@ -238,7 +238,8 @@ def _cast_buffers(mixed_precision_config, root_module):
         if hasattr(buf, "_ddp_ignored") and buf._ddp_ignored:
             continue
 
-        buf.data = buf.to(dtype=mixed_precision_config.buffer_dtype)
+        if buf.is_floating_point():
+            buf.data = buf.to(dtype=mixed_precision_config.buffer_dtype)
 
 
 def _setup_mixed_precision_params(mixed_precision_config, root_module):
