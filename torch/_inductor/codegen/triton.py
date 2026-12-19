@@ -2782,9 +2782,9 @@ class TritonKernelOverrides(TritonOverrides):
             expr_index_dtype
         ) as real_index_dtype:
             var = cls.index_expr(expr, dtype)
-        # In a shared body, real_index_dtype is the int32 version's, so this may write
-        # a cast the int64 version would leave out, or leave one out that it would
-        # write; either cast is to the dtype the value already has.
+        # In a body generated with placeholders, real_index_dtype is int32, so this may
+        # write a cast the int64 version would leave out, or leave one out that it
+        # would write; either cast is to the dtype the value already has.
         source_dtype = var.dtype
         if real_index_dtype != dtype or var.dtype != dtype:
             converted = V.kernel.cse.generate(
@@ -2815,8 +2815,8 @@ class TritonKernelOverrides(TritonOverrides):
             and not _index_expr_fits_in_int32(expr)
         ):
             # In the int64 version this narrowing is from int64 and keeps no symbolic
-            # index (above), so it builds its own body.
-            V.kernel.mark_body_not_reusable_for_int64(
+            # index (above), so the body is not reused.
+            V.kernel.mark_body_not_reusable(
                 "an index narrowed to int32 under mask_aware_index_simplification"
             )
         return var
@@ -8942,7 +8942,7 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
 
         triton_meta_signature = signature_to_meta(
             signature,
-            # Each variant gets its own signature even when it shares the body.
+            # Each version gets its own signature, also when it reuses the body.
             size_dtype=self.dtype_to_str(self._access_underlying_dtype_unsafe()),
             argdefs=argdefs,
         )
