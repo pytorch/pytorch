@@ -194,11 +194,18 @@ def _get_tensor_min_max(
     if not isinstance(running_max, torch.Tensor):
         running_max = torch.tensor(running_max, dtype=dtype)
 
-    if not torch.isinf(running_min):
-        min_val_tensor = running_min + averaging_const_tensor * (min_val_tensor - running_min)
-    if not torch.isinf(running_max):
-        max_val_tensor = running_max + averaging_const_tensor * (max_val_tensor - running_max)
+    def update(previous, current):
+        if torch.isinf(previous):
+            return current
+        delta = current - previous
+        if X.is_cuda and torch.version.hip and dtype in (torch.float16, torch.bfloat16):
+            # HIP can contract the multiply-add. Round the difference and
+            # coefficient to the input dtype, then round the sum once.
+            return (previous.float() + averaging_const_tensor * delta.float()).to(dtype)
+        return previous + averaging_const_tensor * delta
 
+    min_val_tensor = update(running_min, min_val_tensor)
+    max_val_tensor = update(running_max, max_val_tensor)
     return min_val_tensor.item(), max_val_tensor.item()
 
 def _get_per_row_min_max(
@@ -1143,9 +1150,18 @@ class TestFusedObsFakeQuant(TestCase):
                     torch.quint8,
                     preserve_sparsity=symmetric_quant,
                 )
-                x_in = _fake_quantize_per_tensor_affine_reference(
-                    x, x_scale, x_zero_point, 0, 255
-                )
+                if device == "cuda" and torch.version.hip:
+                    # The kernel stores the scale in FP32 before computing the
+                    # zero point, and rounds the product before adding the offset.
+                    x_scale = float(np.float32(x_scale))
+                    if not symmetric_quant:
+                        x_zero_point = max(0, min(255, round(-in_running_min_ref / x_scale)))
+                    q = torch.round(x.float() * (1.0 / x_scale)) + x_zero_point
+                    x_in = ((q.clamp(0, 255) - x_zero_point) * x_scale).to(dtype)
+                else:
+                    x_in = _fake_quantize_per_tensor_affine_reference(
+                        x, x_scale, x_zero_point, 0, 255
+                    )
                 self.assertEqual(scale, x_scale)
                 self.assertEqual(zero_point, x_zero_point)
             else:
