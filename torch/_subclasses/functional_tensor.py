@@ -202,29 +202,40 @@ class FunctionalTensor(torch.Tensor):
         # symbolic tensor this takes the call from 144us to 21us.
         storage_size = None if is_sparse_any(elem) else elem.untyped_storage().size()
 
-        out = torch.Tensor._make_wrapper_subclass(
-            # TODO: right now, _make_wrapper_subclass's dynamic shape interaction is not great.
-            # Calling the overload that has kwargs causes us to go down the first overload path,
-            # which will **always** specialize sizes.
-            # We should probably eventually fix this so that the first overload can just handle dynamic shapes.
-            cls,
-            elem.shape,  # sizes
-            elem.stride() if not is_sparse_any(elem) else None,  # strides
-            (
-                elem.storage_offset() if not is_sparse_any(elem) else None
-            ),  # storage_offset
-            None,  # memory_format
-            elem.dtype,  # dtype
-            elem.layout,  # layout
-            elem.device,  # device
-            False,  # pin_memory
-            elem.requires_grad,  # requires_grad
-            None,  # dispatch_sizes_strides_policy
-            False,  # dispatch_device
-            is_sparse_compressed(elem),  # dispatch_layout
-            extra_dispatch_keys,  # _extra_dispatch_keys
-            storage_size,  # storage_size
+        # Mirror FunctionalTensorWrapper (FunctionalTensorWrapper.cpp): if the
+        # wrapped tensor is not an inference tensor (e.g., an input created
+        # outside inference_mode or a view of one), the FunctionalTensor
+        # wrapper must also keep Autograd / ADInplaceOrView keys even when
+        # InferenceMode is active during tracing.
+        inference_ctx = (
+            torch._C._InferenceMode(False)
+            if torch.is_inference_mode_enabled() and not elem.is_inference()
+            else contextlib.nullcontext()
         )
+        with inference_ctx:
+            out = torch.Tensor._make_wrapper_subclass(
+                # TODO: right now, _make_wrapper_subclass's dynamic shape interaction is not great.
+                # Calling the overload that has kwargs causes us to go down the first overload path,
+                # which will **always** specialize sizes.
+                # We should probably eventually fix this so that the first overload can just handle dynamic shapes.
+                cls,
+                elem.shape,  # sizes
+                elem.stride() if not is_sparse_any(elem) else None,  # strides
+                (
+                    elem.storage_offset() if not is_sparse_any(elem) else None
+                ),  # storage_offset
+                None,  # memory_format
+                elem.dtype,  # dtype
+                elem.layout,  # layout
+                elem.device,  # device
+                False,  # pin_memory
+                elem.requires_grad,  # requires_grad
+                None,  # dispatch_sizes_strides_policy
+                False,  # dispatch_device
+                is_sparse_compressed(elem),  # dispatch_layout
+                extra_dispatch_keys,  # _extra_dispatch_keys
+                storage_size,  # storage_size
+            )
         torch._C._set_throw_on_mutable_data_ptr(out)
         out.elem = elem
 
