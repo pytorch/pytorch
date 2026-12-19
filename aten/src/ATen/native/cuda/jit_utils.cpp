@@ -157,6 +157,11 @@ class __promote : public __promote_imp<_A1, _A2, _A3> {};
 #ifdef USE_ROCM
 const std::string jit_preamble = R"ESCAPE(
 #pragma clang force_cuda_host_device begin
+// HIP declares no float overload of erfinv; template avoids colliding if a future HIP adds one.
+template <typename T>
+inline float erfinv(T x) {
+  return erfinvf(static_cast<float>(x));
+}
 )ESCAPE";
 const std::string jit_epilogue = R"ESCAPE(
 #pragma clang force_cuda_host_device end
