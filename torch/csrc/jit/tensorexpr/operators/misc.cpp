@@ -633,7 +633,7 @@ Tensor computeCat(
       outputStrides,
       [&](const std::vector<VarHandle>& axes) {
         if (nonEmptyInputs.empty()) {
-          return ExprHandle(0);
+          return promoteToDtype(ExprHandle(0), highType);
         }
 
         int64_t dim_ = std::get<int64_t>(argDim);
