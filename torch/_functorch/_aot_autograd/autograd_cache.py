@@ -71,7 +71,7 @@ from torch.fx.experimental.symbolic_shapes import (
     GuardOnDataDependentSymNode,
 )
 from torch.fx.node import Node
-from torch.utils._triton import has_triton_package
+from torch.utils._triton import get_triton_version, has_triton_package
 
 from .aot_autograd_result import (
     AOTAutogradResult,
@@ -1069,9 +1069,7 @@ def _check_triton_cache_version() -> None:
     #
     # Without caching, we naturally do this initialization when tracing through
     # the graph with the autograd engine.
-    import triton
-
-    if triton.__version__ < "3.2.0":
+    if get_triton_version() < (3, 2):
         raise BypassAOTAutogradCache("AOTAutogradCache requires triton 3.2.0")
 
 
