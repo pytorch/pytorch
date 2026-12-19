@@ -29,7 +29,7 @@ from typing import Any, cast, TYPE_CHECKING, Union
 from torch._guards import ReconstructionStatus
 from torch.utils._pytree import MappingKey
 
-from .. import graph_break_hints, polyfills, variables
+from .. import graph_break_hints, polyfills, utils, variables
 from ..bytecode_transformation import (
     create_call_function,
     create_call_method,
@@ -2409,7 +2409,32 @@ class DunderDictVariable(ConstDictVariable):
         **kwargs: Any,
     ) -> None:
         super().__init__({}, **kwargs)
+        # Keep owner as a direct VT field so VariableTracker.visit reaches it
+        # (self.items is a SideEffectsProxyDict, not a plain dict) and
+        # prune_dead_object_new keeps a newly created owner alive when only its
+        # __dict__ escapes.
+        self.owner = vt
         self.items = SideEffectsProxyDict(vt, tx)
+
+    def can_reconstruct(
+        self, codegen: "PyCodegen", *, visiting: set[int]
+    ) -> ReconstructionStatus:
+        if not codegen.value_from_source and self.source is not None:
+            return super().can_reconstruct(codegen, visiting=visiting)
+        return codegen.can_reconstruct(self.owner, visiting=visiting)
+
+    def reconstruct(self, codegen: "PyCodegen") -> None:
+        if not codegen.value_from_source and self.source is not None:
+            super().reconstruct(codegen)
+            return
+        codegen.add_push_null(
+            lambda: codegen.load_import_from(utils.__name__, "object_get_dict")
+        )
+        codegen(self.owner)
+        codegen.extend_output(create_call_function(1, False))
+
+    def reconstruct_pycode(self, codegen: Any) -> str:
+        raise NotImplementedError(f"reconstruct_pycode not implemented for {self}")
 
     def setitem(self, name: str, value: VariableTracker) -> None:
         self.items[name] = value
