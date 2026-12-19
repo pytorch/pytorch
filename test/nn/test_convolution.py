@@ -4154,6 +4154,19 @@ class TestConvolutionNNCPU(NNTestCase):
         y = F.conv1d(x, torch.randn(1, 1, 3))
         self.assertEqual(y[3, 0].isnan().nonzero().flatten().tolist(), [7, 8, 9])
 
+    @parametrize_test("mkldnn", [True, False])
+    @parametrize_test("dim", [2, 3])
+    @dtypes(torch.float32, torch.bfloat16)
+    def test_conv_transpose_zero_output_size(self, device, dtype, dim, mkldnn):
+        # https://github.com/pytorch/pytorch/issues/206416
+        # oneDNN (bf16, or fp32 with batch > 1) and slow_conv_transpose must agree.
+        conv = getattr(nn, f"ConvTranspose{dim}d")(3, 4, 1, padding=1)
+        conv = conv.to(device, dtype)
+        x = torch.ones(2, 3, 2, *([4] * (dim - 1)), device=device, dtype=dtype)
+        with torch.backends.mkldnn.flags(enabled=mkldnn):
+            with self.assertRaisesRegex(RuntimeError, "Output size is too small"):
+                conv(x)
+
     def test_conv_contiguous_for_oneDNN(self):
         # See https://github.com/pytorch/pytorch/issues/80837.
         for dtype in [torch.float, torch.bfloat16, torch.half]:

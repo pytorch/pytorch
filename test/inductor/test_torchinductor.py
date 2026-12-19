@@ -19773,6 +19773,31 @@ def forward(self, arg0_1: "Sym(s77)", arg1_1: "Sym(s27)", arg2_1: "Sym(s53)", ar
             with self.assertRaisesRegex(RuntimeError, "Output size is too small"):
                 _ = torch.compile(model)(inputs)
 
+    @parametrize("dim", (2, 3))
+    @parametrize("batch", (0, 1, 2))
+    @parametrize("dtype", (torch.float32, torch.bfloat16))
+    def test_conv_transpose_partial_zero_output(self, dim, batch, dtype):
+        # https://github.com/pytorch/pytorch/issues/206416
+        # Only the first spatial dim of the output is zero, and the Linear consumer
+        # lets Inductor drop the conv, so compiled raises only if the meta check does.
+        # In eager, batch 2 and bf16 take the oneDNN path, batch 0 ConvBackend::Empty.
+        conv_t = getattr(torch.nn, f"ConvTranspose{dim}d")(3, 4, 1, padding=1)
+        linear = torch.nn.Linear(2, 28)
+        conv_t, linear = conv_t.to(dtype), linear.to(dtype)
+        x = torch.ones(batch, 3, 2, *([4] * (dim - 1)), dtype=dtype)
+
+        def fn(x):
+            return linear(conv_t(x))
+
+        compiled = torch.compile(fn, fullgraph=True, dynamic=False)
+        with torch.no_grad():
+            if batch == 0:
+                self.assertEqual(compiled(x), fn(x))
+                return
+            for f in (fn, compiled):
+                with self.assertRaisesRegex(RuntimeError, "Output size is too small"):
+                    f(x)
+
     @requires_cuda
     def test_conv_transpose_zero_size_output(self):
         # CUDA/HIP support zero-sized spatial outputs for conv_transpose by
