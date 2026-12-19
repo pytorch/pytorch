@@ -28,7 +28,9 @@ from torch.testing._internal.common_distributed import (
     skip_if_lt_x_gpu,
 )
 from torch.testing._internal.common_utils import (  # type: ignore[attr-defined]
+    instantiate_parametrized_tests,
     IS_LINUX,
+    parametrize,
     run_tests,
     TEST_WITH_TORCHINDUCTOR,
     TestCase,
@@ -953,6 +955,7 @@ def find_buffer_assignments(code):
     return tuple(f"buf{match.group(1)}" for match in matches)
 
 
+@instantiate_parametrized_tests
 class CompileTestCPU(TestCase):
     def setUp(self):
         super().setUp()
@@ -971,6 +974,74 @@ class CompileTestCPU(TestCase):
 
     def tearDown(self):
         dist.destroy_process_group()
+
+    def test_remapped_all_gather_dtype_validation(self):
+        def fn(x, outputs):
+            return dist.all_gather(outputs, x)
+
+        x = torch.tensor([1], dtype=torch.int64)
+        outputs = [torch.zeros(1) for _ in range(self.world_size)]
+        msg = "Invalid usage of tensors with different dtypes"
+        for gather in (fn, torch.compile(fn, backend="eager")):
+            with self.assertRaisesRegex(ValueError, msg):
+                gather(x, outputs)
+
+        torch._dynamo.reset()
+        compiled = torch.compile(fn, backend="eager", fullgraph=True)
+        with self.assertRaisesRegex(torch._dynamo.exc.Unsupported, msg):
+            compiled(x, outputs)
+
+        outputs = [output.to(x.dtype) for output in outputs]
+        self.assertIsNone(compiled(x, outputs))
+        self.assertEqual(outputs, [x] * self.world_size)
+
+    def test_remapped_reduce_scatter_list_size_validation(self):
+        def fn(output, inputs):
+            return dist.reduce_scatter(output, inputs)
+
+        output = torch.zeros(2)
+        x = torch.ones_like(output)
+        msg = "invalid input tensor list size, must be world size"
+        for scatter in (fn, torch.compile(fn, backend="eager")):
+            with self.assertRaisesRegex(RuntimeError, msg):
+                scatter(output, [x])
+
+        torch._dynamo.reset()
+        compiled = torch.compile(fn, backend="eager", fullgraph=True)
+        with self.assertRaisesRegex(torch._dynamo.exc.Unsupported, msg):
+            compiled(output, [x])
+
+        inputs = [x.clone() for _ in range(self.world_size)]
+        expected = output.clone()
+        fn(expected, inputs)
+        self.assertIsNone(compiled(output, inputs))
+        self.assertEqual(output, expected)
+
+    @parametrize("op", ("all_reduce", "all_gather", "reduce_scatter"))
+    def test_remapped_collective_non_member(self, op):
+        group = dist.new_group([1])
+
+        def fn(x, outputs):
+            if op == "all_reduce":
+                return dist.all_reduce(x, group=group)
+            if op == "all_gather":
+                return dist.all_gather(outputs, x, group=group)
+            return dist.reduce_scatter(x, outputs, group=group)
+
+        x = torch.ones(1)
+        outputs = [torch.zeros_like(x)]
+        msg = rf"Running {op} on global rank 0 .* does not belong"
+        for collective in (fn, torch.compile(fn, backend="eager")):
+            with self.assertWarnsRegex(UserWarning, msg):
+                self.assertIsNone(collective(x, outputs))
+            self.assertEqual(x, torch.ones_like(x))
+            self.assertEqual(outputs, [torch.zeros_like(x)])
+
+        torch._dynamo.reset()
+        compiled = torch.compile(fn, backend="eager", fullgraph=True)
+        with self.assertRaises(torch._dynamo.exc.Unsupported) as cm:
+            compiled(x, outputs)
+        self.assertNotIn("Unsupported group type", str(cm.exception))
 
     @fresh_cache()
     def _test_inductor_all_reduce_cpu(self, cpp_wrapper=False):
