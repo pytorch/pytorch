@@ -2,20 +2,11 @@
 #include <ATen/core/Tensor.h>
 #include <ATen/mps/MPSProfiler.h>
 #include <ATen/native/mps/OperationUtils.h>
+#include <ATen/native/mps/kernels/MultiTensorApply.h>
 
 static_assert(sizeof(bool) == 1);
 
 namespace at::native::mps {
-
-static constexpr int64_t kChunkSize = 65536;
-static constexpr int64_t kmaxThreadGroups = 32;
-static constexpr int64_t kmaxTensors = 32;
-
-struct MetadataArguments { // the size of this struct must be less than 4 kilobytes
-  uint64_t numels[kmaxTensors];
-  uint64_t threadgroup_to_tensor[kmaxThreadGroups];
-  uint64_t threadgroup_to_chunk[kmaxThreadGroups];
-};
 
 struct FusedAdamEncodingFunctor {
   void operator()(id<MTLComputeCommandEncoder>& computeEncoder,

@@ -1,4 +1,5 @@
 #include <ATen/native/Distributions.h>
+#include <ATen/native/mps/kernels/Distributions.h>
 #include <c10/metal/atomic.h>
 #include <c10/metal/error.h>
 #include <c10/metal/random.h>
@@ -446,8 +447,6 @@ REGISTER_BERNOULLI(short);
 REGISTER_BERNOULLI(int);
 REGISTER_BERNOULLI(long);
 
-constant constexpr int BINOMIAL_RANDOMS_STRIDE = 32;
-
 template <typename T>
 kernel void standard_binomial(
     device T* output [[buffer(0)]],
@@ -459,7 +458,7 @@ kernel void standard_binomial(
   float prob = static_cast<float>(prob_in[tid]);
   long seed = seed_base_offset.x;
   long base =
-      seed_base_offset.y + static_cast<long>(tid) * BINOMIAL_RANDOMS_STRIDE;
+      seed_base_offset.y + static_cast<long>(tid) * kRandomsStridePerThread;
   BaseSampler<float, c10::metal::RandSampler> sampler(
       c10::metal::RandSampler(seed, base));
   output[tid] = static_cast<T>(
@@ -484,15 +483,13 @@ REGISTER_BINOMIAL(bfloat);
 // which originates from NumPy's random module (Copyright 2005 Robert Kern).
 // Each thread uses a per-thread RNG offset stride to allow variable-length
 // rejection loops without colliding with other threads' random streams.
-constant constexpr int GAMMA_RANDOMS_STRIDE = 32;
-
 static float gen_gamma(
     float alpha,
     constant long2& seed_base_offset,
     uint32_t elem_idx) {
   float scale = 1.0f;
-  long base =
-      seed_base_offset.y + static_cast<long>(elem_idx) * GAMMA_RANDOMS_STRIDE;
+  long base = seed_base_offset.y +
+      static_cast<long>(elem_idx) * kRandomsStridePerThread;
   long seed = seed_base_offset.x;
   int rng_idx = 0;
 
@@ -766,7 +763,6 @@ REGISTER_DIRICHLET_GRAD(bfloat);
 // TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE
 // SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 // ============================================================================
-constant constexpr int POISSON_RANDOMS_STRIDE = 32;
 
 inline int sample_poisson_knuth(
     float lambda,
@@ -829,7 +825,7 @@ kernel void poisson_kernel(
     uint tid [[thread_position_in_grid]]) {
   float lambda = static_cast<float>(lambda_in[tid]);
   long base =
-      seed_base_offset.y + static_cast<long>(tid) * POISSON_RANDOMS_STRIDE;
+      seed_base_offset.y + static_cast<long>(tid) * kRandomsStridePerThread;
   long seed = seed_base_offset.x;
   int rng_idx = 0;
 
