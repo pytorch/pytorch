@@ -294,7 +294,9 @@ elif [[ "$BUILD_ENVIRONMENT" == *xpu* ]]; then
   # setting PYTHON_TEST_EXTRA_OPTION
   export PYTHON_TEST_EXTRA_OPTION="--xpu"
   # disable timeout due to shard not balance for xpu
-  export NO_TEST_TIMEOUT=True
+  if [[ "$TEST_CONFIG" != distributed ]]; then
+    export NO_TEST_TIMEOUT=True
+  fi
   # The XPU test container has no S3 write credentials for gha-artifacts
   export PYTORCH_TEST_NO_UPLOAD_ARTIFACTS_WHILE_RUNNING=1
 elif [[ "$BUILD_ENVIRONMENT" == *pallas-tpu* ]]; then
@@ -332,6 +334,10 @@ if [[ "$BUILD_ENVIRONMENT" == *xpu* ]]; then
   if [ -f /opt/intel/oneapi/mpi/latest/env/vars.sh ]; then
     # shellcheck disable=SC1091
     source /opt/intel/oneapi/mpi/latest/env/vars.sh
+  fi
+  if [ -f /opt/intel/oneapi/libfabric/latest/env/vars.sh ]; then
+    # shellcheck disable=SC1091
+    source /opt/intel/oneapi/libfabric/latest/env/vars.sh
   fi
   # shellcheck disable=SC1091
   source /opt/intel/oneapi/pti/latest/env/vars.sh
@@ -2215,7 +2221,7 @@ test_distributed() {
     install_flydsl
   fi
   # shellcheck disable=SC2086
-  time python test/run_test.py --distributed-tests "${filter_arg[@]}" --shard "$SHARD_NUMBER" "$NUM_TEST_SHARDS" $INCLUDE_CLAUSE --verbose
+  time python test/run_test.py --distributed-tests "${filter_arg[@]}" --shard "$SHARD_NUMBER" "$NUM_TEST_SHARDS" $INCLUDE_CLAUSE --verbose $PYTHON_TEST_EXTRA_OPTION
   assert_git_not_dirty
 
   # The C++ / mpiexec distributed tests below require multiple GPUs.

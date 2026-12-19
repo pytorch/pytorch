@@ -166,6 +166,14 @@ function install_ubuntu_omix() {
     rm -rf /var/lib/apt/lists/* /tmp/* /var/tmp/*
 }
 
+function install_ubuntu_xccl_deps() {
+    # oneCCL needs libnl to read the Xe Link fabric topology
+    apt-get update -y
+    apt-get install -y --no-install-recommends libnl-genl-3-200
+    apt-get clean
+    rm -rf /var/lib/apt/lists/*
+}
+
 function install_rhel_omix() {
     . /etc/os-release
     if [[ ! " 8.10 " =~ " ${VERSION_ID} " ]]; then
@@ -193,6 +201,7 @@ if [[ -n "$OMIX_VERSION" ]]; then
     case "$ID" in
         ubuntu)
             install_ubuntu_omix
+            install_ubuntu_xccl_deps
         ;;
         rhel|almalinux)
             install_rhel_omix
