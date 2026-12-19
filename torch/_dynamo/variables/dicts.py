@@ -1026,6 +1026,28 @@ class ConstDictVariable(VariableTracker):  # noqa: RVT001
             del self.items[key]
         return value
 
+    def _install_popitem_guard(self, tx: "InstructionTranslatorBase") -> None:
+        # popitem() picks its entry by position, so no key or value guard covers it.
+        name = strip_local_scope(self.source.name) if self.source else "dict"
+        if self.items:
+            traced = (
+                "removed and returned the entry at a fixed position of the dict "
+                "seen while tracing, so a dict with different keys or key order "
+                "must recompile"
+            )
+        else:
+            traced = (
+                "raised KeyError on the empty dict seen while tracing, so a "
+                "non-empty dict must recompile"
+            )
+        self.install_dict_order_guard(
+            tx,
+            recompile_hint=(
+                f"`{name}.popitem()` {traced}. If the dict's layout varies between "
+                f"calls, use `{name}.pop(key)` with an explicit key instead."
+            ),
+        )
+
     def dict_popitem(
         self,
         tx: "InstructionTranslatorBase",
@@ -1035,7 +1057,8 @@ class ConstDictVariable(VariableTracker):  # noqa: RVT001
         if not self.is_mutable():
             return None
         # dict.popitem() takes no args (arity enforced by MethodFlags NOARGS).
-        # OrderedDict.popitem(last=) is handled by OrderedDictVariable.call_method.
+        # OrderedDict.popitem(last=) is handled by OrderedDictVariable.popitem.
+        self._install_popitem_guard(tx)
         if not self.items:
             raise_observed_exception(
                 KeyError,
@@ -1540,7 +1563,10 @@ class OrderedDictVariable(ConstDictVariable):  # noqa: RVT001
         tx: "InstructionTranslatorBase",
         args: list[VariableTracker],
         kwargs: dict[str, VariableTracker],
-    ) -> VariableTracker:
+    ) -> VariableTracker | None:
+        if not self.is_mutable():
+            return None
+        self._install_popitem_guard(tx)
         if not self.items:
             raise_observed_exception(
                 KeyError, tx, args=["popitem(): dictionary is empty"]
@@ -2454,9 +2480,27 @@ class DunderDictVariable(ConstDictVariable):
             source=None,
         )
 
+    def dict_popitem(
+        self,
+        tx: "InstructionTranslatorBase",
+        args: list[VariableTracker],
+        kwargs: dict[str, VariableTracker],
+    ) -> VariableTracker:
+        # SideEffectsProxyDict iterates pending mutations first, so it does not
+        # know which entry CPython's popitem() removes, and __dict__ installs no
+        # key guards that would pin the traced order.
+        unimplemented(
+            gb_type="object __dict__ popitem",
+            context=f"{self.source.name if self.source else '__dict__'}.popitem()",
+            explanation="Dynamo does not track the insertion order of an object's "
+            "__dict__, so it cannot tell which entry popitem() removes.",
+            hints=[*graph_break_hints.SUPPORTABLE],
+        )
+
     # ref: https://github.com/python/cpython/blob/c3aefdb9eff0734058376b96fc86d89b1a345d75/Objects/dictobject.c#L5252-L5273
     tp_methods = {
         "copy": Method(dict_copy),
+        "popitem": Method(dict_popitem),
     }
 
     # Mutations to __dict__ are tracked through side effects (SideEffectsProxyDict),

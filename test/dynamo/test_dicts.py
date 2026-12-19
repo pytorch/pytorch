@@ -294,6 +294,44 @@ class DictTests(torch._dynamo.test_case.TestCase):
             torch.compile(fn, backend="eager", fullgraph=True)(x), expected
         )
 
+    @torch._dynamo.config.patch(recompile_limit=16)
+    @parametrize("last", [True, False])
+    @parametrize("dict_type", [dict, OrderedDict])
+    def test_popitem_input_dict_guards_key_order(self, dict_type, last):
+        # https://github.com/pytorch/pytorch/issues/209575
+        if dict_type is dict and not last:
+            self.skipTest("dict.popitem() takes no arguments")
+
+        def fn(x, d):
+            try:
+                kv = d.popitem() if dict_type is dict else d.popitem(last=last)
+            except KeyError:
+                kv = None
+            return x * 2, kv
+
+        def make_inputs():
+            yield dict_type([("a", 1), ("b", 2)])
+            yield dict_type([("b", 2), ("a", 1)])
+            yield dict_type([("a", 1), ("b", 2), ("c", 3)])
+            if dict_type is OrderedDict:
+                # Same key set as the first input, different linked order.
+                od = dict_type([("a", 1), ("b", 2)])
+                od.move_to_end("a")
+                yield od
+
+        cnt = torch._dynamo.testing.CompileCounter()
+        opt_fn = torch.compile(fn, backend=cnt, fullgraph=True)
+        x = torch.ones(1)
+        layouts = set()
+        for ref, res in zip(make_inputs(), make_inputs()):
+            # Drain past empty so the KeyError path is traced too.
+            for _ in range(len(ref) + 1):
+                # Dynamo guards both the linked order and the underlying dict order.
+                layouts.add((tuple(res), tuple(dict.__iter__(res))))
+                self.assertEqual(opt_fn(x, res), fn(x, ref))
+                self.assertEqual(list(res.items()), list(ref.items()))
+        self.assertEqual(cnt.frame_count, len(layouts))
+
     @parametrize("flag", [0, 1, "", "x", None, ()])
     def test_move_to_end_non_bool_constant_last_matches_eager(self, flag):
         # CPython resolves `last` with PyObject_IsTrue, so non-bool constants
@@ -880,6 +918,31 @@ class DictTests(torch._dynamo.test_case.TestCase):
             torch.compile(fn, backend="eager", fullgraph=True)(x, obj), x + 2
         )
         self.assertNotIn("a", obj.__dict__)
+
+    @parametrize("mutate_first", [False, True])
+    def test_dunder_dict_popitem_matches_eager(self, mutate_first):
+        # https://github.com/pytorch/pytorch/issues/209575
+        class Obj:
+            def __init__(self, keys):
+                for k in keys:
+                    setattr(self, k, ord(k))
+
+        def fn(x, obj):
+            if mutate_first:
+                # Updating an existing attribute keeps its position in __dict__.
+                obj.a = 0
+            return x + 1, obj.__dict__.popitem()
+
+        opt_fn = torch.compile(fn, backend="eager")
+        x = torch.ones(1)
+        for keys in ("ab", "ba", "abc"):
+            ref, res = Obj(keys), Obj(keys)
+            self.assertEqual(opt_fn(x, res), fn(x, ref))
+            self.assertEqual(list(res.__dict__.items()), list(ref.__dict__.items()))
+
+        torch._dynamo.reset()
+        with self.assertRaisesRegex(Unsupported, "object __dict__ popitem"):
+            torch.compile(fn, backend="eager", fullgraph=True)(x, Obj("ab"))
 
     @parametrize("present", [False, True])
     def test_ordered_dict_subclass_setdefault_dispatch(self, present):
@@ -4711,6 +4774,24 @@ class DictGuardTests(LoggingTestCase):
                 "`len(d)` was replaced with the entry count seen while tracing",
                 failures[0],
             )
+
+    def test_dict_popitem_recompile_hint(self):
+        failures = []
+
+        def fn(x, d):
+            return x + 1, d.popitem()
+
+        compiled_fn = torch._dynamo.optimize(
+            "eager",
+            nopython=True,
+            guard_fail_fn=lambda failure: failures.append(failure.reason),
+        )(fn)
+        x = torch.ones(1)
+        compiled_fn(x, {"a": 1, "b": 2})
+        compiled_fn(x, {"b": 2, "a": 1})
+
+        self.assertIn("`d.popitem()` removed and returned the entry", failures[0])
+        self.assertIn("use `d.pop(key)` with an explicit key", failures[0])
 
     def test_dict_update_recompile_hint(self):
         failures = []
