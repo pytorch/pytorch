@@ -882,6 +882,16 @@ class TestNN(NNTestCase):
             nn.Sequential(l1, l2, l3, l4, l1, l2, l3, l4, l1, l2, l3, l4, l1, l2, l3, l4)
         )
 
+    def test_Sequential_imul_named_modules(self):
+        l1 = nn.Linear(10, 20)
+        l2 = nn.Linear(20, 30)
+        n = nn.Sequential(OrderedDict([("a", l1), ("b", l2)]))
+        n *= 2
+        self.assertEqual(list(n._modules.keys()), ["a", "b", "2", "3"])
+        self.assertEqual(list(n), [l1, l2, l1, l2])
+        n *= 2
+        self.assertEqual(list(n), [l1, l2, l1, l2, l1, l2, l1, l2])
+
     def test_Sequential_append(self):
         l1 = nn.Linear(10, 20)
         l2 = nn.Linear(20, 30)
