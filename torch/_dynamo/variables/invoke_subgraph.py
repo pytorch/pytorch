@@ -6,9 +6,11 @@ higher-order operator.
 
 import collections
 import enum
+import functools
 import logging
 import traceback
 import types
+from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any, cast, NamedTuple, TYPE_CHECKING, TypeGuard
 
@@ -22,7 +24,7 @@ from torch._dynamo._guard_check_specs import (
     UnsupportedGuardCheckSpec,
 )
 from torch._dynamo.exc import unimplemented
-from torch._dynamo.guards import GUARD_VALUE_DISPATCH
+from torch._dynamo.guards import GUARD_VALUE_DISPATCH, install_guard
 from torch._dynamo.source import SyntheticLocalSource
 from torch._dynamo.utils import _make_inlined, constants_identical, unpack_iterable
 from torch._dynamo.variables.base import VariableTracker
@@ -91,6 +93,8 @@ hc_log = torch._logging.getArtifactLogger(__name__, "hierarchical_compile")
 #   - arg_sources: sources of the original call's arguments
 #   - subgraph_input_mapping: how each lifted arg maps back to user inputs or captures
 #   - output_metadata: shape/stride/dtype/device of outputs
+#   - traced_sources: sources accessed during the trace (also kept for
+#     reuse_hash_fn entries, which have no condition)
 #
 # Paired with an InvokeSubgraphReuseCondition containing:
 #   - input_checks: (tag, tensor_metadata) per input
@@ -127,6 +131,13 @@ hc_log = torch._logging.getArtifactLogger(__name__, "hierarchical_compile")
 #   LiftedSyntheticObject(ctor_fn, ctor_args, ctor_arg_sources)
 #       Synthetic object (opaque type with SyntheticLocalSource).
 #       Reconstructed via synthetic_graph_input with cached constructor info.
+#
+# Stamping out also stands in for tracing the body here, so it:
+#   - records the entry's traced_sources (remapped) on the current tracer, so
+#     an enclosing nested_compile_region's reuse condition covers them, and
+#   - installs the matched condition's guards under the new sources, so the
+#     frame guards what the reused body read (a TENSOR_MATCH by wrapping the
+#     new tensor through VariableBuilder, which installs its own).
 #
 # SAFETY
 # ======
@@ -536,12 +547,16 @@ def build_reuse_condition(
        At lookup time, the treespec ensures structural equivalence, and
        then we compare tags and metadata leaf-by-leaf.
 
-    2. **Guard checks** (from traced_sources): During the subgraph trace,
-       every source accessed via VariableBuilder is recorded. We look up
-       all guards installed on those sources (and on the arg_sources) to
-       build the set of guards that must be re-evaluated on cache hit.
-       This is more robust than guard diffing because it catches guards
-       that were already installed before the subgraph trace began.
+    2. **Guard checks** (from traced_sources): traced_sources holds every
+       source the subgraph read: sources wrapped through VariableBuilder,
+       cell and global reads served from side effects, sources read inside
+       nested subgraphs (each subtracer passes its own up when it exits),
+       and, remapped to this call's sources, the reads of any region stamped
+       out inside it. We look up all guards installed on those sources (and
+       on the arg_sources) to build the set of guards that must be
+       re-evaluated on cache hit. This is more robust than guard diffing
+       because it catches guards that were already installed before the
+       subgraph trace began.
 
     Raise if any guard type is unsupported, as a feedback for compiler
     developers to support that guard type.
@@ -643,6 +658,18 @@ def build_source_replacement(
         for old, new in zip(old_arg_sources, new_arg_sources)
         if old is not None and new is not None and old != new
     }
+
+
+def make_source_replacement_fn(
+    source_replacement: dict[Source, Source],
+) -> Callable[[Source], Source]:
+    """Return the Source.clone callback that applies source_replacement and
+    leaves every other source as is."""
+
+    def replace(source: Source) -> Source:
+        return source_replacement.get(source, source)
+
+    return replace
 
 
 def _treespecs_identical(a: pytree.TreeSpec, b: pytree.TreeSpec, /) -> bool:
@@ -793,8 +820,7 @@ def is_reusable(
     # `layers[0].weight` gets remapped to `layers[1].weight`. This
     # parameterization is central in getting the new sources and then running
     # guards on them.
-    def replacement_fn(s: Source) -> Source:
-        return source_replacement.get(s, s)
+    replacement_fn = make_source_replacement_fn(source_replacement)
 
     # Check for mutations on remapped traced_sources.
     if source_replacement:
@@ -889,7 +915,9 @@ def find_reuse_match(
     tx: "InstructionTranslatorBase",
     fn_var: Any,
     fingerprint: InputFingerprint,
-) -> InvokeSubgraphReuseEntry | None:
+) -> "tuple[InvokeSubgraphReuseCondition, InvokeSubgraphReuseEntry] | None":
+    """Return the (condition, entry) pair of the first cached subgraph that is
+    reusable for the current call, or None."""
     from torch._guards import InvokeSubgraphCache
 
     invoke_subgraph_cache = tx.output.tracing_context.hop_dispatch_set_cache.get_cache(
@@ -925,6 +953,8 @@ def save_reuse_entry(
     max_reuse_entries: int = 8,
     condition: "InvokeSubgraphReuseCondition | None" = None,
     hash_key: int | None = None,
+    *,
+    traced_sources: OrderedSet[Source],
 ) -> None:
     """Save a traced subgraph into the reuse cache for future cache hits.
 
@@ -936,6 +966,11 @@ def save_reuse_entry(
     Exactly one of ``condition`` or ``hash_key`` must be provided.
     ``condition`` stores the entry in the guard-based cache (linear scan);
     ``hash_key`` stores it in the hash-key cache (O(1) lookup).
+
+    ``traced_sources`` are the sources the subgraph read. stamp_out_subgraph
+    records them (remapped to the new call's sources) on the current tracer,
+    so an enclosing nested_compile_region also sees reads made inside a
+    stamped-out region.
     """
     from torch._guards import InvokeSubgraphCache
 
@@ -993,6 +1028,7 @@ def save_reuse_entry(
         # rewrite captured variable sources for the current invocation.
         arg_sources=fingerprint.arg_sources,
         num_user_outputs=num_user_outputs,
+        traced_sources=traced_sources,
     )
     if condition is not None:
         invoke_subgraph_cache.add_reuse_entry(
@@ -1055,10 +1091,79 @@ def find_reuse_entry_by_key(
     )
 
 
+def _same_guard_check(a: Guard, b: Guard) -> bool:
+    """Whether guards ``a`` and ``b`` on the same source build the same check.
+
+    Plain-function guards such as TYPE_MATCH share one create_fn, but guards
+    such as HASATTR or NOT_PRESENT_IN_GENERIC_DICT use a functools.partial
+    built at each install, so compare the partial's function and arguments.
+    """
+    fa, fb = a.create_fn, b.create_fn
+    if fa is fb:
+        return True
+    if not (isinstance(fa, functools.partial) and isinstance(fb, functools.partial)):
+        return False
+    return (
+        fa.func is fb.func
+        and len(fa.args) == len(fb.args)
+        and fa.keywords.keys() == fb.keywords.keys()
+        and all(constants_identical(x, y) for x, y in zip(fa.args, fb.args))
+        and all(
+            constants_identical(fa.keywords[k], fb.keywords[k]) for k in fa.keywords
+        )
+    )
+
+
+def install_stamped_out_guards(
+    tx: "InstructionTranslatorBase",
+    condition: InvokeSubgraphReuseCondition,
+    replace: Callable[[Source], Source],
+    resolve_value: Callable[[Source], Any],
+) -> None:
+    """Install the matched reuse condition's guards under the current call's
+    sources, as tracing the stamped-out body here would have.
+
+    This also applies outside any enclosing region: each reused call adds its
+    own guards to the frame, so changing a reused layer after compile (e.g.
+    layers[1].flag) recompiles. Inside a nested_compile_region, these guards
+    are what its reuse condition finds for the remapped traced_sources.
+    """
+    from torch._dynamo.variables.builder import VariableBuilder
+
+    for source, _handler, _expected, guard in condition.guards:
+        new_source = source.clone(replace)
+        if new_source == source:
+            # Not derived from an arg: the frame already has this guard.
+            continue
+        if guard.create_fn_name() == "TENSOR_MATCH":
+            # TENSOR_MATCH's create_fn is bound to the original tensor, so a
+            # copy would put a second, stale tensor guard on the new source
+            # ("Duplicate tensors found"). Wrap the new tensor instead, which
+            # installs its own TENSOR_MATCH. This covers a tensor the body read
+            # only for its metadata (e.g. layer.w.shape[0]), which is never
+            # lifted into the subgraph. input_source_to_var deduplicates
+            # tensors that are already wrapped, such as a captured tensor that
+            # stamp_out_subgraph lifts.
+            VariableBuilder(tx, new_source)(resolve_value(new_source))
+            continue
+        if any(
+            _same_guard_check(existing, guard)
+            for existing in tx.output.guards.get_guards_for_source(new_source)
+        ):
+            # E.g. the TYPE_MATCH installed when the caller wrapped the new arg.
+            continue
+        new_guard = new_source.make_guard(guard.create_fn)
+        # Point recompile reasons at the line that made the original read.
+        new_guard.user_stack = guard.user_stack
+        install_guard(new_guard, recompile_hint=guard.recompile_hint)
+
+
 def stamp_out_subgraph(
     tx: "InstructionTranslatorBase",
     fingerprint: InputFingerprint,
     cached: InvokeSubgraphReuseEntry,
+    *,
+    condition: "InvokeSubgraphReuseCondition | None",
 ) -> VariableTracker:
     """Emit a new invoke_subgraph call by stamping out a cached subgraph.
 
@@ -1066,6 +1171,10 @@ def stamp_out_subgraph(
     call's sources and must be rewritten to the current call's sources via
     source replacement before we can look up or create the corresponding
     graph placeholders.
+
+    ``condition`` is the reuse condition that matched, or None on the
+    reuse_hash_fn path, where the hash key alone decides reuse and no guards
+    are installed.
     """
     from torch._dynamo.variables.builder import VariableBuilder
     from torch._dynamo.variables.higher_order_ops import add_call_function, make_attr
@@ -1074,10 +1183,10 @@ def stamp_out_subgraph(
     new_arg_sources = fingerprint.arg_sources
 
     source_replacement = build_source_replacement(cached.arg_sources, new_arg_sources)
+    replace = make_source_replacement_fn(source_replacement)
 
-    new_lifted_args = []
     # Shared resolution context so get_value memoizes intermediate results
-    # (e.g. L['self'].layers) across all freevars in this stamp-out.
+    # (e.g. L['self'].layers) across all sources resolved in this stamp-out.
     resolve_globals: dict[str, Any] = {
         "G": tx.output.root_tx.f_globals,
         "L": tx.output.root_tx.f_locals,
@@ -1085,6 +1194,28 @@ def stamp_out_subgraph(
     resolve_locals: dict[str, Any] = {}
     resolve_cache: dict[Source, Any] = {}
 
+    def resolve_value(source: Source) -> Any:
+        return source.get_value(resolve_globals, resolve_locals, resolve_cache)
+
+    # The stamped-out body read these sources too. Record them on the current
+    # tracer so that an enclosing nested_compile_region's reuse condition (and
+    # its mutation check) covers them, as if the body had been traced here.
+    if cached.traced_sources:
+        if source_replacement:
+            remapped_sources = OrderedSet(
+                s.clone(replace) for s in cached.traced_sources
+            )
+        else:
+            remapped_sources = cached.traced_sources
+        tx.output.current_tracer.traced_sources.update(remapped_sources)
+
+    if condition is not None and source_replacement:
+        # Guard what the stamped-out body read, under the new sources. Every
+        # guard on an arg-derived source is installed, including ones the body
+        # added while tracing (e.g. HASATTR from hasattr(layer, name)).
+        install_stamped_out_guards(tx, condition, replace, resolve_value)
+
+    new_lifted_args = []
     # Find the args for the about-to-be-inserted invoke_subgraph call.
     for subgraph_input in cached.subgraph_input_mapping:
         if isinstance(subgraph_input, LiftedUserArg):
@@ -1105,10 +1236,8 @@ def stamp_out_subgraph(
                 new_ctor_arg_sources = []
                 for val, arg_src in zip(ctor_args, ctor_arg_sources):
                     if arg_src is not None:
-                        new_src = arg_src.clone(lambda s: source_replacement.get(s, s))
-                        val = new_src.get_value(
-                            resolve_globals, resolve_locals, resolve_cache
-                        )
+                        new_src = arg_src.clone(replace)
+                        val = resolve_value(new_src)
                         arg_src = new_src
                     new_ctor_args.append(val)
                     new_ctor_arg_sources.append(arg_src)
@@ -1121,11 +1250,10 @@ def stamp_out_subgraph(
         elif isinstance(subgraph_input, LiftedCapturedSource):
             new_source = subgraph_input.source
             if source_replacement:
-                new_source = new_source.clone(lambda s: source_replacement.get(s, s))
+                new_source = new_source.clone(replace)
             # VariableBuilder deduplicates via input_source_to_var,
             # so this reuses existing graph placeholders automatically.
-            value = new_source.get_value(resolve_globals, resolve_locals, resolve_cache)
-            vt = VariableBuilder(tx, new_source)(value)
+            vt = VariableBuilder(tx, new_source)(resolve_value(new_source))
             new_lifted_args.append(vt.as_proxy())
 
     # Generate fake tensor outputs
@@ -1395,7 +1523,10 @@ class InvokeSubgraphHigherOrderVariable(WrapHigherOrderVariable):
                 )
                 fingerprint = build_input_fingerprint(tx, fn_args_vt, kwargs)
                 with dynamo_timed("invoke_subgraph_reuse_stamp_out"):
-                    return stamp_out_subgraph(tx, fingerprint, cached)
+                    # No condition here: the hash key alone decides reuse, so
+                    # no guards are installed. The entry's traced_sources are
+                    # still recorded for an enclosing region's mutation check.
+                    return stamp_out_subgraph(tx, fingerprint, cached, condition=None)
 
         # Automatic reuse lookup (guard-based): check fn_code first (cheap) to
         # avoid the expensive pytree flatten in build_input_fingerprint on
@@ -1409,13 +1540,16 @@ class InvokeSubgraphHigherOrderVariable(WrapHigherOrderVariable):
                     fingerprint,
                 )
             if match is not None:
+                matched_condition, matched_entry = match
                 hc_log.debug(
                     "subgraph_reuse: cache hit for '%s', reusing subgraph '%s'",
                     fn_var,
-                    match.body_name,
+                    matched_entry.body_name,
                 )
                 with dynamo_timed("invoke_subgraph_reuse_stamp_out"):
-                    return stamp_out_subgraph(tx, fingerprint, match)
+                    return stamp_out_subgraph(
+                        tx, fingerprint, matched_entry, condition=matched_condition
+                    )
 
         if self._HOP_NAME is None:
             raise AssertionError("_HOP_NAME must not be None")
@@ -1481,6 +1615,7 @@ class InvokeSubgraphHigherOrderVariable(WrapHigherOrderVariable):
                     example_value,
                     max_reuse_entries,
                     hash_key=hash_key,  # type: ignore[possibly-undefined]
+                    traced_sources=traced_sources,
                 )
             else:
                 traced_sources = tracing_info.traced_sources
@@ -1505,6 +1640,7 @@ class InvokeSubgraphHigherOrderVariable(WrapHigherOrderVariable):
                             example_value,
                             max_reuse_entries,
                             condition=condition,
+                            traced_sources=traced_sources,
                         )
 
         return _call_function_with_auto_output_flattening(  # type: ignore[return-value]
