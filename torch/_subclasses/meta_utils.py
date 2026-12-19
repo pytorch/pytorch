@@ -136,6 +136,30 @@ def disable_inference_mode_for_fake_prop() -> Generator[None, None, None]:
         tls.disable_inference_mode = prior
 
 
+@contextmanager
+def suspend_functorch_for_backend(
+    example_inputs: list[torch.Tensor],
+) -> Generator[None, None, None]:
+    # A backend may replace TracingContext or start its own transforms.
+    # Save the caller's layers by input identity for fake conversion, only
+    # on this thread and only during the synchronous compiler call.
+    if peek_interpreter_stack() is None:
+        yield
+        return
+
+    prior = getattr(tls, "backend_input_layers", None)
+    inputs = WeakIdKeyDictionary() if prior is None else prior.copy()
+    with torch._functorch.pyfunctorch.temporarily_clear_interpreter_stack() as layers:
+        for t in example_inputs:
+            if isinstance(t, torch.Tensor) and is_functorch_wrapped_tensor(t):
+                inputs[t] = layers
+        tls.backend_input_layers = inputs
+        try:
+            yield
+        finally:
+            tls.backend_input_layers = prior
+
+
 def assert_metadata_eq(
     assert_eq: Callable[[object, object], None],
     m1: MetaTensorDesc[Any] | torch.Tensor,
@@ -2416,7 +2440,22 @@ class MetaConverter(Generic[_TensorT]):
 
         # Describe the tensor.  NB: do NOT disable ambient modes, we may need
         # to query them when figuring out what to put in here
-        t_desc = self.describer.describe_tensor(t, trace=trace)
+        if (
+            is_functorch_wrapped_tensor(t)
+            and (inputs := getattr(tls, "backend_input_layers", None)) is not None
+            and (layers := inputs.get(t)) is not None
+        ):
+            # Layer numbers can overlap. Swap out any backend-local transforms
+            # before restoring the input's layers, innermost last.
+            with (
+                torch._functorch.pyfunctorch.temporarily_clear_interpreter_stack(),
+                torch._functorch.pyfunctorch.temporarily_restore_interpreter_stack(
+                    layers
+                ),
+            ):
+                t_desc = self.describer.describe_tensor(t, trace=trace)
+        else:
+            t_desc = self.describer.describe_tensor(t, trace=trace)
 
         if trace:
             if source is None:

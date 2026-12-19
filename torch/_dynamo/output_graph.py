@@ -81,6 +81,7 @@ from torch._subclasses.fake_tensor import (
     maybe_get_item_memo,
     maybe_set_fake_device,
 )
+from torch._subclasses.meta_utils import suspend_functorch_for_backend
 from torch._utils_internal import signpost_event
 from torch.export.dynamic_shapes import _ConstraintTarget
 from torch.fx._lazy_graph_module import _make_graph_module  # type: ignore[attr-defined]
@@ -3942,7 +3943,8 @@ class OutputGraph(OutputGraphCommon):
             _step_logger()(logging.INFO, f"calling compiler function {name}")
             if config.verify_correctness:
                 compiler_fn = WrapperBackend(compiler_fn)
-            compiled_fn = compiler_fn(gm, example_inputs)
+            with suspend_functorch_for_backend(example_inputs):
+                compiled_fn = compiler_fn(gm, example_inputs)
             _step_logger()(logging.INFO, f"done compiler function {name}")
             if not callable(compiled_fn):
                 raise AssertionError("compiler_fn did not return callable")
