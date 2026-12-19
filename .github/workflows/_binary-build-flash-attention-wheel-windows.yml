@@ -101,7 +101,8 @@ jobs:
         run: |
           cd third_party/flash-attention/hopper
           sed -i 's/bare_metal_version != Version("12.8")/& and not is_offline_build()/' setup.py
-          sed -i '/flags.append(f'"'"'ldflags = /i\    ldflags.remove("/LTCG")' setup.py
+          # ldflags is empty when the patched _write_ninja_file compiles objects
+          sed -i '/flags.append(f'"'"'ldflags = /i\    ldflags = [f for f in ldflags if f != "/LTCG"]' setup.py
 
           sed -i "s/python_requires=\">=3.8\"/python_requires=\">=${PYTHON_VERSION}\"/" setup.py
           sed -i "s/\"torch\",/\"torch>=${PYTORCH_MIN_VERSION}\",/" setup.py
@@ -121,6 +122,13 @@ jobs:
           nvcc --version
           python -m pip install "torch==${PYTORCH_VERSION}" --index-url "https://download.pytorch.org/whl/cu${CUDA_VERSION}"
           python -m pip install "einops==${EINOPS_VERSION}" "ninja==${NINJA_VERSION}" "numpy==${NUMPY_VERSION}" "setuptools<84"
+          # setup-win only puts the conda env root on PATH, not its Scripts dir where
+          # pip puts ninja.exe. Without ninja, BuildExtension falls back to compiling
+          # every file with the same flags, which skips the per-file gencode rules in
+          # hopper/setup.py and leaves the wheel with no sm_80 kernels.
+          PATH="$(cygpath -u "$(python -c 'import sysconfig; print(sysconfig.get_path("scripts"))')"):${PATH}"
+          export PATH
+          python -c "from torch.utils.cpp_extension import is_ninja_available; assert is_ninja_available(), 'ninja is not on PATH'"
           if [[ "${{ inputs.test }}" == "true" ]]; then
             BUILD_DATE=$(date +%Y%m%d)
             export FLASH_ATTN_LOCAL_VERSION="${BUILD_DATE}.cu${CUDA_VERSION}"
@@ -129,6 +137,19 @@ jobs:
           python setup.py bdist_wheel -d "${FA_FINAL_PACKAGE_DIR}" -k --plat-name win_amd64
           echo "Wheel built:"
           ls -la "${FA_FINAL_PACKAGE_DIR}"/*.whl
+          # The wheel must carry sm_80 kernels next to sm_90a
+          CHECK_DIR="${RUNNER_TEMP}/fa3-wheel-check"
+          rm -rf "${CHECK_DIR}"
+          python -m zipfile -e "$(ls "${FA_FINAL_PACKAGE_DIR}"/*.whl | head -1)" "${CHECK_DIR}"
+          cuobjdump -lelf "${CHECK_DIR}/flash_attn_3/_C.pyd" > "${CHECK_DIR}/elf.txt"
+          for arch in sm_80 sm_90a; do
+            count=$(grep -c "\.${arch}\.cubin" "${CHECK_DIR}/elf.txt" || true)
+            echo "${arch}: ${count} cubins"
+            if [[ "${count}" -eq 0 ]]; then
+              echo "No ${arch} kernels in the wheel"
+              exit 1
+            fi
+          done
       - uses: actions/upload-artifact@50769540e7f4bd5e21e526ee35c689e35e0d6874 # v4.4.0
         with:
           name: flash-attn-3-wheel-cu${{ matrix.cuda_short }}-windows_amd64
