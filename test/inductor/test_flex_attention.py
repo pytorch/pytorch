@@ -9637,6 +9637,30 @@ BlockMask(shape=(1,s1,s2048,s2048),ssparsity=46.88%,s
         torch.testing.assert_close(block_mask.kv_indices, kv_indices)
         torch.testing.assert_close(block_mask.q_num_blocks, kv_num_blocks)
         torch.testing.assert_close(block_mask.q_indices[..., :1], kv_indices)
+        self.assertEqual(
+            block_mask.to_dense(),
+            torch.eye(3, dtype=torch.int32, device=device).view(1, 1, 3, 3),
+        )
+
+    @supported_platform
+    @common_utils.parametrize("compact_full", [False, True])
+    def test_to_dense_compact_kv_indices(self, device, compact_full):
+        num_blocks = torch.ones((1, 1, 1), dtype=torch.int32, device=device)
+        compact = torch.zeros((1, 1, 1, 1), dtype=torch.int32, device=device)
+        padded = torch.tensor([[[[3, -1, -1, -1]]]], dtype=torch.int32, device=device)
+        block_mask = BlockMask.from_kv_blocks(
+            num_blocks,
+            padded if compact_full else compact,
+            num_blocks,
+            compact if compact_full else padded,
+            BLOCK_SIZE=(8, 4),
+            seq_lengths=(8, 15),
+            compute_q_blocks=False,
+        )
+        self.assertEqual(
+            block_mask.to_dense(),
+            torch.tensor([[[[1, 0, 0, 1]]]], dtype=torch.int32, device=device),
+        )
 
     @supported_platform
     def test_from_kv_blocks_fullgraph_compile_with_inferred_seq_lengths(self, device):
