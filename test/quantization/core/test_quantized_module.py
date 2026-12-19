@@ -1891,7 +1891,62 @@ class TestReferenceQuantizedModule(QuantizationTestCase):
         weight = weight.dequantize()
         return weight
 
-    # TODO: add tests for conv and linear
+    # TODO: add tests for linear
+    def test_conv_transpose_output_size(self):
+        """ Checks the reference ConvTranspose modules honor an explicit
+        output_size and agree with the equivalent float module
+        """
+        weight_qparams = {
+            'qscheme': torch.per_tensor_affine,
+            'dtype': torch.quint8,
+            'scale': 2.0,
+            'zero_point': 5
+        }
+        x = {
+            1: torch.randn(1, 2, 8),
+            2: torch.randn(1, 2, 8, 9),
+            3: torch.randn(1, 2, 4, 5, 6),
+        }
+        # valid output_size lengths for a batched input are num_spatial_dims
+        # and num_spatial_dims + 2
+        output_sizes = {
+            1: ([18], [1, 2, 18]),
+            2: ([18, 20], [1, 2, 18, 20]),
+            3: ([10, 12, 14], [1, 2, 10, 12, 14]),
+        }
+        float_dict = {
+            1: nn.ConvTranspose1d, 2: nn.ConvTranspose2d, 3: nn.ConvTranspose3d,
+        }
+        ref_dict = {
+            1: nnqr.ConvTranspose1d, 2: nnqr.ConvTranspose2d, 3: nnqr.ConvTranspose3d,
+        }
+        for dim in (1, 2, 3):
+            kwargs = {
+                'in_channels': 2, 'out_channels': 3, 'kernel_size': 3,
+                'stride': 2, 'padding': 1, 'dilation': 2, 'bias': False,
+            }
+            float_mod = float_dict[dim](**kwargs)
+            ref_mod = ref_dict[dim](**dict(kwargs, weight_qparams=weight_qparams))
+            ref_mod.weight = float_mod.weight
+            float_mod.weight = torch.nn.Parameter(
+                self._quant_dequant_weight(float_mod.weight, weight_qparams)
+            )
+            for output_size in output_sizes[dim]:
+                self.assertEqual(
+                    ref_mod(x[dim], output_size=list(output_size)),
+                    float_mod(x[dim], output_size=list(output_size)),
+                    msg=f"ConvTranspose{dim}d module API failed with output_size {output_size}",
+                )
+            # output_size without the batch dim, with an unbatched input; the
+            # leading entry is the output's channel count
+            unbatched_x = x[dim][0]
+            unbatched_output_size = [3, *output_sizes[dim][0]]
+            self.assertEqual(
+                ref_mod(unbatched_x, output_size=unbatched_output_size),
+                float_mod(unbatched_x, output_size=unbatched_output_size),
+                msg=f"ConvTranspose{dim}d module API failed with unbatched input",
+            )
+
     def test_rnn_cell(self):
         """ Checks the rnn cell reference quantized modules has correct numerics
         This includes LSTMCell, GRUCell, RNNCell
