@@ -65,6 +65,23 @@ class TestLoweringExceptionStackTrace(InductorTestCase):
                 self.assertIn("frame5", error_msg, "Stack trace should include frame5")
                 self.assertIn("frame1", error_msg, "Stack trace should include frame1")
 
+    def test_lowering_exception_stack_trace_message_not_duplicated(self):
+        test_exception = RuntimeError("Test exception with stack trace")
+        test_target = torch.ops.aten.ceil.default
+
+        exc = LoweringException(
+            test_exception,
+            test_target,
+            [],
+            {},
+            stack_trace="  File foo.py, line 1",
+        )
+        msg = str(exc)
+
+        self.assertEqual(msg.count("Test exception with stack trace"), 1)
+        self.assertIn("Found from :", msg)
+        self.assertIn("File foo.py, line 1", msg)
+
     def test_lowering_exception_without_stack_trace(self):
         """
         LoweringException works correctly when stack_trace is not present.
