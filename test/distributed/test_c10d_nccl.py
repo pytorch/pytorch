@@ -1361,8 +1361,6 @@ class ProcessGroupNCCLGroupTest(MultiProcessTestCase):
             self.assertEqual(tensor, original_tensor)
         else:
             self.assertIs(ng, c10d.GroupMember.NON_GROUP_MEMBER)
-        if TEST_XPU:
-            backend.perform_nocolor_split(device=device)
         dist.destroy_process_group()
 
     @requires_nccl_version((2, 18), "Need NCCL 2.18+ for ncclCommSplit")
