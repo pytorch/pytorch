@@ -1329,5 +1329,11 @@ def bound_sympy(
         expr = _rewrite_for_value_range_analysis(expr, ranges)
 
     return sympy_interp(
-        SymPyValueRangeAnalysis, ranges, expr, missing_handler=_default_symbol_range
+        SymPyValueRangeAnalysis,
+        ranges,
+        expr,
+        missing_handler=_default_symbol_range,
+        # Bounds depend on this call's ranges. Custom mappings may have
+        # observable lookups, so preserve their original traversal.
+        _memo={} if type(ranges) is dict else None,
     )
