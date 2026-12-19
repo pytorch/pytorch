@@ -1,3 +1,4 @@
+from torch.utils.data._shared_container import SharedList
 from torch.utils.data.dataloader import (
     _DatasetKind,
     DataLoader,
@@ -55,6 +56,7 @@ __all__ = [
     "RandomSampler",
     "Sampler",
     "SequentialSampler",
+    "SharedList",
     "StackDataset",
     "Subset",
     "SubsetRandomSampler",
