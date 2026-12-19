@@ -186,6 +186,7 @@ from .variables.builder import (
 from .variables.builtin import BuiltinVariable, DictBuiltinVariable
 from .variables.constant import ConstantVariable
 from .variables.ctx_manager import (
+    AutocastModeVariable,
     ContextWrappingVariable,
     GenericContextWrappingVariable,
     WithEnterFunctionVariable,
@@ -545,6 +546,11 @@ class BlockStackEntry:
     def resume_fn(self) -> ReenterWith:
         if self.stack_index is None:
             raise AssertionError("expected self.stack_index is not None to be true")
+        if (
+            isinstance(self.with_context, AutocastModeVariable)
+            and self.with_context.source is not None
+        ):
+            return ReenterWith(self.stack_index - 1, use_existing=True)
         if (
             self.with_context
             and hasattr(self.with_context, "target_values")
@@ -1022,8 +1028,12 @@ def _reconstruct_block_stack(
                 raise AssertionError(
                     "expected isinstance(b.with_context, (ContextWrappingVariable)) to be true"
                 )
-            b.with_context.reconstruct_type(cg)
-            cg.extend_output(b.resume_fn().try_finally(cg.code_options, cleanup))
+            resume = b.resume_fn()
+            if resume.use_existing:
+                cg(b.with_context)
+            else:
+                b.with_context.reconstruct_type(cg)
+            cg.extend_output(resume.try_finally(cg.code_options, cleanup))
 
 
 def _make_warnings_warn_wrapper(filename: str, lineno: int) -> Callable[..., Any]:
