@@ -10,7 +10,7 @@
 // File layout:
 //   1. Shared comparators & padding   (sort_compare, sort_init)
 //   2. Merge primitives               (merge_partition, merge_step)
-//   3. SIMD bitonic building blocks   (sort_shuffle_xor, bitonic_substage,
+//   3. SIMD bitonic building blocks   (sort_shuffle_xor, bitonic_cas_lane,
 //                                      simd_bitonic_sort4)
 //   4. Block merge sort               (block_merge_sort)
 //   5. Path 1 - single-block kernel   (sort_block)
@@ -30,24 +30,48 @@ inline bool sort_compare(T a, T b, bool desc) {
   return desc ? c10::metal::less(b, a) : c10::metal::less(a, b);
 }
 
-template <bool STABLE, typename T, typename IdxT, ::metal::enable_if_t<STABLE, bool> = true>
-inline bool bitonic_lt(T vi, IdxT ii, T vp, IdxT ip, bool /*i_am_low*/, bool desc) {
-  if (sort_compare(vi, vp, desc))
-    return true;
-  if (sort_compare(vp, vi, desc))
-    return false;
-  return ii < ip;
+// Returns true iff the element on the high wire (hi_v, hi_i) should move before
+// the element on the low wire (lo_v, lo_i) in a strictly ascending comparator.
+//
+// For STABLE=false, every comparator in Symmetric XOR bitonic sort is strictly
+// ascending (low wire < high wire) and strict less-than never swaps equal keys.
+// Since padding slots start in [size, ELEMS_PER_TG) with the sort-order
+// extremum sort_init<T>(desc) and sort_compare(init, x, desc) is always false,
+// padding slots can never move to a lower index, so no index tie-break is
+// needed to keep out-of-range padding indices out of [0, size).
+template <bool STABLE, typename T, typename IdxT, ::metal::enable_if_t<!STABLE, bool> = true>
+inline bool bitonic_should_swap(T lo_v, IdxT /*lo_i*/, T hi_v, IdxT /*hi_i*/, bool desc) {
+  return sort_compare(hi_v, lo_v, desc);
 }
 
-template <bool STABLE, typename T, typename IdxT, ::metal::enable_if_t<!STABLE, bool> = true>
-inline bool bitonic_lt(T vi, IdxT ii, T vp, IdxT ip, bool /*i_am_low*/, bool desc) {
-  // Tie-break by index: padding's sentinel ~0 (the largest index) sorts last,
-  // so its out-of-range index never leaks into the output.
-  if (sort_compare(vi, vp, desc))
-    return true;
-  if (sort_compare(vp, vi, desc))
-    return false;
-  return ii < ip;
+template <bool STABLE,
+          typename T,
+          typename IdxT,
+          ::metal::enable_if_t<STABLE && !::metal::is_floating_point_v<T>, bool> = true>
+inline bool bitonic_should_swap(T lo_v, IdxT lo_i, T hi_v, IdxT hi_i, bool desc) {
+  if (hi_v == lo_v) {
+    return hi_i < lo_i;
+  }
+  return desc ? (lo_v < hi_v) : (hi_v < lo_v);
+}
+
+template <bool STABLE,
+          typename T,
+          typename IdxT,
+          ::metal::enable_if_t<STABLE&& ::metal::is_floating_point_v<T>, bool> = true>
+inline bool bitonic_should_swap(T lo_v, IdxT lo_i, T hi_v, IdxT hi_i, bool desc) {
+  const bool lo_nan = (lo_v != lo_v);
+  const bool hi_nan = (hi_v != hi_v);
+  if (lo_nan || hi_nan) {
+    if (lo_nan != hi_nan) {
+      return desc ? hi_nan : lo_nan;
+    }
+    return hi_i < lo_i;
+  }
+  if (hi_v == lo_v) {
+    return hi_i < lo_i;
+  }
+  return desc ? (lo_v < hi_v) : (hi_v < lo_v);
 }
 
 // Padding value for out-of-range slots. Chosen to sort to the end of the
@@ -152,98 +176,283 @@ inline T sort_shuffle_xor(T v, ushort delta) {
   return as_type<T>(ulong(lo) | (ulong(hi) << 32));
 }
 
-template <typename T,
-          typename IdxT,
-          short TN,
-          int K,
-          int OFFSET,
-          bool STABLE,
-          ::metal::enable_if_t<(OFFSET < TN), bool> = true>
-inline void bitonic_substage(thread T (&v)[TN], thread IdxT (&idx)[TN], uint lane, bool desc) {
-#pragma unroll
-  for (short i = 0; i < TN; ++i) {
-    short pi = i ^ OFFSET;
-    if (pi > i) {
-      int global_p = int(lane) * TN + i;
-      bool ascending = (global_p & K) == 0;
-      T vi = v[i], vp = v[pi];
-      IdxT ii = idx[i], ip = idx[pi];
-      bool vi_first = bitonic_lt<STABLE>(vi, ii, vp, ip, /*i_am_low=*/false, desc);
-      bool do_swap = ascending ? !vi_first : vi_first;
-      v[i] = do_swap ? vp : vi;
-      v[pi] = do_swap ? vi : vp;
-      idx[i] = do_swap ? ip : ii;
-      idx[pi] = do_swap ? ii : ip;
-    }
-  }
+// Order-preserving bijection between narrow integer types (<= 2 bytes) and
+// ushort so (key, ushort idx) packs into a single 32-bit uint for bitonic sort.
+template <typename T, ::metal::enable_if_t<::metal::is_same_v<T, bool>, bool> = true>
+inline ushort to_order_key16(T v, bool desc) {
+  return ushort(v) ^ ushort(desc ? 1u : 0u);
+}
+
+template <typename T, ::metal::enable_if_t<::metal::is_same_v<T, bool>, bool> = true>
+inline T from_order_key16(ushort k, bool desc) {
+  return bool(k ^ ushort(desc ? 1u : 0u));
 }
 
 template <typename T,
-          typename IdxT,
-          short TN,
-          int K,
-          int OFFSET,
-          bool STABLE,
-          ::metal::enable_if_t<(OFFSET >= TN), bool> = true>
-inline void bitonic_substage(thread T (&v)[TN], thread IdxT (&idx)[TN], uint lane, bool desc) {
-  constexpr ushort LANE_OFFSET = OFFSET / TN;
-  bool i_am_low = (lane & uint(LANE_OFFSET)) == 0;
+          ::metal::enable_if_t<!::metal::is_floating_point_v<T> && !::metal::is_same_v<T, bool> && sizeof(T) <= 2,
+                               bool> = true>
+inline ushort to_order_key16(T v, bool desc) {
+  using U = ::metal::conditional_t<sizeof(T) == 1, uchar, ushort>;
+  constexpr U sign_bit = U(1u << (sizeof(T) * 8 - 1));
+  U u = as_type<U>(v);
+  if (::metal::is_signed_v<T>) {
+    u ^= sign_bit;
+  }
+  if (desc) {
+    u = U(~u);
+  }
+  return ushort(u);
+}
+
+template <typename T,
+          ::metal::enable_if_t<!::metal::is_floating_point_v<T> && !::metal::is_same_v<T, bool> && sizeof(T) <= 2,
+                               bool> = true>
+inline T from_order_key16(ushort k, bool desc) {
+  using U = ::metal::conditional_t<sizeof(T) == 1, uchar, ushort>;
+  constexpr U sign_bit = U(1u << (sizeof(T) * 8 - 1));
+  U u = U(k);
+  if (desc) {
+    u = U(~u);
+  }
+  if (::metal::is_signed_v<T>) {
+    u ^= sign_bit;
+  }
+  return as_type<T>(u);
+}
+
+inline void cas_packed32_local(thread uint& a, thread uint& b) {
+  const uint lo = ::metal::min(a, b);
+  const uint hi = ::metal::max(a, b);
+  a = lo;
+  b = hi;
+}
+
+template <ushort LANE_MASK>
+inline void cas_packed32_lane(thread uint (&kv)[4], bool is_low) {
 #pragma unroll
-  for (short i = 0; i < TN; ++i) {
-    T vi = v[i];
-    IdxT ii = idx[i];
-    T vp = sort_shuffle_xor(vi, LANE_OFFSET);
-    IdxT ip = sort_shuffle_xor(ii, LANE_OFFSET);
-    int global_p = int(lane) * TN + i;
-    bool ascending = (global_p & K) == 0;
-    // STABLE=false uses i_am_low so the two lanes agree on which element
-    // each keeps (without it, equal values make both lanes grab the same
-    // one and we get duplicate indices).
-    // STABLE=true ignores i_am_low and uses the lower original index - both
-    // lanes still agree because their (ii vs ip) views are mirror images.
-    bool vi_first = bitonic_lt<STABLE>(vi, ii, vp, ip, i_am_low, desc);
-    bool should_take = vi_first != (ascending == i_am_low);
-    v[i] = should_take ? vp : vi;
-    idx[i] = should_take ? ip : ii;
+  for (short i = 0; i < 4; ++i) {
+    const uint a = kv[i];
+    const uint b = simd_shuffle_xor(a, LANE_MASK);
+    kv[i] = is_low ? ::metal::min(a, b) : ::metal::max(a, b);
+  }
+}
+
+inline void cond_reverse4_u32(thread uint (&kv)[4], bool rev) {
+  if (rev) {
+    uint t = kv[0];
+    kv[0] = kv[3];
+    kv[3] = t;
+    t = kv[1];
+    kv[1] = kv[2];
+    kv[2] = t;
+  }
+}
+
+inline void local_merge4_packed32(thread uint (&kv)[4]) {
+  cas_packed32_local(kv[0], kv[2]);
+  cas_packed32_local(kv[1], kv[3]);
+  cas_packed32_local(kv[0], kv[1]);
+  cas_packed32_local(kv[2], kv[3]);
+}
+
+template <ushort LANE_OFF, ::metal::enable_if_t<(LANE_OFF == 0), bool> = true>
+inline void symxor_packed32_submerge(thread uint (& /*kv*/)[4], uint /*lane*/) {}
+
+template <ushort LANE_OFF, ::metal::enable_if_t<(LANE_OFF > 0), bool> = true>
+inline void symxor_packed32_submerge(thread uint (&kv)[4], uint lane) {
+  cas_packed32_lane<LANE_OFF>(kv, (lane & uint(LANE_OFF)) == 0);
+  symxor_packed32_submerge<LANE_OFF / 2>(kv, lane);
+}
+
+template <ushort LANE_K>
+inline void symxor_packed32_stage(thread uint (&kv)[4], uint lane) {
+  constexpr ushort HALF_K = LANE_K / 2;
+  const bool is_low = (lane & uint(HALF_K)) == 0;
+  cond_reverse4_u32(kv, !is_low);
+  cas_packed32_lane<ushort(LANE_K - 1)>(kv, is_low);
+  cond_reverse4_u32(kv, !is_low);
+  symxor_packed32_submerge<HALF_K / 2>(kv, lane);
+  local_merge4_packed32(kv);
+}
+
+// Fast path for <= 2-byte integer types (including keyed half/bfloat) with
+// ushort indices: pack (order_key16(v) << 16) | idx into a single uint32.
+// Halves simd_shuffle_xor ops and turns every comparator into hardware
+// umin/umax; automatically stable and padding-safe because padding's extremum
+// key paired with sentinel idx ~ushort(0) strictly exceeds every real pair.
+template <typename T,
+          typename IdxT,
+          bool STABLE,
+          ::metal::enable_if_t<!::metal::is_floating_point_v<T> && sizeof(T) <= 2 && sizeof(IdxT) == 2, bool> = true>
+inline void simd_bitonic_sort4(thread T (&v)[4], thread IdxT (&idx)[4], uint lane, bool desc) {
+  static_assert(!::metal::is_signed_v<IdxT>, "IdxT must be unsigned");
+  uint kv[4];
+#pragma unroll
+  for (short i = 0; i < 4; ++i) {
+    kv[i] = (uint(to_order_key16(v[i], desc)) << 16) | uint(idx[i]);
+  }
+
+  // Optimal 5-comparator in-register ascending sort.
+  cas_packed32_local(kv[0], kv[1]);
+  cas_packed32_local(kv[2], kv[3]);
+  cas_packed32_local(kv[0], kv[2]);
+  cas_packed32_local(kv[1], kv[3]);
+  cas_packed32_local(kv[1], kv[2]);
+
+  symxor_packed32_stage<2>(kv, lane);
+  symxor_packed32_stage<4>(kv, lane);
+  symxor_packed32_stage<8>(kv, lane);
+  symxor_packed32_stage<16>(kv, lane);
+  symxor_packed32_stage<32>(kv, lane);
+
+#pragma unroll
+  for (short i = 0; i < 4; ++i) {
+    v[i] = from_order_key16<T>(ushort(kv[i] >> 16), desc);
+    idx[i] = IdxT(kv[i] & 0xFFFFu);
   }
 }
 
 template <typename T, typename IdxT, bool STABLE>
+inline void bitonic_cas_local(thread T& lo_v, thread IdxT& lo_i, thread T& hi_v, thread IdxT& hi_i, bool desc) {
+  const bool do_swap = bitonic_should_swap<STABLE>(lo_v, lo_i, hi_v, hi_i, desc);
+  const T tv = lo_v;
+  lo_v = do_swap ? hi_v : lo_v;
+  hi_v = do_swap ? tv : hi_v;
+  const IdxT ti = lo_i;
+  lo_i = do_swap ? hi_i : lo_i;
+  hi_i = do_swap ? ti : hi_i;
+}
+
+template <typename T, typename IdxT, bool STABLE>
+inline void bitonic_local_sort4(thread T (&v)[4], thread IdxT (&idx)[4], bool desc) {
+  // Optimal 5-comparator in-register ascending sort.
+  bitonic_cas_local<T, IdxT, STABLE>(v[0], idx[0], v[1], idx[1], desc);
+  bitonic_cas_local<T, IdxT, STABLE>(v[2], idx[2], v[3], idx[3], desc);
+  bitonic_cas_local<T, IdxT, STABLE>(v[0], idx[0], v[2], idx[2], desc);
+  bitonic_cas_local<T, IdxT, STABLE>(v[1], idx[1], v[3], idx[3], desc);
+  bitonic_cas_local<T, IdxT, STABLE>(v[1], idx[1], v[2], idx[2], desc);
+}
+
+template <typename T, typename IdxT, bool STABLE>
+inline void bitonic_local_merge4(thread T (&v)[4], thread IdxT (&idx)[4], bool desc) {
+  bitonic_cas_local<T, IdxT, STABLE>(v[0], idx[0], v[2], idx[2], desc);
+  bitonic_cas_local<T, IdxT, STABLE>(v[1], idx[1], v[3], idx[3], desc);
+  bitonic_cas_local<T, IdxT, STABLE>(v[0], idx[0], v[1], idx[1], desc);
+  bitonic_cas_local<T, IdxT, STABLE>(v[2], idx[2], v[3], idx[3], desc);
+}
+
+template <typename T, typename IdxT>
+inline void cond_reverse4(thread T (&v)[4], thread IdxT (&idx)[4], bool rev) {
+  if (rev) {
+    T tv = v[0];
+    v[0] = v[3];
+    v[3] = tv;
+    tv = v[1];
+    v[1] = v[2];
+    v[2] = tv;
+    IdxT ti = idx[0];
+    idx[0] = idx[3];
+    idx[3] = ti;
+    ti = idx[1];
+    idx[1] = idx[2];
+    idx[2] = ti;
+  }
+}
+
+// General cross-lane CAS: pack 4 ushort indices into 2 uint32 shuffles when
+// sizeof(IdxT) == 2 to halve index shuffle instructions.
+template <typename T, typename IdxT, bool STABLE, ::metal::enable_if_t<sizeof(IdxT) == 2, bool> = true>
+inline void bitonic_cas_lane(thread T (&v)[4], thread IdxT (&idx)[4], bool is_low, ushort lane_mask, bool desc) {
+  static_assert(!::metal::is_signed_v<IdxT>, "IdxT must be unsigned");
+  const uint ip01 = simd_shuffle_xor(uint(idx[0]) | (uint(idx[1]) << 16), lane_mask);
+  const uint ip23 = simd_shuffle_xor(uint(idx[2]) | (uint(idx[3]) << 16), lane_mask);
+  const IdxT ip[4] = {IdxT(ip01), IdxT(ip01 >> 16), IdxT(ip23), IdxT(ip23 >> 16)};
+#pragma unroll
+  for (short i = 0; i < 4; ++i) {
+    const T vi = v[i];
+    const IdxT ii = idx[i];
+    const T vp = sort_shuffle_xor(vi, lane_mask);
+    const bool take = is_low ? bitonic_should_swap<STABLE>(vi, ii, vp, ip[i], desc)
+                             : bitonic_should_swap<STABLE>(vp, ip[i], vi, ii, desc);
+    v[i] = take ? vp : vi;
+    idx[i] = take ? ip[i] : ii;
+  }
+}
+
+template <typename T, typename IdxT, bool STABLE, ::metal::enable_if_t<sizeof(IdxT) != 2, bool> = true>
+inline void bitonic_cas_lane(thread T (&v)[4], thread IdxT (&idx)[4], bool is_low, ushort lane_mask, bool desc) {
+#pragma unroll
+  for (short i = 0; i < 4; ++i) {
+    const T vi = v[i];
+    const IdxT ii = idx[i];
+    const T vp = sort_shuffle_xor(vi, lane_mask);
+    const IdxT ip = sort_shuffle_xor(ii, lane_mask);
+    const bool take =
+        is_low ? bitonic_should_swap<STABLE>(vi, ii, vp, ip, desc) : bitonic_should_swap<STABLE>(vp, ip, vi, ii, desc);
+    v[i] = take ? vp : vi;
+    idx[i] = take ? ip : ii;
+  }
+}
+
+template <typename T, typename IdxT, ushort LANE_OFF, bool STABLE, ::metal::enable_if_t<(LANE_OFF == 0), bool> = true>
+inline void symxor_gen_submerge(thread T (& /*v*/)[4], thread IdxT (& /*idx*/)[4], uint /*lane*/, bool /*desc*/) {}
+
+template <typename T, typename IdxT, ushort LANE_OFF, bool STABLE, ::metal::enable_if_t<(LANE_OFF > 0), bool> = true>
+inline void symxor_gen_submerge(thread T (&v)[4], thread IdxT (&idx)[4], uint lane, bool desc) {
+  bitonic_cas_lane<T, IdxT, STABLE>(v, idx, (lane & uint(LANE_OFF)) == 0, LANE_OFF, desc);
+  symxor_gen_submerge<T, IdxT, LANE_OFF / 2, STABLE>(v, idx, lane, desc);
+}
+
+template <typename T, typename IdxT, ushort LANE_K, bool STABLE>
+inline void symxor_gen_stage(thread T (&v)[4], thread IdxT (&idx)[4], uint lane, bool desc) {
+  constexpr ushort HALF_K = LANE_K / 2;
+  const bool is_low = (lane & uint(HALF_K)) == 0;
+  cond_reverse4(v, idx, !is_low);
+  bitonic_cas_lane<T, IdxT, STABLE>(v, idx, is_low, ushort(LANE_K - 1), desc);
+  cond_reverse4(v, idx, !is_low);
+  symxor_gen_submerge<T, IdxT, HALF_K / 2, STABLE>(v, idx, lane, desc);
+  bitonic_local_merge4<T, IdxT, STABLE>(v, idx, desc);
+}
+
+// Unrolled SymXOR for 32-bit keys: keeps maxTotalThreadsPerThreadgroup == 1024
+// for both ushort and uint indices while giving constant shuffle masks.
+template <typename T,
+          typename IdxT,
+          bool STABLE,
+          ::metal::enable_if_t<sizeof(T) == 4 && sizeof(IdxT) <= 4, bool> = true>
 inline void simd_bitonic_sort4(thread T (&v)[4], thread IdxT (&idx)[4], uint lane, bool desc) {
-  bitonic_substage<T, IdxT, 4, 2, 1, STABLE>(v, idx, lane, desc);
+  bitonic_local_sort4<T, IdxT, STABLE>(v, idx, desc);
 
-  bitonic_substage<T, IdxT, 4, 4, 2, STABLE>(v, idx, lane, desc);
-  bitonic_substage<T, IdxT, 4, 4, 1, STABLE>(v, idx, lane, desc);
+  symxor_gen_stage<T, IdxT, 2, STABLE>(v, idx, lane, desc);
+  symxor_gen_stage<T, IdxT, 4, STABLE>(v, idx, lane, desc);
+  symxor_gen_stage<T, IdxT, 8, STABLE>(v, idx, lane, desc);
+  symxor_gen_stage<T, IdxT, 16, STABLE>(v, idx, lane, desc);
+  symxor_gen_stage<T, IdxT, 32, STABLE>(v, idx, lane, desc);
+}
 
-  bitonic_substage<T, IdxT, 4, 8, 4, STABLE>(v, idx, lane, desc);
-  bitonic_substage<T, IdxT, 4, 8, 2, STABLE>(v, idx, lane, desc);
-  bitonic_substage<T, IdxT, 4, 8, 1, STABLE>(v, idx, lane, desc);
+// Loop-rolled SymXOR fallback for 64-bit keys and narrow keys with uint32
+// indices: bounds register pressure so maxTotalThreadsPerThreadgroup stays 1024
+// across all TPTG=1024 instantiations (e.g. mb_sort_block_bfloat_tptg1024).
+template <typename T,
+          typename IdxT,
+          bool STABLE,
+          ::metal::enable_if_t<!(!::metal::is_floating_point_v<T> && sizeof(T) <= 2 && sizeof(IdxT) == 2) &&
+                                   !(sizeof(T) == 4 && sizeof(IdxT) <= 4),
+                               bool> = true>
+inline void simd_bitonic_sort4(thread T (&v)[4], thread IdxT (&idx)[4], uint lane, bool desc) {
+  bitonic_local_sort4<T, IdxT, STABLE>(v, idx, desc);
 
-  bitonic_substage<T, IdxT, 4, 16, 8, STABLE>(v, idx, lane, desc);
-  bitonic_substage<T, IdxT, 4, 16, 4, STABLE>(v, idx, lane, desc);
-  bitonic_substage<T, IdxT, 4, 16, 2, STABLE>(v, idx, lane, desc);
-  bitonic_substage<T, IdxT, 4, 16, 1, STABLE>(v, idx, lane, desc);
-
-  bitonic_substage<T, IdxT, 4, 32, 16, STABLE>(v, idx, lane, desc);
-  bitonic_substage<T, IdxT, 4, 32, 8, STABLE>(v, idx, lane, desc);
-  bitonic_substage<T, IdxT, 4, 32, 4, STABLE>(v, idx, lane, desc);
-  bitonic_substage<T, IdxT, 4, 32, 2, STABLE>(v, idx, lane, desc);
-  bitonic_substage<T, IdxT, 4, 32, 1, STABLE>(v, idx, lane, desc);
-
-  bitonic_substage<T, IdxT, 4, 64, 32, STABLE>(v, idx, lane, desc);
-  bitonic_substage<T, IdxT, 4, 64, 16, STABLE>(v, idx, lane, desc);
-  bitonic_substage<T, IdxT, 4, 64, 8, STABLE>(v, idx, lane, desc);
-  bitonic_substage<T, IdxT, 4, 64, 4, STABLE>(v, idx, lane, desc);
-  bitonic_substage<T, IdxT, 4, 64, 2, STABLE>(v, idx, lane, desc);
-  bitonic_substage<T, IdxT, 4, 64, 1, STABLE>(v, idx, lane, desc);
-
-  bitonic_substage<T, IdxT, 4, 128, 64, STABLE>(v, idx, lane, desc);
-  bitonic_substage<T, IdxT, 4, 128, 32, STABLE>(v, idx, lane, desc);
-  bitonic_substage<T, IdxT, 4, 128, 16, STABLE>(v, idx, lane, desc);
-  bitonic_substage<T, IdxT, 4, 128, 8, STABLE>(v, idx, lane, desc);
-  bitonic_substage<T, IdxT, 4, 128, 4, STABLE>(v, idx, lane, desc);
-  bitonic_substage<T, IdxT, 4, 128, 2, STABLE>(v, idx, lane, desc);
-  bitonic_substage<T, IdxT, 4, 128, 1, STABLE>(v, idx, lane, desc);
+  for (ushort lane_k = 2; lane_k <= 32; lane_k <<= 1) {
+    const ushort half_k = lane_k >> 1;
+    const bool is_low = (lane & uint(half_k)) == 0;
+    cond_reverse4(v, idx, !is_low);
+    bitonic_cas_lane<T, IdxT, STABLE>(v, idx, is_low, ushort(lane_k - 1), desc);
+    cond_reverse4(v, idx, !is_low);
+    for (ushort lo = half_k >> 1; lo >= 1; lo >>= 1) {
+      bitonic_cas_lane<T, IdxT, STABLE>(v, idx, (lane & uint(lo)) == 0, lo, desc);
+    }
+    bitonic_local_merge4<T, IdxT, STABLE>(v, idx, desc);
+  }
 }
 
 // -----------------------------------------------------------------------------
@@ -313,7 +522,9 @@ inline void block_merge_sort(threadgroup T* tv, threadgroup IdxT* ti, uint lid, 
                             li,
                             desc);
   }
-  threadgroup_barrier(mem_flags::mem_threadgroup);
+  if (TPTG >= 64) {
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+  }
   for (int i = 0; i < TN; ++i) {
     tv[base + i] = lv[i];
     ti[base + i] = li[i];
@@ -330,7 +541,7 @@ inline void block_merge_sort(threadgroup T* tv, threadgroup IdxT* ti, uint lid, 
 template <typename T, short TPTG, short TN, bool STABLE>
 inline void sort_block_body(const device T* inp,
                             threadgroup T* tgv,
-                            threadgroup uint* tgi,
+                            threadgroup ushort* tgi,
                             int size,
                             long stride_sort,
                             long stride_seg,
@@ -338,17 +549,138 @@ inline void sort_block_body(const device T* inp,
                             uint tid_y,
                             uint lid) {
   constexpr int ELEMS_PER_TG = TPTG * TN;
+  static_assert(ELEMS_PER_TG <= 65534, "ushort index requires ELEMS_PER_TG <= 65534");
   T init = sort_init<T>(desc);
   long base_in = long(tid_y) * stride_seg;
   for (int i = int(lid); i < ELEMS_PER_TG; i += TPTG) {
     tgv[i] = i < size ? inp[base_in + i * stride_sort] : init;
-    // Out-of-range slots get sentinel ~0 (largest index) so the bitonic_lt
-    // index tie-break sorts padding last and its bogus index never leaks out.
-    tgi[i] = i < size ? uint(i) : ~uint(0);
+    // Out-of-range slots get sentinel ~0 (largest index) so padding sorts last
+    // and its bogus index never leaks out.
+    tgi[i] = i < size ? ushort(i) : ~ushort(0);
   }
   threadgroup_barrier(mem_flags::mem_threadgroup);
-  block_merge_sort<T, uint, TPTG, TN, STABLE>(tgv, tgi, lid, desc);
+  block_merge_sort<T, ushort, TPTG, TN, STABLE>(tgv, tgi, lid, desc);
   threadgroup_barrier(mem_flags::mem_threadgroup);
+}
+
+template <typename T>
+struct float_key_bits {
+  using type = uint;
+};
+template <>
+struct float_key_bits<half> {
+  using type = ushort;
+};
+template <>
+struct float_key_bits<bfloat> {
+  using type = ushort;
+};
+
+template <typename T>
+inline typename float_key_bits<T>::type to_stable_float_key(T val, bool desc, thread bool& is_neg_zero) {
+  using U = typename float_key_bits<T>::type;
+  constexpr uint nbits = sizeof(T) * 8;
+  constexpr uint key_mask = uint(U(~U(0)));
+  constexpr uint sign_bit = 1u << (nbits - 1);
+  // val != val is NaN check; metal::isnan is buggy at large TGs on M2.
+  // NaN bit payloads are canonicalized to quiet NaN on decode, matching
+  // existing sort_block_fkey / from_radix_key behavior.
+  if (val != val) {
+    is_neg_zero = false;
+    return U(desc ? 0u : key_mask);
+  }
+  uint bits = uint(as_type<U>(val));
+  // Canonicalize -0.0 to +0.0 so -0.0 and +0.0 compare equal (preserving
+  // original relative order on ties) while recording the sign bit separately.
+  is_neg_zero = (bits == sign_bit);
+  if (is_neg_zero) {
+    bits = 0u;
+  }
+  uint is_neg = bits >> (nbits - 1);
+  uint mask = (uint(0) - is_neg) | sign_bit;
+  uint result = (bits ^ mask) & key_mask;
+  if (desc) {
+    result = (~result) & key_mask;
+  }
+  return U(result);
+}
+
+template <typename T>
+inline T from_stable_float_key(typename float_key_bits<T>::type key, bool desc, bool is_neg_zero) {
+  using U = typename float_key_bits<T>::type;
+  constexpr uint nbits = sizeof(T) * 8;
+  constexpr U sign_bit = U(1u << (nbits - 1));
+  if (is_neg_zero) {
+    return as_type<T>(sign_bit);
+  }
+  U r = desc ? U(~key) : key;
+  U mask = (r & sign_bit) ? sign_bit : U(~U(0));
+  return as_type<T>(U(r ^ mask));
+}
+
+template <typename T,
+          short TPTG,
+          short TN,
+          bool STABLE,
+          ::metal::enable_if_t<STABLE&& ::metal::is_floating_point_v<T>, bool> = true>
+inline void sort_block_impl(const device T* inp,
+                            threadgroup typename float_key_bits<T>::type* tgv,
+                            threadgroup ushort* tgi,
+                            device T* out_vals,
+                            device long* out_idx,
+                            int size,
+                            long2 strides,
+                            bool desc,
+                            uint tid_y,
+                            uint lid) {
+  using KeyT = typename float_key_bits<T>::type;
+  constexpr int ELEMS_PER_TG = TPTG * TN;
+  static_assert(ELEMS_PER_TG <= 32767, "packed (idx << 1) | neg_zero requires ELEMS_PER_TG <= 32767");
+  const long base_in = long(tid_y) * strides.y;
+  for (int i = int(lid); i < ELEMS_PER_TG; i += TPTG) {
+    if (i < size) {
+      bool neg_zero = false;
+      tgv[i] = to_stable_float_key(inp[base_in + i * strides.x], desc, neg_zero);
+      // For distinct indices i_a != i_b, (i_a << 1) | f_a < (i_b << 1) | f_b
+      // iff i_a < i_b, and max value (2 * 32766 + 1 = 65533) < ~ushort(0).
+      tgi[i] = ushort((uint(i) << 1) | uint(neg_zero));
+    } else {
+      tgv[i] = sort_init<KeyT>(false);
+      tgi[i] = ~ushort(0);
+    }
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  block_merge_sort<KeyT, ushort, TPTG, TN, true>(tgv, tgi, lid, false);
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  const long base_out = long(tid_y) * long(size);
+  for (int i = int(lid); i < size; i += TPTG) {
+    const ushort packed_i = tgi[i];
+    out_vals[base_out + i] = from_stable_float_key<T>(tgv[i], desc, (packed_i & 1u) != 0);
+    out_idx[base_out + i] = long(packed_i >> 1);
+  }
+}
+
+template <typename T,
+          short TPTG,
+          short TN,
+          bool STABLE,
+          ::metal::enable_if_t<!(STABLE && ::metal::is_floating_point_v<T>), bool> = true>
+inline void sort_block_impl(const device T* inp,
+                            threadgroup T* tgv,
+                            threadgroup ushort* tgi,
+                            device T* out_vals,
+                            device long* out_idx,
+                            int size,
+                            long2 strides,
+                            bool desc,
+                            uint tid_y,
+                            uint lid) {
+  sort_block_body<T, TPTG, TN, STABLE>(inp, tgv, tgi, size, strides.x, strides.y, desc, tid_y, lid);
+  const long base_out = long(tid_y) * long(size);
+  for (int i = int(lid); i < size; i += TPTG) {
+    out_vals[base_out + i] = tgv[i];
+    out_idx[base_out + i] = long(tgi[i]);
+  }
 }
 
 template <typename T, short TPTG, short TN, bool STABLE>
@@ -361,14 +693,11 @@ kernel void sort_block(const device T* inp [[buffer(0)]],
                        uint3 tid [[threadgroup_position_in_grid]],
                        uint3 lid [[thread_position_in_threadgroup]]) {
   constexpr int ELEMS_PER_TG = TPTG * TN;
-  threadgroup T tgv[ELEMS_PER_TG];
-  threadgroup uint tgi[ELEMS_PER_TG];
-  sort_block_body<T, TPTG, TN, STABLE>(inp, tgv, tgi, size, strides.x, strides.y, desc, tid.y, lid.x);
-  long base_out = long(tid.y) * long(size);
-  for (int i = lid.x; i < size; i += TPTG) {
-    out_vals[base_out + i] = tgv[i];
-    out_idx[base_out + i] = long(tgi[i]);
-  }
+  using StorageT =
+      ::metal::conditional_t<STABLE&& ::metal::is_floating_point_v<T>, typename float_key_bits<T>::type, T>;
+  threadgroup StorageT tgv[ELEMS_PER_TG];
+  threadgroup ushort tgi[ELEMS_PER_TG];
+  sort_block_impl<T, TPTG, TN, STABLE>(inp, tgv, tgi, out_vals, out_idx, size, strides, desc, tid.y, lid.x);
 }
 
 // =============================================================================
