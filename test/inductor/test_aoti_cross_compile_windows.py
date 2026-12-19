@@ -84,8 +84,6 @@ class WindowsCrossCompilationTestFramework:
             if is_fbcode():
                 raise unittest.SkipTest("requires x86_64-w64-mingw32-gcc")
 
-            self.assertTrue("WINDOWS_CUDA_HOME" in os.environ)
-
             with torch.no_grad():
                 # Windows cross-compilation is only used for GPU.
                 # AOTI for CPU should be able to work as native compilation on Windows.
@@ -208,6 +206,10 @@ def auto_generate_tests(test_class):
         compile_method.__name__ = compile_method_name
         compile_method.__doc__ = f"Step 1: Cross-compile {model_name} model on Linux"
         compile_method = requires_gpu()(compile_method)
+        compile_method = unittest.skipIf(
+            "WINDOWS_CUDA_HOME" not in os.environ,
+            "WINDOWS_CUDA_HOME is not set",
+        )(compile_method)
         setattr(test_class, compile_method_name, compile_method)
 
         # Create load test method
