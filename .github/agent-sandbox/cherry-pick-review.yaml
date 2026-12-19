@@ -23,3 +23,7 @@ sandbox:
     max_count: 64
     max_bytes: 8388608
     max_total_bytes: 8388608
+  mcp_services:
+    github:
+      repos: [pytorch/pytorch]
+      toolsets: [issues, pull_requests]

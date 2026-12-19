@@ -80,10 +80,16 @@ never `likely_approve`.
 
 ## More context you may read
 
-Use it when it helps the judgment above.
+Use it when it helps the judgment above. The checks rely on the input diffs,
+so read `release.diff` from the inputs even if you also fetch a diff from
+GitHub.
 - `/workspace/repo`: the first release PR's head, checked out. Read the code
   around a change, for example to verify that a difference from the trunk PR
   was required on the release branch.
+- GitHub, read-only, on pytorch/pytorch: `mcp__github__issue_read` (`method`
+  `get` or `get_comments`) and `mcp__github__pull_request_read` (`method`
+  `get`, `get_files`, `get_diff` or `get_review_comments`), for example a
+  linked issue's discussion or the trunk PR's review.
 
 ## Criteria
 

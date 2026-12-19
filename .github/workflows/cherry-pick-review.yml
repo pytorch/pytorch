@@ -15,8 +15,9 @@ name: Cherry-pick request review
 #   review   the model reads the gate's files in the OSDC agent sandbox
 #            (pytorch/ci-infra osdc/modules/agent-sandbox), under the manifest
 #            .github/agent-sandbox/cherry-pick-review.yaml: no shell, no
-#            credential, and the release PR's code. It returns a verdict that
-#            must match the JSON schema below.
+#            credential, the release PR's code, and read-only GitHub through
+#            the sandbox's MCP gateway. It returns a verdict that must match
+#            the JSON schema below.
 #   publish  validates and neutralizes that verdict, applies the deterministic
 #            checks (trunk PR landed, branch, phase, diff read, ...) in Python,
 #            which can lower `likely_approve` to `needs_info` but never raise a
@@ -184,7 +185,7 @@ jobs:
           harness-args: >-
             --effort high
             --max-turns 30
-            --allowedTools "Read(//workspace/inputs/**),Grep(//workspace/inputs/**),Glob(//workspace/inputs/**),Read(//workspace/repo/**),Grep(//workspace/repo/**),Glob(//workspace/repo/**)"
+            --allowedTools "Read(//workspace/inputs/**),Grep(//workspace/inputs/**),Glob(//workspace/inputs/**),Read(//workspace/repo/**),Grep(//workspace/repo/**),Glob(//workspace/repo/**),mcp__github__issue_read,mcp__github__pull_request_read"
             --json-schema '{"type":"object","additionalProperties":false,"required":["verdict","criterion","risk","category_matches_claim","summary","questions_for_author"],"properties":{"verdict":{"type":"string","enum":["likely_approve","needs_info","likely_deny"]},"criterion":{"type":"string","enum":["regression","critical_fix","new_feature_fix","test_ci","docs","build_compat","special_dispensation","phase2_release_blocking","none"]},"risk":{"type":"string","enum":["low","medium","high"]},"category_matches_claim":{"type":"boolean"},"summary":{"type":"string"},"questions_for_author":{"type":"array","items":{"type":"string"},"maxItems":3}}}'
       - name: Record which inputs the model read
         id: transcript
