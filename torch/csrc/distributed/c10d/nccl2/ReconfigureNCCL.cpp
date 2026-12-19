@@ -344,7 +344,7 @@ c10::intrusive_ptr<::c10d::Work> makeCompletedWork() {
       ":",
       rank_,
       ":",
-      reconfigure_uuid_,
+      reconfigure_uuid_.load(std::memory_order_acquire),
       ":",
       reconfigure_instance_id_,
       ":",
@@ -374,7 +374,7 @@ c10::intrusive_ptr<::c10d::Work> ProcessGroupNCCL::reconfigure(
     TORCH_CHECK(
         nccl_comm_ && init_state_ == InitializationState::INITIALIZED,
         "nccl2 reconfigure handle names communicator ",
-        reconfigure_uuid_,
+        reconfigure_uuid_.load(std::memory_order_acquire),
         " but it is not initialized");
     std::unordered_set<int> keptRanks;
     for (const auto i : c10::irange(quorum.size)) {
@@ -388,7 +388,7 @@ c10::intrusive_ptr<::c10d::Work> ProcessGroupNCCL::reconfigure(
     TORCH_CHECK(
         comm_size_ - static_cast<int>(excluded.size()) == quorum.size,
         "nccl2 reconfigure quorum has ranks outside communicator ",
-        reconfigure_uuid_);
+        reconfigure_uuid_.load(std::memory_order_acquire));
   }
   // Identity reconfigure: the old comm may be revoked, so re-create it. Only
   // quorum members reach this, and a full quorum has no other ranks.
@@ -480,12 +480,7 @@ c10::intrusive_ptr<::c10d::Work> ProcessGroupNCCL::reconfigure(
       TC_LOG(ERROR, this)
           << "Abandoning old NCCL communicator during reconfigure because a "
              "communicator borrow did not drain before timeout";
-      {
-        std::lock_guard<std::mutex> lock(memory_registration_mutex_);
-        nccl_comm_ = nullptr;
-        memoryRegistrationHandles_.clear();
-      }
-      detachMemoryHook();
+      abandonNcclComm();
     } else {
       detachMemoryHook();
       if (nccl_comm_ && !alreadyRevoked &&
@@ -504,7 +499,7 @@ c10::intrusive_ptr<::c10d::Work> ProcessGroupNCCL::reconfigure(
 
     init_state_ = InitializationState::UNINITIALIZED;
     // The handle must not advertise a communicator this rank no longer has.
-    reconfigure_uuid_ = -1;
+    reconfigure_uuid_.store(-1, std::memory_order_release);
     if (oldComm && !inQuorum) {
       auto comm = std::exchange(oldComm, nullptr);
       waitForNcclCompletion(
@@ -568,7 +563,7 @@ c10::intrusive_ptr<::c10d::Work> ProcessGroupNCCL::reconfigure(
     }
   } catch (...) {
     comm_state_ = CommState::ERROR;
-    nccl_comm_ = nullptr;
+    abandonNcclComm();
     init_state_ = InitializationState::UNINITIALIZED;
     throw;
   }
@@ -592,7 +587,7 @@ c10::intrusive_ptr<::c10d::Work> ProcessGroupNCCL::reconfigure(
       newRank,
       " of ",
       newSize);
-  reconfigure_uuid_ = opts.uuid;
+  reconfigure_uuid_.store(opts.uuid, std::memory_order_release);
 
   TC_LOG(INFO, this) << "ProcessGroupNCCL reconfigure completed for rank: "
                      << rank_;

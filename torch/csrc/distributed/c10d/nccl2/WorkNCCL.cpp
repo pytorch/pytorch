@@ -120,7 +120,7 @@ WorkNCCL::State::State(
     cudaStream_t stream,
     std::chrono::milliseconds timeout)
     : comm(comm),
-      reconfigureUuid(comm->reconfigure_uuid_),
+      reconfigureUuid(comm->reconfigure_uuid_.load(std::memory_order_acquire)),
       blockingWait(comm->blocking_wait_),
       stream(
           at::cuda::getStreamFromExternal(stream, comm->getDevice().index())),
