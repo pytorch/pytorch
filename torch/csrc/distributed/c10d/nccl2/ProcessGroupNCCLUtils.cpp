@@ -689,13 +689,47 @@ void ProcessGroupNCCL::detachMemoryHook() {
   memoryRegistrationHandles_.clear();
 }
 
+void ProcessGroupNCCL::abandonNcclComm() {
+  {
+    std::lock_guard<std::mutex> lock(memory_registration_mutex_);
+    nccl_comm_ = nullptr;
+    memoryRegistrationHandles_.clear();
+  }
+  reconfigure_uuid_.store(-1, std::memory_order_release);
+  detachMemoryHook();
+}
+
 void ProcessGroupNCCL::abortCommAndDetachMemory(
     std::chrono::milliseconds timeout,
     std::string_view operation,
     bool ignoreErrors) {
-  try {
+  // Retire outside memory_registration_mutex_: waiting for comm borrows to
+  // drain can otherwise deadlock if a borrower allocates/frees CUDA memory
+  // through NCCLCachingAllocatorHook.
+  if (!retireComm()) {
+    TC_LOG(ERROR, this)
+        << "Skipping ncclCommAbort because a communicator borrow did not "
+           "drain before timeout; abandoning communicator to avoid "
+           "use-after-free";
+    abandonNcclComm();
+    return;
+  }
+  ncclComm_t comm = nullptr;
+  {
     std::lock_guard<std::mutex> lock(memory_registration_mutex_);
-    abortCommLocked(timeout);
+    comm = std::exchange(nccl_comm_, nullptr);
+    memoryRegistrationHandles_.clear();
+  }
+  reconfigure_uuid_.store(-1, std::memory_order_release);
+  try {
+    if (comm != nullptr) {
+      waitForNcclCompletion(
+          *nccl_api_,
+          comm,
+          nccl_api_->commAbort(comm),
+          timeout,
+          "NCCL Abort failed");
+    }
   } catch (const std::exception& e) {
     detachMemoryHook();
     if (!ignoreErrors) {
@@ -705,20 +739,6 @@ void ProcessGroupNCCL::abortCommAndDetachMemory(
     return;
   }
   detachMemoryHook();
-}
-
-void ProcessGroupNCCL::abortCommLocked(std::chrono::milliseconds timeout) {
-  if (nccl_comm_ == nullptr) {
-    return;
-  }
-  retireComm();
-  auto comm = std::exchange(nccl_comm_, nullptr);
-  waitForNcclCompletion(
-      *nccl_api_,
-      comm,
-      nccl_api_->commAbort(comm),
-      timeout,
-      "NCCL Abort failed");
 }
 
 void ProcessGroupNCCL::registerAddressLocked(void* addr, size_t len) {
@@ -976,6 +996,9 @@ void ProcessGroupNCCL::registerMemPool(at::cuda::MemPool* pool, bool symm) {
     void* addr = reinterpret_cast<void*>(segment.address);
     {
       std::lock_guard<std::mutex> lock(memory_registration_mutex_);
+      if (nccl_comm_ == nullptr) {
+        C10_THROW_ERROR(DistBackendError, kUninitializedCommError);
+      }
       // The allocator hook normally registered this segment already; only the
       // ones it could not reach (allocated while the comm was down, or
       // deregistered by an earlier deregisterMemPool) are left to do here.

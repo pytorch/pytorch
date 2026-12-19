@@ -344,7 +344,7 @@ c10::intrusive_ptr<::c10d::Work> makeCompletedWork() {
       ":",
       rank_,
       ":",
-      reconfigure_uuid_,
+      reconfigure_uuid_.load(std::memory_order_acquire),
       ":",
       reconfigure_instance_id_,
       ":",
@@ -374,7 +374,7 @@ c10::intrusive_ptr<::c10d::Work> ProcessGroupNCCL::reconfigure(
     TORCH_CHECK(
         nccl_comm_ && init_state_ == InitializationState::INITIALIZED,
         "nccl2 reconfigure handle names communicator ",
-        reconfigure_uuid_,
+        reconfigure_uuid_.load(std::memory_order_acquire),
         " but it is not initialized");
     std::unordered_set<int> keptRanks;
     for (const auto i : c10::irange(quorum.size)) {
@@ -388,7 +388,7 @@ c10::intrusive_ptr<::c10d::Work> ProcessGroupNCCL::reconfigure(
     TORCH_CHECK(
         comm_size_ - static_cast<int>(excluded.size()) == quorum.size,
         "nccl2 reconfigure quorum has ranks outside communicator ",
-        reconfigure_uuid_);
+        reconfigure_uuid_.load(std::memory_order_acquire));
   }
   // Identity reconfigure: the old comm may be revoked, so re-create it. Only
   // quorum members reach this, and a full quorum has no other ranks.
@@ -468,27 +468,38 @@ c10::intrusive_ptr<::c10d::Work> ProcessGroupNCCL::reconfigure(
   });
   std::unique_lock revokeLock(revoke_mutex_);
   ncclComm_t oldComm = nullptr;
+  bool oldCommDrained = true;
   if (init_state_ == InitializationState::INITIALIZED) {
     auto workStatus = workq_.garbageCollect();
     // Before the revoke: a revoked kernel's end event can otherwise complete
     // its work successfully.
     workq_.cancelPending();
-    if (nccl_comm_ && !revoked_.exchange(true) &&
-        (workStatus == WorkNCCL::WorkStatus::NOT_STARTED ||
-         workStatus == WorkNCCL::WorkStatus::INPROGRESS)) {
-      NCCL_CHECK_IGNORE(
-          nccl_api_,
-          nccl_api_->commRevoke(nccl_comm_),
-          "NCCL commRevoke failed during reconfigure");
+    const bool alreadyRevoked = revoked_.exchange(true);
+    oldCommDrained = retireComm();
+    if (!oldCommDrained) {
+      TC_LOG(ERROR, this)
+          << "Abandoning old NCCL communicator during reconfigure because a "
+             "communicator borrow did not drain before timeout";
+      abandonNcclComm();
+    } else {
+      detachMemoryHook();
+      if (nccl_comm_ && !alreadyRevoked &&
+          (workStatus == WorkNCCL::WorkStatus::NOT_STARTED ||
+           workStatus == WorkNCCL::WorkStatus::INPROGRESS)) {
+        NCCL_CHECK_IGNORE(
+            nccl_api_,
+            nccl_api_->commRevoke(nccl_comm_),
+            "NCCL commRevoke failed during reconfigure");
+      }
+      {
+        std::lock_guard<std::mutex> lock(memory_registration_mutex_);
+        oldComm = std::exchange(nccl_comm_, nullptr);
+      }
     }
 
-    detachMemoryHook();
-    retireComm();
-
-    oldComm = std::exchange(nccl_comm_, nullptr);
     init_state_ = InitializationState::UNINITIALIZED;
     // The handle must not advertise a communicator this rank no longer has.
-    reconfigure_uuid_ = -1;
+    reconfigure_uuid_.store(-1, std::memory_order_release);
     if (oldComm && !inQuorum) {
       auto comm = std::exchange(oldComm, nullptr);
       waitForNcclCompletion(
@@ -529,6 +540,10 @@ c10::intrusive_ptr<::c10d::Work> ProcessGroupNCCL::reconfigure(
   ncclComm_t newComm = nullptr;
   try {
     if (inQuorum) {
+      TORCH_CHECK(
+          oldCommDrained && oldComm != nullptr,
+          "Cannot shrink NCCL communicator during reconfigure because the "
+          "previous communicator was abandoned after a borrow drain timeout");
       newComm = shrinkAndGrowComm(
           *nccl_api_,
           oldComm,
@@ -548,7 +563,7 @@ c10::intrusive_ptr<::c10d::Work> ProcessGroupNCCL::reconfigure(
     }
   } catch (...) {
     comm_state_ = CommState::ERROR;
-    nccl_comm_ = nullptr;
+    abandonNcclComm();
     init_state_ = InitializationState::UNINITIALIZED;
     throw;
   }
@@ -572,7 +587,7 @@ c10::intrusive_ptr<::c10d::Work> ProcessGroupNCCL::reconfigure(
       newRank,
       " of ",
       newSize);
-  reconfigure_uuid_ = opts.uuid;
+  reconfigure_uuid_.store(opts.uuid, std::memory_order_release);
 
   TC_LOG(INFO, this) << "ProcessGroupNCCL reconfigure completed for rank: "
                      << rank_;

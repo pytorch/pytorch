@@ -384,6 +384,30 @@ class TokenSwitchNCCL(TokenSwitch):
     :meth:`create_routing`'s ``layout`` argument.
     All dispatch output buffers must have at least ``max_recv_tokens_per_rank``
     rows, even when the actual receive count is smaller.
+
+    Native operations use the caller's current CUDA stream. Routing creation,
+    dispatch, combine and their backward passes share staging buffers
+    across all routing handles in a group. Use one stream per group, or
+    explicitly order operations when switching streams. Receive-count reads
+    and graph replays must also be ordered with all other group work. Reading
+    a receive count waits for its device result.
+
+    When tensors cross streams, establish explicit producer/consumer stream
+    dependencies and keep their storage alive until all uses finish; before
+    replacing or releasing storage, synchronize back to its allocation stream.
+
+    Keep this switch and its routing handles alive until every CUDA Graph
+    that uses them has been destroyed. When they are dropped, NCCL EP
+    resources are reclaimed on later creation calls or
+    :func:`~torch.distributed.destroy_process_group`. If the process group is
+    aborted (for example via ``_abort_process_group()`` or backend abort),
+    reconfigured, or abandoned after a communicator borrow drain timeout, its
+    remaining NCCL EP resources and the tensor storage they reference remain
+    allocated until process exit. Run group and routing creation, explicit
+    close, and :func:`~torch.distributed.destroy_process_group` outside CUDA
+    Graph capture. Serialize :func:`~torch.distributed.destroy_process_group`
+    and ``_abort_process_group()`` with group and routing creation and with
+    explicit close.
     """
 
     def __init__(
@@ -410,6 +434,16 @@ class TokenSwitchNCCL(TokenSwitch):
             max_recv_tokens_per_rank,
             max_token_bytes,
         )
+
+    def close(self) -> None:
+        """Release EP resources before destroying the process group.
+
+        Tear down captured graphs first. Closing is collective and must be
+        called in the same order on all participating ranks. It waits for
+        each rank's CUDA device to finish before releasing shared buffers,
+        invalidates routing handles, and is idempotent.
+        """
+        self._group.close()
 
     @property
     def max_recv_tokens_per_rank(self) -> int:

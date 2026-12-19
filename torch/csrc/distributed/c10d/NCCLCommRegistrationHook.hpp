@@ -22,7 +22,7 @@ namespace c10d {
 struct NCCLCommRegistrationHooks {
   std::function<void(const std::string& group_name, void* comm, c10::Device)>
       on_register;
-  std::function<void(const std::string& group_name, void* comm, c10::Device)>
+  std::function<bool(const std::string& group_name, void* comm, c10::Device)>
       on_unregister;
 };
 
@@ -34,7 +34,10 @@ TORCH_API void publishNCCLComm(
     const std::string& group_name,
     void* comm,
     c10::Device device);
-TORCH_API void retireNCCLComm(
+// Returns false if a consumer's comm borrow did not drain before timeout, in
+// which case the producer should skip destroying/aborting the comm to avoid
+// use-after-free. Returns true if drained or if no hook is installed.
+TORCH_API bool retireNCCLComm(
     const std::string& group_name,
     void* comm,
     c10::Device device);
