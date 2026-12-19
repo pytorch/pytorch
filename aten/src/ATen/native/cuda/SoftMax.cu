@@ -1306,7 +1306,8 @@ cunn_SoftMaxBackwardSmem(scalar_t *gradInput, const outscalar_t *output, const o
           template<typename, typename, typename> class EpilogueWithMul, bool is_log_softmax, bool use_fast_softmax>
 Tensor host_softmax(const Tensor & input_, const int64_t dim_, const bool half_to_float, const Tensor& output){
   if (half_to_float) {
-    TORCH_CHECK(input_.scalar_type() == ScalarType::Half, "conversion is supported for Half type only");
+    TORCH_CHECK(input_.scalar_type() == ScalarType::Half || input_.scalar_type() == ScalarType::BFloat16,
+                "conversion is supported for Half and BFloat16 types only");
   }
   auto input = input_.contiguous();
   static_assert(std::is_same_v<acc_type<at::Half, true>, float>, "accscalar_t for half should be float");
@@ -1668,8 +1669,8 @@ TORCH_IMPL_FUNC(log_softmax_backward_cuda_out) (
   if (half_to_float) {
     TORCH_CHECK(
         (grad.scalar_type() == ScalarType::Float &&
-         input_dtype == ScalarType::Half),
-        "expected input and grad types to match, or input to be at::Half and grad to be at::Float");
+         (input_dtype == ScalarType::Half || input_dtype == ScalarType::BFloat16)),
+        "expected input and grad types to match, or input to be at::Half or at::BFloat16 and grad to be at::Float");
   }
   host_softmax_backward<LogSoftMaxBackwardEpilogue, true>(grad, output, dim, half_to_float, grad_input);
 }
@@ -1696,8 +1697,8 @@ TORCH_IMPL_FUNC(softmax_backward_cuda_out)
   if (half_to_float) {
     TORCH_CHECK(
         (grad.scalar_type() == ScalarType::Float &&
-         input_dtype == ScalarType::Half),
-        "expected input and grad types to match, or input to be at::Half and grad to be at::Float");
+         (input_dtype == ScalarType::Half || input_dtype == ScalarType::BFloat16)),
+        "expected input and grad types to match, or input to be at::Half or at::BFloat16 and grad to be at::Float");
   }
   Tensor tmp = grad * output;
   host_softmax_backward<SoftMaxBackwardEpilogue, false>(tmp, output, dim, half_to_float, grad_input);

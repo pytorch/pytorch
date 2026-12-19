@@ -18,11 +18,14 @@ from ...utils.tensor import const_data_ptr, row_alignment
 from .rmsnorm_launch import NORMALIZED_SIZES, weight_grad_min_rows
 
 
+_SUPPORTED_ARCHES = (9, 10, 12)
+
+
 def _is_supported(input: torch.Tensor) -> bool:
     return (
         input.dtype in (torch.float16, torch.bfloat16, torch.float32)
         and not is_traced(input)
-        and device_ok(input, (9, 10, 12))
+        and device_ok(input, _SUPPORTED_ARCHES)
     )
 
 
