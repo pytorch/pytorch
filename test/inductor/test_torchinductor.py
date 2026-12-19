@@ -15920,6 +15920,30 @@ def forward(self, arg0_1: "Sym(s77)", arg1_1: "Sym(s27)", arg2_1: "Sym(s53)", ar
         x = torch.ones(8, dtype=torch.bfloat16)
         self.common(fn, (x, torch.zeros_like(x), torch.tensor(0.95)))
 
+    def test_foreach_lerp_scalarlist_high_weight(self):
+        # Like eager lerp, pick the formula per tensor: interpolate from `end`
+        # when |weight| >= 0.5, else from `start`. The wrong choice cancels
+        # |start| >> |end| at w=1 (or |end| >> |start| at w=0) to 0.
+        def fn(a, b, c, d, e, f):
+            mixed_dtypes = torch._foreach_lerp([a, c, e], [b, d, f], [2.0, 1.0, 1.0])
+            same_dtype = torch._foreach_lerp([a, b, a], [b, a, b], [1.0, 0.0, 2.0])
+            return mixed_dtypes + same_dtype
+
+        start = torch.tensor([1e30, 3.0, -7.5, -1e30])
+        end = torch.tensor([1.0, 3.0, 7.5, 2.0])
+        start_fp16 = torch.tensor([6e4, 3.0, -7.5, -6e4], dtype=torch.float16)
+        self.common(
+            fn,
+            (
+                start,
+                end,
+                start.to(torch.bfloat16),
+                end.to(torch.bfloat16),
+                start_fp16,
+                end.to(torch.float16),
+            ),
+        )
+
     @skip_if_halide
     def test_fp16_cast_log1p(self):
         self.common(lambda x: x.half().log1p(), (torch.rand(8) * 1e-3,))
