@@ -368,7 +368,6 @@
 /test/test_autograd_fallback.py @soulitzer
 #
 # [core_csrc_misc]
-# /torch/csrc/CudaIPCTypes.cpp
 # /torch/csrc/CudaIPCTypes.h
 # /torch/csrc/DataLoader.cpp
 # /torch/csrc/DataLoader.h
@@ -1018,6 +1017,7 @@
 /.github/workflows/check_mergeability_ghstack.yml @izaitsevfb @jeanschmidt @huydhn
 /.github/workflows/cherry-pick.yml @izaitsevfb @jeanschmidt @huydhn @atalman
 /.github/workflows/delete_old_branches.yml @izaitsevfb @jeanschmidt @huydhn
+/.github/workflows/greenlight-policy-replay.yml @izaitsevfb @jeanschmidt @huydhn
 /.github/workflows/revert.yml @izaitsevfb @jeanschmidt @huydhn
 /.github/workflows/stale.yml @izaitsevfb @jeanschmidt @huydhn
 /.github/workflows/trunk-tagging.yml @izaitsevfb @jeanschmidt @huydhn

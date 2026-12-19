@@ -154,6 +154,7 @@ from .object_protocol import (
     pydict_check,
     pynumber_as_ssize_t,
     pynumber_index,
+    raise_if_immutable_type,
     repr_guard,
     type_disallows_instantiation,
     type_implements_nb_slot,
@@ -265,6 +266,10 @@ if sys.version_info < (3, 13):
 
 def is_standard_setattr(val: object) -> bool:
     return val in _STANDARD_SETATTRS
+
+
+def is_standard_delattr(val: object) -> bool:
+    return val in _STANDARD_DELATTRS
 
 
 def setattr_hackcheck(
@@ -497,6 +502,30 @@ class UserDefinedClassVariable(UserDefinedVariable):
         name: VariableTracker,
         value: VariableTracker | None,
     ) -> VariableTracker:
+        # slot_tp_setattro: a metaclass __setattr__/__delattr__ (e.g. EnumType's
+        # member guards) runs instead of type_setattro. A hook written in C (e.g.
+        # pybind11's metaclass) keeps the generic store and runs on replay.
+        dunder = self.traced_metaclass_setattr(delete=value is None)
+        if dunder is not None:
+            source = self.source and AttrSource(TypeSource(self.source), dunder)
+            fn = VariableTracker.build(tx, self.lookup_metaclass_attr(dunder), source)
+            args = [self, name] if value is None else [self, name, value]
+            return fn.call_function(tx, args, {})
+        return self.type_setattro(tx, name, value)
+
+    def traced_metaclass_setattr(self, delete: bool) -> str | None:
+        """The metaclass __setattr__/__delattr__ name if it is a Python function."""
+        dunder = "__delattr__" if delete else "__setattr__"
+        hook = self.lookup_metaclass_attr(dunder)
+        return dunder if isinstance(hook, types.FunctionType) else None
+
+    def type_setattro(
+        self,
+        tx: "InstructionTranslatorBase",
+        name: VariableTracker,
+        value: VariableTracker | None,
+    ) -> VariableTracker:
+        raise_if_immutable_type(tx, self.value, name)
         if self.ban_mutation:
             unimplemented(
                 gb_type="Class attribute mutation when the __dict__ was already materialized",
@@ -1642,6 +1671,7 @@ class UserDefinedClassVariable(UserDefinedVariable):
             SourcelessUserDefinedObjectBuilder,
             wrap_fx_proxy,
         )
+        from .builtin import constant_fold
         from .ctx_manager import (
             CurrentDeviceContextVariable,
             get_device_context_manager,
@@ -1704,14 +1734,9 @@ class UserDefinedClassVariable(UserDefinedVariable):
                             "specialization to apply."
                         ),
                     )
-            # constant fold
-            return VariableTracker.build(
-                tx,
-                self.as_python_constant()(  # type: ignore[operator]
-                    *[x.as_python_constant() for x in args],
-                    **{k: v.as_python_constant() for k, v in kwargs.items()},
-                ),
-            )
+            # constant_fold raises a failing call such as Color(3) as an
+            # observed exception the traced code can catch.
+            return constant_fold(self.value, tx, args, kwargs)
         elif self.value is torch.nn.CrossEntropyLoss:
             return self._call_cross_entropy_loss(tx, args, kwargs)
         elif self.value is contextlib.nullcontext:
@@ -4139,18 +4164,26 @@ class UserDefinedObjectVariable(UserDefinedVariable):
         if type_attr is torch.nn.Module.__init__:
             type_attr = unpatched_nn_module_init
 
-        # Step 2: Data descriptors on the type take priority over instance dict.
-        if type_attr is not NO_SUCH_SUBOBJ and is_data_descriptor(type_attr):
-            return self.resolve_data_descriptor(tx, name, type_attr, source)
+        try:
+            # Step 2: Data descriptors on the type take priority over instance dict.
+            if type_attr is not NO_SUCH_SUBOBJ and is_data_descriptor(type_attr):
+                return self.resolve_data_descriptor(tx, name, type_attr, source)
 
-        # Step 3: Instance __dict__ — return as-is, no descriptor invocation.
-        result = self.lookup_instance_dict(tx, name)
-        if result is not None:
-            return result
+            # Step 3: Instance __dict__, returned as-is (no descriptor invocation).
+            result = self.lookup_instance_dict(tx, name)
+            if result is not None:
+                return result
 
-        # Step 4-5: Non-data descriptor or plain class attribute.
-        if type_attr is not NO_SUCH_SUBOBJ:
-            return self.resolve_type_attr(tx, name, type_attr, source)
+            # Step 4-5: Non-data descriptor or plain class attribute.
+            if type_attr is not NO_SUCH_SUBOBJ:
+                return self.resolve_type_attr(tx, name, type_attr, source)
+        except ObservedAttributeError:
+            # slot_tp_getattr_hook calls __getattr__ on any AttributeError from
+            # __getattribute__, including one raised by a descriptor's __get__
+            # (e.g. a property).
+            if self._check_for_getattr() is None:
+                raise
+            handle_observed_exception(tx)
 
         # Step 5b: Dynamic fallback for attributes that exist on the live
         # object but aren't visible to the static MRO walk or instance
@@ -4174,7 +4207,11 @@ class UserDefinedObjectVariable(UserDefinedVariable):
         ) or tx.output.side_effects.has_pending_mutation_of_attr(
             self, "__dict__", AttrMutationKind.GENERIC_SETATTR
         )
-        if not self._object_has_getattribute and not has_instance_mutations:
+        if (
+            type_attr is NO_SUCH_SUBOBJ
+            and not self._object_has_getattribute
+            and not has_instance_mutations
+        ):
             try:
                 resolved = type(self.value).__getattribute__(self.value, name)
                 source = self.maybe_wrap_nn_module_source_for_instance(tx, name, source)
@@ -5269,12 +5306,41 @@ class KeyedJaggedTensorVariable(UserDefinedObjectVariable):
 
 
 class ProtobufDescriptorMapVariable(UserDefinedObjectVariable):
-    """Model subscription on UPB's read-only descriptor name maps."""
+    """Model subscription on protobuf's read-only C/UPB descriptor maps."""
+
+    _cpp_pyext_module: object | None = None
+    _cpp_descriptor_map_type: type | None = None
+
+    @classmethod
+    def _get_cpp_descriptor_map_type(cls, pyext: object) -> type | None:
+        if cls._cpp_pyext_module is not pyext:
+            pool_cls = getattr(pyext, "DescriptorPool", None)
+            map_type: type | None = None
+            if pool_cls is not None:
+                try:
+                    # Minimal FileDescriptorProto(name="_.proto") to probe the
+                    # unexported DescriptorMapping C type from pyext.
+                    fd = pool_cls().AddSerializedFile(b"\n\x07_.proto")
+                    map_type = type(fd.message_types_by_name)
+                except Exception:
+                    map_type = None
+            cls._cpp_pyext_module = pyext
+            cls._cpp_descriptor_map_type = map_type
+        return cls._cpp_descriptor_map_type
 
     @staticmethod
     def is_matching_object(obj: object) -> bool:
+        obj_type = type(obj)
         upb = sys.modules.get("google._upb._message")
-        return upb is not None and type(obj) is getattr(upb, "_ByNameMap", None)
+        if upb is not None and obj_type is getattr(upb, "_ByNameMap", None):
+            return True
+        pyext = sys.modules.get("google.protobuf.pyext._message")
+        if pyext is not None:
+            return (
+                obj_type
+                is ProtobufDescriptorMapVariable._get_cpp_descriptor_map_type(pyext)
+            )
+        return False
 
     def mp_subscript_impl(
         self, tx: "InstructionTranslatorBase", key: VariableTracker

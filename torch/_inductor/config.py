@@ -976,13 +976,6 @@ max_autotune_subproc_terminate_timeout_seconds = 0.0
 # If autotuning in subprocess, whether to use multiple devices
 autotune_multi_device = os.environ.get("TORCHINDUCTOR_AUTOTUNE_MULTI_DEVICE") == "1"
 
-# If autotuning in subprocess, whether an idle subprocess releases its cached device memory
-autotune_subproc_release_memory_when_idle: bool = Config(
-    justknob="pytorch/inductor:autotune_subproc_release_memory_when_idle",
-    env_name_force="TORCHINDUCTOR_AUTOTUNE_SUBPROC_RELEASE_MEMORY_WHEN_IDLE",
-    default=True,
-)
-
 # should_reinplace_scatter() controls whether a chain of scatter ops in the fxgraph is
 # functionalized (scatter chain) or mutate in-place (mutation).
 # Functionalized scatter usually can be fused into a single kernel, but each threadblock
@@ -3808,9 +3801,15 @@ class trace:
         os.environ.get("TORCH_COMPILE_DEBUG_EXTEND", "0") == "1"
     )
 
-    # Emit a zero-length profiler event "inductor_provenance:<kernel>:<debug_handle>"
-    # before each Python wrapper kernel launch that has a provenance debug handle,
-    # so kernels in any profiler trace can be joined to the provenance artifacts.
+    # Emit a profiler event "inductor_provenance:<kernel>:<debug_handle>" at each
+    # kernel launch with a provenance debug handle (needs provenance tracking), so
+    # profiler traces can be joined to the provenance artifacts. Per wrapper:
+    # - Python wrapper: a zero-length event just before the launch.
+    # - AOTInductor: a record held open until the next call site, so a launch's
+    #   External id names its call site or a record nested in it. Costs a
+    #   RecordFunction per call site even with no profiler attached; CUDA graph
+    #   replays emit none.
+    # - JIT cpp_wrapper (non-AOT) and the constant-folding graph: nothing.
     provenance_profiler_markers = (
         os.environ.get("TORCHINDUCTOR_PROVENANCE_PROFILER_MARKERS", "0") == "1"
     )
