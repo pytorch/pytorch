@@ -1840,6 +1840,53 @@ def _storage_key(node: torch.fx.Node) -> int | None:
     return get_node_storage(_storage_base(node))
 
 
+class _UserVisibleAliasTracker:
+    """Tracks user-visible input/output storages across no-op replacements.
+
+    Uses ``_storage_key`` (walking view chains) so views whose ``meta["val"]``
+    still names a storage erased by an earlier pass resolve to their live
+    storage, and tracks in-pass replacements so later checks stay consistent
+    even when ``replace_all_uses_with`` / ``meta.update`` leaves stale metadata.
+    """
+
+    def __init__(self, graph: torch.fx.Graph) -> None:
+        self.input_storages: OrderedSet[int | None] = OrderedSet(
+            _storage_key(n) for n in graph.find_nodes(op="placeholder")
+        )
+        self.output_storages: OrderedSet[int | None] = OrderedSet(
+            _storage_key(output)
+            for output in pytree.tree_leaves(graph.output_node().args[0])
+            if isinstance(output, torch.fx.Node)
+        )
+        self._replaced: dict[int | None, int | None] = {}
+
+    def resolve(self, storage: int | None) -> int | None:
+        while storage in self._replaced:
+            storage = self._replaced[storage]
+        return storage
+
+    def storage_of(self, node: torch.fx.Node) -> int | None:
+        return self.resolve(_storage_key(node))
+
+    def creates_user_visible_alias(
+        self, node_storage: int | None, src_storage: int | None
+    ) -> bool:
+        if node_storage is not None and node_storage == src_storage:
+            return False
+        return node_storage in self.output_storages and (
+            src_storage in self.input_storages
+            or src_storage in self.output_storages
+        )
+
+    def record_replacement(
+        self, node_storage: int | None, src_storage: int | None
+    ) -> None:
+        if node_storage is not None and node_storage != src_storage:
+            self._replaced[node_storage] = src_storage
+        if node_storage in self.output_storages:
+            self.output_storages.add(src_storage)
+
+
 def _storage_base(node: torch.fx.Node) -> torch.fx.Node:
     """The node that owns ``node``'s storage, found by walking up views and pass-through
     lowerings rather than from ``node``'s metadata: until fake tensors are updated, a
@@ -1988,20 +2035,14 @@ def remove_noop_ops(graph: torch.fx.Graph):
     """
     Removes both operations that are essentially aten.clone and operations that are essentially aten.alias from the graph.
     """
-    inputs = OrderedSet[torch.fx.Node]()
-    input_storages = OrderedSet[int | None]()
-    output_storages = OrderedSet[int | None]()
+    inputs = OrderedSet[torch.fx.Node](graph.find_nodes(op="placeholder"))
     partitioner_tags = [node.meta.get("partitioner_tag") for node in graph.nodes]
     is_joint_graph = "is_forward" in partitioner_tags and (
         "is_backward" in partitioner_tags or "must_be_in_backward" in partitioner_tags
     )
 
-    for node in graph.find_nodes(op="placeholder"):
-        inputs.add(node)
-        input_storages.add(get_node_storage(node))
-
     output_node = graph.output_node()
-    output_storages = _collect_output_storage(graph)
+    alias_tracker = _UserVisibleAliasTracker(graph)
 
     # Storages mutated in this graph. At this point the graph is functional except for
     # the input mutations AOT emits (copy_, plus set_ / resize_storage_bytes_ for FSDP).
@@ -2017,20 +2058,10 @@ def remove_noop_ops(graph: torch.fx.Graph):
         torch.ops.inductor.resize_storage_bytes_.default,
     )
     mutated_storages = OrderedSet(
-        get_node_storage(n.args[0])
+        _storage_key(n.args[0])
         for target in mutation_targets
         for n in graph.find_nodes(op="call_function", target=target)
     )
-
-    # replace_all_uses_with does not update users' meta["val"], so a view of an
-    # erased copy still reports the copy's storage. Map each erased copy's
-    # storage to the storage that replaced it and compare resolved storages.
-    replaced_storages: dict[int | None, int | None] = {}
-
-    def resolve(storage: int | None) -> int | None:
-        while storage in replaced_storages:
-            storage = replaced_storages[storage]
-        return storage
 
     for node in graph.nodes:
         if node.target in noop_registry:
@@ -2063,14 +2094,10 @@ def remove_noop_ops(graph: torch.fx.Graph):
             # Don't introduce new aliasing between inputs and outputs.
             # See fx_passes/README.md for a discussion of why this is
             # necessary.
-            node_storage = resolve(get_node_storage(node))
-            src_storage = resolve(get_node_storage(src))
-            node_is_view = node_storage == src_storage
-            if (
-                not node_is_view
-                and node_storage in output_storages
-                and (src_storage in input_storages or src_storage in output_storages)
-            ):
+            node_storage = alias_tracker.storage_of(node)
+            src_storage = alias_tracker.storage_of(src)
+            node_is_view = node_storage is not None and node_storage == src_storage
+            if alias_tracker.creates_user_visible_alias(node_storage, src_storage):
                 continue
 
             # Even if input and outputs are expected to alias,
@@ -2084,7 +2111,8 @@ def remove_noop_ops(graph: torch.fx.Graph):
 
             # Keep a real copy of a storage that is mutated in this graph.
             if not node_is_view and any(
-                resolve(storage) == src_storage for storage in mutated_storages
+                alias_tracker.resolve(storage) == src_storage
+                for storage in mutated_storages
             ):
                 continue
 
@@ -2107,12 +2135,7 @@ def remove_noop_ops(graph: torch.fx.Graph):
             ):
                 node.replace_all_uses_with(src)
                 graph.erase_node(node)
-                if not node_is_view and node_storage is not None:
-                    replaced_storages[node_storage] = src_storage
-                # src now backs an output, so a later copy of src into another
-                # output must stay a copy or both outputs become one tensor.
-                if node_storage in output_storages:
-                    output_storages.add(src_storage)
+                alias_tracker.record_replacement(node_storage, src_storage)
 
 
 # We can potentially generalize to arbitrary view ops by validating
