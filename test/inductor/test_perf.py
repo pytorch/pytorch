@@ -739,7 +739,12 @@ class SchedulerFusionTests(TestCase):
         inp = (T(10, 10),)
         self.assertExpectedInline(count_numel(f, *inp), """800""")
 
+
+class SchedulerFusionCPUTests(TestCase):
+    """Runs on CPU only: the fusion choice heuristic reasons over CPU tensors."""
+
     @patch.object(config, "pattern_matcher", False)
+    @patch.object(config, "realize_opcount_threshold", 0)
     def test_fusion_choice4_cpu(self):
         # Fuse nodes with same number of elements and compatible original var ranges
         # [buf0: {d0: 60, d1: 11}, buf1: {d0: 660}] -> buf0_buf1
@@ -924,75 +929,6 @@ class NoopTests(TestCase):
         inp = T(10)
         self.assertExpectedInline(count_numel(f, inp), """20""")
 
-    def test_noop_slice_scatter_same_split(self):
-        def f(a):
-            parts = aten.split_with_sizes(a, [3, 2, 3], 1)
-            b = aten.slice_scatter(a, parts[1], 1, 3, 5)
-            c = unfusible(b)
-            return c
-
-        # This is a device-independent post-grad rewrite.  Keep the focused
-        # regression test on CPU so it does not require a GPU test worker.
-        inp = T(10, 8, device="cpu")
-        self.assertExpectedInline(count_numel(f, inp), """160""")
-
-    def test_noop_slice_scatter_same_split_kwargs(self):
-        def f(a):
-            parts = aten.split_with_sizes(a, [3, 2, 3], dim=1)
-            b = aten.slice_scatter(a, parts[1], dim=1, start=3, end=5, step=1)
-            c = unfusible(b)
-            return c
-
-        inp = T(10, 8, device="cpu")
-        self.assertExpectedInline(count_numel(f, inp), """160""")
-
-    def test_noop_slice_scatter_same_split_negative_dim(self):
-        def f(a):
-            parts = aten.split_with_sizes(a, [3, 2, 3], dim=-1)
-            b = aten.slice_scatter(a, parts[1], dim=-1, start=3, end=5, step=1)
-            c = unfusible(b)
-            return c
-
-        inp = T(10, 8, device="cpu")
-        self.assertExpectedInline(count_numel(f, inp), """160""")
-
-    def test_slice_scatter_different_split_is_not_noop(self):
-        def f(a):
-            parts = aten.split_with_sizes(a, [3, 2, 3], 1)
-            b = aten.slice_scatter(a, parts[1], 1, 0, 2)
-            c = unfusible(b)
-            return c
-
-        inp = T(10, 8, device="cpu")
-        self.assertExpectedInline(count_numel(f, inp), """320""")
-
-    def test_noop_slice_scatter_same_slice(self):
-        def f(a):
-            b = aten.slice_scatter(a, aten.slice(a, 1, 3, 5), 1, 3, 5)
-            c = unfusible(b)
-            return c
-
-        inp = T(10, 8, device="cpu")
-        self.assertExpectedInline(count_numel(f, inp), """160""")
-
-    def test_slice_scatter_different_slice_is_not_noop(self):
-        def f(a):
-            b = aten.slice_scatter(a, aten.slice(a, 1, 3, 5), 1, 0, 2)
-            c = unfusible(b)
-            return c
-
-        inp = T(10, 8, device="cpu")
-        self.assertExpectedInline(count_numel(f, inp), """320""")
-
-    def test_noop_slice_scatter_same_tail_slice(self):
-        def f(a):
-            b = aten.slice_scatter(a, a[:, 5:], 1, 5)
-            c = unfusible(b)
-            return c
-
-        inp = T(10, 8, device="cpu")
-        self.assertExpectedInline(count_numel(f, inp), """160""")
-
     def test_noop_dtype_conversion(self):
         def f(a):
             b = torch.ops.prims.convert_element_type(a, torch.float32)
@@ -1052,6 +988,77 @@ class NoopTests(TestCase):
             return c
 
         self.assertExpectedInline(count_numel(f2, inp), """20""")
+
+
+class NoopCPUTests(TestCase):
+    # Device-independent post-grad rewrites. Keep the focused regression tests
+    # on CPU so they do not require a GPU test worker.
+    def test_noop_slice_scatter_same_split(self):
+        def f(a):
+            parts = aten.split_with_sizes(a, [3, 2, 3], 1)
+            b = aten.slice_scatter(a, parts[1], 1, 3, 5)
+            c = unfusible(b)
+            return c
+
+        inp = T(10, 8, device="cpu")
+        self.assertExpectedInline(count_numel(f, inp), """160""")
+
+    def test_noop_slice_scatter_same_split_kwargs(self):
+        def f(a):
+            parts = aten.split_with_sizes(a, [3, 2, 3], dim=1)
+            b = aten.slice_scatter(a, parts[1], dim=1, start=3, end=5, step=1)
+            c = unfusible(b)
+            return c
+
+        inp = T(10, 8, device="cpu")
+        self.assertExpectedInline(count_numel(f, inp), """160""")
+
+    def test_noop_slice_scatter_same_split_negative_dim(self):
+        def f(a):
+            parts = aten.split_with_sizes(a, [3, 2, 3], dim=-1)
+            b = aten.slice_scatter(a, parts[1], dim=-1, start=3, end=5, step=1)
+            c = unfusible(b)
+            return c
+
+        inp = T(10, 8, device="cpu")
+        self.assertExpectedInline(count_numel(f, inp), """160""")
+
+    def test_slice_scatter_different_split_is_not_noop(self):
+        def f(a):
+            parts = aten.split_with_sizes(a, [3, 2, 3], 1)
+            b = aten.slice_scatter(a, parts[1], 1, 0, 2)
+            c = unfusible(b)
+            return c
+
+        inp = T(10, 8, device="cpu")
+        self.assertExpectedInline(count_numel(f, inp), """320""")
+
+    def test_noop_slice_scatter_same_slice(self):
+        def f(a):
+            b = aten.slice_scatter(a, aten.slice(a, 1, 3, 5), 1, 3, 5)
+            c = unfusible(b)
+            return c
+
+        inp = T(10, 8, device="cpu")
+        self.assertExpectedInline(count_numel(f, inp), """160""")
+
+    def test_slice_scatter_different_slice_is_not_noop(self):
+        def f(a):
+            b = aten.slice_scatter(a, aten.slice(a, 1, 3, 5), 1, 0, 2)
+            c = unfusible(b)
+            return c
+
+        inp = T(10, 8, device="cpu")
+        self.assertExpectedInline(count_numel(f, inp), """320""")
+
+    def test_noop_slice_scatter_same_tail_slice(self):
+        def f(a):
+            b = aten.slice_scatter(a, a[:, 5:], 1, 5)
+            c = unfusible(b)
+            return c
+
+        inp = T(10, 8, device="cpu")
+        self.assertExpectedInline(count_numel(f, inp), """160""")
 
 
 class InplacingTests(TestCase):
