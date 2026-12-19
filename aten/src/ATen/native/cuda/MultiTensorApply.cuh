@@ -145,9 +145,15 @@ struct FusedOptimizerTensorListMetadata {
 template <typename T, typename U, typename... ArgTypes>
 C10_LAUNCH_BOUNDS_1(kBlockSize)
 __global__ void multi_tensor_apply_kernel(
+    bool release_next,
     T tensorListMeta,
     U callable,
     ArgTypes... args) {
+#if !defined(USE_ROCM) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+  if (release_next) {
+    cudaTriggerProgrammaticLaunchCompletion();
+  }
+#endif
   // Hand the chunk information to the user-supplied functor to process however
   // it likes.
   callable(kChunkSize, tensorListMeta, args...);
@@ -310,13 +316,38 @@ void multi_tensor_apply_entries(
   int loc_block_info = 0;
   int loc_tensor_info = 0;
   int tensors_started = 0;
-  const auto launch = [&] {
+  [[maybe_unused]] bool first_launch = true;
+  bool use_pdl = false;
+  const auto launch = [&](bool more) {
     record_foreach_mta_launch();
-    multi_tensor_apply_kernel<<<
-        loc_block_info,
-        kBlockSize,
-        0,
-        at::cuda::getCurrentCUDAStream()>>>(meta, callable, args...);
+    auto stream = at::cuda::getCurrentCUDAStream();
+#if !defined(USE_ROCM)
+    // Keep full stream ordering before the first grid and after the last.
+    if (first_launch) {
+      first_launch = false;
+      use_pdl = more && at::cuda::getCurrentDeviceProperties()->major >= 9;
+    } else if (use_pdl) {
+      cudaLaunchAttribute attr{};
+      attr.id = cudaLaunchAttributeProgrammaticStreamSerialization;
+      attr.val.programmaticStreamSerializationAllowed = 1;
+      cudaLaunchConfig_t config{};
+      config.gridDim = dim3(loc_block_info);
+      config.blockDim = dim3(kBlockSize);
+      config.stream = stream;
+      config.attrs = &attr;
+      config.numAttrs = 1;
+      C10_CUDA_CHECK(cudaLaunchKernelEx(
+          &config,
+          multi_tensor_apply_kernel<metadata_t, T, ArgTypes...>,
+          more,
+          meta,
+          callable,
+          args...));
+      return;
+    }
+#endif
+    multi_tensor_apply_kernel<<<loc_block_info, kBlockSize, 0, stream>>>(
+        use_pdl, meta, callable, args...);
     C10_CUDA_KERNEL_LAUNCH_CHECK();
   };
   for (const auto t : c10::irange(tensor_lists[0].size())) {
@@ -351,9 +382,15 @@ void multi_tensor_apply_entries(
         const bool blocks_full =
             loc_block_info == metadata_t::max_blocks_per_launch;
         if (entries_full || blocks_full) {
-          launch();
-          loc_block_info = 0;
           const bool continues = chunk != chunks - 1;
+          const bool more =
+              continues || piece_start + numel < tensor_numel ||
+              std::any_of(
+                  tensor_lists[0].begin() + t + 1,
+                  tensor_lists[0].end(),
+                  [](const at::Tensor& tensor) { return tensor.numel() != 0; });
+          launch(more);
+          loc_block_info = 0;
           if (continues) {
             meta.numel_for_tensor[0] = numel;
             for (int d = 0; d < depth; d++) {
@@ -370,7 +407,7 @@ void multi_tensor_apply_entries(
     }
   }
   if (loc_block_info != 0) {
-    launch();
+    launch(false);
   }
 }
 
@@ -382,6 +419,11 @@ void multi_tensor_apply_entries(
 // fewer kernel launches compute as + bs = cs.
 //
 // You can also imagine bs to be a scalar list vs a tensor list.
+//
+// All chunks must be safe to execute concurrently, including chunks from
+// different list entries. CUDA may overlap consecutive kernel launches via
+// programmatic dependent launch (PDL), so launch boundaries provide no
+// ordering.
 //
 // The functions below take in tensor lists, scalars, and a callable and
 // chunk up the computation to launch as few kernels as possible (see
