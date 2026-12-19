@@ -1160,7 +1160,9 @@ static bool visit(PyObject* o, const VisitTensor& visit_tensor) {
     // Check that this List is TensorList
     if constexpr (skip_tensors_in_non_tensorlist) {
       for (const auto i : c10::irange(PyList_GET_SIZE(o))) {
-        if (!THPVariable_Check(PyList_GET_ITEM(o, i))) {
+        PyObject* item = PyList_GET_ITEM(o, i);
+        // None is a valid element: Tensor?[] is a valid schema type.
+        if (!THPVariable_Check(item) && !Py_IsNone(item)) {
           return false;
         }
       }
@@ -1177,7 +1179,8 @@ static bool visit(PyObject* o, const VisitTensor& visit_tensor) {
 
 // Visiting of tensors in args and kwargs,
 // only List container is visited.
-// skip_tensors_in_non_tensorlist will skip any List with non-Tensor.
+// skip_tensors_in_non_tensorlist will skip any List with an element that is
+// neither a Tensor nor None.
 // Lambda returning true means short circuit, traversal stops after that.
 template <bool skip_tensors_in_non_tensorlist, typename VisitTensor>
 static void visit_tensors(
@@ -1204,7 +1207,7 @@ static void visit_tensors(
 }
 
 // Returns true if any of the args, kwargs tensor leaves have requires_grad.
-// Only List[Tensor] container in args is supported.
+// Only List[Tensor] and List[Optional[Tensor]] args are supported.
 static PyObject* any_requires_grad(
     PyObject* _unused,
     PyObject* args,
