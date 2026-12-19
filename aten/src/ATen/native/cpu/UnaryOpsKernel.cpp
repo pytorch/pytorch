@@ -18,6 +18,7 @@
 #include <ATen/native/cpu/zmath.h>
 #include <ATen/OpMathType.h>
 
+// CI timing experiment 20261219-r2-aten_cpu-pull; not for landing.
 #include <c10/util/MathConstants.h>
 #include <c10/core/Scalar.h>
 #include <c10/util/TypeSafeSignMath.h>
