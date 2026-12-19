@@ -964,10 +964,8 @@ static void init_multicast_for_block(
   } else if (use_pg) {
     recv_handle = pg_broadcast(group, block->device_idx, 0, exported_handle);
   } else {
-    // TODO implement storeExchange.broadcast
-    auto gathered_handles =
-        storeExchange.all_gather(store, rank, world_size, exported_handle);
-    recv_handle = std::move(gathered_handles[0]);
+    recv_handle =
+        storeExchange.broadcast(store, rank, world_size, 0, exported_handle);
   }
   if (memcmp(&recv_handle, &invalidator, sizeof(McHandleType)) == 0) {
     LOG(WARNING) << "SymmetricMemory[EXCHANGE_HANDLE]: gracefully skipping "

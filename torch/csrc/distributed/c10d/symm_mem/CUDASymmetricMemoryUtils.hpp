@@ -5,6 +5,7 @@
 #include <c10/util/ScopeExit.h>
 #include <c10/util/intrusive_ptr.h>
 #include <c10/util/irange.h>
+#include <fmt/format.h>
 #include <torch/csrc/distributed/c10d/ProcessGroup.hpp>
 #include <torch/csrc/distributed/c10d/Store.hpp>
 #include <torch/csrc/distributed/c10d/symm_mem/CUDASymmetricMemoryTypes.hpp>
@@ -236,6 +237,43 @@ class StoreExchange {
       peer_vals.push_back(peer_val);
     }
     return peer_vals;
+  }
+
+  // Only the source publishes a value. The other ranks' inputs are ignored.
+  template <typename T>
+  T broadcast(
+      const c10::intrusive_ptr<c10d::Store>& store,
+      int rank,
+      int world_size,
+      int src_rank = 0,
+      T val = {}) {
+    static_assert(std::is_trivially_copyable_v<T>);
+    TORCH_CHECK(world_size > 0, "StoreExchange::broadcast: invalid world size");
+    TORCH_CHECK(
+        rank >= 0 && rank < world_size,
+        "StoreExchange::broadcast: rank out of range");
+    TORCH_CHECK(
+        src_rank >= 0 && src_rank < world_size,
+        "StoreExchange::broadcast: source rank out of range");
+
+    const auto key =
+        fmt::format("{}/{}/{}", store_prefix_, next_seq_id(store), src_rank);
+    if (rank == src_rank) {
+      const auto* bytes = reinterpret_cast<const uint8_t*>(&val);
+      store->set(key, std::vector<uint8_t>(bytes, bytes + sizeof(T)));
+      return val;
+    }
+
+    // The rendezvous Stores block in get() until the key is published.
+    const auto payload = store->get(key);
+    TORCH_CHECK(
+        payload.size() == sizeof(T),
+        "StoreExchange::broadcast: expected ",
+        sizeof(T),
+        " bytes but got ",
+        payload.size());
+    std::memcpy(&val, payload.data(), sizeof(T));
+    return val;
   }
 
   void barrier(

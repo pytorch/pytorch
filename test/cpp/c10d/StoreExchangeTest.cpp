@@ -19,6 +19,132 @@
 namespace c10d::symmetric_memory {
 namespace {
 
+struct FabricPayload {
+  std::array<uint8_t, 64> bytes;
+};
+static_assert(sizeof(FabricPayload) == 64);
+
+class BroadcastArrivalStore : public HashStore {
+ public:
+  std::promise<bool> receiver_arrived;
+
+  std::vector<uint8_t> get(const std::string& key) override {
+    receiver_arrived.set_value(!check({key}));
+    return HashStore::get(key);
+  }
+};
+
+TEST(StoreExchangeTest, BroadcastWaitsForEitherSourceAndIgnoresReceiverValue) {
+  FabricPayload handle{};
+  for (const auto i : c10::irange(handle.bytes.size())) {
+    handle.bytes[i] = static_cast<uint8_t>(i);
+  }
+  FabricPayload invalidator{};
+  invalidator.bytes.fill(0xff);
+  for (const int src_rank : {0, 1}) {
+    SCOPED_TRACE(src_rank);
+    auto store = c10::make_intrusive<BroadcastArrivalStore>();
+    store->setTimeout(std::chrono::seconds(5));
+    StoreExchange sender("fabric-handle");
+    StoreExchange receiver("fabric-handle");
+    const auto& expected = src_rank == 0 ? handle : invalidator;
+    const auto& ignored = src_rank == 0 ? invalidator : handle;
+    auto arrival = store->receiver_arrived.get_future();
+    auto received = std::async(std::launch::async, [&] {
+      return receiver.broadcast(store, 1 - src_rank, 2, src_rank, ignored);
+    });
+
+    ASSERT_EQ(
+        arrival.wait_for(std::chrono::seconds(5)), std::future_status::ready);
+    EXPECT_TRUE(arrival.get());
+    EXPECT_EQ(
+        received.wait_for(std::chrono::milliseconds(50)),
+        std::future_status::timeout);
+    EXPECT_EQ(
+        sender.broadcast(store, src_rank, 2, src_rank, expected).bytes,
+        expected.bytes);
+    EXPECT_EQ(received.get().bytes, expected.bytes);
+    EXPECT_EQ(store->getNumKeys(), 1);
+  }
+}
+
+TEST(StoreExchangeTest, BroadcastSharesSequenceWithAllGatherAndBarrier) {
+  auto store = c10::make_intrusive<HashStore>();
+  store->setTimeout(std::chrono::seconds(5));
+  auto run = [&](int rank) {
+    StoreExchange exchange("interleaved");
+    EXPECT_EQ(exchange.broadcast(store, rank, 2, 1, 20 + rank), 21);
+    EXPECT_EQ(
+        exchange.all_gather(store, rank, 2, rank), (std::vector<int>{0, 1}));
+    exchange.barrier(store, rank, 2);
+    return exchange.broadcast(store, rank, 2, 0, 40 + rank);
+  };
+
+  auto first = std::async(std::launch::async, run, 0);
+  auto second = std::async(std::launch::async, run, 1);
+  EXPECT_EQ(first.get(), 40);
+  EXPECT_EQ(second.get(), 40);
+  EXPECT_TRUE(store->check(
+      {"interleaved/0/1",
+       "interleaved/1/0",
+       "interleaved/1/1",
+       "interleaved/3/0"}));
+}
+
+TEST(StoreExchangeTest, BroadcastIsolatesGroupsOnOneStore) {
+  auto base = c10::make_intrusive<HashStore>();
+  base->setTimeout(std::chrono::seconds(5));
+  auto a = c10::make_intrusive<PrefixStore>("group-a", base);
+  auto b = c10::make_intrusive<PrefixStore>("group-b", base);
+  StoreExchange sender("group-exchange");
+  StoreExchange receiver("group-exchange");
+
+  EXPECT_EQ(sender.broadcast(a, 0, 2, 0, 101), 101);
+  EXPECT_EQ(sender.broadcast(b, 0, 2, 0, 202), 202);
+  EXPECT_EQ(receiver.broadcast<int>(b, 1, 2), 202);
+  EXPECT_EQ(receiver.broadcast<int>(a, 1, 2), 101);
+  EXPECT_EQ(base->getNumKeys(), 2);
+}
+
+TEST(StoreExchangeTest, BroadcastToSingletonUsesDefaultSource) {
+  auto store = c10::make_intrusive<HashStore>();
+  store->setTimeout(std::chrono::seconds(5));
+  StoreExchange exchange("singleton");
+
+  EXPECT_EQ(exchange.broadcast<int>(store, 0, 1), 0);
+  EXPECT_TRUE(store->check({"singleton/0/0"}));
+  EXPECT_EQ(store->getNumKeys(), 1);
+}
+
+TEST(StoreExchangeTest, InvalidBroadcastArgumentsDoNotAdvanceSequence) {
+  auto store = c10::make_intrusive<HashStore>();
+  store->setTimeout(std::chrono::seconds(5));
+  StoreExchange sender("validate");
+  StoreExchange receiver("validate");
+
+  EXPECT_THROW(sender.broadcast<int>(store, 0, 0), c10::Error);
+  EXPECT_THROW(sender.broadcast<int>(store, 0, -1), c10::Error);
+  EXPECT_THROW(sender.broadcast<int>(store, -1, 2), c10::Error);
+  EXPECT_THROW(sender.broadcast<int>(store, 2, 2), c10::Error);
+  EXPECT_THROW(sender.broadcast<int>(store, 0, 2, -1), c10::Error);
+  EXPECT_THROW(sender.broadcast<int>(store, 0, 2, 2), c10::Error);
+  EXPECT_EQ(store->getNumKeys(), 0);
+  EXPECT_EQ(sender.broadcast(store, 0, 2, 0, 17), 17);
+  ASSERT_TRUE(store->check({"validate/0/0"}));
+  EXPECT_EQ(receiver.broadcast<int>(store, 1, 2), 17);
+}
+
+TEST(StoreExchangeTest, BroadcastRejectsIncorrectPayloadSizes) {
+  auto store = c10::make_intrusive<HashStore>();
+  store->setTimeout(std::chrono::seconds(5));
+  StoreExchange exchange("malformed");
+  store->set("malformed/0/0", std::vector<uint8_t>(sizeof(int) - 1));
+  store->set("malformed/1/0", std::vector<uint8_t>(sizeof(int) + 1));
+
+  EXPECT_THROW(exchange.broadcast<int>(store, 1, 2), c10::Error);
+  EXPECT_THROW(exchange.broadcast<int>(store, 1, 2), c10::Error);
+}
+
 class ArrivalStore : public HashStore {
  public:
   std::promise<void> first_arrival;
@@ -87,27 +213,43 @@ TEST(StoreExchangeTest, AgreementDoesNotCarryFailureIntoTheNextExchange) {
   expectAgreementAndNextExchange({store, store});
 }
 
-class TCPStoreExchangeTest : public ::testing::TestWithParam<bool> {};
+class TCPStoreExchangeTest : public ::testing::TestWithParam<bool> {
+ protected:
+  std::array<c10::intrusive_ptr<Store>, 2> createStores() {
+    TCPStoreOptions server_options;
+    server_options.port = 0;
+    server_options.isServer = true;
+    server_options.numWorkers = 2;
+    server_options.waitWorkers = false;
+    server_options.timeout = std::chrono::seconds(5);
+    auto server = c10::make_intrusive<TCPStore>("127.0.0.1", server_options);
+    auto client_options = server_options;
+    client_options.port = server->getPort();
+    client_options.isServer = false;
+    auto client = c10::make_intrusive<TCPStore>("127.0.0.1", client_options);
+    std::array<c10::intrusive_ptr<Store>, 2> stores{server, client};
+    if (GetParam()) {
+      for (auto& store : stores) {
+        store = c10::make_intrusive<PrefixStore>("peer-group", store);
+      }
+    }
+    return stores;
+  }
+};
 
 TEST_P(TCPStoreExchangeTest, AgreementDoesNotCarryFailureIntoTheNextExchange) {
-  TCPStoreOptions server_options;
-  server_options.port = 0;
-  server_options.isServer = true;
-  server_options.numWorkers = 2;
-  server_options.waitWorkers = false;
-  server_options.timeout = std::chrono::seconds(5);
-  auto server = c10::make_intrusive<TCPStore>("127.0.0.1", server_options);
-  auto client_options = server_options;
-  client_options.port = server->getPort();
-  client_options.isServer = false;
-  auto client = c10::make_intrusive<TCPStore>("127.0.0.1", client_options);
-  std::array<c10::intrusive_ptr<Store>, 2> stores{server, client};
-  if (GetParam()) {
-    for (auto& store : stores) {
-      store = c10::make_intrusive<PrefixStore>("peer-group", store);
-    }
-  }
-  expectAgreementAndNextExchange(stores);
+  expectAgreementAndNextExchange(createStores());
+}
+
+TEST_P(TCPStoreExchangeTest, BroadcastReachesReceiver) {
+  auto stores = createStores();
+  StoreExchange sender("broadcast");
+  StoreExchange receiver("broadcast");
+  auto received = std::async(std::launch::async, [&] {
+    return receiver.broadcast<int>(stores[1], 1, 2);
+  });
+  EXPECT_EQ(sender.broadcast(stores[0], 0, 2, 0, 42), 42);
+  EXPECT_EQ(received.get(), 42);
 }
 
 INSTANTIATE_TEST_SUITE_P(
