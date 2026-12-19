@@ -10,7 +10,6 @@ from torch._inductor.virtualized import V
 from torch.testing._internal.common_device_type import (
     expectedFailureXPU,
     instantiate_device_type_tests,
-    skipXPUIf,
 )
 from torch.testing._internal.common_utils import (
     HardwareClassification,
@@ -18,6 +17,7 @@ from torch.testing._internal.common_utils import (
     run_tests,
     TestCase,
 )
+from torch.utils._triton import has_triton_for_device
 
 
 # The padded producer's rows are wider than its groups, so its write and the
@@ -41,6 +41,8 @@ class TestPersistentReductionLanes(TestCase):
     hw_classification = HardwareClassification.ACCELERATOR
 
     def setUp(self):
+        if not has_triton_for_device(self.device_type):
+            self.skipTest(f"requires Triton on {self.device_type}")
         super().setUp()
         self.enterContext(
             config.patch(
@@ -101,14 +103,18 @@ class TestPersistentReductionLanes(TestCase):
         with config.patch(patches):
             self.check(fn, device)
 
-    @skipXPUIf(True, "inline asm is PTX/AMDGCN only")
     def test_three_output_asm_stack(self, device):
-        op, suffix, reg = (
-            ("v_add_f32", "", "v") if torch.version.hip else ("add.f32", ";", "f")
-        )
+        if torch.device(device).type == "xpu":
+            add = "add (M1_NM, 32) ${}(0,0)<1> ${}(0,0)<1;1,0> $35(0,0)<1;1,0>"
+            reg = "rw"
+        elif torch.version.hip:
+            add = "v_add_f32 ${}, ${}, $35"
+            reg = "v"
+        else:
+            add = "add.f32 ${}, ${}, $35;"
+            reg = "f"
         asm = "\n".join(
-            f"{op} ${output}, ${3 + lane}, $35{suffix}"
-            for output, lane in enumerate((0, 7, 31))
+            add.format(output, 3 + lane) for output, lane in enumerate((0, 7, 31))
         )
         constraints = ",".join([f"=&{reg}"] * 3 + [reg] * 33)
 
