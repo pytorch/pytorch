@@ -60,6 +60,8 @@ from torch._custom_class_base import CustomClassBase
 from torch._dynamo.callback import CallbackTrigger
 from torch._dynamo.graph_bytecode_inputs import (
     CURRENT_STREAM_INDEX,
+    current_stream_indices,
+    index_to_external_object_weakref,
     set_external_object_by_index,
 )
 from torch._dynamo.mutation_guard import GenerationTracker
@@ -731,14 +733,34 @@ def _update_current_stream_external_object() -> Generator[None, None, None]:
     """Update the external object registry so custom ops see the capture stream.
 
     During cudagraph recording/warmup the current stream differs from the
-    trace-time default stream.  The external object at CURRENT_STREAM_INDEX
-    must reflect the actual current stream so that custom ops (e.g. event
+    trace-time default stream.  Every external object slot corresponding to a
+    current_stream query for the capture device (including CURRENT_STREAM_INDEX
+    and any explicit current_stream(device) queries for non-current devices)
+    must reflect the actual capture stream so that custom ops (e.g. event
     record/wait) executed during capture use the right stream.
     """
-    set_external_object_by_index(
-        CURRENT_STREAM_INDEX, torch.accelerator.current_stream()
-    )
-    yield
+    capture_stream = torch.accelerator.current_stream()
+    capture_device = capture_stream.device
+    saved_refs: list[tuple[int, weakref.ReferenceType[object]]] = []
+    indices = OrderedSet(current_stream_indices)
+    indices.add(CURRENT_STREAM_INDEX)
+    for idx in sorted(indices):
+        if idx >= len(index_to_external_object_weakref):
+            if idx == CURRENT_STREAM_INDEX:
+                set_external_object_by_index(idx, capture_stream)
+            continue
+        prev_ref = index_to_external_object_weakref[idx]
+        prev = prev_ref()
+        if isinstance(prev, torch.Stream) and prev.device != capture_device:
+            continue
+        saved_refs.append((idx, prev_ref))
+        set_external_object_by_index(idx, capture_stream)
+    try:
+        yield
+    finally:
+        for idx, prev_ref in saved_refs:
+            if idx < len(index_to_external_object_weakref):
+                index_to_external_object_weakref[idx] = prev_ref
 
 
 def map_to_ref(t: Tensor | None) -> StorageWeakRefWrapper | None:
