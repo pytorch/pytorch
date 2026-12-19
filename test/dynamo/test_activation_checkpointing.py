@@ -2190,6 +2190,52 @@ class GraphModule(torch.nn.Module):
 """,
         )
 
+    def test_nullified_non_constant_attr_mutation(self):
+        lin1, lin2 = nn.Linear(4, 4), nn.Linear(4, 4)
+        state = SimpleNamespace(table=None)
+
+        @contextlib.contextmanager
+        def swap_table(table):
+            old = state.table
+            state.table = table
+            try:
+                yield
+            finally:
+                state.table = old
+
+        def gn(x):
+            with swap_table({"fn": lin1}):
+                with swap_table({"fn": lin2}):
+                    x = state.table["fn"](x)
+                return state.table["fn"](x)
+
+        def fn(x):
+            return torch.utils.checkpoint.checkpoint(gn, x, use_reentrant=False)
+
+        x = torch.randn(4, 4, requires_grad=True)
+        ref = fn(x)
+        res = torch.compile(fn, backend="aot_eager", fullgraph=True)(x)
+        self.assertEqual(ref, res)
+        self.assertEqual(
+            torch.autograd.grad(ref.sum(), x), torch.autograd.grad(res.sum(), x)
+        )
+        self.assertIsNone(state.table)
+
+    @parametrize("attr,value", (("table", {"fn": nn.Identity()}), ("missing", 1)))
+    def test_non_nullified_attr_mutation(self, attr, value):
+        state = SimpleNamespace(table=None)
+
+        def gn(x):
+            setattr(state, attr, value)
+            return x.sin()
+
+        def fn(x):
+            return torch.utils.checkpoint.checkpoint(gn, x, use_reentrant=False)
+
+        msg = r"HOP: Unsafe side effect(.|\n)*setattr\(state"
+        with self.assertRaisesRegex(torch._dynamo.exc.Unsupported, msg):
+            torch.compile(fn, backend="aot_eager", fullgraph=True)(torch.randn(4))
+
     @torch._dynamo.config.patch(skip_fwd_side_effects_in_bwd_under_checkpoint=True)
     def test_nonlocal_mutation(self):
         counter = 0

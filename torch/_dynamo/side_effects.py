@@ -55,7 +55,14 @@ from .bytecode_transformation import (
     Instruction,
 )
 from .codegen import PyCodegen
-from .exc import collapse_resume_frames, get_stack_above_dynamo, unimplemented
+from .exc import (
+    collapse_resume_frames,
+    get_stack_above_dynamo,
+    handle_observed_exception,
+    ObservedAttributeError,
+    unimplemented,
+    Unsupported,
+)
 from .source import AttrSource, GlobalSource, LocalCellSource, Source, TempLocalSource
 from .utils import (
     is_frozen_dataclass,
@@ -228,9 +235,12 @@ class SideEffects:
         self.mutated_sources: OrderedSet[Source] = OrderedSet()
 
         # Deferred side-effect checking for nullified attribute mutations.
-        # Maps (vt_id, attr_name) → (original_value, current_value).
-        # On validation, we check original == current.
-        self.deferred_attr_mutations: dict[tuple[int, str], tuple[object, object]] = {}
+        # Maps (vt_id, attr_name) to (original, current, error). Constants are
+        # compared by value, anything else by VariableTracker identity.
+        self.deferred_attr_mutations: dict[
+            tuple[int, str], tuple[object, object, Unsupported | None]
+        ] = {}
+        self.is_deferring_side_effect_checks = False
 
     def ignore_mutations_on(self, var: VariableTracker) -> None:
         """Mutations to this variable will be executed but not tracked,
@@ -256,12 +266,15 @@ class SideEffects:
         discard the mutations after the HOP.
         """
         saved = self.deferred_attr_mutations
+        saved_is_deferring = self.is_deferring_side_effect_checks
         self.deferred_attr_mutations = {}
+        self.is_deferring_side_effect_checks = True
         try:
             yield
             self.validate_deferred_attr_mutations()
         finally:
             self.deferred_attr_mutations = saved
+            self.is_deferring_side_effect_checks = saved_is_deferring
 
     def snapshot_attr_mutation(
         self, item: VariableTracker, name: str, value: VariableTracker
@@ -269,16 +282,15 @@ class SideEffects:
         """Record an attribute mutation for deferred validation.
 
         Returns True if successfully deferred, False if we cannot read the
-        original value (tp_getattro_impl raises NotImplementedError) or the
-        original is not a python constant — caller should fall back to
-        check_allowed_side_effect.
+        original value (the attribute does not exist, or tp_getattro_impl raises
+        NotImplementedError) or a non-constant is involved and nothing will
+        validate it later. Caller should fall back to check_allowed_side_effect.
         """
+        is_constant = value.is_python_constant()
+        if not is_constant and not self.is_deferring_side_effect_checks:
+            return False
         key = (id(item), name)
-        if not value.is_python_constant():
-            raise AssertionError(
-                "value must be a python constant (guaranteed by caller store_attr)"
-            )
-        current = value.as_python_constant()
+        current = value.as_python_constant() if is_constant else value.realize()
         if key in self.deferred_attr_mutations:
             original = self.deferred_attr_mutations[key][0]
         else:
@@ -290,16 +302,34 @@ class SideEffects:
                 original_vt = item.tp_getattro_impl(tx, name)  # type: ignore[arg-type]
             except NotImplementedError:
                 return False
-            if not original_vt.is_python_constant():
+            except ObservedAttributeError:
+                handle_observed_exception(tx)
                 return False
-            original = original_vt.as_python_constant()
-        self.deferred_attr_mutations[key] = (original, current)
+            if original_vt.is_python_constant():
+                original = original_vt.as_python_constant()
+            elif self.is_deferring_side_effect_checks:
+                original = original_vt.realize()
+            else:
+                return False
+        error = None
+        has_non_constant = isinstance(original, VariableTracker) or not is_constant
+        if has_non_constant and original != current:
+            try:
+                self.check_allowed_side_effect(item)
+            except Unsupported as e:
+                e.remove_from_stats()
+                error = e.with_traceback(None)
+        self.deferred_attr_mutations[key] = (original, current, error)
         return True
 
     def validate_deferred_attr_mutations(self) -> None:
         """Check that all deferred attribute mutations were nullified."""
-        for (_, name), (original, current) in self.deferred_attr_mutations.items():
+        for (_, name), mutation in self.deferred_attr_mutations.items():
+            original, current, error = mutation
             if original != current:
+                if error is not None:
+                    error.add_to_stats()
+                    raise error
                 unimplemented(
                     gb_type="HOP: Non-nullified side effect",
                     context=f"Attribute '{name}' was not restored to its original value",
@@ -494,9 +524,9 @@ class SideEffects:
             raise AssertionError(
                 f"Expected attribute mutation for {item} in store_attr"
             )
-        # For constant attribute mutations on outer-scope objects, defer
-        # the side-effect check and validate after tracing that the
-        # mutation was nullified (value restored to original).
+        # For attribute mutations on outer-scope objects, defer the side-effect
+        # check and validate after tracing that the mutation was nullified
+        # (value restored to original).
         deferred = False
         if (
             isinstance(item.mutation_type, AttributeMutationExisting)
@@ -504,7 +534,7 @@ class SideEffects:
             and not isinstance(item, AutogradFunctionContextVariable)
             and not self.should_allow_side_effects_in_hop()
             and not self.should_allow_externally_visible_side_effects_in_subtracer()
-            and value.is_python_constant()
+            and not isinstance(value, variables.DeletedVariable)
         ):
             deferred = self.snapshot_attr_mutation(item, name, value)
         if not deferred:
