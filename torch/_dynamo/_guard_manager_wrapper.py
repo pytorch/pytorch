@@ -39,6 +39,7 @@ from torch._C._dynamo.guards import (
     TypeMROGuardAccessor,
 )
 from torch._utils_internal import justknobs_check
+from torch.utils._config_module import _UNSET_SENTINEL
 from torch.utils._indented_buffer import IndentedBuffer
 from torch.utils._ordered_set import OrderedSet
 
@@ -50,6 +51,7 @@ if TYPE_CHECKING:
     from weakref import ReferenceType
 
     from torch._guards import Source
+    from torch.fx.experimental.dynamic_spec import ShapesSpec
 
     from .types import GuardFail
 
@@ -182,6 +184,25 @@ class GuardManagerWrapper:
         ):
             self.find_tag_safe_roots()
         self.prepare_diff_guard_manager()
+
+    def add_shapes_spec_guard(self, shapes_spec: ShapesSpec | None) -> None:
+        # A frame may have been traced with different bounds or assumptions,
+        # or with no spec. Identity also avoids symbolic equality between specs.
+        # Read the override directly on the guard hot path. This private config
+        # entry has no alias or environment override and defaults to None.
+        get_spec = config._config["_dynamic_shapes_spec"].user_override.get
+
+        def check_shapes_spec(_: object) -> bool:
+            active_spec = get_spec()
+            if active_spec is _UNSET_SENTINEL:
+                active_spec = None
+            return active_spec is shapes_spec
+
+        for root in (self.root, self.diff_guard_root):
+            if root is not None:
+                root.add_lambda_guard(
+                    check_shapes_spec, ["Dynamo ShapesSpec identity changed"], None
+                )
 
     def prepare_diff_guard_manager(self) -> None:
         self.collect_diff_guard_sources()
