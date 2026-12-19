@@ -3572,6 +3572,15 @@ class WelfordReduction(MultiOutputReduction):
         )
 
 
+def _inner_fns_symbols(node: Scan | Sort, unbacked_only: bool) -> OrderedSet[Symbol]:
+    # inner_fn is only inner_fns[output_index]; store_reduction evaluates them all
+    (idx,) = node.inner_fn_args()
+    symbols: OrderedSet[Symbol] = OrderedSet()
+    for fn in node.inner_fns:
+        symbols |= extract_free_symbols(fn, idx, unbacked_only=unbacked_only)
+    return symbols
+
+
 @ir_dataclass
 class Scan(Loops):
     scan_ranges: list[Integer]
@@ -3645,10 +3654,7 @@ class Scan(Loops):
         return (idx,)
 
     def inner_fn_free_symbols(self, unbacked_only: bool = False) -> OrderedSet[Symbol]:
-        index = self._index(self.ranges)
-        rindex = self._index(self.scan_ranges, SymT.R0_INDEX)
-        idx = self.reindex(index, rindex)
-        return extract_free_symbols(self.inner_fn, idx, unbacked_only=unbacked_only)
+        return _inner_fns_symbols(self, unbacked_only)
 
     @classmethod
     def create(  # type: ignore[override]
@@ -3863,10 +3869,7 @@ class Sort(Loops):
         return (idx,)
 
     def inner_fn_free_symbols(self, unbacked_only: bool = False) -> OrderedSet[Symbol]:
-        index = self._index(self.ranges)
-        rindex = self._index(self.sort_ranges, SymT.R0_INDEX)
-        idx = self.reindex(index, rindex)
-        return extract_free_symbols(self.inner_fn, idx, unbacked_only=unbacked_only)
+        return _inner_fns_symbols(self, unbacked_only)
 
     @classmethod
     def create(  # type: ignore[override]

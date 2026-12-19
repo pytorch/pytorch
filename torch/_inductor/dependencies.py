@@ -511,6 +511,15 @@ class IndexExprDep:
     var_names: tuple[sympy.Symbol, ...]
     size: tuple[sympy.Expr, ...]
 
+    def get_free_symbol_uses(
+        self, unbacked_only: bool = False
+    ) -> OrderedSet[sympy.Symbol]:
+        return (
+            get_free_symbols(self.index, unbacked_only)
+            | get_free_symbols(self.size, unbacked_only)
+            | get_free_symbols(self.var_names, unbacked_only)
+        )
+
 
 @dataclasses.dataclass
 class ReadWrites:
@@ -588,7 +597,7 @@ class ReadWrites:
     ) -> OrderedSet[sympy.Symbol]:
         result: OrderedSet[sympy.Symbol] = OrderedSet()
 
-        for dep in self.reads_and_writes():
+        for dep in itertools.chain(self.reads_and_writes(), self.index_exprs):
             result |= dep.get_free_symbol_uses(unbacked_only)
         return result
 
@@ -918,8 +927,10 @@ class FreeSymbolsOpsHandler(DefaultHandler):
         self, name: str, args: tuple[object, ...], kwargs: dict[str, object]
     ) -> Any:
         for a in itertools.chain(args, kwargs.values()):
-            if isinstance(a, (sympy.Expr, sympy.logic.boolalg.Boolean)):
-                self.symbols |= self.get_symbols(a)
+            # Some ops take symbols inside tuple args, e.g. bucketize's boundaries.
+            for leaf in a if isinstance(a, tuple) else (a,):
+                if isinstance(leaf, (sympy.Expr, sympy.logic.boolalg.Boolean)):
+                    self.symbols |= self.get_symbols(leaf)
 
     def indirect_indexing(
         self,
