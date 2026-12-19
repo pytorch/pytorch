@@ -989,6 +989,8 @@ test_einops() {
 
 
 test_inductor_distributed() {
+  # TP needs two GPUs. The regular benchmark runner has only one.
+  python test/run_test.py -i dynamo/test_benchmark_runner -k "TensorParallelCUDA or HuggingFaceTensorParallelLaunch" --verbose
   # Smuggle a few multi-gpu tests here so that we don't have to request another large node
   echo "Testing dynamo/test_streams multi_gpu"
   python test/run_test.py -i dynamo/test_streams -k "test_cuda_current_stream_other_device or test_cuda_current_stream_queries_distinct_objects" --verbose
@@ -1626,10 +1628,9 @@ test_inductor_benchmark_runner() {
   # The CPU job covers the shared tests. Reserve the GPU job for device tests.
   local args=()
   if [[ "${PYTORCH_TESTING_DEVICE_ONLY_FOR:-}" == "cuda" ]]; then
-    args+=(--pytest-k-expr "DeviceCUDA or TensorParallelCUDA or HuggingFaceTensorParallelLaunch")
+    args+=(--pytest-k-expr DeviceCUDA)
   fi
-  # Also run the multi-process tensor-parallel tests.
-  PYTORCH_TEST_WITH_SLOW=1 python test/run_test.py --include dynamo/test_benchmark_runner --verbose "${args[@]}"
+  python test/run_test.py --include dynamo/test_benchmark_runner --verbose "${args[@]}"
   assert_git_not_dirty
 }
 
