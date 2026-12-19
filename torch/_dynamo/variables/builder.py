@@ -2670,7 +2670,8 @@ class VariableBuilder:
             # guards.
             result = InspectVariable(value, source=SkipGuardSource(self.source))
         elif (
-            isinstance(value, _CONSTANT_BASE_TYPES)
+            # type(), not isinstance(): a __class__ property can claim int.
+            issubclass(type(value), _CONSTANT_BASE_TYPES)
             and type(value) not in common_constant_types
         ):
             self.install_guards(GuardBuilder.CONSTANT_SUBCLASS_MATCH)
