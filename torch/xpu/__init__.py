@@ -1232,7 +1232,18 @@ def _get_zes_engine_handle(device: Device = None) -> c_void_p:
         "Can't get Level Zero Sysman engine group handles.",
     )
 
-    engine_groups = []
+    # Prefer COMPUTE_ALL: utilization() reports compute-engine activity, and
+    # the ALL group's activeTime under-reports it on some drivers (see #210214).
+    # Fall back to ALL only when no matching compute group exists. This
+    # deliberately excludes copy/media/render-only activity from the metric.
+    # COMPUTE_SINGLE is not used: with several per-engine groups it would
+    # arbitrarily measure only the first enumerated engine.
+    engine_ranks = {
+        pyzes.ZES_ENGINE_GROUP_COMPUTE_ALL: 0,
+        pyzes.ZES_ENGINE_GROUP_ALL: 1,
+    }
+    engine_handle = None
+    best_rank = len(engine_ranks)
     for eng_handle in engine_handles:
         eng_props = pyzes.zes_engine_properties_t()
         eng_props.stype = pyzes.ZES_STRUCTURE_TYPE_ENGINE_PROPERTIES
@@ -1240,29 +1251,19 @@ def _get_zes_engine_handle(device: Device = None) -> c_void_p:
             pyzes.zesEngineGetProperties(eng_handle, byref(eng_props)),
             "Can't get Level Zero Sysman engine properties.",
         )
-        engine_groups.append(
-            (eng_handle, eng_props.type, eng_props.onSubdevice, eng_props.subdeviceId)
-        )
-    # Prefer the compute engine group: its counters track kernels launched on XPU,
-    # whereas ZES_ENGINE_GROUP_ALL under-reports activity ~10x on some drivers
-    # (Windows + Battlemage, 32.0.101.9261: 11% while the compute group is at 96-99%).
-    engine_handle = None
-    for wanted_type in (
-        pyzes.ZES_ENGINE_GROUP_COMPUTE_ALL,
-        pyzes.ZES_ENGINE_GROUP_COMPUTE_SINGLE,
-        pyzes.ZES_ENGINE_GROUP_ALL,
-    ):
-        for eng_handle, etype, on_subdevice, esub_id in engine_groups:
-            if etype != wanted_type:
+        rank = engine_ranks.get(eng_props.type)
+        if rank is None or rank >= best_rank:
+            continue
+        if subdevice_id is not None:
+            if not (
+                eng_props.onSubdevice and eng_props.subdeviceId == subdevice_id
+            ):
                 continue
-            if subdevice_id is not None:
-                if on_subdevice and esub_id == subdevice_id:
-                    engine_handle = eng_handle
-                    break
-            elif not on_subdevice:
-                engine_handle = eng_handle
-                break
-        if engine_handle is not None:
+        elif eng_props.onSubdevice:
+            continue
+        engine_handle = eng_handle
+        best_rank = rank
+        if best_rank == 0:
             break
 
     if engine_handle is None:
@@ -1286,6 +1287,10 @@ def utilization(device: Device = None) -> float:
         sampling interval required to compute an accurate utilization reading.
 
     .. note:: This API may require elevated privileges (e.g. ``sudo``) to access GPU utilization information.
+
+    .. note:: This reports compute-engine utilization when a compute engine
+        group is available, and falls back to the all-engines group otherwise.
+        Copy, media, and render-only activity may not be counted.
     """
     engine_handle = _get_zes_engine_handle(device)
 

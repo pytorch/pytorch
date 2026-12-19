@@ -422,12 +422,18 @@ if __name__ == "__main__":
         # ZES_ENGINE_GROUP_ALL under-reports GPU activity on some drivers
         # (e.g. ~11% while the compute group is at 96-99%), which makes
         # torch.xpu.utilization() wrong rather than merely imprecise.
-        # The engine handle must be a compute group when one exists.
+        # The engine handle must be COMPUTE_ALL when such a group matches
+        # the current device, and ALL only as the fallback.
         from ctypes import byref, c_uint32
 
         import pyzes
 
-        engine_handle = torch.xpu._get_zes_engine_handle()
+        try:
+            engine_handle = torch.xpu._get_zes_engine_handle()
+        except RuntimeError as e:
+            if "elevated privileges" in str(e):
+                self.skipTest("Reading GPU utilization requires elevated privileges")
+            raise
         props = pyzes.zes_engine_properties_t()
         props.stype = pyzes.ZES_STRUCTURE_TYPE_ENGINE_PROPERTIES
         self.assertEqual(
@@ -435,26 +441,50 @@ if __name__ == "__main__":
             pyzes.ZE_RESULT_SUCCESS,
         )
 
-        device_handle = torch.xpu._cached_zes_device_infos[0].device_handle
+        info = torch.xpu._get_zes_device_info()
         count = c_uint32(0)
-        pyzes.zesDeviceEnumEngineGroups(device_handle, byref(count), None)
+        self.assertEqual(
+            pyzes.zesDeviceEnumEngineGroups(info.device_handle, byref(count), None),
+            pyzes.ZE_RESULT_SUCCESS,
+        )
         handles = (pyzes.zes_engine_handle_t * count.value)()
-        pyzes.zesDeviceEnumEngineGroups(device_handle, byref(count), handles)
-        has_compute_group = False
+        self.assertEqual(
+            pyzes.zesDeviceEnumEngineGroups(
+                info.device_handle, byref(count), handles
+            ),
+            pyzes.ZE_RESULT_SUCCESS,
+        )
+        has_compute_all = False
+        has_all = False
         for eng_handle in handles:
             eng_props = pyzes.zes_engine_properties_t()
             eng_props.stype = pyzes.ZES_STRUCTURE_TYPE_ENGINE_PROPERTIES
-            rc = pyzes.zesEngineGetProperties(eng_handle, byref(eng_props))
-            if rc != pyzes.ZE_RESULT_SUCCESS:
+            self.assertEqual(
+                pyzes.zesEngineGetProperties(eng_handle, byref(eng_props)),
+                pyzes.ZE_RESULT_SUCCESS,
+            )
+            if info.subdevice_id is not None:
+                if not (
+                    eng_props.onSubdevice
+                    and eng_props.subdeviceId == info.subdevice_id
+                ):
+                    continue
+            elif eng_props.onSubdevice:
                 continue
-            if eng_props.type in (
-                pyzes.ZES_ENGINE_GROUP_COMPUTE_ALL,
-                pyzes.ZES_ENGINE_GROUP_COMPUTE_SINGLE,
-            ):
-                has_compute_group = True
+            if eng_props.type == pyzes.ZES_ENGINE_GROUP_COMPUTE_ALL:
+                has_compute_all = True
+            elif eng_props.type == pyzes.ZES_ENGINE_GROUP_ALL:
+                has_all = True
 
-        if has_compute_group:
-            self.assertNotEqual(props.type, pyzes.ZES_ENGINE_GROUP_ALL)
+        expected_type = (
+            pyzes.ZES_ENGINE_GROUP_COMPUTE_ALL
+            if has_compute_all
+            else pyzes.ZES_ENGINE_GROUP_ALL
+            if has_all
+            else None
+        )
+        self.assertIsNotNone(expected_type)
+        self.assertEqual(props.type, expected_type)
 
     @unittest.skipIf(not HAS_PYZES, "pyzes is required for this test")
     def test_memory_usage_returns_float(self):
