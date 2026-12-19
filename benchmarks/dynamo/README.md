@@ -140,18 +140,25 @@ Prefill and decode require `--inference` and a backend. They reject `--amp`,
 `--dynamic-batch-only`, `--dynamic-shapes`, `--enable-activation-checkpointing`,
 `--export`, `--export-aot-inductor`, `--export-nativert`, `--find-batch-sizes`,
 `--fsdp`, `--multiprocess`, `--optimus`, `--quantization`,
-`--recompile-profiler`, `--tolerance`,
+`--randomize-input`, `--recompile-profiler`, `--tolerance`,
 `--trace-on-xla`, `--unbacked-batch-only`, and `--xla`.
+Use one unindexed device per run (for example, `-dcuda` or `-dcpu`) so
+the timer synchronizes the device running the request.
 
 CSV `abs_latency` and `eager_latency` are milliseconds for all
 `--iterations-per-run` requests. Prefill reports `input_tokens_per_second` and
 decode reports `output_tokens_per_second`, both counting all batch elements.
-Rows do not record the inference mode, prompt length, or decode length, so write
-each mode and input size to its own file. Default output and profiler trace
-names get a `_prefill` or `_decode` suffix.
+Single-device CSV rows omit the inference mode, prompt length and decode
+length. Write each mode and input size to its own file. Default output and
+profiler trace names get a `_prefill` or `_decode` suffix. For both single-device
+and tensor-parallel runs, JSON `benchmark.extra_info` includes `phase` and the
+effective `batch_size`, `prompt_length` and `decode_length` (zero for prefill),
+including when the corresponding command-line options are omitted.
 
 With `--log-operator-inputs`, use a separate output directory for each mode and
-input size. Operator logs are named by model, and existing logs are skipped.
+input size. Operator logs are named by model and written next to the resolved
+CSV, including when using a relative `--output` or `--output-directory`.
+Existing logs are skipped.
 
 #### Tensor-parallel prefill and decode
 
@@ -210,8 +217,8 @@ The process-group timeout covers hangs that do not raise an exception.
 TP requires `--disable-cudagraphs` and rejects `--backend=cudagraphs` until CUDA
 graphs are validated with it. It also rejects `--caching-precompile`,
 `--compare-model-outputs-with`, `--device-index`, `--diff-branch`,
-`--log-operator-inputs`, `--minify`, `--save-model-outputs-to`,
-`--warm-start-latency`, and multiple `--devices`.
+`--log-operator-inputs`, `--minify`, `--save-model-outputs-to`, and
+`--warm-start-latency`.
 Multi-node runs, several TP groups, and other parallelism styles are
 unsupported. Inductor TP requires CUDA/NCCL. With a CPU-only PyTorch build,
 `-dcpu` supports TP diagnostics with `--backend=eager` or
