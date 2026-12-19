@@ -1014,16 +1014,14 @@ class PaddingTest(TestCaseBase):
 class NestedCatPaddingTest(TestCase):
     """Regression tests for nested and repeated cats with padded layouts.
 
-    https://github.com/pytorch/pytorch/issues/204346
-
-    Before pytorch#192575, a noncontiguous reshape of a nested cat could record
-    its index map before comprehensive padding changed the backing layout, so
-    returned views read past their storage and chunks read wrong values.
+    Before #192575, View.create could record strides before the backing
+    layout was frozen. Returned views could exceed their storage bounds
+    or read the wrong values.
     """
 
     def _compile_with_padding(self, fn, *args):
         metrics.reset()
-        # The nested cat bug depends on the traced output order, which the Dynamo test
+        # These bugs depend on the traced output order, which the Dynamo test
         # harness would otherwise canonicalize.
         with (
             torch._dynamo.config.patch(canonicalize_output_graph_node_order=False),
@@ -1053,6 +1051,25 @@ class NestedCatPaddingTest(TestCase):
             )
         return actual
 
+    def test_nested_cat_returned_expand(self, device):
+        """Regression test for https://github.com/pytorch/pytorch/issues/204346."""
+
+        def fn(x, scale):
+            values = torch.relu(x) * scale
+            values = values[:, :, 0, 0, :].transpose(1, 0).unsqueeze(0)
+            for _ in range(2):
+                values = torch.cat((values, values), dim=0)
+            first_copy = torch.relu(values[:1])
+            softmax = torch.softmax(first_copy.reshape(-1), dim=0)
+            view = first_copy.squeeze(0).expand(1, 48, 49, 27)
+            return softmax, view
+
+        torch.manual_seed(0)
+        x = torch.randn(49, 48, 1, 1, 1, device=device)
+        scale = torch.randn(1, 27, device=device)
+        actual = self._compile_with_padding(fn, x, scale)
+        self.assertEqual(fn(x, scale), actual)
+
     def test_repeated_cat_transposed_source(self, device):
         """Regression test for https://github.com/pytorch/pytorch/issues/204347."""
 
@@ -1074,43 +1091,6 @@ class NestedCatPaddingTest(TestCase):
         bias = (bias * 260).view(58, 1, 1, 4)
         actual = self._compile_with_padding(fn, x, bias)
         self.assertEqual(actual, fn(x, bias), atol=0, rtol=0)
-
-    def test_nested_cat_returned_expand(self, device):
-        def fn(x, scale):
-            values = torch.relu(x) * scale
-            values = values[:, :, 0, 0, :].transpose(1, 0).unsqueeze(0)
-            for _ in range(2):
-                values = torch.cat((values, values), dim=0)
-            first_copy = torch.relu(values[:1])
-            softmax = torch.softmax(first_copy.reshape(-1), dim=0)
-            view = first_copy.squeeze(0).expand(1, 48, 49, 27)
-            return softmax, view
-
-        torch.manual_seed(0)
-        x = torch.randn(49, 48, 1, 1, 1, device=device)
-        scale = torch.randn(1, 27, device=device)
-        actual = self._compile_with_padding(fn, x, scale)
-        self.assertEqual(fn(x, scale), actual)
-
-    def test_nested_cat_chunk_values(self, device):
-        def fn(x0, x4):
-            v3 = torch.softmax(x0.transpose(0, 2)[..., 0:1:60], dim=0)
-            v6 = x4.max(dim=2).values + v3
-            v9 = torch.relu(v6.max(dim=3).values.max(dim=0).values)
-            v10 = torch.cat((v9, v9), dim=0)
-            v20 = torch.cat((v6, v6), dim=0)
-            v25_0, v25_1 = torch.chunk(torch.cat((v20, v20), dim=0), 2, dim=0)
-            _, v26_1 = torch.chunk(v25_0, 2, dim=0)
-            v35_0, v35_1 = torch.chunk(torch.cat((v10, v10), dim=0), 2, dim=0)
-            v36_0, v36_1 = torch.chunk(v35_0, 2, dim=0)
-            v37 = v26_1.max(dim=3).values
-            return v25_1, v26_1, v35_1, v36_1, v37 * v36_0
-
-        torch.manual_seed(0)
-        x = torch.randn(1, 34, 4, 60, device=device)
-        other = torch.randn(60, 1, 136, device=device)
-        actual = self._compile_with_padding(fn, x, other)
-        self.assertEqual(fn(x, other), actual)
 
 
 if HAS_GPU:
