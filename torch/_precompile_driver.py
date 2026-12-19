@@ -51,6 +51,15 @@ if TYPE_CHECKING:
     _PACKAGE: str = ""
     # False as emitted; load(allow_serve_time_compiles=True) flips it to True.
     _ALLOW_SERVE_TIME_COMPILES: bool = False
+    # Per backend id, the Inductor config that backend is post-compiled under:
+    # CUDA graphs on if one of its graphs compiled with them asked for, and the
+    # capture's cudagraph_trees. A backend other than Inductor has no entry:
+    # its subgraphs have none.
+    CUDAGRAPH_CONFIG: dict[str, dict[str, bool]] = {}
+    # The capture's normalized mode/options and the CUDA graph settings it
+    # resolved at capture(), which a serve-time compile uses; None when the
+    # options have no literal form.
+    INDUCTOR_OPTIONS: dict[str, object] | None = {}
     BACKEND: str = ""
     FN_NAME: str = ""
     ENTRY_MODULE: str = ""
@@ -132,8 +141,7 @@ def _import_custom_op_modules(served=(), import_served=None):
             continue
         try:
             importlib.import_module(module)
-        # Not just ImportError: e.g. importing torch.distributed.device_mesh before
-        # torch.distributed.tensor raises ValueError.
+        # Not just ImportError: a module can raise anything while it registers ops.
         except Exception as e:
             import_errors[module] = e
     # A served module that does not import fails the load here, not at the op
@@ -155,19 +163,25 @@ def _import_custom_op_modules(served=(), import_served=None):
             if not has_kernel(qualname, key):
                 missing.append(f"{qualname} ({key} kernel)")
     # Another module's kernel under the same key would pass the check above, so
-    # the active kernel must be registered from the overriding module's file.
+    # the active kernel must be registered from the overriding module's file, or
+    # by a register_kernel or torch.library.impl call from its body.
+    from torch._library.utils import kernel_callers
+
     overridden = []
     real = os.path.realpath
     override_errors = set()
     for qualname, owners in CUSTOM_OP_OVERRIDE_MODULES.items():
         dump = torch._C._dispatch_dump(qualname)
+        callers = kernel_callers(qualname)
         for key, module in owners.items():
             pattern = rf"^{key}(?:\[alias\])?: registered at (.+):\d+ ::"
             active = re.search(pattern, dump, re.MULTILINE)
             path = getattr(sys.modules.get(module), "__file__", None)
             if module in import_errors:
                 override_errors.add(module)
-            elif not (active and path and real(active[1]) == real(path)):
+            elif callers.get(key) != module and not (
+                active and path and real(active[1]) == real(path)
+            ):
                 overridden.append(f"{qualname} ({key} kernel of {module})")
     if missing or override_errors or overridden:
         # Lazily, as _fail does; _fail is emitted after section 0 and cannot chain.
@@ -552,6 +566,7 @@ def _build_multigraph_forward():
 
     import torch
     from torch._dynamo.aot_compile import bind_locals
+    from torch._dynamo.mutation_guard import GenerationTracker
     from torch._dynamo.output_graph import get_builtins_dict
     from torch._dynamo.package import (
         load_guard_manager,
@@ -627,10 +642,13 @@ def _build_multigraph_forward():
     frames = pickle.loads(base64.b64decode(_FRAMES))
     backends = pickle.loads(base64.b64decode(_BACKENDS))
     entry_binding = pickle.loads(base64.b64decode(_ENTRY_BINDING))
-    compiled = {
-        _backend_id: torch._dynamo.disable(_artifact.after_deserialization())
-        for _backend_id, _artifact in backends.items()
-    }
+    # Post-compile decides CUDA graph wrapping by the Inductor config, so each
+    # backend is post-compiled under its own record.
+    compiled = {}
+    for _backend_id, _artifact in backends.items():
+        with torch._inductor.config.patch(CUDAGRAPH_CONFIG.get(_backend_id, {})):
+            _backend = _artifact.after_deserialization()
+        compiled[_backend_id] = torch._dynamo.disable(_backend)
     # Resume names come from a per-process counter (backend ids carry a uuid), so
     # another artifact or a live compile can hold one this artifact mints; the
     # tag hashes both channels so two artifacts of one capture differ.
@@ -862,7 +880,18 @@ def _build_multigraph_forward():
         if scope is not None:
             for _name in _frame["resume_names"]:
                 _seed(scope, _name, dispatcher)
-    return entry
+
+    if entry is None:
+        raise AssertionError("an artifact's entry frame is checked before seeding")
+
+    def forward(*args, **kwargs):
+        # A call starts a new CUDA graph tree generation, as entering
+        # torch.compile's wrapper does (OptimizeContext.on_enter): without it, a
+        # loop that never calls cudagraph_mark_step_begin never ends warmup.
+        GenerationTracker.generation += 1
+        return entry(*args, **kwargs)
+
+    return forward
 
 
 def _build_installed_forward():
@@ -890,12 +919,13 @@ def _build_installed_forward():
 
     import torch
     from torch._C._dynamo.eval_frame import _debug_get_cache_entry_list
+    from torch._dynamo._code_source import _lookup_code
     from torch._dynamo.eval_frame import (
         _RecompileRefusedError,
         _RefuseRecompileCallback,
         OptimizeContext,
     )
-    from torch._dynamo.package import _lookup_code, CompilePackage
+    from torch._dynamo.package import CompilePackage
     from torch._precompile import PrecompileError as _PrecompileError
 
     if tuple(_DYNAMO_PYTHON_VERSION) != _sys.version_info[:2]:
@@ -933,6 +963,18 @@ def _build_installed_forward():
         # Section 0 also lists them in case they register its ops; their failure
         # fails the load, so it is not warned about as a custom op module's.
         _import_custom_op_modules(SERVED_MODULES, _import_served)
+
+    class _Backend:
+        # Post-compile decides CUDA graph wrapping by the Inductor config, so
+        # install() post-compiles each backend under its own record.
+        def __init__(self, backend_id, artifact):
+            self.config = CUDAGRAPH_CONFIG.get(backend_id, {})
+            self.artifact = artifact
+
+        def after_deserialization(self):
+            with torch._inductor.config.patch(self.config):
+                return self.artifact.after_deserialization()
+
     package_state = pickle.loads(base64.b64decode(_PACKAGE))
     dynamo = package_state["dynamo"]
     module_name = dynamo.codes[0].python_module
@@ -970,9 +1012,12 @@ def _build_installed_forward():
         # A serve-time compile is not part of the artifact: record it nowhere.
         # caching_precompile would make optimize(package=None) create its own
         # package, which context(fn) fills from the on-disk Dynamo cache.
+        backend: object = BACKEND
+        if _ALLOW_SERVE_TIME_COMPILES and INDUCTOR_OPTIONS:
+            backend = torch._TorchCompileInductorWrapper(None, INDUCTOR_OPTIONS, None)
         with torch._dynamo.config.patch(caching_precompile=False):
             context = torch._dynamo.optimize(
-                BACKEND, package=None if _ALLOW_SERVE_TIME_COMPILES else package
+                backend, package=None if _ALLOW_SERVE_TIME_COMPILES else package
             )
             if not isinstance(context, OptimizeContext):
                 raise _PrecompileError(
@@ -988,7 +1033,8 @@ def _build_installed_forward():
                 eager = [t for t, f in zip(targets, flagged) if f]
                 context.callback = _RefuseRecompileCallback(context.callback, eager)
             compiled = context(fn)
-        package.install(package_state["backends"])
+        backends = package_state["backends"]
+        package.install({k: _Backend(k, v) for k, v in backends.items()})
     except _PrecompileError:
         raise
     except Exception as _e:

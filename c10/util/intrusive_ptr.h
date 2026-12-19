@@ -170,12 +170,12 @@ class C10_API intrusive_ptr_target {
   // we can atomically operate on both at the same time for performance
   // and defined behaviors.
   //
-  // Note [PyObject preservation for Tensor and Storages]
-  // ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+  // Note [PyObject preservation for intrusive pointer targets]
+  // ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
   // intrusive_ptr has special support for preserving PyObject wrappers
-  // for TensorImpl and StorageImpl. The most significant bit (kHasPyObject) of
-  // the combined_refcount_ is used to indicate whether the object has a
-  // PyObject wrapper.
+  // for TensorImpl, StorageImpl, GeneratorImpl, and other opted-in targets.
+  // The most significant bit (kHasPyObject) of the combined_refcount_ indicates
+  // whether the object has a PyObject wrapper.
   //
   //   - The PyObject, if it exists, holds a strong reference to the
   //     intrusive_ptr_target.
@@ -318,8 +318,8 @@ namespace detail {
 #ifndef C10_MOBILE
 template <>
 struct TargetTraits<c10::intrusive_ptr_target> {
-  // A generic intrusive_ptr<intrusive_ptr_target> may actually be a TensorImpl
-  // or StorageImpl, so we have to allow for PyObject support.
+  // A generic intrusive_ptr<intrusive_ptr_target> may actually be a TensorImpl,
+  // StorageImpl, or GeneratorImpl, so we have to allow for PyObject support.
   static constexpr bool can_have_pyobject = true;
 };
 #endif
