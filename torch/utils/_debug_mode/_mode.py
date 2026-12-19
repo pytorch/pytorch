@@ -59,6 +59,8 @@ from torch.utils._debug_mode._calls import (
 from torch.utils._debug_mode._utils import (
     _compute_rel_diff,
     _get_user_stack_trace,
+    _has_final_collective_output,
+    _is_functional_collective,
     _run_dispatch_hooks,
     _run_dispatch_pre_log_hooks,
     _stringify_dtensor_spec,
@@ -743,6 +745,12 @@ class DebugMode(TorchDispatchMode):
         hash_inputs: if True, also hashes tensors in (args, kwargs), storing them in "input_hash".
         Input hashes are captured before the operation executes, so they reflect the state before
         any in-place mutations.
+
+        Among functional collectives (_c10d_functional, _c10d_functional_autograd), only the outputs of
+        wait_tensor(s) and _wrap_tensor_autograd are hashed (the latter waits before hashing). All other
+        outputs are skipped, since they are in flight until the wait. All inputs are skipped, which also
+        drops the send-side inputs that are already final, to keep a single rule: the rest are in flight
+        (wait inputs) or uninitialized (out/recv buffers).
         """
 
         def hash_fn_option(hash_type):
@@ -779,7 +787,7 @@ class DebugMode(TorchDispatchMode):
             if "empty" in str(func) or "profiler" in str(func):
                 return None
 
-            if hash_inputs:
+            if hash_inputs and not _is_functional_collective(func):
                 # Capture input hashes before the operation
                 input_hash = _tree_hash((args, kwargs))
                 if not tree_all(lambda x: x is None, input_hash):
@@ -789,6 +797,11 @@ class DebugMode(TorchDispatchMode):
         def _dispatch_post_hook(func, types, args, kwargs, result):
             """Post-hook to capture output hashes after operation executes"""
             if "empty" in str(func) or "profiler" in str(func):
+                return None
+
+            if _is_functional_collective(func) and not _has_final_collective_output(
+                func
+            ):
                 return None
 
             out = {}
