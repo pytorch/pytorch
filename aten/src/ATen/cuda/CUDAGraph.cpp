@@ -285,6 +285,13 @@ void CUDAGraph::capture_begin(MempoolId_t pool/*={0,0}*/, cudaStreamCaptureMode 
 // Python wrapper) so it has a single entry point. capture_end runs the whole
 // sequence for callers that don't need the window.
 void CUDAGraph::capture_end_pre() {
+#if !defined(USE_ROCM) && (defined(CUDA_VERSION) && CUDA_VERSION >= 12040)
+  // See Note [Balanced conditional capture teardown] in c10/cuda/CUDAGraphMemory.cpp.
+  TORCH_CHECK(
+      conditional_graph_capture_ids_.empty(),
+      "Call end_capture_to_conditional_node() for each open conditional body "
+      "before calling capture_end() on the parent graph.");
+#endif
   auto stream = at::cuda::getCurrentCUDAStream();
 
   TORCH_CHECK(stream.stream() == capture_stream_.stream(),
@@ -784,7 +791,9 @@ void CUDAGraph::end_capture_to_conditional_node() {
   }
 
   CUDAStream stream = conditional_node_streams_.top().current_stream();
-  AT_CUDA_CHECK(cudaStreamEndCapture(stream.stream(), nullptr));
+  // Restore the parent capture's state before reporting a child capture error.
+  const cudaError_t endCaptureErr =
+      cudaStreamEndCapture(stream.stream(), nullptr);
   const size_t invalid_capture_free_count =
       c10::cuda::CUDAGraphMemory::markCaptureEnd(
           capture_dev_, child_capture_id);
@@ -803,6 +812,7 @@ void CUDAGraph::end_capture_to_conditional_node() {
   conditional_node_raw_streams_.pop();
 
   route_pool_to_innermost_capture();
+  AT_CUDA_CHECK(endCaptureErr);
   TORCH_CHECK(
       invalid_capture_free_count == 0,
       "A CUDA graph allocation was freed from an invalid conditional capture "
