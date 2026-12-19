@@ -1793,6 +1793,7 @@ class TestCustomOp(CustomOpTestCaseBase):
             args = make_args()
             before = versions(args)
             f(*args)
+            f(args[0], y=args[1], z=args[2], w=args[3])
             f(args[0], None, args[2], args[3])
             after = versions(args)
             results.append(
@@ -1801,7 +1802,41 @@ class TestCustomOp(CustomOpTestCaseBase):
                 )
             )
         self.assertEqual(results[0], results[1])
-        self.assertEqual(results[0], (0, 1, [2, 2], [2, None]))
+        self.assertEqual(results[0], (0, 2, [3, 3], [3, None]))
+
+        # Keyword-only mutated Tensor (torch.Tag.out) bumps once too.
+        @torch.library.custom_op(
+            f"{self.test_ns}::pyobject_dispatch_mutated_out",
+            mutates_args={"out"},
+            tags=[torch.Tag.out],
+            schema="(Tensor x, *, Tensor(a!) out) -> Tensor(a!)",
+        )
+        def f_out(x: Tensor, *, out: Tensor) -> Tensor:
+            return out
+
+        out_bumps = []
+        for enabled in (True, False):
+            f_out._opoverload._enable_pyobj_dispatch(enabled)
+            x, out = torch.randn(3), torch.randn(3)
+            before = out._version
+            f_out(x, out=out)
+            out_bumps.append(out._version - before)
+        self.assertEqual(out_bumps, [1, 1])
+
+        # None passed for a non-optional mutated Tensor becomes an undefined
+        # Tensor in C++ and must be skipped, not raise in bump_version.
+        @torch.library.custom_op(
+            f"{self.test_ns}::pyobject_dispatch_mutated_undef", mutates_args={"y"}
+        )
+        def g(x: Tensor, y: Tensor) -> None:
+            return
+
+        for enabled in (True, False):
+            g._opoverload._enable_pyobj_dispatch(enabled)
+            x = torch.randn(3)
+            before = x._version
+            g(x, None)
+            self.assertEqual(x._version, before)
 
         # Nor again when the next kernel is a C++ one, here the Conjugate
         # fallback for a conjugated input.
@@ -1813,6 +1848,18 @@ class TestCustomOp(CustomOpTestCaseBase):
             f(x.conj(), y, [], [])
             bumps.append(y._version - before)
         self.assertEqual(bumps, [1, 1])
+
+        # Verify the inline MutationVersionBumpKernel branch actually ran:
+        # after bumping inline it recurses with all_args=nullptr, so the
+        # Conjugate C++ fallback is entered via redispatch_boxed.
+        if not torch.overrides._is_torch_function_mode_enabled():
+            handed_back = []
+            direct = self._make_direct_pyobj_dispatch(f._opoverload, handed_back)
+            x, y = (torch.randn(3, dtype=torch.complex64) for _ in range(2))
+            before = y._version
+            direct(x.conj(), y, [], [])
+            self.assertEqual(y._version - before, 1)
+            self.assertEqual(handed_back, [("redispatch", f._opoverload)])
 
     @skipIfTorchDynamo("PyObject dispatch test is eager-only")
     def test_pyobject_dispatch_torch_function_handoff(self):
@@ -5856,6 +5903,24 @@ with warnings.catch_warnings(record=True) as w:
             out2 = z.cos()
 
         self.assertEqual(called, 1)
+
+    @skipIfTorchDynamo("This test exercises eager tensor subclass dispatch")
+    def test_dispatch_from_optional_tensor_list(self):
+        with torch.library._scoped_library("_torch_testing", "FRAGMENT") as lib:
+            name = "dispatch_from_optional_tensor_list"
+            lib.define(f"{name}(Tensor x, Tensor[]? tensors=None) -> Tensor")
+            lib.impl(name, lambda x, tensors=None: x.clone(), "CPU")
+            lib._register_torch_dispatch_rule(
+                name, TwoTensor, lambda cls, func, types, args, kwargs: args[0].neg()
+            )
+            op = torch.ops._torch_testing.dispatch_from_optional_tensor_list.default
+
+            x = torch.ones(3)
+            self.assertEqual(op(x), x)
+            self.assertEqual(op(x, []), x)
+            self.assertEqual(op(x, [x]), x)
+            # The list is the only source of the Python dispatch key.
+            self.assertEqual(op(x, [TwoTensor(x, x)]), -x)
 
     @skipIfTorchDynamo("Expected to fail due to no FakeTensor support; not a bug")
     def test_library_register_torch_dispatch_rule_mode(self):
