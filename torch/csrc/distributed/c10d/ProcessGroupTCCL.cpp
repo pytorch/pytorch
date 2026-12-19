@@ -7,7 +7,6 @@
 
 #include <c10/core/impl/DeviceGuardImplInterface.h>
 #include <c10/util/Exception.h>
-#include <c10/util/ScopeExit.h>
 #include <c10/util/thread_name.h>
 
 #include <ATen/Context.h>
@@ -498,12 +497,9 @@ ProcessGroupTCCL::ProcessGroupTCCL(
   }
 
   // 4. Reserve a unique init-sequence number from the Store. The keys we
-  //    use for destination exchange are prefixed with this number. Rank 0
-  //    clears the broadcast when the constructor ends, after the RTS barrier
-  //    or on an exception, so a re-created PG never reads this one.
-  const int64_t initSeq = tcclInitSequence(*store_, rank, options_->timeout);
-  auto releaseInitSeq = c10::make_scope_exit(
-      [this, rank] { tcclReleaseInitSequence(*store_, rank); });
+  //    use for destination exchange are prefixed with this number.
+  const int64_t initSeq =
+      tcclInitSequence(*store_, rank, size, options_->timeout);
   const std::string keyPrefix = "tccl_dest_s" + std::to_string(initSeq) + "_";
 
   // 5. Construct one TCCLConnection per (peer, wire). Each constructor opens
