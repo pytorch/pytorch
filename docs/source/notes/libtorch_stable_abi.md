@@ -17,6 +17,27 @@ We discuss each of these in detail
 The inlined C++ headers living in [`torch/headeronly`](https://github.com/pytorch/pytorch/tree/main/torch/headeronly) are completely decoupled from LibTorch. The headers consist of certain utilities that might be familiar to custom extension writers. For example, the
 `c10::ScalarType` enum lives here as `torch::headeronly::ScalarType`, as well as a libtorch-independent version of `TORCH_CHECK` that is `STD_TORCH_CHECK`. You can trust all APIs in the `torch::headeronly` namespace to not depend on `libtorch.so`. These APIs are also globally listed in [torch/header_only_apis.txt](https://github.com/pytorch/pytorch/blob/main/torch/header_only_apis.txt).
 
+(headeronly-cpu-flags)=
+#### CPU-specific code paths and build flags
+
+An extension compiles `torch/headeronly` headers with its own compiler flags. For example, on x86-64, `torch/headeronly/util/Half.h` can use F16C instructions to convert between `float` and `torch::headeronly::Half`. LibTorch enables these instructions for some of its CPU kernels. `torch.utils.cpp_extension` does not add those flags to your build.
+
+If every target CPU supports F16C, pass `-mf16c` to GCC or Clang when compiling the extension:
+
+```python
+from torch.utils.cpp_extension import CppExtension
+
+CppExtension(
+    name="my_ext",
+    sources=["my_ext.cpp"],
+    extra_compile_args=["-mf16c"],
+)
+```
+
+For `torch.utils.cpp_extension.load` and `load_inline`, pass `extra_cflags=["-mf16c"]`. The flag enables hardware conversion without LibTorch's internal `CPU_CAPABILITY_AVX2` or `CPU_CAPABILITY_AVX512` macros. `-mavx2` alone does not enable F16C.
+
+If you also support older x86 CPUs, keep the portable conversion or compile the F16C implementation separately and select it at runtime on CPUs that support it. Executing an F16C instruction on a CPU that lacks it raises an illegal instruction. On AArch64, GCC and Clang use native half-precision conversion by default when compiling ordinary C++ extensions.
+
 ### `torch/csrc/stable`
 
 This is a set of inlined C++ headers that provide wrappers around the C API that handle the rough edges
