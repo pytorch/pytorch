@@ -709,7 +709,10 @@ class DictTests(torch._dynamo.test_case.TestCase):
         )
 
     @parametrize("mapping_type", [dict, OrderedDict, defaultdict])
-    @parametrize("operation", ["contains", "items_contains", "get", "pop", "delitem"])
+    @parametrize(
+        "operation",
+        ["contains", "items_contains", "get", "pop", "delitem", "setdefault"],
+    )
     @parametrize("present", [False, True])
     def test_input_dict_lookup_comparison_count(self, mapping_type, operation, present):
         class Key:
@@ -748,6 +751,7 @@ class DictTests(torch._dynamo.test_case.TestCase):
             x, compiled_mapping, stored, probe
         )
         self.assertEqual(actual, expected)
+        self.assertEqual(len(compiled_mapping), len(eager_mapping))
 
     @parametrize("key", ["a", 3, (1, 2)])
     @parametrize("items_view", [False, True])
