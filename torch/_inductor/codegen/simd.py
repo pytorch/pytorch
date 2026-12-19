@@ -5354,8 +5354,12 @@ class SIMDScheduling(BaseScheduling):
     @staticmethod
     def _can_share_index_dtype_body(kernel_features: SIMDKernelFeatures) -> bool:
         """Whether to generate the body once, with placeholders, so that the int32 and
-        int64 versions can both be copies of the kernel
-        (config.dual_index_dtype_shared_body)."""
+        int64 versions can both be copies of the kernel. See
+        config.dual_index_dtype_shared_body.
+
+        The checks below only save compile time. SIMDKernel.is_generated_body_reusable
+        would reject these bodies anyway, so removing a check is safe, but each such
+        kernel would then generate a body that is thrown away."""
         from .triton_utils import use_block_ptr_enabled
 
         if (
@@ -5364,12 +5368,12 @@ class SIMDScheduling(BaseScheduling):
             # make_version_from_shared_body copies a single kernel.
             or config.triton.multi_kernel
             # Block pointers take int32 offsets only, so their code reads the index
-            # dtype and the body would not be reused; this skips generating it.
+            # dtype, which always turns reuse off.
             or use_block_ptr_enabled()
         ):
             return False
-        # Arg reductions read the index dtype for their indices, so the body would not
-        # be reused either.
+        # argmax and argmin read the index dtype for the indices they return, which
+        # always turns reuse off.
         return not any(
             node.node is not None
             and hasattr(node.node, "get_reduction_type")
