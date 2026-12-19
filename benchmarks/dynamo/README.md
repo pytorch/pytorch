@@ -193,8 +193,9 @@ and latency. The driver continues through the remaining models, then exits
 unsuccessfully if any group failed. Reported
 accuracy statuses, including `fail_accuracy`, count as results. To judge them
 with `check_accuracy.py`, supply an expected CSV for the same phase and TP size.
-There is no checked-in TP baseline. The checker matches only model names, so a
-single-device CSV would silently compare different workloads.
+Compare against `ci_expected_accuracy/inductor_huggingface_tp_prefill.csv` or
+`ci_expected_accuracy/inductor_huggingface_tp_decode.csv` for the corresponding
+phase at TP degree 2. Single-device baselines measure a different workload.
 
 The driver shuts down torchrun on timeout, SIGINT, or SIGTERM. SIGKILL prevents
 cleanup. Set `--timeout` below any outer job deadline and allow at least 60
@@ -249,3 +250,22 @@ unsupported. Inductor TP requires CUDA/NCCL. With a CPU-only PyTorch build,
 `-dcpu` supports TP diagnostics with `--backend=eager` or
 `--backend=aot_eager`. Select a model with `--only` or pass `--no-skip`
 for a CPU sweep. The default CPU skip list excludes all TP models.
+
+The multi-GPU `inductor_distributed` unit job runs the CUDA TP and worker
+launch tests. The periodic `inductor_huggingface_tp` job checks accuracy.
+A separate `inductor_huggingface_tp_perf` job measures
+performance, so accuracy or test failures do not hide successful performance
+results. Each phase must have one row per expected model and at least one
+finite positive speedup. A failed model can have a zero speedup.
+Both use `--tp-size=2` and full-graph compilation on multi-GPU A10G runners.
+Accuracy checks require exactly one result matching the baseline for each
+supported model. Worker crashes, timeouts, out-of-memory errors and eager
+failures also fail the driver even if listed in a baseline. Only completed
+comparisons such as `fail_accuracy` can be accepted this way.
+Update both phase baselines with
+`python benchmarks/dynamo/ci_expected_accuracy/update_expected.py <commit-sha>`,
+using a SHA with completed `inductor-periodic` accuracy artifacts. The updater
+merges completed comparisons for the matching phase and TP degree and preserves
+previous rows for worker failures and duplicate results. When dropping a model, remove its baseline row manually.
+The performance job uploads CSVs ending in `_<phase>_tp2_performance.csv`
+in its test reports artifact.
