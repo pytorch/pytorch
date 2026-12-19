@@ -22,7 +22,7 @@ optimizer-specific optimizations and safety guarantees.
 
 import logging
 import weakref
-from collections.abc import Iterable
+from collections.abc import Iterable, Iterator
 from typing import Any, cast, TYPE_CHECKING
 
 import torch
@@ -120,6 +120,9 @@ class OptimizerVariable(UserDefinedObjectVariable):
             self.graph_break_if_pending_mutation(tx)
             self.move_step_if_cpu()
             py_args, py_kwargs = self.get_python_args(*args, **kwargs)
+            # Shallow snapshot lets us restore live state in place if
+            # _init_group populates a sourceless list with non-Tensor values.
+            orig_state = self._snapshot_state()
             # Eager _init_group is not traced; it reads the live dict to
             # place state["step"]. Temporarily set capturable=True so GPU
             # steps land on device, then restore so the flag does not leak
@@ -135,6 +138,16 @@ class OptimizerVariable(UserDefinedObjectVariable):
             finally:
                 for group, orig in saved_capturables:
                     group["capturable"] = orig
+            if self._has_sourceless_non_tensor_list_arg(
+                args, kwargs, py_args, py_kwargs
+            ):
+                self._restore_state(orig_state)
+                if perf_hint_log.isEnabledFor(logging.DEBUG):
+                    perf_hint_log.warning(
+                        "Declining _init_group fast path for %s due to non-Tensor element in sourceless list arg.",
+                        type(self.value).__name__,
+                    )
+                raise ArgMappingException
             self.map_sources_and_install_guards(tx)
             self.update_list_args(tx, args, kwargs, py_args, py_kwargs)
             # stash a weak_ptr to optimizer to invalidate code
@@ -149,8 +162,8 @@ class OptimizerVariable(UserDefinedObjectVariable):
             # recompilation and hence never result in the wrong specialization of `ret_val`.
             return ConstantVariable.create(ret_val)
         except (ArgMappingException, GuardInstallException):
-            # Decline so UDOV inlines _init_group if we can't map args or
-            # install guards correctly.
+            # Decline so UDOV inlines _init_group if we can't map args, install
+            # guards, or safely track sourceless non-Tensor list args.
             return None
 
     # LOAD_ATTR of _init_group is bound to CallMethodVariable in UDOV so the
@@ -260,8 +273,55 @@ class OptimizerVariable(UserDefinedObjectVariable):
     # in most cases this is a no-op because the state is empty
     def move_step_if_cpu(self) -> None:
         for p, state in self.value.state.items():
-            if "step" in state and state["step"].is_cpu:
-                state["step"] = state["step"].to(p.device)
+            step = state.get("step")
+            if isinstance(step, torch.Tensor) and step.is_cpu:
+                state["step"] = step.to(p.device)
+
+    def _snapshot_state(self) -> dict[Any, dict[Any, Any]]:
+        return {p: dict(state) for p, state in self.value.state.items()}
+
+    def _restore_state(self, orig_state: dict[Any, dict[Any, Any]]) -> None:
+        # Roll back per-param state dicts in place so live opt.state[p] aliases
+        # stay valid; assumes custom _init_group only populates new keys/entries
+        # rather than rebinding state[p], mutating tensors/param_groups, or
+        # setting self attributes before populating a sourceless list.
+        for p in list(self.value.state.keys()):
+            if p not in orig_state:
+                del self.value.state[p]
+        for p, saved in orig_state.items():
+            inner = self.value.state[p]
+            inner.clear()
+            inner.update(saved)
+
+    @staticmethod
+    def _iter_arg_pairs(
+        args: Iterable[VariableTracker],
+        kwargs: dict[str, VariableTracker],
+        py_args: Iterable[Any],
+        py_kwargs: dict[str, Any],
+    ) -> Iterator[tuple[VariableTracker, Any]]:
+        yield from zip(args, py_args)
+        for k, py_val in py_kwargs.items():
+            yield kwargs[k], py_val
+
+    @staticmethod
+    def _has_sourceless_non_tensor_list_arg(
+        args: Iterable[VariableTracker],
+        kwargs: dict[str, VariableTracker],
+        py_args: Iterable[Any],
+        py_kwargs: dict[str, Any],
+    ) -> bool:
+        return any(
+            isinstance(arg, ListVariable)
+            and arg.source is None
+            and isinstance(py_arg, list)
+            and any(
+                val is not None and not isinstance(val, torch.Tensor) for val in py_arg
+            )
+            for arg, py_arg in OptimizerVariable._iter_arg_pairs(
+                args, kwargs, py_args, py_kwargs
+            )
+        )
 
     def map_sources_and_install_guards(self, tx: "InstructionTranslatorBase") -> None:
         from ..decorators import mark_static_address
@@ -401,12 +461,12 @@ class OptimizerVariable(UserDefinedObjectVariable):
         self,
         tx: "InstructionTranslatorBase",
         args: Iterable[VariableTracker],
-        kwargs: Any,
+        kwargs: dict[str, VariableTracker],
         py_args: Iterable[Any],
-        py_kwargs: Any,
+        py_kwargs: dict[str, Any],
     ) -> None:
         """Update the args and kwargs to the traced optimizer call"""
-        for arg, py_arg in zip(args, py_args):
+        for arg, py_arg in self._iter_arg_pairs(args, kwargs, py_args, py_kwargs):
             if isinstance(arg, ListVariable):
                 if not isinstance(py_arg, list):
                     raise AssertionError(
