@@ -200,6 +200,8 @@ class SideEffects:
             ],
         ]
         | None = None,
+        deferred_attr_mutations: dict[tuple[int, str], tuple[object, object]]
+        | None = None,
     ) -> None:
         super().__init__()
         self.output_graph_weakref = weakref.ref(output_graph)
@@ -233,10 +235,10 @@ class SideEffects:
         # mutations, var.source for value mutations (list/dict/etc).
         self.mutated_sources: OrderedSet[Source] = OrderedSet()
 
-        # Deferred side-effect checking for nullified attribute mutations.
-        # Maps (vt_id, attr_name) → (original_value, current_value).
-        # On validation, we check original == current.
-        self.deferred_attr_mutations: dict[tuple[int, str], tuple[object, object]] = {}
+        # Validation scopes share this registry across SideEffects clones.
+        self.deferred_attr_mutations = (
+            deferred_attr_mutations if deferred_attr_mutations is not None else {}
+        )
 
     def ignore_mutations_on(self, var: VariableTracker) -> None:
         """Mutations to this variable will be executed but not tracked,
@@ -261,13 +263,14 @@ class SideEffects:
         side_effects separately (e.g., via prev_side_effects pattern) to
         discard the mutations after the HOP.
         """
-        saved = self.deferred_attr_mutations
-        self.deferred_attr_mutations = {}
+        saved = self.deferred_attr_mutations.copy()
+        self.deferred_attr_mutations.clear()
         try:
             yield
             self.validate_deferred_attr_mutations()
         finally:
-            self.deferred_attr_mutations = saved
+            self.deferred_attr_mutations.clear()
+            self.deferred_attr_mutations.update(saved)
 
     def snapshot_attr_mutation(
         self, item: VariableTracker, name: str, value: VariableTracker
@@ -314,7 +317,7 @@ class SideEffects:
     def validate_deferred_attr_mutations(self) -> None:
         """Check that all deferred attribute mutations were nullified."""
         for (_, name), (original, current) in self.deferred_attr_mutations.items():
-            if original != current:
+            if type(original) is not type(current) or original != current:
                 unimplemented(
                     gb_type="HOP: Non-nullified side effect",
                     context=f"Attribute '{name}' was not restored to its original value",
@@ -396,6 +399,7 @@ class SideEffects:
             keepalive=list(self.keepalive),
             save_for_backward=self.save_for_backward,
             tensor_hooks=self.tensor_hooks,
+            deferred_attr_mutations=self.deferred_attr_mutations,
         )
         return result
 

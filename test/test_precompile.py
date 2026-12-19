@@ -4836,6 +4836,19 @@ def writes_into_zeros(model, x):
     return model(padded.flip(1))
 
 
+AMP = torch.autocast("cpu", enabled=False)
+
+
+@torch.compiler.assume_constant_result
+def get_amp():
+    return AMP
+
+
+def sourced_autocast(model, x):
+    with get_amp() as ctx:
+        return model(x) + int(ctx is AMP)
+
+
 def reads_version(model, x):
     # Dynamo records the _version read as prims::_tensor_version.
     y = model(x) + 0
@@ -5314,6 +5327,10 @@ class TestPrecompileDynamoCapture(TestCase):
         # Retracing the graph's source at load would run torch.zeros there, and
         # flip would read that constant instead of what x is written into.
         self._capture_and_serve("writes_into_zeros")
+
+    @skipIfCrossRef
+    def test_sourced_autocast_in_fresh_process(self):
+        self._capture_and_serve("sourced_autocast")
 
     @skipIfCrossRef
     def test_a_frame_of_the_scripts_main_module_is_served_installed(self):

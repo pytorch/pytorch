@@ -196,7 +196,7 @@ from .variables.builder import (
     VariableBuilder,
     wrap_fx_proxy,
 )
-from .variables.ctx_manager import ContextWrappingVariable
+from .variables.ctx_manager import AutocastModeVariable, ContextWrappingVariable
 from .variables.functions import ClosureConversionError, VariableTracker
 from .variables.misc import NullVariable
 from .variables.tensor import (
@@ -2280,7 +2280,7 @@ class OutputGraph(OutputGraphCommon):
                 meta.stack_null_idxes.append(i)
             else:
                 stack_values.append(value)
-            if isinstance(value, ContextWrappingVariable):
+            if value.source is None and isinstance(value, ContextWrappingVariable):
                 target_values = (
                     () if value.target_values is None else tuple(value.target_values)
                 )
@@ -2341,9 +2341,11 @@ class OutputGraph(OutputGraphCommon):
                         "variable should never be NULL in Python < 3.12"
                     )
             meta.locals_names[k] = len(meta.locals_names)
-            if isinstance(v, ContextWrappingVariable):
+            is_ctx = type.__instancecheck__(ContextWrappingVariable, v.unwrap())
+            if v.source is None and is_ctx:
+                ctx = cast(ContextWrappingVariable, v.unwrap())
                 target_values = (
-                    () if v.target_values is None else tuple(v.target_values)
+                    () if ctx.target_values is None else tuple(ctx.target_values)
                 )
                 meta.locals_ctx_args.append((k, target_values))
             stack_values.append(v)
@@ -2449,6 +2451,7 @@ class OutputGraph(OutputGraphCommon):
         all_stack_values = []
         # pyrefly: ignore [implicit-any]
         all_stack_locals_metas = []
+        changed_autocast = None
         cur_tx: InstructionTranslatorBase | None = tx
         while cur_tx is not None:
             # this should have been checked by the caller
@@ -2478,9 +2481,32 @@ class OutputGraph(OutputGraphCommon):
 
             # Exit from all context manager variables to make sure global state is restored
             for block in reversed(cur_tx.block_stack):
+                ctx = block.with_context
+                if isinstance(ctx, AutocastModeVariable) and ctx.target_changed:
+                    changed_autocast = ctx.unwrap()
                 block.exit(cur_tx, is_graph_break=reason.graph_break)
 
             cur_tx = cur_tx.parent
+
+        if reason.graph_break:
+            # A still-active autocast has no with block to re-enter on resume.
+            for var in self.side_effects.store_attr_mutations:
+                if (
+                    isinstance(var, AutocastModeVariable)
+                    and var.source is not None
+                    and (var.cleanup_fn is not None or var is changed_autocast)
+                ):
+                    unimplemented(
+                        gb_type="Graph break under sourced autocast",
+                        context=var.source.name,
+                        explanation="Cannot resume a manually entered autocast or one whose settings changed while active.",
+                        hints=[
+                            "Use a with block and keep autocast settings fixed until exit."
+                        ],
+                        skip_frame=True,
+                        preserve_skip_frame_after_inline=True,
+                        apply_to_code=False,
+                    )
 
         # "Garbage collect the heap".
         self.side_effects.prune_dead_object_new(tx)
@@ -4514,6 +4540,7 @@ class SubgraphTracer(fx.Tracer):
         # SubgraphTracers can be nested. See NOTE [HigherOrderOperator tracing design]
         self.parent = parent
         self.source_target = source_target
+        self.autocast_initializations: dict[Source, tuple[Any, ...]] = {}
         self.description = description
         # A dict mapping previously free variables (Proxy objects)
         # to new Proxy objects that wrap inputs to this subgraph.

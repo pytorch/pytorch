@@ -3,6 +3,7 @@ import contextlib
 import inspect
 import operator
 import sys
+import types
 import unittest
 from collections import defaultdict
 from contextlib import contextmanager
@@ -19,6 +20,7 @@ from torch._dynamo.testing import (
     skipIfNotPy312,
 )
 from torch._dynamo.utils import counters
+from torch.amp.autocast_mode import _get_autocast_nesting
 from torch.nn import functional as F
 from torch.testing._internal.common_cuda import PLATFORM_SUPPORTS_FLASH_ATTENTION
 from torch.testing._internal.common_device_type import (
@@ -30,6 +32,7 @@ from torch.testing._internal.common_utils import (
     parametrize,
 )
 from torch.testing._internal.triton_utils import requires_cuda_and_triton
+from torch.utils.checkpoint import checkpoint
 
 
 device_type = acc.type if (acc := torch.accelerator.current_accelerator()) else "cpu"
@@ -44,6 +47,22 @@ _variable = 0
 _variable1 = 0
 z_glb = 0
 k_glb = 0
+_autocast_ctx = None
+
+
+class AutocastHolder:
+    def __init__(self, ctx):
+        self.ctx = ctx
+        self.flag = True
+
+
+def _autocast_state(device_type):
+    return (
+        torch.is_autocast_enabled(device_type),
+        torch.get_autocast_dtype(device_type),
+        torch.is_autocast_cache_enabled(),
+        _get_autocast_nesting(),
+    )
 
 
 @contextlib.contextmanager
@@ -3325,6 +3344,70 @@ class CUDACtxManagerTests(torch._dynamo.test_case.TestCase):
 
 @skipIfNotPy312
 class ComprehensionGeneratorTests(torch._dynamo.test_case.TestCase):
+    @parametrize("nested", [False, True])
+    @parametrize("kind", ["created", "suspended", "plain", "exit", "delegated"])
+    def test_comprehension_generator_lifetime(self, device, nested, kind):
+        class Keeper:
+            def __init__(self, events):
+                self.events = events
+
+            def __del__(self):
+                self.events.append("deleted")
+
+        def delayed(x, events):
+            events.append("yield")
+            yield x
+            events.append("unreachable")
+            yield x + 1
+
+        def keep(x, keeper):
+            yield x
+
+        def on_close(x, events):
+            try:
+                yield x
+            except GeneratorExit:
+                ctx = torch.no_grad()
+                events.append((ctx, ctx))
+
+        def delegate(x, events):
+            yield from on_close(x, events)
+
+        def fn(x, xs, events):
+            if kind in ("created", "suspended"):
+                gen = keep(x, Keeper(events))
+            elif kind == "delegated":
+                gen = delegate(x, events)
+            elif kind == "exit":
+                gen = on_close(x, events)
+            else:
+                gen = delayed(x, events)
+            first = x if kind == "created" else next(gen)
+            del gen
+            ys = [t * 2 if t.sum() > 0 else t for t in xs]
+            return first.sin() + sum(ys)
+
+        x = torch.ones(4, device=device, requires_grad=True)
+        backend = EagerAndRecordGraphs()
+        compiled = torch.compile(fn, backend=backend)
+        counts = []
+        with torch._dynamo.config.patch(nested_graph_breaks=nested):
+            for _ in range(2):
+                events = []
+                self.assertEqual(compiled(x, [x, -x], events), x.sin() + x)
+                if kind in ("exit", "delegated"):
+                    ((ctx, alias),) = events
+                    self.assertIsInstance(ctx, torch.no_grad)
+                    self.assertIs(ctx, alias)
+                else:
+                    self.assertEqual(
+                        events, ["yield"] if kind == "plain" else ["deleted"]
+                    )
+                self.assertTrue(torch.is_grad_enabled())
+                counts.append(len(backend.graphs))
+        self.assertEqual(bool(counts[0]), kind == "plain")
+        self.assertEqual(counts[0], counts[1])
+
     @torch._dynamo.config.patch(nested_graph_breaks=True)
     @parametrize("caller", [False, True])
     @parametrize("retained", [False, True])
@@ -3547,6 +3630,704 @@ class ComprehensionGeneratorTests(torch._dynamo.test_case.TestCase):
             torch.compile(fn, backend=backend, fullgraph=True)(x, [x], state)
         self.assertEqual(state, {"flag": 0})
         self.assertEqual(len(backend.graphs), 0)
+
+
+def _compile_and_record(fn, **kwargs):
+    backend = EagerAndRecordGraphs()
+    return torch.compile(fn, backend=backend, **kwargs), backend
+
+
+class AutocastContextTests(torch._dynamo.test_case.TestCase):
+    def _require_bf16(self):
+        if (
+            self.device_type in ("cuda", "xpu")
+            and not torch.get_device_module(self.device_type).is_bf16_supported()
+        ):
+            self.skipTest("requires bfloat16 support")
+
+    @parametrize("hop", ["while", "scan", "map", "associative_scan", "switch"])
+    def test_autocast_first_entry_in_control_flow(self, device, hop):
+        from torch import _higher_order_ops as hops
+
+        ctx = torch.autocast(self.device_type, enabled=False)
+
+        def add(x, y):
+            with ctx:
+                return x + y
+
+        def body(i, y):
+            return i + 1, add(y, y)
+
+        def step(carry, y):
+            return add(carry, y), add(y, y)
+
+        def fn(x):
+            if hop == "while":
+                init = (x.new_zeros(()), x)
+                return torch.while_loop(lambda i, y: i < 1, body, init)[1]
+            if hop == "switch":
+                return hops.switch(
+                    x.new_zeros((), dtype=torch.int64), (add, add), (x, x)
+                )
+            if hop == "map":
+                return hops.map(lambda y: add(y, y), x)
+            if hop == "scan":
+                return hops.scan(step, x[0], x)[1]
+            return hops.associative_scan(add, x, 0)
+
+        x = torch.ones(4, 3, device=device)
+        expected = x.cumsum(0) if hop == "associative_scan" else x + x
+        compiled = torch.compile(fn, backend="eager", fullgraph=True)
+        self.assertEqual(compiled(x), expected)
+        if hop == "switch":
+            self.assertEqual(ctx.prev, torch.is_autocast_enabled(self.device_type))
+
+    def test_autocast_cond_target_rollback(self, device):
+        self._require_bf16()
+        ctx = torch.autocast(self.device_type, dtype=torch.bfloat16)
+
+        def left(x):
+            ctx.fast_dtype = torch.float16
+            with ctx:
+                y = (x @ x).float()
+            ctx.fast_dtype = torch.bfloat16
+            return y
+
+        def right(x):
+            with ctx:
+                return (x @ x).float()
+
+        def fn(x, pred):
+            before = ctx.fast_dtype
+            y = torch.cond(pred, left, right, (x,))
+            with ctx:
+                return y, x @ x, before, ctx.fast_dtype
+
+        x = torch.full((4, 4), 1 + 2**-9, device=device)
+        compiled = torch.compile(fn, backend="eager", fullgraph=True)
+        for pred in (False, True):
+            y, z, before, after = compiled(x, torch.tensor(pred, device=device))
+            self.assertEqual((before, after, z.dtype), (torch.bfloat16,) * 3)
+            self.assertEqual(y, (left if pred else right)(x))
+            self.assertEqual(z.float(), right(x))
+
+    @torch._dynamo.config.patch(nested_graph_breaks=False)
+    def test_constant_getter_package_owner(self, device):
+        self._require_bf16()
+        package = types.ModuleType("autocast_context")
+        module = types.ModuleType("autocast_context.provider")
+        package.provider = module
+        package.ROOT_CTX = torch.autocast(self.device_type, dtype=torch.float16)
+        module.ROOT_CTX = torch.autocast(self.device_type, dtype=torch.bfloat16)
+        exec("def get_context(): return ROOT_CTX", vars(module))
+        torch.compiler.assume_constant_result(module.get_context)
+        self.enterContext(
+            mock.patch.dict(
+                sys.modules, {package.__name__: package, module.__name__: module}
+            )
+        )
+
+        def fn(value):
+            ctx = module.get_context()
+            with ctx:
+                result = value @ value.T
+            return result, ctx
+
+        value = torch.ones(3, 4, device=device)
+        compiled, backend = _compile_and_record(fn, fullgraph=True)
+        for _ in range(2):
+            actual, ctx = compiled(value)
+            self.assertIs(actual.dtype, torch.bfloat16)
+            self.assertIs(ctx, module.ROOT_CTX)
+        self.assertEqual(len(backend.graphs), 1)
+        self.assertFalse(hasattr(package.ROOT_CTX, "prev"))
+
+    @parametrize("hop", ["cond", "checkpoint"])
+    def test_autocast_first_entry_in_hop(self, device, hop):
+        ctx = torch.autocast(self.device_type, cache_enabled=False)
+
+        def body(x):
+            with ctx as entered:
+                return x.sin() + int(entered.prev)
+
+        def fn(x):
+            if hop == "cond":
+                return torch.cond(x.sum() > 0, body, body, (x,))
+            return checkpoint(body, x, use_reentrant=False)
+
+        compiled, backend = _compile_and_record(fn, fullgraph=True)
+        with torch.autocast(self.device_type, enabled=False, cache_enabled=True):
+            before = _autocast_state(self.device_type)
+            for sign in (1, -1, 1):
+                x = torch.full((4,), float(sign), device=device, requires_grad=True)
+                y = compiled(x)
+                self.assertEqual(y, x.sin())
+                self.assertEqual(torch.autograd.grad(y.sum(), x)[0], x.cos())
+                self.assertEqual(_autocast_state(self.device_type), before)
+                self.assertEqual(
+                    (ctx.prev, ctx.prev_fastdtype, ctx.prev_cache_enabled), before[:3]
+                )
+            self.assertEqual(len(backend.graphs), 2)
+
+    @parametrize("decorated", [False, True])
+    @torch._dynamo.config.patch(capture_scalar_outputs=False, nested_graph_breaks=True)
+    def test_autocast_graph_break_reuses_graphs(self, device, decorated):
+        self._require_bf16()
+        ctx = torch.autocast(self.device_type, dtype=torch.bfloat16)
+
+        @ctx
+        def helper(x):
+            y = x.sin()
+            return (y + y.sum().item()) @ x
+
+        def fn(x):
+            if decorated:
+                return helper(x).cos(), ctx
+            with ctx as entered:
+                y = x.sin()
+                torch._dynamo.graph_break()
+                return y @ x, entered
+
+        x = torch.ones(4, 4, device=device)
+        compiled, backend = _compile_and_record(fn)
+        before = _autocast_state(self.device_type)
+        counts = []
+        for _ in range(2):
+            y, entered = compiled(x)
+            self.assertEqual(y, fn(x)[0])
+            self.assertIs(y.dtype, torch.bfloat16)
+            self.assertIs(entered, ctx)
+            self.assertEqual(_autocast_state(self.device_type), before)
+            counts.append(len(backend.graphs))
+        self.assertGreaterEqual(counts[0], 2)
+        self.assertEqual(counts[0], counts[1])
+
+    @parametrize("fullgraph", [False, True])
+    @parametrize("reason", ["mutation", "symbolic", "target_change"])
+    def test_autocast_pending_target_fallback(self, device, fullgraph, reason):
+        def fn(x, ctx, unsafe):
+            if reason == "symbolic":
+                ctx._enabled = x.shape[0] > 2 if unsafe else False
+            with ctx as entered:
+                result = x @ x.T
+                if unsafe and reason == "mutation":
+                    ctx.prev_cache_enabled = False
+                if unsafe and reason == "target_change":
+                    ctx._enabled = True
+                    torch._dynamo.graph_break()
+                    result = result + x @ x.T
+            return result, entered, torch.is_autocast_cache_enabled()
+
+        compiled, backend = _compile_and_record(fn, fullgraph=fullgraph, dynamic=True)
+        x = torch.ones(3, 5, device=device)
+        for unsafe in (True, False, False):
+            ctx = torch.autocast(self.device_type, enabled=False)
+            with torch.autocast(self.device_type, enabled=False, cache_enabled=True):
+                if unsafe and fullgraph:
+                    message = {
+                        "mutation": "saved autocast state",
+                        "symbolic": "Nonconstant sourced autocast target",
+                        "target_change": "graph_break",
+                    }[reason]
+                    with self.assertRaisesRegex(torch._dynamo.exc.Unsupported, message):
+                        compiled(x, ctx, unsafe)
+                    self.assertTrue(torch.is_autocast_cache_enabled())
+                else:
+                    result, entered, cache = compiled(x, ctx, unsafe)
+                    self.assertIs(entered, ctx)
+                    self.assertEqual(cache, not (unsafe and reason == "mutation"))
+                    self.assertEqual(cache, torch.is_autocast_cache_enabled())
+                    ref = torch.autocast(self.device_type, enabled=False)
+                    self.assertEqual(result, fn(x, ref, unsafe)[0])
+            self.assertEqual(len(backend.graphs), 0 if unsafe else 1)
+
+    @parametrize("constant", [False, True])
+    def test_autocast_reentrant_source(self, device, constant):
+        fixed = torch.autocast(self.device_type)
+
+        @torch.compiler.assume_constant_result
+        def get_ctx():
+            return fixed
+
+        def fn(x, outer, inner):
+            outer = get_ctx() if constant else outer
+            with outer as a, inner as b:
+                return x.sin(), a, b, a.prev, b.prev
+
+        compiled, backend = _compile_and_record(fn, fullgraph=True)
+        x = torch.ones(4, device=device)
+        with torch.autocast(self.device_type, enabled=False):
+            for alias in (False, True, False):
+                inner = fixed if alias else torch.autocast(self.device_type)
+                if alias:
+                    with self.assertRaisesRegex(
+                        torch._dynamo.exc.Unsupported, "Reentrant sourced autocast"
+                    ):
+                        compiled(x, fixed, inner)
+                else:
+                    y, a, b, prev_a, prev_b = compiled(x, fixed, inner)
+                    self.assertEqual(y, x.sin())
+                    self.assertIs(a, fixed)
+                    self.assertIs(b, inner)
+                    self.assertEqual((prev_a, prev_b), (False, True))
+                self.assertFalse(torch.is_autocast_enabled(self.device_type))
+        self.assertEqual(len(backend.graphs), 1)
+
+    @parametrize("hop", ["cond", "checkpoint"])
+    @parametrize("source", ["global", "local", "constant"])
+    @torch._dynamo.config.patch(nested_graph_breaks=False)
+    def test_autocast_saved_state_hop_alias(self, device, hop, source):
+        self._require_bf16()
+        ctx = torch.autocast(
+            self.device_type, dtype=torch.bfloat16, cache_enabled=False
+        )
+        holder = AutocastHolder(ctx)
+
+        @torch.compiler.assume_constant_result
+        def get_ctx():
+            return ctx
+
+        def fn(x, local):
+            if source == "constant":
+                local = get_ctx()
+            elif source == "global":
+                local = _autocast_ctx
+            dtype = local.fast_dtype
+
+            def body(x):
+                with holder.ctx:
+                    return x @ x
+
+            if hop == "cond":
+                result = torch.cond(x.sum() > 0, body, body, (x,))
+            else:
+                result = checkpoint(body, x, use_reentrant=False)
+            return result, dtype, holder.ctx
+
+        compiled, backend = _compile_and_record(fn, fullgraph=True)
+        x = torch.ones(4, 4, device=device, requires_grad=True)
+        with mock.patch(__name__ + "._autocast_ctx", ctx):
+            before = _autocast_state(self.device_type)
+            for dtype in (torch.bfloat16, torch.float16):
+                if dtype != ctx.fast_dtype:
+                    holder.ctx = torch.autocast(self.device_type, dtype=dtype)
+                with holder.ctx:
+                    pass
+                state = vars(holder.ctx).copy()
+                for _ in range(2):
+                    y, original, escaped = compiled(x, ctx)
+                    self.assertIs(original, ctx.fast_dtype)
+                    self.assertIs(escaped, holder.ctx)
+                    self.assertIs(y.dtype, dtype)
+                    self.assertEqual(y, (x @ x).to(dtype))
+                    self.assertEqual(torch.autograd.grad(y.sum(), x)[0], 8 * x)
+                    self.assertEqual(vars(holder.ctx), state)
+                    self.assertEqual(_autocast_state(self.device_type), before)
+            self.assertEqual(len(backend.graphs), 2)
+
+    @parametrize("field", ["prev_cache_enabled", "prev", "prev_fastdtype", None])
+    @torch._dynamo.config.patch(nested_graph_breaks=False)
+    def test_nested_autocast_saved_state_guard(self, device, field):
+        with torch.autocast(self.device_type, enabled=False, cache_enabled=True):
+            ctx = torch.autocast(self.device_type, enabled=False)
+            with ctx:
+                pass
+            holder = AutocastHolder(ctx)
+            initial = vars(ctx).copy()
+            ambient = _autocast_state(self.device_type)
+
+            def inner(value):
+                with ctx:
+                    return value.sin()
+
+            def body(value):
+                holder.flag = False
+                result = checkpoint(inner, value, use_reentrant=False)
+                holder.flag = field is not None
+                with ctx:
+                    return result + 1
+
+            def fn(value):
+                return torch.cond(value.sum() > 0, body, body, (value,))
+
+            compiled, backend = _compile_and_record(fn, fullgraph=True)
+            value = torch.ones(
+                4, device=device, dtype=torch.float64, requires_grad=True
+            )
+            if field is not None:
+                for _ in range(2):
+                    actual = compiled(value)
+                    self.assertEqual(actual, value.sin() + 1)
+                    self.assertEqual(
+                        torch.autograd.grad(actual.sum(), value)[0], value.cos()
+                    )
+                    self.assertEqual(vars(ctx), initial)
+                    self.assertIs(holder.flag, True)
+                    self.assertEqual(_autocast_state(self.device_type), ambient)
+                self.assertEqual(len(backend.graphs), 1)
+                if field == "prev":
+                    delattr(ctx, field)
+                else:
+                    replacement = 1 if field == "prev_cache_enabled" else torch.float64
+                    setattr(ctx, field, replacement)
+            changed = vars(ctx).copy()
+            with self.assertRaisesRegex(
+                (
+                    torch._dynamo.exc.Unsupported,
+                    torch._dynamo.exc.UncapturedHigherOrderOpError,
+                ),
+                "HOP: (Unsafe|Non-nullified) side effect",
+            ):
+                compiled(value)
+            self.assertEqual(vars(ctx), changed)
+            self.assertIs(holder.flag, True)
+            self.assertEqual(_autocast_state(self.device_type), ambient)
+
+    @parametrize("change", ["pending", "type", "same"])
+    @torch._dynamo.config.patch(nested_graph_breaks=False)
+    def test_autocast_pending_saved_state_hop(self, device, change):
+        with torch.autocast(self.device_type, enabled=False, cache_enabled=True):
+            ctx = torch.autocast(self.device_type, enabled=False)
+            with ctx:
+                pass
+            holder = AutocastHolder(ctx)
+            initial = vars(ctx).copy()
+            ambient = _autocast_state(self.device_type)
+
+            @torch.compiler.assume_constant_result
+            def get_ctx():
+                return ctx
+
+            def fn(value):
+                if change == "pending":
+                    get_ctx().prev_cache_enabled = False
+
+                def body(value):
+                    holder.flag = 1 if change == "type" else True
+                    with holder.ctx:
+                        return value.sin()
+
+                return checkpoint(body, value, use_reentrant=False)
+
+            compiled = torch.compile(fn, backend="eager", fullgraph=True)
+            value = torch.ones(4, device=device, dtype=torch.float64)
+            if change == "same":
+                self.assertEqual(compiled(value), value.sin())
+            else:
+                with self.assertRaisesRegex(
+                    torch._dynamo.exc.Unsupported, "HOP: Non-nullified side effect"
+                ):
+                    compiled(value)
+            self.assertIs(holder.flag, True)
+            self.assertEqual(vars(ctx), initial)
+            self.assertEqual(_autocast_state(self.device_type), ambient)
+
+    @parametrize("read_field", [False, True])
+    def test_autocast_hop_region(self, device, read_field):
+        self._require_bf16()
+
+        @torch.compiler.nested_compile_region
+        def region(holder, x):
+            if read_field:
+                return x.to(holder.ctx.fast_dtype)
+
+            def body(x):
+                with holder.ctx:
+                    return x @ x
+
+            return checkpoint(body, x, use_reentrant=False)
+
+        def fn(value, left, right):
+            with left.ctx:
+                value = value + 1
+            with right.ctx:
+                value = value + 1
+            return region(left, value), region(right, value)
+
+        x = torch.ones(4, 4, device=device)
+        holders = [
+            AutocastHolder(torch.autocast(self.device_type, dtype=d))
+            for d in (torch.bfloat16, torch.float16)
+        ]
+        compiled, backend = _compile_and_record(fn, fullgraph=True)
+        for dtype in (torch.float16, torch.bfloat16, torch.bfloat16):
+            holders[1].ctx.fast_dtype = dtype
+            actual = compiled(x, *holders)
+            self.assertEqual(actual, fn(x, *holders))
+            self.assertEqual(tuple(t.dtype for t in actual), (torch.bfloat16, dtype))
+        self.assertEqual(len(backend.graphs), 2)
+
+    @parametrize("hop", ["cond", "checkpoint"])
+    @torch._dynamo.config.patch(nested_graph_breaks=False)
+    def test_autocast_hop_exception(self, device, hop):
+        before = _autocast_state(self.device_type)
+        with (
+            torch.autocast(
+                self.device_type,
+                dtype=torch.bfloat16,
+                enabled=False,
+                cache_enabled=True,
+            ),
+            torch.autocast(self.device_type, enabled=False, cache_enabled=True),
+        ):
+            ctx = torch.autocast(
+                self.device_type, dtype=torch.float16, cache_enabled=False
+            )
+            with ctx:
+                pass
+            initial = vars(ctx).copy()
+            ambient = _autocast_state(self.device_type)
+
+            def body(value):
+                with ctx:
+                    return torch.linalg.inv(value)
+
+            def fn(value):
+                if hop == "cond":
+                    return torch.cond(value.sum() > 0, body, body, (value,))
+                return checkpoint(body, value, use_reentrant=False)
+
+            good = torch.eye(2, device=device)
+            singular = torch.ones_like(good)
+            compiled, backend = _compile_and_record(fn, fullgraph=True)
+            for sign in (1, -1):
+                self.assertEqual(compiled(sign * good), sign * good)
+                with self.assertRaisesRegex(torch.linalg.LinAlgError, "singular"):
+                    compiled(sign * singular)
+                self.assertEqual(_autocast_state(self.device_type), ambient)
+                self.assertEqual(vars(ctx), initial)
+            self.assertEqual(len(backend.graphs), 1)
+        self.assertEqual(_autocast_state(self.device_type), before)
+
+    def test_autocast_checkpoint_effect_only_region(self, device):
+        ctx = torch.autocast(self.device_type)
+
+        def body(value):
+            with ctx:
+                value.add_(1)
+            return value.sin()
+
+        def fn(value):
+            return checkpoint(body, value, use_reentrant=False)
+
+        compiled, backend = _compile_and_record(fn, fullgraph=True)
+        for _ in range(3):
+            value = torch.zeros(4, device=device)
+            self.assertEqual(compiled(value), torch.ones_like(value).sin())
+            self.assertEqual(value, torch.ones_like(value))
+        self.assertEqual(len(backend.graphs), 2)
+
+
+class ComprehensionContextTests(torch._dynamo.test_case.TestCase):
+    @skipIfNotPy312
+    @parametrize("nested", [False, True])
+    @parametrize(
+        "context", ["nullcontext", "autocast", "cpu_autocast", "cuda_autocast"]
+    )
+    def test_comprehension_sourced_context(self, device, nested, context):
+        def body(x, ctx, xs):
+            alias = t = ctx
+            ys = [t * 2 if t.sum() > 0 else t for t in xs]
+            with alias as entered:
+                state = (
+                    ()
+                    if context == "nullcontext"
+                    else (ctx.prev, ctx.prev_fastdtype, ctx.prev_cache_enabled)
+                )
+                return x.sin() + sum(ys), ctx, alias, t, entered, type(entered), state
+
+        def fn(x, ctx, xs):
+            return body(x, ctx, xs)
+
+        def make_context():
+            if context == "nullcontext":
+                return contextlib.nullcontext()
+            if context == "autocast":
+                return torch.autocast(self.device_type)
+            amp = torch.cpu.amp if context == "cpu_autocast" else torch.cuda.amp
+            with self.assertWarns(FutureWarning):
+                return amp.autocast(enabled=False)
+
+        x = torch.ones(4, device=device)
+        xs = [x, -x]
+        compiled, backend = _compile_and_record(fn if nested else body)
+        before = _autocast_state(self.device_type)
+        counts = []
+        first = make_context()
+        with torch._dynamo.config.patch(nested_graph_breaks=nested):
+            for ctx in (first, first, make_context()):
+                expected = body(x, make_context(), xs)
+                actual = compiled(x, ctx, xs)
+                self.assertEqual(actual[0], expected[0])
+                self.assertEqual(actual[5:], expected[5:])
+                for value in actual[1:4]:
+                    self.assertIs(value, ctx)
+                self.assertIs(actual[4], None if context == "nullcontext" else ctx)
+                if context != "nullcontext":
+                    self.assertEqual(
+                        (ctx.prev, ctx.prev_fastdtype, ctx.prev_cache_enabled),
+                        actual[6],
+                    )
+                self.assertEqual(_autocast_state(self.device_type), before)
+                counts.append(len(backend.graphs))
+        self.assertGreater(counts[0], 0)
+        self.assertEqual(counts, [counts[0]] * 3)
+
+    @skipIfNotPy312
+    @parametrize("nested", [False, True])
+    @parametrize(
+        "field",
+        ["prev_cache_enabled", "prev_fastdtype", "prev", "device", "dict", "object"],
+    )
+    def test_comprehension_autocast_saved_state_mutation(self, device, nested, field):
+        device_type = self.device_type
+        other = "cuda" if device_type == "cpu" else "cpu"
+        dtype = torch.get_autocast_dtype(device_type)
+        value = {
+            "prev_cache_enabled": False,
+            "prev_fastdtype": (
+                torch.float16 if dtype != torch.float16 else torch.bfloat16
+            ),
+            "prev": True,
+            "device": other,
+        }.get(field)
+
+        def fn(x, ctx, xs, mutate):
+            prefix = x.sin()
+            ys = [t * 2 if t.sum() > 0 else t for t in xs]
+            with ctx as entered:
+                if not mutate:
+                    ctx.prev_cache_enabled = ctx.prev_cache_enabled
+                elif field == "dict":
+                    ctx.__dict__["prev_cache_enabled"] = False
+                elif field == "object":
+                    object.__setattr__(ctx, "prev_cache_enabled", False)
+                else:
+                    setattr(entered, field, value)
+                result = prefix + sum(ys)
+            return result, entered, torch.is_autocast_enabled(device_type)
+
+        def invoke(f, mutate):
+            ctx = torch.autocast(self.device_type, enabled=False)
+            with (
+                torch.autocast(other, enabled=False),
+                torch.autocast(self.device_type, enabled=False, cache_enabled=True),
+            ):
+                result, entered, enabled = f(x, ctx, xs, mutate)
+                self.assertIs(entered, ctx)
+                # torch.compile restores dispatch keys on return, so compare
+                # the enabled bit at the context exit inside fn.
+                if f is compiled:
+                    self.assertFalse(torch.is_autocast_enabled(self.device_type))
+                return (
+                    result,
+                    vars(ctx),
+                    enabled,
+                    _autocast_state(self.device_type)[1:],
+                    _autocast_state(other),
+                )
+
+        x = torch.ones(4, device=device, dtype=torch.float64)
+        xs = [x, -x]
+        compiled, backend = _compile_and_record(fn)
+        counts = []
+        with torch._dynamo.config.patch(nested_graph_breaks=nested):
+            for mutate in (True, False, False):
+                self.assertEqual(invoke(compiled, mutate), invoke(fn, mutate))
+                counts.append(len(backend.graphs))
+        self.assertGreater(counts[0], 0)
+        self.assertGreater(counts[1], counts[0])
+        self.assertEqual(counts[1], counts[2])
+
+    @skipIfNotPy312
+    @parametrize("nested", [False, True])
+    @parametrize("active", [False, True])
+    def test_comprehension_autocast_saved_state_break(self, device, nested, active):
+        def fn(x, ctx, xs):
+            if not active:
+                ys = [t * 2 if t.sum() > 0 else t for t in xs]
+            with ctx as entered:
+                if active:
+                    ys = [t * 2 if t.sum() > 0 else t for t in xs]
+                ctx.prev_cache_enabled = False
+                result = x.sin() + sum(ys)
+                if not active:
+                    torch._dynamo.graph_break()
+            return result, entered
+
+        x = torch.ones(4, device=device)
+        ctx = torch.autocast(self.device_type, enabled=False)
+        backend = EagerAndRecordGraphs()
+        with (
+            torch._dynamo.config.patch(nested_graph_breaks=nested),
+            torch.autocast(self.device_type, enabled=False, cache_enabled=True),
+        ):
+            result, entered = torch.compile(fn, backend=backend)(x, ctx, [x, -x])
+            self.assertEqual(result, x.sin() + x)
+            self.assertIs(entered, ctx)
+            self.assertFalse(torch.is_autocast_cache_enabled())
+            self.assertFalse(ctx.prev_cache_enabled)
+        self.assertEqual(len(backend.graphs), int(active))
+
+    @skipIfNotPy312
+    @parametrize("nested", [False, True])
+    @parametrize("payload_kind", ["none", "object", "list"])
+    def test_comprehension_unused_input_guards(self, device, nested, payload_kind):
+        def fn(x, xs, payload):
+            prefix = x.sin()
+            ys = [t * 2 if t.sum() > 0 else t for t in xs]
+            return prefix + sum(ys), payload
+
+        x = torch.ones(4, device=device, dtype=torch.float64)
+        xs = [torch.ones_like(x), -torch.ones_like(x)]
+        payload = {"none": None, "object": object(), "list": []}[payload_kind]
+        compiled, backend = _compile_and_record(fn)
+        with torch._dynamo.config.patch(nested_graph_breaks=nested):
+            for arg in (1, payload, payload):
+                actual = compiled(x, xs, arg)
+                self.assertEqual(actual[0], fn(x, xs, arg)[0])
+                self.assertIs(actual[1], arg)
+        prefix_graphs = [
+            gm
+            for gm in backend.graphs
+            if any(node.target == "sin" for node in gm.graph.nodes)
+        ]
+        self.assertEqual(len(prefix_graphs), 1)
+
+    @skipIfNotPy312
+    @parametrize("nested", [False, True])
+    @parametrize("dead", [False, True])
+    def test_comprehension_context_liveness(self, device, nested, dead):
+        class Holder:
+            pass
+
+        def fn(x, xs, unsafe):
+            if dead:
+                holder = Holder()
+                holder.ctx = torch.no_grad()
+                del holder
+            ctx = torch.set_grad_enabled(False) if unsafe else None
+            ys = [t * 2 if t.sum() > 0 else t for t in xs]
+            result = x.sin() + sum(ys), torch.is_grad_enabled()
+            if ctx is not None:
+                ctx.__exit__(None, None, None)
+            return result
+
+        x = torch.ones(4, device=device, dtype=torch.float64, requires_grad=True)
+        xs = [torch.ones_like(x), -torch.ones_like(x)]
+        compiled, backend = _compile_and_record(fn)
+        counts = []
+        with torch._dynamo.config.patch(nested_graph_breaks=nested):
+            for unsafe in (True, False, False):
+                actual = compiled(x, xs, unsafe)
+                self.assertEqual(actual, fn(x, xs, unsafe))
+                self.assertEqual(actual[0].requires_grad, not unsafe)
+                self.assertEqual(actual[1], not unsafe)
+                self.assertTrue(torch.is_grad_enabled())
+                counts.append(len(backend.graphs))
+        self.assertEqual(counts[0], 0)
+        self.assertGreater(counts[1], 0)
+        self.assertEqual(counts[1], counts[2])
 
 
 class CtxManagerTestsDevice(torch._dynamo.test_case.TestCase):
@@ -5053,7 +5834,9 @@ class GraphModule(torch.nn.Module):
 
 instantiate_parametrized_tests(CtxManagerTests)
 instantiate_parametrized_tests(ContextlibContextManagerTests)
+instantiate_device_type_tests(AutocastContextTests, globals(), allow_xpu=True)
 instantiate_device_type_tests(ComprehensionGeneratorTests, globals(), allow_xpu=True)
+instantiate_device_type_tests(ComprehensionContextTests, globals(), allow_xpu=True)
 instantiate_device_type_tests(
     CtxManagerTestsDevice, globals(), except_for=("cpu",), allow_xpu=True
 )
