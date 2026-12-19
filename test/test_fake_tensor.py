@@ -3129,6 +3129,38 @@ class TestFakeTensorDevice(_TestFakeTensorHelpers, TestCase):
                     )
 
     @onlyAccelerator
+    @parametrize("cpp", [False, True])
+    @parametrize("shape", [(), (2,)])
+    def test_fill_tensor_mixed_device(self, device, cpp, shape):
+        device_pairs = [("cpu", device), (device, "cpu")]
+        devices = self.get_all_devices()
+        if len(devices) > 1:
+            device_pairs.append((device, devices[1]))
+
+        ops = (aten.fill.Tensor, aten.fill_.Tensor)
+        with torch._dynamo.config.patch(use_cpp_fake_tensor=cpp), FakeTensorMode():
+            for op, (dst, src) in itertools.product(ops, device_pairs):
+                with self.subTest(op=op, dst=dst, src=src):
+                    destination = torch.empty(shape, device=dst)
+                    value = torch.tensor(1.0, device=src)
+                    result = op(destination, value)
+                    self.assertEqual(result.device, destination.device)
+                    self.assertTrue(is_fake_tensor(result))
+
+    @parametrize("cpp", [False, True])
+    @parametrize("shape", [(), (2,)])
+    def test_fill_tensor_mixed_device_rejects_meta_value(self, device, cpp, shape):
+        with torch._dynamo.config.patch(use_cpp_fake_tensor=cpp), FakeTensorMode():
+            for op in (aten.fill.Tensor, aten.fill_.Tensor):
+                with self.subTest(op=op):
+                    destination = torch.empty(shape, device=device)
+                    value = torch.empty((), device="meta")
+                    with self.assertRaisesRegex(
+                        FakeTensorDeviceMismatchError, f"{destination.device} and meta!"
+                    ):
+                        op(destination, value)
+
+    @onlyAccelerator
     @parametrize("reverse", [False, True])
     @parametrize("constant", [False, True])
     def test_zero_dim(self, device, reverse, constant):

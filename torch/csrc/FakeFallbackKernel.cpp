@@ -1443,8 +1443,24 @@ void fakeFallback(
       schema.name() == "aten::_foreach_copy" && schema.overload_name().empty();
   const bool allows_meta =
       schema.name() == "aten::add_" && schema.overload_name() == "Tensor";
+  const bool scalar_fill = schema.overload_name() == "Tensor" &&
+      (schema.name() == "aten::fill" || schema.name() == "aten::fill_") &&
+      (*stack)[arguments_begin + 1].toTensor().dim() == 0;
   const auto _find_common_device =
       [&](bool resolve) -> std::optional<c10::Device> {
+    // A scalar fill value never determines the device, even for a 0-d CPU self.
+    if (scalar_fill) {
+      const auto& dst = input_devices.front().first;
+      const auto& value = input_devices.back().first;
+      // A meta value has no data to materialize on a real destination.
+      if (value.is_meta() && !dst.is_meta()) {
+        if (!resolve) {
+          return std::nullopt;
+        }
+        fake_raise_device_mismatch(op, dst, value);
+      }
+      return dst;
+    }
     std::optional<c10::Device> common_device;
     bool common_is_cpu_zero_dim = false;
     for (const auto& [input_device, is_cpu_zero_dim] : input_devices) {
