@@ -195,9 +195,8 @@ Eager functions follow a few rules:
   differentiable.
 - On replay, they run on the capture device and under the grad, autocast and
   inference mode active at replay, not at capture.
-- With `enable_annotations` or `check_input_liveness`, annotation scopes and
-  dispatch modes entered inside the capture must not stay open across them.
-  `check_input_liveness` does not check their arguments.
+- With `enable_annotations`, annotation scopes entered inside the capture must
+  not stay open across them. `check_input_liveness` also checks their arguments.
 - They must be called on the capture stream. Join side streams back into it
   before each call and before the capture ends, e.g.
   `torch.cuda.current_stream().wait_stream(side)`, and fork them again after
