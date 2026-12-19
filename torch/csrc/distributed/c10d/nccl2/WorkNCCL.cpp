@@ -300,8 +300,9 @@ void WorkNCCL::waitFor(const std::vector<c10::intrusive_ptr<WorkNCCL>>& works) {
   }
 }
 
-void WorkNCCL::setSequenceNumber(uint64_t seq) {
+void WorkNCCL::setSequenceNumber(uint64_t seq, bool is_p2p) {
   state_->seq = seq;
+  state_->isP2P = is_p2p;
 }
 
 void WorkNCCL::setOwnedEphemeralTimeout(std::chrono::milliseconds timeout) {
@@ -409,7 +410,8 @@ void WorkNCCL::synchronizeInternal() {
       state_->comm->getSize(),
       "wait",
       state_->comm->getRank(),
-      state_->seq);
+      state_->seq,
+      state_->isP2P);
 
   // Make the current stream wait for the end event recorded on the work's
   // stream, ordering subsequent current-stream ops after this collective.

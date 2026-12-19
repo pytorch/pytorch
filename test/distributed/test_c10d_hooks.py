@@ -1,11 +1,15 @@
 # Owner(s): ["oncall: distributed"]
 
+from types import SimpleNamespace
+from typing import Any, cast
 from unittest import mock
 
 import torch
 import torch.distributed as dist
 from torch._C._distributed_c10d import HookOpName
 from torch.distributed._hooks.collective_annotations import (
+    _nccl_collective_metadata,
+    CollectiveMetadata,
     register_collective_annotation_hooks,
     unregister_collective_annotation_hooks,
 )
@@ -16,7 +20,11 @@ from torch.testing._internal.common_distributed import (
     requires_accelerator_dist_backend,
     skip_if_lt_x_gpu,
 )
-from torch.testing._internal.common_utils import HardwareClassification, run_tests
+from torch.testing._internal.common_utils import (
+    HardwareClassification,
+    run_tests,
+    TestCase,
+)
 
 
 # The annotation hooks only register on NCCL groups; let them hook these Gloo groups.
@@ -332,6 +340,100 @@ class TestProcessGroupHooksAccelerator(
 instantiate_device_type_tests(
     TestProcessGroupHooksAccelerator, globals(), except_for="cpu", allow_xpu=True
 )
+
+
+class TestCollectiveAnnotationP2PMetadata(TestCase):
+    hw_classification = HardwareClassification.GENERIC
+
+    def test_p2p_collective_annotation_metadata_with_p2p_sequence(self) -> None:
+        recorded_calls: list[tuple[int, bool, object]] = []
+
+        class _FakeP2PGroup:
+            def __init__(self, seq_by_pair: dict[tuple[int, bool], int]) -> None:
+                self._seq = seq_by_pair
+
+            def _get_p2p_sequence_number(
+                self, peer: int, *, is_send: bool, device: object = None
+            ) -> int | None:
+                recorded_calls.append((peer, is_send, device))
+                return self._seq.get((peer, is_send))
+
+        group_fields: CollectiveMetadata = {
+            "Group size": 2,
+            "Process Group Name": "pp0",
+            "Process Group Ranks": "[0, 4]",
+        }
+        tensor = torch.ones(4)
+
+        def _make_args(
+            op: HookOpName,
+            root: int,
+            inputs: list[torch.Tensor],
+            outputs: list[torch.Tensor],
+        ) -> Any:
+            return SimpleNamespace(
+                name=op,
+                input_tensors=inputs,
+                output_tensors=outputs,
+                root=root,
+                async_op=True,
+            )
+
+        supported_pg = cast(
+            dist.ProcessGroup, _FakeP2PGroup({(1, True): 2, (0, False): 5})
+        )
+        unsupported_pg = cast(dist.ProcessGroup, _FakeP2PGroup({}))
+
+        with mock.patch(
+            "torch.distributed._hooks.collective_annotations.get_global_rank",
+            side_effect=lambda _g, r: 4 if r == 1 else 0,
+        ):
+            send_meta = _nccl_collective_metadata(
+                supported_pg,
+                group_fields,
+                _make_args(HookOpName.SEND, 1, [tensor], []),
+            )
+            recv_meta = _nccl_collective_metadata(
+                supported_pg,
+                group_fields,
+                _make_args(HookOpName.RECV, 0, [], [tensor]),
+            )
+            none_meta = _nccl_collective_metadata(
+                unsupported_pg,
+                group_fields,
+                _make_args(HookOpName.SEND, 1, [tensor], []),
+            )
+            anysrc_meta = _nccl_collective_metadata(
+                unsupported_pg,
+                group_fields,
+                _make_args(HookOpName.RECV, -1, [], [tensor]),
+            )
+            oob_meta = _nccl_collective_metadata(
+                unsupported_pg,
+                group_fields,
+                _make_args(HookOpName.SEND, 2, [tensor], []),
+            )
+
+        self.assertEqual(send_meta["Collective name"], "send")
+        self.assertEqual(send_meta["Dst Rank"], 4)
+        self.assertEqual(send_meta["Seq"], 3)
+        self.assertEqual(recv_meta["Collective name"], "recv")
+        self.assertEqual(recv_meta["Src Rank"], 0)
+        self.assertEqual(recv_meta["Seq"], 6)
+        self.assertNotIn("Seq", none_meta)
+        for bad_meta, bad_root in ((anysrc_meta, -1), (oob_meta, 2)):
+            self.assertEqual(bad_meta["Rank"], bad_root)
+            self.assertNotIn("Seq", bad_meta)
+            self.assertNotIn("Dst Rank", bad_meta)
+            self.assertNotIn("Src Rank", bad_meta)
+        self.assertEqual(
+            recorded_calls,
+            [
+                (1, True, torch.device("cpu")),
+                (0, False, torch.device("cpu")),
+                (1, True, torch.device("cpu")),
+            ],
+        )
 
 
 if __name__ == "__main__":

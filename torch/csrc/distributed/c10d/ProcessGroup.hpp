@@ -1213,7 +1213,17 @@ class TORCH_API ProcessGroup : public torch::CustomClassHolder {
       const MergeOptions& opts,
       const int& size);
 
+  // Queries the backend for `deviceType` (or the default backend when omitted),
+  // returning nullopt if no matching backend is registered or unsupported.
+  virtual std::optional<uint64_t> getP2PSequenceNumber(
+      int peer,
+      bool isSend,
+      std::optional<c10::DeviceType> deviceType = std::nullopt) const;
+
  protected:
+  // Non-throwing lookup used by getBackend() and getP2PSequenceNumber().
+  c10::intrusive_ptr<Backend> tryGetBackend(
+      std::optional<c10::DeviceType> deviceType = std::nullopt) const;
   // Implementations of this interface need to call this to setup
   // appropriate logging etc.
   void init();
