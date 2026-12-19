@@ -3033,6 +3033,102 @@ class TestOptimRenewed(TestCase):
                         tracker.pop_check_set(dc["max_exp_avg_sq"], self)
                 self.assertTrue(tracker.all_popped())
 
+    @optims(
+        [o for o in optim_db if o.optim_cls.__name__ in ["Adam", "AdamW"]],
+        dtypes=[torch.float32],
+    )
+    def test_fused_tensor_betas_matches_float_betas(self, device, dtype, optim_info):
+        if _get_device_type(device) not in optim_info.supports_fused_on:
+            self.skipTest(f"{device} is not supported for fused")
+        optim_cls = optim_info.optim_cls
+        is_cpu = _get_device_type(device) == "cpu"
+        betas_devs = [device] if is_cpu else [device, "cpu"]
+        # bf16 states take the mixed-precision kernel, which only CUDA has
+        bf16s = [False, True] if _get_device_type(device) == "cuda" else [False]
+        is_mps = _get_device_type(device) == "mps"
+        betas_dtypes = [torch.float32] if is_mps else [torch.float32, torch.float64]
+        optim_inputs = optim_info.optim_inputs_func(device=device)
+        configs = product(optim_inputs, betas_devs, betas_dtypes, bf16s)
+        for optim_input, betas_dev, betas_dtype, bf16 in configs:
+            kwargs = {**optim_input.kwargs, "fused": True}
+            if kwargs.get("capturable", False) and is_cpu:
+                continue
+            betas = kwargs.pop("betas", (0.8, 0.95))
+            to = {"device": betas_dev, "dtype": betas_dtype}
+            betas = tuple(torch.tensor(float(b), **to) for b in betas)
+            float_betas = tuple(b.item() for b in betas)
+
+            params = [torch.randn(10, 5, device=device, dtype=dtype) for _ in range(2)]
+            params_t = [p.clone() for p in params]
+            optimizer = optim_cls(params, betas=float_betas, **kwargs)
+            optimizer_t = optim_cls(params_t, betas=betas, **kwargs)
+            if bf16:
+                optimizer.register_step_pre_hook(_bf16_state_init_hook)
+                optimizer_t.register_step_pre_hook(_bf16_state_init_hook)
+            for _ in range(5):
+                for p, p_t in zip(params, params_t):
+                    p.grad = torch.randn_like(p)
+                    p_t.grad = p.grad.clone()
+                optimizer.step()
+                # A float lr must stay on CPU even with a default accelerator.
+                with torch.device(device):
+                    optimizer_t.step()
+                self.assertEqual(params_t, params)
+                for p, p_t in zip(params, params_t):
+                    self.assertEqual(optimizer_t.state[p_t], optimizer.state[p])
+
+    @parametrize("adamw", [False, True])
+    @parametrize("amsgrad", [False, True])
+    @parametrize("cpu_betas", [False, True])
+    @dtypes(torch.float16, torch.bfloat16, torch.float32)
+    def test_fused_tensor_betas_cpu_scalars(
+        self, device, dtype, adamw, amsgrad, cpu_betas
+    ):
+        op = torch.ops.aten._fused_adamw_ if adamw else torch.ops.aten._fused_adam_
+        if _get_device_type(device) not in ("cpu", "cuda", "mps"):
+            self.skipTest("No fused Adam tensor_lr_betas kernel on this device")
+        # Call the overload directly because the optimizer extracts CPU betas in Python.
+        lr = torch.tensor([0.125], dtype=dtype, device="cpu")
+        betas = [
+            torch.tensor([b], dtype=dtype, device="cpu")
+            if cpu_betas
+            else torch.tensor(b, dtype=torch.float32, device=device)
+            for b in (0.75, 0.875)
+        ]
+        p = torch.ones(4, dtype=torch.float32, device=device)
+        args = (
+            [p],
+            [torch.full_like(p, 0.5)],
+            [torch.zeros_like(p)],
+            [torch.zeros_like(p)],
+            [torch.zeros_like(p)] if amsgrad else [],
+            [torch.ones((), dtype=torch.float32, device=device)],
+        )
+        ref = deepcopy(args)
+        kwargs = dict(weight_decay=0.01, eps=1e-8, amsgrad=amsgrad, maximize=False)
+        op.default(*ref, lr=0.125, beta1=0.75, beta2=0.875, **kwargs)
+        op.tensor_lr_betas(*args, lr=lr, beta1=betas[0], beta2=betas[1], **kwargs)
+        self.assertEqual(args, ref)
+
+    @parametrize("index", [0, 1])
+    @optims(
+        [o for o in optim_db if o.optim_cls in (torch.optim.Adam, torch.optim.AdamW)],
+        dtypes=[torch.float32],
+    )
+    def test_fused_tensor_betas_invalid_group(self, device, dtype, optim_info, index):
+        if _get_device_type(device) not in optim_info.supports_fused_on:
+            self.skipTest(f"{device} is not supported for fused")
+        param = torch.ones(2, device=device, dtype=dtype)
+        param.grad = torch.ones_like(param)
+        betas = [torch.tensor(b, device=device) for b in (0.9, 0.99)]
+        betas[index] = torch.tensor([0.5, 0.75], device=device)
+        group = {"params": [param], "betas": tuple(betas)}
+        opt = optim_info.optim_cls([group], fused=True)
+        with self.assertRaisesRegex(
+            ValueError, f"Tensor beta{index + 1} must be 1-element"
+        ):
+            opt.step()
+
     @parametrize("dtype", [torch.float32])
     def test_step_iteration(self, device, dtype):
         def _get_model_and_input_tensor(device, dtype):
