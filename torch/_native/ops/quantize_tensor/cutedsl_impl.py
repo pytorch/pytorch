@@ -2,6 +2,7 @@
 
 import torch
 from torch.utils._quantize_tensor_validation import (
+    _get_quant_block_size,
     _get_quant_format,
     _quantize_tensor_dual_validate_inputs,
     _quantize_tensor_validate_inputs,
@@ -9,7 +10,6 @@ from torch.utils._quantize_tensor_validation import (
 )
 
 from ... import cutedsl_utils as cu
-from .blockscaled_tma.blockscaled_tma_layout import _get_quant_block_size
 from .utils import _device_capability
 
 
