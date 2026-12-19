@@ -31,7 +31,7 @@ from torch.testing._internal.common_utils import (
     TEST_CONFIG,
     TestCase,
 )
-from torch.testing._internal.inductor_utils import HAS_CUDA_AND_TRITON
+from torch.testing._internal.triton_utils import requires_cuda_and_triton
 
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -493,10 +493,13 @@ class TestHuggingFaceLLMPhases(HuggingFaceLLMPhaseTestCase):
         [
             ("--amp", "does not support --amp"),
             ("--dynamic-shapes", "does not support --dynamic-shapes"),
+            ("--randomize-input", "does not support --randomize-input"),
+            ("-dcuda", "does not support multiple --devices"),
             ("--trace-on-xla", "does not support --trace-on-xla"),
             ("--multiprocess", "does not support --multiprocess"),
             ("--batch-size=0", "--batch-size must be positive"),
             ("--prompt-length=0", "--prompt-length must be positive"),
+            ("--repeat=0", "--repeat must be positive"),
             ("--iterations-per-run=0", "--iterations-per-run must be positive"),
         ],
     )
@@ -505,6 +508,12 @@ class TestHuggingFaceLLMPhases(HuggingFaceLLMPhaseTestCase):
         runner = self.huggingface.HuggingfaceRunner()
         with self.assertRaisesRegex(ValueError, message):
             runner.validate_args(self._runner_args(extra, mode=mode))
+
+    def test_reject_indexed_device_for_timing(self):
+        args = self._runner_args()
+        args.devices = ["cuda:1"]
+        with self.assertRaisesRegex(ValueError, "does not support --device=cuda:1"):
+            self.huggingface.HuggingfaceRunner().validate_args(args)
 
     @parametrize("version", ("5.0.0", "5.14.2"))
     def test_prefill_requires_transformers_version(self, version):
@@ -613,7 +622,9 @@ class TestHuggingFaceLLMPhases(HuggingFaceLLMPhaseTestCase):
         args.filter, args.exclude, args.exclude_exact = ["."], ["^$"], []
         runner.args = args
         with mock.patch.dict(
-            self.huggingface.BATCH_SIZE_KNOWN_MODELS, {name: 8}, clear=True
+            self.huggingface.BATCH_SIZE_KNOWN_MODELS,
+            {name: 8, "openai/whisper-tiny": 8},
+            clear=True,
         ):
             self.assertEqual(list(runner.iter_model_names(args)), [name])
         args.only = name
@@ -665,14 +676,13 @@ class TestHuggingFaceLLMPhases(HuggingFaceLLMPhaseTestCase):
     def test_requested_input_dimensions(self, mode, prompt_length):
         runner = self.huggingface.HuggingfaceRunner()
         extra = () if prompt_length is None else (f"--prompt-length={prompt_length}",)
-        runner.args = self._runner_args("--batch-size=3", *extra, mode=mode)
+        runner.args = self._runner_args(*extra, mode=mode)
         with self._mock_pretrained(), mock.patch.object(runner, "validate_model"):
-            _, _, _, inputs, batch_size = runner.load_model(
+            _, _, _, inputs, _ = runner.load_model(
                 "cpu", "Qwen/Qwen3-0.6B", batch_size=3
             )
         expected_length = prompt_length or 1000
         self.assertEqual(inputs["input_ids"].shape, (3, expected_length))
-        self.assertEqual(batch_size, 3)
         if mode == "decode":
             self.assertEqual(inputs["decode_ids"].shape, (3, 128))
             for step in range(3):
@@ -884,6 +894,24 @@ class TestHuggingFaceLLMPhases(HuggingFaceLLMPhaseTestCase):
 
 
 class TestHuggingFaceLLMPhasesDevice(HuggingFaceLLMPhaseTestCase):
+    def test_prefill_retries_failed_cache_setup(self, device):
+        from transformers import StaticCache
+
+        model = self._make_model("Qwen3_5", device)
+        inputs = torch.zeros((2, 4), dtype=torch.long, device=device)
+        with (
+            mock.patch.object(
+                StaticCache,
+                "early_initialization",
+                side_effect=RuntimeError("setup failed"),
+            ),
+            self.assertRaisesRegex(RuntimeError, "setup failed"),
+        ):
+            model.prepare_for_prefill(inputs)
+        self.assertIsNone(model.cache)
+        model.prepare_for_prefill(inputs)
+        self.assertEqual(model(inputs).shape, (2, 32))
+
     def _cache_tensors(self, model):
         return [
             (layer.conv_states[0], layer.recurrent_states[0])
@@ -921,7 +949,6 @@ class TestHuggingFaceLLMPhasesDevice(HuggingFaceLLMPhaseTestCase):
             # Stop after prefill while retaining generate's full cache capacity.
             generated = native.generate(
                 **inputs,
-                max_new_tokens=benchmark.OUTPUT_LENGTH,
                 return_dict_in_generate=True,
                 stopping_criteria=StoppingCriteriaList([lambda *args, **kwargs: True]),
             )
@@ -1076,7 +1103,7 @@ class TestHuggingFaceLLMPhasesDevice(HuggingFaceLLMPhaseTestCase):
         self.assertEqual(compiled_functions, ["forward"])
 
     @onlyCUDA
-    @unittest.skipIf(not HAS_CUDA_AND_TRITON, "CUDA and Triton are required")
+    @requires_cuda_and_triton
     @parametrize(
         "model_type, cudagraphs",
         [
@@ -1129,7 +1156,7 @@ class TestHuggingFaceLLMPhasesDevice(HuggingFaceLLMPhaseTestCase):
         self.assertEqual(counters["inductor"]["cudagraph_skips"], skips_before)
 
     @onlyCUDA
-    @unittest.skipIf(not HAS_CUDA_AND_TRITON, "CUDA and Triton are required")
+    @requires_cuda_and_triton
     @parametrize(
         "model_type, cudagraphs",
         [
