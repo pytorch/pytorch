@@ -1,5 +1,6 @@
 # mypy: allow-untyped-defs
 import dataclasses
+import sys
 from collections.abc import Callable, Mapping, Sequence
 from enum import Enum
 from functools import partial
@@ -48,7 +49,50 @@ FLEX_GEMM_OP_ALIASES = {
     torch.nn.functional.grouped_mm: torch.ops.aten._grouped_mm.default,
     torch._grouped_mm: torch.ops.aten._grouped_mm.default,
 }
-_SUPPORTED_BACKENDS = {"NVGEMM", "QUACK", "TRITON"}
+_SUPPORTED_BACKENDS = {"AUTO", "NVGEMM", "QUACK", "TRITON"}
+
+
+def _is_windows() -> bool:
+    return sys.platform == "win32"
+
+
+def resolve_flex_gemm_backend(
+    body_gemm_op: torch._ops.OpOverload,
+    args: Sequence[Any],
+    kernel_options: Mapping[str, Any],
+) -> str:
+    """Resolve ``"AUTO"`` to ``"QUACK"`` or ``"TRITON"``, leaving explicit backends unchanged."""
+    backend = kernel_options.get("backend", "TRITON")
+    if backend != "AUTO":
+        return backend
+    if body_gemm_op is torch.ops.aten._scaled_mm_v2.default:
+        return "QUACK"
+    spec = FLEX_GEMM_OP_SPECS.get(body_gemm_op)
+    mat1 = (
+        args[spec.mat1_index]
+        if spec is not None and spec.mat1_index < len(args)
+        else None
+    )
+    device = (
+        mat1.device
+        if isinstance(mat1, torch.Tensor)
+        else mat1.get_device_or_error()
+        if hasattr(mat1, "get_device_or_error")
+        else None
+    )
+    if (
+        device is None
+        or _is_windows()
+        or torch.version.hip is not None
+        or device.type != "cuda"
+        or not torch.cuda.is_available()
+    ):
+        return "TRITON"
+    try:
+        major = torch.cuda.get_device_capability(device)[0]
+    except AssertionError:
+        return "TRITON"
+    return "QUACK" if major >= 9 else "TRITON"
 
 
 _SUPPORTED_FLEX_GEMM_OP_NAMES = "/".join(
@@ -441,7 +485,7 @@ def flex_gemm_scaled_mm(
     kernel_options: dict[str, Any],
 ) -> Any:
     """Normalize the public scaled-mm call without allowing an unfused fallback."""
-    if kernel_options.get("backend", "TRITON") != "QUACK":
+    if kernel_options.get("backend", "TRITON") not in ("AUTO", "QUACK"):
         raise NotImplementedError("FlexGEMM F.scaled_mm requires backend='QUACK'")
     if len(gemm_args) != 4:
         raise RuntimeError(
@@ -710,21 +754,28 @@ def flex_gemm_proxy_torch_dispatch_mode(
         def tracing_body_fn(*flat_body_args):
             return body_fn(*flat_body_args)
 
+        body_gemm_op = flex_gemm_body_gemm_op(gemm_op, kwargs)
+        effective_backend = resolve_flex_gemm_backend(
+            body_gemm_op, flat_args, kernel_options
+        )
+        effective_options = (
+            kernel_options
+            if effective_backend == kernel_options.get("backend")
+            else {**kernel_options, "backend": effective_backend}
+        )
         body_graph = reenter_make_fx(
             tracing_body_fn,
             subgraph_decomp_table=flex_gemm_body_decomposition_table(
-                kernel_options, proxy_mode.decomposition_table
+                effective_options, proxy_mode.decomposition_table
             ),
         )(*flat_args)
-        if kernel_options.get("backend") == "QUACK":
-            apply_flex_gemm_body_graph_passes(
-                body_graph, flex_gemm_body_gemm_op(gemm_op, kwargs)
-            )
+        if effective_backend == "QUACK":
+            apply_flex_gemm_body_graph_passes(body_graph, body_gemm_op)
         _, body_graph_name = unique_graph_id(proxy_mode, prefix="flex_gemm_body_graph")
         proxy_mode.tracer.root.register_module(body_graph_name, body_graph)
         proxy_args = pytree.tree_map(
             proxy_mode.tracer.unwrap_proxy,
-            (gemm_op, body_graph, flat_args, kwargs, kernel_options),
+            (gemm_op, body_graph, flat_args, kwargs, effective_options),
         )
         out_proxy = proxy_mode.tracer.create_proxy(
             "call_function",

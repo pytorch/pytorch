@@ -31,7 +31,7 @@ These variables configure the `nccl`, `nccl-lazy` and `nccl-legacy` backends. Ea
 * - ``TORCH_NCCL_CUDA_EVENT_CACHE``
   - **All NCCL backends.** Whether to reuse CUDA events through a cache instead of creating and destroying them per collective. Destroying a CUDA event while the CUDA global lock is held can hang. Default: ``1``.
 * - ``TORCH_NCCL_USE_TENSOR_REGISTER_ALLOCATOR_HOOK``
-  - **nccl-legacy only.** If set to ``1``, register CUDA caching allocator hooks so that allocated and freed segments are registered and deregistered with all NCCL communicators. Default: ``0``.
+  - **All NCCL backends.** If set to ``1``, default-pool segments are registered and deregistered with every communicator on their device. Ignored when ``expandable_segments`` is enabled. ``nccl`` and ``nccl-lazy`` always register segments of private MemPools, including CUDA graph pools, and read the flag once when the allocator hook is first initialized. For these two backends, invalid or empty values disable default-pool registration with a warning. Default: ``0``.
 * - ``TORCH_NCCL_SHOW_EAGER_INIT_P2P_SERIALIZATION_WARNING``
   - **nccl-legacy only.** Whether to warn that point-to-point operations are serialized when the communicator is eagerly initialized. Default: ``1``.
 * - ``TORCH_NCCL_DESYNC_DEBUG``
@@ -81,5 +81,5 @@ These variables configure the `nccl`, `nccl-lazy` and `nccl-legacy` backends. Ea
 * - ``TORCH_NCCL2_RECONFIGURE_SHRINK_GROW``
   - **`nccl` and `nccl-lazy` only.** If set to ``1``, ``reconfigure`` uses NCCL's shrink/grow fast path (NCCL 2.29 or later) when NCCL's rank order matches c10d's; otherwise it creates a new communicator. Set the same value on every rank. Default: ``0``.
 * - ``TORCH_NCCL_COMM_BORROW_DRAIN_TIMEOUT_MILSEC``
-  - **`nccl` and `nccl-lazy` only.** Maximum time in milliseconds (``0`` to ``86400000``) that communicator teardown or reconfigure waits for active host communicator borrows (for example, in-flight NCCL EP operations) to release before abandoning the communicator to avoid use-after-free. ``0`` abandons immediately if any borrow is held. An abandoned communicator leaks until process exit and disallows the shrink path in ``reconfigure``. Default: ``5000``.
+  - **`nccl2` and `nccl-lazy` only.** Maximum time in milliseconds (``0`` to ``86400000``) that communicator teardown or ``reconfigure`` waits for active host communicator borrows (for example, in-flight NCCL EP operations) to release before abandoning the communicator to avoid use-after-free. ``0`` abandons immediately if any borrow is held. When a borrow does not drain in time, ``nccl2`` clears ``nccl_comm_``, resets its reconfigure handle (``uuid = -1``), detaches memory hooks, and leaks the communicator until process exit instead of calling native destroy/revoke/abort. If a ``reconfigure`` shrink/grow quorum (``TORCH_NCCL2_RECONFIGURE_SHRINK_GROW=1``) was already formed before the borrow failed to drain, ``reconfigure`` raises instead of shrinking; subsequent handle re-collection observes ``uuid = -1`` and recovers. Default: ``5000``.
 ```
