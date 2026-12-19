@@ -597,19 +597,17 @@ try:
                 # wish to prove. So, we just return.
                 return None
 
-            # Here, we use "QF_NRA" logic for the solver:
-            #   "Quantifier-free Non-linear Real Arithmetic".
-            #
-            # Most of the guards expressions have:
-            #   1. arithmetic between integer and reals
-            #   2. no quantifiers
-            #   3. potentially non-linear.
-            #
-            # Although there's also "QF_NIRA" (mixed integer-real arithmetic),
-            # "QF_NRA" seems to work better on 'dynamo/test_dynamic_shapes.py'.
-            solver = z3.SolverFor("QF_NRA")
-            # Set a timeout for finding a solution.
-            solver.set(timeout=translation_validation_timeout())
+            # Eliminating equalities can settle floor divisions on its own.
+            # With a short timeout, cancelling qfnra after substitution can
+            # leave no time to retry modulo guards on the original goal.
+            timeout = translation_validation_timeout()
+            cap_ms = 250
+            first = z3.Tactic("solve-eqs")
+            if timeout == 0 or timeout >= cap_ms:
+                first_timeout = min(cap_ms, timeout // 2) if timeout else cap_ms
+                first = z3.TryFor(z3.Then(first, "qfnra"), first_timeout)
+            solver = z3.OrElse(z3.Then(first, "fail-if-undecided"), "qfnra").solver()
+            solver.set(timeout=timeout)
 
             # Add all the assertions to the solver.
             for assertion in self._assertions:
