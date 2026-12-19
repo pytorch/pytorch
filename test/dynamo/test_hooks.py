@@ -16,7 +16,11 @@ from torch.testing._internal.common_device_type import (
     onlyAccelerator,
     preserves_device_selection,
 )
-from torch.testing._internal.common_utils import HardwareClassification
+from torch.testing._internal.common_utils import (
+    HardwareClassification,
+    instantiate_parametrized_tests,
+    parametrize,
+)
 from torch.utils.hooks import RemovableHandle
 
 
@@ -44,6 +48,7 @@ class ClassWithVal:
         self.val = val
 
 
+@instantiate_parametrized_tests
 class HooksTests(torch._dynamo.test_case.TestCase):
     hw_classification = HardwareClassification.GENERIC
 
@@ -88,6 +93,109 @@ class HooksTests(torch._dynamo.test_case.TestCase):
         v.backward(torch.tensor([1.0, 2.0, 3.0]))
         self.assertEqual(v.grad, torch.tensor([3.0, 6.0, 9.0]))
         self.assertEqual(cnts.frame_count, 1)
+
+    @parametrize("backend", ["eager", "aot_eager"])
+    @parametrize("hook_method", ["register_hook", "register_post_accumulate_grad_hook"])
+    def test_register_hook_remove_without_requires_grad(self, backend, hook_method):
+        def fn(x):
+            getattr(x, hook_method)(lambda grad: grad).remove()
+            return x * 2
+
+        x = torch.ones(3)
+        with self.assertRaises(RuntimeError) as eager:
+            fn(x)
+        with self.assertRaises(RuntimeError) as compiled:
+            torch.compile(fn, backend=backend)(x)
+        self.assertEqual(str(compiled.exception), str(eager.exception))
+
+    @parametrize("no_grad", [False, True])
+    def test_register_hook_remove_fullgraph(self, no_grad):
+        def fn(x):
+            with torch.no_grad() if no_grad else contextlib.nullcontext():
+                x.register_hook(lambda grad: grad * 2).remove()
+            return x * 2
+
+        x = torch.ones(3, requires_grad=True)
+        cnt = torch._dynamo.testing.CompileCounter()
+        result = torch.compile(fn, backend=cnt, fullgraph=True)(x)
+        self.assertEqual(result, fn(x))
+        result.sum().backward()
+        self.assertEqual(x.grad, torch.full_like(x, 2))
+        self.assertEqual(cnt.frame_count, 1)
+
+    def test_register_hook_remove_after_input_requires_grad_change(self):
+        def fn(x):
+            x.requires_grad_(False)
+            x.register_hook(lambda grad: grad).remove()
+            return x * 2
+
+        with self.assertRaises(RuntimeError) as eager:
+            fn(torch.ones(3, requires_grad=True))
+        with self.assertRaises(RuntimeError) as compiled:
+            torch.compile(fn, backend="eager")(torch.ones(3, requires_grad=True))
+        self.assertEqual(str(compiled.exception), str(eager.exception))
+
+    @parametrize("change", ["detach", "no_grad", "intermediate"])
+    @parametrize("hook_method", ["register_hook", "register_post_accumulate_grad_hook"])
+    def test_register_hook_remove_after_grad_change(self, change, hook_method):
+        def fn(x):
+            if change == "no_grad":
+                with torch.no_grad():
+                    target = x * 2
+            else:
+                target = x.detach()
+                if change == "intermediate":
+                    target.requires_grad_()
+                    target.requires_grad_(False)
+
+            try:
+                getattr(target, hook_method)(lambda grad: grad).remove()
+            except RuntimeError as error:
+                return x * 2, str(error)
+            return x * 3, None
+
+        x = torch.ones(3, requires_grad=True)
+        expected, eager_message = fn(x)
+        cnt = torch._dynamo.testing.CompileCounter()
+        result, message = torch.compile(fn, backend=cnt, fullgraph=True)(x)
+        self.assertIsNotNone(message)
+        self.assertEqual(message, eager_message)
+        self.assertEqual(result, expected)
+        self.assertEqual(cnt.frame_count, 1)
+
+    def test_register_hook_remove_after_alias_gains_requires_grad(self):
+        def fn(x, y):
+            alias = x.contiguous()
+            alias.add_(y)
+            x.register_hook(lambda grad: grad * 2).remove()
+            return x * 2
+
+        y = torch.ones(3, requires_grad=True)
+        compiled = torch.compile(fn, backend="eager", fullgraph=True)
+        self.assertEqual(compiled(torch.ones(3), y), fn(torch.ones(3), y))
+
+    @parametrize("first_requires_grad", [False, True])
+    @parametrize("hook_method", ["register_hook", "register_post_accumulate_grad_hook"])
+    def test_register_hook_remove_caught_exception_recompile(
+        self, first_requires_grad, hook_method
+    ):
+        def fn(x):
+            try:
+                getattr(x, hook_method)(lambda grad: grad).remove()
+            except RuntimeError as error:
+                return x * 2, str(error)
+            return x * 3, ""
+
+        cnt = torch._dynamo.testing.CompileCounter()
+        compiled = torch.compile(fn, backend=cnt, fullgraph=True)
+        for requires_grad, expected_frame_count in (
+            (first_requires_grad, 1),
+            (not first_requires_grad, 2),
+            (first_requires_grad, 2),
+        ):
+            x = torch.ones(3, requires_grad=requires_grad)
+            self.assertEqual(compiled(x), fn(x))
+            self.assertEqual(cnt.frame_count, expected_frame_count)
 
     def test_tensor_register_hook_multi_handle_return(self):
         def fn(x, y, z):
