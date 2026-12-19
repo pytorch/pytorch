@@ -385,6 +385,11 @@ def log_sigmoid_backward(grad_output: Tensor, self: Tensor, buffer: Tensor) -> T
 @register_decomposition(aten.ldexp)
 @out_wrapper()
 def ldexp(self: Tensor, other: Tensor) -> Tensor:
+    if self.dtype in (torch.float16, torch.bfloat16) and (
+        utils.is_integer_dtype(other.dtype) or utils.is_boolean_dtype(other.dtype)
+    ):
+        two_tensor = self.new_full((), 2.0, dtype=torch.float32)
+        return (self * torch.pow(two_tensor, other)).to(self.dtype)
     two_dtype = (
         torch.float32
         if utils.is_integer_dtype(self.dtype) or utils.is_boolean_dtype(self.dtype)

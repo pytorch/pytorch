@@ -1568,7 +1568,7 @@ static inline Tensor _pow2(const Tensor& self, const Tensor& other) {
   const auto self_dtype = self.scalar_type();
   // All integral types are promoted to float32
   if (isIntegralType(self_dtype, true) || self_dtype == kFloat) {
-      return at::pow(2.0, other);
+    return at::full({}, 2.0, self.options().dtype(kFloat)).pow(other);
   }
   // For double and reduced floating types do regular type promotion
   return at::full({}, 2.0, self.options()).pow(other);
@@ -1593,10 +1593,17 @@ Tensor& ldexp_out(const Tensor& self, const Tensor& other, Tensor& result) {
               "ldexp can't be cast to the desired output type ", result.scalar_type());
 
   if (isIntegralType(other.scalar_type(), /*includeBool=*/true) &&
-      isFloatingType(self.scalar_type()) &&
-      result.scalar_type() == self.scalar_type() &&
-      ldexp_stub.is_device_supported(self.device().type())) {
-    return _ldexp_int_exponent(self, other, result);
+      isFloatingType(self.scalar_type())) {
+    if (result.scalar_type() == self.scalar_type() &&
+        ldexp_stub.is_device_supported(self.device().type())) {
+      return _ldexp_int_exponent(self, other, result);
+    }
+    if (self.scalar_type() == kHalf || self.scalar_type() == kBFloat16) {
+      // Compute 2**other in float32 so reduced-precision exponents (e.g. fp16
+      // subnormals down to e=-23) do not overflow before scaling self.
+      auto pow2 = at::full({}, 2.0, self.options().dtype(kFloat)).pow(other);
+      return at::mul_out(result, self, pow2);
+    }
   }
 
   return at::mul_out(result, self, _pow2(self, other));
@@ -1604,10 +1611,15 @@ Tensor& ldexp_out(const Tensor& self, const Tensor& other, Tensor& result) {
 
 Tensor ldexp(const Tensor& self, const Tensor& other) {
   if (isIntegralType(other.scalar_type(), /*includeBool=*/true) &&
-      isFloatingType(self.scalar_type()) &&
-      ldexp_stub.is_device_supported(self.device().type())) {
-    Tensor result = at::empty_like(self);
-    return _ldexp_int_exponent(self, other, result);
+      isFloatingType(self.scalar_type())) {
+    if (ldexp_stub.is_device_supported(self.device().type())) {
+      Tensor result = at::empty_like(self);
+      return _ldexp_int_exponent(self, other, result);
+    }
+    if (self.scalar_type() == kHalf || self.scalar_type() == kBFloat16) {
+      auto pow2 = at::full({}, 2.0, self.options().dtype(kFloat)).pow(other);
+      return at::mul(self, pow2).to(self.scalar_type());
+    }
   }
 
   return at::mul(self, _pow2(self, other));
