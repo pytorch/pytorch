@@ -11,6 +11,8 @@
 
 #include <fmt/format.h>
 
+#include <algorithm>
+
 namespace libkineto {
 
 static constexpr bool matchingOrder(int idx = 0) {
@@ -39,10 +41,16 @@ std::array<ActivityType, activityTypeCount> activityTypes() {
 }
 
 std::array<ActivityType, defaultActivityTypeCount> defaultActivityTypes() {
+  constexpr int kOptionalStart =
+      static_cast<int>(ActivityType::OPTIONAL_ACTIVITY_TYPE_START);
   std::array<ActivityType, defaultActivityTypeCount> res{};
-  for (int i = 0; i < defaultActivityTypeCount; i++) {
+  for (int i = 0; i < kOptionalStart; i++) {
     res[i] = _activityTypeNames[i].type;
   }
+  std::copy(
+      kDefaultOptionalActivityTypes.begin(),
+      kDefaultOptionalActivityTypes.end(),
+      res.begin() + kOptionalStart);
   return res;
 }
 
