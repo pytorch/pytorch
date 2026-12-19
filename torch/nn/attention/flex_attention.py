@@ -1517,10 +1517,11 @@ class BlockMask:
         return 100 * (1 - dense_ratio)
 
     def to_dense(self) -> Tensor:
-        """Returns a dense block that is equivalent to the block mask."""
-        num_kv_blocks = _cdiv(self.seq_lengths[1], self.BLOCK_SIZE[1])
+        """Returns an int32 block-level tensor of shape (*batch_dims, kv_indices.shape[-2],
+        ceil(seq_lengths[1] / BLOCK_SIZE[1])), 1 where a KV block is computed (partial or full)."""
+        kv_num_cols = _cdiv(self.seq_lengths[1], self.BLOCK_SIZE[1])
         partial_dense = _ordered_to_dense(
-            self.kv_num_blocks, self.kv_indices, num_kv_blocks
+            self.kv_num_blocks, self.kv_indices, kv_num_cols
         )
         if self.full_kv_num_blocks is not None:
             if self.full_kv_indices is None:
@@ -1529,7 +1530,7 @@ class BlockMask:
             return partial_dense | _ordered_to_dense(
                 self.full_kv_num_blocks,
                 self.full_kv_indices,
-                num_kv_blocks,
+                kv_num_cols,
             )
         return partial_dense
 
