@@ -1369,12 +1369,20 @@ class LocalGeneratorObjectVariable(VariableTracker):
         code: types.CodeType,
         f_globals: dict[str, Any],
         inline_tracer: "InliningGeneratorInstructionTranslator",
+        gi_name: VariableTracker | None = None,
+        gi_qualname: VariableTracker | None = None,
+        iterator_type: type | None = None,
         **kwargs: Any,
     ) -> None:
         super().__init__(**kwargs)
         self.code = code
         self.f_globals = f_globals
         self.inline_tracer = inline_tracer
+        # make_gen copies these off the function when the generator is created.
+        # None when its names are not modeled.
+        self.gi_name = gi_name
+        self.gi_qualname = gi_qualname
+        self.iterator_type = iterator_type
         self.remaining_items: list[VariableTracker] = []
         self.frame = FrameVariable(inline_tracer)  # noqa: RVT001
         inline_tracer.output.track_generator(self)
@@ -1736,12 +1744,66 @@ class LocalGeneratorObjectVariable(VariableTracker):
             return ConstantVariable.create(None)
         return self.frame
 
+    def _unmodeled_name(self, tx: "InstructionTranslatorBase", name: str) -> Never:
+        if self.iterator_type is not None:
+            typ = self.iterator_type
+            prefix = "" if typ.__module__ == "builtins" else typ.__module__ + "."
+            raise_attribute_error(
+                tx, f"'{prefix}{typ.__name__}' object has no attribute '{name}'"
+            )
+        # Skips the frame: an ordinary graph break rebuilds a live generator as
+        # a plain iterator, which has no names to read or set.
+        unimplemented(
+            gb_type="Unmodeled generator name",
+            context=str(self),
+            explanation="Dynamo does not know this generator's __name__ and "
+            "__qualname__: it implements a polyfill or was created outside the "
+            "compiled region.",
+            hints=[
+                "Read or set the generator name outside the compiled region.",
+                *graph_break_hints.SUPPORTABLE,
+            ],
+            skip_frame=True,
+            preserve_skip_frame_after_inline=True,
+        )
+
+    def _gen_get_name(self, tx: "InstructionTranslatorBase") -> VariableTracker:
+        if self.gi_name is None:
+            self._unmodeled_name(tx, "__name__")
+        pending = load_pending_mutation(tx, self, "__name__")
+        return self.gi_name if pending is None else pending
+
+    def _gen_get_qualname(self, tx: "InstructionTranslatorBase") -> VariableTracker:
+        if self.gi_qualname is None:
+            self._unmodeled_name(tx, "__qualname__")
+        pending = load_pending_mutation(tx, self, "__qualname__")
+        return self.gi_qualname if pending is None else pending
+
+    def _gen_set_name(
+        self, tx: "InstructionTranslatorBase", value: "VariableTracker | None"
+    ) -> None:
+        if self.gi_name is None:
+            self._unmodeled_name(tx, "__name__")
+        # gen_set_name words its TypeError as func_set_name does.
+        _set_name(self, tx, value)
+
+    def _gen_set_qualname(
+        self, tx: "InstructionTranslatorBase", value: "VariableTracker | None"
+    ) -> None:
+        if self.gi_qualname is None:
+            self._unmodeled_name(tx, "__qualname__")
+        _set_qualname(self, tx, value)
+
     tp_methods = {
         "send": Method(gen_send),
         "close": Method(gen_close),
         "throw": Method(gen_throw),
     }
-    tp_getset = {"gi_frame": GetSet(_gen_getframe, readonly_setter)}
+    tp_getset = {
+        "gi_frame": GetSet(_gen_getframe, readonly_setter),
+        "__name__": GetSet(_gen_get_name, _gen_set_name),
+        "__qualname__": GetSet(_gen_get_qualname, _gen_set_qualname),
+    }
 
 
 class ContextlibContextManagerLocalGeneratorObjectVariable(
@@ -1834,7 +1896,9 @@ class LocalGeneratorFunctionVariable(BaseUserFunctionVariable):
         tx: "InstructionTranslatorBase",
         args: list[VariableTracker],
         kwargs: dict[str, VariableTracker],
-    ) -> VariableTracker:
+        *,
+        from_generator: bool = False,
+    ) -> LocalGeneratorObjectVariable:
         if isinstance(self.vt, SkipFunctionVariable):
             unimplemented(
                 gb_type="generator function over a skipped function",
@@ -1860,11 +1924,24 @@ class LocalGeneratorFunctionVariable(BaseUserFunctionVariable):
         f_globals = self.vt.get_globals()
 
         inline_tracer.inline_call_()
+        gi_name = gi_qualname = None
+        # A generator that implements a polyfill stands in for an object with
+        # other names or none. It is told apart by the code it runs, so that
+        # what a callback builds inside a polyfill stays the caller's.
+        polyfill = tx.output.polyfill_code_objects.get(id(code))
+        if not from_generator and polyfill is None:
+            from .object_protocol import generic_getattr
+
+            gi_name = generic_getattr(tx, self.vt, "__name__")
+            gi_qualname = generic_getattr(tx, self.vt, "__qualname__")
         # calling a generator returns a generator object
         return self.generator_cls(
             code,
             f_globals,
             inline_tracer,  # type: ignore[arg-type]
+            gi_name=gi_name,
+            gi_qualname=gi_qualname,
+            iterator_type=polyfill[1] if polyfill and not from_generator else None,
             source=self.source,
         )
 
@@ -4308,6 +4385,17 @@ class PolyfilledFunctionVariable(VariableTracker):
                 ),
             )
 
+        code = getattr(self.traceable_fn, "__code__", None)
+        if code is not None:
+            # Embedded iterator types have no generator names. An arbitrary
+            # substitute_in_graph replacement can stand for any return type.
+            iterator_type = (
+                self.fn
+                if isinstance(self.fn, type)
+                and self.fn.__module__ in ("builtins", "itertools")
+                else None
+            )
+            tx.output.track_polyfill(code, iterator_type)
         traceable_function_variable = VariableTracker.build(tx, self.traceable_fn)
         return tx.inline_user_function_return(
             traceable_function_variable,
