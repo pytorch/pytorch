@@ -67,6 +67,7 @@ from torch.testing._internal.common_utils import (
     serialTest,
     skipIfCppFakeTensor,
     skipIfTorchDynamo,
+    slowTest,
     TemporaryDirectoryName,
     TemporaryFileName,
     TEST_DILL,
@@ -1061,6 +1062,8 @@ class TestOldSerialization(TestCase, SerializationMixin):
     def test_serialization_container_filelike(self):
         self._test_serialization_container('filelike', BytesIOContext)
 
+    # Writes a >2 GiB temp file to cover offsets past INT32_MAX, see gh-116861
+    @slowTest
     def test_serialization_offset(self):
         a = torch.randn(5, 5)
         b = torch.randn(1024, 1024, 512, dtype=torch.float32)
