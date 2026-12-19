@@ -24,6 +24,9 @@
 #include <c10/cuda/CUDAGraphsC10Utils.h>
 #include <c10/util/ScopeExit.h>
 #include <rocblas/rocblas.h>
+#if C10_ASAN_ENABLED
+#include <sanitizer/lsan_interface.h>
+#endif
 #endif
 
 /**
@@ -135,6 +138,12 @@ void createCublasLtHandle(cublasLtHandle_t *handle) {
       "Cannot create a hipBLASLt handle while the current stream is being "
       "captured. hipBLASLt handles are created per (thread, stream) on first "
       "use; run a hipBLASLt op on this thread and stream before capture begins.");
+#if C10_ASAN_ENABLED
+  // The leaky pool never destroys its handles, so the device memory
+  // hipblasLtCreate allocates lives until exit. ROCm's ASan tracks device
+  // allocations, so tell LeakSanitizer this is not a leak.
+  __lsan::ScopedDisabler lsan_disabler;
+#endif
   TORCH_CUDABLAS_CHECK(cublasLtCreate(handle));
   // It also zeroes the handle's synchronizer with a hipMemset still queued on
   // the legacy stream; see Note [hipblaslt handles]. The raw call keeps this
