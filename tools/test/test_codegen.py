@@ -14,6 +14,7 @@ from tools.test.codegen_test_utils import gen_register_dispatch_key
 
 # usort: skip
 from torchgen import dest
+from torchgen.aoti.fallback_ops import backend_shim_versions
 from torchgen.api.lazy import LazyIrSchema
 from torchgen.api.python import argument_type_str, PythonSignatureGroup, signature
 from torchgen.api.types import BaseCppType, CppSignatureGroup, DispatcherSignature
@@ -32,6 +33,10 @@ from torchgen.gen import (
     parse_native_yaml_struct,
     static_dispatch,
 )
+from torchgen.gen_aoti_c_shim import (
+    declaration_definition_cache,
+    gen_declaration_and_definition,
+)
 from torchgen.gen_lazy_tensor import validate_shape_inference_header
 from torchgen.model import (
     BackendIndex,
@@ -47,6 +52,36 @@ from torchgen.native_function_generation import add_generated_native_functions
 from torchgen.selective_build.selector import SelectiveBuilder
 from torchgen.static_runtime.generator import ivalue_type_conversion_method
 from torchgen.utils import Target
+
+
+class TestBackendShimVersions(unittest.TestCase):
+    def test_guard_only_new_backend(self) -> None:
+        schema = FunctionSchema.parse(
+            "example(Tensor input, bool flag=False) -> Tensor"
+        )
+        metadata: dict[str, str | dict[str, list[str] | str]] = {
+            "v2": {"new_args": ["flag"], "since": "TORCH_VERSION_2_12_0"}
+        }
+        with (
+            unittest.mock.patch.dict(declaration_definition_cache, clear=True),
+            unittest.mock.patch.dict(
+                backend_shim_versions,
+                {
+                    "aoti_torch_cuda_example": "TORCH_VERSION_2_13_0",
+                    "aoti_torch_cuda_example_v2": "TORCH_VERSION_2_13_0",
+                },
+            ),
+        ):
+            for device in ("cpu", "cuda"):
+                decl, impl = gen_declaration_and_definition(
+                    schema, device, "at::example", metadata
+                )
+                self.assertEqual("TORCH_VERSION_2_12_0" in decl, device == "cpu")
+                self.assertEqual(
+                    decl.count("#if TORCH_FEATURE_VERSION >= TORCH_VERSION_2_13_0"),
+                    2 if device == "cuda" else 0,
+                )
+                self.assertNotIn("TORCH_FEATURE_VERSION", impl)
 
 
 class TestStringView(unittest.TestCase):

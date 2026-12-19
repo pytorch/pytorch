@@ -3,7 +3,8 @@
 GENERATED_SHIMS_VERSION: Ensures that newly added entries (or vN variants) in
 torchgen/aoti/fallback_ops.py carry a "since" key set to the current
 TORCH_VERSION, and that "since" values on already-shipped entries are not
-modified.
+modified. Check the generated C declarations as well so that a new backend
+for an existing op cannot introduce an unguarded symbol.
 """
 
 from __future__ import annotations
@@ -25,6 +26,8 @@ from tools.linter.adapters._stable_shim_utils import (
     LintMessage,
     LintSeverity,
     merge_base_with_main,
+    MULTILINE_MATCHERS,
+    PreprocessorTracker,
     read_file_at_revision,
 )
 
@@ -153,7 +156,11 @@ def _check_one_dict(
                             lineno,
                             "missing-version-on-new-op",
                             f"{label} is newly added; it must include a "
-                            f"'since' key set to {expected_since}.",
+                            f"'since' key set to {expected_since}."
+                            if not filename.endswith(".h")
+                            else f"New shim {label} must be gated at {expected_since}. "
+                            "For a new backend of an existing fallback, set its "
+                            "version in backend_shim_versions.",
                         )
                     )
                 elif not _TORCH_VERSION_PATTERN.match(since):
@@ -193,10 +200,27 @@ def _check_one_dict(
     return messages
 
 
+def _parse_header(src: str) -> dict[str, ParsedOps]:
+    # The full C symbol already includes the backend and variant suffix.
+    symbols: ParsedOps = {}
+    tracker = PreprocessorTracker(MULTILINE_MATCHERS)
+    for line, text in enumerate(src.splitlines(keepends=True), 1):
+        tracker.process_line(text)
+        for name, version in tracker.identifiers_used():
+            if name.startswith("aoti_torch_"):
+                since = None
+                if version is not None:
+                    major, minor, patch = version
+                    since = f"TORCH_VERSION_{major}_{minor}_{patch}"
+                symbols[name] = {1: (since, line)}
+    return {"symbols": symbols}
+
+
 def check_file(filename: str) -> list[LintMessage]:
-    current_dicts = parse_fallback_ops(Path(filename).read_text())
+    parse = _parse_header if filename.endswith(".h") else parse_fallback_ops
+    current_dicts = parse(Path(filename).read_text())
     base_src = _read_at_merge_base(filename)
-    base_dicts = parse_fallback_ops(base_src) if base_src is not None else {}
+    base_dicts = parse(base_src) if base_src is not None else {}
 
     major, minor, patch = get_current_version()
     expected_since = f"TORCH_VERSION_{major}_{minor}_{patch}"
@@ -205,6 +229,13 @@ def check_file(filename: str) -> list[LintMessage]:
     for name, current in current_dicts.items():
         base = base_dicts.get(name, {})
         messages.extend(_check_one_dict(current, base, expected_since, filename))
+        if filename.endswith(".h"):
+            for symbol in sorted(base.keys() - current.keys()):
+                messages.append(
+                    _msg(
+                        filename, 1, "removed-shim", f"Missing released shim {symbol}."
+                    )
+                )
     return messages
 
 

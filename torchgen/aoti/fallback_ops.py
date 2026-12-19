@@ -26,6 +26,11 @@
 # available since torch 2.9. ALL NEWLY ADDED OPS MUST INCLUDE A "since" KEY WITH THE VALUE SET
 # TO THE CURRENT TORCH VERSION (the version when the op was added).
 
+# If a backend adds a kernel for an existing fallback, its exported symbol
+# can be newer than the op. Record only those exceptions by exact C name
+# (including any _vN suffix), leaving older backends' guards unchanged.
+backend_shim_versions: dict[str, str] = {}
+
 inductor_fallback_ops: dict[str, dict[str, str | dict[str, list[str] | str]]] = {
     "aten._adaptive_avg_pool2d_backward.default": {},
     "aten._adaptive_avg_pool2d.default": {},
