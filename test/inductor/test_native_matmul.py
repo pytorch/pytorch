@@ -25,7 +25,10 @@ from torch.testing._internal.common_utils import (
     HardwareClassification,
     parametrize,
     TEST_WITH_ROCM,
+    TEST_XPU,
+    xfailIf,
 )
+from torch.testing._internal.common_xpu import get_xpu_codename, XPUCodename
 from torch.utils._triton import has_triton, has_triton_for_device
 
 
@@ -478,6 +481,8 @@ class TestNativeMatmulRowReduction(TestCase):
             "local_xindex_mask)"
         ).run(code)
 
+    # https://github.com/intel/torch-xpu-ops/issues/6234
+    @xfailIf(TEST_XPU and get_xpu_codename() == XPUCodename.PVC)
     def test_matmul_output_precision(self, device):
         def f(x, weight):
             return (x @ weight).sum(-1)
