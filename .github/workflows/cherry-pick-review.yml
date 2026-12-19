@@ -12,9 +12,11 @@ name: Cherry-pick request review
 #            API, and checks what needs no judgment (trunk PR landed and not
 #            reverted, release PR base, clean cherry-pick, CI). Executes no
 #            pull-request content.
-#   review   the model reads the gate's files OFFLINE (no Bash, no network
-#            besides Bedrock, no GitHub token) and returns a verdict that must
-#            match the JSON schema below.
+#   review   the model reads the gate's files in the OSDC agent sandbox
+#            (pytorch/ci-infra osdc/modules/agent-sandbox), under the manifest
+#            .github/agent-sandbox/cherry-pick-review.yaml: no shell and no
+#            credential. It returns a verdict that must match the JSON schema
+#            below.
 #   publish  validates and neutralizes that verdict, applies the deterministic
 #            checks (trunk PR landed, branch, phase, diff read, ...) in Python,
 #            which can lower `likely_approve` to `needs_info` but never raise a
@@ -117,14 +119,18 @@ jobs:
   review:
     needs: gate
     if: needs.gate.outputs.skip == 'false'
-    runs-on: ubuntu-latest
+    # The sandbox's dispatcher is reachable only from OSDC runners, and an OSDC
+    # job brings its own container.
+    runs-on: mt-l-x86iavx512-2-4
+    container:
+      image: ghcr.io/actions/actions-runner:latest
     timeout-minutes: 30
     concurrency:
       group: cherry-pick-review-model-${{ github.event.comment.id || inputs.comment_id }}
       cancel-in-progress: true
-    # The Bedrock role for jobs that read untrusted content; assumable only from
-    # this environment, which deploys from main.
-    environment: claude-untrusted
+    # The OIDC token is this job's identity for the dispatcher, which runs the
+    # task under .github/agent-sandbox/cherry-pick-review.yaml at this
+    # workflow's commit. The job holds no model or GitHub credential.
     permissions:
       contents: read
       id-token: write
@@ -134,6 +140,9 @@ jobs:
       # Which diffs the model opened, from its transcript (names from a fixed
       # list only). publish requires the release diff to have been read.
       files_read: ${{ steps.transcript.outputs.files_read }}
+    defaults:
+      run:
+        shell: bash
     steps:
       - name: Checkout the default branch (prompt)
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
@@ -147,55 +156,31 @@ jobs:
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           name: cp-review-input
-          path: /tmp/cp-review
-      # After the trusted checkout and the artifact download, which need
-      # storage endpoints that vary, and before anything reads the untrusted
-      # files: from here on egress is limited to Bedrock and Claude Code setup.
-      - name: Harden runner
-        uses: step-security/harden-runner@e14015d583714f6e62063499dc959a02595150a1 # v2
-        with:
-          egress-policy: block
-          disable-sudo: true
-          allowed-endpoints: >
-            sts.us-east-1.amazonaws.com:443
-            bedrock-runtime.us-east-1.amazonaws.com:443
-            api.anthropic.com:443
-            claude.ai:443
-            downloads.claude.ai:443
-            release-assets.githubusercontent.com:443
-            github.com:443
-            api.github.com:443
-            codeload.github.com:443
-            objects.githubusercontent.com:443
-            raw.githubusercontent.com:443
-            registry.npmjs.org:443
-      - name: Configure AWS credentials via OIDC
-        uses: aws-actions/configure-aws-credentials@7474bc4690e29a8392af63c5b98e7449536d5c3a # v4
-        with:
-          role-to-assume: arn:aws:iam::308535385114:role/gha_workflow_claude_untrusted
-          aws-region: us-east-1
-          role-duration-seconds: 3600
+          path: cp-review
+      # Each file lands at /workspace/inputs/<name> in the task.
+      - name: List the inputs
+        id: inputs
+        run: |
+          set -euo pipefail
+          {
+            echo "files<<INPUTS_EOF"
+            find cp-review -maxdepth 1 -type f | sort
+            echo "INPUTS_EOF"
+          } >> "$GITHUB_OUTPUT"
       - name: Review the request
         id: claude
         timeout-minutes: 20
-        env:
-          # As in hardened-pr-review-run.yml: the subprocess secret scrub needs
-          # bubblewrap, which cannot be installed with sudo disabled, and with
-          # no Bash tool there is no subprocess to scrub.
-          CLAUDE_CODE_SUBPROCESS_ENV_SCRUB: "0"
-          NODE_VERSION: "24"
-        uses: anthropics/claude-code-action/base-action@9ca9355b36297178e28d37c799d1c9c8a28e6507 # Claude Code 2.1.280
+        uses: pytorch/ci-infra/osdc/modules/agent-sandbox/action@8152de0160d3ce21a6c79619e4bfd95b050e920c # main
         with:
-          use_bedrock: "true"
-          prompt_file: trusted/scripts/cherry_pick_review/prompt.md
-          claude_args: |
-            --model global.anthropic.claude-opus-5-5
+          manifest: pytorch-pinned/cherry-pick-review
+          task-file: trusted/scripts/cherry_pick_review/prompt.md
+          input-files: ${{ steps.inputs.outputs.files }}
+          # The manifest denies every tool that writes or reaches out; these
+          # pre-approve what the model may use.
+          harness-args: >-
             --effort high
-            --allowedTools "Read(//tmp/cp-review/**),Grep(//tmp/cp-review/**),Glob(//tmp/cp-review/**)"
-            --disallowedTools "Bash,Agent,Write,Edit,MultiEdit,NotebookEdit,WebFetch,WebSearch,Read(//proc/**),Read(~/.aws/**),ScheduleWakeup"
-            --setting-sources user
-            --strict-mcp-config
             --max-turns 30
+            --allowedTools "Read(//workspace/inputs/**),Grep(//workspace/inputs/**),Glob(//workspace/inputs/**)"
             --json-schema '{"type":"object","additionalProperties":false,"required":["verdict","criterion","risk","category_matches_claim","summary","questions_for_author"],"properties":{"verdict":{"type":"string","enum":["likely_approve","needs_info","likely_deny"]},"criterion":{"type":"string","enum":["regression","critical_fix","new_feature_fix","test_ci","docs","build_compat","special_dispensation","phase2_release_blocking","none"]},"risk":{"type":"string","enum":["low","medium","high"]},"category_matches_claim":{"type":"boolean"},"summary":{"type":"string"},"questions_for_author":{"type":"array","items":{"type":"string"},"maxItems":3}}}'
       - name: Record which inputs the model read
         id: transcript

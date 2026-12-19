@@ -1,0 +1,25 @@
+# The model step of .github/workflows/cherry-pick-review.yml (job `review`) in the OSDC
+# agent sandbox. A pytorch-pinned manifest: called as `pytorch-pinned/cherry-pick-review`,
+# the dispatcher reads this file at the calling workflow's commit and checks it with
+# pytorch/ci-infra's osdc/modules/agent-sandbox/dispatcher/manifest.py.
+name: cherry-pick-review
+owner: pytorch-dev-infra
+clients:
+  repos:
+    - repository: pytorch/pytorch
+      repository_id: "65600975"
+      repository_owner_id: "21003710"
+  triggers: [issue_comment, workflow_dispatch]
+  workflows: [.github/workflows/cherry-pick-review.yml]
+model:
+  id: global.anthropic.claude-opus-5-5
+sandbox:
+  repos: [pytorch/pytorch]
+  harness: claude-code
+  # Denied in a way no caller argument can undo: the model reads, and nothing else.
+  harness_args: [--disallowedTools, "Bash,Agent,Write,Edit,MultiEdit,NotebookEdit,WebFetch,WebSearch,ScheduleWakeup"]
+  # The gate's files and the prompt; its diffs are up to 400 KB per PR.
+  input_files:
+    max_count: 64
+    max_bytes: 8388608
+    max_total_bytes: 8388608
