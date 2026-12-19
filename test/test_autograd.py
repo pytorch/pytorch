@@ -13376,6 +13376,18 @@ class TestAutogradDeviceType(TestCase):
                 _, tangent = fwAD.unpack_dual(m)
             self.assertEqual(tangent, expected, atol=0, rtol=0)
 
+    @dtypes(torch.float64)
+    def test_frexp_double_backward(self, device, dtype):
+        # The mantissa is locally p. In double backward, forming 2**128
+        # in the default dtype would turn unit curvature into infinity.
+        p = torch.tensor(0.75, device=device, dtype=dtype, requires_grad=True)
+        with set_default_dtype(torch.float32):
+            m = torch.frexp(p * 2.0**-128).mantissa
+            (dp,) = torch.autograd.grad(m.square() / 2, p, create_graph=True)
+            (d2p,) = torch.autograd.grad(dp, p)
+        self.assertEqual(dp, p, atol=0, rtol=0)
+        self.assertEqual(d2p, torch.ones_like(p), atol=0, rtol=0)
+
     @dtypes(torch.float16)
     def test_frexp_fp16_no_intermediate_overflow(self, device, dtype):
         # 49152.0 = 0.75 * 2**16; exp2(16) overflows fp16 (max 65504), while
