@@ -1,6 +1,7 @@
 #pragma once
 
 #include <memory>
+#include <optional>
 #include <string>
 #include <unordered_map>
 #include <utility>
@@ -238,6 +239,17 @@ class TORCH_API Backend : public torch::CustomClassHolder {
         "Backend ",
         getBackendName(),
         " does not support setting timeout; the new value is ignored");
+  }
+
+  // Returns the group's default timeout (excluding per-op timeouts and
+  // ephemeral extensions), or std::nullopt if the backend does not report its
+  // timeout via this query (e.g. immutable-timeout backends or PyBackend,
+  // which would need the GIL) so callers can fall back to Options::timeout.
+  // Overrides must be cheap (no GIL or locks on the hot path) and safe against
+  // a concurrent setTimeout(); C++ backends that override setTimeout() should
+  // also override getTimeout().
+  virtual std::optional<std::chrono::milliseconds> getTimeout() const {
+    return std::nullopt;
   }
 
   // Experimental. Adds `timeout` to the timeout assigned to work created after
