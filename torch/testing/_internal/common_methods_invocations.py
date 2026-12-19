@@ -14486,11 +14486,14 @@ op_db: list[OpInfo] = [
                if TEST_WITH_ROCM and getRocmVersion() >= (7, 14)
                else floating_and_complex_types()
            ),
+           # XPU upcasts half/bf16 to fp32. Do not inherit backward_dtypesIfCUDA:
+           # that list drops bf16 unless SM80OrLater, which is false on XPU runners.
+           dtypesIfXPU=floating_and_complex_types_and(torch.half, torch.bfloat16),
+           backward_dtypesIfXPU=floating_and_complex_types_and(torch.half, torch.bfloat16),
            supports_autograd=True,
            sample_inputs_func=sample_inputs_sparse_sampled_addmm,
            decorators=[
-               skipCPUIfNoMklSparse,
-               skipXPU],
+               skipCPUIfNoMklSparse],
            skips=(
                # Reduced-precision sampled_addmm needs CC >= 5.3 (cuSPARSE SDDMM);
                # skip the dtype check on older CUDA arches that have no CI runner.
