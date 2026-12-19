@@ -19,6 +19,7 @@
 #include <ATen/LegacyVmapMode.h>
 #include <ATen/LinalgBackend.h>
 
+// CI timing experiment 20261219-r2-csrc-pull; not for landing.
 #include <ATen/Parallel.h>
 #include <ATen/Utils.h>
 #include <ATen/core/dispatch/Dispatcher.h>
