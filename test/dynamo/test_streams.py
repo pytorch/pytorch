@@ -717,7 +717,8 @@ class TestStreamsGeneric(torch._dynamo.test_case.TestCase):
             torch.ops.streams.wait_event.default, (0, 1)
         )
 
-    def test_external_wait_event_orders_following_work(self) -> None:
+    @parametrize("record_in_graph", (False, True))
+    def test_wait_event_orders_following_work(self, record_in_graph) -> None:
         from torch._functorch._aot_autograd.streams import (
             set_stream,
             wrap_all_sync_nodes_with_control_deps,
@@ -727,6 +728,8 @@ class TestStreamsGeneric(torch._dynamo.test_case.TestCase):
         graph = torch.fx.Graph()
         inp = graph.placeholder("inp")
         inp.meta["val"] = torch.ones(1)
+        if record_in_graph:
+            graph.call_function(torch.ops.streams.record_event.default, (0, 0))
         graph.call_function(torch.ops.streams.wait_event.default, (0, 1))
         add = graph.call_function(torch.ops.aten.add.Tensor, (inp, 1))
         add.meta["val"] = torch.ones(1)

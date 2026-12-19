@@ -982,10 +982,12 @@ def wrap_all_sync_nodes_with_control_deps(gm: torch.fx.GraphModule) -> None:
                 else:
                     sync_stream = node.args[1]  # type: ignore[assignment]
                     deps_before_sync = list(stream_to_nodes.get(sync_stream, ()))
+                    # Without a tensor passed through the record, input-only work
+                    # can move before the wait and outside CUDA graph capture.
                     partition_scoped_deps = (
                         _forward_deps(stream_sync_forward_deps, node)
                         if node.target is torch.ops.streams.wait_event.default
-                        and event_index not in event_to_anchor
+                        and not event_to_passthrough.get(event_index)
                         else []
                     )
                     deps_before_sync.extend(partition_scoped_deps)
