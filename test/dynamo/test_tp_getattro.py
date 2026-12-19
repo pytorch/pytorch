@@ -2464,10 +2464,7 @@ class TpGetattroTests(torch._dynamo.test_case.TestCase):
 
         self.assertEqual(torch.compile(fn, backend="eager", fullgraph=True)(), fn())
 
-    @unittest.expectedFailure
     def test_member_descriptor_get_explicit(self):
-        # The slot write performed by __init__ is not visible to
-        # MemberDescriptorVariable.tp_descr_get_impl, so the read raises.
         class MyClass:
             __slots__ = ("x",)
 
@@ -2478,6 +2475,29 @@ class TpGetattroTests(torch._dynamo.test_case.TestCase):
             return MyClass.__dict__["x"].__get__(MyClass(), MyClass)
 
         self.assertEqual(torch.compile(fn, backend="eager", fullgraph=True)(), fn())
+
+    def test_member_descriptor_get_sees_pending_writes(self):
+        class MyClass:
+            __slots__ = ("x",)
+
+        descr = MyClass.__dict__["x"]
+
+        def fn(t, obj):
+            out = [descr.__get__(obj, MyClass)]
+            obj.x = t + 1
+            out.append(descr.__get__(obj, MyClass))
+            del obj.x
+            try:
+                descr.__get__(obj, MyClass)
+            except AttributeError as e:
+                out.append(str(e))
+            return out
+
+        eager_obj, compiled_obj = MyClass(), MyClass()
+        eager_obj.x = compiled_obj.x = 1
+        opt = torch.compile(fn, backend="eager", fullgraph=True)
+        self.assertEqual(opt(torch.ones(1), compiled_obj), fn(torch.ones(1), eager_obj))
+        self.assertFalse(hasattr(compiled_obj, "x"))
 
     def test_getset_descriptor_set_explicit(self):
         # __cause__ is a getset modeled in tp_getset (ExceptionVariable), so
