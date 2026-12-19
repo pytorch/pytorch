@@ -5,6 +5,7 @@
 #include <ATen/core/ivalue.h>
 #include <ATen/xpu/XPUContext.h>
 #include <c10/core/DeviceGuard.h>
+#include <c10/core/StreamGuard.h>
 
 #include <iterator>
 #include <thread>
@@ -95,10 +96,13 @@ WorkXCCL::State::State(
     c10::xpu::XPUStream stream,
     std::chrono::milliseconds timeout_ms)
     : comm_info(makeCommInfo(comm)),
+      comm_state(comm->comm_state_),
       event_pool(comm->getEventPool()),
       stream(stream),
       timeout_ms(timeout_ms),
-      create_time(std::chrono::steady_clock::now()) {
+      create_time(std::chrono::steady_clock::now()),
+      future_work_result(
+          c10::make_intrusive<c10::ivalue::Future>(c10::AnyEnumType::get())) {
   const auto& pool = comm->getEventPool();
   timing_enabled = pool->timingEnabled();
   start_event = pool->get(timing_enabled);
@@ -137,32 +141,56 @@ WorkXCCL::~WorkXCCL() = default;
 
 void WorkXCCL::setChildren(
     const std::vector<c10::intrusive_ptr<WorkXCCL>>& children) {
+  if (!children.empty()) {
+    setDurationStart(*children.front());
+  }
   for (const auto& child : children) {
     inputTensors_->append(*child->inputTensors_);
   }
 }
 
-void WorkXCCL::recordFunctionStart(std::string_view coll_name) {
+void WorkXCCL::setDurationStart(const WorkXCCL& first) {
+  duration_start_state_ =
+      first.duration_start_state_ ? first.duration_start_state_ : first.state_;
+}
+
+void WorkXCCL::waitFor(const std::vector<c10::intrusive_ptr<WorkXCCL>>& works) {
+  for (const auto& work : works) {
+    if (work->state_->stream == state_->stream) {
+      continue;
+    }
+    work->state_->end_event->block(state_->stream);
+  }
+}
+
+void WorkXCCL::recordFunctionStart(
+    std::string_view coll_name,
+    at::ArrayRef<at::Tensor> inputs) {
   recordFunction_.emplace(at::RecordScope::USER_SCOPE);
   if (!recordFunction_->isActive()) {
     return;
   }
+  // As in nccl2: "xccl:<op>" names, async flag and input shapes. The event
+  // spans enqueue only.
+  recordFunction_->_setAsync();
+  const std::string name = c10::str("xccl:", coll_name);
 
-  // Passing the input tensors to recordFunction allows for shape information in
-  // the profiling output.
-  std::lock_guard<std::mutex> lock(inputTensors_->mutex);
-  std::vector<c10::IValue> inputs;
-  inputs.reserve(inputTensors_->tensors.size());
-  for (const auto& tensor : inputTensors_->tensors) {
-    inputs.emplace_back(tensor);
+  std::vector<c10::IValue> ivalues;
+  if (!inputs.empty()) {
+    ivalues.assign(inputs.begin(), inputs.end());
+  } else {
+    std::lock_guard<std::mutex> lock(inputTensors_->mutex);
+    ivalues.assign(
+        inputTensors_->tensors.begin(), inputTensors_->tensors.end());
   }
   recordFunction_->before(
-      coll_name,
-      c10::ArrayRef<const c10::IValue>(inputs.data(), inputs.size()));
+      name, c10::ArrayRef<const c10::IValue>(ivalues.data(), ivalues.size()));
 }
 
-void WorkXCCL::recordStart(std::string_view coll_name) {
-  recordFunctionStart(coll_name);
+void WorkXCCL::recordStart(
+    std::string_view coll_name,
+    at::ArrayRef<at::Tensor> inputs) {
+  recordFunctionStart(coll_name, inputs);
   state_->start_event->record(state_->stream);
 }
 
@@ -174,25 +202,44 @@ void WorkXCCL::recordEnd() {
   }
 }
 
+WorkXCCL::WorkStatus WorkXCCL::checkStatus(
+    std::optional<std::chrono::milliseconds> timeout) {
+  WorkStatus current = state_->checkStatus(timeout);
+  if (current == WorkStatus::COMPLETED || current == WorkStatus::ERROR ||
+      current == WorkStatus::TIMEDOUT) {
+    state_->publishResult();
+  }
+  return current;
+}
+
 WorkXCCL::WorkStatus WorkXCCL::State::checkStatus(
     std::optional<std::chrono::milliseconds> timeout) {
   // The watchdog and a user calling isCompleted() can poll concurrently.
-  // Serialize them so start_completed_time has a single writer and the first
-  // terminal status is never overwritten by a racing caller.
+  // Serialize them so the first terminal status is never overwritten by a
+  // racing caller.
   std::lock_guard<std::mutex> lock(check_status_mutex);
   if (status() == WorkStatus::COMPLETED || status() == WorkStatus::ERROR ||
       status() == WorkStatus::TIMEDOUT) {
     return status();
   }
 
-  // Step 1: if the start event has not been observed to complete yet, query it
-  // and remember when it did. The work's own timeout is measured from that
-  // point, not from when the work was created, so time spent queued behind
-  // other collectives is not charged against it.
-  if (!start_completed_time.has_value()) {
+  // As in nccl2, a failure of the group -- abort(), or one the watchdog found
+  // on another work -- fails every work still in flight on it.
+  switch (comm_state->load()) {
+    case XcclCommState::TIMEOUT:
+      setStatus(WorkStatus::TIMEDOUT);
+      return status();
+    case XcclCommState::ERROR:
+      setStatus(WorkStatus::ERROR);
+      return status();
+    case XcclCommState::NORMAL:
+      break;
+  }
+
+  // Step 1: if the start event has not been observed to complete yet, query it.
+  if (status() == WorkStatus::NOT_STARTED) {
     try {
       if (start_event->query()) {
-        start_completed_time = std::chrono::steady_clock::now();
         setStatus(WorkStatus::INPROGRESS);
       }
     } catch (const std::exception& e) {
@@ -218,25 +265,50 @@ WorkXCCL::WorkStatus WorkXCCL::State::checkStatus(
     }
   }
 
-  // A caller-supplied timeout (wait(timeout)) is measured from creation, as in
-  // nccl2, so it still bounds a work whose start event never fires.
-  auto now = std::chrono::steady_clock::now();
-  std::optional<std::chrono::steady_clock::time_point> since;
-  if (timeout.has_value()) {
-    since = create_time;
-  } else if (start_completed_time.has_value()) {
-    since = start_completed_time;
-  }
-  if (since.has_value()) {
-    auto elapsed =
-        std::chrono::duration_cast<std::chrono::milliseconds>(now - *since);
-    if (elapsed > timeout.value_or(timeout_ms)) {
-      TC_LOG(ERROR, &comm_info)
-          << "Operation timed out after " << elapsed.count() << " ms";
-      setStatus(WorkStatus::TIMEDOUT);
-    }
+  // Measured from creation, as in nccl2, so the timeout also bounds a work
+  // whose start event never fires (e.g. its stream is stuck behind a hung
+  // kernel). oneCCL reports no async errors, so this is the only way such a
+  // hang surfaces, and it is what lets WorkXCCLQueue::finalize() terminate.
+  auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
+      std::chrono::steady_clock::now() - create_time);
+  if (elapsed >= timeout.value_or(timeout_ms)) {
+    TC_LOG(ERROR, &comm_info)
+        << "Operation timed out after " << elapsed.count() << " ms";
+    setStatus(WorkStatus::TIMEDOUT);
   }
   return status();
+}
+
+void WorkXCCL::State::setStatusIfPending(WorkStatus status) {
+  std::lock_guard<std::mutex> lock(check_status_mutex);
+  const WorkStatus current = this->status();
+  if (current != WorkStatus::COMPLETED && current != WorkStatus::ERROR &&
+      current != WorkStatus::TIMEDOUT) {
+    setStatus(status);
+  }
+}
+
+void WorkXCCL::State::publishResult() {
+  // Exactly once, by whichever of the watchdog and a caller of the Work's own
+  // status methods gets here first. The future's callbacks run inline and may
+  // take locks of their own, including the GIL, so callers hold no lock.
+  if (result_published.exchange(true, std::memory_order_acq_rel)) {
+    return;
+  }
+  ::c10d::WorkResult result = ::c10d::WorkResult::SUCCESS;
+  switch (status()) {
+    case WorkStatus::COMPLETED:
+      break;
+    case WorkStatus::TIMEDOUT:
+      result = ::c10d::WorkResult::TIMEOUT;
+      break;
+    case WorkStatus::ERROR:
+      result = ::c10d::WorkResult::COMM_ERROR;
+      break;
+    default:
+      TORCH_INTERNAL_ASSERT(false, "publishResult on a work still in flight");
+  }
+  future_work_result->markCompleted(c10::IValue(static_cast<uint8_t>(result)));
 }
 
 void WorkXCCL::State::setStatus(WorkStatus status) {
@@ -295,6 +367,14 @@ void WorkXCCL::synchronizeInternal() {
   auto current_stream = c10::xpu::getCurrentXPUStream(comm_info.device.index());
   state_->end_event->block(current_stream);
 
+  // Synchronous barrier: host-block until prior current-stream work completes.
+  // Callers use barrier() to flush async device work, which a stream-ordered
+  // wait alone would not do. As in nccl2, skip it while the stream is being
+  // captured into a graph: there is nothing to wait for on the host then.
+  if (hostBlocking_ && !current_stream.is_capturing()) {
+    current_stream.synchronize();
+  }
+
   // Release tensor references. The XPU caching allocator manages stream
   // semantics and will not reclaim memory until the stream operations complete.
   inputTensors_->clear();
@@ -304,10 +384,13 @@ bool WorkXCCL::wait(std::chrono::milliseconds timeout) {
   synchronize();
 
   // Without a timeout this only orders the current stream after the
-  // collective, and reports a failure the watchdog has already observed.
-  if (timeout != kNoTimeout) {
+  // collective; the final checkStatus() still reports a failure or timeout
+  // the watchdog has not observed yet, and publishes the result.
+  const auto wait_timeout =
+      timeout == kNoTimeout ? std::nullopt : std::make_optional(timeout);
+  if (wait_timeout.has_value()) {
     while (true) {
-      WorkStatus current = checkStatus(timeout);
+      WorkStatus current = checkStatus(wait_timeout);
       if (current == WorkStatus::COMPLETED || current == WorkStatus::TIMEDOUT ||
           current == WorkStatus::ERROR) {
         break;
@@ -317,7 +400,7 @@ bool WorkXCCL::wait(std::chrono::milliseconds timeout) {
     }
   }
 
-  WorkStatus current = status();
+  WorkStatus current = checkStatus(wait_timeout);
   if (current == WorkStatus::TIMEDOUT || current == WorkStatus::ERROR) {
     std::rethrow_exception(exception());
   }
@@ -345,8 +428,9 @@ float WorkXCCL::getDuration() const {
   TORCH_CHECK(
       state_->end_event->isCreated() && state_->end_event->query(),
       "getDuration only works after the work has completed");
+  const auto& start = duration_start_state_ ? *duration_start_state_ : *state_;
   return static_cast<float>(
-      state_->start_event->elapsed_time(*state_->end_event));
+      start.start_event->elapsed_time(*state_->end_event));
 }
 
 c10::intrusive_ptr<c10::ivalue::Future> WorkXCCL::getFuture() {
@@ -364,17 +448,26 @@ c10::intrusive_ptr<c10::ivalue::Future> WorkXCCL::getFuture() {
   future_ = c10::make_intrusive<c10::ivalue::Future>(
       c10::ListType::create(c10::TensorType::get()), devices);
 
-  // Order the current stream after the collective before completing the future
-  // so consumers observing the future see correct results.
-  synchronize();
-
-  if (!outputs_.empty() && !devices.empty()) {
-    c10::OptionalDeviceGuard guard(outputs_[0].device());
+  // Without a device the future records no XPU event, so order the current
+  // stream here instead (this includes barriers, which have no outputs).
+  if (devices.empty()) {
+    synchronize();
     future_->markCompleted(c10::IValue(outputs_));
-  } else {
-    future_->markCompleted(c10::IValue(outputs_));
+    return future_;
   }
+
+  // As in nccl2, complete on the stream that last wrote the outputs, so the
+  // future's events come after those writes: consumers are ordered after them
+  // when they wait on the future, and the caller's stream is not blocked here
+  // (DDP calls getFuture() right after launching each bucket's allreduce).
+  c10::StreamGuard guard(outputsStream_.value_or(state_->stream));
+  future_->markCompleted(c10::IValue(outputs_));
   return future_;
+}
+
+c10::intrusive_ptr<c10::ivalue::Future> WorkXCCL::getFutureResult() {
+  checkStatus();
+  return state_->future_work_result;
 }
 
 } // namespace c10d::xccl2

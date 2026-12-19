@@ -49,6 +49,15 @@ class XcclEventPool {
   std::atomic<bool> timing_enabled_;
 };
 
+// Health of a process group. The group and every WorkXCCL::State issued on it
+// share one instance, so a work sees the group fail (as nccl2's work reads
+// comm->getError()) without a pointer back to a group it may outlive.
+enum class XcclCommState {
+  NORMAL,
+  ERROR,
+  TIMEOUT,
+};
+
 // The backend identity a work still needs once it has been issued: the logging
 // prefixes and the device whose current stream wait() orders against. Copied at
 // construction, for the same lifetime reason as XcclEventPool. The accessors
@@ -112,8 +121,16 @@ class WorkXCCL : public c10d::Work {
   std::exception_ptr exception() const override;
   bool wait(std::chrono::milliseconds timeout = kNoTimeout) override;
   void synchronize() override;
+  // The base implementation uses the CUDA-only StreamBlock registry.
+  void blockCurrentStream() override {
+    synchronize();
+  }
   std::vector<at::Tensor> result() override;
   c10::intrusive_ptr<c10::ivalue::Future> getFuture() override;
+  c10::intrusive_ptr<c10::ivalue::Future> getFutureResult() override;
+  bool hasFutureResult() const override {
+    return true;
+  }
   float getDuration() const override;
   uint64_t getSequencenumber() const override {
     return state_->seq;
@@ -131,6 +148,12 @@ class WorkXCCL : public c10d::Work {
   void setOutputs(std::vector<at::Tensor> outputs) {
     outputs_ = std::move(outputs);
   }
+  // The stream that last wrote the outputs, when the backend copied them on a
+  // stream other than the collective's; getFuture() completes on it.
+  void setOutputsStream(c10::xpu::XPUStream stream) {
+    TORCH_INTERNAL_ASSERT(!future_, "setOutputsStream() after getFuture()");
+    outputsStream_ = stream;
+  }
   // Per-process-group collective counter of the op this work tracks; set by
   // the backend's createWork().
   void setSequenceNumber(uint64_t seq) {
@@ -141,9 +164,15 @@ class WorkXCCL : public c10d::Work {
   // The children are already tracked by the queue; the last work only takes
   // over their inputs so that waiting on it releases them.
   void setChildren(const std::vector<c10::intrusive_ptr<WorkXCCL>>& children);
+  // getDuration() then measures from `first`'s start event.
+  void setDurationStart(const WorkXCCL& first);
+  // Orders this work's stream after each of `works` issued on another stream.
+  void waitFor(const std::vector<c10::intrusive_ptr<WorkXCCL>>& works);
 
  protected:
-  void recordStart(std::string_view coll_name);
+  void recordStart(
+      std::string_view coll_name,
+      at::ArrayRef<at::Tensor> inputs = {});
   void recordEnd();
 
   friend class ProcessGroupXCCL;
@@ -183,8 +212,16 @@ class WorkXCCL : public c10d::Work {
     // timeout, if set, overrides the work's own timeout.
     WorkStatus checkStatus(
         std::optional<std::chrono::milliseconds> timeout = std::nullopt);
+    // Moves a work that is not terminal yet to `status`; used by
+    // WorkXCCLQueue::finalize() for work that can no longer finish.
+    void setStatusIfPending(WorkStatus status);
+    // Completes future_work_result once status() is terminal. checkStatus()
+    // only advances the status, so the queue can poll under its lock and
+    // publish after releasing it.
+    void publishResult();
 
     XcclCommInfo comm_info;
+    std::shared_ptr<const std::atomic<XcclCommState>> comm_state;
     std::weak_ptr<XcclEventPool> event_pool;
     // Fixed at construction so the events go back to the pool only if it is
     // still in the same timing mode.
@@ -197,12 +234,13 @@ class WorkXCCL : public c10d::Work {
     const std::chrono::steady_clock::time_point create_time;
 
     std::atomic<WorkStatus> status_{WorkStatus::NOT_STARTED};
-    // Guards checkStatus(), the only writer of status_ and
-    // start_completed_time.
+    // Guards checkStatus() and setStatusIfPending(), the only writers of
+    // status_.
     std::mutex check_status_mutex;
-    std::optional<std::chrono::steady_clock::time_point> start_completed_time;
     mutable std::mutex exception_mutex;
     std::exception_ptr exception_ptr;
+    c10::intrusive_ptr<c10::ivalue::Future> future_work_result;
+    std::atomic<bool> result_published{false};
   };
 
   struct TrackedWork {
@@ -210,21 +248,31 @@ class WorkXCCL : public c10d::Work {
     std::shared_ptr<InputTensorShelf> inputTensors;
   };
 
+  // Poll the XPU events, advance status and publish the result once terminal.
   WorkStatus checkStatus(
-      std::optional<std::chrono::milliseconds> timeout = std::nullopt) {
-    return state_->checkStatus(timeout);
-  }
-  void recordFunctionStart(std::string_view coll_name);
+      std::optional<std::chrono::milliseconds> timeout = std::nullopt);
+  void recordFunctionStart(
+      std::string_view coll_name,
+      at::ArrayRef<at::Tensor> inputs);
   // Make the current stream wait on the work's end event (the c10d "wait"
   // semantics for accelerator work: order subsequent current-stream ops after
   // this collective).
   void synchronizeInternal();
 
   std::shared_ptr<State> state_;
+  // For a coalesced handle, the first child's state: getDuration() measures
+  // from its start event, as nccl2 does. Holding it keeps that event alive.
+  std::shared_ptr<const State> duration_start_state_;
   std::shared_ptr<InputTensorShelf> inputTensors_;
   std::vector<at::Tensor> outputs_;
   std::optional<at::RecordFunction> recordFunction_;
   c10::intrusive_ptr<c10::ivalue::Future> future_;
+  std::optional<c10::xpu::XPUStream> outputsStream_;
+
+  // Set by barrierImpl() for a synchronous barrier: synchronizeInternal() then
+  // also host-blocks on the current stream. The stock XPU backend blocks inside
+  // barrier() itself; here it happens on wait().
+  bool hostBlocking_{false};
 };
 
 class WorkXCCLQueue {
@@ -236,12 +284,15 @@ class WorkXCCLQueue {
   // Finalize function can only be called from the main thread
   WorkXCCL::WorkStatus finalize();
   void enqueueWork(
-      c10::intrusive_ptr<WorkXCCL> work,
+      const c10::intrusive_ptr<WorkXCCL>& work,
       c10::xpu::XPUStream stream);
   bool empty();
 
  private:
-  WorkXCCL::WorkStatus garbageCollectLocked();
+  // States that reached a terminal status are appended to `finished`, so the
+  // caller can publish their results after releasing work_queues_mutex_.
+  WorkXCCL::WorkStatus garbageCollectLocked(
+      std::vector<std::shared_ptr<WorkXCCL::State>>& finished);
   void clearCompletedInputTensors();
   std::unordered_map<c10::xpu::XPUStream, std::queue<WorkXCCL::TrackedWork>>
       stream_work_queues_;

@@ -101,11 +101,26 @@ void populateXcclConfigFromHints(
     onecclConfig_t& config,
     const std::unordered_map<std::string, std::string>& hints,
     const std::string& name) {
+  // For string arguments, oneCCL uses a "const char*" instead of a
+  // std::string. The strings only need to be valid for the duration of the
+  // onecclCommInitRankConfig/onecclCommSplit call, so .c_str() is used
+  // directly; the config must not be kept past that call.
+
   for (const auto& [key, val] : hints) {
     if (kLayerHints.count(key)) {
       continue;
     } else if (key == "blocking") {
+      // nccl2 waits out ncclInProgress after a non-blocking init. xccl2 cannot:
+      // onecclCommGetAsyncError is not implemented, so a non-blocking
+      // communicator could never be polled, and createXcclComm() treats
+      // onecclInProgress as a failed init.
       config.blocking = std::stoi(val);
+      TORCH_CHECK_VALUE(
+          config.blocking != 0,
+          "XCCL hint 'blocking=0' (non-blocking communicator) is not supported "
+          "by xccl2 for comm '",
+          name,
+          "'");
       TC_LOG(INFO) << "[comm=" << name
                    << "] Setting config.blocking=" << config.blocking;
     } else if (key == "cgaClusterSize" || key == "cga_cluster_size") {

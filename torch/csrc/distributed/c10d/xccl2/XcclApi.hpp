@@ -3,6 +3,7 @@
 #ifdef USE_C10D_XCCL
 
 #include <mutex>
+#include <string>
 #include <string_view>
 
 #include <oneapi/ccl.h>
@@ -43,6 +44,9 @@ class XcclApi {
 
   // Error handling
   virtual std::string_view getErrorString(onecclResult_t result) = 0;
+  // onecclGetLastError; empty for a null comm. oneCCL notes the message may
+  // belong to an earlier call rather than the one that just failed.
+  virtual std::string getLastError(onecclComm_t comm) = 0;
 
   // Device management
   [[nodiscard]] virtual onecclResult_t setDevice(int device) = 0;
@@ -300,6 +304,7 @@ class DefaultXcclApi : public XcclApi {
 
   // Error handling
   std::string_view getErrorString(onecclResult_t result) override;
+  std::string getLastError(onecclComm_t comm) override;
 
   // Device management
   [[nodiscard]] onecclResult_t setDevice(int device) override;

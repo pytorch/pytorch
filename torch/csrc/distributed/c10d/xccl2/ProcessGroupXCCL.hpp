@@ -42,6 +42,8 @@
 
 namespace c10d::xccl2 {
 
+struct CoalescedBatchResult;
+
 // Hint key names for XCCL backend configuration
 constexpr std::string_view kHintIsHighPriorityStream =
     "is_high_priority_stream";
@@ -52,10 +54,12 @@ constexpr size_t kDefaultMaxEventPoolSize = 1000;
 // Custom exception class for better error handling
 class XCCLException : public std::exception {
  public:
+  // `comm`, if given, adds onecclGetLastError to the message, as nccl2 does.
   XCCLException(
       XcclApi& api,
       const std::string& message,
-      onecclResult_t result);
+      onecclResult_t result,
+      onecclComm_t comm = nullptr);
 
   const char* what() const noexcept override;
   [[nodiscard]] onecclResult_t getResult() const noexcept;
@@ -65,14 +69,12 @@ class XCCLException : public std::exception {
   onecclResult_t result_;
 };
 
-#define XCCL_CHECK(xccl_api, call, err_str) \
-  do {                                      \
-    onecclResult_t status = call;           \
-    TORCH_CHECK(                            \
-        status == onecclSuccess,            \
-        err_str,                            \
-        ": ",                               \
-        xccl_api->getErrorString(status));  \
+#define XCCL_CHECK(xccl_api, xccl_comm, call, err_str)              \
+  do {                                                              \
+    onecclResult_t status = call;                                   \
+    if (status != onecclSuccess) {                                  \
+      throw XCCLException(*(xccl_api), err_str, status, xccl_comm); \
+    }                                                               \
   } while (0)
 
 // Ignore variant for use in destructors - logs errors instead of throwing
@@ -90,12 +92,12 @@ class TORCH_API ProcessGroupXCCL : public ::c10d::Backend {
  public:
   static constexpr std::string_view kBackendName = "xccl2";
 
-  // Unlike nccl2 -- which reuses ::c10d::NCCLOptions because that
-  // type already exists in core -- there is no core-side XCCL options type to
-  // reuse (the torch-xpu-ops backend does not define one), so the backend
-  // carries its own. `hints` is the c10d spelling of torchcomms' CommOptions
-  // hint map and is consumed by populateXcclConfigFromHints() plus the
-  // kHint* keys above.
+  // nccl2 reuses ::c10d::NCCLOptions from core. There is no core XCCL options
+  // type: ::c10d::ProcessGroupXCCL::Options belongs to the torch-xpu-ops
+  // backend and has no `hints` map, so xccl2 defines its own in its own
+  // namespace. It is a different Python type from ProcessGroupXCCL.Options.
+  // `hints` is the c10d spelling of torchcomms' CommOptions hint map and is
+  // consumed by populateXcclConfigFromHints() plus the kHint* keys above.
   struct TORCH_API Options : ::c10d::Backend::Options {
     explicit Options(
         bool is_high_priority_stream = false,
@@ -157,6 +159,11 @@ class TORCH_API ProcessGroupXCCL : public ::c10d::Backend {
       std::vector<at::Tensor>& inputTensors,
       const ::c10d::AllgatherOptions& opts =
           ::c10d::AllgatherOptions()) override;
+  c10::intrusive_ptr<::c10d::Work> allgather_coalesced(
+      std::vector<std::vector<at::Tensor>>& outputTensorLists,
+      std::vector<at::Tensor>& inputTensors,
+      const ::c10d::AllgatherOptions& opts =
+          ::c10d::AllgatherOptions()) override;
   c10::intrusive_ptr<::c10d::Work> allgather_into_tensor_coalesced(
       std::vector<at::Tensor>& outputs,
       std::vector<at::Tensor>& inputs,
@@ -170,6 +177,10 @@ class TORCH_API ProcessGroupXCCL : public ::c10d::Backend {
   c10::intrusive_ptr<::c10d::Work> gather(
       std::vector<std::vector<at::Tensor>>& outputTensors,
       std::vector<at::Tensor>& inputTensors,
+      const ::c10d::GatherOptions& opts = ::c10d::GatherOptions()) override;
+  c10::intrusive_ptr<::c10d::Work> gather_single(
+      at::Tensor& outputBuffer,
+      at::Tensor& inputBuffer,
       const ::c10d::GatherOptions& opts = ::c10d::GatherOptions()) override;
   c10::intrusive_ptr<::c10d::Work> scatter(
       std::vector<at::Tensor>& outputTensors,
@@ -220,9 +231,17 @@ class TORCH_API ProcessGroupXCCL : public ::c10d::Backend {
   void setTimeout(std::chrono::milliseconds timeout) override;
   void setBoundDeviceId(std::optional<at::Device> device) override;
   void eagerConnectSingleDevice(at::Device device) override;
+  uint64_t getSequenceNumberForGroup() override {
+    return sequence_number_;
+  }
+  void enableCollectivesTiming() override;
+  bool collectivesTimingEnabled() const override {
+    return event_pool_->timingEnabled();
+  }
   void shutdown() override;
   void abort() override;
   ::c10d::ErrorType getError() override;
+  std::shared_ptr<c10::Allocator> getMemAllocator() override;
 
   bool supportsAbortHooks() const override {
     return true;
@@ -240,6 +259,8 @@ class TORCH_API ProcessGroupXCCL : public ::c10d::Backend {
   }
 
   bool isInitialized() override;
+  // Join a parent-wide split as a rank outside the new group.
+  void performNocolorSplit(at::Device device);
 
   // ---- caching-allocator segment registration ----
   // Called by XCCLCachingAllocatorHook, possibly from an allocator thread, so
@@ -260,6 +281,11 @@ class TORCH_API ProcessGroupXCCL : public ::c10d::Backend {
   }
   std::string_view getCommName() const {
     return name_;
+  }
+  // The packed onecclGetVersion() integer, as a string; empty until
+  // initXcclResources() reads it at bootstrap, and if onecclGetVersion fails.
+  std::string_view getBackendVersion() const {
+    return backend_version_;
   }
   // Underlying host onecclComm_t as an opaque integer pointer.
   int64_t getCommPtr() const;
@@ -283,13 +309,11 @@ class TORCH_API ProcessGroupXCCL : public ::c10d::Backend {
   // joining when called from the watchdog thread itself.
   void stopWatchdog();
 
-  enum class CommState {
-    NORMAL,
-    ERROR,
-    TIMEOUT,
-  };
+  using CommState = XcclCommState;
 
-  std::atomic<CommState> comm_state_{CommState::NORMAL};
+  // Shared with every WorkXCCL::State issued on this group; see XcclCommState.
+  const std::shared_ptr<std::atomic<CommState>> comm_state_ =
+      std::make_shared<std::atomic<CommState>>(CommState::NORMAL);
 
   onecclDataType_t getXcclDataType(const at::Tensor& tensor);
   c10::intrusive_ptr<WorkXCCL> createWork(
@@ -467,8 +491,12 @@ class TORCH_API ProcessGroupXCCL : public ::c10d::Backend {
   [[noreturn]] void throwAsyncError(bool abort_comm = true);
   void checkWorkQueue();
   void enqueueWork(
-      c10::intrusive_ptr<WorkXCCL> work,
+      const c10::intrusive_ptr<WorkXCCL>& work,
       c10::xpu::XPUStream stream);
+  // Folds a *_coalesced op's per-tensor works into the last one.
+  c10::intrusive_ptr<WorkXCCL> coalesceWorks(
+      std::vector<c10::intrusive_ptr<WorkXCCL>> works,
+      std::vector<at::Tensor> outputs);
   c10::xpu::XPUStream getOperationStream(bool async_op);
   void ensureTensorContiguous(const at::Tensor& tensor);
   void checkTensorDevice(const at::Tensor& tensor) const;
@@ -493,6 +521,7 @@ class TORCH_API ProcessGroupXCCL : public ::c10d::Backend {
 
   c10::intrusive_ptr<::c10d::Store> store_;
   uint64_t bootstrap_generation_{0};
+  uint64_t sequence_number_{0};
 
   std::shared_ptr<XcclApi> xccl_api_;
 
@@ -510,6 +539,7 @@ class TORCH_API ProcessGroupXCCL : public ::c10d::Backend {
   bool is_high_priority_stream_{false};
   bool abort_process_on_timeout_or_error_{true};
   std::string name_;
+  std::string backend_version_;
 
   c10::intrusive_ptr<Options> options_c10d_;
 
@@ -521,7 +551,11 @@ class TORCH_API ProcessGroupXCCL : public ::c10d::Backend {
   // Active coalescing batch (port of BackendWrapper). Engaged between
   // startCoalescing() and endCoalescing(); send()/recv() append into it.
   std::optional<BatchSendRecv> coalescing_batch_;
-  c10::intrusive_ptr<WorkXCCL> coalesced_work_;
+  // Works enqueued while coalescing_batch_ is engaged; endCoalescing()
+  // returns a work covering all of them.
+  std::vector<c10::intrusive_ptr<WorkXCCL>> coalescing_works_;
+  // Shared by the batch's send()/recv() sentinels; filled in endCoalescing().
+  std::shared_ptr<CoalescedBatchResult> coalescing_result_;
 
   // Caching-allocator segments currently registered with xccl_comm_, keyed by
   // segment base address. Touched from allocator threads, hence the mutex.
