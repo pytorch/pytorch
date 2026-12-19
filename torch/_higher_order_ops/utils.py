@@ -508,15 +508,12 @@ def _maybe_fake_tracing(fn, inputs: list[Any], pre_dispatch):
         return gm
 
 
-def potential_input_alias_or_mutation(gm, inputs, pre_dispatch=False):
-    try:
-        gm = _maybe_fake_tracing(gm, inputs, pre_dispatch)
-    except UnsupportedAliasMutationException:
-        # this can happen when nested cond_op is
-        # functionalized
-        return True
-    except Exception as e:
-        raise e
+def potential_input_alias_or_mutation(
+    gm, inputs, pre_dispatch=False, *, return_graph=False
+):
+    # Propagate a nested HOP's UnsupportedAliasMutationException. All callers
+    # unpack the result, and a boolean would hide the original reason.
+    gm = _maybe_fake_tracing(gm, inputs, pre_dispatch)
 
     example_inputs = [
         ph.meta.get("val", None) for ph in gm.graph.find_nodes(op="placeholder")
@@ -527,7 +524,8 @@ def potential_input_alias_or_mutation(gm, inputs, pre_dispatch=False):
         out_out_alias_map,
         inp_mutation,
     ) = check_input_alias_and_mutation(gm, example_inputs)
-    return (inp_inp_alias_map, inp_out_alias_map, out_out_alias_map), inp_mutation
+    result = (inp_inp_alias_map, inp_out_alias_map, out_out_alias_map), inp_mutation
+    return (result, gm) if return_graph else result
 
 
 def analyze_potential_input_alias_or_mutation(name, aliases, input_mutations):
@@ -559,8 +557,17 @@ def _has_potential_branch_input_mutation(gm, inputs, pre_dispatch=False):
 
 
 def has_potential_input_alias_or_mutation(
-    gm, inputs, pre_dispatch=False, *, allow_input_input_aliasing=False
+    gm,
+    inputs,
+    pre_dispatch=False,
+    *,
+    allow_input_input_aliasing=False,
+    return_graph=False,
 ):
+    result, graph = potential_input_alias_or_mutation(
+        gm, inputs, pre_dispatch, return_graph=True
+    )
+
     (
         (
             inp_inp_alias_map,
@@ -568,8 +575,8 @@ def has_potential_input_alias_or_mutation(
             out_out_alias_map,
         ),
         inp_mutation,
-    ) = potential_input_alias_or_mutation(gm, inputs, pre_dispatch)
-    return (
+    ) = result
+    alias_or_mutation = (
         any(
             (
                 len(inp_inp_alias_map) > 0 and not allow_input_input_aliasing,
@@ -579,6 +586,7 @@ def has_potential_input_alias_or_mutation(
         ),
         len(inp_mutation) > 0,
     )
+    return (*alias_or_mutation, graph) if return_graph else alias_or_mutation
 
 
 def _collect_fake_inputs(inputs):
@@ -664,16 +672,18 @@ def _check_alias(
 def _check_alias_and_mutation(
     graph_module, inputs_fake, name, pre_dispatch, *, allow_input_input_aliasing=False
 ):
-    aliases, inp_mutation = has_potential_input_alias_or_mutation(
+    aliases, inp_mutation, checked_graph = has_potential_input_alias_or_mutation(
         graph_module,
         inputs_fake,
         pre_dispatch=pre_dispatch,
         allow_input_input_aliasing=allow_input_input_aliasing,
+        return_graph=True,
     )
     if aliases:
         raise RuntimeError(f"{name} might be aliasing the input or the output!")
     if inp_mutation:
         raise RuntimeError(f"{name} might be modifying the input!")
+    return checked_graph
 
 
 def unique_graph_id(proxy_mode, prefix):
