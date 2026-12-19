@@ -7773,9 +7773,7 @@ with torch.cuda.stream(other):
         "CUDA >= 12.4 required for conditional graph nodes",
     )
     @parametrize("depth", [1, 2])
-    def test_cuda_graph_end_conditional_after_invalidation_unwinds_cleanly(
-        self, depth
-    ):
+    def test_cuda_graph_end_conditional_after_invalidation_unwinds_cleanly(self, depth):
         # Run in a subprocess because the invalidated parent stream remains capturing.
         script = """
 import sys

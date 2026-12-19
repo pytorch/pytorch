@@ -13,19 +13,19 @@ when a capture is abandoned and torn down via CUDAGraph::reset(), any remaining
 child captures are unwound in LIFO order before the root capture ends.
 
 end_capture_to_conditional_node() corresponds to
-CUDAGraph::end_capture_to_conditional_node() in aten/src/ATen/cuda/CUDAGraph.cpp.
-It calls markCaptureEnd, which forwards to CaptureTracker::captureEnd(child_capture_id)
-for the native caching allocator.
+CUDAGraph::end_capture_to_conditional_node() in
+aten/src/ATen/cuda/CUDAGraph.cpp. It calls markCaptureEnd, which forwards to
+CaptureTracker::captureEnd(child_capture_id) for the native caching allocator.
 
 Therefore, by the time CaptureTracker::captureEnd is called for a root capture,
 its children's capture_tree_ and reuse_stream_aliases_ entries have been erased,
-their surviving block_allocation_captures_ entries have been reparented to the root,
-and invalid_capture_free_count from each child has been accumulated to the root's
-invalid_capture_free_count.
+their surviving block_allocation_captures_ entries have been reparented to the
+root, and invalid_capture_free_count from each child has been accumulated to the
+root's invalid_capture_free_count.
 
-If this expectation turns out to be too strict, and we encounter a use case where
-captureEnd on a root capture must also tear down some nested capture metadata,
-we can relax it.
+If this expectation turns out to be too strict, and we encounter a use case
+where captureEnd on a root capture must also tear down some nested capture
+metadata, we can relax it.
 */
 
 void CaptureTracker::captureBegin() {
