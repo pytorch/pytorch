@@ -14,6 +14,8 @@ import signal
 import subprocess
 import sys
 import tempfile
+import textwrap
+import time
 import types
 import unittest
 from pathlib import Path
@@ -29,6 +31,7 @@ from torch.testing._internal.common_device_type import (
 )
 from torch.testing._internal.common_utils import (
     instantiate_parametrized_tests,
+    IS_WINDOWS,
     parametrize,
     run_tests,
     skipIfTorchDynamo,
@@ -59,6 +62,12 @@ from benchmarks.dynamo import common
 
 requires_distributed = unittest.skipIf(
     not torch.distributed.is_available(), "requires distributed"
+)
+
+
+requires_gloo = unittest.skipUnless(
+    torch.distributed.is_available() and torch.distributed.is_gloo_available(),
+    "requires Gloo",
 )
 
 
@@ -2459,6 +2468,442 @@ class TestTensorParallelResults(TestCase):
                 self.assertEqual(info["batch_size"], int(row["batch_size"]))
 
 
+@contextlib.contextmanager
+def _worker_directory():
+    with tempfile.TemporaryDirectory() as tmp:
+        try:
+            yield tmp
+        finally:
+            for path in Path(tmp).glob("pid[0-9]*"):
+                pid = path.read_text().strip()
+                if pid:
+                    try:
+                        os.killpg(int(pid), signal.SIGKILL)
+                    except ProcessLookupError:
+                        pass
+
+
+@skipIfTorchDynamo("launches benchmark processes")
+@requires_distributed
+@unittest.skipIf(IS_WINDOWS, "relies on POSIX signals and sessions")
+@launches_processes
+class TestTensorParallelLaunch(TestCase):
+    def _write_script(self, tmp, source):
+        path = os.path.join(tmp, "worker.py")
+        with open(path, "w") as f:
+            f.write(textwrap.dedent(source))
+        return path
+
+    def _wait_for_workers(self, tmp, driver):
+        paths = [Path(tmp) / f"pid{rank}" for rank in range(2)]
+        deadline = time.monotonic() + 60
+        while not all(path.exists() and path.read_text().strip() for path in paths):
+            self.assertIsNone(driver.poll(), "driver exited before workers started")
+            self.assertLess(time.monotonic(), deadline, "workers did not start")
+            time.sleep(0.1)
+        return [int(path.read_text()) for path in paths]
+
+    def _wait_until_dead(self, pid):
+        for _ in range(100):
+            try:
+                os.kill(pid, 0)
+            except ProcessLookupError:
+                return
+            time.sleep(0.1)
+        self.fail(f"worker {pid} outlived its torchrun group")
+
+    def test_timeout_stops_workers_that_ignore_sigterm(self):
+        with _worker_directory() as tmp:
+            script = self._write_script(
+                tmp,
+                f"""
+                import os, signal, time
+                rank = os.environ["LOCAL_RANK"]
+                if rank == "1":
+                    signal.signal(signal.SIGTERM, signal.SIG_IGN)
+                with open(os.path.join({tmp!r}, "pid" + rank), "w") as f:
+                    f.write(str(os.getpid()))
+                time.sleep(600)
+                """,
+            )
+            # Start the timeout once both workers are ready, even on a busy runner.
+            wait = subprocess.Popen.wait
+            pids = []
+
+            def wait_after_start(proc, timeout=None):
+                if timeout == 1:
+                    pids.extend(self._wait_for_workers(tmp, proc))
+                return wait(proc, timeout=timeout)
+
+            # Inherited defaults must not disable SIGTERM forwarding or extend
+            # torchrun's grace period beyond the driver's cleanup timeout.
+            env = dict(
+                os.environ,
+                TORCH_ELASTIC_SHUTDOWN_TIMEOUT="120",
+                PET_SIGNALS_TO_HANDLE="SIGINT",
+                PET_VIRTUAL_LOCAL_RANK="1",
+                PET_MODULE="1",
+                PET_RUN_PATH="1",
+                PET_NO_PYTHON="1",
+            )
+            with (
+                mock.patch.object(subprocess.Popen, "wait", wait_after_start),
+                self.assertRaisesRegex(subprocess.TimeoutExpired, "timed out"),
+            ):
+                common.run_tp_worker_group([script], 2, 1, env, shutdown_timeout=5)
+            self.assertEqual(len(pids), 2)
+            for pid in pids:
+                self._wait_until_dead(pid)
+
+    @parametrize("signum", (signal.SIGINT, signal.SIGTERM))
+    def test_driver_interrupt_stops_workers(self, signum):
+        with _worker_directory() as tmp, tempfile.TemporaryFile() as log:
+            script = self._write_script(
+                tmp,
+                f"""
+                import os, sys, time, types
+
+                if len(sys.argv) > 1:
+                    rank = os.environ["LOCAL_RANK"]
+                    with open(os.path.join({tmp!r}, "pid" + rank), "w") as f:
+                        f.write(str(os.getpid()))
+                    time.sleep(600)
+                else:
+                    benchmarks = types.ModuleType("benchmarks")
+                    benchmarks.__path__ = [{str(REPO_ROOT / "benchmarks")!r}]
+                    sys.modules["benchmarks"] = benchmarks
+                    from benchmarks.dynamo import common
+
+                    import signal
+                    previous = signal.getsignal(signal.SIGTERM)
+                    try:
+                        common.run_tp_worker_group(
+                            [__file__, "worker"], 2, 300, os.environ.copy()
+                        )
+                    except (KeyboardInterrupt, SystemExit):
+                        if signal.getsignal(signal.SIGTERM) != previous:
+                            raise RuntimeError("SIGTERM handler was not restored")
+                        print("DRIVER_INTERRUPTED", flush=True)
+                """,
+            )
+            driver = subprocess.Popen(
+                [sys.executable, script],
+                stdout=log,
+                stderr=subprocess.STDOUT,
+                start_new_session=True,
+            )
+            try:
+                pids = self._wait_for_workers(tmp, driver)
+                if signum == signal.SIGINT:
+                    # Model Ctrl+C sent to the entire foreground process group.
+                    os.killpg(driver.pid, signal.SIGINT)
+                else:
+                    driver.send_signal(signum)
+                driver.wait(timeout=90)
+                log.seek(0)
+                output = log.read()
+                self.assertEqual(driver.returncode, 0, output.decode())
+                self.assertIn(b"DRIVER_INTERRUPTED", output)
+                for pid in pids:
+                    self._wait_until_dead(pid)
+            finally:
+                if driver.poll() is None:
+                    driver.kill()
+                    driver.wait(timeout=10)
+
+    @requires_gloo
+    def test_worker_failure_stops_live_peer(self):
+        with _worker_directory() as tmp:
+            script = self._write_script(
+                tmp,
+                f"""
+                import os, sys, time
+                import torch
+                torch.distributed.init_process_group("gloo")
+                rank = torch.distributed.get_rank()
+                with open(os.path.join({tmp!r}, f"pid{{rank}}"), "w") as f:
+                    f.write(str(os.getpid()))
+                torch.distributed.barrier()
+                if rank == 1:
+                    sys.exit(3)
+                time.sleep(600)
+                """,
+            )
+            # Rank 0 cannot exit on a closed Gloo connection; unless torchrun stops
+            # it, the group times out instead of failing.
+            with self.assertRaisesRegex(subprocess.CalledProcessError, "exit status"):
+                common.run_tp_worker_group([script], 2, 120, os.environ.copy())
+            with open(os.path.join(tmp, "pid0")) as f:
+                self._wait_until_dead(int(f.read()))
+
+    @requires_gloo
+    @parametrize(
+        "stage",
+        (
+            "load",
+            "fp64",
+            "cast",
+            "eager_first",
+            "eager_second",
+            "compare_eager",
+            "compiled",
+            "compare_compiled",
+            "warmup",
+        ),
+    )
+    def test_rank_local_exception_stops_benchmark(self, stage):
+        with _worker_directory() as tmp:
+            script = self._write_script(
+                tmp,
+                f"""
+                import os, sys, time, types
+                from unittest import mock
+                import torch
+
+                benchmarks = types.ModuleType("benchmarks")
+                benchmarks.__path__ = [{str(REPO_ROOT / "benchmarks")!r}]
+                sys.modules["benchmarks"] = benchmarks
+                from benchmarks.dynamo import common
+
+                stage = {stage!r}
+                rank = int(os.environ["RANK"])
+                with open(os.path.join({tmp!r}, f"pid{{rank}}"), "w") as f:
+                    f.write(str(os.getpid()))
+
+                def fail_here(current_stage):
+                    if current_stage != stage:
+                        return
+                    torch.distributed.barrier()
+                    if rank == 1:
+                        with open(os.path.join({tmp!r}, "failure_stage"), "w") as f:
+                            f.write(stage)
+                        raise torch.cuda.OutOfMemoryError("injected " + stage)
+                    torch.distributed.broadcast(torch.ones(1), src=1)
+
+                comparisons = iter(("compare_eager", "compare_compiled"))
+
+                def compare(*args, **kwargs):
+                    fail_here(next(comparisons))
+                    return True
+
+                class Runner(common.BenchmarkRunner):
+                    suite_name = "huggingface"
+
+                    def __init__(self):
+                        super().__init__()
+                        self.calls = 0
+
+                    def validate_args(self, args):
+                        pass
+
+                    def pick_grad(self, name, training):
+                        return torch.no_grad()
+
+                    def get_tolerance_and_cosine_flag(self, training, device, name):
+                        return 1e-4, False
+
+                    def maybe_cast(self, model, inputs):
+                        fail_here("cast")
+                        return super().maybe_cast(model, inputs)
+
+                    def load_model(self, device, name, **kwargs):
+                        fail_here("load")
+                        return device, name, torch.nn.Linear(1, 1), (torch.ones(1, 1),), 1
+
+                    def get_workload(self, example_inputs, *, is_performance=False):
+                        return common.BenchmarkWorkload(
+                            self.forward_pass, compile_forward=True
+                        )
+
+                    def forward_pass(self, model, inputs, collect_outputs=False):
+                        phases = ("fp64", "eager_first", "eager_second", "compiled")
+                        phase = "warmup" if self.args.performance else phases[self.calls]
+                        self.calls += 1
+                        fail_here(phase)
+                        return model(*inputs)
+
+                args = common.parse_args([
+                    "--performance" if stage == "warmup" else "--accuracy",
+                    "--inference", "--float32", "--backend=eager", "-dcpu",
+                    "--tp-size=2", "--only=model", "--iterations=1", "--disable-output",
+                ])
+                with (
+                    mock.patch.object(
+                        torch.accelerator, "current_accelerator", return_value=None
+                    ),
+                    mock.patch.object(common, "same", side_effect=compare),
+                    # Model NCCL cleanup waiting on outstanding collectives.
+                    mock.patch.object(
+                        torch.distributed, "destroy_process_group",
+                        side_effect=lambda: time.sleep(600),
+                    ),
+                ):
+                    common.tensor_parallel_entry(Runner(), None, args)
+                """,
+            )
+            with self.assertRaisesRegex(subprocess.CalledProcessError, "exit status"):
+                common.run_tp_worker_group([script], 2, 300, os.environ.copy())
+            with open(os.path.join(tmp, "failure_stage")) as f:
+                self.assertEqual(f.read(), stage)
+            for rank in range(2):
+                with open(os.path.join(tmp, f"pid{rank}")) as f:
+                    self._wait_until_dead(int(f.read()))
+
+
+# Runs huggingface.py with tiny checkpoints standing in for the registered models.
+TP_BENCHMARK_SCRIPT = """
+import os
+from pathlib import Path
+
+if "LOCAL_RANK" in os.environ:
+    Path(__file__).with_name("pid" + os.environ["LOCAL_RANK"]).write_text(str(os.getpid()))
+import sys
+import types
+from unittest import mock
+
+benchmarks = types.ModuleType("benchmarks")
+benchmarks.__path__ = [os.path.join(os.environ["TP_TEST_REPO_ROOT"], "benchmarks")]
+sys.modules["benchmarks"] = benchmarks
+
+import transformers
+
+with (
+    mock.patch.object(transformers.AutoConfig, "from_pretrained", return_value=None),
+    mock.patch("subprocess.check_call", side_effect=AssertionError("unexpected install")),
+):
+    from benchmarks.dynamo import huggingface
+    from benchmarks.dynamo import huggingface_llm_models as llm
+
+checkpoint = os.environ["TP_TEST_CHECKPOINT"]
+load_model = llm.AutoModelForCausalLM.from_pretrained
+load_config = llm.AutoConfig.from_pretrained
+tokenizer = types.SimpleNamespace(vocab_size=32, eos_token_id=2)
+with (
+    mock.patch.object(llm.AutoTokenizer, "from_pretrained", return_value=tokenizer),
+    mock.patch.object(
+        llm.AutoModelForCausalLM,
+        "from_pretrained",
+        side_effect=lambda name, **kwargs: load_model(checkpoint, **kwargs),
+    ),
+    mock.patch.object(
+        llm.AutoConfig,
+        "from_pretrained",
+        side_effect=lambda name, **kwargs: load_config(checkpoint, **kwargs),
+    ),
+):
+    huggingface.huggingface_main()
+"""
+
+
+@skipIfTorchDynamo("launches benchmark processes")
+@requires_distributed
+@unittest.skipIf(IS_WINDOWS, "relies on POSIX signals and sessions")
+@launches_processes
+class TestHuggingFaceTensorParallelLaunch(TestCase):
+    def setUp(self):
+        super().setUp()
+        _require_transformers()
+        self.device = _tp_device()
+        if self.device is None:
+            raise unittest.SkipTest(
+                "requires CPU with Gloo or two CUDA devices with NCCL"
+            )
+
+    def _run_benchmark(self, tmp, *args):
+        checkpoint = os.path.join(tmp, "checkpoint")
+        torch.manual_seed(0)
+        _tiny_causal_lm("Qwen3", **TP_CONFIG).save_pretrained(checkpoint)
+        script = os.path.join(tmp, "benchmark.py")
+        with open(script, "w") as f:
+            f.write(TP_BENCHMARK_SCRIPT)
+        env = {
+            key: value
+            for key, value in os.environ.items()
+            if key not in ("RANK", "LOCAL_RANK", "WORLD_SIZE", "TORCHELASTIC_RUN_ID")
+        }
+        env.update(TP_TEST_REPO_ROOT=str(REPO_ROOT), TP_TEST_CHECKPOINT=checkpoint)
+        output = os.path.join(tmp, "results.csv")
+        with subprocess.Popen(
+            [
+                sys.executable,
+                script,
+                f"-d{self.device}",
+                "--inference",
+                "--float32",
+                "--backend=aot_eager",
+                "--tp-size=2",
+                "--disable-cudagraphs",
+                "--no-skip",
+                "--batch-size=2",
+                "--prompt-length=5",
+                f"--output={output}",
+                # Below the outer timeout, so the driver stops its torchrun group.
+                "--timeout=600",
+                *args,
+            ],
+            env=env,
+            # Exercise the wheel-install launch path from the source checkout.
+            cwd=REPO_ROOT,
+            start_new_session=True,
+        ) as driver:
+            try:
+                self.assertEqual(driver.wait(timeout=900), 0)
+            finally:
+                # The driver and torchrun share a group. Rank processes have
+                # separate sessions and are reaped by _worker_directory.
+                try:
+                    os.killpg(driver.pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+        with open(output) as f:
+            return list(csv.DictReader(f))
+
+    def test_decode_performance_writes_one_row_per_model(self):
+        with _worker_directory() as tmp:
+            rows = self._run_benchmark(
+                tmp,
+                "--performance",
+                "--hf-inference-mode=decode",
+                "--decode-length=3",
+                "--repeat=2",
+                "--iterations-per-run=2",
+                "--filter=Qwen3",
+            )
+        self.assertEqual(
+            [row["name"] for row in rows], ["Qwen/Qwen3-0.6B", "Qwen/Qwen3.5-0.8B"]
+        )
+        for row in rows:
+            identity = [row[header] for header in common.TP_IDENTITY_HEADERS]
+            self.assertEqual(identity, ["decode", "2", "5", "3"])
+            self.assertEqual(int(row["unique_graphs"]), 1)
+            self.assertEqual(int(row["graph_breaks"]), 0)
+            # Two requests of 2 x 3 decode steps, not multiplied by the TP size.
+            tokens_per_second = 2 * 2 * 3 / (float(row["abs_latency"]) / 1000)
+            self.assertEqual(
+                float(row["output_tokens_per_second"]),
+                tokens_per_second,
+                rtol=1e-3,
+                atol=0,
+            )
+            for metric in ("eager_peak_mem", "dynamo_peak_mem"):
+                per_rank = [float(mem) for mem in row[f"{metric}_per_rank"].split(";")]
+                self.assertEqual(len(per_rank), 2)
+                self.assertEqual(float(row[metric]), max(per_rank), atol=1e-3, rtol=0)
+
+    def test_prefill_accuracy_writes_one_agreed_status(self):
+        with _worker_directory() as tmp:
+            rows = self._run_benchmark(
+                tmp,
+                "--accuracy",
+                "--hf-inference-mode=prefill",
+                "--no-translation-validation",
+                "--only=Qwen/Qwen3-0.6B",
+            )
+        (row,) = rows
+        self.assertEqual(row["accuracy"], "pass")
+        self.assertEqual([row["phase"], row["tp_size"]], ["prefill", "2"])
+
+
 instantiate_parametrized_tests(BenchmarkRunnerTests)
 instantiate_parametrized_tests(TestHuggingFaceLLMPerformance)
 instantiate_parametrized_tests(TestHuggingFaceLLMPhases)
@@ -2468,6 +2913,7 @@ instantiate_device_type_tests(
     TestHuggingFaceTensorParallel, globals(), only_for=("cpu", "cuda")
 )
 instantiate_parametrized_tests(TestTensorParallelResults)
+instantiate_parametrized_tests(TestTensorParallelLaunch)
 instantiate_device_type_tests(
     TestHuggingFaceLLMPhasesDevice, globals(), only_for=("cpu", "cuda")
 )
