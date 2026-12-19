@@ -21,7 +21,7 @@ from torch.testing._internal.common_methods_invocations import (
 )
 
 from torch.masked import as_masked_tensor, masked_tensor, _combine_input_and_mask
-from torch.masked.maskedtensor.core import _masks_match, _tensors_match
+from torch.masked.maskedtensor.core import _map_mt_args_kwargs, _masks_match, _tensors_match
 from torch.masked.maskedtensor.unary import NATIVE_INPLACE_UNARY_FNS, NATIVE_UNARY_FNS, UNARY_NAMES
 from torch.masked.maskedtensor.binary import NATIVE_BINARY_FNS, NATIVE_INPLACE_BINARY_FNS, BINARY_NAMES
 from torch.masked.maskedtensor.reductions import REDUCE_NAMES
@@ -132,6 +132,19 @@ class TestBasicsDevice(TestCase):
             masked_tensor(data, mt)
         with self.assertRaisesRegex(TypeError, "mask must be a Tensor"):
             masked_tensor(data, 0)
+
+    def test_map_mt_args_kwargs_uses_kwarg_values(self, device):
+        mask = torch.tensor([True, False, True], device=device)
+        mt1 = torch.masked.MaskedTensor(torch.tensor([1.0, 2.0, 3.0], device=device), mask)
+        mt2 = torch.masked.MaskedTensor(torch.tensor([4.0, 5.0, 6.0], device=device), mask)
+
+        # kwargs must be mapped from their own values, not from the last positional arg
+        _, impl_kwargs = _map_mt_args_kwargs([mt1], {"other": mt2}, lambda t: t.get_data())
+        self.assertEqual(impl_kwargs["other"], mt2.get_data())
+
+        # an empty positional list must not raise UnboundLocalError
+        _, impl_kwargs = _map_mt_args_kwargs([], {"other": mt2}, lambda t: t.get_data())
+        self.assertEqual(impl_kwargs["other"], mt2.get_data())
 
     def test_diff_layouts(self, device):
         data = torch.randn((3, 4), device=device).to_sparse_coo()
