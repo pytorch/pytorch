@@ -1,4 +1,5 @@
 import collections
+import functools
 from collections.abc import Callable
 from typing import Any, Optional
 
@@ -497,6 +498,40 @@ class StreamVariable(StreamContextVariable):
             and self.source.device.index is None
         )
 
+    def _comparison_eager_value(self, is_current: bool) -> torch.Stream:
+        # A current stream is traced as a plain torch.Stream; give it the type
+        # its API returns so the comparison dispatches as it does in eager.
+        value, cls = self.value, self.python_type()
+        if not is_current or type(value) is cls:
+            return value
+        try:
+            return cls(
+                stream_id=value.stream_id,
+                device_index=value.device_index,
+                device_type=value.device_type,
+            )
+        except Exception as e:
+            # An out-of-tree Stream upcast by the registry fallback may not
+            # accept the keyword arguments Dynamo rebuilds with. Break the
+            # graph instead of surfacing a hard internal error.
+            unimplemented(
+                gb_type="unsupported Stream constructor for current-stream comparison",
+                context=f"cls={cls!r}, error={type(e).__name__}: {e}",
+                explanation=(
+                    f"Comparing a stream with the current stream of device "
+                    f"{self.device.type!r} rebuilds the current stream as "
+                    f"{getattr(cls, '__name__', cls)!r} using stream_id=, "
+                    "device_index= and device_type=."
+                ),
+                hints=[
+                    "A stream-capable backend's exposes_streams() contract "
+                    "requires its torch.Stream subclass to be constructible "
+                    "from stream_id=, device_index= and device_type=.",
+                    *graph_break_hints.SUPPORTABLE,
+                ],
+                from_exc=e,
+            )
+
     tp_getset = {
         "device": GetSet(_stream_device_get, readonly_setter),
         "device_index": GetSet(_stream_device_index_get, readonly_setter),
@@ -683,20 +718,8 @@ class StreamVariable(StreamContextVariable):
             if other.source:
                 install_guard(other.source.make_guard(GuardBuilder.EQUALS_MATCH))
 
-        def eager_value(var: StreamVariable, is_current: bool) -> torch.Stream:
-            # A current stream is traced as a plain torch.Stream; give it the type
-            # its API returns so the comparison dispatches as it does in eager.
-            value, cls = var.value, var.python_type()
-            if not is_current or type(value) is cls:
-                return value
-            return cls(
-                stream_id=value.stream_id,
-                device_index=value.device_index,
-                device_type=value.device_type,
-            )
-
-        lhs = eager_value(self, self_is_current)
-        rhs = eager_value(other, other_is_current)
+        lhs = self._comparison_eager_value(self_is_current)
+        rhs = other._comparison_eager_value(other_is_current)
         return VariableTracker.build(tx, cmp_name_to_op_mapping[op](lhs, rhs))
 
     def as_proxy(self) -> Proxy:
@@ -788,8 +811,49 @@ _stream_fn_to_variable_cls: dict[object, type[StreamVariable]] = {
 }
 
 
+@functools.cache
+def _stream_variable_cls_for_interface(
+    stream_type: type, handle_attr: str | None, name: str
+) -> type[StreamVariable]:
+    """Derive a StreamVariable subclass for a device interface.
+
+    Keyed on (Stream, handle attr, name) rather than the interface object,
+    so re-registering with different attributes cannot serve a stale class.
+    """
+    attrs: dict[str, Any] = {"_cpython_type": stream_type}
+    if handle_attr is not None:
+        attrs["_device_handle_attr"] = handle_attr
+        attrs["tp_getset"] = {
+            handle_attr: GetSet(
+                StreamVariable._stream_device_handle_get, readonly_setter
+            )
+        }
+    return type(f"{name}StreamVariable", (StreamVariable,), attrs)
+
+
 def _get_stream_variable_cls(stream_fn: object) -> type[StreamVariable] | None:
-    return _stream_fn_to_variable_cls.get(stream_fn)
+    cls = _stream_fn_to_variable_cls.get(stream_fn)
+    if cls is not None:
+        return cls
+    # Generic upcast path: derive from the first interface owning this fn
+    # whose Stream is a proper torch.Stream subclass, so partial fills and
+    # torch.Stream aliases (MTIA) cannot shadow a capable match.
+    from ..device_interface import get_registered_device_interfaces
+
+    for _, di in get_registered_device_interfaces():
+        if di.current_stream is not stream_fn:
+            continue
+        stream_type = di.Stream
+        # Stricter than exposes_streams(): also skips torch.Stream aliases.
+        if (
+            isinstance(stream_type, type)
+            and stream_type is not torch.Stream
+            and issubclass(stream_type, torch.Stream)
+        ):
+            return _stream_variable_cls_for_interface(
+                stream_type, di.stream_handle_attr, di.__name__
+            )
+    return None
 
 
 class EventVariable(VariableTracker):
