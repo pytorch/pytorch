@@ -10,6 +10,7 @@
 
 #include <c10/util/error.h>
 #ifdef _WIN32
+#include <c10/util/ScopeExit.h>
 #include <c10/util/Unicode.h>
 #endif
 
@@ -143,7 +144,6 @@ MapAllocator::MapAllocator(WithFd /*unused*/, std::string_view filename, int fd,
   } else {
 
     HANDLE hfile;
-    HANDLE hmfile;
     LARGE_INTEGER hfilesz;
 
     if (flags_ & ALLOCATOR_MAPPED_EXCLUSIVE) {
@@ -178,6 +178,8 @@ MapAllocator::MapAllocator(WithFd /*unused*/, std::string_view filename, int fd,
         TORCH_CHECK(false, "could not open file <", filename_, "> in read-only mode; error code: <", GetLastError(), ">");
       }
     }
+    auto file_handle_guard =
+        c10::make_scope_exit([hfile]() { CloseHandle(hfile); });
 
     if (GetFileSizeEx(hfile, &hfilesz) == 0) {
       TORCH_CHECK(false, "could not get file size: <", filename_, ">; error code: <", GetLastError(), ">");
@@ -188,16 +190,13 @@ MapAllocator::MapAllocator(WithFd /*unused*/, std::string_view filename, int fd,
         if (flags_) {
           hfilesz.QuadPart = size;
           if (SetFilePointerEx(hfile, hfilesz, NULL, FILE_BEGIN) == 0) {
-            CloseHandle(hfile);
-            TORCH_CHECK(false, "unable to stretch file <", filename_, "> to the right size; error code: <", GetLastError(), ">", filename_);
+            TORCH_CHECK(false, "unable to stretch file <", filename_, "> to the right size; error code: <", GetLastError(), ">");
           }
           if (SetEndOfFile(hfile) == 0) {
-            CloseHandle(hfile);
             TORCH_CHECK(false, "unable to write to file <", filename_, ">; error code: <", GetLastError(), ">");
           }
         } else {
-          CloseHandle(hfile);
-          TORCH_CHECK(false, "file <", filename_, "> size <", hfilesz.QuadPart, "> is smaller than the required mapping size <", size, ">; error code: <", GetLastError(), ">");
+          TORCH_CHECK(false, "file <", filename_, "> size <", hfilesz.QuadPart, "> is smaller than the required mapping size <", size, ">");
         }
       }
     } else {
@@ -208,26 +207,32 @@ MapAllocator::MapAllocator(WithFd /*unused*/, std::string_view filename, int fd,
 
     hfilesz.QuadPart = size_;
 
-    /* get map handle */
-    if (flags_) {
-      if ( (hmfile = CreateFileMappingW(hfile, NULL, PAGE_READWRITE, hfilesz.HighPart, hfilesz.LowPart, NULL)) == NULL ) {
-        TORCH_CHECK(false, "could not create a map on file <", filename_, ">; error code: <", GetLastError(), ">");
-      }
-    } else {
-      if ( (hmfile = CreateFileMappingW(hfile, NULL, PAGE_WRITECOPY, hfilesz.HighPart, hfilesz.LowPart, NULL)) == NULL ) {
-        TORCH_CHECK(false, "could not create a map on file <", filename_, ">; error code: <", GetLastError(), ">");
-      }
-    }
+    const HANDLE hmfile = CreateFileMappingW(
+        hfile,
+        nullptr,
+        flags_ ? PAGE_READWRITE : PAGE_WRITECOPY,
+        hfilesz.HighPart,
+        hfilesz.LowPart,
+        nullptr);
+    TORCH_CHECK(
+        hmfile,
+        "could not create a map on file <",
+        filename_,
+        ">; error code: <",
+        GetLastError(),
+        ">");
+    auto mapping_handle_guard =
+        c10::make_scope_exit([hmfile]() { CloseHandle(hmfile); });
 
-    /* map the stuff */
-    if(flags_) {
-      base_ptr_ = MapViewOfFile(hmfile, FILE_MAP_ALL_ACCESS, 0, 0, 0);
-    } else {
-      base_ptr_ = MapViewOfFile(hmfile, FILE_MAP_COPY, 0, 0, 0);
-    }
-
-    CloseHandle(hfile);
-    CloseHandle(hmfile);
+    base_ptr_ = MapViewOfFile(
+        hmfile, flags_ ? FILE_MAP_ALL_ACCESS : FILE_MAP_COPY, 0, 0, 0);
+    TORCH_CHECK(
+        base_ptr_,
+        "could not map view of file <",
+        filename_,
+        ">; error code: <",
+        GetLastError(),
+        ">");
   }
 #else /* _WIN32 */
   {
