@@ -150,8 +150,13 @@ def _fa3_common_support_error(
         return "ragged query must be 3D"
     if not torch.cuda.is_available():
         return "CUDA not available"
-    if _get_device_major(query.device) != 9:
-        return "FA3 requires compute capability 9.0"
+    # The FA3 build has SM80 kernels (fp16/bf16, which also run on SM86/SM89)
+    # and SM90 kernels; fp8 is Hopper only.
+    major = _get_device_major(query.device)
+    if major not in (8, 9):
+        return "FA3 requires compute capability 8.x or 9.0"
+    if major == 8 and query.dtype == torch.float8_e4m3fn:
+        return "FA3 fp8 requires compute capability 9.0"
     return None
 
 
@@ -195,6 +200,8 @@ def _fa3_forward_support_error(
         if error == "inputs must share device":
             return "query, key, value must be on same device"
         return error
+    if _get_device_major(query.device) == 8 and value.size(-1) != query.size(-1):
+        return "FA3 on compute capability 8.x needs value head_dim == query head_dim"
     return None
 
 

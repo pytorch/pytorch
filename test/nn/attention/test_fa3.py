@@ -27,13 +27,21 @@ def _fa3_dependencies_available() -> bool:
     if not torch.cuda.is_available():
         return False
     major, _ = torch.cuda.get_device_capability(torch.cuda.current_device())
-    if major != 9:  # FA3 requires Hopper (SM90)
+    if major not in (8, 9):  # FA3 has SM80 and SM90 kernels
         return False
     try:
         importlib.import_module("flash_attn_interface")
     except ModuleNotFoundError:
         return False
     return True
+
+
+def _fa3_fp8_available() -> bool:
+    # FA3 fp8 kernels are Hopper only
+    return (
+        _fa3_dependencies_available()
+        and torch.cuda.get_device_capability(torch.cuda.current_device())[0] == 9
+    )
 
 
 class TestFlashAttentionFA3(FlashAttentionTestMixin, TestCase):
@@ -119,7 +127,7 @@ class TestFlashAttentionFA3(FlashAttentionTestMixin, TestCase):
 
     # ==================== FP8 TESTS ====================
 
-    @unittest.skipUnless(_fa3_dependencies_available(), "FA3 backend unavailable")
+    @unittest.skipUnless(_fa3_fp8_available(), "FA3 fp8 needs SM90")
     @parametrize("batch", [1, 2])
     @parametrize("seq_len", [512, 1024])
     @parametrize("heads", [4, 8])
@@ -166,7 +174,7 @@ class TestFlashAttentionFA3(FlashAttentionTestMixin, TestCase):
         self.assertFalse(torch.isnan(out).any())
         self.assertTrue(torch.isfinite(out).all())
 
-    @unittest.skipUnless(_fa3_dependencies_available(), "FA3 backend unavailable")
+    @unittest.skipUnless(_fa3_fp8_available(), "FA3 fp8 needs SM90")
     @parametrize("is_causal", [False, True])
     def test_fp8_forward_correctness(self, device, is_causal):
         """Test FP8 forward numerical correctness against bf16 reference."""
@@ -224,7 +232,7 @@ class TestFlashAttentionFA3(FlashAttentionTestMixin, TestCase):
             lambda msg: f"{msg}\nFP8 error {error:.4f} exceeds tolerance",
         )
 
-    @unittest.skipUnless(_fa3_dependencies_available(), "FA3 backend unavailable")
+    @unittest.skipUnless(_fa3_fp8_available(), "FA3 fp8 needs SM90")
     def test_fp8_forward_with_descale(self, device):
         """Test FP8 forward with non-trivial descale values."""
         shape = SdpaShape(2, 4, 256, 64)
@@ -272,7 +280,7 @@ class TestFlashAttentionFA3(FlashAttentionTestMixin, TestCase):
         self.assertFalse(torch.isnan(out).any())
         self.assertTrue(torch.isfinite(out).all())
 
-    @unittest.skipUnless(_fa3_dependencies_available(), "FA3 backend unavailable")
+    @unittest.skipUnless(_fa3_fp8_available(), "FA3 fp8 needs SM90")
     def test_fp8_backward_not_supported(self, device):
         """Test that FP8 backward raises appropriate warning."""
         shape = SdpaShape(2, 4, 256, 64)
@@ -321,7 +329,7 @@ class TestFlashAttentionFA3(FlashAttentionTestMixin, TestCase):
                 "Expected warning about FP8 backward not being supported",
             )
 
-    @unittest.skipUnless(_fa3_dependencies_available(), "FA3 backend unavailable")
+    @unittest.skipUnless(_fa3_fp8_available(), "FA3 fp8 needs SM90")
     @parametrize("is_causal", [False, True])
     def test_compiled_fp8_forward(self, device, is_causal):
         """Test that FP8 forward works with torch.compile."""
