@@ -93,6 +93,11 @@ from torch.testing._comparison import (
     TensorLikePair,
 )
 from torch.testing._internal.common_dtype import get_all_dtypes
+from torch.testing._internal.rerun_code_skip import (
+    mark_rerun_code_skip,
+    rerun_code_skip_reason,
+    RUN_CODE_SKIPS,
+)
 from torch.utils._import_utils import _check_module_exists
 import torch.utils._pytree as pytree
 from torch.utils import cpp_extension
@@ -2139,7 +2144,7 @@ def add_skip_condition(fn, predicate, reason):
     fn._skip_conditions = (*getattr(fn, "_skip_conditions", ()), (predicate, reason))
 
 
-def lazy_skip_if(condition_fn, reason):
+def lazy_skip_if(condition_fn, reason, *, rerun_when_disabled=False):
     """Skip a test (function or class) when ``condition_fn()`` is true.
 
     For function targets the condition is evaluated each time the test
@@ -2152,9 +2157,16 @@ def lazy_skip_if(condition_fn, reason):
     Prefer this helper over hand-rolled ``@wraps + raise SkipTest``
     wrappers, which silently drop classes from discovery when applied at
     class scope.
+
+    ``rerun_when_disabled`` defaults to false. When it is true and
+    rerun-disabled-tests mode is on, the test runs and its reason is
+    recorded instead of skipped. Shared helpers leave the default false.
     """
 
     def decorator(fn):
+        if rerun_when_disabled and RUN_CODE_SKIPS:
+            return mark_rerun_code_skip(fn, reason, lambda cls: condition_fn())
+
         if isinstance(fn, type):
             if condition_fn():
                 fn.__unittest_skip__ = True  # type: ignore[attr-defined]
@@ -2170,19 +2182,21 @@ def lazy_skip_if(condition_fn, reason):
     return decorator
 
 
-def _static_skip_if(condition_fn, reason):
+def _static_skip_if(condition_fn, reason, *, rerun_when_disabled=False):
     r"""Like ``lazy_skip_if``, for conditions that cannot change before a test runs.
 
     Use only for fixed environment or build properties. Arbitrary callbacks
     belong in ``lazy_skip_if`` and are evaluated at run time.
+    ``rerun_when_disabled`` is forwarded to ``lazy_skip_if`` and defaults to false.
     """
     def decorator(fn):
-        wrapped = lazy_skip_if(condition_fn, reason)(fn)
-        if not isinstance(fn, type):
+        wrapped = lazy_skip_if(
+            condition_fn, reason, rerun_when_disabled=rerun_when_disabled
+        )(fn)
+        if not isinstance(fn, type) and not (rerun_when_disabled and RUN_CODE_SKIPS):
             add_skip_condition(wrapped, lambda cls: condition_fn(), reason)
         return wrapped
     return decorator
-
 
 requires_accelerator = lazy_skip_if(
     lambda: not torch.accelerator.is_available(),
@@ -2395,8 +2409,10 @@ def skipIfTorchDynamo(msg="test doesn't currently work with dynamo"):
     return decorator
 
 def skipIfTorchInductor(msg="test doesn't currently work with torchinductor",
-                        condition=TEST_WITH_TORCHINDUCTOR):
+                        condition=TEST_WITH_TORCHINDUCTOR, *, rerun_when_disabled=False):
     def decorator(fn):
+        if rerun_when_disabled and RUN_CODE_SKIPS:
+            return mark_rerun_code_skip(fn, msg, lambda cls: condition)
         if not isinstance(fn, type):
             @wraps(fn)
             def wrapper(*args, **kwargs):
@@ -2493,7 +2509,11 @@ def markDynamoStrictTest(cls_or_func=None, nopython=False):
 
 
 def skipRocmIfTorchInductor(msg="test doesn't currently work with torchinductor on the ROCm stack"):
-    return skipIfTorchInductor(msg=msg, condition=TEST_WITH_ROCM and TEST_WITH_TORCHINDUCTOR)
+    return skipIfTorchInductor(
+        msg=msg,
+        condition=TEST_WITH_ROCM and TEST_WITH_TORCHINDUCTOR,
+        rerun_when_disabled=True,
+    )
 
 def skipIfLegacyJitExecutor(msg="test doesn't currently work with legacy JIT executor"):
     def decorator(fn):
@@ -2655,14 +2675,18 @@ def skipIfNNModuleInlined(
 
     return decorator
 
-def skipIfRocm(func=None, *, msg="test doesn't currently work on the ROCm stack"):
-    decorator = _static_skip_if(lambda: TEST_WITH_ROCM, f"skipIfRocm: {msg}")
+def skipIfRocm(func=None, *, msg="test doesn't currently work on the ROCm stack", rerun_when_disabled=True):
+    decorator = _static_skip_if(
+        lambda: TEST_WITH_ROCM, f"skipIfRocm: {msg}", rerun_when_disabled=rerun_when_disabled
+    )
     return decorator(func) if func is not None else decorator
 
-def skipIfRocm_BUGGY(func=None, *, msg="test doesn't currently work on the ROCm stack"):
+def skipIfRocm_BUGGY(func=None, *, msg="test doesn't currently work on the ROCm stack", rerun_when_disabled=True):
     """Old skipIfRocm that silently drops classes from discovery. Migrate to skipIfRocm."""
     def dec_fn(fn):
         reason = f"skipIfRocm: {msg}"
+        if rerun_when_disabled and RUN_CODE_SKIPS:
+            return mark_rerun_code_skip(fn, reason, lambda cls: TEST_WITH_ROCM)
 
         @wraps(fn)
         def wrapper(*args, **kwargs):
@@ -2684,13 +2708,21 @@ def isRocmArchAnyOf(arch: tuple[str, ...]):
     rocmArch = getRocmArchName()
     return any(x in rocmArch for x in arch)
 
-def skipIfRocmArch(arch: tuple[str, ...]):
+def skipIfRocmArch(arch: tuple[str, ...], *, rerun_when_disabled=False):
     return lazy_skip_if(
         lambda: TEST_WITH_ROCM and isRocmArchAnyOf(arch),
         f"skipIfRocm: test skipped on {arch}",
+        rerun_when_disabled=rerun_when_disabled,
     )
 
-def runOnRocm(fn):
+def runOnRocm(fn=None, *, rerun_when_disabled=False):
+    if fn is None:
+        return lambda fn: runOnRocm(fn, rerun_when_disabled=rerun_when_disabled)
+    if rerun_when_disabled and RUN_CODE_SKIPS:
+        return mark_rerun_code_skip(
+            fn, "test currently only works on the ROCm stack", lambda cls: not TEST_WITH_ROCM
+        )
+
     @wraps(fn)
     def wrapper(*args, **kwargs):
         if TEST_WITH_ROCM:
@@ -2700,12 +2732,17 @@ def runOnRocm(fn):
     add_skip_condition(wrapper, lambda cls: not TEST_WITH_ROCM, "test currently only works on the ROCm stack")
     return wrapper
 
-def runOnRocmArch(arch: tuple[str, ...]):
+def runOnRocmArch(arch: tuple[str, ...], *, rerun_when_disabled=False):
     def dec_fn(fn):
+        reason = f"skipIfRocm: test only runs on {arch}"
+        if rerun_when_disabled and RUN_CODE_SKIPS:
+            return mark_rerun_code_skip(
+                fn, reason, lambda cls: TEST_WITH_ROCM and not isRocmArchAnyOf(arch)
+            )
+
         @wraps(fn)
         def wrap_fn(self, *args, **kwargs):
             if TEST_WITH_ROCM and not isRocmArchAnyOf(arch):
-                reason = f"skipIfRocm: test only runs on {arch}"
                 raise unittest.SkipTest(reason)
             return fn(self, *args, **kwargs)
         return wrap_fn
@@ -2722,8 +2759,10 @@ def xfailIf(condition):
             return func
     return wrapper
 
-def skipIfXpu(func=None, *, msg="test doesn't currently work on the XPU stack"):
-    decorator = _static_skip_if(lambda: TEST_XPU, f"skipIfXpu: {msg}")
+def skipIfXpu(func=None, *, msg="test doesn't currently work on the XPU stack", rerun_when_disabled=False):
+    decorator = _static_skip_if(
+        lambda: TEST_XPU, f"skipIfXpu: {msg}", rerun_when_disabled=rerun_when_disabled
+    )
     return decorator(func) if func is not None else decorator
 
 def skipIfXpu_BUGGY(func=None, *, msg="test doesn't currently work on the XPU stack"):
@@ -2742,7 +2781,13 @@ def skipIfXpu_BUGGY(func=None, *, msg="test doesn't currently work on the XPU st
         return dec_fn(func)
     return dec_fn
 
-def skipIfMPS(fn):
+def skipIfMPS(fn=None, *, rerun_when_disabled=False):
+    if fn is None:
+        return lambda fn: skipIfMPS(fn, rerun_when_disabled=rerun_when_disabled)
+    if rerun_when_disabled and RUN_CODE_SKIPS:
+        return mark_rerun_code_skip(
+            fn, "test doesn't currently work with MPS", lambda cls: TEST_MPS
+        )
     reason = "test doesn't currently work with MPS"
     # Class-level skip falls back to the global TEST_MPS check; the wrapper
     # below inspects args[0].device_type, which is only available per-method.
@@ -2807,7 +2852,7 @@ def getRocmVersion() -> tuple[int, ...]:
     return _get_torch_rocm_version()
 
 # Skips a test on CUDA if ROCm is available and its version is lower than requested.
-def skipIfRocmVersionLessThan(version=None):
+def skipIfRocmVersionLessThan(version=None, *, rerun_when_disabled=False):
     def _should_skip():
         if not TEST_WITH_ROCM:
             return False
@@ -2817,13 +2862,17 @@ def skipIfRocmVersionLessThan(version=None):
             or version is None
             or rocm_version_tuple < tuple(version)
         )
-    return lazy_skip_if(_should_skip, f"ROCm version less than {version} required")
+    return lazy_skip_if(
+        _should_skip,
+        f"ROCm version less than {version} required",
+        rerun_when_disabled=rerun_when_disabled,
+    )
 
 # Skips a test on ROCm if the version is at least the given major.minor tuple.
 # Use for failures introduced in a ROCm release that pass on older versions,
 # e.g. skipIfRocmVersionAtLeast([7, 14]) skips on 7.14+ but runs on 7.2.x.
 # Built on lazy_skip_if so it works on both test methods and test classes.
-def skipIfRocmVersionAtLeast(version=None):
+def skipIfRocmVersionAtLeast(version=None, *, rerun_when_disabled=True):
     def _should_skip():
         if not TEST_WITH_ROCM:
             return False
@@ -2833,16 +2882,22 @@ def skipIfRocmVersionAtLeast(version=None):
             and version is not None
             and rocm_version_tuple >= tuple(version)
         )
-    return lazy_skip_if(_should_skip, f"ROCm version at least {version}: known failure")
+    return lazy_skip_if(
+        _should_skip,
+        f"ROCm version at least {version}: known failure",
+        rerun_when_disabled=rerun_when_disabled,
+    )
 
 # Skips a test on ROCm when the version is in [first_bad, first_good), for a
 # regression introduced in one release and fixed in a later one. The window
 # lives only here, so the skip reason cannot drift from the version check.
-def skipIfRocmVersionInRange(first_bad, first_good, reason):
+def skipIfRocmVersionInRange(first_bad, first_good, reason, *, rerun_when_disabled=True):
     def _should_skip():
         return TEST_WITH_ROCM and tuple(first_bad) <= getRocmVersion() < tuple(first_good)
     window = f"ROCm >= {'.'.join(map(str, first_bad))}, < {'.'.join(map(str, first_good))}"
-    return lazy_skip_if(_should_skip, f"{reason} ({window})")
+    return lazy_skip_if(
+        _should_skip, f"{reason} ({window})", rerun_when_disabled=rerun_when_disabled
+    )
 
 def skipIfNotMiopenSuggestNHWC(fn):
     return _static_skip_if(
@@ -2850,19 +2905,25 @@ def skipIfNotMiopenSuggestNHWC(fn):
         "test doesn't currently work without MIOpen NHWC activation",
     )(fn)
 
-def skipIfWindows(func=None, *, msg="test doesn't currently work on the Windows stack"):
-    decorator = _static_skip_if(lambda: IS_WINDOWS, f"skipIfWindows: {msg}")
-    return decorator(func) if func is not None else decorator
-
-def skipIfWindowsXPU(func=None, *, msg="test doesn't currently work on the Windows stack"):
-    decorator = lazy_skip_if(
-        lambda: IS_WINDOWS and torch.xpu.is_available(), f"skipIfWindowsXPU: {msg}"
+def skipIfWindows(func=None, *, msg="test doesn't currently work on the Windows stack", rerun_when_disabled=False):
+    decorator = _static_skip_if(
+        lambda: IS_WINDOWS, f"skipIfWindows: {msg}", rerun_when_disabled=rerun_when_disabled
     )
     return decorator(func) if func is not None else decorator
 
-def skipIfRocmWindows(func=None, *, msg="test doesn't currently work on the Windows ROCm stack"):
+def skipIfWindowsXPU(func=None, *, msg="test doesn't currently work on the Windows stack", rerun_when_disabled=False):
     decorator = lazy_skip_if(
-        lambda: IS_WINDOWS and torch.version.hip, f"skipIfRocmWindows: {msg}"
+        lambda: IS_WINDOWS and torch.xpu.is_available(),
+        f"skipIfWindowsXPU: {msg}",
+        rerun_when_disabled=rerun_when_disabled,
+    )
+    return decorator(func) if func is not None else decorator
+
+def skipIfRocmWindows(func=None, *, msg="test doesn't currently work on the Windows ROCm stack", rerun_when_disabled=False):
+    decorator = lazy_skip_if(
+        lambda: IS_WINDOWS and torch.version.hip,
+        f"skipIfRocmWindows: {msg}",
+        rerun_when_disabled=rerun_when_disabled,
     )
     return decorator(func) if func is not None else decorator
 
@@ -3823,10 +3884,26 @@ def check_if_enable(test: unittest.TestCase):
             raise unittest.SkipTest(skip_msg)
 
         if not should_skip and RERUN_DISABLED_TESTS:
-            # Probably test has disable issue but not for this platform
-            skip_msg = "Test is enabled but --rerun-disabled-tests verification mode is set, so only" \
-                " disabled tests are run"
-            raise unittest.SkipTest(skip_msg)
+            # Probably test has disable issue but not for this platform. Known-failure
+            # code skips without any disable issue still run; see rerun_code_skip.py.
+            # test_fn is None when a helper builds a TestCase and calls setUp
+            # directly. Those callers are not code skips; do not crash looking
+            # up a method that was never installed.
+            is_code_skip = (
+                test_fn is not None
+                and rerun_code_skip_reason(test_fn, type(test)) is not None
+            )
+            # A code skip that is also listed stays skipped here when this
+            # platform is not one of its platforms. should_skip already handled
+            # the matching-platform case above.
+            listed_anywhere = is_code_skip and any(
+                _matches_test(disabled_test, classname, test_name, sanitized_testname)
+                for disabled_test in disabled_tests_dict
+            )
+            if not is_code_skip or listed_anywhere:
+                skip_msg = "Test is enabled but --rerun-disabled-tests verification mode is set, so only" \
+                    " disabled tests are run"
+                raise unittest.SkipTest(skip_msg)
 
     reason = _fast_test_skip_reason(test_fn)
     if reason is not None:

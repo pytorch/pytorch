@@ -61,6 +61,7 @@ from torch.testing._internal.common_utils import (
     TestCase,
     validate_test_name,
 )
+from torch.testing._internal.rerun_code_skip import mark_rerun_code_skip, RUN_CODE_SKIPS
 
 
 _T = TypeVar("_T")
@@ -1864,10 +1865,11 @@ def _skips_on_device_type(should_skip):
 
 
 class skipIf:
-    def __init__(self, dep, reason, device_type=None):
+    def __init__(self, dep, reason, device_type=None, *, rerun_when_disabled=False):
         self.dep = dep
         self.reason = reason
         self.device_type = device_type
+        self.rerun_when_disabled = rerun_when_disabled
 
     def _matches_device(self, device_type) -> bool:
         return self.device_type == device_type or (
@@ -1889,6 +1891,22 @@ class skipIf:
         return None
 
     def __call__(self, fn):
+        if self.rerun_when_disabled and RUN_CODE_SKIPS and type(self.dep) is bool:
+            device_type = self.device_type
+            dep = self.dep
+
+            def condition(cls):
+                if not dep:
+                    return False
+                if device_type is None:
+                    return True
+                actual = _device_type_at_collection(cls)
+                if actual is None:
+                    return False
+                return self._matches_device(actual)
+
+            return mark_rerun_code_skip(fn, self.reason, condition)
+
         @wraps(fn)
         def dep_fn(slf, *args, **kwargs):
             # Plain TestCases have no device_type; only read it when the
@@ -1932,8 +1950,10 @@ class skipCPUIf(skipIf):
 
 # Skips a test on CUDA if the condition is true.
 class skipCUDAIf(skipIf):
-    def __init__(self, dep, reason):
-        super().__init__(dep, reason, device_type="cuda")
+    def __init__(self, dep, reason, *, rerun_when_disabled=False):
+        super().__init__(
+            dep, reason, device_type="cuda", rerun_when_disabled=rerun_when_disabled
+        )
 
 
 # Skips a test on XPU if the condition is true.
@@ -2778,10 +2798,17 @@ def skipCUDAIfNoMagmaAndNoCusolver(fn):
 
 
 # Skips a test on CUDA when using ROCm.
-def skipCUDAIfRocm(func=None, *, msg="test doesn't currently work on the ROCm stack"):
+def skipCUDAIfRocm(
+    func=None,
+    *,
+    msg="test doesn't currently work on the ROCm stack",
+    rerun_when_disabled=True,
+):
     def dec_fn(fn):
         reason = f"skipCUDAIfRocm: {msg}"
-        return skipCUDAIf(TEST_WITH_ROCM, reason=reason)(fn)
+        return skipCUDAIf(
+            TEST_WITH_ROCM, reason=reason, rerun_when_disabled=rerun_when_disabled
+        )(fn)
 
     if func:
         return dec_fn(func)

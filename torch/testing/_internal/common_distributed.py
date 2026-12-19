@@ -56,6 +56,7 @@ from torch.testing._internal.distributed.multi_threaded_pg import (
     _uninstall_threaded_pg,
     ProcessLocalGroup,
 )
+from torch.testing._internal.rerun_code_skip import mark_rerun_code_skip, RUN_CODE_SKIPS
 
 
 logger = logging.getLogger(__name__)
@@ -567,15 +568,33 @@ PLATFORM_SUPPORTS_SYMM_MEM: bool = LazyVal(
 )
 
 
-def skip_if_rocm_multiprocess(func):
+def skip_if_rocm_multiprocess(func=None, *, rerun_when_disabled=True):
     """Skips a test for ROCm multiprocess UTs"""
-    return unittest.skipIf(TEST_WITH_ROCM, TEST_SKIPS["skipIfRocm"].message)(func)
+    reason = TEST_SKIPS["skipIfRocm"].message
+
+    def decorate(fn):
+        if rerun_when_disabled and RUN_CODE_SKIPS:
+            return mark_rerun_code_skip(fn, reason, lambda cls: TEST_WITH_ROCM)
+        return unittest.skipIf(TEST_WITH_ROCM, reason)(fn)
+
+    if func is not None:
+        return decorate(func)
+    return decorate
 
 
-def skip_if_rocm_arch_multiprocess(arch: tuple[str, ...]):
+def skip_if_rocm_arch_multiprocess(arch: tuple[str, ...], *, rerun_when_disabled=False):
     """Skips a test for given ROCm archs - multiprocess UTs"""
 
     def decorator(func):
+        if rerun_when_disabled and RUN_CODE_SKIPS:
+            reason = f"skip_if_rocm_arch_multiprocess: test skipped on {arch}"
+            return mark_rerun_code_skip(
+                func,
+                reason,
+                lambda cls: TEST_WITH_ROCM
+                and torch.cuda.get_device_properties(0).gcnArchName.split(":")[0]
+                in arch,
+            )
         reason = None
         if TEST_WITH_ROCM:
             prop = torch.cuda.get_device_properties(0).gcnArchName.split(":")[0]
@@ -599,10 +618,20 @@ def _rocm_version_tuple():
     return tuple(int(x) for x in rocm_version.split("."))
 
 
-def skip_if_rocm_ver_lessthan_multiprocess(version=None):
+def skip_if_rocm_ver_lessthan_multiprocess(version=None, *, rerun_when_disabled=False):
     """Skips a test for ROCm based on ROCm ver - multiprocess UTs"""
 
     def decorator(func):
+        if rerun_when_disabled and RUN_CODE_SKIPS:
+            reason = (
+                f"skip_if_rocm_ver_lessthan_multiprocess: ROCm >= {version} required"
+            )
+            return mark_rerun_code_skip(
+                func,
+                reason,
+                lambda cls: TEST_WITH_ROCM
+                and (version is None or _rocm_version_tuple() < tuple(version)),
+            )
         reason = None
         if TEST_WITH_ROCM:
             rocm_version_tuple = _rocm_version_tuple()
@@ -618,10 +647,21 @@ def skip_if_rocm_ver_lessthan_multiprocess(version=None):
     return decorator
 
 
-def skip_if_rocm_ver_atleast_multiprocess(version=None):
+def skip_if_rocm_ver_atleast_multiprocess(version=None, *, rerun_when_disabled=True):
     """Skips a test for ROCm if the version is at least the given tuple - multiprocess UTs"""
 
     def decorator(func):
+        if rerun_when_disabled and RUN_CODE_SKIPS:
+            reason = f"skip_if_rocm_ver_atleast_multiprocess: known failure on ROCm >= {version}"
+            return mark_rerun_code_skip(
+                func,
+                reason,
+                lambda cls: (
+                    TEST_WITH_ROCM
+                    and version is not None
+                    and _rocm_version_tuple() >= tuple(version)
+                ),
+            )
         reason = None
         if TEST_WITH_ROCM:
             rocm_version_tuple = _rocm_version_tuple()
