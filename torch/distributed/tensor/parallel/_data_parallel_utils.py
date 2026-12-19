@@ -23,7 +23,7 @@ def _flatten_tensor(
     tensor: torch.Tensor,
 ) -> tuple[torch.Tensor, DTensorSpec | None]:
     if isinstance(tensor, DTensor):
-        tensor._local_tensor.requires_grad_()
+        tensor._local_tensor.requires_grad_(tensor.requires_grad)
         return tensor._local_tensor, tensor._spec
     return tensor, None
 

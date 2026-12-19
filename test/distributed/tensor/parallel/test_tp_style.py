@@ -9,6 +9,8 @@ from torch.distributed.device_mesh import init_device_mesh
 from torch.distributed.tensor import distribute_tensor, DTensor, Replicate, Shard
 from torch.distributed.tensor.debug import CommDebugMode
 from torch.distributed.tensor.parallel import parallelize_module
+from torch.distributed.tensor.parallel._data_parallel_utils import _flatten_tensor
+from torch.distributed.tensor.parallel.ddp import _localize_dtensor
 from torch.distributed.tensor.parallel.style import (
     ColwiseParallel,
     PrepareModuleInput,
@@ -96,6 +98,30 @@ class TensorParallelStyleTest(DTensorContinuousTestBase):
             out.sum().backward()
             # no comm in bwd
             self.assertEqual(comm_mode.get_total_counts(), 0)
+
+    @with_comms
+    def test_flatten_tensor_preserves_requires_grad(self):
+        mesh = init_device_mesh(self.device_type, (self.world_size,))
+        for requires_grad in (False, True):
+            dt = distribute_tensor(
+                torch.randn(4, 4, device=self.device_type), mesh, [Replicate()]
+            ).requires_grad_(requires_grad)
+            local, _ = _flatten_tensor(dt)
+            self.assertEqual(local.requires_grad, requires_grad)
+
+    @with_comms
+    def test_localize_dtensor_preserves_requires_grad(self):
+        mesh = init_device_mesh(self.device_type, (self.world_size,))
+
+        model = nn.Linear(16, 16, device=self.device_type)
+        model.weight.requires_grad = False
+        model.bias.requires_grad = True
+
+        colwise_mod = parallelize_module(model, mesh, ColwiseParallel())
+        _localize_dtensor(colwise_mod)
+
+        self.assertFalse(colwise_mod.weight.requires_grad)
+        self.assertTrue(colwise_mod.bias.requires_grad)
 
     @with_comms
     def test_colwise_parallel_preserves_requires_grad(self):
