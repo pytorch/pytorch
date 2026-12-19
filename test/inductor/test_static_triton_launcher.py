@@ -1077,6 +1077,38 @@ class TestStaticTritonLauncher(StaticLauncherTestMixin, TestCase):
         )
         self.assertEqual(new_arg0, arg0)
 
+    def test_tensor_arg_consumes_skip_next_torch_function(self, device):
+        @triton.jit
+        def add_one(arg0):
+            tl.store(arg0, tl.load(arg0) + 1)
+
+        arg0 = torch.zeros(1, dtype=torch.int32, device=device)
+        launcher = self._make_launcher(add_one[1,](arg0), device)
+        device_interface = get_interface_for_device(torch.device(device).type)
+        stream = device_interface.get_raw_stream(device_interface.current_device())
+        # Raises if the launch does not consume the skip-next flag, as
+        # Tensor.data_ptr() does.
+        torch._C._skip_one_hop_torch_function(
+            launcher.run, None, (1, 1, 1, stream, arg0), None
+        )
+        self.assertEqual(arg0, torch.tensor([2], dtype=torch.int32, device=device))
+
+    def test_raising_data_ptr_propagates(self, device):
+        @triton.jit
+        def add_one(arg0):
+            tl.store(arg0, tl.load(arg0) + 1)
+
+        class RaisingDataPtr(torch.Tensor):
+            def data_ptr(self):
+                raise ValueError("no data_ptr")
+
+        arg0 = torch.zeros(1, dtype=torch.int32, device=device)
+        launcher = self._make_launcher(add_one[1,](arg0), device)
+        device_interface = get_interface_for_device(torch.device(device).type)
+        stream = device_interface.get_raw_stream(device_interface.current_device())
+        with self.assertRaisesRegex(ValueError, "no data_ptr"):
+            launcher.run(1, 1, 1, stream, arg0.as_subclass(RaisingDataPtr))
+
     def test_constexpr(self, device):
         # Constexprs are compiled directly into the cubin file,
         # so we never need to pass it to StaticCudaLauncher.
