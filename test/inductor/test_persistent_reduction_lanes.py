@@ -7,13 +7,17 @@ from torch._inductor import config, metrics
 from torch._inductor.choices import InductorChoices
 from torch._inductor.utils import run_and_get_code
 from torch._inductor.virtualized import V
-from torch.testing._internal.common_device_type import instantiate_device_type_tests
+from torch.testing._internal.common_device_type import (
+    expectedFailureXPU,
+    instantiate_device_type_tests,
+)
 from torch.testing._internal.common_utils import (
     HardwareClassification,
     parametrize,
     run_tests,
     TestCase,
 )
+from torch.utils._triton import has_triton_for_device
 
 
 # The padded producer's rows are wider than its groups, so its write and the
@@ -34,9 +38,11 @@ def stacked_lanes(x, y):
 
 
 class TestPersistentReductionLanes(TestCase):
-    hw_classification = HardwareClassification.CUDA
+    hw_classification = HardwareClassification.ACCELERATOR
 
     def setUp(self):
+        if not has_triton_for_device(self.device_type):
+            self.skipTest(f"requires Triton on {self.device_type}")
         super().setUp()
         self.enterContext(
             config.patch(
@@ -66,6 +72,7 @@ class TestPersistentReductionLanes(TestCase):
             self.assertEqual(source.count("tl.load("), 2)
         return source
 
+    @expectedFailureXPU  # https://github.com/intel/torch-xpu-ops/issues/6638
     @parametrize("group,all_lanes", [(8, False), (64, False), (32, True)])
     def test_internal_rounded_source(self, device, group, all_lanes):
         def fn(x, y):
@@ -97,12 +104,17 @@ class TestPersistentReductionLanes(TestCase):
             self.check(fn, device)
 
     def test_three_output_asm_stack(self, device):
-        op, suffix, reg = (
-            ("v_add_f32", "", "v") if torch.version.hip else ("add.f32", ";", "f")
-        )
+        if torch.device(device).type == "xpu":
+            add = "add (M1_NM, 32) ${}(0,0)<1> ${}(0,0)<1;1,0> $35(0,0)<1;1,0>"
+            reg = "rw"
+        elif torch.version.hip:
+            add = "v_add_f32 ${}, ${}, $35"
+            reg = "v"
+        else:
+            add = "add.f32 ${}, ${}, $35;"
+            reg = "f"
         asm = "\n".join(
-            f"{op} ${output}, ${3 + lane}, $35{suffix}"
-            for output, lane in enumerate((0, 7, 31))
+            add.format(output, 3 + lane) for output, lane in enumerate((0, 7, 31))
         )
         constraints = ",".join([f"=&{reg}"] * 3 + [reg] * 33)
 
@@ -120,6 +132,7 @@ class TestPersistentReductionLanes(TestCase):
 
         self.check(fn, device, reference=stacked_lanes, kernels=2)
 
+    @expectedFailureXPU  # https://github.com/intel/torch-xpu-ops/issues/6638
     def test_concat_destination_reader_is_separate(self, device):
         def fn(x, y):
             packed = stacked_lanes(x, y)
@@ -128,6 +141,7 @@ class TestPersistentReductionLanes(TestCase):
         self.check(fn, device, kernels=3)
         self.assertEqual(metrics.codegen_nested_reduction, 1)
 
+    @expectedFailureXPU  # https://github.com/intel/torch-xpu-ops/issues/6638
     def test_concat_with_foreign_column(self, device):
         # Only one column of the stack is a lane epilogue; the other column is
         # written by an unrelated reduction.
@@ -140,6 +154,7 @@ class TestPersistentReductionLanes(TestCase):
         self.check(fn, device, extra=(z,), kernels=None)
         self.assertEqual(metrics.codegen_nested_reduction, 1)
 
+    @expectedFailureXPU  # https://github.com/intel/torch-xpu-ops/issues/6638
     def test_source_mutation_preserves_versions(self, device):
         def fn(x, y):
             maximum = x.float().abs().amax(-1)
@@ -156,6 +171,7 @@ class TestPersistentReductionLanes(TestCase):
         self.assertEqual(actual, expected, atol=0, rtol=0)
         self.assertEqual(actual_x, expected_x, atol=0, rtol=0)
 
+    @expectedFailureXPU  # https://github.com/intel/torch-xpu-ops/issues/6638
     @parametrize("disable_config", [False, True])
     def test_forced_looped_falls_back(self, device, disable_config):
         class LoopedChoices(InductorChoices):
@@ -193,6 +209,7 @@ class TestPersistentReductionLanes(TestCase):
         self.assertEqual(actual, expected, atol=0, rtol=0)
         self.assertEqual(metrics.generated_kernel_count, 2)
 
+    @expectedFailureXPU  # https://github.com/intel/torch-xpu-ops/issues/6638
     def test_looped_consumer_keeps_persistent_lane_group(self, device):
         # Alone, out2 plans as a looped stage over x. Joining it to the
         # persistent {w, maximum, out1} group would demote out1's lane read of w.
@@ -256,6 +273,7 @@ class TestPersistentReductionLanes(TestCase):
             torch._dynamo.maybe_mark_dynamic(y, 1)
             self.assertEqual(compiled(x, y), fn(x, y), atol=0, rtol=0)
 
+    @expectedFailureXPU  # https://github.com/intel/torch-xpu-ops/issues/6638
     @parametrize("group", [31, 32])
     def test_cross_row_lane_is_not_forwarded(self, device, group):
         def fn(x, y):
@@ -285,7 +303,7 @@ class TestPersistentReductionLanes(TestCase):
 
 
 instantiate_device_type_tests(
-    TestPersistentReductionLanes, globals(), only_for=("cuda",)
+    TestPersistentReductionLanes, globals(), except_for="cpu", allow_xpu=True
 )
 
 if __name__ == "__main__":
