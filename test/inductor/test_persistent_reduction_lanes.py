@@ -10,7 +10,6 @@ from torch._inductor.virtualized import V
 from torch.testing._internal.common_device_type import (
     expectedFailureXPU,
     instantiate_device_type_tests,
-    skipXPUIf,
 )
 from torch.testing._internal.common_utils import (
     HardwareClassification,
@@ -18,6 +17,7 @@ from torch.testing._internal.common_utils import (
     run_tests,
     TestCase,
 )
+from torch.utils._triton import has_triton_for_device
 
 
 # The padded producer's rows are wider than its groups, so its write and the
@@ -41,6 +41,8 @@ class TestPersistentReductionLanes(TestCase):
     hw_classification = HardwareClassification.ACCELERATOR
 
     def setUp(self):
+        if not has_triton_for_device(self.device_type):
+            self.skipTest(f"requires Triton on {self.device_type}")
         super().setUp()
         self.enterContext(
             config.patch(
@@ -101,7 +103,7 @@ class TestPersistentReductionLanes(TestCase):
         with config.patch(patches):
             self.check(fn, device)
 
-    @skipXPUIf(True, "inline asm is PTX/AMDGCN only")
+    @expectedFailureXPU  # https://github.com/intel/torch-xpu-ops/issues/6638
     def test_three_output_asm_stack(self, device):
         op, suffix, reg = (
             ("v_add_f32", "", "v") if torch.version.hip else ("add.f32", ";", "f")
@@ -203,7 +205,6 @@ class TestPersistentReductionLanes(TestCase):
         self.assertEqual(actual, expected, atol=0, rtol=0)
         self.assertEqual(metrics.generated_kernel_count, 2)
 
-    @expectedFailureXPU  # https://github.com/intel/torch-xpu-ops/issues/6638
     def test_looped_consumer_keeps_persistent_lane_group(self, device):
         # Alone, out2 plans as a looped stage over x. Joining it to the
         # persistent {w, maximum, out1} group would demote out1's lane read of w.
