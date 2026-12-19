@@ -165,35 +165,67 @@ def found_inf_reduce_handler(
     local_tensor_args = cast(tuple[object, ...], local_tensor_args)
     op_call(*local_tensor_args, **op_info.local_kwargs)
 
-    grad_dtensor = cast(list[dtensor.DTensor], args[0])[0]
-    grad_placements = grad_dtensor.placements
-    mesh = grad_dtensor.device_mesh
+    grads = cast(list[torch.Tensor], args[0])
+    mesh_reduce_dims: dict[DeviceMesh, list[bool]] = {}
+    last_mesh: DeviceMesh | None = None
+    last_reduce_dims: list[bool] = []
+    last_all_reduced = False
 
-    found_inf_placements: list[Placement] = []
-    for placement in grad_placements:
-        if isinstance(placement, Replicate):
-            found_inf_placements.append(placement)
+    for g in grads:
+        if not isinstance(g, dtensor.DTensor):
+            continue
+        spec = g._spec
+        mesh = spec.mesh
+        if mesh is last_mesh:
+            if last_all_reduced:
+                continue
         else:
-            found_inf_placements.append(Partial("max"))
+            last_mesh = mesh
+            reduce_dims = mesh_reduce_dims.get(mesh)
+            if reduce_dims is None:
+                reduce_dims = [not isinstance(p, Replicate) for p in spec.placements]
+                mesh_reduce_dims[mesh] = reduce_dims
+                last_reduce_dims = reduce_dims
+                last_all_reduced = all(reduce_dims)
+                continue
+            last_reduce_dims = reduce_dims
+            last_all_reduced = all(reduce_dims)
+            if last_all_reduced:
+                continue
+        changed = False
+        for i, p in enumerate(spec.placements):
+            if not last_reduce_dims[i] and not isinstance(p, Replicate):
+                last_reduce_dims[i] = True
+                changed = True
+        if changed:
+            last_all_reduced = all(last_reduce_dims)
 
+    multi_mesh = len(mesh_reduce_dims) > 1
     target_tensor = cast(torch.Tensor, args[1])
-    spec = DTensorSpec(
-        mesh=mesh,
-        placements=tuple(found_inf_placements),
-        tensor_meta=TensorMeta(
-            shape=target_tensor.size(),
-            stride=target_tensor.stride(),
-            dtype=target_tensor.dtype,
-        ),
-    )
-    # pyrefly: ignore [bad-argument-type]
-    found_inf_dtensor = dtensor.DTensor(
-        local_tensor=target_tensor,  # pyrefly: ignore [unexpected-keyword]
-        spec=spec,  # pyrefly: ignore [unexpected-keyword]
-        requires_grad=False,  # pyrefly: ignore [unexpected-keyword]
-    )
-    found_inf = found_inf_dtensor.full_tensor()
-    target_tensor.copy_(found_inf)
+    for mesh, reduce_dims in mesh_reduce_dims.items():
+        if not multi_mesh and not any(reduce_dims):
+            continue
+        found_inf_placements: list[Placement] = [
+            Partial("max") if (multi_mesh or reduce_dim) else Replicate()
+            for reduce_dim in reduce_dims
+        ]
+        spec = DTensorSpec(
+            mesh=mesh,
+            placements=tuple(found_inf_placements),
+            tensor_meta=TensorMeta(
+                shape=target_tensor.size(),
+                stride=target_tensor.stride(),
+                dtype=target_tensor.dtype,
+            ),
+        )
+        # pyrefly: ignore [bad-argument-type]
+        found_inf_dtensor = dtensor.DTensor(
+            local_tensor=target_tensor,  # pyrefly: ignore [unexpected-keyword]
+            spec=spec,  # pyrefly: ignore [unexpected-keyword]
+            requires_grad=False,  # pyrefly: ignore [unexpected-keyword]
+        )
+        found_inf = found_inf_dtensor.full_tensor()
+        target_tensor.copy_(found_inf)
 
 
 class OpDispatcher:
