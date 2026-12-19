@@ -1263,6 +1263,17 @@ class TestOptimRenewed(TestCase):
                     # When maximize is True, Adafactor also tracks device_grad
                     nintermediates = 3
 
+            elif optim_cls.__name__ == "Muon":
+                # The foreach step peaks during the Newton-Schulz iterations on the batch
+                # of the 10 (16, 8) params. Alive then, in bf16: the normalized batch and
+                # the previous and next iterates (3 x 2560 B), and the batched Gram matrix
+                # and its update (2 x 1280 B, rounded up to 1536 B blocks by the caching
+                # allocator), and the norms of the last chunk (20 B, in a 512 B block), so
+                # 11264 B. The for-loop step peaks with six 512 B blocks alive (the fp32
+                # update, and five bf16 tensors of one param), so 3072 B. The difference,
+                # 8192 B, is 1.6 intermediates of 5120 B.
+                nintermediates = 2
+
             # Dynamo ST uses less mem than eager in the case of Adam/Adagrad/Nadam/RAdam
             # which makes the foreach memory check fail
             if TEST_WITH_TORCHDYNAMO:
@@ -3085,6 +3096,22 @@ class TestOptimRenewed(TestCase):
             optimizer.state[param]["momentum_buffer"],
             expected,
         )
+
+    @dtypes(torch.float32, torch.bfloat16)
+    def test_muon_batched_newtonschulz(self, device, dtype):
+        from torch.optim import _muon
+
+        # (8, 16), (16, 8) and (12, 12) each form a batch, the other shapes are alone
+        shapes = [(8, 16), (16, 8), (12, 12)] * 2 + [(8, 16), (6, 20), (0, 8)]
+        grads = [torch.randn(shape, device=device, dtype=dtype) for shape in shapes]
+        coefficients = (_muon.DEFAULT_A, _muon.DEFAULT_B, _muon.DEFAULT_C)
+        args = (coefficients, _muon.DEFAULT_NS_STEPS, _muon.EPS)
+        expected = [_muon._zeropower_via_newtonschulz(g, *args) for g in grads]
+        actual = _muon._multi_tensor_zeropower_via_newtonschulz(list(grads), *args)
+        # The three (8, 16) outputs should be views of one batched result
+        self.assertEqual(actual[0]._base.shape, (3, 8, 16))
+        # bmm and mm can round differently in bf16
+        self.assertEqual(actual, expected, atol=1e-2, rtol=0)
 
 
 class TestOptimizerLoadStateDictContext(TestCase):
