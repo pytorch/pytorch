@@ -214,14 +214,13 @@ inline void RuntimeActivity<T>::log(ActivityLogger& logger) const {
 template <>
 inline void RuntimeActivity<rocprofKernelRow>::visitTypedMetadata(
     ITypedMetadataVisitor& visitor) const {
-  if ((raw().functionAddr != nullptr)) {
-    visitor.visit(
-        RocmMetadataFields::kKernel,
-        demangle(hipKernelNameRefByPtr(raw().functionAddr, raw().stream)));
-  } else if ((raw().function != nullptr)) {
-    visitor.visit(
-        RocmMetadataFields::kKernel,
-        demangle(hipKernelNameRef(raw().function)));
+  // The name was resolved when the launch was recorded; the HIP handles it
+  // came from may no longer exist. It is the demangled name of the kernel
+  // function. GPU kernel events use the name of the code object's kernel
+  // descriptor symbol, which can carry an extra ".kd" suffix, so strip that
+  // suffix from a GPU event name before comparing it with this one.
+  if (raw().kernelName != nullptr && !raw().kernelName->empty()) {
+    visitor.visit(RocmMetadataFields::kKernel, *raw().kernelName);
   }
 
   visitor.visit(RocmMetadataFields::kCid, static_cast<uint64_t>(raw().cid));
