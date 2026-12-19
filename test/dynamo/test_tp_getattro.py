@@ -547,6 +547,43 @@ class TpGetattroTests(torch._dynamo.test_case.TestCase):
         with self.assertRaises(AttributeError):
             torch.compile(fn, backend="eager")(MyObj())
 
+    def test_object_getattribute_skips_getattr(self):
+        # object.__getattribute__ is PyObject_GenericGetAttr: a miss raises
+        # AttributeError(name=, obj=) and never falls back to __getattr__.
+        class Plain:
+            pass
+
+        class WithGetattr:
+            def __getattr__(self, name):
+                return 42
+
+            @property
+            def prop(self):
+                raise AttributeError("from prop")
+
+            def via_super(self, name):
+                return super().__getattribute__(name)
+
+        def fn(x, plain, obj):
+            out = []
+            for call in (
+                lambda: object.__getattribute__(plain, "missing"),
+                lambda: object.__getattribute__(obj, "missing"),
+                lambda: object.__getattribute__(obj, "prop"),
+                lambda: obj.via_super("missing"),
+            ):
+                try:
+                    out.append(call())
+                except AttributeError as e:
+                    out.append((str(e), e.name, e.obj is plain or e.obj is obj))
+            return x + 1, out, obj.missing
+
+        x = torch.ones(1)
+        args = (x, Plain(), WithGetattr())
+        self.assertEqual(
+            torch.compile(fn, backend="eager", fullgraph=True)(*args), fn(*args)
+        )
+
     # --- Sparse tensor blocking ---
 
     def test_sparse_tensor_attr_access_graph_breaks(self):
