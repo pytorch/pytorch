@@ -29,7 +29,7 @@ static_assert(
 static std::atomic<int64_t> next_abort_hook_id{0x4e434550 /* 'NCEP' */};
 static std::atomic<bool> has_pre_destroy_hook{false};
 static std::mutex pre_destroy_hook_mutex;
-static std::function<void()> pre_destroy_hook;
+static std::shared_ptr<std::function<void()>> pre_destroy_hook;
 
 struct NcclEpCommBorrowForTestingState {
     c10d::symmetric_memory::NCCLDevCommManager::CommBorrowGuard guard;
@@ -310,13 +310,13 @@ static void close_group(NcclEpCommState& state, bool drain_peers = false) {
         }
     }
     if (C10_UNLIKELY(has_pre_destroy_hook.load(std::memory_order_acquire))) {
-        std::function<void()> hook;
+        std::shared_ptr<std::function<void()>> hook;
         {
             std::lock_guard<std::mutex> hook_lock(pre_destroy_hook_mutex);
             hook = pre_destroy_hook;
         }
-        if (hook) {
-            hook();
+        if (hook && *hook) {
+            (*hook)();
         }
     }
     auto comm_borrow = c10d::symmetric_memory::NCCLDevCommManager::get(
@@ -871,10 +871,11 @@ static int64_t check_dispatch_shapes(
     }
     if (out_topk_idx) {
         TORCH_CHECK_VALUE(
-            out_topk_idx->dim() == 2 && out_topk_idx->size(0) >= capacity &&
+            out_topk_idx->scalar_type() == at::kLong &&
+                out_topk_idx->dim() == 2 && out_topk_idx->size(0) >= capacity &&
                 out_topk_idx->size(1) == topk.size(1),
-            "out_topk_idx must be [>= ", capacity, ", ", topk.size(1), "], got ",
-            out_topk_idx->sizes());
+            "out_topk_idx must be int64 [>= ", capacity, ", ", topk.size(1), "], got ",
+            out_topk_idx->scalar_type(), " ", out_topk_idx->sizes());
     }
     return row_bytes;
 }
@@ -887,7 +888,11 @@ static void check_combine_shapes(
     const std::optional<at::Tensor>& out_topk_weights,
     bool mxfp8) {
     const auto& topk = handle.state->topk_idx;
-    check_rows(handle, expert_tokens, "expert_tokens", mxfp8);
+    const auto row_bytes = check_rows(handle, expert_tokens, "expert_tokens", mxfp8);
+    TORCH_CHECK_VALUE(
+        row_bytes > 0 && row_bytes % 16 == 0,
+        "NCCL EP combine token rows must be a positive multiple of 16 bytes, got ",
+        row_bytes);
     TORCH_CHECK_VALUE(
         out_tokens.dim() == 2 && out_tokens.size(0) == topk.size(0) &&
             out_tokens.size(1) == expert_tokens.size(1) &&
@@ -1086,10 +1091,16 @@ void nccl_ep_combine_backward(
 }
 
 void nccl_ep_set_pre_destroy_hook_for_testing(std::function<void()> hook) {
-    std::lock_guard<std::mutex> lock(pre_destroy_hook_mutex);
-    pre_destroy_hook = std::move(hook);
-    has_pre_destroy_hook.store(
-        static_cast<bool>(pre_destroy_hook), std::memory_order_release);
+    auto next = hook
+        ? std::make_shared<std::function<void()>>(std::move(hook))
+        : nullptr;
+    std::shared_ptr<std::function<void()>> prev;
+    {
+        std::lock_guard<std::mutex> lock(pre_destroy_hook_mutex);
+        prev = std::exchange(pre_destroy_hook, std::move(next));
+        has_pre_destroy_hook.store(
+            static_cast<bool>(pre_destroy_hook), std::memory_order_release);
+    }
 }
 
 NcclEpCommBorrowForTesting::~NcclEpCommBorrowForTesting() = default;
