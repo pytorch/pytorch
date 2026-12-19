@@ -79,7 +79,7 @@ if TYPE_CHECKING:
 
     from triton import Config as TritonConfig
 
-    from ...ir import IRNode
+    from ...ir import IRNode, Layout
     from ...utils import _IntLike
     from .params import KernelTemplateParams
 
@@ -3618,6 +3618,12 @@ class MMPlusMMTemplateConfigMixin(MMTemplateConfigMixin):
                 yield template_kwargs
 
 
+def _has_unit_output_dim(layout: Layout) -> bool:
+    # The descriptor epilogue zeroes the index of a size-1 output dim and drops its
+    # mask, though the tile spans BLOCK_M rows, so such outputs need the pointer one.
+    return any(V.graph.sizevars.statically_known_equals(s, 1) for s in layout.size[-2:])
+
+
 class TMAWorkspaceMixin(MMTemplateConfigMixin):
     """
     Small mixin to ensure that the workspace arg is correct for TMA
@@ -3697,14 +3703,16 @@ class TMATemplateConfigMixin(TMAWorkspaceMixin, MMTemplateConfigMixin):
                 )
             return inner == len(stride) - 1
 
+        tma_epilogue = not _has_unit_output_dim(kernel_inputs.output_layout())
         tma_opts = {
             "A_ROW_MAJOR": _row_major(mat1),
             "B_ROW_MAJOR": _row_major(mat2),
             "NUM_SMS": get_num_sms(),
             "TMA_SIZE": TMA_DESCRIPTOR_SIZE,
             "TMA_EXPERIMENTAL_API": not has_triton_stable_tma_api(),
-            "tma_store": config.triton.enable_template_tma_store,
-            "tma_load_for_template_epilogue": config.triton.enable_tma_load_for_template_epilogue,
+            "tma_store": tma_epilogue and config.triton.enable_template_tma_store,
+            "tma_load_for_template_epilogue": tma_epilogue
+            and config.triton.enable_tma_load_for_template_epilogue,
             "transpose_discontiguous_tensor_descriptors_override": True,
         }
 
@@ -3837,7 +3845,10 @@ class BlackwellTMATemplateConfigMixin(TMATemplateConfigMixin):
             return False
         if template_kwargs.get("TWO_CTAS", False):
             # This MetaWS 2CTA template currently requires TMA epilogue stores.
-            if not (has_two_ctas() and config.triton.enable_template_tma_store):
+            tma_store = template_kwargs.get(
+                "tma_store", config.triton.enable_template_tma_store
+            )
+            if not (has_two_ctas() and tma_store):
                 return False
             # 2CTA halves B along N. Each CTA's slice must still span at least
             # 128 bytes to use the required swizzle.
@@ -5131,9 +5142,11 @@ class XPUDescriptorMMTemplateConfigMixin(MMTemplateConfigMixin):
             return
         dtype_size = kernel_inputs.dtype().itemsize
         _m, _n, k = kernel_inputs.mnk_symbolic()
+        output_layout = kernel_inputs.output_layout()
         store_through_descriptor = (
             self.descriptor_store
-            and xpu_descriptor_store_compatible(kernel_inputs.output_layout())
+            and xpu_descriptor_store_compatible(output_layout)
+            and not _has_unit_output_dim(output_layout)
         )
         for template_kwargs in super()._get_template_configs_impl(
             kernel_inputs, op_name, **kwargs
