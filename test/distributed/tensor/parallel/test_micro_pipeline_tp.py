@@ -848,5 +848,43 @@ class MicroPipelineTP4GPUTest(TestCase):
         self.assertNotIn("reduce_scatter_tensor", str(gm.graph))
 
 
+class MicroPipelineTPCPUTest(TestCase):
+    def setUp(self):
+        super().setUp()
+        dist.init_process_group(backend="fake", world_size=2, rank=0, store=FakeStore())
+
+    def tearDown(self):
+        dist.destroy_process_group()
+
+    def test_fuse_matmul_reduce_scatter_skips_unsupported_reduce_op(self):
+        group = dist.group.WORLD.group_name
+
+        def func(A, B):
+            return (
+                reduce_scatter_single(A @ B, "max", 0, group),
+                reduce_scatter_single(A @ B, "sum", 0, group),
+            )
+
+        gm = _make_post_grad_fx(func, torch.rand(64, 32), torch.rand(32, 16))
+        with (
+            _test_mode(),
+            mock.patch.object(dist, "is_nccl_available", return_value=True),
+        ):
+            micro_pipeline_tp_pass(gm.graph)
+
+        fused = [
+            n
+            for n in gm.graph.nodes
+            if n.target is torch.ops.symm_mem.fused_matmul_reduce_scatter.default
+        ]
+        self.assertEqual([n.args[2] for n in fused], ["sum"])
+        rs = [
+            n
+            for n in gm.graph.nodes
+            if n.target is torch.ops._c10d_functional.reduce_scatter_tensor.default
+        ]
+        self.assertEqual([n.args[1] for n in rs], ["max"])
+
+
 if __name__ == "__main__":
     run_tests()

@@ -81,6 +81,44 @@ class TestLowContentionCollectives(TestCase):
         self.assertIn(symm_mem._low_contention_all_gather.default, get_targets(graph))
         self.assertNotIn(c10d_fn.all_gather_into_tensor.default, get_targets(graph))
 
+    def test_skip_unsupported_reduce_op(self):
+        c10d_fn = torch.ops._c10d_functional
+        graph = torch.fx.Graph()
+        inp = graph.placeholder("input")
+        inp.meta["val"] = torch.empty(1024, 1024)
+        for reduce_op in ("max", "sum"):
+            rs = graph.call_function(
+                c10d_fn.reduce_scatter_tensor.default,
+                args=(inp, reduce_op, 2, "test_group"),
+            )
+            rs.meta["val"] = torch.empty(512, 1024)
+            graph.call_function(c10d_fn.wait_tensor.default, args=(rs,))
+        graph.output(None)
+
+        with (
+            _test_mode(),
+            config.patch(
+                {
+                    "aten_distributed_optimizations.low_contention_min_bytes_per_rank": 0,
+                    "aten_distributed_optimizations.low_contention_skip_overlap_check": True,
+                }
+            ),
+        ):
+            replace_collectives_with_low_contention(graph)
+
+        reduce_ops = {
+            n.target: n.args[1]
+            for n in graph.nodes
+            if n.op == "call_function" and n.target is not c10d_fn.wait_tensor.default
+        }
+        self.assertEqual(
+            reduce_ops,
+            {
+                c10d_fn.reduce_scatter_tensor.default: "max",
+                torch.ops.symm_mem._low_contention_reduce_scatter.default: "sum",
+            },
+        )
+
 
 if __name__ == "__main__":
     run_tests()
