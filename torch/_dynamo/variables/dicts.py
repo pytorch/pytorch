@@ -24,7 +24,7 @@ import sys
 import types
 import weakref
 from collections.abc import Callable, Iterator
-from typing import Any, cast, TYPE_CHECKING, Union
+from typing import Any, cast, NoReturn, TYPE_CHECKING, Union
 
 from torch._guards import ReconstructionStatus
 from torch.utils._pytree import MappingKey
@@ -2187,6 +2187,15 @@ class DictItemsVariable(DictViewSetSlots, BaseDictViewVariable):
 kV = HashableTracker | str
 
 
+def unimplemented_non_literal_dict_key(key: object) -> NoReturn:
+    unimplemented(
+        gb_type="non-literal key in object __dict__",
+        context=f"key={key!r}, type={type(key)}",
+        explanation="Dynamo models object __dict__ keys as literal constants.",
+        hints=[*graph_break_hints.SUPPORTABLE],
+    )
+
+
 class SideEffectsProxyDict(collections.abc.MutableMapping[kV, VariableTracker]):
     """
     A proxy dict that allows us to track mutations to the dict using side
@@ -2280,12 +2289,7 @@ class SideEffectsProxyDict(collections.abc.MutableMapping[kV, VariableTracker]):
             # DictGetItemSource and ConstantVariable model instance dict keys as
             # literals, which excludes the str subclasses PyUnicode_Check allows.
             if not variables.ConstantVariable.is_literal(key):
-                unimplemented(
-                    gb_type="non-literal key in object __dict__",
-                    context=f"key={key!r}, type={type(key)}",
-                    explanation="Dynamo models object __dict__ keys as literal constants.",
-                    hints=[*graph_break_hints.SUPPORTABLE],
-                )
+                unimplemented_non_literal_dict_key(key)
 
         return {
             key: VariableTracker.build(
@@ -2371,7 +2375,12 @@ class SideEffectsProxyDict(collections.abc.MutableMapping[kV, VariableTracker]):
         for k, v in d.items():
             if isinstance(v, variables.DeletedVariable):
                 continue
-            yield Hasher(ConstantVariable.create(k))
+            # SideEffects.store_attr only records a str subclass name (setattr
+            # keeps it as the key) if a VT tracks that object.
+            if ConstantVariable.is_literal(k):
+                yield Hasher(ConstantVariable.create(k))
+            else:
+                yield Hasher(self.side_effects.id_to_variable[id(k)])
 
         for k, v in self.item_dict.items():
             if k not in d:
