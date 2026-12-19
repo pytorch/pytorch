@@ -6,12 +6,14 @@
 #include <c10/cuda/CUDAException.h>
 #include <c10/cuda/CUDAGuard.h>
 #include <c10/util/Exception.h>
+#include <c10/util/Logging.h>
 #include <c10/util/hash.h>
 #include <c10/util/irange.h>
 
 #include <nccl.h>
 
 #include <sched.h>
+#include <exception>
 #include <limits>
 #include <sstream>
 #include <type_traits>
@@ -389,14 +391,19 @@ void check_inputs(
 
 } // namespace detail
 
-AutoNcclGroup::AutoNcclGroup() : comm_(nullptr), comm_nonblocking_(false) {
+AutoNcclGroup::AutoNcclGroup()
+    : comm_(nullptr),
+      comm_nonblocking_(false),
+      uncaught_on_entry_(std::uncaught_exceptions()) {
 #if defined(NCCL_MAJOR)
   detail::NCCL_CHECK(ncclGroupStart());
 #endif
 }
 
 AutoNcclGroup::AutoNcclGroup(ncclComm_t comm, bool comm_nonblocking)
-    : comm_(comm), comm_nonblocking_(comm_nonblocking) {
+    : comm_(comm),
+      comm_nonblocking_(comm_nonblocking),
+      uncaught_on_entry_(std::uncaught_exceptions()) {
 #if defined(NCCL_MAJOR)
   detail::NCCL_CHECK(ncclGroupStart());
 #endif
@@ -405,6 +412,19 @@ AutoNcclGroup::AutoNcclGroup(ncclComm_t comm, bool comm_nonblocking)
 // NOLINTNEXTLINE(bugprone-exception-escape)
 AutoNcclGroup::~AutoNcclGroup() noexcept(false) {
 #if defined(NCCL_MAJOR)
+  // If an exception was thrown inside this group, still close the group but
+  // don't throw again: a second exception during unwinding calls std::terminate.
+  // Compare against the snapshot taken at construction so we only suppress
+  // throws for exceptions that originated inside this group, not unrelated
+  // exceptions already in flight when the group was opened.
+  if (std::uncaught_exceptions() > uncaught_on_entry_) {
+    ncclResult_t result = ncclGroupEnd();
+    if (result != ncclSuccess) {
+      LOG(ERROR) << "ncclGroupEnd failed during exception handling: "
+                 << ncclGetErrorString(result);
+    }
+    return;
+  }
   if (comm_nonblocking_ && comm_ != nullptr) {
     detail::NCCL_CHECK_TIMEOUT(ncclGroupEnd(), comm_);
   } else {
