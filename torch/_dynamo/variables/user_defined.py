@@ -1474,6 +1474,11 @@ class UserDefinedClassVariable(UserDefinedVariable):
         # subclasses, structseq classes) uses the extra args.
         if owner in (collections.deque, types.SimpleNamespace):
             init_args: list[VariableTracker] = []
+        elif owner in _CONSTANT_BASE_TYPES and (len(args) > 1 or kwargs):
+            # T.__new__(cls, *a, **kw) stores the value T(*a, **kw) converts to
+            # (via __str__, __index__, base=, encoding=, ...).
+            owner_vt = VariableTracker.build(tx, owner)
+            init_args = [owner_vt.call_function(tx, args[1:], kwargs)]
         else:
             init_args = list(args[1:])
         return tx.output.side_effects.track_new_user_defined_object(
@@ -4142,7 +4147,7 @@ class UserDefinedObjectVariable(UserDefinedVariable):
     }
 
     def generic_getattr(
-        self, tx: "InstructionTranslatorBase", name: str
+        self, tx: "InstructionTranslatorBase", name: str, getattr_hook: bool = False
     ) -> VariableTracker:
         """Dynamo implementation of CPython's PyObject_GenericGetAttr.
 
@@ -4150,10 +4155,13 @@ class UserDefinedObjectVariable(UserDefinedVariable):
         - tp_getattro_impl (for objects without a custom __getattribute__)
         - SuperVariable.call_method (when super().__getattribute__() resolves
           to object.__getattribute__)
+        - an explicit object.__getattribute__(obj, name) call
 
         The algorithm: MRO walk → data descriptor → instance __dict__ →
         non-data descriptor / plain class attr → dynamic fallback →
-        __getattr__ → AttributeError.
+        AttributeError. With getattr_hook, an AttributeError falls back to
+        __getattr__ first, as slot_tp_getattr_hook does for type(obj)'s
+        attribute lookup; object.__getattribute__ itself never calls it.
         """
         source: Source | None = AttrSource(self.source, name) if self.source else None
 
@@ -4208,7 +4216,7 @@ class UserDefinedObjectVariable(UserDefinedVariable):
             # slot_tp_getattr_hook calls __getattr__ on any AttributeError from
             # __getattribute__, including one raised by a descriptor's __get__
             # (e.g. a property).
-            if self._check_for_getattr() is None:
+            if not getattr_hook or self._check_for_getattr() is None:
                 raise
             handle_observed_exception(tx)
 
@@ -4247,7 +4255,7 @@ class UserDefinedObjectVariable(UserDefinedVariable):
                 pass
 
         # Step 6: __getattr__ fallback.
-        result = self.call_getattr_fallback(tx, name)
+        result = self.call_getattr_fallback(tx, name) if getattr_hook else None
         if result is not None:
             if (
                 self.source
@@ -4303,7 +4311,7 @@ class UserDefinedObjectVariable(UserDefinedVariable):
                 # Pass through to __getattr__ if __getattribute__ fails
                 handle_observed_exception(tx)
 
-        return self.generic_getattr(tx, name)
+        return self.generic_getattr(tx, name, getattr_hook=True)
 
     def resolve_data_descriptor(
         self,

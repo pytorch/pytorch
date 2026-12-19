@@ -6930,8 +6930,8 @@ not ___dict_contains('cccccccc', G['sys'].modules)""",
         self.assertEqual(fn(x), opt_fn(x))
 
     def test_delete_deref_read_after_delete(self):
-        # Reading a cell after `del` raises NameError in eager; Dynamo must match
-        # (reads of a deleted cell graph break and fall back to eager).
+        # Reading a deleted cell raises UnboundLocalError in the owning frame
+        # and NameError through a closure, as in eager.
         def fn(x):
             y = x + 1
 
@@ -6939,14 +6939,34 @@ not ___dict_contains('cccccccc', G['sys'].modules)""",
                 return y
 
             del y
-            return g()
+            out = []
+            for read in (lambda: y, g):
+                try:
+                    read()
+                except NameError as e:
+                    out.append((type(e).__name__, str(e)))
+            return x + 1, out
 
-        opt_fn = torch.compile(fn, backend="eager")
+        opt_fn = torch.compile(fn, backend="eager", fullgraph=True)
         x = torch.randn(4)
-        with self.assertRaises(NameError):
-            fn(x)
-        with self.assertRaises(NameError):
-            opt_fn(x)
+        self.assertEqual(fn(x), opt_fn(x))
+
+    def test_delete_deref_read_in_owning_frame(self):
+        def fn(x):
+            y = x + 1
+
+            def g():
+                return y
+
+            del y
+            try:
+                return y
+            except UnboundLocalError as e:
+                return x - 1, str(e)
+
+        opt_fn = torch.compile(fn, backend="eager", fullgraph=True)
+        x = torch.randn(4)
+        self.assertEqual(fn(x), opt_fn(x))
 
     def test_delete_deref_symint(self):
         def fn(x):
@@ -7299,6 +7319,29 @@ not ___dict_contains('cccccccc', G['sys'].modules)""",
         self.assertTrue(B.__covariant__)
         self.assertEqual(C.__constraints__, (int, str))
         self.assertIs(alias.__parameters__[0], T)
+
+    def test_typing_subscript_error_is_catchable(self):
+        def fn(x):
+            out = []
+            cases = ((typing.List, (int, str)), (typing.Union[int, T], (int, str)))
+            for alias, args in cases:
+                try:
+                    alias[args]
+                except TypeError as e:
+                    out.append(str(e))
+            return x + 1, out
+
+        x = torch.ones(3)
+        self.assertEqual(torch.compile(fn, backend="eager", fullgraph=True)(x), fn(x))
+
+    def test_typing_union_keeps_operand_order(self):
+        def fn(x):
+            alias = typing.List[int]
+            unions = (int | T, T | int, None | alias, alias | None)
+            return x + 1, [[str(arg) for arg in u.__args__] for u in unions]
+
+        x = torch.ones(3)
+        self.assertEqual(torch.compile(fn, backend="eager", fullgraph=True)(x), fn(x))
 
     def test_typing_union_and_optional(self):
         def fn(x):
@@ -21616,6 +21659,41 @@ def forward(self, L_x_ : torch.Tensor):
         ret1 = fn()
         ret2 = compilefn()
         self.assertEqual(ret1, ret2)
+
+    def test_constant_subclass_construction_converts_like_base(self):
+        class MyStr(str):
+            pass
+
+        class MyInt(int):
+            pass
+
+        class MyFloat(float):
+            pass
+
+        class WithStr:
+            def __str__(self):
+                return "abc"
+
+        class WithIndex:
+            def __index__(self):
+                return 7
+
+        class WithFloat:
+            def __float__(self):
+                return 2.5
+
+        def fn(x):
+            values = [
+                MyStr(b"abc", encoding="utf-8"),
+                MyStr(WithStr()),
+                MyInt("10", base=2),
+                MyInt(WithIndex()),
+                MyFloat(WithFloat()),
+            ]
+            return x + 1, [(v, type(v)) for v in values]
+
+        x = torch.ones(3)
+        self.assertEqual(torch.compile(fn, backend="eager", fullgraph=True)(x), fn(x))
 
     def test_constant_subclass_guard_recompiles(self):
         class MyInt(int):

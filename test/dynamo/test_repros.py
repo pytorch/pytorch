@@ -5915,6 +5915,31 @@ def forward(self, L_x_ : torch.Tensor, s77 : torch.SymInt, s27 : torch.SymInt):
         x = torch.ones(4)
         self.assertEqual(opt_fn(x), fn(x))
 
+    def test_super_missing_attribute_raises(self):
+        class Parent:
+            pass
+
+        class Child(Parent):
+            # super() starts after Child, so this does not satisfy super().msg.
+            msg = "child"
+
+            def read(self):
+                try:
+                    return super().msg
+                except AttributeError as e:
+                    return str(e), e.name
+
+        def fn(x, c):
+            return x + 1, c.read()
+
+        cnt = torch._dynamo.testing.CompileCounter()
+        opt_fn = torch.compile(fn, backend=cnt, fullgraph=True)
+        x = torch.ones(1)
+        self.assertEqual(opt_fn(x, Child()), fn(x, Child()))
+        Parent.msg = "parent"
+        self.assertEqual(opt_fn(x, Child()), (x + 1, "parent"))
+        self.assertEqual(cnt.frame_count, 2)
+
     def test_super_classmethod_plain_function(self):
         class Parent:
             def greet(*args):
