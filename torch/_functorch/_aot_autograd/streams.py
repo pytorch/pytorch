@@ -100,6 +100,11 @@ def is_bwd_node(node: Node) -> Partition:
     return tag == "is_backward" or tag == "must_be_in_backward"
 
 
+def is_fwd_node(node: Node) -> bool:
+    tag = node.meta.get("partitioner_tag")
+    return tag == "is_forward" or tag == "must_be_in_forward"
+
+
 def get_device(node: Node) -> torch.device:
     return node.meta["val"].device
 
@@ -462,7 +467,13 @@ def _wrap_sync_node(
                 if user in visited:
                     return False
                 if user.op == "output":
-                    return sync_is_bwd
+                    # Joint output.args mixes the forward and backward slices.
+                    # An external backward wait_event's partition-scoped deps
+                    # are graph inputs (primals, SymInts, tangents). Only a
+                    # backward dep may be rewritten; replacing a forward
+                    # placeholder here makes forward extraction see
+                    # getitem(backward control_deps) as an output.
+                    return sync_is_bwd and is_bwd_node(dep)
                 return is_bwd_node(user) == sync_is_bwd
 
             return pred
@@ -470,7 +481,25 @@ def _wrap_sync_node(
         dep_is_bwd = is_bwd_node(dep)
 
         def pred(user: Node) -> bool:
-            return user not in visited and (user.op != "output" or dep_is_bwd)
+            if user in visited:
+                return False
+            if user.op == "output":
+                return dep_is_bwd
+            # Backward syncs are invalidated wholesale during forward extraction,
+            # so a user that lives in forward must not be rewired through them.
+            # Explicit forward tags always stay put. Untagged nodes
+            # (partitioner_tag is None: from_fun view regenerations and forward
+            # RNG offset updates emitted after backward tagging ends) are
+            # forward too, unless they consume a backward dep. Untagged
+            # backward epilogue nodes (mutated-tangent copy_, backward RNG
+            # offset) read backward deps and still need this ordering edge.
+            if (
+                sync_is_bwd
+                and not is_bwd_node(user)
+                and (is_fwd_node(user) or not dep_is_bwd)
+            ):
+                return False
+            return True
 
         return pred
 
@@ -534,6 +563,14 @@ def _wrap_sync_node(
                 args=(control_deps_node, i + 1),  # +1 because index 0 is sync result
             )
             getitem_node.meta.update(dep.meta)
+            # Keep backward sync passthroughs tagged as backward so they do not
+            # inherit a forward tag (e.g. "is_forward") from dep and mis-mark
+            # the end of forward in default_partition or get dropped by
+            # is_bwd_node filtering on later backward syncs.
+            if sync_is_bwd:
+                getitem_node.meta["partitioner_tag"] = control_deps_node.meta[
+                    "partitioner_tag"
+                ]
             # The getitem is a passthrough projection of an existing value, not
             # a node that *produces* an unbacked symbol - the original ``dep``
             # (still inside the subgraph) is the binding site. Leaving the
