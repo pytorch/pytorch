@@ -1294,6 +1294,36 @@ class TestAutograd(TestCase):
         torch.autograd.backward(out.sum(), inputs=(x, edge_y))
         torch.autograd.backward(out.sum(), inputs=(edge_x, edge_y))
 
+        leaf = torch.rand(2, requires_grad=True)
+        mid = leaf * 2
+        mid.retain_grad()
+        leaf_edge = torch.autograd.graph.get_gradient_edge(leaf)
+        mid_edge = GradientEdge(mid.grad_fn, mid.output_nr)
+        node_hooks = []
+        tensor_hooks = []
+        mid.grad_fn.register_prehook(lambda gs: node_hooks.append("pre"))
+        mid.grad_fn.register_hook(lambda gi, go: node_hooks.append("post"))
+        mid.register_hook(lambda g: tensor_hooks.append(g.clone()))
+
+        # Non-leaf GradientEdge fires tensor/retain_grad hooks without running
+        # mid.grad_fn node hooks.
+        torch.autograd.backward((mid * 3).sum(), inputs=(mid_edge,), retain_graph=True)
+        self.assertEqual(mid.grad, torch.full_like(mid, 3.0))
+        self.assertIsNone(leaf.grad)
+        self.assertEqual(len(tensor_hooks), 1)
+        self.assertEqual(tensor_hooks[0], torch.full_like(mid, 3.0))
+        self.assertEqual(node_hooks, [])
+
+        # Including an upstream leaf GradientEdge populates leaf.grad and runs
+        # mid.grad_fn along with its node hooks (with both needed_ and
+        # needed_for_hooks_ set on mid.grad_fn).
+        mid.grad = None
+        torch.autograd.backward((mid * 3).sum(), inputs=(leaf_edge, mid_edge))
+        self.assertEqual(leaf.grad, torch.full_like(leaf, 6.0))
+        self.assertEqual(mid.grad, torch.full_like(mid, 3.0))
+        self.assertEqual(len(tensor_hooks), 2)
+        self.assertEqual(node_hooks, ["pre", "post"])
+
     def test_grad_fn_input_metadata(self):
         x = torch.rand(2, requires_grad=True, dtype=torch.float32)
         y = torch.rand(2, requires_grad=True, dtype=torch.float32)
@@ -1760,9 +1790,16 @@ class TestAutograd(TestCase):
 
         log = []
         b.sum().backward(inputs=(b,))
-        self.assertEqual(log, [1, 2, 2])
-        # retains_grad hooks would not observe modifications by all pre hooks
-        # because they are executed after
+        # b.grad_fn is not executed, so only the tensor hook runs
+        self.assertEqual(log, [1])
+        self.assertEqual(b.grad.item(), 3)
+
+        log = []
+        b.grad = None
+        b.sum().backward(inputs=(a, b))
+        # retains_grad hooks observe tensor-hook changes but not node prehook
+        # changes when b.grad_fn is executed
+        self.assertEqual(log, [1, 2, 2, 1, 1, 2])
         self.assertEqual(b.grad.item(), 3)
 
     def test_retains_grad_can_always_observe_tensor_prehook(self):
@@ -3036,6 +3073,115 @@ class TestAutograd(TestCase):
         x.grad = None
         y.grad = None
         x_nonleaf.grad = None
+
+    def test_backward_with_nonleaf_inputs_skips_input_grad_fn(self):
+        # https://github.com/pytorch/pytorch/issues/92331
+        counts = {"backward": 0, "pre_hook": 0, "post_hook": 0, "tensor_hook": 0}
+
+        class CountingIdentity(Function):
+            @staticmethod
+            def forward(ctx, x):
+                return x.clone()
+
+            @staticmethod
+            def backward(ctx, grad):
+                counts["backward"] += 1
+                return grad
+
+        def bump(name):
+            def hook(*args):
+                counts[name] += 1
+
+            return hook
+
+        x = torch.randn(3, requires_grad=True)
+        y = CountingIdentity.apply(x)
+        y.grad_fn.register_prehook(bump("pre_hook"))
+        y.grad_fn.register_hook(bump("post_hook"))
+        y.register_hook(bump("tensor_hook"))
+        out = (y * 2).sum()
+
+        # Only the gradient w.r.t. y is needed, so y.grad_fn must not run. The
+        # tensor hook still fires and y.grad is still populated.
+        out.backward(retain_graph=True, inputs=[y])
+        self.assertEqual(y.grad, torch.full_like(y, 2.0))
+        self.assertIsNone(x.grad)
+        self.assertEqual(
+            counts, {"backward": 0, "pre_hook": 0, "post_hook": 0, "tensor_hook": 1}
+        )
+
+        # y.grad_fn lies on the path to x, so it has to run to compute x.grad.
+        y.grad = None
+        out.backward(inputs=[x, y])
+        self.assertEqual(y.grad, torch.full_like(y, 2.0))
+        self.assertEqual(x.grad, torch.full_like(x, 2.0))
+        self.assertEqual(
+            counts, {"backward": 1, "pre_hook": 1, "post_hook": 1, "tensor_hook": 2}
+        )
+
+        # Module backward hooks attach as Node hooks on
+        # BackwardHookFunctionBackward (pre-hooks on the output-side node, full
+        # hooks on the input-side node when a module input requires grad), so
+        # passing a module output in inputs skips them unless another requested
+        # gradient flows through that BackwardHookFunctionBackward node.
+        for input_requires_grad in (True, False):
+            mod_hooks = []
+            m = torch.nn.Linear(3, 3)
+            m.register_full_backward_pre_hook(lambda mod, go: mod_hooks.append("pre"))
+            m.register_full_backward_hook(lambda mod, gi, go: mod_hooks.append("full"))
+            mx = torch.randn(3, requires_grad=input_requires_grad)
+            my = m(mx)
+            mloss = (my * 2).sum()
+
+            mloss.backward(retain_graph=True, inputs=[my])
+            self.assertEqual(my.grad, torch.full_like(my, 2.0))
+            self.assertEqual(mod_hooks, [])
+
+            if input_requires_grad:
+                my.grad = None
+                mloss.backward(retain_graph=True, inputs=[m.weight, my])
+                self.assertEqual(my.grad, torch.full_like(my, 2.0))
+                self.assertIsNotNone(m.weight.grad)
+                self.assertIsNone(mx.grad)
+                self.assertEqual(mod_hooks, ["pre"])
+
+                my.grad = None
+                m.weight.grad = None
+                mod_hooks.clear()
+                mloss.backward(inputs=[mx, my])
+                self.assertEqual(my.grad, torch.full_like(my, 2.0))
+                self.assertIsNotNone(mx.grad)
+                self.assertEqual(mod_hooks, ["pre", "full"])
+            else:
+                my.grad = None
+                mloss.backward(inputs=[m.weight, my])
+                self.assertEqual(my.grad, torch.full_like(my, 2.0))
+                self.assertIsNotNone(m.weight.grad)
+                self.assertEqual(mod_hooks, ["pre", "full"])
+
+    @skipIfTorchDynamo(
+        "callbacks don't fire when backward runs under compiled autograd"
+    )
+    def test_backward_releases_nonleaf_input_gradient(self):
+        from torch.multiprocessing.reductions import StorageWeakRef
+
+        released = []
+        node_hook_ran = []
+
+        def track_gradient(grad):
+            grad = grad.clone().add_(1)
+            ref = StorageWeakRef(grad.untyped_storage())
+            torch.autograd.graph.queue_callback(lambda: released.append(ref.expired()))
+            return grad
+
+        x = torch.ones(3, requires_grad=True)
+        y = x.sin()
+        y.grad_fn.register_hook(lambda *args: node_hook_ran.append(True))
+        y.register_hook(track_gradient)
+        (y * 2).sum().backward(inputs=[y])
+        self.assertEqual(node_hook_ran, [])
+        self.assertEqual(y.grad.clone(), torch.full_like(y, 3))
+        self.assertEqual(released, [True])
 
     def test_dependent_backward(self):
         x = torch.randn(10, requires_grad=True)
@@ -16185,6 +16331,30 @@ class TestAutogradStreamSynchronization(_TestAutogradStreamSynchronizationBase):
         for suppress_warn in (True, False):
             for keep_grad_acc in (True, False):
                 do_test(suppress_warn=suppress_warn, keep_grad_acc=keep_grad_acc)
+
+    @onlyAccelerator
+    @expectedFailureMPS
+    @skipCUDANonDefaultStreamIf(True)
+    def test_nonleaf_input_side_stream_sync(self, device):
+        sleep_cycles = _get_sleep_cycles(50)
+        node_hook_ran = []
+
+        def track_gradient(grad):
+            _sleep_if_cuda(sleep_cycles)
+            return grad.clone().add_(1)
+
+        x = torch.ones(3, device=device, requires_grad=True)
+        ambient = torch.accelerator.current_stream(device)
+        side_stream = torch.Stream(device=device)
+        side_stream.wait_stream(ambient)
+        with side_stream:
+            y = x.sin()
+        ambient.wait_stream(side_stream)
+        y.grad_fn.register_hook(lambda *args: node_hook_ran.append(True))
+        y.register_hook(track_gradient)
+        (y * 2).sum().backward(inputs=[y])
+        self.assertEqual(node_hook_ran, [])
+        self.assertEqual(y.grad.clone(), torch.full_like(y, 3))
 
 
 class TestAutogradStreamSynchronizationCudaOnly(_TestAutogradStreamSynchronizationBase):

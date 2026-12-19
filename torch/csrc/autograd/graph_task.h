@@ -112,10 +112,14 @@ struct GraphTask : std::enable_shared_from_this<GraphTask> {
     };
 
     bool should_execute() const {
-      return needed_ || captures_;
+      return needed_ || needed_for_hooks_ || captures_;
     }
 
     bool needed_ = false;
+    // Marks a non-leaf input in backward(inputs=...) that is visited only to
+    // run tensor and retains_grad hooks. Stays true even if the DFS later sets
+    // needed_ = true because another requested gradient traverses this node.
+    bool needed_for_hooks_ = false;
     std::unique_ptr<std::vector<Capture>> captures_;
   };
   // exec_info_ is safe to read without synchronization

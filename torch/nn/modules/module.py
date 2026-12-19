@@ -302,6 +302,13 @@ def register_module_backward_hook(
     :func:`torch.nn.modules.module.register_module_full_backward_hook`
     and the behavior of this function will change in future versions.
 
+    .. note ::
+        This hook is registered as a ``Node`` hook on the first output's
+        ``grad_fn``, so passing a module output in ``inputs`` to
+        :func:`torch.autograd.backward` or :func:`torch.autograd.grad` skips
+        that ``Node`` and this hook unless another requested gradient needs
+        that ``Node``.
+
     Returns:
         :class:`torch.utils.hooks.RemovableHandle`:
             a handle that can be used to remove the added hook by calling
@@ -1403,6 +1410,16 @@ class Module:
         r"""Register a backward pre-hook on the module.
 
         The hook will be called every time the gradients for the module are computed.
+
+        .. note ::
+            Module backward hooks run as ``Node`` hooks on
+            ``BackwardHookFunctionBackward`` (pre-hooks use the output-side
+            node, while full hooks use the input-side node when a module input
+            requires grad), so passing a module output in ``inputs`` to
+            :func:`torch.autograd.backward` or :func:`torch.autograd.grad`
+            skips that ``Node`` and its module hooks unless another requested
+            gradient flows through that ``BackwardHookFunctionBackward`` node.
+
         The hook should have the following signature::
 
             hook(module, grad_output) -> tuple[Tensor, ...], Tensor or None
@@ -1452,6 +1469,13 @@ class Module:
         This function is deprecated in favor of :meth:`~torch.nn.Module.register_full_backward_hook` and
         the behavior of this function will change in future versions.
 
+        .. note ::
+            This hook is registered as a ``Node`` hook on the first output's
+            ``grad_fn``, so passing a module output in ``inputs`` to
+            :func:`torch.autograd.backward` or :func:`torch.autograd.grad` skips
+            that ``Node`` and this hook unless another requested gradient needs
+            that ``Node``.
+
         Returns:
             :class:`torch.utils.hooks.RemovableHandle`:
                 a handle that can be used to remove the added hook by calling
@@ -1483,6 +1507,15 @@ class Module:
             2. If none of the module inputs require gradients, the hook will fire when the gradients are computed
                with respect to module outputs.
             3. If none of the module outputs require gradients, then the hooks will not fire.
+
+        .. note ::
+            Module backward hooks run as ``Node`` hooks on
+            ``BackwardHookFunctionBackward`` (pre-hooks use the output-side
+            node, while full hooks use the input-side node when a module input
+            requires grad), so passing a module output in ``inputs`` to
+            :func:`torch.autograd.backward` or :func:`torch.autograd.grad`
+            skips that ``Node`` and its module hooks unless another requested
+            gradient flows through that ``BackwardHookFunctionBackward`` node.
 
         The hook should have the following signature::
 
