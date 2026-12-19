@@ -247,3 +247,14 @@ jobs:
           name: docker-builds-artifacts-${{ matrix.docker-image-name }}
           retention-days: 14
           path: ./docker-builds-output-${{ matrix.docker-image-name }}.txt
+
+      # Trusted builds also copy to the PR-writable pytorch/ci-image, which PR
+      # jobs pull from; main and release never read it. Its own last step, so a
+      # failure here can't skip the trusted mirror or the ROCm outputs.
+      - name: Copy trusted image to pytorch/ci-image
+        if: github.event_name == 'push' && env.TRUSTED_PREFIX != ''
+        env:
+          ECR_DOCKER_IMAGE: ${{ steps.tag.outputs.docker-image }}
+          IMAGE_TAG: ${{ matrix.docker-image-name }}-${{ steps.tag.outputs.docker-tag }}
+        shell: bash
+        run: .github/scripts/copy_trusted_ci_image.sh
