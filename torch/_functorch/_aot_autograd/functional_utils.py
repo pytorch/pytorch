@@ -399,7 +399,12 @@ def gen_alias_from_base(
         aliased_base_tensor.untyped_storage()._cdata
         != target_meta_tensor.untyped_storage()._cdata
     ):
-        storage_offset = aliased_base_tensor.storage_offset() + storage_offset
+        base_offset = aliased_base_tensor.storage_offset()
+        if aliased_base_tensor.element_size() != target_meta_tensor.element_size():
+            base_offset = (
+                base_offset * aliased_base_tensor.element_size()
+            ) // target_meta_tensor.element_size()
+        storage_offset = base_offset + storage_offset
     if aliased_base_tensor.is_complex() and not target_meta_tensor.is_complex():
         aliased_out = torch.view_as_real(aliased_base_tensor).as_strided(
             size, stride, storage_offset
@@ -408,6 +413,10 @@ def gen_alias_from_base(
         aliased_out = torch.view_as_complex(aliased_base_tensor).as_strided(
             size, stride, storage_offset
         )
+    elif aliased_base_tensor.element_size() != target_meta_tensor.element_size():
+        aliased_out = torch.empty(
+            0, dtype=target_meta_tensor.dtype, device=aliased_base_tensor.device
+        ).set_(aliased_base_tensor.untyped_storage(), storage_offset, size, stride)
     else:
         aliased_out = aliased_base_tensor.as_strided(size, stride, storage_offset)
     # For outputs aliasing inputs, we need to check if the requires-gradness has changed.

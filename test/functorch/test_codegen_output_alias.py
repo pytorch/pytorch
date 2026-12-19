@@ -545,6 +545,32 @@ class TestCodegenOutputAlias(TestCase):
         self.assertEqual(len(captured), 1)
         self.assertIn("TensorAlias", captured[0])
 
+    def test_cross_dtype_dynamic_slice_alias_different_element_size(self):
+        """
+        Regression test for #209354: when aliasing a uint8 input as an int64
+        slice under dynamic shapes, gen_alias_from_base must interpret size,
+        stride, and storage_offset in the target dtype's element units.
+        """
+
+        def fn(s, n):
+            return s[: 8 * n].view(torch.int64)
+
+        compiled = torch.compile(fn, backend="aot_eager", dynamic=True)
+        for n in (3, 8):
+            x = torch.arange(8 * n + 19, dtype=torch.uint8)
+            expected = fn(x, n)
+            actual = compiled(x, n)
+            self.assertEqual(actual, expected)
+            self.assertEqual(actual.dtype, torch.int64)
+
+        def offset_fn(s, n):
+            return s[8 : 8 + 8 * n].view(torch.int64)
+
+        compiled_offset = torch.compile(offset_fn, backend="aot_eager", dynamic=True)
+        for n in (2, 5):
+            x = torch.arange(8 + 8 * n + 11, dtype=torch.uint8)
+            self.assertEqual(compiled_offset(x, n), offset_fn(x, n))
+
 
 if __name__ == "__main__":
     run_tests()
