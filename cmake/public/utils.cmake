@@ -625,6 +625,7 @@ function(torch_optimize_layout_if_enabled tgt)
   if(USE_LLVM_BOLT)
     set(_bolt_compile_flags
       "-fno-plt" # shows a perf boost in NVIDIA internal CI
+      "-fno-jump-tables" # disable jump tables since BOLT skips such functions
       "-fno-reorder-blocks-and-partition" # required by BOLT when using GCC>=8
     )
     foreach(_flag IN LISTS _bolt_compile_flags)
@@ -649,6 +650,8 @@ function(torch_optimize_layout_if_enabled tgt)
       endif()
     endforeach()
 
+    # BOLT needs --emit-relocs. This flag increases the binary size so we
+    # scope it to bolt optimized targets rather than applying globally.
     target_link_options_if_supported(${tgt} "--emit-relocs")
 
     find_file(
