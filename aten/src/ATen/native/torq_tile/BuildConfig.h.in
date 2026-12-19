@@ -1,0 +1,7 @@
+#pragma once
+
+// Upstream build facts for the kernel profiles consumed by ATen.
+// Runtime use requires the corresponding profile's ISA support.
+#cmakedefine01 AT_TORQ_TILE_HAS_RVV
+#cmakedefine01 AT_TORQ_TILE_HAS_RVV_F16
+#cmakedefine01 AT_TORQ_TILE_HAS_RVV_BF16

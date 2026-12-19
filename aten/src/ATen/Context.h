@@ -209,6 +209,7 @@ class TORCH_API Context {
   static bool hasOpenMP();
   static bool hasMKL();
   static bool hasKleidiAI();
+  static bool hasTorqTile();
   static bool hasLAPACK();
   static bool hasMKLDNN();
   static bool ckSDPASupported();
@@ -747,6 +748,10 @@ inline bool hasMKL() {
 
 inline bool hasKleidiAI() {
   return globalContext().hasKleidiAI();
+}
+
+inline bool hasTorqTile() {
+  return globalContext().hasTorqTile();
 }
 
 inline bool hasLAPACK() {
