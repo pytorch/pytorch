@@ -5584,9 +5584,9 @@ Example::
            values=tensor([[[1, 0]],
                           [[2, 3]]]), size=(3, 2), nnz=2, layout=torch.sparse_bsr)
     >>> x.to_sparse(layout=torch.sparse_bsr, blocksize=(2, 1))
-    RuntimeError: Tensor size(-2) 3 needs to be divisible by blocksize[0] 2
+    RuntimeError: dense_to_sparse: tensor sparse size (3,2) must be divisible by given blocksize (2,1)
     >>> x.to_sparse(layout=torch.sparse_csr, blocksize=(3, 1))
-    RuntimeError: to_sparse for Strided to SparseCsr conversion does not use specified blocksize
+    RuntimeError: dense_to_sparse: conversion from Strided to SparseCsr with blocksize argument given is not supported
 
     >>> x = torch.tensor([[[1], [0]], [[0], [0]], [[2], [3]]])
     >>> x.to_sparse(layout=torch.sparse_csr, dense_dim=1)
