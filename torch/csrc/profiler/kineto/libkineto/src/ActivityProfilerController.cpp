@@ -12,6 +12,7 @@
 #include <string>
 #include <utility>
 
+// CI timing experiment 20261219-r2-kineto; not for landing.
 #include "ActivityLoggerFactory.h"
 // TODO DEVICE_AGNOSTIC: Move the device decision out of C++ files to be
 //                       determined entirely by the build process. For the
