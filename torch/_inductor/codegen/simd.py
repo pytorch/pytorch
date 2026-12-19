@@ -108,19 +108,19 @@ from .simd_kernel_features import (
 
 _MAX_INLINE_PRECOMPUTABLE_SIZE_EXPR_OPS = 64
 
-# Stand-ins for the index dtype in the code of a kernel whose body the int64 version of
-# a dual kernel reuses (SIMDKernel.write_index_dtype_as_placeholder). Each version's source
-# replaces them with its own index dtype (SIMDKernel.render_index_dtype):
+# Stand-ins for the index dtype in a body generated once for both versions of a dual
+# kernel (SIMDKernel.write_index_dtype_as_placeholder). Each version's source replaces
+# them with its own index dtype (SIMDKernel.render_index_dtype):
 # _INDEX_DTYPE with tl.int32 or tl.int64, and _INDEX_DTYPE_CAST with nothing or
 # .to(tl.int64), the cast an int32 kernel leaves out.
 _INDEX_DTYPE = "INDUCTOR_INDEX_DTYPE_NAME"
 _INDEX_DTYPE_CAST = "INDUCTOR_INDEX_DTYPE_CAST"
 
-# Note [Shared body for the int64 version]
-# With config.dual_index_dtype_shared_body, the int64 version of a dual kernel reuses
-# the int32 version's body instead of generating its own. The body writes placeholders
-# where it needs the index dtype, and each version fills them in
-# (SIMDKernel.render_index_dtype):
+# Note [Shared body for the int32 and int64 versions]
+# With config.dual_index_dtype_shared_body, a dual kernel's body is generated once, and
+# its int32 and int64 versions are both copies of that kernel
+# (SIMDKernel.make_version_from_shared_body). The body writes placeholders where it
+# needs the index dtype, and each version fills them in (SIMDKernel.render_index_dtype):
 #     shared: tmp0 = (x1).to(INDUCTOR_INDEX_DTYPE_NAME)
 #     int32:  tmp0 = (x1).to(tl.int32)
 #     int64:  tmp0 = (x1).to(tl.int64)
@@ -128,8 +128,9 @@ _INDEX_DTYPE_CAST = "INDUCTOR_INDEX_DTYPE_CAST"
 # Values computed from the index, such as tmp0, are flagged
 # (CSEVariable.index_dtype_derived), and the flag is propagated through
 # _INDEX_DTYPE_AGNOSTIC_OPS, which cover the common index arithmetic. If a flagged value
-# reaches any other op, or the body depends on the index dtype in another way, the
-# int64 version generates its own body; SIMDKernel.is_generated_body_reusable logs why.
+# reaches any other op, or the body depends on the index dtype in another way, both
+# versions are generated from the nodes instead; SIMDKernel.is_generated_body_reusable
+# logs why.
 
 
 if TYPE_CHECKING:
@@ -163,13 +164,10 @@ def get_max_tiles(default: int = 2) -> int:
 
 
 def _log_body_not_reusable(reason: str) -> None:
-    """Log why the int64 kernel of a dual kernel does not reuse the body generated for
-    the int32 kernel, and count it in
-    counters["inductor"]["dual_index_dtype_separate_body"]."""
+    """Log why the body generated once for both versions of a dual kernel is not
+    reused, and count it in counters["inductor"]["dual_index_dtype_separate_body"]."""
     counters["inductor"]["dual_index_dtype_separate_body"] += 1
-    log.debug(
-        "dual_index_dtype_kernels: body not reusable for the int64 kernel: %s", reason
-    )
+    log.debug("dual_index_dtype_kernels: body not reused: %s", reason)
 
 
 def apply_grid_split_kernel_kwargs(
@@ -668,8 +666,8 @@ class SIMDKernel(Kernel[CSEVariableType], Generic[CSEVariableType]):
         # one: it only runs on sizes past int32, so it is tuned for those
         # (_int64_kernel_hint_overrides).
         optimization_hint_overrides: dict[sympy.Symbol, int] | None = None,
-        # Write the index dtype as a placeholder that each source fills in, so that
-        # the int64 version of this int32 kernel can reuse its body
+        # Write the index dtype as a placeholder that each source fills in, so that the
+        # int32 and int64 versions can both be copies of this kernel
         # (config.dual_index_dtype_shared_body).
         write_index_dtype_as_placeholder: bool = False,
     ) -> None:
@@ -677,10 +675,10 @@ class SIMDKernel(Kernel[CSEVariableType], Generic[CSEVariableType]):
             pid_cache = {}
         super().__init__()
         self.write_index_dtype_as_placeholder = write_index_dtype_as_placeholder
-        # Why the int64 version cannot reuse this body, once something found makes the
-        # body depend on the index dtype beyond what the placeholders write; see Note
-        # [Shared body for the int64 version].
-        self._body_not_reusable_for_int64_reason: str | None = None
+        # Why the versions cannot reuse this body, once something found makes the body
+        # depend on the index dtype beyond what the placeholders write; see Note
+        # [Shared body for the int32 and int64 versions].
+        self._body_not_reusable_reason: str | None = None
         self.features = features
         self.mutations = features.get_mutations()
         self.body = IndentedBuffer()
@@ -844,7 +842,7 @@ class SIMDKernel(Kernel[CSEVariableType], Generic[CSEVariableType]):
     def _index_dtype(self) -> torch.dtype:
         """Code outside SIMDKernel does not read or set the index dtype directly. To
         write it, it uses index_dtype_or_placeholder or index_dtype_cast_or_placeholder,
-        so that the int64 version can reuse this body. Code that needs the actual dtype
+        so that both versions can reuse this body. Code that needs the actual dtype
         to decide what to write uses get_index_dtype_and_disable_body_reuse."""
         raise AttributeError(
             "SIMDKernel._index_dtype is private: use index_dtype_or_placeholder, "
@@ -859,7 +857,7 @@ class SIMDKernel(Kernel[CSEVariableType], Generic[CSEVariableType]):
     def get_index_dtype_and_disable_body_reuse(self) -> torch.dtype:
         """Return the concrete dtype and disable body reuse in placeholder mode."""
         if self.write_index_dtype_as_placeholder:
-            self.mark_body_not_reusable_for_int64(
+            self.mark_body_not_reusable(
                 "the index dtype is read outside the placeholders"
             )
         return self.__index_dtype
@@ -871,7 +869,7 @@ class SIMDKernel(Kernel[CSEVariableType], Generic[CSEVariableType]):
 
     @property
     def index_dtype_or_placeholder(self) -> str:
-        """Return the dtype name or a placeholder to fill in for each variant."""
+        """Return the dtype name, or a placeholder that each version fills in."""
         if self.write_index_dtype_as_placeholder:
             return _INDEX_DTYPE
         return self.index_dtype
@@ -893,7 +891,7 @@ class SIMDKernel(Kernel[CSEVariableType], Generic[CSEVariableType]):
     ) -> Iterator[torch.dtype]:
         """Emit a value expression with a fixed index dtype and yield the kernel dtype.
 
-        Disable placeholders while printing because both variants use the same
+        Disable placeholders while printing because both versions use the same
         dtype for the expression.
         """
         kernel_dtype = self.__index_dtype
@@ -907,7 +905,7 @@ class SIMDKernel(Kernel[CSEVariableType], Generic[CSEVariableType]):
             self.write_index_dtype_as_placeholder = placeholder
 
     def render_index_dtype(self, code: str) -> str:
-        """Fill in the dtype name and cast suffix for this kernel variant."""
+        """Fill in the dtype name and cast suffix for this version."""
         if not self.write_index_dtype_as_placeholder:
             return code
         dtype = self.dtype_to_str(self.__index_dtype)
@@ -967,8 +965,8 @@ class SIMDKernel(Kernel[CSEVariableType], Generic[CSEVariableType]):
         none. Such an attribute is not in _ATTRIBUTES_NOT_COPIED, and its type is in
         neither _ATTRIBUTE_TYPES_COPIED nor _IMMUTABLE_ATTRIBUTE_TYPES. Both kernels
         would point to the same object, so generating one kernel's source could change
-        it for the other. When there is one, the int64 kernel does not reuse the body:
-        it is generated from the scheduler nodes like the int32 kernel."""
+        it for the other. When there is one, neither kernel is a copy: both are
+        generated from the scheduler nodes."""
 
         def immutable(value: object) -> bool:
             if isinstance(value, (tuple, frozenset)):
@@ -1032,14 +1030,14 @@ class SIMDKernel(Kernel[CSEVariableType], Generic[CSEVariableType]):
         return clone
 
     def is_generated_body_reusable(self) -> bool:
-        """Whether the int64 kernel can reuse the body generated for this kernel, that
-        is, the only parts of the body that depend on the index dtype are the
-        placeholders. If the body was generated with placeholders but cannot be
-        reused, this logs the reason and counts it in
-        counters["inductor"]["dual_index_dtype_separate_body"]."""
+        """Whether the int32 and int64 versions can both be copies of this kernel
+        (make_version_from_shared_body): the only parts of its body that depend on the
+        index dtype are the placeholders, and every attribute can be copied. If the
+        body was generated with placeholders but cannot be reused, this logs the reason
+        and counts it in counters["inductor"]["dual_index_dtype_separate_body"]."""
         if not self.write_index_dtype_as_placeholder:
             return False
-        reason = self._body_not_reusable_for_int64_reason
+        reason = self._body_not_reusable_reason
         if reason is None and (attribute := self._find_attribute_unsafe_to_copy()):
             reason = (
                 f"attribute {attribute} that make_version_from_shared_body cannot copy"
@@ -5294,8 +5292,9 @@ class SIMDScheduling(BaseScheduling):
 
     @staticmethod
     def _can_share_index_dtype_body(kernel_features: SIMDKernelFeatures) -> bool:
-        """Whether to generate the int32 version so that the int64 version can reuse
-        its body (config.dual_index_dtype_shared_body)."""
+        """Whether to generate the body once, with placeholders, so that the int32 and
+        int64 versions can both be copies of the kernel
+        (config.dual_index_dtype_shared_body)."""
         from .triton_utils import use_block_ptr_enabled
 
         if (
