@@ -147,6 +147,7 @@ from .object_protocol import (
     pysequence_check,
     pysequence_contains,
     python_constant_richcompare_impl,
+    raise_if_immutable_type,
     ternary_iop,
     ternary_op,
     type_init,
@@ -452,6 +453,19 @@ class TypeVariable(VariableTracker):
         if fn in DTYPE:
             return DTYPE[fn]
         return super().as_proxy()
+
+    def tp_setattro_impl(
+        self,
+        tx: "InstructionTranslatorBase",
+        name: VariableTracker,
+        value: VariableTracker | None,
+    ) -> VariableTracker:
+        # type_setattro. type.__setattr__(cls, ...) calls this unbound with a
+        # non-TypeVariable self (e.g. a UDCV), so avoid super(). BuiltinVariable
+        # also wraps builtin functions, which are not types.
+        if self.is_python_constant() and isinstance(self.as_python_constant(), type):
+            raise_if_immutable_type(tx, self.as_python_constant(), name)
+        return object_generic_setattr(tx, self, name, value)
 
     # type_methods[] type___instancecheck__ / type___subclasscheck__
     def _type_instancecheck(
