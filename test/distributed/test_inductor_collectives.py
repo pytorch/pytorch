@@ -5101,6 +5101,55 @@ class TestDedupReduceScatter(torch._dynamo.test_case.TestCase):
 
         self.assertEqual(self._count_ops(gm, rs_target), 2)
 
+    def test_no_fusion_different_shapes(self):
+        from torch._inductor.fx_passes.fsdp import dedup_fsdp_reduce_scatter
+
+        rs_target = torch.ops._c10d_functional.reduce_scatter_tensor.default
+        wait_target = torch.ops._c10d_functional.wait_tensor.default
+        add_target = torch.ops.aten.add.Tensor
+
+        cases = [
+            # Broadcast along scattered dim 0: RS(a)=(2, 4), RS(b)=(1, 4)
+            ((4, 4), (2, 4)),
+            # Different ranks misalign scattered dim 0: RS(a)=(2, 2), RS(b)=(1,)
+            ((4, 2), (2,)),
+            # Broadcasting on non-zero dims inflates the reduce-scatter payload
+            ((4, 1, 8), (4, 8, 1)),
+        ]
+        for shape_a, shape_b in cases:
+            with self.subTest(shape_a=shape_a, shape_b=shape_b):
+                fake_mode = torch._subclasses.FakeTensorMode()
+                graph = torch.fx.Graph()
+
+                ph_a = graph.placeholder("input_a")
+                ph_a.meta["val"] = fake_mode.from_tensor(torch.randn(*shape_a))
+                ph_b = graph.placeholder("input_b")
+                ph_b.meta["val"] = fake_mode.from_tensor(torch.randn(*shape_b))
+
+                out_a_shape = (shape_a[0] // 2, *shape_a[1:])
+                out_b_shape = (shape_b[0] // 2, *shape_b[1:])
+
+                rs_a = graph.call_function(rs_target, args=(ph_a, "sum", 2, "0"))
+                rs_a.meta["val"] = fake_mode.from_tensor(torch.randn(*out_a_shape))
+                wait_a = graph.call_function(wait_target, args=(rs_a,))
+                wait_a.meta["val"] = fake_mode.from_tensor(torch.randn(*out_a_shape))
+
+                rs_b = graph.call_function(rs_target, args=(ph_b, "sum", 2, "0"))
+                rs_b.meta["val"] = fake_mode.from_tensor(torch.randn(*out_b_shape))
+                wait_b = graph.call_function(wait_target, args=(rs_b,))
+                wait_b.meta["val"] = fake_mode.from_tensor(torch.randn(*out_b_shape))
+
+                add_node = graph.call_function(add_target, args=(wait_a, wait_b))
+                add_node.meta["val"] = fake_mode.from_tensor(
+                    torch.randn(*out_a_shape) + torch.randn(*out_b_shape)
+                )
+                graph.output(add_node)
+
+                gm = torch.fx.GraphModule(torch.nn.Module(), graph)
+                dedup_fsdp_reduce_scatter(gm)
+
+                self.assertEqual(self._count_ops(gm, rs_target), 2)
+
 
 if __name__ == "__main__":
     from torch._dynamo.test_case import run_tests
