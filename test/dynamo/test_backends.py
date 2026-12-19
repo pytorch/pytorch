@@ -283,7 +283,22 @@ class MPSSupportedTest(torch._dynamo.test_case.TestCase):
         self.assertEqual(rc, rc_eager)
 
 
+class TestExplain(torch._dynamo.test_case.TestCase):
+    def test_zero_graphs(self):
+        explain_output = torch._dynamo.explain(lambda x: 3)(torch.ones(2))
+        self.assertEqual(explain_output.graph_count, 0)
+        self.assertEqual(explain_output.graph_break_count, 0)
+
+
 class TestExplainWithBackend(torch._dynamo.test_case.TestCase):
+    def test_zero_graphs(self):
+        backend = ExplainWithBackend("eager")
+        self.assertEqual(backend.output().graph_break_count, 0)
+        self.assertEqual(torch.compile(lambda x: 3, backend=backend)(torch.ones(2)), 3)
+        output = backend.output()
+        self.assertEqual(output.graph_count, 0)
+        self.assertEqual(output.graph_break_count, 0)
+
     def test_explain_with_backend(self):
         def fn3(x):
             x = torch.sin(x)
