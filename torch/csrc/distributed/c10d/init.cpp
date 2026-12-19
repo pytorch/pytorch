@@ -1256,6 +1256,13 @@ Example:
       "_release_nvshmem_team_pool",
       ::c10d::nvshmem_extension::release_nvshmem_team_pool,
       py::arg("group_name"));
+
+  // Whether the NVSHMEM backend is built on NCCL instead of libnvshmem.
+#ifdef USE_NVSHMEM_NCCL
+  module.attr("_nvshmem_on_nccl") = true;
+#else
+  module.attr("_nvshmem_on_nccl") = false;
+#endif
 #endif
 
   py::class_<::c10d::BroadcastOptions>(module, "BroadcastOptions")
