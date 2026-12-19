@@ -423,8 +423,9 @@ if __name__ == "__main__":
         # (e.g. ~11% while the compute group is at 96-99%), which makes
         # torch.xpu.utilization() wrong rather than merely imprecise.
         # The engine handle must be a compute group when one exists.
-        import pyzes
         from ctypes import byref, c_uint32
+
+        import pyzes
 
         engine_handle = torch.xpu._get_zes_engine_handle()
         props = pyzes.zes_engine_properties_t()
