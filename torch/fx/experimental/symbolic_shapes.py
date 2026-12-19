@@ -16,6 +16,7 @@ need to make use of these APIs to setup dynamic shapes support appropriately.
 """
 
 import abc
+import ast
 import atexit
 import collections
 import dis
@@ -7172,7 +7173,18 @@ class ShapeEnv:
             ignore_static=ignore_static,
         )
         if produced_guards:
-            return " and ".join(produced_guards)
+            if len(produced_guards) == 1:
+                return produced_guards[0]
+
+            def _maybe_parenthesize(guard: str) -> str:
+                body = ast.parse(guard, mode="eval").body
+                if isinstance(body, (ast.IfExp, ast.Lambda, ast.NamedExpr)) or (
+                    isinstance(body, ast.BoolOp) and isinstance(body.op, ast.Or)
+                ):
+                    return f"({guard})"
+                return guard
+
+            return " and ".join(_maybe_parenthesize(g) for g in produced_guards)
         return None
 
     # Creates FX placeholders in the ShapeEnv, so it must be replayable like any
