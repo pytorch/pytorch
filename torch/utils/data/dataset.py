@@ -390,8 +390,8 @@ class Subset(Dataset[_T_co]):
     .. note::
         When subclassing `Subset` and overriding `__getitem__`, you **must** also
         override `__getitems__` to ensure `DataLoader` works correctly with your
-        custom logic. If you override only `__getitem__`, a `NotImplementedError`
-        will be raised when using `DataLoader`.
+        custom logic. If you override only `__getitem__`, `Subset.__init__` raises
+        `NotImplementedError` when you construct the subset.
 
         A simple implementation of `__getitems__` can delegate to `__getitem__`:
 
