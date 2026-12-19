@@ -1051,11 +1051,24 @@ class TestNN(NNTestCase):
         for index in (4, -4):
             module_list = nn.ModuleList([nn.ReLU(), nn.Sigmoid(), nn.Tanh()])
             before = list(module_list._modules.items())
-            with self.assertRaises(IndexError):
+            with self.assertRaisesRegex(IndexError, "Index out of range"):
                 module_list.insert(index, nn.ELU())
             after = list(module_list._modules.items())
             self.assertEqual([k for k, _ in after], [k for k, _ in before])
             for (_, m1), (_, m2) in zip(before, after):
+                self.assertIs(m1, m2)
+
+        # 0-dim tensor indices behave like ints and are not modified in place
+        for index in (1, -1):
+            modules = [nn.ReLU(), nn.Sigmoid(), nn.Tanh()]
+            module_list = nn.ModuleList(modules)
+            new_module = nn.ELU()
+            tensor_index = torch.tensor(index)
+            modules.insert(index, new_module)
+            module_list.insert(tensor_index, new_module)
+            self.assertEqual(tensor_index.item(), index)
+            self.assertEqual(list(module_list._modules.keys()), [str(i) for i in range(4)])
+            for m1, m2 in zip(modules, module_list):
                 self.assertIs(m1, m2)
 
     def test_ModuleDict(self):

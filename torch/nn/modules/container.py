@@ -467,10 +467,14 @@ class ModuleList(Module):
     def insert(self, index: int, module: Module) -> None:
         r"""Insert a given module before a given index in the list.
 
+        Negative indices are supported. Unlike :meth:`list.insert`, an index
+        outside ``[-len(self), len(self)]`` raises :class:`IndexError`.
+
         Args:
             index (int): index to insert.
             module (nn.Module): module to insert
         """
+        index = operator.index(index)
         n = len(self._modules)
         if not (-n <= index <= n):
             raise IndexError(f"Index out of range: {index}")
