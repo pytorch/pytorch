@@ -2094,7 +2094,7 @@ class VariableBuilder:
             return BoundBuiltinMethodVariable(
                 descriptor, obj_vt, value=value, source=self.source
             )
-        elif isinstance(value, types.MethodDescriptorType) and not is_torch_class(
+        elif istype(value, types.MethodDescriptorType) and not is_torch_class(
             value.__objclass__
         ):
             # Torch method descriptors (e.g. torch.Tensor.add) keep their
@@ -2180,11 +2180,11 @@ class VariableBuilder:
                 cv_obj=value,
                 source=self.source,
             )
-        elif isinstance(value, types.ClassMethodDescriptorType):
+        elif istype(value, types.ClassMethodDescriptorType):
             source = normalize_descriptor_source(self.tx, self.get_source(), value)
             install_guard(source.make_guard(GuardBuilder.BUILTIN_MATCH))
             return ClassMethodDescriptorVariable(value, source=source)
-        elif isinstance(value, types.GetSetDescriptorType):
+        elif istype(value, types.GetSetDescriptorType):
             # GetSet descriptors are C functions attached to an attribute lookup
             # using PyGetSetDef. Python, on attribute lookup, can decide to
             # create a new object on the fly, and therefore the `id` of the
@@ -2192,13 +2192,13 @@ class VariableBuilder:
             # accesses. Since these are unlikely to change during the program
             # execution, we can skip guarding on them.
             return GetSetDescriptorVariable(value)
-        elif isinstance(value, types.MemberDescriptorType):
+        elif istype(value, types.MemberDescriptorType):
             return MemberDescriptorVariable(value)
         elif type(value) is property:
             self.install_guards(GuardBuilder.TYPE_MATCH)
             result = PropertyVariable(value, source=self.source)
             return self.tx.output.side_effects.track_object_existing(value, result)
-        elif isinstance(value, types.MethodWrapperType):
+        elif istype(value, types.MethodWrapperType):
             # Attribute lookup can create a fresh method-wrapper. For descriptor
             # receivers, guard the receiver and operation instead of wrapper identity.
             descriptor = inspect.getattr_static(type(value.__self__), value.__name__)
@@ -2210,7 +2210,7 @@ class VariableBuilder:
             if (
                 obj_source is not None
                 and not is_constant_source(obj_source)
-                and isinstance(
+                and istype(
                     value.__self__,
                     (types.GetSetDescriptorType, types.MemberDescriptorType),
                 )
