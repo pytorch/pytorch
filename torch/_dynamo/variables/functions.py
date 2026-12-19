@@ -2020,6 +2020,20 @@ class UserMethodVariable(BaseUserFunctionVariable):  # noqa: RVT001
 
         return variables.ConstantVariable.create(equal if op == "__eq__" else not equal)
 
+    def tp_repr_impl(self, tx: "InstructionTranslatorBase") -> VariableTracker:
+        # method_repr in CPython Objects/classobject.c: the function's
+        # __qualname__ ("?" if it is not a str) and repr(im_self).
+        from .object_protocol import generic_getattr, generic_repr
+
+        qualname = generic_getattr(tx, self.im_func, "__qualname__")
+        name = (
+            qualname.as_python_constant()
+            if issubclass(maybe_get_python_type(qualname), str)
+            else "?"
+        )
+        self_repr = generic_repr(tx, self.im_self).as_python_constant()
+        return VariableTracker.build(tx, f"<bound method {name} of {self_repr}>")
+
     def self_args(self) -> list[VariableTracker]:
         return [self.im_self]
 
