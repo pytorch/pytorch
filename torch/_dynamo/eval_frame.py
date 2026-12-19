@@ -1,0 +1,2779 @@
+# mypy: disable-error-code="method-assign"
+
+"""
+This module implements the core frame evaluation handler for TorchDynamo's compilation system.
+The eval frame handler intercepts Python bytecode execution at runtime to enable dynamic
+compilation and optimization of PyTorch code.
+
+Key components defined here:
+- Frame evaluation handlers that intercept and analyze Python execution frames
+- Guards management for tracking dependencies and invalidating compiled code
+- Optimization contexts and decorators (optimize, run_once, disable, etc.)
+- Export functionality for saving optimized graphs
+- Backend compiler integrations and callback management
+
+Functions in this file are responsible for modifying the eval frame handler at RUNTIME.
+Therefore, all functions in this file are hot and performance-critical. Functions that
+only execute at compile time should be placed in torch._dynamo.convert_frame.
+
+The eval frame handler is the core mechanism that enables TorchDynamo to dynamically
+intercept, analyze and optimize PyTorch code during execution. It works by registering
+a custom frame evaluation function that gets called for every Python frame, allowing
+us to detect PyTorch operations and trigger compilation as needed.
+"""
+
+from __future__ import annotations
+
+import atexit
+import contextlib
+import functools
+import inspect
+import itertools
+import logging
+import os
+import sys
+import sysconfig
+import textwrap
+import threading
+import traceback
+import types
+import unittest
+import warnings
+import weakref
+from collections.abc import Generator, Sized
+from dataclasses import dataclass
+from enum import Enum
+from os.path import dirname, join
+from typing import (
+    Any,
+    cast,
+    get_args,
+    Literal,
+    NamedTuple,
+    ParamSpec,
+    Protocol,
+    TYPE_CHECKING,
+    TypeVar,
+)
+from unittest.mock import patch
+
+import sympy
+
+import torch
+import torch.fx
+import torch.fx.traceback as fx_traceback  # noqa: F401 (used by _DISABLE_WRAPPER_TEMPLATE)
+import torch.utils._pytree as pytree
+import torch.utils.checkpoint
+from torch import _guards
+
+# see discussion at https://github.com/pytorch/pytorch/issues/120699
+from torch._C._dynamo.eval_frame import (  # noqa: F401
+    _call_disabled,
+    _get_disabled_region_run_only,
+    _set_disabled_region_run_only,
+    get_eval_frame_isolate_recompiles_id,
+    reset_code,
+    set_code_exec_strategy,
+    set_eval_frame,
+    set_eval_frame_isolate_recompiles_id,
+    set_fullgraph_compiled_frame_count,
+    set_fullgraph_error_on_nested_compile,
+    set_guard_complete_hook,
+    set_guard_error_hook,
+    set_skip_guard_eval_unsafe,
+    unsupported,
+)
+from torch._dispatch.python import enable_python_dispatcher
+from torch._dynamo.types import (
+    CompilerConfig,
+    CompilerConfigProvider,
+    ConvertFrameReturn,
+    FrameAction,
+    FrameExecStrategy,
+)
+from torch._export.utils import _compiling_state_context
+from torch._subclasses.fake_tensor import (
+    is_python_fake_tensor_mode,
+    unset_fake_temporarily,
+)
+from torch._utils_internal import DISABLE_JUSTKNOBS, justknobs_check, log_export_usage
+from torch.export.dynamic_shapes import (
+    _combine_args,
+    _DimHint,
+    _DimHintType,
+    _IntWrapper,
+    _process_dynamic_shapes,
+    _RelaxedConstraint,
+    Constraint,
+)
+from torch.fx import GraphModule
+from torch.fx.experimental._dynamism import (
+    clone_and_convert_to_meta,
+    track_dynamism_across_examples,
+)
+from torch.fx.experimental.dynamic_spec import (
+    _coerce_to_shapes_spec,
+    ParamsSpec,
+    ShapesSpec,
+)
+from torch.fx.experimental.proxy_tensor import make_fx
+from torch.fx.experimental.symbolic_shapes import (
+    ConstraintViolationError,
+    DimDynamic,
+    ShapeEnv,
+)
+
+from . import config, convert_frame, distributed, external_utils, trace_rules, utils
+from ._export_signature import check_signature_rewritable, rewrite_signature
+from ._torch_patcher import TorchPatcher
+from .backends.registry import CompilerFn, lookup_backend
+from .code_context import code_context
+from .exc import (
+    CondOpArgsMismatchError,
+    ShortenTraceback,
+    UncapturedHigherOrderOpError,
+    Unsupported,
+    UserError,
+    UserErrorType,
+)
+from .hooks import Hooks
+from .mutation_guard import GenerationTracker, install_generation_tagging_init
+from .utils import _get_error_on_graph_break, _set_error_on_graph_break, compile_times
+
+
+if TYPE_CHECKING:
+    from collections.abc import Callable, Iterable, Mapping, Sequence
+
+    from torch._dynamo.package import CompilePackage
+    from torch._dynamo.repro.after_dynamo import WrapBackendDebug
+    from torch.export._trace import _DynamicShapesInput
+    from torch.fx.node import Target
+
+    from .types import (
+        CacheEntry,
+        DynamoCallback,
+        DynamoFrameType,
+        GuardFail,
+        GuardFilterEntry,
+    )
+
+
+log = logging.getLogger(__name__)
+
+_next_isolate_recompiles_id = itertools.count()
+
+
+always_optimize_code_objects = utils.ExactWeakKeyDictionary()
+null_context = contextlib.nullcontext
+
+
+# See https://github.com/python/typing/pull/240
+class Unset(Enum):
+    token = 0
+
+
+cached_backends: dict[int, CompilerFn] = {}
+
+unset = Unset.token
+
+_in_optimized_module = False
+
+
+if DISABLE_JUSTKNOBS:
+    _maybe_set_eval_frame = set_eval_frame
+else:
+
+    def _maybe_set_eval_frame(callback: DynamoCallback) -> DynamoCallback:
+        # A wrapper on set_eval_frame that is guarded by a Justknob.
+        # Users can disable torchDynamo by setting the JK to False.
+        if not justknobs_check("pytorch/compiler:enable_compiler_set_eval_frame"):
+            torch._dynamo.utils.warn_once(
+                "Dynamo disabled by Justknob: enable_compiler_set_eval_frame, skipping set_eval_frame"
+            )
+            return callback
+        else:
+            return set_eval_frame(callback)
+
+
+# The set of valid stance strings accepted by torch.compiler.set_stance. Kept as
+# a shared alias so producers (set_stance) and the exhaustive consumer
+# (_callback_from_stance) stay in sync at type-check time.
+StanceStr = Literal[
+    "default",
+    "eager_then_compile",
+    "aot_eager_then_compile",
+    "force_eager",
+    "eager_on_recompile",
+    "fail_on_recompile",
+]
+_VALID_STANCES: tuple[str, ...] = get_args(StanceStr)
+
+
+@dataclass
+class DynamoStance:
+    stance: StanceStr = "default"
+    skip_guard_eval_unsafe: bool = False
+    backend: str | Callable[..., Any] | None = None
+
+
+_stance = DynamoStance()
+# _callback_from_stance(None) for _stance, kept up to date by _set_stance. It's
+# what a disabled function installs while it runs.
+_disable_callback: DynamoCallback = None
+# Keeps _stance, _disable_callback and eval_frame.c's copy of the run-only flag
+# (for _call_disabled) in step when threads set the stance.
+_stance_lock = threading.Lock()
+_force_eager_nested_compile = threading.local()
+
+
+@contextlib.contextmanager
+def _use_eager_on_nested_compile() -> Generator[None, None, None]:
+    """Run torch.compile wrappers eagerly inside compiler-internal tracing."""
+    prior = getattr(_force_eager_nested_compile, "depth", 0)
+    _force_eager_nested_compile.depth = prior + 1
+    try:
+        yield
+    finally:
+        _force_eager_nested_compile.depth = prior
+
+
+def _is_eager_on_nested_compile() -> bool:
+    return getattr(_force_eager_nested_compile, "depth", 0) > 0
+
+
+def _set_stance(stance: DynamoStance) -> DynamoStance:
+    global _stance, _disable_callback
+
+    from torch._C._dynamo.eval_frame import get_eval_frame_callback
+
+    callback = get_eval_frame_callback()
+
+    if callback is not False and callback is not None:
+        raise RuntimeError("attempted to set_stance in a torch.compile region")
+
+    if stance.stance not in _VALID_STANCES:
+        valid = ", ".join(_VALID_STANCES)
+        raise RuntimeError(
+            f"invalid torch.compile stance '{stance.stance}', expected one of {valid}"
+        )
+    with _stance_lock:
+        prior = _stance
+        _stance = stance
+        _disable_callback = _callback_from_stance(None)
+        _set_disabled_region_run_only(stance.stance == "eager_on_recompile")
+    return prior
+
+
+_set_stance._dynamo_forbidden = True  # type: ignore[attr-defined]
+
+_EXAMPLE_INPUTS: dict[str, list[Any]] | None = None
+
+
+def get_example_inputs(key: str) -> list[Any]:
+    global _EXAMPLE_INPUTS
+    if _EXAMPLE_INPUTS is None:
+        _EXAMPLE_INPUTS = {}
+
+    if key not in _EXAMPLE_INPUTS:
+        _EXAMPLE_INPUTS[key] = []
+
+    return _EXAMPLE_INPUTS[key]
+
+
+@contextlib.contextmanager
+def _set_in_optimized_module() -> Generator[None, None, None]:
+    # Set in dynamo's OptimizedModule forward, to have better coverage than is_compiling().
+    # Prevents graph-breaking forward hooks from being registered & traced.
+    # TODO(pianpwk): subsume this flag with better is_compiling() coverage
+    global _in_optimized_module
+    _old_in_optimized_module = (
+        _in_optimized_module  # do we need this? can we just set it to False after
+    )
+    _in_optimized_module = True
+    try:
+        yield
+    finally:
+        _in_optimized_module = _old_in_optimized_module
+
+
+def _is_in_optimized_module() -> bool:
+    global _in_optimized_module
+    return _in_optimized_module
+
+
+class _RecompileRefusedError(RuntimeError):
+    """Raised by a ``_RefuseRecompileCallback`` instead of compiling."""
+
+
+def _warn_eager_fallback_miss(code: types.CodeType) -> None:
+    # Once per frame: every miss of it runs the frame eagerly, including call
+    # shapes the capture never ran, so a serving process can tell it lost
+    # compiled code. Only the frame itself: under an installed artifact its
+    # callees still dispatch to their own variants, and refuse a miss.
+    torch._logging._internal.warning_once(
+        log,
+        "precompile: no captured variant of %s (%s:%s) matches this call; running "
+        "this frame eagerly, as the capture did after Dynamo gave up on it. To "
+        "serve such calls compiled, recapture with a call that covers them, or fix "
+        "what made Dynamo give up on the frame (TORCH_LOGS=graph_breaks during "
+        "capture). This miss is not a recompile, so TORCH_LOGS=recompiles does "
+        "not report it; this warning is logged once per frame",
+        code.co_name,
+        code.co_filename,
+        code.co_firstlineno,
+    )
+
+
+class _FailOnRecompileCallback:
+    """Serves cached entries but raises instead of compiling.
+
+    Built per call under the "fail_on_recompile" stance.
+    """
+
+    _message_prefix = (
+        "Detected recompile when torch.compile stance is 'fail_on_recompile'. "
+    )
+    _error: type[RuntimeError] = RuntimeError
+
+    def __init__(self, callback: DynamoCallback) -> None:
+        # to prevent cache miss due to different backend
+        self._torchdynamo_orig_backend = callback
+
+    def __call__(
+        self, frame: DynamoFrameType, *args: Any, **kwargs: Any
+    ) -> ConvertFrameReturn:
+        # First: every miss of an eager-fallback frame lands here, so it skips
+        # the checks below, none of which apply to a frame Dynamo compiled.
+        if (served := self._serve_miss(frame)) is not None:
+            return served
+        if trace_rules.check(frame.f_code):
+            return ConvertFrameReturn()
+        if not convert_frame.has_tensor_in_frame(frame):
+            return ConvertFrameReturn()
+
+        # convert_frame would skip a disable(recursive=False) frame rather than
+        # compile it, so a cache miss there is not a recompile. The eval-frame
+        # hook calls this method directly, so its caller is the missed frame's.
+        if (
+            disabled := convert_frame.nonrecursive_disable_skip(sys._getframe(1))
+        ) is not None:
+            return disabled
+
+        from torch._C._dynamo.eval_frame import (
+            _debug_get_cache_entry_list,
+            _debug_get_precompile_entries,
+        )
+        from torch._dynamo._recompile_reasons import (
+            get_and_maybe_log_recompilation_reasons,
+        )
+
+        message = (
+            self._message_prefix
+            + f"filename: '{frame.f_code.co_filename}', "
+            + f"function name: '{frame.f_code.co_name}', "
+            + f"line number: {frame.f_lineno}"
+        )
+        callback = self._torchdynamo_orig_backend
+        cache_entries = _debug_get_cache_entry_list(frame.f_code)
+        if cache_entries:
+            reasons = get_and_maybe_log_recompilation_reasons(
+                cache_entries,
+                frame,
+                innermost_backend(callback),  # pyrefly: ignore [bad-argument-type]
+                skip_logging=True,
+            )
+            if reasons:
+                failures = textwrap.indent("\n".join(reasons), "- ")
+                guard_failure_details = (
+                    f"triggered by the following guard failure(s):\n{failures}"
+                )
+                message += f"\n{textwrap.indent(guard_failure_details, '    ')}"
+        precompile_entries = _debug_get_precompile_entries(frame.f_code)
+        if len(precompile_entries) > 0:
+            message += "\nFailed on the following precompiled guards: "
+            for entry in precompile_entries:
+                message += f"\n{entry.guard_manager}{entry.guard_manager.check_verbose(frame.f_locals)}"  # type: ignore[attr-defined]
+        raise self._error(message)
+
+    def _serve_miss(self, frame: DynamoFrameType) -> ConvertFrameReturn | None:
+        # A hook rather than an overridable __call__: an override would shift the
+        # sys._getframe(1) in __call__ off the missed frame's caller.
+        return None
+
+
+class _RefuseRecompileCallback(_FailOnRecompileCallback):
+    """A ``_FailOnRecompileCallback`` bound once into a context's callback (an
+    installed precompile artifact); ``_callback_from_stance`` keeps it under
+    every stance that would compile. A miss of a frame in ``eager_codes`` (one
+    Dynamo gave up on during capture) runs that call eagerly instead of
+    raising.
+    """
+
+    _message_prefix = (
+        "Detected recompile of a frame whose callable refuses to recompile. "
+    )
+    _error = _RecompileRefusedError
+
+    def __init__(
+        self, callback: DynamoCallback, eager_codes: Sequence[types.CodeType] = ()
+    ) -> None:
+        super().__init__(callback)
+        # The frames Dynamo gave up on during capture, keyed by id since code
+        # objects compare by value.
+        self._eager_codes: Mapping[int, types.CodeType] = {
+            id(code): code for code in eager_codes
+        }
+
+    def _serve_miss(self, frame: DynamoFrameType) -> ConvertFrameReturn | None:
+        if id(frame.f_code) not in self._eager_codes:
+            return None
+        _warn_eager_fallback_miss(frame.f_code)
+        return ConvertFrameReturn(
+            apply_to_code=False,
+            skip_reason="Dynamo gave up on this frame during capture",
+        )
+
+
+def _callback_from_stance(callback: DynamoCallback) -> DynamoCallback:
+    if isinstance(callback, _RefuseRecompileCallback):
+        # Read the stance once: a concurrent set_stance must not slip a
+        # compiling callback in between the check and the choice.
+        stance = _stance.stance
+        if stance == "force_eager":
+            return None
+        return False if stance == "eager_on_recompile" else callback
+    if _stance.stance == "default":
+        # force_backend
+        if _stance.backend is not None and callback not in (False, None):
+            callback = _create_wrapped_callback(get_compiler_fn(_stance.backend))
+
+        return callback
+    elif _stance.stance == "eager_then_compile":
+        if callback not in (False, None):
+            return _create_delayed_compile_callback(callback, _stance.stance)
+        return callback
+    elif _stance.stance == "aot_eager_then_compile":
+        if callback not in (False, None):
+            return _create_delayed_compile_callback(callback, _stance.stance)
+        return callback
+    elif _stance.stance == "force_eager":
+        # disable
+        return None
+    elif _stance.stance == "eager_on_recompile":
+        # run mode
+        return False
+    elif _stance.stance == "fail_on_recompile":
+        if callback in (False, None):
+            return callback
+        return _FailOnRecompileCallback(callback)
+    else:
+        raise RuntimeError(f"invalid torch.compile stance '{_stance}'")
+
+
+def _create_wrapped_callback(
+    compiler_fn: CompilerFn,
+) -> convert_frame.CatchErrorsWrapper:
+    hooks = Hooks()
+    return convert_frame.catch_errors_wrapper(
+        convert_frame.convert_frame(  # type: ignore[arg-type]
+            compiler_fn,
+            hooks,
+        ),
+        hooks,
+    )
+
+
+def _get_or_add_example_inputs(frame: DynamoFrameType) -> list[Any]:
+    key = frame.f_code.co_filename + str(frame.f_code.co_firstlineno)
+    example_inputs = get_example_inputs(key)
+
+    if len(example_inputs) < 2:
+        example_inputs.append(clone_and_convert_to_meta(frame.f_locals))
+
+    return example_inputs
+
+
+def _create_delayed_compile_callback(
+    callback: DynamoCallback, stance: StanceStr
+) -> Callable[..., Any]:
+    def callback_fn(*args: Any, **kwargs: Any) -> convert_frame.ConvertFrameReturn:
+        frame = args[0]
+        example_inputs = _get_or_add_example_inputs(frame)
+
+        if len(example_inputs) == 1:
+            if stance == "eager_then_compile":
+                return ConvertFrameReturn(
+                    frame_exec_strategy=FrameExecStrategy(
+                        FrameAction.DEFAULT, FrameAction.DEFAULT
+                    )
+                )
+            elif stance == "aot_eager_then_compile":
+                aot_eager_fn = get_compiler_fn("aot_eager")
+                return _create_wrapped_callback(aot_eager_fn)(*args, **kwargs)
+
+        dynamism = track_dynamism_across_examples(example_inputs)
+        code_context.get_context(frame.f_code)["dynamism"] = dynamism
+        compiler_fn = callback._torchdynamo_orig_backend._torchdynamo_orig_backend  # type: ignore[union-attr]
+        return _create_wrapped_callback(compiler_fn)(*args, **kwargs)
+
+    # to prevent cache miss due to different backend
+    callback_fn._torchdynamo_orig_backend = callback  # type: ignore[attr-defined]
+
+    return callback_fn
+
+
+def _is_skip_guard_eval_unsafe_stance() -> bool:
+    return _stance.skip_guard_eval_unsafe
+
+
+def _reset_guarded_backend_cache() -> None:
+    global cached_backends
+    for backend in cached_backends.values():
+        if hasattr(backend, "reset"):
+            backend.reset()
+    cached_backends.clear()
+
+
+DONT_WRAP_FILES = {
+    # For tracing into fx modules
+    inspect.getsourcefile(GraphModule),
+    join(dirname(dirname(__file__)), "onnx/_internal/fx/dynamo_graph_extractor.py"),
+}
+
+
+def _debug_get_cache_entry_list(
+    code: types.CodeType | Callable[..., Any],
+) -> list[CacheEntry]:
+    """
+    Given a code object or a callable object, retrieve the cache entries
+     stored in this code.
+    """
+    if callable(code):
+        code = code.__code__
+    return torch._C._dynamo.eval_frame._debug_get_cache_entry_list(code)
+
+
+def _get_cache_entries_for_region(
+    code: types.CodeType | Callable[..., Any],
+    isolate_recompiles_id: int,
+) -> list[CacheEntry]:
+    """
+    Return the cache entries for a specific isolate_recompiles region on
+    ``code``, in LRU order (most-recently-used first).
+
+    Pass ``isolate_recompiles_id=-1`` to get the default (non-isolated)
+    bucket; pass a region's id (as exposed via
+    ``opt._isolate_recompiles_id``) to get that region's bucket.
+
+    Returns only entries owned by the requested bucket. During an actual
+    lookup, isolated regions also fall back read-only to the default
+    bucket for BC-friendly reuse — this helper does not include those
+    fallback entries.
+    """
+    if callable(code):
+        code = code.__code__
+    return torch._C._dynamo.eval_frame._get_cache_entries_for_region(
+        code, isolate_recompiles_id
+    )
+
+
+def _get_total_cache_entry_count(
+    code: types.CodeType | Callable[..., Any],
+) -> int:
+    """Total cache entries across all isolate_recompiles regions for a code object."""
+    if callable(code):
+        code = code.__code__
+    return torch._C._dynamo.eval_frame._get_total_cache_entry_count(code)
+
+
+class OptimizedModule(torch.nn.Module):
+    """
+    Wraps the original nn.Module object and later patches its
+    forward method to optimized self.forward method.
+    """
+
+    _torchdynamo_orig_callable: Callable[..., Any]
+    get_compiler_config: Callable[[], CompilerConfig | None]
+
+    _opt_mod_attributes = {
+        "_orig_mod",
+        "dynamo_ctx",
+        "_torchdynamo_orig_callable",
+        "_torchdynamo_wrapper_id",
+        "get_compiler_config",
+        "forward",
+        "_forward",
+        "__dict__",
+        "named_children_walk",
+        "_super_module_initialized",
+    }
+
+    @staticmethod
+    def _forward_has_skip_rule(mod: torch.nn.Module) -> bool:
+        return isinstance(mod.forward, types.MethodType) and trace_rules.check(
+            mod.forward
+        )
+
+    @staticmethod
+    def _should_wrap_module_call_impl(fn: Any) -> bool:
+        if getattr(fn, "__name__", "") != "_call_impl":
+            return False
+
+        mod = getattr(fn, "__self__", None)
+        if not isinstance(mod, torch.nn.Module):
+            return False
+        return OptimizedModule._forward_has_skip_rule(mod)
+
+    def __init__(self, mod: torch.nn.Module, dynamo_ctx: _TorchDynamoContext) -> None:
+        # NOTE: this must go first, because attribute reads/writes of `self`
+        # uses `_orig_mod`, and sometimes users override `Module.__init__` to
+        # do attribute reads/writes on `self`.
+        #
+        # We also can't use regular setattr because `super().__setattr__` will
+        # complain for module value before `super().__init__()`
+        object.__setattr__(self, "_orig_mod", mod)
+        self._super_module_initialized = False
+        super().__init__()
+        self._super_module_initialized = True
+
+        # Installs the params/buffer
+        self._orig_mod = mod  # `super().__setattr__` will register this module
+        self.dynamo_ctx = dynamo_ctx
+        self._initialize()
+        self.training = self._orig_mod.training
+
+    def __bool__(self) -> bool:
+        # Proxy the bool call to the original module
+        # pyrefly: ignore [unsafe-overlap]
+        return bool(self._orig_mod)
+
+    def __len__(self) -> int:
+        # Proxy the len call to the original module
+        # pyrefly: ignore [unsafe-overlap]
+        if isinstance(self._orig_mod, Sized):
+            return len(self._orig_mod)
+        # Mimic python's default behavior for objects without a length
+        raise TypeError(f"{type(self._orig_mod).__name__} does not support len()")
+
+    def _initialize(self) -> None:
+        # Do this stuff in constructor to lower overhead slightly
+        if isinstance(self.dynamo_ctx, DisableContext):
+            # No need to check trace rules
+            self.forward = self.dynamo_ctx(self._orig_mod.__call__)
+        elif config.wrap_top_frame or self._forward_has_skip_rule(self._orig_mod):
+            # This may be a torch.nn.* instance in trace_rules.py which
+            # won't trigger a frame evaluation workaround to add an extra
+            # frame we can capture
+            self.forward = self.dynamo_ctx(external_utils.wrap_inline(self._orig_mod))
+        else:
+            # Invoke hooks outside of dynamo then pickup the inner frame
+            self.forward = self.dynamo_ctx(self._orig_mod.__call__)
+
+        if _static_getattr(self._orig_mod, "_initialize_hook") is not None:
+            self._forward = self.forward
+            self.forward = self._call_lazy_check
+
+    def __call__(self, *args: Any, **kwargs: Any) -> Any:
+        if torch.nn.modules.module._has_any_global_hook():
+            warnings.warn(
+                "Using `torch.compile(module)` when there are global hooks on "
+                "modules (e.g., from `register_module_forward_hook`); this will"
+                " cause the hooks to fire an extra time for the "
+                "`OptimizedModule` created by `torch.compile(module)`. If this "
+                "causes undesired behavior, please try using `module.compile()`"
+                ", or use the per-module hooks instead",
+                stacklevel=2,
+            )
+        with _set_in_optimized_module():
+            return super().__call__(*args, **kwargs)
+
+    def _aot_compile(self, inputs: list[torch._dynamo.aot_compile.ModelInput]) -> None:
+        """
+        Experimental: AOT Compile a set of inputs and use that as the forward function
+        """
+        model = self._orig_mod
+        hooks = self.dynamo_ctx._hooks
+        if hooks is None:
+            raise AssertionError("hooks must not be None for AOT compilation")
+        if not config.enable_aot_compile:
+            raise RuntimeError(
+                "AOT Compile is not enabled, please set torch._dynamo.config.enable_aot_compile=True"
+            )
+        if not self.dynamo_ctx.fullgraph:
+            raise RuntimeError(
+                "Graph breaks are not supported with aot compile. Please use torch.compile(fullgraph=True)."
+            )
+
+        if not callable(self.dynamo_ctx.callback):
+            raise RuntimeError("aot compile requires a callable dynamo callback.")
+
+        backend = innermost_backend(self.dynamo_ctx.callback)
+        from torch._dynamo.aot_compile import aot_compile_module
+
+        self.forward = aot_compile_module(model, inputs, hooks, backend)
+
+    def _save_aot_compiled_module(self, path: str | None = None) -> bytes:
+        if not config.enable_aot_compile:
+            raise RuntimeError(
+                "AOT Compile is not enabled, please set torch._dynamo.config.enable_aot_compile=True"
+            )
+        from torch._dynamo.aot_compile import AOTCompiledModel
+
+        if not isinstance(self.forward, AOTCompiledModel):
+            raise AssertionError(
+                f"Expected self.forward to be AOTCompiledModel, got {type(self.forward)}"
+            )
+        result: bytes = self.forward.serialize()
+        if path is not None:
+            with open(path, "wb") as f:
+                f.write(result)
+        return result
+
+    def _load_aot_compiled_module(self, data: bytes) -> None:
+        if not config.enable_aot_compile:
+            raise RuntimeError(
+                "AOT Compile is not enabled, please set torch._dynamo.config.enable_aot_compile=True"
+            )
+        from torch._dynamo.aot_compile import AOTCompiledModel
+
+        compiled_forward = AOTCompiledModel.deserialize(self._orig_mod, data)
+        if not isinstance(compiled_forward, AOTCompiledModel):
+            raise AssertionError(
+                f"Expected compiled_forward to be AOTCompiledModel, got {type(compiled_forward)}"
+            )
+        self.forward = compiled_forward
+
+    def __reduce__(
+        self,
+    ) -> tuple[type[OptimizedModule], tuple[torch.nn.Module, _TorchDynamoContext]]:
+        return (self.__class__, (self._orig_mod, self.dynamo_ctx))
+
+    def __getstate__(self) -> dict[str, Any]:
+        state = dict(self.__dict__)
+        state.pop("forward", None)
+        state.pop("__call__", None)
+        return state
+
+    def __setstate__(self, state: dict[str, Any]) -> None:
+        self.__dict__ = state
+        self._initialize()
+
+    @property
+    # pyrefly: ignore [bad-override]
+    def training(self) -> bool:
+        return self._orig_mod.training
+
+    @training.setter
+    def training(self, value: bool) -> None:
+        # Ignore the `training` mutation in `super().__init__()`, since that's
+        # setting the default on `nn.Module`, but we are mirroring the
+        # `training` attr in `self._orig_mod`.
+        if self._super_module_initialized:
+            self._orig_mod.training = value
+
+    def __getattr__(self, name: str) -> Any:
+        if name == "_orig_mod":
+            return self._modules["_orig_mod"]
+        return getattr(self._orig_mod, name)
+
+    def __setattr__(self, name: str, value: Any) -> None:
+        # Allow patching over class attributes
+        if hasattr(type(self), name):
+            return super().__setattr__(name, value)
+
+        if name in OptimizedModule._opt_mod_attributes:
+            return super().__setattr__(name, value)
+        return setattr(self._orig_mod, name, value)
+
+    def __delattr__(self, name: str) -> None:
+        # This mirrors `__setattr__`
+        if hasattr(type(self), name):
+            return super().__delattr__(name)
+
+        if name in OptimizedModule._opt_mod_attributes:
+            return super().__delattr__(name)
+        return delattr(self._orig_mod, name)
+
+    def _call_lazy_check(self, *args: Any, **kwargs: Any) -> Any:
+        if (
+            _static_getattr(self._orig_mod, "_initialize_hook") is not None
+            and _static_getattr(self._orig_mod, "_infer_parameters") is not None
+            and callable(self._orig_mod._infer_parameters)
+        ):
+            # In the case of a lazy module, we want to run
+            # the pre-hooks which initialize it.
+            # Afterwards, lazy module deletes its pre-hooks
+            # to avoid treating it as lazy on subsequent recompile.
+            self._orig_mod._infer_parameters(self._orig_mod, args, kwargs)
+        return self._forward(*args, **kwargs)
+
+    def __dir__(self) -> list[str]:
+        orig_mod_attrs = self._orig_mod.__dir__()
+        return orig_mod_attrs + [
+            attr for attr in super().__dir__() if attr not in orig_mod_attrs
+        ]
+
+
+def remove_from_cache(f: Any) -> None:
+    """
+    Make sure f.__code__ is not cached to force a recompile
+    """
+    if isinstance(f, types.CodeType):
+        reset_code(f)
+    elif hasattr(f, "__code__"):
+        reset_code(f.__code__)
+    elif hasattr(getattr(f, "forward", None), "__code__"):
+        reset_code(f.forward.__code__)
+    else:
+        from . import reset  # type: ignore[attr-defined]
+
+        reset()
+        log.warning("could not determine __code__ for %s", f)
+
+
+def nothing() -> None:
+    pass
+
+
+def always_false() -> bool:
+    return False
+
+
+def _static_getattr(obj: Any, name: str, default: Any = None) -> Any:
+    # Not inspect.getattr_static: this runs while the eval frame callback is
+    # installed, so its Python frames land in Dynamo's frame counters.
+    try:
+        return object.__getattribute__(obj, name)
+    except AttributeError:
+        return default
+
+
+def innermost_fn(fn: Callable[..., Any]) -> Callable[..., Any]:
+    """
+    In case of nesting of _TorchDynamoContext calls, find the innermost
+    function. TorchDynamo caches on fn.__code__ object, so its necessary to find
+    the innermost function to pass on the optimize, run, disable etc.
+    """
+    # Probe statically so these lookups never run a user-defined __getattr__,
+    # which may not tolerate unknown names.
+    unaltered_fn = fn
+    while (
+        _static_getattr(unaltered_fn, "_torchdynamo_orig_callable") is not None
+        # Only follow the chain if _torchdynamo_wrapper_id matches id(fn).
+        # This prevents following chains in two cases:
+        # 1. Bound methods: id(bound_method) != id(wrapper_function), so we
+        #    won't unwrap through __func__ and lose the self binding.
+        # 2. functools.wraps copies: When functools.wraps copies
+        #    _torchdynamo_orig_callable from a wrapped function, the copied
+        #    _torchdynamo_wrapper_id won't match the outer wrapper's id.
+        and _static_getattr(unaltered_fn, "_torchdynamo_wrapper_id") == id(unaltered_fn)
+    ):
+        # pyrefly: ignore [missing-attribute]
+        unaltered_fn = unaltered_fn._torchdynamo_orig_callable
+        if not callable(unaltered_fn):
+            raise AssertionError(
+                f"A callable function is expected, but {type(unaltered_fn)} is provided."
+            )
+    return unaltered_fn
+
+
+def innermost_backend(fn: Callable[..., Any]) -> Callable[..., Any]:
+    """
+    Unwrap backend wrapper chain via _torchdynamo_orig_backend to find the
+    innermost backend function.
+    """
+    while hasattr(fn, "_torchdynamo_orig_backend"):
+        fn = fn._torchdynamo_orig_backend
+        if not callable(fn):
+            raise AssertionError(
+                f"A callable function is expected, but {type(fn)} is provided."
+            )
+    return fn
+
+
+def make_set_enable_dynamic(enable: bool) -> Any:
+    if not isinstance(enable, bool):
+        raise AssertionError(f"Expected enable to be a bool, got {type(enable)}")
+    if enable:
+        # Assume everything is dynamic by default
+        return config._make_closure_patcher(assume_static_by_default=False)
+    else:
+        return config._make_closure_patcher(
+            automatic_dynamic_shapes=False, assume_static_by_default=True
+        )
+
+
+@contextlib.contextmanager
+def set_enable_dynamic(enable: bool) -> Generator[None, None, None]:
+    cleanup = make_set_enable_dynamic(enable)()
+    try:
+        yield
+    finally:
+        cleanup()
+
+
+# A thread local storage that serves to store information as Dynamo traces
+# through a user provided function.
+class DynamoTLS(threading.local):
+    # Each string is a summary of a frame Dynamo attempted to trace, stored in
+    # temporal order.
+    traced_frame_infos: list[str] = []
+
+    # Accumulated skip reasons during a fullgraph compile_wrapper call.
+    # Each entry is a formatted string like "fn (file.py:42): reason".
+    # None when not collecting (fullgraph not active).
+    skip_reasons: list[str] | None = None
+
+
+dynamo_tls = DynamoTLS()
+
+
+def reset_skip_reasons() -> None:
+    dynamo_tls.skip_reasons = []
+
+
+def add_skip_reason(reason: str, frame: DynamoFrameType) -> None:
+    if dynamo_tls.skip_reasons is not None:
+        code = frame.f_code
+        dynamo_tls.skip_reasons.append(
+            f"{code.co_name} ({code.co_filename}:{code.co_firstlineno}): {reason}"
+        )
+
+
+def get_skip_reasons() -> list[str]:
+    return dynamo_tls.skip_reasons or []
+
+
+def clear_dynamo_tls() -> None:
+    dynamo_tls.traced_frame_infos.clear()
+    dynamo_tls.skip_reasons = None
+
+
+@atexit.register
+def _log_traced_frames() -> None:
+    """
+    At program exit, log all of the frames Dynamo has attempted to trace from,
+    excluding the continuation frames generated by Dynamo.
+    """
+    msg = "\n".join(dynamo_tls.traced_frame_infos)
+    msg = textwrap.indent(msg, "  * ")
+    msg = f"TorchDynamo attempted to trace the following frames: [\n{msg}\n]"
+    log.info(msg)
+
+
+def guard_collectives_hook(guard_eval_result: bool) -> bool:
+    import torch.distributed as dist
+    from torch._dynamo.utils import dynamo_timed
+
+    # guard_eval_result == True  ==>  cache hit
+    if pg := distributed.get_guard_pg():
+        with dynamo_timed(
+            "guard_collective", log_pt2_compile_event=False, log_waitcounter=True
+        ):
+            log.debug("guard_collective %s", guard_eval_result)
+            # TODO: a bit awkward to time, this isn't inside of the dynamo compile region
+            all_results = [None] * pg.size()
+            dist.all_gather_object(all_results, guard_eval_result, group=pg)
+            # True = everyone hit, OK to run
+            # False = someone missed, force recompile everywhere
+            res = all(all_results)
+            log.debug("guard_collective %s -> %s", guard_eval_result, res)
+            return res
+    return guard_eval_result
+
+
+_not_set = object()
+
+
+class _TorchDynamoContext:
+    def __init__(
+        self,
+        callback: DynamoCallback,
+        on_enter: Callable[[], Any] = nothing,
+        backend_ctx_ctor: Callable[
+            [], contextlib.AbstractContextManager[Any]
+        ] = null_context,
+        patch_fn: Callable[[], Any] = nothing,
+        first_ctx: bool = False,
+        *,
+        fullgraph: bool = False,
+        error_on_graph_break: bool | None = None,
+        export: bool = False,
+        dynamic: bool | None = None,
+        compiler_config: CompilerConfig | None = None,
+        package: CompilePackage | None = None,
+        hooks: Hooks | None = None,
+        isolate_recompiles: bool = False,
+        dynamic_shapes: ShapesSpec | ParamsSpec | dict[str, Any] | None = None,
+    ) -> None:
+        super().__init__()
+        if not (callable(callback) or callback is False or callback is None):
+            raise AssertionError(
+                f"callback must be callable, False, or None, got {type(callback)}"
+            )
+        # Normalize the shorthand forms: dict / ParamsSpec / ShapesSpec all
+        # land here as a ShapesSpec (or None).
+        dynamic_shapes = _coerce_to_shapes_spec(dynamic_shapes)
+        self.callback: DynamoCallback = callback
+        self._backend_ctx_ctor = backend_ctx_ctor
+        self.prior: Unset | DynamoCallback = unset
+        self.first_ctx = first_ctx
+        self.fullgraph = fullgraph
+        self.error_on_graph_break = error_on_graph_break
+        self.export = export
+        self._dynamic = dynamic
+        self._dynamic_shapes = dynamic_shapes
+        self.compiler_config = compiler_config
+        self.cleanup_fns: list[Callable[[], Any]] = []
+        self.enter_exit_hooks = []
+        self._package = package
+        self._hooks = hooks
+        self._isolate_recompiles_id = (
+            next(_next_isolate_recompiles_id) if isolate_recompiles else -1
+        )
+        patch_fn()
+
+        # Save the backends so that we can reset them during torch._dynamo.reset
+        backend = innermost_backend(callback)  # type: ignore[arg-type]
+        cached_backends.setdefault(id(backend), backend)  # type: ignore[arg-type]
+
+        if dynamic is not None and dynamic_shapes is not None:
+            raise ValueError(
+                "`dynamic` and `dynamic_shapes` cannot both be set. "
+                "`dynamic_shapes` controls dynamic behavior."
+            )
+
+        if dynamic is not None:
+            self.enter_exit_hooks.append(make_set_enable_dynamic(dynamic))
+
+        if dynamic_shapes is not None:
+            self.enter_exit_hooks.append(
+                config._make_closure_patcher(_dynamic_shapes_spec=dynamic_shapes)
+            )
+
+        if on_enter is not nothing:
+            # this case is not common
+            def call_on_enter() -> Callable[[], None]:
+                on_enter()
+                return nothing
+
+            self.enter_exit_hooks.append(call_on_enter)
+
+        if backend_ctx_ctor is not contextlib.nullcontext:
+            # this case is not common
+            def call_backend_ctx() -> functools.partial[bool | None]:
+                ctx = backend_ctx_ctor()
+                ctx.__enter__()
+                return functools.partial(ctx.__exit__, None, None, None)
+
+            self.enter_exit_hooks.append(call_backend_ctx)
+
+    def __enter__(self) -> None:
+        if config.raise_on_ctx_manager_usage:
+            raise RuntimeError(
+                "torch._dynamo.optimize(...) is used with a context manager. "
+                "Please refer to https://pytorch.org/tutorials/intermediate/torch_compile_tutorial.html "
+                "to use torch._dynamo.optimize(...) as an annotation/decorator. "
+            )
+        self.prior = set_eval_frame(None)
+        self.cleanup_fns = [enter() for enter in self.enter_exit_hooks]
+        self.prior_skip_guard_eval_unsafe = set_skip_guard_eval_unsafe(
+            _is_skip_guard_eval_unsafe_stance()
+        )
+        _maybe_set_eval_frame(_callback_from_stance(self.callback))
+
+    def __exit__(
+        self,
+        exc_type: type[BaseException] | None,
+        exc_val: BaseException | None,
+        exc_tb: types.TracebackType | None,
+    ) -> bool | None:
+        if self.prior is unset:
+            raise AssertionError("__exit__ called without matching __enter__")
+        set_eval_frame(None)
+        set_skip_guard_eval_unsafe(self.prior_skip_guard_eval_unsafe)
+        for cleanup in self.cleanup_fns:
+            cleanup()
+        self.cleanup_fns.clear()
+        _maybe_set_eval_frame(_callback_from_stance(self.prior))
+        self.prior = unset
+        return None
+
+    def __call__(self, fn: Any) -> Any:
+        if isinstance(fn, staticmethod):
+            return staticmethod(self(fn.__func__))
+
+        if inspect.isclass(fn):
+            # User has wrapped the class with a compile decorator. Apply to
+            # __call__. Must run before the caching_precompile block below,
+            # which would otherwise access fn.__code__ on the class and raise
+            # AttributeError at decoration time.
+            cls_obj = fn
+            call = cls_obj.__call__
+            if config.caching_precompile and not hasattr(call, "__code__"):
+                call = external_utils.wrap_inline(call)
+            cls_obj.__call__ = self(call)
+            if issubclass(cls_obj, torch.nn.Module):
+                # NN module variable tracker directly inlines the _call_impl.
+                cls_obj._call_impl = self(cls_obj._call_impl)
+            return cls_obj
+
+        # public api for compiler config/options
+        def get_compiler_config() -> CompilerConfig | None:
+            return self.compiler_config
+
+        from .package import DynamoCache
+
+        # If self._package is lazily initialized, we should check the dynamo cache now
+        if config.caching_precompile:
+            if self._package is not None and not self._package.is_initialized():
+                fn_key = fn.forward if isinstance(fn, torch.nn.Module) else fn
+                result = DynamoCache.load(fn_key)
+                if result is None:
+                    # Create a fresh CompilePackage
+                    self._package.initialize(fn_key, None, ignore_inlined_sources=False)
+                else:
+                    try:
+                        self._package.initialize(
+                            fn_key, result.dynamo, ignore_inlined_sources=False
+                        )
+                        self._package.install(result.backends)
+                    except RuntimeError:
+                        log.warning(
+                            "Failed to load entry from dynamo cache", exc_info=True
+                        )
+                        self._package.initialize(
+                            fn_key, None, ignore_inlined_sources=False
+                        )
+
+        fn = innermost_fn(fn)
+
+        def aot_compile(example_inputs: tuple[tuple[Any, ...], dict[str, Any]]) -> Any:
+            from torch._dynamo.aot_compile import aot_compile_fullgraph
+
+            if torch._inductor.config.force_disable_caches:
+                raise RuntimeError(
+                    "Cannot precompile with torch._inductor.config.force_disable_caches=True; caching is required."
+                )
+
+            if not self.fullgraph:
+                raise RuntimeError(
+                    "Graph breaks are not supported with aot compile. Please use torch.compile(fullgraph=True)."
+                )
+
+            if not callable(self.callback):
+                raise RuntimeError("aot compile requires a callable dynamo callback.")
+
+            if self._hooks is None:
+                raise AssertionError("hooks must not be None for AOT compilation")
+
+            return aot_compile_fullgraph(
+                fn,
+                example_inputs,
+                hooks=self._hooks,
+                backend=innermost_backend(self.callback),
+                dynamic=self._dynamic,
+            )
+
+        # add context containing GraphModule to any GraphModule forward functions
+        if isinstance(fn, GraphModule):
+            # add context containing GraphModule to any GraphModule forward functions
+            code_context.get_context(fn.forward.__code__)["orig_graphmodule"] = (
+                weakref.ref(fn)
+            )
+
+        # Optimize the forward method of torch.nn.Module object
+        if isinstance(fn, torch.nn.Module):
+            if type(fn) is torch.jit._script.RecursiveScriptModule:
+                raise RuntimeError(
+                    "torch.compile does not support compiling torch.jit.script or "
+                    "torch.jit.freeze models directly.\n\n"
+                    "Workaround: compile the original eager module instead:\n"
+                    "  model = torch.nn.Linear(3, 3)\n"
+                    "  compiled_model = torch.compile(model)  # compile the eager module\n\n"
+                    "torch.jit.script and torch.jit.freeze are deprecated in favor of "
+                    "torch.compile. See https://pytorch.org/docs/main/jit.html for details."
+                )
+            mod = fn
+            new_mod = OptimizedModule(mod, self)
+            # Save the function pointer to find the original callable while nesting
+            # of decorators.
+            new_mod._torchdynamo_orig_callable = mod.forward
+            new_mod._torchdynamo_wrapper_id = id(new_mod)
+
+            # when compiling torch.nn.Module,
+            # provide public api OptimizedModule.get_compiler_config()
+            # check mod, not new_mod: OptimizedModule.__getattr__ delegates to mod
+            if _static_getattr(mod, "get_compiler_config") is not None:
+                raise AssertionError(
+                    "new_mod already has a get_compiler_config attribute"
+                )
+            new_mod.get_compiler_config = get_compiler_config
+
+            return new_mod
+
+        if not callable(fn):
+            raise AssertionError(
+                f"A callable function is expected, but {type(fn)} is provided."
+            )
+
+        # NOTE [Top-level TorchInGraph and polyfilled functions]
+        # Some callables (e.g. torch.exp) are represented as TorchInGraphFunctionVariable
+        # when traced inside a frame. When such a function is passed directly to
+        # torch.compile, we detect it here so we can force it through wrap_inline.
+        # Similarly, functions registered via substitute_in_graph have a polyfill
+        # that Dynamo can trace, so they also need wrap_inline.
+        from .variables import TorchInGraphFunctionVariable
+
+        rule = trace_rules.lookup(fn)
+        top_level_in_graph = isinstance(rule, type) and issubclass(
+            rule, TorchInGraphFunctionVariable
+        )
+        has_polyfill = trace_rules.is_polyfilled_callable(fn)
+
+        try:
+            filename = inspect.getsourcefile(fn)
+        except TypeError:
+            filename = None
+        should_wrap_module_call_impl = OptimizedModule._should_wrap_module_call_impl(fn)
+        if config.debug_force_nested_calls and filename not in DONT_WRAP_FILES:
+            fn = external_utils.wrap_inline(fn)
+            # Create a new code object for `fn` so that functions have different
+            # recompilation caches.
+            # Copy hack since deepcopy doesn't actually give a new code object
+            fn.__code__ = fn.__code__.replace(co_varnames=fn.__code__.co_varnames)  # type: ignore[attr-defined]
+        elif config.wrap_top_frame or (
+            (
+                # exec/eval'd Python functions also report no source file
+                # but can be traced directly; wrapping collapses them onto
+                # wrap_inline's shared `inner` code (#124269).
+                (filename is None and not inspect.isfunction(fn))
+                or trace_rules.check(fn)
+                or top_level_in_graph
+                or has_polyfill
+            )
+            and (
+                getattr(fn, "__name__", "")
+                not in ["_call_impl", "_wrapped_call_impl", "_lazy_forward"]
+                or should_wrap_module_call_impl
+            )
+            and filename not in DONT_WRAP_FILES
+        ):
+            # call to a builtin without a frame for us to capture
+            fn = external_utils.wrap_inline(fn)
+
+        def do_nothing(*arg: Any, **kwargs: Any) -> None:
+            pass
+
+        callback: Callable[..., Any] = do_nothing
+        if hasattr(self, "callback"):
+            callback = self.callback  # type: ignore[assignment]
+
+        is_jit_tracing = torch._C._is_tracing
+        is_fx_symbolic_tracing = torch.fx._symbolic_trace.is_fx_symbolic_tracing
+
+        @functools.wraps(fn)
+        def compile_wrapper(*args: Any, **kwargs: Any) -> Any:
+            # NB: function calls here could change global state (e.g. random state)
+            # and that can result in different behavior between eager and compiled!
+            # In particular, we don't have control over internal functions like justknobs_check
+            # called in _maybe_set_eval_frame.
+            # Unlike in eval_frame_cpp.cpp/convert_frame.py, we don't attempt to restore global state
+            # due to additional overhead costs.
+            prior = set_eval_frame(None)
+            prior_error_on_nested_compile: bool | None = None
+            fullgraph_count_enabled = False
+            # Fake propagation and AOT metadata collection execute user
+            # subclass code under active fake/functional modes. Nested compile
+            # must run the original function in those regions.  Still honor
+            # explicit/internal requests to compile during FX tracing: HOP export
+            # depends on its internal compile to preserve HOPs, and some tests
+            # intentionally enable force_compile_during_fx_trace to get nested
+            # subgraphs.
+            if (
+                _is_eager_on_nested_compile()
+                and not config.force_compile_during_fx_trace
+            ):
+                from torch._higher_order_ops.utils import _in_hop_compile
+
+                if not _in_hop_compile():
+                    try:
+                        return fn(*args, **kwargs)
+                    finally:
+                        _maybe_set_eval_frame(prior)
+
+            if self.fullgraph:
+                prior_error_on_nested_compile = set_fullgraph_error_on_nested_compile(
+                    torch._dynamo.config.error_on_dynamo_callback_in_fullgraph_compiled_code
+                )
+                if not self.export:
+                    fullgraph_count_enabled = set_fullgraph_compiled_frame_count(0) < 0
+                    if fullgraph_count_enabled:
+                        reset_skip_reasons()
+            try:
+                # We shouldn't compile inside kernel invocation.
+                if tracing_context := torch._guards.TracingContext.try_get():
+                    if tracing_context.fake_mode is not None and (
+                        tracing_context.fake_mode.in_kernel_invocation
+                        if is_python_fake_tensor_mode(tracing_context.fake_mode)
+                        else torch._C._meta_in_tls_dispatch_include()
+                    ):
+                        return fn(*args, **kwargs)
+                # Skip nested compile during export (but not HOP internal compile)
+                # Only skip if there's an active TracingContext (nested), not for top-level export
+                if (
+                    torch.compiler.is_exporting()
+                    and not config.force_compile_during_fx_trace
+                ):
+                    from torch._higher_order_ops.utils import _in_hop_compile
+
+                    if not _in_hop_compile():
+                        if torch._guards.TracingContext.try_get() is not None:
+                            return fn(*args, **kwargs)
+                # Skip nested compile - just inline the function
+                if (
+                    is_fx_symbolic_tracing()
+                    and not config.force_compile_during_fx_trace
+                ):
+                    if config.error_on_nested_fx_trace:
+                        raise RuntimeError(
+                            "Detected that you are using FX to symbolically trace "
+                            "a dynamo-optimized function. This is not supported at the moment."
+                        )
+                    else:
+                        return fn(*args, **kwargs)
+
+                if is_jit_tracing():
+                    raise RuntimeError(
+                        "Detected that you are using FX to torch.jit.trace "
+                        "a dynamo-optimized function. This is not supported at the moment."
+                    )
+
+                cleanups = [enter() for enter in self.enter_exit_hooks]
+                prior_skip_guard_eval_unsafe = set_skip_guard_eval_unsafe(
+                    _is_skip_guard_eval_unsafe_stance()
+                )
+                prior_isolate_recompiles_id = set_eval_frame_isolate_recompiles_id(
+                    self._isolate_recompiles_id
+                )
+                prior_error_on_graph_break = None
+                if not self.fullgraph and self.error_on_graph_break is not None:
+                    current_error_on_graph_break = _get_error_on_graph_break()
+                    if current_error_on_graph_break != self.error_on_graph_break:
+                        prior_error_on_graph_break = current_error_on_graph_break
+                        _set_error_on_graph_break(self.error_on_graph_break)
+
+                # Ensure that if an assertion occurs after graph pushes
+                # something onto the DynamicLayerStack then we pop it off (the
+                # constructed graph code isn't guarded with try/finally).
+                #
+                # This used to be a context but putting a `with` here is a noticeable
+                # perf regression (#126293)
+                saved_dynamic_layer_stack_depth = (
+                    torch._C._functorch.get_dynamic_layer_stack_depth()
+                )
+
+                _maybe_set_eval_frame(_callback_from_stance(callback))
+
+                # Snapshot the local dispatch key set onto a C++ thread-local
+                # stack so it can be restored after the compiled call, matching
+                # the old _ForceDispatchKeyGuard behavior. Keeping the snapshot
+                # in C++ avoids constructing pybind11 DispatchKeySet /
+                # context-manager instances on every compiled call. The restore
+                # runs in the outer finally below (after the inner finally, i.e.
+                # after pop_dynamic_layer_stack) so the save/restore stack stays
+                # balanced even if the inner finally itself raises (e.g. the
+                # fullgraph "found no compiled frames" error).
+                torch._C._dynamo_save_local_dispatch_key_set()
+                try:
+                    call_succeeded = False
+                    try:
+                        result = fn(*args, **kwargs)
+                        call_succeeded = True
+                    except (Unsupported, UncapturedHigherOrderOpError, UserError) as e:
+                        if config.verbose:
+                            raise
+                        # strip internal tracebacks from causes
+                        cur_exn: BaseException = e
+                        while cur_exn.__cause__ is not None:
+                            cur_exn.__cause__.with_traceback(None)
+                            cur_exn = cur_exn.__cause__
+
+                        raise e.with_traceback(
+                            None
+                        ) from e.__cause__  # User compiler error
+                    except ShortenTraceback as e:
+                        # Failures in the backend likely don't have useful
+                        # data in the TorchDynamo frames, so we strip them out.
+                        raise e.remove_dynamo_frames() from None
+                    finally:
+                        # Restore the dynamic layer stack depth if necessary.
+                        set_eval_frame(None)
+                        if fullgraph_count_enabled and call_succeeded:
+                            count = set_fullgraph_compiled_frame_count(-1)
+                            if count == 0 and _stance.stance == "default":
+                                skip_reasons = get_skip_reasons()
+                                msg = "torch.compile with fullgraph=True found no compiled frames."
+                                if skip_reasons:
+                                    reasons_str = "\n".join(
+                                        f"  - {r}" for r in skip_reasons
+                                    )
+                                    msg += f" Skipped frames:\n{reasons_str}"
+                                else:
+                                    msg += (
+                                        " Compilation was not attempted and no cached compiled"
+                                        " code was found."
+                                    )
+                                raise RuntimeError(msg)
+                        if prior_error_on_graph_break is not None:
+                            _set_error_on_graph_break(prior_error_on_graph_break)
+                        if prior_error_on_nested_compile is not None:
+                            set_fullgraph_error_on_nested_compile(
+                                prior_error_on_nested_compile
+                            )
+                        torch._C._functorch.pop_dynamic_layer_stack_and_undo_to_depth(
+                            saved_dynamic_layer_stack_depth
+                        )
+
+                        set_skip_guard_eval_unsafe(prior_skip_guard_eval_unsafe)
+                        set_eval_frame_isolate_recompiles_id(
+                            prior_isolate_recompiles_id
+                        )
+                        for cleanup in cleanups:
+                            cleanup()
+                finally:
+                    # Restore the local dispatch key set snapshotted above. In an
+                    # outer finally so it runs even if the inner finally raised,
+                    # keeping the save/restore stack balanced.
+                    torch._C._dynamo_restore_local_dispatch_key_set()
+                return result
+            finally:
+                if fullgraph_count_enabled:
+                    set_fullgraph_compiled_frame_count(-1)
+                    dynamo_tls.skip_reasons = None
+                _maybe_set_eval_frame(prior)
+
+        # hooks to properly handle inlining
+        if self.error_on_graph_break is not None:
+            compile_wrapper._torchdynamo_inline = (  # type: ignore[attr-defined]
+                external_utils.wrap_inline_with_error_on_graph_break(
+                    fn, self.error_on_graph_break
+                )
+            )
+        else:
+            compile_wrapper._torchdynamo_inline = fn  # type: ignore[attr-defined]
+        # Save the function pointer to find the original callable while nesting
+        # of decorators.
+        compile_wrapper._torchdynamo_orig_callable = fn  # type: ignore[attr-defined]
+        compile_wrapper._torchdynamo_wrapper_id = id(compile_wrapper)  # type: ignore[attr-defined]
+        compile_wrapper._isolate_recompiles_id = self._isolate_recompiles_id  # type: ignore[attr-defined]
+
+        # when compiling user function instead of nn.Module
+        # provide public api _fn.get_compiler_config()
+        if hasattr(compile_wrapper, "get_compiler_config"):
+            raise AssertionError(
+                "compile_wrapper already has a get_compiler_config attribute"
+            )
+        compile_wrapper.get_compiler_config = get_compiler_config  # type: ignore[attr-defined]
+        if torch._dynamo.config.enable_aot_compile:
+            compile_wrapper.aot_compile = aot_compile  # type: ignore[attr-defined]
+
+        # If the function is called using torch._dynamo.optimize decorator, we
+        # should prevent any type of skipping.
+        if callback not in (None, False):
+            if not hasattr(fn, "__code__"):
+                raise RuntimeError(
+                    textwrap.dedent(
+                        """
+
+                        torch._dynamo.optimize is called on a non function object.
+                        If this is a callable class, please wrap the relevant code into a function and optimize the
+                        wrapper function.
+
+                        >> class CallableClass:
+                        >>     def __init__(self) -> None:
+                        >>         super().__init__()
+                        >>         self.relu = torch.nn.ReLU()
+                        >>
+                        >>     def __call__(self, x):
+                        >>         return self.relu(torch.sin(x))
+                        >>
+                        >>     def print_hello(self):
+                        >>         print("Hello world")
+                        >>
+                        >> mod = CallableClass()
+
+                        If you want to optimize the __call__ function and other code, wrap that up in a function
+
+                        >> def wrapper_fn(x):
+                        >>     y = mod(x)
+                        >>     return y.sum()
+
+                        and then optimize the wrapper_fn
+
+                        >> opt_wrapper_fn = torch._dynamo.optimize(wrapper_fn)
+                        """
+                    )
+                )
+            always_optimize_code_objects[fn.__code__] = True
+
+        return compile_wrapper
+
+
+class OptimizeContext(_TorchDynamoContext):
+    def __init__(
+        self,
+        callback: DynamoCallback,
+        backend_ctx_ctor: Callable[[], contextlib.AbstractContextManager[Any]],
+        first_ctx: bool = False,
+        *,
+        fullgraph: bool = False,
+        error_on_graph_break: bool | None = None,
+        export: bool = False,
+        dynamic: bool | None = None,
+        compiler_config: CompilerConfig | None = None,
+        rebuild_ctx: Callable[[], OptimizeContext | _NullDecorator] | None = None,
+        package: CompilePackage | None = None,
+        hooks: Hooks | None = None,
+        isolate_recompiles: bool = False,
+        dynamic_shapes: ShapesSpec | ParamsSpec | dict[str, Any] | None = None,
+    ) -> None:
+        install_generation_tagging_init()
+
+        def on_enter() -> None:
+            GenerationTracker.generation += 1
+
+        super().__init__(
+            callback=callback,
+            on_enter=on_enter,
+            backend_ctx_ctor=backend_ctx_ctor,
+            patch_fn=TorchPatcher.patch,
+            first_ctx=first_ctx,
+            fullgraph=fullgraph,
+            error_on_graph_break=error_on_graph_break,
+            export=export,
+            dynamic=dynamic,
+            compiler_config=compiler_config,
+            package=package,
+            hooks=hooks,
+            isolate_recompiles=isolate_recompiles,
+            dynamic_shapes=dynamic_shapes,
+        )
+
+        if config.compiled_autograd:
+            _dynamic = self._dynamic
+            if _dynamic is None:
+                _dynamic = not torch._dynamo.config.assume_static_by_default
+
+            def call_compiled_autograd() -> functools.partial[bool | None]:
+                if rebuild_ctx is None:
+                    raise AssertionError(
+                        "rebuild_ctx must not be None for compiled autograd"
+                    )
+                compiler_fn = rebuild_ctx()
+                ctx = torch._dynamo.compiled_autograd._enable(
+                    compiler_fn,
+                    # pyrefly: ignore [bad-argument-type]
+                    dynamic=_dynamic,
+                    ignore_active_disable_ctx=False,
+                )
+                ctx.__enter__()
+                return functools.partial(ctx.__exit__, None, None, None)
+
+            self.enter_exit_hooks.append(call_compiled_autograd)
+
+    def __call__(self, fn: Any) -> Any:
+        result = super().__call__(fn)
+        result._is_torch_compile = True  # type: ignore[attr-defined]
+        return result
+
+    def __reduce__(
+        self,
+    ) -> tuple[type[OptimizeContext], tuple[Any, ...], dict[str, Any]]:
+        return (
+            self.__class__,
+            (self.callback, self._backend_ctx_ctor, self.first_ctx),
+            {
+                "export": self.export,
+                "dynamic": self._dynamic,
+                "compiler_config": self.compiler_config,
+            },
+        )
+
+
+class RunOnlyContext(_TorchDynamoContext):
+    def __init__(self) -> None:
+        # cudagraph trees relies on generation increment
+        def on_enter() -> None:
+            GenerationTracker.generation += 1
+
+        super().__init__(callback=False, on_enter=on_enter)
+
+    def __reduce__(self) -> tuple[type[RunOnlyContext], tuple[Any, ...]]:
+        return (self.__class__, ())
+
+
+class DisableContext(_TorchDynamoContext):
+    def __init__(self, msg: str | None = None, wrapping: bool = True) -> None:
+        super().__init__(callback=None)
+        self.msg = msg
+        self.wrapping = wrapping
+
+    def __call__(self, fn: Callable[..., Any]) -> Callable[..., Any]:
+        # Earlier this code was in the base class _TorchDynamoContext. But we
+        # moved it here to have better code organization. For disable, we just
+        # want the callback to be None. We don't have to check trace_rules or
+        # create any wrapper.
+        fn = innermost_fn(fn)
+
+        if isinstance(fn, torch.nn.Module):
+            mod = fn
+            new_mod = OptimizedModule(mod, self)
+            new_mod._torchdynamo_orig_callable = mod.forward
+            new_mod._torchdynamo_wrapper_id = id(new_mod)
+            return new_mod
+
+        if isinstance(fn, type):
+            # User has wrapped the class with compile/disable decorator. Apply
+            # disable to init/call method.
+            cls_obj = fn
+            # Disable on init is useful for reconstruction of bytecodes where we
+            # want to prevent Dynamo from tracing into the init function. Check
+            # test_reconstruction in test_model_output.py.
+            cls_obj.__init__ = self(cls_obj.__init__)  # type: ignore[misc]
+            cls_obj.__call__ = self(cls_obj.__call__)
+            if issubclass(cls_obj, torch.nn.Module):
+                # NN module variable tracker directly inlines the _call_impl. Disable it.
+                cls_obj._call_impl = self(cls_obj._call_impl)
+            return cls_obj
+
+        if not callable(fn):
+            raise AssertionError(
+                f"A callable function is expected, but {type(fn)} is provided."
+            )
+
+        return _disabled_wrapper(fn, msg=self.msg, wrapping=self.wrapping)
+
+    def __reduce__(self) -> tuple[type[DisableContext], tuple[Any, ...]]:
+        return (self.__class__, ())
+
+
+# The wrapper that runs fn with Dynamo disabled. It's generated from source so
+# that a hot callee such as a custom op kernel can get one that takes fn's own
+# parameters instead of forwarding *args, **kwargs (see _disabled_wrapper).
+# Internal names are prefixed so they can't collide with fn's parameters.
+# The generated code is compiled as this file at the template's line, so its
+# frames look like the rest of this module's: Dynamo skips them (code from
+# "<string>" is user code, which Dynamo would try to compile), stack-trace
+# filters that drop this module's frames drop them too, and tracebacks show the
+# template's lines.
+_DISABLE_WRAPPER_TEMPLATE_LINE = sys._getframe().f_lineno + 2
+_DISABLE_WRAPPER_TEMPLATE = """\
+def _make(_dynamo_fn, _dynamo_fn_name{default_params}):
+    def _fn({params}):
+        # Hot path (e.g. around custom operators); keep it minimal.
+        _dynamo_prior = set_eval_frame(None)
+        try:
+            # disable => no callback; _callback_from_stance(None) is None ("off")
+            # for most stances but False (run-only) for eager_on_recompile.
+            # Install only when non-None (skips the justknob-guarded
+            # _maybe_set_eval_frame on the common path).
+            _dynamo_callback = _disable_callback
+            if _dynamo_callback is not None:
+                _maybe_set_eval_frame(_dynamo_callback)
+            try:
+                # Only export needs the annotation work. Skip annotation for
+                # __torch_dispatch__ (internal detail). With no torch.compile or
+                # torch.export session running, _SESSIONS_ACTIVE skips the
+                # is_exporting() call.
+                if (
+                    torch.compiler._SESSIONS_ACTIVE
+                    and torch.compiler.is_exporting()
+                    and _dynamo_fn_name != "__torch_dispatch__"
+                ):
+                    with fx_traceback.annotate(
+                        {{
+                            "_torchdynamo_disable": True,
+                            "_torchdynamo_disable_recursive": True,
+                            "_torchdynamo_disable_method": _dynamo_fn_name,
+                        }}
+                    ):
+                        return _dynamo_fn({call_args})
+                return _dynamo_fn({call_args})
+            finally:
+                if _dynamo_callback is not None:
+                    set_eval_frame(None)
+        finally:
+            # Restore via _maybe_set_eval_frame so re-installing honors the
+            # enable_compiler_set_eval_frame killswitch; skip when prior None.
+            if _dynamo_prior is not None:
+                _maybe_set_eval_frame(_dynamo_prior)
+
+    return _fn
+"""
+
+
+def _function_forwarding_code(
+    fn: types.FunctionType, prefix: str, forbidden: frozenset[str]
+) -> tuple[str, str, dict[str, object]] | None:
+    """Source for a function that takes fn's parameters and passes them on,
+    avoiding the cost of forwarding ``*args, **kwargs``.
+
+    Reads ``fn.__code__`` and ``fn.__defaults__`` / ``fn.__kwdefaults__``
+    directly so annotations are never evaluated.
+
+    Returns ``(params, call_args, env)``: ``params`` declares fn's parameters,
+    with defaults bound to names in ``env``, and ``call_args`` passes them on,
+    positionally except for keyword-only ones. Names starting with ``prefix``
+    are left to the caller, except ``{prefix}default_*``, which ``env`` uses.
+    Returns None if fn has ``*args``, ``**kwargs``, positional-only
+    parameters, or a parameter named with ``prefix`` or in ``forbidden``.
+    """
+    co = fn.__code__
+    if co.co_posonlyargcount or (
+        co.co_flags & (inspect.CO_VARARGS | inspect.CO_VARKEYWORDS)
+    ):
+        return None
+    pos_names = co.co_varnames[: co.co_argcount]
+    kw_names = co.co_varnames[co.co_argcount : co.co_argcount + co.co_kwonlyargcount]
+    all_names = pos_names + kw_names
+    if any(
+        name.startswith(prefix) or name in forbidden or not name.isidentifier()
+        for name in all_names
+    ):
+        return None
+    pos_defaults = fn.__defaults__ or ()
+    if len(pos_defaults) > len(pos_names):
+        return None
+    kw_defaults = fn.__kwdefaults__ or {}
+    first_default = len(pos_names) - len(pos_defaults)
+    params: list[str] = []
+    call_args: list[str] = []
+    env: dict[str, object] = {}
+    for i, name in enumerate(pos_names):
+        if i < first_default:
+            params.append(name)
+        else:
+            env[f"{prefix}default_{name}"] = pos_defaults[i - first_default]
+            params.append(f"{name}={prefix}default_{name}")
+        call_args.append(name)
+    if kw_names:
+        params.append("*")
+        for name in kw_names:
+            if name in kw_defaults:
+                env[f"{prefix}default_{name}"] = kw_defaults[name]
+                params.append(f"{name}={prefix}default_{name}")
+            else:
+                params.append(name)
+            call_args.append(f"{name}={name}")
+    return ", ".join(params), ", ".join(call_args), env
+
+
+_P = ParamSpec("_P")
+_R = TypeVar("_R")
+
+
+class _DisableWrapperMaker(Protocol):
+    """The template's _make: returns a wrapper with fn's calling contract."""
+
+    def __call__(
+        self, fn: Callable[_P, _R], fn_name: str, /, *defaults: object
+    ) -> Callable[_P, _R]: ...
+
+
+@functools.cache
+def _disable_wrapper_factory(
+    params: str, call_args: str, default_names: tuple[str, ...]
+) -> _DisableWrapperMaker:
+    src = _DISABLE_WRAPPER_TEMPLATE.format(
+        params=params,
+        call_args=call_args,
+        default_params="".join(f", {name}" for name in default_names),
+    )
+    padded = "\n" * (_DISABLE_WRAPPER_TEMPLATE_LINE - 1) + src
+    namespace: dict[str, object] = {}
+    exec(compile(padded, __file__, "exec", dont_inherit=True), globals(), namespace)
+    return cast(_DisableWrapperMaker, namespace["_make"])
+
+
+@functools.cache
+def _disable_wrapper_names() -> frozenset[str]:
+    """The names the template's wrapper looks up, which fn's parameters can't
+    shadow: this module's globals (looked up at call time, so they can be
+    patched) and attribute names, which are harmless to include."""
+    make = _disable_wrapper_factory("*args, **kwargs", "*args, **kwargs", ())
+    consts = cast(types.FunctionType, make).__code__.co_consts
+    (code,) = [c for c in consts if isinstance(c, types.CodeType)]
+    return frozenset(code.co_names)
+
+
+def _disabled_wrapper(
+    fn: Callable[_P, _R],
+    *,
+    msg: str | None = None,
+    wrapping: bool = True,
+    explicit_signature: bool = False,
+) -> Callable[_P, _R]:
+    """Returns a wrapper that runs fn with Dynamo disabled (see DisableContext,
+    which unwraps fn first; this doesn't). With explicit_signature, the wrapper
+    takes fn's own parameters when it can instead of forwarding
+    ``*args, **kwargs``, which saves ~100ns per call on a hot callee.
+    """
+    params = call_args = "*args, **kwargs"
+    defaults: dict[str, object] = {}
+    explicit = False
+    # Only a plain function's signature is what it accepts, rather than what it
+    # wraps (__wrapped__) or claims (__signature__).
+    if (
+        explicit_signature
+        and isinstance(fn, types.FunctionType)
+        and not hasattr(fn, "__signature__")
+    ):
+        code = _function_forwarding_code(fn, "_dynamo_", _disable_wrapper_names())
+        if code is not None:
+            params, call_args, defaults = code
+            explicit = True
+    make = _disable_wrapper_factory(params, call_args, tuple(defaults))
+    fn_name = getattr(fn, "__name__", type(fn).__name__)
+    _fn = make(fn, fn_name, *defaults.values())
+
+    # Under some circumstances (e.g. precompile) we can end up calling @disable
+    # decorator in generated bytecode and trigger recompile. This is due to the
+    # fact that the old callback from torch.compile() is still active and under
+    # this circumstance we will trigger a failure with set_stance("fail_on_recompile").
+    # Therefore we want to skip calling into any frame in this case.
+    if wrapping:
+        _fn = functools.wraps(fn)(_fn)
+    elif explicit:
+        # Argument errors are raised by the wrapper, so it needs fn's name.
+        _fn.__name__ = fn_name
+        _fn.__qualname__ = getattr(fn, "__qualname__", fn_name)
+
+    _fn._torchdynamo_disable = True  # type: ignore[attr-defined]
+    _fn._torchdynamo_disable_msg = msg  # type: ignore[attr-defined]
+
+    # Save the function pointer to find the original callable while nesting
+    # of decorators.
+    _fn._torchdynamo_orig_callable = fn  # type: ignore[attr-defined]
+    _fn._torchdynamo_wrapper_id = id(_fn)  # type: ignore[attr-defined]
+
+    _fn._torchdynamo_disable_recursive = True  # type: ignore[attr-defined]
+
+    return _fn
+
+
+def _disable_compiled_graph(fn: Callable[..., Any], reason: str) -> Callable[..., Any]:
+    """
+    disable() for Dynamo-compiled graphs, which are called on every compiled
+    frame, using a cheaper C wrapper with simplifications. It never needs to
+    bind as a method, since graphs are only called as plain functions (by
+    Dynamo-generated bytecode and specialized_dispatch). Unlike disable(), the
+    wrapper bypasses the enable_compiler_set_eval_frame killswitch, both when
+    disabling and when restoring the eval frame. Export is checked once, when
+    the graph is wrapped. Export and nn.Module graphs (which must go through
+    Module.__call__) keep the Python wrapper.
+    """
+    disabled = DisableContext(msg=reason)(fn)
+    if torch.compiler.is_exporting() or isinstance(disabled, torch.nn.Module):
+        return disabled
+
+    wrapper = functools.partial(_call_disabled, innermost_fn(disabled))
+    functools.update_wrapper(wrapper, disabled)
+    wrapper._torchdynamo_wrapper_id = id(wrapper)  # type: ignore[attr-defined]
+    return wrapper
+
+
+def _optimize_catch_errors(
+    compile_fn: convert_frame.ConvertFrameProtocol,
+    hooks: Hooks,
+    backend_ctx_ctor: Callable[
+        [], contextlib.AbstractContextManager[Any]
+    ] = null_context,
+    fullgraph: bool = False,
+    error_on_graph_break: bool | None = None,
+    export: bool = False,
+    dynamic: bool | None = None,
+    compiler_config: CompilerConfig | None = None,
+    rebuild_ctx: Callable[[], OptimizeContext | _NullDecorator] | None = None,
+    package: CompilePackage | None = None,
+    isolate_recompiles: bool = False,
+    dynamic_shapes: ShapesSpec | ParamsSpec | dict[str, Any] | None = None,
+) -> OptimizeContext:
+    return OptimizeContext(
+        convert_frame.catch_errors_wrapper(compile_fn, hooks),
+        backend_ctx_ctor=backend_ctx_ctor,
+        first_ctx=True,
+        fullgraph=fullgraph,
+        error_on_graph_break=error_on_graph_break,
+        export=export,
+        dynamic=dynamic,
+        compiler_config=compiler_config,
+        rebuild_ctx=rebuild_ctx,
+        package=package,
+        hooks=hooks,
+        isolate_recompiles=isolate_recompiles,
+        dynamic_shapes=dynamic_shapes,
+    )
+
+
+def _maybe_fire_backend_init(backend: Callable[..., Any]) -> None:
+    # _TorchCompileWrapper and AotAutograd forward the attribute to the
+    # backend they wrap via a @property.
+    backend_init = getattr(backend, "_dynamo_backend_init", None)
+    if backend_init is not None:
+        # Fires on every resolution, before any invocation; backends that
+        # need one-time setup deduplicate themselves (e.g. functools.cache).
+        backend_init()
+
+
+def get_compiler_fn(
+    compiler_fn: str | Callable[..., Any] | None,
+) -> WrapBackendDebug:
+    from .repro.after_dynamo import wrap_backend_debug
+
+    if compiler_fn is None:
+        # Special case None to avoid crashing in hasattr
+        compiler_str = None
+    elif hasattr(compiler_fn, "compiler_name"):
+        compiler_str = compiler_fn.compiler_name  # type: ignore[union-attr]
+        if not isinstance(compiler_str, str):
+            raise AssertionError(
+                f"Expected compiler_name to be a str, got {type(compiler_str)}"
+            )
+    elif isinstance(compiler_fn, str):
+        compiler_str = compiler_fn
+    else:
+        compiler_str = None
+    compiler_fn = lookup_backend(compiler_fn)  # type: ignore[arg-type]
+    _maybe_fire_backend_init(compiler_fn)
+    return wrap_backend_debug(compiler_fn, compiler_str)
+
+
+class _NullDecorator(contextlib.nullcontext):  # type: ignore[type-arg]
+    def __call__(self, fn: Callable[..., Any]) -> Callable[..., Any]:
+        if not callable(fn):
+            raise AssertionError(
+                f"A callable function is expected, but {type(fn)} is provided."
+            )
+        return fn
+
+
+def check_if_dynamo_supported() -> None:
+    if sys.version_info >= (3, 16):
+        raise RuntimeError("Python 3.16+ not yet supported for torch.compile")
+    elif sysconfig.get_config_var("Py_GIL_DISABLED") == 1 and sys.version_info < (
+        3,
+        13,
+        3,
+    ):
+        raise RuntimeError(
+            "torch.compile is not supported on Python < 3.13.3 built with GIL disabled. "
+            "Please use Python 3.13.3+."
+        )
+
+
+def is_dynamo_supported() -> bool:
+    try:
+        check_if_dynamo_supported()
+        return True
+    except Exception:
+        return False
+
+
+def check_if_inductor_supported() -> None:
+    check_if_dynamo_supported()
+
+
+def is_inductor_supported() -> bool:
+    try:
+        check_if_inductor_supported()
+        return True
+    except Exception:
+        return False
+
+
+def check_for_incompatible_configs() -> None:
+    # Some of the configs should be mutually exclusive
+    if config.suppress_errors and config.fail_on_recompile_limit_hit:
+        raise AssertionError(
+            "Dynamo configs suppress_error and fail_on_recompile_limit_hit can not both be active at the same time."
+        )
+
+
+def optimize(*args: Any, **kwargs: Any) -> OptimizeContext | _NullDecorator:
+    def rebuild_ctx() -> OptimizeContext | _NullDecorator:
+        ca_kwargs_override = config.compiled_autograd_kwargs_override
+        if ca_kwargs_override:
+            # NOTE: The process of translating other `torch.compile` kwargs to `torch._dynamo.optimize` kwargs
+            # is more complicated, we will add it in the future when needed.
+            if set(ca_kwargs_override.keys()) != {"fullgraph"}:
+                raise AssertionError(
+                    f"Only `fullgraph` kwarg override is supported for now, but got {ca_kwargs_override.keys()}"
+                )
+            kwargs["nopython"] = ca_kwargs_override["fullgraph"]
+        return optimize(*args, **kwargs)
+
+    return _optimize(rebuild_ctx, *args, **kwargs)
+
+
+def _optimize(
+    rebuild_ctx: Callable[[], OptimizeContext | _NullDecorator],
+    backend: str | Callable[..., Any] = "inductor",
+    *,
+    nopython: bool = False,
+    error_on_graph_break: bool | None = None,
+    guard_export_fn: Callable[[_guards.GuardsSet], None] | None = None,
+    guard_fail_fn: Callable[[GuardFail], None] | None = None,
+    guard_filter_fn: Callable[[Sequence[GuardFilterEntry]], Sequence[bool]]
+    | None = None,
+    disable: bool = False,
+    dynamic: bool | None = None,
+    package: CompilePackage | None = None,
+    recompile_limit: int | None = None,
+    isolate_recompiles: bool = False,
+    dynamic_shapes: ShapesSpec | ParamsSpec | dict[str, Any] | None = None,
+) -> OptimizeContext | _NullDecorator:
+    """
+    The main entrypoint of TorchDynamo.  Do graph capture and call
+    backend() to optimize extracted graphs.
+
+    Args:
+        backend: One of the two things:
+            - Either, a function/callable taking a torch.fx.GraphModule and
+            example_inputs and returning a python callable that runs the
+            graph faster.
+            One can also provide additional context for the backend, like
+            torch.jit.fuser("fuser2"), by setting the backend_ctx_ctor attribute.
+            Backends can also define a ``_dynamo_backend_init`` no-arg callable
+            for eager initialization; it fires every time the backend is
+            resolved, before any invocation. See the "Eager Backend
+            Initialization" section of torch.compiler_custom_backends.md.
+            - Or, a string backend name in `torch._dynamo.list_backends()`
+        nopython: If True, graph breaks will be errors and there will
+            be a single whole-program graph.
+        error_on_graph_break: If not None, the current `error_on_graph_break` setting is set to the given value.
+            See `torch._dynamo.error_on_graph_break()` for more details on what `error_on_graph_break` means.
+
+            Unlike `nopython=True` (i.e. `fullgraph=True`), there is no guarantee of a single whole-program graph.
+            If `nopython` is True, `error_on_graph_break` does nothing.
+        disable: If True, turn this decorator into a no-op
+        dynamic: If True, upfront compile as dynamic a kernel as possible.  If False,
+            disable all dynamic shapes support (always specialize).  If None, automatically
+            detect when sizes vary and generate dynamic kernels upon recompile.
+        recompile_limit: Maximum number of recompilations for this region.
+            If None, uses ``torch._dynamo.config.recompile_limit``.
+        isolate_recompiles: If True, this compile call gets its own isolated
+            cache so recompilations are tracked independently from other
+            compile calls on the same function.
+
+    Example Usage::
+
+        @torch._dynamo.optimize()
+        def toy_example(a, b): ...
+    """
+    check_if_dynamo_supported()
+    check_for_incompatible_configs()
+    # Note: The hooks object could be global instead of passed around, *however* that would make
+    # for a confusing API usage and plumbing story wherein we nest multiple .optimize calls.
+    # There is some prior art around this, w/r/t nesting backend calls are enforced to be the same
+    # compiler, however, this feels onerous for callback and hooks, and it feels better to give our users an
+    # easier to understand UX at the cost of a little more plumbing on our end.
+    hooks = Hooks(
+        guard_export_fn=guard_export_fn,
+        guard_fail_fn=guard_fail_fn,
+        guard_filter_fn=guard_filter_fn,
+    )
+    torch._C._log_api_usage_once("torch._dynamo.optimize")
+    if (
+        disable
+        or os.environ.get("TORCHDYNAMO_DISABLE", "") == "1"
+        or (not justknobs_check("pytorch/compiler:enable_dynamo"))
+    ):
+        return _NullDecorator()
+
+    if nopython and not config.debug_force_graph_break_on_leaf_return:
+        return optimize_assert(
+            backend,
+            dynamic=dynamic,
+            hooks=hooks,
+            rebuild_ctx=rebuild_ctx,
+            package=package,
+            recompile_limit=recompile_limit,
+            isolate_recompiles=isolate_recompiles,
+            dynamic_shapes=dynamic_shapes,
+        )
+
+    backend = get_compiler_fn(backend)
+
+    # Find if backend has any extra context manager
+    backend_ctx_ctor = getattr(backend, "backend_ctx_ctor", null_context)
+
+    # The backend function is stashed in the callable returned by
+    # _optimize_catch_errors in the field _torchdynamo_orig_backend. This can
+    # be used by eval_frame.c to insert a guard on the backend.
+
+    # With CachingPrecompile, instantiate an uninitialized CompilePackage
+    # which gets initialized by _optimize_catch_errors.__call__ once we have a function
+    if config.caching_precompile and package is None:
+        from .package import CompilePackage
+
+        package = CompilePackage(fn=None, dynamo=None, ignore_inlined_sources=False)
+
+    return _optimize_catch_errors(
+        convert_frame.convert_frame(
+            backend,
+            hooks,
+            package=package,
+            recompile_limit=recompile_limit,
+        ),
+        hooks,
+        backend_ctx_ctor,
+        fullgraph=False,
+        error_on_graph_break=error_on_graph_break
+        and not config.debug_force_graph_break_on_leaf_return,
+        dynamic=dynamic,
+        compiler_config=(
+            cast(CompilerConfigProvider, backend).get_compiler_config()
+            if hasattr(backend, "get_compiler_config")
+            else None
+        ),
+        rebuild_ctx=rebuild_ctx,
+        package=package,
+        isolate_recompiles=isolate_recompiles,
+        dynamic_shapes=dynamic_shapes,
+    )
+
+
+# TODO(voz): Consider making "explain" output alongside a run / part of a run
+@patch("torch._dynamo.symbolic_convert.explain", True)
+def explain(f: Callable[..., Any], *extra_args: Any, **extra_kwargs: Any) -> Any:
+    from .backends.debugging import ExplainOutput
+
+    def inner(*args: Any, **kwargs: Any) -> ExplainOutput:
+        # TODO(voz): Do we want a decorator for this?
+        from . import reset  # type: ignore[attr-defined]
+
+        reset()
+
+        graphs: list[torch.fx.GraphModule] = []
+        break_reasons: list[Any] = []
+        op_count: int = 0
+        ops_per_graph: list[list[Target]] = []
+        out_guards: list[_guards.Guard] = []
+
+        def dynamo_graph_accumulating_compiler(
+            gm: torch.fx.GraphModule, example_inputs: Any
+        ) -> Callable[..., Any]:
+            from .backends.debugging import _explain_graph_detail
+
+            nonlocal graphs
+            nonlocal op_count
+            nonlocal ops_per_graph
+            nonlocal break_reasons
+
+            gm, graphs, op_count, ops_per_graph, break_reasons = _explain_graph_detail(
+                gm, graphs, op_count, ops_per_graph, break_reasons
+            )
+
+            return gm.forward
+
+        def guard_export_print(guards: Iterable[_guards.Guard]) -> None:
+            nonlocal out_guards
+            out_guards.extend(guards)
+
+        opt_f = optimize(
+            dynamo_graph_accumulating_compiler,
+            nopython=False,
+            guard_export_fn=guard_export_print,
+        )(f)
+        # TODO(voz): We may have instances of `f` that mutate inputs, we should track sideeffects and reject.
+        opt_f(*args, **kwargs)
+
+        graph_count = len(graphs)
+        graph_break_count = graph_count - 1
+        compile_time = compile_times(repr="str")
+
+        # TODO(voz): Do we want a decorator for this?
+        reset()
+
+        return ExplainOutput(
+            graphs,
+            graph_count,
+            graph_break_count,
+            break_reasons,
+            op_count,
+            ops_per_graph,
+            out_guards,
+            compile_time,
+        )
+
+    if extra_args or extra_kwargs:
+        warnings.warn(
+            "explain(f, *args, **kwargs) is deprecated, use explain(f)(*args, **kwargs) instead.  "
+            "If you don't migrate, we may break your explain call in the future if your user defined kwargs "
+            "conflict with future kwargs added to explain(f).",
+            FutureWarning,
+            stacklevel=2,
+        )
+        return inner(*extra_args, **extra_kwargs)
+    else:
+        return inner
+
+
+class ExportResult(NamedTuple):
+    graph_module: torch.fx.GraphModule
+    guards: _guards.GuardsSet
+    # NB: Do not add new fields without overriding __iter__; people are
+    # destructuring so it is BC-breaking
+
+
+def export(
+    f: Callable[..., Any],
+    *extra_args: Any,
+    aten_graph: bool = False,
+    pre_dispatch: bool = False,
+    decomposition_table: dict[torch._ops.OpOverload, Callable[..., Any]] | None = None,
+    tracing_mode: str = "symbolic",
+    dynamic_shapes: _DynamicShapesInput = None,
+    specialize_float: bool = True,
+    assume_static_by_default: bool = False,
+    same_signature: bool = True,
+    disable_constraint_solver: bool = False,
+    prefer_deferred_runtime_asserts_over_guards: bool = False,
+    _log_export_usage: bool = True,
+    constraints: list[Constraint] | None = None,
+    **extra_kwargs: Any,
+) -> Callable[..., ExportResult]:
+    """
+    Export an input function f to a format that can be executed outside of PyTorch using the FX graph.
+
+    Args:
+        f (callable): A PyTorch function to be exported.
+
+        aten_graph (bool): If True, exports a graph with ATen operators.
+        If False, exports a graph with Python operators. Default is False.
+
+        pre_dispatch (bool): If True, exports a graph with ATen operators,
+        but before any logic in the PyTorch dispatcher has run.
+        This can be useful if you want to apply further transformations on a graph before running it
+        through autograd, autocast, or any other functionalities that are integrated into the dispatcher.
+        This flag is only valid if aten_graph=True is set.
+        Default is False.
+
+        decomposition_table (dict): A dictionary that maps operators to their decomposition functions.
+        Required if aten_graph or tracing_mode is specified. Default is None.
+
+        tracing_mode (str): If "symbolic", turn on dynamic shapes support. Default is "symbolic".
+
+        dynamic_shapes:
+         An optional argument where the type should either be:
+         1) a dict from argument names of ``f`` to their dynamic shape specifications,
+         2) a tuple that specifies dynamic shape specifications for each input in original order.
+         If you are specifying dynamism on keyword args, you will need to pass them in the order that
+         is defined in the original function signature.
+
+         The dynamic shape of a tensor argument can be specified as either
+         (1) a dict from dynamic dimension indices to :func:`Dim` types, where it is
+         not required to include static dimension indices in this dict, but when they are,
+         they should be mapped to None; or (2) a tuple / list of :func:`Dim` types or None,
+         where the :func:`Dim` types correspond to dynamic dimensions, and static dimensions
+         are denoted by None. Arguments that are dicts or tuples / lists of tensors are
+         recursively specified by using mappings or sequences of contained specifications.
+
+         **ShapesSpec API.** ``dynamic_shapes`` may also be a
+         :class:`torch.fx.experimental.dynamic_spec.ShapesSpec` (or its
+         shorthand :class:`torch.fx.experimental.dynamic_spec.ParamsSpec`) --
+         the same spec API exposed via ``dynamic_shapes=`` in
+         :func:`torch.compile`. See :func:`torch.export.export` for usage
+         and semantics, and :mod:`torch.fx.experimental.dynamic_spec` for
+         full details.
+
+        same_signature (bool): If True, rewrite the returned graph's signature to be the same as f.
+
+        disable_constraint_solver (bool): Whether the dim constraint solver must be disabled.
+
+    Returns:
+        A function that given args and kwargs, returns a tuple of (graph, guards)
+        Graph: An FX graph representing the execution of the input PyTorch function with the provided arguments and options.
+        Guards: The guards we accumulated during tracing f above
+
+    Raises:
+        AssertionError: If decomposition_table is specified without setting aten_graph=True,
+        or if graph breaks during tracing in export.
+
+        AssertionError: If Dynamo input and output is not consistent with traced input/output.
+
+    Note - this headerdoc was authored by ChatGPT, with slight modifications by the author.
+    """
+    if config.debug_force_graph_break_on_leaf_return:
+        raise unittest.SkipTest("Cannot force graph break on export")
+
+    # `dynamic_shapes` is overloaded: it accepts the Dim-based dict/tuple/list
+    # spec, OR the new ShapesSpec/ParamsSpec API. If the latter is passed, we
+    # route it through dynamo's `dynamic_shapes` mechanism and skip the legacy
+    # constraint processing.
+    from torch.fx.experimental.dynamic_spec import (
+        _SHAPES_SPEC_VS_DEFERRED_RUNTIME_ASSERTS_MSG,
+    )
+
+    dyn_spec: ShapesSpec | ParamsSpec | None = None
+    if isinstance(dynamic_shapes, (ShapesSpec, ParamsSpec)):
+        if constraints:
+            raise ValueError(
+                "`dynamic_shapes=ShapesSpec(...)` cannot be combined with "
+                "`constraints`. ShapesSpec controls dynamic behavior on its own."
+            )
+        if prefer_deferred_runtime_asserts_over_guards:
+            raise ValueError(_SHAPES_SPEC_VS_DEFERRED_RUNTIME_ASSERTS_MSG)
+        # ParamsSpec is normalized to ShapesSpec downstream in OptimizeContext.
+        dyn_spec = dynamic_shapes
+        dynamic_shapes = None
+
+    if _log_export_usage:
+        log_export_usage(event="export.private_api", flags={"_dynamo"})
+
+    # Deal with "local variable referenced before assignment"
+    _f = f
+    _specialize_float = specialize_float
+    _assume_static_by_default = assume_static_by_default
+    _constraints = constraints
+
+    def inner(*args: Any, **kwargs: Any) -> ExportResult:
+        if not _constraints:
+            combined_args = _combine_args(_f, args, kwargs)
+            constraints = _process_dynamic_shapes(combined_args, dynamic_shapes)
+        else:
+            constraints = _constraints
+
+        f = _f
+        specialize_float = _specialize_float
+        assume_static_by_default = _assume_static_by_default
+        check_if_dynamo_supported()
+        torch._C._log_api_usage_once("torch._dynamo.export")
+        if decomposition_table is not None:
+            if not aten_graph:
+                raise AssertionError(
+                    "Specifying a decomposition_table table or tracing mode is illegal without setting aten_graph=True"
+                )
+        if pre_dispatch:
+            if not aten_graph:
+                raise AssertionError(
+                    "pre_dispatch=True can only be used when aten_graph=True"
+                )
+        f = innermost_fn(f)
+        call_to_inspect = f.forward if isinstance(f, torch.nn.Module) else f
+        original_signature = inspect.signature(call_to_inspect)  # type: ignore[arg-type]
+        graph = None
+        out_guards = None
+        graph_captured_input = None
+        graph_captured_result: tuple[torch.Tensor, ...] | None = None
+        fake_mode = None
+        result_traced = None
+
+        def guard_export_print(guards: _guards.GuardsSet) -> None:
+            nonlocal out_guards
+            if out_guards is not None:
+                raise AssertionError(
+                    "whole graph export entails exactly one guard export"
+                )
+            out_guards = guards
+
+        example_inputs: list[Any] = []
+
+        def dynamo_normalization_capturing_compiler(
+            gm: torch.fx.GraphModule, inner_example_inputs: list[Any]
+        ) -> Callable[..., Any]:
+            nonlocal graph
+            if graph is not None:
+                raise AssertionError(
+                    "Tried to emit a second graph during export. Tracing through 'f' must produce a single graph."
+                )
+            graph = gm
+
+            nonlocal fake_mode, example_inputs
+            # NB: do NOT pass inner_example_inputs here, we are detecting the
+            # Dynamo allocated fake mode, which should be DISTINCT from a
+            # potential outer ambient fake mode which the user provided.
+            # example_inputs is always the user specified inputs, so they
+            # would have the wrong fake mode attached to them
+            fake_mode = _guards.detect_fake_mode()
+            example_inputs = inner_example_inputs
+
+            def result_capturing_wrapper(*graph_inputs: Any) -> Any:
+                nonlocal graph_captured_result
+                nonlocal graph_captured_input
+
+                graph_captured_input = graph_inputs
+                if graph is None:
+                    raise AssertionError(
+                        "graph must not be None in result_capturing_wrapper"
+                    )
+
+                named_parameters = dict(graph.named_parameters(remove_duplicate=False))
+                named_buffers = dict(graph.named_buffers(remove_duplicate=False))
+
+                ambient_fake_mode = _guards.detect_fake_mode(graph_inputs) or fake_mode
+
+                # We reran fake tensor propagation, but we didn't do
+                # anything with the resulting unbacked SymInts.  Drop them
+                # from the pending list.
+                # NB: this is wrong if graph_captured_result has
+                # data-dependent output size!
+                ignore_fresh_unbacked = null_context()
+                if ambient_fake_mode is None:
+                    raise AssertionError("ambient_fake_mode must not be None")
+                if shape_env := ambient_fake_mode.shape_env:
+                    ignore_fresh_unbacked = shape_env.ignore_fresh_unbacked_symbols()  # type: ignore[assignment]
+
+                with (
+                    ambient_fake_mode,
+                    enable_python_dispatcher(),
+                    ignore_fresh_unbacked,
+                ):
+                    params_and_buffers = {
+                        **named_parameters,
+                        **named_buffers,
+                    }
+                    fake_params_buffers = {}
+
+                    for name, value in params_and_buffers.items():
+                        fake_params_buffers[name] = ambient_fake_mode.from_tensor(
+                            value, static_shapes=True
+                        )
+
+                    from torch._export.non_strict_utils import (
+                        key_path_to_source,
+                        KeyPath,
+                    )
+
+                    def fakify_with_ambient(
+                        path: KeyPath, t: torch.Tensor | _IntWrapper | Any
+                    ) -> Any:
+                        if isinstance(t, torch.Tensor):
+                            # pyrefly: ignore [missing-attribute]
+                            return ambient_fake_mode.from_tensor(t, static_shapes=True)
+                        elif isinstance(t, _IntWrapper):
+                            if (
+                                t.dynamism is not None
+                                and isinstance(t.dynamism, _DimHint)
+                                and t.dynamism.type
+                                in (
+                                    _DimHintType.DYNAMIC,
+                                    _DimHintType.AUTO,
+                                )
+                            ):  # type: ignore[union-attr]
+                                source = key_path_to_source(path)
+                                symint = ambient_fake_mode.shape_env.create_unspecified_symint_and_symbol(  # type: ignore[union-attr]
+                                    t.val, source, DimDynamic.DYNAMIC
+                                )
+                                return symint
+                            else:
+                                return t.val
+                        else:
+                            return t
+
+                    fake_graph_inputs = pytree.tree_map_with_path(
+                        fakify_with_ambient, graph_inputs
+                    )
+                    graph_captured_result = torch.func.functional_call(
+                        graph,
+                        fake_params_buffers,  # type: ignore[arg-type]
+                        fake_graph_inputs,  # type: ignore[arg-type]
+                    )
+
+                return graph_captured_result
+
+            return result_capturing_wrapper
+
+        # Note: This is needed by rewrite_signature. We need to put it before
+        # optimize_assert since user program may mutate the inputs.
+        flat_args, in_spec = pytree.tree_flatten((args, kwargs))
+
+        remove_from_cache(f)
+        constraint_violation_error = None
+        if tracing_mode != "symbolic":
+            assume_static_by_default = True
+        with (
+            config.patch(
+                specialize_int=True,
+                specialize_float=specialize_float,
+                assume_static_by_default=assume_static_by_default,
+                automatic_dynamic_shapes=False,
+                capture_dynamic_output_shape_ops=True,
+                capture_scalar_outputs=True,
+                constant_fold_autograd_profiler_enabled=True,
+                prefer_deferred_runtime_asserts_over_guards=prefer_deferred_runtime_asserts_over_guards,
+                # install_free_tensors ensures that params and buffers are still
+                # added as graph attributes, and makes Dynamo emits graphs that
+                # follow export pytree-able input requirements
+                install_free_tensors=config.install_free_tensors_for_export,
+            ),
+            _compiling_state_context(),
+        ):
+            opt_f = optimize_assert(
+                dynamo_normalization_capturing_compiler,
+                hooks=Hooks(
+                    guard_export_fn=guard_export_print,
+                    guard_fail_fn=None,
+                ),
+                export=True,
+                export_constraints=constraints,
+                dynamic_shapes=dyn_spec,
+            )(f)
+            # TODO(voz): We may have instances of `f` that mutate inputs, we should track sideeffects and reject.
+            try:
+                result_traced = opt_f(*args, **kwargs)
+            except ConstraintViolationError as e:
+                constraint_violation_error = e
+        remove_from_cache(f)
+
+        if (
+            not disable_constraint_solver
+            and (shape_env := getattr(fake_mode, "shape_env", None)) is not None
+            and (dim_constraints := shape_env.dim_constraints) is not None
+            and not isinstance(
+                call_to_inspect, (torch._ops.OpOverloadPacket, torch._ops.OpOverload)
+            )
+            and not trace_rules.check(call_to_inspect)
+        ):
+            dim_constraints.solve()
+
+            forced_specializations = dim_constraints.forced_specializations()
+
+            msg = dim_constraints.prettify_results(
+                original_signature,
+                dynamic_shapes,
+                constraint_violation_error,
+                forced_specializations,
+            )
+            if constraint_violation_error:
+                constraint_violation_error.args = (
+                    constraint_violation_error.args[0] + msg,
+                )
+            else:
+                if forced_specializations:
+                    constraint_violation_error = ConstraintViolationError(msg)
+                else:
+                    log.info(
+                        "Summary of dimension constraints:%s",
+                        msg,
+                    )
+
+            # Error if we have any constraints on static values
+
+            for k in shape_env.var_to_range:
+                if isinstance(k, sympy.Integer):
+                    constraint_violation_error = ConstraintViolationError(
+                        f"{''.join(traceback.format_list(shape_env.var_to_stack[k]))}\n"
+                        "It appears that you're trying to set a constraint on a "
+                        f"value which we evaluated to have a static value of {k}. "
+                        'Set TORCH_LOGS="+export" for more information.'
+                    )
+        if constraint_violation_error:
+            raise constraint_violation_error
+
+        if graph is None:
+            if not same_signature:
+                raise AssertionError(
+                    "Failed to produce a graph during tracing as no tensor operations were found and same_signature is False."
+                )
+            # If the module does not contain any tensor computation, we would create a graph with inputs and outputs.
+            # To be consistent with the graph traced by dynamo, `graph` will have only tensor inputs as placeholders
+            # and tensor outputs as output nodes. non-tensor inputs and outputs will be added when rewriting signature.
+            # We will also construct the `example_inputs`, `graph_captured_input`, and `graph_captured_result` corresponding
+            # to `graph`.
+            example_inputs = []
+            graph_captured_input = ()
+            graph_captured_result = ()
+            fake_mode = torch._subclasses.FakeTensorMode(
+                shape_env=ShapeEnv(), export=True
+            )
+            if out_guards is None:
+                out_guards = _guards.GuardsSet()
+            if out_guards is None:  # suppress mypy error
+                raise AssertionError("out_guards must not be None")
+            parameter_names = list(original_signature.parameters.keys())
+            fx_graph = torch.fx.Graph()
+            for i, name in enumerate(parameter_names):
+                if torch.is_tensor(flat_args[i]):
+                    node = fx_graph.placeholder(name)
+                    node.meta["val"] = fake_mode.from_tensor(
+                        flat_args[i], static_shapes=True
+                    )
+                    graph_captured_input = graph_captured_input + (flat_args[i],)
+                    example_inputs.append(flat_args[i])
+            fx_graph.output(graph_captured_result)
+            module = torch.nn.Module()
+            graph = torch.fx.GraphModule(module, fx_graph)
+            log.info(
+                "Failed to capture a graph during tracing as no tensor operations were found.:\n\n%s",
+                graph.print_readable(print_output=False, colored=True),
+            )
+        else:
+            if out_guards is None:
+                raise AssertionError("Failed to produce guards during tracing")
+            if fake_mode is None:
+                raise AssertionError("fake_mode must not be None after tracing")
+
+            log.info(
+                "Dynamo captured graph:\n\n%s",
+                graph.print_readable(print_output=False, colored=True),
+            )
+
+            # This check need to happened before aten_graph
+            # because placeholder's _source_node attribute is not preserved by make_fx
+            if same_signature:
+                check_signature_rewritable(graph)
+
+        # NB: This is mostly hitting the cache; Dynamo already converted these
+        example_fake_inputs = [
+            fake_mode.from_tensor(t) if isinstance(t, torch.Tensor) else t
+            for t in example_inputs
+        ]
+
+        if aten_graph:
+            # Running graph with interpreter is needed for propagating the stack_trace
+            def graph_with_interpreter(*args: Any) -> Any:
+                with torch.fx.traceback.preserve_node_meta():
+                    return torch.fx.Interpreter(graph).run(*args)  # type: ignore[arg-type]
+
+            with unset_fake_temporarily(), enable_python_dispatcher(), fake_mode:
+                try:
+                    graph = make_fx(
+                        graph_with_interpreter,
+                        decomposition_table=decomposition_table,
+                        tracing_mode="real",
+                        _allow_non_fake_inputs=True,
+                        pre_dispatch=pre_dispatch,
+                        _allow_fake_constant=False,
+                    )(*example_fake_inputs)
+                except CondOpArgsMismatchError as e:
+                    # Wrap the internal error to the user-facing error
+                    raise UserError(  # noqa: B904
+                        UserErrorType.DYNAMIC_CONTROL_FLOW,
+                        str(e),
+                        case_name="cond_operands",
+                    )
+
+            if graph is None:
+                raise AssertionError("graph must not be None after tracing")
+            for node in graph.graph.find_nodes(op="get_attr"):
+                if isinstance(getattr(graph, node.target), torch.Tensor):  # type: ignore[arg-type]
+                    node.meta["val"] = fake_mode.from_tensor(
+                        getattr(graph, node.target),  # type: ignore[arg-type]
+                        static_shapes=True,
+                    )
+
+        if same_signature:
+            flat_args_dynamic_dims = [
+                {
+                    c.dim
+                    for c in (constraints or ())
+                    if (
+                        c.t_id == id(x)
+                        and not isinstance(c, _RelaxedConstraint)
+                        and c.constraint_range.vr.lower != c.constraint_range.vr.upper
+                    )
+                }
+                for x in flat_args
+            ]
+            graph = rewrite_signature(
+                original_signature,
+                graph,
+                fake_mode,
+                flat_args,
+                in_spec,
+                example_fake_inputs,
+                graph_captured_input,  # type: ignore[arg-type]
+                graph_captured_result,
+                result_traced,  # type: ignore[possibly-undefined]
+                flat_args_dynamic_dims,
+            )
+        return ExportResult(graph, out_guards)
+
+    if extra_args or extra_kwargs:
+        warnings.warn(
+            "export(f, *args, **kwargs) is deprecated, use export(f)(*args, **kwargs) instead.  "
+            "If you don't migrate, we may break your export call in the future if your user defined kwargs "
+            "conflict with future kwargs added to export(f).",
+            FutureWarning,
+            stacklevel=2,
+        )
+        return inner(*extra_args, **extra_kwargs)  # type: ignore[return-value]
+    else:
+        return inner
+
+
+def optimize_assert(*args: Any, **kwargs: Any) -> OptimizeContext:
+    if "rebuild_ctx" in kwargs and kwargs["rebuild_ctx"] is not None:
+        # called from optimize
+        rebuild_ctx = kwargs["rebuild_ctx"]
+        del kwargs["rebuild_ctx"]
+    else:
+
+        def rebuild_ctx() -> OptimizeContext:
+            return optimize_assert(*args, **kwargs)
+
+    return _optimize_assert(rebuild_ctx, *args, **kwargs)
+
+
+def _optimize_assert(
+    rebuild_ctx: Callable[[], OptimizeContext],
+    backend: str | Callable[..., Any] | None,
+    *,
+    hooks: Hooks = Hooks(None, None, None),
+    export: bool = False,
+    export_constraints: Any | None = None,
+    dynamic: bool | None = None,
+    package: CompilePackage | None = None,
+    recompile_limit: int | None = None,
+    isolate_recompiles: bool = False,
+    dynamic_shapes: ShapesSpec | ParamsSpec | dict[str, Any] | None = None,
+) -> OptimizeContext:
+    """
+    Guarantees single-graph capture.
+    The same as `torch._dynamo.optimize(backend)` but ignores
+    symbolic_convert.error_on_graph_break setting.
+
+    Used for fullgraph=True and export, since we must always error on graph breaks and ignore
+    symbolic_convert.error_on_graph_break. Can also be used for testing.
+    """
+    backend = get_compiler_fn(backend)
+
+    # Find if backend has any extra context manager
+    backend_ctx_ctor = getattr(backend, "backend_ctx_ctor", null_context)
+
+    if config.caching_precompile and package is None:
+        # Create an uninitialized package that will be set/filled by
+        # _OptimizeContext.__call__
+        # We need to instantiate the object here because the same CompilePackage
+        # needs to be shared between convert_frame_assert
+        # and OptimizeContext.
+        from .package import CompilePackage
+
+        package = CompilePackage(fn=None, dynamo=None, ignore_inlined_sources=False)
+
+    return _optimize_catch_errors(
+        convert_frame.convert_frame_assert(
+            backend,
+            export=export,
+            export_constraints=export_constraints,
+            package=package,
+            recompile_limit=recompile_limit,
+        ),
+        hooks,
+        backend_ctx_ctor,
+        fullgraph=True,
+        export=export,
+        dynamic=dynamic,
+        rebuild_ctx=rebuild_ctx,
+        package=package,
+        isolate_recompiles=isolate_recompiles,
+        dynamic_shapes=dynamic_shapes,
+    )
+
+
+def skip_code(code: types.CodeType) -> None:
+    set_code_exec_strategy(
+        code, FrameExecStrategy(FrameAction.SKIP, FrameAction.DEFAULT)
+    )
