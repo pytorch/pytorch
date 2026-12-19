@@ -36,15 +36,19 @@ from torch.distributed.tensor.parallel import (
     RowwiseParallel,
 )
 from torch.distributed.tensor.placement_types import _StridedShard
+from torch.testing._internal.common_device_type import instantiate_device_type_tests
 from torch.testing._internal.common_distributed import skip_if_lt_x_gpu
 from torch.testing._internal.common_fsdp import (
     FSDPTestMultiThread,
-    get_devtype,
     MLP,
     patch_all_gather,
     patch_reduce_scatter,
 )
-from torch.testing._internal.common_utils import run_tests
+from torch.testing._internal.common_utils import (
+    HardwareClassification,
+    run_tests,
+    TestCase,
+)
 from torch.testing._internal.distributed._tensor.common_dtensor import (
     ModelArgs,
     Transformer,
@@ -52,30 +56,31 @@ from torch.testing._internal.distributed._tensor.common_dtensor import (
 )
 
 
-device_type = torch.device(get_devtype())
-
-
 class TestFullyShardDeviceTensor(FSDPTestMultiThread):
     """Tests that tensor parameters are moved to the expected device."""
+
+    hw_classification = HardwareClassification.ACCELERATOR
 
     @property
     def world_size(self) -> int:
         return 1
 
     @skip_if_lt_x_gpu(1)
-    def test_move_states_to_device_tensor(self):
+    def test_move_states_to_device_tensor(self, device):
+        device_type = torch.device(device).type
         model = MLP(8, torch.device("cpu"), with_buffer=True)
         for tensor in itertools.chain(model.parameters(), model.buffers()):
             self.assertEqual(tensor.device, torch.device("cpu"))
         fully_shard(model)
         accelerator_device = torch.device(
-            device_type.type, torch.get_device_module(device_type).current_device()
+            device_type, torch.get_device_module(device_type).current_device()
         )
         for tensor in itertools.chain(model.parameters(), model.buffers()):
             self.assertEqual(tensor.device, accelerator_device)
 
     @skip_if_lt_x_gpu(1)
-    def test_move_states_to_device_ignored_param_device(self):
+    def test_move_states_to_device_ignored_param_device(self, device):
+        device_type = torch.device(device).type
         cpu_device = torch.device("cpu")
         model = MLP(8, cpu_device, with_buffer=True)
         ignored_params = [model.out_proj.weight, model.out_proj.bias]
@@ -83,7 +88,7 @@ class TestFullyShardDeviceTensor(FSDPTestMultiThread):
         for tensor in ignored_params:
             self.assertEqual(tensor.device, cpu_device)
         accelerator_device = torch.device(
-            device_type.type, torch.get_device_module(device_type).current_device()
+            device_type, torch.get_device_module(device_type).current_device()
         )
         model.to(device_type)
         for tensor in ignored_params:
@@ -93,17 +98,20 @@ class TestFullyShardDeviceTensor(FSDPTestMultiThread):
 class TestFullyShardDeviceDTensor(FSDPTestMultiThread):
     """Tests that DTensor parameters are moved to the expected device."""
 
+    hw_classification = HardwareClassification.ACCELERATOR
+
     @property
     def world_size(self) -> int:
         return 4
 
     @skip_if_lt_x_gpu(1)
-    def test_move_states_to_device_dtensor_valid(self):
+    def test_move_states_to_device_dtensor_valid(self, device):
+        device_type = torch.device(device).type
         if not (self.world_size >= 4):
             raise AssertionError(f"Expected world_size >= 4, but got {self.world_size}")
         dp_size = 2
         global_mesh = init_device_mesh(
-            device_type.type,
+            device_type,
             (dp_size, self.world_size // dp_size),
             mesh_dim_names=("dp", "tp"),
         )
@@ -115,7 +123,7 @@ class TestFullyShardDeviceDTensor(FSDPTestMultiThread):
             {"in_proj": ColwiseParallel(), "out_proj": RowwiseParallel()},
         )
         accelerator_device = torch.device(
-            device_type.type, torch.get_device_module(device_type).current_device()
+            device_type, torch.get_device_module(device_type).current_device()
         )
         for tensor in itertools.chain(model.parameters(), model.buffers()):
             if isinstance(tensor, DTensor):
@@ -131,12 +139,13 @@ class TestFullyShardDeviceDTensor(FSDPTestMultiThread):
                 self.assertEqual(tensor._local_tensor.device, accelerator_device)
 
     @skip_if_lt_x_gpu(1)
-    def test_move_states_to_device_dtensor_invalid(self):
+    def test_move_states_to_device_dtensor_invalid(self, device):
+        device_type = torch.device(device).type
         if not (self.world_size >= 4):
             raise AssertionError(f"Expected world_size >= 4, but got {self.world_size}")
         dp_size = 2
         global_accelerator_mesh = init_device_mesh(
-            device_type.type,
+            device_type,
             (dp_size, self.world_size // dp_size),
             mesh_dim_names=("dp", "tp"),
         )
@@ -157,7 +166,7 @@ class TestFullyShardDeviceDTensor(FSDPTestMultiThread):
                 self.assertEqual(tensor._local_tensor.device, torch.device("cpu"))
         regex = (
             rf"Requires DTensor to have mesh of the same type as the FSDP mesh but got "
-            rf"cpu for DTensor and {device_type.type} for FSDP"
+            rf"cpu for DTensor and {device_type} for FSDP"
         )
         with self.assertRaisesRegex(ValueError, regex):
             fully_shard(model, mesh=dp_mesh)
@@ -165,6 +174,8 @@ class TestFullyShardDeviceDTensor(FSDPTestMultiThread):
 
 class TestFullyShardContainerSubclasses(FSDPTestMultiThread):
     """Tests that fully_shard accepts ModuleDict/ModuleList subclasses that implement forward()."""
+
+    hw_classification = HardwareClassification.ACCELERATOR
 
     class DictWithForward(nn.ModuleDict):
         def __init__(self, in_features=8, out_features=8):
@@ -188,18 +199,20 @@ class TestFullyShardContainerSubclasses(FSDPTestMultiThread):
         return 1
 
     @skip_if_lt_x_gpu(1)
-    def test_moduledict_subclass_with_forward(self):
+    def test_moduledict_subclass_with_forward(self, device):
+        device_type = torch.device(device).type
         model = self.DictWithForward(8, 8)
-        mesh = init_device_mesh(device_type.type, (self.world_size,))
+        mesh = init_device_mesh(device_type, (self.world_size,))
         # Should not raise due to container type since forward() is implemented
         fsdp_model = fully_shard(model, mesh=mesh)
         x = torch.randn(2, 8, device=device_type)
         _ = fsdp_model(x)
 
     @skip_if_lt_x_gpu(1)
-    def test_modulelist_subclass_with_forward(self):
+    def test_modulelist_subclass_with_forward(self, device):
+        device_type = torch.device(device).type
         model = self.ListWithForward(8, 8)
-        mesh = init_device_mesh(device_type.type, (self.world_size,))
+        mesh = init_device_mesh(device_type, (self.world_size,))
         fsdp_model = fully_shard(model, mesh=mesh)
         x = torch.randn(2, 8, device=device_type)
         _ = fsdp_model(x)
@@ -208,19 +221,23 @@ class TestFullyShardContainerSubclasses(FSDPTestMultiThread):
 class TestFullyShardMeshArg(FSDPTestMultiThread):
     """Tests the ``mesh`` argument."""
 
+    hw_classification = HardwareClassification.ACCELERATOR
+
     @property
     def world_size(self) -> int:
         return 4
 
-    def test_invalid_mesh_ndim(self):
-        mesh = init_device_mesh(device_type.type, (self.world_size, 1, 1))
+    def test_invalid_mesh_ndim(self, device):
+        device_type = torch.device(device).type
+        mesh = init_device_mesh(device_type, (self.world_size, 1, 1))
         model = MLP(8)
         regex = r"fully\_shard expects a 1D or 2D DeviceMesh but got DeviceMesh"
         with self.assertRaisesRegex(ValueError, regex):
             fully_shard(model, mesh=mesh)
 
-    def test_2d_mesh_without_mesh_dim_names(self):
-        mesh = init_device_mesh(device_type.type, (self.world_size // 2, 2))
+    def test_2d_mesh_without_mesh_dim_names(self, device):
+        device_type = torch.device(device).type
+        mesh = init_device_mesh(device_type, (self.world_size // 2, 2))
         model = MLP(8)
         regex = "Please init the 2D mesh for HSDP with mesh_dim_names specified"
         with self.assertRaisesRegex(AssertionError, regex):
@@ -229,6 +246,8 @@ class TestFullyShardMeshArg(FSDPTestMultiThread):
 
 class TestFullyShardManagedModulesAndStates(FSDPTestMultiThread):
     """Tests getting the managed modules/states for a ``fully_shard`` module."""
+
+    hw_classification = HardwareClassification.GENERIC
 
     @property
     def world_size(self) -> int:
@@ -343,6 +362,8 @@ class TestFullyShardManagedModulesAndStates(FSDPTestMultiThread):
 
 
 class TestFullyShardParamModuleInfos(FSDPTestMultiThread):
+    hw_classification = HardwareClassification.GENERIC
+
     @property
     def world_size(self) -> int:
         return 2
@@ -415,31 +436,37 @@ class TestFullyShardParamModuleInfos(FSDPTestMultiThread):
 
 
 class TestFullyShardShardedParameterTensor(FSDPTestMultiThread):
+    hw_classification = HardwareClassification.ACCELERATOR
+
     @property
     def world_size(self) -> int:
         return 2
 
     @skip_if_lt_x_gpu(1)
-    def test_shard_tensor_parameters(self):
+    def test_shard_tensor_parameters(self, device):
         # Use odd dim sizes to test uneven shards
         model = nn.Sequential(*[MLP(3, dim_multiplier=3) for _ in range(3)])
         orig_params = [param.detach().clone() for param in model.parameters()]
         fully_shard(model)
         sharded_params = list(model.parameters())
-        self._check_1d_sharded_parameters(orig_params, sharded_params)
+        self._check_1d_sharded_parameters(device, orig_params, sharded_params)
 
         model = nn.Sequential(*[MLP(3, dim_multiplier=3) for _ in range(3)])
         model[0].in_proj = model[1].in_proj
         orig_params = [param.detach().clone() for param in model.parameters()]
         fully_shard(model)
         sharded_params = list(model.parameters())
-        self._check_1d_sharded_parameters(orig_params, sharded_params)
+        self._check_1d_sharded_parameters(device, orig_params, sharded_params)
 
     def _check_1d_sharded_parameters(
-        self, orig_params: list[nn.Parameter], sharded_params: list[nn.Parameter]
+        self,
+        device,
+        orig_params: list[nn.Parameter],
+        sharded_params: list[nn.Parameter],
     ):
+        device_type = torch.device(device).type
         self.assertEqual(len(orig_params), len(sharded_params))
-        global_mesh = init_device_mesh(device_type.type, (self.world_size,))
+        global_mesh = init_device_mesh(device_type, (self.world_size,))
         for orig_param, sharded_param in zip(orig_params, sharded_params):
             self.assertIsInstance(sharded_param, DTensor)
             self.assertEqual(sharded_param.device_mesh, global_mesh)
@@ -449,8 +476,13 @@ class TestFullyShardShardedParameterTensor(FSDPTestMultiThread):
             chunks = torch.chunk(orig_param, self.world_size, dim=0)
             self.assertEqual(sharded_param._local_tensor, chunks[self.rank])
 
-    def test_raise_scalar_parameter(self):
+
+class TestFullyShardShardedParameterValidation(FSDPTestMultiThread):
+    hw_classification = HardwareClassification.ACCELERATOR
+
+    def test_raise_scalar_parameter(self, device):
         """Tests raising an exception when the model has scalar parameters."""
+        device_type = torch.device(device).type
         model = nn.Sequential(*[MLP(3, dim_multiplier=3) for _ in range(3)])
         model.register_parameter(
             "scalar_p", nn.Parameter(torch.tensor(1.0).to(device_type))
@@ -460,12 +492,15 @@ class TestFullyShardShardedParameterTensor(FSDPTestMultiThread):
         ):
             fully_shard(model)
 
-    def test_raise_noncontiguous_parameter(self):
+    def test_raise_noncontiguous_parameter(self, device):
         """
         Tests raising an exception when the model has non-contiguous
         parameters. This is due to lack of implementation support.
         """
-        conv2d = nn.Conv2d(8, 8, 3).to(memory_format=torch.channels_last)
+        device_type = torch.device(device).type
+        conv2d = (
+            nn.Conv2d(8, 8, 3).to(memory_format=torch.channels_last).to(device_type)
+        )
         with self.assertRaisesRegex(
             NotImplementedError, "FSDP does not support non-contiguous parameters"
         ):
@@ -473,15 +508,18 @@ class TestFullyShardShardedParameterTensor(FSDPTestMultiThread):
 
 
 class TestFullyShardShardedParameterDTensor(FSDPTestMultiThread):
+    hw_classification = HardwareClassification.ACCELERATOR
+
     @property
     def world_size(self) -> int:
         return 4
 
     @skip_if_lt_x_gpu(1)
-    def test_shard_dtensor_parameters(self):
+    def test_shard_dtensor_parameters(self, device):
+        device_type = torch.device(device).type
         dp_size = 2 if self.world_size > 2 else 1
         global_mesh = init_device_mesh(
-            device_type.type,
+            device_type,
             (dp_size, self.world_size // dp_size),
             mesh_dim_names=("dp", "tp"),
         )
@@ -518,11 +556,13 @@ class TestFullyShardShardedParameterDTensor(FSDPTestMultiThread):
 
 
 class TestFullyShardLazyInit(FSDPTestMultiThread):
+    hw_classification = HardwareClassification.ACCELERATOR
+
     @property
     def world_size(self) -> int:
         return 2
 
-    def test_fully_shard_is_root(self):
+    def test_fully_shard_is_root(self, device):
         """
         Tests that ``_is_root`` is set correctly after lazy initialization.
 
@@ -531,10 +571,12 @@ class TestFullyShardLazyInit(FSDPTestMultiThread):
             1: MLP(in_proj, out_proj),
         ))
         """
+        device_type = torch.device(device).type
+        mesh = init_device_mesh(device_type, (self.world_size,))
         model = nn.Sequential(MLP(8), MLP(8))
-        fully_shard(model[0].in_proj)
-        fully_shard(model[0].out_proj)
-        fully_shard(model)  # root gets `model[1]`
+        fully_shard(model[0].in_proj, mesh=mesh)
+        fully_shard(model[0].out_proj, mesh=mesh)
+        fully_shard(model, mesh=mesh)  # root gets `model[1]`
         root_state = fully_shard.state(model)
         root_state._lazy_init()
 
@@ -550,7 +592,7 @@ class TestFullyShardLazyInit(FSDPTestMultiThread):
             all_states, [root_state, model0_in_proj_state, model0_out_proj_state]
         )
 
-    def test_fully_shard_module_and_param_fqns(self):
+    def test_fully_shard_module_and_param_fqns(self, device):
         """
         Tests that the module and parameter FQNs are computed correctly after
         lazy initialization.
@@ -560,10 +602,12 @@ class TestFullyShardLazyInit(FSDPTestMultiThread):
             1: MLP(in_proj, out_proj),
         ))
         """
+        device_type = torch.device(device).type
+        mesh = init_device_mesh(device_type, (self.world_size,))
         model = nn.Sequential(MLP(8), MLP(8))
-        fully_shard(model[0].in_proj)
-        fully_shard(model[0].out_proj)
-        fully_shard(model)  # root gets `model[1]`
+        fully_shard(model[0].in_proj, mesh=mesh)
+        fully_shard(model[0].out_proj, mesh=mesh)
+        fully_shard(model, mesh=mesh)  # root gets `model[1]`
         root_state = fully_shard.state(model)
         root_state._lazy_init()
 
@@ -607,11 +651,13 @@ class TestFullyShardLazyInit(FSDPTestMultiThread):
             model0_out_proj_param_fqns, {"0.out_proj.weight", "0.out_proj.bias"}
         )
 
-    def test_fully_shard_double_lazy_init(self):
+    def test_fully_shard_double_lazy_init(self, device):
+        device_type = torch.device(device).type
+        mesh = init_device_mesh(device_type, (self.world_size,))
         model = nn.Sequential(MLP(8), MLP(8))
-        fully_shard(model[0].in_proj)
-        fully_shard(model[0].out_proj)
-        fully_shard(model)
+        fully_shard(model[0].in_proj, mesh=mesh)
+        fully_shard(model[0].out_proj, mesh=mesh)
+        fully_shard(model, mesh=mesh)
         root_state = fully_shard.state(model)
         model0_in_proj_state = fully_shard.state(model[0].in_proj)
         model0_in_proj_state._lazy_init()
@@ -622,15 +668,17 @@ class TestFullyShardLazyInit(FSDPTestMultiThread):
         with self.assertRaisesRegex(RuntimeError, regex):
             root_state._lazy_init()
 
-    def test_fully_shard_multi_module_root(self):
+    def test_fully_shard_multi_module_root(self, device):
+        device_type = torch.device(device).type
+        mesh = init_device_mesh(device_type, (self.world_size,))
         model = nn.Sequential(MLP(8), MLP(8))
-        fully_shard([model[0], model[1]])
+        fully_shard([model[0], model[1]], mesh=mesh)
         root_state = fully_shard.state(model[0])
         regex = "FSDP requires a single root module but got "
         with self.assertRaisesRegex(RuntimeError, regex):
             root_state._lazy_init()
 
-    def test_reset_sharded_param_in_lazy_init(self):
+    def test_reset_sharded_param_in_lazy_init(self, device):
         class MyModel(nn.Module):
             def __init__(self):
                 super().__init__()
@@ -650,30 +698,35 @@ class TestFullyShardLazyInit(FSDPTestMultiThread):
                 out = self.layer2(out)
                 return out.sum() + self.weight_norm.sum()
 
+        device_type = torch.device(device).type
         with torch.device("meta"):
             model = MyModel()
-        fully_shard(model.layer1)
-        fully_shard(model.layer2)
-        fully_shard(model)
+        mesh = init_device_mesh(device_type, (self.world_size,))
+        fully_shard(model.layer1, mesh=mesh)
+        fully_shard(model.layer2, mesh=mesh)
+        fully_shard(model, mesh=mesh)
 
-        model.layer1.to_empty(device=device_type.type)
-        model.layer2.to_empty(device=device_type.type)
+        model.layer1.to_empty(device=device_type)
+        model.layer2.to_empty(device=device_type)
         model.init_weight_norm()
 
-        inp = torch.randn(3, 3, device=device_type.type)
+        inp = torch.randn(3, 3, device=device_type)
         loss = model(inp).sum()
         loss.backward()
 
 
 class TestFullyShardMetaDeviceInit(FSDPTestMultiThread):
+    hw_classification = HardwareClassification.ACCELERATOR
+
     @property
     def world_size(self) -> int:
         return 4
 
     @skip_if_lt_x_gpu(1)
-    def test_meta_device_1d_init(self):
+    def test_meta_device_1d_init(self, device):
+        device_type = torch.device(device).type
         default_pg = torch.distributed.distributed_c10d._get_default_group()
-        mesh = init_device_mesh(device_type.type, mesh_shape=(default_pg.size(),))
+        mesh = init_device_mesh(device_type, mesh_shape=(default_pg.size(),))
         # Test both even sharding (8), uneven sharding (3), and empty local tensor (1)
         for mlp_dim in (8, 3, 1):
             # cover foreach_copy code path for bf16
@@ -695,7 +748,7 @@ class TestFullyShardMetaDeviceInit(FSDPTestMultiThread):
                     fully_shard(model, mesh=mesh, mp_policy=mp_policy)
                 for param in model.parameters():
                     self.assertEqual(param.device, torch.device("meta"))
-                self._test_to_empty_and_reset_parameters(model, mesh, mlp_dim)
+                self._test_to_empty_and_reset_parameters(device, model, mesh, mlp_dim)
 
         # Test that we can call `fully_shard` under meta-device context and
         # that `init_device_mesh` call still works
@@ -708,15 +761,16 @@ class TestFullyShardMetaDeviceInit(FSDPTestMultiThread):
                 fully_shard(module)
         for param in model.parameters():
             self.assertEqual(param.device, torch.device("meta"))
-        self._test_to_empty_and_reset_parameters(model, mesh, mlp_dim)
+        self._test_to_empty_and_reset_parameters(device, model, mesh, mlp_dim)
 
     @skip_if_lt_x_gpu(1)
-    def test_meta_device_2d_init(self):
+    def test_meta_device_2d_init(self, device):
+        device_type = torch.device(device).type
         if not (self.world_size >= 4):
             raise AssertionError(f"Expected world_size >= 4, but got {self.world_size}")
         dp_size = 2
         global_mesh = init_device_mesh(
-            device_type.type,
+            device_type,
             (dp_size, self.world_size // dp_size),
             mesh_dim_names=("dp", "tp"),
         )
@@ -740,14 +794,17 @@ class TestFullyShardMetaDeviceInit(FSDPTestMultiThread):
                 fully_shard(model, mesh=dp_mesh)
             for param in model.parameters():
                 self.assertEqual(param.device, torch.device("meta"))
-            self._test_to_empty_and_reset_parameters(model, global_mesh, mlp_dim)
+            self._test_to_empty_and_reset_parameters(
+                device, model, global_mesh, mlp_dim
+            )
 
     def _test_to_empty_and_reset_parameters(
-        self, model: nn.Module, mesh: DeviceMesh, mlp_dim: int
+        self, device, model: nn.Module, mesh: DeviceMesh, mlp_dim: int
     ):
+        device_type = torch.device(device).type
         # Check that we can materialize it on GPU with empty values
         device = torch.device(
-            device_type.type, torch.get_device_module(device_type).current_device()
+            device_type, torch.get_device_module(device_type).current_device()
         )
         model.to_empty(device=device)
         for param in model.parameters():
@@ -769,14 +826,15 @@ class TestFullyShardMetaDeviceInit(FSDPTestMultiThread):
             self.assertNotEqual(buffer, torch.ones_like(buffer) * const)
 
         # Check that we can run an iteration without erroring
-        inp = torch.randn((4, mlp_dim), device=device_type.type)
+        inp = torch.randn((4, mlp_dim), device=device_type)
         model(inp).sum().backward()
         optim.step()
 
     @skip_if_lt_x_gpu(1)
-    def test_invalid_meta_device_init(self):
+    def test_invalid_meta_device_init(self, device):
+        device_type = torch.device(device).type
         default_pg = torch.distributed.distributed_c10d._get_default_group()
-        mesh = init_device_mesh(device_type.type, mesh_shape=(default_pg.size(),))
+        mesh = init_device_mesh(device_type, mesh_shape=(default_pg.size(),))
         mlp_dim = 8
         with torch.device("meta"):
             model = nn.Sequential(MLP(mlp_dim, with_buffer=True), MLP(mlp_dim))
@@ -785,7 +843,7 @@ class TestFullyShardMetaDeviceInit(FSDPTestMultiThread):
             fully_shard(model[0], mesh=mesh)
             fully_shard(model[1], mesh=mesh)
             fully_shard(model, mesh=mesh)
-        inp = torch.randn((4, mlp_dim), device=device_type.type)
+        inp = torch.randn((4, mlp_dim), device=device_type)
         error_regex = (
             "FSDP parameters should be materialized from meta device before training, "
             "but the following were still on meta device: "
@@ -795,7 +853,8 @@ class TestFullyShardMetaDeviceInit(FSDPTestMultiThread):
             model(inp)
 
     @skip_if_lt_x_gpu(1)
-    def test_rank0_broadcast_meta_device_init(self):
+    def test_rank0_broadcast_meta_device_init(self, device):
+        device_type = torch.device(device).type
         model_args = ModelArgs(dropout_p=0.0)
         # Assume we have a CPU full state dict on rank 0
         if self.rank == 0:
@@ -806,7 +865,7 @@ class TestFullyShardMetaDeviceInit(FSDPTestMultiThread):
                 self.assertEqual(param.device, torch.device("cpu"))
 
         # Initialize the sharded model on meta device
-        fsdp_mesh = init_device_mesh(device_type.type, (self.world_size,))
+        fsdp_mesh = init_device_mesh(device_type, (self.world_size,))
         with torch.device("meta"):
             model = Transformer(model_args)
         for module in model.modules():
@@ -837,7 +896,7 @@ class TestFullyShardMetaDeviceInit(FSDPTestMultiThread):
             for param_name, sharded_meta_param in meta_sharded_sd.items():
                 full_tensor = torch.empty(
                     sharded_meta_param.size(),
-                    device=device_type.type,
+                    device=device_type,
                     dtype=sharded_meta_param.dtype,
                 )
                 mesh = sharded_meta_param.device_mesh
@@ -850,7 +909,7 @@ class TestFullyShardMetaDeviceInit(FSDPTestMultiThread):
         model.load_state_dict(sharded_sd, assign=True)
         for param in model.parameters():
             self.assertIsInstance(param, DTensor)
-            self.assertEqual(param.device.type, device_type.type)
+            self.assertEqual(param.device.type, device_type)
 
         # Construct the reference model on nonzero ranks by broadcasting the
         # unsharded model from rank 0 and sharding on all ranks
@@ -870,7 +929,7 @@ class TestFullyShardMetaDeviceInit(FSDPTestMultiThread):
             self.assertEqual(param, ref_param)
 
         # Check one forward/backward for parity
-        inp = torch.randint(0, model_args.vocab_size, (2, 16), device=device_type.type)
+        inp = torch.randint(0, model_args.vocab_size, (2, 16), device=device_type)
         loss = model(inp).sum()
         loss.backward()
         ref_loss = ref_model(inp).sum()
@@ -881,19 +940,22 @@ class TestFullyShardMetaDeviceInit(FSDPTestMultiThread):
 
 
 class TestFullyShardProcessGroupInit(FSDPTestMultiThread):
+    hw_classification = HardwareClassification.ACCELERATOR
+
     @property
     def world_size(self) -> int:
         return 4
 
     @skip_if_lt_x_gpu(1)
-    def test_1d_process_group_init(self):
+    def test_1d_process_group_init(self, device):
+        device_type = torch.device(device).type
         if not (self.world_size == 4):
             raise AssertionError(f"Expected world_size == 4, but got {self.world_size}")
         # For convenience, use device mesh's infra to construct the DP PG
         # (in practice, the trainer would do it manually via `new_group()`)
         dp_size = 2
         global_mesh = init_device_mesh(
-            device_type.type,
+            device_type,
             (dp_size, self.world_size // dp_size),
             mesh_dim_names=("dp", "tp"),
         )
@@ -901,7 +963,7 @@ class TestFullyShardProcessGroupInit(FSDPTestMultiThread):
         dp_pg = ref_dp_mesh.get_group(0)
 
         # Check the `from_group()` API for correctness
-        dp_mesh = DeviceMesh.from_group(dp_pg, device_type.type, mesh_dim_names=("dp",))
+        dp_mesh = DeviceMesh.from_group(dp_pg, device_type, mesh_dim_names=("dp",))
         # Only compare the mesh tensors, not `DeviceMesh` objects themselves,
         # since the ref has a parent mesh, while the `from_group` one does not
         self.assertEqual(dp_mesh.mesh, ref_dp_mesh.mesh)
@@ -926,7 +988,7 @@ class TestFullyShardProcessGroupInit(FSDPTestMultiThread):
             fully_shard(module, mesh=dp_mesh)
 
         # Ensure that TP ranks have the same input
-        inp = torch.randn((4, mlp_dim), device=device_type.type)
+        inp = torch.randn((4, mlp_dim), device=device_type)
         if self.rank in (0, 1):
             dist.broadcast(inp, src=0, group=tp_mesh.get_group(0))
         elif self.rank in (2, 3):
@@ -949,7 +1011,8 @@ class TestFullyShardProcessGroupInit(FSDPTestMultiThread):
             )
 
     @skip_if_lt_x_gpu(1)
-    def test_2d_process_group_init(self):
+    def test_2d_process_group_init(self, device):
+        device_type = torch.device(device).type
         shard_mesh_dim_size = 2
         if not (self.world_size % shard_mesh_dim_size == 0):
             raise AssertionError(
@@ -958,7 +1021,7 @@ class TestFullyShardProcessGroupInit(FSDPTestMultiThread):
         replicate_mesh_dim_size = self.world_size // shard_mesh_dim_size
         mesh_dim_names = ("replicate", "shard")
         ref_mesh = init_device_mesh(
-            device_type.type,
+            device_type,
             (replicate_mesh_dim_size, shard_mesh_dim_size),
             mesh_dim_names=mesh_dim_names,
         )
@@ -977,7 +1040,7 @@ class TestFullyShardProcessGroupInit(FSDPTestMultiThread):
         # Check the `from_group()` API for correctness
         mesh = DeviceMesh.from_group(
             [dp_replicate_group, dp_shard_group],
-            device_type.type,
+            device_type,
             mesh_dim_names=mesh_dim_names,
             mesh=mesh_tensor,
         )
@@ -1010,7 +1073,7 @@ class TestFullyShardProcessGroupInit(FSDPTestMultiThread):
         for module in (model.in_proj, model.out_proj, model):
             fully_shard(module, mesh=mesh)
 
-        inp = torch.randn((4, mlp_dim), device=device_type.type)
+        inp = torch.randn((4, mlp_dim), device=device_type)
         ref_loss = ref_model(inp).sum()
         ref_loss.backward()
         loss = model(inp).sum()
@@ -1043,15 +1106,18 @@ class TestFullyShardProcessGroupInit(FSDPTestMultiThread):
 
 
 class TestFullyShardHSDPBroadcast(FSDPTestMultiThread):
+    hw_classification = HardwareClassification.ACCELERATOR
+
     @property
     def world_size(self) -> int:
         return 4
 
     @skip_if_lt_x_gpu(1)
-    def test_hsdp_broadcast_across_replicas(self):
+    def test_hsdp_broadcast_across_replicas(self, device):
+        device_type = torch.device(device).type
         shard_size, replicate_size = 2, 2
         mesh = init_device_mesh(
-            device_type.type,
+            device_type,
             (replicate_size, shard_size),
             mesh_dim_names=("replicate", "shard"),
         )
@@ -1107,23 +1173,23 @@ class TestFullyShardHSDPBroadcast(FSDPTestMultiThread):
                 self.assertEqual(other_local_tensor, local_tensor_list[0])
 
         # Check that we can run an iteration without erroring
-        inp = torch.randint(0, model_args.vocab_size, (2, 16), device=device_type.type)
+        inp = torch.randint(0, model_args.vocab_size, (2, 16), device=device_type)
         model(inp).sum().backward()
 
 
 class TestHSDPWithCustomHook(FSDPTestMultiThread):
+    hw_classification = HardwareClassification.ACCELERATOR
+
     @property
     def world_size(self) -> int:
         return 4
 
-    def perThreadSetUp(self) -> None:
-        super().perThreadSetUp()
-        torch.set_default_device(device_type)
-
     @skip_if_lt_x_gpu(1)
-    def test_custom_hook_custom_stream(self):
+    def test_custom_hook_custom_stream(self, device):
+        device_type = torch.device(device).type
+        torch.set_default_device(device_type)
         hsdp_mesh = init_device_mesh(
-            device_type.type, (2, 2), mesh_dim_names=("replicate", "shard")
+            device_type, (2, 2), mesh_dim_names=("replicate", "shard")
         )
         model = MLP(10, bias=False)
         fully_shard(model, mesh=hsdp_mesh)
@@ -1141,7 +1207,7 @@ class TestHSDPWithCustomHook(FSDPTestMultiThread):
         intra_pg = _init_intra_node_process_group(2)
         fsdp_mesh = DeviceMesh.from_group(
             intra_pg,
-            device_type.type,
+            device_type,
             dist.get_process_group_ranks(intra_pg),
             mesh_dim_names=("shard",),
         )
@@ -1163,13 +1229,15 @@ class TestHSDPWithCustomHook(FSDPTestMultiThread):
         self.assertEqual(hook_used_stream, custom_stream)
 
     @skip_if_lt_x_gpu(1)
-    def test_custom_hsdp_all_reduce_hook(self):
+    def test_custom_hsdp_all_reduce_hook(self, device):
+        device_type = torch.device(device).type
+        torch.set_default_device(device_type)
         world_pg = dist.distributed_c10d._get_default_group()
         intra_pg = _init_intra_node_process_group(2)
         inter_pg = _init_inter_node_process_group(world_pg, 2)
         mesh = DeviceMesh.from_group(
             intra_pg,
-            device_type.type,
+            device_type,
             dist.get_process_group_ranks(intra_pg),
             mesh_dim_names=("shard",),
         )
@@ -1217,6 +1285,8 @@ class TestHSDPWithCustomHook(FSDPTestMultiThread):
 
 
 class TestFullyShardShardPlacementFn(FSDPTestMultiThread):
+    hw_classification = HardwareClassification.ACCELERATOR
+
     @property
     def world_size(self) -> int:
         return 8
@@ -1231,7 +1301,7 @@ class TestFullyShardShardPlacementFn(FSDPTestMultiThread):
         return model, ref_model
 
     @skip_if_lt_x_gpu(1)
-    def test_init_1d_transformer_shard_largest_dim(self):
+    def test_init_1d_transformer_shard_largest_dim(self, device):
         model, ref_model = self._init_models()
 
         def shard_placement_fn(param: nn.Parameter) -> Shard | None:
@@ -1262,7 +1332,7 @@ class TestFullyShardShardPlacementFn(FSDPTestMultiThread):
             self.assertEqual(full_param, ref_param)
 
     @skip_if_lt_x_gpu(1)
-    def test_init_1d_transformer_shard_dim_neg1(self):
+    def test_init_1d_transformer_shard_dim_neg1(self, device):
         model, ref_model = self._init_models()
 
         def shard_placement_fn(param: nn.Parameter) -> Shard | None:
@@ -1278,12 +1348,13 @@ class TestFullyShardShardPlacementFn(FSDPTestMultiThread):
             self.assertEqual(full_param, ref_param)
 
     @skip_if_lt_x_gpu(1)
-    def test_init_2d_transformer_shard_diff_dim(self):
+    def test_init_2d_transformer_shard_diff_dim(self, device):
+        device_type = torch.device(device).type
         model, ref_model = self._init_models()
 
         dp_size, tp_size = self.world_size // 2, 2
         global_mesh = init_device_mesh(
-            device_type.type, (dp_size, tp_size), mesh_dim_names=("dp", "tp")
+            device_type, (dp_size, tp_size), mesh_dim_names=("dp", "tp")
         )
         model = Transformer.parallelize(model, global_mesh["tp"], use_seq_parallel=True)
 
@@ -1331,7 +1402,7 @@ class TestFullyShardShardPlacementFn(FSDPTestMultiThread):
             self.assertEqual(full_param, ref_param)
 
     @skip_if_lt_x_gpu(1)
-    def test_init_1d_uneven_shard_largest_dim(self):
+    def test_init_1d_uneven_shard_largest_dim(self, device):
         torch.manual_seed(42)
         model = nn.Sequential(nn.Linear(16, 17), nn.Linear(17, 8))
         for param in model.parameters():
@@ -1365,15 +1436,16 @@ class TestFullyShardShardPlacementFn(FSDPTestMultiThread):
             self.assertEqual(param.full_tensor(), ref_param)
 
     @skip_if_lt_x_gpu(1)
-    def test_init_2d_uneven_shard_same_dim(self):
+    def test_init_2d_uneven_shard_same_dim(self, device):
+        device_type = torch.device(device).type
         # TP shards dim 1 of a stacked (2, F, D) weight evenly, leaving 13 local
         # rows that FSDP splits 4, 4, 4, 1 over its 4 ranks
         dp_size, tp_size = self.world_size // 2, 2
         global_mesh = init_device_mesh(
-            device_type.type, (dp_size, tp_size), mesh_dim_names=("dp", "tp")
+            device_type, (dp_size, tp_size), mesh_dim_names=("dp", "tp")
         )
         torch.manual_seed(42)
-        weight = torch.randn(2, 26, 4, device=device_type.type)
+        weight = torch.randn(2, 26, 4, device=device_type)
         dist.broadcast(weight, src=0)
         model = nn.Module()
         model.weight = nn.Parameter(
@@ -1388,6 +1460,10 @@ class TestFullyShardShardPlacementFn(FSDPTestMultiThread):
         num_rows = (4, 4, 4, 1)[global_mesh["dp"].get_local_rank()]
         self.assertEqual(model.weight.to_local().shape, (2, num_rows, 4))
         self.assertEqual(model.weight.full_tensor(), weight)
+
+
+class TestFullyShardShardPlacementValidation(FSDPTestMultiThread):
+    hw_classification = HardwareClassification.GENERIC
 
     def test_invalid_shard_dim(self):
         model = nn.Sequential(nn.Linear(16, 16), nn.Linear(16, 8))
@@ -1405,16 +1481,20 @@ class TestFullyShardShardPlacementFn(FSDPTestMultiThread):
 # TODO: Remove this test class once we remove the old import path:
 # torch/distributed/_composable/fsdp
 class TestFullyShardOldImport(FSDPTestMultiThread):
+    hw_classification = HardwareClassification.ACCELERATOR
+
     @property
     def world_size(self) -> int:
         return 2
 
-    def test_old_import_training(self):
+    def test_old_import_training(self, device):
+        device_type = torch.device(device).type
         model = nn.Sequential(nn.Linear(16, 16), nn.Linear(16, 16))
         mp_policy = MixedPrecisionPolicy(param_dtype=torch.bfloat16)
-        fully_shard(model[0], mp_policy=mp_policy)
-        fully_shard(model[1], mp_policy=mp_policy)
-        fully_shard(model, mp_policy=mp_policy)
+        mesh = init_device_mesh(device_type, (self.world_size,))
+        fully_shard(model[0], mp_policy=mp_policy, mesh=mesh)
+        fully_shard(model[1], mp_policy=mp_policy, mesh=mesh)
+        fully_shard(model, mp_policy=mp_policy, mesh=mesh)
 
         self.assertIsInstance(model[0], FSDPModule)
         self.assertIsInstance(model[1], FSDPModule)
@@ -1425,12 +1505,16 @@ class TestFullyShardOldImport(FSDPTestMultiThread):
 
 
 class TestFullyShardMixedDtypeParam(FSDPTestMultiThread):
+    hw_classification = HardwareClassification.ACCELERATOR
+
     @property
     def world_size(self) -> int:
         return 2
 
     @skip_if_lt_x_gpu(2)
-    def test_mixed_dtypes_no_grad_param(self):
+    def test_mixed_dtypes_no_grad_param(self, device):
+        device_type = torch.device(device).type
+
         class Model(torch.nn.Module):
             def __init__(self):
                 super().__init__()
@@ -1446,19 +1530,32 @@ class TestFullyShardMixedDtypeParam(FSDPTestMultiThread):
             def forward(self, input):
                 return
 
-        mesh = init_device_mesh(device_type.type, (self.world_size,))
+        mesh = init_device_mesh(device_type, (self.world_size,))
         model = Model()
         fully_shard(model, mesh=mesh)
         model(0)
 
 
 class TestFullyShardNonFloatParam(FSDPTestMultiThread):
+    hw_classification = HardwareClassification.ACCELERATOR
+    # `instantiate_device_type_tests` injects `DeviceTypeTestBase`, whose
+    # `precision`/`rel_tol` are thread-local properties populated only on the
+    # thread that imports the module. The all-gather/reduce-scatter callbacks
+    # in `test_non_float_param` run `assertEqual` from an autograd worker
+    # thread during backward; since `assertEqual` always reads `self.rel_tol`,
+    # that worker thread's empty thread-local raises `AttributeError`. Override
+    # with the plain `TestCase` defaults (0 = no tolerance override) to shadow
+    # the thread-local properties; this is safe because this test sets no
+    # custom tolerance.
+    precision = TestCase._precision
+    rel_tol = TestCase._rel_tol
+
     @property
     def world_size(self) -> int:
         return 2
 
     @skip_if_lt_x_gpu(1)
-    def test_non_float_param(self):
+    def test_non_float_param(self, device):
         """Non-float params (e.g. uint8, int64) are supported in all-gather,
         excluded from reduce-scatter, and not cast by mp_policy.param_dtype."""
         self.run_subtests(
@@ -1477,14 +1574,18 @@ class TestFullyShardNonFloatParam(FSDPTestMultiThread):
                 "frozen_float": [False, True],
             },
             self._test_non_float_param,
+            device,
         )
 
     def _test_non_float_param(
         self,
+        device,
         non_float_dtypes: list,
         mp_policy: MixedPrecisionPolicy,
         frozen_float: bool,
     ):
+        device_type = torch.device(device).type
+
         class Model(nn.Module):
             def __init__(self):
                 super().__init__()
@@ -1549,6 +1650,88 @@ class TestFullyShardNonFloatParam(FSDPTestMultiThread):
         ):
             loss = model(x).sum()
             loss.backward()
+
+
+instantiate_device_type_tests(
+    TestFullyShardDeviceTensor,
+    globals(),
+    allow_xpu=True,
+)
+instantiate_device_type_tests(
+    TestFullyShardDeviceDTensor,
+    globals(),
+    allow_xpu=True,
+)
+instantiate_device_type_tests(
+    TestFullyShardContainerSubclasses,
+    globals(),
+    allow_xpu=True,
+)
+instantiate_device_type_tests(
+    TestFullyShardShardedParameterTensor,
+    globals(),
+    allow_xpu=True,
+)
+instantiate_device_type_tests(
+    TestFullyShardShardedParameterDTensor,
+    globals(),
+    allow_xpu=True,
+)
+instantiate_device_type_tests(
+    TestFullyShardMetaDeviceInit,
+    globals(),
+    allow_xpu=True,
+)
+instantiate_device_type_tests(
+    TestFullyShardProcessGroupInit,
+    globals(),
+    allow_xpu=True,
+)
+instantiate_device_type_tests(
+    TestFullyShardHSDPBroadcast,
+    globals(),
+    allow_xpu=True,
+)
+instantiate_device_type_tests(
+    TestHSDPWithCustomHook,
+    globals(),
+    allow_xpu=True,
+)
+instantiate_device_type_tests(
+    TestFullyShardShardPlacementFn,
+    globals(),
+    allow_xpu=True,
+)
+instantiate_device_type_tests(
+    TestFullyShardMixedDtypeParam,
+    globals(),
+    allow_xpu=True,
+)
+instantiate_device_type_tests(
+    TestFullyShardNonFloatParam,
+    globals(),
+    allow_xpu=True,
+)
+instantiate_device_type_tests(
+    TestFullyShardLazyInit,
+    globals(),
+    allow_xpu=True,
+)
+instantiate_device_type_tests(
+    TestFullyShardOldImport,
+    globals(),
+    allow_xpu=True,
+)
+instantiate_device_type_tests(
+    TestFullyShardMeshArg,
+    globals(),
+    allow_xpu=True,
+)
+instantiate_device_type_tests(
+    TestFullyShardShardedParameterValidation,
+    globals(),
+    allow_xpu=True,
+)
 
 
 if __name__ == "__main__":
