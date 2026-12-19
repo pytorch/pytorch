@@ -1517,18 +1517,17 @@ class BlockMask:
         return 100 * (1 - dense_ratio)
 
     def to_dense(self) -> Tensor:
-        """Returns a dense block that is equivalent to the block mask."""
+        """Returns a dense block mask with one column per KV block in the sequence."""
+        kv_num_cols = _cdiv(self.seq_lengths[1], self.BLOCK_SIZE[1])
         partial_dense = _ordered_to_dense(
-            self.kv_num_blocks, self.kv_indices, self.kv_indices.shape[-1]
+            self.kv_num_blocks, self.kv_indices, kv_num_cols
         )
         if self.full_kv_num_blocks is not None:
             if self.full_kv_indices is None:
                 raise AssertionError("full_kv_indices must not be None")
             # pyrefly: ignore [bad-return]
             return partial_dense | _ordered_to_dense(
-                self.full_kv_num_blocks,
-                self.full_kv_indices,
-                self.full_kv_indices.shape[-1],
+                self.full_kv_num_blocks, self.full_kv_indices, kv_num_cols
             )
         return partial_dense
 
