@@ -355,10 +355,10 @@ void ProcessGroupNCCL::eagerConnectSingleDevice(at::Device device) {
 }
 
 void ProcessGroupNCCL::runAbortHooks() {
-  // Snapshot rather than hold the lock across the hooks: a hook may
-  // unregister itself, and the FlightRecorder hook blocks other threads for the
-  // length of its dump, which must not also block an unrelated unregister.
-  std::vector<::c10d::AbortHook> hooks;
+  // Snapshot shared_ptr handles under the lock so neither copying nor
+  // destroying Python callables (which acquire the GIL) runs while holding
+  // abort_hooks_mutex_.
+  std::vector<std::shared_ptr<::c10d::AbortHook>> hooks;
   {
     std::lock_guard<std::mutex> lock(abort_hooks_mutex_);
     hooks.reserve(abortHooks_.size());
@@ -368,7 +368,9 @@ void ProcessGroupNCCL::runAbortHooks() {
   }
   for (const auto& hook : hooks) {
     try {
-      hook();
+      if (hook && *hook) {
+        (*hook)();
+      }
     } catch (const std::exception& e) {
       LOG(ERROR) << "[TC] Abort hook threw exception: " << e.what();
     } catch (...) {
@@ -380,13 +382,26 @@ void ProcessGroupNCCL::runAbortHooks() {
 void ProcessGroupNCCL::registerAbortHook(
     int64_t hook_id,
     ::c10d::AbortHook hook) {
-  std::lock_guard<std::mutex> lock(abort_hooks_mutex_);
-  abortHooks_.emplace(hook_id, std::move(hook));
+  // Construct before locking and keep any un-inserted hook alive until after
+  // releasing abort_hooks_mutex_ so Python callable destruction cannot invert
+  // lock order with the GIL.
+  auto shared = std::make_shared<::c10d::AbortHook>(std::move(hook));
+  {
+    std::lock_guard<std::mutex> lock(abort_hooks_mutex_);
+    abortHooks_.try_emplace(hook_id, std::move(shared));
+  }
 }
 
 void ProcessGroupNCCL::unregisterAbortHook(int64_t hook_id) {
-  std::lock_guard<std::mutex> lock(abort_hooks_mutex_);
-  abortHooks_.erase(hook_id);
+  std::shared_ptr<::c10d::AbortHook> removed;
+  {
+    std::lock_guard<std::mutex> lock(abort_hooks_mutex_);
+    auto it = abortHooks_.find(hook_id);
+    if (it != abortHooks_.end()) {
+      removed = std::move(it->second);
+      abortHooks_.erase(it);
+    }
+  }
 }
 
 void ProcessGroupNCCL::shutdown() {

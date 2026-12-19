@@ -657,21 +657,21 @@ class TORCH_API ProcessGroupNCCL : public ::c10d::Backend {
   // Drops every registration and window. Without a communicator (after an
   // abort), it makes no NCCL calls.
   void detachMemoryHook();
+  // Clears nccl_comm_, resets reconfigure_uuid_, and detaches memory hooks
+  // without calling NCCL teardown on an abandoned communicator.
+  void abandonNcclComm();
   // Aborts nccl_comm_, then drops every registration and window.
   void abortCommAndDetachMemory(
       std::chrono::milliseconds timeout,
       std::string_view operation,
       bool ignoreErrors);
-  // Clears nccl_comm_ before aborting it. Caller holds
-  // memory_registration_mutex_.
-  void abortCommLocked(std::chrono::milliseconds timeout);
 
   // Publish/retire nccl_comm_ to the symmetric-memory registry via the NCCL
   // comm-registration hook (NCCLCommRegistrationHook.hpp), so this class does
   // not depend on the symm_mem DevCommManager header. Fired from
   // initNcclResources() and the comm-teardown paths, respectively.
   void publishComm();
-  void retireComm();
+  bool retireComm();
 
   // Member variables (port of TorchCommNCCL).
   ncclComm_t nccl_comm_{};
@@ -723,7 +723,7 @@ class TORCH_API ProcessGroupNCCL : public ::c10d::Backend {
   // Identifies the current communicator generation in the reconfigure regime;
   // -1 until the first reconfigure(). Baked into the reconfigure handle so
   // peers can detect membership of the same generation.
-  int64_t reconfigure_uuid_{-1};
+  std::atomic<int64_t> reconfigure_uuid_{-1};
   // Keeps handles unique when rank and uuid collide, e.g. a fresh process and
   // a rank that lost its communicator both advertising uuid -1.
   const uint64_t reconfigure_instance_id_{
@@ -764,7 +764,7 @@ class TORCH_API ProcessGroupNCCL : public ::c10d::Backend {
   // the owner of a hook may be un/registering on another thread -- a
   // FlightRecorderHook unregisters from its destructor, i.e. whenever Python
   // drops the handle.
-  std::unordered_map<int64_t, ::c10d::AbortHook> abortHooks_;
+  std::unordered_map<int64_t, std::shared_ptr<::c10d::AbortHook>> abortHooks_;
   std::mutex abort_hooks_mutex_;
 
   // Active coalescing batch (port of BackendWrapper). Engaged between

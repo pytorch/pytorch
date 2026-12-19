@@ -4,6 +4,8 @@
 #include <c10/macros/Macros.h>
 #include <c10/util/intrusive_ptr.h>
 #include <torch/csrc/distributed/c10d/ProcessGroup.hpp>
+#include <functional>
+#include <memory>
 #include <optional>
 
 namespace c10d::nccl_ep {
@@ -18,61 +20,67 @@ enum class NcclEpLayout : int64_t {
   Flat = 3,
 };
 
+// Values mirror ncclEpHtFlow_t without exposing native headers here.
+enum class NcclEpHtFlow : int64_t { Auto = 0, PushPull = 1, PullPush = 2 };
+
+struct NcclEpCommState;
+struct NcclEpHandleState;
+
 struct NcclEpGroup : c10::intrusive_ptr_target {
-  void* group{nullptr}; // ncclEpGroup_t, opaque to avoid including nccl_ep.h
   std::string group_name;
   int64_t num_local_experts{0};
+  int64_t max_dispatch_tokens_per_rank{0};
+  int64_t max_recv_tokens_per_rank{0};
+  int64_t max_token_bytes{0};
+  std::shared_ptr<NcclEpCommState> comm_state;
 
-  NcclEpGroup() = default;
+  NcclEpGroup(
+      c10::DeviceIndex device,
+      const c10::intrusive_ptr<::c10d::ProcessGroup>& pg);
   ~NcclEpGroup();
+  void close();
 };
 
 struct NcclEpHandle : c10::intrusive_ptr_target {
-  // Native handle destruction dereferences the group; release it last.
   c10::intrusive_ptr<NcclEpGroup> group;
-  void* handle{nullptr}; // ncclEpHandle_t, opaque
+  std::shared_ptr<NcclEpHandleState> state;
   NcclEpLayout layout{NcclEpLayout::Unset}; // queried for output shapes
   std::string group_name; // for symm_mem zero-copy rendezvous lookup
-  // The library stashes topk_idx's device pointer on the handle (per nccl_ep.h:
-  // "User-owned (do not free). LL reads directly; HT uses cached
-  // hybridep.topk_idx"). recv_total_counter is allocated by us and read back
-  // by nccl_ep_handle_get_num_recv_tokens. recv_expert_counter is written by
-  // HT FLAT metadata (and may be caller-owned); keep all three alive for the
-  // handle's lifetime so nccl_ep can't read freed memory.
-  at::Tensor topk_idx;
-  at::Tensor recv_total_counter;
-  at::Tensor recv_expert_counter;
-
   NcclEpHandle(
       c10::intrusive_ptr<NcclEpGroup> group,
-      void* handle,
+      std::shared_ptr<NcclEpHandleState> state,
       NcclEpLayout layout,
-      std::string group_name,
-      at::Tensor topk_idx,
-      at::Tensor recv_total_counter,
-      at::Tensor recv_expert_counter)
+      std::string group_name)
       : group(std::move(group)),
-        handle(handle),
+        state(std::move(state)),
         layout(layout),
-        group_name(std::move(group_name)),
-        topk_idx(std::move(topk_idx)),
-        recv_total_counter(std::move(recv_total_counter)),
-        recv_expert_counter(std::move(recv_expert_counter)) {}
+        group_name(std::move(group_name)) {}
   ~NcclEpHandle();
 };
+
+TORCH_API void nccl_ep_release_process_group(
+    const c10::intrusive_ptr<::c10d::ProcessGroup>& pg,
+    bool abort);
 
 TORCH_API c10::intrusive_ptr<NcclEpGroup> nccl_ep_create_group(
     const c10::intrusive_ptr<::c10d::ProcessGroup>& pg,
     int64_t num_experts,
     int64_t max_dispatch_tokens_per_rank,
     int64_t max_recv_tokens_per_rank,
-    int64_t max_token_bytes);
+    int64_t max_token_bytes,
+    NcclEpHtFlow ht_flow = NcclEpHtFlow::Auto);
 
 TORCH_API c10::intrusive_ptr<NcclEpHandle> nccl_ep_create_handle(
     const c10::intrusive_ptr<NcclEpGroup>& group,
     const at::Tensor& topk_idx,
     const std::optional<at::Tensor>& recv_expert_counter,
-    NcclEpLayout layout);
+    NcclEpLayout layout,
+    int64_t alignment = 1);
+
+TORCH_API void nccl_ep_update_handle(
+    const c10::intrusive_ptr<NcclEpHandle>& handle,
+    const at::Tensor& topk_idx,
+    const std::optional<at::Tensor>& recv_expert_counter);
 
 TORCH_API int64_t nccl_ep_handle_get_num_recv_tokens(
     const c10::intrusive_ptr<NcclEpHandle>& handle);
@@ -104,5 +112,23 @@ TORCH_API void nccl_ep_combine_backward(
     const at::Tensor& grad_topk_weights,
     at::Tensor& out_tokens,
     at::Tensor& out_topk_weights);
+
+struct NcclEpCommBorrowForTestingState;
+
+struct NcclEpCommBorrowForTesting {
+  std::shared_ptr<NcclEpCommBorrowForTestingState> state;
+  explicit NcclEpCommBorrowForTesting(
+      std::shared_ptr<NcclEpCommBorrowForTestingState> state)
+      : state(std::move(state)) {}
+  ~NcclEpCommBorrowForTesting();
+  void release();
+};
+
+TORCH_API void nccl_ep_set_pre_destroy_hook_for_testing(
+    std::function<void()> hook);
+
+TORCH_API std::shared_ptr<NcclEpCommBorrowForTesting>
+nccl_ep_borrow_comm_for_testing(
+    const c10::intrusive_ptr<::c10d::ProcessGroup>& pg);
 
 } // namespace c10d::nccl_ep

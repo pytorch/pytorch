@@ -4,19 +4,21 @@
 #include <c10/cuda/CUDAGuard.h>
 #ifdef USE_ROCM
 #include <c10/cuda/CUDAGraphsC10Utils.h>
-#include <c10/util/env.h>
 #endif
 #include <c10/util/Exception.h>
 #include <c10/util/Logging.h>
+#include <c10/util/env.h>
 #include <torch/csrc/distributed/c10d/symm_mem/nccl_dev_cap.hpp>
-#ifdef USE_ROCM
+#include <chrono>
+#include <condition_variable>
 #include <cstdint>
-#endif
 #include <functional>
 #include <mutex>
 #include <optional>
 #include <string>
 #include <unordered_map>
+#include <unordered_set>
+#include <utility>
 
 #ifdef NCCL_HAS_SYMMEM_SUPPORT
 
@@ -89,6 +91,81 @@ class TORCH_API NCCLDevCommManager {
     return std::make_optional(std::ref(key_it->second));
   }
 #endif // NCCL_HAS_SYMMEM_DEVICE_SUPPORT
+
+  // RAII lease keeping a borrowed host communicator from being destroyed or
+  // aborted by its producer until the consumer finishes using it (or the
+  // producer's bounded drain timeout expires).
+  class CommBorrowGuard {
+   public:
+    CommBorrowGuard() = default;
+    CommBorrowGuard(NCCLDevCommManager* manager, ncclComm_t comm) noexcept
+        : manager_(manager), comm_(comm) {}
+
+    CommBorrowGuard(const CommBorrowGuard&) = delete;
+    CommBorrowGuard& operator=(const CommBorrowGuard&) = delete;
+
+    CommBorrowGuard(CommBorrowGuard&& other) noexcept
+        : manager_(std::exchange(other.manager_, nullptr)),
+          comm_(std::exchange(other.comm_, nullptr)) {}
+
+    CommBorrowGuard& operator=(CommBorrowGuard&& other) noexcept {
+      if (this != &other) {
+        release();
+        manager_ = std::exchange(other.manager_, nullptr);
+        comm_ = std::exchange(other.comm_, nullptr);
+      }
+      return *this;
+    }
+
+    ~CommBorrowGuard() noexcept {
+      release();
+    }
+
+    ncclComm_t comm() const noexcept {
+      return comm_;
+    }
+
+    explicit operator bool() const noexcept {
+      return manager_ != nullptr && comm_ != nullptr;
+    }
+
+    void release() noexcept {
+      if (manager_ != nullptr && comm_ != nullptr) {
+        auto* manager = std::exchange(manager_, nullptr);
+        auto comm = std::exchange(comm_, nullptr);
+        manager->release_borrow(comm);
+      }
+    }
+
+   private:
+    NCCLDevCommManager* manager_{nullptr};
+    ncclComm_t comm_{nullptr};
+  };
+
+  // Attempt to borrow the registered host communicator for `group_name`.
+  // Returns std::nullopt if no comm is registered, if `expected_comm` is
+  // non-null and does not match, or if the comm is retiring.
+  std::optional<CommBorrowGuard> try_borrow_comm(
+      const std::string& group_name,
+      ncclComm_t expected_comm = nullptr) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    auto it = group_to_comm_.find(group_name);
+    if (it == group_to_comm_.end()) {
+      return std::nullopt;
+    }
+    ncclComm_t comm = it->second;
+    if (comm == nullptr) {
+      return std::nullopt;
+    }
+    if (expected_comm != nullptr && comm != expected_comm) {
+      return std::nullopt;
+    }
+    if (retiring_comms_.find(comm) != retiring_comms_.end()) {
+      return std::nullopt;
+    }
+    ++active_borrows_[comm];
+    return CommBorrowGuard(this, comm);
+  }
 
   // Get a host-side NCCL communicator for a group.
   // This is the regular host-side communicator, not the device communicator.
@@ -295,6 +372,10 @@ class TORCH_API NCCLDevCommManager {
         capture_allocation_support;
 #endif
     group_to_comm_[group_name] = comm;
+    auto borrow_it = active_borrows_.find(comm);
+    if (borrow_it == active_borrows_.end() || borrow_it->second == 0) {
+      retiring_comms_.erase(comm);
+    }
 #ifdef USE_ROCM
     if (is_new_registration ||
         group_to_comm_generation_.find(group_name) ==
@@ -334,9 +415,11 @@ class TORCH_API NCCLDevCommManager {
 
   // Drop the entry only if the currently registered comm is still `comm`.
   // Delayed cleanup for an old process group is therefore a no-op after a
-  // same-name successor has registered.
-  void unregister_comm(const std::string& group_name, ncclComm_t comm) {
-    std::lock_guard<std::mutex> lock(mutex_);
+  // same-name successor has registered. Marks `comm` as retiring and waits up
+  // to TORCH_NCCL_COMM_BORROW_DRAIN_TIMEOUT_MILSEC (default 5000ms) for active
+  // borrows to release. Returns true if drained, false if timed out.
+  bool unregister_comm(const std::string& group_name, ncclComm_t comm) {
+    std::unique_lock<std::mutex> lock(mutex_);
     auto it = group_to_comm_.find(group_name);
     if (it != group_to_comm_.end() && it->second == comm) {
       group_to_comm_.erase(it);
@@ -349,6 +432,21 @@ class TORCH_API NCCLDevCommManager {
       devcomm_registry_.erase(group_name);
 #endif
     }
+    if (comm == nullptr) {
+      return true;
+    }
+    retiring_comms_.insert(comm);
+    const auto timeout = comm_borrow_drain_timeout();
+    const bool drained = borrow_cv_.wait_for(lock, timeout, [&] {
+      auto borrow_it = active_borrows_.find(comm);
+      return borrow_it == active_borrows_.end() || borrow_it->second == 0;
+    });
+    if (drained) {
+      active_borrows_.erase(comm);
+      retiring_comms_.erase(comm);
+      return true;
+    }
+    return false;
   }
 
 #ifdef USE_ROCM
@@ -475,6 +573,51 @@ class TORCH_API NCCLDevCommManager {
   std::unordered_map<std::string, std::unordered_map<std::string, ncclDevComm>>
       devcomm_registry_;
 #endif // NCCL_HAS_SYMMEM_DEVICE_SUPPORT
+
+  static std::chrono::milliseconds comm_borrow_drain_timeout() {
+    constexpr int64_t kDefaultTimeoutMs = 5000;
+    constexpr int64_t kMaxTimeoutMs = 24LL * 60 * 60 * 1000;
+    auto env =
+        c10::utils::get_env("TORCH_NCCL_COMM_BORROW_DRAIN_TIMEOUT_MILSEC");
+    if (env.has_value() && !env->empty()) {
+      try {
+        size_t pos = 0;
+        int64_t parsed = std::stoll(*env, &pos);
+        if (pos == env->size() && parsed >= 0 && parsed <= kMaxTimeoutMs) {
+          return std::chrono::milliseconds(parsed);
+        }
+      } catch (...) {
+      }
+      LOG(WARNING) << "Invalid TORCH_NCCL_COMM_BORROW_DRAIN_TIMEOUT_MILSEC='"
+                   << *env << "' (expected 0.." << kMaxTimeoutMs
+                   << "), falling back to " << kDefaultTimeoutMs << "ms";
+    }
+    return std::chrono::milliseconds(kDefaultTimeoutMs);
+  }
+
+  void release_borrow(ncclComm_t comm) noexcept {
+    bool should_notify = false;
+    {
+      std::lock_guard<std::mutex> lock(mutex_);
+      auto it = active_borrows_.find(comm);
+      if (it != active_borrows_.end()) {
+        if (it->second <= 1) {
+          active_borrows_.erase(it);
+          should_notify = true;
+        } else {
+          --it->second;
+        }
+      }
+    }
+    if (should_notify) {
+      borrow_cv_.notify_all();
+    }
+  }
+
+  // Comm-borrow lease state (appended after existing members).
+  std::condition_variable borrow_cv_;
+  std::unordered_map<ncclComm_t, size_t> active_borrows_;
+  std::unordered_set<ncclComm_t> retiring_comms_;
 };
 
 } // namespace c10d::symmetric_memory

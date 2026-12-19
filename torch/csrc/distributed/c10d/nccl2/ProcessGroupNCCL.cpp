@@ -186,7 +186,7 @@ void ProcessGroupNCCL::waitForNcclOperation(
   // teardown, so leave the comm to it.
   const bool revokeOnFailure = status == ncclInProgress &&
       (options_c10d_->enable_reconfigure || blocking_wait_);
-  const int64_t uuid = reconfigure_uuid_;
+  const int64_t uuid = reconfigure_uuid_.load(std::memory_order_acquire);
   auto onFailure = [&](WorkNCCL::WorkStatus workStatus) {
     if (!revokeOnFailure) {
       return;
@@ -459,7 +459,7 @@ c10::intrusive_ptr<::c10d::Backend> ProcessGroupNCCL::split(
     // The failed call may have aborted the parent; drop its symmetric-memory
     // registration while nccl_comm_ still names it.
     retireComm();
-    nccl_comm_ = nullptr;
+    abandonNcclComm();
     throw;
   }
 
@@ -537,6 +537,7 @@ void ProcessGroupNCCL::abort() {
     // teardown, so work in flight reports it instead of completing.
     stopWatchdog();
     comm_state_ = CommState::ERROR;
+    runAbortHooks();
     abortNcclComm();
   }
 }
@@ -660,16 +661,30 @@ void ProcessGroupNCCL::finalize() {
   // Note: If abortNcclComm() was called, nccl_comm_ is already nullptr and this
   // is skipped. We must not call commDestroy after commAbort per NCCL docs.
   if (nccl_comm_) {
-    detachMemoryHook();
-    retireComm();
-    // Deregister comm from the CachingAllocator
-    waitForNcclCompletion(
-        *nccl_api_,
-        nccl_comm_,
-        nccl_api_->commDestroy(nccl_comm_),
-        options_c10d_->timeout,
-        "NCCL Destroy failed");
-    nccl_comm_ = nullptr;
+    if (!retireComm()) {
+      TC_LOG(ERROR, this)
+          << "Skipping ncclCommDestroy because a communicator borrow did not "
+             "drain before timeout; abandoning communicator to avoid "
+             "use-after-free";
+      abandonNcclComm();
+    } else {
+      detachMemoryHook();
+      ncclComm_t comm = nullptr;
+      {
+        std::lock_guard<std::mutex> lock(memory_registration_mutex_);
+        comm = std::exchange(nccl_comm_, nullptr);
+      }
+      reconfigure_uuid_.store(-1, std::memory_order_release);
+      if (comm != nullptr) {
+        // Deregister comm from the CachingAllocator
+        waitForNcclCompletion(
+            *nccl_api_,
+            comm,
+            nccl_api_->commDestroy(comm),
+            options_c10d_->timeout,
+            "NCCL Destroy failed");
+      }
+    }
   }
 }
 
@@ -745,7 +760,7 @@ void ProcessGroupNCCL::handleBlockingWaitFailure(
     WorkNCCL::WorkStatus status,
     int64_t reconfigure_uuid) {
   std::lock_guard reconfigureLock(reconfigure_mutex_);
-  if (reconfigure_uuid_ != reconfigure_uuid) {
+  if (reconfigure_uuid_.load(std::memory_order_acquire) != reconfigure_uuid) {
     return;
   }
   comm_state_ = status == WorkNCCL::WorkStatus::TIMEDOUT ? CommState::TIMEOUT
@@ -769,8 +784,15 @@ void ProcessGroupNCCL::revokeNcclComm() {
   }
   TC_LOG(INFO, this) << "Calling abort hooks before commRevoke.";
   runAbortHooks();
+  if (!retireComm()) {
+    TC_LOG(ERROR, this)
+        << "Skipping ncclCommRevoke because a communicator borrow did not "
+           "drain before timeout; abandoning communicator to avoid "
+           "use-after-free";
+    abandonNcclComm();
+    return;
+  }
   detachMemoryHook();
-  retireComm();
   if (nccl_comm_) {
     try {
       waitForNcclCompletion(
@@ -797,9 +819,14 @@ void ProcessGroupNCCL::publishComm() {
       getGroupUid(), reinterpret_cast<void*>(nccl_comm_), device_);
 }
 
-void ProcessGroupNCCL::retireComm() {
-  ::c10d::retireNCCLComm(
-      getGroupUid(), reinterpret_cast<void*>(nccl_comm_), device_);
+bool ProcessGroupNCCL::retireComm() {
+  ncclComm_t comm = nullptr;
+  {
+    std::lock_guard<std::mutex> lock(memory_registration_mutex_);
+    comm = nccl_comm_;
+  }
+  return ::c10d::retireNCCLComm(
+      getGroupUid(), reinterpret_cast<void*>(comm), device_);
 }
 
 // Point-to-Point Operations
