@@ -1387,6 +1387,31 @@ class TestSerialization(TestCase, SerializationMixin):
         buffer.seek(0)
         self.assertEqual(torch.load(buffer, weights_only=True), Shard(2))
 
+    @parametrize("weights_only", (True, False))
+    def test_load_failure_resets_map_location(self, weights_only):
+        tls = torch.serialization._serialization_tls
+        self.addCleanup(setattr, tls, "map_location", None)
+
+        checkpoint = io.BytesIO()
+        with zipfile.ZipFile(checkpoint, "w") as archive:
+            archive.writestr("archive/data.pkl", b"not a pickle")
+            archive.writestr("archive/version", "3\n")
+            archive.writestr("archive/byteorder", sys.byteorder)
+
+        map_locations = [
+            "cpu",
+            torch.device("cpu"),
+            {"cuda:0": "cpu"},
+            lambda storage, loc: storage,
+        ]
+        for map_location in map_locations:
+            with self.subTest(map_location=map_location):
+                checkpoint.seek(0)
+                with self.assertRaises(pickle.UnpicklingError):
+                    torch.load(checkpoint, map_location=map_location, weights_only=weights_only)
+                self.assertIsNone(tls.map_location)
+                self.assertEqual(torch._utils._get_restore_location("cuda:0"), "cuda:0")
+
     def test_weights_only_safe_globals_build(self):
         counter = 0
 
