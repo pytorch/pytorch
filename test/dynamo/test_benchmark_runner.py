@@ -25,7 +25,7 @@ from torch.testing._internal.common_utils import (
     TEST_CONFIG,
     TestCase,
 )
-from torch.testing._internal.inductor_utils import HAS_CUDA_AND_TRITON
+from torch.testing._internal.triton_utils import requires_cuda_and_triton
 
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -200,7 +200,7 @@ class TestHuggingFaceLLMPerformance(TestCase):
         self.assertEqual(result["dynamo_stats"], {"calls_captured": 5})
 
 
-@skipIfTorchDynamo("drives the benchmark harness, which calls set_stance")
+@skipIfTorchDynamo("exercises compiled prefill and native generation")
 class HuggingFacePrefillTestCase(TestCase):
     def setUp(self):
         super().setUp()
@@ -266,6 +266,24 @@ class HuggingFacePrefillTestCase(TestCase):
 
 
 class TestHuggingFacePrefillDevice(HuggingFacePrefillTestCase):
+    def test_prefill_retries_failed_cache_setup(self, device):
+        from transformers import StaticCache
+
+        model = self._make_model("Qwen3_5", device)
+        inputs = torch.zeros((2, 4), dtype=torch.long, device=device)
+        with (
+            mock.patch.object(
+                StaticCache,
+                "early_initialization",
+                side_effect=RuntimeError("setup failed"),
+            ),
+            self.assertRaisesRegex(RuntimeError, "setup failed"),
+        ):
+            model.prepare_for_prefill(inputs)
+        self.assertIsNone(model.cache)
+        model.prepare_for_prefill(inputs)
+        self.assertEqual(model(inputs).shape, (2, 32))
+
     def _cache_tensors(self, model):
         return [
             (layer.conv_states[0], layer.recurrent_states[0])
@@ -303,7 +321,6 @@ class TestHuggingFacePrefillDevice(HuggingFacePrefillTestCase):
             # Stop after prefill while retaining generate's full cache capacity.
             generated = native.generate(
                 **inputs,
-                max_new_tokens=benchmark.OUTPUT_LENGTH,
                 return_dict_in_generate=True,
                 stopping_criteria=StoppingCriteriaList([lambda *args, **kwargs: True]),
             )
@@ -351,7 +368,7 @@ class TestHuggingFacePrefillDevice(HuggingFacePrefillTestCase):
                             )
 
     @onlyCUDA
-    @unittest.skipIf(not HAS_CUDA_AND_TRITON, "CUDA and Triton are required")
+    @requires_cuda_and_triton
     @parametrize(
         "model_type, cudagraphs",
         [
