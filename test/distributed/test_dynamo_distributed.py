@@ -3,8 +3,10 @@ import contextlib
 import copy
 import functools
 import logging
+import os
 import random
 import re
+import tempfile
 import unittest
 from contextlib import contextmanager
 from datetime import timedelta
@@ -3165,6 +3167,91 @@ class TestNNFunctionalCompile(torch._dynamo.test_case.TestCase):
             "_all_gather_base",
             suggestion="torch.distributed.functional_collectives.all_gather_single",
         )
+
+
+@unittest.skipUnless(
+    dist.is_available() and dist.is_gloo_available(),
+    "requires distributed with gloo",
+)
+class TestDistributedAutotunePG(torch._inductor.test_case.TestCase):
+    def setUp(self):
+        super().setUp()
+        self._tmpdir = tempfile.TemporaryDirectory()
+        self._cleanup_pg()
+
+    def tearDown(self):
+        self._cleanup_pg()
+        self._tmpdir.cleanup()
+        super().tearDown()
+
+    def _cleanup_pg(self):
+        import torch._inductor.distributed_autotune as distributed_autotune
+
+        if dist.is_initialized():
+            dist.destroy_process_group()
+        distributed_autotune._AUTOTUNE_PG = None
+
+    def _init_gloo(self, name):
+        store = dist.FileStore(os.path.join(self._tmpdir.name, name), 1)
+        dist.init_process_group(backend="gloo", store=store, rank=0, world_size=1)
+
+    def _assert_pg_collectives_work(self, pg):
+        gathered = [None]
+        dist.all_gather_object(gathered, "ok", group=pg)
+        self.assertEqual(gathered, ["ok"])
+        t = torch.ones(1)
+        dist.all_reduce(t, group=pg)
+        self.assertEqual(t.item(), 1.0)
+
+    def test_autotune_pg_recreated_after_destroy_default_pg(self):
+        import torch._inductor.distributed_autotune as distributed_autotune
+
+        self.assertIsNone(distributed_autotune.get_autotune_pg())
+
+        self._init_gloo("store1")
+        pg1 = distributed_autotune.get_autotune_pg()
+        self.assertIsNotNone(pg1)
+        self.assertIs(distributed_autotune.get_autotune_pg(), pg1)
+
+        dist.destroy_process_group()
+        self.assertIsNone(distributed_autotune.get_autotune_pg())
+        self.assertIsNone(distributed_autotune._AUTOTUNE_PG)
+
+        self._init_gloo("store2")
+        pg2 = distributed_autotune.get_autotune_pg()
+        self.assertIsNotNone(pg2)
+        self.assertIsNot(pg2, pg1)
+        self.assertIs(distributed_autotune.get_autotune_pg(), pg2)
+        self._assert_pg_collectives_work(pg2)
+
+    def test_autotune_pg_recreated_after_destroy_and_reinit_directly(self):
+        import torch._inductor.distributed_autotune as distributed_autotune
+
+        self._init_gloo("store1")
+        pg1 = distributed_autotune.get_autotune_pg()
+        self.assertIsNotNone(pg1)
+
+        dist.destroy_process_group()
+        self._init_gloo("store2")
+        pg2 = distributed_autotune.get_autotune_pg()
+        self.assertIsNotNone(pg2)
+        self.assertIsNot(pg2, pg1)
+        self._assert_pg_collectives_work(pg2)
+
+    def test_autotune_pg_recreated_after_destroy_subgroup(self):
+        import torch._inductor.distributed_autotune as distributed_autotune
+
+        self._init_gloo("store1")
+        pg1 = distributed_autotune.get_autotune_pg()
+        self.assertIsNotNone(pg1)
+        self.assertIs(distributed_autotune.get_autotune_pg(), pg1)
+
+        dist.destroy_process_group(pg1)
+        pg2 = distributed_autotune.get_autotune_pg()
+        self.assertIsNotNone(pg2)
+        self.assertIsNot(pg2, pg1)
+        self.assertIs(distributed_autotune.get_autotune_pg(), pg2)
+        self._assert_pg_collectives_work(pg2)
 
 
 if __name__ == "__main__":
