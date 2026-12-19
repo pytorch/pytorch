@@ -2,6 +2,7 @@
 
 import contextlib
 import importlib.util
+import operator
 import pickle
 from io import BytesIO
 from pathlib import Path
@@ -18,9 +19,15 @@ from torch.fx._lazy_graph_module import (
 )
 from torch.fx.experimental.proxy_tensor import make_fx
 from torch.package import PackageExporter, PackageImporter
-from torch.testing._internal.common_utils import HardwareClassification, TestCase
+from torch.testing._internal.common_utils import (
+    HardwareClassification,
+    instantiate_parametrized_tests,
+    parametrize,
+    TestCase,
+)
 
 
+@instantiate_parametrized_tests
 class TestLazyGraphModule(TestCase):
     hw_classification = HardwareClassification.GENERIC
     exit_stack = None
@@ -219,6 +226,47 @@ class TestLazyGraphModule(TestCase):
         gm2 = pickle.loads(serialized)
         self.assertTrue(isinstance(gm2, _LazyGraphModule))
         self.assertTrue("sin" in gm2.code)
+
+    @parametrize("use_lazy", [False, True])
+    @parametrize("case", ["tensor_index", "slice_index", "scalar_value"])
+    def test_pickle_setitem(self, use_lazy, case):
+        def make_inputs_and_graph():
+            graph = fx.Graph()
+            h = graph.placeholder("h")
+            if case == "tensor_index":
+                idx = graph.placeholder("idx")
+                v = graph.placeholder("v")
+                graph.call_function(operator.setitem, (h, idx, v))
+                inputs = (
+                    torch.zeros(4),
+                    torch.tensor([1, 3]),
+                    torch.tensor([10.0, 20.0]),
+                )
+            elif case == "slice_index":
+                v = graph.placeholder("v")
+                graph.call_function(operator.setitem, (h, (slice(None), 0), v))
+                inputs = (torch.zeros(2, 3), torch.tensor([5.0, 6.0]))
+            else:
+                graph.call_function(operator.setitem, (h, 0, 1.0))
+                inputs = (torch.zeros(4),)
+            graph.output(h)
+            return graph, inputs
+
+        graph, inputs = make_inputs_and_graph()
+        with _use_lazy_graph_module(use_lazy):
+            gm = fx.GraphModule(torch.nn.Module(), graph)
+            gm2 = pickle.loads(pickle.dumps(gm))
+
+        gm2.graph.lint()
+        self.assertTrue(
+            any(
+                node.op == "call_function" and node.target is operator.setitem
+                for node in gm2.graph.nodes
+            )
+        )
+        orig_inputs = tuple(x.clone() for x in inputs)
+        unpickled_inputs = tuple(x.clone() for x in inputs)
+        self.assertEqual(gm2(*unpickled_inputs), gm(*orig_inputs))
 
     def test_make_graph_module(self):
         gm = fx.symbolic_trace(lambda x: x.sin())
