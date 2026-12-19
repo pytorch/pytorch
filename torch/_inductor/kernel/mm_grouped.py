@@ -7,6 +7,7 @@ import torch
 from torch._dynamo.utils import counters
 from torch._inductor.codegen.cutedsl.cutedsl_template import CuteDSLTemplate
 from torch._inductor.codegen.flydsl.flydsl_template import FlyDSLTemplate
+from torch._inductor.codegen.flydsl.flydsl_utils import is_gfx950_device
 from torch._inductor.heuristics.template.cutedsl import get_groupgemm_configs
 from torch._inductor.runtime.triton_compat import tl
 from torch._inductor.virtualized import V
@@ -157,7 +158,11 @@ def use_flydsl_grouped_mm_template(
     """Return whether grouped MM can use the FlyDSL gfx950 template."""
     if scaled:
         return False
-    if not is_nonzero or not use_flydsl_gemm_template(layout):
+    if (
+        not is_nonzero
+        or not use_flydsl_gemm_template(layout)
+        or not is_gfx950_device(layout.device)
+    ):
         return False
     if not (a_is_2d and not b_is_2d and offs is not None):
         return False
@@ -803,7 +808,11 @@ def get_flydsl_mxfp8_grouped_mm_template_kwargs(
         MXFP8_SCALE_BLOCK,
     )
 
-    if not is_nonzero or not use_flydsl_gemm_template(layout):
+    if (
+        not is_nonzero
+        or not use_flydsl_gemm_template(layout)
+        or not is_gfx950_device(layout.device)
+    ):
         return []
     if offs is None:
         return []
@@ -956,7 +965,12 @@ def get_flydsl_mxfp8_wgrad_template_kwargs(
     Group offsets must be multiples of 32 (the MX scale block); they are on the
     device, so the kernel checks them and traps on a violation, as MSLK asserts.
     """
-    if not is_nonzero or not use_flydsl_gemm_template(layout) or offs is None:
+    if (
+        not is_nonzero
+        or not use_flydsl_gemm_template(layout)
+        or not is_gfx950_device(layout.device)
+        or offs is None
+    ):
         return []
     if len(mat_a.get_size()) != 2 or len(mat_b.get_size()) != 2:
         return []
