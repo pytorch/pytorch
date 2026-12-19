@@ -6,6 +6,7 @@
 #include <ATen/native/LossMulti.h>
 #include <c10/util/irange.h>
 
+#include <limits>
 #include <utility>
 
 #ifndef AT_PER_OPERATOR_HEADERS
@@ -136,6 +137,15 @@ void multilabel_margin_loss_forward_out_cpu_template(
   is_target.zero_();
 
   if (input.numel() == 0) {
+    // No samples: sum over an empty batch is 0, mean is undefined (NaN),
+    // matching nll_loss (aten/src/ATen/native/LossNLL2d.cpp).
+    if (output.dim() == 0) {
+      if (reduction == Reduction::Mean) {
+        output.fill_(std::numeric_limits<double>::quiet_NaN());
+      } else {
+        output.zero_();
+      }
+    }
     return;
   }
 
