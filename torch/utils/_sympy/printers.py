@@ -518,7 +518,8 @@ class CppPrinter(ExprPrinter):
             return f"static_cast<{INDEX_TYPE}>({r})" if expr.is_integer else r
         else:
             # TODO: float vs double
-            return f"std::pow({base}, {float(exp)})"
+            # pyrefly: ignore [missing-attribute]
+            return f"std::pow({self._print(base)}, {float(exp)})"
 
     def _print_Rational(self, expr: sympy.Expr) -> str:
         # Uses float constants to perform FP div
