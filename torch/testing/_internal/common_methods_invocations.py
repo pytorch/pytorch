@@ -12886,10 +12886,6 @@ op_db: list[OpInfo] = [
                     supports_fwgrad_bwgrad=True,
                     rhs_make_tensor_kwargs=dict(exclude_zero=False),
                     skips=(
-                        DecorateInfo(unittest.expectedFailure,
-                                     'TestBinaryUfuncsDevice',
-                                     'test_type_promotion',
-                                     device_type='xpu'),
                         # dispatch to lazy test failed
                         DecorateInfo(unittest.expectedFailure, 'TestLazyOpInfoDevice', 'test_dispatched_to_lazy'),
                         # test error disabled since rhs non-tensor python scalar is supported
@@ -12904,10 +12900,6 @@ op_db: list[OpInfo] = [
                     supports_fwgrad_bwgrad=True,
                     rhs_make_tensor_kwargs=dict(exclude_zero=False),
                     skips=(
-                        DecorateInfo(unittest.expectedFailure,
-                                     'TestBinaryUfuncsDevice',
-                                     'test_type_promotion',
-                                     device_type='xpu'),
                         # dispatch to lazy test failed
                         DecorateInfo(unittest.expectedFailure, 'TestLazyOpInfoDevice', 'test_dispatched_to_lazy'),
                         # test error disabled since rhs non-tensor python scalar is supported
@@ -15382,7 +15374,6 @@ op_db: list[OpInfo] = [
         skips=(
             # Incorrectly attempts to use a scalar for the second argument
             DecorateInfo(unittest.expectedFailure, 'TestJit', 'test_jit_alias_remapping'),
-            DecorateInfo(unittest.expectedFailure, 'TestBinaryUfuncsDevice', 'test_type_promotion', device_type='xpu'),
         )),
     BinaryUfuncInfo(
         'maximum',
@@ -15391,10 +15382,7 @@ op_db: list[OpInfo] = [
         supports_forward_ad=True,
         supports_fwgrad_bwgrad=True,
         ref=np.maximum,
-        supports_rhs_python_scalar=False,
-        skips=(
-            DecorateInfo(unittest.expectedFailure, 'TestBinaryUfuncsDevice', 'test_type_promotion', device_type='xpu'),
-        )),
+        supports_rhs_python_scalar=False),
     BinaryUfuncInfo(
         'min',
         aliases=('minimum',),
@@ -15409,10 +15397,6 @@ op_db: list[OpInfo] = [
         skips=(
             # Incorrectly attempts to use a scalar for the second argument
             DecorateInfo(unittest.expectedFailure, 'TestJit', 'test_jit_alias_remapping'),
-            DecorateInfo(unittest.expectedFailure,
-                         'TestBinaryUfuncsDevice',
-                         'test_type_promotion',
-                         device_type='xpu'),
         )),
     BinaryUfuncInfo(
         'minimum',
@@ -15422,12 +15406,6 @@ op_db: list[OpInfo] = [
         supports_fwgrad_bwgrad=True,
         ref=np.minimum,
         supports_rhs_python_scalar=False,
-        skips=(
-            DecorateInfo(unittest.expectedFailure,
-                         'TestBinaryUfuncsDevice',
-                         'test_type_promotion',
-                         device_type='xpu'),
-        ),
     ),
     BinaryUfuncInfo('logical_and',
                     ref=np.logical_and,
