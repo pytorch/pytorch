@@ -1752,7 +1752,8 @@ class ConditionalKernelDispatchLine(WrapperLine):
 
     def codegen_fx(self, converter: FxConverter) -> FxConversionFunc:
         raise NotImplementedError(
-            "ConditionalKernelDispatchLine is not supported by the FX wrapper"
+            "ConditionalKernelDispatchLine is not supported by the FX wrapper; "
+            "set torch._inductor.config.dual_index_dtype_kernels=False"
         )
 
 
