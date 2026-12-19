@@ -88,6 +88,7 @@ from .common import (
     InplacedBuffer,
     Kernel,
     PythonPrinter,
+    WorkspaceArg,
 )
 from .multi_kernel import (
     BenchmarkedMultiKernel,
@@ -1025,6 +1026,12 @@ class SIMDKernel(Kernel[CSEVariableType], Generic[CSEVariableType]):
         for name, value in vars(self.args).items():
             if isinstance(value, (dict, list)):
                 setattr(clone.args, name, copy.copy(value))
+        # Each version allocates its own workspaces in the wrapper, so each needs its
+        # own wrapper names for them.
+        clone.args.workspace_args = [
+            dataclasses.replace(arg, outer_name=WorkspaceArg.unique_name())
+            for arg in self.args.workspace_args
+        ]
         clone.__index_dtype = index_dtype
         clone.optimization_hint_overrides = optimization_hint_overrides
         return clone
@@ -5353,18 +5360,16 @@ class SIMDScheduling(BaseScheduling):
 
         if (
             not config.dual_index_dtype_shared_body
-            # Builds several choices of the kernel, each with its own body.
+            # The build gives a multi-kernel with several variants, and
+            # make_version_from_shared_body copies a single kernel.
             or config.triton.multi_kernel
-            # Tensor descriptors and block pointers take int32 offsets only, so their
-            # code depends on the index dtype.
-            or config.triton.autotune_tensor_descriptor != "off"
+            # Block pointers take int32 offsets only, so their code reads the index
+            # dtype and the body would not be reused; this skips generating it.
             or use_block_ptr_enabled()
-            # Scans and sorts keep indices in the index dtype.
-            or kernel_features.contains_op("scan")
-            or kernel_features.contains_op("sort")
         ):
             return False
-        # Arg reductions keep indices in the index dtype too.
+        # Arg reductions read the index dtype for their indices, so the body would not
+        # be reused either.
         return not any(
             node.node is not None
             and hasattr(node.node, "get_reduction_type")
