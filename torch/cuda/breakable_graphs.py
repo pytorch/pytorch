@@ -258,7 +258,8 @@ def no_graph(
 
     During capture, a call ends the current segment and is recorded, not run;
     replay runs it between the surrounding segments with the same arguments,
-    under the grad, autocast and inference mode active at replay.
+    on the capture device and under the grad, autocast and inference mode
+    active at replay.
     Outside a breakable capture, the function is called directly (under
     :class:`torch.cuda.graph`, captured inline). ``torch.compile`` graph-breaks
     on calls. Only the function reruns on
@@ -268,8 +269,8 @@ def no_graph(
     The function must return ``None`` and write CUDA results into tensors
     allocated before the call. Replay passes each CUDA tensor argument while it
     is alive, else a plain-``Tensor`` alias of its memory that does not own it.
-    So tensors created before the capture must keep their storage allocated
-    and their metadata unchanged (no ``resize_``, ``set_``, ``.data =``, ``t_``
+    So these tensors must keep their storage allocated and their metadata
+    unchanged (no ``resize_``, ``set_``, ``.data =``, ``t_``
     or ``requires_grad_``) while the graph may be replayed, and the function must
     not keep its arguments past the call or rely on ``record_stream`` for them.
     ``check_input_liveness`` does not cover these arguments.
@@ -469,6 +470,7 @@ class BreakableCUDAGraph:
     def __init__(self) -> None:
         self._segments: list[torch.cuda.CUDAGraph | _EagerSegment] = []
         self._pool: _GraphPool | None = None
+        self._device: int | None = None
         self._captured = False
         self._capturing = False
 
@@ -486,6 +488,22 @@ class BreakableCUDAGraph:
         if pool_id is None:
             raise AssertionError("expected the captured sequence to have a pool")
         return pool_id
+
+    def pools(self) -> list[_POOL_HANDLE]:
+        r"""Return all memory pools retained by the captured segments.
+
+        Requires a successful capture that was not reset.
+        """
+        if not self._captured:
+            raise RuntimeError(
+                "Called BreakableCUDAGraph.pools() without a preceding successful "
+                "capture."
+            )
+        pools: dict[_POOL_HANDLE, None] = {}
+        for segment in self._segments:
+            if isinstance(segment, torch.cuda.CUDAGraph):
+                pools.update(dict.fromkeys(segment.pools()))
+        return list(pools)
 
     def replay(self) -> None:
         r"""Replay the captured sequence.
@@ -505,8 +523,10 @@ class BreakableCUDAGraph:
                 and segment._tracker is not None
             ):
                 segment._tracker.check_alive(segment.pools())
-        for segment in self._segments:
-            segment.replay()
+        # Graph segments replay on the capture device; run eager ones there too.
+        with torch.cuda.device(self._device):
+            for segment in self._segments:
+                segment.replay()
 
     def reset(self) -> None:
         r"""Release the captured sequence, also after a failed capture."""
@@ -516,6 +536,7 @@ class BreakableCUDAGraph:
             segment.reset()
         self._segments.clear()
         self._pool = None
+        self._device = None
         self._captured = False
 
 
@@ -820,6 +841,8 @@ class breakable_graph:
             elif graph_ctx is not None:
                 self._end_segment()
                 self._cuda_graph._pool = self._capture_pool
+                # The capture stream's context made its device current.
+                self._cuda_graph._device = torch.cuda.current_device()
                 self._cuda_graph._captured = True
                 if self._debug_log is not None:
                     self._debug_log.debug(

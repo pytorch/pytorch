@@ -101,6 +101,8 @@ class TestBreakableGraphAPI(TestCase):
             graph.replay()
         with self.assertRaisesRegex(RuntimeError, r"pool\(\) without a preceding"):
             graph.pool()
+        with self.assertRaisesRegex(RuntimeError, r"pools\(\) without a preceding"):
+            graph.pools()
         graph.reset()
 
     @parametrize("unjoined", [False, True])
@@ -550,6 +552,7 @@ class TestBreakableCUDAGraph(TestCase):
         self.assertEqual(pool[1], 0)
         segments = [g for g in graph._segments if isinstance(g, torch.cuda.CUDAGraph)]
         self.assertEqual([g.pool() for g in segments], [pool, pool])
+        self.assertEqual(graph.pools(), [pool])
         # Like CUDAGraph, capturing again requires a reset.
         with self.assertRaisesRegex(RuntimeError, "already owns a captured sequence"):
             with breakable_graph(graph):
@@ -767,6 +770,28 @@ class TestBreakableCUDAGraph(TestCase):
         x.fill_(2)
         graph.replay()
         self.assertEqual(x, torch.full_like(x, 6))
+
+    @unittest.skipIf(torch.cuda.device_count() < 2, "needs 2 GPUs")
+    def test_replay_on_capture_device(self, device):
+        devices = []
+
+        @no_graph
+        def eager(buf):
+            devices.append(torch.cuda.current_device())
+            buf.add_(1)
+
+        graph = BreakableCUDAGraph()
+        with torch.cuda.device(1):
+            x = torch.ones(8, device="cuda")
+            self.warmup(lambda: x.mul_(2))
+            with breakable_graph(graph, stream=torch.cuda.Stream()):
+                x.mul_(2)
+                eager(x)
+        x.fill_(1)
+        with torch.cuda.device(0):
+            graph.replay()
+        self.assertEqual(devices, [1])
+        self.assertEqual(x, torch.full_like(x, 3))
 
     @unittest.skipIf(torch.cuda.device_count() < 2, "needs 2 GPUs")
     def test_break_from_other_thread_does_not_create_context(self, device):
