@@ -4331,5 +4331,189 @@ class TestCollectiveQueueTimeline(TestCase):
         )
 
 
+class TestScheduleForComm(TestCase):
+    @staticmethod
+    def _make_node(name, kernel=None, deps=(), ancestors=()):
+        snode = mock.Mock(spec=BaseSchedulerNode)
+        snode.node = object() if kernel is None else kernel
+        snode.override_estimated_runtime = None
+        snode.get_name.return_value = name
+        snode.get_buffer_names.return_value = OrderedSet([name])
+        snode.get_operation_names.return_value = OrderedSet([name])
+        snode.ancestors = OrderedSet(ancestors)
+        snode.unmet_dependencies = OrderedSet(StarDep(dep, mode=None) for dep in deps)
+        return snode
+
+    @staticmethod
+    def _make_collective(name, deps=(), ancestors=()):
+        kernel = object.__new__(ir._CollectiveKernel)
+        kernel.python_kernel_name = None
+        return TestScheduleForComm._make_node(
+            name, kernel=kernel, deps=deps, ancestors=ancestors
+        )
+
+    @staticmethod
+    def _make_wait(name, deps=(), ancestors=()):
+        kernel = object.__new__(ir._WaitKernel)
+        kernel.python_kernel_name = None
+        return TestScheduleForComm._make_node(
+            name, kernel=kernel, deps=deps, ancestors=ancestors
+        )
+
+    @staticmethod
+    def _make_group(name, snodes, deps=(), ancestors=()):
+        group = object.__new__(GroupedSchedulerNode)
+        group.node = None
+        group.snodes = list(snodes)
+        group.get_name = lambda: name
+        group.get_buffer_names = lambda: OrderedSet([name])
+        group.get_operation_names = lambda: OrderedSet([name])
+        group.ancestors = OrderedSet(ancestors)
+        group.unmet_dependencies = OrderedSet(StarDep(dep, mode=None) for dep in deps)
+        return group
+
+    def test_reorder_compute_for_overlap_priority_and_budget(self):
+        # c0 has cost 10; while overlapping c0 we should pick:
+        # 1. comp_for_c1 (blocks c1 -> lowest score_0), which unblocks comp_chain
+        #    (also blocks c1) -> picked next within c0's remaining budget.
+        # 2. ind0 (does not block c1, earlier idx than ind1) -> exhausts budget.
+        # 3. w0 is ready during overlap, but waits must not be selected as
+        #    overlapping compute candidates.
+        c0 = self._make_collective("c0")
+        w0 = self._make_wait("w0", deps=["c0"], ancestors=["c0"])
+        ind0 = self._make_node("ind0")
+        ind1 = self._make_node("ind1")
+        comp_for_c1 = self._make_node("comp_for_c1")
+        comp_chain = self._make_node(
+            "comp_chain", deps=["comp_for_c1"], ancestors=["comp_for_c1"]
+        )
+        dep_on_w0 = self._make_node(
+            "dep_on_w0",
+            deps=["w0", "comp_chain"],
+            ancestors=["c0", "w0", "comp_for_c1", "comp_chain"],
+        )
+        c1 = self._make_collective(
+            "c1",
+            deps=["dep_on_w0"],
+            ancestors=["c0", "w0", "comp_for_c1", "comp_chain", "dep_on_w0"],
+        )
+        w1 = self._make_wait(
+            "w1",
+            deps=["c1"],
+            ancestors=["c0", "w0", "comp_for_c1", "comp_chain", "dep_on_w0", "c1"],
+        )
+        tail = self._make_node(
+            "tail",
+            deps=["w1", "ind0", "ind1"],
+            ancestors=[
+                "c0",
+                "w0",
+                "comp_for_c1",
+                "comp_chain",
+                "dep_on_w0",
+                "c1",
+                "w1",
+                "ind0",
+                "ind1",
+            ],
+        )
+        nodes = [c0, ind0, ind1, comp_for_c1, comp_chain, w0, dep_on_w0, c1, w1, tail]
+        costs = {
+            c0: 10.0,
+            ind0: 4.0,
+            ind1: 4.0,
+            comp_for_c1: 3.0,
+            comp_chain: 3.0,
+            w0: 0.0,
+            dep_on_w0: 2.0,
+            c1: 5.0,
+            w1: 0.0,
+            tail: 1.0,
+        }
+        with mock.patch.object(
+            comms, "estimate_op_runtime", side_effect=costs.__getitem__
+        ):
+            reordered = comms.reorder_compute_for_overlap(nodes)
+            raised = comms.raise_comms(nodes)
+            sunk = comms.sink_waits(nodes)
+
+        self.assertEqual(
+            [n.get_name() for n in reordered],
+            [
+                "c0",
+                "comp_for_c1",
+                "comp_chain",
+                "ind0",
+                "w0",
+                "dep_on_w0",
+                "c1",
+                "ind1",
+                "w1",
+                "tail",
+            ],
+        )
+        self.assertEqual(
+            [n.get_name() for n in raised],
+            [
+                "c0",
+                "comp_for_c1",
+                "comp_chain",
+                "w0",
+                "dep_on_w0",
+                "c1",
+                "ind0",
+                "ind1",
+                "w1",
+                "tail",
+            ],
+        )
+        self.assertEqual(
+            [n.get_name() for n in sunk],
+            [
+                "c0",
+                "ind0",
+                "ind1",
+                "comp_for_c1",
+                "comp_chain",
+                "w0",
+                "dep_on_w0",
+                "c1",
+                "w1",
+                "tail",
+            ],
+        )
+
+    def test_reorder_compute_for_overlap_grouped_nodes_and_zero_cost(self):
+        c0 = self._make_collective("c0")
+        w_inner = self._make_wait("w_inner")
+        wait_group = self._make_group(
+            "wait_group", [w_inner], deps=["c0"], ancestors=["c0"]
+        )
+        zero_comp = self._make_node("zero_comp")
+        comp = self._make_node("comp")
+        c_zero = self._make_collective("c_zero")
+        after_wait = self._make_node(
+            "after_wait", deps=["wait_group"], ancestors=["c0", "wait_group"]
+        )
+        nodes = [c0, wait_group, zero_comp, c_zero, comp, after_wait]
+        costs = {
+            c0: 5.0,
+            wait_group: 0.0,
+            zero_comp: 0.0,
+            c_zero: 0.0,
+            comp: 5.0,
+            after_wait: 1.0,
+        }
+        with mock.patch.object(
+            comms, "estimate_op_runtime", side_effect=costs.__getitem__
+        ):
+            reordered = comms.reorder_compute_for_overlap(nodes)
+        # c0 overlaps zero_comp (cost 0) and comp (cost 5), skipping wait_group/c_zero.
+        self.assertEqual(
+            [n.get_name() for n in reordered],
+            ["c0", "zero_comp", "comp", "c_zero", "wait_group", "after_wait"],
+        )
+
+
 if __name__ == "__main__":
     run_tests()
