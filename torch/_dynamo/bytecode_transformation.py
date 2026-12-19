@@ -1386,7 +1386,11 @@ def explicit_super(code: types.CodeType, instructions: list[Instruction]) -> Non
 
 
 def fix_extended_args(instructions: list[Instruction]) -> int:
-    """Fill in correct argvals for EXTENDED_ARG ops"""
+    """Update EXTENDED_ARG prefixes and return the number added.
+
+    Reuse existing prefixes in place and never remove them.
+    A return value of zero means the existing offsets remain valid.
+    """
     output: list[Instruction] = []
 
     def set_extended_args(*args: int) -> None:
