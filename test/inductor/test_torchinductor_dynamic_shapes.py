@@ -2278,12 +2278,7 @@ else:
         t = torch.tensor(9, device=device)
         cfn = torch.compile(fn, dynamic=True, fullgraph=True)
         with unittest.mock.patch.dict(lowerings, {op: recording_lowering}):
-            if method == "sym_ite" and device == "cpu":
-                # TODO: remove after https://github.com/pytorch/pytorch/pull/209755 is merged
-                with self.assertRaisesRegex(InductorError, "Piecewise generators"):
-                    cfn(x, t)
-            else:
-                self.assertEqual(cfn(x, t), fn(x, t))
+            self.assertEqual(cfn(x, t), fn(x, t))
         sym_types = (torch.SymInt, torch.SymFloat, torch.SymBool)
         self.assertTrue(any(isinstance(a, sym_types) for args in calls for a in args))
 
