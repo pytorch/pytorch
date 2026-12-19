@@ -38,6 +38,24 @@ struct ExtendedAllocatorConfig {
     }
   }
 
+  void getSettings(Settings& settings) const {
+    settings.emplace(
+        "device_specific_option_mb", uint64_t{device_specific_option_ / kMB});
+  }
+
+  void prepareSettings(
+      Settings& settings,
+      std::vector<SettingUpdate>& updates) {
+    const auto it = settings.find("device_specific_option_mb");
+    if (it == settings.end()) {
+      return;
+    }
+    const size_t bytes =
+        settingUnsigned(it->first, it->second, "an integer") * kMB;
+    updates.push_back([this, bytes] { device_specific_option_ = bytes; });
+    settings.erase(it);
+  }
+
  private:
   // Device-specific option, e.g., memory limit for a specific device.
   std::atomic<size_t> device_specific_option_{0};
@@ -182,15 +200,26 @@ TEST(AllocatorConfigTest, string_only_hook) {
   struct Restore {
     AcceleratorAllocatorConfig::ConfigParserHook hook =
         AcceleratorAllocatorConfig::getConfigEntryParserHook();
+    AcceleratorAllocatorConfig::DeviceSettingsHooks settings_hooks =
+        AcceleratorAllocatorConfig::getDeviceSettingsHooks();
     ~Restore() {
       AcceleratorAllocatorConfig::getMutableKeys().erase("string_only_mb");
       AcceleratorAllocatorConfig::getConfigEntryParserHook() = std::move(hook);
+      AcceleratorAllocatorConfig::getDeviceSettingsHooks() =
+          std::move(settings_hooks);
     }
   } restore;
+  ASSERT_TRUE(AcceleratorAllocatorConfig::getDeviceSettingsHooks().get);
   AcceleratorAllocatorConfig::registerDeviceConfigParserHook(
       [&seen](const std::string& env) { seen = env; }, {"string_only_mb"});
+  // The dict no longer reaches ExtendedAllocatorConfig.
+  EXPECT_FALSE(AcceleratorAllocatorConfig::getDeviceSettingsHooks().get);
+  EXPECT_EQ(getAllocatorSettingsDict().count("device_specific_option_mb"), 0u);
   setAllocatorSettings("string_only_mb:1");
   EXPECT_EQ(seen, "string_only_mb:1");
+  EXPECT_THROW(
+      setAllocatorSettingsDict({{"string_only_mb", uint64_t{1}}}),
+      c10::ValueError);
   AcceleratorAllocatorConfig::callDeviceConfigParserHook("string_only_mb:2");
   EXPECT_EQ(seen, "string_only_mb:2");
 
@@ -248,8 +277,7 @@ TEST(AllocatorConfigTest, settings_dict) {
       {{"roundup_power2_divisions", SettingDict{{uint64_t{3}, uint64_t{4}}}}},
       {{"roundup_power2_divisions",
         SettingDict{{std::string("<"), uint64_t{4}}}}},
-      // Registered by ExtendedAllocatorConfig's string-only hook.
-      {{"device_specific_option_mb", uint64_t{1}}}};
+      {{"device_specific_option_mb", uint64_t{1}}, {"unknown", true}}};
   for (const auto& settings : bad) {
     EXPECT_THROW(setAllocatorSettingsDict(settings), c10::Error);
     EXPECT_EQ(getAllocatorSettingsDict(), current);
@@ -301,5 +329,40 @@ TEST(AllocatorConfigTest, string_and_dict_checks) {
     EXPECT_FALSE(string_error.empty()) << env;
     EXPECT_EQ(string_error, dict_error) << env;
   }
+  setAllocatorSettingsDict(saved);
+}
+
+TEST(AllocatorConfigTest, device_settings_dict) {
+  const auto saved = getAllocatorSettingsDict();
+  EXPECT_EQ(
+      std::get<uint64_t>(saved.at("device_specific_option_mb")),
+      ExtendedAllocatorConfig::device_specific_option() / kMB);
+
+  setAllocatorSettingsDict({{"device_specific_option_mb", uint64_t{80}}});
+  EXPECT_EQ(ExtendedAllocatorConfig::device_specific_option(), 80 * kMB);
+  // An unknown key, found after the device option is checked, leaves it
+  // unchanged.
+  EXPECT_THROW(
+      setAllocatorSettingsDict(
+          {{"device_specific_option_mb", uint64_t{96}}, {"unknown", true}}),
+      c10::ValueError);
+  EXPECT_EQ(ExtendedAllocatorConfig::device_specific_option(), 80 * kMB);
+
+  setAllocatorSettingsDict(saved);
+  EXPECT_EQ(getAllocatorSettingsDict(), saved);
+}
+
+// PYTORCH_ALLOC_CONF is shared by every backend, so the parse at first use
+// skips keys that no config knows, and setAllocatorSettings() rejects them
+// before it applies anything.
+TEST(AllocatorConfigTest, unknown_keys) {
+  const auto saved = getAllocatorSettingsDict();
+  AcceleratorAllocatorConfig::instance().parseArgs(
+      "other_backend_option:1,max_split_size_mb:64");
+  EXPECT_EQ(AcceleratorAllocatorConfig::max_split_size(), 64 * kMB);
+  EXPECT_THROW(
+      setAllocatorSettings("max_split_size_mb:128,other_backend_option:1"),
+      c10::ValueError);
+  EXPECT_EQ(AcceleratorAllocatorConfig::max_split_size(), 64 * kMB);
   setAllocatorSettingsDict(saved);
 }
