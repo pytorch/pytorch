@@ -1597,15 +1597,16 @@ class Tensor(torch._C.TensorBase):
         of the current tensor to be exported to other libraries.
 
         This function will be called from the `from_dlpack` method
-        of the library that will consume the capsule. `from_dlpack` passes the current
-        stream to this method as part of the specification.
+        of the library that will consume the capsule. For CUDA tensors,
+        `from_dlpack` passes the current stream of the tensor's device.
+        The tensor's device does not have to be the current CUDA device.
 
         Args:
             stream (integer or None): An optional Python integer representing a
-                pointer to a CUDA stream. The current stream is synchronized with
-                this stream before the capsule is created, and since the capsule
-                shares its storage with the tensor this makes it safe to access from
-                both streams.  If -1 is passed then no synchronization is performed.
+                pointer to a CUDA stream on the tensor's device. The consumer
+                stream waits for work already queued on the current stream of the
+                tensor's device before accessing the shared storage. If -1 is
+                passed then no synchronization is performed.
                 If 1 (on CUDA) or 0 (on ROCM) then the default stream is used for
                 synchronization. This API intentionally slightly deviates from the DLPack
                 guidance: the default stream is -1 (stream-preserving; no cross-stream sync),
@@ -1654,18 +1655,6 @@ class Tensor(torch._C.TensorBase):
                 "Can't export tensors with layout other than torch.strided"
             )
 
-        # CUDA stream synchronization below uses the current CUDA device,
-        # rather than the device of the tensor being exported.
-        if (
-            self.device.type == "cuda"
-            and self.device.index != torch.cuda.current_device()
-        ):
-            raise BufferError(
-                "Can't export tensors on a different CUDA device index. "
-                f"Expected: {self.device.index}. "
-                f"Current device: {torch.cuda.current_device()}."
-            )
-
         if stream is not None and type(stream) is not int:
             # Stream pointers in CUDA/ROCm are uniquely numbered and can
             # be retrieved from their integer value.
@@ -1678,7 +1667,7 @@ class Tensor(torch._C.TensorBase):
             is_cuda = not is_rocm
 
             if stream is None or (is_rocm and stream == 0) or (is_cuda and stream == 1):
-                stream = torch.cuda.default_stream()
+                stream = torch.cuda.default_stream(self.device)
             else:
                 if is_cuda and stream == 2:
                     raise BufferError("per-thread default stream is not supported.")
@@ -1691,10 +1680,10 @@ class Tensor(torch._C.TensorBase):
                         f"unsupported stream on {device_str}: {stream}."
                     )
 
-                stream = torch.cuda.ExternalStream(stream)
+                stream = torch.cuda.ExternalStream(stream, device=self.device)
 
-            # Only synchronize on different streams
-            current_stream = torch.cuda.current_stream()
+            # Both producer and consumer streams belong to the tensor's CUDA device.
+            current_stream = torch.cuda.current_stream(self.device)
             if stream != current_stream:
                 event = torch.cuda.Event()
                 event.record(current_stream)

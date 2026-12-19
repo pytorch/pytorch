@@ -104,7 +104,7 @@ def launch_cutedsl_kernel(
     info.check_call(name, args.keys())
     runtime_args, constant_args = info.split_args(name, args)
     device = _launch_device(name, runtime_args.values())
-    # Everything runs under the tensors' device: DLPack export requires it.
+    # Make the tensors' device current for the CuTeDSL launch.
     with torch.cuda.device(device):
         if stream is None:
             cu_stream = current_stream(device.index)
