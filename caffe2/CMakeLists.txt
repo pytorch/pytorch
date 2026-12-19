@@ -1004,6 +1004,16 @@ elseif(USE_CUDA)
   endif()
   torch_compile_options(torch_cuda)  # see cmake/public/utils.cmake
   target_compile_definitions(torch_cuda PRIVATE USE_CUDA)
+  if(CUDA_VERSION VERSION_GREATER_EQUAL 12.8 AND
+      CUDA_NVCC_FLAGS MATCHES "code=sm_12[01][af]")
+    target_compile_definitions(torch_cuda PRIVATE AT_CUDA_MXFP4_SM12X_ENABLED)
+    if(CUDA_NVCC_FLAGS MATCHES "code=sm_120[af]")
+      target_compile_definitions(torch_cuda PRIVATE AT_CUDA_MXFP4_SM120_ENABLED)
+    endif()
+    if(CUDA_NVCC_FLAGS MATCHES "code=sm_121[af]|code=sm_120f")
+      target_compile_definitions(torch_cuda PRIVATE AT_CUDA_MXFP4_SM121_ENABLED)
+    endif()
+  endif()
 
   # native-AOT: embed the AOT-exported DSL kernels into torch_cuda. ONE include and no
   # logic here: tools/native_aot/gen_aot_lib.py decides everything and emits this file.
