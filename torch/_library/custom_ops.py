@@ -286,6 +286,15 @@ def custom_op(
     return inner(fn)
 
 
+_CUSTOM_OP_DEF_SIGNATURE = inspect.Signature(
+    [
+        inspect.Parameter("args", inspect.Parameter.VAR_POSITIONAL),
+        inspect.Parameter("kwargs", inspect.Parameter.VAR_KEYWORD),
+    ]
+)
+_CUSTOM_OP_DEF_CALL = property(operator.attrgetter("_opoverload._op"))
+
+
 class CustomOpDef:
     """CustomOpDef is a wrapper around a function that turns it into a custom op.
 
@@ -311,13 +320,11 @@ class CustomOpDef:
         self._tags = _normalize_tags(tags)
 
         self._init_fn = fn
-        # Older Pythons' inspect.signature can't read the property __call__.
-        self.__signature__ = inspect.Signature(
-            [
-                inspect.Parameter("args", inspect.Parameter.VAR_POSITIONAL),
-                inspect.Parameter("kwargs", inspect.Parameter.VAR_KEYWORD),
-            ]
-        )
+        # Without PyObject dispatch, _opoverload._op is a pybind11 builtin with
+        # no __text_signature__, so inspect.signature(op) raises ValueError.
+        # Keep this on the instance so inspect.signature(CustomOpDef) still
+        # reflects __init__.
+        self.__signature__ = _CUSTOM_OP_DEF_SIGNATURE
         # Runs instead of a kernel disabled with set_kernel_enabled. The lambda
         # keeps _disable_dynamo from unwrapping fn or setting attributes on it.
         self._init_fn_without_dynamo: Callable[..., object] = torch._disable_dynamo(
@@ -966,7 +973,7 @@ class CustomOpDef:
         # OpOverload.__call__ only calls _op; TorchBindOpOverload's doesn't (see
         # _TorchBindCustomOpDef). Dynamo traces the call as a call to the
         # OpOverload (see UserDefinedObjectVariable.call_function).
-        __call__ = property(operator.attrgetter("_opoverload._op"))
+        __call__ = _CUSTOM_OP_DEF_CALL
 
     def register_vmap(
         self,

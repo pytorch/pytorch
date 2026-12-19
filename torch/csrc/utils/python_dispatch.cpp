@@ -258,9 +258,9 @@ class PythonKernelHolder : public c10::OperatorKernel {
 };
 
 // Bumps a mutated Tensor's version counter, as torch.autograd.graph.
-// increment_version does: inference tensors don't have one.
+// increment_version does: undefined and inference tensors don't have one.
 static void bump_mutated_version(const at::Tensor& t) {
-  if (!t.is_inference()) {
+  if (t.defined() && !t.is_inference()) {
     torch::autograd::impl::bump_version(t);
   }
 }
