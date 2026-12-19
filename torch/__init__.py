@@ -216,6 +216,7 @@ if sys.platform == "win32":
         )
         py_root_bin_path = os.path.join(sys.exec_prefix, "bin")
         cudnn_dll_path = th_dll_path
+        nvrtc_dll_path = th_dll_path
         if cuda_version:
             try:
                 # CUDA Pathfinder locates and loads the CUDA runtime DLLs installed
@@ -239,6 +240,8 @@ if sys.platform == "win32":
                         loaded = load_nvidia_dynamic_lib(lib)
                         if lib == "cudnn" and loaded.abs_path:
                             cudnn_dll_path = os.path.dirname(loaded.abs_path)
+                        if lib == "nvrtc" and loaded.abs_path:
+                            nvrtc_dll_path = os.path.dirname(loaded.abs_path)
                     except Exception:
                         warnings.warn(
                             f"cuda-pathfinder is unable to find {lib} lib in the current python environment or sys PATH variable",
@@ -327,7 +330,12 @@ if sys.platform == "win32":
         # cudnn64_9.dll comes from (cuda-pathfinder's, else torch\lib) so a missing
         # or different cuDNN on PATH is never used.
         kernel32.LoadLibraryExW.restype = ctypes.c_void_p
-        for dll in glob.glob(os.path.join(cudnn_dll_path, "cudnn*.dll")):
+        preload_dlls = glob.glob(os.path.join(cudnn_dll_path, "cudnn*.dll"))
+        if cuda_version:
+            preload_dlls += glob.glob(
+                os.path.join(nvrtc_dll_path, "nvrtc-builtins64_[0-9][0-9][0-9].dll")
+            )
+        for dll in preload_dlls:
             if kernel32.LoadLibraryExW(dll, None, 0x00001100) is None:
                 err = ctypes.WinError(ctypes.get_last_error()).strerror
                 warnings.warn(f'Failed to preload "{dll}": {err}', stacklevel=2)
