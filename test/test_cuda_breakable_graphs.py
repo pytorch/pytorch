@@ -627,10 +627,11 @@ class TestBreakableCUDAGraph(TestCase):
             "capture_error_mode": "thread_local",
             "enable_annotations": False,
             "annotation_config": None,
-            "check_input_liveness": True,
         }
         for call in graph_init.call_args_list:
             self.assertEqual({k: call.kwargs[k] for k in options}, options)
+            # One tracker spans the capture instead.
+            self.assertNotIn("check_input_liveness", call.kwargs)
 
     def test_breaks_do_not_synchronize(self, device):
         x = torch.ones(8, device=device)
@@ -663,11 +664,10 @@ class TestBreakableCUDAGraph(TestCase):
 
         with breakable_graph(graph, check_input_liveness=True):
             y_ptr = fn()
-        segments = [g for g in graph._segments if isinstance(g, torch.cuda.CUDAGraph)]
-        # y comes from the first segment, so the second does not track it as an
-        # input that must stay alive.
-        self.assertIn(x.data_ptr(), segments[0]._tracker._external_inputs)
-        self.assertNotIn(y_ptr, segments[1]._tracker._external_inputs)
+        # y comes from the first segment, so it is internal to the capture, not
+        # an input that must stay alive.
+        self.assertIn(x.data_ptr(), graph._tracker._external_inputs)
+        self.assertNotIn(y_ptr, graph._tracker._external_inputs)
         out.zero_()
         graph.replay()
         self.assertEqual(out, torch.full_like(out, 3))
@@ -685,12 +685,7 @@ class TestBreakableCUDAGraph(TestCase):
         with breakable_graph(graph, check_input_liveness=check_input_liveness):
             with Mode():
                 x.add_(1)
-                if check_input_liveness:
-                    # Ending the segment would pop Mode instead of the tracker.
-                    with self.assertRaisesRegex(RuntimeError, "must not span"):
-                        force_no_graph()
-                else:
-                    force_no_graph()
+                force_no_graph()
                 x.mul_(2)
             force_no_graph()
             x.add_(1)
@@ -723,6 +718,30 @@ class TestBreakableCUDAGraph(TestCase):
         with self.assertRaisesRegex(RuntimeError, "dead tensor"):
             graph.replay()
         # Checked up front, like CUDAGraph.replay.
+        self.assertEqual(calls, [])
+
+    @parametrize("freed_by_eager_step", [False, True])
+    def test_dead_eager_argument_detected(self, device, freed_by_eager_step):
+        holder = [torch.ones(8, device=device)]
+        calls = []
+
+        @no_graph
+        def drop():
+            if freed_by_eager_step:
+                holder.clear()
+
+        @no_graph
+        def eager(buf):
+            calls.append(None)
+
+        graph = BreakableCUDAGraph()
+        with breakable_graph(graph, check_input_liveness=True):
+            drop()
+            eager(holder[0])
+        if not freed_by_eager_step:
+            holder.clear()
+        with self.assertRaisesRegex(RuntimeError, "dead tensor"):
+            graph.replay()
         self.assertEqual(calls, [])
 
     def test_compile_graph_breaks(self, device):
@@ -1126,7 +1145,7 @@ class TestBreakableCUDAGraph(TestCase):
                     force_no_graph()
         except torch.AcceleratorError as e:
             self.assertIn("side stream was not joined", e.__notes__[0])
-            # Even while the traceback keeps the failed segment alive, its
+            # Even while the traceback keeps the failed capture alive, its
             # liveness tracker is no longer pushed.
             self.assertIsNone(torch.utils._python_dispatch._get_current_dispatch_mode())
         else:
