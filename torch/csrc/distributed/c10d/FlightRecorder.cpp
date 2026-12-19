@@ -1,8 +1,177 @@
 #include <c10/util/FileSystem.h>
+#include <c10/util/error.h>
+#include <fcntl.h>
+#include <sys/stat.h>
 #include <torch/csrc/distributed/c10d/FlightRecorderDetail.hpp>
+#include <algorithm>
+#include <atomic>
+#include <cerrno>
+#include <chrono>
+#include <cstdint>
 #include <fstream>
+#ifdef _WIN32
+#include <io.h>
+#include <process.h>
+#else
+#include <unistd.h>
+#endif
 
 namespace c10d {
+
+namespace {
+namespace fs = c10::filesystem;
+
+bool writeTraceFile(const std::string& path, const std::string& trace) {
+  std::ofstream file(path, std::ios::binary);
+  if (!file.is_open()) {
+    LOG(ERROR) << "Error opening file for writing Flight Recorder debug info: "
+               << path;
+    return false;
+  }
+  file.write(trace.data(), static_cast<std::streamsize>(trace.size()));
+  file.close();
+  if (file.fail()) {
+    LOG(ERROR) << "Error writing Flight Recorder debug info to file: " << path;
+    return false;
+  }
+  return true;
+}
+
+bool writeAllFd(int fd, const std::string& data) {
+  for (size_t off = 0; off < data.size();) {
+    const size_t chunk = std::min<size_t>(data.size() - off, 1u << 30);
+#ifdef _WIN32
+    const auto n =
+        _write(fd, data.data() + off, static_cast<unsigned int>(chunk));
+#else
+    const auto n = ::write(fd, data.data() + off, chunk);
+#endif
+    if (n <= 0) {
+      if (n < 0 && errno == EINTR) {
+        continue;
+      }
+      if (n == 0) {
+        errno = EIO;
+      }
+      return false;
+    }
+    off += static_cast<size_t>(n);
+  }
+  return true;
+}
+
+enum class AtomicWriteResult {
+  kWritten,
+  kFallbackDirect,
+  kFailed,
+};
+
+AtomicWriteResult writeTraceFileAtomic(
+    const fs::path& target,
+    const std::string& trace,
+    int existing_mode) {
+  static std::atomic<uint64_t> tmp_count{0};
+#ifdef _WIN32
+  const auto pid = _getpid();
+#else
+  const auto pid = ::getpid();
+#endif
+  const auto nonce = static_cast<uint64_t>(
+      std::chrono::steady_clock::now().time_since_epoch().count());
+  const auto dir = target.parent_path();
+  const auto base = target.filename().string();
+#ifdef _WIN32
+  (void)existing_mode;
+#endif
+  fs::path tmp;
+  int fd = -1;
+  for (int i = 0; i < 8; ++i) {
+    tmp = dir /
+        c10::str(
+              ".",
+              base,
+              ".",
+              pid,
+              ".",
+              nonce ^ tmp_count.fetch_add(1, std::memory_order_relaxed),
+              ".tmp");
+    const auto tmp_str = tmp.string();
+#ifdef _WIN32
+    fd = _open(
+        tmp_str.c_str(),
+        _O_WRONLY | _O_CREAT | _O_EXCL | _O_BINARY | _O_NOINHERIT,
+        _S_IREAD | _S_IWRITE);
+#else
+    int flags = O_WRONLY | O_CREAT | O_EXCL;
+#ifdef O_NOFOLLOW
+    flags |= O_NOFOLLOW;
+#endif
+#ifdef O_CLOEXEC
+    flags |= O_CLOEXEC;
+#endif
+    const mode_t create_mode =
+        existing_mode >= 0 ? static_cast<mode_t>(existing_mode) : 0666;
+    fd = ::open(tmp_str.c_str(), flags, create_mode);
+#endif
+    if (fd >= 0) {
+#ifndef _WIN32
+      if (existing_mode >= 0) {
+        // Restore exact permission bits of an existing target despite umask.
+        (void)::fchmod(fd, create_mode);
+      }
+#endif
+      break;
+    }
+    if (errno != EEXIST) {
+      break;
+    }
+  }
+  if (fd < 0) {
+    const int open_err = errno;
+    LOG(INFO) << "Unable to create temp file for Flight Recorder debug info "
+              << target.string() << ": " << c10::utils::str_error(open_err)
+              << "; falling back to direct write";
+    return AtomicWriteResult::kFallbackDirect;
+  }
+  const bool wrote = writeAllFd(fd, trace);
+  const int write_err = wrote ? 0 : errno;
+#ifdef _WIN32
+  const int close_rc = _close(fd);
+#else
+  const int close_rc = ::close(fd);
+#endif
+  const int close_err = close_rc == 0 ? 0 : errno;
+  if (!wrote || close_rc != 0) {
+    std::error_code remove_ec;
+    fs::remove(tmp, remove_ec);
+    // Do not fall back to a truncating direct write on I/O or ENOSPC errors:
+    // keep any previous complete trace at `target` intact.
+    LOG(ERROR) << "Error writing temp Flight Recorder debug info for "
+               << target.string() << ": "
+               << c10::utils::str_error(wrote ? close_err : write_err);
+    return AtomicWriteResult::kFailed;
+  }
+  // Rename replaces `target` atomically against process kills/crashes; we omit
+  // fsync to keep the abort/watchdog dump path bounded on network filesystems.
+  std::error_code rename_ec;
+  fs::rename(tmp, target, rename_ec);
+  if (rename_ec) {
+    std::error_code remove_ec;
+    fs::remove(tmp, remove_ec);
+    if (rename_ec == std::errc::no_space_on_device ||
+        rename_ec == std::errc::io_error) {
+      LOG(ERROR) << "Error renaming Flight Recorder debug info " << tmp.string()
+                 << " to " << target.string() << ": " << rename_ec.message();
+      return AtomicWriteResult::kFailed;
+    }
+    LOG(INFO) << "Unable to rename Flight Recorder debug info " << tmp.string()
+              << " to " << target.string() << ": " << rename_ec.message()
+              << "; falling back to direct write";
+    return AtomicWriteResult::kFallbackDirect;
+  }
+  return AtomicWriteResult::kWritten;
+}
+} // namespace
 
 void DebugInfoWriter::write(const std::string& trace) {
   std::string filename = filename_;
@@ -12,32 +181,37 @@ void DebugInfoWriter::write(const std::string& trace) {
   } else {
     LOG(INFO) << "Writing Flight Recorder debug info to a static file name";
   }
-  // Open a file for writing. The ios::binary flag is used to write data as
-  // binary.
-  std::ofstream file(filename, std::ios::binary);
-
-  // Check if the file was opened successfully.
-  if (!file.is_open()) {
-    LOG(ERROR) << "Error opening file for writing Flight Recorder debug info: "
-               << filename;
+  if (filename.empty()) {
+    LOG(ERROR)
+        << "Error opening file for writing Flight Recorder debug info: empty filename";
     return;
   }
-
-  if (!file.write(trace.data(), static_cast<std::streamsize>(trace.size()))) {
-    const auto bad = file.bad();
-    LOG(ERROR) << "Error writing Flight Recorder debug info to file: "
-               << filename << " bad bit: " << bad;
+  // Atomic replace only for regular or absent targets; write symlinks, pipes,
+  // devices, or targets that failed stat directly rather than replacing them.
+  const fs::path target(filename);
+  std::error_code status_ec;
+  const auto status = fs::symlink_status(target, status_ec);
+  if (status.type() != fs::file_type::regular &&
+      status.type() != fs::file_type::not_found) {
+    if (writeTraceFile(filename, trace)) {
+      LOG(INFO) << "Finished writing Flight Recorder debug info to "
+                << filename;
+    }
     return;
   }
-
-  // Flush the buffer to ensure data is written to the file
-  file.flush();
-  if (file.bad()) {
-    LOG(ERROR) << "Error flushing Flight Recorder debug info: " << filename;
-    return;
+  int existing_mode = -1;
+#ifndef _WIN32
+  if (status.type() == fs::file_type::regular &&
+      status.permissions() != fs::perms::unknown) {
+    existing_mode = static_cast<int>(status.permissions() & fs::perms::all);
   }
-
-  LOG(INFO) << "Finished writing Flight Recorder debug info to " << filename;
+#endif
+  const auto res = writeTraceFileAtomic(target, trace, existing_mode);
+  if (res == AtomicWriteResult::kWritten ||
+      (res == AtomicWriteResult::kFallbackDirect &&
+       writeTraceFile(filename, trace))) {
+    LOG(INFO) << "Finished writing Flight Recorder debug info to " << filename;
+  }
 }
 
 DebugInfoWriter& DebugInfoWriter::getWriter(int rank) {
