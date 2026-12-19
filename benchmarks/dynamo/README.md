@@ -140,8 +140,10 @@ Prefill and decode require `--inference` and a backend. They reject `--amp`,
 `--dynamic-batch-only`, `--dynamic-shapes`, `--enable-activation-checkpointing`,
 `--export`, `--export-aot-inductor`, `--export-nativert`, `--find-batch-sizes`,
 `--fsdp`, `--multiprocess`, `--optimus`, `--quantization`,
-`--recompile-profiler`, `--tolerance`,
+`--randomize-input`, `--recompile-profiler`, `--tolerance`,
 `--trace-on-xla`, `--unbacked-batch-only`, and `--xla`.
+Use one unindexed device per run (for example, `-dcuda` or `-dcpu`) so
+the timer synchronizes the device running the request.
 
 CSV `abs_latency` and `eager_latency` are milliseconds for all
 `--iterations-per-run` requests. Prefill reports `input_tokens_per_second` and
@@ -151,4 +153,6 @@ each mode and input size to its own file. Default output and profiler trace
 names get a `_prefill` or `_decode` suffix.
 
 With `--log-operator-inputs`, use a separate output directory for each mode and
-input size. Operator logs are named by model, and existing logs are skipped.
+input size. Operator logs are named by model and written next to the resolved
+CSV, including when using a relative `--output` or `--output-directory`.
+Existing logs are skipped.
