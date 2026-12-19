@@ -1157,7 +1157,13 @@ def forward(self, arg0_1, arg1_1, arg2_1, arg3_1, arg4_1):
 
     @supported_platform
     @common_utils.parametrize(
-        "layout", ["head_stride_one", "transposed_bh", "mismatched_full"]
+        "layout",
+        [
+            "head_stride_one",
+            "transposed_bh",
+            "head_stride_one_strided_last",
+            "mismatched_full",
+        ],
     )
     def test_block_mask_non_contiguous_strides(self, device, layout):
         offsets = torch.arange(B, device=device) * 300
@@ -1170,17 +1176,27 @@ def forward(self, arg0_1, arg1_1, arg2_1, arg3_1, arg4_1):
                 return t.movedim(1, -1).contiguous().movedim(-1, 1)
             if kind == "transposed_bh":
                 return t.transpose(0, 1).contiguous().transpose(0, 1)
+            if kind == "head_stride_one_strided_last":
+                # For a single mask head, strides (2n, 1, 2n, 2) for indices of
+                # size (B, 1, 1, n): require_stride1 and stride-order checks
+                # accept them, but the last stride is 2.
+                shape = (*t.shape[:1], *t.shape[2:], 2, t.shape[1])
+                buf = torch.full(shape, 999999, dtype=t.dtype, device=t.device)
+                out = buf.select(-2, 0).movedim(-1, 1)
+                out.copy_(t)
+                return out
             return t
 
         # create_block_mask yields no full blocks for Q_LEN=1, so build a mask with
         # one partial block per batch and per-batch varying full blocks after it.
         n = S // 128
         first = offsets // 128
+        mask_H = 1 if layout == "head_stride_one_strided_last" else Hq
 
         def to_blocks(sel):
-            num = sel.sum(-1, dtype=torch.int32)[:, None, None].expand(B, Hq, 1)
+            num = sel.sum(-1, dtype=torch.int32)[:, None, None].expand(B, mask_H, 1)
             idx = torch.argsort(~sel, dim=-1, stable=True).to(torch.int32)
-            idx = idx[:, None, None].expand(B, Hq, 1, n)
+            idx = idx[:, None, None].expand(B, mask_H, 1, n)
             return num.contiguous(), idx.contiguous()
 
         blk = torch.arange(n, device=device)[None]
