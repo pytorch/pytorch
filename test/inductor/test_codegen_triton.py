@@ -283,7 +283,7 @@ class TestCodegenTriton(InductorTestCase):
         kernel = SimpleNamespace(
             current_node=None,
             create_cse_var=CSEVariable,
-            mark_body_not_reusable_for_int64=reasons.append,
+            mark_body_not_reusable=reasons.append,
         )
         with V.set_kernel_handler(kernel):
             cse = CSE()
@@ -314,7 +314,7 @@ class TestCodegenTriton(InductorTestCase):
             compute=IndentedBuffer(),
             current_node=None,
             create_cse_var=CSEVariable,
-            mark_body_not_reusable_for_int64=reasons.append,
+            mark_body_not_reusable=reasons.append,
             record_op_trace=Mock(),
         )
         index = CSEVariable("idx", ValueRanges.unknown(), torch.int32, ("XBLOCK",))
