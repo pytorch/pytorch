@@ -2236,7 +2236,7 @@ class graph:
         self._enable_annotations = enable_annotations
         self.check_input_liveness = check_input_liveness
 
-    def __enter__(self) -> None:
+    def _free_memory(self) -> None:
         # Free as much memory as we can for the graph
         torch.cuda.synchronize()
 
@@ -2251,6 +2251,9 @@ class graph:
         torch.cuda.empty_cache()
         # pyrefly: ignore [missing-attribute]
         torch._C._host_emptyCache()
+
+    def __enter__(self) -> None:
+        self._free_memory()
 
         # Pick the annotation backend before capture_begin, so that failing to obtain CUPTI
         # raises without a capture already underway.

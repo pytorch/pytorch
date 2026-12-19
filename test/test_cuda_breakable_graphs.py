@@ -608,7 +608,11 @@ class TestBreakableCUDAGraph(TestCase):
         x = torch.ones(8, device=device)
         self.warmup(lambda: x.add_(1))
         stream = torch.cuda.Stream()
-        with patch.object(torch.cuda, "graph", wraps=torch.cuda.graph) as graph_cls:
+        init = torch.cuda.graph.__init__
+        # Patching __init__ also covers the subclass used after breaks.
+        with patch.object(
+            torch.cuda.graph, "__init__", autospec=True, side_effect=init
+        ) as graph_init:
             with breakable_graph(
                 BreakableCUDAGraph(),
                 stream=stream,
@@ -618,15 +622,33 @@ class TestBreakableCUDAGraph(TestCase):
                 x.add_(1)
                 force_no_graph()
                 x.mul_(2)
-        self.assertEqual(graph_cls.call_count, 2)
+        self.assertEqual(graph_init.call_count, 2)
         options = {
             "capture_error_mode": "thread_local",
             "enable_annotations": False,
             "annotation_config": None,
             "check_input_liveness": True,
         }
-        for call in graph_cls.call_args_list:
+        for call in graph_init.call_args_list:
             self.assertEqual({k: call.kwargs[k] for k in options}, options)
+
+    def test_breaks_do_not_synchronize(self, device):
+        x = torch.ones(8, device=device)
+        self.warmup(lambda: x.add_(1))
+        cuda = torch.cuda
+        with (
+            patch.object(cuda, "synchronize", wraps=cuda.synchronize) as sync,
+            patch.object(cuda, "empty_cache", wraps=cuda.empty_cache) as empty,
+        ):
+            with breakable_graph(BreakableCUDAGraph()):
+                x.add_(1)
+                force_no_graph()
+                x.mul_(2)
+                force_no_graph()
+                x.add_(1)
+        # Only the first segment frees memory, like a single torch.cuda.graph.
+        self.assertEqual(sync.call_count, 1)
+        self.assertEqual(empty.call_count, 1)
 
     def test_input_liveness_across_breaks(self, device):
         x = torch.ones(8, device=device)
@@ -921,24 +943,16 @@ class TestBreakableCUDAGraph(TestCase):
     def test_later_segment_start_failure(self, device):
         x = torch.ones(8, device=device)
         self.warmup(lambda: x.add_(1))
-        real_graph = torch.cuda.graph
-        failing = Mock()
-        failing.__enter__ = Mock(side_effect=RuntimeError("failed entry"))
-        calls = []
-
-        def make(*args, **kwargs):
-            # The first segment is real; the one after the break fails to start.
-            calls.append(None)
-            return real_graph(*args, **kwargs) if len(calls) == 1 else failing
-
         graph = BreakableCUDAGraph()
         stream = torch.cuda.Stream()
-        with patch.object(torch.cuda, "graph", side_effect=make):
+        # The first segment is real; the one after the break fails to start.
+        failing = Mock(side_effect=RuntimeError("failed entry"))
+        with patch.object(breakable_graphs._SegmentGraph, "__enter__", failing):
             with self.assertRaisesRegex(RuntimeError, "failed entry"):
                 with breakable_graph(graph, stream=stream):
                     x.add_(1)
                     force_no_graph()
-        self.assertEqual(len(calls), 2)
+        failing.assert_called_once()
         self.assertFalse(_is_in_breakable_graph())
         with torch.cuda.stream(stream):
             self.assertFalse(torch.cuda.is_current_stream_capturing())
