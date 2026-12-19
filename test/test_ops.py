@@ -49,6 +49,7 @@ from torch.testing._internal.common_dtype import (
     all_types_and_complex_and,
     floating_and_complex_types_and,
     highest_precision_float,
+    integral_types,
     integral_types_and,
 )
 from torch.testing._internal.common_methods_invocations import (
@@ -473,6 +474,29 @@ class TestCommon(TestCase):
                 self.compare_with_reference(
                     op, op.ref, sample_input, exact_dtype=(dtype is not torch.long)
                 )
+
+    @ops(
+        [
+            op
+            for op in op_db
+            if op.name in ("bitwise_left_shift", "bitwise_right_shift")
+        ],
+        allowed_dtypes=integral_types(),
+    )
+    def test_shift_out_of_range(self, device, dtype, op):
+        info = torch.iinfo(dtype)
+        x = torch.tensor([info.min, info.max], device=device, dtype=dtype)
+        self.assertEqual(op(x, 0), x)
+        self.assertEqual(op(x, info.bits - 1), op(x.cpu(), info.bits - 1))
+
+        shifts = [info.bits, info.bits + 1, 100]
+        if dtype.is_signed:
+            shifts += [-100, -1]
+        expected = torch.zeros_like(x)
+        if op.name == "bitwise_right_shift" and dtype.is_signed:
+            expected[0] = -1
+        for shift in shifts:
+            self.assertEqual(op(x, shift), expected, msg=f"shift={shift}")
 
     @dtypes(torch.float32)
     @parametrize("sign", [-1, 1])
