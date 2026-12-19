@@ -15,6 +15,7 @@ import traceback
 import types
 import unittest
 import warnings
+import weakref
 from pathlib import Path
 from typing import Any, cast
 from unittest import mock
@@ -23,7 +24,12 @@ import torch
 import torch.nn as nn
 import torch.utils.cpp_extension
 import torch.utils.data
-from torch._utils import try_import
+from torch._utils import (
+    _format_lazy_call_stack,
+    _get_lazy_call_stack,
+    _LazySeedTracker,
+    try_import,
+)
 from torch._utils_internal import deprecated
 from torch.testing._internal.common_device_type import (
     deviceCountAtLeast,
@@ -34,10 +40,12 @@ from torch.testing._internal.common_device_type import (
 )
 from torch.testing._internal.common_methods_invocations import op_db
 from torch.testing._internal.common_utils import (  # type: ignore[attr-defined]
+    instantiate_parametrized_tests,
     IS_FBCODE,
     IS_SANDCASTLE,
     IS_WINDOWS,
     load_tests,
+    parametrize,
     skipIfTorchDynamo,
     TEST_WITH_ASAN,
 )
@@ -1571,6 +1579,152 @@ class TestTryImport(TestCase):
     def test_import_missing(self):
         missing_module = try_import("missing_module")
         self.assertIsNone(missing_module)
+
+
+@instantiate_parametrized_tests
+class TestLazyCallStack(TestCase):
+    @parametrize("backend_name", ("cuda", "mtia", "xpu"))
+    def test_stack_formatting_is_deferred(self, backend_name):
+        backend = getattr(torch, backend_name)
+        seed_module = sys.modules[backend.manual_seed_all.__module__]
+        callback_error = RuntimeError("callback failed")
+        filename = f"/nonexistent/{backend_name}_lazy_call_test.py"
+        source = "def queue_seed(): manual_seed_all(42)\n"
+        loader = mock.Mock()
+        loader.get_source.return_value = source
+        spec_loader = mock.PropertyMock(return_value=loader)
+        device_count = mock.Mock(side_effect=callback_error, return_value=0)
+        formatter = mock.Mock(wraps=_format_lazy_call_stack)
+
+        class ModuleSpec:
+            name = "lazy_call_test"
+            loader = spec_loader
+
+        namespace: dict[str, Any] = {
+            "__name__": ModuleSpec.name,
+            "__spec__": ModuleSpec(),
+            "manual_seed_all": backend.manual_seed_all,
+        }
+        exec(compile(source, filename, "exec"), namespace)
+
+        with (
+            mock.patch.object(backend, "_initialized", False),
+            mock.patch.object(backend, "_queued_calls", []),
+            mock.patch.object(backend, "_lazy_seed_tracker", _LazySeedTracker()),
+            mock.patch.object(backend, "_is_in_bad_fork", return_value=False),
+            mock.patch.object(backend, "_is_compiled", return_value=True, create=True),
+            mock.patch.object(backend, "is_fbcode", return_value=False, create=True),
+            mock.patch.object(torch.cuda, "_cudart", object()),
+            mock.patch.object(
+                torch._C, "_cuda_getDeviceCount", return_value=0, create=True
+            ),
+            mock.patch.object(torch._C, f"_{backend_name}_init", create=True),
+            mock.patch.object(seed_module, "device_count", device_count),
+            mock.patch.object(backend, "_format_lazy_call_stack", formatter),
+        ):
+            namespace["queue_seed"]()
+            spec_loader.assert_not_called()
+            loader.get_source.assert_not_called()
+            formatter.assert_not_called()
+
+            with self.assertRaisesRegex(Exception, "callback failed") as context:
+                backend.init()
+
+            self.assertIs(context.exception.__cause__, callback_error)
+            self.assertIn(
+                f'  File "{filename}", line 1, in queue_seed\n',
+                str(context.exception),
+            )
+            self.assertFalse(backend.is_initialized())
+            device_count.side_effect = None
+            backend.init()
+            self.assertTrue(backend.is_initialized())
+
+        loader.get_source.assert_not_called()
+        formatter.assert_called_once()
+
+    def test_loader_backed_stack_does_not_retain_loader(self):
+        filename = "/nonexistent/zip_module.py"
+        loader = mock.Mock()
+        loader_ref = weakref.ref(loader)
+        namespace: dict[str, Any] = {
+            "__name__": "zip_module",
+            "__loader__": loader,
+            "capture": _get_lazy_call_stack,
+        }
+        exec(compile("stack = capture()", filename, "exec"), namespace)
+        stack = namespace["stack"]
+        del namespace, loader
+
+        self.assertIsNone(loader_ref())
+        self.assertEqual(stack[-1], (filename, 1, "<module>"))
+
+    def test_stack_preserves_frame_order(self):
+        def outer():
+            return inner()
+
+        def inner():
+            return _get_lazy_call_stack()
+
+        with mock.patch.object(sys, "tracebacklimit", 2, create=True):
+            stack = outer()
+
+        self.assertEqual([name for _, _, name in stack], ["outer", "inner"])
+
+    def test_traceback_limit_stops_frame_summarization(self):
+        code = types.SimpleNamespace(co_filename="inner.py", co_name="inner")
+        frame = types.SimpleNamespace(f_code=code, f_lineno=7, f_back=object())
+        fake_sys = types.SimpleNamespace(tracebacklimit=1, _getframe=lambda _: frame)
+
+        with mock.patch.object(torch._utils, "sys", fake_sys):
+            self.assertEqual(_get_lazy_call_stack(), [("inner.py", 7, "inner")])
+
+    @parametrize("limit,use_subclass", ((-1, False), (0, False), (1, False), (1, True)))
+    def test_traceback_limit_is_applied(self, limit, use_subclass):
+        class TracebackLimit(int):
+            def __gt__(self, other):
+                raise AssertionError("traceback limit comparison ran a user hook")
+
+            def __int__(self):
+                raise AssertionError("traceback limit conversion ran a user hook")
+
+        traceback_limit = TracebackLimit(limit) if use_subclass else limit
+        with mock.patch.object(sys, "tracebacklimit", traceback_limit, create=True):
+            lineno = sys._getframe().f_lineno + 1
+            stack = _get_lazy_call_stack()
+        if limit > 0:
+            self.assertEqual(
+                stack, [(__file__, lineno, "test_traceback_limit_is_applied")]
+            )
+        else:
+            self.assertEqual(stack, [])
+
+    def test_stack_normalizes_code_strings(self):
+        class FrameString(str):
+            __slots__ = ()
+
+            def __str__(self):
+                raise AssertionError("frame string conversion ran a user hook")
+
+            def __format__(self, format_spec):
+                raise AssertionError("frame string formatting ran a user hook")
+
+        def capture():
+            return _get_lazy_call_stack()
+
+        code = capture.__code__.replace(
+            co_filename=FrameString("frame.py"), co_name=FrameString("capture")
+        )
+        with mock.patch.object(sys, "tracebacklimit", 1, create=True):
+            stack = types.FunctionType(code, globals())()
+
+        filename, lineno, name = stack[0]
+        self.assertEqual(
+            _format_lazy_call_stack(stack),
+            f'  File "frame.py", line {lineno}, in capture\n',
+        )
+        self.assertIs(type(filename), str)
+        self.assertIs(type(name), str)
 
 
 class TestUtilsInternal(TestCase):
