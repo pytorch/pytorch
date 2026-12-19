@@ -90,6 +90,9 @@ GitHub.
   `get` or `get_comments`) and `mcp__github__pull_request_read` (`method`
   `get`, `get_files`, `get_diff` or `get_review_comments`), for example a
   linked issue's discussion or the trunk PR's review.
+- ClickHouse, read-only: `mcp__clickhouse__run_query` runs SQL on PyTorch's CI
+  database (`mcp__clickhouse__list_tables` lists its tables), for example the
+  release PR's CI jobs in `default.workflow_job` by `head_sha`.
 
 ## Criteria
 

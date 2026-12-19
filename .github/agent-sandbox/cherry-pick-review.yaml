@@ -27,3 +27,5 @@ sandbox:
     github:
       repos: [pytorch/pytorch]
       toolsets: [issues, pull_requests]
+    clickhouse:
+      tables: [default.*, materialized_views.*]
