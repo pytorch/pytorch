@@ -29,7 +29,7 @@ from typing import Any, cast, TYPE_CHECKING, Union
 from torch._guards import ReconstructionStatus
 from torch.utils._pytree import MappingKey
 
-from .. import graph_break_hints, polyfills, variables
+from .. import graph_break_hints, polyfills, utils, variables
 from ..bytecode_transformation import (
     create_call_function,
     create_call_method,
@@ -1183,20 +1183,27 @@ class ConstDictVariable(VariableTracker):  # noqa: RVT001
                 f"{', default' if len(args) == 2 else ''})"
             ),
         )
-        value = self.items.get(key)
+        x = args[1] if len(args) == 2 else ConstantVariable.create(None)
+        if isinstance(self, OrderedDictVariable):
+            value = self.items.get(key)
+        else:
+            # dict_setdefault looks the key up and inserts into the slot it found
+            # with a single probe, so the key's __eq__ runs once per collision.
+            size = len(self.items)
+            value = self.items.setdefault(key, x)
+            if len(self.items) != size:
+                # Recorded after the insert, as in dict_popitem: a rejected
+                # mutation raises Unsupported and analysis restarts with new VTs.
+                tx.output.side_effects.mutation(self)
+                return x
         if value is not None and type(value) is not variables.DeletedVariable:
             return value
-        else:
-            if len(args) == 1:
-                x = ConstantVariable.create(None)
-            else:
-                x = args[1]
-            tx.output.side_effects.mutation(self)
-            if isinstance(self, OrderedDictVariable):
-                # OrderedDict.setdefault looks up, then hashes again to insert.
-                key = HashableTracker(args[0])
-            self.items[key] = x
-            return x
+        tx.output.side_effects.mutation(self)
+        if isinstance(self, OrderedDictVariable):
+            # OrderedDict.setdefault looks up, then hashes again to insert.
+            key = HashableTracker(args[0])
+        self.items[key] = x
+        return x
 
     def dict_reversed(
         self,
@@ -2402,7 +2409,32 @@ class DunderDictVariable(ConstDictVariable):
         **kwargs: Any,
     ) -> None:
         super().__init__({}, **kwargs)
+        # Keep owner as a direct VT field so VariableTracker.visit reaches it
+        # (self.items is a SideEffectsProxyDict, not a plain dict) and
+        # prune_dead_object_new keeps a newly created owner alive when only its
+        # __dict__ escapes.
+        self.owner = vt
         self.items = SideEffectsProxyDict(vt, tx)
+
+    def can_reconstruct(
+        self, codegen: "PyCodegen", *, visiting: set[int]
+    ) -> ReconstructionStatus:
+        if not codegen.value_from_source and self.source is not None:
+            return super().can_reconstruct(codegen, visiting=visiting)
+        return codegen.can_reconstruct(self.owner, visiting=visiting)
+
+    def reconstruct(self, codegen: "PyCodegen") -> None:
+        if not codegen.value_from_source and self.source is not None:
+            super().reconstruct(codegen)
+            return
+        codegen.add_push_null(
+            lambda: codegen.load_import_from(utils.__name__, "object_get_dict")
+        )
+        codegen(self.owner)
+        codegen.extend_output(create_call_function(1, False))
+
+    def reconstruct_pycode(self, codegen: Any) -> str:
+        raise NotImplementedError(f"reconstruct_pycode not implemented for {self}")
 
     def setitem(self, name: str, value: VariableTracker) -> None:
         self.items[name] = value
