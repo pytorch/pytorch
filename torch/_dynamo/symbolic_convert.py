@@ -186,8 +186,10 @@ from .variables.builder import (
 from .variables.builtin import BuiltinVariable, DictBuiltinVariable
 from .variables.constant import ConstantVariable
 from .variables.ctx_manager import (
+    AutocastModeVariable,
     ContextWrappingVariable,
     GenericContextWrappingVariable,
+    PrivateUse1AutocastCallSite,
     WithEnterFunctionVariable,
     WithExitFunctionVariable,
 )
@@ -388,6 +390,8 @@ class SpeculationLog:
     # instead of tracing it. Set when we detect that such an intermediate
     # leaks as a graph output with requires_grad=True.
     graph_break_on_requires_grad_: bool = False
+    generic_privateuse1_autocast_site: PrivateUse1AutocastCallSite | None = None
+    force_generic_privateuse1_autocast: bool = False
     # An empty dict indicates recovery from a bytecode reconstruction failure.
     reconstruction_inputs: dict[Source, exc.InputRealizationFailure] | None = None
 
@@ -4765,6 +4769,12 @@ class InstructionTranslatorBase(
         ctx: ContextWrappingVariable | GenericContextWrappingVariable,
         inst: Instruction,
     ) -> VariableTracker:
+        if (
+            isinstance(ctx, AutocastModeVariable)
+            and self.next_instruction.opname != "POP_TOP"
+        ):
+            # Python can observe the wrapper returned by __enter__.
+            ctx.require_python_wrapper(self)
         if (
             isinstance(ctx, GenericContextWrappingVariable)
             and not ctx.supports_graph_breaks()

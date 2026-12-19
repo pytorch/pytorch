@@ -1673,10 +1673,15 @@ class UserDefinedClassVariable(UserDefinedVariable):
         )
         from .builtin import constant_fold
         from .ctx_manager import (
+            AutocastModeVariable,
             CurrentDeviceContextVariable,
             get_device_context_manager,
         )
         from .tensor import CurrentDeviceVariable
+        from .torch import (
+            _install_privateuse1_autocast_guards,
+            _is_privateuse1_autocast,
+        )
         from .torch_function import can_dispatch_torch_function, dispatch_torch_function
 
         constant_args = check_constant_args(args, kwargs)
@@ -1744,6 +1749,31 @@ class UserDefinedClassVariable(UserDefinedVariable):
             from .ctx_manager import NullContextVariable
 
             return NullContextVariable(*args, **kwargs)  # noqa: RVT001
+        elif _is_privateuse1_autocast(self.value):
+            if self.source is not None:
+                # Closure-sourced classes do not receive a class identity
+                # guard in VariableBuilder.
+                try:
+                    install_guard(self.source.make_guard(GuardBuilder.CLASS_MATCH))
+                except NotImplementedError:
+                    # A ConstantSource cannot be guarded; the explicit
+                    # constant-result contract and registered entrypoint
+                    # guard still protect this specialization.
+                    pass
+            _install_privateuse1_autocast_guards()
+            site = AutocastModeVariable.privateuse1_callsite(tx)
+            if (
+                tx.speculation_log.force_generic_privateuse1_autocast
+                or site == tx.speculation_log.generic_privateuse1_autocast_site
+            ):
+                return self._call_generic_class(tx, args, kwargs)
+            return AutocastModeVariable.create(
+                tx,
+                self.value,  # pyrefly: ignore [bad-argument-type]
+                args,
+                kwargs,
+                privateuse1_site=site,
+            )
         elif self.value is collections.defaultdict:
             # defaultdict construction — use track_new_user_defined_object
             # which creates DefaultDictVariable. __init__ handler extracts
@@ -2300,7 +2330,20 @@ class UserDefinedClassVariable(UserDefinedVariable):
             # ref: https://github.com/python/cpython/blob/v3.13.0/Objects/descrobject.c (mappingproxy_new)
             mappingproxy_check_mapping(tx, args[0])
             return variables.MappingProxyVariable(args[0])
-        elif SideEffects.cls_supports_mutation_side_effects(self.value) and (
+        else:
+            return self._call_generic_class(tx, args, kwargs)
+
+        return super().call_function(tx, args, kwargs)
+
+    def _call_generic_class(
+        self,
+        tx: "InstructionTranslatorBase",
+        args: list[VariableTracker],
+        kwargs: dict[str, VariableTracker],
+    ) -> VariableTracker:
+        from ..side_effects import SideEffects
+
+        if SideEffects.cls_supports_mutation_side_effects(self.value) and (
             self.source or torch._dynamo.config.enable_trace_load_build_class
         ):
             if self.value.__new__ is object.__new__:
