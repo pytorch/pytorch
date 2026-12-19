@@ -3537,71 +3537,88 @@ def _coalescing_manager(
         raise ValueError(
             "ProcessGroup has non-empty op list at the start of coalescing"
         )
-    if device:
-        group._start_coalescing(device)
     cm = _CoalescingManager()
-    yield cm
+    backend_started = False
+    try:
+        if device:
+            group._start_coalescing(device)
+            backend_started = True
+        yield cm
+    except BaseException:
+        # Discard the captured ops: issuing a partial coalesced batch would
+        # corrupt the collective sequence, and leaving the entry behind would
+        # poison the fast paths of later collectives on this group. End the
+        # backend coalescing so the group stays usable for error handling.
+        # Note this fires (rather than discards) any old-style send/recv ops
+        # the backend already queued; there is no backend-level discard.
+        _world.pg_coalesce_state.pop(group, None)
+        if backend_started and device is not None:
+            group._end_coalescing(device)
+        raise
 
     work = None
     op_list = _world.pg_coalesce_state.pop(group)
-    if op_list:
-        # Collectives supporting "Fast Path" coalescing are captured.
-        # See implementation in corresponding collective APIs.
-        # Currently supported:
-        # - coalesced `all_reduce`
-        # - coalesced `all_gather_single`
-        # - coalesced `reduce_scatter_single`
-        op0 = op_list[0].op
-        if any(op.op is not op0 for op in op_list):
-            raise RuntimeError(
-                "Coalescing manager requires all collectives to be the same type, "
-                f"but got mixed types: {set(op.op.__name__ for op in op_list)}"  # noqa: C401
-            )
-        config = op_list[0].config
-        if any(op.config != config for op in op_list):
-            if device:
-                group._end_coalescing(device)
-            raise RuntimeError(
-                "Coalescing manager requires all collectives to use the same config"
-            )
+    try:
+        if op_list:
+            # Collectives supporting "Fast Path" coalescing are captured.
+            # See implementation in corresponding collective APIs.
+            # Currently supported:
+            # - coalesced `all_reduce`
+            # - coalesced `all_gather_single`
+            # - coalesced `reduce_scatter_single`
+            op0 = op_list[0].op
+            if any(op.op is not op0 for op in op_list):
+                raise RuntimeError(
+                    "Coalescing manager requires all collectives to be the same type, "
+                    f"but got mixed types: {set(op.op.__name__ for op in op_list)}"  # noqa: C401
+                )
+            config = op_list[0].config
+            if any(op.config != config for op in op_list):
+                raise RuntimeError(
+                    "Coalescing manager requires all collectives to use the same config"
+                )
 
-        if op0 is all_reduce:
-            tensors = [op.tensor for op in op_list]
-            all_reduce_opts = AllreduceCoalescedOptions()
-            all_reduce_opts.reduceOp = not_none(op_list[0].redop)
-            all_reduce_opts.asyncOp = async_ops
-            all_reduce_opts.config = config
-            work = group.allreduce_coalesced(tensors, all_reduce_opts)
-        elif op0 is all_gather_single:
-            inputs = []
-            outputs = []
-            for op in op_list:
-                inputs.append(op.tensor)
-                outputs.append(not_none(op.dst_tensor))
-            all_gather_opts = AllgatherOptions()
-            all_gather_opts.asyncOp = async_ops
-            all_gather_opts.config = config
-            work = group.all_gather_single_coalesced(outputs, inputs, all_gather_opts)
-        elif op0 is reduce_scatter_single:
-            inputs = []
-            outputs = []
-            for op in op_list:
-                inputs.append(op.tensor)
-                outputs.append(not_none(op.dst_tensor))
-            reduce_opts = ReduceScatterOptions()
-            reduce_opts.reduceOp = not_none(op_list[0].redop)
-            reduce_opts.asyncOp = async_ops
-            reduce_opts.config = config
-            work = group.reduce_scatter_single_coalesced(outputs, inputs, reduce_opts)
-        else:
-            raise AssertionError(
-                f"Coalescing manager does not support fast-path coalescing of {op0}, "
-                f"yet {op0} is still recorded in op list. This is an internal error of c10d."
-            )
-
-    if device:
-        # Old style of letting each coll inside the context manager to call into C++ counterpart via python binding
-        work = group._end_coalescing(device)
+            if op0 is all_reduce:
+                tensors = [op.tensor for op in op_list]
+                all_reduce_opts = AllreduceCoalescedOptions()
+                all_reduce_opts.reduceOp = not_none(op_list[0].redop)
+                all_reduce_opts.asyncOp = async_ops
+                all_reduce_opts.config = config
+                work = group.allreduce_coalesced(tensors, all_reduce_opts)
+            elif op0 is all_gather_single:
+                inputs = []
+                outputs = []
+                for op in op_list:
+                    inputs.append(op.tensor)
+                    outputs.append(not_none(op.dst_tensor))
+                all_gather_opts = AllgatherOptions()
+                all_gather_opts.asyncOp = async_ops
+                all_gather_opts.config = config
+                work = group.all_gather_single_coalesced(
+                    outputs, inputs, all_gather_opts
+                )
+            elif op0 is reduce_scatter_single:
+                inputs = []
+                outputs = []
+                for op in op_list:
+                    inputs.append(op.tensor)
+                    outputs.append(not_none(op.dst_tensor))
+                reduce_opts = ReduceScatterOptions()
+                reduce_opts.reduceOp = not_none(op_list[0].redop)
+                reduce_opts.asyncOp = async_ops
+                reduce_opts.config = config
+                work = group.reduce_scatter_single_coalesced(
+                    outputs, inputs, reduce_opts
+                )
+            else:
+                raise AssertionError(
+                    f"Coalescing manager does not support fast-path coalescing of {op0}, "
+                    f"yet {op0} is still recorded in op list. This is an internal error of c10d."
+                )
+    finally:
+        if device:
+            # Old style of letting each coll inside the context manager to call into C++ counterpart via python binding
+            work = group._end_coalescing(device)
 
     if async_ops:
         cm.append(work)
