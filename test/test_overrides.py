@@ -13,6 +13,8 @@ import unittest
 from torch.testing._internal.common_utils import (
     HardwareClassification,
     TestCase,
+    instantiate_parametrized_tests,
+    parametrize,
     run_tests,
     TEST_WITH_CROSSREF,
     TEST_WITH_TORCHDYNAMO,
@@ -392,6 +394,15 @@ class TensorLike:
         # In this case _torch_function_ should override TensorLike objects
         return HANDLED_FUNCTIONS_TENSOR_LIKE[func](*args, **kwargs)
 
+class DisabledList(list):
+    __torch_function__ = torch._C._disabled_torch_function_impl
+
+
+class DisabledTuple(tuple):
+    __torch_function__ = torch._C._disabled_torch_function_impl
+
+
+@instantiate_parametrized_tests
 class TestTorchFunctionOverride(TestCase):
     hw_classification = HardwareClassification.GENERIC
 
@@ -628,6 +639,71 @@ class TestTorchFunctionOverride(TestCase):
                 return NotImplemented
 
         self.assertEqual(NothingImplemented() ** RPowOnly(), -1)
+
+    @parametrize(
+        "op",
+        [torch.atleast_1d, torch.atleast_2d, torch.atleast_3d, torch.meshgrid],
+        name_fn=lambda op: op.__name__,
+    )
+    @parametrize(
+        "sequence", [list, tuple, DisabledList, DisabledTuple], name_fn=lambda seq: seq.__name__
+    )
+    @parametrize("custom_iterator", [False, True])
+    def test_torch_function_in_tensor_sequence(self, op, sequence, custom_iterator):
+        class Subclass(torch.Tensor):
+            @classmethod
+            def __torch_function__(cls, func, types, args=(), kwargs=None):
+                return func, args, kwargs
+
+        if custom_iterator:
+            class CustomSequence(sequence):
+                def __iter__(self):
+                    raise AssertionError("The tensor sequence should not be iterated")
+
+            sequence = CustomSequence
+
+        tensors = sequence([torch.ones(2), Subclass([1, 2])])
+        kwargs = {"indexing": "xy"} if op is torch.meshgrid else {}
+        func, args, received_kwargs = op(tensors, **kwargs)
+        self.assertIs(func, op)
+        self.assertEqual(len(args), 1)
+        self.assertIs(args[0], tensors)
+        self.assertEqual(received_kwargs, kwargs)
+
+    @parametrize(
+        "op",
+        [torch.atleast_1d, torch.atleast_2d, torch.atleast_3d, torch.meshgrid],
+        name_fn=lambda op: op.__name__,
+    )
+    def test_no_tensor_args_with_mode(self, op):
+        class Mode(TorchFunctionMode):
+            def __torch_function__(self, func, types, args=(), kwargs=None):
+                return func, args
+
+        with Mode():
+            func, args = op()
+        self.assertIs(func, op)
+        self.assertEqual(args, ())
+
+    @parametrize("sequence", [list, DisabledList, DisabledTuple], name_fn=lambda seq: seq.__name__)
+    def test_meshgrid_sequence_with_mode(self, sequence):
+        class Mode(TorchFunctionMode):
+            def __torch_function__(self, func, types, args=(), kwargs=None):
+                seen_types.append(types)
+                return NotImplemented
+
+        class Subclass(torch.Tensor):
+            @classmethod
+            def __torch_function__(cls, func, types, args=(), kwargs=None):
+                return func, kwargs
+
+        seen_types = []
+        tensors = sequence([torch.ones(2), Subclass([1, 2])])
+        with Mode():
+            func, kwargs = torch.meshgrid(tensors)
+        self.assertEqual(seen_types, [(Subclass, torch.Tensor)])
+        self.assertIs(func, torch.meshgrid)
+        self.assertEqual(kwargs, {"indexing": None})
 
     def test_torch_function_in_lists(self):
         """Test that __torch_function__ is called for objects inside lists"""
@@ -2002,6 +2078,7 @@ class TestTorchFunctionMode(TestCase):
 
 
 
+@instantiate_parametrized_tests
 class TestTorchFunctionRedispatch(TestCase):
     hw_classification = HardwareClassification.GENERIC
 
@@ -2022,6 +2099,32 @@ class TestTorchFunctionRedispatch(TestCase):
     @staticmethod
     def _filter_log(call_log, allowed_qualnames):
         return [e for e in call_log if e[0] in allowed_qualnames]
+
+    @parametrize(
+        "op",
+        [torch.atleast_1d, torch.atleast_2d, torch.atleast_3d, torch.meshgrid],
+        name_fn=lambda op: op.__name__,
+    )
+    @parametrize("form", ["single", "variadic", "list", "tuple"])
+    @torch.compiler.disable(reason="Dynamo tracing changes the override call log")
+    def test_redispatch_with_tensor_sequence(self, op, form):
+        def args(x):
+            if form == "single":
+                return (x,)
+            if form == "variadic":
+                return (x, x)
+            if form == "list":
+                return ([x],)
+            return ((x,),)
+
+        tensor = torch.tensor(1.0)
+        calls = []
+        wrapped = RedispatchTensor(tensor, call_log=calls)
+        kwargs = {"indexing": "xy"} if op is torch.meshgrid else {}
+        result = op(*args(wrapped), **kwargs)
+        self.assertEqual(calls, [(op.__qualname__, (RedispatchTensor,))])
+        with torch._C.DisableTorchFunction():
+            self.assertEqual(result, op(*args(tensor), **kwargs))
 
     def test_simple(self):
         call_log = []
