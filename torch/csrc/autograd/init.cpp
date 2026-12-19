@@ -46,6 +46,7 @@
 #include <torch/csrc/utils/python_torch_function_mode.h>
 
 #include <algorithm>
+#include <functional>
 #include <optional>
 #include <set>
 #include <unordered_set>
@@ -1243,38 +1244,45 @@ static PyObject* any_output_is_alias_to_input_or_output(
   PyObject* inps = PyTuple_GET_ITEM(args, 0);
   PyObject* inps_kwargs = PyTuple_GET_ITEM(args, 1);
   PyObject* outs = PyTuple_GET_ITEM(args, 2);
-  using Storages = c10::SmallVector<const c10::StorageImpl*, 8>;
-  Storages inp_storages;
-  Storages out_storages;
-  auto collect_into = [](Storages& storages) {
-    return [&storages](const at::Tensor& t) {
-      if (t.has_storage()) {
-        if (const auto* cp = t.storage().unsafeGetStorageImpl()) {
-          storages.push_back(cp);
-        }
+  c10::SmallVector<const c10::StorageImpl*, 8> out_storages;
+  auto collect_out = [&out_storages](const at::Tensor& t) {
+    if (t.has_storage()) {
+      if (const auto* cp = t.storage().unsafeGetStorageImpl()) {
+        out_storages.push_back(cp);
       }
-      return false;
-    };
+    }
+    return false;
   };
-  visit_tensors<false>(inps, inps_kwargs, collect_into(inp_storages));
   if (PyTuple_Check(outs)) {
-    visit_tensors<false>(outs, nullptr, collect_into(out_storages));
+    visit_tensors<false>(outs, nullptr, collect_out);
   } else {
-    visit<false>(outs, collect_into(out_storages));
+    visit<false>(outs, collect_out);
   }
-  // Sorted vectors rather than a hash set: no allocation for the usual few
-  // tensors, and still O(n log n) for long Tensor lists. std::less, as `<` on
-  // unrelated pointers has no specified order.
-  std::sort(inp_storages.begin(), inp_storages.end(), std::less<>());
+  if (out_storages.empty()) {
+    Py_RETURN_FALSE;
+  }
+  // Sort outputs rather than building a hash set: no allocation for the usual
+  // few tensors, and still O((n + m) log m) for long Tensor lists. std::less,
+  // as `<` on unrelated pointers has no specified order.
   std::sort(out_storages.begin(), out_storages.end(), std::less<>());
-  const auto is_input = [&inp_storages](const c10::StorageImpl* cp) {
-    return std::binary_search(
-        inp_storages.begin(), inp_storages.end(), cp, std::less<>());
-  };
   const auto outs_begin = out_storages.begin();
   const auto outs_end = out_storages.end();
-  const bool ret = std::adjacent_find(outs_begin, outs_end) != outs_end ||
-      std::any_of(outs_begin, outs_end, is_input);
+  if (std::adjacent_find(outs_begin, outs_end) != outs_end) {
+    Py_RETURN_TRUE;
+  }
+  bool ret = false;
+  visit_tensors<false>(
+      inps, inps_kwargs, [outs_begin, outs_end, &ret](const at::Tensor& t) {
+        if (t.has_storage()) {
+          if (const auto* cp = t.storage().unsafeGetStorageImpl()) {
+            if (std::binary_search(outs_begin, outs_end, cp, std::less<>())) {
+              ret = true;
+              return true;
+            }
+          }
+        }
+        return false;
+      });
   if (ret) {
     Py_RETURN_TRUE;
   }

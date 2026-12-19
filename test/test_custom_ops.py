@@ -912,7 +912,7 @@ class TestCustomOp(CustomOpTestCaseBase):
             return op._handle.redispatch_boxed(*args)
 
         return torch._C._dispatch_make_pyobj_dispatch_fns(
-            op._handle, cpp_dispatch, redispatch_boxed
+            op._handle, cpp_dispatch, redispatch_boxed, op
         )[0]
 
     @skipIfTorchDynamo("PyObject dispatch test is eager-only")
@@ -1597,7 +1597,10 @@ class TestCustomOp(CustomOpTestCaseBase):
             with self.assertRaisesRegex(TypeError, usage):
                 fn()
             for keyset in (1, None):
-                msg = f"{name}\\(\\) expected a DispatchKeySet"
+                msg = (
+                    f"{name}\\(\\) expected a DispatchKeySet as its first "
+                    f"argument, but got {type(keyset).__name__}"
+                )
                 with self.assertRaisesRegex(TypeError, msg):
                     fn(keyset, torch.ones(2))
 
@@ -1629,7 +1632,7 @@ class TestCustomOp(CustomOpTestCaseBase):
             return op._handle.redispatch_boxed(keyset, *args, **kwargs)
 
         redispatch = torch._C._dispatch_make_pyobj_dispatch_fns(
-            op._handle, op._cpp_dispatch_handle, redispatch_boxed
+            op._handle, op._cpp_dispatch_handle, redispatch_boxed, op
         )[2]
 
         class TorchFunctionTensor(torch.Tensor):
@@ -1657,6 +1660,37 @@ class TestCustomOp(CustomOpTestCaseBase):
                 torch._C.DispatchKey.AutogradOther
             )
         )
+
+    @skipIfTorchDynamo("PyObject dispatch test is eager-only")
+    @skipIfCrossRef
+    def test_register_autograd_redispatch_no_grad(self):
+        # lib.define + register_autograd has no skip_if_no_grad, so a non-grad
+        # call goes through autograd_impl's redispatch_no_grad path.
+        lib = self.lib()
+        lib.define("register_autograd_redispatch_no_grad(Tensor x) -> Tensor")
+        autograd_excluded = []
+
+        def cpu_impl(x):
+            autograd_excluded.append(
+                torch._C._dispatch_tls_is_dispatch_key_excluded(
+                    torch._C.DispatchKey.AutogradOther
+                )
+            )
+            return x + 1
+
+        lib.impl("register_autograd_redispatch_no_grad", cpu_impl, "CPU")
+        torch.library.register_autograd(
+            f"{self.test_ns}::register_autograd_redispatch_no_grad",
+            lambda ctx, grad: grad,
+            lib=lib,
+        )
+        op = self.ns().register_autograd_redispatch_no_grad.default
+        x = torch.ones(2)
+        for enabled in (False, True):
+            autograd_excluded.clear()
+            op._enable_pyobj_dispatch(enabled)
+            self.assertEqual(op(x), torch.full((2,), 2.0))
+            self.assertEqual(autograd_excluded, [True])
 
     @skipIfTorchDynamo("PyObject dispatch test is eager-only")
     def test_pyobject_dispatch_custom_op_autograd_defaults(self):
@@ -1725,6 +1759,83 @@ class TestCustomOp(CustomOpTestCaseBase):
         expected = x.abs()
         with TorchRefsMode():
             self.assertEqual(torch._refs.abs(x), expected)
+
+    @skipIfTorchDynamo("PyObject dispatch test is eager-only")
+    def test_pyobject_dispatch_torch_function_handoff(self):
+        # __torch_function__ handlers must see the same call, and the caller
+        # the same result, whether or not the op uses PyObject dispatch.
+        lib = self.lib()
+        lib.define(
+            "torch_function_handoff(Tensor x, Tensor[] ys, *, int k=0) -> Tensor"
+        )
+        lib.impl("torch_function_handoff", lambda x, ys, k=0: x + k, "CPU")
+        lib.impl("torch_function_handoff", torch.library.fallthrough_kernel, "Autograd")
+        op = self.ns().torch_function_handoff.default
+        seen = []
+
+        def record(func, types, args, kwargs):
+            tensor_ids = pytree.tree_map_only(torch.Tensor, id, (args, kwargs))
+            seen.append((func, types, tensor_ids))
+
+        class RecordingMode(torch.overrides.TorchFunctionMode):
+            def __torch_function__(self, func, types, args=(), kwargs=None):
+                record(func, types, args, kwargs)
+                return func(*args, **(kwargs or {}))
+
+        class RecordingTensor(torch.Tensor):
+            @classmethod
+            def __torch_function__(cls, func, types, args=(), kwargs=None):
+                record(func, types, args, kwargs)
+                with torch._C.DisableTorchFunctionSubclass():
+                    return func(*args, **(kwargs or {}))
+
+        sentinel = object()
+
+        class ConstantMode(torch.overrides.TorchFunctionMode):
+            def __torch_function__(self, func, types, args=(), kwargs=None):
+                return sentinel
+
+        class NotImplementedMode(torch.overrides.TorchFunctionMode):
+            def __torch_function__(self, func, types, args=(), kwargs=None):
+                return NotImplemented
+
+        x = torch.ones(2)
+        sub = torch.ones(2).as_subclass(RecordingTensor)
+        # The number of handler calls: under the mode, the mode's call
+        # reaches the subclass's handler too.
+        calls = [
+            (RecordingMode, (x, [x]), {}, 1),
+            (RecordingMode, (x, [x]), {"k": 2}, 1),
+            (contextlib.nullcontext, (x, [sub]), {}, 1),
+            (contextlib.nullcontext, (sub, [x]), {"k": 1}, 1),
+            (RecordingMode, (x,), {"ys": [sub]}, 2),
+        ]
+        for mode, args, kwargs, num_handler_calls in calls:
+            results = []
+            for enabled in (False, True):
+                op._enable_pyobj_dispatch(enabled)
+                seen.clear()
+                with mode():
+                    out = op(*args, **kwargs)
+                results.append((list(seen), type(out), out))
+            msg = f"{mode} {args} {kwargs}"
+            # == checks the containers' types too.
+            self.assertTrue(results[0][0] == results[1][0], msg=msg)
+            self.assertEqual(results[0][1:], results[1][1:], msg=msg)
+            self.assertEqual(len(results[1][0]), num_handler_calls, msg=msg)
+
+        # The two paths name the op differently; the fast path names the
+        # OpOverload, which also shows that the handoff took it.
+        op_name = f"torch._ops.{self.test_ns}.torch_function_handoff.default"
+        names = {False: ".*torch_function_handoff", True: re.escape(op_name)}
+        for enabled in (False, True):
+            op._enable_pyobj_dispatch(enabled)
+            with ConstantMode():
+                self.assertIs(op(x, [x]), sentinel)
+            msg = f"Multiple dispatch failed for '{names[enabled]}'"
+            with self.assertRaisesRegex(TypeError, msg):
+                with NotImplementedMode():
+                    op(x, [x])
 
     @skipIfTorchDynamo("PyObject dispatch test is eager-only")
     def test_pyobject_dispatch_respects_torch_function_redispatch(self):
@@ -5692,6 +5803,24 @@ with warnings.catch_warnings(record=True) as w:
 
         self.assertEqual(called, 1)
 
+    @skipIfTorchDynamo("This test exercises eager tensor subclass dispatch")
+    def test_dispatch_from_optional_tensor_list(self):
+        with torch.library._scoped_library("_torch_testing", "FRAGMENT") as lib:
+            name = "dispatch_from_optional_tensor_list"
+            lib.define(f"{name}(Tensor x, Tensor[]? tensors=None) -> Tensor")
+            lib.impl(name, lambda x, tensors=None: x.clone(), "CPU")
+            lib._register_torch_dispatch_rule(
+                name, TwoTensor, lambda cls, func, types, args, kwargs: args[0].neg()
+            )
+            op = torch.ops._torch_testing.dispatch_from_optional_tensor_list.default
+
+            x = torch.ones(3)
+            self.assertEqual(op(x), x)
+            self.assertEqual(op(x, []), x)
+            self.assertEqual(op(x, [x]), x)
+            # The list is the only source of the Python dispatch key.
+            self.assertEqual(op(x, [TwoTensor(x, x)]), -x)
+
     @skipIfTorchDynamo("Expected to fail due to no FakeTensor support; not a bug")
     def test_library_register_torch_dispatch_rule_mode(self):
         from torch.testing._internal.two_tensor import TwoTensorMode
@@ -6692,6 +6821,21 @@ Please use `add.register_fake` to add an fake impl.""",
         with self.assertRaisesRegex(RuntimeError, "may not alias"):
             numpy_sin_inplace(x)
 
+        @torch.library.custom_op("_torch_testing::f_list", mutates_args=())
+        def f_list(x: Tensor) -> list[Tensor]:
+            return [x.clone(), x.view(-1)]
+
+        with self.assertRaisesRegex(RuntimeError, "may not alias"):
+            f_list(x)
+
+        @torch.library.custom_op("_torch_testing::f_tuple", mutates_args=())
+        def f_tuple(x: Tensor) -> tuple[Tensor, Tensor]:
+            y = x.clone()
+            return y, y.view(-1)
+
+        with self.assertRaisesRegex(RuntimeError, "may not alias"):
+            f_tuple(x)
+
     def test_triton_op_function_is_the_users(self):
         def f(x: Tensor) -> Tensor:
             return x.clone()
@@ -7139,10 +7283,11 @@ Please use `add.register_fake` to add an fake impl.""",
     @skipIfTorchDynamo("Skip due to sys.refcount")
     def test_any_output_is_alias_to_input_or_output(self):
         test_fn = torch._C._any_output_is_alias_to_input_or_output
-        # Regression test on not leaking kwargs
+        # Regression test on not leaking kwargs (non-empty output ensures
+        # inps_kwargs is actually walked).
         t = torch.randn(2, 2)
         t_refcount = sys.getrefcount(t)
-        test_fn((t,), {"a": t}, ())
+        test_fn((t,), {"a": t}, (torch.randn(2, 2),))
         if sys.getrefcount(t) != t_refcount:
             raise AssertionError(f"refcount leak: {sys.getrefcount(t)} != {t_refcount}")
 
@@ -7234,7 +7379,7 @@ Please use `add.register_fake` to add an fake impl.""",
         # Outputs may not alias each other.
         self.assertTrue(test_fn((x,), {}, (y, y.view(-1))))
         self.assertTrue(test_fn((x,), {}, ([y, y.t()],)))
-        # Not next to each other in the outputs, nor (probably) by address.
+        # Outputs must be sorted before adjacent_find catches non-adjacent aliases.
         self.assertTrue(test_fn((x,), {}, (y, x + 1, y.view(-1))))
         xs = [torch.randn(1) for _ in range(100)]
         ys = [torch.randn(1) for _ in range(100)]
@@ -7242,6 +7387,9 @@ Please use `add.register_fake` to add an fake impl.""",
         self.assertTrue(test_fn((xs,), {}, (ys + [xs[57].view(-1)],)))
         # Reversed, so that the check can't rely on allocation order.
         self.assertTrue(test_fn((xs[::-1],), {}, (ys + [xs[57].view(-1)],)))
+        self.assertTrue(test_fn((xs,), {}, (ys[::-1] + [ys[17].view(-1)],)))
+        with self.assertRaisesRegex(TypeError, "takes 3 arguments"):
+            test_fn((), {})
 
     def test_library_get_kernel(self):
         """Test registering a custom kernel, using it, then deregistering and verifying error."""
