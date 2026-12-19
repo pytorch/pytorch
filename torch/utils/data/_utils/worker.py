@@ -7,6 +7,7 @@ static methods.
 
 from __future__ import annotations
 
+import multiprocessing.queues
 import os
 import queue
 import random
@@ -139,6 +140,27 @@ r"""Dummy class used to resume the fetching when worker reuse is enabled"""
 @dataclass(frozen=True)
 class _ResumeIteration:
     seed: int | None = None
+
+
+class _WorkerResultQueue(multiprocessing.queues.Queue):
+    r"""Queue that sends pickling errors of worker results to the main process.
+
+    Results are pickled in the queue's feeder thread, which by default only
+    prints the error and drops the result, so the main process waits for it
+    forever.
+    """
+
+    def _on_queue_feeder_error(self, e, obj):
+        # `obj` is still the `(idx, data)` tuple if pickling it failed.
+        if isinstance(obj, tuple):
+            idx, _ = obj
+            data = ExceptionWrapper(
+                (type(e), e, e.__traceback__),
+                where="in DataLoader worker process while pickling the batch",
+            )
+            self.put((idx, data))
+        else:
+            super()._on_queue_feeder_error(e, obj)  # type: ignore[misc]
 
 
 @dataclass(frozen=True, slots=True)
