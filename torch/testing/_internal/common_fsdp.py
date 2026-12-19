@@ -1506,6 +1506,15 @@ class FSDPTestMixin:
             )
 
 
+def _fsdp_device_count(device) -> int:
+    device_module = torch.get_device_module(device)
+    # A non-indexed accelerator can serve at most one rank.
+    if not hasattr(device_module, "device_count"):
+        return int(device_module.is_available())
+    count = device_module.device_count()
+    return count if hasattr(device_module, "set_device") else min(count, 1)
+
+
 class FSDPTest(FSDPTestMixin, MultiProcessTestCase):
     def setUp(self):
         super().setUp()
@@ -1520,7 +1529,7 @@ class FSDPTest(FSDPTestMixin, MultiProcessTestCase):
         if self.device_type == "cpu":
             return 1
         else:
-            return torch.accelerator.device_count()
+            return _fsdp_device_count(self.device_type)
 
     @property
     def process_group(self):
@@ -1543,8 +1552,19 @@ class FSDPTest(FSDPTestMixin, MultiProcessTestCase):
         fake_pg = kwargs.get("fake_pg", False)
 
         print(f"dist init r={self.rank}, world={self.world_size}")
-        if torch.accelerator.device_count() < self.world_size:
+        device_type = self.device_type
+        device_module = torch.get_device_module(device_type)
+        device_count = (
+            torch.accelerator.device_count()
+            if device_type == "cpu"
+            else _fsdp_device_count(device_type)
+        )
+        if device_count < self.world_size:
             sys.exit(TEST_SKIPS[f"multi-device-{self.world_size}"].exit_code)
+
+        device_id = self.rank % self.world_size
+        if device_type != "cpu" and hasattr(device_module, "set_device"):
+            device_module.set_device(device_id)
 
         # Specify gloo backend to make 'init_process_group()' succeed,
         # Actual tests will be skipped if there are not enough GPUs.
@@ -1562,7 +1582,7 @@ class FSDPTest(FSDPTestMixin, MultiProcessTestCase):
             else:
                 dist.init_process_group(
                     init_method=self.init_method,
-                    backend=self.backend_str(self.device_type),
+                    backend=self.backend_str(device_type),
                     world_size=int(self.world_size),
                     rank=self.rank,
                 )
@@ -1572,9 +1592,7 @@ class FSDPTest(FSDPTestMixin, MultiProcessTestCase):
 
             raise
 
-        device_ids = None
-        device_id = self.rank % self.world_size
-        if torch.accelerator.is_available():
+        if device_type == "cpu" and torch.accelerator.is_available():
             torch.accelerator.set_device_index(device_id)
         device_ids = [device_id]
 
