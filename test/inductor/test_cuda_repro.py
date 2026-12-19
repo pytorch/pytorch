@@ -2248,6 +2248,18 @@ class CudaReproTests(TestCase):
         self.assertEqual(expected, actual)
 
     @unittest.skipIf(not TEST_CUDA, "requires CUDA")
+    @parametrize("lowp_dtype", [torch.bfloat16, torch.float16])
+    @torch._inductor.config.patch(emulate_precision_casts=True)
+    def test_emulate_precision_casts_mul_scalar(self, lowp_dtype):
+        x = torch.linspace(-4, 4, 4096, device=device_type).to(lowp_dtype)
+
+        def fn(x):
+            return x * 0.998, 0.998 * x, torch.mul(x, 0.998)
+
+        actual = torch.compile(fn, fullgraph=True)(x)
+        self.assertEqual(actual, fn(x), atol=0, rtol=0)
+
+    @unittest.skipIf(not TEST_CUDA, "requires CUDA")
     @torch._inductor.config.patch(emulate_precision_casts=True)
     def test_emulate_precision_casts_promoted_lowp_cuda(self):
         def fn(x):
