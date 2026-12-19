@@ -191,11 +191,10 @@ Eager functions follow a few rules:
 - Lists, tuples and dicts passed to them are rebuilt on each replay, so changes
   to the containers themselves are lost (changes to tensors inside them are not).
 - CUDA tensor arguments must be plain strided tensors or `nn.Parameter`. In
-  grad mode they must not require grad, since eager functions are not
+  grad mode no argument may require grad, since eager functions are not
   differentiable.
-- On replay, they run on the current device and under the grad, autocast and
-  inference mode active at replay, not at capture. Make the capture device
-  current before replaying.
+- On replay, they run on the capture device and under the grad, autocast and
+  inference mode active at replay, not at capture.
 - With `enable_annotations` or `check_input_liveness`, annotation scopes and
   dispatch modes entered inside the capture must not stay open across them.
   `check_input_liveness` does not check their arguments.
