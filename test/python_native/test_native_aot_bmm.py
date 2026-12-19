@@ -2,7 +2,8 @@
 """End-to-end tests for the native-AOT bmm outer-product kernels @ CUDA.
 
 Compared exactly: K == 1 is a per-element product, with no accumulation order to differ
-from the reference. Tests needing the AOT library skip without it."""
+from the reference. Tests needing the AOT library skip without it. The AOT kernels are
+CUDA-only; the JIT-route tests (TestNativeBmmJitDevice) also run on XPU."""
 
 import contextlib
 import types
@@ -341,8 +342,8 @@ class TestNativeAotBmmDeclaration(TestCase):
         self.assertFalse(bind(torch.empty(4, 0, 1), b)["outer"])  # empty declines
 
 
-class TestNativeBmmJit(TestCase):
-    hw_classification = HardwareClassification.CUDA
+class TestNativeBmmJitDevice(TestCase):
+    hw_classification = HardwareClassification.ACCELERATOR
 
     @skipIfNoTritonDSL
     @parametrize("other_op_embedded", [False, True])
@@ -394,7 +395,9 @@ class TestNativeBmmJit(TestCase):
 instantiate_parametrized_tests(TestNativeAotBmmOuter)
 instantiate_parametrized_tests(TestNativeAotBmmDeclaration)
 instantiate_device_type_tests(TestNativeAotBmmOut, globals(), only_for="cuda")
-instantiate_device_type_tests(TestNativeBmmJit, globals(), only_for="cuda")
+instantiate_device_type_tests(
+    TestNativeBmmJitDevice, globals(), except_for=("cpu",), allow_xpu=True
+)
 
 
 if __name__ == "__main__":
