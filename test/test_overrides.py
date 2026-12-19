@@ -9,10 +9,13 @@ import pprint
 import pickle
 import collections
 import unittest
+from contextlib import nullcontext
 
 from torch.testing._internal.common_utils import (
     HardwareClassification,
     TestCase,
+    instantiate_parametrized_tests,
+    parametrize,
     run_tests,
     TEST_WITH_CROSSREF,
     TEST_WITH_TORCHDYNAMO,
@@ -1517,6 +1520,7 @@ class TestDisabledUserWarnings(TestCase):
         self.assertNotWarn(lambda: is_tensor_method_or_property(torch.Tensor.add))
 
 @unittest.skipIf(TEST_WITH_CROSSREF, "not run with crossref")
+@instantiate_parametrized_tests
 class TestTorchFunctionMode(TestCase):
     hw_classification = HardwareClassification.GENERIC
 
@@ -1926,6 +1930,68 @@ class TestTorchFunctionMode(TestCase):
             state = _is_torch_function_all_disabled()
             self.assertFalse(state)
 
+    @parametrize(
+        "entrypoint,register",
+        [
+            ("tensor_backward", "register_hook"),
+            ("tensor_backward", "register_post_accumulate_grad_hook"),
+            ("autograd_backward", "register_hook"),
+            ("autograd_backward", "register_post_accumulate_grad_hook"),
+            ("autograd_grad", "register_hook"),
+        ],
+    )
+    @parametrize("dispatch", ["super", "redispatch", "enable_in_hook"])
+    def test_subclass_dispatch_in_autograd_hooks(self, entrypoint, register, dispatch):
+        if dispatch == "enable_in_hook" and TEST_WITH_TORCHDYNAMO:
+            self.skipTest("https://github.com/pytorch/pytorch/issues/182318")
+
+        autograd_funcs = (
+            torch.Tensor.backward,
+            torch.autograd.backward,
+            torch.autograd.grad,
+        )
+        calls = []
+
+        class A(torch.Tensor):
+            @classmethod
+            def __torch_function__(cls, func, types, args=(), kwargs=None):
+                calls.append(func.__name__)
+                if dispatch == "redispatch" and func in autograd_funcs:
+                    if kwargs is None:
+                        kwargs = {}
+                    return redispatch_function(func, types, args, kwargs)
+                return super().__torch_function__(func, types, args, kwargs)
+
+        operand = A(torch.ones(3))
+        context = (
+            torch._C._EnableTorchFunction
+            if dispatch == "enable_in_hook"
+            else nullcontext
+        )
+
+        # register_hook gets the gradient; register_post_accumulate_grad_hook gets the leaf.
+        def hook(tensor_or_grad):
+            calls.append("hook")
+            with context():
+                torch.add(tensor_or_grad, operand)
+
+        x = A(torch.randn(3)).requires_grad_()
+        getattr(x, register)(hook)
+        calls.clear()
+        loss = x.sum()
+        if entrypoint == "tensor_backward":
+            loss.backward()
+        elif entrypoint == "autograd_backward":
+            torch.autograd.backward(loss)
+        else:
+            torch.autograd.grad(loss, (x,))
+
+        self.assertIn("hook", calls)
+        post_hook_calls = calls[calls.index("hook") + 1 :]
+        if dispatch == "super":
+            self.assertEqual(post_hook_calls, [])
+        else:
+            self.assertEqual(post_hook_calls, ["add"])
 
     def test_subclass_hash(self):
         class DiagTensor(torch.Tensor):
