@@ -516,6 +516,7 @@ aten::_pdist_backward
 aten::_pdist_backward.out
 aten::_pdist_forward
 aten::_pdist_forward.out
+aten::_philox_dropout
 aten::_philox_key_fold_in
 aten::_philox_key_fold_in.Tensor
 aten::_philox_key_split
@@ -634,6 +635,7 @@ aten::_test_optional_floatlist
 aten::_test_optional_floatlist.out
 aten::_test_optional_intlist
 aten::_test_optional_intlist.out
+aten::_test_optional_tensorlist
 aten::_test_parallel_materialize
 aten::_test_warn_in_autograd
 aten::_test_warn_in_autograd.out

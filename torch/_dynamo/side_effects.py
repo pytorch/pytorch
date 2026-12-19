@@ -59,7 +59,7 @@ from .exc import (
     collapse_resume_frames,
     get_stack_above_dynamo,
     handle_observed_exception,
-    ObservedAttributeError,
+    ObservedException,
     unimplemented,
     Unsupported,
 )
@@ -281,10 +281,12 @@ class SideEffects:
     ) -> bool:
         """Record an attribute mutation for deferred validation.
 
-        Returns True if successfully deferred, False if we cannot read the
-        original value (the attribute does not exist, or tp_getattro_impl raises
-        NotImplementedError) or a non-constant is involved and nothing will
-        validate it later. Caller should fall back to check_allowed_side_effect.
+        Returns True if deferred. Returns False (caller falls back to
+        `check_allowed_side_effect`) when:
+        (a) `tp_getattro_impl` raises `NotImplementedError`,
+        (b) reading the attribute raises an observed exception (e.g. a missing
+            attribute), or
+        (c) a non-constant is involved and nothing will validate it later.
         """
         is_constant = value.is_python_constant()
         if not is_constant and not self.is_deferring_side_effect_checks:
@@ -302,9 +304,14 @@ class SideEffects:
                 original_vt = item.tp_getattro_impl(tx, name)  # type: ignore[arg-type]
             except NotImplementedError:
                 return False
-            except ObservedAttributeError:
+
+            except ObservedException:
+                # Python's setattr never does this read, so an error from it
+                # (a missing attribute, a user __getattr__ raising KeyError)
+                # must not reach user code.
                 handle_observed_exception(tx)
                 return False
+
             if original_vt.is_python_constant():
                 original = original_vt.as_python_constant()
             elif self.is_deferring_side_effect_checks:
@@ -1546,6 +1553,12 @@ class SideEffects:
     def clear(self) -> None:
         self.keepalive.clear()
         self.id_to_variable.clear()
+        # These hold VariableTrackers that can reach the OutputGraph (e.g. a
+        # generator whose tracer points back at it): a cycle that keeps the
+        # frame's inputs alive until a full GC. Mutation replay has already been
+        # emitted and its metadata cached by OutputGraph.cleanup().
+        self.mutation_user_stacks.clear()
+        self.store_attr_mutations.clear()
 
 
 @register_side_effect_replay_handler(
@@ -1921,6 +1934,21 @@ def _codegen_attribute_mutation(ctx: SideEffectReplayContext) -> None:
                         ]
                     )
                     side_effect_occurred = True
+            elif (
+                isinstance(var, variables.UserDefinedClassVariable)
+                and var.traced_metaclass_setattr(delete=True)
+                and hasattr(var.value, name)
+            ):
+                # The metaclass __delattr__ already ran during tracing. An
+                # attribute added and deleted in the region needs no replay.
+                cg.load_import_from("builtins", "type")
+                cg.load_method("__delattr__")
+                cg(var)
+                cg(variables.ConstantVariable.create(name))
+                ctx.suffixes.append(
+                    [*create_call_method(2), create_instruction("POP_TOP")]
+                )
+                side_effect_occurred = True
             # GENERIC_SETATTR deletions on UDOV fall through to the normal
             # DELETE_ATTR path below so descriptor semantics are preserved
             # during replay.
@@ -1962,6 +1990,17 @@ def _codegen_attribute_mutation(ctx: SideEffectReplayContext) -> None:
             cg.load_import_from("builtins", "object")
             cg.load_method("__setattr__")
             cg(var.source)  # type: ignore[attr-defined]
+            cg(variables.ConstantVariable.create(name))
+            cg(value)
+            ctx.suffixes.append([*create_call_method(3), create_instruction("POP_TOP")])
+            side_effect_occurred = True
+        elif isinstance(
+            var, variables.UserDefinedClassVariable
+        ) and var.traced_metaclass_setattr(delete=False):
+            # The metaclass __setattr__ already ran during tracing.
+            cg.load_import_from("builtins", "type")
+            cg.load_method("__setattr__")
+            cg(var)
             cg(variables.ConstantVariable.create(name))
             cg(value)
             ctx.suffixes.append([*create_call_method(3), create_instruction("POP_TOP")])
