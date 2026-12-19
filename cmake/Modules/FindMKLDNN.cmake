@@ -208,6 +208,33 @@ IF(NOT MKLDNN_FOUND)
     ENDIF()
   ENDIF()
 
+  # pin.txt is ZenDNN v6.1.3; recheck its SPDX rows in
+  # tools/linter/license_audit_manifest.toml when it changes. oneDNN still
+  # prefers a ZenDNN package (ZENDNNROOT, zendnnl_DIR), and
+  # ONEDNN_ZENDNN_SOURCE set to the absolute path of a local ZenDNN source tree
+  # is kept. Offline builds are tracked in
+  # https://github.com/pytorch/pytorch/issues/204439.
+  IF(USE_MKLDNN_ZENDNN AND NOT (IS_ABSOLUTE "${ONEDNN_ZENDNN_SOURCE}" AND IS_DIRECTORY "${ONEDNN_ZENDNN_SOURCE}"))
+    FILE(READ "${PROJECT_SOURCE_DIR}/third_party/zendnn/pin.txt" ZENDNN_PIN)
+    SET_PROPERTY(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS
+      "${PROJECT_SOURCE_DIR}/third_party/zendnn/pin.txt")
+    STRING(STRIP "${ZENDNN_PIN}" ZENDNN_PIN)
+    SET(_zendnn_pinned_source "https://github.com/amd/ZenDNN.git@${ZENDNN_PIN}")
+    # Don't warn about the URL a previous configure wrote, even if pin.txt has
+    # changed since.
+    IF(NOT "${ONEDNN_ZENDNN_SOURCE}" STREQUAL ""
+        AND NOT "${ONEDNN_ZENDNN_SOURCE}" STREQUAL "${_zendnn_pinned_source}"
+        AND NOT "${ONEDNN_ZENDNN_SOURCE}" STREQUAL "${_ZENDNN_SOURCE_WRITTEN}")
+      MESSAGE(WARNING
+        "Ignoring ONEDNN_ZENDNN_SOURCE=${ONEDNN_ZENDNN_SOURCE}: only an absolute "
+        "path to an existing ZenDNN source tree overrides "
+        "third_party/zendnn/pin.txt. Using ${_zendnn_pinned_source}.")
+    ENDIF()
+    SET(ONEDNN_ZENDNN_SOURCE "${_zendnn_pinned_source}" CACHE STRING "" FORCE)
+    SET(_ZENDNN_SOURCE_WRITTEN "${_zendnn_pinned_source}" CACHE INTERNAL "")
+  ENDIF()
+  SET(ONEDNN_X64_USE_ZEN ${USE_MKLDNN_ZENDNN} CACHE BOOL "" FORCE)
+
   IF(ONEDNN_ACCELERATE_SHIM_DIR)
     GET_DIRECTORY_PROPERTY(_saved_include_dirs INCLUDE_DIRECTORIES)
     INCLUDE_DIRECTORIES(BEFORE ${ONEDNN_ACCELERATE_SHIM_DIR})
@@ -221,6 +248,35 @@ IF(NOT MKLDNN_FOUND)
     MESSAGE("Failed to include MKL-DNN target")
     RETURN()
   ENDIF(NOT TARGET dnnl)
+
+  # oneDNN fetches ZenDNN at configure time, so its notices cannot be listed in
+  # pyproject.toml license-files. A ZenDNN package found through zendnnl_DIR
+  # does not ship them. Keep the files in sync with oneDNN's
+  # zendnn_install_package(), which does not run when oneDNN is a subproject.
+  IF(USE_MKLDNN_ZENDNN AND SKBUILD)
+    IF(zendnnl_DIR)
+      MESSAGE(WARNING
+        "ZenDNN license files are not installed into the wheel when building "
+        "against the ZenDNN package at ${zendnnl_DIR}.")
+    ELSE()
+      SET(_zendnn_licenses "${SKBUILD_METADATA_DIR}/licenses/third_party/zendnn")
+      SET(_zendnn_deps "${ZENDNNL_SOURCE_DIR}/dependencies")
+      INSTALL(FILES
+        "${ZENDNNL_SOURCE_DIR}/LICENSE"
+        "${ZENDNNL_SOURCE_DIR}/THIRD-PARTY-NOTICES"
+        DESTINATION "${_zendnn_licenses}")
+      INSTALL(FILES
+        "${_zendnn_deps}/aocldlp/LICENSE"
+        "${_zendnn_deps}/aocldlp/NOTICES"
+        DESTINATION "${_zendnn_licenses}/aocl-dlp")
+      INSTALL(FILES
+        "${_zendnn_deps}/aoclutils/License.txt"
+        "${_zendnn_deps}/aoclutils/NOTICES.txt"
+        DESTINATION "${_zendnn_licenses}/aocl-utils")
+      INSTALL(FILES "${_zendnn_deps}/json/LICENSE.MIT"
+        DESTINATION "${_zendnn_licenses}/nlohmann-json")
+    ENDIF()
+  ENDIF()
 
   IF(NOT APPLE AND CMAKE_COMPILER_IS_GNUCC)
     TARGET_COMPILE_OPTIONS(dnnl PRIVATE -Wno-maybe-uninitialized)

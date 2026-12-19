@@ -390,6 +390,10 @@ These backends include:
 ```
 
 ```{eval-rst}
+.. autofunction::  torch.backends.mkldnn.is_zendnn_available
+```
+
+```{eval-rst}
 .. autoclass::  torch.backends.mkldnn.verbose
 ```
 
