@@ -14,7 +14,7 @@ namespace at::vec {
 inline namespace CPU_CAPABILITY {
 
 // Following vec128_half_neon.h, we only support aarch64.
-#if !defined(C10_MOBILE) && defined(__aarch64__)
+#if !defined(C10_MOBILE) && (defined(__aarch64__) || defined(_M_ARM64))
 #ifdef __BIG_ENDIAN__
 #error "Big endian is not supported."
 #endif
@@ -275,6 +275,13 @@ class Vectorized<c10::BFloat16> : public Vectorized16<
       value_type val5,
       value_type val6,
       value_type val7)
+#if defined(_M_ARM64) && !defined(__clang__)
+  {
+    const uint16_t lanes[] = {
+        val0.x, val1.x, val2.x, val3.x, val4.x, val5.x, val6.x, val7.x};
+    values = at_vreinterpretq_bf16_u16(vld1q_u16(lanes));
+  }
+#else
       : Vectorized16(at_bfloat16x8_t{
             c10::bit_cast<at_bfloat16_t>(val0.x),
             c10::bit_cast<at_bfloat16_t>(val1.x),
@@ -283,7 +290,9 @@ class Vectorized<c10::BFloat16> : public Vectorized16<
             c10::bit_cast<at_bfloat16_t>(val4.x),
             c10::bit_cast<at_bfloat16_t>(val5.x),
             c10::bit_cast<at_bfloat16_t>(val6.x),
-            c10::bit_cast<at_bfloat16_t>(val7.x)}) {}
+            c10::bit_cast<at_bfloat16_t>(val7.x)}) {
+  }
+#endif
 
   static Vectorized<c10::BFloat16> blendv(
       const Vectorized<c10::BFloat16>& a,
@@ -651,7 +660,7 @@ Vectorized<c10::BFloat16> inline fmadd(
       fmadd(a_float_high, b_float_high, c_float_high));
 }
 
-#endif // !defined(C10_MOBILE) && defined(__aarch64__)
+#endif // !defined(C10_MOBILE) && (defined(__aarch64__) || defined(_M_ARM64))
 
 } // namespace CPU_CAPABILITY
 } // namespace at::vec
