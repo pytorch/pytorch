@@ -26,6 +26,7 @@ from torch._dynamo.source import (
     GlobalSource,
     is_from_global_source,
     is_from_local_source,
+    SyntheticLocalSource,
 )
 from torch._environment import is_fbcode
 from torch._functorch._aot_autograd.schemas import PlainTensorMeta
@@ -571,6 +572,11 @@ def _constant_to_global(s: Source) -> Source:
 
 
 def _guardable_source(s: Source) -> Source:
+    # SyntheticLocalSource for nn.Parameter(data) wraps a graph-input tensor
+    # whose storage comes from backing_source, so guard on backing_source
+    # instead (recursing to also map ConstantSource backing through G).
+    if isinstance(s, SyntheticLocalSource) and s.backing_source is not None:
+        return _guardable_source(s.backing_source)
     # Dynamo installs assume_constant_result values as frame globals under their
     # ConstantSource name, so guard on them through G. Clone only those sources:
     # cloning rebuilds every link of the chain.
@@ -637,7 +643,7 @@ def storage_overlap_partition_guard(
             or source is None
             or source in seen_sources
             # Guards only see the frame's locals and globals, not values Dynamo
-            # creates, such as nn.Parameter(x) built in the frame or
+            # creates, such as unbacked synthetic locals or
             # random.random() results.
             or not (is_from_local_source(source) or is_from_global_source(source))
         ):
