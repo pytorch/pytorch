@@ -29,6 +29,7 @@ from torch.testing._internal.common_cuda import (
 )
 from torch.testing._internal.common_dtype import get_all_dtypes
 from torch.testing._internal.common_utils import (
+    _omit_skipped_tests,
     _TestParametrizer,
     _uses_default_test_setup,
     add_skip_condition,
@@ -898,15 +899,15 @@ class CUDATestBase(DeviceTypeTestBase):
     @classmethod
     def _capabilities(cls):
         from torch.testing._internal.common_cuda import (
+            PLATFORM_SUPPORTS_BF16,
             PLATFORM_SUPPORTS_FLASH_ATTENTION,
             PLATFORM_SUPPORTS_FP8,
             PLATFORM_SUPPORTS_MEM_EFF_ATTENTION,
-            SM80OrLater,
         )
 
         return {
             Capability.dtype.fp8: lambda: PLATFORM_SUPPORTS_FP8,
-            Capability.dtype.bf16: lambda: SM80OrLater,
+            Capability.dtype.bf16: lambda: PLATFORM_SUPPORTS_BF16,
             Capability.attention.flash_attention: lambda: (
                 PLATFORM_SUPPORTS_FLASH_ATTENTION
             ),
@@ -1478,6 +1479,8 @@ def instantiate_device_type_tests(
                 # classmethod descriptors.
                 nontest = generic_test_class.__dict__[name]
                 setattr(device_type_test_class, name, nontest)
+
+        _omit_skipped_tests(device_type_test_class)
 
         # Mimics defining the instantiated class in the caller's file
         # by setting its module to the given class's and adding
