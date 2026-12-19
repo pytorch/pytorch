@@ -415,7 +415,7 @@ class autocast:
                 f"User specified an unsupported autocast device_type '{self.device}'"
             )
 
-        device_supported_dtypes = [torch.bfloat16, torch.float16]
+        device_supported_dtypes = [torch.bfloat16, torch.float16, torch.float32]
 
         self.custom_backend_name = torch._C._get_privateuse1_backend_name()
         if self.device == self.custom_backend_name:

@@ -310,6 +310,13 @@ class TestAutocastDevice(TestCase):
         with torch.amp.autocast(device_type=device):
             m(x, (hx, cx))
 
+    def test_autocast_float32_mixed_dtype_linear(self, device):
+        linear = torch.nn.Linear(4, 3, device=device, dtype=torch.bfloat16)
+        x = torch.randn(2, 4, device=device, dtype=torch.float32)
+        with torch.autocast(device_type=device, dtype=torch.float32):
+            output = linear(x)
+        self.assertEqual(output.dtype, torch.float32)
+
 
 class TestAutocastMPS(TestCase):
     hw_classification = HardwareClassification.MPS
@@ -317,9 +324,9 @@ class TestAutocastMPS(TestCase):
     def test_mps_autocast_error_message(self, device):
         with self.assertWarnsRegex(
             UserWarning,
-            "MPS Autocast only supports dtypes of torch.bfloat16, torch.float16 currently.",
+            "MPS Autocast only supports dtypes of torch.bfloat16, torch.float16, torch.float32 currently.",
         ):
-            with torch.autocast(device_type="mps", dtype=torch.float32):
+            with torch.autocast(device_type="mps", dtype=torch.double):
                 _ = torch.ones(10)
 
     def test_mps_autocast_bfloat16_supported(self, device):
