@@ -32,6 +32,7 @@
 #include "output_perfetto.h"
 #endif
 
+// CI timing experiment 20261219-r2-kineto-pull; not for landing.
 #include "Logger.h"
 
 using namespace std::chrono;
