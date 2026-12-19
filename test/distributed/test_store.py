@@ -345,6 +345,36 @@ class FileStoreTest(TestCase, StoreTestBase):
         return 6
 
 
+@instantiate_parametrized_tests
+class FileStoreUnicodePathTest(TestCase):
+    hw_classification = HardwareClassification.GENERIC
+
+    @parametrize(
+        "dirname,filename",
+        [
+            subtest(("caf\u00e9", "store"), name="accented_directory"),
+            subtest(("\u4e2d\u6587", "store"), name="chinese_directory"),
+            subtest(("data", "caf\u00e9"), name="accented_filename"),
+            subtest(("data", "\u4e2d\u6587"), name="chinese_filename"),
+        ],
+    )
+    def test_unicode_path(self, dirname, filename):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            directory = os.path.join(temp_dir, dirname)
+            os.mkdir(directory)
+            path = os.path.join(directory, filename)
+
+            store = dist.FileStore(path, 1)
+            try:
+                store.set("key", "value")
+                self.assertEqual(store.get("key"), b"value")
+                self.assertTrue(os.path.isfile(path), repr(path))
+            finally:
+                del store
+
+            self.assertFalse(os.path.exists(path), repr(path))
+
+
 @skip_if_win32()
 class HashStoreTest(TestCase, StoreTestBase):
     hw_classification = HardwareClassification.GENERIC

@@ -7,6 +7,7 @@
 
 #ifdef _WIN32
 #include <c10/util/FileSystem.h>
+#include <c10/util/Unicode.h>
 #include <c10/util/win32-headers.h>
 #include <fileapi.h>
 #include <io.h>
@@ -142,10 +143,15 @@ class File {
       int flags,
       std::chrono::milliseconds timeout) {
     const auto start = std::chrono::steady_clock::now();
+#ifdef _WIN32
+    const auto widePath = c10::u8u16(path);
+#endif
     while (true) {
 #ifdef _WIN32
-      fd_ = syscall(std::bind(
-          ::open, path.c_str(), flags | _O_BINARY, _S_IREAD | _S_IWRITE));
+      fd_ = syscall([&widePath, flags] {
+        return ::_wopen(
+            widePath.c_str(), flags | _O_BINARY, _S_IREAD | _S_IWRITE);
+      });
 #else
       fd_ = syscall([capture0 = path.c_str(), flags] {
         return ::open(capture0, flags, 0644);
@@ -160,7 +166,8 @@ class File {
 #ifdef _WIN32
       // if the parent folder doesn't exist it will never be able to create the
       // file so we can skip the retry
-      if (!c10::filesystem::exists(c10::filesystem::path(path).parent_path())) {
+      if (!c10::filesystem::exists(
+              c10::filesystem::path(widePath).parent_path())) {
         break;
       }
 #endif
@@ -312,7 +319,14 @@ FileStore::~FileStore() {
   // occur between that code and this destructor. As a result, we check for
   // file existence before cleanup
 #ifdef _WIN32
-  int res = syscall(std::bind(::_access, path_.c_str(), 0));
+  std::wstring widePath;
+  try {
+    widePath = c10::u8u16(path_);
+  } catch (...) {
+    // Skip cleanup if the path cannot be converted during destruction.
+    return;
+  }
+  int res = syscall([&widePath] { return ::_waccess(widePath.c_str(), 0); });
 #else
   int res =
       syscall([filepath = path_.c_str()] { return ::access(filepath, F_OK); });
@@ -331,7 +345,11 @@ FileStore::~FileStore() {
   // Clean up the file if number of references is 0.
   if (refCount == 0 && numWorkers_ >= 0 && numFinishedWorker >= numWorkers_) {
     // Best effort removal without checking the return
+#ifdef _WIN32
+    ::_wremove(widePath.c_str());
+#else
     ::remove(path_.c_str());
+#endif
   }
 }
 
