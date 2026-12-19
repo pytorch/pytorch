@@ -27,6 +27,7 @@ from torch.testing._internal.common_utils import (
     IS_FBCODE,
     IS_LINUX,
     IS_WINDOWS,
+    parametrize,
     requires_mkl,
     skipIfXpu,
     TEST_ACL,
@@ -337,6 +338,63 @@ class TestPatternMatcherGeneric(TestPatternMatcherBase):
     def test_conv3d_unary(self, device):
         self.device = device
         self._test_conv_unary_base(dim=5)
+
+    @skipIfNoDynamoSupport
+    @skipIfNoONEDNN
+    @parametrize("dim", [4, 5])
+    @parametrize("case", ["permute_ln_conv", "permute_ln_depthwise", "one_channel"])
+    @parametrize("channels_last", [True, False])
+    def test_conv_input_strides_fixed_by_size1_dims(
+        self, device, dim, case, channels_last
+    ):
+        # Conv inputs whose strides require_stride_order cannot change because of
+        # size-1 dims: a zero batch stride after permute -> LayerNorm -> permute
+        # (ConvNeXt), and a 1-channel input.
+        self.device = device
+        conv_cls = torch.nn.Conv2d if dim == 4 else torch.nn.Conv3d
+
+        class PermuteLayerNormConv(torch.nn.Module):
+            def __init__(self, groups):
+                super().__init__()
+                self.ln = torch.nn.LayerNorm(16)
+                self.conv = conv_cls(16, 16, 3, padding=1, groups=groups)
+
+            def forward(self, x):
+                return self.conv(self.ln(x.movedim(1, -1)).movedim(-1, 1))
+
+        if case == "one_channel":
+            mod, c = conv_cls(1, 16, 3, padding=1), 1
+        else:
+            groups = 16 if case == "permute_ln_depthwise" else 1
+            mod, c = PermuteLayerNormConv(groups), 16
+        cl_format = torch.channels_last if dim == 4 else torch.channels_last_3d
+        memory_format = cl_format if channels_last else torch.contiguous_format
+        spatial = (12, 12) if dim == 4 else (6, 6, 6)
+        mod = mod.eval().to(memory_format=memory_format)
+        v = torch.randn(1, c, *spatial).to(memory_format=memory_format)
+
+        def matcher_check_fn():
+            self.assertEqual(
+                counters["inductor"]["mkldnn_conv_weight_pack_matcher_count"], 1
+            )
+
+        self._test_common(mod, (v,), matcher_check_fn)
+
+    @skipIfNoDynamoSupport
+    @skipIfNoONEDNN
+    # Keeps the weight contiguous, so only the input decides the output layout.
+    @config.patch(layout_optimization=False)
+    def test_conv_channels_last_input_unbacked_batch(self, device):
+        mod = torch.nn.Conv2d(16, 8, 3, padding=1).eval().to(device)
+        x = torch.randn(2, 16, 8, 8).to(device, memory_format=torch.channels_last)
+        torch._dynamo.decorators.mark_unbacked(x, 0)
+        counters.clear()
+        torch._dynamo.reset()
+        with torch.no_grad():
+            self.assertEqual(torch.compile(mod)(x), mod(x))
+        self.assertEqual(
+            counters["inductor"]["mkldnn_conv_weight_pack_matcher_count"], 1
+        )
 
     def _test_conv_transpose_unary_base(self, dim=4):
         if dim != 4 and dim != 5:
