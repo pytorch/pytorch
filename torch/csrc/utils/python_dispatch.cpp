@@ -1358,6 +1358,8 @@ static PyObject* pyobject_redispatch_vectorcall(
         name);
     return nullptr;
   }
+  // Use pybind11's caster directly so type-checking and unboxing happen in one
+  // lookup on this hot redispatch path (instead of py::isinstance + py::cast).
   py::detail::make_caster<c10::DispatchKeySet> key_set_caster;
   if (!key_set_caster.load(py::handle(args[0]), /*convert=*/false)) {
     PyErr_Format(
