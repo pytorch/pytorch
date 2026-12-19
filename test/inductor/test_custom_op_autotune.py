@@ -1542,6 +1542,32 @@ class TestCustomOpAutoTune(TestCase):
         )
 
 
+    def test_lambda_decomposition_variant_name(self):
+        # Regression test for #209375: passing a lambda as the decomposition
+        # produced a variant name containing '<lambda>', which is not a valid
+        # Python identifier.  The generated benchmark wrapper had a SyntaxError
+        # and the lambda decomposition was silently dropped.
+        from torch._inductor.codegen.subgraph import SubgraphTemplate
+
+        # _generate_variant_name must return a valid identifier for a lambda.
+        dummy = SubgraphTemplate.__new__(SubgraphTemplate)
+        name_no_kwargs = dummy._generate_variant_name(lambda x: x, {})
+        self.assertRegex(name_no_kwargs, r"^[A-Za-z_][A-Za-z0-9_]*$")
+        self.assertNotIn("<", name_no_kwargs)
+        self.assertNotIn(">", name_no_kwargs)
+
+        name_with_kwargs = dummy._generate_variant_name(lambda x: x, {"scale": 2})
+        self.assertRegex(name_with_kwargs, r"^[A-Za-z_][A-Za-z0-9_]*$")
+        self.assertNotIn("<", name_with_kwargs)
+        self.assertNotIn(">", name_with_kwargs)
+
+        # Named functions must still produce their real name.
+        def my_decomp(x):
+            return x
+
+        self.assertIn("my_decomp", dummy._generate_variant_name(my_decomp, {}))
+
+
 instantiate_parametrized_tests(TestCustomOpAutoTune)
 
 
