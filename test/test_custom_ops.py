@@ -2033,7 +2033,7 @@ class TestCustomOp(CustomOpTestCaseBase):
 
         # Verify subclass-only calls stay on the fast path instead of handing
         # back to cpp_dispatch.
-        if not torch.overrides._is_torch_function_mode_enabled():
+        if not torch._C._is_torch_function_mode_enabled():
             handed_back = []
             direct = self._make_direct_pyobj_dispatch(op, handed_back)
             for args, kwargs in (
