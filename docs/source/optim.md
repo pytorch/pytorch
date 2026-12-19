@@ -801,6 +801,10 @@ learning rate from its initial value to 0.05 in 5 epochs within each parameter g
 You can also use cosine annealing to a fixed value instead of linear annealing by setting
 `anneal_strategy="cos"`.
 
+{class}`~torch.optim.swa_utils.SWALR` is not the only option. SWA can also use a cyclical
+learning rate schedule; {ref}`swa-cyclical-lr` demonstrates a cyclical variant built with
+{class}`torch.optim.lr_scheduler.CyclicLR`'s triangular policy.
+
 
 ### Taking care of batch normalization
 
@@ -852,6 +856,55 @@ and start to collect SWA averages of the parameters at epoch 160:
 >>> # Use swa_model to make predictions on test data
 >>> preds = swa_model(test_input)
 ```
+
+(swa-cyclical-lr)=
+
+### Putting it all together: SWA with a cyclical learning rate
+
+Instead of annealing to a constant learning rate with {class}`~torch.optim.swa_utils.SWALR`,
+you can cycle the learning rate and add a snapshot of the weights to the average at the end of
+each cycle, when the learning rate returns to `base_lr`. This example demonstrates a cyclical
+variant built with {class}`torch.optim.lr_scheduler.CyclicLR`'s triangular policy, stepped
+after every batch rather than every epoch: the learning rate rises from `base_lr` to `max_lr`
+over the first half of each cycle and falls back to `base_lr` over the second half. We train
+for 300 epochs with 6-epoch cycles and collect a snapshot at the end of each cycle starting
+from `swa_start`:
+
+```python
+>>> loader, optimizer, model, loss_fn = ...
+>>> swa_model = torch.optim.swa_utils.AveragedModel(model)
+>>> cycle_epochs = 6
+>>> swa_start = 160
+>>> steps_per_cycle = cycle_epochs * len(loader)
+>>> step_size_up = steps_per_cycle // 2
+>>> step_size_down = steps_per_cycle - step_size_up
+>>> scheduler = torch.optim.lr_scheduler.CyclicLR(
+>>>         optimizer, base_lr=0.01, max_lr=0.05,
+>>>         step_size_up=step_size_up, step_size_down=step_size_down,
+>>>         cycle_momentum=False)
+>>>
+>>> for epoch in range(300):
+>>>       for input, target in loader:
+>>>           optimizer.zero_grad()
+>>>           loss_fn(model(input), target).backward()
+>>>           optimizer.step()
+>>>           scheduler.step()
+>>>       # The learning rate is back at base_lr at the end of every cycle
+>>>       if epoch >= swa_start and (epoch + 1) % cycle_epochs == 0:
+>>>           swa_model.update_parameters(model)
+>>>
+>>> # Update bn statistics for the swa_model at the end
+>>> torch.optim.swa_utils.update_bn(loader, swa_model)
+>>> # Use swa_model to make predictions on test data
+>>> swa_model.eval()
+>>> preds = swa_model(test_input)
+```
+
+With `cycle_momentum=True` (the default), `CyclicLR` overwrites the optimizer's `momentum` (or
+`betas[0]`) to cycle between `base_momentum` (`0.8`) and `max_momentum` (`0.9`), including on
+`SGD(..., momentum=0)` because `"momentum"` is always in `SGD.defaults`. Passing
+`cycle_momentum=False` preserves the optimizer's configured momentum and is also required for
+optimizers without `momentum` or `betas`.
 
 ### Putting it all together: EMA
 
