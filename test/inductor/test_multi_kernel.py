@@ -640,6 +640,7 @@ class MultiKernelTest(TestCase):
 instantiate_device_type_tests(
     MultiKernelTest, globals(), except_for="cpu", allow_xpu=True
 )
+instantiate_device_type_tests(MultiKernelTestOnlyCuda, globals(), only_for="cuda")
 
 
 if __name__ == "__main__":
