@@ -906,14 +906,6 @@ class ComboKernelTests(TestCase):
         }
     )
     def test_fuse_mix_order_reductions_combo_kernels(self):
-        # Inductor splits the column sum of 1024 outputs only on GPUs with more
-        # than 16 SMs, and the pass finalizes only split column sums.
-        from torch._inductor.runtime.hints import DeviceProperties
-
-        props = DeviceProperties.create(torch.device(GPU_TYPE))
-        if props.multi_processor_count <= 16:
-            self.skipTest("too few SMs to split a column sum of 1024 outputs")
-
         def fn(x, y, z):
             # FusedMixOrderReductions produces row_sum (buf0)
             row_sum = x.sum(dim=1)
