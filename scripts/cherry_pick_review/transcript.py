@@ -4,8 +4,9 @@
 The review may only recommend `likely_approve` after reading the release diff
 (and the trunk diff when the two differ). The prompt asks for that; this script
 checks it from what the model did rather than what it says: it reads the
-claude-code-action execution file (a JSON list of SDK messages) and collects the
-inputs a `Read` or `Grep` tool call opened under /tmp/cp-review.
+agent sandbox's execution file (a JSON list of SDK messages) and collects the
+inputs a `Read` or `Grep` tool call opened under /workspace/inputs, where the
+agent sandbox puts them.
 
 Only names from INPUTS are reported, so the output carries no text the model
 chose. An unreadable or unfamiliar transcript yields an empty list, which makes
@@ -23,7 +24,7 @@ from pathlib import Path
 from typing import Any
 
 
-INPUT_DIR = "/tmp/cp-review/"
+INPUT_DIR = "/workspace/inputs/"
 INPUTS = {"release.diff", "trunk.diff", "diff_comparison.md"}
 
 
