@@ -3435,7 +3435,10 @@ class TestNestedTensorAutograd(NestedTensorTestCase):
         if not torch.autograd.gradcheck(grad_test_func, inputs=data):
             raise AssertionError("gradcheck failed for nested_tensor_bmm")
 
-    @tf32_on_and_off(0.008)
+    # On XPU, oneDNN runs the 2D nested grad gemm (2x4 @ 4x6) in TF32 (RTZ
+    # truncation) while the 3D padded batched gemm (2x3x5 @ 2x5x6) falls back
+    # to FP32, giving max abs diff ~0.0162 (~1.3e-3 rel); 0.03 gives ~2x margin.
+    @tf32_on_and_off(0.03 if TEST_XPU else 0.008)
     def test_nested_tensor_bmm_backward(self, device):
         nt0 = torch.nested.nested_tensor(
             [torch.randn((2, 6)), torch.randn((3, 6))],

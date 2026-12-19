@@ -42,7 +42,7 @@ from torch.testing._internal.common_utils import dtype_name, freeze_rng_state, r
     skipIfTorchDynamo, gcIfJetson, set_default_dtype, skipIfNoCuteDSL, isRocmArchAnyOf, MI200_ARCH, \
     MI300_ARCH, MI350_ARCH, MI450_ARCH, runOnRocmArch, \
     TEST_WITH_TORCHDYNAMO, HardwareClassification, serialTest, decorateIf, skipIfCppFakeTensor, \
-    skipIfXpu
+    skipIfXpu, TEST_XPU
 from torch.testing._internal.common_cuda import TEST_CUDA, TEST_CUDNN, \
     PLATFORM_SUPPORTS_BF16, has_device_side_assert
 from torch._native.ops.norm.rmsnorm_impl import _SUPPORTED_ARCHES as _CUTEDSL_RMSNORM_ARCHES
@@ -6284,10 +6284,11 @@ add_test(NewModuleTest(
     input_size=(4, 16),
     fullname='AdaptiveLogSoftmax',
     with_tf32=True,
-    # ROCm: gfx942 XF32 param-grad error 0.0056 (1.24 x 2^-10, a single TF32-class gemm)
-    # against a tolerance with no headroom. 0.012 is 2x the measurement, see
+    # ROCm (gfx942 XF32) and XPU (oneDNN TF32 RTZ) produce ~0.0056 param-grad
+    # error (1.24 x 2^-10, a single TF32-class gemm) against a tolerance with
+    # no headroom. 0.012 is 2x the measurement, see
     # https://github.com/pytorch/pytorch/issues/196605.
-    tf32_precision=0.012 if TEST_WITH_ROCM else 0.005,
+    tf32_precision=0.012 if TEST_WITH_ROCM or TEST_XPU else 0.005,
     default_dtype=torch.double))
 
 

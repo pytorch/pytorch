@@ -16,8 +16,8 @@ import torch.nn.functional as F
 from torch.nn import _reduction as _Reduction
 from torch.testing._internal import common_utils
 from torch.testing._internal.common_utils import TestCase, to_gpu, freeze_rng_state, is_iterable, \
-    gradcheck, gradgradcheck, MI300_ARCH, set_default_dtype, skipIfRocmArch, skipIfTorchDynamo, TEST_WITH_ROCM, \
-    TEST_ACCELERATOR, TEST_MPS
+    gradcheck, gradgradcheck, MI300_ARCH, set_default_dtype, skipIfRocmArch, skipIfTorchDynamo, skipIfXpu, \
+    TEST_WITH_ROCM, TEST_ACCELERATOR, TEST_MPS, TEST_XPU
 from torch.testing._internal.common_cuda import SM90OrLater
 from torch.autograd.gradcheck import _get_numerical_jacobian, _iter_tensors
 from torch.autograd import Variable
@@ -58,8 +58,9 @@ module_tests = [
         reference_fn=lambda i, p, _: torch.mm(i, p[0].t()) + p[1].view(1, -1).expand(4, 8),
         with_tf32=True,
         # See no_bias variant below for rationale; same K=10 shape, seed-
-        # dependent realization near the AMD XF32 envelope (issue #155216).
-        tf32_precision=0.01 if TEST_WITH_ROCM else 0.005,
+        # dependent realization near the AMD XF32 / XPU oneDNN TF32 RTZ
+        # envelope (~6.2e-3 on XPU Max 1100; issue #155216).
+        tf32_precision=0.01 if TEST_WITH_ROCM or TEST_XPU else 0.005,
         default_dtype=torch.double,
     ),
     dict(
@@ -70,10 +71,11 @@ module_tests = [
         desc='no_bias',
         reference_fn=lambda i, p, _: torch.mm(i, p[0].t()),
         with_tf32=True,
-        # AMD XF32 at K=10 sits right at the 0.005 envelope (ideal 5.2e-3;
-        # ideal NV-TF32 2.3e-3). ROCm tolerance relaxed to cover the
+        # AMD XF32 and XPU oneDNN TF32 (RTZ truncation) at K=10 sit right at
+        # the 0.005 envelope (ideal 5.2e-3, ~5.8e-3 on XPU Max 1100; ideal
+        # NV-TF32 2.3e-3). ROCm/XPU tolerance relaxed to cover the
         # seed-dependent realization; see https://github.com/jeffdaily/tf32_analysis.
-        tf32_precision=0.01 if TEST_WITH_ROCM else 0.005,
+        tf32_precision=0.01 if TEST_WITH_ROCM or TEST_XPU else 0.005,
         default_dtype=torch.double,
     ),
     dict(
@@ -1085,6 +1087,11 @@ def get_new_module_tests():
         multimarginloss_p_no_reduce_test(),
         multimarginloss_margin_no_reduce_test(),
         multimarginloss_weights_no_reduce_test(),
+        # On XPU, oneDNN TF32 truncates fp32 inputs toward zero (RTZ) rather
+        # than round-to-nearest-even. Because test_accelerator checks with
+        # rtol=0, the ~1e-3..4e-3 relative bias on grad_weight reaches up to
+        # ~0.010 on Conv1d/ConvTranspose1d and ~0.020 on Conv2d/ConvTranspose2d,
+        # so XPU uses 0.02 (1D) / 0.04 (2D) / 0.05 (3D) for ~2x headroom.
         dict(
             module_name='Conv1d',
             constructor_args=(4, 5, 3),
@@ -1092,7 +1099,7 @@ def get_new_module_tests():
             input_size=(2, 4, 10),
             cudnn=True,
             with_tf32=True,
-            tf32_precision=0.005,
+            tf32_precision=0.02 if TEST_XPU else 0.005,
             default_dtype=torch.double,
         ),
         dict(
@@ -1103,7 +1110,7 @@ def get_new_module_tests():
             cudnn=True,
             desc='stride',
             with_tf32=True,
-            tf32_precision=0.005,
+            tf32_precision=0.02 if TEST_XPU else 0.005,
             default_dtype=torch.double,
         ),
         dict(
@@ -1114,7 +1121,7 @@ def get_new_module_tests():
             cudnn=True,
             desc='pad1',
             with_tf32=True,
-            tf32_precision=0.01,
+            tf32_precision=0.02 if TEST_XPU else 0.01,
             default_dtype=torch.double,
         ),
         dict(
@@ -1125,7 +1132,7 @@ def get_new_module_tests():
             cudnn=True,
             desc='pad2',
             with_tf32=True,
-            tf32_precision=0.005,
+            tf32_precision=0.02 if TEST_XPU else 0.005,
             default_dtype=torch.double,
         ),
         dict(
@@ -1166,7 +1173,7 @@ def get_new_module_tests():
             cpp_constructor_args='torch::nn::Conv1dOptions(4, 5, 3).dilation(2)',
             input_size=(2, 4, 10),
             with_tf32=True,
-            tf32_precision=0.005,
+            tf32_precision=0.02 if TEST_XPU else 0.005,
             default_dtype=torch.double,
         ),
         dict(
@@ -1176,7 +1183,7 @@ def get_new_module_tests():
             input_size=(2, 4, 6),
             cudnn=True,
             with_tf32=True,
-            tf32_precision=0.005,
+            tf32_precision=0.02 if TEST_XPU else 0.005,
             default_dtype=torch.double,
         ),
         dict(
@@ -1186,7 +1193,7 @@ def get_new_module_tests():
             input_size=(2, 4, 10),
             cudnn=True,
             with_tf32=True,
-            tf32_precision=0.005,
+            tf32_precision=0.02 if TEST_XPU else 0.005,
             default_dtype=torch.double,
         ),
         dict(
@@ -1196,7 +1203,7 @@ def get_new_module_tests():
             input_size=(2, 4, 10),
             cudnn=True,
             with_tf32=True,
-            tf32_precision=0.005,
+            tf32_precision=0.02 if TEST_XPU else 0.005,
             default_dtype=torch.double,
         ),
         dict(
@@ -1206,7 +1213,7 @@ def get_new_module_tests():
             input_size=(2, 4, 10),
             cudnn=True,
             with_tf32=True,
-            tf32_precision=0.005,
+            tf32_precision=0.02 if TEST_XPU else 0.005,
             default_dtype=torch.double,
         ),
         dict(
@@ -1216,7 +1223,7 @@ def get_new_module_tests():
             input_size=(2, 4, 10),
             cudnn=True,
             with_tf32=True,
-            tf32_precision=0.005,
+            tf32_precision=0.02 if TEST_XPU else 0.005,
             default_dtype=torch.double,
         ),
         dict(
@@ -1226,7 +1233,7 @@ def get_new_module_tests():
             cudnn=True,
             input_size=(1, 3, 7),
             with_tf32=True,
-            tf32_precision=0.005,
+            tf32_precision=0.02 if TEST_XPU else 0.005,
             default_dtype=torch.double,
         ),
         dict(
@@ -1238,7 +1245,7 @@ def get_new_module_tests():
             cudnn=True,
             desc='no_bias',
             with_tf32=True,
-            tf32_precision=0.005,
+            tf32_precision=0.02 if TEST_XPU else 0.005,
             default_dtype=torch.double,
         ),
         dict(
@@ -1250,7 +1257,7 @@ def get_new_module_tests():
             cudnn=True,
             desc='dilated',
             with_tf32=True,
-            tf32_precision=0.005,
+            tf32_precision=0.02 if TEST_XPU else 0.005,
             default_dtype=torch.double,
         ),
         dict(
@@ -1261,7 +1268,7 @@ def get_new_module_tests():
             cudnn=True,
             input_size=(2, 4, 7),
             with_tf32=True,
-            tf32_precision=0.005,
+            tf32_precision=0.02 if TEST_XPU else 0.005,
             default_dtype=torch.double,
         ),
         dict(
@@ -1272,7 +1279,7 @@ def get_new_module_tests():
             cudnn=True,
             check_with_long_tensor=True,
             with_tf32=True,
-            tf32_precision=0.005,
+            tf32_precision=0.04 if TEST_XPU else 0.005,
             default_dtype=torch.double,
         ),
         dict(
@@ -1284,7 +1291,7 @@ def get_new_module_tests():
             desc='strided',
             check_with_long_tensor=True,
             with_tf32=True,
-            tf32_precision=0.005,
+            tf32_precision=0.04 if TEST_XPU else 0.005,
             default_dtype=torch.double,
         ),
         dict(
@@ -1296,7 +1303,7 @@ def get_new_module_tests():
             desc='padding',
             check_with_long_tensor=True,
             with_tf32=True,
-            tf32_precision=0.005,
+            tf32_precision=0.04 if TEST_XPU else 0.005,
             default_dtype=torch.double,
         ),
         dict(
@@ -1308,7 +1315,7 @@ def get_new_module_tests():
             desc='dilated',
             check_with_long_tensor=True,
             with_tf32=True,
-            tf32_precision=0.005,
+            tf32_precision=0.04 if TEST_XPU else 0.005,
             default_dtype=torch.double,
         ),
         dict(
@@ -1321,7 +1328,7 @@ def get_new_module_tests():
             desc='no_bias',
             check_with_long_tensor=True,
             with_tf32=True,
-            tf32_precision=0.015,
+            tf32_precision=0.04 if TEST_XPU else 0.015,
             default_dtype=torch.double,
         ),
         dict(
@@ -1342,7 +1349,7 @@ def get_new_module_tests():
             cudnn=True,
             check_with_long_tensor=True,
             with_tf32=True,
-            tf32_precision=0.015,
+            tf32_precision=0.04 if TEST_XPU else 0.015,
             default_dtype=torch.double,
         ),
         dict(
@@ -1352,7 +1359,7 @@ def get_new_module_tests():
             input_size=(2, 4, 6, 5),
             check_with_long_tensor=True,
             with_tf32=True,
-            tf32_precision=0.015,
+            tf32_precision=0.04 if TEST_XPU else 0.015,
             default_dtype=torch.double,
         ),
         dict(
@@ -1362,7 +1369,7 @@ def get_new_module_tests():
             input_size=(2, 2, 6, 5),
             cudnn=True,
             with_tf32=True,
-            tf32_precision=0.005,
+            tf32_precision=0.04 if TEST_XPU else 0.005,
             default_dtype=torch.double,
         ),
         dict(
@@ -1372,7 +1379,7 @@ def get_new_module_tests():
             input_size=(2, 2, 6, 5),
             cudnn=True,
             with_tf32=True,
-            tf32_precision=0.01,
+            tf32_precision=0.04 if TEST_XPU else 0.01,
             default_dtype=torch.double,
         ),
         dict(
@@ -1382,7 +1389,7 @@ def get_new_module_tests():
             input_size=(2, 2, 6, 5),
             cudnn=True,
             with_tf32=True,
-            tf32_precision=0.01,
+            tf32_precision=0.04 if TEST_XPU else 0.01,
             default_dtype=torch.double,
         ),
         dict(
@@ -1394,7 +1401,7 @@ def get_new_module_tests():
             input_size=(1, 3, 7, 6),
             check_with_long_tensor=True,
             with_tf32=True,
-            tf32_precision=0.01,
+            tf32_precision=0.04 if TEST_XPU else 0.01,
             default_dtype=torch.double,
         ),
         dict(
@@ -1412,7 +1419,7 @@ def get_new_module_tests():
             desc='dilated',
             check_with_long_tensor=True,
             with_tf32=True,
-            tf32_precision=0.01,
+            tf32_precision=0.04 if TEST_XPU else 0.01,
             default_dtype=torch.double,
         ),
         dict(
@@ -1425,7 +1432,7 @@ def get_new_module_tests():
             desc='no_bias',
             check_with_long_tensor=True,
             with_tf32=True,
-            tf32_precision=0.01,
+            tf32_precision=0.04 if TEST_XPU else 0.01,
             default_dtype=torch.double,
         ),
         dict(
@@ -1436,7 +1443,7 @@ def get_new_module_tests():
             cudnn=True,
             check_with_long_tensor=True,
             with_tf32=True,
-            tf32_precision=0.01,
+            tf32_precision=0.04 if TEST_XPU else 0.01,
             default_dtype=torch.double,
         ),
         dict(
@@ -1445,7 +1452,7 @@ def get_new_module_tests():
             cpp_constructor_args='torch::nn::Conv2dOptions(4, 4, {3, 3}).groups(4)',
             input_size=(2, 4, 6, 6),
             with_tf32=True,
-            tf32_precision=0.005,
+            tf32_precision=0.04 if TEST_XPU else 0.005,
             default_dtype=torch.double,
         ),
         dict(
@@ -1454,7 +1461,7 @@ def get_new_module_tests():
             cpp_constructor_args='torch::nn::Conv2dOptions(4, 8, {3, 3}).groups(4)',
             input_size=(2, 4, 6, 6),
             with_tf32=True,
-            tf32_precision=0.005,
+            tf32_precision=0.04 if TEST_XPU else 0.005,
             default_dtype=torch.double,
         ),
         dict(
@@ -1463,7 +1470,7 @@ def get_new_module_tests():
             cpp_constructor_args='torch::nn::Conv2dOptions(4, 4, {3, 3}).stride({2, 2}).groups(4)',
             input_size=(2, 4, 6, 6),
             with_tf32=True,
-            tf32_precision=0.005,
+            tf32_precision=0.04 if TEST_XPU else 0.005,
             default_dtype=torch.double,
         ),
         dict(
@@ -1472,7 +1479,7 @@ def get_new_module_tests():
             cpp_constructor_args='torch::nn::Conv2dOptions(4, 4, {3, 3}).padding({1, 1}).groups(4)',
             input_size=(2, 4, 6, 6),
             with_tf32=True,
-            tf32_precision=0.005,
+            tf32_precision=0.04 if TEST_XPU else 0.005,
             default_dtype=torch.double,
         ),
         dict(
@@ -1481,7 +1488,7 @@ def get_new_module_tests():
             cpp_constructor_args='torch::nn::Conv2dOptions(4, 4, {2, 2}).dilation({2, 2}).groups(4)',
             input_size=(2, 4, 5, 5),
             with_tf32=True,
-            tf32_precision=0.005,
+            tf32_precision=0.04 if TEST_XPU else 0.005,
             default_dtype=torch.double,
         ),
         dict(
@@ -1563,7 +1570,7 @@ def get_new_module_tests():
             cudnn=True,
             check_with_long_tensor=True,
             with_tf32=True,
-            tf32_precision=0.005,
+            tf32_precision=0.05 if TEST_XPU else 0.005,
             default_dtype=torch.double,
         ),
         dict(
@@ -2537,11 +2544,19 @@ def get_new_module_tests():
             desc='multilayer_coder',
             with_tf32=True,
             tf32_precision=0.05 if SM90OrLater or TEST_WITH_ROCM else 0.03,
-            # gfx942 runs TF32 on the XF32 hardware path; this K=4 multilayer entry
-            # amplifies the TF32-class per-gemm error to 4e-3..2e-2 relative on every
-            # compare, which no absolute tolerance describes. The _fp32 sibling keeps
-            # the correctness coverage; see https://github.com/pytorch/pytorch/issues/196605.
-            tf32_decorator=skipIfRocmArch(MI300_ARCH),
+            # gfx942 runs TF32 on the XF32 hardware path and XPU runs oneDNN TF32
+            # with RTZ truncation; this K=4 multilayer entry amplifies the
+            # TF32-class per-gemm error across layers (~0.12 abs / 2.9% rel on
+            # XPU), which no absolute tolerance describes. The _fp32 sibling
+            # keeps the correctness coverage; see
+            # https://github.com/pytorch/pytorch/issues/196605.
+            tf32_decorator=(
+                skipIfXpu(
+                    msg="oneDNN TF32 RTZ error amplifies across multilayer K=4 Transformer; covered by _fp32"
+                )
+                if TEST_XPU
+                else skipIfRocmArch(MI300_ARCH)
+            ),
             default_dtype=torch.double,
         ),
         dict(
