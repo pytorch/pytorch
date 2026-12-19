@@ -84,7 +84,10 @@ MPSStream::~MPSStream() {
 MPSCommandBuffer* MPSStream::commandBuffer() {
   if (!_commandBuffer) {
     auto cb = [[MPSStreamCommandBuffer alloc] initWithCommandBuffer:[_commandQueue commandBuffer]];
-    cb.willCommitAndContinue = [this] { addErrorHandler(); };
+    cb.willCommitAndContinue = [this] {
+      _hasUncommittedWork = false;
+      addErrorHandler();
+    };
     _commandBuffer = cb;
   }
   return _commandBuffer;
@@ -124,12 +127,12 @@ void MPSStream::synchronize(SyncType syncType) {
       // typically in GPU to GPU copies we won't commit explicitly
       break;
     case SyncType::COMMIT:
-      commit();
+      commitLocked();
       break;
     case SyncType::COMMIT_ADAPTIVE:
       // the adaptive commit only commits if we hit the low watermark memory threshold
       if (getIMPSAllocator()->getLowWatermarkValue() <= 1) {
-        commit();
+        commitLocked();
       }
       break;
     case SyncType::COMMIT_AND_WAIT:
@@ -143,7 +146,7 @@ void MPSStream::synchronize(SyncType syncType) {
   }
 }
 
-void MPSStream::commit() {
+void MPSStream::commitLocked() {
   _kernelsSinceCommit = 0;
   if (_enableCommitAndContinue) {
     [commandBuffer() commitAndContinue];
@@ -167,6 +170,7 @@ void MPSStream::commitAndWait() {
     checkLastError();
   }
 
+  _hasUncommittedWork = false;
   if (_commandBuffer) {
     [_commandBuffer commit];
     [_commandBuffer waitUntilCompleted];
@@ -209,6 +213,7 @@ void MPSStream::flush() {
     }
     _commandBuffer = nil;
   }
+  _hasUncommittedWork = false;
 }
 
 void MPSStream::addErrorHandler() {
@@ -239,6 +244,7 @@ void MPSStream::addCompletedHandler(MTLCommandBufferHandler block) {
   dispatch_sync(_serialQueue, ^() {
     @autoreleasepool {
       [commandBuffer() addCompletedHandler:block];
+      _hasUncommittedWork = true;
     }
   });
 }
@@ -263,6 +269,16 @@ bool MPSStream::query() {
     }
   });
   return done;
+}
+
+void MPSStream::commit() {
+  dispatch_sync_with_rethrow(_serialQueue, ^() {
+    @autoreleasepool {
+      if (_commandBuffer && _hasUncommittedWork) {
+        synchronize(SyncType::COMMIT);
+      }
+    }
+  });
 }
 
 bool MPSStream::encodeQuerySignalIfNeeded() {
