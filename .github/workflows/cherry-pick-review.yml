@@ -16,8 +16,8 @@ name: Cherry-pick request review
 #            (pytorch/ci-infra osdc/modules/agent-sandbox), under the manifest
 #            .github/agent-sandbox/cherry-pick-review.yaml: no shell and no
 #            credential; it can also read the first release PR's checked-out
-#            head. It returns a verdict that must match the manifest's JSON
-#            schema.
+#            head and, read-only, GitHub through the sandbox's MCP gateway. It
+#            returns a verdict that must match the manifest's JSON schema.
 #   publish  validates and neutralizes that verdict, applies the deterministic
 #            checks (trunk PR landed, branch, phase, diff read, ...) in Python,
 #            which can lower `likely_approve` to `needs_info` but never raise a
