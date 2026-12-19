@@ -961,6 +961,10 @@ class CommonTemplate:
         # Expect 2 block pointers: input and output
         self._run_and_compare(foo, view, expected_num_block_pointers=2)
 
+    # This test and a few below count the kernels and block descriptors of one
+    # compile. With dual_index_dtype_kernels, a kernel with dynamic sizes also gets an
+    # int64 version, so they turn it off; test_dual_index_dtype_kernels_block_pointers
+    # covers block pointers with it on.
     @parametrize(
         "nd_tiling,num_block_pointers",
         [
@@ -970,6 +974,7 @@ class CommonTemplate:
             (False, 1),  # We can't infer that the load is a power of 2.
         ],
     )
+    @config.patch(dual_index_dtype_kernels=False)
     def test_dynamic_shapes_pointwise(self, nd_tiling: bool, num_block_pointers: int):
         """
         Test a pointwise kernel with dynamic shapes.
@@ -996,6 +1001,7 @@ class CommonTemplate:
             (False, 0),  # We can't infer that the load is a power of 2.
         ],
     )
+    @config.patch(dual_index_dtype_kernels=False)
     def test_dynamic_shapes_reduction(self, with_tiling: bool, num_block_pointers: int):
         """
         Test a reduction kernel with dynamic shapes.
@@ -1689,6 +1695,7 @@ class CommonTemplate:
 
     @torch._dynamo.config.patch({"capture_scalar_outputs": True})
     @parametrize("num_tile_candidates", (1, 2))
+    @config.patch(dual_index_dtype_kernels=False)
     def test_unbacked_size_on_non_contig_dim(self, num_tile_candidates: int):
         # NUM_REPEAT should determine # of candidate_tilings.
         NUM_REPEAT = 2 if num_tile_candidates == 2 else 8
@@ -2217,6 +2224,7 @@ class CommonTemplate:
         self.assertNotIn("tl.make_block_ptr", joined)
 
     @_grid_split_reduction_test
+    @config.patch(dual_index_dtype_kernels=False)
     def test_grid_split_reduction_dynamic_shape(self):
         x = torch.randn(8, 100003, device=self.device)
         torch._dynamo.mark_dynamic(x, 1)
@@ -2561,6 +2569,42 @@ class GridSplitFeatureTest(InductorTestCase):
 @instantiate_parametrized_tests
 class TritonBlockPointerTestGPU(BlockDescriptorTestBase):
     device = GPU_TYPE
+
+    @config.patch(dual_index_dtype_kernels=True)
+    def test_dual_index_dtype_kernels_block_pointers(self):
+        """With dual_index_dtype_kernels, a dynamic-shape kernel gets an int32 version,
+        which uses a block pointer as the kernel does with the flag off, and an int64
+        version, which uses none, since block pointers take int32 offsets only. Both
+        are right on their side of a lowered int32 limit."""
+        limit = 64 * 1024
+        int32_index_conditions = SIMDKernelFeatures.int32_index_conditions
+
+        def lowered(features):
+            # Dispatch on size <= 64K, so that a small input reaches the int64 version.
+            conds = int32_index_conditions(features)
+            return conds and [sympy.Le(cond.lhs, limit) for cond in conds]
+
+        compiled = torch.compile(torch.div, dynamic=True)
+        with (
+            mock.patch.object(SIMDKernelFeatures, "int32_index_conditions", lowered),
+            config.patch({"triton.prefer_nd_tiling": False}),
+        ):
+            small = self._discontiguous_tensor((4, 4), self.device)
+            result, (code,) = run_and_get_code(compiled, small, small)
+            self.assertEqual(result, torch.div(small, small))
+            large = self._discontiguous_tensor((512, 256), self.device)
+            self.assertGreater(large.numel(), limit)
+            self.assertEqual(compiled(large, large), torch.div(large, large))
+
+        # Each kernel's source, from its `def` to the next top-level line.
+        kernel_sources = re.findall(
+            r"def (triton_\w+_i(?:32|64)_\d+)\((.*?)(?=\n\S|\Z)", code, flags=re.DOTALL
+        )
+        counts = {
+            "i64" if "_i64_" in name else "i32": source.count("tl.make_block_ptr")
+            for name, source in kernel_sources
+        }
+        self.assertEqual(counts, {"i32": 1, "i64": 0})
 
     def test_as_strided_with_storage_offset(self):
         def fn(x):
