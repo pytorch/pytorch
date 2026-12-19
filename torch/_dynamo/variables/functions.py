@@ -3922,6 +3922,7 @@ class CollectiveFunctionRewriteVariable(UserFunctionVariable):
             tags = list()
             tensors = list()
             group_var: VariableTracker | None = None
+            group_key: Any = None
 
             for item in p2p_ops.items:
                 if item.python_type() is not dist.P2POp:
@@ -3950,8 +3951,20 @@ class CollectiveFunctionRewriteVariable(UserFunctionVariable):
                 # P2POp.group_peer provides.
                 peers.append(item.tp_getattro_impl(tx, "group_peer"))
                 tags.append(item.tp_getattro_impl(tx, "tag"))
+                item_group_var = item.tp_getattro_impl(tx, "group")
+                if item_group_var.is_python_constant():
+                    item_group_key: Any = ("const", item_group_var.as_python_constant())
+                elif hasattr(getattr(item_group_var, "value", None), "real_obj"):
+                    item_group_key = ("pg", id(item_group_var.value.real_obj))
+                elif hasattr(item_group_var, "value"):
+                    item_group_key = ("pg", id(item_group_var.value))
+                else:
+                    unimplemented(gb_type="batch_isend_irecv with unverifiable P2POp group", context=f"{item_group_var}", explanation="Cannot verify all P2POp objects use the same process group during tracing.", hints=[*graph_break_hints.SUPPORTABLE])
                 if group_var is None:
-                    group_var = item.tp_getattro_impl(tx, "group")
+                    group_var = item_group_var
+                    group_key = item_group_key
+                elif item_group_key != group_key:
+                    raise_value_error(tx, "All ops need to use the same group.")
 
             if group_var is None:
                 raise AssertionError("group_var must be set from P2POp items")
