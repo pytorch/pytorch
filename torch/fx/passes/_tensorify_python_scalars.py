@@ -12,7 +12,7 @@ import torch.fx as fx
 from torch._dynamo.exc import TensorifyScalarRestartAnalysis
 from torch._dynamo.symbolic_convert import TensorifyState
 from torch._dynamo.utils import _is_tensorify_enabled, get_metrics_context
-from torch._prims_common import get_computation_dtype
+from torch._prims_common import corresponding_real_dtype, get_computation_dtype
 from torch._subclasses.fake_tensor import is_fake_tensor
 from torch.fx._utils import lazy_format_graph_code
 from torch.fx.experimental.symbolic_shapes import (
@@ -81,10 +81,14 @@ graph_code_log = torch._logging.getArtifactLogger(__name__, "graph_code_verbose"
 
 SUPPORTED_OPS = {
     torch.ops.aten.mul.Tensor: torch.ops.aten.mul.Tensor,
+    torch.ops.aten.mul.Scalar: torch.ops.aten.mul.Tensor,
     torch.ops.aten.add.Tensor: torch.ops.aten.add.Tensor,
     torch.ops.aten.sub.Tensor: torch.ops.aten.sub.Tensor,
     torch.ops.aten.div.Tensor: torch.ops.aten.div.Tensor,
     torch.ops.aten.pow.Tensor_Tensor: torch.ops.aten.pow.Tensor_Tensor,
+    torch.ops.aten.lerp.Scalar: torch.ops.aten.lerp.Tensor,
+    torch.ops.aten.addcmul.default: torch.ops.aten.addcmul.default,
+    torch.ops.aten.addcdiv.default: torch.ops.aten.addcdiv.default,
     operator.mul: torch.ops.aten.mul.Tensor,
     operator.add: torch.ops.aten.add.Tensor,
     operator.sub: torch.ops.aten.sub.Tensor,
@@ -104,6 +108,21 @@ SUPPORTED_OPS = {
     operator.ne: torch.ops.aten.ne.Tensor,
     torch.ops.aten.clamp_min.default: torch.ops.aten.clamp_min.Tensor,
     torch.ops.aten.clamp_max.default: torch.ops.aten.clamp_max.Tensor,
+}
+
+# Ops whose keyword-only `alpha` scalar multiplies args[1] before add/sub.
+_ALPHA_KWARG_OPS: frozenset[torch._ops.OpOverload] = frozenset(
+    {
+        torch.ops.aten.add.Tensor,
+        torch.ops.aten.sub.Tensor,
+    }
+)
+
+# Ops computing `self + value * op(tensor1, tensor2)` with keyword-only `value`,
+# mapped to `op`.
+_VALUE_KWARG_OPS: dict[torch._ops.OpOverload, torch._ops.OpOverload] = {
+    torch.ops.aten.addcmul.default: torch.ops.aten.mul.Tensor,
+    torch.ops.aten.addcdiv.default: torch.ops.aten.div.Tensor,
 }
 
 SUPPORTED_METHOD_OPS = {
@@ -229,6 +248,169 @@ def _tensorify_impl(
 
         return expr_to_tensor_proxy[expr]
 
+    # Float symbols with a ShapeEnv replacement or a non-integer Eq guard
+    # (e.g. C++ weight.toDouble() in lerp backward) must specialize so
+    # AOTAutogradCache is not poisoned (#194976). Inequality, Ne, and integer Eq
+    # guards stay eligible.
+    guarded_float_symbols: set[sympy.Symbol] = {
+        symbol
+        for symbol in shape_env.replacements
+        if isinstance(symbol, sympy.Symbol) and symbol_is_type(symbol, SymT.FLOAT)
+    }
+    for guard in shape_env.guards:
+        if not isinstance(guard.expr, sympy.Eq):
+            continue
+        if guard.expr.lhs.is_integer and guard.expr.rhs.is_integer:
+            continue
+        for symbol in guard.expr.free_symbols:
+            if symbol_is_type(symbol, SymT.FLOAT):
+                guarded_float_symbols.add(symbol)
+
+    def _tensorify_symfloat(
+        sym_node: fx.Node,
+        compute_dtype: torch.dtype,
+        out_device: torch.device,
+        local_symbols: set[sympy.Symbol],
+    ) -> MetaProxy:
+        sym_val = sym_node.meta["val"]
+        orig_float_syms = {
+            symbol
+            # pyrefly: ignore [missing-attribute]
+            for symbol in sym_val.node._expr.free_symbols
+            if symbol_is_type(symbol, SymT.FLOAT)
+        }
+        if orig_float_syms & guarded_float_symbols:
+            raise NotImplementedError("float symbol already guarded in ShapeEnv")
+
+        try:
+            proxy = _sympy_interp(sym_val.node.expr)
+        except AttributeError as exc:
+            # TensorReferenceAnalysis lacks handlers for some SymPy ops (e.g. Mod).
+            raise NotImplementedError(str(exc)) from exc
+
+        local_symbols.update(orig_float_syms)
+
+        # Upcast is irrelevant for bool outputs. Keep complex targets' real dtype.
+        if compute_dtype != torch.bool:
+            target_dtype = (
+                corresponding_real_dtype(compute_dtype)
+                if compute_dtype.is_complex
+                else compute_dtype
+            )
+            if proxy.node.meta["val"].dtype != target_dtype:
+                proxy = torch.ops.prims.convert_element_type.default(
+                    proxy, target_dtype
+                )
+
+        # Move non-CPU scalar proxies (from `.item()` on an accelerator) onto the
+        # consumer device so CPU ops never crash or silently promote 0-d outputs.
+        proxy_device = proxy.node.meta["val"].device
+        if proxy_device.type != "cpu" and proxy_device != out_device:
+            proxy = torch.ops.prims.device_put.default(proxy, out_device)
+
+        return proxy
+
+    def _upcast_tensor_proxy(
+        arg: Any,
+        target_dtype: torch.dtype,
+    ) -> Any:
+        if (
+            isinstance(arg, MetaProxy)
+            and isinstance(val := arg.node.meta.get("val"), torch.Tensor)
+            and val.dtype != target_dtype
+        ):
+            return torch.ops.prims.convert_element_type.default(arg, target_dtype)
+        return arg
+
+    def _lower_lerp_scalar(
+        args: list[Any],
+        compute_dtype: torch.dtype,
+    ) -> MetaProxy:
+        # See Note [lerp dual formula] in torch/_inductor/decomposition.py.
+        start_compute = _upcast_tensor_proxy(args[0], compute_dtype)
+        end_compute = _upcast_tensor_proxy(args[1], compute_dtype)
+        weight_compute = args[2]
+
+        diff = torch.ops.aten.sub.Tensor(end_compute, start_compute)
+        is_small_weight = torch.ops.aten.lt.Scalar(
+            torch.ops.aten.abs.default(weight_compute), 0.5
+        )
+        neg_one_minus_weight = torch.ops.aten.neg.default(
+            torch.ops.aten.add.Tensor(torch.ops.aten.neg.default(weight_compute), 1.0)
+        )
+        scale = torch.ops.aten.where.self(
+            is_small_weight, weight_compute, neg_one_minus_weight
+        )
+
+        # Put start_compute first in where so the output inherits start's strides.
+        base = torch.ops.aten.where.self(is_small_weight, start_compute, end_compute)
+        return torch.ops.aten.addcmul.default(base, diff, scale)
+
+    def _lower_alpha_kwarg(
+        replacement_op: Any,
+        args: list[Any],
+        alpha_proxy: MetaProxy,
+        compute_dtype: torch.dtype,
+    ) -> tuple[Any, list[Any]]:
+        # Fold SymFloat alpha= on floating add/sub into addcmul(a, b, +-alpha)
+        # when devices allow it, preserving CUDA FMA rounding order.
+        self_arg, other_arg = args[0], args[1]
+        self_val = (
+            self_arg.node.meta.get("val") if isinstance(self_arg, MetaProxy) else None
+        )
+        other_val = (
+            other_arg.node.meta.get("val") if isinstance(other_arg, MetaProxy) else None
+        )
+
+        if not isinstance(other_val, torch.Tensor):
+            # Keep the Tensor first when `other` is a Python number or SymInt.
+            return (
+                replacement_op,
+                [
+                    _upcast_tensor_proxy(self_arg, compute_dtype),
+                    torch.ops.aten.mul.Scalar(alpha_proxy, other_arg),
+                ],
+            )
+
+        self_compute = _upcast_tensor_proxy(self_arg, compute_dtype)
+        other_compute = _upcast_tensor_proxy(other_arg, compute_dtype)
+
+        # CUDA addcmul accepts a 0-d CPU scalar only in tensor2 (scale), not in
+        # self/tensor1, so require self and other to share a device.
+        can_use_addcmul = (
+            isinstance(self_val, torch.Tensor)
+            and self_val.device == other_val.device
+            and (
+                self_val.device.type != "cpu"
+                or alpha_proxy.node.meta["val"].device.type == "cpu"
+            )
+        )
+        if can_use_addcmul:
+            scale = (
+                torch.ops.aten.neg.default(alpha_proxy)
+                if replacement_op is torch.ops.aten.sub.Tensor
+                else alpha_proxy
+            )
+            return torch.ops.aten.addcmul.default, [self_compute, other_compute, scale]
+
+        return (
+            replacement_op,
+            [self_compute, torch.ops.aten.mul.Tensor(other_compute, alpha_proxy)],
+        )
+
+    def _lower_value_kwarg(
+        inner_op: Any,
+        args: list[Any],
+        val_proxy: MetaProxy,
+        compute_dtype: torch.dtype,
+    ) -> tuple[Any, list[Any]]:
+        # Fold SymFloat value= on addcmul/addcdiv into addcmul(self, op(t1, t2), value).
+        self_compute = _upcast_tensor_proxy(args[0], compute_dtype)
+        tensor1_compute = _upcast_tensor_proxy(args[1], compute_dtype)
+        tensor2_compute = _upcast_tensor_proxy(args[2], compute_dtype)
+        inner = inner_op(tensor1_compute, tensor2_compute)
+        return torch.ops.aten.addcmul.default, [self_compute, inner, val_proxy]
+
     failed_tensorify_ops: set[str] = set()
     nodes = list(graph.nodes)
     for i, node in enumerate(nodes[:-1]):
@@ -313,6 +495,14 @@ def _tensorify_impl(
             is_inplace_method = False
             if node.op == "call_function":
                 replacement_op = SUPPORTED_OPS.get(node.target)
+                # prims::fma is registered lazily by torch._inductor.inductor_prims,
+                # so match by op name rather than referencing torch.ops.prims.fma at import.
+                if (
+                    replacement_op is None
+                    and isinstance(node.target, torch._ops.OpOverload)
+                    and node.target.name() == "prims::fma"
+                ):
+                    replacement_op = node.target
             elif node.op == "call_method":
                 replacement_op = SUPPORTED_METHOD_OPS.get(node.target)
                 is_inplace_method = replacement_op is not None
@@ -322,68 +512,133 @@ def _tensorify_impl(
                 # not tensor-valued ops. Let later tensor uses consume their
                 # symbolic expression instead of treating them as a tensorify
                 # failure here.
-                if not hasattr(node.meta.get("val"), "dtype"):
+                out_val = node.meta.get("val")
+                if not isinstance(out_val, torch.Tensor):
                     continue
 
-                args: list[Any] = []
-                transform = False
+                out_dtype = out_val.dtype
+                out_device = out_val.device
+                compute_dtype = get_computation_dtype(out_dtype)
 
-                compute_dtype = get_computation_dtype(node.meta["val"].dtype)
+                args: list[Any] = []
+                local_symbols: set[sympy.Symbol] = set()
+                transform = False
+                failed = False
 
                 for a in node.args:
                     if (
                         isinstance(a, fx.Node)
                         and "val" in a.meta
-                        and isinstance(zf := a.meta["val"], torch.SymFloat)
+                        and isinstance(a.meta["val"], torch.SymFloat)
                     ):
                         transform = True
                         try:
-                            proxy = _sympy_interp(zf.node.expr)
+                            proxy = _tensorify_symfloat(
+                                a, compute_dtype, out_device, local_symbols
+                            )
                         except NotImplementedError:
                             transform = False
+                            failed = True
                             break
-
-                        # Track the original backed float symbols that flowed into
-                        # this tensorified expression so the later specialization
-                        # sweep does not incorrectly restart analysis for them.
-                        tensorified_symbols.update(
-                            s
-                            # pyrefly: ignore [missing-attribute]
-                            for s in a.meta["val"].node._expr.free_symbols
-                            if symbol_is_type(s, SymT.FLOAT)
-                        )
-
-                        # The upcasting is irrelevant when the compute dtype is bool. This happens
-                        # in cases where we are tensorifying a comparison operator such as
-                        # torch.ops.aten.gt.Tensor
-                        if (
-                            compute_dtype != torch.bool
-                            and proxy.node.meta["val"].dtype != compute_dtype
-                        ):
-                            proxy = torch.ops.prims.convert_element_type.default(
-                                proxy, compute_dtype
-                            )
-
                         args.append(proxy)
                     elif isinstance(a, fx.Node):
                         args.append(MetaProxy(a, tracer=tracer, fake_mode=fake_mode))
                     else:
                         args.append(a)
 
+                if failed:
+                    failed_tensorify_ops.add(str(node.target))
+                    continue
+
+                lerp_proxy: MetaProxy | None = None
+                if (
+                    transform
+                    and node.target is torch.ops.aten.lerp.Scalar
+                    and len(args) == 3
+                ):
+                    if not compute_dtype.is_floating_point:
+                        # Bail out on complex32 (compute_dtype=complex64 != out_dtype);
+                        # complex64/128 fall through to aten.lerp.Tensor fallback.
+                        if compute_dtype != out_dtype:
+                            failed_tensorify_ops.add(str(node.target))
+                            continue
+                    else:
+                        lerp_proxy = _lower_lerp_scalar(args, compute_dtype)
+
+                kwargs = dict(node.kwargs)
+                if (
+                    replacement_op in _ALPHA_KWARG_OPS
+                    and compute_dtype.is_floating_point
+                    and len(args) == 2
+                    and isinstance(alpha_node := kwargs.get("alpha"), fx.Node)
+                    and "val" in alpha_node.meta
+                    and isinstance(alpha_node.meta["val"], torch.SymFloat)
+                ):
+                    try:
+                        alpha_proxy = _tensorify_symfloat(
+                            alpha_node, compute_dtype, out_device, local_symbols
+                        )
+                    except NotImplementedError:
+                        failed_tensorify_ops.add(str(node.target))
+                        continue
+
+                    transform = True
+                    kwargs.pop("alpha")
+                    replacement_op, args = _lower_alpha_kwarg(
+                        replacement_op, args, alpha_proxy, compute_dtype
+                    )
+                elif (
+                    (inner_op := _VALUE_KWARG_OPS.get(replacement_op)) is not None
+                    and compute_dtype.is_floating_point
+                    and len(args) == 3
+                    and isinstance(val_node := kwargs.get("value"), fx.Node)
+                    and "val" in val_node.meta
+                    and isinstance(val_node.meta["val"], torch.SymFloat)
+                ):
+                    try:
+                        val_proxy = _tensorify_symfloat(
+                            val_node, compute_dtype, out_device, local_symbols
+                        )
+                    except NotImplementedError:
+                        failed_tensorify_ops.add(str(node.target))
+                        continue
+
+                    transform = True
+                    kwargs.pop("value")
+                    replacement_op, args = _lower_value_kwarg(
+                        inner_op, args, val_proxy, compute_dtype
+                    )
+
+                # MetaProxy.__torch_function__ only unwraps positional args; bail out
+                # if an unhandled fx.Node remains in kwargs (e.g. SymInt `alpha=x.shape[0]`).
+                if any(isinstance(kwarg_val, fx.Node) for kwarg_val in kwargs.values()):
+                    if transform or any(
+                        isinstance(kwarg_val, fx.Node)
+                        and isinstance(kwarg_val.meta.get("val"), torch.SymFloat)
+                        for kwarg_val in kwargs.values()
+                    ):
+                        failed_tensorify_ops.add(str(node.target))
+                    continue
+
                 if transform:
-                    # Preserve keyword-only args (e.g. add/sub `alpha`) which
+                    tensorified_symbols.update(local_symbols)
+                    # Preserve keyword-only args (e.g. constant `alpha`) which
                     # live in node.kwargs; the loop above only rebuilds
                     # positional args, so without this they are dropped.
-                    replacement_proxy = replacement_op(*args, **node.kwargs)
+                    replacement_proxy = (
+                        lerp_proxy
+                        if lerp_proxy is not None
+                        else replacement_op(*args, **kwargs)
+                    )
 
                     if (
-                        compute_dtype != node.meta["val"].dtype
-                        and not is_inplace_method
+                        not is_inplace_method
+                        and replacement_proxy.node.meta["val"].dtype != out_dtype
                     ):
                         replacement_proxy = (
                             torch.ops.prims.convert_element_type.default(
                                 replacement_proxy,
-                                node.meta["val"].dtype,
+                                out_dtype,
                             )
                         )
 
@@ -397,11 +652,11 @@ def _tensorify_impl(
                             "tensorify_float_success", True, overwrite=True
                         )
             else:
-                for a in node.args:
+                for a in (*node.args, *node.kwargs.values()):
                     if (
                         isinstance(a, fx.Node)
                         and "val" in a.meta
-                        and isinstance(zf := a.meta["val"], torch.SymFloat)
+                        and isinstance(a.meta["val"], torch.SymFloat)
                     ):
                         failed_tensorify_ops.add(str(node.target))
 
