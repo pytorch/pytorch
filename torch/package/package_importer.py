@@ -458,7 +458,7 @@ class PackageImporter(Importer):
     def get_resource_reader(self, fullname):
         try:
             package = self._get_package(fullname)
-        except ImportError:
+        except (ImportError, TypeError):
             return None
         if package.__loader__ is not self:
             return None
