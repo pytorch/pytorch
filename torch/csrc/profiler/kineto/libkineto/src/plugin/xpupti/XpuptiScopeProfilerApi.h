@@ -8,6 +8,8 @@
 
 #pragma once
 
+#include <array>
+#include <cstdint>
 #include <exception>
 #include <functional>
 #include <optional>
@@ -58,9 +60,18 @@ class XpuptiScopeProfilerApi {
 };
 
 // Map requested device indices to PTI device handles, preserving order.
-// Throws std::runtime_error if any index is out of [0, deviceCount).
+// Throws std::runtime_error if any index is out of [0, deviceCount) or names a
+// device without metric collection.
 std::vector<pti_device_handle_t> selectDeviceHandles(
     std::span<const pti_device_handle_t> handles,
     std::span<const int> indices);
+
+using XpuDeviceUuid = std::array<uint8_t, 16>;
+
+// The metric device of each XPU device, by UUID and in the order given (null
+// where PTI has none), then the metric devices no UUID matched.
+std::vector<pti_device_handle_t> orderMetricDevices(
+    std::span<const std::optional<XpuDeviceUuid>> deviceUuids,
+    std::span<const pti_device_properties_t> metricDevices);
 
 } // namespace KINETO_NAMESPACE
