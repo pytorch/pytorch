@@ -24,6 +24,7 @@
 #include <ATen/xpu/level_zero_stub/ATenLevelZero.h>
 #include <c10/core/DeviceGuard.h>
 #include <c10/util/env.h>
+#include <c10/xpu/XPUException.h>
 #include <c10/xpu/XPUFunctions.h>
 #include <c10/xpu/XPUStream.h>
 #include <torch/csrc/autograd/python_variable.h>
@@ -106,7 +107,8 @@ syclDevicePtr_t getPointer(
     return data_ptr;
 
   auto context = queuePtr->get_context();
-  auto handle = sycl::get_native<sycl::backend::ext_oneapi_level_zero>(context);
+  auto handle = C10_XPU_CHECK(
+      sycl::get_native<sycl::backend::ext_oneapi_level_zero>(context));
   ze_memory_allocation_properties_t prop;
   prop.stype = ZE_STRUCTURE_TYPE_MEMORY_ALLOCATION_PROPERTIES;
   prop.pNext = nullptr;
@@ -282,10 +284,10 @@ inline ZeModulePtr _createModule(
   auto& syclDevice =
       c10::xpu::get_raw_device(static_cast<c10::DeviceIndex>(device_idx));
   auto& syclContext = c10::xpu::get_device_context();
-  auto device =
-      sycl::get_native<sycl::backend::ext_oneapi_level_zero>(syclDevice);
-  auto context =
-      sycl::get_native<sycl::backend::ext_oneapi_level_zero>(syclContext);
+  auto device = C10_XPU_CHECK(
+      sycl::get_native<sycl::backend::ext_oneapi_level_zero>(syclDevice));
+  auto context = C10_XPU_CHECK(
+      sycl::get_native<sycl::backend::ext_oneapi_level_zero>(syclContext));
 
   const char* buildFlags = "";
   const ze_module_format_t format = ZE_MODULE_FORMAT_NATIVE;
@@ -336,11 +338,11 @@ inline LoadedKernel _createKernel(
   // so the bundle has to be declared ahead of the kernel guard to be torn down
   // after it when anything below throws.
   ze_module_handle_t rawModule = module.get();
-  auto mod = sycl::make_kernel_bundle<
-      sycl::backend::ext_oneapi_level_zero,
-      sycl::bundle_state::executable>(
-      {rawModule, sycl::ext::oneapi::level_zero::ownership::transfer},
-      syclContext);
+  constexpr auto backend = sycl::backend::ext_oneapi_level_zero;
+  auto mod = C10_XPU_CHECK(
+      sycl::make_kernel_bundle<backend, sycl::bundle_state::executable>(
+          {rawModule, sycl::ext::oneapi::level_zero::ownership::transfer},
+          syclContext));
   module.release();
 
   ze_kernel_handle_t rawKernel = nullptr;
@@ -374,9 +376,9 @@ inline LoadedKernel _createKernel(
       requiredSimd != 0 ? requiredSimd : props.maxSubgroupSize;
   nSpills = spillSimd != 0 ? props.spillMemSize / (4 * spillSimd)
                            : props.spillMemSize;
-  auto fun = sycl::make_kernel<sycl::backend::ext_oneapi_level_zero>(
+  auto fun = C10_XPU_CHECK(sycl::make_kernel<backend>(
       {mod, kernel.get(), sycl::ext::oneapi::level_zero::ownership::transfer},
-      syclContext);
+      syclContext));
   kernel.release();
   return LoadedKernel{std::move(fun), threadsPerWarp, props.numKernelArgs};
 }
@@ -389,7 +391,8 @@ bool useEventlessSubmit(const sycl::device& device) {
   // Below 1.6.35096+9 the device-side assert and printf buffers are harvested
   // only when the host waits on the kernel's event. A version that does not
   // parse counts as too old.
-  const auto ver = device.get_info<sycl::info::device::driver_version>();
+  const auto ver =
+      C10_XPU_CHECK(device.get_info<sycl::info::device::driver_version>());
   std::array<unsigned, 4> v{}; // major, minor, patch, build
   // NOLINTNEXTLINE(bugprone-unchecked-string-to-number-conversion)
   int n = std::sscanf(ver.c_str(), "%u.%u.%u+%u", &v[0], &v[1], &v[2], &v[3]);
@@ -523,10 +526,10 @@ void submitKernel(
     }
   };
   if (loadedKernel->eventlessSubmit) {
-    sycl::ext::oneapi::experimental::submit(*queuePtr, cgf);
+    C10_XPU_CHECK(sycl::ext::oneapi::experimental::submit(*queuePtr, cgf));
     return;
   }
-  queuePtr->submit(cgf);
+  C10_XPU_CHECK(queuePtr->submit(cgf));
 }
 
 void launchKernel(
