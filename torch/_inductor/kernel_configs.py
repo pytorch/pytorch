@@ -13,7 +13,19 @@ register_inductor_choices, so its uuid() is part of the cache key. The hook is
 called at codegen, possibly more than once per kernel (e.g. benchmark_fusion).
 It is not called for cooperative reductions, combo kernels, fixed-config
 kernels or native matmul. Configs that cannot launch on the kernel's size hints
-are dropped.
+are dropped. On GPUs of compute capability 10.0 and 10.3 (B200/GB200,
+B300/GB300), a wide mix-order kernel loops over column chunks: it is a REDUCTION
+kernel, not a PERSISTENT_REDUCTION one, so a REDUCTION rule with "replace" also
+replaces the 3 built-in configs of these kernels. They match the REDUCTION rules
+of their own reduction hint: INNER for most, DEFAULT for some, for example when
+their row reductions have different hints. With the recommended B300/GB300 rules
+in config.py, the DEFAULT ones get configs with a small R0_BLOCK, which only add
+compile time on their wide rows. Their configs are changed in
+place: XBLOCK is cut to the largest power of 2 that is at most the rule's x and
+TRITON_MAX_MIX_ORDER_XBLOCK (16) and divides the kernel's split size (so a rule
+with "x": 128 runs with XBLOCK 16 or less), the split size is added, and the
+NUM_STAGES kernel argument is set to 1; the rule's num_stages is kept (see Note
+[Column-chunked mix-order kernels] in codegen/simd.py).
 
 The configs are added to the ones Inductor generates. If one of the configs
 that can launch has replace set (as the configs of a rule with "replace" do),
@@ -53,7 +65,9 @@ _BLOCK_PREFIXES = ("x", "y", "z0_", "z1_", "r0_", "r1_", "r2_")
 
 class KernelKind(Enum):
     POINTWISE = "pointwise"
-    # Loops over the reduction dimension(s) in blocks.
+    # Loops over the reduction dimension(s) in blocks. Column-chunked mix-order
+    # kernels are of this kind (Note [Column-chunked mix-order kernels] in
+    # codegen/simd.py).
     REDUCTION = "reduction"
     # Loads the whole reduction dimension in one block, so configs have no
     # reduction block sizes.

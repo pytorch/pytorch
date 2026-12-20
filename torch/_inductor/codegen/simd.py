@@ -48,6 +48,7 @@ from ..optimize_indexing import (
     indexing_dtype_strength_reduction,
 )
 from ..runtime.coordinate_descent_tuner import CoordescTuner
+from ..runtime.hints import DeviceProperties
 from ..runtime.runtime_utils import green_text, next_power_of_2, yellow_text
 from ..runtime.tiling import (
     get_pointwise_prefixes,
@@ -808,6 +809,12 @@ class SIMDKernel(Kernel[CSEVariableType], Generic[CSEVariableType]):
     @property
     def index_dtype(self) -> str:
         return self.dtype_to_str(self.get_index_dtype_as_torch_dtype())
+
+    @property
+    def mix_order_chunked(self) -> bool:
+        """Whether this mix-order kernel visits the columns R0_BLOCK at a time (see
+        Note [Column-chunked mix-order kernels])."""
+        return self.mix_order_reduction and not self.persistent_reduction
 
     def mix_order_splits(self) -> sympy.Expr:
         """Return the number of splits per row group, each of RSPLIT_SIZE rows."""
@@ -3839,25 +3846,35 @@ class SIMDScheduling(BaseScheduling):
         *,
         row_groups: int = 1,
         partials_in_buffers: bool = False,
+        chunked: bool = False,
     ) -> TritonKernel:
         numel, rnumel = kernel_features.numel, kernel_features.reduction_numel
+        kernel_kwargs = {
+            "features": kernel_features,
+            "tiling_scores": None,
+            "mix_order_reduction": True,
+            "override_persistent_reduction": not chunked,
+            "mix_order_row_groups": row_groups,
+            "mix_order_partials_in_buffers": partials_in_buffers,
+        }
+        if chunked:
+            kernel_kwargs["override_cooperative_reduction"] = False
         kernel = cast(
             "TritonKernel",
             self.create_kernel_choices(
-                kernel_features,
-                [{"x": numel, "r0_": rnumel}],
-                {
-                    "features": kernel_features,
-                    "tiling_scores": None,
-                    "mix_order_reduction": True,
-                    "override_persistent_reduction": True,
-                    "mix_order_row_groups": row_groups,
-                    "mix_order_partials_in_buffers": partials_in_buffers,
-                },
+                kernel_features, [{"x": numel, "r0_": rnumel}], kernel_kwargs
             )[0],
         )
+        if chunked and kernel.mix_order_chunked and kernel.fixed_config:
+            # A fixed config is for the persistent kernel.
+            return self._create_kernel_for_mix_order_reduction(
+                kernel_features,
+                split_size,
+                row_groups=row_groups,
+                partials_in_buffers=partials_in_buffers,
+            )
         kernel.rsplit_size = split_size
-        if not kernel.persistent_reduction:
+        if not (chunked or kernel.persistent_reduction):
             raise AssertionError("expected kernel.persistent_reduction")
         if not kernel.mix_order_reduction:
             raise AssertionError("expected kernel.mix_order_reduction")
@@ -3932,6 +3949,84 @@ class SIMDScheduling(BaseScheduling):
         skip_perf_cache: bool = False,
     ) -> tuple[float, str]:
         raise NotImplementedError
+
+    # Note [Column-chunked mix-order kernels]
+    # The persistent mix-order kernel keeps one [R0_BLOCK] fp32 accumulator for each
+    # column sum live across the rows of its split, next to its [XBLOCK, R0_BLOCK] row
+    # tiles. With wide rows, this exceeds the register file and the kernel spills: 4
+    # column sums of 12288 columns alone take the 64K registers of an SM. The
+    # column-chunked kernel is a looped reduction over the columns instead. Each
+    # reduction loop of the row side becomes a loop nest over the row tiles of the
+    # split, with the column loop inside. The last loop, which has the column sums,
+    # has the column loop outside, so each column sum keeps only R0_BLOCK accumulators
+    # and stores them for each chunk of columns. Values pass between loop nests through
+    # their buffers. The later loop nests read the inputs of the split again, mostly
+    # from L2. A column-chunked kernel is a looped reduction, so the rules of
+    # InductorChoices.extra_kernel_configs for KernelKind.REDUCTION, not
+    # PERSISTENT_REDUCTION, give it extra configs, with XBLOCK clamped as in
+    # ReductionHeuristic.fit_mix_order_chunked_configs. Mix-order kernels with row
+    # groups are never chunked, and a chunked kernel that gets a fixed config
+    # (InductorChoices.triton_kernel_kwargs) is built as a persistent kernel again,
+    # as fixed configs are for persistent kernels. The rule and the configs were
+    # measured on B200, so only GPUs of compute capability 10.0 and 10.3 (B200/GB200,
+    # B300/GB300) chunk; other GPUs keep the persistent kernel.
+
+    @staticmethod
+    def _mix_order_chunking_enabled(device: torch.device) -> bool:
+        """Return whether mix-order kernels on device can be column-chunked. They are
+        only on GPUs of compute capability 10.0 and 10.3 (B200/GB200, B300/GB300), as
+        the rule and the configs were measured on B200."""
+        return (
+            config.triton.mix_order_reduction_chunked
+            and scheduler.MixOrderReduction.is_nvidia_gpu(device)
+            # B200/GB200, B300/GB300
+            and DeviceProperties.create(device).cc in (100, 103)
+        )
+
+    @staticmethod
+    def _mix_order_chunked(
+        rnumel_hint: int,
+        *,
+        num_column_sums: int,
+        row_groups: int,
+        regs_per_sm: int | None,
+    ) -> bool:
+        """Whether the mix-order kernel is column-chunked (see Note [Column-chunked
+        mix-order kernels]): when the fp32 accumulators of its column sums would take
+        half of the ``regs_per_sm`` registers of an SM or more. Kernels with row groups,
+        and kernels on a device that does not report its register count
+        (``regs_per_sm`` is None), are never chunked."""
+        return (
+            row_groups == 1
+            and regs_per_sm is not None
+            and 2 * num_column_sums * next_power_of_2(rnumel_hint) >= regs_per_sm
+        )
+
+    @staticmethod
+    def _split_mix_order_column_sums(
+        node_schedule: list[NodeScheduleEntry],
+        row_reductions: OrderedSet[scheduler.BaseSchedulerNode],
+    ) -> list[NodeScheduleEntry]:
+        """Return node_schedule with a new reduction loop after the last row reduction,
+        unless one starts after it already, so that the last loop, which has the column
+        sums, has no row reduction.
+
+        The ``required_post_reduction_index`` of generate_node_schedule would put the
+        boundary just before the first column sum, so the pointwise nodes of node1
+        after its last row reduction would move from the loop of the column sums to
+        the loop of that row reduction.
+        """
+        last = max(
+            idx for idx, node in enumerate(node_schedule) if node in row_reductions
+        )
+        if EnableReduction in node_schedule[last + 1 :]:
+            return node_schedule
+        return [
+            *node_schedule[: last + 1],
+            DisableReduction,
+            EnableReduction,
+            *node_schedule[last + 1 :],
+        ]
 
     def _codegen_mix_order_reduction(
         self,
@@ -4023,12 +4118,25 @@ class SIMDScheduling(BaseScheduling):
         node_schedule = self.generate_node_schedule(
             node1.get_nodes() + converted_nodes, numel, rnumel
         )
+        device = node1.get_device()
+        chunked = self._mix_order_chunking_enabled(device) and self._mix_order_chunked(
+            V.graph.sizevars.optimization_hint(rnumel),
+            num_column_sums=len(converted_nodes),
+            row_groups=row_groups,
+            regs_per_sm=DeviceProperties.create(device).regs_per_multiprocessor,
+        )
+        if chunked:
+            node_schedule = self._split_mix_order_column_sums(
+                node_schedule,
+                OrderedSet(node for node in node1.get_nodes() if node.is_reduction()),
+            )
         kernel_features = SIMDKernelFeatures(node_schedule, numel, rnumel)
         kernel = self._create_kernel_for_mix_order_reduction(
             kernel_features,
             initial_split_size,
             row_groups=row_groups,
             partials_in_buffers=partials_in_buffers,
+            chunked=chunked,
         )
 
         # The scheduler fixed the split size of the partials buffers.
@@ -4040,7 +4148,10 @@ class SIMDScheduling(BaseScheduling):
 
             def _bench(candidate_split_size):
                 candidate_kernel = self._create_kernel_for_mix_order_reduction(
-                    kernel_features, candidate_split_size, row_groups=row_groups
+                    kernel_features,
+                    candidate_split_size,
+                    row_groups=row_groups,
+                    chunked=chunked,
                 )
                 candidate_kernel.mix_order_benchmark_rename = rename
                 _, src_code = self._generate_kernel_code_for_mix_order_reduction(
