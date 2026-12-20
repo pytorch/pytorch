@@ -1421,6 +1421,22 @@ static bool get_local_results(
     //   2. if the return type is Tensor or List[Tensor], return
     //   empty tensor(s) with correct dtype.
 
+    // Extract the first DTensor local tensor from the input stack before
+    // clearing it. Using new_zeros/new_empty on a local tensor preserves its
+    // dispatch context (device, fake mode, etc.), so the placeholder stays a
+    // FakeTensor when tracing under FakeTensorMode. See gh-210161.
+    c10::optional<Tensor> first_local;
+    for (const auto& arg : *stack) {
+      const auto [tensor_flavor, py_tensor] =
+          check_for_dtensor_or_tensor(arg);
+      if (tensor_flavor == TensorFlavor::EXACTLY_DTENSOR ||
+          tensor_flavor == TensorFlavor::DTENSOR_SUBCLASS) {
+        first_local = THPVariable_Unpack(
+            py_tensor.attr(dtensor_interned_strings._local_tensor).ptr());
+        break;
+      }
+    }
+
     stack->clear();
 
     auto spec = output_sharding.attr(dtensor_interned_strings.output_spec);
@@ -1431,7 +1447,8 @@ static bool get_local_results(
       return true;
     }
 
-    const auto default_tensor = [](py::handle spec) -> Tensor {
+    const auto default_tensor =
+        [&first_local](py::handle spec) -> Tensor {
       auto tensor_meta = spec.attr(dtensor_interned_strings.tensor_meta);
       TORCH_CHECK(
           !tensor_meta.is_none(), py::str(spec), " has no tensor metadata.");
@@ -1444,6 +1461,15 @@ static bool get_local_results(
           "spec.tensor_meta.dtype must be a torch.dtype");
       const auto scalar_type =
           reinterpret_cast<THPDtype*>(dtype.ptr())->scalar_type;
+      if (first_local.has_value()) {
+        const auto opts =
+            first_local->options().dtype(scalar_type);
+        if (py::cast<py::tuple>(sizes).empty()) {
+          return first_local->new_zeros({}, opts);
+        } else {
+          return first_local->new_empty({0}, opts);
+        }
+      }
       if (py::cast<py::tuple>(sizes).empty()) {
         // scalar tensor
         return at::zeros({}, scalar_type);

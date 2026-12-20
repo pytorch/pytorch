@@ -517,23 +517,10 @@ class OpDispatcher:
                         dtype = spec.tensor_meta.dtype
                         if len(shape) == 0:
                             # scalar tensor
-                            t = torch.zeros((), dtype=dtype)
+                            return torch.zeros((), dtype=dtype)
                         else:
                             # non-scalar tensor
-                            t = torch.tensor([], dtype=dtype)
-                        # When in FakeTensorMode (e.g. during Dynamo tracing), the
-                        # placeholder must be a FakeTensor. Otherwise it escapes fake
-                        # mode and breaks Dynamo's invariant that every tensor in a
-                        # compiled region belongs to the same FakeTensorMode.
-                        # See gh-210161.
-                        fake_mode = torch._C._get_dispatch_mode(
-                            torch._C._TorchDispatchModeKey.FAKE
-                        )
-                        if fake_mode is not None:
-                            t = fake_mode.fake_tensor_converter.from_real_tensor(
-                                fake_mode, t
-                            )
-                        return t
+                            return torch.tensor([], dtype=dtype)
                     else:
                         raise RuntimeError(f"{spec} has no tensor metadata.")
 
