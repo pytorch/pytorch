@@ -340,6 +340,46 @@ class FileStoreTest(TestCase, StoreTestBase):
             if os.path.exists(file.name):
                 raise AssertionError(f"Expected file {file.name} to not exist")
 
+    def _write_corrupt_file(self, payload):
+        with tempfile.NamedTemporaryFile(delete=False) as f:
+            f.write(payload)
+            path = f.name
+        self.addCleanup(lambda: os.path.exists(path) and os.remove(path))
+        return path
+
+    @staticmethod
+    def _pack_record(key, value):
+        return struct.pack("=I", len(key)) + key + struct.pack("=I", len(value)) + value
+
+    def test_corrupt_file_truncated_record(self):
+        # A crash mid-write can leave a partially-written record at the end
+        # of the file (here: half of a 4-byte key length prefix). Reading it
+        # must raise instead of spinning at EOF forever while holding the GIL.
+        path = self._write_corrupt_file(
+            self._pack_record(b"/key", b"value") + b"\x01\x02"
+        )
+        with self.assertRaisesRegex(DistStoreError, "end of file"):
+            dist.FileStore(path, 1)
+
+    def test_corrupt_file_truncated_value(self):
+        # Value length prefix claims more bytes than remain in the file.
+        path = self._write_corrupt_file(
+            struct.pack("=I", 4) + b"/key" + struct.pack("=I", 8) + b"1234"
+        )
+        with self.assertRaisesRegex(DistStoreError, "length prefix"):
+            dist.FileStore(path, 1)
+
+    def test_corrupt_file_invalid_length_prefix(self):
+        # A bogus length prefix must be rejected without attempting a
+        # multi-gigabyte allocation.
+        path = self._write_corrupt_file(
+            self._pack_record(b"/key", b"value")
+            + struct.pack("=I", 0xFFFFFFF0)
+            + b"\x00" * 8
+        )
+        with self.assertRaisesRegex(DistStoreError, "length prefix"):
+            dist.FileStore(path, 1)
+
     @property
     def num_keys_total(self):
         return 6

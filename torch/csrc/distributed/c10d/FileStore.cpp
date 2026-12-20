@@ -224,8 +224,32 @@ class File {
     while (count > 0) {
       auto rv = syscall([this, buf, count] { return ::read(fd_, buf, count); });
       SYSASSERT(rv, "read");
+      if (rv == 0) {
+        C10_THROW_ERROR(
+            DistStoreError,
+            "unexpected end of file while reading the FileStore file; it "
+            "may be truncated or corrupted");
+      }
       buf = static_cast<uint8_t*>(buf) + rv;
       count -= rv;
+    }
+  }
+
+  // The on-disk format prefixes every string/byte-blob with a uint32 length.
+  // A corrupted or partially written length prefix could otherwise request
+  // an arbitrary allocation (up to 4 GiB); validate it against the bytes
+  // actually remaining in the file before allocating anything.
+  void checkRemainingSize(uint32_t len) {
+    auto pos = static_cast<int64_t>(tell());
+    auto fileSize = static_cast<int64_t>(size());
+    auto remaining = fileSize >= pos ? fileSize - pos : 0;
+    if (static_cast<uint64_t>(len) > static_cast<uint64_t>(remaining)) {
+      C10_THROW_ERROR(
+          DistStoreError,
+          "invalid length prefix: " + std::to_string(len) +
+              " byte(s) requested but only " + std::to_string(remaining) +
+              " byte(s) remain in the FileStore file (truncated or "
+              "corrupted file)");
     }
   }
 
@@ -246,6 +270,7 @@ class File {
   void read(std::string& str) {
     uint32_t len = 0;
     read(&len, sizeof(len));
+    checkRemainingSize(len);
     std::vector<uint8_t> buf(len);
     read(buf.data(), len);
     str.assign(buf.begin(), buf.end());
@@ -254,6 +279,7 @@ class File {
   void read(std::vector<uint8_t>& data) {
     uint32_t len = 0;
     read(&len, sizeof(len));
+    checkRemainingSize(len);
     data.resize(len);
     read(data.data(), len);
   }
