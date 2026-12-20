@@ -11072,6 +11072,28 @@ not ___dict_contains('cccccccc', G['sys'].modules)""",
             opt_fn = torch.compile(fn, backend="eager", fullgraph=True)
             self.assertEqual(opt_fn(x, o), fn(x, o), msg=fn.__name__)
 
+    def test_issubclass_abcmeta_propagates_subclasses_error(self):
+        # ABCMeta.__subclasscheck__ propagates any exception raised by a
+        # user __subclasses__, not just TypeError.
+        class CustomError(Exception):
+            pass
+
+        def raise_exc():
+            raise CustomError("from __subclasses__")
+
+        class S(metaclass=abc.ABCMeta):
+            __subclasses__ = raise_exc
+
+        def fn(x):
+            try:
+                issubclass(int, S)
+            except CustomError as e:
+                return x + 1, str(e)
+            return x - 1, None
+
+        x = torch.ones(3)
+        self.assertEqual(torch.compile(fn, backend="eager", fullgraph=True)(x), fn(x))
+
     def test_isinstance_protocol_on_nn_module(self):
         @typing.runtime_checkable
         class HasWeight(typing.Protocol):
