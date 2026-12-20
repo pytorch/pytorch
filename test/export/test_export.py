@@ -19315,9 +19315,7 @@ def forward(self, q, k, v):
             m = M()
             mod_ref = weakref.ref(m)
             weight_ref = weakref.ref(m.linear.weight)
-            with self.assertRaisesRegex(
-                torch._dynamo.exc.Unsupported, "graph_break"
-            ):
+            with self.assertRaisesRegex(torch._dynamo.exc.Unsupported, "graph_break"):
                 export(m, (torch.randn(2, 16),), strict=True)
             return mod_ref, weight_ref
 
