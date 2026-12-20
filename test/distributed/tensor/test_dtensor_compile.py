@@ -2879,23 +2879,27 @@ class outer_fn(torch.nn.Module):
         # Regression test for https://github.com/pytorch/pytorch/issues/210161:
         # Passing a non-leaf DTensor (created on a non-member rank via
         # DTensor.from_local with requires_grad=True) as input to a compiled
-        # function raised InternalTorchDynamoError in MetaConverter.
-        # Create the non-leaf DTensor outside the compiled function so it is
-        # fakified as an input (the path that triggered the bug).
+        # function raised InternalTorchDynamoError in MetaConverter because
+        # DTensor dispatch for non-member ranks returned a plain (non-fake)
+        # placeholder tensor, breaking FakeTensorMode invariants.
         # mesh of [1] means rank 0 (this process) is a non-member.
         mesh = DeviceMesh(self.device_type, [1])
         x = torch.randn(4, requires_grad=True)
         # from_local with requires_grad=True makes the result non-leaf
-        # (via _FromTorchTensor.apply).
+        # (via _FromTorchTensor.apply); create it outside compile so it
+        # is fakified as an input.
         dt = DTensor.from_local(x, mesh, [Replicate()], run_check=False)
+        # Verify the precondition: dt must be non-leaf on a non-member rank.
+        self.assertFalse(dt.is_leaf)
 
         def fn(t):
-            return t
+            return t * 2
 
         compiled_fn = torch.compile(fn, backend="eager", fullgraph=True)
         # Should not raise InternalTorchDynamoError
         result = compiled_fn(dt)
         self.assertIsInstance(result, DTensor)
+        self.assertFalse(result.is_leaf)
 
 
 @instantiate_parametrized_tests

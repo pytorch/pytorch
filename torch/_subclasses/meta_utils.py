@@ -2113,16 +2113,7 @@ class MetaConverter(Generic[_TensorT]):
                         )
                     if t.requires_grad:
                         r.requires_grad = t.requires_grad
-                        # DTensor on a non-member rank produces a non-leaf tensor via
-                        # _FromTorchTensor.apply, but _backward_error is incompatible
-                        # with the fake DTensor wrapper in that case. Skip only for
-                        # DTensor; all other subclasses still get fake autograd history.
-                        # See gh-210161.
-                        _is_dtensor = (
-                            type(t).__name__ == "DTensor"
-                            and type(t).__module__.startswith("torch.distributed.tensor")
-                        )
-                        if not is_leaf and not _is_dtensor:
+                        if not is_leaf:
                             # Fake up some autograd history.
                             # Note: we *used* to call .clone() here to mock up some autograd history.
                             # This is bad for subclasses.
