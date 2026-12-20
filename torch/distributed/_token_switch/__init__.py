@@ -941,7 +941,11 @@ class TokenSwitchNCCL(TokenSwitch):
         dispatch and combine calls so the compiler preserves their ordering.
         """
         opaque_handle = _nccl_opaque_handle(routing)
-        if per_expert_token_counts is None and routing.layout == "flat":
+        if (
+            per_expert_token_counts is None
+            and routing.layout == "flat"
+            and isinstance(routing, _NCCLRouting)
+        ):
             per_expert_token_counts = routing._per_expert_token_counts
         handle, counts = _update_routing_op(
             opaque_handle, topk_idx, per_expert_token_counts

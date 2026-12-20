@@ -8,6 +8,7 @@
 // never references ncclEp* and torch imports with or without nccl-extensions.
 #include <torch/csrc/distributed/c10d/symm_mem/nccl_ep.hpp>
 #include <torch/csrc/utils/pybind.h>
+#include <torch/csrc/utils/pythoncapi_compat.h>
 
 #include <pybind11/pybind11.h>
 
@@ -139,13 +140,7 @@ PYBIND11_MODULE(_nccl_ep, m) {
         }
         auto py_fn = std::shared_ptr<py::function>(
             new py::function(std::move(*fn)), [](py::function* p) {
-              if (Py_IsInitialized() &&
-#if PY_VERSION_HEX >= 0x030D0000
-                  !Py_IsFinalizing()
-#else
-                  !_Py_IsFinalizing()
-#endif
-              ) {
+              if (Py_IsInitialized() && !Py_IsFinalizing()) {
                 py::gil_scoped_acquire gil;
                 delete p;
               }

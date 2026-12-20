@@ -20,6 +20,7 @@
 #include <string>
 #include <unordered_map>
 #include <utility>
+#include <vector>
 
 #ifdef NCCL_HAS_SYMMEM_SUPPORT
 
@@ -107,6 +108,7 @@ class TORCH_API NCCLDevCommManager {
     std::atomic<uint64_t> state{0};
     std::mutex wait_mutex;
     std::condition_variable wait_cv;
+    std::vector<std::function<void()>> retire_callbacks;
 
     bool try_acquire() noexcept {
       uint64_t cur = state.load(std::memory_order_acquire);
@@ -150,6 +152,40 @@ class TORCH_API NCCLDevCommManager {
 
     bool is_live() const noexcept {
       return (state.load(std::memory_order_acquire) & kRetiringMask) == 0;
+    }
+
+    // Register a one-shot callback invoked after this lease retires and all
+    // active borrows drain (either during unregister_comm/register_comm or when
+    // a previously timed-out lease is later pruned after draining). Returns
+    // false if the lease is already retiring.
+    bool add_retire_callback(std::function<void()> cb) {
+      std::lock_guard<std::mutex> lock(wait_mutex);
+      if (!is_live()) {
+        return false;
+      }
+      retire_callbacks.push_back(std::move(cb));
+      return true;
+    }
+
+    // Drain and invoke all registered retire callbacks at most once.
+    void run_retire_callbacks() noexcept {
+      std::vector<std::function<void()>> callbacks;
+      {
+        std::lock_guard<std::mutex> lock(wait_mutex);
+        callbacks.swap(retire_callbacks);
+      }
+      for (auto& cb : callbacks) {
+        if (cb) {
+          try {
+            cb();
+          } catch (const std::exception& e) {
+            TORCH_WARN("NCCL CommLease retire callback failed: ", e.what());
+          } catch (...) {
+            TORCH_WARN(
+                "NCCL CommLease retire callback failed with unknown exception");
+          }
+        }
+      }
     }
   };
 
@@ -426,7 +462,7 @@ class TORCH_API NCCLDevCommManager {
       const std::string& group_name,
       ncclComm_t comm,
       bool nonblocking = false) {
-    std::lock_guard<std::mutex> lock(mutex_);
+    std::unique_lock<std::mutex> lock(mutex_);
     auto registered_comm = comm_registry_.find(group_name);
 #ifdef NCCL_HAS_SYMMEM_DEVICE_SUPPORT
     // Device communicators are built from a specific host comm, so a
@@ -488,18 +524,33 @@ class TORCH_API NCCLDevCommManager {
           nonblocking, std::memory_order_release);
       return;
     }
+    std::vector<std::shared_ptr<CommLease>> drained_leases;
     if (!retiring_leases_.empty()) {
-      std::erase_if(retiring_leases_, [](const auto& entry) {
-        return entry.second == nullptr ||
-            (entry.second->state.load(std::memory_order_acquire) &
-             ~CommLease::kRetiringMask) == 0;
+      std::erase_if(retiring_leases_, [&drained_leases](auto& entry) {
+        if (entry.second == nullptr) {
+          return true;
+        }
+        if ((entry.second->state.load(std::memory_order_acquire) &
+             ~CommLease::kRetiringMask) == 0) {
+          drained_leases.push_back(std::move(entry.second));
+          return true;
+        }
+        return false;
       });
     }
     if (registered_comm != comm_registry_.end()) {
-      stash_if_borrows_active_locked(registered_comm->second);
+      if (!stash_if_borrows_active_locked(registered_comm->second)) {
+        drained_leases.push_back(registered_comm->second);
+      }
     }
     comm_registry_[group_name] =
         std::make_shared<CommLease>(comm, ++next_comm_generation_, nonblocking);
+    if (!drained_leases.empty()) {
+      lock.unlock();
+      for (const auto& lease : drained_leases) {
+        lease->run_retire_callbacks();
+      }
+    }
   }
 
   // Unregister `group_name` on this manager's device. Safe to call when
@@ -518,19 +569,27 @@ class TORCH_API NCCLDevCommManager {
   // This key-only form is retained for CUDA callers. ROCm teardown uses the
   // identity-safe overload below.
   void unregister_comm(const std::string& group_name) {
-    std::lock_guard<std::mutex> lock(mutex_);
-    auto it = comm_registry_.find(group_name);
-    if (it != comm_registry_.end()) {
-      stash_if_borrows_active_locked(it->second);
-      comm_registry_.erase(it);
-    }
+    std::shared_ptr<CommLease> retired_lease;
+    {
+      std::lock_guard<std::mutex> lock(mutex_);
+      auto it = comm_registry_.find(group_name);
+      if (it != comm_registry_.end()) {
+        if (!stash_if_borrows_active_locked(it->second)) {
+          retired_lease = it->second;
+        }
+        comm_registry_.erase(it);
+      }
 #ifdef USE_ROCM
-    group_to_device_api_support_.erase(group_name);
-    group_to_capture_allocation_support_.erase(group_name);
+      group_to_device_api_support_.erase(group_name);
+      group_to_capture_allocation_support_.erase(group_name);
 #endif
 #ifdef NCCL_HAS_SYMMEM_DEVICE_SUPPORT
-    devcomm_registry_.erase(group_name);
+      devcomm_registry_.erase(group_name);
 #endif
+    }
+    if (retired_lease != nullptr) {
+      retired_lease->run_retire_callbacks();
+    }
   }
 
   // Drop the entry only if the currently registered comm is still `comm`.
@@ -562,10 +621,9 @@ class TORCH_API NCCLDevCommManager {
 #ifdef NCCL_HAS_SYMMEM_DEVICE_SUPPORT
         devcomm_registry_.erase(group_name);
 #endif
-        if ((prev & ~CommLease::kRetiringMask) == 0) {
-          return true;
+        if ((prev & ~CommLease::kRetiringMask) != 0) {
+          retiring_leases_[comm] = lease;
         }
-        retiring_leases_[comm] = lease;
       } else {
         auto rit = retiring_leases_.find(comm);
         if (rit == retiring_leases_.end() || rit->second == nullptr) {
@@ -577,11 +635,14 @@ class TORCH_API NCCLDevCommManager {
     const bool drained =
         lease->retire_and_drain_lazy(comm_borrow_drain_timeout);
     if (drained) {
-      std::lock_guard<std::mutex> lock(mutex_);
-      auto rit = retiring_leases_.find(comm);
-      if (rit != retiring_leases_.end() && rit->second == lease) {
-        retiring_leases_.erase(rit);
+      {
+        std::lock_guard<std::mutex> lock(mutex_);
+        auto rit = retiring_leases_.find(comm);
+        if (rit != retiring_leases_.end() && rit->second == lease) {
+          retiring_leases_.erase(rit);
+        }
       }
+      lease->run_retire_callbacks();
     }
     return drained;
   }
@@ -595,17 +656,25 @@ class TORCH_API NCCLDevCommManager {
       const std::string& group_name,
       ncclComm_t comm,
       uint64_t generation) {
-    std::lock_guard<std::mutex> lock(mutex_);
-    auto it = comm_registry_.find(group_name);
-    if (it != comm_registry_.end() && it->second != nullptr &&
-        it->second->comm == comm && it->second->generation == generation) {
-      stash_if_borrows_active_locked(it->second);
-      comm_registry_.erase(it);
-      group_to_device_api_support_.erase(group_name);
-      group_to_capture_allocation_support_.erase(group_name);
+    std::shared_ptr<CommLease> retired_lease;
+    {
+      std::lock_guard<std::mutex> lock(mutex_);
+      auto it = comm_registry_.find(group_name);
+      if (it != comm_registry_.end() && it->second != nullptr &&
+          it->second->comm == comm && it->second->generation == generation) {
+        if (!stash_if_borrows_active_locked(it->second)) {
+          retired_lease = it->second;
+        }
+        comm_registry_.erase(it);
+        group_to_device_api_support_.erase(group_name);
+        group_to_capture_allocation_support_.erase(group_name);
 #ifdef NCCL_HAS_SYMMEM_DEVICE_SUPPORT
-      devcomm_registry_.erase(group_name);
+        devcomm_registry_.erase(group_name);
 #endif
+      }
+    }
+    if (retired_lease != nullptr) {
+      retired_lease->run_retire_callbacks();
     }
   }
 #endif // USE_ROCM
@@ -682,15 +751,17 @@ class TORCH_API NCCLDevCommManager {
   // Map from process group name to the active host-side NCCL communicator
   // lease. Each lease owns its monotonic generation and lock-free borrow state,
   // preventing pointer-ABA collisions across reconfigure().
-  void stash_if_borrows_active_locked(const std::shared_ptr<CommLease>& lease) {
+  bool stash_if_borrows_active_locked(const std::shared_ptr<CommLease>& lease) {
     if (lease == nullptr || lease->comm == nullptr) {
-      return;
+      return false;
     }
     const uint64_t prev = lease->state.fetch_or(
         CommLease::kRetiringMask, std::memory_order_acq_rel);
     if ((prev & ~CommLease::kRetiringMask) != 0) {
       retiring_leases_[lease->comm] = lease;
+      return true;
     }
+    return false;
   }
 
   std::unordered_map<std::string, std::shared_ptr<CommLease>> comm_registry_;
