@@ -6411,21 +6411,28 @@ class ComputedBuffer(OperationBuffer):
                 strict_reduction_multirow=old_data.strict_reduction_multirow,
                 strict_reduction_rblock=old_data.strict_reduction_rblock,
             )
-            self.data = new_data
             # Give the reconstructed store the second stage's output layout.
-            self.layout = FixedLayout(
-                old_data.device,
-                old_data.dtype,
-                self._original_ranges,
-                layout.stride,
-                layout.offset,
+            self.replace_data(
+                new_data,
+                FixedLayout(
+                    old_data.device,
+                    old_data.dtype,
+                    self._original_ranges,
+                    layout.stride,
+                    layout.offset,
+                ),
             )
-            self.get_default_sizes_body.clear_cache(self)
             yield
         finally:
-            self.data = old_data
-            self.layout = old_layout
-            self.get_default_sizes_body.clear_cache(self)
+            self.replace_data(old_data, old_layout)
+
+    def replace_data(self, data: Loops, layout: OutputSpec | None = None) -> None:
+        """Replace data, and layout if given, and clear the caches derived from them."""
+        self.data = data
+        if layout is not None:
+            self.layout = layout
+        self.get_default_sizes_body.clear_cache(self)
+        cast(Any, self.get_free_symbol_uses).clear_cache(self)
 
     @staticmethod
     @contextlib.contextmanager
