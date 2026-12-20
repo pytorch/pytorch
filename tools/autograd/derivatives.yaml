@@ -730,8 +730,8 @@
   result: self_t
 
 - name: frexp.Tensor(Tensor self) -> (Tensor mantissa, Tensor exponent)
-  self: frexp_backward(grad, exponent)
-  mantissa: frexp_backward(self_t, exponent)
+  self: ldexp_self_backward(grad, -exponent)
+  mantissa: ldexp_self_backward(self_t, -exponent)
 
 - name: gather(Tensor self, int dim, Tensor index, *, bool sparse_grad=False) -> Tensor
   self: gather_backward(grad, self, dim, index, sparse_grad)
@@ -938,9 +938,9 @@
   values: gather_with_keepdimed_indices(self_t, dim, indices, keepdim)
 
 - name: ldexp.Tensor(Tensor self, Tensor other) -> Tensor
-  self: at::ldexp(grad, other.conj())
+  self: ldexp_self_backward(grad, other.conj())
   other: grad * result.conj() * M_LN2
-  result: at::ldexp(self_t, other_p) + other_t * result * M_LN2
+  result: ldexp_self_backward(self_t, other_p) + other_t * (result * M_LN2)
 
 - name: le_.Scalar(Tensor(a!) self, Scalar other) -> Tensor(a!)
   self: zeros_like(self)

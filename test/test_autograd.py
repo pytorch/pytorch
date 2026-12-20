@@ -13422,6 +13422,44 @@ class TestAutogradDeviceType(TestCase):
             self.assertEqual(tangent.dtype, dtype)
             self.assertEqual(tangent, expected, atol=0, rtol=0)
 
+    @dtypes(torch.float32)
+    def test_ldexp_scalar_forward_ad_dtype(self, device, dtype):
+        # 0-D _efficientzerotensor for integer `other` must not promote tangent
+        # to float64 via M_LN2 in forward AD (affects vmap(jvp(vjp(frexp)))).
+        x = torch.tensor(1.5, dtype=dtype, device=device)
+        t = torch.tensor(1.0, dtype=dtype, device=device)
+        exp = torch.tensor(2, dtype=torch.int32, device=device)
+        with fwAD.dual_level():
+            y = torch.ldexp(fwAD.make_dual(x, t), exp)
+            _, tangent = fwAD.unpack_dual(y)
+        self.assertEqual(tangent.dtype, dtype)
+        expected = torch.tensor(4.0, dtype=dtype, device=device)
+        self.assertEqual(tangent, expected, atol=0, rtol=0)
+
+    @dtypes(torch.float16)
+    def test_ldexp_fp16_no_intermediate_overflow(self, device, dtype):
+        # Exponents 20, -25, and 35 overflow/underflow 2**other in fp16 on
+        # devices without ldexp_stub; zero grad must stay 0 (not 0*inf = NaN).
+        x = torch.ones(4, dtype=dtype, device=device, requires_grad=True)
+        exp = torch.tensor([20, 20, -25, 35], dtype=torch.int32, device=device)
+        grad_out = torch.tensor(
+            [2.0**-10, 0.0, -2.0, 2.0**-24], dtype=dtype, device=device
+        )
+        expected = torch.tensor(
+            [1024.0, 0.0, -(2.0**-24), 2048.0], dtype=dtype, device=device
+        )
+
+        y = torch.ldexp(x, exp)
+        (grad_x,) = torch.autograd.grad(y, x, grad_outputs=grad_out)
+        self.assertEqual(grad_x.dtype, dtype)
+        self.assertEqual(grad_x, expected, atol=0, rtol=0)
+
+        with fwAD.dual_level():
+            y_dual = torch.ldexp(fwAD.make_dual(x.detach(), grad_out), exp)
+            _, tangent = fwAD.unpack_dual(y_dual)
+        self.assertEqual(tangent.dtype, dtype)
+        self.assertEqual(tangent, expected, atol=0, rtol=0)
+
     @dtypes(torch.float16)
     def test_frexp_fp16_no_intermediate_overflow(self, device, dtype):
         # Under default_dtype=float16, exp2(16) overflows fp16 (max 65504);

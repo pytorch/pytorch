@@ -5790,19 +5790,40 @@ Tensor log1p_backward(const Tensor& grad, const Tensor& self) {
   return grad / self_p1_conj;
 }
 
-Tensor frexp_backward(const Tensor& grad, const Tensor& exponent) {
-  if (at::native::ldexp_stub.is_device_supported(grad.device().type())) {
-    return at::ldexp(grad, -exponent);
+Tensor ldexp_self_backward(const Tensor& grad, const Tensor& other) {
+  if (!at::isIntegralType(other.scalar_type(), /*includeBool=*/true) ||
+      !at::isFloatingType(grad.scalar_type()) ||
+      at::native::ldexp_stub.is_device_supported(grad.device().type())) {
+    return at::ldexp(grad, other);
   }
   // Devices without ldexp_stub fall back to mul(self, pow(2, other)), which
-  // overflows 2**(-exponent) for subnormal inputs (e.g. 2**23 in fp16, 2**132
-  // in bf16, 2**148 in f32). Splitting -exponent into two halves keeps both
-  // powers normal and exact in grad's dtype.
-  const auto neg_exp = -exponent;
-  const auto half = neg_exp.div(2, /*rounding_mode=*/"trunc");
-  const auto rem = neg_exp - half;
-  const auto two = at::full({}, 2.0, grad.options());
-  return (grad * two.pow(half)) * two.pow(rem);
+  // overflows or underflows 2**other for large/subnormal integer exponents
+  // (e.g. 2**20 in fp16, 2**132 in bf16, 2**148 in f32). Clamp to +-3*max_step
+  // and peel three normal powers of 2 in grad's dtype so intermediate factors
+  // never overflow (preventing inf and 0*inf = NaN) while preserving true
+  // overflow/underflow for non-zero inputs.
+  int64_t max_step = 0;
+  switch (grad.scalar_type()) {
+    case at::kHalf:
+      max_step = 14;
+      break;
+    case at::kBFloat16:
+    case at::kFloat:
+      max_step = 126;
+      break;
+    case at::kDouble:
+      max_step = 1022;
+      break;
+    default:
+      return at::ldexp(grad, other);
+  }
+  const auto exp = other.to(at::kLong).clamp(-3 * max_step, 3 * max_step);
+  const auto n1 = exp.clamp(-max_step, max_step);
+  const auto rem1 = exp - n1;
+  const auto n2 = rem1.clamp(-max_step, max_step);
+  const auto n3 = rem1 - n2;
+  const auto st = grad.scalar_type();
+  return ((grad * n1.to(st).exp2()) * n2.to(st).exp2()) * n3.to(st).exp2();
 }
 
 Tensor sinc_backward(const Tensor& grad, const Tensor& self) {

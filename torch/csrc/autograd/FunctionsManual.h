@@ -578,7 +578,7 @@ at::Tensor slogdet_backward(
     const at::Tensor& LU,
     const at::Tensor& pivots);
 at::Tensor log1p_backward(const at::Tensor& grad, const at::Tensor& self);
-at::Tensor frexp_backward(const at::Tensor& grad, const at::Tensor& exponent);
+at::Tensor ldexp_self_backward(const at::Tensor& grad, const at::Tensor& other);
 at::Tensor sinc_backward(const at::Tensor& grad, const at::Tensor& self);
 at::Tensor embedding_dense_double_backward_symint(
     const at::Tensor& grad,
