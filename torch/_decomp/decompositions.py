@@ -161,15 +161,15 @@ def elu_backward(
     negiptcoef = input_scale
     if is_result:
         return torch.where(
-            self_or_result <= 0,
-            grad_output * negiptcoef * (self_or_result + negcoef),
+            self_or_result > 0,
             grad_output * poscoef,
+            grad_output * negiptcoef * (self_or_result + negcoef),
         )
     else:
         return torch.where(
-            self_or_result <= 0,
-            grad_output * negiptcoef * negcoef * torch.exp(self_or_result * negiptcoef),
+            self_or_result > 0,
             grad_output * poscoef,
+            grad_output * negiptcoef * negcoef * torch.exp(self_or_result * negiptcoef),
         )
 
 

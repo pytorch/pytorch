@@ -1733,6 +1733,21 @@ class DecompOneOffTests(TestCase):
 
     @onlyNativeDeviceTypes
     @skipIfCrossRef
+    def test_elu_backward_nan(self, device):
+        values = torch.tensor([-1.0, 0.0, 1.0, float("nan")], device=device)
+        grad = torch.tensor([2.0, 3.0, 4.0, 5.0], device=device)
+        for is_result in (False, True):
+            with self.subTest(is_result=is_result):
+                result = torch._decomp.decompositions.elu_backward(
+                    grad, 2.0, 1.5, 0.5, is_result, values
+                )
+                negative = (values + 3.0) if is_result else 3.0 * torch.exp(values * 0.5)
+                expected = torch.where(values > 0, grad * 1.5, grad * 0.5 * negative)
+                self.assertEqual(result, expected, equal_nan=True)
+                self.assertTrue(torch.isnan(result[-1]))
+
+    @onlyNativeDeviceTypes
+    @skipIfCrossRef
     def test_threshold_backward_dtype(self, device):
         grad = torch.randint(10, (4,), device=device)
         input_tensor = torch.randint(10, (4,), device=device)
