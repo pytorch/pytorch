@@ -205,6 +205,7 @@ def sync_cache_decision_cross_ranks(local_hit: bool) -> bool:
     if all_ranks_hit_cache(local_hit):
         return True
 
+    # Search for local_hit=False to identify which ranks missed.
     log.info(
         "AOTAutograd cache cross rank miss: rank=%d local_hit=%s",
         dist.get_rank(),

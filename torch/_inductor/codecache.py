@@ -2306,37 +2306,39 @@ class FxGraphCache(GuardedCache[CompiledFxGraph]):
         graph: CompiledFxGraph,
         cache_info: CacheInfo,
         constants: CompiledFxGraphConstants,
+        accept_hit: Callable[[], bool] | None = None,
     ) -> str | None:
-        """Load the executable without starting a new autotune bundle."""
-        if bundle := graph._triton_bundle:
-            triton_bundler_meta = TritonBundler.read_and_emit(bundle)
-            if (meta := triton_bundler_meta) is not None:
-                cache_info["triton_bundler_meta"] = str(meta)
-                CompileEventLogger.try_add_pt2_compile(
-                    "inductor_compile", cached_kernel_names=meta.cached_kernel_names
-                )
-                CompileEventLogger.try_add_pt2_compile(
-                    "AOTAutogradCache.inductor_load",
-                    cached_kernel_names=meta.cached_kernel_names,
-                )
-                if len(meta.cached_kernel_names) > 0:
-                    CompileEventLogger.try_(
-                        CompileEventLogger.increment_toplevel, "num_triton_bundles"
-                    )
-
+        """Load the executable and report it only after peer acceptance."""
+        bundle = graph._triton_bundle
+        meta = TritonBundler.read_and_emit(bundle) if bundle else None
         try:
             artifact_path = graph.after_deserialization(constants)
-
-            from .graph import GraphLowering
-
-            # This is used by tests to check the output for specific details.
-            if GraphLowering.save_output_code is not None:
-                GraphLowering.save_output_code(graph.source_code)
-
         except OSError:
-            # Not expected, but in case the PyCodeCache entry is removed from
-            # underneath us, treat it as a cache miss and recompile.
+            # The PyCodeCache entry may have been removed during lookup.
             return None
+
+        if accept_hit is not None and not accept_hit():
+            counters["inductor"]["fxgraph_cache_cross_rank_miss"] += 1
+            return None
+
+        if meta is not None:
+            cache_info["triton_bundler_meta"] = str(meta)
+            CompileEventLogger.try_add_pt2_compile(
+                "inductor_compile", cached_kernel_names=meta.cached_kernel_names
+            )
+            CompileEventLogger.try_add_pt2_compile(
+                "AOTAutogradCache.inductor_load",
+                cached_kernel_names=meta.cached_kernel_names,
+            )
+            if len(meta.cached_kernel_names) > 0:
+                CompileEventLogger.try_(
+                    CompileEventLogger.increment_toplevel, "num_triton_bundles"
+                )
+
+        from .graph import GraphLowering
+
+        if GraphLowering.save_output_code is not None:
+            GraphLowering.save_output_code(graph.source_code)
         return artifact_path
 
     @staticmethod
@@ -2351,7 +2353,9 @@ class FxGraphCache(GuardedCache[CompiledFxGraph]):
         """
         Cache specific post compile steps that need to run if we find a graph in the cache
         This includes putting bundled triton artifacts in the right place,
-        reloading the PyCodeCache artifact, etc.
+        reloading the PyCodeCache artifact, etc. Pass artifact_path when a
+        synchronized lookup has already loaded and accepted the executable;
+        otherwise this function loads it locally.
 
         These don't always happen (i.e. on a cache miss, so they are in a separate function from
         CompiledFxGraph.post_compile)
@@ -2490,12 +2494,9 @@ class FxGraphCache(GuardedCache[CompiledFxGraph]):
             # Even a guard hit can turn into a miss during deserialization.
             # Finish both votes before installing guards or starting autotuning.
             artifact_path = FxGraphCache._load_cached_artifact(
-                graph, cache_info, constants
+                graph, cache_info, constants, accept_hit
             )
             if artifact_path is None:
-                return None, cache_info
-            if not accept_hit():
-                counters["inductor"]["fxgraph_cache_cross_rank_miss"] += 1
                 return None, cache_info
 
         CacheArtifactRecorder(InductorCacheArtifact.type(), key).record_if_present(

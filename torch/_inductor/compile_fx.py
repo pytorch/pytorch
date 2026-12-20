@@ -1175,7 +1175,11 @@ def _fx_cache_decision(
         # Never retry a failed collective from the cleanup path.
         pending = None
         if not all_ranks_hit_cache(local_hit):
-            if torch.distributed.is_available() and torch.distributed.is_initialized():
+            if (
+                torch.distributed.is_available()
+                and torch.distributed.is_initialized()
+                and torch.distributed.get_world_size() > 1
+            ):
                 log.info(
                     "FX cache cross rank miss: phase=%s rank=%d local_hit=%s",
                     phase,
@@ -1323,8 +1327,8 @@ def _compile_fx_inner(
         # in prepare_key/load_with_key, dump those settings of "cache_event_time"
         start_time = time.time_ns()
 
-        # Cache availability can differ by rank. Even a rank that cannot
-        # attempt a lookup must join its peers before they accept a hit.
+        # Ranks must agree on cache configuration. Within a direct lookup,
+        # a rank that bypasses the cache still participates as a miss.
         with _fx_cache_decision(
             functorch_config._sync_cache_decision_cross_ranks
             and not config.force_disable_caches
@@ -1436,8 +1440,8 @@ def _compile_fx_inner(
             if key_info is None:
                 raise AssertionError("Expected key_info to be set in cache miss path")
             log.debug("FX cache miss, compiling and saving to cache")
-            # Waiting on other ranks is not compile time saved by a future hit.
-            compile_start = time.time_ns()
+            # Exclude collective waits from the FX estimate when synchronizing.
+            compile_start = time.time_ns() if accept_hit is not None else start_time
             TritonBundler.begin_compile()
             try:
                 mb_compiled_graph = fx_codegen_and_compile(

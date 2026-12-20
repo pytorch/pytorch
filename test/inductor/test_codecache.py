@@ -798,7 +798,6 @@ class TestFxCacheDecision(TestCase):
 
         graph = mock.Mock(extern_libs_key=None, guards_expr="s0 > 0")
         with (
-            mock.patch("torch.distributed.get_rank", return_value=0),
             mock.patch.object(FxGraphCache, "_get_shape_env") as shape_env,
             mock.patch.object(
                 FxGraphCache,
@@ -823,50 +822,66 @@ class TestFxCacheDecision(TestCase):
         shape_env.return_value.evaluate_guards_expression.assert_not_called()
         record.assert_not_called()
         post_compile.assert_not_called()
+        graph.after_deserialization.assert_not_called()
 
     def test_load_failure_rejects_hit_before_post_compile(self):
         from torch._inductor.compile_fx import _fx_cache_decision
 
         for local_failure in (True, False):
-            graph = mock.Mock(
-                extern_libs_key=None, guards_expr="s0 > 0", _triton_bundle=None
-            )
-            graph.after_deserialization.return_value = "graph.py"
-            if local_failure:
-                graph.after_deserialization.side_effect = OSError("missing artifact")
-            before = counters["inductor"]["fxgraph_cache_cross_rank_miss"]
-            with (
-                mock.patch("torch.distributed.get_rank", return_value=0),
-                mock.patch.object(FxGraphCache, "_get_shape_env") as env,
-                mock.patch.object(
-                    FxGraphCache,
-                    "find_guarded_entry",
-                    return_value=(graph, b"", {"cache_status_detailed": "hit"}),
-                ),
-                mock.patch("torch._inductor.codecache.CacheArtifactRecorder") as record,
-                mock.patch(
-                    "torch._inductor.codecache.AutotuneCacheBundler.begin_compile"
-                ) as begin,
-                mock.patch(
-                    "torch._dynamo.distributed.all_ranks_hit_cache",
-                    side_effect=[True, False],
-                ) as vote,
-                _fx_cache_decision(True) as accept_hit,
-            ):
-                result, info = FxGraphCache.load_with_key(
-                    "key", [], [], True, None, False, mock.Mock(), accept_hit=accept_hit
+            with self.subTest(local_failure=local_failure):
+                graph = mock.Mock(
+                    extern_libs_key=None, guards_expr="s0 > 0", _triton_bundle=None
                 )
-            self.assertIsNone(result)
-            self.assertEqual(info["cache_state"], "miss")
-            self.assertEqual(vote.call_count, 2)
-            vote.assert_has_calls([mock.call(True), mock.call(not local_failure)])
-            self.assertEqual(
-                counters["inductor"]["fxgraph_cache_cross_rank_miss"] - before,
-                int(not local_failure),
-            )
-            env.return_value.evaluate_guards_expression.assert_not_called()
-            record.assert_not_called()
-            begin.assert_not_called()
+                graph.after_deserialization.return_value = "graph.py"
+                if local_failure:
+                    graph.after_deserialization.side_effect = OSError(
+                        "missing artifact"
+                    )
+                before = counters["inductor"]["fxgraph_cache_cross_rank_miss"]
+                with (
+                    mock.patch(
+                        "torch._inductor.graph.GraphLowering.save_output_code"
+                    ) as save,
+                    mock.patch.object(FxGraphCache, "_get_shape_env") as env,
+                    mock.patch.object(
+                        FxGraphCache,
+                        "find_guarded_entry",
+                        return_value=(graph, b"", {"cache_status_detailed": "hit"}),
+                    ),
+                    mock.patch(
+                        "torch._inductor.codecache.CacheArtifactRecorder"
+                    ) as record,
+                    mock.patch(
+                        "torch._inductor.codecache.AutotuneCacheBundler.begin_compile"
+                    ) as begin,
+                    mock.patch(
+                        "torch._dynamo.distributed.all_ranks_hit_cache",
+                        side_effect=[True, False],
+                    ) as vote,
+                    _fx_cache_decision(True) as accept_hit,
+                ):
+                    result, info = FxGraphCache.load_with_key(
+                        "key",
+                        [],
+                        [],
+                        True,
+                        None,
+                        False,
+                        mock.Mock(),
+                        accept_hit=accept_hit,
+                    )
+                self.assertIsNone(result)
+                self.assertEqual(info["cache_state"], "miss")
+                self.assertEqual(vote.call_count, 2)
+                vote.assert_has_calls([mock.call(True), mock.call(not local_failure)])
+                self.assertEqual(
+                    counters["inductor"]["fxgraph_cache_cross_rank_miss"] - before,
+                    int(not local_failure),
+                )
+                env.return_value.evaluate_guards_expression.assert_not_called()
+                record.assert_not_called()
+                begin.assert_not_called()
+                save.assert_not_called()
 
     @config.patch(fx_graph_cache=True, force_disable_caches=False)
     @functorch_config.patch(
@@ -910,9 +925,13 @@ class TestFxCacheDecision(TestCase):
         with (
             mock.patch("torch.distributed.is_initialized", return_value=False),
             mock.patch("torch.distributed.get_rank") as rank,
-            _fx_cache_decision(True),
         ):
-            pass
+            with _fx_cache_decision(True):
+                pass
+            with _fx_cache_decision(True) as accept_hit:
+                self.assertIsNotNone(accept_hit)
+                self.assertTrue(accept_hit())
+                self.assertTrue(accept_hit())
         rank.assert_not_called()
 
     def test_bypass_and_error_vote_miss(self):
