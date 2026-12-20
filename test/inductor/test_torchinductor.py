@@ -10069,6 +10069,29 @@ for dtype in (torch.int32, torch.int64):
                 out, matmul_with_op(inps[0], inps[1], fn), atol=atol, rtol=rtol
             )
 
+    def test_remove_no_ops_keeps_copy_of_mutated_buffer_view(self):
+        # x * 1 and x + 0 on views of a buffer copy its value before the
+        # in-place update; dropping them would return views of the updated
+        # buffer.
+        class KVCache(torch.nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.cache = torch.nn.Buffer(torch.randn(4, 8))
+
+            def forward(self, x, idx):
+                flat = self.cache.view(-1) * 1
+                row = self.cache[1] + 0
+                self.cache.index_copy_(0, idx, x)
+                return flat, row
+
+        model = KVCache().to(self.device)
+        compiled = torch.compile(copy.deepcopy(model), fullgraph=True)
+        for i in (1, 3, 1):
+            x = torch.randn(1, 8, device=self.device)
+            idx = torch.tensor([i], device=self.device)
+            self.assertEqual(compiled(x, idx), model(x, idx))
+        self.assertEqual(compiled.cache, model.cache)
+
     def test_remove_noop_copy(self):
         def fn(x, y):
             x = x.cos()
