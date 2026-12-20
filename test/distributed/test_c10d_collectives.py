@@ -590,6 +590,21 @@ class AbstractCollectivesTest(CollectivesTestMixin, C10dBackendTestContinuous):
             dist.all_reduce(tensor)
         self.assertEqual(tensor, torch.full_like(tensor, 2 * rank_sum))
 
+    def test_coalescing_manager_nested_cleanup(self):
+        if not self.supports_coalescing:
+            self.skipTest(f"{self.backend_name} does not support coalescing")
+
+        rank_sum = self.world_size * (self.world_size - 1) // 2
+        tensor = torch.full((3,), float(self.rank), device=self.device)
+        with dist._coalescing_manager(device=self.device):
+            # A nested manager on the same group fails to start and must not
+            # discard the outer block's coalescing state.
+            with self.assertRaises(RuntimeError):
+                with dist._coalescing_manager(device=self.device):
+                    pass
+            dist.all_reduce(tensor)
+        self.assertEqual(tensor, torch.full_like(tensor, rank_sum))
+
     def _coalescing_window(self, async_op, p2p, side, signal_peer=None):
         pg = dist.distributed_c10d._get_default_group()
         send_peer = (self.rank + 1) % self.world_size

@@ -3532,6 +3532,7 @@ def _coalescing_manager(
        with `ReduceOp.PRODUCT`.
     """
     group = group or _get_default_group()
+    created = group not in _world.pg_coalesce_state
     op_list = _world.pg_coalesce_state.setdefault(group, [])
     if op_list:
         raise ValueError(
@@ -3549,15 +3550,18 @@ def _coalescing_manager(
         # corrupt the collective sequence, and leaving the entry behind would
         # poison the fast paths of later collectives on this group. End the
         # backend coalescing so the group stays usable for error handling.
+        # Only pop the entry if this call created it; a nested manager on the
+        # same group must not discard the outer manager's entry.
         # Note this fires (rather than discards) any old-style send/recv ops
         # the backend already queued; there is no backend-level discard.
-        _world.pg_coalesce_state.pop(group, None)
+        if created:
+            _world.pg_coalesce_state.pop(group, None)
         if backend_started and device is not None:
             group._end_coalescing(device)
         raise
 
     work = None
-    op_list = _world.pg_coalesce_state.pop(group)
+    op_list = _world.pg_coalesce_state.pop(group, None)
     try:
         if op_list:
             # Collectives supporting "Fast Path" coalescing are captured.
