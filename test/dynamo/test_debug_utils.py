@@ -299,6 +299,82 @@ def forward(self, x_1):
                 self.assertIn("# nvcc not found\n", result)
                 self.assertIn("# GPU Hardware Info: \n", result)
 
+    def test_nn_module_to_string_nested_container_and_can_convert(self):
+        class UnsupportedLeaf(torch.nn.Module):
+            def forward(self, x):
+                return x
+
+        inner_bad = torch.fx.symbolic_trace(torch.nn.Identity())
+        inner_bad.add_module("bad", UnsupportedLeaf())
+        outer_bad = torch.fx.symbolic_trace(torch.nn.Identity())
+        outer_bad.add_module("sub", inner_bad)
+        self.assertFalse(NNModuleToString.can_convert_to_string(outer_bad))
+
+        inner_ok = make_fx(lambda x: (x.sin(),))(torch.randn(4))
+        inner_ok.register_buffer("meta_buf", torch.empty(2, device="meta"))
+        outer_ok = torch.fx.GraphModule({}, torch.fx.Graph())
+        outer_ok.add_submodule("nested.sub", inner_ok)
+        outer_ok.add_module("0", make_fx(lambda x: (x.cos(),))(torch.randn(4)))
+        x = outer_ok.graph.placeholder("x")
+        outer_ok.graph.output((x,))
+        outer_ok.recompile()
+
+        self.assertTrue(NNModuleToString.can_convert_to_string(outer_ok))
+        code = NNModuleToString.convert(outer_ok)
+        self.assertNotIn("<lambda>", code)
+        self.assertNotIn("...", code)
+
+        ns = {"torch": torch}
+        exec(code, ns)
+        repro = ns["Repro"]()
+        inp = torch.randn(4)
+        self.assertEqual(repro.nested.sub(inp), inner_ok(inp))
+        self.assertEqual(repro.nested.sub.meta_buf.device.type, "meta")
+        self.assertEqual(getattr(repro, "0")(inp), (inp.cos(),))
+
+    def test_cast_model_to_fp64_recurses_into_subgraphs(self):
+        def fn(pred, x):
+            return torch.ops.higher_order.cond(
+                pred,
+                lambda t: (
+                    torch.ops.prims.convert_element_type.default(
+                        torch.ops.aten._to_copy.default(t, dtype=torch.float16),
+                        torch.float32,
+                    ),
+                ),
+                lambda t: (
+                    t + torch.full(t.shape, 2.0, dtype=torch.float32, device=t.device),
+                ),
+                (x,),
+            )
+
+        pred = torch.tensor(True)
+        x = torch.randn(4, dtype=torch.float32)
+        gm = make_fx(fn, tracing_mode="fake")(pred, x)
+
+        # Also attach a subgraph containing _softmax(..., half_to_float=True)
+        # to verify recursive half_to_float disabling in child GraphModules.
+        sm_graph = torch.fx.Graph()
+        sm_x = sm_graph.placeholder("x")
+        sm_out = sm_graph.call_function(
+            torch.ops.aten._softmax.default, (sm_x, 1, True)
+        )
+        sm_graph.output(sm_out)
+        gm.add_submodule("softmax_sub", torch.fx.GraphModule({}, sm_graph))
+
+        fp64_gm, fp64_inputs = debug_utils.cast_to_fp64(gm, [pred, x])
+        self.assertEqual(fp64_inputs[1].dtype, torch.float64)
+        self.assertEqual(
+            fp64_gm(torch.tensor(True), fp64_inputs[1])[0].dtype, torch.float64
+        )
+        self.assertEqual(
+            fp64_gm(torch.tensor(False), fp64_inputs[1])[0].dtype, torch.float64
+        )
+        sm_node = next(
+            n for n in fp64_gm.softmax_sub.graph.nodes if n.op == "call_function"
+        )
+        self.assertFalse(sm_node.args[2])
+
 
 class TestDeviceSystemInfoComment(TestCase):
     hw_classification = HardwareClassification.GENERIC

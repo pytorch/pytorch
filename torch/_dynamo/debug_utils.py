@@ -26,6 +26,7 @@ import getpass
 import inspect
 import itertools
 import json
+import keyword
 import logging
 import os
 import re
@@ -231,16 +232,45 @@ class NNModuleToString:
     ]
 
     @staticmethod
-    def can_convert_to_string(gm: torch.fx.GraphModule) -> bool:
-        cant_convert = set()
-        for _, module in gm.named_children():
-            # Nested GraphModules (e.g. torch.cond / torch.while_loop subgraphs)
-            # are serialized recursively by convert().
-            if isinstance(module, torch.fx.GraphModule):
-                continue
-            if NNModuleToString._module_constructor_string(module) is None:
-                cant_convert.add(module)
+    def _is_module_container(module: torch.nn.Module) -> bool:
+        return type(module) is torch.nn.Module and bool(
+            module._modules or module._buffers or module._parameters
+        )
 
+    @staticmethod
+    def _sanitize_class_name(name_hint: str, idx: int) -> str:
+        sanitized = re.sub(r"[^0-9a-zA-Z_]", "_", name_hint)
+        if not sanitized or sanitized[0].isdigit():
+            sanitized = f"submod_{sanitized}"
+        return f"{sanitized}_{idx}"
+
+    @staticmethod
+    def _format_attr_assign(attr_name: str, rhs: str) -> str:
+        if attr_name.isidentifier() and not keyword.iskeyword(attr_name):
+            return f"self.{attr_name} = {rhs}"
+        return f"setattr(self, {attr_name!r}, {rhs})"
+
+    @staticmethod
+    def can_convert_to_string(gm: torch.fx.GraphModule) -> bool:
+        cant_convert: set[torch.nn.Module] = set()
+        seen: set[int] = set()
+
+        def visit(parent: torch.nn.Module) -> None:
+            if id(parent) in seen:
+                return
+            seen.add(id(parent))
+            for _, module in parent.named_children():
+                # Nested GraphModules (e.g. torch.cond / torch.while_loop subgraphs)
+                # and plain nn.Module containers are serialized recursively by convert().
+                if isinstance(
+                    module, torch.fx.GraphModule
+                ) or NNModuleToString._is_module_container(module):
+                    visit(module)
+                    continue
+                if NNModuleToString._module_constructor_string(module) is None:
+                    cant_convert.add(module)
+
+        visit(gm)
         if len(cant_convert) > 0:
             log.warning(
                 "Cannot safely convert some modules to strings - %s", cant_convert
@@ -377,6 +407,7 @@ class NNModuleToString:
 
     @staticmethod
     def convert(gm: torch.fx.GraphModule, *, allow_unsafe_repr: bool = False) -> str:
+        from torch._subclasses.fake_tensor import is_fake_tensor
         from torch.nn.modules.module import _addindent
 
         tab = " " * 4
@@ -390,12 +421,14 @@ class NNModuleToString:
         subgraph_classes: dict[int, str] = {}
         subgraph_defs: list[str] = []
 
-        def register_subgraph(name_hint: str, sub: torch.fx.GraphModule) -> str:
+        def register_subgraph(name_hint: str, sub: torch.nn.Module) -> str:
             # Reserve the name before recursing so nested/shared subgraphs are
             # deduplicated by identity and cannot recurse infinitely.
             if id(sub) in subgraph_classes:
                 return subgraph_classes[id(sub)]
-            class_name = f"{name_hint}_{len(subgraph_classes)}"
+            class_name = NNModuleToString._sanitize_class_name(
+                name_hint, len(subgraph_classes)
+            )
             subgraph_classes[id(sub)] = class_name
             body = emit_module_body(sub)
             subgraph_defs.append(f"class {class_name}(torch.nn.Module):\n{body}")
@@ -407,9 +440,14 @@ class NNModuleToString:
             )
 
             for module_name, child in module.named_children():
-                if isinstance(child, torch.fx.GraphModule):
+                if isinstance(
+                    child, torch.fx.GraphModule
+                ) or NNModuleToString._is_module_container(child):
                     class_name = register_subgraph(module_name, child)
-                    model_str += f"{tab * 2}self.{module_name} = {class_name}()\n"
+                    assign = NNModuleToString._format_attr_assign(
+                        module_name, f"{class_name}()"
+                    )
+                    model_str += f"{tab * 2}{assign}\n"
                     continue
                 module_str = NNModuleToString._module_constructor_string(
                     child, allow_unsafe_repr=allow_unsafe_repr
@@ -428,13 +466,18 @@ class NNModuleToString:
                 )
                 if example_tensor is not None and example_tensor.device.type != "cpu":
                     module_str = f'{module_str}.to("{example_tensor.device}")'
-                model_str += f"{tab * 2}self.{module_name} = {module_str}\n"
+                assign = NNModuleToString._format_attr_assign(module_name, module_str)
+                model_str += f"{tab * 2}{assign}\n"
 
             for buffer_name, buffer in module._buffers.items():
                 if buffer is None:
                     continue
-                # Serialize full data for small buffers
-                if buffer.numel() <= MAX_CONSTANT_NUMEL_INLINE:
+                # Serialize full data for small materialized buffers
+                if (
+                    buffer.numel() <= MAX_CONSTANT_NUMEL_INLINE
+                    and not is_fake_tensor(buffer)
+                    and buffer.device.type != "meta"
+                ):
                     from torch._tensor_str import PRINT_OPTS
 
                     if PRINT_OPTS.threshold < MAX_CONSTANT_NUMEL_INLINE:
@@ -452,7 +495,7 @@ class NNModuleToString:
                 if buffer.device.type != "cpu":
                     tensor_str = f'{tensor_str}.to("{buffer.device}")'
                 model_str += (
-                    f"{tab * 2}self.register_buffer('{buffer_name}', {tensor_str})\n"
+                    f"{tab * 2}self.register_buffer({buffer_name!r}, {tensor_str})\n"
                 )
 
             for param_name, param in module._parameters.items():
@@ -462,9 +505,11 @@ class NNModuleToString:
                 if param.device.type != "cpu":
                     maybe_device = f', device="{param.device}"'
                 tensor_str = f"torch.nn.Parameter(torch.randn({list(param.shape)}, dtype={param.dtype}{maybe_device}))"
-                model_str += f"{tab * 2}self.{param_name} = {tensor_str}\n"
+                assign = NNModuleToString._format_attr_assign(param_name, tensor_str)
+                model_str += f"{tab * 2}{assign}\n"
 
-            model_str += f"{_addindent(module.code, len(tab))}\n"
+            if isinstance(module, torch.fx.GraphModule):
+                model_str += f"{_addindent(module.code, len(tab))}\n"
             return model_str
 
         repro_class = f"class Repro(torch.nn.Module):\n{emit_module_body(gm)}"
@@ -797,34 +842,37 @@ def cast_dtype_args_to_fp64(model: torch.fx.GraphModule) -> torch.fx.GraphModule
         torch.ops.aten._log_softmax.default,
         torch.ops.aten._log_softmax.out,
     )
-    for node in model.graph.nodes:
-        if (
-            node.op == "call_function"
-            and node.target is torch.ops.prims.convert_element_type.default
-        ):
-            if len(node.args) != 2:
-                raise AssertionError(
-                    f"Expected node to have 2 args, got {len(node.args)}"
-                )
-            if is_float_dtype(node.args[1]) and node.args[1] != torch.float64:
-                node.args = (node.args[0], torch.float64)
-        if node.op == "call_function":
-            dtype = node.kwargs.get("dtype")
-            if dtype is not None and is_float_dtype(dtype):
-                new_kwargs = dict(node.kwargs)
-                new_kwargs["dtype"] = torch.float64
-                node.kwargs = new_kwargs
-        if node.op == "call_function" and node.target in half_to_float_ops:
-            # FP64 inputs are incompatible with half_to_float=True.
-            if bool(node.kwargs.get("half_to_float", False)):
-                new_kwargs = dict(node.kwargs)
-                new_kwargs["half_to_float"] = False
-                node.kwargs = new_kwargs
-            elif len(node.args) >= 3 and bool(node.args[2]):
-                node.args = (*node.args[:2], False, *node.args[3:])
+    for submod in model.modules():
+        if not isinstance(submod, torch.fx.GraphModule):
+            continue
+        for node in submod.graph.nodes:
+            if (
+                node.op == "call_function"
+                and node.target is torch.ops.prims.convert_element_type.default
+            ):
+                if len(node.args) != 2:
+                    raise AssertionError(
+                        f"Expected node to have 2 args, got {len(node.args)}"
+                    )
+                if is_float_dtype(node.args[1]) and node.args[1] != torch.float64:
+                    node.args = (node.args[0], torch.float64)
+            if node.op == "call_function":
+                dtype = node.kwargs.get("dtype")
+                if dtype is not None and is_float_dtype(dtype):
+                    new_kwargs = dict(node.kwargs)
+                    new_kwargs["dtype"] = torch.float64
+                    node.kwargs = new_kwargs
+            if node.op == "call_function" and node.target in half_to_float_ops:
+                # FP64 inputs are incompatible with half_to_float=True.
+                if bool(node.kwargs.get("half_to_float", False)):
+                    new_kwargs = dict(node.kwargs)
+                    new_kwargs["half_to_float"] = False
+                    node.kwargs = new_kwargs
+                elif len(node.args) >= 3 and bool(node.args[2]):
+                    node.args = (*node.args[:2], False, *node.args[3:])
 
-    model.graph.lint()
-    model.recompile()
+        submod.graph.lint()
+        submod.recompile()
     return model
 
 

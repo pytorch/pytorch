@@ -1,5 +1,6 @@
 # Owner(s): ["module: dynamo"]
 
+import contextlib
 import importlib
 import io
 import os
@@ -33,6 +34,8 @@ from torch.fx.experimental.symbolic_shapes import (
 )
 from torch.testing._internal.common_device_type import (
     instantiate_device_type_tests,
+    IS_FLEX_ATTENTION_CUDA_PLATFORM_SUPPORTED,
+    IS_FLEX_ATTENTION_XPU_PLATFORM_SUPPORTED,
     onlyAccelerator,
 )
 from torch.testing._internal.common_utils import (
@@ -76,6 +79,151 @@ def _make_test_graph():
         return (x.sin(),)
 
     return make_fx(f)(*args), args
+
+
+def _make_flex_attention_graphs(device="cpu", *, D=16):
+    from torch._dynamo._trace_wrapped_higher_order_op import TransformGetItemToIndex
+    from torch._higher_order_ops.flex_attention import (
+        create_fw_bw_graph,
+        flex_attention as flex_attention_hop,
+        flex_attention_backward as flex_attention_backward_hop,
+    )
+    from torch.nn.attention.flex_attention import create_block_mask
+
+    B, H, S = 1, 2, 128
+    q, k, v = (torch.randn(B, H, S, D, device=device) for _ in range(3))
+    bias = torch.randn(S, device=device)
+    scale = D**-0.5
+    fwd_opts = {
+        "BACKEND": "AUTO",
+        "PRESCALE_QK": False,
+        "ROWS_GUARANTEED_SAFE": False,
+        "BLOCKS_ARE_CONTIGUOUS": False,
+        "WRITE_DQ": True,
+        "OUTPUT_LOGSUMEXP": False,
+        "OUTPUT_MAX": False,
+    }
+    bwd_opts = {**fwd_opts, "OUTPUT_LOGSUMEXP": True}
+
+    def score_mod(score, b, h, q_idx, kv_idx, bias):
+        return score + bias[kv_idx]
+
+    bm_tuple = create_block_mask(
+        lambda b, h, q_idx, kv_idx: q_idx >= kv_idx, B, H, S, S, device=device
+    ).as_tuple()
+    bm_idxs = [i for i, x in enumerate(bm_tuple) if isinstance(x, torch.Tensor)]
+    bm_tensors = [bm_tuple[i] for i in bm_idxs]
+
+    def rebuild_bm(ts):
+        out = list(bm_tuple)
+        for i, t in zip(bm_idxs, ts):
+            out[i] = t
+        return tuple(out)
+
+    def fwd_fn(q, k, v, bias, *ts):
+        return (
+            flex_attention_hop(
+                q, k, v, score_mod, rebuild_bm(ts), scale, fwd_opts, (bias,), ()
+            )[0],
+        )
+
+    fwd_args = [q, k, v, bias, *bm_tensors]
+    fwd_gm = make_fx(fwd_fn, tracing_mode="fake")(*fwd_args)
+    fwd_gm.graph.eliminate_dead_code()
+    fwd_gm.recompile()
+
+    out, lse, _ = flex_attention_hop(
+        q, k, v, score_mod, bm_tuple, scale, bwd_opts, (bias,), ()
+    )
+    grad_out, grad_lse = torch.randn_like(out), torch.zeros_like(lse)
+    example_vals = (
+        q.new_zeros((), requires_grad=True),
+        *(q.new_zeros((), dtype=torch.int) for _ in range(4)),
+    )
+    with TransformGetItemToIndex():
+        fw_g, joint_g = create_fw_bw_graph(
+            score_mod, example_vals, (bias.detach().requires_grad_(True),)
+        )
+
+    def bwd_fn(q, k, v, out, lse, grad_out, grad_lse, bias, *ts):
+        gq, gk, gv, (gb,) = flex_attention_backward_hop(
+            q,
+            k,
+            v,
+            out,
+            lse,
+            grad_out,
+            grad_lse,
+            fw_g,
+            joint_g,
+            rebuild_bm(ts),
+            scale,
+            bwd_opts,
+            (bias,),
+            (),
+        )
+        return (gq, gk, gv, gb)
+
+    bwd_args = [q, k, v, out, lse, grad_out, grad_lse, bias, *bm_tensors]
+    return fwd_gm, fwd_args, make_fx(bwd_fn, tracing_mode="fake")(*bwd_args), bwd_args
+
+
+def _assert_hop_repro(
+    test_case,
+    gm,
+    args,
+    *,
+    tracing_mode="fake",
+    substrings=(),
+    accuracy="",
+    use_save_dir=True,
+    run_compile=True,
+    check_eager_parity=True,
+):
+    with contextlib.ExitStack() as stack:
+        save_dir = (
+            stack.enter_context(tempfile.TemporaryDirectory()) if use_save_dir else None
+        )
+        buf = io.StringIO()
+        save_graph_repro(
+            buf,
+            gm,
+            args,
+            "inductor",
+            save_dir=save_dir,
+            accuracy=accuracy,
+            is_inference=True,
+        )
+        src = buf.getvalue()
+        test_case.assertIn(f"tracing_mode={tracing_mode!r}", src)
+        test_case.assertNotIn("<lambda>", src)
+        for substr in substrings:
+            test_case.assertIn(substr, src)
+
+        captured = {}
+        orig_repro_common = after_aot.repro_common
+
+        def capture_repro_common(options, mod, load_args):
+            res = orig_repro_common(options, mod, load_args)
+            captured["res"] = res
+            return res
+
+        argv = ["repro.py"] if run_compile else ["repro.py", "get_args"]
+        ns = {"__name__": "__main__", "__compile_source__": src}
+        with (
+            report_compile_source_on_error(),
+            patch.object(sys, "argv", argv),
+            patch.object(after_aot, "repro_common", capture_repro_common),
+        ):
+            exec(compile(src, "<repro>", "exec"), ns)
+
+        repro_gm, repro_args = captured["res"]
+        if check_eager_parity:
+            with torch.no_grad():
+                test_case.assertEqual(
+                    repro_gm(*repro_args), gm(*(args if use_save_dir else repro_args))
+                )
+        return repro_gm, repro_args
 
 
 @instantiate_parametrized_tests
@@ -778,6 +926,246 @@ reader.tensor(buf0, (3, 4, 5, 6), (120, 1, 24, 4), is_leaf=True)  # x""",
         result = compiled(list(args))
         self.assertEqual(result[0].shape, torch.Size([4]))
 
+    def test_get_compile_args_fake_tracing(self):
+        from torch._inductor.compile_fx import compile_fx_inner
+        from torch._subclasses.fake_tensor import is_fake_tensor, maybe_get_fake_mode
+
+        def f(x, y):
+            return (x + y,)
+
+        args = [torch.randn(4), torch.randn(4)]
+        gm = make_fx(f, tracing_mode="fake")(*args)
+        compile_args = _get_compile_args(gm, args)
+
+        self.assertIsNot(compile_args, args)
+        self.assertTrue(all(is_fake_tensor(a) for a in compile_args))
+        fake_mode = maybe_get_fake_mode(compile_args[0])
+        self.assertIsNotNone(fake_mode)
+        self.assertIsNotNone(fake_mode.shape_env)
+        self.assertIs(maybe_get_fake_mode(compile_args[1]), fake_mode)
+
+        compiled = compile_fx_inner(gm, compile_args)
+        self.assertNotIsInstance(compiled, str)
+        self.assertEqual(compiled(list(args))[0], args[0] + args[1])
+
+    def test_save_graph_repro_cond_e2e(self):
+        def fn(pred, x):
+            return torch.ops.higher_order.cond(
+                pred,
+                lambda t: (t.sin() + torch.tensor([1.0, 2.0, 3.0, 4.0]),),
+                lambda t: (t.cos() - torch.tensor([1.0, 2.0, 3.0, 4.0]),),
+                (x,),
+            )
+
+        args = [torch.tensor(True), torch.randn(4)]
+        gm = make_fx(fn, tracing_mode="fake")(*args)
+
+        repro_gm, repro_args = _assert_hop_repro(self, gm, args, accuracy="accuracy")
+        self.assertEqual(
+            repro_gm(torch.tensor(False), repro_args[1]),
+            gm(torch.tensor(False), args[1]),
+        )
+        # Also exercise standalone fx_graph_runnable with save_dir=None via run_repro.
+        _assert_hop_repro(self, gm, args, accuracy="accuracy", use_save_dir=False)
+
+    def test_save_graph_repro_subgraph_only_symbol_e2e(self):
+        # Top-level nodes have only static shapes while true_graph_0 introduces
+        # an unbacked SymInt via nonzero(), requiring recursive symbol scanning.
+        def fn(pred, x):
+            return torch.ops.higher_order.cond(
+                pred,
+                lambda t: (
+                    torch.ops.prims.convert_element_type.default(
+                        t.nonzero().sum(), t.dtype
+                    )
+                    + t,
+                ),
+                lambda t: (t + 1.0,),
+                (x,),
+            )
+
+        args = [torch.tensor(True), torch.tensor([1.0, 0.0, 2.0, -1.0])]
+        gm = make_fx(fn, tracing_mode="fake")(*args)
+        self.assertFalse(
+            any(
+                free_symbols(n.meta["val"])
+                for n in gm.graph.nodes
+                if "val" in n.meta and not isinstance(n.meta["val"], torch.dtype)
+            )
+        )
+        _assert_hop_repro(self, gm, args, tracing_mode="symbolic", accuracy="accuracy")
+
+    def test_save_graph_repro_while_loop_e2e(self):
+        def fn_tensor_carry(it, x):
+            return torch.ops.higher_order.while_loop(
+                lambda i, y: i < 3,
+                lambda i, y: (i + 1, y.sin()),
+                (it, x),
+                (),
+            )
+
+        args = [torch.tensor(0), torch.randn(4)]
+        gm = make_fx(fn_tensor_carry, tracing_mode="fake")(*args)
+        _assert_hop_repro(self, gm, args, accuracy="accuracy")
+
+        # Symbolic shape selects symbolic mode; constant buffer exercises
+        # _allow_non_fake_inputs=True and save_dir=None exercises run_repro.
+        def fn_symbolic_buffer(x):
+            it = torch.full((), 0, dtype=torch.int64)
+            _, out = torch.ops.higher_order.while_loop(
+                lambda i, y: i < 3,
+                lambda i, y: (i + 1, y + torch.tensor([1.0])),
+                (it, x),
+                (),
+            )
+            return (out,)
+
+        sym_args = [torch.randn(4)]
+        sym_gm = make_fx(fn_symbolic_buffer, tracing_mode="symbolic")(*sym_args)
+        _assert_hop_repro(
+            self, sym_gm, sym_args, tracing_mode="symbolic", use_save_dir=False
+        )
+
+    def test_save_graph_repro_nested_hops_e2e(self):
+        def fn(it, pred, x):
+            return torch.ops.higher_order.while_loop(
+                lambda i, y, p: i < 2,
+                lambda i, y, p: (
+                    i + 1,
+                    torch.ops.higher_order.cond(
+                        p,
+                        lambda z: (z + 1.0,),
+                        lambda z: (z - 1.0,),
+                        (y,),
+                    )[0],
+                ),
+                (it, x),
+                (pred,),
+            )
+
+        args = [torch.tensor(0), torch.tensor(True), torch.randn(4)]
+        gm = make_fx(fn, tracing_mode="fake")(*args)
+        _assert_hop_repro(self, gm, args, accuracy="accuracy")
+
+    def test_save_graph_repro_scan_roundtrip(self):
+        def fn(init, xs):
+            return torch.ops.higher_order.scan(
+                lambda carry, x: (carry + x, (carry + x).clone()),
+                [init],
+                [xs],
+                (),
+            )
+
+        args = [torch.zeros(4), torch.randn(3, 4)]
+        gm = make_fx(fn, tracing_mode="fake")(*args)
+        _assert_hop_repro(
+            self, gm, args, substrings=("scan_combine_graph_0",), run_compile=False
+        )
+
+    def test_save_graph_repro_invoke_subgraph_e2e(self):
+        sub_gm = make_fx(lambda x: (x.sin() + 1.0,))(torch.randn(4))
+
+        def fn(x):
+            y = torch.ops.higher_order.invoke_subgraph(sub_gm, "subgraph_0", x)[0]
+            return torch.ops.higher_order.invoke_subgraph(sub_gm, "subgraph_0", y)
+
+        args = [torch.randn(4)]
+        gm = make_fx(fn, tracing_mode="fake")(*args)
+        _assert_hop_repro(self, gm, args, accuracy="accuracy")
+
+    def test_save_graph_repro_flex_attention_fwd_and_bwd(self):
+        from torch._inductor.kernel.flex.flex_cpu import check_cpu_supported
+
+        fwd_gm, fwd_args, bwd_gm, bwd_args = _make_flex_attention_graphs("cpu", D=16)
+        _assert_hop_repro(
+            self,
+            fwd_gm,
+            fwd_args,
+            substrings=("sdpa_score0", "sdpa_mask0"),
+            accuracy="accuracy",
+            run_compile=check_cpu_supported(),
+        )
+
+        # Backward HOP graph (fw_graph0, joint_graph0, mask_graph0).
+        repro_gm, _ = _assert_hop_repro(
+            self,
+            bwd_gm,
+            bwd_args,
+            substrings=("fw_graph0", "joint_graph0", "mask_graph0"),
+            run_compile=False,
+        )
+        self.assertIsInstance(repro_gm.fw_graph0, torch.fx.GraphModule)
+        self.assertIsInstance(repro_gm.joint_graph0, torch.fx.GraphModule)
+        self.assertIsInstance(repro_gm.mask_graph0, torch.fx.GraphModule)
+
+    def test_save_graph_repro_subgraph_extra_imports(self):
+        import operator
+        import re
+
+        # Subgraph referencing both `nan` and an Enum global (`RegexFlag`).
+        sub_g = torch.fx.Graph()
+        sx = sub_g.placeholder("x")
+        pair = sub_g.call_function(operator.getitem, ((re.RegexFlag.IGNORECASE, sx), 1))
+        filled = sub_g.call_function(
+            torch.ops.aten.full.default, ([4], float("nan")), {"dtype": torch.float32}
+        )
+        sub_g.output((sub_g.call_function(torch.ops.aten.add.Tensor, (pair, filled)),))
+        sub_gm = torch.fx.GraphModule({}, sub_g)
+
+        outer_g = torch.fx.Graph()
+        pred, ox = outer_g.placeholder("pred"), outer_g.placeholder("x")
+        sub_attr = outer_g.get_attr("true_graph_0")
+        outer_g.output(
+            outer_g.call_function(
+                torch.ops.higher_order.cond, (pred, sub_attr, sub_attr, (ox,))
+            )
+        )
+        gm = torch.fx.GraphModule({"true_graph_0": sub_gm}, outer_g)
+
+        args = [torch.tensor(True), torch.randn(4)]
+        src = after_aot.generate_compiler_repro_string(gm, args, stable_output=True)
+        self.assertIn("from math import inf, nan", src)
+        self.assertIn("from re import RegexFlag", src)
+
+        ns = {"__name__": "not_main", "__compile_source__": src}
+        exec(compile(src, "<repro>", "exec"), ns)
+        self.assertTrue(torch.isnan(ns["mod"](*args)[0]).all())
+
+    @unittest.skipIf(not torch.distributed.is_available(), "requires distributed")
+    def test_extract_distributed_info_in_subgraph(self):
+        sub_g = torch.fx.Graph()
+        ar = sub_g.call_function(
+            torch.ops._c10d_functional.all_reduce.default,
+            (sub_g.placeholder("x"), "sum", "tp"),
+        )
+        sub_g.output((ar,))
+
+        parent_g = torch.fx.Graph()
+        pred, px = parent_g.placeholder("pred"), parent_g.placeholder("x")
+        sub_attr = parent_g.get_attr("sub")
+        parent_g.output(
+            parent_g.call_function(
+                torch.ops.higher_order.cond, (pred, sub_attr, sub_attr, (px,))
+            )
+        )
+        parent_gm = torch.fx.GraphModule(
+            {"sub": torch.fx.GraphModule({}, sub_g)}, parent_g
+        )
+
+        with (
+            patch(
+                "torch.distributed.distributed_c10d._get_group_size_by_name",
+                return_value=4,
+            ),
+            patch(
+                "torch.distributed.distributed_c10d._resolve_process_group",
+                return_value=SimpleNamespace(rank=lambda: 0),
+            ),
+        ):
+            self.assertEqual(
+                _extract_distributed_info(parent_gm), {"tp": {"size": 4, "rank": 0}}
+            )
+
     def test_symint_expr_serialized(self):
         """InputWriter serializes symbolic expressions alongside hint values,
         and InputReader captures them in symint_exprs."""
@@ -992,6 +1380,24 @@ class TestAfterAotAccelerator(torch._dynamo.test_case.TestCase):
         r = buf.getvalue()
         self.assertIn(f"reader.generator('{device_type}', 0)", r)
         self.assertNotIn("reader.unsupported(", r)
+
+    @onlyAccelerator
+    @unittest.skipIf(
+        not (
+            IS_FLEX_ATTENTION_CUDA_PLATFORM_SUPPORTED
+            or IS_FLEX_ATTENTION_XPU_PLATFORM_SUPPORTED
+        ),
+        "requires flex_attention accelerator support (CUDA SM >= 8.0 or XPU)",
+    )
+    def test_save_graph_repro_flex_attention_backward_e2e(self, device):
+        _, _, bwd_gm, bwd_args = _make_flex_attention_graphs(device, D=64)
+        _assert_hop_repro(
+            self,
+            bwd_gm,
+            bwd_args,
+            substrings=("fw_graph0", "joint_graph0", "mask_graph0"),
+            check_eager_parity=False,
+        )
 
 
 class TestWrapCompilerDebugSync(torch._dynamo.test_case.TestCase):

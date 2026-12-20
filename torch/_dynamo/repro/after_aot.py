@@ -21,11 +21,14 @@ from __future__ import annotations
 
 import argparse
 import ast
+import builtins
 import copy
 import functools
 import io
 import logging
+import operator
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -136,7 +139,7 @@ def _find_repeat_interleave_constraints(
 
 
 if TYPE_CHECKING:
-    from collections.abc import Sequence
+    from collections.abc import Iterator, Sequence
 
     from torch._inductor.compile_fx import _CompileFxCallable, _CompileFxKwargs
     from torch._inductor.output_code import OutputCode
@@ -158,6 +161,72 @@ class GroupInfo(TypedDict):
     rank: int
 
 
+def _iter_graph_modules(gm: torch.fx.GraphModule) -> Iterator[torch.fx.GraphModule]:
+    for mod in gm.modules():
+        if isinstance(mod, torch.fx.GraphModule):
+            yield mod
+
+
+def _has_higher_order_op(gm: torch.fx.GraphModule) -> bool:
+    return any(
+        node.op == "call_function"
+        and isinstance(node.target, torch._ops.HigherOrderOperator)
+        for submod in _iter_graph_modules(gm)
+        for node in submod.graph.nodes
+    )
+
+
+def _collect_graph_imports(gm: torch.fx.GraphModule) -> str:
+    """Collect extra imports/bindings needed by `gm` and its nested GraphModules."""
+    from torch.fx.graph import _custom_builtins
+    from torch.package import sys_importer
+
+    already_imported = {"torch", "device", "inf", "nan"}
+    import_lines: set[str] = set()
+    assign_lines: set[str] = set()
+
+    for submod in _iter_graph_modules(gm):
+        try:
+            python_code = submod.graph.python_code(root_module="self")
+        except Exception:
+            continue
+        src = python_code.src
+        for name, obj in python_code.globals.items():
+            if name in already_imported or not name.isidentifier():
+                continue
+            if name in _custom_builtins:
+                if re.search(rf"\b{re.escape(name)}\b", src):
+                    stmt = _custom_builtins[name].import_str
+                    if stmt.startswith(("import ", "from ")):
+                        import_lines.add(stmt)
+                    else:
+                        assign_lines.add(stmt)
+                continue
+            if getattr(builtins, name, None) is obj:
+                continue
+            if isinstance(obj, str):
+                assign_lines.add(f"{name} = {obj!r}")
+                continue
+            try:
+                module_name, attr_name = sys_importer.get_name(obj)
+            except Exception:
+                continue
+            attr_parts = attr_name.split(".")
+            if module_name == "__main__" or not all(
+                part.isidentifier() for part in (*module_name.split("."), *attr_parts)
+            ):
+                continue
+            if len(attr_parts) > 1:
+                import_lines.add(f"import {module_name}")
+                assign_lines.add(f"{name} = {module_name}.{attr_name}")
+            elif attr_name == name:
+                import_lines.add(f"from {module_name} import {attr_name}")
+            else:
+                import_lines.add(f"from {module_name} import {attr_name} as {name}")
+
+    return "\n".join(sorted(import_lines) + sorted(assign_lines))
+
+
 def _extract_distributed_info(
     gm: torch.fx.GraphModule,
 ) -> dict[str, GroupInfo]:
@@ -172,41 +241,42 @@ def _extract_distributed_info(
 
     group_info: dict[str, GroupInfo] = {}
 
-    for node in gm.graph.nodes:
-        if node.op != "call_function":
-            continue
-        if not isinstance(node.target, OpOverload):
-            continue
-        if node.target.namespace not in {"_c10d_functional", "c10d_functional"}:
-            continue
+    for submod in _iter_graph_modules(gm):
+        for node in submod.graph.nodes:
+            if node.op != "call_function":
+                continue
+            if not isinstance(node.target, OpOverload):
+                continue
+            if node.target.namespace not in {"_c10d_functional", "c10d_functional"}:
+                continue
 
-        opt_args_kwargs = normalize_function(
-            node.target,
-            args=node.args,
-            kwargs=node.kwargs,
-            normalize_to_only_use_kwargs=True,
-        )
-        if opt_args_kwargs is None:
-            continue
-        _, kwargs = opt_args_kwargs
+            opt_args_kwargs = normalize_function(
+                node.target,
+                args=node.args,
+                kwargs=node.kwargs,
+                normalize_to_only_use_kwargs=True,
+            )
+            if opt_args_kwargs is None:
+                continue
+            _, kwargs = opt_args_kwargs
 
-        group_name_ = kwargs.get("group_name")
-        if not isinstance(group_name_, str):
-            continue
-        group_name = typing.cast(GroupName, group_name_)
+            group_name_ = kwargs.get("group_name")
+            if not isinstance(group_name_, str):
+                continue
+            group_name = typing.cast(GroupName, group_name_)
 
-        if group_name in group_info:
-            continue
+            if group_name in group_info:
+                continue
 
-        from torch.distributed.distributed_c10d import (
-            _get_group_size_by_name,
-            _resolve_process_group,
-        )
+            from torch.distributed.distributed_c10d import (
+                _get_group_size_by_name,
+                _resolve_process_group,
+            )
 
-        group_size = _get_group_size_by_name(group_name)
-        pg = _resolve_process_group(group_name)
-        rank = pg.rank()
-        group_info[group_name] = {"size": group_size, "rank": rank}
+            group_size = _get_group_size_by_name(group_name)
+            pg = _resolve_process_group(group_name)
+            rank = pg.rank()
+            group_info[group_name] = {"size": group_size, "rank": rank}
 
     return group_info
 
@@ -569,6 +639,8 @@ import triton.language as tl
         """
         ).strip()
 
+    graph_imports = _collect_graph_imports(gm)
+
     model_str = textwrap.dedent(
         f"""
 {generate_env_vars_string(stable_output=stable_output)}
@@ -577,10 +649,11 @@ from torch import tensor, device
 import torch.fx as fx
 from torch._dynamo.testing import rand_strided
 import math
-from math import inf
+from math import inf, nan
 import torch._inductor.inductor_prims
 {distributed_imports}
 {triton_imports}
+{graph_imports}
 
 {generate_config_string(stable_output=stable_output)}
 
@@ -912,15 +985,19 @@ def save_graph_repro(
     if accuracy is None:
         accuracy = "_accuracy" in compiler_name
     if tracing_mode is None:
-        tracing_mode = "real"
         if any(
             has_free_symbols(a) for a in args if not isinstance(a, FakeScriptObject)
         ) or any(
             has_free_symbols(symbolic_meta_leaves(node.meta.get(meta_name)))
-            for node in gm.graph.nodes
+            for submod in _iter_graph_modules(gm)
+            for node in submod.graph.nodes
             for meta_name in ("val", "example_value")
         ):
             tracing_mode = "symbolic"
+        elif _has_higher_order_op(gm):
+            tracing_mode = "fake"
+        else:
+            tracing_mode = "real"
     fd.write("if __name__ == '__main__':\n")
     fd.write("    from torch._dynamo.repro.after_aot import run_repro\n")
 
@@ -1186,8 +1263,6 @@ def _build_symbolic_wrapper(
     Returns None if the expressions don't contain free/derived structure
     (nothing to do).
     """
-    import re
-
     free_sym_re = re.compile(r"^s\d+$")
     free_positions: dict[int, str] = {}
     derived_positions: dict[int, str] = {}
@@ -1304,7 +1379,28 @@ def repro_common(
     # _build_symbolic_wrapper to reconstruct algebraic relationships between
     # free and derived symints, but the arg reordering is fragile across
     # different graph structures so we skip it for now.
-    mod = make_fx(mod, tracing_mode=options.tracing_mode)(*args)  # type: ignore[arg-type]
+    mod = make_fx(
+        mod,
+        tracing_mode=options.tracing_mode,
+        _allow_non_fake_inputs=True,
+    )(*args)  # type: ignore[arg-type]
+
+    # make_fx's track_tensor_tree eagerly unpacks tuple returns from HOPs (e.g.
+    # flex_attention) into dead operator.getitem nodes that its DCE predicate
+    # preserves; prune unused getitems so lowerings with trimmed return tuples
+    # (such as CPU flex_attention when OUTPUT_LOGSUMEXP=False) match AOT graphs.
+    for submod in _iter_graph_modules(mod):
+        changed = False
+        for node in reversed(submod.graph.nodes):
+            if (
+                node.op == "call_function"
+                and node.target is operator.getitem
+                and not node.users
+            ):
+                submod.graph.erase_node(node)
+                changed = True
+        if changed:
+            submod.recompile()
 
     # pyrefly: ignore [bad-assignment]
     torch._inductor.config.generate_intermediate_hooks = True
@@ -1315,29 +1411,40 @@ def repro_common(
 def _get_compile_args(mod: torch.fx.GraphModule, args: Sequence[Any]) -> Sequence[Any]:
     """Extract FakeTensor/SymInt args from the traced graph for compilation.
 
-    When repro_common traces with tracing_mode='symbolic', the resulting
-    GraphModule's placeholder nodes carry FakeTensor/SymInt metadata.
-    compile_fx_inner needs these (not the concrete args) so that Inductor
-    generates proper symbolic-size bindings in the output code.
+    When repro_common traces with tracing_mode='symbolic' or 'fake', the
+    resulting GraphModule's placeholder nodes carry FakeTensor/SymInt metadata
+    from a single FakeTensorMode with a ShapeEnv.  compile_fx_inner needs these
+    so that Inductor generates proper symbolic-size bindings and higher-order
+    op fake implementations (e.g. while_loop, cond) have a consistent ShapeEnv.
 
     For tracing_mode='real', concrete args are fine — we must NOT extract
     FakeTensor metadata because different nodes may have FakeTensors from
-    different FakeTensorModes, causing a FakeTensorMode mismatch assertion
-    in Inductor.  We detect symbolic tracing by checking for free symbols in
-    the placeholder metadata (SymInt inputs or symbolic FakeTensor shapes),
-    which only exist when tracing_mode='symbolic'.
+    different FakeTensorModes (with shape_env=None), causing a FakeTensorMode
+    mismatch assertion in Inductor.
     """
+    from torch._subclasses.fake_tensor import is_fake_tensor, maybe_get_fake_mode
+
     placeholders = [n for n in mod.graph.nodes if n.op == "placeholder"]
     if not placeholders:
         return args
-    # Only extract metadata if the graph was traced with symbolic mode.
-    # FakeTensors appear in both real and symbolic modes, but only symbolic
-    # tracing gives them symbolic sizes or creates SymInts for integer inputs.
-    if not any(
+    has_symbolic = any(
         has_free_symbols(symbolic_meta_leaves(n.meta.get("val"))) for n in placeholders
-    ):
-        return args
-    return [n.meta.get("val", a) for n, a in zip(placeholders, args)]
+    )
+    if not has_symbolic:
+        fake_modes = {
+            maybe_get_fake_mode(val)
+            for n in placeholders
+            if is_fake_tensor(val := n.meta.get("val"))
+        }
+        if len(fake_modes) != 1:
+            return args
+        fake_mode = next(iter(fake_modes))
+        if fake_mode is None or fake_mode.shape_env is None:
+            return args
+    return [
+        val if (val := n.meta.get("val")) is not None else a
+        for n, a in zip(placeholders, args)
+    ]
 
 
 class _AccuracyFailsFn(typing.Protocol):
