@@ -5917,7 +5917,8 @@ def filter_reduction_configs_for_determinism(
     - skip reduction configs with XBLOCK==1 if we are confident it will not perform well
     - if there is a tie, pick the config with second largest RBLOCK
     - for non-INNER persistent reductions on non-HIP devices, break remaining
-      ties by second largest XBLOCK, then second largest num_warps (see
+      ties by second largest output tile size (product of pointwise block sizes,
+      e.g. XBLOCK * YBLOCK * Z0_BLOCK), then second largest num_warps (see
       Note [Persistent reduction determinism tie-breaking])
     - otherwise, break remaining ties by second largest num_warps, then second
       largest XBLOCK
@@ -5966,6 +5967,16 @@ def filter_reduction_configs_for_determinism(
     def _xblock(c):
         return c.kwargs.get("XBLOCK", -1)
 
+    def _tile_elements(c):
+        prefixes = get_pointwise_prefixes(
+            block_to_prefix(k) for k in c.kwargs if k.endswith("BLOCK")
+        )
+        return (
+            math.prod(c.kwargs[f"{p.upper()}BLOCK"] for p in prefixes)
+            if prefixes
+            else -1
+        )
+
     def _num_warps(c):
         return c.num_warps
 
@@ -5982,11 +5993,14 @@ def filter_reduction_configs_for_determinism(
     # Note [Persistent reduction determinism tie-breaking]
     # Persistent reductions fix the reduction block at codegen time (no
     # R0_BLOCK), and for non-INNER hints num_warps is derived from
-    # XBLOCK * rnumel and clamped (e.g. to [2, 8] on CUDA). Breaking ties on
-    # num_warps before XBLOCK therefore ranks a coarsened XBLOCK, which can
-    # collapse to XBLOCK=1 (e.g. CUDA DEFAULT at rnumel=32 or 128) or pick
-    # suboptimal narrow tiles (e.g. XBLOCK=8 vs 32 at rnumel=8). Order XBLOCK
-    # before num_warps directly for non-INNER persistent reductions.
+    # tile_elements * rnumel and clamped (e.g. to [2, 8] on CUDA). Breaking
+    # ties on num_warps first therefore ranks a coarsened tile size, which can
+    # collapse to tile_elements=1 (e.g. CUDA DEFAULT at rnumel=32 or 128) or
+    # pick suboptimal narrow tiles (e.g. XBLOCK=8 vs 32 at rnumel=8). Keying
+    # on output elements per tile (product of pointwise blocks: XBLOCK, YBLOCK,
+    # Z*_BLOCK) rather than XBLOCK alone preserves 2D picks while also ranking
+    # multi-dimensional tiled persistent reductions whose XBLOCK saturates at a
+    # narrow x dimension (so growth moves into YBLOCK / Z*_BLOCK).
     # HIP/ROCm keeps the existing num_warps-first order until ROCm
     # persistent-reduction picks are benchmarked.
     is_hip = (
@@ -5994,7 +6008,7 @@ def filter_reduction_configs_for_determinism(
         if device_props is not None
         else bool(inductor_meta.get("is_hip") or torch.version.hip)
     )
-    use_xblock_before_num_warps = (
+    use_tile_elements_before_num_warps = (
         bool(inductor_meta.get("persistent_reduction"))
         and inductor_meta.get("reduction_hint") != ReductionHint.INNER
         and not is_hip
@@ -6006,8 +6020,8 @@ def filter_reduction_configs_for_determinism(
             return configs[0]
 
         tie_break_order = (
-            (_r0_block, _xblock, _num_warps)
-            if use_xblock_before_num_warps
+            (_r0_block, _tile_elements, _num_warps)
+            if use_tile_elements_before_num_warps
             else (_r0_block, _num_warps, _xblock)
         )
         for accessor in tie_break_order:

@@ -2329,6 +2329,117 @@ class TestTritonHeuristics(TestCase):
         self.assertEqual(picked_non_contig.kwargs["R0_BLOCK"], 64)
         self.assertEqual(picked_non_contig.kwargs["XBLOCK"], 8)
 
+    def test_persistent_reduction_deterministic_tiled_config_selection(self):
+        cuda_dev = self._fake_cuda_device_properties()
+        rocm_dev = self._fake_rocm_device_properties()
+        cuda_triton_meta = {"device": cuda_dev}
+        persistent_meta = {
+            "deterministic": True,
+            "persistent_reduction": True,
+            "reduction_hint": ReductionHint.DEFAULT,
+            "has_loadstore_with_contiguous_rdim": True,
+        }
+
+        # Multi-Z tiled list: XBLOCK and YBLOCK are fixed while Z0_BLOCK /
+        # Z1_BLOCK grow and R1_BLOCK shrinks, so only the pointwise tile
+        # product (X*Y*Z0*Z1, excluding R1_BLOCK) picks tile=32 (cfg 2).
+        multi_z_cfgs = [
+            triton.Config(
+                {
+                    "XBLOCK": 2,
+                    "YBLOCK": 2,
+                    "Z0_BLOCK": z0,
+                    "Z1_BLOCK": z1,
+                    "R1_BLOCK": r1,
+                },
+                num_warps=nw,
+            )
+            for z0, z1, r1, nw in [
+                (1, 1, 64, 2),
+                (1, 4, 8, 2),
+                (2, 4, 2, 8),
+                (2, 8, 1, 8),
+            ]
+        ]
+        (picked_z,) = triton_heuristics.filter_reduction_configs_for_determinism(
+            persistent_meta, multi_z_cfgs, device_props=cuda_dev
+        )
+        self.assertEqual(
+            (picked_z.kwargs, picked_z.num_warps),
+            (multi_z_cfgs[2].kwargs, multi_z_cfgs[2].num_warps),
+        )
+
+        # On a list where (_tile_elements, _num_warps), (_num_warps, _xblock),
+        # and (_num_warps, _tile_elements) all disagree, non-INNER non-HIP
+        # persistent picks (4, 8, 2) while INNER, non-persistent, and ROCm keep
+        # the untouched (_num_warps, _xblock) pick (1, 1, 2).
+        branch_probe = [
+            triton.Config({"XBLOCK": x, "YBLOCK": y}, num_warps=nw)
+            for x, y, nw in [(1, 1, 2), (4, 2, 2), (4, 8, 2), (4, 32, 4)]
+        ]
+        for label, meta, dev, exp in [
+            ("persistent", persistent_meta, cuda_dev, branch_probe[2]),
+            (
+                "inner",
+                {**persistent_meta, "reduction_hint": ReductionHint.INNER},
+                cuda_dev,
+                branch_probe[0],
+            ),
+            (
+                "non_persistent",
+                {**persistent_meta, "persistent_reduction": False},
+                cuda_dev,
+                branch_probe[0],
+            ),
+            ("rocm", persistent_meta, rocm_dev, branch_probe[0]),
+        ]:
+            with self.subTest(branch=label):
+                (p,) = triton_heuristics.filter_reduction_configs_for_determinism(
+                    meta, branch_probe, device_props=dev
+                )
+                self.assertEqual((p.kwargs, p.num_warps), (exp.kwargs, exp.num_warps))
+
+        # End-to-end persistent_reduction checks on 3D-tiled and 4D-tiled
+        # (Z0_BLOCK) shapes where XBLOCK saturates on a narrow x dimension.
+        for label, size_hints, tiling_scores, exp_kwargs, exp_warps in [
+            (
+                "3d_r32_x8",
+                {"y": 65536, "x": 8, "r0_": 32},
+                {"y": 1, "x": 1, "r0_": 0},
+                {"XBLOCK": 8, "YBLOCK": 4},
+                4,
+            ),
+            (
+                "3d_r8_x8",
+                {"y": 65536, "x": 8, "r0_": 8},
+                {"y": 1, "x": 1, "r0_": 0},
+                {"XBLOCK": 8, "YBLOCK": 4},
+                2,
+            ),
+            (
+                "4d_z0_dominant",
+                {"z0_": 64, "y": 64, "x": 4, "r0_": 32},
+                {"z0_": 64, "y": 1, "x": 1, "r0_": 0},
+                {"XBLOCK": 1, "YBLOCK": 1, "Z0_BLOCK": 32},
+                4,
+            ),
+        ]:
+            with self.subTest(tiled_case=label):
+                filtered = triton_heuristics.persistent_reduction(
+                    size_hints=size_hints,
+                    reduction_hint=ReductionHint.DEFAULT,
+                    triton_meta=cuda_triton_meta,
+                    inductor_meta={
+                        "tiling_scores": tiling_scores,
+                        "has_loadstore_with_contiguous_rdim": True,
+                        "deterministic": True,
+                    },
+                    return_configs=True,
+                )
+                self.assertEqual(len(filtered), 1)
+                self.assertEqual(filtered[0].kwargs, exp_kwargs)
+                self.assertEqual(filtered[0].num_warps, exp_warps)
+
     def test_cached_autotune_enforces_reduction_min_block(self):
         def triton_fn(XBLOCK: tl.constexpr, R0_BLOCK: tl.constexpr):
             pass
