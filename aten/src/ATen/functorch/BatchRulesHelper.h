@@ -45,6 +45,11 @@ Tensor maybePadToLogicalRank(const Tensor& tensor, std::optional<int64_t> has_bd
 void check_randomness(RandomnessType randomness);
 void check_randomness(RandomnessType randomness, bool any_tensor_bdim);
 
+// PyTorch allows operations to specify dim 0 and dim -1 on a scalar tensor.
+inline bool is_allowed_dim_on_scalar_tensor(int64_t dim) {
+  return dim == 0 || dim == -1;
+}
+
 inline Tensor ensure_has_bdim(const Tensor& tensor, bool has_bdim, c10::SymInt batch_size) {
   if (has_bdim) {
     return tensor;

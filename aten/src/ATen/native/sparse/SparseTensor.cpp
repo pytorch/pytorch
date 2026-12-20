@@ -159,7 +159,7 @@ static SparseTensor new_sparse(
     default:
       TORCH_CHECK(false, "device type not supported for sparse ", device_or_default(device))
   }
-  return detail::make_tensor<SparseTensorImpl>(
+  return at::detail::make_tensor<SparseTensorImpl>(
       DispatchKeySet(dispatch_key),
       scalarTypeToTypeMeta(dtype_or_default(dtype)));
 }

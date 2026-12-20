@@ -923,7 +923,7 @@ Tensor view_dtype(const Tensor& self, ScalarType dtype) {
   int64_t new_element_size = static_cast<int64_t>(type_meta.itemsize());
 
   Storage storage = self.storage();
-  auto new_tensor = detail::make_tensor<TensorImpl>(
+  auto new_tensor = at::detail::make_tensor<TensorImpl>(
       std::move(storage), self.key_set(), type_meta);
   auto* impl = new_tensor.unsafeGetTensorImpl();
 

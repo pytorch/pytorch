@@ -633,7 +633,10 @@ Tensor& eye_out_cpu(int64_t n, int64_t m, Tensor& result) {
       [&]() -> void {
         scalar_t* result_data = result.data_ptr<scalar_t>();
         at::parallel_for(
-            0, sz, internal::GRAIN_SIZE, [&](int64_t p_begin, int64_t p_end) {
+            0,
+            sz,
+            at::internal::GRAIN_SIZE,
+            [&](int64_t p_begin, int64_t p_end) {
               for (const auto i : c10::irange(p_begin, p_end))
                 result_data[i * (result.strides()[0] + result.strides()[1])] =
                     1;
@@ -1447,7 +1450,7 @@ void randperm_cpu(Tensor& result, int64_t n, CPUGeneratorImpl* generator) {
     at::parallel_for(
         0,
         n,
-        internal::GRAIN_SIZE,
+        at::internal::GRAIN_SIZE,
         [&r__data, &r__stride_0](int64_t p_begin, int64_t p_end) {
           for (const auto i : c10::irange(p_begin, p_end)) {
             r__data[i * r__stride_0] = static_cast<scalar_t>(i);
@@ -1529,7 +1532,7 @@ Tensor& randperm_out_cpu(
   check_supported_max_int_with_precision(n, result);
   result.resize_({n});
   auto gen = get_generator_or_default<CPUGeneratorImpl>(
-      generator, detail::getDefaultCPUGenerator());
+      generator, at::detail::getDefaultCPUGenerator());
   // See Note [Acquire lock when using random generators]
   std::lock_guard<std::mutex> lock(gen->mutex_);
   AT_DISPATCH_ALL_TYPES_AND2(
@@ -2242,7 +2245,7 @@ Tensor from_file(
           std::string(filename), flags, size_bytes, nullptr),
       /*allocator=*/nullptr,
       /*resizable=*/false);
-  auto tensor = detail::make_tensor<at::TensorImpl>(
+  auto tensor = at::detail::make_tensor<at::TensorImpl>(
       storage_impl, at::DispatchKey::CPU, my_dtype);
   tensor.unsafeGetTensorImpl()->set_sizes_contiguous({my_size});
   return tensor;

@@ -1,3 +1,5 @@
+#pragma once
+
 #include <ATen/core/TensorBase.h>
 #include <algorithm>
 #include <vector>

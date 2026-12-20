@@ -14,10 +14,6 @@
 // NOLINTBEGIN(bugprone-unchecked-optional-access)
 namespace at::functorch {
 
-static bool is_allowed_dim_on_scalar_tensor(int64_t dim) {
-  return dim == 0 || dim == -1;
-}
-
 static Tensor sum_decomp(
     const Tensor& self, std::optional<ScalarType> dtype) {
   return at::sum(self, range(0, self.dim()), false, dtype);

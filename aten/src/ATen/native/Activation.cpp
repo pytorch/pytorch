@@ -596,7 +596,7 @@ static void _rrelu_with_noise_train(
   const scalar_t* input_data = input.const_data_ptr<scalar_t>();
   Tensor tmp_noise = noise.contiguous();
   scalar_t* noise_data = tmp_noise.mutable_data_ptr<scalar_t>();
-  auto gen  = at::get_generator_or_default<CPUGeneratorImpl>(generator, detail::getDefaultCPUGenerator());
+  auto gen  = at::get_generator_or_default<CPUGeneratorImpl>(generator, at::detail::getDefaultCPUGenerator());
   std::lock_guard<std::mutex> lock(gen->mutex_);
   for (const auto i : c10::irange(input.numel())) {
     if (input_data[i] <= 0) {

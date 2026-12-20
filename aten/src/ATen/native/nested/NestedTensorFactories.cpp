@@ -71,7 +71,7 @@ Tensor empty_like_nested(
 // representing the current device) and return the corresponding Device
 // according to the actual device at the time of this function call.  No-op
 // if the device_index is set.
-static inline Device ensure_has_index(Device device) {
+static inline Device ensure_nested_has_index(Device device) {
   if (device.is_cpu() || device.has_index()) {
     return device;
   }
@@ -100,7 +100,7 @@ Tensor _to_copy_nested(
           pin_memory);
 
   if (options.has_device()) {
-    options = options.device(ensure_has_index(options.device()));
+    options = options.device(ensure_nested_has_index(options.device()));
   }
   // memory_format is handled separately due to MemoryFormat::Preserve logic
   options = self.options().merge_in(options).memory_format(std::nullopt);
