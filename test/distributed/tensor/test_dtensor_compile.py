@@ -2877,25 +2877,24 @@ class outer_fn(torch.nn.Module):
 
     def test_non_leaf_dtensor_non_member_rank(self):
         # Regression test for https://github.com/pytorch/pytorch/issues/210161:
-        # Non-leaf DTensor on a non-member rank caused InternalTorchDynamoError
-        # because _backward_error() used tensor_data() which stripped the
-        # FakeTensor wrapper, returning a real tensor that failed the fake mode check.
-        #
-        # Rank 0 is the only member of this 1-element mesh, so rank 0 IS a member.
-        # To test the non-member path with world_size=2, we create a mesh of [1],
-        # making rank 0 a non-member.
+        # Passing a non-leaf DTensor (created on a non-member rank via
+        # DTensor.from_local with requires_grad=True) as input to a compiled
+        # function raised InternalTorchDynamoError in MetaConverter.
+        # Create the non-leaf DTensor outside the compiled function so it is
+        # fakified as an input (the path that triggered the bug).
+        # mesh of [1] means rank 0 (this process) is a non-member.
         mesh = DeviceMesh(self.device_type, [1])
-
-        def fn(x):
-            # from_local with requires_grad=True makes the result non-leaf
-            # (via _FromTorchTensor.apply); on rank 0 (non-member) this was broken.
-            dt = DTensor.from_local(x, mesh, [Replicate()], run_check=False)
-            return dt
-
         x = torch.randn(4, requires_grad=True)
-        compiled_fn = torch.compile(fn, backend="eager", fullgraph=False)
+        # from_local with requires_grad=True makes the result non-leaf
+        # (via _FromTorchTensor.apply).
+        dt = DTensor.from_local(x, mesh, [Replicate()], run_check=False)
+
+        def fn(t):
+            return t
+
+        compiled_fn = torch.compile(fn, backend="eager", fullgraph=True)
         # Should not raise InternalTorchDynamoError
-        result = compiled_fn(x)
+        result = compiled_fn(dt)
         self.assertIsInstance(result, DTensor)
 
 
