@@ -801,6 +801,37 @@ _VALUE_INDEPENDENT_INSTANCECHECKS = frozenset(
 )
 
 
+_PROTOCOL_INSTANCECHECK = getattr(
+    getattr(typing, "_ProtocolMeta", None), "__instancecheck__", None
+)
+
+
+def _runtime_protocol_isinstance(
+    tx: "InstructionTranslatorBase",
+    obj: VariableTracker,
+    proto: Any,
+    value: object,
+) -> bool:
+    """typing._ProtocolMeta.__instancecheck__ for a runtime protocol, with the
+    member lookups traced: attributes stored while tracing (e.g. by the
+    __init__ of an object built in the frame) are not on the real object yet.
+    """
+    if abc.ABCMeta.__instancecheck__(proto, value):
+        return True
+    # __protocol_attrs__ is cached on the class from Python 3.12.
+    attrs = getattr(proto, "__protocol_attrs__", None)
+    if attrs is None:
+        attrs = typing._get_protocol_attrs(proto)  # type: ignore[attr-defined]
+    for attr in attrs:
+        member = generic_getattr(tx, obj, attr, NO_SUCH_SUBOBJ)
+        if member is NO_SUCH_SUBOBJ:
+            return False
+        # A method member set to None on the instance blocks the protocol.
+        if member.is_constant_none() and callable(getattr(proto, attr, None)):
+            return False
+    return True
+
+
 def _uses_custom_classinfo_check(
     type_info: Any,
     *,
@@ -2786,7 +2817,15 @@ class BuiltinVariable(TypeVariable):
             )
             if value is not NO_SUCH_SUBOBJ:
                 try:
-                    val = isinstance(value, member)
+                    if (
+                        instancecheck is _PROTOCOL_INSTANCECHECK
+                        and getattr(member, "_is_protocol", False)
+                        and getattr(member, "_is_runtime_protocol", False)
+                        and tx.output.side_effects.has_pending_mutation(arg)
+                    ):
+                        val = _runtime_protocol_isinstance(tx, arg, member, value)
+                    else:
+                        val = isinstance(value, member)
                 except TypeError as e:
                     raise_observed_exception(TypeError, tx, args=list(e.args))
             else:

@@ -3655,6 +3655,19 @@ class DictTests(torch._dynamo.test_case.TestCase):
         self.assertEqual(fn(x), x + 1)
         self.assertEqual(torch.compile(fn, backend="eager", fullgraph=True)(x), fn(x))
 
+    def test_vars_of_object_created_in_frame(self):
+        # https://github.com/pytorch/pytorch/issues/209557
+        class Box:
+            def __init__(self, value):
+                self.value = value
+
+        def fn(x):
+            return x + 1, vars(Box(3))
+
+        x = torch.ones(1)
+        opt_fn = torch.compile(fn, backend="eager", fullgraph=True)
+        self.assertEqual(opt_fn(x)[1], {"value": 3})
+
     def test_dunder_dict_get_with_property(self):
         class Obj:
             def __init__(self, x):

@@ -10997,6 +10997,43 @@ not ___dict_contains('cccccccc', G['sys'].modules)""",
         opt_fn = torch.compile(fn, backend="eager", fullgraph=True)
         self.assertEqual(opt_fn(x, mod), fn(x, mod))
 
+    def test_isinstance_protocol_sees_attributes_stored_in_frame(self):
+        # https://github.com/pytorch/pytorch/issues/209557
+        @typing.runtime_checkable
+        class HasValue(typing.Protocol):
+            value: int
+
+        @typing.runtime_checkable
+        class HasRun(typing.Protocol):
+            def run(self) -> int: ...
+
+        class Box:
+            def __init__(self, value):
+                self.value = value
+
+        class Empty:
+            pass
+
+        def fn(x, outside):
+            del outside.value
+            runner = Empty()
+            runner.run = lambda: 1
+            blocked = Empty()
+            blocked.run = None
+            return (
+                x + 1,
+                isinstance(Box(3), HasValue),
+                isinstance(Empty(), HasValue),
+                isinstance(outside, HasValue),
+                isinstance(runner, HasRun),
+                isinstance(blocked, HasRun),
+            )
+
+        x = torch.ones(1)
+        opt_fn = torch.compile(fn, backend="eager", fullgraph=True)
+        self.assertEqual(opt_fn(x, Box(1)), fn(x, Box(1)))
+        self.assertEqual(fn(x, Box(1))[1:], (True, False, False, True, False))
+
     def test_isinstance_does_not_specialize_value_independent_constant(self):
         # Neither hook can see anything about a str that its type does not
         # already fix, so the answer must not realize the constant and guard

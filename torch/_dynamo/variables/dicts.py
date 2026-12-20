@@ -2383,6 +2383,10 @@ class DunderDictVariable(ConstDictVariable):
     ) -> None:
         super().__init__({}, **kwargs)
         self.items = SideEffectsProxyDict(vt, tx)
+        # The entries live in the owner's pending attribute stores. Holding the
+        # owner as a VT field lets VariableTracker.visit reach it, so the dead
+        # object pruning does not drop those stores while this dict is live.
+        self.owner = vt
 
     def setitem(self, name: str, value: VariableTracker) -> None:
         self.items[name] = value
