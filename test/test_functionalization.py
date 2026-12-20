@@ -12,11 +12,13 @@ from torch._dispatch.python import (
 )
 from torch._dynamo.testing import CompileCounterWithBackend
 from torch._subclasses.functional_tensor import (
+    disable_functional_mode,
     dispatch_functionalize,
     FunctionalTensor,
     FunctionalTensorMode,
 )
-from torch.fx.experimental.proxy_tensor import make_fx
+from torch.export.decomp_utils import CustomDecompTable
+from torch.fx.experimental.proxy_tensor import decompose, get_proxy_mode, make_fx
 from torch.fx.passes.reinplace import reinplace
 from torch.multiprocessing.reductions import StorageWeakRef
 from torch.testing._internal.common_utils import (
@@ -2347,6 +2349,280 @@ def forward(self, x_1):
             )
         )(x)
         self.assertEqual(fx_g_cpp.code.strip(), fx_g.code.strip())
+
+    def test_python_functionalization_proxy_decomposition_table(self):
+        def f(x):
+            return torch.neg(x)
+
+        decomp_layers_seen = []
+
+        def neg_decomp(x):
+            proxy_mode = get_proxy_mode()
+            if proxy_mode is None:
+                raise AssertionError("Expected proxy mode")
+            decomp_layers_seen.append(proxy_mode.decomp_layers)
+            out = torch.zeros_like(x)
+            out.view(-1).sub_(x.view(-1))
+            return out
+
+        x = torch.randn(2, 3)
+        fx_g = make_fx(
+            dispatch_functionalize(f),
+            decomposition_table={torch.ops.aten.neg.default: neg_decomp},
+        )(x)
+
+        self.assertEqual(fx_g(x), f(x))
+        self.assertEqual(decomp_layers_seen, [1])
+        ops = {node.target for node in fx_g.graph.nodes if node.op == "call_function"}
+        self.assertNotIn(torch.ops.aten.neg.default, ops)
+        self.assertIn(torch.ops.aten.sub.Tensor, ops)
+        self.assertNotIn(torch.ops.aten.sub_.Tensor, ops)
+
+    def test_python_functionalization_pre_dispatch_decomposition(self):
+        def f(x):
+            return torch.neg(x)
+
+        def neg_decomp(x):
+            out = torch.zeros_like(x)
+            out.view(-1).sub_(x.view(-1))
+            return out
+
+        x = torch.randn(2, 3)
+        mode = FunctionalTensorMode(pre_dispatch=True)
+        with enable_python_dispatcher():
+            fx_g = make_fx(
+                dispatch_functionalize(f, mode),
+                pre_dispatch=True,
+                decomposition_table={torch.ops.aten.neg.default: neg_decomp},
+            )(x)
+
+        self.assertEqual(fx_g(x), f(x))
+        ops = {node.target for node in fx_g.graph.nodes if node.op == "call_function"}
+        self.assertNotIn(torch.ops.aten.neg.default, ops)
+        self.assertIn(torch.ops.aten.sub.Tensor, ops)
+        self.assertNotIn(torch.ops.aten.sub_.Tensor, ops)
+
+    def test_python_functionalization_reenter_make_fx_subgraph_decomp_table(self):
+        from torch._higher_order_ops.utils import reenter_make_fx
+
+        def outer_neg_decomp(x):
+            out = torch.zeros_like(x)
+            out.sub_(x)
+            return out
+
+        def inner_neg_decomp(x):
+            out = torch.zeros_like(x)
+            out.add_(x)
+            out.mul_(-1)
+            return out
+
+        mode = FunctionalTensorMode()
+        subgraphs = []
+
+        def f(x):
+            def sub_fn(y):
+                return torch.neg(y)
+
+            x_unwrapped = x.from_functional()
+            with disable_functional_mode():
+                subgraphs.append(
+                    reenter_make_fx(
+                        dispatch_functionalize(sub_fn, mode),
+                        subgraph_decomp_table={},
+                    )(x_unwrapped)
+                )
+                subgraphs.append(
+                    reenter_make_fx(
+                        dispatch_functionalize(sub_fn, mode),
+                        subgraph_decomp_table={
+                            torch.ops.aten.neg.default: inner_neg_decomp
+                        },
+                    )(x_unwrapped)
+                )
+            return torch.neg(x)
+
+        x = torch.randn(4)
+        fx_g = make_fx(
+            dispatch_functionalize(f, mode),
+            decomposition_table={torch.ops.aten.neg.default: outer_neg_decomp},
+        )(x)
+
+        self.assertEqual(fx_g(x), -x)
+        outer_ops = {
+            node.target for node in fx_g.graph.nodes if node.op == "call_function"
+        }
+        self.assertNotIn(torch.ops.aten.neg.default, outer_ops)
+        self.assertIn(torch.ops.aten.sub.Tensor, outer_ops)
+        self.assertNotIn(torch.ops.aten.sub_.Tensor, outer_ops)
+
+        # Subgraph with empty decomp table must not inherit outer decomps.
+        empty_sub_ops = {
+            node.target
+            for node in subgraphs[0].graph.nodes
+            if node.op == "call_function"
+        }
+        self.assertEqual(subgraphs[0](x), -x)
+        self.assertIn(torch.ops.aten.neg.default, empty_sub_ops)
+
+        # Subgraph with custom mutable decomp must functionalize its mutations.
+        custom_sub_ops = {
+            node.target
+            for node in subgraphs[1].graph.nodes
+            if node.op == "call_function"
+        }
+        self.assertEqual(subgraphs[1](x), -x)
+        self.assertNotIn(torch.ops.aten.neg.default, custom_sub_ops)
+        self.assertIn(torch.ops.aten.add.Tensor, custom_sub_ops)
+        self.assertNotIn(torch.ops.aten.add_.Tensor, custom_sub_ops)
+        self.assertNotIn(torch.ops.aten.mul_.Scalar, custom_sub_ops)
+
+    def test_python_functionalization_conditional_decomp_not_implemented(self):
+        def f(x):
+            return torch.neg(x)
+
+        calls = 0
+
+        def conditional_neg_decomp(x):
+            nonlocal calls
+            calls += 1
+            if isinstance(x, FunctionalTensor):
+                return NotImplemented
+            out = torch.zeros_like(x)
+            out.sub_(x)
+            return out
+
+        x = torch.randn(4)
+        fx_g = make_fx(
+            dispatch_functionalize(f),
+            decomposition_table={torch.ops.aten.neg.default: conditional_neg_decomp},
+        )(x)
+
+        self.assertEqual(calls, 1)
+        self.assertEqual(fx_g(x), f(x))
+        ops = {node.target for node in fx_g.graph.nodes if node.op == "call_function"}
+        self.assertIn(torch.ops.aten.neg.default, ops)
+        self.assertNotIn(torch.ops.aten.sub_.Tensor, ops)
+
+    def test_python_functionalization_decomposition_preserves_original_aten(self):
+        def f(x):
+            return torch.neg(x)
+
+        def neg_decomp(x):
+            out = torch.zeros_like(x)
+            out.sub_(x)
+            return out
+
+        x = torch.randn(4)
+        with torch.fx.traceback.preserve_node_meta():
+            fx_g = make_fx(
+                dispatch_functionalize(f),
+                decomposition_table={torch.ops.aten.neg.default: neg_decomp},
+            )(x)
+
+        self.assertEqual(fx_g(x), f(x))
+        sub_nodes = [
+            node
+            for node in fx_g.graph.nodes
+            if node.op == "call_function" and node.target is torch.ops.aten.sub.Tensor
+        ]
+        self.assertTrue(sub_nodes)
+        for node in sub_nodes:
+            self.assertIs(node.meta.get("original_aten"), torch.ops.aten.neg.default)
+
+    def test_python_functionalization_decompose_context_manager(self):
+        def neg_decomp(x):
+            out = torch.zeros_like(x)
+            out.sub_(x)
+            return out
+
+        def f(x):
+            with decompose({torch.ops.aten.neg.default: neg_decomp}):
+                return torch.neg(x)
+
+        x = torch.randn(4)
+        mode = FunctionalTensorMode(decomposition_table={})
+        fx_g = make_fx(dispatch_functionalize(f, mode), decomposition_table={})(x)
+
+        self.assertEqual(fx_g(x), -x)
+        self.assertEqual(mode.decomposition_table, {})
+        ops = {node.target for node in fx_g.graph.nodes if node.op == "call_function"}
+        self.assertNotIn(torch.ops.aten.neg.default, ops)
+        self.assertIn(torch.ops.aten.sub.Tensor, ops)
+        self.assertNotIn(torch.ops.aten.sub_.Tensor, ops)
+
+    def test_python_functionalization_custom_decomposition_table_no_proxy(self):
+        def f(x):
+            return torch.neg(x)
+
+        decomp_seen = []
+
+        def neg_decomp(x):
+            decomp_seen.append(True)
+            out = torch.zeros_like(x)
+            out.sub_(x)
+            return out
+
+        decompositions = CustomDecompTable()
+        decompositions[torch.ops.aten.neg.default] = neg_decomp
+        mode = FunctionalTensorMode(decomposition_table=decompositions)
+        x = torch.randn(4)
+
+        self.assertEqual(dispatch_functionalize(f, mode)(x), f(x))
+        self.assertEqual(decomp_seen, [True])
+
+    def test_python_functionalization_skips_inductor_decomposition_table(self):
+        from torch._inductor.decomposition import (
+            decompositions as inductor_decomps,
+            select_decomp_table,
+        )
+
+        def f(x, weight, bias):
+            return torch.ops.aten.native_layer_norm.default(x, [4], weight, bias, 1e-5)[
+                0
+            ]
+
+        x = torch.randn(2, 4)
+        weight = torch.randn(4)
+        bias = torch.randn(4)
+        mode = FunctionalTensorMode(decomposition_table=inductor_decomps)
+        fx_g = make_fx(dispatch_functionalize(f, mode))(x, weight, bias)
+
+        self.assertEqual(fx_g(x, weight, bias), f(x, weight, bias))
+        ops = {node.target for node in fx_g.graph.nodes if node.op == "call_function"}
+        self.assertIn(torch.ops.aten.native_layer_norm.default, ops)
+        self.assertNotIn(torch.ops.aten.var_mean.correction, ops)
+
+        with torch._inductor.config.patch(fallback_random=False):
+            mode_rng = FunctionalTensorMode(decomposition_table=select_decomp_table())
+        fx_g_rng = make_fx(dispatch_functionalize(torch.randn_like, mode_rng))(x)
+        rng_ops = {
+            node.target for node in fx_g_rng.graph.nodes if node.op == "call_function"
+        }
+        self.assertIn(torch.ops.aten.randn_like.default, rng_ops)
+        self.assertNotIn(torch.ops.aten.randn.default, rng_ops)
+
+    def test_export_decomposition_cast_does_not_emit_metadata_assert(self):
+        def f(x):
+            return torch.neg(x)
+
+        def neg_decomp(x):
+            x = x.to(x.dtype)
+            out = torch.zeros_like(x)
+            out.sub_(x)
+            return out
+
+        mode = FunctionalTensorMode(
+            export=True,
+            decomposition_table={torch.ops.aten.neg.default: neg_decomp},
+        )
+        x = torch.randn(4)
+        fx_g = make_fx(dispatch_functionalize(f, mode))(x)
+
+        self.assertEqual(fx_g(x), f(x))
+        ops = {node.target for node in fx_g.graph.nodes if node.op == "call_function"}
+        self.assertNotIn(torch.ops.aten._assert_tensor_metadata.default, ops)
+        self.assertIn(torch.ops.aten.sub.Tensor, ops)
+        self.assertNotIn(torch.ops.aten.sub_.Tensor, ops)
 
     def test_python_functionalization_to_dense(self):
         maybe_disable = torch._C._ExcludeDispatchKeyGuard(
