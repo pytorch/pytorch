@@ -147,6 +147,7 @@ from .object_protocol import (
     pysequence_check,
     pysequence_contains,
     python_constant_richcompare_impl,
+    raise_if_immutable_type,
     ternary_iop,
     ternary_op,
     type_init,
@@ -164,6 +165,7 @@ from .tensor import (
 from .user_defined import (
     is_data_descriptor,
     setattr_hackcheck,
+    UserDefinedConstantVariable,
     UserDefinedObjectVariable,
     UserDefinedVariable,
 )
@@ -452,6 +454,19 @@ class TypeVariable(VariableTracker):
         if fn in DTYPE:
             return DTYPE[fn]
         return super().as_proxy()
+
+    def tp_setattro_impl(
+        self,
+        tx: "InstructionTranslatorBase",
+        name: VariableTracker,
+        value: VariableTracker | None,
+    ) -> VariableTracker:
+        # type_setattro. type.__setattr__(cls, ...) calls this unbound with a
+        # non-TypeVariable self (e.g. a UDCV), so avoid super(). BuiltinVariable
+        # also wraps builtin functions, which are not types.
+        if self.is_python_constant() and isinstance(self.as_python_constant(), type):
+            raise_if_immutable_type(tx, self.as_python_constant(), name)
+        return object_generic_setattr(tx, self, name, value)
 
     # type_methods[] type___instancecheck__ / type___subclasscheck__
     def _type_instancecheck(
@@ -1167,9 +1182,23 @@ class BuiltinVariable(TypeVariable):
                 # For constants, speedup the comparison instead of going
                 # through generic_richcompare. Removing this line causes
                 # major regression for pr time benchmark - add_loop_eager.
-                result = [
-                    ((ConstantVariable, ConstantVariable), compare_by_value),
-                ]
+                # Instances of int/str/... subclasses are ConstantVariables
+                # too, but their class may override the dunder, so they take
+                # the generic path below.
+                dunder = _OPERATOR_TO_DUNDER[op]
+
+                def compare_constants(
+                    tx: "InstructionTranslatorBase",
+                    a: VariableTracker,
+                    b: VariableTracker,
+                ) -> VariableTracker:
+                    if isinstance(a, UserDefinedConstantVariable) or isinstance(
+                        b, UserDefinedConstantVariable
+                    ):
+                        return generic_richcompare(tx, a, b, dunder)
+                    return compare_by_value(tx, a, b)
+
+                result = [((ConstantVariable, ConstantVariable), compare_constants)]
 
                 op_var = SourcelessBuilder.create_internal_builtin(op)
                 # Special handling of SymNode variable
@@ -1189,8 +1218,6 @@ class BuiltinVariable(TypeVariable):
                 # COMPARE_OP (a == b) dispatches through generic_richcompare,
                 # which implements do_richcompare via tp_richcompare_impl slots.
                 # See object_protocol.py for details.
-                dunder = _OPERATOR_TO_DUNDER[op]
-
                 def handler(
                     tx: "InstructionTranslatorBase",
                     a: VariableTracker,
