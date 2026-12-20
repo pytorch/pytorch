@@ -401,7 +401,10 @@ class AsyncReduceScatterWork : public ProcessGroupGloo::AsyncWork {
       Mode mode,
       std::vector<uint32_t> tags,
       uint64_t seq,
-      std::chrono::milliseconds timeout)
+      std::chrono::milliseconds timeout,
+      bool preflightAgreed = false,
+      bool agreedUseNative = false,
+      bool agreedUnsupportedLayout = false)
       : ProcessGroupGloo::AsyncWork(
             std::move(context),
             {outputs},
@@ -416,7 +419,10 @@ class AsyncReduceScatterWork : public ProcessGroupGloo::AsyncWork {
         localEligible(localEligible),
         mode(mode),
         tags(std::move(tags)),
-        seq(seq) {
+        seq(seq),
+        preflightAgreed(preflightAgreed),
+        agreedUseNative(agreedUseNative),
+        agreedUnsupportedLayout(agreedUnsupportedLayout) {
     for (const auto& tensor : this->inputs) {
       localUnsupportedLayout =
           localUnsupportedLayout || tensor.layout() != at::kStrided;
@@ -436,17 +442,19 @@ class AsyncReduceScatterWork : public ProcessGroupGloo::AsyncWork {
   }
 
   void run() override {
-    const auto useNative =
-        context_->size == 1 ? localEligible : agreeOnNativePath();
-    if (unsupportedLayoutPresent()) {
+    const auto useNative = preflightAgreed
+        ? agreedUseNative
+        : (context_->size == 1 ? localEligible : agreeOnNativePath());
+    if ((preflightAgreed ? agreedUnsupportedLayout
+                         : unsupportedLayoutPresent())) {
       TORCH_CHECK(
           false,
           "reduce_scatter does not support non-strided input or output layouts, including sparse");
     }
     if (useNative) {
       auto nativeInputs = mode == Mode::List
-          ? std::vector<at::Tensor>{at::cat(inputs, 0)
-                                        .contiguous(at::MemoryFormat::Contiguous)}
+          ? std::vector<at::Tensor>{at::cat(inputs, 0).contiguous(
+                at::MemoryFormat::Contiguous)}
           : inputs;
       initializeInputs(nativeInputs);
       for (const auto index : c10::irange(algorithmInputs.size())) {
@@ -685,6 +693,9 @@ class AsyncReduceScatterWork : public ProcessGroupGloo::AsyncWork {
   const Mode mode;
   const std::vector<uint32_t> tags;
   const uint64_t seq;
+  const bool preflightAgreed;
+  const bool agreedUseNative;
+  const bool agreedUnsupportedLayout;
   std::vector<at::Tensor> algorithmInputs;
   std::vector<bool> inputIsComplex;
   bool localUnsupportedLayout = false;

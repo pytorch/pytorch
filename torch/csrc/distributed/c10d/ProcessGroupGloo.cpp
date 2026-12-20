@@ -1641,8 +1641,9 @@ at::Tensor cloneReduceScatterInput(
   auto buffer = cloneReduceScatterInput(input);
   if (input.layout() == at::kStrided &&
       isStackedReduceScatterInput(input, output, worldSize)) {
-    buffer = at::cat(buffer.unbind(0), 0)
-                 .contiguous(at::MemoryFormat::Contiguous);
+    auto concatenatedShape = output.sizes().vec();
+    concatenatedShape[0] *= worldSize;
+    buffer = buffer.reshape(concatenatedShape);
   }
   return buffer;
 }
@@ -1661,15 +1662,130 @@ bool validateReduceScatterSingleShape(
   return isStackedReduceScatterInput(input, output, worldSize);
 }
 
-bool allTensorsAreCpu(
-    const std::vector<at::Tensor>& outputTensors,
-    const std::vector<at::Tensor>& inputTensors) {
-  auto isCpu = [](const at::Tensor& tensor) {
-    return tensor.device().type() == at::kCPU;
+struct ReduceScatterDeviceState {
+  bool cpuOnly = false;
+  bool nonCpuOnly = false;
+  bool unsupportedLayout = false;
+  int64_t deviceType = -1;
+};
+
+ReduceScatterDeviceState inspectReduceScatterTensors(
+    const std::vector<at::Tensor>& outputs,
+    const std::vector<std::vector<at::Tensor>>& inputs) {
+  ReduceScatterDeviceState state;
+  std::optional<c10::DeviceType> deviceType;
+  auto inspect = [&](const at::Tensor& tensor) {
+    state.unsupportedLayout =
+        state.unsupportedLayout || tensor.layout() != at::kStrided;
+    if (!deviceType.has_value()) {
+      deviceType = tensor.device().type();
+    } else if (*deviceType != tensor.device().type()) {
+      deviceType = c10::DeviceType::COMPILE_TIME_MAX_DEVICE_TYPES;
+    }
   };
-  return std::all_of(outputTensors.begin(), outputTensors.end(), isCpu) &&
-      std::all_of(inputTensors.begin(), inputTensors.end(), isCpu);
+  for (const auto& tensor : outputs) {
+    inspect(tensor);
+  }
+  for (const auto& tensorList : inputs) {
+    for (const auto& tensor : tensorList) {
+      inspect(tensor);
+    }
+  }
+  if (deviceType.has_value() &&
+      *deviceType != c10::DeviceType::COMPILE_TIME_MAX_DEVICE_TYPES) {
+    state.cpuOnly = *deviceType == c10::DeviceType::CPU;
+    state.nonCpuOnly = *deviceType != c10::DeviceType::CPU;
+    state.deviceType = static_cast<int64_t>(*deviceType);
+  }
+  return state;
 }
+
+struct ReduceScatterDecision {
+  bool useCpu = false;
+  bool useNative = false;
+  bool unsupportedLayout = false;
+  bool unsupportedDevice = false;
+};
+
+ReduceScatterDecision agreeOnReduceScatterDecision(
+    const std::shared_ptr<gloo::Context>& context,
+    uint32_t tag,
+    std::chrono::milliseconds timeout,
+    const ReduceScatterDeviceState& state,
+    bool localEligible) {
+  auto flags =
+      at::empty({5}, at::TensorOptions().dtype(at::kLong).device(at::kCPU));
+  flags[0] = state.cpuOnly ? 1 : 0;
+  flags[1] = state.nonCpuOnly ? 1 : 0;
+  flags[2] = state.unsupportedLayout ? 1 : 0;
+  flags[3] = localEligible ? 1 : 0;
+  flags[4] = state.deviceType;
+
+  gloo::AllreduceOptions preflight(context);
+  preflight.setTag(tag);
+  preflight.setTimeout(timeout);
+  preflight.setReduceFunction(
+      static_cast<void (*)(void*, const void*, const void*, size_t)>(
+          &::gloo::sum<int64_t>));
+  preflight.setOutput<int64_t>(flags.data_ptr<int64_t>(), 5);
+  ::gloo::allreduce(preflight);
+
+  const auto worldSize = static_cast<int64_t>(context->size);
+  ReduceScatterDecision decision;
+  decision.unsupportedLayout = *flags[2].data_ptr<int64_t>() > 0;
+  if (*flags[0].data_ptr<int64_t>() == worldSize) {
+    decision.useCpu = true;
+  } else if (
+      *flags[1].data_ptr<int64_t>() == worldSize &&
+      *flags[4].data_ptr<int64_t>() == state.deviceType * worldSize) {
+    decision.useCpu = false;
+  } else {
+    decision.unsupportedDevice = true;
+  }
+  decision.useNative =
+      decision.useCpu && *flags[3].data_ptr<int64_t>() == worldSize;
+  return decision;
+}
+
+class AsyncReduceScatterPreflightFailureWork
+    : public ProcessGroupGloo::AsyncWork {
+ public:
+  AsyncReduceScatterPreflightFailureWork(
+      std::shared_ptr<gloo::Context> context,
+      std::vector<at::Tensor> inputs,
+      std::vector<at::Tensor> outputs,
+      uint64_t seq,
+      std::chrono::milliseconds timeout,
+      std::exception_ptr exception)
+      : ProcessGroupGloo::AsyncWork(
+            std::move(context),
+            {outputs},
+            OpType::REDUCE_SCATTER,
+            seq,
+            timeout,
+            "gloo:reduce_scatter",
+            inputs),
+        inputs(std::move(inputs)),
+        outputs(std::move(outputs)),
+        exception(std::move(exception)) {}
+
+  void run() override {
+    std::rethrow_exception(exception);
+  }
+
+  const std::vector<at::Tensor> getInputTensors() override {
+    return inputs;
+  }
+
+  const std::vector<at::Tensor> getOutputTensors() override {
+    return outputs;
+  }
+
+ private:
+  std::vector<at::Tensor> inputs;
+  std::vector<at::Tensor> outputs;
+  std::exception_ptr exception;
+};
 
 } // namespace
 
@@ -1693,14 +1809,11 @@ c10::intrusive_ptr<Work> ProcessGroupGloo::reduce_scatter_single_coalesced(
       invalidArgument, outputTensors.size(), inputTensors.size());
   const auto rank = getRank();
   const auto worldSize = getSize();
-  const bool cpuOnly = allTensorsAreCpu(outputTensors, inputTensors);
   bool useNativeReduceScatter = true;
   for (const auto i : c10::irange(inputTensors.size())) {
     TORCH_CHECK(
         inputTensors[i].dim() >= 1 && outputTensors[i].dim() >= 1,
         "reduce_scatter_single requires dimension 0 on both input and output");
-    auto inputShape = inputTensors[i].sizes().vec();
-    auto outputShape = outputTensors[i].sizes().vec();
     TORCH_CHECK_EQ(outputTensors[i].dtype(), inputTensors[i].dtype());
     TORCH_CHECK(
         validateReduceScatterSingleShape(
@@ -1710,14 +1823,49 @@ c10::intrusive_ptr<Work> ProcessGroupGloo::reduce_scatter_single_coalesced(
     useNativeReduceScatter = useNativeReduceScatter &&
         canUseNativeReduceScatter(inputTensors[i], outputTensors[i]);
   }
+
+  std::vector<uint32_t> tags;
+  tags.reserve(inputTensors.size() + 1);
+  std::generate_n(std::back_inserter(tags), inputTensors.size() + 1, [this]() {
+    return nextTag();
+  });
+  auto context = getContext(tags[0]);
+  ++seq_;
+  std::optional<ReduceScatterDecision> decision;
+  try {
+    decision = agreeOnReduceScatterDecision(
+        context,
+        tags[0],
+        opts.timeout,
+        inspectReduceScatterTensors(outputTensors, {{inputTensors}}),
+        useNativeReduceScatter);
+    TORCH_CHECK(
+        !decision->unsupportedLayout,
+        "reduce_scatter does not support non-strided input or output layouts, including sparse");
+    TORCH_CHECK(
+        !decision->unsupportedDevice,
+        "reduce_scatter requires all ranks to use a single supported device type");
+  } catch (...) {
+    auto failureWork =
+        c10::make_intrusive<AsyncReduceScatterPreflightFailureWork>(
+            std::move(context),
+            inputTensors,
+            outputTensors,
+            seq_,
+            opts.timeout,
+            std::current_exception());
+    enqueue(failureWork);
+    return failureWork;
+  }
+
   std::vector<at::Tensor> buffers;
   buffers.reserve(inputTensors.size());
   for (const auto i : c10::irange(inputTensors.size())) {
-    buffers.push_back(cloneReduceScatterInput(
-        inputTensors[i], outputTensors[i], worldSize));
+    buffers.push_back(
+        cloneReduceScatterInput(inputTensors[i], outputTensors[i], worldSize));
   }
 
-  if (!cpuOnly) {
+  if (!decision->useCpu) {
     AllreduceOptions allreduceOptions;
     allreduceOptions.reduceOp = opts.reduceOp;
     allreduceOptions.timeout = opts.timeout;
@@ -1735,13 +1883,6 @@ c10::intrusive_ptr<Work> ProcessGroupGloo::reduce_scatter_single_coalesced(
     return c10::make_intrusive<LambdaWork>(std::move(fn), works);
   }
 
-  std::vector<uint32_t> tags;
-  tags.reserve(buffers.size() + 1);
-  std::generate_n(std::back_inserter(tags), buffers.size() + 1, [this]() {
-    return nextTag();
-  });
-  auto context = getContext(tags[0]);
-  ++seq_;
   auto work = c10::make_intrusive<AsyncReduceScatterWork>(
       std::move(context),
       std::move(buffers),
@@ -1751,7 +1892,10 @@ c10::intrusive_ptr<Work> ProcessGroupGloo::reduce_scatter_single_coalesced(
       AsyncReduceScatterWork::Mode::Single,
       std::move(tags),
       seq_,
-      opts.timeout);
+      opts.timeout,
+      /*preflightAgreed=*/true,
+      decision->useNative,
+      /*agreedUnsupportedLayout=*/false);
   enqueue(work);
   return work;
 }
@@ -2410,7 +2554,52 @@ c10::intrusive_ptr<Work> ProcessGroupGloo::reduce_scatter(
   TORCH_CHECK_EQ(outputs[0].dtype(), inputs[0][rank].dtype());
   TORCH_CHECK_EQ(outputs[0].sizes().vec(), inputs[0][rank].sizes().vec());
 
-  if (!allTensorsAreCpu(outputs, inputs[0])) {
+  // All chunks have the same shape and dtype: concatenate them and run Gloo's
+  // native reduce-scatter. This is equivalent to the single-tensor API and
+  // sends about half as many bytes as an allreduce over the concatenated input.
+  bool canFlatten = outputs[0].dim() >= 1 &&
+      canUseNativeReduceScatter(outputs[0].numel() * worldSize, outputs[0]);
+  for (const auto& input : inputs[0]) {
+    canFlatten = canFlatten && outputs[0].dtype() == input.dtype() &&
+        outputs[0].sizes() == input.sizes() && input.layout() == at::kStrided &&
+        input.device() == outputs[0].device();
+  }
+
+  std::vector<uint32_t> tags;
+  tags.reserve(worldSize + 1);
+  std::generate_n(
+      std::back_inserter(tags), worldSize + 1, [this]() { return nextTag(); });
+  auto context = getContext(tags[0]);
+  ++seq_;
+  std::optional<ReduceScatterDecision> decision;
+  try {
+    decision = agreeOnReduceScatterDecision(
+        context,
+        tags[0],
+        opts.timeout,
+        inspectReduceScatterTensors(outputs, inputs),
+        canFlatten);
+    TORCH_CHECK(
+        !decision->unsupportedLayout,
+        "reduce_scatter does not support non-strided input or output layouts, including sparse");
+    TORCH_CHECK(
+        !decision->unsupportedDevice,
+        "reduce_scatter requires all ranks to use a single supported device type");
+  } catch (...) {
+    auto failureInputs = inputs[0];
+    auto failureWork =
+        c10::make_intrusive<AsyncReduceScatterPreflightFailureWork>(
+            std::move(context),
+            std::move(failureInputs),
+            outputs,
+            seq_,
+            opts.timeout,
+            std::current_exception());
+    enqueue(failureWork);
+    return failureWork;
+  }
+
+  if (!decision->useCpu) {
     std::vector<at::Tensor> buffers;
     for (const auto i : c10::irange(worldSize)) {
       if (i == rank) {
@@ -2436,24 +2625,8 @@ c10::intrusive_ptr<Work> ProcessGroupGloo::reduce_scatter(
     return c10::make_intrusive<LambdaWork>(std::move(fn), works);
   }
 
-  // All chunks have the same shape and dtype: concatenate them and run Gloo's
-  // native reduce-scatter. This is equivalent to the single-tensor API and
-  // sends about half as many bytes as an allreduce over the concatenated input.
-  bool canFlatten = outputs[0].dim() >= 1 &&
-      canUseNativeReduceScatter(outputs[0].numel() * worldSize, outputs[0]);
-  for (const auto& input : inputs[0]) {
-    canFlatten = canFlatten && outputs[0].dtype() == input.dtype() &&
-        outputs[0].sizes() == input.sizes() && input.layout() == at::kStrided &&
-        input.device() == outputs[0].device();
-  }
   std::vector<at::Tensor> inputTensors = inputs[0];
   std::vector<at::Tensor> outputTensors = {outputs[0]};
-  std::vector<uint32_t> tags;
-  tags.reserve(worldSize + 1);
-  std::generate_n(
-      std::back_inserter(tags), worldSize + 1, [this]() { return nextTag(); });
-  auto context = getContext(tags[0]);
-  ++seq_;
   auto work = c10::make_intrusive<AsyncReduceScatterWork>(
       std::move(context),
       std::move(inputTensors),
@@ -2463,7 +2636,10 @@ c10::intrusive_ptr<Work> ProcessGroupGloo::reduce_scatter(
       AsyncReduceScatterWork::Mode::List,
       std::move(tags),
       seq_,
-      opts.timeout);
+      opts.timeout,
+      /*preflightAgreed=*/true,
+      decision->useNative,
+      /*agreedUnsupportedLayout=*/false);
   enqueue(work);
   return work;
 }

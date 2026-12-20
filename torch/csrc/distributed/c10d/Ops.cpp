@@ -811,19 +811,43 @@ TORCH_LIBRARY_IMPL(c10d, CPU, m) {
   m.impl("monitored_barrier_", monitored_barrier_CPU);
 }
 
-// TODO: The SparseCPU/SparseCUDA dispatched methods are only used to support
-// sparse all_reduce in the Gloo backend
+// Route layout-specific dispatch keys to the ordinary backend implementations.
+// Gloo reduce-scatter then performs collective layout rejection.
 TORCH_LIBRARY_IMPL(c10d, SparseCPU, m) {
   m.impl("allreduce_", allreduce_CPU);
   m.impl("reduce_scatter_", reduce_scatter_CPU);
   m.impl("_reduce_scatter_base_", _reduce_scatter_base_CPU);
   m.impl(
-      "reduce_scatter_tensor_coalesced_",
-      reduce_scatter_tensor_coalesced_CPU);
+      "reduce_scatter_tensor_coalesced_", reduce_scatter_tensor_coalesced_CPU);
+}
+
+TORCH_LIBRARY_IMPL(c10d, SparseCsrCPU, m) {
+  m.impl("reduce_scatter_", reduce_scatter_CPU);
+  m.impl("_reduce_scatter_base_", _reduce_scatter_base_CPU);
+  m.impl(
+      "reduce_scatter_tensor_coalesced_", reduce_scatter_tensor_coalesced_CPU);
+}
+
+TORCH_LIBRARY_IMPL(c10d, MkldnnCPU, m) {
+  m.impl("reduce_scatter_", reduce_scatter_CPU);
+  m.impl("_reduce_scatter_base_", _reduce_scatter_base_CPU);
+  m.impl(
+      "reduce_scatter_tensor_coalesced_", reduce_scatter_tensor_coalesced_CPU);
 }
 
 TORCH_LIBRARY_IMPL(c10d, SparseCUDA, m) {
   m.impl("allreduce_", allreduce_sparse_cuda_);
+  m.impl("reduce_scatter_", reduce_scatter_CUDA);
+  m.impl("_reduce_scatter_base_", _reduce_scatter_base_CUDA);
+  m.impl(
+      "reduce_scatter_tensor_coalesced_", reduce_scatter_tensor_coalesced_CUDA);
+}
+
+TORCH_LIBRARY_IMPL(c10d, SparseCsrCUDA, m) {
+  m.impl("reduce_scatter_", reduce_scatter_CUDA);
+  m.impl("_reduce_scatter_base_", _reduce_scatter_base_CUDA);
+  m.impl(
+      "reduce_scatter_tensor_coalesced_", reduce_scatter_tensor_coalesced_CUDA);
 }
 
 } // namespace

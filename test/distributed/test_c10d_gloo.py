@@ -346,8 +346,7 @@ class ProcessGroupGlooTest(MultiProcessTestCase):
         ws = self.world_size
         chunk_size = 3
         dense_input = (
-            torch.arange(ws * chunk_size, dtype=torch.float32)
-            + 10 * self.rank
+            torch.arange(ws * chunk_size, dtype=torch.float32) + 10 * self.rank
         )
         if self.rank == 0:
             indices = torch.arange(ws * chunk_size).unsqueeze(0)
@@ -375,8 +374,7 @@ class ProcessGroupGlooTest(MultiProcessTestCase):
         ws = self.world_size
         chunk_size = 3
         dense_input = (
-            torch.arange(ws * chunk_size, dtype=torch.float32)
-            + 10 * self.rank
+            torch.arange(ws * chunk_size, dtype=torch.float32) + 10 * self.rank
         )
         if self.rank == 0:
             indices = torch.arange(ws * chunk_size).unsqueeze(0)
@@ -403,10 +401,7 @@ class ProcessGroupGlooTest(MultiProcessTestCase):
 
         ws = self.world_size
         chunk_size = 3
-        dense_input = (
-            torch.arange(chunk_size, dtype=torch.float32)
-            + 10 * self.rank
-        )
+        dense_input = torch.arange(chunk_size, dtype=torch.float32) + 10 * self.rank
         if self.rank == 0:
             indices = torch.arange(chunk_size).unsqueeze(0)
             sparse_input = torch.sparse_coo_tensor(
@@ -433,10 +428,7 @@ class ProcessGroupGlooTest(MultiProcessTestCase):
 
         ws = self.world_size
         chunk_size = 3
-        input = (
-            torch.arange(ws * chunk_size, dtype=torch.float32)
-            + 10 * self.rank
-        )
+        input = torch.arange(ws * chunk_size, dtype=torch.float32) + 10 * self.rank
         values = torch.arange(chunk_size, dtype=torch.float32)
         indices = torch.arange(chunk_size).unsqueeze(0)
         output = (
@@ -463,10 +455,7 @@ class ProcessGroupGlooTest(MultiProcessTestCase):
 
         ws = self.world_size
         chunk_size = 3
-        input = (
-            torch.arange(ws * chunk_size, dtype=torch.float32)
-            + 10 * self.rank
-        )
+        input = torch.arange(ws * chunk_size, dtype=torch.float32) + 10 * self.rank
         values = torch.arange(chunk_size, dtype=torch.float32)
         indices = torch.arange(chunk_size).unsqueeze(0)
         output = (
@@ -1305,9 +1294,7 @@ class ProcessGroupGlooTest(MultiProcessTestCase):
                         lambda msg: f"{msg}\nop={op}, rank={self.rank}: output={output[0]}, expected={expect[0]}",
                     )
 
-    def _test_reduce_scatter_public_sparse_rejection(
-        self, call, sparse_output=False
-    ):
+    def _test_reduce_scatter_public_sparse_rejection(self, call, sparse_output=False):
         store = c10d.FileStore(self.file_name, self.world_size)
         dist.init_process_group(
             backend="gloo",
@@ -1318,9 +1305,9 @@ class ProcessGroupGlooTest(MultiProcessTestCase):
 
         ws = self.world_size
         chunk_size = 3
-        dense_input = torch.arange(
-            ws * chunk_size, dtype=torch.float32
-        ) + 10 * self.rank
+        dense_input = (
+            torch.arange(ws * chunk_size, dtype=torch.float32) + 10 * self.rank
+        )
         input = (
             torch.sparse_coo_tensor(
                 torch.arange(ws * chunk_size).unsqueeze(0),
@@ -1397,9 +1384,7 @@ class ProcessGroupGlooTest(MultiProcessTestCase):
 
         ws = self.world_size
         chunk_size = 3
-        dense_chunk = (
-            torch.arange(chunk_size, dtype=torch.float32) + 10 * self.rank
-        )
+        dense_chunk = torch.arange(chunk_size, dtype=torch.float32) + 10 * self.rank
         inputs = [
             torch.sparse_coo_tensor(
                 torch.arange(chunk_size).unsqueeze(0),
@@ -1458,6 +1443,116 @@ class ProcessGroupGlooTest(MultiProcessTestCase):
         dist.all_reduce(follow_up)
         self.assertEqual(follow_up.item(), float(ws))
 
+    @staticmethod
+    def _to_non_strided_layout(tensor, layout):
+        if layout == "coo":
+            return tensor.to_sparse()
+        if layout == "csr":
+            return tensor.to_sparse_csr()
+        if layout == "mkldnn":
+            return tensor.to_mkldnn()
+        raise ValueError(f"Unknown layout: {layout}")
+
+    def _test_reduce_scatter_public_layout_rejection(self, call):
+        store = c10d.FileStore(self.file_name, self.world_size)
+        dist.init_process_group(
+            backend="gloo",
+            store=store,
+            rank=self.rank,
+            world_size=self.world_size,
+        )
+
+        ws = self.world_size
+        chunk_size = 3
+        for layout in ("coo", "csr", "mkldnn"):
+            for non_strided_output in (False, True):
+                with self.subTest(layout=layout, non_strided_output=non_strided_output):
+                    dense_input = (
+                        torch.arange(ws * chunk_size * 2, dtype=torch.float32).reshape(
+                            ws * chunk_size, 2
+                        )
+                        + 10 * self.rank
+                    )
+                    input = (
+                        self._to_non_strided_layout(dense_input, layout)
+                        if self.rank == 0 and not non_strided_output
+                        else dense_input
+                    )
+                    dense_output = torch.empty((chunk_size, 2), dtype=torch.float32)
+                    output = (
+                        self._to_non_strided_layout(dense_output, layout)
+                        if self.rank == 0 and non_strided_output
+                        else dense_output
+                    )
+
+                    with self.assertRaisesRegex(
+                        RuntimeError,
+                        "non-strided input or output layouts",
+                    ):
+                        call(output, input).wait()
+
+                    follow_up = torch.ones(1)
+                    dist.all_reduce(follow_up)
+                    self.assertEqual(follow_up.item(), float(ws))
+
+    @requires_gloo()
+    def test_reduce_scatter_single_public_layouts_rejected(self):
+        self._test_reduce_scatter_public_layout_rejection(
+            lambda output, input: dist.reduce_scatter_single(
+                output, input, async_op=True
+            )
+        )
+
+    @requires_gloo()
+    def test_reduce_scatter_tensor_coalesced_public_layouts_rejected(self):
+        self._test_reduce_scatter_public_layout_rejection(
+            lambda output, input: dist.group.WORLD.reduce_scatter_tensor_coalesced(
+                [output], [input]
+            )
+        )
+
+    @requires_gloo()
+    def test_reduce_scatter_public_list_layouts_rejected(self):
+        store = c10d.FileStore(self.file_name, self.world_size)
+        dist.init_process_group(
+            backend="gloo",
+            store=store,
+            rank=self.rank,
+            world_size=self.world_size,
+        )
+
+        ws = self.world_size
+        chunk_size = 3
+        for layout in ("coo", "csr", "mkldnn"):
+            for non_strided_output in (False, True):
+                with self.subTest(layout=layout, non_strided_output=non_strided_output):
+                    dense_chunks = [
+                        torch.arange(chunk_size * 2, dtype=torch.float32).reshape(
+                            chunk_size, 2
+                        )
+                        + 10 * self.rank
+                        for _ in range(ws)
+                    ]
+                    inputs = dense_chunks
+                    if self.rank == 0 and not non_strided_output:
+                        inputs = [
+                            self._to_non_strided_layout(inputs[0], layout)
+                        ] + inputs[1:]
+                    dense_output = torch.empty((chunk_size, 2), dtype=torch.float32)
+                    output = dense_output
+                    if self.rank == 0 and non_strided_output:
+                        output = self._to_non_strided_layout(output, layout)
+
+                    with self.assertRaisesRegex(
+                        RuntimeError,
+                        "non-strided input or output layouts",
+                    ):
+                        dist.reduce_scatter(output, inputs, async_op=True).wait()
+
+                    follow_up = torch.ones(1)
+                    dist.all_reduce(follow_up)
+                    self.assertEqual(follow_up.item(), float(ws))
+
     @requires_gloo()
     def test_reduce_scatter_list_mixed_memory_formats(self):
         store = c10d.FileStore(self.file_name, self.world_size)
@@ -1470,9 +1565,11 @@ class ProcessGroupGlooTest(MultiProcessTestCase):
 
         logical_values = torch.tensor([[[[1.0, 2.0]], [[3.0, 4.0]]]])
         chunks = [
-            logical_values.to(memory_format=torch.contiguous_format)
-            if (self.rank + chunk_index) % 2 == 0
-            else logical_values.to(memory_format=torch.channels_last)
+            logical_values.to(
+                memory_format=torch.contiguous_format
+                if self.rank % 2 == 0
+                else torch.channels_last
+            )
             for chunk_index in range(self.world_size)
         ]
         output = torch.empty_like(logical_values)
@@ -1495,9 +1592,7 @@ class ProcessGroupGlooTest(MultiProcessTestCase):
         ws = self.world_size
         output_shape = (2, 2)
         base = torch.arange(4, dtype=torch.float32).reshape(output_shape)
-        input = torch.stack(
-            [base + 100 * source_rank for source_rank in range(ws)]
-        )
+        input = torch.stack([base + 100 * source_rank for source_rank in range(ws)])
         output = torch.empty(output_shape, dtype=torch.float32)
 
         dist.reduce_scatter_single(output, input)
@@ -1526,9 +1621,8 @@ class ProcessGroupGlooTest(MultiProcessTestCase):
 
         dist.reduce_scatter(output, chunks)
 
-        expected = (
-            torch.arange(chunk_size, dtype=torch.float32) * ws
-            + 50 * ws * (ws - 1)
+        expected = torch.arange(chunk_size, dtype=torch.float32) * ws + 50 * ws * (
+            ws - 1
         )
         self.assertTrue(torch.equal(output, expected))
         self.assertTrue(torch.equal(base[1::2], torch.full((chunk_size,), -50.0)))
@@ -1656,10 +1750,7 @@ class ProcessGroupGlooTest(MultiProcessTestCase):
         ws = self.world_size
         # More than two 4 MiB segments per rank, with a non-zero remainder.
         chunk_size = 2 * (4 * 1024 * 1024 // 4) + 7
-        input = (
-            torch.arange(ws * chunk_size, dtype=torch.float32)
-            + 100 * self.rank
-        )
+        input = torch.arange(ws * chunk_size, dtype=torch.float32) + 100 * self.rank
         original = input.clone()
         output = torch.empty(chunk_size, dtype=torch.float32)
 
@@ -1669,8 +1760,7 @@ class ProcessGroupGlooTest(MultiProcessTestCase):
         expected = torch.zeros(ws * chunk_size, dtype=torch.float32)
         for source_rank in range(ws):
             expected += (
-                torch.arange(ws * chunk_size, dtype=torch.float32)
-                + 100 * source_rank
+                torch.arange(ws * chunk_size, dtype=torch.float32) + 100 * source_rank
             )
         expected = expected.chunk(ws)[self.rank]
         self.assertTrue(torch.equal(output, expected))
@@ -1731,9 +1821,7 @@ class ProcessGroupGlooTest(MultiProcessTestCase):
             )
             output = torch.empty(chunk_size, dtype=torch.float32)
             outputs.append(output)
-            works.append(
-                dist.reduce_scatter_single(output, input, async_op=True)
-            )
+            works.append(dist.reduce_scatter_single(output, input, async_op=True))
 
         for work_index, work in enumerate(works):
             work.wait()
@@ -3059,10 +3147,7 @@ class ProcessGroupGlooReduceScatterTwoRankTest(MultiProcessTestCase):
 
         ws = self.world_size
         chunk_size = 2 * (4 * 1024 * 1024 // 4) + 7
-        input = (
-            torch.arange(ws * chunk_size, dtype=torch.float32)
-            + 100 * self.rank
-        )
+        input = torch.arange(ws * chunk_size, dtype=torch.float32) + 100 * self.rank
         output = torch.empty(chunk_size, dtype=torch.float32)
 
         work = dist.reduce_scatter_single(output, input, async_op=True)
