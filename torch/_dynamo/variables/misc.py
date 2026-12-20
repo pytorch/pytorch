@@ -228,15 +228,15 @@ class SuperVariable(VariableTracker):
         # pyrefly: ignore [unbound-name]
         for index in range(start_index, len(search_mro)):
             # Don't call getattr, just check the __dict__ of the class
-            if resolved_getattr := search_mro[index].__dict__.get(name, NO_SUCH_SUBOBJ):
-                if resolved_getattr is not NO_SUCH_SUBOBJ:
-                    # Equivalent of something like type(L['self']).__mro__[1].attr_name
-                    if type_to_use_source:
-                        source = AttrSource(
-                            GetItemSource(TypeMROSource(type_to_use_source), index),
-                            name,
-                        )
-                    return resolved_getattr, source
+            resolved_getattr = search_mro[index].__dict__.get(name, NO_SUCH_SUBOBJ)
+            if resolved_getattr is not NO_SUCH_SUBOBJ:
+                # Equivalent of something like type(L['self']).__mro__[1].attr_name
+                if type_to_use_source:
+                    source = AttrSource(
+                        GetItemSource(TypeMROSource(type_to_use_source), index),
+                        name,
+                    )
+                return resolved_getattr, source
 
         if mro_lookup(super, name) is NO_SUCH_SUBOBJ:
             # super_getattro falls back to PyObject_GenericGetAttr on the super
