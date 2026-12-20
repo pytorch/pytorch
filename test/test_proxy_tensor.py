@@ -997,6 +997,33 @@ class TestRealProxyTensor(TestCase):
         make_fx(f, _error_on_data_dependent_ops=False)()
         make_fx(f, pre_dispatch=True, _error_on_data_dependent_ops=False)()
 
+    def test_non_strided_and_quantized_inputs(self):
+        # https://github.com/pytorch/pytorch/issues/208007
+        # extract_val used to call val.stride() on compressed sparse tensors
+        # and empty_strided on quantized tensors, both of which raise.
+        inputs = [
+            torch.randn(2, 3).to_sparse(),
+            torch.randn(2, 3).to_sparse_csr(),
+            torch.randn(2, 3).to_sparse_csc(),
+            torch.randn(4, 4).to_sparse_bsr((2, 2)),
+            torch.randn(4, 4).to_sparse_bsc((2, 2)),
+        ]
+        for x in inputs:
+            with self.subTest(layout=x.layout):
+                def f(t):
+                    return t.to_dense() + 1
+
+                gm = make_fx(f)(x)
+                self.assertEqual(gm(x), f(x))
+
+        x = torch.quantize_per_tensor(torch.randn(2, 3), 0.1, 0, torch.quint8)
+
+        def g(t):
+            return t.dequantize() + 1
+
+        gm = make_fx(g)(x)
+        self.assertEqual(gm(x), g(x))
+
     def test_disable_torch_fn_metadata_mode(self):
         class MyModule(nn.Module):
             def forward(self, x):
@@ -1288,6 +1315,31 @@ def _trace(f, *args):
 # TODO: Need to test the guards themselves specifically as well
 class TestSymbolicTracing(TestCase):
     hw_classification = HardwareClassification.GENERIC
+
+    def test_equivalent_metadata_symbols_reuse_proxy(self):
+        def f(x):
+            def fresh_size():
+                size = x.shape[0]
+                if isinstance(size, torch.SymInt):
+                    return size.node.shape_env.create_symintnode(
+                        size.node.expr, hint=size.node.hint
+                    )
+                return size
+
+            first = torch.empty(fresh_size())
+            second = torch.empty(fresh_size())
+            return first, second
+
+        gm = make_fx(f, tracing_mode="symbolic")(torch.randn(4))
+        allocations = [
+            node for node in gm.graph.nodes
+            if node.target == aten.empty.memory_format
+        ]
+        self.assertEqual(len(allocations), 2)
+        self.assertIs(allocations[0].args[0][0], allocations[1].args[0][0])
+        output = next(node for node in gm.graph.nodes if node.op == "output")
+        self.assertEqual(list(allocations[0].users), [output])
+        self.assertEqual(gm(torch.randn(7))[1].shape, (7,))
 
     def _test_dynamic(self, fn, trace_inputs, test_inputs, assert_eq=True):
         """
@@ -1751,9 +1803,8 @@ def forward(self, crop_camera_1, mask_1):
     expand = torch.ops.aten.expand.default(eye, [sym_size_int, 3, 3])
     view = torch.ops.aten.view.default(expand, [sym_size_int, 3, 3]);  expand = None
     sym_size_int_1 = torch.ops.aten.sym_size.int(crop_camera_1, 1)
-    sym_size_int_2 = torch.ops.aten.sym_size.int(crop_camera_1, 2)
-    expand_1 = torch.ops.aten.expand.default(index, [sym_size_int, sym_size_int_1, sym_size_int_2]);  index = None
-    view_1 = torch.ops.aten.view.default(expand_1, [sym_size_int, sym_size_int_1, sym_size_int_2]);  expand_1 = sym_size_int_1 = sym_size_int_2 = None
+    expand_1 = torch.ops.aten.expand.default(index, [sym_size_int, sym_size_int_1, sym_size_int_1]);  index = None
+    view_1 = torch.ops.aten.view.default(expand_1, [sym_size_int, sym_size_int_1, sym_size_int_1]);  expand_1 = sym_size_int_1 = None
     bmm = torch.ops.aten.bmm.default(view, view_1);  view = view_1 = None
     view_2 = torch.ops.aten.view.default(bmm, [sym_size_int, 3, 3]);  bmm = None
     mul_11 = sym_size_int * 3
@@ -2396,7 +2447,7 @@ fake_tensor_failures = set()
 
 symbolic_tensor_failures = {
     xfail('geqrf', ''),  # aten.geqrf.default - couldn't find symbolic meta function/decomposition
-    xfail('nn.functional.ctc_loss'),  # aten._ctc_loss.Tensor - couldn't find symbolic meta function/decomposition
+    xfail('nn.functional.ctc_loss'),  # aten._ctc_loss.default - list lengths hit DynamicOutputShapeException
 }
 symbolic_tensor_segfaults = {
     skip('nn.functional.batch_norm')  # Segfault??

@@ -91,13 +91,19 @@ def _register_process_group_opaque_type() -> None:
     if is_custom_class(ProcessGroup):
         return
 
+    def guard_fn(pg: ProcessGroup) -> list[int | str | None]:
+        # The size and backend a trace bakes in. pg.name() alone is the backend
+        # type of the default device, and "custom" for every plugin. rank() is
+        # left out because a compile_on_one_rank graph is reused across ranks:
+        # like the member ranks, a value read from it while tracing is baked in
+        # unguarded.
+        backend = _world.pg_map.get(pg, (None,))[0]
+        return [pg.size(), backend, _world.pg_backend_config.get(pg), pg.name()]
+
     register_custom_class(
         ProcessGroup,
         typ="symbolic",
-        # The size and backend a trace bakes in. rank() is left out because a
-        # compile_on_one_rank graph is reused across ranks: like the member
-        # ranks, a value read from it while tracing is baked in unguarded.
-        guard_fn=lambda pg: [pg.size(), pg.name()],
+        guard_fn=guard_fn,
         members={
             "size": MemberType.USE_REAL,
             "rank": MemberType.USE_REAL,
