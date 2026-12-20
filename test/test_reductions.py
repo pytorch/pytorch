@@ -3311,9 +3311,9 @@ class TestReductionsDevice(TestCase):
             _assert_warning(f, tensor, correction)
 
     # The *_lastdim tests cover var/std over a dim that is contiguous in memory, with more
-    # than one output. On CPU, rows are summed in vector steps of 8 floats, 4 doubles or 16
-    # bfloat16/half, chunks of 16 steps, then a cascade; these sizes cover tail-only rows,
-    # exact steps, chunk boundaries and cascade depth >= 4.
+    # than one output. On CPU, rows are summed in vector steps of 32 bytes (16 on s390x, 64 on
+    # AVX512), chunks of 16 steps, then a cascade; these sizes cover tail-only rows, exact
+    # steps, chunk boundaries and cascade depth >= 4.
     _LASTDIM_SIZES = (2, 3, 5, 7, 8, 9, 15, 16, 17, 31, 33, 64, 127, 128, 129, 383, 385, 1153, 4097, 2**17 + 3)
 
     @dtypes(torch.float, torch.double, torch.bfloat16, torch.half)
@@ -4196,7 +4196,9 @@ class TestReductionsCpuOnly(TestCase):
 
     @dtypes(torch.float, torch.double, torch.bfloat16)
     def test_var_mean_lastdim_nonfinite(self, device, dtype):
-        step = {torch.float: 8, torch.double: 4, torch.bfloat16: 16}[dtype]
+        # kParityVecSize in moments_utils.h: 16-byte vectors on s390x, 64 on AVX512, 32 elsewhere.
+        vec_bytes = {"Z VECTOR": 16, "AVX512": 64}.get(torch.backends.cpu.get_cpu_capability(), 32)
+        step = vec_bytes // dtype.itemsize
         specials = (math.inf, -math.inf, math.nan)
         gen = torch.Generator(device=device).manual_seed(0)
 
