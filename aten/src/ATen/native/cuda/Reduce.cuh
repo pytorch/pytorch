@@ -1325,7 +1325,12 @@ ReduceConfig setReduceConfig(const TensorIterator& iter){
   const int blocks_per_sm = max_threads_per_mp / config.num_threads;
   const int target_grid_size = num_mp * blocks_per_sm;
   int grid = config.grid().x;
-  if (config.input_mult[1] != 0 && config.values_per_thread() >= max_values_per_thread && grid <= target_grid_size) {
+  constexpr int min_cta_split_values_per_thread =
+      std::max(128, min_values_per_thread);
+  const int cta_split_threshold = grid < num_mp
+      ? std::max(min_cta_split_values_per_thread, max_values_per_thread * grid / num_mp)
+      : max_values_per_thread;
+  if (config.input_mult[1] != 0 && config.values_per_thread() >= cta_split_threshold && grid <= target_grid_size) {
     // Divide the input across thread-blocks if the amount of work per-thread
     // is large enough and the size of the output is small enough. This will
     // require a reduction using global memory.
