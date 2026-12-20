@@ -2895,11 +2895,17 @@ class outer_fn(torch.nn.Module):
         def fn(t):
             return t * 2
 
+        # rank 0 is not in mesh [1]
+        self.assertIsNone(mesh.get_coordinate())
+
         compiled_fn = torch.compile(fn, backend="eager", fullgraph=True)
         # Should not raise InternalTorchDynamoError
         result = compiled_fn(dt)
+        eager_result = fn(dt)
         self.assertIsInstance(result, DTensor)
         self.assertFalse(result.is_leaf)
+        self.assertEqual(result.placements, eager_result.placements)
+        self.assertEqual(result._local_tensor.shape, eager_result._local_tensor.shape)
 
 
 @instantiate_parametrized_tests

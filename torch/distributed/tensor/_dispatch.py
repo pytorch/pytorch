@@ -510,11 +510,33 @@ class OpDispatcher:
                 # as its local result
                 local_results = None
             else:
+                # Find the first local tensor from DTensor inputs.
+                # Using new_zeros/new_empty preserves dispatch context (device,
+                # fake mode), so placeholders stay FakeTensors when tracing.
+                # NOTE: must stay in sync with the C++ copy in
+                # python_variable.cpp::get_local_results. See gh-210161.
+                _first_local: torch.Tensor | None = None
+                for _arg in args:
+                    if isinstance(_arg, dtensor.DTensor):
+                        _first_local = _arg._local_tensor
+                        break
+                    if isinstance(_arg, (list, tuple)):
+                        for _item in _arg:
+                            if isinstance(_item, dtensor.DTensor):
+                                _first_local = _item._local_tensor
+                                break
+                    if _first_local is not None:
+                        break
 
                 def default_tensor(spec: DTensorSpec) -> torch.Tensor:
                     if spec.tensor_meta is not None:
                         shape = spec.tensor_meta.shape
                         dtype = spec.tensor_meta.dtype
+                        if _first_local is not None:
+                            if len(shape) == 0:
+                                return _first_local.new_zeros((), dtype=dtype)
+                            else:
+                                return _first_local.new_empty(0, dtype=dtype)
                         if len(shape) == 0:
                             # scalar tensor
                             return torch.zeros((), dtype=dtype)

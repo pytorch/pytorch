@@ -2049,10 +2049,8 @@ class UserDefinedClassVariable(UserDefinedVariable):
                     # torch.as_tensor(..., dtype=default_dtype) instead to
                     # match eager semantics.
                     # Only take this path when there are no extra kwargs; if
-                    # the caller passes e.g. device=, forward to the generic
-                    # path so the correct error is raised.
-                    from .builder import wrap_fx_proxy
-
+                    # the caller passes e.g. device=, fall through to the
+                    # generic path.
                     default_dtype = torch.get_default_dtype()
                     dtype_var = variables.ConstantVariable.create(default_dtype)
                     return wrap_fx_proxy(

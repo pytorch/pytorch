@@ -2270,7 +2270,6 @@ def forward(self, arg0_1: "f32[2][1]cpu"):
             self.assertEqual(got, expected)
 
 
-    @torch._inductor.config.patch(enable_auto_functionalized_v2=True)
     def test_auto_functionalized_v2_lite_mode(self):
         # Regression test: torch.compile(mode="lite") with custom ops that mutate
         # their inputs used to crash with "auto_functionalized_v2 is not an OpOverload"
@@ -2290,9 +2289,8 @@ def forward(self, arg0_1: "f32[2][1]cpu"):
                 torch.ops.mylib.foo(x, out)
                 return out
 
-            compiled_f = torch.compile(f, mode="reduce-overhead")
-            with torch._inductor.config.patch(use_post_grad_passes=False):
-                result = compiled_f(x, out.clone())
+            compiled_f = torch.compile(f, mode="lite")
+            result = compiled_f(x, out.clone())
             self.assertEqual(result, x)
 
 

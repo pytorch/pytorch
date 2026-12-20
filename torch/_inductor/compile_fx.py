@@ -809,24 +809,34 @@ def _recursive_post_grad_passes(gm: GraphModule, is_inference: bool = False) -> 
                 # Reinplacing must run FIRST: the decomposition emits "clone(s) + the
                 # mutation node" and relies on it to mark which clones are unnecessary,
                 # so without it every user kernel pays a device-to-device copy.
+                # Recurse into subgraphs first (invoke_subgraph bodies may also
+                # contain user-kernel or auto_functionalized nodes).
+                for subgraph_name in _get_subgraph_names(gm):
+                    subgraph = getattr(gm, subgraph_name)
+                    _recursive_post_grad_passes(subgraph, is_inference)
                 has_user_kernel = any(
                     gm.graph.find_nodes(op="call_function", target=info.functional)
                     for info in user_kernel_hop_infos()
                 )
-                has_auto_functionalized_v2 = bool(
+                has_auto_functionalized = bool(
+                    gm.graph.find_nodes(
+                        op="call_function",
+                        target=torch.ops.higher_order.auto_functionalized,
+                    )
+                ) or bool(
                     gm.graph.find_nodes(
                         op="call_function",
                         target=torch.ops.higher_order.auto_functionalized_v2,
                     )
                 )
-                if has_user_kernel or has_auto_functionalized_v2:
+                if has_user_kernel or has_auto_functionalized:
                     from .fx_passes.reinplace import reinplace_inplaceable_ops
                     from .fx_utils import FakeTensorUpdater
 
                     reinplace_inplaceable_ops(FakeTensorUpdater(gm), gm.graph)
                     if has_user_kernel:
                         decompose_user_kernel_wrapper_functional(gm.graph)
-                    if has_auto_functionalized_v2:
+                    if has_auto_functionalized:
                         decompose_auto_functionalized(gm.graph)
                     gm.recompile()
                 return
