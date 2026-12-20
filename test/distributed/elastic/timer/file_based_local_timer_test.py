@@ -307,12 +307,13 @@ if not (IS_WINDOWS or IS_MACOS or IS_ARM64):
 
             worker = mp.Process(target=time.sleep, args=(60,))
             worker.start()
+            self.addCleanup(worker.kill)
             with mock.patch("os.kill", side_effect=kill) as mock_os_kill:
                 self.server.start()
                 client = timer.FileTimerClient(self.file_path)
                 client._send_request(self._expired_timer(pid=worker.pid, scope="test"))
                 self.server.run_once()
-            worker.join()
+            worker.join(timeout=10)
             self.assertEqual(-signal.SIGKILL, worker.exitcode)
             self.assertNotIn(
                 mock.call(server_pid, signal.SIGKILL), mock_os_kill.call_args_list
