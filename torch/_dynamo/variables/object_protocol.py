@@ -1814,8 +1814,8 @@ def pysequence_repeat(
 ) -> VariableTracker:
     """Mirrors CPython's sequence_repeat helper.
 
-    Validates that ``n`` is index-like, converts it to an int, and dispatches
-    to ``seq.sq_repeat_impl(tx, count)``.
+    Validates that ``n`` is index-like, converts it with PyNumber_AsSsize_t
+    (OverflowError on overflow), and dispatches to ``seq.sq_repeat_impl``.
 
     https://github.com/python/cpython/blob/v3.13.0/Objects/abstract.c#L1156-L1174
     """
@@ -1825,8 +1825,7 @@ def pysequence_repeat(
             tx,
             f"can't multiply sequence by non-int of type '{n.python_type_name()}'",
         )
-    count = n.nb_index_impl(tx)
-    validate_sequence_repeat_count(tx, count)
+    count = pynumber_as_ssize_t(tx, n, OverflowError)
     return seq.sq_repeat_impl(tx, count)
 
 
@@ -1846,22 +1845,8 @@ def pysequence_inplace_repeat(
             tx,
             f"can't multiply sequence by non-int of type '{n.python_type_name()}'",
         )
-    count = n.nb_index_impl(tx)
-    validate_sequence_repeat_count(tx, count)
+    count = pynumber_as_ssize_t(tx, n, OverflowError)
     return seq.sq_inplace_repeat_impl(tx, count)
-
-
-def validate_sequence_repeat_count(
-    tx: "InstructionTranslatorBase",
-    count: VariableTracker,
-) -> None:
-    n = count.as_python_constant()
-    if n < -sys.maxsize - 1 or n > sys.maxsize:
-        raise_observed_exception(
-            OverflowError,
-            tx,
-            args=["cannot fit 'int' into an index-sized integer"],
-        )
 
 
 def pynumber_multiply(
