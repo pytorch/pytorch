@@ -2577,9 +2577,10 @@ class TritonBlockPointerTestGPU(BlockDescriptorTestBase):
 
     def test_dual_index_dtype_kernels_block_pointers(self):
         """With dual_index_dtype_kernels, a dynamic-shape kernel gets an int32 version,
-        which uses the block pointers that the kernel uses with the flag off, and an
-        int64 version, which uses none: Inductor only uses block pointers when the
-        index dtype is int32, a workaround for triton#2821."""
+        which uses the same block pointers as the kernel generated without
+        dual_index_dtype_kernels, and an int64 version, which uses none: Inductor only
+        uses block pointers when the index dtype is int32, a workaround for
+        triton#2821."""
         x = self._discontiguous_tensor((4, 8), self.device)
         y = self._discontiguous_tensor((4, 8), self.device)
 
