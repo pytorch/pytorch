@@ -14,7 +14,8 @@ from torch.distributed.tensor.parallel import (
     parallelize_module,
     RowwiseParallel,
 )
-from torch.testing._internal.common_utils import run_tests
+from torch.testing._internal.common_device_type import instantiate_device_type_tests
+from torch.testing._internal.common_utils import HardwareClassification, run_tests
 from torch.testing._internal.distributed._tensor.common_dtensor import (
     DTensorContinuousTestBase,
     MLPModule,
@@ -39,18 +40,21 @@ class UnevenShardedModel(torch.nn.Module):
 
 
 class TestTpCheckpoint(DTensorContinuousTestBase):
+    hw_classification = HardwareClassification.ACCELERATOR
     world_size = NUM_DEVICES
 
     @with_comms
     @skip_if_lt_x_gpu(2)
     @with_temp_dir
-    def test_tp_checkpoint(self):
+    def test_tp_checkpoint(self, device):
+        device_type = torch.device(device).type
+        rank_device = torch.device(device_type, self.rank)
         CHECKPOINT_DIR = self.temp_dir
         mesh_shpe = (self.world_size,)
-        tp_mesh = init_device_mesh(self.device_type, mesh_shpe)
+        tp_mesh = init_device_mesh(device_type, mesh_shpe)
 
         # create model and move it to GPU with id rank
-        model = MLPModule(self.device_type).to(self.rank)
+        model = MLPModule(device_type).to(rank_device)
         # Parallelize the module based on the given Parallel Style.
         parallelize_plan = {
             "net1": ColwiseParallel(),
@@ -68,7 +72,7 @@ class TestTpCheckpoint(DTensorContinuousTestBase):
 
         # Update the parameters so model.state_dict() will be different from original_state_dict.
         torch.manual_seed(0)
-        inp = torch.rand(20, 10).to(self.rank)
+        inp = torch.rand(20, 10).to(rank_device)
         output = model(inp)
         output.sum().backward()
         optimizer.step()
@@ -91,13 +95,15 @@ class TestTpCheckpoint(DTensorContinuousTestBase):
     @with_comms
     @skip_if_lt_x_gpu(2)
     @with_temp_dir
-    def test_tp_checkpoint_load_on_meta_device(self):
+    def test_tp_checkpoint_load_on_meta_device(self, device):
+        device_type = torch.device(device).type
+        rank_device = torch.device(device_type, self.rank)
         CHECKPOINT_DIR = self.temp_dir
         mesh_shpe = (self.world_size,)
-        tp_mesh = init_device_mesh(self.device_type, mesh_shpe)
+        tp_mesh = init_device_mesh(device_type, mesh_shpe)
 
         # create model and move it to GPU with id rank
-        model = UnevenShardedModel(self.device_type).to(self.rank)
+        model = UnevenShardedModel(device_type).to(rank_device)
         # Parallelize the module based on the given Parallel Style.
         parallelize_plan = {
             "net1": ColwiseParallel(),
@@ -149,6 +155,10 @@ class TestTpCheckpoint(DTensorContinuousTestBase):
             self.assertEqual(param.to_local(), param_to_load.to_local())
             self.assertEqual(param.to_local(), param_after_load.to_local())
 
+
+instantiate_device_type_tests(
+    TestTpCheckpoint, globals(), except_for=["cpu"], allow_xpu=True
+)
 
 if __name__ == "__main__":
     run_tests()
