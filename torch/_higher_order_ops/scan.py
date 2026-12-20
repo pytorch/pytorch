@@ -1,9 +1,10 @@
 # mypy: allow-untyped-defs
+import contextlib
 import enum
 import functools
 import itertools
 import logging
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from typing import Any
 
 import torch
@@ -45,8 +46,11 @@ from torch._higher_order_ops.utils import (
 from torch._ops import HigherOrderOperator
 from torch._subclasses.fake_tensor import (
     FakeTensorMode,
+    is_fake,
     is_fake_tensor,
     maybe_clear_fake_constant,
+    maybe_get_item_memo,
+    maybe_get_sym_memo,
     maybe_set_real_tensor,
 )
 from torch.fx.experimental.proxy_tensor import (
@@ -531,6 +535,86 @@ def _scan_output_value(node: Any, value: Any) -> Any:
     return node.meta["val"] if node is not None else None
 
 
+_FAKE_SYM_MEMO_NAMES = ("nonzero_memo", "unique_memo", "unique_consecutive_memo")
+
+
+def _unspecialize_scan_inputs(
+    init: Sequence[torch.Tensor],
+    xs: Sequence[torch.Tensor],
+) -> tuple[list[torch.Tensor], list[torch.Tensor]]:
+    from torch._dynamo.utils import clone_input
+
+    sample_inits = [
+        x_init.clone() if is_fake(x_init) else clone_input(x_init) for x_init in init
+    ]
+    sample_inputs = [first_slice_copy(x) for x in xs]
+    for t in itertools.chain(sample_inits, sample_inputs):
+        maybe_clear_fake_constant(_unwrap_functorch(t))
+    return sample_inits, sample_inputs
+
+
+def _fresh_unbacked_symbols_since(shape_env: Any, before_len: int) -> set[Any]:
+    if shape_env is None or len(shape_env.name_to_symbol) <= before_len:
+        return set()
+    from torch.utils._sympy.symbol import symbol_is_type, SymT
+
+    return {
+        s
+        for s in itertools.islice(shape_env.name_to_symbol.values(), before_len, None)
+        if symbol_is_type(s, (SymT.UNBACKED_INT, SymT.UNBACKED_FLOAT))
+        and s not in shape_env.unbacked_inputs
+    }
+
+
+def _maybe_bump_epoch_for_leaked_memos(
+    fake_mode: Any, tensors: Sequence[Any], fresh_symbols: set[Any]
+) -> None:
+    if fake_mode is None or not fresh_symbols:
+        return
+    from torch.fx.experimental.symbolic_shapes import free_unbacked_symbols
+
+    for obj in tensors:
+        if not isinstance(obj, torch.Tensor):
+            continue
+        ft = _unwrap_functorch(obj)
+        memos = (
+            maybe_get_item_memo(ft),
+            *(maybe_get_sym_memo(ft, name) for name in _FAKE_SYM_MEMO_NAMES),
+        )
+        if free_unbacked_symbols(memos) & fresh_symbols:
+            fake_mode.epoch += 1
+            return
+
+
+@contextlib.contextmanager
+def _track_subgraph_unbacked(fake_mode: Any, outer_tensors: Sequence[Any]):
+    shape_env = fake_mode.shape_env if fake_mode is not None else None
+    before_len = len(shape_env.name_to_symbol) if shape_env is not None else 0
+    fresh_symbols: set[Any] = set()
+    try:
+        yield fresh_symbols
+    finally:
+        fresh_symbols.update(_fresh_unbacked_symbols_since(shape_env, before_len))
+        _maybe_bump_epoch_for_leaked_memos(fake_mode, outer_tensors, fresh_symbols)
+
+
+def _check_no_escaping_unbacked_symbols(
+    outputs: Sequence[Any], fresh_symbols: set[Any]
+) -> None:
+    if not fresh_symbols:
+        return
+    from torch.fx.experimental.symbolic_shapes import free_unbacked_symbols
+
+    unwrapped = [
+        _unwrap_functorch(t) if isinstance(t, torch.Tensor) else t for t in outputs
+    ]
+    if leaked := sorted(free_unbacked_symbols(unwrapped) & fresh_symbols, key=str):
+        raise RuntimeError(
+            f"Unbacked symints {leaked} created inside "
+            "scan combine_fn cannot escape into carry or output metadata."
+        )
+
+
 def trace_scan(
     proxy_mode,
     func_overload,
@@ -542,9 +626,9 @@ def trace_scan(
 ):
     from torch._dynamo.utils import clone_input
 
+    fake_mode = detect_fake_mode((*init, *xs, *additional_inputs))
     with disable_proxy_modes_tracing():
-        sample_inits = [clone_input(x_init) for x_init in init]
-        sample_inputs = [first_slice_copy(x) for x in xs]
+        sample_inits, sample_inputs = _unspecialize_scan_inputs(init, xs)
         sample_additional_inputs = [
             clone_input(x) if isinstance(x, torch.Tensor) else x
             for x in additional_inputs
@@ -558,9 +642,10 @@ def trace_scan(
             combine_outs.append(run_combine(*args))
             return combine_outs[-1]
 
-        combine_graph = reenter_make_fx(combine_and_keep_outs)(
-            *sample_inits, *sample_inputs, *sample_additional_inputs
-        )
+        with _track_subgraph_unbacked(fake_mode, additional_inputs) as fresh_symbols:
+            combine_graph = reenter_make_fx(combine_and_keep_outs)(
+                *sample_inits, *sample_inputs, *sample_additional_inputs
+            )
 
     outputs = None
     for node in combine_graph.graph.nodes:
@@ -581,7 +666,7 @@ def trace_scan(
             f"{len(combine_outs)} times"
         )
 
-    carry, output = _extract_carry_and_out(outputs, len(init))
+    carry, _ = _extract_carry_and_out(outputs, len(init))
     init_fake_tensors: list[torch.Tensor | torch.SymInt | int] = [
         i.clone() for i in init
     ]
@@ -590,20 +675,6 @@ def trace_scan(
     ]
     check_meta_consistency(
         init_fake_tensors, carry_fake_tensors, "init", "carry", include_contiguity=False
-    )
-
-    _, combine_graph_name = unique_graph_id(proxy_mode, prefix="scan_combine_graph")
-
-    proxy_mode.tracer.root.register_module(combine_graph_name, combine_graph)
-
-    args = (combine_graph, init, xs, additional_inputs)
-    kwargs = {}
-    if mutated_arg_indices:
-        kwargs["mutated_arg_indices"] = mutated_arg_indices
-
-    proxy_args = pytree.tree_map(proxy_mode.tracer.unwrap_proxy, args)
-    out_proxy = proxy_mode.tracer.create_proxy(
-        "call_function", func_overload, proxy_args, kwargs, name="scan"
     )
 
     with disable_proxy_modes_tracing():
@@ -627,6 +698,21 @@ def trace_scan(
                 for t in fake_outputs
             ),
         )
+    _check_no_escaping_unbacked_symbols(out, fresh_symbols)
+
+    _, combine_graph_name = unique_graph_id(proxy_mode, prefix="scan_combine_graph")
+
+    proxy_mode.tracer.root.register_module(combine_graph_name, combine_graph)
+
+    args = (combine_graph, init, xs, additional_inputs)
+    kwargs = {}
+    if mutated_arg_indices:
+        kwargs["mutated_arg_indices"] = mutated_arg_indices
+
+    proxy_args = pytree.tree_map(proxy_mode.tracer.unwrap_proxy, args)
+    out_proxy = proxy_mode.tracer.create_proxy(
+        "call_function", func_overload, proxy_args, kwargs, name="scan"
+    )
 
     return track_tensor_tree(out, out_proxy, constant=None, tracer=proxy_mode.tracer)
 
@@ -1094,10 +1180,17 @@ def scan_autograd(combine_fn, init, xs, additional_inputs, mutated_arg_indices="
         try:
             for t in flipped:
                 t.requires_grad_(True)
+            sample_inits = [
+                t.clone() if t.dtype == torch.bool and is_fake(t) else t for t in init
+            ]
+            sample_xs = [first_slice_copy(x) for x in xs]
+            for t in itertools.chain(sample_inits, sample_xs):
+                if t.dtype == torch.bool:
+                    maybe_clear_fake_constant(_unwrap_functorch(t))
             hop_partitioned_graph: HopPartitionedGraph = (
                 HopGraphMinCutPartitioner.create_partitioned_graph(
                     combine_fn,
-                    (*init, *[first_slice_copy(x) for x in xs], *additional_inputs),
+                    (*sample_inits, *sample_xs, *additional_inputs),
                     always_recompute_complex_exprs=True,
                 )
             )
@@ -1135,12 +1228,27 @@ def scan_proxy_mode(
 def scan_fake_tensor_mode(
     mode, combine_fn, init, xs, additional_inputs, mutated_arg_indices=""
 ):
-    with mode:
+    # Subgraph-local unbacked symbols (e.g. from .item() or nonzero() inside
+    # combine_fn) are bound inside the traced subgraph, not on the outer scan
+    # node. Ignore fresh unbacked symbols during fake propagation (matching
+    # while_loop and cond), and reject any that attempt to escape into carry or
+    # output metadata.
+    ignore_fresh_unbacked = (
+        mode.shape_env.ignore_fresh_unbacked_symbols()
+        if mode.shape_env is not None
+        else contextlib.nullcontext()
+    )
+    with (
+        _track_subgraph_unbacked(mode, additional_inputs) as fresh_symbols,
+        mode,
+        ignore_fresh_unbacked,
+    ):
         scan_length = xs[0].shape[0]
+        sample_inits, sample_xs = _unspecialize_scan_inputs(init, xs)
         carry, outputs = _extract_carry_and_out(
             combine_fn(
-                *init,
-                *[first_slice_copy(inp) for inp in xs],
+                *sample_inits,
+                *sample_xs,
                 *additional_inputs,
             ),
             len(init),
@@ -1157,7 +1265,8 @@ def scan_fake_tensor_mode(
                 for t in outputs
             ),
         )
-        return out
+    _check_no_escaping_unbacked_symbols(out, fresh_symbols)
+    return out
 
 
 scan_op.py_impl(DispatchKey.Fake)(_fake_mode_handler(scan_fake_tensor_mode))
@@ -1214,13 +1323,17 @@ def scan_functionalize(
             )
         )
         pre_dispatch = hasattr(ctx, "mode") and ctx.mode.pre_dispatch
-        _check_alias_and_mutation(
-            combine_fn,
-            sample_inputs,
-            "scan",
-            pre_dispatch,
-            allow_input_input_aliasing=True,
-        )
+        with _track_subgraph_unbacked(
+            detect_fake_mode(sample_inputs),
+            (*unwrapped_init, *unwrapped_additional_inputs),
+        ):
+            _check_alias_and_mutation(
+                combine_fn,
+                sample_inputs,
+                "scan",
+                pre_dispatch,
+                allow_input_input_aliasing=True,
+            )
         ret = scan_op(
             functional_combine_fn,
             unwrapped_init,
