@@ -29,6 +29,7 @@
 
 namespace at::native {
 
+// CI timing experiment 20261219-r3-aten_cpu-pull; not for landing.
 inline namespace CPU_CAPABILITY {
 
 using namespace vec;
