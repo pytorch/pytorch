@@ -43,21 +43,15 @@ Additional hardening includes a named `kReduceScatterSlotPrefix`, input cloning 
 asynchronous immutability, complex SUM/AVG support, and fallback behavior for unsupported
 CPU layouts, empty tensors, CUDA tensors, and mixed-shape list inputs.
 
-The fallback path also snapshots non-strided inputs without requesting a contiguous
-memory format. If the collective preflight rejects the native path, non-strided inputs are
-materialized as dense tensors before the fallback allreduce. This allows a rank with a
-sparse input to participate in the eligibility agreement and prevents its peers from
-waiting in the preflight collective.
-
-The legacy list API intentionally rejects sparse or non-strided inputs after the same
-collective eligibility agreement. This is an explicit policy choice because silently
-densifying a sparse list could turn a compact representation into a very large dense
-tensor and unexpectedly exhaust memory.
+All reduce-scatter entry points intentionally reject sparse or other non-strided inputs
+after a collective eligibility agreement. This is an explicit policy choice because
+silently densifying a sparse tensor could turn a compact representation into a very large
+dense tensor and unexpectedly exhaust memory.
 
 ## Validation
 
 - `test/distributed/test_c10d_gloo.py -k test_reduce_scatter`
-- Result: 38 tests passed in 140.526 seconds.
+- Result: 40 tests passed in 136.075 seconds.
 - Coverage includes single-tensor, list, coalesced, multidimensional, segmented,
   concurrent, low-precision, complex SUM/AVG, reduction-op, bitwise, non-power-of-two,
   two-rank, and timeout/error paths.

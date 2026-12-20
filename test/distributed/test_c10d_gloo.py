@@ -338,9 +338,9 @@ class ProcessGroupGlooTest(MultiProcessTestCase):
         return opts
 
     @requires_gloo()
-    def test_reduce_scatter_single_sparse_input_fallback(self):
+    def test_reduce_scatter_single_sparse_input_rejected(self):
         store = c10d.FileStore(self.file_name, self.world_size)
-        opts = self.opts(group_name="sparse-fallback")
+        opts = self.opts(group_name="sparse-single-reject")
         pg = self._create_process_group_gloo(store, self.rank, self.world_size, opts)
 
         ws = self.world_size
@@ -361,16 +361,39 @@ class ProcessGroupGlooTest(MultiProcessTestCase):
             input = dense_input
         output = torch.empty(chunk_size, dtype=torch.float32)
 
-        pg.reduce_scatter_single(output, input).wait()
+        with self.assertRaisesRegex(
+            RuntimeError, "non-strided layouts, including sparse"
+        ):
+            pg.reduce_scatter_single(output, input).wait()
 
-        expected = torch.zeros(ws * chunk_size, dtype=torch.float32)
-        for source_rank in range(ws):
-            expected += (
-                torch.arange(ws * chunk_size, dtype=torch.float32)
-                + 10 * source_rank
+    @requires_gloo()
+    def test_reduce_scatter_single_coalesced_sparse_input_rejected(self):
+        store = c10d.FileStore(self.file_name, self.world_size)
+        opts = self.opts(group_name="sparse-coalesced-reject")
+        pg = self._create_process_group_gloo(store, self.rank, self.world_size, opts)
+
+        ws = self.world_size
+        chunk_size = 3
+        dense_input = (
+            torch.arange(ws * chunk_size, dtype=torch.float32)
+            + 10 * self.rank
+        )
+        if self.rank == 0:
+            indices = torch.arange(ws * chunk_size).unsqueeze(0)
+            input = torch.sparse_coo_tensor(
+                indices,
+                dense_input,
+                (ws * chunk_size,),
+                dtype=torch.float32,
             )
-        expected = expected.chunk(ws)[self.rank]
-        self.assertTrue(torch.equal(output, expected))
+        else:
+            input = dense_input
+        output = torch.empty(chunk_size, dtype=torch.float32)
+
+        with self.assertRaisesRegex(
+            RuntimeError, "non-strided layouts, including sparse"
+        ):
+            pg.reduce_scatter_single_coalesced([output], [input]).wait()
 
     @requires_gloo()
     def test_reduce_scatter_list_sparse_input_rejected(self):
@@ -398,7 +421,7 @@ class ProcessGroupGlooTest(MultiProcessTestCase):
         output = torch.empty(chunk_size, dtype=torch.float32)
 
         with self.assertRaisesRegex(
-            RuntimeError, "sparse or non-strided inputs"
+            RuntimeError, "non-strided layouts, including sparse"
         ):
             pg.reduce_scatter([output], [inputs]).wait()
 

@@ -417,11 +417,9 @@ class AsyncReduceScatterWork : public ProcessGroupGloo::AsyncWork {
         mode(mode),
         tags(std::move(tags)),
         seq(seq) {
-    if (mode == Mode::List) {
-      for (const auto& input : this->inputs) {
-        localUnsupportedInput =
-            localUnsupportedInput || input.layout() != at::kStrided;
-      }
+    for (const auto& input : this->inputs) {
+      localUnsupportedInput =
+          localUnsupportedInput || input.layout() != at::kStrided;
     }
   }
 
@@ -439,7 +437,7 @@ class AsyncReduceScatterWork : public ProcessGroupGloo::AsyncWork {
     if (unsupportedInputPresent()) {
       TORCH_CHECK(
           false,
-          "reduce_scatter does not support sparse or non-strided inputs");
+          "reduce_scatter does not support non-strided layouts, including sparse");
     }
     if (useNative) {
       auto nativeInputs = mode == Mode::List
@@ -460,9 +458,7 @@ class AsyncReduceScatterWork : public ProcessGroupGloo::AsyncWork {
       }
     } else if (mode == Mode::Single) {
       for (const auto index : c10::irange(inputs.size())) {
-        auto fallbackInput = inputs[index].layout() == at::kStrided
-            ? inputs[index]
-            : inputs[index].to_dense();
+        auto& fallbackInput = inputs[index];
         runFallbackAllreduce(fallbackInput, tags[index + 1]);
         const auto chunkSize = static_cast<size_t>(outputs[index].size(0));
         outputs[index].copy_(
