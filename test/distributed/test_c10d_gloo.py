@@ -1464,7 +1464,10 @@ class ProcessGroupGlooTest(MultiProcessTestCase):
 
         ws = self.world_size
         chunk_size = 3
-        for layout in ("coo", "csr", "mkldnn"):
+        layouts = ("coo", "csr")
+        if torch.backends.mkldnn.is_available():
+            layouts += ("mkldnn",)
+        for layout in layouts:
             for non_strided_output in (False, True):
                 with self.subTest(layout=layout, non_strided_output=non_strided_output):
                     dense_input = (
@@ -1523,7 +1526,10 @@ class ProcessGroupGlooTest(MultiProcessTestCase):
 
         ws = self.world_size
         chunk_size = 3
-        for layout in ("coo", "csr", "mkldnn"):
+        layouts = ("coo", "csr")
+        if torch.backends.mkldnn.is_available():
+            layouts += ("mkldnn",)
+        for layout in layouts:
             for non_strided_output in (False, True):
                 with self.subTest(layout=layout, non_strided_output=non_strided_output):
                     dense_chunks = [
@@ -3134,6 +3140,32 @@ class ProcessGroupGlooReduceScatterTwoRankTest(MultiProcessTestCase):
     @classmethod
     def backend_str(cls, device):
         return "gloo"
+
+    @requires_gloo()
+    def test_reduce_scatter_single_delayed_peer(self):
+        store = c10d.FileStore(self.file_name, self.world_size)
+        dist.init_process_group(
+            backend="gloo",
+            store=store,
+            rank=self.rank,
+            world_size=self.world_size,
+        )
+
+        ws = self.world_size
+        input = torch.arange(ws * 4, dtype=torch.float32) + 10 * self.rank
+        output = torch.empty(4)
+        if self.rank == 0:
+            work = dist.reduce_scatter_single(output, input, async_op=True)
+            store.set("reduce_scatter_peer_ready", "1")
+            work.wait()
+        else:
+            store.wait(["reduce_scatter_peer_ready"])
+            dist.reduce_scatter_single(output, input)
+
+        expected = (
+            ws * torch.arange(ws * 4, dtype=torch.float32) + 10 * ws * (ws - 1) / 2
+        ).chunk(ws)[self.rank]
+        self.assertTrue(torch.equal(output, expected))
 
     @requires_gloo()
     def test_reduce_scatter_single_segmented(self):

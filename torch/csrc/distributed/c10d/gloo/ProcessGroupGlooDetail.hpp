@@ -104,6 +104,61 @@ TORCH_DECLARE_TYPED_REGISTRY(
     uint64_t,
     std::chrono::milliseconds);
 
+struct ReduceScatterDeviceState {
+  bool cpuOnly = false;
+  bool nonCpuOnly = false;
+  bool unsupportedLayout = false;
+  int64_t deviceType = -1;
+};
+
+struct ReduceScatterDecision {
+  bool useCpu = false;
+  bool useNative = false;
+  bool unsupportedLayout = false;
+  bool unsupportedDevice = false;
+};
+
+inline ReduceScatterDecision agreeOnReduceScatterDecision(
+    const std::shared_ptr<gloo::Context>& context,
+    uint32_t tag,
+    std::chrono::milliseconds timeout,
+    const ReduceScatterDeviceState& state,
+    bool localEligible) {
+  auto flags =
+      at::empty({5}, at::TensorOptions().dtype(at::kLong).device(at::kCPU));
+  flags[0] = state.cpuOnly ? 1 : 0;
+  flags[1] = state.deviceType == static_cast<int64_t>(at::kCUDA) ? 1 : 0;
+  flags[2] = state.unsupportedLayout ? 1 : 0;
+  flags[3] = localEligible ? 1 : 0;
+  flags[4] =
+      state.nonCpuOnly && state.deviceType != static_cast<int64_t>(at::kCUDA)
+      ? 1
+      : 0;
+
+  gloo::AllreduceOptions preflight(context);
+  preflight.setTag(tag);
+  preflight.setTimeout(timeout);
+  preflight.setReduceFunction(
+      static_cast<void (*)(void*, const void*, const void*, size_t)>(
+          &::gloo::sum<int64_t>));
+  preflight.setOutput<int64_t>(flags.data_ptr<int64_t>(), 5);
+  ::gloo::allreduce(preflight);
+
+  const auto worldSize = static_cast<int64_t>(context->size);
+  ReduceScatterDecision decision;
+  decision.unsupportedLayout = *flags[2].data_ptr<int64_t>() > 0;
+  if (*flags[0].data_ptr<int64_t>() == worldSize) {
+    decision.useCpu = true;
+  } else if (*flags[1].data_ptr<int64_t>() == worldSize) {
+    decision.useCpu = false;
+  } else {
+    decision.unsupportedDevice = true;
+  }
+  decision.useNative =
+      decision.useCpu && *flags[3].data_ptr<int64_t>() == worldSize;
+  return decision;
+}
+
 // This function initializes a vector of CUDA streams, one for every
 // tensor in the input tensor vector, and ensures that these streams are
 // synchronized with the current default streams. This is needed so
@@ -402,9 +457,7 @@ class AsyncReduceScatterWork : public ProcessGroupGloo::AsyncWork {
       std::vector<uint32_t> tags,
       uint64_t seq,
       std::chrono::milliseconds timeout,
-      bool preflightAgreed = false,
-      bool agreedUseNative = false,
-      bool agreedUnsupportedLayout = false)
+      ReduceScatterDeviceState deviceState)
       : ProcessGroupGloo::AsyncWork(
             std::move(context),
             {outputs},
@@ -420,9 +473,7 @@ class AsyncReduceScatterWork : public ProcessGroupGloo::AsyncWork {
         mode(mode),
         tags(std::move(tags)),
         seq(seq),
-        preflightAgreed(preflightAgreed),
-        agreedUseNative(agreedUseNative),
-        agreedUnsupportedLayout(agreedUnsupportedLayout) {
+        deviceState(deviceState) {
     for (const auto& tensor : this->inputs) {
       localUnsupportedLayout =
           localUnsupportedLayout || tensor.layout() != at::kStrided;
@@ -442,16 +493,25 @@ class AsyncReduceScatterWork : public ProcessGroupGloo::AsyncWork {
   }
 
   void run() override {
-    const auto useNative = preflightAgreed
-        ? agreedUseNative
-        : (context_->size == 1 ? localEligible : agreeOnNativePath());
-    if ((preflightAgreed ? agreedUnsupportedLayout
-                         : unsupportedLayoutPresent())) {
+    ReduceScatterDecision decision;
+    if (context_->size == 1) {
+      decision.useNative = localEligible;
+      decision.unsupportedLayout = localUnsupportedLayout;
+    } else {
+      decision = agreeOnReduceScatterDecision(
+          context_, tags[0], getTimeout(), deviceState, localEligible);
+    }
+    if (decision.unsupportedLayout) {
       TORCH_CHECK(
           false,
           "reduce_scatter does not support non-strided input or output layouts, including sparse");
     }
-    if (useNative) {
+    if (decision.unsupportedDevice) {
+      TORCH_CHECK(
+          false,
+          "reduce_scatter requires all ranks to use a single supported device type");
+    }
+    if (decision.useNative) {
       auto nativeInputs = mode == Mode::List
           ? std::vector<at::Tensor>{at::cat(inputs, 0).contiguous(
                 at::MemoryFormat::Contiguous)}
@@ -497,31 +557,6 @@ class AsyncReduceScatterWork : public ProcessGroupGloo::AsyncWork {
   }
 
  private:
-  bool agreeOnNativePath() {
-    auto flags =
-        at::empty({2}, at::TensorOptions().dtype(at::kLong).device(at::kCPU));
-    flags[0] = localEligible ? 1 : 0;
-    flags[1] = localUnsupportedLayout ? 1 : 0;
-
-    gloo::AllreduceOptions preflight(context_);
-    preflight.setTag(tags[0]);
-    preflight.setTimeout(getTimeout());
-    preflight.setReduceFunction(
-        static_cast<void (*)(void*, const void*, const void*, size_t)>(
-            &::gloo::sum<int64_t>));
-    preflight.setOutput<int64_t>(flags.data_ptr<int64_t>(), 2);
-    ::gloo::allreduce(preflight);
-
-    if (*flags[1].data_ptr<int64_t>() > 0) {
-      unsupportedLayoutPresent_ = true;
-    }
-    return *flags[0].data_ptr<int64_t>() == context_->size;
-  }
-
-  bool unsupportedLayoutPresent() const {
-    return localUnsupportedLayout || unsupportedLayoutPresent_;
-  }
-
   void runFallbackAllreduce(at::Tensor& tensor, uint32_t allreduceTag) {
     std::vector<at::Tensor> tensors{tensor};
     auto work = GlooAllreduceRegistry()->Create(
@@ -693,13 +728,10 @@ class AsyncReduceScatterWork : public ProcessGroupGloo::AsyncWork {
   const Mode mode;
   const std::vector<uint32_t> tags;
   const uint64_t seq;
-  const bool preflightAgreed;
-  const bool agreedUseNative;
-  const bool agreedUnsupportedLayout;
+  const ReduceScatterDeviceState deviceState;
   std::vector<at::Tensor> algorithmInputs;
   std::vector<bool> inputIsComplex;
   bool localUnsupportedLayout = false;
-  bool unsupportedLayoutPresent_ = false;
 };
 
 class AsyncSparseAllreduceWork : public ProcessGroupGloo::AsyncWork {
