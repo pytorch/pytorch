@@ -25,15 +25,18 @@
 #include <torch/csrc/autograd/python_variable.h>
 #include <torch/csrc/jit/python/pybind_utils.h>
 #include <torch/csrc/utils/disable_torch_function.h>
+#include <torch/csrc/utils/pycfunction_helpers.h>
 #include <torch/csrc/utils/python_arg_parser.h>
+#include <torch/csrc/utils/pythoncapi_compat.h>
 #include <torch/csrc/utils/tensor_new.h>
 
 #include <c10/util/Synchronized.h>
 #include <c10/util/flat_hash_map.h>
+#include <c10/util/irange.h>
 #include <torch/csrc/inductor/aoti_eager/kernel_holder.h>
 #include <torch/csrc/utils/python_raii.h>
 
-#include <c10/util/irange.h>
+#include <array>
 #include <iostream>
 #include <memory>
 #include <optional>
@@ -254,6 +257,55 @@ class PythonKernelHolder : public c10::OperatorKernel {
   }
 };
 
+// Bumps a mutated Tensor's version counter, as torch.autograd.graph.
+// increment_version does: undefined and inference tensors don't have one.
+static void bump_mutated_version(const at::Tensor& t) {
+  if (t.defined() && !t.is_inference()) {
+    torch::autograd::impl::bump_version(t);
+  }
+}
+
+// The ADInplaceOrView kernel of a custom op that mutates some of its arguments
+// and returns no views of them: bumps the version counter of each mutated
+// Tensor, then redispatches past ADInplaceOrView. (The generic fallback,
+// autogradNotImplementedInplaceOrViewFallback, only bumps mutated returns.)
+// PyObject dispatch does the same itself, without leaving the fast path.
+class MutationVersionBumpKernel : public c10::OperatorKernel {
+ public:
+  explicit MutationVersionBumpKernel(std::vector<size_t> mutated_args)
+      : mutated_args_(std::move(mutated_args)) {}
+
+  // Indices of the mutated arguments in the schema.
+  const std::vector<size_t>& mutated_args() const {
+    return mutated_args_;
+  }
+
+  void operator()(
+      const c10::OperatorHandle& op,
+      c10::DispatchKeySet keyset,
+      torch::jit::Stack* stack) {
+    const auto arguments =
+        torch::jit::last(*stack, op.schema().arguments().size());
+    for (const auto i : mutated_args_) {
+      TORCH_INTERNAL_ASSERT(i < arguments.size());
+      const auto& arg = arguments[i];
+      if (arg.isTensor()) {
+        bump_mutated_version(arg.toTensor());
+      } else if (arg.isList()) {
+        for (const auto& elem : arg.toListRef()) {
+          if (elem.isTensor()) {
+            bump_mutated_version(elem.toTensor());
+          }
+        }
+      }
+    }
+    op.redispatchBoxed(keyset & c10::after_ADInplaceOrView_keyset, stack);
+  }
+
+ private:
+  std::vector<size_t> mutated_args_;
+};
+
 // @todo sahanp: Afait only register is used in the codebase. This can be
 // removed / simplified
 static torch::_RegisterOrVerify register_or_verify() {
@@ -285,6 +337,9 @@ struct PyObjectDispatchFunc {
   PyObject_HEAD
   PyObject* cpp_dispatch_fn;
   PyObject* cpp_redispatch_fn;
+  // A weak reference to the OpOverload, which __torch_function__ handlers get
+  // as `func`. A strong one would be a cycle: the OpOverload holds this object.
+  PyObject* op_overload_ref;
   // PyObject_New does not run C++ constructors, so keep non-trivial C++
   // state behind pointers and delete it in tp_dealloc.
   c10::OperatorHandle* handle;
@@ -303,6 +358,9 @@ struct PyObjectRedispatchFunc {
   PyObjectDispatchSchema* schema_info;
   c10::impl::PyInterpreter* interpreter;
   vectorcallfunc vectorcall;
+  // Redispatch below Autograd: mask the key set with after_autograd_keyset
+  // and exclude the Autograd keys for the call.
+  bool below_autograd;
 };
 
 // ORs the dispatch keys from `obj` into key_set
@@ -365,12 +423,8 @@ static bool pyobject_dispatch_has_torch_function(
     Py_ssize_t nargs,
     Py_ssize_t nkwargs,
     Py_ssize_t op_args_start) {
+  // Callers check the one-hop skip flag first.
   if (!torch::torch_function_enabled()) {
-    return false;
-  }
-  // Keep this a peek: callers consume the one-hop skip flag after deciding not
-  // to hand off to the regular C++ Python op entry.
-  if (torch::peek_should_skip_torch_function()) {
     return false;
   }
   if (at::impl::torch_function_mode_enabled()) {
@@ -382,6 +436,76 @@ static bool pyobject_dispatch_has_torch_function(
     }
   }
   return false;
+}
+
+// Hands a call to its __torch_function__ handlers, as the C++ entry point does
+// (_maybe_handle_torch_function in pybind_utils.cpp), but without converting
+// the arguments for pybind11 or looking the OpOverload up again. Returns a null
+// object if no handler applies after all or the OpOverload is gone; the caller
+// then uses the C++ entry point.
+static py::object pyobject_dispatch_handle_torch_function(
+    PyObjectDispatchFunc* self,
+    PyObject* const* args,
+    Py_ssize_t nargs,
+    PyObject* kwnames) {
+  const Py_ssize_t nkwargs = kwnames == nullptr ? 0 : PyTuple_GET_SIZE(kwnames);
+  const auto num_args = static_cast<size_t>(nargs + nkwargs);
+  std::vector<PyObject*> overloaded_args;
+  for (const auto i : c10::irange(num_args)) {
+    is_tensor_and_append_overloaded(args[i], &overloaded_args);
+    is_tensor_list_and_append_overloaded(
+        args[i], &overloaded_args, num_args, /*throw_error=*/false);
+  }
+  if (overloaded_args.empty() && !at::impl::torch_function_mode_enabled()) {
+    return py::object();
+  }
+  PyObject* op_overload = nullptr;
+  TORCH_CHECK_PYTHON(
+      PyWeakref_GetRef(self->op_overload_ref, &op_overload) >= 0);
+  if (op_overload == nullptr) {
+    return py::object();
+  }
+  auto func = py::reinterpret_steal<py::object>(op_overload);
+  auto py_args =
+      py::reinterpret_steal<py::object>(PyTuple_FromArray(args, nargs));
+  TORCH_CHECK_PYTHON(py_args);
+  py::dict py_kwargs;
+  if (kwnames != nullptr) {
+    for (const auto i : c10::irange(nkwargs)) {
+      TORCH_CHECK_PYTHON(
+          PyDict_SetItem(
+              py_kwargs.ptr(), PyTuple_GET_ITEM(kwnames, i), args[nargs + i]) >=
+          0);
+    }
+  }
+  // With no names, errors name the op by func's __module__ and __name__.
+  PyObject* result = handle_torch_function_no_python_arg_parser(
+      overloaded_args,
+      py_args.ptr(),
+      py_kwargs.ptr(),
+      /*func_name=*/nullptr,
+      func.ptr(),
+      /*module_name=*/nullptr);
+  TORCH_CHECK_PYTHON(result != nullptr);
+  return py::reinterpret_steal<py::object>(result);
+}
+
+// MutationVersionBumpKernel's version bumps, on a PyObject dispatch argument.
+// A list here is PyObject dispatch's own copy (pyobject_dispatch_check_value),
+// holding only Tensors and None, so checking its items can't run Python that
+// changes it.
+static void pyobject_dispatch_bump_version(PyObject* obj) {
+  if (THPVariable_Check(obj)) {
+    bump_mutated_version(THPVariable_Unpack(obj));
+  } else if (PyList_Check(obj) || PyTuple_Check(obj)) {
+    const Py_ssize_t len = PySequence_Fast_GET_SIZE(obj);
+    PyObject** items = PySequence_Fast_ITEMS(obj);
+    for (const auto i : c10::irange(len)) {
+      if (THPVariable_Check(items[i])) {
+        bump_mutated_version(THPVariable_Unpack(items[i]));
+      }
+    }
+  }
 }
 
 static PyObject* pyobject_dispatch_call_redispatch_cpp(
@@ -1154,6 +1278,26 @@ static PyObject* pyobject_dispatch_with_keyset(
   const auto* holder =
       kernel_function.template boxedKernelFunctor<PythonKernelHolder>();
   if (holder == nullptr && all_args != nullptr && !skip_torch_function) {
+    if (const auto* bump =
+            kernel_function
+                .template boxedKernelFunctor<MutationVersionBumpKernel>()) {
+      for (const auto i : bump->mutated_args()) {
+        TORCH_INTERNAL_ASSERT(i < self->schema_info->args.size());
+        pyobject_dispatch_bump_version(all_args[i]);
+      }
+      // Not all_args: a C++ kernel below must be called with this key set
+      // (redispatch_boxed). callBoxed would recompute it, ADInplaceOrView
+      // included, and bump the versions again.
+      return pyobject_dispatch_with_keyset(
+          self,
+          key_set & c10::after_ADInplaceOrView_keyset,
+          skip_torch_function,
+          args,
+          nargs,
+          kwnames,
+          op_args_start,
+          /*all_args=*/nullptr);
+    }
     return pyobject_dispatch_call_cpp(
         *self->handle,
         all_args,
@@ -1220,11 +1364,20 @@ static PyObject* pyobject_dispatch_vectorcall(
   torch::jit::ToIValueAllowNumbersAsTensors numbers_as_tensors(
       self->schema_info->allow_numbers_as_tensors);
   Py_ssize_t nargs = PyVectorcall_NARGS(nargsf);
+  // A __torch_function__ handler set the one-hop flag to skip
+  // __torch_function__ for this call (torch.overrides); the C++ entry point
+  // consumes it.
+  if (torch::peek_should_skip_torch_function()) [[unlikely]] {
+    return PyObject_Vectorcall(
+        self->cpp_dispatch_fn, args, static_cast<size_t>(nargs), kwnames);
+  }
   Py_ssize_t nkwargs = kwnames == nullptr ? 0 : PyTuple_GET_SIZE(kwnames);
-  bool skip_torch_function = torch::peek_should_skip_torch_function();
-  if (!skip_torch_function &&
-      pyobject_dispatch_has_torch_function(args, nargs, nkwargs, 0))
+  if (pyobject_dispatch_has_torch_function(args, nargs, nkwargs, 0))
       [[unlikely]] {
+    if (auto result = pyobject_dispatch_handle_torch_function(
+            self, args, nargs, kwnames)) {
+      return result.release().ptr();
+    }
     return PyObject_Vectorcall(
         self->cpp_dispatch_fn, args, static_cast<size_t>(nargs), kwnames);
   }
@@ -1246,13 +1399,10 @@ static PyObject* pyobject_dispatch_vectorcall(
                       PyObject* call_kwnames) {
     auto key_set = pyobject_dispatch_compute_keyset(
         self->handle->dispatchKeyExtractor(), all_args, num_args);
-    if (skip_torch_function) [[unlikely]] {
-      key_set = key_set.remove(c10::DispatchKey::Python);
-    }
     return pyobject_dispatch_with_keyset(
         self,
         key_set,
-        skip_torch_function,
+        /*skip_torch_function=*/false,
         call_args,
         call_nargs,
         call_kwnames,
@@ -1285,30 +1435,39 @@ static PyObject* pyobject_redispatch_vectorcall(
   auto* self = reinterpret_cast<PyObjectRedispatchFunc*>(callable);
   Py_ssize_t nargs = PyVectorcall_NARGS(nargsf);
   Py_ssize_t nkwargs = kwnames == nullptr ? 0 : PyTuple_GET_SIZE(kwnames);
+  const char* name =
+      self->below_autograd ? "redispatch_below_autograd" : "redispatch";
+  if (nargs == 0) {
+    PyErr_Format(
+        PyExc_TypeError,
+        "%s() expected %s(keyset, *args, **kwargs)",
+        name,
+        name);
+    return nullptr;
+  }
+  py::detail::make_caster<c10::DispatchKeySet> key_set_caster;
+  if (!key_set_caster.load(py::handle(args[0]), /*convert=*/false)) {
+    PyErr_Format(
+        PyExc_TypeError,
+        "%s() expected a DispatchKeySet as its first argument, but got %s",
+        name,
+        Py_TYPE(args[0])->tp_name);
+    return nullptr;
+  }
+  auto key_set =
+      py::detail::cast_op<c10::DispatchKeySet>(std::move(key_set_caster));
+  std::optional<at::AutoDispatchBelowAutograd> below_autograd_guard;
+  if (self->below_autograd) {
+    below_autograd_guard.emplace();
+    key_set = key_set & c10::after_autograd_keyset;
+  }
   bool skip_torch_function = torch::peek_should_skip_torch_function();
   if (!skip_torch_function &&
       pyobject_dispatch_has_torch_function(args, nargs, nkwargs, 1))
       [[unlikely]] {
-    return PyObject_Vectorcall(
-        self->cpp_redispatch_fn, args, static_cast<size_t>(nargs), kwnames);
+    return pyobject_dispatch_call_redispatch_cpp(
+        self->cpp_redispatch_fn, key_set, args, nargs, nkwargs, kwnames, 1);
   }
-  if (nargs == 0) {
-    PyErr_SetString(
-        PyExc_TypeError,
-        "redispatch() expected redispatch(keyset, *args, **kwargs)");
-    return nullptr;
-  }
-
-  PyObject* raw_key_set = PyObject_CallMethod(args[0], "raw_repr", nullptr);
-  if (raw_key_set == nullptr) {
-    return nullptr;
-  }
-  auto raw_repr = PyLong_AsUnsignedLongLong(raw_key_set);
-  Py_DECREF(raw_key_set);
-  if (PyErr_Occurred()) {
-    return nullptr;
-  }
-  auto key_set = c10::DispatchKeySet::from_raw_repr(raw_repr);
   if (skip_torch_function) [[unlikely]] {
     key_set = key_set.remove(c10::DispatchKey::Python);
   }
@@ -1327,6 +1486,7 @@ static PyObject* pyobject_redispatch_vectorcall(
 static void pyobject_dispatch_dealloc(PyObjectDispatchFunc* self) {
   Py_XDECREF(self->cpp_dispatch_fn);
   Py_XDECREF(self->cpp_redispatch_fn);
+  Py_XDECREF(self->op_overload_ref);
   delete self->handle;
   delete self->schema_info;
   Py_TYPE(self)->tp_free(reinterpret_cast<PyObject*>(self));
@@ -1351,15 +1511,20 @@ static PyObject* make_pyobject_dispatch_func(
     const c10::OperatorHandle& handle,
     PyObject* cpp_dispatch_fn,
     PyObject* cpp_redispatch_fn,
+    PyObject* op_overload,
     vectorcallfunc vectorcall) {
   auto owned_handle = std::make_unique<c10::OperatorHandle>(handle);
   auto schema_info = make_pyobject_dispatch_schema(handle.schema());
+  auto op_overload_ref =
+      py::reinterpret_steal<py::object>(PyWeakref_NewRef(op_overload, nullptr));
+  TORCH_CHECK_PYTHON(op_overload_ref);
   auto* result = PyObject_New(PyObjectDispatchFunc, &PyObjectDispatchFuncType);
   TORCH_CHECK_PYTHON(result != nullptr);
   Py_INCREF(cpp_dispatch_fn);
   Py_INCREF(cpp_redispatch_fn);
   result->cpp_dispatch_fn = cpp_dispatch_fn;
   result->cpp_redispatch_fn = cpp_redispatch_fn;
+  result->op_overload_ref = op_overload_ref.release().ptr();
   result->handle = owned_handle.release();
   result->schema_info = schema_info.release();
   result->interpreter = getPyInterpreter();
@@ -1370,7 +1535,8 @@ static PyObject* make_pyobject_dispatch_func(
 static PyObject* make_pyobject_redispatch_func(
     const c10::OperatorHandle& handle,
     PyObject* cpp_redispatch_fn,
-    vectorcallfunc vectorcall) {
+    vectorcallfunc vectorcall,
+    bool below_autograd) {
   auto owned_handle = std::make_unique<c10::OperatorHandle>(handle);
   auto schema_info =
       make_pyobject_dispatch_schema(handle.schema(), /*include_args=*/false);
@@ -1383,13 +1549,15 @@ static PyObject* make_pyobject_redispatch_func(
   result->schema_info = schema_info.release();
   result->interpreter = getPyInterpreter();
   result->vectorcall = vectorcall;
+  result->below_autograd = below_autograd;
   return reinterpret_cast<PyObject*>(result);
 }
 
 static py::tuple make_pyobj_dispatch_fns(
     const py::object& py_handle,
     const py::object& cpp_dispatch_fn,
-    const py::object& cpp_redispatch_fn) {
+    const py::object& cpp_redispatch_fn,
+    const py::object& op_overload) {
   TORCH_CHECK(
       PyCallable_Check(cpp_dispatch_fn.ptr()),
       "cpp_dispatch_fn must be callable");
@@ -1401,12 +1569,84 @@ static py::tuple make_pyobj_dispatch_fns(
       handle,
       cpp_dispatch_fn.ptr(),
       cpp_redispatch_fn.ptr(),
+      op_overload.ptr(),
       pyobject_dispatch_vectorcall));
-  auto redispatch =
-      py::reinterpret_steal<py::object>(make_pyobject_redispatch_func(
-          handle, cpp_redispatch_fn.ptr(), pyobject_redispatch_vectorcall));
-  return py::make_tuple(std::move(dispatch), std::move(redispatch));
+  auto make_redispatch = [&](bool below_autograd) {
+    return py::reinterpret_steal<py::object>(make_pyobject_redispatch_func(
+        handle,
+        cpp_redispatch_fn.ptr(),
+        pyobject_redispatch_vectorcall,
+        below_autograd));
+  };
+  return py::make_tuple(
+      std::move(dispatch), make_redispatch(false), make_redispatch(true));
 }
+
+// _AutoDispatchBelowAutograd, as a plain extension type: it's entered on hot
+// paths (custom op and higher-order op autograd), and a pybind11 class costs
+// several times as much to create, enter and exit. Like the
+// py_context_manager_DEPRECATED binding it replaces, it takes the guard when
+// created and releases it on __exit__ or when destroyed.
+using AutoDispatchBelowAutogradGuard =
+    std::optional<at::AutoDispatchBelowAutograd>;
+
+struct PyAutoDispatchBelowAutograd {
+  PyObject_HEAD
+  // Constructed in auto_dispatch_below_autograd_new; tp_alloc doesn't run C++
+  // constructors.
+  AutoDispatchBelowAutogradGuard guard;
+};
+
+static PyObject* auto_dispatch_below_autograd_new(
+    PyTypeObject* type,
+    PyObject* args,
+    PyObject* kwargs) {
+  if (PyTuple_GET_SIZE(args) != 0 ||
+      (kwargs != nullptr && PyDict_GET_SIZE(kwargs) != 0)) {
+    PyErr_SetString(
+        PyExc_TypeError, "_AutoDispatchBelowAutograd() takes no arguments");
+    return nullptr;
+  }
+  PyObject* self = type->tp_alloc(type, 0);
+  if (self != nullptr) {
+    new (&reinterpret_cast<PyAutoDispatchBelowAutograd*>(self)->guard)
+        AutoDispatchBelowAutogradGuard(std::in_place);
+  }
+  return self;
+}
+
+static void auto_dispatch_below_autograd_dealloc(PyObject* self) {
+  reinterpret_cast<PyAutoDispatchBelowAutograd*>(self)
+      ->guard.~AutoDispatchBelowAutogradGuard();
+  Py_TYPE(self)->tp_free(self);
+}
+
+static PyObject* auto_dispatch_below_autograd_enter(
+    PyObject* /*self*/,
+    PyObject* /*unused*/) {
+  Py_RETURN_NONE;
+}
+
+static PyObject* auto_dispatch_below_autograd_exit(
+    PyObject* self,
+    PyObject* const* /*args*/,
+    Py_ssize_t /*nargs*/) {
+  reinterpret_cast<PyAutoDispatchBelowAutograd*>(self)->guard.reset();
+  Py_RETURN_NONE;
+}
+
+static std::array<PyMethodDef, 3> auto_dispatch_below_autograd_methods = {{
+    {"__enter__", auto_dispatch_below_autograd_enter, METH_NOARGS, nullptr},
+    {"__exit__",
+     castPyCFunctionFast(auto_dispatch_below_autograd_exit),
+     METH_FASTCALL,
+     nullptr},
+    {nullptr, nullptr, 0, nullptr},
+}};
+
+static PyTypeObject PyAutoDispatchBelowAutogradType = {
+    PyVarObject_HEAD_INIT(nullptr, 0)
+};
 
 // A small RAII guard that lets you explicitly *remove* a key from the TLS
 // exclude set.
@@ -1492,6 +1732,19 @@ void initDispatchBindings(PyObject* module) {
   PyObjectRedispatchFuncType.tp_vectorcall_offset =
       offsetof(PyObjectRedispatchFunc, vectorcall);
   TORCH_CHECK_PYTHON(PyType_Ready(&PyObjectRedispatchFuncType) >= 0);
+
+  PyAutoDispatchBelowAutogradType.tp_name =
+      "torch._C._AutoDispatchBelowAutograd";
+  PyAutoDispatchBelowAutogradType.tp_basicsize =
+      sizeof(PyAutoDispatchBelowAutograd);
+  PyAutoDispatchBelowAutogradType.tp_flags = Py_TPFLAGS_DEFAULT;
+  PyAutoDispatchBelowAutogradType.tp_new = auto_dispatch_below_autograd_new;
+  PyAutoDispatchBelowAutogradType.tp_dealloc =
+      auto_dispatch_below_autograd_dealloc;
+  PyAutoDispatchBelowAutogradType.tp_methods =
+      auto_dispatch_below_autograd_methods.data();
+  TORCH_CHECK_PYTHON(
+      PyModule_AddType(module, &PyAutoDispatchBelowAutogradType) >= 0);
 
   py::class_<c10::OperatorHandle>(m, "_DispatchOperatorHandle")
       .def("schema", &c10::OperatorHandle::schema)
@@ -1763,7 +2016,25 @@ void initDispatchBindings(PyObject* module) {
             END_HANDLE_TH_ERRORS_PYBIND
           },
           "",
-          py::arg("name"));
+          py::arg("name"))
+      .def(
+          "register_mutation_version_bump",
+          [](const py::object& self,
+             const char* name,
+             std::vector<size_t> mutated_args) {
+            HANDLE_TH_ERRORS
+            auto& lib = self.cast<torch::Library&>();
+            lib.impl(
+                name,
+                c10::DispatchKey::ADInplaceOrView,
+                torch::CppFunction::makeFromBoxedFunctor(
+                    std::make_unique<MutationVersionBumpKernel>(
+                        std::move(mutated_args))));
+            END_HANDLE_TH_ERRORS_PYBIND
+          },
+          "",
+          py::arg("name"),
+          py::arg("mutated_args"));
 
   m.def(
       "_dispatch_library",
@@ -2209,8 +2480,6 @@ void initDispatchBindings(PyObject* module) {
   py_context_manager<SetExcludeDispatchKeyGuard, c10::DispatchKey, bool>(
       m, "_SetExcludeDispatchKeyGuard");
 
-  py_context_manager_DEPRECATED<at::AutoDispatchBelowAutograd>(
-      m, "_AutoDispatchBelowAutograd");
   py_context_manager<at::AutoDispatchBelowADInplaceOrView>(
       m, "_AutoDispatchBelowADInplaceOrView");
 
