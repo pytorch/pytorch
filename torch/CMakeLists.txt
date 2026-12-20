@@ -301,6 +301,16 @@ endif()
 torch_sort_sources_by_size(TORCH_PYTHON_SRCS)
 add_library(torch_python SHARED ${TORCH_PYTHON_SRCS})
 torch_compile_options(torch_python)  # see cmake/public/utils.cmake
+if(USE_UNITY_BUILD)
+  torch_unity_skip_unbatchable(torch_python
+    PATH_REGEX "/generated/"
+    # A macro defined before the includes (e.g. PYBIND11_DETAILED_ERROR_MESSAGES) would change
+    # the layout of types from headers shared with the rest of the batch.
+    CONTENT_REGEX "^using namespace |#include <ATen/functorch/|^#define (PYBIND11_|Py_BUILD_CORE)"
+    EXPLICIT
+      torch/csrc/utils/tensor_numpy.cpp)  # owns the numpy C-API table, numpy_stub.h is include-once
+  torch_enable_unity_build(torch_python LANGUAGES CXX)
+endif()
 torch_optimize_layout_if_enabled(
   torch_python
   "libtorch_python-${Python_SOABI}.yaml")

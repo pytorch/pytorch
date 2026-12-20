@@ -596,6 +596,11 @@ endfunction()
 # listing big (slow) sources first avoids a serial tail at the end of the build.
 # Sources that do not exist at configure time (generated) are placed last.
 function(torch_sort_sources_by_size list_var)
+  # Unity batches follow source order; keep it stable so a batch changes only
+  # when one of its sources does.
+  if(USE_UNITY_BUILD)
+    return()
+  endif()
   set(keyed)
   foreach(src IN LISTS ${list_var})
     cmake_path(ABSOLUTE_PATH src BASE_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}" OUTPUT_VARIABLE abs_src)
