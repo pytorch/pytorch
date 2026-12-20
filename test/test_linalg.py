@@ -6404,7 +6404,7 @@ class TestLinalgDevice(_TestLinalgMixin, TestCase):
             P, L, U = torch.lu_unpack(LU, pivots)
             torch.testing.assert_close(P @ L @ U, A, rtol=0, atol={atol})
         """)
-        result = subprocess.run([sys.executable, "-c", script], capture_output=True, text=True)
+        result = subprocess.run([sys.executable, "-c", script], capture_output=True, text=True, timeout=300)
         self.assertEqual(result.returncode, 0, msg=result.stderr)
 
     @precisionOverride({torch.float32: 1e-2, torch.complex64: 1e-2})
