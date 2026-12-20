@@ -196,11 +196,13 @@ TEST_F(XpuptiActivityHandlersTest, CommunicationActivityFields) {
   EXPECT_EQ(
       activity.getMetadataValue(XpuMetadataFields::kCommunicatorId),
       std::optional<uint64_t>{99});
+  EXPECT_EQ(activity.getMetadataValue("Send bytes"), "4096");
   EXPECT_EQ(
-      activity.getMetadataValue(XpuMetadataFields::kSendSize),
+      activity.getMetadataValue(XpuMetadataFields::kSendBytes),
       std::optional<uint64_t>{4096});
+  EXPECT_EQ(activity.getMetadataValue("Recv bytes"), "2048");
   EXPECT_EQ(
-      activity.getMetadataValue(XpuMetadataFields::kRecvSize),
+      activity.getMetadataValue(XpuMetadataFields::kRecvBytes),
       std::optional<uint64_t>{2048});
 }
 

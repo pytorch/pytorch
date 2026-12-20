@@ -433,9 +433,10 @@ void XpuptiActivityProfilerSession::handleCommunicationActivity(
       XpuFields::kCommunicatorId,
       static_cast<uint64_t>(activity_record._communicator_id));
   comms_activity.addMetadata(
-      XpuFields::kSendSize, static_cast<uint64_t>(activity_record._send_size));
+      XpuFields::kSendBytes, static_cast<uint64_t>(activity_record._send_size));
+  // 0 means not reported: oneCCL does not pass the receive size to PTI yet.
   comms_activity.addMetadata(
-      XpuFields::kRecvSize, static_cast<uint64_t>(activity_record._recv_size));
+      XpuFields::kRecvBytes, static_cast<uint64_t>(activity_record._recv_size));
 
   if (outOfRange(&comms_activity)) {
     traceBuffer_.span.opCount -= 1;
