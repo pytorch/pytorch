@@ -48,6 +48,8 @@ jobs:
       ci-docker-prefix: ${{ needs.get-label-type.outputs.ci-docker-prefix }}
       cuda-arch-list: '10.0'
       # config: "smoke_gb300" is an alias that runs test_python_smoke_b200() in .ci/pytorch/test.sh
+      # config: "distributed" runs the multi-GPU distributed tests (test_distributed multigpu) on the
+      # 4-GPU GB300 runner. The single-GPU distributed tests run in the "default" shards.
       test-matrix: |
         { include: [
           { config: "smoke_gb300", shard: 1, num_shards: 1, runner: "nv-l-arm64grace-16-200-gb300" },
@@ -66,6 +68,10 @@ jobs:
           { config: "default", shard: 13, num_shards: 14, runner: "nv-l-arm64grace-16-200-gb300" },
           { config: "default", shard: 14, num_shards: 14, runner: "nv-l-arm64grace-16-200-gb300" },
           { config: "gb300_cutlass_backend", shard: 1, num_shards: 1, runner: "nv-l-arm64grace-16-200-gb300" },
+          { config: "distributed", shard: 1, num_shards: 4, runner: "nv-l-arm64grace-64-850-gb300-4" },
+          { config: "distributed", shard: 2, num_shards: 4, runner: "nv-l-arm64grace-64-850-gb300-4" },
+          { config: "distributed", shard: 3, num_shards: 4, runner: "nv-l-arm64grace-64-850-gb300-4" },
+          { config: "distributed", shard: 4, num_shards: 4, runner: "nv-l-arm64grace-64-850-gb300-4" },
         ]}
       python-version: "3.12"
       compiler: gcc13
