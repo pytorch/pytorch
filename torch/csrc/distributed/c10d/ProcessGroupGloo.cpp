@@ -1619,6 +1619,13 @@ bool canUseNativeReduceScatter(
       canUseNativeReduceScatter(input.numel(), output);
 }
 
+at::Tensor cloneReduceScatterInput(const at::Tensor& input) {
+  if (input.layout() == at::kStrided) {
+    return input.clone(at::MemoryFormat::Contiguous);
+  }
+  return input.clone();
+}
+
 } // namespace
 
 c10::intrusive_ptr<Work> ProcessGroupGloo::reduce_scatter_single(
@@ -1655,7 +1662,7 @@ c10::intrusive_ptr<Work> ProcessGroupGloo::reduce_scatter_single_coalesced(
   std::vector<at::Tensor> buffers;
   buffers.reserve(inputTensors.size());
   for (const auto& input : inputTensors) {
-    buffers.push_back(input.clone(at::MemoryFormat::Contiguous));
+    buffers.push_back(cloneReduceScatterInput(input));
   }
 
   std::vector<uint32_t> tags;

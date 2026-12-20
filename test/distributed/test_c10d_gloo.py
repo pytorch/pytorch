@@ -338,6 +338,41 @@ class ProcessGroupGlooTest(MultiProcessTestCase):
         return opts
 
     @requires_gloo()
+    def test_reduce_scatter_single_sparse_input_fallback(self):
+        store = c10d.FileStore(self.file_name, self.world_size)
+        opts = self.opts(group_name="sparse-fallback")
+        pg = self._create_process_group_gloo(store, self.rank, self.world_size, opts)
+
+        ws = self.world_size
+        chunk_size = 3
+        dense_input = (
+            torch.arange(ws * chunk_size, dtype=torch.float32)
+            + 10 * self.rank
+        )
+        if self.rank == 0:
+            indices = torch.arange(ws * chunk_size).unsqueeze(0)
+            input = torch.sparse_coo_tensor(
+                indices,
+                dense_input,
+                (ws * chunk_size,),
+                dtype=torch.float32,
+            )
+        else:
+            input = dense_input
+        output = torch.empty(chunk_size, dtype=torch.float32)
+
+        pg.reduce_scatter_single(output, input).wait()
+
+        expected = torch.zeros(ws * chunk_size, dtype=torch.float32)
+        for source_rank in range(ws):
+            expected += (
+                torch.arange(ws * chunk_size, dtype=torch.float32)
+                + 10 * source_rank
+            )
+        expected = expected.chunk(ws)[self.rank]
+        self.assertTrue(torch.equal(output, expected))
+
+    @requires_gloo()
     def test_multi_device_constructor(self):
         store = c10d.FileStore(self.file_name, self.world_size)
         opts = c10d.ProcessGroupGloo._Options()
@@ -1192,7 +1227,7 @@ class ProcessGroupGlooTest(MultiProcessTestCase):
         )
 
         ws = self.world_size
-        # More than two 1 MiB segments per rank, with a non-zero remainder.
+        # More than two 4 MiB segments per rank, with a non-zero remainder.
         chunk_size = 2 * (4 * 1024 * 1024 // 4) + 7
         input = (
             torch.arange(ws * chunk_size, dtype=torch.float32)

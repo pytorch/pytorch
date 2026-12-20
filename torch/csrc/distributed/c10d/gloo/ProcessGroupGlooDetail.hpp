@@ -448,10 +448,13 @@ class AsyncReduceScatterWork : public ProcessGroupGloo::AsyncWork {
       }
     } else if (mode == Mode::Single) {
       for (const auto index : c10::irange(inputs.size())) {
-        runFallbackAllreduce(inputs[index], tags[index + 1]);
+        auto fallbackInput = inputs[index].layout() == at::kStrided
+            ? inputs[index]
+            : inputs[index].to_dense();
+        runFallbackAllreduce(fallbackInput, tags[index + 1]);
         const auto chunkSize = static_cast<size_t>(outputs[index].size(0));
         outputs[index].copy_(
-            inputs[index].narrow(0, context_->rank * chunkSize, chunkSize));
+            fallbackInput.narrow(0, context_->rank * chunkSize, chunkSize));
       }
     } else {
       std::vector<at::Tensor> buffers;

@@ -43,10 +43,16 @@ Additional hardening includes a named `kReduceScatterSlotPrefix`, input cloning 
 asynchronous immutability, complex SUM/AVG support, and fallback behavior for unsupported
 CPU layouts, empty tensors, CUDA tensors, and mixed-shape list inputs.
 
+The fallback path also snapshots non-strided inputs without requesting a contiguous
+memory format. If the collective preflight rejects the native path, non-strided inputs are
+materialized as dense tensors before the fallback allreduce. This allows a rank with a
+sparse input to participate in the eligibility agreement and prevents its peers from
+waiting in the preflight collective.
+
 ## Validation
 
 - `test/distributed/test_c10d_gloo.py -k test_reduce_scatter`
-- Result: 34 tests passed in 103.555 seconds.
+- Result: 36 tests passed in 119.588 seconds.
 - Coverage includes single-tensor, list, coalesced, multidimensional, segmented,
   concurrent, low-precision, complex SUM/AVG, reduction-op, bitwise, non-power-of-two,
   two-rank, and timeout/error paths.
@@ -120,6 +126,7 @@ Benchmark settings:
 | 8 | 4 | 16 MiB | 11.526 ms | 15.853 ms | 16.510 ms | 1.38x | 1.43x |
 | 8 | 4 | 64 MiB | 51.144 ms | 64.267 ms | 70.080 ms | 1.26x | 1.37x |
 
-The 4 MiB segment cap was selected after comparing smaller and larger segment sizes.
-It provides a better overall local-socket compromise than 1 MiB, while avoiding the
-regressions seen with 8 MiB in some two-rank 16 MiB cases.
+The 4 MiB segment cap was selected from local tuning experiments. These benchmark
+results show improved loopback medians in most measured configurations, not an
+unconditional speedup; additional multi-node and transport-specific data is still needed
+for a broader upstream performance conclusion.
