@@ -199,7 +199,6 @@ class TestInductorConjNegGeneric(TestCase):
             for case_name, fn_unr, ins_unr in (
                 ("histc_pointwise", lambda a: torch.histc(a + 1.0, bins=4), (x,)),
                 ("rfft_pointwise", lambda a: torch.fft.rfft(a + 1.0), (x,)),
-                ("neg_mul_pointwise", lambda a, b: a * (b + 1.0), (nx, x)),
             ):
                 with self.subTest(case=case_name), FakeTensorMode() as fm:
                     fins = [fm.from_tensor(t) for t in ins_unr]
@@ -210,6 +209,24 @@ class TestInductorConjNegGeneric(TestCase):
                     self.assertTrue(
                         any(isinstance(b, ir.FallbackKernel) for b in gl_u.buffers)
                     )
+            with self.subTest(case="neg_mul_pointwise"), FakeTensorMode() as fm:
+                fnx, fx = fm.from_tensor(nx), fm.from_tensor(x)
+                g_u = Graph()
+                p_nx, p_x = g_u.placeholder("nx"), g_u.placeholder("x")
+                p_nx.meta["val"], p_x.meta["val"] = fnx, fx
+                n_add = g_u.call_function(aten.add.Tensor, (p_x, 1.0))
+                n_add.meta["val"] = aten.add.Tensor(fx, 1.0)
+                n_mul = g_u.call_function(aten.mul.Tensor, (p_nx, n_add))
+                n_mul.meta["val"] = aten.mul.Tensor(fnx, n_add.meta["val"])
+                g_u.output((n_mul,))
+                gl_u = _lower_only(fm, GraphModule({}, g_u), [fnx, fx])
+                self.assertTrue(
+                    any(
+                        isinstance(b, ir.FallbackKernel)
+                        and b.op_overload is aten.mul.Tensor
+                        for b in gl_u.buffers
+                    )
+                )
 
             # Escaping in-graph _neg_view (returning view or feeding as_strided)
             # falls back to preserve is_neg and storage_offset, and as_strided
@@ -279,13 +296,14 @@ class TestInductorConjNegGeneric(TestCase):
                         off = (
                             shape_env.create_symintnode(
                                 shape_env.create_symbol(
-                                    1, source=ConstantSource("off")
+                                    2, source=ConstantSource("off")
                                 ),
-                                hint=1,
+                                hint=2,
                             )
                             if sym_kind == "backed"
                             else shape_env.create_unbacked_symint()
                         )
+                        self.assertIsInstance(off, torch.SymInt)
                         sliced = base.as_strided((4,), (1,), off)
                         g_sym = Graph()
                         p_s = g_sym.placeholder("s")
@@ -304,12 +322,13 @@ class TestInductorConjNegGeneric(TestCase):
                                 ),
                                 [(list, 0)],
                             )
+                            guards_before = len(shape_env.guards)
                             self.assertTrue(
                                 _as_strided_on_offset_extern(
                                     n_as, (ir.TensorBox.create(fb_stub),)
                                 )
                             )
-                    self.assertEqual(len(shape_env.guards), 0)
+                            self.assertEqual(len(shape_env.guards), guards_before)
 
             # lift_fresh_copy & view_as_complex preserve their upstream non-fallback
             # path for plain inputs, falling back only when the IR input carries bits.
@@ -559,7 +578,7 @@ class TestInductorConjNegGeneric(TestCase):
                             )
                         )
 
-                # cond._merge_output rejects mismatched is_neg with a .resolve_neg() hint
+                # cond._merge_output rejects mismatched is_neg with a .resolve_conj()/.clone() hint
                 # and preserves is_neg and common nonzero storage_offset on matching branches.
                 from torch._higher_order_ops.cond import _merge_output
 
@@ -567,7 +586,7 @@ class TestInductorConjNegGeneric(TestCase):
                     fa6 = fm_m.from_tensor(torch.arange(6.0))
                     neg_s = fa6[1:]._neg_view()
                     pln_s = fa6[1:]
-                    with self.assertRaisesRegex(RuntimeError, "resolve_neg"):
+                    with self.assertRaisesRegex(RuntimeError, "resolve_conj.*clone"):
                         _merge_output(neg_s, pln_s, fm_m)
                     merged = _merge_output(neg_s, fa6[1:]._neg_view(), fm_m)
                     self.assertTrue(merged.is_neg())
@@ -803,29 +822,33 @@ class TestInductorConjNeg(TestCase):
             (aten._conj.default, z_in, aten.sub.Tensor, 0.0, True),
             (aten._conj.default, z_in, aten.div.Tensor, 1.0, True),
         ):
-            with self.subTest(vop=str(vop), op=str(op)), FakeTensorMode() as fm:
-                fx_t = fm.from_tensor(base_t)
-                g = Graph()
-                p = g.placeholder("t")
-                p.meta["val"] = fx_t
-                v = g.call_function(vop, (p,))
-                v.meta["val"] = vop(fx_t)
-                cur = g.call_function(op, (v, s))
-                cur.meta["val"] = op(v.meta["val"], s)
-                if imag:
-                    cur = g.call_function(aten.imag.default, (cur,))
-                    cur.meta["val"] = aten.imag.default(cur.args[0].meta["val"])
-                n2 = g.call_function(aten.mul.Tensor, (cur, 3.0))
-                n2.meta["val"] = aten.mul.Tensor(cur.meta["val"], 3.0)
-                g.output((n2,))
-                gm = GraphModule({}, g)
-                constant_fold_uniform_value(gm)
+            with self.subTest(vop=str(vop), op=str(op)):
+                with FakeTensorMode() as fm:
+                    fx_t = fm.from_tensor(base_t)
+                    g = Graph()
+                    p = g.placeholder("t")
+                    p.meta["val"] = fx_t
+                    v = g.call_function(vop, (p,))
+                    v.meta["val"] = vop(fx_t)
+                    cur = g.call_function(op, (v, s))
+                    cur.meta["val"] = op(v.meta["val"], s)
+                    if imag:
+                        cur = g.call_function(aten.imag.default, (cur,))
+                        cur.meta["val"] = aten.imag.default(cur.args[0].meta["val"])
+                    n2 = g.call_function(aten.mul.Tensor, (cur, 3.0))
+                    n2.meta["val"] = aten.mul.Tensor(cur.meta["val"], 3.0)
+                    g.output((n2,))
+                    gm = GraphModule({}, g)
+                    constant_fold_uniform_value(gm)
+                    self.assertEqual(
+                        (v.meta["val"].is_conj(), v.meta["val"].is_neg()),
+                        (imag, not imag),
+                    )
+                    _, compiled = _lower_and_compile(fm, gm, [fx_t])
+                mid = op(vop(base_t), s)
                 self.assertEqual(
-                    (v.meta["val"].is_conj(), v.meta["val"].is_neg()), (imag, not imag)
+                    compiled([base_t])[0], (mid.imag if imag else mid) * 3.0
                 )
-                _, compiled = _lower_and_compile(fm, gm, [fx_t])
-            mid = op(vop(base_t), s)
-            self.assertEqual(compiled([base_t])[0], (mid.imag if imag else mid) * 3.0)
 
         # End-to-end Switch with matching is_neg=True branches and stale outer FX meta
         # must still produce the negated value for downstream consumers.

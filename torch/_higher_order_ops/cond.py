@@ -512,8 +512,8 @@ def _merge_output(
         lambda: (
             "When merging two branches' output in torch.cond, "
             f"expected same is_neg but got {a.is_neg()} and {b.is_neg()}. "
-            "Consider calling .resolve_neg() on the branch output "
-            "(or before slicing/viewing to keep storage_offset matching)."
+            "Consider calling .resolve_conj() before .imag, or .clone() on "
+            "both branches (.resolve_neg() on one branch resets storage_offset to 0)."
         ),
     )
     # NYI
