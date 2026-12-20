@@ -172,6 +172,16 @@ class TestSqConcat(torch._dynamo.test_case.TestCase):
     def test_tuple_concat_chained(self):
         self.assertEqual((1,) + (2,) + (3,), (1, 2, 3))
 
+    @make_dynamo_test
+    def test_tuple_concat_empty_identity(self):
+        # tuple_concat returns an exact tuple operand when the other one is empty.
+        a, empty = (1, 2), ()
+        self.assertIs(a + empty, a)
+        self.assertIs(empty + a, a)
+        u = UserDefinedTuple(a)
+        self.assertIsNot(u + empty, u)
+        self.assertIs(type(u + empty), tuple)
+
     # --- String concatenation (via ConstantVariable) ---
 
     @make_dynamo_test
@@ -915,6 +925,31 @@ class TestSqRepeat(torch._dynamo.test_case.TestCase):
         self.assertEqual(list(a), [1, 1, 1])
         self.assertIs(type(a), UserDefinedList)
         self.assertIs(a, b)
+
+
+class TestSubscript(torch._dynamo.test_case.TestCase):
+    """Tests for mp_subscript ([]) on lists and tuples."""
+
+    def setUp(self):
+        super().setUp()
+        self._u_prev = torch._dynamo.config.enable_trace_unittest
+        torch._dynamo.config.enable_trace_unittest = True
+
+    def tearDown(self):
+        super().tearDown()
+        torch._dynamo.config.enable_trace_unittest = self._u_prev
+
+    @make_dynamo_test
+    def test_list_index_out_of_range(self):
+        for lst in ([1, 2], UserDefinedList([1, 2])):
+            with self.assertRaisesRegex(IndexError, "^list index out of range$"):
+                lst[5]
+
+    @make_dynamo_test
+    def test_tuple_index_out_of_range(self):
+        for t in ((1, 2), UserDefinedTuple((1, 2)), torch.Size([1, 2])):
+            with self.assertRaisesRegex(IndexError, "^tuple index out of range$"):
+                t[5]
 
 
 # ---------------------------------------------------------------------------

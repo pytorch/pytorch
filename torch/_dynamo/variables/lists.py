@@ -197,6 +197,11 @@ class BaseListVariable(VariableTracker):
     def as_proxy(self) -> Any:
         return self.python_type()(self._as_proxy())
 
+    def _seq_type_name(self) -> str:
+        # list_subscript and tuplesubscript name the C type, not a subclass
+        # (torch.Size()[5] says "tuple index out of range").
+        return "tuple" if pytuple_check(self) else "list"
+
     def getitem_const(
         self, tx: "InstructionTranslatorBase", arg: VariableTracker
     ) -> VariableTracker:
@@ -205,9 +210,8 @@ class BaseListVariable(VariableTracker):
             try:
                 return self.items[index]
             except IndexError:
-                raise_observed_exception(
-                    IndexError, tx, args=["list index out of range"]
-                )
+                msg = f"{self._seq_type_name()} index out of range"
+                raise_observed_exception(IndexError, tx, args=[msg])
         elif pyslice_check(arg):
             index = arg.as_index_slice(tx)
             if index.step == 0:
@@ -352,15 +356,12 @@ class BaseListVariable(VariableTracker):
         # tuple_item: https://github.com/python/cpython/blob/62a6e898e01/Objects/tupleobject.c#L421-L430
         # CPython's sq_item takes Py_ssize_t (already int from generic_getitem's
         # nb_index_impl).  Unlike mp_subscript, sq_item never handles slices.
+        # No negative index here: PySequence_GetItem adds the length first.
         index = key.as_python_constant()
-        try:
-            return self.items[index]
-        except IndexError:
-            raise_observed_exception(
-                IndexError,
-                tx,
-                args=[f"{self.python_type_name()} index out of range"],
-            )
+        if not 0 <= index < len(self.items):
+            msg = f"{self._seq_type_name()} index out of range"
+            raise_observed_exception(IndexError, tx, args=[msg])
+        return self.items[index]
 
     def sq_repeat_impl(
         self,
@@ -2109,9 +2110,11 @@ class TupleVariable(BaseListVariable):  # noqa: RVT001
                 f"can only concatenate tuple (not '{other.python_type_name()}') to tuple",
             )
 
-        return TupleVariable(
-            self.items + unpack_iterable(tx, other), mutation_type=ValueMutationNew()
-        )
+        right = unpack_iterable(tx, other)
+        if not right and pytuple_checkexact(self):
+            return self
+
+        return TupleVariable(self.items + right, mutation_type=ValueMutationNew())
 
     def tp_hash_impl(self, tx: "InstructionTranslatorBase") -> tuple[int, bool]:
         # CPython tuplehash: https://github.com/python/cpython/blob/e76aa128fe/Objects/tupleobject.c#L321
@@ -3378,7 +3381,11 @@ class SizeVariable(TupleVariable):  # noqa: RVT001
                 raise AssertionError(
                     f"index must be int or SymInt, got {type(index).__name__}"
                 )
-            return self.items[index]
+            try:
+                return self.items[index]
+            except IndexError:
+                msg = "tuple index out of range"
+                raise_observed_exception(IndexError, tx, args=[msg])
 
     def sq_concat_impl(
         self, tx: "InstructionTranslatorBase", other: VariableTracker
