@@ -117,6 +117,7 @@
 #include <torch/csrc/utils/tensor_qschemes.h>
 #include <torch/csrc/utils/verbose.h>
 
+// CI timing experiment 20261219-r3-csrc-pull; not for landing.
 #include <ATen/native/transformers/sdp_utils_cpp.h>
 #include <torch/csrc/profiler/combined_traceback.h>
 #include <torch/csrc/profiler/kineto_client_interface.h>
