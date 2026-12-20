@@ -1648,9 +1648,9 @@ class DeviceCachingAllocator {
   // tracks which pools should not split a segment
   ska::flat_hash_set<MempoolId_t, MempoolIdHash> no_split_pools;
 
-  // Map of blocks whose freeing is deferred until after CUDA graph capture.
+  // Blocks awaiting safe reuse during capture or freeing after capture ends.
   //   - Key: Block* to be freed.
-  //   - Value: List of "empty nodes" inserted as free markers during capture.
+  //   - Value: Existing stream frontier nodes recorded as free markers.
   //     If the vector is empty, the block must always be deferred until capture
   //     ends.
   ska::flat_hash_map<Block*, std::vector<cudaGraphNode_t>> deferred_blocks;
@@ -2543,6 +2543,7 @@ class DeviceCachingAllocator {
   struct CaptureInfo {
     cudaGraph_t graph{};
     CaptureId_t capture_id{0};
+    // The queried stream's capture dependency frontier, not all graph leaves.
     const cudaGraphNode_t* terminals{nullptr};
     size_t num_terminals{0};
     cudaStreamCaptureStatus status{cudaStreamCaptureStatusNone};
@@ -2571,10 +2572,10 @@ class DeviceCachingAllocator {
     return info;
   }
 
-  // Record "free marker" of the CUDA graph for all streams that
-  // have used the block, including the allocation stream. These nodes mark the
-  // last use of the block in the capture graph. Returns a vector of the
-  // inserted nodes, or an empty vector if any stream is not capturing.
+  // Record existing capture frontier nodes as free markers for all streams
+  // that have used the block, including the allocation stream. These nodes
+  // follow all uses of the block on their respective streams. Returns a vector
+  // of the recorded nodes, or an empty vector if any stream is not capturing.
   std::vector<cudaGraphNode_t> record_free_markers(Block* block) {
     // Is is possible to have the same marker recorded multiple times, so we use
     // a set to avoid duplicates
@@ -2620,8 +2621,8 @@ class DeviceCachingAllocator {
     return std::vector<cudaGraphNode_t>(markers.begin(), markers.end());
   }
 
-  // Returns the set of "reusable" free markers in the current
-  // CUDA graph capture. A free marker is considered reusable if it is an
+  // Updates visited with the current stream's capture frontier and its
+  // ancestors. A free marker is considered reusable if it is an
   // ancestor of at least one current terminal node, or is itself a terminal.
   // New work on this stream depends on all current terminals, so it will occur
   // after the free marker, making it safe to reuse.
@@ -2697,8 +2698,8 @@ class DeviceCachingAllocator {
       cudaStream_t stream) {
     auto info = stream_get_capture_info(stream);
 
-    // If there are no reusable empty nodes (e.g., not currently capturing),
-    // there is nothing to do.
+    // Without an active capture and a nonempty stream dependency frontier,
+    // there is nothing to traverse.
     if (info.status == cudaStreamCaptureStatusNone || info.num_terminals == 0) {
       return;
     }
