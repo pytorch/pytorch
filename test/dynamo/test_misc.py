@@ -21641,6 +21641,13 @@ def forward(self, L_x_ : torch.Tensor):
         class MyFloat(float):
             pass
 
+        class MyComplex(complex):
+            pass
+
+        class NewInt(int):
+            def __new__(cls, *args, **kwargs):
+                return super().__new__(cls, *args, **kwargs)
+
         class WithStr:
             def __str__(self):
                 return "abc"
@@ -21660,7 +21667,15 @@ def forward(self, L_x_ : torch.Tensor):
                 MyInt("10", base=2),
                 MyInt(WithIndex()),
                 MyFloat(WithFloat()),
+                MyComplex("1+2j"),
+                int.__new__(MyInt, "10", base=2),
+                int.__new__(MyInt, WithIndex()),
+                NewInt("10", base=2),
             ]
+            try:
+                MyInt("abc")
+            except ValueError as e:
+                values.append(str(e))
             return x + 1, [(v, type(v)) for v in values]
 
         x = torch.ones(3)
