@@ -23,6 +23,7 @@ from .heuristics.template.triton import (
     CPUConfigHeuristic,
     CUDAConfigHeuristic,
     FlexAttentionConfigContext,
+    FlexDecodeConfigContext,
     IS_ROCM,
     MTIAConfigHeuristic,
     ROCmConfigHeuristic,
@@ -272,6 +273,21 @@ class InductorChoices:
     ) -> list[Any]:
         flex_heuristics = self.get_config_heuristics(device_type)
         return flex_heuristics.get_flex_decode_configs(head_dim, dtype)
+
+    def refine_flex_decode_configs(
+        self, configs: list[Any], context: FlexDecodeConfigContext
+    ) -> list[Any]:
+        """Return the decode configs to use, given the tile and grid they run.
+
+        Only the stock pool is refined: when the active handler overrides
+        ``get_flex_decode_configs``, its pool is returned unchanged.
+        """
+        handler = V.choices
+        lookup = getattr(handler.get_flex_decode_configs, "__func__", None)
+        if lookup is not _STOCK_FLEX_DECODE_CONFIGS:
+            return configs
+        flex_heuristics = handler.get_config_heuristics(context.device.type)
+        return flex_heuristics.refine_flex_decode_configs(configs, context)
 
     def append_flex_attention_choices(
         self,
@@ -1097,6 +1113,7 @@ class InductorChoices:
 
 
 _STOCK_FLEX_ATTENTION_FWD_CONFIGS = InductorChoices.get_flex_attention_fwd_configs
+_STOCK_FLEX_DECODE_CONFIGS = InductorChoices.get_flex_decode_configs
 
 InductorChoicesFactory: typing.TypeAlias = typing.Callable[[], InductorChoices]
 InductorChoicesFactoryConfig: typing.TypeAlias = InductorChoicesFactory | None

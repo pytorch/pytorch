@@ -279,11 +279,6 @@ def create_flex_decoding_kernel(*args, out_dtype: torch.dtype, **kwargs):
     freeze_irnodes(score_mod_other_buffers)
     freeze_irnodes(mask_mod_other_buffers)
 
-    choices: list[Any] = []
-    dtype = key.get_dtype()
-    head_dim = V.graph.sizevars.guard_int(key.get_size()[-1])
-    configs = V.choices.get_flex_decode_configs(head_dim, dtype, device.type)
-
     # TODO: fix autotuning.
 
     kernel_options.setdefault("SM_SCALE", scale)
@@ -342,6 +337,26 @@ def create_flex_decoding_kernel(*args, out_dtype: torch.dtype, **kwargs):
             )
         ),
     )
+
+    choices: list[Any] = []
+    dtype = key.get_dtype()
+    head_dim = V.graph.sizevars.guard_int(key.get_size()[-1])
+    unrefined_configs = V.choices.get_flex_decode_configs(head_dim, dtype, device.type)
+    # Not a top-level import: the heuristics module imports kernel templates,
+    # and importing the kernel package imports this module.
+    from ...heuristics.template.triton import FlexDecodeConfigContext
+
+    hint = V.graph.sizevars.optimization_hint
+    block_m = kernel_options.get("fwd_BLOCK_M", kernel_options["BLOCK_M"])
+    num_q_tiles = ceildiv(hint(seq_len_q) * gqa_shared_heads, block_m)
+    context = FlexDecodeConfigContext(
+        head_dim=head_dim,
+        dtype=dtype,
+        block_m=block_m,
+        num_ctas=num_q_tiles * hint(B * Hkv) * MAX_SPLIT_KV,
+        device=device,
+    )
+    configs = V.choices.refine_flex_decode_configs(unrefined_configs, context)
 
     query = ir.ExternKernel.realize_input(query)
     # Decide the layout before reading strides: the as_strided view below bakes them in.
