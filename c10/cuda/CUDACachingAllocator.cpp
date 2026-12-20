@@ -2573,9 +2573,10 @@ class DeviceCachingAllocator {
   }
 
   // Record existing capture frontier nodes as free markers for all streams
-  // that have used the block, including the allocation stream. These nodes
-  // follow all uses of the block on their respective streams. Returns a vector
-  // of the recorded nodes, or an empty vector if any stream is not capturing.
+  // that have used the block, including the allocation stream. These nodes are
+  // or follow final captured uses of the block on their respective streams.
+  // Returns a vector of the recorded nodes, or an empty vector if any stream is
+  // not capturing.
   std::vector<cudaGraphNode_t> record_free_markers(Block* block) {
     // Is is possible to have the same marker recorded multiple times, so we use
     // a set to avoid duplicates
@@ -5166,7 +5167,7 @@ class DeviceCachingAllocator {
   void insert_events_deferred_until_no_capture(
       const std::shared_ptr<GatheredContext>& context) {
     if (!deferred_blocks.empty()) [[unlikely]] {
-      for (auto& [block, inserted_empty_nodes] : deferred_blocks) {
+      for (auto& [block, markers] : deferred_blocks) {
         TORCH_INTERNAL_ASSERT(!block->stream_uses.empty());
         // only streams recorded before cudagraph will be used to insert events
         // since we know all streams recorded during cudagraph must have
