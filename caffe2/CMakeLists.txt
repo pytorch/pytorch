@@ -9,6 +9,7 @@ endif()
 
 # ---[ Generate and install header and cpp files
 include(../cmake/Codegen.cmake)
+include(../cmake/UnityBuild.cmake)
 
 # Debug messages - if you want to get a list of source files and examine
 # target information, enable the following by -DPRINT_CMAKE_DEBUG_INFO=ON.
@@ -922,6 +923,19 @@ set_property(SOURCE ${ATen_CORE_SRCS} APPEND
 set_property(SOURCE ${ATen_ATTENTION_KERNEL_SRCS} APPEND
     PROPERTY COMPILE_DEFINITIONS "TORCH_ASSERT_NO_OPERATORS")
 
+if(USE_UNITY_BUILD)
+  # functorch and the legacy vmap headers declare the same names in at:: and at::functorch.
+  # The CPU-capability kernels carry per-source flags, so CMake never batches them.
+  torch_unity_skip_unbatchable(torch_cpu
+    PATH_REGEX "/aten/src/ATen/functorch/|/generated/"
+    CONTENT_REGEX "^using namespace |#include <ATen/functorch/"
+    EXPLICIT
+      caffe2/utils/proto_wrap.cc  # protobuf headers are sensitive to include order
+      aten/src/ATen/native/BlasKernel.cpp  # dot_impl specializations must precede their uses
+      torch/csrc/jit/serialization/flatbuffer_serializer.cpp)  # #errors once any flatbuffers header was seen
+  torch_enable_unity_build(torch_cpu LANGUAGES CXX)
+endif()
+
 if(USE_MPS)
   enable_language(OBJC OBJCXX)
 endif()
@@ -1051,6 +1065,22 @@ elseif(USE_CUDA)
   # logic here: tools/native_aot/gen_aot_lib.py decides everything and emits this file.
   # OPTIONAL, so a tree that embeds nothing does nothing.
   include("${CMAKE_BINARY_DIR}/native_aot/native_aot.cmake" OPTIONAL)
+
+  if(USE_UNITY_BUILD)
+    # Generated ufunc sources define their op's meta and native classes inline, clashing with
+    # the declarations other sources get from ATen/ops.
+    get_target_property(_cuda_sources torch_cuda SOURCES)
+    foreach(_src ${_cuda_sources})
+      if(_src MATCHES "/UfuncCUDA_[^/]*\\.cu$")
+        set_source_files_properties(${_src} PROPERTIES SKIP_UNITY_BUILD_INCLUSION ON)
+      endif()
+    endforeach()
+    # The attention kernels get this guard from the build; a per-source define keeps them out of batches.
+    set_property(SOURCE ${ATen_ATTENTION_KERNEL_SRCS} PROPERTY COMPILE_DEFINITIONS)
+    # A file-scope using-directive or the functorch headers would change name lookup for later sources.
+    torch_unity_skip_unbatchable(torch_cuda CONTENT_REGEX "^using namespace |#include <ATen/functorch/")
+    torch_enable_unity_build(torch_cuda LANGUAGES CUDA CXX)
+  endif()
 
   if(USE_CUFILE)
     target_link_libraries(torch_cuda PRIVATE torch::cufile)

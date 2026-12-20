@@ -1074,6 +1074,10 @@ Forwarded by prefix (`USE_*` / `BUILD_*`):
 - `USE_CUSPARSELT=0` -- disables the cuSPARSELt build
 - `USE_CUDSS=0` -- disables the cuDSS build
 - `USE_CUFILE=0` -- disables the cuFile build
+- `USE_UNITY_BUILD=1` -- compiles the sources of `torch_cpu`, `torch_cuda` and `torch_python` in
+  batches, one translation unit per batch, which cuts the CPU time of a build by about a third
+  (CUDA needs CMake >= 3.31). A CI job builds this way, so sources of one library must not define
+  the same file-local names
 - `USE_FBGEMM=0` -- disables the FBGEMM build (quantized 8-bit server operators)
 - `USE_MSLK=0` -- disables the MSLK build
 - `USE_KINETO=0` -- disables libkineto profiling
