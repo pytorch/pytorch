@@ -10,7 +10,6 @@
 #include <c10/util/Half.h>
 #include <c10/util/complex.h>
 #include <c10/util/overflows.h>
-#include <c10/util/safe_conv.h>
 
 #include <torch/headeronly/util/TypeCast.h>
 
