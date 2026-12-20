@@ -279,6 +279,11 @@ if [[ "${BUILD_ENVIRONMENT}" != *cuda* && "${BUILD_ENVIRONMENT}" != *-tsan* ]]; 
   export BUILD_STATIC_RUNTIME_BENCHMARK=ON
 fi
 
+# Compile in unity batches, so a name clash between two sources of a library fails CI.
+if [[ "$BUILD_ENVIRONMENT" == *cuda*-clang* ]]; then
+  export USE_UNITY_BUILD=1
+fi
+
 if [[ "$BUILD_ENVIRONMENT" == *-full-debug* ]]; then
   export CMAKE_BUILD_TYPE=Debug
 elif [[ "$BUILD_ENVIRONMENT" == *-debug* ]]; then
