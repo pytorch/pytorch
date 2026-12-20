@@ -47,20 +47,24 @@ All reduce-scatter entry points intentionally reject sparse or other non-strided
 output tensors after a collective eligibility agreement. This is an explicit policy choice
 because silently densifying a sparse tensor could turn a compact representation into a
 very large dense tensor and unexpectedly exhaust memory. Single-tensor and coalesced
-reduce-scatter also require an output with dimension 0.
+reduce-scatter also require dimension 0 on both input and output.
 
 ## Validation
 
 - `test/distributed/test_c10d_gloo.py -k test_reduce_scatter`
-- Result: 50 tests passed in 147.112 seconds.
+- Result: 54 tests passed in 166.901 seconds.
 - Coverage includes single-tensor, list, coalesced, multidimensional, segmented,
   concurrent, low-precision, complex SUM/AVG, reduction-op, bitwise, non-power-of-two,
   two-rank, and timeout/error paths.
 - `git diff --check` passes.
 
-## Benchmark
+## Exploratory Benchmark
 
-Benchmark settings:
+This section records local exploratory timing, not a reproducible upstream benchmark
+artifact. A benchmark script, raw dataset, machine details, affinity, and build
+configuration are still needed before presenting exact performance numbers upstream.
+
+Local run settings:
 
 - CPU-only local-host Gloo build
 - TCP transport over loopback
@@ -126,7 +130,7 @@ Benchmark settings:
 | 8 | 4 | 16 MiB | 11.526 ms | 15.853 ms | 16.510 ms | 1.38x | 1.43x |
 | 8 | 4 | 64 MiB | 51.144 ms | 64.267 ms | 70.080 ms | 1.26x | 1.37x |
 
-The 4 MiB segment cap was selected from local tuning experiments. These benchmark
+The 4 MiB segment cap was selected from local tuning experiments. These exploratory
 results show improved loopback medians in most measured configurations, not an
-unconditional speedup; additional multi-node and transport-specific data is still needed
-for a broader upstream performance conclusion.
+unconditional speedup. Additional multi-node, transport-specific, and reproducible
+benchmark data is still needed for a broader upstream performance conclusion.

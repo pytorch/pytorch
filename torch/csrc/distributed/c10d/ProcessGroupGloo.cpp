@@ -1650,8 +1650,8 @@ c10::intrusive_ptr<Work> ProcessGroupGloo::reduce_scatter_single_coalesced(
   bool useNativeReduceScatter = true;
   for (const auto i : c10::irange(inputTensors.size())) {
     TORCH_CHECK(
-        outputTensors[i].dim() >= 1,
-        "reduce_scatter_single requires an output with dimension 0");
+        inputTensors[i].dim() >= 1 && outputTensors[i].dim() >= 1,
+        "reduce_scatter_single requires dimension 0 on both input and output");
     auto inputShape = inputTensors[i].sizes().vec();
     auto outputShape = outputTensors[i].sizes().vec();
     TORCH_CHECK_EQ(outputTensors[i].dtype(), inputTensors[i].dtype());

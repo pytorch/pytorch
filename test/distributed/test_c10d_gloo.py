@@ -525,7 +525,21 @@ class ProcessGroupGlooTest(MultiProcessTestCase):
         output = torch.scalar_tensor(0.0, dtype=torch.float32)
 
         with self.assertRaisesRegex(
-            RuntimeError, "requires an output with dimension 0"
+            RuntimeError, "requires dimension 0 on both input and output"
+        ):
+            pg.reduce_scatter_single(output, input).wait()
+
+    @requires_gloo()
+    def test_reduce_scatter_single_scalar_input_rejected(self):
+        store = c10d.FileStore(self.file_name, self.world_size)
+        opts = self.opts(group_name="scalar-single-input-reject")
+        pg = self._create_process_group_gloo(store, self.rank, self.world_size, opts)
+
+        input = torch.scalar_tensor(0.0, dtype=torch.float32)
+        output = torch.empty(self.world_size, dtype=torch.float32)
+
+        with self.assertRaisesRegex(
+            RuntimeError, "requires dimension 0 on both input and output"
         ):
             pg.reduce_scatter_single(output, input).wait()
 
@@ -539,7 +553,21 @@ class ProcessGroupGlooTest(MultiProcessTestCase):
         output = torch.scalar_tensor(0.0, dtype=torch.float32)
 
         with self.assertRaisesRegex(
-            RuntimeError, "requires an output with dimension 0"
+            RuntimeError, "requires dimension 0 on both input and output"
+        ):
+            pg.reduce_scatter_single_coalesced([output], [input]).wait()
+
+    @requires_gloo()
+    def test_reduce_scatter_single_coalesced_scalar_input_rejected(self):
+        store = c10d.FileStore(self.file_name, self.world_size)
+        opts = self.opts(group_name="scalar-coalesced-input-reject")
+        pg = self._create_process_group_gloo(store, self.rank, self.world_size, opts)
+
+        input = torch.scalar_tensor(0.0, dtype=torch.float32)
+        output = torch.empty(self.world_size, dtype=torch.float32)
+
+        with self.assertRaisesRegex(
+            RuntimeError, "requires dimension 0 on both input and output"
         ):
             pg.reduce_scatter_single_coalesced([output], [input]).wait()
 
