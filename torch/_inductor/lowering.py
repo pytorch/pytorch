@@ -1239,7 +1239,7 @@ def _float8_e8m0fnu_to_dtype(x: TensorBox, dtype: torch.dtype) -> TensorBox:
 
 
 @register_lowering(torch._higher_order_ops._foreach_map, type_promotion_kind=None)
-def _foreach_map(subgraph, *args, **kwargs):
+def _foreach_map(subgraph, *args, _debug_assert_fused: bool = False):
     """
     This lowers an invocation of foreach_map
     The way this works is that an arbitrary N-arg func is provided by the user, looped over by the
@@ -1251,12 +1251,6 @@ def _foreach_map(subgraph, *args, **kwargs):
     """
     from .subgraph_lowering import PointwiseSubgraphLowering, SubgraphLoweringException
 
-    debug_assert_fused = kwargs.pop("_debug_assert_fused", False)
-    if kwargs:
-        raise AssertionError(
-            f"unexpected kwargs to foreach_map lowering: {list(kwargs.keys())}"
-        )
-
     inputs = args
 
     gm = subgraph.graph_module
@@ -1265,7 +1259,7 @@ def _foreach_map(subgraph, *args, **kwargs):
         with V.set_graph_handler(pw_subgraph):  # type: ignore[arg-type]
             pw_subgraph.run(*inputs)
     except SubgraphLoweringException as e:
-        if debug_assert_fused:
+        if _debug_assert_fused:
             raise SubgraphLoweringException(
                 f"foreach_map with _debug_assert_fused=True failed during lowering: {e}"
             ) from e
@@ -1277,7 +1271,7 @@ def _foreach_map(subgraph, *args, **kwargs):
         raise AssertionError("expected: sub_outputs")
     groups = group_foreach_args(sub_outputs)
 
-    assert_multi_output = debug_assert_fused and len(sub_outputs) > 1
+    assert_multi_output = _debug_assert_fused and len(sub_outputs) > 1
     asserted_ops: list[str] = []
     assert_hint: str | None = None
     if assert_multi_output and len(groups) > 1:
@@ -1310,15 +1304,17 @@ def _foreach_map(subgraph, *args, **kwargs):
         ) in group:
             outputs[output_ind] = output
 
-            if can_foreach:
+            if can_foreach or assert_multi_output:
                 output.realize()
-                op_name = output.get_operation_name()
-                operation_list.append(op_name)
-                if assert_multi_output:
-                    asserted_ops.append(op_name)
-            elif assert_multi_output:
-                output.realize()
-                asserted_ops.append(output.get_operation_name())
+                buf_name = output.maybe_get_name()
+                buf = V.graph.try_get_buffer(buf_name) if buf_name is not None else None
+                defining_op = buf.get_defining_op() if buf is not None else None
+                if defining_op is not None:
+                    op_name = defining_op.get_operation_name()
+                    if can_foreach:
+                        operation_list.append(op_name)
+                    if assert_multi_output:
+                        asserted_ops.append(op_name)
 
         if operation_list:
             V.graph.register_operation_list(operation_list)

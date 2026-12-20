@@ -1828,16 +1828,22 @@ class ForeachTests(TestCase):
         )
         self.assertEqual(torch._inductor.metrics.generated_kernel_count, 1)
 
-        # Multi-output body + op kwargs forwarding (verifies _debug_assert_fused does not leak).
+        # Multi-output body (including view outputs) + op kwargs forwarding.
         kw_inputs = (
-            torch.rand(10, 10, device=GPU_TYPE),
-            torch.rand(20, 20, device=GPU_TYPE),
-            torch.rand(10, 10, device=GPU_TYPE),
-            torch.rand(20, 20, device=GPU_TYPE),
+            torch.rand(10, 20, device=GPU_TYPE),
+            torch.rand(20, 30, device=GPU_TYPE),
+            torch.rand(10, 20, device=GPU_TYPE),
+            torch.rand(20, 30, device=GPU_TYPE),
         )
         for fn in (
             lambda a0, a1, b0, b1: foreach_map(
                 lambda x, y: (x + y, x - y),
+                [a0, a1],
+                [b0, b1],
+                _debug_assert_fused=True,
+            ),
+            lambda a0, a1, b0, b1: foreach_map(
+                lambda x, y: ((x + y).t(), x - y),
                 [a0, a1],
                 [b0, b1],
                 _debug_assert_fused=True,
@@ -1946,6 +1952,9 @@ class ForeachTests(TestCase):
             ]
             outs_default = torch.compile(make_fn(False), fullgraph=True)(*inps_default)
             torch.autograd.backward(outs_default, [g0, g1])
+            self.assertEqual(outs_default, ref_outs)
+            for ref, act in zip(ref_inps, inps_default):
+                self.assertEqual(act.grad, ref.grad)
 
             inps_assert = [
                 t.clone().detach().requires_grad_(True) for t in (a0, a1, b0, b1)
@@ -2091,14 +2100,17 @@ class ForeachTests(TestCase):
 
     @unittest.skipIf(IS_FBCODE or not HAS_CPU, "requires CPU compiler")
     def test_foreach_map_debug_assert_fused_cpu(self):
-        # Single-tensor vertical fusion and multi-output horizontal fusion on CPU emit 1 kernel.
-        single_inputs = (torch.rand(10, 10), torch.rand(10, 10))
+        # Single-tensor vertical fusion and multi-output (including view) fusion on CPU emit 1 kernel.
+        single_inputs = (torch.rand(10, 20), torch.rand(10, 20))
         for fn in (
             lambda a0, b0: foreach_map(
                 lambda x, y: (x + y) * 2.0, [a0], [b0], _debug_assert_fused=True
             ),
             lambda a0, b0: foreach_map(
                 lambda x, y: (x + y, x - y), [a0], [b0], _debug_assert_fused=True
+            ),
+            lambda a0, b0: foreach_map(
+                lambda x, y: ((x + y).t(), x - y), [a0], [b0], _debug_assert_fused=True
             ),
         ):
             torch._inductor.metrics.reset()

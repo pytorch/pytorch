@@ -34,9 +34,10 @@ def foreach_map(
         *operands: Lists/tuples of tensors or broadcast values passed to ``op``.
         _debug_assert_fused: Debug-only option. If ``True``, raises a
             ``RuntimeError`` during TorchInductor compilation if ``foreach_map``
-            cannot be lowered and fused into a single kernel. This is a debug
-            API with no backward compatibility guarantees; fusion behavior may
-            change without notice.
+            cannot be lowered and fused into a single kernel. When inputs
+            require gradients, ``BaseHOPFunction.backward`` forwards this option
+            to the backward pass as well. This is a debug API with no backward
+            compatibility guarantees; fusion behavior may change without notice.
         **kwargs: Keyword arguments forwarded to ``op``.
     """
     from torch._dynamo.polyfills import foreach_map_fn
