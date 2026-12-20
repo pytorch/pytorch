@@ -222,6 +222,17 @@ def type_is_immutable(obj_type: type, /) -> bool:
     )
 
 
+def raise_if_immutable_type(
+    tx: "InstructionTranslatorBase", obj_type: type, name: VariableTracker
+) -> None:
+    """type_setattro rejects any write or delete on an immutable type."""
+    if type_is_immutable(obj_type):
+        raise_type_error(
+            tx,
+            f"cannot set {name.as_python_constant()!r} attribute of immutable type '{get_type_tp_name(obj_type)}'",
+        )
+
+
 def type_disallows_instantiation(obj_type: type) -> bool:
     """Check whether obj_type's tp_new is NULL (see CPython's type_call)."""
     return bool(obj_type.__flags__ & Py_TPFLAGS_DISALLOW_INSTANTIATION)
@@ -2443,8 +2454,11 @@ def generic_issubclass(
                     cls_py,
                 )
             )
-        except TypeError as e:
-            raise_observed_exception(TypeError, tx, args=list(e.args))
+        except Exception as e:
+            # ABCMeta.__subclasscheck__ propagates whatever a user
+            # __subclasses__/__subclasshook__ raises. It is re-raised as a new
+            # instance of the same type built from its args, not the same object.
+            raise_observed_exception(type(e), tx, args=list(e.args))
 
     # TypeError gate, mirroring abstract.c L2822 ``recursive_issubclass``:
     # CPython reaches that fallback when ``_PyObject_LookupSpecial`` for
