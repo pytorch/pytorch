@@ -1342,11 +1342,11 @@ __global__ void upsample_gen2d_aa_out_frame(
   const int interp_width = (int)ceilf(support_w) * 2 + 1;
 
   // Setup weights and a buffer using shared memory
-  extern __shared__ int smem[];
-  scalar_t* wx = reinterpret_cast<scalar_t*>(smem) + interp_width * threadIdx.x;
-  scalar_t* wy = reinterpret_cast<scalar_t*>(smem) + interp_width * blockDim.x + interp_height * threadIdx.y;
+  extern __shared__ int smem_i32[];
+  scalar_t* wx = reinterpret_cast<scalar_t*>(smem_i32) + interp_width * threadIdx.x;
+  scalar_t* wy = reinterpret_cast<scalar_t*>(smem_i32) + interp_width * blockDim.x + interp_height * threadIdx.y;
   const int offset = interp_width * blockDim.x + interp_height * blockDim.y;
-  scalar_t *buffer2 = reinterpret_cast<scalar_t*>(smem) + offset + \
+  scalar_t *buffer2 = reinterpret_cast<scalar_t*>(smem_i32) + offset + \
       interp_height * (threadIdx.x + threadIdx.y * blockDim.x);
 
   // Compute weights and kernel spans
@@ -1448,9 +1448,9 @@ __global__ void upsample_gen2d_aa_backward_out_frame(
   const int interp_width = (int)ceilf(support_w) * 2 + 1;
 
   // Setup weights using shared memory
-  extern __shared__ int smem[];
-  scalar_t* wx = reinterpret_cast<scalar_t*>(smem) + interp_width * threadIdx.x;
-  scalar_t* wy = reinterpret_cast<scalar_t*>(smem) + interp_width * blockDim.x + interp_height * threadIdx.y;
+  extern __shared__ int smem_i32[];
+  scalar_t* wx = reinterpret_cast<scalar_t*>(smem_i32) + interp_width * threadIdx.x;
+  scalar_t* wy = reinterpret_cast<scalar_t*>(smem_i32) + interp_width * blockDim.x + interp_height * threadIdx.y;
 
   // Compute weights and kernel spans
   int xmin, xsize, ymin, ysize;

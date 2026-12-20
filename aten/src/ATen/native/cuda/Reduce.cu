@@ -7,13 +7,13 @@
 
 namespace at::native {
 
-static inline std::ostream& operator<<(std::ostream& out, dim3 dim) {
+// Not an operator<<, which would be ambiguous with the one in cutlass/core_io.h.
+static void print_dim3(std::ostream& out, dim3 dim) {
   if (dim.y == 1 && dim.z == 1) {
     out << dim.x;
   } else {
     out << '[' << dim.x << ',' << dim.y << ',' << dim.z << ']';
   }
-  return out;
 }
 
 std::ostream& operator<<(std::ostream& out, const ReduceConfig& config) {
@@ -46,8 +46,11 @@ std::ostream& operator<<(std::ostream& out, const ReduceConfig& config) {
   out << "block_height=" << config.block_height << ", ";
   out << "num_threads=" << config.num_threads << ", ";
   out << "values_per_thread=" << config.values_per_thread() << ", ";
-  out << "block=" << config.block() << ", ";
-  out << "grid=" << config.grid() << ", ";
+  out << "block=";
+  print_dim3(out, config.block());
+  out << ", grid=";
+  print_dim3(out, config.grid());
+  out << ", ";
   out << "global_memory_size=" << config.global_memory_size();
   out << ')';
   return out;

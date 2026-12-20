@@ -10,7 +10,7 @@ namespace at::native {
 namespace {
 
 template <typename func_t>
-struct CPUKernelLauncher {
+struct CPUIntersectionLauncher {
   static void launch(TensorIteratorBase& iter, const func_t& f) {
     cpu_kernel(iter, f);
   }
@@ -126,7 +126,7 @@ void mul_sparse_sparse_out_cpu_kernel(
     const Tensor& x,
     const Tensor& y) {
   using CPUValueSelectionMulKernel = CPUValueSelectionIntersectionKernel<MulOp>;
-  _sparse_binary_op_intersection_kernel_out<CPUKernelLauncher, CPUValueSelectionMulKernel>(
+  _sparse_binary_op_intersection_kernel_out<CPUIntersectionLauncher, CPUValueSelectionMulKernel>(
       result, x, y
   );
 }
@@ -137,7 +137,7 @@ void sparse_mask_intersection_out_cpu_kernel(
     const Tensor& y,
     const OptTensor& x_hash_opt = std::nullopt) {
   using CPUValueRhsProjKernel = CPUValueSelectionIntersectionKernel<RhsProjOp>;
-  _sparse_binary_op_intersection_kernel_out<CPUKernelLauncher, CPUValueRhsProjKernel>(
+  _sparse_binary_op_intersection_kernel_out<CPUIntersectionLauncher, CPUValueRhsProjKernel>(
       result, x, y, x_hash_opt
   );
 }
@@ -149,7 +149,7 @@ void sparse_mask_projection_out_cpu_kernel(
     const OptTensor& x_hash_opt,
     bool accumulate_matches) {
   using CPUValueLhsProjKernel = CPUValueSelectionIntersectionKernel<LhsProjOp>;
-  _sparse_binary_op_intersection_kernel_out<CPUKernelLauncher, CPUValueLhsProjKernel>(
+  _sparse_binary_op_intersection_kernel_out<CPUIntersectionLauncher, CPUValueLhsProjKernel>(
       result, x, y, x_hash_opt, std::nullopt, accumulate_matches
   );
 }

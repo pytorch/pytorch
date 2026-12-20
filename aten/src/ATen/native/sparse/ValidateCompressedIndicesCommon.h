@@ -169,7 +169,7 @@ template <
     class kernel_t,
     template <typename func_t, typename vec_func_t>
     class vec_kernel_t>
-struct KernelLauncher {
+struct ValidateLauncher {
   template <typename func_t, typename vec_func_t>
   static void launch(
       TensorIteratorBase& iter,
@@ -234,7 +234,7 @@ void _validate_compressed_sparse_indices_kernel(
         nnz);
   }
 
-  using KernelLauncher = KernelLauncher<kernel_t, vec_kernel_t>;
+  using KernelLauncher = ValidateLauncher<kernel_t, vec_kernel_t>;
 
   // For TensorIterator's output: no void lambdas.
   const auto dummy = at::empty({1}, cidx.options());
@@ -412,3 +412,6 @@ void validate_compressed_sparse_indices_kernel(
 } // namespace
 
 } // namespace at::native
+
+#undef NAME
+#undef INVARIANT_CHECK_FUNC_API

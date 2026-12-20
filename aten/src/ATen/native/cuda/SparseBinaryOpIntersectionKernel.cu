@@ -11,7 +11,7 @@ namespace at::native {
 namespace {
 
 template <typename func_t>
-struct CUDAKernelLauncher {
+struct CUDAIntersectionLauncher {
   static void launch(TensorIteratorBase& iter, const func_t& f) {
     gpu_kernel(iter, f);
   }
@@ -174,7 +174,7 @@ void mul_sparse_sparse_out_cuda_kernel(
     const Tensor& x,
     const Tensor& y) {
   using CUDAValueSelectionMulKernel = CUDAValueSelectionIntersectionKernel<MulOp>;
-  _sparse_binary_op_intersection_kernel_out<CUDAKernelLauncher, CUDAValueSelectionMulKernel>(
+  _sparse_binary_op_intersection_kernel_out<CUDAIntersectionLauncher, CUDAValueSelectionMulKernel>(
       result, x, y
   );
 }
@@ -185,7 +185,7 @@ void sparse_mask_intersection_out_cuda_kernel(
     const Tensor& y,
     const OptTensor& x_hash_opt = std::nullopt) {
   using CUDAValueRhsProjKernel = CUDAValueSelectionIntersectionKernel<RhsProjOp>;
-  _sparse_binary_op_intersection_kernel_out<CUDAKernelLauncher, CUDAValueRhsProjKernel>(
+  _sparse_binary_op_intersection_kernel_out<CUDAIntersectionLauncher, CUDAValueRhsProjKernel>(
       result, x, y, x_hash_opt
   );
 }
@@ -197,7 +197,7 @@ void sparse_mask_projection_out_cuda_kernel(
     const OptTensor& x_hash_opt,
     bool accumulate_matches) {
   using CUDAValueLhsProjKernel = CUDAValueSelectionIntersectionKernel<LhsProjOp>;
-  _sparse_binary_op_intersection_kernel_out<CUDAKernelLauncher, CUDAValueLhsProjKernel>(
+  _sparse_binary_op_intersection_kernel_out<CUDAIntersectionLauncher, CUDAValueLhsProjKernel>(
       result, x, y, x_hash_opt, std::nullopt, accumulate_matches
   );
 }

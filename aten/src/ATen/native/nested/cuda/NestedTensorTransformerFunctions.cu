@@ -540,9 +540,9 @@ struct StackArray {
 
 // Warp size
 #ifdef USE_ROCM
-static constexpr int32_t kWarpSize = 64;
+static constexpr int32_t kJaggedWarpSize = 64;
 #else
-static constexpr int32_t kWarpSize = 32;
+static constexpr int32_t kJaggedWarpSize = 32;
 #endif
 // Max thread num in one thread block
 static constexpr int32_t kMaxThreads = 1024;
@@ -579,8 +579,8 @@ inline std::tuple<dim3, dim3, StackArray<int64_t>> check_shape_and_partition_(
       dense_tensor.numel() / (outer_dense_size * inner_dense_size);
 
   const int threads_x =
-      inner_dense_size >= kWarpSize / 2 ? kWarpSize : inner_dense_size;
-  const int threads_y = kMaxThreads / kWarpSize;
+      inner_dense_size >= kJaggedWarpSize / 2 ? kJaggedWarpSize : inner_dense_size;
+  const int threads_y = kMaxThreads / kJaggedWarpSize;
   const dim3 blocks(
       div_round_up(outer_dense_size * jagged_folded_size, threads_y));
 
@@ -1537,3 +1537,10 @@ Tensor _fbgemm_dense_to_jagged_forward_symint(
 
 } // namespace native
 } // namespace at
+
+#undef build_grouped_gemm
+#undef BLOCK_DIM
+#undef GRID_DIM_Y
+#undef JAGGED_TENSOR_DISPATCH_DIMS
+#undef TENSOR_ON_CUDA_GPU
+#undef DEVICE_INLINE

@@ -45,16 +45,6 @@ namespace {
 
 using namespace at::sparse;
 
-Tensor _to_csr_int(const Tensor& rowIndices, int64_t dim, int64_t nnz) {
-  Tensor csr = at::empty({dim + 1}, CUDA(kInt));
-  Tensor rowIndicesInt = at::empty({rowIndices.size(0)}, CUDA(kInt));
-  rowIndicesInt.copy_(rowIndices);
-  sparse::cuda::Xcoo2csr(
-      rowIndicesInt.const_data_ptr<int32_t>(), nnz, dim, csr.mutable_data_ptr<int32_t>());
-  return csr;
-}
-
-
 #pragma push
 // NVCC complains that confirm_mult_size is not used,
 // but it is used in specializations of CusparseMatrixMultiplyOp below
@@ -389,7 +379,7 @@ void sparse_sparse_matmul_cuda_kernel(
   Tensor mat1_row_indices = mat1_indices_.select(0, 0);
   Tensor mat1_col_indices = mat1_indices_.select(0, 1);
 
-  Tensor mat1_indptr = _to_csr_int(mat1_row_indices, mat1.size(0), mat1._nnz());
+  Tensor mat1_indptr = sparse::cuda::_to_csr_int(mat1_row_indices, mat1.size(0), mat1._nnz());
 
   Tensor mat1_indices = at::empty(
       {mat1_col_indices.size(0)}, mat1_col_indices.options().dtype(kInt));
@@ -401,7 +391,7 @@ void sparse_sparse_matmul_cuda_kernel(
   Tensor mat2_row_indices = mat2_indices_.select(0, 0);
   Tensor mat2_col_indices = mat2_indices_.select(0, 1);
 
-  Tensor mat2_indptr = _to_csr_int(mat2_row_indices, mat2.size(0), mat2._nnz());
+  Tensor mat2_indptr = sparse::cuda::_to_csr_int(mat2_row_indices, mat2.size(0), mat2._nnz());
   Tensor mat2_indices = at::empty({mat2_col_indices.size(0)}, mat2_col_indices.options().dtype(kInt));
   mat2_indices.copy_(mat2_col_indices);
 

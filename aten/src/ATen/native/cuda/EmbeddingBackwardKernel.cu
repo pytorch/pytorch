@@ -8,6 +8,7 @@
 #include <ATen/OpMathType.h>
 #include <ATen/Dispatch.h>
 #include <ATen/TensorUtils.h>
+#include <ATen/ceil_div.h>
 #include <ATen/native/cuda/SortingCommon.cuh>
 
 #include <c10/macros/Macros.h>
@@ -38,12 +39,6 @@ constexpr int NROWS_PER_THREAD = 10;
 // we will use the two-step sum and scatter approach.
 constexpr int32_t MAX_ATOMIC_ACCUM_BLOCKS_PER_SM = 4;
 
-// Fast ceil division (no overflow checking)
-__host__ __device__ __forceinline__
-int64_t ceil_div(int64_t x, int64_t y) {
-  return (x + y - 1) / y;
-}
-
 template <typename index_t>
 __global__
 void krn_partials_per_segment(index_t *ret, const index_t *segment_offsets,
@@ -54,7 +49,7 @@ void krn_partials_per_segment(index_t *ret, const index_t *segment_offsets,
     const int64_t idx_start = segment_offsets[id];
     const int64_t idx_end = (id == num_of_segments-1)?numel:segment_offsets[id+1];
     const int64_t size = idx_end - idx_start;
-    ret[id] = ceil_div(size, NROWS_PER_THREAD);
+    ret[id] = ceil_div<int64_t>(size, NROWS_PER_THREAD);
   }
 }
 
@@ -485,7 +480,7 @@ __global__ void sum_and_scatter_deterministic(
     const index_t *medium_segments,
     const int *num_medium_segments_ptr) {
   const int num_medium_segments = *num_medium_segments_ptr;
-  const int64_t num_tiles = ceil_div(stride, DET_TILE);
+  const int64_t num_tiles = ceil_div<int64_t>(stride, DET_TILE);
   for (int64_t i = static_cast<int64_t>(blockIdx.x) * blockDim.y + threadIdx.y;
        i < num_medium_segments;
        i += static_cast<int64_t>(gridDim.x) * blockDim.y) {
@@ -525,7 +520,7 @@ __global__ void sum_and_scatter_large_segments_deterministic(
     const int *num_large_segments_ptr) {
   __shared__ acc_t sums[DET_LANES][DET_TILE];
   const int num_large_segments = *num_large_segments_ptr;
-  const int64_t num_tiles = ceil_div(stride, DET_TILE);
+  const int64_t num_tiles = ceil_div<int64_t>(stride, DET_TILE);
   const int lane = threadIdx.y;
   for (int64_t i = blockIdx.x; i < num_large_segments; i += gridDim.x) {
     const int64_t id = large_segments[i];
@@ -616,7 +611,7 @@ Tensor embedding_backward_cuda_kernel(
     Tensor partials_per_segment =
         at::detail::empty_cuda({max_segments}, orig_indices.options());
     {
-      krn_partials_per_segment<<<ceil_div(max_segments, 32), 32, 0, stream>>> (
+      krn_partials_per_segment<<<ceil_div<int64_t>(max_segments, 32), 32, 0, stream>>> (
               partials_per_segment.mutable_data_ptr<index_t>(),
               segment_offsets.const_data_ptr<index_t>(),
               num_of_segments_ptr,
@@ -652,7 +647,7 @@ Tensor embedding_backward_cuda_kernel(
     Tensor partial_segment_offset =
         at::detail::empty_cuda({max_partial_segment}, orig_indices.options());
     {
-      krn_partial_segment_offset<<<ceil_div(max_segments, 32), 32, 0, stream>>> (
+      krn_partial_segment_offset<<<ceil_div<int64_t>(max_segments, 32), 32, 0, stream>>> (
               partial_segment_offset.mutable_data_ptr<index_t>(),
               partials_per_segment.const_data_ptr<index_t>(),
               partials_per_segment_offset.const_data_ptr<index_t>(),
@@ -662,9 +657,9 @@ Tensor embedding_backward_cuda_kernel(
     }
 
     const int warp_size = at::cuda::warp_size();
-    const int stride_warped = ceil_div(stride, warp_size)*warp_size;
+    const int stride_warped = ceil_div<int64_t>(stride, warp_size)*warp_size;
     const int block = std::min(stride_warped, MAX_BLOCK_SIZE);
-    const int grid = ceil_div(max_partial_segment*stride_warped, block);
+    const int grid = ceil_div<int64_t>(max_partial_segment*stride_warped, block);
 
     // Heuristic: Use fused kernel when sum_and_scatter would have poor parallelism
     // This happens when max_segments * stride_warped is small relative to GPU capacity
@@ -672,7 +667,7 @@ Tensor embedding_backward_cuda_kernel(
     // instead of max_segments, giving much better parallelism when segments are few but large
     // Note: Fused kernel uses atomics which are non-deterministic, so we skip it
     // when deterministic algorithms are requested
-    const int32_t sum_scatter_grid = ceil_div(max_segments * stride_warped, block);
+    const int32_t sum_scatter_grid = ceil_div<int64_t>(max_segments * stride_warped, block);
     const int32_t num_sms = at::cuda::getCurrentDeviceProperties()->multiProcessorCount;
     const int32_t min_blocks_for_good_occupancy = num_sms * MAX_ATOMIC_ACCUM_BLOCKS_PER_SM;
     const bool use_fused_kernel = !offset2bag.defined() &&
@@ -693,7 +688,7 @@ Tensor embedding_backward_cuda_kernel(
           // Build mapping from partial segment ID to segment ID
           auto partial_to_segment_idx = at::empty({max_partial_segment}, orig_indices.options());
           {
-            krn_partial_to_segment_idx<<<ceil_div(max_segments, 32), 32, 0, stream>>>(
+            krn_partial_to_segment_idx<<<ceil_div<int64_t>(max_segments, 32), 32, 0, stream>>>(
                 partial_to_segment_idx.mutable_data_ptr<index_t>(),
                 partials_per_segment.const_data_ptr<index_t>(),
                 partials_per_segment_offset.const_data_ptr<index_t>(),
@@ -762,7 +757,7 @@ Tensor embedding_backward_cuda_kernel(
           index_t *medium_segments = whole_segments_before + max_partial_segment;
           index_t *large_segments = medium_segments + max_medium_segments;
 
-          krn_whole_segment_partials<<<ceil_div(max_partial_segment, 128), 128, 0, stream>>>(
+          krn_whole_segment_partials<<<ceil_div<int64_t>(max_partial_segment, 128), 128, 0, stream>>>(
               whole_segment,
               sorted_indices.const_data_ptr<index_t>(),
               partial_segment_offset.const_data_ptr<index_t>(),
@@ -796,7 +791,7 @@ Tensor embedding_backward_cuda_kernel(
 
           Tensor list_sizes = at::detail::empty_cuda({2}, grad.options().dtype(kInt));
           list_sizes.zero_();
-          krn_list_split_segments<<<ceil_div(max_segments, 128), 128, 0, stream>>>(
+          krn_list_split_segments<<<ceil_div<int64_t>(max_segments, 128), 128, 0, stream>>>(
               partials_per_segment.const_data_ptr<index_t>(),
               num_of_segments_ptr,
               medium_segments,
@@ -804,11 +799,11 @@ Tensor embedding_backward_cuda_kernel(
               list_sizes.mutable_data_ptr<int>());
           C10_CUDA_KERNEL_LAUNCH_CHECK();
 
-          const int64_t feature_tiles = ceil_div(stride, DET_TILE);
+          const int64_t feature_tiles = ceil_div<int64_t>(stride, DET_TILE);
           const int64_t tiles_y = std::min<int64_t>(feature_tiles, 65535);
-          const int64_t blocks_x = ceil_div(4 * num_sms, tiles_y);
+          const int64_t blocks_x = ceil_div<int64_t>(4 * num_sms, tiles_y);
           const dim3 grid2(
-              std::min(ceil_div(max_medium_segments, DET_SEGMENTS_PER_BLOCK), blocks_x),
+              std::min(ceil_div<int64_t>(max_medium_segments, DET_SEGMENTS_PER_BLOCK), blocks_x),
               tiles_y);
           sum_and_scatter_deterministic
               <<<grid2, dim3(DET_TILE, DET_SEGMENTS_PER_BLOCK), 0, stream>>>(
@@ -877,7 +872,7 @@ Tensor embedding_backward_cuda_kernel(
 
           // Finally, we sum all the partial-sums and scatter them
           // into `grad_weight`.
-          const int grid2 = ceil_div(max_segments*stride_warped, block);
+          const int grid2 = ceil_div<int64_t>(max_segments*stride_warped, block);
               sum_and_scatter<scalar_t><<<grid2, block, 0, stream>>>(
                 sorted_indices.const_data_ptr<index_t>(),
                 grad_weight.mutable_data_ptr<scalar_t>(),

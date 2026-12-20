@@ -917,3 +917,5 @@ Tensor _sparse_semi_structured_linear(
 }
 
 } // namespace at::native
+
+#undef CUTLASS_STATUS_CHECK

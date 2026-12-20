@@ -7,6 +7,7 @@
 #include <ATen/TensorUtils.h>
 #include <ATen/Utils.h>
 #include <ATen/native/CanUse32BitIndexMath.h>
+#include <ATen/native/AdaptivePooling.h>
 #include <ATen/native/cuda/KernelUtils.cuh>
 #include <c10/util/Exception.h>
 
@@ -27,14 +28,6 @@
 namespace at::native {
 
 namespace {
-
-__device__ inline int64_t start_index(int64_t a, int64_t b, int64_t c) {
-  return (a / b) * c + ((a % b) * c) / b;
-}
-
-__device__ inline int64_t end_index(int64_t a, int64_t b, int64_t c) {
-  return 1 + ((a + 1) * c - 1) / b;
-}
 
 // 4d tensor B x D x H x W
 

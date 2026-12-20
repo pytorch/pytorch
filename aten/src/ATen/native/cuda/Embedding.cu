@@ -206,8 +206,8 @@ __global__ void renorm_kernel(
   }
 
   // Some casting hacks since dynamic shared memory and templates don't work together:
-  extern __shared__ unsigned char smem[];
-  auto sdata = reinterpret_cast<accscalar_t*>(smem);
+  extern __shared__ unsigned char smem_u8[];
+  auto sdata = reinterpret_cast<accscalar_t*>(smem_u8);
 
   int tid = threadIdx.x;
   int64_t index = static_cast<int64_t>(indices[blockIdx.x]);

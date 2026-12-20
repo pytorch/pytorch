@@ -292,7 +292,7 @@ int getLRUCacheLimit() {
 }
 
 template <typename T, typename KeyType>
-struct BenchmarkCache {
+struct PlanCache {
   std::list<KeyType> engine_cache_order;
   std::unordered_map<
       KeyType,
@@ -359,21 +359,20 @@ struct BenchmarkCache {
 //
 // We also leak them due to apparent teardown segfaults observed since cuDNN
 // version 9.10+
-BenchmarkCache<cudnn_frontend::ExecutionPlan, CacheKeyWrapper>*
+PlanCache<cudnn_frontend::ExecutionPlan, CacheKeyWrapper>*
 _get_benchmark_cache() {
-  static thread_local BenchmarkCache<
-      cudnn_frontend::ExecutionPlan,
-      CacheKeyWrapper>* benchmark_cache =
-      new BenchmarkCache<cudnn_frontend::ExecutionPlan, CacheKeyWrapper>();
+  static thread_local PlanCache<cudnn_frontend::ExecutionPlan, CacheKeyWrapper>*
+      benchmark_cache =
+          new PlanCache<cudnn_frontend::ExecutionPlan, CacheKeyWrapper>();
   return benchmark_cache;
 }
 
-BenchmarkCache<cudnn_frontend::ExecutionPlan, CacheKeyFusedWrapper>*
+PlanCache<cudnn_frontend::ExecutionPlan, CacheKeyFusedWrapper>*
 _get_benchmark_cache_fused() {
-  static thread_local BenchmarkCache<
+  static thread_local PlanCache<
       cudnn_frontend::ExecutionPlan,
       CacheKeyFusedWrapper>* benchmark_cache_fused =
-      new BenchmarkCache<cudnn_frontend::ExecutionPlan, CacheKeyFusedWrapper>();
+      new PlanCache<cudnn_frontend::ExecutionPlan, CacheKeyFusedWrapper>();
   return benchmark_cache_fused;
 }
 } // namespace
