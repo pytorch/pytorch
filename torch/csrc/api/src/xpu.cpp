@@ -1,4 +1,5 @@
 #include <ATen/Context.h>
+#include <ATen/detail/XPUHooksInterface.h>
 #include <torch/xpu.h>
 
 namespace torch::xpu {
