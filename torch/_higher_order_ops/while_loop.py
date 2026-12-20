@@ -699,7 +699,7 @@ def while_loop_batch_rule(
         if not isinstance(val, torch.Tensor):
             return val
         if bdim is None:
-            # Eagerly promote unbatched tensor carries across the batch, matching cond_batch_rule.
+            # Promote unbatched tensor carries across the batch so each lane can freeze independently.
             val = val.unsqueeze(0).expand(cur_batch_size, *val.shape)
         elif bdim != 0:
             val = val.movedim(bdim, 0)
@@ -729,10 +729,38 @@ def while_loop_batch_rule(
             )
         return cond_out
 
+    def _mask_to_active(t, bdim, active_mask, safe_idx, cur_batch_size):
+        idx = safe_idx if safe_idx.device == t.device else safe_idx.to(t.device)
+        # Detach the fallback lane: outer torch.where zeroes cotangents on stopped lanes,
+        # avoiding dead index_select_backward work while keeping forward & backward in-domain.
+        safe_t = t.index_select(bdim, idx).detach()
+        shape = [1] * t.ndim
+        shape[bdim] = cur_batch_size
+        mask_view = active_mask.view(*shape)
+        if mask_view.device != t.device:
+            mask_view = mask_view.to(t.device)
+        return torch.where(mask_view, t, safe_t)
+
     def _step_body(carried, additional, active_mask):
         cur_batch_size = _get_batch_size(carried, additional, active_mask)
+        if active_mask is not None:
+            # body_fn only runs when active_mask.any() is True, so argmax selects an active lane.
+            # Replacing stopped-lane inputs prevents forward OOB errors and backward NaN gradients.
+            safe_idx = active_mask.to(torch.int64).argmax(dim=0, keepdim=True)
+            body_carried = tuple(
+                _mask_to_active(c, 0, active_mask, safe_idx, cur_batch_size)
+                for c in carried
+            )
+            body_additional = tuple(
+                _mask_to_active(a, b, active_mask, safe_idx, cur_batch_size)
+                if b is not None and isinstance(a, torch.Tensor)
+                else a
+                for a, b in zip(additional, additional_bdims, strict=True)
+            )
+        else:
+            body_carried, body_additional = carried, additional
         body_out, body_bdims = _vmap_call(
-            body_fn, (*carried, *additional), cur_batch_size
+            body_fn, (*body_carried, *body_additional), cur_batch_size
         )
         if not isinstance(body_out, tuple):
             raise AssertionError(
@@ -799,11 +827,19 @@ def while_loop_batch_rule(
             )
             or isinstance(init_cond, (bool, torch.SymBool))
         ):
+            got = (
+                f"Tensor(shape={tuple(init_cond.shape)}, dtype={init_cond.dtype})"
+                if isinstance(init_cond, torch.Tensor)
+                else type(init_cond).__name__
+            )
             raise RuntimeError(
-                f"cond_fn must return a boolean scalar tensor or a boolean but got {init_cond}"
+                f"cond_fn must return a boolean scalar tensor or a boolean, got {got}"
             )
 
-        if isinstance(init_cond, torch.Tensor):
+        if cond_is_batched and isinstance(batch_size, int) and batch_size == 0:
+            # Empty batch never runs body_fn (and argmax on a size-0 active_mask would error).
+            unwrapped_out = init_carried
+        elif isinstance(init_cond, torch.Tensor):
             init_mask = init_cond.clone(memory_format=torch.contiguous_format)
 
             def wrapped_cond_fn(*args):
@@ -823,7 +859,12 @@ def while_loop_batch_rule(
                 )
                 return (*updated, active_mask & next_cond)
 
-            loop_carried = (*init_carried, init_mask)
+            unwrapped_out = while_loop_op(
+                wrapped_cond_fn,
+                wrapped_body_fn,
+                (*init_carried, init_mask),
+                unwrapped_additional,
+            )
         else:
 
             def wrapped_cond_fn(*args):
@@ -837,11 +878,9 @@ def while_loop_batch_rule(
             def wrapped_body_fn(*args):
                 return _step_body(args[:num_carried], args[num_carried:], None)[0]
 
-            loop_carried = init_carried
-
-        unwrapped_out = while_loop_op(
-            wrapped_cond_fn, wrapped_body_fn, loop_carried, unwrapped_additional
-        )
+            unwrapped_out = while_loop_op(
+                wrapped_cond_fn, wrapped_body_fn, init_carried, unwrapped_additional
+            )
 
     return wrap_batched(tuple(unwrapped_out[:num_carried]), carried_in_dims, level)
 

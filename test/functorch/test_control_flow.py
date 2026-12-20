@@ -12141,7 +12141,9 @@ def forward(self, L_init_ : torch.Tensor, L_xs_ : torch.Tensor, L_add_closure_0_
                 (torch.zeros((), dtype=torch.int64), xi),
             )[1]
 
-        with self.assertRaisesRegex(RuntimeError, "randomness"):
+        with self.assertRaisesRegex(
+            RuntimeError, "called random operation while in randomness error mode"
+        ):
             torch.vmap(rand_body, randomness="error")(x)
 
         out_same = torch.vmap(rand_body, randomness="same")(x)
@@ -12152,18 +12154,52 @@ def forward(self, L_init_ : torch.Tensor, L_xs_ : torch.Tensor, L_add_closure_0_
         out_diff = torch.vmap(rand_body, randomness="different")(x)
         self.assertFalse(torch.allclose(out_diff[0], out_diff[1]))
 
-        # Stochastic stopping condition: stopped elements stay permanently frozen.
+        # Stochastic stopping condition: stopped lanes stay permanently frozen.
+        torch.manual_seed(0)
+        exp_iters = torch.zeros(16, dtype=torch.int64)
+        active = torch.ones(16, dtype=torch.bool)
+        for _ in range(5):
+            active = active & (torch.rand(16) < 0.5)
+            if not active.any():
+                break
+            exp_iters = exp_iters + active.to(torch.int64)
+        self.assertTrue((exp_iters == 0).any() and (exp_iters > 0).any())
         torch.manual_seed(0)
         iters, out = torch.vmap(
             lambda xi: while_loop(
-                lambda i, y: (i < 5) & (torch.rand(()) < 0.6),
+                lambda i, y: (i < 5) & (torch.rand(()) < 0.5),
                 lambda i, y: (i + 1, y + 1.0),
                 (torch.zeros((), dtype=torch.int64), xi),
             ),
             randomness="different",
-        )(torch.zeros(8, 2))
-        self.assertTrue(((iters >= 0) & (iters <= 5)).all())
+        )(torch.zeros(16, 2))
+        self.assertEqual(iters, exp_iters)
         self.assertEqual(out, iters.unsqueeze(-1).to(out.dtype).expand_as(out))
+
+    def test_while_loop_in_vmap_stopped_lane_domain(self):
+        # Stopped lanes frozen at out-of-bounds index i == data.shape[1] must not
+        # execute body_fn at their frozen carry (avoids IndexError / CUDA assert).
+        data = torch.arange(9, dtype=torch.float32).reshape(3, 3)
+        i0 = torch.tensor([2, 0, 3], dtype=torch.int64)
+        limits = torch.tensor([3, 3, 3], dtype=torch.int64)
+
+        def run_elem(op, di, start, lim):
+            return op(
+                lambda i, acc: i < lim,
+                lambda i, acc: (i + 1, acc + di[i]),
+                (start, torch.zeros(())),
+            )[1]
+
+        exp = torch.stack(
+            [run_elem(_fake_while_loop, data[k], i0[k], limits[k]) for k in range(3)]
+        )
+        self._check_vmap_compile(
+            lambda d, s, l: torch.vmap(
+                lambda di, si, li: run_elem(while_loop, di, si, li)
+            )(d, s, l),
+            (data, i0, limits),
+            exp,
+        )
 
     @skipIfTorchDynamo("not a dynamo test")
     def test_while_loop_in_vmap_input_mutation_error(self):
@@ -13362,6 +13398,36 @@ class TestControlFlowTracedDevice(TestCase):
         self.assertEqual(out, out_ref)
         self.assertEqual(gx, gx_ref)
         self.assertEqual(gw, gw_ref)
+
+        # Singularity on stopped lane (y.sqrt() when lane 0 freezes at y < 0):
+        # double-where input masking must keep gx and shared-weight gw finite and exact.
+        def run_sqrt(loop_op, xi, w):
+            return loop_op(lambda y: y > 0.0, lambda y: (w * y.sqrt() - 0.6,), (xi,))[0]
+
+        def fn_sqrt(x, w):
+            return torch.vmap(lambda xi: run_sqrt(while_loop, xi, w))(x)
+
+        run_s = (
+            fn_sqrt
+            if backend is None
+            else torch.compile(fn_sqrt, backend=backend, fullgraph=True)
+        )
+        xs = torch.tensor([1.0, 4.0], device=device, requires_grad=True)
+        ws = torch.tensor(1.0, device=device, requires_grad=True)
+        outs = run_s(xs, ws)
+        gxs, gws = torch.autograd.grad(outs.sum(), (xs, ws))
+
+        xs_ref = xs.detach().clone().requires_grad_(True)
+        ws_ref = ws.detach().clone().requires_grad_(True)
+        outs_ref = torch.stack(
+            [run_sqrt(_fake_while_loop, xs_ref[k], ws_ref) for k in range(2)]
+        )
+        gxs_ref, gws_ref = torch.autograd.grad(outs_ref.sum(), (xs_ref, ws_ref))
+
+        self.assertTrue(torch.isfinite(gxs).all() and torch.isfinite(gws).all())
+        self.assertEqual(outs, outs_ref)
+        self.assertEqual(gxs, gxs_ref)
+        self.assertEqual(gws, gws_ref)
 
     @parametrize("backend", [None, "aot_eager"])
     def test_while_loop_in_vmap_cross_device_carry(self, device, backend):
