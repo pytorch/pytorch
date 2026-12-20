@@ -1999,7 +1999,18 @@ class _NoopEliminator:
         check_offset = not node_is_view and _depends_on_storage_offset(node)
         if check_offset and src_was_remapped:
             return
-        if not same_tensor_meta(node, src, skip_storage_offset=not check_offset):
+        # Direct pointwise consumers can read a strided operand without a
+        # contiguous copy. Don't look through views: they can depend on layout.
+        pointwise_only = not node_is_view and all(
+            isinstance(user.target, torch._ops.OpOverload)
+            and user.target.namespace == "aten"
+            and torch.Tag.pointwise in user.target.tags
+            and not is_view(user.target)
+            for user in node.users
+        )
+        if not same_tensor_meta(
+            node, src, skip_strides=pointwise_only, skip_storage_offset=not check_offset
+        ):
             return
         # Check metadata first: predicates like repeat_noop can otherwise
         # guard on an unbacked size even when the shapes don't match.
