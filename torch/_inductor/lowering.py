@@ -322,7 +322,7 @@ def get_promoted_dtype(
     return_compute_dtype: bool = False,
 ) -> torch.dtype:
     def construct_input(inp: Any) -> Any:
-        if isinstance(inp, (Number, sympy.Basic)):
+        if isinstance(inp, (Number, sympy.Basic, *SymTypes)):
             return inp
         else:
             dim = len(inp.get_size())
@@ -427,6 +427,7 @@ def transform_args(
     broadcast: bool,
     type_promotion_kind: ELEMENTWISE_TYPE_PROMOTION_KIND | None,
     convert_input_to_bool: bool,
+    broadcast_shape: Sequence[int | torch.SymInt] | None = None,
 ) -> tuple[list[Any], dict[str, Any]]:
     """
     Transforms arguments for broadcasting and type promotion
@@ -446,7 +447,8 @@ def transform_args(
             promoting_args = [
                 a
                 for a in args
-                if isinstance(a, (Number, sympy.Basic)) or hasattr(a, "dtype")
+                if isinstance(a, (Number, sympy.Basic, *SymTypes))
+                or hasattr(a, "dtype")
             ]
             # only consider tensor kwargs for promotion, for now
             promoting_args.extend(a for a in kwargs.values() if hasattr(a, "dtype"))
@@ -489,14 +491,13 @@ def transform_args(
         kwargs = {k: promote(v) for k, v in kwargs.items()}
 
     if broadcast:
-        broadcasted = broadcast_tensors(
-            *list(
-                itertools.chain(
-                    (args[i] for i in args_indices),
-                    (kwargs[k] for k in kwargs_indices),
-                )
+        tensors = [args[i] for i in args_indices] + [kwargs[k] for k in kwargs_indices]
+        if broadcast_shape is None:
+            broadcasted = broadcast_tensors(*tensors)
+        else:
+            broadcasted = _expand_to(
+                tensors, [_sym_to_expr(s) for s in broadcast_shape]
             )
-        )
         size = list(broadcasted[0].get_size())
 
         for i, x in zip(args_indices, broadcasted[: len(args_indices)]):
@@ -542,6 +543,17 @@ def _register_foreach_lowering(
 
 def _sym_to_expr(a: Any) -> Any:
     return a.node.expr if isinstance(a, SymTypes) else a
+
+
+def _fx_broadcast_shape(
+    overloads: list[torch._ops.OpOverload],
+) -> Sequence[int | torch.SymInt] | None:
+    # skip if another op's lowering calls
+    node = V.graph.current_node
+    if node is None or node.target not in overloads:
+        return None
+    val = node.meta.get("val")
+    return val.shape if isinstance(val, torch.Tensor) else None
 
 
 def _contains_symtype(a: Any) -> bool:
@@ -618,8 +630,9 @@ def _register_lowering(
             if any(x == "out" for x in kwargs):
                 raise AssertionError("out= ops aren't yet supported")
 
+        shape = _fx_broadcast_shape(aten_fn) if symint_args and broadcast else None
         args, kwargs = transform_args(
-            args, kwargs, broadcast, type_promotion_kind, convert_input_to_bool
+            args, kwargs, broadcast, type_promotion_kind, convert_input_to_bool, shape
         )
 
         if unpacked:
@@ -719,9 +732,9 @@ def promote_constants(
     if override_return_dtype is None and type_promotion_kind is None:
         type_promotion_kind = ELEMENTWISE_TYPE_PROMOTION_KIND.DEFAULT
 
-    if not any(isinstance(x, (sympy.Basic, int, float)) for x in inputs):
+    if not any(isinstance(x, (sympy.Basic, int, float, *SymTypes)) for x in inputs):
         return inputs
-    if all(isinstance(x, (int, float, sympy.Basic)) for x in inputs):
+    if all(isinstance(x, (int, float, sympy.Basic, *SymTypes)) for x in inputs):
         dtype = override_return_dtype or get_promoted_dtype(
             *inputs,
             # pyrefly: ignore [bad-argument-type]
@@ -729,9 +742,9 @@ def promote_constants(
         )
 
         def const_func(x):
-            if isinstance(x, sympy.Basic):
+            if isinstance(x, (sympy.Basic, *SymTypes)):
                 return ir.IndexingConstant(
-                    index=x, dtype=dtype, device=decode_device(None)
+                    index=_sym_to_expr(x), dtype=dtype, device=decode_device(None)
                 )
             else:
                 return ir.Constant(value=x, dtype=dtype, device=decode_device(None))
@@ -772,11 +785,13 @@ def promote_constants(
                     list(ex.get_size()),
                 )
             )
-        elif isinstance(x, sympy.Basic):
+        elif isinstance(x, (sympy.Basic, *SymTypes)):
             out.append(
                 ExpandView.create(
                     IndexingConstant(
-                        index=x, dtype=tensor_dtype, device=ex.get_device_or_error()
+                        index=_sym_to_expr(x),
+                        dtype=tensor_dtype,
+                        device=ex.get_device_or_error(),
                     ),
                     list(ex.get_size()),
                 )
@@ -924,13 +939,15 @@ def make_pointwise(
                 raise AssertionError("expected: not allow_alpha")
             return triton_fallback(*inputs)
 
+        # Avoids a guard: `alpha != 1` below would add one if alpha were a SymInt.
+        alpha = _sym_to_expr(alpha)
         # Preserve scalar provenance before promotion assigns a tensor dtype.
         original_inputs = inputs
         scalar_inputs = (
             {
-                index: inp
+                index: _sym_to_expr(inp)
                 for index, inp in enumerate(inputs)
-                if isinstance(inp, (int, float, sympy.Basic))
+                if isinstance(inp, (int, float, sympy.Basic, *SymTypes))
             }
             if preserve_scalar_precision
             else {}
@@ -1370,6 +1387,7 @@ def register_pointwise(
     triton_fallback=None,
     round_scalars_to_tensor_dtype=False,
     preserve_scalar_precision=False,
+    symint_args=False,
 ):
     """A pointwise function that maps ops.{name} to inputs"""
     name = name or aten_fn.__name__
@@ -1398,6 +1416,7 @@ def register_pointwise(
         broadcast=broadcast,
         type_promotion_kind=type_promotion_kind,
         convert_input_to_bool=convert_input_to_bool,
+        symint_args=symint_args,
     )(fn)
 
     if hasattr(prims, name):
@@ -1529,6 +1548,11 @@ def broadcast_tensors(*inputs):
     target: list[sympy.Expr] = functools.reduce(
         broadcast_symbolic_shapes, (x.get_size() for x in inputs), ()
     )
+    return _expand_to(inputs, target)
+
+
+def _expand_to(inputs, target):
+    target = tuple(target)
     outputs = []
     for x in inputs:
         if (sizes := tuple(x.get_size())) == target:
@@ -8883,6 +8907,7 @@ add = register_pointwise(
     override_fn_when_input_bool="logical_or",
     round_scalars_to_tensor_dtype=True,
     preserve_scalar_precision=True,
+    symint_args=True,
 )
 
 sort_fallback = fallback_handler(aten.sort.stable, add_to_fallback_set=False)
@@ -9166,6 +9191,7 @@ sub = register_pointwise(
     allow_alpha=True,
     round_scalars_to_tensor_dtype=True,
     preserve_scalar_precision=True,
+    symint_args=True,
 )
 
 
@@ -9175,10 +9201,10 @@ def _with_positional_alpha(lowering, self, other, alpha=1):
 
 # The Scalar schemas declare alpha positionally, so make_pointwise would
 # otherwise receive it as a third operand.
-register_lowering(aten.add.Scalar, type_promotion_kind=None)(
+register_lowering(aten.add.Scalar, type_promotion_kind=None, symint_args=True)(
     functools.partial(_with_positional_alpha, add)
 )
-register_lowering(aten.sub.Scalar, type_promotion_kind=None)(
+register_lowering(aten.sub.Scalar, type_promotion_kind=None, symint_args=True)(
     functools.partial(_with_positional_alpha, sub)
 )
 
