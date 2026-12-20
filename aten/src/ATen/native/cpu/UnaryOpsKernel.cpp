@@ -31,6 +31,7 @@ namespace at::native {
 
 inline namespace CPU_CAPABILITY {
 
+// CI timing experiment 20261219-r4-aten_cpu; not for landing.
 using namespace vec;
 
 static void sigmoid_kernel(TensorIteratorBase& iter) {
