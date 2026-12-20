@@ -10068,24 +10068,12 @@ class TritonScheduling(SIMDScheduling):
             wrapper.make_comment(origins)
 
         if config.debug_fusion:
-            from torch._inductor.scheduler import (
-                BaseSchedulerNode,
-                ForeachKernelSchedulerNode,
+            node_names = [
+                n.get_name() for n in node_schedule if isinstance(n, BaseSchedulerNode)
+            ]
+            wrapper.make_comment(
+                f"{wrapper.comment} Fused node name list: {', '.join(node_names)}"
             )
-
-            if not any(
-                isinstance(n, ForeachKernelSchedulerNode) for n in node_schedule
-            ):
-                # We probably should look what are the nodes inside a foreach
-                # schedule node
-                node_names = [
-                    n.get_name()
-                    for n in node_schedule
-                    if isinstance(n, BaseSchedulerNode)
-                ]
-                wrapper.make_comment(
-                    f"{wrapper.comment} Fused node name list: {', '.join(node_names)}"
-                )
 
         if kernel_name:
             debug_handle = set_kernel_post_grad_provenance_tracing(
@@ -10171,8 +10159,21 @@ class TritonScheduling(SIMDScheduling):
         if src_code in wrapper.src_to_kernel:
             kernel_name = wrapper.src_to_kernel[src_code]
         else:
+            from .triton_combo_kernel import ComboKernel
+
             fused_name = (
-                get_fused_kernel_name(node_schedule, config.triton.descriptive_names)
+                get_fused_kernel_name(
+                    node_schedule,
+                    config.triton.descriptive_names,
+                    # A combo kernel is named after the origins of all its
+                    # sub-kernels, which can make a very long name. Kernel names
+                    # become file names: with its prefix and suffix, a name capped
+                    # at 200 stays below the 255-byte limit of most file systems,
+                    # unless aot_inductor.model_name_for_generated_files adds a
+                    # long prefix or an InductorChoices.customize_fused_kernel_name
+                    # override makes the name longer.
+                    max_len=200 if isinstance(kernel, ComboKernel) else None,
+                )
                 if config.triton.descriptive_names
                 else ""
             )

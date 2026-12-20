@@ -174,7 +174,11 @@ class TestBench(TestCase):
             0.003,
         )
 
-    def test_get_fused_kernel_name_windows_truncation(self):
+    @staticmethod
+    def _fake_node_schedule(origin_names):
+        """A node schedule for get_fused_kernel_name: one node with origins of the
+        given names."""
+
         class FakeOrigin:
             def __init__(self, name):
                 self.name = name
@@ -188,11 +192,14 @@ class TestBench(TestCase):
             def __init__(self, origins):
                 self.node = FakeIRNode(origins)
 
-        origins = OrderedSet(
-            FakeOrigin(f"some_very_long_op_name_that_exceeds_the_limit_{i}")
-            for i in range(10)
-        )
-        node_schedule = [FakeSchedulerNode(origins)]
+        return [FakeSchedulerNode(OrderedSet(FakeOrigin(n) for n in origin_names))]
+
+    _LONG_ORIGIN_NAMES = [
+        f"some_very_long_op_name_that_exceeds_the_limit_{i}" for i in range(10)
+    ]
+
+    def test_get_fused_kernel_name_windows_truncation(self):
+        node_schedule = self._fake_node_schedule(self._LONG_ORIGIN_NAMES)
 
         # On non-Windows the full descriptive name is kept.
         with mock.patch("torch._inductor.utils.is_windows", return_value=False):
@@ -205,6 +212,28 @@ class TestBench(TestCase):
             self.assertLessEqual(len(name_win), 50)
             self.assertTrue(name_win.startswith("fused_"))
             self.assertEqual(len(name_win.rsplit("_", 1)[-1]), 8)
+
+    def test_get_fused_kernel_name_max_len(self):
+        # max_len caps the name also off Windows. The hash keeps names that share
+        # the kept prefix apart.
+        node_schedule = self._fake_node_schedule(self._LONG_ORIGIN_NAMES)
+        longer = self._fake_node_schedule([*self._LONG_ORIGIN_NAMES, "extra"])
+        with mock.patch("torch._inductor.utils.is_windows", return_value=False):
+            name = utils.get_fused_kernel_name(node_schedule, "inductor_node")
+            capped = utils.get_fused_kernel_name(
+                node_schedule, "inductor_node", max_len=200
+            )
+            capped_longer = utils.get_fused_kernel_name(
+                longer, "inductor_node", max_len=200
+            )
+        self.assertGreater(len(name), 200)
+        self.assertLessEqual(len(capped), 200)
+        self.assertEqual(capped[:-9], name[: len(capped) - 9])
+        self.assertEqual(capped[:-9], capped_longer[:-9])
+        self.assertNotEqual(capped, capped_longer)
+        # max_len includes the 9-character "_<hash>" suffix.
+        with self.assertRaisesRegex(ValueError, "max_len must be greater than 9"):
+            utils.get_fused_kernel_name(node_schedule, "inductor_node", max_len=9)
 
     def test_do_bench_profile_result_requires_record_function_event(self):
         with self.assertRaisesRegex(RuntimeError, "Failed to capture"):
