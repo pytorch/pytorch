@@ -1737,10 +1737,10 @@ else:
     @parametrize("op", ["pointwise", "reduction", "argmax", "index_sum"])
     def test_dual_index_dtype_shared_body(self, device, op):
         """With dual_index_dtype_shared_body, a kernel's body is generated from the
-        nodes once, both versions are copies of it, and the int32 source is the
-        flag-off kernel's. An argmax keeps indices in the index dtype, so both of its
-        versions are generated from the nodes. Every version is checked on both sides
-        of the lowered int32 limit."""
+        nodes once, both versions are copies of it, and the int32 source is the same
+        as the kernel generated without dual_index_dtype_kernels. An argmax keeps
+        indices in the index dtype, so both of its versions are generated from the
+        nodes. Every version is checked on both sides of the lowered int32 limit."""
         from torch._inductor.codegen.simd import SIMDScheduling
 
         fn = {
@@ -1800,9 +1800,9 @@ else:
         self.assertTrue(int64)
         if op != "argmax":
             # One body for each kernel in others and none for the int64 versions, so
-            # every int64 version reused the body; and the kernels in
-            # others are the flag-off kernels. index_sum shares too: arange writes
-            # int64 explicitly rather than the index dtype.
+            # every int64 version reused the body; and the kernels in others are the
+            # kernels generated without dual_index_dtype_kernels. index_sum shares too:
+            # arange writes int64 explicitly rather than the index dtype.
             self.assertEqual(len(bodies), len(others))
             self.assertEqual(sorted(others), sorted(kernels(flag_off)[0]))
         else:
@@ -1826,11 +1826,12 @@ else:
     )
     def test_dual_index_dtype_shared_body_ops(self, device, op):
         """Common ops whose dual kernels reuse the body: every body is reused, the
-        int32 sources are the flag-off kernels, and
+        int32 sources are the kernels generated without dual_index_dtype_kernels, and
         both versions are right on their side of the lowered int32 limit. In
         index_and_int32_value, the row index is used both as an index and as an
-        explicit int32 value: the flag-off kernel writes them as one variable, and the
-        shared body as two, so there its int32 version has one redundant cast."""
+        explicit int32 value: the kernel generated without dual_index_dtype_kernels
+        writes them as one variable, and the shared body as two, so there its int32
+        version has one redundant cast."""
         fn = {
             "pointwise": lambda x: (x * 1.5 + 1).sin(),
             "transposed": lambda x: x.t().contiguous() + 1,
@@ -1963,9 +1964,9 @@ else:
         the index dtype outside the placeholders (here an argmax's index dtype, with
         argmax let through to body generation), or a kernel attribute that
         SIMDKernel.make_version_from_shared_body does not know how to copy (here an
-        object set on the kernel after its body is generated). Both versions are then
-        generated from the nodes, and both are right on their side of the lowered int32
-        limit."""
+        object set on the kernel after its body is generated). The int64 version is then
+        generated from the nodes, and both versions are right on their side of the
+        lowered int32 limit."""
         import torch._inductor.codegen.common as common
         from torch._inductor.codegen.simd import SIMDScheduling
         from torch.utils._ordered_set import OrderedSet
