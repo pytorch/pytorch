@@ -13,6 +13,7 @@ import operator
 import torch
 import torch.distributed as dist
 import torch.fx as fx
+from torch._inductor.decomposition import select_decomp_table
 from torch._inductor.fx_passes.decomp_comms import (
     decomp_gram_matrix_all_gather,
     find_all_gather_ancestor,
@@ -383,11 +384,10 @@ class TestDecompGramMatrixAllGather(InductorTestCase):
 
     def test_padded_shard_trimming(self):
         """
-        FSDP padding: the shard is padded for divisibility, but the gathered
-        tensor is sliced down to the unpadded total before the Gram compute
-        and split into unpadded per-rank chunks. The getitem output
-        (unpadded_per_rank) is then smaller than the padded shard, so the
-        pass must insert a slice trimming the shard down to the unpadded size.
+        Trimming the gathered tensor (128 -> 120) and splitting into 60 < 64
+        crosses the shard boundary (rank 1 owns shard0[60:64] ++ shard1[0:56]),
+        so replacing each rank's input with shard[:60] silently corrupts both
+        the Gram matrices and outputs. The pass must bail out untouched.
         """
         group_name = "0"
         world_size = 2
@@ -401,14 +401,17 @@ class TestDecompGramMatrixAllGather(InductorTestCase):
                 x_shard, world_size, group_name
             )
             waited = c10d.wait_tensor.default(gathered)
-            # Slice strips padding: keep only the unpadded total rows.
+            # Slice strips 8 rows: rank 0 has [0:64] and rank 1 contributes [0:56].
             X = aten.slice.Tensor(waited, 0, 0, gathered_unpadded)
 
             X = aten.transpose.int(X, -2, -1)
 
             for _ in range(ns_steps):
                 A = aten.mm.default(X, aten.transpose.int(X, -2, -1))
-                X = aten.add.Tensor(X, aten.mm.default(A, X))
+                X = aten.add.Tensor(
+                    aten.mul.Tensor(X, 0.5),
+                    aten.mul.Tensor(aten.mm.default(A, X), 0.1),
+                )
 
             X = aten.transpose.int(X, -2, -1)
 
@@ -417,33 +420,33 @@ class TestDecompGramMatrixAllGather(InductorTestCase):
             return operator.getitem(chunks, 0)
 
         with FakeTensorMode():
-            x_shard = torch.randn(shard_size, 32, device=self.device)
+            x_shard = torch.randn(
+                shard_size, 32, dtype=torch.float64, device=self.device
+            )
             traced = make_fx(padded_step)(x_shard)
 
+        torch.manual_seed(7)
+        x_lt = LocalTensor(
+            {
+                r: torch.randn(shard_size, 32, dtype=torch.float64) * 0.1 * (r + 1)
+                for r in range(world_size)
+            }
+        )
+        with LocalTensorMode(world_size):
+            expected = traced(x_lt)
+
+        graph_before = str(traced.graph)
+        decomp_gram_matrix_all_gather(traced)
+
+        self.assertEqual(str(traced.graph), graph_before)
         self.assertEqual(
             _count_ops(traced.graph, c10d.all_gather_into_tensor.default), 1
         )
-
-        decomp_gram_matrix_all_gather(traced)
-
-        self.assertEqual(
-            _count_ops(traced.graph, c10d.all_gather_into_tensor.default), 0
-        )
-        self.assertGreaterEqual(
-            _count_ops(traced.graph, c10d.all_reduce.default), ns_steps
-        )
-        # Trim path under test: pass slices the placeholder shard to unpadded size.
-        trim_slices = [
-            n
-            for n in traced.graph.nodes
-            if n.op == "call_function"
-            and n.target is aten.slice.Tensor
-            and isinstance(n.args[0], fx.Node)
-            and n.args[0].op == "placeholder"
-            and len(n.args) >= 4
-            and n.args[3] == unpadded_per_rank
-        ]
-        self.assertEqual(len(trim_slices), 1, "pass should insert a shard-trim slice")
+        self.assertEqual(_count_ops(traced.graph, c10d.all_reduce.default), 0)
+        traced.recompile()
+        with LocalTensorMode(world_size):
+            actual = traced(x_lt)
+        self.assertEqual(actual._local_tensors[0], expected._local_tensors[0])
 
     def test_no_transform_multiple_consumed_getitems(self):
         """
@@ -495,75 +498,159 @@ class TestDecompGramMatrixAllGather(InductorTestCase):
         )
         self.assertEqual(_count_ops(traced.graph, c10d.all_reduce.default), 0)
 
+    @staticmethod
+    def _two_global_grams(y, scale_y=1.0, scale_mm=1.0):
+        for _ in range(2):
+            a = aten.mm.default(aten.transpose.int(y, -2, -1), y)
+            mm_term = aten.mm.default(y, a)
+            if scale_y != 1.0:
+                y = aten.mul.Tensor(y, scale_y)
+            if scale_mm != 1.0:
+                mm_term = aten.mul.Tensor(mm_term, scale_mm)
+            y = aten.add.Tensor(y, mm_term)
+        return y
+
+    @staticmethod
+    def _make_local_tensor(shape, seed, scale=0.1, world_size=2):
+        torch.manual_seed(seed)
+        return LocalTensor(
+            {
+                r: torch.randn(*shape, dtype=torch.float64) * scale * (r + 1)
+                for r in range(world_size)
+            }
+        )
+
+    def _assert_no_transform(
+        self,
+        fn,
+        *example_inputs,
+        local_inputs=None,
+        expected_all_gathers=1,
+        world_size=2,
+    ):
+        with FakeTensorMode() as mode:
+            fake_inputs = [mode.from_tensor(t) for t in example_inputs]
+            traced = make_fx(fn)(*fake_inputs)
+
+        expected = None
+        if local_inputs is not None:
+            with LocalTensorMode(world_size):
+                expected = traced(*local_inputs)
+
+        graph_before = str(traced.graph)
+        decomp_gram_matrix_all_gather(traced)
+
+        self.assertEqual(str(traced.graph), graph_before)
+        self.assertEqual(
+            _count_ops(traced.graph, c10d.all_gather_into_tensor.default),
+            expected_all_gathers,
+        )
+        self.assertEqual(_count_ops(traced.graph, c10d.all_reduce.default), 0)
+
+        if local_inputs is not None:
+            traced.recompile()
+            with LocalTensorMode(world_size):
+                actual = traced(*local_inputs)
+            if isinstance(expected, tuple):
+                for a, e in zip(actual, expected):
+                    self.assertEqual(a._local_tensors[0], e._local_tensors[0])
+            else:
+                self.assertEqual(actual._local_tensors[0], expected._local_tensors[0])
+        return traced
+
+    def _assert_transforms_equivalently(
+        self,
+        fn,
+        *example_inputs,
+        local_inputs,
+        expected_all_reduces,
+        expected_all_gathers=0,
+        world_size=2,
+        decomposition_table=None,
+    ):
+        with FakeTensorMode() as mode:
+            fake_inputs = [mode.from_tensor(t) for t in example_inputs]
+            traced = make_fx(fn, decomposition_table=decomposition_table)(*fake_inputs)
+
+        with LocalTensorMode(world_size):
+            expected = traced(*local_inputs)
+
+        decomp_gram_matrix_all_gather(traced)
+        traced.graph.lint()
+
+        self.assertEqual(
+            _count_ops(traced.graph, c10d.all_gather_into_tensor.default),
+            expected_all_gathers,
+        )
+        self.assertEqual(
+            _count_ops(traced.graph, c10d.all_reduce.default),
+            expected_all_reduces,
+        )
+        self.assertEqual(_count_ops(traced.graph, aten.split.Tensor), 0)
+
+        with LocalTensorMode(world_size):
+            actual = traced(*local_inputs)
+        if isinstance(expected, tuple):
+            for a, e in zip(actual, expected):
+                self.assertEqual(a._local_tensors[0], e._local_tensors[0])
+        else:
+            self.assertEqual(actual._local_tensors[0], expected._local_tensors[0])
+        return traced
+
     def test_no_transform_post_split_local_gram(self):
         """
         Regression test for rank-local Gram mms downstream of split -> getitem:
         both xi.T @ xi (contraction dim == shard_rows) and xi @ xi.T where the
-        contraction dim happens to equal gathered_rows must not be rewritten
-        with all_reduce(sum).
+        contraction dim happens to equal gathered_rows must not be rewritten.
         """
         group_name = "0"
         world_size = 2
 
         def post_split_xtx(x_shard):
-            gathered = c10d.all_gather_into_tensor.default(
-                x_shard, world_size, group_name
+            waited = c10d.wait_tensor.default(
+                c10d.all_gather_into_tensor.default(x_shard, world_size, group_name)
             )
-            waited = c10d.wait_tensor.default(gathered)
             xi = operator.getitem(aten.split.Tensor(waited, 32, 0), 0)
             xb = aten.mul.Tensor(xi, 2.0)
-            g1 = aten.mm.default(aten.transpose.int(xi, -2, -1), xi)
-            g2 = aten.mm.default(aten.transpose.int(xb, -2, -1), xb)
-            return g1, g2
+            return (
+                aten.mm.default(aten.transpose.int(xi, -2, -1), xi),
+                aten.mm.default(aten.transpose.int(xb, -2, -1), xb),
+            )
 
         def post_split_xxt_matching_gathered_rows(x_shard):
-            gathered = c10d.all_gather_into_tensor.default(
-                x_shard, world_size, group_name
+            waited = c10d.wait_tensor.default(
+                c10d.all_gather_into_tensor.default(x_shard, world_size, group_name)
             )
-            waited = c10d.wait_tensor.default(gathered)
             # xi has shape (32, 64), so xi @ xi.T contracts over 64 == gathered_rows.
             xi = operator.getitem(aten.split.Tensor(waited, 32, 0), 0)
             xb = aten.mul.Tensor(xi, 2.0)
-            g1 = aten.mm.default(xi, aten.transpose.int(xi, -2, -1))
-            g2 = aten.mm.default(xb, aten.transpose.int(xb, -2, -1))
-            return g1, g2
+            return (
+                aten.mm.default(xi, aten.transpose.int(xi, -2, -1)),
+                aten.mm.default(xb, aten.transpose.int(xb, -2, -1)),
+            )
 
         for fn, shape in (
             (post_split_xtx, (32, 16)),
             (post_split_xxt_matching_gathered_rows, (32, 64)),
         ):
-            with FakeTensorMode():
-                traced = make_fx(fn)(
-                    torch.randn(*shape, dtype=torch.float64, device=self.device)
+            with self.subTest(case=fn.__name__):
+                x_lt = LocalTensor(
+                    {
+                        r: torch.full(shape, float(r + 1), dtype=torch.float64)
+                        for r in range(world_size)
+                    }
                 )
-
-            x_lt = LocalTensor(
-                {
-                    r: torch.full(shape, float(r + 1), dtype=torch.float64)
-                    for r in range(2)
-                }
-            )
-            with LocalTensorMode(world_size):
-                expected = traced(x_lt)
-
-            decomp_gram_matrix_all_gather(traced)
-
-            self.assertEqual(
-                _count_ops(traced.graph, c10d.all_gather_into_tensor.default), 1
-            )
-            self.assertEqual(_count_ops(traced.graph, c10d.all_reduce.default), 0)
-            self.assertEqual(_count_ops(traced.graph, aten.split.Tensor), 1)
-
-            with LocalTensorMode(world_size):
-                actual = traced(x_lt)
-            for a, e in zip(actual, expected):
-                self.assertEqual(a._local_tensors[0], e._local_tensors[0])
+                traced = self._assert_no_transform(
+                    fn,
+                    torch.randn(*shape, dtype=torch.float64, device=self.device),
+                    local_inputs=(x_lt,),
+                )
+                self.assertEqual(_count_ops(traced.graph, aten.split.Tensor), 1)
 
     def test_no_transform_partial_slice_and_split_variants(self):
         """
-        Un-gathering via split_with_sizes, view+select, non-entry slice/narrow
-        inside the pre-split chain, or a non-SPMD split_size must not trigger
-        a rewrite or leave dead trim slices in the graph.
+        Un-gathering via split_with_sizes, view+select, non-entry slice inside
+        the pre-split chain, or a non-SPMD split_size must bail out untouched.
         """
         group_name = "0"
         world_size = 2
@@ -591,24 +678,23 @@ class TestDecompGramMatrixAllGather(InductorTestCase):
             )
 
         def partial_slice_inside_chain(x_shard):
-            y = c10d.wait_tensor.default(
-                c10d.all_gather_into_tensor.default(x_shard, world_size, group_name)
+            y = self._two_global_grams(
+                c10d.wait_tensor.default(
+                    c10d.all_gather_into_tensor.default(x_shard, world_size, group_name)
+                )
             )
-            for _ in range(2):
-                a = aten.mm.default(aten.transpose.int(y, -2, -1), y)
-                y = aten.add.Tensor(y, aten.mm.default(y, a))
             sub = aten.slice.Tensor(y, 0, 0, 32)
             g_sub = aten.mm.default(aten.transpose.int(sub, -2, -1), sub)
-            out = aten.mm.default(y, g_sub)
-            return operator.getitem(aten.split.Tensor(out, 32, 0), 0)
+            return operator.getitem(
+                aten.split.Tensor(aten.mm.default(y, g_sub), 32, 0), 0
+            )
 
         def non_spmd_split_size(x_shard):
-            y = c10d.wait_tensor.default(
-                c10d.all_gather_into_tensor.default(x_shard, world_size, group_name)
+            y = self._two_global_grams(
+                c10d.wait_tensor.default(
+                    c10d.all_gather_into_tensor.default(x_shard, world_size, group_name)
+                )
             )
-            for _ in range(2):
-                a = aten.mm.default(aten.transpose.int(y, -2, -1), y)
-                y = aten.add.Tensor(y, aten.mm.default(y, a))
             # 16 * world_size (32) != gathered_rows (64)
             return operator.getitem(aten.split.Tensor(y, 16, 0), 0)
 
@@ -618,35 +704,13 @@ class TestDecompGramMatrixAllGather(InductorTestCase):
             partial_slice_inside_chain,
             non_spmd_split_size,
         ):
-            with FakeTensorMode():
-                traced = make_fx(fn)(torch.randn(32, 16, device=self.device))
-
-            if fn in (post_split_with_sizes, post_view_select):
-                mm_nodes = traced.graph.find_nodes(
-                    op="call_function", target=aten.mm.default
-                )
-                for mm_node in mm_nodes:
-                    self.assertIsNone(find_all_gather_ancestor(mm_node))
-
-            slice_count_before = _count_ops(traced.graph, aten.slice.Tensor)
-            decomp_gram_matrix_all_gather(traced)
-
-            self.assertEqual(
-                _count_ops(traced.graph, c10d.all_gather_into_tensor.default), 1
-            )
-            self.assertEqual(_count_ops(traced.graph, c10d.all_reduce.default), 0)
-            self.assertEqual(
-                _count_ops(traced.graph, aten.slice.Tensor), slice_count_before
-            )
+            with self.subTest(case=fn.__name__):
+                self._assert_no_transform(fn, torch.randn(32, 16, device=self.device))
 
     def test_mixed_pre_split_global_and_post_split_local_gram(self):
         """
-        When a graph has both pre-split global Gram mms and a post-split
-        rank-local Gram mm:
-        - With >= _MIN_GRAM_MMS pre-split Grams, only the pre-split Grams are
-          rewritten and the post-split local Gram stays rank-local.
-        - With only 1 pre-split Gram + 1 post-split Gram, the post-split Gram
-          must not count toward _MIN_GRAM_MMS so the pass bails out.
+        With >= _MIN_GRAM_MMS pre-split Grams plus a post-split local Gram, only
+        the pre-split Grams get all_reduce; with 1 pre + 1 post, the pass bails.
         """
         group_name = "0"
         world_size = 2
@@ -665,38 +729,13 @@ class TestDecompGramMatrixAllGather(InductorTestCase):
                 )
             X = aten.transpose.int(X, -2, -1)
             xi = operator.getitem(aten.split.Tensor(X, 32, 0), 0)
-            local_gram = aten.mm.default(aten.transpose.int(xi, -2, -1), xi)
-            return xi, local_gram
+            return xi, aten.mm.default(aten.transpose.int(xi, -2, -1), xi)
 
-        with FakeTensorMode():
-            traced = make_fx(mixed_decomposable)(
-                torch.randn(32, 16, dtype=torch.float64, device=self.device)
-            )
-
-        torch.manual_seed(0)
-        x_lt = LocalTensor(
-            {
-                r: torch.randn(32, 16, dtype=torch.float64) * 0.1 * (r + 1)
-                for r in range(2)
-            }
-        )
-        with LocalTensorMode(world_size):
-            expected_xi, expected_local = traced(x_lt)
-
-        decomp_gram_matrix_all_gather(traced)
-
-        self.assertEqual(
-            _count_ops(traced.graph, c10d.all_gather_into_tensor.default), 0
-        )
-        # Only the 3 pre-split global Grams get all_reduce; local_gram does not.
-        self.assertEqual(_count_ops(traced.graph, c10d.all_reduce.default), ns_steps)
-        self.assertEqual(_count_ops(traced.graph, aten.split.Tensor), 0)
-
-        with LocalTensorMode(world_size):
-            actual_xi, actual_local = traced(x_lt)
-        self.assertEqual(actual_xi._local_tensors[0], expected_xi._local_tensors[0])
-        self.assertEqual(
-            actual_local._local_tensors[0], expected_local._local_tensors[0]
+        self._assert_transforms_equivalently(
+            mixed_decomposable,
+            torch.randn(32, 16, dtype=torch.float64, device=self.device),
+            local_inputs=(self._make_local_tensor((32, 16), seed=0),),
+            expected_all_reduces=ns_steps,
         )
 
         def one_pre_one_post(x_shard):
@@ -708,26 +747,16 @@ class TestDecompGramMatrixAllGather(InductorTestCase):
             xi = operator.getitem(aten.split.Tensor(y, 32, 0), 0)
             return xi, aten.mm.default(aten.transpose.int(xi, -2, -1), xi)
 
-        with FakeTensorMode():
-            traced_threshold = make_fx(one_pre_one_post)(
-                torch.randn(32, 16, device=self.device)
-            )
-
-        decomp_gram_matrix_all_gather(traced_threshold)
-
-        self.assertEqual(
-            _count_ops(traced_threshold.graph, c10d.all_gather_into_tensor.default), 1
+        self._assert_no_transform(
+            one_pre_one_post, torch.randn(32, 16, device=self.device)
         )
-        self.assertEqual(_count_ops(traced_threshold.graph, c10d.all_reduce.default), 0)
 
     def test_pre_split_contraction_dim_and_outer_gram(self):
         """
         Inside the pre-split chain:
-        - A Gram mm on an already-reduced (K, K) matrix (A @ A.T, contraction
-          dim K != gathered_rows) must not receive an all_reduce(sum), while
-          the true global Grams (contraction dim == gathered_rows) still do.
-        - A non-decomposable outer Gram (Y @ Y.T, output dim == gathered_rows)
-          must prevent rewriting the all_gather.
+        - A replicated (K, K) Gram (A @ A.T) does not receive an all_reduce.
+        - A square X.T @ X where K == gathered_rows still decomposes cleanly.
+        - An outer Gram (Y @ Y.T, sa=0, sb=1) causes a clean bailout.
         """
         group_name = "0"
         world_size = 2
@@ -747,110 +776,108 @@ class TestDecompGramMatrixAllGather(InductorTestCase):
             X = aten.transpose.int(X, -2, -1)
             return operator.getitem(aten.split.Tensor(X, 32, 0), 0)
 
-        with FakeTensorMode():
-            traced = make_fx(nested_replicated_gram)(
-                torch.randn(32, 16, dtype=torch.float64, device=self.device)
-            )
-
-        torch.manual_seed(1)
-        x_lt = LocalTensor(
-            {
-                r: torch.randn(32, 16, dtype=torch.float64) * 0.1 * (r + 1)
-                for r in range(2)
-            }
+        self._assert_transforms_equivalently(
+            nested_replicated_gram,
+            torch.randn(32, 16, dtype=torch.float64, device=self.device),
+            local_inputs=(self._make_local_tensor((32, 16), seed=1),),
+            expected_all_reduces=ns_steps,
         )
-        with LocalTensorMode(world_size):
-            expected = traced(x_lt)
 
-        decomp_gram_matrix_all_gather(traced)
-
-        self.assertEqual(
-            _count_ops(traced.graph, c10d.all_gather_into_tensor.default), 0
-        )
-        self.assertEqual(_count_ops(traced.graph, c10d.all_reduce.default), ns_steps)
-        self.assertEqual(_count_ops(traced.graph, aten.split.Tensor), 0)
-
-        with LocalTensorMode(world_size):
-            actual = traced(x_lt)
-        self.assertEqual(actual._local_tensors[0], expected._local_tensors[0])
-
-        def mixed_with_outer_gram(x_shard):
-            y = c10d.wait_tensor.default(
-                c10d.all_gather_into_tensor.default(x_shard, world_size, group_name)
+        def square_xtx_matching_gathered_rows(x_shard):
+            # Shard (32, 64) -> gathered (64, 64). X.T @ X contracts sharded dim 0.
+            y = self._two_global_grams(
+                c10d.wait_tensor.default(
+                    c10d.all_gather_into_tensor.default(x_shard, world_size, group_name)
+                ),
+                scale_y=0.5,
+                scale_mm=0.05,
             )
-            for _ in range(2):
-                a = aten.mm.default(aten.transpose.int(y, -2, -1), y)
-                y = aten.add.Tensor(y, aten.mm.default(y, a))
-            # Outer product (64, 64) depends on gathered_rows.
-            outer = aten.mm.default(y, aten.transpose.int(y, -2, -1))
-            y = aten.mm.default(outer, y)
             return operator.getitem(aten.split.Tensor(y, 32, 0), 0)
 
-        with FakeTensorMode():
-            traced_outer = make_fx(mixed_with_outer_gram)(
-                torch.randn(32, 16, device=self.device)
+        self._assert_transforms_equivalently(
+            square_xtx_matching_gathered_rows,
+            torch.randn(32, 64, dtype=torch.float64, device=self.device),
+            local_inputs=(self._make_local_tensor((32, 64), seed=11, scale=0.05),),
+            expected_all_reduces=2,
+        )
+
+        def mixed_with_outer_gram(x_shard):
+            y = self._two_global_grams(
+                c10d.wait_tensor.default(
+                    c10d.all_gather_into_tensor.default(x_shard, world_size, group_name)
+                )
+            )
+            # Outer product (64, 64) has sa=0, sb=1 and cannot decompose.
+            outer = aten.mm.default(y, aten.transpose.int(y, -2, -1))
+            return operator.getitem(
+                aten.split.Tensor(aten.mm.default(outer, y), 32, 0), 0
             )
 
-        decomp_gram_matrix_all_gather(traced_outer)
-
-        self.assertEqual(
-            _count_ops(traced_outer.graph, c10d.all_gather_into_tensor.default), 1
+        self._assert_no_transform(
+            mixed_with_outer_gram, torch.randn(32, 16, device=self.device)
         )
-        self.assertEqual(_count_ops(traced_outer.graph, c10d.all_reduce.default), 0)
 
-    def test_pre_split_global_gram_xtx_numerics(self):
+    def test_pre_split_global_gram_xtx_and_post_grad_decomps(self):
         """
-        Positive control: pre-split global X.T @ X (untransposed (S*W, K) input)
-        contracts along gathered_rows and decomposes with exact numerical match.
+        Positive controls for untransposed X.T @ X and for Inductor post-grad
+        decomposed graphs (select_decomp_table -> permute / pow / sum).
         """
         group_name = "0"
         world_size = 2
 
         def global_xtx(x_shard):
-            y = c10d.wait_tensor.default(
-                c10d.all_gather_into_tensor.default(x_shard, world_size, group_name)
+            y = self._two_global_grams(
+                c10d.wait_tensor.default(
+                    c10d.all_gather_into_tensor.default(x_shard, world_size, group_name)
+                ),
+                scale_y=0.5,
+                scale_mm=0.1,
             )
-            for _ in range(2):
-                a = aten.mm.default(aten.transpose.int(y, -2, -1), y)
-                y = aten.add.Tensor(
-                    aten.mul.Tensor(y, 0.5),
-                    aten.mul.Tensor(aten.mm.default(y, a), 0.1),
-                )
             return operator.getitem(aten.split.Tensor(y, 32, 0), 0)
 
-        with FakeTensorMode():
-            traced = make_fx(global_xtx)(
-                torch.randn(32, 16, dtype=torch.float64, device=self.device)
+        def muon_with_l2_norm(x_shard):
+            waited = c10d.wait_tensor.default(
+                c10d.all_gather_into_tensor.default(x_shard, world_size, group_name)
+            )
+            n = aten.clamp_min.default(
+                aten.linalg_vector_norm.default(waited, 2, [-2, -1], True), 1e-7
+            )
+            X = aten.transpose.int(aten.div.Tensor(waited, n), -2, -1)
+            for _ in range(2):
+                A = aten.mm.default(X, aten.transpose.int(X, -2, -1))
+                X = aten.add.Tensor(
+                    aten.mul.Tensor(X, 0.5),
+                    aten.mul.Tensor(aten.mm.default(A, X), 0.1),
+                )
+            X = aten.transpose.int(X, -2, -1)
+            return operator.getitem(aten.split.Tensor(X, 32, 0), 0)
+
+        x_meta = torch.randn(32, 16, dtype=torch.float64, device=self.device)
+        x_lt = self._make_local_tensor((32, 16), seed=2)
+
+        with self.subTest(case="global_xtx_raw"):
+            self._assert_transforms_equivalently(
+                global_xtx, x_meta, local_inputs=(x_lt,), expected_all_reduces=2
             )
 
-        torch.manual_seed(2)
-        x_lt = LocalTensor(
-            {
-                r: torch.randn(32, 16, dtype=torch.float64) * 0.1 * (r + 1)
-                for r in range(2)
-            }
-        )
-        with LocalTensorMode(world_size):
-            expected = traced(x_lt)
-
-        decomp_gram_matrix_all_gather(traced)
-
-        self.assertEqual(
-            _count_ops(traced.graph, c10d.all_gather_into_tensor.default), 0
-        )
-        self.assertEqual(_count_ops(traced.graph, c10d.all_reduce.default), 2)
-        self.assertEqual(_count_ops(traced.graph, aten.split.Tensor), 0)
-
-        with LocalTensorMode(world_size):
-            actual = traced(x_lt)
-        self.assertEqual(actual._local_tensors[0], expected._local_tensors[0])
+        with self.subTest(case="muon_post_grad_decomps"):
+            traced = self._assert_transforms_equivalently(
+                muon_with_l2_norm,
+                x_meta,
+                local_inputs=(x_lt,),
+                expected_all_reduces=3,  # 2 Gram mms + 1 decomposed pow/sum L2 norm
+                decomposition_table=select_decomp_table(),
+            )
+            # Confirm select_decomp_table produced real post-grad permute/sum ops.
+            self.assertGreater(_count_ops(traced.graph, aten.permute.default), 0)
+            self.assertGreater(_count_ops(traced.graph, aten.sum.dim_IntList), 0)
 
     def test_deep_chain_beyond_max_depth_and_secondary_all_gather(self):
         """
-        Forward chain analysis must discover every sharded Gram mm in chain even
-        when:
+        Forward chain analysis discovers every sharded Gram mm even when:
         - The chain exceeds find_all_gather_ancestor's max_depth=30 (17-step loop).
-        - A closer secondary all_gather feeds a replicated scalar into chain.
+        - A closer secondary all_gather (BFS depth 2 vs primary depth 3+) feeds
+          a replicated scalar into the chain.
         """
         group_name = "0"
         world_size = 2
@@ -870,32 +897,12 @@ class TestDecompGramMatrixAllGather(InductorTestCase):
             X = aten.transpose.int(X, -2, -1)
             return operator.getitem(aten.split.Tensor(X, 32, 0), 0)
 
-        with FakeTensorMode():
-            traced_deep = make_fx(deep_loop)(
-                torch.randn(32, 16, dtype=torch.float64, device=self.device)
-            )
+        x_meta = torch.randn(32, 16, dtype=torch.float64, device=self.device)
+        x_lt = self._make_local_tensor((32, 16), seed=3, scale=0.05)
 
-        torch.manual_seed(3)
-        x_lt = LocalTensor(
-            {
-                r: torch.randn(32, 16, dtype=torch.float64) * 0.05 * (r + 1)
-                for r in range(2)
-            }
+        self._assert_transforms_equivalently(
+            deep_loop, x_meta, local_inputs=(x_lt,), expected_all_reduces=steps
         )
-        with LocalTensorMode(world_size):
-            expected_deep = traced_deep(x_lt)
-
-        decomp_gram_matrix_all_gather(traced_deep)
-
-        self.assertEqual(
-            _count_ops(traced_deep.graph, c10d.all_gather_into_tensor.default), 0
-        )
-        self.assertEqual(_count_ops(traced_deep.graph, c10d.all_reduce.default), steps)
-        self.assertEqual(_count_ops(traced_deep.graph, aten.split.Tensor), 0)
-
-        with LocalTensorMode(world_size):
-            actual_deep = traced_deep(x_lt)
-        self.assertEqual(actual_deep._local_tensors[0], expected_deep._local_tensors[0])
 
         def secondary_ag_scalar(x_shard, aux_shard):
             y = c10d.wait_tensor.default(
@@ -905,63 +912,59 @@ class TestDecompGramMatrixAllGather(InductorTestCase):
             y1 = aten.add.Tensor(
                 aten.mul.Tensor(y, 0.5), aten.mul.Tensor(aten.mm.default(y, a1), 0.1)
             )
-            # Closer secondary all_gather produces a replicated scalar.
+            # Depth-2 path z -> scale(sum) -> aux(wait) beats primary depth 3+ from z.
             aux = c10d.wait_tensor.default(
                 c10d.all_gather_into_tensor.default(aux_shard, world_size, group_name)
             )
-            scale = aten.mul.Tensor(aten.sum.default(aux), 0.01)
-            z = aten.add.Tensor(y1, scale)
+            scale = aten.sum.default(aux)
+            z = aten.add.Tensor(scale, y1)
             a2 = aten.mm.default(aten.transpose.int(z, -2, -1), z)
             y2 = aten.add.Tensor(
                 aten.mul.Tensor(z, 0.5), aten.mul.Tensor(aten.mm.default(z, a2), 0.1)
             )
             return operator.getitem(aten.split.Tensor(y2, 32, 0), 0)
 
-        with FakeTensorMode():
-            traced_sec = make_fx(secondary_ag_scalar)(
-                torch.randn(32, 16, dtype=torch.float64, device=self.device),
-                torch.randn(4, 4, dtype=torch.float64, device=self.device),
+        aux_meta = torch.randn(4, 4, dtype=torch.float64, device=self.device)
+        aux_lt = self._make_local_tensor((4, 4), seed=4, scale=0.05)
+
+        # Verify precondition: backward BFS from the second Gram hits the secondary AG.
+        with FakeTensorMode() as mode:
+            probe = make_fx(secondary_ag_scalar)(
+                mode.from_tensor(x_meta), mode.from_tensor(aux_meta)
             )
-
-        aux_lt = LocalTensor(
-            {
-                r: torch.randn(4, 4, dtype=torch.float64) * 0.1 * (r + 1)
-                for r in range(2)
-            }
+        ags = probe.graph.find_nodes(
+            op="call_function", target=c10d.all_gather_into_tensor.default
         )
-        with LocalTensorMode(world_size):
-            expected_sec = traced_sec(x_lt, aux_lt)
+        mms = [
+            n
+            for n in probe.graph.find_nodes(op="call_function", target=aten.mm.default)
+            if n.args[0].target is aten.transpose.int
+        ]
+        anc = find_all_gather_ancestor(mms[-1].args[1])
+        self.assertIsNotNone(anc)
+        self.assertIs(anc.ag_node, ags[1])
 
-        decomp_gram_matrix_all_gather(traced_sec)
-
-        # Primary all_gather is eliminated; secondary all_gather remains.
-        self.assertEqual(
-            _count_ops(traced_sec.graph, c10d.all_gather_into_tensor.default), 1
+        self._assert_transforms_equivalently(
+            secondary_ag_scalar,
+            x_meta,
+            aux_meta,
+            local_inputs=(x_lt, aux_lt),
+            expected_all_reduces=2,
+            expected_all_gathers=1,
         )
-        self.assertEqual(_count_ops(traced_sec.graph, c10d.all_reduce.default), 2)
-        self.assertEqual(_count_ops(traced_sec.graph, aten.split.Tensor), 0)
-
-        with LocalTensorMode(world_size):
-            actual_sec = traced_sec(x_lt, aux_lt)
-        self.assertEqual(actual_sec._local_tensors[0], expected_sec._local_tensors[0])
 
     def test_no_transform_view_and_sharded_ops_inside_chain(self):
         """
         Unsupported ops touching sharded tensors inside the pre-split chain
-        (view+select, slice_copy, narrow, gather, or sharded_0 @ sharded_1 outer
-        mm) must cause a clean bailout with zero graph mutation and no crash.
+        (view+select, slice_copy, gather, sharded_0 @ sharded_1 outer mm) or
+        out-of-chain operands depending on the rank-local shard must bail out
+        with zero graph mutation.
         """
         group_name = "0"
         world_size = 2
 
-        def _two_global_grams(y):
-            for _ in range(2):
-                a = aten.mm.default(aten.transpose.int(y, -2, -1), y)
-                y = aten.add.Tensor(y, aten.mm.default(y, a))
-            return y
-
         def view_dynamic_select(x_shard):
-            y = _two_global_grams(
+            y = self._two_global_grams(
                 c10d.wait_tensor.default(
                     c10d.all_gather_into_tensor.default(x_shard, world_size, group_name)
                 )
@@ -971,7 +974,7 @@ class TestDecompGramMatrixAllGather(InductorTestCase):
             return operator.getitem(aten.split.Tensor(aten.mm.default(y, g), 32, 0), 0)
 
         def view_static_select(x_shard):
-            y = _two_global_grams(
+            y = self._two_global_grams(
                 c10d.wait_tensor.default(
                     c10d.all_gather_into_tensor.default(x_shard, world_size, group_name)
                 )
@@ -981,7 +984,7 @@ class TestDecompGramMatrixAllGather(InductorTestCase):
             return operator.getitem(aten.split.Tensor(aten.mm.default(y, g), 32, 0), 0)
 
         def slice_copy_inside_chain(x_shard):
-            y = _two_global_grams(
+            y = self._two_global_grams(
                 c10d.wait_tensor.default(
                     c10d.all_gather_into_tensor.default(x_shard, world_size, group_name)
                 )
@@ -990,18 +993,43 @@ class TestDecompGramMatrixAllGather(InductorTestCase):
             g = aten.mm.default(aten.transpose.int(sub, -2, -1), sub)
             return operator.getitem(aten.split.Tensor(aten.mm.default(y, g), 32, 0), 0)
 
-        def narrow_inside_chain(x_shard):
-            y = _two_global_grams(
-                c10d.wait_tensor.default(
-                    c10d.all_gather_into_tensor.default(x_shard, world_size, group_name)
-                )
+        def sharded_outer_mm(x_shard):
+            g = c10d.wait_tensor.default(
+                c10d.all_gather_into_tensor.default(x_shard, world_size, group_name)
             )
-            sub = aten.narrow.default(y, 0, 0, 32)
-            g = aten.mm.default(aten.transpose.int(sub, -2, -1), sub)
-            return operator.getitem(aten.split.Tensor(aten.mm.default(y, g), 32, 0), 0)
+            precond = self._two_global_grams(g)
+            # (64, 16) @ (16, 64) -> (64, 64), split gives (32, 64).
+            outer = aten.mm.default(g, aten.permute.default(precond, [1, 0]))
+            return operator.getitem(aten.split.Tensor(outer, 32, 0), 0)
+
+        def out_of_chain_shard_scale(x_shard):
+            waited = c10d.wait_tensor.default(
+                c10d.all_gather_into_tensor.default(x_shard, world_size, group_name)
+            )
+            # Rank-local scalar from x_shard outside chain is NOT replicated.
+            local_scale = aten.sum.default(x_shard)
+            y = self._two_global_grams(
+                aten.mul.Tensor(waited, local_scale), scale_y=0.5, scale_mm=0.01
+            )
+            return operator.getitem(aten.split.Tensor(y, 32, 0), 0)
+
+        def out_of_chain_shard_replicated_mix(x_shard):
+            y = c10d.wait_tensor.default(
+                c10d.all_gather_into_tensor.default(x_shard, world_size, group_name)
+            )
+            local_scale = aten.sum.default(x_shard)
+            for _ in range(2):
+                a = aten.mm.default(aten.transpose.int(y, -2, -1), y)
+                # Mixes replicated Gram with rank-local shard reduction.
+                a_local = aten.add.Tensor(a, local_scale)
+                y = aten.add.Tensor(
+                    aten.mul.Tensor(y, 0.5),
+                    aten.mul.Tensor(aten.mm.default(y, a_local), 0.01),
+                )
+            return operator.getitem(aten.split.Tensor(y, 32, 0), 0)
 
         def gather_inside_chain(x_shard, idx):
-            y = _two_global_grams(
+            y = self._two_global_grams(
                 c10d.wait_tensor.default(
                     c10d.all_gather_into_tensor.default(x_shard, world_size, group_name)
                 )
@@ -1010,53 +1038,28 @@ class TestDecompGramMatrixAllGather(InductorTestCase):
             g = aten.mm.default(aten.transpose.int(sub, -2, -1), sub)
             return operator.getitem(aten.split.Tensor(aten.mm.default(y, g), 32, 0), 0)
 
-        def sharded_outer_mm(x_shard):
-            g = c10d.wait_tensor.default(
-                c10d.all_gather_into_tensor.default(x_shard, world_size, group_name)
-            )
-            precond = _two_global_grams(g)
-            # (64, 16) @ (16, 64) -> (64, 64), split gives (32, 64).
-            outer = aten.mm.default(g, aten.permute.default(precond, [1, 0]))
-            return operator.getitem(aten.split.Tensor(outer, 32, 0), 0)
-
+        x_meta = torch.randn(32, 16, device=self.device)
         for fn in (
             view_dynamic_select,
             view_static_select,
             slice_copy_inside_chain,
-            narrow_inside_chain,
             sharded_outer_mm,
         ):
-            with FakeTensorMode():
-                x_meta = torch.randn(32, 16, device=self.device)
-                traced = make_fx(fn)(x_meta)
-                expected_shape = traced(x_meta).shape
+            with self.subTest(case=fn.__name__):
+                self._assert_no_transform(fn, x_meta)
 
-            code_before = traced.code
-            decomp_gram_matrix_all_gather(traced)
+        x_meta64 = torch.randn(32, 16, dtype=torch.float64, device=self.device)
+        x_lt = self._make_local_tensor((32, 16), seed=8)
+        for fn in (out_of_chain_shard_scale, out_of_chain_shard_replicated_mix):
+            with self.subTest(case=fn.__name__):
+                self._assert_no_transform(fn, x_meta64, local_inputs=(x_lt,))
 
-            self.assertEqual(
-                _count_ops(traced.graph, c10d.all_gather_into_tensor.default), 1
-            )
-            self.assertEqual(_count_ops(traced.graph, c10d.all_reduce.default), 0)
-            self.assertEqual(traced.code, code_before)
-            with FakeTensorMode():
-                self.assertEqual(
-                    traced(torch.randn(32, 16, device=self.device)).shape,
-                    expected_shape,
-                )
-
-        with FakeTensorMode():
-            traced_gather = make_fx(gather_inside_chain)(
-                torch.randn(32, 16, device=self.device),
+        with self.subTest(case="gather_inside_chain"):
+            self._assert_no_transform(
+                gather_inside_chain,
+                x_meta,
                 torch.zeros(32, 16, dtype=torch.int64, device=self.device),
             )
-        code_before = traced_gather.code
-        decomp_gram_matrix_all_gather(traced_gather)
-        self.assertEqual(
-            _count_ops(traced_gather.graph, c10d.all_gather_into_tensor.default), 1
-        )
-        self.assertEqual(_count_ops(traced_gather.graph, c10d.all_reduce.default), 0)
-        self.assertEqual(traced_gather.code, code_before)
 
     def test_replicated_gram_matching_gathered_rows_not_reduced(self):
         """
@@ -1085,32 +1088,12 @@ class TestDecompGramMatrixAllGather(InductorTestCase):
             X = aten.transpose.int(X, -2, -1)
             return operator.getitem(aten.split.Tensor(X, 32, 0), 0)
 
-        with FakeTensorMode():
-            traced = make_fx(replicated_repeat_gram)(
-                torch.randn(32, 16, dtype=torch.float64, device=self.device)
-            )
-
-        torch.manual_seed(4)
-        x_lt = LocalTensor(
-            {
-                r: torch.randn(32, 16, dtype=torch.float64) * 0.1 * (r + 1)
-                for r in range(2)
-            }
+        self._assert_transforms_equivalently(
+            replicated_repeat_gram,
+            torch.randn(32, 16, dtype=torch.float64, device=self.device),
+            local_inputs=(self._make_local_tensor((32, 16), seed=4),),
+            expected_all_reduces=ns_steps,
         )
-        with LocalTensorMode(world_size):
-            expected = traced(x_lt)
-
-        decomp_gram_matrix_all_gather(traced)
-
-        self.assertEqual(
-            _count_ops(traced.graph, c10d.all_gather_into_tensor.default), 0
-        )
-        self.assertEqual(_count_ops(traced.graph, c10d.all_reduce.default), ns_steps)
-        self.assertEqual(_count_ops(traced.graph, aten.split.Tensor), 0)
-
-        with LocalTensorMode(world_size):
-            actual = traced(x_lt)
-        self.assertEqual(actual._local_tensors[0], expected._local_tensors[0])
 
     def test_no_transform_cat_before_split_and_sub_shard_entry_slice(self):
         """
@@ -1121,12 +1104,11 @@ class TestDecompGramMatrixAllGather(InductorTestCase):
         world_size = 2
 
         def cat_before_split(x_shard):
-            y = c10d.wait_tensor.default(
-                c10d.all_gather_into_tensor.default(x_shard, world_size, group_name)
+            y = self._two_global_grams(
+                c10d.wait_tensor.default(
+                    c10d.all_gather_into_tensor.default(x_shard, world_size, group_name)
+                )
             )
-            for _ in range(2):
-                a = aten.mm.default(aten.transpose.int(y, -2, -1), y)
-                y = aten.add.Tensor(y, aten.mm.default(y, a))
             doubled = aten.cat.default([y, y], 0)
             return operator.getitem(aten.split.Tensor(doubled, 32, 0), 0)
 
@@ -1135,24 +1117,13 @@ class TestDecompGramMatrixAllGather(InductorTestCase):
                 c10d.all_gather_into_tensor.default(x_shard, world_size, group_name)
             )
             # Slice 16 rows < shard_rows (32): only rank 0's first half.
-            y = aten.slice.Tensor(waited, 0, 0, 16)
-            for _ in range(2):
-                a = aten.mm.default(aten.transpose.int(y, -2, -1), y)
-                y = aten.add.Tensor(y, aten.mm.default(y, a))
+            y = self._two_global_grams(aten.slice.Tensor(waited, 0, 0, 16))
             return operator.getitem(aten.split.Tensor(y, 8, 0), 0)
 
+        x_meta = torch.randn(32, 16, device=self.device)
         for fn in (cat_before_split, sub_shard_entry_slice):
-            with FakeTensorMode():
-                traced = make_fx(fn)(torch.randn(32, 16, device=self.device))
-
-            code_before = traced.code
-            decomp_gram_matrix_all_gather(traced)
-
-            self.assertEqual(
-                _count_ops(traced.graph, c10d.all_gather_into_tensor.default), 1
-            )
-            self.assertEqual(_count_ops(traced.graph, c10d.all_reduce.default), 0)
-            self.assertEqual(traced.code, code_before)
+            with self.subTest(case=fn.__name__):
+                self._assert_no_transform(fn, x_meta)
 
     def test_no_transform_symbolic_shapes(self):
         """
@@ -1165,19 +1136,20 @@ class TestDecompGramMatrixAllGather(InductorTestCase):
         world_size = 2
 
         def symbolic_gram(x_shard):
-            y = c10d.wait_tensor.default(
-                c10d.all_gather_into_tensor.default(x_shard, world_size, group_name)
+            y = self._two_global_grams(
+                c10d.wait_tensor.default(
+                    c10d.all_gather_into_tensor.default(x_shard, world_size, group_name)
+                )
             )
-            for _ in range(2):
-                a = aten.mm.default(aten.transpose.int(y, -2, -1), y)
-                y = aten.add.Tensor(y, aten.mm.default(y, a))
             return operator.getitem(aten.split.Tensor(y, 32, 0), 0)
 
         # Backed symbolic shapes (both dims SymInt).
         traced_backed = make_fx(symbolic_gram, tracing_mode="symbolic")(
             torch.randn(32, 16, device=self.device)
         )
+        graph_before = str(traced_backed.graph)
         decomp_gram_matrix_all_gather(traced_backed)
+        self.assertEqual(str(traced_backed.graph), graph_before)
         self.assertEqual(
             _count_ops(traced_backed.graph, c10d.all_gather_into_tensor.default), 1
         )
@@ -1189,7 +1161,9 @@ class TestDecompGramMatrixAllGather(InductorTestCase):
             u = mode.shape_env.create_unbacked_symint()
             x_unbacked = torch.empty((32, u), device=self.device)
             traced_unbacked = make_fx(symbolic_gram)(x_unbacked)
+        graph_before = str(traced_unbacked.graph)
         decomp_gram_matrix_all_gather(traced_unbacked)
+        self.assertEqual(str(traced_unbacked.graph), graph_before)
         self.assertEqual(
             _count_ops(traced_unbacked.graph, c10d.all_gather_into_tensor.default), 1
         )
@@ -1197,8 +1171,8 @@ class TestDecompGramMatrixAllGather(InductorTestCase):
 
     def test_no_transform_non_l2_scalar_norm(self):
         """
-        Non-L2 norms such as aten.norm.Scalar(y, 1.0) or keyword ord=1.0 inside
-        a 2-Gram chain must bail out rather than applying L2 all_reduce math.
+        Non-L2 norms (aten.norm.Scalar(y, 1.0) and aten.linalg_vector_norm(y, 1.0))
+        inside a 2-Gram chain must bail out rather than applying L2 all_reduce math.
         """
         group_name = "0"
         world_size = 2
@@ -1208,55 +1182,22 @@ class TestDecompGramMatrixAllGather(InductorTestCase):
                 c10d.all_gather_into_tensor.default(x_shard, world_size, group_name)
             )
             n = aten.clamp_min.default(aten.norm.Scalar(y, 1.0), 1e-7)
-            y = aten.div.Tensor(y, n)
-            for _ in range(2):
-                a = aten.mm.default(aten.transpose.int(y, -2, -1), y)
-                y = aten.add.Tensor(
-                    aten.mul.Tensor(y, 0.5),
-                    aten.mul.Tensor(aten.mm.default(y, a), 0.1),
-                )
+            y = self._two_global_grams(aten.div.Tensor(y, n), scale_y=0.5, scale_mm=0.1)
             return operator.getitem(aten.split.Tensor(y, 32, 0), 0)
 
-        def l1_kwarg_vector_norm(x_shard):
+        def l1_vector_norm(x_shard):
             y = c10d.wait_tensor.default(
                 c10d.all_gather_into_tensor.default(x_shard, world_size, group_name)
             )
-            n = aten.clamp_min.default(
-                aten.linalg_vector_norm.default(y, ord=1.0), 1e-7
-            )
-            y = aten.div.Tensor(y, n)
-            for _ in range(2):
-                a = aten.mm.default(aten.transpose.int(y, -2, -1), y)
-                y = aten.add.Tensor(
-                    aten.mul.Tensor(y, 0.5),
-                    aten.mul.Tensor(aten.mm.default(y, a), 0.1),
-                )
+            n = aten.clamp_min.default(aten.linalg_vector_norm.default(y, 1.0), 1e-7)
+            y = self._two_global_grams(aten.div.Tensor(y, n), scale_y=0.5, scale_mm=0.1)
             return operator.getitem(aten.split.Tensor(y, 32, 0), 0)
 
-        torch.manual_seed(5)
-        x_lt = LocalTensor(
-            {
-                r: torch.randn(32, 16, dtype=torch.float64) * 0.1 * (r + 1)
-                for r in range(2)
-            }
-        )
-        for fn in (l1_scalar_norm, l1_kwarg_vector_norm):
-            with FakeTensorMode():
-                traced = make_fx(fn)(
-                    torch.randn(32, 16, dtype=torch.float64, device=self.device)
-                )
-            with LocalTensorMode(world_size):
-                expected = traced(x_lt)
-
-            decomp_gram_matrix_all_gather(traced)
-
-            self.assertEqual(
-                _count_ops(traced.graph, c10d.all_gather_into_tensor.default), 1
-            )
-            self.assertEqual(_count_ops(traced.graph, c10d.all_reduce.default), 0)
-            with LocalTensorMode(world_size):
-                actual = traced(x_lt)
-            self.assertEqual(actual._local_tensors[0], expected._local_tensors[0])
+        x_meta = torch.randn(32, 16, dtype=torch.float64, device=self.device)
+        x_lt = self._make_local_tensor((32, 16), seed=5)
+        for fn in (l1_scalar_norm, l1_vector_norm):
+            with self.subTest(case=fn.__name__):
+                self._assert_no_transform(fn, x_meta, local_inputs=(x_lt,))
 
     def test_chained_transformable_all_gather_blocks(self):
         """
@@ -1269,15 +1210,13 @@ class TestDecompGramMatrixAllGather(InductorTestCase):
         def chained_blocks(x_shard):
             cur = x_shard
             for _ in range(2):
-                y = c10d.wait_tensor.default(
-                    c10d.all_gather_into_tensor.default(cur, world_size, group_name)
+                y = self._two_global_grams(
+                    c10d.wait_tensor.default(
+                        c10d.all_gather_into_tensor.default(cur, world_size, group_name)
+                    ),
+                    scale_y=0.5,
+                    scale_mm=0.1,
                 )
-                for _ in range(2):
-                    a = aten.mm.default(aten.transpose.int(y, -2, -1), y)
-                    y = aten.add.Tensor(
-                        aten.mul.Tensor(y, 0.5),
-                        aten.mul.Tensor(aten.mm.default(y, a), 0.1),
-                    )
                 cur = operator.getitem(aten.split.Tensor(y, 32, 0), 0)
             return cur
 
