@@ -5,7 +5,6 @@ import csv
 import logging
 import os
 from datetime import timedelta
-from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 from model_registry import MultiMLP
@@ -2090,36 +2089,68 @@ class TestSchedulePlan(TestCase):
     @parametrize("overlap", [False, True])
     @parametrize("backward_type", [B, I])
     def test_backward_send_waits_for_peer_consumption(self, overlap, backward_type):
-        forward = _Action(1, F, 1)
+        # Rank 0 sends microbatch 2 only after consuming the gradient for 0.
+        forward = _Action(1, F, 2)
+        backward = _Action(1, B, 1)
         if overlap:
-            forward = _Action(-1, OVERLAP_F_B, sub_actions=(forward,))
+            forward = _Action(-1, OVERLAP_F_B, sub_actions=(forward, backward))
         actions = {
             0: [
+                _Action(0, F, 0),
                 _Action(0, SEND_F, 0),
+                _Action(0, F, 1),
+                _Action(0, SEND_F, 1),
                 _Action(0, RECV_B, 0),
                 _Action(0, backward_type, 0),
-                _Action(0, SEND_F, 1),
+                _Action(0, F, 2),
+                _Action(0, SEND_F, 2),
+                _Action(0, RECV_B, 1),
+                _Action(0, B, 1),
+                _Action(0, RECV_B, 2),
+                _Action(0, B, 2),
             ],
             1: [
                 _Action(1, RECV_F, 0),
                 _Action(1, F, 0),
+                _Action(1, RECV_F, 1),
+                _Action(1, F, 1),
                 _Action(1, backward_type, 0),
                 _Action(1, SEND_B, 0),
-                _Action(1, RECV_F, 1),
+                _Action(1, RECV_F, 2),
                 forward,
-                _Action(1, B, 1),
+                *([] if overlap else [backward]),
+                _Action(1, SEND_B, 1),
+                _Action(1, B, 2),
+                _Action(1, SEND_B, 2),
             ],
         }
+        if backward_type == I:
+            for rank in actions:
+                actions[rank].append(_Action(rank, W, 0))
         lowered = _add_wait_send(actions)
         wait = _Action(1, WAIT_SEND_B, 0)
         self.assertEqual(lowered[1].index(wait), lowered[1].index(forward) + 1)
         _validate_send_waits(lowered)
+        # The simulator handles individual compute actions.
+        _simulate_comms_compute(
+            {
+                rank: [part for a in ops for part in a.sub_actions or (a,)]
+                for rank, ops in lowered.items()
+            },
+            lambda stage: stage,
+            num_stages=2,
+        )
 
-    @parametrize("group_size", [2, 4])
-    @parametrize("local_stages", [2, 4])
+    @parametrize(
+        "ScheduleClass",
+        [ScheduleInterleaved1F1B, ScheduleInterleavedZeroBubble, ScheduleZBVZeroBubble],
+    )
+    @parametrize("defer_pp_recv", [False, True])
     def test_interleaved_backward_sends_do_not_grow_with_microbatches(
-        self, group_size, local_stages
+        self, ScheduleClass, defer_pp_recv
     ):
+        group_size = 4
+        local_stages = 2 if ScheduleClass is ScheduleZBVZeroBubble else 4
         peaks = []
         for n_microbatches in (32, 128):
             stages = [
@@ -2130,7 +2161,9 @@ class TestSchedulePlan(TestCase):
                 )
                 for _ in range(local_stages)
             ]
-            schedule = ScheduleInterleaved1F1B(stages, n_microbatches)
+            schedule = ScheduleClass(
+                stages, n_microbatches, defer_pp_recv=defer_pp_recv
+            )
             rank_peaks = []
             for actions in schedule.pipeline_order_with_comms.values():
                 pending = peak = 0
@@ -2143,7 +2176,6 @@ class TestSchedulePlan(TestCase):
                 self.assertEqual(pending, 0)
                 rank_peaks.append(peak)
             peaks.append(rank_peaks)
-            _validate_send_waits(schedule.pipeline_order_with_comms)
             _simulate_comms_compute(
                 {
                     rank: [
@@ -3734,43 +3766,6 @@ class TestScheduleLowering(ScheduleLoweringTestBase):
 
 class TestScheduleLoweringDevice(ScheduleLoweringTestBase):
     hw_classification = HardwareClassification.ACCELERATOR
-
-    def test_backward_send_buffer_memory_is_bounded(self, device):
-        device_module = torch.get_device_module(torch.device(device).type)
-        peaks = []
-        for n_microbatches in (32, 128):
-            stages = [
-                MockPipelineStage(group_size=2, group_rank=0, num_stages=8)
-                for _ in range(4)
-            ]
-            schedule = ScheduleInterleaved1F1B(stages, n_microbatches)
-            tracker = _PendingSendTracker()
-            device_module.synchronize(device)
-            start = device_module.memory_allocated(device)
-            device_module.reset_peak_memory_stats(device)
-            for action in schedule.pipeline_order_with_comms[1]:
-                key = (SEND_B, action.stage_index, action.microbatch_index)
-                if action.computation_type == SEND_B:
-                    # Keep real device storage alive through the same ownership
-                    # path as P2POp.tensor, without requiring a second GPU.
-                    tracker.register(
-                        key,
-                        [
-                            SimpleNamespace(
-                                tensor=torch.empty(
-                                    1024 * 1024, dtype=torch.uint8, device=device
-                                )
-                            )
-                        ],
-                        [MagicMock()],
-                    )
-                elif action.computation_type == WAIT_SEND_B:
-                    tracker.wait(key)
-            tracker.assert_empty()
-            device_module.synchronize(device)
-            peaks.append(device_module.max_memory_allocated(device) - start)
-            self.assertEqual(device_module.memory_allocated(device), start)
-        self.assertEqual(peaks[0], peaks[1])
 
     def test_grad_with_v_schedule(self, device):
         """

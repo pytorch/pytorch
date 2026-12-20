@@ -9,7 +9,7 @@ import logging
 import re
 from abc import ABC, abstractmethod
 from collections import Counter, defaultdict, deque, OrderedDict
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Collection, Mapping, Sequence
 from dataclasses import dataclass, field
 from enum import Enum
 from functools import lru_cache, partial
@@ -2021,6 +2021,31 @@ def _merge_bw(
     return merged_actions
 
 
+def _topological_order(
+    successors: Mapping[tuple[int, int], Collection[tuple[int, int]]],
+) -> list[tuple[int, int]]:
+    """Order (rank, action index) pairs by their execution dependencies."""
+    in_degree = dict.fromkeys(successors, 0)
+    for targets in successors.values():
+        for target in targets:
+            in_degree[target] += 1
+    ready = deque(node for node in successors if in_degree[node] == 0)
+    ordered = []
+    while ready:
+        node = ready.popleft()
+        ordered.append(node)
+        for target in successors[node]:
+            in_degree[target] -= 1
+            if in_degree[target] == 0:
+                ready.append(target)
+    if len(ordered) != len(successors):
+        rank, index = next(node for node, degree in in_degree.items() if degree)
+        raise ValueError(
+            f"Pipeline dependency cycle blocks rank {rank}, action {index}"
+        )
+    return ordered
+
+
 def _backward_send_wait_positions(
     comm_actions: dict[int, list[_Action]],
 ) -> dict[tuple[int, int], list[_Action]]:
@@ -2068,44 +2093,41 @@ def _backward_send_wait_positions(
             successors[node].append(consumer)
             send_consumers[node] = consumer
 
-    in_degree = dict.fromkeys(nodes, 0)
-    for targets in successors.values():
-        for target in targets:
-            in_degree[target] += 1
-    ready = deque(node for node in nodes if in_degree[node] == 0)
-    ordered = []
-    while ready:
-        node = ready.popleft()
-        ordered.append(node)
-        for target in successors[node]:
-            in_degree[target] -= 1
-            if in_degree[target] == 0:
-                ready.append(target)
-    if len(ordered) != len(nodes):
-        raise ValueError("Pipeline send and compute dependencies form a cycle")
-
-    ranks = list(comm_actions)
-    rank_columns = {rank: i for i, rank in enumerate(ranks)}
-    ends = [len(comm_actions[rank]) for rank in ranks]
-    first_reachable = {}
-    for node in reversed(ordered):
-        first = ends.copy()
-        first[rank_columns[node[0]]] = node[1]
-        for target in successors[node]:
-            for column, index in enumerate(first_reachable[target]):
-                first[column] = min(first[column], index)
-        first_reachable[node] = first
-
+    reverse_order = [
+        (node, send_consumers.get(node))
+        for node in reversed(_topological_order(successors))
+    ]
     waits: dict[tuple[int, int], list[_Action]] = defaultdict(list)
-    for node, action in sends:
-        if action.computation_type != SEND_B or node not in send_consumers:
-            continue
-        rank, send_index = node
-        after = first_reachable[send_consumers[node]][rank_columns[rank]]
-        if send_index < after < len(comm_actions[rank]):
-            waits[(rank, after)].append(
-                _Action(action.stage_index, WAIT_SEND_B, action.microbatch_index)
-            )
+    # Only the sender's column is needed for each wait. Compute one column
+    # at a time to keep temporary storage linear in the number of actions.
+    for rank, actions in comm_actions.items():
+        end = len(actions)
+        first_reachable = {
+            owner: [end] * (len(ops) + 1) for owner, ops in comm_actions.items()
+        }
+        for (owner, index), consumer in reverse_order:
+            first = first_reachable[owner]
+            if owner == rank:
+                first[index] = index
+                continue
+            # Follow local order and, for sends, the edge to the peer's compute.
+            first[index] = first[index + 1]
+            if consumer is not None:
+                peer, compute = consumer
+                first[index] = min(first[index], first_reachable[peer][compute])
+
+        for i, action in enumerate(actions):
+            if action.computation_type != SEND_B:
+                continue
+            consumer = send_consumers.get((rank, i))
+            if consumer is None:
+                continue
+            peer, compute = consumer
+            after = first_reachable[peer][compute]
+            if i < after < end:
+                waits[(rank, after)].append(
+                    _Action(action.stage_index, WAIT_SEND_B, action.microbatch_index)
+                )
     return waits
 
 
@@ -2157,6 +2179,8 @@ def _add_wait_send(
                     del pending[key]
 
             for wait in backward_waits.get((rank, action_index), ()):
+                if wait.microbatch_index is None:
+                    raise AssertionError(f"Wait action {wait} has no microbatch index")
                 rank_actions_with_waits.append(wait)
                 del pending[(SEND_B, wait.stage_index, wait.microbatch_index)]
 
@@ -2308,9 +2332,8 @@ def _add_wait_send_budget(
                 )
             ] = next_node
 
-    nodes = list(node_actions)
     edges: dict[tuple[int, int], Counter[tuple[int, int]]] = {
-        node: Counter() for node in nodes
+        node: Counter() for node in node_actions
     }
 
     def add_edge(source: tuple[int, int], target: tuple[int, int]) -> None:
@@ -2345,21 +2368,7 @@ def _add_wait_send_budget(
         if before_node is not None:
             add_edge(matching_recv[send_key], before_node)
 
-    in_degree = dict.fromkeys(nodes, 0)
-    for successors in edges.values():
-        for successor in successors:
-            in_degree[successor] += 1
-    queue = deque(node for node in nodes if in_degree[node] == 0)
-    num_walked = 0
-    while queue:
-        node = queue.popleft()
-        num_walked += 1
-        for successor in edges[node]:
-            in_degree[successor] -= 1
-            if in_degree[successor] == 0:
-                queue.append(successor)
-    if num_walked != len(nodes):
-        raise ValueError("Pipeline sends, receives, and waits form a cycle")
+    _topological_order(edges)
 
     moved_waits: set[_SendKey] = set()
     moved_counts = {rank: Counter() for rank in ranks}
