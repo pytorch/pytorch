@@ -1174,18 +1174,9 @@ def _fx_cache_decision(
         phase = pending
         # Never retry a failed collective from the cleanup path.
         pending = None
-        if not all_ranks_hit_cache(local_hit):
-            if (
-                torch.distributed.is_available()
-                and torch.distributed.is_initialized()
-                and torch.distributed.get_world_size() > 1
-            ):
-                log.info(
-                    "FX cache cross rank miss: phase=%s rank=%d local_hit=%s",
-                    phase,
-                    torch.distributed.get_rank(),
-                    local_hit,
-                )
+        if not all_ranks_hit_cache(local_hit, f"FX {phase}"):
+            if local_hit:
+                counters["inductor"]["fxgraph_cache_cross_rank_miss"] += 1
             return False
         if phase == "lookup":
             pending = "load"
@@ -1288,15 +1279,15 @@ def _compile_fx_inner(
     with dynamo_timed(
         "fx_codegen_and_compile", log_pt2_compile_event=True, log_waitcounter=True
     ):
-        use_cache = (
-            not config.force_disable_caches
-            and (config.fx_graph_cache or fx_graph_remote_cache)
-            and not aot_mode
-            and backends_support_caching
-            and not torch._functorch.config.bundled_autograd_cache
-        )
         local = config.fx_graph_cache
         remote = fx_graph_remote_cache
+        cache_enabled = (
+            not config.force_disable_caches
+            and (local or remote)
+            and not aot_mode
+            and not functorch_config.bundled_autograd_cache
+        )
+        use_cache = cache_enabled and backends_support_caching
         set_feature_use("fx_cache", use_cache)
 
         log.debug(
@@ -1330,11 +1321,7 @@ def _compile_fx_inner(
         # Ranks must agree on cache configuration. Within a direct lookup,
         # a rank that bypasses the cache still participates as a miss.
         with _fx_cache_decision(
-            functorch_config._sync_cache_decision_cross_ranks
-            and not config.force_disable_caches
-            and (local or remote)
-            and not aot_mode
-            and not functorch_config.bundled_autograd_cache
+            cache_enabled and functorch_config._sync_cache_decision_cross_ranks
         ) as accept_hit:
             if use_cache:
                 (key_info, cache_info) = FxGraphCache.prepare_key(
@@ -1440,7 +1427,9 @@ def _compile_fx_inner(
             if key_info is None:
                 raise AssertionError("Expected key_info to be set in cache miss path")
             log.debug("FX cache miss, compiling and saving to cache")
-            # Exclude collective waits from the FX estimate when synchronizing.
+            # Synchronized misses measure compilation alone, excluding key
+            # generation, lookup and both waits. Keep the original estimate
+            # (including key generation and lookup) when synchronization is off.
             compile_start = time.time_ns() if accept_hit is not None else start_time
             TritonBundler.begin_compile()
             try:

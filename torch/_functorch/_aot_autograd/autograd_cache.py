@@ -184,6 +184,7 @@ def sync_cache_decision_cross_ranks(local_hit: bool) -> bool:
 
     from torch._dynamo.distributed import (
         _compile_sync_pg_available,
+        all_ranks_hit_cache,
         get_compile_sync_pg,
     )
 
@@ -200,17 +201,9 @@ def sync_cache_decision_cross_ranks(local_hit: bool) -> bool:
             get_compile_sync_pg()
         return local_hit
 
-    from torch._dynamo.distributed import all_ranks_hit_cache
-
-    if all_ranks_hit_cache(local_hit):
+    if all_ranks_hit_cache(local_hit, "AOTAutograd"):
         return True
 
-    # Search for local_hit=False to identify which ranks missed.
-    log.info(
-        "AOTAutograd cache cross rank miss: rank=%d local_hit=%s",
-        dist.get_rank(),
-        local_hit,
-    )
     if local_hit:
         counters["aot_autograd"]["autograd_cache_cross_rank_miss"] += 1
     return False

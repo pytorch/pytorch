@@ -166,7 +166,7 @@ def get_compile_sync_pg() -> dist.ProcessGroup | None:
     return None
 
 
-def all_ranks_hit_cache(local_hit: bool) -> bool:
+def all_ranks_hit_cache(local_hit: bool, phase: str) -> bool:
     """Block until every rank votes on this cache decision.
 
     All ranks must call in the same order. The first vote can create the
@@ -189,4 +189,13 @@ def all_ranks_hit_cache(local_hit: bool) -> bool:
             device=dist.distributed_c10d._get_object_coll_device(pg),
         )
         dist.all_reduce(decision, op=dist.ReduceOp.MIN, group=pg)
-        return bool(decision.item())
+        hit = bool(decision.item())
+    if not hit:
+        # Search for local_hit=False to identify which ranks missed.
+        log.info(
+            "%s cache cross rank miss: rank=%d local_hit=%s",
+            phase,
+            dist.get_rank(),
+            local_hit,
+        )
+    return hit
