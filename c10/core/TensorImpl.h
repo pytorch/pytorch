@@ -62,6 +62,7 @@ C10_DECLARE_int64(caffe2_max_keep_on_shrink_memory);
 
 C10_DIAGNOSTIC_PUSH_AND_IGNORED_IF_DEFINED("-Wswitch-default")
 
+// CI timing experiment 20261219-r3-c10-pull; not for landing.
 namespace at {
 class Tensor;
 class TensorBase;
