@@ -3893,6 +3893,371 @@ class GraphModule(torch.nn.Module):
         self.assertEqual(x.grad, x_eager.grad)
         self.assertEqual(y.grad, y_eager.grad)
 
+    def _make_scan_item_model(self):
+        class ScanModel(nn.Module):
+            def forward(self, x):
+                def loop_body(y_list, iv_list):
+                    y = y_list[0]
+                    iv = iv_list[0]
+                    i = iv.item()
+                    torch._check(i >= 0)
+                    torch._check(i < y.size(0))
+                    torch._check(i < x.size(0))
+                    y_clone = y.clone()
+                    y_clone[i] = x[i]
+                    return [y_clone, iv.clone()]
+
+                y = torch.zeros(x.size(0), device=x.device, dtype=x.dtype)
+                return torch._higher_order_ops.scan(
+                    loop_body,
+                    [y],
+                    [torch.arange(x.size(0), device=x.device)],
+                )
+
+        return ScanModel()
+
+    def _assert_scan_backends(
+        self, fn, args, expected, backends=("eager", "aot_eager", "inductor")
+    ):
+        for backend in backends:
+            torch._dynamo.reset()
+            out = torch.compile(fn, backend=backend, fullgraph=True)(*args)
+            self.assertEqual(out, expected)
+
+    @torch._dynamo.config.patch(capture_scalar_outputs=True)
+    def test_scan_item_in_combine_fn(self):
+        # Regression test for https://github.com/pytorch/pytorch/issues/158566
+        model = self._make_scan_item_model()
+        x = torch.randn(5)
+        expected = model(x)
+        self.assertEqual(expected[0], x)
+        self.assertEqual(expected[1], torch.arange(5))
+        self._assert_scan_backends(model, (x,), expected)
+
+        # Verify subgraph-local unbacked bindings stay in scan_combine_fn and
+        # do not leak onto the outer scan node.
+        torch._dynamo.reset()
+        record = EagerAndRecordGraphs()
+        out_rec = torch.compile(model, backend=record, fullgraph=True)(x)
+        self.assertEqual(out_rec, expected)
+        self.assertEqual(len(record.graphs), 1)
+        gm = record.graphs[0]
+        (scan_node,) = gm.graph.find_nodes(
+            op="call_function", target=torch.ops.higher_order.scan
+        )
+        self.assertFalse(scan_node.meta.get("unbacked_bindings"))
+        combine_gm = getattr(gm, scan_node.args[0].target)
+        self.assertTrue(
+            any(n.meta.get("unbacked_bindings") for n in combine_gm.graph.nodes)
+        )
+
+        # Dynamic shapes: compile once and run across multiple sizes.
+        torch._dynamo.reset()
+        compiled_dyn = torch.compile(
+            model, backend="inductor", fullgraph=True, dynamic=True
+        )
+        for n in (5, 7):
+            x_n = torch.randn(n)
+            out_n = compiled_dyn(x_n)
+            self.assertEqual(out_n[0], x_n)
+            self.assertEqual(out_n[1], torch.arange(n))
+
+    @requires_gpu_and_triton
+    @torch._dynamo.config.patch(capture_scalar_outputs=True)
+    def test_scan_item_in_combine_fn_gpu(self):
+        model = self._make_scan_item_model()
+        x = torch.randn(5, device=GPU_TYPE)
+        expected = model(x)
+        self.assertEqual(expected[0], x)
+        self.assertEqual(expected[1], torch.arange(5, device=GPU_TYPE))
+        self._assert_scan_backends(model, (x,), expected)
+
+    @torch._dynamo.config.patch(
+        capture_scalar_outputs=True,
+        capture_dynamic_output_shape_ops=True,
+    )
+    def test_scan_local_unbacked_autograd_and_constants(self):
+        from torch._higher_order_ops.scan import _fake_scan
+
+        def _assert_grad_backends(fn, ref_step, xs):
+            carry_ref = torch.randn(3, requires_grad=True)
+            w_ref = torch.randn(3, requires_grad=True)
+            exp_c, exp_y = _fake_scan(
+                lambda c, elem: ref_step(c, elem, w_ref), carry_ref, xs
+            )
+            (exp_c.sum() + exp_y.sum()).backward()
+            for backend in ("eager", "aot_eager", "inductor"):
+                torch._dynamo.reset()
+                c = carry_ref.detach().clone().requires_grad_(True)
+                w = w_ref.detach().clone().requires_grad_(True)
+                out_c, out_y = torch.compile(fn, backend=backend, fullgraph=True)(c, w)
+                (out_c.sum() + out_y.sum()).backward()
+                self.assertEqual(out_c, exp_c)
+                self.assertEqual(out_y, exp_y)
+                self.assertEqual(c.grad, carry_ref.grad)
+                self.assertEqual(w.grad, w_ref.grad)
+
+        # 1) .item() local unbacked symbol + autograd through carry and weight.
+        xs_idx = torch.tensor([2, 0, 3, 1])
+
+        def fn_item_grad(carry, w):
+            def loop_body(c, iv):
+                next_c = c * w + iv.item()
+                return next_c, next_c.clone()
+
+            return torch._higher_order_ops.scan(loop_body, carry, xs_idx)
+
+        _assert_grad_backends(
+            fn_item_grad,
+            lambda c, iv, w: (
+                c * w + iv.item(),
+                (c * w + iv.item()).clone(),
+            ),
+            xs_idx,
+        )
+
+        # 2) nonzero() local unbacked symbol + autograd (varying nnz per step).
+        xs_mask = torch.tensor([[1, 0, 2], [0, 0, 3], [4, 5, 6]])
+
+        def fn_nonzero_grad(carry, w):
+            def loop_body(c, row):
+                next_c = c * w + row.nonzero().sum().float()
+                return next_c, next_c.clone()
+
+            return torch._higher_order_ops.scan(loop_body, carry, xs_mask)
+
+        _assert_grad_backends(
+            fn_nonzero_grad,
+            lambda c, row, w: (
+                c * w + row.nonzero().sum().float(),
+                (c * w + row.nonzero().sum().float()).clone(),
+            ),
+            xs_mask,
+        )
+
+        # 3) Constant carry and constant xs created inside compiled fn must not
+        # specialize .item() across scan iterations.
+        vals = torch.tensor([10.0, 20.0, 30.0, 40.0])
+
+        def fn_const_carry_and_xs(t):
+            def loop_body(carry, iv):
+                idx, acc = carry
+                i = idx.item()
+                j = iv.item()
+                torch._check(i >= 0)
+                torch._check(i < t.size(0))
+                torch._check(j >= 0)
+                torch._check(j < t.size(0))
+                next_idx = idx + 1
+                next_acc = acc + t[i] * (j + 1)
+                return (next_idx, next_acc), iv.clone()
+
+            return torch._higher_order_ops.scan(
+                loop_body,
+                (torch.tensor(0), torch.zeros(())),
+                torch.tensor([2, 0, 3, 1]),
+            )
+
+        # 10*3 + 20*1 + 30*4 + 40*2 = 250.0
+        self._assert_scan_backends(
+            fn_const_carry_and_xs,
+            (vals,),
+            ((torch.tensor(4), torch.tensor(250.0)), torch.tensor([2, 0, 3, 1])),
+        )
+
+    @torch._dynamo.config.patch(
+        capture_scalar_outputs=True,
+        capture_dynamic_output_shape_ops=True,
+    )
+    def test_scan_unbacked_soundness_and_memos(self):
+        from torch._subclasses.fake_tensor import FakeTensorMode
+        from torch.fx.experimental.proxy_tensor import make_fx
+        from torch.fx.experimental.symbolic_shapes import ShapeEnv
+
+        def combine_y_local_offset(c, iv, buf):
+            i = iv.item()
+            torch._check(i >= 0)
+            torch._check(i < buf.size(0))
+            return c + 1, (buf + 1)[i]
+
+        def combine_carry_local_offset(c, iv, buf):
+            i = iv.item()
+            torch._check(i >= 0)
+            torch._check(i < buf.size(0))
+            return (buf + 1)[i], iv.clone()
+
+        # 1) Direct FakeTensorMode & make_fx: local unbacked symbols leave
+        # ShapeEnv clean; y with local unbacked storage_offset is valid (cloned
+        # by stack_y), while escaping y shape or carry storage_offset is rejected.
+        fake_mode = FakeTensorMode(shape_env=ShapeEnv())
+        with fake_mode:
+            buf_fake = torch.randn(4, 3)
+            xs_fake = torch.tensor([2, 0, 3, 1])
+            out_fake = torch.ops.higher_order.scan(
+                combine_y_local_offset, [torch.zeros(())], [xs_fake], (buf_fake,)
+            )
+            self.assertEqual(fake_mode.shape_env.pending_fresh_unbacked_symbols, [])
+            self.assertEqual(tuple(out_fake[0].shape), ())
+            self.assertEqual(tuple(out_fake[1].shape), (4, 3))
+            self.assertEqual(out_fake[1].storage_offset(), 0)
+
+            with self.assertRaisesRegex(RuntimeError, "cannot escape"):
+                torch.ops.higher_order.scan(
+                    lambda c, elem: (c + 1, elem.nonzero()),
+                    [torch.zeros(())],
+                    [torch.ones(2, 2)],
+                    (),
+                )
+            with self.assertRaisesRegex(RuntimeError, "cannot escape"):
+                torch.ops.higher_order.scan(
+                    combine_carry_local_offset,
+                    [torch.zeros(3)],
+                    [xs_fake],
+                    (buf_fake,),
+                )
+
+        with self.assertRaisesRegex(RuntimeError, "cannot escape"):
+            make_fx(
+                lambda init, xs, buf: torch.ops.higher_order.scan(
+                    combine_carry_local_offset, [init], [xs], (buf,)
+                ),
+                tracing_mode="fake",
+                _error_on_data_dependent_ops=False,
+            )(torch.zeros(3), torch.tensor([2, 0]), torch.randn(4, 3))
+
+        # 2) Dynamo: valid y with local unbacked storage_offset passes all
+        # backends, while escaping y shape or escaping carry metadata is rejected.
+        buf = torch.randn(4, 3)
+        xs_idx = torch.tensor([2, 0, 3, 1])
+
+        def fn_y_local_offset(b, xs):
+            return torch._higher_order_ops.scan(
+                lambda c, iv: combine_y_local_offset(c, iv, b),
+                torch.zeros(()),
+                xs,
+            )
+
+        self._assert_scan_backends(
+            fn_y_local_offset, (buf, xs_idx), (torch.tensor(4.0), (buf + 1)[xs_idx])
+        )
+
+        torch._dynamo.reset()
+        with self.assertRaisesRegex(
+            torch._dynamo.exc.UncapturedHigherOrderOpError, "cannot escape"
+        ):
+            torch.compile(
+                lambda x: torch._higher_order_ops.scan(
+                    lambda c, elem: (c + 1, elem.nonzero()),
+                    torch.zeros(()),
+                    x,
+                ),
+                backend="eager",
+                fullgraph=True,
+            )(torch.tensor([[0, 1], [1, 1]]))
+
+        torch._dynamo.reset()
+        with self.assertRaisesRegex(
+            torch._dynamo.exc.UncapturedHigherOrderOpError, "cannot escape"
+        ):
+            torch.compile(
+                lambda b, xs: torch._higher_order_ops.scan(
+                    lambda c, iv: combine_carry_local_offset(c, iv, b),
+                    torch.zeros(3),
+                    xs,
+                ),
+                backend="eager",
+                fullgraph=True,
+            )(buf, xs_idx)
+
+        # 3) Outer unbacked shape used in y alongside local .item() is allowed.
+        def fn_outer_unbacked(a, xs):
+            nz = a.nonzero()
+
+            def loop_body(carry, iv):
+                i = iv.item()
+                return carry + i, nz + i
+
+            return torch._higher_order_ops.scan(
+                loop_body, torch.zeros((), dtype=torch.int64), xs
+            )
+
+        a = torch.tensor([0, 1, 0, 2, 3])
+        xs = torch.tensor([1, 2, 3])
+        nz_exp = a.nonzero()
+        self._assert_scan_backends(
+            fn_outer_unbacked,
+            (a, xs),
+            (torch.tensor(6), torch.stack([nz_exp + 1, nz_exp + 2, nz_exp + 3])),
+        )
+
+        # 4) Outer nonzero/item memos survive across both plain scan and scan
+        # with subgraph-local .item().
+        x_m = torch.randn(5)
+        mask = torch.tensor([True, False, True, True, False])
+        idx_t = torch.tensor(2)
+        xs_m = torch.randn(4)
+
+        for use_local_item in (False, True):
+
+            def fn_preserve_outer_memos(x, m, idx, xs, use_local=use_local_item):
+                nz1 = x[m]
+                k1 = idx.item()
+                torch._check(k1 >= 0)
+                t1 = torch.ones(k1)
+
+                def loop_body(carry, iv):
+                    if use_local:
+                        i = iv.item()
+                        torch._check(i >= 0)
+                        torch._check(i < x.size(0))
+                        return carry + x[i], iv.clone()
+                    return carry + iv.float(), iv.clone()
+
+                carry, ys = torch._higher_order_ops.scan(loop_body, torch.zeros(()), xs)
+                nz2 = x[m]
+                t2 = torch.ones(idx.item())
+                return carry + (nz1 + nz2).sum() + (t1 + t2).sum(), ys
+
+            exp = fn_preserve_outer_memos(x_m, mask, idx_t, xs_idx)
+            self._assert_scan_backends(
+                fn_preserve_outer_memos, (x_m, mask, idx_t, xs_idx), exp
+            )
+
+        # 5) Outer .item() memo is reused inside combine_fn.
+        def fn_reuse_outer_memo(idx, xs):
+            k = idx.item()
+            torch._check(k >= 0)
+            t = torch.ones(k)
+
+            def loop_body(carry, elem):
+                return carry + (t + torch.ones(idx.item())).sum() + elem, elem.clone()
+
+            return torch._higher_order_ops.scan(loop_body, torch.zeros(()), xs)
+
+        self._assert_scan_backends(
+            fn_reuse_outer_memo,
+            (idx_t, xs_m),
+            (xs_m.sum() + 16.0, xs_m),
+        )
+
+        # 6) Outer tensor that first acquires a memo inside combine_fn does not
+        # leak that subgraph-local memo to subsequent outer ops.
+        def fn_memo_isolation(x, idx, xs):
+            def loop_body(carry, elem):
+                k = idx.item()
+                torch._check(k >= 0)
+                torch._check(k < x.size(0))
+                return carry + x[k] + elem, elem.clone()
+
+            carry, ys = torch._higher_order_ops.scan(loop_body, torch.zeros(()), xs)
+            return carry + idx.item(), ys
+
+        self._assert_scan_backends(
+            fn_memo_isolation,
+            (x_m, idx_t, xs_m),
+            (x_m[2] * 4 + xs_m.sum() + 2, xs_m),
+        )
+
 
 class HigherOrderOpVmapGuardTests(LoggingTestCase):
     @make_logging_test(recompiles=True)
