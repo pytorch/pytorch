@@ -1156,6 +1156,29 @@ def compile_fx_inner(
         return compiled_graph
 
 
+@contextlib.contextmanager
+def _fx_cache_decision(enabled: bool) -> Generator[Callable[[], bool] | None, None, None]:
+    """Vote exactly once per direct lookup, including bypasses and early errors."""
+    if not enabled:
+        yield None
+        return
+
+    from torch._dynamo.distributed import all_ranks_hit_cache
+
+    voted = False
+
+    def accept_hit() -> bool:
+        nonlocal voted
+        voted = True
+        return all_ranks_hit_cache(True)
+
+    try:
+        yield accept_hit
+    finally:
+        if not voted:
+            all_ranks_hit_cache(False)
+
+
 @time_and_log(attr="compilation time (in seconds)")
 def _compile_fx_inner(
     gm: GraphModule,
@@ -1285,38 +1308,38 @@ def _compile_fx_inner(
         # in prepare_key/load_with_key, dump those settings of "cache_event_time"
         start_time = time.time_ns()
 
-        if use_cache:
-            (key_info, cache_info) = FxGraphCache.prepare_key(
-                gm, example_inputs, graph_kwargs, inputs_to_check, remote
-            )
-
-            # Attempt a cache lookup
-            if key_info is not None:
-                key, debug_lines = key_info
-                log.debug("FX cache key generated: %s", key)
-                if remote:
-                    remote_cache = FxGraphCache.get_remote_cache()
-                    log.debug("Using remote FX cache")
-                mb_compiled_graph, cache_info = FxGraphCache.load_with_key(
-                    key,
-                    debug_lines,
-                    example_inputs,
-                    local,
-                    remote_cache,
-                    is_backward=graph_kwargs.get("is_backward", False),
-                    constants=constants,
-                    fx_kwargs=graph_kwargs,
-                    sync_cache_decision=functorch_config._sync_cache_decision_cross_ranks,
+        # Cache availability can differ by rank. Even a rank that cannot
+        # attempt a lookup must join its peers before they accept a hit.
+        with _fx_cache_decision(
+            functorch_config._sync_cache_decision_cross_ranks
+            and not aot_mode
+            and not functorch_config.bundled_autograd_cache
+        ) as accept_hit:
+            if use_cache:
+                (key_info, cache_info) = FxGraphCache.prepare_key(
+                    gm, example_inputs, graph_kwargs, inputs_to_check, remote
                 )
-            else:
-                log.debug("Failed to generate FX cache key")
-                if functorch_config._sync_cache_decision_cross_ranks:
-                    from torch._functorch._aot_autograd.autograd_cache import (
-                        sync_cache_decision_cross_ranks,
-                    )
 
-                    # Peers with a cache key still participate in the collective.
-                    sync_cache_decision_cross_ranks(False, is_fx=True)
+                # Attempt a cache lookup
+                if key_info is not None:
+                    key, debug_lines = key_info
+                    log.debug("FX cache key generated: %s", key)
+                    if remote:
+                        remote_cache = FxGraphCache.get_remote_cache()
+                        log.debug("Using remote FX cache")
+                    mb_compiled_graph, cache_info = FxGraphCache.load_with_key(
+                        key,
+                        debug_lines,
+                        example_inputs,
+                        local,
+                        remote_cache,
+                        is_backward=graph_kwargs.get("is_backward", False),
+                        constants=constants,
+                        fx_kwargs=graph_kwargs,
+                        accept_hit=accept_hit,
+                    )
+                else:
+                    log.debug("Failed to generate FX cache key")
 
         if torch._functorch.config.bundled_autograd_cache:
             if mb_compiled_graph is not None:

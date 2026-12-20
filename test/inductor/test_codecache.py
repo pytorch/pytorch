@@ -793,55 +793,80 @@ class TestPyCodeCache(TestCase):
 
 
 class TestFxCacheDecision(TestCase):
-    def test_cross_rank_miss(self):
-        graph = mock.Mock(_time_taken_ns=1000)
+    def test_rejected_hit_has_no_side_effects(self):
+        from torch._inductor.compile_fx import _fx_cache_decision
+
+        graph = mock.Mock(extern_libs_key=None, guards_expr="s0 > 0")
         with (
+            mock.patch.object(FxGraphCache, "_get_shape_env") as shape_env,
             mock.patch.object(
                 FxGraphCache,
-                "_lookup_graph",
-                return_value=(graph, {"cache_status_detailed": "hit"}),
+                "find_guarded_entry",
+                return_value=(graph, b"", {"cache_status_detailed": "hit"}),
             ),
+            mock.patch("torch._inductor.codecache.CacheArtifactRecorder") as record,
+            mock.patch.object(FxGraphCache, "cache_hit_post_compile") as post_compile,
             mock.patch(
-                "torch._functorch._aot_autograd.autograd_cache.sync_cache_decision_cross_ranks",
-                return_value=False,
-            ) as sync,
+                "torch._dynamo.distributed.all_ranks_hit_cache", return_value=False
+            ) as vote,
+            _fx_cache_decision(True) as accept_hit,
         ):
             result, info = FxGraphCache.load_with_key(
-                "key", [], [], True, None, False, mock.Mock(), sync_cache_decision=True
+                "key", [], [], True, None, False, mock.Mock(), accept_hit=accept_hit
             )
-            sync.assert_called_once_with(True, is_fx=True)
-            self.assertIsNone(result)
-            self.assertEqual(info["cache_state"], "miss")
-            self.assertEqual(info["cache_status_detailed"], "cross_rank_miss")
-            self.assertNotIn("time_saved_ns", info)
+        vote.assert_called_once_with(True)
+        self.assertIsNone(result)
+        self.assertEqual(info["cache_state"], "miss")
+        self.assertEqual(info["cache_status_detailed"], "hit")
+        self.assertNotIn("time_saved_ns", info)
+        shape_env.return_value.evaluate_guards_expression.assert_not_called()
+        record.assert_not_called()
+        post_compile.assert_not_called()
 
-    def test_local_miss_participates(self):
-        with (
-            mock.patch.object(FxGraphCache, "_lookup_graph", return_value=(None, {})),
-            mock.patch(
-                "torch._functorch._aot_autograd.autograd_cache.sync_cache_decision_cross_ranks",
-                return_value=False,
-            ) as sync,
-        ):
-            FxGraphCache.load_with_key(
-                "key", [], [], True, None, False, mock.Mock(), sync_cache_decision=True
-            )
-            sync.assert_called_once_with(False, is_fx=True)
+    def test_bypass_and_error_vote_miss(self):
+        from torch._inductor.compile_fx import _fx_cache_decision
+
+        with mock.patch("torch._dynamo.distributed.all_ranks_hit_cache") as vote:
+            with _fx_cache_decision(True):
+                pass
+            vote.assert_called_once_with(False)
+            vote.reset_mock()
+            with self.assertRaisesRegex(RuntimeError, "lookup failed"):
+                with _fx_cache_decision(True):
+                    raise RuntimeError("lookup failed")
+            vote.assert_called_once_with(False)
+
+    def test_collective_failure_does_not_vote_twice(self):
+        from torch._inductor.compile_fx import _fx_cache_decision
+
+        with mock.patch(
+            "torch._dynamo.distributed.all_ranks_hit_cache",
+            side_effect=RuntimeError("collective failed"),
+        ) as vote:
+            with self.assertRaisesRegex(RuntimeError, "collective failed"):
+                with _fx_cache_decision(True) as accept_hit:
+                    self.assertIsNotNone(accept_hit)
+                    accept_hit()
+            vote.assert_called_once_with(True)
 
     @functorch_config.patch(_sync_cache_decision_cross_ranks=True)
     def test_nested_lookup_does_not_sync(self):
-        graph = mock.Mock(_time_taken_ns=None)
+        from torch._functorch._aot_autograd.aot_autograd_result import (
+            FxGraphCacheLoadable,
+        )
+        from torch._functorch._aot_autograd.autograd_cache import FXGraphCacheMiss
+
+        entry = FxGraphCacheLoadable(("key", []), None)
         with (
-            mock.patch.object(FxGraphCache, "_lookup_graph", return_value=(graph, {})),
-            mock.patch(
-                "torch._functorch._aot_autograd.autograd_cache.sync_cache_decision_cross_ranks"
-            ) as sync,
+            mock.patch.object(FxGraphCache, "_get_shape_env"),
+            mock.patch.object(
+                FxGraphCache, "find_guarded_entry", return_value=(None, None, {})
+            ),
+            mock.patch("torch._dynamo.distributed.all_ranks_hit_cache") as vote,
+            self.assertRaises(FXGraphCacheMiss),
         ):
-            result, _ = FxGraphCache.load_with_key(
-                "key", [], [], True, None, False, mock.Mock()
-            )
-            sync.assert_not_called()
-            self.assertIs(result, graph)
+            entry.load([])
+        vote.assert_not_called()
 
 
 @instantiate_parametrized_tests

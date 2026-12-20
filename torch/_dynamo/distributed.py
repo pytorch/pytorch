@@ -164,3 +164,25 @@ def get_compile_sync_pg() -> dist.ProcessGroup | None:
         return _COMPILE_SYNC_PG
 
     return None
+
+
+def all_ranks_hit_cache(local_hit: bool) -> bool:
+    """Agree on the lookup outcome before accepting a cached graph."""
+    if not (dist.is_available() and dist.is_initialized()) or dist.get_world_size() < 2:
+        return local_hit
+
+    pg = get_compile_sync_pg()
+    if pg is None:
+        return local_hit
+
+    from torch._subclasses.fake_tensor import unset_fake_temporarily
+    from torch.utils._mode_utils import no_dispatch
+
+    with no_dispatch(), unset_fake_temporarily():
+        decision = torch.tensor(
+            [local_hit],
+            dtype=torch.int32,
+            device=dist.distributed_c10d._get_object_coll_device(pg),
+        )
+        dist.all_reduce(decision, op=dist.ReduceOp.MIN, group=pg)
+        return bool(decision.item())

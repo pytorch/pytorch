@@ -457,13 +457,9 @@ _sync_decision_cross_ranks = False
 # Synchronizing the outcome rather than the cache key is deliberate. A key only covers
 # whether an entry exists; a rank can find its entry and still miss because the entry's
 # dynamic shape guards do not hold for that rank's hints (`guard_miss`).
-# Precondition: every rank has to reach AOTAutogradCache.try_load for the same compiles,
-# since that is where the collective is issued. try_load runs only for a
-# SerializableAOTDispatchCompiler backend with local or remote caching on, so a rank that
-# differs on enable_autograd_cache, force_disable_caches, or the remote cache JustKnob
-# never joins the all_reduce and hangs the ranks that did.
-# Likewise, ranks must enter Inductor with FX caching enabled for the same compiles.
-# A rank that bypasses key generation still participates as a miss.
+# All ranks must reach the same AOTAutogradCache.try_load calls and direct
+# Inductor compiles. A direct compile without a usable FX cache or key votes
+# miss. Nested FX lookups can run on a subset of ranks and do not vote.
 _sync_cache_decision_cross_ranks = False
 
 # By default apply inlined saved_tensors_hooks only for "donated" buffers.

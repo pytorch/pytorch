@@ -158,7 +158,7 @@ def should_bundle_autograd_cache() -> bool:
     return config.bundled_autograd_cache or torch._dynamo.config.caching_precompile
 
 
-def sync_cache_decision_cross_ranks(local_hit: bool, *, is_fx: bool = False) -> bool:
+def sync_cache_decision_cross_ranks(local_hit: bool) -> bool:
     """
     Whether every rank hit the cache. The caller has to drop a lone hit.
 
@@ -200,39 +200,18 @@ def sync_cache_decision_cross_ranks(local_hit: bool, *, is_fx: bool = False) -> 
             get_compile_sync_pg()
         return local_hit
 
-    pg = get_compile_sync_pg()
-    if pg is None:
-        return local_hit
+    from torch._dynamo.distributed import all_ranks_hit_cache
 
-    from torch._subclasses.fake_tensor import unset_fake_temporarily
-    from torch.utils._mode_utils import no_dispatch
-
-    with no_dispatch(), unset_fake_temporarily():
-        decision = torch.tensor(
-            [local_hit],
-            dtype=torch.int32,
-            device=dist.distributed_c10d._get_object_coll_device(pg),
-        )
-        dist.all_reduce(decision, op=dist.ReduceOp.MIN, group=pg)
-        all_ranks_hit = bool(decision.item())
-
-    if all_ranks_hit:
+    if all_ranks_hit_cache(local_hit):
         return True
 
-    # The collective only carries whether every rank hit, so each rank reports its
-    # own decision here: grep for local_hit=False to find the ranks that missed.
     log.info(
-        "%s cache cross rank miss: rank=%d local_hit=%s",
-        "FX graph" if is_fx else "AOTAutograd",
+        "AOTAutograd cache cross rank miss: rank=%d local_hit=%s",
         dist.get_rank(),
         local_hit,
     )
-
     if local_hit:
-        if is_fx:
-            counters["inductor"]["fxgraph_cache_cross_rank_miss"] += 1
-        else:
-            counters["aot_autograd"]["autograd_cache_cross_rank_miss"] += 1
+        counters["aot_autograd"]["autograd_cache_cross_rank_miss"] += 1
     return False
 
 
