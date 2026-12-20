@@ -29,6 +29,7 @@ from torch._guards import (
     dataclass_with_cached_hash,
     Guard,
     GuardSource,
+    ReconstructionStatus,
     Source,
 )
 
@@ -179,6 +180,22 @@ class LocalSource(Source):
         else:
             codegen.append_output(codegen.create_load(self.local_name))
 
+    def can_reconstruct(
+        self, codegen: "PyCodegen", *, visiting: set[int]
+    ) -> ReconstructionStatus:
+        if type(self) is not LocalSource:
+            return ReconstructionStatus.UNKNOWN
+        names = (
+            codegen.code_options["co_cellvars"] + codegen.code_options["co_freevars"]
+            if self.is_derefed_cell_contents
+            else codegen.code_options["co_varnames"]
+        )
+        return (
+            ReconstructionStatus.PROVEN
+            if self.local_name in names
+            else ReconstructionStatus.UNKNOWN
+        )
+
     def reconstruct_pycode(self, codegen: "PyCodegen") -> str:
         return self.local_name
 
@@ -251,6 +268,15 @@ class GlobalSource(Source):
     def reconstruct(self, codegen: "PyCodegen") -> None:
         codegen.append_output(codegen.create_load_global(self.global_name, add=True))
 
+    def can_reconstruct(
+        self, codegen: "PyCodegen", *, visiting: set[int]
+    ) -> ReconstructionStatus:
+        return (
+            ReconstructionStatus.PROVEN
+            if type(self) is GlobalSource
+            else ReconstructionStatus.UNKNOWN
+        )
+
     def reconstruct_pycode(self, codegen: "PyCodegen") -> str:
         return self.global_name
 
@@ -319,6 +345,13 @@ class AttrSource(ChainedSource):
         codegen(self.base)
         codegen.extend_output(codegen.create_load_attrs(self.member))
 
+    def can_reconstruct(
+        self, codegen: "PyCodegen", *, visiting: set[int]
+    ) -> ReconstructionStatus:
+        if type(self).reconstruct is not AttrSource.reconstruct:
+            return ReconstructionStatus.UNKNOWN
+        return codegen.can_reconstruct(self.base, visiting=visiting)
+
     def reconstruct_pycode(self, codegen: "PyCodegen") -> str:
         base = self.base.reconstruct_pycode(codegen)
         if self.member.isidentifier():
@@ -351,6 +384,13 @@ class CellContentsSource(AttrSource):
             raise AssertionError(
                 "CellContentsSource should only be used for cell_contents"
             )
+
+    def can_reconstruct(
+        self, codegen: "PyCodegen", *, visiting: set[int]
+    ) -> ReconstructionStatus:
+        if type(self) is not CellContentsSource:
+            return ReconstructionStatus.UNKNOWN
+        return codegen.can_reconstruct(self.base, visiting=visiting)
 
 
 @dataclass_with_cached_hash(frozen=True)
@@ -395,6 +435,42 @@ class TypeDictSource(ChainedSource):
         return "dict({0}.__dict__)"
 
 
+# The mapping wrapped by a types.MappingProxyType. Python exposes it only
+# through the GC: a mappingproxy's single referent is its mapping.
+@dataclass_with_cached_hash(frozen=True)
+class MappingProxyMappingSource(ChainedSource):
+    def reconstruct(self, codegen: "PyCodegen") -> None:
+        codegen.add_push_null(lambda: codegen.load_import_from("gc", "get_referents"))
+        codegen(self.base)
+        codegen.extend_output(create_call_function(1, False))
+        codegen.append_output(codegen.create_load_const(0))
+        codegen.append_output(create_binary_subscr())
+
+    @property
+    def _name_template(self) -> str:
+        return "__import__('gc').get_referents({0})[0]"
+
+
+# The native fields and instance dict state of a functools.partial. Read
+# through partial's own __reduce__ without creating the dict or calling hooks.
+@dataclass_with_cached_hash(frozen=True)
+class FunctoolsPartialStateSource(ChainedSource):
+    def reconstruct(self, codegen: "PyCodegen") -> None:
+        def load_reduce() -> None:
+            codegen.load_import_from("functools", "partial")
+            codegen.extend_output(codegen.create_load_attrs("__reduce__"))
+
+        codegen.add_push_null(load_reduce)
+        codegen(self.base)
+        codegen.extend_output(create_call_function(1, False))
+        codegen.append_output(codegen.create_load_const(2))
+        codegen.append_output(create_binary_subscr())
+
+    @property
+    def _name_template(self) -> str:
+        return "__import__('functools').partial.__reduce__({0})[2]"
+
+
 # Represents obj.__mro__ where object is type object
 @dataclass_with_cached_hash(frozen=True)
 class TypeMROSource(ChainedSource):
@@ -422,6 +498,20 @@ class LocalCellSource(Source):
         # always emit `LOAD_CLOSURE` here.
         codegen.append_output(codegen.create_load_closure(self.local_name))
 
+    def can_reconstruct(
+        self, codegen: "PyCodegen", *, visiting: set[int]
+    ) -> ReconstructionStatus:
+        if type(self) is not LocalCellSource:
+            return ReconstructionStatus.UNKNOWN
+        names = (
+            codegen.code_options["co_cellvars"] + codegen.code_options["co_freevars"]
+        )
+        return (
+            ReconstructionStatus.PROVEN
+            if self.local_name in names
+            else ReconstructionStatus.UNKNOWN
+        )
+
     # All the other methods are intentionally unimplemented because e.g., a
     # local cell object should never be used for guards.
 
@@ -441,6 +531,13 @@ class CodeSource(ChainedSource):
 # Represents obj.__closure__ where object is type object
 @dataclass_with_cached_hash(frozen=True)
 class ClosureSource(ChainedSource):
+    def can_reconstruct(
+        self, codegen: "PyCodegen", *, visiting: set[int]
+    ) -> ReconstructionStatus:
+        if type(self).reconstruct is not ClosureSource.reconstruct:
+            return ReconstructionStatus.UNKNOWN
+        return codegen.can_reconstruct(self.base, visiting=visiting)
+
     def reconstruct(self, codegen: "PyCodegen") -> None:
         codegen(self.base)
         codegen.extend_output(codegen.create_load_attrs("__closure__"))
@@ -729,6 +826,41 @@ class DefaultsSource(ChainedSource):
         codegen.append_output(codegen.create_load_const(self.idx_key))
         codegen.append_output(create_binary_subscr())
 
+    def can_reconstruct(
+        self, codegen: "PyCodegen", *, visiting: set[int]
+    ) -> ReconstructionStatus:
+        if type(self).reconstruct is not DefaultsSource.reconstruct:
+            return ReconstructionStatus.UNKNOWN
+        if type(self.idx_key) not in (int, str):
+            return ReconstructionStatus.UNKNOWN
+        return codegen.can_reconstruct(self.base, visiting=visiting)
+
+    def get_value(
+        self,
+        globals: dict[str, Any],
+        locals: dict[str, Any],
+        cache: dict[Source, Any],
+        *,
+        on_error: Callable[[Source, Any, Exception], None] | None = None,
+    ) -> Any:
+        if self in cache:
+            return cache[self]
+        base_value = self.base.get_value(globals, locals, cache, on_error=on_error)
+        try:
+            defaults = getattr(base_value, self.field)
+        except AttributeError as error:
+            if on_error is not None:
+                on_error(self, base_value, error)
+            raise
+        try:
+            value = defaults[self.idx_key]
+        except Exception as error:
+            if on_error is not None:
+                on_error(self, defaults, error)
+            raise
+        cache[self] = value
+        return value
+
     @functools.cached_property
     def _name_template(self) -> str:
         return self._name
@@ -754,6 +886,15 @@ class GetItemSource(ChainedSource):
         else:
             codegen.append_output(codegen.create_load_const(self.index))
         codegen.append_output(create_binary_subscr())
+
+    def can_reconstruct(
+        self, codegen: "PyCodegen", *, visiting: set[int]
+    ) -> ReconstructionStatus:
+        if type(self) is not GetItemSource or self.index_is_slice:
+            return ReconstructionStatus.UNKNOWN
+        if utils.is_safe_constant_for_reconstruction(self.index):
+            return codegen.can_reconstruct(self.base, visiting=visiting)
+        return ReconstructionStatus.UNKNOWN
 
     def unpack_slice(self) -> slice:
         if not self.index_is_slice:
@@ -829,12 +970,18 @@ class NonSerializableSetGetItemSource(ChainedSource):
         globals: dict[str, Any],
         locals: dict[str, Any],
         cache: dict[Source, Any],
+        *,
+        on_error: Callable[[Source, Any, Exception], None] | None = None,
     ) -> Any:
         if self in cache:
             return cache[self]
-        value = utils.set_getitem(
-            self.base.get_value(globals, locals, cache), self.index
-        )
+        base_value = self.base.get_value(globals, locals, cache, on_error=on_error)
+        try:
+            value = utils.set_getitem(base_value, self.index)
+        except Exception as error:
+            if on_error is not None:
+                on_error(self, base_value, error)
+            raise
         cache[self] = value
         return value
 
@@ -876,6 +1023,15 @@ class DictGetItemSource(ChainedSource):
             codegen.append_output(codegen.create_load_const(self.index))
         codegen.append_output(create_binary_subscr())
 
+    def can_reconstruct(
+        self, codegen: "PyCodegen", *, visiting: set[int]
+    ) -> ReconstructionStatus:
+        if type(self) is not DictGetItemSource:
+            return ReconstructionStatus.UNKNOWN
+        if utils.is_safe_constant_for_reconstruction(self.index):
+            return codegen.can_reconstruct(self.base, visiting=visiting)
+        return ReconstructionStatus.UNKNOWN
+
     def reconstruct_pycode(self, codegen: "PyCodegen") -> str:
         base = self.base.reconstruct_pycode(codegen)
         if isinstance(self.index, ConstDictKeySource):
@@ -889,12 +1045,23 @@ class DictGetItemSource(ChainedSource):
         globals: dict[str, Any],
         locals: dict[str, Any],
         cache: dict[Source, Any],
+        *,
+        on_error: Callable[[Source, Any, Exception], None] | None = None,
     ) -> Any:
-        if isinstance(self.index, Source):
-            return super().get_value(globals, locals, cache)
         if self in cache:
             return cache[self]
-        value = self.base.get_value(globals, locals, cache)[self.index]
+        base_value = self.base.get_value(globals, locals, cache, on_error=on_error)
+        index = (
+            self.index.get_value(globals, locals, cache, on_error=on_error)
+            if isinstance(self.index, Source)
+            else self.index
+        )
+        try:
+            value = base_value[index]
+        except Exception as error:
+            if on_error is not None:
+                on_error(self, base_value, error)
+            raise
         cache[self] = value
         return value
 
@@ -944,6 +1111,34 @@ class DictSubclassGetItemSource(ChainedSource):
 
         codegen.extend_output(create_call_function(2, False))
 
+    def get_value(
+        self,
+        globals: dict[str, Any],
+        locals: dict[str, Any],
+        cache: dict[Source, Any],
+        *,
+        on_error: Callable[[Source, Any, Exception], None] | None = None,
+    ) -> Any:
+        if self in cache:
+            return cache[self]
+        base_value = self.base.get_value(globals, locals, cache, on_error=on_error)
+        index = (
+            self.index.get_value(globals, locals, cache, on_error=on_error)
+            if isinstance(self.index, Source)
+            else self.index
+        )
+        try:
+            if isinstance(self.index, ConstDictKeySource):
+                value = dict.__getitem__(base_value, index)
+            else:
+                value = base_value[index]
+        except Exception as error:
+            if on_error is not None:
+                on_error(self, base_value, error)
+            raise
+        cache[self] = value
+        return value
+
     @functools.cached_property
     def _name_template(self) -> str:
         if isinstance(self.index, ConstDictKeySource):
@@ -957,6 +1152,15 @@ class ListGetItemSource(GetItemSource):
     """
     Same as GetItemSource with reconstruct and name overridden to be list specific.
     """
+
+    def can_reconstruct(
+        self, codegen: "PyCodegen", *, visiting: set[int]
+    ) -> ReconstructionStatus:
+        if type(self).reconstruct is not ListGetItemSource.reconstruct:
+            return ReconstructionStatus.UNKNOWN
+        if self.index_is_slice or type(self.index) is not int:
+            return ReconstructionStatus.UNKNOWN
+        return codegen.can_reconstruct(self.base, visiting=visiting)
 
     def reconstruct(self, codegen: "PyCodegen") -> None:
         # Reconstruct list.__getitem__(lst, index) to avoid any side effects
@@ -1015,6 +1219,22 @@ class TupleIteratorGetItemSource(GetItemSource):
 
 
 @dataclass_with_cached_hash(frozen=True)
+class ListReverseIteratorBackingListSource(ChainedSource):
+    def reconstruct(self, codegen: "PyCodegen") -> None:
+        codegen.add_push_null(
+            lambda: codegen.load_import_from(
+                utils.__name__, "list_reverseiterator_backing_list"
+            )
+        )
+        codegen(self.base)
+        codegen.extend_output(create_call_function(1, False))
+
+    @functools.cached_property
+    def _name_template(self) -> str:
+        return "___list_reverseiterator_backing_list({0})"
+
+
+@dataclass_with_cached_hash(frozen=True)
 class NamedTupleFieldsSource(ChainedSource):
     def reconstruct(self, codegen: "PyCodegen") -> None:
         codegen(self.base)
@@ -1067,6 +1287,13 @@ class OptimizerSource(ChainedSource):
 
 @dataclass_with_cached_hash(frozen=True)
 class NNModuleSource(ChainedSource):
+    def can_reconstruct(
+        self, codegen: "PyCodegen", *, visiting: set[int]
+    ) -> ReconstructionStatus:
+        if type(self).reconstruct is not NNModuleSource.reconstruct:
+            return ReconstructionStatus.UNKNOWN
+        return codegen.can_reconstruct(self.base, visiting=visiting)
+
     def reconstruct(self, codegen: "PyCodegen") -> None:
         codegen(self.base)
 
@@ -1172,6 +1399,17 @@ class ConstantSource(Source):
 
     def reconstruct(self, codegen: "PyCodegen") -> None:
         codegen.append_output(codegen.create_load_global(self.source_name, add=False))
+
+    def can_reconstruct(
+        self, codegen: "PyCodegen", *, visiting: set[int]
+    ) -> ReconstructionStatus:
+        if type(self) is not ConstantSource:
+            return ReconstructionStatus.UNKNOWN
+        return (
+            ReconstructionStatus.PROVEN
+            if self.source_name in codegen.code_options["co_names"]
+            else ReconstructionStatus.UNKNOWN
+        )
 
     @property
     def guard_source(self) -> GuardSource:
@@ -1282,6 +1520,9 @@ class ShapeEnvSource(Source):
 @dataclass_with_cached_hash(frozen=True)
 class CurrentStreamSource(Source):
     device: device_type
+    # Distinguishes separate queries of one device; guards and
+    # reconstruction use only `device`.
+    query_id: int | None = None
 
     @functools.cached_property
     def _name_template(self) -> str:

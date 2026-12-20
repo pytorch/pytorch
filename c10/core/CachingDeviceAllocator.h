@@ -103,6 +103,16 @@ struct SegmentInfo {
   void* stream = nullptr; // Records the address of the underlying stream
   bool is_large = false;
   bool is_expandable = false;
+  // Base and size of the whole expandable reservation this segment is a mapped
+  // run of, and the segment size it maps in (large_segment_size_mb, or 2 MB for
+  // the small pool), so a later process can recreate the same reservation
+  // whatever its own settings. 0 for non-expandable segments.
+  size_t expandable_segment_base = 0;
+  size_t expandable_reservation_size = 0;
+  size_t expandable_segment_size = 0;
+  // The Expandable_Segments_Handle_Type its handles were created shareable as
+  // (c10/cuda/CUDAAllocatorConfig.h), 0 when they are not shareable.
+  int expandable_segment_handle_type = 0;
   MempoolId_t owner_private_pool_id = {0, 0};
   std::vector<BlockInfo> blocks;
   std::shared_ptr<GatheredContext> context_when_allocated;
@@ -114,6 +124,8 @@ struct SegmentInfo {
 struct HostSegmentInfo {
   size_t address = 0;
   size_t size = 0;
+  // Unrounded size of the current, or for a cached block the last, allocation.
+  size_t requested_size = 0;
   bool allocated = false;
   bool active = false;
   MempoolId_t owner_private_pool_id = {0, 0};
@@ -223,6 +235,11 @@ struct AnnotationEntry {
 
 using AllocatorTraceTracker = std::function<void(const TraceEntry&)>;
 
+struct ShareableHandle {
+  ptrdiff_t offset;
+  std::string handle;
+};
+
 } // namespace c10::CachingDeviceAllocator
 
 namespace c10 {
@@ -266,6 +283,19 @@ struct C10_API DeviceAllocator : public c10::Allocator {
   virtual std::pair<size_t, size_t> getMemoryInfo(c10::DeviceIndex /*device*/) {
     TORCH_CHECK_NOT_IMPLEMENTED(
         false, "getMemoryInfo is not implemented for this allocator yet.");
+  }
+
+  // Named `getShareIpcHandle` rather than `shareIpcHandle` to avoid
+  // conflicting return types with out-of-tree DeviceAllocator subclasses that
+  // already define `shareIpcHandle(void*)` returning their own ShareableHandle.
+  virtual CachingDeviceAllocator::ShareableHandle getShareIpcHandle(void* ptr) {
+    TORCH_CHECK_NOT_IMPLEMENTED(
+        false, "getShareIpcHandle is not implemented for this allocator yet.");
+  }
+
+  virtual std::shared_ptr<void> getIpcDevPtr(std::string handle) {
+    TORCH_CHECK_NOT_IMPLEMENTED(
+        false, "getIpcDevPtr is not implemented for this allocator yet.");
   }
 };
 

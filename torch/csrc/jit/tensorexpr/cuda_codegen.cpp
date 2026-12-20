@@ -4,6 +4,7 @@
 #include <ATen/cuda/CUDAGeneratorImpl.h>
 #include <ATen/native/cuda/jit_utils.h>
 #include <c10/cuda/CUDAFunctions.h>
+#include <c10/cuda/CUDAGuard.h>
 #include <c10/util/irange.h>
 #include <torch/csrc/jit/codegen/fuser/cuda/fused_kernel.h>
 #include <torch/csrc/jit/codegen/fuser/cuda/resource_strings.h>
@@ -33,9 +34,8 @@ class ScopedVarName {
   ScopedVarName(VarNameMap* mapping, const VarPtr& var, const std::string& name)
       : mapping_(mapping), var_(var) {
     auto iter = mapping->find(var);
-    if (iter != mapping->end()) {
-      throw std::runtime_error("Duplicate var entry: " + var->name_hint());
-    }
+    TORCH_CHECK(
+        iter == mapping->end(), "Duplicate var entry: " + var->name_hint());
     mapping->insert(std::make_pair(var, name));
   }
 
@@ -88,10 +88,10 @@ std::string CudaPrinter::dtypeToCppString(const Dtype& dtype) {
 }
 
 void CudaAnalysis::visit(const FreePtr& v) {
-  if (!thread_local_bufs_.contains(v->buffer_var()) &&
-      !cross_block_bufs_.contains(v->buffer_var())) {
-    throw std::runtime_error("Global free not supported yet");
-  }
+  TORCH_CHECK(
+      thread_local_bufs_.contains(v->buffer_var()) ||
+          cross_block_bufs_.contains(v->buffer_var()),
+      "Global free not supported yet");
 }
 
 void CudaAnalysis::visit(const AllocatePtr& v) {
@@ -111,11 +111,11 @@ void CudaAnalysis::visit(const AllocatePtr& v) {
     }
     p = p->get_parent();
   }
-  throw std::runtime_error("Global alloc not supported yet");
+  TORCH_CHECK(false, "Global alloc not supported yet");
 }
 
 void CudaAnalysis::visit(const PlacementAllocatePtr& v) {
-  throw std::runtime_error("Memory reuse not supported yet");
+  TORCH_CHECK(false, "Memory reuse not supported yet");
 }
 
 void CudaAnalysis::visit(const ForPtr& v) {
@@ -125,20 +125,17 @@ void CudaAnalysis::visit(const ForPtr& v) {
   const LoopOptions& loop_options = v->loop_options();
   if (loop_options.is_gpu_block_index()) {
     int gpu_block_index = loop_options.gpu_block_index();
-    if (gpu_block_index >= 3) {
-      throw std::runtime_error("support only 3D gpu_block_index");
-    }
+    TORCH_CHECK(gpu_block_index < 3, "support only 3D gpu_block_index");
     ExprPtr prev = nullptr;
     if (gpu_block_extents_.size() <= static_cast<size_t>(gpu_block_index)) {
       gpu_block_extents_.resize(gpu_block_index + 1);
     } else {
       prev = gpu_block_extents_[gpu_block_index];
     }
-    if (!is_zero(v->start())) {
-      throw std::runtime_error(
-          "start must be zero for gpu_block_index: " +
-          std::to_string(v->start()));
-    }
+    TORCH_CHECK(
+        is_zero(v->start()),
+        "start must be zero for gpu_block_index: " +
+            std::to_string(v->start()));
 
     // NOLINTNEXTLINE(bugprone-branch-clone)
     if (prev == nullptr) {
@@ -153,20 +150,17 @@ void CudaAnalysis::visit(const ForPtr& v) {
     }
   } else if (loop_options.is_gpu_thread_index()) {
     int gpu_thread_index = loop_options.gpu_thread_index();
-    if (gpu_thread_index >= 3) {
-      throw std::runtime_error("support only 3D gpu_thread_index");
-    }
+    TORCH_CHECK(gpu_thread_index < 3, "support only 3D gpu_thread_index");
     ExprPtr prev = nullptr;
     if (gpu_thread_extents_.size() <= static_cast<size_t>(gpu_thread_index)) {
       gpu_thread_extents_.resize(gpu_thread_index + 1);
     } else {
       prev = gpu_thread_extents_[gpu_thread_index];
     }
-    if (!is_zero(v->start())) {
-      throw std::runtime_error(
-          "start must be zero for gpu_thread_index: " +
-          std::to_string(v->start()));
-    }
+    TORCH_CHECK(
+        is_zero(v->start()),
+        "start must be zero for gpu_thread_index: " +
+            std::to_string(v->start()));
 
     // NOLINTNEXTLINE(bugprone-branch-clone)
     if (prev == nullptr) {
@@ -191,7 +185,7 @@ void CudaPrinter::print_flat_alloc(const AllocatePtr& alloc) {
     if (dim_i) {
       flat_size *= *dim_i;
     } else {
-      throw std::runtime_error("Only integer dimensions are supported for now");
+      TORCH_CHECK(false, "Only integer dimensions are supported for now");
     }
   }
   os() << dtypeToCppString(alloc->dtype()) << ' ' << (*alloc->buffer_var())
@@ -213,7 +207,7 @@ void CudaPrinter::visit(const AllocatePtr& v) {
     return;
   }
 
-  throw std::runtime_error("Encountered Alloc not local to block or thread");
+  TORCH_CHECK(false, "Encountered Alloc not local to block or thread");
 }
 
 void CudaPrinter::visit(const FreePtr& v) {
@@ -275,7 +269,7 @@ void CudaPrinter::visit(const IntrinsicsPtr& v) {
 }
 
 void CudaPrinter::visit(const ExternalCallPtr& v) {
-  throw unimplemented_lowering(v);
+  TORCH_CHECK(false, "UNIMPLEMENTED LOWERING: ", std::to_string(v));
 }
 
 void CudaPrinter::visit(const LoadPtr& v) {
@@ -324,7 +318,7 @@ class AtomicAddFuser : public IRMutator {
       : thread_local_bufs_(thread_local_bufs) {
     const std::vector<ExprPtr>& block_extents = metavars.gpu_block_extents();
     const std::vector<VarPtr>& block_vars = metavars.gpu_block_vars();
-    for (size_t i = 0; i < block_extents.size(); ++i) {
+    for (const auto i : c10::irange(block_extents.size())) {
       MetaVarExtent extent{block_extents[i], false};
       if (extent.expr->isConstant() && immediateEquals(extent.expr, 1)) {
         extent.trivial = true;
@@ -336,7 +330,7 @@ class AtomicAddFuser : public IRMutator {
 
     const std::vector<ExprPtr>& thread_extents = metavars.gpu_thread_extents();
     const std::vector<VarPtr>& thread_vars = metavars.gpu_thread_vars();
-    for (size_t i = 0; i < thread_extents.size(); ++i) {
+    for (const auto i : c10::irange(thread_extents.size())) {
       MetaVarExtent extent{thread_extents[i], false};
       if (extent.expr->isConstant() && immediateEquals(extent.expr, 1)) {
         extent.trivial = true;
@@ -645,7 +639,7 @@ std::string CudaCodeGen::GetUniqueFuncName(const std::string& func_prefix) {
 bool GPUMetaVarRewriter::isFullExtent() {
   {
     auto& extents = cuda_analysis_->gpu_block_extents();
-    for (int i = 0; i < 3; ++i) {
+    for (const auto i : c10::irange(3)) {
       if (!exprEquals(current_block_reach_[i], extents[i])) {
         return false;
       }
@@ -654,7 +648,7 @@ bool GPUMetaVarRewriter::isFullExtent() {
 
   {
     auto& extents = cuda_analysis_->gpu_thread_extents();
-    for (int i = 0; i < 3; ++i) {
+    for (const auto i : c10::irange(3)) {
       if (!exprEquals(current_thread_reach_[i], extents[i])) {
         return false;
       }
@@ -670,9 +664,7 @@ StmtPtr GPUMetaVarRewriter::mutate(const ForPtr& v) {
   const LoopOptions& loop_options = v->loop_options();
   if (loop_options.is_gpu_block_index()) {
     int gpu_block_index = loop_options.gpu_block_index();
-    if (gpu_block_index >= 3) {
-      throw std::runtime_error("support only 3D gpu_block_index");
-    }
+    TORCH_CHECK(gpu_block_index < 3, "support only 3D gpu_block_index");
     old_reach = current_block_reach_[gpu_block_index];
 
     // Extents must be positive, assume >= 1.
@@ -687,9 +679,7 @@ StmtPtr GPUMetaVarRewriter::mutate(const ForPtr& v) {
     body = Substitute(Stmt::clone(body), {{v->var(), metaVar}});
   } else if (loop_options.is_gpu_thread_index()) {
     int gpu_thread_index = loop_options.gpu_thread_index();
-    if (gpu_thread_index >= 3) {
-      throw std::runtime_error("support only 3D gpu_thread_index");
-    }
+    TORCH_CHECK(gpu_thread_index < 3, "support only 3D gpu_thread_index");
     old_reach = current_thread_reach_[gpu_thread_index];
 
     // Extents must be positive, assume >= 1.
@@ -912,7 +902,7 @@ void CudaCodeGen::Initialize() {
 #endif
   os() << "void " << func_name << '(';
   const std::vector<BufferArg> buffer_args = this->buffer_args();
-  for (size_t i = 0; i < buffer_args.size(); i++) {
+  for (const auto i : c10::irange(buffer_args.size())) {
     if (i > 0) {
       os() << ", ";
     }
@@ -973,10 +963,9 @@ void CudaCodeGen::Initialize() {
   // Check that all block extents had been set.
   const std::vector<ExprPtr>& gpu_block_extents =
       metavar_rewriter_->gpu_block_extents();
-  for (size_t i = 0; i < gpu_block_extents.size(); i++) {
-    if (!gpu_block_extents[i]) {
-      throw std::runtime_error("Missing gpu_block_index: " + std::to_string(i));
-    }
+  for (const auto i : c10::irange(gpu_block_extents.size())) {
+    TORCH_CHECK(
+        gpu_block_extents[i], "Missing gpu_block_index: " + std::to_string(i));
   }
 
   // Precompute block and thread extents for call_with_numel().  If
@@ -1060,10 +1049,10 @@ void CudaCodeGen::Initialize() {
 }
 
 void CudaCodeGen::call_with_numel(void** args, int64_t numel) {
-  if (C10_UNLIKELY(numel == 0)) {
+  if (numel == 0) [[unlikely]] {
     return;
   }
-  if (C10_UNLIKELY(thread_block_size_ <= 0)) {
+  if (thread_block_size_ <= 0) [[unlikely]] {
     TORCH_INTERNAL_ASSERT(
         thread_block_size_ >= 0,
         "call_with_numel() requires a precomputed thread block size");
@@ -1084,11 +1073,7 @@ void CudaCodeGen::call_with_numel(void** args, int64_t numel) {
     ptr_to_args[i] = buffer_args[i].isVar() ? args[i] : (&args[i]);
   }
 
-  const auto device = this->device().index();
-  const auto prior_device = at::cuda::current_device();
-  if (prior_device != device) {
-    at::cuda::set_device(device);
-  }
+  const c10::cuda::CUDAGuard device_guard(this->device());
 
   auto stream = at::cuda::getCurrentCUDAStream();
   at::cuda::jit::initializeCudaContext();
@@ -1104,10 +1089,6 @@ void CudaCodeGen::call_with_numel(void** args, int64_t numel) {
       stream,
       ptr_to_args.data(),
       nullptr));
-
-  if (prior_device != device) {
-    at::cuda::set_device(prior_device);
-  }
 }
 
 void CudaCodeGen::call_raw(const std::vector<void*>& raw_args) {
@@ -1118,10 +1099,9 @@ void CudaCodeGen::call_raw(const std::vector<void*>& raw_args) {
       metavar_rewriter_->gpu_block_extents();
   const std::vector<ExprPtr>& gpu_thread_extents =
       metavar_rewriter_->gpu_thread_extents();
-  if (gpu_block_extents.size() > 3 || gpu_thread_extents.size() > 3) {
-    throw malformed_input(
-        "cuda_codegen: block or thread extent greater than 3D");
-  }
+  TORCH_CHECK(
+      gpu_block_extents.size() <= 3 && gpu_thread_extents.size() <= 3,
+      "MALFORMED INPUT: cuda_codegen: block or thread extent greater than 3D");
 
   std::vector<int64_t> gpu_block_extents_v(3, 1);
   std::vector<int64_t> gpu_thread_extents_v(3, 1);
@@ -1132,7 +1112,7 @@ void CudaCodeGen::call_raw(const std::vector<void*>& raw_args) {
   std::vector<void*> extent_args;
   size_t raw_args_size = raw_args.size();
   extent_args.reserve(raw_args_size);
-  for (size_t i = 0; i < raw_args_size; ++i) {
+  for (const auto i : c10::irange(raw_args_size)) {
     if (arg_pos_in_extents_[i]) {
       extent_args.push_back(raw_args[i]);
     }
@@ -1205,10 +1185,7 @@ void CudaCodeGen::call_raw(const std::vector<void*>& raw_args) {
     ptr_to_args[buffer_args.size() + 1] = &rand_offset;
   }
 
-  auto prior_device = at::cuda::current_device();
-  if (prior_device != this->device().index()) {
-    at::cuda::set_device(this->device().index());
-  }
+  const c10::cuda::CUDAGuard device_guard(this->device());
   // Launch the kernels
   auto stream = at::cuda::getCurrentCUDAStream();
   at::cuda::jit::initializeCudaContext();
@@ -1224,20 +1201,16 @@ void CudaCodeGen::call_raw(const std::vector<void*>& raw_args) {
       stream,
       ptr_to_args.data(),
       nullptr));
-
-  if (prior_device != this->device().index()) {
-    at::cuda::set_device(prior_device);
-  }
 }
 
 void CudaCodeGen::call(const std::vector<CallArg>& args) {
-  if (args.size() != buffer_args().size()) {
-    throw malformed_input("cuda_codegen: wrong number of args in call");
-  }
+  TORCH_CHECK(
+      args.size() == buffer_args().size(),
+      "MALFORMED INPUT: cuda_codegen: wrong number of args in call");
 
   auto const& buffer_args = this->buffer_args();
   std::vector<void*> raw_args(buffer_args.size());
-  for (size_t i = 0; i < buffer_args.size(); i++) {
+  for (const auto i : c10::irange(buffer_args.size())) {
     auto const& bufferArg = buffer_args[i];
     auto const& callArg = args[i];
     raw_args[i] = argToPtr(bufferArg, callArg);
@@ -1260,13 +1233,8 @@ at::Tensor CudaCodeGen::empty_strided(
 void CudaCodeGen::CompileToNVRTC(
     const std::string& code,
     const std::string& func_name) {
+  const c10::cuda::CUDAGuard device_guard(this->device());
   at::cuda::jit::initializeCudaContext();
-  // Note: hacked at::DeviceGuard since at::DeviceGuard was failing to work
-  // properly in some scenarios
-  auto prior_device = at::cuda::current_device();
-  if (prior_device != this->device().index()) {
-    at::cuda::set_device(this->device().index());
-  }
   // Acquires device and NVRTC properties (for compile arch and occupancy
   // calculations)
   cudaDeviceProp* prop = at::cuda::getCurrentDeviceProperties();
@@ -1312,7 +1280,7 @@ void CudaCodeGen::CompileToNVRTC(
     cu << log.data() << '\n';
     cu << "nvrtc compilation failed: " << '\n';
     cu << code << '\n';
-    throw std::runtime_error(std::move(cu).str());
+    TORCH_CHECK(false, std::move(cu).str());
   }
   ResourceGuard holdProgram(
       [&] { AT_CUDA_NVRTC_CHECK(nvrtc().nvrtcDestroyProgram(&program)); });
@@ -1339,10 +1307,6 @@ void CudaCodeGen::CompileToNVRTC(
   AT_CUDA_DRIVER_CHECK(nvrtc().cuModuleLoadData(&module, ptx.data()));
   AT_CUDA_DRIVER_CHECK(
       nvrtc().cuModuleGetFunction(&function_, module, func_name.c_str()));
-
-  if (prior_device != this->device().index()) {
-    at::cuda::set_device(prior_device);
-  }
 }
 
 CudaCodeGen::~CudaCodeGen() = default;

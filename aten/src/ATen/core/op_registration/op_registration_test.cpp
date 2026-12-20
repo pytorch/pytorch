@@ -108,6 +108,42 @@ TEST(OperatorRegistrationTest, whenCallingOpWithWrongDispatchKey_thenFails) {
   " backend.");
 }
 
+template <typename TensorList>
+void expectDispatchOnOptionalTensorList(TensorList cuda_tensors) {
+  using OptionalTensorList = std::optional<TensorList>;
+  auto m = MAKE_TORCH_LIBRARY(_test);
+  m.def("optional_tensor_list(Tensor x, Tensor[]? ys) -> int");
+  m.impl(
+      "optional_tensor_list",
+      torch::dispatch(
+          DispatchKey::CPU,
+          [](const Tensor&, const OptionalTensorList&) -> int64_t { return 0; }));
+  m.impl(
+      "optional_tensor_list",
+      torch::dispatch(
+          DispatchKey::CUDA,
+          [](const Tensor&, const OptionalTensorList&) -> int64_t { return 1; }));
+
+  auto op = Dispatcher::singleton().findSchemaOrThrow(
+      "_test::optional_tensor_list", "");
+  auto typed = op.typed<int64_t(const Tensor&, const OptionalTensorList&)>();
+  auto x = dummyTensor(DispatchKey::CPU);
+  OptionalTensorList ys;
+  EXPECT_EQ(typed.call(x, ys), 0);
+  ys.emplace();
+  EXPECT_EQ(typed.call(x, ys), 0);
+  ys = cuda_tensors;
+  EXPECT_EQ(typed.call(x, ys), 1);
+  EXPECT_EQ(callOp(op, x, ys).at(0).toInt(), 1);
+}
+
+TEST(OperatorRegistrationTest, dispatchesOnOptionalTensorList) {
+  const auto cuda_tensor = dummyTensor(DispatchKey::CUDA);
+  expectDispatchOnOptionalTensorList(c10::List<Tensor>{cuda_tensor});
+  expectDispatchOnOptionalTensorList(at::TensorList(cuda_tensor));
+  expectDispatchOnOptionalTensorList(std::vector<Tensor>{cuda_tensor});
+}
+
 TEST(OperatorRegistrationTest, givenOpWithCatchallKernel_whenCallingOp_thenCallsCatchallKernel) {
   bool called = false;
   auto registrar = c10::RegisterOperators().op("_test::dummy(Tensor dummy) -> ()", c10::RegisterOperators::options().catchAllKernel<MockKernel>(&called));
@@ -2208,6 +2244,24 @@ Tensor symint_op3(const Tensor& self, const c10::SymInt& length) {
   return self.clone();
 }
 
+Tensor symint_array_ref_op(
+    const Tensor& self,
+    const c10::SymIntArrayRef& sizes) {
+  return self.clone();
+}
+
+Tensor optional_symint_op(
+    const Tensor& self,
+    const std::optional<c10::SymInt>& length) {
+  return self.clone();
+}
+
+Tensor optional_symint_array_ref_op(
+    const Tensor& self,
+    const at::OptionalSymIntArrayRef& sizes) {
+  return self.clone();
+}
+
 TEST(OperatorRegistrationTest, TestSymSymRefCompatibility) {
   auto m = MAKE_TORCH_LIBRARY(_test);
   m.def("_test::symint_op(Tensor self, SymInt length) -> Tensor");
@@ -2216,6 +2270,46 @@ TEST(OperatorRegistrationTest, TestSymSymRefCompatibility) {
   expectThrows<c10::Error>([&] {
     m_cpu.impl("symint_op", c10::DispatchKey::CPU, TORCH_FN(symint_op3));
   }, "doesn't match the expected function schema");
+}
+
+TEST(OperatorRegistrationTest, TestSymIntArrayRefErrorExplainsSupportedSignature) {
+  auto m = MAKE_TORCH_LIBRARY(_test);
+  m.def("_test::symint_array_ref_op(Tensor self, SymInt[] sizes) -> Tensor");
+  auto m_cpu = MAKE_TORCH_LIBRARY_IMPL(_test, CPU);
+
+  expectThrows<c10::Error>([&] {
+    m_cpu.impl(
+        "symint_array_ref_op",
+        c10::DispatchKey::CPU,
+        TORCH_FN(symint_array_ref_op));
+  }, "pass SymInt and std::optional<SymInt> by value, and SymIntArrayRef and OptionalSymIntArrayRef directly (not as const references)");
+}
+
+TEST(OperatorRegistrationTest, TestOptionalSymIntErrorExplainsSupportedSignature) {
+  auto m = MAKE_TORCH_LIBRARY(_test);
+  m.def("_test::optional_symint_op(Tensor self, SymInt? length) -> Tensor");
+  auto m_cpu = MAKE_TORCH_LIBRARY_IMPL(_test, CPU);
+
+  expectThrows<c10::Error>([&] {
+    m_cpu.impl(
+        "optional_symint_op",
+        c10::DispatchKey::CPU,
+        TORCH_FN(optional_symint_op));
+  }, "std::optional<SymInt> by value");
+}
+
+TEST(OperatorRegistrationTest, TestOptionalSymIntArrayRefErrorExplainsSupportedSignature) {
+  auto m = MAKE_TORCH_LIBRARY(_test);
+  m.def(
+      "_test::optional_symint_array_ref_op(Tensor self, SymInt[]? sizes) -> Tensor");
+  auto m_cpu = MAKE_TORCH_LIBRARY_IMPL(_test, CPU);
+
+  expectThrows<c10::Error>([&] {
+    m_cpu.impl(
+        "optional_symint_array_ref_op",
+        c10::DispatchKey::CPU,
+        TORCH_FN(optional_symint_array_ref_op));
+  }, "OptionalSymIntArrayRef directly");
 }
 
 }

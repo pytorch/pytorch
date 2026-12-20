@@ -1,3 +1,4 @@
+#include <c10/util/irange.h>
 #include <torch/csrc/jit/tensorexpr/ir_simplifier.h>
 #include <torch/csrc/jit/tensorexpr/kernel.h>
 #include <torch/csrc/jit/tensorexpr/operators/misc.h>
@@ -41,7 +42,7 @@ ExprHandle promoteToDtype(ExprHandle e, ScalarType dt) {
       e = cast<c10::qint8>(e);
       break;
     default:
-      throw unsupported_dtype();
+      TORCH_CHECK(false, "UNSUPPORTED DTYPE");
   }
   return e;
 }
@@ -104,9 +105,7 @@ void promoteInputs(std::vector<ExprHandle>& inputs, const int typeConstraints) {
     }
   }
 
-  if (!checkTypes(highType, typeConstraints)) {
-    throw unsupported_dtype();
-  }
+  TORCH_CHECK(checkTypes(highType, typeConstraints), "UNSUPPORTED DTYPE");
 
   for (ExprHandle& e : inputs) {
     e = promoteToDtype(e, highType);
@@ -150,7 +149,7 @@ ExprHandle demoteOutput(
     case ScalarType::Bool:
       return cast<bool>(e);
     default:
-      throw unsupported_dtype();
+      TORCH_CHECK(false, "UNSUPPORTED DTYPE");
   }
 }
 
@@ -286,16 +285,18 @@ ExprHandle constant(const ArgValue& v) {
     // the operator-specific lowering code.
     return IntImm::make(0);
   } else {
-    throw unsupported_dtype("Trying to convert unsupported dtype to constant");
+    TORCH_CHECK(
+        false,
+        "UNSUPPORTED DTYPE: Trying to convert unsupported dtype to constant");
   }
 }
 
 std::vector<ExprHandle> computeIndicesToBroadcast(
     const std::vector<ExprHandle>& outputAxes,
     const std::vector<ExprHandle>& inputSizes) {
-  if (outputAxes.size() < inputSizes.size()) {
-    throw malformed_input("Cannot broadcast to a lower rank tensor");
-  }
+  TORCH_CHECK(
+      outputAxes.size() >= inputSizes.size(),
+      "MALFORMED INPUT: Cannot broadcast to a lower rank tensor");
   std::vector<ExprHandle> bcast;
   auto axisIt = outputAxes.rbegin();
   auto sizeIt = inputSizes.rbegin();
@@ -334,7 +335,7 @@ Tensor computeChunk(
         size_t step = buf_info->dims[norm_dim] / chunks;
 
         std::vector<ExprHandle> new_indices;
-        for (int64_t i = 0; i < static_cast<int64_t>(indices.size()); ++i) {
+        for (const auto i : c10::irange(static_cast<int64_t>(indices.size()))) {
           if (i == norm_dim) {
             new_indices.push_back(
                 indices[i] + ExprHandle(immLike(indices[i], chunkIdx * step)));
@@ -430,7 +431,7 @@ Tensor computeReshape(
         auto ndim = dims.size();
         std::vector<ExprPtr> strides(ndim);
         strides[ndim - 1] = immLike(dims[ndim - 1], 1);
-        for (size_t i = 1; i < ndim; i++) {
+        for (const auto i : c10::irange(1, ndim)) {
           strides[ndim - 1 - i] = alloc<Mul>(strides[ndim - i], dims[ndim - i]);
         }
 
@@ -475,9 +476,7 @@ Tensor computeFlatten(
 
 static std::pair<ScalarType, std::vector<BufHandle>> processCatList(
     const std::vector<BufHandle>& bufList) {
-  if (bufList.empty()) {
-    throw std::runtime_error("Empty input list is passed to aten::cat");
-  }
+  TORCH_CHECK(!bufList.empty(), "Empty input list is passed to aten::cat");
   std::vector<BufHandle> bufInputs;
   bufInputs.reserve(bufList.size());
   std::vector<BufHandle> nonEmptyInputs;
@@ -570,7 +569,7 @@ static Tensor computeCatWoConditionals(
     std::vector<VarPtr> for_vars(dims.size());
     std::vector<ExprPtr> load_indices(dims.size());
     std::vector<ExprPtr> store_indices(dims.size());
-    for (int64_t i = 0; i < static_cast<int64_t>(dims.size()); ++i) {
+    for (const auto i : c10::irange(static_cast<int64_t>(dims.size()))) {
       for_vars[i] = alloc<Var>(
           "i" + std::to_string(inp_pos) + "_" + std::to_string(i),
           dims[i].dtype());
@@ -661,7 +660,7 @@ Tensor computeCat(
         auto offset = ExprHandle(nonEmptyInputs[0].node()->dim(dim));
         newAxes[dim] = newAxes[dim] - offset;
 
-        for (size_t ii = 1; ii < nonEmptyInputs.size(); ++ii) {
+        for (const auto ii : c10::irange(1, nonEmptyInputs.size())) {
           auto input = nonEmptyInputs[ii];
           load = ifThenElse(
               CompareSelect::make(axes[dim], offset, kLT),

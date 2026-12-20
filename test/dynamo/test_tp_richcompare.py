@@ -1,6 +1,7 @@
 # Owner(s): ["module: dynamo"]
 """Tests for tp_richcompare_impl: unified comparison protocol in Dynamo."""
 
+import collections
 import operator
 
 import torch
@@ -87,59 +88,57 @@ class TpRichcompareTests(torch._dynamo.test_case.TestCase):
     _ORDERING_OPS = frozenset({operator.lt, operator.le, operator.gt, operator.ge})
     _LE_GE = frozenset({operator.le, operator.ge})
 
+    def _check_batched(self, expected, result, error_ops, labels):
+        for (op, label), exp, res in zip(labels, expected, result):
+            with self.subTest(op=op.__name__, order=label):
+                raised = isinstance(exp, TypeError)
+                self.assertEqual(raised, op in error_ops)
+                if raised:
+                    self.assertIn("not supported between", res)
+                else:
+                    self.assertEqual(res, exp)
+
+    @staticmethod
+    def _run_all_ops(a, b, *, as_str):
+        out = []
+        for op in TpRichcompareTests._ALL_OPS:
+            try:
+                out.append(op(a, b))
+            except TypeError as e:
+                out.append(str(e) if as_str else e)
+        return out
+
     def _assert_all_cmp_equals(self, a, b, *, error_ops=frozenset()):
-        """Assert all 6 comparison ops match eager for (a, b) and (b, a).
+        """Assert all 6 comparison ops match eager for (a, b) and (b, a), in one compile.
 
         error_ops: set of operator functions expected to raise TypeError.
         Use _ORDERING_OPS for types that support eq/ne but not ordering.
         """
-        for op in self._ALL_OPS:
-            with self.subTest(op=op.__name__, order="a,b"):
-                self._assert_cmp_equals(a, b, op, expect_type_error=(op in error_ops))
-            torch._dynamo.reset()
-            with self.subTest(op=op.__name__, order="b,a"):
-                self._assert_cmp_equals(b, a, op, expect_type_error=(op in error_ops))
-            torch._dynamo.reset()
+        run = self._run_all_ops
+        expected = run(a, b, as_str=False) + run(b, a, as_str=False)
 
-    def _assert_sourceless_cmp_equals(
-        self, make_a, make_b, op, *, expect_type_error=None
-    ):
-        """Like _assert_cmp_equals but for objects created inside the compile region."""
-        try:
-            expected = op(make_a(), make_b())
-        except TypeError:
-            if expect_type_error is not None:
-                self.assertTrue(expect_type_error)
-
-            def fn(_, _op=op, _make_a=make_a, _make_b=make_b):
-                try:
-                    return _op(_make_a(), _make_b())
-                except TypeError as e:
-                    return str(e)
-
-            result = torch.compile(fn, backend="eager", fullgraph=True)(torch.tensor(0))
-            self.assertIn("not supported between", result)
-            return
-
-        if expect_type_error is not None:
-            self.assertFalse(expect_type_error)
-
-        def fn(_, _op=op, _make_a=make_a, _make_b=make_b):
-            return _op(_make_a(), _make_b())
+        def fn(_):
+            return run(a, b, as_str=True) + run(b, a, as_str=True)
 
         result = torch.compile(fn, backend="eager", fullgraph=True)(torch.tensor(0))
-        self.assertEqual(result, expected)
+        labels = [(op, o) for o in ("a,b", "b,a") for op in self._ALL_OPS]
+        self._check_batched(expected, result, error_ops, labels)
+        torch._dynamo.reset()
 
     def _assert_all_sourceless_cmp_equals(
         self, make_a, make_b, *, error_ops=frozenset()
     ):
         """Like _assert_all_cmp_equals but for objects created inside the compile region."""
-        for op in self._ALL_OPS:
-            with self.subTest(op=op.__name__):
-                self._assert_sourceless_cmp_equals(
-                    make_a, make_b, op, expect_type_error=(op in error_ops)
-                )
-            torch._dynamo.reset()
+        run = self._run_all_ops
+        expected = run(make_a(), make_b(), as_str=False)
+
+        def fn(_):
+            return run(make_a(), make_b(), as_str=True)
+
+        result = torch.compile(fn, backend="eager", fullgraph=True)(torch.tensor(0))
+        labels = [(op, "a,b") for op in self._ALL_OPS]
+        self._check_batched(expected, result, error_ops, labels)
+        torch._dynamo.reset()
 
     # =====================================================================
     # Constants (ConstantVariable)
@@ -381,6 +380,56 @@ class TpRichcompareTests(torch._dynamo.test_case.TestCase):
         a = MyObj()
         self._assert_all_cmp_equals(a, a, error_ops=self._ORDERING_OPS)
         self._assert_all_cmp_equals(a, MyObj(), error_ops=self._ORDERING_OPS)
+
+    def test_rich_compare_bool_truthiness(self):
+        """Containers test an element __eq__ result with PyObject_IsTrue."""
+
+        class Falsy:
+            def __bool__(self):
+                return False
+
+        class BoolRaises:
+            def __bool__(self):
+                raise KeyError("bool")
+
+        class Eq:
+            def __init__(self, result):
+                self.result = result
+
+            def __eq__(self, other):
+                return self.result
+
+            __hash__ = None
+
+        cases = {
+            "list_in": lambda: Eq([1]) in [1],
+            "int_in": lambda: Eq(2) in [1],
+            "one_in": lambda: Eq(1) in [1],
+            "int_items_in": lambda: (1, Eq(2)) in {1: 1}.items(),
+            "tuple_in": lambda: Eq([1]) in (1,),
+            "deque_in": lambda: Eq([1]) in collections.deque([1]),
+            "falsy_in": lambda: Eq(Falsy()) in [1, 2],
+            "items_in": lambda: (1, Eq([1])) in {1: 1}.items(),
+            "falsy_items_in": lambda: (1, Eq(Falsy())) in {1: 1}.items(),
+            "list_eq": lambda: [Eq(Falsy())] == [1],
+            "list_count": lambda: [1, 2].count(Eq([1])),
+            "raises_in": lambda: Eq(BoolRaises()) in [1],
+        }
+        for name, case in cases.items():
+
+            def fn(x, case=case):
+                try:
+                    return case()
+                except KeyError:
+                    return "KeyError"
+
+            with self.subTest(name):
+                expected = fn(None)
+                torch._dynamo.reset()
+                opt = torch.compile(fn, backend="eager", fullgraph=True)
+                actual = opt(torch.zeros(1))
+                self.assertIs(type(actual), type(expected))
+                self.assertEqual(actual, expected)
 
     # =====================================================================
     # Function / module comparison (identity-based)
@@ -884,6 +933,7 @@ class TpRichcompareTests(torch._dynamo.test_case.TestCase):
         torch._dynamo.reset()
 
         # After registration: works
+        self.addCleanup(torch._dynamo.decorators._disallow_c_slot, sqlite3.Row)
         torch._dynamo.allow_c_slot(sqlite3.Row)
         self._assert_cmp_equals(row1, row1, operator.eq)
         self._assert_cmp_equals(row1, row2, operator.eq)
@@ -977,7 +1027,7 @@ class TpRichcompareTests(torch._dynamo.test_case.TestCase):
         )
 
     # =====================================================================
-    # Builtin function comparison (BaseBuiltinVariable)
+    # Builtin function comparison (TypeVariable)
     # =====================================================================
 
     def test_builtin_cmp(self):
@@ -1913,6 +1963,233 @@ class TpRichcompareTests(torch._dynamo.test_case.TestCase):
         self.assertEqual(len(expected), len(result))
         for e, r in zip(expected, result):
             self.assertIs(r, e)
+
+    # =====================================================================
+    # Default tp_richcompare (object_richcompare on VariableTracker)
+    # =====================================================================
+
+    def _assert_fn_matches_eager(self, fn, *args):
+        expected = fn(*args)
+        result = torch.compile(fn, backend="eager", fullgraph=True)(*args)
+        self.assertEqual(result, expected)
+
+    def test_object_richcompare_super(self):
+        class Base:
+            pass
+
+        class Child(Base):
+            def cmp(self):
+                s = super(Child, self)  # noqa: UP008
+                return s == s, s != s
+
+        self._assert_fn_matches_eager(lambda x: (x + 1, Child().cmp()), torch.ones(1))
+
+    def test_object_richcompare_super_ordering(self):
+        class Base:
+            pass
+
+        class Child(Base):
+            pass
+
+        def fn(x):
+            s = super(Child, Child())
+            try:
+                return s < s
+            except TypeError as e:
+                return str(e)
+
+        self._assert_fn_matches_eager(fn, torch.ones(1))
+
+    def test_object_richcompare_removable_handle(self):
+        x = torch.zeros(3, requires_grad=True)
+
+        def fn(t):
+            h = x.register_hook(lambda g: g)
+            return t + 1, h == h, h != h
+
+        self._assert_fn_matches_eager(fn, torch.ones(1))
+
+    def test_object_richcompare_random_class(self):
+        import random
+
+        self._assert_all_sourceless_cmp_equals(
+            lambda: random.Random, lambda: random.Random, error_ops=self._ORDERING_OPS
+        )
+        self._assert_fn_matches_eager(lambda: random.Random != int)  # noqa: E721
+
+    def test_object_richcompare_untyped_storage(self):
+        def fn(x):
+            s = x.untyped_storage()
+            return x + 1, s == s, s != s
+
+        self._assert_fn_matches_eager(fn, torch.ones(1))
+
+    def test_object_richcompare_ne_uses_eq_truthiness(self):
+        """object.__ne__ inverts PyObject_IsTrue(type(self).__eq__(...))."""
+
+        class Truthy:
+            def __init__(self, val):
+                self.val = val
+
+            def __bool__(self):
+                return self.val
+
+        class EqOnly:
+            def __init__(self, val):
+                self.val = val
+
+            def __eq__(self, other):
+                return Truthy(self.val == other.val)
+
+        a, b, c = EqOnly(1), EqOnly(1), EqOnly(2)
+
+        def fn(x):
+            return x + 1, a != b, a != c
+
+        self._assert_fn_matches_eager(fn, torch.ones(1))
+
+    def test_object_richcompare_missing_override_graph_breaks(self):
+        import logging
+
+        from torch._dynamo.exc import Unsupported
+
+        class CustomEqLogger(logging.Logger):
+            def __eq__(self, other):
+                return "custom"
+
+        logger = CustomEqLogger("custom_eq")
+
+        def fn(x):
+            return x + 1, logger == logger
+
+        msg = "Missing tp_richcompare_impl override"
+        with self.assertRaisesRegex(Unsupported, msg):
+            torch.compile(fn, backend="eager", fullgraph=True)(torch.ones(1))
+
+    def test_object_richcompare_missing_override_graph_breaks_ordering(self):
+        import logging
+
+        from torch._dynamo.exc import Unsupported
+
+        class CustomLtLogger(logging.Logger):
+            def __lt__(self, other):
+                return "custom"
+
+        logger = CustomLtLogger("custom_lt")
+
+        def fn(x):
+            return x + 1, logger < logger
+
+        msg = "Missing tp_richcompare_impl override"
+        with self.assertRaisesRegex(Unsupported, msg):
+            torch.compile(fn, backend="eager", fullgraph=True)(torch.ones(1))
+
+    def test_object_richcompare_missing_override_graph_breaks_sourceless(self):
+        from torch._dynamo.exc import Unsupported
+
+        def fn(x):
+            return x + 1, f"{x}" == "tensor([1.])"
+
+        msg = "Missing tp_richcompare_impl override"
+        with self.assertRaisesRegex(Unsupported, msg):
+            torch.compile(fn, backend="eager", fullgraph=True)(torch.ones(1))
+
+    def test_object_richcompare_tuple_iterator_source(self):
+        def f1():
+            pass
+
+        def f2():
+            pass
+
+        def fn(it):
+            g = next(it)
+            return g == g, g != None  # noqa: E711
+
+        expected = fn(iter((f1, f2)))
+        result = torch.compile(fn, backend="eager", fullgraph=True)(iter((f1, f2)))
+        self.assertEqual(result, expected)
+
+    def test_object_richcompare_torch_function_mode_stack(self):
+        from torch.overrides import _get_current_function_mode_stack
+
+        class Mode(torch.overrides.TorchFunctionMode):
+            def __torch_function__(self, func, types, args=(), kwargs=None):
+                return func(*args, **(kwargs or {}))
+
+        def fn(x):
+            stack = _get_current_function_mode_stack()
+            return x + 1, stack[0] == stack[0], stack[0] != None  # noqa: E711
+
+        with Mode():
+            self._assert_fn_matches_eager(fn, torch.ones(1))
+
+    def test_wrapped_skip_function_dunder_eq(self):
+        import time
+
+        def fn():
+            w = torch.no_grad()(time.time)
+            return w.__eq__(w), w.__ne__(w), w == w, w != w
+
+        self._assert_fn_matches_eager(fn)
+
+    def test_skip_function_richcompare(self):
+        import random
+
+        r = random.Random()
+        # Equal but not identical: tests value comparison, not identity.
+        a, b = r.random, r.random
+        self.assertIsNot(a, b)
+        self._assert_all_cmp_equals(a, b, error_ops=self._ORDERING_OPS)
+
+    def test_int_subclass_eq_sees_traced_attributes(self):
+        # int subclass instances are ConstantVariables; their __eq__/__lt__
+        # must be traced, not run on the real objects, which lack the
+        # attribute writes made in the graph.
+        class C(int):
+            def __new__(cls, foo):
+                self = int.__new__(cls)
+                self.foo = foo
+                return self
+
+            def __eq__(self, other):
+                return self.foo == other.foo
+
+            def __lt__(self, other):
+                return self.foo < other.foo
+
+            __hash__ = int.__hash__
+
+        def fn(t, a):
+            b = C(2)
+            a.foo = 2
+            return t + 1, a == b, b == a, a < b, C(1) < b, a != C(3)
+
+        def fn_inputs(t, a, b):
+            a.foo = 2
+            return t + 1, a == b, a < b
+
+        # Fresh inputs per run, so the compiled run starts from foo=1.
+        opt_fn = torch.compile(fn, backend="eager", fullgraph=True)
+        self.assertEqual(opt_fn(torch.ones(1), C(1)), fn(torch.ones(1), C(1)))
+        opt_fn_inputs = torch.compile(fn_inputs, backend="eager", fullgraph=True)
+        self.assertEqual(
+            opt_fn_inputs(torch.ones(1), C(1), C(2)),
+            fn_inputs(torch.ones(1), C(1), C(2)),
+        )
+
+    def test_int_subclass_eq_from_unrelated_class(self):
+        # bpo-37619: a slot wrapper taken from another class raises TypeError.
+        class A(int):
+            __eq__ = str.__eq__
+
+        def fn(t, a):
+            try:
+                a == a  # noqa: B015
+            except TypeError as e:
+                return t + 1, str(e)
+            return t + 1, None
+
+        self._assert_fn_matches_eager(fn, torch.ones(1), A())
 
 
 # =====================================================================
