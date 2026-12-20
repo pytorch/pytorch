@@ -1604,6 +1604,21 @@ class LambdaWork : public Work {
   c10::intrusive_ptr<c10::ivalue::Future> resultFuture_;
 };
 
+bool canUseNativeReduceScatter(int64_t inputNumel, const at::Tensor& output) {
+  if (output.device().type() != at::kCPU || output.layout() != at::kStrided ||
+      inputNumel == 0) {
+    return false;
+  }
+  return true;
+}
+
+bool canUseNativeReduceScatter(
+    const at::Tensor& input,
+    const at::Tensor& output) {
+  return input.device() == output.device() && input.layout() == at::kStrided &&
+      canUseNativeReduceScatter(input.numel(), output);
+}
+
 } // namespace
 
 c10::intrusive_ptr<Work> ProcessGroupGloo::reduce_scatter_single(
@@ -1626,7 +1641,7 @@ c10::intrusive_ptr<Work> ProcessGroupGloo::reduce_scatter_single_coalesced(
       invalidArgument, outputTensors.size(), inputTensors.size());
   const auto rank = getRank();
   const auto worldSize = getSize();
-  std::vector<at::Tensor> buffers;
+  bool useNativeReduceScatter = true;
   for (const auto i : c10::irange(inputTensors.size())) {
     auto inputShape = inputTensors[i].sizes().vec();
     auto outputShape = outputTensors[i].sizes().vec();
@@ -1635,7 +1650,34 @@ c10::intrusive_ptr<Work> ProcessGroupGloo::reduce_scatter_single_coalesced(
     for (const auto i : c10::irange(1, outputShape.size())) {
       TORCH_CHECK_EQ(outputShape[i], inputShape[i]);
     }
-    buffers.push_back(inputTensors[i].clone());
+    useNativeReduceScatter = useNativeReduceScatter &&
+        canUseNativeReduceScatter(inputTensors[i], outputTensors[i]);
+  }
+  if (useNativeReduceScatter) {
+    auto tag = nextTag();
+    auto context = getContext(tag);
+    std::vector<at::Tensor> buffers;
+    buffers.reserve(inputTensors.size());
+    for (const auto& input : inputTensors) {
+      buffers.push_back(input.clone(at::MemoryFormat::Contiguous));
+    }
+    ++seq_;
+    auto work = c10::make_intrusive<AsyncReduceScatterWork>(
+        std::move(context),
+        buffers,
+        outputTensors,
+        opts.reduceOp,
+        tag,
+        seq_,
+        opts.timeout);
+    enqueue(work);
+    return work;
+  }
+
+  std::vector<at::Tensor> buffers;
+  buffers.reserve(inputTensors.size());
+  for (const auto& input : inputTensors) {
+    buffers.push_back(input.clone());
   }
   AllreduceOptions arOpts;
   arOpts.reduceOp = opts.reduceOp;
@@ -2306,33 +2348,32 @@ c10::intrusive_ptr<Work> ProcessGroupGloo::reduce_scatter(
   assertInputTensorListSizeEqualsWorldSize(
       invalidArgument, inputs[0].size(), worldSize);
 
-  // All chunks have the same shape and dtype: run one allreduce over the
-  // concatenated input instead of one allreduce per chunk, then keep this
-  // rank's chunk. This is equivalent to the single-tensor API and issues a
-  // single collective instead of worldSize of them. Only worthwhile while
-  // the saved collective latencies outweigh the concatenation copy; the
-  // crossover measured on loopback TCP is ~4 MiB per chunk, so larger
-  // chunks keep the per-chunk allreduces.
-  constexpr int64_t kMaxFlattenChunkBytes = 4 << 20;
+  // All chunks have the same shape and dtype: concatenate them and run Gloo's
+  // native reduce-scatter. This is equivalent to the single-tensor API and
+  // sends about half as many bytes as an allreduce over the concatenated input.
   bool canFlatten = outputs[0].dim() >= 1 &&
-      outputs[0].numel() * outputs[0].element_size() <= kMaxFlattenChunkBytes;
+      canUseNativeReduceScatter(outputs[0].numel() * worldSize, outputs[0]);
   for (const auto& input : inputs[0]) {
     canFlatten = canFlatten && outputs[0].dtype() == input.dtype() &&
-        outputs[0].sizes() == input.sizes() &&
-        input.layout() == at::kStrided;
+        outputs[0].sizes() == input.sizes() && input.layout() == at::kStrided &&
+        input.device() == outputs[0].device();
   }
   if (canFlatten) {
     std::vector<at::Tensor> buffers{at::cat(inputs[0], 0)};
-    AllreduceOptions arOpts;
-    arOpts.reduceOp = opts.reduceOp;
-    arOpts.timeout = opts.timeout;
-    std::vector<at::Tensor> inp = {buffers[0]};
-    c10::intrusive_ptr<Work> work = allreduce(inp, arOpts);
-    auto fn = [rank, worldSize, buffers, outputTensors = outputs, work]() {
-      work->wait();
-      outputTensors[0].copy_(buffers[0].chunk(worldSize)[rank]);
-    };
-    return c10::make_intrusive<LambdaWork>(std::move(fn), {work});
+    std::vector<at::Tensor> outputTensors = {outputs[0]};
+    auto tag = nextTag();
+    auto context = getContext(tag);
+    ++seq_;
+    auto work = c10::make_intrusive<AsyncReduceScatterWork>(
+        std::move(context),
+        buffers,
+        outputTensors,
+        opts.reduceOp,
+        tag,
+        seq_,
+        opts.timeout);
+    enqueue(work);
+    return work;
   }
 
   std::vector<at::Tensor> buffers;

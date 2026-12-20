@@ -56,7 +56,9 @@ from torch.testing._internal.common_distributed import (
     verify_ddp_error_logged,
 )
 from torch.testing._internal.common_utils import (
+    instantiate_parametrized_tests,
     IS_MACOS,
+    parametrize,
     retry_on_connect_failures,
     run_tests,
     skip_but_pass_in_sandcastle,
@@ -973,10 +975,12 @@ class ProcessGroupGlooTest(MultiProcessTestCase):
                 out_size = 10
                 in_size = out_size * self.world_size
 
-                input = torch.empty(in_size)
+                input = torch.empty(in_size, 2)
                 for i in range(self.world_size):
-                    input[i * out_size : (i + 1) * out_size] = float(self.rank + i + 1)
-                output = torch.empty(out_size)
+                    input[i * out_size : (i + 1) * out_size, :] = float(
+                        self.rank + i + 1
+                    )
+                output = torch.empty(out_size, 2)
 
                 work = dist.reduce_scatter_single(output, input, op=op, async_op=True)
                 work.wait()
@@ -998,7 +1002,7 @@ class ProcessGroupGlooTest(MultiProcessTestCase):
                 else:
                     raise ValueError(f"Unsupported op: {op}")
 
-                expect = torch.full((out_size,), expected_val)
+                expect = torch.full((out_size, 2), expected_val)
                 self.assertTrue(
                     torch.allclose(output, expect),
                     lambda msg: f"{msg}\nop={op}, rank={self.rank}: output={output[0]}, expected={expect[0]}",
@@ -1085,11 +1089,9 @@ class ProcessGroupGlooTest(MultiProcessTestCase):
         for dtype in (torch.float32, torch.float64, torch.int32):
             with self.subTest(dtype=dtype):
                 chunks = [
-                    (
-                        torch.arange(4, dtype=dtype)
-                        + 100 * self.rank
-                        + 1000 * i
-                    ).unsqueeze(1).repeat(1, 3)[:, 1]
+                    (torch.arange(4, dtype=dtype) + 100 * self.rank + 1000 * i)
+                    .unsqueeze(1)
+                    .repeat(1, 3)[:, 1]
                     for i in range(ws)
                 ]
                 for chunk in chunks:
@@ -1108,6 +1110,113 @@ class ProcessGroupGlooTest(MultiProcessTestCase):
                 self.assertTrue(torch.equal(output, expect))
                 for chunk, original in zip(chunks, originals, strict=True):
                     self.assertTrue(torch.equal(chunk, original))
+
+    @requires_gloo()
+    @parametrize(
+        "op",
+        [c10d.ReduceOp.BAND, c10d.ReduceOp.BOR, c10d.ReduceOp.BXOR],
+    )
+    def test_reduce_scatter_tensor_bitwise(self, op):
+        store = c10d.FileStore(self.file_name, self.world_size)
+        dist.init_process_group(
+            backend="gloo",
+            store=store,
+            rank=self.rank,
+            world_size=self.world_size,
+        )
+
+        ws = self.world_size
+        chunk_size = 7
+        rank_inputs = [
+            torch.arange(ws * chunk_size, dtype=torch.int64) + 100 * source_rank
+            for source_rank in range(ws)
+        ]
+        input = rank_inputs[self.rank]
+        original = input.clone()
+        output = torch.empty(chunk_size, dtype=torch.int64)
+
+        work = dist.reduce_scatter_single(output, input, op=op, async_op=True)
+        work.wait()
+
+        functions = {
+            c10d.ReduceOp.BAND: operator.and_,
+            c10d.ReduceOp.BOR: operator.or_,
+            c10d.ReduceOp.BXOR: operator.xor,
+        }
+        expected = rank_inputs[0].chunk(ws)[self.rank].clone()
+        for source_rank in range(1, ws):
+            expected = functions[op](
+                expected, rank_inputs[source_rank].chunk(ws)[self.rank]
+            )
+        self.assertTrue(torch.equal(output, expected))
+        self.assertTrue(torch.equal(input, original))
+
+    @requires_gloo()
+    @parametrize("dtype", [torch.float16, torch.bfloat16])
+    def test_reduce_scatter_tensor_low_precision(self, dtype):
+        store = c10d.FileStore(self.file_name, self.world_size)
+        dist.init_process_group(
+            backend="gloo",
+            store=store,
+            rank=self.rank,
+            world_size=self.world_size,
+        )
+
+        ws = self.world_size
+        chunk_size = 5
+        input = torch.arange(ws * chunk_size, dtype=dtype) + 10 * self.rank
+        original = input.clone()
+        output = torch.empty(chunk_size, dtype=dtype)
+
+        work = dist.reduce_scatter_single(output, input, async_op=True)
+        work.wait()
+
+        expected = sum(
+            (
+                torch.arange(ws * chunk_size, dtype=dtype) + 10 * source_rank
+                for source_rank in range(ws)
+            ),
+            start=torch.zeros(ws * chunk_size, dtype=dtype),
+        ).chunk(ws)[self.rank]
+        self.assertTrue(torch.equal(output, expected))
+        self.assertTrue(torch.equal(input, original))
+
+    @requires_gloo()
+    def test_reduce_scatter_tensor_complex(self):
+        store = c10d.FileStore(self.file_name, self.world_size)
+        dist.init_process_group(
+            backend="gloo",
+            store=store,
+            rank=self.rank,
+            world_size=self.world_size,
+        )
+
+        ws = self.world_size
+        chunk_size = 6
+        input = torch.complex(
+            torch.arange(ws * chunk_size, dtype=torch.float32) + 100 * self.rank,
+            torch.arange(ws * chunk_size, dtype=torch.float32) + 200 * self.rank,
+        )
+        original = input.clone()
+        output = torch.empty(chunk_size, dtype=torch.complex64)
+
+        work = dist.reduce_scatter_single(output, input, async_op=True)
+        work.wait()
+
+        expected = sum(
+            (
+                torch.complex(
+                    torch.arange(ws * chunk_size, dtype=torch.float32)
+                    + 100 * source_rank,
+                    torch.arange(ws * chunk_size, dtype=torch.float32)
+                    + 200 * source_rank,
+                )
+                for source_rank in range(ws)
+            ),
+            start=torch.zeros(ws * chunk_size, dtype=torch.complex64),
+        ).chunk(ws)[self.rank]
+        self.assertTrue(torch.equal(output, expected))
+        self.assertTrue(torch.equal(input, original))
 
     @requires_gloo()
     def test_reduce_scatter_list_mixed_shapes(self):
@@ -1150,12 +1259,8 @@ class ProcessGroupGlooTest(MultiProcessTestCase):
         torch.manual_seed(42)
 
         ws = self.world_size
-        first = [
-            torch.full((4,), float(self.rank + 1 + i)) for i in range(ws)
-        ]
-        second = [
-            torch.full((4,), float(2 * (self.rank + 1 + i))) for i in range(ws)
-        ]
+        first = [torch.full((4,), float(self.rank + 1 + i)) for i in range(ws)]
+        second = [torch.full((4,), float(2 * (self.rank + 1 + i))) for i in range(ws)]
         first_out = torch.empty(4)
         second_out = torch.empty(4)
         # Two in-flight async works must complete independently.
@@ -2318,12 +2423,15 @@ class ProcessGroupGlooTest(MultiProcessTestCase):
         self._test_alltoall_multidim(lambda t: t.clone().cuda())
 
 
+instantiate_parametrized_tests(ProcessGroupGlooTest)
+
+
 # Exercises reduce_scatter at a non-power-of-two world size.
 class ProcessGroupGlooReduceScatterUnevenTest(MultiProcContinuousTest):
     world_size = 3
 
     @classmethod
-    def backend_str(cls):
+    def backend_str(cls, device):
         return "gloo"
 
     @requires_gloo()
