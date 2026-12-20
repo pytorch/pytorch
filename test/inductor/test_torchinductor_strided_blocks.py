@@ -2505,6 +2505,8 @@ class GridSplitFeatureTest(InductorTestCase):
         )
         scheduling.get_tiling_and_scores.return_value = ({"x": 4, "r0_": 16}, None)
         scheduling._collect_config_patches.return_value = {}
+        # Not a dual kernel: this test is about the grid split arguments.
+        scheduling._dual_index_dtype_conditions.return_value = None
 
         with config.patch("triton.coalesce_tiling_analysis", False):
             SIMDScheduling.generate_kernel_code_from_nodes(
