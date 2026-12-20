@@ -635,6 +635,14 @@ class SideEffects:
             )
         self.store_attr(cellvar, "cell_contents", value)
 
+    def is_deleted_cell(self, cellvar: VariableTracker) -> bool:
+        # DELETE_DEREF emptied the cell during this trace. A cell that was
+        # already empty is not reported: nothing guards it staying empty.
+        if not self.has_pending_mutation_of_attr(cellvar, "cell_contents"):
+            return False
+        contents = self.store_attr_mutations[cellvar]["cell_contents"]
+        return isinstance(contents, variables.DeletedVariable)
+
     def load_cell(self, cellvar: VariableTracker) -> VariableTracker:
         if not isinstance(cellvar, variables.CellVariable):
             raise AssertionError(
