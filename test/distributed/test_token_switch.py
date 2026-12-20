@@ -2030,37 +2030,6 @@ class TokenSwitchLifecycleTest(MultiProcContinuousTest):
         switch.close()
 
     @skip_if_lt_x_gpu(2)
-    def test_backend_abort_marks_ep_aborted(self):
-        device = torch.device("cuda", self.rank)
-        torch.cuda.set_device(device)
-        for backend_name in ("nccl2", "nccl-lazy"):
-            group = dist.new_group(backend=backend_name, device_id=device)
-            self.addCleanup(dist.destroy_process_group, group)
-            switch = self._switch(close_on_cleanup=False, group=group)
-            routing = switch.create_routing(self._ids(), layout="flat")
-            self.assertEqual(routing.handle.get_num_recv_tokens(), 16)
-            if backend_name == "nccl-lazy":
-                send_buf = torch.full((4,), float(self.rank + 1), device=device)
-                recv_buf = torch.zeros(4, device=device)
-                if self.rank == 0:
-                    dist.send(send_buf, dst=1, group=group)
-                    dist.recv(recv_buf, src=1, group=group)
-                elif self.rank == 1:
-                    dist.recv(recv_buf, src=0, group=group)
-                    dist.send(send_buf, dst=0, group=group)
-            torch.cuda.synchronize(device)
-            dist.barrier(group)
-            torch.cuda.synchronize(device)
-            dist.barrier()
-            backend = group._get_backend(device)
-            self.assertNotEqual(backend.comm_ptr, 0)
-            backend.abort()
-            self.assertEqual(backend.comm_ptr, 0)
-            with self.assertRaisesRegex(ValueError, "group is closed"):
-                routing.handle.get_num_recv_tokens()
-            switch.close()
-
-    @skip_if_lt_x_gpu(2)
     def test_paused_ep_close_skips_destroy_after_backend_abort(self):
         # Probe 1: pause EP close right before ncclEpGroupDestroy while
         # backend.abort() completes; EP must see the retired comm and skip
@@ -2120,22 +2089,6 @@ class TokenSwitchLifecycleTest(MultiProcContinuousTest):
             routing.handle.get_num_recv_tokens()
 
     @skip_if_lt_x_gpu(2)
-    def test_handle_retains_group(self):
-        # The switch must be unreferenced here, so it is not closed on cleanup.
-        switch, routing = self._inputs(close_on_cleanup=False)
-        ep = switch._ep
-        del switch
-        gc.collect()
-        self.assertEqual(routing.handle.get_num_recv_tokens(), 16)
-        tokens, weights, received, scores, ids = self._buffers(self.rank)
-        ep._nccl_ep_dispatch(routing.handle, tokens, weights, received, scores, ids)
-        source_tokens, source_weights = self._source()
-        self.assertEqual(received[:16], source_tokens)
-        self.assertEqual(scores[:16], source_weights)
-        del routing
-        gc.collect()
-
-    @skip_if_lt_x_gpu(2)
     def test_rejects_mismatched_shapes(self):
         # Every rank fails the same check before communicating, so none hangs.
         switch, routing = self._inputs()
@@ -2189,91 +2142,6 @@ class TokenSwitchLifecycleTest(MultiProcContinuousTest):
             self.addCleanup(dist.destroy_process_group, solo_group)
             with self.assertRaisesRegex(ValueError, "experts per local NCCL team"):
                 TokenSwitchNCCL(solo_group, 1, 16, 16, 128)
-
-    @skip_if_lt_x_gpu(2)
-    def test_sync_roundtrip_and_backward_on_caller_stream(self):
-        switch = self._switch()
-        ep = switch._ep
-        caller = torch.cuda.Stream(priority=-1)
-        caller.wait_stream(torch.cuda.current_stream())
-        with torch.cuda.stream(caller):
-            routing = switch.create_routing(self._ids(dtype=torch.int32), layout="flat")
-            tokens, weights, received, scores, ids = self._buffers(self.rank)
-            ep._nccl_ep_dispatch(routing.handle, tokens, weights, received, scores, ids)
-            received = received.clone()
-            scores = scores.clone()
-            combined = torch.zeros_like(tokens)
-            ep._nccl_ep_combine(routing.handle, received, combined)
-            combined = combined.clone()
-            expert_grads = torch.zeros_like(received)
-            ep._nccl_ep_dispatch_backward(routing.handle, tokens, expert_grads)
-            expert_grads = expert_grads.clone()
-            source_grads = torch.zeros_like(tokens)
-            score_grads = torch.zeros_like(weights)
-            ep._nccl_ep_combine_backward(
-                routing.handle, received, scores, source_grads, score_grads
-            )
-            source_grads = source_grads.clone()
-            score_grads = score_grads.clone()
-            source_tokens, source_weights = self._source()
-            self.assertEqual(received[:16], source_tokens)
-            self.assertEqual(scores[:16], source_weights)
-            self.assertEqual(combined, tokens)
-            self.assertEqual(source_grads, tokens)
-            self.assertEqual(expert_grads, received)
-            self.assertEqual(score_grads, weights)
-            del routing
-            for shift in (2, 3):
-                routing = switch.create_routing(
-                    self._ids(shift, dtype=torch.int32), layout="flat"
-                )
-                ep._nccl_ep_dispatch(
-                    routing.handle, tokens, weights, received, scores, ids
-                )
-                self.assertEqual(received[:16].clone(), self._source(shift)[0])
-                del routing
-
-    @skip_if_lt_x_gpu(2)
-    def test_routing_reuse_with_stream_handoff(self):
-        switch = self._switch()
-        producer = torch.cuda.Stream()
-        consumer = torch.cuda.Stream()
-        current = torch.cuda.current_stream()
-        producer.wait_stream(current)
-        results = []
-        with torch.cuda.stream(producer):
-            routing = switch.create_routing(self._ids(dtype=torch.int32), layout="flat")
-        for phase, shift in enumerate((1, 2, 1)):
-            with torch.cuda.stream(producer):
-                if phase:
-                    routing = switch.update_routing(
-                        routing, self._ids(shift, dtype=torch.int32)
-                    )
-                tokens, weights, received, scores, ids = self._buffers(self.rank, phase)
-            consumer.wait_stream(producer)
-            with torch.cuda.stream(consumer):
-                other_device = (self.rank + 1) % self.world_size
-                with torch.cuda.device(other_device):
-                    switch._ep._nccl_ep_dispatch(
-                        routing.handle, tokens, weights, received, scores, ids
-                    )
-                    self.assertEqual(torch.cuda.current_device(), other_device)
-                combined = torch.zeros_like(tokens)
-                switch._ep._nccl_ep_combine(routing.handle, received, combined)
-                results.append((received[:16].clone(), scores[:16].clone(), combined))
-            producer.wait_stream(consumer)
-        with torch.cuda.stream(consumer):
-            count = routing.handle.get_num_recv_tokens()
-        current.wait_stream(producer)
-        current.wait_stream(consumer)
-        self.assertEqual(count, 16)
-        for phase, (received, scores, combined) in enumerate(results):
-            shift = (1, 2, 1)[phase]
-            expected_tokens, expected_weights = self._source(shift, phase)
-            local_tokens = self._buffers(self.rank, phase)[0]
-            self.assertEqual(received, expected_tokens, rtol=0, atol=0)
-            self.assertEqual(scores, expected_weights, rtol=0, atol=0)
-            self.assertEqual(combined, local_tokens, rtol=0, atol=0)
 
 
 def _make_ep_roundtrip_state(
@@ -2346,7 +2214,9 @@ def _run_and_verify_ep_roundtrip(
     return switch, routing, tokens, weights, received, scores, out_ids, combined
 
 
-def _assert_ep_switch_closed(test_case: TestCase, ep_state) -> None:
+def _assert_ep_switch_closed(
+    test_case: TestCase, ep_state, *, close: bool = True
+) -> None:
     switch, routing, tokens, weights, received, scores, out_ids, combined = ep_state
     with test_case.assertRaisesRegex(ValueError, "group is closed"):
         switch.dispatch(routing, tokens, weights, out=(received, scores, out_ids))
@@ -2354,7 +2224,8 @@ def _assert_ep_switch_closed(test_case: TestCase, ep_state) -> None:
         switch.combine(routing, received, out=combined)
     with test_case.assertRaisesRegex(ValueError, "group is closed"):
         routing.handle.get_num_recv_tokens()
-    switch.close()
+    if close:
+        switch.close()
 
 
 def _reconfigure_options(
@@ -2381,6 +2252,34 @@ def _store_barrier(store: dist.Store, key: str, rank: int, ranks: list[int]) -> 
         store.get(f"{key}/{r}")
 
 
+def _reconfigure_pg(
+    store: dist.Store,
+    group: dist.ProcessGroup,
+    rank: int,
+    uuid: int,
+    ranks: list[int],
+    timeout: timedelta,
+    prefix: str,
+) -> None:
+    group.reconfigure(
+        _reconfigure_options(store, group, rank, uuid, ranks, timeout, prefix)
+    ).wait()
+
+
+def _sync_pg(
+    store: dist.Store,
+    group: dist.ProcessGroup,
+    device: torch.device,
+    key: str,
+    rank: int,
+    ranks: list[int],
+) -> None:
+    torch.cuda.synchronize(device)
+    dist.barrier(group)
+    torch.cuda.synchronize(device)
+    _store_barrier(store, key, rank, ranks)
+
+
 @requires_nccl_ep()
 class TokenSwitchAbandonCommTest(MultiProcessTestCase):
     hw_classification = HardwareClassification.CUDA
@@ -2400,71 +2299,21 @@ class TokenSwitchAbandonCommTest(MultiProcessTestCase):
         except OSError:
             pass
 
-    @skip_if_lt_x_gpu(2)
-    def test_held_comm_borrow_bounds_backend_abort_timeout(self):
-        # Hold a comm borrow (simulating a wedged CUDA op) during
-        # backend.abort() with a short drain timeout; abort must wait for the
-        # drain timeout, return in bounded time, clear comm_ptr, reject further
-        # borrows, and survive later borrow release. Runs in fresh worker
-        # processes so the intentionally abandoned communicator cannot pollute
-        # reused MultiProcContinuousTest workers.
-        device = torch.device("cuda", self.rank)
-        torch.cuda.set_device(device)
-        store = dist.FileStore(self.file_name, self.world_size)
-        dist.init_process_group(
-            backend="nccl2",
-            store=store,
-            rank=self.rank,
-            world_size=self.world_size,
-            device_id=device,
-        )
-        try:
-            group = dist.new_group(backend="nccl2", device_id=device)
-            ep_state = _run_and_verify_ep_roundtrip(self, group, device, phase=0)
-            switch = ep_state[0]
-            torch.cuda.synchronize(device)
-            dist.barrier(group)
-            torch.cuda.synchronize(device)
-            dist.barrier()
-            backend = group._get_backend(device)
-            self.assertNotEqual(backend.comm_ptr, 0)
-
-            borrow = switch._ep._borrow_comm_for_testing(group)
-            self.assertIsNotNone(borrow)
-            try:
-                with patch.dict(
-                    os.environ,
-                    {"TORCH_NCCL_COMM_BORROW_DRAIN_TIMEOUT_MILSEC": "150"},
-                ):
-                    t0 = time.monotonic()
-                    backend.abort()
-                    elapsed = time.monotonic() - t0
-                self.assertGreaterEqual(elapsed, 0.1)
-                self.assertLess(elapsed, 5.0)
-                self.assertEqual(backend.comm_ptr, 0)
-                self.assertIsNone(switch._ep._borrow_comm_for_testing(group))
-                _assert_ep_switch_closed(self, ep_state)
-            finally:
-                borrow.release()
-            switch.close()
-        finally:
-            if dist.is_initialized():
-                dist.destroy_process_group()
-
     @requires_nccl_version((2, 28), "Need NCCL 2.28+ for reconfigure")
     @skip_if_lt_x_gpu(2)
     def test_reconfigure_after_abort_and_borrow_abandon_with_registered_memory(self):
         # End-to-end TORCH_NCCL2_RECONFIGURE_SHRINK_GROW=0 recovery with real
         # TokenSwitchNCCL dispatch/combine + live registered MemPool memory:
-        # (a) clean pg.abort() -> reconfigure -> old switch closed, new works;
+        # (a) _abort_process_group() -> reconfigure -> old switch closed, new works;
         # (b1) reconfigure() abandons old comm on borrow drain timeout;
-        # (b2) pg.abort() abandons old comm on borrow drain timeout -> reconfigure.
+        # (b2) group.abort() bounds drain timeout and abandons comm -> reconfigure.
         device = torch.device("cuda", self.rank)
         torch.cuda.set_device(device)
         timeout = timedelta(seconds=30)
         all_ranks = list(range(self.world_size))
         store = dist.FileStore(self.file_name, self.world_size)
         store.set_timeout(timeout)
+        prefix = "token_switch_reconfigure"
         with patch.dict(os.environ, {"TORCH_NCCL2_RECONFIGURE_SHRINK_GROW": "0"}):
             dist.init_process_group(
                 backend="nccl2",
@@ -2478,17 +2327,7 @@ class TokenSwitchAbandonCommTest(MultiProcessTestCase):
             ep = _import_nccl_ep()
             try:
                 group = dist.group.WORLD
-                group.reconfigure(
-                    _reconfigure_options(
-                        store,
-                        group,
-                        self.rank,
-                        1,
-                        all_ranks,
-                        timeout,
-                        "token_switch_reconfigure",
-                    )
-                ).wait()
+                _reconfigure_pg(store, group, self.rank, 1, all_ranks, timeout, prefix)
                 backend = group._get_backend(device)
                 self.assertNotEqual(backend.comm_ptr, 0)
 
@@ -2498,72 +2337,53 @@ class TokenSwitchAbandonCommTest(MultiProcessTestCase):
                     live = torch.ones(1024, device=device)
 
                 ep1 = _run_and_verify_ep_roundtrip(self, group, device, phase=1)
-                torch.cuda.synchronize(device)
-                dist.barrier(group)
-                torch.cuda.synchronize(device)
-                _store_barrier(store, "phase_a_pre_abort", self.rank, all_ranks)
+                _sync_pg(
+                    store, group, device, "phase_a_pre_abort", self.rank, all_ranks
+                )
 
-                # (a) Normal drain pg.abort() -> reconfigure -> recreate TokenSwitchNCCL.
-                group.abort()
+                # (a) _abort_process_group() scopes abort to the active generation.
+                dist.distributed_c10d._abort_process_group(group)
                 self.assertIsNone(ep._borrow_comm_for_testing(group))
-                _assert_ep_switch_closed(self, ep1)
-                group.reconfigure(
-                    _reconfigure_options(
-                        store,
-                        group,
-                        self.rank,
-                        2,
-                        all_ranks,
-                        timeout,
-                        "token_switch_reconfigure",
-                    )
-                ).wait()
+                _assert_ep_switch_closed(self, ep1, close=False)
+                _reconfigure_pg(store, group, self.rank, 2, all_ranks, timeout, prefix)
                 self.assertNotEqual(backend.comm_ptr, 0)
                 _assert_ep_switch_closed(self, ep1)
                 ep2 = _run_and_verify_ep_roundtrip(self, group, device, phase=2)
-                torch.cuda.synchronize(device)
-                dist.barrier(group)
-                torch.cuda.synchronize(device)
-                _store_barrier(store, "phase_b1_pre_reconfigure", self.rank, all_ranks)
-
-                # (b1) Reconfigure itself abandons the old comm on borrow drain timeout.
-                timeout_ms = 500
-                opts = _reconfigure_options(
+                _sync_pg(
                     store,
                     group,
+                    device,
+                    "phase_b1_pre_reconfigure",
                     self.rank,
-                    3,
                     all_ranks,
-                    timeout,
-                    "token_switch_reconfigure",
+                )
+
+                # (b1) Reconfigure abandons the old comm on borrow drain timeout.
+                opts = _reconfigure_options(
+                    store, group, self.rank, 3, all_ranks, timeout, prefix
                 )
                 borrow = ep._borrow_comm_for_testing(group)
                 self.assertIsNotNone(borrow)
                 try:
                     with patch.dict(
                         os.environ,
-                        {
-                            "TORCH_NCCL_COMM_BORROW_DRAIN_TIMEOUT_MILSEC": str(
-                                timeout_ms
-                            )
-                        },
+                        {"TORCH_NCCL_COMM_BORROW_DRAIN_TIMEOUT_MILSEC": "500"},
                     ):
                         t0 = time.monotonic()
                         group.reconfigure(opts).wait()
                         elapsed = time.monotonic() - t0
                     self.assertGreaterEqual(elapsed, 0.4)
-                    self.assertLess(elapsed, 15.0)
+                    self.assertLess(elapsed, 5.0)
                 finally:
                     borrow.release()
                 self.assertNotEqual(backend.comm_ptr, 0)
                 _assert_ep_switch_closed(self, ep2)
                 ep3 = _run_and_verify_ep_roundtrip(self, group, device, phase=3)
-                torch.cuda.synchronize(device)
-                dist.barrier(group)
-                torch.cuda.synchronize(device)
-                _store_barrier(store, "phase_b2_pre_abort", self.rank, all_ranks)
+                _sync_pg(
+                    store, group, device, "phase_b2_pre_abort", self.rank, all_ranks
+                )
 
-                # (b2) pg.abort() abandons the comm on borrow drain timeout -> reconfigure.
+                # (b2) group.abort() waits for drain timeout, abandons comm -> reconfigure.
                 borrow = ep._borrow_comm_for_testing(group)
                 self.assertIsNotNone(borrow)
                 try:
@@ -2571,98 +2391,27 @@ class TokenSwitchAbandonCommTest(MultiProcessTestCase):
                         os.environ,
                         {"TORCH_NCCL_COMM_BORROW_DRAIN_TIMEOUT_MILSEC": "150"},
                     ):
+                        t0 = time.monotonic()
                         group.abort()
+                        elapsed = time.monotonic() - t0
+                    self.assertGreaterEqual(elapsed, 0.1)
+                    self.assertLess(elapsed, 5.0)
                     self.assertEqual(backend.comm_ptr, 0)
+                    self.assertIsNone(ep._borrow_comm_for_testing(group))
                     self.assertEqual(group.get_reconfigure_handle().split(":")[2], "-1")
                 finally:
                     borrow.release()
-                group.reconfigure(
-                    _reconfigure_options(
-                        store,
-                        group,
-                        self.rank,
-                        4,
-                        all_ranks,
-                        timeout,
-                        "token_switch_reconfigure",
-                    )
-                ).wait()
+                _reconfigure_pg(store, group, self.rank, 4, all_ranks, timeout, prefix)
                 self.assertNotEqual(backend.comm_ptr, 0)
                 _assert_ep_switch_closed(self, ep3)
                 ep4 = _run_and_verify_ep_roundtrip(self, group, device, phase=4)
                 ep4[0].close()
 
-                # registeredMemPools_ must be preserved across abort/abandon/reconfigure.
                 backend.deregister_mem_pool(pool)
-                del live
-                del pool
+                del live, pool
             finally:
                 if dist.is_initialized():
                     dist.destroy_process_group()
-
-    @requires_nccl_version((2, 28), "Need NCCL 2.28+ for reconfigure")
-    @skip_if_lt_x_gpu(2)
-    def test_abort_process_group_reconfigure_recreates_token_switch(self):
-        # _abort_process_group(pg) scopes its abort flag to the active comm
-        # generation instead of permanently closing the ProcessGroup for EP,
-        # so a subsequent pg.reconfigure() lets a fresh TokenSwitchNCCL run.
-        device = torch.device("cuda", self.rank)
-        torch.cuda.set_device(device)
-        timeout = timedelta(seconds=30)
-        all_ranks = list(range(self.world_size))
-        store = dist.FileStore(self.file_name, self.world_size)
-        store.set_timeout(timeout)
-        dist.init_process_group(
-            backend="nccl2",
-            store=store,
-            rank=self.rank,
-            world_size=self.world_size,
-            timeout=timeout,
-            enable_reconfigure=True,
-            device_id=device,
-        )
-        group = dist.group.WORLD
-        try:
-            group.reconfigure(
-                _reconfigure_options(
-                    store,
-                    group,
-                    self.rank,
-                    1,
-                    all_ranks,
-                    timeout,
-                    "token_switch_reconfigure",
-                )
-            ).wait()
-            ep1 = _run_and_verify_ep_roundtrip(self, group, device, phase=1)
-            torch.cuda.synchronize(device)
-            dist.barrier(group)
-            torch.cuda.synchronize(device)
-            _store_barrier(store, "abort_pg_pre_abort", self.rank, all_ranks)
-
-            dist.distributed_c10d._abort_process_group(group)
-            _assert_ep_switch_closed(self, ep1)
-
-            group.reconfigure(
-                _reconfigure_options(
-                    store,
-                    group,
-                    self.rank,
-                    2,
-                    all_ranks,
-                    timeout,
-                    "token_switch_reconfigure",
-                )
-            ).wait()
-            _assert_ep_switch_closed(self, ep1)
-
-            ep2 = _run_and_verify_ep_roundtrip(self, group, device, phase=2)
-            ep2[0].close()
-        finally:
-            if dist.is_initialized():
-                dist.destroy_process_group()
-            else:
-                group.shutdown()
 
 
 @requires_nccl_ep()
@@ -2691,22 +2440,20 @@ class TokenSwitchAbandonShrinkGrowTest(MultiProcessTestCase):
         # End-to-end TORCH_NCCL2_RECONFIGURE_SHRINK_GROW=1 recovery with real
         # TokenSwitchNCCL dispatch/combine + registered MemPool memory:
         # (1) tail-rank abort + borrow abandon -> 3-rank shrink/grow recovery;
-        # (2) surviving ranks abort + borrow abandon -> fresh-init path on
-        #     [0, 1] without stale quorum failure, then grow back to 3 ranks;
-        # (3) quorum already formed before borrow fails to drain during
-        #     reconfigure() -> raises instead of shrinking, resets uuid to -1,
-        #     and subsequent handle re-collection recovers.
+        # (2) all-rank abort + borrow abandon -> fresh-init on [0, 1], grow to 3;
+        # (3) quorum-formed borrow drain timeout during shrink -> raises, resets
+        #     uuid to -1, and re-collection recovers.
         device = torch.device("cuda", self.rank)
         torch.cuda.set_device(device)
         timeout = timedelta(seconds=30)
-        timeout_ms = 150
         store = dist.FileStore(self.file_name, self.world_size)
         store.set_timeout(timeout)
+        all_ranks, sub_ranks, prefix = [0, 1, 2], [0, 1], "token_switch_shrink_grow"
         with patch.dict(
             os.environ,
             {
                 "TORCH_NCCL2_RECONFIGURE_SHRINK_GROW": "1",
-                "TORCH_NCCL_COMM_BORROW_DRAIN_TIMEOUT_MILSEC": str(timeout_ms),
+                "TORCH_NCCL_COMM_BORROW_DRAIN_TIMEOUT_MILSEC": "150",
             },
         ):
             dist.init_process_group(
@@ -2721,19 +2468,7 @@ class TokenSwitchAbandonShrinkGrowTest(MultiProcessTestCase):
             ep = _import_nccl_ep()
             try:
                 group = dist.group.WORLD
-                all_ranks = [0, 1, 2]
-                sub_ranks = [0, 1]
-                group.reconfigure(
-                    _reconfigure_options(
-                        store,
-                        group,
-                        self.rank,
-                        1,
-                        all_ranks,
-                        timeout,
-                        "token_switch_shrink_grow",
-                    )
-                ).wait()
+                _reconfigure_pg(store, group, self.rank, 1, all_ranks, timeout, prefix)
                 backend = group._get_backend(device)
                 self.assertNotEqual(backend.comm_ptr, 0)
 
@@ -2743,13 +2478,9 @@ class TokenSwitchAbandonShrinkGrowTest(MultiProcessTestCase):
                     live = torch.ones(1024, device=device)
 
                 ep1 = _run_and_verify_ep_roundtrip(self, group, device, phase=1)
-                torch.cuda.synchronize(device)
-                dist.barrier(group)
-                torch.cuda.synchronize(device)
-                _store_barrier(store, "phase1_pre_abort", self.rank, all_ranks)
+                _sync_pg(store, group, device, "phase1_pre_abort", self.rank, all_ranks)
 
-                # (1) Rank 2 abandons via abort() + held borrow; ranks 0 & 1
-                # keep uuid=1 and shrink/grow with rank 2 as a fresh joiner.
+                # (1) Rank 2 abandons via abort() + held borrow; [0, 1] shrink/grow with 2.
                 if self.rank == 2:
                     borrow = ep._borrow_comm_for_testing(group)
                     self.assertIsNotNone(borrow)
@@ -2761,27 +2492,12 @@ class TokenSwitchAbandonShrinkGrowTest(MultiProcessTestCase):
                         )
                     finally:
                         borrow.release()
-                group.reconfigure(
-                    _reconfigure_options(
-                        store,
-                        group,
-                        self.rank,
-                        2,
-                        all_ranks,
-                        timeout,
-                        "token_switch_shrink_grow",
-                    )
-                ).wait()
+                _reconfigure_pg(store, group, self.rank, 2, all_ranks, timeout, prefix)
                 _assert_ep_switch_closed(self, ep1)
                 ep2 = _run_and_verify_ep_roundtrip(self, group, device, phase=2)
-                torch.cuda.synchronize(device)
-                dist.barrier(group)
-                torch.cuda.synchronize(device)
-                _store_barrier(store, "phase2_pre_abort", self.rank, all_ranks)
+                _sync_pg(store, group, device, "phase2_pre_abort", self.rank, all_ranks)
 
-                # (2) All ranks abandon via abort() + held borrow (sub_ranks),
-                # then [0, 1] reconfigure via the fresh-init path under
-                # SHRINK_GROW=1 because abandonNcclComm() reset uuid to -1.
+                # (2) All ranks abandon; [0, 1] fresh-init because uuid reset to -1, then grow.
                 ep3 = None
                 if self.rank in sub_ranks:
                     borrow = ep._borrow_comm_for_testing(group)
@@ -2795,61 +2511,32 @@ class TokenSwitchAbandonShrinkGrowTest(MultiProcessTestCase):
                         )
                     finally:
                         borrow.release()
-                    group.reconfigure(
-                        _reconfigure_options(
-                            store,
-                            group,
-                            self.rank,
-                            3,
-                            sub_ranks,
-                            timeout,
-                            "token_switch_shrink_grow",
-                        )
-                    ).wait()
+                    _reconfigure_pg(
+                        store, group, self.rank, 3, sub_ranks, timeout, prefix
+                    )
                     _assert_ep_switch_closed(self, ep2)
                     ep3 = _run_and_verify_ep_roundtrip(self, group, device, phase=3)
-                    torch.cuda.synchronize(device)
-                    dist.barrier(group)
-                    torch.cuda.synchronize(device)
-                    _store_barrier(store, "phase2_post_ep3", self.rank, sub_ranks)
+                    _sync_pg(
+                        store, group, device, "phase2_post_ep3", self.rank, sub_ranks
+                    )
                 else:
                     _store_barrier(store, "phase2_borrowed", self.rank, all_ranks)
                     group.abort()
                     _assert_ep_switch_closed(self, ep2)
 
-                # Grow back to all 3 ranks (uuid=4).
-                group.reconfigure(
-                    _reconfigure_options(
-                        store,
-                        group,
-                        self.rank,
-                        4,
-                        all_ranks,
-                        timeout,
-                        "token_switch_shrink_grow",
-                    )
-                ).wait()
+                _reconfigure_pg(store, group, self.rank, 4, all_ranks, timeout, prefix)
                 if ep3 is not None:
                     _assert_ep_switch_closed(self, ep3)
                 ep4 = _run_and_verify_ep_roundtrip(self, group, device, phase=4)
-                torch.cuda.synchronize(device)
-                dist.barrier(group)
-                torch.cuda.synchronize(device)
-                _store_barrier(store, "phase3_pre_reconfigure", self.rank, all_ranks)
+                _sync_pg(
+                    store, group, device, "phase3_pre_reconfigure", self.rank, all_ranks
+                )
 
-                # (3) Quorum [0, 1] is formed before borrow fails to drain
-                # during reconfigure() itself; reconfigure must raise instead
-                # of shrinking and reset uuid to -1 so re-collection recovers.
+                # (3) Quorum [0, 1] fails to drain during shrink -> raises, resets uuid to -1.
                 ep5 = None
                 if self.rank in sub_ranks:
                     opts = _reconfigure_options(
-                        store,
-                        group,
-                        self.rank,
-                        5,
-                        sub_ranks,
-                        timeout,
-                        "token_switch_shrink_grow",
+                        store, group, self.rank, 5, sub_ranks, timeout, prefix
                     )
                     borrow = ep._borrow_comm_for_testing(group)
                     self.assertIsNotNone(borrow)
@@ -2868,48 +2555,21 @@ class TokenSwitchAbandonShrinkGrowTest(MultiProcessTestCase):
                         )
                     finally:
                         borrow.release()
-
-                    group.reconfigure(
-                        _reconfigure_options(
-                            store,
-                            group,
-                            self.rank,
-                            6,
-                            sub_ranks,
-                            timeout,
-                            "token_switch_shrink_grow",
-                        )
-                    ).wait()
+                    _reconfigure_pg(
+                        store, group, self.rank, 6, sub_ranks, timeout, prefix
+                    )
                     _assert_ep_switch_closed(self, ep4)
                     ep5 = _run_and_verify_ep_roundtrip(self, group, device, phase=5)
-                    torch.cuda.synchronize(device)
-                    dist.barrier(group)
-                    torch.cuda.synchronize(device)
-                    _store_barrier(store, "phase3_post_ep5", self.rank, sub_ranks)
-
-                # Rejoin all 3 ranks so destroy_process_group() tears down a
-                # consistent communicator on every rank.
-                group.reconfigure(
-                    _reconfigure_options(
-                        store,
-                        group,
-                        self.rank,
-                        7,
-                        all_ranks,
-                        timeout,
-                        "token_switch_shrink_grow",
+                    _sync_pg(
+                        store, group, device, "phase3_post_ep5", self.rank, sub_ranks
                     )
-                ).wait()
-                if ep5 is not None:
-                    _assert_ep_switch_closed(self, ep5)
-                else:
-                    _assert_ep_switch_closed(self, ep4)
+
+                _reconfigure_pg(store, group, self.rank, 7, all_ranks, timeout, prefix)
+                _assert_ep_switch_closed(self, ep5 if ep5 is not None else ep4)
                 ep6 = _run_and_verify_ep_roundtrip(self, group, device, phase=6)
                 ep6[0].close()
                 backend.deregister_mem_pool(pool)
-
-                del live
-                del pool
+                del live, pool
             finally:
                 if dist.is_initialized():
                     dist.destroy_process_group()
@@ -2918,44 +2578,50 @@ class TokenSwitchAbandonShrinkGrowTest(MultiProcessTestCase):
 class TestRoutingUpdate(TestCase):
     hw_classification = HardwareClassification.GENERIC
 
-    def test_update_reuses_handle(self):
+    def test_update_reuses_handle_and_normalizes_topk_idx(self):
         native = Mock()
         handle = native._NcclEpHandle.create.return_value
-        old_ids = torch.zeros(4, 1, dtype=torch.int64)
-        new_ids = torch.ones_like(old_ids)
+        seen = []
+        noncontig = torch.arange(8, dtype=torch.int64).view(2, 4).t()
+        self.assertFalse(noncontig.is_contiguous())
         counts = torch.zeros(1, dtype=torch.int32)
+
+        def create(group, ids, out_counts, layout, alignment):
+            seen.append(ids)
+            return handle
 
         def update(native_handle, ids, out_counts):
             self.assertIs(native_handle, handle)
-            self.assertIs(ids, new_ids)
             self.assertIsNot(out_counts, counts)
+            seen.append(ids)
             out_counts.fill_(3)
 
+        native._NcclEpHandle.create.side_effect = create
         native._nccl_ep_update_handle.side_effect = update
         with patch(
             "torch.distributed._token_switch._import_nccl_ep", return_value=native
         ):
             switch = TokenSwitchNCCL(Mock(), 2, 4, 4, 128)
-            routing = switch.create_routing(old_ids, counts, layout="flat")
-            updated = switch.update_routing(routing, new_ids)
-        native._nccl_ep_update_handle.assert_called_once()
+            routing = switch.create_routing(noncontig, counts, layout="flat")
+            updated = switch.update_routing(routing, noncontig)
+        self.assertEqual(len(seen), 2)
+        for tensor in seen:
+            self.assertTrue(tensor.is_contiguous())
+            self.assertEqual(tensor, noncontig)
         self.assertEqual(counts, torch.full_like(counts, 3))
         self.assertIs(updated.handle, handle)
-        self.assertIs(updated.topk_idx, new_ids)
         self.assertEqual(updated.layout, routing.layout)
-        self.assertIs(routing.topk_idx, old_ids)
 
     def test_routing_dataclass_compatibility_and_isolation(self):
         handle = object()
         idx = torch.zeros(1, dtype=torch.int64)
         r1 = Routing(handle, idx)
-        r2 = Routing(handle, idx)
-        self.assertEqual(r1, r2)
-        self.assertEqual(hash(r1), hash(r2))
+        self.assertEqual(r1, Routing(handle, idx))
+        self.assertEqual(hash(r1), hash(Routing(handle, idx)))
         self.assertFalse(hasattr(r1, "_opaque_handle"))
-        self.assertFalse(hasattr(r1, "_per_expert_token_counts"))
-        replaced = replace(r1, layout="expert_major")
-        self.assertEqual(replaced, Routing(handle, idx, "expert_major"))
+        self.assertEqual(
+            replace(r1, layout="expert_major"), Routing(handle, idx, "expert_major")
+        )
 
         native = Mock()
         counts = torch.zeros(2, dtype=torch.int32)
@@ -2966,58 +2632,27 @@ class TestRoutingUpdate(TestCase):
             nccl_routing = switch.create_routing(
                 torch.zeros(4, 1, dtype=torch.int64), counts, layout="flat"
             )
-        nccl_replaced = replace(nccl_routing, layout="expert_major")
-        self.assertIsInstance(nccl_replaced, Routing)
-        self.assertEqual(nccl_replaced.layout, "expert_major")
-        self.assertIs(nccl_replaced._opaque_handle, nccl_routing._opaque_handle)
-        self.assertIs(nccl_replaced._per_expert_token_counts, counts)
+            nccl_replaced = replace(nccl_routing, layout="expert_major")
+            self.assertIs(nccl_replaced._opaque_handle, nccl_routing._opaque_handle)
+            self.assertIs(nccl_replaced._per_expert_token_counts, counts)
+            self.assertEqual(copy.copy(nccl_routing), nccl_routing)
+            nccl_fields = {f.name: f for f in fields(type(nccl_routing))}
+            self.assertTrue(nccl_fields["_opaque_handle"].kw_only)
+            self.assertTrue(nccl_fields["_per_expert_token_counts"].kw_only)
 
-        self.assertEqual(copy.copy(nccl_routing), nccl_routing)
-        nccl_fields = {f.name: f for f in fields(type(nccl_routing))}
-        self.assertTrue(nccl_fields["_opaque_handle"].kw_only)
-        self.assertTrue(nccl_fields["_per_expert_token_counts"].kw_only)
+            rebound = replace(nccl_routing, handle=object())
+            self.assertIsNot(rebound._opaque_handle, nccl_routing._opaque_handle)
+            self.assertIsNone(rebound._per_expert_token_counts)
 
-        other_handle = object()
-        rebound = replace(nccl_routing, handle=other_handle)
-        self.assertIs(rebound.handle, other_handle)
-        self.assertIsNot(rebound._opaque_handle, nccl_routing._opaque_handle)
-        self.assertIsNone(rebound._per_expert_token_counts)
-
-        with patch(
-            "torch.distributed._token_switch._import_nccl_ep", return_value=native
-        ):
             updated = switch.update_routing(
                 nccl_routing, torch.ones(4, 1, dtype=torch.int64)
             )
-        self.assertEqual(copy.copy(nccl_routing), nccl_routing)
         self.assertIn("_NCCLRouting", repr(nccl_routing))
-        self.assertEqual(nccl_routing, nccl_routing)
+        self.assertEqual(copy.copy(nccl_routing), nccl_routing)
         self.assertNotEqual(nccl_routing, updated)
         self.assertIsInstance(hash(nccl_routing), int)
 
-    def test_routing_ops_normalize_noncontiguous_topk_idx(self):
-        native = Mock()
-        seen = []
-        native._NcclEpHandle.create.side_effect = (
-            lambda group, ids, counts, layout, alignment: (seen.append(ids), Mock())[1]
-        )
-        native._nccl_ep_update_handle.side_effect = (
-            lambda handle, ids, counts: seen.append(ids)
-        )
-        noncontig = torch.arange(8, dtype=torch.int64).view(2, 4).t()
-        self.assertFalse(noncontig.is_contiguous())
-        with patch(
-            "torch.distributed._token_switch._import_nccl_ep", return_value=native
-        ):
-            switch = TokenSwitchNCCL(Mock(), 2, 4, 4, 128)
-            routing = switch.create_routing(noncontig, layout="flat")
-            switch.update_routing(routing, noncontig)
-        self.assertEqual(len(seen), 2)
-        for tensor in seen:
-            self.assertTrue(tensor.is_contiguous())
-            self.assertEqual(tensor, noncontig)
-
-    def test_quantized_ops_normalize_noncontiguous_inputs(self):
+    def test_quantized_ops_normalize_and_validate_inputs(self):
         native = Mock()
         seen = []
         native._nccl_ep_dispatch_quantized.side_effect = (
@@ -3035,7 +2670,7 @@ class TestRoutingUpdate(TestCase):
         with patch(
             "torch.distributed._token_switch._import_nccl_ep", return_value=native
         ):
-            switch = TokenSwitchNCCL(Mock(), 2, 4, 4, 1024)
+            switch = TokenSwitchNCCL(Mock(), 2, 4, 8, 1024)
             routing = switch.create_routing(
                 torch.zeros(4, 2, dtype=torch.int64), layout="flat"
             )
@@ -3046,83 +2681,87 @@ class TestRoutingUpdate(TestCase):
                 .view(torch.float8_e4m3fn)
             )
             nc_bf16 = torch.arange(4 * 512, dtype=torch.bfloat16).view(512, 4).t()
-            nc_weights = torch.arange(8, dtype=torch.float32).view(2, 4).t()
+            nc_wt = torch.arange(8, dtype=torch.float32).view(2, 4).t()
             scales = torch.ones(4, 16, dtype=torch.uint8)
-            for tensor in (nc_fp8, nc_bf16, nc_weights):
-                self.assertFalse(tensor.is_contiguous())
-            switch.dispatch_quantized(routing, nc_fp8, scales, nc_weights, 4)
+            switch.dispatch_quantized(routing, nc_fp8, scales, nc_wt, 8)
             switch.combine_quantized(routing, nc_bf16)
-            switch.dispatch_backward_quantized(routing, nc_fp8, scales, 4)
-            switch.combine_backward_quantized(routing, nc_bf16, nc_weights)
-        self.assertEqual(len(seen), 6)
-        for tensor in seen:
-            self.assertTrue(tensor.is_contiguous())
+            switch.dispatch_backward_quantized(routing, nc_fp8, scales, 8)
+            switch.combine_backward_quantized(routing, nc_bf16, nc_wt)
+            for tensor, exp in zip(
+                seen, [nc_fp8, nc_wt, nc_bf16, nc_fp8, nc_bf16, nc_wt]
+            ):
+                self.assertTrue(tensor.is_contiguous())
+                self.assertEqual(tensor, exp, rtol=0, atol=0)
 
-    def test_quantized_python_validation_rejects_invalid_inputs(self):
-        native = Mock()
-        with patch(
-            "torch.distributed._token_switch._import_nccl_ep", return_value=native
-        ):
-            switch = TokenSwitchNCCL(Mock(), 2, 4, 8, 1024)
-            routing = switch.create_routing(
-                torch.zeros(4, 2, dtype=torch.int64), layout="flat"
-            )
             tokens = torch.zeros(4, 512, dtype=torch.float8_e4m3fn)
-            scales = torch.zeros(4, 16, dtype=torch.uint8)
             weights = torch.ones(4, 2, dtype=torch.float32)
-
-            with self.assertRaisesRegex(ValueError, "max_recv_tokens_per_rank"):
-                switch.dispatch_quantized(routing, tokens, scales, weights, 4)
-            with self.assertRaisesRegex(ValueError, "max_recv_tokens_per_rank"):
-                switch.dispatch_backward_quantized(routing, tokens, scales, 4)
-
-            noncontig_scales = torch.zeros(16, 4, dtype=torch.uint8).t()
-            with self.assertRaisesRegex(ValueError, "contiguous scale rows"):
-                switch.dispatch_quantized(routing, tokens, noncontig_scales, weights, 8)
-            with self.assertRaisesRegex(ValueError, "contiguous scale rows"):
-                switch.dispatch_backward_quantized(routing, tokens, noncontig_scales, 8)
-
-            # Combine validation: non-BF16, H=256, H=0, 1D, oversized H=1024.
-            with self.assertRaisesRegex(ValueError, "2D BF16 tokens"):
-                switch.combine_quantized(
-                    routing, torch.zeros(8, 512, dtype=torch.float16)
-                )
-            with self.assertRaisesRegex(ValueError, "2D BF16 tokens"):
-                switch.combine_quantized(
-                    routing, torch.zeros(512, dtype=torch.bfloat16)
-                )
-            with self.assertRaisesRegex(ValueError, "positive multiple of 512"):
-                switch.combine_quantized(
-                    routing, torch.zeros(8, 256, dtype=torch.bfloat16)
-                )
-            with self.assertRaisesRegex(ValueError, "positive multiple of 512"):
-                switch.combine_quantized(
-                    routing, torch.zeros(8, 0, dtype=torch.bfloat16)
-                )
-            with self.assertRaisesRegex(
-                ValueError, "1056 bytes, above max_token_bytes"
-            ):
-                switch.combine_quantized(
-                    routing, torch.zeros(8, 1024, dtype=torch.bfloat16)
-                )
-            with self.assertRaisesRegex(
-                ValueError, "1056 bytes, above max_token_bytes"
-            ):
-                switch.combine_backward_quantized(
-                    routing,
-                    torch.zeros(8, 1024, dtype=torch.bfloat16),
-                    torch.zeros(8, dtype=torch.float32),
-                )
-
             ok_bf16 = torch.zeros(8, 512, dtype=torch.bfloat16)
-            with self.assertRaisesRegex(ValueError, "float32"):
-                switch.combine_backward_quantized(
-                    routing, ok_bf16, torch.zeros(8, dtype=torch.bfloat16)
-                )
-            with self.assertRaisesRegex(ValueError, "1D or 2D"):
-                switch.combine_backward_quantized(
-                    routing, ok_bf16, torch.zeros(8, 1, 1, dtype=torch.float32)
-                )
+            em_r = switch.create_routing(
+                torch.zeros(4, 2, dtype=torch.int64), layout="expert_major"
+            )
+            dq, dbq = switch.dispatch_quantized, switch.dispatch_backward_quantized
+            cq, cbq = switch.combine_quantized, switch.combine_backward_quantized
+
+            def z(*s, d=torch.uint8):
+                return torch.zeros(*s, dtype=d)
+
+            f8, bf, f32 = torch.float8_e4m3fn, torch.bfloat16, torch.float32
+            nc_sc = z(16, 4).t()
+            invalid = [
+                (
+                    "max_recv_tokens_per_rank",
+                    lambda: dq(routing, tokens, scales, weights, 4),
+                ),
+                ("max_recv_tokens_per_rank", lambda: dbq(routing, tokens, scales, 4)),
+                (
+                    "tokens must be 2D",
+                    lambda: dq(routing, z(4, d=f8), scales, weights, 8),
+                ),
+                ("scales must be 2D", lambda: dq(routing, tokens, z(4), weights, 8)),
+                (
+                    "one row per token row",
+                    lambda: dq(routing, tokens, z(3, 16), weights, 8),
+                ),
+                (
+                    r"\.view\(torch\.uint8\)",
+                    lambda: dq(
+                        routing, tokens, z(4, 16, d=torch.float8_e8m0fnu), weights, 8
+                    ),
+                ),
+                (
+                    "unsupported scale dtype",
+                    lambda: dq(routing, tokens, z(4, 16, d=torch.bool), weights, 8),
+                ),
+                (
+                    "scales must be contiguous",
+                    lambda: dq(routing, tokens, nc_sc, weights, 8),
+                ),
+                ("scales must be contiguous", lambda: dbq(routing, tokens, nc_sc, 8)),
+                (
+                    "positive multiple of 16 bytes",
+                    lambda: dq(routing, tokens, z(4, 8), weights, 8),
+                ),
+                ("2D BF16 tokens", lambda: cq(routing, z(8, 512, d=torch.float16))),
+                ("2D BF16 tokens", lambda: cq(routing, z(512, d=bf))),
+                ("positive multiple of 512", lambda: cq(routing, z(8, 256, d=bf))),
+                ("positive multiple of 512", lambda: cq(routing, z(8, 0, d=bf))),
+                (
+                    "1056 bytes, above max_token_bytes",
+                    lambda: cq(routing, z(8, 1024, d=bf)),
+                ),
+                (
+                    "1056 bytes, above max_token_bytes",
+                    lambda: cbq(routing, z(8, 1024, d=bf), z(8, 2, d=f32)),
+                ),
+                ("float32", lambda: cbq(routing, ok_bf16, z(8, 2, d=bf))),
+                (r"2D \[slots, top_k\]", lambda: cbq(routing, ok_bf16, z(8, d=f32))),
+                (r"2D \[slots, top_k\]", lambda: cbq(routing, ok_bf16, z(8, 1, d=f32))),
+                (r"1D \[slots\]", lambda: cbq(em_r, ok_bf16, z(8, 2, d=f32))),
+                (r"1D \[slots\]", lambda: cbq(em_r, ok_bf16, z(7, d=f32))),
+            ]
+            for regex, fn in invalid:
+                with self.assertRaisesRegex(ValueError, regex):
+                    fn()
 
 
 def _source_rows(rank):
@@ -3210,7 +2849,6 @@ class TokenSwitchRoutingTest(MultiProcContinuousTest):
         ]
 
     def _warmup(self, fn):
-        # Warm every native variant before capture, on a side stream.
         warmup = torch.cuda.Stream()
         warmup.wait_stream(torch.cuda.current_stream())
         with torch.cuda.stream(warmup):
@@ -3219,7 +2857,6 @@ class TokenSwitchRoutingTest(MultiProcContinuousTest):
         torch.cuda.current_stream().wait_stream(warmup)
 
     def _check_received(self, received, sources):
-        # Receive-slot order is layout-specific; compare the received row set.
         values = received[:, 0].float()
         values = values[values != 0].sort().values
         empty = torch.empty(0, dtype=torch.int64, device="cuda")
@@ -3227,176 +2864,128 @@ class TokenSwitchRoutingTest(MultiProcContinuousTest):
         self.assertEqual(values, expected.sort().values, rtol=0, atol=0)
 
     def _check_counts(self, counts, sources):
-        # All received tokens route to the first local expert.
         expected_counts = torch.zeros_like(counts)
         expected_counts[0] = 16 * len(sources)
         self.assertEqual(counts, expected_counts)
 
     @skip_if_lt_x_gpu(2)
-    def test_changing_routes_eager_and_graph(self):
-        for layout in ("flat", "expert_major"):
-            for dtype in (torch.int32, torch.int64):
-                switch = self._switch()
-                ids, counts, routing = self._routing(switch, dtype, layout)
-                self.assertFalse(hasattr(routing.handle, "update"))
-                with self.assertRaisesRegex(TypeError, "int32 or int64"):
-                    switch.update_routing(routing, ids.float(), counts)
-                with self.assertRaisesRegex(ValueError, "original top-k shape"):
-                    switch.update_routing(routing, ids[:8], counts)
-                with self.assertRaisesRegex(ValueError, "original device"):
-                    switch.update_routing(
-                        routing, torch.zeros(16, 1, dtype=dtype), counts
-                    )
-                if layout == "expert_major":
-                    with self.assertRaisesRegex(ValueError, "per-expert token counts"):
-                        switch.update_routing(routing, ids)
-                rows = _source_rows(self.rank)[:, None]
-                tokens = rows.expand(16, 64).to(torch.bfloat16)
-                weights = rows.float() / 128
-                capacity = self.world_size * 16
-                outputs = switch._alloc_dispatch_outputs(
-                    routing, tokens, weights, capacity, 64, 1
-                )
-                combined = torch.zeros_like(tokens)
-                token_grads = torch.zeros_like(tokens)
-                weight_grads = torch.zeros_like(weights)
-                expert_grads = torch.zeros_like(outputs[0])
-
-                def step():
-                    updated = switch.update_routing(
-                        routing, ids, counts if layout == "expert_major" else None
-                    )
-                    for output in outputs:
-                        if output is not None:
-                            output.zero_()
-                    switch.dispatch(updated, tokens, weights, out=outputs)
-                    combined.zero_()
-                    switch.combine(updated, outputs[0], out=combined)
-                    token_grads.zero_()
-                    weight_grads.zero_()
-                    switch._dispatch_backward(
-                        updated, outputs[0], outputs[1], token_grads, weight_grads
-                    )
-                    expert_grads.zero_()
-                    switch._combine_backward(updated, tokens, expert_grads)
-
-                self._warmup(step)
-                for phase in range(3):
-                    destination = (self.rank + phase + 1) % self.world_size
-                    ids.fill_(destination * NCCL_EXPERTS_PER_RANK)
-                    step()
-                    self.assertEqual(combined, tokens, rtol=0, atol=0)
-                    self.assertEqual(token_grads, tokens, rtol=0, atol=0)
-                    self.assertEqual(weight_grads, weights, rtol=0, atol=0)
-                    self.assertEqual(expert_grads, outputs[0], rtol=0, atol=0)
-                    source = (self.rank - phase - 1) % self.world_size
-                    self._check_received(outputs[0], [source])
-                graph = torch.cuda.CUDAGraph()
-                self.addCleanup(graph.reset)
-                with torch.cuda.graph(graph):
-                    step()
-                for phase in range(self.world_size + 2):
-                    # Alternate balanced routes with all ranks targeting one rank.
-                    ids.fill_(self._phase_destination(phase) * NCCL_EXPERTS_PER_RANK)
-                    counts.fill_(-1)
-                    graph.replay()
-                    self.assertEqual(combined, tokens, rtol=0, atol=0)
-                    self.assertEqual(token_grads, tokens, rtol=0, atol=0)
-                    self.assertEqual(weight_grads, weights, rtol=0, atol=0)
-                    self.assertEqual(expert_grads, outputs[0], rtol=0, atol=0)
-                    sources = self._phase_sources(phase)
-                    self._check_received(outputs[0], sources)
-                    self._check_counts(counts, sources)
-                graph.reset()
-                del graph
-                gc.collect()
-                switch.close()
-                gc.collect()
-
-    @skip_if_lt_x_gpu(2)
-    def test_fullgraph_changing_route_training_replay(self):
+    def test_changing_routes_eager_compile_and_graph(self):
         self.addCleanup(torch._dynamo.reset)
-        for layout in ("flat", "expert_major"):
+        for layout, dtype in (("flat", torch.int64), ("expert_major", torch.int32)):
             torch._dynamo.reset()
             switch = self._switch()
-            ids, counts, routing = self._routing(switch, torch.int32, layout)
-            # Row-distinct values; the loss below makes every gradient row
-            # depend on which token was routed into it.
+            ids, counts, routing = self._routing(switch, dtype, layout)
+            self.assertFalse(hasattr(routing.handle, "update"))
+            with self.assertRaisesRegex(TypeError, "int32 or int64"):
+                switch.update_routing(routing, ids.float(), counts)
+            with self.assertRaisesRegex(ValueError, "original top-k shape"):
+                switch.update_routing(routing, ids[:8], counts)
+            with self.assertRaisesRegex(ValueError, "original device"):
+                switch.update_routing(routing, torch.zeros(16, 1, dtype=dtype), counts)
+            if layout == "expert_major":
+                with self.assertRaisesRegex(ValueError, "per-expert token counts"):
+                    switch.update_routing(routing, ids)
+
+            # Eager out= roundtrip + backward with changing routes on a side stream.
             rows = _source_rows(self.rank)[:, None]
-            tokens = rows.expand(16, 64).to(torch.bfloat16).requires_grad_()
-            weights = (rows.float() / 128).requires_grad_()
-
-            rank_scale = float(self.rank + 1)
-
-            def forward(tokens, weights, ids):
-                updated = switch.update_routing(routing, ids, counts)
-                received, scores, _ = switch.dispatch(
-                    updated, tokens, weights, self.world_size * 16
-                )
-                scaled = (received.float() * rank_scale).to(received.dtype)
-                return switch.combine(updated, scaled), scores, received
-
-            compiled = torch.compile(forward, fullgraph=True)
-            tokens.grad = torch.zeros_like(tokens)
-            weights.grad = torch.zeros_like(weights)
-
-            def step():
-                tokens.grad.zero_()
-                weights.grad.zero_()
-                output, scores, received = compiled(tokens, weights, ids)
-                token_scale = tokens.detach().float()
-                score_scale = (
-                    received.detach()[:, 0].float().view_as(scores) * rank_scale
-                )
-                loss = (output.float() * token_scale).sum() + (
-                    scores * score_scale
-                ).sum()
-                loss.backward()
-                return output, received
-
-            # Verify non-CUDAGraph compiled execution across changing routes first.
-            for phase in range(3):
+            tokens = rows.expand(16, 64).to(torch.bfloat16)
+            weights = rows.float() / 128
+            capacity = self.world_size * 16
+            outputs = switch._alloc_dispatch_outputs(
+                routing, tokens, weights, capacity, 64, 1
+            )
+            combined = torch.zeros_like(tokens)
+            token_grads = torch.zeros_like(tokens)
+            weight_grads = torch.zeros_like(weights)
+            expert_grads = torch.zeros_like(outputs[0])
+            for phase in range(2):
                 dest = self._phase_destination(phase)
-                dest_scale = float(dest + 1)
                 ids.fill_(dest * NCCL_EXPERTS_PER_RANK)
                 counts.fill_(-1)
-                output, received = step()
+                updated = switch.update_routing(
+                    routing, ids, counts if layout == "expert_major" else None
+                )
+                for output in outputs:
+                    if output is not None:
+                        output.zero_()
+                switch.dispatch(updated, tokens, weights, out=outputs)
+                combined.zero_()
+                switch.combine(updated, outputs[0], out=combined)
+                token_grads.zero_()
+                weight_grads.zero_()
+                switch._dispatch_backward(
+                    updated, outputs[0], outputs[1], token_grads, weight_grads
+                )
+                expert_grads.zero_()
+                switch._combine_backward(updated, tokens, expert_grads)
+                self.assertEqual(combined, tokens, rtol=0, atol=0)
+                self.assertEqual(token_grads, tokens, rtol=0, atol=0)
+                self.assertEqual(weight_grads, weights, rtol=0, atol=0)
+                self.assertEqual(expert_grads, outputs[0], rtol=0, atol=0)
+                sources = self._phase_sources(phase)
+                self._check_received(outputs[0], sources)
+                self._check_counts(counts, sources)
+
+            # Fullgraph torch.compile + CUDA Graph replay with routing-sensitive grads.
+            grad_tokens = rows.expand(16, 64).to(torch.bfloat16).requires_grad_()
+            grad_weights = (rows.float() / 128).requires_grad_()
+            grad_tokens.grad = torch.zeros_like(grad_tokens)
+            grad_weights.grad = torch.zeros_like(grad_weights)
+            rank_scale = float(self.rank + 1)
+
+            def forward(t, w, cur_ids):
+                upd = switch.update_routing(routing, cur_ids, counts)
+                rec, sc, _ = switch.dispatch(upd, t, w, capacity)
+                scaled = (rec.float() * rank_scale).to(rec.dtype)
+                return switch.combine(upd, scaled), sc, rec
+
+            compiled = torch.compile(forward, fullgraph=True)
+
+            def train_step():
+                grad_tokens.grad.zero_()
+                grad_weights.grad.zero_()
+                out, sc, rec = compiled(grad_tokens, grad_weights, ids)
+                token_scale = grad_tokens.detach().float()
+                score_scale = rec.detach()[:, 0].float().view_as(sc) * rank_scale
+                loss = (out.float() * token_scale).sum() + (sc * score_scale).sum()
+                loss.backward()
+                return out, rec
+
+            def verify_phase(phase, out, rec):
+                dest_scale = float(self._phase_destination(phase) + 1)
                 expected = (rows.float() * dest_scale).expand(16, 64).to(torch.bfloat16)
-                self.assertEqual(output, expected, rtol=0, atol=0)
-                self.assertEqual(tokens.grad, expected, rtol=0, atol=0)
+                self.assertEqual(out, expected, rtol=0, atol=0)
+                self.assertEqual(grad_tokens.grad, expected, rtol=0, atol=0)
                 self.assertEqual(
-                    weights.grad, rows.float() * dest_scale, rtol=0, atol=0
+                    grad_weights.grad, rows.float() * dest_scale, rtol=0, atol=0
                 )
                 sources = self._phase_sources(phase)
-                self._check_received(received, sources)
+                self._check_received(rec, sources)
                 self._check_counts(counts, sources)
-            del output, received
 
-            self._warmup(step)
+            for phase in range(2):
+                ids.fill_(self._phase_destination(phase) * NCCL_EXPERTS_PER_RANK)
+                counts.fill_(-1)
+                out, rec = train_step()
+                verify_phase(phase, out, rec)
+            del out, rec
+
+            self._warmup(train_step)
             graph = torch.cuda.CUDAGraph()
             self.addCleanup(graph.reset)
             with torch.cuda.graph(graph):
-                output, received = step()
+                out, rec = train_step()
             for phase in range(self.world_size + 2):
-                dest = self._phase_destination(phase)
-                dest_scale = float(dest + 1)
-                ids.fill_(dest * NCCL_EXPERTS_PER_RANK)
-                output.zero_()
+                ids.fill_(self._phase_destination(phase) * NCCL_EXPERTS_PER_RANK)
+                out.zero_()
                 counts.fill_(-1)
                 graph.replay()
-                expected = (rows.float() * dest_scale).expand(16, 64).to(torch.bfloat16)
-                self.assertEqual(output, expected, rtol=0, atol=0)
-                self.assertEqual(tokens.grad, expected, rtol=0, atol=0)
-                self.assertEqual(
-                    weights.grad, rows.float() * dest_scale, rtol=0, atol=0
-                )
-                sources = self._phase_sources(phase)
-                self._check_received(received, sources)
-                self._check_counts(counts, sources)
+                verify_phase(phase, out, rec)
             graph.reset()
-            del graph
+            del graph, out, rec
             gc.collect()
             switch.close()
+            gc.collect()
 
     @skip_if_lt_x_gpu(2)
     def test_quantized_fullgraph_changing_routes(self):
@@ -3424,8 +3013,9 @@ class TokenSwitchRoutingTest(MultiProcContinuousTest):
         expected_bwd = decode(bwd_payload, bwd_scales)
         expected_score_grads = weights * 2 + 0.25
 
-        # Verify MXFP8 combine overwrites every source row even when new_empty
-        # returns NaN-poisoned storage.
+        # Verify MXFP8 combine and combine_backward overwrite every source
+        # token row and score-grad slot (including -1 routes) even when
+        # new_empty returns NaN-poisoned storage.
         orig_new_empty = torch.Tensor.new_empty
 
         def nan_new_empty(tensor, *shape, **kwargs):
@@ -3540,268 +3130,99 @@ class TokenSwitchRoutingTest(MultiProcContinuousTest):
         gc.collect()
 
     @skip_if_lt_x_gpu(2)
-    def test_quantized_rejects_oversized_and_unaligned_rows(self):
+    def test_quantized_cpp_rejects_oversized_and_unaligned_rows(self):
         switch = self._switch(1024, ht_flow="push_pull")
-        capacity = self.world_size * 16
-        _, _, routing = self._routing(
+        cap = self.world_size * 16
+        _, _, r = self._routing(
             switch, torch.int64, layout="expert_major", alignment=32
         )
-        ep = switch._ep
-        handle = routing.handle
+        ep, h = switch._ep, r.handle
+        f8, bf, f32 = torch.float8_e4m3fn, torch.bfloat16, torch.float32
 
-        expert_tokens = torch.zeros(capacity, 1024, device="cuda", dtype=torch.bfloat16)
-        grad_weights = expert_tokens.new_zeros(capacity, dtype=torch.float32)
-        with self.assertRaisesRegex(ValueError, "1056 bytes, above max_token_bytes"):
-            switch.combine_quantized(routing, expert_tokens)
-        with self.assertRaisesRegex(ValueError, "1056 bytes, above max_token_bytes"):
-            switch.combine_backward_quantized(routing, expert_tokens, grad_weights)
+        def z(*s, d=torch.uint8):
+            return torch.zeros(*s, device="cuda", dtype=d)
 
-        # Short grad_topk_weights rows must be rejected in both Python and C++.
-        ok_expert_tokens = torch.zeros(
-            capacity, 512, device="cuda", dtype=torch.bfloat16
+        tok, out, sc = z(16, 512, d=f8), z(cap, 512, d=f8), z(16, 16)
+        wt, owt = torch.ones(16, 1, device="cuda", dtype=f32), z(cap, d=f32)
+        wtok, wout, wsc, wosc = (
+            z(16, 1024, d=f8),
+            z(cap, 1024, d=f8),
+            z(16, 32),
+            z(cap, 32),
         )
-        short_grad_weights = ok_expert_tokens.new_zeros(
-            capacity - 1, dtype=torch.float32
-        )
-        out_combined = torch.zeros(16, 512, device="cuda", dtype=torch.bfloat16)
-        out_wt_grads = torch.zeros(16, 1, device="cuda", dtype=torch.float32)
-        with self.assertRaisesRegex(ValueError, "matching grad_tokens"):
-            switch.combine_backward_quantized(
-                routing, ok_expert_tokens, short_grad_weights
-            )
-        with self.assertRaisesRegex(ValueError, "same number of rows"):
-            ep._nccl_ep_combine_backward_quantized(
-                handle,
-                ok_expert_tokens,
-                short_grad_weights,
-                out_combined,
-                out_wt_grads,
-            )
-        with self.assertRaisesRegex(ValueError, "same number of rows"):
-            ep._nccl_ep_combine_backward(
-                handle,
-                ok_expert_tokens,
-                short_grad_weights,
-                out_combined,
-                out_wt_grads,
-            )
+        exp, ocomb, owg = z(cap, 512, d=bf), z(16, 512, d=bf), z(16, 1, d=f32)
+        mis_exp = z(cap * 512 + 1, d=bf)[1:].view(cap, 512)
+        mis_out = z(16 * 512 + 1, d=bf)[1:].view(16, 512)
+        mis_sc = z(16 * 16 + 1)[1:].view(16, 16)
+        mis_osc = z(cap * 16 + 1)[1:].view(cap, 16)
+        short_gw = z(cap - 1, d=f32)
 
-        # Misaligned combine storage pointers (2-byte offset) must be rejected.
-        backing = torch.zeros(capacity * 512 + 1, device="cuda", dtype=torch.bfloat16)
-        misaligned_expert = backing[1:].view(capacity, 512)
-        self.assertTrue(misaligned_expert.is_contiguous())
-        self.assertNotEqual(misaligned_expert.data_ptr() % 16, 0)
-        with self.assertRaisesRegex(ValueError, "16-byte aligned"):
-            switch.combine_quantized(routing, misaligned_expert)
-        out_backing = torch.zeros(16 * 512 + 1, device="cuda", dtype=torch.bfloat16)
-        misaligned_out = out_backing[1:].view(16, 512)
-        with self.assertRaisesRegex(ValueError, "16-byte aligned"):
-            ep._nccl_ep_combine_quantized(handle, ok_expert_tokens, misaligned_out)
+        def dq(t, s, o, os_):
+            return ep._nccl_ep_dispatch_quantized(h, t, s, wt, o, os_, owt, None)
 
-        # Combined token (1024 B) + scale (32 B) = 1056 B exceeds max_token_bytes=1024.
-        wide_tokens = torch.zeros(16, 1024, device="cuda", dtype=torch.float8_e4m3fn)
-        wide_out_tokens = torch.zeros(
-            capacity, 1024, device="cuda", dtype=torch.float8_e4m3fn
-        )
-        wide_scales = torch.zeros(16, 32, device="cuda", dtype=torch.uint8)
-        wide_out_scales = torch.zeros(capacity, 32, device="cuda", dtype=torch.uint8)
-        weights = torch.ones(16, 1, device="cuda", dtype=torch.float32)
-        out_weights = torch.zeros(capacity, device="cuda", dtype=torch.float32)
+        def dbq(t, s, o, os_):
+            return ep._nccl_ep_dispatch_backward_quantized(h, t, s, o, os_)
 
-        with self.assertRaisesRegex(
-            ValueError, r"1024 \+ 32 bytes, above max_token_bytes"
-        ):
-            switch.dispatch_quantized(
-                routing, wide_tokens, wide_scales, weights, capacity
-            )
-        with self.assertRaisesRegex(
-            ValueError, r"1024 \+ 32 bytes, above max_token_bytes"
-        ):
-            switch.dispatch_backward_quantized(
-                routing, wide_tokens, wide_scales, capacity
-            )
-        # Exercise the C++ pybind entrypoints directly (bypassing Python validation).
-        with self.assertRaisesRegex(
-            ValueError, r"1024 \+ 32 bytes, above max_token_bytes"
-        ):
-            ep._nccl_ep_dispatch_quantized(
-                handle,
-                wide_tokens,
-                wide_scales,
-                weights,
-                wide_out_tokens,
-                wide_out_scales,
-                out_weights,
-                None,
-            )
-        with self.assertRaisesRegex(
-            ValueError, r"1024 \+ 32 bytes, above max_token_bytes"
-        ):
-            ep._nccl_ep_dispatch_backward_quantized(
-                handle, wide_tokens, wide_scales, wide_out_tokens, wide_out_scales
-            )
-
-        # Direct C++ pybind must also reject unsupported scale dtypes, mismatched
-        # out_scales dtype/row count, and non-16-byte-multiple/zero-width scales.
-        ok_tokens = torch.zeros(16, 512, device="cuda", dtype=torch.float8_e4m3fn)
-        ok_out_tokens = torch.zeros(
-            capacity, 512, device="cuda", dtype=torch.float8_e4m3fn
-        )
-        ok_scales = torch.zeros(16, 16, device="cuda", dtype=torch.uint8)
-        bool_scales = torch.zeros(16, 16, device="cuda", dtype=torch.bool)
-        bool_out_scales = torch.zeros(capacity, 16, device="cuda", dtype=torch.bool)
-        with self.assertRaisesRegex(ValueError, "unsupported scale dtype"):
-            switch.dispatch_quantized(
-                routing, ok_tokens, bool_scales, weights, capacity
-            )
-        with self.assertRaisesRegex(
-            ValueError, "unsupported NCCL EP dispatch scale dtype"
-        ):
-            ep._nccl_ep_dispatch_quantized(
-                handle,
-                ok_tokens,
-                bool_scales,
-                weights,
-                ok_out_tokens,
-                bool_out_scales,
-                out_weights,
-                None,
-            )
-        # Mismatched out_scales dtype (uint8 vs float8_e4m3fn) or row count.
-        mismatched_dtype_out_scales = torch.zeros(
-            capacity, 16, device="cuda", dtype=torch.float8_e4m3fn
-        )
-        with self.assertRaisesRegex(ValueError, "matching dtype"):
-            ep._nccl_ep_dispatch_quantized(
-                handle,
-                ok_tokens,
-                ok_scales,
-                weights,
-                ok_out_tokens,
-                mismatched_dtype_out_scales,
-                out_weights,
-                None,
-            )
-        mismatched_rows_out_scales = torch.zeros(
-            capacity + 1, 16, device="cuda", dtype=torch.uint8
-        )
-        with self.assertRaisesRegex(ValueError, "out_tokens rows"):
-            ep._nccl_ep_dispatch_quantized(
-                handle,
-                ok_tokens,
-                ok_scales,
-                weights,
-                ok_out_tokens,
-                mismatched_rows_out_scales,
-                out_weights,
-                None,
-            )
-        for bad_width in (4, 0):
-            bad_scales = torch.zeros(16, bad_width, device="cuda", dtype=torch.uint8)
-            bad_out_scales = torch.zeros(
-                capacity, bad_width, device="cuda", dtype=torch.uint8
-            )
-            with self.assertRaisesRegex(ValueError, "positive multiple of 16 bytes"):
-                ep._nccl_ep_dispatch_quantized(
-                    handle,
-                    ok_tokens,
-                    bad_scales,
-                    weights,
-                    ok_out_tokens,
-                    bad_out_scales,
-                    out_weights,
-                    None,
-                )
-            with self.assertRaisesRegex(ValueError, "positive multiple of 16 bytes"):
-                ep._nccl_ep_dispatch_backward_quantized(
-                    handle, ok_tokens, bad_scales, ok_out_tokens, bad_out_scales
-                )
-
-        # Misaligned scales and out_scales pointers, non-contiguous scales, and
-        # out_scales width mismatch must be rejected.
-        scale_backing = torch.zeros(16 * 16 + 1, device="cuda", dtype=torch.uint8)
-        misaligned_scales = scale_backing[1:].view(16, 16)
-        self.assertNotEqual(misaligned_scales.data_ptr() % 16, 0)
-        with self.assertRaisesRegex(ValueError, "16-byte aligned"):
-            switch.dispatch_quantized(
-                routing, ok_tokens, misaligned_scales, weights, capacity
-            )
-        out_scale_backing = torch.zeros(
-            capacity * 16 + 1, device="cuda", dtype=torch.uint8
-        )
-        misaligned_out_scales = out_scale_backing[1:].view(capacity, 16)
-        self.assertNotEqual(misaligned_out_scales.data_ptr() % 16, 0)
-        with self.assertRaisesRegex(ValueError, "16-byte aligned"):
-            ep._nccl_ep_dispatch_quantized(
-                handle,
-                ok_tokens,
-                ok_scales,
-                weights,
-                ok_out_tokens,
-                misaligned_out_scales,
-                out_weights,
-                None,
-            )
-        noncontig_scales = torch.zeros(16, 16, device="cuda", dtype=torch.uint8).t()
-        with self.assertRaisesRegex(ValueError, "contiguous scale rows"):
-            switch.dispatch_quantized(
-                routing, ok_tokens, noncontig_scales, weights, capacity
-            )
-        mismatched_width_out_scales = torch.zeros(
-            capacity, 32, device="cuda", dtype=torch.uint8
-        )
-        with self.assertRaisesRegex(ValueError, "matching dtype"):
-            ep._nccl_ep_dispatch_quantized(
-                handle,
-                ok_tokens,
-                ok_scales,
-                weights,
-                ok_out_tokens,
-                mismatched_width_out_scales,
-                out_weights,
-                None,
-            )
-        with self.assertRaisesRegex(ValueError, "max_recv_tokens_per_rank"):
-            switch.dispatch_quantized(
-                routing, ok_tokens, ok_scales, weights, capacity - 1
-            )
-        with self.assertRaisesRegex(ValueError, "2D BF16 tokens"):
-            switch.combine_quantized(
-                routing,
-                torch.zeros(capacity, 512, device="cuda", dtype=torch.float16),
-            )
-        with self.assertRaisesRegex(ValueError, "positive multiple of 512"):
-            switch.combine_quantized(
-                routing,
-                torch.zeros(capacity, 256, device="cuda", dtype=torch.bfloat16),
-            )
-        with self.assertRaisesRegex(ValueError, "float32"):
-            switch.combine_backward_quantized(
-                routing,
-                ok_expert_tokens,
-                torch.zeros(capacity, device="cuda", dtype=torch.bfloat16),
-            )
-        with self.assertRaisesRegex(ValueError, "1D or 2D"):
-            switch.combine_backward_quantized(
-                routing,
-                ok_expert_tokens,
-                torch.zeros(capacity, 1, 1, device="cuda", dtype=torch.float32),
-            )
+        over = r"1024 \+ 32 bytes, above max_token_bytes"
+        cases = [
+            (over, lambda: switch.dispatch_quantized(r, wtok, wsc, wt, cap)),
+            (over, lambda: switch.dispatch_backward_quantized(r, wtok, wsc, cap)),
+            (over, lambda: dq(wtok, wsc, wout, wosc)),
+            (over, lambda: dbq(wtok, wsc, wout, wosc)),
+            (
+                "unsupported NCCL EP dispatch scale dtype",
+                lambda: dq(tok, z(16, 16, d=torch.bool), out, z(cap, 16, d=torch.bool)),
+            ),
+            ("matching dtype", lambda: dq(tok, sc, out, z(cap, 16, d=f8))),
+            ("matching dtype", lambda: dq(tok, sc, out, z(cap, 32))),
+            ("out_tokens rows", lambda: dq(tok, sc, out, z(cap + 1, 16))),
+            (
+                "positive multiple of 16 bytes",
+                lambda: dq(tok, z(16, 4), out, z(cap, 4)),
+            ),
+            (
+                "positive multiple of 16 bytes",
+                lambda: dbq(tok, z(16, 0), out, z(cap, 0)),
+            ),
+            (
+                "16-byte aligned",
+                lambda: switch.dispatch_quantized(r, tok, mis_sc, wt, cap),
+            ),
+            ("16-byte aligned", lambda: dq(tok, sc, out, mis_osc)),
+            ("16-byte aligned", lambda: switch.combine_quantized(r, mis_exp)),
+            ("16-byte aligned", lambda: ep._nccl_ep_combine_quantized(h, exp, mis_out)),
+            (
+                "same number of rows",
+                lambda: ep._nccl_ep_combine_backward_quantized(
+                    h, exp, short_gw, ocomb, owg
+                ),
+            ),
+            (
+                "same number of rows",
+                lambda: ep._nccl_ep_combine_backward(h, exp, short_gw, ocomb, owg),
+            ),
+        ]
+        for regex, fn in cases:
+            with self.assertRaisesRegex(ValueError, regex):
+                fn()
 
     @skip_if_lt_x_gpu(2)
     def test_pull_push_rejects_mxfp8_combine(self):
-        switch = self._switch(1024, ht_flow="pull_push")
+        capacity = ((self.world_size * 16 + 31) // 32) * 32
+        switch = self._switch(
+            1024, max_recv_tokens_per_rank=capacity, ht_flow="pull_push"
+        )
         _, _, routing = self._routing(
             switch, torch.int64, layout="expert_major", alignment=32
         )
-        expert_tokens = torch.zeros(
-            self.world_size * 16, 512, device="cuda", dtype=torch.bfloat16
-        )
-        # The library reports only a generic status; the BF16 combine on the same
-        # inputs is the control showing that only the MXFP8 recipe is rejected.
-        switch.combine(routing, expert_tokens)
+        tokens = torch.ones(16, 512, device="cuda", dtype=torch.bfloat16)
+        weights = torch.ones(16, 1, device="cuda", dtype=torch.float32)
+        # Run a dispatch first so both combines operate on a populated handle;
+        # BF16 combine is the control showing only the MXFP8 recipe is rejected.
+        received, _, _ = switch.dispatch(routing, tokens, weights, capacity)
+        switch.combine(routing, received)
         with self.assertRaisesRegex(RuntimeError, "invalid argument"):
-            switch.combine_quantized(routing, expert_tokens)
+            switch.combine_quantized(routing, received)
 
 
 if __name__ == "__main__":

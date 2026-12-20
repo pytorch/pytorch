@@ -446,6 +446,9 @@ c10::intrusive_ptr<::c10d::Backend> ProcessGroupNCCL::split(
 
   ncclConfig_t config =
       newRank == -1 ? ncclOpts->config : cloneNcclConfig(ncclOpts->config);
+  if (config.blocking == NCCL_CONFIG_UNDEF_INT) {
+    config.blocking = comm_nonblocking_ ? 0 : 1;
+  }
   [[maybe_unused]] bool defaultName = false;
 #if NCCL_VERSION_CODE >= NCCL_VERSION(2, 27, 0)
   if (newRank != -1 && config.commName == nullptr) {
@@ -703,37 +706,48 @@ void ProcessGroupNCCL::finalize() {
   // Destroy NCCL communicator
   // Note: If abortNcclComm() was called, nccl_comm_ is already nullptr and this
   // is skipped. We must not call commDestroy after commAbort per NCCL docs.
-  // Serialize with revokeNcclComm() so commDestroy cannot race commRevoke.
-  std::lock_guard revokeLock(revoke_mutex_);
+  // Retire borrows outside revoke_mutex_ so concurrent revokeNcclComm() is not
+  // blocked during drain, then serialize ownership transfer with revoke_mutex_.
   ncclComm_t commToDestroy = nullptr;
   {
     std::lock_guard<std::mutex> lock(memory_registration_mutex_);
     commToDestroy = nccl_comm_;
   }
   if (commToDestroy) {
-    if (!retireComm(commToDestroy)) {
-      TC_LOG(ERROR, this)
-          << "Skipping ncclCommDestroy because a communicator borrow did not "
-             "drain before timeout; abandoning communicator to avoid "
-             "use-after-free";
-      abandonNcclComm();
-    } else {
-      detachMemoryHook();
-      ncclComm_t comm = nullptr;
+    const bool drained = retireComm(commToDestroy);
+    ncclComm_t comm = nullptr;
+    {
+      std::lock_guard revokeLock(revoke_mutex_);
+      ncclComm_t currentComm = nullptr;
       {
         std::lock_guard<std::mutex> lock(memory_registration_mutex_);
-        comm = std::exchange(nccl_comm_, nullptr);
+        currentComm = nccl_comm_;
       }
-      reconfigure_uuid_.store(-1, std::memory_order_release);
-      if (comm != nullptr) {
-        // Deregister comm from the CachingAllocator
-        waitForNcclCompletion(
-            *nccl_api_,
-            comm,
-            nccl_api_->commDestroy(comm),
-            options_c10d_->timeout,
-            "NCCL Destroy failed");
+      if (currentComm == commToDestroy) {
+        if (!drained) {
+          TC_LOG(ERROR, this)
+              << "Skipping ncclCommDestroy because a communicator borrow did "
+                 "not drain before timeout; abandoning communicator to avoid "
+                 "use-after-free";
+          abandonNcclComm();
+        } else {
+          detachMemoryHook();
+          {
+            std::lock_guard<std::mutex> lock(memory_registration_mutex_);
+            comm = std::exchange(nccl_comm_, nullptr);
+          }
+          reconfigure_uuid_.store(-1, std::memory_order_release);
+        }
       }
+    }
+    if (comm != nullptr) {
+      // Deregister comm from the CachingAllocator
+      waitForNcclCompletion(
+          *nccl_api_,
+          comm,
+          nccl_api_->commDestroy(comm),
+          options_c10d_->timeout,
+          "NCCL Destroy failed");
     }
   }
 }

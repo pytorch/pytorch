@@ -513,63 +513,57 @@ def _validate_quantized_scales(
 ) -> None:
     compiling = torch.compiler.is_compiling()
     torch._check_value(
-        scales.ndim == 2,
-        "scales must be 2D with one row per token row"
+        tokens.ndim == 2,
+        "tokens must be 2D"
         if compiling
-        else lambda: (
-            f"scales must be 2D with one row per token row, got tokens "
-            f"{tuple(tokens.shape)} and scales {tuple(scales.shape)}"
-        ),
+        else lambda: f"tokens must be 2D, got {tuple(tokens.shape)}",
     )
     torch._check_value(
-        tokens.ndim == 2,
-        "scales must be 2D with one row per token row"
+        scales.ndim == 2,
+        "scales must be 2D"
         if compiling
-        else lambda: (
-            f"scales must be 2D with one row per token row, got tokens "
-            f"{tuple(tokens.shape)} and scales {tuple(scales.shape)}"
-        ),
+        else lambda: f"scales must be 2D, got {tuple(scales.shape)}",
     )
     torch._check_value(
         scales.shape[0] == tokens.shape[0],
-        "scales must be 2D with one row per token row"
+        "scales must have one row per token row"
         if compiling
         else lambda: (
-            f"scales must be 2D with one row per token row, got tokens "
+            f"scales must have one row per token row, got tokens "
             f"{tuple(tokens.shape)} and scales {tuple(scales.shape)}"
         ),
     )
     if scales.dtype not in _QUANTIZED_SCALE_DTYPES:
+        hint = (
+            " (pass E8M0 scales via .view(torch.uint8))"
+            if scales.dtype == torch.float8_e8m0fnu
+            else ""
+        )
         raise ValueError(
-            f"unsupported scale dtype {scales.dtype}; expected one of "
+            f"unsupported scale dtype {scales.dtype}{hint}; expected one of "
             f"{_QUANTIZED_SCALE_DTYPES}"
         )
     scale_row_bytes = scales.shape[1] * scales.element_size()
     torch._check_value(
         scales.is_contiguous(),
-        "contiguous scale rows must be a positive multiple of 16 bytes"
+        "scales must be contiguous"
         if compiling
-        else lambda: (
-            f"contiguous scale rows must be a positive multiple of 16 bytes, "
-            f"got contiguous={scales.is_contiguous()} and row_bytes={scale_row_bytes}"
-        ),
+        else lambda: f"scales must be contiguous, got strides {tuple(scales.stride())}",
     )
     torch._check_value(
         scale_row_bytes > 0,
-        "contiguous scale rows must be a positive multiple of 16 bytes"
+        "scale rows must be a positive multiple of 16 bytes"
         if compiling
         else lambda: (
-            f"contiguous scale rows must be a positive multiple of 16 bytes, "
-            f"got contiguous={scales.is_contiguous()} and row_bytes={scale_row_bytes}"
+            f"scale rows must be a positive multiple of 16 bytes, got {scale_row_bytes}"
         ),
     )
     torch._check_value(
         scale_row_bytes % 16 == 0,
-        "contiguous scale rows must be a positive multiple of 16 bytes"
+        "scale rows must be a positive multiple of 16 bytes"
         if compiling
         else lambda: (
-            f"contiguous scale rows must be a positive multiple of 16 bytes, "
-            f"got contiguous={scales.is_contiguous()} and row_bytes={scale_row_bytes}"
+            f"scale rows must be a positive multiple of 16 bytes, got {scale_row_bytes}"
         ),
     )
     if max_token_bytes is not None:
@@ -757,9 +751,10 @@ def _combine_backward_quantized_sync_op(
     grad_topk_weights: torch.Tensor,
     num_tokens: int,
     top_k: int,
+    layout: str,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     outputs = _combine_backward_quantized_sync_fake(
-        handle, grad_tokens, grad_topk_weights, num_tokens, top_k
+        handle, grad_tokens, grad_topk_weights, num_tokens, top_k, layout
     )
     _import_nccl_ep()._nccl_ep_combine_backward_quantized(
         handle.native(),
@@ -772,30 +767,75 @@ def _combine_backward_quantized_sync_op(
 
 @_combine_backward_quantized_sync_op.register_fake
 def _combine_backward_quantized_sync_fake(
-    handle, grad_tokens, grad_topk_weights, num_tokens, top_k
+    handle, grad_tokens, grad_topk_weights, num_tokens, top_k, layout
 ):
     output = _combine_quantized_sync_fake(handle, grad_tokens, num_tokens)
+    if layout not in ("flat", "expert_major"):
+        raise ValueError(f"Unsupported NCCL EP combine layout: {layout}")
+    compiling = torch.compiler.is_compiling()
     torch._check_value(
         grad_topk_weights.dtype == torch.float32,
-        lambda: (
+        "routing-score gradients must use float32"
+        if compiling
+        else lambda: (
             f"routing-score gradients must use float32, got {grad_topk_weights.dtype}"
         ),
     )
-    torch._check_value(
-        grad_topk_weights.ndim in (1, 2),
-        lambda: (
-            f"grad_topk_weights must be 1D or 2D with {grad_tokens.shape[0]} rows "
-            f"matching grad_tokens, got {tuple(grad_topk_weights.shape)}"
-        ),
-    )
-    torch._check_value(
-        grad_topk_weights.shape[0] == grad_tokens.shape[0],
-        lambda: (
-            f"grad_topk_weights must be 1D or 2D with {grad_tokens.shape[0]} rows "
-            f"matching grad_tokens, got {tuple(grad_topk_weights.shape)}"
-        ),
-    )
-    return output, grad_topk_weights.new_zeros(num_tokens, top_k)
+    if layout == "expert_major":
+        torch._check_value(
+            grad_topk_weights.ndim == 1,
+            "grad_topk_weights must be 1D [slots] for expert_major layout"
+            if compiling
+            else lambda: (
+                f"grad_topk_weights must be 1D [slots] matching grad_tokens "
+                f"({grad_tokens.shape[0]} rows) for expert_major layout, got "
+                f"{tuple(grad_topk_weights.shape)}"
+            ),
+        )
+        torch._check_value(
+            grad_topk_weights.shape[0] == grad_tokens.shape[0],
+            "grad_topk_weights must match grad_tokens rows"
+            if compiling
+            else lambda: (
+                f"grad_topk_weights must be 1D [slots] matching grad_tokens "
+                f"({grad_tokens.shape[0]} rows) for expert_major layout, got "
+                f"{tuple(grad_topk_weights.shape)}"
+            ),
+        )
+    else:
+        torch._check_value(
+            grad_topk_weights.ndim == 2,
+            "grad_topk_weights must be 2D [slots, top_k] for flat layout"
+            if compiling
+            else lambda: (
+                f"grad_topk_weights must be 2D [slots, top_k] with "
+                f"({grad_tokens.shape[0]}, {top_k}) matching grad_tokens for flat "
+                f"layout, got {tuple(grad_topk_weights.shape)}"
+            ),
+        )
+        torch._check_value(
+            grad_topk_weights.shape[0] == grad_tokens.shape[0],
+            "grad_topk_weights must match grad_tokens rows"
+            if compiling
+            else lambda: (
+                f"grad_topk_weights must be 2D [slots, top_k] with "
+                f"({grad_tokens.shape[0]}, {top_k}) matching grad_tokens for flat "
+                f"layout, got {tuple(grad_topk_weights.shape)}"
+            ),
+        )
+        torch._check_value(
+            grad_topk_weights.shape[1] == top_k,
+            "grad_topk_weights must match routing top_k"
+            if compiling
+            else lambda: (
+                f"grad_topk_weights must be 2D [slots, top_k] with "
+                f"({grad_tokens.shape[0]}, {top_k}) matching grad_tokens for flat "
+                f"layout, got {tuple(grad_topk_weights.shape)}"
+            ),
+        )
+    # Native MXFP8 combine_backward overwrites every source score-grad entry,
+    # including zero-contribution (-1) slots.
+    return output, grad_topk_weights.new_empty(num_tokens, top_k)
 
 
 for _op in (
@@ -1253,7 +1293,11 @@ class TokenSwitchNCCL(TokenSwitch):
         dispatch and combine calls so the compiler preserves their ordering.
         """
         opaque_handle = _nccl_opaque_handle(routing)
-        if per_expert_token_counts is None and routing.layout == "flat":
+        if (
+            per_expert_token_counts is None
+            and routing.layout == "flat"
+            and isinstance(routing, _NCCLRouting)
+        ):
             per_expert_token_counts = routing._per_expert_token_counts
         handle, counts = _update_routing_op(
             opaque_handle, topk_idx, per_expert_token_counts
@@ -1437,7 +1481,8 @@ class TokenSwitchNCCL(TokenSwitch):
 
         Requires 2D BF16 ``expert_tokens`` with hidden size ``H % 512 == 0``
         and ``H + H // 32 <= max_token_bytes``, and is incompatible with
-        ``ht_flow="pull_push"``. The native expert-major local-permute path
+        ``ht_flow="pull_push"`` (or ``NCCL_EP_HT_PULL_PUSH=1`` when
+        ``ht_flow="auto"``). The native expert-major local-permute path
         quantizes internally and returns BF16. This raw operation has no
         implicit autograd formula.
         """
@@ -1458,7 +1503,11 @@ class TokenSwitchNCCL(TokenSwitch):
         """Reverse :meth:`combine_quantized` using quantized dispatch transport.
 
         Redispatches raw token-gradient and scale rows without score metadata,
-        returning ``(grad_data, grad_scales)``.
+        returning ``(grad_data, grad_scales)``. ``grad_tokens`` and ``scales``
+        must be 2D with matching row counts, ``scales`` must be contiguous,
+        16-byte row-aligned, and have a supported scale dtype (pass E8M0 via
+        ``.view(torch.uint8)``), ``token_row_bytes + scale_row_bytes <=
+        max_token_bytes``, and ``max_recv_tokens >= max_recv_tokens_per_rank``.
         """
         torch._check_value(
             max_recv_tokens >= self._max_recv_tokens_per_rank,
@@ -1488,8 +1537,10 @@ class TokenSwitchNCCL(TokenSwitch):
         Returns BF16 token gradients and FP32 routing-score gradients in one
         MXFP8 combine. Requires 2D BF16 ``grad_tokens`` with ``H % 512 == 0``
         and ``H + H // 32 <= max_token_bytes``, FP32 ``grad_topk_weights``
-        matching ``grad_tokens.shape[0]``, and is incompatible with
-        ``ht_flow="pull_push"``.
+        shaped ``[slots]`` for ``expert_major`` or ``[slots, top_k]`` for
+        ``flat`` matching ``grad_tokens.shape[0]``, and is incompatible with
+        ``ht_flow="pull_push"`` (or ``NCCL_EP_HT_PULL_PUSH=1`` when
+        ``ht_flow="auto"``).
         """
         _validate_combine_quantized_tokens(grad_tokens, self._max_token_bytes)
         return _combine_backward_quantized_sync_op(
@@ -1498,6 +1549,7 @@ class TokenSwitchNCCL(TokenSwitch):
             grad_topk_weights,
             routing.topk_idx.shape[0],
             routing.topk_idx.shape[1],
+            routing.layout,
         )
 
 
