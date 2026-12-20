@@ -2649,6 +2649,8 @@ class FxGraphCache(GuardedCache[CompiledFxGraph]):
         evaluate_guards: Callable[[str, list[int] | list[torch.SymInt]], bool]
         | None = None,
         fx_kwargs: Mapping[str, Any] | None = None,
+        *,
+        sync_cache_decision: bool = False,
     ) -> tuple[CompiledFxGraph | None, CacheInfo]:
         """
         Lookup the graph with the given key, and return results and metadata.
@@ -2670,6 +2672,18 @@ class FxGraphCache(GuardedCache[CompiledFxGraph]):
             "components": debug_lines,
             "cache_event_time": time_ns(),
         }
+        # Only synchronize direct Inductor lookups. AOTAutograd can load FX
+        # entries on a subset of ranks and synchronizes its own final result.
+        if sync_cache_decision:
+            from torch._functorch._aot_autograd.autograd_cache import (
+                sync_cache_decision_cross_ranks,
+            )
+
+            local_hit = compiled_graph is not None
+            if not sync_cache_decision_cross_ranks(local_hit, is_fx=True) and local_hit:
+                cache_info["cache_status_detailed"] = "cross_rank_miss"
+                compiled_graph = None
+
         if compiled_graph is not None:
             log.info("fx graph cache hit for key %s", key)
             counters["inductor"]["fxgraph_cache_hit"] += 1

@@ -452,8 +452,8 @@ _sync_decision_cross_ranks = False
 # Compilation itself issues collectives, for example, when _sync_decision_cross_ranks is
 # set, those collectives only run on the ranks that actually compile, so a cache hit on
 # one rank and a miss on another desyncs the process group and hangs. This config makes
-# the outcome uniform: after every rank has consulted AOTAutogradCache, the hits are discarded
-# unless *all* ranks hit.
+# the outcome uniform: at both AOTAutograd and Inductor FX graph cache lookups,
+# hits are discarded unless *all* ranks hit.
 # Synchronizing the outcome rather than the cache key is deliberate. A key only covers
 # whether an entry exists; a rank can find its entry and still miss because the entry's
 # dynamic shape guards do not hold for that rank's hints (`guard_miss`).
@@ -462,6 +462,8 @@ _sync_decision_cross_ranks = False
 # SerializableAOTDispatchCompiler backend with local or remote caching on, so a rank that
 # differs on enable_autograd_cache, force_disable_caches, or the remote cache JustKnob
 # never joins the all_reduce and hangs the ranks that did.
+# Likewise, ranks must enter Inductor with FX caching enabled for the same compiles.
+# A rank that bypasses key generation still participates as a miss.
 _sync_cache_decision_cross_ranks = False
 
 # By default apply inlined saved_tensors_hooks only for "donated" buffers.

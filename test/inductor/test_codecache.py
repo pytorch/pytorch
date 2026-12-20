@@ -792,6 +792,58 @@ class TestPyCodeCache(TestCase):
         self.assertIn("Py_NewRef(Py_None)", generated_source)
 
 
+class TestFxCacheDecision(TestCase):
+    def test_cross_rank_miss(self):
+        graph = mock.Mock(_time_taken_ns=1000)
+        with (
+            mock.patch.object(
+                FxGraphCache,
+                "_lookup_graph",
+                return_value=(graph, {"cache_status_detailed": "hit"}),
+            ),
+            mock.patch(
+                "torch._functorch._aot_autograd.autograd_cache.sync_cache_decision_cross_ranks",
+                return_value=False,
+            ) as sync,
+        ):
+            result, info = FxGraphCache.load_with_key(
+                "key", [], [], True, None, False, mock.Mock(), sync_cache_decision=True
+            )
+            sync.assert_called_once_with(True, is_fx=True)
+            self.assertIsNone(result)
+            self.assertEqual(info["cache_state"], "miss")
+            self.assertEqual(info["cache_status_detailed"], "cross_rank_miss")
+            self.assertNotIn("time_saved_ns", info)
+
+    def test_local_miss_participates(self):
+        with (
+            mock.patch.object(FxGraphCache, "_lookup_graph", return_value=(None, {})),
+            mock.patch(
+                "torch._functorch._aot_autograd.autograd_cache.sync_cache_decision_cross_ranks",
+                return_value=False,
+            ) as sync,
+        ):
+            FxGraphCache.load_with_key(
+                "key", [], [], True, None, False, mock.Mock(), sync_cache_decision=True
+            )
+            sync.assert_called_once_with(False, is_fx=True)
+
+    @functorch_config.patch(_sync_cache_decision_cross_ranks=True)
+    def test_nested_lookup_does_not_sync(self):
+        graph = mock.Mock(_time_taken_ns=None)
+        with (
+            mock.patch.object(FxGraphCache, "_lookup_graph", return_value=(graph, {})),
+            mock.patch(
+                "torch._functorch._aot_autograd.autograd_cache.sync_cache_decision_cross_ranks"
+            ) as sync,
+        ):
+            result, _ = FxGraphCache.load_with_key(
+                "key", [], [], True, None, False, mock.Mock()
+            )
+            sync.assert_not_called()
+            self.assertIs(result, graph)
+
+
 @instantiate_parametrized_tests
 class TestFxGraphCache(TestCase):
     device_type = GPU_TYPE

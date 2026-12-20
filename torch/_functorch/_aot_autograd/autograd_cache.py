@@ -158,9 +158,9 @@ def should_bundle_autograd_cache() -> bool:
     return config.bundled_autograd_cache or torch._dynamo.config.caching_precompile
 
 
-def sync_cache_decision_cross_ranks(local_hit: bool) -> bool:
+def sync_cache_decision_cross_ranks(local_hit: bool, *, is_fx: bool = False) -> bool:
     """
-    Whether every rank hit AOTAutogradCache. The caller has to drop a lone hit.
+    Whether every rank hit the cache. The caller has to drop a lone hit.
 
     Compilation itself issues collectives (see config._sync_decision_cross_ranks and the
     inductor pass that reorders collectives), and only the ranks that actually compile
@@ -222,13 +222,17 @@ def sync_cache_decision_cross_ranks(local_hit: bool) -> bool:
     # The collective only carries whether every rank hit, so each rank reports its
     # own decision here: grep for local_hit=False to find the ranks that missed.
     log.info(
-        "AOTAutograd cache cross rank miss: rank=%d local_hit=%s",
+        "%s cache cross rank miss: rank=%d local_hit=%s",
+        "FX graph" if is_fx else "AOTAutograd",
         dist.get_rank(),
         local_hit,
     )
 
     if local_hit:
-        counters["aot_autograd"]["autograd_cache_cross_rank_miss"] += 1
+        if is_fx:
+            counters["inductor"]["fxgraph_cache_cross_rank_miss"] += 1
+        else:
+            counters["aot_autograd"]["autograd_cache_cross_rank_miss"] += 1
     return False
 
 

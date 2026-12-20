@@ -1306,9 +1306,17 @@ def _compile_fx_inner(
                     is_backward=graph_kwargs.get("is_backward", False),
                     constants=constants,
                     fx_kwargs=graph_kwargs,
+                    sync_cache_decision=functorch_config._sync_cache_decision_cross_ranks,
                 )
             else:
                 log.debug("Failed to generate FX cache key")
+                if functorch_config._sync_cache_decision_cross_ranks:
+                    from torch._functorch._aot_autograd.autograd_cache import (
+                        sync_cache_decision_cross_ranks,
+                    )
+
+                    # Peers with a cache key still participate in the collective.
+                    sync_cache_decision_cross_ranks(False, is_fx=True)
 
         if torch._functorch.config.bundled_autograd_cache:
             if mb_compiled_graph is not None:
