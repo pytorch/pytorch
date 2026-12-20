@@ -2371,31 +2371,38 @@ class TestTritonHeuristics(TestCase):
 
         # On a list where (_tile_elements, _num_warps), (_num_warps, _xblock),
         # and (_num_warps, _tile_elements) all disagree, non-INNER non-HIP
-        # persistent picks (4, 8, 2) while INNER, non-persistent, and ROCm keep
-        # the untouched (_num_warps, _xblock) pick (1, 1, 2).
+        # non-native-matmul persistent picks (4, 8, 2) while INNER,
+        # non-persistent, native_matmul, and ROCm keep the untouched
+        # (_num_warps, _xblock) pick (1, 1, 2).
         branch_probe = [
             triton.Config({"XBLOCK": x, "YBLOCK": y}, num_warps=nw)
             for x, y, nw in [(1, 1, 2), (4, 2, 2), (4, 8, 2), (4, 32, 4)]
         ]
-        for label, meta, dev, exp in [
-            ("persistent", persistent_meta, cuda_dev, branch_probe[2]),
+        for label, meta, dev, is_native_matmul, exp in [
+            ("persistent", persistent_meta, cuda_dev, False, branch_probe[2]),
             (
                 "inner",
                 {**persistent_meta, "reduction_hint": ReductionHint.INNER},
                 cuda_dev,
+                False,
                 branch_probe[0],
             ),
             (
                 "non_persistent",
                 {**persistent_meta, "persistent_reduction": False},
                 cuda_dev,
+                False,
                 branch_probe[0],
             ),
-            ("rocm", persistent_meta, rocm_dev, branch_probe[0]),
+            ("native_matmul", persistent_meta, cuda_dev, True, branch_probe[0]),
+            ("rocm", persistent_meta, rocm_dev, False, branch_probe[0]),
         ]:
             with self.subTest(branch=label):
                 (p,) = triton_heuristics.filter_reduction_configs_for_determinism(
-                    meta, branch_probe, device_props=dev
+                    meta,
+                    branch_probe,
+                    device_props=dev,
+                    is_native_matmul=is_native_matmul,
                 )
                 self.assertEqual((p.kwargs, p.num_warps), (exp.kwargs, exp.num_warps))
 
@@ -2439,6 +2446,19 @@ class TestTritonHeuristics(TestCase):
                 self.assertEqual(len(filtered), 1)
                 self.assertEqual(filtered[0].kwargs, exp_kwargs)
                 self.assertEqual(filtered[0].num_warps, exp_warps)
+
+        # native_matmul persistent kernels use hand-picked matmul tile tables
+        # and keep the untouched (64, 32, num_warps=4) deterministic pick.
+        native_mm_filtered = triton_heuristics.persistent_reduction(
+            size_hints={"y": 64, "x": 64, "r0_": 64},
+            reduction_hint=ReductionHint.DEFAULT,
+            triton_meta={"device": cuda_dev, "native_matmul": True},
+            inductor_meta={"deterministic": True},
+            return_configs=True,
+        )
+        self.assertEqual(len(native_mm_filtered), 1)
+        self.assertEqual(native_mm_filtered[0].kwargs, {"XBLOCK": 64, "YBLOCK": 32})
+        self.assertEqual(native_mm_filtered[0].num_warps, 4)
 
     def test_cached_autotune_enforces_reduction_min_block(self):
         def triton_fn(XBLOCK: tl.constexpr, R0_BLOCK: tl.constexpr):

@@ -335,7 +335,7 @@ class DeterministicTest(TestCase):
         )
         a = torch.randn(32, 4096, 8, device=GPU_TYPE, dtype=dtype)
         b = torch.randn(32, 8, 4096, device=GPU_TYPE, dtype=dtype)
-        eager = fn(a, b)
+        ref = fn(a.float(), b.float()).to(dtype)
 
         torch._dynamo.reset()
         with (
@@ -354,7 +354,7 @@ class DeterministicTest(TestCase):
             self.assertGreater(xblock * yblock, 8)
             if GPU_TYPE == "cuda" and not torch.version.hip:
                 self.assertEqual((xblock, yblock, num_warps), (8, 4, 4))
-            torch.testing.assert_close(out, eager, rtol=2e-2, atol=2e-2)
+            torch.testing.assert_close(out, ref, rtol=2e-2, atol=2e-2)
             for _ in range(5):
                 self.assertTrue(torch.equal(out, compiled(a, b)))
 

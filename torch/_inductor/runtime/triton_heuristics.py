@@ -5908,6 +5908,7 @@ def filter_reduction_configs_for_determinism(
     configs: list[Config],
     *,
     device_props: DeviceProperties | None = None,
+    is_native_matmul: bool = False,
 ) -> list[Config]:
     """
     Filter configs for reduction so the numerics can be deterministic.
@@ -5916,10 +5917,10 @@ def filter_reduction_configs_for_determinism(
     - skip reduction configs with too small RBLOCK
     - skip reduction configs with XBLOCK==1 if we are confident it will not perform well
     - if there is a tie, pick the config with second largest RBLOCK
-    - for non-INNER persistent reductions on non-HIP devices, break remaining
-      ties by second largest output tile size (product of pointwise block sizes,
-      e.g. XBLOCK * YBLOCK * Z0_BLOCK), then second largest num_warps (see
-      Note [Persistent reduction determinism tie-breaking])
+    - for non-INNER, non-native-matmul persistent reductions on non-HIP devices,
+      break remaining ties by second largest output tile size (product of
+      pointwise block sizes, e.g. XBLOCK * YBLOCK * Z0_BLOCK), then second
+      largest num_warps (see Note [Persistent reduction determinism tie-breaking])
     - otherwise, break remaining ties by second largest num_warps, then second
       largest XBLOCK
     """
@@ -6001,8 +6002,10 @@ def filter_reduction_configs_for_determinism(
     # Z*_BLOCK) rather than XBLOCK alone preserves 2D picks while also ranking
     # multi-dimensional tiled persistent reductions whose XBLOCK saturates at a
     # narrow x dimension (so growth moves into YBLOCK / Z*_BLOCK).
-    # HIP/ROCm keeps the existing num_warps-first order until ROCm
-    # persistent-reduction picks are benchmarked.
+    # native_matmul persistent kernels use hand-picked matmul tile tables
+    # rather than tile_elements * rnumel-derived warps, and HIP/ROCm keeps the
+    # existing num_warps-first order until ROCm persistent-reduction picks are
+    # benchmarked.
     is_hip = (
         device_props.type == "hip" or bool(inductor_meta.get("is_hip"))
         if device_props is not None
@@ -6011,6 +6014,7 @@ def filter_reduction_configs_for_determinism(
     use_tile_elements_before_num_warps = (
         bool(inductor_meta.get("persistent_reduction"))
         and inductor_meta.get("reduction_hint") != ReductionHint.INNER
+        and not is_native_matmul
         and not is_hip
     )
 
@@ -6120,8 +6124,14 @@ def _filter_reduction_configs(
         )
 
     device_props = triton_meta["device"] if triton_meta is not None else None
+    is_native_matmul = (
+        bool(triton_meta.get("native_matmul")) if triton_meta is not None else False
+    )
     configs = filter_reduction_configs_for_determinism(
-        filter_meta, configs, device_props=device_props
+        filter_meta,
+        configs,
+        device_props=device_props,
+        is_native_matmul=is_native_matmul,
     )
     if heuristic_type == HeuristicType.REDUCTION:
         strict_rblock = inductor_meta.get("strict_reduction_rblock")
