@@ -2547,9 +2547,8 @@ class Kernel(CodeGen, Generic[CSEVariableType]):
     _body_not_reusable_reason: str | None = None
 
     def mark_body_not_reusable(self, reason: str) -> None:
-        """Make the int32 and int64 versions of this kernel not reuse this body: both
-        are generated from the nodes instead. The first reason given is kept, for the
-        log."""
+        """Make the int64 version of this kernel not reuse this body: it is generated
+        from the nodes instead. The first reason given is kept, for the log."""
         if self._body_not_reusable_reason is None:
             self._body_not_reusable_reason = reason
 
