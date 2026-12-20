@@ -41,6 +41,7 @@ from torch._inductor.compile_fx import compile_fx
 from torch._inductor.custom_graph_pass import CustomGraphPass
 from torch._precompile import _parse_artifact_metadata, _write_artifact, PrecompileError
 from torch._subclasses.fake_tensor import FakeTensorMode
+from torch.compiler._cache import CacheArtifactManager
 from torch.compiler.precompile import (
     capture,
     DynamoTracer,
@@ -4833,6 +4834,10 @@ def single(model, x):
     return model(x).sum(dim=0)
 
 
+def is_two(size):
+    return size == 2
+
+
 def scaled(model, x, scale):
     return model(x).sin() * scale
 
@@ -6504,12 +6509,31 @@ class TestPrecompileDynamoCapture(TestCase):
         }
         with open(self.artifact) as f:
             self.assertIn(f"\nBACKEND = {recorded[backend]!r}\n", f.read())
+        # python_code holds the graphs. Only an "inductor" capture also ships
+        # them in the cache bundle, where load() would unpack them to disk.
+        bundle = torch.load(self.cache, weights_only=True)["artifact"]
+        self.assertNotIn("aot_autograd", CacheArtifactManager.deserialize(bundle))
         calls = [((self.x2,), {"scale": 2.0}, y2), ((self.x3,), {}, y3)]
         stdout = self._serve_in_fresh_process(calls)
         if backend != "aot_eager":
             # The serving process ran what the backend compiled, each call's
             # two graphs, and compiled nothing.
             self.assertIn(f"backend events {['ran'] * 4}", stdout)
+
+    @skipIfCrossRef
+    @parametrize("backend", ["aot_eager", "output_code_backend"])
+    def test_a_custom_backend_captures_a_specialize_on_recompile(self, backend):
+        # A call that meets a specialize_on check compiles its graph a second
+        # time under the same backend id.
+        single = self.mod.single
+        calls = []
+        with self._capture(single, backend=getattr(self.mod, backend, backend)) as cap:
+            for x in (self.x3, self.x2):
+                marked = x.clone()
+                mark_dynamic(marked, 0, specialize_on=[self.mod.is_two])
+                calls.append(((x,), {}, cap(self.model, marked)))
+                self.assertEqual(calls[-1][2], single(self.model, x))
+        self._serve_in_fresh_process(calls)
 
     @skipIfCrossRef
     @parametrize("backend", ["aot_eager", "output_code_backend"])
