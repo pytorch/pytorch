@@ -91,7 +91,7 @@ static int find_factor(const ForPtr& loop) {
   auto loop_imm = intValue(loop_stop);
   if (loop_imm) {
     int loop_bound = *loop_imm;
-    int factor = rand() % (loop_bound - 1) + 1;
+    int factor = std::rand() % (loop_bound - 1) + 1;
     return factor;
   }
   return -1;
@@ -443,7 +443,7 @@ void loopnestRandomization(int64_t seed, LoopNest& l) {
           }
 
           // Randomly pick a set of consecutive loops to reorder
-          int index = rand() % (int)all_nested_loops.size();
+          int index = std::rand() % (int)all_nested_loops.size();
           auto nested_loops = all_nested_loops.at(index);
 
           // Create a random permutation for reordering
@@ -483,12 +483,12 @@ void loopnestRandomization(int64_t seed, LoopNest& l) {
             break;
           }
 
-          int index = rand() % (int)all_nested_loops.size();
+          int index = std::rand() % (int)all_nested_loops.size();
           auto const& nested_loops = all_nested_loops.at(index);
           if (nested_loops.size() < 2) {
             break;
           }
-          int loop_number = rand() % ((int)nested_loops.size() - 1);
+          int loop_number = std::rand() % ((int)nested_loops.size() - 1);
           auto x_loop = nested_loops.at(loop_number);
           auto y_loop = nested_loops.at(loop_number + 1);
 
@@ -557,7 +557,7 @@ void loopnestRandomization(int64_t seed, LoopNest& l) {
           }
 
           // Randomly pick a set of consecutive loops to flatten
-          int index = rand() % (int)all_nested_loops.size();
+          int index = std::rand() % (int)all_nested_loops.size();
           auto const& nested_loops = all_nested_loops.at(index);
 
           // Generate a good history message

@@ -349,3 +349,5 @@ void performTensorExprFusion(
 }
 
 } // namespace torch::jit
+
+#undef REQ

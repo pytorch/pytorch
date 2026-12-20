@@ -16,7 +16,7 @@ namespace c10d {
 
 namespace {
 
-std::atomic<int64_t> next_hook_id{0x4845414c /* 'HEAL' */};
+std::atomic<int64_t> next_health_hook_id{0x4845414c /* 'HEAL' */};
 
 } // namespace
 
@@ -31,7 +31,8 @@ void HealthCheckHook::attach(const c10::intrusive_ptr<ProcessGroup>& pg) {
     }
     auto hook = std::shared_ptr<HealthCheckHook>(
         new HealthCheckHook(backend->getBackendName()));
-    backend->registerAbortHook(next_hook_id++, [hook]() { hook->onAbort(); });
+    backend->registerAbortHook(
+        next_health_hook_id++, [hook]() { hook->onAbort(); });
   }
 }
 

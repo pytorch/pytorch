@@ -21,6 +21,7 @@
 #include <torch/csrc/jit/passes/graph_rewrite_helper.h>
 #include <torch/csrc/jit/passes/peephole.h>
 #include <torch/csrc/jit/passes/remove_mutation.h>
+#include <torch/csrc/jit/passes/utils/optimization_utils.h>
 #include <torch/csrc/jit/passes/utils/subgraph_utils.h>
 #include <torch/csrc/jit/runtime/custom_operator.h>
 #include <torch/csrc/jit/runtime/operator_options.h>
@@ -52,12 +53,8 @@ using Tensor = at::Tensor;
 
 namespace {
 
-c10::AliasAnalysisKind aliasAnalysisFromSchema() {
-  return AliasAnalysisKind::FROM_SCHEMA;
-}
-
-using ValueSet = std::unordered_set<Value*>;
-using ValueSetPtr = std::shared_ptr<std::unordered_set<Value*>>;
+using MutableValueSet = std::unordered_set<Value*>;
+using MutableValueSetPtr = std::shared_ptr<std::unordered_set<Value*>>;
 
 Node* getLastUse(Value* v) {
   auto last_use_node = v->node();
@@ -70,7 +67,7 @@ Node* getLastUse(Value* v) {
 }
 
 void merge_sets(
-    std::unordered_map<Value*, ValueSetPtr>& alias_mapping,
+    std::unordered_map<Value*, MutableValueSetPtr>& alias_mapping,
     Value* existing,
     Value* new_v) {
   if (alias_mapping[existing] == alias_mapping[new_v]) {
@@ -113,9 +110,9 @@ void InplaceMKLDNNSubgraph(const std::shared_ptr<Graph>& graph) {
   auto aliasDb = std::make_unique<AliasDb>(graph);
 
   // map from Value to its Aliasing Set
-  std::unordered_map<Value*, ValueSetPtr> alias_mapping;
-  ValueSet set;
-  ValueSetPtr input_set = std::make_shared<ValueSet>(set);
+  std::unordered_map<Value*, MutableValueSetPtr> alias_mapping;
+  MutableValueSet set;
+  MutableValueSetPtr input_set = std::make_shared<MutableValueSet>(set);
   for (Value* v : graph->inputs()) {
     if (v->type()->cast<TensorType>()) {
       input_set->insert(v);
@@ -133,7 +130,7 @@ void InplaceMKLDNNSubgraph(const std::shared_ptr<Graph>& graph) {
       }
 
       std::unordered_set<Value*> new_set = {output};
-      alias_mapping[output] = std::make_shared<ValueSet>(new_set);
+      alias_mapping[output] = std::make_shared<MutableValueSet>(new_set);
       for (Value* input : n->inputs()) {
         if (aliasDb->mayAlias(input, output)) {
           merge_sets(alias_mapping, input, output);
@@ -145,7 +142,7 @@ void InplaceMKLDNNSubgraph(const std::shared_ptr<Graph>& graph) {
   // CALCULATE ALIASING SET LIVENESS
 
   // map from aliased set -> last use of set
-  std::unordered_map<ValueSetPtr, Node*> set_liveness;
+  std::unordered_map<MutableValueSetPtr, Node*> set_liveness;
   for (auto& set : alias_mapping) {
     if (set_liveness.count(set.second)) {
       continue;
@@ -819,15 +816,6 @@ void ComputeSubgraphInMKLDNN(Node* subgraph_node) {
       }
     }
   }
-}
-
-bool nonConstantParameters(Node* n) {
-  for (size_t i = 1; i < n->inputs().size(); i++) {
-    if (n->inputs().at(i)->node()->kind() != prim::Constant) {
-      return true;
-    }
-  }
-  return false;
 }
 
 bool frozenMkldnnCompatibleLinearNode(Node* n) {

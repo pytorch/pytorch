@@ -45,7 +45,7 @@ void initONNXBindings(PyObject* module) {
           ::torch::wrap_pybind_function(
               [](std::shared_ptr<Graph>& graph,
                  const std::vector<at::Tensor>& tensors,
-                 const python::IODescriptor& desc,
+                 const torch::jit::python::IODescriptor& desc,
                  bool onnx_shape_inference,
                  bool is_script,
                  int opset_version) {

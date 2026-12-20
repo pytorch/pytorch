@@ -10,7 +10,9 @@
 
 namespace torch::jit {
 
-static std::optional<size_t> normalizeIndex(int64_t index, size_t len) {
+static std::optional<size_t> normalizeListIdiomIndex(
+    int64_t index,
+    size_t len) {
   if (index < 0) {
     index = index + len;
   }
@@ -260,7 +262,8 @@ struct PeepholeOptimizeListIdiomsImpl {
       } else if (node->kind() == aten::__getitem__) {
         if (auto index = toIValue(node->input(1))) {
           size_t list_size = list_creation_node->inputs().size();
-          if (auto norm_index = normalizeIndex(index->toInt(), list_size)) {
+          if (auto norm_index =
+                  normalizeListIdiomIndex(index->toInt(), list_size)) {
             node->output()->replaceAllUsesWith(
                 list_creation_node->input(*norm_index));
             changed = true;

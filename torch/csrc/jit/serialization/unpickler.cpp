@@ -180,7 +180,7 @@ void restoreAccurateTypeTags(const IValue& root, const TypePtr& type_tag) {
 
 namespace {
 template <typename T>
-bool is(const Type& type) {
+bool isTypeOrDynamic(const Type& type) {
   if (type.kind() == T::Kind) {
     return true;
   }
@@ -194,11 +194,11 @@ bool is(const Type& type) {
 static void restoreContainerTypeTags(
     const IValue& ivalue,
     const TypePtr& type) {
-  if (is<DictType>(*type)) {
+  if (isTypeOrDynamic<DictType>(*type)) {
     auto dict = ivalue.toGenericDict();
     dict.unsafeSetKeyType(type->containedType(0));
     dict.unsafeSetValueType(type->containedType(1));
-  } else if (is<ListType>(*type)) {
+  } else if (isTypeOrDynamic<ListType>(*type)) {
     ivalue.toList().unsafeSetElementType(type->containedType(0));
   } else {
     TORCH_CHECK(

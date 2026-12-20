@@ -1,3 +1,5 @@
+#pragma once
+
 #include <nlohmann/json.hpp>
 
 #include <c10/util/WaitCounter.h>

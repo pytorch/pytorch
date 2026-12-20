@@ -919,7 +919,7 @@ void initPythonIRBindings(PyObject* module_) {
           "with_device",
           [](Type& t, py::object device) -> py::object {
             at::Device c_device =
-                python::detail::py_object_to_device(std::move(device));
+                torch::python::detail::py_object_to_device(std::move(device));
             if (auto ptt = t.expect<TensorType>()) {
               return py::cast(ptt->withDevice(c_device));
             }
@@ -941,7 +941,7 @@ void initPythonIRBindings(PyObject* module_) {
           "with_dtype",
           [](Type& t, py::object dtype) -> py::object {
             at::ScalarType scalar_type =
-                python::detail::py_object_to_dtype(std::move(dtype));
+                torch::python::detail::py_object_to_dtype(std::move(dtype));
 
             if (auto ptt = t.expect<TensorType>()) {
               // auto scalar_type = dtype->scalar_type;

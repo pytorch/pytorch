@@ -15,7 +15,7 @@ namespace torch::jit {
 
 namespace {
 
-void insertPrePackedLinearOp(std::shared_ptr<Graph>& graph) {
+void metalInsertPrePackedLinearOp(std::shared_ptr<Graph>& graph) {
   // fuse decomposed linear into aten::linear
   FuseLinear(graph);
 
@@ -36,7 +36,7 @@ void insertPrePackedLinearOp(std::shared_ptr<Graph>& graph) {
   linear_rewriter.runOnGraph(graph);
 }
 
-void insertPrePackedConv2dOp(std::shared_ptr<Graph>& graph) {
+void metalInsertPrePackedConv2dOp(std::shared_ptr<Graph>& graph) {
   graph_rewrite_helper::replaceConvolutionWithAtenConv(graph);
 
   std::string conv_2d_pattern = R"(
@@ -60,7 +60,7 @@ void insertPrePackedConv2dOp(std::shared_ptr<Graph>& graph) {
   rewriter.runOnGraph(graph);
 }
 
-void fuseReluWithPackedOps(std::shared_ptr<Graph>& graph) {
+void metalFuseReluWithPackedOps(std::shared_ptr<Graph>& graph) {
   SubgraphRewriter rewriter;
 
   std::string linear_prepack_run_relu_fused = R"(
@@ -133,7 +133,7 @@ void fuseReluWithPackedOps(std::shared_ptr<Graph>& graph) {
   rewriter.runOnGraph(graph, torch::jit::graph_rewrite_helper::isClampFusable);
 }
 
-void fuseHardtanhWithPackedOps(std::shared_ptr<Graph>& graph) {
+void metalFuseHardtanhWithPackedOps(std::shared_ptr<Graph>& graph) {
   SubgraphRewriter rewriter;
 
   std::string linear_prepack_run_hardtanh_fused = R"(
@@ -205,8 +205,8 @@ void fuseHardtanhWithPackedOps(std::shared_ptr<Graph>& graph) {
 } // namespace
 
 void metalInsertPrePackedOps(std::shared_ptr<Graph>& graph) {
-  insertPrePackedLinearOp(graph);
-  insertPrePackedConv2dOp(graph);
+  metalInsertPrePackedLinearOp(graph);
+  metalInsertPrePackedConv2dOp(graph);
 }
 
 void metalInsertPrePackedOps(script::Module& module) {
@@ -231,8 +231,8 @@ void metalFoldPrePackingOps(script::Module& m) {
 
 void metalFusePrePackedConvWithClamp(script::Module& module) {
   auto graph = module.get_method("forward").graph();
-  fuseReluWithPackedOps(graph);
-  fuseHardtanhWithPackedOps(graph);
+  metalFuseReluWithPackedOps(graph);
+  metalFuseHardtanhWithPackedOps(graph);
 }
 
 static void metalRemoveMutation(script::Module& module) {

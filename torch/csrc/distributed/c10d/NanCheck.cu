@@ -258,3 +258,6 @@ TORCH_LIBRARY_IMPL(c10d, CUDA, m) {
 
 } // namespace
 } // namespace c10d
+
+#undef UNROLL
+#undef ALIGN_UP

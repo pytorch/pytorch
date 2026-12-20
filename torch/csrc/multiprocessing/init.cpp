@@ -81,3 +81,5 @@ const PyMethodDef* python_functions() {
 }
 
 } // namespace torch::multiprocessing
+
+#undef SYSASSERT
