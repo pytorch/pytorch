@@ -5940,6 +5940,23 @@ def forward(self, L_x_ : torch.Tensor, s77 : torch.SymInt, s27 : torch.SymInt):
         self.assertEqual(opt_fn(x, Child()), (x + 1, "parent"))
         self.assertEqual(cnt.frame_count, 2)
 
+    def test_super_falsy_attribute(self):
+        # A base class attribute that is falsy is still found by the MRO walk.
+        class Parent:
+            flag = 0
+            empty = None
+
+        class Child(Parent):
+            def read(self):
+                return super().flag, super().empty
+
+        def fn(x, c):
+            return x + 1, c.read(), Child().read()
+
+        args = (torch.ones(1), Child())
+        opt_fn = torch.compile(fn, backend="eager", fullgraph=True)
+        self.assertEqual(opt_fn(*args), fn(*args))
+
     def test_super_classmethod_plain_function(self):
         class Parent:
             def greet(*args):
