@@ -100,7 +100,7 @@ Tensor new_with_mkldnn_memory(mkldnn::MkldnnMemory&& it, std::optional<ScalarTyp
   IDeepTensorWrapperPtr handle = c10::make_intrusive<IDeepTensorWrapper>(std::move(it));
   caffe2::TypeMeta dtype_ = scalarTypeToTypeMeta(dtype_or_default(dtype));
   Device device_ = device_or_default(device);
-  return detail::make_tensor<MKLDNNTensorImpl>(
+  return at::detail::make_tensor<MKLDNNTensorImpl>(
     DispatchKeySet(DispatchKey::MkldnnCPU),
     dtype_, device_, handle,
     std::vector<int64_t>(dims.begin(), dims.end()));

@@ -74,7 +74,7 @@ Tensor linear_hack(const Tensor& input, const Tensor& weight, const std::optiona
   return output;
 }
 
-inline at::Tensor apply_loss_reduction(const at::Tensor& unreduced, int64_t reduction) {
+inline at::Tensor apply_loss_reduction_hack(const at::Tensor& unreduced, int64_t reduction) {
   if (reduction == at::Reduction::Mean) {
     return unreduced.mean();
   } else if (reduction == at::Reduction::Sum) {
@@ -108,7 +108,7 @@ Tensor binary_cross_entropy_with_logits_hack(
     loss = loss * weight;
   }
 
-  return apply_loss_reduction(loss, reduction);
+  return apply_loss_reduction_hack(loss, reduction);
 }
 
 Tensor trace_backward_decomp(const Tensor& grad, c10::SymIntArrayRef sizes) {
@@ -274,3 +274,5 @@ TORCH_LIBRARY_IMPL(aten, FuncTorchDynamicLayerFrontMode, m) {
 }
 
 } // namespace at::functorch
+
+#undef ALIAS_SPECIALIZATION

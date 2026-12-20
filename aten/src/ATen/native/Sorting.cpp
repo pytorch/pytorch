@@ -637,7 +637,7 @@ std::tuple<Tensor&, Tensor&> kthvalue_out_impl_cpu(
       }
     };
 
-    int64_t grain_size = internal::GRAIN_SIZE / std::max(int64_t{1}, sizes[dim]);
+    int64_t grain_size = at::internal::GRAIN_SIZE / std::max(int64_t{1}, sizes[dim]);
     iter.for_each(loop, /*grain_size=*/grain_size);
   });
 
@@ -747,7 +747,7 @@ std::tuple<Tensor&, Tensor&> median_with_indices_impl(
         *indp = *nth;
       }
     };
-    int64_t grain_size = internal::GRAIN_SIZE / std::max(int64_t{1}, sizes[dim]);
+    int64_t grain_size = at::internal::GRAIN_SIZE / std::max(int64_t{1}, sizes[dim]);
     iter.for_each(loop, /*grain_size=*/grain_size);
   });
 

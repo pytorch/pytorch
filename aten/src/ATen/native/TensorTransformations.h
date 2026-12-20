@@ -1,3 +1,5 @@
+#pragma once
+
 #include <ATen/core/Tensor.h>
 
 #ifndef AT_PER_OPERATOR_HEADERS
@@ -17,7 +19,7 @@ static inline Tensor roll_common(
   TORCH_CHECK(!shifts.empty(), "`shifts` required");
   if (dims.empty() && shifts.size() == 1) {
     auto flattened = self.contiguous().view(self.numel());
-    return roll(flattened, shifts[0], 0).view(self.sizes());
+    return at::roll(flattened, shifts[0], 0).view(self.sizes());
   }
   TORCH_CHECK(
       shifts.size() == dims.size(),
@@ -28,7 +30,7 @@ static inline Tensor roll_common(
   AT_ASSERT(dims.size() > 1);
   auto tail_shifts = shifts.slice(1);
   auto tail_dims = dims.slice(1);
-  auto first_dim_rolled = roll(self, shifts[0], dims[0]);
+  auto first_dim_rolled = at::roll(self, shifts[0], dims[0]);
   return at::roll(first_dim_rolled, tail_shifts, tail_dims);
 }
 

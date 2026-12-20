@@ -74,7 +74,7 @@ smooth_l1_loss_batch_rule(const at::Tensor& self, std::optional<int64_t> self_bd
                                 });
 }
 
-static Tensor apply_loss_reduction(const at::Tensor& unreduced, int64_t reduction) {
+static Tensor apply_batched_loss_reduction(const at::Tensor& unreduced, int64_t reduction) {
   if (reduction == at::Reduction::Mean) {
     return unreduced.mean();
   } else if (reduction == at::Reduction::Sum) {
@@ -117,7 +117,7 @@ static Tensor binary_cross_entropy_plumbing(
   if (weight.has_value() && weight->defined()) {
     result = result * weight.value();
   }
-  return apply_loss_reduction(result, reduction);
+  return apply_batched_loss_reduction(result, reduction);
 }
 
 static Tensor binary_cross_entropy_backward_plumbing(

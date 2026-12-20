@@ -57,7 +57,10 @@ static void two_pass_reduction(TensorIteratorBase& iter, loop2d_t loop) {
   TORCH_INTERNAL_ASSERT(first_reduce.output(0).is_alias_of(buffer_0));
 
   at::parallel_for(
-      0, iter.numel(), internal::GRAIN_SIZE, [&](int64_t begin, int64_t end) {
+      0,
+      iter.numel(),
+      at::internal::GRAIN_SIZE,
+      [&](int64_t begin, int64_t end) {
         const auto thread_num = at::get_thread_num();
         auto shape = first_reduce.shape();
         auto strides = first_reduce.get_strides();

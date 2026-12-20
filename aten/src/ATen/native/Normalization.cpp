@@ -62,7 +62,7 @@
 #include <utility>
 #include <vector>
 
-static constexpr int MIOPEN_DIM_MAX = 5;
+static constexpr int MIOPEN_BATCH_NORM_DIM_MAX = 5;
 
 namespace at::meta {
 
@@ -512,9 +512,9 @@ BatchNormBackend _select_batch_norm_backend(
       && (input.dim() >= 3)
       && ((input.sym_size(0) <= 880801 && training) // spatial, training
           ||(input.sym_size(0) <= 65535 && !training)) //spatial, eval
-      && detail::getCUDAHooks().compiledWithCuDNN()
-      && eps >= detail::getCUDAHooks().batchnormMinEpsilonCuDNN()
-      && cudnn_enabled && detail::getCUDAHooks().versionCuDNN() >= 5110L
+      && at::detail::getCUDAHooks().compiledWithCuDNN()
+      && eps >= at::detail::getCUDAHooks().batchnormMinEpsilonCuDNN()
+      && cudnn_enabled && at::detail::getCUDAHooks().versionCuDNN() >= 5110L
       && input.sym_numel() < std::numeric_limits<std::int32_t>::max() // some cuDNN kernels have 32-bit indexing limitations
   ) {
     return BatchNormBackend::Cudnn;
@@ -524,16 +524,16 @@ BatchNormBackend _select_batch_norm_backend(
   // See https://github.com/pytorch/pytorch/issues/64427.
   // non static variable is used to be able to change environment variable in runtime for testing
   // enabled by default for ROCm >= 7.0.0 with miopen 3.5
-  int miopen_version = detail::getCUDAHooks().compiledWithMIOpen() ? detail::getCUDAHooks().versionMIOpen() : 0;
+  int miopen_version = at::detail::getCUDAHooks().compiledWithMIOpen() ? at::detail::getCUDAHooks().versionMIOpen() : 0;
   bool is_miopen_3_4 = miopen_version >= 30400;  // ROCm 6.4
   bool is_miopen_3_5 = miopen_version >= 30500;  // ROCm 7.0
   bool PYTORCH_MIOPEN_SUGGEST_NHWC_BATCHNORM = c10::utils::check_env("PYTORCH_MIOPEN_SUGGEST_NHWC_BATCHNORM").value_or(is_miopen_3_5);
 
   if (
-      detail::getCUDAHooks().compiledWithMIOpen()
+      at::detail::getCUDAHooks().compiledWithMIOpen()
       && cudnn_enabled
       && input.is_cuda()
-      && input.dim() <= MIOPEN_DIM_MAX
+      && input.dim() <= MIOPEN_BATCH_NORM_DIM_MAX
       && input.dim() >= 3
       && input.scalar_type() != at::kDouble
       && (is_miopen_3_4 || input.scalar_type() != at::kBFloat16)

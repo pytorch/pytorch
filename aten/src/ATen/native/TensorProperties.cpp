@@ -109,7 +109,7 @@ bool cudnn_is_acceptable(const TensorBase& self) {
     return false;
   if (!self.is_cuda())
     return false;
-  if (!detail::getCUDAHooks().compiledWithCuDNN())
+  if (!at::detail::getCUDAHooks().compiledWithCuDNN())
     return false;
   // cuDNN functions like grid_sampler returns CUDNN_STATUS_BAD_PARAM on empty
   // tensors. Maybe some cuDNN functions actually support empty tensors, but

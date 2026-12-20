@@ -28,7 +28,7 @@ struct inner_product_forward_params {
 std::pair<
     dnnl::inner_product_forward::primitive_desc,
     dnnl::inner_product_forward>
-get_primitive_desc(
+get_inner_product_primitive_desc(
     const MkldnnMemory::desc& src_desc,
     const MkldnnMemory::desc& weights_desc,
     const MkldnnMemory::desc& dst_desc,
@@ -48,7 +48,7 @@ get_primitive_desc(
   return std::make_pair(pd, dnnl::inner_product_forward(pd));
 }
 #else
-dnnl::inner_product_forward::primitive_desc get_primitive_desc(
+dnnl::inner_product_forward::primitive_desc get_inner_product_primitive_desc(
     const MkldnnMemory::desc& src_desc,
     const MkldnnMemory::desc& weights_desc,
     const MkldnnMemory::desc& dst_desc,
@@ -176,7 +176,7 @@ void do_prepare_(
   op_attr.set_scratchpad_mode(dnnl::scratchpad_mode::user);
 
 #ifdef __aarch64__
-  auto pd_pair = get_primitive_desc(
+  auto pd_pair = get_inner_product_primitive_desc(
       src_desc,
       weights_desc,
       dst_desc,
@@ -187,7 +187,7 @@ void do_prepare_(
   param.pd = std::move(pd_pair.first);
   param.primitive = std::move(pd_pair.second);
 #else
-  param.pd = get_primitive_desc(
+  param.pd = get_inner_product_primitive_desc(
       src_desc,
       weights_desc,
       dst_desc,
@@ -416,7 +416,7 @@ void backward_weights_compute_impl(
   Attr op_attr;
   op_attr.set_scratchpad_mode(dnnl::scratchpad_mode::user);
 
-  auto forward_hints = get_primitive_desc(
+  auto forward_hints = get_inner_product_primitive_desc(
       src_desc,
       weights_desc,
       diff_dst_desc,
@@ -626,7 +626,7 @@ void inner_product_backward_data(
   Attr op_attr;
   op_attr.set_scratchpad_mode(dnnl::scratchpad_mode::user);
 
-  auto forward_hints = get_primitive_desc(
+  auto forward_hints = get_inner_product_primitive_desc(
       diff_src_desc,
       weights_desc,
       diff_dst_desc,

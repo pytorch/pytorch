@@ -17,7 +17,7 @@ namespace {
 // Ported from ideep::convolution_transpose_forward::get_primitive_desc. The
 // descriptor comes from the primitive cache in detail/PrimitiveCache.h.
 template <bool with_bias>
-dnnl::deconvolution_forward::primitive_desc get_primitive_desc(
+dnnl::deconvolution_forward::primitive_desc get_deconv_primitive_desc(
     const MkldnnMemory::desc& src_desc,
     const MkldnnMemory::desc& weights_desc,
     const MkldnnMemory::desc& bias_desc,
@@ -144,7 +144,7 @@ void do_prepare(
       bias_desc,
       dst_desc);
 
-  param.pd = get_primitive_desc<with_bias>(
+  param.pd = get_deconv_primitive_desc<with_bias>(
       src_desc,
       weights_desc,
       bias_desc,
@@ -222,7 +222,7 @@ void do_prepare(
       bias_desc,
       dst_desc);
 
-  param.pd = get_primitive_desc<with_bias>(
+  param.pd = get_deconv_primitive_desc<with_bias>(
       src_desc,
       weights_desc,
       bias_desc,
@@ -473,7 +473,7 @@ void backward_weights_compute_impl(
   auto op_attr = attr;
   op_attr.set_scratchpad_mode(dnnl::scratchpad_mode::user);
 
-  auto forward_hints = get_primitive_desc<with_diff_bias>(
+  auto forward_hints = get_deconv_primitive_desc<with_diff_bias>(
       src_desc,
       diff_weights_desc,
       diff_bias_desc,
@@ -890,7 +890,7 @@ MkldnnMemory::desc convolution_transpose_forward_expected_weights_desc(
   MkldnnMemory::desc src_desc(x_dims, x_dtype);
   MkldnnMemory::desc dst_desc(y_dims, y_dtype);
 
-  auto pd = get_primitive_desc</*with_bias=*/false>(
+  auto pd = get_deconv_primitive_desc</*with_bias=*/false>(
       src_desc,
       weights_desc,
       MkldnnMemory::desc(),
@@ -970,7 +970,7 @@ void convolution_transpose_backward_data_compute_v3(
   auto op_attr = attr;
   op_attr.set_scratchpad_mode(dnnl::scratchpad_mode::user);
 
-  auto forward_hints = get_primitive_desc</*with_bias=*/false>(
+  auto forward_hints = get_deconv_primitive_desc</*with_bias=*/false>(
       diff_src_desc,
       weights_desc,
       MkldnnMemory::desc(),

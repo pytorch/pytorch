@@ -428,7 +428,8 @@ Tensor& zero_sparse_csr_(Tensor& self) {
 
 #define CREATE_UNARY_UFUNC_FUNCTIONAL(op_name)                 \
   Tensor op_name##_sparse_csr(const Tensor& self) {            \
-    return get_result_tensor_for_unary_op(&at::op_name, self); \
+    return get_result_tensor_for_unary_op(                     \
+        [](const Tensor& t) { return at::op_name(t); }, self); \
   }
 
 #define CREATE_UNARY_UFUNC_INPLACE(op_name)             \
@@ -566,7 +567,7 @@ template <typename scalar_t>
         }
         const int64_t work_per_row = avg_nnz_per_row * dim_k;
         const int64_t grain = std::max<int64_t>(
-            1, internal::GRAIN_SIZE / std::max<int64_t>(1, work_per_row));
+            1, at::internal::GRAIN_SIZE / std::max<int64_t>(1, work_per_row));
         const bool contiguous_inner_loop = dense_stride1 == 1 && r_stride1 == 1;
 
         at::parallel_for(
@@ -1224,7 +1225,7 @@ Tensor reduce_sparse_csr_dim1_cpu_template(const Tensor& sparse, ReductionOp rop
     at::parallel_for(
         0,
         nrows,
-        internal::GRAIN_SIZE,
+        at::internal::GRAIN_SIZE,
         [&](int64_t irow_start, int64_t irow_end) {
             index_t i_end = crow_indices_ptr[irow_start];
             for (index_t h = irow_start; h < irow_end; ++h) {
@@ -1277,7 +1278,7 @@ In [4]: %timeit torch.sum(t.values())
   acc_t value = at::parallel_reduce(
                                        0,
                                        numel,
-                                       internal::GRAIN_SIZE,
+                                       at::internal::GRAIN_SIZE,
                                        rop.identity(),
                                        [&](int64_t i_start, int64_t i_end, scalar_t identity) {
                                          acc_t res = acc_t(identity);

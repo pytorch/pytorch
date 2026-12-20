@@ -476,8 +476,6 @@ TORCH_LIBRARY_IMPL(aten, FuncTorchBatched, m) {
   VMAP_SUPPORT(op, BINARY_POINTWISE_BATCH_RULE(ATEN_FN(op)));
 #define UNARY_POINTWISE2(op, overload) \
   VMAP_SUPPORT2(op, overload, BASIC_UNARY_BATCH_RULE(ATEN_FN2(op, overload)));
-#define UNARY_POINTWISE(op) \
-  VMAP_SUPPORT(op, BASIC_UNARY_BATCH_RULE(ATEN_FN(op)));
 #define UNARY_SCALAR_POINTWISE2(op, overload) \
   VMAP_SUPPORT(op, overload, SCALAR_UNARY_BATCH_RULE(ATEN_FN2(op, overload)));
 
@@ -649,7 +647,6 @@ TORCH_LIBRARY_IMPL(aten, FuncTorchBatched, m) {
 #undef BINARY_POINTWISE2
 #undef BINARY_POINTWISE
 #undef UNARY_POINTWISE2
-#undef UNARY_POINTWISE
 #undef UNARY_SCALAR_POINTWISE2
 #undef BINARY_SCALAR_3
 
@@ -663,7 +660,6 @@ TORCH_LIBRARY_IMPL(aten, FuncTorchBatched, m) {
   LOGICAL_COMPARISON_POINTWISE(logical_or);
   LOGICAL_COMPARISON_POINTWISE(logical_xor);
 
-#undef SINGLE_ARG
 #undef LOGICAL_COMPARISON_POINTWISE
   VMAP_SUPPORT(masked_select, masked_select_batch_rule);
   VMAP_SUPPORT(masked_select_backward, masked_select_backward_batch_rule);

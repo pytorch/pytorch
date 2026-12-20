@@ -174,10 +174,8 @@ TORCH_LIBRARY_IMPL(aten, FuncTorchBatched, m) {
   // This is special because this op doesn't return anything
   m.impl("_assert_tensor_metadata", native::_assert_tensor_metadata);
 
-#undef UNARY_POINTWISE
 #undef UNARY_POINTWISE_ALL
 
 }
 
-#undef INVOKE
 } // namespace at::functorch

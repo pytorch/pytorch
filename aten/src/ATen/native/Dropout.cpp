@@ -194,3 +194,5 @@ Tensor& feature_alpha_dropout_(Tensor& input, double p, bool train) {
 }
 
 } // namespace at::native
+
+#undef ALIAS_SPECIALIZATION

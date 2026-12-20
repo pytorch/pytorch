@@ -63,7 +63,7 @@ Tensor _pin_memory(const Tensor& self, std::optional<c10::Device> device) {
       at::globalContext().getPinnedMemoryAllocator();
   auto storage = Storage(
       Storage::use_byte_size_t(),
-      detail::computeStorageNbytes(
+      at::detail::computeStorageNbytes(
           self.sizes(), self.strides(), self.dtype().itemsize()),
       allocator,
       /*resizable=*/false);
