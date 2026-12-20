@@ -90,6 +90,7 @@ from torch.utils._sympy.functions import (
 )
 from torch.utils._sympy.symbol import SymT
 from torch.utils._sympy.value_ranges import bound_sympy, ValueRanges
+from torch.utils._triton import get_triton_version
 
 from . import config, dependencies
 from .codegen.common import (
@@ -159,16 +160,6 @@ if TYPE_CHECKING:
 
 else:
     CUTLASSTemplate: TypeAlias = object
-
-
-try:
-    import triton
-
-    triton_version = triton.__version__
-    has_triton = True
-except ImportError:
-    triton_version = None
-    has_triton = False
 
 
 _P = ParamSpec("_P")
@@ -3707,8 +3698,7 @@ class Scan(Loops):
         scan_type = Scan
         if num_splits > 1:
             triton_supports_split = (
-                # pyrefly: ignore [unsupported-operation]
-                torch.version.hip is None or (has_triton and triton_version >= "3.3.0")
+                torch.version.hip is None or get_triton_version() >= (3, 3)
             )
             supports_split = (
                 triton_supports_split

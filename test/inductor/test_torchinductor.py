@@ -25360,6 +25360,32 @@ if RUN_GPU:
             self.assertIn("reduction_hint=ReductionHint.OUTER", " ".join(code))
 
         @unittest.skipIf(
+            not TEST_WITH_ROCM, "the split scan Triton version check is ROCm-only"
+        )
+        @parametrize(
+            "version,split", [("3.2.0", False), ("3.3.0", True), ("3.10.0", True)]
+        )
+        @config.patch(fx_graph_cache=False)
+        def test_split_scan_triton_version(self, version, split):
+            # On ROCm, split scan needs Triton >= 3.3. As strings, "3.10.0" < "3.3.0".
+            import triton
+
+            from torch._inductor.utils import get_code
+            from torch.utils._triton import get_triton_version
+
+            def fn(x):
+                return x.cumsum(1)
+
+            x = torch.randn(4, 1 << 18, device=GPU_TYPE)
+            get_triton_version.cache_clear()
+            self.addCleanup(get_triton_version.cache_clear)
+            # Only generate the code: no kernel is compiled or launched while
+            # the Triton version is patched.
+            with patch.object(triton, "__version__", version):
+                code = "\n".join(get_code(torch.compile(fn), x))
+            self.assertEqual("exclusive_scan_decoupled_lookback" in code, split)
+
+        @unittest.skipIf(
             GPU_TYPE != "cuda" or torch.version.hip is not None,
             "the small-k topk decomposition is CUDA-only",
         )
