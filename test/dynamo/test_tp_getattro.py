@@ -547,6 +547,71 @@ class TpGetattroTests(torch._dynamo.test_case.TestCase):
         with self.assertRaises(AttributeError):
             torch.compile(fn, backend="eager")(MyObj())
 
+    def test_object_getattribute_skips_getattr(self):
+        # object.__getattribute__ is PyObject_GenericGetAttr: a miss raises
+        # AttributeError(name=, obj=) and never falls back to __getattr__.
+        class Plain:
+            pass
+
+        class WithGetattr:
+            def __getattr__(self, name):
+                return 42
+
+            @property
+            def prop(self):
+                raise AttributeError("from prop")
+
+            def via_super(self, name):
+                return super().__getattribute__(name)
+
+        def fn(x, plain, obj):
+            out = []
+            for target, call in (
+                (plain, lambda: object.__getattribute__(plain, "missing")),
+                (obj, lambda: object.__getattribute__(obj, "missing")),
+                (obj, lambda: object.__getattribute__(obj, "prop")),
+                (obj, lambda: obj.via_super("missing")),
+            ):
+                try:
+                    out.append(call())
+                except AttributeError as e:
+                    out.append((str(e), e.name, e.obj is target))
+            return x + 1, out, obj.missing
+
+        x = torch.ones(1)
+        args = (x, Plain(), WithGetattr())
+        self.assertEqual(
+            torch.compile(fn, backend="eager", fullgraph=True)(*args), fn(*args)
+        )
+
+    def test_getattribute_attribute_error_goes_to_getattr(self):
+        # slot_tp_getattr_hook: an AttributeError raised by __getattribute__ is
+        # final without __getattr__ and goes straight to __getattr__ with it;
+        # the generic lookup that would find x in __dict__ does not run again.
+        class Hidden:
+            def __getattribute__(self, name):
+                if name == "x":
+                    raise AttributeError("hidden")
+                return object.__getattribute__(self, name)
+
+        class HiddenWithGetattr(Hidden):
+            def __getattr__(self, name):
+                return "fallback"
+
+        def fn(x, a, b):
+            try:
+                a.x
+            except AttributeError as e:
+                msg = str(e)
+            return x + 1, msg, b.x
+
+        a, b = Hidden(), HiddenWithGetattr()
+        object.__setattr__(a, "x", 1)
+        object.__setattr__(b, "x", 1)
+        args = (torch.ones(1), a, b)
+        opt_fn = torch.compile(fn, backend="eager", fullgraph=True)
+        self.assertEqual(opt_fn(*args), fn(*args))
+
     # --- Sparse tensor blocking ---
 
     def test_sparse_tensor_attr_access_graph_breaks(self):
