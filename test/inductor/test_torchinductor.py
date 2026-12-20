@@ -21751,6 +21751,35 @@ def forward(self, arg0_1: "Sym(s77)", arg1_1: "Sym(s27)", arg2_1: "Sym(s53)", ar
         compiled_result = fn(self_tensor, tensor1, tensor2)
         self.assertEqual(eager_result, compiled_result, atol=atol, rtol=rtol)
 
+        # Test value=-1, which should also use one FMA
+        eager_result_neg = torch.addcmul(self_tensor, tensor1, tensor2, value=-1)
+
+        @torch.compile(fullgraph=True)
+        def fn_neg(s, t1, t2):
+            return torch.addcmul(s, t1, t2, value=-1)
+
+        self.assertEqual(
+            eager_result_neg,
+            fn_neg(self_tensor, tensor1, tensor2),
+            atol=atol,
+            rtol=rtol,
+        )
+
+        # The in-place form goes through Dynamo's decomposition, not the
+        # Inductor lowering above.
+        with torch._dynamo.config.patch(enable_dynamo_decompositions=True):
+
+            @torch.compile(fullgraph=True)
+            def fn_neg_inplace(s, t1, t2):
+                return s.addcmul_(t1, t2, value=-1)
+
+            self.assertEqual(
+                eager_result_neg,
+                fn_neg_inplace(self_tensor.clone(), tensor1, tensor2),
+                atol=atol,
+                rtol=rtol,
+            )
+
         # Test value != 1
         eager_result2 = torch.addcmul(self_tensor, tensor1, tensor2, value=2.5)
 
@@ -22975,6 +23004,29 @@ if RUN_CPU:
 
             _, code_vec = run_and_get_cpp_code(opt_f, x_vec)
             FileCheck().check_not(".abs()").run(code_vec)
+
+        # Pallas emits JAX rather than C++ and has an unfused fma override.
+        @xfail_if_pallas
+        def test_addcmul_fma_bitwise_equal(self):
+            from torch._inductor.utils import run_and_get_cpp_code
+            from torch.testing import FileCheck
+
+            torch.manual_seed(0)
+            tensors = [torch.randn(8192) for _ in range(3)]
+            for value in (1.0, -1.0, 2.5, 0.37):
+
+                def fn(s, t1, t2, value=value):
+                    return torch.addcmul(s, t1, t2, value=value)
+
+                out, code = run_and_get_cpp_code(
+                    torch.compile(fn, fullgraph=True), *tensors
+                )
+                self.assertEqual(fn(*tensors), out, atol=0, rtol=0)
+                FileCheck().check_regex(r"(fmadd|std::fma)\(").check_not(
+                    "tmpbuf_out"
+                ).run(code)
+
+        test_addcmul_fma_bitwise_equal._expected_failure_halide = True
 
     copy_tests(CommonTemplate, CpuTests, "cpu")
 
@@ -25137,6 +25189,19 @@ if RUN_GPU:
             result, code = run_and_get_code(torch.compile(fn), inp)
             self.assertIn("0x80000000", code[0])
             torch.testing.assert_close(result, fn(inp))
+
+        @torch._inductor.config.patch(
+            {"triton.tile_reductions": True, "triton.coalesce_tiling_analysis": False}
+        )
+        @parametrize("dynamic", (False, True))
+        def test_tiled_reduction_keeps_reduction_in_reduction_dims(self, dynamic):
+            x = torch.randn(64, 288, device=GPU_TYPE)
+            if dynamic:
+                torch._dynamo.mark_dynamic(x, 0)
+            actual, code = run_and_get_code(torch.compile(torch.softmax), x, -1)
+            self.assertEqual(actual, torch.softmax(x, -1))
+            # The bad tiling folds the reduction into xnumel and emits r0_numel = 1.
+            FileCheck().check("r0_numel = 288").run(code[0])
 
         def test_3d_reductions_with_max_tiles_3(self):
             """Test that max_tiles=3 permits an R0/R1/R2 pure reduction."""

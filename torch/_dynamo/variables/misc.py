@@ -94,6 +94,7 @@ from .functions import (
 from .object_protocol import mro_attr_source, python_constant_repr_impl
 from .user_defined import (
     call_random_fn,
+    is_standard_delattr,
     is_standard_setattr,
     RandomCallOnSource,
     UserDefinedObjectVariable,
@@ -379,15 +380,9 @@ class SuperVariable(VariableTracker):
                     self.objvar.value_type,  # type: ignore[attr-defined]
                     cls_source,
                 )
-            if source is None:
-                raise AssertionError(
-                    "source must not be None for classmethod resolution"
-                )
+            fn_source = source and AttrSource(source, "__func__")
             fn_vt = VariableTracker.build(
-                tx,
-                inner_fn.__func__,
-                source=AttrSource(source, "__func__"),
-                realize=True,
+                tx, inner_fn.__func__, source=fn_source, realize=True
             )
             return fn_vt.call_function(tx, [cls_variable, *args], kwargs)
         elif isinstance(inner_fn, types.FunctionType):
@@ -416,6 +411,21 @@ class SuperVariable(VariableTracker):
 
             no_keywords(tx, "wrapper __setattr__", kwargs)
             return object_generic_setattr(tx, self.objvar, *args)
+        elif is_standard_delattr(inner_fn) and isinstance(
+            self.objvar, UserDefinedObjectVariable
+        ):
+            from .object_protocol import object_generic_setattr
+
+            no_keywords(tx, "wrapper __delattr__", kwargs)
+            return object_generic_setattr(tx, self.objvar, args[0], None)
+        elif isinstance(self.objvar, variables.UserDefinedClassVariable) and (
+            inner_fn == type.__setattr__.__get__(self.objvar.value)
+            or inner_fn == type.__delattr__.__get__(self.objvar.value)
+        ):
+            # super().__setattr__ from a metaclass __setattr__: type_setattro.
+            no_keywords(tx, f"wrapper {name}", kwargs)
+            value = args[1] if name == "__setattr__" else None
+            return self.objvar.type_setattro(tx, args[0], value)
         elif inner_fn is object.__delattr__:
             attr = args[0]
             try:
