@@ -372,11 +372,9 @@ FileStore::~FileStore() {
       // Best effort removal without checking the return
       ::remove(path_.c_str());
     }
-  } catch (const std::exception& e) {
-    // A corrupt or truncated store file makes refresh() throw; never let that
-    // escape a noexcept destructor and terminate the process. Skip the
-    // refcount update and cleanup instead.
-    TORCH_WARN("Failed to clean up FileStore file ", path_, ": ", e.what());
+  } catch (const std::exception&) {
+    // A corrupt or truncated store file makes refresh() throw; skip the
+    // refcount update and cleanup instead of terminating the destructor.
   }
 }
 
