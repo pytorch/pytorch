@@ -501,7 +501,7 @@ class OpDispatcher:
             # the device mesh), we do:
             #   1. if the return type is scalar, set the local result to None.
             #   2. if the return type is Tensor or List[Tensor], return empty
-            #   tensor(s) with correct dtype.
+            #   tensor(s) matching the dtype and device of the first DTensor input.
             spec = output_sharding.output_spec
             ret_list = op_call._schema.returns
 

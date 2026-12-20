@@ -805,10 +805,6 @@ def _recursive_post_grad_passes(gm: GraphModule, is_inference: bool = False) -> 
                 # executor). Gated on the graph actually containing one so a lite-mode
                 # graph without such nodes -- the common case -- pays neither the
                 # pattern match nor the recompile.
-                #
-                # Reinplacing must run FIRST: the decomposition emits "clone(s) + the
-                # mutation node" and relies on it to mark which clones are unnecessary,
-                # so without it every user kernel pays a device-to-device copy.
                 # Recurse into subgraphs first (invoke_subgraph bodies may also
                 # contain user-kernel or auto_functionalized nodes).
                 for subgraph_name in _get_subgraph_names(gm):
@@ -833,6 +829,10 @@ def _recursive_post_grad_passes(gm: GraphModule, is_inference: bool = False) -> 
                     from .fx_passes.reinplace import reinplace_inplaceable_ops
                     from .fx_utils import FakeTensorUpdater
 
+                    # Reinplacing must run FIRST: the decomposition emits
+                    # "clone(s) + the mutation node" and relies on it to mark
+                    # which clones are unnecessary, so without it every user
+                    # kernel pays a device-to-device copy.
                     reinplace_inplaceable_ops(FakeTensorUpdater(gm), gm.graph)
                     if has_user_kernel:
                         decompose_user_kernel_wrapper_functional(gm.graph)

@@ -1341,7 +1341,6 @@ void cleanup_thread_local_native_sharding_propagator_caches() {
 
 static void replace_dtensors_with_local_tensor(torch::jit::Stack& stack);
 
-// Defined here (before get_local_results) and again referenced below.
 enum class TensorFlavor {
   NON_TENSOR,
   EXACTLY_DTENSOR,
@@ -1355,12 +1354,18 @@ static std::pair<TensorFlavor, py::object> check_for_dtensor_or_tensor(
   if (!tensor.defined()) {
     return {TensorFlavor::NON_TENSOR, py::object()};
   }
+
+  // I don't think we need to check for wrapped_number() tensors here;
+  // the try_replicate_spec_for_scalar_tensor stuff in our caller
+  // specifically handles 1-element tensors.
+
   auto py_tensor = py::cast(tensor);
   const auto dtensor = get_dtensor_class();
   auto* const obj_type = Py_TYPE(py_tensor.ptr());
   if (obj_type == (PyTypeObject*)dtensor.ptr()) {
     return {TensorFlavor::EXACTLY_DTENSOR, std::move(py_tensor)};
   }
+  // Fast path for plain old Tensors.
   if (THPVariable_CheckTypeExact(obj_type)) {
     return {TensorFlavor::EXACTLY_TENSOR, std::move(py_tensor)};
   }
@@ -1457,15 +1462,15 @@ static bool get_local_results(
     //
     //   1. if the return type is scalar, set the local result to
     //   None.
-    //   2. if the return type is Tensor or List[Tensor], return
-    //   empty tensor(s) with correct dtype.
+    //   2. if the return type is Tensor or List[Tensor], return empty
+    //   tensor(s) matching the dtype and device of the first DTensor input.
 
     // Extract the first DTensor local tensor from the input stack before
     // clearing it. Using new_zeros/new_empty on a local tensor preserves its
     // dispatch context (device, fake mode, etc.), so the placeholder stays a
     // FakeTensor when tracing under FakeTensorMode. See gh-210161.
     // NOTE: must stay in sync with the Python copy in
-    // torch/distributed/tensor/_dispatch.py::default_tensor.
+    // torch/distributed/tensor/_dispatch.py::_dispatch_get_local_results_slow_path.
     std::optional<Tensor> first_local;
     auto try_extract_local = [&first_local](const c10::IValue& iv) {
       if (first_local.has_value()) return;
