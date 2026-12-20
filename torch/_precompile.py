@@ -3079,7 +3079,7 @@ def _build_multigraph_artifact(
         inductor_options,
     )
     inductor_bundle = None
-    if backend != "eager":
+    if backend == "inductor":
         from torch.compiler._cache import CacheArtifactManager
 
         saved = CacheArtifactManager.serialize()
@@ -4097,7 +4097,8 @@ def capture(
     AOTAutograd compiler that returns something other than an ``OutputCode``
     fails its compile, with Dynamo's ``BackendCompilerFailed``. Whatever the
     saved graph unpickles has to be importable where the artifact is loaded.
-    The kernel freezing and tuning described here apply to ``"inductor"`` only.
+    The Inductor lowering and compile-time kernel tuning described below apply
+    to ``"inductor"`` only.
     A backend given by name is recorded under that name and a callable under
     its qualified name, or its type's when it has none, so
     ``load(..., allow_serve_time_compiles=True)`` takes only a capture given a

@@ -1012,13 +1012,14 @@ def _build_installed_forward():
         # A serve-time compile is not part of the artifact: record it nowhere.
         # caching_precompile would make optimize(package=None) create its own
         # package, which context(fn) fills from the on-disk Dynamo cache.
-        backend: object = BACKEND
-        if _ALLOW_SERVE_TIME_COMPILES and INDUCTOR_OPTIONS:
+        if not _ALLOW_SERVE_TIME_COMPILES:
+            # Nothing compiles, so nothing calls the stand-in: BACKEND may not
+            # be registered here, and looking it up would run its setup.
+            backend: object = "eager"
+        elif INDUCTOR_OPTIONS:
             backend = torch._TorchCompileInductorWrapper(None, INDUCTOR_OPTIONS, None)
-        elif BACKEND not in torch._dynamo.list_backends(exclude_tags=None):
-            # A custom backend that is not registered here. load() refuses to
-            # compile at serve time with it, so nothing calls the stand-in.
-            backend = "eager"
+        else:
+            backend = BACKEND
         with torch._dynamo.config.patch(caching_precompile=False):
             context = torch._dynamo.optimize(
                 backend, package=None if _ALLOW_SERVE_TIME_COMPILES else package
