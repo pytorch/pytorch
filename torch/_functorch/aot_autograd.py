@@ -175,10 +175,10 @@ _R = TypeVar("_R")
 
 zip = strict_zip
 
-# What aot_module_simplified returned for each Dynamo backend id, so precompile
-# can tell that callable from a wrapper a backend returned around it.
-_returned_by_backend_id: weakref.WeakValueDictionary[str, Callable[..., Any]] = (
-    weakref.WeakValueDictionary()
+# The Dynamo backend id of each callable aot_module_simplified returned, so
+# precompile can tell that callable from a wrapper a backend returned around it.
+_backend_id_of_returned: weakref.WeakKeyDictionary[Callable[..., Any], str] = (
+    weakref.WeakKeyDictionary()
 )
 
 # This global counter increments every time we compile a graph with
@@ -1309,7 +1309,7 @@ def aot_module_simplified(
 
     forward.serialize = grab_serialize_fn(forward)  # type: ignore[attr-defined]
     if aot_config.precompile_backend_id is not None:
-        _returned_by_backend_id[aot_config.precompile_backend_id] = forward
+        _backend_id_of_returned[forward] = aot_config.precompile_backend_id
     return forward
 
 

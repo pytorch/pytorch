@@ -390,7 +390,7 @@ class _CapturedBackends:
             BundledAOTAutogradCacheArtifact,
         )
         from torch._functorch.aot_autograd import (
-            _returned_by_backend_id as aot_returned,
+            _backend_id_of_returned as aot_backend_ids,
         )
         from torch._inductor.output_code import CompiledFxGraph
 
@@ -438,10 +438,13 @@ class _CapturedBackends:
                 if not isinstance(artifact, BundledAOTAutogradCacheArtifact):
                     continue
                 returned = self._package.cached_backends.get(backend_id)
-                aot_fn = aot_returned.get(backend_id)
                 # The artifact holds what AOTAutograd returned alone, not a
                 # wrapper a backend put around it.
-                if returned is None or innermost_fn(returned) is not aot_fn:
+                inner = None if returned is None else innermost_fn(returned)
+                if (
+                    not isinstance(inner, types.FunctionType)
+                    or aot_backend_ids.get(inner) != backend_id
+                ):
                     raise PackageError(
                         f"the {self._backend_name!r} backend compiled graph "
                         f"{backend_id} through AOTAutograd but returned another "
