@@ -456,7 +456,7 @@ std::optional<uint64_t> findExtensionVarint(
 struct GenericGpuDescriptor {
   bool present{false};
   std::optional<int32_t> gpuId;
-  std::optional<uint64_t> hwQueueIid;
+  std::optional<uint64_t> hwQueueId;
   std::optional<uint64_t> logicalQueueId;
 };
 
@@ -479,8 +479,8 @@ GenericGpuDescriptor decodeGenericGpuDescriptor(
     if (gpu.has_gpu_id()) {
       result.gpuId = gpu.gpu_id();
     }
-    if (gpu.has_hw_queue_iid()) {
-      result.hwQueueIid = gpu.hw_queue_iid();
+    if (gpu.has_hw_queue_id()) {
+      result.hwQueueId = gpu.hw_queue_id();
     }
     if (gpu.has_logical_queue_id()) {
       result.logicalQueueId = gpu.logical_queue_id();
@@ -488,6 +488,27 @@ GenericGpuDescriptor decodeGenericGpuDescriptor(
     break;
   }
   return result;
+}
+
+// Each test trace below has one packet sequence. Resolve the event IIDs
+// separately for each trace, not across producers.
+std::map<uint64_t, uint64_t> hardwareQueueIdsByIid(const std::string& path) {
+  std::map<uint64_t, uint64_t> ids;
+  forEachTracePacket(path, [&](const protozero::ConstBytes& bytes) {
+    perfetto::protos::pbzero::TracePacket_Decoder pkt(bytes.data, bytes.size);
+    if (!pkt.has_interned_data()) {
+      return;
+    }
+    perfetto::protos::pbzero::InternedData_Decoder data(pkt.interned_data());
+    for (auto it = data.gpu_specifications(); it; ++it) {
+      perfetto::protos::pbzero::InternedGpuRenderStageSpecification_Decoder
+          spec(*it);
+      if (spec.has_hw_queue_id()) {
+        ids[spec.iid()] = spec.hw_queue_id();
+      }
+    }
+  });
+  return ids;
 }
 
 } // namespace
@@ -923,8 +944,8 @@ TEST(OutputPerfettoTest, EmitsGpuRenderStageAndHostCorrelation) {
             generic.gpuId == kGpuDevice;
         foundChannelsGroup |= descriptorName == "Channels";
       }
-      if (generic.hwQueueIid) {
-        boundHardwareQueues.insert(*generic.hwQueueIid);
+      if (generic.hwQueueId) {
+        boundHardwareQueues.insert(*generic.hwQueueId);
       }
       if (generic.logicalQueueId) {
         boundLogicalQueues.insert(*generic.logicalQueueId);
@@ -994,8 +1015,9 @@ TEST(OutputPerfettoTest, EmitsGpuRenderStageAndHostCorrelation) {
   EXPECT_TRUE(foundNamedGpuRoot)
       << "missing generic GPU placement anchor named from GpuInfo";
   EXPECT_TRUE(foundChannelsGroup) << "missing generic Channels group";
-  EXPECT_TRUE(boundHardwareQueues.contains(observedHwQueueIid))
-      << "hardware descriptor must bind the render event's hw_queue_iid";
+  const auto queueIds = hardwareQueueIdsByIid(outputPath);
+  ASSERT_TRUE(queueIds.contains(observedHwQueueIid));
+  EXPECT_TRUE(boundHardwareQueues.contains(queueIds.at(observedHwQueueIid)));
   ASSERT_TRUE(eventLogicalQueue.has_value())
       << "render event missing logical_queue_id";
   EXPECT_GT(*eventLogicalQueue, 0u);
@@ -1054,7 +1076,7 @@ TEST(OutputPerfettoTest, MultiGpuLogicalQueuesAndNamesAreDistinct) {
     if (pkt.has_track_descriptor()) {
       const auto blob = pkt.track_descriptor();
       const auto generic = decodeGenericGpuDescriptor(blob);
-      if (generic.gpuId && !generic.hwQueueIid && !generic.logicalQueueId) {
+      if (generic.gpuId && !generic.hwQueueId && !generic.logicalQueueId) {
         perfetto::protos::pbzero::TrackDescriptor_Decoder descriptor(
             blob.data, blob.size);
         if (descriptor.has_name() && !descriptor.has_parent_uuid()) {
@@ -1069,6 +1091,9 @@ TEST(OutputPerfettoTest, MultiGpuLogicalQueuesAndNamesAreDistinct) {
   ASSERT_EQ(hwQueueByGpu.size(), 2u);
   EXPECT_NE(hwQueueByGpu.at(0), hwQueueByGpu.at(1))
       << "same channel ID on different GPUs must bind distinct hw_queue_iid";
+  const auto queueIds = hardwareQueueIdsByIid(outputPath);
+  EXPECT_EQ(queueIds.at(hwQueueByGpu.at(0)), 2u);
+  EXPECT_EQ(queueIds.at(hwQueueByGpu.at(1)), 2u);
   EXPECT_TRUE(gpuRootNames.contains("NVIDIA H100 #1"));
   EXPECT_TRUE(gpuRootNames.contains("NVIDIA H100 #2"));
 }
@@ -1098,6 +1123,8 @@ TEST(OutputPerfettoTest, GenericQueueIdentitiesDoNotDependOnOrder) {
       copy.id = stream;
       copy.addMetadata(libkineto::CudaMetadataFields::kDevice, int64_t{0});
       copy.addMetadata(libkineto::CudaMetadataFields::kStream, int64_t{stream});
+      const uint64_t channel = stream == 7 ? 0 : 42;
+      copy.addMetadata(libkineto::CudaMetadataFields::kChannel, channel);
       logger.handleActivity(copy);
     }
     logger.finalizeTrace();
@@ -1106,18 +1133,25 @@ TEST(OutputPerfettoTest, GenericQueueIdentitiesDoNotDependOnOrder) {
   emit(fileB.path(), /*reverse=*/true);
 
   struct QueueIdentities {
-    struct HardwareBinding {
-      uint64_t trackUuid;
-      uint64_t hwQueueIid;
-    };
-    std::map<std::string, HardwareBinding> hardwareBinding;
+    std::map<std::string, uint64_t> hardwareQueueId;
+    std::map<std::string, uint64_t> hardwareTrackUuid;
+    std::map<uint64_t, uint64_t> iidByChannel;
     std::map<std::string, uint64_t> logicalQueueId;
   };
   auto identities = [](const std::string& path) {
     QueueIdentities result;
+    const auto queueIds = hardwareQueueIdsByIid(path);
     forEachTracePacket(path, [&](const protozero::ConstBytes& pktBytes) {
       perfetto::protos::pbzero::TracePacket_Decoder pkt(
           pktBytes.data, pktBytes.size);
+      if (pkt.has_gpu_render_stage_event()) {
+        perfetto::protos::pbzero::GpuRenderStageEvent_Decoder event(
+            pkt.gpu_render_stage_event());
+        const auto iid = event.hw_queue_iid();
+        ASSERT_TRUE(queueIds.contains(iid));
+        EXPECT_EQ(queueIds.at(iid), event.event_id() == 7 ? 0u : 42u);
+        result.iidByChannel[queueIds.at(iid)] = iid;
+      }
       if (!pkt.has_track_descriptor()) {
         return;
       }
@@ -1129,8 +1163,9 @@ TEST(OutputPerfettoTest, GenericQueueIdentitiesDoNotDependOnOrder) {
       }
       const auto generic = decodeGenericGpuDescriptor(blob);
       const std::string name = descriptor.name().ToStdString();
-      if (generic.hwQueueIid) {
-        result.hardwareBinding[name] = {descriptor.uuid(), *generic.hwQueueIid};
+      if (generic.hwQueueId) {
+        result.hardwareQueueId[name] = *generic.hwQueueId;
+        result.hardwareTrackUuid[name] = descriptor.uuid();
       }
       if (generic.logicalQueueId) {
         result.logicalQueueId[name] = *generic.logicalQueueId;
@@ -1141,31 +1176,20 @@ TEST(OutputPerfettoTest, GenericQueueIdentitiesDoNotDependOnOrder) {
 
   const auto a = identities(fileA.path());
   const auto b = identities(fileB.path());
-  ASSERT_EQ(a.hardwareBinding.size(), 2u);
-  ASSERT_EQ(b.hardwareBinding.size(), 2u);
+  const std::map<std::string, uint64_t> expected{
+      {"Channel #0", 0}, {"Channel #42", 42}};
+  EXPECT_EQ(a.hardwareQueueId, expected);
+  EXPECT_EQ(b.hardwareQueueId, expected);
+  EXPECT_EQ(a.hardwareTrackUuid, b.hardwareTrackUuid);
   EXPECT_EQ(a.logicalQueueId, b.logicalQueueId);
   EXPECT_EQ(a.logicalQueueId.size(), 2u);
 
-  // Reversing first-seen order changes each queue's sequence-local IID. The
-  // source descriptor UUID must therefore change with it; otherwise merging
-  // the traces reserves one UUID with two incompatible hw_queue_iid values.
-  for (const auto& [name, bindingA] : a.hardwareBinding) {
-    const auto& bindingB = b.hardwareBinding.at(name);
-    EXPECT_NE(bindingA.hwQueueIid, bindingB.hwQueueIid);
-    EXPECT_NE(bindingA.trackUuid, bindingB.trackUuid);
-  }
-
-  std::map<uint64_t, std::set<uint64_t>> bindingsByUuid;
-  for (const auto* queues : {&a, &b}) {
-    for (const auto& [_, binding] : queues->hardwareBinding) {
-      bindingsByUuid[binding.trackUuid].insert(binding.hwQueueIid);
-    }
-  }
-  for (const auto& [uuid, bindings] : bindingsByUuid) {
-    EXPECT_EQ(bindings.size(), 1u)
-        << "track UUID " << uuid
-        << " was reserved with conflicting hw_queue_iid values";
-  }
+  // Reversing encounter order swaps only the local interning references.
+  ASSERT_EQ(a.iidByChannel.size(), 2u);
+  ASSERT_EQ(b.iidByChannel.size(), 2u);
+  EXPECT_NE(a.iidByChannel.at(0), b.iidByChannel.at(0));
+  EXPECT_EQ(a.iidByChannel.at(0), b.iidByChannel.at(42));
+  EXPECT_EQ(a.iidByChannel.at(42), b.iidByChannel.at(0));
 }
 
 TEST(OutputPerfettoTest, GpuAnnotationUsesLogicalQueueTrackEvent) {
@@ -1381,8 +1405,8 @@ TEST(OutputPerfettoTest, HipChannelUsesQueueName) {
     }
     const std::string name = descriptor.name().ToStdString();
     foundQueuesGroup |= generic.present && !generic.gpuId &&
-        !generic.hwQueueIid && !generic.logicalQueueId && name == "Queues";
-    if (generic.hwQueueIid) {
+        !generic.hwQueueId && !generic.logicalQueueId && name == "Queues";
+    if (generic.hwQueueId) {
       queueTrackName = name;
     }
   });
@@ -1465,6 +1489,9 @@ TEST(OutputPerfettoTest, HsaQueueKeysRocmHwQueueLane) {
   });
 
   ASSERT_EQ(hwQueueIids.size(), 3u) << "expected 3 gpu_render_stage events";
+  const auto queueIds = hardwareQueueIdsByIid(outputPath);
+  EXPECT_EQ(queueIds.at(hwQueueIids[0]), kQueueA);
+  EXPECT_EQ(queueIds.at(hwQueueIids[2]), kQueueB);
   EXPECT_EQ(hwQueueIids[0], hwQueueIids[1])
       << "kernels on the same hsa_queue must share a hw-queue lane "
       << "regardless of stream";
@@ -1522,7 +1549,8 @@ TEST(OutputPerfettoTest, ChannelAndStreamFallbackWithSameIdDoNotCollide) {
 
   std::vector<uint64_t> hwQueueIids;
   std::map<uint64_t, std::string> nameByIid;
-  std::map<uint64_t, uint64_t> trackUuidByHwQueueIid;
+  const auto hwQueueIdByIid = hardwareQueueIdsByIid(outputPath);
+  std::map<uint64_t, uint64_t> trackUuidByHwQueueId;
   forEachTracePacket(outputPath, [&](const protozero::ConstBytes& pktBytes) {
     perfetto::protos::pbzero::TracePacket_Decoder pkt(
         pktBytes.data, pktBytes.size);
@@ -1540,13 +1568,9 @@ TEST(OutputPerfettoTest, ChannelAndStreamFallbackWithSameIdDoNotCollide) {
     if (pkt.has_track_descriptor()) {
       perfetto::protos::pbzero::TrackDescriptor_Decoder td(
           pkt.track_descriptor());
-      auto gpuExt =
-          findExtensionField(pkt.track_descriptor(), /*fieldId=*/3000);
-      if (gpuExt.size > 0) {
-        auto boundIid = findExtensionVarint(gpuExt, /*fieldId=*/2);
-        if (boundIid && td.has_uuid()) {
-          trackUuidByHwQueueIid[*boundIid] = td.uuid();
-        }
+      const auto gpu = decodeGenericGpuDescriptor(pkt.track_descriptor());
+      if (gpu.hwQueueId && td.has_uuid()) {
+        trackUuidByHwQueueId[*gpu.hwQueueId] = td.uuid();
       }
     }
     if (pkt.has_gpu_render_stage_event()) {
@@ -1562,11 +1586,12 @@ TEST(OutputPerfettoTest, ChannelAndStreamFallbackWithSameIdDoNotCollide) {
   EXPECT_NE(hwQueueIids[0], hwQueueIids[1]);
   EXPECT_EQ(nameByIid[hwQueueIids[0]], "Channel #7");
   EXPECT_EQ(nameByIid[hwQueueIids[1]], "Stream #7");
-  ASSERT_EQ(trackUuidByHwQueueIid.count(hwQueueIids[0]), 1u);
-  ASSERT_EQ(trackUuidByHwQueueIid.count(hwQueueIids[1]), 1u);
+  const auto channel = hwQueueIdByIid.at(hwQueueIids[0]);
+  const auto fallback = hwQueueIdByIid.at(hwQueueIids[1]);
+  EXPECT_EQ(channel, 7u);
+  EXPECT_NE(channel, fallback);
   EXPECT_NE(
-      trackUuidByHwQueueIid[hwQueueIids[0]],
-      trackUuidByHwQueueIid[hwQueueIids[1]]);
+      trackUuidByHwQueueId.at(channel), trackUuidByHwQueueId.at(fallback));
 }
 
 TEST(OutputPerfettoTest, EmitsAllTypeMetaDtypesAsScalarTypeEnums) {
@@ -4215,7 +4240,7 @@ TEST(
     std::string name;
     std::optional<int32_t> siblingOrderRank;
     std::optional<int32_t> gpuId;
-    std::optional<uint64_t> hwQueueIid;
+    std::optional<uint64_t> hwQueueId;
   };
   std::vector<TrackDesc> tracks;
   std::vector<std::pair<std::optional<int32_t>, uint64_t>>
@@ -4239,7 +4264,7 @@ TEST(
       }
       const auto generic = decodeGenericGpuDescriptor(tdBlob);
       desc.gpuId = generic.gpuId;
-      desc.hwQueueIid = generic.hwQueueIid;
+      desc.hwQueueId = generic.hwQueueId;
       tracks.push_back(std::move(desc));
     }
     if (pkt.has_gpu_render_stage_event()) {
@@ -4286,44 +4311,45 @@ TEST(
 
   // Verify HW queues and resource tracks all parent directly under Subdevice A
   // with matching resource names and sort indices.
-  std::optional<uint64_t> computeHwQueueIid;
-  std::optional<uint64_t> dmaHwQueueIid;
+  std::optional<uint64_t> computeHwQueueId;
+  std::optional<uint64_t> dmaHwQueueId;
   bool foundStats = false;
   bool foundComputeResourceTrack = false;
   for (const auto& t : tracks) {
-    if (t.name == "Compute" && t.hwQueueIid.has_value()) {
+    if (t.name == "Compute" && t.hwQueueId.has_value()) {
       EXPECT_EQ(t.parentUuid, subdeviceUuid);
       EXPECT_EQ(t.siblingOrderRank, std::optional<int32_t>{0});
-      computeHwQueueIid = t.hwQueueIid;
-    } else if (t.name == "Compute" && !t.hwQueueIid.has_value()) {
+      computeHwQueueId = t.hwQueueId;
+    } else if (t.name == "Compute" && !t.hwQueueId.has_value()) {
       EXPECT_EQ(t.parentUuid, subdeviceUuid);
       EXPECT_EQ(t.siblingOrderRank, std::optional<int32_t>{0});
       foundComputeResourceTrack = true;
-    } else if (t.name == "DMA" && t.hwQueueIid.has_value()) {
+    } else if (t.name == "DMA" && t.hwQueueId.has_value()) {
       EXPECT_EQ(t.parentUuid, subdeviceUuid);
       EXPECT_EQ(t.siblingOrderRank, std::optional<int32_t>{1});
-      dmaHwQueueIid = t.hwQueueIid;
+      dmaHwQueueId = t.hwQueueId;
     } else if (t.name == "Stats") {
       EXPECT_EQ(t.parentUuid, subdeviceUuid);
       EXPECT_EQ(t.siblingOrderRank, std::optional<int32_t>{3});
       foundStats = true;
     }
   }
-  ASSERT_TRUE(computeHwQueueIid.has_value());
-  ASSERT_TRUE(dmaHwQueueIid.has_value());
-  EXPECT_NE(*computeHwQueueIid, *dmaHwQueueIid);
+  ASSERT_TRUE(computeHwQueueId.has_value());
+  ASSERT_TRUE(dmaHwQueueId.has_value());
+  EXPECT_NE(*computeHwQueueId, *dmaHwQueueId);
   EXPECT_TRUE(foundStats);
   EXPECT_TRUE(foundComputeResourceTrack);
 
   // All 3 render-stage events carry root gpu_id == 2; both DMA lanes share the
-  // same DMA hw_queue_iid.
+  // same DMA hw_queue_iid, which resolves to the descriptor's hw_queue_id.
+  const auto queueIds = hardwareQueueIdsByIid(outputPath);
   ASSERT_EQ(renderStageGpuAndQueue.size(), 3u);
   EXPECT_EQ(renderStageGpuAndQueue[0].first, std::optional<int32_t>{2});
-  EXPECT_EQ(renderStageGpuAndQueue[0].second, *computeHwQueueIid);
+  EXPECT_EQ(queueIds.at(renderStageGpuAndQueue[0].second), *computeHwQueueId);
   EXPECT_EQ(renderStageGpuAndQueue[1].first, std::optional<int32_t>{2});
-  EXPECT_EQ(renderStageGpuAndQueue[1].second, *dmaHwQueueIid);
+  EXPECT_EQ(queueIds.at(renderStageGpuAndQueue[1].second), *dmaHwQueueId);
   EXPECT_EQ(renderStageGpuAndQueue[2].first, std::optional<int32_t>{2});
-  EXPECT_EQ(renderStageGpuAndQueue[2].second, *dmaHwQueueIid);
+  EXPECT_EQ(queueIds.at(renderStageGpuAndQueue[2].second), *dmaHwQueueId);
 }
 
 TEST(OutputPerfettoTest, SubdeviceRenderStageEmitsUnregisteredRootGpuTrack) {
@@ -4497,7 +4523,7 @@ TEST(
         subdeviceUuid = td.uuid();
         subdeviceFinalParentUuid = td.parent_uuid();
       } else if (name == "Orphan Q") {
-        if (generic.hwQueueIid.has_value()) {
+        if (generic.hwQueueId.has_value()) {
           hwQueueParentUuid = td.parent_uuid();
         } else {
           resourceTrackParentUuid = td.parent_uuid();

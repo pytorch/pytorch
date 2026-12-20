@@ -353,7 +353,7 @@ constexpr uint32_t kClockId = perfetto::protos::pbzero::BUILTIN_CLOCK_REALTIME;
 void setGpuTrackDescriptor(
     perfetto::protos::pbzero::TrackDescriptor* descriptor,
     std::optional<int32_t> gpuId = std::nullopt,
-    std::optional<uint64_t> hwQueueIid = std::nullopt,
+    std::optional<uint64_t> hwQueueId = std::nullopt,
     std::optional<uint64_t> logicalQueueId = std::nullopt,
     std::optional<uint32_t> gpuDomainId = std::nullopt) {
   auto* gpu =
@@ -363,8 +363,8 @@ void setGpuTrackDescriptor(
   if (gpuId) {
     gpu->set_gpu_id(*gpuId);
   }
-  if (hwQueueIid) {
-    gpu->set_hw_queue_iid(*hwQueueIid);
+  if (hwQueueId) {
+    gpu->set_hw_queue_id(*hwQueueId);
   }
   if (logicalQueueId) {
     gpu->set_logical_queue_id(*logicalQueueId);
@@ -2180,6 +2180,7 @@ bool emitGpuHwQueueSpecIfNew(
     perfetto::protos::pbzero::InternedData& interned,
     KinetoIncrementalState& state,
     uint64_t hwQueueIid,
+    std::optional<uint64_t> hwQueueId,
     const std::string& name) {
   if (!state.gpuHwQueueInterned.insert(hwQueueIid).second) {
     return false;
@@ -2188,6 +2189,9 @@ bool emitGpuHwQueueSpecIfNew(
       InternedGpuRenderStageSpecification_RenderStageCategory;
   auto* spec = interned.add_gpu_specifications();
   spec->set_iid(hwQueueIid);
+  if (hwQueueId) {
+    spec->set_hw_queue_id(*hwQueueId);
+  }
   spec->set_name(name);
   spec->set_category(Cat::COMPUTE);
   return true;
@@ -3697,7 +3701,8 @@ PerfettoTraceLogger::GenericGpuHardwareTracks PerfettoTraceLogger::
         int64_t rootDeviceId,
         int64_t queueDeviceId,
         uint64_t hwQueueIid,
-        const HwQueueKey& hwQueueKey) {
+        const HwQueueKey& hwQueueKey,
+        std::string_view queueName) {
   auto& byQueue = genericGpuHardwareTracksByQueue_[queueDeviceId];
   if (auto cached = byQueue.find(hwQueueIid); cached != byQueue.end()) {
     return cached->second;
@@ -3716,23 +3721,27 @@ PerfettoTraceLogger::GenericGpuHardwareTracks PerfettoTraceLogger::
     tracks.channelsUuid = channelsIt->second;
   }
 
-  // hw_queue_iid is scoped to the producer's trusted packet sequence and is
-  // allocated in first-seen order. Include it in the source descriptor UUID
-  // identity so the same semantic queue recorded by two sessions can bind to
-  // different sequence-local IIDs without reserving one UUID inconsistently.
-  // Equivalent sources still merge visually through normal sibling merging.
-  const std::string descriptorKey = makeGenericGpuQueueKey(
-                                        static_cast<uint8_t>(hwQueueKey.kind),
-                                        hwQueueKey.deviceId,
-                                        hwQueueKey.id) +
-      "_iid_" + std::to_string(hwQueueIid);
-  auto [queueIt, queueInserted] =
-      genericGpuHwQueueUuidByKey_.try_emplace(descriptorKey, 0);
-  if (queueInserted) {
-    queueIt->second =
-        getOrCreateGenericGpuTrackUuid("hardware_queue_" + descriptorKey);
+  const std::string descriptorKey = queueName.empty()
+      ? makeGenericGpuQueueKey(
+            static_cast<uint8_t>(hwQueueKey.kind),
+            hwQueueKey.deviceId,
+            hwQueueKey.id)
+      : "named_" + std::to_string(queueDeviceId) + "_" + std::string(queueName);
+  tracks.queueUuid =
+      getOrCreateGenericGpuTrackUuid("hardware_queue_" + descriptorKey);
+
+  // Hardware IDs are GPU-scoped, unlike track UUIDs and sequence-local IIDs.
+  // Preserve native channel IDs and HSA handles for other data sources.
+  // Give synthetic lanes a separate range above the 32-bit channel IDs;
+  // stream fallbacks are process-local, named hardware lanes are not.
+  if (!queueName.empty() || hwQueueKey.kind == HwQueueKey::Kind::Stream) {
+    const auto hash = queueName.empty()
+        ? fnv1a64(std::to_string(processUuid_) + "_" + descriptorKey)
+        : fnv1a64(descriptorKey);
+    tracks.hwQueueId = hash | (uint64_t{1} << 63);
+  } else {
+    tracks.hwQueueId = hwQueueKey.id;
   }
-  tracks.queueUuid = queueIt->second;
   byQueue.emplace(hwQueueIid, tracks);
   return tracks;
 }
@@ -4206,9 +4215,11 @@ void PerfettoTraceLogger::emitGpuRenderStage(
   const bool hasSubdeviceResourceName =
       subdeviceResource != nullptr && !subdeviceResource->name.empty();
   uint64_t hwQueueIid{};
+  std::string_view queueName;
   if (hwQueueIidOverride) {
     hwQueueIid = *hwQueueIidOverride;
   } else if (hasLaunchHwQueueName) {
+    queueName = *launchInfo.hwQueueName;
     if (hasSubdeviceResourceName &&
         subdeviceResource->name == *launchInfo.hwQueueName) {
       if (subdeviceResource->hwQueueIid == 0) {
@@ -4222,6 +4233,7 @@ void PerfettoTraceLogger::emitGpuRenderStage(
     }
   } else if (
       hasSubdeviceResourceName && !launchInfo.channel && !launchInfo.hsaQueue) {
+    queueName = subdeviceResource->name;
     if (subdeviceResource->hwQueueIid == 0) {
       subdeviceResource->hwQueueIid = getOrCreateHwQueueIid(
           std::to_string(rawDeviceId) + ":" + subdeviceResource->name);
@@ -4263,7 +4275,10 @@ void PerfettoTraceLogger::emitGpuRenderStage(
   const std::optional<GenericGpuHardwareTracks> hardwareTracks =
       hasConcreteGpu && !hwQueueIidOverride
       ? std::make_optional(getOrCreateGenericGpuHardwareTracks(
-            deviceId, rawDeviceId, hwQueueIid, hwQueueKey))
+            deviceId, rawDeviceId, hwQueueIid, hwQueueKey, queueName))
+      : std::nullopt;
+  const std::optional<uint64_t> hwQueueId = hardwareTracks
+      ? std::make_optional(hardwareTracks->hwQueueId)
       : std::nullopt;
   const std::string_view customLogicalApiName =
       customRenderStageLogicalApiName(activity.type());
@@ -4305,7 +4320,7 @@ void PerfettoTraceLogger::emitGpuRenderStage(
                 descriptor->set_sibling_order_rank(
                     static_cast<int32_t>(subdeviceResource->sortIndex));
               }
-              setGpuTrackDescriptor(descriptor, std::nullopt, hwQueueIid);
+              setGpuTrackDescriptor(descriptor, std::nullopt, hwQueueId);
             });
       } else {
         emitPhysicalGpuRootDescriptor(ctx, deviceId);
@@ -4326,7 +4341,7 @@ void PerfettoTraceLogger::emitGpuRenderStage(
             [&](perfetto::protos::pbzero::TrackDescriptor* descriptor) {
               descriptor->set_parent_uuid(hardwareTracks->channelsUuid);
               descriptor->set_name(resolveQueueName());
-              setGpuTrackDescriptor(descriptor, std::nullopt, hwQueueIid);
+              setGpuTrackDescriptor(descriptor, std::nullopt, hwQueueId);
             });
       }
     }
@@ -4404,7 +4419,7 @@ void PerfettoTraceLogger::emitGpuRenderStage(
       emitGpuStaticInternedData(*interned, *state, api);
       if (needHwQueueSpec) {
         emitGpuHwQueueSpecIfNew(
-            *interned, *state, hwQueueIid, resolveQueueName());
+            *interned, *state, hwQueueIid, hwQueueId, resolveQueueName());
       }
       if (nameItem.isNew) {
         writeInternedEventName(*interned, nameItem.iid, name);
