@@ -1870,7 +1870,11 @@ class TypingVariable(VariableTracker):
                 explanation=f"Cannot subscript typing construct {self.value} with a non-constant key.",
                 hints=[*graph_break_hints.SUPPORTABLE],
             )
-        new_typing = cast(Any, self.value)[key.as_python_constant()]
+        try:
+            new_typing = cast(Any, self.value)[key.as_python_constant()]
+        except Exception as e:
+            # e.g. a TypeError for the wrong number of type arguments.
+            raise_observed_exception(type(e), tx, args=list(e.args))
         return VariableTracker.build(tx, new_typing)
 
     def tp_richcompare_impl(
