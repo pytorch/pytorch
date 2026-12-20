@@ -151,6 +151,7 @@
 #endif
 #endif
 
+// CI timing experiment 20261219-r4-csrc-pull; not for landing.
 #if defined(USE_VALGRIND)
 #include <callgrind.h>
 #endif
