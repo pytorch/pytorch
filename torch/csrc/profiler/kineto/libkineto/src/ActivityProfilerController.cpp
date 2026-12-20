@@ -54,6 +54,7 @@ std::vector<std::shared_ptr<LoggerCollector>>& loggerCollectors() {
 }
 } // namespace
 
+// CI timing experiment 20261219-r4-kineto-pull; not for landing.
 void ActivityProfilerController::addLoggerCollectorFactory(
     const std::function<std::shared_ptr<LoggerCollector>()>& factory) {
   loggerCollectors().push_back(factory());
