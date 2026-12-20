@@ -1418,6 +1418,10 @@ class UserDefinedClassVariable(UserDefinedVariable):
         frozenset,
         list,
         object,
+        int,
+        float,
+        str,
+        complex,
     }
 
     @staticmethod
@@ -1474,11 +1478,6 @@ class UserDefinedClassVariable(UserDefinedVariable):
         # subclasses, structseq classes) uses the extra args.
         if owner in (collections.deque, types.SimpleNamespace):
             init_args: list[VariableTracker] = []
-        elif owner in _CONSTANT_BASE_TYPES and (len(args) > 1 or kwargs):
-            # T.__new__(cls, *a, **kw) stores the value T(*a, **kw) converts to
-            # (via __str__, __index__, base=, encoding=, ...).
-            owner_vt = VariableTracker.build(tx, owner)
-            init_args = [owner_vt.call_function(tx, args[1:], kwargs)]
         else:
             init_args = list(args[1:])
         return tx.output.side_effects.track_new_user_defined_object(
