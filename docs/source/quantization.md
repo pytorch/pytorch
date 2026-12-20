@@ -85,8 +85,6 @@ quantization-support
 .. py:module:: torch.ao.nn.sparse.quantized.dynamic.linear
 .. py:module:: torch.ao.nn.sparse.quantized.linear
 .. py:module:: torch.ao.nn.sparse.quantized.utils
-.. py:module:: torch.ao.ns.fx.graph_matcher
-.. py:module:: torch.ao.ns.fx.graph_passes
 .. py:module:: torch.ao.ns.fx.mappings
 .. py:module:: torch.ao.ns.fx.n_shadows_utils
 .. py:module:: torch.ao.ns.fx.ns_types
@@ -99,7 +97,6 @@ quantization-support
 .. py:module:: torch.ao.pruning.scheduler.lambda_scheduler
 .. py:module:: torch.ao.pruning.sparsifier.base_sparsifier
 .. py:module:: torch.ao.pruning.sparsifier.nearly_diagonal_sparsifier
-.. py:module:: torch.ao.pruning.sparsifier.utils
 .. py:module:: torch.ao.pruning.sparsifier.weight_norm_sparsifier
 .. py:module:: torch.ao.quantization.backend_config.backend_config
 .. py:module:: torch.ao.quantization.backend_config.executorch
@@ -187,4 +184,53 @@ quantization-support
 .. autofunction:: torch.ao.ns.fx.utils.compute_sqnr(x, y)
 .. autofunction:: torch.ao.ns.fx.utils.compute_normalized_l2_error(x, y)
 .. autofunction:: torch.ao.ns.fx.utils.compute_cosine_similarity(x, y)
+```
+## torch.ao.ns.fx.graph_matcher
+
+```{eval-rst}
+.. automodule:: torch.ao.ns.fx.graph_matcher
+```
+
+```{eval-rst}
+.. currentmodule:: torch.ao.ns.fx.graph_matcher
+```
+
+```{eval-rst}
+.. autofunction:: get_matching_subgraph_pairs
+```
+
+## torch.ao.ns.fx.graph_passes
+
+```{eval-rst}
+.. automodule:: torch.ao.ns.fx.graph_passes
+```
+
+```{eval-rst}
+.. currentmodule:: torch.ao.ns.fx.graph_passes
+```
+
+```{eval-rst}
+.. autofunction:: add_loggers_to_model
+```
+
+```{eval-rst}
+.. autofunction:: create_a_shadows_b
+```
+
+## torch.ao.pruning.sparsifier.utils
+
+```{eval-rst}
+.. automodule:: torch.ao.pruning.sparsifier.utils
+```
+
+```{eval-rst}
+.. currentmodule:: torch.ao.pruning.sparsifier.utils
+```
+
+```{eval-rst}
+.. autofunction:: fqn_to_module
+```
+
+```{eval-rst}
+.. autofunction:: swap_module
 ```

@@ -323,10 +323,10 @@ coverage_ignore_functions = [
     # torch.ao.nn.quantized.reference.modules.rnn
     "get_quantized_weight",
     # torch.ao.ns.fx.graph_matcher
-    "get_matching_subgraph_pairs",
+    # "get_matching_subgraph_pairs",
     # torch.ao.ns.fx.graph_passes
-    "add_loggers_to_model",
-    "create_a_shadows_b",
+    # "add_loggers_to_model",
+    # "create_a_shadows_b",
     # torch.ao.ns.fx.mappings
     "add_op_to_sets_of_related_ops",
     "get_base_name_for_op",
@@ -374,11 +374,11 @@ coverage_ignore_functions = [
     "mod_weight_bias_0",
     "mod_weight_detach",
     # torch.ao.pruning.sparsifier.utils
-    "fqn_to_module",
+    # "fqn_to_module",
     "get_arg_info_from_tensor_fqn",
     "module_contains_param",
     "module_to_fqn",
-    "swap_module",
+    # "swap_module",
     # torch.ao.quantization.backend_config.native
     "get_native_backend_config",
     "get_native_backend_config_dict",
