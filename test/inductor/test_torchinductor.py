@@ -10093,7 +10093,16 @@ for dtype in (torch.int32, torch.int64):
 
         for fn in (div_one, mul_one, add_zero, sub_zero):
             with self.subTest(op=fn.__name__):
-                self.common(fn, (torch.randn(3, 4),))
+                x_eager = torch.randn(3, 4, device=self.device)
+                x_compiled = x_eager.clone()
+                eager = fn(x_eager)
+                compiled = torch.compile(fn, backend="inductor")(x_compiled)
+                self.assertEqual(compiled.shape, eager.shape)
+                self.assertEqual(compiled.stride(), eager.stride())
+                self.assertEqual(compiled, eager)
+                self.assertEqual(x_compiled.shape, x_eager.shape)
+                self.assertEqual(x_compiled.stride(), x_eager.stride())
+                self.assertEqual(x_compiled, x_eager)
 
     @torch._inductor.config.patch({"joint_graph_constant_folding": True})
     def test_remove_no_ops_preserves_aliasing(self):

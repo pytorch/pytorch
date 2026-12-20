@@ -176,9 +176,7 @@ def remove_no_ops(
                 # See fx_passes/README.md ("Altering Aliasing").
                 node_storage = alias_tracker.storage_of(node)
                 src_storage = alias_tracker.storage_of(replacement)
-                if alias_tracker.creates_user_visible_alias(
-                    node_storage, src_storage
-                ):
+                if alias_tracker.creates_user_visible_alias(node_storage, src_storage):
                     return
             else:
                 if fake_tensors_eq(

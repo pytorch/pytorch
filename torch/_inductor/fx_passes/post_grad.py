@@ -1806,9 +1806,10 @@ def true_noop(*args, **kwargs):
 
 def _collect_output_storage(
     graph: torch.fx.Graph,
+    key: Callable[[torch.fx.Node], int | None] = get_node_storage,
 ) -> OrderedSet[int | None]:
     return OrderedSet(
-        get_node_storage(output)
+        key(output)
         for output in pytree.tree_leaves(graph.output_node().args[0])
         if isinstance(output, torch.fx.Node)
     )
@@ -1853,10 +1854,8 @@ class _UserVisibleAliasTracker:
         self.input_storages: OrderedSet[int | None] = OrderedSet(
             _storage_key(n) for n in graph.find_nodes(op="placeholder")
         )
-        self.output_storages: OrderedSet[int | None] = OrderedSet(
-            _storage_key(output)
-            for output in pytree.tree_leaves(graph.output_node().args[0])
-            if isinstance(output, torch.fx.Node)
+        self.output_storages: OrderedSet[int | None] = _collect_output_storage(
+            graph, _storage_key
         )
         self._replaced: dict[int | None, int | None] = {}
 
@@ -1874,8 +1873,7 @@ class _UserVisibleAliasTracker:
         if node_storage is not None and node_storage == src_storage:
             return False
         return node_storage in self.output_storages and (
-            src_storage in self.input_storages
-            or src_storage in self.output_storages
+            src_storage in self.input_storages or src_storage in self.output_storages
         )
 
     def record_replacement(
