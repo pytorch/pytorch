@@ -4214,6 +4214,7 @@ def forward(self, arg0_1, arg1_1, arg2_1, arg3_1, arg4_1):
 
     @supported_platform
     @skip_on_cpu
+    @expected_not_implemented_on_mps  # no sym_min/sym_max/rshift in Metal codegen
     def test_mask_mod_handles_symint_magic_methods(self, device):
         def run(q, k, v):
             ql, kl, frame = q.size(-2), k.size(-2), 32
