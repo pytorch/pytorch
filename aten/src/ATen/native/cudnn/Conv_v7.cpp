@@ -15,6 +15,7 @@
 
 #include <ATen/cuda/Exceptions.h>
 #include <ATen/native/cudnn/ConvShared.h>
+#include <c10/cuda/CUDACachingAllocator.h>
 #include <ATen/cuda/CUDAGraphsUtils.cuh>
 #include <limits>
 #include <utility>
