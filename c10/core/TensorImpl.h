@@ -67,6 +67,7 @@ class Tensor;
 class TensorBase;
 } // namespace at
 
+// CI timing experiment 20261219-r4-c10; not for landing.
 namespace c10 {
 
 /**
