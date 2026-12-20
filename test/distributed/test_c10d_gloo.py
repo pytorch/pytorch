@@ -1182,6 +1182,107 @@ class ProcessGroupGlooTest(MultiProcessTestCase):
         self.assertTrue(torch.equal(input, original))
 
     @requires_gloo()
+    def test_reduce_scatter_tensor_segmented(self):
+        store = c10d.FileStore(self.file_name, self.world_size)
+        dist.init_process_group(
+            backend="gloo",
+            store=store,
+            rank=self.rank,
+            world_size=self.world_size,
+        )
+
+        ws = self.world_size
+        # More than two 1 MiB segments per rank, with a non-zero remainder.
+        chunk_size = 2 * (4 * 1024 * 1024 // 4) + 7
+        input = (
+            torch.arange(ws * chunk_size, dtype=torch.float32)
+            + 100 * self.rank
+        )
+        original = input.clone()
+        output = torch.empty(chunk_size, dtype=torch.float32)
+
+        work = dist.reduce_scatter_single(output, input, async_op=True)
+        work.wait()
+
+        expected = torch.zeros(ws * chunk_size, dtype=torch.float32)
+        for source_rank in range(ws):
+            expected += (
+                torch.arange(ws * chunk_size, dtype=torch.float32)
+                + 100 * source_rank
+            )
+        expected = expected.chunk(ws)[self.rank]
+        self.assertTrue(torch.equal(output, expected))
+        self.assertTrue(torch.equal(input, original))
+
+    @requires_gloo()
+    def test_reduce_scatter_list_segmented(self):
+        store = c10d.FileStore(self.file_name, self.world_size)
+        dist.init_process_group(
+            backend="gloo",
+            store=store,
+            rank=self.rank,
+            world_size=self.world_size,
+        )
+
+        ws = self.world_size
+        chunk_size = 2 * (4 * 1024 * 1024 // 4) + 7
+        chunks = [
+            torch.arange(chunk_size, dtype=torch.float32)
+            + 1000 * chunk_index
+            + 100 * self.rank
+            for chunk_index in range(ws)
+        ]
+        originals = [chunk.clone() for chunk in chunks]
+        output = torch.empty(chunk_size, dtype=torch.float32)
+
+        work = dist.reduce_scatter(output, chunks, async_op=True)
+        work.wait()
+
+        expected = (
+            ws * torch.arange(chunk_size, dtype=torch.float32)
+            + 1000 * ws * self.rank
+            + 100 * ws * (ws - 1) / 2
+        )
+        self.assertTrue(torch.equal(output, expected))
+        for chunk, original in zip(chunks, originals, strict=True):
+            self.assertTrue(torch.equal(chunk, original))
+
+    @requires_gloo()
+    def test_reduce_scatter_single_concurrent_segmented(self):
+        store = c10d.FileStore(self.file_name, self.world_size)
+        dist.init_process_group(
+            backend="gloo",
+            store=store,
+            rank=self.rank,
+            world_size=self.world_size,
+        )
+
+        ws = self.world_size
+        chunk_size = 2 * (4 * 1024 * 1024 // 4) + 7
+        outputs = []
+        works = []
+        for work_index in range(3):
+            input = (
+                torch.arange(ws * chunk_size, dtype=torch.float32)
+                + 100 * self.rank
+                + 1000 * work_index
+            )
+            output = torch.empty(chunk_size, dtype=torch.float32)
+            outputs.append(output)
+            works.append(
+                dist.reduce_scatter_single(output, input, async_op=True)
+            )
+
+        for work_index, work in enumerate(works):
+            work.wait()
+            expected = (
+                ws * torch.arange(ws * chunk_size, dtype=torch.float32)
+                + 100 * ws * (ws - 1) / 2
+                + 1000 * ws * work_index
+            ).chunk(ws)[self.rank]
+            self.assertTrue(torch.equal(outputs[work_index], expected))
+
+    @requires_gloo()
     def test_reduce_scatter_tensor_complex(self):
         store = c10d.FileStore(self.file_name, self.world_size)
         dist.init_process_group(
@@ -2471,6 +2572,45 @@ class ProcessGroupGlooReduceScatterUnevenTest(MultiProcContinuousTest):
                 if op == c10d.ReduceOp.AVG:
                     list_expect /= ws
                 self.assertTrue(torch.allclose(list_output, list_expect))
+
+
+class ProcessGroupGlooReduceScatterTwoRankTest(MultiProcessTestCase):
+    world_size = 2
+
+    def setUp(self):
+        super().setUp()
+        self._spawn_processes()
+
+    @classmethod
+    def backend_str(cls, device):
+        return "gloo"
+
+    @requires_gloo()
+    def test_reduce_scatter_single_segmented(self):
+        store = c10d.FileStore(self.file_name, self.world_size)
+        dist.init_process_group(
+            backend="gloo",
+            store=store,
+            rank=self.rank,
+            world_size=self.world_size,
+        )
+
+        ws = self.world_size
+        chunk_size = 2 * (4 * 1024 * 1024 // 4) + 7
+        input = (
+            torch.arange(ws * chunk_size, dtype=torch.float32)
+            + 100 * self.rank
+        )
+        output = torch.empty(chunk_size, dtype=torch.float32)
+
+        work = dist.reduce_scatter_single(output, input, async_op=True)
+        work.wait()
+
+        expected = (
+            ws * torch.arange(ws * chunk_size, dtype=torch.float32)
+            + 100 * ws * (ws - 1) / 2
+        ).chunk(ws)[self.rank]
+        self.assertTrue(torch.equal(output, expected))
 
 
 class DistributedDataParallelTest(

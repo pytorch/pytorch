@@ -90,6 +90,8 @@
 
 namespace c10d {
 
+constexpr uint8_t kReduceScatterSlotPrefix = 0x09;
+
 TORCH_DECLARE_TYPED_REGISTRY(
     GlooAllreduceRegistry,
     c10::DeviceType,
@@ -388,12 +390,16 @@ class AsyncAllreduceCoalescedWork : public AsyncAllreduceWork {
 
 class AsyncReduceScatterWork : public ProcessGroupGloo::AsyncWork {
  public:
+  enum class Mode { Single, List };
+
   AsyncReduceScatterWork(
       std::shared_ptr<gloo::Context> context,
       std::vector<at::Tensor> inputs,
       std::vector<at::Tensor> outputs,
       ReduceOp reduceOp,
-      uint32_t tag,
+      bool localEligible,
+      Mode mode,
+      std::vector<uint32_t> tags,
       uint64_t seq,
       std::chrono::milliseconds timeout)
       : ProcessGroupGloo::AsyncWork(
@@ -407,9 +413,10 @@ class AsyncReduceScatterWork : public ProcessGroupGloo::AsyncWork {
         inputs(std::move(inputs)),
         outputs(std::move(outputs)),
         reduceOp(std::move(reduceOp)),
-        tag(tag) {
-    initializeInputs();
-  }
+        localEligible(localEligible),
+        mode(mode),
+        tags(std::move(tags)),
+        seq(seq) {}
 
   const std::vector<at::Tensor> getInputTensors() override {
     return inputs;
@@ -420,24 +427,85 @@ class AsyncReduceScatterWork : public ProcessGroupGloo::AsyncWork {
   }
 
   void run() override {
-    for (const auto index : c10::irange(algorithmInputs.size())) {
-      GENERATE_ALL_TYPES(
-          algorithmInputs[index].scalar_type(), reduceScatter, this, index);
-      if (reduceOp == ReduceOp::AVG) {
-        const auto chunkSize = static_cast<size_t>(outputs[index].size(0));
-        algorithmInputs[index]
-            .narrow(0, context_->rank * chunkSize, chunkSize)
-            .div_(context_->size);
+    const auto useNative =
+        context_->size == 1 ? localEligible : agreeOnNativePath();
+    if (useNative) {
+      auto nativeInputs = mode == Mode::List
+          ? std::vector<at::Tensor>{at::cat(inputs, 0)}
+          : inputs;
+      initializeInputs(nativeInputs);
+      for (const auto index : c10::irange(algorithmInputs.size())) {
+        GENERATE_ALL_TYPES(
+            algorithmInputs[index].scalar_type(), reduceScatter, this, index);
+        if (reduceOp == ReduceOp::AVG) {
+          const auto chunkSize = static_cast<size_t>(outputs[index].size(0));
+          algorithmInputs[index]
+              .narrow(0, context_->rank * chunkSize, chunkSize)
+              .div_(context_->size);
+        }
+        copyOutput(
+            algorithmInputs[index], outputs[index], inputIsComplex[index]);
       }
-      copyOutput(algorithmInputs[index], outputs[index], inputIsComplex[index]);
+    } else if (mode == Mode::Single) {
+      for (const auto index : c10::irange(inputs.size())) {
+        runFallbackAllreduce(inputs[index], tags[index + 1]);
+        const auto chunkSize = static_cast<size_t>(outputs[index].size(0));
+        outputs[index].copy_(
+            inputs[index].narrow(0, context_->rank * chunkSize, chunkSize));
+      }
+    } else {
+      std::vector<at::Tensor> buffers;
+      buffers.reserve(context_->size);
+      for (const auto index : c10::irange(context_->size)) {
+        if (static_cast<size_t>(index) == static_cast<size_t>(context_->rank)) {
+          outputs[0].copy_(inputs[index]);
+          buffers.push_back(outputs[0]);
+        } else {
+          buffers.push_back(inputs[index].clone());
+        }
+      }
+      for (const auto index : c10::irange(context_->size)) {
+        runFallbackAllreduce(buffers[index], tags[index + 1]);
+      }
     }
   }
 
  private:
-  void initializeInputs() {
+  bool agreeOnNativePath() {
+    auto flag =
+        at::empty({1}, at::TensorOptions().dtype(at::kLong).device(at::kCPU));
+    flag.fill_(localEligible ? 1 : 0);
+
+    gloo::AllreduceOptions preflight(context_);
+    preflight.setTag(tags[0]);
+    preflight.setTimeout(getTimeout());
+    preflight.setReduceFunction(
+        static_cast<void (*)(void*, const void*, const void*, size_t)>(
+            &::gloo::sum<int64_t>));
+    preflight.setOutput<int64_t>(flag.data_ptr<int64_t>(), 1);
+    ::gloo::allreduce(preflight);
+
+    return *flag.data_ptr<int64_t>() == context_->size;
+  }
+
+  void runFallbackAllreduce(at::Tensor& tensor, uint32_t allreduceTag) {
+    std::vector<at::Tensor> tensors{tensor};
+    auto work = GlooAllreduceRegistry()->Create(
+        tensor.device().type(),
+        context_,
+        tensors,
+        reduceOp,
+        allreduceTag,
+        seq,
+        getTimeout());
+    work->run();
+    work->synchronize();
+  }
+
+  void initializeInputs(const std::vector<at::Tensor>& nativeInputs) {
     algorithmInputs.reserve(inputs.size());
     inputIsComplex.reserve(inputs.size());
-    for (const auto& input : inputs) {
+    for (const auto& input : nativeInputs) {
       const auto isComplex = input.is_complex();
       if (isComplex) {
         TORCH_CHECK(
@@ -469,7 +537,7 @@ class AsyncReduceScatterWork : public ProcessGroupGloo::AsyncWork {
     const auto elementCount = static_cast<size_t>(input.numel());
     const auto chunkElements = elementCount / context_->size;
     const auto chunkBytes = chunkElements * elementSize;
-    constexpr size_t kMaxSegmentSize = 1024 * 1024;
+    constexpr size_t kMaxSegmentSize = 4 * 1024 * 1024;
     const auto maxSegmentElements =
         std::max<size_t>(1, kMaxSegmentSize / elementSize);
     const auto segmentsPerRank = std::max<size_t>(
@@ -488,14 +556,23 @@ class AsyncReduceScatterWork : public ProcessGroupGloo::AsyncWork {
       segmentOffset += segmentLengths[segment];
     }
 
-    auto buffer = context_->createUnboundBuffer(
-        getDataPointer<T>(input), elementCount * elementSize);
+    auto* inputPointer = getDataPointer<T>(input);
+    std::array<std::unique_ptr<gloo::transport::UnboundBuffer>, 2>
+        sendBuffers{};
+    sendBuffers[0] =
+        context_->createUnboundBuffer(inputPointer, elementCount * elementSize);
+    sendBuffers[1] =
+        context_->createUnboundBuffer(inputPointer, elementCount * elementSize);
     const auto maxSegmentBytes =
         *std::max_element(segmentLengths.begin(), segmentLengths.end());
     auto tmpAllocation = std::make_unique<uint8_t[]>(maxSegmentBytes * 2);
-    auto tmpBuffer =
-        context_->createUnboundBuffer(tmpAllocation.get(), maxSegmentBytes * 2);
-    const auto slot = gloo::Slot::build(0x09, tag);
+    std::array<std::unique_ptr<gloo::transport::UnboundBuffer>, 2>
+        receiveBuffers{};
+    receiveBuffers[0] =
+        context_->createUnboundBuffer(tmpAllocation.get(), maxSegmentBytes);
+    receiveBuffers[1] = context_->createUnboundBuffer(
+        tmpAllocation.get() + maxSegmentBytes, maxSegmentBytes);
+    const auto slot = gloo::Slot::build(kReduceScatterSlotPrefix, tags[0]);
     const auto reduce = toFunction<T>(reduceOp);
     const auto recvRank =
         (context_->size + context_->rank + 1) % context_->size;
@@ -524,35 +601,37 @@ class AsyncReduceScatterWork : public ProcessGroupGloo::AsyncWork {
     for (size_t iteration = 0; iteration < receiveCount + 2; ++iteration) {
       if (iteration >= 2) {
         const auto previous = iteration - 2;
+        const auto previousBufferIndex = previous & 1;
         auto [receiveOffset, receiveLength] =
             segmentInfo(receiveSegment(previous));
         if (receiveLength > 0) {
-          tmpBuffer->waitRecv(getTimeout());
+          receiveBuffers[previousBufferIndex]->waitRecv(getTimeout());
           reduce(
-              static_cast<uint8_t*>(buffer->ptr) + receiveOffset,
-              static_cast<const uint8_t*>(buffer->ptr) + receiveOffset,
-              static_cast<const uint8_t*>(tmpBuffer->ptr) +
-                  (previous & 1) * maxSegmentBytes,
+              reinterpret_cast<uint8_t*>(inputPointer) + receiveOffset,
+              reinterpret_cast<const uint8_t*>(inputPointer) + receiveOffset,
+              static_cast<const uint8_t*>(
+                  receiveBuffers[previousBufferIndex]->ptr),
               receiveLength / elementSize);
         }
 
         auto [sendOffset, sendLength] = segmentInfo(sendSegment(previous));
         if (sendLength > 0) {
-          buffer->waitSend(getTimeout());
+          sendBuffers[previousBufferIndex]->waitSend(getTimeout());
         }
       }
 
       if (iteration < receiveCount) {
+        const auto bufferIndex = iteration & 1;
         auto [sendOffset, sendLength] = segmentInfo(sendSegment(iteration));
         if (sendLength > 0) {
-          buffer->send(sendRank, slot, sendOffset, sendLength);
+          sendBuffers[bufferIndex]->send(
+              sendRank, slot, sendOffset, sendLength);
         }
 
         auto [receiveOffset, receiveLength] =
             segmentInfo(receiveSegment(iteration));
         if (receiveLength > 0) {
-          tmpBuffer->recv(
-              recvRank, slot, (iteration & 1) * maxSegmentBytes, receiveLength);
+          receiveBuffers[bufferIndex]->recv(recvRank, slot, 0, receiveLength);
         }
       }
     }
@@ -572,7 +651,10 @@ class AsyncReduceScatterWork : public ProcessGroupGloo::AsyncWork {
   std::vector<at::Tensor> inputs;
   std::vector<at::Tensor> outputs;
   const ReduceOp reduceOp;
-  const uint32_t tag;
+  const bool localEligible;
+  const Mode mode;
+  const std::vector<uint32_t> tags;
+  const uint64_t seq;
   std::vector<at::Tensor> algorithmInputs;
   std::vector<bool> inputIsComplex;
 };
