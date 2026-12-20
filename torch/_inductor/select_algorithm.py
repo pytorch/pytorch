@@ -67,6 +67,7 @@ from .codegen.simd import DerivedIterationRangesRoot
 from .codegen.simd_kernel_features import SIMDKernelFeatures
 from .codegen.subgraph import SubgraphChoiceCaller, SubgraphCompileError
 from .codegen.triton import (
+    is_sympy_integer_like,
     texpr,
     TMACompatibilityChecker,
     TritonKernel,
@@ -535,6 +536,11 @@ class ModificationWrapper(V.WrapperHandler):  # type: ignore[name-defined]
     def indirect_indexing(self, index_var: str, size, check, wrap_neg=True):
         """Convert index variable to symbolic form."""
         return sympy_index_symbol(str(index_var))
+
+    def index_expr(self, expr: sympy.Expr, dtype: torch.dtype):
+        if is_sympy_integer_like(expr):
+            return self._inner.constant(int(expr), dtype)
+        return self._inner.index_expr(expr, dtype)
 
     # pyrefly: ignore [bad-override]
     def store(

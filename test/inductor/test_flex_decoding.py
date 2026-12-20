@@ -843,6 +843,43 @@ class TestFlexDecoding(InductorTestCase):
         )
 
     @supported_platform
+    @skip_on_cpu
+    @common_utils.parametrize("backend", ["TRITON", "TRITON_DECODE"])
+    @common_utils.parametrize("mod_type", ["mask_mod", "score_mod"])
+    def test_specialized_symint_offset(self, device, backend, mod_type):
+        q_len = 1 if backend == "TRITON_DECODE" else S // 2
+        offset = S // 2 + 1
+        kernel_options = {"BACKEND": backend}
+
+        def run(q, k, v, q_offset):
+            torch._check(q_offset == offset)
+
+            def mask_mod(b, h, q_idx, kv_idx):
+                return kv_idx <= q_idx + q_offset
+
+            def score_mod(score, b, h, q_idx, kv_idx):
+                return torch.where(kv_idx <= q_idx + q_offset, score, -float("inf"))
+
+            if mod_type == "score_mod":
+                return flex_attention(
+                    q, k, v, score_mod=score_mod, kernel_options=kernel_options
+                )
+            block_mask = create_block_mask(
+                mask_mod, None, None, q.size(-2), k.size(-2), device=device
+            )
+            return flex_attention(
+                q, k, v, block_mask=block_mask, kernel_options=kernel_options
+            )
+
+        q = torch.randn(1, 1, q_len, D, device=device, dtype=torch.float16)
+        k = torch.randn(1, 1, S, D, device=device, dtype=torch.float16)
+        v = torch.randn(1, 1, S, D, device=device, dtype=torch.float16)
+
+        expected = run(q, k, v, offset)
+        actual = torch.compile(run, fullgraph=True, dynamic=True)(q, k, v, offset)
+        self.assertEqual(actual, expected, atol=2e-2, rtol=2e-2)
+
+    @supported_platform
     @parametrize_device_dtype("dtypes_fast")
     def test_load_from_bias_seq_only(self, device, dtype):
         bias = torch.randn(1, S, device=device, dtype=dtype)
