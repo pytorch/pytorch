@@ -57,7 +57,7 @@ from typing_extensions import deprecated
 
 
 if TYPE_CHECKING:
-    from collections.abc import Iterable, Iterator
+    from collections.abc import Iterable, Iterator, Sequence
     from pathlib import Path
 
 import torch
@@ -289,6 +289,9 @@ def _probe_tools_id() -> bool:
     err, *_ = _cuda_runtime.cudaGraphNodeGetToolsId(
         0
     )  # pyrefly: ignore[missing-attribute]
+    # The failed call is also left as the last error of the libcudart PyTorch shares,
+    # where PyTorch's next error check would report it as its own.
+    _cuda_runtime.cudaGetLastError()  # pyrefly: ignore[missing-attribute]
     if (
         err
         not in (
@@ -505,11 +508,9 @@ _GRAPH_ANNOTATIONS: dict[int, _GraphAnnotations] = {}
 _REGISTRY_LOCK = threading.RLock()
 
 
-def note_sourceless_node(tools_id: int) -> None:
-    """Record that this node's type carries no source node id, so a source-keyed capture
-    still aliases it into exec space. Called by whichever backend discovered the node (it
-    has the node type in hand; the registry does not). Not a public API."""
-    if not source_keyed():
+def note_sourceless_node(tools_id: int, node_type: Any) -> None:
+    """Record an exec-alias candidate for a source-keyed capture."""
+    if not source_keyed() or node_type_has_source_id(node_type):
         return
     with _REGISTRY_LOCK:
         graph = _GRAPH_ANNOTATIONS.setdefault(tools_id >> 32, _GraphAnnotations())
@@ -552,25 +553,50 @@ def annotation_for(tools_id: int) -> dict[str, Any] | None:
         return None if graph is None else graph.annotations.get(tools_id & 0xFFFFFFFF)
 
 
-def transfer_node_annotation(old_tools_id: int, new_tools_id: int) -> None:
-    """Move what is recorded for one capture-graph node to another node of the same
-    graph. Used when a capture-end hook replaces a node (``rewrite_small_memsets`` in
-    ``torch.cuda.graphs``) so a ``mark_kernels`` annotation follows the work. Pending
-    scope ids are rewritten too, for captures that resolve after the pass. Not a public
-    API."""
+def transfer_node_annotations(
+    old_tools_id: int, new_tools_ids: Sequence[int], *, keep_old: bool = False
+) -> None:
+    """Copy or move what is recorded for one capture-graph node to one or more
+    replacement nodes of the same graph. Used when a capture-end hook replaces
+    or splits a node (``rewrite_small_memsets`` and ``rewrite_d2d_memcpys`` in
+    ``torch.cuda.graphs``) so a ``mark_kernels`` annotation follows the work.
+    When ``keep_old`` is True (e.g. a mixed ``MEMCPY_BATCH`` node shrunk in
+    place), the original node keeps its annotation too. Not a public API."""
+    if not new_tools_ids:
+        return
     with _REGISTRY_LOCK:
         for _annotation, tools_ids in _pending_scopes:
-            for i, tools_id in enumerate(tools_ids):
-                if tools_id == old_tools_id:
-                    tools_ids[i] = new_tools_id
+            if old_tools_id in tools_ids:
+                updated: list[int] = []
+                for tools_id in tools_ids:
+                    if tools_id == old_tools_id:
+                        if keep_old:
+                            updated.append(old_tools_id)
+                        updated.extend(new_tools_ids)
+                    else:
+                        updated.append(tools_id)
+                tools_ids[:] = updated
         graph = _GRAPH_ANNOTATIONS.get(old_tools_id >> 32)
         if graph is None:
             return
-        old_node, new_node = old_tools_id & 0xFFFFFFFF, new_tools_id & 0xFFFFFFFF
+        old_node = old_tools_id & 0xFFFFFFFF
+        new_nodes = [tid & 0xFFFFFFFF for tid in new_tools_ids]
         if old_node in graph.annotations:
-            graph.annotations[new_node] = graph.annotations.pop(old_node)
+            ann = (
+                graph.annotations[old_node]
+                if keep_old
+                else graph.annotations.pop(old_node)
+            )
+            for new_node in new_nodes:
+                graph.annotations[new_node] = dict(ann)
         if old_node in graph.py_stacks:
-            graph.py_stacks[new_node] = graph.py_stacks.pop(old_node)
+            stack = (
+                graph.py_stacks[old_node] if keep_old else graph.py_stacks.pop(old_node)
+            )
+            for new_node in new_nodes:
+                graph.py_stacks[new_node] = stack
+        if not keep_old:
+            graph.sourceless_nodes.discard(old_node)
 
 
 # Node types we annotate (kernels, memcpys, memcpy batches, memsets, batch mem ops, event
@@ -613,37 +639,33 @@ def _get_annotatable_types() -> set[Any]:
 # absent, so reading the enum at import time would break `import torch`.
 _NESTED_GRAPH_TYPES: set[Any] | None = None
 
-# Node types CUPTI reports with no sourceGraphNodeId, so a consumer can only ever name them
-# by their exec node id (see records.SOURCE_GRAPH_NODE_FIELD). MEMCPY is here because a
-# graph memcpy node surfaces as either the MEMCPY or the MEMCPY2 (peer-to-peer) activity
-# kind depending on where its endpoints live, and only MEMCPY2 lacks the field -- the graph
-# node type cannot tell the two apart, so both get the alias and the non-P2P case just
-# carries a duplicate key. Memcpy batches can also emit MEMCPY2 records.
-# Lazily initialized like the sets above.
-_SOURCELESS_NODE_TYPES: set[Any] | None = None
-
-
-def _get_sourceless_node_types() -> set[Any]:
-    global _SOURCELESS_NODE_TYPES
-    if _SOURCELESS_NODE_TYPES is None:
-        node_types = _cuda_driver.CUgraphNodeType  # pyrefly: ignore[missing-attribute]
-        sourceless = {
-            node_types.CU_GRAPH_NODE_TYPE_HOST,
-            node_types.CU_GRAPH_NODE_TYPE_MEMCPY,
-        }
-        memcpy_batch = getattr(node_types, "CU_GRAPH_NODE_TYPE_MEMCPY_BATCH", None)
-        if memcpy_batch is not None:
-            sourceless.add(memcpy_batch)
-        _SOURCELESS_NODE_TYPES = sourceless
-    return _SOURCELESS_NODE_TYPES
-
 
 def node_type_has_source_id(node_type: Any) -> bool:
-    """Whether CUPTI reports a source (capture-graph) node id for this node type, i.e.
-    whether an annotation kept on the capture graph can name it. The driver enums are int
-    subclasses, so this takes the runtime enum the walk has or the plain int CUPTI reports
-    just as well. Not a public API."""
-    return node_type not in _get_sourceless_node_types()
+    """Whether all activity kinds a node can emit carry a capture-graph node ID."""
+    node_types = _cuda_driver.CUgraphNodeType  # pyrefly: ignore[missing-attribute]
+    is_memcpy = node_type in (
+        node_types.CU_GRAPH_NODE_TYPE_MEMCPY,
+        getattr(node_types, "CU_GRAPH_NODE_TYPE_MEMCPY_BATCH", None),
+    )
+    if not is_memcpy and node_type != node_types.CU_GRAPH_NODE_TYPE_HOST:
+        return True
+
+    try:
+        from cupti.cupti import ActivityKind  # pyrefly: ignore[missing-import]
+
+        from torch.profiler._cuspy.records import SOURCE_GRAPH_NODE_FIELD
+    except ImportError:
+        # The edge-walk backend also works without the CUPTI field catalog.
+        return False
+
+    # A copy node can emit either MEMCPY or MEMCPY2. Keep the exec alias
+    # if either kind lacks the field. CUPTI 13.5.1 adds it to MEMCPY2.
+    if is_memcpy:
+        return (
+            ActivityKind.MEMCPY in SOURCE_GRAPH_NODE_FIELD
+            and ActivityKind.MEMCPY2 in SOURCE_GRAPH_NODE_FIELD
+        )
+    return ActivityKind.GRAPH_HOST_NODE in SOURCE_GRAPH_NODE_FIELD
 
 
 def _get_nested_graph_types() -> set[Any]:
@@ -780,8 +802,7 @@ def _end_kernel_scope(scope: _KernelScope) -> list[int]:
                 node
             )
         )
-        if not node_type_has_source_id(node_type):
-            note_sourceless_node(tools_id)
+        note_sourceless_node(tools_id, node_type)
         tools_ids.append(tools_id)
 
     if nested_seen:
@@ -1180,10 +1201,9 @@ def alias_sourceless_to_exec_graph(
 
     The counterpart of :func:`remap_to_exec_graph` for a capture that chose
     ``annotation_config={"key_by": "source"}``: its annotations stay on the capture graph,
-    but host and (peer-to-peer) memcpy nodes are reported by CUPTI without a source node
-    id, so a consumer can only name them by their exec node id. Those entries -- and only
-    those -- are copied to the exec key, leaving the capture key in place: the two keys
-    share one annotation dict, so a later merge into either is seen through both.
+    but activity kinds without a source node ID need an exec key. This includes host nodes
+    and, before CUPTI 13.5.1, peer-to-peer copies. The copy shares the annotation dict with
+    the capture key, so a later merge into either is seen through both.
 
     Each instantiate() mints a fresh exec id, so the previous instantiate's aliases are
     dropped first rather than left behind. Returns the exec graph id the aliases are under
