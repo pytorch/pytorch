@@ -17,7 +17,7 @@ namespace libkineto {
 // Note : All activity types are not enabled by default. Please add them
 // at correct position in the enum
 enum class ActivityType {
-  // Activity types enabled by default
+  // Activity types enabled by default (also see kDefaultOptionalActivityTypes)
   CPU_OP = 0, // cpu side ops
   USER_ANNOTATION = 1,
   GPU_USER_ANNOTATION = 2,
@@ -37,7 +37,7 @@ enum class ActivityType {
   CUDA_EVENT = 16, // CUDA event activities (cudaEventRecord, etc.)
   MTIA_COUNTERS = 17, // MTIA hardware counter events (HBM, cache, DPE, SFU)
 
-  // Optional Activity types
+  // Optional Activity types (on by default if in kDefaultOptionalActivityTypes)
   GLOW_RUNTIME = 18, // host side glow runtime events
   // Reserved and no longer produced: the CUPTI range profiler that emitted this
   // activity was removed. The value stays fixed so existing traces and other
@@ -67,12 +67,30 @@ enum class ActivityType {
 // Return an array of all activity types except COUNT
 constexpr int activityTypeCount = (int)ActivityType::ENUM_COUNT;
 
-// Optional types on by default like their CUDA counterparts: PTI links XPU
-// kernels to CPU ops only through XPU runtime/driver records.
+// Optional types that are on by default. PTI links XPU kernels to CPU ops only
+// through XPU_RUNTIME/XPU_DRIVER records; XPU_SYNC matches CUDA_SYNC. Unlike
+// CUPTI's, XPU_DRIVER records the Level Zero call behind every SYCL call.
 inline constexpr std::array<ActivityType, 3> kDefaultOptionalActivityTypes{
     ActivityType::XPU_RUNTIME,
     ActivityType::XPU_DRIVER,
     ActivityType::XPU_SYNC};
+static_assert(
+    [] {
+      for (size_t i = 0; i < kDefaultOptionalActivityTypes.size(); ++i) {
+        const auto type = kDefaultOptionalActivityTypes[i];
+        if (type < ActivityType::OPTIONAL_ACTIVITY_TYPE_START ||
+            type >= ActivityType::ENUM_COUNT) {
+          return false;
+        }
+        for (size_t j = 0; j < i; ++j) {
+          if (kDefaultOptionalActivityTypes[j] == type) {
+            return false;
+          }
+        }
+      }
+      return true;
+    }(),
+    "kDefaultOptionalActivityTypes must list distinct optional activity types");
 constexpr int defaultActivityTypeCount =
     (int)ActivityType::OPTIONAL_ACTIVITY_TYPE_START +
     (int)kDefaultOptionalActivityTypes.size();
