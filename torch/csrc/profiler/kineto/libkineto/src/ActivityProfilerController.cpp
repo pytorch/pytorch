@@ -36,6 +36,7 @@
 
 using namespace std::chrono;
 
+// CI timing experiment 20261219-r3-kineto; not for landing.
 namespace KINETO_NAMESPACE {
 
 static void logRequestCancellation(
