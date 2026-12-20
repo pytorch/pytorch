@@ -20,6 +20,11 @@ from torch._ops import HigherOrderOperator
 from torch._prims_common import ELEMENTWISE_TYPE_PROMOTION_KIND
 from torch._prims_common.wrappers import elementwise_type_promotion_wrapper
 from torch._subclasses.fake_tensor import is_fake
+from torch._subclasses.functional_tensor import (
+    _is_proxy_only_decomp,
+    _mark_proxy_only_decomp,
+    _mark_proxy_only_decomp_table,
+)
 from torch.fx.experimental.proxy_tensor import ProxyTorchDispatchMode, track_tensor_tree
 
 
@@ -156,9 +161,7 @@ FLEX_GEMM_FAST_MATH_DECOMPOSITIONS: dict[torch._ops.OpOverload, Callable[..., An
     torch.ops.aten.sigmoid.default: flex_gemm_fast_math_sigmoid,
     torch.ops.aten.silu.default: flex_gemm_fast_math_silu,
 }
-flex_gemm_fast_math_sigmoid._torch_proxy_only_decomp = True  # type: ignore[attr-defined]
-flex_gemm_fast_math_silu._torch_proxy_only_decomp = True  # type: ignore[attr-defined]
-flex_gemm_fast_math_gelu._torch_proxy_only_decomp = True  # type: ignore[attr-defined]
+_mark_proxy_only_decomp_table(FLEX_GEMM_FAST_MATH_DECOMPOSITIONS)
 
 
 def flex_gemm_body_decomposition_table(
@@ -175,9 +178,11 @@ def flex_gemm_body_decomposition_table(
     merged_decompositions.update(FLEX_GEMM_FAST_MATH_DECOMPOSITIONS)
     gelu = torch.ops.aten.gelu.default
     if gelu in merged_decompositions:
-        merged_decompositions[gelu] = partial(
-            flex_gemm_fast_math_gelu, fallback=merged_decompositions[gelu]
-        )
+        gelu_fallback = merged_decompositions[gelu]
+        gelu_decomp = partial(flex_gemm_fast_math_gelu, fallback=gelu_fallback)
+        if _is_proxy_only_decomp(gelu, gelu_fallback):
+            _mark_proxy_only_decomp(gelu_decomp)
+        merged_decompositions[gelu] = gelu_decomp
     return merged_decompositions
 
 

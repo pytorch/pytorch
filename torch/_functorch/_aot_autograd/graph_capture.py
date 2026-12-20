@@ -21,6 +21,7 @@ from torch.fx.experimental.proxy_tensor import make_fx
 from torchgen.utils import dataclass_repr
 
 from .. import config
+from .collect_metadata_analysis import _metadata_decomposition_table
 from .descriptors import AOTInput, BackwardTokenAOTInput
 from .functional_utils import (
     assert_functional_graph,
@@ -250,7 +251,7 @@ def _prepare_graph_capture_tracing(
         is_joint_structure=trace_joint,
         meta=fw_metadata,
         fw_only=flat_fn,
-        decomposition_table=aot_config.decompositions,
+        decomposition_table=_metadata_decomposition_table(aot_config),
     )
     fn_to_trace = subclass_tracing_info.plain_tensor_trace_fn
     updated_flat_args = subclass_tracing_info.plain_tensor_args

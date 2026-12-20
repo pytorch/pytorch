@@ -1567,10 +1567,9 @@ class ExportedProgram:
 
              Custom non-CIA decompositions run underneath ``FunctionalTensorMode``
              (receiving ``FunctionalTensor`` inputs so in-place and view mutations
-             they emit are functionalized, without emitting ``_assert_tensor_metadata``
-             on internal ``.to()`` casts, and returning ``NotImplemented`` leaves
-             the op undecomposed). Built-in PyTorch decompositions continue to run
-             on the proxy path.
+             they emit are functionalized; returning ``NotImplemented`` falls back
+             to standard dispatch). Built-in core ATen, RNG, Inductor, and export
+             CIA decompositions continue to run on the proxy path.
 
 
         Some examples:

@@ -16,7 +16,10 @@ import torch
 import torch.library
 from torch._ops import HigherOrderOperator, OperatorBase, OpOverload, OpOverloadPacket
 from torch._prims_common import CustomOutParamAnnotation
-from torch._subclasses.functional_tensor import FunctionalTensor
+from torch._subclasses.functional_tensor import (
+    _mark_proxy_only_decomp,
+    FunctionalTensor,
+)
 from torch.utils import _pytree as pytree
 
 
@@ -206,13 +209,58 @@ def _convert_out_params(f):
     return f
 
 
-def register_decomposition(
+def _register_decomposition_impl(
     aten_op,
-    registry=None,
+    registry,
     *,
-    type="post_autograd",
-    unsafe=False,
-    _proxy_only: bool | None = None,
+    type: str,
+    unsafe: bool,
+    proxy_only: bool,
+) -> Callable[[Callable[_P, _T]], Callable[_P, _T]]:
+    if type not in {"post_autograd", "pre_autograd", "meta"}:
+        raise AssertionError(
+            f"type must be one of post_autograd, pre_autograd, or meta, got {type}"
+        )
+
+    def decomposition_decorator(fn: Callable[_P, _T]) -> Callable[_P, _T]:
+        orig_fn = fn
+        if not unsafe:
+            fn = _convert_out_params(fn)
+
+        nonlocal registry
+        if registry is None:
+            registry = global_decomposition_table[type]
+
+        if proxy_only and not unsafe:
+            _mark_proxy_only_decomp(fn)
+
+        def register(op):
+            _add_op_to_registry(registry, op, fn)
+
+        # To handle allowing multiple aten_ops at once
+        pytree.tree_map_(register, aten_op)
+        return orig_fn
+
+    return decomposition_decorator
+
+
+def _register_proxy_only_decomposition(
+    aten_op,
+    registry,
+    *,
+    type: str = "post_autograd",
+    unsafe: bool = False,
+) -> Callable[[Callable[_P, _T]], Callable[_P, _T]]:
+    """Internal helper for built-in registries whose decompositions remain on
+    the proxy path rather than running underneath ``FunctionalTensorMode``.
+    """
+    return _register_decomposition_impl(
+        aten_op, registry, type=type, unsafe=unsafe, proxy_only=True
+    )
+
+
+def register_decomposition(
+    aten_op, registry=None, *, type="post_autograd", unsafe=False
 ) -> Callable[[Callable[_P, _T]], Callable[_P, _T]]:
     """
     A decorator to register a function as a decomposition to the Python
@@ -236,34 +284,9 @@ def register_decomposition(
     unsafe kwarg is for reuse of this function for registering non-function
     things
     """
-
-    if type not in {"post_autograd", "pre_autograd", "meta"}:
-        raise AssertionError(
-            f"type must be one of post_autograd, pre_autograd, or meta, got {type}"
-        )
-
-    def decomposition_decorator(fn: Callable[_P, _T]) -> Callable[_P, _T]:
-        orig_fn = fn
-        if not unsafe:
-            fn = _convert_out_params(fn)
-
-        nonlocal registry
-        is_global = registry is None
-        if is_global:
-            registry = global_decomposition_table[type]
-
-        if not unsafe and (_proxy_only if _proxy_only is not None else is_global):
-            fn._torch_proxy_only_decomp = True  # type: ignore[attr-defined]
-            orig_fn._torch_proxy_only_decomp = True  # type: ignore[attr-defined]
-
-        def register(op):
-            _add_op_to_registry(registry, op, fn)
-
-        # To handle allowing multiple aten_ops at once
-        pytree.tree_map_(register, aten_op)
-        return orig_fn
-
-    return decomposition_decorator
+    return _register_decomposition_impl(
+        aten_op, registry, type=type, unsafe=unsafe, proxy_only=False
+    )
 
 
 def get_decompositions(
@@ -335,6 +358,18 @@ def remove_decompositions(
 # populate the table
 import torch._decomp.decompositions
 import torch._refs
+
+
+# Built-in decompositions populated above remain on the proxy path (below
+# FunctionalTensorMode); user calls to `register_decomposition` after module
+# init are not marked here so user decompositions still get functionalized.
+for _table in global_decomposition_table.values():
+    for _fn in _table.values():
+        _mark_proxy_only_decomp(_fn)
+        # Also mark the unwrapped built-in function when _convert_out_params
+        # wrapped it (e.g. nop_decomposition used directly by _MakefxTracer).
+        if (_wrapped := getattr(_fn, "__wrapped__", None)) is not None:
+            _mark_proxy_only_decomp(_wrapped)
 
 
 def core_aten_decompositions() -> "CustomDecompTable":

@@ -37,6 +37,7 @@ from torch.utils._python_dispatch import (
     transform_subclass,
 )
 
+from .. import config
 from .descriptors import (
     AOTInput,
     AOTOutput,
@@ -74,6 +75,22 @@ if TYPE_CHECKING:
     from collections.abc import Callable, Mapping
 
     from torch._ops import OpOverload
+
+    from .schemas import AOTConfig
+
+
+def _metadata_decomposition_table(
+    aot_config: AOTConfig,
+) -> Mapping[OpOverload, Callable[..., Any]]:
+    # Keep Pass 1 metadata collection aligned with Pass 2 functionalized tracing:
+    # - Under selective_decompose (lite mode), Pass 2 traces with decompositions={}
+    #   and applies decompositions selectively afterwards.
+    # - Under disable_functionalization, Pass 2 does not run FunctionalTensorMode,
+    #   so decompositions run only on the proxy path.
+    if config.selective_decompose or aot_config.disable_functionalization:
+        return {}
+    return {} if aot_config.decompositions is None else aot_config.decompositions
+
 
 zip = strict_zip
 

@@ -2752,6 +2752,8 @@ def forward(self, x_1):
         )
 
     def test_python_functionalization_custom_decomposition_table_no_proxy(self):
+        from torch._subclasses.functional_tensor import _is_proxy_only_decomp
+
         # Constructing FunctionalTensorMode with an unmaterialized
         # CustomDecompTable must not prematurely materialize it, and must
         # conservatively allow custom non-ATen Python CIA ops added on
@@ -2761,11 +2763,25 @@ def forward(self, x_1):
         fresh_mode = FunctionalTensorMode(decomposition_table=fresh_table)
         self.assertFalse(fresh_table.has_materialized)
         self.assertTrue(fresh_mode._has_custom_decomps)
-        # All initial ATen entries are proxy-only, so once materialized with
-        # only those entries, no custom decomps are reported.
-        fresh_table.has_materialized = True
-        self.assertFalse(
-            FunctionalTensorMode(decomposition_table=fresh_table)._has_custom_decomps
+        self.assertFalse(fresh_table.has_materialized)
+        # Materializing genuinely populates any non-ATen CIA ops while keeping
+        # all ATen entries proxy-only.
+        fresh_table.materialize()
+        self.assertTrue(fresh_table.has_materialized)
+        self.assertTrue(
+            all(
+                _is_proxy_only_decomp(op, fn)
+                for op, fn in fresh_table.decomp_table.items()
+                if isinstance(op, torch._ops.OpOverload) and op.namespace == "aten"
+            )
+        )
+        expected_has_custom = any(
+            not _is_proxy_only_decomp(op, fn)
+            for op, fn in fresh_table.decomp_table.items()
+        )
+        self.assertEqual(
+            FunctionalTensorMode(decomposition_table=fresh_table)._has_custom_decomps,
+            expected_has_custom,
         )
 
         def f(x):
@@ -2822,11 +2838,16 @@ def forward(self, x_1):
     def test_python_functionalization_builtin_decompositions_use_proxy_path(self):
         import functools
 
-        from torch._decomp import register_decomposition
+        from torch._decomp import (
+            decomposition_table,
+            get_decompositions,
+            register_decomposition,
+            remove_decompositions,
+        )
         from torch._export.utils import _get_decomp_for_cia
         from torch._higher_order_ops.flex_gemm import (
+            flex_gemm_body_decomposition_table,
             FLEX_GEMM_FAST_MATH_DECOMPOSITIONS,
-            flex_gemm_fast_math_gelu,
         )
         from torch._inductor.decomposition import (
             decompositions as inductor_decomps,
@@ -2834,21 +2855,61 @@ def forward(self, x_1):
         )
         from torch._subclasses.functional_tensor import _is_proxy_only_decomp
 
-        # Verify built-in registrations (including partial/wraps wrappers,
-        # extra_random_decomps, flex_gemm fast-math, and CIA partials) carry the
-        # proxy-only marker while user decompositions do not.
-        for fn in (
-            inductor_decomps[torch.ops.aten.native_layer_norm.default],
-            fast_random_decomps()[torch.ops.aten.randn_like.default],
-            FLEX_GEMM_FAST_MATH_DECOMPOSITIONS[torch.ops.aten.sigmoid.default],
-            functools.partial(
-                flex_gemm_fast_math_gelu,
-                fallback=inductor_decomps[torch.ops.aten.gelu.default],
+        # Verify built-in registrations (Inductor, extra_random_decomps,
+        # flex_gemm fast-math, flex_gemm gelu with built-in fallback, and CIA
+        # partials) are classified as proxy-only without mutating function
+        # attributes.
+        quack_opts = {"backend": "QUACK", "fast_math": True}
+        flex_builtin_table = flex_gemm_body_decomposition_table(
+            quack_opts, inductor_decomps
+        )
+        for op, fn in (
+            (
+                torch.ops.aten.native_layer_norm.default,
+                inductor_decomps[torch.ops.aten.native_layer_norm.default],
             ),
-            _get_decomp_for_cia(torch.ops.aten.linear.default),
+            (
+                torch.ops.aten.randn_like.default,
+                fast_random_decomps()[torch.ops.aten.randn_like.default],
+            ),
+            (
+                torch.ops.aten.sigmoid.default,
+                FLEX_GEMM_FAST_MATH_DECOMPOSITIONS[torch.ops.aten.sigmoid.default],
+            ),
+            (
+                torch.ops.aten.gelu.default,
+                flex_builtin_table[torch.ops.aten.gelu.default],
+            ),
+            (
+                torch.ops.aten.linear.default,
+                _get_decomp_for_cia(torch.ops.aten.linear.default),
+            ),
+            (
+                torch.ops.aten.detach.default,
+                torch._decomp.decompositions.nop_decomposition,
+            ),
         ):
-            self.assertTrue(_is_proxy_only_decomp(fn))
+            self.assertTrue(_is_proxy_only_decomp(op, fn))
 
+        # flex_gemm gelu wrapping a custom user fallback must NOT be proxy-only
+        # so mutations in the user fallback get functionalized.
+        def custom_gelu(x, approximate="none"):
+            out = torch.zeros_like(x)
+            out.add_(x)
+            return out
+
+        flex_custom_table = flex_gemm_body_decomposition_table(
+            quack_opts, {torch.ops.aten.gelu.default: custom_gelu}
+        )
+        self.assertFalse(
+            _is_proxy_only_decomp(
+                torch.ops.aten.gelu.default,
+                flex_custom_table[torch.ops.aten.gelu.default],
+            )
+        )
+
+        # User @register_decomposition (both custom registry and global
+        # registry + get_decompositions) must NOT be classified as proxy-only.
         custom_registry = {}
 
         @register_decomposition(torch.ops.aten.neg.default, registry=custom_registry)
@@ -2856,18 +2917,92 @@ def forward(self, x_1):
             return -x
 
         self.assertFalse(
-            _is_proxy_only_decomp(custom_registry[torch.ops.aten.neg.default])
+            _is_proxy_only_decomp(
+                torch.ops.aten.neg.default, custom_registry[torch.ops.aten.neg.default]
+            )
         )
 
-        # Confirm Inductor decompositions actually execute on the proxy path
-        # (receiving unwrapped non-FunctionalTensor inputs) when supplied to make_fx.
-        seen_functional_ln = []
-        orig_ln = inductor_decomps[torch.ops.aten.native_layer_norm.default]
+        @torch.library.custom_op("test_func_decomp::global_reg_op", mutates_args=())
+        def global_reg_op(x: torch.Tensor) -> torch.Tensor:
+            return -x
 
-        @functools.wraps(orig_ln)
-        def tracked_ln(input, *args, **kwargs):
-            seen_functional_ln.append(isinstance(input, FunctionalTensor))
-            return orig_ln(input, *args, **kwargs)
+        @global_reg_op.register_fake
+        def _(x: torch.Tensor) -> torch.Tensor:
+            return torch.empty_like(x)
+
+        global_op = torch.ops.test_func_decomp.global_reg_op.default
+        try:
+
+            @register_decomposition(global_op)
+            def global_reg_decomp(x):
+                out = torch.zeros_like(x)
+                out.sub_(x)
+                return out
+
+            user_global_table = get_decompositions([global_op])
+            self.assertFalse(
+                _is_proxy_only_decomp(global_op, user_global_table[global_op])
+            )
+            x_g = torch.randn(4)
+            fx_global = make_fx(
+                dispatch_functionalize(lambda t: global_op(t)),
+                decomposition_table=user_global_table,
+            )(x_g)
+            self.assertEqual(fx_global(x_g), -x_g)
+            self._assert_functional_decomp_graph(
+                fx_global,
+                expected_ops=(torch.ops.aten.sub.Tensor,),
+                forbidden_ops=(global_op, torch.ops.aten.sub_.Tensor),
+            )
+        finally:
+            remove_decompositions(decomposition_table, [global_op])
+
+        # User functools.wraps wrapper around a built-in decomposition must NOT
+        # inherit proxy-only status, so mutations it adds get functionalized.
+        orig_silu = decomposition_table[torch.ops.aten.silu.default]
+
+        @functools.wraps(orig_silu)
+        def mutating_silu_wrapper(x):
+            out = orig_silu(x)
+            out.add_(1.0)
+            return out
+
+        self.assertFalse(
+            _is_proxy_only_decomp(torch.ops.aten.silu.default, mutating_silu_wrapper)
+        )
+        x_w = torch.randn(4)
+        fx_wrapped = make_fx(
+            dispatch_functionalize(torch.nn.functional.silu),
+            decomposition_table={torch.ops.aten.silu.default: mutating_silu_wrapper},
+        )(x_w)
+        self.assertEqual(fx_wrapped(x_w), torch.nn.functional.silu(x_w) + 1.0)
+        self._assert_functional_decomp_graph(
+            fx_wrapped,
+            expected_ops=(torch.ops.aten.add.Tensor,),
+            forbidden_ops=(torch.ops.aten.silu.default, torch.ops.aten.add_.Tensor),
+        )
+
+        # Confirm built-in Inductor decompositions stay on the proxy path even
+        # when mixed with a custom entry in the same table (so _has_custom_decomps
+        # is True and the per-function _is_proxy_only_decomp check is reached).
+        decomposed_under_func = []
+
+        class SpyFunctionalTensorMode(FunctionalTensorMode):
+            def _maybe_decompose(self, func, args, kwargs, proxy_mode):
+                out, skipped = super()._maybe_decompose(func, args, kwargs, proxy_mode)
+                if out is not NotImplemented:
+                    decomposed_under_func.append(func)
+                return out, skipped
+
+        mixed_inductor_table = {
+            torch.ops.aten.native_layer_norm.default: inductor_decomps[
+                torch.ops.aten.native_layer_norm.default
+            ],
+            torch.ops.aten.randn_like.default: fast_random_decomps()[
+                torch.ops.aten.randn_like.default
+            ],
+            torch.ops.aten.sin.default: lambda t: t,
+        }
 
         def f_ln(x, weight, bias):
             return torch.ops.aten.native_layer_norm.default(x, [4], weight, bias, 1e-5)[
@@ -2878,35 +3013,134 @@ def forward(self, x_1):
         weight = torch.randn(4)
         bias = torch.randn(4)
         fx_ln = make_fx(
-            dispatch_functionalize(f_ln),
-            decomposition_table={torch.ops.aten.native_layer_norm.default: tracked_ln},
+            dispatch_functionalize(f_ln, SpyFunctionalTensorMode()),
+            decomposition_table=mixed_inductor_table,
         )(x, weight, bias)
         self.assertEqual(fx_ln(x, weight, bias), f_ln(x, weight, bias))
-        self.assertEqual(seen_functional_ln, [False])
+        self.assertNotIn(
+            torch.ops.aten.native_layer_norm.default, decomposed_under_func
+        )
         self._assert_functional_decomp_graph(
             fx_ln,
             expected_ops=(torch.ops.aten.var_mean.correction,),
             forbidden_ops=(torch.ops.aten.native_layer_norm.default,),
         )
 
-        seen_functional_rng = []
-        orig_randn_like = fast_random_decomps()[torch.ops.aten.randn_like.default]
-
-        @functools.wraps(orig_randn_like)
-        def tracked_randn_like(self_t, *args, **kwargs):
-            seen_functional_rng.append(isinstance(self_t, FunctionalTensor))
-            return orig_randn_like(self_t, *args, **kwargs)
-
         fx_rng = make_fx(
-            dispatch_functionalize(torch.randn_like),
-            decomposition_table={torch.ops.aten.randn_like.default: tracked_randn_like},
+            dispatch_functionalize(torch.randn_like, SpyFunctionalTensorMode()),
+            decomposition_table=mixed_inductor_table,
         )(x)
-        self.assertEqual(seen_functional_rng, [False])
+        self.assertNotIn(torch.ops.aten.randn_like.default, decomposed_under_func)
         self._assert_functional_decomp_graph(
             fx_rng,
             expected_ops=(torch.ops.aten.randn.default,),
             forbidden_ops=(torch.ops.aten.randn_like.default,),
         )
+
+    def test_python_functionalization_custom_decomp_aliasing_prims(self):
+        import torch._prims as prims
+
+        # 1. Custom decomposition calling torch._refs.broadcast_to (emits
+        # prims.broadcast_in_dim, which has alias annotations and no Functionalize
+        # or CIA kernel).
+        x = torch.randn(3)
+        bcast_calls = 0
+
+        def expand_copy_via_refs(t, s, *, implicit=False):
+            nonlocal bcast_calls
+            bcast_calls += 1
+            return torch._refs.broadcast_to(t, s).clone()
+
+        fx_bcast = make_fx(
+            dispatch_functionalize(lambda t: torch.expand_copy(t, (2, 3))),
+            decomposition_table={
+                torch.ops.aten.expand_copy.default: expand_copy_via_refs
+            },
+        )(x)
+        self.assertEqual(bcast_calls, 1)
+        self.assertEqual(fx_bcast(x), torch.expand_copy(x, (2, 3)))
+        self._assert_functional_decomp_graph(
+            fx_bcast,
+            expected_ops=(torch.ops.aten.expand.default,),
+            forbidden_ops=(torch.ops.aten.expand_copy.default,),
+        )
+
+        # 2. Overriding aten.expand itself with _refs.broadcast_to must not
+        # recurse when lowering prims.broadcast_in_dim via impl_aten.
+        expand_calls = 0
+
+        def expand_via_refs(t, s, *, implicit=False):
+            nonlocal expand_calls
+            expand_calls += 1
+            return torch._refs.broadcast_to(t, s)
+
+        fx_expand = make_fx(
+            dispatch_functionalize(lambda t: t.expand(2, 3)),
+            decomposition_table={torch.ops.aten.expand.default: expand_via_refs},
+        )(x)
+        self.assertEqual(expand_calls, 1)
+        self.assertEqual(fx_expand(x), x.expand(2, 3))
+        self._assert_functional_decomp_graph(
+            fx_expand,
+            expected_ops=(torch.ops.aten.expand.default,),
+            forbidden_ops=(),
+        )
+
+        # 3. View prim + in-place mutation and in-place prim (prims.copy_to) in
+        # a custom decomposition are functionalized cleanly.
+        def neg_via_prims(t):
+            v = prims.transpose(t, [1, 0])
+            out = torch.empty_like(v)
+            prims.copy_to(out, v)
+            out.mul_(-1.0)
+            return prims.transpose(out, [1, 0])
+
+        x2 = torch.randn(2, 3)
+        fx_prims = make_fx(
+            dispatch_functionalize(torch.neg),
+            decomposition_table={torch.ops.aten.neg.default: neg_via_prims},
+        )(x2)
+        self.assertEqual(fx_prims(x2), -x2)
+        self._assert_functional_decomp_graph(
+            fx_prims,
+            expected_ops=(
+                torch.ops.aten.permute.default,
+                torch.ops.aten.copy.default,
+                torch.ops.aten.mul.Tensor,
+            ),
+            forbidden_ops=(
+                torch.ops.aten.neg.default,
+                torch.ops.aten.copy_.default,
+                torch.ops.aten.mul_.Tensor,
+                torch.ops.prims.copy_to.default,
+            ),
+        )
+
+    def test_python_functionalization_lazy_has_custom_decomps(self):
+        from torch._inductor.decomposition import decompositions as inductor_decomps
+        from torch.fx.experimental.proxy_tensor import (
+            ProxyTorchDispatchMode,
+            PythonKeyTracer,
+        )
+
+        # Assigning a large built-in table (e.g. per-node decompose() in
+        # selective_decompose without FunctionalTensorMode) must not eagerly scan
+        # the table, and enable_decompositions() must restore cached state on exit.
+        proxy_mode = ProxyTorchDispatchMode(
+            PythonKeyTracer(), "real", decomposition_table={}
+        )
+        self.assertIs(proxy_mode._has_custom_decomps_cache, False)
+        with proxy_mode.enable_decompositions(inductor_decomps):
+            self.assertIsNone(proxy_mode._has_custom_decomps_cache)
+        self.assertIs(proxy_mode._has_custom_decomps_cache, False)
+
+        # Reassigning the same dict after in-place mutation must invalidate cache.
+        table = {}
+        func_mode = FunctionalTensorMode(decomposition_table=table)
+        self.assertFalse(func_mode._has_custom_decomps)
+        table[torch.ops.aten.neg.default] = lambda x: -x
+        func_mode.decomposition_table = table
+        self.assertTrue(func_mode._has_custom_decomps)
 
     def test_export_decomposition_cast_does_not_emit_metadata_assert(self):
         def f(x):

@@ -1484,10 +1484,7 @@ def _get_decomp_for_cia(op: "OperatorBase") -> Callable[..., object]:
     # we register C++ query to py_impl.
     dk = torch._C.DispatchKey.CompositeImplicitAutograd
     if dk in op.py_kernels and not isinstance(op.py_kernels[dk], torch._C.DispatchKey):
-        fn = op.py_kernels[dk]
-        if _is_aten_op(op):
-            fn._torch_proxy_only_decomp = True  # type: ignore[attr-defined]
-        return fn
+        return op.py_kernels[dk]
 
     def _special_op_to_decompose_cia(*args: Any, **kwargs: Any) -> Any:
         kernel = kwargs["kernel"]
@@ -1504,9 +1501,11 @@ def _get_decomp_for_cia(op: "OperatorBase") -> Callable[..., object]:
                 f"Expected {kernel} to have CompositeImplicitAutograd kernel"
             )
 
-    decomp_fn = functools.partial(_special_op_to_decompose_cia, kernel=op)
-    decomp_fn._torch_proxy_only_decomp = True  # type: ignore[attr-defined]
-    return decomp_fn
+    from torch._subclasses.functional_tensor import _mark_proxy_only_decomp
+
+    return _mark_proxy_only_decomp(
+        functools.partial(_special_op_to_decompose_cia, kernel=op)
+    )
 
 
 def _compiling_state_context() -> AbstractContextManager[None]:
