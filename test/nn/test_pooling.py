@@ -723,6 +723,27 @@ class TestPoolingNNDevice(NNTestCase):
         self.assertEqual(out, ref_out)
         self.assertEqual(input.grad, ref_input.grad)
 
+    # https://github.com/pytorch/pytorch/issues/175190
+    @parametrize_test(
+        "pool",
+        [
+            subtest(torch.nn.AvgPool2d(2), name="avg"),
+            subtest(torch.nn.AdaptiveAvgPool2d((4, 4)), name="adaptive_avg"),
+        ],
+    )
+    @dtypes(torch.half, torch.bfloat16, torch.float, torch.double)
+    def test_avg_pooling_nhwc_expanded_grad(self, device, dtype, pool):
+        input = torch.randn(4, 8, 8, 8, dtype=dtype).to(device)
+        input = input.contiguous(memory_format=torch.channels_last).requires_grad_()
+        out = pool(input)
+        out.sum().backward()
+
+        ref_input = input.detach().contiguous().requires_grad_()
+        ref_out = pool(ref_input)
+        ref_out.sum().backward()
+
+        self.assertEqual(input.grad, ref_input.grad)
+
     @onlyAccelerator
     @largeTensorTest("12GB")
     def test_adaptive_pooling_avg_nhwc_launch_config_backward(self, device):
