@@ -21617,6 +21617,56 @@ def forward(self, L_x_ : torch.Tensor):
         ret2 = compilefn()
         self.assertEqual(ret1, ret2)
 
+    def test_constant_subclass_construction_converts_like_base(self):
+        class MyStr(str):
+            pass
+
+        class MyInt(int):
+            pass
+
+        class MyFloat(float):
+            pass
+
+        class MyComplex(complex):
+            pass
+
+        class NewInt(int):
+            def __new__(cls, *args, **kwargs):
+                return super().__new__(cls, *args, **kwargs)
+
+        class WithStr:
+            def __str__(self):
+                return "abc"
+
+        class WithIndex:
+            def __index__(self):
+                return 7
+
+        class WithFloat:
+            def __float__(self):
+                return 2.5
+
+        def fn(x):
+            values = [
+                MyStr(b"abc", encoding="utf-8"),
+                MyStr(WithStr()),
+                MyInt("10", base=2),
+                MyInt(WithIndex()),
+                MyFloat(WithFloat()),
+                MyComplex("1+2j"),
+                int.__new__(MyInt, "10", base=2),
+                int.__new__(MyInt, WithIndex()),
+                NewInt("10", base=2),
+            ]
+            try:
+                MyInt("abc")
+            except ValueError as e:
+                values.append(str(e))
+            return x + 1, [(v, type(v)) for v in values]
+
+        x = torch.ones(3)
+        self.assertEqual(torch.compile(fn, backend="eager", fullgraph=True)(x), fn(x))
+
     def test_constant_subclass_guard_recompiles(self):
         class MyInt(int):
             def __eq__(self, other):

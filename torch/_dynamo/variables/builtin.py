@@ -163,6 +163,7 @@ from .tensor import (
     UnspecializedPythonVariable,
 )
 from .user_defined import (
+    _CONSTANT_BASE_TYPES,
     is_data_descriptor,
     setattr_hackcheck,
     UserDefinedConstantVariable,
@@ -544,8 +545,13 @@ class TypeVariable(VariableTracker):
                 f"{fn.__name__}.__new__({cls.__name__}) is not safe, "
                 f"use {base.__name__}.__new__()",
             )
+        init_args = args[1:]
+        if fn in _CONSTANT_BASE_TYPES:
+            # The subtype stores the value T(*args, **kwargs) converts to (via
+            # __str__, __index__, base=, encoding=, ...).
+            init_args = [self.call_function(tx, args[1:], kwargs)]
         return tx.output.side_effects.track_new_user_defined_object(
-            self, args[0], args[1:], tx=tx
+            self, args[0], init_args, tx=tx
         )
 
     # type_as_number.nb_or = _Py_union_type_or, e.g. list | tuple

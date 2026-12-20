@@ -1418,6 +1418,10 @@ class UserDefinedClassVariable(UserDefinedVariable):
         frozenset,
         list,
         object,
+        int,
+        float,
+        str,
+        complex,
     }
 
     @staticmethod
