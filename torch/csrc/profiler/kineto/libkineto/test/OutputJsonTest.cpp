@@ -239,15 +239,24 @@ TEST(OutputJsonTest, XpuCollectiveKernelReportsXccl) {
   const nlohmann::json trace =
       writeCollectiveTrace(/*quoted=*/false, /*xpu=*/true);
 
-  const auto args = collectiveArgs(trace);
-  EXPECT_EQ(args["Collective name"], "allreduce");
-  EXPECT_EQ(args["Process Group Name"], "0");
+  const nlohmann::json args = collectiveArgs(trace);
+  EXPECT_EQ(args.value("Collective name", ""), "allreduce");
+  EXPECT_EQ(args.value("Process Group Name", ""), "0");
 
-  const auto& distInfo = trace["distributedInfo"];
-  EXPECT_EQ(distInfo["backend"], "xccl");
-  EXPECT_EQ(distInfo["pg_config"][0]["backend_config"], "xpu:xccl");
-  EXPECT_EQ(distInfo["xccl_version"], "unknown");
-  EXPECT_FALSE(distInfo.contains("nccl_version"));
+  const nlohmann::json expectedDistInfo = {
+      {"backend", "xccl"},
+      {"rank", 0},
+      {"world_size", 8},
+      {"pg_count", 1},
+      {"pg_config",
+       {{{"pg_name", "0"},
+         {"pg_desc", "default_pg"},
+         {"backend_config", "xpu:xccl"},
+         {"pg_size", 8},
+         {"ranks", "[0, 1, 2, 3, 4, 5, 6, 7]"}}}},
+      {"xccl_version", "unknown"},
+  };
+  EXPECT_EQ(trace.value("distributedInfo", nlohmann::json()), expectedDistInfo);
 }
 
 TEST(OutputJsonTest, ResourceInfoWithQuotesProducesValidJson) {

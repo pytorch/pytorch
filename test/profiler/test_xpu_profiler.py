@@ -170,11 +170,14 @@ class XpuProfilerTest(TestCase):
         if Verbose:
             print(p.key_averages().table())
 
-    def trace_events(self, p):
+    def exported_trace(self, p):
         with tempfile.NamedTemporaryFile(mode="w+", delete=True) as tmp:
             p.export_chrome_trace(tmp.name)
             with open(tmp.name) as f:
-                return json.load(f)["traceEvents"]
+                return json.load(f)
+
+    def trace_events(self, p):
+        return self.exported_trace(p)["traceEvents"]
 
     @staticmethod
     def complete_event_categories(events):
@@ -359,10 +362,7 @@ class XpuProfilerTest(TestCase):
         finally:
             dist.destroy_process_group()
 
-        with tempfile.NamedTemporaryFile(mode="w+", delete=True) as tmp:
-            p.export_chrome_trace(tmp.name)
-            with open(tmp.name) as f:
-                dist_info = json.load(f)["distributedInfo"]
+        dist_info = self.exported_trace(p)["distributedInfo"]
 
         self.assertEqual(dist_info["backend"], "xccl")
         self.assertEqual(dist_info["xccl_version"], get_xccl_version())
