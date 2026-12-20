@@ -564,3 +564,7 @@ std::vector<Tensor> foreach_tensor_clone_cuda(
 }
 
 } // namespace at::native
+
+#undef STD_FUNCTOR
+#undef OP_CUSTOM_FUNCTOR
+#undef OP

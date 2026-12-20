@@ -8,14 +8,14 @@ namespace at::native {
 namespace {
 
 template <typename func_t>
-struct CPUKernelLauncher {
+struct CPUFlattenIndicesLauncher {
   static void launch(TensorIteratorBase& iter, const func_t& f) {
     cpu_kernel(iter, f);
   }
 };
 
 Tensor flatten_indices_cpu_kernel(const Tensor& indices, IntArrayRef size) {
-  return _flatten_indices<CPUKernelLauncher>(indices, size);
+  return _flatten_indices<CPUFlattenIndicesLauncher>(indices, size);
 }
 
 }

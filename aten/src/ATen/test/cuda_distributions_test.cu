@@ -185,7 +185,7 @@ TEST(RandomPermutationTest, TestIslandShuffle) {
   for (int i = 0; i < 100; i++) {
     ASSERT_EQ(cudaSuccess, cudaDeviceSynchronize());
     std::optional<at::Generator> gen = std::nullopt;
-    randperm_handle_duplicate_keys(keys, values, 8, 5, gen);
+    at::native::randperm_handle_duplicate_keys(keys, values, 8, 5, gen);
     ASSERT_EQ(cudaSuccess, cudaDeviceSynchronize());
     std::vector<int> slice1 = {values[0], values[1], values[2]};
     std::vector<int> slice2 = {values[3], values[4]};

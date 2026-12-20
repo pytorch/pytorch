@@ -4,6 +4,7 @@
 #include <ATen/native/Normalization.h>
 #include <ATen/native/TensorIterator.h>
 #include <ATen/native/ReduceOps.h>
+#include <ATen/native/cpu/mixed_data_type.h>
 #include <ATen/native/Resize.h>
 #include <ATen/native/cuda/Loops.cuh>
 #include <ATen/native/cuda/Resize.h>
@@ -38,23 +39,6 @@
 namespace at::native {
 
 namespace {
-
-ScalarType first_type() {
-  return ScalarType::Undefined;
-}
-
-template <typename... Args>
-ScalarType first_type(const Tensor& arg, const Args&... parameters) {
-  return arg.defined() ? arg.scalar_type() : first_type(parameters...);
-}
-
-// A transform is mixed type if the parameters are higher precision than the input
-template <typename... Args>
-bool is_mixed_type(const Tensor& input, const Args&... parameters) {
-  const auto parameter_type = first_type(parameters...);
-  return ((parameter_type != ScalarType::Undefined) &&
-          (parameter_type != input.scalar_type()));
-}
 
 inline bool batch_norm_use_channels_last_kernels(const at::Tensor& self) {
   return (

@@ -38,7 +38,7 @@ struct AddParams {
   bool deterministic;
   bool allow_tf32;
 };
-struct CacheKey {
+struct AddCacheKey {
   AddParams params;
   uint8_t input_a_alignment;
   uint8_t input_b_alignment;
@@ -62,7 +62,7 @@ void setAddParams(
 // FIXME: make this thread-safe by reusing the benchmark cache in Conv_v7.cpp
 // we currently set the maximum number of input dimensions to 5
 // this can be increased, if necessary
-std::unordered_map<CacheKey, cudnn_frontend::ManagedOpaqueDescriptor, at::native::ParamsHash<CacheKey>, at::native::ParamsEqual<CacheKey>> execution_plan_cache;
+std::unordered_map<AddCacheKey, cudnn_frontend::ManagedOpaqueDescriptor, at::native::ParamsHash<AddCacheKey>, at::native::ParamsEqual<AddCacheKey>> add_execution_plan_cache;
 
 // TODO: this is also in BinaryOps.cpp and some other cpp files in quantized/cpu/. I think we should
 // move everything into a utilities file in quantized/ directory later.
@@ -120,10 +120,10 @@ Tensor add(Tensor qa, Tensor qb, double output_scale, int64_t output_zero_point)
   rhs_multiplier_tensor.fill_(qb.q_scale() / qa.q_scale());
 
   cudnnHandle_t handle = at::native::getCudnnHandle();
-  CacheKey key{};
-  // memset is needed here because there is implicit packing added for CacheKey, and this can result in uninitialized padded values that are
+  AddCacheKey key{};
+  // memset is needed here because there is implicit packing added for AddCacheKey, and this can result in uninitialized padded values that are
   // used for hashing (see how at::native::ParamsHash is defined). Without memset, we can potentially come across a situation where two
-  // CacheKey objects have the same user defined parameters, but
+  // AddCacheKey objects have the same user defined parameters, but
   // different padded values, resulting in different hash outputs.
   memset(&key, 0, sizeof(key));
   bool deterministic{true};
@@ -159,8 +159,8 @@ Tensor add(Tensor qa, Tensor qb, double output_scale, int64_t output_zero_point)
     AT_CUDNN_CHECK(cudnnBackendExecute(handle, plan_desc->get_backend_descriptor(), variant_pack_desc));
   };
 
-  auto search = execution_plan_cache.find(key);
-  if (search != execution_plan_cache.end()) {
+  auto search = add_execution_plan_cache.find(key);
+  if (search != add_execution_plan_cache.end()) {
     cudnn_frontend::ManagedOpaqueDescriptor plan_desc = search->second;
     run(plan_desc);
     return quantized_output.view(orig_sizes);
@@ -240,7 +240,7 @@ Tensor add(Tensor qa, Tensor qb, double output_scale, int64_t output_zero_point)
         .build();
       auto plan_desc = plan.get_desc();
       run(plan_desc);
-      execution_plan_cache[key] = plan_desc;
+      add_execution_plan_cache[key] = plan_desc;
       return quantized_output.view(orig_sizes);
     } catch (cudnn_frontend::cudnnException &e) {std::cout << "cudnn error:" << e.what() << '\n';} catch(c10::CuDNNError &e) { std::cout << "other error" << e.what() << '\n';}
   }

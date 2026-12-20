@@ -139,10 +139,6 @@ void gpu_index_kernel(TensorIteratorBase& iter, const IntArrayRef index_size, co
   });
 }
 
-// The kernels are templated on an opaque, self-aligned type of the correct
-// size to avoid redundant kernels for different types of the same size.
-template <int N> struct alignas(N) OpaqueType { char data[N]; };
-
 template <typename scalar_t>
 void index_fill_kernel_impl(
   TensorIterator& iter,

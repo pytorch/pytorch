@@ -41,7 +41,7 @@ namespace {
 #define TILE_H 64
 
 template <typename T>
-struct ReduceAdd {
+struct SumOp {
   inline __device__ T operator()(const T a, const T b) const {
     return (a + b);
   }
@@ -128,7 +128,7 @@ __global__ void weight_norm_fwd_first_dim_kernel
     thread_sum += val_f*val_f; // AccumOp, could do Kahan here
   }
 
-  reduce_block_into_lanes(s, thread_sum, 1, ReduceAdd<accscalar_t>());
+  reduce_block_into_lanes(s, thread_sum, 1, SumOp<accscalar_t>());
   accscalar_t result = s[0];
 
   result = sqrtf(result);
@@ -182,7 +182,7 @@ __global__ void weight_norm_fwd_last_dim_kernel
       slower_dims_location += blockDim.y;
     }
 
-  reduce_block_into_lanes(s, thread_sum, blockDim.x, ReduceAdd<accscalar_t>());
+  reduce_block_into_lanes(s, thread_sum, blockDim.x, SumOp<accscalar_t>());
 
   // Better to pass an EpilogueOp to reduce_block_into_lanes?
   if(threadIdx.y == 0)
@@ -244,7 +244,7 @@ __global__ void weight_norm_bwd_first_dim_kernel
     thread_sum += grad_wi*saved_vi; // AccumOp, could do Kahan here
   }
 
-  reduce_block_into_lanes(s, thread_sum, 1, ReduceAdd<accscalar_t>());
+  reduce_block_into_lanes(s, thread_sum, 1, SumOp<accscalar_t>());
   accscalar_t result = s[0];
 
   // Could choose to save reciprocal of norm instead I suppose, but norms is probably
@@ -303,7 +303,7 @@ __global__ void weight_norm_bwd_last_dim_kernel
       slower_dims_location += blockDim.y;
     }
 
-  reduce_block_into_lanes(s, thread_sum, blockDim.x, ReduceAdd<accscalar_t>());
+  reduce_block_into_lanes(s, thread_sum, blockDim.x, SumOp<accscalar_t>());
   accscalar_t result = s[threadIdx.x];
 
   // Broadcast load; could use shared memory instead.
