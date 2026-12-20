@@ -32,7 +32,7 @@ DEFINE_DISPATCH(qmul_stub);
 
 namespace {
 
-inline void check_inputs(const Tensor& qa, const Tensor& qb) {
+inline void check_qmul_inputs(const Tensor& qa, const Tensor& qb) {
   TORCH_CHECK(qa.qscheme() == kPerTensorAffine,
               "Only per tensor quantization is supported in Mul.");
   TORCH_CHECK(qa.scalar_type() == qb.scalar_type(),
@@ -315,7 +315,7 @@ template <bool ReLUFused = false>
 class QMul final {
  public:
   static Tensor run(Tensor qa, Tensor qb, double scale, int64_t zero_point) {
-    check_inputs(qa, qb);
+    check_qmul_inputs(qa, qb);
 #ifdef USE_XNNPACK
     int64_t q_max = std::numeric_limits<c10::qint8::underlying>::max();
     if (zero_point < q_max && qa.scalar_type() == kQInt8) {
@@ -338,7 +338,7 @@ template <bool ReLUFused = false>
 class QMulOut final {
  public:
   static Tensor run(at::Tensor qa, at::Tensor qb, Tensor out) {
-    check_inputs(qa, qb);
+    check_qmul_inputs(qa, qb);
     return _mul_out<ReLUFused>(out, qa, qb);
   }
 };
@@ -372,7 +372,7 @@ template <bool ReLUFused = false>
 class QMulScalarOut final {
  public:
   static Tensor run(Tensor qa, const Scalar& b, Tensor out) {
-    check_inputs(qa, out);
+    check_qmul_inputs(qa, out);
     return _mul_scalar_out<ReLUFused>(out, qa, b);
   }
 };
@@ -399,7 +399,7 @@ template <bool ReLUFused = false>
 class QMulScalarTensorOut final {
  public:
   static Tensor run(Tensor qa, Tensor b, Tensor out) {
-    check_inputs(qa, out);
+    check_qmul_inputs(qa, out);
     return _mul_scalar_out<ReLUFused>(out, qa, b.item());
   }
 };

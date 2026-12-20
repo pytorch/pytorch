@@ -155,7 +155,7 @@ Tensor& zero_(Tensor &self) {
   int64_t nelements = c10::multiply_integers(self.sizes());
   if (self.device() == at::kCPU &&
       self.is_non_overlapping_and_dense() &&
-      nelements < internal::GRAIN_SIZE) {
+      nelements < at::internal::GRAIN_SIZE) {
     return zero_cpu_(self, nelements);
   }
   return self.fill_(0);

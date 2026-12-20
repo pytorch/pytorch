@@ -338,7 +338,7 @@ template <bool with_bias>
 std::pair<
     dnnl::convolution_forward::primitive_desc,
     dnnl::convolution_forward>
-get_primitive_desc(
+get_conv_primitive_desc(
     const MkldnnMemory::desc& src_desc,
     const MkldnnMemory::desc& weights_desc,
     const MkldnnMemory::desc& bias_desc,
@@ -410,7 +410,7 @@ get_primitive_desc(
 }
 #else
 template <bool with_bias>
-dnnl::convolution_forward::primitive_desc get_primitive_desc(
+dnnl::convolution_forward::primitive_desc get_conv_primitive_desc(
     const MkldnnMemory::desc& src_desc,
     const MkldnnMemory::desc& weights_desc,
     const MkldnnMemory::desc& bias_desc,
@@ -619,7 +619,7 @@ MkldnnMemory::desc expected_weights_desc(
   Attr op_attr = attr;
   op_attr.set_scratchpad_mode(dnnl::scratchpad_mode::user);
 
-  auto pd = get_primitive_desc</*with_bias=*/false>(
+  auto pd = get_conv_primitive_desc</*with_bias=*/false>(
       src_query,
       weights_desc,
       MkldnnMemory::desc(),
@@ -824,7 +824,7 @@ void compute_dispatch(
       dst_desc);
 
   // Used for to_mkldnn() path
-  auto pd = get_primitive_desc<with_bias>(
+  auto pd = get_conv_primitive_desc<with_bias>(
       src_desc,
       weights_desc,
       bias_desc,
@@ -908,7 +908,7 @@ void compute_dispatch(
       dst_desc);
 
   // Used for to_mkldnn() path
-  auto pd = get_primitive_desc<with_bias>(
+  auto pd = get_conv_primitive_desc<with_bias>(
       src_desc,
       weights_desc,
       bias_desc,
@@ -1012,7 +1012,7 @@ void do_prepare(
       bias_desc,
       dst_desc);
 
-  auto pd = get_primitive_desc<with_bias>(
+  auto pd = get_conv_primitive_desc<with_bias>(
       src_desc,
       weights_desc,
       bias_desc,
@@ -1094,7 +1094,7 @@ void do_prepare(
       bias_desc,
       dst_desc);
 
-  auto pd = get_primitive_desc<with_bias>(
+  auto pd = get_conv_primitive_desc<with_bias>(
       src_desc,
       weights_desc,
       bias_desc,
@@ -1251,7 +1251,7 @@ void backward_weights_compute_impl(
   auto op_attr = attr;
   op_attr.set_scratchpad_mode(dnnl::scratchpad_mode::user);
 
-  auto forward_hints = get_primitive_desc<with_diff_bias>(
+  auto forward_hints = get_conv_primitive_desc<with_diff_bias>(
       src_desc,
       weights_desc,
       diff_bias_desc,
@@ -1739,7 +1739,7 @@ void convolution_backward_data_compute_v2(
   auto diff_src_desc = MkldnnMemory::desc(
       diff_src_dims, diff_dst_desc.get_data_type(), format_tag);
 
-  auto forward_hints = get_primitive_desc</*with_bias=*/false>(
+  auto forward_hints = get_conv_primitive_desc</*with_bias=*/false>(
       diff_src_desc,
       weights_desc,
       MkldnnMemory::desc(),

@@ -24,7 +24,7 @@ inline Tensor view_tensor(
     c10::SymInt offset, SymIntArrayRef sizes, SymIntArrayRef strides) {
   Storage storage = tensor.storage();
   auto key_set = tensor.key_set().remove(DispatchKey::Conjugate);
-  auto new_tensor = detail::make_tensor<TensorImpl>(
+  auto new_tensor = at::detail::make_tensor<TensorImpl>(
       c10::TensorImpl::VIEW, std::move(storage), key_set, scalarTypeToTypeMeta(dtype));
   auto * impl = new_tensor.unsafeGetTensorImpl();
   impl->set_sizes_and_strides(sizes, strides, offset);
