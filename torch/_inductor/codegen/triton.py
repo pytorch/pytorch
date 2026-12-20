@@ -148,6 +148,7 @@ from .common import (
     WorkspaceZeroMode,
 )
 from .simd import (
+    _INDEX_DTYPE,
     apply_grid_split_kernel_kwargs,
     constant_repr,
     DerivedIterationRangesRoot,
@@ -2736,20 +2737,18 @@ class TritonKernelOverrides(TritonOverrides):
             cast_dtype = index_dtype
         else:
             cast_dtype = dtype
-        cast = cls.to_dtype(f"({indexing.index_str})", cast_dtype)
         derived = (
             dtype in (torch.int32, torch.int64)
             and V.kernel.write_index_dtype_as_placeholder
         )
         if derived:
             # Each version's source writes its own index dtype here.
-            written = f".to({triton_type(cast_dtype)})"
-            if not cast.endswith(written):
-                raise AssertionError(f"unexpected index_expr cast {cast}")
-            cast = cast[: -len(written)] + f".to({V.kernel.index_dtype_or_placeholder})"
+            cast = f"({indexing.index_str}).to({_INDEX_DTYPE})"
             # An index also used as an explicit int32 value (value_expr) is then two
             # variables, where the kernel generated without dual_index_dtype_kernels
             # has one: the int32 version has one redundant cast, which Triton removes.
+        else:
+            cast = cls.to_dtype(f"({indexing.index_str})", cast_dtype)
         # to_dtype(..., use_compute_types=True) emits the Triton compute type
         # for cast_dtype, so the CSE metadata must be derived from that same
         # dtype.  For example, float16 requests emit tl.float32 when compute
@@ -2777,7 +2776,6 @@ class TritonKernelOverrides(TritonOverrides):
         """Emit an expression at its requested dtype instead of the kernel dtype."""
         dtype = upcast_compute_type(dtype)
         expr_index_dtype = dtype if dtype in (torch.int32, torch.int64) else torch.int64
-        placeholder = V.kernel.write_index_dtype_as_placeholder
         with V.kernel._use_index_dtype_for_value_expr(
             expr_index_dtype
         ) as real_index_dtype:
@@ -2809,7 +2807,7 @@ class TritonKernelOverrides(TritonOverrides):
             # when the cast is statically lossless.
             var.index_expr = None
         if (
-            placeholder
+            V.kernel.write_index_dtype_as_placeholder
             and config.triton.mask_aware_index_simplification
             and dtype == torch.int32
             and not _index_expr_fits_in_int32(expr)
