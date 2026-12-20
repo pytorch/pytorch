@@ -23,6 +23,7 @@
 #include <c10/util/TypeSafeSignMath.h>
 #include <c10/util/irange.h>
 
+// CI timing experiment 20261219-r3-aten_cpu; not for landing.
 #if AT_MKL_ENABLED()
 #include <mkl.h>
 #endif
