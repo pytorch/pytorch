@@ -72,6 +72,7 @@ namespace c10 {
 /**
  * A utility function to convert vector<int> to vector<int64_t>.
  */
+// CI timing experiment 20261219-r4-c10-pull; not for landing.
 inline std::vector<int64_t> ToVectorint64_t(const ArrayRef<int>& src) {
   return std::vector<int64_t>(src.begin(), src.end());
 }
