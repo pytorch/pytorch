@@ -2748,8 +2748,8 @@ class TritonKernelOverrides(TritonOverrides):
                 raise AssertionError(f"unexpected index_expr cast {cast}")
             cast = cast[: -len(written)] + f".to({V.kernel.index_dtype_or_placeholder})"
             # An index also used as an explicit int32 value (value_expr) is then two
-            # variables, where the flag-off kernel has one: the int32 version has one
-            # redundant cast, which Triton removes.
+            # variables, where the kernel generated without dual_index_dtype_kernels
+            # has one: the int32 version has one redundant cast, which Triton removes.
         # to_dtype(..., use_compute_types=True) emits the Triton compute type
         # for cast_dtype, so the CSE metadata must be derived from that same
         # dtype.  For example, float16 requests emit tl.float32 when compute
