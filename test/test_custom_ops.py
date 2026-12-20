@@ -12,6 +12,7 @@ import re
 import subprocess
 import sys
 import tempfile
+import threading
 import typing
 import unittest
 from functools import partial, wraps
@@ -758,6 +759,70 @@ class TestCustomOp(CustomOpTestCaseBase):
             dispatch(1.0)
         self.assertEqual(handed_back, [(1.0,)])
 
+        # sequence_nr matches the C++ path (and the autograd node) for a
+        # differentiable op with requires_grad=True and under torch.no_grad().
+        @torch.library.custom_op(
+            f"{self.test_ns}::pyobject_dispatch_profiled_grad", mutates_args=()
+        )
+        def g(x: Tensor) -> Tensor:
+            return x.clone()
+
+        g.register_autograd(lambda ctx, grad: grad)
+        op_g = self.ns().pyobject_dispatch_profiled_grad.default
+        name_g = f"{self.test_ns}::pyobject_dispatch_profiled_grad"
+        xg = torch.randn(3, requires_grad=True)
+        no_grad_seq_nrs = []
+        for enabled in (True, False):
+            op_g._enable_pyobj_dispatch(enabled)
+            with torch.profiler.profile(record_shapes=True) as prof:
+                yg = g(xg)
+            events = [e for e in prof.events() if e.name == name_g]
+            self.assertEqual(len(events), 1)
+            self.assertGreaterEqual(events[0].sequence_nr, 0)
+            self.assertEqual(events[0].sequence_nr, yg.grad_fn._sequence_nr())
+
+            with torch.profiler.profile(record_shapes=True) as prof, torch.no_grad():
+                g(xg)
+            events = [e for e in prof.events() if e.name == name_g]
+            self.assertEqual(len(events), 1)
+            no_grad_seq_nrs.append(events[0].sequence_nr)
+        self.assertEqual(no_grad_seq_nrs[0], no_grad_seq_nrs[1])
+        self.assertEqual(no_grad_seq_nrs[0], -1)
+
+        # A kernel that raises while profiling runs end callbacks cleanly and
+        # preserves the Python exception without handing back to C++.
+        @torch.library.custom_op(
+            f"{self.test_ns}::pyobject_dispatch_profiled_raises", mutates_args=()
+        )
+        def h(x: Tensor) -> Tensor:
+            raise ValueError("profiled boom")
+
+        op_h = self.ns().pyobject_dispatch_profiled_raises.default
+        name_h = f"{self.test_ns}::pyobject_dispatch_profiled_raises"
+        for enabled in (True, False):
+            op_h._enable_pyobj_dispatch(enabled)
+            with torch.profiler.profile(record_shapes=True) as prof:
+                with self.assertRaisesRegex(ValueError, "profiled boom"):
+                    h(x)
+            events = [e for e in prof.events() if e.name == name_h]
+            self.assertEqual(len(events), 1)
+
+        handed_back.clear()
+
+        def cpp_dispatch_h(*args, **kwargs):
+            handed_back.append(args)
+            return op_h._cpp_dispatch_handle(*args, **kwargs)
+
+        dispatch_h = torch._C._dispatch_make_pyobj_dispatch_fns(
+            op_h._handle, cpp_dispatch_h, op_h._handle.redispatch_boxed, op_h
+        )[0]
+        with torch.profiler.profile(record_shapes=True) as prof:
+            with self.assertRaisesRegex(ValueError, "profiled boom"):
+                dispatch_h(x)
+        events = [e for e in prof.events() if e.name == name_h]
+        self.assertEqual(len(events), 1)
+        self.assertEqual(handed_back, [])
+
     @skipIfTorchDynamo("PyObject dispatch test is eager-only")
     @skipIfCrossRef
     def test_pyobject_dispatch_python_key_matches_cpp(self):
@@ -775,7 +840,26 @@ class TestCustomOp(CustomOpTestCaseBase):
             return x.clone()
 
         g.register_autograd(lambda ctx, grad: grad)
-        ops = (f._opoverload, g._opoverload)
+
+        @torch.library.custom_op(f"{self.test_ns}::python_key_list", mutates_args=())
+        def list_op(xs: list[Tensor]) -> Tensor:
+            return xs[0] + xs[1]
+
+        @torch.library.custom_op(f"{self.test_ns}::python_key_two", mutates_args=())
+        def two_op(x: Tensor, y: Tensor) -> Tensor:
+            return x + y
+
+        @torch.library.custom_op(f"{self.test_ns}::python_key_mut", mutates_args=("x",))
+        def mut_op(x: Tensor) -> None:
+            x.add_(1)
+
+        ops = (
+            f._opoverload,
+            g._opoverload,
+            list_op._opoverload,
+            two_op._opoverload,
+            mut_op._opoverload,
+        )
         seen = []
 
         def record(who, func, types, args, kwargs):
@@ -791,7 +875,20 @@ class TestCustomOp(CustomOpTestCaseBase):
                 record("mode", func, types, args, kwargs)
                 return func(*args, **(kwargs or {}))
 
-        class Sub(torch.Tensor):
+        class ClearListMode(torch.utils._python_dispatch.TorchDispatchMode):
+            def __torch_dispatch__(self, func, types, args=(), kwargs=None):
+                if func is list_op._opoverload:
+                    record("clear_mode", func, types, args, kwargs)
+                    args[0].clear()
+                    return NotImplemented
+                return func(*args, **(kwargs or {}))
+
+        class RaisingMode(torch.utils._python_dispatch.TorchDispatchMode):
+            def __torch_dispatch__(self, func, types, args=(), kwargs=None):
+                record("raising_mode", func, types, args, kwargs)
+                raise RuntimeError("dispatch boom")
+
+        class SubBase(torch.Tensor):
             @staticmethod
             def __new__(cls, t):
                 return torch.Tensor._make_wrapper_subclass(cls, t.shape, dtype=t.dtype)
@@ -801,13 +898,29 @@ class TestCustomOp(CustomOpTestCaseBase):
 
             __torch_function__ = torch._C._disabled_torch_function_impl
 
+        class Sub(SubBase):
             @classmethod
             def __torch_dispatch__(cls, func, types, args=(), kwargs=None):
                 record("subclass", func, types, args, kwargs)
-                args = pytree.tree_map_only(Sub, lambda s: s.t, args)
+                if func is list_op._opoverload and not args[0]:
+                    return torch.zeros(3)
+                args = pytree.tree_map_only(SubBase, lambda s: s.t, args)
                 return func(*args, **(kwargs or {}))
 
+        class SubChild(Sub):
+            @classmethod
+            def __torch_dispatch__(cls, func, types, args=(), kwargs=None):
+                record("subchild", func, types, args, kwargs)
+                return NotImplemented
+
+        class SubOther(SubBase):
+            @classmethod
+            def __torch_dispatch__(cls, func, types, args=(), kwargs=None):
+                record("subother", func, types, args, kwargs)
+                return NotImplemented
+
         x = torch.randn(3)
+        y = torch.randn(3)
         xg = torch.randn(3, requires_grad=True)
         # name: (context, call, the handlers that see the call, in order)
         calls = {
@@ -818,6 +931,25 @@ class TestCustomOp(CustomOpTestCaseBase):
             # runs for xg.
             "autograd skipped": (Mode, lambda: g(x), ["mode"]),
             "autograd": (Mode, lambda: g(xg), ["mode"]),
+            # Tensor[] with a handler that empties the list and returns
+            # NotImplemented; overloaded_refs must keep the fresh items alive.
+            "tensorlist clear and fallback": (
+                ClearListMode,
+                lambda: list_op([Sub(x), Sub(y)]),
+                ["clear_mode", "subclass"],
+            ),
+            # Two subclasses: subclass-before-superclass precedence and
+            # argument-order precedence.
+            "subclass inheritance precedence": (
+                contextlib.nullcontext,
+                lambda: two_op(Sub(x), SubChild(y)),
+                ["subchild", "subclass"],
+            ),
+            "two unrelated subclasses": (
+                contextlib.nullcontext,
+                lambda: two_op(SubOther(x), Sub(y)),
+                ["subother", "subclass"],
+            ),
         }
         for name, (ctx, call, handlers) in calls.items():
             results = []
@@ -837,27 +969,87 @@ class TestCustomOp(CustomOpTestCaseBase):
             )
             self.assertEqual([who for who, *_ in seen_fast], handlers, msg=name)
 
+        # Every handler returning NotImplemented raises TypeError identically.
+        not_impl_results = []
+        for enabled in (True, False):
+            two_op._opoverload._enable_pyobj_dispatch(enabled)
+            seen.clear()
+            with self.assertRaises(TypeError) as cm:
+                two_op(SubOther(x), SubOther(y))
+            not_impl_results.append((list(seen), str(cm.exception)))
+        self.assertEqual(repr(not_impl_results[0][0]), repr(not_impl_results[1][0]))
+        self.assertEqual(not_impl_results[0][1], not_impl_results[1][1])
+        self.assertEqual([who for who, *_ in not_impl_results[0][0]], ["subother"])
+
+        # A raising handler restores the exclude set and mode stack cleanly.
+        for enabled in (True, False):
+            f._opoverload._enable_pyobj_dispatch(enabled)
+            seen.clear()
+            with Mode():
+                ex_before = torch._C._dispatch_tls_local_exclude_set().raw_repr()
+                stack_before = torch._C._len_torch_dispatch_stack()
+                with self.assertRaisesRegex(RuntimeError, "dispatch boom"):
+                    with RaisingMode():
+                        f(x)
+                self.assertEqual(
+                    torch._C._dispatch_tls_local_exclude_set().raw_repr(), ex_before
+                )
+                self.assertEqual(torch._C._len_torch_dispatch_stack(), stack_before)
+                self.assertEqual(f(x), [x * 2])
+            self.assertEqual([who for who, *_ in seen], ["raising_mode", "mode"])
+
+        # mutates_args under a mode: version is bumped once, before the handler.
+        class VersionCheckMode(torch.utils._python_dispatch.TorchDispatchMode):
+            def __torch_dispatch__(self, func, types, args=(), kwargs=None):
+                if func is mut_op._opoverload:
+                    seen_versions.append(args[0]._version - v0)
+                return func(*args, **(kwargs or {}))
+
+        mut_results = []
+        for enabled in (True, False):
+            mut_op._opoverload._enable_pyobj_dispatch(enabled)
+            seen_versions = []
+            t = torch.ones(3)
+            v0 = t._version
+            with VersionCheckMode():
+                mut_op(t)
+            mut_results.append((seen_versions, t._version - v0, t))
+        self.assertEqual(mut_results[0][0], mut_results[1][0])
+        self.assertEqual(mut_results[0][0], [1])
+        self.assertEqual(mut_results[0][1], 1)
+        self.assertEqual(mut_results[1][1], 1)
+        self.assertEqual(mut_results[0][2], mut_results[1][2])
+
         # The fast path takes these calls itself, without handing them back to
         # either of the C++ Dispatcher's entry points.
-        op = f._opoverload
         handed_back = []
 
-        def cpp_dispatch(*args, **kwargs):
-            handed_back.append("dispatch")
-            return op._cpp_dispatch_handle(*args, **kwargs)
+        def make_dispatch(target_op):
+            def cpp_dispatch(*args, **kwargs):
+                handed_back.append("dispatch")
+                return target_op._cpp_dispatch_handle(*args, **kwargs)
 
-        def redispatch_boxed(*args, **kwargs):
-            handed_back.append("redispatch")
-            return op._handle.redispatch_boxed(*args, **kwargs)
+            def redispatch_boxed(*args, **kwargs):
+                handed_back.append("redispatch")
+                return target_op._handle.redispatch_boxed(*args, **kwargs)
 
-        dispatch = torch._C._dispatch_make_pyobj_dispatch_fns(
-            op._handle, cpp_dispatch, redispatch_boxed, op
-        )[0]
+            return torch._C._dispatch_make_pyobj_dispatch_fns(
+                target_op._handle, cpp_dispatch, redispatch_boxed, target_op
+            )[0]
+
+        dispatch = make_dispatch(f._opoverload)
         seen.clear()
         with Mode():
             self.assertEqual(dispatch(x), [x * 2])
         self.assertEqual(dispatch(Sub(x)), [x * 2])
         self.assertEqual([who for who, *_ in seen], ["mode", "subclass"])
+        self.assertEqual(handed_back, [])
+
+        dispatch_list = make_dispatch(list_op._opoverload)
+        seen.clear()
+        with ClearListMode():
+            self.assertEqual(dispatch_list([Sub(x), Sub(y)]), torch.zeros(3))
+        self.assertEqual([who for who, *_ in seen], ["clear_mode", "subclass"])
         self.assertEqual(handed_back, [])
 
     @skipIfTorchDynamo("PyObject dispatch test is eager-only")
@@ -1855,6 +2047,15 @@ int64_t count() {
         # Calls with the same key set share one, once both are cached.
         self.assertIs(seen_keysets[2], seen_keysets[4])
         self.assertIs(seen_keysets[1], seen_keysets[3])
+
+        # The cache is process-wide, so another thread shares the same object.
+        cpu_keyset = seen_keysets[2]
+        seen_keysets.clear()
+        t = threading.Thread(target=lambda: op(torch.ones(2)))
+        t.start()
+        t.join()
+        self.assertEqual(len(seen_keysets), 1)
+        self.assertIs(seen_keysets[0], cpu_keyset)
 
     @skipIfTorchDynamo("PyObject dispatch test is eager-only")
     @skipIfCrossRef
