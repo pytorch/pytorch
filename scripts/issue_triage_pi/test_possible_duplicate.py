@@ -46,7 +46,7 @@ class IssueAPI:
             if method == "POST" and endpoint == f"{source}/comments":
                 self.comments.append(
                     {
-                        "user": {"login": apply_plan.TRIAGE_BOT},
+                        "user": {"login": "github-actions[bot]"},
                         "body": args[4].removeprefix("body="),
                     }
                 )
@@ -156,9 +156,10 @@ class PossibleDuplicateTest(unittest.TestCase):
 
     def test_only_matching_bot_marker_suppresses_suggestion(self):
         for author, target, expected in (
-            (apply_plan.TRIAGE_BOT, TARGET, 1),
+            ("github-actions[bot]", TARGET, 1),
+            ("pytorch-triage-apply[bot]", TARGET, 1),
             ("reporter", TARGET, 2),
-            (apply_plan.TRIAGE_BOT, TARGET + 1, 2),
+            ("github-actions[bot]", TARGET + 1, 2),
         ):
             with self.subTest(author=author, target=target):
                 api = IssueAPI()
@@ -235,13 +236,34 @@ class PossibleDuplicateTest(unittest.TestCase):
             issue(SOURCE, state="closed"),
             issue(SOURCE, pull_request={}),
             issue(SOURCE, html_url=f"https://github.com/other/repo/issues/{SOURCE}"),
-            issue(SOURCE, labels=[{"name": "oncall: pt2"}]),
+            issue(SOURCE, labels=[{"name": "oncall: jit"}]),
+            issue(
+                SOURCE,
+                labels=[{"name": "oncall: pt2"}, {"name": "oncall: cpu inductor"}],
+            ),
         ):
             with self.subTest(source=source):
                 api = IssueAPI()
                 api.source = source
                 self.run_plan(api)
                 self.assertEqual(api.writes, [])
+
+    def test_preexisting_pt2_or_export_source_still_gets_duplicate_suggestion(self):
+        for existing in (
+            [{"name": "oncall: pt2"}],
+            [{"name": "oncall: export"}],
+            [{"name": "oncall: pt2"}, {"name": "oncall: export"}],
+        ):
+            with self.subTest(existing=existing):
+                api = IssueAPI()
+                api.source = issue(SOURCE, labels=list(existing))
+                self.run_plan(api)
+                self.assertEqual(len(api.comments), 1)
+                self.assertEqual(
+                    {label["name"] for label in api.source["labels"]},
+                    {l["name"] for l in existing}
+                    | {"module: nn", "triaged", "bot-triaged"},
+                )
 
     def test_skip_fallback_does_not_mutate_a_source_closed_before_apply(self):
         api = IssueAPI()

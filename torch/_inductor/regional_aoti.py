@@ -7,12 +7,14 @@ import copy
 import dataclasses
 import inspect
 import math
-import types
+import typing
 from enum import Enum
-from typing import Any, overload, TYPE_CHECKING, TypeVar
+from typing import Any, NoReturn, overload, TYPE_CHECKING, TypeVar
 
 import torch
 import torch.nn as nn
+import torch.utils._pytree as pytree
+from torch._inductor.utils import GPU_ALIGN_BYTES
 from torch.fx.immutable_collections import immutable_dict, immutable_list
 from torch.jit import ScriptModule
 from torch.utils._ordered_set import OrderedSet
@@ -510,155 +512,215 @@ def _find_marked_regions(model: nn.Module) -> list[RegionResult]:
 # ---------------------------------------------------------------------------
 # Input capture
 # ---------------------------------------------------------------------------
-_IDENTITY_INSENSITIVE_TYPES = (type(None), bool, int, float, complex, str, bytes)
-_OPAQUE_TYPES = (
-    types.ModuleType,
-    type,
-    types.FunctionType,
-    types.BuiltinFunctionType,
-    types.MethodType,
+_PRIMITIVE_INPUT_TYPES = (
+    type(None),
+    bool,
+    int,
+    float,
+    str,
+    torch.dtype,
+    torch.device,
+    torch.Size,
 )
 
-
-def _object_children(value) -> list[Any]:
-    children = []
-    if isinstance(value, dict):
-        children.extend(child for pair in value.items() for child in pair)
-    elif isinstance(value, (tuple, list, set, frozenset)):  # noqa: set_linter
-        children.extend(value)
-    try:
-        children.extend(vars(value).values())
-    except TypeError:
-        pass
-    children.extend(slot_value for _, slot_value in _slot_values(value))
-    return children
+_MemoryRange = tuple[torch.device, int, int]
 
 
-def _walk_object_graph(value) -> Iterator[Any]:
-    """Yield every identity-sensitive object reachable from ``value`` once.
+def _is_input_leaf(value) -> bool:
+    return type(value) is torch.Size or pytree.tree_is_leaf(value)
 
-    Tensors and ``_OPAQUE_TYPES`` are yielded but not entered.
+
+def _pytree_nodes(tree) -> Iterator[tuple[tuple[Any, ...], Any, bool, Any]]:
+    """Yield ``(key_path, value, is_leaf, context)`` for ``tree`` and everything under it.
+
+    ``context`` is the pytree context of a container node and ``None`` for leaves.
     """
     seen: OrderedSet[int] = OrderedSet()
-    stack = [value]
+    stack: list[tuple[tuple[Any, ...], Any]] = [((), tree)]
     while stack:
-        item = stack.pop()
-        if type(item) in _IDENTITY_INSENSITIVE_TYPES or id(item) in seen:
+        path, node = stack.pop()
+        if _is_input_leaf(node):
+            yield path, node, True, None
             continue
-        seen.add(id(item))
-        yield item
-        if not isinstance(item, (torch.Tensor, *_OPAQUE_TYPES)):
-            stack.extend(reversed(_object_children(item)))
-
-
-def _tensor_storages(t: torch.Tensor) -> list[tuple[torch.device, int]]:
-    if t.layout == torch.sparse_coo:
-        parts = (t._indices(), t._values())
-    elif t.layout in (torch.sparse_csr, torch.sparse_bsr):
-        parts = (t.crow_indices(), t.col_indices(), t.values())
-    elif t.layout in (torch.sparse_csc, torch.sparse_bsc):
-        parts = (t.ccol_indices(), t.row_indices(), t.values())
-    else:
-        parts = (t,)
-    storages = []
-    for part in parts:
-        try:
-            storages.append((part.device, part.untyped_storage()._cdata))
-        except RuntimeError:
-            pass
-    return storages
-
-
-def _object_graph_aliases(
-    value,
-) -> tuple[OrderedSet[int], OrderedSet[tuple[torch.device, int]]]:
-    identities: OrderedSet[int] = OrderedSet()
-    storages: OrderedSet[tuple[torch.device, int]] = OrderedSet()
-    for item in _walk_object_graph(value):
-        identities.add(id(item))
-        if isinstance(item, torch.Tensor):
-            storages.update(_tensor_storages(item))
-    return identities, storages
-
-
-def _clone_preserving_layout(
-    x: torch.Tensor, storages: dict[tuple[torch.device, int], torch.Tensor]
-) -> torch.Tensor:
-    if type(x).__torch_dispatch__ is not torch.Tensor.__torch_dispatch__:
-        raise AOTIRegionCaptureError(
-            f"clone_inputs=True does not support tensor subclass {type(x).__name__}"
+        node_def = pytree.SUPPORTED_NODES[pytree._get_node_type(node)]
+        children, context = node_def.flatten_fn(node)
+        yield path, node, False, context
+        if id(node) in seen:
+            continue
+        seen.add(id(node))
+        if node_def.flatten_with_keys_fn is not None:
+            keys = [key for key, _ in node_def.flatten_with_keys_fn(node)[0]]
+        else:
+            keys = [pytree.SequenceKey(i) for i in range(len(children))]
+        stack.extend(
+            (path + (key,), child)
+            for key, child in reversed(list(zip(keys, children, strict=True)))
         )
-    source = x.detach()
-    is_conj = source.is_conj()
-    is_neg = source.is_neg()
-    if is_conj:
-        source = source.conj()
-    if is_neg:
-        source = torch._neg_view(source)
-    if x.layout == torch.strided:
-        # Strides are never negative, so this many elements covers all of x.
-        storage_size = 0
-        if x.numel() != 0:
-            storage_size = (
-                x.storage_offset()
-                + 1
-                + sum(
-                    (size - 1) * stride
-                    for size, stride in zip(x.shape, x.stride(), strict=True)
-                )
-            )
-        try:
-            storage_key = (x.device, x.untyped_storage()._cdata)
-            buffer = torch.empty(storage_size, dtype=x.dtype, device=x.device)
-            if storage_size:
-                buffer.copy_(source.as_strided((storage_size,), (1,), 0))
-            y = buffer.as_strided(x.size(), x.stride(), x.storage_offset())
-            if type(x) not in (torch.Tensor, nn.Parameter):
-                y = y.as_subclass(type(x))
-        except RuntimeError as e:
-            raise AOTIRegionCaptureError(
-                "clone_inputs=True cannot preserve the input tensor "
-                "stride and storage offset"
-            ) from e
-        if storage_key in storages:
-            raise AOTIRegionCaptureError(
-                "clone_inputs=True cannot preserve aliasing between "
-                "distinct tensor views that share storage"
-            )
-        storages[storage_key] = x
-    else:
-        y = source.clone()
-    if is_neg:
-        y = torch._neg_view(y)
-    if is_conj:
-        y = y.conj()
-    return y
 
 
-def _detach_inputs(obj, clone: bool, keep_ids: OrderedSet[int] | None = None):
-    """Deep-copy ``obj`` with every reachable tensor detached (or cloned).
+def _memory_range(t: torch.Tensor) -> _MemoryRange | None:
+    """``(device, first byte, end byte)`` spanned by ``t``; ``None`` if it has no data."""
+    if t.numel() == 0 or t.device.type == "meta":
+        return None
+    span = 1 + sum((size - 1) * stride for size, stride in zip(t.shape, t.stride()))
+    start = t.data_ptr()
+    return (t.device, start, start + span * t.element_size())
 
-    Non-tensor objects whose ids are in ``keep_ids`` keep their identity.
+
+def _overlaps(a: _MemoryRange, b: _MemoryRange) -> bool:
+    return a[0] == b[0] and a[1] < b[2] and b[1] < a[2]
+
+
+class _RegionState(typing.NamedTuple):
+    container_ids: OrderedSet[int]
+    ranges: list[_MemoryRange]
+    # Keeps the recorded objects alive so their ids and addresses stay unique.
+    objects: list[Any]
+
+
+def _region_state(module: nn.Module) -> _RegionState:
+    """Mutable containers and tensor memory ranges held by ``module``.
+
+    Region state is every parameter and buffer of the module and its
+    submodules, plus attribute values reachable as pytrees.
     """
-    storages: dict[tuple[torch.device, int], torch.Tensor] = {}
-    memo: dict[int, Any] = {}
+    container_ids: OrderedSet[int] = OrderedSet()
+    ranges: list[_MemoryRange] = []
+    objects: list[Any] = []
+    for m in module.modules():
+        state = [*m._parameters.values(), *m._buffers.values()]
+        state += [
+            value
+            for name, value in vars(m).items()
+            if name not in ("_parameters", "_buffers", "_modules")
+        ]
+        for _, value, is_leaf, _ in _pytree_nodes(state):
+            if isinstance(value, torch.Tensor):
+                try:
+                    memory = _memory_range(value)
+                except RuntimeError:
+                    continue
+                if memory is not None:
+                    ranges.append(memory)
+                    objects.append(value)
+            elif not is_leaf and not isinstance(value, tuple):
+                container_ids.add(id(value))
+                objects.append(value)
+    return _RegionState(container_ids, ranges, objects)
 
-    for x in _walk_object_graph(obj):
-        if not isinstance(x, torch.Tensor):
-            if keep_ids is not None and id(x) in keep_ids:
-                memo[id(x)] = x
+
+def _check_region_inputs(
+    module: nn.Module,
+    args,
+    kwargs,
+    state: _RegionState,
+) -> None:
+    """Raise ``AOTIRegionCaptureError`` unless one call's inputs meet the contract."""
+    name = type(module).__name__
+    state_ids, state_ranges = state.container_ids, state.ranges
+    seen_tensors: list[tuple[_MemoryRange, int, str]] = []
+
+    def fail(where: str, reason: str) -> NoReturn:
+        raise AOTIRegionCaptureError(f"Region {name} input {where}: {reason}")
+
+    nodes = [
+        (prefix + pytree.keystr(key_path), value, is_leaf, context)
+        for prefix, tree in (("args", args), ("kwargs", kwargs))
+        for key_path, value, is_leaf, context in _pytree_nodes(tree)
+    ]
+    for where, value, is_leaf, context in nodes:
+        if not is_leaf:
+            if not isinstance(value, tuple) and id(value) in state_ids:
+                fail(where, "must not be region state")
+            if any(
+                isinstance(leaf, torch.Tensor) for leaf in pytree.tree_leaves(context)
+            ):
+                fail(where, "tensors in container keys or metadata are not supported")
             continue
-        y = _clone_preserving_layout(x, storages) if clone else x.detach()
-        if isinstance(x, nn.Parameter):
-            y = nn.Parameter(y, requires_grad=x.requires_grad)
-        elif x.requires_grad:
-            y.requires_grad_(True)
-        memo[id(x)] = y
+        if type(value) in _PRIMITIVE_INPUT_TYPES:
+            continue
+        if not isinstance(value, torch.Tensor):
+            fail(
+                where,
+                f"unsupported type {type(value).__qualname__}; inputs must be "
+                "pytrees of tensors and primitives (register custom containers "
+                "with torch.utils._pytree or torch.export.register_dataclass)",
+            )
+        if type(value) not in (torch.Tensor, nn.Parameter):
+            fail(where, f"tensor subclass {type(value).__name__} is not supported")
+        if value.layout != torch.strided or value.is_nested:
+            fail(where, "only strided, non-nested tensors are supported")
+        if value.is_quantized:
+            fail(where, "quantized tensors are not supported")
+        if value.is_conj() or value.is_neg():
+            fail(where, "conjugate or negative views are not supported")
+        try:
+            memory = _memory_range(value)
+        except RuntimeError:
+            fail(where, "tensors without data pointers are not supported")
+        if memory is None:
+            continue
+        if any(_overlaps(memory, other) for other in state_ranges):
+            fail(where, "must not overlap memory with region state")
+        for other, other_id, other_where in seen_tensors:
+            if other_id != id(value) and _overlaps(memory, other):
+                fail(
+                    where,
+                    f"overlaps memory with {other_where}; pass the same tensor "
+                    "object or tensors whose memory ranges do not overlap "
+                    "(e.g. call .contiguous() on column slices)",
+                )
+        seen_tensors.append((memory, id(value), where))
 
+
+def _clone_preserving_layout(x: torch.Tensor) -> torch.Tensor:
+    """Copy a strided tensor into its own storage, keeping its size, stride and alignment."""
+    # Inductor decides from the example's storage offset whether it may assume
+    # an aligned input, so keep the offset modulo the alignment.
+    offset = x.storage_offset() % max(1, GPU_ALIGN_BYTES // x.element_size())
+    # Strides are never negative, so this many elements covers all of x.
+    span = 0
+    if x.numel() != 0:
+        span = 1 + sum(
+            (size - 1) * stride
+            for size, stride in zip(x.shape, x.stride(), strict=True)
+        )
+    buffer = torch.empty(offset + span, dtype=x.dtype, device=x.device)
+    if span:
+        buffer[offset:].copy_(x.detach().as_strided((span,), (1,), x.storage_offset()))
+    return buffer.as_strided(x.size(), x.stride(), offset)
+
+
+def _snapshot_inputs(tree, clone: bool):
+    """Rebuild ``tree`` with each tensor detached (or cloned) once and copied containers."""
+    snapshots: dict[int, torch.Tensor] = {}
+
+    def snapshot(x):
+        if not isinstance(x, torch.Tensor):
+            return x
+        if id(x) not in snapshots:
+            y = _clone_preserving_layout(x) if clone else x.detach()
+            if isinstance(x, nn.Parameter):
+                y = nn.Parameter(y, requires_grad=x.requires_grad)
+            elif x.requires_grad:
+                y.requires_grad_(True)
+            snapshots[id(x)] = y
+        return snapshots[id(x)]
+
+    leaves, spec = pytree.tree_flatten(tree, is_leaf=_is_input_leaf)
+    # Copy the containers in the spec but keep metadata objects (dict keys,
+    # types, factories) as they are: keys may hash by identity.
+    memo = {
+        id(leaf): leaf
+        for _, _, is_leaf, context in _pytree_nodes(tree)
+        if not is_leaf
+        for leaf in pytree.tree_leaves(context)
+    }
     try:
-        return copy.deepcopy(obj, memo)
+        spec = copy.deepcopy(spec, memo)
     except Exception as e:
-        raise AOTIRegionCaptureError("Could not snapshot the input pytree") from e
+        raise AOTIRegionCaptureError("Could not copy input container metadata") from e
+    return pytree.tree_unflatten([snapshot(leaf) for leaf in leaves], spec)
 
 
 def capture_region_inputs(
@@ -667,23 +729,59 @@ def capture_region_inputs(
     example_inputs,
     example_kwargs=None,
     *,
-    clone_inputs: bool = False,
+    clone_inputs: bool = True,
 ) -> list[RegionResult]:
     """Run one eager forward, capturing (args, kwargs) into each reached region.
 
-    The outer model behavior is unchanged: this only observes inputs via
-    forward pre-hooks and runs under ``torch.no_grad()``. Inputs are recorded
-    before the region's own forward pre-hooks run, so replaying them through
-    the module applies those hooks once. Reached regions are left pending
-    (``status is None``); regions that never ran are NOT_REACHED.
+    This only observes inputs via forward pre-hooks; the forward runs under
+    ``torch.no_grad()``, so code that branches on grad mode may take a
+    different path than in training. Inputs are recorded before the region's
+    own forward pre-hooks run, so replaying them through the module applies
+    those hooks once. Every invocation of a region is recorded. Reached
+    regions are left pending (``status is None``); regions that never ran are
+    NOT_REACHED.
+
+    Input contract, checked on every region call (a violation raises
+    ``AOTIRegionCaptureError`` naming the input):
+
+    * ``(args, kwargs)`` must be a pytree (``torch.utils._pytree``, including
+      registered dataclasses). Leaves must be ``torch.Tensor`` or
+      ``nn.Parameter`` objects that are strided (any strides), not nested,
+      not quantized and without conjugate or negative bits, or values whose
+      exact type is ``None``, ``bool``, ``int``, ``float``, ``str``,
+      ``torch.dtype``, ``torch.device`` or ``torch.Size`` (so subclasses
+      such as ``IntEnum`` or numpy scalars are rejected). Non-tensor leaves
+      are recorded as values; a later compile treats them as constants.
+    * Container keys and metadata (the pytree context, such as dict keys or
+      a custom node's context) must not contain tensors.
+    * Distinct tensor leaves must not overlap in memory. The check compares
+      the byte range each tensor spans, so views whose elements interleave,
+      such as ``x[::2]`` and ``x[1::2]`` or column slices of one matrix, are
+      rejected too; pass ``.contiguous()`` copies instead. Splits along the
+      first dimension are accepted. The same tensor object may appear more
+      than once and stays one object in the capture.
+    * No tensor input may overlap memory with region state, and no mutable
+      container input may be region state. Region state is the region's
+      parameters and buffers (including submodules) and its attribute values
+      reachable as pytrees, read once before the forward runs. Tensors a
+      region keeps elsewhere (plain objects, closures, class attributes) are
+      not checked.
+
+    Captures are values: containers are rebuilt, so their identity is not
+    preserved; dict keys and other container metadata objects are kept as is.
+
+    If the model catches an ``AOTIRegionCaptureError`` itself, the forward
+    continues and the region is reported as NOT_REACHED.
 
     Args:
-        clone_inputs: copy captured tensors instead of only detaching them.
-            Without it, captures share storage with the live inputs, and
-            objects also held by region state stay live, so an in-place
-            update after the region runs changes the captured values. With
-            it, an input that shares an object or storage with region state
-            is rejected.
+        example_inputs: positional arguments for ``model``, as a sequence (a
+            tensor is iterated, not wrapped).
+        example_kwargs: keyword arguments for ``model``.
+        clone_inputs: copy each captured tensor into its own storage, keeping
+            size and stride (the default). With ``False``, captured tensors
+            only detach and share memory with the live inputs, so an in-place
+            update to an input, including one made by the region's own
+            forward, changes the captured values.
     """
     example_inputs = tuple(example_inputs) if example_inputs is not None else ()
     example_kwargs = dict(example_kwargs) if example_kwargs else {}
@@ -695,36 +793,14 @@ def capture_region_inputs(
         r.captured_calls = []
         r.status = RegionStatus.NOT_REACHED
 
-    def make_hook():
-        def hook(module, args, kwargs):
-            module_id = id(module)
-            source_tree = (args, kwargs)
-            source_ids, source_storages = _object_graph_aliases(source_tree)
-            module_ids, module_storages = _object_graph_aliases(module)
-            shared_ids = source_ids & module_ids
-            # Without cloning, captures already share tensor storage with the
-            # live inputs; keep shared non-tensor objects live for the same reason.
-            detached_args, detached_kwargs = _detach_inputs(
-                source_tree, clone_inputs, None if clone_inputs else shared_ids
-            )
-            captured_ids, captured_storages = _object_graph_aliases(
-                (detached_args, detached_kwargs)
-            )
-            if not shared_ids.issubset(captured_ids) or not (
-                source_storages & module_storages
-            ).issubset(captured_storages):
-                raise AOTIRegionCaptureError(
-                    "Could not snapshot invocation inputs without changing "
-                    "object identity or storage relationships with region state"
-                )
-            captures.setdefault(module_id, []).append(
-                (
-                    tuple(detached_args),
-                    dict(detached_kwargs),
-                )
-            )
+    states = {id(r.module): _region_state(r.module) for r in regions}
 
-        return hook
+    def hook(module, args, kwargs):
+        _check_region_inputs(module, args, kwargs, states[id(module)])
+        captured_args, captured_kwargs = _snapshot_inputs((args, kwargs), clone_inputs)
+        captures.setdefault(id(module), []).append(
+            (tuple(captured_args), dict(captured_kwargs))
+        )
 
     hooked_module_ids: OrderedSet[int] = OrderedSet()
     for r in regions:
@@ -733,9 +809,7 @@ def capture_region_inputs(
             continue
         hooked_module_ids.add(module_id)
         handles.append(
-            r.module.register_forward_pre_hook(
-                make_hook(), prepend=True, with_kwargs=True
-            )
+            r.module.register_forward_pre_hook(hook, prepend=True, with_kwargs=True)
         )
 
     try:
@@ -752,33 +826,3 @@ def capture_region_inputs(
         else:
             r.status = RegionStatus.NOT_REACHED
     return regions
-
-
-def _resolved_slot_names(cls: type) -> tuple[str, ...]:
-    slots = getattr(cls, "__slots__", ())
-    if isinstance(slots, str):
-        slots = (slots,)
-    resolved = []
-    class_name = cls.__name__.lstrip("_")
-    for slot in slots:
-        if slot in ("__dict__", "__weakref__"):
-            continue
-        if slot.startswith("__") and not slot.endswith("__") and class_name:
-            slot = f"_{class_name}{slot}"
-        resolved.append(slot)
-    return tuple(resolved)
-
-
-def _slot_values(value) -> list[tuple[str, Any]]:
-    """(name, value) for each set ``__slots__`` entry, read without ``__getattr__``."""
-    values = []
-    for cls in type(value).__mro__:
-        for name in _resolved_slot_names(cls):
-            descriptor = cls.__dict__.get(name)
-            if descriptor is None:
-                continue
-            try:
-                values.append((name, descriptor.__get__(value, cls)))
-            except AttributeError:
-                pass
-    return values
