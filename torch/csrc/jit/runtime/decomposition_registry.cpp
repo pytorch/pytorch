@@ -16,10 +16,10 @@
 
 namespace torch::jit {
 namespace {
-std::mutex lock;
+std::mutex decomposition_lock;
 
 // CompilationUnit that holds all these Functions and keeps them alive.
-auto compilation_unit = std::make_shared<CompilationUnit>();
+auto decomposition_cu = std::make_shared<CompilationUnit>();
 std::unordered_map<const FunctionSchema*, std::shared_ptr<Graph>>
     schema_to_decomposition;
 
@@ -29,7 +29,7 @@ std::unordered_map<const FunctionSchema*, std::unique_ptr<Function>>
 
 std::unordered_map<const FunctionSchema*, Function*> schema_to_function;
 
-void loadModule(const CompilationUnit& module) {
+void loadDecompositionModule(const CompilationUnit& module) {
   const auto& mappings = GetDecompositionMapping().getAllKeysAndValues();
   for (const auto& pair : mappings) {
     const FunctionSchema* schema = &pair.first->schema();
@@ -46,7 +46,7 @@ void loadModule(const CompilationUnit& module) {
 }
 
 void loadDecompositionFunctions() {
-  std::lock_guard<std::mutex> guard(lock);
+  std::lock_guard<std::mutex> guard(decomposition_lock);
   if (!schema_to_decomposition.empty()) {
     return;
   }
@@ -55,13 +55,13 @@ void loadDecompositionFunctions() {
   std::stringstream ss;
   std::vector<at::IValue> constantTable;
   auto resolver = std::make_shared<SourceImporterImpl>(
-      compilation_unit,
+      decomposition_cu,
       &constantTable,
       [&](const std::string& name) -> std::shared_ptr<Source> { return src; },
       1);
-  compilation_unit->define(
+  decomposition_cu->define(
       std::nullopt, GetSerializedDecompositions(), resolver, nullptr);
-  loadModule(*compilation_unit);
+  loadDecompositionModule(*decomposition_cu);
 }
 
 } // anonymous namespace
@@ -141,7 +141,7 @@ void RegisterDecomposition(
     const FunctionSchema& schema,
     std::shared_ptr<Graph> g) {
   loadDecompositionFunctions();
-  std::lock_guard<std::mutex> guard(lock);
+  std::lock_guard<std::mutex> guard(decomposition_lock);
   Inline(*g);
   for (const auto i : c10::irange(2)) {
     (void)i; // Suppress unused variable warning

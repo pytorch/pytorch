@@ -2973,7 +2973,7 @@ Tensor huber_loss_double_backward_grad_output(
     return huber_loss_backward(grad, input, target, reduction, delta);
   }
   auto r = huber_loss_backward(
-      ones_like(grad_output), input, target, reduction, delta);
+      at::ones_like(grad_output), input, target, reduction, delta);
   return (r * grad).sum();
 }
 
@@ -3012,7 +3012,7 @@ Tensor soft_margin_loss_double_backward_grad_output(
     return soft_margin_loss_backward(grad, input, target, reduction);
   }
   auto r = soft_margin_loss_backward(
-      ones_like(grad_output), input, target, reduction);
+      at::ones_like(grad_output), input, target, reduction);
   return (r * grad).sum();
 }
 
@@ -7733,7 +7733,7 @@ std::tuple<Tensor, Tensor> scatter_reduce_backward(
     grad_self = grad * masked_self_result / masked_self;
     Tensor src_zero = src == 0;
     Tensor src_num_zeros =
-        zeros_like(self)
+        at::zeros_like(self)
             .scatter_add(dim, index, src_zero.to(self.dtype()))
             .gather(dim, index);
     Tensor src_single_zero = bitwise_and(src_zero, src_num_zeros == 1);
@@ -7759,8 +7759,8 @@ std::tuple<Tensor, Tensor> scatter_reduce_backward(
       grad_src = grad_src1;
     }
   } else if (reduce == "mean") {
-    Tensor N = include_self ? ones_like(grad) : zeros_like(grad);
-    N = N.scatter_add(dim, index, ones_like(src));
+    Tensor N = include_self ? at::ones_like(grad) : at::zeros_like(grad);
+    N = N.scatter_add(dim, index, at::ones_like(src));
     N.masked_fill_(N == 0, 1);
     grad_self = grad / N;
     Tensor N_src = N.gather(dim, index);
@@ -7829,7 +7829,7 @@ std::tuple<Tensor, Tensor> index_reduce_backward(
         masked_self.index_reduce(dim, index, source, reduce, include_self);
     grad_self = grad * masked_self_result / masked_self;
     Tensor src_zero = source == 0;
-    Tensor src_num_zeros = zeros_like(self)
+    Tensor src_num_zeros = at::zeros_like(self)
                                .index_add(dim, index, src_zero.to(self.dtype()))
                                .index_select(dim, index);
     Tensor src_single_zero = bitwise_and(src_zero, src_num_zeros == 1);
@@ -7856,8 +7856,8 @@ std::tuple<Tensor, Tensor> index_reduce_backward(
       grad_src = grad_src1;
     }
   } else if (reduce == "mean") {
-    Tensor N = include_self ? ones_like(grad) : zeros_like(grad);
-    N = N.index_add(dim, index, ones_like(source));
+    Tensor N = include_self ? at::ones_like(grad) : at::zeros_like(grad);
+    N = N.index_add(dim, index, at::ones_like(source));
     N.masked_fill_(N == 0, 1);
     grad_self = grad / N;
     Tensor N_src = N.index_select(dim, index);

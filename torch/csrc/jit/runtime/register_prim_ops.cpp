@@ -1341,7 +1341,7 @@ static std::vector<std::optional<Operator>> createOperators(
   return result;
 }
 
-RegisterOperators reg(([]() {
+RegisterOperators reg_prim_ops(([]() {
   auto v = createOperators(opGenArgs);
   v.emplace_back(Operator(
       prim::tolist,
@@ -1627,20 +1627,6 @@ static const std::vector<OperatorGeneratorArgs> dict_ops{
     CREATE_DICT_OPS("Tensor"),
 };
 RegisterOperators reg_dict_ops(createOperators(dict_ops));
-
-constexpr c10::AliasAnalysisKind aliasAnalysisFromSchema() {
-  return c10::AliasAnalysisKind::FROM_SCHEMA;
-}
-
-// Convert a python index (which may be negative) into an index usable for a
-// C++ container
-int64_t normalizeIndex(int64_t idx, int64_t list_size) {
-  if (idx < 0) {
-    // Handle negative indexing
-    idx = list_size + idx;
-  }
-  return idx;
-}
 
 int64_t stringFindImpl(
     std::string string,

@@ -20,7 +20,7 @@ namespace {
 
 // Hook ids must not collide with user-registered hooks; carve out a range
 // far above small hand-picked ids.
-std::atomic<int64_t> next_hook_id{0x46524543 /* 'FREC' */};
+std::atomic<int64_t> next_recorder_hook_id{0x46524543 /* 'FREC' */};
 
 // These must be spelled the way the trace analyzer spells them, i.e. match
 // COLLECTIVES / P2P in torch/distributed/flight_recorder/components/types.py
@@ -246,7 +246,7 @@ FlightRecorderHook::FlightRecorderHook(
     c10::intrusive_ptr<ProcessGroup> pg,
     std::vector<uint64_t> global_ranks)
     : pg_(std::move(pg)),
-      hook_id_(next_hook_id++),
+      hook_id_(next_recorder_hook_id++),
       pg_id_(next_pg_id++),
       pg_status_(std::make_shared<ProcessGroupStatus>()) {
   TORCH_CHECK(pg_, "FlightRecorderHook: null process group");

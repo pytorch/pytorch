@@ -1,3 +1,5 @@
+#pragma once
+
 #include <torch/csrc/utils/pybind.h>
 #include <optional>
 #include <tuple>

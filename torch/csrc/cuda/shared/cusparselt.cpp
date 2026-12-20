@@ -9,11 +9,11 @@
 namespace {
 
 #ifdef USE_CUSPARSELT
-size_t getVersionInt() {
+size_t getCusparseltVersionInt() {
   return CUSPARSELT_VERSION;
 }
 #elif defined(USE_HIPSPARSELT)
-size_t getVersionInt() {
+size_t getCusparseltVersionInt() {
   return hipsparseltVersionMajor * 100000 + hipsparseltVersionMinor * 100 +
       hipsparseltVersionPatch;
 }
@@ -54,7 +54,7 @@ namespace torch::cuda::shared {
 void initCusparseltBindings(PyObject* module) {
   auto m = py::handle(module).cast<py::module>();
   auto cusparselt = m.def_submodule("_cusparselt", "libcusparselt.so bindings");
-  cusparselt.def("getVersionInt", getVersionInt);
+  cusparselt.def("getVersionInt", getCusparseltVersionInt);
   cusparselt.def("mm_search", mmSearch);
 }
 

@@ -1170,3 +1170,5 @@ bool FastCudaLauncher_init(PyObject* module) {
   return true;
 }
 #endif
+
+#undef MAX_ARGS

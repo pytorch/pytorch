@@ -307,28 +307,28 @@ static void checkSchema(const c10::FunctionSchema& schema) {
       "A variable number of return values is not supported in mobile modules.");
 }
 
-static bool isLoweredModule(const Module& m) {
+static bool isLoweredBytecodeModule(const Module& m) {
   c10::QualifiedName type_name;
   if (m.type()->name()) {
     type_name = m.type()->name().value();
   }
-  bool isLoweredModule = false;
+  bool isLoweredBytecodeModule = false;
   for (const auto& atom : type_name.atoms()) {
     if (atom == "LoweredModule") {
-      isLoweredModule = true;
+      isLoweredBytecodeModule = true;
       break;
     }
   }
-  return isLoweredModule;
+  return isLoweredBytecodeModule;
 }
 
 // Check if the global static map of backend debug info
 // contains debug info for this module and any of its children.
 // If so combine all the maps together and return one.
-static void getBackendDebugInfoMap(
+static void getBytecodeBackendDebugInfoMap(
     const Module& m,
     BackendDebugInfoMapType& debug_map) {
-  if (isLoweredModule(m)) {
+  if (isLoweredBytecodeModule(m)) {
     auto backend_debug_info =
         m.attr("__backend_debug_info").toCustomClass<PyTorchBackendDebugInfo>();
     const auto& map = backend_debug_info->getDebugInfoMap();
@@ -337,7 +337,7 @@ static void getBackendDebugInfoMap(
     }
   }
   for (const auto& c : m.children()) {
-    getBackendDebugInfoMap(c, debug_map);
+    getBytecodeBackendDebugInfoMap(c, debug_map);
   }
 }
 
@@ -391,7 +391,7 @@ mobile::Module jitModuleToMobile(
   mobile::Module m(module._ivalue(), mcu);
   m.setHasDebugHandles(true);
   BackendDebugInfoMapType backend_debug_info_map;
-  getBackendDebugInfoMap(module, backend_debug_info_map);
+  getBytecodeBackendDebugInfoMap(module, backend_debug_info_map);
   auto debug_handle_cs_ptr_map = debug_info_recorder.stopRecording();
   debug_handle_cs_ptr_map.insert(
       backend_debug_info_map.begin(), backend_debug_info_map.end());

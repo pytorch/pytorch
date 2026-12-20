@@ -12,7 +12,7 @@
 
 namespace torch::jit {
 namespace {
-std::mutex lock;
+std::mutex shape_registry_lock;
 
 // split here to satisfy MSVC++
 // https://docs.microsoft.com/en-us/cpp/error-messages/compiler-errors-1/compiler-error-c2026?view=msvc-170
@@ -74,7 +74,7 @@ std::unordered_map<const FunctionSchema*, BoundedShapeGraphs>
     cached_bounded_schema_to_graph;
 
 // CompilationUnit that holds all these Functions and keeps them alive.
-auto compilation_unit = std::make_shared<CompilationUnit>();
+auto shape_registry_cu = std::make_shared<CompilationUnit>();
 
 const std::optional<const FunctionSchema*> getInplaceVariant(
     const FunctionSchema& base_schema) {
@@ -298,7 +298,7 @@ void registerBoundedSchema(
   cached_bounded_schema_to_graph[schema_string] = {lower_graph, upper_graph};
 }
 
-void loadModule(const CompilationUnit& module) {
+void loadShapeFunctionsModule(const CompilationUnit& module) {
   std::unordered_map<std::string, std::shared_ptr<Graph>> reused_functions;
 
   std::vector<std::pair<std::shared_ptr<Operator>, std::string>>
@@ -351,7 +351,7 @@ void loadModule(const CompilationUnit& module) {
   }
 }
 
-void loadFunctions() {
+void loadShapeFunctions() {
   try {
     auto shape_compute_functions =
         GetSerializedShapeFunctions() + _xnnpack_shape_compute_functions;
@@ -360,17 +360,17 @@ void loadFunctions() {
     std::stringstream ss;
     std::vector<at::IValue> constantTable;
     auto resolver = std::make_shared<SourceImporterImpl>(
-        compilation_unit,
+        shape_registry_cu,
         &constantTable,
         [&](const std::string& name) -> std::shared_ptr<Source> { return src; },
         1);
-    compilation_unit->define(
+    shape_registry_cu->define(
         std::nullopt, shape_compute_functions, resolver, nullptr);
-    loadModule(*compilation_unit);
+    loadShapeFunctionsModule(*shape_registry_cu);
   } catch (...) {
     // Reset the cache and compilation unit so that we don't get weird errors
     // in later tests when one of the shape functions is invalid.
-    compilation_unit = std::make_shared<CompilationUnit>();
+    shape_registry_cu = std::make_shared<CompilationUnit>();
     cached_schema_to_graph.clear();
     throw;
   }
@@ -379,9 +379,9 @@ void loadFunctions() {
 
 std::optional<std::shared_ptr<Graph>> shapeComputeGraphForSchema(
     const FunctionSchema& schema) {
-  std::lock_guard<std::mutex> guard(lock);
+  std::lock_guard<std::mutex> guard(shape_registry_lock);
   if (cached_schema_to_graph.empty()) {
-    loadFunctions();
+    loadShapeFunctions();
   }
 
   GRAPH_DEBUG("Trying to find schema: ", schema);
@@ -396,9 +396,9 @@ std::optional<std::shared_ptr<Graph>> shapeComputeGraphForSchema(
 
 TORCH_API std::optional<BoundedShapeGraphs> boundedGraphsForSchema(
     const FunctionSchema& schema) {
-  std::lock_guard<std::mutex> guard(lock);
+  std::lock_guard<std::mutex> guard(shape_registry_lock);
   if (cached_bounded_schema_to_graph.empty()) {
-    loadFunctions();
+    loadShapeFunctions();
   }
   GRAPH_DEBUG("Trying to find schema in bounded graphs: ", schema);
   auto cache_it = cached_bounded_schema_to_graph.find(&schema);
@@ -412,9 +412,9 @@ TORCH_API std::optional<BoundedShapeGraphs> boundedGraphsForSchema(
 void RegisterShapeComputeGraphForSchema(
     const FunctionSchema& schema,
     const std::shared_ptr<Graph>& g) {
-  std::lock_guard<std::mutex> guard(lock);
+  std::lock_guard<std::mutex> guard(shape_registry_lock);
   if (cached_schema_to_graph.empty()) {
-    loadFunctions();
+    loadShapeFunctions();
   }
   transformShapeFunction(&schema, g);
   LintShapeComputeGraph(&schema, g);
@@ -423,9 +423,9 @@ void RegisterShapeComputeGraphForSchema(
 }
 
 std::vector<const FunctionSchema*> RegisteredShapeComputeSchemas() {
-  std::lock_guard<std::mutex> guard(lock);
+  std::lock_guard<std::mutex> guard(shape_registry_lock);
   if (cached_schema_to_graph.empty()) {
-    loadFunctions();
+    loadShapeFunctions();
   }
 
   std::vector<const FunctionSchema*> schemas;

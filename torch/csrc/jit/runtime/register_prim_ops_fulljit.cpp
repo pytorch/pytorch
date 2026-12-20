@@ -19,7 +19,7 @@ namespace torch::jit {
 
 namespace {
 
-RegisterOperators reg({
+RegisterOperators reg_fulljit_ops({
     Operator(
         prim::profile,
         [](const Node* node) -> Operation {
@@ -371,11 +371,6 @@ RegisterOperators logging_operators(
            }
          },
          aliasAnalysisFromSchema())});
-
-[[maybe_unused]] void hashValue(Stack& stack) {
-  auto value = pop(stack);
-  push(stack, value.hash());
-}
 
 // reference: _output_size in torch/nn/functional.py
 // size can be none, int or intlist

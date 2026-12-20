@@ -39,7 +39,7 @@ def _${name}(x: BroadcastingList${Length}[${Scalar}]) -> List[${Scalar}]:
   return x
 )SCRIPT");
 
-static auto floordiv = at::jit::CodeTemplate(
+static auto floordiv_template = at::jit::CodeTemplate(
     R"SCRIPT(
 def floordiv(self : Tensor, other : ${Rhs_Type}) -> Tensor:
   return torch.floor_divide(self, other)
@@ -159,7 +159,7 @@ struct BuiltinFunctionRegistry {
     for (auto rhs : {"number", "Tensor"}) {
       at::jit::TemplateEnv env;
       env.s("Rhs_Type", rhs);
-      loadSource(floordiv.format(env), "aten");
+      loadSource(floordiv_template.format(env), "aten");
     }
 
     loadSource(aten_ops, "aten");

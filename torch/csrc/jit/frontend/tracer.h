@@ -294,7 +294,7 @@ TORCH_API void addInputs(
 TORCH_API void addInputs(
     Node* n,
     const char* name,
-    const List<std::optional<at::Tensor>>& value);
+    const c10::List<std::optional<at::Tensor>>& value);
 TORCH_API void addInputs(
     Node* n,
     const char* name,
