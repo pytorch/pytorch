@@ -1722,17 +1722,8 @@ class AsyncReduceScatterFallbackWork : public ProcessGroupGloo::AsyncWork {
         seq(seq),
         rank(context_->rank),
         worldSize(context_->size) {
-    inputStreams.reserve(this->buffers.size());
-    for (const auto& buffer : this->buffers) {
-      c10::impl::VirtualGuardImpl guardImpl(buffer.device().type());
-      inputStreams.push_back(guardImpl.getStream(buffer.device()));
-    }
-    outputStreams.reserve(this->outputs.size());
-    for (const auto& output : this->outputs) {
-      c10::impl::VirtualGuardImpl guardImpl(output.device().type());
-      outputStreams.push_back(guardImpl.getStream(output.device()));
-      outputEvents.emplace_back(output.device().type());
-    }
+    initializeStreamsEvents(this->buffers, inputStreams, inputEvents);
+    initializeStreamsEvents(this->outputs, outputStreams, outputEvents);
   }
 
   void run() override {
@@ -1815,6 +1806,7 @@ class AsyncReduceScatterFallbackWork : public ProcessGroupGloo::AsyncWork {
   const int rank;
   const int worldSize;
   std::vector<c10::Stream> inputStreams;
+  std::vector<c10::Event> inputEvents;
   std::vector<c10::Stream> outputStreams;
   std::vector<c10::Event> outputEvents;
 };
@@ -1876,7 +1868,7 @@ c10::intrusive_ptr<Work> ProcessGroupGloo::reduce_scatter_single_coalesced(
     work = c10::make_intrusive<AsyncReduceScatterWork>(
         std::move(context),
         std::move(buffers),
-        std::move(outputTensors),
+        outputTensors,
         opts.reduceOp,
         useNativeReduceScatter,
         AsyncReduceScatterWork::Mode::Single,
@@ -1888,7 +1880,7 @@ c10::intrusive_ptr<Work> ProcessGroupGloo::reduce_scatter_single_coalesced(
     work = c10::make_intrusive<AsyncReduceScatterFallbackWork>(
         std::move(context),
         std::move(buffers),
-        std::move(outputTensors),
+        outputTensors,
         deviceState,
         opts.reduceOp,
         AsyncReduceScatterWork::Mode::Single,
