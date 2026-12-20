@@ -506,3 +506,5 @@ std::vector<std::string> FileStore::listKeys() {
 }
 
 } // namespace c10d
+
+#undef SYSASSERT

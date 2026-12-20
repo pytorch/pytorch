@@ -124,7 +124,7 @@ Tensor rms_norm_symint(
     const std::optional<Tensor>& weight_opt /* optional */,
     std::optional<double> eps);
 
-using forward_fn = void (*)(
+using layer_norm_fn = void (*)(
     const Tensor& /* X */,
     const Tensor& /* gamma */,
     const Tensor& /* beta */,
@@ -135,7 +135,7 @@ using forward_fn = void (*)(
     Tensor* /* mean */,
     Tensor* /* rstd */);
 
-using backward_fn = void (*)(
+using layer_norm_backward_fn = void (*)(
     const Tensor& /* dY */,
     const Tensor& /* X */,
     const Tensor& /* mean */,
@@ -147,7 +147,7 @@ using backward_fn = void (*)(
     Tensor* /* dgamma */,
     Tensor* /* dbeta */);
 
-DECLARE_DISPATCH(forward_fn, LayerNormKernel)
-DECLARE_DISPATCH(backward_fn, LayerNormBackwardKernel)
+DECLARE_DISPATCH(layer_norm_fn, LayerNormKernel)
+DECLARE_DISPATCH(layer_norm_backward_fn, LayerNormBackwardKernel)
 
 } // namespace at::native

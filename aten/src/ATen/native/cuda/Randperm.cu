@@ -4,6 +4,7 @@
 #include <ATen/cuda/CUDAContext.h>
 #include <ATen/native/TensorFactories.h>
 #include <ATen/cuda/cub.h>
+#include <ATen/native/cuda/MemoryAccess.cuh>
 #include <ATen/native/cuda/Randperm.cuh>
 
 #ifndef AT_PER_OPERATOR_HEADERS
@@ -48,12 +49,6 @@ namespace at::native {
 //
 // Reference
 // [1] https://osf.io/af2hy/
-
-// The kernels are templated on an opaque, self-aligned type of the correct
-// size to avoid redundant kernels for different types of the same size.
-namespace {
-template <int N> struct alignas(N) OpaqueType { char data[N]; };
-}
 
 Tensor& randperm_out_cuda(int64_t n, std::optional<Generator> generator, Tensor& result) {
   TORCH_CHECK(n >= 0, "n must be non-negative, got", n);

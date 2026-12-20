@@ -8,13 +8,10 @@
 #include <c10/util/irange.h>
 #include <torch/csrc/inductor/aoti_torch/generated_enum_converters.h>
 #include <torch/csrc/inductor/aoti_torch/oss_proxy_executor.h>
+#include <torch/csrc/inductor/aoti_torch/utils.h>
 #include <torch/csrc/jit/serialization/pickle.h>
 
 namespace {
-at::Tensor* tensor_handle_to_tensor_pointer(AtenTensorHandle handle) {
-  return reinterpret_cast<at::Tensor*>(handle);
-}
-
 bool has_key(
     const std::unordered_map<std::string, c10::IValue>& map,
     const std::string& key) {

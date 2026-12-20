@@ -56,6 +56,7 @@
 
 #include <ATen/Context.h>
 #include <ATen/Dispatch.h>
+#include <ATen/Dispatch_v2.h>
 #include <ATen/ExpandUtils.h>
 #include <ATen/MemoryOverlap.h>
 #include <ATen/NumericUtils.h>
@@ -2930,7 +2931,7 @@ Tensor count_nonzero_cpu(const Tensor& self, IntArrayRef dims) {
         at::parallel_for(
             0,
             iter.numel(),
-            internal::GRAIN_SIZE,
+            at::internal::GRAIN_SIZE,
             [&](int64_t begin, int64_t end) {
               const auto tid = at::get_thread_num();
               thread_count_nonzero[tid] =
@@ -2983,7 +2984,10 @@ Tensor& nonzero_out_cpu(const Tensor& self, Tensor& result) {
       "nonzero_count_cpu",
       [&] {
         at::parallel_for(
-            0, numel, internal::GRAIN_SIZE, [&](int64_t begin, int64_t end) {
+            0,
+            numel,
+            at::internal::GRAIN_SIZE,
+            [&](int64_t begin, int64_t end) {
               const auto tid = at::get_thread_num();
               thread_begin[tid] = begin;
               thread_count_nonzero[tid + 1] =
@@ -3021,7 +3025,10 @@ Tensor& nonzero_out_cpu(const Tensor& self, Tensor& result) {
       "nonzero_cpu",
       [&] {
         at::parallel_for(
-            0, numel, internal::GRAIN_SIZE, [&](int64_t begin, int64_t end) {
+            0,
+            numel,
+            at::internal::GRAIN_SIZE,
+            [&](int64_t begin, int64_t end) {
               auto tid = at::get_thread_num();
               // Work needs to be distributed the same on both passes
               TORCH_INTERNAL_ASSERT_DEBUG_ONLY(begin == thread_begin[tid]);

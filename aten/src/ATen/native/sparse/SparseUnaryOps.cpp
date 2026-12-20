@@ -111,8 +111,8 @@ Tensor& coalesced_unary_ufunc_out(const Tensor &self, Tensor &result, const Ufun
   TORCH_CHECK(self.is_sparse() && result.is_sparse());
   const auto input = self.coalesce();
   sparse_resize_(result, input.sizes(), input.sparse_dim(), input.dense_dim());
-  auto *input_impl = sparse::get_sparse_impl(input);
-  auto *result_impl = sparse::get_sparse_impl(result);
+  auto *input_impl = at::sparse::get_sparse_impl(input);
+  auto *result_impl = at::sparse::get_sparse_impl(result);
 
   auto input_values = input_impl->values();
   auto result_values = result_impl->values();

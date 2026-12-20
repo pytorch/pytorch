@@ -753,12 +753,12 @@ void ScriptModuleSerializer::writeByteCode(
 
 namespace {
 
-std::optional<std::string> type_printer(
+std::optional<std::string> export_type_printer(
     const c10::Type& type,
     torch::jit::TypeNameUniquer& type_name_uniquer) {
   if (auto dyn = type.castRaw<c10::DynamicType>()) {
     return dyn->fallback()->annotation_str(
-        [&](auto&& t) { return type_printer(t, type_name_uniquer); });
+        [&](auto&& t) { return export_type_printer(t, type_name_uniquer); });
   }
   auto namedType = type.cast<c10::NamedType>();
   if (namedType && namedType->name()) {
@@ -786,7 +786,7 @@ void ScriptModuleSerializer::convertNamedType(
             constant_table_,
             class_deps_,
             [&](const c10::Type& t) {
-              return type_printer(t, type_name_uniquer_);
+              return export_type_printer(t, type_name_uniquer_);
             },
             /*enforce_importable=*/true));
   }

@@ -28,10 +28,8 @@ constexpr float EPSILON = 1e-12;
 
 namespace {
 
-using namespace at;
-
-void binary_cross_entropy_backward_out_kernel(Tensor& grad_input, const Tensor& grad, const Tensor& input, const Tensor& target) {
-  at::TensorIterator iter = TensorIteratorConfig()
+void binary_cross_entropy_backward_out_kernel(at::Tensor& grad_input, const at::Tensor& grad, const at::Tensor& input, const at::Tensor& target) {
+  at::TensorIterator iter = at::TensorIteratorConfig()
       .add_output(grad_input)
       .add_const_input(grad)
       .add_const_input(input)

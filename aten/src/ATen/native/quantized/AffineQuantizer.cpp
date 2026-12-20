@@ -33,7 +33,7 @@ void checkFloatTensor(const char* fn_name, const Tensor& t) {
       t.scalar_type());
 }
 
-void checkSameDevice(
+void checkSameDeviceQuant(
     const char* fn_name,
     const Tensor& t1,
     const Tensor& t2) {
@@ -115,7 +115,7 @@ Tensor& quantize_tensor_per_tensor_affine(
 
   checkRoundingMode(fn_name);
   checkFloatTensor(fn_name, rtensor);
-  checkSameDevice(fn_name, rtensor, qtensor);
+  checkSameDeviceQuant(fn_name, rtensor, qtensor);
   checkSameSize(fn_name, qtensor, rtensor);
 
   AT_DISPATCH_QINT_AND_SUB_BYTE_TYPES(qtensor.scalar_type(), fn_name, [&]() {
@@ -145,7 +145,7 @@ Tensor& quantize_tensor_per_channel_affine(
 
   checkRoundingMode(fn_name);
   checkFloatTensor(fn_name, rtensor);
-  checkSameDevice(fn_name, rtensor, qtensor);
+  checkSameDeviceQuant(fn_name, rtensor, qtensor);
   checkSameSize(fn_name, qtensor, rtensor);
 
   AT_DISPATCH_QINT_TYPES(qtensor.scalar_type(), fn_name, [&]() {
@@ -182,7 +182,7 @@ Tensor& quantize_tensor_per_channel_float_qparams(
 
   checkRoundingMode(fn_name);
   checkFloatTensor(fn_name, rtensor);
-  checkSameDevice(fn_name, rtensor, qtensor);
+  checkSameDeviceQuant(fn_name, rtensor, qtensor);
   checkSameSize(fn_name, qtensor, rtensor);
 
   AT_DISPATCH_QINT_AND_SUB_BYTE_TYPES(qtensor.scalar_type(), fn_name, [&]() {
@@ -210,7 +210,7 @@ Tensor& dequantize_tensor_per_tensor_affine(
     int64_t zero_point) {
   static constexpr auto fn_name = "dequantize_tensor_per_tensor_affine";
   checkFloatTensor(fn_name, rtensor);
-  checkSameDevice(fn_name, rtensor, qtensor);
+  checkSameDeviceQuant(fn_name, rtensor, qtensor);
   checkSameSize(fn_name, qtensor, rtensor);
 
   AT_DISPATCH_QINT_AND_SUB_BYTE_TYPES(qtensor.scalar_type(), fn_name, [&]() {
@@ -237,7 +237,7 @@ Tensor& dequantize_tensor_per_channel_affine(
   static constexpr auto fn_name = "dequantize_tensor_per_channel_affine";
 
   checkFloatTensor(fn_name, rtensor);
-  checkSameDevice(fn_name, rtensor, qtensor);
+  checkSameDeviceQuant(fn_name, rtensor, qtensor);
   checkSameSize(fn_name, qtensor, rtensor);
 
   AT_DISPATCH_QINT_TYPES(qtensor.scalar_type(), fn_name, [&]() {
@@ -272,7 +272,7 @@ Tensor& dequantize_tensor_per_channel_float_qparams(
   static constexpr auto fn_name = "dequantize_tensor_per_channel_float_qparams";
 
   checkFloatTensor(fn_name, rtensor);
-  checkSameDevice(fn_name, rtensor, qtensor);
+  checkSameDeviceQuant(fn_name, rtensor, qtensor);
   checkSameSize(fn_name, qtensor, rtensor);
 
   AT_DISPATCH_QINT_AND_SUB_BYTE_TYPES(qtensor.scalar_type(), fn_name, [&]() {

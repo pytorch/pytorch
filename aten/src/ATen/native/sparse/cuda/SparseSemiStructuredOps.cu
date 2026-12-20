@@ -988,3 +988,5 @@ _to_sparse_semi_structured(const Tensor& dense) {
 }
 
 }  // namespace at::native
+
+#undef CUTLASS_STATUS_CHECK

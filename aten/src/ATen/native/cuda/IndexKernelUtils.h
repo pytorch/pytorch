@@ -1,4 +1,4 @@
-
+#pragma once
 #include <cstdint>
 #include <ATen/native/TensorIterator.h>
 #include <ATen/native/cuda/MemoryAccess.cuh>

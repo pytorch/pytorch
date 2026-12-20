@@ -1,5 +1,6 @@
 #define TORCH_ASSERT_ONLY_METHOD_OPERATORS
 #include <ATen/native/RNN.h>
+#include <ATen/detail/CUDAHooksInterface.h>
 
 #include <ATen/core/Tensor.h>
 #include <ATen/core/List.h>
@@ -113,7 +114,7 @@ bool miopen_rnn_handle_failure(at::DeviceIndex device_index, const char* what) {
 // Check if pytorch is compiled with MIOpen.
 bool use_miopen(const at::Tensor& input, const double dropout_state) {
     bool is_miopen_acceptable = ((input.scalar_type() == at::kFloat)|| (input.scalar_type() == at::kHalf)) &&
-                                (detail::getCUDAHooks().compiledWithMIOpen()) &&
+                                (at::detail::getCUDAHooks().compiledWithMIOpen()) &&
                                 (input.is_cuda()) &&
                                 (at::globalContext().userEnabledCuDNN());
     // MIOpen functions returns miopenStatusBadParm on empty
@@ -1257,7 +1258,7 @@ std::tuple<io_type, Tensor, Tensor> _lstm_impl(
 } // anonymous namespace
 
 bool _use_cudnn_rnn_flatten_weight() {
-  return detail::getCUDAHooks().compiledWithCuDNN();
+  return at::detail::getCUDAHooks().compiledWithCuDNN();
 }
 
 // NB: This a (composite) wrapper for _thnn_fused_lstm_cell_backward_impl.

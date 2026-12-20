@@ -2,6 +2,7 @@
 
 #include <ATen/cuda/detail/IndexUtils.cuh>
 #include <ATen/native/cuda/Loops.cuh>
+#include <ATen/native/cuda/SortUtils.cuh>
 #include <ATen/native/cuda/SortingCommon.cuh>
 #include <ATen/native/cuda/block_reduce.cuh>
 
@@ -91,32 +92,6 @@ __device__ T reduceBlockWithNThreadLocalReductions(
 
   return cuda_utils::BlockReduce(local, reduceOp, init, smem);
 }
-
-template <typename T>
-__device__ inline void swapVars(T& t1, T& t2) {
-  T tmp = t1;
-  t1 = t2;
-  t2 = tmp;
-}
-
-template <typename Comparator, typename K, typename V>
-__device__ inline void bitonicSwap(
-    K& kA,
-    V& vA,
-    bool& validA,
-    K& kB,
-    V& vB,
-    bool& validB,
-    bool dir,
-    const Comparator& comp) {
-  // Invalid entries always sort to the end
-  bool swap = (comp(kA, kB) && validA) || !validB;
-  if (swap == dir) {
-    swapVars(kA, kB);
-    swapVars(vA, vB);
-    swapVars(validA, validB);
-  }
-};
 
 template <typename Comparator, typename K>
 __device__ inline void bitonicSwapKeys(

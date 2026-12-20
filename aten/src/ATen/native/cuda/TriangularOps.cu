@@ -209,3 +209,5 @@ Tensor trace_cuda(const Tensor& self) {
 }
 
 } // namespace at::native
+
+#undef BOOL_SWITCH

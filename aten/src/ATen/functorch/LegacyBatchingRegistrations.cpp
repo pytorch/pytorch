@@ -64,11 +64,6 @@ namespace at::functorch {
 // (see NOTE: [What is an VmapTransform?] in VmapTransforms.h)
 
 namespace{
-// PyTorch allows operations to specify dim 0 and dim -1 on a scalar tensor.
-bool is_allowed_dim_on_scalar_tensor(int64_t dim) {
-  return dim == 0 || dim == -1;
-}
-
 int64_t get_current_level() {
   auto maybe_level = maybeCurrentDynamicLayer();
   TORCH_INTERNAL_ASSERT(maybe_level.has_value());

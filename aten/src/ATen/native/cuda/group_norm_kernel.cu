@@ -7,6 +7,7 @@
 #include <ATen/AccumulateType.h>
 #include <ATen/Dispatch.h>
 #include <ATen/core/Tensor.h>
+#include <ATen/cuda/Exceptions.h>
 #include <ATen/native/SharedReduceOps.h>
 #include <ATen/native/TensorIterator.h>
 #include <c10/cuda/CUDAMathCompat.h>
@@ -26,7 +27,7 @@ namespace at::native {
 
 namespace {
 
-constexpr int kCUDANumThreads = 256;
+constexpr int kGroupNormNumThreads = 256;
 constexpr int kReduceTileSize = 32;
 
 // Reduce across exactly 32 lanes (offsets 16, 8, 4, 2, 1).
@@ -132,7 +133,7 @@ __global__ void RowwiseMomentsChannelsLastSmallDCUDAKernel(
   }
 
   alignas(WelfordType)
-      __shared__ char val_shared[sizeof(WelfordType) * kCUDANumThreads];
+      __shared__ char val_shared[sizeof(WelfordType) * kGroupNormNumThreads];
   WelfordType* val_shared_ptr = reinterpret_cast<WelfordType*>(val_shared);
   val_shared_ptr[threadIdx.x] = val;
   __syncthreads();
@@ -518,8 +519,8 @@ __global__ void ComputeInternalGradientsChannelsLastCUDAKernel(
     }
   }
 
-  __shared__ T_ACC ds_shared[kCUDANumThreads];
-  __shared__ T_ACC db_shared[kCUDANumThreads];
+  __shared__ T_ACC ds_shared[kGroupNormNumThreads];
+  __shared__ T_ACC db_shared[kGroupNormNumThreads];
   ds_shared[threadIdx.x] = sum1;
   db_shared[threadIdx.x] = sum2;
   __syncthreads();
@@ -860,7 +861,7 @@ void GroupNormKernelImplInternal(
       constexpr int kGroupsPerBlock = 4;
       const int64_t group_blocks = (G + kGroupsPerBlock - 1) / kGroupsPerBlock;
       RowwiseMomentsChannelsLastSmallDCUDAKernel<kGroupsPerBlock, T, T_ACC>
-          <<<N * group_blocks, kCUDANumThreads, 0, cuda_stream>>>(
+          <<<N * group_blocks, kGroupNormNumThreads, 0, cuda_stream>>>(
               C,
               HxW,
               D,
@@ -888,9 +889,9 @@ void GroupNormKernelImplInternal(
     C10_CUDA_KERNEL_LAUNCH_CHECK();
     Tensor a = at::empty({N, C}, kAccTypeOpts);
     Tensor b = at::empty({N, C}, kAccTypeOpts);
-    const int64_t B = (N * C + kCUDANumThreads - 1) / kCUDANumThreads;
+    const int64_t B = (N * C + kGroupNormNumThreads - 1) / kGroupNormNumThreads;
     ComputeFusedParamsCUDAKernel<T, T_ACC>
-        <<<B, kCUDANumThreads, 0, cuda_stream>>>(
+        <<<B, kGroupNormNumThreads, 0, cuda_stream>>>(
             N,
             C,
             G,
@@ -967,9 +968,9 @@ void GroupNormKernelImplInternal(
     // TODO: Since there is some issues in gpu_kernel_multiple_outputs, we are
     // using manual kernel here. Make it using gpu_kernel_multiple_outputs once
     // the issue fixed.
-    const int64_t B = (N * C + kCUDANumThreads - 1) / kCUDANumThreads;
+    const int64_t B = (N * C + kGroupNormNumThreads - 1) / kGroupNormNumThreads;
     ComputeFusedParamsCUDAKernel<T, T_ACC>
-        <<<B, kCUDANumThreads, 0, cuda_stream>>>(
+        <<<B, kGroupNormNumThreads, 0, cuda_stream>>>(
             N,
             C,
             G,
@@ -1120,17 +1121,18 @@ void GroupNorm1dBackward(
     T* dgamma_data = dgamma.defined() ? dgamma.mutable_data_ptr<T>() : nullptr;
     T* dbeta_data = dbeta.defined() ? dbeta.mutable_data_ptr<T>() : nullptr;
     if (N <= 128) {
-      const int64_t B = (C + kCUDANumThreads - 1) / kCUDANumThreads;
-      GammaBeta1dBackwardCUDAKernel1<T><<<B, kCUDANumThreads, 0, cuda_stream>>>(
-          N,
-          C,
-          G,
-          dY_data,
-          X_data,
-          mean_data,
-          rstd_data,
-          dgamma_data,
-          dbeta_data);
+      const int64_t B = (C + kGroupNormNumThreads - 1) / kGroupNormNumThreads;
+      GammaBeta1dBackwardCUDAKernel1<T>
+          <<<B, kGroupNormNumThreads, 0, cuda_stream>>>(
+              N,
+              C,
+              G,
+              dY_data,
+              X_data,
+              mean_data,
+              rstd_data,
+              dgamma_data,
+              dbeta_data);
       C10_CUDA_KERNEL_LAUNCH_CHECK();
     } else {
       const int64_t B = (C + kReduceTileSize - 1) / kReduceTileSize;
@@ -1213,7 +1215,7 @@ void GroupNormBackwardKernelImplInternal(
       const int64_t channel_blocks =
           (C + kChannelsPerBlock - 1) / kChannelsPerBlock;
       ComputeInternalGradientsChannelsLastCUDAKernel<kChannelsPerBlock, T>
-          <<<N * channel_blocks, kCUDANumThreads, 0, cuda_stream>>>(
+          <<<N * channel_blocks, kGroupNormNumThreads, 0, cuda_stream>>>(
               C, HxW, dY_data, X_data, ds_data, db_data);
     } else {
       ComputeInternalGradientsChannelsLastFallbackCUDAKernel<T>
@@ -1276,11 +1278,12 @@ void GroupNormBackwardKernelImplInternal(
 
     if (channels_last) {
       const int64_t numel = N * C * HxW;
-      const int64_t blocks = (numel + kCUDANumThreads - 1) / kCUDANumThreads;
+      const int64_t blocks =
+          (numel + kGroupNormNumThreads - 1) / kGroupNormNumThreads;
       if (at::cuda::detail::canUse32BitIndexMath(X)) {
         using index_t = uint32_t;
         GroupNormBackwardChannelsLastCUDAKernel<index_t, T, T_ACC>
-            <<<blocks, kCUDANumThreads, 0, cuda_stream>>>(
+            <<<blocks, kGroupNormNumThreads, 0, cuda_stream>>>(
                 static_cast<index_t>(numel),
                 static_cast<index_t>(G),
                 at::cuda::detail::IntDivider<index_t>(C),
@@ -1296,7 +1299,7 @@ void GroupNormBackwardKernelImplInternal(
       } else {
         using index_t = int64_t;
         GroupNormBackwardChannelsLastCUDAKernel<index_t, T, T_ACC>
-            <<<blocks, kCUDANumThreads, 0, cuda_stream>>>(
+            <<<blocks, kGroupNormNumThreads, 0, cuda_stream>>>(
                 numel,
                 G,
                 at::cuda::detail::IntDivider<index_t>(C),
@@ -1350,17 +1353,18 @@ void GroupNormBackwardKernelImplInternal(
     T* dbeta_data = dbeta.defined() ? dbeta.mutable_data_ptr<T>() : nullptr;
     if (N <= 128) {
       // For small batch size, do colwise reduce directly.
-      const int64_t B = (C + kCUDANumThreads - 1) / kCUDANumThreads;
-      GammaBetaBackwardCUDAKernel1<T><<<B, kCUDANumThreads, 0, cuda_stream>>>(
-          N,
-          C,
-          G,
-          mean_data,
-          rstd_data,
-          ds_data,
-          db_data,
-          dgamma_data,
-          dbeta_data);
+      const int64_t B = (C + kGroupNormNumThreads - 1) / kGroupNormNumThreads;
+      GammaBetaBackwardCUDAKernel1<T>
+          <<<B, kGroupNormNumThreads, 0, cuda_stream>>>(
+              N,
+              C,
+              G,
+              mean_data,
+              rstd_data,
+              ds_data,
+              db_data,
+              dgamma_data,
+              dbeta_data);
       C10_CUDA_KERNEL_LAUNCH_CHECK();
     } else {
       const int64_t B = (C + kReduceTileSize - 1) / kReduceTileSize;

@@ -35,7 +35,7 @@ DEFINE_DISPATCH(qadd_scalar_stub);
 
 namespace {
 
-inline void check_inputs(const Tensor& qa, const Tensor& qb) {
+inline void check_binary_inputs(const Tensor& qa, const Tensor& qb) {
   TORCH_CHECK(
       qa.qscheme() == kPerTensorAffine,
       "Only per tensor quantization is supported in Add.");
@@ -449,7 +449,7 @@ Tensor acl_qadd(Tensor qa, Tensor qb, double scale, int64_t zero_point) {
 
 template <bool ReLUFused = false>
 Tensor qadd(Tensor qa, Tensor qb, double scale, int64_t zero_point) {
-  check_inputs(qa, qb);
+  check_binary_inputs(qa, qb);
 
   if (at::globalContext().qEngine() == at::QEngine::QNNPACK) {
     TORCH_CHECK(
@@ -491,8 +491,8 @@ Tensor qadd(Tensor qa, Tensor qb, double scale, int64_t zero_point) {
 
 template <bool ReLUFused = false>
 Tensor qadd_out(Tensor qa, Tensor qb, Tensor out) {
-  check_inputs(qa, qb);
-  check_inputs(qa, out);
+  check_binary_inputs(qa, qb);
+  check_binary_inputs(qa, out);
   return _add_out<ReLUFused>(out, qa, qb);
 }
 
@@ -517,7 +517,7 @@ Tensor qadd_scalar2(Scalar b, Tensor qa) {
 
 template <bool ReLUFused = false>
 Tensor qadd_scalar_out(Tensor qa, const Scalar& b, Tensor out) {
-  check_inputs(qa, out);
+  check_binary_inputs(qa, out);
   return _add_scalar_out<ReLUFused>(out, qa, b);
 }
 

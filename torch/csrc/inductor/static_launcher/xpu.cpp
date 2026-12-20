@@ -1095,3 +1095,5 @@ bool FastXpuLauncher_init(PyObject* module) {
 }
 #endif
 #endif
+
+#undef MAX_ARGS

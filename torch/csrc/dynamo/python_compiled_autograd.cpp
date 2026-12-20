@@ -664,7 +664,7 @@ static PyMethodDef _methods[] = {
      nullptr},
     {nullptr, nullptr, 0, nullptr}};
 
-static struct PyModuleDef _module = {
+static struct PyModuleDef compiled_autograd_module = {
     PyModuleDef_HEAD_INIT,
     "torch._C._dynamo.autograd_compiler",
     "Hooks for compiling autograd",
@@ -1269,7 +1269,7 @@ static PyObject* set_autograd_compiler(PyObject* /*dummy*/, PyObject* args) {
 }
 
 PyObject* torch_c_dynamo_compiled_autograd_init() {
-  PyObject* mod = PyModule_Create(&_module);
+  PyObject* mod = PyModule_Create(&compiled_autograd_module);
   if (mod == nullptr) {
     return nullptr;
   }

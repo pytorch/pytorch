@@ -13,7 +13,7 @@ DEFINE_DISPATCH(index_put_kernel_quantized_stub);
 DEFINE_DISPATCH(index_put_with_sort_quantized_stub);
 
 namespace {
-TensorIterator make_index_put_iterator(const AdvancedIndex& info, const Tensor& value) {
+TensorIterator make_quantized_index_put_iterator(const AdvancedIndex& info, const Tensor& value) {
   TORCH_CHECK(is_expandable_to(value.sizes(), info.src.sizes()), "shape mismatch: value tensor of shape ", value.sizes(),
              " cannot be broadcast to indexing result of shape ", info.src.sizes());
   TensorIteratorConfig config;
@@ -143,7 +143,7 @@ Tensor& _index_put_impl_quantized_cpu_(Tensor & self, const torch::List<std::opt
   }
 
   auto info = make_info(self, indices);
-  auto iter = make_index_put_iterator(info, value_);
+  auto iter = make_quantized_index_put_iterator(info, value_);
   index_put_kernel_quantized_stub(iter.device_type(), iter, info.indexed_sizes, info.indexed_strides, accumulate, self.q_scale(), self.q_zero_point());
   return self;
 }
@@ -187,7 +187,7 @@ Tensor& _index_put_impl_quantized_cuda_(Tensor & self, const torch::List<std::op
   }
 
   auto info = make_info(self, indices);
-  auto iter = make_index_put_iterator(info, value_);
+  auto iter = make_quantized_index_put_iterator(info, value_);
   index_put_kernel_quantized_stub(iter.device_type(), iter, info.indexed_sizes, info.indexed_strides, accumulate, self.q_scale(), self.q_zero_point());
   return self;
 }

@@ -1,5 +1,6 @@
 /// This file contains some tensor-agnostic operations to be used in the
 /// core functions of the `SobolEngine`
+#pragma once
 #include <ATen/core/Tensor.h>
 
 #ifndef AT_PER_OPERATOR_HEADERS

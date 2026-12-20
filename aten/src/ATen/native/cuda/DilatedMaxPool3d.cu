@@ -26,10 +26,6 @@
 namespace at::native {
 namespace {
 
-__device__ inline int min(int a, int b) {
-  return a <= b ? a : b;
-}
-
 template <typename scalar_t>
 __global__ static void max_pool3d_with_indices_single_out_frame(
   const scalar_t* inputData,
@@ -71,9 +67,9 @@ __global__ static void max_pool3d_with_indices_single_out_frame(
     int tStart = oFrame  * dT - pT;
     int hStart = oRow    * dH - pH;
     int wStart = oColumn * dW - pW;
-    int tEnd = min(tStart + (kT - 1) * dilationT + 1, itime);
-    int hEnd = min(hStart + (kH - 1) * dilationH + 1, iheight);
-    int wEnd = min(wStart + (kW - 1) * dilationW + 1, iwidth);
+    int tEnd = std::min<int>(tStart + (kT - 1) * dilationT + 1, itime);
+    int hEnd = std::min<int>(hStart + (kH - 1) * dilationH + 1, iheight);
+    int wEnd = std::min<int>(wStart + (kW - 1) * dilationW + 1, iwidth);
 
     while(tStart < 0)
       tStart += dilationT;

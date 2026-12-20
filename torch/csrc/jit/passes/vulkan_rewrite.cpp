@@ -35,7 +35,7 @@ void insertPrePackedBatchNormOp(std::shared_ptr<Graph>& graph) {
   batchnorm_rewriter.runOnGraph(graph);
 }
 
-void insertPrePackedLinearOp(std::shared_ptr<Graph>& graph) {
+void vulkanInsertPrePackedLinearOp(std::shared_ptr<Graph>& graph) {
   // fuse decomposed linear into aten::linear
   FuseLinear(graph);
 
@@ -74,7 +74,7 @@ void insertPrePackedLayernormOp(std::shared_ptr<Graph>& graph) {
   layernorm_rewriter.runOnGraph(graph);
 }
 
-void insertPrePackedConv2dOp(std::shared_ptr<Graph>& graph) {
+void vulkanInsertPrePackedConv2dOp(std::shared_ptr<Graph>& graph) {
   graph_rewrite_helper::replaceConvolutionWithAtenConv(graph);
 
   std::string conv_2d_pattern = R"(
@@ -340,7 +340,7 @@ void insertPrePackedLstmOp(std::shared_ptr<Graph>& graph) {
   lstm_rewriter.runOnGraph(graph, filter);
 }
 
-void fuseHardtanhWithPackedOps(std::shared_ptr<Graph>& graph) {
+void vulkanFuseHardtanhWithPackedOps(std::shared_ptr<Graph>& graph) {
   SubgraphRewriter rewriter;
 
   std::string conv2d_prepack_run_hardtanh_fused = R"(
@@ -381,7 +381,7 @@ void fuseHardtanhWithPackedOps(std::shared_ptr<Graph>& graph) {
   rewriter.runOnGraph(graph, torch::jit::graph_rewrite_helper::isClampFusable);
 }
 
-void fuseReluWithPackedOps(std::shared_ptr<Graph>& graph) {
+void vulkanFuseReluWithPackedOps(std::shared_ptr<Graph>& graph) {
   SubgraphRewriter rewriter;
 
   std::string conv2d_prepack_run_relu_fused = R"(
@@ -426,9 +426,9 @@ void fuseReluWithPackedOps(std::shared_ptr<Graph>& graph) {
 } // namespace
 
 void vulkanInsertPrePackedOps(std::shared_ptr<Graph>& graph) {
-  insertPrePackedLinearOp(graph);
+  vulkanInsertPrePackedLinearOp(graph);
   insertPrePackedLayernormOp(graph);
-  insertPrePackedConv2dOp(graph);
+  vulkanInsertPrePackedConv2dOp(graph);
   insertPrePackedConv1dOp(graph);
   rewriteQuantizedOps(graph);
   insertPrePackedGruOp(graph);
@@ -448,8 +448,8 @@ void vulkanInsertPrePackedOps(script::Module& module) {
 
 void vulkanFusePrePackedConvWithClamp(script::Module& module) {
   auto graph = module.get_method("forward").graph();
-  fuseReluWithPackedOps(graph);
-  fuseHardtanhWithPackedOps(graph);
+  vulkanFuseReluWithPackedOps(graph);
+  vulkanFuseHardtanhWithPackedOps(graph);
 }
 
 void vulkanFoldPrePackingOps(script::Module& m) {

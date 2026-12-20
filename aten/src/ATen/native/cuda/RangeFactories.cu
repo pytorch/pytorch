@@ -24,8 +24,11 @@
 #include <ATen/ops/range_native.h>
 #endif
 
+#ifndef GPU_LAMBDA
 #define GPU_LAMBDA __device__ __host__
+#endif
 
+namespace range_factories {
 namespace {
 
 #if defined(USE_ROCM)
@@ -113,8 +116,11 @@ void gpu_kernel_with_index(at::Tensor &output, func_t f) {
 }
 
 }  // namespace
+}  // namespace range_factories
 
 namespace at::native {
+
+using range_factories::gpu_kernel_with_index;
 
 Tensor& linspace_cuda_out(const Scalar& start, const Scalar& end, int64_t steps, Tensor& result) {
   TORCH_CHECK(steps >= 0, "number of steps must be non-negative");

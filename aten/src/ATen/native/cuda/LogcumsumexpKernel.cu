@@ -12,6 +12,9 @@
 
 namespace at::native {
 
+// Distinct from the logaddexp helpers of the same names, so keep them out of at::native.
+namespace logcumsumexp_impl {
+
 // custom min and max to be used in logcumsumexp for complex arguments
 template <typename scalar_t, bool min>
 __host__ __device__ c10::complex<scalar_t> _logcumsumexp_minmax(const c10::complex<scalar_t>& x, const c10::complex<scalar_t>& y) {
@@ -116,6 +119,15 @@ __host__ __device__ c10::complex<scalar_t> _log_add_exp_helper(const c10::comple
   }
 }
 
+// cub's scan inlines the operator at every combine; out of line, its kernels are
+// ~8x smaller and 1-D scans faster. scan_dim's own kernels prefer it inlined.
+template <typename scalar_t>
+__host__ __device__ __noinline__ scalar_t _log_add_exp_outlined(const scalar_t& x, const scalar_t& y) {
+  return _log_add_exp_helper(x, y);
+}
+
+} // namespace logcumsumexp_impl
+
 void launch_logcumsumexp_cuda_kernel(const TensorBase& result, const TensorBase& self, int64_t dim) {
   AT_DISPATCH_FLOATING_AND_COMPLEX_TYPES_AND2(ScalarType::Half, ScalarType::BFloat16,
       self.scalar_type(), "logcumsumexp_cuda",
@@ -124,9 +136,12 @@ void launch_logcumsumexp_cuda_kernel(const TensorBase& result, const TensorBase&
         scalar_t init = -std::numeric_limits<scalar_t>::infinity();
         auto log_add_exp = [] C10_HOST_DEVICE (const scalar_t x_, const scalar_t y_) -> scalar_t {
           const opmath_t x{x_}, y{y_};
-          return _log_add_exp_helper(x, y);
+          return logcumsumexp_impl::_log_add_exp_helper(x, y);
         };
-        scan_dim<scalar_t>(self, result, dim, init, log_add_exp);
+        auto log_add_exp_outlined = [] C10_HOST_DEVICE (const scalar_t x, const scalar_t y) -> scalar_t {
+          return logcumsumexp_impl::_log_add_exp_outlined<opmath_t>(x, y);
+        };
+        scan_dim<scalar_t>(self, result, dim, init, log_add_exp, log_add_exp_outlined);
       });
 }
 

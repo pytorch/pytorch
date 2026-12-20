@@ -5,7 +5,7 @@
 
 namespace torch::jit {
 namespace {
-std::mutex lock;
+std::mutex symbolic_script_lock;
 const std::vector<std::string> functions = {
     R"(
         ####     HELPER FUNCTIONS           ###
@@ -1493,7 +1493,7 @@ std::unordered_map<std::string, GradientPair> schema_to_graphs;
 std::unordered_map<const FunctionSchema*, GradientPair> cached_gradient_pairs;
 
 // CompilationUnit that holds all these Functions and keeps them alive.
-CompilationUnit compilation_unit;
+CompilationUnit symbolic_script_cu;
 } // anonymous namespace
 
 static std::pair<std::shared_ptr<Graph>, Value*> extractClosure(
@@ -1544,7 +1544,7 @@ static bool isHelperFunction(const std::string& method_name) {
   return method_name.starts_with(helper_prefix);
 }
 
-static void loadModule(const CompilationUnit& module) {
+static void loadSymbolicScriptModule(const CompilationUnit& module) {
   for (const auto& method : module.get_functions()) {
     if (isHelperFunction(method->name()))
       continue;
@@ -1607,18 +1607,18 @@ static void loadModule(const CompilationUnit& module) {
   }
 }
 
-static void loadFunctions() {
+static void loadSymbolicScriptFunctions() {
   for (const std::string& str : functions) {
-    compilation_unit.define(std::nullopt, str, nativeResolver(), nullptr);
+    symbolic_script_cu.define(std::nullopt, str, nativeResolver(), nullptr);
   }
-  loadModule(compilation_unit);
+  loadSymbolicScriptModule(symbolic_script_cu);
 }
 
 std::optional<GradientPair> gradientInfoForSchema(
     const FunctionSchema& schema) {
-  std::lock_guard<std::mutex> guard(lock);
+  std::lock_guard<std::mutex> guard(symbolic_script_lock);
   if (schema_to_graphs.empty()) {
-    loadFunctions();
+    loadSymbolicScriptFunctions();
   }
   auto cache_it = cached_gradient_pairs.find(&schema);
   if (cache_it != cached_gradient_pairs.end()) {

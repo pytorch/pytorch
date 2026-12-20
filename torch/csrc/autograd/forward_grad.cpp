@@ -14,7 +14,7 @@ std::vector<std::shared_ptr<ForwardADLevel>> all_forward_levels_;
 // all_forward_levels_mutex_.
 std::atomic<uint64_t> active_forward_levels_{0};
 
-const static at::Tensor singleton_undefined_tensor;
+const static at::Tensor forward_grad_undefined_tensor;
 } // namespace
 
 uint64_t ForwardADLevel::get_next_idx() {
@@ -81,11 +81,11 @@ ForwardADLevel::~ForwardADLevel() {
 const at::Tensor& ForwardGrad::value(uint64_t level) const {
   std::lock_guard<std::mutex> lock(mutex_);
   const auto& it = content_.find(level);
-  return it == content_.end() ? singleton_undefined_tensor : (*it).second;
+  return it == content_.end() ? forward_grad_undefined_tensor : (*it).second;
 }
 
 const at::Tensor& ForwardGrad::undef_grad() {
-  return singleton_undefined_tensor;
+  return forward_grad_undefined_tensor;
 }
 
 } // namespace torch::autograd

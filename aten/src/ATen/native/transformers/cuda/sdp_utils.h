@@ -13,6 +13,8 @@ C10_EXPORT bool is_flash_attention_available();
 C10_EXPORT bool can_use_flash_attention(sdp_params const& params, bool debug);
 C10_EXPORT bool can_use_mem_efficient_attention(sdp_params const& params, bool debug);
 C10_EXPORT bool can_use_cudnn_attention(sdp_params const& params, bool debug);
+// Whether this build has mem-efficient kernels for compute capability cc.
+bool mem_eff_attention_built_for_cc(int cc);
 C10_EXPORT bool is_cudnn_attention_decode_disabled();
 
 #ifdef USE_ROCM

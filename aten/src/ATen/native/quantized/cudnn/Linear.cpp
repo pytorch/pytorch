@@ -47,7 +47,7 @@ struct LinearParams {
   bool deterministic;
   bool allow_tf32;
 };
-struct CacheKey {
+struct LinearCacheKey {
   LinearParams params;
   uint8_t input_alignment;
   uint8_t weight_alignment;
@@ -75,7 +75,7 @@ void setLinearParams(
   params->deterministic = deterministic;
   params->allow_tf32 = allow_tf32;
 }
-std::unordered_map<CacheKey, cudnn_frontend::ExecutionPlan, at::native::ParamsHash<CacheKey>, at::native::ParamsEqual<CacheKey>> execution_plan_cache;
+std::unordered_map<LinearCacheKey, cudnn_frontend::ExecutionPlan, at::native::ParamsHash<LinearCacheKey>, at::native::ParamsEqual<LinearCacheKey>> linear_execution_plan_cache;
 }
 // TODO: we can use cudnn_frontend::ExecutionPlanCache when it supports caching
 // multiple operators
@@ -114,10 +114,10 @@ void PackedLinearWeightCudnn::apply_impl_helper(const at::Tensor& quantized_outp
   }
 
   cudnnHandle_t handle = at::native::getCudnnHandle();
-  CacheKey key{};
-  // memset is needed here because there is implicit packing added for CacheKey, and this can result in uninitialized padded values that are
+  LinearCacheKey key{};
+  // memset is needed here because there is implicit packing added for LinearCacheKey, and this can result in uninitialized padded values that are
   // used for hashing (see how at::native::ParamsHash is defined). without memset, we can potentially come across a situation where two
-  // CacheKey objects have the same user defined parameters, but
+  // LinearCacheKey objects have the same user defined parameters, but
   // different padded values, resulting in different hash outputs.
   memset(&key, 0, sizeof(key));
   bool deterministic{true};
@@ -164,8 +164,8 @@ void PackedLinearWeightCudnn::apply_impl_helper(const at::Tensor& quantized_outp
     AT_CUDNN_CHECK(cudnnBackendExecute(handle, plan_desc.get_raw_desc(), variant_pack_desc));
   };
 
-  auto search = execution_plan_cache.find(key);
-  if (search != execution_plan_cache.end()) {
+  auto search = linear_execution_plan_cache.find(key);
+  if (search != linear_execution_plan_cache.end()) {
     cudnn_frontend::ExecutionPlan plan_desc = search->second;
     run(plan_desc);
     return;
@@ -284,7 +284,7 @@ void PackedLinearWeightCudnn::apply_impl_helper(const at::Tensor& quantized_outp
         .setEngineConfig(cfg)
         .build();
       run(plan);
-      execution_plan_cache.emplace(key, plan);
+      linear_execution_plan_cache.emplace(key, plan);
       return;
     } catch (cudnn_frontend::cudnnException &e) {std::cout << "cudnn error:" << e.what() << '\n';} catch(c10::CuDNNError &e) { std::cout << "other error" << e.what() << '\n';}
   }

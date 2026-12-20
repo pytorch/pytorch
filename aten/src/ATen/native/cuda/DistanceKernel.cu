@@ -24,7 +24,7 @@ namespace at::native {
 
 namespace {
 
-constexpr int kCUDANumThreads = 256;
+constexpr int kDistanceNumThreads = 256;
 
 // ROCm caps a grid dimension at 2^32-1 work-items, i.e. gridDim.x * blockDim.x,
 // so a one-block-per-output launch dies with hipErrorInvalidConfiguration past
@@ -128,7 +128,7 @@ __global__ static void pdist_kernel_cuda_impl(scalar_t * result, const scalar_t 
       F::inc(agg, std::abs(*a - *b), p);
     }
 
-    __shared__ scalar_t agg_smem[kCUDANumThreads];
+    __shared__ scalar_t agg_smem[kDistanceNumThreads];
     scalar_t agg_init{0.0};
     // Safe to reuse agg_smem across grid-stride iterations without an extra
     // barrier: BlockReduce syncs before its first shared write, which orders it
@@ -226,7 +226,7 @@ __global__ static void cdist_kernel_cuda_impl(scalar_t * result, const scalar_t 
     for (; a < end; a += stride, b += stride) {
       F::inc(agg, std::abs(*a - *b), p);
     }
-    __shared__ scalar_t agg_smem[kCUDANumThreads];
+    __shared__ scalar_t agg_smem[kDistanceNumThreads];
     scalar_t agg_init{0.0};
     // See the agg_smem reuse note in pdist_kernel_cuda_impl.
     agg = cuda_utils::BlockReduce(agg, DistReduceOp<scalar_t, F>{}, agg_init, agg_smem);
@@ -245,7 +245,7 @@ void cdist_kernel_impl(Tensor& result, const Tensor& x1, const Tensor& x2, doubl
   const int64_t l2_size = r2 * m;
   const int64_t total = result.numel();
   const dim3 grid = dist_grid(total);
-  const dim3 block(kCUDANumThreads);
+  const dim3 block(kDistanceNumThreads);
 
   AT_DISPATCH_FLOATING_TYPES(x1.scalar_type(), "cdist_cuda", [&] {
     auto impl_fptr = cdist_kernel_cuda_impl<scalar_t, dists<scalar_t>::p>;
@@ -266,7 +266,7 @@ void cdist_kernel_impl(Tensor& result, const Tensor& x1, const Tensor& x2, doubl
 void pdist_forward_kernel_impl(Tensor& result, const Tensor& self, double p) {
   const int64_t total = result.numel();
   const dim3 grid = dist_grid(total);
-  const dim3 block(kCUDANumThreads);
+  const dim3 block(kDistanceNumThreads);
   int64_t n = self.size(0);
   int64_t m = self.size(1);
   // https://github.com/pytorch/pytorch/issues/15511 demonstrated we need to do

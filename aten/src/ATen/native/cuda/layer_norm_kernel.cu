@@ -39,7 +39,7 @@ namespace at::native {
 
 namespace {
 
-constexpr int kCUDANumThreads = 256;
+constexpr int kLayerNormNumThreads = 256;
 constexpr int vec_size = 4; //we could make it dependent on dtype, but that would lead to different results between float and low-p types
 
 // aligned vector generates vectorized load/store on CUDA (copy-pasted from MemoryAccess.cuh)
@@ -1429,7 +1429,7 @@ void LayerNormKernelImplInternal(
       <<<blocks, cuda_utils::kCUDABlockReduceNumThreads, 0, cuda_stream>>>(
           M, N, eps, X_data, mean_data, rstd_data);
   C10_CUDA_KERNEL_LAUNCH_CHECK();
-  LayerNormForwardCUDAKernel<T, T_ACC, rms_norm, param_t><<<blocks, kCUDANumThreads, 0, cuda_stream>>>(
+  LayerNormForwardCUDAKernel<T, T_ACC, rms_norm, param_t><<<blocks, kLayerNormNumThreads, 0, cuda_stream>>>(
       M, N, X_data, mean_data, rstd_data, gamma_data, beta_data, Y_data);
   C10_CUDA_KERNEL_LAUNCH_CHECK();
 #else
@@ -1437,7 +1437,7 @@ void LayerNormKernelImplInternal(
       <<<M, cuda_utils::kCUDABlockReduceNumThreads, 0, cuda_stream>>>(
           M, N, eps, X_data, mean_data, rstd_data);
   C10_CUDA_KERNEL_LAUNCH_CHECK();
-  LayerNormForwardCUDAKernel<T, T_ACC, rms_norm, param_t><<<M, kCUDANumThreads, 0, cuda_stream>>>(
+  LayerNormForwardCUDAKernel<T, T_ACC, rms_norm, param_t><<<M, kLayerNormNumThreads, 0, cuda_stream>>>(
       M, N, X_data, mean_data, rstd_data, gamma_data, beta_data, Y_data);
   C10_CUDA_KERNEL_LAUNCH_CHECK();
 #endif
@@ -2010,9 +2010,9 @@ void LayerNormBackwardKernelImplInternal(
       param_t* dbeta_data =
           dbeta->defined() ? dbeta->template data_ptr<param_t>() : nullptr;
       // For small batch size, do colwise reduce directly.
-      const int64_t B = (N + kCUDANumThreads - 1) / kCUDANumThreads;
+      const int64_t B = (N + kLayerNormNumThreads - 1) / kLayerNormNumThreads;
       GammaBetaBackwardSimpleCUDAKernel<T, T_ACC, rms_norm, param_t>
-          <<<B, kCUDANumThreads, 0, cuda_stream>>>(
+          <<<B, kLayerNormNumThreads, 0, cuda_stream>>>(
               M,
               N,
               dY_data,

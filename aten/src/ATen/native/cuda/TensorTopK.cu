@@ -23,8 +23,6 @@
 #include <rocprim/block/block_scan.hpp>
 #endif
 
-using namespace at::native;
-
 namespace at::native {
 
 namespace sbtopk { // single_block_topk

@@ -76,8 +76,6 @@ inline void validate_mixed_precision_dtypes(
 
 namespace {
 
-constexpr uint8_t kParamIdx = 0;
-constexpr uint8_t kGradIdx = 1;
 constexpr uint8_t kExpAvgIdx = 2;
 constexpr uint8_t kExpAvgSqIdx = 3;
 constexpr uint8_t kMaxExpAvgSqIdx = 4;

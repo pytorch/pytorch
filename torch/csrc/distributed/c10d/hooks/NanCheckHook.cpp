@@ -12,7 +12,7 @@ namespace {
 
 // Hook ids must not collide with user-registered hooks; carve out a range
 // far above small hand-picked ids.
-std::atomic<int64_t> next_hook_id{0x4e414e43 /* 'NANC' */};
+std::atomic<int64_t> next_nan_hook_id{0x4e414e43 /* 'NANC' */};
 
 } // namespace
 
@@ -28,7 +28,7 @@ std::shared_ptr<NanCheckHook> NanCheckHook::attach(
 }
 
 NanCheckHook::NanCheckHook(const c10::intrusive_ptr<ProcessGroup>& pg)
-    : pg_(pg), hook_id_(next_hook_id++) {
+    : pg_(pg), hook_id_(next_nan_hook_id++) {
   TORCH_CHECK(pg, "NanCheckHook: null process group");
 }
 

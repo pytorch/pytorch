@@ -624,9 +624,9 @@ void Pickler::startTypeTag() {
   }
 }
 namespace {
-std::optional<std::string> type_printer(const c10::Type& type) {
+std::optional<std::string> pickler_type_printer(const c10::Type& type) {
   if (auto dyn = type.castRaw<c10::DynamicType>()) {
-    return dyn->fallback()->annotation_str(type_printer);
+    return dyn->fallback()->annotation_str(pickler_type_printer);
   }
   return std::nullopt;
 }
@@ -643,7 +643,7 @@ void Pickler::endTypeTag(const IValue& ivalue) {
   auto type = ivalue.type();
   TORCH_INTERNAL_ASSERT(type);
 
-  auto annot_str = type->annotation_str(type_printer);
+  auto annot_str = type->annotation_str(pickler_type_printer);
   pushString(annot_str);
 
   // Pop the dict and type into a tuple

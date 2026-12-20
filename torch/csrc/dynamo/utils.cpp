@@ -15,7 +15,7 @@ static bool is_instancemethod(py::object obj) {
   return PyInstanceMethod_Check(obj.ptr());
 }
 
-static struct PyModuleDef _module = {
+static struct PyModuleDef utils_module = {
     PyModuleDef_HEAD_INIT,
     "torch._C._dynamo.utils",
     "Module containing C utils",
@@ -23,7 +23,7 @@ static struct PyModuleDef _module = {
     _methods.data()};
 
 PyObject* torch_c_dynamo_utils_init() {
-  auto m = PyModule_Create(&_module);
+  auto m = PyModule_Create(&utils_module);
   if (m == nullptr)
     return nullptr;
 
