@@ -2116,7 +2116,7 @@ dual_index_dtype_kernels: bool = False
 # With dual_index_dtype_kernels, generate a kernel's body once, with placeholders for
 # the index dtype, and make its int32 and int64 versions as copies of that kernel,
 # instead of generating the body twice from the nodes. This covers most kernels, not
-# all: when the body depends on the index dtype in another way, both versions are
+# all: when the body depends on the index dtype in another way, the int64 version is
 # generated from the nodes. See
 # Note [Shared body for the int32 and int64 versions] in codegen/simd.py.
 dual_index_dtype_shared_body: bool = True

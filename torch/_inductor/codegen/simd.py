@@ -129,9 +129,9 @@ _INDEX_DTYPE_CAST = "INDUCTOR_INDEX_DTYPE_CAST"
 # Values computed from the index, such as tmp0, are flagged
 # (CSEVariable.index_dtype_derived), and the flag is propagated through
 # _INDEX_DTYPE_AGNOSTIC_OPS, which cover the common index arithmetic. If a flagged value
-# reaches any other op, or the body depends on the index dtype in another way, both
-# versions are generated from the nodes instead; SIMDKernel.is_generated_body_reusable
-# logs why.
+# reaches any other op, or the body depends on the index dtype in another way, the
+# int64 version is generated from the nodes instead, and the int32 version uses this
+# body as it is; SIMDKernel.is_generated_body_reusable logs why.
 
 
 if TYPE_CHECKING:
@@ -165,8 +165,9 @@ def get_max_tiles(default: int = 2) -> int:
 
 
 def _log_body_not_reusable(reason: str) -> None:
-    """Log why the body generated once for both versions of a dual kernel is not
-    reused, and count it in counters["inductor"]["dual_index_dtype_separate_body"]."""
+    """Log why the int64 version of a dual kernel does not reuse the body generated for
+    its int32 version, and count it in
+    counters["inductor"]["dual_index_dtype_separate_body"]."""
     counters["inductor"]["dual_index_dtype_separate_body"] += 1
     log.debug("dual_index_dtype_kernels: body not reused: %s", reason)
 
@@ -676,8 +677,8 @@ class SIMDKernel(Kernel[CSEVariableType], Generic[CSEVariableType]):
             pid_cache = {}
         super().__init__()
         self.write_index_dtype_as_placeholder = write_index_dtype_as_placeholder
-        # Why the versions cannot reuse this body, once something found makes the body
-        # depend on the index dtype beyond what the placeholders write; see Note
+        # Why the int64 version cannot reuse this body, once something found makes the
+        # body depend on the index dtype beyond what the placeholders write; see Note
         # [Shared body for the int32 and int64 versions].
         self._body_not_reusable_reason: str | None = None
         self.features = features
@@ -966,8 +967,8 @@ class SIMDKernel(Kernel[CSEVariableType], Generic[CSEVariableType]):
         none. Such an attribute is not in _ATTRIBUTES_NOT_COPIED, and its type is in
         neither _ATTRIBUTE_TYPES_COPIED nor _IMMUTABLE_ATTRIBUTE_TYPES. Both kernels
         would point to the same object, so generating one kernel's source could change
-        it for the other. When there is one, neither kernel is a copy: both are
-        generated from the scheduler nodes."""
+        it for the other. When there is one, the int64 version does not reuse the body:
+        it is generated from the scheduler nodes."""
 
         def immutable(value: object) -> bool:
             if isinstance(value, (tuple, frozenset)):
@@ -1037,11 +1038,12 @@ class SIMDKernel(Kernel[CSEVariableType], Generic[CSEVariableType]):
         return clone
 
     def is_generated_body_reusable(self) -> bool:
-        """Whether the int32 and int64 versions can both be copies of this kernel
-        (make_version_from_shared_body): the only parts of its body that depend on the
-        index dtype are the placeholders, and every attribute can be copied. If the
-        body was generated with placeholders but cannot be reused, this logs the reason
-        and counts it in counters["inductor"]["dual_index_dtype_separate_body"]."""
+        """Whether the int64 version can reuse the body generated for this kernel, so
+        that both versions are copies of it (make_version_from_shared_body): the only
+        parts of the body that depend on the index dtype are the placeholders, and
+        every attribute can be copied. If the body was generated with placeholders but
+        cannot be reused, this logs the reason and counts it in
+        counters["inductor"]["dual_index_dtype_separate_body"]."""
         if not self.write_index_dtype_as_placeholder:
             return False
         reason = self._body_not_reusable_reason
@@ -5429,8 +5431,12 @@ class SIMDScheduling(BaseScheduling):
             build = functools.partial(
                 self._create_node_schedule_kernel, kernel_features
             )
-            share_body = self._can_share_index_dtype_body(kernel_features)
-            kernel = build(torch.int32, write_index_dtype_as_placeholder=share_body)
+            with_placeholders = self._can_share_index_dtype_body(kernel_features)
+            # This kernel is the int32 version. The int64 version reuses its body when
+            # it can, and is generated from the nodes otherwise.
+            kernel = build(
+                torch.int32, write_index_dtype_as_placeholder=with_placeholders
+            )
             if isinstance(kernel, SIMDKernel) and kernel.is_generated_body_reusable():
                 # Both versions are copies of the kernel whose body was generated once.
                 int32_kernel = kernel.make_version_from_shared_body(torch.int32, None)
@@ -5440,17 +5446,10 @@ class SIMDScheduling(BaseScheduling):
                 # pyrefly: ignore [bad-assignment]
                 metrics.generated_kernel_count += 1
             else:
-                if share_body:
-                    if not isinstance(kernel, SIMDKernel):
-                        _log_body_not_reusable(
-                            f"{type(kernel).__name__}, not a single SIMDKernel"
-                        )
-                    # The body generated with placeholders need not be the flag-off
-                    # kernel's, so the int32 version is generated again without them.
-                    # A discarded build is not a generated kernel.
-                    # pyrefly: ignore [bad-assignment]
-                    metrics.generated_kernel_count -= len(leaf_kernels(kernel))
-                    kernel = build(torch.int32)
+                if with_placeholders and not isinstance(kernel, SIMDKernel):
+                    _log_body_not_reusable(
+                        f"{type(kernel).__name__}, not a single SIMDKernel"
+                    )
                 int32_kernel = kernel
                 int64_kernel = build(
                     torch.int64, optimization_hint_overrides=int64_hints
