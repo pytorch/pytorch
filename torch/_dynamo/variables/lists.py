@@ -75,6 +75,7 @@ from .base import (
 from .constant import ConstantVariable
 from .iter import IteratorVariable
 from .object_protocol import (
+    _pynumber_index,
     generic_getiter,
     generic_richcompare_bool,
     maybe_get_python_type,
@@ -602,7 +603,7 @@ class BaseListVariable(VariableTracker):
         check_positional(tx, "insert", len(args), 2, 2)
         idx, value = args
         # The Py_ssize_t clinic converter: __index__, then the ssize_t range check.
-        const_idx = pylong_as_ssize_t(tx, pynumber_index(tx, idx))
+        const_idx = pylong_as_ssize_t(tx, _pynumber_index(tx, idx))
         tx.output.side_effects.mutation(self)
         self.items.insert(const_idx, value)
         return ConstantVariable.create(None)
@@ -622,7 +623,7 @@ class BaseListVariable(VariableTracker):
         # https://github.com/python/cpython/blob/v3.13.0/Objects/clinic/listobject.c.h#L163-L174
         idx = -1
         if args:
-            idx = pylong_as_ssize_t(tx, pynumber_index(tx, args[0]))
+            idx = pylong_as_ssize_t(tx, _pynumber_index(tx, args[0]))
 
         if len(self.items) == 0:
             raise_observed_exception(IndexError, tx, args=["pop from empty list"])
@@ -1343,7 +1344,7 @@ class ListVariable(BaseListVariable):  # noqa: RVT001
             return super().mp_ass_subscript_impl(tx, key, value)
         # value=None signals delete (CPython NULL sentinel).
         if pyindex_check(key.python_type()):
-            i = key.nb_index_impl(tx).as_python_constant()
+            i = pynumber_as_ssize_t(tx, key, IndexError).as_python_constant()
             if i < 0:
                 i += len(self.items)
             # Explicit unbound dispatch
@@ -1499,7 +1500,7 @@ class DequeVariable(BaseListVariable):  # noqa: RVT001
         # does that itself with _PyArg_CheckPositional.
         check_positional(tx, "rotate", len(args), 0, 1)
         n_vt = args[0] if args else ConstantVariable.create(1)
-        n = n_vt.nb_index_impl(tx).as_python_constant()
+        n = pylong_as_ssize_t(tx, _pynumber_index(tx, n_vt))
         length = len(self.items)
         if length > 1:
             tx.output.side_effects.mutation(self)
@@ -1877,7 +1878,7 @@ class DequeVariable(BaseListVariable):  # noqa: RVT001
         no_keywords(tx, "deque.insert", kwargs)
         check_positional(tx, "insert", len(args), 2, 2)
         # The index converts before the maxlen check, so a bad index wins.
-        idx = pylong_as_ssize_t(tx, pynumber_index(tx, args[0]))
+        idx = pylong_as_ssize_t(tx, _pynumber_index(tx, args[0]))
         maxlen = self.maxlen.as_python_constant()
         if maxlen is not None and len(self.items) == maxlen:
             raise_observed_exception(
@@ -2219,7 +2220,7 @@ class ByteArrayVariable(VariableTracker):
         if pyindex_check(maybe_get_python_type(key)):
             index: Any = pynumber_as_ssize_t(tx, key).as_python_constant()
             if value is not None:
-                value = pynumber_index(tx, value)
+                value = _pynumber_index(tx, value)
         elif pyslice_check(key):
             index = key.as_index_slice(tx)
         else:
@@ -2673,10 +2674,10 @@ class ByteArrayVariable(VariableTracker):
         kwargs: dict[str, VariableTracker],
     ) -> VariableTracker | None:
         # Shared by bytearray.append/remove: both take one byte through
-        # PyNumber_Index and raise ValueError for a bad or missing byte.
+        # _PyNumber_Index and raise ValueError for a bad or missing byte.
         if not self.is_mutable():
             return None
-        item = pynumber_index(tx, args[0])
+        item = _pynumber_index(tx, args[0])
         if not item.is_python_constant():
             return None
         new_data = bytearray(self.data)
@@ -2729,7 +2730,7 @@ class ByteArrayVariable(VariableTracker):
             # One item at a time, like CPython: a bad byte must leave the rest
             # of the iterator unread, and __index__ may grow the iterable.
             while (item := pyiter_next_or_none(tx, iterator)) is not None:
-                item = pynumber_index(tx, item)
+                item = _pynumber_index(tx, item)
                 if not item.is_python_constant():
                     return None
                 value = item.as_python_constant()
@@ -2761,8 +2762,8 @@ class ByteArrayVariable(VariableTracker):
         if not self.is_mutable():
             return None
         check_positional(tx, "insert", len(args), 2, 2)
-        index = pylong_as_ssize_t(tx, pynumber_index(tx, args[0]))
-        item = pynumber_index(tx, args[1])
+        index = pylong_as_ssize_t(tx, _pynumber_index(tx, args[0]))
+        item = _pynumber_index(tx, args[1])
         if not item.is_python_constant():
             return None
         new_data = bytearray(self.data)
@@ -2787,7 +2788,7 @@ class ByteArrayVariable(VariableTracker):
         check_positional(tx, "pop", len(args), 0, 1)
         index = -1
         if args:
-            index = pylong_as_ssize_t(tx, pynumber_index(tx, args[0]))
+            index = pylong_as_ssize_t(tx, _pynumber_index(tx, args[0]))
         new_data = bytearray(self.data)
         try:
             result = new_data.pop(index)
@@ -3345,7 +3346,7 @@ class SizeVariable(TupleVariable):  # noqa: RVT001
                         f"tuple indices must be integers or slices, not {key.python_type_name()}"
                     ],
                 )
-            key = key.nb_index_impl(tx)
+            key = pynumber_as_ssize_t(tx, key, IndexError)
         return self.get_item_dyn(tx, key)
 
     def get_item_dyn(
@@ -3503,7 +3504,7 @@ class SliceVariable(VariableTracker):  # noqa: RVT001
                 else:
                     msg = "slice indices must be integers or None or have an __index__ method"
                 raise_type_error(tx, msg)
-            members.append(pynumber_index(tx, member).as_python_constant())
+            members.append(_pynumber_index(tx, member).as_python_constant())
         return slice(*members)
 
     def is_hashable(self) -> bool:
@@ -3564,14 +3565,14 @@ class SliceVariable(VariableTracker):  # noqa: RVT001
         args: list[VariableTracker],
         kwargs: dict[str, VariableTracker],
     ) -> VariableTracker:
-        length_var = args[0].nb_index_impl(tx)
+        length_var = pynumber_index(tx, args[0])
         length = length_var.as_python_constant()
         items: list[int | None] = []
         for item in self.items:
             if item.is_constant_none():
                 items.append(None)
             else:
-                idx_var = item.nb_index_impl(tx)
+                idx_var = pynumber_index(tx, item)
                 items.append(idx_var.as_python_constant())
 
         try:

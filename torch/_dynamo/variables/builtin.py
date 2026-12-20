@@ -103,6 +103,7 @@ from .misc import CellVariable, NullVariable
 from .object_protocol import (
     _is_skipped_constant_property,
     _NO_DEFAULT,
+    _pynumber_index,
     _resolve_descriptor_get,
     binary_iop,
     binary_op,
@@ -2605,7 +2606,7 @@ class BuiltinVariable(TypeVariable):
             # The C entry point takes the default as Py_ssize_t: __index__ is
             # applied and the result must fit an ssize_t before the body runs,
             # even when the default is never used.
-            index = specialize_symnode(pynumber_index(tx, args[1]))
+            index = specialize_symnode(_pynumber_index(tx, args[1]))
             if not index.is_python_constant():
                 unimplemented(
                     gb_type="length_hint with a non-constant default",
