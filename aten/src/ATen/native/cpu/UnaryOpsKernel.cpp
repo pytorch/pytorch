@@ -33,6 +33,7 @@ inline namespace CPU_CAPABILITY {
 
 using namespace vec;
 
+// CI timing experiment 20261219-r4-aten_cpu-pull; not for landing.
 static void sigmoid_kernel(TensorIteratorBase& iter) {
   const auto dtype = iter.common_dtype();
   if (at::isReducedFloatingType(dtype)) {
