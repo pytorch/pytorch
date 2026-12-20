@@ -225,10 +225,12 @@ class File {
       auto rv = syscall([this, buf, count] { return ::read(fd_, buf, count); });
       SYSASSERT(rv, "read");
       if (rv == 0) {
+        auto offset = static_cast<int64_t>(tell());
         C10_THROW_ERROR(
             DistStoreError,
-            "unexpected end of file while reading the FileStore file; it "
-            "may be truncated or corrupted");
+            "unexpected end of file at offset " + std::to_string(offset) +
+                " while reading the FileStore file (" + std::to_string(count) +
+                " byte(s) still expected); it may be truncated or corrupted");
       }
       buf = static_cast<uint8_t*>(buf) + rv;
       count -= rv;
@@ -238,18 +240,22 @@ class File {
   // The on-disk format prefixes every string/byte-blob with a uint32 length.
   // A corrupted or partially written length prefix could otherwise request
   // an arbitrary allocation (up to 4 GiB); validate it against the bytes
-  // actually remaining in the file before allocating anything.
-  void checkRemainingSize(uint32_t len) {
-    auto pos = static_cast<int64_t>(tell());
-    auto fileSize = static_cast<int64_t>(size());
-    auto remaining = fileSize >= pos ? fileSize - pos : 0;
+  // actually remaining in the file before allocating anything. Callers track
+  // the remaining file size so the check needs no extra syscalls.
+  void checkRemainingSize(uint32_t len, int64_t remaining) {
+    if (remaining < 0) {
+      remaining = 0;
+    }
     if (static_cast<uint64_t>(len) > static_cast<uint64_t>(remaining)) {
+      auto offset =
+          static_cast<int64_t>(tell()) - static_cast<int64_t>(sizeof(uint32_t));
       C10_THROW_ERROR(
           DistStoreError,
-          "invalid length prefix: " + std::to_string(len) +
-              " byte(s) requested but only " + std::to_string(remaining) +
-              " byte(s) remain in the FileStore file (truncated or "
-              "corrupted file)");
+          "invalid length prefix at offset " + std::to_string(offset) + ": " +
+              std::to_string(len) + " byte(s) requested but only " +
+              std::to_string(remaining) +
+              " byte(s) remain in the FileStore file (truncated or corrupted "
+              "file)");
     }
   }
 
@@ -267,19 +273,21 @@ class File {
     write(data.data(), len);
   }
 
-  void read(std::string& str) {
+  void read(std::string& str, int64_t remaining) {
     uint32_t len = 0;
     read(&len, sizeof(len));
-    checkRemainingSize(len);
+    remaining -= static_cast<int64_t>(sizeof(len));
+    checkRemainingSize(len, remaining);
     std::vector<uint8_t> buf(len);
     read(buf.data(), len);
     str.assign(buf.begin(), buf.end());
   }
 
-  void read(std::vector<uint8_t>& data) {
+  void read(std::vector<uint8_t>& data, int64_t remaining) {
     uint32_t len = 0;
     read(&len, sizeof(len));
-    checkRemainingSize(len);
+    remaining -= static_cast<int64_t>(sizeof(len));
+    checkRemainingSize(len, remaining);
     data.resize(len);
     read(data.data(), len);
   }
@@ -299,8 +307,12 @@ off_t refresh(
     std::vector<uint8_t> tmpValue;
     file.seek(pos, SEEK_SET);
     while (size > pos) {
-      file.read(tmpKey);
-      file.read(tmpValue);
+      auto keyRemaining = static_cast<int64_t>(size - pos);
+      file.read(tmpKey, keyRemaining);
+      auto valueRemaining =
+          keyRemaining -
+          static_cast<int64_t>(sizeof(uint32_t) + tmpKey.size());
+      file.read(tmpValue, valueRemaining);
       if (tmpKey.starts_with(deletePrefix)) {
         cache.erase(tmpKey.substr(deletePrefix.size()));
       } else {
@@ -337,27 +349,34 @@ FileStore::~FileStore() {
   // GC. If python code has directory cleanup procedure, the race condition may
   // occur between that code and this destructor. As a result, we check for
   // file existence before cleanup
+  try {
 #ifdef _WIN32
-  int res = syscall(std::bind(::_access, path_.c_str(), 0));
+    int res = syscall(std::bind(::_access, path_.c_str(), 0));
 #else
-  int res =
-      syscall([filepath = path_.c_str()] { return ::access(filepath, F_OK); });
+    int res = syscall(
+        [filepath = path_.c_str()] { return ::access(filepath, F_OK); });
 #endif
-  if (res == -1) {
-    return;
-  }
+    if (res == -1) {
+      return;
+    }
 
-  // cleanup key will be different from all rest keys since all rest keys will
-  // have a regular prefix.
-  auto numFinishedWorker = addHelper(cleanupKey_, 1);
-  auto refCount = addHelper(refCountKey_, -1);
-  // The last worker cleans up the file. If numWorkers was not initialized to
-  // a specific positive value (i.e. meaning that there was not a fixed number
-  // of workers), we don't attempt to clean.
-  // Clean up the file if number of references is 0.
-  if (refCount == 0 && numWorkers_ >= 0 && numFinishedWorker >= numWorkers_) {
-    // Best effort removal without checking the return
-    ::remove(path_.c_str());
+    // cleanup key will be different from all rest keys since all rest keys will
+    // have a regular prefix.
+    auto numFinishedWorker = addHelper(cleanupKey_, 1);
+    auto refCount = addHelper(refCountKey_, -1);
+    // The last worker cleans up the file. If numWorkers was not initialized to
+    // a specific positive value (i.e. meaning that there was not a fixed number
+    // of workers), we don't attempt to clean.
+    // Clean up the file if number of references is 0.
+    if (refCount == 0 && numWorkers_ >= 0 && numFinishedWorker >= numWorkers_) {
+      // Best effort removal without checking the return
+      ::remove(path_.c_str());
+    }
+  } catch (const std::exception& e) {
+    // A corrupt or truncated store file makes refresh() throw; never let that
+    // escape a noexcept destructor and terminate the process. Skip the
+    // refcount update and cleanup instead.
+    TORCH_WARN("Failed to clean up FileStore file ", path_, ": ", e.what());
   }
 }
 
