@@ -39,7 +39,7 @@ import types
 import typing
 from collections.abc import Callable, Sequence
 from types import CellType, FunctionType
-from typing import Any, cast, Literal, Never, NoReturn, Optional, TYPE_CHECKING, TypeVar
+from typing import Any, cast, Literal, Never, Optional, TYPE_CHECKING, TypeVar
 from weakref import WeakKeyDictionary
 
 import torch
@@ -1909,7 +1909,7 @@ class FunctionDecoratedByContextlibContextManagerVariable(
 
 def unimplemented_undecidable_method_receiver(
     self: VariableTracker, other: VariableTracker, op: str
-) -> NoReturn:
+) -> Never:
     # Receiver identity is not decidable at trace time. Returning
     # NotImplemented would fall back to comparing the method objects by
     # identity, which is always False for two separate attribute reads, so
@@ -3826,8 +3826,8 @@ class MethodTypeVariable(VariableTracker):  # noqa: RVT001
         self, tx: "InstructionTranslatorBase", other: VariableTracker, op: str
     ) -> VariableTracker:
         # method_richcompare (Objects/classobject.c): only == and != against
-        # another method; receivers by identity, functions by
-        # PyObject_RichCompareBool.
+        # another method; functions by PyObject_RichCompareBool, then
+        # receivers by identity.
         if op not in ("__eq__", "__ne__"):
             return variables.ConstantVariable.create(NotImplemented)
         if isinstance(other, MethodTypeVariable):
@@ -3839,13 +3839,13 @@ class MethodTypeVariable(VariableTracker):  # noqa: RVT001
 
         from .object_protocol import generic_richcompare_bool, vt_identity_compare
 
-        same_self = vt_identity_compare(self.obj, other_self)
-        if same_self is None:
-            unimplemented_undecidable_method_receiver(self, other, op)
-        equal = same_self.as_python_constant()
+        same_fn = generic_richcompare_bool(tx, self.fn, other_fn, "__eq__")
+        equal = same_fn.as_python_constant()
         if equal:
-            same_fn = generic_richcompare_bool(tx, self.fn, other_fn, "__eq__")
-            equal = same_fn.as_python_constant()
+            same_self = vt_identity_compare(self.obj, other_self)
+            if same_self is None:
+                unimplemented_undecidable_method_receiver(self, other, op)
+            equal = same_self.as_python_constant()
         return variables.ConstantVariable.create(equal if op == "__eq__" else not equal)
 
     def reconstruct(self, codegen: "PyCodegen") -> None:

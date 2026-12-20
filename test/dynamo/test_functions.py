@@ -7569,6 +7569,7 @@ class GraphModule(torch.nn.Module):
 
         def fn(x):
             made = types.MethodType(Counter.m, a)
+            c1, c2 = Counter(), Counter()
             return (
                 x + 1,
                 made == a.m,
@@ -7578,6 +7579,8 @@ class GraphModule(torch.nn.Module):
                 made == a.n,
                 made == types.MethodType(Counter.m, b),
                 made == 1,
+                # Decided by the functions; c1 and c2 have no known identity.
+                types.MethodType(Counter.m, c1) == types.MethodType(Counter.n, c2),
             )
 
         x = torch.randn(3)
