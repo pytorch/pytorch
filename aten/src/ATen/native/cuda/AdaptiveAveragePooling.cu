@@ -234,8 +234,8 @@ namespace {
                           index_t istrideH, index_t istrideW)
   {
     using opmath_t = at::opmath_type<scalar_t>;
-    extern __shared__ int smem[];
-    opmath_t *out_cached = reinterpret_cast<opmath_t*>(smem);
+    extern __shared__ int smem_i32[];
+    opmath_t *out_cached = reinterpret_cast<opmath_t*>(smem_i32);
 
     // flattening cta for pre-computation & smem initialization;
     int thread_id = threadIdx.x + blockDim.x * (threadIdx.y + blockDim.y * threadIdx.z);
@@ -331,8 +331,8 @@ namespace {
                           index_t ostrideB, index_t ostrideC,
                           index_t ostrideH, index_t ostrideW)
   {
-    extern __shared__ int smem[];
-    index_t *ostartW_cached = smem;
+    extern __shared__ int smem_i32[];
+    index_t *ostartW_cached = smem_i32;
     index_t *oendW_cached = &ostartW_cached[isizeW];
 
     // be careful with alignment, in case scalar_t is fp16, we want to assign
@@ -831,3 +831,6 @@ namespace {
 #undef CUDA_MAX_THREADS
 #undef START_IND
 #undef END_IND
+
+#undef START_IND_INT
+#undef END_IND_INT

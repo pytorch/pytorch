@@ -22,14 +22,6 @@
 namespace at::native {
 namespace {
 
-__device__ inline int min(int a, int b) {
-  return a <= b ? a : b;
-}
-
-__device__ inline int max(int a, int b) {
-  return a >= b ? a : b;
-}
-
 template <typename scalar_t, typename accscalar_t>
 __global__ void avg_pool2d_out_cuda_frame(const int nthreads,
     const scalar_t* const bottom_data, const int64_t channels,
@@ -45,13 +37,13 @@ __global__ void avg_pool2d_out_cuda_frame(const int nthreads,
     const int n = index / pooled_width / pooled_height / channels;
     int hstart = ph * stride_h - pad_h;
     int wstart = pw * stride_w - pad_w;
-    int hend = min(hstart + kernel_h, height + pad_h);
-    int wend = min(wstart + kernel_w, width + pad_w);
+    int hend = std::min<int>(hstart + kernel_h, height + pad_h);
+    int wend = std::min<int>(wstart + kernel_w, width + pad_w);
     const int pool_size = (hend - hstart) * (wend - wstart);
-    hstart = max(hstart, 0);
-    wstart = max(wstart, 0);
-    hend = min(hend, height);
-    wend = min(wend, width);
+    hstart = std::max<int>(hstart, 0);
+    wstart = std::max<int>(wstart, 0);
+    hend = std::min<int>(hend, height);
+    wend = std::min<int>(wend, width);
 
     if (hstart >= hend || wstart >= wend) {
       top_data[index] = scalar_t(0);
@@ -94,13 +86,13 @@ __global__ void avg_pool2d_out_cuda_frame_nhwc(const int nthreads,
     const int n = index / channels / pooled_width / pooled_height;
     int hstart = ph * stride_h - pad_h;
     int wstart = pw * stride_w - pad_w;
-    int hend = min(hstart + kernel_h, height + pad_h);
-    int wend = min(wstart + kernel_w, width + pad_w);
+    int hend = std::min<int>(hstart + kernel_h, height + pad_h);
+    int wend = std::min<int>(wstart + kernel_w, width + pad_w);
     const int pool_size = (hend - hstart) * (wend - wstart);
-    hstart = max(hstart, 0);
-    wstart = max(wstart, 0);
-    hend = min(hend, height);
-    wend = min(wend, width);
+    hstart = std::max<int>(hstart, 0);
+    wstart = std::max<int>(wstart, 0);
+    hend = std::min<int>(hend, height);
+    wend = std::min<int>(wend, width);
 
     if (hstart >= hend || wstart >= wend) {
       top_data[index] = scalar_t(0);
@@ -150,9 +142,9 @@ __global__ void avg_pool2d_backward_out_cuda_frame(const index_t nthreads, const
     const int c = (index / width / height) % channels;
     const int n = index / width / height / channels;
     const int phstart = (h < kernel_h) ? 0 : (h - kernel_h) / stride_h + 1;
-    const int phend = min(h / stride_h + 1, pooled_height);
+    const int phend = std::min<int>(h / stride_h + 1, pooled_height);
     const int pwstart = (w < kernel_w) ? 0 : (w - kernel_w) / stride_w + 1;
-    const int pwend = min(w / stride_w + 1, pooled_width);
+    const int pwend = std::min<int>(w / stride_w + 1, pooled_width);
     accscalar_t gradient = accscalar_t(0);
     const scalar_t* const top_diff_slice =
         top_diff + (n * channels + c) * pooled_height * pooled_width;
@@ -165,13 +157,13 @@ __global__ void avg_pool2d_backward_out_cuda_frame(const index_t nthreads, const
           // figure out the pooling size
           int hstart = ph * stride_h - pad_h;
           int wstart = pw * stride_w - pad_w;
-          int hend = min(hstart + kernel_h, height + pad_h);
-          int wend = min(wstart + kernel_w, width + pad_w);
+          int hend = std::min<int>(hstart + kernel_h, height + pad_h);
+          int wend = std::min<int>(wstart + kernel_w, width + pad_w);
           int pool_size = (hend - hstart) * (wend - wstart);
-          hstart = max(hstart, 0);
-          wstart = max(wstart, 0);
-          hend = min(hend, height);
-          wend = min(wend, width);
+          hstart = std::max<int>(hstart, 0);
+          wstart = std::max<int>(wstart, 0);
+          hend = std::min<int>(hend, height);
+          wend = std::min<int>(wend, width);
 
           if (hstart >= hend || wstart >= wend) {
             continue;
@@ -203,9 +195,9 @@ __global__ void avg_pool2d_backward_out_cuda_frame_nhwc(const index_t nthreads,
     const int n = index / channels / width / height;
 
     const int phstart = (h < kernel_h) ? 0 : (h - kernel_h) / stride_h + 1;
-    const int phend = min(h / stride_h + 1, pooled_height);
+    const int phend = std::min<int>(h / stride_h + 1, pooled_height);
     const int pwstart = (w < kernel_w) ? 0 : (w - kernel_w) / stride_w + 1;
-    const int pwend = min(w / stride_w + 1, pooled_width);
+    const int pwend = std::min<int>(w / stride_w + 1, pooled_width);
     accscalar_t gradient = accscalar_t(0);
     const scalar_t* const top_diff_slice = top_diff + n * channels * pooled_height * pooled_width + c;
     for (int ph = phstart; ph < phend; ++ph) {
@@ -217,13 +209,13 @@ __global__ void avg_pool2d_backward_out_cuda_frame_nhwc(const index_t nthreads,
           // figure out the pooling size
           int hstart = ph * stride_h - pad_h;
           int wstart = pw * stride_w - pad_w;
-          int hend = min(hstart + kernel_h, height + pad_h);
-          int wend = min(wstart + kernel_w, width + pad_w);
+          int hend = std::min<int>(hstart + kernel_h, height + pad_h);
+          int wend = std::min<int>(wstart + kernel_w, width + pad_w);
           int pool_size = (hend - hstart) * (wend - wstart);
-          hstart = max(hstart, 0);
-          wstart = max(wstart, 0);
-          hend = min(hend, height);
-          wend = min(wend, width);
+          hstart = std::max<int>(hstart, 0);
+          wstart = std::max<int>(wstart, 0);
+          hend = std::min<int>(hend, height);
+          wend = std::min<int>(wend, width);
 
           if (hstart >= hend || wstart >= wend) {
             continue;

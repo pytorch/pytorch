@@ -27,7 +27,7 @@ namespace at::native {
 namespace {
 
 template <template <typename func_t> class kernel_t>
-struct KernelLauncher {
+struct FlattenIndicesLauncher {
   template <typename func_t>
   static void launch(TensorIteratorBase& iter, const func_t& f) {
     kernel_t<func_t>::launch(iter, f);
@@ -64,7 +64,7 @@ Tensor _flatten_indices_impl(const Tensor& indices, IntArrayRef size) {
     {
       const auto* RESTRICT ptr_indices = indices.const_data_ptr<index_t>();
 
-      KernelLauncher<kernel_t>::launch(iter,
+      FlattenIndicesLauncher<kernel_t>::launch(iter,
           // NOTE: capture by value required by CUDA
           [=] FUNCAPI (int64_t nnz_idx) -> int64_t {
           const auto* RESTRICT ptr_indices_dim = ptr_indices + nnz_idx * indices_nnz_stride;
@@ -104,3 +104,5 @@ Tensor _flatten_indices(const Tensor& indices, IntArrayRef size) {
 }
 
 } // at::native
+
+#undef NAME

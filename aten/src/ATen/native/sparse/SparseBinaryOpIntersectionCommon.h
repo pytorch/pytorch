@@ -68,7 +68,7 @@ ForwardIt find_bound(ForwardIt first, ForwardIt last, const T& value) {
 }
 
 template <template <typename func_t> class kernel_t>
-struct KernelLauncher {
+struct IntersectionLauncher {
   template <typename func_t>
   static void launch(TensorIteratorBase& iter, const func_t& f) {
     kernel_t<func_t>::launch(iter, f);
@@ -148,7 +148,7 @@ void _sparse_binary_op_intersection_kernel_impl(
       "Can't convert result type ", common_dtype,
       " to output ", res.scalar_type());
 
-  using KernelLauncher = KernelLauncher<kernel_t>;
+  using KernelLauncher = IntersectionLauncher<kernel_t>;
   using OptTensor = std::optional<Tensor>;
 
   // If the op and sum are not distributive, coalesce is required.
@@ -481,3 +481,5 @@ void _sparse_binary_op_intersection_kernel_out(
 } // anonymous namespace
 
 } // at::native
+
+#undef NAME

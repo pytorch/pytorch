@@ -40,7 +40,7 @@ cudnn_frontend::ConvDesc_v8 getConvDescriptor(cudnnDataType_t dataType, c10::Int
 
 // FIXME: make this thread-safe by reusing the benchmark cache in Conv_v7.cpp
 namespace {
-struct CacheKey {
+struct QuantizedConvCacheKey {
   at::native::ConvolutionParams params;
   uint8_t input_alignment;
   uint8_t weight_alignment;
@@ -49,7 +49,7 @@ struct CacheKey {
   int8_t bias_alignment;
   bool kReluFused;
 };
-std::unordered_map<CacheKey, cudnn_frontend::ExecutionPlan, at::native::ParamsHash<CacheKey>, at::native::ParamsEqual<CacheKey>> execution_plan_cache;
+std::unordered_map<QuantizedConvCacheKey, cudnn_frontend::ExecutionPlan, at::native::ParamsHash<QuantizedConvCacheKey>, at::native::ParamsEqual<QuantizedConvCacheKey>> conv_execution_plan_cache;
 } // anonymous namespace
 // TODO: we can use cudnn_frontend::ExecutionPlanCache when it supports caching
 // multiple operators
@@ -83,10 +83,10 @@ void PackedConvWeightCudnn<kSpatialDim>::apply_impl_helper(const at::Tensor& qua
   }
 
   cudnnHandle_t handle = at::native::getCudnnHandle();
-  CacheKey key{};
-  // memset is needed here because there is implicit packing added for CacheKey, and this can result in uninitialized padded values that are
+  QuantizedConvCacheKey key{};
+  // memset is needed here because there is implicit packing added for QuantizedConvCacheKey, and this can result in uninitialized padded values that are
   // used for hashing (see how at::native::ParamsHash is defined). without memset, we can potentially come across a situation where two
-  // CacheKey objects have the same user defined parameters, but
+  // QuantizedConvCacheKey objects have the same user defined parameters, but
   // different padded values, resulting in different hash outputs.
   memset(&key, 0, sizeof(key));
   bool deterministic{true};
@@ -131,8 +131,8 @@ void PackedConvWeightCudnn<kSpatialDim>::apply_impl_helper(const at::Tensor& qua
     AT_CUDNN_CHECK(cudnnBackendExecute(handle, plan_desc.get_raw_desc(), variant_pack_desc));
   };
 
-  auto search = execution_plan_cache.find(key);
-  if (search != execution_plan_cache.end()) {
+  auto search = conv_execution_plan_cache.find(key);
+  if (search != conv_execution_plan_cache.end()) {
     cudnn_frontend::ExecutionPlan plan_desc = search->second;
     run(plan_desc);
     return;
@@ -245,7 +245,7 @@ void PackedConvWeightCudnn<kSpatialDim>::apply_impl_helper(const at::Tensor& qua
         .setEngineConfig(cfg)
         .build();
       run(plan);
-      execution_plan_cache.emplace(key, plan);
+      conv_execution_plan_cache.emplace(key, plan);
       return;
     } catch (cudnn_frontend::cudnnException &e) {std::cout << "cudnn error:" << e.what() << '\n';} catch(c10::CuDNNError &e) { std::cout << "other error" << e.what() << '\n';}
   }

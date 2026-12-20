@@ -25,26 +25,26 @@ namespace at::native {
 
 // The maximum number of threads in a block
 #if defined(USE_ROCM)
-constexpr int MAX_BLOCK_SIZE = 1024;
+constexpr int MAX_NORM_BLOCK_SIZE = 1024;
 #else
-constexpr int MAX_BLOCK_SIZE = 512;
+constexpr int MAX_NORM_BLOCK_SIZE = 512;
 #endif
 
-constexpr unsigned MAX_GRID_SIZE = 65535u;
+constexpr unsigned MAX_NORM_GRID_SIZE = 65535u;
 
-// Number of threads in a block given an input size up to MAX_BLOCK_SIZE
+// Number of threads in a block given an input size up to MAX_NORM_BLOCK_SIZE
 static int getNumThreads(int nElem) {
 #if defined(USE_ROCM)
-  int threadSizes[5] = { 64, 128, 256, 512, MAX_BLOCK_SIZE };
+  int threadSizes[5] = { 64, 128, 256, 512, MAX_NORM_BLOCK_SIZE };
 #else
-  int threadSizes[5] = { 32, 64, 128, 256, MAX_BLOCK_SIZE };
+  int threadSizes[5] = { 32, 64, 128, 256, MAX_NORM_BLOCK_SIZE };
 #endif
   for (int i = 0; i != 5; ++i) {
     if (nElem <= threadSizes[i]) {
       return threadSizes[i];
     }
   }
-  return MAX_BLOCK_SIZE;
+  return MAX_NORM_BLOCK_SIZE;
 }
 
 // Returns the index of the most significant 1 bit in `val`.
@@ -159,9 +159,9 @@ __host__ void flexible_launch_configs(
       const bool coop_flag = false) {
   int block_x = std::min(lastPow2(stride), OPTIMAL_TILE_W);
   int block_y = std::min(lastPow2(at::ceil_div(reduction , ELEMENTS_PER_THREAD)),
-                         MAX_BLOCK_SIZE / block_x);
-  if (block_x * block_y != MAX_BLOCK_SIZE) {
-    block_x = std::min(lastPow2(stride), MAX_BLOCK_SIZE / block_y);
+                         MAX_NORM_BLOCK_SIZE / block_x);
+  if (block_x * block_y != MAX_NORM_BLOCK_SIZE) {
+    block_x = std::min(lastPow2(stride), MAX_NORM_BLOCK_SIZE / block_y);
   }
 
   int grid_x = at::ceil_div(stride, block_x);
@@ -680,7 +680,7 @@ std::tuple<Tensor, Tensor, Tensor> batch_norm_backward_cuda_template(const Tenso
   auto stream = at::cuda::getCurrentCUDAStream();
   dim3 blocks(input.size(1));
   int tf = getNumThreads(input.size(2));
-  dim3 threads(tf, std::max<int>(1, MAX_BLOCK_SIZE/tf));
+  dim3 threads(tf, std::max<int>(1, MAX_NORM_BLOCK_SIZE/tf));
 
   batch_norm_backward_kernel<input_scalar_t, stat_scalar_t, accscalar_t, index_t> <<<blocks, threads, 0, stream>>>
     (input, grad_output, grad_input, grad_weight, grad_bias, weight, running_mean, running_var,
@@ -716,7 +716,7 @@ void batch_norm_stats_cuda_template(
 
   dim3 blocks(input.size(1));
   int tf = getNumThreads(input.size(2));
-  dim3 threads(tf, std::max<int>(1, MAX_BLOCK_SIZE/tf));
+  dim3 threads(tf, std::max<int>(1, MAX_NORM_BLOCK_SIZE/tf));
   batch_norm_collect_statistics_kernel<VarTransform, scalar_t, scalar_t, accscalar_t, index_t> <<<blocks, threads, 0, stream>>>
     (input, epsilon, 0.0, mean, invstd);
   C10_CUDA_KERNEL_LAUNCH_CHECK();
@@ -757,7 +757,7 @@ void batch_norm_elemt_cuda_template(const Tensor& output_, const Tensor& input_,
   int tb = std::max<int>(64/tf, 1);
   dim3 blocks_trans(input.size(1), std::max<int>(1, std::min<int>((256*1024)/input.size(1),
                                                                   (input.size(0)+tb-1)/tb)));
-  blocks_trans.y = std::min(blocks_trans.y, MAX_GRID_SIZE);
+  blocks_trans.y = std::min(blocks_trans.y, MAX_NORM_GRID_SIZE);
   dim3 threads_trans(tf, tb);
   batch_norm_transform_input_kernel<input_scalar_t, stat_scalar_t, stat_accscalar_t, true, index_t> <<<blocks_trans, threads_trans, 0, stream>>>
     (input, output, mean, invstd, weight, bias, dummy_epsilon);
@@ -853,9 +853,9 @@ std::tuple<Tensor, Tensor, Tensor, Tensor> batch_norm_backward_reduce_cuda_templ
   auto stream = at::cuda::getCurrentCUDAStream();
 
   int warp_size = at::cuda::warp_size();
-  int block_y = std::min<int>(lastPow2(batch_size), MAX_BLOCK_SIZE/warp_size);
+  int block_y = std::min<int>(lastPow2(batch_size), MAX_NORM_BLOCK_SIZE/warp_size);
   // We want block_x to be at least a warp width
-  int block_x = std::min<int>(std::max<int>(getNumThreads(feature_size), warp_size), MAX_BLOCK_SIZE/block_y);
+  int block_x = std::min<int>(std::max<int>(getNumThreads(feature_size), warp_size), MAX_NORM_BLOCK_SIZE/block_y);
   const dim3 block(block_x, block_y);
   const dim3 grid(n_input);
 
@@ -909,7 +909,7 @@ Tensor batch_norm_backward_elemt_cuda_template(const Tensor& grad_out_, const Te
   int tb = std::max<int>(64/tf, 1);
   dim3 blocks_trans(input.size(1), std::max<int>(1, std::min<int>((256*1024)/input.size(1),
                                                                   (input.size(0)+tb-1)/tb)));
-  blocks_trans.y = std::min(blocks_trans.y, MAX_GRID_SIZE);
+  blocks_trans.y = std::min(blocks_trans.y, MAX_NORM_GRID_SIZE);
   dim3 threads_trans(tf, tb);
   auto reduction_size = input_.numel() / n_input;
   auto norm_fct = static_cast<stat_accscalar_t>(1.0 / reduction_size);
@@ -960,7 +960,7 @@ Tensor batch_norm_backward_elemt_cuda_template(const Tensor& grad_out_, const Te
   int tb = std::max<int>(64/tf, 1);
   dim3 blocks_trans(input.size(1), std::max<int>(1, std::min<int>((256*1024)/input.size(1),
                                                                   (input.size(0)+tb-1)/tb)));
-  blocks_trans.y = std::min(blocks_trans.y, MAX_GRID_SIZE);
+  blocks_trans.y = std::min(blocks_trans.y, MAX_NORM_GRID_SIZE);
   dim3 threads_trans(tf, tb);
   batch_norm_backward_elemt_kernel<input_scalar_t, stat_scalar_t, stat_accscalar_t, index_t> <<<blocks_trans, threads_trans, 0, stream>>>
     (input, grad_output, mean, invstd, weight, sum_dy, sum_dy_xmu, grad_input, count.const_data_ptr<int>(), count.numel());
@@ -1054,9 +1054,9 @@ batch_norm_collect_statistics_channels_last_kernel(
   auto count_th = count[0];
 
   // block-wise reduction with shared memory (since reduction cannot be done within a warp)
-  static __shared__ accscalar_t shmem_mean[MAX_BLOCK_SIZE];
-  static __shared__ accscalar_t shmem_m2n[MAX_BLOCK_SIZE];
-  static __shared__ int shmem_count[MAX_BLOCK_SIZE];
+  static __shared__ accscalar_t shmem_mean[MAX_NORM_BLOCK_SIZE];
+  static __shared__ accscalar_t shmem_m2n[MAX_NORM_BLOCK_SIZE];
+  static __shared__ int shmem_count[MAX_NORM_BLOCK_SIZE];
 
   welford_merge_block_vertical(count_th, mean_th, m2_th, shmem_count, shmem_mean, shmem_m2n);
 
@@ -1291,8 +1291,8 @@ __global__ void batch_norm_backward_reduce_channels_last_kernel(
   auto sum_dy_xmu_th = sum_dy_xmu[0];
 
   // block-wise reduction with shared memory (since reduction cannot be done within a warp)
-  static __shared__ accscalar_t shmem_sum_dy[MAX_BLOCK_SIZE];
-  static __shared__ accscalar_t shmem_sum_dy_xmu[MAX_BLOCK_SIZE];
+  static __shared__ accscalar_t shmem_sum_dy[MAX_NORM_BLOCK_SIZE];
+  static __shared__ accscalar_t shmem_sum_dy_xmu[MAX_NORM_BLOCK_SIZE];
 
   merge_block_vertical_backward(sum_dy_th, sum_dy_xmu_th, shmem_sum_dy, shmem_sum_dy_xmu);
 

@@ -118,3 +118,5 @@ REGISTER_CUDA_DISPATCH(nested_dense_elementwise_stub, &_nested_op_dense_esuhm_cu
 
 } // namespace native
 } // namespace at
+
+#undef BLOCK_DIM

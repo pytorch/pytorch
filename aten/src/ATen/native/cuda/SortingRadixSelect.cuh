@@ -1,3 +1,5 @@
+#pragma once
+
 #include <ATen/ceil_div.h>
 #include <c10/macros/Macros.h>
 #include <ATen/cuda/AsmUtils.cuh>

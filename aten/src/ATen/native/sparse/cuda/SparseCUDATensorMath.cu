@@ -57,27 +57,13 @@ using namespace at::sparse;
 using at::cuda::detail::TensorInfo;
 using at::cuda::detail::getTensorInfo;
 
-// --------------------------------------------------------------------
-// Utility functions
-// --------------------------------------------------------------------
-
-namespace {
-  Tensor _to_csr_int(const Tensor& rowIndices, int64_t dim, int64_t nnz) {
-    Tensor csr = at::empty({dim+1}, CUDA(kInt));
-    Tensor rowIndicesInt = at::empty({rowIndices.size(0)}, CUDA(kInt));
-    rowIndicesInt.copy_(rowIndices);
-    sparse::cuda::Xcoo2csr(rowIndicesInt.mutable_data_ptr<int32_t>(), nnz, dim, csr.mutable_data_ptr<int32_t>());
-    return csr;
-  }
-}
-
 // NB: Deleted spaddcmul (aka addcmul_, but not actually wired up), spaddcdiv (not
 // wired at all)
 
 void s_addmm_out_sparse_dense_cuda_worker(int64_t nnz, int64_t m, int64_t n, int64_t k, Tensor& r_, const Scalar& beta, const Tensor& t, const Scalar& alpha, Tensor& indices, Tensor& values, const Tensor& dense) {
   Tensor rowIndices = indices.select(0, 0);
   Tensor colIndices = indices.select(0, 1);
-  Tensor crow_indices = _to_csr_int(rowIndices, m, nnz);
+  Tensor crow_indices = sparse::cuda::_to_csr_int(rowIndices, m, nnz);
   Tensor col_indices = at::empty({colIndices.size(0)}, indices.options().dtype(kInt));
   col_indices.copy_(colIndices);
   s_addmm_out_csr_sparse_dense_cuda_worker(nnz, m, n, k, r_, beta, t, alpha, crow_indices, col_indices, values, dense);
@@ -951,3 +937,6 @@ Tensor& bmm_out_sparse_cuda(const SparseTensor& self, const Tensor& mat2, Tensor
 }
 
 } // namespace at::native
+
+#undef I_INFO
+#undef V_INFO

@@ -7,8 +7,6 @@ namespace at::native {
 
 namespace {
 
-constexpr uint8_t kParamIdx = 0;
-constexpr uint8_t kGradIdx = 1;
 constexpr uint8_t kStateSumIdx = 2;
 
 template <typename scalar_t, typename opmath_t>
