@@ -816,7 +816,10 @@ def match_on_id_for_tensor(guard: Guard) -> bool:
     if guard.is_specialized_nn_module():
         return True
 
-    return source.is_dict_key() and not isinstance(source, GradSource)
+    # Only a tensor that is itself a dict key needs an identity guard (dict
+    # keys are looked up by identity). Attributes of such a key, e.g. its
+    # .grad, are not part of the lookup and may be new objects on every call.
+    return isinstance(source, ConstDictKeySource)
 
 
 # The ready to eval generated code (possibly multiple parts) for a guard, plus
