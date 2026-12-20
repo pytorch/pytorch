@@ -998,9 +998,11 @@ elseif(USE_CUDA)
     set_property(TARGET torch_cuda_w_sort_by_key PROPERTY CUDA_SEPARABLE_COMPILATION OFF)
     target_link_libraries(torch_cuda PRIVATE torch_cuda_w_sort_by_key)
   else()
-    add_library(torch_cuda
+    set(TORCH_CUDA_SRCS
         ${Caffe2_GPU_SRCS} ${Caffe2_GPU_SRCS_W_SORT_BY_KEY}
         ${Caffe2_GPU_CU_SRCS} ${Caffe2_GPU_CU_SRCS_W_SORT_BY_KEY})
+    torch_sort_sources_by_size(TORCH_CUDA_SRCS)
+    add_library(torch_cuda ${TORCH_CUDA_SRCS})
   endif()
   torch_compile_options(torch_cuda)  # see cmake/public/utils.cmake
   target_compile_definitions(torch_cuda PRIVATE USE_CUDA)

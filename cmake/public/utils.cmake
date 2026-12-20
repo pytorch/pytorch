@@ -591,6 +591,29 @@ function(target_link_options_if_supported tgt flag)
   endif()
 endfunction()
 
+# Sorts the sources in <list_var> by file size, largest first. Ninja starts
+# equal-priority jobs in build.ninja order and all objects of a library tie, so
+# listing big (slow) sources first avoids a serial tail at the end of the build.
+# Sources that do not exist at configure time (generated) are placed last.
+function(torch_sort_sources_by_size list_var)
+  set(keyed)
+  foreach(src IN LISTS ${list_var})
+    cmake_path(ABSOLUTE_PATH src BASE_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}" OUTPUT_VARIABLE abs_src)
+    set(size 0)
+    if(EXISTS "${abs_src}")
+      file(SIZE "${abs_src}" size)
+      math(EXPR size "${size} + 1")
+    endif()
+    string(LENGTH "${size}" len)
+    math(EXPR pad "12 - ${len}")
+    string(REPEAT "0" ${pad} zeros)
+    list(APPEND keyed "${zeros}${size}|${src}")
+  endforeach()
+  list(SORT keyed COMPARE STRING ORDER DESCENDING)
+  list(TRANSFORM keyed REPLACE "^[0-9]+\\|" "")
+  set(${list_var} ${keyed} PARENT_SCOPE)
+endfunction()
+
 ##############################################################################
 # Apply binary layout optimization to ${tgt}. This includes using an
 # optimized symbol order (USE_PRIORITIZED_TEXT_FOR_LD) and post-link
