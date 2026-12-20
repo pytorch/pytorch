@@ -267,7 +267,7 @@ class WrapperDescriptorVariable(DescriptorVariable):
                 obj, UserDefinedObjectVariable
             ):
                 # PyObject_GenericGetAttr; SuperVariable delegates the same way.
-                impl = type(obj).generic_getattr
+                impl = UserDefinedObjectVariable.generic_getattr
             return sd.wrapper(obj, tx, impl, rest, kwargs)
         return self.owner.call_method(
             tx, self.descriptor.__name__, [obj, *rest], kwargs
