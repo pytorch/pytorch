@@ -17,8 +17,8 @@ skipped, so lintrunner (which only re-runs a linter for files matching its
 include_patterns) triggers the full run by passing the allowlist file.
 
 A file that cannot be parsed is reported as ``[parse_error]``. Such a file is
-never kept in either section, because an allowlist entry would hide the parse
-failure from every later run; ``--regenerate`` drops such entries.
+never allowlisted, because an allowlist entry would hide the parse failure from
+every later run.
 
 A test class is any class defining a `test*` method; detection is by the
 presence of test methods rather than by `TestCase` inheritance, which cannot
@@ -56,7 +56,7 @@ Usage:
     python tools/linter/adapters/test_linter.py [filenames ...]
 
     # Re-check every test file; what lintrunner passes when the allowlist changes
-    python tools/linter/adapters/test_linter.py test_linter_allowlist.yaml
+    python tools/linter/adapters/test_linter.py test_linter_allowlist.json
 
     # Regenerate refactor_required from the linter's own results
     python tools/linter/adapters/test_linter.py --regenerate

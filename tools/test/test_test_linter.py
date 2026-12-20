@@ -816,8 +816,8 @@ class TestHwClassificationLinter(unittest.TestCase):
     def test_expand_filenames_allowlist_arg(self) -> None:
         """Passing the allowlist file re-checks every test file, like no args."""
         with tempfile.TemporaryDirectory(dir=str(REPO_ROOT / "test")) as td:
-            allowlist_path = Path(td) / "test_linter_allowlist.yaml"
-            allowlist_path.write_text("refactor_required: []\n", encoding="utf-8")
+            allowlist_path = Path(td) / "test_linter_allowlist.json"
+            allowlist_path.write_text("[]\n", encoding="utf-8")
             with mock.patch.object(test_linter, "ALLOWLIST_PATH", allowlist_path):
                 # Other arguments are irrelevant once the allowlist is passed.
                 expanded = test_linter._expand_filenames(
