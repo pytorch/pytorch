@@ -1213,6 +1213,59 @@ class PadMMDeviceAgnosticTest(TestCase):
         forwarded = mock_bench.call_args.kwargs
         self.assertEqual(forwarded, {"warmup": 5, "device_type": "xpu"})
 
+    @fresh_cache()
+    def test_should_pad_deterministic_bypasses_caches(self):
+        from pathlib import Path
+
+        import torch._inductor.autoheuristic.autoheuristic as ah_mod
+        import torch._inductor.fx_passes.pad_mm as pad_mm_mod
+        from torch._inductor.runtime import caching, runtime_utils
+
+        get_pad_cache.cache_clear()
+        self.addCleanup(get_pad_cache.cache_clear)
+        prev_det = torch.are_deterministic_algorithms_enabled()
+        self.addCleanup(torch.use_deterministic_algorithms, prev_det)
+        match = unittest.mock.MagicMock(**{"output_node.return_value.meta": {}})
+        op = torch.ops.aten.mm
+        with torch._subclasses.FakeTensorMode():
+            mat1 = mat2 = torch.empty(129, 129, device="cuda", dtype=torch.bfloat16)
+        base_dir = Path(runtime_utils.cache_dir()) / "memo"
+        p_obj = unittest.mock.patch.object
+        with (
+            inductor_config.patch(shape_padding=True, force_shape_pad=False),
+            p_obj(pad_mm_mod, "has_triton_for_device", return_value=True),
+            p_obj(pad_mm_mod, "should_exclude_padding_time", return_value=False),
+            p_obj(pad_mm_mod, "is_fake_tensor", return_value=False),
+            p_obj(torch, "randn_like", lambda t: torch.empty(t.shape, dtype=t.dtype)),
+            p_obj(inductor_utils, "get_device_tflops", return_value=10.0),
+            p_obj(inductor_utils, "get_device_dram_gbps", return_value=2000.0),
+            p_obj(inductor_utils, "_get_device_info_key", return_value="test-gpu"),
+            p_obj(caching.implementations._OnDiskCacheImpl, "_base_dir", base_dir),
+            p_obj(caching.config, "IS_CACHING_MODULE_ENABLED", lambda: True),
+        ):
+            enc = caching.encoders.should_pad_params_encoder
+            memo = caching.PersistentMemoizer(Path("should_pad")).memoize(enc)
+            self.assertTrue(memo(lambda *a, **kw: True)(match, mat1, mat2, op))
+            raw_fn = getattr(pad_mm_mod, "_should_pad_uncached", pad_mm_mod._should_pad)
+            key = should_pad_bench_key(match, mat1, mat2, op)
+            pad_mm_mod.set_cached_should_pad(key, True)
+            with p_obj(pad_mm_mod, "_should_pad", memo(raw_fn)):
+                with p_obj(pad_mm_mod, "run_autoheuristic", return_value=None):
+                    with inductor_config.patch(deterministic=True):
+                        self.assertFalse(should_pad(match, mat1, mat2, op))
+                    torch.use_deterministic_algorithms(True)
+                    self.assertFalse(should_pad(match, mat1, mat2, op))
+                    get_pad_cache().update_local_cache({})
+                    self.assertFalse(should_pad(match, mat1, mat2, op))
+                    torch.use_deterministic_algorithms(prev_det)
+                with (
+                    p_obj(ah_mod, "get_gpu_shared_memory", return_value=0),
+                    p_obj(pad_mm_mod.AutoHeuristic, "get_choice", lambda s: "pad"),
+                    inductor_config.patch(deterministic=True),
+                ):
+                    self.assertTrue(should_pad(match, mat1, mat2, op))
+                    self.assertIsNone(pad_mm_mod.get_cached_should_pad(key))
+
 
 if __name__ == "__main__":
     run_tests()
