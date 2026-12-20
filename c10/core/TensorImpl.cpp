@@ -2,6 +2,7 @@
 
 #include <c10/core/Contiguity.h>
 #include <c10/core/CopyBytes.h>
+#include <c10/core/FakeTensorMode.h>
 #include <c10/core/InferenceMode.h>
 #include <c10/core/SymIntArrayRef.h>
 #include <c10/core/impl/FakeTensorModeTLS.h>
@@ -211,6 +212,20 @@ void TensorImpl::_change_backend_component_keys(c10::Device device) {
   // Keys]
   key_set = key_set.remove_backend(old_backend);
   key_set_ = key_set | DispatchKeySet(new_backend);
+}
+
+void TensorImpl::set_fake_tensor_mode(std::shared_ptr<FakeTensorMode> mode) {
+  auto& extra_meta = get_extra_meta();
+  // python validates allow_meta against the mode that owns the tensor, which
+  // is only known here: set_fake_device may run before the mode is attached
+  // (and outside its scope), so its ambient-TLS check can pass vacuously.
+  if (mode && extra_meta.fake_device_.has_value() &&
+      extra_meta.fake_device_->type() == c10::DeviceType::Meta) {
+    TORCH_CHECK(
+        mode->allow_meta_,
+        "device.type must not be 'meta' when allow_meta is False");
+  }
+  extra_meta.fake_tensor_mode_ = std::move(mode);
 }
 
 void TensorImpl::set_fake_device(c10::Device fake_device) {
