@@ -5463,8 +5463,10 @@ class SIMDScheduling(BaseScheduling):
                 self._create_node_schedule_kernel, kernel_features
             )
             with_placeholders = self._can_share_index_dtype_body(kernel_features)
-            # This kernel is the int32 version. The int64 version reuses its body when
-            # it can, and is generated from the nodes otherwise.
+            # Built with placeholders for the index dtype when with_placeholders is set.
+            # When the int64 version can reuse this kernel's body, both versions are
+            # copies of it. Otherwise it is the int32 version, and the int64 version is
+            # generated from the nodes.
             kernel = build(
                 torch.int32, write_index_dtype_as_placeholder=with_placeholders
             )
