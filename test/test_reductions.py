@@ -4154,6 +4154,18 @@ class TestReductionsOnCPU(TestCase):
         self._test_reduce_integer_upcast(lambda x, **kwargs: torch.sum(x, **kwargs), False)
         self._test_reduce_integer_upcast(lambda x, **kwargs: torch.sum(x, 0, **kwargs))
 
+    def test_prod_low_precision_accumulation(self):
+        for dtype, n in ((torch.bfloat16, 1000), (torch.float16, 4096)):
+            value = 1 + torch.finfo(dtype).eps
+            x = torch.full((n, 129), value, dtype=dtype, device="cpu")
+            expected = torch.tensor(value**n, dtype=dtype, device="cpu")
+            self.assertEqual(x[:, 0].contiguous().prod(), expected, rtol=0, atol=0)
+            batched = x.unsqueeze(0).expand(3, -1, -1)
+            self.assertEqual(batched.prod(1), expected.expand(3, 129), rtol=0, atol=0)
+            for view in (x, x[:, ::2], x[:, :1].expand_as(x)):
+                self.assertEqual(view.prod(0), expected.expand(view.size(1)), rtol=0, atol=0)
+            self.assertEqual(x.T.contiguous().prod(1), expected.expand(129), rtol=0, atol=0)
+
     def test_prod_integer_upcast(self):
         self._test_reduce_integer_upcast(lambda x, **kwargs: torch.prod(x, **kwargs), False)
         self._test_reduce_integer_upcast(lambda x, **kwargs: torch.prod(x, 0, **kwargs))

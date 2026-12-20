@@ -216,7 +216,116 @@ void std_var_kernel_impl(TensorIterator& iter, double correction, bool take_sqrt
   });
 }
 
+template <typename T>
+struct LowPrecisionProd {
+  float reduce(float a, T b, int64_t) const { return a * static_cast<float>(b); }
+  float combine(float a, float b) const { return a * b; }
+  float translate_idx(float a, int64_t) const { return a; }
+  T project(float a) const { return T(a); }
+};
+
+// Keep independent FP32 products in registers over a short run of rows.
+// Advance along contiguous columns before the next run to reuse cache lines.
+template <typename scalar_t>
+void outer_prod(const scalar_t* input, scalar_t* output,
+                int64_t rows, int64_t cols, int64_t stride) {
+  using Vec = Vectorized<scalar_t>;
+  using Acc = Vectorized<float>;
+  constexpr int64_t group = 4;
+  constexpr int64_t width = group * Vec::size();
+  constexpr int64_t tile = 256;
+  constexpr int64_t depth = 32;
+  const auto blocks = std::max<int64_t>(1, cols / width);
+  at::parallel_for(0, blocks, 1, [&](int64_t begin, int64_t end) {
+    alignas(64) float partial[tile];
+    const auto stop = end == blocks ? cols : end * width;
+    for (auto offset = begin * width; offset < stop; offset += tile) {
+      const auto n = std::min(tile, stop - offset);
+      std::fill_n(partial, n, 1.0f);
+      for (int64_t row = 0; row < rows; row += depth) {
+        const auto limit = std::min(row + depth, rows);
+        int64_t j = 0;
+        for (; j + width <= n; j += width) {
+          Acc acc[2 * group];
+          for (int k = 0; k < 2 * group; ++k) {
+            acc[k] = Acc::loadu(partial + j + k * Acc::size());
+          }
+          for (int64_t i = row; i < limit; ++i) {
+            const auto* p = input + i * stride + offset + j;
+            for (int k = 0; k < group; ++k) {
+              auto [lo, hi] = convert_to_float<scalar_t>(Vec::loadu(p + k * Vec::size()));
+              acc[2*k] = acc[2*k] * lo;
+              acc[2*k+1] = acc[2*k+1] * hi;
+            }
+          }
+          for (int k = 0; k < 2 * group; ++k) {
+            acc[k].store(partial + j + k * Acc::size());
+          }
+        }
+        for (int64_t i = row; i < limit; ++i) {
+          const auto* p = input + i * stride + offset;
+          int64_t k = j;
+          for (; k + Vec::size() <= n; k += Vec::size()) {
+            auto [lo, hi] = convert_to_float<scalar_t>(Vec::loadu(p + k));
+            auto* q = partial + k;
+            (Acc::loadu(q) * lo).store(q);
+            (Acc::loadu(q + Acc::size()) * hi).store(q + Acc::size());
+          }
+          for (; k < n; ++k) {
+            partial[k] *= static_cast<float>(p[k]);
+          }
+        }
+      }
+      std::copy_n(partial, n, output + offset);
+    }
+  });
+}
+
 void prod_kernel_impl(TensorIterator& iter) {
+  if ((iter.dtype() == kHalf || iter.dtype() == kBFloat16) &&
+      iter.dtype(1) == iter.dtype()) {
+    AT_DISPATCH_REDUCED_FLOATING_TYPES(iter.dtype(), "prod_low_precision_cpu", [&] {
+      if (is_reduce_lastdim(iter)) {
+        binary_kernel_reduce_lastdim(iter, [](char* out, char* in, int64_t size) {
+          const auto* x = reinterpret_cast<const scalar_t*>(in);
+          auto multiply = [](Vectorized<float> a, Vectorized<float> b) { return a * b; };
+          auto chunk = [&](int64_t start, int64_t end, float acc) {
+            return acc * vec::reduce_all<scalar_t>(multiply, x + start, end - start);
+          };
+          // Combine thread-local products before narrowing the final result.
+          float result = size <= at::internal::GRAIN_SIZE
+              ? chunk(0, size, 1.0f)
+              : at::parallel_reduce(0, size, at::internal::GRAIN_SIZE,
+                                    1.0f, chunk, std::multiplies<float>());
+          *reinterpret_cast<scalar_t*>(out) = scalar_t(result);
+        });
+      } else if ((iter.ndim() == 2 || iter.ndim() == 3) && iter.shape()[0] > 1 &&
+                 iter.shape()[1] >= Vectorized<scalar_t>::size() &&
+                 iter.strides(0)[0] == 0 && iter.strides(0)[1] == iter.element_size(0) &&
+                 iter.strides(1)[1] == iter.element_size(1)) {
+        const auto* input = static_cast<const scalar_t*>(iter.data_ptr(1));
+        auto* output = static_cast<scalar_t*>(iter.data_ptr(0));
+        const auto stride = iter.strides(1)[0] / iter.element_size(1);
+        const auto rows = iter.shape()[0];
+        const auto cols = iter.shape()[1];
+        if (iter.ndim() == 2) {
+          outer_prod(input, output, rows, cols, stride);
+        } else {
+          // A middle reduction leaves an independent outer batch.
+          const auto x_step = iter.strides(1)[2] / iter.element_size(1);
+          const auto y_step = iter.strides(0)[2] / iter.element_size(0);
+          at::parallel_for(0, iter.shape()[2], 1, [&](int64_t begin, int64_t end) {
+            for (auto b = begin; b < end; ++b) {
+              outer_prod(input + b * x_step, output + b * y_step, rows, cols, stride);
+            }
+          });
+        }
+      } else {
+        binary_kernel_reduce(iter, LowPrecisionProd<scalar_t>(), 1.0f);
+      }
+    });
+    return;
+  }
   // Workaround for the error: '*' in boolean context, suggest '&&' instead
   if (iter.dtype() == ScalarType::Bool) {
     using scalar_t = bool;
