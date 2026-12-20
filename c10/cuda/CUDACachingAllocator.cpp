@@ -2621,10 +2621,10 @@ class DeviceCachingAllocator {
   }
 
   // Returns the set of "reusable" free markers in the current
-  // CUDA graph capture. A free marker is considered reusable if it is a
-  // predecessor of every terminal node.
-  // This ensures that all future captured work will occur after the free
-  // marker, making it safe to reuse.
+  // CUDA graph capture. A free marker is considered reusable if it is an
+  // ancestor of at least one current terminal node, or is itself a terminal.
+  // New work on this stream depends on all current terminals, so it will occur
+  // after the free marker, making it safe to reuse.
   void update_visited(
       const CaptureInfo& info,
       ska::flat_hash_set<cudaGraphNode_t>& visited) {
@@ -2659,10 +2659,9 @@ class DeviceCachingAllocator {
       return out;
     };
 
-    // For each terminal node, perform a reverse DFS to count, for each free
-    // marker, how many terminals it can reach (i.e., for how many terminals it
-    // is a predecessor). A free marker is reusable if it is a predecessor of
-    // all terminal nodes.
+    // Traverse backward from all terminal nodes, collecting their ancestors
+    // and the terminals themselves. A free marker is reusable if it is in
+    // this union.
     std::deque<cudaGraphNode_t> dfs;
     for (const auto i : c10::irange(info.num_terminals)) {
       dfs.push_back(info.terminals[i]);
@@ -2685,15 +2684,14 @@ class DeviceCachingAllocator {
   }
 
   // A block is considered reusable during CUDA graph capture if every free
-  // marker associated with the block is a predecessor of every
-  // terminal node.
+  // marker associated with the block is an ancestor of at least one current
+  // terminal node, or is itself a terminal.
   //
-  // This ensures that any new operation added to the graph will be attached
-  // after all terminal nodes, which themselves are after all free markers. As a
-  // result, all future work is guaranteed to occur after the block's last use
-  // on every stream, so the block's previous lifetime ends before any new
-  // lifetime begins. This check relies solely on the DAG topology and does not
-  // require event queries, making it safe to use during capture.
+  // Any new operation on this stream depends on all current terminal nodes,
+  // so it will occur after every free marker, even if different markers reach
+  // different terminals. The block's previous lifetime therefore ends before
+  // any new lifetime begins. This check relies solely on the DAG topology and
+  // does not require event queries, making it safe to use during capture.
   void free_safe_blocks_in_capture(
       const std::shared_ptr<GatheredContext>& context,
       cudaStream_t stream) {
