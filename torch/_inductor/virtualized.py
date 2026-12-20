@@ -203,6 +203,8 @@ class NullKernelHandler(NullHandler):
         self.inplaced_to_remove = OrderedSet[Any]()
         self.index_dtype = "tl.int64"
 
+    # The index dtype methods of SIMDKernel, for code that calls them outside a kernel.
+    # There is no body to reuse here, so each one just returns the index dtype.
     @property
     def index_dtype_or_placeholder(self) -> str:
         return self.index_dtype
