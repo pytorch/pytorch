@@ -239,3 +239,5 @@ TORCH_IMPL_FUNC(_upsample_nearest_exact1d_backward_out_cuda) (
 }
 
 } // namespace at::native
+
+#undef MAX_THREADS

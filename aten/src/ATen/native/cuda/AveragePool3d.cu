@@ -25,14 +25,6 @@
 namespace at::native {
 namespace {
 
-__device__ inline int min(int a, int b) {
-  return a <= b ? a : b;
-}
-
-__device__ inline int max(int a, int b) {
-  return a >= b ? a : b;
-}
-
 template <typename scalar_t, typename accscalar_t>
 __global__ void avg_pool3d_cuda_update_output(
   PackedTensorAccessor64<const scalar_t, 4> input,
@@ -55,16 +47,16 @@ __global__ void avg_pool3d_cuda_update_output(
     int tstart = oFrame * dT - padT;
     int hstart = oRow   * dH - padH;
     int wstart = oCol   * dW - padW;
-    int tend = min(tstart + kT, input.size(1) + padT);
-    int hend = min(hstart + kH, input.size(2) + padH);
-    int wend = min(wstart + kW, input.size(3) + padW);
+    int tend = std::min<int>(tstart + kT, input.size(1) + padT);
+    int hend = std::min<int>(hstart + kH, input.size(2) + padH);
+    int wend = std::min<int>(wstart + kW, input.size(3) + padW);
     int pool_size = (tend - tstart) * (hend - hstart) * (wend - wstart);
-    tstart = max(tstart, 0);
-    hstart = max(hstart, 0);
-    wstart = max(wstart, 0);
-    tend = min(tend, input.size(1));
-    hend = min(hend, input.size(2));
-    wend = min(wend, input.size(3));
+    tstart = std::max<int>(tstart, 0);
+    hstart = std::max<int>(hstart, 0);
+    wstart = std::max<int>(wstart, 0);
+    tend = std::min<int>(tend, input.size(1));
+    hend = std::min<int>(hend, input.size(2));
+    wend = std::min<int>(wend, input.size(3));
 
     if (tstart >= tend || hstart >= hend || wstart >= wend) {
       output[slice][oFrame][oRow][oCol] = scalar_t(0);
@@ -124,16 +116,16 @@ __global__ void avg_pool3d_cuda_update_output(
     int tstart = oFrame * dT - padT;
     int hstart = oRow   * dH - padH;
     int wstart = oCol   * dW - padW;
-    int tend = min(tstart + kT, input.size(1) + padT);
-    int hend = min(hstart + kH, input.size(2) + padH);
-    int wend = min(wstart + KERNEL_WIDTH, input.size(3) + padW);
+    int tend = std::min<int>(tstart + kT, input.size(1) + padT);
+    int hend = std::min<int>(hstart + kH, input.size(2) + padH);
+    int wend = std::min<int>(wstart + KERNEL_WIDTH, input.size(3) + padW);
     int pool_size = (tend - tstart) * (hend - hstart) * (wend - wstart);
-    tstart = max(tstart, 0);
-    hstart = max(hstart, 0);
-    wstart = max(wstart, 0);
-    tend = min(tend, input.size(1));
-    hend = min(hend, input.size(2));
-    wend = min(wend, input.size(3));
+    tstart = std::max<int>(tstart, 0);
+    hstart = std::max<int>(hstart, 0);
+    wstart = std::max<int>(wstart, 0);
+    tend = std::min<int>(tend, input.size(1));
+    hend = std::min<int>(hend, input.size(2));
+    wend = std::min<int>(wend, input.size(3));
 
     if (tstart >= tend || hstart >= hend || wstart >= wend) {
       output[slice][oFrame][oRow][oCol] = scalar_t(0);
@@ -185,21 +177,21 @@ __global__ void avg_pool3d_single_backward_out_frame_stride1(
   if (iRow < gradInput.size(2) && iCol < gradInput.size(3))
   {
     accscalar_t sum = 0.0;
-    const scalar_t *gOut = &gradOutput[slice][max(0, iFrame - kT + 1)]
-      [max(0, iRow - kH + 1)][max(0, iCol - kW + 1)];
+    const scalar_t *gOut = &gradOutput[slice][std::max<int>(0, iFrame - kT + 1)]
+      [std::max<int>(0, iRow - kH + 1)][std::max<int>(0, iCol - kW + 1)];
     int frameOffset = 0;
-    for (int oFrame  = max(0, iFrame - kT + 1);
-         oFrame < min(iFrame + 1, gradOutput.size(1));
+    for (int oFrame  = std::max<int>(0, iFrame - kT + 1);
+         oFrame < std::min<int>(iFrame + 1, gradOutput.size(1));
          ++oFrame)
     {
       int rowOffset = frameOffset;
-      for (int oRow = max(0, iRow - kH + 1);
-           oRow < min(iRow + 1, gradOutput.size(2));
+      for (int oRow = std::max<int>(0, iRow - kH + 1);
+           oRow < std::min<int>(iRow + 1, gradOutput.size(2));
            ++oRow)
       {
         int colOffset = rowOffset;
-        for (int oCol = max(0, iCol - kW + 1);
-             oCol < min(iCol + 1, gradOutput.size(3));
+        for (int oCol = std::max<int>(0, iCol - kW + 1);
+             oCol < std::min<int>(iCol + 1, gradOutput.size(3));
              ++oCol)
         {
           sum += gOut[colOffset];
@@ -235,9 +227,9 @@ __global__ void avg_pool3d_cuda_update_grad_input_atomic(
     int tstart = oFrame * dT - padT;
     int hstart = oRow   * dH - padH;
     int wstart = oCol   * dW - padW;
-    int tend = min(tstart + kT, gradInput.size(1) + padT);
-    int hend = min(hstart + kH, gradInput.size(2) + padH);
-    int wend = min(wstart + kW, gradInput.size(3) + padW);
+    int tend = std::min<int>(tstart + kT, gradInput.size(1) + padT);
+    int hend = std::min<int>(hstart + kH, gradInput.size(2) + padH);
+    int wend = std::min<int>(wstart + kW, gradInput.size(3) + padW);
     // The clamp below bounds the scatter loop, so it stays. When the divisor is
     // uniform across every window (see the host-side flag) it is hoisted in and
     // we skip the per-thread pool_size / clamped-volume arithmetic.
@@ -249,16 +241,16 @@ __global__ void avg_pool3d_cuda_update_grad_input_atomic(
           (tend - tstart) * (hend - hstart) * (wend - wstart));
     } else {
       divide_factor = static_cast<accscalar_t>(
-          (min(tend, gradInput.size(1)) - max(tstart, 0)) *
-          (min(hend, gradInput.size(2)) - max(hstart, 0)) *
-          (min(wend, gradInput.size(3)) - max(wstart, 0)));
+          (std::min<int>(tend, gradInput.size(1)) - std::max<int>(tstart, 0)) *
+          (std::min<int>(hend, gradInput.size(2)) - std::max<int>(hstart, 0)) *
+          (std::min<int>(wend, gradInput.size(3)) - std::max<int>(wstart, 0)));
     }
-    tstart = max(tstart, 0);
-    hstart = max(hstart, 0);
-    wstart = max(wstart, 0);
-    tend = min(tend, gradInput.size(1));
-    hend = min(hend, gradInput.size(2));
-    wend = min(wend, gradInput.size(3));
+    tstart = std::max<int>(tstart, 0);
+    hstart = std::max<int>(hstart, 0);
+    wstart = std::max<int>(wstart, 0);
+    tend = std::min<int>(tend, gradInput.size(1));
+    hend = std::min<int>(hend, gradInput.size(2));
+    wend = std::min<int>(wend, gradInput.size(3));
 
     scalar_t val = static_cast<scalar_t>(
       static_cast<accscalar_t>(gradOutput[slice][oFrame][oRow][oCol]) / divide_factor);
@@ -297,9 +289,9 @@ __global__ void avg_pool3d_cuda_update_grad_input(
     int tstart = oFrame * dT - padT;
     int hstart = oRow   * dH - padH;
     int wstart = oCol   * dW - padW;
-    int tend = min(tstart + kT, gradInput.size(1) + padT);
-    int hend = min(hstart + kH, gradInput.size(2) + padH);
-    int wend = min(wstart + kW, gradInput.size(3) + padW);
+    int tend = std::min<int>(tstart + kT, gradInput.size(1) + padT);
+    int hend = std::min<int>(hstart + kH, gradInput.size(2) + padH);
+    int wend = std::min<int>(wstart + kW, gradInput.size(3) + padW);
     // The clamp below bounds the scatter loop, so it stays. When the divisor is
     // uniform across every window (see the host-side flag) it is hoisted in and
     // we skip the per-thread pool_size / clamped-volume arithmetic.
@@ -311,16 +303,16 @@ __global__ void avg_pool3d_cuda_update_grad_input(
           (tend - tstart) * (hend - hstart) * (wend - wstart));
     } else {
       divide_factor = static_cast<accscalar_t>(
-          (min(tend, gradInput.size(1)) - max(tstart, 0)) *
-          (min(hend, gradInput.size(2)) - max(hstart, 0)) *
-          (min(wend, gradInput.size(3)) - max(wstart, 0)));
+          (std::min<int>(tend, gradInput.size(1)) - std::max<int>(tstart, 0)) *
+          (std::min<int>(hend, gradInput.size(2)) - std::max<int>(hstart, 0)) *
+          (std::min<int>(wend, gradInput.size(3)) - std::max<int>(wstart, 0)));
     }
-    tstart = max(tstart, 0);
-    hstart = max(hstart, 0);
-    wstart = max(wstart, 0);
-    tend = min(tend, gradInput.size(1));
-    hend = min(hend, gradInput.size(2));
-    wend = min(wend, gradInput.size(3));
+    tstart = std::max<int>(tstart, 0);
+    hstart = std::max<int>(hstart, 0);
+    wstart = std::max<int>(wstart, 0);
+    tend = std::min<int>(tend, gradInput.size(1));
+    hend = std::min<int>(hend, gradInput.size(2));
+    wend = std::min<int>(wend, gradInput.size(3));
 
     scalar_t val = static_cast<scalar_t>(
       static_cast<accscalar_t>(gradOutput[slice][oFrame][oRow][oCol]) / divide_factor);

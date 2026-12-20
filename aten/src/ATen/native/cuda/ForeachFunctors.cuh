@@ -9,6 +9,10 @@ namespace at::native {
 
 namespace {
 
+// Tensor list slots shared by the fused optimizers.
+constexpr uint8_t kParamIdx = 0;
+constexpr uint8_t kGradIdx = 1;
+
 // TODO(crcrpar): Handle version bump in codegen.
 // rel:
 // https://github.com/pytorch/pytorch/blob/9cf84347767c8abb8feba18a9a1baba321eeb8b9/tools/autograd/gen_inplace_or_view_type.py#L481-L482

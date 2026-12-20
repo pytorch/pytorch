@@ -48,6 +48,24 @@ C10_DIAGNOSTIC_PUSH_AND_IGNORED_IF_DEFINED("-Wunused-but-set-variable")
 namespace {
 using Strides = at::cuda::detail::Strides; // std::array<int64_t, 3>;
 
+using at::cuda::detail::kBuiltSm90;
+using at::cuda::detail::kBuiltSm100;
+
+enum class DeviceArch { None, Sm90, Sm100 };
+
+// The arch family of the current device, or None if grouped mm does not
+// support the device.
+DeviceArch device_arch() {
+  const int major = at::cuda::getCurrentDeviceProperties()->major;
+  if (major == 9) {
+    return DeviceArch::Sm90;
+  }
+  if (major == 10 || major == 11) {
+    return DeviceArch::Sm100;
+  }
+  return DeviceArch::None;
+}
+
 template <typename ArchTag, bool PONGOr2SM, typename TB_M, typename TB_N, typename TB_K>
 struct Schedule {
   // SM90
@@ -77,7 +95,7 @@ int ceildiv(int a, int b) {
   return (a + b - 1) / b;
 }
 
-int round_up_to_nearest_multiple(int a, int b) {
+[[maybe_unused]] int round_up_to_nearest_multiple(int a, int b) {
   return ceildiv(a, b) * b;
 }
 
@@ -343,51 +361,58 @@ void dispatch_bf16_grouped_kernel_on_tile_size(
   //       ((M >= 2048 && K >= 2048) || (M >= 2048 && N >= 2048) ||
   //        (K >= 2048 && N >= 2048));
   bool small = (M <= 128 || N <= 128);
-  cudaDeviceProp* properties = at::cuda::getCurrentDeviceProperties();
-  const bool sm10x = properties != nullptr && properties->major == 10;
-  const bool sm11x = properties != nullptr && properties->major == 11;
+  const DeviceArch arch = device_arch();
 
-  if (sm10x || sm11x) {
-    if (small){
-      bf16bf16_grouped_gemm_impl_sm90_sm100<
-        cutlass::arch::Sm100,
-        a_row_major,
-        b_row_major,
-        /*PONGOr2SM*/ false,
-        cute::_128,
-        cute::_256,
-        cute::_64>(mat_a, mat_b, offs, bias, out); // Tile shape taken from CUTLASS examples, 64 = 128/sizeof(bfloat16)
-    } else {
-      bf16bf16_grouped_gemm_impl_sm90_sm100<
-        cutlass::arch::Sm100,
-        a_row_major,
-        b_row_major,
-        /*PONGOr2SM*/ true,
-        cute::_256,
-        cute::_256,
-        cute::_64>(mat_a, mat_b, offs, bias, out); // Same as above ^
-    }
-  } else {
-    if(small) {
-      bf16bf16_grouped_gemm_impl_sm90_sm100<
-        cutlass::arch::Sm90,
-        a_row_major,
-        b_row_major,
-        /*PONGOr2SM*/ true,
-        cute::_64,
-        cute::_128,
-        cute::_128>(mat_a, mat_b, offs, bias, out);
-    } else {
-      bf16bf16_grouped_gemm_impl_sm90_sm100<
-        cutlass::arch::Sm90,
-        a_row_major,
-        b_row_major,
-        /*PONGOr2SM*/ false,
-        cute::_128,
-        cute::_256,
-        cute::_64>(mat_a, mat_b, offs, bias, out);
+  if constexpr (kBuiltSm100) {
+    if (arch == DeviceArch::Sm100) {
+      if (small){
+        bf16bf16_grouped_gemm_impl_sm90_sm100<
+          cutlass::arch::Sm100,
+          a_row_major,
+          b_row_major,
+          /*PONGOr2SM*/ false,
+          cute::_128,
+          cute::_256,
+          cute::_64>(mat_a, mat_b, offs, bias, out); // Tile shape taken from CUTLASS examples, 64 = 128/sizeof(bfloat16)
+      } else {
+        bf16bf16_grouped_gemm_impl_sm90_sm100<
+          cutlass::arch::Sm100,
+          a_row_major,
+          b_row_major,
+          /*PONGOr2SM*/ true,
+          cute::_256,
+          cute::_256,
+          cute::_64>(mat_a, mat_b, offs, bias, out); // Same as above ^
+      }
+      return;
     }
   }
+  if constexpr (kBuiltSm90) {
+    if (arch == DeviceArch::Sm90) {
+      if(small) {
+        bf16bf16_grouped_gemm_impl_sm90_sm100<
+          cutlass::arch::Sm90,
+          a_row_major,
+          b_row_major,
+          /*PONGOr2SM*/ true,
+          cute::_64,
+          cute::_128,
+          cute::_128>(mat_a, mat_b, offs, bias, out);
+      } else {
+        bf16bf16_grouped_gemm_impl_sm90_sm100<
+          cutlass::arch::Sm90,
+          a_row_major,
+          b_row_major,
+          /*PONGOr2SM*/ false,
+          cute::_128,
+          cute::_256,
+          cute::_64>(mat_a, mat_b, offs, bias, out);
+      }
+      return;
+    }
+  }
+  TORCH_CHECK(arch != DeviceArch::None, "grouped mm is not supported on this device");
+  at::cuda::detail::cutlass_arch_not_built("grouped mm");
 }
 
 void dispatch_bf16_grouped_kernel_on_ab_transpose(
@@ -429,6 +454,15 @@ void bf16bf16_grouped_mm(
   dispatch_bf16_grouped_kernel_on_ab_transpose(mat_a, mat_b, offs, bias, out);
 #else
   TORCH_CHECK(false, "grouped mm is not supported on your system");
+#endif
+}
+
+bool bf16bf16_grouped_mm_built_for_device() {
+#if defined(BUILD_GG_KERNEL)
+  const DeviceArch arch = device_arch();
+  return (arch == DeviceArch::Sm90 && kBuiltSm90) || (arch == DeviceArch::Sm100 && kBuiltSm100);
+#else
+  return false;
 #endif
 }
 

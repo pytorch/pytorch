@@ -1,7 +1,6 @@
 #pragma once
 
 #include <ATen/core/Tensor.h>
-#include <ATen/native/ResizeCommon.h>
 #include <ATen/EmptyTensor.h>
 #include <ATen/TensorUtils.h>
 

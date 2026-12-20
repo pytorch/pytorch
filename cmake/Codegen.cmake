@@ -285,25 +285,49 @@ if(INTERN_BUILD_ATEN_OPS)
         --output-dependencies ${CMAKE_BINARY_DIR}/aten/src/ATen/generated_${gen_type}.cmake
     )
 
-    # Dry run to bootstrap the output variables
-    execute_process(
-        COMMAND ${GEN_COMMAND_${gen_type}} --dry-run
-        RESULT_VARIABLE RETURN_VALUE
-        WORKING_DIRECTORY ${CMAKE_CURRENT_LIST_DIR}/..
-    )
-
-    if(NOT RETURN_VALUE EQUAL 0)
-      message(FATAL_ERROR "Failed to get generated_${gen_type} list")
-    endif()
-
-    include("${CMAKE_BINARY_DIR}/aten/src/ATen/generated_${gen_type}.cmake")
-    include("${CMAKE_BINARY_DIR}/aten/src/ATen/core_generated_${gen_type}.cmake")
-    include("${CMAKE_BINARY_DIR}/aten/src/ATen/cpu_vec_generated_${gen_type}.cmake")
-    include("${CMAKE_BINARY_DIR}/aten/src/ATen/cuda_generated_${gen_type}.cmake")
-    include("${CMAKE_BINARY_DIR}/aten/src/ATen/ops_generated_${gen_type}.cmake")
+    set(gen_depfiles)
+    set(depfile_prefixes "" "core_" "cpu_vec_" "cuda_" "ops_")
     if(USE_XPU)
-        include("${CMAKE_BINARY_DIR}/aten/src/ATen/xpu_generated_${gen_type}.cmake")
+      list(APPEND depfile_prefixes "xpu_")
     endif()
+    foreach(prefix IN LISTS depfile_prefixes)
+      list(APPEND gen_depfiles
+           "${CMAKE_BINARY_DIR}/aten/src/ATen/${prefix}generated_${gen_type}.cmake")
+    endforeach()
+
+    # The custom command below keeps the lists current when inputs change, but
+    # generators that do not track command lines (Makefiles) would miss changed
+    # codegen flags. So run the dry run when a list is missing or the command
+    # differs from the one that produced them.
+    set(gen_command_stamp "${CMAKE_BINARY_DIR}/aten/src/ATen/generated_${gen_type}.command")
+    set(gen_command_previous "")
+    if(EXISTS "${gen_command_stamp}")
+      file(READ "${gen_command_stamp}" gen_command_previous)
+    endif()
+    set(gen_lists_stale FALSE)
+    if(NOT "${GEN_COMMAND_${gen_type}}" STREQUAL "${gen_command_previous}")
+      set(gen_lists_stale TRUE)
+    endif()
+    foreach(depfile IN LISTS gen_depfiles)
+      if(NOT EXISTS "${depfile}")
+        set(gen_lists_stale TRUE)
+      endif()
+    endforeach()
+    if(gen_lists_stale)
+      execute_process(
+          COMMAND ${GEN_COMMAND_${gen_type}} --dry-run
+          RESULT_VARIABLE RETURN_VALUE
+          WORKING_DIRECTORY ${CMAKE_CURRENT_LIST_DIR}/..
+      )
+      if(NOT RETURN_VALUE EQUAL 0)
+        message(FATAL_ERROR "Failed to get generated_${gen_type} list")
+      endif()
+      file(WRITE "${gen_command_stamp}" "${GEN_COMMAND_${gen_type}}")
+    endif()
+
+    foreach(depfile IN LISTS gen_depfiles)
+      include("${depfile}")
+    endforeach()
     message(STATUS "${gen_type} outputs: ${gen_outputs}")
     set(OUTPUT_LIST
       ${generated_${gen_type}}
@@ -311,20 +335,13 @@ if(INTERN_BUILD_ATEN_OPS)
       ${core_generated_${gen_type}}
       ${cpu_vec_generated_${gen_type}}
       ${ops_generated_${gen_type}}
-      ${CMAKE_BINARY_DIR}/aten/src/ATen/generated_${gen_type}.cmake
-      ${CMAKE_BINARY_DIR}/aten/src/ATen/ops_generated_${gen_type}.cmake
-      ${CMAKE_BINARY_DIR}/aten/src/ATen/core_generated_${gen_type}.cmake
-      ${CMAKE_BINARY_DIR}/aten/src/ATen/cpu_vec_generated_${gen_type}.cmake
-      ${CMAKE_BINARY_DIR}/aten/src/ATen/cuda_generated_${gen_type}.cmake)
+      ${gen_depfiles})
     if(gen_type STREQUAL "headers")
       list(APPEND OUTPUT_LIST
         "${CMAKE_BINARY_DIR}/torch/headeronly/core/enum_tag.h")
     endif()
     if(USE_XPU)
-      list(APPEND OUTPUT_LIST
-        ${xpu_generated_${gen_type}}
-        ${CMAKE_BINARY_DIR}/aten/src/ATen/xpu_generated_${gen_type}.cmake
-      )
+      list(APPEND OUTPUT_LIST ${xpu_generated_${gen_type}})
     endif()
 
     add_custom_command(
@@ -498,22 +515,50 @@ if(INTERN_BUILD_ATEN_OPS)
   list(APPEND ATen_CPU_SRCS ${cpu_kernel_cpp})
 endif()
 
-function(append_filelist name outputvar)
+# Evaluates build_variables.bzl once and records every list variable as a global
+# property, so append_filelist does not start a Python process per call.
+function(_load_build_variables)
   set(_rootdir "${CMAKE_SOURCE_DIR}/")
   # configure_file adds its input to the list of CMAKE_RERUN dependencies
   configure_file(
       ${PROJECT_SOURCE_DIR}/build_variables.bzl
       ${PROJECT_BINARY_DIR}/caffe2/build_variables.bzl)
+  set(_script "${PROJECT_BINARY_DIR}/caffe2/build_variables.cmake")
   execute_process(
     COMMAND "${Python_EXECUTABLE}" -c
-            "exec(open('${PROJECT_SOURCE_DIR}/build_variables.bzl').read());print(';'.join(['${_rootdir}' + x for x in ${name}]))"
+            "exec(open('${PROJECT_SOURCE_DIR}/build_variables.bzl').read())\nfor k, v in list(globals().items()):\n  if isinstance(v, list) and all(isinstance(x, str) for x in v):\n    print('set_property(GLOBAL PROPERTY BV_%s \"%s\")' % (k, ';'.join('${_rootdir}' + x for x in v)))"
     WORKING_DIRECTORY "${_rootdir}"
     RESULT_VARIABLE _retval
-    OUTPUT_VARIABLE _tempvar)
+    OUTPUT_FILE "${_script}")
   if(NOT _retval EQUAL 0)
-    message(FATAL_ERROR "Failed to fetch filelist ${name} from build_variables.bzl")
+    message(FATAL_ERROR "Failed to read build_variables.bzl")
   endif()
-  string(REPLACE "\n" "" _tempvar "${_tempvar}")
+  include("${_script}")
+  set_property(GLOBAL PROPERTY BV_LOADED TRUE)
+endfunction()
+
+function(append_filelist name outputvar)
+  get_property(_loaded GLOBAL PROPERTY BV_LOADED)
+  if(NOT _loaded)
+    _load_build_variables()
+  endif()
+  get_property(_found GLOBAL PROPERTY "BV_${name}" SET)
+  if(_found)
+    get_property(_tempvar GLOBAL PROPERTY "BV_${name}")
+  else()
+    # Not a plain list variable (e.g. a function call): evaluate it directly.
+    set(_rootdir "${CMAKE_SOURCE_DIR}/")
+    execute_process(
+      COMMAND "${Python_EXECUTABLE}" -c
+              "exec(open('${PROJECT_SOURCE_DIR}/build_variables.bzl').read());print(';'.join(['${_rootdir}' + x for x in ${name}]))"
+      WORKING_DIRECTORY "${_rootdir}"
+      RESULT_VARIABLE _retval
+      OUTPUT_VARIABLE _tempvar)
+    if(NOT _retval EQUAL 0)
+      message(FATAL_ERROR "Failed to fetch filelist ${name} from build_variables.bzl")
+    endif()
+    string(REPLACE "\n" "" _tempvar "${_tempvar}")
+  endif()
   list(APPEND ${outputvar} ${_tempvar})
   set(${outputvar} "${${outputvar}}" PARENT_SCOPE)
 endfunction()

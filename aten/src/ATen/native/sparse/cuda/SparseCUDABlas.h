@@ -1,6 +1,7 @@
 #pragma once
 
 #include <ATen/cuda/ATenCUDAGeneral.h>
+#include <ATen/ops/empty.h>
 
 namespace at::native::sparse::cuda{
 
@@ -9,6 +10,15 @@ TORCH_CUDA_CU_API void Xcoo2csr(
     int64_t nnz,
     int64_t m,
     int* csrrowptr);
+
+inline Tensor _to_csr_int(const Tensor& rowIndices, int64_t dim, int64_t nnz) {
+  const auto options = at::device(kCUDA).dtype(kInt);
+  Tensor csr = at::empty({dim + 1}, options);
+  Tensor rowIndicesInt = at::empty({rowIndices.size(0)}, options);
+  rowIndicesInt.copy_(rowIndices);
+  Xcoo2csr(rowIndicesInt.const_data_ptr<int32_t>(), nnz, dim, csr.mutable_data_ptr<int32_t>());
+  return csr;
+}
 
 /* Level 3 */
 template <typename T>
