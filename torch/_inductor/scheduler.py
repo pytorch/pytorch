@@ -7042,6 +7042,7 @@ class Scheduler:
                 self.nodes = comms.simple_overlap(self.nodes)
 
         self.process_grouped_nodes()
+        self._verify_assert_fused_lists()
 
         # Preserve the config opt-in for this CUDA Graph optimization; a
         # customized partition wrapper alone does not request reordering.
@@ -7374,6 +7375,38 @@ class Scheduler:
         self.nodes = [
             node for node in self.nodes if node.get_name() not in removed_node_names
         ] + list(fe_nodes)
+
+    def _verify_assert_fused_lists(self) -> None:
+        if not V.graph.assert_fused_op_groups:
+            return
+
+        # Map each surviving non-nop operation name to its final top-level scheduler node(s).
+        op_to_nodes: dict[str, OrderedSet[BaseSchedulerNode]] = collections.defaultdict(
+            OrderedSet
+        )
+        for node in self.nodes:
+            if isinstance(node, NopKernelSchedulerNode):
+                continue
+            for op_name in node.get_operation_names():
+                op_to_nodes[op_name].add(node)
+
+        for names, hint in V.graph.assert_fused_op_groups:
+            fused_nodes = OrderedSet[BaseSchedulerNode]()
+            for op_name in names:
+                if op_name in op_to_nodes:
+                    fused_nodes.update(op_to_nodes[op_name])
+            if len(fused_nodes) > 1:
+                node_names = [n.get_name() for n in fused_nodes]
+                if config.no_fusion:
+                    reason = "fusion is disabled (config.no_fusion=True)"
+                elif hint is not None:
+                    reason = hint
+                else:
+                    reason = "operations were split across multiple scheduler nodes"
+                raise RuntimeError(
+                    f"foreach_map with _debug_assert_fused=True failed during scheduling: "
+                    f"{reason}; expected 1 fused node, got {len(fused_nodes)} ({node_names})"
+                )
 
     def compute_dependencies(self) -> None:
         """

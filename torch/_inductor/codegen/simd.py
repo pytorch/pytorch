@@ -6375,6 +6375,26 @@ class SIMDScheduling(BaseScheduling):
             per_subkernel_blocks=per_subkernel_blocks,
         )
 
+        if V.graph.assert_fused_op_groups and len(kernel_code_list) > 1:
+            op_to_partitions: dict[str, OrderedSet[int]] = collections.defaultdict(
+                OrderedSet
+            )
+            for part_idx, (_, _, node_group) in enumerate(kernel_code_list):
+                for subnode in node_group:
+                    for op_name in subnode.get_operation_names():
+                        op_to_partitions[op_name].add(part_idx)
+            for asserted_ops, _ in V.graph.assert_fused_op_groups:
+                partitions = OrderedSet[int]()
+                for op in asserted_ops:
+                    if op in op_to_partitions:
+                        partitions.update(op_to_partitions[op])
+                if len(partitions) > 1:
+                    raise RuntimeError(
+                        f"foreach_map with _debug_assert_fused=True failed during codegen: "
+                        f"operations {sorted(OrderedSet(asserted_ops))} were split across "
+                        f"{len(partitions)} combo kernel partitions"
+                    )
+
         for src_code, kernel, _ in kernel_code_list:
             kernel_name = self.define_kernel(src_code, [combo_kernel_node], kernel)
             self.codegen_comment(combo_kernel_node.snodes, kernel_name)

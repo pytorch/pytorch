@@ -570,6 +570,8 @@ class GraphLowering(torch.fx.Interpreter):
 
         self.current_node: torch.fx.Node = None  # type: ignore[assignment]
         self.lists: dict[str, list[str]] = {}
+        # (operation_names, optional diagnostic hint) from foreach_map(..., _debug_assert_fused=True)
+        self.assert_fused_op_groups: list[tuple[list[str], str | None]] = []
         self.mutated_inputs: OrderedSet[str] = OrderedSet()
         self.mutated_input_idxs: list[int] = []
         self.name_to_buffer: dict[str, ir.Buffer] = {}

@@ -1804,6 +1804,380 @@ class ForeachTests(TestCase):
             )
         self.assertGreaterEqual(create_foreach_nodes_calls, 2)
 
+    @requires_gpu
+    def test_foreach_map_debug_assert_fused_happy_path(self):
+        # Vertical + horizontal fusion across heterogeneous shapes.
+        def fn_multi_op(a0, a1, a2, b0, b1, b2):
+            return foreach_map(
+                lambda x, y: (x + y) * 2.0 + x.sin(),
+                [a0, a1, a2],
+                [b0, b1, b2],
+                _debug_assert_fused=True,
+            )
+
+        self.check_model_gpu(
+            fn_multi_op,
+            (
+                torch.rand(10, 20, device=GPU_TYPE),
+                torch.rand(20, 30, device=GPU_TYPE),
+                torch.rand(30, 30, device=GPU_TYPE),
+                torch.rand(10, 20, device=GPU_TYPE),
+                torch.rand(20, 30, device=GPU_TYPE),
+                torch.rand(30, 30, device=GPU_TYPE),
+            ),
+        )
+        self.assertEqual(torch._inductor.metrics.generated_kernel_count, 1)
+
+        # Multi-output body + op kwargs forwarding (verifies _debug_assert_fused does not leak).
+        kw_inputs = (
+            torch.rand(10, 10, device=GPU_TYPE),
+            torch.rand(20, 20, device=GPU_TYPE),
+            torch.rand(10, 10, device=GPU_TYPE),
+            torch.rand(20, 20, device=GPU_TYPE),
+        )
+        for fn in (
+            lambda a0, a1, b0, b1: foreach_map(
+                lambda x, y: (x + y, x - y),
+                [a0, a1],
+                [b0, b1],
+                _debug_assert_fused=True,
+            ),
+            lambda a0, a1, b0, b1: foreach_map(
+                torch.add, [a0, a1], [b0, b1], alpha=10, _debug_assert_fused=True
+            ),
+        ):
+            torch._inductor.metrics.reset()
+            self.check_model_gpu(fn, kw_inputs)
+            self.assertEqual(torch._inductor.metrics.generated_kernel_count, 1)
+
+        # Dead/unused output and 0-element (NopKernelSchedulerNode) output pass cleanly.
+        torch._inductor.metrics.reset()
+
+        def fn_dead(a0, a1, b0, b1):
+            outs = foreach_map(torch.add, [a0, a1], [b0, b1], _debug_assert_fused=True)
+            return outs[0]
+
+        self.check_model_gpu(
+            fn_dead,
+            (
+                torch.rand(30, 20, device=GPU_TYPE),
+                torch.rand(40, 30, device=GPU_TYPE),
+                torch.rand(30, 20, device=GPU_TYPE),
+                torch.rand(30, 40, device=GPU_TYPE).t(),
+            ),
+        )
+        self.assertEqual(torch._inductor.metrics.generated_kernel_count, 1)
+
+        torch._inductor.metrics.reset()
+
+        def fn_empty(a0, a1, b0, b1):
+            return foreach_map(torch.add, [a0, a1], [b0, b1], _debug_assert_fused=True)
+
+        self.check_model_gpu(
+            fn_empty,
+            (
+                torch.rand(10, 10, device=GPU_TYPE),
+                torch.rand(0, 10, device=GPU_TYPE),
+                torch.rand(10, 10, device=GPU_TYPE),
+                torch.rand(0, 10, device=GPU_TYPE),
+            ),
+        )
+        self.assertEqual(torch._inductor.metrics.generated_kernel_count, 1)
+
+        # Two foreach_map calls in one graph: an unasserted split must not trip an asserted one.
+        torch._inductor.metrics.reset()
+
+        def fn_two_calls(a0, a1, b0, b1, c0, c1, d0, d1):
+            fused = foreach_map(torch.add, [a0, a1], [b0, b1], _debug_assert_fused=True)
+            split = foreach_map(
+                torch.add, [c0, c1], [d0, d1], _debug_assert_fused=False
+            )
+            return fused, split
+
+        self.check_model_gpu(
+            fn_two_calls,
+            (
+                torch.rand(10, 10, device=GPU_TYPE),
+                torch.rand(20, 20, device=GPU_TYPE),
+                torch.rand(10, 10, device=GPU_TYPE),
+                torch.rand(20, 20, device=GPU_TYPE),
+                torch.rand(30, 20, device=GPU_TYPE),
+                torch.rand(40, 30, device=GPU_TYPE),
+                torch.rand(30, 20, device=GPU_TYPE),
+                torch.rand(30, 40, device=GPU_TYPE).t(),
+            ),
+        )
+        self.assertEqual(torch._inductor.metrics.generated_kernel_count, 3)
+
+    @requires_gpu
+    def test_foreach_map_debug_assert_fused_backward(self):
+        def make_fn(assert_fused):
+            def fn(a0, a1, b0, b1):
+                return foreach_map(
+                    torch.mul, [a0, a1], [b0, b1], _debug_assert_fused=assert_fused
+                )
+
+            return fn
+
+        a0 = torch.rand(10, 20, device=GPU_TYPE, requires_grad=True)
+        a1 = torch.rand(20, 30, device=GPU_TYPE, requires_grad=True)
+        b0 = torch.rand(10, 20, device=GPU_TYPE, requires_grad=True)
+        b1 = torch.rand(20, 30, device=GPU_TYPE, requires_grad=True)
+        g0 = torch.rand(10, 20, device=GPU_TYPE)
+        g1 = torch.rand(20, 30, device=GPU_TYPE)
+
+        ref_inps = [t.clone().detach().requires_grad_(True) for t in (a0, a1, b0, b1)]
+        ref_outs = [ref_inps[0] * ref_inps[2], ref_inps[1] * ref_inps[3]]
+        torch.autograd.backward(ref_outs, [g0, g1])
+
+        outs = torch.compile(make_fn(True), fullgraph=True)(a0, a1, b0, b1)
+        torch.autograd.backward(outs, [g0, g1])
+        self.assertEqual(outs, ref_outs)
+        for ref, act in zip(ref_inps, (a0, a1, b0, b1)):
+            self.assertEqual(act.grad, ref.grad)
+        self.assertEqual(torch._inductor.metrics.generated_kernel_count, 2)
+
+        # Forward (6 rw args <= 8) fits in 1 kernel, while backward (12 rw args > 8)
+        # splits into 2 combo kernel partitions and fails with _debug_assert_fused=True.
+        torch._dynamo.reset()
+        with config.patch("combo_kernel_max_num_args", 8):
+            inps_default = [
+                t.clone().detach().requires_grad_(True) for t in (a0, a1, b0, b1)
+            ]
+            outs_default = torch.compile(make_fn(False), fullgraph=True)(*inps_default)
+            torch.autograd.backward(outs_default, [g0, g1])
+
+            inps_assert = [
+                t.clone().detach().requires_grad_(True) for t in (a0, a1, b0, b1)
+            ]
+            outs_assert = torch.compile(make_fn(True), fullgraph=True)(*inps_assert)
+            with self.assertRaisesRegex(
+                torch._inductor.exc.InductorError,
+                "_debug_assert_fused.*codegen.*partitions",
+            ):
+                torch.autograd.backward(outs_assert, [g0, g1])
+
+    @requires_gpu
+    def test_foreach_map_debug_assert_fused_lowering_and_scheduling_failures(self):
+        def make_mm(assert_fused):
+            def fn(a0, a1):
+                return foreach_map(
+                    lambda x: torch.mm(x, x),
+                    [a0, a1],
+                    _debug_assert_fused=assert_fused,
+                )
+
+            return fn
+
+        mm_inputs = (
+            torch.rand(10, 10, device=GPU_TYPE),
+            torch.rand(20, 20, device=GPU_TYPE),
+        )
+        with self.assertRaisesRegex(
+            torch._inductor.exc.InductorError,
+            "SubgraphLoweringException.*_debug_assert_fused.*lowering",
+        ):
+            self.check_model_gpu(make_mm(True), mm_inputs)
+
+        with self.assertRaisesRegex(
+            torch._inductor.exc.InductorError,
+            "Buffers cannot be created while lowering a pointwise subgraph",
+        ):
+            self.check_model_gpu(make_mm(False), mm_inputs)
+
+        def make_add(assert_fused):
+            def fn(a0, a1, b0, b1):
+                return foreach_map(
+                    torch.add, [a0, a1], [b0, b1], _debug_assert_fused=assert_fused
+                )
+
+            return fn
+
+        add_inputs = (
+            torch.rand(10, 10, device=GPU_TYPE),
+            torch.rand(20, 20, device=GPU_TYPE),
+            torch.rand(10, 10, device=GPU_TYPE),
+            torch.rand(20, 20, device=GPU_TYPE),
+        )
+
+        # Dynamic shapes with combo_kernel_foreach_dynamic_shapes=False.
+        with (
+            torch._dynamo.config.patch("automatic_dynamic_shapes", False),
+            torch._dynamo.config.patch("assume_static_by_default", False),
+            config.patch("combo_kernel_foreach_dynamic_shapes", False),
+        ):
+            torch._inductor.metrics.reset()
+            self.check_model_gpu(make_add(False), add_inputs)
+            self.assertEqual(torch._inductor.metrics.generated_kernel_count, 2)
+            with self.assertRaisesRegex(
+                torch._inductor.exc.InductorError,
+                "_debug_assert_fused.*scheduling.*dynamic shapes",
+            ):
+                self.check_model_gpu(make_add(True), add_inputs)
+
+        # Multi-device outputs fail in scheduling before any C++ codegen runs.
+        def fn_mixed_device(a_cpu, a_gpu):
+            return foreach_map(
+                lambda x: x + 1.0, [a_cpu, a_gpu], _debug_assert_fused=True
+            )
+
+        with self.assertRaisesRegex(
+            torch._inductor.exc.InductorError,
+            "_debug_assert_fused.*scheduling.*multiple lowering groups",
+        ):
+            torch.compile(fn_mixed_device, fullgraph=True)(
+                torch.rand(10, 10, device="cpu"),
+                torch.rand(10, 10, device=GPU_TYPE),
+            )
+
+        # Scheduler fusion disabled via config.no_fusion.
+        with config.patch("no_fusion", True):
+            torch._inductor.metrics.reset()
+            self.check_model_gpu(make_add(False), add_inputs)
+            self.assertEqual(torch._inductor.metrics.generated_kernel_count, 2)
+            with self.assertRaisesRegex(
+                torch._inductor.exc.InductorError,
+                "_debug_assert_fused.*scheduling.*no_fusion",
+            ):
+                self.check_model_gpu(make_add(True), add_inputs)
+
+    @requires_gpu
+    def test_foreach_map_debug_assert_fused_codegen_partition_split(self):
+        # 1D contiguous + 2D transposed blocking splits into 2 combo kernel partitions.
+        def make_add(assert_fused):
+            def fn(a0, a1, b0, b1):
+                return foreach_map(
+                    torch.add, [a0, a1], [b0, b1], _debug_assert_fused=assert_fused
+                )
+
+            return fn
+
+        inputs = (
+            torch.rand(30, 20, device=GPU_TYPE),
+            torch.rand(40, 30, device=GPU_TYPE),
+            torch.rand(30, 20, device=GPU_TYPE),
+            torch.rand(30, 40, device=GPU_TYPE).t(),
+        )
+        self.check_model_gpu(make_add(False), inputs)
+        self.assertEqual(torch._inductor.metrics.generated_kernel_count, 2)
+        with self.assertRaisesRegex(
+            torch._inductor.exc.InductorError,
+            "_debug_assert_fused.*codegen.*partitions",
+        ):
+            self.check_model_gpu(make_add(True), inputs)
+
+        # Exceeding combo_kernel_max_num_args also splits combo kernel codegen.
+        def make_add_one(assert_fused):
+            def fn(a0, a1):
+                return foreach_map(
+                    lambda x: x + 1.0, [a0, a1], _debug_assert_fused=assert_fused
+                )
+
+            return fn
+
+        with config.patch("combo_kernel_max_num_args", 2):
+            torch._inductor.metrics.reset()
+            arg_inputs = (
+                torch.rand(10, 10, device=GPU_TYPE),
+                torch.rand(20, 20, device=GPU_TYPE),
+            )
+            self.check_model_gpu(make_add_one(False), arg_inputs)
+            self.assertEqual(torch._inductor.metrics.generated_kernel_count, 2)
+            with self.assertRaisesRegex(
+                torch._inductor.exc.InductorError,
+                "_debug_assert_fused.*codegen.*partitions",
+            ):
+                self.check_model_gpu(make_add_one(True), arg_inputs)
+
+    @unittest.skipIf(IS_FBCODE or not HAS_CPU, "requires CPU compiler")
+    def test_foreach_map_debug_assert_fused_cpu(self):
+        # Single-tensor vertical fusion and multi-output horizontal fusion on CPU emit 1 kernel.
+        single_inputs = (torch.rand(10, 10), torch.rand(10, 10))
+        for fn in (
+            lambda a0, b0: foreach_map(
+                lambda x, y: (x + y) * 2.0, [a0], [b0], _debug_assert_fused=True
+            ),
+            lambda a0, b0: foreach_map(
+                lambda x, y: (x + y, x - y), [a0], [b0], _debug_assert_fused=True
+            ),
+        ):
+            torch._inductor.metrics.reset()
+            self.check_model_cpu(fn, single_inputs)
+            self.assertEqual(torch._inductor.metrics.generated_kernel_count, 1)
+
+        # Single-tensor requires_grad=True forward + backward on CPU fuses grads into 1 kernel.
+        torch._inductor.metrics.reset()
+        a0 = torch.rand(10, 10, requires_grad=True)
+        b0 = torch.rand(10, 10, requires_grad=True)
+        g0 = torch.rand(10, 10)
+        ref_a0 = a0.clone().detach().requires_grad_(True)
+        ref_b0 = b0.clone().detach().requires_grad_(True)
+        ref_out = ref_a0 * ref_b0
+        torch.autograd.backward([ref_out], [g0])
+
+        def fn_bwd_cpu(x, y):
+            return foreach_map(torch.mul, [x], [y], _debug_assert_fused=True)
+
+        outs = torch.compile(fn_bwd_cpu, fullgraph=True)(a0, b0)
+        torch.autograd.backward(outs, [g0])
+        self.assertEqual(outs, [ref_out])
+        self.assertEqual(a0.grad, ref_a0.grad)
+        self.assertEqual(b0.grad, ref_b0.grad)
+        self.assertEqual(torch._inductor.metrics.generated_kernel_count, 2)
+
+        # Dead/unused output and 0-element output on CPU emit 1 kernel and pass cleanly.
+        torch._inductor.metrics.reset()
+        self.check_model_cpu(
+            lambda a0, a1, b0, b1: foreach_map(
+                torch.add, [a0, a1], [b0, b1], _debug_assert_fused=True
+            )[0],
+            (
+                torch.rand(10, 10),
+                torch.rand(20, 20),
+                torch.rand(10, 10),
+                torch.rand(20, 20),
+            ),
+        )
+        self.assertEqual(torch._inductor.metrics.generated_kernel_count, 1)
+
+        torch._inductor.metrics.reset()
+        self.check_model_cpu(
+            lambda a0, a1, b0, b1: foreach_map(
+                torch.add, [a0, a1], [b0, b1], _debug_assert_fused=True
+            ),
+            (
+                torch.rand(10, 10),
+                torch.rand(0, 10),
+                torch.rand(10, 10),
+                torch.rand(0, 10),
+            ),
+        )
+        self.assertEqual(torch._inductor.metrics.generated_kernel_count, 1)
+
+        # Heterogeneous multi-tensor fusion is unsupported on CPU (no BackendFeature.FOREACH).
+        def make_add(assert_fused):
+            def fn(a0, a1, b0, b1):
+                return foreach_map(
+                    torch.add, [a0, a1], [b0, b1], _debug_assert_fused=assert_fused
+                )
+
+            return fn
+
+        torch._inductor.metrics.reset()
+        inputs = (
+            torch.rand(10, 10),
+            torch.rand(20, 20),
+            torch.rand(10, 10),
+            torch.rand(20, 20),
+        )
+        self.check_model_cpu(make_add(False), inputs)
+        self.assertEqual(torch._inductor.metrics.generated_kernel_count, 2)
+        with self.assertRaisesRegex(
+            torch._inductor.exc.InductorError,
+            r"_debug_assert_fused.*scheduling.*BackendFeature\.FOREACH",
+        ):
+            self.check_model_cpu(make_add(True), inputs)
+
 
 if __name__ == "__main__":
     from torch._inductor.test_case import run_tests
