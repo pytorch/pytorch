@@ -473,3 +473,7 @@ Tensor bmm_nested_cuda(const Tensor& self, const Tensor& mat2) {
 
 } // namespace native
 } // namespace at
+
+#undef build_grouped_gemm
+#undef BLOCK_DIM
+#undef GRID_DIM_Y

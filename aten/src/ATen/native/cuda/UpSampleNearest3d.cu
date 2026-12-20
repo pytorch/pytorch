@@ -341,3 +341,5 @@ using at::native::upsample::compute_output_size;
 using at::native::upsample_cuda::get_scale_value;
 
 } // namespace at::native
+
+#undef MAX_THREADS

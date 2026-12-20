@@ -1,3 +1,5 @@
+#pragma once
+
 #include <ATen/AccumulateType.h>
 #include <c10/core/Scalar.h>
 #include <limits>

@@ -24,10 +24,6 @@
 namespace at::native {
 namespace {
 
-__device__ inline int min(int a, int b) {
-  return a <= b ? a : b;
-}
-
 #ifdef USE_ROCM
 #define CUDA_MAX_THREADS 256
 #define BLOCK_STRIDE_FWD 2 // increasing block_stride to lower # of blocks launched
@@ -113,8 +109,8 @@ __global__ void max_pool_forward_nchw(
     index_t n = index / pooled_width / pooled_height / channels;
     index_t hstart = ph * stride_h - pad_h;
     index_t wstart = pw * stride_w - pad_w;
-    index_t hend = min(hstart + (kernel_h - 1) * dilation_h + 1, height);
-    index_t wend = min(wstart + (kernel_w - 1) * dilation_w + 1, width);
+    index_t hend = std::min<int>(hstart + (kernel_h - 1) * dilation_h + 1, height);
+    index_t wend = std::min<int>(wstart + (kernel_w - 1) * dilation_w + 1, width);
     while(hstart < 0)
       hstart += dilation_h;
     while(wstart < 0)
@@ -328,8 +324,8 @@ __global__ void max_pool_backward_nhwc(const scalar_t* top_diff,
                                     const int out_stride_c, const int out_stride_h, const int out_stride_w,
                                     const int kernel_stride_C, const int kernel_size_C,
                                     scalar_t* bottom_diff) {
-  extern __shared__ int smem[];
-  accscalar_t *out_cached = reinterpret_cast<accscalar_t*>(smem);
+  extern __shared__ int smem_i32[];
+  accscalar_t *out_cached = reinterpret_cast<accscalar_t*>(smem_i32);
 
   int thread_id = threadIdx.x + blockDim.x * (threadIdx.y + blockDim.y * threadIdx.z);
   int block_size = blockDim.x * blockDim.y * blockDim.z;
@@ -807,3 +803,10 @@ const Tensor& gradInput) {
 }
 
 } // at::native
+
+#undef CUDA_MAX_THREADS
+#undef BLOCK_STRIDE_FWD
+#undef BLOCK_STRIDE_BWD
+#undef MAXh
+#undef MAXw
+#undef MAXc

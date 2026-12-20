@@ -6,6 +6,7 @@
 #include <curand_kernel.h>
 #include <curand_philox4x32_x.h>
 
+namespace at::native {
 namespace {
 
 // See note [Algorithm of randperm]
@@ -55,4 +56,5 @@ void randperm_handle_duplicate_keys(T *keys, scalar_t *data, int bits, int64_t n
   C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
 
-}
+} // namespace
+} // namespace at::native

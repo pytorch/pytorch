@@ -23,7 +23,7 @@ DEFINE_DISPATCH(qavg_pool3d_nhwc_stub);
 
 namespace {
 
-inline std::tuple<int, int, int> get_kernel(IntArrayRef kernel_size) {
+inline std::tuple<int, int, int> get_kernel_3d(IntArrayRef kernel_size) {
   TORCH_CHECK(
       kernel_size.size() == 1 || kernel_size.size() == 3,
       "avg_pool3d: kernel_size must either be a single int, or a tuple of three ints");
@@ -49,7 +49,7 @@ inline std::tuple<int, int, int> get_stride(IntArrayRef stride, int kW, int kH, 
   return std::make_tuple(dW, dH, dD);
 }
 
-inline std::tuple<int, int, int> get_padding(IntArrayRef padding) {
+inline std::tuple<int, int, int> get_padding_3d(IntArrayRef padding) {
   TORCH_CHECK(
       padding.size() == 1 || padding.size() == 3,
       "avg_pool3d: padding must either be a single int, or a tuple of three ints");
@@ -99,9 +99,9 @@ Tensor q_avg_pool3d(
     bool ceil_mode,
     bool count_include_pad,
     std::optional<int64_t> divisor_override) {
-  auto [kW, kH, kD] = get_kernel(kernel_size);
+  auto [kW, kH, kD] = get_kernel_3d(kernel_size);
   auto [dW, dH, dD] = get_stride(stride, kW, kH, kD);
-  auto [padW, padH, padD] = get_padding(padding);
+  auto [padW, padH, padD] = get_padding_3d(padding);
 
   const int64_t nbatch = input.ndimension() == 5 ? input.size(-5) : 1;
   const int64_t nInputPlane = input.size(-4);

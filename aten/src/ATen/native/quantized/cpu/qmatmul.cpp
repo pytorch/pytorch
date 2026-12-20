@@ -12,7 +12,7 @@ namespace at::native {
 
 namespace {
 
-inline void check_inputs(const Tensor& qa, const Tensor& qb) {
+inline void check_matmul_inputs(const Tensor& qa, const Tensor& qb) {
   TORCH_CHECK(
       qa.scalar_type() == c10::kQInt8 || qa.scalar_type() == c10::kQUInt8,
       "MatMul operands should use QInt8 or QUInt8 data types.");
@@ -34,7 +34,7 @@ Tensor qmatmul(
     const Tensor& qb,
     const double output_scale,
     const int64_t output_zero_point) {
-  check_inputs(qa, qb);
+  check_matmul_inputs(qa, qb);
 
   const int64_t num_dims = qa.dim();
   const int64_t b_num_dims = qb.dim();
@@ -168,7 +168,7 @@ Tensor qmatmul(
     const Tensor& qb,
     const double output_scale,
     const int64_t output_zero_point) {
-  check_inputs(qa, qb);
+  check_matmul_inputs(qa, qb);
   Tensor ra = at::dequantize(qa);
   Tensor rb = at::dequantize(qb);
   Tensor rc = at::matmul(ra, rb);

@@ -351,3 +351,5 @@ _mixed_dtypes_linear(const Tensor& input, const Tensor& weight,
 }
 
 }  // namespace at::native
+
+#undef CUTLASS_STATUS_CHECK

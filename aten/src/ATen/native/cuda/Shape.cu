@@ -1038,10 +1038,6 @@ void parallel_cat(const Tensor &out, const MaterializedITensorListRef& inputs, i
 #undef HANDLE_CASE
   }
 }
-// The kernels are templated on an opaque, self-aligned type of the correct
-// size to avoid redundant kernels for different types of the same size.
-template <unsigned N> struct alignas(N) OpaqueType { char data[N]; };
-
 } // namespace
 
 TORCH_IMPL_FUNC(cat_out_cuda)

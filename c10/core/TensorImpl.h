@@ -5,7 +5,6 @@
 #include <c10/core/DeviceType.h>
 #include <c10/core/DispatchKey.h>
 #include <c10/core/DispatchKeySet.h>
-#include <c10/core/FakeTensorMode.h>
 #include <c10/core/InferenceMode.h>
 #include <c10/core/Layout.h>
 #include <c10/core/MemoryFormat.h>
@@ -68,6 +67,8 @@ class TensorBase;
 } // namespace at
 
 namespace c10 {
+
+struct FakeTensorMode;
 
 /**
  * A utility function to convert vector<int> to vector<int64_t>.
@@ -1510,19 +1511,7 @@ struct C10_API TensorImpl : public c10::intrusive_ptr_target {
     return extra_meta_->fake_device_;
   }
 
-  void set_fake_tensor_mode(std::shared_ptr<FakeTensorMode> mode) {
-    auto& extra_meta = get_extra_meta();
-    // python validates allow_meta against the mode that owns the tensor, which
-    // is only known here: set_fake_device may run before the mode is attached
-    // (and outside its scope), so its ambient-TLS check can pass vacuously.
-    if (mode && extra_meta.fake_device_.has_value() &&
-        extra_meta.fake_device_->type() == c10::DeviceType::Meta) {
-      TORCH_CHECK(
-          mode->allow_meta_,
-          "device.type must not be 'meta' when allow_meta is False");
-    }
-    extra_meta.fake_tensor_mode_ = std::move(mode);
-  }
+  void set_fake_tensor_mode(std::shared_ptr<FakeTensorMode> mode);
 
   std::shared_ptr<FakeTensorMode> fake_tensor_mode() const {
     if (!extra_meta_) {

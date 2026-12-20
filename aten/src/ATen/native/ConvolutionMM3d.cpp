@@ -274,7 +274,7 @@ inline void slow_conv3d_shape_check(
   }
 }
 
-Tensor view_weight_2d(const Tensor& weight_) {
+Tensor view_weight_3d_as_2d(const Tensor& weight_) {
   Tensor weight = weight_.contiguous();
   if (weight.dim() == 5) {
     const int64_t s1 = weight.size(0);
@@ -430,7 +430,7 @@ void slow_conv3d_backward_out_cpu_template(
       groups,
       false);
 
-  const Tensor weight2d = view_weight_2d(weight);
+  const Tensor weight2d = view_weight_3d_as_2d(weight);
   const Tensor grad_output_contiguous = grad_output.contiguous();
   grad_input.resize_as_(input);
   TORCH_CHECK(grad_input.is_contiguous(), "grad_input must be contiguous")
@@ -554,7 +554,7 @@ void slow_conv3d_backward_parameters_out_cpu_template(
       groups,
       true);
 
-  Tensor grad_weight_2d = view_weight_2d(grad_weight);
+  Tensor grad_weight_2d = view_weight_3d_as_2d(grad_weight);
   checkContiguous(c, grad_weight_arg);
 
   auto grad_output_contiguous = grad_output.contiguous();
@@ -635,7 +635,7 @@ Tensor& slow_conv3d_forward_out_cpu(const Tensor& self,
       false);
 
   const Tensor input = self.contiguous();
-  const Tensor weight_2d = view_weight_2d(weight);
+  const Tensor weight_2d = view_weight_3d_as_2d(weight);
 
   const int64_t dim_planes = 1;
   const int64_t dim_depth = 2;

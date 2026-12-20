@@ -1,3 +1,5 @@
+#pragma once
+
 #include <c10/macros/Macros.h>
 #include <c10/util/Backtrace.h>
 #include <c10/util/env.h>

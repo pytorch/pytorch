@@ -345,8 +345,8 @@ __global__ void conv_depthwise2d_grad_weight_kernel(
 
   // At this point each thread in the block has a local gradient, which we need to
   // accumulate prior to writing the global value
-  extern __shared__ char smem[];
-  acc_t* buf = reinterpret_cast<acc_t*>(smem);
+  extern __shared__ char smem_bytes[];
+  acc_t* buf = reinterpret_cast<acc_t*>(smem_bytes);
   acc_t tval = cuda_utils::BlockReduceSum(grad, buf);
 
   // After reduction, first thread in the block has the gradient, so its responsible

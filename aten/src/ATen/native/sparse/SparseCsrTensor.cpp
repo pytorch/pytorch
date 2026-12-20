@@ -375,7 +375,7 @@ static SparseCsrTensor new_compressed_tensor(const TensorOptions& options) {
     TORCH_CHECK_NOT_IMPLEMENTED(false, "Could not run 'new_compressed_tensor' from the '", options.device(), "' device.)");
   }
 
-  return detail::make_tensor<SparseCsrTensorImpl>(DispatchKeySet(dispatch_key), options.device(), layout, options.dtype());
+  return at::detail::make_tensor<SparseCsrTensorImpl>(DispatchKeySet(dispatch_key), options.device(), layout, options.dtype());
 }
 
 Tensor sparse_compressed_tensor_with_dims(
