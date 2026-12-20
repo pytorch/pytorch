@@ -3685,6 +3685,9 @@ Dynamic shape operator
             "foo(Tensor x) -> (Tensor a, Tensor[][] b)",
             "foo(Tensor x) -> Tensor[]?",
             "foo(Tensor x) -> ((Tensor, Tensor))",
+            "foo(Tensor[][] x, Tensor[] anchor) -> Tensor",
+            "foo(Dict(str, Tensor) x, Tensor? anchor=None) -> Tensor",
+            "foo(Dict(str, Tensor) x, Tensor[]? anchor=None) -> Tensor",
         ):
             parsed = torch._C.parse_schema(schema_str)
             self.assertEqual(
@@ -3698,6 +3701,10 @@ Dynamic shape operator
                 [("argument 'x'", "Tensor[][][][]")],
             ),
             ("foo(Tensor[][] x) -> Tensor", [("argument 'x'", "Tensor[][]")]),
+            (
+                "foo(Tensor[][] x, Tensor?[]? ignored=None) -> Tensor",
+                [("argument 'x'", "Tensor[][]")],
+            ),
             (
                 "foo(Dict(str, Tensor) x) -> Tensor",
                 [("argument 'x'", "Dict(str, Tensor)")],
@@ -3780,7 +3787,10 @@ Dynamic shape operator
                 self.assertIn(expected_type, msg)
                 self.assertIn(expected_hint, msg)
                 self.assertIn("ignores dispatch keys", msg)
-                self.assertIn("deprecated", msg)
+                self.assertIn(
+                    "No input in this schema can supply tensor dispatch keys", msg
+                )
+                self.assertNotIn("will be removed", msg)
                 self.assertTrue(hasattr(getattr(torch.ops, self.test_ns), op_name))
 
             with warnings.catch_warnings(record=True) as caught:
@@ -3809,6 +3819,8 @@ Dynamic shape operator
             "ok_ret_2d(Tensor x) -> Tensor[][]",
             "ok_ret_opt_list(Tensor x) -> Tensor[]?",
             "ok_ret_nested_tuple(Tensor x) -> ((Tensor, Tensor))",
+            "ok_nested_with_anchor(Tensor[][] x, Tensor[] flat) -> Tensor",
+            "ok_dict_with_anchor(Dict(str, Tensor) x, Tensor? anchor=None) -> Tensor",
         ]
         type_name = "torch.testing.OpaqueSupportedTypeTest"
         if torch._C._is_opaque_type_registered(type_name):
