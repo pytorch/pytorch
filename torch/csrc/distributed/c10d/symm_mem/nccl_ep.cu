@@ -3,6 +3,7 @@
 #ifdef USE_NCCL_EP
 
 #include <ATen/cuda/CUDAContext.h>
+#include <c10/cuda/CUDAEvent.h>
 #include <c10/cuda/CUDAGraphsC10Utils.h>
 #include <c10/cuda/CUDAGuard.h>
 #include <c10/util/ScopeExit.h>
@@ -18,6 +19,7 @@
 #include <exception>
 #include <functional>
 #include <limits>
+#include <memory>
 #include <mutex>
 #include <thread>
 #include <string_view>
@@ -51,6 +53,17 @@ struct NcclEpHandleState {
 
 enum class PgCloseState : uint8_t { Open, Closing, Closed };
 
+struct OwnedEpComm {
+    std::mutex mutex;
+    ncclComm_t comm = nullptr;
+};
+
+struct PendingDestroyBatch {
+    // Heap-allocated so vector move-assignment destroys finished events cleanly.
+    std::unique_ptr<c10::cuda::CUDAEvent> event;
+    std::vector<std::shared_ptr<NcclEpHandleState>> handles;
+};
+
 struct NcclEpCommState {
     NcclEpCommState(
         c10::DeviceIndex device,
@@ -65,11 +78,12 @@ struct NcclEpCommState {
         comm_lease;
     // Blocking child comm split from a non-blocking parent comm (e.g. after
     // reconfigure()) because libnccl_ep requires a blocking communicator.
-    ncclComm_t owned_ep_comm = nullptr;
+    std::shared_ptr<OwnedEpComm> owned_ep_comm;
     std::shared_ptr<std::atomic<bool>> comm_aborted;
     ncclEpGroup_t native_group = nullptr;
     bool closing = false;
     std::vector<std::shared_ptr<NcclEpHandleState>> handles;
+    std::vector<PendingDestroyBatch> pending_destroy_batches;
     std::atomic<bool> retired{false};
 };
 
@@ -131,9 +145,33 @@ static void pin_abandoned_handles(
     }
 }
 
+static ncclComm_t take_owned_ep_comm(const std::shared_ptr<OwnedEpComm>& owned) {
+    if (!owned) {
+        return nullptr;
+    }
+    std::lock_guard<std::mutex> lock(owned->mutex);
+    return std::exchange(owned->comm, nullptr);
+}
+
+static void abort_owned_ep_comm(const std::shared_ptr<OwnedEpComm>& owned) {
+    if (auto c = take_owned_ep_comm(owned)) {
+        ncclResult_t res = ncclCommAbort(c);
+        if (res != ncclSuccess) {
+            TORCH_WARN(
+                "nccl_ep: ncclCommAbort on owned EP child communicator failed: ",
+                ncclGetErrorString(res));
+        }
+    }
+}
+
 static void abandon_group_locked(NcclEpCommState& state) {
     state.native_group = nullptr;
-    state.owned_ep_comm = nullptr;
+    abort_owned_ep_comm(state.owned_ep_comm);
+    state.owned_ep_comm.reset();
+    auto batches = std::exchange(state.pending_destroy_batches, {});
+    for (auto& batch : batches) {
+        pin_abandoned_handles(std::move(batch.handles));
+    }
     pin_abandoned_handles(std::exchange(state.handles, {}));
 }
 
@@ -302,21 +340,6 @@ class NcclEpOperation {
             "NCCL EP tensors must be on the group's CUDA device");
     }
 
-    void release_borrow() noexcept {
-        comm_borrow_.release();
-    }
-
-    void reacquire_borrow(NcclEpCommState& state) {
-        TORCH_CHECK_VALUE(
-            state.native_group && !state.closing &&
-                !state.comm_aborted->load(std::memory_order_acquire) &&
-                state.comm_lease && state.comm_lease->try_acquire(),
-            "NCCL EP group is closed");
-        comm_borrow_ =
-            c10d::symmetric_memory::NCCLDevCommManager::CommBorrowGuard(
-                state.comm_lease);
-    }
-
  private:
     std::unique_lock<std::mutex> lock_;
     c10::cuda::CUDAGuard guard_;
@@ -471,21 +494,27 @@ static void close_group_locked(NcclEpCommState& state) {
     c10::cuda::CUDAGuard guard(state.device);
     std::exception_ptr first_err;
     bool had_error = false;
-    while (!state.handles.empty()) {
-        auto handle = std::move(state.handles.back());
-        state.handles.pop_back();
-        try {
-            destroy_handle(*handle);
-        } catch (...) {
-            had_error = true;
-            pin_abandoned_handles({std::move(handle)});
-            if (!first_err) {
-                first_err = std::current_exception();
+    auto destroy_handle_list = [&](std::vector<std::shared_ptr<NcclEpHandleState>> handles) {
+        for (auto& handle : handles) {
+            try {
+                destroy_handle(*handle);
+            } catch (...) {
+                had_error = true;
+                pin_abandoned_handles({std::move(handle)});
+                if (!first_err) {
+                    first_err = std::current_exception();
+                }
             }
         }
+    };
+    auto batches = std::exchange(state.pending_destroy_batches, {});
+    for (auto& batch : batches) {
+        destroy_handle_list(std::move(batch.handles));
     }
+    destroy_handle_list(std::exchange(state.handles, {}));
     auto native_group = std::exchange(state.native_group, nullptr);
-    auto owned_ep_comm = std::exchange(state.owned_ep_comm, nullptr);
+    auto owned_ep_comm = take_owned_ep_comm(state.owned_ep_comm);
+    state.owned_ep_comm.reset();
     ncclResult_t ep_res = ncclEpGroupDestroy(native_group);
     if (ep_res != ncclSuccess) {
         had_error = true;
@@ -555,7 +584,7 @@ void NcclEpGroup::close() {
 }
 
 NcclEpHandle::~NcclEpHandle() {
-    state->retired.store(true);
+    state->retired.store(true, std::memory_order_release);
 }
 
 static std::shared_ptr<NcclEpProcessGroupState> get_pg_state(
@@ -774,7 +803,7 @@ c10::intrusive_ptr<NcclEpGroup> nccl_ep_create_group(
         "]");
     const auto device_index = at::cuda::current_device();
     auto pg_state = get_pg_state(pg);
-    std::lock_guard<std::mutex> lock(pg_state->mutex);
+    std::unique_lock<std::mutex> lock(pg_state->mutex);
     TORCH_CHECK_VALUE(
         pg_state->close_state.load(std::memory_order_acquire) == PgCloseState::Open,
         "NCCL EP process group is closed");
@@ -855,28 +884,82 @@ c10::intrusive_ptr<NcclEpGroup> nccl_ep_create_group(
     result->max_recv_tokens_per_rank = max_recv_tokens_per_rank;
     result->max_token_bytes = max_token_bytes;
     result->comm_state->group_name = group_name;
-    ncclComm_t ep_comm = comm;
-    ncclComm_t owned_ep_comm = nullptr;
-    if (comm_borrow->nonblocking()) {
-        owned_ep_comm = split_blocking_ep_comm(
-            comm,
-            pg->getRank(),
-            cur_aborted,
-            comm_borrow->lease(),
-            std::chrono::seconds(60));
-        ep_comm = owned_ep_comm;
+    auto comm_lease = comm_borrow->lease();
+    const bool is_nonblocking = comm_borrow->nonblocking();
+    const int rank = pg->getRank();
+    std::chrono::milliseconds split_timeout = std::chrono::seconds(60);
+    if (is_nonblocking && pg->hasBackendForDeviceType(at::kCUDA)) {
+        try {
+            if (auto backend = pg->getBackend(at::kCUDA)) {
+                if (auto opts = backend->getBackendOptions()) {
+                    if (opts->timeout > std::chrono::milliseconds::zero()) {
+                        split_timeout = opts->timeout;
+                    }
+                }
+            }
+        } catch (const c10::Error&) {
+        }
     }
-    result->comm_state->comm_lease = comm_borrow->lease();
-    result->comm_state->owned_ep_comm = owned_ep_comm;
-    result->comm_state->comm_aborted = std::move(cur_aborted);
+    // Release pg_state->mutex before collective split/create so concurrent
+    // destroy_process_group() or post-reconfigure creation never deadlocks on
+    // a slow or stuck collective.
+    lock.unlock();
+    ncclComm_t ep_comm = comm;
+    if (is_nonblocking) {
+        ncclComm_t split_comm = split_blocking_ep_comm(
+            comm,
+            rank,
+            cur_aborted,
+            comm_lease,
+            split_timeout);
+        auto owned = std::make_shared<OwnedEpComm>();
+        owned->comm = split_comm;
+        result->comm_state->owned_ep_comm = std::move(owned);
+        ep_comm = split_comm;
+    }
+    result->comm_state->comm_lease = comm_lease;
+    result->comm_state->comm_aborted = cur_aborted;
+    // Release the parent comm borrow before ncclEpCreateGroup so a concurrent
+    // abort() or reconfigure() can retire the parent immediately.
+    // libnccl_ep requires a blocking comm (blocking=1) and calls
+    // exit(EXIT_FAILURE) on any non-ncclSuccess NCCL return inside
+    // ncclEpCreateGroup (with no timeout parameter), while NCCL forbids
+    // calling ncclCommAbort on a blocking comm concurrently with active NCCL
+    // calls (nccl2/NcclApi.hpp). Register the child retire callback only after
+    // ncclEpCreateGroup returns; split_blocking_ep_comm above already runs a
+    // timeout-bounded, abort-cancellable collective rendezvous across ranks.
+    comm_borrow->release();
     ncclResult_t create_res =
         ncclEpCreateGroup(&result->comm_state->native_group, ep_comm, &config);
     if (create_res != ncclSuccess) {
-        if (owned_ep_comm != nullptr) {
-            ncclCommAbort(owned_ep_comm);
-            result->comm_state->owned_ep_comm = nullptr;
-        }
+        abort_owned_ep_comm(result->comm_state->owned_ep_comm);
+        result->comm_state->owned_ep_comm.reset();
         TORCH_CHECK(false, "nccl_ep error: ", ncclGetErrorString(create_res));
+    }
+    lock.lock();
+    comm_borrow = devcomm_mgr.try_borrow_comm(group_name, comm, gen);
+    if (!comm_borrow.has_value() ||
+        cur_aborted->load(std::memory_order_acquire) ||
+        pg_state->close_state.load(std::memory_order_acquire) !=
+            PgCloseState::Open ||
+        pg_state->active_generation != gen) {
+        std::lock_guard<std::mutex> group_lock(result->comm_state->mutex);
+        abandon_group_locked(*result->comm_state);
+        TORCH_CHECK_VALUE(false, "NCCL EP process group is closed");
+    }
+    if (result->comm_state->owned_ep_comm) {
+        std::weak_ptr<OwnedEpComm> weak_owned =
+            result->comm_state->owned_ep_comm;
+        if (!comm_lease->add_retire_callback(
+                [weak_owned = std::move(weak_owned)]() {
+                    if (auto locked = weak_owned.lock()) {
+                        abort_owned_ep_comm(locked);
+                    }
+                })) {
+            std::lock_guard<std::mutex> group_lock(result->comm_state->mutex);
+            abandon_group_locked(*result->comm_state);
+            TORCH_CHECK_VALUE(false, "NCCL EP process group is closed");
+        }
     }
     pg_state->groups.push_back(result->comm_state);
     return result;
@@ -909,31 +992,67 @@ c10::intrusive_ptr<NcclEpHandle> nccl_ep_create_handle(
         !c10::cuda::isStreamCapturingMayInitCtx(stream),
         "nccl_ep_create_handle cannot be called during CUDA Graph capture");
     auto& state = *group->comm_state;
-    bool synced = false;
-    for (size_t i = 0; i < state.handles.size();) {
-        if (!state.handles[i]->retired.load()) {
+    for (size_t i = 0; i < state.pending_destroy_batches.size();) {
+        auto& batch = state.pending_destroy_batches[i];
+        bool ready = false;
+        bool query_ok = true;
+        try {
+            ready = batch.event != nullptr && batch.event->query();
+        } catch (const std::exception& e) {
+            TORCH_WARN(
+                "nccl_ep: deferred handle event query failed: ", e.what());
+            query_ok = false;
+        } catch (...) {
+            TORCH_WARN(
+                "nccl_ep: deferred handle event query failed with unknown error");
+            query_ok = false;
+        }
+        if (query_ok && !ready) {
             ++i;
             continue;
         }
-        if (!synced) {
-            // ncclEpHandleDestroy only frees local handle memory while
-            // state.mutex keeps native_group alive; releasing comm_borrow_
-            // avoids deadlocking comm abort/revoke if the stream is wedged.
-            operation.release_borrow();
-            C10_CUDA_CHECK(cudaStreamSynchronize(stream));
-            synced = true;
+        auto handles = std::move(batch.handles);
+        state.pending_destroy_batches[i] =
+            std::move(state.pending_destroy_batches.back());
+        state.pending_destroy_batches.pop_back();
+        if (query_ok) {
+            for (auto& h : handles) {
+                try {
+                    destroy_handle(*h);
+                } catch (...) {
+                    pin_abandoned_handles({std::move(h)});
+                }
+            }
+        } else {
+            pin_abandoned_handles(std::move(handles));
         }
-        if (state.comm_aborted->load(std::memory_order_acquire) ||
-            !state.comm_lease || !state.comm_lease->is_live()) {
-            abandon_group_locked(state);
-            TORCH_CHECK_VALUE(false, "NCCL EP group is closed");
+    }
+    std::vector<std::shared_ptr<NcclEpHandleState>> newly_retired;
+    for (size_t i = 0; i < state.handles.size();) {
+        if (!state.handles[i]->retired.load(std::memory_order_acquire)) {
+            ++i;
+            continue;
         }
-        destroy_handle(*state.handles[i]);
+        newly_retired.push_back(std::move(state.handles[i]));
         state.handles[i] = std::move(state.handles.back());
         state.handles.pop_back();
     }
-    if (synced) {
-        operation.reacquire_borrow(state);
+    if (!newly_retired.empty()) {
+        try {
+            auto ev = std::make_unique<c10::cuda::CUDAEvent>(
+                cudaEventDisableTiming);
+            ev->record(stream);
+            state.pending_destroy_batches.push_back(
+                PendingDestroyBatch{std::move(ev), std::move(newly_retired)});
+        } catch (const std::exception& e) {
+            TORCH_WARN(
+                "nccl_ep: deferred handle event record failed: ", e.what());
+            pin_abandoned_handles(std::move(newly_retired));
+        } catch (...) {
+            TORCH_WARN(
+                "nccl_ep: deferred handle event record failed with unknown error");
+            pin_abandoned_handles(std::move(newly_retired));
+        }
     }
     state.handles.reserve(state.handles.size() + 1);
 
@@ -1044,10 +1163,6 @@ void nccl_ep_update_handle(
         &topk.desc,
         &layout_info,
         stream));
-    topk.t.record_stream(stream);
-    if (expert_counter.defined()) {
-        expert_counter.record_stream(stream);
-    }
     handle->state->topk_idx = std::move(topk.t);
     handle->state->recv_expert_counter = std::move(expert_counter);
 }

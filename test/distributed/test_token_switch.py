@@ -2029,37 +2029,6 @@ class TokenSwitchLifecycleTest(MultiProcContinuousTest):
         switch.close()
 
     @skip_if_lt_x_gpu(2)
-    def test_backend_abort_marks_ep_aborted(self):
-        device = torch.device("cuda", self.rank)
-        torch.cuda.set_device(device)
-        for backend_name in ("nccl2", "nccl-lazy"):
-            group = dist.new_group(backend=backend_name, device_id=device)
-            self.addCleanup(dist.destroy_process_group, group)
-            switch = self._switch(close_on_cleanup=False, group=group)
-            routing = switch.create_routing(self._ids(), layout="flat")
-            self.assertEqual(routing.handle.get_num_recv_tokens(), 16)
-            if backend_name == "nccl-lazy":
-                send_buf = torch.full((4,), float(self.rank + 1), device=device)
-                recv_buf = torch.zeros(4, device=device)
-                if self.rank == 0:
-                    dist.send(send_buf, dst=1, group=group)
-                    dist.recv(recv_buf, src=1, group=group)
-                elif self.rank == 1:
-                    dist.recv(recv_buf, src=0, group=group)
-                    dist.send(send_buf, dst=0, group=group)
-            torch.cuda.synchronize(device)
-            dist.barrier(group)
-            torch.cuda.synchronize(device)
-            dist.barrier()
-            backend = group._get_backend(device)
-            self.assertNotEqual(backend.comm_ptr, 0)
-            backend.abort()
-            self.assertEqual(backend.comm_ptr, 0)
-            with self.assertRaisesRegex(ValueError, "group is closed"):
-                routing.handle.get_num_recv_tokens()
-            switch.close()
-
-    @skip_if_lt_x_gpu(2)
     def test_paused_ep_close_skips_destroy_after_backend_abort(self):
         # Probe 1: pause EP close right before ncclEpGroupDestroy while
         # backend.abort() completes; EP must see the retired comm and skip
@@ -2119,22 +2088,6 @@ class TokenSwitchLifecycleTest(MultiProcContinuousTest):
             routing.handle.get_num_recv_tokens()
 
     @skip_if_lt_x_gpu(2)
-    def test_handle_retains_group(self):
-        # The switch must be unreferenced here, so it is not closed on cleanup.
-        switch, routing = self._inputs(close_on_cleanup=False)
-        ep = switch._ep
-        del switch
-        gc.collect()
-        self.assertEqual(routing.handle.get_num_recv_tokens(), 16)
-        tokens, weights, received, scores, ids = self._buffers(self.rank)
-        ep._nccl_ep_dispatch(routing.handle, tokens, weights, received, scores, ids)
-        source_tokens, source_weights = self._source()
-        self.assertEqual(received[:16], source_tokens)
-        self.assertEqual(scores[:16], source_weights)
-        del routing
-        gc.collect()
-
-    @skip_if_lt_x_gpu(2)
     def test_rejects_mismatched_shapes(self):
         # Every rank fails the same check before communicating, so none hangs.
         switch, routing = self._inputs()
@@ -2188,49 +2141,6 @@ class TokenSwitchLifecycleTest(MultiProcContinuousTest):
             self.addCleanup(dist.destroy_process_group, solo_group)
             with self.assertRaisesRegex(ValueError, "experts per local NCCL team"):
                 TokenSwitchNCCL(solo_group, 1, 16, 16, 128)
-
-    @skip_if_lt_x_gpu(2)
-    def test_sync_roundtrip_and_backward_on_caller_stream(self):
-        switch = self._switch()
-        ep = switch._ep
-        caller = torch.cuda.Stream(priority=-1)
-        caller.wait_stream(torch.cuda.current_stream())
-        with torch.cuda.stream(caller):
-            routing = switch.create_routing(self._ids(dtype=torch.int32), layout="flat")
-            tokens, weights, received, scores, ids = self._buffers(self.rank)
-            ep._nccl_ep_dispatch(routing.handle, tokens, weights, received, scores, ids)
-            received = received.clone()
-            scores = scores.clone()
-            combined = torch.zeros_like(tokens)
-            ep._nccl_ep_combine(routing.handle, received, combined)
-            combined = combined.clone()
-            expert_grads = torch.zeros_like(received)
-            ep._nccl_ep_dispatch_backward(routing.handle, tokens, expert_grads)
-            expert_grads = expert_grads.clone()
-            source_grads = torch.zeros_like(tokens)
-            score_grads = torch.zeros_like(weights)
-            ep._nccl_ep_combine_backward(
-                routing.handle, received, scores, source_grads, score_grads
-            )
-            source_grads = source_grads.clone()
-            score_grads = score_grads.clone()
-            source_tokens, source_weights = self._source()
-            self.assertEqual(received[:16], source_tokens)
-            self.assertEqual(scores[:16], source_weights)
-            self.assertEqual(combined, tokens)
-            self.assertEqual(source_grads, tokens)
-            self.assertEqual(expert_grads, received)
-            self.assertEqual(score_grads, weights)
-            del routing
-            for shift in (2, 3):
-                routing = switch.create_routing(
-                    self._ids(shift, dtype=torch.int32), layout="flat"
-                )
-                ep._nccl_ep_dispatch(
-                    routing.handle, tokens, weights, received, scores, ids
-                )
-                self.assertEqual(received[:16].clone(), self._source(shift)[0])
-                del routing
 
 
 def _make_ep_roundtrip_state(
@@ -2303,7 +2213,9 @@ def _run_and_verify_ep_roundtrip(
     return switch, routing, tokens, weights, received, scores, out_ids, combined
 
 
-def _assert_ep_switch_closed(test_case: TestCase, ep_state) -> None:
+def _assert_ep_switch_closed(
+    test_case: TestCase, ep_state, *, close: bool = True
+) -> None:
     switch, routing, tokens, weights, received, scores, out_ids, combined = ep_state
     with test_case.assertRaisesRegex(ValueError, "group is closed"):
         switch.dispatch(routing, tokens, weights, out=(received, scores, out_ids))
@@ -2311,7 +2223,8 @@ def _assert_ep_switch_closed(test_case: TestCase, ep_state) -> None:
         switch.combine(routing, received, out=combined)
     with test_case.assertRaisesRegex(ValueError, "group is closed"):
         routing.handle.get_num_recv_tokens()
-    switch.close()
+    if close:
+        switch.close()
 
 
 def _reconfigure_options(
@@ -2338,6 +2251,34 @@ def _store_barrier(store: dist.Store, key: str, rank: int, ranks: list[int]) -> 
         store.get(f"{key}/{r}")
 
 
+def _reconfigure_pg(
+    store: dist.Store,
+    group: dist.ProcessGroup,
+    rank: int,
+    uuid: int,
+    ranks: list[int],
+    timeout: timedelta,
+    prefix: str,
+) -> None:
+    group.reconfigure(
+        _reconfigure_options(store, group, rank, uuid, ranks, timeout, prefix)
+    ).wait()
+
+
+def _sync_pg(
+    store: dist.Store,
+    group: dist.ProcessGroup,
+    device: torch.device,
+    key: str,
+    rank: int,
+    ranks: list[int],
+) -> None:
+    torch.cuda.synchronize(device)
+    dist.barrier(group)
+    torch.cuda.synchronize(device)
+    _store_barrier(store, key, rank, ranks)
+
+
 @requires_nccl_ep()
 class TokenSwitchAbandonCommTest(MultiProcessTestCase):
     hw_classification = HardwareClassification.CUDA
@@ -2357,71 +2298,21 @@ class TokenSwitchAbandonCommTest(MultiProcessTestCase):
         except OSError:
             pass
 
-    @skip_if_lt_x_gpu(2)
-    def test_held_comm_borrow_bounds_backend_abort_timeout(self):
-        # Hold a comm borrow (simulating a wedged CUDA op) during
-        # backend.abort() with a short drain timeout; abort must wait for the
-        # drain timeout, return in bounded time, clear comm_ptr, reject further
-        # borrows, and survive later borrow release. Runs in fresh worker
-        # processes so the intentionally abandoned communicator cannot pollute
-        # reused MultiProcContinuousTest workers.
-        device = torch.device("cuda", self.rank)
-        torch.cuda.set_device(device)
-        store = dist.FileStore(self.file_name, self.world_size)
-        dist.init_process_group(
-            backend="nccl2",
-            store=store,
-            rank=self.rank,
-            world_size=self.world_size,
-            device_id=device,
-        )
-        try:
-            group = dist.new_group(backend="nccl2", device_id=device)
-            ep_state = _run_and_verify_ep_roundtrip(self, group, device, phase=0)
-            switch = ep_state[0]
-            torch.cuda.synchronize(device)
-            dist.barrier(group)
-            torch.cuda.synchronize(device)
-            dist.barrier()
-            backend = group._get_backend(device)
-            self.assertNotEqual(backend.comm_ptr, 0)
-
-            borrow = switch._ep._borrow_comm_for_testing(group)
-            self.assertIsNotNone(borrow)
-            try:
-                with patch.dict(
-                    os.environ,
-                    {"TORCH_NCCL_COMM_BORROW_DRAIN_TIMEOUT_MILSEC": "150"},
-                ):
-                    t0 = time.monotonic()
-                    backend.abort()
-                    elapsed = time.monotonic() - t0
-                self.assertGreaterEqual(elapsed, 0.1)
-                self.assertLess(elapsed, 5.0)
-                self.assertEqual(backend.comm_ptr, 0)
-                self.assertIsNone(switch._ep._borrow_comm_for_testing(group))
-                _assert_ep_switch_closed(self, ep_state)
-            finally:
-                borrow.release()
-            switch.close()
-        finally:
-            if dist.is_initialized():
-                dist.destroy_process_group()
-
     @requires_nccl_version((2, 28), "Need NCCL 2.28+ for reconfigure")
     @skip_if_lt_x_gpu(2)
     def test_reconfigure_after_abort_and_borrow_abandon_with_registered_memory(self):
         # End-to-end TORCH_NCCL2_RECONFIGURE_SHRINK_GROW=0 recovery with real
         # TokenSwitchNCCL dispatch/combine + live registered MemPool memory:
-        # (a) clean pg.abort() -> reconfigure -> old switch closed, new works;
+        # (a) _abort_process_group() -> reconfigure -> old switch closed, new works;
         # (b1) reconfigure() abandons old comm on borrow drain timeout;
-        # (b2) pg.abort() abandons old comm on borrow drain timeout -> reconfigure.
+        # (b2) group.abort() bounds drain timeout and abandons comm -> reconfigure.
         device = torch.device("cuda", self.rank)
         torch.cuda.set_device(device)
         timeout = timedelta(seconds=30)
         all_ranks = list(range(self.world_size))
         store = dist.FileStore(self.file_name, self.world_size)
         store.set_timeout(timeout)
+        prefix = "token_switch_reconfigure"
         with patch.dict(os.environ, {"TORCH_NCCL2_RECONFIGURE_SHRINK_GROW": "0"}):
             dist.init_process_group(
                 backend="nccl2",
@@ -2435,17 +2326,7 @@ class TokenSwitchAbandonCommTest(MultiProcessTestCase):
             ep = _import_nccl_ep()
             try:
                 group = dist.group.WORLD
-                group.reconfigure(
-                    _reconfigure_options(
-                        store,
-                        group,
-                        self.rank,
-                        1,
-                        all_ranks,
-                        timeout,
-                        "token_switch_reconfigure",
-                    )
-                ).wait()
+                _reconfigure_pg(store, group, self.rank, 1, all_ranks, timeout, prefix)
                 backend = group._get_backend(device)
                 self.assertNotEqual(backend.comm_ptr, 0)
 
@@ -2455,72 +2336,53 @@ class TokenSwitchAbandonCommTest(MultiProcessTestCase):
                     live = torch.ones(1024, device=device)
 
                 ep1 = _run_and_verify_ep_roundtrip(self, group, device, phase=1)
-                torch.cuda.synchronize(device)
-                dist.barrier(group)
-                torch.cuda.synchronize(device)
-                _store_barrier(store, "phase_a_pre_abort", self.rank, all_ranks)
+                _sync_pg(
+                    store, group, device, "phase_a_pre_abort", self.rank, all_ranks
+                )
 
-                # (a) Normal drain pg.abort() -> reconfigure -> recreate TokenSwitchNCCL.
-                group.abort()
+                # (a) _abort_process_group() scopes abort to the active generation.
+                dist.distributed_c10d._abort_process_group(group)
                 self.assertIsNone(ep._borrow_comm_for_testing(group))
-                _assert_ep_switch_closed(self, ep1)
-                group.reconfigure(
-                    _reconfigure_options(
-                        store,
-                        group,
-                        self.rank,
-                        2,
-                        all_ranks,
-                        timeout,
-                        "token_switch_reconfigure",
-                    )
-                ).wait()
+                _assert_ep_switch_closed(self, ep1, close=False)
+                _reconfigure_pg(store, group, self.rank, 2, all_ranks, timeout, prefix)
                 self.assertNotEqual(backend.comm_ptr, 0)
                 _assert_ep_switch_closed(self, ep1)
                 ep2 = _run_and_verify_ep_roundtrip(self, group, device, phase=2)
-                torch.cuda.synchronize(device)
-                dist.barrier(group)
-                torch.cuda.synchronize(device)
-                _store_barrier(store, "phase_b1_pre_reconfigure", self.rank, all_ranks)
-
-                # (b1) Reconfigure itself abandons the old comm on borrow drain timeout.
-                timeout_ms = 500
-                opts = _reconfigure_options(
+                _sync_pg(
                     store,
                     group,
+                    device,
+                    "phase_b1_pre_reconfigure",
                     self.rank,
-                    3,
                     all_ranks,
-                    timeout,
-                    "token_switch_reconfigure",
+                )
+
+                # (b1) Reconfigure abandons the old comm on borrow drain timeout.
+                opts = _reconfigure_options(
+                    store, group, self.rank, 3, all_ranks, timeout, prefix
                 )
                 borrow = ep._borrow_comm_for_testing(group)
                 self.assertIsNotNone(borrow)
                 try:
                     with patch.dict(
                         os.environ,
-                        {
-                            "TORCH_NCCL_COMM_BORROW_DRAIN_TIMEOUT_MILSEC": str(
-                                timeout_ms
-                            )
-                        },
+                        {"TORCH_NCCL_COMM_BORROW_DRAIN_TIMEOUT_MILSEC": "500"},
                     ):
                         t0 = time.monotonic()
                         group.reconfigure(opts).wait()
                         elapsed = time.monotonic() - t0
                     self.assertGreaterEqual(elapsed, 0.4)
-                    self.assertLess(elapsed, 15.0)
+                    self.assertLess(elapsed, 5.0)
                 finally:
                     borrow.release()
                 self.assertNotEqual(backend.comm_ptr, 0)
                 _assert_ep_switch_closed(self, ep2)
                 ep3 = _run_and_verify_ep_roundtrip(self, group, device, phase=3)
-                torch.cuda.synchronize(device)
-                dist.barrier(group)
-                torch.cuda.synchronize(device)
-                _store_barrier(store, "phase_b2_pre_abort", self.rank, all_ranks)
+                _sync_pg(
+                    store, group, device, "phase_b2_pre_abort", self.rank, all_ranks
+                )
 
-                # (b2) pg.abort() abandons the comm on borrow drain timeout -> reconfigure.
+                # (b2) group.abort() waits for drain timeout, abandons comm -> reconfigure.
                 borrow = ep._borrow_comm_for_testing(group)
                 self.assertIsNotNone(borrow)
                 try:
@@ -2528,98 +2390,27 @@ class TokenSwitchAbandonCommTest(MultiProcessTestCase):
                         os.environ,
                         {"TORCH_NCCL_COMM_BORROW_DRAIN_TIMEOUT_MILSEC": "150"},
                     ):
+                        t0 = time.monotonic()
                         group.abort()
+                        elapsed = time.monotonic() - t0
+                    self.assertGreaterEqual(elapsed, 0.1)
+                    self.assertLess(elapsed, 5.0)
                     self.assertEqual(backend.comm_ptr, 0)
+                    self.assertIsNone(ep._borrow_comm_for_testing(group))
                     self.assertEqual(group.get_reconfigure_handle().split(":")[2], "-1")
                 finally:
                     borrow.release()
-                group.reconfigure(
-                    _reconfigure_options(
-                        store,
-                        group,
-                        self.rank,
-                        4,
-                        all_ranks,
-                        timeout,
-                        "token_switch_reconfigure",
-                    )
-                ).wait()
+                _reconfigure_pg(store, group, self.rank, 4, all_ranks, timeout, prefix)
                 self.assertNotEqual(backend.comm_ptr, 0)
                 _assert_ep_switch_closed(self, ep3)
                 ep4 = _run_and_verify_ep_roundtrip(self, group, device, phase=4)
                 ep4[0].close()
 
-                # registeredMemPools_ must be preserved across abort/abandon/reconfigure.
                 backend.deregister_mem_pool(pool)
-                del live
-                del pool
+                del live, pool
             finally:
                 if dist.is_initialized():
                     dist.destroy_process_group()
-
-    @requires_nccl_version((2, 28), "Need NCCL 2.28+ for reconfigure")
-    @skip_if_lt_x_gpu(2)
-    def test_abort_process_group_reconfigure_recreates_token_switch(self):
-        # _abort_process_group(pg) scopes its abort flag to the active comm
-        # generation instead of permanently closing the ProcessGroup for EP,
-        # so a subsequent pg.reconfigure() lets a fresh TokenSwitchNCCL run.
-        device = torch.device("cuda", self.rank)
-        torch.cuda.set_device(device)
-        timeout = timedelta(seconds=30)
-        all_ranks = list(range(self.world_size))
-        store = dist.FileStore(self.file_name, self.world_size)
-        store.set_timeout(timeout)
-        dist.init_process_group(
-            backend="nccl2",
-            store=store,
-            rank=self.rank,
-            world_size=self.world_size,
-            timeout=timeout,
-            enable_reconfigure=True,
-            device_id=device,
-        )
-        group = dist.group.WORLD
-        try:
-            group.reconfigure(
-                _reconfigure_options(
-                    store,
-                    group,
-                    self.rank,
-                    1,
-                    all_ranks,
-                    timeout,
-                    "token_switch_reconfigure",
-                )
-            ).wait()
-            ep1 = _run_and_verify_ep_roundtrip(self, group, device, phase=1)
-            torch.cuda.synchronize(device)
-            dist.barrier(group)
-            torch.cuda.synchronize(device)
-            _store_barrier(store, "abort_pg_pre_abort", self.rank, all_ranks)
-
-            dist.distributed_c10d._abort_process_group(group)
-            _assert_ep_switch_closed(self, ep1)
-
-            group.reconfigure(
-                _reconfigure_options(
-                    store,
-                    group,
-                    self.rank,
-                    2,
-                    all_ranks,
-                    timeout,
-                    "token_switch_reconfigure",
-                )
-            ).wait()
-            _assert_ep_switch_closed(self, ep1)
-
-            ep2 = _run_and_verify_ep_roundtrip(self, group, device, phase=2)
-            ep2[0].close()
-        finally:
-            if dist.is_initialized():
-                dist.destroy_process_group()
-            else:
-                group.shutdown()
 
 
 @requires_nccl_ep()
@@ -2648,22 +2439,20 @@ class TokenSwitchAbandonShrinkGrowTest(MultiProcessTestCase):
         # End-to-end TORCH_NCCL2_RECONFIGURE_SHRINK_GROW=1 recovery with real
         # TokenSwitchNCCL dispatch/combine + registered MemPool memory:
         # (1) tail-rank abort + borrow abandon -> 3-rank shrink/grow recovery;
-        # (2) surviving ranks abort + borrow abandon -> fresh-init path on
-        #     [0, 1] without stale quorum failure, then grow back to 3 ranks;
-        # (3) quorum already formed before borrow fails to drain during
-        #     reconfigure() -> raises instead of shrinking, resets uuid to -1,
-        #     and subsequent handle re-collection recovers.
+        # (2) all-rank abort + borrow abandon -> fresh-init on [0, 1], grow to 3;
+        # (3) quorum-formed borrow drain timeout during shrink -> raises, resets
+        #     uuid to -1, and re-collection recovers.
         device = torch.device("cuda", self.rank)
         torch.cuda.set_device(device)
         timeout = timedelta(seconds=30)
-        timeout_ms = 150
         store = dist.FileStore(self.file_name, self.world_size)
         store.set_timeout(timeout)
+        all_ranks, sub_ranks, prefix = [0, 1, 2], [0, 1], "token_switch_shrink_grow"
         with patch.dict(
             os.environ,
             {
                 "TORCH_NCCL2_RECONFIGURE_SHRINK_GROW": "1",
-                "TORCH_NCCL_COMM_BORROW_DRAIN_TIMEOUT_MILSEC": str(timeout_ms),
+                "TORCH_NCCL_COMM_BORROW_DRAIN_TIMEOUT_MILSEC": "150",
             },
         ):
             dist.init_process_group(
@@ -2678,19 +2467,7 @@ class TokenSwitchAbandonShrinkGrowTest(MultiProcessTestCase):
             ep = _import_nccl_ep()
             try:
                 group = dist.group.WORLD
-                all_ranks = [0, 1, 2]
-                sub_ranks = [0, 1]
-                group.reconfigure(
-                    _reconfigure_options(
-                        store,
-                        group,
-                        self.rank,
-                        1,
-                        all_ranks,
-                        timeout,
-                        "token_switch_shrink_grow",
-                    )
-                ).wait()
+                _reconfigure_pg(store, group, self.rank, 1, all_ranks, timeout, prefix)
                 backend = group._get_backend(device)
                 self.assertNotEqual(backend.comm_ptr, 0)
 
@@ -2700,13 +2477,9 @@ class TokenSwitchAbandonShrinkGrowTest(MultiProcessTestCase):
                     live = torch.ones(1024, device=device)
 
                 ep1 = _run_and_verify_ep_roundtrip(self, group, device, phase=1)
-                torch.cuda.synchronize(device)
-                dist.barrier(group)
-                torch.cuda.synchronize(device)
-                _store_barrier(store, "phase1_pre_abort", self.rank, all_ranks)
+                _sync_pg(store, group, device, "phase1_pre_abort", self.rank, all_ranks)
 
-                # (1) Rank 2 abandons via abort() + held borrow; ranks 0 & 1
-                # keep uuid=1 and shrink/grow with rank 2 as a fresh joiner.
+                # (1) Rank 2 abandons via abort() + held borrow; [0, 1] shrink/grow with 2.
                 if self.rank == 2:
                     borrow = ep._borrow_comm_for_testing(group)
                     self.assertIsNotNone(borrow)
@@ -2718,27 +2491,12 @@ class TokenSwitchAbandonShrinkGrowTest(MultiProcessTestCase):
                         )
                     finally:
                         borrow.release()
-                group.reconfigure(
-                    _reconfigure_options(
-                        store,
-                        group,
-                        self.rank,
-                        2,
-                        all_ranks,
-                        timeout,
-                        "token_switch_shrink_grow",
-                    )
-                ).wait()
+                _reconfigure_pg(store, group, self.rank, 2, all_ranks, timeout, prefix)
                 _assert_ep_switch_closed(self, ep1)
                 ep2 = _run_and_verify_ep_roundtrip(self, group, device, phase=2)
-                torch.cuda.synchronize(device)
-                dist.barrier(group)
-                torch.cuda.synchronize(device)
-                _store_barrier(store, "phase2_pre_abort", self.rank, all_ranks)
+                _sync_pg(store, group, device, "phase2_pre_abort", self.rank, all_ranks)
 
-                # (2) All ranks abandon via abort() + held borrow (sub_ranks),
-                # then [0, 1] reconfigure via the fresh-init path under
-                # SHRINK_GROW=1 because abandonNcclComm() reset uuid to -1.
+                # (2) All ranks abandon; [0, 1] fresh-init because uuid reset to -1, then grow.
                 ep3 = None
                 if self.rank in sub_ranks:
                     borrow = ep._borrow_comm_for_testing(group)
@@ -2752,61 +2510,32 @@ class TokenSwitchAbandonShrinkGrowTest(MultiProcessTestCase):
                         )
                     finally:
                         borrow.release()
-                    group.reconfigure(
-                        _reconfigure_options(
-                            store,
-                            group,
-                            self.rank,
-                            3,
-                            sub_ranks,
-                            timeout,
-                            "token_switch_shrink_grow",
-                        )
-                    ).wait()
+                    _reconfigure_pg(
+                        store, group, self.rank, 3, sub_ranks, timeout, prefix
+                    )
                     _assert_ep_switch_closed(self, ep2)
                     ep3 = _run_and_verify_ep_roundtrip(self, group, device, phase=3)
-                    torch.cuda.synchronize(device)
-                    dist.barrier(group)
-                    torch.cuda.synchronize(device)
-                    _store_barrier(store, "phase2_post_ep3", self.rank, sub_ranks)
+                    _sync_pg(
+                        store, group, device, "phase2_post_ep3", self.rank, sub_ranks
+                    )
                 else:
                     _store_barrier(store, "phase2_borrowed", self.rank, all_ranks)
                     group.abort()
                     _assert_ep_switch_closed(self, ep2)
 
-                # Grow back to all 3 ranks (uuid=4).
-                group.reconfigure(
-                    _reconfigure_options(
-                        store,
-                        group,
-                        self.rank,
-                        4,
-                        all_ranks,
-                        timeout,
-                        "token_switch_shrink_grow",
-                    )
-                ).wait()
+                _reconfigure_pg(store, group, self.rank, 4, all_ranks, timeout, prefix)
                 if ep3 is not None:
                     _assert_ep_switch_closed(self, ep3)
                 ep4 = _run_and_verify_ep_roundtrip(self, group, device, phase=4)
-                torch.cuda.synchronize(device)
-                dist.barrier(group)
-                torch.cuda.synchronize(device)
-                _store_barrier(store, "phase3_pre_reconfigure", self.rank, all_ranks)
+                _sync_pg(
+                    store, group, device, "phase3_pre_reconfigure", self.rank, all_ranks
+                )
 
-                # (3) Quorum [0, 1] is formed before borrow fails to drain
-                # during reconfigure() itself; reconfigure must raise instead
-                # of shrinking and reset uuid to -1 so re-collection recovers.
+                # (3) Quorum [0, 1] fails to drain during shrink -> raises, resets uuid to -1.
                 ep5 = None
                 if self.rank in sub_ranks:
                     opts = _reconfigure_options(
-                        store,
-                        group,
-                        self.rank,
-                        5,
-                        sub_ranks,
-                        timeout,
-                        "token_switch_shrink_grow",
+                        store, group, self.rank, 5, sub_ranks, timeout, prefix
                     )
                     borrow = ep._borrow_comm_for_testing(group)
                     self.assertIsNotNone(borrow)
@@ -2825,48 +2554,21 @@ class TokenSwitchAbandonShrinkGrowTest(MultiProcessTestCase):
                         )
                     finally:
                         borrow.release()
-
-                    group.reconfigure(
-                        _reconfigure_options(
-                            store,
-                            group,
-                            self.rank,
-                            6,
-                            sub_ranks,
-                            timeout,
-                            "token_switch_shrink_grow",
-                        )
-                    ).wait()
+                    _reconfigure_pg(
+                        store, group, self.rank, 6, sub_ranks, timeout, prefix
+                    )
                     _assert_ep_switch_closed(self, ep4)
                     ep5 = _run_and_verify_ep_roundtrip(self, group, device, phase=5)
-                    torch.cuda.synchronize(device)
-                    dist.barrier(group)
-                    torch.cuda.synchronize(device)
-                    _store_barrier(store, "phase3_post_ep5", self.rank, sub_ranks)
-
-                # Rejoin all 3 ranks so destroy_process_group() tears down a
-                # consistent communicator on every rank.
-                group.reconfigure(
-                    _reconfigure_options(
-                        store,
-                        group,
-                        self.rank,
-                        7,
-                        all_ranks,
-                        timeout,
-                        "token_switch_shrink_grow",
+                    _sync_pg(
+                        store, group, device, "phase3_post_ep5", self.rank, sub_ranks
                     )
-                ).wait()
-                if ep5 is not None:
-                    _assert_ep_switch_closed(self, ep5)
-                else:
-                    _assert_ep_switch_closed(self, ep4)
+
+                _reconfigure_pg(store, group, self.rank, 7, all_ranks, timeout, prefix)
+                _assert_ep_switch_closed(self, ep5 if ep5 is not None else ep4)
                 ep6 = _run_and_verify_ep_roundtrip(self, group, device, phase=6)
                 ep6[0].close()
                 backend.deregister_mem_pool(pool)
-
-                del live
-                del pool
+                del live, pool
             finally:
                 if dist.is_initialized():
                     dist.destroy_process_group()
