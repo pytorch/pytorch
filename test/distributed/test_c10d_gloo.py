@@ -362,7 +362,7 @@ class ProcessGroupGlooTest(MultiProcessTestCase):
         output = torch.empty(chunk_size, dtype=torch.float32)
 
         with self.assertRaisesRegex(
-            RuntimeError, "non-strided layouts, including sparse"
+            RuntimeError, "non-strided input or output layouts, including sparse"
         ):
             pg.reduce_scatter_single(output, input).wait()
 
@@ -391,7 +391,7 @@ class ProcessGroupGlooTest(MultiProcessTestCase):
         output = torch.empty(chunk_size, dtype=torch.float32)
 
         with self.assertRaisesRegex(
-            RuntimeError, "non-strided layouts, including sparse"
+            RuntimeError, "non-strided input or output layouts, including sparse"
         ):
             pg.reduce_scatter_single_coalesced([output], [input]).wait()
 
@@ -421,9 +421,127 @@ class ProcessGroupGlooTest(MultiProcessTestCase):
         output = torch.empty(chunk_size, dtype=torch.float32)
 
         with self.assertRaisesRegex(
-            RuntimeError, "non-strided layouts, including sparse"
+            RuntimeError, "non-strided input or output layouts, including sparse"
         ):
             pg.reduce_scatter([output], [inputs]).wait()
+
+    @requires_gloo()
+    def test_reduce_scatter_single_sparse_output_rejected(self):
+        store = c10d.FileStore(self.file_name, self.world_size)
+        opts = self.opts(group_name="sparse-single-output-reject")
+        pg = self._create_process_group_gloo(store, self.rank, self.world_size, opts)
+
+        ws = self.world_size
+        chunk_size = 3
+        input = (
+            torch.arange(ws * chunk_size, dtype=torch.float32)
+            + 10 * self.rank
+        )
+        values = torch.arange(chunk_size, dtype=torch.float32)
+        indices = torch.arange(chunk_size).unsqueeze(0)
+        output = (
+            torch.sparse_coo_tensor(
+                indices,
+                values,
+                (chunk_size,),
+                dtype=torch.float32,
+            )
+            if self.rank == 0
+            else torch.empty(chunk_size, dtype=torch.float32)
+        )
+
+        with self.assertRaisesRegex(
+            RuntimeError, "non-strided input or output layouts, including sparse"
+        ):
+            pg.reduce_scatter_single(output, input).wait()
+
+    @requires_gloo()
+    def test_reduce_scatter_single_coalesced_sparse_output_rejected(self):
+        store = c10d.FileStore(self.file_name, self.world_size)
+        opts = self.opts(group_name="sparse-coalesced-output-reject")
+        pg = self._create_process_group_gloo(store, self.rank, self.world_size, opts)
+
+        ws = self.world_size
+        chunk_size = 3
+        input = (
+            torch.arange(ws * chunk_size, dtype=torch.float32)
+            + 10 * self.rank
+        )
+        values = torch.arange(chunk_size, dtype=torch.float32)
+        indices = torch.arange(chunk_size).unsqueeze(0)
+        output = (
+            torch.sparse_coo_tensor(
+                indices,
+                values,
+                (chunk_size,),
+                dtype=torch.float32,
+            )
+            if self.rank == 0
+            else torch.empty(chunk_size, dtype=torch.float32)
+        )
+
+        with self.assertRaisesRegex(
+            RuntimeError, "non-strided input or output layouts, including sparse"
+        ):
+            pg.reduce_scatter_single_coalesced([output], [input]).wait()
+
+    @requires_gloo()
+    def test_reduce_scatter_list_sparse_output_rejected(self):
+        store = c10d.FileStore(self.file_name, self.world_size)
+        opts = self.opts(group_name="sparse-list-output-reject")
+        pg = self._create_process_group_gloo(store, self.rank, self.world_size, opts)
+
+        ws = self.world_size
+        chunk_size = 3
+        inputs = [
+            torch.arange(chunk_size, dtype=torch.float32) + 10 * self.rank
+            for _ in range(ws)
+        ]
+        values = torch.arange(chunk_size, dtype=torch.float32)
+        indices = torch.arange(chunk_size).unsqueeze(0)
+        output = (
+            torch.sparse_coo_tensor(
+                indices,
+                values,
+                (chunk_size,),
+                dtype=torch.float32,
+            )
+            if self.rank == 0
+            else torch.empty(chunk_size, dtype=torch.float32)
+        )
+
+        with self.assertRaisesRegex(
+            RuntimeError, "non-strided input or output layouts, including sparse"
+        ):
+            pg.reduce_scatter([output], [inputs]).wait()
+
+    @requires_gloo()
+    def test_reduce_scatter_single_scalar_output_rejected(self):
+        store = c10d.FileStore(self.file_name, self.world_size)
+        opts = self.opts(group_name="scalar-single-reject")
+        pg = self._create_process_group_gloo(store, self.rank, self.world_size, opts)
+
+        input = torch.arange(self.world_size, dtype=torch.float32)
+        output = torch.scalar_tensor(0.0, dtype=torch.float32)
+
+        with self.assertRaisesRegex(
+            RuntimeError, "requires an output with dimension 0"
+        ):
+            pg.reduce_scatter_single(output, input).wait()
+
+    @requires_gloo()
+    def test_reduce_scatter_single_coalesced_scalar_output_rejected(self):
+        store = c10d.FileStore(self.file_name, self.world_size)
+        opts = self.opts(group_name="scalar-coalesced-reject")
+        pg = self._create_process_group_gloo(store, self.rank, self.world_size, opts)
+
+        input = torch.arange(self.world_size, dtype=torch.float32)
+        output = torch.scalar_tensor(0.0, dtype=torch.float32)
+
+        with self.assertRaisesRegex(
+            RuntimeError, "requires an output with dimension 0"
+        ):
+            pg.reduce_scatter_single_coalesced([output], [input]).wait()
 
     @requires_gloo()
     def test_multi_device_constructor(self):

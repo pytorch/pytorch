@@ -417,9 +417,13 @@ class AsyncReduceScatterWork : public ProcessGroupGloo::AsyncWork {
         mode(mode),
         tags(std::move(tags)),
         seq(seq) {
-    for (const auto& input : this->inputs) {
-      localUnsupportedInput =
-          localUnsupportedInput || input.layout() != at::kStrided;
+    for (const auto& tensor : this->inputs) {
+      localUnsupportedLayout =
+          localUnsupportedLayout || tensor.layout() != at::kStrided;
+    }
+    for (const auto& tensor : this->outputs) {
+      localUnsupportedLayout =
+          localUnsupportedLayout || tensor.layout() != at::kStrided;
     }
   }
 
@@ -434,10 +438,10 @@ class AsyncReduceScatterWork : public ProcessGroupGloo::AsyncWork {
   void run() override {
     const auto useNative =
         context_->size == 1 ? localEligible : agreeOnNativePath();
-    if (unsupportedInputPresent()) {
+    if (unsupportedLayoutPresent()) {
       TORCH_CHECK(
           false,
-          "reduce_scatter does not support non-strided layouts, including sparse");
+          "reduce_scatter does not support non-strided input or output layouts, including sparse");
     }
     if (useNative) {
       auto nativeInputs = mode == Mode::List
@@ -486,7 +490,7 @@ class AsyncReduceScatterWork : public ProcessGroupGloo::AsyncWork {
     auto flags =
         at::empty({2}, at::TensorOptions().dtype(at::kLong).device(at::kCPU));
     flags[0] = localEligible ? 1 : 0;
-    flags[1] = localUnsupportedInput ? 1 : 0;
+    flags[1] = localUnsupportedLayout ? 1 : 0;
 
     gloo::AllreduceOptions preflight(context_);
     preflight.setTag(tags[0]);
@@ -498,13 +502,13 @@ class AsyncReduceScatterWork : public ProcessGroupGloo::AsyncWork {
     ::gloo::allreduce(preflight);
 
     if (*flags[1].data_ptr<int64_t>() > 0) {
-      unsupportedInputPresent_ = true;
+      unsupportedLayoutPresent_ = true;
     }
     return *flags[0].data_ptr<int64_t>() == context_->size;
   }
 
-  bool unsupportedInputPresent() const {
-    return localUnsupportedInput || unsupportedInputPresent_;
+  bool unsupportedLayoutPresent() const {
+    return localUnsupportedLayout || unsupportedLayoutPresent_;
   }
 
   void runFallbackAllreduce(at::Tensor& tensor, uint32_t allreduceTag) {
@@ -676,8 +680,8 @@ class AsyncReduceScatterWork : public ProcessGroupGloo::AsyncWork {
   const uint64_t seq;
   std::vector<at::Tensor> algorithmInputs;
   std::vector<bool> inputIsComplex;
-  bool localUnsupportedInput = false;
-  bool unsupportedInputPresent_ = false;
+  bool localUnsupportedLayout = false;
+  bool unsupportedLayoutPresent_ = false;
 };
 
 class AsyncSparseAllreduceWork : public ProcessGroupGloo::AsyncWork {

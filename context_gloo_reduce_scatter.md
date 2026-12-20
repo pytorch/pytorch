@@ -43,15 +43,16 @@ Additional hardening includes a named `kReduceScatterSlotPrefix`, input cloning 
 asynchronous immutability, complex SUM/AVG support, and fallback behavior for unsupported
 CPU layouts, empty tensors, CUDA tensors, and mixed-shape list inputs.
 
-All reduce-scatter entry points intentionally reject sparse or other non-strided inputs
-after a collective eligibility agreement. This is an explicit policy choice because
-silently densifying a sparse tensor could turn a compact representation into a very large
-dense tensor and unexpectedly exhaust memory.
+All reduce-scatter entry points intentionally reject sparse or other non-strided input or
+output tensors after a collective eligibility agreement. This is an explicit policy choice
+because silently densifying a sparse tensor could turn a compact representation into a
+very large dense tensor and unexpectedly exhaust memory. Single-tensor and coalesced
+reduce-scatter also require an output with dimension 0.
 
 ## Validation
 
 - `test/distributed/test_c10d_gloo.py -k test_reduce_scatter`
-- Result: 40 tests passed in 136.075 seconds.
+- Result: 50 tests passed in 147.112 seconds.
 - Coverage includes single-tensor, list, coalesced, multidimensional, segmented,
   concurrent, low-precision, complex SUM/AVG, reduction-op, bitwise, non-power-of-two,
   two-rank, and timeout/error paths.
