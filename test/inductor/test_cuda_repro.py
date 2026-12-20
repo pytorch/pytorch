@@ -762,6 +762,105 @@ class CudaReproTests(TestCase):
             ms_eager = benchmarker.benchmark_gpu(lambda: max(x))
             print(f"compile {ms_c=:.03f}, eager {ms_eager=:.03f}")
 
+    @unittest.skipUnless(device_type == "cuda" and not TEST_WITH_ROCM, "NVIDIA CUDA")
+    def test_amax_backward_affine_unique_winner(self):
+        def fn(x, y):
+            # The second reduction shares a product with the maximum.
+            a = 0.45 * x
+            return (a + 2.6 * y).amax(-1).sum(), a.sum(-1)
+
+        compiled = torch.compile(fn, fullgraph=True, dynamic=False)
+        rows = torch.arange(4, device=self.device)
+        # Exercise different tiles and offsets, including a width that
+        # can split the reduction across kernels.
+        cases = [(6000, i) for i in (0, 2052, 4104, 12)] + [(12000, 0)]
+        for width, start in cases:
+            with self.subTest(width=width, start=start):
+                cols = start + rows
+                x = torch.full(
+                    (4, width), -4.0, dtype=torch.float32, device=self.device
+                )
+                y = x.clone()
+                # FMA changes the low bits of the score, but the winner
+                # stays near 0.05 and every other score is near -12.2.
+                x[rows, cols] = 29
+                y[rows, cols] = -5
+                expected = torch.zeros_like(x)
+                expected[rows, cols] = 0.45
+                loss, _ = compiled(x.requires_grad_(), y)
+                (grad,) = torch.autograd.grad(loss, x)
+                self.assertEqual(grad, expected, atol=0, rtol=0)
+
+    @unittest.skipUnless(device_type == "cuda" and not TEST_WITH_ROCM, "NVIDIA CUDA")
+    def test_amax_shared_product_mask(self):
+        def fn(x, y):
+            a = 0.45 * x
+            z = a + 2.6 * y
+            m = z.amax(-1).view(2, 2).reshape(4, 1)
+            return z == m, a.sum(-1)
+
+        x = torch.full((4, 6000), -4.0, dtype=torch.float32, device=self.device)
+        y = x.clone()
+        x[:, 0], y[:, 0] = 29, -5
+        mask, _ = torch.compile(fn, fullgraph=True, dynamic=False)(x, y)
+        self.assertEqual(mask, x == 29)
+
+    @unittest.skipUnless(device_type == "cuda" and not TEST_WITH_ROCM, "NVIDIA CUDA")
+    def test_amax_shared_product_small_values(self):
+        def fn(x, y):
+            a = 0.45 * x
+            z = a + 2.6 * y
+            return z == z.amax(-1, keepdim=True), a.sum(-1), torch.signbit(a)
+
+        x = torch.zeros((4, 6000), dtype=torch.float32, device=self.device)
+        x[:, 0] = torch.finfo(torch.float32).tiny
+        x[:, 1] = -0.0
+        mask, sums, signs = torch.compile(fn, fullgraph=True, dynamic=False)(
+            x, torch.zeros_like(x)
+        )
+        self.assertEqual(mask, x > 0)
+        self.assertEqual(sums, 0.45 * x[:, 0], atol=0, rtol=0)
+        self.assertEqual(signs, torch.signbit(x))
+
+    @unittest.skipUnless(device_type == "cuda" and not TEST_WITH_ROCM, "NVIDIA CUDA")
+    def test_amax_shared_input_independent_product(self):
+        def fn(x, y, v):
+            a = 0.45 * x
+            z = a + 2.6 * y
+            return z == z.amax(-1, keepdim=True), a.sum(-1), (0.7 * x + v).amax(-1)
+
+        x = torch.full((4, 6000), -4.0, dtype=torch.float32, device=self.device)
+        y = x.clone()
+        x[:, 0], y[:, 0] = 29, -5
+        mask, _, _ = torch.compile(fn, fullgraph=True, dynamic=False)(
+            x, y, torch.full_like(x, -20.0)
+        )
+        self.assertEqual(mask, x == 29)
+
+    @unittest.skipUnless(device_type == "cuda" and not TEST_WITH_ROCM, "NVIDIA CUDA")
+    def test_amax_shared_product_promoted(self):
+        def fn(x, y, cast):
+            a, b = 0.45 * x, 2.6 * y
+            z = a.float() + b.float() if cast else a + b
+            m = z.amax(-1, keepdim=True)
+            return (z == m if cast else m.sum()), a.sum(-1)
+
+        compiled = torch.compile(fn, fullgraph=True, dynamic=False)
+        dtypes = [torch.float16]
+        if torch.cuda.is_bf16_supported(including_emulation=False):
+            dtypes.append(torch.bfloat16)
+        for dtype in dtypes:
+            x = torch.full((4, 6000), -4.0, dtype=dtype, device=self.device)
+            y = x.clone()
+            x[:, 0], y[:, 0] = 29, -5
+            mask, _ = compiled(x, y, True)
+            self.assertEqual(mask, x == 29)
+            loss, _ = compiled(x.requires_grad_(), y, False)
+            (grad,) = torch.autograd.grad(loss, x)
+            expected = torch.zeros_like(x)
+            expected[:, 0] = 0.45
+            self.assertEqual(grad, expected, atol=0, rtol=0)
+
     def test_split_reduction_transposed(self):
         x = torch.randn(4096, 8192, dtype=torch.bfloat16, device=device_type)
         x = x.t().contiguous().t()
