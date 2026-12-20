@@ -7682,6 +7682,15 @@ def sample_inputs_cutedsl_quantize_tensor(op_info, device, dtype, requires_grad,
     yield SampleInput(input, kwargs={**recipe, "swizzle_type": F.SwizzleType.SWIZZLE_32_4_4,
                                      "scaling_type_use_square_block_size": True})
 
+    scale = input.float().abs().amax() / (6 * 448)
+    yield SampleInput(input, kwargs={
+        **recipe,
+        "qdata_dtype": torch.float4_e2m1fn_x2,
+        "scaling_algorithm": F.ScalingAlgorithm.NVFP4_E4M3_RN,
+        "scaling_type": F.ScalingType.BlockWise1x16,
+        "precalculated_scale": [scale],
+    })
+
 
 def sample_inputs_cutedsl_quantize_tensor_dual(op_info, device, dtype, requires_grad, **kwargs_unused):
     from torch.nn import functional as F
@@ -7696,6 +7705,16 @@ def sample_inputs_cutedsl_quantize_tensor_dual(op_info, device, dtype, requires_
     }
     yield SampleInput(input, kwargs=recipe)
     yield SampleInput(input, kwargs={**recipe, "qdata_dtype": torch.float4_e2m1fn_x2})
+
+    scale = input.float().abs().amax() / (6 * 448)
+    yield SampleInput(input, kwargs={
+        "dim": (-2, -1),
+        "qdata_dtype": torch.float4_e2m1fn_x2,
+        "scaling_algorithm": F.ScalingAlgorithm.NVFP4_E4M3_RN,
+        "scaling_type": F.ScalingType.BlockWise1x16,
+        "swizzle_type": F.SwizzleType.SWIZZLE_32_4_4,
+        "precalculated_scale": ([scale], [scale * 2]),
+    })
 
 
 def _cutedsl_linear_cross_entropy_eligible(sample):
@@ -12867,10 +12886,6 @@ op_db: list[OpInfo] = [
                     supports_fwgrad_bwgrad=True,
                     rhs_make_tensor_kwargs=dict(exclude_zero=False),
                     skips=(
-                        DecorateInfo(unittest.expectedFailure,
-                                     'TestBinaryUfuncsDevice',
-                                     'test_type_promotion',
-                                     device_type='xpu'),
                         # dispatch to lazy test failed
                         DecorateInfo(unittest.expectedFailure, 'TestLazyOpInfoDevice', 'test_dispatched_to_lazy'),
                         # test error disabled since rhs non-tensor python scalar is supported
@@ -12885,10 +12900,6 @@ op_db: list[OpInfo] = [
                     supports_fwgrad_bwgrad=True,
                     rhs_make_tensor_kwargs=dict(exclude_zero=False),
                     skips=(
-                        DecorateInfo(unittest.expectedFailure,
-                                     'TestBinaryUfuncsDevice',
-                                     'test_type_promotion',
-                                     device_type='xpu'),
                         # dispatch to lazy test failed
                         DecorateInfo(unittest.expectedFailure, 'TestLazyOpInfoDevice', 'test_dispatched_to_lazy'),
                         # test error disabled since rhs non-tensor python scalar is supported
@@ -15363,7 +15374,6 @@ op_db: list[OpInfo] = [
         skips=(
             # Incorrectly attempts to use a scalar for the second argument
             DecorateInfo(unittest.expectedFailure, 'TestJit', 'test_jit_alias_remapping'),
-            DecorateInfo(unittest.expectedFailure, 'TestBinaryUfuncsDevice', 'test_type_promotion', device_type='xpu'),
         )),
     BinaryUfuncInfo(
         'maximum',
@@ -15372,10 +15382,7 @@ op_db: list[OpInfo] = [
         supports_forward_ad=True,
         supports_fwgrad_bwgrad=True,
         ref=np.maximum,
-        supports_rhs_python_scalar=False,
-        skips=(
-            DecorateInfo(unittest.expectedFailure, 'TestBinaryUfuncsDevice', 'test_type_promotion', device_type='xpu'),
-        )),
+        supports_rhs_python_scalar=False),
     BinaryUfuncInfo(
         'min',
         aliases=('minimum',),
@@ -15390,10 +15397,6 @@ op_db: list[OpInfo] = [
         skips=(
             # Incorrectly attempts to use a scalar for the second argument
             DecorateInfo(unittest.expectedFailure, 'TestJit', 'test_jit_alias_remapping'),
-            DecorateInfo(unittest.expectedFailure,
-                         'TestBinaryUfuncsDevice',
-                         'test_type_promotion',
-                         device_type='xpu'),
         )),
     BinaryUfuncInfo(
         'minimum',
@@ -15403,12 +15406,6 @@ op_db: list[OpInfo] = [
         supports_fwgrad_bwgrad=True,
         ref=np.minimum,
         supports_rhs_python_scalar=False,
-        skips=(
-            DecorateInfo(unittest.expectedFailure,
-                         'TestBinaryUfuncsDevice',
-                         'test_type_promotion',
-                         device_type='xpu'),
-        ),
     ),
     BinaryUfuncInfo('logical_and',
                     ref=np.logical_and,
