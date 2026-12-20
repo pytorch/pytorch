@@ -91,7 +91,12 @@ from .functions import (
     UserFunctionVariable,
     UserMethodVariable,
 )
-from .object_protocol import mro_attr_source, python_constant_repr_impl
+from .object_protocol import (
+    guard_mro_absent,
+    mro_attr_source,
+    mro_lookup,
+    python_constant_repr_impl,
+)
 from .user_defined import (
     call_random_fn,
     is_standard_delattr,
@@ -223,16 +228,27 @@ class SuperVariable(VariableTracker):
         # pyrefly: ignore [unbound-name]
         for index in range(start_index, len(search_mro)):
             # Don't call getattr, just check the __dict__ of the class
-            if resolved_getattr := search_mro[index].__dict__.get(name, NO_SUCH_SUBOBJ):
-                if resolved_getattr is not NO_SUCH_SUBOBJ:
-                    # Equivalent of something like type(L['self']).__mro__[1].attr_name
-                    if type_to_use_source:
-                        source = AttrSource(
-                            GetItemSource(TypeMROSource(type_to_use_source), index),
-                            name,
-                        )
-                    return resolved_getattr, source
+            resolved_getattr = search_mro[index].__dict__.get(name, NO_SUCH_SUBOBJ)
+            if resolved_getattr is not NO_SUCH_SUBOBJ:
+                # Equivalent of something like type(L['self']).__mro__[1].attr_name
+                if type_to_use_source:
+                    source = AttrSource(
+                        GetItemSource(TypeMROSource(type_to_use_source), index),
+                        name,
+                    )
+                return resolved_getattr, source
 
+        if mro_lookup(super, name) is NO_SUCH_SUBOBJ:
+            # super_getattro falls back to PyObject_GenericGetAttr on the super
+            # object, which has no such attribute either.
+            if type_to_use_source:
+                stop = len(search_mro)
+                guard_mro_absent(
+                    tx, type_to_use, type_to_use_source, name, stop, start_index
+                )
+            msg = f"'super' object has no attribute '{name}'"
+            kwargs = {"name": variables.ConstantVariable.create(name)}
+            raise_observed_exception(AttributeError, tx, args=[msg], kwargs=kwargs)
         unimplemented(
             gb_type="Unable to resolve super getattr",
             context="",
