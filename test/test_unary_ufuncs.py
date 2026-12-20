@@ -30,6 +30,7 @@ from torch.testing._internal.common_dtype import (
     complex_types,
     float8_types_and,
     floating_and_complex_types_and,
+    floating_types,
     floating_types_and,
     get_all_math_dtypes,
     integral_types_and,
@@ -1116,6 +1117,29 @@ class TestUnaryUfuncs(TestCase):
         expected = g * (1 - y) * y if op == "sigmoid" else g * (1 - y * y)
         actual = getattr(torch.ops.aten, f"{op}_backward")(grad, out)
         self.assertEqual(actual, expected.to(dtype), atol=0, rtol=0)
+
+    @dtypes(*floating_types())
+    def test_tanh_backward_layout_invariance(self, device, dtype):
+        # Contiguous vectorized, scalar tail, unaligned unrolled, and
+        # non-contiguous paths should all produce bitwise-identical results.
+        # Restricted to float32/float64: half/bf16 squares are exact in float
+        # opmath (so FMA contraction cannot differ), and ROCm's strided vs
+        # vectorized fp16 paths have a pre-existing 1-ULP difference.
+        grad = torch.randn(32, 257, device=device, dtype=dtype)
+        out = torch.tanh(torch.randn(32, 257, device=device, dtype=dtype))
+
+        grad_nc, out_nc = grad[:, :256], out[:, :256]
+        res_nc = torch.ops.aten.tanh_backward(grad_nc, out_nc)
+        res_c = torch.ops.aten.tanh_backward(grad_nc.contiguous(), out_nc.contiguous())
+        res_row = torch.ops.aten.tanh_backward(grad_nc[:1], out_nc[:1])
+        self.assertEqual(res_nc, res_c, atol=0, rtol=0)
+        self.assertEqual(res_nc[:1], res_row, atol=0, rtol=0)
+
+        grad_1d = grad.reshape(-1)
+        out_1d = out.reshape(-1)
+        res_aligned = torch.ops.aten.tanh_backward(grad_1d, out_1d)
+        res_unaligned = torch.ops.aten.tanh_backward(grad_1d[1:], out_1d[1:])
+        self.assertEqual(res_unaligned, res_aligned[1:], atol=0, rtol=0)
 
     @skipIfNoSciPy
     @dtypes(torch.float, torch.double)

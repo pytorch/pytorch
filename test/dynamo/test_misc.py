@@ -2226,6 +2226,98 @@ not ___dict_contains('cccccccc', G['sys'].modules)""",
         with self.assertRaises(ValueError):
             opt([])
 
+    def test_min_max_incomparable_constants_type_error(self):
+        cases = {
+            "max": lambda: max(1, "a"),
+            "min": lambda: min(1, "a"),
+            "max_iterable": lambda: max([1, "a"]),
+            "min_three": lambda: min(3, 1, None),
+        }
+        for name, case in cases.items():
+
+            def fn(x, case=case):
+                try:
+                    return case()
+                except TypeError as e:
+                    return str(e)
+
+            with self.subTest(name):
+                opt = torch.compile(fn, backend="eager", fullgraph=True)
+                self.assertEqual(opt(torch.zeros(1)), fn(None))
+
+    def test_min_max_rich_comparison(self):
+        # builtin_min_max compares each item (or its key) against the best so
+        # far with item > best for max and item < best for min, so an object
+        # defining only one comparison, or only the reflected one, works.
+        class Gt:
+            def __init__(self, v):
+                self.v = v
+
+            def __gt__(self, other):
+                return self.v > other.v
+
+        class Lt:
+            def __init__(self, v):
+                self.v = v
+
+            def __lt__(self, other):
+                return self.v < other.v
+
+        class LtRaises(Gt):
+            def __lt__(self, other):
+                raise KeyError("__lt__")
+
+        class NoCompare:
+            pass
+
+        cases = {
+            "max_gt": lambda: max(Gt(1), Gt(3), Gt(2)).v,
+            "min_lt": lambda: min([Lt(2), Lt(1), Lt(3)]).v,
+            "max_reflected": lambda: max(Lt(1), Lt(3)).v,
+            "min_reflected": lambda: min(Gt(2), Gt(1)).v,
+            "max_key_uses_gt": lambda: max(
+                [LtRaises(1), LtRaises(3)], key=lambda o: o
+            ).v,
+            "min_uses_lt": lambda: min(LtRaises(1), LtRaises(3)).v,
+            "tuples": lambda: (max([(1, 2), (1, 3)]), min([[2], [1, 5]])),
+            "no_compare": lambda: max(NoCompare(), NoCompare()),
+        }
+        for name, case in cases.items():
+
+            def fn(x, case=case):
+                try:
+                    return case()
+                except (KeyError, TypeError) as e:
+                    return type(e), str(e)
+
+            with self.subTest(name):
+                torch._dynamo.reset()
+                opt = torch.compile(fn, backend="eager", fullgraph=True)
+                self.assertEqual(opt(torch.zeros(1)), fn(None))
+
+    def test_constant_folded_class_call_raises_observed_exception(self):
+        class Color(enum.Enum):
+            RED = 1
+
+        cases = {
+            "enum": lambda: Color(3),
+            "finfo": lambda: torch.finfo(torch.int32),
+            "iinfo": lambda: torch.iinfo(torch.float32),
+            "device": lambda: torch.device("not_a_device"),
+            "size": lambda: torch.Size([1.5]),
+        }
+        for name, case in cases.items():
+
+            def fn(x, case=case):
+                try:
+                    return case()
+                except Exception as e:
+                    return type(e), str(e)
+
+            with self.subTest(name):
+                opt = torch.compile(fn, backend="eager", fullgraph=True)
+                self.assertEqual(opt(torch.zeros(1)), fn(None))
+
     def test_int_base_indexable(self):
         # int(x, base) resolves base via __index__ (PyNumber_AsSsize_t), so a
         # non-constant __index__-able base must be accepted. Previously this
@@ -10979,6 +11071,28 @@ not ___dict_contains('cccccccc', G['sys'].modules)""",
             torch._dynamo.reset()
             opt_fn = torch.compile(fn, backend="eager", fullgraph=True)
             self.assertEqual(opt_fn(x, o), fn(x, o), msg=fn.__name__)
+
+    def test_issubclass_abcmeta_propagates_subclasses_error(self):
+        # ABCMeta.__subclasscheck__ propagates any exception raised by a
+        # user __subclasses__, not just TypeError.
+        class CustomError(Exception):
+            pass
+
+        def raise_exc():
+            raise CustomError("from __subclasses__")
+
+        class S(metaclass=abc.ABCMeta):
+            __subclasses__ = raise_exc
+
+        def fn(x):
+            try:
+                issubclass(int, S)
+            except CustomError as e:
+                return x + 1, str(e)
+            return x - 1, None
+
+        x = torch.ones(3)
+        self.assertEqual(torch.compile(fn, backend="eager", fullgraph=True)(x), fn(x))
 
     def test_isinstance_protocol_on_nn_module(self):
         @typing.runtime_checkable

@@ -351,7 +351,7 @@ TEST(SerializationTest, ParentDirNotExist) {
       "Parent directory ./doesnotexist does not exist.");
 }
 
-#ifdef WIN32
+#ifdef _WIN32
 TEST(SerializationTest, WindowsDrivePathTest) {
   // "ZZZ" is typically not a valid drive letter.
   // We expect to see "ZZZ:\\" or "ZZZ:/" in the error message.

@@ -26,6 +26,7 @@ from torch.testing._internal.common_utils import (
     TestCase,
 )
 from torch.utils._sympy.functions import (
+    CeilDiv,
     CeilToInt,
     FloorDiv,
     FloorToInt,
@@ -38,6 +39,7 @@ from torch.utils._sympy.functions import (
     ModularIndexing,
     OpaqueUnaryFn_cos,
     PythonMod,
+    RoundToInt,
     RShift,
     BitwiseFn_bitwise_and,
     simple_floordiv_gcd,
@@ -1021,11 +1023,15 @@ class TestSympySolve(TestCase):
     @parametrize_relational_types(sympy.Eq, sympy.Ne)
     def test_multiplication_division(self, op):
         a, b, c = self._create_integer_symbols()
+        pos = sympy.Symbol("pos", integer=True, positive=True)
 
         cases = [
             (op(a * b, 1), 1 / b),
             (op(a * 5, b - 5), (b - 5) / 5),
-            (op(a * b, c), c / b),
+            (op(a * pos, c), c / pos),
+            # 'b' may be zero, and then the relation doesn't depend on 'a'.
+            (op(a * b, c), None),
+            (op(a * b + b, 0), None),
         ]
 
         self._test_cases(cases, a, op)
@@ -1035,6 +1041,7 @@ class TestSympySolve(TestCase):
         a, b, _ = self._create_integer_symbols()
         intneg = sympy.Symbol("neg", integer=True, negative=True)
         intpos = sympy.Symbol("pos", integer=True, positive=True)
+        intnonneg = sympy.Symbol("nonneg", integer=True, nonnegative=True)
 
         cases = [
             # Divide/multiply both sides by positive number.
@@ -1046,6 +1053,8 @@ class TestSympySolve(TestCase):
             (op(a * b, 1), None),
             (op(a / b, 1), None),
             (op(a * b * intpos, 1), None),
+            # 'nonneg' may be zero, and then the relation doesn't depend on 'a'.
+            (op(a * intnonneg, 1), None),
         ]
 
         mirror_cases = [
@@ -1060,6 +1069,27 @@ class TestSympySolve(TestCase):
 
         self._test_cases(cases, a, op)
         self._test_cases(mirror_cases, a, mirror_op)
+
+    @parametrize_relational_types()
+    def test_multiplication_division_with_bounds(self, op):
+        a, b, c = self._create_integer_symbols()
+
+        def bounds(expr):
+            return bound_sympy(expr, {b: ValueRanges(1, 5)})
+
+        cases = [
+            # 'b' is positive by its range.
+            (op(a * b, c), c / b),
+            # 'b - 1' may be zero.
+            (op(a * (b - 1), c), None),
+        ]
+        mirror_cases = [
+            # '-b' is negative by its range.
+            (op(a * -b, c), -c / b),
+        ]
+
+        self._test_cases(cases, a, op, bounds=bounds)
+        self._test_cases(mirror_cases, a, mirror_rel_op(op), bounds=bounds)
 
     @parametrize_relational_types()
     def test_floordiv(self, op):
@@ -1208,6 +1238,13 @@ class TestSympyFunctions(TestCase):
         for rounding in (CeilToInt, FloorToInt, TruncToInt):
             with self.subTest(rounding=rounding):
                 self.assertIs(rounding(integer_symbol), integer_symbol)
+
+    def test_ceil_div_piecewise(self):
+        s = sympy.Symbol("s", integer=True, positive=True)
+        base = sympy.Piecewise((s, s < 10), (s + 1, True))
+        expr = CeilDiv(base, 16)
+        for n in (7, 9, 10, 16, 31, 40):
+            self.assertEqual(expr.subs(s, n), math.ceil(base.subs(s, n) / 16))
 
     def test_trunc_to_int_preserves_integer_composite_canonicalization(self):
         integer_symbol = sympy.Symbol("integer_symbol", integer=True)
@@ -1360,6 +1397,24 @@ class TestSympyFunctions(TestCase):
 
         self.assertIs(TruncToInt(sympy.Float(0.0)), sympy.S.Zero)
         self.assertEqual(TruncToInt(sympy.Integer(2**60 + 1)), 2**60 + 1)
+
+    def test_rounding_to_int_large_rational(self):
+        n = 2**58
+        below = sympy.Rational(sys.maxsize - 1, 32)
+        above = sympy.Rational(sys.maxsize + 3, 32)
+        half = sympy.Rational(2**55 + 3, 2)
+        cases = [
+            (FloorToInt, below, n - 1),
+            (FloorToInt, -above, -n - 1),
+            (CeilToInt, above, n + 1),
+            (CeilToInt, -below, -n + 1),
+            (TruncToInt, below, n - 1),
+            (TruncToInt, -below, -n + 1),
+            (RoundToInt, half, 2**54 + 2),
+            (RoundToInt, -half, -(2**54) - 2),
+        ]
+        for fn, arg, expected in cases:
+            self.assertEqual(fn(arg), expected, msg=f"{fn.__name__}({arg})")
 
 
 class TestSingletonInt(TestCase):
