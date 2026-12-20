@@ -2818,11 +2818,25 @@ class NestedUserFunctionVariable(BaseUserFunctionVariable):
         return result
 
     def reconstruct(self, codegen: "PyCodegen") -> None:
+        from torch._dynamo.symbolic_convert import _registered_module_for_globals
+
         codegen.add_push_null(
             lambda: codegen.load_import_from(__name__, "_create_nested_fn")
         )
         codegen(self.code)
-        codegen.extend_output([codegen.create_load_const_unchecked(self.f_globals)])
+        if self.f_globals is codegen.tx.f_globals:
+            codegen.add_push_null(
+                lambda: codegen.load_import_from("builtins", "globals")
+            )
+            codegen.extend_output(create_call_function(0, False))
+        elif (
+            registered := _registered_module_for_globals(
+                self.f_globals.get("__name__"), self.f_globals
+            )
+        ) is not None:
+            codegen(AttrSource(codegen.tx.import_source(registered[0]), "__dict__"))
+        else:
+            codegen.extend_output([codegen.create_load_const_unchecked(self.f_globals)])
         codegen(ConstantVariable.create(self.code.value.co_name))  # type: ignore[attr-defined]
 
         if self.defaults:

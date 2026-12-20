@@ -2016,6 +2016,65 @@ def fn(x):
         # through a global the loading process has to bind as well.
         self._serve_from_a_fresh_import(fn_name)
 
+    @parametrize("cross_module", (False, True))
+    def test_nested_function_rebuilt_at_a_graph_break_is_served(self, cross_module):
+        ctx = DiskDynamoStore()
+        peer_name = "torch.test_package_nested_fn_peer"
+        entry_name = "torch.test_package_nested_fn_entry"
+        self.addCleanup(sys.modules.pop, peer_name, None)
+        self.addCleanup(sys.modules.pop, entry_name, None)
+        self.addCleanup(_import_module.cache_clear)
+        peer_src = (
+            "import math\nPEER_BIAS = 3.0\n"
+            "def make_cb(scale):\n    return lambda t: t * scale + PEER_BIAS\n"
+        )
+        entry_src = (
+            f"import math\nimport torch\nfrom {peer_name} import make_cb\n"
+            "globals = 'shadowed'\nLOCAL_BIAS = 2.0\n"
+            "@torch._dynamo.disable\ndef apply_cb(cb, t):\n    return cb(t)\n"
+            "def same_mod(x):\n    return apply_cb(lambda t: t + LOCAL_BIAS, x.sin()).cos()\n"
+            "def cross_mod(x):\n    return apply_cb(make_cb(2.0), x.sin()).cos()\n"
+        )
+        fn_name = "cross_mod" if cross_module else "same_mod"
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            peer_path = os.path.join(tmp_dir, "nested_fn_peer.py")
+            entry_path = os.path.join(tmp_dir, "nested_fn_entry.py")
+            with open(peer_path, "w") as f:
+                f.write(peer_src)
+            with open(entry_path, "w") as f:
+                f.write(entry_src)
+            import_from_path(peer_name, peer_path)
+            fn = getattr(import_from_path(entry_name, entry_path), fn_name)
+            x = torch.randn(3)
+            expected = fn(x)
+            package = CompilePackage(fn)
+            compiled_fn = torch._dynamo.optimize(
+                "eager", package=package, guard_filter_fn=default_guard_filter_fn
+            )(fn)
+            self.assertEqual(compiled_fn(x), expected)
+            for backend_id, backend in package.cached_backends.items():
+                ctx.record_eager_backend(backend_id, backend)
+            ctx.save_package(package, self.path())
+
+            torch._dynamo.reset()
+            _import_module.cache_clear()
+            peer_mod = import_from_path(peer_name, peer_path)
+            entry_mod = import_from_path(entry_name, entry_path)
+            fn = getattr(entry_mod, fn_name)
+            with torch.compiler.set_stance("fail_on_recompile"):
+                package, backends = ctx.load_package(fn, self.path())
+                compiled_fn = torch._dynamo.optimize(package=package)(fn)
+                package.install(backends)
+                runs = self.count_backend_runs(fn, backends)
+                self.assertEqual(compiled_fn(x), expected)
+                self.assertEqual(len(runs), 2)
+                if cross_module:
+                    peer_mod.PEER_BIAS = 5.0
+                else:
+                    entry_mod.LOCAL_BIAS = 5.0
+                self.assertEqual(compiled_fn(x), fn(x))
+                self.assertEqual(len(runs), 4)
+
     def test_file_change(self):
         ctx = DiskDynamoStore()
 
