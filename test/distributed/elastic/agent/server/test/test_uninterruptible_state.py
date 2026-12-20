@@ -23,6 +23,7 @@ from torch.distributed.elastic.multiprocessing.errors import (
 from torch.distributed.launcher.api import launch_agent, LaunchConfig
 from torch.testing._internal.common_utils import (
     find_free_port,
+    HardwareClassification,
     IS_MACOS,
     IS_WINDOWS,
     run_tests,
@@ -39,10 +40,12 @@ READ_PROC_STATE = (
 HEALTHY_PID = 1001
 STUCK_PID = 1002
 STUCK_GLOBAL_RANK = 5
-WORKER_SLEEP_SECONDS = 300
+WORKER_SLEEP_SECONDS = 30
 
 
 class UninterruptibleStateTest(TestCase):
+    hw_classification = HardwareClassification.GENERIC
+
     def setUp(self):
         super().setUp()
         self.log_dir = tempfile.mkdtemp(prefix=type(self).__name__)
@@ -111,7 +114,7 @@ class UninterruptibleStateTest(TestCase):
 
     @skip_but_pass_in_sandcastle_if(
         TEST_WITH_DEV_DBG_ASAN or TEST_WITH_TSAN or IS_WINDOWS or IS_MACOS,
-        "test launches worker processes and reads Linux process state",
+        "launches elastic worker processes; unsupported on asan, tsan, Windows, macOS",
     )
     def test_launch_agent_raises_child_failed_error(self):
         worker_pids = set()

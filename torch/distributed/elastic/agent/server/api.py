@@ -504,9 +504,11 @@ class SimpleElasticAgent(ElasticAgent):
     def _monitor_workers(self, worker_group: WorkerGroup) -> RunResult:
         r"""Check on the workers for the ``worker_group``.
 
-        This function also returns the new state of the worker group. An
-        ``UNHEALTHY`` or ``FAILED`` result must fill ``failures``, keyed by
-        global rank, since ``launch_agent`` raises ``ChildFailedError`` from it.
+        This function also returns the new state of the worker group. Once
+        restarts are exhausted, ``run()`` returns the last ``UNHEALTHY`` or
+        ``FAILED`` result with its state set to ``FAILED``; callers such as
+        ``launch_agent`` build a ``ChildFailedError`` from its ``failures``,
+        keyed by global rank, which must not be empty.
         """
         raise NotImplementedError
 
