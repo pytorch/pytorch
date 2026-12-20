@@ -1171,10 +1171,12 @@ def _fx_cache_decision(
 
     def vote(local_hit: bool) -> bool:
         nonlocal pending
+        if pending is None:
+            raise AssertionError("FX cache decision already complete")
         phase = pending
         # Never retry a failed collective from the cleanup path.
         pending = None
-        if not all_ranks_hit_cache(local_hit, f"FX {phase}"):
+        if not all_ranks_hit_cache(local_hit, log, "FX", phase):
             if local_hit:
                 counters["inductor"]["fxgraph_cache_cross_rank_miss"] += 1
             return False

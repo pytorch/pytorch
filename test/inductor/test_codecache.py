@@ -821,7 +821,7 @@ class TestFxCacheDecision(TestCase):
         graph = mock.Mock(extern_libs_key=None, guards_expr="s0 > 0")
         with self._cached_graph(graph, [False]) as (env, record, vote):
             result, info = self._lookup()
-        vote.assert_called_once_with(True, "FX lookup")
+        vote.assert_called_once_with(True, mock.ANY, "FX", "lookup")
         self.assertIsNone(result)
         self.assertEqual(info["cache_state"], "miss")
         self.assertEqual(info["cache_status_detailed"], "hit")
@@ -846,8 +846,8 @@ class TestFxCacheDecision(TestCase):
                         "torch._inductor.graph.GraphLowering.save_output_code"
                     ) as save,
                     mock.patch("torch._inductor.codecache.TritonBundler.read_and_emit"),
-                    mock.patch.object(
-                        FxGraphCache, "_record_bundle_metadata"
+                    mock.patch(
+                        "torch._inductor.codecache.CompileEventLogger.try_add_pt2_compile"
                     ) as report,
                     mock.patch.object(FxGraphCache, "_finish_cache_hit") as finish,
                 ):
@@ -857,8 +857,8 @@ class TestFxCacheDecision(TestCase):
                 self.assertEqual(vote.call_count, 2)
                 vote.assert_has_calls(
                     [
-                        mock.call(True, "FX lookup"),
-                        mock.call(not local_failure, "FX load"),
+                        mock.call(True, mock.ANY, "FX", "lookup"),
+                        mock.call(not local_failure, mock.ANY, "FX", "load"),
                     ]
                 )
                 self.assertEqual(
@@ -868,6 +868,7 @@ class TestFxCacheDecision(TestCase):
                 env.evaluate_guards_expression.assert_not_called()
                 record.assert_not_called()
                 finish.assert_not_called()
+                self.assertNotIn("triton_bundler_meta", info)
                 report.assert_not_called()
                 save.assert_not_called()
 
@@ -926,25 +927,73 @@ class TestFxCacheDecision(TestCase):
             _compile_fx_inner(gm, [torch.ones(2)])
         self.assertEqual(vote.call_count, 2)
         vote.assert_has_calls(
-            [mock.call(True, "FX lookup"), mock.call(True, "FX load")]
+            [
+                mock.call(True, mock.ANY, "FX", "lookup"),
+                mock.call(True, mock.ANY, "FX", "load"),
+            ]
         )
         graph.after_deserialization.assert_called_once()
 
     def test_miss_without_process_group(self):
         from torch._inductor.compile_fx import _fx_cache_decision
 
-        # Builds without distributed support do not expose is_initialized
-        # or get_rank. Only is_available is guaranteed.
-        with mock.patch(
-            "torch._dynamo.distributed.dist", spec=["is_available"]
-        ) as dist:
-            dist.is_available.return_value = False
-            with _fx_cache_decision(True):
-                pass
-            with _fx_cache_decision(True) as accept_hit:
-                self.assertIsNotNone(accept_hit)
-                self.assertTrue(accept_hit())
-                self.assertTrue(accept_hit())
+        for available in (False, True):
+            # Builds without distributed support expose only is_available.
+            names = ["is_available"]
+            if available:
+                names.append("is_initialized")
+            with (
+                self.subTest(available=available),
+                mock.patch("torch._dynamo.distributed.dist", spec=names) as dist,
+            ):
+                dist.is_available.return_value = available
+                if available:
+                    dist.is_initialized.return_value = False
+                with _fx_cache_decision(True):
+                    pass
+                with _fx_cache_decision(True) as accept_hit:
+                    self.assertIsNotNone(accept_hit)
+                    self.assertTrue(accept_hit())
+                    self.assertTrue(accept_hit())
+
+    def test_extra_vote_does_not_start_another_collective(self):
+        from torch._inductor.compile_fx import _fx_cache_decision
+
+        with (
+            mock.patch(
+                "torch._dynamo.distributed.all_ranks_hit_cache", return_value=True
+            ) as vote,
+            _fx_cache_decision(True) as accept_hit,
+        ):
+            self.assertIsNotNone(accept_hit)
+            self.assertTrue(accept_hit())
+            self.assertTrue(accept_hit())
+            with self.assertRaisesRegex(AssertionError, "already complete"):
+                accept_hit()
+        self.assertEqual(vote.call_count, 2)
+
+    def test_capture_error_preserves_accepted_hit(self):
+        graph = mock.Mock(
+            extern_libs_key=None,
+            guards_expr=None,
+            _triton_bundle=None,
+            _time_taken_ns=None,
+        )
+        graph.after_deserialization.return_value = "graph.py"
+        with (
+            self._cached_graph(graph, [True, True]),
+            mock.patch(
+                "torch._inductor.graph.GraphLowering.save_output_code",
+                side_effect=OSError,
+            ),
+            mock.patch.object(
+                FxGraphCache, "_finish_cache_hit", return_value=(graph, {})
+            ),
+            self.assertLogs("torch._inductor.codecache", level="WARNING"),
+        ):
+            result, info = self._lookup()
+        self.assertIs(result, graph)
+        self.assertEqual(info["cache_state"], "hit")
 
     def test_bypass_and_error_vote_miss(self):
         from torch._inductor.compile_fx import _fx_cache_decision
@@ -952,12 +1001,12 @@ class TestFxCacheDecision(TestCase):
         with mock.patch("torch._dynamo.distributed.all_ranks_hit_cache") as vote:
             with _fx_cache_decision(True):
                 pass
-            vote.assert_called_once_with(False, "FX lookup")
+            vote.assert_called_once_with(False, mock.ANY, "FX", "lookup")
             vote.reset_mock()
             with self.assertRaisesRegex(RuntimeError, "lookup failed"):
                 with _fx_cache_decision(True):
                     raise RuntimeError("lookup failed")
-            vote.assert_called_once_with(False, "FX lookup")
+            vote.assert_called_once_with(False, mock.ANY, "FX", "lookup")
 
     def test_collective_failure_does_not_vote_twice(self):
         from torch._inductor.compile_fx import _fx_cache_decision
@@ -970,7 +1019,7 @@ class TestFxCacheDecision(TestCase):
                 with _fx_cache_decision(True) as accept_hit:
                     self.assertIsNotNone(accept_hit)
                     accept_hit()
-            vote.assert_called_once_with(True, "FX lookup")
+            vote.assert_called_once_with(True, mock.ANY, "FX", "lookup")
 
     @functorch_config.patch(_sync_cache_decision_cross_ranks=True)
     def test_nested_lookup_does_not_sync(self):

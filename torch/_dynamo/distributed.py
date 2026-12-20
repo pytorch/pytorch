@@ -166,9 +166,13 @@ def get_compile_sync_pg() -> dist.ProcessGroup | None:
     return None
 
 
-def all_ranks_hit_cache(local_hit: bool, phase: str) -> bool:
+def all_ranks_hit_cache(
+    local_hit: bool, logger: logging.Logger, cache: str, phase: str
+) -> bool:
     """Block until every rank votes on this cache decision.
 
+    Log misses under the caller's component. The phase identifies which
+    decision failed (lookup or executable load).
     All ranks must call in the same order. The first vote can create the
     compile sync group and raises if the required Gloo group is unavailable.
     """
@@ -179,10 +183,15 @@ def all_ranks_hit_cache(local_hit: bool, phase: str) -> bool:
     if pg is None:
         return local_hit
 
+    from torch._dynamo.utils import dynamo_timed
     from torch._subclasses.fake_tensor import unset_fake_temporarily
     from torch.utils._mode_utils import no_dispatch
 
-    with no_dispatch(), unset_fake_temporarily():
+    with (
+        dynamo_timed("cache_decision_collective", log_pt2_compile_event=True),
+        no_dispatch(),
+        unset_fake_temporarily(),
+    ):
         decision = torch.tensor(
             [local_hit],
             dtype=torch.int32,
@@ -192,10 +201,11 @@ def all_ranks_hit_cache(local_hit: bool, phase: str) -> bool:
         hit = bool(decision.item())
     if not hit:
         # Search for local_hit=False to identify which ranks missed.
-        log.info(
-            "%s cache cross rank miss: rank=%d local_hit=%s",
-            phase,
+        logger.info(
+            "%s cache cross rank miss: rank=%d local_hit=%s phase=%s",
+            cache,
             dist.get_rank(),
             local_hit,
+            phase,
         )
     return hit

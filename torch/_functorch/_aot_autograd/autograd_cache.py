@@ -201,7 +201,7 @@ def sync_cache_decision_cross_ranks(local_hit: bool) -> bool:
             get_compile_sync_pg()
         return local_hit
 
-    if all_ranks_hit_cache(local_hit, "AOTAutograd"):
+    if all_ranks_hit_cache(local_hit, log, "AOTAutograd", "lookup"):
         return True
 
     if local_hit:

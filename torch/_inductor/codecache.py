@@ -2320,41 +2320,6 @@ class FxGraphCache(GuardedCache[CompiledFxGraph]):
                 )
 
     @staticmethod
-    def _load_cached_artifact(
-        graph: CompiledFxGraph,
-        cache_info: CacheInfo,
-        constants: CompiledFxGraphConstants,
-        accept_hit: Callable[[], bool] | None = None,
-    ) -> str | None:
-        """Emit kernels and deserialize before voting on load success.
-
-        Synchronized loads defer bundle metadata, CompileEventLogger fields
-        and save_output_code until all ranks have accepted the executable.
-        """
-        from .graph import GraphLowering
-
-        bundle = graph._triton_bundle
-        meta = TritonBundler.read_and_emit(bundle) if bundle else None
-        if accept_hit is None:
-            FxGraphCache._record_bundle_metadata(meta, cache_info)
-        try:
-            artifact_path = graph.after_deserialization(constants)
-            # Tests capture generated source through this hook.
-            if accept_hit is None and GraphLowering.save_output_code is not None:
-                GraphLowering.save_output_code(graph.source_code)
-        except OSError:
-            # The PyCodeCache entry may have been removed during lookup.
-            return None
-
-        if accept_hit is not None:
-            if not accept_hit():
-                return None
-            FxGraphCache._record_bundle_metadata(meta, cache_info)
-            if GraphLowering.save_output_code is not None:
-                GraphLowering.save_output_code(graph.source_code)
-        return artifact_path
-
-    @staticmethod
     def cache_hit_post_compile(
         graph: CompiledFxGraph,
         cache_info: CacheInfo,
@@ -2362,10 +2327,55 @@ class FxGraphCache(GuardedCache[CompiledFxGraph]):
         fx_kwargs: Mapping[str, Any] | None = None,
     ) -> tuple[CompiledFxGraph | None, CacheInfo]:
         """Load a local cache hit and complete its post-compile work."""
-        path = FxGraphCache._load_cached_artifact(graph, cache_info, constants)
-        if path is None:
+        from .graph import GraphLowering
+
+        if bundle := graph._triton_bundle:
+            FxGraphCache._record_bundle_metadata(
+                TritonBundler.read_and_emit(bundle), cache_info
+            )
+        try:
+            path = graph.after_deserialization(constants)
+            # Tests capture generated source through this hook.
+            if GraphLowering.save_output_code is not None:
+                GraphLowering.save_output_code(graph.source_code)
+        except OSError:
+            # The PyCodeCache entry may have been removed during lookup.
             return None, cache_info
         return FxGraphCache._finish_cache_hit(graph, cache_info, path, fx_kwargs)
+
+    @staticmethod
+    def _load_synchronized_hit(
+        graph: CompiledFxGraph,
+        cache_info: CacheInfo,
+        constants: CompiledFxGraphConstants,
+        accept_hit: Callable[[], bool],
+    ) -> str | None:
+        """Vote on the candidate, then emit kernels and vote on load success.
+
+        Defer bundle metadata, CompileEventLogger fields and save_output_code
+        until all ranks have accepted the executable.
+        """
+        if not accept_hit():
+            return None
+        bundle = graph._triton_bundle
+        meta = TritonBundler.read_and_emit(bundle) if bundle else None
+        try:
+            path = graph.after_deserialization(constants)
+        except OSError:
+            return None
+        if not accept_hit():
+            return None
+
+        from .graph import GraphLowering
+
+        FxGraphCache._record_bundle_metadata(meta, cache_info)
+        if GraphLowering.save_output_code is not None:
+            try:
+                GraphLowering.save_output_code(graph.source_code)
+            except OSError:
+                # A diagnostic hook cannot undo an accepted collective decision.
+                log.warning("Failed to capture cached FX source", exc_info=True)
+        return path
 
     @staticmethod
     def _finish_cache_hit(
@@ -2492,36 +2502,32 @@ class FxGraphCache(GuardedCache[CompiledFxGraph]):
                 cache_info["cache_status_detailed"] = "guard_miss"
                 return None, cache_info
 
-        artifact_path = None
-        if accept_hit is not None:
-            if not accept_hit():
-                return None, cache_info
-
-            # Even a guard hit can turn into a miss during deserialization.
-            # Finish both votes before installing guards or starting autotuning.
-            artifact_path = FxGraphCache._load_cached_artifact(
-                graph, cache_info, constants, accept_hit
-            )
-            if artifact_path is None:
-                return None, cache_info
-
-        CacheArtifactRecorder(InductorCacheArtifact.type(), key).record_if_present(
-            pickled_content
-        )
-
-        # Now re-evaluate with the symints to add any guards to the current env.
-        if graph.guards_expr:
-            check = bool(evaluate_guards(graph.guards_expr, symints))
-            if check is not True:
-                raise AssertionError(f"expected check to be True, got {check}")
-            log.debug(
-                "fx graph cache key %s post-load guards: %s", key, shape_env.guards
+        def commit_hit() -> None:
+            CacheArtifactRecorder(InductorCacheArtifact.type(), key).record_if_present(
+                pickled_content
             )
 
-        if artifact_path is None:
+            # Now re-evaluate with the symints to add any guards to the current env.
+            if graph.guards_expr:
+                check = bool(evaluate_guards(graph.guards_expr, symints))
+                if check is not True:
+                    raise AssertionError(f"expected check to be True, got {check}")
+                log.debug(
+                    "fx graph cache key %s post-load guards: %s", key, shape_env.guards
+                )
+
+        if accept_hit is None:
+            commit_hit()
             return FxGraphCache.cache_hit_post_compile(
                 graph, cache_info, constants, fx_kwargs
             )
+
+        artifact_path = FxGraphCache._load_synchronized_hit(
+            graph, cache_info, constants, accept_hit
+        )
+        if artifact_path is None:
+            return None, cache_info
+        commit_hit()
         return FxGraphCache._finish_cache_hit(
             graph, cache_info, artifact_path, fx_kwargs
         )
