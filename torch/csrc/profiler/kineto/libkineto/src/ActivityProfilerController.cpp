@@ -38,6 +38,7 @@ using namespace std::chrono;
 
 namespace KINETO_NAMESPACE {
 
+// CI timing experiment 20261219-r3-kineto-pull; not for landing.
 static void logRequestCancellation(
     const Config& config,
     const std::string& reason) {
