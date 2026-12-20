@@ -2586,6 +2586,53 @@ else:
             self.assertTrue(all(k.launchers for k in int64))
 
     @onlyAccelerator
+    @config.patch(benchmark_fusion=True)
+    def test_dual_index_dtype_benchmark_fusion(self, device):
+        """benchmark_fusion generates the fused kernels to time them; that codegen
+        does not install the int32 guard either. It builds the version that inputs
+        sized by the optimization hints launch: int32 for the example, int64 for a
+        hint past the lowered int32 limit."""
+        from torch._inductor.codegen.simd import SIMDScheduling
+
+        def fn(x):
+            y = x.sin() + 1
+            return y.sum(-1), (y * 3).amax(-1)
+
+        counter = CompileCounterWithBackend("inductor")
+        compiled = torch.compile(fn, backend=counter, dynamic=True)
+        generate = SIMDScheduling.generate_kernel_code_from_nodes
+        benchmarked = []
+        past_int32 = []
+
+        def record(self, nodes, benchmark_kernel=False, *args, **kwargs):
+            code = generate(self, nodes, benchmark_kernel, *args, **kwargs)
+            # Debug output, such as ir_post_fusion, generates code too.
+            if benchmark_kernel:
+                benchmarked.append(code)
+                past_int32.append(generate(self, nodes, True, hint_override=2**20))
+            return code
+
+        with (
+            config.patch(dual_index_dtype_kernels=True),
+            _lowered_int32_limit(),
+            unittest.mock.patch.object(
+                SIMDScheduling, "generate_kernel_code_from_nodes", record
+            ),
+        ):
+            x = torch.randn(64, 512, device=device)
+            self.assertEqual(compiled(x), fn(x))
+            self.assertTrue(benchmarked)
+            # An int64 kernel casts its program ids to int64.
+            self.assertFalse(any(".to(tl.int64)" in code for code in benchmarked))
+            self.assertTrue(all(".to(tl.int64)" in code for code in past_int32))
+            for rows in [256, 3]:
+                y = torch.randn(rows, 512, device=device)
+                self._assert_dual_launch(compiled, fn, (y,), y.numel())
+        self.assertEqual(counter.frame_count, 1)
+        (entry,) = _debug_get_cache_entry_list(fn.__code__)
+        self.assertNotIn("2147483647", str(entry.guard_manager))
+
+    @onlyAccelerator
     def test_dual_index_dtype_multi_kernel(self, device):
         """dual_index_dtype_kernels with triton.multi_kernel: each side of the
         int32/int64 dispatch is itself a multi-kernel (persistent and looped variants),
