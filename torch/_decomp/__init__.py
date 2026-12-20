@@ -207,7 +207,12 @@ def _convert_out_params(f):
 
 
 def register_decomposition(
-    aten_op, registry=None, *, type="post_autograd", unsafe=False
+    aten_op,
+    registry=None,
+    *,
+    type="post_autograd",
+    unsafe=False,
+    _proxy_only: bool | None = None,
 ) -> Callable[[Callable[_P, _T]], Callable[_P, _T]]:
     """
     A decorator to register a function as a decomposition to the Python
@@ -243,8 +248,13 @@ def register_decomposition(
             fn = _convert_out_params(fn)
 
         nonlocal registry
-        if registry is None:
+        is_global = registry is None
+        if is_global:
             registry = global_decomposition_table[type]
+
+        if not unsafe and (_proxy_only if _proxy_only is not None else is_global):
+            fn._torch_proxy_only_decomp = True  # type: ignore[attr-defined]
+            orig_fn._torch_proxy_only_decomp = True  # type: ignore[attr-defined]
 
         def register(op):
             _add_op_to_registry(registry, op, fn)

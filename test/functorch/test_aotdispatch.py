@@ -13402,6 +13402,88 @@ class TestAOTDispatch(AOTTestCase):
             ),
         )
 
+    def test_inplace_op_decomposition_runs_under_functionalization(self):
+        # 1. In-place add_ with a mutating decomposition for aten.add.Tensor
+        # (forward + backward).
+        def add_decomp(a, b, *, alpha=1):
+            out = torch.empty_like(a)
+            out.copy_(a)
+            out.sub_(b * (-alpha))
+            return out
+
+        def f_add_(x, y):
+            z = x.clone()
+            z.add_(y)
+            return z
+
+        fw_graphs = []
+        bw_graphs = []
+
+        def record(graphs):
+            def compiler(gm, _):
+                graphs.append(gm)
+                return gm.forward
+
+            return compiler
+
+        compiled_add = aot_function(
+            f_add_,
+            fw_compiler=record(fw_graphs),
+            bw_compiler=record(bw_graphs),
+            decompositions={torch.ops.aten.add.Tensor: add_decomp},
+        )
+        x_ref = torch.randn(2, 3, requires_grad=True)
+        y_ref = torch.randn(2, 3, requires_grad=True)
+        x_test = x_ref.detach().clone().requires_grad_(True)
+        y_test = y_ref.detach().clone().requires_grad_(True)
+        grad_out = torch.randn(2, 3)
+
+        out_ref = f_add_(x_ref, y_ref)
+        out_test = compiled_add(x_test, y_test)
+        self.assertEqual(out_test, out_ref)
+        (out_ref * grad_out).sum().backward()
+        (out_test * grad_out).sum().backward()
+        self.assertEqual(x_test.grad, x_ref.grad)
+        self.assertEqual(y_test.grad, y_ref.grad)
+        self.assertEqual(len(fw_graphs), 1)
+        self._assert_functional_decomp_graph(
+            fw_graphs[0],
+            expected_ops=(torch.ops.aten.copy.default, torch.ops.aten.sub.Tensor),
+            forbidden_ops=(torch.ops.aten.add.Tensor, torch.ops.aten.add_.Tensor),
+        )
+
+        # 2. x[idx] = val (aten.index_put_.default) with a mutating decomposition
+        # for aten.index_put.default.
+        def index_put_decomp(self, indices, values, accumulate=False):
+            out = self.clone()
+            out.index_copy_(0, indices[0], values)
+            return out
+
+        def f_index_put_(x, idx, val):
+            z = x.clone()
+            z[idx] = val
+            return z
+
+        ip_graphs = []
+        compiled_ip = aot_function(
+            f_index_put_,
+            fw_compiler=record(ip_graphs),
+            decompositions={torch.ops.aten.index_put.default: index_put_decomp},
+        )
+        x = torch.randn(4, 3)
+        idx = torch.tensor([0, 2])
+        val = torch.randn(2, 3)
+        self.assertEqual(compiled_ip(x, idx, val), f_index_put_(x, idx, val))
+        self.assertEqual(len(ip_graphs), 1)
+        self._assert_functional_decomp_graph(
+            ip_graphs[0],
+            expected_ops=(torch.ops.aten.index_copy.default,),
+            forbidden_ops=(
+                torch.ops.aten.index_put.default,
+                torch.ops.aten.index_put_.default,
+            ),
+        )
+
     def test_nested_and_aliasing_decomposition_mutation_runs_under_functionalization(
         self,
     ):
@@ -13419,6 +13501,11 @@ class TestAOTDispatch(AOTTestCase):
                     torch.ops.aten.clone.default: lambda x: torch.abs(x),
                     torch.ops.aten.abs.default: add_one_decomp,
                 },
+            ),
+            (
+                "aliasing_custom",
+                lambda x: x.detach(),
+                {torch.ops.aten.detach.default: add_one_decomp},
             ),
             (
                 "aliasing_op_before_clone",
@@ -13457,7 +13544,118 @@ class TestAOTDispatch(AOTTestCase):
                     forbidden_ops=(torch.ops.aten.add_.Tensor,),
                 )
 
+    def test_decomposition_with_effectful_op_metadata_agreement(self):
+        from torch._higher_order_ops.effects import _register_effectful_op
+        from torch._library.effects import EffectType
+
+        @torch.library.custom_op("test::effectful_decomp_op", mutates_args=())
+        def effectful_decomp_op(x: torch.Tensor) -> torch.Tensor:
+            return x.clone()
+
+        @effectful_decomp_op.register_fake
+        def _(x: torch.Tensor) -> torch.Tensor:
+            return torch.empty_like(x)
+
+        handle = _register_effectful_op(effectful_decomp_op, EffectType.ORDERED)
+        try:
+
+            def neg_decomp(x):
+                y = torch.ops.test.effectful_decomp_op.default(x)
+                out = torch.zeros_like(y)
+                out.sub_(y)
+                return out
+
+            def add_decomp(a, b, *, alpha=1):
+                a_eff = torch.ops.test.effectful_decomp_op.default(a)
+                out = torch.empty_like(a_eff)
+                out.copy_(a_eff)
+                out.sub_(b * (-alpha))
+                return out
+
+            def f_neg(x):
+                return torch.neg(x)
+
+            def f_add_(x, y):
+                z = x.clone()
+                z.add_(y)
+                return z
+
+            cases = [
+                (
+                    "out_of_place",
+                    f_neg,
+                    {torch.ops.aten.neg.default: neg_decomp},
+                    1,
+                    (torch.ops.aten.neg.default,),
+                ),
+                (
+                    "inplace",
+                    f_add_,
+                    {torch.ops.aten.add.Tensor: add_decomp},
+                    2,
+                    (torch.ops.aten.add.Tensor, torch.ops.aten.add_.Tensor),
+                ),
+            ]
+
+            for case_name, fn, decomps, num_inputs, forbidden_ops in cases:
+                for requires_grad in (False, True):
+                    with self.subTest(case=case_name, requires_grad=requires_grad):
+                        fw_graphs = []
+                        bw_graphs = []
+
+                        def record(graphs):
+                            def compiler(gm, _):
+                                graphs.append(gm)
+                                return gm.forward
+
+                            return compiler
+
+                        compiled_f = aot_function(
+                            fn,
+                            fw_compiler=record(fw_graphs),
+                            bw_compiler=record(bw_graphs),
+                            decompositions=decomps,
+                        )
+                        inps_ref = [
+                            torch.randn(4, requires_grad=requires_grad)
+                            for _ in range(num_inputs)
+                        ]
+                        inps_test = [
+                            t.detach().clone().requires_grad_(requires_grad)
+                            for t in inps_ref
+                        ]
+                        out_ref = fn(*inps_ref)
+                        out_test = compiled_f(*inps_test)
+                        self.assertEqual(out_test, out_ref)
+                        if requires_grad:
+                            out_ref.sum().backward()
+                            out_test.sum().backward()
+                            for t_test, t_ref in zip(inps_test, inps_ref):
+                                self.assertEqual(t_test.grad, t_ref.grad)
+                        self.assertEqual(len(fw_graphs), 1)
+                        self._assert_functional_decomp_graph(
+                            fw_graphs[0],
+                            expected_ops=(
+                                torch.ops.higher_order.with_effects,
+                                torch.ops.aten.sub.Tensor,
+                            ),
+                            forbidden_ops=forbidden_ops,
+                        )
+                        self.assertTrue(
+                            any(
+                                n.op == "call_function"
+                                and n.target is torch.ops.higher_order.with_effects
+                                and n.args[1]
+                                is torch.ops.test.effectful_decomp_op.default
+                                for n in fw_graphs[0].graph.nodes
+                            )
+                        )
+        finally:
+            handle.destroy()
+
     def test_default_decomposition_with_aliasing_inner_op_uses_proxy_path(self):
+        from torch._subclasses.functional_tensor import FunctionalTensor
+
         fw_graphs = []
 
         def fw_compiler(gm, _):
@@ -13467,14 +13665,26 @@ class TestAOTDispatch(AOTTestCase):
         def f(x):
             return x.sum(dim=0, keepdim=True)
 
+        seen_functional = []
+        orig_sum = decomposition_table[torch.ops.aten.sum.dim_IntList]
+
+        @wraps(orig_sum)
+        def tracked_sum(self_t, *args, **kwargs):
+            seen_functional.append(isinstance(self_t, FunctionalTensor))
+            return orig_sum(self_t, *args, **kwargs)
+
+        decomps = dict(decomposition_table)
+        decomps[torch.ops.aten.sum.dim_IntList] = tracked_sum
+
         inp = torch.randn(2, 3)
         compiled_f = aot_function(
             f,
             fw_compiler=fw_compiler,
-            decompositions=decomposition_table,
+            decompositions=decomps,
         )
 
         self.assertEqual(compiled_f(inp), f(inp))
+        self.assertEqual(seen_functional, [False])
         self.assertEqual(len(fw_graphs), 1)
         ops = {
             node.target

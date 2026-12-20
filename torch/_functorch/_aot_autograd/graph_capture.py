@@ -250,6 +250,7 @@ def _prepare_graph_capture_tracing(
         is_joint_structure=trace_joint,
         meta=fw_metadata,
         fw_only=flat_fn,
+        decomposition_table=aot_config.decompositions,
     )
     fn_to_trace = subclass_tracing_info.plain_tensor_trace_fn
     updated_flat_args = subclass_tracing_info.plain_tensor_args

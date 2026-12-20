@@ -156,6 +156,9 @@ FLEX_GEMM_FAST_MATH_DECOMPOSITIONS: dict[torch._ops.OpOverload, Callable[..., An
     torch.ops.aten.sigmoid.default: flex_gemm_fast_math_sigmoid,
     torch.ops.aten.silu.default: flex_gemm_fast_math_silu,
 }
+flex_gemm_fast_math_sigmoid._torch_proxy_only_decomp = True  # type: ignore[attr-defined]
+flex_gemm_fast_math_silu._torch_proxy_only_decomp = True  # type: ignore[attr-defined]
+flex_gemm_fast_math_gelu._torch_proxy_only_decomp = True  # type: ignore[attr-defined]
 
 
 def flex_gemm_body_decomposition_table(

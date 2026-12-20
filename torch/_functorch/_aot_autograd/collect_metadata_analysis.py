@@ -71,7 +71,9 @@ from .utils import KNOWN_TYPES, simple_wraps, strict_zip
 
 
 if TYPE_CHECKING:
-    from collections.abc import Callable
+    from collections.abc import Callable, Mapping
+
+    from torch._ops import OpOverload
 
 zip = strict_zip
 
@@ -189,6 +191,7 @@ def run_functionalized_fw_and_collect_metadata(
     # Note: this is guaranteed to be set when running under dynamo
     static_input_indices: list[int] | None = None,
     pre_dispatch: bool = False,
+    decomposition_table: Mapping[OpOverload, Callable[..., Any]] | None = None,
 ) -> Callable[..., ViewAndMutationMeta]:
     memo: dict[Tensor, Tensor] = {}
 
@@ -228,6 +231,7 @@ def run_functionalized_fw_and_collect_metadata(
         mode = FunctionalTensorMode(
             _allow_token_discovery=True,
             _keep_input_mutations=keep_input_mutations,
+            decomposition_table=decomposition_table,
         )
         suppress_pending = contextlib.nullcontext()
         fake_mode = detect_fake_mode()

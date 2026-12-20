@@ -620,6 +620,7 @@ def create_aot_state(
                     static_input_indices=aot_config.static_input_indices,
                     keep_input_mutations=aot_config.keep_inference_input_mutations,
                     pre_dispatch=aot_config.pre_dispatch,
+                    decomposition_table=aot_config.decompositions,
                 )(*_dup_fake_script_obj(fake_flat_args))
 
             req_subclass_dispatch = requires_subclass_dispatch(
@@ -781,7 +782,14 @@ def aot_function(
             and backward graph, and partitions it into separate forward and
             backward graphs.
         decompositions (Dict): A dictionary to define the decomposition of
-            larger Aten ops into simpler or core Aten ops.
+            larger Aten ops into simpler or core Aten ops. When functionalization
+            is enabled (default), user-supplied decompositions run underneath
+            ``FunctionalTensorMode`` (receiving ``FunctionalTensor`` inputs so
+            in-place and view mutations they emit are functionalized, and
+            returning ``NotImplemented`` leaves the op undecomposed); built-in
+            PyTorch decomposition tables and tracing with
+            ``disable_functionalization=True`` continue to run on the proxy
+            path.
         inference_compiler (Optional[Callable]): A Python function that accepts an
             Fx graph with Aten ops and input args, and returns a Callable that
             semantically is equivalent to the input Fx graph. inference_compiler is invoked

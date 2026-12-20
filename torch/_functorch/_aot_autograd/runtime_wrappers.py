@@ -1473,6 +1473,7 @@ class AOTDispatchSubclassWrapper(CompilerWrapper):
                 is_joint_structure=self.trace_joint,
                 meta=fw_metadata,
                 fw_only=self.fw_only,  # type: ignore[arg-type]
+                decomposition_table=aot_config.decompositions,
             )
         )
         self.maybe_subclass_meta = subclass_meta
@@ -1799,6 +1800,7 @@ class AOTDedupeWrapper(CompilerWrapper):
                 flat_args_descs=deduped_flat_args_descs,
                 static_input_indices=aot_config.static_input_indices,
                 keep_input_mutations=fw_metadata.keep_input_mutations,
+                decomposition_table=aot_config.decompositions,
             )(*deduped_flat_args)
             if ref_fw_metadata != updated_fw_metadata:
                 raise AssertionError(
@@ -2116,6 +2118,7 @@ class AOTSyntheticBaseWrapper(CompilerWrapper):
                 flat_args_descs=flat_args_descs_with_synthetic_bases,
                 static_input_indices=aot_config.static_input_indices,
                 keep_input_mutations=fw_metadata.keep_input_mutations,
+                decomposition_table=aot_config.decompositions,
             )(*flat_args_with_synthetic_bases)
             if ref_fw_metadata != fw_metadata_updated:
                 raise AssertionError(

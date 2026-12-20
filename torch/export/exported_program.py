@@ -1565,6 +1565,13 @@ class ExportedProgram:
              (1) If None, we decompose to core aten decompositions
              (2) If empty, we don't decompose any operator
 
+             Custom non-CIA decompositions run underneath ``FunctionalTensorMode``
+             (receiving ``FunctionalTensor`` inputs so in-place and view mutations
+             they emit are functionalized, without emitting ``_assert_tensor_metadata``
+             on internal ``.to()`` casts, and returning ``NotImplemented`` leaves
+             the op undecomposed). Built-in PyTorch decompositions continue to run
+             on the proxy path.
+
 
         Some examples:
 
