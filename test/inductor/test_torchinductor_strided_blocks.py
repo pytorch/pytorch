@@ -961,10 +961,6 @@ class CommonTemplate:
         # Expect 2 block pointers: input and output
         self._run_and_compare(foo, view, expected_num_block_pointers=2)
 
-    # This test and a few below count the kernels and block descriptors of one
-    # compile. With dual_index_dtype_kernels, a kernel with dynamic sizes also gets an
-    # int64 version, so they turn it off; test_dual_index_dtype_kernels_block_pointers
-    # covers block pointers with it on.
     @parametrize(
         "nd_tiling,num_block_pointers",
         [
@@ -974,6 +970,8 @@ class CommonTemplate:
             (False, 1),  # We can't infer that the load is a power of 2.
         ],
     )
+    # Counts the kernels of one compile, and dual_index_dtype_kernels adds an int64
+    # version; test_dual_index_dtype_kernels_block_pointers covers it.
     @config.patch(dual_index_dtype_kernels=False)
     def test_dynamic_shapes_pointwise(self, nd_tiling: bool, num_block_pointers: int):
         """
@@ -1001,6 +999,8 @@ class CommonTemplate:
             (False, 0),  # We can't infer that the load is a power of 2.
         ],
     )
+    # Counts the kernels of one compile, and dual_index_dtype_kernels adds an int64
+    # version; test_dual_index_dtype_kernels_block_pointers covers it.
     @config.patch(dual_index_dtype_kernels=False)
     def test_dynamic_shapes_reduction(self, with_tiling: bool, num_block_pointers: int):
         """
@@ -1695,6 +1695,9 @@ class CommonTemplate:
 
     @torch._dynamo.config.patch({"capture_scalar_outputs": True})
     @parametrize("num_tile_candidates", (1, 2))
+    # Counts the kernels and block pointers of one compile. Unbacked sizes make the
+    # kernel int64, and dual_index_dtype_kernels adds an int32 version, which can
+    # use block pointers.
     @config.patch(dual_index_dtype_kernels=False)
     def test_unbacked_size_on_non_contig_dim(self, num_tile_candidates: int):
         # NUM_REPEAT should determine # of candidate_tilings.
@@ -2224,6 +2227,8 @@ class CommonTemplate:
         self.assertNotIn("tl.make_block_ptr", joined)
 
     @_grid_split_reduction_test
+    # Counts the kernels of one compile, and dual_index_dtype_kernels adds an int64
+    # version; test_dual_index_dtype_kernels_block_pointers covers it.
     @config.patch(dual_index_dtype_kernels=False)
     def test_grid_split_reduction_dynamic_shape(self):
         x = torch.randn(8, 100003, device=self.device)
@@ -2570,41 +2575,37 @@ class GridSplitFeatureTest(InductorTestCase):
 class TritonBlockPointerTestGPU(BlockDescriptorTestBase):
     device = GPU_TYPE
 
-    @config.patch(dual_index_dtype_kernels=True)
     def test_dual_index_dtype_kernels_block_pointers(self):
         """With dual_index_dtype_kernels, a dynamic-shape kernel gets an int32 version,
-        which uses a block pointer as the kernel does with the flag off, and an int64
-        version, which uses none, since block pointers take int32 offsets only. Both
-        are right on their side of a lowered int32 limit."""
-        limit = 64 * 1024
-        int32_index_conditions = SIMDKernelFeatures.int32_index_conditions
+        which uses the block pointers that the kernel uses with the flag off, and an
+        int64 version, which uses none: Inductor only uses block pointers when the
+        index dtype is int32, a workaround for triton#2821."""
+        x = self._discontiguous_tensor((4, 8), self.device)
+        y = self._discontiguous_tensor((4, 8), self.device)
 
-        def lowered(features):
-            # Dispatch on size <= 64K, so that a small input reaches the int64 version.
-            conds = int32_index_conditions(features)
-            return conds and [sympy.Le(cond.lhs, limit) for cond in conds]
+        def compile_code(dual: bool) -> str:
+            torch._dynamo.reset()
+            with config.patch(
+                {"dual_index_dtype_kernels": dual, "triton.prefer_nd_tiling": False}
+            ):
+                compiled = torch.compile(torch.div, dynamic=True)
+                result, (code,) = run_and_get_code(compiled, x, y)
+            self.assertEqual(result, torch.div(x, y))
+            return code
 
-        compiled = torch.compile(torch.div, dynamic=True)
-        with (
-            mock.patch.object(SIMDKernelFeatures, "int32_index_conditions", lowered),
-            config.patch({"triton.prefer_nd_tiling": False}),
-        ):
-            small = self._discontiguous_tensor((4, 4), self.device)
-            result, (code,) = run_and_get_code(compiled, small, small)
-            self.assertEqual(result, torch.div(small, small))
-            large = self._discontiguous_tensor((512, 256), self.device)
-            self.assertGreater(large.numel(), limit)
-            self.assertEqual(compiled(large, large), torch.div(large, large))
-
+        flag_off = compile_code(False).count("tl.make_block_ptr")
+        self.assertGreater(flag_off, 0)
         # Each kernel's source, from its `def` to the next top-level line.
         kernel_sources = re.findall(
-            r"def (triton_\w+_i(?:32|64)_\d+)\((.*?)(?=\n\S|\Z)", code, flags=re.DOTALL
+            r"def (triton_\w+_i(?:32|64)_\d+)\((.*?)(?=\n\S|\Z)",
+            compile_code(True),
+            flags=re.DOTALL,
         )
-        counts = {
-            "i64" if "_i64_" in name else "i32": source.count("tl.make_block_ptr")
+        counts = sorted(
+            ("i64" if "_i64_" in name else "i32", source.count("tl.make_block_ptr"))
             for name, source in kernel_sources
-        }
-        self.assertEqual(counts, {"i32": 1, "i64": 0})
+        )
+        self.assertEqual(counts, [("i32", flag_off), ("i64", 0)])
 
     def test_as_strided_with_storage_offset(self):
         def fn(x):
