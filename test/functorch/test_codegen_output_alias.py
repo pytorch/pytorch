@@ -549,7 +549,8 @@ class TestCodegenOutputAlias(TestCase):
         """
         Regression test for #209354: when aliasing a uint8 input as an int64
         slice under dynamic shapes, gen_alias_from_base must interpret size,
-        stride, and storage_offset in the target dtype's element units.
+        stride, and storage_offset in the target dtype's element units while
+        preserving storage sharing and the shared version counter.
         """
 
         def fn(s, n):
@@ -561,7 +562,11 @@ class TestCodegenOutputAlias(TestCase):
             expected = fn(x, n)
             actual = compiled(x, n)
             self.assertEqual(actual, expected)
-            self.assertEqual(actual.dtype, torch.int64)
+            self.assertEqual(actual.data_ptr(), x.data_ptr())
+            self.assertEqual(actual.storage_offset(), expected.storage_offset())
+            ver_before = x._version
+            actual[0] += 1
+            self.assertGreater(x._version, ver_before)
 
         def offset_fn(s, n):
             return s[8 : 8 + 8 * n].view(torch.int64)
@@ -569,7 +574,11 @@ class TestCodegenOutputAlias(TestCase):
         compiled_offset = torch.compile(offset_fn, backend="aot_eager", dynamic=True)
         for n in (2, 5):
             x = torch.arange(8 + 8 * n + 11, dtype=torch.uint8)
-            self.assertEqual(compiled_offset(x, n), offset_fn(x, n))
+            expected = offset_fn(x, n)
+            actual = compiled_offset(x, n)
+            self.assertEqual(actual, expected)
+            self.assertEqual(actual.data_ptr(), expected.data_ptr())
+            self.assertEqual(actual.storage_offset(), expected.storage_offset())
 
 
 if __name__ == "__main__":

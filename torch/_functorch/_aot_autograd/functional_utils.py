@@ -384,14 +384,16 @@ def gen_alias_from_base(
     size = target_meta_tensor.size()
     stride = target_meta_tensor.stride()
     storage_offset = target_meta_tensor.storage_offset()
+    base_elem = aliased_base_tensor.element_size()
+    target_elem = target_meta_tensor.element_size()
     # If the target lives on a different storage than the aliased base
     # (e.g. because inductor's copy_misaligned_inputs cloned the input to
     # obtain an aligned buffer), ``target.storage_offset()`` is expressed in
     # the cloned storage and would pick the wrong slice when applied via
     # ``as_strided()`` on the original aliased base tensor. Translate the
-    # offset: the traced FakeTensor's storage_offset equals the trace-time
-    # RELATIVE offset from the input, so add back the runtime input's
-    # ``storage_offset`` to keep the alias anchored to the correct slice.
+    # runtime input's ``storage_offset`` from base-element units to bytes and
+    # then into target-element units, checking divisibility so misaligned
+    # offsets fail like eager ``view(dtype)`` instead of truncating.
     # Compare storages via ``_cdata`` (raw c10::Storage handle) rather than
     # ``.data_ptr()`` so this is safe on fake/meta storages that would raise
     # from ``.data_ptr()`` during AOT tracing.
@@ -400,10 +402,16 @@ def gen_alias_from_base(
         != target_meta_tensor.untyped_storage()._cdata
     ):
         base_offset = aliased_base_tensor.storage_offset()
-        if aliased_base_tensor.element_size() != target_meta_tensor.element_size():
-            base_offset = (
-                base_offset * aliased_base_tensor.element_size()
-            ) // target_meta_tensor.element_size()
+        if base_elem != target_elem:
+            byte_offset = base_offset * base_elem
+            torch._check(
+                byte_offset % target_elem == 0,
+                lambda: (
+                    f"Cannot view tensor with storage byte offset {byte_offset} "
+                    f"as dtype {target_meta_tensor.dtype} (element size {target_elem})"
+                ),
+            )
+            base_offset = byte_offset // target_elem
         storage_offset = base_offset + storage_offset
     if aliased_base_tensor.is_complex() and not target_meta_tensor.is_complex():
         aliased_out = torch.view_as_real(aliased_base_tensor).as_strided(
@@ -413,16 +421,28 @@ def gen_alias_from_base(
         aliased_out = torch.view_as_complex(aliased_base_tensor).as_strided(
             size, stride, storage_offset
         )
-    elif aliased_base_tensor.element_size() != target_meta_tensor.element_size():
-        aliased_out = torch.empty(
-            0, dtype=target_meta_tensor.dtype, device=aliased_base_tensor.device
-        ).set_(aliased_base_tensor.untyped_storage(), storage_offset, size, stride)
+    elif base_elem != target_elem:
+        # Build the alias from view ops only so it preserves the shared version
+        # counter, outer wrapper subclass dispatch, and storage bounds checks.
+        flat_nbytes = aliased_base_tensor.untyped_storage().nbytes()
+        flat_len = (
+            (flat_nbytes // target_elem) * (target_elem // base_elem)
+            if base_elem < target_elem
+            else flat_nbytes // base_elem
+        )
+        aliased_out = (
+            aliased_base_tensor.as_strided((flat_len,), (1,), 0)
+            .view(target_meta_tensor.dtype)
+            .as_strided(size, stride, storage_offset)
+        )
     else:
         aliased_out = aliased_base_tensor.as_strided(size, stride, storage_offset)
     # For outputs aliasing inputs, we need to check if the requires-gradness has changed.
     aliased_out = patch_requires_grad(aliased_out)
     # For outputs aliasing inputs, we need to check if the dtype has changed.
-    # as_strided() is the "most generic" view, but it does not cover cross-dtype views
+    # Same-element-size cross-dtype views arrive here in the base dtype and
+    # need a trailing .view(dtype). (Different-element-size views already
+    # converted to target_meta_tensor.dtype above.)
     if aliased_out.dtype != target_meta_tensor.dtype:
         aliased_out = aliased_out.view(target_meta_tensor.dtype)
     return aliased_out
