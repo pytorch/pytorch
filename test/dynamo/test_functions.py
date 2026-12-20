@@ -7556,6 +7556,36 @@ class GraphModule(torch.nn.Module):
         self.assertEqual(got[:5], fn(x)[:5])
         self.assertEqual(got[:5], (True, False, False, False, False))
 
+    def test_method_type_richcompare(self):
+        # A types.MethodType(fn, obj) method compares like an attribute-bound one.
+        class Counter:
+            def m(self, x):
+                return x + 1
+
+            def n(self, x):
+                return x + 2
+
+        a, b = Counter(), Counter()
+
+        def fn(x):
+            made = types.MethodType(Counter.m, a)
+            c1, c2 = Counter(), Counter()
+            return (
+                x + 1,
+                made == a.m,
+                a.m == made,
+                made != a.m,
+                made == types.MethodType(Counter.m, a),
+                made == a.n,
+                made == types.MethodType(Counter.m, b),
+                made == 1,
+                # Decided by the functions; c1 and c2 have no known identity.
+                types.MethodType(Counter.m, c1) == types.MethodType(Counter.n, c2),
+            )
+
+        x = torch.randn(3)
+        self.assertEqual(torch.compile(fn, backend="eager", fullgraph=True)(x), fn(x))
+
     def test_method_vt_richcompare_ordering_is_type_error(self):
         class Counter:
             def m(self, x):
