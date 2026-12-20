@@ -955,7 +955,12 @@ class RangeVariable(BaseListVariable):  # noqa: RVT001
             i = pynumber_index(tx, arg)
             return self.apply_index(tx, i.as_python_constant())
         elif pyslice_check(arg):
-            return self.apply_slice(arg.as_index_slice(tx))
+            index = arg.as_index_slice(tx)
+            if index.step == 0:
+                raise_observed_exception(
+                    ValueError, tx, args=["slice step cannot be zero"]
+                )
+            return self.apply_slice(index)
         raise_type_error(
             tx,
             f"range indices must be integers or slices, not {arg.python_type_name()}",
