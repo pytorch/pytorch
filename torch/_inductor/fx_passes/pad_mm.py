@@ -449,6 +449,7 @@ def should_pad_bench_key(
         op,
         input if input is None else tensor_key(input),
         fp32_precision,
+        torch._inductor.config.deterministic_mode_enabled(),
     )
 
     key = str(key)
@@ -527,8 +528,7 @@ def is_padded_faster(key: str, ori_time: float, pad_time: float) -> bool:
         ].get("value", 1.1)
         counters["inductor"]["shape_padding_multiplier"] += 1
     padded_is_faster = _skip_do_bench_times or ori_time > pad_time * multiplier
-    if not torch._inductor.config.deterministic_mode_enabled():
-        set_cached_should_pad(key, padded_is_faster)
+    set_cached_should_pad(key, padded_is_faster)
     return padded_is_faster
 
 
@@ -580,8 +580,6 @@ def should_pad(
 
     # Note that if you're tempted to insert a dynamo_timed call here, this function can
     # be called enough that the dynamo_timed overhead is not negligible.
-    if torch._inductor.config.deterministic_mode_enabled():
-        return _should_pad_uncached(match, mat1, mat2, op, input)
     return _should_pad(match, mat1, mat2, op, input)
 
 
@@ -601,7 +599,10 @@ def get_do_bench(device_type: str) -> Callable[[Callable[[], Any]], float]:
     )
 
 
-def _should_pad_uncached(
+@memoizers.should_pad_memoizer.memoize(
+    custom_params_encoder=encoders.should_pad_params_encoder
+)
+def _should_pad(
     match: Match,
     mat1: Tensor,
     mat2: Tensor,
@@ -655,10 +656,9 @@ def _should_pad_uncached(
         # since it does file io
         key = should_pad_bench_key(match, mat1, mat2, op, input)
 
-        if not torch._inductor.config.deterministic_mode_enabled():
-            cached_pad = get_cached_should_pad(key)
-            if cached_pad is not None:
-                return cached_pad
+        cached_pad = get_cached_should_pad(key)
+        if cached_pad is not None:
+            return cached_pad
 
         def realize_tensor(t):
             if is_fake_tensor(t):
@@ -817,11 +817,6 @@ def _should_pad_uncached(
         return is_padded_faster(key, ori_time, pad_time)
 
 
-_should_pad = memoizers.should_pad_memoizer.memoize(
-    custom_params_encoder=encoders.should_pad_params_encoder
-)(_should_pad_uncached)
-
-
 def get_context(
     mat1: Tensor,
     mat2: Tensor,
@@ -920,10 +915,7 @@ def run_autoheuristic(
             if ori_time is None:
                 set_cached_base_mm_benchmark_time(ori_time_key, ah_ori_time)
             return is_padded_faster(key, ah_ori_time, ah_pad_time)
-    if (
-        ah_should_pad is not None
-        and not torch._inductor.config.deterministic_mode_enabled()
-    ):
+    if ah_should_pad is not None:
         set_cached_should_pad(key, ah_should_pad)
     return ah_should_pad
 
