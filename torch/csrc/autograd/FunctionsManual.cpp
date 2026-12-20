@@ -5823,7 +5823,8 @@ Tensor ldexp_self_backward(const Tensor& grad, const Tensor& other) {
   const auto n2 = rem1.clamp(-max_step, max_step);
   const auto n3 = rem1 - n2;
   const auto st = grad.scalar_type();
-  return ((grad * n1.to(st).exp2()) * n2.to(st).exp2()) * n3.to(st).exp2();
+  // Apply smaller shifts first so subnormal results round only on the final step.
+  return ((grad * n3.to(st).exp2()) * n2.to(st).exp2()) * n1.to(st).exp2();
 }
 
 Tensor sinc_backward(const Tensor& grad, const Tensor& self) {
