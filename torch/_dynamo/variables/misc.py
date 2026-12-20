@@ -230,15 +230,15 @@ class SuperVariable(VariableTracker):
         # pyrefly: ignore [unbound-name]
         for index in range(start_index, len(search_mro)):
             # Don't call getattr, just check the __dict__ of the class
-            if resolved_getattr := search_mro[index].__dict__.get(name, NO_SUCH_SUBOBJ):
-                if resolved_getattr is not NO_SUCH_SUBOBJ:
-                    # Equivalent of something like type(L['self']).__mro__[1].attr_name
-                    if type_to_use_source:
-                        source = AttrSource(
-                            GetItemSource(TypeMROSource(type_to_use_source), index),
-                            name,
-                        )
-                    return resolved_getattr, source
+            resolved_getattr = search_mro[index].__dict__.get(name, NO_SUCH_SUBOBJ)
+            if resolved_getattr is not NO_SUCH_SUBOBJ:
+                # Equivalent of something like type(L['self']).__mro__[1].attr_name
+                if type_to_use_source:
+                    source = AttrSource(
+                        GetItemSource(TypeMROSource(type_to_use_source), index),
+                        name,
+                    )
+                return resolved_getattr, source
 
         if mro_lookup(super, name) is NO_SUCH_SUBOBJ:
             # super_getattro falls back to PyObject_GenericGetAttr on the super
@@ -1822,16 +1822,23 @@ class CallMethodVariable(VariableTracker):  # noqa: RVT001
         self, tx: "InstructionTranslatorBase", other: VariableTracker, op: str
     ) -> VariableTracker:
         # meth_richcompare / method_richcompare: only == and != against another
-        # bound method; equal iff the receivers are the same object and the
-        # names resolve to the same function on their types.
+        # bound method; equal iff the names resolve to the same function on
+        # their types and the receivers are the same object.
         if op not in ("__eq__", "__ne__") or not isinstance(other, CallMethodVariable):
             return variables.ConstantVariable.create(NotImplemented)
-        same_self = vt_identity_compare(self.obj, other.obj)
-        if same_self is None:
-            unimplemented_undecidable_method_receiver(self, other, op)
         fn = mro_lookup(self.obj.python_type(), self.method_name)
         other_fn = mro_lookup(other.obj.python_type(), other.method_name)
-        equal = same_self.as_python_constant() and fn is other_fn
+        if fn is NO_SUCH_SUBOBJ or other_fn is NO_SUCH_SUBOBJ:
+            # A receiver whose python_type() does not hold the method, e.g.
+            # AutogradFunctionVariable.apply: fall back to the name.
+            equal = self.method_name == other.method_name
+        else:
+            equal = fn is other_fn
+        if equal:
+            same_self = vt_identity_compare(self.obj, other.obj)
+            if same_self is None:
+                unimplemented_undecidable_method_receiver(self, other, op)
+            equal = same_self.as_python_constant()
         return variables.ConstantVariable.create(equal if op == "__eq__" else not equal)
 
 
