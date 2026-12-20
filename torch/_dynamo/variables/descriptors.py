@@ -263,11 +263,6 @@ class WrapperDescriptorVariable(DescriptorVariable):
         sd = _compute_slotdefs(objclass).get(name)
         if vt_cls is not None and sd is not None:
             impl = getattr(vt_cls, sd.impl)
-            if self.descriptor is object.__getattribute__ and isinstance(
-                obj, UserDefinedObjectVariable
-            ):
-                # PyObject_GenericGetAttr; SuperVariable delegates the same way.
-                impl = UserDefinedObjectVariable.generic_getattr
             return sd.wrapper(obj, tx, impl, rest, kwargs)
         return self.owner.call_method(
             tx, self.descriptor.__name__, [obj, *rest], kwargs
