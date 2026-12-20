@@ -157,9 +157,13 @@ class __promote : public __promote_imp<_A1, _A2, _A3> {};
 #ifdef USE_ROCM
 const std::string jit_preamble = R"ESCAPE(
 #pragma clang force_cuda_host_device begin
-// HIP declares no float overload of erfinv; template avoids colliding if a future HIP adds one.
+// HIP has no float erfinv overload, so erfinv(float) promotes to __ocml_erfinv_f64. Applies to
+// every ROCm jiterator program; integers keep the double overload, and a future non-template HIP
+// float erfinv(float) wins over this template.
+template <bool B> struct __jit_erfinv_enable {};
+template <> struct __jit_erfinv_enable<true> { using type = float; };
 template <typename T>
-inline float erfinv(T x) {
+inline typename __jit_erfinv_enable<__is_floating_point(T) || __is_class(T)>::type erfinv(T x) {
   return erfinvf(static_cast<float>(x));
 }
 )ESCAPE";
