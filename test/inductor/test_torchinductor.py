@@ -25138,6 +25138,19 @@ if RUN_GPU:
             self.assertIn("0x80000000", code[0])
             torch.testing.assert_close(result, fn(inp))
 
+        @torch._inductor.config.patch(
+            {"triton.tile_reductions": True, "triton.coalesce_tiling_analysis": False}
+        )
+        @parametrize("dynamic", (False, True))
+        def test_tiled_reduction_keeps_reduction_in_reduction_dims(self, dynamic):
+            x = torch.randn(64, 288, device=GPU_TYPE)
+            if dynamic:
+                torch._dynamo.mark_dynamic(x, 0)
+            actual, code = run_and_get_code(torch.compile(torch.softmax), x, -1)
+            self.assertEqual(actual, torch.softmax(x, -1))
+            # The bad tiling folds the reduction into xnumel and emits r0_numel = 1.
+            FileCheck().check("r0_numel = 288").run(code[0])
+
         def test_3d_reductions_with_max_tiles_3(self):
             """Test that max_tiles=3 permits an R0/R1/R2 pure reduction."""
 
