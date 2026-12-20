@@ -810,8 +810,46 @@ else()
 endif()
 
 
+# A target has a single PCH, so with precompiled headers each CPU capability's
+# kernel sources go to their own object library, built with that capability's
+# flags. The objects follow torch_cpu's own sources, as required by
+# NOTE [ Linking AVX and non-AVX files ]; DEFAULT is first in CPU_CAPABILITY_NAMES.
+set(Caffe2_CPU_KERNEL_OBJECTS)
+set(Caffe2_CPU_KERNEL_LIBS)
+if(USE_PRECOMPILED_HEADERS AND NOT MSVC AND NOT BUILD_LIBTORCHLESS AND CPU_CAPABILITY_NAMES)
+  foreach(i RANGE ${NUM_CPU_CAPABILITY_NAMES})
+    list(GET CPU_CAPABILITY_NAMES ${i} cap)
+    set(kernel_srcs ${Caffe2_CPU_SRCS})
+    list(FILTER kernel_srcs INCLUDE REGEX "\\.cpp\\.${cap}\\.cpp$")
+    if(NOT kernel_srcs)
+      continue()
+    endif()
+    list(REMOVE_ITEM Caffe2_CPU_SRCS ${kernel_srcs})
+    list(APPEND Caffe2_CPU_KERNEL_SRCS ${kernel_srcs})
+    set(kernel_lib torch_cpu_kernels_${cap})
+    add_library(${kernel_lib} OBJECT ${kernel_srcs})
+    # Sources get the capability flags from Codegen.cmake; the PCH needs them too.
+    list(GET CPU_CAPABILITY_FLAGS ${i} cap_flags)
+    set_source_files_properties(${CMAKE_CURRENT_BINARY_DIR}/CMakeFiles/${kernel_lib}.dir/cmake_pch.hxx.cxx
+        PROPERTIES COMPILE_FLAGS "${cap_flags} -DCPU_CAPABILITY=${cap} -DCPU_CAPABILITY_${cap}")
+    # Mirror torch_cpu (still being defined), so the settings cannot drift.
+    # OBJECT libraries are not linked: link libraries only give usage requirements.
+    torch_compile_options(${kernel_lib})
+    set_target_properties(${kernel_lib} PROPERTIES POSITION_INDEPENDENT_CODE ON)
+    target_link_libraries(${kernel_lib} PRIVATE $<TARGET_PROPERTY:torch_cpu,LINK_LIBRARIES>)
+    target_compile_definitions(${kernel_lib} PRIVATE $<TARGET_PROPERTY:torch_cpu,COMPILE_DEFINITIONS>
+        $<$<STREQUAL:$<TARGET_PROPERTY:torch_cpu,TYPE>,SHARED_LIBRARY>:torch_cpu_EXPORTS>)
+    target_compile_options(${kernel_lib} PRIVATE $<TARGET_PROPERTY:torch_cpu,COMPILE_OPTIONS>)
+    target_include_directories(${kernel_lib} PRIVATE $<TARGET_PROPERTY:torch_cpu,INCLUDE_DIRECTORIES>)
+    list(APPEND Caffe2_CPU_KERNEL_LIBS ${kernel_lib})
+    target_precompile_headers(${kernel_lib} PRIVATE
+        "$<$<COMPILE_LANGUAGE:CXX>:ATen/core/ATen_kernel_pch.h>")
+    list(APPEND Caffe2_CPU_KERNEL_OBJECTS $<TARGET_OBJECTS:${kernel_lib}>)
+  endforeach()
+endif()
+
 if(NOT BUILD_LIBTORCHLESS)
-add_library(torch_cpu ${Caffe2_CPU_SRCS})
+add_library(torch_cpu ${Caffe2_CPU_SRCS} ${Caffe2_CPU_KERNEL_OBJECTS})
 if(HAVE_SOVERSION)
   set_target_properties(torch_cpu PROPERTIES
       VERSION ${TORCH_VERSION} SOVERSION ${TORCH_SOVERSION})
@@ -826,6 +864,7 @@ if("${CMAKE_CXX_COMPILER_ID}" MATCHES "Clang")
     target_compile_options_if_supported(torch_cuda "-Werror=missing-prototypes")
   endif()
   get_target_property(TORCH_CPU_SOURCES torch_cpu SOURCES)
+  list(APPEND TORCH_CPU_SOURCES ${Caffe2_CPU_KERNEL_SRCS})
   foreach(generated_file IN LISTS GENERATED_CXX_TORCH)
     set_property(SOURCE ${generated_file} APPEND PROPERTY COMPILE_OPTIONS "-Wno-missing-prototypes" "-Wno-error=missing-prototypes" "-mllvm" "-openmp-opt-disable")
   endforeach()
@@ -890,14 +929,15 @@ endif()
 if(USE_PRECOMPILED_HEADERS)
   target_precompile_headers(torch_cpu PRIVATE
       "$<$<COMPILE_LANGUAGE:CXX>:ATen/core/ATen_pch.h>")
-  # Exclude some files from using PCH
   set_source_files_properties(
       # Not built with OpenMP, so PCH is invalid
       ${CMAKE_SOURCE_DIR}/aten/src/ATen/MapAllocator.cpp
-      # Builds with incompatible compiler flags
-      ${Caffe2_CPU_SRCS_AVX2}
-      ${Caffe2_CPU_SRCS_AVX512}
       PROPERTIES SKIP_PRECOMPILE_HEADERS ON)
+  if(NOT Caffe2_CPU_KERNEL_LIBS)
+    # Builds with incompatible compiler flags
+    set_source_files_properties(${Caffe2_CPU_SRCS_AVX2} ${Caffe2_CPU_SRCS_AVX512}
+        PROPERTIES SKIP_PRECOMPILE_HEADERS ON)
+  endif()
 endif()
 
 # Pass path to PocketFFT
@@ -1724,7 +1764,9 @@ if(USE_MPI)
 endif()
 target_include_directories(torch_cpu INTERFACE $<INSTALL_INTERFACE:include>)
 target_include_directories(torch_cpu PRIVATE ${Caffe2_CPU_INCLUDE})
-target_include_directories(torch_cpu SYSTEM PRIVATE "${Caffe2_DEPENDENCY_INCLUDE}")
+foreach(tgt torch_cpu ${Caffe2_CPU_KERNEL_LIBS})
+  target_include_directories(${tgt} SYSTEM PRIVATE "${Caffe2_DEPENDENCY_INCLUDE}")
+endforeach()
 
 target_compile_definitions(torch_cpu PRIVATE CAFFE2_BUILD_MAIN_LIB)
 if(USE_CUDA)
