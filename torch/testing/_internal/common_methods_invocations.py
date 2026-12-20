@@ -5795,6 +5795,27 @@ def sample_inputs_cutedsl_topk(op_info, device, dtype, requires_grad, **kwargs):
         yield SampleInput(make_arg((4, 64, N)).contiguous(), args=(K,))
 
 
+def sample_inputs_index_put_flydsl_segmented(op_info, device, dtype, requires_grad, **kwargs):
+    # fp32 shapes inside the registration gate of the FlyDSL deterministic
+    # segmented row scatter-add (torch/_native/ops/scatter_add/
+    # flydsl_segmented_impl.py). It is not registered at import yet, so until
+    # then these samples run ATen. Integer data with about 49 updates per row
+    # keeps every partial sum exact, so CPU, ATen and FlyDSL agree exactly.
+    m, f, n = 4096, 64, 200_000
+    gen = torch.Generator().manual_seed(1930)
+
+    def ints(shape):
+        return torch.randint(-4, 5, shape, generator=gen).to(device=device, dtype=dtype)
+
+    rows = torch.randint(0, m, (n,), generator=gen).to(device)
+    signed = torch.randint(-m, m, (n,), generator=gen).to(device)
+    yield SampleInput(ints((m, f)), args=((rows,), ints((n, f))), kwargs={"accumulate": True})
+    yield SampleInput(ints((m, f)), args=((signed.int(),), ints((n, f))), kwargs={"accumulate": True})
+    yield SampleInput(
+        ints((m, 8, 8)), args=((rows,), ints((n, 8, 8))), kwargs={"accumulate": True}
+    )
+
+
 def sample_inputs_flydsl_topk(op_info, device, dtype, requires_grad, **kwargs):
     from torch._native.ops.topk.flydsl_impl import (
         _min_rows_for_full_wave,
@@ -23643,6 +23664,45 @@ if "flydsl" in dsl_ops_by_dsl:
                     unittest.expectedFailure,
                     "TestCommon", "test_dtypes",
                 ),
+            ),
+        )
+    )
+
+    from torch._native.ops.scatter_add.flydsl_segmented_impl import (
+        _GATED_DTYPES as _flydsl_segmented_dtypes,
+        _SUPPORTED_ARCHES as _flydsl_segmented_supported_arches,
+    )
+
+    dsl_ops_by_dsl["flydsl"].append(
+        OpInfo(
+            "index_put",
+            variant_test_name="flydsl_segmented",
+            dtypes=custom_types(*_flydsl_segmented_dtypes),
+            dtypesIfCUDA=custom_types(*_flydsl_segmented_dtypes),
+            supports_out=False,
+            supports_autograd=False,
+            supports_forward_ad=False,
+            supports_fwgrad_bwgrad=False,
+            test_neg_view=False,
+            sample_inputs_func=sample_inputs_index_put_flydsl_segmented,
+            decorators=[
+                onlyCUDA,
+                skipIfNoFlyDSL,
+                skipCUDAIf(
+                    not (
+                        TEST_CUDA
+                        and _flydsl_utils._is_supported_arch(
+                            torch.cuda.current_device(),
+                            _flydsl_segmented_supported_arches,
+                        )
+                    ),
+                    "flydsl segmented scatter-add override requires gfx950",
+                ),
+            ],
+            skips=(
+                # Other dtypes fall through to ATen and appear supported, as
+                # for the rms_norm variant above.
+                DecorateInfo(unittest.expectedFailure, "TestCommon", "test_dtypes"),
             ),
         )
     )

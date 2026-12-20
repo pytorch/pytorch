@@ -1168,6 +1168,18 @@ class TestIndexingDevice(TestCase):
     @onlyAccelerator
     @expectedFailureMPS
     def test_index_put_large_indices(self, device):
+        # This pins ATen's ROCm index_put_with_sort (#138259), which rounds to
+        # the destination dtype after every duplicate, as the CPU kernel does.
+        # The FlyDSL deterministic segmented scatter-add serves the fp32 shapes
+        # here on gfx950 when it is registered (and every dtype when forced).
+        # It rounds once and sums runs of more than 256 updates as a tree, so
+        # it is disabled here;
+        # test/python_native/test_segmented_row_scatter_add_flydsl.py checks it
+        # against an fp64 reference.
+        with torch.backends.python_native.flydsl.disabled():
+            self._test_index_put_large_indices(device)
+
+    def _test_index_put_large_indices(self, device):
         def generate_indices(num_indices: int, index_range: int):
             indices = []
             for _ in range(num_indices):
