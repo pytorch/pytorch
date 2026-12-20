@@ -8,8 +8,8 @@ namespace {
 // SourceImporterImpl reference. This helps resolve the
 // __torch__.torch.classes.backends.{backend_name} symbols in the generated code
 // for the LoweredModule.
-struct ClassNamespaceValue : public SugaredValue {
-  explicit ClassNamespaceValue(c10::QualifiedName name)
+struct BackendClassNamespaceValue : public SugaredValue {
+  explicit BackendClassNamespaceValue(c10::QualifiedName name)
       : basename_(std::move(name)) {}
 
   std::shared_ptr<SugaredValue> attr(
@@ -24,7 +24,7 @@ struct ClassNamespaceValue : public SugaredValue {
     }
 
     // If it's not a custom class, assume it's another namespace
-    return std::make_shared<ClassNamespaceValue>(std::move(fullName));
+    return std::make_shared<BackendClassNamespaceValue>(std::move(fullName));
   }
 
   std::string kind() const override {
@@ -45,7 +45,8 @@ struct LoweredModuleResolver : public Resolver {
     if (name == "torch") {
       return std::make_shared<BuiltinModule>("aten");
     } else if (name == "__torch__") {
-      return std::make_shared<ClassNamespaceValue>(c10::QualifiedName(name));
+      return std::make_shared<BackendClassNamespaceValue>(
+          c10::QualifiedName(name));
     } else if (name == "Exception") {
       return std::make_shared<ExceptionValue>(name);
     }

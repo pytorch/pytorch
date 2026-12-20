@@ -12,12 +12,12 @@
 namespace torch::jit {
 
 namespace {
-using OperatorMap =
+using OperatorRegistryMap =
     std::unordered_map<Symbol, std::vector<std::shared_ptr<Operator>>>;
 struct OperatorRegistry {
  private:
   std::shared_mutex lock;
-  OperatorMap operators;
+  OperatorRegistryMap operators;
   // list of operators whose schema have not yet been parsed, and must
   // be registered before any call to lookup an operator
   std::vector<std::shared_ptr<Operator>> to_register;
@@ -208,7 +208,7 @@ OperatorRegistry& getRegistry() {
   return r;
 }
 
-bool printerHasSpecialCaseFor(Symbol sym) {
+bool isSymbolWithPrinterSpecialCase(Symbol sym) {
   using namespace at;
   // WARNING: by adding a value to this set, you are asserting
   // that you have also added special handling of this symbol to
@@ -365,7 +365,7 @@ bool aliasAnalysisHasSpecialCaseFor(Symbol symbol) {
 void registerOperator(Operator&& op) {
   if (op.schema().is_varret()) {
     Symbol s = Symbol::fromQualString(op.schema().name());
-    if (!printerHasSpecialCaseFor(s)) {
+    if (!isSymbolWithPrinterSpecialCase(s)) {
       TORCH_CHECK(
           false,
           "Missing special case in python printer for non-schematized"

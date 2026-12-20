@@ -226,7 +226,7 @@ void HashProvider::visit(const IntrinsicsPtr& v) {
   // should not hash to anything and this is the best we can do.
   if (v->op_type() == kRand) {
     // NOLINTNEXTLINE(clang-analyzer-security.insecureAPI.rand)
-    putHash(v, (SimplifierHashType)rand());
+    putHash(v, (SimplifierHashType)std::rand());
     return;
   }
 

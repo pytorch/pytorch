@@ -59,7 +59,7 @@ Py_ssize_t THPVariable_length(PyObject* self) {
 // a tuple/list of FCDs which triggers a split behavior, but you can
 // only do it at the top level) and it's all the dispatcher will do
 // as well.
-static bool sequence_has_torch_function(PyObject* seq) {
+static bool index_sequence_has_torch_function(PyObject* seq) {
   auto length = PySequence_Length(seq);
   if (length < 0) {
     PyErr_Clear();
@@ -108,7 +108,7 @@ static int64_t count_specified_dimensions(
       // NB: do NOT use PySequence_Check, that will grab things like Numpy
       // arrays
       if (!skip_torch_function && (PyTuple_Check(obj) || PyList_Check(obj))) {
-        if (sequence_has_torch_function(obj)) {
+        if (index_sequence_has_torch_function(obj)) {
           return -1; // Signal torch function handling needed
         }
       }

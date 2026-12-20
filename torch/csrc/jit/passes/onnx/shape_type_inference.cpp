@@ -81,14 +81,14 @@ void MergeInferredTypeAndSetMap(
 
 namespace {
 namespace onnx_torch = ::torch::onnx;
-namespace onnx = ::ONNX_NAMESPACE;
+namespace onnx_ns = ::ONNX_NAMESPACE;
 
 // SymbolDimMap is a Torch-to-ONNX shape look-up. This is built so it can be
 // returned by the export function. During the export however, when we come
 // across new ONNX shapes, the reverse look-up is needed. To avoid incurring
 // a linear-time look-up, we maintain DimSymbolMap in parallel.
 c10::ShapeSymbol ONNXDimToShapeSymbol(
-    const onnx::TensorShapeProto_Dimension& dim,
+    const onnx_ns::TensorShapeProto_Dimension& dim,
     SymbolDimMap& symbol_dim_map,
     DimSymbolMap& dim_symbol_map) {
   if (dim.has_dim_value()) {
@@ -114,7 +114,7 @@ c10::ShapeSymbol ONNXDimToShapeSymbol(
 }
 
 TensorTypePtr TorchTensorTypeFromONNX(
-    const onnx::TypeProto_Tensor& onnx_tensor_type,
+    const onnx_ns::TypeProto_Tensor& onnx_tensor_type,
     SymbolDimMap& symbol_dim_map,
     DimSymbolMap& dim_symbol_map) {
   std::optional<at::ScalarType> scalar_type;
@@ -150,7 +150,7 @@ TensorTypePtr TorchTensorTypeFromONNX(
 }
 
 ListTypePtr TorchListTypeFromONNX(
-    const onnx::TypeProto_Sequence& onnx_sequence_type,
+    const onnx_ns::TypeProto_Sequence& onnx_sequence_type,
     SymbolDimMap& symbol_dim_map,
     DimSymbolMap& dim_symbol_map) {
   if (onnx_sequence_type.has_elem_type()) {
@@ -168,7 +168,7 @@ ListTypePtr TorchListTypeFromONNX(
 
 void UpdateTorchValueByOnnxValueInfo(
     Value* v,
-    const onnx::ValueInfoProto& p_info,
+    const onnx_ns::ValueInfoProto& p_info,
     SymbolDimMap& symbol_dim_map,
     DimSymbolMap& dim_symbol_map) {
   if (!p_info.has_type()) {
@@ -257,10 +257,10 @@ Value* CloneValueFromListConstruct(
   auto lc_node = v->node();
   TORCH_INTERNAL_ASSERT(lc_node->kind() == ::c10::prim::ListConstruct);
   // In jit/passes/onnx/peephole.cpp::eraseListConstruct,
-  // prim::ListConstruct is converted to onnx::Concat. The conversion should
+  // prim::ListConstruct is converted to onnx_ns::Concat. The conversion should
   // eventually be moved to symbolic. For now, treat this operator as
   // special case, and change from list type to tensor type. The scalar type
-  // is preserved. If the elemtype is Int, insert an onnx::Concat node into
+  // is preserved. If the elemtype is Int, insert an onnx_ns::Concat node into
   // the graph.
   TypePtr elem = v->type()->castRaw<ListType>()->getElementType();
   std::optional<at::ScalarType> scalar_type = std::nullopt;
@@ -378,7 +378,7 @@ bool IsGraphValidForInference(const std::shared_ptr<Graph>& graph) {
 
 void ConvertGraphToONNXProto(
     const std::shared_ptr<Graph>& graph,
-    std::shared_ptr<onnx::ModelProto>& model_proto,
+    std::shared_ptr<onnx_ns::ModelProto>& model_proto,
     SymbolDimMap& symbol_dim_map,
     DimSymbolMap& dim_symbol_map,
     int opset_version) {
@@ -1006,12 +1006,12 @@ void ProcessReshapeNode(Node* n, int opset_version) {
   if (TensorTypePtr shape_type = n->input(1)->type()->cast<TensorType>()) {
     // Set rank to Reshape output if possible.
     // From shape inference, we have:
-    // %4236 : Float(*, device=cpu) = onnx::Transpose[perm=[0]](%4235)
-    // %4237 : Long(2, strides=[1], device=cpu) = onnx::Concat[axis=0](%4232)
-    // %4238 : FloatTensor(device=cpu) = onnx::Reshape(%4236, %4237)
+    // %4236 : Float(*, device=cpu) = onnx_ns::Transpose[perm=[0]](%4235)
+    // %4237 : Long(2, strides=[1], device=cpu) = onnx_ns::Concat[axis=0](%4232)
+    // %4238 : FloatTensor(device=cpu) = onnx_ns::Reshape(%4236, %4237)
     // We can have it as SymbolicShape with known rank:
     // %4238 : Float(*, *, strides=[2480, 1], requires_grad=0, device=cpu) =
-    // onnx::Reshape(%4236, %4237)
+    // onnx_ns::Reshape(%4236, %4237)
     auto shape_type_dim = shape_type->dim();
     if (shape_type_dim.has_value()) {
       auto shape_type_size = shape_type->sizes()[0];
@@ -1718,7 +1718,7 @@ void SpecialPostProcess(Node* n) {
         if (seq_node->kind() == ::c10::onnx::SequenceEmpty) {
           update_sequence_empty_dtype(seq_node, t_type);
         } else if (seq_node->kind() == prim::Param) {
-          // Try to find original onnx::SequenceEmpty node in outer block.
+          // Try to find original onnx_ns::SequenceEmpty node in outer block.
           auto seq_empty_n = find_sequence_empty(n->input(0), t_type);
           if (seq_empty_n) {
             update_sequence_empty_dtype(seq_empty_n, t_type);
@@ -1731,7 +1731,7 @@ void SpecialPostProcess(Node* n) {
     }
     case ::c10::onnx::Cast: {
       // ONNX shape inference is not able to assign output tensor shape,
-      // when input to onnx::Cast has incomplete tensor shape, for example
+      // when input to onnx_ns::Cast has incomplete tensor shape, for example
       // missing shape, rank, dtype, etc. This postprocess sets the correct
       // dtype for output tensor, since the dtype info is stored in Cast
       // attribute.
@@ -1745,7 +1745,7 @@ void SpecialPostProcess(Node* n) {
     }
     case ::c10::onnx::ConstantOfShape: {
       // ONNX shape inference is not able to propagate output tensor shape
-      // for onnx::ConstantOfShape if input `shape` is not constant.
+      // for onnx_ns::ConstantOfShape if input `shape` is not constant.
       // This is a temporary solution when some partial information is
       // available, for example, knowing rank of output tensor, or knowing
       // symbolic shape. This solution won't be needed once we have proper
@@ -1757,13 +1757,13 @@ void SpecialPostProcess(Node* n) {
         auto v_type = n->output()->type()->cast<TensorType>();
         if (v_type && !v_type->sizes().concrete_sizes()) {
           if (orig_type && orig_type->dim()) {
-            // Assign symbolic shape of original input of onnx::Shape.
+            // Assign symbolic shape of original input of onnx_ns::Shape.
             v_type = v_type->withSymbolicShapes(orig_type->symbolic_sizes());
             n->output()->setType(v_type);
           } else if (
               shape_node->input()->node()->kind() ==
               ::c10::prim::ListConstruct) {
-            // Assign rank of original input of onnx::Shape.
+            // Assign rank of original input of onnx_ns::Shape.
             v_type = v_type->withSizes({static_cast<int64_t>(
                 shape_node->input()->node()->inputs().size())});
             n->output()->setType(v_type);
@@ -1803,14 +1803,14 @@ void SpecialPostProcess(Node* n) {
 void UpdateOutputTypeByONNXProto(
     Node* n,
     Node* clone_node,
-    const onnx::ModelProto& model_proto,
+    const onnx_ns::ModelProto& model_proto,
     SymbolDimMap& symbol_dim_map,
     DimSymbolMap& dim_symbol_map) {
   const auto& graph_proto = model_proto.graph();
 
   // get data from value_info and updated original graph.
   const auto updateNodeOutputsByONNXValueInfo =
-      [&](const onnx::ValueInfoProto& v_info) {
+      [&](const onnx_ns::ValueInfoProto& v_info) {
         for (const auto i : c10::irange(n->outputs().size())) {
           if (clone_node->output(i)->debugName() == v_info.name()) {
             UpdateTorchValueByOnnxValueInfo(
@@ -2101,7 +2101,7 @@ void ONNXShapeTypeInference(
       // TODO: Some ops have conversion happen at Peephole pass.
       //       The conversion here is incomplete for these ops.
       //       e.g: ListConstruct, ListUnpack, etc.
-      std::shared_ptr<onnx::ModelProto> model_proto;
+      std::shared_ptr<onnx_ns::ModelProto> model_proto;
       ConvertGraphToONNXProto(
           n_graph, model_proto, symbol_dim_map, dim_symbol_map, opset_version);
       GRAPH_DEBUG(
@@ -2113,17 +2113,17 @@ void ONNXShapeTypeInference(
         switch (n->kind()) {
           case ::c10::onnx::Shape:
           case ::c10::onnx::Gather: {
-            auto* schema_registry = onnx::OpSchemaRegistry::Instance();
-            onnx::ShapeInferenceOptions options{
+            auto* schema_registry = onnx_ns::OpSchemaRegistry::Instance();
+            onnx_ns::ShapeInferenceOptions options{
                 /*check_type_val=*/false,
                 /*strict_mode_val=*/0,
                 /*data_prop_val=*/true};
-            onnx::shape_inference::InferShapes(
+            onnx_ns::shape_inference::InferShapes(
                 *model_proto, schema_registry, options, &inferred_shape_data);
             break;
           }
           default: {
-            onnx::shape_inference::InferShapes(*model_proto);
+            onnx_ns::shape_inference::InferShapes(*model_proto);
             break;
           }
         }

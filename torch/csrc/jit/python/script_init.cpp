@@ -85,7 +85,7 @@ using ClassMethodDefaults = std::unordered_map<std::string, FunctionDefaults>;
 
 namespace {
 
-std::unordered_set<TypePtr> getSharedModuleTypes(Module& mod) {
+std::unordered_set<TypePtr> getModuleTypesSharedInHierarchy(Module& mod) {
   std::unordered_set<TypePtr> types;
   std::unordered_set<TypePtr> duplicate_types;
 
@@ -2619,7 +2619,7 @@ void initJitScriptBindings(PyObject* module) {
         const auto& attr_name = parent_and_attr.second;
         auto old_submodule = parent.attr(attr_name).toModule();
         auto old_type = old_submodule.type();
-        auto duplicate_types = getSharedModuleTypes(root);
+        auto duplicate_types = getModuleTypesSharedInHierarchy(root);
 
         if (duplicate_types.count(parent.type()) > 0) {
           throw py::cast_error(c10::str(

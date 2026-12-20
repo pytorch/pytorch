@@ -1,3 +1,5 @@
+#pragma once
+
 #include <c10/util/irange.h>
 #include <torch/csrc/profiler/unwind/debug_info.h>
 #include <torch/csrc/profiler/unwind/dwarf_enums.h>

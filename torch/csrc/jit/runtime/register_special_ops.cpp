@@ -19,14 +19,6 @@ namespace torch::jit {
 
 namespace {
 
-c10::AliasAnalysisKind aliasAnalysisFromSchema() {
-  return c10::AliasAnalysisKind::FROM_SCHEMA;
-}
-
-c10::AliasAnalysisKind aliasAnalysisConservative() {
-  return c10::AliasAnalysisKind::CONSERVATIVE;
-}
-
 void checkListInputType(const c10::TypePtr& elem_type, bool empty_list) {
   if (!elem_type->isSubtypeOf(*NumberType::get()) &&
       !elem_type->isSubtypeOf(*BoolType::get())) {
@@ -234,7 +226,7 @@ void createTensorFromList(Stack& stack) {
   push(stack, std::move(tensor));
 }
 
-RegisterOperators reg({
+RegisterOperators reg_special_ops({
     OperatorGenerator(
         TORCH_SELECTIVE_SCHEMA(
             "aten::split(Tensor(a -> *) self, int[] split_sizes, int dim=0) -> Tensor(a)[]"),

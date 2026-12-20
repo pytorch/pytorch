@@ -11,10 +11,6 @@ namespace torch::jit {
 
 namespace {
 
-c10::AliasAnalysisKind aliasAnalysisFromSchema() {
-  return c10::AliasAnalysisKind::FROM_SCHEMA;
-}
-
 void _device_synchronize(int64_t device_index) {
   // This is a helper API which synchronizes the device identified
   // by the device index. The device index of the device is passed as an
@@ -23,7 +19,7 @@ void _device_synchronize(int64_t device_index) {
   c10::cuda::device_synchronize();
 }
 
-RegisterOperators const reg({
+RegisterOperators const reg_cuda_ops({
     Operator(
         "cuda::current_stream.device(Device? device) -> __torch__.torch.classes.cuda.Stream",
         [](Stack& stack) {

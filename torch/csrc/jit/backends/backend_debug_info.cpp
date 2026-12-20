@@ -1,7 +1,7 @@
 #include <c10/macros/Macros.h>
 #include <torch/csrc/jit/backends/backend_debug_info.h>
 
-namespace torch::jit::backend {
+namespace torch::jit {
 namespace {
 #ifdef BUILD_LITE_INTERPRETER
 static auto cls = torch::class_<PyTorchBackendDebugInfoDummy>(
@@ -16,4 +16,4 @@ static auto cls = torch::class_<PyTorchBackendDebugInfo>(
 #endif
 
 } // namespace
-} // namespace torch::jit::backend
+} // namespace torch::jit
