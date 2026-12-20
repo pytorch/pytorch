@@ -2629,8 +2629,13 @@ class CleanupHook:
         # rebinds one a pre-reset compile still owns, and an aot_compile load claims
         # a builtins-dict key while leaving the binding as it is. Only clean up
         # while nothing has claimed the name out from under us.
+        # During interpreter shutdown module globals in this module may already
+        # have been cleared to None.
+        owners = _cleanup_owners
+        if owners is None:
+            return
         key = (id(self.scope), self.name)
-        if _cleanup_owners.pop(key, None) is not self.token:
+        if owners.pop(key, None) is not self.token:
             return
         # During interpreter shutdown the scope's module __dict__ may already
         # have been cleared, so the name can be gone. Use pop to avoid a
