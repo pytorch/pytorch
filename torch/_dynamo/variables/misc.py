@@ -1917,8 +1917,11 @@ class TypingVariable(VariableTracker):
         if not other.is_python_constant():
             return VariableTracker.build(tx, NotImplemented)
         other_val = other.as_python_constant()
-        # pyrefly: ignore[bad-argument-count]
-        result = type(self.value).__or__(self.value, other_val)
+        # A reflected `other | self` runs self's __ror__, which keeps `other` first.
+        method = getattr(type(self.value), "__ror__" if reverse else "__or__", None)
+        if method is None:
+            return VariableTracker.build(tx, NotImplemented)
+        result = method(self.value, other_val)
         if result is NotImplemented:
             return VariableTracker.build(tx, NotImplemented)
         return VariableTracker.build(tx, result)
