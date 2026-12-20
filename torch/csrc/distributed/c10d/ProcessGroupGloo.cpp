@@ -1626,6 +1626,51 @@ at::Tensor cloneReduceScatterInput(const at::Tensor& input) {
   return input.clone();
 }
 
+bool isStackedReduceScatterInput(
+    const at::Tensor& input,
+    const at::Tensor& output,
+    int64_t worldSize) {
+  return input.dim() == output.dim() + 1 && input.size(0) == worldSize &&
+      input.sizes().slice(1) == output.sizes();
+}
+
+at::Tensor cloneReduceScatterInput(
+    const at::Tensor& input,
+    const at::Tensor& output,
+    int64_t worldSize) {
+  auto buffer = cloneReduceScatterInput(input);
+  if (input.layout() == at::kStrided &&
+      isStackedReduceScatterInput(input, output, worldSize)) {
+    buffer = at::cat(buffer.unbind(0), 0)
+                 .contiguous(at::MemoryFormat::Contiguous);
+  }
+  return buffer;
+}
+
+bool validateReduceScatterSingleShape(
+    const at::Tensor& input,
+    const at::Tensor& output,
+    int64_t worldSize) {
+  if (input.dim() < 1 || output.dim() < 1) {
+    return false;
+  }
+  if (input.dim() == output.dim()) {
+    return input.size(0) == output.size(0) * worldSize &&
+        input.sizes().slice(1) == output.sizes().slice(1);
+  }
+  return isStackedReduceScatterInput(input, output, worldSize);
+}
+
+bool allTensorsAreCpu(
+    const std::vector<at::Tensor>& outputTensors,
+    const std::vector<at::Tensor>& inputTensors) {
+  auto isCpu = [](const at::Tensor& tensor) {
+    return tensor.device().type() == at::kCPU;
+  };
+  return std::all_of(outputTensors.begin(), outputTensors.end(), isCpu) &&
+      std::all_of(inputTensors.begin(), inputTensors.end(), isCpu);
+}
+
 } // namespace
 
 c10::intrusive_ptr<Work> ProcessGroupGloo::reduce_scatter_single(
@@ -1646,7 +1691,9 @@ c10::intrusive_ptr<Work> ProcessGroupGloo::reduce_scatter_single_coalesced(
   };
   assertInputOutputTensorListsSameSize(
       invalidArgument, outputTensors.size(), inputTensors.size());
+  const auto rank = getRank();
   const auto worldSize = getSize();
+  const bool cpuOnly = allTensorsAreCpu(outputTensors, inputTensors);
   bool useNativeReduceScatter = true;
   for (const auto i : c10::irange(inputTensors.size())) {
     TORCH_CHECK(
@@ -1655,17 +1702,37 @@ c10::intrusive_ptr<Work> ProcessGroupGloo::reduce_scatter_single_coalesced(
     auto inputShape = inputTensors[i].sizes().vec();
     auto outputShape = outputTensors[i].sizes().vec();
     TORCH_CHECK_EQ(outputTensors[i].dtype(), inputTensors[i].dtype());
-    TORCH_CHECK_EQ(outputShape[0] * worldSize, inputShape[0]);
-    for (const auto i : c10::irange(1, outputShape.size())) {
-      TORCH_CHECK_EQ(outputShape[i], inputShape[i]);
-    }
+    TORCH_CHECK(
+        validateReduceScatterSingleShape(
+            inputTensors[i], outputTensors[i], worldSize),
+        "reduce_scatter_single input must be a concatenation or stack of the "
+        "output along dimension 0");
     useNativeReduceScatter = useNativeReduceScatter &&
         canUseNativeReduceScatter(inputTensors[i], outputTensors[i]);
   }
   std::vector<at::Tensor> buffers;
   buffers.reserve(inputTensors.size());
-  for (const auto& input : inputTensors) {
-    buffers.push_back(cloneReduceScatterInput(input));
+  for (const auto i : c10::irange(inputTensors.size())) {
+    buffers.push_back(cloneReduceScatterInput(
+        inputTensors[i], outputTensors[i], worldSize));
+  }
+
+  if (!cpuOnly) {
+    AllreduceOptions allreduceOptions;
+    allreduceOptions.reduceOp = opts.reduceOp;
+    allreduceOptions.timeout = opts.timeout;
+    std::vector<c10::intrusive_ptr<Work>> works =
+        c10::fmap(buffers, [this, &allreduceOptions](const at::Tensor& buffer) {
+          std::vector<at::Tensor> allreduceInputs = {buffer};
+          return allreduce(allreduceInputs, allreduceOptions);
+        });
+    auto fn = [rank, worldSize, buffers, outputTensors, works]() {
+      for (const auto i : c10::irange(outputTensors.size())) {
+        works[i]->wait();
+        outputTensors[i].copy_(buffers[i].chunk(worldSize)[rank]);
+      }
+    };
+    return c10::make_intrusive<LambdaWork>(std::move(fn), works);
   }
 
   std::vector<uint32_t> tags;
@@ -2342,6 +2409,32 @@ c10::intrusive_ptr<Work> ProcessGroupGloo::reduce_scatter(
       invalidArgument, inputs[0].size(), worldSize);
   TORCH_CHECK_EQ(outputs[0].dtype(), inputs[0][rank].dtype());
   TORCH_CHECK_EQ(outputs[0].sizes().vec(), inputs[0][rank].sizes().vec());
+
+  if (!allTensorsAreCpu(outputs, inputs[0])) {
+    std::vector<at::Tensor> buffers;
+    for (const auto i : c10::irange(worldSize)) {
+      if (i == rank) {
+        outputs[0].copy_(inputs[0][i]);
+        buffers.push_back(outputs[0]);
+      } else {
+        buffers.push_back(inputs[0][i].clone());
+      }
+    }
+    AllreduceOptions allreduceOptions;
+    allreduceOptions.reduceOp = opts.reduceOp;
+    allreduceOptions.timeout = opts.timeout;
+    std::vector<c10::intrusive_ptr<Work>> works =
+        c10::fmap(buffers, [this, &allreduceOptions](const at::Tensor& buffer) {
+          std::vector<at::Tensor> allreduceInputs = {buffer};
+          return allreduce(allreduceInputs, allreduceOptions);
+        });
+    auto fn = [worldSize, works]() {
+      for (const auto i : c10::irange(worldSize)) {
+        works[i]->wait();
+      }
+    };
+    return c10::make_intrusive<LambdaWork>(std::move(fn), works);
+  }
 
   // All chunks have the same shape and dtype: concatenate them and run Gloo's
   // native reduce-scatter. This is equivalent to the single-tensor API and

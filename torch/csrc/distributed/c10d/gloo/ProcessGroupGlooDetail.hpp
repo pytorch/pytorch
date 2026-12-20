@@ -445,18 +445,23 @@ class AsyncReduceScatterWork : public ProcessGroupGloo::AsyncWork {
     }
     if (useNative) {
       auto nativeInputs = mode == Mode::List
-          ? std::vector<at::Tensor>{at::cat(inputs, 0)}
+          ? std::vector<at::Tensor>{at::cat(inputs, 0)
+                                        .contiguous(at::MemoryFormat::Contiguous)}
           : inputs;
       initializeInputs(nativeInputs);
       for (const auto index : c10::irange(algorithmInputs.size())) {
         GENERATE_ALL_TYPES(
             algorithmInputs[index].scalar_type(), reduceScatter, this, index);
-        if (reduceOp == ReduceOp::AVG) {
+      }
+      if (reduceOp == ReduceOp::AVG) {
+        for (const auto index : c10::irange(algorithmInputs.size())) {
           const auto chunkSize = static_cast<size_t>(outputs[index].size(0));
           algorithmInputs[index]
               .narrow(0, context_->rank * chunkSize, chunkSize)
               .div_(context_->size);
         }
+      }
+      for (const auto index : c10::irange(algorithmInputs.size())) {
         copyOutput(
             algorithmInputs[index], outputs[index], inputIsComplex[index]);
       }
@@ -464,24 +469,22 @@ class AsyncReduceScatterWork : public ProcessGroupGloo::AsyncWork {
       for (const auto index : c10::irange(inputs.size())) {
         auto& fallbackInput = inputs[index];
         runFallbackAllreduce(fallbackInput, tags[index + 1]);
+      }
+      for (const auto index : c10::irange(inputs.size())) {
         const auto chunkSize = static_cast<size_t>(outputs[index].size(0));
         outputs[index].copy_(
-            fallbackInput.narrow(0, context_->rank * chunkSize, chunkSize));
+            inputs[index].narrow(0, context_->rank * chunkSize, chunkSize));
       }
     } else {
       std::vector<at::Tensor> buffers;
       buffers.reserve(context_->size);
       for (const auto index : c10::irange(context_->size)) {
-        if (static_cast<size_t>(index) == static_cast<size_t>(context_->rank)) {
-          outputs[0].copy_(inputs[index]);
-          buffers.push_back(outputs[0]);
-        } else {
-          buffers.push_back(inputs[index].clone());
-        }
+        buffers.push_back(inputs[index].clone(at::MemoryFormat::Contiguous));
       }
       for (const auto index : c10::irange(context_->size)) {
         runFallbackAllreduce(buffers[index], tags[index + 1]);
       }
+      outputs[0].copy_(buffers[context_->rank]);
     }
   }
 
@@ -521,6 +524,11 @@ class AsyncReduceScatterWork : public ProcessGroupGloo::AsyncWork {
         allreduceTag,
         seq,
         getTimeout());
+    TORCH_CHECK(
+        work,
+        "ProcessGroupGloo::reduce_scatter: no allreduce implementation is "
+        "registered for device type ",
+        tensor.device().type());
     work->run();
     work->synchronize();
   }
@@ -551,10 +559,6 @@ class AsyncReduceScatterWork : public ProcessGroupGloo::AsyncWork {
 
   template <typename T>
   void reduceScatterTyped(size_t index) {
-    if (context_->size == 1) {
-      return;
-    }
-
     const auto& input = algorithmInputs[index];
     const auto elementSize = sizeof(T);
     const auto elementCount = static_cast<size_t>(input.numel());
@@ -597,6 +601,9 @@ class AsyncReduceScatterWork : public ProcessGroupGloo::AsyncWork {
         tmpAllocation.get() + maxSegmentBytes, maxSegmentBytes);
     const auto slot = gloo::Slot::build(kReduceScatterSlotPrefix, tags[0]);
     const auto reduce = toFunction<T>(reduceOp);
+    if (context_->size == 1) {
+      return;
+    }
     const auto recvRank =
         (context_->size + context_->rank + 1) % context_->size;
     const auto sendRank =

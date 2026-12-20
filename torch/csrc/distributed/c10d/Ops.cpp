@@ -815,6 +815,11 @@ TORCH_LIBRARY_IMPL(c10d, CPU, m) {
 // sparse all_reduce in the Gloo backend
 TORCH_LIBRARY_IMPL(c10d, SparseCPU, m) {
   m.impl("allreduce_", allreduce_CPU);
+  m.impl("reduce_scatter_", reduce_scatter_CPU);
+  m.impl("_reduce_scatter_base_", _reduce_scatter_base_CPU);
+  m.impl(
+      "reduce_scatter_tensor_coalesced_",
+      reduce_scatter_tensor_coalesced_CPU);
 }
 
 TORCH_LIBRARY_IMPL(c10d, SparseCUDA, m) {

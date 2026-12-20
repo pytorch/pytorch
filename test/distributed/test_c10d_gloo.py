@@ -1305,6 +1305,234 @@ class ProcessGroupGlooTest(MultiProcessTestCase):
                         lambda msg: f"{msg}\nop={op}, rank={self.rank}: output={output[0]}, expected={expect[0]}",
                     )
 
+    def _test_reduce_scatter_public_sparse_rejection(
+        self, call, sparse_output=False
+    ):
+        store = c10d.FileStore(self.file_name, self.world_size)
+        dist.init_process_group(
+            backend="gloo",
+            store=store,
+            rank=self.rank,
+            world_size=self.world_size,
+        )
+
+        ws = self.world_size
+        chunk_size = 3
+        dense_input = torch.arange(
+            ws * chunk_size, dtype=torch.float32
+        ) + 10 * self.rank
+        input = (
+            torch.sparse_coo_tensor(
+                torch.arange(ws * chunk_size).unsqueeze(0),
+                dense_input,
+                (ws * chunk_size,),
+                dtype=torch.float32,
+            )
+            if self.rank == 0 and not sparse_output
+            else dense_input
+        )
+        output = (
+            torch.sparse_coo_tensor(
+                torch.arange(chunk_size).unsqueeze(0),
+                torch.arange(chunk_size, dtype=torch.float32),
+                (chunk_size,),
+                dtype=torch.float32,
+            )
+            if self.rank == 0 and sparse_output
+            else torch.empty(chunk_size, dtype=torch.float32)
+        )
+
+        with self.assertRaisesRegex(
+            RuntimeError, "non-strided input or output layouts, including sparse"
+        ):
+            call(output, input).wait()
+
+        follow_up = torch.ones(1)
+        dist.all_reduce(follow_up)
+        self.assertEqual(follow_up.item(), float(ws))
+
+    @requires_gloo()
+    def test_reduce_scatter_single_public_sparse_input_rejected(self):
+        self._test_reduce_scatter_public_sparse_rejection(
+            lambda output, input: dist.reduce_scatter_single(
+                output, input, async_op=True
+            )
+        )
+
+    @requires_gloo()
+    def test_reduce_scatter_single_public_sparse_output_rejected(self):
+        self._test_reduce_scatter_public_sparse_rejection(
+            lambda output, input: dist.reduce_scatter_single(
+                output, input, async_op=True
+            ),
+            sparse_output=True,
+        )
+
+    @requires_gloo()
+    def test_reduce_scatter_tensor_coalesced_public_sparse_input_rejected(self):
+        self._test_reduce_scatter_public_sparse_rejection(
+            lambda output, input: dist.group.WORLD.reduce_scatter_tensor_coalesced(
+                [output], [input]
+            )
+        )
+
+    @requires_gloo()
+    def test_reduce_scatter_tensor_coalesced_public_sparse_output_rejected(self):
+        self._test_reduce_scatter_public_sparse_rejection(
+            lambda output, input: dist.group.WORLD.reduce_scatter_tensor_coalesced(
+                [output], [input]
+            ),
+            sparse_output=True,
+        )
+
+    @requires_gloo()
+    def test_reduce_scatter_public_list_sparse_input_rejected(self):
+        store = c10d.FileStore(self.file_name, self.world_size)
+        dist.init_process_group(
+            backend="gloo",
+            store=store,
+            rank=self.rank,
+            world_size=self.world_size,
+        )
+
+        ws = self.world_size
+        chunk_size = 3
+        dense_chunk = (
+            torch.arange(chunk_size, dtype=torch.float32) + 10 * self.rank
+        )
+        inputs = [
+            torch.sparse_coo_tensor(
+                torch.arange(chunk_size).unsqueeze(0),
+                dense_chunk,
+                (chunk_size,),
+                dtype=torch.float32,
+            )
+            if self.rank == 0 and index == 0
+            else dense_chunk
+            for index in range(ws)
+        ]
+        output = torch.empty(chunk_size, dtype=torch.float32)
+
+        with self.assertRaisesRegex(
+            RuntimeError, "non-strided input or output layouts, including sparse"
+        ):
+            dist.reduce_scatter(output, inputs, async_op=True).wait()
+
+        follow_up = torch.ones(1)
+        dist.all_reduce(follow_up)
+        self.assertEqual(follow_up.item(), float(ws))
+
+    @requires_gloo()
+    def test_reduce_scatter_public_list_sparse_output_rejected(self):
+        store = c10d.FileStore(self.file_name, self.world_size)
+        dist.init_process_group(
+            backend="gloo",
+            store=store,
+            rank=self.rank,
+            world_size=self.world_size,
+        )
+
+        ws = self.world_size
+        chunk_size = 3
+        inputs = [
+            torch.arange(chunk_size, dtype=torch.float32) + 10 * self.rank
+            for _ in range(ws)
+        ]
+        output = (
+            torch.sparse_coo_tensor(
+                torch.arange(chunk_size).unsqueeze(0),
+                torch.arange(chunk_size, dtype=torch.float32),
+                (chunk_size,),
+                dtype=torch.float32,
+            )
+            if self.rank == 0
+            else torch.empty(chunk_size, dtype=torch.float32)
+        )
+
+        with self.assertRaisesRegex(
+            RuntimeError, "non-strided input or output layouts, including sparse"
+        ):
+            dist.reduce_scatter(output, inputs, async_op=True).wait()
+
+        follow_up = torch.ones(1)
+        dist.all_reduce(follow_up)
+        self.assertEqual(follow_up.item(), float(ws))
+
+    @requires_gloo()
+    def test_reduce_scatter_list_mixed_memory_formats(self):
+        store = c10d.FileStore(self.file_name, self.world_size)
+        dist.init_process_group(
+            backend="gloo",
+            store=store,
+            rank=self.rank,
+            world_size=self.world_size,
+        )
+
+        logical_values = torch.tensor([[[[1.0, 2.0]], [[3.0, 4.0]]]])
+        chunks = [
+            logical_values.to(memory_format=torch.contiguous_format)
+            if (self.rank + chunk_index) % 2 == 0
+            else logical_values.to(memory_format=torch.channels_last)
+            for chunk_index in range(self.world_size)
+        ]
+        output = torch.empty_like(logical_values)
+
+        dist.reduce_scatter(output, chunks)
+
+        expected = logical_values * self.world_size
+        self.assertTrue(torch.equal(output, expected))
+
+    @requires_gloo()
+    def test_reduce_scatter_single_stacked_input(self):
+        store = c10d.FileStore(self.file_name, self.world_size)
+        dist.init_process_group(
+            backend="gloo",
+            store=store,
+            rank=self.rank,
+            world_size=self.world_size,
+        )
+
+        ws = self.world_size
+        output_shape = (2, 2)
+        base = torch.arange(4, dtype=torch.float32).reshape(output_shape)
+        input = torch.stack(
+            [base + 100 * source_rank for source_rank in range(ws)]
+        )
+        output = torch.empty(output_shape, dtype=torch.float32)
+
+        dist.reduce_scatter_single(output, input)
+
+        expected = ws * (base + 100 * self.rank)
+        self.assertTrue(torch.equal(output, expected))
+
+    @requires_gloo()
+    def test_reduce_scatter_list_strided_fallback_output(self):
+        store = c10d.FileStore(self.file_name, self.world_size)
+        dist.init_process_group(
+            backend="gloo",
+            store=store,
+            rank=self.rank,
+            world_size=self.world_size,
+        )
+
+        ws = self.world_size
+        chunk_size = self.rank + 2
+        chunks = [
+            torch.arange(i + 2, dtype=torch.float32) + 100 * self.rank
+            for i in range(ws)
+        ]
+        base = torch.full((2 * chunk_size,), -50.0)
+        output = base[::2]
+
+        dist.reduce_scatter(output, chunks)
+
+        expected = (
+            torch.arange(chunk_size, dtype=torch.float32) * ws
+            + 50 * ws * (ws - 1)
+        )
+        self.assertTrue(torch.equal(output, expected))
+        self.assertTrue(torch.equal(base[1::2], torch.full((chunk_size,), -50.0)))
+
     @requires_gloo()
     def test_reduce_scatter_list_strided(self):
         store = c10d.FileStore(self.file_name, self.world_size)
@@ -2845,6 +3073,35 @@ class ProcessGroupGlooReduceScatterTwoRankTest(MultiProcessTestCase):
             + 100 * ws * (ws - 1) / 2
         ).chunk(ws)[self.rank]
         self.assertTrue(torch.equal(output, expected))
+
+
+class ProcessGroupGlooReduceScatterOneRankTest(MultiProcessTestCase):
+    world_size = 1
+
+    def setUp(self):
+        super().setUp()
+        self._spawn_processes()
+
+    @requires_gloo()
+    def test_reduce_scatter_single_validates_reduce_op(self):
+        store = c10d.FileStore(self.file_name, self.world_size)
+        dist.init_process_group(
+            backend="gloo",
+            store=store,
+            rank=self.rank,
+            world_size=self.world_size,
+        )
+
+        input = torch.arange(4, dtype=torch.float32)
+        output = torch.empty(4, dtype=torch.float32)
+
+        with self.assertRaisesRegex(
+            RuntimeError, "Cannot use ReduceOp.BAND with non-integral dtype"
+        ):
+            dist.reduce_scatter_single(output, input, op=c10d.ReduceOp.BAND).wait()
+
+        dist.reduce_scatter_single(output, input)
+        self.assertTrue(torch.equal(output, input))
 
 
 class DistributedDataParallelTest(
