@@ -416,7 +416,14 @@ class AsyncReduceScatterWork : public ProcessGroupGloo::AsyncWork {
         localEligible(localEligible),
         mode(mode),
         tags(std::move(tags)),
-        seq(seq) {}
+        seq(seq) {
+    if (mode == Mode::List) {
+      for (const auto& input : this->inputs) {
+        localUnsupportedInput =
+            localUnsupportedInput || input.layout() != at::kStrided;
+      }
+    }
+  }
 
   const std::vector<at::Tensor> getInputTensors() override {
     return inputs;
@@ -429,6 +436,11 @@ class AsyncReduceScatterWork : public ProcessGroupGloo::AsyncWork {
   void run() override {
     const auto useNative =
         context_->size == 1 ? localEligible : agreeOnNativePath();
+    if (unsupportedInputPresent()) {
+      TORCH_CHECK(
+          false,
+          "reduce_scatter does not support sparse or non-strided inputs");
+    }
     if (useNative) {
       auto nativeInputs = mode == Mode::List
           ? std::vector<at::Tensor>{at::cat(inputs, 0)}
@@ -475,9 +487,10 @@ class AsyncReduceScatterWork : public ProcessGroupGloo::AsyncWork {
 
  private:
   bool agreeOnNativePath() {
-    auto flag =
-        at::empty({1}, at::TensorOptions().dtype(at::kLong).device(at::kCPU));
-    flag.fill_(localEligible ? 1 : 0);
+    auto flags =
+        at::empty({2}, at::TensorOptions().dtype(at::kLong).device(at::kCPU));
+    flags[0] = localEligible ? 1 : 0;
+    flags[1] = localUnsupportedInput ? 1 : 0;
 
     gloo::AllreduceOptions preflight(context_);
     preflight.setTag(tags[0]);
@@ -485,10 +498,17 @@ class AsyncReduceScatterWork : public ProcessGroupGloo::AsyncWork {
     preflight.setReduceFunction(
         static_cast<void (*)(void*, const void*, const void*, size_t)>(
             &::gloo::sum<int64_t>));
-    preflight.setOutput<int64_t>(flag.data_ptr<int64_t>(), 1);
+    preflight.setOutput<int64_t>(flags.data_ptr<int64_t>(), 2);
     ::gloo::allreduce(preflight);
 
-    return *flag.data_ptr<int64_t>() == context_->size;
+    if (*flags[1].data_ptr<int64_t>() > 0) {
+      unsupportedInputPresent_ = true;
+    }
+    return *flags[0].data_ptr<int64_t>() == context_->size;
+  }
+
+  bool unsupportedInputPresent() const {
+    return localUnsupportedInput || unsupportedInputPresent_;
   }
 
   void runFallbackAllreduce(at::Tensor& tensor, uint32_t allreduceTag) {
@@ -660,6 +680,8 @@ class AsyncReduceScatterWork : public ProcessGroupGloo::AsyncWork {
   const uint64_t seq;
   std::vector<at::Tensor> algorithmInputs;
   std::vector<bool> inputIsComplex;
+  bool localUnsupportedInput = false;
+  bool unsupportedInputPresent_ = false;
 };
 
 class AsyncSparseAllreduceWork : public ProcessGroupGloo::AsyncWork {

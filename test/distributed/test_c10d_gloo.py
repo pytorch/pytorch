@@ -373,6 +373,36 @@ class ProcessGroupGlooTest(MultiProcessTestCase):
         self.assertTrue(torch.equal(output, expected))
 
     @requires_gloo()
+    def test_reduce_scatter_list_sparse_input_rejected(self):
+        store = c10d.FileStore(self.file_name, self.world_size)
+        opts = self.opts(group_name="sparse-list-reject")
+        pg = self._create_process_group_gloo(store, self.rank, self.world_size, opts)
+
+        ws = self.world_size
+        chunk_size = 3
+        dense_input = (
+            torch.arange(chunk_size, dtype=torch.float32)
+            + 10 * self.rank
+        )
+        if self.rank == 0:
+            indices = torch.arange(chunk_size).unsqueeze(0)
+            sparse_input = torch.sparse_coo_tensor(
+                indices,
+                dense_input,
+                (chunk_size,),
+                dtype=torch.float32,
+            )
+            inputs = [sparse_input] + [dense_input for _ in range(ws - 1)]
+        else:
+            inputs = [dense_input for _ in range(ws)]
+        output = torch.empty(chunk_size, dtype=torch.float32)
+
+        with self.assertRaisesRegex(
+            RuntimeError, "sparse or non-strided inputs"
+        ):
+            pg.reduce_scatter([output], [inputs]).wait()
+
+    @requires_gloo()
     def test_multi_device_constructor(self):
         store = c10d.FileStore(self.file_name, self.world_size)
         opts = c10d.ProcessGroupGloo._Options()

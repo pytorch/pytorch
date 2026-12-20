@@ -49,10 +49,15 @@ materialized as dense tensors before the fallback allreduce. This allows a rank 
 sparse input to participate in the eligibility agreement and prevents its peers from
 waiting in the preflight collective.
 
+The legacy list API intentionally rejects sparse or non-strided inputs after the same
+collective eligibility agreement. This is an explicit policy choice because silently
+densifying a sparse list could turn a compact representation into a very large dense
+tensor and unexpectedly exhaust memory.
+
 ## Validation
 
 - `test/distributed/test_c10d_gloo.py -k test_reduce_scatter`
-- Result: 36 tests passed in 119.588 seconds.
+- Result: 38 tests passed in 140.526 seconds.
 - Coverage includes single-tensor, list, coalesced, multidimensional, segmented,
   concurrent, low-precision, complex SUM/AVG, reduction-op, bitwise, non-power-of-two,
   two-rank, and timeout/error paths.
