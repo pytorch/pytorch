@@ -154,6 +154,7 @@ from .object_protocol import (
     pydict_check,
     pynumber_as_ssize_t,
     pynumber_index,
+    raise_if_immutable_type,
     repr_guard,
     type_disallows_instantiation,
     type_implements_nb_slot,
@@ -265,6 +266,10 @@ if sys.version_info < (3, 13):
 
 def is_standard_setattr(val: object) -> bool:
     return val in _STANDARD_SETATTRS
+
+
+def is_standard_delattr(val: object) -> bool:
+    return val in _STANDARD_DELATTRS
 
 
 def setattr_hackcheck(
@@ -497,6 +502,30 @@ class UserDefinedClassVariable(UserDefinedVariable):
         name: VariableTracker,
         value: VariableTracker | None,
     ) -> VariableTracker:
+        # slot_tp_setattro: a metaclass __setattr__/__delattr__ (e.g. EnumType's
+        # member guards) runs instead of type_setattro. A hook written in C (e.g.
+        # pybind11's metaclass) keeps the generic store and runs on replay.
+        dunder = self.traced_metaclass_setattr(delete=value is None)
+        if dunder is not None:
+            source = self.source and AttrSource(TypeSource(self.source), dunder)
+            fn = VariableTracker.build(tx, self.lookup_metaclass_attr(dunder), source)
+            args = [self, name] if value is None else [self, name, value]
+            return fn.call_function(tx, args, {})
+        return self.type_setattro(tx, name, value)
+
+    def traced_metaclass_setattr(self, delete: bool) -> str | None:
+        """The metaclass __setattr__/__delattr__ name if it is a Python function."""
+        dunder = "__delattr__" if delete else "__setattr__"
+        hook = self.lookup_metaclass_attr(dunder)
+        return dunder if isinstance(hook, types.FunctionType) else None
+
+    def type_setattro(
+        self,
+        tx: "InstructionTranslatorBase",
+        name: VariableTracker,
+        value: VariableTracker | None,
+    ) -> VariableTracker:
+        raise_if_immutable_type(tx, self.value, name)
         if self.ban_mutation:
             unimplemented(
                 gb_type="Class attribute mutation when the __dict__ was already materialized",
@@ -911,6 +940,13 @@ class UserDefinedClassVariable(UserDefinedVariable):
         entry = self.lookup_tp_getset_member(name)
         if entry is not None and meta_attr is type.__dict__.get(name):
             result = entry.getter(self, tx)
+            if result is not None:
+                return result
+        if source is None and isinstance(meta_attr, property):
+            metacls_vt = VariableTracker.build(tx, type(self.value))
+            result = _resolve_descriptor_get(
+                tx, meta_attr, self, metacls_vt, None, name
+            )
             if result is not None:
                 return result
         # __name__, __qualname__, __doc__, __module__,
@@ -1467,12 +1503,14 @@ class UserDefinedClassVariable(UserDefinedVariable):
             name == "mro"
             and len(args) == 0
             and not kwargs
-            and type(self.value) is type
+            and self.lookup_metaclass_attr("mro") is type.__dict__["mro"]
             and self.lookup_cls_mro_attr("mro") is NO_SUCH_SUBOBJ
+            and type.mro(self.value) == list(self.value.__mro__)
         ):
-            # type.mro() returns a new list. With metaclass type, CPython
-            # recomputes __mro__ with the same C3 whenever a base changes, so
-            # the two always match. A custom metaclass can leave __mro__ stale.
+            # type.mro() returns a new list. While the metaclass does not
+            # override mro, CPython recomputes __mro__ with the same C3 whenever
+            # a base changes. __mro__ is stale only if a metaclass mro override
+            # was removed after it ran; the __mro__ guards catch that later.
             # https://github.com/python/cpython/blob/v3.13.0/Objects/typeobject.c#L2935-L2945
             # https://github.com/python/cpython/blob/v3.13.0/Objects/typeobject.c#L3001-L3014
             if self.source is not None:
@@ -1480,6 +1518,15 @@ class UserDefinedClassVariable(UserDefinedVariable):
                 guard_mro_absent(
                     tx, self.value, self.source, "mro", len(self.value.__mro__)
                 )
+                metaclass = type(self.value)
+                if metaclass is not type:
+                    guard_mro_absent(
+                        tx,
+                        metaclass,
+                        TypeSource(self.source),
+                        "mro",
+                        metaclass.__mro__.index(type),
+                    )
             mro_source = self.source and TypeMROSource(self.source)
             mro = VariableTracker.build(tx, self.value.__mro__, mro_source)
             items = mro.unpack_var_sequence(tx)
@@ -1622,15 +1669,15 @@ class UserDefinedClassVariable(UserDefinedVariable):
         from .builder import (
             SourcelessBuilder,
             SourcelessUserDefinedObjectBuilder,
-            VariableBuilder,
             wrap_fx_proxy,
         )
+        from .builtin import constant_fold
         from .ctx_manager import (
             CurrentDeviceContextVariable,
-            GenericContextWrappingVariable,
             get_device_context_manager,
         )
         from .tensor import CurrentDeviceVariable
+        from .torch_function import can_dispatch_torch_function, dispatch_torch_function
 
         constant_args = check_constant_args(args, kwargs)
 
@@ -1657,6 +1704,9 @@ class UserDefinedClassVariable(UserDefinedVariable):
             return var
 
         if self.value is torch.device:
+            # The torch.device constructor consults torch function modes.
+            if can_dispatch_torch_function(tx, args, kwargs):
+                return dispatch_torch_function(tx, self, args, kwargs)
             device_arg = None
             if len(args) == 1 and not kwargs:
                 device_arg = args[0]
@@ -1684,14 +1734,9 @@ class UserDefinedClassVariable(UserDefinedVariable):
                             "specialization to apply."
                         ),
                     )
-            # constant fold
-            return VariableTracker.build(
-                tx,
-                self.as_python_constant()(  # type: ignore[operator]
-                    *[x.as_python_constant() for x in args],
-                    **{k: v.as_python_constant() for k, v in kwargs.items()},
-                ),
-            )
+            # constant_fold raises a failing call such as Color(3) as an
+            # observed exception the traced code can catch.
+            return constant_fold(self.value, tx, args, kwargs)
         elif self.value is torch.nn.CrossEntropyLoss:
             return self._call_cross_entropy_loss(tx, args, kwargs)
         elif self.value is contextlib.nullcontext:
@@ -1791,23 +1836,12 @@ class UserDefinedClassVariable(UserDefinedVariable):
                 index=index,
                 mutation_type=ValueMutationNew(),
             )
-        elif (
-            # https://github.com/python/cpython/blob/33efd7178e269cbd04233856261fd0aabbf35447/Lib/contextlib.py#L475-L477
-            self.value is types.MethodType
-            and len(args) == 2
-            and isinstance(args[0], variables.UserFunctionVariable)
-            and isinstance(args[1], GenericContextWrappingVariable)
-            and args[0].get_name() in ("__enter__", "__exit__")
-        ):
-            cm_obj = args[1].cm_obj
-            fn = getattr(cm_obj, args[0].get_name()).__func__
-            return variables.UserMethodVariable(
-                VariableBuilder.create_internal_user_function(
-                    fn, source=self.source and AttrSource(self.source, "__func__")
-                ),
-                args[1],
-                source=self.source,
-            )
+        elif self.value is types.MethodType and len(args) == 2 and not kwargs:
+            if args[1].is_constant_none():
+                raise_observed_exception(
+                    TypeError, tx, args=["instance must not be None"]
+                )
+            return variables.MethodTypeVariable(*args)
         elif self.value is weakref.ref:
             if len(args) > 1:
                 callback = args[1]
@@ -4130,18 +4164,26 @@ class UserDefinedObjectVariable(UserDefinedVariable):
         if type_attr is torch.nn.Module.__init__:
             type_attr = unpatched_nn_module_init
 
-        # Step 2: Data descriptors on the type take priority over instance dict.
-        if type_attr is not NO_SUCH_SUBOBJ and is_data_descriptor(type_attr):
-            return self.resolve_data_descriptor(tx, name, type_attr, source)
+        try:
+            # Step 2: Data descriptors on the type take priority over instance dict.
+            if type_attr is not NO_SUCH_SUBOBJ and is_data_descriptor(type_attr):
+                return self.resolve_data_descriptor(tx, name, type_attr, source)
 
-        # Step 3: Instance __dict__ — return as-is, no descriptor invocation.
-        result = self.lookup_instance_dict(tx, name)
-        if result is not None:
-            return result
+            # Step 3: Instance __dict__, returned as-is (no descriptor invocation).
+            result = self.lookup_instance_dict(tx, name)
+            if result is not None:
+                return result
 
-        # Step 4-5: Non-data descriptor or plain class attribute.
-        if type_attr is not NO_SUCH_SUBOBJ:
-            return self.resolve_type_attr(tx, name, type_attr, source)
+            # Step 4-5: Non-data descriptor or plain class attribute.
+            if type_attr is not NO_SUCH_SUBOBJ:
+                return self.resolve_type_attr(tx, name, type_attr, source)
+        except ObservedAttributeError:
+            # slot_tp_getattr_hook calls __getattr__ on any AttributeError from
+            # __getattribute__, including one raised by a descriptor's __get__
+            # (e.g. a property).
+            if self._check_for_getattr() is None:
+                raise
+            handle_observed_exception(tx)
 
         # Step 5b: Dynamic fallback for attributes that exist on the live
         # object but aren't visible to the static MRO walk or instance
@@ -4165,7 +4207,11 @@ class UserDefinedObjectVariable(UserDefinedVariable):
         ) or tx.output.side_effects.has_pending_mutation_of_attr(
             self, "__dict__", AttrMutationKind.GENERIC_SETATTR
         )
-        if not self._object_has_getattribute and not has_instance_mutations:
+        if (
+            type_attr is NO_SUCH_SUBOBJ
+            and not self._object_has_getattribute
+            and not has_instance_mutations
+        ):
             try:
                 resolved = type(self.value).__getattribute__(self.value, name)
                 source = self.maybe_wrap_nn_module_source_for_instance(tx, name, source)
@@ -4845,7 +4891,7 @@ class UserDefinedObjectVariable(UserDefinedVariable):
         and optree implementations.
         """
         # Determine which tree_map implementation is being used
-        tree_map_module = getattr(getattr(tree_map_fn, "fn", None), "__module__", "")
+        tree_map_module = tree_map_fn.fn.__module__
         is_optree = tree_map_module.startswith("optree")
 
         if is_optree:
@@ -5257,6 +5303,103 @@ class KeyedJaggedTensorVariable(UserDefinedObjectVariable):
             with TracingContext.patch(force_unspec_int_unbacked_size_like=True):
                 return super().tp_getattro_impl(tx, name)
         return super().tp_getattro_impl(tx, name)
+
+
+class ProtobufDescriptorMapVariable(UserDefinedObjectVariable):
+    """Model subscription on protobuf's read-only C/UPB descriptor maps."""
+
+    _cpp_pyext_module: object | None = None
+    _cpp_descriptor_map_type: type | None = None
+
+    @classmethod
+    def _get_cpp_descriptor_map_type(cls, pyext: object) -> type | None:
+        if cls._cpp_pyext_module is not pyext:
+            pool_cls = getattr(pyext, "DescriptorPool", None)
+            map_type: type | None = None
+            if pool_cls is not None:
+                try:
+                    # Minimal FileDescriptorProto(name="_.proto") to probe the
+                    # unexported DescriptorMapping C type from pyext.
+                    fd = pool_cls().AddSerializedFile(b"\n\x07_.proto")
+                    map_type = type(fd.message_types_by_name)
+                except Exception:
+                    map_type = None
+            cls._cpp_pyext_module = pyext
+            cls._cpp_descriptor_map_type = map_type
+        return cls._cpp_descriptor_map_type
+
+    @staticmethod
+    def is_matching_object(obj: object) -> bool:
+        obj_type = type(obj)
+        upb = sys.modules.get("google._upb._message")
+        if upb is not None and obj_type is getattr(upb, "_ByNameMap", None):
+            return True
+        pyext = sys.modules.get("google.protobuf.pyext._message")
+        if pyext is not None:
+            return (
+                obj_type
+                is ProtobufDescriptorMapVariable._get_cpp_descriptor_map_type(pyext)
+            )
+        return False
+
+    def mp_subscript_impl(
+        self, tx: "InstructionTranslatorBase", key: VariableTracker
+    ) -> VariableTracker:
+        mapping_type = type(self.value)
+        slot = self.lookup_class_mro_attr("__getitem__")
+        if (
+            self.source is None
+            or is_constant_source(self.source)
+            or self.source.is_ephemeral()
+            or not isinstance(slot, types.WrapperDescriptorType)
+            or slot.__objclass__ is not mapping_type
+            or slot.__name__ != "__getitem__"
+            or not key.is_python_constant()
+        ):
+            return super().mp_subscript_impl(tx, key)
+
+        name = key.as_python_constant()
+        # The native slot can call Python's hash protocol for other key types.
+        if type(name) is not str:
+            return super().mp_subscript_impl(tx, key)
+
+        side_effects = tx.output.side_effects
+        if mapping_type in side_effects and side_effects.has_pending_mutation_of_attr(
+            side_effects[mapping_type], "__getitem__"
+        ):
+            unimplemented(
+                gb_type="Native mapping subscription after slot mutation",
+                context=f"type={mapping_type.__qualname__}",
+                explanation="The native mapping's __getitem__ changed earlier in the trace.",
+                hints=[*graph_break_hints.SUPPORTABLE],
+            )
+        try:
+            entry = slot(self.value, name)
+        except KeyError as exc:
+            map_name = strip_local_scope(self.source.name)
+            install_guard(
+                self.source.make_guard(
+                    functools.partial(
+                        GuardBuilder.NATIVE_SUBSCRIPT_MATCH, slot=slot, absent_key=name
+                    )
+                ),
+                recompile_hint=(
+                    f"`{map_name}[{name!r}]` raised KeyError during tracing. "
+                    "Adding the key triggers recompilation."
+                ),
+            )
+            raise_observed_exception(KeyError, tx, args=exc.args)
+        install_guard(
+            self.source.make_guard(
+                functools.partial(
+                    GuardBuilder.NATIVE_SUBSCRIPT_MATCH, slot=slot, absent_key=None
+                )
+            )
+        )
+        # Even when the result is discarded, a missing key changes control flow.
+        return VariableTracker.build(
+            tx, entry, GetItemSource(self.source, name), realize=True
+        )
 
 
 _CONSTANT_BASE_TYPES = (int, float, str, complex)
