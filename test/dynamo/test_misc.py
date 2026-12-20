@@ -7314,6 +7314,15 @@ not ___dict_contains('cccccccc', G['sys'].modules)""",
         x = torch.ones(3)
         self.assertEqual(torch.compile(fn, backend="eager", fullgraph=True)(x), fn(x))
 
+    def test_typing_union_keeps_operand_order(self):
+        def fn(x):
+            alias = typing.List[int]
+            unions = (int | T, T | int, None | alias, alias | None)
+            return x + 1, [[str(arg) for arg in u.__args__] for u in unions]
+
+        x = torch.ones(3)
+        self.assertEqual(torch.compile(fn, backend="eager", fullgraph=True)(x), fn(x))
+
     def test_typing_union_and_optional(self):
         def fn(x):
             a = torch.jit.annotate(typing.Dict[str, typing.Optional[torch.Tensor]], {})
