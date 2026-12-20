@@ -23,7 +23,7 @@ import torch.optim as optim
 from torch import nn
 from torch._C import FileCheck
 from torch._dynamo import config
-from torch._dynamo.backends.distributed import DDPOptimizer
+from torch._dynamo.backends.distributed import Bucket, DDPOptimizer
 from torch._dynamo.comptime import comptime
 from torch._dynamo.device_interface import CudaInterface, DeviceGuard, XpuInterface
 from torch._dynamo.testing import collect_results, CompileCounter
@@ -391,6 +391,20 @@ def run_hf_bert_ddp(self, model, inputs, backend):
 
 
 class TestFakeDistributedSingleProc(torch._dynamo.test_case.TestCase):
+    def test_ddp_optimizer_parameter_view_size(self):
+        flat = torch.randn(4, 256, 256)
+        optimizer = DDPOptimizer(1024 * 1024, lambda gm, inputs: gm)
+        for sliced_storage in (False, True):
+            with self.subTest(sliced_storage=sliced_storage):
+                params = [
+                    nn.Parameter(flat[i] if sliced_storage else flat[i].clone())
+                    for i in range(4)
+                ]
+                bucket = Bucket()
+                for i, param in enumerate(params):
+                    optimizer.add_param(bucket, param, str(i))
+                self.assertEqual(bucket.size, flat.numel() * flat.element_size())
+
     @_expectedFailureIf_transformers_ge_5_2
     @requires_gpu_and_triton
     @patch.object(config, "optimize_ddp", True)

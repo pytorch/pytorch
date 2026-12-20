@@ -489,7 +489,7 @@ class DDPOptimizer:
         return hasattr(parameter, "_ddp_ignored") and parameter._ddp_ignored
 
     def add_param(self, bucket: Bucket, param: torch.nn.Parameter, name: str) -> None:
-        bucket.size += param.untyped_storage().nbytes()
+        bucket.size += param.numel() * param.element_size()
         bucket.params.append(name)
         bucket.param_ids.append(id(param))
 
