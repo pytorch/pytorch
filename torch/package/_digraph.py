@@ -123,19 +123,22 @@ class DiGraph:
         forward_reachable_from_src = self.forward_transitive_closure(src)
 
         if dst not in forward_reachable_from_src:
-            return result_graph
+            return result_graph.to_dot()
 
         # Second walk the reverse dependencies of dst, adding each node to
         # the output graph iff it is also present in forward_reachable_from_src.
         # we don't use backward_transitive_closures for optimization purposes
         working_set = deque([dst])
+        seen = {dst}
         while len(working_set) > 0:
             cur = working_set.popleft()
             for n in self.predecessors(cur):
                 if n in forward_reachable_from_src:
                     result_graph.add_edge(n, cur)
                     # only explore further if its reachable from src
-                    working_set.append(n)
+                    if n not in seen:
+                        seen.add(n)
+                        working_set.append(n)
 
         return result_graph.to_dot()
 
