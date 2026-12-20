@@ -179,8 +179,15 @@ def _assert_hop_repro(
     use_save_dir=True,
     run_compile=True,
     check_eager_parity=True,
+    rtol=None,
+    atol=None,
 ):
+    import torch._inductor.compile_fx as compile_fx_mod
+
     with contextlib.ExitStack() as stack:
+        # Generated scripts with stable_output=False pop TORCHDYNAMO_REPRO_*
+        # env vars at import time; isolate os.environ across in-process runs.
+        stack.enter_context(patch.dict(os.environ))
         save_dir = (
             stack.enter_context(tempfile.TemporaryDirectory()) if use_save_dir else None
         )
@@ -202,11 +209,17 @@ def _assert_hop_repro(
 
         captured = {}
         orig_repro_common = after_aot.repro_common
+        orig_compile_fx_inner = compile_fx_mod.compile_fx_inner
 
         def capture_repro_common(options, mod, load_args):
             res = orig_repro_common(options, mod, load_args)
             captured["res"] = res
             return res
+
+        def capture_compile_fx_inner(*c_args, **c_kwargs):
+            compiled = orig_compile_fx_inner(*c_args, **c_kwargs)
+            captured["compiled"] = compiled
+            return compiled
 
         argv = ["repro.py"] if run_compile else ["repro.py", "get_args"]
         ns = {"__name__": "__main__", "__compile_source__": src}
@@ -214,15 +227,42 @@ def _assert_hop_repro(
             report_compile_source_on_error(),
             patch.object(sys, "argv", argv),
             patch.object(after_aot, "repro_common", capture_repro_common),
+            patch.object(compile_fx_mod, "compile_fx_inner", capture_compile_fx_inner),
         ):
             exec(compile(src, "<repro>", "exec"), ns)
 
         repro_gm, repro_args = captured["res"]
-        if check_eager_parity:
-            with torch.no_grad():
-                test_case.assertEqual(
-                    repro_gm(*repro_args), gm(*(args if use_save_dir else repro_args))
-                )
+        with torch.no_grad():
+            expected_out = (
+                gm(*(args if use_save_dir else repro_args))
+                if check_eager_parity
+                else None
+            )
+            if check_eager_parity:
+                test_case.assertEqual(repro_gm(*repro_args), expected_out)
+            if run_compile:
+                # Invoke the compiled artifact directly outside same_two_models,
+                # which catches runtime exceptions in accuracy mode and returns True.
+                test_case.assertIn("compiled", captured)
+                compiled_in = [
+                    a.clone() if isinstance(a, torch.Tensor) else a for a in repro_args
+                ]
+                compiled_out = captured["compiled"](compiled_in)
+                if (
+                    any(
+                        isinstance(a, torch.Tensor) and a.device.type != "cpu"
+                        for a in repro_args
+                    )
+                    and torch.accelerator.is_available()
+                ):
+                    torch.accelerator.synchronize()
+                if check_eager_parity:
+                    torch.testing.assert_close(
+                        tuple(compiled_out),
+                        tuple(expected_out),
+                        rtol=rtol,
+                        atol=atol,
+                    )
         return repro_gm, repro_args
 
 
@@ -1006,7 +1046,7 @@ reader.tensor(buf0, (3, 4, 5, 6), (120, 1, 24, 4), is_leaf=True)  # x""",
 
         args = [torch.tensor(0), torch.randn(4)]
         gm = make_fx(fn_tensor_carry, tracing_mode="fake")(*args)
-        _assert_hop_repro(self, gm, args, accuracy="accuracy")
+        _assert_hop_repro(self, gm, args)
 
         # Symbolic shape selects symbolic mode; constant buffer exercises
         # _allow_non_fake_inputs=True and save_dir=None exercises run_repro.
@@ -1045,9 +1085,9 @@ reader.tensor(buf0, (3, 4, 5, 6), (120, 1, 24, 4), is_leaf=True)  # x""",
 
         args = [torch.tensor(0), torch.tensor(True), torch.randn(4)]
         gm = make_fx(fn, tracing_mode="fake")(*args)
-        _assert_hop_repro(self, gm, args, accuracy="accuracy")
+        _assert_hop_repro(self, gm, args)
 
-    def test_save_graph_repro_scan_roundtrip(self):
+    def test_save_graph_repro_scan_e2e(self):
         def fn(init, xs):
             return torch.ops.higher_order.scan(
                 lambda carry, x: (carry + x, (carry + x).clone()),
@@ -1058,9 +1098,7 @@ reader.tensor(buf0, (3, 4, 5, 6), (120, 1, 24, 4), is_leaf=True)  # x""",
 
         args = [torch.zeros(4), torch.randn(3, 4)]
         gm = make_fx(fn, tracing_mode="fake")(*args)
-        _assert_hop_repro(
-            self, gm, args, substrings=("scan_combine_graph_0",), run_compile=False
-        )
+        _assert_hop_repro(self, gm, args, substrings=("scan_combine_graph_0",))
 
     def test_save_graph_repro_invoke_subgraph_e2e(self):
         sub_gm = make_fx(lambda x: (x.sin() + 1.0,))(torch.randn(4))
@@ -1071,7 +1109,7 @@ reader.tensor(buf0, (3, 4, 5, 6), (120, 1, 24, 4), is_leaf=True)  # x""",
 
         args = [torch.randn(4)]
         gm = make_fx(fn, tracing_mode="fake")(*args)
-        _assert_hop_repro(self, gm, args, accuracy="accuracy")
+        _assert_hop_repro(self, gm, args)
 
     def test_save_graph_repro_flex_attention_fwd_and_bwd(self):
         from torch._inductor.kernel.flex.flex_cpu import check_cpu_supported
@@ -1082,8 +1120,9 @@ reader.tensor(buf0, (3, 4, 5, 6), (120, 1, 24, 4), is_leaf=True)  # x""",
             fwd_gm,
             fwd_args,
             substrings=("sdpa_score0", "sdpa_mask0"),
-            accuracy="accuracy",
             run_compile=check_cpu_supported(),
+            atol=2e-3,
+            rtol=2e-3,
         )
 
         # Backward HOP graph (fw_graph0, joint_graph0, mask_graph0).

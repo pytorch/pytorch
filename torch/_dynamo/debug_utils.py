@@ -413,11 +413,11 @@ class NNModuleToString:
         tab = " " * 4
 
         # Higher-order ops (torch.cond, torch.while_loop, ...) attach their
-        # subgraphs as nested GraphModule children. These have no
-        # constructor-style repr, so serialize each nested GraphModule as its
-        # own top-level class (defined before Repro so it is in scope) and
-        # instantiate it in __init__. Leaf nn.Modules use the constructor-string
-        # path below.
+        # subgraphs as nested GraphModule children, and dotted submodule paths
+        # can create plain nn.Module containers holding them. Neither has a
+        # constructor-style repr, so serialize each as its own top-level class
+        # (defined before Repro so it is in scope) and instantiate it in
+        # __init__. Leaf nn.Modules use the constructor-string path below.
         subgraph_classes: dict[int, str] = {}
         subgraph_defs: list[str] = []
 

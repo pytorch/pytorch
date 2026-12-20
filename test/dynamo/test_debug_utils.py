@@ -343,7 +343,7 @@ def forward(self, x_1):
                     ),
                 ),
                 lambda t: (
-                    t + torch.full(t.shape, 2.0, dtype=torch.float32, device=t.device),
+                    torch.full(t.shape, 2.0, dtype=torch.float32, device=t.device),
                 ),
                 (x,),
             )
@@ -370,6 +370,18 @@ def forward(self, x_1):
         self.assertEqual(
             fp64_gm(torch.tensor(False), fp64_inputs[1])[0].dtype, torch.float64
         )
+        to_copy_node = next(
+            n
+            for n in fp64_gm.true_graph_0.graph.nodes
+            if n.target is torch.ops.aten._to_copy.default
+        )
+        self.assertEqual(to_copy_node.kwargs["dtype"], torch.float64)
+        full_node = next(
+            n
+            for n in fp64_gm.false_graph_0.graph.nodes
+            if n.target is torch.ops.aten.full.default
+        )
+        self.assertEqual(full_node.kwargs["dtype"], torch.float64)
         sm_node = next(
             n for n in fp64_gm.softmax_sub.graph.nodes if n.op == "call_function"
         )
