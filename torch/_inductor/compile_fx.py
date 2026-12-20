@@ -1157,26 +1157,41 @@ def compile_fx_inner(
 
 
 @contextlib.contextmanager
-def _fx_cache_decision(enabled: bool) -> Generator[Callable[[], bool] | None, None, None]:
-    """Vote exactly once per direct lookup, including bypasses and early errors."""
+def _fx_cache_decision(
+    enabled: bool,
+) -> Generator[Callable[[], bool] | None, None, None]:
+    """Agree on the candidate and, only for unanimous hits, on loading it."""
     if not enabled:
         yield None
         return
 
     from torch._dynamo.distributed import all_ranks_hit_cache
 
-    voted = False
+    pending: str | None = "lookup"
 
-    def accept_hit() -> bool:
-        nonlocal voted
-        voted = True
-        return all_ranks_hit_cache(True)
+    def vote(local_hit: bool) -> bool:
+        nonlocal pending
+        phase = pending
+        # Never retry a failed collective from the cleanup path.
+        pending = None
+        if not all_ranks_hit_cache(local_hit):
+            if torch.distributed.is_available() and torch.distributed.is_initialized():
+                log.info(
+                    "FX cache cross rank miss: phase=%s rank=%d local_hit=%s",
+                    phase,
+                    torch.distributed.get_rank(),
+                    local_hit,
+                )
+            return False
+        if phase == "lookup":
+            pending = "load"
+        return True
 
     try:
-        yield accept_hit
+        yield lambda: vote(True)
     finally:
-        if not voted:
-            all_ranks_hit_cache(False)
+        if pending is not None:
+            vote(False)
 
 
 @time_and_log(attr="compilation time (in seconds)")
@@ -1312,6 +1327,8 @@ def _compile_fx_inner(
         # attempt a lookup must join its peers before they accept a hit.
         with _fx_cache_decision(
             functorch_config._sync_cache_decision_cross_ranks
+            and not config.force_disable_caches
+            and (local or remote)
             and not aot_mode
             and not functorch_config.bundled_autograd_cache
         ) as accept_hit:
@@ -1419,6 +1436,8 @@ def _compile_fx_inner(
             if key_info is None:
                 raise AssertionError("Expected key_info to be set in cache miss path")
             log.debug("FX cache miss, compiling and saving to cache")
+            # Waiting on other ranks is not compile time saved by a future hit.
+            compile_start = time.time_ns()
             TritonBundler.begin_compile()
             try:
                 mb_compiled_graph = fx_codegen_and_compile(
@@ -1432,7 +1451,7 @@ def _compile_fx_inner(
                     raise AssertionError(
                         "fx_codegen_and_compile returned None in cache miss path"
                     )
-                mb_compiled_graph._time_taken_ns = time.time_ns() - start_time
+                mb_compiled_graph._time_taken_ns = time.time_ns() - compile_start
                 cache_key, debug_lines = key_info
                 mb_compiled_graph._fx_graph_cache_key = cache_key
                 mb_compiled_graph._fx_graph_cache_debug_lines = debug_lines

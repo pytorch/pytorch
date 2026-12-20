@@ -458,8 +458,12 @@ _sync_decision_cross_ranks = False
 # whether an entry exists; a rank can find its entry and still miss because the entry's
 # dynamic shape guards do not hold for that rank's hints (`guard_miss`).
 # All ranks must reach the same AOTAutogradCache.try_load calls and direct
-# Inductor compiles. A direct compile without a usable FX cache or key votes
-# miss. Nested FX lookups can run on a subset of ranks and do not vote.
+# Inductor compilations (_compile_fx_inner outside AOT mode and bundled
+# autograd caching). Both caches use the same group. Different sequences
+# of votes can hang or pair an AOT vote with an FX vote. Keep compiler
+# backend serialization, enable_autograd_cache, force_disable_caches and
+# local/remote cache settings (including remote JustKnobs) aligned on all
+# ranks. Backend and key bypasses vote miss. Nested FX lookups never vote.
 _sync_cache_decision_cross_ranks = False
 
 # By default apply inlined saved_tensors_hooks only for "donated" buffers.

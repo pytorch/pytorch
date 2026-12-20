@@ -160,12 +160,12 @@ def should_bundle_autograd_cache() -> bool:
 
 def sync_cache_decision_cross_ranks(local_hit: bool) -> bool:
     """
-    Whether every rank hit the cache. The caller has to drop a lone hit.
+    Whether every rank hit the AOTAutogradCache. The caller has to drop a lone hit.
 
     Compilation itself issues collectives (see config._sync_decision_cross_ranks and the
     inductor pass that reorders collectives), and only the ranks that actually compile
-    reach them, so the hit/miss decision has to be unanimous. Every rank that could
-    reach one of those collectives should call this.
+    reach them, so the hit/miss decision has to be unanimous. All ranks entering
+    AOTAutogradCache.try_load must vote in the same order.
 
     The outcome is synchronized rather than the cache key: a key only says which entries
     are candidates, while the hit is decided afterwards by evaluating each candidate's

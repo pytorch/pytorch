@@ -167,7 +167,11 @@ def get_compile_sync_pg() -> dist.ProcessGroup | None:
 
 
 def all_ranks_hit_cache(local_hit: bool) -> bool:
-    """Agree on the lookup outcome before accepting a cached graph."""
+    """Block until every rank votes on this cache decision.
+
+    All ranks must call in the same order. The first vote can create the
+    compile sync group and raises if the required Gloo group is unavailable.
+    """
     if not (dist.is_available() and dist.is_initialized()) or dist.get_world_size() < 2:
         return local_hit
 
