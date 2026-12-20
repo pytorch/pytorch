@@ -122,6 +122,7 @@
 #include <torch/csrc/profiler/kineto_client_interface.h>
 #include <sstream>
 
+// CI timing experiment 20261219-r4-csrc; not for landing.
 #ifdef USE_CUDA
 #include <ATen/ROCmFABackend.h>
 #include <ATen/cuda/CUDABlas.h>
