@@ -11852,6 +11852,336 @@ def forward(self, L_init_ : torch.Tensor, L_xs_ : torch.Tensor, L_add_closure_0_
         self.assertEqual(out, exp)
         self.assertEqual(compile_out, exp)
 
+    def _check_vmap_compile(self, fn, args, expected, backend="inductor"):
+        self.assertEqual(fn(*args), expected)
+        self.assertEqual(
+            torch.compile(fn, backend=backend, fullgraph=True)(*args), expected
+        )
+
+    @parametrize("backend", [None, "aot_eager", "inductor"])
+    def test_while_loop_in_vmap_heterogeneous_iters(self, backend):
+        # Batch elements converge in 0, 1, 3, and 4 iterations respectively.
+        x = torch.tensor(
+            [[12.0, 0.0, 0.0], [8.0, 0.0, 0.0], [2.0, 0.0, 0.0], [-1.0, 0.0, 0.0]]
+        )
+
+        def run_elem(op, xi):
+            return op(lambda y: y.sum() < 10.0, lambda y: (y + 1.0,), (xi,))[0]
+
+        def fn(x):
+            return torch.vmap(lambda xi: run_elem(while_loop, xi))(x)
+
+        run = (
+            fn
+            if backend is None
+            else torch.compile(fn, backend=backend, fullgraph=True)
+        )
+        exp = torch.stack([run_elem(_fake_while_loop, xi) for xi in x])
+        self.assertEqual(run(x), exp)
+        self.assertEqual(run(torch.full((4, 3), 10.0)), torch.full((4, 3), 10.0))
+        self.assertEqual(run(torch.zeros(0, 3)), torch.zeros(0, 3))
+
+        # Scalar (0-D) per-element carry.
+        s = torch.tensor([0.0, 3.0, 5.0, 9.0])
+
+        def s_fn(s):
+            return torch.vmap(
+                lambda si: while_loop(lambda y: y < 5.0, lambda y: (y + 1.0,), (si,))[0]
+            )(s)
+
+        run_s = (
+            s_fn
+            if backend is None
+            else torch.compile(s_fn, backend=backend, fullgraph=True)
+        )
+        self.assertEqual(run_s(s), torch.tensor([5.0, 5.0, 5.0, 9.0]))
+
+    def test_while_loop_in_vmap_unbatched_carried_and_additional(self):
+        x = torch.tensor([[0.0, 0.0], [3.0, 3.0], [6.0, 6.0]])
+        step = torch.tensor([[1.0, 1.0], [2.0, 2.0], [3.0, 3.0]])
+        bias = torch.tensor([0.5, 0.5])
+
+        # Unbatched carries (counter + accumulator) with batched and unbatched closures.
+        def run_elem(op, xi, si, bi):
+            return op(
+                lambda i, acc, y: y.sum() < 10.0,
+                lambda i, acc, y: (i + 1, acc + y + bi, y + si),
+                (torch.zeros((), dtype=torch.int64), torch.zeros(2), xi),
+            )
+
+        refs = [run_elem(_fake_while_loop, x[k], step[k], bias) for k in range(3)]
+        exp = tuple(torch.stack([r[j] for r in refs]) for j in range(3))
+        self._check_vmap_compile(
+            lambda x, s, b: torch.vmap(
+                lambda xi, si, bi: run_elem(while_loop, xi, si, bi),
+                in_dims=(0, 0, None),
+            )(x, s, b),
+            (x, step, bias),
+            exp,
+        )
+
+        # All carries unbatched (only closure batched).
+        steps = torch.tensor([1.0, 2.0, 5.0, 10.0])
+
+        def run_step(op, s):
+            return op(lambda y: y.sum() < 10.0, lambda y: (y + s,), (torch.zeros(2),))[
+                0
+            ]
+
+        exp_u = torch.stack([run_step(_fake_while_loop, s) for s in steps])
+        self._check_vmap_compile(
+            lambda st: torch.vmap(lambda s: run_step(while_loop, s))(st),
+            (steps,),
+            exp_u,
+        )
+
+        # Unbatched body_fn output (out_bdim is None) under batched & unbatched cond.
+        x_ub = torch.tensor([[0.0, 0.0], [5.0, 5.0]])
+        self._check_vmap_compile(
+            lambda t: torch.vmap(
+                lambda xi: while_loop(
+                    lambda y: y.sum() < 2.0, lambda y: (torch.ones(2),), (xi,)
+                )[0]
+            )(t),
+            (x_ub,),
+            torch.tensor([[1.0, 1.0], [5.0, 5.0]]),
+        )
+        self._check_vmap_compile(
+            lambda t: torch.vmap(
+                lambda xi: while_loop(
+                    lambda i, y: i < 2, lambda i, y: (i + 1, torch.ones(2) + i), (0, xi)
+                )[1]
+            )(t),
+            (x_ub,),
+            torch.full((2, 2), 2.0),
+            backend="aot_eager",
+        )
+
+    def test_while_loop_in_vmap_in_dims_out_dims_and_pytree(self):
+        x = torch.tensor([[1.0, 5.0, 9.0], [2.0, 4.0, 1.0]])  # (2, 3), batch dim 1
+        h = torch.tensor([[0.5, 1.0, 2.0], [0.5, 1.0, 2.0]])
+
+        def run_elem(op, xi, hi):
+            return op(
+                lambda st: st["x"].sum() < 12.0,
+                lambda st: ({"x": st["x"] + hi, "n": st["n"] + 1},),
+                ({"x": xi, "n": torch.zeros((), dtype=torch.int64)},),
+            )[0]
+
+        refs = [run_elem(_fake_while_loop, x[:, k], h[:, k]) for k in range(3)]
+        exp = {
+            "x": torch.stack([r["x"] for r in refs], dim=1),
+            "n": torch.stack([r["n"] for r in refs], dim=0),
+        }
+        self._check_vmap_compile(
+            lambda x, h: torch.vmap(
+                lambda xi, hi: run_elem(while_loop, xi, hi),
+                in_dims=(1, 1),
+                out_dims={"x": 1, "n": 0},
+            )(x, h),
+            (x, h),
+            exp,
+        )
+
+        # Size-1 batch dim with in_dims=1: movedim has non-canonical stride (3, 3, 1)
+        # while matmul body produces canonical stride (6, 3, 1).
+        x_b1 = torch.arange(6, dtype=torch.float32).reshape(2, 1, 3) + 1.0
+        w_b1 = torch.eye(3) * 1.5
+        exp_b1 = (x_b1.movedim(1, 0) @ w_b1).contiguous()
+        self._check_vmap_compile(
+            lambda x, w: torch.vmap(
+                lambda xi: while_loop(
+                    lambda y: y.sum() < 30.0, lambda y: (y @ w,), (xi,)
+                )[0],
+                in_dims=1,
+            )(x),
+            (x_b1, w_b1),
+            exp_b1,
+        )
+
+        # Transposed body_fn output: torch.where adopts new_c's non-canonical stride
+        # order unless canonicalized back to contiguous format.
+        x_t = (torch.arange(36, dtype=torch.float32).reshape(4, 3, 3) / 10.0).transpose(
+            1, 2
+        )
+
+        def run_t(op, xi):
+            return op(
+                lambda y: y.sum() < 20.0,
+                lambda y: (y.contiguous().transpose(0, 1) + 1.0,),
+                (xi,),
+            )[0]
+
+        exp_t = torch.stack([run_t(_fake_while_loop, x_t[k]) for k in range(4)])
+        self._check_vmap_compile(
+            lambda t: torch.vmap(lambda xi: run_t(while_loop, xi))(t), (x_t,), exp_t
+        )
+
+    def test_while_loop_in_vmap_nested(self):
+        x = torch.tensor(
+            [
+                [[0.0, 0.0], [4.0, 4.0], [10.0, 2.0]],
+                [[2.0, 3.0], [6.0, 6.0], [-2.0, 0.0]],
+            ]
+        )
+
+        def run_elem(op, xi):
+            return op(lambda y: y.sum() < 10.0, lambda y: (y + 1.5,), (xi,))[0]
+
+        exp = torch.stack(
+            [
+                torch.stack([run_elem(_fake_while_loop, x[i, j]) for j in range(3)])
+                for i in range(2)
+            ]
+        )
+        self._check_vmap_compile(
+            lambda t: torch.vmap(torch.vmap(lambda xi: run_elem(while_loop, xi)))(t),
+            (x,),
+            exp,
+        )
+
+    @skipIfTorchDynamo("mark_dynamic cannot be traced under dynamo_wrapped")
+    def test_while_loop_in_vmap_dynamic_shapes(self):
+        def fn(x):
+            return torch.vmap(
+                lambda xi: while_loop(
+                    lambda y: y.sum() < 10.0, lambda y: (y + 1.0,), (xi,)
+                )[0]
+            )(x)
+
+        compiled = torch.compile(fn, fullgraph=True)
+        # Mark only the vmap batch dim dynamic (making non-batch dims symbolic hits
+        # the pre-existing missing aten::sym_size.int vmap rule in runtime_assert).
+        x3 = torch.arange(6, dtype=torch.float32).reshape(3, 2)
+        exp3 = fn(x3)
+        torch._dynamo.mark_dynamic(x3, 0)
+        self.assertEqual(compiled(x3), exp3)
+
+        x5 = torch.arange(10, dtype=torch.float32).reshape(5, 2)
+        exp5 = fn(x5)
+        with torch._dynamo.config.patch(error_on_recompile=True):
+            self.assertEqual(compiled(x5), exp5)
+
+    @skipIfTorchDynamo("not a dynamo test")
+    @torch._dynamo.config.patch(capture_scalar_outputs=True)
+    def test_while_loop_in_vmap_int_carry_and_cond_variants(self):
+        x = torch.randn(4, 3)
+        limit = torch.tensor(3, dtype=torch.int64)
+
+        def body(i, y):
+            return i + 1, y + 1.0
+
+        # Unbatched Python bool cond and unbatched 0-D Tensor cond with int carry.
+        self._check_vmap_compile(
+            lambda t: torch.vmap(
+                lambda xi: while_loop(lambda i, y: i < 4, body, (0, xi))[1]
+            )(t),
+            (x,),
+            x + 4.0,
+            backend="aot_eager",
+        )
+        self._check_vmap_compile(
+            lambda t, lim: torch.vmap(
+                lambda xi, l: while_loop(lambda i, y: i < l, body, (0, xi))[1],
+                in_dims=(0, None),
+            )(t, lim),
+            (x, limit),
+            x + 3.0,
+            backend="aot_eager",
+        )
+
+        # SymBool cond via .item(): must not be evaluated eagerly in the outer FX graph.
+        backend = AotEagerAndRecordGraphs()
+        self._check_vmap_compile(
+            lambda t, lim: torch.vmap(
+                lambda xi, l: while_loop(lambda i, y: i < l.item(), body, (0, xi))[1],
+                in_dims=(0, None),
+            )(t, lim),
+            (x, limit),
+            x + 3.0,
+            backend=backend,
+        )
+        self.assertEqual(
+            len(
+                backend.fw_graphs[0].graph.find_nodes(
+                    op="call_function",
+                    target=torch.ops.aten._local_scalar_dense.default,
+                )
+            ),
+            0,
+        )
+
+        # Batched condition with Python int carry and invalid non-scalar bool cond raise.
+        with self.assertRaisesRegex(RuntimeError, "non-tensor carried inputs"):
+            torch.vmap(
+                lambda xi: torch.ops.higher_order.while_loop(
+                    lambda i, y: y.sum() < 10.0, body, (0, xi), ()
+                )[1]
+            )(x)
+        with self.assertRaisesRegex(
+            RuntimeError, "cond_fn must return a boolean scalar tensor"
+        ):
+            torch.vmap(
+                lambda xi: torch.ops.higher_order.while_loop(
+                    lambda y: y.sum(dim=-1, keepdim=True) < 10.0,
+                    lambda y: (y + 1.0,),
+                    (xi,),
+                    (),
+                )
+            )(x)
+
+    @skipIfTorchDynamo("not a dynamo test")
+    def test_while_loop_in_vmap_randomness(self):
+        x = torch.zeros(4, 3)
+
+        def rand_body(xi):
+            return while_loop(
+                lambda i, y: i < 3,
+                lambda i, y: (i + 1, y + torch.rand_like(y)),
+                (torch.zeros((), dtype=torch.int64), xi),
+            )[1]
+
+        with self.assertRaisesRegex(RuntimeError, "randomness"):
+            torch.vmap(rand_body, randomness="error")(x)
+
+        out_same = torch.vmap(rand_body, randomness="same")(x)
+        for k in range(1, x.shape[0]):
+            self.assertEqual(out_same[k], out_same[0])
+
+        torch.manual_seed(0)
+        out_diff = torch.vmap(rand_body, randomness="different")(x)
+        self.assertFalse(torch.allclose(out_diff[0], out_diff[1]))
+
+        # Stochastic stopping condition: stopped elements stay permanently frozen.
+        torch.manual_seed(0)
+        iters, out = torch.vmap(
+            lambda xi: while_loop(
+                lambda i, y: (i < 5) & (torch.rand(()) < 0.6),
+                lambda i, y: (i + 1, y + 1.0),
+                (torch.zeros((), dtype=torch.int64), xi),
+            ),
+            randomness="different",
+        )(torch.zeros(8, 2))
+        self.assertTrue(((iters >= 0) & (iters <= 5)).all())
+        self.assertEqual(out, iters.unsqueeze(-1).to(out.dtype).expand_as(out))
+
+    @skipIfTorchDynamo("not a dynamo test")
+    def test_while_loop_in_vmap_input_mutation_error(self):
+        x = torch.tensor([[1.0], [5.0]])
+        buf = torch.zeros(2, 1)
+        with torch.no_grad():
+            with self.assertRaisesRegex(NotImplementedError, "in-place mutations"):
+                torch.vmap(
+                    lambda xi, bi: torch.ops.higher_order.while_loop(
+                        lambda y, b: y.sum() < 4.0,
+                        lambda y, b: (y + 1.0,),
+                        (xi,),
+                        (bi,),
+                        mutated_arg_indices="1",
+                    )[0],
+                    in_dims=(0, 0),
+                )(x, buf)
+
     @skipIfTorchDynamo("Skip because we're testing export")
     @parametrize("strict", [True, False])
     @parametrize("dynamic", [True, False])
@@ -12992,6 +13322,69 @@ class TestControlFlowTracedDevice(TestCase):
                     torch.autograd.grad(actual.sum(), (x, weight)),
                     torch.autograd.grad(expected.sum(), (x, weight)),
                 )
+
+    @torch._dynamo.config.patch(capture_scalar_outputs=True)
+    @parametrize("backend", [None, "aot_eager", "inductor"])
+    def test_while_loop_in_vmap_autograd(self, device, backend):
+        def run_elem(loop_op, xi, w):
+            return loop_op(
+                lambda i, y: y.sum() < 5.0,
+                lambda i, y: (i + 1, y * w + 0.5),
+                (torch.zeros((), dtype=torch.int64, device=xi.device), xi),
+            )
+
+        def fn(x, weight):
+            return torch.vmap(lambda xi: run_elem(while_loop, xi, weight))(x)
+
+        run = (
+            fn
+            if backend is None
+            else torch.compile(fn, backend=backend, fullgraph=True)
+        )
+
+        x = torch.tensor(
+            [[0.0, 0.0], [1.0, 1.0], [4.0, 4.0]], device=device, requires_grad=True
+        )
+        weight = torch.tensor(1.5, device=device, requires_grad=True)
+        iters, out = run(x, weight)
+        gx, gw = torch.autograd.grad(out.sum(), (x, weight))
+
+        x_ref = x.detach().clone().requires_grad_(True)
+        w_ref = weight.detach().clone().requires_grad_(True)
+        refs = [run_elem(_fake_while_loop, x_ref[k], w_ref) for k in range(3)]
+        iters_ref, out_ref = (
+            torch.stack([r[0] for r in refs]),
+            torch.stack([r[1] for r in refs]),
+        )
+        gx_ref, gw_ref = torch.autograd.grad(out_ref.sum(), (x_ref, w_ref))
+
+        self.assertEqual(iters, iters_ref)
+        self.assertEqual(out, out_ref)
+        self.assertEqual(gx, gx_ref)
+        self.assertEqual(gw, gw_ref)
+
+    @parametrize("backend", [None, "aot_eager"])
+    def test_while_loop_in_vmap_cross_device_carry(self, device, backend):
+        x = torch.tensor([[0.0, 0.0], [1.0, 1.0], [2.0, 2.0]], device=device)
+        limits = torch.tensor([0, 2, 4], dtype=torch.int64, device="cpu")
+
+        def fn(x, limits):
+            return torch.vmap(
+                lambda xi, lim: while_loop(
+                    lambda i, y: i < lim,
+                    lambda i, y: (i + 1, y + 1.0),
+                    (torch.zeros((), dtype=torch.int64, device="cpu"), xi),
+                )
+            )(x, limits)
+
+        run = (
+            fn
+            if backend is None
+            else torch.compile(fn, backend=backend, fullgraph=True)
+        )
+        iters, out = run(x, limits)
+        self.assertEqual(iters, limits)
+        self.assertEqual(out, x + limits.to(device=device, dtype=x.dtype).unsqueeze(-1))
 
     @skipIfTorchDynamo("Graph is not captured by backend if test with dynamo")
     def test_cond_input_mutation(self, device):

@@ -7,6 +7,7 @@ import torch
 import torch.fx.traceback as fx_traceback
 import torch.utils._pytree as pytree
 from torch._C import DispatchKey
+from torch._functorch.vmap import restore_vmap, unwrap_batched, wrap_batched
 from torch._higher_order_ops.auto_functionalize import (
     can_auto_functionalize,
     do_auto_functionalize_v2,
@@ -660,6 +661,189 @@ def while_loop_func(
             **op_kwargs,
         )
         return ctx.wrap_tensors(ret)
+
+
+def _cond_returns_scalar_bool(cond_fn: Callable) -> bool:
+    if getattr(cond_fn, "_vmap_unbatched_bool_cond", False):
+        return True
+    if isinstance(cond_fn, torch.fx.GraphModule):
+        outs = get_graph_output_example_values(cond_fn)
+        return len(outs) == 1 and isinstance(outs[0], (bool, torch.SymBool))
+    return False
+
+
+@while_loop_op.py_impl(torch._C._functorch.TransformType.Vmap)
+def while_loop_batch_rule(
+    interpreter,
+    cond_fn,
+    body_fn,
+    carried_inputs,
+    additional_inputs,
+    mutated_arg_indices="",
+):
+    if mutated_arg_indices:
+        raise NotImplementedError(
+            "while_loop under vmap does not support in-place mutations of inputs or captured buffers."
+        )
+
+    level = interpreter.level()
+    batch_size = interpreter.batch_size()
+    randomness = interpreter.randomness()
+    unwrapped_carried, carried_bdims = unwrap_batched(tuple(carried_inputs), level)
+    unwrapped_additional, additional_bdims = unwrap_batched(
+        tuple(additional_inputs), level
+    )
+    num_carried = len(unwrapped_carried)
+
+    def _canonicalize_carry(val, bdim, cur_batch_size):
+        if not isinstance(val, torch.Tensor):
+            return val
+        if bdim is None:
+            # Eagerly promote unbatched tensor carries across the batch, matching cond_batch_rule.
+            val = val.unsqueeze(0).expand(cur_batch_size, *val.shape)
+        elif bdim != 0:
+            val = val.movedim(bdim, 0)
+        return val.clone(memory_format=torch.contiguous_format)
+
+    def _get_batch_size(carried, additional, active_mask):
+        if active_mask is not None:
+            return active_mask.shape[0]
+        for c in carried:
+            if isinstance(c, torch.Tensor):
+                return c.shape[0]
+        for a, b in zip(additional, additional_bdims):
+            if b is not None and isinstance(a, torch.Tensor):
+                return a.shape[b]
+        return batch_size
+
+    def _vmap_call(fn, args, cur_batch_size):
+        return restore_vmap(
+            _maybe_run_with_interpreter(fn), all_in_dims, cur_batch_size, randomness
+        )(*args)
+
+    def _eval_unbatched_cond(args, cur_batch_size):
+        cond_out, cond_bdim = _vmap_call(cond_fn, args, cur_batch_size)
+        if cond_bdim is not None:
+            raise RuntimeError(
+                "cond_fn returned an unbatched condition initially but a batched condition during iteration."
+            )
+        return cond_out
+
+    def _step_body(carried, additional, active_mask):
+        cur_batch_size = _get_batch_size(carried, additional, active_mask)
+        body_out, body_bdims = _vmap_call(
+            body_fn, (*carried, *additional), cur_batch_size
+        )
+        if not isinstance(body_out, tuple):
+            raise AssertionError(
+                f"body_fn should return a tuple but got {type(body_out)}"
+            )
+        if active_mask is None:
+            return (
+                tuple(
+                    _canonicalize_carry(new_c, out_bdim, cur_batch_size)
+                    if isinstance(old_c, torch.Tensor)
+                    else new_c
+                    for old_c, new_c, out_bdim in zip(
+                        carried, body_out, body_bdims, strict=True
+                    )
+                ),
+                cur_batch_size,
+            )
+        updated = []
+        for old_c, new_c, out_bdim in zip(carried, body_out, body_bdims, strict=True):
+            if out_bdim is None:
+                new_c = new_c.unsqueeze(0)
+            elif out_bdim != 0:
+                new_c = new_c.movedim(out_bdim, 0)
+            mask_view = active_mask.view(cur_batch_size, *([1] * (old_c.ndim - 1)))
+            if mask_view.device != old_c.device:
+                mask_view = mask_view.to(old_c.device)
+            updated.append(
+                torch.where(mask_view, new_c, old_c).clone(
+                    memory_format=torch.contiguous_format
+                )
+            )
+        return tuple(updated), cur_batch_size
+
+    with interpreter.lower():
+        init_carried = tuple(
+            _canonicalize_carry(v, b, batch_size)
+            for v, b in zip(unwrapped_carried, carried_bdims)
+        )
+        carried_in_dims = tuple(
+            0 if isinstance(v, torch.Tensor) else None for v in init_carried
+        )
+        all_in_dims = (*carried_in_dims, *additional_bdims)
+
+        if _cond_returns_scalar_bool(cond_fn):
+            init_cond, cond_is_batched = None, False
+        else:
+            init_cond, init_cond_bdim = _vmap_call(
+                cond_fn, (*init_carried, *unwrapped_additional), batch_size
+            )
+            cond_is_batched = init_cond_bdim is not None
+
+        if cond_is_batched and any(
+            not isinstance(v, torch.Tensor) for v in init_carried
+        ):
+            raise RuntimeError(
+                "while_loop under vmap does not support non-tensor carried inputs "
+                "when the loop condition depends on batched inputs. Use a scalar tensor carry instead."
+            )
+        if init_cond is not None and not (
+            (
+                isinstance(init_cond, torch.Tensor)
+                and init_cond.ndim == (1 if cond_is_batched else 0)
+                and init_cond.dtype == torch.bool
+            )
+            or isinstance(init_cond, (bool, torch.SymBool))
+        ):
+            raise RuntimeError(
+                f"cond_fn must return a boolean scalar tensor or a boolean but got {init_cond}"
+            )
+
+        if isinstance(init_cond, torch.Tensor):
+            init_mask = init_cond.clone(memory_format=torch.contiguous_format)
+
+            def wrapped_cond_fn(*args):
+                return args[num_carried].any()
+
+            def wrapped_body_fn(*args):
+                carried = args[:num_carried]
+                active_mask = args[num_carried]
+                additional = args[num_carried + 1 :]
+                updated, cur_batch_size = _step_body(
+                    carried, additional, active_mask if cond_is_batched else None
+                )
+                next_cond = (
+                    _vmap_call(cond_fn, (*updated, *additional), cur_batch_size)[0]
+                    if cond_is_batched
+                    else _eval_unbatched_cond((*updated, *additional), cur_batch_size)
+                )
+                return (*updated, active_mask & next_cond)
+
+            loop_carried = (*init_carried, init_mask)
+        else:
+
+            def wrapped_cond_fn(*args):
+                cur_batch_size = _get_batch_size(
+                    args[:num_carried], args[num_carried:], None
+                )
+                return _eval_unbatched_cond(args, cur_batch_size)
+
+            wrapped_cond_fn._vmap_unbatched_bool_cond = True  # type: ignore[attr-defined]
+
+            def wrapped_body_fn(*args):
+                return _step_body(args[:num_carried], args[num_carried:], None)[0]
+
+            loop_carried = init_carried
+
+        unwrapped_out = while_loop_op(
+            wrapped_cond_fn, wrapped_body_fn, loop_carried, unwrapped_additional
+        )
+
+    return wrap_batched(tuple(unwrapped_out[:num_carried]), carried_in_dims, level)
 
 
 class WhileLoopStackOutputOp(HigherOrderOperator):
