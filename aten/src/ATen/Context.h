@@ -1,6 +1,6 @@
 #pragma once
 
-#include <ATen/BlasBackend.h>
+#include <ATen/BlasBackendType.h>
 #include <ATen/CPUGeneratorImpl.h>
 #include <ATen/DeviceAccelerator.h>
 #include <ATen/LinalgBackend.h>
@@ -11,16 +11,6 @@
 #include <ATen/core/Generator.h>
 #include <ATen/core/LegacyTypeDispatch.h>
 #include <ATen/detail/AcceleratorHooksInterface.h>
-#include <ATen/detail/CUDAHooksInterface.h>
-#include <ATen/detail/HIPHooksInterface.h>
-#include <ATen/detail/HPUHooksInterface.h>
-#include <ATen/detail/IPUHooksInterface.h>
-#include <ATen/detail/MAIAHooksInterface.h>
-#include <ATen/detail/MPSHooksInterface.h>
-#include <ATen/detail/MTIAHooksInterface.h>
-#include <ATen/detail/PrivateUse1HooksInterface.h>
-#include <ATen/detail/XLAHooksInterface.h>
-#include <ATen/detail/XPUHooksInterface.h>
 #include <c10/core/QEngine.h>
 #include <c10/core/impl/DeviceGuardImplInterface.h>
 #include <c10/util/CallOnce.h>
@@ -36,6 +26,13 @@
 #include <unordered_map>
 
 namespace at {
+
+namespace cuda {
+struct NVRTC;
+} // namespace cuda
+namespace xpu {
+struct LevelZero;
+} // namespace xpu
 
 class Tensor;
 
@@ -131,35 +128,7 @@ class TORCH_API Context {
   }
 
   const AcceleratorHooksInterface& getAcceleratorHooksInterface(
-      std::optional<c10::DeviceType> opt_device_type = std::nullopt) {
-    if (!opt_device_type.has_value()) {
-      opt_device_type = at::getAccelerator(true);
-    }
-    if (opt_device_type == at::kCUDA) {
-      return at::detail::getCUDAHooks();
-    } else if (opt_device_type == at::kXPU) {
-      return at::detail::getXPUHooks();
-    } else if (opt_device_type == at::kMPS) {
-      return at::detail::getMPSHooks();
-    } else if (opt_device_type == at::kPrivateUse1) {
-      return at::detail::getPrivateUse1Hooks();
-    } else if (opt_device_type == at::kMTIA) {
-      return at::detail::getMTIAHooks();
-    } else if (opt_device_type == at::kHIP) {
-      return at::detail::getHIPHooks();
-    } else if (opt_device_type == at::kHPU) {
-      return at::detail::getHPUHooks();
-    } else if (opt_device_type == at::kXLA) {
-      return at::detail::getXLAHooks();
-    } else {
-      TORCH_CHECK(
-          false,
-          opt_device_type.has_value()
-              ? c10::DeviceTypeName(opt_device_type.value())
-              : "None",
-          " device type not an accelerator.");
-    }
-  }
+      std::optional<c10::DeviceType> opt_device_type = std::nullopt);
 
   Device getDeviceFromPtr(void* data, c10::DeviceType device_type) {
     lazyInitDevice(device_type);
@@ -214,80 +183,38 @@ class TORCH_API Context {
   static bool ckSDPASupported();
   static bool ckGemmSupported();
   static bool hasEigenSparse();
-  static bool hasMAGMA() {
-    return detail::getCUDAHooks().hasMAGMA();
-  }
-  static bool hasCUDA() {
-    return detail::getCUDAHooks().hasCUDA();
-  }
-  static bool hasMTIA() {
-    return detail::getMTIAHooks().hasMTIA();
-  }
-  static bool hasCUDART() {
-    return detail::getCUDAHooks().hasCUDART();
-  }
-  static long versionCUDART() {
-    return detail::getCUDAHooks().versionCUDART();
-  }
-  static bool hasCuDNN() {
-    return detail::getCUDAHooks().hasCuDNN();
-  }
-  static long versionCuDNN() {
-    return detail::getCUDAHooks().versionCuDNN();
-  }
-  static long versionRuntimeCuDNN() {
-    return detail::getCUDAHooks().versionRuntimeCuDNN();
-  }
-  static long versionCuDNNFrontend() {
-    return detail::getCUDAHooks().versionCuDNNFrontend();
-  }
-  static bool hasCuSOLVER() {
-    return detail::getCUDAHooks().hasCuSOLVER();
-  }
-  static bool hasCuBLASLt() {
-    return detail::getCUDAHooks().hasCuBLASLt();
-  }
-  static bool hasROCM() {
-    return detail::getCUDAHooks().hasROCM();
-  }
-  static bool hasCKSDPA() {
-    return detail::getCUDAHooks().hasCKSDPA();
-  }
-  static bool hasCKGEMM() {
-    return detail::getCUDAHooks().hasCKGEMM();
-  }
-  static bool hasHIP() {
-    return detail::getHIPHooks().hasHIP();
-  }
-  static bool hasMPS() {
-    return detail::getMPSHooks().hasMPS();
-  }
+  static bool hasMAGMA();
+  static bool hasCUDA();
+  static bool hasMTIA();
+  static bool hasCUDART();
+  static long versionCUDART();
+  static bool hasCuDNN();
+  static long versionCuDNN();
+  static long versionRuntimeCuDNN();
+  static long versionCuDNNFrontend();
+  static bool hasCuSOLVER();
+  static bool hasCuBLASLt();
+  static bool hasROCM();
+  static bool hasCKSDPA();
+  static bool hasCKGEMM();
+  static bool hasHIP();
+  static bool hasMPS();
   static bool hasIPU() {
     return c10::impl::hasDeviceGuardImpl(c10::DeviceType::IPU);
   }
-  static bool hasXLA() {
-    return detail::getXLAHooks().hasXLA();
-  }
-  static bool hasXPU() {
-    return detail::getXPUHooks().hasXPU();
-  }
+  static bool hasXLA();
+  static bool hasXPU();
   static bool hasLazy() {
     return c10::impl::hasDeviceGuardImpl(c10::DeviceType::Lazy);
   }
   static bool hasMAIA() {
     return c10::impl::hasDeviceGuardImpl(c10::DeviceType::MAIA);
   }
-  static bool hasHPU() {
-    return detail::getHPUHooks().hasHPU();
-  }
+  static bool hasHPU();
 
-  static const at::cuda::NVRTC& getNVRTC() {
-    return detail::getCUDAHooks().nvrtc();
-  }
+  static const at::cuda::NVRTC& getNVRTC();
 
-  static const at::xpu::LevelZero& getLevelZero() {
-    return detail::getXPUHooks().level_zero();
-  }
+  static const at::xpu::LevelZero& getLevelZero();
 
   static bool setFlushDenormal(bool on);
 
@@ -717,25 +644,7 @@ inline bool hasHPU() {
 }
 
 // Despite its name, this function returns the number of *CUDA* GPUs.
-inline size_t getNumGPUs() {
-  // WARNING: DO NOT ADD LOGIC TO HANDLE OTHER DEVICE TYPES TO THIS
-  // FUNCTION.  If you are interested in interrogating the number of
-  // devices for a specific device type, add that function to the
-  // relevant library (e.g., similar to at::cuda::device_count())
-  if (hasCUDA() && hasHIP()) {
-    TORCH_CHECK(
-        false,
-        "Enabling both CUDA and HIP in ATen is not supported, as HIP masquerades "
-        "to be CUDA (e.g., when you say CUDA, on a HIP build of ATen, this actually "
-        "means HIP.  Rebuild PyTorch with one or the other disabled.");
-  } else if (hasCUDA()) {
-    return detail::getCUDAHooks().deviceCount();
-  } else if (hasHIP()) {
-    return detail::getHIPHooks().getNumGPUs();
-  } else {
-    return 0;
-  }
-}
+TORCH_API size_t getNumGPUs();
 
 inline bool hasOpenMP() {
   return globalContext().hasOpenMP();
