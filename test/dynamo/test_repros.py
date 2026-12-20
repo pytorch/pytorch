@@ -5896,6 +5896,25 @@ def forward(self, L_x_ : torch.Tensor, s77 : torch.SymInt, s27 : torch.SymInt):
         res = opt_fn(x)
         self.assertEqual(ref, res)
 
+    def test_super_classmethod_from_instance_created_in_graph(self):
+        # super().cm() from an instance method, on an object built in the
+        # graph: the classmethod resolved through super() has no source.
+        class Parent:
+            @classmethod
+            def cm(cls, x):
+                return cls.__name__, x + 1
+
+        class Child(Parent):
+            def cm(self, x):
+                return super().cm(x)
+
+        def fn(x):
+            return Child().cm(x)
+
+        opt_fn = torch.compile(fn, backend="eager", fullgraph=True)
+        x = torch.ones(4)
+        self.assertEqual(opt_fn(x), fn(x))
+
     def test_super_classmethod_plain_function(self):
         class Parent:
             def greet(*args):
