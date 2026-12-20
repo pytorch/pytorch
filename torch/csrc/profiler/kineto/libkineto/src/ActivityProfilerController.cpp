@@ -46,6 +46,7 @@ static void logRequestCancellation(
   LOG(WARNING) << reason;
 }
 
+// CI timing experiment 20261219-r4-kineto; not for landing.
 #if !USE_GOOGLE_LOG
 namespace {
 std::vector<std::shared_ptr<LoggerCollector>>& loggerCollectors() {
