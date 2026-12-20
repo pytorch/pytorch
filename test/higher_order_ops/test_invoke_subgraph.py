@@ -3469,6 +3469,224 @@ class <lambda>(torch.nn.Module):
                 res = torch.compile(fn, backend="aot_eager", fullgraph=True)(x)
                 self.assertEqual(res, fn(x))
 
+    def test_reused_nested_region_cholesky_grad(self):
+        @nested_compile_region
+        def reg(a, b):
+            spd = b @ b.T + 4.0 * torch.eye(32, device=a.device, dtype=a.dtype)
+            return a @ torch.linalg.cholesky(spd)
+
+        def fn_direct(x, w):
+            h = reg(x, w)
+            return reg(h, w)
+
+        def fn_with_residual(x, w):
+            h = reg(x, w)
+            return x * 0.5 + reg(h, w)
+
+        def fn_unpaired_fw(x, w):
+            h = reg(x, w)
+            return reg(h.detach(), w)
+
+        torch.manual_seed(0)
+        x0 = torch.randn(16, 32) * 0.15
+        w0 = torch.randn(32, 32) * 0.15
+
+        for fn_name, fn in (
+            ("direct", fn_direct),
+            ("residual", fn_with_residual),
+            ("unpaired_fw", fn_unpaired_fw),
+        ):
+            xr = x0.clone().requires_grad_(True)
+            wr = w0.clone().requires_grad_(True)
+            yr = fn(xr, wr)
+            yr.sum().backward()
+
+            for backend in ("aot_eager", "inductor"):
+                with self.subTest(fn=fn_name, backend=backend):
+                    torch._dynamo.reset()
+                    xc = x0.clone().requires_grad_(True)
+                    wc = w0.clone().requires_grad_(True)
+                    with warnings.catch_warnings(record=True) as caught:
+                        warnings.simplefilter("always")
+                        yc = torch.compile(fn, backend=backend, fullgraph=True)(xc, wc)
+                        self.assertTrue(yc.requires_grad)
+                        self.assertIsNotNone(yc.grad_fn)
+                        yc.sum().backward()
+
+                    self.assertEqual(yc, yr)
+                    if fn_name != "unpaired_fw":
+                        self.assertIsNotNone(xc.grad)
+                    self.assertIsNotNone(wc.grad)
+                    self.assertEqual(xc.grad, xr.grad)
+                    self.assertEqual(wc.grad, wr.grad)
+                    self.assertFalse(
+                        any(
+                            "Please add support for subgraph args to function with_effects"
+                            in str(w.message)
+                            for w in caught
+                        )
+                    )
+
+    def test_reused_nested_region_custom_effect_mixed_outputs(self):
+        from torch._library.effects import EffectType
+
+        with torch.library._scoped_library(
+            "_invoke_subgraph_eff_test", "FRAGMENT"
+        ) as lib:
+            lib.define("eff_scale(Tensor x) -> Tensor")
+            calls = 0
+
+            def eff_scale_impl(x):
+                nonlocal calls
+                calls += 1
+                return x * 2.0
+
+            def eff_scale_meta(x):
+                return torch.empty_like(x)
+
+            def eff_scale_bwd(ctx, grad):
+                return grad * 2.0
+
+            lib.impl("eff_scale", eff_scale_impl, "CompositeExplicitAutograd")
+            lib.impl("eff_scale", eff_scale_meta, "Meta")
+            torch.library.register_autograd(
+                "_invoke_subgraph_eff_test::eff_scale", eff_scale_bwd, lib=lib
+            )
+            torch.library._register_effectful_op(
+                "_invoke_subgraph_eff_test::eff_scale", EffectType.ORDERED, lib=lib
+            )
+
+            @nested_compile_region
+            def reg(a, b):
+                y = torch.ops._invoke_subgraph_eff_test.eff_scale(a @ b)
+                diff_out = y * y
+                aux_idx = diff_out.argmax(dim=-1)
+                detached = diff_out.detach().clone()
+                return diff_out, aux_idx, detached
+
+            def fn(x, w):
+                h, idx1, det1 = reg(x, w)
+                out, idx2, det2 = reg(h, w)
+                return out, idx1, idx2, det1, det2
+
+            torch.manual_seed(0)
+            x0 = torch.randn(8, 8) * 0.25
+            w0 = torch.randn(8, 8) * 0.25
+
+            xr = x0.clone().requires_grad_(True)
+            wr = w0.clone().requires_grad_(True)
+            calls = 0
+            ref_outs = fn(xr, wr)
+            ref_outs[0].sum().backward()
+            self.assertEqual(calls, 2)
+
+            for backend in ("aot_eager", "inductor"):
+                with self.subTest(backend=backend):
+                    torch._dynamo.reset()
+                    xc = x0.clone().requires_grad_(True)
+                    wc = w0.clone().requires_grad_(True)
+                    calls = 0
+                    outs = torch.compile(fn, backend=backend, fullgraph=True)(xc, wc)
+                    self.assertTrue(outs[0].requires_grad)
+                    self.assertIsNotNone(outs[0].grad_fn)
+                    for non_diff in outs[1:]:
+                        self.assertFalse(non_diff.requires_grad)
+                    self.assertEqual(calls, 2)
+                    outs[0].sum().backward()
+
+                    self.assertEqual(calls, 2)
+                    self.assertEqual(outs, ref_outs)
+                    self.assertIsNotNone(xc.grad)
+                    self.assertIsNotNone(wc.grad)
+                    self.assertEqual(xc.grad, xr.grad)
+                    self.assertEqual(wc.grad, wr.grad)
+
+    @torch._dynamo.config.patch(enable_invoke_subgraph_regional_compile=True)
+    def test_reused_nested_region_effects_with_options(self):
+        from torch._higher_order_ops.invoke_subgraph import NestedCompileRegionOptions
+
+        decomp_calls = 0
+
+        def custom_silu_decomp(x):
+            nonlocal decomp_calls
+            decomp_calls += 1
+            return x * torch.sigmoid(x)
+
+        options = NestedCompileRegionOptions(
+            decompositions={
+                **torch._inductor.decomposition.select_decomp_table(),
+                torch.ops.aten.silu.default: custom_silu_decomp,
+            },
+            inductor_config_patches={"fallback_by_default": True},
+        )
+
+        @nested_compile_region(options=options)
+        def reg(a, b):
+            spd = b @ b.T + 4.0 * torch.eye(16, device=a.device, dtype=a.dtype)
+            return torch.nn.functional.silu(a @ torch.linalg.cholesky(spd))
+
+        def fn(x, w):
+            h = reg(x, w)
+            return reg(h, w)
+
+        torch.manual_seed(0)
+        x0 = torch.randn(8, 16) * 0.2
+        w0 = torch.randn(16, 16) * 0.2
+
+        xr = x0.clone().requires_grad_(True)
+        wr = w0.clone().requires_grad_(True)
+        yr = fn(xr, wr)
+        yr.sum().backward()
+
+        seen_fw_configs = []
+        seen_fallback_flags = []
+
+        def check_post_grad(g):
+            gm = g.owning_module
+            if gm is None:
+                return
+            for name, submod in gm.named_children():
+                if name.startswith("partitioned_fw") and isinstance(
+                    submod, torch.fx.GraphModule
+                ):
+                    seen_fw_configs.append(
+                        (
+                            submod.meta.get("nested_region_config"),
+                            any(
+                                n.target is torch.ops.aten.silu.default
+                                for n in submod.graph.nodes
+                            ),
+                        )
+                    )
+            if gm.meta.get("nested_region_config") == options:
+                seen_fallback_flags.append(inductor_config.fallback_by_default)
+
+        torch._dynamo.reset()
+        xc = x0.clone().requires_grad_(True)
+        wc = w0.clone().requires_grad_(True)
+        with inductor_config.patch(
+            fx_graph_cache=False,
+            fx_graph_remote_cache=False,
+            post_grad_custom_post_pass=check_post_grad,
+        ):
+            yc = torch.compile(fn, backend="inductor", fullgraph=True)(xc, wc)
+            self.assertTrue(yc.requires_grad)
+            self.assertIsNotNone(yc.grad_fn)
+            yc.sum().backward()
+
+        self.assertGreater(decomp_calls, 0)
+        self.assertTrue(seen_fw_configs)
+        for cfg, has_silu in seen_fw_configs:
+            self.assertEqual(cfg, options)
+            self.assertFalse(has_silu)
+        self.assertTrue(seen_fallback_flags)
+        self.assertTrue(all(seen_fallback_flags))
+        self.assertEqual(yc, yr)
+        self.assertIsNotNone(xc.grad)
+        self.assertIsNotNone(wc.grad)
+        self.assertEqual(xc.grad, xr.grad)
+        self.assertEqual(wc.grad, wr.grad)
+
 
 _reuse_test_global = None
 
@@ -3830,6 +4048,50 @@ class GraphModule(torch.nn.Module):
         torch.compile(fn, fullgraph=True)(*compiled_inputs).backward()
 
         self.assertEqual(inputs[0].grad, compiled_inputs[0].grad)
+
+    @requires_gpu_and_triton
+    def test_reused_nested_region_cholesky_grad(self, device):
+        @nested_compile_region
+        def reg(a, b):
+            spd = b @ b.T + 4.0 * torch.eye(32, device=a.device, dtype=a.dtype)
+            return a @ torch.linalg.cholesky(spd)
+
+        def fn_direct(x, w):
+            h = reg(x, w)
+            return reg(h, w)
+
+        def fn_with_residual(x, w):
+            h = reg(x, w)
+            return x * 0.5 + reg(h, w)
+
+        torch.manual_seed(0)
+        x0 = torch.randn(16, 32, device=device) * 0.15
+        w0 = torch.randn(32, 32, device=device) * 0.15
+
+        for fn_name, fn in (
+            ("direct", fn_direct),
+            ("residual", fn_with_residual),
+        ):
+            xr = x0.clone().requires_grad_(True)
+            wr = w0.clone().requires_grad_(True)
+            yr = fn(xr, wr)
+            yr.sum().backward()
+
+            for backend in ("aot_eager", "inductor"):
+                with self.subTest(fn=fn_name, backend=backend):
+                    torch._dynamo.reset()
+                    xc = x0.clone().requires_grad_(True)
+                    wc = w0.clone().requires_grad_(True)
+                    yc = torch.compile(fn, backend=backend, fullgraph=True)(xc, wc)
+                    self.assertTrue(yc.requires_grad)
+                    self.assertIsNotNone(yc.grad_fn)
+                    yc.sum().backward()
+
+                    self.assertEqual(yc, yr, atol=1e-4, rtol=1e-4)
+                    self.assertIsNotNone(xc.grad)
+                    self.assertIsNotNone(wc.grad)
+                    self.assertEqual(xc.grad, xr.grad, atol=1e-4, rtol=1e-4)
+                    self.assertEqual(wc.grad, wr.grad, atol=1e-4, rtol=1e-4)
 
 
 @skipIfTorchDynamo("Not a torch._dynamo test")

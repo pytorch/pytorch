@@ -446,12 +446,26 @@ def record_original_output_strides(gm: GraphModule) -> None:
     output_node.meta["original_output_strides"] = output_strides
 
 
+def _iter_invoke_subgraph_nodes(
+    gm: GraphModule,
+) -> Generator[tuple[torch.fx.Node, torch.fx.Node], None, None]:
+    for node in gm.graph.nodes:
+        if node.op != "call_function":
+            continue
+        if node.target is torch.ops.higher_order.invoke_subgraph:
+            yield node, node.args[0]  # type: ignore[misc]
+        elif (
+            node.target is torch.ops.higher_order.with_effects
+            and len(node.args) >= 3
+            and node.args[1] is torch.ops.higher_order.invoke_subgraph
+        ):
+            yield node, node.args[2]  # type: ignore[misc]
+
+
 def _recursive_record_original_output_strides(gm: GraphModule) -> None:
     # invoke_subgraph HOP requires output strides to be respected
-    for node in gm.graph.find_nodes(
-        op="call_function", target=torch.ops.higher_order.invoke_subgraph
-    ):
-        subgraph = getattr(gm, node.args[0].target)
+    for _, subgraph_node in _iter_invoke_subgraph_nodes(gm):
+        subgraph = getattr(gm, subgraph_node.target)  # type: ignore[arg-type]
         _recursive_record_original_output_strides(subgraph)
 
     record_original_output_strides(gm)
@@ -459,10 +473,8 @@ def _recursive_record_original_output_strides(gm: GraphModule) -> None:
 
 def _recursive_record_user_visible_output_idxs(gm: GraphModule) -> None:
     # invoke_subgraph HOP requires output strides to be respected
-    for node in gm.graph.find_nodes(
-        op="call_function", target=torch.ops.higher_order.invoke_subgraph
-    ):
-        subgraph = getattr(gm, node.args[0].target)
+    for _, subgraph_node in _iter_invoke_subgraph_nodes(gm):
+        subgraph = getattr(gm, subgraph_node.target)  # type: ignore[arg-type]
 
         for node in subgraph.graph.find_nodes(op="output"):
             node.meta["user_visible_output_idxs"] = [
@@ -665,10 +677,8 @@ def _get_subgraph_names(
             fx_subgraph_names.add(child_name)
 
     if skip_invoke_subgraph:
-        for node in gm.graph.find_nodes(
-            op="call_function", target=torch.ops.higher_order.invoke_subgraph
-        ):
-            fx_subgraph_names.discard(node.args[0].target)
+        for _, subgraph_node in _iter_invoke_subgraph_nodes(gm):
+            fx_subgraph_names.discard(subgraph_node.target)  # type: ignore[arg-type]
 
     yield from fx_subgraph_names
 
@@ -696,13 +706,10 @@ def _propagate_invoke_subgraph_nested_region_config(gm: GraphModule) -> None:
     # every pass phase because each is an independent entry point that may see a
     # freshly-created module (e.g. the partitioned backward graph); setdefault
     # makes re-entry on an already-seeded module a no-op.
-    for node in gm.graph.find_nodes(
-        op="call_function", target=torch.ops.higher_order.invoke_subgraph
-    ):
+    for node, subgraph_node in _iter_invoke_subgraph_nodes(gm):
         nested_config = node.meta.get("custom", {}).get("nested_region_config")
         if nested_config is None:
             continue
-        subgraph_node = node.args[0]
         if (
             not isinstance(subgraph_node, torch.fx.Node)
             or subgraph_node.op != "get_attr"

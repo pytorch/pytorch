@@ -374,6 +374,12 @@ def _extract_subgraphs_and_args(
         yield args[0], tuple(args[1:])
     elif node.target is torch.ops.higher_order.invoke_subgraph:
         yield args[0], tuple(args[2:])
+    elif (
+        node.target is torch.ops.higher_order.with_effects
+        and len(args) >= 4
+        and args[1] is torch.ops.higher_order.invoke_subgraph
+    ):
+        yield args[2], tuple(args[4:])
     elif node.target is torch.ops.higher_order.map_impl:
         # Map is applied over slices from the first dimension of each value in args[1].
         yield args[0], (*(a[0] for a in args[1]), *args[2])

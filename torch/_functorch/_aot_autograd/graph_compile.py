@@ -1078,6 +1078,7 @@ def run_joint_graph_passes_on_hops(
     from torch._higher_order_ops import invoke_subgraph
     from torch._higher_order_ops.invoke_subgraph import (
         get_backward_nested_region_config,
+        get_invoke_subgraph_cache,
     )
 
     def num_outputs(mod: torch.fx.GraphModule) -> int:
@@ -1307,9 +1308,20 @@ def run_joint_graph_passes_on_hops(
     # node to the corresponding backward node.
 
     already_added_new_hop_mods = set()
+    invoke_subgraph_cache = get_invoke_subgraph_cache()
 
-    def add_new_hop_gm(new_subgraph_mod: torch.fx.GraphModule, name: str) -> str:
+    def add_new_hop_gm(
+        new_subgraph_mod: torch.fx.GraphModule,
+        name: str,
+        orig_identifier: object = None,
+    ) -> str:
         new_subgraph_attr_name = f"partitioned_{name}"
+        if (
+            invoke_subgraph_cache is not None
+            and isinstance(orig_identifier, str)
+            and (orig_effects := invoke_subgraph_cache.get_effects(orig_identifier))
+        ):
+            invoke_subgraph_cache.add_effects(new_subgraph_attr_name, orig_effects)
         if new_subgraph_attr_name in already_added_new_hop_mods:
             return new_subgraph_attr_name
 
@@ -1376,7 +1388,9 @@ def run_joint_graph_passes_on_hops(
                 f"got {type(fw_subgraph_attr)}"
             )
         with joint_gm.graph.inserting_after(fw_node):
-            new_fw_mod_attr_name = add_new_hop_gm(new_fw_hop_gm, f"fw{identifier}")
+            new_fw_mod_attr_name = add_new_hop_gm(
+                new_fw_hop_gm, f"fw{identifier}", fw_node.args[1]
+            )
             new_fw_mod_attr = joint_gm.graph.get_attr(new_fw_mod_attr_name)
             new_fw_mod_attr.meta = copy.copy(fw_subgraph_attr.meta)
 
@@ -1494,7 +1508,9 @@ def run_joint_graph_passes_on_hops(
                     f"got {type(fw_subgraph_attr)}"
                 )
             with joint_gm.graph.inserting_after(fw_node):
-                new_attr_name = add_new_hop_gm(new_fw_hop_gm, f"fw{identifier}")
+                new_attr_name = add_new_hop_gm(
+                    new_fw_hop_gm, f"fw{identifier}", fw_node.args[1]
+                )
                 new_attr = joint_gm.graph.get_attr(new_attr_name)
                 new_attr.meta = copy.copy(fw_subgraph_attr.meta)
             with joint_gm.graph.inserting_after(new_attr):
