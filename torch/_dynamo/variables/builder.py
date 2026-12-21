@@ -148,6 +148,7 @@ from ..source import (
     is_constant_source,
     is_from_attr_proxy_source,
     is_from_closure_source,
+    is_from_context_var_source,
     is_from_global_source,
     is_from_local_source,
     is_from_nonlocal_source,
@@ -1011,6 +1012,10 @@ class VariableBuilder:
     ) -> VariableTracker | None:
         result = lookup_tracked_variable(self.tx, value)
         if result is None:
+            return None
+        if istype(value, object) and is_from_context_var_source(self.source):
+            # A sentinel read through a ContextVar keeps its own VT and TYPE_MATCH:
+            # the value depends on the context, so it must not alias a global.
             return None
 
         if self.source != result.source:
@@ -2661,7 +2666,15 @@ class VariableBuilder:
                 raise RuntimeError(f"Undefined dynamism {value.dynamism}")
         elif istype(value, object):
             self.install_guards(GuardBuilder.TYPE_MATCH)
-            return VariableTracker(value=value, source=self.source)
+            # A plain object() is usually a sentinel (`x is _MISSING`). Track it
+            # so every source of one sentinel gets the same VT and py_is can
+            # compare the VTs.
+            vt = VariableTracker(value=value, source=self.source)
+            if value in self.tx.output.side_effects or is_from_context_var_source(
+                self.source
+            ):
+                return vt
+            return self.tx.output.side_effects.track_object_existing(value, vt)
         elif (
             sys.version_info >= (3, 15)
             and type(value) is builtins.sentinel  # pyrefly: ignore [missing-attribute]
