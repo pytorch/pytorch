@@ -1305,6 +1305,13 @@ class TestUnaryUfuncs(TestCase):
         )
 
     @dtypes(torch.complex64, torch.complex128)
+    def test_log1p_complex_unit_circle(self, device, dtype):
+        # (29**2 + 183) / 32**2 == 1. Rounding y**2 can cancel x * (2 + x)
+        # exactly, which used to trigger the underflow fallback (#210513).
+        z = torch.tensor(complex(-3 / 32, math.sqrt(183) / 32), device=device, dtype=dtype)
+        self.assertEqual(torch.log1p(z).real, 0.0, atol=torch.finfo(dtype).eps, rtol=0)
+
+    @dtypes(torch.complex64, torch.complex128)
     def test_log1p_complex(self, device, dtype):
         # The output values here were obtained using arbitrary precision math (mpmath)
         # and double checked with WolframAlpha.
