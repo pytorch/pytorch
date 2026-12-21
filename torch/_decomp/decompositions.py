@@ -4893,10 +4893,11 @@ def _unsafe_masked_index(x, mask, indices, fill):
         meta_result = torch._meta_registrations.meta_index_Tensor(x, indices)
         return x.new_full(meta_result.shape, fill)
 
-    for i in range(len(indices)):
-        index = indices[i]
-        if index is not None:
-            indices[i] = index.clamp(min=0, max=x.size(i) - 1)
+    # Build a new list so the caller's indices sequence is not modified.
+    indices = [
+        index.clamp(min=0, max=x.size(i) - 1) if index is not None else None
+        for i, index in enumerate(indices)
+    ]
 
     return aten._unsafe_index(x, indices).masked_fill(~mask, fill)
 
@@ -4918,10 +4919,11 @@ def _unsafe_masked_index_put_accumulate(x, mask, indices, values):
     if x.numel() == 0:
         return x.clone()
 
-    for i in range(len(indices)):
-        index = indices[i]
-        if index is not None:
-            indices[i] = index.clamp(min=-x.size(i), max=x.size(i) - 1)
+    # Build a new list so the caller's indices sequence is not modified.
+    indices = [
+        index.clamp(min=-x.size(i), max=x.size(i) - 1) if index is not None else None
+        for i, index in enumerate(indices)
+    ]
 
     masked_value = values.masked_fill(~mask, 0)
     return aten._unsafe_index_put(x, indices, masked_value, accumulate=True)
