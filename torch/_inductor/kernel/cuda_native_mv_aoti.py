@@ -31,16 +31,7 @@ def codegen_cuda_native_mv(kernel, wrapper):
     x, vector = kernel.inputs
     device = x.get_device()
     dtype = x.get_dtype()
-    complex_input = dtype.is_complex
-    components = 2 if complex_input else 1
-    physical_dtype = (
-        (torch.float64 if dtype == torch.complex128 else torch.float32)
-        if complex_input
-        else dtype
-    )
-    acc_dtype = (
-        torch.float64 if dtype in (torch.float64, torch.complex128) else torch.float32
-    )
+    acc_dtype = torch.float64 if dtype == torch.float64 else torch.float32
     ctx = kernel.get_name() + "_gemv"
     stream = wrapper.write_get_raw_stream(device.index, "")
     matrix_name, vector_name = kernel.codegen_args()
@@ -60,9 +51,6 @@ def codegen_cuda_native_mv(kernel, wrapper):
         "ACTIVE_THREADS",
         "INNER_CHUNK",
         "INNER_STRIDE",
-        "SWAP",
-        "PRODUCT",
-        "PRE_SCALE",
         "K_SLICE",
     ):
         symbol = V.graph.sizevars.shape_env.create_unbacked_symint().node.expr
@@ -77,14 +65,13 @@ def codegen_cuda_native_mv(kernel, wrapper):
         V.graph.unaligned_buffers.add(name)
         return result
 
-    matrix = buffer("matrix", physical_dtype)
-    vec = buffer("vector", physical_dtype)
-    source_matrix = buffer("source_matrix", physical_dtype)
-    source_vector = buffer("source_vector", physical_dtype)
+    matrix = buffer("matrix", dtype)
+    vec = buffer("vector", dtype)
+    source_matrix = buffer("source_matrix", dtype)
+    source_vector = buffer("source_vector", dtype)
     partial = buffer("partial", acc_dtype)
     output = ir.Buffer(
-        name=kernel.get_name(),
-        layout=ir.FixedLayout(device, physical_dtype, kernel.get_size()),
+        name=kernel.get_name(), layout=ir.FixedLayout(device, dtype, kernel.get_size())
     )
 
     def scalar(expression):
@@ -152,7 +139,7 @@ def codegen_cuda_native_mv(kernel, wrapper):
 
     wrapper.writeline(f"if ({ctx}.M != 0) {{")
     wrapper.writeline(f"if ({ctx}.K == 0) {{")
-    count = scalar(f"{ctx}.M * {components}")
+    count = scalar(f"{ctx}.M")
     launch(zero, [(count + 255) // 256, 1, 1], OUT=output, N=count)
     wrapper.writeline("} else {")
     for field, source, dest, is_matrix in (
@@ -160,17 +147,11 @@ def codegen_cuda_native_mv(kernel, wrapper):
         ("vector", source_vector, vec, False),
     ):
         wrapper.writeline(f"if ({ctx}.copy_{field}) {{")
-        count = scalar(f"{ctx}.source_{field}.numel() * {components}")
-        copy_args = dict(
-            SOURCE=source, DEST=dest, N=count, K=symbols["K"], COMPONENTS=components
-        )
+        count = scalar(f"{ctx}.source_{field}.numel()")
+        copy_args = dict(SOURCE=source, DEST=dest, N=count, K=symbols["K"])
         for key, expression in (
             ("S0", f"{ctx}.source_{field}.stride(0)" if is_matrix else "0"),
             ("S1", f"{ctx}.source_{field}.stride(-1)"),
-            ("D0", f"{ctx}.{field}.stride(0)" if is_matrix else "0"),
-            ("D1", f"{ctx}.{field}.stride(-1)"),
-            ("NEGATIVE", f"{ctx}.source_{field}.is_neg()"),
-            ("CONJUGATE", f"{ctx}.source_{field}.is_conj()"),
         ):
             copy_args[key] = scalar(expression)
         launch(_copy_kernel, [(count + 255) // 256, 1, 1], **copy_args)
@@ -183,7 +164,6 @@ def codegen_cuda_native_mv(kernel, wrapper):
         O=output,
         **symbols,
         ACC_TYPE=tl.float64 if acc_dtype == torch.float64 else tl.float32,
-        COMPLEX=complex_input,
     )
     m, ctas = symbols["M"], symbols["CTAS"]
     wrapper.writeline(f"bool {ctx}_dispatched = false;")
