@@ -3996,13 +3996,13 @@ class InstructionTranslatorBase(
         self, obj: VariableTracker, key: VariableTracker
     ) -> None:
         from .variables.dicts import ConstDictVariable
-        from .variables.lists import BaseListVariable, TupleVariable
+        from .variables.lists import BaseListVariable, DequeVariable, TupleVariable
 
         # TODO(dynamo-team): Refactor this to use sq_item / mp_ass_subscript
 
         item_var = None
         try:
-            if isinstance(obj, (BaseListVariable, TupleVariable)):
+            if isinstance(obj, (BaseListVariable, TupleVariable, DequeVariable)):
                 item_var = obj.getitem_const(
                     self,  # pyrefly: ignore [bad-argument-type]
                     key,
