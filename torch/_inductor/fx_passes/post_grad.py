@@ -17,6 +17,7 @@ from torch import fx
 from torch._decomp import register_decomposition
 from torch._decomp.decompositions import _normalize_start_end
 from torch._dynamo.utils import counters, detect_fake_mode
+from torch._functorch import config as functorch_config
 from torch._higher_order_ops.flex_gemm import _PRESERVE_FLEX_GEMM_GEMM_OP
 from torch._higher_order_ops.user_kernel_hop import (
     is_user_kernel_functional_hop,
@@ -51,7 +52,6 @@ from torch.utils._ordered_set import OrderedSet
 
 from .. import config, inductor_prims, ir, pattern_matcher  # noqa: F401
 from ..codegen.common import BackendFeature, custom_backend_passes, has_backend_feature
-from ..decomposition import _cuda_trailing_sum
 from ..fx_utils import (
     FakeTensorUpdater,
     get_fake_args_kwargs,
@@ -91,7 +91,6 @@ from ..utils import (
     is_bf16x9_matmul,
     is_gpu,
     is_pointwise_use,
-    is_strict_cuda_triton,
     is_view,
     OPTIMUS_EXCLUDE_POST_GRAD,
 )
@@ -106,6 +105,7 @@ from .reduced_atomic_contention import partitioned_scatter_optimization_pass
 from .reinplace import reinplace_inplaceable_ops
 from .slice_scatter_chunking import slice_scatter_chunking_pass
 from .split_cat import POST_GRAD_PATTERNS
+from .strided_mm_to_bmm import patterns as strided_mm_to_bmm_patterns
 
 
 if TYPE_CHECKING:
@@ -129,6 +129,45 @@ pass_patterns = [
     PatternMatcherPass(),
     PatternMatcherPass(),
 ]
+
+
+def decompose_complex_add(graph: fx.Graph) -> None:
+    from .joint_graph import remove_no_ops
+
+    def add(a, b, alpha):
+        return a + b if alpha is None else torch.add(a, b, alpha=alpha)
+
+    def trace_add(fn, args):
+        gm = fwd_only(fn, args)
+        # The usual joint-graph pass removes the scalar adds used to resolve conjugation.
+        remove_no_ops(gm, OrderedSet(), OrderedSet())
+        gm.recompile()
+        return gm
+
+    # Forward graphs have already been retraced with ComplexTensor. Any complex
+    # adds left here, such as gradient accumulation, use interleaved storage.
+    pattern = CallFunctionVarArgs(aten.add.Tensor, users=MULTIPLE)
+    for node in graph.find_nodes(op="call_function", target=aten.add.Tensor):
+        valid, args, _ = get_fake_args_kwargs(node)
+        if not valid or len(args) != 2:
+            continue
+        x, y = args
+        if not (
+            isinstance(x, torch.Tensor)
+            and isinstance(y, torch.Tensor)
+            and x.is_complex()
+            and x.dtype == y.dtype
+            and x.device == y.device
+            and not x.is_neg()
+            and not y.is_neg()
+        ):
+            continue
+        match = pattern.match(node)
+        if isinstance(match, Match):
+            with functorch_config.patch(enable_complex_wrapper=False):
+                match.replace_by_example(
+                    add, [*node.args, node.kwargs.get("alpha")], trace_fn=trace_add
+                )
 
 
 # Note [CPU flash attention accumulation order]
@@ -411,6 +450,11 @@ def post_grad_passes(gm: torch.fx.GraphModule, is_inference: bool):
 
     fake_tensor_updater = FakeTensorUpdater(gm)
 
+    if functorch_config.enable_complex_wrapper:
+        GraphTransformObserver(gm, "decompose_complex_add").apply_graph_pass(
+            decompose_complex_add
+        )
+
     for post_grad_custom_pre_pass in get_custom_graph_passes(
         config.post_grad_custom_pre_pass
     ):
@@ -516,6 +560,12 @@ def post_grad_passes(gm: torch.fx.GraphModule, is_inference: bool):
             )
         GraphTransformObserver(gm, "post_grad_custom_post_pass").apply_graph_pass(
             post_grad_custom_post_pass
+        )
+
+    # after user passes, which then see the GEMMs as traced; FakeTensorUpdater below re-aliases its views
+    if config.pattern_matcher:
+        GraphTransformObserver(gm, "strided_mm_to_bmm").apply_graph_pass(
+            strided_mm_to_bmm_patterns.apply
         )
 
     if config.fallback_random:
@@ -1393,71 +1443,6 @@ def pointless_cumsum_replacement(
     match.nodes = [match.output_node()]
     # pyrefly: ignore [bad-argument-type]
     match.replace_by_example(repl, list(shape))
-
-
-# Bound the pointwise expansion to the short reductions validated against eager.
-_EAGER_FOLD_MAX_TRAILING = 16
-
-
-def eager_digamma_sum_check(match: Match) -> bool:
-    """Is this the trailing sum in mvlgamma's backward?
-
-    mvlgamma's derivative is spelled in FunctionsManual.cpp, not in an aten op, so
-    autograd inlines `grad * args.digamma_().sum(-1)` into the backward graph and there
-    is no `mvlgamma_backward` for the decomposition layer to re-register. The `digamma`
-    producer is what identifies the sum; everything else here is the regime in which
-    ATen's fold order is the simple one.
-    """
-    node = match.output_node()
-    if get_arg_value(node, 2, "keepdim") or get_arg_value(node, 3, "dtype") is not None:
-        return False
-    x = match.kwargs["x"]
-    if not isinstance(x, torch.fx.Node) or x.target is not aten.digamma.default:
-        return False
-    val = x.meta.get("val")
-    if not isinstance(val, torch.Tensor) or not is_strict_cuda_triton(val.device):
-        return False
-    from torch.fx.experimental.symbolic_shapes import has_free_unbacked_symbols
-
-    if val.ndim == 0 or has_free_unbacked_symbols((val.shape, val.stride())):
-        return False
-    dim = match.kwargs["dim"]
-    if not isinstance(dim, (list, tuple)) or list(dim) not in ([-1], [val.ndim - 1]):
-        return False
-    extent, stride = val.shape[-1], val.stride(-1)
-    if not isinstance(extent, int) or not isinstance(stride, int) or stride != 1:
-        return False
-    return 2 <= extent <= _EAGER_FOLD_MAX_TRAILING
-
-
-@register_graph_pattern(
-    CallFunction(
-        aten.sum.dim_IntList, KeywordArg("x"), KeywordArg("dim"), _users=MULTIPLE
-    ),
-    extra_check=eager_digamma_sum_check,
-    # pyrefly: ignore [bad-argument-type]
-    pass_dict=pass_patterns[1],
-)
-def eager_digamma_sum(match: Match, x, dim):
-    """Fold mvlgamma's backward sum in ATen's lane order instead of tl.sum's.
-
-    gpu_reduce_kernel walks a short contiguous trailing dim as lanes t, t+width, ...,
-    which pairs (t0+t2)+t1 for p=3, where tl.sum's INNER_TREE ordering pairs adjacent
-    elements. Both are the same algebra and a different fp32 result. Unrolling drops
-    the reduction, so the choice of ordering never arises.
-    """
-    val = x.meta["val"]
-    extent = val.shape[-1]
-    # Eager reduces in acc_type and rounds once on store; without the widen a 16-bit
-    # fold would round after every add.
-    acc = torch.float32 if val.dtype in (torch.float16, torch.bfloat16) else val.dtype
-
-    def repl(t):
-        terms = [t.select(-1, i).to(acc) for i in range(extent)]
-        return _cuda_trailing_sum(terms, val).to(val.dtype)
-
-    match.nodes = [match.output_node()]
-    match.replace_by_example(repl, [x])
 
 
 _cat_1 = CallFunction(aten.cat, Arg(), 1, _users=2)
@@ -2821,6 +2806,9 @@ def should_prefer_unfused_addmm(match):
     # tuned_addmm drops the ignored input when beta == 0.
     if match.kwargs.get("beta", 1) == 0:
         return False
+    # Unfusing would propagate matrix NaNs that alpha == 0 ignores.
+    if match.kwargs.get("alpha", 1) == 0:
+        return False
 
     output = match.output_node()
     if not _is_bias_like_addmm_input(inp, output):
@@ -2836,6 +2824,9 @@ def should_prefer_unfused_baddbmm(match):
         return False
     # tuned_baddbmm drops the ignored input when beta == 0.
     if match.kwargs.get("beta", 1) == 0:
+        return False
+    # Unfusing would propagate matrix NaNs that alpha == 0 ignores.
+    if match.kwargs.get("alpha", 1) == 0:
         return False
 
     output = match.output_node()
