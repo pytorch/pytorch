@@ -2263,6 +2263,17 @@ STRICT_CASES += [
         grid={"numerics": STRICT_MODES, "index": (-1, 1)},
         check={"options": {"triton.cudagraphs": False}, "grad_outputs": _arange_by_8},
     ),
+    Case(
+        "sum_fallback_preserves_eager_input_layout",
+        lambda p, a, b: (a + b).sum(p.axis),
+        lambda p: (
+            torch.randn(301, 64, device=p.device, dtype=p.dtype).t(),
+            torch.randn(64, 301, device=p.device, dtype=p.dtype),
+        ),
+        dtypes=(torch.float32, torch.float64),
+        grid={"axis": (None, 1)},
+        check={"code": ("@triton.jit",)},
+    ),
 ]
 
 
@@ -2832,6 +2843,25 @@ class StrictNumericsCompileTest(StrictNumericsTestCase):
             dynamic=True,
             frames=1,
         )
+
+    @dtypes(*FLOAT_DTYPES)
+    @parametrize("numerics", STRICT_MODES)
+    def test_mvlgamma_unbacked_size(self, device, dtype, numerics):
+        def fn(x):
+            return torch.mvlgamma(x[x > 10], 3)
+
+        x = torch.linspace(-30, 30, 257, device=device, dtype=dtype).requires_grad_()
+        expected = fn(x)
+        grad = torch.ones_like(expected)
+        expected_grad = torch.autograd.grad(expected, x, grad)[0]
+        with torch._dynamo.config.patch(capture_dynamic_output_shape_ops=True):
+            result, codes = run_and_get_code(
+                torch.compile(fn, fullgraph=True, options={"numerics": numerics}), x
+            )
+            self.assertIn("@triton.jit", "\n".join(codes))
+            actual_grad = torch.autograd.grad(result, x, grad)[0]
+        compare = assert_strict_equal if numerics == "strict" else self.assertEqual
+        compare((result, actual_grad), (expected, expected_grad))
 
     @skipIfNoCuteDSL
     @dtypes(torch.float16, torch.bfloat16, torch.float32)
@@ -4776,14 +4806,9 @@ SWEEP_XFAIL = frozenset(
         ("__radd__", "float32", "backward"),
         ("__radd__", "float64", "backward"),
         ("__rdiv__", "float32", "backward"),
-        ("__rdiv__", "float64", "backward"),
         ("__rmod__", "float32", "backward"),
         ("__rmod__", "float64", "backward"),
-        ("__rmul__", "float16", "backward"),
         ("__rmul__", "float32", "backward"),
-        ("__rmul__", "float64", "backward"),
-        ("__rpow__", "float32", "backward"),
-        ("__rpow__", "float64", "backward"),
         ("__rsub__", "float32", "backward"),
         ("__rsub__", "float64", "backward"),
         ("_native_batch_norm_legit", "float16", "forward"),
@@ -4793,8 +4818,6 @@ SWEEP_XFAIL = frozenset(
         ("_native_batch_norm_legit", "float64", "forward"),
         ("add", "float32", "backward"),
         ("add", "float64", "backward"),
-        ("addcdiv", "bfloat16", "backward"),
-        ("addcdiv", "float16", "backward"),
         ("addcdiv", "float32", "backward"),
         ("addcdiv", "float64", "backward"),
         ("addcmul", "float32", "backward"),
@@ -4803,32 +4826,19 @@ SWEEP_XFAIL = frozenset(
         ("addr", "float64", "backward"),
         ("atan2", "float32", "backward"),
         ("atan2", "float64", "backward"),
-        ("clamp", "float32", "backward"),
-        ("clamp", "float64", "backward"),
         ("clamp_max", "float32", "backward"),
         ("clamp_max", "float64", "backward"),
-        ("clamp_min", "float32", "backward"),
-        ("clamp_min", "float64", "backward"),
         ("copysign", "float32", "backward"),
-        ("copysign", "float64", "backward"),
-        ("div_no_rounding_mode", "bfloat16", "backward"),
         ("div_no_rounding_mode", "float32", "backward"),
         ("div_no_rounding_mode", "float64", "backward"),
         ("einsum", "float32", "backward"),
-        ("einsum", "float64", "backward"),
         ("float_power", "float64", "backward"),
-        ("fmax", "float32", "backward"),
-        ("fmax", "float64", "backward"),
         ("fmin", "float32", "backward"),
         ("fmin", "float64", "backward"),
         ("fmod", "float32", "backward"),
         ("fmod", "float64", "backward"),
         ("hypot", "float32", "backward"),
         ("hypot", "float64", "backward"),
-        ("kron", "float16", "backward"),
-        ("kron", "float32", "backward"),
-        ("kron", "float64", "backward"),
-        ("ldexp", "float16", "backward"),
         ("ldexp", "float32", "backward"),
         ("ldexp", "float64", "backward"),
         ("lerp", "float32", "backward"),
@@ -4837,17 +4847,11 @@ SWEEP_XFAIL = frozenset(
         ("logaddexp", "float64", "backward"),
         ("masked_fill", "float32", "backward"),
         ("masked_fill", "float64", "backward"),
-        ("max_binary", "float32", "backward"),
-        ("max_binary", "float64", "backward"),
-        ("maximum", "float32", "backward"),
-        ("maximum", "float64", "backward"),
         ("min_binary", "float32", "backward"),
         ("min_binary", "float64", "backward"),
         ("minimum", "float32", "backward"),
         ("minimum", "float64", "backward"),
-        ("mul", "float16", "backward"),
         ("mul", "float32", "backward"),
-        ("mul", "float64", "backward"),
         ("native_batch_norm", "float16", "forward"),
         ("native_batch_norm", "float32", "backward"),
         ("native_batch_norm", "float32", "forward"),
@@ -4872,7 +4876,6 @@ SWEEP_XFAIL = frozenset(
         ("nn_functional_instance_norm", "float32", "forward"),
         ("nn_functional_instance_norm", "float64", "backward"),
         ("nn_functional_instance_norm", "float64", "forward"),
-        ("nn_functional_prelu", "float32", "backward"),
         ("nn_functional_prelu", "float64", "backward"),
         ("outer", "float32", "backward"),
         ("outer", "float64", "backward"),
@@ -4883,15 +4886,12 @@ SWEEP_XFAIL = frozenset(
         ("rsub", "float32", "backward"),
         ("rsub", "float64", "backward"),
         ("special_xlog1py", "float32", "backward"),
-        ("special_xlog1py", "float64", "backward"),
         ("sub", "float32", "backward"),
         ("sub", "float64", "backward"),
-        ("true_divide", "bfloat16", "backward"),
         ("true_divide", "float32", "backward"),
         ("true_divide", "float64", "backward"),
         ("where", "float32", "backward"),
         ("where", "float64", "backward"),
-        ("xlogy", "float32", "backward"),
         ("xlogy", "float64", "backward"),
     }
 )
