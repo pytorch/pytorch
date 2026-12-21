@@ -22,12 +22,7 @@ from torch._inductor.fx_utils import (
     rank_agnostic_device,
     rank_agnostic_passes,
 )
-from torch._inductor.utils import (
-    _device_is_available,
-    get_gpu_type,
-    GPU_TYPES,
-    is_gpu,
-)
+from torch._inductor.utils import _device_is_available, get_gpu_type, GPU_TYPES, is_gpu
 from torch.fx.experimental.symbolic_shapes import (
     guard_or_false,
     guard_or_true,
@@ -1270,6 +1265,7 @@ for to_dtype in (False, True):
 
 
 def scatter_upon_const_tensor_extra_check(m: Match) -> bool:
+    """Validate device, shape, and non-empty scatter dim for full + scatter rewrites."""
     if not config.optimize_scatter_upon_const_tensor:
         return False
 
@@ -1305,10 +1301,15 @@ def scatter_upon_const_tensor_extra_check(m: Match) -> bool:
 
     if is_tensor_src:
         src_ft = m.kwargs["val"].meta["val"]
-        if src_ft.dim() != selector_ft.dim() or not all(
-            statically_known_true(src_sz == selector_sz)
-            for src_sz, selector_sz in zip(src_ft.shape, selector_ft.shape)
-        ):
+        if not statically_known_true(sym_eq(src_ft.shape, selector_ft.shape)):
+            return False
+
+    # Reject one-sided dynamic/static dims before guard_or_false so a rejected
+    # multi-dim match leaves no shape guard behind (and avoids pinning mark_dynamic).
+    for idx, select_sz, full_sz in zip(
+        itertools.count(), selector_ft.shape, full_shape
+    ):
+        if idx != dim and isinstance(select_sz, int) != isinstance(full_sz, int):
             return False
 
     for idx, select_sz, full_sz in zip(
@@ -1317,17 +1318,9 @@ def scatter_upon_const_tensor_extra_check(m: Match) -> bool:
         if idx == dim:
             continue
 
-        # Guarding a dynamic size against a static one pins it, which raises under
-        # mark_dynamic.
-        if isinstance(select_sz, int) != isinstance(full_sz, int):
-            return False
-
-        # Only an empty index can be larger (eager skips its shape check), and the
-        # where would take its size.
-        # TODO: the pattern can be updated to support the case that index tensor
-        # is shorter. But that will need a more complex condition expression
-        # especially for multi-dimensional tensors.
-        # Skip it for now.
+        # Require equal sizes: a wider index is only valid when empty (eager skips its
+        # check, while where would take its width), and shorter indices would need a
+        # multi-dim mask expression (TODO: support shorter indices).
         if not guard_or_false(select_sz == full_sz):
             return False
 

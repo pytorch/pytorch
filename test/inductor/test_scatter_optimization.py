@@ -511,10 +511,10 @@ class TestScatterOpt(TestCase):
                 out_node = graph.call_function(op, (None, 1, sel_node, src_node))
                 with FakeTensorMode():
                     sel_node.meta["val"] = torch.empty(
-                        (4, 1), dtype=torch.int64, device="cuda"
+                        (4, 1), dtype=torch.int64, device=GPU_TYPE
                     )
                     src_node.meta["val"] = torch.empty(
-                        (4, 1), dtype=torch.float32, device="cuda"
+                        (4, 1), dtype=torch.float32, device=GPU_TYPE
                     )
                 fake_match = mock.Mock(
                     kwargs={
@@ -526,6 +526,8 @@ class TestScatterOpt(TestCase):
                 )
                 fake_match.output_node.return_value = out_node
                 self.assertFalse(scatter_upon_const_tensor_extra_check(fake_match))
+                fake_match.kwargs["shape"] = [4, 8]
+                self.assertTrue(scatter_upon_const_tensor_extra_check(fake_match))
 
         # Rows dynamic on one side only: matching would pin them, which raises under
         # mark_dynamic.
@@ -564,20 +566,30 @@ class TestScatterOpt(TestCase):
                 self.check_metric(0)
 
     def test_scatter_add_unbacked_rows_not_matched(self):
-        def f_add(x, mask):
+        # Compare dynamic backed output rows (s0) against unbacked index rows (u0)
+        # so the check reaches guard_or_false instead of rejecting on int-vs-SymInt.
+        def f_add(x, mask, out_like):
             idx = x[mask].view(-1, 1)
-            return torch.zeros(8, 16).scatter_add(1, idx, torch.ones(idx.shape))
+            return torch.zeros_like(out_like).scatter_add(
+                1, idx, torch.ones(idx.shape, device=x.device)
+            )
 
-        def f_val(x, mask):
+        def f_val(x, mask, out_like):
             idx = x[mask].view(-1, 1)
-            return torch.zeros(8, 16).scatter(1, idx, 1.0)
+            return torch.zeros_like(out_like).scatter(1, idx, 1.0)
 
         x = torch.randint(0, 16, (8,))
         mask = torch.tensor([True, False, True, True, False, False, True, False])
+        out_like = torch.empty(8, 16)
+        torch._dynamo.mark_dynamic(out_like, 0)
         with torch._dynamo.config.patch(capture_dynamic_output_shape_ops=True):
-            self.assertEqual(torch.compile(f_add)(x, mask), f_add(x, mask))
+            self.assertEqual(
+                torch.compile(f_add)(x, mask, out_like), f_add(x, mask, out_like)
+            )
             self.check_metric(0)
-            self.assertEqual(torch.compile(f_val)(x, mask), f_val(x, mask))
+            self.assertEqual(
+                torch.compile(f_val)(x, mask, out_like), f_val(x, mask, out_like)
+            )
             self.check_metric(0)
 
     def test_scatter_value_keeps_dtype_precision(self):
