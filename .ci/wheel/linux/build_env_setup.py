@@ -23,8 +23,10 @@ Environment variables expected:
 """
 
 import argparse
+import json
 import os
 import platform
+import re
 import shutil
 import subprocess
 import sys
@@ -362,6 +364,145 @@ def verify_cudnn() -> None:
         print("WARNING: cuDNN headers not found in /usr/local/cuda/include/")
 
 
+# Pinned wheel (without its -cuXX suffix) -> header the builder installs under
+# /usr/local/cuda/include and the version macros it defines.
+CUDA_LIB_VERSION_MACROS: dict[str, tuple[str, tuple[str, ...]]] = {
+    "nvidia-cublas": (
+        "cublas_api.h",
+        (
+            "CUBLAS_VER_MAJOR",
+            "CUBLAS_VER_MINOR",
+            "CUBLAS_VER_PATCH",
+            "CUBLAS_VER_BUILD",
+        ),
+    ),
+    "nvidia-cusolver": (
+        "cusolver_common.h",
+        (
+            "CUSOLVER_VER_MAJOR",
+            "CUSOLVER_VER_MINOR",
+            "CUSOLVER_VER_PATCH",
+            "CUSOLVER_VER_BUILD",
+        ),
+    ),
+    "nvidia-cudnn": (
+        "cudnn_version.h",
+        ("CUDNN_MAJOR", "CUDNN_MINOR", "CUDNN_PATCHLEVEL"),
+    ),
+    "nvidia-cusparselt": (
+        "cusparseLt.h",
+        (
+            "CUSPARSELT_VER_MAJOR",
+            "CUSPARSELT_VER_MINOR",
+            "CUSPARSELT_VER_PATCH",
+            "CUSPARSELT_VER_BUILD",
+        ),
+    ),
+    "nvidia-nccl": ("nccl.h", ("NCCL_MAJOR", "NCCL_MINOR", "NCCL_PATCH")),
+    "nvidia-nvshmem": (
+        "nvshmem_version.h",
+        (
+            "NVSHMEM_VENDOR_MAJOR_VERSION",
+            "NVSHMEM_VENDOR_MINOR_VERSION",
+            "NVSHMEM_VENDOR_PATCH_VERSION",
+        ),
+    ),
+}
+# install_cuda.sh can replace these toolkit libraries after the runfile install,
+# so a cuda-toolkit[<extra>] pin only matches if the runfile's copy is still there.
+CUDA_TOOLKIT_REPLACEABLE_EXTRAS = ("cublas", "cusolver")
+
+
+def release_tuple(version: str) -> tuple[int, ...]:
+    match = re.match(r"\d+(?:\.\d+)*", version)
+    if match is None:
+        raise ValueError(f"cannot parse version {version!r}")
+    return tuple(int(part) for part in match.group().split("."))
+
+
+def header_version(
+    include_dir: Path, header: str, macros: tuple[str, ...]
+) -> tuple[int, ...]:
+    path = next(include_dir.rglob(header), None)
+    if path is None:
+        raise FileNotFoundError(f"{header} not found under {include_dir}")
+    text = path.read_text(errors="replace")
+    values = []
+    for macro in macros:
+        match = re.search(rf"^\s*#\s*define\s+{macro}\s+(\d+)", text, re.MULTILINE)
+        if match is None:
+            raise ValueError(f"{macro} not defined in {path}")
+        values.append(int(match.group(1)))
+    return tuple(values)
+
+
+def satisfies(actual: tuple[int, ...], op: str, pinned: tuple[int, ...]) -> bool:
+    # Headers carry 3 or 4 version components and pins 3 or 4 (cuDNN pins add a
+    # build number its header lacks), so compare the common prefix.
+    n = min(len(actual), len(pinned))
+    a, p = actual[:n], pinned[:n]
+    return {
+        "==": a == p,
+        "!=": a != p,
+        ">=": a >= p,
+        "<=": a <= p,
+        ">": a > p,
+        "<": a < p,
+    }[op]
+
+
+def check_cuda_requirement_pins(requirements: str, cuda_home: Path) -> list[str]:
+    """Compare the Linux CUDA wheel requirements with the libraries this builder links.
+
+    PYTORCH_EXTRA_INSTALL_REQUIREMENTS and install_cuda.sh are maintained
+    separately; when they disagree the wheel installs a library it was not built
+    against (e.g. https://github.com/pytorch/pytorch/issues/210265). Returns one
+    message per mismatched requirement.
+    """
+    include_dir = cuda_home / "include"
+    toolkit = json.loads((cuda_home / "version.json").read_text())
+    errors = []
+    for entry in requirements.split("|"):
+        requirement, _, marker = entry.partition(";")
+        if "'Linux'" not in marker:
+            continue
+        match = re.fullmatch(r"\s*([\w.-]+)(?:\[([^\]]*)\])?\s*(.*?)\s*", requirement)
+        if match is None:
+            raise ValueError(f"cannot parse requirement {requirement!r}")
+        name, extras, specifiers = match.groups()
+        base = re.sub(r"-cu\d+$", "", name)
+        if base == "cuda-toolkit":
+            actual = release_tuple(toolkit["cuda"]["version"])
+            for extra in (extras or "").split(","):
+                extra = extra.strip()
+                if extra not in CUDA_TOOLKIT_REPLACEABLE_EXTRAS:
+                    continue
+                runfile = release_tuple(toolkit[f"lib{extra}"]["version"])
+                header, macros = CUDA_LIB_VERSION_MACROS[f"nvidia-{extra}"]
+                installed = header_version(include_dir, header, macros)
+                if installed != runfile:
+                    errors.append(
+                        f"{requirement.strip()}: the [{extra}] extra installs the toolkit's "
+                        f"{'.'.join(map(str, runfile))}, but the builder has {'.'.join(map(str, installed))}"
+                    )
+        elif base in CUDA_LIB_VERSION_MACROS:
+            actual = header_version(include_dir, *CUDA_LIB_VERSION_MACROS[base])
+        else:
+            continue
+        for specifier in specifiers.split(","):
+            spec = re.fullmatch(r"\s*(==|!=|<=|>=|<|>)\s*([\w.]+)\s*", specifier)
+            if spec is None:
+                raise ValueError(
+                    f"cannot parse specifier {specifier!r} in {requirement!r}"
+                )
+            if not satisfies(actual, spec.group(1), release_tuple(spec.group(2))):
+                errors.append(
+                    f"{requirement.strip()}: the builder has {'.'.join(map(str, actual))}"
+                )
+                break
+    return errors
+
+
 def cleanup_cuda_for_cpu_build() -> None:
     for entry in Path("/usr/local").glob("cuda*"):
         if entry.is_symlink():
@@ -452,6 +593,15 @@ def main() -> None:
                 "Could not determine CUDA version from GPU_ARCH_VERSION/DESIRED_CUDA"
             )
         setup_cuda(cuda_version)
+        pin_errors = check_cuda_requirement_pins(
+            os.environ.get("PYTORCH_EXTRA_INSTALL_REQUIREMENTS", ""),
+            Path("/usr/local/cuda"),
+        )
+        if pin_errors:
+            sys.exit(
+                "PYTORCH_EXTRA_INSTALL_REQUIREMENTS does not match the CUDA libraries "
+                "this wheel is built against:\n  " + "\n  ".join(pin_errors)
+            )
         env_out.update(cuda_build_env(cuda_version, arch))
         print(f"CUDA {cuda_version} environment configured")
     elif gpu_arch_type in (
