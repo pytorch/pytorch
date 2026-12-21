@@ -22,7 +22,13 @@ from torch._inductor.fx_utils import (
     rank_agnostic_device,
     rank_agnostic_passes,
 )
-from torch._inductor.utils import _device_is_available, get_gpu_type, GPU_TYPES
+from torch._inductor.utils import (
+    _device_is_available,
+    get_gpu_type,
+    GPU_TYPES,
+    is_strict_cuda_triton,
+)
+from torch._library.utils import zip_schema
 from torch.fx.experimental.symbolic_shapes import (
     guard_or_false,
     guard_or_true,
@@ -64,6 +70,68 @@ pass_patterns = [
     patterns,
     PatternMatcherPass(),
 ]
+
+
+def restore_masked_fill_backward(gm, num_fwd_outputs):
+    if not config.strict_pointwise:
+        return
+    graph = gm.graph
+    output = next(node for node in graph.nodes if node.op == "output")
+    outputs = output.args[0]
+
+    def ancestors(nodes):
+        seen = OrderedSet()
+        pending = list(nodes)
+        while pending:
+            node = pending.pop()
+            if not isinstance(node, torch.fx.Node) or node in seen:
+                continue
+            seen.add(node)
+            pending.extend(node.all_input_nodes)
+        return seen
+
+    forward = ancestors(outputs[:num_fwd_outputs])
+    backward = ancestors(outputs[num_fwd_outputs:]) - forward
+    changed = False
+    for node in list(graph.nodes):
+        if (
+            node not in backward
+            # Match the native autograd node, not a forward opcode or sequence.
+            or node.meta.get("grad_fn_names", (None,))[-1] != "MaskedFillBackward1"
+            or node.target != aten.sum.default
+            or len(node.args) != 1
+        ):
+            continue
+        where_node = node.args[0]
+        if where_node.target != aten.where.self or len(where_node.args) != 3:
+            continue
+        mask, grad, zero = where_node.args
+        # Eager uses where.sum for an actual subclass dispatch, not its ancestry.
+        if where_node.meta.get("tensor_subclass_dispatch", False):
+            continue
+        value = node.meta.get("val")
+        if (
+            not isinstance(zero, torch.fx.Node)
+            or zero.target != aten.full.default
+            or zero.args[:2] != ([], 0.0)
+            or not isinstance(value, torch.Tensor)
+            or not is_strict_cuda_triton(value.device)
+        ):
+            continue
+        from .. import inductor_prims
+
+        # Ordinary eager autograd compacts the mask; transformed autograd uses where.
+        with graph.inserting_before(node):
+            replacement = graph.call_function(inductor_prims.masked_sum, (grad, mask))
+            replacement.meta = node.meta.copy()
+        node.replace_all_uses_with(replacement)
+        graph.erase_node(node)
+        if not where_node.users:
+            graph.erase_node(where_node)
+        changed = True
+    if changed:
+        graph.lint()
+        gm.recompile()
 
 
 def _is_lossless_fp_widening_cast(

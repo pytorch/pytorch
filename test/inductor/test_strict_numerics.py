@@ -2490,6 +2490,96 @@ class StrictNumericsCompileTest(StrictNumericsTestCase):
                     ):
                         target(predicate, a, b)
 
+    @dtypes(torch.float32)
+    @parametrize(
+        "case",
+        (
+            "masked_fill",
+            "value_only",
+            "where",
+            "func_grad",
+            "cudagraph",
+            "detached",
+            "subclass_input",
+            "subclass_mask",
+            "custom_autograd",
+            "subclass_extracted_mask",
+        ),
+    )
+    def test_masked_fill_backward_provenance(self, device, dtype, case):
+        from torch.testing._internal.two_tensor import TwoTensor
+
+        mask = torch.arange(528, device=device) % 3 == 0
+        wrapped_mask = TwoTensor(mask, mask.clone())
+        grad = torch.randn(528, dtype=dtype, device=device)
+        x = torch.zeros_like(grad, requires_grad=case != "value_only")
+        value = torch.ones((), dtype=dtype, device=device, requires_grad=True)
+        subclass = case in ("subclass_input", "subclass_mask")
+        if subclass:
+            if case == "subclass_input":
+                x = TwoTensor(x.detach(), x.detach().clone()).requires_grad_()
+            else:
+                mask = wrapped_mask
+            grad = TwoTensor(grad, grad.clone())
+
+        class CustomMaskedFill(torch.autograd.Function):
+            @staticmethod
+            def forward(ctx, inp, fill):
+                ctx.save_for_backward(mask)
+                return inp.masked_fill(mask, fill)
+
+            @staticmethod
+            def backward(ctx, upstream):
+                (saved_mask,) = ctx.saved_tensors
+                zero = torch.full((), 0.0, device=device, dtype=dtype)
+                return (
+                    torch.where(saved_mask, zero, upstream),
+                    torch.where(saved_mask, upstream, zero).sum(),
+                )
+
+        def fn(inp, fill):
+            if case == "subclass_extracted_mask":
+                return inp.masked_fill(wrapped_mask.clone().a, fill)
+            if case == "custom_autograd":
+                return CustomMaskedFill.apply(inp, fill)
+            if case == "detached":
+                return (
+                    torch.where(mask, fill, inp),
+                    inp.detach().masked_fill(mask, fill.detach()),
+                )
+            if case == "where":
+                return torch.where(mask, fill, inp)
+            return inp.masked_fill(mask, fill)
+
+        if case == "func_grad":
+            call = torch.func.grad(
+                lambda inp, fill: (fn(inp, fill) * grad).sum(), argnums=(0, 1)
+            )
+            expected = call(x, value)
+        else:
+            call = fn
+            inputs = (value,) if case == "value_only" else (x, value)
+            eager = fn(x, value)
+            expected = torch.autograd.grad(
+                eager[0] if case == "detached" else eager, inputs, grad
+            )
+        options = {"numerics": "strict"}
+        if case == "cudagraph":
+            options["triton.cudagraphs"] = True
+        result = torch.compile(call, fullgraph=True, options=options)(x, value)
+        actual = (
+            result
+            if case == "func_grad"
+            else torch.autograd.grad(
+                result[0] if case == "detached" else result, inputs, grad
+            )
+        )
+        if subclass:
+            actual, expected = tree_map_only(
+                TwoTensor, lambda t: (t.a, t.b), (actual, expected)
+            )
+        assert_strict_equal(actual, expected)
+
     @ops(
         [op for op in op_db if op.name == "_native_batch_norm_legit"],
         allowed_dtypes=FLOAT_DTYPES,
@@ -4937,8 +5027,6 @@ SWEEP_XFAIL = frozenset(
         ("lerp", "float64", "backward"),
         ("logaddexp", "float32", "backward"),
         ("logaddexp", "float64", "backward"),
-        ("masked_fill", "float32", "backward"),
-        ("masked_fill", "float64", "backward"),
         ("min_binary", "float32", "backward"),
         ("min_binary", "float64", "backward"),
         ("minimum", "float32", "backward"),
