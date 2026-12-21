@@ -105,12 +105,17 @@ class TestPersistentReductionLanes(TestCase):
 
     @expectedFailureXPU  # https://github.com/intel/torch-xpu-ops/issues/6638
     def test_three_output_asm_stack(self, device):
-        op, suffix, reg = (
-            ("v_add_f32", "", "v") if torch.version.hip else ("add.f32", ";", "f")
-        )
+        if torch.device(device).type == "xpu":
+            add = "add (M1_NM, 32) ${}(0,0)<1> ${}(0,0)<1;1,0> $35(0,0)<1;1,0>"
+            reg = "rw"
+        elif torch.version.hip:
+            add = "v_add_f32 ${}, ${}, $35"
+            reg = "v"
+        else:
+            add = "add.f32 ${}, ${}, $35;"
+            reg = "f"
         asm = "\n".join(
-            f"{op} ${output}, ${3 + lane}, $35{suffix}"
-            for output, lane in enumerate((0, 7, 31))
+            add.format(output, 3 + lane) for output, lane in enumerate((0, 7, 31))
         )
         constraints = ",".join([f"=&{reg}"] * 3 + [reg] * 33)
 
