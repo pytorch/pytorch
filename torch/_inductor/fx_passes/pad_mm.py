@@ -389,20 +389,31 @@ def get_pad_cache() -> torch._inductor.codecache.LocalCache:
     return torch._inductor.codecache.LocalCache()
 
 
+def _pad_cache_lookup(key: str) -> Any:
+    if torch._inductor.config.force_disable_caches:
+        return None
+    return get_pad_cache().lookup(key)
+
+
+def _pad_cache_set(key: str, value: Any) -> None:
+    if not torch._inductor.config.force_disable_caches:
+        get_pad_cache().set_value(key, value=value)
+
+
 def get_cached_should_pad(key: str) -> bool:
-    return get_pad_cache().lookup(key)  # type: ignore[return-value]
+    return _pad_cache_lookup(key)
 
 
 def set_cached_should_pad(key: str, value: bool) -> None:
-    return get_pad_cache().set_value(key, value=value)
+    _pad_cache_set(key, value)
 
 
 def get_cached_base_mm_benchmark_time(key: str) -> float:
-    return get_pad_cache().lookup(key)  # type: ignore[return-value]
+    return _pad_cache_lookup(key)
 
 
 def set_cached_base_mm_benchmark_time(key: str, value: float) -> None:
-    return get_pad_cache().set_value(key, value=value)
+    _pad_cache_set(key, value)
 
 
 def _pad_device_key(device: torch.device) -> str:
