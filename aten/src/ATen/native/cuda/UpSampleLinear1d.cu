@@ -81,7 +81,9 @@ __device__ __forceinline__ void compute_output_range(
   // the narrowing to int cannot overflow, then refine below using the exact
   // forward mapping.
   int first;
-  if (!(lo > static_cast<accscalar_t>(0))) {
+  // With align_corners=false the source index is clamped from below at 0, so
+  // every output participates in input 0 and input 1.
+  if (input_pos <= 1 || !(lo > static_cast<accscalar_t>(0))) {
     first = 0;
   } else if (lo >= static_cast<accscalar_t>(output_size)) {
     first = output_size;
