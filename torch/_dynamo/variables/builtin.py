@@ -103,6 +103,7 @@ from .misc import CellVariable, NullVariable
 from .object_protocol import (
     _is_skipped_constant_property,
     _NO_DEFAULT,
+    _pynumber_index,
     _resolve_descriptor_get,
     binary_iop,
     binary_op,
@@ -163,6 +164,7 @@ from .tensor import (
     UnspecializedPythonVariable,
 )
 from .user_defined import (
+    _CONSTANT_BASE_TYPES,
     is_data_descriptor,
     setattr_hackcheck,
     UserDefinedConstantVariable,
@@ -544,8 +546,13 @@ class TypeVariable(VariableTracker):
                 f"{fn.__name__}.__new__({cls.__name__}) is not safe, "
                 f"use {base.__name__}.__new__()",
             )
+        init_args = args[1:]
+        if fn in _CONSTANT_BASE_TYPES:
+            # The subtype stores the value T(*args, **kwargs) converts to (via
+            # __str__, __index__, base=, encoding=, ...).
+            init_args = [self.call_function(tx, args[1:], kwargs)]
         return tx.output.side_effects.track_new_user_defined_object(
-            self, args[0], args[1:], tx=tx
+            self, args[0], init_args, tx=tx
         )
 
     # type_as_number.nb_or = _Py_union_type_or, e.g. list | tuple
@@ -2605,7 +2612,7 @@ class BuiltinVariable(TypeVariable):
             # The C entry point takes the default as Py_ssize_t: __index__ is
             # applied and the result must fit an ssize_t before the body runs,
             # even when the default is never used.
-            index = specialize_symnode(pynumber_index(tx, args[1]))
+            index = specialize_symnode(_pynumber_index(tx, args[1]))
             if not index.is_python_constant():
                 unimplemented(
                     gb_type="length_hint with a non-constant default",

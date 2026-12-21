@@ -5351,16 +5351,16 @@ torch.save(optimized(*torch.load({inputs_path!r})), {output_path!r})
 
         x = torch.randn(5, device=self.device)
         with config.patch(torch._inductor.lite_mode_options):
-            self.check_model(Model(self.device), (x,))
-            # check_model only notices a missing clone if the freed constant's
-            # memory gets overwritten. Minimal arrayref emits a dense clone in
-            # each of its two wrapper bodies; other paths preserve strides.
-            if self.use_minimal_arrayref_interface:
-                target, count = "aoti_torch_clone(buf0, &cached_output_", 2
-            else:
-                target = "aoti_torch_clone_preserve_strides(buf0, &output_handles[1])"
-                count = 1
-            self.code_check_count(Model(self.device), (x,), target, count)
+            _, code = run_and_get_cpp_code(self.check_model, Model(self.device), (x,))
+        # check_model only notices a missing clone if the freed constant's
+        # memory gets overwritten. Minimal arrayref emits a dense clone in each
+        # of its two wrapper bodies; other paths preserve strides.
+        if self.use_minimal_arrayref_interface:
+            pattern, expected = r"aoti_torch_clone\(\w+, &cached_output_\d+_tmp\)", 2
+        else:
+            pattern = r"aoti_torch_clone_preserve_strides\(\w+, &output_handles\[1\]\)"
+            expected = 1
+        self.assertEqual(len(re.findall(pattern, code)), expected)
 
     def test_profile_benchmark_harness(self):
         batch_size = 32
