@@ -133,8 +133,8 @@ class HashableTracker:
 
     @classmethod
     def _maybe_constant_torch_size(cls, vt: VariableTracker) -> object:
-        from .lists import SizeVariable
         from .tensor import TensorVariable
+        from .tuples import SizeVariable
 
         if (
             isinstance(vt, variables.LazyVariableTracker)

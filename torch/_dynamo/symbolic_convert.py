@@ -191,6 +191,7 @@ from .variables.ctx_manager import (
     WithEnterFunctionVariable,
     WithExitFunctionVariable,
 )
+from .variables.deques import DequeIteratorVariable, DequeReverseIteratorVariable
 from .variables.dicts import ConstDictVariable
 from .variables.exception import TracebackVariable
 from .variables.functions import (
@@ -208,14 +209,10 @@ from .variables.functions import (
 from .variables.iter import MAX_ITERATOR_LIMIT
 from .variables.lazy import LazyVariableTracker
 from .variables.lists import (
-    DequeIteratorVariable,
-    DequeReverseIteratorVariable,
     ListIteratorVariable,
     ListReverseIteratorVariable,
     ListVariable,
     SliceVariable,
-    TupleIteratorVariable,
-    TupleVariable,
 )
 from .variables.misc import CellVariable, NullVariable, UnknownVariable
 from .variables.nn_module import NNModuleVariable, UnspecializedNNModuleVariable
@@ -250,6 +247,7 @@ from .variables.torch_function import (
     SymbolicTorchFunctionState,
     TorchFunctionModeVariable,
 )
+from .variables.tuples import TupleIteratorVariable, TupleVariable
 from .variables.user_defined import (
     RemovableHandleVariable,
     UserDefinedClassVariable,
@@ -3992,8 +3990,8 @@ class InstructionTranslatorBase(
     def _maybe_sync_dealloc_subscr(
         self, obj: VariableTracker, key: VariableTracker
     ) -> None:
+        from .variables.deques import DequeVariable
         from .variables.dicts import ConstDictVariable
-        from .variables.lists import DequeVariable
 
         # TODO(dynamo-team): Refactor this to use sq_item / mp_ass_subscript
 
