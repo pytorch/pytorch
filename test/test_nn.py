@@ -18765,6 +18765,30 @@ class TestNNDeviceType(NNTestCase):
         _batch_norm_stats(
             torch.randn(1, 96, 112, 112, 112, dtype=torch.float, device=device), torch.channels_last_3d, (0, 2, 3, 4))
 
+    @onlyCUDA
+    def test_sync_batchnorm_gather_stats_zero_counts(self, device):
+        # SyncBatchNorm passes the zero stats of empty inputs to batch_norm_gather_stats_with_counts
+        # instead of masking them out, which would sync with the device. See #78656.
+        counts = [0, 3, 0, 5]
+        inputs = [torch.randn(c, 4, 6, device=device) for c in counts]
+        mean_all = torch.zeros(len(counts), 4, device=device)
+        invstd_all = torch.zeros(len(counts), 4, device=device)
+        for i, x in enumerate(inputs):
+            if x.numel() > 0:
+                mean_all[i], invstd_all[i] = torch.batch_norm_stats(x, 1e-5)
+        nonempty = torch.tensor([c > 0 for c in counts], device=device)
+        counts = torch.tensor(counts, dtype=torch.float, device=device)
+
+        def gather(mask):
+            running_mean, running_var = torch.zeros(4, device=device), torch.ones(4, device=device)
+            mean, invstd = torch.batch_norm_gather_stats_with_counts(
+                inputs[1], mean_all[mask], invstd_all[mask], running_mean, running_var, 0.1, 1e-5, counts[mask])
+            return mean, invstd, running_mean, running_var
+
+        actual = gather(torch.ones_like(nonempty))
+        self.assertEqual(actual, gather(nonempty))
+        self.assertEqual(actual[:2], torch.batch_norm_stats(torch.cat(inputs), 1e-5))
+
     def test_grid_sample_error_checking(self, device):
         input = torch.empty(1, 1, 2, 2, device=device)
         grid = torch.empty(1, 1, 1, 2, device=device)
