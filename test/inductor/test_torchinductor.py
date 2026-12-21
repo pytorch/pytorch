@@ -10360,6 +10360,30 @@ def forward(self, arg0_1: "Sym(s77)", arg1_1: "Sym(s27)", arg2_1: "Sym(s53)", ar
 
         self.common(fn, (torch.randn(4, 8), torch.tensor([0, 2])), check_lowp=False)
 
+    def test_concat_slice_horizontal_fusion_no_cycle(self):
+        # Normal fusion merges index_put with c2's gather slice writer; index_put
+        # feeds the reduction that also computes r1, which c1's gather slice
+        # reads. Combining the two slice writers would form a cycle that
+        # per-node ancestors do not show.
+        if self.device == "cpu":
+            raise unittest.SkipTest("cat always uses ConcatKernel on CPU")
+
+        def fn(x1, x2, a1, a2, idx, s1):
+            r1 = torch.rsqrt(x1.pow(2).mean(-1, keepdim=True) + 1e-5)
+            r2 = torch.rsqrt(x2.pow(2).mean(-1, keepdim=True) + 1e-5)
+            n1, n2 = x1 * r1, x2 * r2
+            c1 = torch.cat([a1, n1[idx]], 1)
+            c2 = torch.cat([a2, n2[idx]], 1)
+            g1 = torch.ops.aten.index_put(torch.zeros_like(x1), [idx], s1, True)
+            return c1, c2, (g1 * n1).sum(-1, keepdim=True) * r1
+
+        n, d = 512, 256
+        args = [torch.randn(n, d) for _ in range(4)] + [
+            torch.randperm(n),
+            torch.randn(n, d),
+        ]
+        self.common(fn, args, atol=1e-3, rtol=1e-3, check_lowp=False)
+
     @skip_if_device(
         lambda device: device == "cpu", "cat always uses ConcatKernel on CPU"
     )
