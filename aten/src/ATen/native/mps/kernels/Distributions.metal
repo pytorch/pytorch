@@ -184,7 +184,7 @@ kernel void random_int(
     constant uint& numel [[buffer(3)]],
     uint tid [[thread_position_in_grid]]) {
   constexpr uint kBytes = sizeof(T);
-  constexpr uint kElts = (kBytes == 8) ? 2u : 4u;
+  constexpr uint kElts = random_int_elems_per_thread(kBytes);
 
   uint base_idx = tid * kElts;
   uint4 raw =
@@ -257,14 +257,12 @@ REGISTER_RANDOM_INT(float);
 REGISTER_RANDOM_INT(half);
 REGISTER_RANDOM_INT(bfloat);
 
-// Fisher-Yates shuffle for small `randperm` (n <= N_RANDPERM_SMALL). One
+// Fisher-Yates shuffle for small `randperm` (n <= kRandpermSmallMaxN). One
 // threadgroup performs the shuffle in threadgroup memory: thread 0 walks
 // `i = n - 1 .. 1` swapping `buf[i]` with `buf[rand % (i + 1)]`, and the
 // rest of the threadgroup cooperates on the identity init and the writeout.
 // Avoids the keys + argsort + cast pipeline that the large-n path uses;
 // works for any output dtype that can hold values < n (caller restricts).
-constant constexpr uint N_RANDPERM_SMALL = 4096;
-
 template <typename T>
 kernel void randperm_small(
     device T* output [[buffer(0)]],
@@ -272,7 +270,7 @@ kernel void randperm_small(
     constant uint& n [[buffer(2)]],
     uint tid [[thread_position_in_threadgroup]],
     uint tg_size [[threads_per_threadgroup]]) {
-  threadgroup uint buf[N_RANDPERM_SMALL];
+  threadgroup uint buf[kRandpermSmallMaxN];
   for (uint i = tid; i < n; i += tg_size) {
     buf[i] = i;
   }
@@ -458,7 +456,7 @@ kernel void standard_binomial(
   float prob = static_cast<float>(prob_in[tid]);
   long seed = seed_base_offset.x;
   long base =
-      seed_base_offset.y + static_cast<long>(tid) * kRandomsStridePerThread;
+      seed_base_offset.y + static_cast<long>(tid) * kRandomsStridePerElement;
   BaseSampler<float, c10::metal::RandSampler> sampler(
       c10::metal::RandSampler(seed, base));
   output[tid] = static_cast<T>(
@@ -489,7 +487,7 @@ static float gen_gamma(
     uint32_t elem_idx) {
   float scale = 1.0f;
   long base = seed_base_offset.y +
-      static_cast<long>(elem_idx) * kRandomsStridePerThread;
+      static_cast<long>(elem_idx) * kRandomsStridePerElement;
   long seed = seed_base_offset.x;
   int rng_idx = 0;
 
@@ -825,7 +823,7 @@ kernel void poisson_kernel(
     uint tid [[thread_position_in_grid]]) {
   float lambda = static_cast<float>(lambda_in[tid]);
   long base =
-      seed_base_offset.y + static_cast<long>(tid) * kRandomsStridePerThread;
+      seed_base_offset.y + static_cast<long>(tid) * kRandomsStridePerElement;
   long seed = seed_base_offset.x;
   int rng_idx = 0;
 

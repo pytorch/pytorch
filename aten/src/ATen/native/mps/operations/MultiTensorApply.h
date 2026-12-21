@@ -216,7 +216,7 @@ static void multi_tensor_apply_for_fused_optimizer(const std::string& kernel_nam
         tensor_loc++;
 
         const auto numel = tensor_lists[0][tensor_index].numel();
-        const auto chunks = numel / kChunkSize + (numel % kChunkSize != 0);
+        const auto chunks = numel / kMultiTensorChunkSize + (numel % kMultiTensorChunkSize != 0);
         TORCH_CHECK(chunks > -1);
 
         for (const auto& chunk : c10::irange(chunks)) {
@@ -327,7 +327,7 @@ void multi_tensor_apply(const std::string& kernel_name,
         tensor_loc++;
 
         const auto numel = tensor_lists[0][t].numel();
-        const auto chunks = numel / kChunkSize + ((numel % kChunkSize) ? 1 : 0);
+        const auto chunks = numel / kMultiTensorChunkSize + ((numel % kMultiTensorChunkSize) ? 1 : 0);
 
         // process tensor in chunks based on max chunk size
         for (uint chunk = 0; chunk < chunks; chunk++) {

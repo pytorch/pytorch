@@ -21,9 +21,10 @@ kernel void ampNonFiniteCheckAndUnscale(
   uint chunk = metadata.threadgroup_to_chunk[group_id];
   uint numel = metadata.numels[tensor_index];
 
-  uint offset = chunk * kChunkSize;
-  uint chunk_size =
-      ((offset + kChunkSize) > numel) ? (numel - offset) : kChunkSize;
+  uint offset = chunk * kMultiTensorChunkSize;
+  uint chunk_size = ((offset + kMultiTensorChunkSize) > numel)
+      ? (numel - offset)
+      : kMultiTensorChunkSize;
 
   device T* data = pointerArgs.data[tensor_index];
 

@@ -270,7 +270,7 @@ static void random_int_dispatch(TensorIteratorBase& iter,
                                 int64_t base,
                                 int64_t range_param,
                                 std::optional<Generator> gen) {
-  const int64_t elts_per_thread = (iter.element_size(0) == 8) ? 2 : 4;
+  const int64_t elts_per_thread = random_int_elems_per_thread(iter.element_size(0));
   distribution_kernel_mps_impl(iter,
                                std::array<long, 2>{base, range_param},
                                "random_int",
@@ -356,7 +356,7 @@ Tensor _s_gamma_mps(const Tensor& alpha, std::optional<Generator> gen) {
       std::lock_guard<std::mutex> lock(mps_gen->mutex_);
       seed = static_cast<int64_t>(mps_gen->current_seed());
       base_offset = static_cast<int64_t>(mps_gen->get_offset());
-      mps_gen->set_offset(base_offset + kRandomsStridePerThread * ret.numel());
+      mps_gen->set_offset(base_offset + kRandomsStridePerElement * ret.numel());
     }
 
     dispatch_sync_with_rethrow(stream->queue(), ^() {
@@ -394,7 +394,7 @@ Tensor _s_poisson_mps(const Tensor& lambda, std::optional<Generator> gen) {
       std::lock_guard<std::mutex> lock(mps_gen->mutex_);
       seed = static_cast<int64_t>(mps_gen->current_seed());
       base_offset = static_cast<int64_t>(mps_gen->get_offset());
-      mps_gen->set_offset(base_offset + kRandomsStridePerThread * ret.numel());
+      mps_gen->set_offset(base_offset + kRandomsStridePerElement * ret.numel());
     }
 
     dispatch_sync_with_rethrow(stream->queue(), ^() {
@@ -436,7 +436,7 @@ Tensor _s_dirichlet_mps(const Tensor& alpha, std::optional<Generator> gen) {
       std::lock_guard<std::mutex> lock(mps_gen->mutex_);
       seed = static_cast<int64_t>(mps_gen->current_seed());
       base_offset = static_cast<int64_t>(mps_gen->get_offset());
-      mps_gen->set_offset(base_offset + kRandomsStridePerThread * ret.numel());
+      mps_gen->set_offset(base_offset + kRandomsStridePerElement * ret.numel());
     }
 
     dispatch_sync_with_rethrow(stream->queue(), ^() {
@@ -545,7 +545,7 @@ Tensor _s_binomial_mps(const Tensor& count, const Tensor& prob, std::optional<Ge
       std::lock_guard<std::mutex> lock(mps_gen->mutex_);
       seed = static_cast<int64_t>(mps_gen->current_seed());
       base_offset = static_cast<int64_t>(mps_gen->get_offset());
-      mps_gen->set_offset(base_offset + kRandomsStridePerThread * ret.numel());
+      mps_gen->set_offset(base_offset + kRandomsStridePerElement * ret.numel());
     }
 
     dispatch_sync_with_rethrow(stream->queue(), ^() {
@@ -580,11 +580,12 @@ Tensor& randperm_out_mps(int64_t n, std::optional<Generator> generator, Tensor& 
 
   // Small-n fast path: single-threadgroup Fisher-Yates kernel writes the
   // permutation directly into `result`, skipping the keys + argsort + copy
-  // pipeline. Threadgroup memory caps us at 4096 uint indices, but the swap
+  // pipeline. Threadgroup memory caps us at kRandpermSmallMaxN indices, but the swap
   // loop runs serially on thread 0 — measurement (M4 Max) puts the crossover
   // with the parallel sort path near n = 384 (past that the serial swap loop
   // costs more than launching the sort).
   constexpr int64_t kRandpermSmallThreshold = 384;
+  static_assert(kRandpermSmallThreshold <= kRandpermSmallMaxN);
   const auto stype = result.scalar_type();
   const bool small_path_supported = (stype == kInt || stype == kLong) && result.is_contiguous();
   if (n <= kRandpermSmallThreshold && small_path_supported) {
