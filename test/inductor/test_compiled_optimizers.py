@@ -15,6 +15,7 @@ import torch
 import torch._inductor
 import torch._inductor.cudagraph_trees
 import torch.optim.lr_scheduler
+from torch._dynamo.testing import CompileCounterWithBackend
 from torch._higher_order_ops import foreach_map
 from torch._inductor import config
 from torch._inductor.test_case import TestCase
@@ -371,7 +372,7 @@ def call_scheduler(scheduler):
         scheduler.step()
 
 
-def compile_opt(opt_compiled, closure=None, fullgraph=True):
+def compile_opt(opt_compiled, closure=None, fullgraph=True, backend="inductor"):
     # run the patcher so that step has the expected structure
     torch._dynamo.eval_frame.TorchPatcher.patch()
 
@@ -396,7 +397,7 @@ def compile_opt(opt_compiled, closure=None, fullgraph=True):
         def fn():
             step_fn(opt_compiled)
 
-    return torch.compile(fn, backend="inductor", fullgraph=fullgraph)
+    return torch.compile(fn, backend=backend, fullgraph=fullgraph)
 
 
 def check_optim(
@@ -1137,6 +1138,7 @@ def _fp16_ulp_distance(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
 
 
 @requires_gpu_and_triton
+@instantiate_parametrized_tests
 class CompiledOptimizerBitwiseTests(TestCase):
     """
     Tests that compiled optimizers produce bitwise identical results to eager
@@ -1205,6 +1207,57 @@ class CompiledOptimizerBitwiseTests(TestCase):
                 else:
                     # Require bitwise-identical compiled vs eager results.
                     self.assertEqual(actual, expected, atol=0, rtol=0)
+
+    @parametrize(
+        "amsgrad,weight_decay,dtype",
+        [
+            (False, 0.1, torch.float32),
+            (True, 0.0, torch.float32),
+            (False, 0.1, torch.bfloat16),
+        ],
+    )
+    @config.patch(
+        {
+            "score_fusion_memory_threshold": 1,
+            "eager_numerics.division_rounding": True,
+            "eager_numerics.use_pytorch_libdevice": True,
+            "emulate_precision_casts": True,
+        }
+    )
+    def test_foreach_adamw_new_lr_each_step_bitwise(self, amsgrad, weight_decay, dtype):
+        """New float lr stops recompiling after step 2; fp32 is bitwise eager."""
+        torch.manual_seed(0)
+        torch._dynamo.reset()
+        params = [torch.randn(32, 16, device=GPU_TYPE, dtype=dtype) for _ in range(3)]
+        params_ref = [p.clone() for p in params]
+        kwargs = {
+            "weight_decay": weight_decay,
+            "amsgrad": amsgrad,
+            "foreach": True,
+            "capturable": True,
+        }
+        opt = AdamW(params, lr=1e-3, **kwargs)
+        opt_ref = AdamW(params_ref, lr=1e-3, **kwargs)
+        counter = CompileCounterWithBackend("inductor")
+        compiled_step = compile_opt(opt, backend=counter)
+
+        with torch.no_grad():
+            for step in range(6):
+                for p, p_ref in zip(params, params_ref):
+                    p.grad = torch.randn_like(p)
+                    p_ref.grad = p.grad.clone()
+                for optimizer in (opt, opt_ref):
+                    optimizer.param_groups[0]["lr"] = 1e-3 * (6 - step) / 6
+                compiled_step()
+                opt_ref.step()
+
+        # Compiled bf16 AdamW is not bitwise eager; bf16 checks the recompiles.
+        if dtype == torch.float32:
+            self.assertEqual(params, params_ref, atol=0, rtol=0)
+        else:
+            self.assertEqual(params, params_ref)
+        # Step 1 compiles with lr static, step 2 with lr dynamic.
+        self.assertEqual(counter.frame_count, 2)
 
     @staticmethod
     def _test_optimizer_bitwise(
