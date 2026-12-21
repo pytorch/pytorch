@@ -1,4 +1,11 @@
-from ._memory import NIXLMemory, NIXLMemoryView, NIXLMutableMemoryView, NIXLRemoteBuffer
+from ._memory import (
+    NIXLMemory,
+    NIXLMemoryView,
+    NIXLMutableMemoryView,
+    NIXLRemoteBuffer,
+    NIXLStorage,
+    NIXLStorageView,
+)
 from ._transport import NIXLTransport
 
 
@@ -7,5 +14,7 @@ __all__ = [
     "NIXLMemoryView",
     "NIXLMutableMemoryView",
     "NIXLRemoteBuffer",
+    "NIXLStorage",
+    "NIXLStorageView",
     "NIXLTransport",
 ]
