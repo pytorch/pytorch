@@ -827,6 +827,12 @@ def joint_graph_passes(
                 graph, f"pass_pattern_{i}"
             ).apply_graph_pass(patterns.apply)
             count += maybe_count if maybe_count is not None else 0
+        from .pad_mm import share_pads
+
+        count += (
+            GraphTransformObserver(graph, "share_pads").apply_graph_pass(share_pads)
+            or 0
+        )
 
     if not config.fallback_random:
         # not trying into the bisector because decomps may have already affected rng reproducibility
