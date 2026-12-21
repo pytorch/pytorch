@@ -61,12 +61,13 @@ def set_allocator_settings(settings: dict[str, Any], /) -> None:
 
     Args:
         settings (dict): options with the names and value types that
-            :func:`get_allocator_settings` returns. ``roundup_power2_divisions``
-            also takes one int for every size. Its dict replaces the whole
-            table: the sizes up to the smallest key get that key's count, and
-            the sizes between or above the keys get 0 (no rounding) unless a
-            ``">"`` key gives the count above the largest one. Reserves are
-            fractions of device memory or strings such as ``"40G"`` for GiB.
+            :func:`get_allocator_settings` returns.
+            ``roundup_power2_divisions`` also takes one int for every size. Its
+            dict replaces the whole table: the sizes up to the smallest key get
+            that key's count, and the sizes between or above the keys get 0 (no
+            rounding) unless a ``">"`` key gives the count above the largest
+            one. Reserves are fractions of device memory or strings such as
+            ``"40G"`` for GiB.
 
     Raises:
         TypeError: if a value has the wrong type, such as a float for a size.
@@ -74,12 +75,13 @@ def set_allocator_settings(settings: dict[str, Any], /) -> None:
             as a negative size.
 
     .. note::
-        Existing memory is not reallocated. On CUDA,
-        ``per_process_memory_fraction`` sets a device's memory limit when its
-        allocator is created; after that, only an allocator with
+        Existing memory is not reallocated. An allocator reads
+        ``per_process_memory_fraction`` as each device's memory limit when it
+        is initialized; after that, only a CUDA allocator with
         ``throw_on_cudamalloc_oom`` checks the new value, when it needs a new
-        segment. Use :func:`torch.cuda.memory.set_per_process_memory_fraction`
-        to change the limit of a device in use.
+        segment. To change the limit of a device in use, call the backend's
+        ``set_per_process_memory_fraction``, such as
+        :func:`torch.cuda.memory.set_per_process_memory_fraction`.
     """
     if not isinstance(settings, dict):
         raise TypeError(f"settings must be a dict, got {type(settings).__name__}")

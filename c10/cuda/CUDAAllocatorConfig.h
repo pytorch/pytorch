@@ -83,8 +83,11 @@ class C10_CUDA_API CUDAAllocatorConfig {
     return instance().m_graph_capture_record_stream_reuse;
   }
 
+  C10_DEPRECATED_MESSAGE(
+      "c10::cuda::CUDACachingAllocator::CUDAAllocatorConfig::per_process_memory_fraction() is deprecated. Please use c10::CachingAllocator::AcceleratorAllocatorConfig::per_process_memory_fraction() instead.")
   static double per_process_memory_fraction() {
-    return instance().m_per_process_memory_fraction;
+    return c10::CachingAllocator::AcceleratorAllocatorConfig::
+        per_process_memory_fraction();
   }
 
   // Single-lock snapshot of the reserve decision for reserve_class, so the
@@ -266,7 +269,6 @@ class C10_CUDA_API CUDAAllocatorConfig {
   std::atomic<bool> m_release_lock_on_cudamalloc{false};
   std::atomic<bool> m_pinned_use_cuda_host_register{false};
   std::atomic<bool> m_graph_capture_record_stream_reuse{false};
-  std::atomic<double> m_per_process_memory_fraction{1.0};
   std::atomic<bool> m_pinned_free_catch_all{false};
   // When true, throw OOM error before calling cudaMalloc if allocation would
   // fail

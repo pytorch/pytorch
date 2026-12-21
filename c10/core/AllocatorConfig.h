@@ -458,6 +458,12 @@ class C10_API AcceleratorAllocatorConfig {
     return instance().use_expandable_segments_;
   }
 
+  // Returns the fraction of device memory, in [0, 1], that the allocator may
+  // use. Default is 1.0.
+  static double per_process_memory_fraction() {
+    return instance().per_process_memory_fraction_;
+  }
+
   /* Host allocator settings */
 
   // Returns whether the pinned host allocator uses background threads for
@@ -612,6 +618,8 @@ class C10_API AcceleratorAllocatorConfig {
   std::atomic<double> garbage_collection_threshold_{0};
   // A flag to enable expandable segments feature.
   std::atomic<bool> use_expandable_segments_{false};
+  // The fraction of device memory that the allocator may use.
+  std::atomic<double> per_process_memory_fraction_{1.0};
 
   /* The following members are specifically used for the host allocator. */
 

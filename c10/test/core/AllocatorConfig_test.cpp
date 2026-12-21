@@ -75,6 +75,7 @@ TEST(AllocatorConfigTest, allocator_config_test) {
       "garbage_collection_threshold:0.5,"
       "roundup_power2_divisions:[64:8,128:2,256:4,512:2,1024:4,>:1],"
       "expandable_segments:True,"
+      "per_process_memory_fraction:0.5,"
       "pinned_use_background_threads:True,"
       "device_specific_option_mb:64";
   c10::CachingAllocator::setAllocatorSettings(env);
@@ -98,6 +99,7 @@ TEST(AllocatorConfigTest, allocator_config_test) {
   EXPECT_EQ(
       AcceleratorAllocatorConfig::roundup_power2_divisions(8192 * kMB), 1);
   EXPECT_EQ(AcceleratorAllocatorConfig::use_expandable_segments(), true);
+  EXPECT_EQ(AcceleratorAllocatorConfig::per_process_memory_fraction(), 0.5);
   EXPECT_EQ(AcceleratorAllocatorConfig::pinned_use_background_threads(), true);
   EXPECT_EQ(ExtendedAllocatorConfig::device_specific_option(), 64 * kMB);
 
@@ -313,7 +315,9 @@ TEST(AllocatorConfigTest, string_and_dict_checks) {
       {"roundup_power2_divisions:3",
        {{"roundup_power2_divisions", uint64_t{3}}}},
       {"large_segment_size_mb:5", {{"large_segment_size_mb", uint64_t{5}}}},
-      {"max_split_size_mb:10", {{"max_split_size_mb", uint64_t{10}}}}};
+      {"max_split_size_mb:10", {{"max_split_size_mb", uint64_t{10}}}},
+      {"per_process_memory_fraction:1.5",
+       {{"per_process_memory_fraction", 1.5}}}};
   for (const auto& [env, settings] : bad) {
     std::string string_error, dict_error;
     try {
