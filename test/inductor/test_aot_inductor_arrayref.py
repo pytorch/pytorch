@@ -446,11 +446,6 @@ LITE_MODE_TEST_FAILURES = {
     "test_kernel_profile_template_kernel": fail_stack_allocation(),
     # C++ compile error
     "test_quanatized_int8_linear": fail_stack_allocation(),
-    # Wrong results
-    "test_return_view_constant": fail_stack_allocation(),
-    "test_return_non_dense_view_constant": fail_stack_allocation(),
-    # The constant view is a fallback kernel output, so it is not rejected
-    "test_minimal_arrayref_rejects_non_dense_constant_output": fail_minimal_arrayref_interface(),
     # Expects split/cat merge passes, which lite mode disables
     "test_simple_split": fail_stack_allocation(),
 }

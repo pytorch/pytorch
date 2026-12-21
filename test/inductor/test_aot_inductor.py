@@ -5338,6 +5338,30 @@ torch.save(optimized(*torch.load({inputs_path!r})), {output_path!r})
                 self.assertEqual(actual[1], expected[1])
                 self.assertEqual(actual[1].stride(), expected[1].stride())
 
+    def test_return_view_constant_lite_mode(self):
+        # The transpose falls back to ATen, so the output aliases the constant
+        # through an ExternKernel rather than an IR view.
+        class Model(torch.nn.Module):
+            def __init__(self, device):
+                super().__init__()
+                self.cst = torch.randn(5, 5, device=device)
+
+            def forward(self, x):
+                return (x, torch.transpose(self.cst, 0, 1))
+
+        x = torch.randn(5, device=self.device)
+        with config.patch(torch._inductor.lite_mode_options):
+            _, code = run_and_get_cpp_code(self.check_model, Model(self.device), (x,))
+        # check_model only notices a missing clone if the freed constant's
+        # memory gets overwritten. Minimal arrayref emits a dense clone in each
+        # of its two wrapper bodies; other paths preserve strides.
+        if self.use_minimal_arrayref_interface:
+            pat, expected = r"aoti_torch_clone\(buf\d+, &cached_output_\d+_tmp\)", 2
+        else:
+            pat = r"aoti_torch_clone_preserve_strides\(buf\d+, &output_handles\[1\]\)"
+            expected = 1
+        self.assertEqual(len(re.findall(pat, code)), expected)
+
     def test_profile_benchmark_harness(self):
         batch_size = 32
         seq_length = 50
