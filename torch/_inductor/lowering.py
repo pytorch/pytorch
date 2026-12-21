@@ -52,8 +52,10 @@ from torch._prims_common import (
 from torch.fx.experimental.sym_node import magic_methods, method_to_operator
 from torch.fx.experimental.symbolic_shapes import (
     free_unbacked_symbols,
+    guard_or_false,
     has_free_unbacked_symbols,
     resolve_unbacked_bindings,
+    statically_known_true,
     SymTypes,
 )
 from torch.utils._ordered_set import OrderedSet
@@ -427,7 +429,7 @@ def transform_args(
     broadcast: bool,
     type_promotion_kind: ELEMENTWISE_TYPE_PROMOTION_KIND | None,
     convert_input_to_bool: bool,
-    broadcast_shape: Sequence[int | torch.SymInt] | None = None,
+    symint_shapes: tuple[list[torch.Size], torch.Size] | None = None,
 ) -> tuple[list[Any], dict[str, Any]]:
     """
     Transforms arguments for broadcasting and type promotion
@@ -492,12 +494,11 @@ def transform_args(
 
     if broadcast:
         tensors = [args[i] for i in args_indices] + [kwargs[k] for k in kwargs_indices]
-        if broadcast_shape is None:
+        # TODO: drop symint_shapes once get_size() returns SymInts.
+        if symint_shapes is None:
             broadcasted = broadcast_tensors(*tensors)
         else:
-            broadcasted = _expand_to(
-                tensors, [_sym_to_expr(s) for s in broadcast_shape]
-            )
+            broadcasted = _expand_to_symint_shape(tensors, *symint_shapes)
         size = list(broadcasted[0].get_size())
 
         for i, x in zip(args_indices, broadcasted[: len(args_indices)]):
@@ -545,15 +546,32 @@ def _sym_to_expr(a: Any) -> Any:
     return a.node.expr if isinstance(a, SymTypes) else a
 
 
-def _fx_broadcast_shape(
-    overloads: list[torch._ops.OpOverload],
-) -> Sequence[int | torch.SymInt] | None:
-    # skip if another op's lowering calls
+# TODO: temporary; remove once get_size() returns SymInts.
+def _get_symint_shapes(
+    overloads: list[torch._ops.OpOverload], args: list[Any], kwargs: dict[str, Any]
+) -> tuple[list[torch.Size], torch.Size] | None:
+    """Input and output shapes of the current FX node, as SymInts."""
     node = V.graph.current_node
-    if node is None or node.target not in overloads:
+    tensors = [a for a in (*args, *kwargs.values()) if isinstance(a, TensorBox)]
+    if len(tensors) < 2 or node is None or node.target not in overloads:
         return None
-    val = node.meta.get("val")
-    return val.shape if isinstance(val, torch.Tensor) else None
+    if not V.graph.reuse_shape_env:
+        return None
+
+    env = V.graph.env
+    nodes = (*node.args, *node.kwargs.values())
+    inputs = [n for n in nodes if isinstance(n, torch.fx.Node)]
+    inputs = [n for n in inputs if isinstance(env.get(n), TensorBox)]
+    if len(inputs) != len(tensors):
+        return None
+    if any(env[n] is not t for n, t in zip(inputs, tensors)):
+        return None
+
+    vals = [n.meta.get("val") for n in (*inputs, node)]
+    if not all(isinstance(val, torch.Tensor) for val in vals):
+        return None
+    *input_shapes, output_shape = (val.shape for val in vals)
+    return input_shapes, output_shape
 
 
 def _contains_symtype(a: Any) -> bool:
@@ -630,9 +648,17 @@ def _register_lowering(
             if any(x == "out" for x in kwargs):
                 raise AssertionError("out= ops aren't yet supported")
 
-        shape = _fx_broadcast_shape(aten_fn) if symint_args and broadcast else None
+        # TODO: drop symint_shapes once get_size() returns SymInts.
+        symint_shapes = None
+        if symint_args and broadcast:
+            symint_shapes = _get_symint_shapes(aten_fn, args, kwargs)
         args, kwargs = transform_args(
-            args, kwargs, broadcast, type_promotion_kind, convert_input_to_bool, shape
+            args,
+            kwargs,
+            broadcast,
+            type_promotion_kind,
+            convert_input_to_bool,
+            symint_shapes,
         )
 
         if unpacked:
@@ -820,8 +846,8 @@ def _add_with_alpha_fma(a, b, alpha):
     def inner_fn(idx):
         a_val = a_loader(idx)
         b_val = b_loader(idx)
-        if isinstance(alpha, sympy.Basic):
-            alpha_expr = ops.index_expr(alpha, dtype)
+        if isinstance(alpha, (sympy.Basic, *SymTypes)):
+            alpha_expr = ops.index_expr(_sym_to_expr(alpha), dtype)
         else:
             alpha_expr = ops.constant(alpha, dtype)
         out = ops.fma(b_val, alpha_expr, a_val)
@@ -939,13 +965,11 @@ def make_pointwise(
                 raise AssertionError("expected: not allow_alpha")
             return triton_fallback(*inputs)
 
-        # Avoids a guard: `alpha != 1` below would add one if alpha were a SymInt.
-        alpha = _sym_to_expr(alpha)
         # Preserve scalar provenance before promotion assigns a tensor dtype.
         original_inputs = inputs
         scalar_inputs = (
             {
-                index: _sym_to_expr(inp)
+                index: inp
                 for index, inp in enumerate(inputs)
                 if isinstance(inp, (int, float, sympy.Basic, *SymTypes))
             }
@@ -963,7 +987,7 @@ def make_pointwise(
             preserve_scalar_precision=preserve_scalar_precision,
         )
         if allow_alpha:
-            if alpha is not None and alpha != 1:
+            if alpha is not None and not statically_known_true(alpha == 1):
                 # Use FMA for add-with-alpha on Triton GPU floating-point.
                 # Eager CUDA/ROCm computes a + alpha * b as fma(b, alpha, a).
                 if use_fma_for_alpha and isinstance(inputs[0], IRNode):
@@ -1040,8 +1064,8 @@ def make_pointwise(
                         # Eager converts these arithmetic scalars directly to FP32.
                         # Bypass the promoted loader and tensor input-rounding casts.
                         scalar = scalar_inputs[inp_index]
-                        if isinstance(scalar, sympy.Basic):
-                            out = ops.index_expr(scalar, torch.float32)
+                        if isinstance(scalar, (sympy.Basic, *SymTypes)):
+                            out = ops.index_expr(_sym_to_expr(scalar), torch.float32)
                         else:
                             out = ops.constant(scalar, torch.float32)
                     else:
@@ -1548,11 +1572,6 @@ def broadcast_tensors(*inputs):
     target: list[sympy.Expr] = functools.reduce(
         broadcast_symbolic_shapes, (x.get_size() for x in inputs), ()
     )
-    return _expand_to(inputs, target)
-
-
-def _expand_to(inputs, target):
-    target = tuple(target)
     outputs = []
     for x in inputs:
         if (sizes := tuple(x.get_size())) == target:
@@ -1564,6 +1583,24 @@ def _expand_to(inputs, target):
             for a, b in zip(sizes, target)
         ):
             x = expand(x, target)
+        outputs.append(x)
+    return outputs
+
+
+# TODO: temporary; use broadcast_tensors once get_size() returns SymInts.
+def _expand_to_symint_shape(tensors, shapes, target):
+    """Like broadcast_tensors, but compares the SymInt shapes from the FX graph."""
+    sizes = [_sym_to_expr(s) for s in target]
+    outputs = []
+    for x, shape in zip(tensors, shapes):
+        # Compare exprs as `==` on SymInts would guard.
+        if [_sym_to_expr(s) for s in shape] == sizes:
+            pass
+        elif len(shape) != len(target) or any(
+            guard_or_false(a == 1) != guard_or_false(b == 1)
+            for a, b in zip(shape, target)
+        ):
+            x = expand(x, sizes)
         outputs.append(x)
     return outputs
 
