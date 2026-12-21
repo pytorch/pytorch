@@ -145,7 +145,7 @@ def _run_decompose_k_case(self, device, *, backend, meta_ws, config_index, dtype
         self.assertIn(f"TWO_CTAS : tl.constexpr = {two_ctas}", source)
 
 
-class TestSubgraphChoice(TestCase):
+class TestSubgraphChoiceAccelerator(TestCase):
     hw_classification = HardwareClassification.ACCELERATOR
 
     @dtypes(torch.bfloat16, torch.float32)
@@ -240,12 +240,12 @@ class TestSubgraphChoice(TestCase):
 
 
 instantiate_device_type_tests(
-    TestSubgraphChoice, globals(), except_for="cpu", allow_xpu=True
+    TestSubgraphChoiceAccelerator, globals(), except_for="cpu", allow_xpu=True
 )
 
 
 @instantiate_parametrized_tests
-class TestSubgraphChoiceCUDAOnly(TestCase):
+class TestSubgraphChoice(TestCase):
     """The Triton half of decompose-K runs the Blackwell-only Triton partial BMM."""
 
     hw_classification = HardwareClassification.CUDA
