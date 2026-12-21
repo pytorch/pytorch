@@ -1,5 +1,6 @@
 # mypy: allow-untyped-defs
 import base64
+import builtins
 import copy
 import copyreg
 import dataclasses
@@ -196,7 +197,11 @@ _SYM_OPS = {
     operator.gt,
     operator.neg,
     operator.pos,
+    operator.abs,
     math.trunc,
+    math.floor,
+    math.ceil,
+    builtins.round,
     torch.sym_not,
     operator.mul,
     operator.add,
@@ -210,6 +215,7 @@ _SYM_OPS = {
     torch.sym_max,
     torch.sym_min,
     torch.sym_sqrt,
+    torch.sym_sum,
     operator.truediv,
     operator.and_,
     operator.or_,
@@ -1183,7 +1189,15 @@ class GraphModuleSerializer(metaclass=Final):
         else:
             if op not in _SYM_OPS:
                 raise AssertionError(f"op {op} is not in _SYM_OPS")
-            args_names = list(inspect.signature(op).parameters.keys())
+            params = list(inspect.signature(op).parameters.values())
+            args_names = [p.name for p in params]
+            # A varargs op such as sym_sum(*args) gets one input per positional arg.
+            if params and params[-1].kind == inspect.Parameter.VAR_POSITIONAL:
+                args_names += [params[-1].name] * (len(args) - len(params))
+            if len(args) > len(args_names):
+                raise AssertionError(
+                    f"op {op} got {len(args)} args but its signature takes {len(args_names)}"
+                )
         serialized_args = []
         for args_name, arg in zip(args_names, args):
             serialized_args.append(
@@ -2390,6 +2404,10 @@ class GraphModuleDeserializer(metaclass=Final):
         elif serialized_target.startswith("math"):
             module = math  # type: ignore[misc]
             serialized_target_names = serialized_target.split(".")[1:]
+        elif serialized_target.startswith("builtins."):
+            name = serialized_target.removeprefix("builtins.")
+            fn = getattr(builtins, name, None)
+            return fn if callable(fn) and fn in _SYM_OPS else serialized_target
         elif serialized_target.startswith("#"):
             return self.deserialize_extension_operator(serialized_target)
         else:  # TODO(zhxchen17) Don't catch all here.
