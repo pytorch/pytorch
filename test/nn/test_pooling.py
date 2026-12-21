@@ -731,9 +731,9 @@ class TestPoolingNNDevice(NNTestCase):
             subtest(torch.nn.AdaptiveAvgPool2d((4, 4)), name="adaptive_avg"),
         ],
     )
-    @dtypes(torch.half, torch.bfloat16, torch.float, torch.double)
+    @dtypes(*floating_types_and(torch.half, torch.bfloat16))
     def test_avg_pooling_nhwc_expanded_grad(self, device, dtype, pool):
-        input = torch.randn(4, 8, 8, 8, dtype=dtype).to(device)
+        input = make_tensor(4, 8, 8, 8, dtype=dtype, device=device)
         input = input.contiguous(memory_format=torch.channels_last).requires_grad_()
         out = pool(input)
         out.sum().backward()
@@ -743,6 +743,7 @@ class TestPoolingNNDevice(NNTestCase):
         ref_out.sum().backward()
 
         self.assertEqual(input.grad, ref_input.grad)
+        self.assertTrue(input.grad.is_contiguous(memory_format=torch.channels_last))
 
     @onlyAccelerator
     @largeTensorTest("12GB")
