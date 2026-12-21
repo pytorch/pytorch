@@ -10,7 +10,7 @@
 #include <torch/headeronly/cpu/vec/vec128/vec128_uint_aarch64.h>
 #include <torch/headeronly/cpu/vec/vec_base.h>
 
-namespace at::vec {
+HIDDEN_NAMESPACE_BEGIN(at, vec)
 // See Note [CPU_CAPABILITY namespace]
 inline namespace CPU_CAPABILITY {
 #if (defined(__aarch64__) && !defined(CPU_CAPABILITY_SVE256))
@@ -93,4 +93,4 @@ CAST_BF16_TEMPLATE(torch::headeronly::Half, f16)
 
 #endif // defined(__aarch64__) && !defined(CPU_CAPABILITY_SVE256)
 } // namespace CPU_CAPABILITY
-} // namespace at::vec
+HIDDEN_NAMESPACE_END(at, vec)

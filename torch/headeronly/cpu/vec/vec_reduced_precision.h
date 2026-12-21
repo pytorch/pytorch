@@ -7,7 +7,7 @@
 #endif
 #include <torch/headeronly/cpu/vec/vec_convert.h>
 
-namespace at::vec {
+HIDDEN_NAMESPACE_BEGIN(at, vec)
 
 // Vector conversion between float and bfloat16/half
 template <>
@@ -39,4 +39,4 @@ inline Vectorized<torch::headeronly::Half> convert_from_float<
   return convert_float_half(a, b);
 }
 
-} // namespace at::vec
+HIDDEN_NAMESPACE_END(at, vec)

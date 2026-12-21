@@ -4,7 +4,8 @@
 #include <torch/headeronly/cpu/vec/vec512/vec512_float.h>
 
 #if defined(CPU_CAPABILITY_AVX512)
-namespace at::vec::inline CPU_CAPABILITY {
+HIDDEN_NAMESPACE_BEGIN(at, vec)
+inline namespace CPU_CAPABILITY {
 
 // TODO: rewrite with ATEN vectorized (need to add unpack and shuffle)
 // Used by Inductor CPP codegen for micro gemm
@@ -167,5 +168,6 @@ inline void transpose_mxn(
   transpose_mxn<float>(src, ld_src, dst, ld_dst, M, N);
 }
 
-} // namespace at::vec::inline CPU_CAPABILITY
+} // namespace CPU_CAPABILITY
+HIDDEN_NAMESPACE_END(at, vec)
 #endif

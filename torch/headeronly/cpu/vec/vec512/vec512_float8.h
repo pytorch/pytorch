@@ -11,7 +11,7 @@
 #include <sleef.h>
 #endif
 
-namespace at::vec {
+HIDDEN_NAMESPACE_BEGIN(at, vec)
 // See Note [CPU_CAPABILITY namespace]
 inline namespace CPU_CAPABILITY {
 
@@ -718,7 +718,7 @@ inline Vectorized<torch::headeronly::Float8_e5m2> Vectorized<
 #endif
 
 } // namespace CPU_CAPABILITY
-} // namespace at::vec
+HIDDEN_NAMESPACE_END(at, vec)
 
 #if defined(CPU_CAPABILITY_AVX512) && !defined(_MSC_VER)
 HIDDEN_NAMESPACE_BEGIN(torch, headeronly, vec)

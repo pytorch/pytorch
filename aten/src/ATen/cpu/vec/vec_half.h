@@ -5,7 +5,7 @@
 
 #include <torch/headeronly/cpu/vec/vec_half.h>
 
-namespace at::vec {
+HIDDEN_NAMESPACE_BEGIN(at, vec)
 // See Note [CPU_CAPABILITY namespace]
 inline namespace CPU_CAPABILITY {
 
@@ -115,4 +115,4 @@ static inline void pack_vnni2(
 }
 
 } // namespace CPU_CAPABILITY
-} // namespace at::vec
+HIDDEN_NAMESPACE_END(at, vec)

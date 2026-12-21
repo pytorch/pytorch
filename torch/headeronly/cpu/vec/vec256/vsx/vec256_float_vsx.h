@@ -4,8 +4,7 @@
 #include <torch/headeronly/cpu/vec/intrinsics.h>
 #include <torch/headeronly/cpu/vec/vec256/vsx/vsx_helpers.h>
 #include <torch/headeronly/cpu/vec/vec_base.h>
-namespace at {
-namespace vec {
+HIDDEN_NAMESPACE_BEGIN(at, vec)
 // See Note [CPU_CAPABILITY namespace]
 
 inline namespace CPU_CAPABILITY {
@@ -550,5 +549,4 @@ operator^(const Vectorized<float>& a, const Vectorized<float>& b) {
 }
 
 } // namespace CPU_CAPABILITY
-} // namespace vec
-} // namespace at
+HIDDEN_NAMESPACE_END(at, vec)

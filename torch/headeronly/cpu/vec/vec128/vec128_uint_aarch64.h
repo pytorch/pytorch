@@ -5,7 +5,7 @@
 #include <torch/headeronly/macros/Macros.h>
 #include <torch/headeronly/util/irange.h>
 
-namespace at::vec {
+HIDDEN_NAMESPACE_BEGIN(at, vec)
 // Note [CPU_CAPABILITY namespace]
 // ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 // This header, and all of its subheaders, will be compiled with
@@ -375,4 +375,4 @@ Vectorized<uint8_t> inline clamp_min(
 }
 
 } // namespace CPU_CAPABILITY
-} // namespace at::vec
+HIDDEN_NAMESPACE_END(at, vec)

@@ -3,7 +3,7 @@
 #include <torch/headeronly/cpu/vec/vec_convert.h>
 #include <torch/headeronly/util/bit_cast.h>
 
-namespace at::vec {
+HIDDEN_NAMESPACE_BEGIN(at, vec)
 inline namespace CPU_CAPABILITY {
 #if defined(__aarch64__)
 
@@ -552,4 +552,4 @@ struct VecConvert<torch::headeronly::Half, 1, float, 2> {
 #endif // !defined(CPU_CAPABILITY_SVE256)
 #endif // defined(__aarch64__)
 } // namespace CPU_CAPABILITY
-} // namespace at::vec
+HIDDEN_NAMESPACE_END(at, vec)
