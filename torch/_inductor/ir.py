@@ -12531,8 +12531,8 @@ class Switch(ExternKernel):
                     f"The outputs of the {branch.name} subgraph of {op_name} are aliased: {b_outputs}"
                 )
 
-        # All branches must produce structurally equivalent outputs (same count,
-        # device, dtype, and layout offset).
+        # Layout offsets are relative to each branch's own buffers. A fallback
+        # can return a view directly while another branch builds it with a slice.
         ref_outputs = branch_outputs[0]
         for b_outputs in branch_outputs[1:]:
             if len(ref_outputs) != len(b_outputs):
@@ -12541,8 +12541,6 @@ class Switch(ExternKernel):
                 if r_o.get_device() != b_o.get_device():
                     raise AssertionError((i, r_o, b_o))
                 if r_o.get_dtype() != b_o.get_dtype():
-                    raise AssertionError((i, r_o, b_o))
-                if r_o.get_layout().offset != b_o.get_layout().offset:
                     raise AssertionError((i, r_o, b_o))
 
         # Determine device from operands and predicate

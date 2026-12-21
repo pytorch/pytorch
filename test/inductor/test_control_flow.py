@@ -1006,6 +1006,22 @@ class CondTests(TestCase):
             dynamic=dynamic,
         )
 
+    @unittest.skipUnless(HAS_CPU, "requires CPU codegen")
+    def test_cond_fallback_view_offset(self):
+        # Both branches have storage offset 10. The dtype view is a fallback,
+        # so only the slice after it has a nonzero Inductor layout offset.
+        def fn(pred, x):
+            def true_fn(a):
+                return (a + 1)[1:].view(torch.int16)
+
+            def false_fn(a):
+                return (a - 1).view(torch.int16)[1:]
+
+            return torch.cond(pred, true_fn, false_fn, (x,)) * 2
+
+        x = torch.randint(0, 32, (9, 5), dtype=torch.int32)
+        self._run_test(fn, (x,), device="cpu")
+
 
 class WhileLoopModels:
     class Simple(torch.nn.Module):
