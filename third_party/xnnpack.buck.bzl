@@ -77,7 +77,20 @@ AMD64_ASM_COMPILER_FLAGS = [
 # Note that the file path is relative to the BUCK file that called from, not to this bzl file.
 # So for fbsource build it points to xplat/third-party/XNNPACK/XNNPACK,
 # and for OSS it points to pytorch/third_party/XNNPACK
-def define_xnnpack(third_party, labels = [], XNNPACK_WINDOWS_AVX512F_ENABLED = False):
+# Under `cap_constraint`, a constraint value, `disabled` replaces `enabled`: the
+# x86 dispatch then picks no kernel above AVX2.
+def _above_avx2_x86_kernels(cap_constraint, enabled, disabled):
+    if cap_constraint == None:
+        return enabled
+    return select({
+        "DEFAULT": enabled,
+        cap_constraint: disabled,
+    })
+
+# X86_KERNEL_CAP_CONSTRAINT: a constraint value under which the x86 dispatch
+# picks the same kernels on every host, none above AVX2, so results do not depend
+# on the host's AVX-512 support; for tests that compare results bit for bit.
+def define_xnnpack(third_party, labels = [], XNNPACK_WINDOWS_AVX512F_ENABLED = False, X86_KERNEL_CAP_CONSTRAINT = None):
     WINDOWS_FLAGS = [
         "/D__x86_64__",
         "/EHsc",
@@ -2185,9 +2198,15 @@ def define_xnnpack(third_party, labels = [], XNNPACK_WINDOWS_AVX512F_ENABLED = F
             "-DXNN_ENABLE_F16C=1",
             "-DXNN_ENABLE_FMA3=1",
             "-DXNN_ENABLE_AVX2=1",
+        ] + _above_avx2_x86_kernels(X86_KERNEL_CAP_CONSTRAINT, [
             "-DXNN_ENABLE_AVX512F=1",
             "-DXNN_ENABLE_AVX512SKX=1",
             "-DXNN_ENABLE_AVX512VBMI=1",
+        ], [
+            "-DXNN_ENABLE_AVX512F=0",
+            "-DXNN_ENABLE_AVX512SKX=0",
+            "-DXNN_ENABLE_AVX512VBMI=0",
+        ]) + [
             "-DXNN_ENABLE_AVX512AMX=0",
             "-DXNN_ENABLE_AVX256SKX=0",
             "-DXNN_ENABLE_AVX256VNNI=0",
@@ -2196,7 +2215,7 @@ def define_xnnpack(third_party, labels = [], XNNPACK_WINDOWS_AVX512F_ENABLED = F
             "-DXNN_ENABLE_AVX512BF16=0",
             "-DXNN_ENABLE_AVXVNNI=0",
             "-DXNN_ENABLE_AVXVNNIINT8=0",
-        ] + (select({
+        ] + _above_avx2_x86_kernels(X86_KERNEL_CAP_CONSTRAINT, (select({
             "DEFAULT": [
                 "-DXNN_ENABLE_AVX512VNNI=1",
                 "-DXNN_ENABLE_AVX512VNNIGFNI=0",
@@ -2209,6 +2228,9 @@ def define_xnnpack(third_party, labels = [], XNNPACK_WINDOWS_AVX512F_ENABLED = F
         }) if XNNPACK_WINDOWS_AVX512F_ENABLED else [
             "-DXNN_ENABLE_AVX512VNNI=1",
             "-DXNN_ENABLE_AVX512VNNIGFNI=1",
+        ]), [
+            "-DXNN_ENABLE_AVX512VNNI=0",
+            "-DXNN_ENABLE_AVX512VNNIGFNI=0",
         ]),
         exported_preprocessor_flags = [
             # XNNPACK dropped the JIT code-cache argument from its xnn_create_*
