@@ -1688,7 +1688,7 @@ class TritonTemplateKernel(TritonKernel):
             if isinstance(input_node.layout, ir.FlexibleLayout):
                 # This will set a layout constraint on the template
                 self.get_stride_and_maybe_freeze_layout(input_node)
-                with patch.object(ir.FlexibleLayout, "allow_indexing", True):
+                with ir.allow_layout_analysis():
                     output_index = input_node.make_indexer()(index_symbols)
             else:
                 output_index = input_node.make_indexer()(index_symbols)

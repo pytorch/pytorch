@@ -1252,7 +1252,7 @@ class Loops(IRNode):
         with (
             collect_compute_nodes(sink),
             V.set_ops_handler(V.MockHandler()),
-            patch.object(FlexibleLayout, "allow_indexing", True),
+            allow_layout_analysis(),
         ):
             self.inner_fn(*self.inner_fn_args())
         return sink
@@ -2487,7 +2487,7 @@ class Reduction(Loops):
             for fn in inner_fns:
                 fn(index, reindex(reduction_index))
 
-        with patch.object(FlexibleLayout, "allow_indexing", True):
+        with allow_layout_analysis():
             rw = dependencies.extract_read_writes(flat, ranges, [numel])
         var_ranges = rw.var_ranges or {}
         simplify = V.graph.sizevars.simplify_with_ranges
@@ -4700,7 +4700,7 @@ class View(GenericView):
         if is_storage_and_layout(x):
             return "view_copy"
         loader = x.make_loader()
-        with patch.object(FlexibleLayout, "allow_indexing", True):
+        with allow_layout_analysis():
             rw = dependencies.extract_read_writes(
                 lambda index: loader(reindex(index)), new_size
             )
@@ -4781,7 +4781,7 @@ class View(GenericView):
         """
         node = V.graph.current_node
         fuses = node is not None and len(node.users) > 1
-        with patch.object(FlexibleLayout, "allow_indexing", True):
+        with allow_layout_analysis():
             rw = dependencies.extract_read_writes(x.make_loader(), x.get_size())
         var_ranges = rw.var_ranges or {}
         sizevars = V.graph.sizevars
@@ -4985,13 +4985,13 @@ class ReinterpretView(BaseView):
         # reordered or padded at freeze time (e.g. comprehensive padding),
         # which would silently invalidate this view. See #192575.
         base_layout = self.data.maybe_get_layout()
-        if config.strict_flexible_layout_strides and isinstance(
+        if config.test_configs.strict_flexible_layout_strides and isinstance(
             base_layout, FlexibleLayout
         ):
             raise AssertionError(
                 f"ReinterpretView created over a flexible layout: {base_layout}. "
                 "Freeze the base first, e.g. via as_storage_and_layout(x). "
-                "(Strict mode: config.strict_flexible_layout_strides.)"
+                "(Strict mode: config.test_configs.strict_flexible_layout_strides.)"
             )
 
     def __str__(self) -> str:
@@ -5655,7 +5655,7 @@ class Layout(OutputSpec):
             self.device,
             self.dtype,
             self.size,
-            self._stride,
+            self.stride_hint(),
             self.offset,
             self.is_pinned,
         )
@@ -5706,10 +5706,9 @@ class FlexibleLayout(Layout):
     Assumption: layout change should NOT add or remove free symbols
     """
 
+    # Permit indexing and reading provisional strides without freezing or
+    # erroring; only set within analysis extents (see allow_layout_analysis).
     allow_indexing = False
-    # Permit reading provisional strides without freezing or erroring; only
-    # set within analysis extents (see allow_layout_analysis).
-    allow_stride_reads = False
 
     def stride_hint(self) -> Sequence[Expr]:
         return self._stride
@@ -5823,8 +5822,8 @@ class FlexibleLayout(Layout):
         # 0-dim layouts have no strides that freezing could change, so reading
         # them is always safe (e.g. scalar carried inputs of while_loop).
         if (
-            config.strict_flexible_layout_strides
-            and not FlexibleLayout.allow_stride_reads
+            config.test_configs.strict_flexible_layout_strides
+            and not FlexibleLayout.allow_indexing
             and len(self._stride) > 0
         ):
             raise AssertionError(
@@ -5834,7 +5833,7 @@ class FlexibleLayout(Layout):
                 "causes silent wrong results. Freeze first via "
                 "as_storage_and_layout(x), or use stride_hint() in heuristics "
                 "that tolerate stale values. (Strict mode: "
-                "config.strict_flexible_layout_strides.)"
+                "config.test_configs.strict_flexible_layout_strides.)"
             )
         return self._stride
 
@@ -5956,15 +5955,15 @@ def allow_layout_analysis() -> Iterator[None]:
     Context for analysis extents (op counting, dep extraction, constant
     evaluation) that trace loop bodies without persisting anything: permits
     indexing and provisional stride reads on FlexibleLayouts, without
-    freezing them. The flags are separate so tests can, e.g., combine
-    allow_stride_reads with a patched _stride to evaluate a body against
-    hypothetical strides.
+    freezing them. Plain save/restore rather than patch.object: this wraps
+    hot paths such as get_reads.
     """
-    with (
-        patch.object(FlexibleLayout, "allow_indexing", True),
-        patch.object(FlexibleLayout, "allow_stride_reads", True),
-    ):
+    prior = FlexibleLayout.allow_indexing
+    FlexibleLayout.allow_indexing = True
+    try:
         yield
+    finally:
+        FlexibleLayout.allow_indexing = prior
 
 
 class NonOwningLayout(Layout):
@@ -6139,7 +6138,7 @@ class MutationLayoutSHOULDREMOVE(Layout):
         name = dst.get_name()
         if name not in node.get_read_names():
             return True
-        with patch.object(FlexibleLayout, "allow_indexing", True):
+        with allow_layout_analysis():
             loader, indexer = node.make_loader(), dst.make_indexer()
 
             def body(index: Sequence[Expr]) -> None:
