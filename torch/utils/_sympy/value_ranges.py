@@ -1333,7 +1333,10 @@ def bound_sympy(
         ranges,
         expr,
         missing_handler=_default_symbol_range,
-        # Bounds depend on this call's ranges. Custom mappings may have
-        # observable lookups, so preserve their original traversal.
+        # With a plain dict, compute each distinct compound expression's bounds
+        # once per call. The same expression can have different bounds across calls.
+        # Other mappings may return different values on successive lookups or
+        # have side effects, so we still evaluate shared subexpressions once per
+        # path through the expression graph. The number of paths can be exponential.
         _memo={} if type(ranges) is dict else None,
     )
