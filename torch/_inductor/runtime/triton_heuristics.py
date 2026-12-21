@@ -53,6 +53,7 @@ from ..utils import (
     GPU_KERNEL_BIN_EXTS,
     prefix_is_reduction,
     sanitize_constexpr_for_repr,
+    strict_libdevice_supported,
     TMA_ALIGNMENT,
     triton_version_uses_attrs_dict,
     XPU_KERNEL_FORMAT,
@@ -1740,6 +1741,10 @@ class CachingAutotuner(KernelInterface):
             )
             if compile_meta.get("disable_ftz", False):
                 options["enable_reflect_ftz"] = False
+            if compile_meta.get("strict_pointwise") and strict_libdevice_supported():
+                options["enable_precise_libdevice"] = True
+                options["enable_libdevice_fp64_fusion"] = True
+                options["libdevice_fp64_fusion_roots"] = ("__nv_pow",)
             for k in forwarded_cuda_compile_options():
                 if v := getattr(cfg, k, None):
                     options[k] = v

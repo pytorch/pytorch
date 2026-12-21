@@ -857,6 +857,16 @@ def joint_graph_passes(
         graph.recompile()
 
     if config.strict_pointwise:
+        from torch._functorch.partitioners import (
+            _has_tag_is_backward,
+            _has_tag_must_be_in_backward,
+        )
+        from torch.fx.experimental.proxy_tensor import (
+            _original_aten_mutation_storages,
+            _original_mutation_destination,
+        )
+        from torch.utils.checkpoint import CheckpointPolicy
+
         from ..fx_utils import get_node_storage, get_storage
 
         input_storages = OrderedSet(
@@ -866,6 +876,42 @@ def joint_graph_passes(
                 if node.op == "placeholder"
             ]
         )
+
+        # Snapshots before a later native write cannot be rematerialized in backward.
+        mutated_native_storages = _original_aten_mutation_storages(graph.graph)
+        nodes = list(graph.graph.nodes)
+        last_native_write: dict[int, int] = {}
+        for index, node in enumerate(nodes):
+            mutation = node.meta.get("original_aten_mutation")
+            if (
+                isinstance(mutation, tuple)
+                and isinstance(mutation[0], torch.Tensor)
+                and get_storage(mutation[0]) in mutated_native_storages
+            ):
+                last_native_write[get_storage(mutation[0])] = index
+        for index, node in enumerate(nodes):
+            value = node.meta.get("val")
+            if (
+                node.op != "call_function"
+                or not isinstance(value, torch.Tensor)
+                or _has_tag_is_backward(node)
+                or _has_tag_must_be_in_backward(node)
+            ):
+                continue
+            for source in node.all_input_nodes:
+                source_value = source.meta.get("val")
+                if not isinstance(source_value, torch.Tensor) or get_storage(
+                    value
+                ) == get_storage(source_value):
+                    continue
+                native_source = _original_mutation_destination(
+                    source_value, node=source
+                )
+                if isinstance(
+                    native_source, torch.Tensor
+                ) and index < last_native_write.get(get_storage(native_source), -1):
+                    node.meta["recompute"] = CheckpointPolicy.MUST_SAVE
+                    break
 
         # Retain caller ownership for native in-place multiplication.
         for node in graph.graph.nodes:

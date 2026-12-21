@@ -5425,6 +5425,25 @@ def is_strict_cuda_triton(device: torch.device | None = None) -> bool:
     return device.type == "cuda"
 
 
+def strict_libdevice_supported() -> bool:
+    """Whether Triton's CUDA backend has the libdevice options strict numerics requests.
+
+    They make libdevice's float sqrt correctly rounded and allow FMA contraction
+    inside float64 ``__nv_pow``, as nvcc does for eager CUDA kernels. Without
+    them, strict kernels that reach those cases may differ from eager.
+    """
+    from triton.backends.nvidia.compiler import CUDAOptions
+
+    return all(
+        hasattr(CUDAOptions, name)
+        for name in (
+            "enable_precise_libdevice",
+            "enable_libdevice_fp64_fusion",
+            "libdevice_fp64_fusion_roots",
+        )
+    )
+
+
 def device_supports_fp64(device: torch.device | None) -> bool:
     """Check if the given device supports float64."""
     if device is not None and device.type == "xpu":
