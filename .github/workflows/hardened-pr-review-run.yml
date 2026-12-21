@@ -1048,8 +1048,8 @@ jobs:
         env:
           # Sub-agents run on the review model, even when a spawn asks for
           # another: without FORCE an explicit `model: haiku` wins over
-          # CLAUDE_CODE_SUBAGENT_MODEL (checked on Claude Code 2.1.280). One
-          # model also keeps emit_row.py's single `model` column true.
+          # CLAUDE_CODE_SUBAGENT_MODEL. One model also keeps emit_row.py's
+          # single `model` column true.
           CLAUDE_CODE_SUBAGENT_MODEL: ${{ env.REVIEW_MODEL }}
           CLAUDE_CODE_SUBAGENT_MODEL_FORCE: "1"
           # Sub-agents must finish inside the reviewer's turn. A backgrounded
