@@ -4558,16 +4558,9 @@ class View(GenericView):
                 x, new_size, FlexibleLayout.contiguous_strides(new_size)
             )
 
-        if 0 in new_size:
-
-            def fake_reindex(index: Any) -> tuple[int, ...]:
-                return tuple([0] * len(old_size))
-
-            return cls(data=x, size=list(new_size), reindex=fake_reindex)
-
         # TODO: a new class for FixedTransferLayout that output layout is constrained by input layout
-        elif is_contiguous:
-            # Input is contiguous, output can use contiguous strides
+        if 0 in new_size or is_contiguous:
+            # Empty reshapes also need valid strides for subsequent dtype views.
             return create_reinterpret_view(
                 x, new_size, FlexibleLayout.contiguous_strides(new_size)
             )
@@ -6081,6 +6074,25 @@ class MutationLayoutSHOULDREMOVE(Layout):
                 src.realize()
                 unsafe_alias = False
 
+        destination_layout = cls(dst)
+        physical_dtype = destination_layout.get_buffer().get_dtype()
+        if (
+            dst.get_dtype() != physical_dtype
+            and src.get_dtype() == dst.get_dtype()
+            and src.get_dtype().itemsize == physical_dtype.itemsize
+        ):
+            loader = src.make_loader()
+            source_dtype = src.get_dtype()
+            src = Pointwise.create(
+                device=src.get_device(),
+                dtype=physical_dtype,
+                ranges=src.get_size(),
+                inner_fn=lambda index: ops.to_dtype_bitcast(
+                    loader(index), physical_dtype, source_dtype
+                ),
+            )
+            unsafe_alias = False
+
         if not unsafe_alias:
             node = Pointwise.create(
                 device=src.get_device(),
@@ -6098,11 +6110,11 @@ class MutationLayoutSHOULDREMOVE(Layout):
             src = node.data
 
         src.realize()
-        if not hasattr(src, "data"):
+        if not isinstance(src, StorageBox) or not isinstance(src.data, Buffer):
             raise AssertionError(src)
         if not isinstance(src.data.layout, FlexibleLayout):
             raise AssertionError(type(src.data.layout))
-        src.data.layout = MutationLayoutSHOULDREMOVE(dst)
+        src.data.layout = destination_layout
         return src.data
 
     def as_fixed(self) -> Self:  # type: ignore[override]
@@ -8821,6 +8833,9 @@ class ExternKernel(InputsKernel):
                 if sizevars.statically_known_equals(exact_strides[i], 0)
                 and sizevars.statically_known_geq(x.get_size()[i], 2)
             ]
+
+            if expanded_dims and not isinstance(x, TensorBox):
+                x = TensorBox(x)
 
             for dim in expanded_dims:
                 x = torch._inductor.lowering.slice_(x, dim, 0, 1)

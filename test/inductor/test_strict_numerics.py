@@ -1297,6 +1297,10 @@ STRICT_CASES += [
 ]
 
 
+def _randn(p, *shape):
+    return torch.randn(*shape, device=p.device, dtype=p.dtype)
+
+
 def _double_narrow_midpoints(p):
     values = (
         torch.arange(0, 65536, device=p.device, dtype=torch.int32)
@@ -1307,6 +1311,19 @@ def _double_narrow_midpoints(p):
     finite = torch.isfinite(values) & torch.isfinite(following)
     midpoint = (values[finite].to(p.dtype) + following[finite].to(p.dtype)) / 2
     return (neighbors(midpoint, p.dtype),)
+
+
+def _dtype_view_copy(p, x, values):
+    result = x.clone()
+    result.view(values.dtype).copy_(values)
+    return result + x, result
+
+
+def _dtype_view_copy_inputs(p):
+    x = _randn(p, 8, 34)
+    if p.strided:
+        x = x[:, 1::2]
+    return x, torch.randn_like(x).view(_BIT_VIEW[p.dtype])
 
 
 def _mm_edge_inputs(p):
@@ -1344,6 +1361,14 @@ STRICT_CASES += [
         _double_narrow_midpoints,
         dtypes=(torch.float64,),
         grid={"target": HALF_DTYPES},
+    ),
+    Case(
+        "generated_dtype_view_copy",
+        _dtype_view_copy,
+        _dtype_view_copy_inputs,
+        dtypes=(torch.float32, torch.float64),
+        grid={"numerics": STRICT_MODES, "strided": (False, True)},
+        check={"not_code": (".copy_(",)},
     ),
     Case(
         "mm_single_term_edges",
