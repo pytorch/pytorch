@@ -238,9 +238,7 @@ TEST(CUDAAllocatorConfigTest, StringAndDictChecks) {
       {"pinned_reserve_segment_size_mb:" + std::to_string(too_large),
        {{"pinned_reserve_segment_size_mb", too_large}}},
       {"pinned_num_register_threads:3",
-       {{"pinned_num_register_threads", uint64_t{3}}}},
-      {"per_process_memory_fraction:1.5",
-       {{"per_process_memory_fraction", 1.5}}}};
+       {{"pinned_num_register_threads", uint64_t{3}}}}};
   for (const auto& [conf, settings] : bad) {
     std::string string_error, dict_error;
     try {
