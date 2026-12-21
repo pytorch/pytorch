@@ -686,13 +686,7 @@ class CppWrapperCpuArrayRef(CppWrapperCpu):
                         f"thread_local RAIIAtenTensorHandle {cached_output_name};"
                     )
                     if is_constant_buffer:
-                        # NOTE(return_constant): In some rare cases where we return
-                        # a constant, we have to return a copy of this constant,
-                        # because (1) constants are not owned by the Model instance
-                        # (2) constants remain the same cross inference runs,
-                        # assuming they are not updated at runtime Basically, we
-                        # cannot release or transfer the ownership of any original
-                        # constant to the user.
+                        # See NOTE(return_constant) in output_aliases_constant.
                         #
                         # NOTE(arrayref_constant_output): unlike the output_handles
                         # path below, this copy is a dense aoti_torch_clone, not
@@ -731,9 +725,10 @@ class CppWrapperCpuArrayRef(CppWrapperCpu):
                     )
                 else:
                     if is_constant_buffer:
-                        # See NOTE(return_constant) above. A constant-folding output
-                        # can be a non-dense view that kernels were compiled
-                        # against, so the clone must keep its strides.
+                        # See NOTE(return_constant) in output_aliases_constant.
+                        # A constant-folding output can be a non-dense view that
+                        # kernels were compiled against, so the clone must keep
+                        # its strides.
                         self.wrapper_call.writeline(
                             "AOTI_TORCH_ERROR_CODE_CHECK("
                             f"aoti_torch_clone_preserve_strides({output}, &output_handles[{idx}]));"

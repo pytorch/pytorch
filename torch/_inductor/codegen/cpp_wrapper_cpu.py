@@ -1784,19 +1784,33 @@ class CppWrapperCpu(PythonWrapperCodegen):
 
     @staticmethod
     def output_aliases_constant(output: str, output_buffer: ir.IRNode) -> bool:
-        def aliases_constant(name: str) -> bool:
-            if name in V.graph.constants:
-                return True
-            # IR views of a constant already resolve to its name, but fallback
-            # view ops (e.g. under fallback_by_default) alias their input
-            # without an IR view in between.
-            buf = V.graph.try_get_buffer(name)
-            return isinstance(buf, ir.Buffer) and any(
-                map(aliases_constant, buf.get_inputs_that_alias_output())
-            )
-
+        # NOTE(return_constant): When an output is or aliases a model constant,
+        # we must return a clone rather than releasing the handle, because
+        # constants are owned by the Model instance and reused across runs.
+        #
+        # IR views of a constant already resolve to its name, but fallback view
+        # ops (e.g. under fallback_by_default) alias their input without an IR
+        # view in between. Unlike borrow_escaping_buffers, this only follows
+        # direct alias edges (get_inputs_that_alias_output) so constants passed
+        # to non-aliasing subgraphs are not needlessly cloned.
+        if output in V.graph.constants:
+            return True
         name = output_buffer.maybe_get_name()
-        return output in V.graph.constants or bool(name and aliases_constant(name))
+        if not name:
+            return False
+        seen: OrderedSet[str] = OrderedSet()
+        pending = [name]
+        while pending:
+            cur = pending.pop()
+            if cur in seen:
+                continue
+            seen.add(cur)
+            if cur in V.graph.constants:
+                return True
+            buf = V.graph.try_get_buffer(cur)
+            if isinstance(buf, ir.Buffer):
+                pending.extend(buf.get_inputs_that_alias_output())
+        return False
 
     def generate_return(self, output_refs: list[str]):
         self._end_call_site_record()

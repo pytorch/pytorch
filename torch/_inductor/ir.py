@@ -10937,36 +10937,24 @@ class FallbackKernel(ExternKernelAlloc):
         kernel = self.op_overload
         if kernel is None:
             raise AssertionError("Expected kernel is not None")
-        if kernel.namespace == "aten":
-            # Aten Fallback Ops
+        if kernel.namespace in ("aten", "_quantized"):
             if not isinstance(kernel, torch._ops.OpOverload):
                 raise AssertionError(type(kernel))
-            if V.graph.cpp_wrapper:
-                device = self.get_device()
-                if self._uses_aot_proxy_executor(kernel, device):
-                    self.use_runtime_dispatch = True
-                    from torchgen.aoti.fallback_ops import inductor_fallback_ops
+        if V.graph.cpp_wrapper:
+            device = self.get_device()
+            self.use_runtime_dispatch = self._uses_aot_proxy_executor(kernel, device)
+            if self.use_runtime_dispatch and kernel.namespace == "aten":
+                from torchgen.aoti.fallback_ops import inductor_fallback_ops
 
-                    if get_aten_c_shim_ops(device) is inductor_fallback_ops:
-                        # C shim v2 is torchgen-ed, which should cover all aten ops.
-                        # If you do hit a missed op, please update fallback_ops.py.
-                        log.warning(
-                            "%s is missing a c-shim implementation, using proxy executor as fallback",
-                            kernel,
-                        )
-        elif kernel.namespace == "_quantized":
-            # Internal Quantized Fallback Ops
-            if not isinstance(kernel, torch._ops.OpOverload):
-                raise AssertionError(type(kernel))
-            self.use_runtime_dispatch = (
-                V.graph.cpp_wrapper and str(kernel) not in _QUANTIZED_OPS_WITH_C_SHIM
-            )
-        elif V.graph.cpp_wrapper:
-            # For non-aten OpOverload, i.e. custom ops
-            # If the op is in custom_ops_to_c_shims, generate direct function call
-            self.use_runtime_dispatch = (
-                kernel not in config.aot_inductor.custom_ops_to_c_shims
-            )
+                if get_aten_c_shim_ops(device) is inductor_fallback_ops:
+                    # C shim v2 is torchgen-ed, which should cover all aten ops.
+                    # If you do hit a missed op, please update fallback_ops.py.
+                    log.warning(
+                        "%s is missing a c-shim implementation, using proxy executor as fallback",
+                        kernel,
+                    )
+        else:
+            self.use_runtime_dispatch = False
 
         # Scalars the C-shim's double ABI cannot represent must use the proxy executor
         # instead; see _cshim_scalar_abi_forces_proxy.
@@ -11080,7 +11068,7 @@ class FallbackKernel(ExternKernelAlloc):
 
     @staticmethod
     def _uses_aot_proxy_executor(
-        kernel: torch._ops.OpOverload, device: torch.device | None
+        kernel: _OpOverloads, device: torch.device | None
     ) -> bool:
         # Share codegen's c-shim availability check: an op with no c-shim
         # is dispatched through the AOT ProxyExecutor, whose only runtime channels are an
