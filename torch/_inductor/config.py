@@ -2944,9 +2944,13 @@ class triton:
         == "1"
     )
     # Finalize the column sums of mix-order reductions with regular Inductor second
-    # stages (Scheduler.finalize_mix_order_reductions). A rollback switch: if False,
-    # every mix-order reduction keeps the ATen finalize of its partial sums from a
-    # workspace.
+    # stages (Scheduler.finalize_mix_order_reductions). For a column sum that
+    # Inductor did not split, such as one with 64 * num_SMs outputs or more, the pass
+    # also adds a first-stage node to the mix-order kernel and a second-stage
+    # kernel. A rollback switch: if False, every mix-order reduction keeps the ATen
+    # finalize of its partial sums from a workspace. It rolls back both kinds of
+    # column sums together: no switch turns off only the column sums that Inductor
+    # did not split.
     mix_order_reduction_finalize_pass = (
         os.environ.get("TORCHINDUCTOR_MIX_ORDER_REDUCTION_FINALIZE_PASS", "1") == "1"
     )
