@@ -582,6 +582,7 @@ class TestKernelGeneral(TestCase):
             block=block,
             uniform_tree=True,
         )
+        # Strides and offsets are runtime geometry, so both views share one kernel.
         self.assertEqual(op.cache_sig, plain.cache_sig)
         # The plan compiles the tree: count // block whole loads, plus a masked tail
         # load when count % block != 0.
