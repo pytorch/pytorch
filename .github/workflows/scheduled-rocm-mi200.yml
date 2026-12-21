@@ -29,3 +29,8 @@ jobs:
     if: github.repository_owner == 'pytorch'
     uses: ./.github/workflows/inductor-rocm-mi200.yml
     secrets: inherit
+
+  slow:
+    if: github.repository_owner == 'pytorch'
+    uses: ./.github/workflows/slow-rocm-mi200.yml
+    secrets: inherit

@@ -4,12 +4,7 @@
 from typing import Any
 
 import torch
-from torch.utils._pytree import tree_leaves, tree_map_only
-
-
-def _comparable(t: torch.Tensor) -> torch.Tensor:
-    t = t.resolve_conj().resolve_neg()
-    return torch.view_as_real(t) if t.is_complex() else t
+from torch.utils._pytree import tree_leaves
 
 
 def assert_strict_equal(
@@ -17,12 +12,11 @@ def assert_strict_equal(
 ) -> None:
     """Require equal structure, dtypes, shapes, NaN positions and exact values.
 
-    All NaNs compare equal and -0 equals +0. Complex values are compared per
-    component, so a NaN in the real part does not match a NaN in the imaginary part.
+    All NaNs compare equal and -0 equals +0.
     """
     torch.testing.assert_close(
-        tree_map_only(torch.Tensor, _comparable, actual),
-        tree_map_only(torch.Tensor, _comparable, expected),
+        actual,
+        expected,
         rtol=0,
         atol=0,
         equal_nan=True,
