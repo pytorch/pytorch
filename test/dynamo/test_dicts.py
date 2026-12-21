@@ -7,6 +7,7 @@ import inspect
 import itertools
 import operator
 import sys
+import threading
 import types
 import unittest
 import weakref
@@ -146,13 +147,50 @@ class DictTests(torch._dynamo.test_case.TestCase):
         self.assertEqual(torch.compile(fn, backend="eager")(x, mapping), expected)
         torch._dynamo.reset()
         Mapping.__iter__, mapping.calls = original_iter, 0
-        message = (
-            "iteration slot mutation"
-            if case == "pending"
-            else "Duplicate keyword mapping key"
-        )
-        with self.assertRaisesRegex(torch._dynamo.exc.Unsupported, message):
-            torch.compile(fn, backend="eager", fullgraph=True)(x, mapping)
+        compiled = torch.compile(fn, backend="eager", fullgraph=True)
+        if case == "pending":
+            message = "iteration slot mutation"
+            with self.assertRaisesRegex(torch._dynamo.exc.Unsupported, message):
+                compiled(x, mapping)
+        else:
+            self.assertEqual(compiled(x, mapping), expected)
+
+    def test_keyword_mapping_duplicate_key_type_error(self):
+        def target(**kwargs):
+            return kwargs
+
+        class C:
+            def method(self, **kwargs):
+                return kwargs
+
+        x, first, second = torch.ones(1), {"a": 1}, {"a": 2}
+        cases = {
+            "two_mappings": lambda: target(**first, **second),
+            "keyword_then_mapping": lambda: target(a=1, **second),
+            "method": lambda: C().method(**first, **second),
+            "builtin": lambda: dict(**first, **second),
+            "torch_function": lambda: torch.add(x, 1, **first, **second),
+            "non_str_key": lambda: target(**{1: 1}, **{1: 2}),
+        }
+        for name, case in cases.items():
+
+            def fn(x, case=case):
+                try:
+                    return case()
+                except TypeError as e:
+                    return str(e)
+
+            with self.subTest(name):
+                torch._dynamo.reset()
+                compiled = torch.compile(fn, backend="eager", fullgraph=True)
+                self.assertEqual(compiled(x), fn(x))
+
+        # The dict display merges with DICT_UPDATE, which lets later keys win.
+        def display(x):
+            return {**first, **second}
+
+        opt = torch.compile(display, backend="eager", fullgraph=True)
+        self.assertEqual(opt(x), {"a": 2})
 
     hw_classification = HardwareClassification.GENERIC
 
@@ -672,7 +710,10 @@ class DictTests(torch._dynamo.test_case.TestCase):
         )
 
     @parametrize("mapping_type", [dict, OrderedDict, defaultdict])
-    @parametrize("operation", ["contains", "items_contains", "get", "pop", "delitem"])
+    @parametrize(
+        "operation",
+        ["contains", "items_contains", "get", "pop", "delitem", "setdefault"],
+    )
     @parametrize("present", [False, True])
     def test_input_dict_lookup_comparison_count(self, mapping_type, operation, present):
         class Key:
@@ -711,6 +752,7 @@ class DictTests(torch._dynamo.test_case.TestCase):
             x, compiled_mapping, stored, probe
         )
         self.assertEqual(actual, expected)
+        self.assertEqual(len(compiled_mapping), len(eager_mapping))
 
     @parametrize("key", ["a", 3, (1, 2)])
     @parametrize("items_view", [False, True])
@@ -3112,6 +3154,31 @@ class DictTests(torch._dynamo.test_case.TestCase):
 
         opt_f = torch.compile(f, backend="eager", fullgraph=True)
         self.assertEqual(f(), opt_f())
+
+    @parametrize("op", ["or_", "and_", "xor", "sub"])
+    def test_dict_view_binop_keeps_cpython_operand_elements(self, op):
+        # True == 1, so the result's repr shows which operand each element came
+        # from. CPython seeds |, - and ^ from the left operand even when only
+        # the right one is a view, and & keeps the elements it iterates.
+        op = getattr(operator, op)
+
+        def f(x, input_keys):
+            d = {True: 0, 2: 1}
+            e = {1: 0, 3: 1}
+            results = [
+                op({1, 3}, d.keys()),
+                op(d.keys(), {1, 3}),
+                op([1, 3], d.keys()),
+                op(e.keys(), d.keys()),
+                op({(1, 0), 5}, d.items()),
+                op({1, 3}, input_keys),
+                op([1, 3], input_keys),
+            ]
+            return x + 1, [sorted(map(repr, r)) for r in results]
+
+        args = (torch.zeros(1), {True: 0, 2: 1}.keys())
+        opt_f = torch.compile(f, backend="eager", fullgraph=True)
+        self.assertEqual(f(*args), opt_f(*args))
 
     @parametrize("op", ["ior", "iand", "ixor", "isub"])
     def test_dict_keys_inplace_binop(self, op):
@@ -6056,6 +6123,110 @@ class DunderDictVariableTests(torch._dynamo.test_case.TestCase):
         f.d, f.e = 4, 5
         fn(f, x)
         self.assertEqual(cnts.frame_count, 1)
+
+    def test_dunder_dict_reconstruct_preserves_identity_across_graph_break(self):
+        class Foo:
+            def __init__(self, x):
+                self.x = x
+
+        @torch.compile(backend="eager")
+        def fn(x):
+            f = Foo(x + 1)
+            d = f.__dict__
+            torch._dynamo.graph_break()
+            d["k"] = 42
+            return f, d
+
+        x = torch.ones(2)
+        f, d = fn(x)
+        self.assertIs(d, f.__dict__)
+        self.assertEqual(f.k, 42)
+        self.assertEqual(f.x, x + 1)
+
+    def test_dunder_dict_reconstruct_nested_graph_break_cached_property(self):
+        # Mirrors Python 3.11's functools.cached_property.__get__, which holds
+        # `cache = instance.__dict__` across `with self.lock:` (a graph break).
+        class LockedCachedProperty:
+            def __init__(self, func):
+                self.func = func
+                self.attrname = None
+                self.lock = threading.RLock()
+
+            def __set_name__(self, owner, name):
+                self.attrname = name
+
+            def __get__(self, instance, owner=None):
+                if instance is None:
+                    return self
+                cache = instance.__dict__
+                val = cache.get(self.attrname)
+                if val is None:
+                    with self.lock:
+                        val = cache.get(self.attrname)
+                        if val is None:
+                            val = self.func(instance)
+                            cache[self.attrname] = val
+                return val
+
+        calls = 0
+
+        class Holder:
+            def __init__(self, x):
+                self.x = x
+
+            @LockedCachedProperty
+            def val(self):
+                nonlocal calls
+                calls += 1
+                return self.x * 2
+
+        @torch.compile(backend="eager")
+        def fn(x):
+            h = Holder(x + 1)
+            a = h.val
+            b = h.val
+            return a, b
+
+        x = torch.ones(2)
+        a, b = fn(x)
+        self.assertEqual(calls, 1)
+        self.assertIs(a, b)
+        self.assertEqual(a, (x + 1) * 2)
+
+    def test_dunder_dict_reconstruct_owner_only_reachable_via_dict(self):
+        class Foo:
+            def __init__(self, x):
+                self.x = x
+
+        @torch.compile(backend="eager")
+        def fn(x):
+            f = Foo(x + 1)
+            d = f.__dict__
+            torch._dynamo.graph_break()
+            d["k"] = 42
+            return d
+
+        x = torch.ones(2)
+        d = fn(x)
+        self.assertEqual(set(d.keys()), {"x", "k"})
+        self.assertEqual(d["k"], 42)
+        self.assertEqual(d["x"], x + 1)
+
+    def test_dunder_dict_reconstruct_threading_local(self):
+        @torch.compile(backend="eager")
+        def fn(x):
+            tl = threading.local()
+            tl.x = x + 1
+            d = tl.__dict__
+            torch._dynamo.graph_break()
+            d["k"] = 99
+            return tl, d
+
+        x = torch.ones(2)
+        tl, d = fn(x)
+        self.assertIs(d, tl.__dict__)
+        self.assertEqual(tl.k, 99)
+        self.assertEqual(tl.x, x + 1)
 
 
 instantiate_parametrized_tests(DictGuardTests)
