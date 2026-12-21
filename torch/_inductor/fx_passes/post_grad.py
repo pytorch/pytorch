@@ -790,8 +790,70 @@ def post_grad_passes(gm: torch.fx.GraphModule, is_inference: bool):
         decompose_map_to_while_loop
     )
 
+    if torch.version.hip is None:
+        round_amax_mask_products(gm.graph)
+
     gm.recompile()
     gm.graph.lint()
+
+
+def round_amax_mask_products(graph: fx.Graph) -> None:
+    """Bind shared products once, before lowering can rematerialize a score."""
+    maxima = graph.find_nodes(op="call_function", target=aten.amax.default, sort=False)
+    if not maxima:
+        return
+    from ..lowering import amax_mask_mul, user_lowerings
+
+    if aten.mul.Tensor in user_lowerings:
+        return
+
+    def is_mask(score: fx.Node, user: fx.Node) -> bool:
+        if user.target != aten.eq.Tensor:
+            return False
+        inputs = user.all_input_nodes
+        if len(inputs) != 2:
+            return False
+        other = inputs[1] if inputs[0] is score else inputs[0]
+        while other.target in (
+            aten.view.default,
+            aten.reshape.default,
+            aten.alias.default,
+        ):
+            other = other.args[0]
+        return (
+            other.target == aten.amax.default
+            and other.args[0] is score
+            and getattr(user.meta.get("val"), "is_cuda", False)
+        )
+
+    for score in OrderedSet(m.args[0] for m in maxima if m.args):
+        if score.target != aten.add.Tensor or not any(
+            is_mask(score, user) for user in score.users
+        ):
+            continue
+        for operand in score.all_input_nodes:
+            term = operand
+            if term.target == prims.convert_element_type.default and term.args[1:2] == (
+                torch.float32,
+            ):
+                term = term.args[0]
+            if term.target != aten.mul.Tensor:
+                continue
+            if len(term.users) == len(operand.users) == 1:
+                term.target = amax_mask_mul
+                continue
+            # Preserve contraction choices for other uses of the product.
+            with graph.inserting_before(operand):
+                rounded = graph.node_copy(term)
+                rounded.target = amax_mask_mul
+                if operand is not term:
+                    if len(operand.users) == 1:
+                        operand.replace_input_with(term, rounded)
+                        continue
+                    converted = graph.node_copy(operand)
+                    converted.replace_input_with(term, rounded)
+                    rounded = converted
+                score.replace_input_with(operand, rounded)
 
 
 def prepare_softmax_pattern(x, dim):

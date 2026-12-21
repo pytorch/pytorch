@@ -8421,64 +8421,46 @@ def div_mode(a, b, rounding_mode=None):
     return div(a, b)
 
 
-def _feeds_amax_mask(node: torch.fx.Node | None) -> bool:
-    if node is None or node.target != aten.mul.Tensor:
-        return False
-    scores = set(node.users)
-    for conversion in node.users:
-        if conversion.target == prims.convert_element_type.default and conversion.args[
-            1:2
-        ] == (torch.float32,):
-            scores.update(conversion.users)
-    for score in scores:
-        if score.target != aten.add.Tensor:
-            continue
-        for user in score.users:
-            if user.target != aten.eq.Tensor:
-                continue
-            for other in user.all_input_nodes:
-                while other.target in (
-                    aten.view.default,
-                    aten.reshape.default,
-                    aten.alias.default,
-                ):
-                    other = other.args[0]
-                if other.target == aten.amax.default and other.args[0] is score:
-                    return True
-    return False
-
-
 @register_lowering([aten.mul], broadcast=True)
 def mul(a, b):
     both_bool = is_boolean_type(a) and is_boolean_type(b)
     if both_bool:
         return logical_and(a, b)
-    # A score and its equality mask can contract different products.
-    # Round just the participating products, including shared ones.
-    if torch.version.hip is None and _feeds_amax_mask(V.graph.current_node):
-        tensor = a if isinstance(a, IRNode) else b
-        if isinstance(tensor, IRNode) and (
-            tensor.get_dtype() == torch.float32
-            or (
-                config.triton.codegen_upcast_to_fp32
-                and tensor.get_dtype() in (torch.float16, torch.bfloat16)
-            )
-        ):
-            device = tensor.get_device()
-            if device is not None and device.type == "cuda" and is_triton(device):
-                # tl.fma preserves subnormals that libdevice.mul_rn flushes.
-                # A fixed positive zero would lose the sign of a shared -0.
-                def product(x, y):
-                    zero = ops.constant(0.0, torch.float32)
-                    signed_zero = ops.copysign(zero, ops.mul(x, y))
-                    return ops.fma(x, y, signed_zero)
-
-                return make_pointwise(product)(a, b)
-    fn = ops_wrapper(aten.mul.__name__)
-    return make_pointwise(fn)(a, b)
+    else:
+        fn = ops_wrapper(aten.mul.__name__)
+        return make_pointwise(fn)(a, b)
 
 
 register_pointwise_op("mul")
+
+
+def amax_mask_mul(a, b):
+    return aten.mul.Tensor(a, b)
+
+
+@register_lowering(amax_mask_mul, broadcast=True)
+def lower_amax_mask_mul(a, b):
+    # The reduction and equality can otherwise contract different products.
+    # Check the promoted IR type, including Triton's upcast of half inputs.
+    tensor = a if isinstance(a, IRNode) else b
+    if isinstance(tensor, IRNode) and (
+        tensor.get_dtype() == torch.float32
+        or (
+            config.triton.codegen_upcast_to_fp32
+            and tensor.get_dtype() in (torch.float16, torch.bfloat16)
+        )
+    ):
+        device = tensor.get_device()
+        if device is not None and device.type == "cuda" and is_triton(device):
+            # tl.fma preserves subnormals that libdevice.mul_rn flushes.
+            # A fixed positive zero would lose the sign of a shared -0.
+            def product(x, y):
+                zero = ops.constant(0.0, torch.float32)
+                signed_zero = ops.copysign(zero, ops.mul(x, y))
+                return ops.fma(x, y, signed_zero)
+
+            return make_pointwise(product)(a, b)
+    return mul(a, b)
 
 
 def get_constant_value(x: ir.IRNode) -> ir.Constant | None:

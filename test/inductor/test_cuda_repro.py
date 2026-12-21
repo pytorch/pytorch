@@ -838,6 +838,25 @@ class CudaReproTests(TestCase):
         self.assertEqual(mask, x == 29)
 
     @unittest.skipUnless(device_type == "cuda" and not TEST_WITH_ROCM, "NVIDIA CUDA")
+    def test_amax_mask_shared_product_users(self):
+        from torch._inductor.fx_passes.post_grad import round_amax_mask_products
+        from torch._inductor.lowering import amax_mask_mul
+
+        def fn(x, y):
+            product = 0.45 * x
+            score = product + 2.6 * y
+            return score == score.amax(-1, keepdim=True), product + y
+
+        x = torch.ones((2, 8), device=self.device)
+        gm = make_fx(fn)(x, x.clone())
+        round_amax_mask_products(gm.graph)
+        gm.graph.lint()
+        (mask, other) = gm.graph.output_node().args[0]
+        score = mask.args[0]
+        self.assertIs(score.args[0].target, amax_mask_mul)
+        self.assertIs(other.args[0].target, aten.mul.Tensor)
+
+    @unittest.skipUnless(device_type == "cuda" and not TEST_WITH_ROCM, "NVIDIA CUDA")
     def test_amax_shared_product_promoted(self):
         def fn(x, y, cast):
             a, b = 0.45 * x, 2.6 * y
