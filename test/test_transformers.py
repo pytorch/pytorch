@@ -38,6 +38,7 @@ import torch.utils.cpp_extension
 from torch.testing._internal.common_nn import NNTestCase
 from torch.testing._internal.common_utils import (
     TEST_WITH_ROCM,
+    DeterministicGuard,
     isRocmArchAnyOf,
     MI350_ARCH,
     NAVI4_ARCH,
@@ -147,6 +148,21 @@ def _cudnn_supports_d192_attention():
     device_capability = torch.cuda.get_device_capability()
     is_sm90_or_sm10x = device_capability == (9, 0) or device_capability[0] == 10
     return is_sm90_or_sm10x and cudnn_version >= 91100
+
+
+def _cudnn_supports_deterministic_attention_backward(layout):
+    if not torch.cuda.is_available() or not torch.backends.cudnn.is_available():
+        return False
+    cudnn_version = torch.backends.cudnn.version() or 0
+    device_capability = torch.cuda.get_device_capability()
+    # Deterministic attention backward on SM10x requires cuDNN 9.19+
+    if device_capability[0] == 10 and cudnn_version < 91900:
+        return False
+    # Ragged (nested) deterministic backward is unsupported on SM80 and SM120
+    is_sm120 = device_capability in ((12, 0), (12, 1))
+    if layout == "nested" and (device_capability == (8, 0) or is_sm120):
+        return False
+    return True
 
 
 def _check_equal(
@@ -4065,6 +4081,10 @@ class TestSDPAAccelerator(NNTestCase):
 
     @onlyCUDA
     @unittest.skipIf(not PLATFORM_SUPPORTS_CUDNN_ATTENTION, "cuDNN Attention is not supported on this system")
+    @decorateIf(
+        unittest.skip("cuDNN deterministic attention backward is not supported on this arch/cuDNN version"),
+        lambda p: not _cudnn_supports_deterministic_attention_backward(p["layout"]),
+    )
     @parametrize("layout", ["dense", "nested"])
     def test_cudnn_attention_backward_determinism(self, device, layout):
         # scaled_dot_product_attention never selects cuDNN in deterministic mode, so call the ops directly
@@ -4094,7 +4114,7 @@ class TestSDPAAccelerator(NNTestCase):
         # Build the backward graph in non-deterministic mode first so that the deterministic runs
         # below also check that the graph cache key tells the two modes apart.
         grads()
-        with use_deterministic_algorithims(True, warn_only=False):
+        with DeterministicGuard(True):
             expected = grads()
             for _ in range(10):
                 self.assertEqual(grads(), expected, atol=0, rtol=0)
