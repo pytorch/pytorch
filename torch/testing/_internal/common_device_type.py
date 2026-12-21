@@ -2655,7 +2655,7 @@ def expectedFailureXPU(fn):
 
 def xfailOn(
     *device_types: str,
-    msg: str = "",
+    msg: str,
     condition: Callable[[dict[str, Any]], bool] | None = None,
 ):
     """Mark a device-generic test as an expected failure on the given device types.
@@ -2668,7 +2668,9 @@ def xfailOn(
 
     ``condition``, if given, receives the test's parameters (e.g. ``dtype``,
     ``op``, parametrized args) and narrows the xfail to the instances where it
-    returns True.
+    returns True. It makes this a parametrizer, so it must then be used as a
+    direct decorator on a generic test, not inside ``DecorateInfo`` or
+    ``subtest(decorators=[...])``, where parametrizers are a no-op.
 
     Example::
 
@@ -2680,6 +2682,8 @@ def xfailOn(
         @dtypes(torch.float, torch.bool)
         def test_bar(self, device, dtype): ...
     """
+    if not device_types:
+        raise ValueError("xfailOn requires at least one device type")
 
     def expected_failure(fn):
         @wraps(fn)
@@ -2702,10 +2706,9 @@ def xfailOn(
 
         return efail_fn
 
-    return decorateIf(
-        expected_failure,
-        lambda params: condition is None or condition(params),
-    )
+    if condition is None:
+        return expected_failure
+    return decorateIf(expected_failure, condition)
 
 
 def expectedFailureMeta(fn):
