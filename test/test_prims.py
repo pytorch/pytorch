@@ -44,6 +44,65 @@ GET_ISOLATED_GRAPHMODULE_ERROR = "get_isolated_graphmodule failed on decompositi
 class TestPrimsDevice(TestCase):
     hw_classification = HardwareClassification.ACCELERATOR
 
+    @parametrize("op,dtype",
+        [(op, torch.float32) for op in ("amax", "amin", "sum", "prod", "var")]
+        + [(op, dtype) for op in ("amax", "amin") for dtype in (torch.int32, torch.bool)]
+        + [("var", torch.complex64)]
+    )
+    @parametrize("shape,dims", [
+        ((), []),
+        ((), None),
+        ((3, 5), []),
+        ((3, 5), None),
+        ((3, 5), [0]),
+        ((3, 5), [1]),
+        ((3, 5), [0, 1]),
+        ((3, 5), ()),
+        ((0, 5), []),
+        ((0, 5), None),
+        ((0, 5), [0]),
+        ((0, 5), [1]),
+        ((0, 5), [0, 1]),
+    ])
+    @parametrize("noncontiguous", [False, True])
+    def test_reduction_meta_matches_eager(self, device, dtype, op, shape, noncontiguous, dims):
+        x = make_tensor(shape, device=device, dtype=dtype, noncontiguous=noncontiguous)
+        if shape == (0, 5) and op in ("amax", "amin") and dims != [1]:
+            with self.assertRaises((RuntimeError, IndexError)) as error:
+                getattr(torch, op)(x, dim=dims)
+            with self.assertRaises(type(error.exception)):
+                getattr(prims, op)(x, dims)
+            return
+        result = getattr(prims, op)(x, dims)
+        expected = getattr(prims, op).impl_aten(x, dims)
+        with FakeTensorMode() as mode:
+            fake = getattr(prims, op)(mode.from_tensor(x), dims)
+        self.assertEqual(result, expected)
+        self.assertEqual(result.shape, fake.shape)
+        self.assertEqual(result.stride(), fake.stride())
+        self.assertEqual(result.dtype, fake.dtype)
+        self.assertEqual(result.device, fake.device)
+        self.assertFalse(torch._C._is_alias_of(result, x))
+
+    @dtypes(torch.int32, torch.bool)
+    def test_prod_empty_dims(self, device, dtype):
+        x = make_tensor((3, 5), device=device, dtype=dtype)
+        result = prims.prod(x, [])
+        with FakeTensorMode() as mode:
+            fake = prims.prod(mode.from_tensor(x), [])
+        self.assertEqual(result, x)
+        self.assertEqual(result.shape, fake.shape)
+        self.assertEqual(result.dtype, fake.dtype)
+
+    @dtypes(torch.int64)
+    @parametrize("dims,shape", [([], (3, 5)), ([0], (5,)), ([0, 1], ())])
+    def test_xor_sum_meta(self, device, dtype, dims, shape):
+        x = make_tensor((3, 5), device=device, dtype=dtype)
+        with FakeTensorMode() as mode:
+            fake = prims.xor_sum(mode.from_tensor(x), dims)
+        self.assertEqual(fake.shape, shape)
+        self.assertEqual(fake.dtype, dtype)
+
     @parametrize("op,kwargs", [
         ("fft_r2c", {"onesided": True}),
         ("fft_r2c", {"onesided": False}),
