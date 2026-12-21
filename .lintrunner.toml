@@ -1173,7 +1173,6 @@ exclude_patterns = [
     'test/distributed/elastic/multiprocessing/tail_log_test.py',
     'test/distributed/elastic/rendezvous/api_test.py',
     'test/distributed/elastic/rendezvous/c10d_rendezvous_backend_test.py',
-    'test/distributed/elastic/rendezvous/dynamic_rendezvous_test.py',
     'test/distributed/elastic/rendezvous/etcd_rendezvous_backend_test.py',
     'test/distributed/elastic/rendezvous/etcd_rendezvous_test.py',
     'test/distributed/elastic/rendezvous/etcd_server_test.py',

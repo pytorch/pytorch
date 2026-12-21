@@ -17,7 +17,6 @@ from base64 import b64encode
 from collections.abc import Callable
 from datetime import datetime, timedelta, UTC
 from typing import cast
-from unittest import TestCase
 from unittest.mock import call, MagicMock, Mock, patch, PropertyMock
 
 import torch.distributed as dist
@@ -25,6 +24,7 @@ from torch.distributed import HashStore, Store
 from torch.distributed.elastic.rendezvous import (
     RendezvousClosedError,
     RendezvousError,
+    RendezvousGracefulExitError,
     RendezvousInfo,
     RendezvousParameters,
     RendezvousStateError,
@@ -52,6 +52,11 @@ from torch.distributed.elastic.rendezvous.dynamic_rendezvous import (
     RendezvousTimeout,
     Token,
 )
+from torch.testing._internal.common_utils import (
+    HardwareClassification,
+    run_tests,
+    TestCase,
+)
 
 
 TEST_PORT = 54321
@@ -71,6 +76,8 @@ class CustomAssertMixin:
 
 
 class RendezvousTimeoutTest(TestCase):
+    hw_classification = HardwareClassification.GENERIC
+
     def test_init_initializes_timeout(self) -> None:
         timeout = RendezvousTimeout(
             timedelta(seconds=50),
@@ -105,6 +112,8 @@ class RendezvousTimeoutTest(TestCase):
 
 
 class NodeDescTest(TestCase):
+    hw_classification = HardwareClassification.GENERIC
+
     def test_repr(self) -> None:
         desc = _NodeDesc("dummy_fqdn", 3, 5)
 
@@ -121,6 +130,8 @@ class NodeDescTest(TestCase):
 
 
 class NodeDescNaturalSortKeyTest(TestCase):
+    hw_classification = HardwareClassification.GENERIC
+
     def test_ranks_follow_numeric_host_order(self) -> None:
         addrs = ["node66", "node7", "node70", "node8"]
         nodes = [_NodeDesc(addr, 1, 1) for addr in addrs]
@@ -179,6 +190,8 @@ class NodeDescNaturalSortKeyTest(TestCase):
 
 
 class NodeDescGeneratorTest(TestCase):
+    hw_classification = HardwareClassification.GENERIC
+
     def test_generate(self) -> None:
         desc_generator = _NodeDescGenerator()
 
@@ -194,6 +207,8 @@ class NodeDescGeneratorTest(TestCase):
 
 
 class RendezvousStateTest(TestCase):
+    hw_classification = HardwareClassification.GENERIC
+
     def test_encoded_size_is_within_expected_limit(self) -> None:
         state = _RendezvousState()
         state.round = 1
@@ -281,6 +296,8 @@ class FakeRendezvousBackend(RendezvousBackend):
 
 
 class BackendRendezvousStateHolderTest(TestCase, CustomAssertMixin):
+    hw_classification = HardwareClassification.GENERIC
+
     def setUp(self) -> None:
         super().setUp()
         self._backend = FakeRendezvousBackend()
@@ -597,6 +614,8 @@ class FakeRendezvousStateHolder(_RendezvousStateHolder):
 
 
 class DistributedRendezvousOpExecutorTest(TestCase, CustomAssertMixin):
+    hw_classification = HardwareClassification.GENERIC
+
     def setUp(self) -> None:
         super().setUp()
         self._node = _NodeDesc("this_node", 1, 1)
@@ -1036,6 +1055,8 @@ class AbstractTestRendezvousOp(ABC):
 
 
 class TestRendezvousExitOp(AbstractTestRendezvousOp, TestCase):
+    hw_classification = HardwareClassification.GENERIC
+
     def _create_op(self) -> Callable:
         return _RendezvousExitOp()
 
@@ -1056,6 +1077,8 @@ class TestRendezvousExitOp(AbstractTestRendezvousOp, TestCase):
 
 
 class TestRendezvousJoinOp(AbstractTestRendezvousOp, TestCase):
+    hw_classification = HardwareClassification.GENERIC
+
     def _create_op(self) -> Callable:
         return _RendezvousJoinOp()
 
@@ -1213,6 +1236,8 @@ class TestRendezvousJoinOp(AbstractTestRendezvousOp, TestCase):
 
 
 class TestRendezvousCloseOp(AbstractTestRendezvousOp, TestCase):
+    hw_classification = HardwareClassification.GENERIC
+
     def _create_op(self) -> Callable:
         return _RendezvousCloseOp()
 
@@ -1231,6 +1256,8 @@ class TestRendezvousCloseOp(AbstractTestRendezvousOp, TestCase):
 
 
 class TestRendezvousKeepAliveOp(AbstractTestRendezvousOp, TestCase):
+    hw_classification = HardwareClassification.GENERIC
+
     def _create_op(self) -> Callable:
         return _RendezvousKeepAliveOp()
 
@@ -1267,6 +1294,8 @@ class DummyStore(Store):
 
 
 class DynamicRendezvousHandlerTest(TestCase):
+    hw_classification = HardwareClassification.GENERIC
+
     def setUp(self) -> None:
         super().setUp()
         self._node = _NodeDesc("this_node", 1, 1)
@@ -1648,6 +1677,8 @@ class DummyRendezvousBackend(RendezvousBackend):
 
 
 class DynamicRendezvousHandlerFromBackendTest(TestCase):
+    hw_classification = HardwareClassification.GENERIC
+
     def setUp(self) -> None:
         super().setUp()
         self._run_id = "dummy_run_id"
@@ -1717,6 +1748,8 @@ class DynamicRendezvousHandlerFromBackendTest(TestCase):
 
 
 class CreateHandlerTest(TestCase):
+    hw_classification = HardwareClassification.GENERIC
+
     def setUp(self) -> None:
         super().setUp()
         self._store = DummyStore()
@@ -1786,24 +1819,22 @@ class CreateHandlerTest(TestCase):
         self.assertEqual(rdzv_info.bootstrap_store_info.master_addr, "127.0.0.2")
 
 
-def _ignore_exception(exception_type: Exception, fn: Callable):
+def _ignore_exception(
+    exception_type: type[Exception] | tuple[type[Exception], ...], fn: Callable
+):
     try:
         fn()
     except exception_type:
         pass
 
 
-def _wait_for(condition, timeout=10, interval=1, name=None):
-    def _wait_while():
-        while True:
-            if condition():
-                break
-            else:
-                time.sleep(interval)
-
-    wait_thread = threading.Thread(target=_wait_while, name=name)
-    wait_thread.start()
-    wait_thread.join(timeout=timeout)
+def _wait_for(condition, timeout=10, interval=0.1, name=None) -> bool:
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if condition():
+            return True
+        time.sleep(interval)
+    return bool(condition())
 
 
 class _CapturingThread(threading.Thread):
@@ -1821,12 +1852,14 @@ class _CapturingThread(threading.Thread):
         if self._target is not None:
             self._result = self._target(*self._args, **self._kwargs)
 
-    def join(self, *args):
-        threading.Thread.join(self, *args)
+    def join(self, *args, **kwargs):
+        threading.Thread.join(self, *args, **kwargs)
         return self._result
 
 
 class IntegrationTest(TestCase):
+    hw_classification = HardwareClassification.GENERIC
+
     def setUp(self) -> None:
         super().setUp()
         self._store = HashStore()
@@ -1884,7 +1917,14 @@ class IntegrationTest(TestCase):
         handler2_thread = _CapturingThread(target=handler2.next_rendezvous)
         handler3_thread = _CapturingThread(
             target=_ignore_exception,
-            args=(RendezvousTimeoutError, lambda: handler3.next_rendezvous()),
+            args=(
+                (
+                    RendezvousTimeoutError,
+                    RendezvousClosedError,
+                    RendezvousGracefulExitError,
+                ),
+                lambda: handler3.next_rendezvous(),
+            ),
         )
 
         handler1_thread.start()
@@ -1898,17 +1938,26 @@ class IntegrationTest(TestCase):
         handler3_thread.start()
 
         # wait until the handler3 is registered in the redundancy list
-        _wait_for(lambda: pickle.loads(self._backend.get_state()[0]).redundancy_list)
+        self.assertTrue(
+            _wait_for(
+                lambda: pickle.loads(self._backend.get_state()[0]).redundancy_list
+            )
+        )
 
         state_and_token = self._backend.get_state()
         state = pickle.loads(state_and_token[0])
         addresses = [node.addr for node in state.redundancy_list]
         self.assertListEqual(addresses, ["127.0.0.2"])
 
+        handler1.set_closed()
+        handler3_thread.join(timeout=5)
+        self.assertFalse(handler3_thread.is_alive())
+
     def test_redundancy_transition_to_wait_list_then_join_rendezvous(self) -> None:
         handler1 = self._create_handler(
             min_nodes=1,
             max_nodes=2,
+            keep_alive_interval="1",
         )
         handler2 = self._create_handler(
             min_nodes=1,
@@ -1918,6 +1967,7 @@ class IntegrationTest(TestCase):
         handler3 = self._create_handler(
             min_nodes=1,
             max_nodes=2,
+            keep_alive_interval="1",
         )
 
         handler1_thread = _CapturingThread(target=handler1.next_rendezvous)
@@ -1925,7 +1975,14 @@ class IntegrationTest(TestCase):
 
         handler3_thread = _CapturingThread(
             target=_ignore_exception,
-            args=(RendezvousTimeoutError, lambda: handler3.next_rendezvous()),
+            args=(
+                (
+                    RendezvousTimeoutError,
+                    RendezvousClosedError,
+                    RendezvousGracefulExitError,
+                ),
+                lambda: handler3.next_rendezvous(),
+            ),
         )
 
         handler1_thread.start()
@@ -1937,16 +1994,33 @@ class IntegrationTest(TestCase):
 
         handler3_thread.start()
 
-        _wait_for(lambda: pickle.loads(self._backend.get_state()[0]).redundancy_list)
+        self.assertTrue(
+            _wait_for(
+                lambda: pickle.loads(self._backend.get_state()[0]).redundancy_list
+            )
+        )
 
         handler2._stop_heartbeats()
 
-        _wait_for(
-            lambda: len(pickle.loads(self._backend.get_state()[0]).participants) == 1
+        self.assertTrue(
+            _wait_for(
+                lambda: len(pickle.loads(self._backend.get_state()[0]).participants)
+                == 1
+            )
         )
-        _wait_for(
-            lambda: len(pickle.loads(self._backend.get_state()[0]).wait_list) == 1
+        self.assertTrue(
+            _wait_for(
+                lambda: len(pickle.loads(self._backend.get_state()[0]).wait_list) == 1
+            )
         )
+
+        state = pickle.loads(self._backend.get_state()[0])
+        self.assertListEqual([node.addr for node in state.participants], ["127.0.0.0"])
+        self.assertListEqual([node.addr for node in state.wait_list], ["127.0.0.2"])
+
+        handler1.set_closed()
+        handler3_thread.join(timeout=5)
+        self.assertFalse(handler3_thread.is_alive())
 
     def test_use_agent_store_is_true_by_default(self):
         handler = self._create_handler(
@@ -2072,9 +2146,14 @@ class _InMemoryRendezvousBackend(RendezvousBackend):
             raise ValueError("State cannot be None.")
         with self._lock:
             if token is None and self._token is not None:
-                return None
+                return (self._state, self._token, False)
             if self._token != token:
-                return None
+                return (self._state, self._token, False)
 
             self._state = state
             self._token = self._token + 1 if self._token is not None else 0
+            return (self._state, self._token, True)
+
+
+if __name__ == "__main__":
+    run_tests()
