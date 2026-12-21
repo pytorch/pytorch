@@ -24,7 +24,7 @@ inputs:
 
 outputs:
   image:
-    description: Content-addressed image reference (ECR on ciflow/docker, Docker Hub otherwise)
+    description: Image reference without the content hash (ECR on ciflow/docker, Docker Hub otherwise); append -<ci-folder-sha> for the content-addressed tag
     value: ${{ steps.build.outputs.image }}
   ci-folder-sha:
     description: Git tree SHA of .ci/docker
@@ -106,7 +106,7 @@ runs:
         bash .github/scripts/build_with_remote_buildkit.sh \
           ".ci/docker/${DOCKER_BUILD_DIR}/build.sh" "${DOCKER_IMAGE_NAME}:${DOCKER_IMAGE_PREFIX}" "${TAGS[@]}"
 
-        echo "image=${PREFIX}-${CI_FOLDER_SHA}" >> "${GITHUB_OUTPUT}"
+        echo "image=${PREFIX}" >> "${GITHUB_OUTPUT}"
 
     # Experimental: the Hugging Face registry is Xet-backed, and uncompressed
     # layers let it deduplicate what an image shares with its previous builds.

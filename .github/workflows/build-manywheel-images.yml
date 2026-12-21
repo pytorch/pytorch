@@ -99,7 +99,7 @@ jobs:
           # Mirror into public ci-image under a builder-prefixed tag: pytorch/pytorch
           # can already push there (docker-builds), unlike a new package.
           # Server-side cross-registry copy, so the GHCR tag has the ECR digest.
-          docker buildx imagetools create -t "ghcr.io/pytorch/ci-image:${NAME}-${TAG}-${CI_FOLDER_SHA}" "${ECR_IMAGE}"
+          docker buildx imagetools create -t "ghcr.io/pytorch/ci-image:${NAME}-${TAG}-${CI_FOLDER_SHA}" "${ECR_IMAGE}-${CI_FOLDER_SHA}"
 
   # Pin-bump PRs get ciflow/docker but skip preview tests, so catch an unmirrored
   # rocm-preview pin before merge; the fix is a test-infra admin running
