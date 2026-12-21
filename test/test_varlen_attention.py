@@ -1359,13 +1359,6 @@ class TestVarlenAttentionCUDA(_VarlenVsSdpaMixin, NNTestCase):
     def test_backward_is_deterministic(self, device, backend):
         if backend == SDPBackend.CUDNN_ATTENTION:
             _check_cudnn_varlen_supported(device)
-            major, _ = torch.cuda.get_device_capability(device)
-            cudnn_version = torch.backends.cudnn.version() or 0
-            # cuDNN 9.19+ is required for deterministic varlen backward on SM10x
-            if major == 10 and cudnn_version < 91900:
-                raise unittest.SkipTest(
-                    "cuDNN 9.19+ is needed for deterministic varlen backward on SM10x"
-                )
         seq_lens = [1024, 3072, 2048, 2048]
         total, max_len = sum(seq_lens), max(seq_lens)
         cu_seq = torch.tensor([0] + seq_lens, device=device).cumsum(0).to(torch.int32)

@@ -73,7 +73,8 @@ void run_cudnn_SDP_bprop(
     Tensor& dK,
     Tensor& dV,
     const Tensor& dropoutseed,
-    const Tensor& dropoutoffset);
+    const Tensor& dropoutoffset,
+    bool deterministic);
 
 void run_cudnn_SDP_bprop_nestedtensor(
     int64_t b,
@@ -100,6 +101,7 @@ void run_cudnn_SDP_bprop_nestedtensor(
     Tensor& dK,
     Tensor& dV,
     const Tensor& dropoutseed,
-    const Tensor& dropoutoffset);
+    const Tensor& dropoutoffset,
+    bool deterministic);
 
 } // namespace at::native

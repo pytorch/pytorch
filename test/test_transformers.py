@@ -150,17 +150,17 @@ def _cudnn_supports_d192_attention():
     return is_sm90_or_sm10x and cudnn_version >= 91100
 
 
-def _cudnn_supports_deterministic_attention_backward(layout):
+def _cudnn_supports_deterministic_attention_backward(device, layout):
     if not torch.cuda.is_available() or not torch.backends.cudnn.is_available():
         return False
+    major = torch.cuda.get_device_capability(device)[0]
     cudnn_version = torch.backends.cudnn.version() or 0
-    device_capability = torch.cuda.get_device_capability()
-    # Deterministic attention backward on SM10x requires cuDNN 9.19+
-    if device_capability[0] == 10 and cudnn_version < 91900:
+    # Keep in sync with check_deterministic_sdpa_backward in MHA.cpp:
+    # deterministic backward needs cuDNN 9.18.0+ on SM10x, and ragged inputs
+    # are unsupported on SM8x and SM12x from cuDNN 9.18.1 on.
+    if major == 10 and cudnn_version < 91800:
         return False
-    # Ragged (nested) deterministic backward is unsupported on SM80 and SM120
-    is_sm120 = device_capability in ((12, 0), (12, 1))
-    if layout == "nested" and (device_capability == (8, 0) or is_sm120):
+    if layout == "nested" and major in (8, 12) and cudnn_version >= 91801:
         return False
     return True
 
@@ -4083,7 +4083,7 @@ class TestSDPAAccelerator(NNTestCase):
     @unittest.skipIf(not PLATFORM_SUPPORTS_CUDNN_ATTENTION, "cuDNN Attention is not supported on this system")
     @decorateIf(
         unittest.skip("cuDNN deterministic attention backward is not supported on this arch/cuDNN version"),
-        lambda p: not _cudnn_supports_deterministic_attention_backward(p["layout"]),
+        lambda p: not _cudnn_supports_deterministic_attention_backward(p["device"], p["layout"]),
     )
     @parametrize("layout", ["dense", "nested"])
     def test_cudnn_attention_backward_determinism(self, device, layout):
@@ -4118,6 +4118,34 @@ class TestSDPAAccelerator(NNTestCase):
             expected = grads()
             for _ in range(10):
                 self.assertEqual(grads(), expected, atol=0, rtol=0)
+
+    @onlyCUDA
+    @unittest.skipIf(not PLATFORM_SUPPORTS_CUDNN_ATTENTION, "cuDNN Attention is not supported on this system")
+    @decorateIf(
+        unittest.skip("deterministic cuDNN attention backward is supported on this arch/cuDNN version"),
+        lambda p: _cudnn_supports_deterministic_attention_backward(p["device"], p["layout"]),
+    )
+    @parametrize("layout", ["dense", "nested"])
+    def test_cudnn_attention_backward_deterministic_unsupported(self, device, layout):
+        # Configs without a deterministic cuDNN backward must fail up front in strict
+        # mode instead of silently running nondeterministically.
+        num_heads, head_dim = 16, 128
+        make = partial(torch.randn, device=device, dtype=torch.bfloat16)
+
+        def make_input():
+            if layout == "dense":
+                return make(2, num_heads, 4096, head_dim)
+            return torch.nested.nested_tensor(
+                [make(num_heads, n, head_dim) for n in (1024, 3072, 2048, 2048)])
+
+        query, key, value, grad_out = (make_input() for _ in range(4))
+
+        with DeterministicGuard(True):
+            out, lse, cum_q, cum_k, max_q, max_k, seed, offset, _ = torch.ops.aten._scaled_dot_product_cudnn_attention(
+                query, key, value, None, True, 0.0, False, False)
+            with self.assertRaisesRegex(RuntimeError, "does not have a deterministic implementation"):
+                torch.ops.aten._scaled_dot_product_cudnn_attention_backward(
+                    grad_out, query, key, value, out, lse, seed, offset, None, cum_q, cum_k, max_q, max_k, 0.0, False)
 
     @tf32_off()
     @skipIfXpu(msg="torch-xpu-ops/issues/4813")

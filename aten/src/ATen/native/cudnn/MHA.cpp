@@ -124,7 +124,8 @@ void run_cudnn_SDP_bprop(
     Tensor& dK,
     Tensor& dV,
     const Tensor& dropoutseed,
-    const Tensor& dropoutoffset) {
+    const Tensor& dropoutoffset,
+    bool deterministic) {
   TORCH_CHECK(
       false, "PyTorch was not compiled with cuDNN Flash Attention enabled!");
 }
@@ -155,7 +156,8 @@ void run_cudnn_SDP_bprop_nestedtensor(
     Tensor& dK,
     Tensor& dV,
     const Tensor& dropoutseed,
-    const Tensor& dropoutoffset) {
+    const Tensor& dropoutoffset,
+    bool deterministic) {
   TORCH_CHECK(
       false, "PyTorch was not compiled with cuDNN Flash Attention enabled!");
 }
@@ -458,10 +460,18 @@ void setMHAParamLayout(
   std::copy(tensor.strides().begin(), tensor.strides().end(), stride.begin());
 }
 
-bool use_deterministic_sdpa_backward() {
-  const auto& ctx = at::globalContext();
-  return ctx.deterministicAlgorithms() &&
-      !ctx.deterministicAlgorithmsWarnOnly();
+void check_deterministic_sdpa_backward(const Tensor& q, bool is_nested) {
+  // Mirrors the deterministic backward support check in cuDNN Frontend
+  // (scaled_dot_product_flash_attention.h): SM10x needs cuDNN 9.18.0+, and
+  // ragged inputs are unsupported on SM8x and SM12x from 9.18.1 on. Alert up
+  // front instead of failing in check_support or silently ignoring the flag
+  // when building the graph.
+  const auto major = at::cuda::getDeviceProperties(q.get_device())->major;
+  const auto version = at::detail::getCUDAHooks().versionRuntimeCuDNN();
+  if ((major == 10 && version < 91800) ||
+      (is_nested && (major == 8 || major == 12) && version >= 91801)) {
+    at::globalContext().alertNotDeterministic("_cudnn_attention_backward");
+  }
 }
 
 } // namespace
@@ -2089,11 +2099,15 @@ void run_cudnn_SDP_bprop(
     Tensor& dK,
     Tensor& dV,
     const Tensor& dropoutseed,
-    const Tensor& dropoutoffset) {
+    const Tensor& dropoutoffset,
+    bool deterministic) {
   // do nothing if we got 0-element tensors
   if (!q.numel() || !k.numel() || !v.numel() || !o.numel() || !dO.numel() ||
       !softmaxstats.numel()) {
     return;
+  }
+  if (deterministic) {
+    check_deterministic_sdpa_backward(q, /*is_nested=*/false);
   }
   check_cudnn_sdpa_decode(s_q);
   checkSDPAAlignment(q, "query");
@@ -2165,7 +2179,6 @@ void run_cudnn_SDP_bprop(
   }
 
   cudnnHandle_t handle = getCudnnHandle();
-  const bool deterministic = use_deterministic_sdpa_backward();
   MHACacheKeyWrapper key(
       b,
       h,
@@ -2290,13 +2303,17 @@ void run_cudnn_SDP_bprop_nestedtensor(
     Tensor& dK,
     Tensor& dV,
     const Tensor& dropoutseed,
-    const Tensor& dropoutoffset) {
+    const Tensor& dropoutoffset,
+    bool deterministic) {
   if (!q.numel() || !k.numel() || !v.numel() || !o.numel() || !dO.numel() ||
       !softmaxstats.numel()) {
     dQ.zero_();
     dK.zero_();
     dV.zero_();
     return;
+  }
+  if (deterministic) {
+    check_deterministic_sdpa_backward(q, /*is_nested=*/true);
   }
   // Before cuDNN 9.29, the packed dQ accumulator uses Q's ragged offsets, so
   // Q must have dQ's layout. Check the loaded cuDNN rather than the pinned
@@ -2366,7 +2383,6 @@ void run_cudnn_SDP_bprop_nestedtensor(
   }
 
   cudnnHandle_t handle = getCudnnHandle();
-  const bool deterministic = use_deterministic_sdpa_backward();
 
   MHACacheKeyWrapper key(
       b,
