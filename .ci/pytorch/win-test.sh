@@ -48,7 +48,7 @@ test_vec_all_types() {
     for exe in "$PYTORCH_FINAL_PACKAGE_DIR"/bin/vec_test_all_types_*.exe; do
         [[ -f "$exe" ]] || continue
         name=${exe##*/}
-        capability=${name##*_}
+        capability=${name#vec_test_all_types_}
         capability=${capability%.exe}
         if [[ "$capability" != DEFAULT && "$capability" != "$cpu_capability" &&
               ! ( "$capability" == AVX2 && "$cpu_capability" == AVX512 ) ]]; then
@@ -56,12 +56,10 @@ test_vec_all_types() {
             continue
         fi
         "$exe" --gtest_output="xml:test/test-reports/${name%.exe}/${name%.exe}.xml" || failed+=("$name")
-        if [[ "$name" == "vec_test_all_types_$capability.exe" ]]; then
-            ran=$((ran + 1))
-        fi
+        ran=$((ran + 1))
     done
     if [[ $ran == 0 ]]; then
-        echo "No header-only vec_test_all_types binary ran"
+        echo "No vec_test_all_types binary ran"
         return 1
     elif [[ ${#failed[@]} != 0 ]]; then
         echo "Failed vec_test_all_types binaries: ${failed[*]}"
