@@ -1,6 +1,7 @@
 //  Copyright © 2022 Apple Inc.
 #define TORCH_ASSERT_ONLY_METHOD_OPERATORS
 #include <ATen/Context.h>
+#include <ATen/OpMathType.h>
 #include <ATen/native/TensorAdvancedIndexing.h>
 #include <ATen/native/mps/OperationUtils.h>
 #include <c10/metal/common.h>
@@ -50,22 +51,6 @@ static int64_t dense_inner_size(const Tensor& output, int64_t dim) {
   return inner;
 }
 
-// Metal's [[thread_position_in_grid]] is at most a `uint`, so chunk the
-// dispatch when index.numel() exceeds UINT_MAX. Each chunk reads
-// `tid_offset` and adds it to its local thread index.
-template <typename SetArgsFn>
-static void dispatch_chunked(id<MTLComputeCommandEncoder> encoder,
-                             id<MTLComputePipelineState> pso,
-                             int64_t total,
-                             SetArgsFn set_args) {
-  const int64_t chunk_size = std::numeric_limits<uint32_t>::max();
-  for (int64_t off = 0; off < total; off += chunk_size) {
-    const int64_t this_chunk = std::min<int64_t>(chunk_size, total - off);
-    set_args(off);
-    mtl_dispatch1DJob(encoder, pso, this_chunk);
-  }
-}
-
 // In-place scatter with reduce='set'. `self` already holds the output's
 // initial contents (scatter_impl in TensorAdvancedIndexing.cpp does the
 // self->out copy before invoking the stub).
@@ -91,7 +76,7 @@ static void scatter_set_metal(const Tensor& self, int64_t dim, const Tensor& ind
         auto pso = lib.getPipelineStateForFunc(
             fmt::format("scatter_set_dense_{}_{}", scalarToMetalTypeString(self), scalarToMetalTypeString(index)));
         [encoder setComputePipelineState:pso];
-        dispatch_chunked(encoder, pso, total, [&](int64_t tid_offset) {
+        mtl_dispatch1DJobChunked(encoder, pso, total, [&](int64_t tid_offset) {
           mtl_setArgs(encoder,
                       self,
                       src,
@@ -108,7 +93,7 @@ static void scatter_set_metal(const Tensor& self, int64_t dim, const Tensor& ind
         auto pso = lib.getPipelineStateForFunc(
             fmt::format("scatter_set_{}_{}", scalarToMetalTypeString(self), scalarToMetalTypeString(index)));
         [encoder setComputePipelineState:pso];
-        dispatch_chunked(encoder, pso, total, [&](int64_t tid_offset) {
+        mtl_dispatch1DJobChunked(encoder, pso, total, [&](int64_t tid_offset) {
           mtl_setArgs(encoder,
                       self,
                       src,
@@ -158,7 +143,7 @@ static void scatter_fill_metal(const Tensor& self, int64_t dim, const Tensor& in
       auto pso = lib.getPipelineStateForFunc(
           fmt::format("scatter_set_dense_value_{}_{}", scalarToMetalTypeString(self), scalarToMetalTypeString(index)));
       [encoder setComputePipelineState:pso];
-      dispatch_chunked(encoder, pso, total, [&](int64_t tid_offset) {
+      mtl_dispatch1DJobChunked(encoder, pso, total, [&](int64_t tid_offset) {
         mtl_setArgs(encoder,
                     self,
                     mps_value,
@@ -181,7 +166,8 @@ static void dispatch_signbit_xor_long(id<MTLComputeCommandEncoder> encoder, MPSS
   TORCH_CHECK(self.is_contiguous(), "scatter_reduce(amin/amax) on int64 requires contiguous self");
   auto pso = lib.getPipelineStateForFunc("scatter_signbit_xor_long");
   [encoder setComputePipelineState:pso];
-  dispatch_chunked(encoder, pso, self.numel(), [&](int64_t tid_offset) { mtl_setArgs(encoder, self, tid_offset); });
+  mtl_dispatch1DJobChunked(
+      encoder, pso, self.numel(), [&](int64_t tid_offset) { mtl_setArgs(encoder, self, tid_offset); });
 }
 
 // Atomic Metal scatter for one of {add, prod, amin, amax}. Picks the dense
@@ -200,7 +186,22 @@ static void scatter_reduce_metal(const Tensor& self,
       ndim <= c10::metal::max_ndim, "scatter: tensor rank ", ndim, " exceeds Metal max of ", c10::metal::max_ndim);
   const int64_t output_dim_size = self.size(dim);
   const int64_t total = index.numel();
-  const bool use_dense = can_use_dense_scatter(self, index, dim) && src.is_contiguous() && src.sizes() == index.sizes();
+  // See Note [Enabling Deterministic Operations]
+  // The operation is normally nondeterministic because of atomic accumulation
+  // across multiple threads. To make it deterministic, dispatch only one thread
+  // per batch, so the accumulations are serialized.
+  const bool serial = at::globalContext().deterministicAlgorithms() &&
+      !c10::isIntegralType(self.scalar_type(), /*includeBool=*/true) && (op == "add" || op == "prod");
+  const auto opmath_type = toOpMathType(self.scalar_type());
+  if (serial && (self.scalar_type() != opmath_type || index.scalar_type() != ScalarType::Long)) {
+    auto self_opmath = self.to(opmath_type);
+    scatter_reduce_metal(self_opmath, dim, index.to(ScalarType::Long), src.to(opmath_type), op);
+    self.copy_(self_opmath);
+    return;
+  }
+  const bool use_dense =
+      !serial && can_use_dense_scatter(self, index, dim) && src.is_contiguous() && src.sizes() == index.sizes();
+  const int64_t dispatch_total = serial ? total / index.size(dim) : total;
   // Signed int64 amin/amax needs an encode/decode bracket so signed ordering
   // maps onto the unsigned atomic_min/max Metal exposes. Requires contiguous
   // self so we can sweep it as a flat ulong buffer. The ulong atomic_min/max
@@ -223,7 +224,7 @@ static void scatter_reduce_metal(const Tensor& self,
         auto pso = lib.getPipelineStateForFunc(
             fmt::format("scatter_{}_dense_{}_{}", op, scalarToMetalTypeString(self), scalarToMetalTypeString(index)));
         [encoder setComputePipelineState:pso];
-        dispatch_chunked(encoder, pso, total, [&](int64_t tid_offset) {
+        mtl_dispatch1DJobChunked(encoder, pso, dispatch_total, [&](int64_t tid_offset) {
           mtl_setArgs(encoder,
                       self,
                       src,
@@ -237,10 +238,13 @@ static void scatter_reduce_metal(const Tensor& self,
       } else {
         auto sizes = index.sizes();
         c10::metal::vec3<uint32_t> ndim_dim = {ndim, static_cast<uint32_t>(dim), 0};
-        auto pso = lib.getPipelineStateForFunc(
-            fmt::format("scatter_{}_strided_{}_{}", op, scalarToMetalTypeString(self), scalarToMetalTypeString(index)));
+        auto pso = lib.getPipelineStateForFunc(fmt::format("scatter_{}_strided_{}_{}{}",
+                                                           op,
+                                                           scalarToMetalTypeString(self),
+                                                           scalarToMetalTypeString(index),
+                                                           serial ? "_serial" : ""));
         [encoder setComputePipelineState:pso];
-        dispatch_chunked(encoder, pso, total, [&](int64_t tid_offset) {
+        mtl_dispatch1DJobChunked(encoder, pso, dispatch_total, [&](int64_t tid_offset) {
           mtl_setArgs(encoder,
                       self,
                       src,
@@ -297,7 +301,7 @@ static void gather_metal(const Tensor& self, int64_t dim, const Tensor& index, c
         auto pso = lib.getPipelineStateForFunc(
             fmt::format("gather_dense_{}_{}", scalarToMetalTypeString(output), scalarToMetalTypeString(index)));
         [encoder setComputePipelineState:pso];
-        dispatch_chunked(encoder, pso, total, [&](int64_t tid_offset) {
+        mtl_dispatch1DJobChunked(encoder, pso, total, [&](int64_t tid_offset) {
           mtl_setArgs(encoder,
                       output,
                       self,
@@ -314,7 +318,7 @@ static void gather_metal(const Tensor& self, int64_t dim, const Tensor& index, c
         auto pso = lib.getPipelineStateForFunc(
             fmt::format("gather_strided_{}_{}", scalarToMetalTypeString(output), scalarToMetalTypeString(index)));
         [encoder setComputePipelineState:pso];
-        dispatch_chunked(encoder, pso, total, [&](int64_t tid_offset) {
+        mtl_dispatch1DJobChunked(encoder, pso, total, [&](int64_t tid_offset) {
           mtl_setArgs(encoder,
                       output,
                       self,
@@ -442,14 +446,6 @@ static void scatter_reduce_dispatch(const Tensor& self,
                                     const ReductionType& reduce) {
   if (self.numel() == 0 || index.numel() == 0 || src.numel() == 0) {
     return;
-  }
-  // sum/prod/mean accumulate via atomics so order matters for floating/complex
-  // dtypes (fp add/mul are non-associative). Integer arithmetic is associative
-  // and stays deterministic
-  const auto dtype = self.scalar_type();
-  if ((reduce == ReductionType::SUM || reduce == ReductionType::PROD || reduce == ReductionType::MEAN) &&
-      (at::isFloatingType(dtype) || at::isComplexType(dtype))) {
-    at::globalContext().alertNotDeterministic("scatter_reduce_mps");
   }
   // Match CPU: scatter_reduce(mean) isn't defined for bool.
   TORCH_CHECK(reduce != ReductionType::MEAN || self.scalar_type() != ScalarType::Bool,

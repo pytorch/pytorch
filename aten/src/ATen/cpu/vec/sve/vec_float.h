@@ -112,6 +112,11 @@ template <>
 struct is_vec_specialized_for<float> : std::bool_constant<true> {};
 
 template <>
+struct VecBoolType<float> {
+  using type = SveVecBool<float>;
+};
+
+template <>
 class Vectorized<float> {
  private:
   vls_float32_t values;
@@ -129,6 +134,9 @@ class Vectorized<float> {
   Vectorized(float val) {
     values = svdup_n_f32(val);
   }
+  // A comparison result as a mask: all bits set in a true lane.
+  Vectorized(VecBool<float> p)
+      : values(svsel_f32(p, ALL_F32_TRUE_MASK, ALL_F32_FALSE_MASK)) {}
   template <
       typename... Args,
       typename = std::enable_if_t<(sizeof...(Args) == size())>>
@@ -165,6 +173,12 @@ class Vectorized<float> {
       const Vectorized<float>& mask_) {
     svbool_t mask =
         svcmpeq_s32(ptrue, svreinterpret_s32_f32(mask_), ALL_S32_TRUE_MASK);
+    return svsel_f32(mask, b, a);
+  }
+  static Vectorized<float> blendv(
+      const Vectorized<float>& a,
+      const Vectorized<float>& b,
+      VecBool<float> mask) {
     return svsel_f32(mask, b, a);
   }
   template <typename step_t>
@@ -221,10 +235,8 @@ class Vectorized<float> {
     }
     return mask;
   }
-  Vectorized<float> isnan() const {
-    // NaN check
-    svbool_t mask = svcmpuo_f32(ptrue, values, ZERO_F32);
-    return svsel_f32(mask, ALL_F32_TRUE_MASK, ALL_F32_FALSE_MASK);
+  VecBool<float> isnan() const {
+    return svcmpuo_f32(ptrue, values, ZERO_F32);
   }
   bool has_inf_nan() const {
     return svptest_any(
@@ -245,6 +257,10 @@ class Vectorized<float> {
   float reduce_max() const {
     return svmaxv_f32(ptrue, values);
   }
+  // A NaN (all bits set) where mask is true, this otherwise.
+  Vectorized<float> or_nan_if(VecBool<float> mask) const {
+    return svsel_f32(mask, ALL_F32_TRUE_MASK, values);
+  }
   Vectorized<float> abs() const {
     return svabs_f32_x(ptrue, values);
   }
@@ -253,7 +269,8 @@ class Vectorized<float> {
     const auto nan_mask = svcmpuo_f32(ptrue, values, ZERO_F32);
     const auto pi = svdup_n_f32(c10::pi<float>);
 
-    const auto neg_mask = svcmplt_f32(ptrue, values, ZERO_F32);
+    const auto neg_mask =
+        svcmplt_n_s32(ptrue, svreinterpret_s32_f32(values), 0);
     auto angle = svsel_f32(neg_mask, pi, ZERO_F32);
     angle = svsel_f32(nan_mask, nan_vec, angle);
     return angle;
@@ -528,18 +545,8 @@ class Vectorized<float> {
   }
   // Implementation is picked from
   // https://github.com/ARM-software/ComputeLibrary/blob/v25.01/src/core/NEON/SVEMath.inl#L179
-#if defined(TORCH_INDUCTOR_PRECOMPILE_HEADERS) && defined(__GNUC__) && \
-    !defined(__clang__) &&                                             \
-    ((__GNUC__ == 14 && __GNUC_MINOR__ < 4) ||                         \
-     (__GNUC__ == 15 && __GNUC_MINOR__ < 3))
-  // GCC 14/15 can ICE when compiling AArch64 SVE intrinsics with PCH enabled
-  // (GCC PR target/123457). The fix is expected in GCC 14.4 and 15.3, and is
-  // backported to only some 14.3 and 15.2 packages, so conservatively guard by
-  // upstream minor version.
-  __attribute__((optimize("O0")))
-#endif
-  Vectorized<float>
-  tanh() const {
+  SVE_GCC_PCH_ICE_WORKAROUND
+  Vectorized<float> tanh() const {
     // Constants used for the tanh calculation.
     const svfloat32_t CONST_1 =
         svdup_n_f32(1.f); // Constant 1.0f for the tanh formula.
@@ -622,34 +629,28 @@ class Vectorized<float> {
   // Comparison using the _CMP_**_OQ predicate.
   //   `O`: get false if an operand is NaN
   //   `Q`: do not raise if an operand is NaN
-  Vectorized<float> operator==(const Vectorized<float>& other) const {
-    svbool_t mask = svcmpeq_f32(ptrue, values, other);
-    return svsel_f32(mask, ALL_F32_TRUE_MASK, ALL_F32_FALSE_MASK);
+  VecBool<float> operator==(const Vectorized<float>& other) const {
+    return svcmpeq_f32(ptrue, values, other);
   }
 
-  Vectorized<float> operator!=(const Vectorized<float>& other) const {
-    svbool_t mask = svcmpne_f32(ptrue, values, other);
-    return svsel_f32(mask, ALL_F32_TRUE_MASK, ALL_F32_FALSE_MASK);
+  VecBool<float> operator!=(const Vectorized<float>& other) const {
+    return svcmpne_f32(ptrue, values, other);
   }
 
-  Vectorized<float> operator<(const Vectorized<float>& other) const {
-    svbool_t mask = svcmplt_f32(ptrue, values, other);
-    return svsel_f32(mask, ALL_F32_TRUE_MASK, ALL_F32_FALSE_MASK);
+  VecBool<float> operator<(const Vectorized<float>& other) const {
+    return svcmplt_f32(ptrue, values, other);
   }
 
-  Vectorized<float> operator<=(const Vectorized<float>& other) const {
-    svbool_t mask = svcmple_f32(ptrue, values, other);
-    return svsel_f32(mask, ALL_F32_TRUE_MASK, ALL_F32_FALSE_MASK);
+  VecBool<float> operator<=(const Vectorized<float>& other) const {
+    return svcmple_f32(ptrue, values, other);
   }
 
-  Vectorized<float> operator>(const Vectorized<float>& other) const {
-    svbool_t mask = svcmpgt_f32(ptrue, values, other);
-    return svsel_f32(mask, ALL_F32_TRUE_MASK, ALL_F32_FALSE_MASK);
+  VecBool<float> operator>(const Vectorized<float>& other) const {
+    return svcmpgt_f32(ptrue, values, other);
   }
 
-  Vectorized<float> operator>=(const Vectorized<float>& other) const {
-    svbool_t mask = svcmpge_f32(ptrue, values, other);
-    return svsel_f32(mask, ALL_F32_TRUE_MASK, ALL_F32_FALSE_MASK);
+  VecBool<float> operator>=(const Vectorized<float>& other) const {
+    return svcmpge_f32(ptrue, values, other);
   }
 
   Vectorized<float> eq(const Vectorized<float>& other) const;
@@ -759,32 +760,32 @@ Vectorized<float> inline operator^(
 
 Vectorized<float> inline Vectorized<float>::eq(
     const Vectorized<float>& other) const {
-  return (*this == other) & Vectorized<float>(1.0f);
+  return svsel_f32(*this == other, ONE_F32, ZERO_F32);
 }
 
 Vectorized<float> inline Vectorized<float>::ne(
     const Vectorized<float>& other) const {
-  return (*this != other) & Vectorized<float>(1.0f);
+  return svsel_f32(*this != other, ONE_F32, ZERO_F32);
 }
 
 Vectorized<float> inline Vectorized<float>::gt(
     const Vectorized<float>& other) const {
-  return (*this > other) & Vectorized<float>(1.0f);
+  return svsel_f32(*this > other, ONE_F32, ZERO_F32);
 }
 
 Vectorized<float> inline Vectorized<float>::ge(
     const Vectorized<float>& other) const {
-  return (*this >= other) & Vectorized<float>(1.0f);
+  return svsel_f32(*this >= other, ONE_F32, ZERO_F32);
 }
 
 Vectorized<float> inline Vectorized<float>::lt(
     const Vectorized<float>& other) const {
-  return (*this < other) & Vectorized<float>(1.0f);
+  return svsel_f32(*this < other, ONE_F32, ZERO_F32);
 }
 
 Vectorized<float> inline Vectorized<float>::le(
     const Vectorized<float>& other) const {
-  return (*this <= other) & Vectorized<float>(1.0f);
+  return svsel_f32(*this <= other, ONE_F32, ZERO_F32);
 }
 
 template <>
@@ -801,16 +802,25 @@ inline void convert(const float* src, float* dst, int64_t n) {
   }
 }
 
+// The Half conversions below access Half values as their only member.
+static_assert(
+    std::is_standard_layout_v<at::Half> &&
+    std::is_same_v<decltype(at::Half::x), uint16_t> &&
+    sizeof(at::Half) == sizeof(uint16_t));
+
 template <>
 inline void convert(const float* src, at::Half* dst, int64_t n) {
   const int64_t fraction = n % Vectorized<float>::size();
+  // Access the values as their uint16_t member: GCC assumes that float16_t
+  // accesses cannot alias at::Half (strict aliasing).
+  auto dst_u16 = reinterpret_cast<uint16_t*>(dst);
   svbool_t pg_16 = svwhilelt_b16(0ull, Vectorized<float>::size());
   svbool_t pg_32 = svwhilelt_b32(0ull, Vectorized<float>::size());
 #pragma unroll
   for (int64_t i = 0; i < n - fraction; i += Vectorized<float>::size()) {
     svfloat16_t src_vec = svuzp1_f16(
         svcvt_f16_f32_x(ptrue, svldnt1_f32(pg_32, src + i)), ZERO_F16);
-    svst1_f16(pg_16, reinterpret_cast<float16_t*>(dst) + i, src_vec);
+    svst1_u16(pg_16, dst_u16 + i, svreinterpret_u16_f16(src_vec));
   }
 #pragma unroll
   for (int64_t i = n - fraction; i < n; i += Vectorized<float>::size()) {
@@ -818,20 +828,21 @@ inline void convert(const float* src, at::Half* dst, int64_t n) {
     pg_32 = svwhilelt_b32(i, n);
     svfloat16_t src_vec = svuzp1_f16(
         svcvt_f16_f32_x(ptrue, svldnt1_f32(pg_32, src + i)), ZERO_F16);
-    svst1_f16(pg_16, reinterpret_cast<float16_t*>(dst) + i, src_vec);
+    svst1_u16(pg_16, dst_u16 + i, svreinterpret_u16_f16(src_vec));
   }
 }
 
 template <>
 inline void convert(const at::Half* src, float* dst, int64_t n) {
   const int64_t fraction = n % Vectorized<float>::size();
+  // Access the values as their uint16_t member, as above.
+  auto src_u16 = reinterpret_cast<const uint16_t*>(src);
   svbool_t pg_16 = svwhilelt_b16(0ull, Vectorized<float>::size());
   svbool_t pg_32 = svwhilelt_b32(0ull, Vectorized<float>::size());
 #pragma unroll
   for (int64_t i = 0; i < n - fraction; i += Vectorized<float>::size()) {
     svfloat16_t src_vec = svzip1_f16(
-        svldnt1_f16(pg_16, reinterpret_cast<const float16_t*>(src) + i),
-        ZERO_F16);
+        svreinterpret_f16_u16(svldnt1_u16(pg_16, src_u16 + i)), ZERO_F16);
     svst1_f32(pg_32, dst + i, svcvt_f32_f16_x(ptrue, src_vec));
   }
 #pragma unroll
@@ -839,8 +850,7 @@ inline void convert(const at::Half* src, float* dst, int64_t n) {
     pg_16 = svwhilelt_b16(i, n);
     pg_32 = svwhilelt_b32(i, n);
     svfloat16_t src_vec = svzip1_f16(
-        svldnt1_f16(pg_16, reinterpret_cast<const float16_t*>(src) + i),
-        ZERO_F16);
+        svreinterpret_f16_u16(svldnt1_u16(pg_16, src_u16 + i)), ZERO_F16);
     svst1_f32(pg_32, dst + i, svcvt_f32_f16_x(ptrue, src_vec));
   }
 }
