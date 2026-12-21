@@ -1,5 +1,6 @@
 # Owner(s): ["module: tests"]
 
+import math
 import random
 from itertools import permutations, product
 
@@ -27,6 +28,7 @@ from torch.testing._internal.common_utils import (
     HardwareClassification,
     parametrize,
     run_tests,
+    serialTest,
     skipIfTorchDynamo,
     slowTest,
     TEST_WITH_ROCM,
@@ -141,6 +143,36 @@ class SortTestHelpers:
                         # just the one specified in if condition
                         self.assertEqual(r1.values.stride(), t.stride())
                         self.assertEqual(r1.indices.stride(), t.stride())
+
+    def _run_isin(self, path, elements, test_elements, **kwargs):
+        if (
+            path == "default"
+            or not isinstance(elements, torch.Tensor)
+            or not isinstance(test_elements, torch.Tensor)
+            or elements.numel() == 0
+            or test_elements.numel() == 0
+        ):
+            return torch.isin(elements, test_elements, **kwargs)
+        # Repeated inputs aren't unique
+        kwargs.pop("assume_unique", None)
+        # Make the inputs big enough for every backend's isin to sort
+        numel = elements.numel()
+        num_repeats = math.ceil(4096 / numel)
+        num_test_repeats = math.ceil(4096 / test_elements.numel())
+        large_elements = elements.reshape(-1).repeat(num_repeats)
+        large_test_elements = test_elements.reshape(-1).repeat(num_test_repeats)
+        result = torch.isin(large_elements, large_test_elements, **kwargs)
+        self.assertEqual(result, result[:numel].repeat(num_repeats))
+        return result[:numel].view_as(elements)
+
+    def _check_isin_path(self, device, path):
+        # Fails if a backend's isin heuristic outgrows the inputs _run_isin builds
+        a = torch.arange(4, device=device)
+        b = torch.arange(8, device=device)
+        with torch.profiler.profile() as prof:
+            self._run_isin(path, a, b)
+        ran_sorting = any(e.name == "aten::sort" for e in prof.events())
+        self.assertEqual(ran_sorting, path == "sorting")
 
 
 class TestSortAndSelectDevice(SortTestHelpers, TestCase):
@@ -1218,10 +1250,11 @@ class TestSortAndSelectDevice(SortTestHelpers, TestCase):
     @dtypes(*all_types())
     @dtypesIfCUDA(*all_types_and(torch.half))
     @dtypesIfXPU(*all_types_and(torch.half))
-    def test_isin(self, device, dtype):
+    @parametrize("path", ["default", "sorting"])
+    def test_isin(self, device, dtype, path):
         def assert_isin_equal(a, b):
             # Compare to the numpy reference implementation.
-            x = torch.isin(a, b)
+            x = self._run_isin(path, a, b)
             a = a.cpu().numpy() if torch.is_tensor(a) else np.array(a)
             b = b.cpu().numpy() if torch.is_tensor(b) else np.array(b)
             y = np.isin(a, b)
@@ -1257,115 +1290,130 @@ class TestSortAndSelectDevice(SortTestHelpers, TestCase):
             return expected
 
         # Adapted from numpy's in1d tests
-        for mult in [1, 10]:
-            for invert in [False, True]:
-                a = torch.tensor([5, 7, 1, 2], device=device, dtype=dtype)
-                b = torch.tensor([2, 4, 3, 1, 5] * mult, device=device, dtype=dtype)
-                ec = define_expected([True, False, True, True], invert=invert)
-                c = torch.isin(a, b, assume_unique=True, invert=invert)
-                self.assertEqual(c, ec)
+        for invert in [False, True]:
+            a = torch.tensor([5, 7, 1, 2], device=device, dtype=dtype)
+            b = torch.tensor([2, 4, 3, 1, 5], device=device, dtype=dtype)
+            ec = define_expected([True, False, True, True], invert=invert)
+            c = self._run_isin(path, a, b, assume_unique=True, invert=invert)
+            self.assertEqual(c, ec)
 
-                a[0] = 8
-                ec = define_expected([False, False, True, True], invert=invert)
-                c = torch.isin(a, b, assume_unique=True, invert=invert)
-                self.assertEqual(c, ec)
+            a[0] = 8
+            ec = define_expected([False, False, True, True], invert=invert)
+            c = self._run_isin(path, a, b, assume_unique=True, invert=invert)
+            self.assertEqual(c, ec)
 
-                a[0], a[3] = 4, 8
-                ec = define_expected([True, False, True, False], invert=invert)
-                c = torch.isin(a, b, assume_unique=True, invert=invert)
-                self.assertEqual(c, ec)
+            a[0], a[3] = 4, 8
+            ec = define_expected([True, False, True, False], invert=invert)
+            c = self._run_isin(path, a, b, assume_unique=True, invert=invert)
+            self.assertEqual(c, ec)
 
-                a = torch.tensor(
-                    [5, 4, 5, 3, 4, 4, 3, 4, 3, 5, 2, 1, 5, 5],
-                    device=device,
-                    dtype=dtype,
-                )
-                b = torch.tensor([2, 3, 4] * mult, device=device, dtype=dtype)
+            a = torch.tensor(
+                [5, 4, 5, 3, 4, 4, 3, 4, 3, 5, 2, 1, 5, 5],
+                device=device,
+                dtype=dtype,
+            )
+            b = torch.tensor([2, 3, 4], device=device, dtype=dtype)
+            ec = define_expected(
+                [
+                    False,
+                    True,
+                    False,
+                    True,
+                    True,
+                    True,
+                    True,
+                    True,
+                    True,
+                    False,
+                    True,
+                    False,
+                    False,
+                    False,
+                ],
+                invert=invert,
+            )
+            c = self._run_isin(path, a, b, invert=invert)
+            self.assertEqual(c, ec)
+
+            b = torch.tensor([2, 3, 4, 5, 5, 4], device=device, dtype=dtype)
+            ec = define_expected(
+                [
+                    True,
+                    True,
+                    True,
+                    True,
+                    True,
+                    True,
+                    True,
+                    True,
+                    True,
+                    True,
+                    True,
+                    False,
+                    True,
+                    True,
+                ],
+                invert=invert,
+            )
+            c = self._run_isin(path, a, b, invert=invert)
+            self.assertEqual(c, ec)
+
+            a = torch.tensor([5, 7, 1, 2], device=device, dtype=dtype)
+            b = torch.tensor([2, 4, 3, 1, 5], device=device, dtype=dtype)
+            ec = define_expected([True, False, True, True], invert=invert)
+            c = self._run_isin(path, a, b, invert=invert)
+            self.assertEqual(c, ec)
+
+            a = torch.tensor([5, 7, 1, 1, 2], device=device, dtype=dtype)
+            b = torch.tensor([2, 4, 3, 3, 1, 5], device=device, dtype=dtype)
+            ec = define_expected([True, False, True, True, True], invert=invert)
+            c = self._run_isin(path, a, b, invert=invert)
+            self.assertEqual(c, ec)
+
+            a = torch.tensor([5, 5], device=device, dtype=dtype)
+            b = torch.tensor([2, 2], device=device, dtype=dtype)
+            ec = define_expected([False, False], invert=invert)
+            c = self._run_isin(path, a, b, invert=invert)
+            self.assertEqual(c, ec)
+
+            # multi-dimensional input case
+            for unique in [False, True]:
+                a = torch.arange(6, device=device, dtype=dtype).reshape([2, 3])
+                b = torch.arange(3, 30, device=device, dtype=dtype)
                 ec = define_expected(
-                    [
-                        False,
-                        True,
-                        False,
-                        True,
-                        True,
-                        True,
-                        True,
-                        True,
-                        True,
-                        False,
-                        True,
-                        False,
-                        False,
-                        False,
-                    ],
-                    invert=invert,
+                    [[False, False, False], [True, True, True]], invert=invert
                 )
-                c = torch.isin(a, b, invert=invert)
+                c = self._run_isin(path, a, b, invert=invert, assume_unique=unique)
                 self.assertEqual(c, ec)
 
-                b = torch.tensor(
-                    [2, 3, 4] * mult + [5, 5, 4] * mult, device=device, dtype=dtype
-                )
-                ec = define_expected(
-                    [
-                        True,
-                        True,
-                        True,
-                        True,
-                        True,
-                        True,
-                        True,
-                        True,
-                        True,
-                        True,
-                        True,
-                        False,
-                        True,
-                        True,
-                    ],
-                    invert=invert,
-                )
-                c = torch.isin(a, b, invert=invert)
-                self.assertEqual(c, ec)
+    @dtypes(*floating_types_and(torch.half, torch.bfloat16))
+    @parametrize("invert", [False, True])
+    @parametrize("path", ["default", "sorting"])
+    def test_isin_nan(self, device, dtype, invert, path):
+        elements = torch.tensor([1.0, nan, 2.0, 5.0], device=device, dtype=dtype)
+        cases = [
+            ([nan, 1.0, 2.0], [True, False, True, False]),
+            ([nan] * 200 + [1.0, 2.0], [True, False, True, False]),
+            ([nan] * 200, [False] * 4),
+        ]
+        for test_values, expected_values in cases:
+            test_elements = torch.tensor(test_values, device=device, dtype=dtype)
+            expected = torch.tensor(expected_values, device=device)
+            if invert:
+                expected = expected.logical_not()
+            actual = self._run_isin(path, elements, test_elements, invert=invert)
+            self.assertEqual(actual, expected)
 
-                a = torch.tensor([5, 7, 1, 2], device=device, dtype=dtype)
-                b = torch.tensor([2, 4, 3, 1, 5] * mult, device=device, dtype=dtype)
-                ec = define_expected([True, False, True, True], invert=invert)
-                c = torch.isin(a, b, invert=invert)
-                self.assertEqual(c, ec)
-
-                a = torch.tensor([5, 7, 1, 1, 2], device=device, dtype=dtype)
-                b = torch.tensor([2, 4, 3, 3, 1, 5] * mult, device=device, dtype=dtype)
-                ec = define_expected([True, False, True, True, True], invert=invert)
-                c = torch.isin(a, b, invert=invert)
-                self.assertEqual(c, ec)
-
-                a = torch.tensor([5, 5], device=device, dtype=dtype)
-                b = torch.tensor([2, 2] * mult, device=device, dtype=dtype)
-                ec = define_expected([False, False], invert=invert)
-                c = torch.isin(a, b, invert=invert)
-                self.assertEqual(c, ec)
-
-                # multi-dimensional input case using sort-based algo
-                for assume_unique in [False, True]:
-                    a = torch.arange(6, device=device, dtype=dtype).reshape([2, 3])
-                    b = torch.arange(3, 30, device=device, dtype=dtype)
-                    ec = define_expected(
-                        [[False, False, False], [True, True, True]], invert=invert
-                    )
-                    c = torch.isin(a, b, invert=invert, assume_unique=assume_unique)
-                    self.assertEqual(c, ec)
-
-    def test_isin_different_dtypes(self, device):
+    @parametrize("path", ["default", "sorting"])
+    def test_isin_different_dtypes(self, device, path):
         supported_types = all_types() if device == "cpu" else all_types_and(torch.half)
-        for mult in [1, 10]:
-            for assume_unique in [False, True]:
-                for dtype1, dtype2 in product(supported_types, supported_types):
-                    a = torch.tensor([1, 2, 3], device=device, dtype=dtype1)
-                    b = torch.tensor([3, 4, 5] * mult, device=device, dtype=dtype2)
-                    ec = torch.tensor([False, False, True], device=device)
-                    c = torch.isin(a, b, assume_unique=assume_unique)
-                    self.assertEqual(c, ec)
+        for assume_unique in [False, True]:
+            for dtype1, dtype2 in product(supported_types, supported_types):
+                a = torch.tensor([1, 2, 3], device=device, dtype=dtype1)
+                b = torch.tensor([3, 4, 5], device=device, dtype=dtype2)
+                ec = torch.tensor([False, False, True], device=device)
+                c = self._run_isin(path, a, b, assume_unique=assume_unique)
+                self.assertEqual(c, ec)
 
     @onlyAccelerator
     @dtypes(*all_types())
@@ -1452,8 +1500,12 @@ class TestSortAndSelectCPU(SortTestHelpers, TestCase):
         vals, idxs = torch.sort(tensor, descending=descending, stable=stable)
         self._check_sort_1d(tensor, vals, idxs, descending, stable)
 
+    @parametrize("path", ["default", "sorting"])
+    def test_isin_dispatch(self, device, path):
+        self._check_isin_path(device, path)
 
-class TestSortAndSelectCUDA(TestCase):
+
+class TestSortAndSelectCUDA(SortTestHelpers, TestCase):
     hw_classification = HardwareClassification.CUDA
 
     def test_topk_noncontiguous_gpu(self, device):
@@ -1539,6 +1591,161 @@ class TestSortAndSelectCUDA(TestCase):
                             self.assertEqual(actual, expected, msg=msg)
                         else:
                             self.assertEqual(idx.cpu(), expected_idx, msg=msg)
+
+    @dtypes(torch.float32, torch.bfloat16, torch.float16)
+    def test_topk_short_slices(self, device, dtype):
+        # Many short slices (on gfx1250 the wave select for k <= 16). Values include
+        # ties, -0.0 next to +0.0, NaN and denormals. Slices of up to 256 elements take the warp sort
+        # on ROCm 7.0 and later: GTOp/LTOp order (-0.0 == +0.0, NaN above everything), sorted output.
+        # Elsewhere the radix select: radix-key order (+0.0 above -0.0), gather order.
+        def check(actual, expected, msg):
+            self.assertEqual(actual, expected, atol=0, rtol=0, equal_nan=True, msg=msg)
+
+        def radix_key(x):
+            bits = 32 if x.dtype == torch.float32 else 16
+            mask = (1 << bits) - 1
+            int_dtype = torch.int32 if bits == 32 else torch.int16
+            b = x.view(int_dtype).to(torch.int64) & mask
+            sign = b >> (bits - 1)
+            key = torch.where(sign == 1, b ^ mask, b ^ (1 << (bits - 1)))
+            return torch.where(torch.isnan(x), mask, key), mask
+
+        # Around the gfx1250 wave select's gates: 512 slices, slices of 4096 elements, the
+        # largest k for slices of up to 64, 128 and 256 elements, and the slice count that
+        # slices above 256 elements need for k > 8.
+        shapes = [(1000, 64), (1000, 65), (1000, 128), (1000, 129), (4097, 256)]
+        shapes += [(777, 300), (2304, 300), (4097, 512), (512, 4096), (511, 2048)]
+        shapes += [(600, 4097), (9, 2000)]
+        kinds = ("randn", "ties", "zeros_nan", "signed_zeros", "denormals")
+        hip = torch.version.hip
+        hip_version = tuple(int(v) for v in hip.split(".")[:2]) if hip else (0, 0)
+        for (rows, cols), kind in product(shapes, kinds):
+            warp_sort = hip_version >= (7, 0) and cols <= 256
+            if kind == "denormals" and warp_sort:
+                # GTOp/LTOp compare floats, which the build may flush to zero.
+                continue
+            if kind == "randn":
+                x = torch.randn(rows, cols, device=device, dtype=dtype)
+            elif kind == "denormals":
+                tiny = torch.finfo(dtype).tiny / 4
+                ints = torch.randint(-3, 4, (rows, cols)).double()
+                x = (ints * tiny).to(dtype).to(device)
+            elif kind == "signed_zeros":
+                # -1.0, -0.0 and +0.0, so that the k-th value of the largest is a zero.
+                x = torch.randint(-1, 1, (rows, cols), device=device).to(dtype)
+                flip = (x == 0) & (torch.rand(rows, cols, device=device) < 0.5)
+                x = torch.where(flip, -x, x)
+            else:
+                x = torch.randint(-2, 3, (rows, cols), device=device).to(dtype)
+                if kind == "zeros_nan":
+                    x = torch.where(torch.rand(rows, cols, device=device) < 0.5, -x, x)
+                    if not warp_sort:
+                        x[torch.rand(rows, cols, device=device) < 0.05] = nan
+            for largest in (True, False):
+                if kind == "signed_zeros" and not largest:
+                    # +1.0, -0.0 and +0.0: the k-th value of the smallest is a zero.
+                    x = -x
+                x_cpu = x.cpu()
+                key, mask = radix_key(x_cpu)
+                if warp_sort:
+                    zero_key = radix_key(torch.zeros_like(x_cpu))[0]
+                    key = torch.where(x_cpu == 0, zero_key, key)
+                if not largest:
+                    key = mask - key
+                pos = torch.arange(cols)
+                sort_key = key * (cols + 1) + (cols - pos)
+                ranked_all = torch.argsort(sort_key, dim=1, descending=True)
+                for k in (1, 2, 3, 4, 5, 8, 9, 12, 13, 16, 20, 50):
+                    ranked = ranked_all[:, :k]
+                    if warp_sort:
+                        expected_idx = ranked
+                    else:
+                        sel_key = key.gather(1, ranked)
+                        tie = sel_key == sel_key[:, -1:]
+                        tie_key = tie.to(torch.int64) * (cols + 1) + ranked
+                        expected_idx = ranked.gather(1, torch.argsort(tie_key, dim=1))
+                    for sorted_, transposed in product((False, True), (False, True)):
+                        msg = f"{rows=} {cols=} {kind=} {k=} {largest=} {sorted_=} {transposed=}"
+                        kw = dict(largest=largest, sorted=sorted_)
+                        if transposed:
+                            values, idx = torch.topk(x.t().contiguous(), k, dim=0, **kw)
+                            values, idx = values.t(), idx.t()
+                        else:
+                            values, idx = torch.topk(x, k, **kw)
+                        check(values, x.gather(1, idx), msg)
+                        if sorted_:
+                            actual = idx.cpu().sort().values
+                            expected = expected_idx.sort().values
+                            self.assertEqual(actual, expected, msg=msg)
+                        else:
+                            self.assertEqual(idx.cpu(), expected_idx, msg=msg)
+
+    @dtypes(torch.bfloat16, torch.float32)
+    def test_topk_long_slices(self, device, dtype):
+        # Long slices take the multi-block radix select. Each thread counts
+        # several items per radix pass there, which on gfx1250 selects the
+        # lane-private digit counts (4 to 7 items per thread on the many-slice
+        # shapes). Few distinct values force many ties.
+        shapes = [(64, 307200, 240), (16, 81920, 20), (2000, 1024, 50), (900, 1800, 17)]
+        self._test_topk_multiblock_gather(device, dtype, shapes, (None, 1000))
+
+    def _test_topk_multiblock_gather(self, device, dtype, shapes, highs):
+        def check(actual, expected, msg):
+            self.assertEqual(actual, expected, atol=0, rtol=0, msg=msg)
+
+        for (rows, cols, k), high in product(shapes, highs):
+            if high is None:
+                x = torch.randn(rows, cols, device=device, dtype=dtype)
+            else:
+                x = torch.randint(0, high, (rows, cols), device=device).to(dtype)
+            x_cpu = x.cpu()
+            shape_msg = f"{rows=} {cols=} {k=} {high=}"
+            # The same slices with a non-unit stride, and starting one element past an aligned address.
+            layouts = {"contiguous": x}
+            if rows != 81:
+                layouts["transposed"] = x.t().contiguous()
+                flat = torch.empty(rows * cols + 1, device=device, dtype=dtype)
+                misaligned = flat[1:].view(rows, cols)
+                layouts["misaligned"] = misaligned.copy_(x)
+            for largest in (True, False):
+                expected_values = x_cpu.topk(k, largest=largest).values
+                kth = expected_values[:, -1:]
+                expected_idx = _topk_gather_order(x_cpu, kth, k, largest)
+                for sorted_, (layout, inp) in product((True, False), layouts.items()):
+                    msg = f"{shape_msg} {largest=} {sorted_=} {layout=}"
+                    kw = dict(largest=largest, sorted=sorted_)
+                    if layout == "transposed":
+                        values, idx = torch.topk(inp, k, dim=0, **kw)
+                        values, idx = values.t(), idx.t()
+                    else:
+                        values, idx = torch.topk(inp, k, **kw)
+                    check(values, x.gather(1, idx), msg)
+                    if sorted_:
+                        check(values.cpu(), expected_values, msg)
+                        actual = idx.cpu().sort().values
+                        expected = expected_idx.sort().values
+                        self.assertEqual(actual, expected, msg=msg)
+                    else:
+                        self.assertEqual(idx.cpu(), expected_idx, msg=msg)
+
+    @dtypes(torch.float16, torch.bfloat16, torch.float64)
+    def test_topk_multiblock_gather(self, device, dtype):
+        # Long slices take the multi-block radix select, whose last pass writes each block's
+        # selected items at their rank in index order. A block reads rows of BLOCK_THREADS
+        # (256) consecutive items, one item per thread per row, so on gfx1250 each wave ranks a
+        # 32-item strip of every row. Rows are cut from the [81, 1216039] k=100 and
+        # [730, 150780] k=2500 cases; (3, 100003) ends partway through a row and through a
+        # wave's strip of it. Few distinct values put more items at the k-th value than fit in k.
+        shapes = [(8, 1216039, 100), (64, 150780, 2500), (3, 100003, 777)]
+        self._test_topk_multiblock_gather(device, dtype, shapes, (None, 4))
+
+    @serialTest()
+    @largeTensorTest("4GB", "cpu")
+    @dtypes(torch.float16)
+    def test_topk_multiblock_gather_full(self, device, dtype):
+        # The full [81, 1216039] k=100 case: blocks hold the most rows a block allows
+        # (MAX_ITEMS_PER_THREAD). The CPU reference needs about 2 GB.
+        self._test_topk_multiblock_gather(device, dtype, [(81, 1216039, 100)], (None,))
 
     @dtypes(torch.bfloat16, torch.float16, torch.float32)
     def test_topk_deterministic_ties(self, device, dtype):
@@ -1864,6 +2071,10 @@ class TestSortAndSelectCUDA(TestCase):
         # spot-check past INT_MAX rather than gathering all k indices
         tail = slice(k - 1024, k)
         self.assertEqual(data[indices[tail]], values[tail])
+
+    @parametrize("path", ["default", "sorting"])
+    def test_isin_dispatch(self, device, path):
+        self._check_isin_path(device, path)
 
 
 instantiate_device_type_tests(TestSortAndSelectDevice, globals(), allow_xpu=True)

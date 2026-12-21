@@ -27,6 +27,7 @@ import random
 import re
 import sys
 import types
+import typing
 import weakref
 from collections.abc import Callable, Sequence
 from random import Random
@@ -37,7 +38,7 @@ import torch._C
 import torch._numpy as tnp
 import torch.utils._pytree as pytree
 from torch._dynamo.variables.lists import TupleVariable
-from torch._guards import Source
+from torch._guards import ReconstructionStatus, Source
 
 from .. import config, graph_break_hints, trace_rules, variables
 from ..bytecode_transformation import (
@@ -87,12 +88,20 @@ from .base import (
 from .constant import ConstantVariable
 from .functions import (
     NestedUserFunctionVariable,
+    unimplemented_undecidable_method_receiver,
     UserFunctionVariable,
     UserMethodVariable,
 )
-from .object_protocol import mro_attr_source, python_constant_repr_impl
+from .object_protocol import (
+    guard_mro_absent,
+    mro_attr_source,
+    mro_lookup,
+    python_constant_repr_impl,
+    vt_identity_compare,
+)
 from .user_defined import (
     call_random_fn,
+    is_standard_delattr,
     is_standard_setattr,
     RandomCallOnSource,
     UserDefinedObjectVariable,
@@ -221,16 +230,27 @@ class SuperVariable(VariableTracker):
         # pyrefly: ignore [unbound-name]
         for index in range(start_index, len(search_mro)):
             # Don't call getattr, just check the __dict__ of the class
-            if resolved_getattr := search_mro[index].__dict__.get(name, NO_SUCH_SUBOBJ):
-                if resolved_getattr is not NO_SUCH_SUBOBJ:
-                    # Equivalent of something like type(L['self']).__mro__[1].attr_name
-                    if type_to_use_source:
-                        source = AttrSource(
-                            GetItemSource(TypeMROSource(type_to_use_source), index),
-                            name,
-                        )
-                    return resolved_getattr, source
+            resolved_getattr = search_mro[index].__dict__.get(name, NO_SUCH_SUBOBJ)
+            if resolved_getattr is not NO_SUCH_SUBOBJ:
+                # Equivalent of something like type(L['self']).__mro__[1].attr_name
+                if type_to_use_source:
+                    source = AttrSource(
+                        GetItemSource(TypeMROSource(type_to_use_source), index),
+                        name,
+                    )
+                return resolved_getattr, source
 
+        if mro_lookup(super, name) is NO_SUCH_SUBOBJ:
+            # super_getattro falls back to PyObject_GenericGetAttr on the super
+            # object, which has no such attribute either.
+            if type_to_use_source:
+                stop = len(search_mro)
+                guard_mro_absent(
+                    tx, type_to_use, type_to_use_source, name, stop, start_index
+                )
+            msg = f"'super' object has no attribute '{name}'"
+            kwargs = {"name": variables.ConstantVariable.create(name)}
+            raise_observed_exception(AttributeError, tx, args=[msg], kwargs=kwargs)
         unimplemented(
             gb_type="Unable to resolve super getattr",
             context="",
@@ -378,15 +398,9 @@ class SuperVariable(VariableTracker):
                     self.objvar.value_type,  # type: ignore[attr-defined]
                     cls_source,
                 )
-            if source is None:
-                raise AssertionError(
-                    "source must not be None for classmethod resolution"
-                )
+            fn_source = source and AttrSource(source, "__func__")
             fn_vt = VariableTracker.build(
-                tx,
-                inner_fn.__func__,
-                source=AttrSource(source, "__func__"),
-                realize=True,
+                tx, inner_fn.__func__, source=fn_source, realize=True
             )
             return fn_vt.call_function(tx, [cls_variable, *args], kwargs)
         elif isinstance(inner_fn, types.FunctionType):
@@ -415,6 +429,21 @@ class SuperVariable(VariableTracker):
 
             no_keywords(tx, "wrapper __setattr__", kwargs)
             return object_generic_setattr(tx, self.objvar, *args)
+        elif is_standard_delattr(inner_fn) and isinstance(
+            self.objvar, UserDefinedObjectVariable
+        ):
+            from .object_protocol import object_generic_setattr
+
+            no_keywords(tx, "wrapper __delattr__", kwargs)
+            return object_generic_setattr(tx, self.objvar, args[0], None)
+        elif isinstance(self.objvar, variables.UserDefinedClassVariable) and (
+            inner_fn == type.__setattr__.__get__(self.objvar.value)
+            or inner_fn == type.__delattr__.__get__(self.objvar.value)
+        ):
+            # super().__setattr__ from a metaclass __setattr__: type_setattro.
+            no_keywords(tx, f"wrapper {name}", kwargs)
+            value = args[1] if name == "__setattr__" else None
+            return self.objvar.type_setattro(tx, args[0], value)
         elif inner_fn is object.__delattr__:
             attr = args[0]
             try:
@@ -1655,6 +1684,21 @@ class GetAttrVariable(VariableTracker):  # noqa: RVT001
             raise NotImplementedError
         return inspect.getattr_static(step2, name)
 
+    def can_reconstruct(
+        self, codegen: "PyCodegen", *, visiting: set[int]
+    ) -> ReconstructionStatus:
+        if (
+            type(self) is not GetAttrVariable
+            or type(self.obj) is not variables.TensorVariable
+        ):
+            return ReconstructionStatus.UNKNOWN
+        if (
+            codegen.graph_output_var is None
+            and not codegen.reconstruction_graph_outputs
+        ):
+            return ReconstructionStatus.UNKNOWN
+        return codegen.can_reconstruct(self.obj, visiting=visiting)
+
     def reconstruct(self, codegen: "PyCodegen") -> None:
         codegen(self.obj)
         codegen.extend_output(codegen.create_load_attrs(self.name))
@@ -1737,6 +1781,9 @@ class CallMethodVariable(VariableTracker):  # noqa: RVT001
     def as_python_constant(self) -> Any:
         return getattr(self.obj.as_python_constant(), self.method_name)
 
+    # The receiver itself, not the constant copy as_python_constant would give.
+    tp_getset = {"__self__": GetSet(lambda s, _: s.obj, readonly_setter)}
+
     def tp_hash_impl(self, tx: "InstructionTranslatorBase") -> tuple[int, bool]:
         try:
             return hash(self.as_python_constant()), False
@@ -1770,6 +1817,29 @@ class CallMethodVariable(VariableTracker):  # noqa: RVT001
 
     def tp_repr_impl(self, tx: "InstructionTranslatorBase") -> VariableTracker:
         return python_constant_repr_impl(self, tx)
+
+    def tp_richcompare_impl(
+        self, tx: "InstructionTranslatorBase", other: VariableTracker, op: str
+    ) -> VariableTracker:
+        # meth_richcompare / method_richcompare: only == and != against another
+        # bound method; equal iff the names resolve to the same function on
+        # their types and the receivers are the same object.
+        if op not in ("__eq__", "__ne__") or not isinstance(other, CallMethodVariable):
+            return variables.ConstantVariable.create(NotImplemented)
+        fn = mro_lookup(self.obj.python_type(), self.method_name)
+        other_fn = mro_lookup(other.obj.python_type(), other.method_name)
+        if fn is NO_SUCH_SUBOBJ or other_fn is NO_SUCH_SUBOBJ:
+            # A receiver whose python_type() does not hold the method, e.g.
+            # AutogradFunctionVariable.apply: fall back to the name.
+            equal = self.method_name == other.method_name
+        else:
+            equal = fn is other_fn
+        if equal:
+            same_self = vt_identity_compare(self.obj, other.obj)
+            if same_self is None:
+                unimplemented_undecidable_method_receiver(self, other, op)
+            equal = same_self.as_python_constant()
+        return variables.ConstantVariable.create(equal if op == "__eq__" else not equal)
 
 
 class PythonModuleVariable(VariableTracker):
@@ -1844,7 +1914,11 @@ class TypingVariable(VariableTracker):
                 explanation=f"Cannot subscript typing construct {self.value} with a non-constant key.",
                 hints=[*graph_break_hints.SUPPORTABLE],
             )
-        new_typing = cast(Any, self.value)[key.as_python_constant()]
+        try:
+            new_typing = cast(Any, self.value)[key.as_python_constant()]
+        except Exception as e:
+            # e.g. a TypeError for the wrong number of type arguments.
+            raise_observed_exception(type(e), tx, args=list(e.args))
         return VariableTracker.build(tx, new_typing)
 
     def tp_richcompare_impl(
@@ -1887,8 +1961,11 @@ class TypingVariable(VariableTracker):
         if not other.is_python_constant():
             return VariableTracker.build(tx, NotImplemented)
         other_val = other.as_python_constant()
-        # pyrefly: ignore[bad-argument-count]
-        result = type(self.value).__or__(self.value, other_val)
+        # A reflected `other | self` runs self's __ror__, which keeps `other` first.
+        method = getattr(type(self.value), "__ror__" if reverse else "__or__", None)
+        if method is None:
+            return VariableTracker.build(tx, NotImplemented)
+        result = method(self.value, other_val)
         if result is NotImplemented:
             return VariableTracker.build(tx, NotImplemented)
         return VariableTracker.build(tx, result)
@@ -1921,6 +1998,12 @@ class TypingVariable(VariableTracker):
         return self.value
 
     def reconstruct(self, codegen: "PyCodegen") -> None:
+        if isinstance(self.value, typing.TypeVar):
+            # A TypeVar built during tracing. Load the trace-time object so it
+            # stays identical to the one inside any typing constants built
+            # from it (e.g. list[T].__parameters__).
+            codegen.append_output(codegen.create_load_const_unchecked(self.value))
+            return
         if not isinstance(self.value, types.GenericAlias):
             return super().reconstruct(codegen)
         # We're just trying to load the type here. Reconstructing the type from
@@ -2175,6 +2258,13 @@ class NullVariable(VariableTracker):  # noqa: RVT001
 
     def __repr__(self) -> str:
         return "NullVariable"
+
+    def can_reconstruct(
+        self, codegen: "PyCodegen", *, visiting: set[int]
+    ) -> ReconstructionStatus:
+        if type(self) is not NullVariable:
+            return super().can_reconstruct(codegen, visiting=visiting)
+        return ReconstructionStatus.PROVEN
 
     def reconstruct(self, codegen: "PyCodegen") -> None:
         codegen.append_output(create_instruction("PUSH_NULL"))
@@ -2512,6 +2602,19 @@ class ConstantLikeVariable(VariableTracker):
         args: list[VariableTracker],
         kwargs: dict[str, VariableTracker],
     ) -> VariableTracker:
+        if isinstance(self.value, re.Pattern) and name in ("sub", "subn"):
+            repl = args[0] if args else kwargs.get("repl")
+            if repl is not None and not (
+                repl.is_python_constant()
+                and isinstance(repl.as_python_constant(), (str, bytes))
+            ):
+                from .. import polyfills
+
+                fn = polyfills.pattern_sub if name == "sub" else polyfills.pattern_subn
+                return tx.inline_user_function_return(
+                    VariableTracker.build(tx, fn), [self, *args], kwargs
+                )
+
         # pyrefly: ignore [implicit-any]
         cargs, ckwargs = [], {}
         try:
@@ -2542,6 +2645,13 @@ class ConstantLikeVariable(VariableTracker):
             result, re.Match
         ):
             return VariableTracker.build(tx, result)
+        if isinstance(self.value, re.Pattern) and name == "finditer":
+            # Matching has no side effects, so the lazy iterator can be
+            # materialized at trace time.
+            items = [VariableTracker.build(tx, m) for m in result]
+            return variables.ListIteratorVariable(
+                items, mutation_type=variables.base.ValueMutationNew()
+            )
 
         unimplemented(
             gb_type="constant-like method call with unsupported return type",
@@ -2583,7 +2693,26 @@ class NumpyDTypeVariable(ConstantLikeVariable):
         # NumpyVariable.call_function, builder.py's
         # is_numpy_dtype branch, and ConstantLikeVariable.tp_getattro_impl's
         # isinstance(result, self.np_dtype) branch.
-        return cast("np.dtype[Any]", self.value).type.__name__
+        dtype = cast("np.dtype[Any]", self.value)
+        # .type.__name__ / .name drop endianness. Non-native byte order must
+        # not be lowered to a native scalar name (silent correctness bug).
+        if not dtype.isnative:
+            unimplemented(
+                gb_type="numpy.dtype with non-native byte order",
+                context=f"as_proxy {dtype!r}",
+                explanation=(
+                    "torch.compile cannot preserve numpy.dtype byte order when "
+                    f"lowering {dtype!r} into the FX graph. Using the scalar "
+                    "type name would silently change results for endian-sensitive "
+                    "ops such as astype/view."
+                ),
+                hints=[
+                    "Use a native-endian dtype inside the compiled region.",
+                    "Move the endian-sensitive cast/view outside torch.compile.",
+                    *graph_break_hints.SUPPORTABLE,
+                ],
+            )
+        return dtype.type.__name__
 
 
 np_constant_collection_functions = frozenset((tnp.finfo, tnp.iinfo, tnp.dtype))

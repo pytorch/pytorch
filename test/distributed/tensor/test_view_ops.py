@@ -37,7 +37,13 @@ from torch.testing._internal.common_device_type import (
     instantiate_device_type_tests,
     skipGPUIf,
 )
-from torch.testing._internal.common_utils import parametrize, run_tests, subtest
+from torch.testing._internal.common_utils import (
+    instantiate_parametrized_tests,
+    parametrize,
+    run_tests,
+    subtest,
+    TestCase,
+)
 from torch.testing._internal.distributed._tensor.common_dtensor import (
     create_local_tensor_test_class,
     DTensorContinuousTestBase,
@@ -62,6 +68,7 @@ class DTensorInplaceViewTest(DTensorContinuousTestBase):
             subtest((aten.squeeze_.dim, (4, 1), (1,), Shard(0)), name="squeeze_dim"),
             subtest((aten.squeeze_.dims, (4, 1), ((1,),), Shard(0)), name="dims"),
             subtest((aten.squeeze_.dim, (0, 1), (1,), Shard(0)), name="empty"),
+            subtest((aten.squeeze_.default, (0, 1, 4), (), Shard(0)), name="zero_size"),
             subtest((aten.squeeze_.dim, (4, 2), (1,), Shard(0)), name="noop"),
             subtest((aten.t_.default, (3, 3), (), Replicate()), name="square_t"),
             subtest((aten.t_.default, (2, 3), (), Replicate()), name="rectangular_t"),
@@ -111,6 +118,176 @@ class DTensorInplaceViewTest(DTensorContinuousTestBase):
 
 
 instantiate_device_type_tests(DTensorInplaceViewTest, globals())
+
+
+@instantiate_parametrized_tests
+class TestFlattenShardingPropagation(TestCase):
+    @parametrize(
+        "shape,out_shape,mesh_shape,placements,expected",
+        [
+            subtest(
+                (
+                    (4, 6, 2),
+                    (4, 12),
+                    (2, 2, 2),
+                    (Shard(2), Shard(1), Shard(1)),
+                    (_StridedShard(1, split_factor=6), Shard(1), Shard(1)),
+                ),
+                name="effectively_last",
+            ),
+            subtest(
+                ((10, 2), (20,), (2, 3), (Shard(0), Shard(0)), (Shard(0), Shard(0))),
+                name="aligned_chunks",
+            ),
+            subtest(
+                ((6, 4), (24,), (2, 2), (Shard(0), Shard(0)), None),
+                name="misaligned_chunks",
+            ),
+            subtest(
+                ((6, 3), (18,), (2, 2, 2), (Shard(1), Shard(0), Shard(0)), None),
+                name="false_singleton",
+            ),
+            subtest(
+                (
+                    (24, 6, 2),
+                    (288,),
+                    (2, 4, 2, 2, 2),
+                    (
+                        Shard(0),
+                        _StridedShard(0, split_factor=2),
+                        Shard(2),
+                        Shard(1),
+                        Shard(1),
+                    ),
+                    None,
+                ),
+                name="prior_strided_prefix",
+            ),
+        ],
+    )
+    def test_flatten(self, shape, out_shape, mesh_shape, placements, expected):
+        rule = view_groups(shape, out_shape)
+        if expected is None:
+            with self.assertRaisesRegex(RuntimeError, "Cannot shard unevenly"):
+                propagate_shape_and_sharding(
+                    placements, shape, rule, mesh_shape, strict_view=True
+                )
+            return
+        target, output = propagate_shape_and_sharding(
+            placements, shape, rule, mesh_shape, strict_view=True
+        )
+        self.assertEqual(tuple(target), placements)
+        self.assertEqual(tuple(output), expected)
+
+    def test_unbacked_last_dim(self):
+        from torch.fx.experimental.symbolic_shapes import ShapeEnv
+
+        size = ShapeEnv().create_unbacked_symint()
+        rule = (Flatten((InputDim(0), InputDim(1))),)
+        target, output = propagate_shape_and_sharding(
+            (Shard(1),), (16, size), rule, (2,), strict_view=True
+        )
+        self.assertEqual(tuple(target), (Shard(1),))
+        self.assertEqual(tuple(output), (_StridedShard(0, split_factor=16),))
+
+
+class DTensorStrictFlattenTest(DTensorContinuousTestBase):
+    world_size = 6
+
+    @skipGPUIf(torch.accelerator.device_count() < 6, "requires six devices")
+    @parametrize(
+        "mesh_shape,shape,shard_dim,out_shape,expected_shard",
+        [
+            subtest(((2, 2), (2, 2, 3), 1, (12,), None), name="nested_2x2"),
+            subtest(((2, 3), (2, 2, 2), 1, (8,), None), name="nested_2x3"),
+            subtest(((1, 2), (3, 4), 0, (12,), None), name="size_one"),
+            subtest(((1, 3, 2), (2, 3, 2), 1, (12,), None), name="three_axes"),
+            subtest(((2, 1, 3), (2, 2, 3), 1, (12,), None), name="middle_one"),
+            subtest(((2, 3), (4, 2, 2, 3), 2, (4, 12), None), name="partial"),
+            subtest(((2, 2), (6, 4), 0, (24,), None), name="misaligned_chunks"),
+            subtest(
+                ((2, 3), (2, 6, 3), 1, (36,), _StridedShard(0, split_factor=2)),
+                name="even_middle",
+            ),
+            subtest(((2, 3), (6, 3), 0, (18,), Shard(0)), name="even_first"),
+            subtest(((1, 2), (4, 3), 0, (12,), Shard(0)), name="even_size_one"),
+            subtest(
+                ((2, 3), (2, 10), 1, (20,), _StridedShard(0, split_factor=2)),
+                name="uneven_last",
+            ),
+            subtest(
+                ((2, 3), (2, 2), 1, (4,), _StridedShard(0, split_factor=2)),
+                name="empty_local",
+            ),
+            subtest(
+                ((2, 3), (2, 8, 3), 1, (16, 3), _StridedShard(0, split_factor=2)),
+                name="last_in_group",
+            ),
+            subtest(((2, 3), (10, 2), 0, (20,), Shard(0)), name="aligned_chunks"),
+            subtest(
+                ((2, 3), (4, 2, 6, 3), 2, (4, 36), _StridedShard(1, split_factor=2)),
+                name="valid_partial",
+            ),
+        ],
+    )
+    @parametrize(
+        "op",
+        [
+            subtest(aten.view.default, name="view"),
+            subtest(aten._unsafe_view.default, name="unsafe_view"),
+        ],
+    )
+    def test_flatten(
+        self, device, mesh_shape, shape, shard_dim, out_shape, expected_shard, op
+    ):
+        mesh = init_device_mesh(torch.device(device).type, mesh_shape)
+        inp = torch.arange(math.prod(shape), device=mesh.device_type).reshape(shape)
+        placements = [Shard(shard_dim)] * len(mesh_shape)
+        dt = distribute_tensor(inp, mesh, placements, src_data_rank=None)
+        if expected_shard is None:
+            message = "Cannot shard unevenly distributed tensor"
+            with self.assertRaisesRegex(RuntimeError, message):
+                propagate_shape_and_sharding(
+                    placements,
+                    shape,
+                    view_groups(shape, out_shape),
+                    mesh_shape,
+                    strict_view=True,
+                )
+            with CommDebugMode() as comm:
+                with self.assertRaisesRegex(RuntimeError, message):
+                    op(dt, out_shape)
+            self.assertEqual(comm.get_total_counts(), 0)
+            return
+
+        with CommDebugMode() as comm:
+            result = op(dt, out_shape)
+        self.assertEqual(comm.get_total_counts(), 0)
+        expected = inp.view(out_shape)
+        self.assertEqual(result.shape, expected.shape)
+        self.assertEqual(result.stride(), expected.stride())
+        self.assertEqual(result.placements, (expected_shard,) * len(mesh_shape))
+        if mesh.get_coordinate() is not None:
+            expected_local = distribute_tensor(
+                expected, mesh, result.placements, src_data_rank=None
+            ).to_local()
+            self.assertEqual(result.to_local(), expected_local)
+            self.assertEqual(result.full_tensor(), expected)
+
+    @skipGPUIf(torch.accelerator.device_count() < 6, "requires six devices")
+    @parametrize("op", [aten.view_copy.default, aten.reshape.default])
+    def test_nonstrict_nested_uneven(self, device, op):
+        mesh = init_device_mesh(torch.device(device).type, (2, 2))
+        with torch.inference_mode():
+            inp = torch.arange(24, device=mesh.device_type).reshape(6, 4)
+            dt = distribute_tensor(inp, mesh, [Shard(0), Shard(0)], src_data_rank=None)
+            with CommDebugMode() as comm:
+                with self.assertRaisesRegex(RuntimeError, "Cannot shard unevenly"):
+                    op(dt, (24,))
+            self.assertEqual(comm.get_total_counts(), 0)
+
+
+instantiate_device_type_tests(DTensorStrictFlattenTest, globals())
 
 
 class TestViewOps(DTensorContinuousTestBase):
@@ -2949,6 +3126,40 @@ class TestViewOps(DTensorContinuousTestBase):
         self.assertEqual(result3.placements, (Shard(0), Shard(1)))
         self.assertEqual(result3.full_tensor(), x3.squeeze(0))
 
+    def test_squeeze_dim_map_keeps_zero_size_dims(self):
+        squeeze = dim_maps[torch.squeeze]
+        x = torch.empty(1, 0, 0, 6)
+        self.assertEqual(squeeze(x), tuple(map(InputDim, (1, 2, 3))))
+        self.assertEqual(squeeze(x, 1), tuple(map(InputDim, range(4))))
+        self.assertEqual(squeeze(x, (0, 1)), tuple(map(InputDim, (1, 2, 3))))
+
+    @parametrize(
+        "shape,shard_dim,dims,expected_dim",
+        [
+            subtest(((1, 0, 0, 6), 3, None, 2), name="all"),
+            subtest(((1, 0, 0, 6), 3, 1, 3), name="zero_dim"),
+            subtest(((1, 0, 0, 6), 3, (0, 1), 2), name="dims"),
+            subtest(((1, 0, 6), 1, None, 0), name="shard_zero"),
+            subtest(((0, 1, 6), 2, None, 1), name="zero_one"),
+            subtest(((1, 6, 1, 6), 3, None, 1), name="no_zero"),
+        ],
+    )
+    def test_squeeze_zero_size_dims(self, shape, shard_dim, dims, expected_dim):
+        # eager squeeze only removes size-1 dims, size-0 dims keep their shard
+        mesh = init_device_mesh(self.device_type, (self.world_size,))
+        x = torch.arange(math.prod(shape), device=self.device_type).reshape(shape)
+        args = () if dims is None else (dims,)
+        result = distribute_tensor(x, mesh, [Shard(shard_dim)]).squeeze(*args)
+        self.assertEqual(result.placements, (Shard(expected_dim),))
+        self.assertEqual(result.full_tensor(), x.squeeze(*args))
+
+    def test_squeeze_zero_size_dims_2d_mesh(self):
+        mesh = init_device_mesh(self.device_type, (2, self.world_size // 2))
+        x = torch.empty(1, 0, 0, 6, device=self.device_type)
+        result = distribute_tensor(x, mesh, [Shard(3), Shard(2)]).squeeze()
+        self.assertEqual(result.placements, (Shard(2), Shard(1)))
+        self.assertEqual(result.full_tensor(), x.squeeze())
+
     def test_storage_offset_slice(self):
         """
         Test that storage_offset is properly tracked on DTensor when slicing
@@ -3363,6 +3574,7 @@ class TestViewOps(DTensorContinuousTestBase):
         self.assertEqual(result.full_tensor(), expected)
 
 
+instantiate_parametrized_tests(TestViewOps)
 TestViewOpsWithLocalTensor = create_local_tensor_test_class(
     TestViewOps,
     skipped_tests=[
