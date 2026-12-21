@@ -8909,7 +8909,7 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
                 out["sm100_outer_reduction_r0_block_8"] = True
         if (
             not config.triton.sm103_persistent_inner_reduction_2048
-            and self._get_heuristic() == "persistent_reduction"
+            and self.persistent_reduction
         ):
             device = V.graph.get_current_device_or_throw()
             device_props = triton_meta_device_props(device)

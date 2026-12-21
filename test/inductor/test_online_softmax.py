@@ -587,8 +587,28 @@ class TestOnlineSoftmax(TestCase):
         act, (code,) = run_and_get_code(torch.compile(f), x)
 
         self.assertEqual(code.count("for r0_offset in"), 0)
+        self.assertNotIn("fmax2", code)
         self.assertEqual(ref[0], act[0], equal_nan=True)
         self.assertTrue(act[1][:2].isnan().all())
+
+    def test_persistent_softmax_frexp_getitem_propagates_nan(self):
+        """Multi-output ops unpacked via getitem (frexp) must not keep fmax2."""
+
+        def f(x):
+            xmax, xsum = _prepare_softmax(x, -1)
+            mantissa, _ = torch.frexp(xmax)
+            return mantissa, xsum
+
+        x = torch.randn(4, 1024, device=GPU_TYPE, dtype=torch.float32)
+        x[0, 17] = float("nan")
+
+        ref = f(x)
+        act, (code,) = run_and_get_code(torch.compile(f), x)
+
+        self.assertEqual(code.count("for r0_offset in"), 0)
+        self.assertNotIn("fmax2", code)
+        self.assertEqual(ref[0], act[0], equal_nan=True)
+        self.assertTrue(act[0][0].isnan().all())
 
     @parametrize("fn", [torch.softmax, torch.log_softmax])
     def test_persistent_softmax_keeps_fmax(self, device, fn):
@@ -613,6 +633,7 @@ class TestOnlineSoftmax(TestCase):
         act, (code,) = run_and_get_code(torch.compile(_prepare_softmax), x, -1)
 
         self.assertEqual(code.count("for r0_offset in"), 0)
+        self.assertNotIn("fmax2", code)
         self.assertEqual(ref_max.view(torch.int32), act[0].view(torch.int32))
 
     def test_no_online_softmax_for_integer_input(self, device):

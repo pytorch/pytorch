@@ -719,8 +719,8 @@ class ReductionHeuristic(CodegenConfigHeuristics):
                     # 16 elements per thread, which sm_103 needs to reach HBM bandwidth
                     # (see sm103_config in get_configs). Heavier kernels (>= 10 loads +
                     # reductions) stay on 8 warps to avoid register spilling.
-                    # Skip under batch_invariant: autotuning could pick 4 warps for one
-                    # batch size and 8 for another, which changes the reduction order.
+                    # Skipped under batch_invariant to match choices.py (FMA contraction
+                    # TODO at row counts divisible by 4096).
                     configs.append(
                         triton_config_reduction(
                             size_hints,
