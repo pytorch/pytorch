@@ -4117,6 +4117,15 @@ _maybe_layout_constraints[aten.mv.default] = constrain_to_fx_exact_strides
 
 @register_lowering(aten.mv.default, type_promotion_kind=None)
 def mv(input, vector):
+    if is_strict_cuda_triton(input.get_device()) and input.get_dtype() in (
+        torch.float16,
+        torch.bfloat16,
+        torch.float32,
+        torch.float64,
+    ):
+        from .kernel.cuda_native_mv import cuda_native_mv
+
+        return cuda_native_mv(input, vector)
     return fallback_mv(input, vector)
 
 
