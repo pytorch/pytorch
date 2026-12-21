@@ -135,7 +135,6 @@ const c10::CachingAllocator::ConfigOptions<CUDAAllocatorConfig>&
 CUDAAllocatorConfig::options() {
   using Self = CUDAAllocatorConfig;
   using c10::CachingAllocator::boolOption;
-  using c10::CachingAllocator::doubleOption;
   using c10::CachingAllocator::sizeOption;
   const auto alias = [](c10::CachingAllocator::ConfigOption<Self> option) {
     option.get = nullptr;
@@ -216,14 +215,6 @@ CUDAAllocatorConfig::options() {
            })},
       {"graph_capture_record_stream_reuse",
        boolOption(&Self::m_graph_capture_record_stream_reuse)},
-      {"per_process_memory_fraction",
-       doubleOption(
-           &Self::m_per_process_memory_fraction,
-           [](double fraction) {
-             TORCH_CHECK_VALUE(
-                 fraction >= 0 && fraction <= 1,
-                 "Allocator option 'per_process_memory_fraction' must be in [0, 1]");
-           })},
       {"pinned_free_catch_all", boolOption(&Self::m_pinned_free_catch_all)},
       {"throw_on_cudamalloc_oom", boolOption(&Self::m_throw_on_cudamalloc_oom)},
       // None means no reserve, as when the option is absent. A config string

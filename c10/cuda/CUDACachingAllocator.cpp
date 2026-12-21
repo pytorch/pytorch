@@ -1742,7 +1742,7 @@ class DeviceCachingAllocator {
     small_blocks.free_clock = &free_clock_;
     C10_CUDA_CHECK(cudaGetDeviceProperties(&device_prop, id));
 
-    setMemoryFraction(CUDAAllocatorConfig::per_process_memory_fraction());
+    setMemoryFraction(AcceleratorAllocatorConfig::per_process_memory_fraction());
     stats.max_split_size =
         static_cast<int64_t>(AcceleratorAllocatorConfig::max_split_size());
     context_recorder_.store(nullptr);
@@ -4550,7 +4550,7 @@ class DeviceCachingAllocator {
     if (CUDAAllocatorConfig::throw_on_cudamalloc_oom()) {
       size_t device_total = device_prop.totalGlobalMem;
       size_t max_allowed = static_cast<size_t>(
-          CUDAAllocatorConfig::per_process_memory_fraction() *
+          AcceleratorAllocatorConfig::per_process_memory_fraction() *
           static_cast<double>(device_total));
       if (total_allocated_memory + size > max_allowed) {
         stats.num_oom_rejections++;
@@ -4565,7 +4565,7 @@ class DeviceCachingAllocator {
             << format_size(total_allocated_memory)
             << ") + requested size would exceed memory limit ("
             << format_size(max_allowed) << " = "
-            << CUDAAllocatorConfig::per_process_memory_fraction() * 100
+            << AcceleratorAllocatorConfig::per_process_memory_fraction() * 100
             << "% of " << format_size(device_total)
             << "). Set throw_on_cudamalloc_oom:false to disable.";
         p.err = cudaErrorMemoryAllocation;

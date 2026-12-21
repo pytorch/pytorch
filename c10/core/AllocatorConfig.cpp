@@ -238,6 +238,14 @@ const ConfigOptions<AcceleratorAllocatorConfig>& AcceleratorAllocatorConfig::
           return set_divisions(config, std::move(divisions));
         }}},
       {"expandable_segments", boolOption(&Self::use_expandable_segments_)},
+      {"per_process_memory_fraction",
+       doubleOption(
+           &Self::per_process_memory_fraction_,
+           [](double fraction) {
+             TORCH_CHECK_VALUE(
+                 fraction >= 0 && fraction <= 1,
+                 "Allocator option 'per_process_memory_fraction' must be in [0, 1]");
+           })},
       {"pinned_use_background_threads",
        boolOption(&Self::pinned_use_background_threads_)},
       {"pinned_max_round_threshold_mb",
