@@ -5356,11 +5356,11 @@ torch.save(optimized(*torch.load({inputs_path!r})), {output_path!r})
         # memory gets overwritten. Minimal arrayref emits a dense clone in each
         # of its two wrapper bodies; other paths preserve strides.
         if self.use_minimal_arrayref_interface:
-            pattern, expected = r"aoti_torch_clone\(\w+, &cached_output_\d+_tmp\)", 2
+            pat, expected = r"aoti_torch_clone\(buf\d+, &cached_output_\d+_tmp\)", 2
         else:
-            pattern = r"aoti_torch_clone_preserve_strides\(\w+, &output_handles\[1\]\)"
+            pat = r"aoti_torch_clone_preserve_strides\(buf\d+, &output_handles\[1\]\)"
             expected = 1
-        self.assertEqual(len(re.findall(pattern, code)), expected)
+        self.assertEqual(len(re.findall(pat, code)), expected)
 
     def test_profile_benchmark_harness(self):
         batch_size = 32

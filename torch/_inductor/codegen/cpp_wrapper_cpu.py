@@ -1786,7 +1786,9 @@ class CppWrapperCpu(PythonWrapperCodegen):
     def output_aliases_constant(output: str, output_buffer: ir.IRNode) -> bool:
         # NOTE(return_constant): When an output is or aliases a model constant,
         # we must return a clone rather than releasing the handle, because
-        # constants are owned by the Model instance and reused across runs.
+        # constants are owned by the model container (or an external owner),
+        # shared across model instances and reused across runs, so ownership
+        # cannot pass to the caller.
         #
         # IR views of a constant already resolve to its name, but fallback view
         # ops (e.g. under fallback_by_default) alias their input without an IR
