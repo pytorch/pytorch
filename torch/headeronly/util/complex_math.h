@@ -410,6 +410,9 @@ C10_HOST_DEVICE inline c10::complex<T> log1p(const c10::complex<T>& z) {
   // thrust::log(complex) is prohibitively expensive (#107559).
   const T x = z.real();
   const T y = z.imag();
+  if (x == T(0) && y == T(0)) {
+    return z; // Preserve signed zeros.
+  }
   const T xp1 = x + T(1);
   const T theta = std::atan2(y, xp1);
   // Bound the squares to avoid overflow for large inputs.
