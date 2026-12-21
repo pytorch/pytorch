@@ -97,6 +97,7 @@ exclude_patterns = [
     'c10/util/strong_type.h',
     '**/fb/**',
     'torch/csrc/inductor/aoti_torch/generated/**',
+    'torch/csrc/profiler/kineto/libkineto/protos/generated/**',
     'torch/csrc/jit/serialization/mobile_bytecode_generated.h',
     'torch/csrc/utils/pythoncapi_compat.h',
     'aten/src/ATen/dlpack.h',
@@ -225,6 +226,7 @@ exclude_patterns = [
     'c10/test/**/*.cpp',
     'third_party/**/*',
     'torch/csrc/profiler/kineto/benchmarks/**',
+    'torch/csrc/profiler/kineto/libkineto/protos/generated/**',
     'torch/csrc/profiler/kineto/libkineto/test/**',
     # Need ROCm/XPU SDK headers, which the lint image doesn't have
     'torch/csrc/profiler/kineto/libkineto/src/Roc*',
@@ -284,6 +286,69 @@ exclude_patterns = [
     'torch/headeronly/util/overflows.h',
     'torch/headeronly/native/cpu/zmath.h',
     'torch/headeronly/native/Math.h',
+    # TODO: Re-enable clang-tidy after addressing inherited vector lint
+    # findings and the SLEEF include paths for IBM Z and VSX.
+    # Include entry points also surface diagnostics in the shared headers.
+    'torch/headeronly/cpu/vec/functional.h',
+    'torch/headeronly/cpu/vec/functional_base.h',
+    'torch/headeronly/cpu/vec/functional_bfloat16.h',
+    'torch/headeronly/cpu/vec/sve/sve_helper.h',
+    'torch/headeronly/cpu/vec/sve/vec_bfloat16.h',
+    'torch/headeronly/cpu/vec/sve/vec_common_sve.h',
+    'torch/headeronly/cpu/vec/sve/vec_double.h',
+    'torch/headeronly/cpu/vec/sve/vec_float.h',
+    'torch/headeronly/cpu/vec/sve/vec_int.h',
+    'torch/headeronly/cpu/vec/vec.h',
+    'torch/headeronly/cpu/vec/vec128/vec128_bfloat16_neon.h',
+    'torch/headeronly/cpu/vec/vec128/vec128_cast_neon.h',
+    'torch/headeronly/cpu/vec/vec128/vec128_convert.h',
+    'torch/headeronly/cpu/vec/vec128/vec128_double_neon.h',
+    'torch/headeronly/cpu/vec/vec128/vec128_float_neon.h',
+    'torch/headeronly/cpu/vec/vec128/vec128_half_neon.h',
+    'torch/headeronly/cpu/vec/vec128/vec128_int_aarch64.h',
+    'torch/headeronly/cpu/vec/vec128/vec128_reduced_precision_common_neon.h',
+    'torch/headeronly/cpu/vec/vec128/vec128_uint_aarch64.h',
+    'torch/headeronly/cpu/vec/vec128/zarch/vec128_zarch.h',
+    'torch/headeronly/cpu/vec/vec256/vec256.h',
+    'torch/headeronly/cpu/vec/vec256/vec256_16bit_float.h',
+    'torch/headeronly/cpu/vec/vec256/vec256_bfloat16.h',
+    'torch/headeronly/cpu/vec/vec256/vec256_complex_double.h',
+    'torch/headeronly/cpu/vec/vec256/vec256_complex_float.h',
+    'torch/headeronly/cpu/vec/vec256/vec256_convert.h',
+    'torch/headeronly/cpu/vec/vec256/vec256_double.h',
+    'torch/headeronly/cpu/vec/vec256/vec256_float.h',
+    'torch/headeronly/cpu/vec/vec256/vec256_half.h',
+    'torch/headeronly/cpu/vec/vec256/vec256_int.h',
+    'torch/headeronly/cpu/vec/vec256/vec256_mask.h',
+    'torch/headeronly/cpu/vec/vec256/vec256_types.h',
+    'torch/headeronly/cpu/vec/vec256/vsx/vec256_bfloat16_vsx.h',
+    'torch/headeronly/cpu/vec/vec256/vsx/vec256_common_vsx.h',
+    'torch/headeronly/cpu/vec/vec256/vsx/vec256_complex_double_vsx.h',
+    'torch/headeronly/cpu/vec/vec256/vsx/vec256_complex_float_vsx.h',
+    'torch/headeronly/cpu/vec/vec256/vsx/vec256_double_vsx.h',
+    'torch/headeronly/cpu/vec/vec256/vsx/vec256_float_vsx.h',
+    'torch/headeronly/cpu/vec/vec256/vsx/vec256_int16_vsx.h',
+    'torch/headeronly/cpu/vec/vec256/vsx/vec256_int32_vsx.h',
+    'torch/headeronly/cpu/vec/vec256/vsx/vec256_int64_vsx.h',
+    'torch/headeronly/cpu/vec/vec256/vsx/vec256_mask_vsx.h',
+    'torch/headeronly/cpu/vec/vec256/vsx/vec256_qint32_vsx.h',
+    'torch/headeronly/cpu/vec/vec256/vsx/vec256_qint8_vsx.h',
+    'torch/headeronly/cpu/vec/vec256/vsx/vec256_quint8_vsx.h',
+    'torch/headeronly/cpu/vec/vec256/vsx/vsx_helpers.h',
+    'torch/headeronly/cpu/vec/vec512/vec512.h',
+    'torch/headeronly/cpu/vec/vec512/vec512_bfloat16.h',
+    'torch/headeronly/cpu/vec/vec512/vec512_complex_double.h',
+    'torch/headeronly/cpu/vec/vec512/vec512_complex_float.h',
+    'torch/headeronly/cpu/vec/vec512/vec512_convert.h',
+    'torch/headeronly/cpu/vec/vec512/vec512_double.h',
+    'torch/headeronly/cpu/vec/vec512/vec512_float.h',
+    'torch/headeronly/cpu/vec/vec512/vec512_float8.h',
+    'torch/headeronly/cpu/vec/vec512/vec512_int.h',
+    'torch/headeronly/cpu/vec/vec512/vec512_mask.h',
+    'torch/headeronly/cpu/vec/vec_base.h',
+    'torch/headeronly/cpu/vec/vec_convert.h',
+    'torch/headeronly/cpu/vec/vec_mask.h',
+    'torch/headeronly/cpu/vec/vec_n.h',
 ]
 init_command = [
     'python3',
@@ -313,6 +378,7 @@ include_patterns = [
     'c10/util/BFloat16.h',
     'c10/util/BFloat16-inl.h',
     'c10/util/BFloat16-math.h',
+    'c10/util/FloatRounding.h',
     'c10/util/Half.h',
     'c10/util/Half-inl.h',
     'c10/util/TypeSafeSignMath.h',
@@ -329,6 +395,7 @@ include_patterns = [
     'torch/headeronly/macros/Macros.h',
     'torch/headeronly/util/BFloat16.h',
     'torch/headeronly/util/BFloat16-math.h',
+    'torch/headeronly/util/FloatRounding.h',
     'torch/headeronly/util/Half.h',
     'torch/headeronly/util/TypeSafeSignMath.h',
     'torch/headeronly/util/bit_cast.h',
@@ -731,6 +798,30 @@ command = [
 ]
 
 [[linter]]
+code = 'LAMBDA_GUARD'
+include_patterns = ['torch/**/*.py']
+exclude_patterns = [
+    '**/fb/**',
+    'torch/testing/**',
+]
+command = [
+    'python3',
+    'tools/linter/adapters/grep_linter.py',
+    '--pattern=\b(add_lambda_guard|add_lambda_guard_no_args|add_epilogue_lambda_guard|LAMBDA_GUARD)\(',
+    '--line-allowlist-pattern=noqa: LAMBDA_GUARD',
+    '--linter-name=LAMBDA_GUARD',
+    '--error-name=new lambda guard',
+    """--error-description=\
+        Lambda guards call into Python on every guard evaluation, which is \
+        far slower than a C++ leaf guard. Add a C++ leaf guard in \
+        torch/csrc/dynamo/guards.cpp instead. If a lambda guard is truly \
+        unavoidable, add a `# noqa: LAMBDA_GUARD` comment to the line.\
+    """,
+    '--',
+    '@{{PATHSFILE}}'
+]
+
+[[linter]]
 code = 'ISINSTANCE_FAKE_TENSOR'
 include_patterns = ['torch/**/*.py']
 exclude_patterns = [
@@ -745,11 +836,12 @@ command = [
     '--linter-name=ISINSTANCE_FAKE_TENSOR',
     '--error-name=isinstance(x, FakeTensor)',
     """--error-description=\
-        Do not use isinstance(x, FakeTensor) because it only matches \
-        Python FakeTensors and misses C++ FakeTensors. \
-        Use is_fake_tensor(x) for a leaf fake check. \
-        If you must match only a Python FakeTensor instance, keep isinstance \
-        and add a `# noqa: ISINSTANCE_FAKE_TENSOR` comment to the line.\
+        Do not use isinstance(x, FakeTensor). It matches C++ FakeTensors \
+        only through a slower compatibility shim that will be removed. \
+        Use is_fake_tensor(x) for a leaf fake check, or \
+        is_python_fake_tensor(x) to match only a Python FakeTensor. \
+        Where isinstance is required, as in code Dynamo traces, add a \
+        `# noqa: ISINSTANCE_FAKE_TENSOR` comment to the line.\
     """,
     '--',
     '@{{PATHSFILE}}'
@@ -1086,8 +1178,8 @@ command = [
 [[linter]]
 code = 'CODEOWNERS_GENERATED'
 include_patterns = [
-    'CODEOWNERS',
     'OWNERSHIP.yaml',
+    'scripts/codeowners/CODEOWNERS',
     '.github/label_to_label.yml',
     'tools/linter/adapters/pytorch_labels.json',
     'scripts/codeowners/generate_codeowners.py',
