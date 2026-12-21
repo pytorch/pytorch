@@ -2,6 +2,7 @@
 # ruff: noqa: F841
 import contextlib
 import copy
+import functools
 import itertools
 import math
 import operator
@@ -28,6 +29,7 @@ from torch.fx.experimental._size_hinting import consistent_hints, ConsistentHint
 from torch.fx.experimental.proxy_tensor import make_fx
 from torch.fx.experimental.sym_node import method_to_operator, SymNode, to_node
 from torch.fx.experimental.symbolic_shapes import (
+    _axiom_free_symbols,
     _constrain_range_for_size,
     _iterate_exprs,
     canonicalize_bool_expr,
@@ -1217,6 +1219,34 @@ Ne(Eq(u1, 1), Eq(u0, 1))""",
                 self.assertTrue(statically_known_true(i0 >= 4))
                 self.assertTrue(statically_known_true(i0 > 3))
 
+    def test_guard_zero_product_does_not_refine_range(self):
+        shape_env = ShapeEnv()
+        s0 = create_symint(shape_env, 3, duck=False)
+        s1 = create_symint(shape_env, 4, duck=False)
+        a = (s0 - 3) // 2
+        # True because 'a' is zero, whatever 's1' is.
+        self.assertTrue(bool(a * ((s1 - 3) // 2) + a == 0))
+        self.assertFalse(statically_known_true(s1 < 3))
+
+    def test_guard_zero_factor_inequality_does_not_refine_range(self):
+        shape_env = ShapeEnv()
+        s0 = create_symint(shape_env, 4, duck=False)
+        s1 = create_symint(shape_env, 4, duck=False)
+        # Non-negative, but zero here.
+        a = s0 % 4
+        # True because 'a' is zero, whatever 's1' is.
+        self.assertTrue(bool(a * ((s1 - 3) // 2) + a <= 0))
+        self.assertFalse(statically_known_true(s1 < 3))
+
+    def test_guard_solves_with_factor_non_zero_by_range(self):
+        shape_env = ShapeEnv()
+        u0 = shape_env.create_unbacked_symint()
+        u1 = shape_env.create_unbacked_symint()
+        torch._check(u1 >= 1)
+        # 'u1' is non-zero only by its range.
+        torch._check(u0 * u1 == 2 * u1)
+        self.assertTrue(statically_known_true(u0 == 2))
+
     def test_mul_int_oo_nan(self):
         shape_env = ShapeEnv()
         s0 = create_symint(shape_env, 5, duck=False)
@@ -1659,29 +1689,62 @@ Ne(Eq(u1, 1), Eq(u0, 1))""",
         symbol, directly (sym_max(y, 1)) or through another such op
         (sym_max(y, 1) // 1), becomes the symbol's provider, so forcing its lazy
         proxy (thunkified, as under AOTAutograd) must not resolve y back to
-        itself and recurse forever.
+        itself and recurse forever. That also holds when a tensor size with the
+        same symbol is tracked, and reuses that proxy, before it is forced.
         """
         from torch.fx.experimental.proxy_tensor import (
             disable_proxy_modes_tracing,
             maybe_enable_thunkify,
         )
 
-        def make_f(size_fn):
+        def make_f(size_fn, reuse_before_force):
             def f(x):
                 with maybe_enable_thunkify():
                     with disable_proxy_modes_tracing():
                         y = x.shape[0] * 2 // 2
-                    return x.new_zeros(size_fn(y))
+                    size = size_fn(y)
+                    if reuse_before_force:
+                        x = x.new_zeros(x.shape[0] + 1)[1:]
+                    return x.new_zeros(size)
 
             return f
 
-        for name, size_fn in [
-            ("direct", lambda y: torch.sym_max(y, 1)),
-            ("indirect", lambda y: torch.sym_max(y, 1) // 1),
+        for name, size_fn, reuse_before_force in [
+            ("direct", lambda y: torch.sym_max(y, 1), False),
+            ("indirect", lambda y: torch.sym_max(y, 1) // 1, False),
+            ("reuse_before_force", lambda y: torch.sym_max(y, 1), True),
         ]:
             with self.subTest(name):
-                gm = make_fx(make_f(size_fn), tracing_mode="symbolic")(torch.randn(4))
+                f = make_f(size_fn, reuse_before_force)
+                gm = make_fx(f, tracing_mode="symbolic")(torch.randn(4))
                 self.assertEqual(gm(torch.randn(5)).shape, (5,))
+
+    def test_build_proxy_untracked_symint_rounding(self):
+        """
+        A size computed with proxy tracing disabled (as DTensor sharding
+        propagation does) from int / int and a rounding function, e.g. the
+        efficient-attention meta padding the logsumexp to
+        math.ceil(s0 / 32) * 32, is rebuilt from its sympy expression
+        (CeilToInt(IntTrueDiv(s0, 32))) when it is used under tracing.
+        """
+        from torch.fx.experimental.proxy_tensor import disable_proxy_modes_tracing
+
+        for name, size_fn in [
+            ("ceil", lambda n: math.ceil(n / 32) * 32),
+            ("floor", lambda n: math.floor(n / 32) * 32 + 32),
+            ("trunc", lambda n: math.trunc(n / 32) * 32 + 32),
+            ("round", lambda n: round(n / 32) * 32 + 32),
+        ]:
+            with self.subTest(name):
+
+                def f(x):
+                    with disable_proxy_modes_tracing():
+                        size = size_fn(x.shape[0])
+                    return x.new_zeros(size)
+
+                gm = make_fx(f, tracing_mode="symbolic")(torch.randn(40))
+                for n in (40, 64, 65, 100):
+                    self.assertEqual(gm(torch.randn(n)).shape, (size_fn(n),))
 
     def test_build_proxy_untracked_symint_no_cross_symbol_cycle(self):
         """
@@ -1989,11 +2052,10 @@ class f(torch.nn.Module):
     def forward(self, a_1: "f32[s75, s96]", b_1: "f32[s57, s96]"):
         # No stacktrace found for following nodes
         sym_size_int: "Sym(s75)" = torch.ops.aten.sym_size.int(a_1, 0)
-        sym_size_int_1: "Sym(s57)" = torch.ops.aten.sym_size.int(b_1, 0)
+        sym_size_int_1: "Sym(s57)" = torch.ops.aten.sym_size.int(b_1, 0);  b_1 = None
         add: "Sym(s57 + s75)" = sym_size_int + sym_size_int_1;  sym_size_int = sym_size_int_1 = None
         sym_size_int_2: "Sym(s96)" = torch.ops.aten.sym_size.int(a_1, 1)
-        sym_size_int_3: "Sym(s96)" = torch.ops.aten.sym_size.int(b_1, 1);  b_1 = None
-        add_1: "Sym(2*s96)" = sym_size_int_2 + sym_size_int_3;  sym_size_int_2 = sym_size_int_3 = None
+        add_1: "Sym(2*s96)" = sym_size_int_2 + sym_size_int_2;  sym_size_int_2 = None
         new_empty: "f32[s57 + s75, 2*s96]" = torch.ops.aten.new_empty.default(a_1, [add, add_1], pin_memory = False);  a_1 = add = add_1 = None
         native_dropout = torch.ops.aten.native_dropout.default(new_empty, 0.5, True);  new_empty = None
         getitem: "f32[s57 + s75, 2*s96]" = native_dropout[0]
@@ -4569,6 +4631,19 @@ class TestUnbacked(TestCase):
         rebind_unbacked(shape_env, node, result)
 
         self.assertEqual(shape_env.replacements[old_expr], result_expr)
+
+    @torch._dynamo.config.patch(
+        capture_scalar_outputs=True, capture_dynamic_output_shape_ops=True
+    )
+    def test_unbacked_eq_multiple_of_backed_near_int_max(self):
+        @torch.compile(fullgraph=True, dynamic=True, backend="eager")
+        def f(x, ids):
+            mask = (ids == 7).unsqueeze(-1).expand_as(x)
+            torch._check(x[mask].numel() == x.shape[0] * 32)
+            return x.sum()
+
+        x = torch.randn(2, 4, 8)
+        self.assertEqual(f(x, torch.full((2, 4), 7)), x.sum())
 
     @skipIfTorchDynamo("https://github.com/pytorch/pytorch/issues/156135")
     @torch._dynamo.config.patch("capture_scalar_outputs", True)
@@ -7353,7 +7428,7 @@ class TestUnbackedOpsDevice(TestCase):
         self.assertEqual(res.shape, torch.Size([0]))
 
 
-instantiate_device_type_tests(TestUnbackedOpsDevice, globals())
+instantiate_device_type_tests(TestUnbackedOpsDevice, globals(), allow_xpu=True)
 
 
 instantiate_parametrized_tests(TestUnbacked)
@@ -7851,6 +7926,18 @@ instantiate_parametrized_tests(ShapeEnvReplacementCacheTest)
 
 class ShapeEnvAxiomCacheInvalidationTest(TestCase):
     hw_classification = HardwareClassification.GENERIC
+
+    def test_explicit_axioms_free_symbols_computed_once(self):
+        shape_env = ShapeEnv()
+        a, b, c = (create_symint(shape_env, v, duck=False).node.expr for v in (8, 5, 9))
+        axioms = (sympy.Ge(a, b), sympy.Ge(c, b))
+        evaluate = functools.partial(shape_env._maybe_evaluate_static, axioms=axioms)
+        _axiom_free_symbols.cache_clear()
+        self.assertEqual(evaluate(sympy.Ge(a, b)), sympy.true)
+        self.assertEqual(evaluate(sympy.Ge(c, b)), sympy.true)
+        self.assertIsNone(evaluate(sympy.Ge(a, c)))
+        info = _axiom_free_symbols.cache_info()
+        self.assertEqual((info.misses, info.hits), (2, 4))
 
     def test_explicit_axioms_preserve_pending_floor_div_resimplification(self):
         for axioms in ((), (sympy.true,)):
