@@ -5649,6 +5649,43 @@ def forward(self, L_x_ : torch.Tensor, s77 : torch.SymInt, s27 : torch.SymInt):
         y = torch.compile(f, backend="eager", fullgraph=True)(t)
         self.assertEqual(ref_y[0](), y[0]())
 
+    # https://github.com/pytorch/pytorch/issues/210516
+    def test_return_and_store_input_weakref(self):
+        class Obj:
+            pass
+
+        class Holder:
+            pass
+
+        def ret(r, x):
+            return r, [r], x + 1
+
+        def store(h, r, x):
+            h.ref = r
+            return x + 1
+
+        def graph_break(r, x):
+            refs = [r]
+            x = x + 1
+            torch._dynamo.graph_break()
+            return refs, x
+
+        o = Obj()
+        r = weakref.ref(o)
+        x = torch.zeros(2)
+
+        out, out_list, _ = torch.compile(ret, backend="eager", fullgraph=True)(r, x)
+        self.assertIs(out, r)
+        self.assertIs(out_list[0], r)
+
+        h = Holder()
+        torch.compile(store, backend="eager", fullgraph=True)(h, r, x)
+        self.assertIs(h.ref, r)
+
+        refs, _ = torch.compile(graph_break, backend="eager")(r, x)
+        self.assertIs(refs[0], r)
+        self.assertIs(refs[0](), o)
+
     def test_weakref_del(self):
         def fn(x_weak, y):
             x = x_weak()

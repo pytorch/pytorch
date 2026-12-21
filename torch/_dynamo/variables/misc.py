@@ -3168,8 +3168,7 @@ class WeakRefVariable(VariableTracker):
         callback_source = source and AttrSource(source, "__callback__")
         callback_vt = VariableTracker.build(tx, callback, callback_source)
         referent = weakref_value()
-        source = source and WeakRefCallSource(source)
-        referent_vt = VariableTracker.build(tx, referent, source)
+        referent_vt = VariableTracker.build(tx, referent, WeakRefCallSource(source))
         options["source"] = source
         return WeakRefVariable.create(referent_vt, callback_vt, **options)
 
