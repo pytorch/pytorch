@@ -1749,6 +1749,17 @@ class TestTorchDeviceType(TestCase):
         {"name": "scale_factor_recompute_fp32", "shape": (1, 3, 4),
          "scale_factor": 2.5, "dtype": torch.float32,
          "align_corners": False, "recompute_scale_factor": True},
+        {"name": "explicit_scale_fp32", "shape": (1, 3, 4),
+         "scale_factor": 1.3, "dtype": torch.float32,
+         "align_corners": False, "recompute_scale_factor": False},
+        {"name": "zero_scale_fp32", "shape": (1, 2, 3), "size": 1,
+         "dtype": torch.float32, "align_corners": True},
+        {"name": "single_input_fp32", "shape": (2, 3, 1), "size": 7,
+         "dtype": torch.float32, "align_corners": False},
+        {"name": "copy_same_width_fp32", "shape": (2, 3, 4), "size": 4,
+         "dtype": torch.float32, "align_corners": False},
+        {"name": "batched_down_fp32", "shape": (3, 5, 17), "size": 6,
+         "dtype": torch.float32, "align_corners": True},
     ], name_fn=lambda case: case["name"])
     def test_deterministic_interpolate_linear(self, device, case):
         from torch._decomp import decompositions
@@ -1800,29 +1811,76 @@ class TestTorchDeviceType(TestCase):
     @onlyCUDA
     @skipIfRocm
     @skipIfTorchInductor("https://github.com/pytorch/pytorch/issues/113707")
-    def test_deterministic_interpolate_noncontiguous_linear(self, device):
+    def test_deterministic_interpolate_linear_noncontiguous_grad(self, device):
         dtype = torch.float32
-        shape, size = (1, 4, 6), 10
-        input_cuda = torch.randn(
-            *shape, dtype=dtype, device=device
-        )[..., ::2].requires_grad_()
-        self.assertFalse(input_cuda.is_contiguous())
+        input_size, output_size = [1, 4, 6], [10]
+        grad_output_base = torch.randn(1, 4, output_size[0] * 2, device=device, dtype=dtype)
+        grad_output = grad_output_base[..., ::2]
 
+        input_base = torch.randn(1, 4, input_size[2] * 2 + 1, device=device, dtype=dtype)
+        input_cuda = input_base[..., : input_size[2] * 2 : 2].requires_grad_()
+        self.assertFalse(input_cuda.is_contiguous())
         with DeterministicGuard(True):
             output = torch.nn.functional.interpolate(
-                input_cuda, size=size, mode="linear", align_corners=False)
-            output_grad = torch.randn_like(output)
-            output.backward(output_grad)
+                input_cuda, size=output_size[0], mode="linear", align_corners=False)
+            output.backward(grad_output)
         deterministic_grad = input_cuda.grad.detach().clone()
 
         atomic_input = input_cuda.detach().clone().requires_grad_()
         with DeterministicGuard(False):
             output = torch.nn.functional.interpolate(
-                atomic_input, size=size, mode="linear", align_corners=False)
-            output.backward(output_grad)
+                atomic_input, size=output_size[0], mode="linear", align_corners=False)
+            output.backward(grad_output)
         atomic_grad = atomic_input.grad.detach().clone()
-
         self.assertEqual(deterministic_grad, atomic_grad, atol=1e-5, rtol=1e-5)
+
+        # Call the backward out overload directly with a non-contiguous grad_input
+        # so the temporary buffer and copy-back branch are exercised; padding must
+        # remain untouched.
+        padded = torch.full((1, 4, 6 * 2 + 1), -7.5, device=device, dtype=dtype)
+        grad_input_view = padded[..., 1::2]
+        self.assertFalse(grad_input_view.is_contiguous())
+        with DeterministicGuard(True):
+            torch.ops.aten.upsample_linear1d_backward.grad_input(
+                grad_output, output_size, input_size, False, None,
+                grad_input=grad_input_view)
+        self.assertEqual(grad_input_view, atomic_grad, atol=1e-5, rtol=1e-5)
+        self.assertTrue((padded[..., ::2] == -7.5).all())
+        self.assertTrue((padded[..., -1] == -7.5).all())
+
+    @onlyCUDA
+    @skipIfRocm
+    def test_deterministic_interpolate_linear_large_coords(self, device):
+        # FP32 cannot represent every integer past 2**24; the range used by the
+        # gather must still cover the rounded forward mapping.
+        x = torch.randn(1, 1, 2**24 + 1, device=device, requires_grad=True)
+        with DeterministicGuard(True):
+            y = torch.nn.functional.interpolate(
+                x, size=2, mode="linear", align_corners=True)
+            y[..., -1].sum().backward()
+        self.assertEqual(x.grad[..., -1].item(), 1.0)
+
+        iw, ow, oi = 3_600_001, 36_000_001, 33_554_450
+        grad_output = torch.zeros(1, 1, ow, device=device, dtype=torch.float32)
+        grad_output[0, 0, oi] = 1.0
+        with DeterministicGuard(True):
+            grad_input = torch.ops.aten.upsample_linear1d_backward.default(
+                grad_output, [ow], [1, 1, iw], True, None)
+        self.assertEqual(grad_input[0, 0, 3_355_444].item(), 0.25)
+        self.assertEqual(grad_input[0, 0, 3_355_445].item(), 0.75)
+        del grad_output
+        self.assertEqual(grad_input.sum().item(), 1.0)
+
+        # Zero scale at a single output keeps the aliased 0 * Inf behavior of
+        # the atomic implementation.
+        x = torch.randn(1, 1, 3, device=device, requires_grad=True)
+        with DeterministicGuard(True):
+            y = torch.nn.functional.interpolate(
+                x, size=1, mode="linear", align_corners=True)
+            y.backward(torch.tensor([[[float("inf")]]], device=device))
+        self.assertTrue(x.grad[0, 0, 0].isinf())
+        self.assertTrue(x.grad[0, 0, 1].isnan())
+        self.assertEqual(x.grad[0, 0, 2].item(), 0.0)
 
     @skipIfTorchInductor("https://github.com/pytorch/pytorch/issues/113707")
     def test_nondeterministic_alert_interpolate_bicubic(self, device):

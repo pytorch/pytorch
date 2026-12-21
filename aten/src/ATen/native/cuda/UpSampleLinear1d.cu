@@ -37,6 +37,18 @@ struct LinearScale {
   accscalar_t inv_scale;
 };
 
+// First input read by output pixel `output_pos`, computed with the same
+// rounded source coordinate as the forward kernel. Input `p` is read by an
+// output when this base is `p` or `p - 1` (the second tap is `base + 1`).
+template <typename accscalar_t>
+__device__ __forceinline__ int linear_source_base(
+    const LinearScale<accscalar_t> scale,
+    const int output_pos,
+    const bool align_corners) {
+  return static_cast<int>(area_pixel_compute_source_index<accscalar_t>(
+      scale.scale, output_pos, align_corners, /*cubic=*/false));
+}
+
 // Helper function to compute output pixel range that can contribute to input pixel
 template <typename accscalar_t>
 __device__ __forceinline__ void compute_output_range(
@@ -47,48 +59,66 @@ __device__ __forceinline__ void compute_output_range(
     int& min_output,
     int& max_output) {
   if (scale.scale == static_cast<accscalar_t>(0)) {
-    min_output = input_pos == 0 ? 0 : 1;
-    max_output = input_pos == 0 ? output_size - 1 : 0;
+    min_output = 0;
+    max_output = output_size - 1;
     return;
   }
 
   accscalar_t lo, hi;
   if (align_corners) {
-    lo = static_cast<accscalar_t>(input_pos - 1) * scale.inv_scale;
-    hi = static_cast<accscalar_t>(input_pos + 1) * scale.inv_scale;
+    lo = (static_cast<accscalar_t>(input_pos) - 1) * scale.inv_scale;
+    hi = (static_cast<accscalar_t>(input_pos) + 1) * scale.inv_scale;
   } else {
-    lo = (input_pos - static_cast<accscalar_t>(0.5)) * scale.inv_scale - static_cast<accscalar_t>(0.5);
-    hi = (input_pos + static_cast<accscalar_t>(1.5)) * scale.inv_scale - static_cast<accscalar_t>(0.5);
+    lo = (static_cast<accscalar_t>(input_pos) - static_cast<accscalar_t>(0.5)) *
+            scale.inv_scale -
+        static_cast<accscalar_t>(0.5);
+    hi = (static_cast<accscalar_t>(input_pos) + static_cast<accscalar_t>(1.5)) *
+            scale.inv_scale -
+        static_cast<accscalar_t>(0.5);
   }
-  const int min_output_bound = static_cast<int>(std::ceil(lo));
-  const int max_output_bound = static_cast<int>(std::floor(hi));
-  // The inverse bounds are rounded in accscalar_t. Include one extra output on
-  // each side and filter by exact interpolation participation below.
-  min_output = min_output_bound > 0 ? min_output_bound - 1 : 0;
-  max_output = max_output_bound < output_size - 1 ? max_output_bound + 1 : output_size - 1;
-}
+  // The inverse bounds are rounded in accscalar_t and can be off by a few
+  // outputs, especially for long inputs. Clamp them to the valid range first so
+  // the narrowing to int cannot overflow, then refine below using the exact
+  // forward mapping.
+  int first;
+  if (!(lo > static_cast<accscalar_t>(0))) {
+    first = 0;
+  } else if (lo >= static_cast<accscalar_t>(output_size)) {
+    first = output_size;
+  } else {
+    first = static_cast<int>(std::min(
+        static_cast<int64_t>(std::ceil(lo)), static_cast<int64_t>(output_size)));
+  }
+  int last;
+  if (!(hi >= static_cast<accscalar_t>(0))) {
+    last = -1;
+  } else if (hi >= static_cast<accscalar_t>(output_size - 1)) {
+    last = output_size - 1;
+  } else {
+    last = static_cast<int>(std::floor(hi));
+  }
 
-// The bounds above overshoot by at most one output per side; step them in so a
-// single tap per output is enumerated without extra iterations. Callers still
-// filter each visit, so an untrimmed bound only costs work, never correctness.
-template <typename accscalar_t>
-__device__ __forceinline__ void trim_output_range(
-    const int input_pos,
-    const LinearScale<accscalar_t> scale,
-    const bool align_corners,
-    int& min_output,
-    int& max_output) {
-  const accscalar_t lo = static_cast<accscalar_t>(input_pos - 1);
-  const accscalar_t hi = static_cast<accscalar_t>(input_pos + 1);
-  if (min_output <= max_output &&
-      area_pixel_compute_source_index<accscalar_t>(
-          scale.scale, min_output, align_corners, /*cubic=*/false) < lo) {
-    ++min_output;
+  // First output whose rounded base reaches input_pos - 1.
+  while (first > 0 && linear_source_base(scale, first - 1, align_corners) >= input_pos - 1) {
+    --first;
   }
-  if (min_output <= max_output &&
-      area_pixel_compute_source_index<accscalar_t>(
-          scale.scale, max_output, align_corners, /*cubic=*/false) >= hi) {
-    --max_output;
+  while (first < output_size && linear_source_base(scale, first, align_corners) < input_pos - 1) {
+    ++first;
+  }
+  // Last output whose rounded base does not exceed input_pos.
+  while (last < output_size - 1 && linear_source_base(scale, last + 1, align_corners) <= input_pos) {
+    ++last;
+  }
+  while (last >= 0 && linear_source_base(scale, last, align_corners) > input_pos) {
+    --last;
+  }
+
+  if (first <= last) {
+    min_output = first;
+    max_output = last;
+  } else {
+    min_output = 0;
+    max_output = -1;
   }
 }
 
@@ -113,7 +143,6 @@ __device__ __forceinline__ void upsample_linear1d_backward_gather(
 
   int w2_min, w2_max;
   compute_output_range<accscalar_t>(static_cast<int>(w1), scale, width2, align_corners, w2_min, w2_max);
-  trim_output_range<accscalar_t>(static_cast<int>(w1), scale, align_corners, w2_min, w2_max);
 
   accscalar_t grad_sum = 0;
   for (int w2 = w2_min; w2 <= w2_max; w2++) {
@@ -551,7 +580,7 @@ static void upsample_linear1d_backward_out_cuda_template_deterministic(
 
         const accscalar_t rwidth = area_pixel_compute_scale<accscalar_t>(
             input_width, output_width, align_corners, scales);
-        // A zero scale means a single output that reads every input; keep the
+        // A zero scale means a single output at source position 0; keep the
         // reciprocal finite so the device side can rely on it.
         const LinearScale<accscalar_t> width_scale{
             rwidth, rwidth > 0 ? 1 / rwidth : 1};
