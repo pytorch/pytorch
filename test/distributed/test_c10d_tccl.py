@@ -38,6 +38,8 @@ from datetime import timedelta
 
 import torch
 import torch.distributed as c10d
+import torch.nn as nn
+from torch.nn.parallel import DistributedDataParallel as DDP
 
 
 # TCCL needs the multi-node launcher env. Without it (e.g. generic CI / a bare
@@ -120,6 +122,16 @@ def _launcher_env():
 
 # Captured at import — BEFORE the __main__ block strips these flags from argv.
 _LAUNCH = _launcher_env()
+
+
+# Integration-smoke model dims + a seeded RNG helper (CPU-generated then moved to
+# MPS so every rank produces identical/deterministic tensors from a given seed).
+_IN, _HID, _OUT, _BATCH = 64, 128, 64, 8
+
+
+def _randn(shape, seed, dtype, device):
+    g = torch.Generator().manual_seed(seed)
+    return torch.randn(*shape, generator=g).to(dtype).to(device)
 
 
 def _ring_topology():
@@ -245,7 +257,7 @@ class ProcessGroupTcclCorrectnessTest(TcclTestBase):
 
     @parametrize("dtype", FLOAT_DTYPES)
     @parametrize("op", ["MIN", "MAX"])
-    @parametrize("algo", ["mesh"])
+    @parametrize("algo", ["ring", "mesh"])
     def test_allreduce_minmax_nan_signed_zero(self, dtype, op, algo):
         # Each rank puts a NaN at its own index, and even ranks' +0 meets odd
         # ranks' -0 at index ws: every rank must end with the same values.
@@ -461,11 +473,12 @@ class ProcessGroupTcclCorrectnessTest(TcclTestBase):
         self.assertEqual(out, torch.full((n,), float(r + 1), device=dev))
 
     # ---- reduce_scatter, tensor form (FSDP reduce_scatter_tensor ->
-    #      _reduce_scatter_base). Same fill -> same expected value
+    #      _reduce_scatter_base). Forces BOTH ring and mesh; world_size <= 2 makes
+    #      ring fall back to mesh (still correct). Same fill -> same expected value
     #      as the coalesced path: out[k] = reduction over ranks of (rank+1).
     @parametrize("dtype", REDUCE_DTYPES)
     @parametrize("op", ["SUM", "MIN", "MAX"])
-    @parametrize("algo", ["mesh"])
+    @parametrize("algo", ["ring", "mesh"])
     def test_reduce_scatter_base_sum_minmax(self, dtype, op, algo):
         with _force_algo(algo):
             ws = self.world_size
@@ -480,7 +493,7 @@ class ProcessGroupTcclCorrectnessTest(TcclTestBase):
                 )
 
     @parametrize("dtype", FLOAT_DTYPES)
-    @parametrize("algo", ["mesh"])
+    @parametrize("algo", ["ring", "mesh"])
     def test_reduce_scatter_base_avg(self, dtype, algo):
         with _force_algo(algo):
             ws = self.world_size
@@ -490,7 +503,7 @@ class ProcessGroupTcclCorrectnessTest(TcclTestBase):
             self._assert(out, (ws + 1) / 2.0, dtype)
 
     @parametrize("dtype", REDUCE_DTYPES)
-    @parametrize("algo", ["mesh"])
+    @parametrize("algo", ["ring", "mesh"])
     def test_reduce_scatter_base_product(self, dtype, algo):
         with _force_algo(algo):
             ws = self.world_size
@@ -506,10 +519,10 @@ class ProcessGroupTcclCorrectnessTest(TcclTestBase):
     #      virtual). out (on rank r) = reduction over ranks of in_list[r]; every
     #      rank fills each in_list[j] = rank+1, so out = reduction over ranks of
     #      (rank+1) — same expected value. Exercises the zero-copy per-rank-pointer
-    #      path.
+    #      path. Both ring and mesh.
     @parametrize("dtype", REDUCE_DTYPES)
     @parametrize("op", ["SUM", "MIN", "MAX"])
-    @parametrize("algo", ["mesh"])
+    @parametrize("algo", ["ring", "mesh"])
     def test_reduce_scatter_list(self, dtype, op, algo):
         with _force_algo(algo):
             ws = self.world_size
@@ -524,7 +537,7 @@ class ProcessGroupTcclCorrectnessTest(TcclTestBase):
                 )
 
     @parametrize("dtype", FLOAT_DTYPES)
-    @parametrize("algo", ["mesh"])
+    @parametrize("algo", ["ring", "mesh"])
     def test_reduce_scatter_list_avg(self, dtype, algo):
         with _force_algo(algo):
             ws = self.world_size
@@ -534,7 +547,7 @@ class ProcessGroupTcclCorrectnessTest(TcclTestBase):
             self._assert(out, (ws + 1) / 2.0, dtype)
 
     @parametrize("dtype", REDUCE_DTYPES)
-    @parametrize("algo", ["mesh"])
+    @parametrize("algo", ["ring", "mesh"])
     def test_reduce_scatter_list_product(self, dtype, algo):
         with _force_algo(algo):
             ws = self.world_size
@@ -837,7 +850,7 @@ class ProcessGroupTcclCorrectnessTest(TcclTestBase):
     # (received from rank i) must be fill(i). Byte-copy -> a few dtypes; both ring
     # and mesh (ring needs ws>2, else falls back to mesh — still correct).
     @parametrize("dtype", [torch.float32, torch.bfloat16, torch.int32])
-    @parametrize("algo", ["mesh"])
+    @parametrize("algo", ["ring", "mesh"])
     def test_alltoall_equal(self, dtype, algo):
         with _force_algo(algo):
             ws, r, dev = self.world_size, self.rank, self.device
@@ -876,7 +889,7 @@ class ProcessGroupTcclCorrectnessTest(TcclTestBase):
             )
             off += r + 1
 
-    @parametrize("algo", ["mesh"])
+    @parametrize("algo", ["ring", "mesh"])
     def test_alltoall_large_multichunk(self, algo):
         # Equal split, 1 MB fp32 per segment (> the 512 KB chunk) -> chunk loop.
         with _force_algo(algo):
@@ -925,10 +938,10 @@ class ProcessGroupTcclCorrectnessTest(TcclTestBase):
                 torch.full((1024,), float(r + 1), device=self.device),
             )
 
-    # ---- large allreduce: crosses the 512 KB mesh chunk boundary. Tiny dtype-matrix
-    #      cells never reach it. ---------------------------------------------------
+    # ---- large allreduce: crosses the 512 KB mesh chunk boundary + (ws>2) the ring
+    #      auto-switch (fp32 >=1 MB). Tiny dtype-matrix cells never reach either. -----
     def test_allreduce_large_fp32(self):
-        n = 3 * 1024 * 1024  # 12 MB fp32, many 512 KB chunks
+        n = 3 * 1024 * 1024  # 12 MB fp32 -> ring at ws>2, many 512 KB chunks
         t = torch.full(
             (n,), float(self.rank + 1), dtype=torch.float32, device=self.device
         )
@@ -937,6 +950,64 @@ class ProcessGroupTcclCorrectnessTest(TcclTestBase):
         self.assertEqual(
             t, torch.full((n,), float(ws * (ws + 1) // 2), device=self.device)
         )
+
+    # ---- ragged / chunk-boundary sizes on the RING path ----
+    # N full 512 KB chunks + a 1-elem ODD tail: exercises the double-ring A/B
+    # half-split and the ragged last chunk. Ring is FORCED (ws<=2 falls back to
+    # mesh, still correct). fill = rank+1 -> SUM = ws(ws+1)/2, MAX = ws.
+    # 128*1024 fp32 elems = one 512 KB chunk.
+    @parametrize("dtype", [torch.float32, torch.bfloat16])
+    def test_allreduce_ring_ragged(self, dtype):
+        # bf16 also drives the native __bf16 reduce.
+        with _force_algo("ring"):
+            n = 6 * 128 * 1024 + 1
+            t = torch.full((n,), float(self.rank + 1), dtype=dtype, device=self.device)
+            c10d.all_reduce(t, op=c10d.ReduceOp.SUM)
+            self._assert(t, self.world_size * (self.world_size + 1) // 2, dtype)
+
+    def test_allreduce_ring_chunk_plus_one(self):
+        # Exactly one full 512 KB chunk + a 1-element second chunk: the depth-2
+        # pipeline must fill/drain a piece far smaller than kChunkSize.
+        with _force_algo("ring"):
+            n = 128 * 1024 + 1
+            t = torch.full(
+                (n,), float(self.rank + 1), dtype=torch.float32, device=self.device
+            )
+            c10d.all_reduce(t, op=c10d.ReduceOp.SUM)
+            ws = self.world_size
+            self.assertEqual(
+                t, torch.full((n,), float(ws * (ws + 1) // 2), device=self.device)
+            )
+
+    @parametrize("op", ["SUM", "MAX"])
+    def test_reduce_scatter_ring_ragged(self, op):
+        # bidir ring_reduce_scatter with an odd, non-chunk-aligned per-rank chunk.
+        with _force_algo("ring"):
+            ws = self.world_size
+            n = 3 * 128 * 1024 + 1
+            inp = torch.full(
+                (n * ws,), float(self.rank + 1), dtype=torch.float32, device=self.device
+            )
+            out = torch.empty(n, dtype=torch.float32, device=self.device)
+            c10d.reduce_scatter_tensor(out, inp, op=getattr(c10d.ReduceOp, op))
+            want = ws * (ws + 1) // 2 if op == "SUM" else ws
+            self.assertEqual(out, torch.full((n,), float(want), device=self.device))
+
+    def test_allgather_ring_ragged(self):
+        # bidir ring_all_gather with an odd, non-chunk-aligned per-rank shard.
+        with _force_algo("ring"):
+            ws = self.world_size
+            n = 3 * 128 * 1024 + 1
+            inp = torch.full(
+                (n,), float(self.rank + 1), dtype=torch.float32, device=self.device
+            )
+            out = torch.empty(n * ws, dtype=torch.float32, device=self.device)
+            c10d.all_gather_into_tensor(out, inp)
+            for r in range(ws):
+                self.assertEqual(
+                    out[r * n : (r + 1) * n],
+                    torch.full((n,), float(r + 1), device=self.device),
+                )
 
     def test_send_recv_ragged_multichunk(self):
         # depth-2 pipelined p2p over an odd, non-chunk-aligned payload (rank 0 -> 1).
@@ -951,10 +1022,125 @@ class ProcessGroupTcclCorrectnessTest(TcclTestBase):
             c10d.recv(t, src=0)
             self.assertEqual(t, torch.full((n,), 3.0, device=dev))
 
+    def test_ring_mesh_agree_ragged(self):
+        # Cross-check: ragged all_reduce under ring and mesh must agree and equal
+        # the analytic SUM - guards the bidir-ring result against the mesh path.
+        ws, n = self.world_size, 3 * 128 * 1024 + 1
+        exp = torch.full((n,), float(ws * (ws + 1) // 2), device=self.device)
+        for algo in ("ring", "mesh"):
+            with _force_algo(algo):
+                t = torch.full(
+                    (n,), float(self.rank + 1), dtype=torch.float32, device=self.device
+                )
+                c10d.all_reduce(t, op=c10d.ReduceOp.SUM)
+                self.assertEqual(t, exp, msg=f"algo={algo}")
+
+    # ---- TCCL_FORCE_ALGO knob: both ring and mesh produce correct results ------
+    # (correctness holds regardless of the algo actually chosen; at ws<=2 ring
+    # silently falls back to mesh, which is still correct).
+    def test_force_algo(self):
+        ws = self.world_size
+        prev = os.environ.get("TCCL_FORCE_ALGO")
+        try:
+            for algo, dtype in (("ring", torch.float32), ("mesh", torch.bfloat16)):
+                os.environ["TCCL_FORCE_ALGO"] = algo
+                t = self._full(dtype)
+                c10d.all_reduce(t, op=c10d.ReduceOp.SUM)
+                self._assert(t, ws * (ws + 1) // 2, dtype)
+        finally:
+            if prev is None:
+                os.environ.pop("TCCL_FORCE_ALGO", None)
+            else:
+                os.environ["TCCL_FORCE_ALGO"] = prev
+
     # ---- process-group identity -----------------------------------------------
     def test_rank_world_size(self):
         self.assertEqual(c10d.get_rank(), self.rank)
         self.assertEqual(c10d.get_world_size(), self.world_size)
+
+
+@requires_tccl()
+class ProcessGroupTcclIntegrationTest(TcclTestBase):
+    """End-to-end smokes: real DDP backward and Megatron tensor-parallel forward
+    over TCCL, each diffed against a LOCAL single-process baseline (non-circular —
+    the baseline uses no collectives)."""
+
+    hw_classification = HardwareClassification.MPS
+
+    def _mlp(self):
+        return nn.Sequential(nn.Linear(_IN, _HID), nn.ReLU(), nn.Linear(_HID, _OUT))
+
+    @parametrize("dtype", [torch.float32, torch.bfloat16])
+    def test_ddp_backward(self, dtype):
+        # DDP all-reduce-averages per-rank grads; for a mean-MSE loss with equal
+        # per-rank batches that equals the single-process grad over the concatenated
+        # batch (computed locally from the same init weights). Exercises DDP ctor
+        # (broadcast params + allgather metadata) + backward allreduce over TCCL.
+        rank, ws = self.rank, self.world_size
+        dev = self.device
+        torch.manual_seed(0)  # identical init on every rank
+        model = self._mlp().to(dev).to(dtype)
+        init_sd = {k: v.detach().clone() for k, v in model.state_dict().items()}
+
+        ddp = DDP(model)
+        x = _randn((_BATCH, _IN), 100 + rank, dtype, dev)
+        y = _randn((_BATCH, _OUT), 200 + rank, dtype, dev)
+        ((ddp(x) - y) ** 2).mean().backward()
+        torch.mps.synchronize()
+        ddp_grads = [p.grad.detach().float().cpu() for p in model.parameters()]
+
+        ref = self._mlp().to(dev).to(dtype)
+        ref.load_state_dict(init_sd)
+        xs = torch.cat(
+            [_randn((_BATCH, _IN), 100 + r, dtype, dev) for r in range(ws)], 0
+        )
+        ys = torch.cat(
+            [_randn((_BATCH, _OUT), 200 + r, dtype, dev) for r in range(ws)], 0
+        )
+        ((ref(xs) - ys) ** 2).mean().backward()
+        torch.mps.synchronize()
+        ref_grads = [p.grad.detach().float().cpu() for p in ref.parameters()]
+
+        worst = max(
+            (dg - rg).abs().max().item() for dg, rg in zip(ddp_grads, ref_grads)
+        )
+        tol = 2e-2 if dtype == torch.bfloat16 else 1e-4
+        self.assertLess(
+            worst, tol, f"DDP grads diverge from single-process baseline: {worst:.3e}"
+        )
+
+    @parametrize("dtype", [torch.float32, torch.bfloat16])
+    def test_tp_megatron_forward(self, dtype):
+        # Megatron MLP: fc1 column-parallel (no comm), fc2 row-parallel
+        # (all_reduce-SUM of partials). Reduced output == full single-process MLP.
+        rank, ws = self.rank, self.world_size
+        dev = self.device
+        if _HID % ws != 0:
+            self.skipTest(f"hidden dim {_HID} not divisible by world_size {ws}")
+        W1 = _randn((_IN, _HID), 1, dtype, dev)  # full weights, identical per rank
+        W2 = _randn((_HID, _OUT), 2, dtype, dev)
+        x = _randn((_BATCH, _IN), 3, dtype, dev)
+        full = torch.relu(x @ W1) @ W2  # single-process reference (no comm)
+
+        hp = _HID // ws
+        z = (
+            torch.relu(x @ W1[:, rank * hp : (rank + 1) * hp])
+            @ W2[rank * hp : (rank + 1) * hp, :]
+        )
+        c10d.all_reduce(z, op=c10d.ReduceOp.SUM)  # sum partials -> full output
+        torch.mps.synchronize()
+
+        ref = full.float().cpu()
+        abs_err = (z.float().cpu() - ref).abs().max().item()
+        # TP activations are large-magnitude; one bf16 ulp at that scale ~1.0, so
+        # compare RELATIVE error against the reference scale.
+        scale = max(1.0, ref.abs().max().item())
+        rtol = 3e-2 if dtype == torch.bfloat16 else 1e-5
+        self.assertLess(
+            abs_err / scale,
+            rtol,
+            f"TP forward diverges from single-process baseline: rel={abs_err / scale:.3e}",
+        )
 
 
 @requires_tccl()
@@ -1039,6 +1225,83 @@ class ProcessGroupTcclContractTest(TcclTestBase):
         with self.assertRaises(Exception):
             c10d.all_reduce_coalesced([t], op=c10d.ReduceOp.SUM)
 
+    # ---- ring topology: the two mesh-only capabilities must reject cleanly -----
+    # Only when the group came up as a ring. Each reject is a synchronous
+    # TORCH_CHECK at dispatch (before any RDMA), so every rank raises symmetrically.
+    def test_ring_uneven_alltoall_rejects(self):
+        if not _ring_topology():
+            self.skipTest("ring-only: uneven alltoall is valid on a mesh")
+        ws, r, dev = self.world_size, self.rank, self.device
+        if ws <= 2:
+            self.skipTest("ring uneven-alltoall reject needs world_size > 2")
+        in_splits = [j + 1 for j in range(ws)]
+        out_splits = [r + 1 for _ in range(ws)]
+        inp = torch.full(
+            (sum(in_splits),), float(r + 1), dtype=torch.float32, device=dev
+        )
+        out = torch.empty(sum(out_splits), dtype=torch.float32, device=dev)
+        with self.assertRaises(Exception):
+            c10d.all_to_all_single(out, inp, out_splits, in_splits)
+
+    def test_ring_nonneighbor_send_rejects(self):
+        if not _ring_topology():
+            self.skipTest("ring-only: non-neighbor send is valid on a mesh")
+        ws, r, dev = self.world_size, self.rank, self.device
+        if ws < 4:
+            self.skipTest(
+                "a non-neighbor only exists at world_size >= 4 "
+                "(ws=3 ring is a fully-connected triangle)"
+            )
+        dst = (r + 2) % ws  # two hops away -> never a ring neighbor for ws >= 4
+        with self.assertRaises(Exception):
+            c10d.send(torch.ones(64, device=dev), dst=dst)
+
+    def test_ring_nonneighbor_recv_rejects(self):
+        if not _ring_topology():
+            self.skipTest("ring-only: non-neighbor recv is valid on a mesh")
+        ws, r, dev = self.world_size, self.rank, self.device
+        if ws < 4:
+            self.skipTest(
+                "a non-neighbor only exists at world_size >= 4 "
+                "(ws=3 ring is a fully-connected triangle)"
+            )
+        src = (r + 2) % ws
+        with self.assertRaises(Exception):
+            c10d.recv(torch.empty(64, device=dev), src=src)
+
+    # gather / scatter are mesh-only; a ring rejects them synchronously at dispatch.
+    def test_ring_gather_rejects(self):
+        if not _ring_topology():
+            self.skipTest("ring-only: gather is valid on a mesh")
+        ws, r, dev, n = self.world_size, self.rank, self.device, 256
+        inp = torch.full((n,), float(r + 1), device=dev)
+        with self.assertRaises(Exception):
+            if r == 0:
+                c10d.gather(
+                    inp,
+                    gather_list=[torch.empty(n, device=dev) for _ in range(ws)],
+                    dst=0,
+                )
+            else:
+                c10d.gather(inp, gather_list=None, dst=0)
+
+    def test_ring_scatter_rejects(self):
+        if not _ring_topology():
+            self.skipTest("ring-only: scatter is valid on a mesh")
+        ws, r, dev, n = self.world_size, self.rank, self.device, 256
+        out = torch.empty(n, device=dev)
+        with self.assertRaises(Exception):
+            if r == 0:
+                c10d.scatter(
+                    out,
+                    scatter_list=[
+                        torch.full((n,), float(k + 1), device=dev) for k in range(ws)
+                    ],
+                    src=0,
+                )
+            else:
+                c10d.scatter(out, scatter_list=None, src=0)
+
 
 @requires_tccl()
 class ProcessGroupTcclErrorTest(TcclTestBase):
@@ -1078,6 +1341,7 @@ class ProcessGroupTcclErrorTest(TcclTestBase):
 
 
 instantiate_parametrized_tests(ProcessGroupTcclCorrectnessTest)
+instantiate_parametrized_tests(ProcessGroupTcclIntegrationTest)
 
 if __name__ == "__main__":
     # The TCCL multi-node launcher appends --rank/--world-size/--master-addr/--port
