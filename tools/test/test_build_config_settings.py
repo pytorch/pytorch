@@ -1,8 +1,9 @@
 """The torch.variant build token, resolved with scikit-build-core's own reader.
 
 The rule under test: PYTORCH_VARIANT (or -C torch.variant=...) keys the build
-tree and the editable install tree, env wins over -C, unset keeps the plain
-build/ layout, and any value outside the declared vocabulary fails the build.
+tree, the editable install tree follows it, env wins over -C, unset keeps the
+plain build/ layout, and any value outside the declared vocabulary fails the
+build.
 """
 
 from __future__ import annotations
@@ -53,16 +54,6 @@ def _overrides() -> list[dict]:
         return tomllib.load(f)["tool"]["scikit-build"]["overrides"]
 
 
-def declared_variants() -> list[str]:
-    """The values with an override block of their own, in file order."""
-    values = []
-    for block in _overrides():
-        cond = block.get("if", {}).get("config-setting", {}).get(SETTING)
-        if cond is not None and not cond.startswith("^"):
-            values.append(cond)
-    return values
-
-
 def rejection_regex() -> str:
     (regex,) = [
         block["if"]["config-setting"][SETTING]
@@ -76,8 +67,19 @@ def rejection_regex() -> str:
     return regex
 
 
+def declared_variants() -> list[str]:
+    """The values the rejection regex lets through, in file order."""
+    match = re.fullmatch(r"\^\(\?!\((.+)\)\$\)\.\+", rejection_regex())
+    if match is None:
+        raise AssertionError(f"unexpected rejection regex {rejection_regex()!r}")
+    return [v.replace("\\.", ".") for v in match.group(1).split("|")]
+
+
+REBUILD_DIR = "{build_dir}/install/{wheel_tag}"
+
+
 @unittest.skipUnless(
-    _skbc_at_least("1.1.1"), f"scikit-build-core >= 1.1.1 needed, have {SKBC_VERSION}"
+    _skbc_at_least("1.2"), f"scikit-build-core >= 1.2 needed, have {SKBC_VERSION}"
 )
 class TestVariantToken(unittest.TestCase):
     def resolve(
@@ -92,32 +94,29 @@ class TestVariantToken(unittest.TestCase):
     def test_unset_keeps_plain_build_dir(self) -> None:
         s = self.resolve()
         self.assertEqual(s.build_dir, "build")
-        self.assertEqual(s.editable.rebuild_dir, "build/install/{wheel_tag}")
+        self.assertEqual(s.format_keys, {})
+        self.assertEqual(s.editable.rebuild_dir, REBUILD_DIR)
         self.assertFalse(s.fail)
 
-    def test_environment_keys_both_trees(self) -> None:
+    def test_environment_keys_the_build_tree(self) -> None:
         for v in declared_variants():
             with self.subTest(variant=v):
                 s = self.resolve(env={ENV_NAME: v})
-                self.assertEqual(s.build_dir, f"build/{v}")
-                self.assertEqual(
-                    s.editable.rebuild_dir, f"build/{v}/install/{{wheel_tag}}"
-                )
+                self.assertEqual(s.build_dir.format(**s.format_keys), f"build/{v}")
+                self.assertEqual(s.editable.rebuild_dir, REBUILD_DIR)
                 self.assertFalse(s.fail)
 
-    def test_flag_keys_both_trees(self) -> None:
+    def test_flag_keys_the_build_tree(self) -> None:
         for v in declared_variants():
             with self.subTest(variant=v):
                 s = self.resolve({SETTING: v})
-                self.assertEqual(s.build_dir, f"build/{v}")
-                self.assertEqual(
-                    s.editable.rebuild_dir, f"build/{v}/install/{{wheel_tag}}"
-                )
+                self.assertEqual(s.build_dir.format(**s.format_keys), f"build/{v}")
+                self.assertEqual(s.editable.rebuild_dir, REBUILD_DIR)
 
     def test_environment_wins_over_flag(self) -> None:
         first, second = declared_variants()[:2]
         s = self.resolve({SETTING: first}, env={ENV_NAME: second})
-        self.assertEqual(s.build_dir, f"build/{second}")
+        self.assertEqual(s.build_dir.format(**s.format_keys), f"build/{second}")
 
     def test_unknown_value_fails(self) -> None:
         for bad in ("cu999", "CU132", "cuda", "cu132 "):
@@ -169,13 +168,14 @@ class TestVariantToken(unittest.TestCase):
         cases += [{ENV_NAME: v} for v in declared_variants()]
         for env in cases:
             with self.subTest(env=env):
-                want = str(REPO / self.resolve(env=env).build_dir)
+                s = self.resolve(env=env)
+                want = str(REPO / s.build_dir.format(**s.format_keys))
                 self.assertEqual(stage2.resolve_build_dir(env), want)
 
     def test_build_dir_env_still_overrides(self) -> None:
         s = self.resolve(env={ENV_NAME: "cu132", "SKBUILD_BUILD_DIR": "elsewhere"})
         self.assertEqual(s.build_dir, "elsewhere")
-        self.assertEqual(s.editable.rebuild_dir, "build/cu132/install/{wheel_tag}")
+        self.assertEqual(s.editable.rebuild_dir, REBUILD_DIR)
 
 
 class TestVariantVocabulary(unittest.TestCase):
@@ -199,6 +199,14 @@ class TestVariantVocabulary(unittest.TestCase):
         self.assertEqual(declared["env"], ENV_NAME)
         for v in declared_variants():
             self.assertIn(v, declared["help"])
+
+    def test_preset_blocks_are_the_declared_variants(self) -> None:
+        blocks = [
+            block["if"]["config-setting"][SETTING]
+            for block in _overrides()
+            if "args" in block.get("cmake", {})
+        ]
+        self.assertEqual(blocks, declared_variants())
 
     def test_variants_are_unique(self) -> None:
         variants = declared_variants()
