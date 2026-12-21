@@ -518,6 +518,23 @@ class FunctionalTensorMode(TorchDispatchMode):
                 if r is not NotImplemented:
                     return r
 
+        # View/in-place prims carry alias annotations (e.g.
+        # prims.broadcast_in_dim, split_dim, squeeze, transpose, view_of,
+        # copy_to, resize) and have no Functionalize or CIA kernel. Lower
+        # them via impl_aten so view/mutation tracking stays sound instead of
+        # hitting functionalizeFallback's !schema.hasAnyAliasInfo() check.
+        if (
+            isinstance(func, torch._ops.OpOverload)
+            and func.namespace == "prims"
+            and (func.is_view or func._schema.is_mutable)
+            and (impl_aten := getattr(func, "impl_aten", None)) is not None
+            and not torch._C._dispatch_has_kernel_for_dispatch_key(
+                func.name(), torch._C.DispatchKey.Functionalize
+            )
+        ):
+            with self:
+                return impl_aten(*args, **kwargs)
+
         def wrap(x: object) -> object:
             # Only wrap our outputs in subclasses if the inner functionalization call
             # also wrapped outputs into FunctionalTensorWrappers.
