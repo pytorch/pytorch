@@ -37,6 +37,7 @@ from ..custom_graph_pass import get_custom_graph_passes
 from ..pattern_matcher import (
     Arg,
     CallFunction,
+    get_arg_value,
     Ignored,
     init_once_fakemode,
     KeywordArg,
@@ -776,6 +777,67 @@ def canonicalize_aten_ir_passes(gm: torch.fx.GraphModule):
     canonicalize_quant_mapping(gm)
 
 
+def _preserve_extrema_comparisons(graph: torch.fx.Graph) -> None:
+    # Backward counts winners by exact equality. An unrounded pointwise
+    # recomputation can miss every stored winner. Identify the reduction
+    # before partitioning and round only the comparison's inputs.
+    def matches(x: torch.fx.Node, result: torch.fx.Node) -> bool:
+        val = x.meta.get("val")
+        if (
+            not isinstance(val, torch.Tensor)
+            or val.device.type != "cpu"
+            or val.dtype not in (torch.float16, torch.bfloat16)
+        ):
+            return False
+
+        while result.target in (
+            aten.view.default,
+            aten.reshape.default,
+            aten.unsqueeze.default,
+        ):
+            result = get_arg_value(result, 0, "self")
+            if not isinstance(result, torch.fx.Node):
+                return False
+        if result.target in (aten.amin.default, aten.amax.default):
+            # The extremum of stored inputs is already representable.
+            return x.op != "placeholder" and get_arg_value(result, 0, "self") is x
+
+        # Self compares directly. Source compares via the same scatter index.
+        gather = result.target == aten.gather.default
+        op = get_arg_value(result, 0, "self") if gather else result
+        if (
+            not isinstance(op, torch.fx.Node)
+            or op.target != aten.scatter_reduce.two
+            or get_arg_value(op, 4, "reduce") not in ("amin", "amax")
+        ):
+            return False
+        rank = max(1, val.ndim)
+        dim = get_arg_value(op, 1, "dim")
+        if not isinstance(dim, int) or not -rank <= dim < rank:
+            return False
+        if not gather:
+            return get_arg_value(op, 0, "self") is x
+        other_dim = get_arg_value(result, 1, "dim")
+        index = get_arg_value(op, 2, "index")
+        return (
+            get_arg_value(op, 3, "src") is x
+            and isinstance(index, torch.fx.Node)
+            and get_arg_value(result, 2, "index") is index
+            and isinstance(other_dim, int)
+            and -rank <= other_dim < rank
+            and dim % rank == other_dim % rank
+        )
+
+    for eq in graph.find_nodes(op="call_function", target=aten.eq.Tensor):
+        if eq.meta.get("partitioner_tag") not in ("is_backward", "must_be_in_backward"):
+            continue
+        a = get_arg_value(eq, 0, "self")
+        b = get_arg_value(eq, 1, "other")
+        if isinstance(a, torch.fx.Node) and isinstance(b, torch.fx.Node):
+            if matches(a, b) or matches(b, a):
+                eq.meta["low_precision_pointwise_barrier"] = True
+
+
 @rank_agnostic_passes()
 def joint_graph_passes(
     graph: torch.fx.GraphModule,
@@ -837,6 +899,8 @@ def joint_graph_passes(
         # not trying into the bisector because decomps may have already affected rng reproducibility
         # we'll instead explicitly turn off the config
         count += replace_random_passes(graph)
+
+    _preserve_extrema_comparisons(graph.graph)
 
     for joint_custom_post_pass in get_custom_graph_passes(
         config.joint_custom_post_pass

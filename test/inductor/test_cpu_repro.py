@@ -165,6 +165,39 @@ class CPUReproTests(TestCase):
     hw_classification = HardwareClassification.CPU
     common = check_model
 
+    def test_lowp_extrema_scatter_backward(self):
+        def fn(x, delta, index, reduce):
+            z = x * delta + x
+            return z.scatter_reduce(0, index, z, reduce=reduce)
+
+        index = torch.zeros(4, 8, dtype=torch.long)
+        compiled = torch.compile(fn, fullgraph=True)
+        for dtype in (torch.bfloat16, torch.float16):
+            for reduce in ("amin", "amax"):
+                x = torch.ones(4, 8, dtype=dtype, requires_grad=True)
+                delta = torch.full_like(x, 2**-12, requires_grad=True)
+                actual = compiled(x, delta, index, reduce)
+                expected = fn(x, delta, index, reduce)
+                self.assertEqual(actual, expected)
+                self.assertEqual(
+                    torch.autograd.grad(actual.sum(), (x, delta)),
+                    torch.autograd.grad(expected.sum(), (x, delta)),
+                )
+
+    def test_lowp_extrema_hardswish_backward(self):
+        def fn(x):
+            return torch.nn.functional.hardswish(x).amax(-1).sum()
+
+        compiled = torch.compile(fn, fullgraph=True)
+        for dtype in (torch.bfloat16, torch.float16):
+            x = torch.tensor([-2, -1, 0, 0.5, 1], dtype=dtype, requires_grad=True)
+            actual = compiled(x)
+            expected = fn(x)
+            self.assertEqual(actual, expected)
+            self.assertEqual(
+                torch.autograd.grad(actual, x), torch.autograd.grad(expected, x)
+            )
+
     @torch._dynamo.config.patch(prefer_deferred_runtime_asserts_over_guards=True)
     def test_prefer_deferred_runtime_asserts_backed_symint_compile(self):
         def fn(x):
