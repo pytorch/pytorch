@@ -6,6 +6,7 @@ import os
 import shutil
 import sys
 import tempfile
+import warnings
 from collections.abc import Callable
 from dataclasses import dataclass, field
 
@@ -573,112 +574,138 @@ class CompilerBisector:
 
         bisection_enabled_orig = cls.bisection_enabled
         in_process_cache_orig = cls.in_process_cache
+        # NOTE: cleanup must run in this explicit finally, not in __del__ of a
+        # local helper object. A local object is only collected promptly when no
+        # reference cycle keeps it alive; if fn raises and something holds the
+        # traceback (pytest excinfo, sys.last_traceback), the frame and its
+        # locals survive, leaving stale bisect_status.txt on disk and a late
+        # __del__ that can undo the state of a later do_bisect.
         try:
-            if not cli_interface:
-                cls.delete_bisect_status()
-                cls.bisection_enabled = True
-                # Only create temp dir if not already set (CLI run mode pre-sets it)
-                if not cls.in_process_cache:
-                    cls.in_process_cache = tempfile.mkdtemp()
-
-            curr_backend = cls.get_backend()
-            curr_subsystem_name = cls.get_subsystem()
-
-            if not curr_backend:
-                cls.initialize_system()
-                curr_backend = cls.get_backend()
-                if curr_backend is None:
-                    raise AssertionError(
-                        "expected curr_backend to be set after initialize_system"
-                    )
-                curr_subsystem_name = cls.get_subsystem()
-
-            curr_subsystem = (
-                cls.get_subsystem_object(curr_backend, curr_subsystem_name)
-                if curr_subsystem_name is not None
-                else None
-            )
-            while True:
-                if curr_backend is None:
-                    raise AssertionError("expected curr_backend to be set")
-                cls.reset_counters()
-                if curr_subsystem:
-                    result = cls.process_subsystem(
-                        curr_backend, curr_subsystem, fn, cli_interface=cli_interface
-                    )
-                    if result:
-                        curr_subsystem = cls.get_subsystem_object(
-                            curr_backend,
-                            cls.get_subsystem(),  # type: ignore[arg-type]
-                        )
-
-                        if isinstance(curr_subsystem, BinarySubsystem):
-                            return BisectionResult(
-                                curr_backend,
-                                curr_subsystem.name,
-                                0,
-                                curr_subsystem.name,
-                            )
-
-                        low, _ = cls.get_bisect_range(curr_backend, curr_subsystem.name)
-                        return BisectionResult(
-                            curr_backend,
-                            curr_subsystem.name,
-                            low,
-                            cls.get_call_counter_debug_info(
-                                curr_backend, curr_subsystem.name, low
-                            ),
-                        )
-
-                    next_subsystem = cls.advance_subsystem(curr_backend, curr_subsystem)
-                    if not next_subsystem:
-                        print(
-                            f"The issue is in the {curr_backend} system, but could not identify subsystem."
-                        )
-                        if curr_backend is None:
-                            raise AssertionError("expected curr_backend to be set")
-                        return BisectionResult(curr_backend)
-
-                    curr_subsystem = next_subsystem
-                else:
-                    if fn():
-                        next_backend = cls.advance_backend(curr_backend)
-                        if not next_backend:
-                            print("All systems have been checked.")
-                            return None
-
-                        curr_backend = next_backend
-                    else:
-                        current_subsystems = BACKENDS[curr_backend]
-                        if current_subsystems:
-                            curr_subsystem = current_subsystems[0]
-                            cls.update_bisect_status(curr_backend, curr_subsystem.name)
-                            cls.update_run_state(
-                                curr_backend, curr_subsystem, "test_disable"
-                            )
-                            print(
-                                f"The issue is in the {curr_backend} system. Moving to the first subsystem: {curr_subsystem}"
-                            )
-                        else:
-                            print(f"The issue is in the {curr_backend} system.")
-                            return BisectionResult(curr_backend)
-
-                if cli_interface:
-                    sys.exit(0)
+            return cls._do_bisect_impl(fn, cli_interface)
         finally:
+            status_dir = None
             if not cli_interface:
+                status_dir = cls.in_process_cache or cls.get_dir()
                 cls.bisection_enabled = bisection_enabled_orig
-                try:
-                    cls.delete_bisect_status()
-                except OSError as e:
-                    print(f"Failed to delete bisect status during cleanup: {e}")
                 cls.in_process_cache = in_process_cache_orig
             if pre_grad_graph_subsystem is not None:
                 inductor_backends = BACKENDS["inductor"]
-                for i, subsystem in enumerate(inductor_backends):
-                    if subsystem is pre_grad_graph_subsystem:
-                        del inductor_backends[i]
-                        break
+                if (
+                    inductor_backends
+                    and inductor_backends[0] is pre_grad_graph_subsystem
+                ):
+                    del inductor_backends[0]
+            # Delete last: all state above is already restored even if this
+            # is interrupted. Only this cleanup delete is best-effort: it must
+            # not mask an exception already propagating from fn. The delete at
+            # the start of the run is deliberately unguarded so a bisect never
+            # runs on stale state.
+            if status_dir is not None:
+                try:
+                    shutil.rmtree(status_dir, ignore_errors=False)
+                except FileNotFoundError:
+                    pass
+                except OSError as e:
+                    warnings.warn(
+                        f"Failed to delete bisect status during cleanup: {e}",
+                        stacklevel=2,
+                    )
+
+    @classmethod
+    def _do_bisect_impl(
+        cls, fn: Callable[[], bool], cli_interface: bool
+    ) -> BisectionResult | None:
+        if not cli_interface:
+            cls.delete_bisect_status()
+            cls.bisection_enabled = True
+            # Only create temp dir if not already set (CLI run mode pre-sets it)
+            if not cls.in_process_cache:
+                cls.in_process_cache = tempfile.mkdtemp()
+
+        curr_backend = cls.get_backend()
+        curr_subsystem_name = cls.get_subsystem()
+
+        if not curr_backend:
+            cls.initialize_system()
+            curr_backend = cls.get_backend()
+            if curr_backend is None:
+                raise AssertionError(
+                    "expected curr_backend to be set after initialize_system"
+                )
+            curr_subsystem_name = cls.get_subsystem()
+
+        curr_subsystem = (
+            cls.get_subsystem_object(curr_backend, curr_subsystem_name)
+            if curr_subsystem_name is not None
+            else None
+        )
+        while True:
+            if curr_backend is None:
+                raise AssertionError("expected curr_backend to be set")
+            cls.reset_counters()
+            if curr_subsystem:
+                result = cls.process_subsystem(
+                    curr_backend, curr_subsystem, fn, cli_interface=cli_interface
+                )
+                if result:
+                    curr_subsystem = cls.get_subsystem_object(
+                        curr_backend,
+                        cls.get_subsystem(),  # type: ignore[arg-type]
+                    )
+
+                    if isinstance(curr_subsystem, BinarySubsystem):
+                        return BisectionResult(
+                            curr_backend,
+                            curr_subsystem.name,
+                            0,
+                            curr_subsystem.name,
+                        )
+
+                    low, _ = cls.get_bisect_range(curr_backend, curr_subsystem.name)
+                    return BisectionResult(
+                        curr_backend,
+                        curr_subsystem.name,
+                        low,
+                        cls.get_call_counter_debug_info(
+                            curr_backend, curr_subsystem.name, low
+                        ),
+                    )
+
+                next_subsystem = cls.advance_subsystem(curr_backend, curr_subsystem)
+                if not next_subsystem:
+                    print(
+                        f"The issue is in the {curr_backend} system, but could not identify subsystem."
+                    )
+                    if curr_backend is None:
+                        raise AssertionError("expected curr_backend to be set")
+                    return BisectionResult(curr_backend)
+
+                curr_subsystem = next_subsystem
+            else:
+                if fn():
+                    next_backend = cls.advance_backend(curr_backend)
+                    if not next_backend:
+                        print("All systems have been checked.")
+                        return None
+
+                    curr_backend = next_backend
+                else:
+                    current_subsystems = BACKENDS[curr_backend]
+                    if current_subsystems:
+                        curr_subsystem = current_subsystems[0]
+                        cls.update_bisect_status(curr_backend, curr_subsystem.name)
+                        cls.update_run_state(
+                            curr_backend, curr_subsystem, "test_disable"
+                        )
+                        print(
+                            f"The issue is in the {curr_backend} system. Moving to the first subsystem: {curr_subsystem}"
+                        )
+                    else:
+                        print(f"The issue is in the {curr_backend} system.")
+                        return BisectionResult(curr_backend)
+
+            if cli_interface:
+                sys.exit(0)
 
 
 HELP_TEXT = """\
