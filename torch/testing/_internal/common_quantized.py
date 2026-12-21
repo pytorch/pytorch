@@ -264,7 +264,7 @@ F32_EXP_BIAS = _n_ones(EBITS_F32 - 1)
 # copy-pasted from
 # https://github.com/pytorch/ao/blob/bc4f51da86956275da7db0da6e420c506df97820/torchao/prototype/custom_fp_utils.py#L27C1-L142C29
 def _f32_to_floatx_unpacked(x: Tensor, ebits: int, mbits: int) -> Tensor:
-    """Convert FP32 numbers to sub-byte floating point numbers with the given
+    r"""Convert FP32 numbers to sub-byte floating point numbers with the given
     number of exponent and mantissa bits.
 
     Input: torch.Tensor of dtype torch.float
@@ -273,9 +273,10 @@ def _f32_to_floatx_unpacked(x: Tensor, ebits: int, mbits: int) -> Tensor:
       fp4: bits 0-3 empty and bits 4-7 in fp4_e2m1 encoding
       fp6: bits 0-1 empty and bits 2-7 in fp6_e2m3 or fp6_e3m2 encoding
 
-    Note: there are no special values (NaN, inf) support in this code. Values
-    outside the representable range of Floatx after rounding are clamped to the
-    maximum Floatx magnitude (sign is preserved).
+    Values outside the representable range of Floatx after rounding, including
+    infinities, are clamped to the maximum Floatx magnitude (sign is preserved).
+    For FP4 E2M1, NaNs map to positive maximum finite (+6). NaN inputs produce
+    unspecified finite encodings for other formats.
 
     Code below is an adaptation of https://fburl.com/code/ciwofcg4
 
@@ -286,6 +287,8 @@ def _f32_to_floatx_unpacked(x: Tensor, ebits: int, mbits: int) -> Tensor:
         raise AssertionError(f"Expected x.dtype to be torch.float, got {x.dtype}")
     if 1 + ebits + mbits > 8:
         raise AssertionError(f"Expected 1 + ebits + mbits <= 8, got {1 + ebits + mbits}")
+
+    nan_mask = torch.isnan(x) if (ebits, mbits) == (FP4_EBITS, FP4_MBITS) else None
 
     # calculate constants
     exp_bias = _n_ones(ebits - 1)
@@ -379,6 +382,11 @@ def _f32_to_floatx_unpacked(x: Tensor, ebits: int, mbits: int) -> Tensor:
     # f4 sign bit
     sign_lp = sign_lp & sign_mask
     x = x | sign_lp
+
+    if nan_mask is not None:
+        # FP4 E2M1 has no NaN encoding, so map NaNs to positive maximum finite (+6).
+        # This also matches Blackwell's cvt.rn.satfinite.e2m1x2.f32 instruction.
+        x = torch.where(nan_mask, max_int, x)
 
     return x.to(torch.uint8)
 
@@ -523,16 +531,77 @@ def from_blocked(input, input_scales, blocksize) -> torch.Tensor:
 
     return output_scales
 
+
+def _assert_quantized_semantics(
+    actual_data: torch.Tensor,
+    actual_scales: torch.Tensor,
+    names: tuple[str, ...],
+    expected_data: torch.Tensor,
+    expected_scales: torch.Tensor,
+    *,
+    normalize_fp8_nan: bool = False,
+) -> None:
+    r"""Compare quantized bytes and report mismatches by semantic case name.
+
+    ``normalize_fp8_nan`` rewrites actual E4M3 data bytes 0xff to 0x7f
+    before comparison. Expected NaN data bytes must be 0x7f.
+    Scale bytes are always compared exactly.
+    """
+    actual_data = actual_data.view(torch.uint8).cpu()
+    actual_scales = actual_scales.view(torch.uint8).cpu()
+    if actual_data.shape != expected_data.shape:
+        raise AssertionError(f"data shape {actual_data.shape} != {expected_data.shape}")
+    if actual_scales.shape != expected_scales.shape:
+        raise AssertionError(f"scale shape {actual_scales.shape} != {expected_scales.shape}")
+
+    errors = []
+    for case_idx, case_name in enumerate(names):
+        actual_scale = actual_scales[case_idx]
+        expected_scale = expected_scales[case_idx]
+        if not torch.equal(actual_scale, expected_scale):
+            errors.append(
+                f"scale mismatch for {case_name}: "
+                f"actual={actual_scale.tolist()}, expected={expected_scale.tolist()}"
+            )
+
+        actual = actual_data[case_idx]
+        expected = expected_data[case_idx]
+        actual_normalized = torch.where(actual == 0xFF, 0x7F, actual) if normalize_fp8_nan else actual
+        if not torch.equal(actual_normalized, expected):
+            errors.append(
+                f"data mismatch for {case_name}: "
+                f"actual={actual.tolist()}, expected={expected.tolist()}"
+            )
+
+    if errors:
+        raise AssertionError("\n" + "\n".join(errors))
+
+
 def from_blocked_format(
-    x_mxfp8,
+    qdata,
     scales_unswizzled,
     blocksize=32,
     swizzle_type: SwizzleType = SwizzleType.NO_SWIZZLE,
 ):
+    # Decode packed values before deswizzling so scales use the logical width.
+    if qdata.dtype == torch.float4_e2m1fn_x2:
+        packed_bytes = qdata.view(torch.uint8)
+        unpacked_codes = torch.stack(
+            (packed_bytes & 0xF, packed_bytes >> 4), dim=-1
+        ).flatten(-2)
+        x_f32 = _floatx_unpacked_to_f32(unpacked_codes, FP4_EBITS, FP4_MBITS)
+    else:
+        if qdata.dtype != torch.float8_e4m3fn:
+            raise ValueError(f"unsupported qdata dtype: {qdata.dtype}")
+        x_f32 = qdata.to(torch.float)
+
     if swizzle_type == SwizzleType.SWIZZLE_32_4_4:
-        scales_unswizzled = from_blocked(
-            x_mxfp8, scales_unswizzled.flatten(), blocksize
-        )
+        if x_f32.ndim == 3:
+            scales_unswizzled = from_blocked_3d(x_f32, scales_unswizzled, blocksize)
+        else:
+            scales_unswizzled = from_blocked(
+                x_f32, scales_unswizzled.flatten(), blocksize
+            )
     elif swizzle_type != SwizzleType.NO_SWIZZLE:
         raise ValueError(f"unsupported MXFP swizzle type: {swizzle_type}")
 
@@ -540,7 +609,7 @@ def from_blocked_format(
     scales = torch.repeat_interleave(scales_unswizzled, blocksize, dim=-1)
 
     # de-scale and convert
-    x_f32 = x_mxfp8.to(torch.float) * scales.to(torch.float)
+    x_f32 = x_f32 * scales.to(torch.float)
     return x_f32.to(torch.bfloat16)
 
 def from_blocked_3d(input, input_scales, blocksize) -> torch.Tensor:
@@ -637,13 +706,52 @@ def pack_uint4(uint8_data) -> torch.Tensor:
 FP4_EBITS, FP4_MBITS = 2, 1
 
 
-def _bfloat16_to_float4_e2m1fn_x2(x):
-    if x.dtype != torch.bfloat16:
-        raise AssertionError(f"Expected x.dtype to be torch.bfloat16, got {x.dtype}")
-    x = _f32_to_floatx_unpacked(x.float(), FP4_EBITS, FP4_MBITS)
+def _float32_to_float4_e2m1fn_x2(x):
+    if x.dtype != torch.float32:
+        raise AssertionError(f"Expected x.dtype to be torch.float32, got {x.dtype}")
+    x = _f32_to_floatx_unpacked(x, FP4_EBITS, FP4_MBITS)
     x = pack_uint4(x)
     x = x.view(torch.float4_e2m1fn_x2)
     return x
+
+
+# exponent and mantissa bits of `torch.float6_e2m3fn_x4`
+FP6_E2M3_EBITS, FP6_E2M3_MBITS = 2, 3
+
+
+def pack_uint6(codes: Tensor) -> Tensor:
+    """Packs 6-bit codes (uint8, [..., 4n]) into bytes (uint8, [..., 3n]).
+
+    Each group of 3 bytes is a little-endian 24-bit word whose bits [6i, 6i + 6)
+    hold code i of the group, which is the `torch.float6_e2m3fn_x4` layout.
+    """
+    if codes.shape[-1] % 4 != 0:
+        raise AssertionError(f"Expected shape[-1] to be divisible by 4, got {codes.shape[-1]}")
+    c = codes.to(torch.int32).unflatten(-1, (-1, 4))
+    word = c[..., 0] | c[..., 1] << 6 | c[..., 2] << 12 | c[..., 3] << 18
+    packed = torch.stack([(word >> (8 * k)) & 0xFF for k in range(3)], dim=-1)
+    return packed.to(torch.uint8).flatten(-2)
+
+
+def unpack_uint6(packed: Tensor) -> Tensor:
+    """Inverse of `pack_uint6`: bytes (uint8, [..., 3n]) to codes (uint8, [..., 4n])."""
+    if packed.shape[-1] % 3 != 0:
+        raise AssertionError(f"Expected shape[-1] to be divisible by 3, got {packed.shape[-1]}")
+    b = packed.to(torch.int32).unflatten(-1, (-1, 3))
+    word = b[..., 0] | b[..., 1] << 8 | b[..., 2] << 16
+    codes = torch.stack([(word >> (6 * i)) & 0x3F for i in range(4)], dim=-1)
+    return codes.to(torch.uint8).flatten(-2)
+
+
+def _float32_to_float6_e2m3fn_x4(x: Tensor) -> Tensor:
+    """Rounds to nearest even, saturating at +-7.5, and packs along the last dim."""
+    codes = _f32_to_floatx_unpacked(x, FP6_E2M3_EBITS, FP6_E2M3_MBITS)
+    return pack_uint6(codes).view(torch.float6_e2m3fn_x4)
+
+
+def _float6_e2m3fn_x4_to_float32(x: Tensor) -> Tensor:
+    codes = unpack_uint6(x.unsqueeze(-1).view(torch.uint8).flatten(-2))
+    return _floatx_unpacked_to_f32(codes, FP6_E2M3_EBITS, FP6_E2M3_MBITS)
 
 
 def data_to_nvfp4_scale(x, block_size=16):
@@ -653,6 +761,81 @@ def data_to_nvfp4_scale(x, block_size=16):
     max_abs = torch.amax(torch.abs(x), 1) + 1e-12
     scale = (max_abs / 6.0).clamp(max=torch.finfo(torch.float8_e4m3fn).max)
     return scale.to(torch.float8_e4m3fn).reshape(orig_shape[0], -1)
+
+
+def to_nvfp4(
+    data_hp: torch.Tensor,
+    precalculated_scale: torch.Tensor,
+    swizzle_type: SwizzleType = SwizzleType.NO_SWIZZLE,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    r"""to_nvfp4(data_hp, precalculated_scale, swizzle_type=SwizzleType.NO_SWIZZLE) -> tuple[Tensor, Tensor]
+
+    Reference NVFP4 quantization with a supplied decoding scale. For input
+    ``(*batch, M, K)``, each ``(M, K)`` matrix is a plane. A 1D input of
+    shape ``(K,)`` is a single row. Blocks contain 16 values along the last
+    dimension. Reconstruction is approximately
+    ``qdata * block_scale * precalculated_scale`` after unpacking the FP4 data.
+    A block containing infinity or NaN gets a NaN block scale.
+
+    Args:
+        data_hp (Tensor): FP32, FP16, or BF16 input with at least one dimension
+          and last dimension divisible by 16.
+        precalculated_scale (Tensor): FP32 decoding scale on the input device.
+          Its shape must broadcast exactly to ``(*data_hp.shape[:-1], K // 16)``.
+          For example, ``(1, 1, 1)`` adds an axis to the block scales of a 2D
+          input and is rejected. A scalar supplies one scale for all planes,
+          and ``(*batch, 1, 1)`` supplies one per matrix plane.
+          The scale is typically derived from ``amax(abs(plane)) / (448 * 6)``,
+          which can yield zero, a positive value, positive infinity, or NaN.
+          A zero outer scale on an all-zero plane gives zero block scales and
+          signed-zero FP4 values. Results are unspecified for negative scales
+          and for a zero scale on a nonzero plane.
+        swizzle_type (SwizzleType, optional): ``NO_SWIZZLE`` for compact scales,
+          or ``SWIZZLE_32_4_4`` for a 2D input. Default: ``NO_SWIZZLE``.
+
+    Returns:
+        tuple[Tensor, Tensor]: ``(scales, qdata)``, opposite to
+          :func:`torch.nn.functional.quantize_tensor`. Scales have E4M3 dtype
+          and compact shape ``(*data_hp.shape[:-1], K // 16)``, or swizzled
+          shape ``(1, L)`` with ``L = 512 * ceil(M / 128) * ceil(K / 64)``.
+          Packed FP4 data has the input shape with the last dimension halved.
+    """
+    # TODO(future PR): Migrate other NVFP4 reference callsites to this helper.
+    if swizzle_type not in (SwizzleType.NO_SWIZZLE, SwizzleType.SWIZZLE_32_4_4):
+        raise ValueError(f"unsupported NVFP4 swizzle type: {swizzle_type}")
+    if data_hp.dtype not in (torch.float32, torch.float16, torch.bfloat16):
+        raise ValueError(f"unsupported NVFP4 input dtype: {data_hp.dtype}")
+    if data_hp.ndim == 0 or data_hp.shape[-1] % 16 != 0:
+        raise ValueError("NVFP4 input must have a last dimension divisible by 16")
+    if swizzle_type == SwizzleType.SWIZZLE_32_4_4 and data_hp.ndim != 2:
+        raise ValueError("swizzled NVFP4 reference requires a 2D input")
+    if precalculated_scale.dtype != torch.float32:
+        raise ValueError("NVFP4 precalculated_scale must have dtype float32")
+    if precalculated_scale.device != data_hp.device:
+        raise ValueError("NVFP4 precalculated_scale must be on the input device")
+    shape = data_hp.shape
+    scale_shape = (*shape[:-1], shape[-1] // 16)
+    try:
+        broadcast_shape = torch.broadcast_shapes(precalculated_scale.shape, scale_shape)
+    except RuntimeError as error:
+        raise ValueError(f"NVFP4 precalculated_scale must broadcast to {scale_shape}") from error
+    if broadcast_shape != scale_shape:
+        raise ValueError(f"NVFP4 precalculated_scale must broadcast to {scale_shape}")
+    blocks = data_hp.float().reshape(*shape[:-1], shape[-1] // 16, 16)
+    reciprocal_outer = precalculated_scale.abs().reciprocal().clamp(
+        max=torch.finfo(torch.float32).max
+    )
+    amax = blocks.abs().amax(-1)
+    block_scales = ((amax / 6) * reciprocal_outer).clamp(max=448)
+    scales = block_scales.masked_fill(amax.isinf(), float("nan")).to(torch.float8_e4m3fn)
+    reciprocal = (reciprocal_outer / scales.float()).clamp(
+        max=torch.finfo(torch.float32).max
+    )
+    values = blocks * reciprocal.unsqueeze(-1)
+    qdata = _float32_to_float4_e2m1fn_x2(values.reshape(shape))
+    if swizzle_type == SwizzleType.SWIZZLE_32_4_4:
+        scales = to_blocked(scales).unsqueeze(0)
+    return scales, qdata
 
 
 E8M0_EXPONENT_NAN_VAL = 255
@@ -752,7 +935,7 @@ def to_mxfp(
         # need to reshape at the end to help inductor fuse things
         data_lp = data_lp.reshape(orig_shape)
     elif format == "mxfp4":
-        data_lp = _bfloat16_to_float4_e2m1fn_x2(data_lp.to(torch.bfloat16))
+        data_lp = _float32_to_float4_e2m1fn_x2(data_lp)
         final_shape = list(orig_shape)
         final_shape[-1] //= 2
         data_lp = data_lp.reshape(final_shape)
