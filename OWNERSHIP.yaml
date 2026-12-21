@@ -134,6 +134,7 @@ label_parents:
   "module: cublas": "module: cuda"
   "module: cudnn": "module: cuda"
   "module: jiterator": "module: cuda"
+  "module: rubin": "module: cuda"
   "module: hipify": "module: rocm"
   "module: nn.utils.parametrize": "module: nn"
   "module: sdpa": "module: nn"
@@ -745,6 +746,7 @@ ownership:
       - /.github/workflows/check_mergeability_ghstack.yml: [izaitsevfb, jeanschmidt, huydhn]
       - /.github/workflows/cherry-pick.yml: [izaitsevfb, jeanschmidt, huydhn, atalman]
       - /.github/workflows/delete_old_branches.yml: [izaitsevfb, jeanschmidt, huydhn]
+      - /.github/workflows/greenlight-policy-replay.yml: [izaitsevfb, jeanschmidt, huydhn]
       - /.github/workflows/revert.yml: [izaitsevfb, jeanschmidt, huydhn]
       - /.github/workflows/stale.yml: [izaitsevfb, jeanschmidt, huydhn]
       - /.github/workflows/trunk-tagging.yml: [izaitsevfb, jeanschmidt, huydhn]
