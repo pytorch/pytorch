@@ -1,6 +1,7 @@
 # mypy: allow-untyped-defs
 import os.path
 from glob import glob
+from pathlib import Path
 from typing import cast
 
 import torch
@@ -50,13 +51,11 @@ class DirectoryReader:
     def get_all_records(
         self,
     ):
-        files = [
-            # PackageImporter expects archive names with forward slashes.
-            os.path.relpath(filename, self.directory).replace(os.sep, "/")
-            for filename in glob(f"{self.directory}/**", recursive=True)
-            if not os.path.isdir(filename)
+        return [
+            Path(filename).as_posix()
+            for filename in glob("**", root_dir=self.directory, recursive=True)
+            if not os.path.isdir(os.path.join(self.directory, filename))
         ]
-        return files
 
     def serialization_id(
         self,

@@ -261,7 +261,7 @@ class DirectoryReaderTest(PackageTestCase):
         with PackageExporter(filename) as exporter:
             exporter.save_text("main.sub", "data.txt", "my string")
 
-        with TemporaryDirectory() as temp_dir:
+        with TemporaryDirectory(prefix="pkg[1]") as temp_dir:
             with zipfile.ZipFile(filename) as archive:
                 archive.extractall(temp_dir)
             directory = os.path.join(temp_dir, Path(filename).name)
