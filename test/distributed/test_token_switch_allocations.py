@@ -31,10 +31,7 @@ class TestTokenSwitchAllocations(TestCase):
         self.addCleanup(dirty_empty.stop)
 
     @parametrize("layout", ["flat", "expert_major"])
-    @parametrize("initialize_tokens", [True, False])
-    def test_receive_token_initialization_preserves_metadata(
-        self, layout, initialize_tokens
-    ):
+    def test_receive_token_initialization_preserves_metadata(self, layout):
         tokens = torch.ones(4, 512, dtype=torch.bfloat16)
         scales = torch.ones(4, 16, dtype=torch.uint8)
         weights = torch.ones(4, 2, dtype=torch.float32)
@@ -45,16 +42,12 @@ class TestTokenSwitchAllocations(TestCase):
             weights,
             16,
             layout,
-            initialize_tokens=initialize_tokens,
         )
         self.assertEqual(received.shape, (16, 512))
         expected_scores_shape = (16,) if layout == "expert_major" else (16, 2)
         self.assertEqual(scores.shape, expected_scores_shape)
         self.assertEqual(metadata.shape, (16, 16))
-        if initialize_tokens:
-            self.assertEqual(torch.count_nonzero(received), 0)
-        else:
-            self.assertTrue(torch.isnan(received).all())
+        self.assertEqual(torch.count_nonzero(received), 0)
         self.assertEqual(torch.count_nonzero(scores), 0)
         self.assertEqual(torch.count_nonzero(metadata), 0)
         if layout == "flat":
@@ -62,6 +55,11 @@ class TestTokenSwitchAllocations(TestCase):
             self.assertEqual(ids, torch.full((16, 2), -1, dtype=torch.int64))
         else:
             self.assertIsNone(ids)
+        uninitialized = token_switch._dispatch_quantized_sync_fake(
+            None, tokens, scales, weights, 16, layout, initialize_tokens=False
+        )
+        self.assertTrue(torch.isnan(uninitialized[0]).all())
+        self.assertEqual(uninitialized[1:], (scores, ids, metadata))
 
     @parametrize("initialize_tokens", [True, False])
     def test_backward_receive_token_initialization(self, initialize_tokens):
@@ -96,9 +94,8 @@ class TestTokenSwitchAllocations(TestCase):
         self.assertEqual(q_score_grads.shape, (4, 2))
         self.assertTrue(torch.isnan(q_score_grads).all())
 
-    @parametrize("name", ["dispatch_quantized", "dispatch_backward"])
-    def test_receive_initialization_schema_defaults_to_safe_padding(self, name):
-        schema = getattr(torch.ops._nccl_ep, name).default._schema
+    def test_receive_initialization_schema_defaults_to_safe_padding(self):
+        schema = torch.ops._nccl_ep.dispatch_backward.default._schema
         argument = schema.arguments[-1]
         self.assertEqual(argument.name, "initialize_tokens")
         self.assertIs(argument.default_value, True)

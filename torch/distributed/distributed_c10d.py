@@ -3099,7 +3099,16 @@ def destroy_process_group(
                     first_ep_exc = exc
                 _abort_nccl_ep_and_process_group(pg_to_shutdown)
             else:
-                pg_to_shutdown.shutdown()
+                try:
+                    pg_to_shutdown.shutdown()
+                except Exception:
+                    if first_ep_exc is None:
+                        raise
+                    logger.warning(
+                        "Failed to shut down group %s after an NCCL EP error",
+                        _world.pg_names[pg_to_shutdown],
+                        exc_info=True,
+                    )
 
         _update_default_pg(None)
         _world.pg_map.clear()
