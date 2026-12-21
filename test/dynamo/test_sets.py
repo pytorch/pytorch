@@ -22,6 +22,9 @@ from torch.testing._internal.common_utils import (
 from torch.testing._internal.logging_utils import LoggingTestCase, make_logging_test
 
 
+_global_tensor_keys = set()
+
+
 class SetSubclass(set):
     pass
 
@@ -39,6 +42,33 @@ class BadCmp:
 
     def __eq__(self, other):
         raise RuntimeError
+
+
+class _CollidingKey:
+    def __init__(self):
+        self.hash_value = 17
+        self.armed = False
+
+    def __hash__(self):
+        return self.hash_value
+
+    def __eq__(self, other):
+        if self.armed:
+            raise ValueError("unexpected comparison")
+        return self is other
+
+
+class _CountingKey(_CollidingKey):
+    hashes = 0
+    comparisons = 0
+
+    def __hash__(self):
+        self.hashes += 1
+        return super().__hash__()
+
+    def __eq__(self, other):
+        self.comparisons += 1
+        return super().__eq__(other)
 
 
 class _BaseSetTests(torch._dynamo.test_case.TestCase):
@@ -138,6 +168,7 @@ class CustomNewSetTests(_BaseSetTests):
         )
 
 
+@instantiate_parametrized_tests
 class MiscTests(torch._dynamo.test_case.TestCase):
     def test_isdisjoint_with_generator(self):
         n = 0
@@ -164,6 +195,121 @@ class MiscTests(torch._dynamo.test_case.TestCase):
         y = fn(x)
         self.assertEqual(y, x.sin())
 
+    def test_intersection_stops_after_last_match(self):
+        def fn(x):
+            members = {1}
+            result = members.intersection([1, []])
+            other = iter([1, 2])
+            members.intersection_update(other)
+            tail = iter([1, 2])
+            disjoint = members.isdisjoint(tail)
+            return x + 1, result, members, next(other), disjoint, next(tail)
+
+        x = torch.zeros(1)
+        self.assertEqual(torch.compile(fn, backend="eager", fullgraph=True)(x), fn(x))
+
+    @parametrize("kind", ["tensor", "parameter", "static"])
+    def test_set_tensor_tuple_lookup(self, kind):
+        def fn(x, members):
+            key = (x, 1)
+            return x + int(key in members), x + len(members.intersection({key}))
+
+        x = torch.ones(2)
+        if kind == "parameter":
+            x = torch.nn.Parameter(x)
+        elif kind == "static":
+            torch._dynamo.mark_static_address(x, guard=True)
+        members = {(x, True)}
+        counter = CompileCounter()
+        compiled = torch.compile(fn, backend=counter, fullgraph=True)
+        # A miss must also guard against the next input aliasing a stored key.
+        for _ in range(2):
+            other = x.clone()
+            if kind == "parameter":
+                other = torch.nn.Parameter(other)
+            self.assertEqual(compiled(other, members), fn(other, members))
+            self.assertEqual(compiled(x, members), fn(x, members))
+        self.assertEqual(counter.frame_count, 2)
+
+    @parametrize("operation", ["contains", "cond", "pop"])
+    def test_set_reuse_with_fresh_tensor_keys(self, operation):
+        def fn(x, members):
+            if operation == "contains":
+                return x + int((x,) in members)
+            if operation == "pop":
+                return x + members.pop()[0]
+            return torch.cond(
+                x.sum() > 0,
+                lambda y: y + len(members),
+                lambda y: y - len(members),
+                (x,),
+            )
+
+        x = torch.ones(2)
+        counter = CompileCounter()
+        compiled = torch.compile(fn, backend=counter, fullgraph=True)
+        # Keep the tensors alive so their identities cannot be recycled.
+        keys = [{(x + i,)} for i in range(torch._dynamo.config.recompile_limit + 1)]
+        for members in keys:
+            expected = fn(x, members.copy())
+            self.assertEqual(compiled(x, members), expected)
+            self.assertEqual(len(members), int(operation != "pop"))
+        self.assertEqual(counter.frame_count, 1)
+
+    def test_set_update_alias_guard(self):
+        def fn(x, left, right):
+            left.update(right)
+            right.add(5)
+            return x + len(left)
+
+        x = torch.ones(2)
+        counter = CompileCounter()
+        compiled = torch.compile(fn, backend=counter, fullgraph=True)
+        # A deleted entry changes the layout, but only aliasing changes len.
+        for right in ({1}, {1, 9}):
+            right.discard(9)
+            left = {1}
+            self.assertEqual(compiled(x, left, right), x + 1)
+            self.assertEqual(left, {1})
+            self.assertEqual(right, {1, 5})
+        self.assertEqual(counter.frame_count, 1)
+        self.assertEqual(compiled(x, left, left), x + 2)
+        self.assertEqual(left, {1, 5})
+        self.assertEqual(counter.frame_count, 2)
+
+    def test_set_update_nan_identity(self):
+        def fn(x, left, right):
+            left.update(right)
+            return x + len(left)
+
+        x = torch.ones(2)
+        nan = float("nan")
+        compiled = torch.compile(fn, backend="eager", fullgraph=True)
+        self.assertEqual(compiled(x, {nan}, {float("nan")}), x + 2)
+        self.assertEqual(compiled(x, {nan}, {nan}), x + 1)
+
+    def test_discard_aliased_tensor_tuple(self):
+        def fn(x, members):
+            members.discard((x.contiguous(),))
+            return x + len(members)
+
+        x = torch.ones(2)
+        members = {(x,)}
+        compiled = torch.compile(fn, backend="eager", fullgraph=True)
+        self.assertEqual(compiled(x, members), x)
+        self.assertEqual(len(members), 0)
+
+    def test_global_set_tensor_tuple(self):
+        def fn(x):
+            return x + int((x,) in _global_tensor_keys)
+
+        x = torch.ones(2)
+        _global_tensor_keys.add((x,))
+        self.addCleanup(_global_tensor_keys.clear)
+        compiled = torch.compile(fn, backend="eager", fullgraph=True)
+        self.assertEqual(compiled(x), x + 1)
+        self.assertEqual(compiled(x.clone()), x)
+
     def test_return_set_preserves_pop_cursor(self):
         def fn(x):
             members = {0, 1}
@@ -175,6 +321,79 @@ class MiscTests(torch._dynamo.test_case.TestCase):
         _, actual = torch.compile(fn, backend="eager", fullgraph=True)(x)
         self.assertEqual(actual.pop(), expected.pop())
         self.assertEqual(actual, expected)
+
+    def test_union_dict_preserves_iteration(self):
+        def fn(x, mapping):
+            return x + 1, tuple(set().union(mapping))
+
+        x = torch.ones(1)
+        mapping = dict.fromkeys((1, 2, 3, 8, 16))
+        compiled = torch.compile(fn, backend="eager", fullgraph=True)
+        self.assertEqual(compiled(x, mapping), fn(x, mapping))
+
+    def test_difference_does_not_recompare_stored_keys(self):
+        def fn(x):
+            first, second = _CollidingKey(), _CollidingKey()
+            members = {first, second}
+            first.armed = second.armed = True
+            result = members.difference([first, second])
+            return x + 1, len(members), result
+
+        x = torch.zeros(1)
+        self.assertEqual(torch.compile(fn, backend="eager", fullgraph=True)(x), fn(x))
+
+    def test_copy_input_set_does_not_compare_keys(self):
+        def fn(x, members):
+            copies = (
+                members.copy(),
+                members.union(),
+                members.difference(()),
+                members.intersection(members),
+            )
+            # Only a real lookup should call the stored key's __eq__.
+            try:
+                copies[0].add(_CollidingKey())
+            except ValueError:
+                return x + 1, copies
+            return x, copies
+
+        first, second = _CountingKey(), _CountingKey()
+        members = {first, second}
+        first.armed = second.armed = True
+        first.hashes = second.hashes = first.comparisons = second.comparisons = 0
+        x = torch.zeros(1)
+        result, copies = torch.compile(fn, backend="eager", fullgraph=True)(x, members)
+        self.assertEqual(result, x + 1)
+        self.assertEqual(first.hashes + second.hashes, 0)
+        self.assertEqual(first.comparisons + second.comparisons, 1)
+        self.assertEqual(len({id(s) for s in (*copies, members)}), 5)
+        for copied in copies:
+            self.assertEqual({id(key) for key in copied}, {id(first), id(second)})
+            copied.clear()
+        self.assertEqual(len(members), 2)
+
+    def test_union_reuses_captured_hashes(self):
+        def fn(x, left, right):
+            result = left.union(right)
+            left.update(right)
+            return x + len(left), result
+
+        compiled = torch.compile(fn, backend="eager", fullgraph=True)
+        first, second, nested = _CountingKey(), _CountingKey(), _CountingKey()
+        wrapped = (nested,)
+        for run in (fn, compiled, compiled):
+            left, right = {first, wrapped}, {second}
+            first.hashes = second.hashes = nested.hashes = 0
+            first.comparisons = second.comparisons = 0
+            value, result = run(torch.zeros(1), left, right)
+            self.assertEqual(value, torch.full((1,), 3.0))
+            self.assertIsNot(result, left)
+            self.assertEqual(first.hashes + second.hashes + nested.hashes, 0)
+            self.assertEqual(first.comparisons + second.comparisons, 2)
+            for members in (left, result):
+                self.assertEqual(
+                    {id(k) for k in members}, {id(first), id(second), id(wrapped)}
+                )
 
     def test_set_iterator_length_hint(self):
         # setiter_len/dictiter_len: __length_hint__ returns the number of
@@ -283,6 +502,22 @@ class MiscTests(torch._dynamo.test_case.TestCase):
         self.assertEqual(
             torch.compile(fn, backend="eager", fullgraph=True)(x), expected
         )
+
+    def test_set_pop_does_not_compare_stored_keys(self):
+        def fn(x):
+            first, second = _CollidingKey(), _CollidingKey()
+            members = {first, second}
+            first.armed = second.armed = True
+            popped, remaining = members.pop(), members.pop()
+            if popped is first and remaining is second:
+                return x + 1, True, len(members)
+            if popped is second and remaining is first:
+                return x + 1, False, len(members)
+            raise AssertionError("pop returned an unexpected member")
+
+        x = torch.zeros(1)
+        compiled = torch.compile(fn, backend="eager", fullgraph=True)
+        self.assertEqual(compiled(x), fn(x))
 
     def test_do_not_rehash_dict_keys(self):
         # Building a set/frozenset (or subclass) from a dict must reuse the
@@ -429,6 +664,21 @@ class DictSetOperandTests(torch._dynamo.test_case.TestCase):
 
 
 class TestSetGuards(LoggingTestCase):
+    def test_membership_after_scalar_key_replaced(self):
+        @torch.compile(backend="eager", fullgraph=True)
+        def fn(x, members):
+            return x + (17 in members)
+
+        x = torch.ones(1)
+        self.assertEqual(fn(x, {18}), x)
+        self.assertEqual(fn(x, {17}), x + 1)
+        key = _CountingKey()
+        members = {key}
+        for _ in range(2):
+            key.comparisons = 0
+            self.assertEqual(fn(x, members), x)
+            self.assertEqual(key.comparisons, 1)
+
     def test_set_with_function(self):
         s = {
             torch._C._set_grad_enabled,
@@ -592,6 +842,11 @@ from user code:
         opt_fn(x, s)
         self.assertEqual(res, fn(x, s))
         # No recompilation
+        self.assertEqual(cnts.frame_count, 1)
+
+        # Advancing the next pop position does not change membership.
+        s.add(s.pop())
+        self.assertEqual(opt_fn(x, s), fn(x, s))
         self.assertEqual(cnts.frame_count, 1)
 
         # Pop a value
@@ -1315,6 +1570,10 @@ class FrozensetHierarchyTests(_BaseSetTests):
         self.assertEqual(fs ^ other, frozenset({1, 2, 4, 5}))
         self.assertEqual(fs.union(other), frozenset({1, 2, 3, 4, 5}))
         self.assertEqual(fs.intersection(other), frozenset({3}))
+        # Equal keys can be distinct objects. On a tie, CPython keeps the right key.
+        left = frozenset({1.0})
+        self.assertIs(type(next(iter(left.intersection({1})))), int)
+        self.assertIs(type(next(iter(left & {1, 2}))), float)
         self.assertEqual(fs.difference(other), frozenset({1, 2}))
         self.assertEqual(fs.symmetric_difference(other), frozenset({1, 2, 4, 5}))
         self.assertTrue(fs.isdisjoint(frozenset({7, 8})))
@@ -2203,6 +2462,26 @@ class SetInputMutationReplayTests(torch._dynamo.test_case.TestCase):
     def test_explicit_init_removes_elements(self):
         self._check(lambda: {1, 2, 3}, lambda s: s.__init__([1]))
 
+    def test_pop_does_not_rehash_or_compare_input_keys(self):
+        def fn(x, members):
+            return x + 1, members.pop()
+
+        keys = [_CountingKey() for _ in range(6)]
+        x = torch.ones(1)
+        reference = set(keys)
+        expected = reference.pop()
+        for run in (fn, torch.compile(fn, backend="eager", fullgraph=True)):
+            members = set(keys)
+            for key in keys:
+                key.hashes = key.comparisons = 0
+            result, popped = run(x, members)
+            self.assertEqual(result, x + 1)
+            self.assertEqual(len(members), 5)
+            self.assertIs(popped, expected)
+            self.assertEqual(list(map(id, members)), list(map(id, reference)))
+            self.assertEqual(sum(key.hashes for key in keys), 0)
+            self.assertEqual(sum(key.comparisons for key in keys), 0)
+
     def test_pop_after_caller_reinserts_member(self):
         def fn(x, members):
             return x + 1, members.pop(), tuple(members)
@@ -2219,6 +2498,141 @@ class SetInputMutationReplayTests(torch._dynamo.test_case.TestCase):
             self.assertEqual(popped, reference.pop())
             self.assertEqual(remaining, tuple(reference))
             self.assertEqual(members, reference)
+
+    def test_unused_pop_result_reuses_graph(self):
+        counter = CompileCounter()
+
+        @torch.compile(backend=counter, fullgraph=True)
+        def fn(x, members):
+            members.pop()
+            return x + len(members)
+
+        members = {0, 1, 2}
+        for _ in range(3):
+            self.assertEqual(fn(torch.tensor(1), members), torch.tensor(3))
+            self.assertEqual(len(members), 2)
+            members.update({0, 1, 2} - members)
+        self.assertEqual(counter.frame_count, 1)
+
+    def test_changing_popped_integer_is_a_graph_input(self):
+        counter = CompileCounter()
+
+        @torch.compile(backend=counter, fullgraph=True)
+        def fn(x, members, restore=False):
+            member = members.pop()
+            if restore:
+                members.add(member)
+            return x + member, members
+
+        x = torch.tensor(1)
+        members, reference = set(range(12)), set(range(12))
+        for _ in range(12):
+            expected = reference.pop()
+            result, alias = fn(x, members)
+            self.assertEqual(result, x + expected)
+            self.assertIs(alias, members)
+            self.assertEqual(members, reference)
+            members.add(expected)
+            reference.add(expected)
+        self.assertLessEqual(counter.frame_count, 2)
+
+        # Restoring inside the graph must advance the caller's next pop as well.
+        for _ in range(3):
+            expected = reference.pop()
+            reference.add(expected)
+            result, alias = fn(x, members, restore=True)
+            self.assertEqual(result, x + expected)
+            self.assertIs(alias, members)
+            self.assertEqual(members, reference)
+
+    @parametrize("larger", [False, True])
+    def test_intersection_update_replaces_equal_member(self, larger):
+        def fn(x, members, other):
+            members.intersection_update(other if larger else {True})
+            return x + len(members), next(iter(members)) is True
+
+        x = torch.ones(1)
+        other = frozenset((True, 2))
+        reference, actual = {1}, {1}
+        expected = fn(x, reference, other)
+        compiled = torch.compile(fn, backend="eager", fullgraph=True)
+        self.assertEqual(compiled(x, actual, other), expected)
+        # Set equality alone cannot distinguish {1} from {True}.
+        self.assertEqual(actual, reference)
+        self.assertIs(next(iter(actual)), next(iter(reference)))
+
+    def test_order_of_input_and_copy_after_mutations(self):
+        def fn(x, members, other):
+            members.symmetric_difference_update(other)
+            copy = members.copy()
+            members.discard(50)
+            return x + 1, list(copy), copy, list(members)
+
+        def run(f):
+            members = {2, 10, 18, 26, 34, 42}
+            members.add(members.pop())
+            result, before, copy, after = f(x, members, {2, 10, 42, 50})
+            self.assertEqual(result, x + 1)
+            self.assertEqual(before, list(copy))
+            self.assertEqual(after, list(members))
+            self.assertEqual(copy, {18, 26, 34, 50})
+            self.assertEqual(members, {18, 26, 34})
+            return before, after
+
+        x = torch.ones(1)
+        expected = run(fn)
+        compiled = torch.compile(fn, backend="eager", fullgraph=True)
+        for _ in range(2):
+            self.assertEqual(run(compiled), expected)
+
+    def test_sparse_set_order_in_frozenset_and_xor(self):
+        def fn(x, members, other):
+            frozen = frozenset(members)
+            return (
+                x + len(frozen),
+                tuple(frozen),
+                tuple(members ^ other),
+                tuple(frozen ^ other),
+            )
+
+        members = set(range(1, 82, 8))
+        for key in (17, 25, 33, 41, 49, 57, 73):
+            members.remove(key)
+        args = (torch.ones(1), members, {81, 1, 89, 97})
+        compiled = torch.compile(fn, backend="eager", fullgraph=True)
+        self.assertEqual(compiled(*args), fn(*args))
+
+    def test_caught_update_keeps_successful_insertions(self):
+        def fn(x, members):
+            try:
+                members.update([2, 3, []])
+            except TypeError:
+                return x + len(members)
+            return x
+
+        members = {1, 8, 17}
+        reference = {1, 8, 17}
+        expected = fn(torch.ones(1), reference)
+        result = torch.compile(fn, backend="eager", fullgraph=True)(
+            torch.ones(1), members
+        )
+        self.assertEqual(members, {1, 2, 3, 8, 17})
+        self.assertEqual(list(members), list(reference))
+        self.assertEqual(result, expected)
+        self.assertEqual(result, torch.ones(1) + 5)
+
+    def test_intersection_update_self_does_not_compare_keys(self):
+        def fn(s, other, x):
+            s.intersection_update(other)
+            return x + len(s)
+
+        first, second = _CollidingKey(), _CollidingKey()
+        s = {first, second}
+        first.armed = second.armed = True
+        x = torch.ones(1)
+        result = torch.compile(fn, backend="eager", fullgraph=True)(s, s, x)
+        self.assertEqual(result, x + 2)
+        self.assertEqual({id(key) for key in s}, {id(first), id(second)})
 
     @parametrize("op", sorted(_REMOVAL_ONLY_MUTATIONS))
     def test_removal_only_mutations(self, op):
