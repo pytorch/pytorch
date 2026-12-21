@@ -15,6 +15,7 @@ from torch.testing._internal.common_device_type import (
     dtypes,
     dtypesIfCPU,
     dtypesIfCUDA,
+    dtypesIfXPU,
     dtypesIfMPS,
     expectedFailureMPS,
     expectedFailureMPSComplex,
@@ -29,6 +30,7 @@ from torch.testing._internal.common_dtype import (
     complex_types,
     float8_types_and,
     floating_and_complex_types_and,
+    floating_types,
     floating_types_and,
     get_all_math_dtypes,
     integral_types_and,
@@ -42,6 +44,7 @@ from torch.testing._internal.common_methods_invocations import (
 )
 from torch.testing._internal.common_mps import mps_ops_modifier
 from torch.testing._internal.common_utils import (
+    decorateIf,
     gradcheck,
     HardwareClassification,
     is_iterable_of_tensors,
@@ -49,6 +52,7 @@ from torch.testing._internal.common_utils import (
     parametrize,
     run_tests,
     skipIfNoSciPy,
+    skipIfTorchDynamo,
     slowTest,
     suppress_warnings,
     TEST_SCIPY,
@@ -295,6 +299,7 @@ class TestUnaryUfuncs(TestCase):
     @suppress_warnings
     @ops(reference_filtered_ops)
     @slowTestIf(IS_WINDOWS)
+    @decorateIf(unittest.skip("bool has no small values"), lambda p: p["dtype"] is torch.bool)
     def test_reference_numerics_small(self, device, dtype, op):
         if dtype == torch.bool:
             raise self.skipTest("bool has no small values")
@@ -307,6 +312,10 @@ class TestUnaryUfuncs(TestCase):
     @suppress_warnings
     @ops(reference_filtered_ops)
     @slowTestIf(IS_WINDOWS)
+    @decorateIf(
+        unittest.skip("bool, uint8, and int8 dtypes have no large values"),
+        lambda p: p["dtype"] in (torch.bool, torch.uint8, torch.int8),
+    )
     def test_reference_numerics_large(self, device, dtype, op):
         if dtype in (torch.bool, torch.uint8, torch.int8):
             raise self.skipTest("bool, uint8, and int8 dtypes have no large values")
@@ -567,6 +576,17 @@ class TestUnaryUfuncs(TestCase):
             res_check = gen_tensor([21, 456])
             self.assertEqual(res, res_check)
 
+    @dtypes(torch.float32)
+    def test_round_decimals_rounding_boundaries(self, device, dtype):
+        for decimals, values, expected in [
+            (1, [0.25, 1.45], [0.2, 1.4]),
+            (-2, [250.0, 1949.9999], [200.0, 1900.0]),
+            (-1, [15.0, 1234.0], [20.0, 1230.0]),
+        ]:
+            x = torch.tensor(values, device=device, dtype=dtype)
+            expected = torch.tensor(expected, device=device, dtype=dtype)
+            self.assertEqual(torch.round(x, decimals=decimals), expected, atol=0, rtol=0)
+
     @dtypes(torch.cdouble)
     def test_complex_edge_values(self, device, dtype):
         # sqrt Test Reference: https://github.com/pytorch/pytorch/pull/47424
@@ -594,6 +614,13 @@ class TestUnaryUfuncs(TestCase):
         y = x.clone()
         y.relu_()
         self.assertEqual(torch.signbit(y), exp)
+
+    @skipIfTorchDynamo("dynamo drops the sign of a -nan constant")
+    @dtypes(torch.float16, torch.float32, torch.float64)
+    def test_signbit_signed_nan(self, device, dtype):
+        x = torch.tensor([-nan, nan], device=device, dtype=dtype)
+        exp = torch.tensor([True, False], device=device)
+        self.assertEqual(torch.signbit(x), exp)
 
     @dtypes(torch.float16, torch.bfloat16, torch.float32, torch.float64)
     def test_clamp_signed_zero(self, device, dtype):
@@ -720,6 +747,18 @@ class TestUnaryUfuncs(TestCase):
             RuntimeError, r"polygamma\(n, x\) does not support negative n\."
         ):
             torch.polygamma(-1, torch.tensor([1.0, 2.0], device=device))
+
+    @dtypes(torch.float16, torch.bfloat16, torch.float32, torch.float64)
+    def test_angle_signed_zero(self, device, dtype):
+        x = torch.tensor([-0.0, 0.0, -1.0, 1.0, nan], device=device, dtype=dtype)
+        x_np = x.cpu().to(
+            torch.float64 if dtype == torch.float64 else torch.float32
+        ).numpy()
+
+        actual = torch.angle(x)
+        expected = torch.from_numpy(np.angle(x_np)).to(dtype)
+
+        self.assertEqual(actual, expected)
 
     @dtypes(torch.complex64, torch.complex128)
     def test_abs_angle_complex_to_float(self, device, dtype):
@@ -1067,6 +1106,41 @@ class TestUnaryUfuncs(TestCase):
         out.backward(torch.ones_like(inputTensor))
         self.assertEqual(inputTensor.grad, expetedTensor)
 
+    @parametrize("op", ["sigmoid", "tanh"])
+    @dtypes(torch.half, torch.bfloat16)
+    def test_activation_backward_reduced_precision(self, device, dtype, op):
+        # Should be computed in float and rounded once. 1027 elements cover
+        # the vectorized loop and the scalar tail.
+        grad = torch.randn(1027, device=device).to(dtype)
+        out = getattr(torch, op)(torch.randn(1027, device=device)).to(dtype)
+        g, y = grad.float(), out.float()
+        expected = g * (1 - y) * y if op == "sigmoid" else g * (1 - y * y)
+        actual = getattr(torch.ops.aten, f"{op}_backward")(grad, out)
+        self.assertEqual(actual, expected.to(dtype), atol=0, rtol=0)
+
+    @dtypes(*floating_types())
+    def test_tanh_backward_layout_invariance(self, device, dtype):
+        # Contiguous vectorized, scalar tail, unaligned unrolled, and
+        # non-contiguous paths should all produce bitwise-identical results.
+        # Restricted to float32/float64: half/bf16 squares are exact in float
+        # opmath (so FMA contraction cannot differ), and ROCm's strided vs
+        # vectorized fp16 paths have a pre-existing 1-ULP difference.
+        grad = torch.randn(32, 257, device=device, dtype=dtype)
+        out = torch.tanh(torch.randn(32, 257, device=device, dtype=dtype))
+
+        grad_nc, out_nc = grad[:, :256], out[:, :256]
+        res_nc = torch.ops.aten.tanh_backward(grad_nc, out_nc)
+        res_c = torch.ops.aten.tanh_backward(grad_nc.contiguous(), out_nc.contiguous())
+        res_row = torch.ops.aten.tanh_backward(grad_nc[:1], out_nc[:1])
+        self.assertEqual(res_nc, res_c, atol=0, rtol=0)
+        self.assertEqual(res_nc[:1], res_row, atol=0, rtol=0)
+
+        grad_1d = grad.reshape(-1)
+        out_1d = out.reshape(-1)
+        res_aligned = torch.ops.aten.tanh_backward(grad_1d, out_1d)
+        res_unaligned = torch.ops.aten.tanh_backward(grad_1d[1:], out_1d[1:])
+        self.assertEqual(res_unaligned, res_aligned[1:], atol=0, rtol=0)
+
     @skipIfNoSciPy
     @dtypes(torch.float, torch.double)
     def test_silu(self, device, dtype):
@@ -1407,6 +1481,7 @@ class TestUnaryUfuncs(TestCase):
             self._i0_helper(t)
 
     @dtypesIfCUDA(*floating_types_and(torch.half, torch.bfloat16))
+    @dtypesIfXPU(*floating_types_and(torch.half, torch.bfloat16))
     @dtypes(torch.bfloat16, torch.float32, torch.float64)
     @unittest.skipIf(not TEST_SCIPY, "SciPy not found")
     def test_i0_range1(self, device, dtype):
@@ -1415,6 +1490,7 @@ class TestUnaryUfuncs(TestCase):
         self._i0_range_helper(13.25, device, dtype)
 
     @dtypesIfCUDA(*floating_types_and(torch.half, torch.bfloat16))
+    @dtypesIfXPU(*floating_types_and(torch.half, torch.bfloat16))
     @dtypes(torch.bfloat16, torch.float32, torch.float64)
     @unittest.skipIf(not TEST_SCIPY, "SciPy not found")
     def test_i0_range2(self, device, dtype):
@@ -1430,6 +1506,7 @@ class TestUnaryUfuncs(TestCase):
         self._i0_range_helper(709.75, device, dtype)
 
     @dtypesIfCUDA(*floating_types_and(torch.half, torch.bfloat16))
+    @dtypesIfXPU(*floating_types_and(torch.half, torch.bfloat16))
     @dtypes(torch.bfloat16, torch.float32, torch.float64)
     @unittest.skipIf(not TEST_SCIPY, "SciPy not found")
     def test_i0_special(self, device, dtype):
@@ -1440,6 +1517,7 @@ class TestUnaryUfuncs(TestCase):
         self.assertTrue(torch.i0(t).isnan().all())
 
     @dtypesIfCUDA(*floating_types_and(torch.half, torch.bfloat16))
+    @dtypesIfXPU(*floating_types_and(torch.half, torch.bfloat16))
     @dtypes(torch.bfloat16, torch.float32, torch.float64)
     @unittest.skipIf(not TEST_SCIPY, "SciPy not found")
     def test_special_i0_i1_vs_scipy(self, device, dtype):
@@ -1777,6 +1855,7 @@ class TestUnaryUfuncs(TestCase):
 
     @dtypes(*floating_and_complex_types_and(torch.bfloat16))
     @dtypesIfCUDA(*floating_and_complex_types_and(torch.half, torch.bfloat16))
+    @dtypesIfXPU(*floating_and_complex_types_and(torch.half, torch.bfloat16))
     @expectedFailureMPSComplex  # exp(inf+infj) is nan+nanj instead of inf+nanj
     def test_exp(self, device, dtype):
         for v in (2, -2) + ((1j, 1 + 1j) if dtype.is_complex else ()):
@@ -1952,8 +2031,8 @@ class TestUnaryUfuncsCpuOnly(TestCase):
         self.assertEqual(got, ref)
 
 
-class TestUnaryUfuncsCUDADevice(TestCase):
-    hw_classification = HardwareClassification.CUDA
+class TestUnaryUfuncsDeviceType(TestCase):
+    hw_classification = HardwareClassification.ACCELERATOR
 
     def test_nonzero_static_large(self, device):
         # large enough to have multiple iters per SM even on H100
@@ -2010,9 +2089,9 @@ class TestUnaryUfuncsCUDADevice(TestCase):
         self.assertEqual(y.cpu().view(torch.uint8), ref.view(torch.uint8))
 
 
-instantiate_device_type_tests(TestUnaryUfuncs, globals(), allow_mps=True)
+instantiate_device_type_tests(TestUnaryUfuncs, globals(), allow_mps=True, allow_xpu=True)
 instantiate_device_type_tests(TestUnaryUfuncsCpuOnly , globals(), only_for="cpu")
-instantiate_device_type_tests(TestUnaryUfuncsCUDADevice, globals(), only_for="cuda")
+instantiate_device_type_tests(TestUnaryUfuncsDeviceType, globals(), except_for=("cpu",), allow_xpu=True)
 
 if __name__ == "__main__":
     run_tests()

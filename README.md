@@ -162,7 +162,7 @@ They require JetPack 4.2 and above, and [@dusty-nv](https://github.com/dusty-nv)
 
 #### Prerequisites
 If you are installing from source, you will need:
-- Python 3.10 or later
+- Python 3.11 or later
 - A compiler that fully supports C++20, such as clang or gcc (gcc 11.3.0 or newer is required, on Linux)
 - Visual Studio or Visual Studio Build Tool (Windows only)
 - At least 10 GB of free disk space
@@ -205,7 +205,7 @@ If you want to compile with CUDA support, [select a supported version of CUDA fr
 Note: You could refer to the [cuDNN Support Matrix](https://docs.nvidia.com/deeplearning/cudnn/backend/latest/reference/support-matrix.html) for cuDNN versions with the various supported CUDA, CUDA driver, and NVIDIA hardware.
 
 If you want to disable CUDA support, export the environment variable `USE_CUDA=0`.
-Other potentially useful environment variables are documented in [`cmake/EnvVarForwarding.cmake`](./cmake/EnvVarForwarding.cmake).  If
+Other potentially useful environment variables are documented in the [Build environment variable reference](CONTRIBUTING.md#build-environment-variable-reference) in CONTRIBUTING.md.  If
 CUDA is installed in a non-standard location, set PATH so that the nvcc you
 want to use can be found (e.g., `export PATH=/usr/local/cuda-12.8/bin:$PATH`).
 
@@ -219,7 +219,7 @@ If you want to compile with ROCm support, install
 By default the build system expects ROCm to be installed in `/opt/rocm`. If ROCm is installed in a different directory, the `ROCM_PATH` environment variable must be set to the ROCm installation directory. The build system automatically detects the AMD GPU architecture. Optionally, the AMD GPU architecture can be explicitly set with the `PYTORCH_ROCM_ARCH` environment variable [AMD GPU architecture](https://rocm.docs.amd.com/projects/install-on-linux/en/latest/reference/system-requirements.html#supported-gpus)
 
 If you want to disable ROCm support, export the environment variable `USE_ROCM=0`.
-Other potentially useful environment variables are documented in [`cmake/EnvVarForwarding.cmake`](./cmake/EnvVarForwarding.cmake).
+Other potentially useful environment variables are documented in the [Build environment variable reference](CONTRIBUTING.md#build-environment-variable-reference) in CONTRIBUTING.md.
 
 ##### Intel GPU Support
 If you want to compile with Intel GPU support, follow these
@@ -227,7 +227,7 @@ If you want to compile with Intel GPU support, follow these
 - Intel GPU is supported for Linux and Windows.
 
 If you want to disable Intel GPU support, export the environment variable `USE_XPU=0`.
-Other potentially useful environment variables are documented in [`cmake/EnvVarForwarding.cmake`](./cmake/EnvVarForwarding.cmake).
+Other potentially useful environment variables are documented in the [Build environment variable reference](CONTRIBUTING.md#build-environment-variable-reference) in CONTRIBUTING.md.
 
 #### Get the PyTorch Source
 
@@ -252,9 +252,6 @@ pip install --group dev
 
 ```bash
 pip install mkl-static mkl-include
-# CUDA only: Add LAPACK support for the GPU if needed
-# magma installation: run with active conda environment. specify CUDA version to install
-.ci/docker/common/install_magma_conda.sh 12.4
 
 # (optional) If using torch.compile with inductor/triton, install the matching version of triton
 # Run from the pytorch directory after cloning
@@ -377,8 +374,8 @@ python -m pip install --no-build-isolation -v -e .
 ##### Adjust Build Options (Optional)
 
 You can adjust the configuration of CMake variables through environment variables, which the
-build forwards to CMake (see [`cmake/EnvVarForwarding.cmake`](./cmake/EnvVarForwarding.cmake) for
-the full list). For example, pointing the build at a specific Conda prefix, CuDNN, or BLAS:
+build forwards to CMake (see the [Build environment variable reference](CONTRIBUTING.md#build-environment-variable-reference)
+in CONTRIBUTING.md for the full list). For example, pointing the build at a specific Conda prefix, CuDNN, or BLAS:
 
 On Linux
 
@@ -396,10 +393,11 @@ MACOSX_DEPLOYMENT_TARGET=11.0 spin develop
 
 After a first `spin develop`, you can inspect or adjust the CMake cache interactively with
 `ccmake build` (or `cmake-gui build`) and rebuild with `spin develop`; your edits persist, because
-reconfiguration does not use `--fresh` and environment variables only seed cache entries that are
-not already set. The corollary: once a variable is in the cache, changing its environment variable
-no longer affects it -- edit the cache directly (or delete `build/CMakeCache.txt`) to change it.
-The build type and compiler are the exception; the build always re-applies them.
+reconfiguration does not use `--fresh`. Environment variables win over `-C` flags, `-C` flags win
+over `pyproject.toml`, and all three win over what the build directory remembers from last time:
+a forwarded environment variable is re-applied on every build, so a cache edit only survives for
+variables the environment and the flags leave alone. To change one setting for a single command,
+put the variable in front of the command.
 
 ### Docker Image
 
@@ -419,7 +417,7 @@ should increase shared memory size either with `--ipc=host` or `--shm-size` comm
 
 **NOTE:** Must be built with a Docker version >= 23.0
 
-The Dockerfile is supplied to build images with CUDA 12.6 support and cuDNN v9.
+The Dockerfile is supplied to build images with CUDA 13.2 support and cuDNN v9.
 You can pass `PYTHON_VERSION=x.y` make variable to specify which Python version is to be used by Miniconda, or leave it
 unset to use the default, as the Dockerfile uses system Python.
 
@@ -429,7 +427,7 @@ make -f docker.Makefile
 ```
 
 You can also pass the `CMAKE_VARS="..."` environment variable to specify additional CMake variables to be passed to CMake during the build.
-See [`cmake/EnvVarForwarding.cmake`](./cmake/EnvVarForwarding.cmake) for the list of available variables.
+See the [Build environment variable reference](CONTRIBUTING.md#build-environment-variable-reference) in CONTRIBUTING.md for the list of available variables.
 
 ```bash
 make -f docker.Makefile

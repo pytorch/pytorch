@@ -376,14 +376,6 @@ op_db: list[OpInfo] = [
     ),
     UnaryUfuncInfo(
         "special.airy_ai",
-        decorators=(
-            precisionOverride(
-                {
-                    torch.float32: 1e-03,
-                    torch.float64: 1e-05,
-                },
-            ),
-        ),
         dtypes=all_types_and(torch.bool, *_unsigned_int_types),
         dtypesIfMPS=all_types_and(torch.bool, torch.float16, torch.bfloat16),
         ref=(lambda x: scipy.special.airy(x)[0]) if TEST_SCIPY else None,
@@ -399,12 +391,11 @@ op_db: list[OpInfo] = [
     UnaryUfuncInfo(
         "special.bessel_j0",
         decorators=(
-            precisionOverride(
-                {
-                    torch.float32: 1e-04,
-                    torch.float64: 1e-05,
-                    torch.bfloat16: 1e-04,
-                },
+            precisionOverride({torch.bfloat16: 1e-04}),
+            DecorateInfo(
+                precisionOverride({torch.float32: 1e-04, torch.bfloat16: 1e-04}),
+                "TestUnaryUfuncs",
+                "test_reference_numerics_large",
             ),
             # Comparing fp32 CPU grads with fp16 MPS ones leads to high errors
             DecorateInfo(
@@ -441,12 +432,11 @@ op_db: list[OpInfo] = [
     UnaryUfuncInfo(
         "special.bessel_j1",
         decorators=(
-            precisionOverride(
-                {
-                    torch.float32: 1e-04,
-                    torch.float64: 1e-05,
-                    torch.bfloat16: 1e-04,
-                },
+            precisionOverride({torch.bfloat16: 1e-04}),
+            DecorateInfo(
+                precisionOverride({torch.float32: 1e-04, torch.bfloat16: 1e-04}),
+                "TestUnaryUfuncs",
+                "test_reference_numerics_large",
             ),
             # Comparing fp32 CPU grads with fp16 MPS ones leads to high errors
             DecorateInfo(
@@ -474,16 +464,31 @@ op_db: list[OpInfo] = [
         backward_dtypesIfMPS=floating_types_and(torch.float16, torch.bfloat16),
         supports_forward_ad=True,
         supports_fwgrad_bwgrad=True,
+        skips=(
+            DecorateInfo(
+                unittest.skip("https://github.com/intel/torch-xpu-ops/issues/6324"),
+                "TestUnaryUfuncs",
+                "test_reference_numerics_extremal",
+                device_type="xpu",
+                dtypes=[torch.float64],
+            ),
+            DecorateInfo(
+                unittest.skip("https://github.com/intel/torch-xpu-ops/issues/6324"),
+                "TestUnaryUfuncs",
+                "test_reference_numerics_normal",
+                device_type="xpu",
+                dtypes=[torch.float64],
+            ),
+        ),
     ),
     UnaryUfuncInfo(
         "special.bessel_y0",
         decorators=(
-            precisionOverride(
-                {
-                    torch.float32: 1e-04,
-                    torch.float64: 1e-05,
-                    torch.bfloat16: 1e-04,
-                },
+            precisionOverride({torch.bfloat16: 1e-04}),
+            DecorateInfo(
+                precisionOverride({torch.float32: 1e-04, torch.bfloat16: 1e-04}),
+                "TestUnaryUfuncs",
+                "test_reference_numerics_large",
             ),
             # Comparing fp32 CPU grads with fp16 MPS ones leads to high errors
             DecorateInfo(
@@ -510,12 +515,11 @@ op_db: list[OpInfo] = [
     UnaryUfuncInfo(
         "special.bessel_y1",
         decorators=(
-            precisionOverride(
-                {
-                    torch.float32: 1e-04,
-                    torch.float64: 1e-05,
-                    torch.bfloat16: 1e-04,
-                },
+            precisionOverride({torch.bfloat16: 1e-04}),
+            DecorateInfo(
+                precisionOverride({torch.float32: 1e-04, torch.bfloat16: 1e-04}),
+                "TestUnaryUfuncs",
+                "test_reference_numerics_large",
             ),
             # Comparing fp32 CPU grads with fp16 MPS ones leads to high errors
             DecorateInfo(
@@ -538,6 +542,22 @@ op_db: list[OpInfo] = [
         domain=(0, None),
         supports_forward_ad=True,
         supports_fwgrad_bwgrad=True,
+        skips=(
+            DecorateInfo(
+                unittest.skip("https://github.com/intel/torch-xpu-ops/issues/6324"),
+                "TestUnaryUfuncs",
+                "test_reference_numerics_extremal",
+                device_type="xpu",
+                dtypes=[torch.float64],
+            ),
+            DecorateInfo(
+                unittest.skip("https://github.com/intel/torch-xpu-ops/issues/6324"),
+                "TestUnaryUfuncs",
+                "test_reference_numerics_normal",
+                device_type="xpu",
+                dtypes=[torch.float64],
+            ),
+        ),
     ),
     BinaryUfuncInfo(
         "special.chebyshev_polynomial_t",
@@ -648,45 +668,13 @@ op_db: list[OpInfo] = [
     BinaryUfuncInfo(
         "special.legendre_polynomial_p",
         dtypes=all_types_and(torch.bool, *_unsigned_int_types),
-        dtypesIfMPS=all_types_and(torch.bool),
+        dtypesIfMPS=all_types_and(torch.bool, torch.half, torch.bfloat16),
         promotes_int_to_float=True,
         skips=(
             DecorateInfo(unittest.skip("Skipped!"), "TestCudaFuserOpInfo"),
             DecorateInfo(unittest.skip("Skipped!"), "TestNNCOpInfo"),
             # Greatest absolute difference: nan
             DecorateInfo(unittest.expectedFailure, "TestCommon", "test_compare_cpu"),
-            # NotImplementedError: The operator 'aten::special_legendre_polynomial_p.out'
-            # is not currently implemented for the MPS device
-            DecorateInfo(
-                unittest.expectedFailure,
-                "TestCommon",
-                "test_variant_consistency_eager",
-                device_type="mps",
-            ),
-            DecorateInfo(
-                unittest.expectedFailure,
-                "TestCommon",
-                "test_promotes_int_to_float",
-                device_type="mps",
-            ),
-            DecorateInfo(
-                unittest.expectedFailure,
-                "TestCommon",
-                "test_out_warning",
-                device_type="mps",
-            ),
-            DecorateInfo(
-                unittest.expectedFailure, "TestCommon", "test_out", device_type="mps"
-            ),
-            DecorateInfo(
-                unittest.expectedFailure,
-                "TestCommon",
-                "test_noncontiguous_samples",
-                device_type="mps",
-            ),
-            DecorateInfo(
-                unittest.expectedFailure, "TestCommon", "test_dtypes", device_type="mps"
-            ),
         ),
         supports_one_python_scalar=True,
         supports_autograd=False,

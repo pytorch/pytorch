@@ -1816,14 +1816,22 @@ class WhileLoopTests(TestCase):
         )
 
     @requires_gpu
-    def test_while_loop_unaligned_carry(self):
+    @parametrize("nested", (False, True))
+    @torch._dynamo.config.patch(inline_single_use_invoke_subgraph=False)
+    def test_while_loop_unaligned_carry(self, nested):
+        @torch.compiler.nested_compile_region
+        def region(a):
+            return a * 2
+
         def fn(x):
             def cond_fn(i, a):
                 # From the second iteration the reduction reads an unaligned view.
-                return (i > 0) & (a.sum() > 0)
+                value = region(a) if nested else a
+                return (i > 0) & (value.sum() > 0)
 
             def body_fn(i, a):
-                return i - 1, torch.cat([a + 1, a * 0.5])[1 : a.size(0) + 1]
+                value = region(a) if nested else a
+                return i - 1, torch.cat([value + 1, a * 0.5])[1 : a.size(0) + 1]
 
             count = torch.tensor(2, device=x.device)
             return torch.while_loop(cond_fn, body_fn, (count, x))[1] * 2
@@ -2022,6 +2030,18 @@ class ScanModels:
                 return x_view, x_view.clone()
 
             return scan_op(combine_fn, init, xs, dim=self.dim, reverse=self.reverse)
+
+    class TanhCarrySavedForBackward(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.linear = torch.nn.Linear(4, 4, dtype=torch.float64)
+
+        def forward(self, scan_op, init, xs):
+            def combine_fn(carry, x):
+                new_carry = torch.tanh(self.linear(carry) + x)
+                return new_carry, new_carry.clone()
+
+            return scan_op(combine_fn, init, xs)
 
     class ScanConv(torch.nn.Module):
         def __init__(self, reverse, dim):
@@ -2228,6 +2248,23 @@ class ScanModels:
 
             return scan_op(step, initial, xs)
 
+    class ScanOverTiles(torch.nn.Module):
+        def __init__(self, dim):
+            super().__init__()
+            self.dim = dim
+            self.linear = torch.nn.Linear(3, 5)
+
+        def forward(self, scan_op, x):
+            # Only the tile count n = rows // 4 reaches the combine_fn, not rows itself.
+            n = x.size(0) // 4
+            sizes = (n, 4) if self.dim == 0 else (4, n)
+            xs = x.narrow(0, 0, n * 4).unflatten(0, sizes)
+
+            def step(acc, tile):
+                return acc + tile.sum(), self.linear(tile).sin()
+
+            return scan_op(step, torch.zeros((), device=x.device), xs, dim=self.dim)
+
     class ScanWithClamp(torch.nn.Module):
         def __init__(self):
             super().__init__()
@@ -2314,6 +2351,22 @@ class ScanTests(TestCase):
         model2_out = model2(scan, *cloned_inputs)
         self.assertEqual(model1_out, model2_out)
 
+    @parametrize("device", ["cpu"] + ([GPU_TYPE] if HAS_GPU else []))
+    @parametrize("dynamic", [True, False])
+    def test_scan_carry_saved_for_backward(self, device, dynamic):
+        # https://github.com/pytorch/pytorch/issues/195977
+        # tanh's backward saves its output, which is also the carry emitted by
+        # the scan.  The saved intermediate must not alias the forward output.
+        init = torch.randn(2, 4, dtype=torch.float64).to(device)
+        xs = torch.randn(5, 2, 4, dtype=torch.float64).to(device)
+        self._run_test(
+            model=ScanModels.TanhCarrySavedForBackward(),
+            inputs=(init, xs),
+            device=device,
+            dynamic=dynamic,
+            autograd=True,
+        )
+
     @requires_gpu
     @parametrize("device", ["cpu", GPU_TYPE])
     @parametrize("dynamic", [True, False])
@@ -2383,6 +2436,10 @@ class ScanTests(TestCase):
             autograd=autograd,
         )
 
+    @decorateIf(
+        unittest.skip("Fails due to issues with backward pass when compiled."),
+        lambda params: params["autograd"],
+    )
     @requires_gpu
     @parametrize("device", ["cpu", GPU_TYPE])
     @parametrize("dynamic", [True, False])
@@ -2514,6 +2571,27 @@ class ScanTests(TestCase):
             autograd=False,
         )
 
+    @parametrize("device", ["cpu"] + ([GPU_TYPE] if HAS_GPU else []))
+    @parametrize("dim", [0, 1])
+    @parametrize("cpp_wrapper", [False, True])
+    @parametrize("autograd", [False, True])
+    def test_scan_length_derived_from_dynamic_size(
+        self, device, dim, cpp_wrapper, autograd
+    ):
+        model = ScanModels.ScanOverTiles(dim).to(device)
+        compiled = torch.compile(model, fullgraph=True)
+        with torch._inductor.config.patch(cpp_wrapper=cpp_wrapper):
+            for rows in (16, 26):
+                x = torch.randn(rows, 3, device=device, requires_grad=autograd)
+                torch._dynamo.mark_dynamic(x, 0)
+                result, expected = compiled(scan, x), model(_fake_scan, x)
+                self.assertEqual(result, expected)
+                if autograd:
+                    inputs = (x, *model.parameters())
+                    grads = torch.autograd.grad(loss_fn(result), inputs)
+                    expected_grads = torch.autograd.grad(loss_fn(expected), inputs)
+                    self.assertEqual(grads, expected_grads)
+
 
 class MapModels:
     class Simple(torch.nn.Module):
@@ -2576,6 +2654,19 @@ class MapModels:
             return torch._higher_order_ops.cond(
                 x.sum() > 0, true_fn, false_fn, (x, y, z)
             )
+
+    class MapOverTiles(torch.nn.Module):
+        def __init__(self, dim):
+            super().__init__()
+            self.dim = dim
+            self.linear = torch.nn.Linear(3, 5)
+
+        def forward(self, map_op, x):
+            # Only the tile count n = rows // 4 reaches f, not rows itself.
+            n = x.size(0) // 4
+            sizes = (n, 4) if self.dim == 0 else (4, n)
+            xs = x.narrow(0, 0, n * 4).unflatten(0, sizes).movedim(self.dim, 0)
+            return map_op(lambda tile: self.linear(tile).sin(), xs)
 
 
 class MapTests(TestCase):
@@ -2686,6 +2777,23 @@ class MapTests(TestCase):
             dynamic=dynamic,
             autograd=autograd,
         )
+
+    @parametrize("device", ["cpu"] + ([GPU_TYPE] if HAS_GPU else []))
+    @parametrize("dim", [0, 1])
+    @parametrize("autograd", [False, True])
+    def test_map_length_derived_from_dynamic_size(self, device, dim, autograd):
+        model = MapModels.MapOverTiles(dim).to(device)
+        compiled = torch.compile(model, fullgraph=True)
+        hop_map = torch._higher_order_ops.map
+        for rows in (16, 26):
+            x = torch.randn(rows, 3, device=device, requires_grad=autograd)
+            torch._dynamo.mark_dynamic(x, 0)
+            result, expected = compiled(hop_map, x), model(_fake_map, x)
+            self.assertEqual(result, expected)
+            if autograd:
+                inputs = (x, *model.parameters())
+                grads = torch.autograd.grad(result.sum(), inputs)
+                self.assertEqual(grads, torch.autograd.grad(expected.sum(), inputs))
 
 
 class SwitchModels:

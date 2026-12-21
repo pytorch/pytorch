@@ -38,12 +38,11 @@ import torch.nn as nn
 import torch.nn.functional as F
 import torch.onnx.operators
 import torch.utils.cpp_extension
+from torch._dynamo._aot_guard_failures import _names_a_missing_global
+from torch._dynamo._aot_guard_scope import _GuardScope, _resolve_guard_scope
 from torch._dynamo.aot_compile import (
     _AOT_COMPILE_FORMAT_VERSION,
     _AOT_COMPILE_MAGIC,
-    _GuardScope,
-    _names_a_missing_global,
-    _resolve_guard_scope,
     _warn_dropped_module_dispatch,
     AOTCompiledFunction,
     AOTCompiledModel,
@@ -69,6 +68,7 @@ from torch._functorch.aot_autograd import (
     aot_export_joint_with_descriptors,
 )
 from torch._guards import tracing, TracingContext
+from torch._inductor.codecache import WritableTempFile
 from torch._inductor.runtime.runtime_utils import cache_dir
 from torch._subclasses.fake_tensor import FakeTensorMode
 from torch.fx._graph_pickler import GraphPickler
@@ -76,10 +76,12 @@ from torch.fx.experimental.symbolic_shapes import ShapeEnv
 from torch.fx.passes.regional_inductor import regional_inductor
 from torch.nn.attention.flex_attention import create_block_mask, flex_attention
 from torch.testing._internal.common_utils import (
+    decorateIf,
     disable_gc,
     instantiate_parametrized_tests,
     IS_FBCODE,
     parametrize,
+    skipIfCppFakeTensor,
 )
 from torch.testing._internal.inductor_utils import GPU_TYPE, HAS_GPU
 from torch.testing._internal.two_tensor import TwoTensor
@@ -160,6 +162,11 @@ class SingleCondModel(torch.nn.Module):
 class MooType:
     def __init__(self, x):
         self.x = x
+
+
+class MethodHolder:
+    def scale(self, x):
+        return x * 2
 
 
 class CustomCompiledFunction(torch._dynamo.aot_compile.SerializableCallable):
@@ -895,29 +902,6 @@ def _set_pooling(mode):
         GLOBAL_POOLING_CONFIG["pooling"] = old
 
 
-class CountedKey:
-    # Hashes into `name`'s slot and answers False to the first `misses`
-    # comparisons a lookup of `name` makes against it, so a guard on `name`
-    # misses the global that many times and finds it after: one way a live guard
-    # tree can reject a call in the dispatch scan and accept it on the re-check.
-    # Which operand the dict puts on the left does not matter: str.__eq__
-    # returns NotImplemented for a non-str, so this __eq__ runs either way. A
-    # lookup that misses fails the tree wherever it sits, so each check() the
-    # tree makes consumes exactly one miss however many guards read `name`.
-    def __init__(self, name, misses):
-        self.name = name
-        self.compares, self.misses = 0, misses
-
-    def __hash__(self):
-        return hash(self.name)
-
-    def __eq__(self, other):
-        if other is self:
-            return True
-        self.compares += 1
-        return self.compares > self.misses
-
-
 AOT_BRANCH_SCALE = 3.0
 
 _ACCEPTED_IN_THE_REPORT = "<guards did not accept this call in dispatch and accepted it here: a guard that does not answer consistently, or guarded state that changed between those evaluations>"
@@ -1615,6 +1599,25 @@ class TestAOTCompile(torch._inductor.test_case.TestCase):
             actual = compiled_fn(*inputs)
             self.assertEqual(expected, actual)
 
+    def test_aot_compile_reloads_a_returned_iterator(self):
+        # The bytecode rebuilds the iterator by calling builtins, which it
+        # loads through an import alias the load binds.
+        def fn(x):
+            return x + 1, iter(range(3))
+
+        x = torch.randn(3)
+        compiled_fn = torch.compile(fn, fullgraph=True, backend="eager").aot_compile(
+            ((x,), {})
+        )
+        compiled_fn.save_compiled_function(self.path())
+        torch._dynamo.reset()
+        with torch.compiler.set_stance("fail_on_recompile"):
+            with open(self.path(), "rb") as f:
+                compiled_fn = torch.compiler.load_compiled_function(f)
+            y, steps = compiled_fn(x)
+        self.assertEqual(y, x + 1)
+        self.assertEqual(list(steps), [0, 1, 2])
+
     def test_aot_compile_reloads_a_runtime_env_helper_faithfully(self):
         # A nested helper the compiled function closes over travels in the
         # runtime env and is rebuilt from its code object at load. Its cells,
@@ -1722,6 +1725,24 @@ class TestAOTCompile(torch._inductor.test_case.TestCase):
         with self.assertRaises((AttributeError, pickle.PicklingError)) as cm:
             compiled_fn.save_compiled_function(self.path())
         self.assertIn("Cfg", str(cm.exception))
+
+    def test_load_guards_state_inside_fake_mode(self):
+        def fn(x):
+            return x + 1
+
+        opts = {"guard_filter_fn": torch.compiler.keep_tensor_guards_unsafe}
+        compiled = torch.compile(fn, fullgraph=True, backend="eager", options=opts)
+        compiled = compiled.aot_compile(((torch.randn(3),), {}))
+        # The TENSOR_MATCH guard on x is rebuilt with from_meta_and_device, which
+        # rejects fakes; unpickling the meta template under the active mode
+        # would make one
+        with FakeTensorMode() as mode:
+            guards_state = load_guards_state(compiled._artifacts.guards_state)
+            fake_key = torch._C._TorchDispatchModeKey.FAKE
+            self.assertIs(torch._C._get_dispatch_mode(fake_key), mode)
+        x = guards_state.output_graph.local_scope["x"]
+        self.assertTrue(torch._subclasses.fake_tensor.is_fake_tensor(x))
+        self.assertEqual(x.device, torch.device("cpu"))
 
     def test_aot_compile_reloads_a_helpers_annotations(self):
         # The shipping path: an annotated helper reached through
@@ -1960,8 +1981,7 @@ class TestAOTCompile(torch._inductor.test_case.TestCase):
         self.assertEqual(len([l for l in logs.output if "dropping" in l]), 2)
         self.assertTrue(any("helper.lock (lock)" in l for l in logs.output))
         self.assertTrue(any("base.lock (lock)" in l for l in logs.output))
-        if sys.version_info >= (3, 11):
-            self.assertTrue(any("build.<locals>.helper.lock" in l for l in logs.output))
+        self.assertTrue(any("build.<locals>.helper.lock" in l for l in logs.output))
         with open(self.path(), "rb") as f:
             loaded = torch.compiler.load_compiled_function(f)
         self.assertEqual(loaded(*inputs), expected)
@@ -2433,6 +2453,37 @@ from user code:
                     ]
                 },
             ).aot_compile(((torch.ones(3),), {}))
+
+    def test_aot_compile_user_method_code_guard(self):
+        # obj.scale(x) guards scale's __code__ on the class __dict__ source.
+        # skip_guard_on_globals_unsafe keeps that local-rooted guard, so it is
+        # saved as a code check, and the loaded artifact still enforces it.
+        def fn(obj, x):
+            return obj.scale(x) + 1
+
+        def backend(gm, example_inputs):
+            return CustomCompiledFunction(gm, example_inputs)
+
+        obj, x = MethodHolder(), torch.ones(3)
+        compiled_fn = torch.compile(
+            fn,
+            fullgraph=True,
+            backend=backend,
+            options={"guard_filter_fn": torch.compiler.skip_guard_on_globals_unsafe},
+        ).aot_compile(((obj, x), {}))
+        compiled_fn.save_compiled_function(self.path())
+        torch._dynamo.reset()
+        with open(self.path(), "rb") as f:
+            loaded = torch.compiler.load_compiled_function(f)
+        self.assertEqual(loaded(obj, x), fn(obj, x))
+
+        original = MethodHolder.scale.__code__
+        MethodHolder.scale.__code__ = (lambda self, x: x * 3).__code__
+        try:
+            with self.assertRaisesRegex(RuntimeError, "GuardManager check failed"):
+                loaded(obj, x)
+        finally:
+            MethodHolder.scale.__code__ = original
 
     def test_aot_compile_basic_fn_inductor(self):
         def fn(x, y):
@@ -3245,22 +3296,6 @@ from user code:
         self.assertIn("[0]'s guard check raised while checking this call", lines[4])
         self.assertIn("Add a ModelInput covering this call", lines[5])
 
-    def _install_global_probe(self, name, misses):
-        # Re-keys this module's global `name` under a CountedKey. Both cleanups
-        # are registered before the dict is touched, so an interrupt anywhere
-        # leaves the name restored. addCleanup is LIFO, so the probe is popped
-        # first and the name re-inserted second; reversed, the re-insert would
-        # find the probe by __eq__ and store under it, and the pop would then
-        # drop the name for good. Call _hide_leaked_dynamo_globals before this,
-        # never after: its sweep calls str methods on every key of this dict.
-        g = globals()
-        probe, saved = CountedKey(name, misses), g[name]
-        self.addCleanup(g.__setitem__, name, saved)
-        self.addCleanup(g.pop, probe, None)
-        del g[name]
-        g[probe] = saved
-        return probe, saved
-
     def test_module_dispatch_evaluates_a_matching_tree_once(self):
         # The scan calls the matching result's _serve rather than the result,
         # whose __call__ would evaluate the guards that just passed a second time.
@@ -3582,15 +3617,22 @@ from user code:
         return model, x
 
     def _rescued_by_the_recheck(self, model, x):
-        # [1]'s guard on AOT_BRANCH_SCALE misses the global once and finds it on
-        # the next lookup, so the scan rejects [1] and the re-check accepts it:
-        # the call is served [1]'s graph at the cost of one more check() of its
-        # tree.
-        _, saved = self._install_global_probe("AOT_BRANCH_SCALE", misses=1)
+        # [1]'s first check() answers False without running the tree, as the
+        # dict-tag fast path does, and every later one runs the real tree, so
+        # the scan rejects [1] and the re-check accepts it: the call is served
+        # [1]'s graph at the cost of one more check() of its tree. Stubbed
+        # rather than forced through this module's globals, where any other
+        # reader of the name could absorb the forced miss before the scan.
         manager = model.forward.compiled_results[1]._artifacts.guard_manager
-        with patch.object(manager, "check", wraps=manager.check) as check:
+        real_check, answers = manager.check, []
+
+        def rejects_the_scan(*args, **kwargs):
+            answers.append(None)
+            return len(answers) > 1 and real_check(*args, **kwargs)
+
+        with patch.object(manager, "check", side_effect=rejects_the_scan) as check:
             out = model(x, 1)
-        self.assertEqual(out, x * saved)
+        self.assertEqual(out, x * AOT_BRANCH_SCALE)
         self.assertEqual(check.call_count, 2)
 
     def test_module_dispatch_serves_a_call_the_guard_tree_accepts(self):
@@ -3831,23 +3873,19 @@ from user code:
             self.assertEqual(loaded(x), x * 3)
 
     def test_no_match_message_when_a_guard_answers_inconsistently(self):
-        # Both dispatch passes ran [1]'s whole tree and both rejected the call,
-        # so an accept while the report asks why contradicts them rather than
-        # correcting them. The guards the tree just passed cannot be quoted as
-        # the reason the call was refused, so GuardDebugInfo.result decides what
-        # the entry says.
+        # Both dispatch passes rejected [1], so an accept while the report asks
+        # why contradicts them rather than correcting them. The guards the tree
+        # just passed cannot be quoted as the reason the call was refused, so
+        # GuardDebugInfo.result decides what the entry says. Both rejections are
+        # stubbed (see _rescued_by_the_recheck); the report's check_verbose runs
+        # the real tree, which accepts.
         model, x = self._aot_compile_mode_branches()
-        probe, _ = self._install_global_probe("AOT_BRANCH_SCALE", misses=2)
-        with self.assertRaises(RuntimeError) as ctx:
-            model(x, 1)
+        manager = model.forward.compiled_results[1]._artifacts.guard_manager
+        with patch.object(manager, "check", return_value=False) as check:
+            with self.assertRaises(RuntimeError) as ctx:
+                model(x, 1)
         message = str(ctx.exception)
-        # Two rejections in dispatch, then the report's accept: one lookup per
-        # evaluation, since one DictGetItemGuardAccessor is rooted at the global.
-        # That accessor skips the lookup on a check() whose manager's dict tag
-        # matches (matches_dict_tag in guards.cpp, under any config); the probe's
-        # pop/insert bumped this module dict's version past the tag the manager
-        # holds, so no evaluation skips it.
-        self.assertEqual(probe.compares, 3)
+        self.assertEqual(check.call_count, 2)
         self.assertIn(f"  [1] {_ACCEPTED_IN_THE_REPORT}", message)
         # One entry line per result: the explanation is all [1] contributes, so
         # no blank "  [1] " line follows it from an accept's empty verbose parts.
@@ -5144,6 +5182,7 @@ from user code:
         self.assertNotIn("SystemError", warned)
         self.assertEqual(len(logs.output), 2, warned)
 
+    @skipIfCppFakeTensor("no nested tensor support")
     def test_aot_compile_module_restores_torch_function_after_a_throw(self):
         # RootGuardManager disables TorchFunction while its accessors run and
         # restores it on scope exit, so a tree that THROWS out of C++ leaves the
@@ -5217,6 +5256,7 @@ from user code:
         )
         self.assertEqual(torch._C._get_torch_function_state(), state)
 
+    @skipIfCppFakeTensor("no nested tensor support")
     def test_aot_compile_function_restores_torch_function_after_a_throw(self):
         # load_compiled_function returns an AOTCompiledFunction, whose guard
         # check evaluates the same kind of tree, so a C++ throw without the
@@ -5298,6 +5338,7 @@ from user code:
         self.assertTrue(advice.endswith(caveat), advice)
         self.assertNotIn("Every guard tree raised", message)
 
+    @skipIfCppFakeTensor("no nested tensor support")
     def test_no_match_message_qualifies_a_rejection_that_followed_a_cpp_throw(self):
         # The stub above raises from Python; this is the raise the caveat's clause
         # is about, out of a real tree. TENSOR_MATCH on a strided nested tensor
@@ -7529,11 +7570,11 @@ from user code:
         def rejects_the_scan(*args, **kwargs):
             # False without running the tree, which is what the fast path this
             # covers answers; every check() after the scan's runs the real tree,
-            # which the rebind above passes. Stubbed rather than forced with
-            # _install_global_probe, whose one miss is a budget ANY reader of the
-            # name spends: in whole-file order a reader that got there first left
-            # the scan accepting and the re-check pass, the thing under test,
-            # unexercised.
+            # which the rebind above passes. Stubbed rather than forced through
+            # this module's globals, where a forced miss is a budget ANY reader
+            # of the name spends: in whole-file order a reader that got there
+            # first left the scan accepting and the re-check pass, the thing
+            # under test, unexercised.
             answers.append(None)
             return len(answers) > 1 and real_check(*args, **kwargs)
 
@@ -9325,6 +9366,11 @@ from user code:
         )
         _run_in_subprocess(functools.partial(_subprocess_load_then_compile, path))
 
+    @decorateIf(
+        unittest.skip("inlined comprehensions are 3.12+"),
+        lambda params: params["mint_site"] == "comprehension"
+        and sys.version_info < (3, 12),
+    )
     @parametrize("mint_site", ("install_global", "resume_function", "comprehension"))
     def test_mint_skips_a_name_baked_in_by_another_process(self, mint_site):
         # A load in a fresh process binds names its own counter is still behind:
@@ -10525,6 +10571,25 @@ from user code:
             self.assertEqual(expected, actual)
 
     @unittest.skipIf(not HAS_GPU, "requires gpu")
+    def test_aot_compile_with_user_stream(self):
+        # The backend runs after capture, which resets the user object table.
+        device_module = torch.get_device_module(GPU_TYPE)
+        stream = device_module.Stream()
+
+        def fn(x):
+            with stream:
+                y = x + 1
+            device_module.current_stream().wait_stream(stream)
+            return y * 2
+
+        x = torch.randn(4, device=GPU_TYPE)
+        # A guard on the stream could not be serialized
+        opts = {"guard_filter_fn": torch.compiler.keep_tensor_guards_unsafe}
+        compiled = torch.compile(fn, fullgraph=True, backend="aot_eager", options=opts)
+        compiled_fn = compiled.aot_compile(((x,), {}))
+        self.assertEqual(compiled_fn(x), fn(x))
+
+    @unittest.skipIf(not HAS_GPU, "requires gpu")
     def test_aot_compile_with_aoti_module(self):
         with torch.device(GPU_TYPE):
             from torch._dynamo.hooks import Hooks
@@ -10972,28 +11037,102 @@ from user code:
 
     def test_a_recorded_gpu_device_type_arms_the_load_check(self):
         # What the flip from "cpu" to an accelerator buys, and what it costs: a
-        # recorded "cuda" is what makes check_compatibility compare the GPU
-        # name, so an artifact saved on one GPU is now refused on another, and
-        # the AOT load path calls this unguarded. Both names are fabricated --
-        # SystemInfo.current().gpu_name is None on a host without a GPU, which
-        # is a mismatch on one side of the check only -- and is_available is
-        # patched so the refusal under test is the GPU-name one there too.
-        here = dataclasses.replace(SystemInfo.current(), gpu_name="This GPU")
-        saved = dataclasses.replace(here, gpu_name="Some Other GPU")
+        # recorded "cuda" is what makes check_compatibility compare the GPU, so
+        # an artifact saved on one arch is now refused on another, and the AOT
+        # load path calls this unguarded. Both archs are fabricated, and
+        # is_available is patched so the refusal under test is the GPU one on a
+        # host without a GPU too.
+        saved = dataclasses.replace(
+            SystemInfo.current(), gpu_name="Saved GPU", gpu_arch=100, gpu_sm_count=132
+        )
+        here = dataclasses.replace(saved, gpu_name="This GPU", gpu_arch=90)
         with patch.object(torch.cuda, "is_available", return_value=True):
-            here.check_compatibility(saved, "cpu")
-            with self.assertRaisesRegex(RuntimeError, "created with different GPU"):
-                here.check_compatibility(saved, "cuda")
-            # The two load paths pass the saved info in opposite positions (AOT
-            # as other, caching precompile as self). With both names known they
-            # agree; only the side passed as other is required to be known, so
-            # an unknown name splits them.
+            saved.check_compatibility(here, "cpu")
+            with self.assertRaisesRegex(RuntimeError, "created for a different GPU"):
+                saved.check_compatibility(here, "cuda")
+
+    def test_gpus_of_one_arch_and_sm_count_share_an_artifact(self):
+        saved = dataclasses.replace(
+            SystemInfo.current(),
+            gpu_name="NVIDIA GB300",
+            gpu_arch=103,
+            gpu_sm_count=148,
+        )
+        here = dataclasses.replace(saved, gpu_name="NVIDIA GB300 Max-Q")
+        with patch.object(torch.cuda, "is_available", return_value=True):
+            saved.check_compatibility(here, "cuda")
+
+    def test_a_gpu_with_another_sm_count_refuses_the_artifact(self):
+        # A cooperative reduction sizes its grid from the SM count it was
+        # compiled for, and every block must be resident at once, so an H100
+        # artifact cannot launch on an H20 although both are sm_90.
+        saved = dataclasses.replace(
+            SystemInfo.current(),
+            gpu_name="NVIDIA H100",
+            gpu_arch=90,
+            gpu_sm_count=132,
+        )
+        here = dataclasses.replace(saved, gpu_name="NVIDIA H20", gpu_sm_count=78)
+        with patch.object(torch.cuda, "is_available", return_value=True):
+            with self.assertRaisesRegex(RuntimeError, "132 SMs.*78 SMs"):
+                saved.check_compatibility(here, "cuda")
+
+    def test_an_unrecorded_gpu_arch_falls_back_to_the_gpu_name(self):
+        # A package written before the arch was recorded, or on XPU, which
+        # records none; a GPU name the package did not record is not compared.
+        saved = dataclasses.replace(
+            SystemInfo.current(), gpu_name="Saved GPU", gpu_arch=None
+        )
+        here = dataclasses.replace(saved, gpu_name="This GPU", gpu_arch=90)
+        with patch.object(torch.cuda, "is_available", return_value=True):
+            saved.check_compatibility(
+                dataclasses.replace(here, gpu_name="Saved GPU"), "cuda"
+            )
             with self.assertRaisesRegex(RuntimeError, "created with different GPU"):
                 saved.check_compatibility(here, "cuda")
-            unknown = dataclasses.replace(here, gpu_name=None)
+            dataclasses.replace(saved, gpu_name=None).check_compatibility(here, "cuda")
+            # A host whose device info could not be read records no name.
+            unread = dataclasses.replace(here, gpu_name=None, gpu_arch=None)
             with self.assertRaisesRegex(RuntimeError, "created with different GPU"):
-                unknown.check_compatibility(saved, "cuda")
-            saved.check_compatibility(unknown, "cuda")
+                saved.check_compatibility(unread, "cuda")
+
+    def test_the_aot_load_check_names_the_saved_gpu_as_cached(self):
+        def fn(x):
+            return x + 1
+
+        compiled_fn = torch.compile(fn, fullgraph=True, backend="aot_eager")
+        artifacts = compiled_fn.aot_compile(((torch.randn(3),), {}))._artifacts
+        current = dataclasses.replace(
+            artifacts.system_info, gpu_name="This GPU", gpu_arch=90, gpu_sm_count=132
+        )
+        saved = dataclasses.replace(current, gpu_name="Saved GPU", gpu_arch=100)
+        artifacts = dataclasses.replace(
+            artifacts, device_type="cuda", system_info=saved
+        )
+        with (
+            patch.object(torch.cuda, "is_available", return_value=True),
+            patch.object(SystemInfo, "current", return_value=current),
+        ):
+            with self.assertRaisesRegex(
+                RuntimeError, "cached=Saved GPU .*current=This GPU "
+            ):
+                AOTCompiledFunction(artifacts)
+
+    def test_a_python_patch_release_shares_an_artifact(self):
+        saved = dataclasses.replace(SystemInfo.current(), python_version="3.12.4")
+        saved.check_compatibility(dataclasses.replace(saved, python_version="3.12.9"))
+        alpha = dataclasses.replace(saved, python_version="3.14.0a3")
+        alpha.check_compatibility(alpha)
+        for package, other in [
+            (saved, "3.13.4"),
+            (saved, "3.12.0rc1"),
+            (alpha, "3.14.0b1"),
+        ]:
+            with self.subTest(other=other):
+                with self.assertRaisesRegex(RuntimeError, "different Python version"):
+                    package.check_compatibility(
+                        dataclasses.replace(package, python_version=other)
+                    )
 
     def test_a_recorded_device_the_host_lacks_refuses_the_compile(self):
         # __post_init__ runs at the end of a compile as well as on load, so the
@@ -11059,6 +11198,35 @@ from user code:
 
         for eg, cg in zip(eager_grads, compiled_grads):
             self.assertEqual(eg, cg)
+
+    def test_cross_aot_compile_parameter(self):
+        # The loaded guards must expect a Parameter where a fake Parameter was
+        # compiled, though that fake records no pytype
+        def fn(x, w):
+            return x @ w
+
+        fake_mode = FakeTensorMode()
+        with fake_mode:
+            fake_x = torch.randn(2, 4)
+            made_under_mode = torch.nn.Parameter(torch.randn(4, 4))
+        converted = fake_mode.from_tensor(torch.nn.Parameter(torch.randn(4, 4)))
+        fake_ws = {"made_under_mode": made_under_mode, "converted": converted}
+        for name, fake_w in fake_ws.items():
+            with self.subTest(name):
+                compiled_fn = torch.compile(fn, fullgraph=True, backend="aot_eager")
+                aot_fn = compiled_fn.aot_compile(((fake_x, fake_w), {}))
+                aot_fn.save_compiled_function(self.path())
+                torch._dynamo.reset()
+
+                with open(self.path(), "rb") as f:
+                    loaded_fn = torch.compiler.load_compiled_function(f)
+
+                x, w = torch.randn(2, 4), torch.nn.Parameter(torch.randn(4, 4))
+                self.assertEqual(loaded_fn(x, w), fn(x, w))
+                # Differs from w only in type
+                plain_w = w.detach().requires_grad_()
+                with self.assertRaisesRegex(RuntimeError, "expected type of"):
+                    loaded_fn(x, plain_w)
 
     @unittest.skipIf(not c10d.is_available(), "requires c10d")
     @unittest.skipIf(not HAS_GPU, "requires gpu")
@@ -11183,7 +11351,7 @@ from user code:
 
             # Pre-create a temp file path and remove delete=False since we control cleanup
             with (
-                tempfile.NamedTemporaryFile(suffix=".pt") as f,
+                WritableTempFile("wb", suffix=".pt") as f,
                 torch._functorch.config.patch(force_autograd_cache=True),
             ):
                 serialization_path = f.name
