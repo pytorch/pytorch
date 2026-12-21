@@ -5,8 +5,8 @@ from .overrides import register_reduction_overrides
 
 
 # The router is first-match-wins. The bitwise inner-tree family registers first, but only
-# when PYTORCH_SUM_INNER_TREE enables it; its declined sum.dim_IntList and prod.dim_int
-# calls then fall through to the CuTeDSL reduction overrides, and its declined out= calls
-# reach ATen. Otherwise the reduction overrides are the only registrations.
+# when PYTORCH_SUM_INNER_TREE enables it; its declined sum and prod calls, direct and
+# out=, then fall through to the CuTeDSL reduction overrides. Otherwise the reduction
+# overrides are the only registrations.
 register_to_dispatch()
 register_reduction_overrides()
