@@ -938,8 +938,8 @@ bool try_mpp_gemm(const Tensor& A,
                            .dtype = dt};
 
   // Accumulate into fp32 C across passes. Apply the bias only on the first pass.
-  const auto& tuning = gemm_tuning(dt);
-  const auto pass_k = shape.serial_k(tuning);
+  const auto policy = MppGemmPolicy::current(dt);
+  const auto pass_k = shape.serial_k(policy);
   if (pass_k < K && alpha_value == 1.0f && !out.is_alias_of(A) && !out.is_alias_of(B)) {
     for (int64_t k = 0; k < K; k += pass_k) {
       const auto size = std::min(K - k, pass_k);
@@ -953,9 +953,9 @@ bool try_mpp_gemm(const Tensor& A,
     return true;
   }
 
-  const auto plan = mpp_gemm_plan(shape, tuning);
+  const auto plan = mpp_gemm_plan(shape, policy);
   // Only full blocks stage loads. Avoid copying an entire batch to align A.
-  if (batch == 1 && M <= tuning.thin_a_copy_rows && (a->trans || !a->aligned) && b->aligned && M >= plan.tm &&
+  if (batch == 1 && M <= policy.tuning.thin_a_copy_rows && (a->trans || !a->aligned) && b->aligned && M >= plan.tm &&
       N >= plan.tn && K >= plan.kc && wide_load_aligned(dt, K)) {
     return try_mpp_gemm(A.clone(MemoryFormat::Contiguous), B, out, expanded_bias, alpha, beta_value);
   }
