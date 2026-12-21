@@ -79,18 +79,25 @@ struct FusedAdamEncodingFunctor {
                   const std::optional<at::Tensor>& found_inf) const {
     mtl_setArgs(computeEncoder, tensorArgumentBuffer, metadata_arguments);
     // The shader expects float32. CPU inputs may be any one-element shape or dtype.
-    const auto bind_scalar = [&](const at::Tensor& scalar, unsigned idx) {
+    const auto bind_scalar = [&](const at::Tensor& scalar, std::optional<float>& cached, unsigned idx) {
       if (scalar.is_cpu()) {
-        mtl_setBytes(computeEncoder, static_cast<float>(scalar.item<double>()), idx);
+        if (!cached) {
+          cached = static_cast<float>(scalar.item<double>());
+        }
+        mtl_setBytes(computeEncoder, *cached, idx);
       } else {
         mtl_setBuffer(computeEncoder, scalar, idx);
       }
     };
-    bind_scalar(lr, 2);
-    bind_scalar(beta1, 3);
-    bind_scalar(beta2, 4);
+    bind_scalar(lr, cpu_lr, 2);
+    bind_scalar(beta1, cpu_beta1, 3);
+    bind_scalar(beta2, cpu_beta2, 4);
     mtl_setArgs<5>(computeEncoder, weight_decay, eps, maximize, grad_scale, found_inf);
   }
+
+ private:
+  // Each optimizer call creates a fresh functor and encodes its batches serially.
+  mutable std::optional<float> cpu_lr, cpu_beta1, cpu_beta2;
 };
 
 template <bool momentum>

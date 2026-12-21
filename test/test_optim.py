@@ -2977,7 +2977,10 @@ class TestOptimRenewed(TestCase):
         self, device, dtype, adamw, amsgrad, cpu_betas
     ):
         op = torch.ops.aten._fused_adamw_ if adamw else torch.ops.aten._fused_adam_
-        if _get_device_type(device) not in ("cpu", "cuda", "mps"):
+        dispatch_key = torch._C._dispatch_key_for_device(_get_device_type(device))
+        if not torch._C._dispatch_has_kernel_for_dispatch_key(
+            op.tensor_lr_betas.name(), dispatch_key
+        ):
             self.skipTest("No fused Adam tensor_lr_betas kernel on this device")
         # Call the overload directly because the optimizer extracts CPU betas in Python.
         lr = torch.tensor([0.125], dtype=dtype, device="cpu")
