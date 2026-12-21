@@ -659,11 +659,12 @@ def maybe_copy_cpu_scalar(x: TensorBox, device: torch.device) -> TensorBox:
                 and is_gpu(device.type)
                 and is_triton(device)
                 and isinstance(V.graph, GraphLowering)
-                # The FX wrapper (WrapperFxCodegen) launches only Triton kernels.
+                # WrapperFxCodegen rejects raw wrapper lines (no HostScalarLine).
                 and not (config.fx_wrapper or V.graph.fx_wrapper)
-                # Under CUDA graphs the wrapper runs once during capture, so a
-                # wrapper-computed changing scalar would replay a stale value.
+                # Under CUDA graphs or custom per-partition wrappers, the main
+                # wrapper runs once at capture or passes values across partitions.
                 and not config.triton.cudagraphs
+                and not V.graph.partition_plan.cudagraphs_per_partition
                 and not (V.graph.aot_mode and config.aot_inductor.cudagraphs)
             )
 

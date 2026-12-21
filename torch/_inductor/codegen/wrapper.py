@@ -2740,7 +2740,6 @@ class PythonWrapperCodegen(CodeGen):
         self.computed_sizes: OrderedSet[sympy.Symbol] = OrderedSet()
         # HostScalar buffers kept as raw Python scalars (no 0-D tensor wrapper).
         self.host_scalar_vars: OrderedSet[str] = OrderedSet()
-        self._imported_host_scalar_ops: bool = False
         self.launcher_fn_name = None
         # This function can be overridden to change the launcher name
         self.set_launcher_fn_name()
@@ -4930,11 +4929,9 @@ class PythonWrapperCodegen(CodeGen):
 
     def codegen_host_scalar(self, node: ir.HostScalar) -> None:
         """Emit Python scalar math in the wrapper for a hoisted 0-D CPU expression."""
-        if not self._imported_host_scalar_ops:
-            self.imports.writeline(
-                "from torch._inductor.runtime import host_scalar_ops as _hs"
-            )
-            self._imported_host_scalar_ops = True
+        self.add_import_once(
+            "from torch._inductor.runtime import host_scalar_ops as _hs"
+        )
 
         name = node.get_name()
         in_refs = {inp.get_name(): inp.codegen_reference() for inp in node.inputs}
@@ -4946,12 +4943,16 @@ class PythonWrapperCodegen(CodeGen):
                 return repr(int(val))
             fval = float(val)
             if math.isnan(fval):
-                return "float('nan')"
-            if math.isinf(fval):
-                return "float('inf')" if fval > 0 else "float('-inf')"
-            if fval == 0.0 and math.copysign(1.0, fval) < 0:
-                return "-0.0"
-            return repr(fval)
+                raw = "float('nan')"
+            elif math.isinf(fval):
+                raw = "float('inf')" if fval > 0 else "float('-inf')"
+            elif fval == 0.0 and math.copysign(1.0, fval) < 0:
+                raw = "-0.0"
+            else:
+                raw = repr(fval)
+            if dtype == torch.float32:
+                return f"_hs.host_cast_fp32({raw})"
+            return raw
 
         def render_node(
             expr: ir.HostScalarExpr, render: Callable[[ir.HostScalarExpr], str]

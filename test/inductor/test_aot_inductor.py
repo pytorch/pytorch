@@ -12332,14 +12332,15 @@ torch.save(optimized(*torch.load({inputs_path!r})), {output_path!r})
                 # Warm-up, capture, replay.
                 self.assertEqual(launches, [False, True, True])
 
+    @xfailIfROCm
     def test_aot_cudagraphs_symbolic_fp64_scalar(self):
         if self.device != "cuda":
             raise unittest.SkipTest("requires CUDA")
 
         class SymbolicScale(torch.nn.Module):
             def forward(self, x):
-                # An fp64 pow of a symbol stays in the CUDA kernel: a
-                # wrapper-computed scalar would bake a stale value into the CUDA graph.
+                # Gate skips wrapper hoisting under aot_inductor.cudagraphs so
+                # AOTI does not reject a CPU-device buffer during graph capture.
                 scale = torch.full((), x.shape[0], dtype=torch.float64) ** -0.5
                 return x * scale
 

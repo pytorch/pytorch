@@ -21349,7 +21349,6 @@ def forward(self, arg0_1: "Sym(s77)", arg1_1: "Sym(s27)", arg2_1: "Sym(s53)", ar
         {
             "force_disable_caches": True,
             "cpp.cxx": ("no-such-cxx",),
-            "disable_cpp_codegen": True,
         }
     )
     def test_fp64_cpu_scalar_hoists_without_cpp_compiler(self):
@@ -21367,6 +21366,7 @@ def forward(self, arg0_1: "Sym(s77)", arg1_1: "Sym(s27)", arg2_1: "Sym(s53)", ar
 
         self.assertEqual(out, fn(x, 0.25))
         self.assertEqual(torch._inductor.metrics.generated_kernel_count, 1)
+        self.assertIn("host_scalar_ops", code)
         self.assertNotIn("cpp_fused", code)
         self.assertNotIn("libdevice.pow", code.split("def triton_", 1)[1])
 
@@ -21401,7 +21401,9 @@ def forward(self, arg0_1: "Sym(s77)", arg1_1: "Sym(s27)", arg2_1: "Sym(s53)", ar
                 cfn = torch.compile(
                     fn, backend="inductor", dynamic=True, fullgraph=True
                 )
-                self.assertEqual(cfn(x), fn(x))
+                out, (code,) = run_and_get_code(cfn, x)
+                self.assertEqual(out, fn(x))
+                self.assertIn("libdevice.pow", code)
         else:
             config_overrides = {
                 "hoist_off": {"hoist_fp64_cpu_scalar_compute": False},
@@ -21476,6 +21478,59 @@ def forward(self, arg0_1: "Sym(s77)", arg1_1: "Sym(s27)", arg2_1: "Sym(s53)", ar
                 if not torch.isnan(ref).any():
                     self.assertEqual(torch.signbit(out), torch.signbit(ref))
                 self.assertNotIn("cpp_fused", code)
+                if config.cpp_wrapper:
+                    self.assertIn("scalar_to_tensor_handle", code)
+                else:
+                    self.assertIn("_hs.", code)
+
+        # fp32 constants in wrapper comparisons must round to IEEE-754 float32
+        # so `torch.tensor(0.1, float32) > 0.1` evaluates False like eager/C++.
+        with self.subTest(case="fp32_const_rounding"):
+            torch._dynamo.reset()
+
+            def fn_fp32_cmp(t, lr, s):
+                return t * torch.where(lr > 0.1, s**-0.5, s**0.5)
+
+            lr = torch.tensor(0.1, dtype=torch.float32)
+            s = torch.tensor(4.0, dtype=torch.float64)
+            cfn = torch.compile(fn_fp32_cmp, backend="inductor", fullgraph=True)
+            out, (code,) = run_and_get_code(cfn, x, lr, s)
+            self.assertEqual(out, fn_fp32_cmp(x, lr, s))
+            self.assertNotIn("cpp_fused", code)
+            if not config.cpp_wrapper:
+                self.assertIn("_hs.host_cast_fp32(0.1)", code)
+
+        # Custom partition wrapper with graph_partition=True and cudagraphs=False
+        # must not bind a raw Python float across partition boundaries.
+        if not config.cpp_wrapper:
+            with (
+                self.subTest(case="custom_partition_wrapper"),
+                config.patch(
+                    {
+                        "graph_partition": True,
+                        "triton.cudagraphs": False,
+                        "triton.cudagraph_trees": False,
+                    }
+                ),
+            ):
+                torch._dynamo.reset()
+                from torch._inductor.utils import (
+                    _unstable_customized_partition_wrapper,
+                    set_customized_partition_wrappers,
+                )
+
+                prev_wrapper = _unstable_customized_partition_wrapper.wrapper
+                try:
+                    set_customized_partition_wrappers(lambda fn, *args, **kwargs: fn)
+
+                    def fn_part(t, s):
+                        return t * (s**-0.5)
+
+                    s = torch.tensor(4.0, dtype=torch.float64)
+                    cfn = torch.compile(fn_part, backend="inductor", fullgraph=True)
+                    self.assertEqual(cfn(x, s), fn_part(x, s))
+                finally:
+                    set_customized_partition_wrappers(prev_wrapper)
 
     @skip_if_cpu
     @requires_cuda_and_triton
