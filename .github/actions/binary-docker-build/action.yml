@@ -34,12 +34,12 @@ runs:
   using: composite
   steps:
     - name: Checkout PyTorch
-      uses: pytorch/pytorch/.github/actions/checkout-pytorch@main
+      uses: pytorch/pytorch/.github/actions/checkout-pytorch@09152a17f7e72f081290ead5251fddf44fa11b43
 
     # ciflow/docker publishes to ECR via OIDC (works for fork SHAs too); other refs use Docker Hub
     - name: Login to ECR
       if: startsWith(github.ref, 'refs/tags/ciflow/docker/')
-      uses: pytorch/pytorch/.github/actions/ecr-login@main
+      uses: pytorch/pytorch/.github/actions/ecr-login@09152a17f7e72f081290ead5251fddf44fa11b43
       with:
         aws-role-to-assume: arn:aws:iam::308535385114:role/arc
 
