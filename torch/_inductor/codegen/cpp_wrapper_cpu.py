@@ -827,7 +827,11 @@ class CppWrapperCpu(PythonWrapperCodegen):
                 if solution is not None:
                     code.writeline(f"int64_t {size_symbol} = {base_name}[{dim}];")
                     expr = _rewrite_symbol_solution_for_int_codegen(solution[1])
-                    code.writeline(f"int64_t {free_symbol} = {cexpr(expr)};")
+                    # Simplifying could replace a bound symbol with an expression
+                    # of free_symbol, e.g. `s27 = size - s20` with s20 -> 7 - s27.
+                    code.writeline(
+                        f"int64_t {free_symbol} = {cexpr(expr, simplify=False)};"
+                    )
                     bound_vars.add(free_symbol)
                     if symbol_is_type(
                         free_symbol, (SymT.UNBACKED_INT, SymT.UNBACKED_FLOAT)
@@ -2725,7 +2729,15 @@ class CppWrapperCpu(PythonWrapperCodegen):
         )
 
     def make_allocation(
-        self, name, device, dtype, shape, stride, allocation_shape=None, is_pinned=False
+        self,
+        name,
+        device,
+        dtype,
+        shape,
+        stride,
+        allocation_shape=None,
+        is_pinned=False,
+        borrow=False,
     ):
         """Emit C++ to allocate a tensor handle via aoti_torch_empty_strided.
 
