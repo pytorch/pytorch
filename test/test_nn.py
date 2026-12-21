@@ -13059,7 +13059,10 @@ class TestNNDeviceType(NNTestCase):
     @expectedFailureMPS  # RuntimeError: LSTM with projections is not currently supported with MPS.
     @dtypesIfCUDA(torch.half, torch.float, torch.double)
     @dtypes(torch.float)
-    @tf32_on_and_off(0.005)
+    # On XPU (Max 1100), packed LSTM param-grad GEMMs (K=4) run in oneDNN TF32
+    # (RTZ truncation) while the batch=1 per-sequence reference falls back to
+    # FP32, giving ~0.00519 abs diff (~5.8e-4 rel) under rtol=0.
+    @tf32_on_and_off(0.015 if TEST_XPU else 0.005)
     @skipIfTorchDynamo("TorchDynamo fails here for unknown reasons")
     @decorateIf(
         unittest.skip("TorchDynamo fails here for unknown reasons"),
