@@ -1,7 +1,6 @@
 # Owner(s): ["oncall: distributed"]
 
 import sys
-import unittest
 
 import torch
 import torch.distributed.fsdp._traversal_utils as traversal_utils
@@ -43,16 +42,6 @@ if TEST_WITH_DEV_DBG_ASAN:
 
 class TestPureFP16(FSDPTestContinuous):
     hw_classification = HardwareClassification.ACCELERATOR
-
-    @classmethod
-    def setUpClass(cls):
-        accelerator = torch.accelerator.current_accelerator()
-        if torch.device(cls.device_type) != accelerator:
-            raise unittest.SkipTest(
-                f"FSDP workers use the current accelerator ({accelerator}), "
-                f"but this test targets {cls.device_type}"
-            )
-        super().setUpClass()
 
     @onlyAccelerator
     @skip_if_lt_x_gpu(2)
@@ -170,6 +159,11 @@ class TestPureFP16(FSDPTestContinuous):
                 self.assertEqual(param.grad.dtype, torch.float16)
 
 
-instantiate_device_type_tests(TestPureFP16, globals(), allow_xpu=True)
+instantiate_device_type_tests(
+    TestPureFP16,
+    globals(),
+    except_for=["cpu"],
+    allow_xpu=True,
+)
 if __name__ == "__main__":
     run_tests()
