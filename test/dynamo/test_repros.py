@@ -5674,17 +5674,41 @@ def forward(self, L_x_ : torch.Tensor, s77 : torch.SymInt, s27 : torch.SymInt):
         r = weakref.ref(o)
         x = torch.zeros(2)
 
-        out, out_list, _ = torch.compile(ret, backend="eager", fullgraph=True)(r, x)
-        self.assertIs(out, r)
-        self.assertIs(out_list[0], r)
+        cnt = torch._dynamo.testing.CompileCounter()
+        opt_ret = torch.compile(ret, backend=cnt, fullgraph=True)
+        o2 = Obj()
+        for ref in (r, weakref.ref(o2)):
+            out, out_list, _ = opt_ret(ref, x)
+            self.assertIs(out, ref)
+            self.assertIs(out_list[0], ref)
+        self.assertEqual(cnt.frame_count, 1)
 
         h = Holder()
         torch.compile(store, backend="eager", fullgraph=True)(h, r, x)
         self.assertIs(h.ref, r)
 
-        refs, _ = torch.compile(graph_break, backend="eager")(r, x)
+        cnt = torch._dynamo.testing.CompileCounter()
+        refs, _ = torch.compile(graph_break, backend=cnt)(r, x)
         self.assertIs(refs[0], r)
         self.assertIs(refs[0](), o)
+        self.assertEqual(cnt.frame_count, 1)
+
+    def test_id_input_weakref(self):
+        class Obj:
+            pass
+
+        def fn(r, x):
+            return id(r), x + 1
+
+        o1, o2 = Obj(), Obj()
+        r1, r2 = weakref.ref(o1), weakref.ref(o2)
+        x = torch.zeros(2)
+
+        cnt = torch._dynamo.testing.CompileCounter()
+        opt_fn = torch.compile(fn, backend=cnt, fullgraph=True)
+        self.assertEqual(opt_fn(r1, x)[0], id(r1))
+        self.assertEqual(opt_fn(r2, x)[0], id(r2))
+        self.assertEqual(cnt.frame_count, 2)
 
     def test_weakref_del(self):
         def fn(x_weak, y):

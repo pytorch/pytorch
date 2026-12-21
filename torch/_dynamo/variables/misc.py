@@ -3165,7 +3165,7 @@ class WeakRefVariable(VariableTracker):
         if source is None:
             raise AssertionError("WeakRefVariable.build requires a source")
         callback = weakref_value.__callback__
-        callback_source = source and AttrSource(source, "__callback__")
+        callback_source = AttrSource(source, "__callback__")
         callback_vt = VariableTracker.build(tx, callback, callback_source)
         referent = weakref_value()
         referent_vt = VariableTracker.build(tx, referent, WeakRefCallSource(source))
