@@ -128,7 +128,7 @@ jobs:
       # them.
       - name: Login to ECR
         if: ${{ startsWith(github.ref, 'refs/tags/ciflow/binaries') && steps.calc.outputs.docker_registry_host != '' }}
-        uses: pytorch/pytorch/.github/actions/ecr-login@09152a17f7e72f081290ead5251fddf44fa11b43
+        uses: pytorch/pytorch/.github/actions/ecr-login@542be786b42d40d67e736c531123a41c8dca86ee # main @ #210618
       - name: Wait for content-addressed builder image in ECR
         if: ${{ startsWith(github.ref, 'refs/tags/ciflow/binaries') && steps.calc.outputs.docker_registry_host != '' }}
         env:

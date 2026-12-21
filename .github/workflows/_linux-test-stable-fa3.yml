@@ -77,7 +77,7 @@ jobs:
     steps:
       - name: Setup Linux
         id: setup-linux
-        uses: pytorch/pytorch/.github/actions/setup-linux@09152a17f7e72f081290ead5251fddf44fa11b43
+        uses: pytorch/pytorch/.github/actions/setup-linux@542be786b42d40d67e736c531123a41c8dca86ee # main @ #210618
         with:
           use-arc: true
           python-version: ${{ inputs.python-version }}
@@ -102,7 +102,7 @@ jobs:
           role-duration-seconds: 18000
 
       - name: Download build artifacts
-        uses: pytorch/pytorch/.github/actions/download-build-artifacts@09152a17f7e72f081290ead5251fddf44fa11b43
+        uses: pytorch/pytorch/.github/actions/download-build-artifacts@542be786b42d40d67e736c531123a41c8dca86ee # main @ #210618
         with:
           name: ${{ inputs.build-environment }}
           s3-bucket: ${{ inputs.s3-bucket }}
