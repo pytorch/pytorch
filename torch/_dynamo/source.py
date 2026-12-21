@@ -995,7 +995,16 @@ class NonSerializableSetGetItemSource(ChainedSource):
         return False
 
 
-# Used to access an item from the dictionary
+def _guard_literal_name(value: object) -> str:
+    return f"___literal{id(value)}"
+
+
+def _contains_nan(value: Any) -> bool:
+    if type(value) in (tuple, frozenset):
+        return any(_contains_nan(item) for item in value)
+    return type(value) in (float, complex) and value != value
+
+
 @dataclass_with_cached_hash(frozen=True)
 class DictGetItemSource(ChainedSource):
     # Key to access in the dictionary. It can be one of the following types
@@ -1070,8 +1079,10 @@ class DictGetItemSource(ChainedSource):
     def _name_template(self) -> str:
         if isinstance(self.index, ConstDictKeySource):
             return f"{{0}}[{_esc_str(self.index.name)}]"
-        else:
-            return f"{{0}}[{_esc_str(self.index, apply_repr=True)}]"
+        # Distinct NaNs can share a repr. Guard code binds the key by identity.
+        if _contains_nan(self.index):
+            return f"{{0}}[{_guard_literal_name(self.index)}]"
+        return f"{{0}}[{_esc_str(self.index, apply_repr=True)}]"
 
 
 # Same as DictGetItemSource but used for dict.__getitem__ calls to ensure that

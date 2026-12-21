@@ -42,7 +42,7 @@ from ..utils import (
 )
 from .base import Member, Method, readonly_setter, ValueMutationNew, VariableTracker
 from .constant import ConstantVariable
-from .dicts import DictViewSetSlots
+from .dicts import _guard_nan_lookup, DictViewSetSlots
 from .hashable import HashableTracker, is_hashable
 from .iter import DictKeysIterator, DictViewIterator, SetIterator
 from .object_protocol import pyanyset_check, pyset_check, repr_guard
@@ -320,8 +320,9 @@ class BaseSetVariable(VariableTracker):
             # container types, set allows membership testing with a set key, even
             # though it is not hashable.
             item = FrozensetVariable(item.items)  # type: ignore[missing-attribute]
-        self.install_set_contains_guard(tx, [item])
         contains = item in self
+        if not _guard_nan_lookup(tx, self, item, contains):
+            self.install_set_contains_guard(tx, [item])
         return VariableTracker.build(tx, contains)
 
     def _try_fast_set_method(

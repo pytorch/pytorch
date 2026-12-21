@@ -77,6 +77,7 @@ from torch._dynamo._guard_check_specs import (
     check_dtensor_spec,
     check_opaque_obj,
     check_subclass_metadata,
+    disable_subgraph_reuse,
     extract_closure,
     extract_dtensor_spec,
     extract_opaque_obj,
@@ -164,6 +165,7 @@ from torch.utils.weak import TensorWeakRef
 from . import config, convert_frame, exc
 from .eval_frame import set_guard_error_hook
 from .source import (
+    _guard_literal_name,
     AttrProxySource,
     AttrSource,
     CallFunctionNoArgsSource,
@@ -974,7 +976,8 @@ class GuardBuilder(GuardBuilderBase):
         # Save the guard managers to avoid repeatedly traversing sources.
         self._cached_guard_managers: dict[str, GuardManager] = {}
         self._cached_duplicate_input_guards: set[tuple[str, str]] = set()
-        self.object_aliasing_guard_codes: list[tuple[str, str]] = []
+        self.epilogue_checks: dict[str, str] = {}
+        self.guard_literals: dict[str, object] = {}
         self.guard_nn_modules = config.guard_nn_modules and justknobs_check(
             "pytorch/compiler:guard_nn_modules"
         )
@@ -1906,6 +1909,46 @@ class GuardBuilder(GuardBuilderBase):
         self.get_guard_manager(guard).add_dict_version_guard(
             val, get_verbose_code_parts(code, guard), guard.user_stack
         )
+
+    def _literal_ref(self, value: object) -> str:
+        name = _guard_literal_name(value)
+        self.guard_literals[name] = value
+        return name
+
+    def _source_ref(self, source: Source) -> str:
+        if not isinstance(source, ChainedSource):
+            return self.arg_ref(source.name)
+        base = self._source_ref(source.base)
+        if isinstance(source, (DictGetItemSource, DictSubclassGetItemSource)):
+            if isinstance(source.index, ConstDictKeySource):
+                return f"list(dict.values({base}))[{source.index.index}]"
+            if type(source.index) not in (str, int, bool, bytes, type(None)):
+                return f"dict.__getitem__({base}, {self._literal_ref(source.index)})"
+        return source._name_template.format(base)
+
+    def _add_epilogue_check(self, code: str, guard: Guard) -> None:
+        if code not in self.epilogue_checks:
+            self.epilogue_checks[code] = get_verbose_code_parts(code, guard)[0]
+
+    @disable_subgraph_reuse
+    def NAN_KEY_CONTAINS(
+        self, guard: Guard, /, *, probe: object, present: bool, container_type: type
+    ) -> None:
+        def render(value: object) -> str:
+            if type(value) is tuple or type(value) is list:
+                items = "".join(f"{render(x)}," for x in value)
+                return f"({items})" if type(value) is tuple else f"frozenset(({items}))"
+            if isinstance(value, Source):
+                if self.save_guards:
+                    self.check_fn_manager._record_additional_source(value)
+                return self._source_ref(value)
+            return self._literal_ref(value)
+
+        ref = self._source_ref(guard.originating_source)
+        key = render(probe)
+        code = f"{container_type.__name__}.__contains__({ref}, {key}) is {present}"
+        self._add_epilogue_check(code, guard)
+        self._set_guard_export_info(guard, [code])
 
     @register_guard_check_spec(
         get_metadata_fn=lambda guard, value: _guard_create_fn_keyword(guard, "key"),
@@ -2938,19 +2981,15 @@ class GuardBuilder(GuardBuilderBase):
             return
 
         if self.save_guards:
-            if name := get_local_source_name(source_b):
-                self.check_fn_manager.additional_used_local_vars.add(name)
-            if name := get_global_source_name(source_b):
-                self.check_fn_manager.additional_used_global_vars.add(name)
-
-        ref_a = self.arg_ref(guard)
-        ref_b = self.arg_ref(source_b.name)
+            self.check_fn_manager._record_additional_source(source_b)
 
         if is_from_optimizer_source(
             guard.originating_source
         ) or is_from_optimizer_source(source_b):
             return
 
+        ref_a = self._source_ref(guard.originating_source)
+        ref_b = self._source_ref(source_b)
         # Check that the guard has not been inserted already
         key = (ref_a, ref_b)
         if key in self._cached_duplicate_input_guards:
@@ -2966,9 +3005,7 @@ class GuardBuilder(GuardBuilderBase):
             # Save the code part so that we can install a lambda guard at the
             # end.  Read the Note - On Lambda guarding of object aliasing - to
             # get more information.
-            code_part = code[0]
-            verbose_code_part = get_verbose_code_parts(code_part, guard)[0]
-            self.object_aliasing_guard_codes.append((code_part, verbose_code_part))
+            self._add_epilogue_check(code[0], guard)
         else:
             install_object_aliasing_guard(
                 self.get_guard_manager(guard),
@@ -3446,7 +3483,11 @@ class GuardBuilder(GuardBuilderBase):
             self.add_python_lambda_leaf_guard_to_root(
                 python_code_parts.exprs,
                 verbose_code_parts.exprs,
-                closure_vars={**SYMPY_INTERP, **_get_closure_vars()},
+                closure_vars={
+                    **SYMPY_INTERP,
+                    **_get_closure_vars(),
+                    **self.guard_literals,
+                },
             )
 
     @register_guard_check_spec(
@@ -5282,6 +5323,12 @@ class CheckFunctionManager:
         "WEAKREF_ALIVE",
     )
 
+    def _record_additional_source(self, source: Source) -> None:
+        if name := get_local_source_name(source):
+            self.additional_used_local_vars.add(name)
+        if name := get_global_source_name(source):
+            self.additional_used_global_vars.add(name)
+
     def serialize_guards(
         self,
         builder: GuardBuilder,
@@ -5463,7 +5510,7 @@ class CheckFunctionManager:
             r_builder = w_builder()
             if r_builder is None:
                 raise AssertionError("GuardBuilder has been garbage collected")
-            return r_builder.arg_ref(source.name)
+            return r_builder._source_ref(source)
 
         builder = GuardBuilder(
             f_code,
@@ -5617,15 +5664,13 @@ class CheckFunctionManager:
         # This repeats the access in Python—adding a bit of work—but the
         # overhead is outweighed by the gains from enabling recursive-dict guard
         # optimization.
-        if (
-            config.use_lamba_guard_for_object_aliasing
-            and builder.object_aliasing_guard_codes
-        ):
-            aliasing_code_parts, aliasing_verbose_code_parts = map(
-                list, zip(*builder.object_aliasing_guard_codes)
-            )
+        # Compile checks together so repeated accesses like dict.values()
+        # are evaluated only once by the guard function.
+        if builder.epilogue_checks:
             builder.add_python_lambda_leaf_guard_to_root(
-                aliasing_code_parts, aliasing_verbose_code_parts
+                list(builder.epilogue_checks),
+                list(builder.epilogue_checks.values()),
+                _get_closure_vars() | builder.guard_literals,
             )
 
         aotautograd_guards: list[GuardEnvExpr] = (
@@ -5645,10 +5690,7 @@ class CheckFunctionManager:
                 else:
                     continue
                 for source in sources:
-                    if name := get_local_source_name(source):
-                        self.additional_used_local_vars.add(name)
-                    if name := get_global_source_name(source):
-                        self.additional_used_global_vars.add(name)
+                    self._record_additional_source(source)
 
         # TODO(anijain2305) - There is a duplicate logic in Dynamo to find
         # aliased input tensors. So most probably we don't need this here.
@@ -5733,6 +5775,7 @@ class CheckFunctionManager:
             "___check_torch_function_mode_stack": self.torch_function_mode_stack_check_fn,
             **SYMPY_INTERP,
             **_get_closure_vars(),
+            **builder.guard_literals,
         }
 
         self.guard_manager.finalize()
@@ -5981,5 +6024,5 @@ if MISSING_GUARD_SPECS:
     raise RuntimeError(
         f"GuardBuilder methods missing guard_check_spec decorator: "
         f"{', '.join(MISSING_GUARD_SPECS)}. Use @register_guard_check_spec, "
-        f"@skip_guard_check_spec, or @unsupported_guard_check_spec."
+        f"@skip_guard_check_spec, @disable_subgraph_reuse, or @unsupported_guard_check_spec."
     )

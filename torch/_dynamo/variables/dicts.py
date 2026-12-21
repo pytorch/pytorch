@@ -47,6 +47,7 @@ from ..exc import (
 )
 from ..guards import GuardBuilder, install_guard, strip_local_scope
 from ..source import (
+    _contains_nan,
     AttrSource,
     DictGetItemSource,
     is_constant_source,
@@ -127,24 +128,110 @@ def _get_literal_key(key: VariableTracker) -> Any:
     return value if ConstantVariable.is_literal(value) else NO_SUCH_SUBOBJ
 
 
-def _contains_nan(value: Any) -> bool:
-    if type(value) in (tuple, frozenset):
-        return any(_contains_nan(item) for item in value)
-    return type(value) in (float, complex) and value != value
+def _guard_nan_lookup(
+    tx: "InstructionTranslatorBase",
+    container: VariableTracker,
+    key: VariableTracker,
+    present: bool,
+    *,
+    select_value: bool = False,
+) -> bool:
+    # A constructed key has no source. Guard the membership result using its
+    # inputs so different misses can reuse the same graph.
+    key = key.unwrap()
+    if (
+        not container.source
+        or type(key) not in (variables.TupleVariable, variables.FrozensetVariable)
+        or is_constant_source(container.source)
+        or tx.output.side_effects.is_modified(container)
+    ):
+        return False
+
+    if key.source:
+        if is_constant_source(key.source) or not _contains_nan(_get_literal_key(key)):
+            return False
+        probe = key.source
+    else:
+        probe = _nan_probe(key, select_value=select_value)
+    if probe is NO_SUCH_SUBOBJ:
+        return False
+    for cls in (dict, set, frozenset):
+        if issubclass(container.python_type(), cls):
+            guard = functools.partial(
+                GuardBuilder.NAN_KEY_CONTAINS,
+                probe=probe,
+                present=present,
+                container_type=cls,
+            )
+            tx.output.current_tracer.traced_sources.add(container.source)
+            install_guard(container.make_guard(guard))
+            return True
+    return False
+
+
+def _nan_probe(key: VariableTracker, /, *, select_value: bool) -> object:
+    """Encode inputs as Sources and frozensets as lists for NAN_KEY_CONTAINS."""
+    selected_sources = []
+    has_nan = False
+    supported = True
+
+    def probe(vt: VariableTracker) -> object:
+        nonlocal has_nan, supported
+        vt = vt.unwrap()
+        if istype(vt, (variables.TupleVariable, variables.SizeVariable)):
+            parts = tuple(map(probe, vt.items))
+            return vt.python_type()(parts) if supported else NO_SUCH_SUBOBJ
+        if type(vt) is variables.FrozensetVariable:
+            # Keep frozenset parts in a list to avoid calling __hash__ again.
+            return [probe(item.vt) for item in vt.items]
+        if type(vt) is variables.SymNodeVariable:
+            return vt.evaluate_expr()
+        value = _get_literal_key(vt)
+        if value is NO_SUCH_SUBOBJ:
+            supported = False
+        elif _contains_nan(value):
+            has_nan = True
+            if vt.source and not is_constant_source(vt.source):
+                if select_value:
+                    selected_sources.append(vt.source)
+                return vt.source
+        return value
+
+    result = probe(key)
+    if not supported or not has_nan:
+        return NO_SUCH_SUBOBJ
+    # Two present keys can select different values.
+    for source in selected_sources:
+        install_guard(source.make_guard(GuardBuilder.ID_MATCH))
+    return result
 
 
 def _guard_nan_key(key: VariableTracker, *, site_orig: str | None = None) -> None:
     # CONSTANT_MATCH accepts distinct NaNs, but dictionary lookups depend
     # on their identity, including NaNs nested inside tuple keys.
-    if key.source and _contains_nan(_get_literal_key(key)):
-        install_guard(
-            key.make_guard(GuardBuilder.ID_MATCH),
-            recompile_hint=(
-                f"`{site_orig or key.source.name}` requires a recompile: "
-                "the NaN-containing key changed identity. Distinct NaN instances can "
-                "hash differently because CPython uses object identity."
-            ),
-        )
+    if not key.source or is_constant_source(key.source):
+        return
+    value = _get_literal_key(key)
+    if not _contains_nan(value):
+        return
+    if type(value) is tuple:
+        seq = key.realize()
+        if type(seq) is variables.TupleVariable and all(v.source for v in seq.items):
+            for item in seq.items:
+                _guard_nan_key(item, site_orig=site_orig)
+            return
+    if type(value) is frozenset:
+        # Realizing a literal frozenset guards it by equality, including NaN identity.
+        key.realize()
+        return
+    install_guard(
+        key.make_guard(GuardBuilder.ID_MATCH),
+        recompile_hint=(
+            f"`{site_orig or key.source.name}` requires a recompile: "
+            "the NaN-containing key changed identity. Distinct NaN instances can "
+            "hash differently because CPython uses object identity."
+        ),
+    )
 
 
 def _resolve_last_flag(tx: "InstructionTranslatorBase", flag: VariableTracker) -> bool:
@@ -575,6 +662,15 @@ class ConstDictVariable(VariableTracker):  # noqa: RVT001
             raise NotImplementedError
         return f"{{{', '.join(f'{k.vt.reconstruct_pycode(codegen)}: {v.reconstruct_pycode(codegen)}' for k, v in self.items.items())}}}"
 
+    def _read_item(
+        self, tx: "InstructionTranslatorBase", key: HashableTracker
+    ) -> VariableTracker | None:
+        value = self.items.get(key)
+        if value is None or type(value) is variables.DeletedVariable:
+            return None
+        _guard_nan_lookup(tx, self, key.vt, True, select_value=True)
+        return value
+
     def getitem_const_raise_exception_if_absent(
         self, tx: "InstructionTranslatorBase", arg: VariableTracker
     ) -> VariableTracker:
@@ -586,9 +682,8 @@ class ConstDictVariable(VariableTracker):  # noqa: RVT001
                 f"{arg.source.name if arg.source else 'key'}]"
             ),
         )
-        value = self.items.get(key)
-        # The deletion marker is explicit; `isinstance` would realize lazy values.
-        if value is None or type(value) is variables.DeletedVariable:
+        value = self._read_item(tx, key)
+        if value is None:
             self.install_dict_contains_guard(
                 tx,
                 key,
@@ -699,6 +794,8 @@ class ConstDictVariable(VariableTracker):  # noqa: RVT001
             key_present = (
                 value is not None and type(value) is not variables.DeletedVariable
             )
+        if _guard_nan_lookup(tx, self, arg, key_present):
+            return
         if _get_literal_key(arg) is not NO_SUCH_SUBOBJ or (
             arg.source is None and arg.is_python_constant()
         ):
@@ -762,8 +859,8 @@ class ConstDictVariable(VariableTracker):  # noqa: RVT001
         if not hasattr(self.python_type(), "__missing__"):
             return self.getitem_const_raise_exception_if_absent(tx, key)
         hashed = self._lookup_key(tx, key)
-        value = self.items.get(hashed)
-        if value is None or istype(value, variables.DeletedVariable):
+        value = self._read_item(tx, hashed)
+        if value is None:
             self.install_dict_contains_guard(tx, hashed, key_present=False)
             return self.call_method(tx, "__missing__", [key], {})
         return value
@@ -929,8 +1026,8 @@ class ConstDictVariable(VariableTracker):  # noqa: RVT001
                 f"{', default' if len(args) == 2 else ''})"
             ),
         )
-        value = self.items.get(key)
-        if value is None or type(value) is variables.DeletedVariable:
+        value = self._read_item(tx, key)
+        if value is None:
             self.install_dict_contains_guard(
                 tx,
                 key,
@@ -946,7 +1043,6 @@ class ConstDictVariable(VariableTracker):  # noqa: RVT001
                 # if default is not given, return None
                 return ConstantVariable.create(None)
             return args[1]
-        # Key guarding - Nothing to do.
         return value
 
     def dict_pop(
