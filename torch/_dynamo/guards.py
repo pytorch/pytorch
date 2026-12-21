@@ -237,7 +237,6 @@ from .utils import (
     get_torch_function_mode_stack_at,
     InvalidOrderedDict,
     istype,
-    iter_mro_static_attrs,
     key_is_id,
     key_to_id,
     list_reverseiterator_backing_list,
@@ -476,7 +475,7 @@ def _get_closure_vars() -> dict[str, object]:
             "___odict_getitem": collections.OrderedDict.__getitem__,
             "___key_to_id": key_to_id,
             "___dict_version": dict_version,
-            "___dict_key_matches": dict_key_matches,
+            "___dict_key_matches": _dict_key_matches,
             "___dict_contains": lambda a, b: dict.__contains__(b, a),
             "___ordered_dict_order": _ordered_dict_order,
             "___tuple_iterator_len": tuple_iterator_len,
@@ -764,12 +763,13 @@ class NNModuleAttrAccessorInfo:
 
 
 def getitem_on_dict_manager(
-    builder: GuardBuilder,
     source: DictGetItemSource | DictSubclassGetItemSource,
     base_guard_manager: DictGuardManager,
     base_example_value: Any,
     example_value: Any,
     guard_manager_enum: GuardManagerType,
+    *,
+    keys_guarded: bool = False,
 ) -> GuardManager:
     base_source_name = source.base.name
     if isinstance(source.index, ConstDictKeySource):
@@ -790,17 +790,15 @@ def getitem_on_dict_manager(
         value_source = f"{base_source_name}[{key_example_value!r}]"
     else:
         value_source = f"{base_source_name}[{key_source}]"
-    if (
-        not isinstance(source.index, ConstDictKeySource)
-        and base_guard_manager not in builder._guarded_dicts
-    ):
-        key_manager = base_guard_manager.get_key_manager(
+    if not keys_guarded and not isinstance(source.index, ConstDictKeySource):
+        base_guard_manager.get_key_manager(
             index=index,
             source=key_source,
-            example_value=key_example_value,
+            example_value=source.index,
             guard_manager_enum=GuardManagerType.GUARD_MANAGER,
+        ).add_equals_match_guard(
+            source.index, [f"{key_source} == {key_example_value!r}"], None
         )
-        builder.guard_on_dict_key(key_manager, key_example_value, key_source)
 
     return base_guard_manager.get_value_manager(
         index=index,
@@ -860,36 +858,53 @@ def _native_subscript_matches(
     return False
 
 
-# Path entries are constants, but their fields can hold tensors.
-_DATACLASS_KEY_TYPES = {
-    cls for cls in common_constant_types if dataclasses.is_dataclass(cls)
-}
+# PyTree path entries are literals, but their fields can hold arbitrary objects.
+_KEY_ENTRIES = {cls for cls in common_constant_types if dataclasses.is_dataclass(cls)}
+_KEY_CONTAINERS = {tuple, frozenset, torch.Size}
+_KEY_LITERALS = common_constant_types - _KEY_ENTRIES
+_KEY_NODES = _KEY_ENTRIES | _KEY_CONTAINERS
 
 
 def _is_literal_key(key: Any) -> bool:
     cls = type(key)
-    if cls is tuple or cls is frozenset or cls is torch.Size:
-        return all(map(_is_literal_key, key))
-    return (
-        type(cls) is type
-        and cls in common_constant_types
-        and cls not in _DATACLASS_KEY_TYPES
-        and cls is not types.CodeType
-    )
+    if type(cls) is not type:
+        return False
+    if cls in _KEY_CONTAINERS:
+        return all(_is_literal_key(item) for item in key)
+    return cls in _KEY_LITERALS
+
+
+def _dict_key_matches(key: Any, expected: Any) -> bool:
+    if key is expected:
+        return True
+    cls = type(expected)
+    if cls is not type(key) or type(cls) is not type:
+        return False
+    if _is_literal_key(expected):
+        return dict_key_matches(key, expected)
+    if cls in _KEY_CONTAINERS:
+        return len(key) == len(expected) and all(
+            _dict_key_matches(a, b) for a, b in zip(key, expected)
+        )
+    if cls in _KEY_ENTRIES:
+        return all(
+            _dict_key_matches(getattr(key, field.name), getattr(expected, field.name))
+            for field in dataclasses.fields(expected)
+        )
+    return False
 
 
 def _dict_keys_match(value: dict[Any, Any], expected: list[Any]) -> bool:
     keys = dict.keys(value)
-    return len(keys) == len(expected) and all(
-        key is old or (_is_literal_key(old) and dict_key_matches(key, old))
-        for key, old in zip(keys, expected)
-    )
-
-
-def _key_storage(key: Any) -> tuple[Any, ...]:
-    if issubclass(type(key), tuple):
-        return tuple.__getitem__(key, slice(None))
-    return tuple(frozenset.__iter__(key))
+    if len(keys) != len(expected):
+        return False
+    for key, old in zip(keys, expected):
+        if type(old) is float or type(old) is complex:
+            if type(key) is not type(old) or not constants_identical(key, old):
+                return False
+        elif not _dict_key_matches(key, old):
+            return False
+    return True
 
 
 def _ordered_dict_order(value: object) -> tuple[int, ...] | None:
@@ -981,7 +996,7 @@ class GuardBuilder(GuardBuilderBase):
         self.check_fn_manager: CheckFunctionManager = check_fn_manager
 
         self.guard_tree_values: dict[int, Any] = {}
-        # The plain tuples an EQUALS_MATCH reads whole, keyed by id and holding
+        # The plain tuples a guard reads whole, keyed by id and holding
         # the value so the id stays live; see Note [Reconstructing a function a
         # guard is rooted at] in GuardsStatePickler. Save-path only.
         self.value_guarded_containers: dict[int, Any] = {}
@@ -1006,7 +1021,6 @@ class GuardBuilder(GuardBuilderBase):
         self.id_matched_objs: dict[str, ReferenceType[object]] = {}
 
         # Save the guard managers to avoid repeatedly traversing sources.
-        self._guarded_dicts: set[DictGuardManager] = set()
         self._cached_guard_managers: dict[str, GuardManager] = {}
         self._cached_duplicate_input_guards: set[tuple[str, str]] = set()
         self.object_aliasing_guard_codes: list[tuple[str, str]] = []
@@ -1014,6 +1028,8 @@ class GuardBuilder(GuardBuilderBase):
             "pytorch/compiler:guard_nn_modules"
         )
         self.already_added_code_parts: OrderedSet[str] = OrderedSet()
+        # Avoid checking a key again when we later guard its value by position.
+        self._guarded_dicts: set[DictGuardManager] = set()
 
     def guard_on_dict_keys_and_ignore_order(
         self, example_value: dict[Any, Any], guard: Guard
@@ -1067,108 +1083,87 @@ class GuardBuilder(GuardBuilderBase):
                 example_value=key,
                 guard_manager_enum=GuardManagerType.GUARD_MANAGER,
             )
-            self.guard_on_dict_key(key_manager, key, key_source, guard)
+            self._guard_dict_key(key_manager, key, key_source, guard)
         self._guarded_dicts.add(dict_mgr)
 
-    def _guard_key_identity(
-        self, manager: GuardManager, key: Any, source: str, guard: Guard | None
-    ) -> list[str]:
-        ref = self.id_ref(key, source)
-        code = get_verbose_code_parts(f"___check_obj_id({source}, {ref})", guard)
-        manager.add_id_match_guard(
-            ref, code, guard.user_stack if guard is not None else None
-        )
-        return code
-
-    def guard_on_dict_key(
-        self,
-        manager: GuardManager,
-        key: Any,
-        source: str,
-        guard: Guard | None = None,
-        *,
-        nested: bool = False,
+    def _guard_dict_key(
+        self, manager: GuardManager, key: Any, source: str, guard: Guard
     ) -> None:
-        user_stack = guard.user_stack if guard is not None else None
         cls = type(key)
-        # Guard literal containers as a unit. Other keys need individual guards
-        # so that the cache does not keep tensors or user objects alive.
-        literal = _is_literal_key(key)
-        container = not literal and issubclass(cls, (tuple, frozenset))
-        path_entry = type(cls) is type and cls in _DATACLASS_KEY_TYPES
-        method = cls is types.MethodWrapperType
-        if container or path_entry or method:
-            manager.add_type_match_guard(
-                self.id_ref(cls, f"type({source})"),
-                get_verbose_code_parts(
-                    f"type({source}) is {_safe_type_repr(cls)}", guard
-                ),
-                user_stack,
+        if type(cls) is type and cls in _KEY_NODES:
+            if self._guard_key_parts(manager, key, source, guard):
+                return
+
+        if key_is_id(key):
+            ref = self.id_ref(key, source)
+            manager.add_id_match_guard(
+                ref,
+                get_verbose_code_parts(f"___check_obj_id({source}, {ref})", guard),
+                guard.user_stack,
             )
-        if container:
-            base = tuple if issubclass(cls, tuple) else frozenset
-            if next(iter_mro_static_attrs(cls, "__eq__")) is not base.__eq__:
-                self._guard_key_identity(manager, key, source, guard)
-            # Use the base storage of subclasses. A single snapshot also keeps
-            # frozenset traversal linear instead of restarting at each index.
-            if cls is not tuple:
-                source = f"tuple({source})"
-                key = _key_storage(key)
-                manager = manager.lambda_manager(
-                    python_lambda=_key_storage,
-                    source=source,
-                    example_value=key,
-                    guard_manager_enum=GuardManagerType.GUARD_MANAGER,
-                )
-            manager.add_length_check_guard(
-                len(key),
-                get_verbose_code_parts(f"len({source}) == {len(key)}", guard),
-                user_stack,
-            )
-            for i, item in enumerate(key):
-                name = f"{source}[{i}]"
-                child = manager.tuple_getitem_manager(
-                    i, name, item, GuardManagerType.GUARD_MANAGER
-                )
-                self.guard_on_dict_key(child, item, name, guard, nested=True)
-        elif path_entry or method:
-            # Method wrappers are transient and cannot be weak-referenced.
-            attrs = (
-                ("__name__", "__objclass__", "__self__")
-                if method
-                else tuple(field.name for field in dataclasses.fields(key))
-            )
-            for attr in attrs:
-                value = getattr(key, attr)
-                name = f"{source}.{attr}"
-                child = manager.getattr_manager(
-                    attr, name, value, GuardManagerType.GUARD_MANAGER
-                )
-                if method and attr != "__name__":
-                    self._guard_key_identity(child, value, name, guard)
-                    # Non-weakrefable literal receivers can also reuse an id.
-                    if self.lookup_weakrefs(value) is not None or not _is_literal_key(
-                        value
-                    ):
-                        continue
-                self.guard_on_dict_key(child, value, name, guard, nested=True)
-        elif not literal and (nested or cls is types.CodeType or key_is_id(key)):
-            code = self._guard_key_identity(manager, key, source, guard)
-            if self.lookup_weakrefs(key) is None:
-                # Keep non-weakrefable keys alive so another key cannot reuse the id.
-                manager.add_equals_match_guard(key, code, user_stack)
         else:
-            comparison = (
-                f"___dict_key_matches({source}, {key!r})"
-                if cls is tuple or cls is frozenset or cls is torch.Size
-                else f"{source} == {key!r}"
-            )
             manager.add_equals_match_guard(
                 key,
-                get_verbose_code_parts(comparison, guard),
-                user_stack,
-                is_dict_key=literal,
+                get_verbose_code_parts(f"{source} == {key!r}", guard),
+                guard.user_stack,
             )
+
+    def _guard_key_parts(
+        self, manager: GuardManager, key: Any, source: str, guard: Guard
+    ) -> bool:
+        """Return whether every part was guarded without whole-key equality."""
+        if _is_literal_key(key):
+            manager.add_dict_key_match_guard(
+                key,
+                get_verbose_code_parts(
+                    f"___dict_key_matches({source}, {key!r})", guard
+                ),
+                guard.user_stack,
+            )
+            return True
+
+        cls = type(key)
+        manager.add_type_match_guard(
+            self.id_ref(cls, f"type({source})"),
+            get_verbose_code_parts(f"type({source}) is {_safe_type_repr(cls)}", guard),
+            guard.user_stack,
+        )
+        if type(cls) is not type or cls not in _KEY_NODES:
+            # Comparing opaque fields directly could call extra __eq__ methods.
+            return False
+
+        complete = True
+        if cls in _KEY_ENTRIES:
+            for field in dataclasses.fields(key):
+                value = getattr(key, field.name)
+                name = f"{source}.{field.name}"
+                child = manager.getattr_manager(
+                    field.name, name, value, GuardManagerType.GUARD_MANAGER
+                )
+                complete &= self._guard_key_parts(child, value, name, guard)
+            return complete
+
+        if cls is frozenset:
+            key = tuple(key)
+            source = f"tuple({source})"
+            manager = manager.lambda_manager(
+                python_lambda=tuple,
+                source=source,
+                example_value=key,
+                guard_manager_enum=GuardManagerType.GUARD_MANAGER,
+            )
+        manager.add_length_check_guard(
+            len(key),
+            get_verbose_code_parts(f"len({source}) == {len(key)}", guard),
+            guard.user_stack,
+        )
+        for i, item in enumerate(key):
+            name = f"{source}[{i}]"
+            child = manager.tuple_getitem_manager(
+                i, name, item, GuardManagerType.GUARD_MANAGER
+            )
+            complete &= self._guard_key_parts(child, item, name, guard)
+        return complete
 
     @staticmethod
     def _get_generic_dict_manager_example_value(example_value: Any) -> Any | None:
@@ -1588,12 +1583,12 @@ class GuardBuilder(GuardBuilderBase):
                 if not self.manager_guards_on_keys(base_guard_manager_enum):
                     raise AssertionError("DictGuardManager must guard on keys")
                 return getitem_on_dict_manager(
-                    self,
                     source,
                     base_guard_manager,
                     base_example_value,
                     example_value,
                     guard_manager_enum,
+                    keys_guarded=base_guard_manager in self._guarded_dicts,
                 )
             if isinstance(source.index, ConstDictKeySource):
                 raise RuntimeError(
@@ -3170,6 +3165,18 @@ class GuardBuilder(GuardBuilderBase):
             order, get_verbose_code_parts(code, guard), guard.user_stack
         )
         self._set_guard_export_info(guard, code)
+
+    @register_guard_check_spec(
+        get_metadata_fn=lambda guard, value: value,
+        eval_fn=_dict_key_matches,
+    )
+    def DICT_KEY_MATCH(self, guard: Guard) -> None:
+        key = self.get(guard)
+        ref = self.arg_ref(guard)
+        if self.save_guards and type(key) is tuple:
+            self.value_guarded_containers[id(key)] = key
+        self._set_guard_export_info(guard, [f"___dict_key_matches({ref}, {key!r})"])
+        self._guard_dict_key(self.get_guard_manager(guard), key, ref, guard)
 
     @register_guard_check_spec(
         get_metadata_fn=lambda guard, value: list(dict.keys(value)),

@@ -3213,7 +3213,12 @@ class VariableBuilder:
                 raise AssertionError(f"Expected bool or str, got {type(value)}")
             return self._wrap_lazy_constant(value)
         else:
-            self.install_guards(GuardBuilder.CONSTANT_MATCH)
+            if self.source.is_dict_key() and (
+                isinstance(value, (tuple, frozenset)) or dataclasses.is_dataclass(value)
+            ):
+                self.install_guards(GuardBuilder.DICT_KEY_MATCH)
+            else:
+                self.install_guards(GuardBuilder.CONSTANT_MATCH)
             result = ConstantVariable.create(value=value, source=self.source)
             if isinstance(value, (list, set)):
                 return self.tx.output.side_effects.track_mutable(value, result)

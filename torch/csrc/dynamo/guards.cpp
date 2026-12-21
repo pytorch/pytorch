@@ -31,7 +31,6 @@
 #include <torch/csrc/utils/tensor_memoryformats.h>
 #include <torch/extension.h>
 #include <array>
-#include <cmath>
 #include <cstdint>
 #include <cstring>
 
@@ -1574,7 +1573,11 @@ bool is_immutable_object(py::handle example_value) {
       PyUnicode_Check(example_value.ptr()) ||
       PyCode_Check(example_value.ptr()) ||
       (Py_TYPE(example_value.ptr()) == &PyCFunction_Type) ||
-      (is_tensor_immutable && THPVariable_Check(example_value.ptr()));
+      // Classifying nested keys must not invoke a user-defined __class__.
+      (is_tensor_immutable && THPVariableClass &&
+       PyObject_TypeCheck(
+           example_value.ptr(),
+           reinterpret_cast<PyTypeObject*>(THPVariableClass)));
 }
 
 bool is_parameter(py::handle tensor) {
@@ -2743,101 +2746,39 @@ class EQUALS_MATCH : public LeafGuard {
       RootGuardManager* root_guard_manager,
       py::object value,
       py::object verbose_code_parts,
-      py::object user_stack,
-      bool is_dict_key = false)
+      py::object user_stack)
       : LeafGuard(
             root_guard_manager,
             std::move(verbose_code_parts),
             std::move(user_stack)),
         _value(value),
-        _value_type(Py_TYPE(value.ptr())),
-        _is_dict_key(is_dict_key) {}
+        _value_type(Py_TYPE(value.ptr())) {}
 
   bool check_nopybind(PyObject* value) override { // borrowed ref
-    return matches(value, _value.ptr(), _value_type, _is_dict_key);
-  }
-
-  static bool matches(
-      PyObject* value,
-      PyObject* expected,
-      PyTypeObject* expected_type,
-      bool is_dict_key) {
-    if (value == expected) {
-      return true;
-    }
-    if (Py_TYPE(value) != expected_type) {
-      return false;
-    }
-    // Distinguish signed zeros. Distinct NaNs can be separate dictionary
-    // keys even when their bit patterns are identical.
-    if (PyFloat_CheckExact(value)) {
-      double a = PyFloat_AS_DOUBLE(value);
-      return !(is_dict_key && std::isnan(a)) &&
-          bits_of(a) == bits_of(PyFloat_AS_DOUBLE(expected));
-    }
-    if (PyComplex_CheckExact(value)) {
-      Py_complex a = PyComplex_AsCComplex(value);
-      Py_complex b = PyComplex_AsCComplex(expected);
-      return !(is_dict_key && (std::isnan(a.real) || std::isnan(a.imag))) &&
-          bits_of(a.real) == bits_of(b.real) &&
-          bits_of(a.imag) == bits_of(b.imag);
-    }
-    if (is_dict_key &&
-        (PyTuple_CheckExact(value) || THPSize_Check(value) ||
-         PyFrozenSet_CheckExact(value))) {
-      return match_container(value, expected);
-    }
-    return py_equals(value, expected, /*false_on_error=*/true);
-  }
-
-  // Iterating a dictionary exposes the actual key. Container equality can
-  // miss element type changes and different iteration orders in frozensets.
-  static bool match_container(PyObject* value, PyObject* expected) {
-    if (Py_EnterRecursiveCall(" in dictionary key comparison")) {
-      PyErr_Clear();
-      return false;
-    }
-    auto leave = c10::make_scope_exit([] { Py_LeaveRecursiveCall(); });
-    if (PyTuple_CheckExact(value) || THPSize_Check(value)) {
-      const auto size = PyTuple_GET_SIZE(value);
-      if (size != PyTuple_GET_SIZE(expected)) {
+    // Fast path - pointer equality check. Pointer equality checks are ok
+    // because objects guarded with EQUALS_MATCH are immutable.
+    if (value != _value.ptr()) {
+      // Check type
+      if (Py_TYPE(value) != _value_type) {
         return false;
       }
-      for (auto i : c10::irange(size)) {
-        if (!match_key(
-                PyTuple_GET_ITEM(value, i), PyTuple_GET_ITEM(expected, i))) {
-          return false;
-        }
+      // Python float eq is not value-identity: -0.0 == 0.0, but a graph
+      // specialized on 0.0 must not be reused for -0.0 (e.g. copysign,
+      // 1/x). Compare float/complex bitwise. NaN constants never reach
+      // EQUALS_MATCH (they use FLOAT_IS_NAN/COMPLEX_IS_NAN guards).
+      if (PyFloat_CheckExact(value)) {
+        return bits_of(PyFloat_AS_DOUBLE(value)) ==
+            bits_of(PyFloat_AS_DOUBLE(_value.ptr()));
       }
-      return true;
-    }
-    if (PySet_GET_SIZE(value) != PySet_GET_SIZE(expected)) {
-      return false;
-    }
-    // Exact frozensets cannot change underneath us. Walk the tables in
-    // CPython iteration order without allocating iterators on each guard.
-    auto next = [](PyObject* set, Py_ssize_t& pos) -> PyObject* {
-      auto* storage = reinterpret_cast<PySetObject*>(set);
-      while (pos <= storage->mask) {
-        const auto& entry = storage->table[pos++];
-        if (entry.key && entry.hash != -1) {
-          return entry.key;
-        }
+      if (PyComplex_CheckExact(value)) {
+        Py_complex a = PyComplex_AsCComplex(value);
+        Py_complex b = PyComplex_AsCComplex(_value.ptr());
+        return bits_of(a.real) == bits_of(b.real) &&
+            bits_of(a.imag) == bits_of(b.imag);
       }
-      return nullptr;
-    };
-    Py_ssize_t i = 0, j = 0;
-    while (PyObject* item = next(value, i)) {
-      PyObject* other = next(expected, j);
-      if (!other || !match_key(item, other)) {
-        return false;
-      }
+      return py_equals(value, _value.ptr(), /*false_on_error=*/true);
     }
     return true;
-  }
-
-  static bool match_key(PyObject* value, PyObject* expected) {
-    return matches(value, expected, Py_TYPE(expected), /*is_dict_key=*/true);
   }
 
   static uint64_t bits_of(double x) {
@@ -2853,8 +2794,112 @@ class EQUALS_MATCH : public LeafGuard {
   // these objects is ok.
   py::object _value;
 
+  // Type of the value
   PyTypeObject* _value_type;
-  bool _is_dict_key;
+};
+
+// Iteration exposes element types and order in literal dictionary keys.
+// Python checks PyTree path entries field by field.
+class DICT_KEY_MATCH : public LeafGuard {
+ public:
+  DICT_KEY_MATCH(
+      RootGuardManager* root_guard_manager,
+      py::object key,
+      py::object verbose_code_parts,
+      py::object user_stack)
+      : LeafGuard(
+            root_guard_manager,
+            std::move(verbose_code_parts),
+            std::move(user_stack)),
+        _key(std::move(key)) {}
+
+  bool check_nopybind(PyObject* value) override {
+    return matches(value, _key.ptr());
+  }
+
+  static bool matches(PyObject* value, PyObject* expected) {
+    if (value == expected) {
+      return true;
+    }
+    if (Py_TYPE(value) != Py_TYPE(expected)) {
+      return false;
+    }
+    if (PyLong_CheckExact(value) || PyUnicode_CheckExact(value)) {
+      // Both operands have the same exact builtin type.
+      auto result = py::reinterpret_steal<py::object>(
+          Py_TYPE(value)->tp_richcompare(value, expected, Py_EQ));
+      if (!result) {
+        PyErr_Clear();
+        return false;
+      }
+      return result.ptr() == Py_True;
+    }
+    if (PyTuple_CheckExact(value) || THPSize_Check(value) ||
+        PyFrozenSet_CheckExact(value)) {
+      return match_container(value, expected);
+    }
+    if (PyFloat_CheckExact(value)) {
+      return same_number(PyFloat_AS_DOUBLE(value), PyFloat_AS_DOUBLE(expected));
+    }
+    if (PyComplex_CheckExact(value)) {
+      const auto a = PyComplex_AsCComplex(value);
+      const auto b = PyComplex_AsCComplex(expected);
+      return same_number(a.real, b.real) && same_number(a.imag, b.imag);
+    }
+    return py_equals(value, expected, /*false_on_error=*/true);
+  }
+
+ private:
+  // Separate NaNs have distinct identities. Signed zeros have distinct bits.
+  static bool same_number(double a, double b) {
+    return a == b && EQUALS_MATCH::bits_of(a) == EQUALS_MATCH::bits_of(b);
+  }
+
+  static bool match_container(PyObject* value, PyObject* expected) {
+    if (Py_EnterRecursiveCall(" in dictionary key comparison")) {
+      PyErr_Clear();
+      return false;
+    }
+    auto leave = c10::make_scope_exit([] { Py_LeaveRecursiveCall(); });
+    if (PyTuple_CheckExact(value) || THPSize_Check(value)) {
+      const auto size = PyTuple_GET_SIZE(value);
+      if (size != PyTuple_GET_SIZE(expected)) {
+        return false;
+      }
+      for (auto i : c10::irange(size)) {
+        if (!matches(
+                PyTuple_GET_ITEM(value, i), PyTuple_GET_ITEM(expected, i))) {
+          return false;
+        }
+      }
+      return true;
+    }
+    if (PySet_GET_SIZE(value) != PySet_GET_SIZE(expected)) {
+      return false;
+    }
+    // Exact frozensets are immutable. Walk their tables in iteration order
+    // to avoid allocating two iterators on every guard check.
+    auto next = [](PyObject* set, Py_ssize_t& pos) -> PyObject* {
+      const auto* storage = reinterpret_cast<const PySetObject*>(set);
+      while (pos <= storage->mask) {
+        const auto& entry = storage->table[pos++];
+        if (entry.key && entry.hash != -1) {
+          return entry.key;
+        }
+      }
+      return nullptr;
+    };
+    Py_ssize_t i = 0, j = 0;
+    while (PyObject* item = next(value, i)) {
+      PyObject* other = next(expected, j);
+      if (!other || !matches(item, other)) {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  py::object _key;
 };
 
 class RANGE_ITERATOR_MATCH : public LeafGuard {
@@ -9058,9 +9103,6 @@ PyObject* torch_c_dynamo_guards_init() {
            py::object>())
       .def("__call__", &ORDERED_DICT_ORDER_MATCH::check);
   py_m.def("ordered_dict_keys", ordered_dict_keys);
-  py_m.def("dict_key_matches", [](py::handle value, py::handle expected) {
-    return EQUALS_MATCH::match_key(value.ptr(), expected.ptr());
-  });
   py::class_<TYPE_MATCH, LeafGuard, std::shared_ptr<TYPE_MATCH>>(
       py_m, "TYPE_MATCH")
       .def(py::init<RootGuardManager*, py::object, py::list, py::object>())
@@ -9095,6 +9137,13 @@ PyObject* torch_c_dynamo_guards_init() {
       py_m, "EQUALS_MATCH")
       .def(py::init<RootGuardManager*, py::object, py::list, py::object>())
       .def("__call__", &EQUALS_MATCH::check);
+  py::class_<DICT_KEY_MATCH, LeafGuard, std::shared_ptr<DICT_KEY_MATCH>>(
+      py_m, "DICT_KEY_MATCH")
+      .def(py::init<RootGuardManager*, py::object, py::list, py::object>())
+      .def("__call__", &DICT_KEY_MATCH::check);
+  py_m.def("dict_key_matches", [](py::handle value, py::handle expected) {
+    return DICT_KEY_MATCH::matches(value.ptr(), expected.ptr());
+  });
   py::class_<LENGTH_CHECK, LeafGuard, std::shared_ptr<LENGTH_CHECK>>(
       py_m, "LENGTH_CHECK")
       .def(py::init<RootGuardManager*, py::object, py::list, py::object>())
@@ -9528,20 +9577,27 @@ PyObject* torch_c_dynamo_guards_init() {
           [](GuardManager& self,
              py::object value,
              py::object verbose_code_parts,
-             py::object user_stack,
-             bool is_dict_key) -> void {
+             py::object user_stack) -> void {
             SKIP_IF_GUARD_ALREADY_PRESENT("EQUALS_MATCH");
             self.add_leaf_guard(std::make_shared<EQUALS_MATCH>(
                 self.get_root(),
                 std::move(value),
                 std::move(verbose_code_parts),
-                std::move(user_stack),
-                is_dict_key));
-          },
-          py::arg("equals_val"),
-          py::arg("verbose_code_parts"),
-          py::arg("user_stack"),
-          py::arg("is_dict_key") = false)
+                std::move(user_stack)));
+          })
+      .def(
+          "add_dict_key_match_guard",
+          [](GuardManager& self,
+             py::object value,
+             py::object verbose_code_parts,
+             py::object user_stack) -> void {
+            SKIP_IF_GUARD_ALREADY_PRESENT("DICT_KEY_MATCH");
+            self.add_leaf_guard(std::make_shared<DICT_KEY_MATCH>(
+                self.get_root(),
+                std::move(value),
+                std::move(verbose_code_parts),
+                std::move(user_stack)));
+          })
       .def(
           "add_length_check_guard",
           [](GuardManager& self,

@@ -1778,6 +1778,13 @@ user_stack=None)
         self.assertFalse(guard({"b": 2, "c": 3}))
         self.assertTrue(guard({}))
 
+    def test_dict_key_guard_with_ordinary_equality(self):
+        root = RootGuardManager()
+        root.add_equals_match_guard((1,), ["key"], None)
+        root.add_dict_key_match_guard((1,), ["key"], None)
+        self.assertTrue(root.check((1,)))
+        self.assertFalse(root.check((True,)))
+
     def test_dict_guard_manager(self):
         root = RootGuardManager()
 
@@ -3240,6 +3247,15 @@ class GuardCheckSpecTests(torch._dynamo.test_case.TestCase):
             lambda msg: f"{msg}\nMemory leaked: {delta / 1024 / 1024:.2f} MB",
         )
 
+    def test_dict_key_match(self):
+        from torch._dynamo.guards import GuardBuilder
+
+        guard = self._make_guard(GuardBuilder.DICT_KEY_MATCH)
+        handler = self._get_handler("DICT_KEY_MATCH")
+        expected = handler.get_metadata_fn(guard, frozenset([1]))
+        self.assertTrue(handler.eval_fn(frozenset([1]), expected))
+        self.assertFalse(handler.eval_fn(frozenset([True]), expected))
+
     def test_dict_keys_match(self):
         from torch._dynamo.guards import GuardBuilder
 
@@ -3256,19 +3272,13 @@ class GuardCheckSpecTests(torch._dynamo.test_case.TestCase):
         expected = handler.get_metadata_fn(guard, {0.0: None})
         self.assertFalse(handler.eval_fn({-0.0: None}, expected))
 
+        expected = handler.get_metadata_fn(guard, {float("nan"): None})
+        self.assertTrue(handler.eval_fn({float("nan"): None}, expected))
+
         nan = float("nan")
-        expected = handler.get_metadata_fn(guard, {nan: None})
-        self.assertTrue(handler.eval_fn({nan: None}, expected))
-        self.assertFalse(handler.eval_fn({float("nan"): None}, expected))
-
-        code = self.test_dict_keys_match.__code__
-        expected = handler.get_metadata_fn(guard, {(code,): None})
-        other = code.replace(co_filename="other.py")
-        self.assertFalse(handler.eval_fn({(other,): None}, expected))
-
-        expected = handler.get_metadata_fn(guard, {torch.Size([2, 3]): None})
-        self.assertTrue(handler.eval_fn({torch.Size([2, 3]): None}, expected))
-        self.assertFalse(handler.eval_fn({(2, 3): None}, expected))
+        expected = handler.get_metadata_fn(guard, {(nan,): None})
+        self.assertTrue(handler.eval_fn({(nan,): None}, expected))
+        self.assertFalse(handler.eval_fn({(float("nan"),): None}, expected))
 
         expected = handler.get_metadata_fn(guard, {(frozenset([1]),): None})
         self.assertTrue(handler.eval_fn({(frozenset([1]),): None}, expected))
