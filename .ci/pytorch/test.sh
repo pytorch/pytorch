@@ -2639,15 +2639,17 @@ test_vec_all_types() {
   cpu_capability=$(cd test && env -u ATEN_CPU_CAPABILITY python -c "import torch; print(torch.backends.cpu.get_cpu_capability().replace(' ', ''))")
   pushd build/bin
   vec_all_tests=$(find . -maxdepth 1 -executable -name 'vec_test_all_types_*')
-  # Run every compatible binary and report failures together. Require at least
-  # one header-only binary so the qint tests alone cannot satisfy this check.
+  # Unlike most tests, deliberately run every binary and report their failures
+  # at the end, so that one CI run shows the failures of all capabilities (few
+  # contributors can run them all locally), and fail if none ran, so that these
+  # tests can't silently stop running.
   ran=0
   failed=""
   for vec_all_exec in $vec_all_tests
   do
     # Only run the capabilities that dispatch can pick on this CPU: the others
     # would hit illegal instructions, or for SVE, assume another vector length.
-    capability=${vec_all_exec##*_}
+    capability=${vec_all_exec#./vec_test_all_types_}
     if [[ "$capability" != DEFAULT && "$capability" != "$cpu_capability" &&
           ! ( "$capability" == AVX2 && "$cpu_capability" == AVX512 ) ]]; then
       echo "Skipping $vec_all_exec: PyTorch uses $cpu_capability"
@@ -2659,13 +2661,11 @@ test_vec_all_types() {
     if ! LD_LIBRARY_PATH="${TORCH_LIB_DIR}:${LD_LIBRARY_PATH:-}" $vec_all_exec --gtest_output=xml:../../test/test-reports/vec_test_all_types_"$capability"/"$vec_all_exec".xml; then
       failed="$failed $vec_all_exec"
     fi
-    if [[ "$vec_all_exec" == "./vec_test_all_types_$capability" ]]; then
-      ran=$((ran + 1))
-    fi
+    ran=$((ran + 1))
   done
   popd
   if [[ "$ran" == 0 ]]; then
-    echo "No header-only vec_test_all_types binary ran"
+    echo "No vec_test_all_types binary ran"
     return 1
   fi
   if [[ -n "$failed" ]]; then
