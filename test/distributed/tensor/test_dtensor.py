@@ -1341,6 +1341,10 @@ class DTensorMeshTest(DTensorTestBase):
             True,
             local_res,
         )
+        # equal reduces only over the mesh, so ranks outside it keep the
+        # default value True even when the tensors differ
+        dtensor3 = DTensor.from_local(torch.zeros(4, 3), mesh, [Shard(0)])
+        self.sub_mesh_assert_equal(mesh.mesh, False, True, dtensor1.equal(dtensor3))
 
         # test 0-d tensor return value
         local_tensor = torch.ones(4, 3)
