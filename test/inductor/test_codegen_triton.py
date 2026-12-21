@@ -1097,6 +1097,8 @@ def helper(x):
         self.assertEqual(options.constant_offset, base_offset + 8)
 
     @unittest.skipUnless(has_triton_package(), "requires triton")
+    @unittest.skipIf(torch.version.hip is not None, "CUDA non-ROCm only")
+    @torch._inductor.config.patch("triton.dynamic_1d_pointwise_large_block", True)
     def test_dynamic_xnumel_skips_xnumel_provably_one(self):
         from torch._inductor.runtime.triton_heuristics import pointwise
 

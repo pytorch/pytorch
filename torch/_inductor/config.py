@@ -2639,10 +2639,10 @@ class triton:
     # On non-ROCm CUDA, size dynamic 1D pointwise configs for large inputs (up to
     # the proven upper bound) instead of the first call's size hint, and use a
     # single default config. Skipped when all symbols in xnumel have an explicit
-    # `mark_dynamic(..., hint_override=...)`. Temporary stopgap until size-based
-    # kernel dispatch (#205794) covers 1D pointwise.
+    # hint override (`var_to_hint_override`). Off by default until full
+    # dynamic-shape benchmarks or size-based dispatch (#205794) land.
     dynamic_1d_pointwise_large_block: bool = (
-        os.environ.get("TORCHINDUCTOR_DYNAMIC_1D_POINTWISE_LARGE_BLOCK", "1") == "1"
+        os.environ.get("TORCHINDUCTOR_DYNAMIC_1D_POINTWISE_LARGE_BLOCK", "0") == "1"
     )
 
     # Let Triton contract multiply-adds in Inductor's generated kernels into FMAs.

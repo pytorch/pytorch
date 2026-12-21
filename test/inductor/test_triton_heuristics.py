@@ -735,11 +735,13 @@ class TestTritonHeuristics(TestCase):
         )
 
     @skipUnless(HAS_GPU_AND_TRITON, "requires gpu and triton")
+    @config.patch("triton.dynamic_1d_pointwise_large_block", True)
     def test_dynamic_xnumel_in_inductor_meta(self):
         x = torch.randn(8, 64, device=GPU_TYPE)
         for dynamic in (False, True):
             _, codes = run_and_get_code(torch.compile(torch.sin, dynamic=dynamic), x)
-            self.assertEqual("'dynamic_xnumel': True" in "\n".join(codes), dynamic)
+            expected = dynamic and GPU_TYPE == "cuda" and torch.version.hip is None
+            self.assertEqual("'dynamic_xnumel': True" in "\n".join(codes), expected)
 
     def test_native_matmul_config_block_numel_limit(self):
         device = DeviceProperties(

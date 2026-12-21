@@ -5481,7 +5481,6 @@ def pointwise(
         len(size_hints) == 1
         and inductor_meta.get("dynamic_xnumel")
         and triton_meta["device"].type == "cuda"
-        and torch.version.hip is None
     ):
         # A dynamic xnumel's hint is one sample size, often a small warmup batch.
         # Use the block of a large xnumel, up to the xnumel's upper bound.
