@@ -22,7 +22,6 @@ from torch.testing._internal.common_device_type import (
     dtypes,
     instantiate_device_type_tests,
     onlyAccelerator,
-    skipXPUIf,
 )
 from torch.testing._internal.common_utils import (
     getRocmVersion,
@@ -45,6 +44,7 @@ from torch.testing._internal.common_utils import (
     TEST_WITH_TSAN,
     TestCase,
 )
+from torch.testing._internal.common_xpu import Xe2_Or_Later
 
 
 # load_tests from common_utils is used to automatically filter tests for
@@ -57,6 +57,12 @@ MAX_WAITING_TIME_IN_SECONDS = 30
 
 TEST_CUDA_IPC = (
     torch.cuda.is_available()
+    and sys.platform != "darwin"
+    and sys.platform != "win32"
+    and not IS_JETSON
+)
+TEST_XPU_IPC = (
+    Xe2_Or_Later
     and sys.platform != "darwin"
     and sys.platform != "win32"
     and not IS_JETSON
@@ -578,17 +584,14 @@ class TestMultiprocessingDevice(_MultiprocessingTestMixin, TestCase):
             return mp
         return mp.get_context("spawn")
 
-    @skipXPUIf(True, "https://github.com/intel/torch-xpu-ops/issues/4000")
     def test_simple_sharing(self, device):
         ctx = self._get_ctx(device)
         self._test_sharing(ctx, device, torch.float)
 
-    @skipXPUIf(IS_WINDOWS, "https://github.com/intel/torch-xpu-ops/issues/4068")
     @dtypes(torch.float32, torch.int64)
     def test_empty_tensor_sharing(self, device, dtype):
         self._test_empty_tensor_sharing(dtype, torch.device(device))
 
-    @skipXPUIf(True, "https://github.com/intel/torch-xpu-ops/issues/4000")
     @unittest.skipIf(
         TEST_WITH_ASAN,
         "non-deterministically hangs with ASAN "
@@ -604,17 +607,14 @@ class TestMultiprocessingDevice(_MultiprocessingTestMixin, TestCase):
             )
             self._test_autograd_sharing(var, ctx)
 
-    @skipXPUIf(True, "https://github.com/intel/torch-xpu-ops/issues/4000")
     def test_parameter_sharing(self, device):
         ctx = self._get_ctx(device)
         param = Parameter(torch.arange(1.0, 26, device=device).view(5, 5))
         self._test_autograd_sharing(param, ctx, is_parameter=True)
 
-    @skipXPUIf(True, "https://github.com/intel/torch-xpu-ops/issues/5219")
     def test_integer_parameter_serialization(self, device):
         self._test_integer_parameter_serialization(device=device)
 
-    @skipXPUIf(True, "https://github.com/intel/torch-xpu-ops/issues/5219")
     # See https://github.com/pytorch/pytorch/issues/14997
     @unittest.skipIf(TEST_WITH_ASAN, "non-deterministically hangs with ASAN")
     def test_leaf_variable_sharing(self, device):
@@ -909,6 +909,8 @@ class TestMultiprocessingCUDA(_MultiprocessingTestMixin, TestCase):
     TEST_WITH_TSAN,
     "TSAN is not fork-safe since we're forking in a multi-threaded environment",
 )
+@unittest.skipIf(not TEST_CUDA_IPC, "CUDA IPC not available")
+@unittest.skipIf(not TEST_XPU_IPC, "XPU IPC not available")
 class TestMultiprocessingAccelerator(_MultiprocessingTestMixin, TestCase):
     hw_classification = HardwareClassification.ACCELERATOR
 
@@ -1333,7 +1335,7 @@ class TestMultiprocessingAccelerator(_MultiprocessingTestMixin, TestCase):
 
 
 instantiate_device_type_tests(
-    TestMultiprocessingAccelerator, globals(), except_for="cpu"
+    TestMultiprocessingAccelerator, globals(), except_for="cpu", allow_xpu=True
 )
 
 
