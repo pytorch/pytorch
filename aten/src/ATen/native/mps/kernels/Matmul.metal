@@ -74,42 +74,58 @@ INSTANTIATE_MATMUL_SIMD_DTYPE(half);
 INSTANTIATE_MATMUL_SIMD_DTYPE(bfloat);
 
 #if C10_METAL_HAS_MPP
-template <typename T, int BM, bool TA, bool TB>
-[[max_total_threads_per_threadgroup(
-    matmul_simdgroups(BM, kMatmulTileN) * simdgroup_size)]]
-kernel void matmul_mpp(
-    device const T* a [[buffer(0)]],
-    device const T* b [[buffer(1)]],
-    device T* out [[buffer(2)]],
-    constant MatmulParams<uint64_t>& params [[buffer(3)]],
-    uint2 tgid [[threadgroup_position_in_grid]]) {
-  auto tile = matmul_tile<T, BM>(a, b, out, params, tgid);
-  matmul_mpp_gemm<T, BM, kMatmulTileN, TA, TB>(tile, params);
-}
+#define INSTANTIATE_MPP_GEMM_STEPPED(DT, TA, TB, TM, TN, KC)               \
+  template [[host_name("mpp_gemm_stepped_" #DT "_" #TA #TB "_" #TM "_" #TN \
+                       "_" #KC)]] kernel void                              \
+  mpp_gemm_stepped<DT, TA, TB, TM, TN, KC>(                                \
+      device const DT*,                                                    \
+      device const DT*,                                                    \
+      device DT*,                                                          \
+      device float*,                                                       \
+      constant MppGemmParams&,                                             \
+      device const DT*,                                                    \
+      threadgroup float*,                                                  \
+      uint3,                                                               \
+      ushort,                                                              \
+      ushort);
 
-#define INSTANTIATE_MATMUL_MPP(T, BM, TA, TB, LAYOUT)                        \
-  template [[host_name("matmul_mpp_" #LAYOUT "_" #T "_bm" #BM)]] kernel void \
-  matmul_mpp<T, BM, TA, TB>(                                                 \
-      device const T*,                                                       \
-      device const T*,                                                       \
-      device T*,                                                             \
-      constant MatmulParams<uint64_t>&,                                      \
-      uint2)
+#define INSTANTIATE_MPP_GEMM_REDUCE(DT)                      \
+  template [[host_name("mpp_gemm_reduce_" #DT)]] kernel void \
+  mpp_gemm_reduce<DT>(                                       \
+      device const float*,                                   \
+      device DT*,                                            \
+      constant MppGemmParams&,                               \
+      device const DT*,                                      \
+      uint3);
 
-#define INSTANTIATE_MATMUL_MPP_BM(T, BM)           \
-  INSTANTIATE_MATMUL_MPP(T, BM, false, false, nn); \
-  INSTANTIATE_MATMUL_MPP(T, BM, false, true, nt);  \
-  INSTANTIATE_MATMUL_MPP(T, BM, true, false, tn);  \
-  INSTANTIATE_MATMUL_MPP(T, BM, true, true, tt)
+#define INSTANTIATE_MPP_GEMM_STEPPED_LAYOUTS(DT, TM, TN, KC) \
+  INSTANTIATE_MPP_GEMM_STEPPED(DT, 0, 0, TM, TN, KC)         \
+  INSTANTIATE_MPP_GEMM_STEPPED(DT, 0, 1, TM, TN, KC)         \
+  INSTANTIATE_MPP_GEMM_STEPPED(DT, 1, 0, TM, TN, KC)         \
+  INSTANTIATE_MPP_GEMM_STEPPED(DT, 1, 1, TM, TN, KC)
 
-#define INSTANTIATE_MATMUL_MPP_DTYPE(T) \
-  INSTANTIATE_MATMUL_MPP_BM(T, 16);     \
-  INSTANTIATE_MATMUL_MPP_BM(T, 32);     \
-  INSTANTIATE_MATMUL_MPP_BM(T, 64)
+// matmul2d fixes TM and TN at compile time. Staging an input in registers
+// also requires a fixed KC. For N <= 8, select_thin_gemm can grow the block
+// to 32 rows only when A is transposed.
+#define INSTANTIATE_MPP_GEMM_TILES(DT, KC)             \
+  INSTANTIATE_MPP_GEMM_STEPPED_LAYOUTS(DT, 8, 16, KC)  \
+  INSTANTIATE_MPP_GEMM_STEPPED_LAYOUTS(DT, 16, 8, KC)  \
+  INSTANTIATE_MPP_GEMM_STEPPED_LAYOUTS(DT, 16, 16, KC) \
+  INSTANTIATE_MPP_GEMM_STEPPED_LAYOUTS(DT, 16, 32, KC) \
+  INSTANTIATE_MPP_GEMM_STEPPED_LAYOUTS(DT, 32, 16, KC) \
+  INSTANTIATE_MPP_GEMM_STEPPED_LAYOUTS(DT, 32, 32, KC) \
+  INSTANTIATE_MPP_GEMM_STEPPED(DT, 1, 0, 32, 8, KC)    \
+  INSTANTIATE_MPP_GEMM_STEPPED(DT, 1, 1, 32, 8, KC)
 
-INSTANTIATE_MATMUL_MPP_DTYPE(float);
-INSTANTIATE_MATMUL_MPP_DTYPE(half);
-INSTANTIATE_MATMUL_MPP_DTYPE(bfloat);
+INSTANTIATE_MPP_GEMM_TILES(float, 32)
+INSTANTIATE_MPP_GEMM_TILES(half, 32)
+INSTANTIATE_MPP_GEMM_TILES(half, 64)
+INSTANTIATE_MPP_GEMM_TILES(bfloat, 32)
+INSTANTIATE_MPP_GEMM_TILES(bfloat, 64)
+
+INSTANTIATE_MPP_GEMM_REDUCE(float)
+INSTANTIATE_MPP_GEMM_REDUCE(half)
+INSTANTIATE_MPP_GEMM_REDUCE(bfloat)
 #endif
 
 template <typename T1, typename T2, typename TA>
