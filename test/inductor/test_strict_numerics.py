@@ -1627,6 +1627,17 @@ def _scalar_opmath_inputs(dtype, device):
 
 STRICT_CASES += [
     Case(
+        "mv_computed_matrix_layout",
+        lambda p, a, b, v: torch.mv(b + a, v),
+        lambda p: (
+            torch.randn(19, 37, device=p.device, dtype=p.dtype),
+            torch.randn(37, 19, device=p.device, dtype=p.dtype).t(),
+            torch.randn(37, device=p.device, dtype=p.dtype),
+        ),
+        dtypes=(torch.float32, torch.float64),
+        grid={"numerics": STRICT_MODES},
+    ),
+    Case(
         "special_function_boundaries",
         _special_op,
         _special_boundary_inputs,
@@ -4880,8 +4891,6 @@ SWEEP_XFAIL = frozenset(
         ("addcdiv", "float64", "backward"),
         ("addcmul", "float32", "backward"),
         ("addcmul", "float64", "backward"),
-        ("addr", "float32", "backward"),
-        ("addr", "float64", "backward"),
         ("atan2", "float32", "backward"),
         ("atan2", "float64", "backward"),
         ("clamp_max", "float32", "backward"),
