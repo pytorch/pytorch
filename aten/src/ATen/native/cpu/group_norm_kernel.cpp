@@ -3,6 +3,7 @@
 
 #include <algorithm>
 #include <array>
+#include <cmath>
 #include <numeric>
 
 #include <ATen/Dispatch.h>
@@ -701,7 +702,10 @@ void GroupNormInputBackward(
         ds_val += ds_ptr[j] * gamma_v;
         db_val += db_ptr[j] * gamma_v;
       }
-      const opmath_t c2 = (db_val * opmath_t(mean[i]) - ds_val) *
+      // Match native_group_norm_backward decomposition's torch.addcmul(-ds_val,
+      // db_val, mean) in torch/_decomp/decompositions.py (only c2 uses addcmul;
+      // c3 and dX are separate ops there).
+      const opmath_t c2 = std::fma(db_val, opmath_t(mean[i]), -ds_val) *
           opmath_t(rstd[i]) * opmath_t(rstd[i]) * opmath_t(rstd[i]) * s;
       const opmath_t c3 =
           -c2 * opmath_t(mean[i]) - db_val * opmath_t(rstd[i]) * s;
@@ -1451,7 +1455,10 @@ void GroupNormBackwardKernelImplChannelsLastInternal(
         if (dX_data) {
           T* dX_ptr = dX_data + n * HxW * C + g * D;
           const PT* rstd_ptr = rstd_data + i;
-          const opmath_t c2 = (db_gamma * opmath_t(mean_data[i]) - ds_gamma) *
+          // Match native_group_norm_backward decomposition's torch.addcmul in
+          // torch/_decomp/decompositions.py (only c2 uses addcmul).
+          const opmath_t c2 =
+              std::fma(db_gamma, opmath_t(mean_data[i]), -ds_gamma) *
               opmath_t(rstd_data[i]) * opmath_t(rstd_data[i]) *
               opmath_t(rstd_data[i]) * s;
           const opmath_t c3 = -c2 * opmath_t(mean_data[i]) -
@@ -1535,7 +1542,9 @@ void GroupNormBackwardKernelImplChannelsLastInternal(
             opmath_t ds_val = tmp_buffer_data[n * 2 * G + 2 * g];
             opmath_t db_val = tmp_buffer_data[n * 2 * G + 2 * g + 1];
 
-            const opmath_t c2 = (db_val * opmath_t(*mean_ptr) - ds_val) *
+            // Match native_group_norm_backward decomposition's torch.addcmul in
+            // torch/_decomp/decompositions.py (only c2 uses addcmul).
+            const opmath_t c2 = std::fma(db_val, opmath_t(*mean_ptr), -ds_val) *
                 opmath_t(*rstd_ptr) * opmath_t(*rstd_ptr) *
                 opmath_t(*rstd_ptr) * s;
             const opmath_t c3 =

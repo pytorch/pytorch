@@ -1,4 +1,5 @@
 #include <ATen/ATen.h>
+#include <ATen/DeviceIPC.h>
 #include <ATen/core/TensorBody.h>
 #include <ATen/cuda/CUDAConfig.h>
 #include <ATen/detail/CUDAHooksInterface.h>
@@ -10,16 +11,22 @@
 #include <c10/cuda/CUDAGuard.h>
 #include <c10/util/Exception.h>
 #include <c10/util/Logging.h>
+#include <c10/util/ScopeExit.h>
 #include <c10/util/UniqueVoidPtr.h>
 #include <pybind11/pytypes.h>
+#include <torch/csrc/Dtype.h>
 #include <torch/csrc/utils/python_arg_parser.h>
 #include <unordered_set>
 
 #if AT_CUDNN_ENABLED()
 
 #endif
+#include <ATen/TunableOpExecution.h>
+#include <ATen/cuda/CUDAContext.h>
+#include <ATen/cuda/CUDAEvent.h>
 #include <ATen/cuda/CUDAGeneratorImpl.h>
 #include <ATen/cuda/CachingHostAllocator.h>
+#include <ATen/cuda/EmptyTensor.h>
 #include <ATen/cuda/Sleep.h>
 #include <ATen/cuda/detail/CUDAHooks.h>
 #include <ATen/cuda/jiterator.h>
@@ -35,7 +42,6 @@
 #endif
 #include <c10/util/irange.h>
 
-#include <torch/csrc/CudaIPCTypes.h>
 #include <torch/csrc/Generator.h>
 #include <torch/csrc/PyInterpreter.h>
 #include <torch/csrc/cuda/CUDAPluggableAllocator.h>
@@ -225,6 +231,67 @@ PyObject* THCPModule_getDefaultStream_wrap(
       THPUtils_packInt64(static_cast<int64_t>(stream.device_type())));
   return output_tuple;
   END_HANDLE_TH_ERRORS
+}
+
+namespace {
+// While this thread is inside a borrow scope (_cuda_borrowBegin), its
+// allocations on the tree's stream made with borrowing on (borrow_depth > 0)
+// are routed to the tree's pool without growing it. Everything else allocates
+// normally.
+thread_local int borrow_depth = 0;
+
+struct BorrowOn {
+  BorrowOn() {
+    ++borrow_depth;
+  }
+  ~BorrowOn() {
+    --borrow_depth;
+  }
+};
+
+c10::SmallVector<int64_t, 8> unwrap_int_tuple(PyObject* obj) {
+  TORCH_CHECK(PyTuple_CheckExact(obj), "expected a tuple");
+  const auto len = PyTuple_GET_SIZE(obj);
+  c10::SmallVector<int64_t, 8> ret;
+  ret.reserve(len);
+  for (Py_ssize_t i = 0; i < len; ++i) {
+    const auto value = PyLong_AsLongLong(PyTuple_GET_ITEM(obj, i));
+    TORCH_CHECK(value != -1 || !PyErr_Occurred(), "expected ints");
+    ret.push_back(value);
+  }
+  return ret;
+}
+} // namespace
+
+// empty_strided_cuda(size, stride, dtype) for an intermediate buffer of an
+// Inductor graph that borrows.
+PyObject* THCPModule_borrowEmptyStrided(
+    PyObject* self,
+    PyObject* const* args,
+    Py_ssize_t nargs) {
+  HANDLE_TH_ERRORS
+  TORCH_CHECK(nargs == 3, "expected (size, stride, dtype)");
+  const auto size = unwrap_int_tuple(args[0]);
+  const auto stride = unwrap_int_tuple(args[1]);
+  TORCH_CHECK(THPDtype_Check(args[2]), "expected a dtype");
+  const auto dtype = reinterpret_cast<THPDtype*>(args[2])->scalar_type;
+  const BorrowOn on;
+  return THPVariable_Wrap(at::Tensor(at::detail::empty_strided_cuda(
+      size, stride, dtype, c10::DeviceType::CUDA)));
+  END_HANDLE_TH_ERRORS
+}
+
+// __enter__ and __exit__ of the context manager Inductor-generated code enters
+// around an op call whose outputs are intermediates, so everything the op
+// allocates borrows. They take and ignore any arguments.
+PyObject* THCPModule_borrowEnter(PyObject* self, PyObject* args) {
+  ++borrow_depth;
+  Py_RETURN_NONE;
+}
+
+PyObject* THCPModule_borrowExit(PyObject* self, PyObject* args) {
+  --borrow_depth;
+  Py_RETURN_NONE;
 }
 
 PyObject* THCPModule_setStream_wrap(
@@ -497,7 +564,7 @@ PyObject* THCPModule_cudaSynchronize(PyObject* _unused, PyObject* noargs) {
 
 PyObject* THCPModule_cudaIPCCollect(PyObject* _unused, PyObject* noargs) {
   HANDLE_TH_ERRORS
-  torch::CudaIPCCollect();
+  at::detail::IPCCollect();
   Py_RETURN_NONE;
   END_HANDLE_TH_ERRORS
 }
@@ -1692,15 +1759,23 @@ static void registerCudaPluggableAllocator(PyObject* module) {
 
   m.def(
       "_cuda_beginAllocateCurrentThreadToPool",
-      [](c10::DeviceIndex device, at::cuda::MempoolId_t mempool_id) {
+      [](c10::DeviceIndex device,
+         at::cuda::MempoolId_t mempool_id,
+         bool no_grow) {
         auto tid = std::this_thread::get_id();
 
         c10::cuda::CUDACachingAllocator::beginAllocateToPool(
-            device, mempool_id, [=](cudaStream_t) {
+            device,
+            mempool_id,
+            [=](cudaStream_t) {
               auto current_tid = std::this_thread::get_id();
               return current_tid == tid;
-            });
-      });
+            },
+            no_grow);
+      },
+      py::arg("device"),
+      py::arg("mempool_id"),
+      py::arg("no_grow") = false);
 
   m.def(
       "_cuda_endAllocateToPool",
@@ -1734,7 +1809,8 @@ static void registerCudaPluggableAllocator(PyObject* module) {
       "_cuda_checkPoolLiveAllocations",
       [](c10::DeviceIndex device,
          at::cuda::MempoolId_t mempool_id,
-         const py::set& expected_live_allocations) {
+         const py::set& expected_live_allocations,
+         bool include_in_flight) {
         std::unordered_set<void*> allocations;
         allocations.reserve(expected_live_allocations.size());
         for (auto& elem : expected_live_allocations) {
@@ -1742,8 +1818,12 @@ static void registerCudaPluggableAllocator(PyObject* module) {
           allocations.insert(reinterpret_cast<void*>(py::cast<size_t>(elem)));
         }
         return c10::cuda::CUDACachingAllocator::checkPoolLiveAllocations(
-            device, mempool_id, allocations);
-      });
+            device, mempool_id, allocations, include_in_flight);
+      },
+      py::arg("device"),
+      py::arg("mempool_id"),
+      py::arg("expected_live_allocations"),
+      py::arg("include_in_flight") = false);
 
   m.def(
       "_cuda_setCheckpointPoolState",
@@ -1797,6 +1877,185 @@ static void registerCudaPluggableAllocator(PyObject* module) {
         }
 
         addStorageDeleterFns(storages_to_add_deleters_to, delta);
+      });
+
+  // Batched liveness for torch._inductor.cudagraph_trees._sync_pool_view.
+  // `entries` is a list of (outputs_weakrefs, index, data_ptr, cached_outputs,
+  // liveness_check_state) tuples. Applies StorageWeakRefWrapper.expired(),
+  // including the cached-output check_refcount and its stale-grad_fn detach,
+  // to each outputs_weakrefs[index]. A detach can free outputs checked earlier
+  // in the pass, so like the tree's own sweeps this rescans while one happened.
+  // Returns (dead, slow): indices of dead entries, and of entries in an
+  // unexpected state, which the caller checks in Python.
+  m.def("_cuda_cudagraphDeadOutputs", [](const py::list& entries) {
+    static PyObject* extra_ref_check_s =
+        PyUnicode_InternFromString("extra_ref_check");
+    static PyObject* ref_s = PyUnicode_InternFromString("ref");
+    static PyObject* cdata_s = PyUnicode_InternFromString("cdata");
+    static PyObject* detached_s = PyUnicode_InternFromString("detached");
+    const Py_ssize_t n = PyList_GET_SIZE(entries.ptr());
+    std::vector<char> verdict(n, 0); // 0 live, 1 dead, 2 slow
+    for (Py_ssize_t pass = 0; pass <= n; ++pass) {
+      bool detached = false;
+      for (Py_ssize_t k = 0; k < n; ++k) {
+        if (verdict[k] != 0) {
+          continue; // dead stays dead; slow is decided by the caller
+        }
+        PyObject* entry = PyList_GET_ITEM(entries.ptr(), k);
+        PyObject* weakrefs = PyTuple_GET_ITEM(entry, 0);
+        const Py_ssize_t i = PyLong_AsSsize_t(PyTuple_GET_ITEM(entry, 1));
+        if (i < 0 || i >= PyList_GET_SIZE(weakrefs)) {
+          verdict[k] = 2;
+          continue;
+        }
+        PyObject* wrapper = PyList_GET_ITEM(weakrefs, i);
+        if (wrapper == Py_None) {
+          verdict[k] = 1;
+          continue;
+        }
+        auto extra = py::reinterpret_steal<py::object>(
+            PyObject_GetAttr(wrapper, extra_ref_check_s));
+        auto ref =
+            py::reinterpret_steal<py::object>(PyObject_GetAttr(wrapper, ref_s));
+        if (!extra || !ref) {
+          throw py::error_already_set();
+        }
+        auto cdata = py::reinterpret_steal<py::object>(
+            PyObject_GetAttr(ref.ptr(), cdata_s));
+        if (!cdata) {
+          throw py::error_already_set();
+        }
+        auto* storage =
+            // NOLINTNEXTLINE(performance-no-int-to-ptr)
+            static_cast<c10::StorageImpl*>(PyLong_AsVoidPtr(cdata.ptr()));
+        if (extra.ptr() == Py_None) {
+          if (c10::raw::intrusive_ptr::use_count(storage) == 0) {
+            verdict[k] = 1;
+          }
+          continue;
+        }
+        PyObject* cached_outputs = PyTuple_GET_ITEM(entry, 3);
+        if (i >= PyList_GET_SIZE(cached_outputs)) {
+          verdict[k] = 2;
+          continue;
+        }
+        PyObject* cached = PyList_GET_ITEM(cached_outputs, i);
+        if (!THPVariable_Check(cached)) {
+          verdict[k] = 2;
+          continue;
+        }
+        const at::Tensor& tensor = THPVariable_Unpack(cached);
+        // Held only by cached_outputs: sys.getrefcount() == 2 in
+        // check_refcount.
+        const bool cache_only = Py_REFCNT(cached) == 1;
+        if (cache_only && tensor.use_count() == 1 && tensor.grad_fn()) {
+          // check_refcount: no one else holds the tensor, so drop the stale
+          // grad_fn, which may pin other outputs through its SavedVariables.
+          tensor.detach_();
+          PyObject* state = PyTuple_GET_ITEM(entry, 4);
+          if (PyObject_SetAttr(state, detached_s, Py_True) != 0) {
+            throw py::error_already_set();
+          }
+          detached = true;
+        }
+        if (tensor.use_count() > 1 || !cache_only) {
+          continue; // live
+        }
+        const size_t storage_uses = c10::raw::intrusive_ptr::use_count(storage);
+        if (storage_uses < 2) {
+          verdict[k] = 2;
+        } else if (storage_uses == 2) {
+          verdict[k] = 1;
+        }
+      }
+      if (!detached) {
+        break;
+      }
+    }
+    py::list dead;
+    py::list slow;
+    for (Py_ssize_t k = 0; k < n; ++k) {
+      if (verdict[k] == 1) {
+        dead.append(k);
+      } else if (verdict[k] == 2) {
+        slow.append(k);
+      }
+    }
+    return py::make_tuple(dead, slow);
+  });
+
+  // Starts a borrow scope on this thread: while borrowing is on, its
+  // allocations on the tree's stream take the tree's pool's free blocks, and
+  // one that finds none is allocated normally (beginAllocateToPool with
+  // no_grow). The pool's blocks were allocated on the tree's stream, so only
+  // regions running on it can borrow. Returns false, doing nothing, if the
+  // current stream isn't the tree's or allocations are already routed to the
+  // pool.
+  m.def(
+      "_cuda_borrowBegin",
+      [](c10::DeviceIndex device,
+         at::cuda::MempoolId_t pool,
+         uintptr_t tree_stream_ptr) {
+        // NOLINTNEXTLINE(performance-no-int-to-ptr)
+        const auto stream = reinterpret_cast<cudaStream_t>(tree_stream_ptr);
+        if (at::cuda::getCurrentCUDAStream(device).stream() != stream) {
+          return false;
+        }
+        // With TORCH_CUBLAS_WORKSPACE_CACHE, cuBLAS keeps its workspaces per
+        // (handle, stream) for good; create them outside the borrow so a
+        // borrowed op can't be their first user.
+        if (at::cuda::isCUDABlasWorkspaceCachingEnabled()) {
+          at::cuda::getCurrentCUDABlasHandle();
+          at::cuda::getCUDABlasLtWorkspace();
+        }
+        const auto tid = std::this_thread::get_id();
+        try {
+          c10::cuda::CUDACachingAllocator::beginAllocateToPool(
+              device,
+              pool,
+              [stream, tid](cudaStream_t target) {
+                return target == stream && borrow_depth > 0 &&
+                    std::this_thread::get_id() == tid;
+              },
+              /*no_grow=*/true);
+        } catch (const c10::Error&) {
+          // Allocations are already routed to the pool: don't borrow.
+          return false;
+        }
+        return true;
+      });
+
+  // Ends the borrow scope _cuda_borrowBegin started. Given the data ptrs of
+  // the blocks the pool should hold, also returns whether its allocated blocks
+  // are exactly those, i.e. nothing allocated inside outlived the scope.
+  m.def(
+      "_cuda_borrowEnd",
+      [](c10::DeviceIndex device,
+         at::cuda::MempoolId_t pool,
+         uintptr_t tree_stream_ptr,
+         const py::object& expected_live) {
+        auto release = c10::make_scope_exit([&]() {
+          c10::cuda::CUDACachingAllocator::releasePool(device, pool);
+        });
+        c10::cuda::CUDACachingAllocator::endAllocateToPool(device, pool);
+        if (expected_live.is_none()) {
+          return true;
+        }
+        std::unordered_set<void*> expected;
+        for (auto& ptr : expected_live.cast<py::set>()) {
+          // NOLINTNEXTLINE(performance-no-int-to-ptr)
+          expected.insert(reinterpret_cast<void*>(py::cast<size_t>(ptr)));
+        }
+        if (c10::cuda::CUDACachingAllocator::checkPoolLiveAllocations(
+                device, pool, expected, /*include_in_flight=*/true)) {
+          return true;
+        }
+        // A cuBLAS workspace an op first cached inside the scope is borrowed.
+        at::cuda::clearCublasWorkspacesForStream(
+            // NOLINTNEXTLINE(performance-no-int-to-ptr)
+            reinterpret_cast<cudaStream_t>(tree_stream_ptr));
+        return c10::cuda::CUDACachingAllocator::checkPoolLiveAllocations(
+            device, pool, expected, /*include_in_flight=*/true);
       });
 }
 
@@ -1989,6 +2248,18 @@ PyObject* THCPModule_cuda_tunableop_enable(PyObject* _unused, PyObject* arg) {
   at::cuda::tunable::getTuningContext()->EnableTunableOp(
       THPUtils_unpackBool(arg));
   Py_RETURN_NONE;
+  END_HANDLE_TH_ERRORS
+}
+
+static PyObject* THCPModule_cuda_tunableop_is_managed(
+    PyObject* /* self */,
+    PyObject* /* noarg */) {
+  HANDLE_TH_ERRORS
+  if (at::IsManagedTunableOp()) {
+    Py_RETURN_TRUE;
+  } else {
+    Py_RETURN_FALSE;
+  }
   END_HANDLE_TH_ERRORS
 }
 
@@ -2344,6 +2615,11 @@ PyObject* THCPModule_cuda_tunableop_read_file(
   bool success = false;
   if (!PyArg_ParseTuple(args, "|O", &str)) {
   }
+  if (at::IsManagedTunableOp()) {
+    TORCH_WARN_ONCE(
+        "torch.cuda.tunable.read_file has no effect on managed calls; "
+        "they use the table bound to each call.");
+  }
   if (str) {
     TORCH_CHECK(
         THPUtils_checkString(str),
@@ -2637,6 +2913,12 @@ static struct PyMethodDef _THCPModule_methods[] = {
      castPyCFunctionWithKeywords(THCPModule_setStream_wrap),
      METH_VARARGS | METH_KEYWORDS,
      nullptr},
+    {"_cuda_borrowEmptyStrided",
+     castPyCFunctionFast(THCPModule_borrowEmptyStrided),
+     METH_FASTCALL,
+     nullptr},
+    {"_cuda_borrowEnter", THCPModule_borrowEnter, METH_VARARGS, nullptr},
+    {"_cuda_borrowExit", THCPModule_borrowExit, METH_VARARGS, nullptr},
     {"_cuda_getCompiledVersion",
      THCPModule_getCompiledVersion,
      METH_NOARGS,
@@ -2757,6 +3039,10 @@ static struct PyMethodDef _THCPModule_methods[] = {
      nullptr},
     {"_cuda_tunableop_is_enabled",
      THCPModule_cuda_tunableop_is_enabled,
+     METH_NOARGS,
+     nullptr},
+    {"_cuda_tunableop_is_managed",
+     THCPModule_cuda_tunableop_is_managed,
      METH_NOARGS,
      nullptr},
     {"_cuda_tunableop_tuning_enable",

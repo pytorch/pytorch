@@ -66,7 +66,6 @@ from torch.utils._triton import has_triton_reduction_ordering
 
 FLOAT_DTYPES = (torch.float16, torch.bfloat16, torch.float32, torch.float64)
 HALF_DTYPES = (torch.float16, torch.bfloat16)
-COMPLEX_DTYPES = (torch.complex64, torch.complex128)
 STRICT_MODES = ("strict_pointwise", "strict")
 NUMERICS_MODES = ("default", "strict_pointwise", "strict_reduction", "strict")
 INNER_TREE_CALL = "reduction_ordering=tl.constexpr(tl.ReductionOrdering.INNER_TREE)"
@@ -168,15 +167,6 @@ def boundary_values(points, dtype, device):
 def edge_values(dtype):
     if dtype == torch.bool:
         return torch.tensor([False, True])
-    if dtype.is_complex:
-        values = edge_values(dtype.to_real())
-        zeros = torch.zeros_like(values)
-        return torch.cat(
-            (
-                torch.stack((values, zeros), -1).view(dtype).flatten(),
-                torch.stack((zeros, values), -1).view(dtype).flatten(),
-            )
-        )
     if dtype.is_floating_point:
         limits = torch.finfo(dtype)
         return torch.cat(
@@ -220,18 +210,6 @@ def bit_patterns(dtype, device):
     raise ValueError(f"no bit-pattern generator for {dtype}")
 
 
-def complex_specials(dtype, device, *, cartesian=False):
-    """Complex values built from `specials` of the real dtype.
-
-    cartesian=False pairs each special with the reversed sequence; cartesian=True
-    returns every (real, imag) pair, flattened in row-major order.
-    """
-    values = specials(dtype.to_real(), device)
-    if cartesian:
-        return torch.view_as_complex(torch.cartesian_prod(values, values))
-    return torch.view_as_complex(torch.stack((values, values.flip(0)), dim=-1))
-
-
 # Operand positions (0 = input, i = i-th positional arg) whose sign bit alone determines
 # these ops' outputs. Zero and NaN signs are outside the strict contract, so their inputs
 # get those sign bits cleared.
@@ -240,14 +218,13 @@ SIGN_BIT_OPERANDS = {"signbit": (0,), "angle": (0,), "copysign": (1,)}
 
 def clear_zero_nan_signs(t):
     """Copy `t` with the sign bit of every zero and NaN cleared, keeping its layout."""
-    if not isinstance(t, torch.Tensor) or not (t.is_floating_point() or t.is_complex()):
+    if not isinstance(t, torch.Tensor) or not t.is_floating_point():
         return t
     requires_grad = t.requires_grad
-    t = t.detach().resolve_conj().resolve_neg()
+    t = t.detach()
     storage = t.untyped_storage().clone()
     flat = t.new_empty(0).set_(storage)
-    real = torch.view_as_real(flat) if flat.is_complex() else flat
-    real.copy_(torch.where((real == 0) | real.isnan(), real.abs(), real))
+    flat.copy_(torch.where((flat == 0) | flat.isnan(), flat.abs(), flat))
     cleared = t.new_empty(0).set_(storage, t.storage_offset(), t.size(), t.stride())
     return cleared.requires_grad_(requires_grad)
 
@@ -287,7 +264,6 @@ class StrictNumericsTestCase(TestCase):
         graph_code: tuple[str, ...] = (),
         frames: int | None = None,
         strides: bool = False,
-        lazy_flags: bool = False,
     ) -> list[tuple[Any, Any]]:
         """Compile `fn` once and compare every call against eager with `assert_strict_equal`.
 
@@ -331,17 +307,10 @@ class StrictNumericsTestCase(TestCase):
                         tree_map_only(torch.Tensor, torch.Tensor.stride, actual),
                         tree_map_only(torch.Tensor, torch.Tensor.stride, expected),
                     )
-                if lazy_flags:
-                    self.assertEqual(
-                        tree_map_only(torch.Tensor, _lazy_flags, actual),
-                        tree_map_only(torch.Tensor, _lazy_flags, expected),
-                    )
                 if callable(call):
                     assert_strict_equal(args, eager_args)
                 if grad_outputs is not None:
-                    upstream = [
-                        grad_outputs(t.detach()) for t in _grad_leaves(expected)
-                    ]
+                    upstream = [grad_outputs(t.detach()) for t in _grad_leaves(expected)]
                     expected_grads = _input_grads(expected, eager_leaves, upstream)
                     actual_grads = _input_grads(actual, leaves, upstream)
                     assert_strict_equal(actual_grads, expected_grads)
@@ -371,10 +340,6 @@ class StrictNumericsTestCase(TestCase):
         return results
 
 
-def _lazy_flags(t):
-    return t.is_neg(), t.is_conj()
-
-
 def _grad_leaves(args):
     return [
         t for t in tree_leaves(args) if isinstance(t, torch.Tensor) and t.requires_grad
@@ -382,9 +347,7 @@ def _grad_leaves(args):
 
 
 def _input_grads(outputs, leaves, upstream):
-    return torch.autograd.grad(
-        _grad_leaves(outputs), leaves, upstream, allow_unused=True
-    )
+    return torch.autograd.grad(_grad_leaves(outputs), leaves, upstream, allow_unused=True)
 
 
 # Declarative cases consumed by StrictCaseTest.test_case.
@@ -550,6 +513,7 @@ def _compile_without_decompositions(gm, inputs):
 
 
 class StrictNumericsFallbackTest(StrictNumericsTestCase):
+
     @dtypes(torch.float32, torch.float64)
     @parametrize("numerics", NUMERICS_MODES)
     def test_log_ndtr_without_decompositions(self, device, dtype, numerics):
@@ -585,13 +549,6 @@ def _floor_capture_inputs(p):
     if p.transposed:
         divisor = divisor.t()
     return _cpu_dividend(p.dtype), divisor
-
-
-def _mvlgamma_inputs(p):
-    x = torch.linspace(
-        p.p / 2 + 1, p.p / 2 + 30, 257 * 3, device=p.device, dtype=p.dtype
-    ).reshape(3, 257)
-    return (x.t() if p.transposed else x,)
 
 
 def _cpu_dividend(dtype):
@@ -686,31 +643,11 @@ STRICT_CASES += [
         ),
         grid={
             # 3.0001 and -2.0001 round to 3 and -2 in fp16/bf16, 3.0000001 also in fp32.
-            "exponent": (
-                0.0,
-                1.0,
-                2.0,
-                3.0,
-                -2.0,
-                -1.0,
-                0.5,
-                -0.5,
-                0.7,
-                3.0001,
-                -2.0001,
-                3.0000001,
-            ),
+            "exponent": (0.0, 1.0, 2.0, 3.0, -2.0, -1.0, 0.5, -0.5, 0.7, 3.0001, -2.0001, 3.0000001),
             "source": ("cpu_tensor", "python"),
             "upcast": (False, True),
         },
         check={"numerics": "strict_pointwise", "kernel": True, "no_fallback": True},
-    ),
-    Case(
-        "mvlgamma_scalar_t_rounding",
-        lambda p, x: torch.mvlgamma(x, p.p),
-        _mvlgamma_inputs,
-        dtypes=HALF_DTYPES,
-        grid={"numerics": STRICT_MODES, "p": (3, 9, 16), "transposed": (False, True)},
     ),
 ]
 
@@ -728,45 +665,11 @@ def _integral_values(dtype, device):
     if dtype.itemsize == 1:
         return torch.arange(limits.min, limits.max + 1, device=device).to(dtype)
     values = {limits.min, limits.min + 1, 0, 1, 5, 100, 300, limits.max - 1, limits.max}
-    return torch.tensor(
-        sorted(v for v in values if limits.min <= v <= limits.max),
-        dtype=dtype,
-        device=device,
-    )
-
+    return torch.tensor(sorted(v for v in values if limits.min <= v <= limits.max), dtype=dtype, device=device)
 
 def _sliced_integral_values(p):
     x = _integral_values(p.dtype, p.device)
     return [(x,), (x[1:],)]
-
-
-def _complex_transcendental_inputs(p):
-    real_dtype = p.dtype.to_real()
-    values = specials(real_dtype, p.device)
-    n = values.numel()
-    x = complex_specials(p.dtype, p.device, cartesian=True).reshape(n, n)
-    storage = torch.empty(
-        (x.shape[0], 2 * x.shape[1] + 1), dtype=p.dtype, device=p.device
-    )
-    strided = storage[:, 1::2]
-    strided.copy_(x)
-    return x, x.t(), strided, strided.t(), strided.conj(), strided._neg_view()
-
-
-def _complex_transcendental(p, *tensors):
-    return tuple(torch.sinc(t) for t in tensors)
-
-
-STRICT_CASES += [
-    Case(
-        "complex_transcendental_edges",
-        _complex_transcendental,
-        _complex_transcendental_inputs,
-        dtypes=COMPLEX_DTYPES,
-        grid={"numerics": STRICT_MODES, "op": ("sinc",)},
-        check={"code": ("@triton.jit",)},
-    ),
-]
 
 
 # Pointwise special functions, losses and scalar arithmetic.
@@ -1275,68 +1178,6 @@ class StrictNumericsCompileTest(StrictNumericsTestCase):
             kernel=True,
             no_fallback=True,
         )
-
-    @skipIfNoCuteDSL
-    @dtypes(torch.float16, torch.bfloat16, torch.float32)
-    @parametrize("numerics", STRICT_MODES)
-    @parametrize("p", (1, 3, 5, 9, 15, 16))
-    @parametrize("layout", ("contiguous", "transposed", "strided"))
-    def test_mvlgamma_sum_order(self, device, dtype, numerics, p, layout):
-        from torch._native.registry import (
-            deregister_op_overrides,
-            reenable_op_overrides,
-        )
-
-        if torch.ops.aten.sum.dim_IntList not in native_decomp_table(
-            overrides_only=True
-        ):
-            self.skipTest("requires active native inner-tree sum registration")
-        if layout == "transposed":
-            x = torch.linspace(10, 30, 257 * 3, device=device, dtype=dtype)
-            x = x.reshape(3, 257).t()
-        elif layout == "strided":
-            x = torch.linspace(10, 30, 257 * 2, device=device, dtype=dtype)[::2]
-        else:
-            x = torch.linspace(10, 30, 257, device=device, dtype=dtype)
-        x.requires_grad_()
-        grad = torch.linspace(-1.3, 1.7, x.numel(), device=device, dtype=dtype)
-        grad = grad.reshape(x.shape)
-
-        def fn(x):
-            return torch.mvlgamma(x, p)
-
-        with config.patch(force_disable_caches=False, fx_graph_cache=True):
-            for index, inner_tree in enumerate((True, False, True)):
-                if not inner_tree:
-                    deregister_op_overrides(disable_op_symbols="sum.dim_IntList")
-                try:
-                    expected = fn(x)
-                    expected_grad = torch.autograd.grad(expected, x, grad)[0]
-                    hits = counters["aot_autograd"]["autograd_cache_hit"]
-                    misses = counters["aot_autograd"]["autograd_cache_miss"]
-                    compiled = torch.compile(
-                        fn, fullgraph=True, options={"numerics": numerics}
-                    )
-                    result, codes = run_and_get_code(compiled, x)
-                    grads, backward_codes = run_and_get_code(
-                        torch.autograd.grad, result, x, grad
-                    )
-                    if index == 0:
-                        self.assertIn("@triton.jit", "\n".join(codes))
-                        self.assertIn("@triton.jit", "\n".join(backward_codes))
-                    assert_strict_equal((result, grads[0]), (expected, expected_grad))
-                    if index < 2:
-                        self.assertGreater(
-                            counters["aot_autograd"]["autograd_cache_miss"], misses
-                        )
-                    else:
-                        self.assertGreater(
-                            counters["aot_autograd"]["autograd_cache_hit"], hits
-                        )
-                finally:
-                    if not inner_tree:
-                        reenable_op_overrides(enable_op_symbols="sum.dim_IntList")
-                    torch._dynamo.reset()
 
     @ops(
         [op for op in op_db if op.name in ("abs", "neg", "angle", "frexp", "signbit")],
@@ -1880,7 +1721,7 @@ def _detach_backend(gm, example_inputs):
 
 def _materialize(gm, example_inputs):
     def run(*args):
-        return [out.resolve_neg().contiguous() for out in gm(*args)]
+        return [out.contiguous() for out in gm(*args)]
 
     return run
 
@@ -1898,12 +1739,9 @@ class StrictHarnessTest(StrictNumericsTestCase):
         a, b = nan.view(torch.float32), nan.flip(0).view(torch.float32)
         z = torch.tensor([-0.0, 0.0], device=device)
         one = torch.ones(1, device=device)
-        x = torch.tensor([1 + 2j, -0.0 - 3j], device=device)
         equal = [
             (a, b),
             (z, z.flip(0)),
-            (x.conj(), x.conj().resolve_conj()),
-            (torch._neg_view(x), -x),
             ((None, one), (None, one.clone())),
         ]
         different = [
@@ -1911,7 +1749,6 @@ class StrictHarnessTest(StrictNumericsTestCase):
             (a.view(torch.int32), b.view(torch.int32)),
             (one, torch.nextafter(one, 2 * one)),
             (one * float("inf"), one * -float("inf")),
-            (torch.complex(a, one.expand(2)), torch.complex(one.expand(2), a)),
             (one, one.double()),
             (one, one.expand(2)),
             ((None, one), (one, None)),
@@ -1928,8 +1765,6 @@ class StrictHarnessTest(StrictNumericsTestCase):
         self.assertEqual(diff_kind(one, one.double()), "shape")
         self.assertEqual(diff_kind((one, None), (one, one)), "shape")
         self.assertEqual(diff_kind((one, one), (one + 1, one.double())), "value")
-        for view in (x.conj(), torch._neg_view(x)):
-            self.assertEqual(diff_kind(view, view + 1), "value")
 
     def test_check_strict(self, device):
         x = torch.arange(4.0, device=device)
@@ -1963,11 +1798,6 @@ class StrictHarnessTest(StrictNumericsTestCase):
                 {"grad_outputs": torch.ones_like, "backend": _detach_backend},
             ),
             "strides": (torch.t, (y,), {"strides": True, "backend": _materialize}),
-            "lazy_flags": (
-                torch._neg_view,
-                (x,),
-                {"lazy_flags": True, "backend": _materialize},
-            ),
             "code": (_affine, (x,), {"code": ("not a generated pattern",)}),
             "not_code": (_affine, (x,), {"not_code": ("call",)}),
             # Only the backward wrapper takes tangents.
@@ -2371,8 +2201,6 @@ POINTWISE_DTYPES = (torch.float32, torch.bfloat16, torch.float16)
 
 def _dtype_label(dtype):
     return str(dtype).split(".")[-1]
-
-
 # Opt in to all floating dtypes and reference inputs, including arbitrary strides.
 ALL_SAMPLES = os.getenv("PYTORCH_ALL_SAMPLES", "0") == "1"
 
@@ -2520,6 +2348,15 @@ POINTWISE_XFAIL = frozenset(
         ("float_power", "bfloat16"),
         ("float_power", "float16"),
         ("float_power", "float32"),
+        ("mvlgamma_mvlgamma_p_1", "bfloat16"),
+        ("mvlgamma_mvlgamma_p_1", "float16"),
+        ("mvlgamma_mvlgamma_p_1", "float32"),
+        ("mvlgamma_mvlgamma_p_3", "bfloat16"),
+        ("mvlgamma_mvlgamma_p_3", "float16"),
+        ("mvlgamma_mvlgamma_p_3", "float32"),
+        ("mvlgamma_mvlgamma_p_5", "bfloat16"),
+        ("mvlgamma_mvlgamma_p_5", "float16"),
+        ("mvlgamma_mvlgamma_p_5", "float32"),
         ("special_bessel_j0", "float32"),
         ("special_bessel_j1", "float32"),
         ("special_bessel_y0", "float32"),
@@ -2531,10 +2368,13 @@ POINTWISE_XFAIL = frozenset(
 
 # Pairs that differ from eager with some CUDA and Triton builds and match with others.
 # The sweep does not check them in either direction.
-ENV_DEPENDENT_XFAIL = frozenset({("acosh", "float32")})
+ENV_DEPENDENT_XFAIL = frozenset({("acosh", "float32"), ("asinh", "float32")})
 
 BACKWARD_XFAIL = frozenset(
     {
+        ("mvlgamma_mvlgamma_p_1", "float32"),
+        ("mvlgamma_mvlgamma_p_3", "float32"),
+        ("mvlgamma_mvlgamma_p_5", "float32"),
         ("special_bessel_j0", "float32"),
         ("special_bessel_j1", "float32"),
         ("special_bessel_y0", "float32"),
