@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import atexit
 import contextlib
+import copy
 import dataclasses
 import enum
 import functools
@@ -1924,6 +1925,21 @@ class KernelArgs:
         self.inplace_buffers: dict[str, InplacedBuffer | RemovedArg] = {}
         self.sizevars: dict[sympy.Expr, str] = {}
         self.workspace_args: list[WorkspaceArg] = []
+
+    def copy_for_version(self) -> Self:
+        """A copy of these args for one version of a dual kernel whose body was
+        generated once (SIMDKernel.make_version_from_shared_body): adding args to one
+        version does not add them to the other. Each version allocates its own
+        workspaces in the wrapper, so each also gets its own wrapper names for them."""
+        args = copy.copy(self)
+        for name, value in vars(self).items():
+            if isinstance(value, (dict, list)):
+                setattr(args, name, copy.copy(value))
+        args.workspace_args = [
+            dataclasses.replace(arg, outer_name=WorkspaceArg.unique_name())
+            for arg in self.workspace_args
+        ]
+        return args
 
     def __repr__(self) -> str:
         return "KernelArgs({})".format(
