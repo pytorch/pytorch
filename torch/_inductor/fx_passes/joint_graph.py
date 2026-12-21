@@ -26,6 +26,7 @@ from torch._inductor.utils import _device_is_available, get_gpu_type, GPU_TYPES,
 from torch.fx.experimental.symbolic_shapes import (
     guard_or_false,
     guard_or_true,
+    optimization_hint,
     statically_known_true,
     sym_eq,
 )
@@ -1264,6 +1265,22 @@ for to_dtype in (False, True):
     )(div_softmax_pattern)
 
 
+# Limits for multi-index scatter_add in deterministic mode: each index adds a where
+# to the kernel, and each output compares itself with every index of its row. Past
+# 2**18 compares per row, the wheres lose to ATen's sorting scatter_add when unfused.
+# TODO: the cost also grows with the row count, which this cap ignores so the choice
+# stays independent of batch size. Picking per graph needs scheduler fusion visibility.
+_MAX_SCATTER_INDICES = 8
+_MAX_SCATTER_ADD_COMPARES = 2**18
+
+
+def _fits_max_compares(
+    num_indices: int, length: int | torch.SymInt, max_compares: int
+) -> bool:
+    """Whether `num_indices * length` is at most `max_compares` (hinted for SymInt)."""
+    return num_indices == 1 or optimization_hint(num_indices * length) <= max_compares
+
+
 def scatter_upon_const_tensor_extra_check(m: Match) -> bool:
     """Validate device, shape, and non-empty scatter dim for full + scatter rewrites."""
     if not config.optimize_scatter_upon_const_tensor:
@@ -1290,8 +1307,29 @@ def scatter_upon_const_tensor_extra_check(m: Match) -> bool:
     if selector_ft.dim() == 0 or selector_ft.dim() != len(full_shape):
         return False
 
-    # Checked before the sizes below, so a selector this rejects adds no size guard.
-    if not statically_known_true(selector_ft.size(dim) == 1):
+    max_indices = 1
+    max_compares: int | None = None
+    if op is aten.scatter_add.default:
+        # Allow k > 1 only for floating-point scatter_add in deterministic or
+        # batch_invariant mode (GPU atomics vary sum order; integer/bool adds are
+        # already exact in any order).
+        # TODO: rejected multi-index scatter_adds still lower to Inductor's atomics
+        # under config.deterministic or config.batch_invariant alone:
+        # use_scatter_fallback checks only torch.are_deterministic_algorithms_enabled().
+        src_ft = m.kwargs["val"].meta["val"]
+        deterministic = config.deterministic_mode_enabled() or config.batch_invariant
+        if deterministic and src_ft.is_floating_point():
+            max_indices = _MAX_SCATTER_INDICES
+            max_compares = _MAX_SCATTER_ADD_COMPARES
+
+    # Checked before the sizes below, so a selector these reject adds no size guard.
+    num_indices = selector_ft.size(dim)
+    if not (isinstance(num_indices, int) and 1 <= num_indices <= max_indices):
+        return False
+
+    if max_compares is not None and not _fits_max_compares(
+        num_indices, full_shape[dim], max_compares
+    ):
         return False
 
     # With no output element along dim, nothing would check the indices: eager raises
@@ -1330,12 +1368,13 @@ def scatter_upon_const_tensor_extra_check(m: Match) -> bool:
 def scatter_upon_const_tensor(
     match: Match, shape, background_val, dtype, dim, selector, val
 ):
-    """Rewrite full + single-index scatter into a pointwise where in joint graph.
+    """Rewrite full + scatter into pointwise where ops in joint graph.
 
-    Covers all three single-index scatter ops:
+    Covers single-index scatter ops (plus multi-index floating-point scatter_add
+    in deterministic / batch_invariant mode on GPU):
         scatter.value(full(c), dim, idx, v) -> where(idx == arange, v, c)
         scatter.src(full(c), dim, idx, src) -> where(idx == arange, src, c)
-        scatter_add(full(c), dim, idx, src) -> where(idx == arange, c + src, c)
+        scatter_add(full(c), dim, idx, src) -> c + sum_i where(idx_i == arange, src_i, 0)
 
     TODO: for unfused scatter_add, where can be slower than zeros + scatter_add;
     gating per graph needs scheduler fusion info.
@@ -1352,7 +1391,17 @@ def scatter_upon_const_tensor(
         length = shape[dim]
         view_shape = [1] * len(shape)
         view_shape[dim] = length
-        positions = torch.arange(length, device=selector.device, dtype=torch.int64)
+        num_indices = selector.size(dim)
+        # int32 positions for multi-index scatter_add when they fit: every output
+        # compares itself against all of its row's indices, and int64 compares are slower.
+        position_dtype = (
+            torch.int32
+            if op is aten.scatter_add.default
+            and num_indices > 1
+            and statically_known_true(length <= torch.iinfo(torch.int32).max)
+            else torch.int64
+        )
+        positions = torch.arange(length, device=selector.device, dtype=position_dtype)
         positions = positions.view(*view_shape)
         background = torch.full(
             (), background_val, dtype=out_dtype, device=selector.device
@@ -1365,6 +1414,19 @@ def scatter_upon_const_tensor(
         # Gathering selector from positions returns the same values while keeping
         # scatter.src / scatter_add's out-of-bounds error check.
         selector = torch.gather(positions.expand(shape), dim, selector)
+        if op is aten.scatter_add.default and num_indices > 1:
+            # Accumulate from +0.0 and add background only at hit positions, matching
+            # eager's deterministic CUDA grouping `c + ((0 + s0) + s1)` and preserving
+            # `-0.0` fills at unhit positions.
+            zero = torch.zeros((), dtype=out_dtype, device=selector.device)
+            acc = zero
+            any_hit = torch.zeros((), dtype=torch.bool, device=selector.device)
+            for i in range(num_indices):
+                mask = selector.narrow(dim, i, 1) == positions
+                acc = acc + torch.where(mask, val.narrow(dim, i, 1), zero)
+                any_hit = any_hit | mask
+            return torch.where(any_hit, background + acc, background)
+
         scattered = background + val if op is aten.scatter_add.default else val
         return torch.where(selector == positions, scattered, background)
 
