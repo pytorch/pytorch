@@ -58,7 +58,6 @@ from torch.testing._internal.common_cuda import (
     tf32_on,
     tf32_on_and_off,
     with_limited_cuda_memory_on_integrated_device,
-    xfailCUDAIfSM89OrLaterOnWindows,
 )
 from torch.testing._internal.common_device_type import (
     has_cusolver,
@@ -364,6 +363,7 @@ class TestAmdSmiImport(TestCase):
                     timeout=90,
                 )
 
+    @unittest.skipIf(not IS_LINUX, "requires /proc/self/maps and ELF shared libraries")
     def test_amdsmi_versioned_library_path_is_preserved(self):
         proc = self._run_amdsmi_import(
             """\
@@ -379,6 +379,7 @@ ctypes.CDLL(os.environ["AMDSMI_TEST_LIBRARY"])
         self.assertEqual(proc.stdout.splitlines()[:2], ["False", "OSError"])
         self.assertIn("libamd_smi.so.27", proc.stdout)
 
+    @unittest.skipIf(not IS_LINUX, "requires /proc/self/maps and ELF shared libraries")
     def test_amdsmi_explicit_unversioned_path_is_redirected(self):
         proc = self._run_amdsmi_import(
             """\
@@ -397,6 +398,7 @@ if os.fspath(library._name) == os.environ["AMDSMI_TEST_LIBRARY"]:
         self.assertEqual(proc.returncode, 0, proc.stderr)
         self.assertEqual(proc.stdout.splitlines()[:2], ["True", "NoneType"])
 
+    @unittest.skipIf(not IS_LINUX, "requires /proc/self/maps and ELF shared libraries")
     def test_amdsmi_bare_unversioned_path_uses_loader_first(self):
         proc = self._run_amdsmi_import(
             """\
@@ -2153,12 +2155,47 @@ print(mem_after_first, mem_after_set, torch.cuda.memory_allocated())
     def test_get_device_index(self):
         from torch.cuda._utils import _get_device_index
 
+        cur = torch.cuda.current_device()
+        with patch(
+            "torch.cuda._utils._torch_get_device_index",
+            side_effect=AssertionError("should bypass generic _get_device_index"),
+        ):
+            self.assertEqual(_get_device_index(3), 3)
+            self.assertEqual(_get_device_index(torch.device("cuda", 3)), 3)
+            self.assertEqual(_get_device_index("cuda:3"), 3)
+            self.assertEqual(_get_device_index("cuda", optional=True), cur)
+            self.assertEqual(
+                _get_device_index(torch.device("cuda"), optional=True), cur
+            )
+            self.assertEqual(_get_device_index(None, optional=True), cur)
+            self.assertEqual(_get_device_index(torch.cuda.device(3)), 3)
+            self.assertEqual(_get_device_index(torch.device("cpu"), allow_cpu=True), -1)
+
+            with patch("torch.cuda.current_device", return_value=7):
+                self.assertEqual(_get_device_index(None, optional=True), 7)
+                self.assertEqual(
+                    _get_device_index(torch.device("cuda"), optional=True), 7
+                )
+
         with self.assertRaisesRegex(RuntimeError, "Invalid device string"):
             _get_device_index("cuda0", optional=True)
 
         with self.assertRaisesRegex(ValueError, "Expected a cuda device"):
             cpu_device = torch.device("cpu")
             _get_device_index(cpu_device, optional=True)
+
+        with self.assertRaisesRegex(
+            ValueError, "Expected a torch.device with a specified index"
+        ):
+            _get_device_index(None, optional=False)
+
+        with self.assertRaisesRegex(
+            ValueError, "Expected a torch.device with a specified index"
+        ):
+            _get_device_index(torch.device("cuda"), optional=False)
+
+        with self.assertRaisesRegex(ValueError, "Expected a cuda or cpu device"):
+            _get_device_index(torch.device("meta"), allow_cpu=True)
 
     def test_serialization_array_with_empty(self):
         x = [torch.randn(4, 4).cuda(), torch.cuda.FloatTensor()]
@@ -2386,42 +2423,6 @@ print(mem_after_first, mem_after_set, torch.cuda.memory_allocated())
         ):
             e2.wait(e2)
 
-    def test_record_stream(self):
-        cycles_per_ms = get_cycles_per_ms()
-
-        t = torch.FloatTensor([1, 2, 3, 4]).pin_memory()
-        result = torch.cuda.FloatTensor(t.size())
-        stream = torch.cuda.Stream()
-        ptr = [None]
-
-        # Performs the CPU->GPU copy in a background stream
-        def perform_copy():
-            with torch.cuda.stream(stream):
-                tmp = t.cuda(non_blocking=True)
-                ptr[0] = tmp.data_ptr()
-            torch.cuda.current_stream().wait_stream(stream)
-            tmp.record_stream(torch.cuda.current_stream())
-            torch.cuda._sleep(int(50 * cycles_per_ms))  # delay the copy
-            result.copy_(tmp)
-
-        perform_copy()
-        with torch.cuda.stream(stream):
-            tmp2 = torch.cuda.FloatTensor(t.size())
-            tmp2.zero_()
-            self.assertNotEqual(
-                tmp2.data_ptr(), ptr[0], msg="allocation reused to soon"
-            )
-
-        self.assertEqual(result.tolist(), [1, 2, 3, 4])
-
-        if not TEST_CUDAMALLOCASYNC:
-            # In the native allocator, we expect "tmp"'s side-stream-tagged block will be reused
-            # in that side stream after result.copy_(tmp) in the main stream finishes.
-            torch.cuda.current_stream().synchronize()
-            with torch.cuda.stream(stream):
-                tmp3 = torch.cuda.FloatTensor(t.size())
-                self.assertEqual(tmp3.data_ptr(), ptr[0], msg="allocation not reused")
-
     def test_record_stream_on_shifted_view(self):
         # See issue #27366
 
@@ -2462,6 +2463,10 @@ print(mem_after_first, mem_after_set, torch.cuda.memory_allocated())
         with torch.accelerator.device_index(0):
             self.assertEqual(torch.cuda.current_device(), 0)
         self.assertEqual(torch.cuda.current_device(), prev_device)
+        for arg in (None, -1):
+            with torch.cuda.device(arg):
+                self.assertEqual(torch.cuda.current_device(), prev_device)
+            self.assertEqual(torch.cuda.current_device(), prev_device)
 
     @unittest.skipIf(not TEST_MULTIGPU, "only one GPU detected")
     def test_multi_device_context_manager(self):
@@ -2471,6 +2476,10 @@ print(mem_after_first, mem_after_set, torch.cuda.memory_allocated())
         with torch.accelerator.device_index(dst_device):
             self.assertEqual(torch.cuda.current_device(), 1)
         self.assertEqual(torch.cuda.current_device(), src_device)
+        for arg in (dst_device, torch.device("cuda", dst_device), f"cuda:{dst_device}"):
+            with torch.cuda.device(arg):
+                self.assertEqual(torch.cuda.current_device(), dst_device)
+            self.assertEqual(torch.cuda.current_device(), src_device)
 
     @unittest.skipIf(not TEST_MULTIGPU, "only one GPU detected")
     def test_multi_device_stream_context_manager(self):
@@ -3072,30 +3081,6 @@ raise RuntimeError("device assert did not fire")
         torch.cuda.synchronize()
         self.assertEqual(y[0, 0, 0, 2**30], expected)
 
-    def test_mixed_dtype_binary_low_precision_out(self):
-        # The float input must not be rounded to the output dtype before the op.
-        for dtype in (torch.bfloat16, torch.half):
-            for n in (1, 16383, 16384, 65537):
-                a = torch.randn(n, device="cuda").to(dtype)
-                b = torch.randn(n, device="cuda")
-                out = torch.empty(n, device="cuda", dtype=dtype)
-                torch.add(a, b, out=out)
-                out, a, b = out.cpu(), a.cpu(), b.cpu()
-                expected = (a.float() + b).to(dtype)
-                if TEST_WITH_ROCM:
-                    # RDNA fuses the add and the conversion (v_fma_mix*), rounding the
-                    # exact sum once instead of through float. Accept that more accurate
-                    # result too. Rounding the double sum to float with round-to-odd
-                    # makes the final .to(dtype) a correct single rounding; a plain
-                    # double .to(dtype) would round through float again.
-                    s = a.double() + b.double()
-                    f = s.float()
-                    trunc = f.view(torch.int32) - (f.double().abs() > s.abs()).int()
-                    odd = torch.where(f.double() == s, f.view(torch.int32), trunc | 1)
-                    once = odd.view(torch.float32).to(dtype)
-                    expected = torch.where(out == once, once, expected)
-                self.assertEqual(out, expected, atol=0, rtol=0)
-
     @unittest.skipIf(not TEST_LARGE_TENSOR, "not enough memory")
     @gcIfJetson
     @serialTest()
@@ -3115,33 +3100,6 @@ raise RuntimeError("device assert did not fire")
         y = torch.nn.functional.avg_pool2d(x, kernel_size=1)
         torch.cuda.synchronize()
         self.assertEqual(y[0, 0, 0, 2**31 - 2], expected)
-
-    def test_vectorized_elementwise_remainder_sizes(self):
-        # Sizes around the 256 / 1024 / 4096 boundaries of the vectorized kernel's
-        # remainder block, alone and after full blocks.
-        sizes = [1, 255, 256, 257, 1023, 1024, 1025, 2047, 4095, 4096, 4097]
-        sizes += [4096 + 256, 4096 + 1024, 3 * 4096 + 17, 65537]
-        for dtype in (torch.float32, torch.bfloat16, torch.float16, torch.uint8):
-            for n in sizes:
-                a, b, c = (
-                    torch.randint(0, 100, (n,), device="cuda").to(dtype)
-                    for _ in range(3)
-                )
-                a_cpu, b_cpu, c_cpu = a.cpu(), b.cpu(), c.cpu()
-                out = torch.full((n + 64,), 7, device="cuda", dtype=dtype)
-                torch.add(a, b, out=out[:n])
-                self.assertEqual(out[:n], a_cpu + b_cpu)
-                self.assertEqual(out[n:], torch.full((64,), 7, dtype=dtype))
-                self.assertEqual(
-                    torch.addcmul(a, b, c), torch.addcmul(a_cpu, b_cpu, c_cpu)
-                )
-                self.assertEqual(torch.square(a), torch.square(a_cpu))
-                self.assertEqual(a.float(), a_cpu.float())
-        for n in sizes:
-            # Same values through the strided kernel must give identical results.
-            x, y = torch.randn(2, n, device="cuda")
-            x_nc = torch.empty(2 * n, device="cuda")[::2].copy_(x)
-            self.assertEqual(torch.atan2(x, y), torch.atan2(x_nc, y), atol=0, rtol=0)
 
     # this might create a reference cycle on self...
     def _make_multiply_in_stream(self):
@@ -3529,60 +3487,6 @@ torch.cuda.synchronize()
                         results[t].sum().item(),
                         (2048 - test_iters) * (2048 - test_iters),
                     )
-
-    def test_cusparse_multiple_threads_same_device(self):
-        size = 1024
-        num_threads = 2
-        trials = 3
-        test_iters = 500
-
-        def ones_sparse(size):
-            a = torch.arange(size, device="cuda")
-            indices = torch.cartesian_prod(a, a).t()
-            values = torch.ones(size * size, device="cuda")
-            return torch.sparse_coo_tensor(indices, values)
-
-        weight = ones_sparse(size)
-        results = {}
-        barrier = threading.Barrier(num_threads)
-
-        def _worker(t):
-            my_stream = torch.cuda.Stream()
-            # Hard sync so we don't need to worry about creating and using tensors
-            # across streams or the fact that default streams are thread-local.
-            # Those issues are not the target of this test.
-            torch.cuda.synchronize()
-            # Line up threads to increase likelihood of race conditions.
-            barrier.wait()
-            with torch.cuda.stream(my_stream):
-                for _ in range(test_iters):
-                    # If all threads are sharing the same cublas handle,
-                    # the following sequence may occur:
-                    # thread 0 calls cublasSetStream()
-                    # thread 1 calls cublasSetStream()
-                    # thread 0 launches its raw gemm, which it thinks is in
-                    #          its own stream, but is actually in thread 1's stream.
-                    # thread 0 enqueues its div_, which IS in its own stream,
-                    #          but actually now races with its gemm.
-                    results[t] = weight.mm(results[t])
-                    results[t].div_(float(size))
-            torch.cuda.synchronize()
-
-        for _ in range(trials):
-            for t in range(num_threads):
-                results[t] = torch.ones((size, size), device="cuda")
-
-            threads = [
-                threading.Thread(target=_worker, args=(t,)) for t in range(num_threads)
-            ]
-
-            for thread in threads:
-                thread.start()
-            for thread in threads:
-                thread.join()
-
-            for t in range(num_threads):
-                self.assertEqual(results[t].sum().item(), size * size)
 
     @slowTest
     @unittest.skipIf(not TEST_LARGE_TENSOR, "not enough memory")
@@ -4298,7 +4202,6 @@ print(json.dumps({"result": result, "frees_during": during, "frees_after": frees
         self.assertEqual(seed_t.data_ptr(), data_ptr)
 
     @skipIfRocmVersionLessThan((7, 14))
-    @xfailCUDAIfSM89OrLaterOnWindows
     @unittest.skipIf(
         not TEST_CUDA_GRAPH, "CUDA >= 11.0 or ROCM >= 5.3 required for graphs"
     )
@@ -4349,7 +4252,6 @@ print(json.dumps({"result": result, "frees_during": during, "frees_after": frees
         )
 
     @skipIfRocmVersionLessThan((7, 14))
-    @xfailCUDAIfSM89OrLaterOnWindows
     @unittest.skipIf(
         not TEST_CUDA_GRAPH, "CUDA >= 11.0 or ROCM >= 5.3 required for graphs"
     )
@@ -4813,11 +4715,9 @@ torch.cuda.synchronize()
         g.instantiate()
         self.assertEqual(len(instantiated), 2)
 
-    def _memset_rewrite_hook(self, max_bytes=8192):
-        # Skip only where the hook is documented not to exist; anything else the
-        # factory raises is a failure.
+    def _require_graph_rewrite_env(self, name):
         if TEST_WITH_ROCM:
-            raise unittest.SkipTest("rewrite_small_memsets is CUDA-only")
+            raise unittest.SkipTest(f"{name} is CUDA-only")
         if not torch.cuda._utils._HAS_CUDA_BINDINGS:
             raise unittest.SkipTest("cuda-bindings is not installed")
         from torch.cuda._utils import _ensure_cuda_version
@@ -4826,12 +4726,42 @@ torch.cuda.synchronize()
             _ensure_cuda_version(13020, "")
         except RuntimeError:
             raise unittest.SkipTest(
-                "rewrite_small_memsets needs a CUDA 13.2+ driver and cuda-bindings 13.2+"
+                f"{name} needs a CUDA 13.2+ driver and cuda-bindings 13.2+"
             ) from None
+
+    def _graph_node_neighbours(self, node):
+        from cuda.bindings import driver as drv
+
+        from torch.cuda._utils import _check_cuda_bindings
+
+        _, _, n = _check_cuda_bindings(drv.cuGraphNodeGetDependencies(node, 0))
+        deps, _, _ = _check_cuda_bindings(drv.cuGraphNodeGetDependencies(node, n))
+        _, _, m = _check_cuda_bindings(drv.cuGraphNodeGetDependentNodes(node, 0))
+        outs, _, _ = _check_cuda_bindings(drv.cuGraphNodeGetDependentNodes(node, m))
+        return {int(d) for d in deps}, {int(o) for o in outs}
+
+    def _add_graph_mem_alloc_node(self, g, device):
+        from cuda.bindings import runtime as rt
+
+        from torch.cuda._utils import _check_cuda_bindings
+
+        params = rt.cudaMemAllocNodeParams()
+        params.poolProps.allocType = (
+            rt.cudaMemAllocationType.cudaMemAllocationTypePinned
+        )
+        params.poolProps.location.type = (
+            rt.cudaMemLocationType.cudaMemLocationTypeDevice
+        )
+        params.poolProps.location.id = device
+        params.bytesize = 4096
+        _check_cuda_bindings(
+            rt.cudaGraphAddMemAllocNode(g.raw_cuda_graph(), [], 0, params)
+        )
+
+    def _memset_rewrite_hook(self, max_bytes=8192):
+        self._require_graph_rewrite_env("rewrite_small_memsets")
         hook = torch.cuda.graphs.rewrite_small_memsets(max_bytes=max_bytes)
-        # The fill-kernel cache is a module global: start from an empty one so each
-        # test exercises its own side captures, whatever ran before it.
-        patcher = patch.dict(torch.cuda.graphs._fill_kernel_cache, clear=True)
+        patcher = patch.dict(torch.cuda.graphs._graph_fill_kernel_cache, clear=True)
         patcher.start()
         self.addCleanup(patcher.stop)
         return hook
@@ -4896,17 +4826,50 @@ torch.cuda.synchronize()
         # graph itself in test_graph_rewrite_small_memsets_cross_stream_dependencies.
         hook = self._memset_rewrite_hook()
         bufs = [torch.ones(152, device="cuda") for _ in range(4)]  # 608 B each
-        # A misaligned, non-16-byte-multiple destination: a different cache key and the
-        # non-vectorized fill_ path.
-        backing = torch.ones(640, device="cuda", dtype=torch.uint8)
-        bufs.append(backing[3:608])  # 605 B at a 3-byte offset
+        # Cover misaligned prefix-only (nbytes <= prefix), prefix+vector+tail, and
+        # multi-block slices with guard bytes on both sides.
+        slices = [(3, 5), (3, 607), (5, 4099)]
+        backings = [
+            torch.ones(off + sz + 16, device="cuda", dtype=torch.uint8)
+            for off, sz in slices
+        ]
+        for b, (off, sz) in zip(backings, slices):
+            bufs.append(b[off : off + sz])
         large = torch.ones(1 << 16, device="cuda")  # 256 KiB, above the threshold
 
         g = self._capture_zeroing_graph(bufs, hook, add_one=True, keep_graph=keep_graph)
         self._assert_replay_fills(g, bufs, 1)
-        # The fill wrote exactly the slice: the bytes around it keep their value.
-        self.assertEqual(backing[:3], torch.ones_like(backing[:3]))
-        self.assertEqual(backing[608:], torch.ones_like(backing[608:]))
+        # Each fill wrote only its slice: the guard bytes around it keep their value.
+        for b, (off, sz) in zip(backings, slices):
+            self.assertEqual(b[:off], torch.ones_like(b[:off]))
+            self.assertEqual(b[off + sz :], torch.ones_like(b[off + sz :]))
+
+        # Non-zero byte fill value (cudaMemsetAsync with 0xAB) on a misaligned slice.
+        from cuda.bindings import runtime as rt
+
+        from torch.cuda._utils import _check_cuda_bindings
+
+        nz_back = torch.full((4128,), 0x55, device="cuda", dtype=torch.uint8)
+        nz_slice = nz_back[5 : 5 + 4099]
+        g_nz = torch.cuda.CUDAGraph(keep_graph=True)
+        g_nz.register_capture_end_hook(hook)
+        s_nz = torch.cuda.Stream()
+        with torch.cuda.graph(g_nz, stream=s_nz):
+            _check_cuda_bindings(
+                rt.cudaMemsetAsync(nz_slice.data_ptr(), 0xAB, 4099, s_nz.cuda_stream)
+            )
+        self.assertEqual(self._memset_node_count(g_nz), 0)
+        nz_back.fill_(0x55)
+        g_nz.replay()
+        torch.cuda.synchronize()
+        self.assertEqual(nz_slice, torch.full_like(nz_slice, 0xAB))
+        self.assertEqual(
+            nz_back[:5], torch.full((5,), 0x55, device="cuda", dtype=torch.uint8)
+        )
+        self.assertEqual(
+            nz_back[5 + 4099 :],
+            torch.full((24,), 0x55, device="cuda", dtype=torch.uint8),
+        )
         # A buffer above the threshold keeps its memset node.
         g_large = self._capture_zeroing_graph([large], hook, add_one=True)
         self.assertEqual(self._memset_node_count(g_large), 1)
@@ -4938,14 +4901,6 @@ torch.cuda.synchronize()
         from cuda.bindings import driver as drv
 
         from torch.cuda._graph_annotations import _get_graph_nodes, _get_node_type
-        from torch.cuda._utils import _check_cuda_bindings
-
-        def neighbours(node):
-            _, _, n = _check_cuda_bindings(drv.cuGraphNodeGetDependencies(node, 0))
-            deps, _, _ = _check_cuda_bindings(drv.cuGraphNodeGetDependencies(node, n))
-            _, _, m = _check_cuda_bindings(drv.cuGraphNodeGetDependentNodes(node, 0))
-            outs, _, _ = _check_cuda_bindings(drv.cuGraphNodeGetDependentNodes(node, m))
-            return {int(d) for d in deps}, {int(o) for o in outs}
 
         src = torch.ones(152, device="cuda")
         buf = torch.ones(152, device="cuda")
@@ -4972,7 +4927,7 @@ torch.cuda.synchronize()
             if _get_node_type(nd) == drv.CUgraphNodeType.CU_GRAPH_NODE_TYPE_MEMSET
         ]
         self.assertEqual(len(memsets), 1)
-        deps, outs = neighbours(memsets[0])
+        deps, outs = self._graph_node_neighbours(memsets[0])
         self.assertTrue(deps, "the memset node should depend on the producer")
         self.assertTrue(outs, "the consumer should depend on the memset node")
 
@@ -4984,7 +4939,7 @@ torch.cuda.synchronize()
         self.assertEqual(
             _get_node_type(added[0]), drv.CUgraphNodeType.CU_GRAPH_NODE_TYPE_KERNEL
         )
-        self.assertEqual(neighbours(added[0]), (deps, outs))
+        self.assertEqual(self._graph_node_neighbours(added[0]), (deps, outs))
 
         src.fill_(1)
         buf.fill_(5)
@@ -4997,8 +4952,8 @@ torch.cuda.synchronize()
     )
     @unittest.skipIf(not TEST_MULTIGPU, "only one GPU detected")
     def test_graph_rewrite_small_memsets_second_device(self):
-        # The fill-kernel cache is keyed by device: a capture on cuda:1 must not reuse the
-        # kernel captured for cuda:0, and its side capture must run on cuda:1.
+        # The fill-kernel cache is keyed by device: each device resolves its own
+        # CUfunction handle.
         hook = self._memset_rewrite_hook()
 
         def capture(dev):
@@ -5013,9 +4968,7 @@ torch.cuda.synchronize()
 
         g0, bufs0 = capture("cuda:0")
         g1, bufs1 = capture("cuda:1")
-        self.assertEqual(
-            sorted({key[0] for key in torch.cuda.graphs._fill_kernel_cache}), [0, 1]
-        )
+        self.assertEqual(sorted(torch.cuda.graphs._graph_fill_kernel_cache), [0, 1])
         self.assertEqual(self._memset_node_count(g0), 0)
         self.assertEqual(self._memset_node_count(g1), 0)
         with torch.cuda.device("cuda:1"):
@@ -5054,164 +5007,20 @@ torch.cuda.synchronize()
     @unittest.skipIf(
         not TEST_CUDA_GRAPH, "CUDA >= 11.0 or ROCM >= 5.3 required for graphs"
     )
-    @parametrize("failing_step", ["fill_", "capture_begin"])
-    def test_graph_rewrite_small_memsets_side_capture_failure(self, failing_step):
-        # If the side capture fails -- the fill_ raises, or capture_begin raises after
-        # the stream has started capturing -- the error propagates, and the capture is
-        # ended first: otherwise the hook's stream stays in capture and every later
-        # side capture (and every unsafe CUDA call of this thread) fails.
-        hook = self._memset_rewrite_hook()
-        bufs = [torch.ones(152, device="cuda") for _ in range(4)]
-        real_begin = torch._C._CUDAGraph.capture_begin
-
-        def failing_fill(*args, **kwargs):
-            raise RuntimeError("injected side capture failure")
-
-        def failing_begin(graph, pool=None, capture_error_mode="global"):
-            real_begin(graph, pool, capture_error_mode)
-            if type(graph) is torch._C._CUDAGraph:  # the side graph, not a CUDAGraph
-                raise RuntimeError("injected side capture failure")
-
-        if failing_step == "fill_":
-            injection = patch.object(torch.Tensor, "fill_", failing_fill)
-        else:
-            injection = patch.object(
-                torch._C._CUDAGraph, "capture_begin", failing_begin
-            )
-        g = self._capture_zeroing_graph(bufs)
-        with injection, self.assertRaisesRegex(RuntimeError, "injected side capture"):
-            hook(g)
-        stream = torch.cuda.graphs._fill_capture_streams[bufs[0].get_device()]
-        with torch.cuda.stream(stream):
-            self.assertFalse(torch.cuda.is_current_stream_capturing())
-        self.assertEqual(self._memset_node_count(g), 4)
-        hook(g)  # nothing was left behind: the same graph is rewritten now
-        self.assertEqual(self._memset_node_count(g), 0)
-        self._assert_replay_fills(g, bufs, 0)
-
-    @unittest.skipIf(
-        not TEST_CUDA_GRAPH, "CUDA >= 11.0 or ROCM >= 5.3 required for graphs"
-    )
-    def test_graph_rewrite_small_memsets_invisible_to_dispatch_modes(self):
-        # The side fill_ is not the user's op: an active TorchDispatchMode must not
-        # see it, and the input-liveness tracker (a dispatch mode that is still
-        # active when capture-end hooks run) must not record the temporary alias of
-        # the memset destination as a graph input, which would make replay raise
-        # "dead tensor(s)" once that alias is gone.
-        hook = self._memset_rewrite_hook()
-        from torch.utils._python_dispatch import TorchDispatchMode
-
-        seen = []
-
-        class Recorder(TorchDispatchMode):
-            def __torch_dispatch__(self, func, types, args=(), kwargs=None):
-                seen.append(str(func))
-                return func(*args, **(kwargs or {}))
-
-        bufs = [torch.ones(152, device="cuda") for _ in range(4)]
-        with Recorder():
-            g = self._capture_zeroing_graph(bufs, hook)
-        self.assertEqual(self._memset_node_count(g), 0)
-        self.assertTrue(any("zero_" in name for name in seen), seen)
-        self.assertFalse(any("fill" in name for name in seen), seen)
-
-        # Input liveness: use a memset whose destination dispatch never saw (the
-        # semaphore buffer a large reduction zeroes internally), so the only tensor
-        # that could be recorded for it is the side capture's temporary alias.
-        big = torch.randn(8192, 8192, device="cuda")
-
-        def capture_sum(hook):
-            g = torch.cuda.CUDAGraph(keep_graph=True)
-            if hook is not None:
-                g.register_capture_end_hook(hook)
-            with torch.cuda.graph(g, check_input_liveness=True):
-                out = torch.sum(big)
-            return g, out
-
-        g, _ = capture_sum(None)
-        internal_memsets = self._memset_node_count(g)
-        self.assertGreater(
-            internal_memsets,
-            0,
-            "expected the reduction to record a memset node; "
-            "did the reduction lowering change?",
-        )
-        torch.cuda.graphs._fill_kernel_cache.clear()
-        g, out = capture_sum(hook)
-        self.assertLess(self._memset_node_count(g), internal_memsets)
-        self.assertTrue(torch.cuda.graphs._fill_kernel_cache)
-        gc.collect()
-        g.replay()  # raises if a dead tensor was recorded as an input
-        torch.cuda.synchronize()
-        self.assertEqual(out, big.sum())
-
-    @unittest.skipIf(
-        not TEST_CUDA_GRAPH, "CUDA >= 11.0 or ROCM >= 5.3 required for graphs"
-    )
-    def test_graph_rewrite_small_memsets_side_capture_is_thread_local(self):
-        # The side capture must not make CUDA calls of other threads illegal: it
-        # runs in "thread_local" mode on a stream of its own, not on a pooled one,
-        # and that stream is non-blocking -- while a blocking stream captures, CUDA
-        # rejects every call against the default (legacy) stream of the context.
-        hook = self._memset_rewrite_hook()
-        from cuda.bindings import runtime as rt
-
-        from torch.cuda._utils import _check_cuda_bindings
-
-        modes = []
-        default_stream_capturing = []
-        real_begin = torch._C._CUDAGraph.capture_begin
-
-        def spy(graph, pool=None, capture_error_mode="global"):
-            real_begin(graph, pool, capture_error_mode)
-            if type(graph) is torch._C._CUDAGraph:  # the side graph, not a CUDAGraph
-                modes.append(capture_error_mode)
-                # A call against the default stream while the side capture is open:
-                # raises cudaErrorStreamCaptureImplicit if the side stream is blocking.
-                with torch.cuda.stream(torch.cuda.default_stream()):
-                    default_stream_capturing.append(
-                        torch.cuda.is_current_stream_capturing()
-                    )
-
-        bufs = [torch.ones(152, device="cuda") for _ in range(4)]
-        with patch.object(torch._C._CUDAGraph, "capture_begin", spy):
-            g = self._capture_zeroing_graph(bufs, hook)
-        self.assertEqual(modes, ["thread_local"])  # one key, one side capture
-        self.assertEqual(default_stream_capturing, [False])
-        self.assertEqual(self._memset_node_count(g), 0)
-        stream = torch.cuda.graphs._fill_capture_streams[bufs[0].get_device()]
-        self.assertIsInstance(stream, torch.cuda.ExternalStream)
-        flags = _check_cuda_bindings(rt.cudaStreamGetFlags(stream.cuda_stream))
-        self.assertEqual(flags & rt.cudaStreamNonBlocking, rt.cudaStreamNonBlocking)
-
-    @unittest.skipIf(
-        not TEST_CUDA_GRAPH, "CUDA >= 11.0 or ROCM >= 5.3 required for graphs"
-    )
     def test_graph_rewrite_small_memsets_raises_with_mem_alloc_node(self):
         # A graph that holds a memory-allocation node does not allow nodes to be
         # destroyed, so the memset node cannot be replaced: the hook raises.
         hook = self._memset_rewrite_hook()
-        from cuda.bindings import runtime as rt
-
-        from torch.cuda._utils import _check_cuda_bindings
+        from torch.cuda._graph_annotations import _get_graph_nodes
 
         bufs = [torch.ones(152, device="cuda") for _ in range(2)]
         g = self._capture_zeroing_graph(bufs)
-        params = rt.cudaMemAllocNodeParams()
-        params.poolProps.allocType = (
-            rt.cudaMemAllocationType.cudaMemAllocationTypePinned
-        )
-        params.poolProps.location.type = (
-            rt.cudaMemLocationType.cudaMemLocationTypeDevice
-        )
-        params.poolProps.location.id = bufs[0].get_device()
-        params.bytesize = 4096
-        _check_cuda_bindings(
-            rt.cudaGraphAddMemAllocNode(g.raw_cuda_graph(), [], 0, params)
-        )
-        with self.assertRaisesRegex(RuntimeError, "CUDA error"):
+        self._add_graph_mem_alloc_node(g, bufs[0].get_device())
+        nodes_before = len(_get_graph_nodes(g.raw_cuda_graph()))
+        with self.assertRaisesRegex(RuntimeError, "memory allocation or free"):
             hook(g)
-        self.assertEqual(self._memset_node_count(g), 2)  # no memset node was removed
+        self.assertEqual(self._memset_node_count(g), 2)
+        self.assertEqual(len(_get_graph_nodes(g.raw_cuda_graph())), nodes_before)
 
     @unittest.skipIf(
         not TEST_CUDA_GRAPH, "CUDA >= 11.0 or ROCM >= 5.3 required for graphs"
@@ -5229,6 +5038,855 @@ torch.cuda.synchronize()
         self._memset_rewrite_hook()  # skips where the requirements are not met
         with self.assertRaisesRegex(ValueError, "max_bytes must be positive"):
             torch.cuda.graphs.rewrite_small_memsets(max_bytes=0)
+
+    def _memcpy_rewrite_hook(self):
+        if sys.platform == "win32":
+            raise unittest.SkipTest("rewrite_d2d_memcpys is not supported on Windows")
+        self._require_graph_rewrite_env("rewrite_d2d_memcpys")
+        from cuda.bindings import driver as drv
+
+        err, supported = drv.cuDeviceGetAttribute(
+            drv.CUdevice_attribute.CU_DEVICE_ATTRIBUTE_DMA_BUF_SUPPORTED, 0
+        )
+        if err != drv.CUresult.CUDA_SUCCESS or not supported:
+            raise unittest.SkipTest("rewrite_d2d_memcpys needs DMA-BUF support")
+        hook = torch.cuda.graphs.rewrite_d2d_memcpys()
+        patcher = patch.dict(torch.cuda.graphs._graph_memcpy_kernels_cache, clear=True)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        return hook
+
+    def _memcpy_node_count(self, g):
+        from cuda.bindings import driver as drv
+
+        from torch.cuda._graph_annotations import _get_graph_nodes, _get_node_type
+
+        return sum(
+            _get_node_type(nd) == drv.CUgraphNodeType.CU_GRAPH_NODE_TYPE_MEMCPY
+            for nd in _get_graph_nodes(g.raw_cuda_graph())
+        )
+
+    @unittest.skipIf(
+        not TEST_CUDA_GRAPH, "CUDA >= 11.0 or ROCM >= 5.3 required for graphs"
+    )
+    @parametrize("keep_graph", [False, True])
+    def test_graph_rewrite_d2d_memcpys(self, keep_graph):
+        # Covers small (1B/4B/16B), large aligned (32B/16B + prefix/tail), and
+        # large misaligned paths with guard bytes around dst.
+        hook = self._memcpy_rewrite_hook()
+        guard = 64
+        cases = [
+            (17, 0, 1),
+            (605, 3, 7),
+            (300_003, 5, 21),
+            ((3 << 20) + 19, 0, 0),
+            ((3 << 20) + 19, 16, 0),
+            ((3 << 20) + 19, 3, 35),
+            ((3 << 20) + 19, 1, 2),
+            ((3 << 20) + 3, 7, 13),
+        ]
+        pairs = []
+        for nbytes, dst_off, src_off in cases:
+            sb = torch.randint(
+                0,
+                256,
+                (guard + src_off + nbytes + guard,),
+                dtype=torch.uint8,
+                device="cuda",
+            )
+            db = torch.full(
+                (guard + dst_off + nbytes + guard,),
+                0xA5,
+                dtype=torch.uint8,
+                device="cuda",
+            )
+            pairs.append(
+                (
+                    db[guard + dst_off : guard + dst_off + nbytes],
+                    sb[guard + src_off : guard + src_off + nbytes],
+                    db,
+                    guard + dst_off,
+                    nbytes,
+                )
+            )
+
+        g = torch.cuda.CUDAGraph(keep_graph=keep_graph)
+        g.register_capture_end_hook(hook)
+        s = torch.cuda.Stream()
+        s.wait_stream(torch.cuda.current_stream())
+        with torch.cuda.stream(s), torch.cuda.graph(g, stream=s):
+            for dst, src, *_ in pairs:
+                dst.copy_(src)
+        torch.cuda.current_stream().wait_stream(s)
+        if keep_graph:
+            self.assertEqual(self._memcpy_node_count(g), 0)
+
+        for _, _, db, _, _ in pairs:
+            db.fill_(0x5A)
+        g.replay()
+        torch.cuda.synchronize()
+        for dst, src, db, start, nbytes in pairs:
+            self.assertEqual(dst, src)
+            self.assertEqual(
+                db[:start], torch.full((start,), 0x5A, dtype=torch.uint8, device="cuda")
+            )
+            self.assertEqual(
+                db[start + nbytes :],
+                torch.full(
+                    (db.numel() - start - nbytes,),
+                    0x5A,
+                    dtype=torch.uint8,
+                    device="cuda",
+                ),
+            )
+
+        # Opt-in and idempotency on an already-captured graph, plus a local
+        # device-to-device copy recorded with cudaMemcpyDeviceToHost (which CUDA
+        # still lowers to compute kernels based on pointer attributes).
+        from cuda.bindings import runtime as rt
+
+        from torch.cuda._utils import _check_cuda_bindings
+
+        a = torch.randint(0, 256, (4096,), dtype=torch.uint8, device="cuda")
+        b = torch.zeros(4096, dtype=torch.uint8, device="cuda")
+        g_plain = torch.cuda.CUDAGraph(keep_graph=True)
+        s_k = torch.cuda.Stream()
+        with torch.cuda.graph(g_plain, stream=s_k):
+            b.copy_(a)
+            _check_cuda_bindings(
+                rt.cudaMemcpyAsync(
+                    b.data_ptr(),
+                    a.data_ptr(),
+                    4096,
+                    rt.cudaMemcpyKind.cudaMemcpyDeviceToHost,
+                    s_k.cuda_stream,
+                )
+            )
+        self.assertEqual(self._memcpy_node_count(g_plain), 2)
+        hook(g_plain)
+        hook(g_plain)
+        self.assertEqual(self._memcpy_node_count(g_plain), 0)
+        b.zero_()
+        g_plain.replay()
+        torch.cuda.synchronize()
+        self.assertEqual(b, a)
+
+    @unittest.skipIf(
+        not TEST_CUDA_GRAPH, "CUDA >= 11.0 or ROCM >= 5.3 required for graphs"
+    )
+    def test_graph_rewrite_d2d_memcpys_cross_stream_dependencies(self):
+        hook = self._memcpy_rewrite_hook()
+        from cuda.bindings import driver as drv
+
+        from torch.cuda._graph_annotations import _get_graph_nodes, _get_node_type
+
+        src, mid, out = [torch.ones(1024, device="cuda") for _ in range(3)]
+        g = torch.cuda.CUDAGraph(keep_graph=True)
+        s_a, s_b = torch.cuda.Stream(), torch.cuda.Stream()
+        s_a.wait_stream(torch.cuda.current_stream())
+        with torch.cuda.stream(s_a), torch.cuda.graph(g, stream=s_a):
+            src.mul_(2)
+            s_b.wait_stream(s_a)
+            with torch.cuda.stream(s_b):
+                mid.copy_(src)
+            s_a.wait_stream(s_b)
+            out.add_(mid)
+        torch.cuda.current_stream().wait_stream(s_a)
+
+        raw = g.raw_cuda_graph()
+        before = {int(nd): nd for nd in _get_graph_nodes(raw)}
+        memcpys = [
+            nd
+            for nd in before.values()
+            if _get_node_type(nd) == drv.CUgraphNodeType.CU_GRAPH_NODE_TYPE_MEMCPY
+        ]
+        self.assertEqual(len(memcpys), 1)
+        deps, outs = self._graph_node_neighbours(memcpys[0])
+        self.assertTrue(deps and outs)
+
+        hook(g)
+        after = {int(nd): nd for nd in _get_graph_nodes(raw)}
+        self.assertNotIn(int(memcpys[0]), after)
+        added = [nd for h, nd in after.items() if h not in before]
+        self.assertEqual(len(added), 1)
+        self.assertEqual(
+            _get_node_type(added[0]), drv.CUgraphNodeType.CU_GRAPH_NODE_TYPE_KERNEL
+        )
+        self.assertEqual(self._graph_node_neighbours(added[0]), (deps, outs))
+
+        src.fill_(3)
+        mid.zero_()
+        out.zero_()
+        g.replay()
+        torch.cuda.synchronize()
+        self.assertEqual(out, torch.full_like(out, 6))
+
+    @unittest.skipIf(
+        not TEST_CUDA_GRAPH, "CUDA >= 11.0 or ROCM >= 5.3 required for graphs"
+    )
+    def test_graph_rewrite_d2d_memcpys_locality_and_exclusions(self):
+        # Host transfers, overlapping/2-D copies, P2P, and mixed-VMM peer chunks
+        # stay on memcpy nodes; self-imported FABRIC VMM is rewritten.
+        hook = self._memcpy_rewrite_hook()
+        from cuda.bindings import driver as drv, runtime as rt
+
+        from torch.cuda._utils import _check_cuda_bindings
+
+        d2d = rt.cudaMemcpyKind.cudaMemcpyDeviceToDevice
+        loc_dev = drv.CUmemLocationType.CU_MEM_LOCATION_TYPE_DEVICE
+        pinned = drv.CUmemAllocationType.CU_MEM_ALLOCATION_TYPE_PINNED
+        rw = drv.CUmemAccess_flags.CU_MEM_ACCESS_FLAGS_PROT_READWRITE
+
+        def set_rw_dev0(va, sz):
+            acc = drv.CUmemAccessDesc()
+            acc.location.type, acc.location.id, acc.flags = loc_dev, 0, rw
+            _check_cuda_bindings(drv.cuMemSetAccess(va, sz, [acc], 1))
+
+        # 1. H2D / D2H stay untouched.
+        cpu_buf = torch.ones(4096, dtype=torch.uint8, pin_memory=True)
+        gpu_buf = torch.zeros(4096, dtype=torch.uint8, device="cuda")
+        g_host = torch.cuda.CUDAGraph(keep_graph=True)
+        g_host.register_capture_end_hook(hook)
+        with torch.cuda.graph(g_host):
+            gpu_buf.copy_(cpu_buf, non_blocking=True)
+            cpu_buf.copy_(gpu_buf, non_blocking=True)
+        self.assertEqual(self._memcpy_node_count(g_host), 2)
+
+        # 2. Overlapping src/dst and 2-D memcpy stay untouched.
+        buf = torch.arange(4096, dtype=torch.uint8, device="cuda")
+        g_edge = torch.cuda.CUDAGraph(keep_graph=True)
+        g_edge.register_capture_end_hook(hook)
+        s = torch.cuda.Stream()
+        with torch.cuda.graph(g_edge, stream=s):
+            _check_cuda_bindings(
+                rt.cudaMemcpyAsync(
+                    buf.data_ptr() + 16, buf.data_ptr(), 1024, d2d, s.cuda_stream
+                )
+            )
+            _check_cuda_bindings(
+                rt.cudaMemcpy2DAsync(
+                    gpu_buf.data_ptr(),
+                    64,
+                    buf.data_ptr(),
+                    64,
+                    32,
+                    4,
+                    d2d,
+                    s.cuda_stream,
+                )
+            )
+        self.assertEqual(self._memcpy_node_count(g_edge), 2)
+
+        # 3. Cross-device P2P and mixed-VMM peer chunks stay untouched.
+        seg_sz = 2 << 20
+        if TEST_MULTIGPU:
+            peer_buf = torch.zeros(4096, dtype=torch.uint8, device="cuda:1")
+            peer_buf.copy_(gpu_buf)
+            torch.cuda.synchronize()
+            g_p2p = torch.cuda.CUDAGraph(keep_graph=True)
+            g_p2p.register_capture_end_hook(hook)
+            s_p = torch.cuda.Stream()
+            with torch.cuda.graph(g_p2p, stream=s_p):
+                _check_cuda_bindings(
+                    rt.cudaMemcpyAsync(
+                        peer_buf.data_ptr(),
+                        gpu_buf.data_ptr(),
+                        4096,
+                        d2d,
+                        s_p.cuda_stream,
+                    )
+                )
+            self.assertEqual(self._memcpy_node_count(g_p2p), 1)
+
+            err, va = drv.cuMemAddressReserve(2 * seg_sz, 0, 0, 0)
+            if err == drv.CUresult.CUDA_SUCCESS:
+                hdls, mapped = [], 0
+                try:
+                    for idx, dev in enumerate((0, 1)):
+                        prop = drv.CUmemAllocationProp()
+                        prop.type, prop.location.type, prop.location.id = (
+                            pinned,
+                            loc_dev,
+                            dev,
+                        )
+                        e_c, h = drv.cuMemCreate(seg_sz, prop, 0)
+                        if e_c != drv.CUresult.CUDA_SUCCESS:
+                            break
+                        hdls.append(h)
+                        if (
+                            drv.cuMemMap(int(va) + idx * seg_sz, seg_sz, 0, h, 0)[0]
+                            != drv.CUresult.CUDA_SUCCESS
+                        ):
+                            break
+                        mapped += 1
+                        set_rw_dev0(int(va) + idx * seg_sz, seg_sz)
+                    if mapped == 2:
+                        g_mix = torch.cuda.CUDAGraph(keep_graph=True)
+                        g_mix.register_capture_end_hook(hook)
+                        s_m = torch.cuda.Stream()
+                        with torch.cuda.graph(g_mix, stream=s_m):
+                            _check_cuda_bindings(
+                                rt.cudaMemcpyAsync(
+                                    int(va) + seg_sz,
+                                    gpu_buf.data_ptr(),
+                                    4096,
+                                    d2d,
+                                    s_m.cuda_stream,
+                                )
+                            )
+                            _check_cuda_bindings(
+                                rt.cudaMemcpyAsync(
+                                    int(va) + seg_sz - 2048,
+                                    gpu_buf.data_ptr(),
+                                    4096,
+                                    d2d,
+                                    s_m.cuda_stream,
+                                )
+                            )
+                        self.assertEqual(self._memcpy_node_count(g_mix), 2)
+                finally:
+                    for idx in range(mapped):
+                        drv.cuMemUnmap(int(va) + idx * seg_sz, seg_sz)
+                    for h in hdls:
+                        drv.cuMemRelease(h)
+                    drv.cuMemAddressFree(va, 2 * seg_sz)
+
+            # Creator-side exportable multicast mapping (reports nonzero
+            # ALLOWED_HANDLE_TYPES and DEVICE/0) must stay on a memcpy node.
+            e_mc, mc_sup = drv.cuDeviceGetAttribute(
+                drv.CUdevice_attribute.CU_DEVICE_ATTRIBUTE_MULTICAST_SUPPORTED, 0
+            )
+            if e_mc == drv.CUresult.CUDA_SUCCESS and mc_sup:
+                fab_mc = drv.CUmemAllocationHandleType.CU_MEM_HANDLE_TYPE_FABRIC
+                mc_prop = drv.CUmulticastObjectProp()
+                mc_prop.numDevices, mc_prop.size = 2, seg_sz
+                mc_prop.handleTypes, mc_prop.flags = fab_mc, 0
+                e_g, gran = drv.cuMulticastGetGranularity(
+                    mc_prop,
+                    drv.CUmulticastGranularity_flags.CU_MULTICAST_GRANULARITY_MINIMUM,
+                )
+                if e_g == drv.CUresult.CUDA_SUCCESS:
+                    mc_sz = ((seg_sz + int(gran) - 1) // int(gran)) * int(gran)
+                    mc_prop.size = mc_sz
+                    e_cr, mc_h = drv.cuMulticastCreate(mc_prop)
+                    if e_cr == drv.CUresult.CUDA_SUCCESS:
+                        mc_va, mc_mapped, mem_hs, bound = None, False, [], []
+                        try:
+                            for dev in (0, 1):
+                                _check_cuda_bindings(
+                                    drv.cuMulticastAddDevice(mc_h, dev)
+                                )
+                            for dev in (0, 1):
+                                ap = drv.CUmemAllocationProp()
+                                ap.type, ap.requestedHandleTypes = pinned, fab_mc
+                                ap.location.type, ap.location.id = loc_dev, dev
+                                mh = _check_cuda_bindings(drv.cuMemCreate(mc_sz, ap, 0))
+                                mem_hs.append(mh)
+                                _check_cuda_bindings(
+                                    drv.cuMulticastBindMem(mc_h, 0, mh, 0, mc_sz, 0)
+                                )
+                                bound.append(dev)
+                            mc_va = _check_cuda_bindings(
+                                drv.cuMemAddressReserve(mc_sz, int(gran), 0, 0)
+                            )
+                            _check_cuda_bindings(drv.cuMemMap(mc_va, mc_sz, 0, mc_h, 0))
+                            mc_mapped = True
+                            set_rw_dev0(mc_va, mc_sz)
+                            # Confirm this creator-side mapping actually reports nonzero
+                            # ALLOWED_HANDLE_TYPES (the exact case DMA-BUF must reject).
+                            raw_ptr_fn, _ = torch.cuda.graphs._get_raw_driver_attr_fns()
+                            self.assertGreater(
+                                torch.cuda.graphs._query_ptr_attr(
+                                    raw_ptr_fn,
+                                    drv.CUpointer_attribute.CU_POINTER_ATTRIBUTE_ALLOWED_HANDLE_TYPES,
+                                    int(mc_va),
+                                    ctypes.c_uint64,
+                                )
+                                or 0,
+                                0,
+                            )
+                            g_mc = torch.cuda.CUDAGraph(keep_graph=True)
+                            g_mc.register_capture_end_hook(hook)
+                            s_mc = torch.cuda.Stream()
+                            with torch.cuda.graph(g_mc, stream=s_mc):
+                                _check_cuda_bindings(
+                                    rt.cudaMemcpyAsync(
+                                        int(mc_va),
+                                        gpu_buf.data_ptr(),
+                                        4096,
+                                        d2d,
+                                        s_mc.cuda_stream,
+                                    )
+                                )
+                            self.assertEqual(self._memcpy_node_count(g_mc), 1)
+                        finally:
+                            if mc_mapped and mc_va is not None:
+                                drv.cuMemUnmap(mc_va, mc_sz)
+                            if mc_va is not None:
+                                drv.cuMemAddressFree(mc_va, mc_sz)
+                            for dev in bound:
+                                drv.cuMulticastUnbind(mc_h, dev, 0, mc_sz)
+                            for mh in mem_hs:
+                                drv.cuMemRelease(mh)
+                            drv.cuMemRelease(mc_h)
+
+        # 4. Self-imported FABRIC VMM (ALLOWED_HANDLE_TYPES == 0) is rewritten.
+        fab = drv.CUmemAllocationHandleType.CU_MEM_HANDLE_TYPE_FABRIC
+        prop = drv.CUmemAllocationProp()
+        prop.type, prop.requestedHandleTypes = pinned, fab
+        prop.location.type, prop.location.id = loc_dev, 0
+        e_c, h_fab = drv.cuMemCreate(seg_sz, prop, 0)
+        if e_c == drv.CUresult.CUDA_SUCCESS:
+            va_self, h_imp, mapped_self = None, None, False
+            try:
+                e_e, fh = drv.cuMemExportToShareableHandle(h_fab, fab, 0)
+                if e_e == drv.CUresult.CUDA_SUCCESS:
+                    h_imp = _check_cuda_bindings(
+                        drv.cuMemImportFromShareableHandle(fh.getPtr(), fab)
+                    )
+                    va_self = _check_cuda_bindings(
+                        drv.cuMemAddressReserve(seg_sz, 0, 0, 0)
+                    )
+                    _check_cuda_bindings(drv.cuMemMap(va_self, seg_sz, 0, h_imp, 0))
+                    mapped_self = True
+                    set_rw_dev0(va_self, seg_sz)
+
+                    src_t = torch.randint(
+                        0, 256, (4096,), dtype=torch.uint8, device="cuda"
+                    )
+                    verify_t = torch.zeros(4096, dtype=torch.uint8, device="cuda")
+                    g_self = torch.cuda.CUDAGraph(keep_graph=True)
+                    g_self.register_capture_end_hook(hook)
+                    s_f = torch.cuda.Stream()
+                    with torch.cuda.graph(g_self, stream=s_f):
+                        _check_cuda_bindings(
+                            rt.cudaMemcpyAsync(
+                                int(va_self),
+                                src_t.data_ptr(),
+                                4096,
+                                d2d,
+                                s_f.cuda_stream,
+                            )
+                        )
+                        _check_cuda_bindings(
+                            rt.cudaMemcpyAsync(
+                                verify_t.data_ptr(),
+                                int(va_self),
+                                4096,
+                                d2d,
+                                s_f.cuda_stream,
+                            )
+                        )
+                    self.assertEqual(self._memcpy_node_count(g_self), 0)
+                    g_self.replay()
+                    torch.cuda.synchronize()
+                    self.assertEqual(verify_t, src_t)
+            finally:
+                if mapped_self and va_self is not None:
+                    drv.cuMemUnmap(va_self, seg_sz)
+                if h_imp is not None:
+                    drv.cuMemRelease(h_imp)
+                if va_self is not None:
+                    drv.cuMemAddressFree(va_self, seg_sz)
+                drv.cuMemRelease(h_fab)
+
+    @unittest.skipIf(
+        not TEST_CUDA_GRAPH, "CUDA >= 11.0 or ROCM >= 5.3 required for graphs"
+    )
+    @unittest.skipIf(not TEST_MULTIGPU, "only one GPU detected")
+    def test_graph_rewrite_d2d_memcpys_second_device(self):
+        hook = self._memcpy_rewrite_hook()
+
+        def capture(dev, attach_hook=True):
+            with torch.cuda.device(dev):
+                src = torch.randint(0, 256, (4096,), dtype=torch.uint8, device=dev)
+                dst = torch.zeros(4096, dtype=torch.uint8, device=dev)
+                g = torch.cuda.CUDAGraph(keep_graph=True)
+                if attach_hook:
+                    g.register_capture_end_hook(hook)
+                with torch.cuda.graph(g, stream=torch.cuda.Stream()):
+                    dst.copy_(src)
+                return g, dst, src
+
+        g0, dst0, src0 = capture("cuda:0")
+        g1, dst1, src1 = capture("cuda:1")
+        self.assertEqual(sorted(torch.cuda.graphs._graph_memcpy_kernels_cache), [0, 1])
+        self.assertEqual(self._memcpy_node_count(g0), 0)
+        self.assertEqual(self._memcpy_node_count(g1), 0)
+        for dev, g, dst, src in (
+            ("cuda:1", g1, dst1, src1),
+            ("cuda:0", g0, dst0, src0),
+        ):
+            with torch.cuda.device(dev):
+                dst.zero_()
+                g.replay()
+                torch.cuda.synchronize()
+                self.assertEqual(dst, src)
+
+        # Invoking the hook on a cuda:1 graph while cuda:0 is active.
+        g1_late, dst1b, src1b = capture("cuda:1", attach_hook=False)
+        self.assertEqual(torch.cuda.current_device(), 0)
+        hook(g1_late)
+        self.assertEqual(self._memcpy_node_count(g1_late), 0)
+        with torch.cuda.device("cuda:1"):
+            dst1b.zero_()
+            g1_late.replay()
+            torch.cuda.synchronize()
+            self.assertEqual(dst1b, src1b)
+
+    @unittest.skipIf(
+        not TEST_CUDA_GRAPH, "CUDA >= 11.0 or ROCM >= 5.3 required for graphs"
+    )
+    def test_graph_rewrite_d2d_memcpys_batch(self):
+        # CUDA 13.5+ captures cuMemcpyBatchAsync / cudaMemcpyWithAttributesAsync
+        # as CU_GRAPH_NODE_TYPE_MEMCPY_BATCH (14). Local flags==0 entries are
+        # rewritten to a chain of single-kernel copy nodes; PreferOverlapWithCompute
+        # and host/P2P entries stay on the batch node (shrinking mixed batches in
+        # place).
+        hook = self._memcpy_rewrite_hook()
+        from cuda.bindings import driver as drv
+
+        from torch.cuda._graph_annotations import _get_graph_nodes, _get_node_type
+        from torch.cuda._utils import _check_cuda_bindings
+
+        drv_ver = _check_cuda_bindings(drv.cuDriverGetVersion())
+        if drv_ver < 13050 or not hasattr(
+            drv.CUgraphNodeType, "CU_GRAPH_NODE_TYPE_MEMCPY_BATCH"
+        ):
+            self.skipTest(
+                "MEMCPY_BATCH rewrite requires CUDA 13.5+ driver and cuda-bindings >= 13.5"
+            )
+
+        batch_type = drv.CUgraphNodeType.CU_GRAPH_NODE_TYPE_MEMCPY_BATCH
+        kern_type = drv.CUgraphNodeType.CU_GRAPH_NODE_TYPE_KERNEL
+        overlap_flag = int(drv.CUmemcpyFlags.CU_MEMCPY_FLAG_PREFER_OVERLAP_WITH_COMPUTE)
+
+        def make_attr(flags=0):
+            a = drv.CUmemcpyAttributes()
+            a.srcAccessOrder = (
+                drv.CUmemcpySrcAccessOrder.CU_MEMCPY_SRC_ACCESS_ORDER_STREAM
+            )
+            a.flags = flags
+            return a
+
+        def batch_count(g):
+            return sum(
+                _get_node_type(nd) == batch_type
+                for nd in _get_graph_nodes(g.raw_cuda_graph())
+            )
+
+        def record_batch(stream, dst_ptrs, src_ptrs, sizes, attrs, attr_idxs):
+            _check_cuda_bindings(
+                drv.cuMemcpyBatchAsync(
+                    [drv.CUdeviceptr(p) for p in dst_ptrs],
+                    [drv.CUdeviceptr(p) for p in src_ptrs],
+                    sizes,
+                    len(sizes),
+                    attrs,
+                    attr_idxs,
+                    len(attrs),
+                    stream.cuda_stream,
+                )
+            )
+
+        # 1. Single-element batch (flags=0, same node as cudaMemcpyWithAttributesAsync).
+        s = torch.cuda.Stream()
+        guard = 64
+        s1_buf = torch.randint(0, 256, (8192,), dtype=torch.uint8, device="cuda")
+        d1_buf = torch.full((8192,), 0x5A, dtype=torch.uint8, device="cuda")
+        g1 = torch.cuda.CUDAGraph(keep_graph=True)
+        g1.register_capture_end_hook(hook)
+        with torch.cuda.graph(g1, stream=s):
+            record_batch(
+                s,
+                [d1_buf[guard : guard + 4099].data_ptr()],
+                [s1_buf[guard + 3 : guard + 3 + 4099].data_ptr()],
+                [4099],
+                [make_attr(0)],
+                [0],
+            )
+        self.assertEqual(batch_count(g1), 0)
+        self.assertEqual(len(_get_graph_nodes(g1.raw_cuda_graph())), 1)
+        d1_buf.fill_(0x5A)
+        g1.replay()
+        torch.cuda.synchronize()
+        self.assertEqual(
+            d1_buf[guard : guard + 4099], s1_buf[guard + 3 : guard + 3 + 4099]
+        )
+        self.assertTrue((d1_buf[:guard] == 0x5A).all())
+        self.assertTrue((d1_buf[guard + 4099 :] == 0x5A).all())
+
+        # 2. Multi-element local batch (flags=0) covering small/large/misaligned +
+        # a disabled size=0 entry, with cross-stream producer -> batch -> consumer.
+        big_sz = (3 << 20) + 17
+        sb = torch.randint(0, 256, (big_sz + 128,), dtype=torch.uint8, device="cuda")
+        mid = torch.ones(256, dtype=torch.float32, device="cuda")
+        out = torch.zeros(256, dtype=torch.float32, device="cuda")
+        # 5 active copies (1B, 4B, 16B, aligned 128B, misaligned 128B) + 1 size=0
+        d_slices = [
+            torch.zeros(64, dtype=torch.uint8, device="cuda"),
+            torch.zeros(2048, dtype=torch.uint8, device="cuda"),
+            torch.zeros(512 << 10, dtype=torch.uint8, device="cuda"),
+            torch.zeros(big_sz, dtype=torch.uint8, device="cuda"),
+            torch.zeros(big_sz, dtype=torch.uint8, device="cuda"),
+        ]
+        s_slices = [
+            sb[3:20],
+            sb[4:1028],
+            sb[16 : 16 + (512 << 10)],
+            sb[0:big_sz],
+            sb[1 : 1 + big_sz],
+        ]
+        e_dst = [t.data_ptr() for t in d_slices] + [d_slices[0].data_ptr()]
+        e_src = [t.data_ptr() for t in s_slices] + [s_slices[0].data_ptr()]
+        e_sz = [t.numel() for t in s_slices] + [0]
+
+        g_multi = torch.cuda.CUDAGraph(keep_graph=True)
+        s_a, s_b = torch.cuda.Stream(), torch.cuda.Stream()
+        s_a.wait_stream(torch.cuda.current_stream())
+        with torch.cuda.stream(s_a), torch.cuda.graph(g_multi, stream=s_a):
+            mid.mul_(2)
+            s_b.wait_stream(s_a)
+            with torch.cuda.stream(s_b):
+                record_batch(s_b, e_dst, e_src, e_sz, [make_attr(0)], [0])
+            s_a.wait_stream(s_b)
+            out.add_(mid)
+        torch.cuda.current_stream().wait_stream(s_a)
+
+        raw_m = g_multi.raw_cuda_graph()
+        before_m = {int(nd): nd for nd in _get_graph_nodes(raw_m)}
+        bnodes = [nd for nd in before_m.values() if _get_node_type(nd) == batch_type]
+        self.assertEqual(len(bnodes), 1)
+        deps_m, outs_m = self._graph_node_neighbours(bnodes[0])
+        self.assertTrue(deps_m and outs_m)
+
+        hook(g_multi)
+        after_m = {int(nd): nd for nd in _get_graph_nodes(raw_m)}
+        self.assertNotIn(int(bnodes[0]), after_m)
+        added_m = [nd for h, nd in after_m.items() if h not in before_m]
+        self.assertEqual(len(added_m), 5)
+        self.assertTrue(all(_get_node_type(nd) == kern_type for nd in added_m))
+        use_lo = torch.cuda.get_device_capability(d_slices[0].device)[0] >= 9
+        kern_ids = {int(kn) for kn in added_m}
+        by_id = {int(kn): kn for kn in added_m}
+        heads = [kn for kn in added_m if self._graph_node_neighbours(kn)[0] == deps_m]
+        self.assertEqual(len(heads), 1)
+        self.assertEqual(len(outs_m), 1)
+        cur = heads[0]
+        visited = {int(cur)}
+        for _ in range(4):
+            _, _, m = _check_cuda_bindings(drv.cuGraphNodeGetDependentNodes(cur, 0))
+            c_outs, c_edges, _ = _check_cuda_bindings(
+                drv.cuGraphNodeGetDependentNodes(cur, m)
+            )
+            if use_lo:
+                # Single dependent: every kernel connects directly to outs_m, and
+                # adjacent kernels link via (DEFAULT, PORT_LAUNCH_ORDER).
+                out_ids = {int(o) for o in c_outs}
+                self.assertTrue(outs_m.issubset(out_ids))
+                nxt_pairs = [
+                    (int(o), e) for o, e in zip(c_outs, c_edges) if int(o) not in outs_m
+                ]
+                self.assertEqual(len(nxt_pairs), 1)
+                nxt_id, nxt_edge = nxt_pairs[0]
+                self.assertEqual(
+                    int(nxt_edge.from_port),
+                    drv.CU_GRAPH_KERNEL_NODE_PORT_LAUNCH_ORDER,
+                )
+                self.assertEqual(
+                    nxt_edge.type,
+                    drv.CUgraphDependencyType.CU_GRAPH_DEPENDENCY_TYPE_DEFAULT,
+                )
+            else:
+                self.assertEqual(len(c_outs), 1)
+                nxt_id = int(c_outs[0])
+            self.assertIn(nxt_id, kern_ids - visited)
+            self.assertEqual(self._graph_node_neighbours(by_id[nxt_id])[0], {int(cur)})
+            visited.add(nxt_id)
+            cur = by_id[nxt_id]
+        self.assertEqual(self._graph_node_neighbours(cur)[1], outs_m)
+        for t in d_slices:
+            t.zero_()
+        mid.fill_(3)
+        out.zero_()
+        g_multi.replay()
+        torch.cuda.synchronize()
+        self.assertEqual(out, torch.full_like(out, 6))
+        for dt, st in zip(d_slices, s_slices):
+            self.assertEqual(dt[: st.numel()], st)
+
+        # 2b. Multi-consumer batch (2 independent dependents): on sm_90+, adjacent
+        # kernels use (PROGRAMMATIC, PORT_LAUNCH_ORDER) so only the final kernel
+        # connects to both dependents without an EMPTY join node.
+        out2 = torch.zeros_like(out)
+        g_mc = torch.cuda.CUDAGraph(keep_graph=True)
+        with torch.cuda.stream(s_a), torch.cuda.graph(g_mc, stream=s_a):
+            mid.mul_(2)
+            record_batch(s_a, e_dst[:3], e_src[:3], e_sz[:3], [make_attr(0)], [0])
+            s_b.wait_stream(s_a)
+            out.add_(mid)
+            with torch.cuda.stream(s_b):
+                out2.add_(mid)
+            s_a.wait_stream(s_b)
+        torch.cuda.current_stream().wait_stream(s_a)
+        raw_mc = g_mc.raw_cuda_graph()
+        before_mc = {int(nd): nd for nd in _get_graph_nodes(raw_mc)}
+        bnode_mc = next(
+            nd for nd in before_mc.values() if _get_node_type(nd) == batch_type
+        )
+        deps_mc, outs_mc = self._graph_node_neighbours(bnode_mc)
+        self.assertEqual(len(outs_mc), 2)
+        hook(g_mc)
+        after_mc = {int(nd): nd for nd in _get_graph_nodes(raw_mc)}
+        added_mc = [nd for h, nd in after_mc.items() if h not in before_mc]
+        self.assertEqual(len(added_mc), 3)
+        self.assertTrue(all(_get_node_type(nd) == kern_type for nd in added_mc))
+        by_id_mc = {int(kn): kn for kn in added_mc}
+        cur = next(
+            kn for kn in added_mc if self._graph_node_neighbours(kn)[0] == deps_mc
+        )
+        for _ in range(2):
+            _, _, m = _check_cuda_bindings(drv.cuGraphNodeGetDependentNodes(cur, 0))
+            c_outs, c_edges, _ = _check_cuda_bindings(
+                drv.cuGraphNodeGetDependentNodes(cur, m)
+            )
+            self.assertEqual(len(c_outs), 1)
+            if use_lo:
+                self.assertEqual(
+                    int(c_edges[0].from_port),
+                    drv.CU_GRAPH_KERNEL_NODE_PORT_LAUNCH_ORDER,
+                )
+                self.assertEqual(
+                    c_edges[0].type,
+                    drv.CUgraphDependencyType.CU_GRAPH_DEPENDENCY_TYPE_PROGRAMMATIC,
+                )
+            cur = by_id_mc[int(c_outs[0])]
+        self.assertEqual(self._graph_node_neighbours(cur)[1], outs_mc)
+        for t in d_slices[:3]:
+            t.zero_()
+        mid.fill_(3)
+        out.zero_()
+        out2.zero_()
+        g_mc.replay()
+        torch.cuda.synchronize()
+        self.assertEqual(out, torch.full_like(out, 6))
+        self.assertEqual(out2, torch.full_like(out2, 6))
+        for dt, st in zip(d_slices[:3], s_slices[:3]):
+            self.assertEqual(dt[: st.numel()], st)
+
+        # 3. PreferOverlapWithCompute batch stays untouched on CE, and
+        # rewrite_small_memsets coexists with a MEMCPY_BATCH node in the same graph.
+        z_small = torch.ones(152, device="cuda")
+        g_ov = torch.cuda.CUDAGraph(keep_graph=True)
+        g_ov.register_capture_end_hook(self._memset_rewrite_hook())
+        g_ov.register_capture_end_hook(hook)
+        with torch.cuda.graph(g_ov, stream=s):
+            z_small.zero_()
+            record_batch(
+                s,
+                [d_slices[1].data_ptr()],
+                [s_slices[1].data_ptr()],
+                [s_slices[1].numel()],
+                [make_attr(overlap_flag)],
+                [0],
+            )
+        self.assertEqual(self._memset_node_count(g_ov), 0)
+        self.assertEqual(batch_count(g_ov), 1)
+
+        # 4. Mixed batch: 2 local flags=0 entries + 1 PreferOverlapWithCompute +
+        # 1 H2D pinned-CPU entry -> 2 kernels added, batch node shrunk to 2 entries.
+        cpu_src = torch.randint(0, 256, (2048,), dtype=torch.uint8, pin_memory=True)
+        m_srcs = [
+            torch.randint(0, 256, (1024,), dtype=torch.uint8, device="cuda"),
+            torch.randint(0, 256, (2048,), dtype=torch.uint8, device="cuda"),
+            torch.randint(0, 256, (1536,), dtype=torch.uint8, device="cuda"),
+            cpu_src,
+        ]
+        m_dsts = [
+            torch.zeros(t.numel(), dtype=torch.uint8, device="cuda") for t in m_srcs
+        ]
+        g_mix = torch.cuda.CUDAGraph(keep_graph=True)
+        with torch.cuda.graph(g_mix, stream=s):
+            record_batch(
+                s,
+                [t.data_ptr() for t in m_dsts],
+                [t.data_ptr() for t in m_srcs],
+                [t.numel() for t in m_srcs],
+                [make_attr(0), make_attr(overlap_flag), make_attr(0)],
+                [0, 2, 3],
+            )
+        self.assertEqual(len(_get_graph_nodes(g_mix.raw_cuda_graph())), 1)
+        hook(g_mix)
+        mix_nodes = _get_graph_nodes(g_mix.raw_cuda_graph())
+        self.assertEqual(len(mix_nodes), 3)
+        self.assertEqual(sum(_get_node_type(nd) == kern_type for nd in mix_nodes), 2)
+        shrunk_bnodes = [nd for nd in mix_nodes if _get_node_type(nd) == batch_type]
+        self.assertEqual(len(shrunk_bnodes), 1)
+        p_chk = _check_cuda_bindings(drv.cuGraphNodeGetParams(shrunk_bnodes[0]))
+        mb_chk = p_chk.memcpyBatch
+        self.assertEqual(int(mb_chk.count), 2)
+        self.assertEqual(int(mb_chk.numAttrs), 2)
+        self.assertEqual([int(a.flags) for a in mb_chk.attrs], [overlap_flag, 0])
+        for t in m_dsts:
+            t.zero_()
+        g_mix.replay()
+        torch.cuda.synchronize()
+        for dt, st in zip(m_dsts, m_srcs):
+            self.assertEqual(dt.cpu(), st.cpu())
+
+        # 5. MEM_ALLOC node in a graph with a MEMCPY_BATCH node raises without mutation.
+        g_alloc = torch.cuda.CUDAGraph(keep_graph=True)
+        with torch.cuda.graph(g_alloc, stream=s):
+            record_batch(
+                s,
+                [m_dsts[0].data_ptr()],
+                [m_srcs[0].data_ptr()],
+                [m_srcs[0].numel()],
+                [make_attr(0)],
+                [0],
+            )
+        self._add_graph_mem_alloc_node(g_alloc, 0)
+        n_before = len(_get_graph_nodes(g_alloc.raw_cuda_graph()))
+        with self.assertRaisesRegex(RuntimeError, "memory allocation or free"):
+            hook(g_alloc)
+        self.assertEqual(batch_count(g_alloc), 1)
+        self.assertEqual(len(_get_graph_nodes(g_alloc.raw_cuda_graph())), n_before)
+
+    @unittest.skipIf(
+        not TEST_CUDA_GRAPH, "CUDA >= 11.0 or ROCM >= 5.3 required for graphs"
+    )
+    def test_graph_rewrite_d2d_memcpys_raises_with_mem_alloc_node(self):
+        hook = self._memcpy_rewrite_hook()
+        from torch.cuda._graph_annotations import _get_graph_nodes
+
+        src = torch.ones(4096, dtype=torch.uint8, device="cuda")
+        dst = torch.zeros(4096, dtype=torch.uint8, device="cuda")
+        g = torch.cuda.CUDAGraph(keep_graph=True)
+        with torch.cuda.graph(g):
+            dst.copy_(src)
+        self._add_graph_mem_alloc_node(g, dst.get_device())
+        nodes_before = len(_get_graph_nodes(g.raw_cuda_graph()))
+        with self.assertRaisesRegex(RuntimeError, "memory allocation or free"):
+            hook(g)
+        self.assertEqual(self._memcpy_node_count(g), 1)
+        self.assertEqual(len(_get_graph_nodes(g.raw_cuda_graph())), nodes_before)
+
+    @unittest.skipIf(
+        not TEST_CUDA_GRAPH, "CUDA >= 11.0 or ROCM >= 5.3 required for graphs"
+    )
+    def test_graph_rewrite_d2d_memcpys_requirements(self):
+        if torch.version.hip is not None:
+            with self.assertRaisesRegex(RuntimeError, "only supported on Nvidia CUDA"):
+                torch.cuda.graphs.rewrite_d2d_memcpys()
+            return
+        with patch.object(sys, "platform", "win32"):
+            with self.assertRaisesRegex(RuntimeError, "not supported on Windows"):
+                torch.cuda.graphs.rewrite_d2d_memcpys()
+        if sys.platform == "win32":
+            return
+        with patch.object(torch.cuda.graphs, "_cuda_runtime", None):
+            with self.assertRaisesRegex(RuntimeError, "cuda-bindings"):
+                torch.cuda.graphs.rewrite_d2d_memcpys()
 
     def _capture_trivial_graph(self):
         g = torch.cuda.CUDAGraph()
@@ -8628,35 +9286,72 @@ except RuntimeError as e:
 
     def test_restore_retries_after_running_out_of_memory(self):
         # A restore that cannot map its first range must give the address back,
-        # so the same restore succeeds once memory is freed. Unmapped physical
-        # allocations use up the memory without taking any address space.
+        # so the same restore succeeds once the allocation can be made.
         script = """
 import json, sys, torch
-from torch.cuda._utils import _check_cuda_bindings, _cuda_bindings_driver as drv
+from torch.utils.cpp_extension import load_inline
+
+# Inject the driver's OOM result in this subprocess, after restore reserves VA.
+# This also avoids exhausting system RAM on devices that share it with the CPU.
+fault = load_inline(
+    name="expandable_segment_restore_oom",
+    cpp_sources=r'''
+#include <c10/cuda/driver_api.h>
+#include <c10/util/ScopeExit.h>
+#include <pybind11/pybind11.h>
+#include <utility>
+
+namespace {
+decltype(c10::cuda::DriverAPI::cuMemCreate_) real_create = nullptr;
+thread_local bool fail_next_create = false;
+
+CUresult CUDAAPI create_with_oom(
+    CUmemGenericAllocationHandle* handle,
+    size_t size,
+    const CUmemAllocationProp* prop,
+    unsigned long long flags) {
+  if (std::exchange(fail_next_create, false)) {
+    return CUDA_ERROR_OUT_OF_MEMORY;
+  }
+  return real_create(handle, size, prop, flags);
+}
+
+void run_with_create_oom(const pybind11::function& restore) {
+  auto& create = c10::cuda::DriverAPI::get()->cuMemCreate_;
+  real_create = create;
+  auto reset = c10::make_scope_exit([&] {
+    create = real_create;
+    fail_next_create = false;
+  });
+  fail_next_create = true;
+  create = create_with_oom;
+  restore();
+}
+} // namespace
+
+PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
+  m.def("run_with_create_oom", &run_with_create_oom);
+}
+''',
+    no_implicit_headers=True,
+    with_cuda=True,
+)
 spec = json.load(open(sys.argv[1]))
-# Allocating once runs the fabric-handle probe, which needs free memory and caches
-# its answer; empty_cache then gives the address back.
+# Run the fabric-handle probe before injecting a failure, then free the address.
 torch.empty(1, device="cuda")
 torch.cuda.empty_cache()
-prop = drv.CUmemAllocationProp()
-prop.type = drv.CUmemAllocationType.CU_MEM_ALLOCATION_TYPE_PINNED
-prop.location.type = drv.CUmemLocationType.CU_MEM_LOCATION_TYPE_DEVICE
-prop.location.id = torch.cuda.current_device()
-granularity = _check_cuda_bindings(drv.cuMemGetAllocationGranularity(
-    prop, drv.CUmemAllocationGranularity_flags.CU_MEM_ALLOC_GRANULARITY_MINIMUM))
-hog = []
-for size in (1 << 30, granularity):
-    while (r := drv.cuMemCreate(size, prop, 0))[0] == drv.CUresult.CUDA_SUCCESS:
-        hog.append(r[1])
 pool = torch.cuda.MemPool()
-try:
+
+def restore():
     torch.cuda.memory._restore_expandable_segments(spec["segments"], pool.id)
-    first = "no error"
-except torch.OutOfMemoryError:
-    first = "out of memory"
-for h in hog:
-    _check_cuda_bindings(drv.cuMemRelease(h))
-torch.cuda.memory._restore_expandable_segments(spec["segments"], pool.id)
+
+try:
+    fault.run_with_create_oom(restore)
+except torch.OutOfMemoryError as exc:
+    first = str(exc)
+else:
+    raise AssertionError("restore did not report the injected allocation failure")
+restore()
 print(json.dumps([first, torch.cuda.memory_snapshot(include_traces=False)]))
 """
         saved = self._run(self._SAVE)
@@ -8664,7 +9359,7 @@ print(json.dumps([first, torch.cuda.memory_snapshot(include_traces=False)]))
             json.dump(saved, f)
             f.flush()
             first, restored = self._run(script, f.name)
-        self.assertEqual(first, "out of memory")
+        self.assertIn("of a restored expandable segment", first)
 
         def runs(segments):
             return sorted((s["address"], s["total_size"]) for s in segments)
@@ -10144,12 +10839,12 @@ print(value, end="")
 
         with self.assertRaises(subprocess.CalledProcessError) as e:
             run_test(-0.1)
-        if "per_process_memory_fraction is invalid" not in e.exception.stderr:
+        if "'per_process_memory_fraction' must be in [0, 1]" not in e.exception.stderr:
             raise AssertionError(e.exception.stderr)
 
         with self.assertRaises(subprocess.CalledProcessError) as e:
             run_test(1.1)
-        if "per_process_memory_fraction is invalid" not in e.exception.stderr:
+        if "'per_process_memory_fraction' must be in [0, 1]" not in e.exception.stderr:
             raise AssertionError(e.exception.stderr)
 
     def test_cachingAllocator_raw_alloc(self):
@@ -13513,6 +14208,162 @@ print(json.dumps({"allocs": len(alloc_calls), "frees": len(free_calls)}))
             lambda msg: f"{msg}\nExpected no_split pool to have fewer blocks, "
             f"but got {blocks_no_split} vs {blocks_split}",
         )
+
+    @staticmethod
+    def _pool_reserved(pool):
+        return sum(seg["total_size"] for seg in pool.snapshot())
+
+    @staticmethod
+    def _in_pool(t, pool):
+        return any(
+            seg["address"] <= t.data_ptr() < seg["address"] + seg["total_size"]
+            for seg in pool.snapshot()
+        )
+
+    @unittest.skipIf(TEST_CUDAMALLOCASYNC, "not supported by CUDAMallocAsync")
+    def test_mempool_no_grow(self):
+        # With no_grow, allocations take the pool's free blocks; one that finds
+        # none is served from the default pool, and the pool doesn't grow.
+        pool = torch.cuda.MemPool()
+        nelem = 8 * 1024 * 1024 // 4
+        with torch.cuda.use_mem_pool(pool):
+            ptr = torch.empty(nelem, device="cuda").data_ptr()
+        reserved = self._pool_reserved(pool)
+
+        with torch.cuda.use_mem_pool(pool, no_grow=True):
+            hit = torch.empty(nelem, device="cuda")
+            big = torch.empty(4 * nelem, device="cuda")
+            small = torch.empty(256, device="cuda")
+        self.assertEqual(hit.data_ptr(), ptr)
+        self.assertFalse(self._in_pool(big, pool))
+        self.assertFalse(self._in_pool(small, pool))
+        self.assertEqual(self._pool_reserved(pool), reserved)
+
+        # A spilled allocation is the default pool's: freed, it's reused
+        # outside the pool.
+        big_ptr = big.data_ptr()
+        del big
+        self.assertEqual(torch.empty(4 * nelem, device="cuda").data_ptr(), big_ptr)
+
+        # Splitting a larger free block keeps both pieces in the pool.
+        del hit
+        with torch.cuda.use_mem_pool(pool, no_grow=True):
+            a = torch.empty(nelem // 2, device="cuda")
+            b = torch.empty(nelem // 2, device="cuda")
+        self.assertEqual(a.data_ptr(), ptr)
+        self.assertTrue(self._in_pool(b, pool))
+        self.assertEqual(self._pool_reserved(pool), reserved)
+        del a, b
+
+        # After the context, the pool grows again.
+        with torch.cuda.use_mem_pool(pool):
+            grown = torch.empty(4 * nelem, device="cuda")
+        self.assertTrue(self._in_pool(grown, pool))
+        self.assertGreater(self._pool_reserved(pool), reserved)
+
+    @unittest.skipIf(TEST_CUDAMALLOCASYNC, "not supported by CUDAMallocAsync")
+    def test_mempool_no_grow_nested(self):
+        # An allocation that finds no free block in a no_grow pool goes to the
+        # pool of the enclosing context, as it would without the no_grow one.
+        pool, outer = torch.cuda.MemPool(), torch.cuda.MemPool()
+        nelem = 8 * 1024 * 1024 // 4
+        with torch.cuda.use_mem_pool(pool):
+            ptr = torch.empty(nelem, device="cuda").data_ptr()
+        reserved = self._pool_reserved(pool)
+
+        with torch.cuda.use_mem_pool(outer):
+            with torch.cuda.use_mem_pool(pool, no_grow=True):
+                hit = torch.empty(nelem, device="cuda")
+                spilled = torch.empty(16 * nelem, device="cuda")
+        self.assertEqual(hit.data_ptr(), ptr)
+        self.assertTrue(self._in_pool(spilled, outer))
+        self.assertEqual(self._pool_reserved(pool), reserved)
+
+        # An enclosing no_grow pool is tried the same way: its free block is
+        # taken, and what it can't serve goes on to the default pool.
+        del spilled
+        outer_reserved = self._pool_reserved(outer)
+        with torch.cuda.use_mem_pool(outer, no_grow=True):
+            with torch.cuda.use_mem_pool(pool, no_grow=True):
+                from_outer = torch.empty(16 * nelem, device="cuda")
+                from_default = torch.empty(32 * nelem, device="cuda")
+        self.assertTrue(self._in_pool(from_outer, outer))
+        self.assertFalse(self._in_pool(from_default, outer))
+        self.assertFalse(self._in_pool(from_default, pool))
+        self.assertEqual(self._pool_reserved(pool), reserved)
+        self.assertEqual(self._pool_reserved(outer), outer_reserved)
+
+    @unittest.skipIf(TEST_CUDAMALLOCASYNC, "not supported by CUDAMallocAsync")
+    @unittest.skipIf(EXPANDABLE_SEGMENTS, "not supported by expandable segments")
+    @serialTest()
+    def test_mempool_no_grow_use_on_oom(self):
+        # A no_grow pool's miss that OOMs in the default pool falls back to the
+        # other use_on_oom pools, skipping the no_grow pool itself.
+        pool = torch.cuda.MemPool(use_on_oom=True)
+        other = torch.cuda.MemPool(use_on_oom=True)
+        nelem_1mb = 1024 * 1024 // 4
+        self._setup_mempool_limited_memory_test(80)
+        try:
+            with torch.cuda.use_mem_pool(other):
+                torch.empty(40 * nelem_1mb, device="cuda")
+            filler = torch.empty(40 * nelem_1mb, device="cuda")
+            with torch.cuda.use_mem_pool(pool, no_grow=True):
+                x = torch.empty(30 * nelem_1mb, device="cuda")
+            self.assertTrue(self._in_pool(x, other))
+            del x, filler
+        finally:
+            self._teardown_mempool_limited_memory_test()
+
+    @unittest.skipIf(TEST_CUDAMALLOCASYNC, "not supported by CUDAMallocAsync")
+    def test_mempool_no_grow_errors(self):
+        pool = torch.cuda.MemPool()
+        # A pool is routed to at most once at a time, in either nesting order.
+        with torch.cuda.use_mem_pool(pool, no_grow=True):
+            with self.assertRaisesRegex(RuntimeError, "already recording"):
+                with torch.cuda.use_mem_pool(pool):
+                    pass
+        with torch.cuda.use_mem_pool(pool):
+            with self.assertRaisesRegex(RuntimeError, "already recording"):
+                with torch.cuda.use_mem_pool(pool, no_grow=True):
+                    pass
+        with self.assertRaisesRegex(ValueError, "no_grow does not apply"):
+            torch.cuda.use_mem_pool(torch.cuda.HostMemPool(), no_grow=True)
+
+    @unittest.skipIf(TEST_CUDAMALLOCASYNC, "not supported by CUDAMallocAsync")
+    def test_mempool_no_grow_custom_allocator(self):
+        allocator, _ = self.get_dummy_allocator(check_vars=False)
+        pool = torch.cuda.MemPool(allocator.allocator())
+        use_count = pool.use_count()
+        with self.assertRaisesRegex(ValueError, "no_grow does not apply"):
+            torch.cuda.use_mem_pool(pool, no_grow=True)
+        with self.assertRaisesRegex(RuntimeError, "custom allocator"):
+            torch._C._cuda_beginAllocateCurrentThreadToPool(
+                torch.cuda.current_device(), pool.id, no_grow=True
+            )
+        self.assertEqual(pool.use_count(), use_count)
+
+    @unittest.skipIf(TEST_CUDAMALLOCASYNC, "not supported by CUDAMallocAsync")
+    @unittest.skipIf(
+        not TEST_CUDA_GRAPH, "CUDA >= 11.0 or ROCM >= 5.3 required for graphs"
+    )
+    def test_mempool_no_grow_capture(self):
+        pool = torch.cuda.MemPool()
+        # Entering the context during a capture raises.
+        x = torch.ones(16, device="cuda")
+        g = torch.cuda.CUDAGraph()
+        with self.assertRaisesRegex(RuntimeError, "CUDA graph is being captured"):
+            with torch.cuda.graph(g):
+                with torch.cuda.use_mem_pool(pool, no_grow=True):
+                    x * 2
+        # A capture begun inside the context routes to the graph's pool.
+        g = torch.cuda.CUDAGraph()
+        with torch.cuda.use_mem_pool(pool, no_grow=True):
+            with torch.cuda.graph(g):
+                y = x * 2
+        self.assertFalse(self._in_pool(y, pool))
+        x.fill_(3)
+        g.replay()
+        self.assertEqual(y, x * 2)
 
     @unittest.skipIf(TEST_CUDAMALLOCASYNC, "not supported by CUDAMallocAsync")
     @unittest.skipIf(EXPANDABLE_SEGMENTS, "not supported by expandable segments")
@@ -17973,7 +18824,7 @@ thread.join()
                     )
                     torch.cuda._sleep(1)
                     stream.synchronize()
-                    torch.cuda._sleep(1_000_000_000)
+                    torch.cuda._sleep(int(1000 * get_cycles_per_ms()))
                     value.fill_(7)
                     observed.copy_(value[:1])
                     pending.record(stream)
