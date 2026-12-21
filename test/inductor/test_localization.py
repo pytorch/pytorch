@@ -20,6 +20,7 @@ import io
 import unittest
 import warnings
 import weakref
+from concurrent.futures import ThreadPoolExecutor
 from typing import NamedTuple
 from unittest import mock
 
@@ -443,6 +444,28 @@ class TestLocalizeContract(TestCase):
         # like (out_features, in_features).
         self.assertEqual(tuple(m.fc.weight.shape), (128, 64))
         self.assertEqual(tuple(m.fc.bias.shape), (128,))
+
+    @_requires_green_contexts
+    @torch.inference_mode()
+    def test_cross_thread_localization(self):
+        model = nn.Linear(8, 8, device="cuda")
+        other_device = (model.weight.get_device() + 1) % torch.cuda.device_count()
+        other = nn.Linear(8, 8, device=f"cuda:{other_device}")
+        x = torch.ones(2, 8, device="cuda")
+        torch.cuda.localize(model)
+
+        with ThreadPoolExecutor(1) as pool:
+            with self.assertRaisesRegex(RuntimeError, "single host thread"):
+                pool.submit(torch.inference_mode()(torch.cuda.localize), other).result()
+            # Re-recording this event can corrupt an in-flight owner forward.
+            with mock.patch.object(model.weight._default_event, "record") as record:
+                with self.assertRaisesRegex(RuntimeError, "single host thread"):
+                    pool.submit(torch.inference_mode()(model), x).result()
+                record.assert_not_called()
+            with self.assertRaisesRegex(RuntimeError, "single host thread"):
+                pool.submit(torch.inference_mode()(model.weight.sum)).result()
+        self.assertFalse(_is_localized_tensor(other.weight))
+        model(x)
 
     @_requires_green_contexts
     def test_inplace_update_of_localized_param_raises(self):

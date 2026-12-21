@@ -27,6 +27,7 @@ from __future__ import annotations
 
 import copyreg
 import os
+import threading
 import warnings
 import weakref
 from typing import Any, NamedTuple, TYPE_CHECKING
@@ -60,6 +61,24 @@ def _warn_once(message: str, stacklevel: int = 1) -> None:
 # ---------------------------------------------------------------------------
 # Per-device execution resources and per-localize memory pools.
 # ---------------------------------------------------------------------------
+
+
+class _LocalizationThread(threading.local):
+    # Dynamo guards this per-thread flag on cache hits, including graph replay.
+    is_owner = False
+
+
+_thread = _LocalizationThread()
+_owner_lock = threading.Lock()
+_owner_claimed = False
+
+
+def _check_thread() -> None:
+    if not _thread.is_owner:
+        raise RuntimeError(
+            "CUDA localization requires a single host thread per process. "
+            "Call torch.cuda.localize() and run all localized models on the same thread."
+        )
 
 
 class _LocalizationContext:
@@ -373,6 +392,7 @@ class _LocalizedTensor(torch.Tensor):
         # dispatch.
         def reify(t: Any) -> Any:
             if isinstance(t, _LocalizedTensor):
+                _check_thread()
                 return torch.cat(t._halves, dim=0)
             if isinstance(t, (list, tuple)):
                 return type(t)(reify(x) for x in t)
@@ -405,6 +425,7 @@ class _LocalizedTensor(torch.Tensor):
 
         Output halves are concatenated along ``dim -1``.
         """
+        _check_thread()
         localized_args = meta.localized_args
 
         # How the caller passed each registered position: by keyword (the
@@ -682,12 +703,13 @@ def localize(
           module in place and does not roll back completed swaps. If an
           allocation fails during conversion, the module may be partially
           localized. Discard it and recreate it before retrying.
-        * **Single-threaded.** On each CUDA device, use the same host thread
-          for all calls to :func:`localize` and all localized forward passes,
-          even for independent modules.
-          This restriction is not enforced at runtime. Concurrent calls can
-          silently produce incorrect results. Different caller streams share
-          one branch stream per domain, so a slow call can delay later calls.
+        * **Single-threaded.** The first call to :func:`localize` binds
+          localization to that host thread for the lifetime of the process.
+          This includes calls that skip all parameters or fail parameter validation.
+          Calls to :func:`localize` and localized forward passes from other
+          threads raise a :class:`RuntimeError`, even on different devices.
+          Different caller streams share one branch stream per domain, so
+          a slow call can delay later calls.
         * **Eager only.** Localizing CUDA parameters or running a localized
           forward during CUDA graph capture raises a :class:`RuntimeError`.
         * **Read-only parameters.** Finish all weight changes (loading
@@ -752,6 +774,13 @@ def localize(
             "torch.cuda.localize() does not support cuBLAS workspace caching. "
             "Set TORCH_CUBLAS_WORKSPACE_CACHE=0 before starting the process."
         )
+
+    global _owner_claimed
+    with _owner_lock:
+        if not _owner_claimed:
+            _thread.is_owner = True
+            _owner_claimed = True
+    _check_thread()
 
     _register_default_localizable_ops()
 
