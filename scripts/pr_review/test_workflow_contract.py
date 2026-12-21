@@ -7866,9 +7866,9 @@ class TestTheSandboxReviewIsTheHostedOne(unittest.TestCase):
     runs for a PR, and `publish` reads its verdict and result and names it."""
 
     ACTION = "pytorch/ci-infra/osdc/modules/agent-sandbox/action"
-    # The flags the sandbox harness sets itself (the model from the manifest,
-    # `--setting-sources user`, and `--strict-mcp-config` with its own MCP
-    # config), so `review`'s are left out.
+    # `review`'s flags the dispatcher refuses: the manifest sets the model, the
+    # harness passes `--setting-sources user` (so the PR's .mcp.json is not
+    # read), and `--strict-mcp-config` only with an MCP config of its own.
     DROPPED = (
         "--model ${{ env.REVIEW_MODEL }}",
         "--setting-sources user",
@@ -8044,7 +8044,8 @@ class TestTheSandboxReviewIsTheHostedOne(unittest.TestCase):
                 self.assertEqual(
                     args, sandbox_args.stage_args(env[f"{key}_CLAUDE_ARGS"], prompt)
                 )
-                # check_args' count and size limits only, not its flag and path checks.
+                # check_args' count and size limits and its denied flags, not its
+                # path checks.
                 self.assertLessEqual(len(args), 64)
                 self.assertLessEqual(sum(len(a.encode()) for a in args), 16 * 1024)
                 denied = [
@@ -8056,9 +8057,12 @@ class TestTheSandboxReviewIsTheHostedOne(unittest.TestCase):
         """The action only warns when the dispatcher drops an output past the
         manifest's cap, so stage A can succeed with no execution.json."""
         run = model_step(self.job, "arev")
-        guard = run.index("if [ ! -f /tmp/stage-a-execution.json ]; then")
-        self.assertLess(guard, run.index("jq "))
-        self.assertIn("::error::stage A returned no execution.json", run)
+        self.assertRegex(
+            run,
+            r"if \[ ! -f /tmp/stage-a-execution\.json \]; then\n"
+            r'\s*echo "::error::stage A returned no execution\.json[^"]*"\n'
+            r"\s*exit 1\n\s*fi\n\s*jq ",
+        )
 
     def test_the_job_runs_nothing_but_its_steps_and_the_runner_container(self):
         self.assertEqual(
