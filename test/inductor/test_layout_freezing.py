@@ -222,6 +222,47 @@ class TestLayoutFreezingCUDA(TestCase):
         # bf16 outputs of magnitude ~100 (ulp 0.5); compiled and eager round differently
         self.assertEqual(actual, fn(x), atol=2.0, rtol=2e-2)
 
+    def test_custom_op_autotune_input_gen_fn_flexible_input(self):
+        from torch._inductor.kernel.custom_op import (
+            CustomOpConfig,
+            register_custom_op_autotuning,
+        )
+
+        device = "cuda"
+
+        @torch.library.custom_op(
+            "test_layout_freezing::mulw",
+            mutates_args=(),
+            tags=(torch.Tag.flexible_layout,),
+        )
+        def mulw(x: torch.Tensor, w: torch.Tensor) -> torch.Tensor:
+            return x * w
+
+        @mulw.register_fake
+        def _(x, w):
+            return torch.empty_like(x)
+
+        register_custom_op_autotuning(
+            mulw,
+            configs=[
+                CustomOpConfig(lambda x, w: x * w),
+                CustomOpConfig(lambda x, w: (x * 2) * w * 0.5),
+            ],
+            name="mulw_autotuned",
+            input_gen_fns={"x": lambda t: torch.randn_like(t, device=device)},
+        )
+
+        def fn(a, b, c, d, e, w):
+            # many reads plus a second user: realized with a flexible layout
+            x = (a.t() + b.t() + c.t() + d.t() + e.t()).relu()
+            return mulw(x, w), x + 1
+
+        args = [torch.randn(256, 512, device=device) for _ in range(5)]
+        args.append(torch.randn(256, device=device))
+        with inductor_config.patch(max_autotune=True):
+            actual = torch.compile(fn)(*args)
+        self.assertEqual(actual, fn(*args))
+
 
 if __name__ == "__main__":
     run_tests()
