@@ -137,6 +137,7 @@ from ..source import (
     ChainedSource,
     ConstDictKeySource,
     ConvertIntSource,
+    DequeGetItemSource,
     DictGetItemSource,
     DictSubclassGetItemSource,
     DynamicScalarSource,
@@ -164,6 +165,7 @@ from ..source import (
     SkipGuardSource,
     Source,
     SubclassAttrListSource,
+    TupleGetItemSource,
     TupleIteratorGetItemSource,
     TypeDictSource,
     TypeMROSource,
@@ -2508,7 +2510,7 @@ class VariableBuilder:
             output = [
                 LazyVariableTracker.create(
                     tuple.__getitem__(value, i),
-                    source=GetItemSource(self.get_source(), i),
+                    source=TupleGetItemSource(self.get_source(), i),
                     tx=self.tx,
                 )
                 for i in range(tuple.__len__(value))
@@ -2555,7 +2557,7 @@ class VariableBuilder:
             output = [
                 LazyVariableTracker.create(
                     collections.deque.__getitem__(value, i),
-                    source=GetItemSource(self.get_source(), i),
+                    source=DequeGetItemSource(self.get_source(), i),
                     tx=self.tx,
                 )
                 for i in range(collections.deque.__len__(value))

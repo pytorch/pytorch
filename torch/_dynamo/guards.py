@@ -178,6 +178,7 @@ from .source import (
     CurrentStreamSource,
     DataclassFieldsSource,
     DefaultsSource,
+    DequeGetItemSource,
     DictGetItemSource,
     DictSubclassGetItemSource,
     DynamicScalarSource,
@@ -205,6 +206,7 @@ from .source import (
     ShapeEnvSource,
     SubclassAttrListSource,
     TorchFunctionModeStackSource,
+    TupleGetItemSource,
     TupleIteratorGetItemSource,
     TypeDictSource,
     TypeMROSource,
@@ -1502,14 +1504,16 @@ class GuardBuilder(GuardBuilderBase):
                 example_value=example_value,
                 guard_manager_enum=guard_manager_enum,
             )
-        if istype(source, ListGetItemSource):
-            return base_guard_manager.list_getitem_manager(
-                key=source.index,
+        if istype(source, DequeGetItemSource):
+            return base_guard_manager.lambda_manager(
+                python_lambda=lambda dq, i=source.index: collections.deque.__getitem__(
+                    dq, i
+                ),
                 source=source_name,
                 example_value=example_value,
                 guard_manager_enum=guard_manager_enum,
             )
-        if istype(source, GetItemSource):
+        if istype(source, (GetItemSource, ListGetItemSource, TupleGetItemSource)):
             if isinstance(base_example_value, (dict, collections.OrderedDict)):
                 raise AssertionError("Use DictGetItemSource")
             if isinstance(base_example_value, list) and not source.index_is_slice:

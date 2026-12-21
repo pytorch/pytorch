@@ -1026,6 +1026,29 @@ class DequeSubclass(collections.deque):
 class SubclassSideEffectTests(torch._dynamo.test_case.TestCase):
     hw_classification = HardwareClassification.GENERIC
 
+    @parametrize("cls", [tuple, collections.deque])
+    def test_unpack_subclass_with_overridden_getitem(self, cls):
+        class Sequence(cls):
+            def __getitem__(self, index):
+                return 99
+
+        @torch.compiler.nested_compile_region
+        def add_item(x, items):
+            (item,) = items
+            return x + item
+
+        def fn(x, items):
+            (item,) = items
+            return add_item(x, items), item, items[0]
+
+        counter = torch._dynamo.testing.CompileCounter()
+        compiled = torch.compile(fn, backend=counter, fullgraph=True)
+        x = torch.ones(3)
+        for item in (x + 1, x.long(), x + 2):
+            items = Sequence([item])
+            self.assertEqual(compiled(x, items), fn(x, items))
+        self.assertEqual(counter.frame_count, 2)
+
     # A container subclass input can mutate on two axes at once: the builtin
     # contents and the instance __dict__. Both must be replayed on the caller's
     # object.

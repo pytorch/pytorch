@@ -17,11 +17,12 @@ guard generation, and in code reconstruction by providing methods to rebuild
 the code needed to recreate values.
 """
 
+import collections
 import dataclasses
 import enum
 import functools
 from collections.abc import Callable
-from typing import Any, TYPE_CHECKING
+from typing import Any, ClassVar, TYPE_CHECKING
 
 from torch import device as device_type
 from torch._guards import (
@@ -1148,57 +1149,55 @@ class DictSubclassGetItemSource(ChainedSource):
 
 
 @dataclass_with_cached_hash(frozen=True)
-class ListGetItemSource(GetItemSource):
-    """
-    Same as GetItemSource with reconstruct and name overridden to be list specific.
-    """
+class SequenceGetItemSource(GetItemSource):
+    """Unpacking a sequence subclass reads its storage without calling overrides."""
+
+    sequence_type: ClassVar[type]
 
     def can_reconstruct(
         self, codegen: "PyCodegen", *, visiting: set[int]
     ) -> ReconstructionStatus:
-        if type(self).reconstruct is not ListGetItemSource.reconstruct:
+        if type(self).reconstruct is not SequenceGetItemSource.reconstruct:
             return ReconstructionStatus.UNKNOWN
         if self.index_is_slice or type(self.index) is not int:
             return ReconstructionStatus.UNKNOWN
         return codegen.can_reconstruct(self.base, visiting=visiting)
 
     def reconstruct(self, codegen: "PyCodegen") -> None:
-        # Reconstruct list.__getitem__(lst, index) to avoid any side effects
-        # from possibly overridden __getitem__.
-
-        # Load list.__getitem__
-        codegen.add_push_null(
-            lambda: codegen.load_import_from(utils.__name__, "list_getitem")
-        )
-
-        # Load the list
+        getter = f"{self.sequence_type.__name__}_getitem"
+        codegen.add_push_null(lambda: codegen.load_import_from(utils.__name__, getter))
         codegen(self.base)
-
-        # Load the index
         if self.index_is_slice:
             raise RuntimeError(
-                "List[slice] is a temporary object and should not have a source"
+                "A sliced sequence is temporary and cannot have a source"
             )
-        else:
-            codegen.append_output(codegen.create_load_const(self.index))
-
+        codegen.append_output(codegen.create_load_const(self.index))
         codegen.extend_output(create_call_function(2, False))
 
     @functools.cached_property
     def _name_template(self) -> str:
-        # Index can be of following types
-        # 1) index is a slice - example 1:4
-        # 2) index is a constant - example string, integer
-        if isinstance(self.index, Source):
-            raise AssertionError(
-                f"ListGetItemSource index must not be a Source, got {type(self.index)}"
-            )
-        if self.index_is_slice:
-            raise RuntimeError(
-                "List[slice] is a temporary object and should not have a source"
-            )
-        else:
-            return f"list.__getitem__({{0}}, {_esc_str(self.index, apply_repr=True)})"
+        if self.index_is_slice or isinstance(self.index, Source):
+            raise AssertionError("Sequence items need a constant index")
+        cls = self.sequence_type
+        name = cls.__name__
+        if cls.__module__ != "builtins":
+            name = f"__import__({cls.__module__!r}).{name}"
+        return f"{name}.__getitem__({{0}}, {_esc_str(self.index, apply_repr=True)})"
+
+
+@dataclass_with_cached_hash(frozen=True)
+class ListGetItemSource(SequenceGetItemSource):
+    sequence_type = list
+
+
+@dataclass_with_cached_hash(frozen=True)
+class TupleGetItemSource(SequenceGetItemSource):
+    sequence_type = tuple
+
+
+@dataclass_with_cached_hash(frozen=True)
+class DequeGetItemSource(SequenceGetItemSource):
+    sequence_type = collections.deque
 
 
 @dataclass_with_cached_hash(frozen=True)
