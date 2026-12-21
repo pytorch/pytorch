@@ -45,6 +45,7 @@ from ..utils import (
     get_current_backend,
     IndentedBuffer,
     ir_dataclass,
+    is_strict_cuda_triton,
     ScopedDict,
     sympy_dot,
     sympy_index_symbol,
@@ -182,6 +183,27 @@ class WorkspaceArg(CodegenSymbol):
     @staticmethod
     def unique_name(prefix: str = "workspace_") -> str:
         return f"{prefix}{next(V.graph.workspace_id)}"
+
+    @staticmethod
+    def shared_name(tag: str, device: torch.device) -> str:
+        """A stable, device-scoped name shared by every workspace of one kind.
+
+        `unique_name` gives every workspace a fresh name, which forces one
+        allocation and one zero-fill per call site.  That is required for
+        ZERO_ON_CALL, where a kernel may leave the buffer dirty, but it defeats
+        sharing for ZERO_PER_GRAPH: those kernels re-zero the buffer before
+        returning, so one buffer can serve all of them.  Because
+        `PythonWrapperCodegen.generate_workspace_allocation` merges same-named
+        ZERO_PER_GRAPH workspaces through `WorkspaceArg.maximum`, handing out a
+        stable name turns N per-call-site allocations plus N zero-fills into a
+        single allocation plus a single zero-fill per graph.  The device is part
+        of the name because the merge only happens within one device.
+        """
+        from torch.fx.experimental.proxy_tensor import _coor_enabled
+
+        # Rank-independent under compile-on-one-rank, as in `semaphores`.
+        suffix = "" if _coor_enabled() or device.index is None else f"_{device.index}"
+        return f"workspace_{tag}_{device.type}{suffix}"
 
     @staticmethod
     def can_join(a: WorkspaceArg, b: WorkspaceArg) -> bool:
@@ -375,6 +397,17 @@ class DeviceOpOverrides:
 
     def device_guard(self, device_idx: DeviceIdx) -> str:
         raise NotImplementedError
+
+    def device_exchange_functions(self) -> tuple[str, str] | None:
+        """Return the qualified names of an (exchange, restore) function pair, or
+        None.
+
+        exchange(idx) makes idx the current device and returns the previous one;
+        restore(prev_idx) switches back. The wrapper calls them in a try/finally
+        instead of entering device_guard(), which avoids a Python context
+        manager on every call. None keeps device_guard().
+        """
+        return None
 
     def current_device_idx_expr(self) -> str:
         # Runtime expression evaluating to the current device index. Used under
@@ -589,7 +622,11 @@ def get_backend_features(
         device = torch.device(device_type)
     scheduling_ctor = get_scheduling_for_device(device_type)
     if not scheduling_ctor:
-        raise AssertionError(f"no scheduling registered for device {device_type}")
+        # A device without a scheduling, such as meta, generates no kernels:
+        # its lowerings, which ask for features (every reduction asks for
+        # LOGICAL_INDEX_ARGREDUCE), get none, as from is_triton(). A kernel on
+        # it still fails in Scheduler.create_backend.
+        return OrderedSet()
     scheduling = scheduling_ctor(None)
     features = OrderedSet(scheduling.get_backend_features(device))
     if device_type == "cuda":
@@ -985,6 +1022,8 @@ def deduce_output_dtype_by_name(
         return V.graph.get_dtype(buf_name)  # type: ignore[arg-type]
     elif op_name == "to_dtype_bitcast":
         return kwargs["dtype"] if "dtype" in kwargs else args[-2]
+    elif op_name == "to_dtype_rounded":
+        return kwargs["dtype"] if "dtype" in kwargs else args[-3]
     return None
 
 
@@ -1494,6 +1533,8 @@ def _all_in_parens(string: str) -> bool:
 
 # pyrefly: ignore [inconsistent-inheritance]
 class OpOverrides(BasicMathOpsMixin, OpDecompositions, OpsHandler[Any]):
+    """Defaults shared by the code-generating backends' op overrides."""
+
     @staticmethod
     def paren(string: OpVarT) -> OpVarT:
         if (
@@ -1654,6 +1695,13 @@ class OpOverrides(BasicMathOpsMixin, OpDecompositions, OpsHandler[Any]):
             f"{type(self).__name__}: dot only implemented for Triton backend"
         )
 
+    def to_dtype_rounded(
+        self, x: OpVarT, dtype: torch.dtype, src_dtype: torch.dtype, rounding: str
+    ) -> OpVarT:
+        raise NotImplementedError(
+            f"{type(self).__name__}: to_dtype_rounded only implemented for Triton and C++ backends"
+        )
+
     def inline_asm_elementwise(
         self,
         *inputs: OpVarT,
@@ -1752,6 +1800,20 @@ def _triton_cyl_bessel_i(order: int, x: str) -> str:
     )
 
 
+def _strict_triton_special(name: str, default: Callable[[Any], str]):
+    def impl(x: Any) -> str:
+        from .triton import triton_arg_dtype
+
+        if is_strict_cuda_triton() and triton_arg_dtype(x) in (
+            torch.float32,
+            torch.float64,
+        ):
+            return f"triton_helpers.aten_{name}({x})"
+        return default(x)
+
+    return impl
+
+
 # NB: if you add a new special function, don't forget to update
 # torch._inductor.ops_handler too
 pointwise_overrides_data: dict[str, OverridesData] = dict(
@@ -1763,25 +1825,25 @@ pointwise_overrides_data: dict[str, OverridesData] = dict(
     bessel_j0=OverridesData(
         type_promotion_kind=ELEMENTWISE_TYPE_PROMOTION_KIND.INT_TO_FLOAT,
         cpp=lambda x: f"bessel_j0_forward({x})",
-        triton=lambda x: _triton_bessel(0, "j", x),
+        triton=_strict_triton_special("bessel_j0", lambda x: _triton_bessel(0, "j", x)),
         name="special_bessel_j0",
     ),
     bessel_j1=OverridesData(
         type_promotion_kind=ELEMENTWISE_TYPE_PROMOTION_KIND.INT_TO_FLOAT,
         cpp=lambda x: f"bessel_j1_forward({x})",
-        triton=lambda x: _triton_bessel(1, "j", x),
+        triton=_strict_triton_special("bessel_j1", lambda x: _triton_bessel(1, "j", x)),
         name="special_bessel_j1",
     ),
     bessel_y0=OverridesData(
         type_promotion_kind=ELEMENTWISE_TYPE_PROMOTION_KIND.INT_TO_FLOAT,
         cpp=lambda x: f"bessel_y0_forward({x})",
-        triton=lambda x: _triton_bessel(0, "y", x),
+        triton=_strict_triton_special("bessel_y0", lambda x: _triton_bessel(0, "y", x)),
         name="special_bessel_y0",
     ),
     bessel_y1=OverridesData(
         type_promotion_kind=ELEMENTWISE_TYPE_PROMOTION_KIND.INT_TO_FLOAT,
         cpp=lambda x: f"bessel_y1_forward({x})",
-        triton=lambda x: _triton_bessel(1, "y", x),
+        triton=_strict_triton_special("bessel_y1", lambda x: _triton_bessel(1, "y", x)),
         name="special_bessel_y1",
     ),
     digamma=OverridesData(
@@ -1795,7 +1857,7 @@ pointwise_overrides_data: dict[str, OverridesData] = dict(
     erfcx=OverridesData(
         type_promotion_kind=ELEMENTWISE_TYPE_PROMOTION_KIND.INT_TO_FLOAT,
         cpp=lambda x: f"calc_erfcx({x})",
-        triton=lambda x: f"libdevice.erfcx({x})",
+        triton=_strict_triton_special("erfcx", lambda x: f"libdevice.erfcx({x})"),
         name="special_erfcx",
     ),
     fma=OverridesData(
@@ -1818,6 +1880,7 @@ pointwise_overrides_data: dict[str, OverridesData] = dict(
     mul_rn=OverridesData(
         type_promotion_kind=ELEMENTWISE_TYPE_PROMOTION_KIND.DEFAULT,
         cpp=lambda x, y: f"({x}) * ({y})",  # C++ doesn't need special handling
+        cppvec=lambda x, y: f"{x} * {y}",
         triton=lambda x, y: f"({x}) * ({y})"
         if torch.version.hip
         else f"libdevice.mul_rn({x}, {y})",
@@ -2730,6 +2793,11 @@ class Kernel(CodeGen, Generic[CSEVariableType]):
         # Set minimum number of elements processed per thread.
         self.min_elem_per_thread = 1
         self.kernel_name: str | None = None
+        # "i32" or "i64" when this kernel is the int32 or the int64 version of a kernel
+        # built with both (config.dual_index_dtype_kernels), else None. The Triton
+        # backend adds it to the kernel's name, so that the wrapper code, profiles and
+        # tlparse show which version ran.
+        self.dual_index_dtype_version: str | None = None
 
     @contextlib.contextmanager
     def set_current_node(self, node: SchedulerNode) -> Iterator[None]:

@@ -16,6 +16,7 @@ import subprocess
 import sys
 import tempfile
 import textwrap
+import unittest
 import unittest.mock
 import xml.etree.ElementTree as ET
 from pathlib import Path
@@ -33,7 +34,19 @@ from torch.testing._internal.common_utils import (
     getRocmVersion, TemporaryFileName, sanitize_pytest_xml, set_cwd, add_skip_condition, check_if_enable, lazy_skip_if, skip_reason_at_collection,
     HardwareClassification,
 )
-from torch.testing._internal.common_cuda import _get_torch_rocm_version, has_device_side_assert
+from torch.testing._internal.common_cuda import (
+    SM100OrLater,
+    SM120OrLater,
+    SM53OrLater,
+    SM60OrLater,
+    SM70OrLater,
+    SM75OrLater,
+    SM80OrLater,
+    SM89OrLater,
+    SM90OrLater,
+    _get_torch_rocm_version,
+    has_device_side_assert,
+)
 from torch.testing._internal.common_device_type import \
     (PYTORCH_TESTING_DEVICE_EXCEPT_FOR_KEY, PYTORCH_TESTING_DEVICE_ONLY_FOR_KEY, dtypes,
      get_device_type_test_bases, instantiate_device_type_tests, onlyCPU, onlyCUDA, onlyNativeDeviceTypes,
@@ -4429,9 +4442,18 @@ class TestImports(TestCase):
                            "torch.testing._internal.distributed.",  # just fails
                            "torch.ao.pruning._experimental.",  # depends on pytorch_lightning, not user-facing
                            "torch.onnx._internal",  # depends on onnx-script
+                           "torch._inductor.runtime.cuda_native_mv",  # depends on triton
                            "torch._inductor.runtime.triton_helpers",  # depends on triton
                            "torch._native.flydsl.intrinsics",  # depends on flydsl
                            "torch._native.cutedsl",  # depends on cutlass
+                           'torch._native.ops.pointwise.kernel',
+                           'torch._native.ops.pointwise.ops',
+                           'torch._native.ops.pointwise.tma',
+                           'torch._native.ops.pointwise.transpose_copy',
+                           'torch._native.ops.pointwise.transpose_tma',
+                           'torch._native.ops.pointwise._packing',
+                           'torch._native.ops.pointwise._transpose',
+                           'torch._native.ops.rng.cutedsl_kernels',
                            "torch._native.ops.reductions.traits",  # depends on cutlass
                            "torch._native.ops.bmm_outer_product.triton_kernels",  # depends on triton
                            "torch._native.ops.foreach_mm",  # depends on nvmath-python, cuda-python
@@ -4697,6 +4719,96 @@ class TestOpInfos(TestCase):
 # Tests that validate the various sample generating functions on each OpInfo.
 class TestOpInfoSampleFunctions(TestCase):
 
+    @parametrize("seed", [0, 1, 2])
+    @dtypes(torch.int8, torch.int16, torch.int32, torch.int64, torch.float32, torch.float64)
+    def test_rpow_reference_scalar_domain(self, device, dtype, seed):
+        from torch.testing._internal.opinfo.core import reference_inputs_elementwise_binary
+
+        op = next(op for op in op_db if op.name == "__rpow__")
+        torch.manual_seed(seed)
+        original = list(reference_inputs_elementwise_binary(op, device, dtype, False))
+        torch.manual_seed(seed)
+        samples = list(op.reference_inputs(device, dtype, set_seed=False))
+        self.assertEqual(len(samples), len(original))
+        self.assertTrue(any(not isinstance(sample.input, torch.Tensor) for sample in samples))
+        self.assertTrue(any(isinstance(sample.input, torch.Tensor) and (sample.input < 0).any() for sample in samples))
+        for sample in samples:
+            output = op.op(sample.input, *sample.args, **sample.kwargs)
+            self.assertEqual(output.shape, torch.broadcast_shapes(
+                *(value.shape for value in (sample.input, *sample.args) if isinstance(value, torch.Tensor))))
+
+    @parametrize("requires_grad", [False, True])
+    @dtypes(torch.float32, torch.float64)
+    def test_where_reference_scalar_gradients(self, device, dtype, requires_grad):
+        from torch.utils._pytree import tree_leaves
+
+        op = next(op for op in op_db if op.name == "where")
+        samples = list(op.reference_inputs(device, dtype, requires_grad=requires_grad))
+        for sample in samples:
+            output = op.op(sample.input, *sample.args, **sample.kwargs)
+            tensors = [value for value in tree_leaves((sample.input, sample.args))
+                       if isinstance(value, torch.Tensor) and value.requires_grad]
+            if tensors and output.requires_grad:
+                grads = torch.autograd.grad(output, tensors, grad_outputs=torch.ones_like(output), allow_unused=True)
+                self.assertEqual(len(grads), len(tensors))
+
+    @parametrize("op_name", ["add", "remainder"])
+    @parametrize("requires_grad", [False, True])
+    @dtypes(torch.float16, torch.bfloat16, torch.float32, torch.float64)
+    def test_binary_scalar_reference_gradients(self, device, dtype, op_name, requires_grad):
+        from torch.testing._internal.opinfo.core import generate_elementwise_binary_with_scalar_samples
+
+        op = next(op for op in op_db if op.name == op_name and not op.variant_test_name)
+        samples = list(generate_elementwise_binary_with_scalar_samples(
+            op, device=device, dtype=dtype, requires_grad=requires_grad))
+        scalar_samples = [sample for sample in samples if not isinstance(sample.input, torch.Tensor)]
+        self.assertTrue(scalar_samples)
+        for sample in samples:
+            scalar_left = not isinstance(sample.input, torch.Tensor)
+            tensors = [value for value in (sample.input, *sample.args) if isinstance(value, torch.Tensor)]
+            expected_grad = requires_grad and bool(tensors) and not (op_name == "remainder" and scalar_left)
+            for value in tensors:
+                self.assertEqual(value.requires_grad, expected_grad)
+            with torch.enable_grad():
+                output = op.op(sample.input, *sample.args, **sample.kwargs)
+                self.assertEqual(output.requires_grad, expected_grad)
+                if expected_grad:
+                    grads = torch.autograd.grad(output.sum(), tensors)
+                    self.assertEqual(len(grads), len(tensors))
+
+    @parametrize("requires_grad", [False, True])
+    @dtypes(torch.float32, torch.float64)
+    def test_binary_reference_input_gradients(self, device, dtype, requires_grad):
+        from torch.testing._internal.opinfo.core import generate_elementwise_binary_noncontiguous_tensors
+
+        op = next(op for op in op_db if op.name == "add" and not op.variant_test_name)
+        with torch.no_grad():
+            samples = list(generate_elementwise_binary_noncontiguous_tensors(
+                op, device=device, dtype=dtype, requires_grad=requires_grad))
+        self.assertTrue(samples)
+        self.assertTrue(any(not sample.input.is_contiguous() for sample in samples))
+        for sample in samples:
+            for tensor in (sample.input, *sample.args):
+                self.assertEqual(tensor.requires_grad, requires_grad)
+
+    @parametrize("op_name", ["addcmul", "addcdiv", "clamp", "where"])
+    @parametrize("requires_grad", [False, True])
+    @dtypes(torch.float32, torch.float64)
+    def test_ternary_reference_input_gradients(self, device, dtype, op_name, requires_grad):
+        from torch.utils._pytree import tree_leaves
+
+        op = next(op for op in op_db if op.name == op_name and not op.variant_test_name)
+        samples = list(op.reference_inputs(device, dtype, requires_grad=requires_grad))
+        tensors = [t for sample in samples for t in tree_leaves((sample.input, sample.args, sample.kwargs))
+                   if isinstance(t, torch.Tensor)]
+        self.assertTrue(tensors)
+        self.assertEqual(any(t.requires_grad for t in tensors), requires_grad)
+        for t in tensors:
+            if not t.is_floating_point() and not t.is_complex():
+                self.assertFalse(t.requires_grad)
+        if op_name != "addcdiv":
+            self.assertTrue(any(not t.is_floating_point() and not t.is_complex() for t in tensors))
+
     @ops(op_db, dtypes=OpDTypes.any_one)
     def test_opinfo_sample_generators(self, device, dtype, op):
         # Test op.sample_inputs doesn't generate multiple samples when called
@@ -4941,11 +5053,29 @@ class TestHardwareClassifications(TestCase):
                 self.assertEqual(ran, {"test_cuda", "test_unclassified"}, output)
 
 
+@unittest.skipUnless(TEST_WITH_ROCM, "ROCm only")
+class TestSMOrLater(TestCase):
+    def test_sm_or_later_is_nvidia_only(self):
+        # On ROCm, get_device_capability() is a gfx version, not an SM number.
+        flags = (
+            SM53OrLater,
+            SM60OrLater,
+            SM70OrLater,
+            SM75OrLater,
+            SM80OrLater,
+            SM89OrLater,
+            SM90OrLater,
+            SM100OrLater,
+            SM120OrLater,
+        )
+        for flag in flags:
+            self.assertFalse(bool(flag))
+
+
 instantiate_device_type_tests(TestOpInfoSampleFunctions, globals(), allow_xpu=True)
 instantiate_parametrized_tests(TestImports)
 
 
-@unittest.skipIf(IS_WINDOWS, "dynamo test failures are not looked up on Windows")
 class TestDynamoTestFailuresDir(TestCase):
     def test_found_from_working_directory(self):
         # pytest-xdist workers of an installed build have neither a local
