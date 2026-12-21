@@ -103,6 +103,5 @@ Validate your Event and Tensor IPC integration against the upstream multiprocess
 
 ## Constraints and Best Practices
 
-- **Use `spawn` or `forkserver`**: Most accelerator runtimes do not support `fork` after device initialization. Configure `torch.multiprocessing.set_start_method("spawn")` before spawning workers.
-- **Producer lifetime**: Keep the producer process alive until all consumers have finished using the shared tensors. Terminating the producer early logs a warning and invalidates the shared memory backing the tensors.
-- **No direct re-sharing**: A tensor received over IPC cannot be sent directly to a third process; call `tensor.clone()` before forwarding it.
+- **Producer lifetime**: Keep the producer process alive until all consumers have finished using the shared tensors. Terminating the producer early logs a warning on exit and may invalidate the shared device memory.
+- **No direct re-sharing**: Neither an event nor a tensor received over IPC can be re-shared directly to another process (`ipc_handle()` is disallowed on an imported event, and a received tensor must be cloned via `tensor.clone()` before forwarding).

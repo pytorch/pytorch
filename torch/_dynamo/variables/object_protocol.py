@@ -1818,8 +1818,8 @@ def pysequence_repeat(
 ) -> VariableTracker:
     """Mirrors CPython's sequence_repeat helper.
 
-    Validates that ``n`` is index-like, converts it to an int, and dispatches
-    to ``seq.sq_repeat_impl(tx, count)``.
+    Validates that ``n`` is index-like, converts it with PyNumber_AsSsize_t
+    (OverflowError on overflow), and dispatches to ``seq.sq_repeat_impl``.
 
     https://github.com/python/cpython/blob/v3.13.0/Objects/abstract.c#L1156-L1174
     """
