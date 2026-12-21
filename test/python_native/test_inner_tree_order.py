@@ -1,20 +1,25 @@
 # Owner(s): ["module: dsl-native-ops"]
 #
-# Inner-tree order promises upstream's exact bits, not closeness. The opt-in gate leaves
-# unsupported configurations on the default order; explicit requests raise.
+# Inner-tree order promises upstream's exact sum and prod bits, not closeness; the norm2
+# goldens pin this kernel's own mul.rn leaves. The opt-in gate leaves unsupported
+# configurations on the default order; explicit requests raise.
 
 import hashlib
 import os
 import sys
 import unittest
 from contextlib import contextmanager
+from functools import partial
+from unittest import mock
 
 import torch
 from torch.testing._internal.common_cuda import SM90OrLater, TEST_CUDA
+from torch.testing._internal.common_device_type import largeTensorTest
 from torch.testing._internal.common_utils import (
     instantiate_parametrized_tests,
     parametrize,
     run_tests,
+    serialTest,
     TEST_CUTEDSL,
     TestCase,
 )
@@ -52,6 +57,19 @@ def _order_on():
 # Pinned bits outlive the temporary reference. This pairwise matrix covers every plan
 # shape and crosses each operation and dtype through ragged and split paths.
 _GOLDEN = {
+    # --- norm2 (mul.rn leaves, so these bits do not depend on FMA contraction) ---
+    ("norm2", "bfloat16", 8, 27): "16318bb9f336509e",
+    ("norm2", "bfloat16", 8, 1024): "87399980aa7e3a22",
+    ("norm2", "bfloat16", 8, 4097): "f8a3ab3b08181373",
+    ("norm2", "bfloat16", 8, 100003): "7685627c784e7905",
+    ("norm2", "float32", 8, 27): "ac2e163ab7294f7d",
+    ("norm2", "float32", 8, 1024): "7ce6e3bd35d09470",
+    ("norm2", "float32", 8, 4097): "b8d192239fc0a447",
+    ("norm2", "float32", 8, 100003): "221e4548bccabcf9",
+    ("norm2", "float64", 8, 27): "ba17e3c6c9e15c56",
+    ("norm2", "float64", 8, 1024): "251da3e8d9f81d02",
+    ("norm2", "float64", 8, 4097): "3c6103bfc0832300",
+    ("norm2", "float64", 8, 100003): "85739099f72f7f3f",
     # --- sum ---
     ("sum", "float16", 8, 27): "57a3f67d5fd8f69d",
     ("sum", "float16", 8, 1024): "78a863f321707ebf",
@@ -116,10 +134,10 @@ def _trait_key(trait):
 @unittest.skipUnless(TEST_CUDA, "CUDA required")
 @unittest.skipUnless(SM90OrLater, "Hopper+ required")
 class TestInnerTreeOrder(TestCase):
-    def _run(self, trait, x):
+    def _run(self, trait, x, key=None):
         acc = cutlass.Float64 if x.dtype is torch.float64 else cutlass.Float32
         (got,) = rt.reduce_row_tile(
-            trait(acc=acc), _trait_key(trait), x, [x.dtype], order="inner_tree"
+            trait(acc=acc), key or _trait_key(trait), x, [x.dtype], order="inner_tree"
         )
         return got
 
@@ -138,7 +156,7 @@ class TestInnerTreeOrder(TestCase):
                         for tm in plan.tms:
                             self.assertLessEqual(tm.vec * tm.loads, tile.MAX_UNROLL)
 
-    @parametrize("op", ["sum", "prod"])
+    @parametrize("op", ["sum", "prod", "norm2"])
     def test_exact_bits_match_golden(self, op):
         dtypes = {
             "float16": torch.float16,
@@ -147,7 +165,7 @@ class TestInnerTreeOrder(TestCase):
             "float64": torch.float64,
         }
         prod = op == "prod"
-        trait = T.ProdOps if prod else T.SumOps
+        trait = {"sum": T.SumOps, "prod": T.ProdOps, "norm2": partial(T.NormOps, 2)}[op]
         checked = 0
         for (kop, dname, m, n), want in _GOLDEN.items():
             if kop != op:
@@ -155,7 +173,7 @@ class TestInnerTreeOrder(TestCase):
             dtype = dtypes[dname]
             with self.subTest(dtype=dname, shape=(m, n)):
                 x = _golden_input(m, n, dtype, prod)
-                got = self._run(trait, x)
+                got = self._run(trait, x, f"inner_tree_test_{op}")
                 torch.cuda.synchronize()
                 kind = rt.itree_plan(n, m, x.element_size()).shape
                 self.assertEqual(
@@ -181,6 +199,38 @@ class TestInnerTreeOrder(TestCase):
                     torch.full((m,), bits, device="cuda", dtype=torch.int32),
                 )
 
+    # B200 is the only profile that stages split batches; force it on every SM90+ device.
+    @parametrize("name", ["float16_sum", "var_mean", "negzero_sum"])
+    def test_staged_split_preserves_reduction_trees(self, name):
+        """Ensure split staging keeps the same tree as the corresponding direct fold."""
+        with mock.patch.object(rt, "_itree_arch", return_value=rt._ITREE_ARCH[(10, 0)]):
+            m, n = 3, 1 << 18
+            x = torch.randn(m, n, device="cuda")
+            self.assertEqual(rt.itree_plan(n + 1, m, 4, device=x.device).stage_e, 0)
+            self.assertEqual(rt.itree_plan(n, m, 8, device=x.device).stage_e, 0)
+            trait, src, out_dtypes = {
+                "float16_sum": (T.SumOps(), x.to(torch.float16), [torch.float16]),
+                "var_mean": (T.VarMeanOps(), x, [torch.float32, torch.float32]),
+                "negzero_sum": (T.SumOps(), torch.full_like(x, -0.0), [torch.float32]),
+            }[name]
+            staged = rt.itree_plan(n, m, src.element_size(), device=x.device)
+            unstaged = rt.itree_plan(
+                n, m, src.element_size(), stage=False, device=x.device
+            )
+            self.assertGreater(staged.stage_e, 0)
+            nouts = len(out_dtypes)
+            got = rt._run_itree(
+                trait, f"staged_split_{name}", src, out_dtypes, staged, nouts
+            )
+            ref = rt._run_itree(
+                trait, f"unstaged_split_{name}", src, out_dtypes, unstaged, nouts
+            )
+            torch.cuda.synchronize()
+            for actual, expected in zip(got, ref):
+                self.assertEqual(
+                    actual.cpu().view(torch.uint8), expected.cpu().view(torch.uint8)
+                )
+
     def test_order_is_reproducible_across_batch(self):
         # An N-only DAG makes each row independent of batch size, unlike the default order.
         n = 4096
@@ -204,6 +254,111 @@ class TestInnerTreeOrder(TestCase):
                     torch.equal(sub.view(torch.int32), whole[:m].view(torch.int32)),
                     f"rows={m}: the order's bits changed with the batch size",
                 )
+
+    @parametrize("m", [1, 33])
+    def test_async_combine_short_blocks_preserve_bits(self, m):
+        """Handle short async-combine blocks without reading padded partials as data."""
+        n = 1 << 20
+        torch.manual_seed(0)
+        x = torch.randn(m, n, device="cuda")
+        with mock.patch.object(rt, "_itree_arch", return_value=rt._ITREE_ARCH[(10, 0)]):
+            plan = rt.itree_plan(n, m, 4, device=x.device)
+            trait = T.SumOps(acc=cutlass.Float32)
+            combine = rt.itree_combine_plan(plan, 4, x.device, nrows=m, trait=trait)
+            self.assertGreater(combine.combine_tile, 0)
+            got = self._run(T.SumOps, x)
+        with mock.patch.object(
+            rt, "_itree_arch", return_value=rt._ITREE_ARCH["default"]
+        ):
+            ref = self._run(T.SumOps, x)
+        self.assertEqual(got.view(torch.int32), ref.view(torch.int32))
+
+    @parametrize("name", ["contiguous", "strided", "strided_welford"])
+    def test_grouped_combine_matches_the_default_chain(self, name):
+        """Fold split partials in grouped global-memory links with the default chain's bits."""
+        grouped = rt._ITREE_ARCH[(10, 0)]._replace(combine_async=0)
+        torch.manual_seed(0)
+        base = torch.randn(3, 2 << 20, device="cuda")
+        trait, x = {
+            "contiguous": (T.SumOps, base[:, : 1 << 20].contiguous()),
+            "strided": (T.SumOps, base[:, ::2]),
+            "strided_welford": (T.WelfordOps, base[:, ::2]),
+        }[name]
+        key, contiguous = f"inner_tree_test_grouped_{name}", x.is_contiguous()
+        op = trait(acc=cutlass.Float32)
+
+        def reduce():
+            if contiguous:
+                (out,) = rt.reduce_row_tile(op, key, x, [x.dtype], order="inner_tree")
+                return out
+            with _order_on():
+                return kg.reduce_dim(op, key, x, [1], x.dtype)
+
+        m, n = x.shape
+        with mock.patch.object(rt, "_itree_arch", return_value=grouped):
+            # The plans the launch builds; general addressing cannot stage rows.
+            stage = None if contiguous else False
+            plan = rt.trait_itree_plan(op, n, m, 4, stage=stage, device=x.device)
+            combine = rt.itree_combine_plan(plan, 4, nrows=m, trait=op)
+            got = reduce()
+        self.assertGreater(combine.combine_grp, 1)
+        self.assertEqual(combine.combine_tile, 0)
+        self.assertEqual(combine.rows_per_block, rt._MULTIROW_ROWS_PER_BLOCK)
+        # Stage two compiled this plan: row keys end with its sig, and general keys have
+        # the partials' alignments after it.
+        if contiguous:
+            sigs = {k[-1] for k in rt._CACHE if k[:2] == ("rowitree2", key)}
+        else:
+            sigs = {k[-2] for k in kg._COMPILE_CACHE if k[1:3] == ("genitree2", key)}
+        self.assertIn(combine.sig, sigs)
+        with mock.patch.object(
+            rt, "_itree_arch", return_value=rt._ITREE_ARCH["default"]
+        ):
+            ref = reduce()
+        self.assertEqual(got.view(torch.int32), ref.view(torch.int32))
+
+    @parametrize("layout", ["row_stride", "storage_offset"])
+    def test_misaligned_rows_skip_row_staging(self, layout):
+        """Serve misaligned multirow inputs unstaged; cp.async needs aligned rows."""
+        torch.manual_seed(0)
+        if layout == "row_stride":
+            x = torch.randn(4096, 33, device="cuda")[:, :32]
+        else:
+            x = torch.randn(4096 * 32 + 1, device="cuda")[1:].view(4096, 32)
+        with mock.patch.object(rt, "_itree_arch", return_value=rt._ITREE_ARCH[(9, 0)]):
+            self.assertTrue(rt.itree_plan(32, 4096, 4).stage_rows)
+            got = self._run(T.SumOps, x)
+            ref = self._run(T.SumOps, x.contiguous())
+        self.assertEqual(got.view(torch.int32), ref.view(torch.int32))
+
+    @parametrize("name", ["sum_fp32", "sum_fp16", "var_mean_fp32"])
+    def test_row_staging_matches_the_unstaged_fold(self, name):
+        """Stage 128-byte rows, including a short last block, to the unstaged bits."""
+        trait, dtype, n, nouts = {
+            "sum_fp32": (T.SumOps(acc=cutlass.Float32), torch.float32, 32, 1),
+            "sum_fp16": (T.SumOps(acc=cutlass.Float32), torch.float16, 64, 1),
+            "var_mean_fp32": (T.VarMeanOps(acc=cutlass.Float32), torch.float32, 32, 2),
+        }[name]
+        m = 4096 + 37  # not a multiple of the 128 rows per staged block
+        x = torch.randn(m, n, device="cuda", dtype=dtype)
+        outs = {}
+        for profile in ((9, 0), "default"):
+            arch = rt._ITREE_ARCH[profile]
+            with mock.patch.object(rt, "_itree_arch", return_value=arch):
+                self.assertEqual(
+                    rt.itree_plan(n, m, x.element_size()).stage_rows,
+                    profile != "default",
+                )
+                outs[profile] = rt.reduce_row_tile(
+                    trait,
+                    f"rowstage_{name}_{profile}",
+                    x,
+                    [dtype] * nouts,
+                    nouts=nouts,
+                    order="inner_tree",
+                )
+        for g, w in zip(outs[(9, 0)], outs["default"]):
+            self.assertEqual(g.view(torch.int16), w.view(torch.int16))
 
     def test_no_plan_pairs_an_exact_tile_with_a_bound_or_an_offset_base(self):
         # Exact only covers the tile's N from column 0; a bound or offset invalidates its
@@ -290,6 +445,186 @@ class TestInnerTreeOrder(TestCase):
                     f"({m}, {n}) [{rt.itree_plan(n, m, 4).shape}]: the dispatcher served this "
                     "with the launch-shape order while the gate was on",
                 )
+
+    def test_pitched_and_channels_last_rows_take_the_row_order(self):
+        # TI views both as (rows, N) at a runtime pitch: the row DAG serves them with the
+        # packed copy's bits (the indexed decode would match the bits too, so check the
+        # caches).
+        base = torch.randn(64, 1032, device="cuda")
+        cl = torch.randn(4, 16, 6, 6, device="cuda")
+        cl = cl.contiguous(memory_format=torch.channels_last)
+        cases = (
+            ("pitched", base[:, :1024], base[:, :1024].contiguous()),
+            ("channels_last", cl, cl.permute(0, 2, 3, 1).reshape(-1, 16)),
+        )
+        for name, x, rows in cases:
+            with self.subTest(name):
+                key = f"inner_tree_test_rows_{name}"
+                want = self._run(T.SumOps, rows)
+                with _order_on():
+                    got = kg.reduce_dim(
+                        T.SumOps(acc=cutlass.Float32), key, x, [1], torch.float32
+                    )
+                self.assertEqual(
+                    got.reshape(-1).view(torch.int32), want.view(torch.int32)
+                )
+                self.assertTrue(any(key in k for k in rt._CACHE))
+                self.assertFalse(any(key in k for k in kg._COMPILE_CACHE))
+
+    @serialTest()
+    @largeTensorTest("9GB", device="cuda")
+    def test_wide_load_bound_does_not_wrap_at_int32_max(self):
+        # The last padded vector starts at N, where base + vec reaches 2**31; ending the
+        # row at its allocation's end makes an over-wide load fault.
+        n = 2**31 - 4
+        x = torch.ones(2**31, device="cuda")[4:]
+        got = self._run(T.SumOps, x.view(1, n))
+        self.assertEqual(got.double().item(), float(n), atol=0, rtol=1e-6)
+
+    # Step 2 takes the strided general route; n = 1 coalesces away and needs no step 2.
+    @parametrize("n,step", [(1, 1), (127, 1), (127, 2), (4096, 1), (4096, 2)])
+    def test_welford_infinities_give_nan_like_aten(self, n, step):
+        # With an m2 = 0 leaf, a lone infinity gives var 0 and a last-position one +inf.
+        # Rows cycle through +inf last, -inf mid, NaN first, +inf first with -inf last,
+        # and finite.
+        x = torch.randn(20, n * step, device="cuda")[:, ::step]
+        x[0::5, -1] = torch.inf
+        x[1::5, n // 2] = -torch.inf
+        x[2::5, 0] = torch.nan
+        x[3::5, 0], x[3::5, -1] = torch.inf, -torch.inf
+        with torch.backends.python_native.cutedsl.disabled():
+            want = x.double().var(dim=1, correction=0).float()
+        trait = T.WelfordOps(correction=0, acc=cutlass.Float32)
+        key = f"inner_tree_test_welford_inf_{step}"
+        with _order_on():
+            got = kg.reduce_dim(trait, key, x, [1], torch.float32)
+        self.assertEqual(got, want, atol=1e-5, rtol=1e-5)
+
+    @parametrize(
+        "name",
+        [
+            "strided",
+            "welford_strided",
+            "full_strided",
+            "multidim",
+            "offset",
+            "multirow",
+            "two_kept",
+            "bf16",
+            "var_mean",
+        ],
+    )
+    def test_indexed_reduction_dims_preserve_the_order(self, name):
+        """Preserve fold order when arbitrary reduction dimensions require index decode."""
+        base = torch.randn(8, 65538, device="cuda")
+        x2 = torch.randn(5, 7, 9, device="cuda")
+        x3 = torch.randn(3, 600, 50, device="cuda")
+        short = torch.randn(5, 300, device="cuda")
+        half = base.bfloat16()
+        cases = {
+            "strided": (T.SumOps, base[:, ::2], [1], base[:, ::2].contiguous()),
+            "welford_strided": (
+                T.WelfordOps,
+                base[:4, ::2],
+                [1],
+                base[:4, ::2].contiguous(),
+            ),
+            "full_strided": (
+                T.SumOps,
+                base[:4, ::2],
+                None,
+                base[:4, ::2].contiguous().reshape(1, -1),
+            ),
+            "multidim": (
+                T.SumOps,
+                x2,
+                [0, 2],
+                x2.permute(1, 0, 2).contiguous().reshape(7, 45),
+            ),
+            "offset": (T.SumOps, base[1:5, 1::2], [1], base[1:5, 1::2].contiguous()),
+            "multirow": (T.SumOps, short, [0], short.t().contiguous()),
+            "two_kept": (T.SumOps, x3, [1], x3.permute(0, 2, 1).reshape(150, 600)),
+            "bf16": (T.SumOps, half[:, ::2], [1], half[:, ::2].contiguous()),
+            "var_mean": (T.VarMeanOps, base[:4, ::2], [1], base[:4, ::2].contiguous()),
+        }
+        trait, x, dims, rows = cases[name]
+        if name == "multirow":
+            self.assertEqual(rt.itree_plan(5, 300, 4, stage=False).shape, "multirow")
+        key = f"inner_tree_test_indexed_{name}"
+        nouts = getattr(trait, "nouts", 1)
+        dtypes = [torch.float32] * nouts
+        op = trait(acc=cutlass.Float32)
+        want = rt.reduce_row_tile(op, key, rows, dtypes, nouts, order="inner_tree")
+        with _order_on():
+            if nouts == 2:
+                got = kg.reduce_dim2(op, key, x, dims, dtypes)
+            else:
+                got = (kg.reduce_dim(op, key, x, dims, dtypes[0]),)
+        for g, w in zip(got, want, strict=True):
+            self.assertEqual(g.reshape(-1).view(torch.int32), w.view(torch.int32))
+
+    @parametrize("gate", [False, True])
+    def test_index_traits_number_reduced_dims_logically(self, gate):
+        """Index traits return ATen's index into the logical reshape even when TI merges
+        the reduced axes in storage order."""
+        y = torch.randn(48, 40, device="cuda")
+        z = torch.randn(6, 50, 7, device="cuda").permute(2, 0, 1)
+        cases = (
+            (y.t(), [0, 1], y.t().reshape(1, -1)),
+            (z, [0, 2], z.permute(1, 0, 2).reshape(6, -1)),
+        )
+        env = {rt._INNER_TREE_ENV: "1" if gate else "0"}
+        for x, dims, rows in cases:
+            with self.subTest(shape=tuple(x.shape), dims=dims):
+                with mock.patch.dict(os.environ, env):
+                    got = kg.reduce_dim(
+                        T.ArgMaxOps(acc=cutlass.Float32),
+                        "inner_tree_test_logical_index",
+                        x,
+                        dims,
+                        torch.int32,
+                    )
+                want = rows.argmax(1).to(torch.int32)
+                self.assertEqual(got.reshape(-1), want)
+
+    def test_indexed_split_cache_distinguishes_partial_dtypes(self):
+        """Compile distinct stage-one launchers when accumulator dtypes differ, and
+        allocate Int64 partials."""
+        base = torch.arange(2 * 65538, device="cuda").reshape(2, 65538) % 17
+        x = base.float()[:, ::2]
+        key = "inner_tree_test_partial_dtype_cache"
+        for itemsize in (4, 8):
+            plan = rt.itree_plan(32769, 2, itemsize, stage=False)
+            self.assertEqual(plan.shape, "split")
+        for acc, src, dtype in (
+            (cutlass.Float32, x, torch.float32),
+            (cutlass.Float64, x, torch.float64),
+            (cutlass.Int64, base[:, ::2], torch.int64),
+        ):
+            with _order_on():
+                got = kg.reduce_dim(T.SumOps(acc=acc), key, src, [1], dtype)
+            self.assertEqual(got, src.sum(dim=1, dtype=dtype))
+        # Each ran the indexed split path with its own stage-one kernel.
+        stage1 = [k for k in kg._COMPILE_CACHE if k[1:3] == ("genitree1", key)]
+        self.assertEqual(len(stage1), 3)
+
+    def test_strided_rows_use_the_trait_plan(self):
+        """Serve strided ragged rows with the same trait-tuned DAG as contiguous rows."""
+        x = torch.randn(64, 2 * 4097, device="cuda", dtype=torch.float16)[:, ::2]
+        trait = T.SumOps(acc=cutlass.Float32)
+        key = "inner_tree_test_strided_trait_plan"
+        b200 = rt._ITREE_ARCH[(10, 0)]
+        with _order_on(), mock.patch.object(rt, "_itree_arch", return_value=b200):
+            plan = rt.trait_itree_plan(trait, 4097, 64, 2, stage=False, device=x.device)
+            strided = kg.reduce_dim(trait, key, x, [1], torch.float16)
+        # The plans differ only in kchunk, which is bit-neutral, so check that the
+        # strided launch compiled the trait plan: its key ends with the plan's sig.
+        self.assertEqual(plan.kchunk, 2)
+        sigs = {k[-1] for k in kg._COMPILE_CACHE if k[1:3] == ("genitree", key)}
+        self.assertIn(plan.sig, sigs)
+        with _order_on():
+            contiguous = kg.reduce_dim(trait, key, x.contiguous(), [1], torch.float16)
+        self.assertEqual(strided.view(torch.int16), contiguous.view(torch.int16))
 
     def test_multi_field_and_two_output_traits_under_the_order(self):
         # Exercise per-field staging/partials, two outputs from one accumulator, and ragged
