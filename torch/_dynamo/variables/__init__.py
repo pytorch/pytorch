@@ -144,7 +144,6 @@ from .iter import (
 )
 from .lazy import LazyConstantVariable, LazyVariableTracker
 from .lists import (
-    BaseListVariable,
     ByteArrayIteratorVariable,
     ByteArrayVariable,
     DequeIteratorVariable,
@@ -243,7 +242,6 @@ __all__ = [
     "AutogradFunctionContextVariable",
     "AutogradFunctionVariable",
     "BackwardHookVariable",
-    "BaseListVariable",
     "TypeVariable",
     "IntBuiltinVariable",
     "FloatBuiltinVariable",

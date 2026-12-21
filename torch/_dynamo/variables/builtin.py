@@ -99,7 +99,6 @@ from .base import (
 from .constant import ConstantVariable
 from .dicts import ConstDictVariable, DictItemsVariable, DictKeysVariable
 from .lists import (
-    BaseListVariable,
     DequeVariable,
     ListVariable,
     RangeVariable,
@@ -1263,7 +1262,7 @@ class BuiltinVariable(TypeVariable):
                     TensorVariable,
                     SymNodeVariable,
                     NNModuleVariable,
-                    BaseListVariable,
+                    ListVariable,
                     TupleVariable,
                     DequeVariable,
                     RangeVariable,
