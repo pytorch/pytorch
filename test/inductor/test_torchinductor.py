@@ -10350,6 +10350,73 @@ def forward(self, arg0_1: "Sym(s77)", arg1_1: "Sym(s27)", arg2_1: "Sym(s53)", ar
         self.common(fn, (torch.randn([4096, 16]),))
         assertGeneratedKernelCountEqual(self, 1)
 
+    @skip_if_device(
+        lambda device: device == "cpu", "cat always uses ConcatKernel on CPU"
+    )
+    # c + 1 would keep c a pointwise cat at lowering; ignore it so c lowers to a
+    # ConcatKernel and the merge pass is exercised.
+    @patch("torch._inductor.lowering._has_pointwise_user", lambda node: False)
+    def test_concat_merge_standalone_slices(self):
+        # The cat is an output, so it lowers to a ConcatKernel whose slice
+        # writers are standalone copies; the merge pass turns it back into one
+        # pointwise cat that its pointwise reader fuses with.
+        if self.device == "cpu":
+            raise unittest.SkipTest("cat always uses ConcatKernel on CPU")
+
+        def fn(a, b):
+            c = torch.cat([a * 2, b * 3], 1)
+            return c, c + 1
+
+        inputs = (torch.randn([1024, 64]), torch.randn([1024, 32]))
+        for enabled, kernels in ((False, 2), (True, 1)):
+            with config.patch(concat_merge_standalone_slices=enabled):
+                torch._dynamo.reset()
+                torch._inductor.metrics.reset()
+                # fp16 differs from eager by the fused add skipping c's rounding
+                self.common(fn, inputs, check_lowp=False)
+                assertGeneratedKernelCountEqual(self, kernels)
+
+    @skip_if_device(
+        lambda device: device == "cpu", "cat always uses ConcatKernel on CPU"
+    )
+    @config.patch(concat_merge_standalone_slices=True)
+    @patch("torch._inductor.lowering._has_pointwise_user", lambda node: False)
+    def test_concat_merge_keeps_slice_with_extern_reader(self):
+        # mm reads a slice buffer directly, so the slices must not be merged away.
+        if self.device == "cpu":
+            raise unittest.SkipTest("cat always uses ConcatKernel on CPU")
+
+        def fn(a, b, w):
+            y = a * 2
+            c = torch.cat([y, b * 3], 1)
+            return c, c + 1, y @ w
+
+        self.common(
+            fn,
+            (torch.randn([64, 64]), torch.randn([64, 32]), torch.randn([64, 64])),
+            atol=1e-3,
+            rtol=1e-3,
+            check_lowp=False,
+        )
+
+    @skip_if_device(
+        lambda device: device == "cpu", "cat always uses ConcatKernel on CPU"
+    )
+    def test_concat_merge_keeps_slice_mutated_by_scatter(self):
+        # index_put lowers to a clone realized into the cat plus an in-place Scatter
+        # on it; merging must not drop the clone.
+        def fn(x, idx, v, b):
+            c = torch.cat([torch.index_put(x, [idx], v), b * 3], 1)
+            return c, c + 1
+
+        args = (
+            torch.randn(8, 16),
+            torch.tensor([1, 5]),
+            torch.full((2, 16), 8.0),
+            torch.randn(8, 16),
+        )
+        self.common(fn, args, check_lowp=False)
+
     def test_concat_zero_size_inner_and_0d_permute(self):
         def fn(a, b):
             c = torch.cat([a.sin(), b.cos()], 1)
@@ -10416,6 +10483,48 @@ def forward(self, arg0_1: "Sym(s77)", arg1_1: "Sym(s27)", arg2_1: "Sym(s53)", ar
             torch._dynamo.mark_dynamic(x, 1)
             self.assertEqual(compiled(x, y), fn(x, y))
         self.assertEqual(cnts.frame_count, 1)
+
+    @skip_if_device(
+        lambda device: device == "cpu", "cat always uses ConcatKernel on CPU"
+    )
+    @patch("torch._inductor.lowering._cat_materialized", lambda node: True)
+    @patch("torch._inductor.lowering._has_pointwise_user", lambda node: False)
+    def test_concat_merge_needs_reader_in_memory_order(self):
+        # c.sum((0, 2)) keeps the middle dim, so it walks c out of memory order
+        # and cannot fuse with a merged copy, which would only re-read the
+        # slices' inputs; c.sum(2) walks c in order and fuses.
+        def fn(a, b, dims):
+            c = torch.cat([a * 2, b * 3], 1)
+            return c, c.sum(dims)
+
+        a = torch.randn(64, 48, 16, device=self.device)
+        b = torch.randn(64, 32, 16, device=self.device)
+        for dims, merged in (((0, 2), False), ((2,), True)):
+            f = functools.partial(fn, dims=dims)
+            result, (code,) = run_and_get_code(torch.compile(f), a, b)
+            self.assertEqual(result, f(a, b))
+            # an unmerged ConcatKernel's slice writers store into reinterpreted views
+            self.assertEqual("reinterpret_tensor" not in code, merged)
+
+    def test_concat_merge_skips_cpu(self):
+        # CPU keeps ConcatKernel: pointwise cat does not vectorize there.
+        def fn(a, b):
+            c = torch.cat([a * 2, b * 3], 1)
+            return c, c + 1
+
+        _, (code,) = run_and_get_code(
+            torch.compile(fn), torch.randn(64, 16), torch.randn(64, 8)
+        )
+        self.assertIn("reinterpret_tensor", code)
+
+    def test_concat_merge_keeps_slice_viewed_by_output(self):
+        # a is a ConcatKernel slice that a graph output views; merging must keep it.
+        def fn(x, y):
+            a = x.sin()
+            c = torch.cat([a, y.cos()], 1)
+            return c + 1.0, a.t()
+
+        self.common(fn, (torch.randn(64, 128), torch.randn(64, 128)), check_lowp=False)
 
     def test_concat_input_alias_not_mutated_through_cat(self):
         # a must not be computed into c's storage: index_put_ on c would leak into d.
