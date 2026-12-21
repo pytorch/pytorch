@@ -1437,7 +1437,10 @@ def device_memory_used(device: Device = None) -> int:
 
     mem_state = pyzes.zes_mem_state_t()
     rc = pyzes.zesMemoryGetState(memory_handle, byref(mem_state))
-    if rc == pyzes.ZE_RESULT_ERROR_NOT_AVAILABLE:
+    if (
+        rc == pyzes.ZE_RESULT_ERROR_NOT_AVAILABLE
+        or rc == pyzes.ZE_RESULT_ERROR_INSUFFICIENT_PERMISSIONS
+    ):
         raise RuntimeError(
             "GPU memory usage querying is not available. Try running with elevated privileges (e.g. sudo)."
         )
