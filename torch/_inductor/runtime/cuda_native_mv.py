@@ -6,11 +6,7 @@ import triton.language as tl
 
 import torch
 
-from .triton_helpers import (
-    cuda_native_complex_mv_value,
-    cuda_native_mv_mma_value,
-    cuda_native_mv_value,
-)
+from .triton_helpers import cuda_native_mv_mma_value, cuda_native_mv_value
 
 
 @triton.jit
@@ -32,70 +28,35 @@ def gemv(
     KIND: tl.constexpr,
     ACC_TYPE: tl.constexpr,
     FINAL: tl.constexpr,
-    COMPLEX: tl.constexpr,
-    SWAP,
-    PRODUCT,
-    PRE_SCALE,
     K_SLICE=0,
 ):
     r"""Compute a GEMV partial or final output using native reduction metadata."""
     row = tl.program_id(0).to(tl.int64) + tl.arange(0, 1)
     cta = tl.program_id(1)
-    if COMPLEX:
-        real, imag = cuda_native_complex_mv_value(
-            X,
-            V,
-            P,
-            row,
-            cta,
-            K,
-            S0,
-            S1,
-            VS,
-            CTAS,
-            THREADS,
-            ACTIVE_THREADS,
-            INNER_CHUNK,
-            INNER_STRIDE,
-            KIND,
-            ACC_TYPE,
-            FINAL,
-            CTAS,
-            SWAP,
-            PRODUCT,
-            PRE_SCALE,
-        )
-        if FINAL:
-            tl.store(O + 2 * row, real)
-            tl.store(O + 2 * row + 1, imag)
-        else:
-            tl.store(P + 2 * (row * CTAS + cta), real)
-            tl.store(P + 2 * (row * CTAS + cta) + 1, imag)
+    value = cuda_native_mv_value(
+        X,
+        V,
+        P,
+        row,
+        cta,
+        K,
+        S0,
+        S1,
+        VS,
+        CTAS,
+        THREADS,
+        ACTIVE_THREADS,
+        INNER_CHUNK,
+        INNER_STRIDE,
+        KIND,
+        ACC_TYPE,
+        FINAL,
+        CTAS,
+    )
+    if FINAL:
+        tl.store(O + row, value)
     else:
-        value = cuda_native_mv_value(
-            X,
-            V,
-            P,
-            row,
-            cta,
-            K,
-            S0,
-            S1,
-            VS,
-            CTAS,
-            THREADS,
-            ACTIVE_THREADS,
-            INNER_CHUNK,
-            INNER_STRIDE,
-            KIND,
-            ACC_TYPE,
-            FINAL,
-            CTAS,
-        )
-        if FINAL:
-            tl.store(O + row, value)
-        else:
-            tl.store(P + row * CTAS + cta, value)
+        tl.store(P + row * CTAS + cta, value)
 
 
 @triton.jit
@@ -125,8 +86,7 @@ def cuda_native_mv(x, v, *, out):
     if m == 0:
         return out
     if k == 0:
-        parts = torch.view_as_real(out) if out.is_complex() else out
-        zero[(triton.cdiv(parts.numel(), 256),)](parts, parts.numel(), num_warps=4)
+        zero[(triton.cdiv(out.numel(), 256),)](out, out.numel(), num_warps=4)
         return out
     native_matrix = (s0 == 1 and s1 >= max(1, m)) or (s1 == 1 and s0 >= max(1, k))
     x = _materialize(x, contiguous=not native_matrix)
@@ -147,22 +107,9 @@ def cuda_native_mv(x, v, *, out):
             v.data_ptr() & 15,
         )
     options = _native_options(plan, x.dtype, m, k, s0, s1, vs)
-    acc = (
-        torch.float64 if x.dtype in (torch.float64, torch.complex128) else torch.float32
-    )
+    acc = torch.float64 if x.dtype == torch.float64 else torch.float32
     options["ACC_TYPE"] = tl.float64 if acc == torch.float64 else tl.float32
-    complex_dtype = x.is_complex()
-    p = torch.empty(
-        (m, options["CTAS"], 2) if complex_dtype else (m, options["CTAS"]),
-        device=x.device,
-        dtype=acc,
-    )
-    if complex_dtype:
-        x = torch.view_as_real(x)
-        v = torch.view_as_real(v)
-        o = torch.view_as_real(out)
-    else:
-        o = out
+    p = torch.empty((m, options["CTAS"]), device=x.device, dtype=acc)
     if options["KIND"] in (4, 5):
         gemv_mma[(triton.cdiv(m, 16), options["CTAS"])](
             x,
@@ -180,10 +127,9 @@ def cuda_native_mv(x, v, *, out):
             x,
             v,
             p,
-            o,
+            out,
             **options,
             FINAL=False,
-            COMPLEX=complex_dtype,
             num_warps=4,
             enable_fp_fusion=False,
         )
@@ -191,10 +137,9 @@ def cuda_native_mv(x, v, *, out):
         x,
         v,
         p,
-        o,
+        out,
         **options,
         FINAL=True,
-        COMPLEX=complex_dtype,
         num_warps=4,
         enable_fp_fusion=False,
     )
@@ -208,61 +153,26 @@ def zero(OUT, N):
 
 
 @triton.jit
-def _copy_kernel(
-    SOURCE,
-    DEST,
-    N,
-    K,
-    S0,
-    S1,
-    D0,
-    D1,
-    COMPONENTS: tl.constexpr,
-    NEGATIVE,
-    CONJUGATE,
-):
+def _copy_kernel(SOURCE, DEST, N, K, S0, S1):
     index = tl.program_id(0).to(tl.int64) * 256 + tl.arange(0, 256)
-    element = index // COMPONENTS
-    component = index % COMPONENTS
-    row = element // K
-    column = element % K
-    source = COMPONENTS * (row * S0 + column * S1) + component
-    dest = COMPONENTS * (row * D0 + column * D1) + component
-    value = tl.load(SOURCE + source, index < N, 0)
-    if NEGATIVE:
-        value = -value
-    if CONJUGATE:
-        value = tl.where(component == 1, -value, value)
-    tl.store(DEST + dest, value, index < N)
+    row = index // K
+    column = index % K
+    value = tl.load(SOURCE + row * S0 + column * S1, index < N, 0)
+    tl.store(DEST + index, value, index < N)
 
 
 def _materialize(value, *, contiguous):
-    negative, conjugate = value.is_neg(), value.is_conj()
-    if not (contiguous or negative or conjugate):
+    if not contiguous:
         return value
-    result = (
-        torch.empty(value.shape, dtype=value.dtype, device=value.device)
-        if contiguous
-        else torch.empty_like(value, memory_format=torch.preserve_format)
-    )
-    physical = torch._neg_view(value) if negative else value
-    physical = physical.conj() if conjugate else physical
-    components = 2 if value.is_complex() else 1
-    source = torch.view_as_real(physical) if value.is_complex() else physical
-    dest = torch.view_as_real(result) if value.is_complex() else result
-    count = value.numel() * components
+    result = torch.empty(value.shape, dtype=value.dtype, device=value.device)
+    count = value.numel()
     _copy_kernel[(triton.cdiv(count, 256),)](
-        source,
-        dest,
+        value,
+        result,
         count,
         value.shape[-1],
         value.stride(0) if value.ndim == 2 else 0,
         value.stride(-1),
-        result.stride(0) if result.ndim == 2 else 0,
-        result.stride(-1),
-        components,
-        negative,
-        conjugate,
         num_warps=4,
     )
     return result
@@ -302,9 +212,7 @@ def _native_options(plan, dtype, m, k, s0, s1, vs):
         threads = 1
     else:
         raise NotImplementedError(f"Strict CUDA mv reduction order for {name}")
-    acc_dtype = (
-        torch.float64 if dtype in (torch.float64, torch.complex128) else torch.float32
-    )
+    acc_dtype = torch.float64 if dtype == torch.float64 else torch.float32
     options = dict(
         M=m,
         K=k,
@@ -321,9 +229,4 @@ def _native_options(plan, dtype, m, k, s0, s1, vs):
     )
     if kind in (4, 5):
         options.update(K_SLICE=((k + ctas - 1) // ctas + tile_k - 1) // tile_k * tile_k)
-    options.update(
-        SWAP=not bool(partition[2]) if kind == 2 else bool(partition[2]),
-        PRODUCT="gemmk1_kernel" in name,
-        PRE_SCALE="gemv2N_kernel" in name,
-    )
     return options

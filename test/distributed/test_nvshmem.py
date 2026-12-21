@@ -653,30 +653,41 @@ class NVSHMEMAll2AllTest(MultiProcContinuousTest):
         )
         torch.testing.assert_close(out, expected)
 
-    def test_all_to_all_vdev(self) -> None:
+    @parametrize("split_case", ["random", "uneven", "empty"])
+    def test_all_to_all_vdev(self, split_case: str) -> None:
         self._init_device()
 
         group_name = dist.group.WORLD.group_name
 
         dtype = torch.float
-        # Number of elements for a peer is random between [0, k)
-        k = 10
-        inp_splits = torch.randint(k, (self.world_size,), device=self.device)
+        if split_case == "random":
+            k = 10
+            inp_splits = torch.randint(k, (self.world_size,), device=self.device)
+            max_inp_numel = k * self.world_size
+        else:
+            # Default tuning selects three blocks per peer on two or eight GPUs.
+            max_inp_numel = 32768 * self.world_size + 2
+            split_sizes = [0] * self.world_size
+            if split_case == "uneven":
+                split_sizes[0] = 1
+            split_sizes[-1] = max_inp_numel - sum(split_sizes)
+            inp_splits = torch.tensor(
+                split_sizes, dtype=torch.int64, device=self.device
+            )
         inp_numel = inp_splits.sum().item()
         # Exchange input splits to get output splits
         out_splits = torch.zeros_like(inp_splits)
         dist.all_to_all_single(out_splits, inp_splits)
         out_numel = out_splits.sum().item()
 
-        # Max number of input elements (must be a constant across ranks for symmetric memory allocation)
-        max_inp_numel = k * self.world_size
         # Max number of output elements (must be a constant across ranks for symmetric memory allocation)
         overflow_factor = self.world_size  # worst case: one rank receives all data
         max_out_numel = max_inp_numel * overflow_factor
 
         inp = symm_mem.empty(max_inp_numel, dtype=dtype, device=self.device).copy_(
-            torch.randn(max_inp_numel, dtype=dtype, device=self.device)
+            torch.arange(max_inp_numel, dtype=dtype, device=self.device)
         )
+        inp.add_(self.rank * max_inp_numel)
         out = symm_mem.empty(max_out_numel, dtype=dtype, device=self.device).fill_(-1)
         in_splits = symm_mem.empty(
             self.world_size, dtype=torch.int64, device=self.device
@@ -711,7 +722,7 @@ class NVSHMEMAll2AllTest(MultiProcContinuousTest):
         dist.all_to_all_single(
             expected, inp[:inp_numel], out_splits.tolist(), inp_splits.tolist()
         )
-        torch.testing.assert_close(out[:out_numel], expected)
+        self.assertEqual(out[:out_numel], expected, atol=0, rtol=0)
 
     @parametrize("align", [1, 8, 16])  # `major_align` of output
     def test_all_to_all_vdev_2d(self, align: int) -> None:
