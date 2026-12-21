@@ -11,7 +11,7 @@ library versions the builders install are kept in separate files; when they
 drift apart, a wheel installs a library it was not built against
 (https://github.com/pytorch/pytorch/issues/210265). Linux pins are compared with
 the Linux builder and Windows pins with the Windows builder, using the
-per-library policy in .ci/wheel/dependency_pins.py.
+per-library policy in .ci/wheel/linux/build_env_setup.py.
 
 Libraries bundled in the CUDA runfile (cuSOLVER, and cuBLAS without an override)
 have no version in the repo; build_env_setup.py checks those against the builder
@@ -31,11 +31,11 @@ from typing import NamedTuple
 
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
-sys.path.insert(0, str(REPO_ROOT / ".ci" / "wheel"))
+sys.path.insert(0, str(REPO_ROOT / ".ci" / "wheel" / "linux"))
 sys.path.insert(0, str(REPO_ROOT / ".github" / "scripts"))
 sys.path.insert(0, str(REPO_ROOT / "tools"))
 
-from dependency_pins import find_requirement, pin_mismatch, release_tuple
+from build_env_setup import find_requirement, pin_mismatch, release_tuple
 
 
 LINTER_CODE = "BINARY_DEPENDENCY_PINS"

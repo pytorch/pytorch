@@ -1,7 +1,7 @@
 # Owner(s): ["module: ci"]
 """Tests for the binary dependency pin checks.
 
-TestPinPolicy covers the strict/semver policy in .ci/wheel/dependency_pins.py,
+TestPinPolicy covers the strict/semver policy in .ci/wheel/build_env_setup.py,
 TestLinter the BINARY_DEPENDENCY_PINS lintrunner linter (pins against the builder
 versions in the repo), and TestCudaBuildTimeCheck check_cuda_requirement_pins in
 build_env_setup.py (pins against the headers in the builder image).
@@ -37,9 +37,6 @@ def load_module(name: str, path: Path) -> ModuleType:
 
 build_env_setup = load_module(
     "build_env_setup", REPO_ROOT / ".ci/wheel/linux/build_env_setup.py"
-)
-dependency_pins = load_module(
-    "dependency_pins", REPO_ROOT / ".ci/wheel/dependency_pins.py"
 )
 linter = load_module(
     "binary_dependency_pins_linter",
@@ -98,12 +95,12 @@ def lowered(pin: str) -> str:
 
 
 class TestPinPolicy(unittest.TestCase):
-    """dependency_pins.pin_mismatch: strict vs semver libraries."""
+    """build_env_setup.pin_mismatch: strict vs semver libraries."""
 
     def mismatch(self, requirement: str, builder: str, strict=None):
-        (req,) = dependency_pins.parse_requirements(requirement, "Linux")
-        return dependency_pins.pin_mismatch(
-            req, dependency_pins.release_tuple(builder), strict
+        (req,) = build_env_setup.parse_requirements(requirement, "Linux")
+        return build_env_setup.pin_mismatch(
+            req, build_env_setup.release_tuple(builder), strict
         )
 
     def test_strict(self) -> None:
@@ -118,9 +115,22 @@ class TestPinPolicy(unittest.TestCase):
         self.assertIsNone(self.mismatch("nvidia-cudnn-cu13==9.29.0.40", "9.28.1"))
         self.assertIsNone(self.mismatch("nvidia-cudnn-cu13>=9.28.1,<10", "9.28.1"))
 
-    def test_semver_older_runtime(self) -> None:
+    def test_semver_older_exact_pin(self) -> None:
+        # The cu134 cuSOLVER drift: the builder moved on, the exact pin did not.
         self.assertIsNotNone(self.mismatch("nvidia-cusolver==12.3.2.15", "12.3.5.3"))
-        self.assertIsNotNone(self.mismatch("nvidia-cudnn-cu13>=9.27,<10", "9.28.1"))
+
+    def test_semver_range(self) -> None:
+        # A range may reach below the build version, e.g. the cu134 cuBLAS pin,
+        # but must admit it and stay in its major series.
+        self.assertIsNone(
+            self.mismatch("nvidia-cublas>=13.7.0.27,<=13.8.1.7", "13.8.1.7")
+        )
+        self.assertIsNotNone(
+            self.mismatch("nvidia-cublas>=13.7.0.27,<13.8.1.7", "13.8.1.7")
+        )
+        self.assertIsNotNone(
+            self.mismatch("nvidia-cublas>=12.0,<=13.8.1.7", "13.8.1.7")
+        )
 
     def test_semver_bounds(self) -> None:
         self.assertIsNotNone(self.mismatch("nvidia-cudnn-cu13==10.0.0.1", "9.28.1"))
@@ -133,18 +143,6 @@ class TestPinPolicy(unittest.TestCase):
             self.mismatch("nvidia-cusparselt-cu13==0.8.1.post1", "0.8.1.1")
         )
         self.assertIsNotNone(self.mismatch("nvidia-cusparselt-cu13==0.9.0", "0.8.1.1"))
-
-    def test_allow_older_runtime(self) -> None:
-        self.assertIsNone(
-            self.mismatch("nvidia-cublas>=13.7.0.27,<=13.8.1.7", "13.8.1.7")
-        )
-        # Specifier order does not matter, but any other range loses the exemption.
-        self.assertIsNone(
-            self.mismatch("nvidia-cublas<=13.8.1.7,>=13.7.0.27", "13.8.1.7")
-        )
-        self.assertIsNotNone(
-            self.mismatch("nvidia-cublas>=13.7.0.27,<13.8.1.7", "13.8.1.7")
-        )
 
 
 class TestLinter(unittest.TestCase):
@@ -324,7 +322,7 @@ class TestCudaBuildTimeCheck(unittest.TestCase):
         self.assertEqual(
             errors,
             [
-                "nvidia-cusolver==12.3.2.15: admits a runtime older than the build (the builder has 12.3.5.3)"
+                "nvidia-cusolver==12.3.2.15: pins a runtime older than the build (the builder has 12.3.5.3)"
             ],
         )
 

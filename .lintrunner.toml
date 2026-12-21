@@ -1308,7 +1308,7 @@ include_patterns = [
     '.ci/pytorch/binary_windows_build.sh',
     '.ci/pytorch/windows/internal/cuda_install.bat',
     '.ci/pytorch/windows/internal/xpu_install.bat',
-    '.ci/wheel/dependency_pins.py',
+    '.ci/wheel/linux/build_env_setup.py',
     '.github/scripts/generate_binary_build_matrix.py',
     'tools/linter/adapters/binary_dependency_pins_linter.py',
 ]

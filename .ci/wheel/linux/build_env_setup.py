@@ -22,6 +22,8 @@ Environment variables expected:
     GPU_ARCH_VERSION - 12.6, 12.8, 7.1, etc.
 """
 
+from __future__ import annotations
+
 import argparse
 import json
 import os
@@ -31,11 +33,21 @@ import subprocess
 import sys
 import tempfile
 from pathlib import Path
+from typing import NamedTuple
 
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))  # .ci/wheel
 from _common import write_env_exports
-from dependency_pins import parse_requirements, pin_mismatch, release_tuple, version_str
+
+
+try:
+    from packaging.requirements import Requirement
+    from packaging.version import Version
+except ImportError:
+    # generate_binary_build_matrix.py users and the lint job may run on a bare
+    # interpreter; every one of them has pip.
+    from pip._vendor.packaging.requirements import Requirement  # type: ignore[no-redef]
+    from pip._vendor.packaging.version import Version  # type: ignore[no-redef]
 
 
 # CUDA build flags that don't depend on CUDA version or host arch.
@@ -428,6 +440,143 @@ def header_version(
     if missing:
         raise ValueError(f"{', '.join(missing)} not defined in {path}")
     return tuple(defines[m] for m in macros)
+
+
+# Runtime must equal the build version. NVSHMEM links libnvshmem_device.a
+# statically and aborts at init when the host library differs. Other libraries
+# keep semver compatibility; see pin_mismatch.
+STRICT_PACKAGES = frozenset({"nvidia-nvshmem"})
+
+# Marker environment of each platform's wheels. python_version is one every
+# platform supports, so markers that only gate on it keep their entry.
+_MARKER_ENV = {
+    "Linux": {
+        "platform_system": "Linux",
+        "sys_platform": "linux",
+        "platform_machine": "x86_64",
+    },
+    "Windows": {
+        "platform_system": "Windows",
+        "sys_platform": "win32",
+        "platform_machine": "AMD64",
+    },
+}
+
+
+class Pin(NamedTuple):
+    requirement: Requirement
+    # Distribution name without its -cuXX suffix, e.g. nvidia-cudnn.
+    name: str
+
+    @property
+    def text(self) -> str:
+        """The requirement without its marker, for messages."""
+        req = self.requirement
+        extras = f"[{','.join(sorted(req.extras))}]" if req.extras else ""
+        return f"{req.name}{extras}{req.specifier}"
+
+
+def parse_requirements(requirements: str, platform_system: str) -> list[Pin]:
+    """Parse the pipe-separated PEP 508 strings of PYTORCH_EXTRA_INSTALL_REQUIREMENTS.
+
+    Keeps the entries whose marker applies to platform_system's wheels.
+    """
+    env = {
+        "python_version": "3.12",
+        "python_full_version": "3.12.0",
+        **_MARKER_ENV[platform_system],
+    }
+    pins = []
+    for entry in filter(None, (e.strip() for e in requirements.split("|"))):
+        req = Requirement(entry)
+        if req.marker is None or req.marker.evaluate(env):
+            name = req.name.lower()
+            base, _, suffix = name.rpartition("-")
+            pins.append(
+                Pin(
+                    req,
+                    base if suffix.startswith("cu") and suffix[2:].isdigit() else name,
+                )
+            )
+    return pins
+
+
+def find_requirement(requirements: str, name: str, platform_system: str) -> Pin | None:
+    return next(
+        (
+            p
+            for p in parse_requirements(requirements, platform_system)
+            if p.name == name
+        ),
+        None,
+    )
+
+
+def release_tuple(version: str) -> tuple[int, ...]:
+    return Version(version).release
+
+
+def version_str(version: tuple[int, ...]) -> str:
+    return ".".join(map(str, version))
+
+
+def _cmp(a: tuple[int, ...], b: tuple[int, ...]) -> int:
+    n = min(len(a), len(b))
+    return (a[:n] > b[:n]) - (a[:n] < b[:n])
+
+
+def _compat_series(version: tuple[int, ...]) -> tuple[int, ...]:
+    # Semver breaks at the major version, or at the minor version for 0.x.
+    return version[:1] if version[0] else version[:2]
+
+
+def pin_mismatch(
+    pin: Pin, builder: tuple[int, ...], strict: bool | None = None
+) -> str | None:
+    """Return why pin is not a safe runtime requirement for a build against builder.
+
+    strict: the pin must be ==<build version>. Otherwise (semver) the admitted
+    versions must stay in the build version's major series; an exact pin must be
+    at least the build version, since that is the pin that goes stale when only
+    the builder is bumped, and a range, which is a deliberate choice, must admit
+    the build version.
+    """
+    if strict is None:
+        strict = pin.name in STRICT_PACKAGES
+    have = f"the builder has {version_str(builder)}"
+    specs = list(pin.requirement.specifier)
+    if any(
+        s.operator not in ("==", "<=", ">=", "<", ">") or s.version.endswith(".*")
+        for s in specs
+    ):
+        return f"{pin.text}: unsupported specifier for a library pin ({have})"
+    bounds = [(s.operator, Version(s.version).release) for s in specs]
+    exact = len(bounds) == 1 and bounds[0][0] == "=="
+    if strict:
+        if not exact or _cmp(bounds[0][1], builder):
+            return f"{pin.text}: must pin =={version_str(builder)} exactly ({have})"
+        return None
+    if not any(op in ("==", ">=", ">") for op, _ in bounds) or not any(
+        op in ("==", "<=", "<") for op, _ in bounds
+    ):
+        return f"{pin.text}: needs both a lower and an upper bound ({have})"
+    series = _compat_series(builder)
+    next_series = (*series[:-1], series[-1] + 1)
+    for op, v in bounds:
+        if (op == "<" and _cmp(v, next_series) > 0) or (
+            op != "<" and _compat_series(v) != series
+        ):
+            return (
+                f"{pin.text}: admits a runtime outside {version_str(series)}.x ({have})"
+            )
+    if exact:
+        if _cmp(bounds[0][1], builder) < 0:
+            return f"{pin.text}: pins a runtime older than the build ({have})"
+        return None
+    admitted = {">=": (0, 1), ">": (1,), "<=": (-1, 0), "<": (-1,)}
+    if any(_cmp(builder, v) not in admitted[op] for op, v in bounds):
+        return f"{pin.text}: does not admit the build version ({have})"
+    return None
 
 
 def check_cuda_requirement_pins(requirements: str, cuda_home: Path) -> list[str]:
