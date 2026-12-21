@@ -149,6 +149,7 @@ if TYPE_CHECKING:
     from torch.fx.node import Argument
     from torch.types import IntLikeType
 
+    from .codegen.cpp_template import CppTemplate
     from .codegen.cutlass.template import CUTLASSTemplate
     from .codegen.wrapper import PythonWrapperCodegen
     from .graph import GraphLowering
@@ -1390,6 +1391,15 @@ class Scatter(Pointwise):
             output_indexer=self.output_indexer,
             scatter_mode=self.scatter_mode,
         )
+
+    def inner_fn_free_symbols(self, unbacked_only: bool = False) -> OrderedSet[Symbol]:
+        # output_indexer runs ops to compute the scatter index (e.g. the inlined
+        # computation of an unrealized index tensor), which can use symbols.
+        index = self._index(self.ranges)
+        output_symbols = extract_free_symbols(
+            self.output_indexer, index, unbacked_only=unbacked_only
+        )
+        return super().inner_fn_free_symbols(unbacked_only) | output_symbols
 
     def store_output(
         self,
@@ -7507,13 +7517,15 @@ class CppTemplateBuffer(TemplateBuffer):
         layout: Layout,
         inputs: Sequence[IRNode],
         make_kernel_render: Callable[_P, _T],
-        template: CUTLASSTemplate,
+        template: CppTemplate,
         choice: Any,
     ) -> None:
         super().__init__(layout, inputs, make_kernel_render)
         self.template = template
         self.choice = choice
         self.outputs: list[Buffer] | None = None
+        if not template.supports_epilogue_fusion:
+            self.allow_epilogue_fusion = False
 
     def get_layout(self) -> Layout:
         if isinstance(self.layout, MultiOutputLayout):
