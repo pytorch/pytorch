@@ -23,8 +23,7 @@
 #include <cstdint>
 #include <cstring>
 
-namespace at {
-namespace vec {
+HIDDEN_NAMESPACE_BEGIN(at, vec)
 
 // See Note [CPU_CAPABILITY namespace]
 inline namespace CPU_CAPABILITY {
@@ -373,5 +372,4 @@ inline Vectorized<bool> operator&&(
 #endif // defined(CPU_CAPABILITY_AVX512)
 
 } // namespace CPU_CAPABILITY
-} // namespace vec
-} // namespace at
+HIDDEN_NAMESPACE_END(at, vec)

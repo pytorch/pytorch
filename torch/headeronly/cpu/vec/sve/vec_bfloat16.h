@@ -8,8 +8,7 @@
 #include <algorithm>
 #include <cmath>
 
-namespace at {
-namespace vec {
+HIDDEN_NAMESPACE_BEGIN(at, vec)
 // Note [CPU_CAPABILITY namespace]
 // ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 // This header, and all of its subheaders, will be compiled with
@@ -744,5 +743,4 @@ void inline transpose_mxn<torch::headeronly::BFloat16>(
 #endif // defined(CPU_CAPABILITY_SVE256) && defined(__ARM_FEATURE_BF16)
 
 } // namespace CPU_CAPABILITY
-} // namespace vec
-} // namespace at
+HIDDEN_NAMESPACE_END(at, vec)

@@ -4,7 +4,7 @@
 #include <torch/headeronly/util/irange.h>
 #include <array>
 
-namespace at::vec {
+HIDDEN_NAMESPACE_BEGIN(at, vec)
 inline namespace CPU_CAPABILITY {
 
 /**
@@ -405,4 +405,4 @@ std::ostream& operator<<(std::ostream& stream, const VectorizedN<T, N>& vec_n) {
   return stream;
 }
 } // namespace CPU_CAPABILITY
-} // namespace at::vec
+HIDDEN_NAMESPACE_END(at, vec)

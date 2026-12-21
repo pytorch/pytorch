@@ -4,7 +4,7 @@
 #include <torch/headeronly/cpu/vec/vec_n.h>
 #include <torch/headeronly/util/irange.h>
 
-namespace at::vec {
+HIDDEN_NAMESPACE_BEGIN(at, vec)
 inline namespace CPU_CAPABILITY {
 
 template <
@@ -160,4 +160,4 @@ inline Vectorized<scalar_t> convert_from_float(
     const Vectorized<float>&,
     const Vectorized<float>&);
 
-} // namespace at::vec
+HIDDEN_NAMESPACE_END(at, vec)

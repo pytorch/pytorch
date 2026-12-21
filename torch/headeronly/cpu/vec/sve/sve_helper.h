@@ -90,7 +90,7 @@ typedef svfloat64_t vls_float64_t
 #define ALL_F64_TRUE_MASK svreinterpret_f64_s64(ALL_S64_TRUE_MASK)
 #define ALL_F64_FALSE_MASK svreinterpret_f64_s64(ALL_S64_FALSE_MASK)
 
-namespace at::vec {
+HIDDEN_NAMESPACE_BEGIN(at, vec)
 inline namespace CPU_CAPABILITY {
 
 // VecBool<T> on SVE: a predicate with one element per lane of Vectorized<T>.
@@ -140,6 +140,6 @@ inline SveVecBool<T> operator~(SveVecBool<T> a) {
 }
 
 } // namespace CPU_CAPABILITY
-} // namespace at::vec
+HIDDEN_NAMESPACE_END(at, vec)
 
 #endif // defined(CPU_CAPABILITY_SVE256)

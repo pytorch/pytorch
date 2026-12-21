@@ -7,8 +7,7 @@
 #include <torch/headeronly/util/complex.h>
 #include <torch/headeronly/util/irange.h>
 
-namespace at {
-namespace vec {
+HIDDEN_NAMESPACE_BEGIN(at, vec)
 // See Note [CPU_CAPABILITY namespace]
 inline namespace CPU_CAPABILITY {
 using ComplexFlt = torch::headeronly::complex<float>;
@@ -767,5 +766,4 @@ operator/(const Vectorized<ComplexFlt>& a, const Vectorized<ComplexFlt>& b) {
 }
 
 } // namespace CPU_CAPABILITY
-} // namespace vec
-} // namespace at
+HIDDEN_NAMESPACE_END(at, vec)

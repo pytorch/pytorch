@@ -5,7 +5,7 @@
 #include <torch/headeronly/cpu/vec/vec_convert.h>
 #include <torch/headeronly/cpu/vec/vec_reduced_precision.h>
 
-namespace at::vec {
+HIDDEN_NAMESPACE_BEGIN(at, vec)
 inline namespace CPU_CAPABILITY {
 
 #if defined(CPU_CAPABILITY_AVX2)
@@ -511,4 +511,4 @@ struct VecConvert<
 };
 
 } // namespace CPU_CAPABILITY
-} // namespace at::vec
+HIDDEN_NAMESPACE_END(at, vec)

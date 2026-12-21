@@ -406,8 +406,7 @@ constexpr vbool64 VsxComplexDblMask2(uint32_t mask) {
 }
 
 // constants
-namespace at {
-namespace vec {
+HIDDEN_NAMESPACE_BEGIN(at, vec)
 // See Note [CPU_CAPABILITY namespace]
 inline namespace CPU_CAPABILITY {
 //
@@ -572,5 +571,4 @@ Vectorized<T> VsxShiftLeftArith(
   }
 
 } // namespace CPU_CAPABILITY
-} // namespace vec
-} // namespace at
+HIDDEN_NAMESPACE_END(at, vec)

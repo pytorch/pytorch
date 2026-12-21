@@ -39,7 +39,7 @@
 // point operations will be carried out in a loop over
 // Vectorized<T>::float_num_vecs iterations.
 
-namespace at::vec {
+HIDDEN_NAMESPACE_BEGIN(at, vec)
 inline namespace CPU_CAPABILITY {
 
 #if defined(CPU_CAPABILITY_AVX2)
@@ -138,6 +138,7 @@ __FORCE_INLINE void QuantizeAvx2(
       std::numeric_limits<int32_t>::max() - 127;
   int i = 0;
   __m256 inverse_scale_v = _mm256_set1_ps(inverse_scale);
+  // GCC may give the mask and its initialization guard default visibility.
   // clang-format off
   static const __m256i shuffle_mask_v = _mm256_set_epi8(
       0xff, 0xff, 0xff, 0xff,
@@ -1343,4 +1344,4 @@ Vectorized<float> inline convert_int8_half_register_to_float(
 
 #endif
 } // namespace CPU_CAPABILITY
-} // namespace at::vec
+HIDDEN_NAMESPACE_END(at, vec)

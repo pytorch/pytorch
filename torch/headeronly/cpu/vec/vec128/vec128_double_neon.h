@@ -39,7 +39,7 @@ static inline float64x2_t sve_to_neon(svfloat64_t v) {
 
 #endif
 
-namespace at::vec {
+HIDDEN_NAMESPACE_BEGIN(at, vec)
 // Note [CPU_CAPABILITY namespace]
 // ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 // This header, and all of its subheaders, will be compiled with
@@ -684,4 +684,4 @@ Vectorized<double> inline fnmsub(
 #endif
 
 } // namespace CPU_CAPABILITY
-} // namespace at::vec
+HIDDEN_NAMESPACE_END(at, vec)

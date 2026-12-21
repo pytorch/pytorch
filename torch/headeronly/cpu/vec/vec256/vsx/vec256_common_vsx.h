@@ -21,8 +21,7 @@
 #include <torch/headeronly/cpu/vec/vec256/vsx/vec256_mask_vsx.h>
 // clang-format on
 
-namespace at {
-namespace vec {
+HIDDEN_NAMESPACE_BEGIN(at, vec)
 
 inline namespace CPU_CAPABILITY {
 
@@ -247,5 +246,4 @@ std::pair<Vectorized<float>, Vectorized<float>> inline deinterleave2<float>(
 }
 
 } // namespace CPU_CAPABILITY
-} // namespace vec
-} // namespace at
+HIDDEN_NAMESPACE_END(at, vec)

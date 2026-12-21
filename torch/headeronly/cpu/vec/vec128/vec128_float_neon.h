@@ -76,7 +76,7 @@ static inline float32x4_t sve_to_neon(svfloat32_t v) {
 
 #endif
 
-namespace at::vec {
+HIDDEN_NAMESPACE_BEGIN(at, vec)
 // See Note [CPU_CAPABILITY namespace]
 inline namespace CPU_CAPABILITY {
 
@@ -873,6 +873,6 @@ inline Vectorized<float> Vectorized<float>::erf() const {
 #endif /* defined(aarch64) */
 
 } // namespace CPU_CAPABILITY
-} // namespace at::vec
+HIDDEN_NAMESPACE_END(at, vec)
 
 C10_DIAGNOSTIC_POP()

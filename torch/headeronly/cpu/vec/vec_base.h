@@ -99,7 +99,8 @@ Windows llvm will not have this definition.
 #endif // CPU_CAPABILITY_AVX512
 
 // See Note [CPU_CAPABILITY namespace]
-namespace at::vec::inline CPU_CAPABILITY {
+HIDDEN_NAMESPACE_BEGIN(at, vec)
+inline namespace CPU_CAPABILITY {
 // Half and BFloat16 should be treated as floating point
 template <typename T>
 struct is_floating_point
@@ -1652,7 +1653,8 @@ std::ostream& operator<<(std::ostream& stream, const Vectorized<T>& vec) {
 template <typename T, int N>
 class VectorizedN;
 
-} // namespace at::vec::inline CPU_CAPABILITY
+} // namespace CPU_CAPABILITY
+HIDDEN_NAMESPACE_END(at, vec)
 
 HIDDEN_NAMESPACE_BEGIN(torch, headeronly, vec)
 inline namespace CPU_CAPABILITY {

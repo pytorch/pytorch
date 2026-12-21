@@ -4,7 +4,7 @@
 #include <torch/headeronly/cpu/vec/vec_base.h>
 #include <torch/headeronly/cpu/vec/vec_mask.h>
 
-namespace at::vec {
+HIDDEN_NAMESPACE_BEGIN(at, vec)
 inline namespace CPU_CAPABILITY {
 
 #if defined(CPU_CAPABILITY_VSX)
@@ -66,4 +66,4 @@ struct VecMaskCast<
 #endif
 
 } // namespace CPU_CAPABILITY
-} // namespace at::vec
+HIDDEN_NAMESPACE_END(at, vec)

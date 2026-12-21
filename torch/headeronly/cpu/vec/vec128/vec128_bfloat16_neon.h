@@ -9,7 +9,7 @@
 #include <torch/headeronly/util/bit_cast.h>
 #include <torch/headeronly/util/irange.h>
 
-namespace at::vec {
+HIDDEN_NAMESPACE_BEGIN(at, vec)
 // See Note [CPU_CAPABILITY namespace]
 inline namespace CPU_CAPABILITY {
 
@@ -678,4 +678,4 @@ Vectorized<torch::headeronly::BFloat16> inline fmadd(
 #endif // !defined(C10_MOBILE) && defined(__aarch64__)
 
 } // namespace CPU_CAPABILITY
-} // namespace at::vec
+HIDDEN_NAMESPACE_END(at, vec)

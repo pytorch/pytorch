@@ -8,7 +8,7 @@
 #include <torch/headeronly/macros/Macros.h>
 #include <torch/headeronly/util/irange.h>
 
-namespace at::vec {
+HIDDEN_NAMESPACE_BEGIN(at, vec)
 inline namespace CPU_CAPABILITY {
 
 #ifdef CPU_CAPABILITY_AVX512
@@ -2118,4 +2118,4 @@ Vectorized<uint8_t> inline operator>>(
 #endif
 
 } // namespace CPU_CAPABILITY
-} // namespace at::vec
+HIDDEN_NAMESPACE_END(at, vec)

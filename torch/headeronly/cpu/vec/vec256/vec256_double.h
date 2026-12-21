@@ -13,7 +13,7 @@
 #include <sleef.h>
 #endif
 
-namespace at::vec {
+HIDDEN_NAMESPACE_BEGIN(at, vec)
 // See Note [CPU_CAPABILITY namespace]
 inline namespace CPU_CAPABILITY {
 
@@ -547,4 +547,4 @@ Vectorized<double> inline fnmsub(
 #endif
 
 } // namespace CPU_CAPABILITY
-} // namespace at::vec
+HIDDEN_NAMESPACE_END(at, vec)

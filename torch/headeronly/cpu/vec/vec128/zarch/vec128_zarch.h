@@ -19,8 +19,7 @@
 #include <torch/headeronly/util/qint8.h>
 #include <torch/headeronly/util/quint8.h>
 
-namespace at {
-namespace vec {
+HIDDEN_NAMESPACE_BEGIN(at, vec)
 
 // See Note [CPU_CAPABILITY namespace]
 inline namespace CPU_CAPABILITY {
@@ -2631,5 +2630,4 @@ std::enable_if_t<
 #undef DEFINE_CLAMP_MAXMIN_FUNCS
 #undef DEFINE_MAXMIN_FUNCS
 } // namespace CPU_CAPABILITY
-} // namespace vec
-} // namespace at
+HIDDEN_NAMESPACE_END(at, vec)

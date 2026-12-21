@@ -3,7 +3,7 @@
 #include <torch/headeronly/cpu/vec/vec_base.h>
 #include <torch/headeronly/cpu/vec/vec_n.h>
 #include <torch/headeronly/util/irange.h>
-namespace at::vec {
+HIDDEN_NAMESPACE_BEGIN(at, vec)
 inline namespace CPU_CAPABILITY {
 
 /**
@@ -318,7 +318,7 @@ VEC_MASK_DEFINE_BINARY_OP_WITH_EXPR_GLOBAL(operator!=, (a ^ b))
 #undef VEC_MASK_DEFINE_BINARY_OP_WITH_EXPR_GLOBAL
 
 } // namespace CPU_CAPABILITY
-} // namespace at::vec
+HIDDEN_NAMESPACE_END(at, vec)
 
 HIDDEN_NAMESPACE_BEGIN(torch, headeronly, vec)
 inline namespace CPU_CAPABILITY {

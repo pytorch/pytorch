@@ -7,8 +7,7 @@
 
 #include <sleef.h>
 
-namespace at {
-namespace vec {
+HIDDEN_NAMESPACE_BEGIN(at, vec)
 
 inline namespace CPU_CAPABILITY {
 
@@ -514,5 +513,4 @@ operator^(const Vectorized<double>& a, const Vectorized<double>& b) {
 }
 
 } // namespace CPU_CAPABILITY
-} // namespace vec
-} // namespace at
+HIDDEN_NAMESPACE_END(at, vec)

@@ -6,7 +6,7 @@
 #include <torch/headeronly/cpu/vec/vec256/vec256_16bit_float.h>
 #include <torch/headeronly/util/irange.h>
 
-namespace at::vec {
+HIDDEN_NAMESPACE_BEGIN(at, vec)
 // See Note [CPU_CAPABILITY namespace]
 inline namespace CPU_CAPABILITY {
 
@@ -301,4 +301,4 @@ CONVERT_NON_VECTORIZED_INIT(torch::headeronly::BFloat16, bfloat16)
 LOAD_FP32_NON_VECTORIZED_INIT(torch::headeronly::BFloat16, bf16)
 #endif // defined(CPU_CAPABILITY_AVX2)
 } // namespace CPU_CAPABILITY
-} // namespace at::vec
+HIDDEN_NAMESPACE_END(at, vec)

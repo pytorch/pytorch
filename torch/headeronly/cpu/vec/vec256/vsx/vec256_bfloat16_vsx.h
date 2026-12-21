@@ -5,8 +5,7 @@
 #include <torch/headeronly/cpu/vec/vec_base.h>
 #include <torch/headeronly/util/irange.h>
 
-namespace at {
-namespace vec {
+HIDDEN_NAMESPACE_BEGIN(at, vec)
 // See Note [CPU_CAPABILITY namespace]
 inline namespace CPU_CAPABILITY {
 
@@ -73,5 +72,4 @@ inline void load_fp32_from_fp16(
 }
 
 } // namespace CPU_CAPABILITY
-} // namespace vec
-} // namespace at
+HIDDEN_NAMESPACE_END(at, vec)

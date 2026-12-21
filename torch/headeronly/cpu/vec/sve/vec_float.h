@@ -101,7 +101,7 @@ static inline svfloat32_t fexp_u20(svfloat32_t values) {
 } // namespace CPU_CAPABILITY
 HIDDEN_NAMESPACE_END(torch, headeronly, vec)
 
-namespace at::vec {
+HIDDEN_NAMESPACE_BEGIN(at, vec)
 // Note [CPU_CAPABILITY namespace]
 // ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 // This header, and all of its subheaders, will be compiled with
@@ -926,4 +926,4 @@ Vectorized<float> inline fnmsub(
 #endif // defined(CPU_CAPABILITY_SVE256)
 
 } // namespace CPU_CAPABILITY
-} // namespace at::vec
+HIDDEN_NAMESPACE_END(at, vec)

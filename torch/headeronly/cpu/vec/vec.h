@@ -7,7 +7,7 @@
 #include <torch/headeronly/cpu/vec/vec256/vec256.h>
 #endif
 
-namespace at::vec {
+HIDDEN_NAMESPACE_BEGIN(at, vec)
 // See Note [CPU_CAPABILITY namespace]
 inline namespace CPU_CAPABILITY {
 
@@ -54,7 +54,7 @@ template <typename VT>
 using vechold_type = typename VecHoldType<VT>::hold_type;
 
 } // namespace CPU_CAPABILITY
-} // namespace at::vec
+HIDDEN_NAMESPACE_END(at, vec)
 
 HIDDEN_NAMESPACE_BEGIN(torch, headeronly, vec)
 inline namespace CPU_CAPABILITY {

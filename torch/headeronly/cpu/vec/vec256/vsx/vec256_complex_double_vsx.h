@@ -5,8 +5,7 @@
 #include <torch/headeronly/util/complex.h>
 #include <torch/headeronly/util/irange.h>
 
-namespace at {
-namespace vec {
+HIDDEN_NAMESPACE_BEGIN(at, vec)
 // See Note [CPU_CAPABILITY namespace]
 inline namespace CPU_CAPABILITY {
 using ComplexDbl = torch::headeronly::complex<double>;
@@ -673,5 +672,4 @@ operator/(const Vectorized<ComplexDbl>& a, const Vectorized<ComplexDbl>& b) {
 }
 
 } // namespace CPU_CAPABILITY
-} // namespace vec
-} // namespace at
+HIDDEN_NAMESPACE_END(at, vec)

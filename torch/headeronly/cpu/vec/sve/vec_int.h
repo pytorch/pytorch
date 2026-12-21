@@ -4,7 +4,7 @@
 #include <torch/headeronly/cpu/vec/sve/sve_helper.h>
 #include <torch/headeronly/cpu/vec/vec_base.h>
 
-namespace at::vec {
+HIDDEN_NAMESPACE_BEGIN(at, vec)
 // Note [CPU_CAPABILITY namespace]
 // ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 // This header, and all of its subheaders, will be compiled with
@@ -501,4 +501,4 @@ Vectorized<int8_t> inline operator>>(
 #endif // defined(CPU_CAPABILITY_SVE256)
 
 } // namespace CPU_CAPABILITY
-} // namespace at::vec
+HIDDEN_NAMESPACE_END(at, vec)
