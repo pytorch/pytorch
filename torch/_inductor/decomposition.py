@@ -26,7 +26,7 @@ from torch._decomp.decompositions import (
     pw_cast_for_opmath_non_tensor_args,
 )
 from torch._decomp.decompositions_for_rng import extra_random_decomps
-from torch._dynamo.utils import counters
+from torch._dynamo.utils import _is_tensorify_enabled, counters
 from torch._environment import is_fbcode
 from torch._functorch import config as functorch_config
 from torch._higher_order_ops.out_dtype import out_dtype
@@ -50,6 +50,7 @@ from torch.fx.experimental.symbolic_shapes import (
     statically_known_true,
     sym_eq,
 )
+from torch.utils._sympy.symbol import symbol_is_type, SymT
 
 from . import config, inductor_prims
 from .utils import (
@@ -372,6 +373,17 @@ if torch.distributed.is_available():
 
 @register_decomposition([aten.lerp.Scalar])
 def _lerp_scalar(start: torch.Tensor, end: torch.Tensor, weight: float) -> torch.Tensor:
+    # Let tensorify_python_scalars expand SymFloat weights from float inputs or
+    # `.item()` without +-0.5 guards; pure shape-derived SymFloats (or when
+    # tensorify is disabled) decompose here.
+    if isinstance(weight, torch.SymFloat) and _is_tensorify_enabled():
+        free_symbols = weight.node.expr.free_symbols
+        if any(
+            symbol_is_type(symbol, (SymT.FLOAT, SymT.UNBACKED_FLOAT))
+            for symbol in free_symbols
+        ):
+            return NotImplemented
+
     # Decompose into sub + add(alpha=weight) so that the add lowering emits FMA,
     # matching eager CUDA's dual-formula (see aten/src/ATen/native/Lerp.h).
     # Convert end to start's memory format so the output preserves start's layout,
@@ -385,6 +397,13 @@ def _lerp_scalar(start: torch.Tensor, end: torch.Tensor, weight: float) -> torch
     return torch.add(start, diff, alpha=weight)
 
 
+# Note [lerp dual formula]
+# Both `_lerp_tensor` here and `_lower_lerp_scalar` in
+# `torch/fx/passes/_tensorify_python_scalars.py` implement ATen's dual formula
+# (`start + w * (end - start)` for `|w| < 0.5`, else `end - (1 - w) * (end - start)`).
+# `_lerp_tensor` copies `end` to `start`'s memory format and uses `|w| >= 0.5`;
+# `_lower_lerp_scalar` uses `|w| < 0.5` with `start` first in `where` so the
+# output inherits `start`'s strides without copying `end`.
 @register_decomposition([aten.lerp.Tensor])
 def _lerp_tensor(
     start: torch.Tensor, end: torch.Tensor, weight: torch.Tensor
