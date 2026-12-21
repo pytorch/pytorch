@@ -2454,6 +2454,69 @@ class StrictNumericsCompileTest(StrictNumericsTestCase):
                     ):
                         target(predicate, a, b)
 
+    @ops(
+        [op for op in op_db if op.name == "_native_batch_norm_legit"],
+        allowed_dtypes=FLOAT_DTYPES,
+    )
+    def test_batch_norm_parameter_gradients(self, device, dtype, op):
+        for sample in op.sample_inputs(device, dtype, requires_grad=True):
+            if len(sample.args) != 7:
+                continue
+
+            def fn(inp, *args):
+                args = tuple(
+                    x.clone() if isinstance(x, torch.Tensor) else x for x in args
+                )
+                return op.op(inp, *args)[0]
+
+            # Request parameter gradients while keeping the input gradient disabled.
+            self.check_strict(
+                fn,
+                (sample.input.detach(), *sample.args),
+                grad_outputs=torch.ones_like,
+            )
+
+    @ops(
+        [op for op in op_db if op.name == "_native_batch_norm_legit"],
+        allowed_dtypes=FLOAT_DTYPES,
+    )
+    @parametrize("view", ("slice", "expand"))
+    def test_batch_norm_computed_view(self, device, dtype, op, view):
+        for sample in op.sample_inputs(device, dtype, requires_grad=False):
+            if sample.input.ndim < 3 or (
+                view == "convolution" and sample.input.ndim != 4
+            ):
+                continue
+
+            def fn(inp, *args):
+                inp = inp + 1
+                if view == "slice":
+                    inp = inp[..., ::2]
+                elif view == "expand":
+                    inp = inp[:, :, :1].expand_as(inp)
+                # Isolate native updates to running statistics between calls.
+                args = tuple(
+                    x.clone() if isinstance(x, torch.Tensor) else x for x in args
+                )
+                result = op.op(inp, *args, **sample.kwargs)
+                if view == "convolution":
+                    # A convolution consumer makes Inductor prefer channels last.
+                    weight = inp.new_ones((inp.shape[1], 1, 1, 1))
+                    result = (
+                        *result,
+                        torch.nn.functional.conv2d(inp, weight, groups=inp.shape[1]),
+                    )
+                return result
+
+            self.check_strict(
+                fn,
+                (sample.input, *sample.args),
+                options={
+                    "force_layout_optimization": True,
+                    "realize_reads_threshold": 0,
+                },
+            )
+
     @dtypes(torch.float32)
     @parametrize("numerics", STRICT_MODES)
     @parametrize("source", ("power", "product", "floor", "difference"))
@@ -4811,11 +4874,6 @@ SWEEP_XFAIL = frozenset(
         ("__rmul__", "float32", "backward"),
         ("__rsub__", "float32", "backward"),
         ("__rsub__", "float64", "backward"),
-        ("_native_batch_norm_legit", "float16", "forward"),
-        ("_native_batch_norm_legit", "float32", "backward"),
-        ("_native_batch_norm_legit", "float32", "forward"),
-        ("_native_batch_norm_legit", "float64", "backward"),
-        ("_native_batch_norm_legit", "float64", "forward"),
         ("add", "float32", "backward"),
         ("add", "float64", "backward"),
         ("addcdiv", "float32", "backward"),
@@ -4852,30 +4910,10 @@ SWEEP_XFAIL = frozenset(
         ("minimum", "float32", "backward"),
         ("minimum", "float64", "backward"),
         ("mul", "float32", "backward"),
-        ("native_batch_norm", "float16", "forward"),
-        ("native_batch_norm", "float32", "backward"),
-        ("native_batch_norm", "float32", "forward"),
-        ("native_batch_norm", "float64", "backward"),
-        ("native_batch_norm", "float64", "forward"),
         ("nextafter", "float32", "backward"),
         ("nextafter", "float64", "backward"),
-        ("nn_functional_batch_norm", "float16", "forward"),
-        ("nn_functional_batch_norm", "float32", "backward"),
-        ("nn_functional_batch_norm", "float32", "forward"),
-        ("nn_functional_batch_norm", "float64", "backward"),
-        ("nn_functional_batch_norm", "float64", "forward"),
-        ("nn_functional_batch_norm_without_cudnn", "float16", "forward"),
-        ("nn_functional_batch_norm_without_cudnn", "float32", "backward"),
-        ("nn_functional_batch_norm_without_cudnn", "float32", "forward"),
-        ("nn_functional_batch_norm_without_cudnn", "float64", "backward"),
-        ("nn_functional_batch_norm_without_cudnn", "float64", "forward"),
         ("nn_functional_gaussian_nll_loss", "float32", "backward"),
         ("nn_functional_gaussian_nll_loss", "float64", "backward"),
-        ("nn_functional_instance_norm", "float16", "forward"),
-        ("nn_functional_instance_norm", "float32", "backward"),
-        ("nn_functional_instance_norm", "float32", "forward"),
-        ("nn_functional_instance_norm", "float64", "backward"),
-        ("nn_functional_instance_norm", "float64", "forward"),
         ("nn_functional_prelu", "float64", "backward"),
         ("outer", "float32", "backward"),
         ("outer", "float64", "backward"),
