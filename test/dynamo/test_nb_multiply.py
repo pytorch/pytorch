@@ -221,7 +221,10 @@ class TestNbMultiply(torch._dynamo.test_case.TestCase):
 
     @make_dynamo_test
     def test_sequence_repeat_index_returns_non_int(self):
-        msg = r"__index__ returned non-int \(type str\)"
+        if sys.version_info >= (3, 15):
+            msg = r"IndexReturnsStr\.__index__\(\) must return an int, not str"
+        else:
+            msg = r"__index__ returned non-int \(type str\)"
         with self.assertRaisesRegex(TypeError, msg):
             [1] * IndexReturnsStr()
         values = [1]
