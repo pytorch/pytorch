@@ -15,7 +15,8 @@ import operator
 import threading
 import typing
 import typing_extensions
-from collections import defaultdict, OrderedDict
+import warnings
+from collections import OrderedDict
 from collections.abc import Callable, Generator, Mapping, Sequence
 from contextlib import _GeneratorContextManager, contextmanager, ExitStack, nullcontext
 from dataclasses import dataclass, field
@@ -66,6 +67,7 @@ from torch._subclasses.fake_tensor import (
     in_kernel_invocation_manager,
     is_fake,
     is_fake_tensor,
+    maybe_get_fake_constant,
     maybe_get_fake_dispatch_keys,
     maybe_get_fake_mode,
     maybe_get_real_tensor,
@@ -74,6 +76,7 @@ from torch._subclasses.fake_tensor import (
 )
 from torch._subclasses.functional_tensor import FunctionalTensor
 from torch._subclasses.meta_utils import is_sparse_any
+from torch.cuda.graph_annotations import mark_kernels
 from torch.fx import GraphModule, Proxy, Tracer
 from torch.fx.experimental.dynamic_spec import (
     _coerce_to_shapes_spec,
@@ -134,7 +137,7 @@ __all__ = [
 ]
 
 _ProxyTracer = Union["PythonKeyTracer", "_GraphAppendingTracerEx"]
-_TracingMode: TypeAlias = Literal["real", "fake", "symbolic"]
+_TracingMode: TypeAlias = Literal["real", "fake", "symbolic", "cuda_graph"]
 
 _AnyScriptObject = (torch.ScriptObject, FakeScriptObject)
 _AnyScriptObjectType = torch.ScriptObject | FakeScriptObject
@@ -581,6 +584,24 @@ def _sympy_handlers() -> dict[type[sympy.Expr], Callable[..., Any]]:
         elif v == "pow_by_natural":
             handlers[k] = operator.pow
 
+    # int / int and the rounding functions (e.g. math.ceil(s0 / 32), as in
+    # the efficient-attention meta's padded logsumexp) have no operator.*
+    # equivalent in interp's handlers, so map them to the Python callables
+    # SymNode traces them as.
+    from torch.utils._sympy.functions import (
+        CeilToInt,
+        FloorToInt,
+        IntTrueDiv,
+        RoundToInt,
+        TruncToInt,
+    )
+
+    handlers[IntTrueDiv] = operator.truediv
+    handlers[CeilToInt] = math.ceil
+    handlers[FloorToInt] = math.floor
+    handlers[TruncToInt] = math.trunc
+    handlers[RoundToInt] = round
+
     # sympy.Add is n-ary (e.g. Add(a, b, c)) but operator.add is binary.
     # torch.sym_sum handles n-ary integer addition and accepts both
     # sym_sum([a, b, c]) and sym_sum(a, b, c).
@@ -788,7 +809,10 @@ def extract_val(val: _ExtractValType, include_real: bool = False) -> _ExtractVal
     elif isinstance(val, dict):
         return {k: extract_val(v) for k, v in val.items()}
     elif isinstance(val, Tensor):
-        if not val.is_sparse:
+        # Only strided, non-quantized tensors can be described by empty_strided.
+        # Other layouts (sparse COO/CSR/CSC/BSR/BSC) and quantized tensors don't
+        # have strides or a meta kernel for it, so we record no metadata for them.
+        if val.layout == torch.strided and not val.is_quantized:
             # NB: Kinda hacky, but we should try to get val as the metadata
             # everywhere
             # TODO: This doesn't properly track storages.  A more robust
@@ -879,6 +903,14 @@ def set_meta(proxy: Proxy, val: _ExtractValType) -> Proxy:
         val, include_real=(proxy.node.op == "placeholder")
     )
 
+    destination = proxy.node.meta.get("original_aten_mutation")
+    if isinstance(destination, tuple) and destination[1] is None:
+        native = _original_aten_view_mutation_base(proxy.node)
+        proxy.node.meta["original_aten_mutation"] = (
+            native if native is not None else destination[0],
+            proxy.node.meta["val"],
+        )
+
     with _enable_thunkify(proxy.tracer):  # type: ignore[arg-type]
         # Best effort tensor_meta setting; prefer using val!
         if is_fake(val):
@@ -914,6 +946,14 @@ def track_tensor(
         if not callable(proxy_callable):
             raise AssertionError("proxy_callable must be callable")
         if isinstance(outer_s, SymInt):
+            existing = _lookup_sympy_expr(tracer, outer_s.node.expr)
+            if existing is not None:
+                # Don't go through set_proxy_slot: a sympy_expr_tracker entry
+                # for outer_s would not be skipped while existing's own lazy
+                # proxy is being forced, so that proxy would resolve to itself.
+                if outer_s not in tracer.symnode_tracker:
+                    tracer.symnode_tracker[outer_s] = existing.proxy
+                return
             with _enable_thunkify(tracer):
                 set_proxy_slot(
                     outer_s,
@@ -1547,8 +1587,13 @@ def proxy_call(
         name=proxy_mode.tracer.graph._target_to_str(func.overloadpacket.__name__),
     )
 
-    with _enable_thunkify(proxy_mode.tracer):
-        out = func(*args, **kwargs)
+    if proxy_mode.cuda_graph_tracing_mode:
+        kernel_scope = mark_kernels({"make_fx_op": proxy_out.node.name})
+        with _enable_thunkify(proxy_mode.tracer), kernel_scope:
+            out = func(*args, **kwargs)
+    else:
+        with _enable_thunkify(proxy_mode.tracer):
+            out = func(*args, **kwargs)
 
     # In some circumstances, we will be tracing in a situation where a tensor
     # is *statically* known to be a constant (currently, this only happens if
@@ -1579,16 +1624,15 @@ def proxy_call(
 
     constant = None
 
-    def tensor_numel_in_limit(t: Tensor) -> bool:
-        return t.numel() <= CONSTANT_NUMEL_LIMIT
+    def is_tensor_value_cacheable(t: Tensor) -> bool:
+        # CUDA graph capture defers computation until replay, so no value is ready to cache.
+        deferred = proxy_mode.cuda_graph_tracing_mode and t.is_cuda
+        return not deferred and t.numel() <= CONSTANT_NUMEL_LIMIT
 
     # If this is a lift, the input tensor is guaranteed to be a
     # constant, so we keep a copy of the original argument along so
     # we can query it if we're asked to item() it at some later point
-    if (
-        func is torch.ops.aten.lift_fresh_copy.default
-        and out.numel() <= CONSTANT_NUMEL_LIMIT
-    ):
+    if func is aten.lift_fresh_copy.default and is_tensor_value_cacheable(out):
         with unset_fake_temporarily():
             if not isinstance(args[0], (Proxy, Tensor)):
                 raise AssertionError(f"Expected Proxy or Tensor, got {type(args[0])}")
@@ -1597,7 +1641,7 @@ def proxy_call(
         torch.Tag.nondeterministic_seeded not in func.tags
         and all_constant
         and any_constant
-        and pytree.tree_all_only(Tensor, tensor_numel_in_limit, out)
+        and pytree.tree_all_only(Tensor, is_tensor_value_cacheable, out)
     ):
         # NB: do NOT include factories as constants
         with unset_fake_temporarily():
@@ -2094,17 +2138,466 @@ ORIGINAL_ATEN: contextvars.ContextVar[object | None] = contextvars.ContextVar(
 @contextmanager
 def set_original_aten_op(
     func: OpOverload | torch._ops.HigherOrderOperator,
+    *,
+    destination: Tensor | None = None,
 ) -> Generator[None, None, None]:
     if ORIGINAL_ATEN.get() is None and fx_traceback.has_preserved_node_meta():
         token = ORIGINAL_ATEN.set(func)
         fx_traceback.current_meta["original_aten"] = func
+        previous_mutation = fx_traceback.current_meta.get("original_aten_mutation")
         try:
+            if destination is not None:
+                fx_traceback.current_meta["original_aten_mutation"] = (
+                    _original_mutation_destination(destination),
+                    None,
+                )
             yield
         finally:
             ORIGINAL_ATEN.reset(token)
             fx_traceback.current_meta["original_aten"] = None
+            if destination is not None:
+                if previous_mutation is None:
+                    fx_traceback.current_meta.pop("original_aten_mutation", None)
+                else:
+                    fx_traceback.current_meta["original_aten_mutation"] = (
+                        previous_mutation
+                    )
     else:
         yield
+
+
+def _is_original_aten_mutation(
+    node: fx.Node, *, allow_destination_cast: bool = True
+) -> bool:
+    from torch._library._out_variant import get_out_arg_names, to_out_variant
+    from torch.fx.passes.reinplace import _maybe_get_inplace_op
+    from torch.utils._python_dispatch import _disable_current_modes
+
+    from .symbolic_shapes import statically_known_true, sym_eq
+
+    original = node.meta.get("original_aten")
+    # Functional out wrappers cast to the destination dtype after arithmetic.
+    # Only that final cast completes the exact native producer's storage write.
+    if (
+        allow_destination_cast
+        and node.target == torch.ops.prims.convert_element_type.default
+    ):
+        source = node.args[0]
+        if not isinstance(source, fx.Node):
+            return False
+        mutation = node.meta.get("original_aten_mutation")
+        source_mutation = source.meta.get("original_aten_mutation")
+        value = node.meta.get("val")
+        with disable_proxy_modes_tracing(), _disable_current_modes():
+            return (
+                isinstance(mutation, tuple)
+                and isinstance(source_mutation, tuple)
+                and isinstance(mutation[0], Tensor)
+                and isinstance(source_mutation[0], Tensor)
+                and isinstance(value, Tensor)
+                and value.dtype == mutation[0].dtype
+                and statically_known_true(sym_eq(value.size(), mutation[0].size()))
+                and source_mutation[0].untyped_storage()
+                == mutation[0].untyped_storage()
+                and source.meta.get("original_aten") == original
+                and _is_original_aten_mutation(source, allow_destination_cast=False)
+            )
+    return (
+        isinstance(original, OpOverload)
+        and isinstance(node.target, OpOverload)
+        and original._schema.is_mutable
+        and (
+            _maybe_get_inplace_op(node.target) == original
+            or (
+                torch.Tag.out in original.tags
+                and not node.target._schema.is_mutable
+                and len(get_out_arg_names(original)) == 1
+                and to_out_variant(node.target) == original
+            )
+        )
+    )
+
+
+def _normalize_original_aten_index(
+    index: int | SymInt | sympy.Expr,
+    size: int | SymInt | sympy.Expr,
+    *,
+    clamp: bool,
+) -> int | SymInt | sympy.Expr:
+    import sympy
+
+    from torch.utils._sympy.functions import Max, Min
+
+    minimum, maximum = (
+        (Min, Max)
+        if isinstance(index, sympy.Expr) or isinstance(size, sympy.Expr)
+        else (torch.sym_min, torch.sym_max)
+    )
+    # Integer sign indicator: one for a negative index, zero otherwise.
+    # Min/Max retain symbolic semantics in every existing size printer.
+    normalized = index + size * minimum(maximum(-index, 0), 1)
+    return maximum(0, minimum(size, normalized)) if clamp else normalized
+
+
+def _replay_original_aten_view(
+    native: Tensor,
+    target: OpOverload,
+    args: tuple[object, ...],
+    kwargs: dict[str, object],
+    reference: fx.Node | None,
+) -> Tensor:
+    from .symbolic_shapes import statically_known_true, sym_eq
+
+    if reference is not None and target in (
+        torch.ops.aten.select.int,
+        torch.ops.aten.slice.Tensor,
+    ):
+        value = reference.meta.get("val")
+        base = cast(fx.Node, reference.args[0]).meta.get("val")
+        if (
+            isinstance(value, Tensor)
+            and isinstance(base, Tensor)
+            and native.dtype == base.dtype == value.dtype
+            and native.device == base.device == value.device
+            and value.untyped_storage() == base.untyped_storage()
+            and statically_known_true(sym_eq(native.size(), base.size()))
+        ):
+            # Equal base sizes and the same captured view arguments determine
+            # the same logical output size. Retain that binding, including an
+            # undecidable/empty slice extent, instead of allocating fresh sizes.
+            parameters = {
+                argument.name: value
+                for argument, value in zip(target._schema.arguments[1:], args)
+            }
+            parameters.update(kwargs)
+            dim = int(cast(int, parameters.get("dim", 0)))
+            if dim < 0:
+                dim += native.dim()
+            strides = list(native.stride())
+            is_slice = target == torch.ops.aten.slice.Tensor
+            index = parameters.get("start", 0) if is_slice else parameters["index"]
+            if index is None:
+                index = 0
+            normalized = _normalize_original_aten_index(
+                cast(int | SymInt, index), native.size(dim), clamp=is_slice
+            )
+            offset = native.storage_offset() + normalized * native.stride(dim)
+            if is_slice:
+                strides[dim] *= cast(int, parameters.get("step", 1))
+            else:
+                del strides[dim]
+            # Native coordinates preserve slice endpoints on either axis;
+            # scalar storage-offset decoding cannot distinguish an empty carry.
+            return native.as_strided(value.size(), strides, offset)
+    # Other views retain their operator semantics, including absolute offsets
+    # and dtype-reinterpreting views. Inverse eligibility still checks geometry.
+    return target(native, *args, **kwargs)
+
+
+def _original_aten_mutation_storages(graph: fx.Graph) -> set[int]:
+    return {
+        mutation[0].untyped_storage()._cdata
+        for node in graph.nodes
+        if isinstance(mutation := node.meta.get("original_aten_mutation"), tuple)
+        and isinstance(mutation[0], Tensor)
+        and is_fake_tensor(mutation[0])
+    }
+
+
+def _preserve_original_aten_mutation_storage(
+    node: fx.Node,
+    old: Any,
+    new: Any,
+    native_storages: set[int],
+    args_kwargs: Any,
+) -> bool:
+    from torch.fx.passes.reinplace import _is_view_op
+    from torch.utils._python_dispatch import _disable_current_modes
+
+    from .symbolic_shapes import statically_known_true, sym_eq
+
+    if not (
+        isinstance(old, Tensor)
+        and isinstance(new, Tensor)
+        and is_fake_tensor(old)
+        and is_fake_tensor(new)
+        and node.op == "call_function"
+        and not _is_view_op(node.target)
+        and (mode := maybe_get_fake_mode(new)) is not None
+        and maybe_get_fake_mode(old) is mode
+        and maybe_get_fake_constant(old) is None
+        and maybe_get_fake_constant(new) is None
+        and maybe_get_real_tensor(old) is None
+        and maybe_get_real_tensor(new) is None
+        and old.layout == new.layout == torch.strided
+        and old.untyped_storage()._cdata in native_storages
+        and old.dtype == new.dtype
+        and old.device == new.device
+        and old.is_neg() == new.is_neg()
+        and old.is_conj() == new.is_conj()
+        and statically_known_true(sym_eq(old.size(), new.size()))
+        and statically_known_true(sym_eq(old.stride(), new.stride()))
+        and statically_known_true(old.storage_offset() == new.storage_offset())
+    ):
+        return False
+    input_storages = {
+        value.untyped_storage()._cdata
+        for value in pytree.tree_leaves(args_kwargs)
+        if isinstance(value, Tensor) and value.layout == torch.strided
+    }
+    old_storage = old.untyped_storage()._cdata
+    new_storage = new.untyped_storage()._cdata
+    if (
+        old_storage in input_storages
+        or new_storage in input_storages
+        or old_storage == new_storage
+    ):
+        return False
+    # Keep fresh value/symbol metadata; preserve only the existing allocation token.
+    with disable_proxy_modes_tracing(), _disable_current_modes(), mode, torch.no_grad():
+        new.set_(old.untyped_storage(), new.storage_offset(), new.size(), new.stride())
+    return True
+
+
+def _original_aten_view_mutation_base(node: fx.Node) -> Tensor | None:
+    from torch.fx.passes.reinplace import _VIEW_INVERSE_MAP
+    from torch.utils._python_dispatch import _disable_current_modes
+
+    from .symbolic_shapes import (
+        _ignore_fresh_unbacked_symbols_tls_context,
+        statically_known_true,
+        sym_eq,
+    )
+
+    canonical_reference = None
+    original = node.meta.get("original_aten")
+    mutation = node.meta.get("original_aten_mutation")
+    result = (
+        mutation[1]
+        if isinstance(mutation, tuple) and isinstance(mutation[1], Tensor)
+        else node.meta.get("val")
+    )
+    if (
+        node.target in _VIEW_INVERSE_MAP
+        and isinstance(original, OpOverload)
+        and original._schema.is_mutable
+        and isinstance(mutation, tuple)
+        and isinstance(native := mutation[0], Tensor)
+        and isinstance(result, Tensor)
+        and node.args
+        and isinstance(base := node.args[0], fx.Node)
+        and isinstance(base_value := base.meta.get("val"), Tensor)
+    ):
+        native_device = native.device
+
+        def matches_base(candidate: Tensor, metadata: Tensor = base_value) -> bool:
+            return (
+                candidate.dtype == metadata.dtype == result.dtype
+                and candidate.device
+                == metadata.device
+                == result.device
+                == native_device
+                and all(
+                    statically_known_true(sym_eq(a, b))
+                    for a, b in (
+                        (candidate.size(), metadata.size()),
+                        (candidate.stride(), metadata.stride()),
+                        (candidate.storage_offset(), metadata.storage_offset()),
+                        (candidate.size(), result.size()),
+                    )
+                )
+            )
+
+        if isinstance(mutation[1], Tensor) and matches_base(native):
+            return native
+        reference = base
+        while reference is not None:
+            reference_value = reference.meta.get("val")
+            if not isinstance(reference_value, Tensor):
+                break
+            native_base = _original_mutation_destination(
+                reference_value, node=reference
+            )
+            if (
+                isinstance(native_base, Tensor)
+                and native.untyped_storage()._cdata
+                == native_base.untyped_storage()._cdata
+            ):
+                if matches_base(native_base):
+                    return native_base
+                if matches_base(native_base, reference_value):
+                    # Materialization may change layout; replay below must
+                    # reproduce the captured mutation view of its native owner.
+                    canonical_reference = native_base
+                    break
+            reference_mutation = reference.meta.get("original_aten_mutation")
+            if not (
+                reference.meta.get("original_aten") == original
+                and isinstance(reference_mutation, tuple)
+                and isinstance(reference_mutation[0], Tensor)
+                and isinstance(reference_mutation[1], Tensor)
+                and reference_mutation[0].untyped_storage()._cdata
+                == native.untyped_storage()._cdata
+                and reference.args
+                and isinstance(reference.args[0], fx.Node)
+                and isinstance(input_value := reference.args[0].meta.get("val"), Tensor)
+                and input_value.dtype == reference_value.dtype
+                and input_value.device == reference_value.device
+                and statically_known_true(
+                    sym_eq(input_value.size(), reference_value.size())
+                )
+            ):
+                break
+            reference = reference.args[0]
+    if not (
+        node.target in _VIEW_INVERSE_MAP
+        and isinstance(original, OpOverload)
+        and original._schema.is_mutable
+        and isinstance(mutation, tuple)
+        and isinstance(mutation[0], Tensor)
+        and len(node.args) >= 2
+        and isinstance(base := node.args[0], fx.Node)
+        and isinstance(source := node.args[1], fx.Node)
+        and source.meta.get("original_aten") == original
+        and (
+            _is_original_aten_mutation(source)
+            or _original_aten_view_mutation_base(source) is not None
+        )
+    ):
+        return None
+    source_mutation = source.meta.get("original_aten_mutation")
+    if not (
+        isinstance(source_mutation, tuple)
+        and isinstance(source_mutation[0], Tensor)
+        and mutation[0].untyped_storage() == source_mutation[0].untyped_storage()
+    ):
+        return None
+    if canonical_reference is not None:
+        native = canonical_reference
+    elif mutation[1] is None:
+        native = _original_mutation_destination(base.meta["val"], node=base)
+    else:
+        # The completed writeback already captured its canonical base.
+        native = mutation[0]
+    with (
+        disable_proxy_modes_tracing(),
+        _disable_current_modes(),
+        _ignore_fresh_unbacked_symbols_tls_context(),
+    ):
+        if native is None or not statically_known_true(
+            sym_eq(native.size(), node.meta["val"].size())
+        ):
+            return None
+        args, kwargs = pytree.tree_map(
+            lambda arg: arg.meta["val"] if isinstance(arg, fx.Node) else arg,
+            (node.args[2:], node.kwargs),
+        )
+        target = _VIEW_INVERSE_MAP[node.target]
+        references = [
+            user
+            for user in base.users
+            if user.target == target
+            and user.args[0] is base
+            and user.args[1:] == node.args[2:]
+            and user.kwargs == node.kwargs
+        ]
+        expected = source_mutation[0]
+        for reference in references or [None]:
+            view = _replay_original_aten_view(native, target, args, kwargs, reference)
+            if (
+                isinstance(expected, Tensor)
+                and view.dtype == expected.dtype
+                and view.device == expected.device
+                and view.untyped_storage() == expected.untyped_storage()
+                and all(
+                    statically_known_true(sym_eq(a, b))
+                    for a, b in (
+                        (view.size(), expected.size()),
+                        (view.stride(), expected.stride()),
+                        (view.storage_offset(), expected.storage_offset()),
+                    )
+                )
+            ):
+                return native
+    return None
+
+
+def _original_mutation_destination(
+    destination: Tensor, *, node: fx.Node | None = None
+) -> Tensor | None:
+    from torch.fx.passes.reinplace import _is_view_op
+    from torch.utils._python_dispatch import _disable_current_modes
+
+    from .symbolic_shapes import (
+        _ignore_fresh_unbacked_symbols_tls_context,
+        statically_known_true,
+        sym_eq,
+    )
+
+    if destination.layout != torch.strided:
+        return None
+    # Resolve before dead-code removal: a later out= write can erase the earlier
+    # functional result, while both native writes still own the same storage.
+    if node is None:
+        mode = get_innermost_proxy_mode()
+        slot = get_proxy_slot(destination, mode.tracer, None) if mode else None
+        node = slot.proxy.node if slot is not None else None
+    views = []
+    while node is not None:
+        mutation = node.meta.get("original_aten_mutation")
+        canonical_base = (
+            _original_aten_view_mutation_base(node)
+            if isinstance(mutation, tuple)
+            else None
+        )
+        if isinstance(mutation, tuple) and (
+            _is_original_aten_mutation(node) or canonical_base is not None
+        ):
+            original, result = mutation[:2]
+            if canonical_base is not None:
+                original = canonical_base
+            if isinstance(original, Tensor) and isinstance(result, Tensor):
+                # Replay describes metadata, not graph operations or fresh outputs.
+                with (
+                    disable_proxy_modes_tracing(),
+                    _disable_current_modes(),
+                    _ignore_fresh_unbacked_symbols_tls_context(),
+                ):
+                    # A resizing write no longer has the captured geometry.
+                    if not statically_known_true(
+                        sym_eq(original.size(), result.size())
+                    ):
+                        break
+                    for reference in reversed(views):
+                        args, kwargs = pytree.tree_map(
+                            lambda arg: arg.meta["val"]
+                            if isinstance(arg, fx.Node)
+                            else arg,
+                            (reference.args[1:], reference.kwargs),
+                        )
+                        original = _replay_original_aten_view(
+                            original, reference.target, args, kwargs, reference
+                        )
+                    return snapshot_fake(original)
+        # Only views of the current fake storage can lead to its native owner.
+        if not (
+            isinstance(node.target, OpOverload)
+            and _is_view_op(node.target)
+            and node.args
+            and isinstance(node.args[0], fx.Node)
+            and isinstance(value := node.meta.get("val"), Tensor)
+            and isinstance(base := node.args[0].meta.get("val"), Tensor)
+            and value.untyped_storage() == base.untyped_storage()
+        ):
+            break
+        views.append(node)
+        node = node.args[0]
+    with (
+        disable_proxy_modes_tracing(),
+        _disable_current_modes(),
+        _ignore_fresh_unbacked_symbols_tls_context(),
+    ):
+        return snapshot_fake(destination)
 
 
 class TorchFunctionMetadataMode(TorchFunctionMode):
@@ -2233,6 +2726,7 @@ class ProxyTorchDispatchMode(TorchDispatchMode):
         super().__init__(dk)
         self.tracer = tracer
         self.tracing_mode = tracing_mode
+        self.cuda_graph_tracing_mode = tracing_mode == "cuda_graph"
         self.pre_dispatch = pre_dispatch
         self._allow_fake_constant = _allow_fake_constant
         self._error_on_data_dependent_ops = _error_on_data_dependent_ops
@@ -2658,32 +3152,37 @@ class _ModuleStackTracer(PythonKeyTracer):
         scope_root: Module,
         *,
         autowrap_modules: tuple[types.ModuleType, ...] = (),
+        parent: _ModuleStackTracer | None = None,
     ) -> None:
         super().__init__(autowrap_modules=autowrap_modules)
         self.record_stack_traces = not fx.config.do_not_emit_stack_traces
         self._record_forward_stack_traces_only = True
         self.scope_root = scope_root
-        self.enable_attr_proxy = False
-        self.submodule_paths = {}
-        for name, m in self.scope_root.named_modules(remove_duplicate=False):
-            if m in self.submodule_paths:
-                log.info(
-                    "Shared module found between %s and %s, AttrProxy is enabled.",
-                    self.submodule_paths[m],
-                    name,
-                )
-                self.enable_attr_proxy = True
-            else:
-                self.submodule_paths[m] = name
-
         self.proxy_paths: WeakKeyDictionary[_AttrProxy, str] = WeakKeyDictionary()
         self.attr_proxy_map: WeakKeyDictionary[Module, _AttrProxy] = WeakKeyDictionary()
         self.proxy_modules: WeakKeyDictionary[_AttrProxy, Module] = WeakKeyDictionary()
         self.counter = 0
 
-        self.module_id_cache = defaultdict(list)
-        for name, mod in self.scope_root.named_modules(remove_duplicate=False):
-            self.module_id_cache[id(mod)].append(name)
+        if parent is not None:
+            # HOP sub-tracers are created while the parent is mid-trace, so its maps
+            # are still set and describe the same scope_root.
+            if parent.scope_root is not scope_root:
+                raise AssertionError("sub-tracer must share its parent's scope_root")
+            self.enable_attr_proxy = parent.enable_attr_proxy
+            self.submodule_paths = parent.submodule_paths
+        else:
+            self.enable_attr_proxy = False
+            self.submodule_paths = {}
+            for name, m in self.scope_root.named_modules(remove_duplicate=False):
+                if m in self.submodule_paths:
+                    log.info(
+                        "Shared module found between %s and %s, AttrProxy is enabled.",
+                        self.submodule_paths[m],
+                        name,
+                    )
+                    self.enable_attr_proxy = True
+                else:
+                    self.submodule_paths[m] = name
 
         # Build a wrapper around _AttrProxy to provide the tracer. We can't
         # store it on _AttrProxy itself because we mimic the underlying class
@@ -2997,6 +3496,91 @@ class _ModuleStackTracerForGraphModuleDeserialization(_ModuleStackTracer):
         return Tracer.create_node(self, *args, **kwargs)  # type: ignore[arg-type]
 
 
+@contextmanager
+def _capture_cuda_graph(
+    args: tuple[object, ...], *, allow_missing_kernels: bool
+) -> Generator[None, None, None]:
+    if torch._guards.detect_fake_mode(args) is not None:
+        raise ValueError("make_fx(tracing_mode='cuda_graph') requires real tensors")
+    if not torch.cuda.is_available():
+        raise RuntimeError("make_fx(tracing_mode='cuda_graph') requires CUDA")
+    devices = {
+        arg.device
+        for arg in pytree.tree_iter(args)
+        if isinstance(arg, torch.Tensor) and arg.is_cuda
+    }
+    if len(devices) > 1:
+        raise ValueError(f"CUDA graph capture requires a single device, got {devices}")
+    device = next(iter(devices), None)
+    with torch.cuda.device(device), torch.autograd.set_multithreading_enabled(False):
+        if torch.cuda.is_current_stream_capturing():
+            raise RuntimeError(
+                "make_fx cannot start a CUDA graph inside an active capture"
+            )
+        graph = torch.cuda.CUDAGraph(keep_graph=True)
+        try:
+            # CUPTI tags each node with the mark_kernels scope open when the node is
+            # created, on any stream, and records its Python launch site.
+            with torch.cuda.graph(
+                graph,
+                stream=torch.cuda.Stream(),
+                capture_error_mode="relaxed",
+                enable_annotations=True,
+                annotation_config={"backend": "cupti", "record_py_stacks": True},
+            ):
+                yield
+            graph.instantiate()
+            _check_cuda_launches(graph, allow_missing_kernels)
+        finally:
+            graph.reset()
+
+
+def _check_cuda_launches(
+    graph: torch.cuda.CUDAGraph, allow_missing_kernels: bool
+) -> None:
+    from torch.cuda import graph_annotations
+
+    annotations = graph_annotations.get_kernel_annotations()
+    stacks = graph_annotations.get_kernel_py_stacks()
+    missing: list[str] = []
+    for node in graph.get_graph_data()["nodes"]:
+        kind, tools_id = node["node_type"], node["tools_id"]
+        if kind in ("child_graph", "conditional"):
+            missing.append(f"{kind} node {node['index']} (launches inside not checked)")
+            continue
+        if kind not in ("kernel", "memcpy", "memset", "batch_mem_op"):
+            continue
+        if any("make_fx_op" in a for a in annotations.get(tools_id, ())):
+            continue
+        name = node["kernel_name"] or kind
+        stack = stacks.get(tools_id)
+        missing.append(f"{name}\n{stack}" if stack else name)
+    if not missing:
+        return
+
+    message = (
+        "CUDA launches missing from the make_fx graph:\n"
+        + "\n".join(missing)
+        + "\nWrap the launching function in a torch.library.custom_op."
+    )
+    trace_structured(
+        "artifact",
+        metadata_fn=lambda: {
+            "name": "make_fx_missing_cuda_launches",
+            "encoding": "string",
+        },
+        payload_fn=lambda: message,
+    )
+    if not allow_missing_kernels:
+        raise RuntimeError(
+            f"{message}\nPass allow_missing_kernels=True to inspect the incomplete trace."
+        )
+    warnings.warn(
+        f"{message}\nThe FX graph may be incomplete and produce incorrect results on replay.",
+        RuntimeWarning,
+    )
+
+
 class _MakefxTracer:
     def __init__(
         self,
@@ -3012,6 +3596,7 @@ class _MakefxTracer:
         proxy_module_inputs: bool = False,
         _disable_torch_fn_metadata_mode: bool = False,
         dynamic_shapes: ShapesSpec | None = None,
+        allow_missing_kernels: bool = True,
     ) -> None:
         # Configurations that are used to initialize the context managers and their states.
         # Should not modify them during tracing.
@@ -3051,6 +3636,7 @@ class _MakefxTracer:
             nullcontext()
         )
         self.record_stack_traces = record_stack_traces
+        self.allow_missing_kernels = allow_missing_kernels
         self.parent_tracer: _MakefxTracer | None = parent_tracer
         self.proxy_module_inputs = proxy_module_inputs
         self._disable_torch_fn_metadata_mode = _disable_torch_fn_metadata_mode
@@ -3174,7 +3760,7 @@ class _MakefxTracer:
                     )
                 self.fake_tensor_mode = fake_tensor_mode
             else:
-                if not self.tracing_mode == "real":
+                if self.tracing_mode not in ("real", "cuda_graph"):
                     raise AssertionError(
                         f"Unexpected tracing type: {self.tracing_mode}"
                     )
@@ -3221,7 +3807,9 @@ class _MakefxTracer:
                 if type(parent_tracer) is PythonKeyTracer:
                     return PythonKeyTracer()
                 elif type(parent_tracer) is _ModuleStackTracer:
-                    return _ModuleStackTracer(parent_tracer.scope_root)
+                    return _ModuleStackTracer(
+                        parent_tracer.scope_root, parent=parent_tracer
+                    )
                 else:
                     raise RuntimeError(
                         f"Unexpected tracer type: {type(parent_tracer)}."
@@ -3239,7 +3827,7 @@ class _MakefxTracer:
         """Fakify ``args``. If ``self.dynamic_shapes`` is set, create
         tensors with dynamic dims accordingly.
         """
-        if self.tracing_mode == "real":
+        if self.tracing_mode in ("real", "cuda_graph"):
             return args
 
         from torch._dynamo.source import ConstantSource
@@ -3381,6 +3969,12 @@ class _MakefxTracer:
             ProxyTorchDispatchMode, self.proxy_mode
         )
         with ExitStack() as stack:
+            if self.tracing_mode == "cuda_graph":
+                stack.enter_context(
+                    _capture_cuda_graph(
+                        args, allow_missing_kernels=self.allow_missing_kernels
+                    )
+                )
             if self.fake_tensor_mode:
                 stack.enter_context(self.fake_tensor_mode)
             stack.enter_context(self.python_dispatcher_mode)
@@ -3530,6 +4124,7 @@ def make_fx(
     proxy_module_inputs: bool = False,
     _disable_torch_fn_metadata_mode: bool = False,
     dynamic_shapes: ShapesSpec | ParamsSpec | dict[str, Any] | None = None,
+    allow_missing_kernels: bool = True,
 ) -> Callable[..., GraphModule]:
     """
     Given a function f, return a new function which when executed with valid
@@ -3545,6 +4140,18 @@ def make_fx(
 
     ``tracing_mode``:
         - ``"real"``: no fakification, traces with real tensors.
+        - ``"cuda_graph"``: trace with real tensors inside a temporary CUDA graph
+          capture on one device, so CUDA work is recorded and discarded while
+          Python and CPU side effects still happen. All GPU work must
+          participate in the capture, and the function cannot read a CUDA
+          tensor's value on the CPU. Every captured kernel and memory launch
+          must come from a recorded operator; launches that bypass the
+          dispatcher are reported with their Python launch sites, as a
+          RuntimeWarning by default or an error with
+          ``allow_missing_kernels=False``. Requires CUDA and CUPTI 13.5+,
+          cupti-python and cuda-bindings, and raises if another CUPTI client
+          already holds CUPTI (e.g. an earlier stock torch.profiler CUDA
+          session). TODO: attribute launches inside higher-order operators.
         - ``"fake"``: tensors become FakeTensors. By default all dims are
           static (concrete); if ``dynamic_shapes`` is set, the spec
           controls which dims become unbacked symbolic sizes — everything
@@ -3557,9 +4164,9 @@ def make_fx(
           unbacked symbols.
     """
 
-    if tracing_mode not in ["real", "fake", "symbolic"]:
+    if tracing_mode not in ["real", "fake", "symbolic", "cuda_graph"]:
         raise AssertionError(
-            f"tracing_mode must be real/fake/symbolic, got {tracing_mode}"
+            f"tracing_mode must be real/fake/symbolic/cuda_graph, got {tracing_mode}"
         )
 
     # If ``f`` carries an ``@dynamic_spec(...)`` decorator, the attached
@@ -3583,6 +4190,7 @@ def make_fx(
         proxy_module_inputs=proxy_module_inputs,
         _disable_torch_fn_metadata_mode=_disable_torch_fn_metadata_mode,
         dynamic_shapes=_coerce_to_shapes_spec(dynamic_shapes),
+        allow_missing_kernels=allow_missing_kernels,
     )
 
     @functools.wraps(f)
