@@ -97,6 +97,7 @@ from .object_protocol import (
     generic_str,
     mro_lookup,
     pydict_check,
+    pydict_merge,
     pysequence_contains,
     repr_guard,
 )
@@ -1118,14 +1119,12 @@ class ConstDictVariable(VariableTracker):  # noqa: RVT001
                         "failure."
                     ),
                 )
-                self.items.update(other.items)
+                pydict_merge(tx, self, other, 1)
             elif isinstance(
                 other,
                 (variables.UserDefinedObjectVariable, MappingProxyVariable),
             ) and generic_hasattr_str(tx, other, "keys"):
-                keys = other.call_method(tx, "keys", [], {})
-                for key in unpack_iterable(tx, keys):
-                    self.items[HashableTracker(key)] = generic_getitem(tx, other, key)
+                pydict_merge(tx, self, other, 1)
             else:
                 for idx, item in enumerate(unpack_iterable(tx, other)):
                     pair = unpack_iterable(tx, item)
