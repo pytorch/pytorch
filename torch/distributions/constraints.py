@@ -714,6 +714,10 @@ class _Stack(Constraint):
     @property
     def event_dim(self) -> int:  # type: ignore[override]
         dim = max(c.event_dim for c in self.cseq)
+        # Scalar components have no event axes, so every stack axis is a batch axis.
+        # Negative axes for non-scalar events still disagree with check() and
+        # StackTransform.log_abs_det_jacobian(). See the discussion in
+        # https://github.com/pytorch/pytorch/issues/121220#issuecomment-1988716253
         if dim and self.dim + dim < 0:
             dim += 1
         return dim
