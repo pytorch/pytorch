@@ -5,6 +5,15 @@ set -x
 # shellcheck source=./macos-common.sh
 source "$(dirname "${BASH_SOURCE[0]}")/macos-common.sh"
 
+# Undocumented Apple driver knob that relaxes the timeout after which macOS aborts MPS
+# command buffers with kIOGPUCommandBufferCallbackErrorImpactingInteractivity, which
+# kernels with long-running threadgroups hit when 3 test processes share one GPU
+# (https://github.com/pytorch/pytorch/issues/208549, /208550; llama.cpp sets it too,
+# https://github.com/ggml-org/llama.cpp/issues/20141). Users keep the default timeout,
+# so remove this once such kernels are split (https://github.com/pytorch/pytorch/issues/207015).
+# Must be set before the Metal device is created.
+export AGX_RELAX_CDM_CTXSTORE_TIMEOUT=1
+
 # Test that OpenMP is enabled
 pushd test
 if [[ ! $(python -c "import torch; print(int(torch.backends.openmp.is_available()))") == "1" ]]; then
@@ -342,13 +351,7 @@ test_timm_perf() {
   echo "timm benchmark on mps device completed"
 }
 
-if [[ "${CPP_FAKETENSOR:-0}" == 1 && -f .ci/pytorch/cpp_faketensor_tests.json ]]; then
-  if [[ $NUM_TEST_SHARDS -gt 1 ]]; then
-    test_python_shard "${SHARD_NUMBER}"
-  else
-    test_python_all
-  fi
-elif [[ $TEST_CONFIG == *"perf_all"* ]]; then
+if [[ $TEST_CONFIG == *"perf_all"* ]]; then
   test_torchbench_perf
   test_hf_perf
   test_timm_perf
