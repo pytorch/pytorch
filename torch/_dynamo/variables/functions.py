@@ -2824,17 +2824,21 @@ class NestedUserFunctionVariable(BaseUserFunctionVariable):
             lambda: codegen.load_import_from(__name__, "_create_nested_fn")
         )
         codegen(self.code)
-        if self.f_globals is codegen.tx.f_globals:
+        registered = _registered_module_for_globals(
+            self.f_globals.get("__name__"), self.f_globals
+        )
+        if registered is not None:
+            # Pin the exact module object: import_source(name) alone would
+            # resolve through the process-wide _import_module cache, which
+            # can still hold a replaced module. This also covers the root
+            # frame under aot_compile, where the transformed bytecode runs
+            # against a synthetic globals dict rather than the module's.
+            codegen(AttrSource(codegen.tx.import_source(*registered), "__dict__"))
+        elif self.f_globals is codegen.tx.f_globals:
             codegen.add_push_null(
                 lambda: codegen.load_import_from("builtins", "globals")
             )
             codegen.extend_output(create_call_function(0, False))
-        elif (
-            registered := _registered_module_for_globals(
-                self.f_globals.get("__name__"), self.f_globals
-            )
-        ) is not None:
-            codegen(AttrSource(codegen.tx.import_source(registered[0]), "__dict__"))
         else:
             codegen.extend_output([codegen.create_load_const_unchecked(self.f_globals)])
         codegen(ConstantVariable.create(self.code.value.co_name))  # type: ignore[attr-defined]

@@ -2057,7 +2057,6 @@ def fn(x):
             ctx.save_package(package, self.path())
 
             torch._dynamo.reset()
-            _import_module.cache_clear()
             peer_mod = import_from_path(peer_name, peer_path)
             entry_mod = import_from_path(entry_name, entry_path)
             fn = getattr(entry_mod, fn_name)
@@ -2074,6 +2073,92 @@ def fn(x):
                     entry_mod.LOCAL_BIAS = 5.0
                 self.assertEqual(compiled_fn(x), fn(x))
                 self.assertEqual(len(runs), 4)
+
+    def test_nested_function_globals_pin_replaced_peer_module(self):
+        # Warm the process-wide _import_module cache with the old peer, then
+        # replace it in sys.modules. The reconstructed cross-module lambda
+        # must read the replacement's globals, not the cached module's.
+        peer_name = "torch_test_package_nested_fn_stale_peer"
+        entry_name = "torch_test_package_nested_fn_stale_entry"
+        self.addCleanup(sys.modules.pop, peer_name, None)
+        self.addCleanup(sys.modules.pop, entry_name, None)
+        self.addCleanup(_import_module.cache_clear)
+        _import_module.cache_clear()
+
+        def make_module(name, src):
+            module = types.ModuleType(name)
+            sys.modules[name] = module
+            exec(compile(src, name, "exec"), module.__dict__)
+            return module
+
+        peer_src = (
+            "PEER_BIAS = {bias}\n"
+            "def make_cb(scale):\n    return lambda t: t * scale + PEER_BIAS\n"
+        )
+        old_peer = make_module(peer_name, peer_src.format(bias=100.0))
+
+        def warm(x):
+            import torch_test_package_nested_fn_stale_peer as peer
+
+            return x + peer.PEER_BIAS
+
+        x = torch.randn(3)
+        self.assertEqual(
+            torch.compile(warm, backend="eager", fullgraph=True)(x), x + 100.0
+        )
+        self.assertIs(_import_module(peer_name), old_peer)
+
+        new_peer = make_module(peer_name, peer_src.format(bias=3.0))
+        entry = make_module(
+            entry_name,
+            f"import torch\nfrom {peer_name} import make_cb\n"
+            "@torch._dynamo.disable\ndef apply_cb(cb, t):\n    return cb(t)\n"
+            "def fn(x):\n    return apply_cb(make_cb(2.0), x.sin()).cos()\n",
+        )
+        compiled_fn = torch.compile(entry.fn, backend="eager")
+        self.assertEqual(compiled_fn(x), entry.fn(x))
+        new_peer.PEER_BIAS = 5.0
+        self.assertEqual(compiled_fn(x), entry.fn(x))
+        old_peer.PEER_BIAS = 200.0
+        self.assertEqual(compiled_fn(x), entry.fn(x))
+
+    def test_nested_function_globals_aot_compile_round_trip(self):
+        # Under aot_compile the transformed bytecode runs against a
+        # synthetic globals dict, so builtins.globals() would bind the
+        # reconstructed lambda to a copy. It must bind the defining
+        # module's live __dict__ in-process and after save/load.
+        name = "torch.test_package_nested_fn_aot"
+        self.addCleanup(sys.modules.pop, name, None)
+        module = types.ModuleType(name)
+        sys.modules[name] = module
+        exec(
+            compile(
+                "import torch\nBIAS = 2.0\n"
+                "def fn(x):\n"
+                "    return x.sin(), lambda t: t + BIAS\n",
+                name,
+                "exec",
+            ),
+            module.__dict__,
+        )
+        x = torch.randn(3)
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            aot_path = os.path.join(tmp_dir, "aot_nested_fn.pt")
+            compiled_fn = torch.compile(
+                module.fn, backend="eager", fullgraph=True
+            ).aot_compile(((x,), {}))
+            self.assertEqual(compiled_fn(x)[1](x), module.fn(x)[1](x))
+            module.BIAS = 5.0
+            self.assertEqual(compiled_fn(x)[1](x), module.fn(x)[1](x))
+            compiled_fn.save_compiled_function(aot_path)
+            torch._dynamo.reset()
+            with open(aot_path, "rb") as f:
+                loaded = torch.compiler.load_compiled_function(
+                    f, f_globals=vars(module)
+                )
+            self.assertEqual(loaded(x)[1](x), module.fn(x)[1](x))
+            module.BIAS = 7.0
+            self.assertEqual(loaded(x)[1](x), module.fn(x)[1](x))
 
     def test_file_change(self):
         ctx = DiskDynamoStore()
