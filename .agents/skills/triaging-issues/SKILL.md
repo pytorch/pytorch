@@ -336,7 +336,8 @@ with component labels so the apply step marks them `triaged`):
 | Private, internal, or experimental APIs (`torch._*`, `torch._C.*`, `torch.fx.experimental.*`, direct `torch.ops.aten.*` internal calls, prototype namespaces) or test-harness/test-oracle-only bugs | Outside supported public runtime paths; escalate only if a standard public API or widespread CI breakage is demonstrated. |
 
 `triage review` feeds a short human meeting list; when unsure whether an issue is truly high
-priority, label it and let apply mark it `triaged` instead of escalating. The apply step also
+priority, label it and let apply mark it `triaged` instead of escalating, and set
+`borderline_priority: true` in your plan (logged to S3 telemetry only; adds no GitHub labels). The apply step also
 suppresses discretionary `triage review` (and marks `triaged`) for `module: flop counter`,
 `module: lazy`, `module: masked operators`, `module: nestedtensor`, `module: onnx`, and
 `module: sparse` (`NO_TRIAGE_REVIEW_MODULES` in `scripts/issue_triage_pi/labels.py`).
