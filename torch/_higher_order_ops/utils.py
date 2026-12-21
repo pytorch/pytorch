@@ -32,6 +32,7 @@ from torch._subclasses.functional_tensor import (
     disable_functional_mode,
     FunctionalTensor,
 )
+from torch.amp.autocast_mode import _preserve_autocast_dtypes
 from torch.fx.experimental.proxy_tensor import (
     _DecompositionTable,
     _temp_remove_metadata_torch_function_mode,
@@ -1555,6 +1556,7 @@ def materialize_as_graph(
     exclude_key_set: torch._C.DispatchKeySet | None = None,
     force_enable_grad=False,
     subgraph_decomp_table: _DecompositionTable | None = None,
+    fw_autocast_dtypes: dict[str, torch.dtype] | None = None,
 ) -> torch.fx.GraphModule:
     if include_key_set is None:
         include_key_set = torch._C._dispatch_tls_local_include_set()
@@ -1586,6 +1588,10 @@ def materialize_as_graph(
                 stack.enter_context(
                     torch._C._ForceDispatchKeyGuard(include_key_set, exclude_key_set),
                 )
+                if fw_autocast_dtypes is not None:
+                    stack.enter_context(_preserve_autocast_dtypes())
+                    for device, dtype in fw_autocast_dtypes.items():
+                        torch.set_autocast_dtype(device, dtype)
                 if force_enable_grad:
                     stack.enter_context(torch.enable_grad())
                 return _maybe_reenter_make_fx(
