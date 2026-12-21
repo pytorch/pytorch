@@ -609,6 +609,29 @@ instantiate_device_type_tests(
 )
 
 
+def _addr_inputs(p):
+    n, m = p.shape
+    x = torch.randn(n * 2, m * 2, device=p.device, dtype=p.dtype)
+    a = x[::2, 1::2] if p.strided else x[:n, :m].contiguous()
+    a[0, :5] = torch.tensor(
+        [math.nan, math.inf, -math.inf, -0.0, 0.0], device=p.device, dtype=p.dtype
+    )
+    b = torch.randn(n, device=p.device, dtype=p.dtype)
+    c = torch.randn(m, device=p.device, dtype=p.dtype)
+    return a, b, c
+
+
+def _addr_unbacked_scales_calls(p):
+    a = torch.randn(16, 33, device=p.device, dtype=p.dtype)
+    a[0, 0] = math.nan
+    b = torch.randn(16, device=p.device, dtype=p.dtype)
+    c = torch.randn(33, device=p.device, dtype=p.dtype)
+    scales = ((0.75, 0.3), (0.0, 0.25), (1e-50, 0.3), (1.0, 1.0))
+    return [
+        (a, b, c, torch.tensor(s, device=p.device, dtype=torch.float64)) for s in scales
+    ]
+
+
 def _floor_capture_inputs(p):
     divisor = torch.ones((3, 11), device=p.device, dtype=p.dtype)
     if p.transposed:
@@ -713,6 +736,35 @@ STRICT_CASES += [
             "upcast": (False, True),
         },
         check={"numerics": "strict_pointwise", "kernel": True, "no_fallback": True},
+    ),
+    Case(
+        "addr_native_arithmetic",
+        lambda p, a, b, c: torch.addr(a, b, c, beta=p.scales[0], alpha=p.scales[1]),
+        _addr_inputs,
+        grid={
+            "numerics": STRICT_MODES,
+            "shape": ((16, 33), (32, 32), (48, 32)),
+            "scales": (
+                (1.0, 1.0),
+                (0.0, 0.25),
+                (0.75, 0.3),
+                (-1.5, 2.0),
+                (0.0, math.nan),
+                (math.inf, 0.0),
+                (1e-50, 0.3),
+            ),
+            "strided": (False, True),
+        },
+        check={"no_fallback": True, "kernel": True},
+    ),
+    Case(
+        "addr_unbacked_scales",
+        lambda p, a, b, c, scales: torch.addr(
+            a, b, c, beta=scales[0].item(), alpha=scales[1].item()
+        ),
+        _addr_unbacked_scales_calls,
+        grid={"numerics": STRICT_MODES},
+        check={"dynamo": {"capture_scalar_outputs": True}},
     ),
 ]
 
@@ -1538,6 +1590,35 @@ class StrictNumericsCompileTest(StrictNumericsTestCase):
             kernel=True,
             no_fallback=True,
         )
+
+    @dtypes(torch.float32)
+    @parametrize("numerics", STRICT_MODES)
+    @parametrize("op", ("aten", "prims"))
+    def test_where_predicate_dtype(self, device, dtype, numerics, op):
+        call = torch.where if op == "aten" else torch.ops.prims.where.default
+        a = torch.tensor([1, -0.0, 3], dtype=dtype, device=device)
+        b = torch.tensor([10, 0.0, 30], dtype=dtype, device=device)
+        mask = torch.tensor([False, True, True], device=device)
+        for predicate_dtype in (torch.bool, torch.uint8, torch.float32, torch.int64):
+            predicate = (
+                torch.tensor([0, 2, 255], dtype=predicate_dtype, device=device)
+                if predicate_dtype == torch.uint8
+                else mask.to(predicate_dtype)
+            )
+            if predicate_dtype in (torch.bool, torch.uint8):
+                conditions = (predicate, predicate[1]) if op == "aten" else (predicate,)
+                self.check_strict(
+                    call, *[(c, a, b) for c in conditions], numerics=numerics
+                )
+            else:
+                compiled = torch.compile(
+                    call, fullgraph=True, options={"numerics": numerics}
+                )
+                for target in (call, compiled):
+                    with self.assertRaisesRegex(
+                        RuntimeError, "(condition|predicate).*bool"
+                    ):
+                        target(predicate, a, b)
 
     @dtypes(torch.float16, torch.bfloat16, torch.float32)
     def test_softshrink_backward_overflow(self, device, dtype):
