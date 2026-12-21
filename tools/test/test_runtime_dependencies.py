@@ -85,9 +85,9 @@ class TestVariantRequirements(unittest.TestCase):
     def test_cpu_has_none(self) -> None:
         self.assertEqual(self.requirements("cpu"), [])
 
-    def test_unpublished_variant_is_an_error(self) -> None:
-        with self.assertRaisesRegex(RuntimeError, "rt-cu126"):
-            self.requirements("cu126")
+    def test_variant_without_a_group_is_an_error(self) -> None:
+        with self.assertRaisesRegex(RuntimeError, "rt-cu000"):
+            self.requirements("cu000")
 
     def test_rocmpreview_needs_its_devices(self) -> None:
         with self.assertRaisesRegex(RuntimeError, "PYTORCH_ROCM_ARCH"):
@@ -150,8 +150,15 @@ class TestProviderRule(unittest.TestCase):
     def dependencies(self, **env: str) -> list[str]:
         keep = {k: v for k, v in os.environ.items() if not k.startswith("PYTORCH_")}
         keep.pop("BUILD_PYTHON_ONLY", None)
+        # scikit-build-core resolves PYTORCH_VARIANT into the variant setting.
+        variant = env.pop("PYTORCH_VARIANT", None)
+        settings = {} if variant is None else {"variant": variant}
         with patch.dict(os.environ, {**keep, **env}, clear=True):
-            return dependencies.dynamic_metadata({}, {})["dependencies"]
+            return dependencies.dynamic_metadata(settings, {})["dependencies"]
+
+    def test_other_settings_are_rejected(self) -> None:
+        with self.assertRaisesRegex(RuntimeError, "only takes the variant setting"):
+            dependencies.dynamic_metadata({"variant": "cu132", "extra": "1"}, {})
 
     def test_only_the_cd_profile_declares_variant_dependencies(self) -> None:
         base = dependencies.BASE_DEPENDENCIES

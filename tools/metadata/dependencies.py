@@ -4,9 +4,11 @@ Starts from the base dependency list and adds, in this order:
 
 * the libtorch wheel, for BUILD_PYTHON_ONLY;
 * the runtime dependencies of the build variant, when PYTORCH_BUILD_PROFILE is
-  "cd": the rt-<PYTORCH_VARIANT> dependency group of pyproject.toml plus the
-  Triton requirement of the backend. Any other profile gets none of this, so a
-  developer or CI build does not pin the libraries of the CD images;
+  "cd": the rt-<variant> dependency group of pyproject.toml plus the Triton
+  requirement of the backend. The variant is the "variant" setting, which
+  pyproject.toml maps to torch.variant / PYTORCH_VARIANT. Any other profile
+  gets none of this, so a developer or CI build does not pin the libraries of
+  the CD images;
 * PYTORCH_EXTRA_INSTALL_REQUIREMENTS (pipe-separated PEP 508 strings), for
   builders who declare their own.
 
@@ -147,8 +149,9 @@ def dynamic_metadata(
     settings: Mapping[str, Any],
     project: Mapping[str, Any],
 ) -> dict[str, Any]:
-    if settings:
-        msg = f"This provider takes no settings, got {sorted(settings)}"
+    unknown = sorted(set(settings) - {"variant"})
+    if unknown:
+        msg = f"This provider only takes the variant setting, got {unknown}"
         raise RuntimeError(msg)
 
     deps = list(BASE_DEPENDENCIES)
@@ -159,7 +162,7 @@ def dynamic_metadata(
         version = get_torch_version()
         deps.append(f"{libtorch_pkg}=={version}")
 
-    variant = os.environ.get("PYTORCH_VARIANT")
+    variant = settings.get("variant")
     if os.environ.get("PYTORCH_BUILD_PROFILE") == "cd" and variant:
         deps.extend(variant_requirements(variant, os.environ))
 

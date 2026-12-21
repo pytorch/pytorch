@@ -5815,6 +5815,7 @@ class SIMDScheduling(BaseScheduling):
             {
                 **kernel.inductor_meta_common(),
                 **kernel.inductor_meta_per_kernel(),
+                "skip_extra_autotune_configs": True,
             },
         )
         if kernel.persistent_reduction:
@@ -6299,6 +6300,14 @@ class SIMDScheduling(BaseScheduling):
                             if torch.version.hip or torch.xpu.is_available():
                                 fuse_ok = configs and not probe_kernel.autotune_hints
                             else:
+                                # TODO: fusing based on a hardcoded config count is
+                                # arbitrary: len(configs) <= 2 fits only the stock CUDA
+                                # heuristics, so any added config changes the decision
+                                # and can unintentionally disable combo kernels.
+                                # Currently, the skip_extra_autotune_configs
+                                # inductor_meta flag mitigates this. In the long run we
+                                # should use an explicit signal from the heuristic
+                                # instead.
                                 fuse_ok = configs and len(configs) <= 2
                             if fuse_ok:
                                 fusion_pns.append(pn)
@@ -6493,6 +6502,9 @@ class SIMDScheduling(BaseScheduling):
 
         pointwise_ranges, reduction_ranges = node.get_ranges()
         if len(pointwise_ranges) <= 1 and len(reduction_ranges) <= 1:
+            return []
+        # A pointwise node of a reduction kernel has no reduction ranges to tile.
+        if not is_pointwise and not reduction_ranges:
             return []
 
         # Hint availability only gates profitability; it does not prove that
@@ -6983,6 +6995,13 @@ class SIMDScheduling(BaseScheduling):
     ):
         if not isinstance(tiling, dict):
             raise AssertionError(f"expected tiling to be a dict, got {type(tiling)}")
+        # is_compatible lets a node's reduction ranges spill into pointwise tiles, so a
+        # tiling like {x: numel * reduction_numel, r0_: 1} passes it.
+        if not V.graph.sizevars.statically_known_equals(
+            sympy_product(v for k, v in tiling.items() if prefix_is_reduction(k)),
+            reduction_numel,
+        ):
+            return False
         return all(
             SIMDKernel.is_compatible(
                 tiling.values(), node.get_ranges(), reduction_numel=reduction_numel

@@ -1279,7 +1279,10 @@ def utilization(device: Device = None) -> float:
 
     stats_start = pyzes.zes_engine_stats_t()
     rc = pyzes.zesEngineGetActivity(engine_handle, byref(stats_start))
-    if rc == pyzes.ZE_RESULT_ERROR_NOT_AVAILABLE:
+    if (
+        rc == pyzes.ZE_RESULT_ERROR_NOT_AVAILABLE
+        or rc == pyzes.ZE_RESULT_ERROR_INSUFFICIENT_PERMISSIONS
+    ):
         raise RuntimeError(
             "GPU utilization querying is not available. Try running with elevated privileges (e.g. sudo)."
         )
@@ -1434,7 +1437,10 @@ def device_memory_used(device: Device = None) -> int:
 
     mem_state = pyzes.zes_mem_state_t()
     rc = pyzes.zesMemoryGetState(memory_handle, byref(mem_state))
-    if rc == pyzes.ZE_RESULT_ERROR_NOT_AVAILABLE:
+    if (
+        rc == pyzes.ZE_RESULT_ERROR_NOT_AVAILABLE
+        or rc == pyzes.ZE_RESULT_ERROR_INSUFFICIENT_PERMISSIONS
+    ):
         raise RuntimeError(
             "GPU memory usage querying is not available. Try running with elevated privileges (e.g. sudo)."
         )
