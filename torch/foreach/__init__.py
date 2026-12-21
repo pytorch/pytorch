@@ -51,6 +51,8 @@ __all__ = [
     "atan_",
     "ceil",
     "ceil_",
+    "clamp",
+    "clamp_",
     "clamp_max",
     "clamp_max_",
     "clamp_min",
@@ -977,6 +979,67 @@ def div_(inputs: _TensorList, other: _Scalar, /) -> _TensorList: ...
 )
 def div_(inputs: _TensorList, other: Any, /) -> _TensorList:
     torch._foreach_div_(inputs, other)
+    return inputs
+
+
+@_make_foreach_api(
+    rf"""
+Clamps all elements of every tensor in ``inputs`` into the range
+:math:`[\text{{min}}, \text{{max}}]`.
+
+{_common_doc("torch.clamp", inplace=False)}
+
+At least one of ``min`` or ``max`` must not be ``None``.
+
+Args:
+    inputs (list or tuple of Tensor): tensors to clamp.
+    min (Number, optional): lower-bound of the range to be clamped to.
+        Default: ``None``.
+    max (Number, optional): upper-bound of the range to be clamped to.
+        Default: ``None``.
+
+Returns:
+    {_result_doc(False)}.
+"""
+)
+def clamp(
+    inputs: _TensorList,
+    /,
+    *,
+    min: _Scalar | None = None,
+    max: _Scalar | None = None,
+) -> _TensorTuple:
+    return torch._foreach_clamp(inputs, min=min, max=max)
+
+
+@_make_foreach_api(
+    rf"""
+Clamps all elements of every tensor in ``inputs`` into the range
+:math:`[\text{{min}}, \text{{max}}]` in-place.
+
+{_common_doc("torch.clamp", inplace=True)}
+
+At least one of ``min`` or ``max`` must not be ``None``.
+
+Args:
+    inputs (list or tuple of Tensor): tensors to clamp in-place.
+    min (Number, optional): lower-bound of the range to be clamped to.
+        Default: ``None``.
+    max (Number, optional): upper-bound of the range to be clamped to.
+        Default: ``None``.
+
+Returns:
+    {_result_doc(True)}.
+"""
+)
+def clamp_(
+    inputs: _TensorList,
+    /,
+    *,
+    min: _Scalar | None = None,
+    max: _Scalar | None = None,
+) -> _TensorList:
+    torch._foreach_clamp_(inputs, min=min, max=max)
     return inputs
 
 
