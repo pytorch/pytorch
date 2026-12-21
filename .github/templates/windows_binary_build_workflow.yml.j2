@@ -50,6 +50,7 @@ env:
   SHA1: ${{ github.event.pull_request.head.sha || github.sha }}
   SKIP_ALL_TESTS: 1
   OS: !{{ os }}
+  PYTORCH_TARGET_PLATFORM: !{{ "windows-arm64" if os == "windows-arm64" else "windows-x86_64" }}
 {%- if os == "windows-arm64" %}
   PYTORCH_ROOT: /pytorch
   DOWNLOADS_DIR: c:\temp\downloads
