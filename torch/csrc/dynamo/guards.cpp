@@ -21,6 +21,7 @@
 #include <torch/csrc/dynamo/guards.h>
 #include <torch/csrc/inductor/inductor_ops.h>
 #include <torch/csrc/utils/disable_torch_function.h>
+#include <torch/csrc/utils/pybind.h>
 #include <torch/csrc/utils/pycfunction_helpers.h>
 #include <torch/csrc/utils/python_arg_parser.h>
 #include <torch/csrc/utils/python_numbers.h>
@@ -29,6 +30,7 @@
 #include <torch/csrc/utils/pythoncapi_compat.h>
 #include <torch/csrc/utils/tensor_memoryformats.h>
 #include <torch/extension.h>
+#include <algorithm>
 #include <array>
 #include <cstdint>
 #include <cstring>
@@ -62,6 +64,7 @@
 #include <tuple>
 #include <typeinfo>
 #include <unordered_map>
+#include <unordered_set>
 #include <utility>
 
 // Uncomment next line to count instructions for guard eval.
@@ -114,6 +117,9 @@ uint64_t count_instructions(const std::function<void()>& fn) {
 
 #define Py_BUILD_CORE
 #include <internal/pycore_range.h> // _PyRangeIterObject
+#if defined(Py_GIL_DISABLED) && !IS_PYTHON_3_14_PLUS
+#include <internal/pycore_setobject.h> // _PySet_Dummy
+#endif
 #include <internal/pycore_tuple.h> // _PyTupleIterObject
 #undef Py_BUILD_CORE
 
@@ -2479,6 +2485,354 @@ static std::optional<std::vector<py::object>> ordered_dict_keys(
 }
 #endif
 
+#if IS_PYTHON_3_16_PLUS
+// Keep these bindings importable while torch.compile is unsupported. Review
+// the table layout, pop cursor and nested critical sections for each new minor.
+static py::tuple set_storage_layout(py::handle) {
+  TORCH_CHECK(false, "Python 3.16+ set snapshots are not supported");
+}
+static PyObject* set_peek_pop_new_ref(PyObject*) {
+  PyErr_SetString(PyExc_RuntimeError, "Python 3.16+ set pop is not supported");
+  return nullptr;
+}
+static bool set_storage_matches(py::handle, const py::tuple&) {
+  return false;
+}
+static py::set clone_set_with_keys(
+    py::handle,
+    std::optional<py::tuple>,
+    std::optional<py::tuple>) {
+  TORCH_CHECK(false, "Python 3.16+ set copies are not supported");
+}
+static py::object remove_set_members(
+    py::object,
+    py::tuple,
+    std::optional<Py_ssize_t>) {
+  TORCH_CHECK(false, "Python 3.16+ set replay is not supported");
+}
+#else
+// Like CodeLock in extra_state.cpp, release the critical section on early
+// returns and exceptions. System pybind11 may predate scoped_critical_section.
+class SetLock {
+ public:
+  explicit SetLock([[maybe_unused]] py::handle value) {
+#ifdef Py_GIL_DISABLED
+    PyCriticalSection_Begin(&section_, value.ptr());
+#endif
+  }
+  ~SetLock() {
+#ifdef Py_GIL_DISABLED
+    PyCriticalSection_End(&section_);
+#endif
+  }
+  SetLock(const SetLock&) = delete;
+  SetLock& operator=(const SetLock&) = delete;
+
+ private:
+#ifdef Py_GIL_DISABLED
+  PyCriticalSection section_;
+#endif
+};
+
+using SetSlot = std::pair<Py_ssize_t, Py_hash_t>;
+
+// The caller holds the set's critical section.
+static Py_ssize_t next_set_pop_slot(
+    PySetObject* set,
+    c10::ArrayRef<SetSlot> entries = {}) {
+  if (!PySet_GET_SIZE(set)) {
+    return -1;
+  }
+  Py_ssize_t slot = set->finger & set->mask;
+  if (!entries.empty()) {
+    // A snapshot already has the live slots in order. Avoid walking the
+    // empty and deleted slots again when the table is sparse.
+    auto it = std::lower_bound(
+        entries.begin(), entries.end(), slot, [](const SetSlot& entry, auto i) {
+          return entry.first < i;
+        });
+    return (it == entries.end() ? entries.front() : *it).first;
+  }
+  while (!set->table[slot].key || set->table[slot].hash == -1) {
+    slot = (slot + 1) & set->mask;
+  }
+  return slot;
+}
+
+// A set's iteration order and next pop depend on its table, including slots
+// left behind by removals. Iterating and reinserting the keys loses this state.
+// Keep these helpers in sync with CPython's Include/cpython/setobject.h and
+// Objects/setobject.c (make_new_set, set_table_resize, and set_pop_impl).
+static py::tuple set_storage_layout(py::handle value) {
+  TORCH_CHECK_TYPE(PySet_CheckExact(value.ptr()), "expected a set");
+  auto* set = reinterpret_cast<PySetObject*>(value.ptr());
+  Py_ssize_t mask, finger, pop_slot;
+  std::vector<SetSlot> entries;
+  std::vector<Py_ssize_t> dummies;
+  {
+    SetLock lock(value);
+    mask = set->mask;
+    finger = set->finger;
+    entries.reserve(PySet_GET_SIZE(value.ptr()));
+    for (Py_ssize_t i = 0; i <= mask; ++i) {
+      const auto& entry = set->table[i];
+      if (entry.hash == -1) {
+        dummies.push_back(i);
+      } else if (entry.key != nullptr) {
+        entries.emplace_back(i, entry.hash);
+      }
+    }
+    pop_slot = next_set_pop_slot(set, entries);
+  }
+  return py::make_tuple(
+      mask,
+      finger,
+      py::tuple(py::cast(entries)),
+      py::tuple(py::cast(dummies)),
+      pop_slot);
+}
+
+static PyObject* set_peek_pop_new_ref(PyObject* value) {
+  if (!PySet_CheckExact(value)) {
+    PyErr_SetString(PyExc_TypeError, "expected a set");
+    return nullptr;
+  }
+  SetLock lock{py::handle(value)};
+  auto* set = reinterpret_cast<PySetObject*>(value);
+  const Py_ssize_t slot = next_set_pop_slot(set);
+  if (slot < 0) {
+    PyErr_SetString(PyExc_KeyError, "pop from an empty set");
+    return nullptr;
+  }
+  return Py_NewRef(set->table[slot].key);
+}
+
+// Cache hits only need to compare the layout observed at trace time. Avoid
+// allocating Python objects for every occupied or deleted slot on every call.
+static bool set_storage_matches(py::handle value, const py::tuple& expected) {
+  if (!PySet_CheckExact(value.ptr())) {
+    return false;
+  }
+  auto matches_int = [](PyObject* obj, Py_ssize_t value) {
+    if (!PyLong_CheckExact(obj)) {
+      return false;
+    }
+    int overflow;
+    return PyLong_AsLongLongAndOverflow(obj, &overflow) == value && !overflow;
+  };
+  auto* set = reinterpret_cast<PySetObject*>(value.ptr());
+  SetLock lock(value);
+  if (expected.size() == 2) {
+    auto* mode = PyTuple_GET_ITEM(expected.ptr(), 0);
+    auto* position = PyTuple_GET_ITEM(expected.ptr(), 1);
+    if (!PyUnicode_CheckExact(mode)) {
+      return false;
+    }
+    if (PyUnicode_CompareWithASCIIString(mode, "types") == 0) {
+      if (!PyTuple_CheckExact(position)) {
+        return false;
+      }
+      for (Py_ssize_t i = 0; i <= set->mask; ++i) {
+        const auto& entry = set->table[i];
+        if (!entry.key || entry.hash == -1) {
+          continue;
+        }
+        Py_ssize_t j = 0;
+        while (j < PyTuple_GET_SIZE(position) &&
+               PyTuple_GET_ITEM(position, j) !=
+                   reinterpret_cast<PyObject*>(Py_TYPE(entry.key))) {
+          ++j;
+        }
+        if (j == PyTuple_GET_SIZE(position)) {
+          return false;
+        }
+      }
+      return true;
+    }
+    if (PyUnicode_CompareWithASCIIString(mode, "finger") == 0) {
+      return matches_int(position, set->finger);
+    }
+    if (PyUnicode_CompareWithASCIIString(mode, "pop") != 0) {
+      return false;
+    }
+    return matches_int(position, next_set_pop_slot(set));
+  }
+  if (expected.size() != 3 ||
+      !matches_int(PyTuple_GET_ITEM(expected.ptr(), 0), set->mask)) {
+    return false;
+  }
+  auto* entries = PyTuple_GET_ITEM(expected.ptr(), 1);
+  auto* dummies = PyTuple_GET_ITEM(expected.ptr(), 2);
+  const auto size = PySet_GET_SIZE(value.ptr());
+  if (!PyTuple_CheckExact(entries) || !PyTuple_CheckExact(dummies) ||
+      PyTuple_GET_SIZE(entries) != size ||
+      PyTuple_GET_SIZE(dummies) != set->fill - size) {
+    return false;
+  }
+  Py_ssize_t entry_index = 0, dummy_index = 0;
+  for (Py_ssize_t i = 0; i <= set->mask; ++i) {
+    const auto& entry = set->table[i];
+    if (entry.hash == -1) {
+      if (!matches_int(PyTuple_GET_ITEM(dummies, dummy_index++), i)) {
+        return false;
+      }
+    } else if (entry.key) {
+      auto* pair = PyTuple_GET_ITEM(entries, entry_index++);
+      if (!PyTuple_CheckExact(pair) || PyTuple_GET_SIZE(pair) != 2 ||
+          !matches_int(PyTuple_GET_ITEM(pair, 0), i) ||
+          !matches_int(PyTuple_GET_ITEM(pair, 1), entry.hash)) {
+        return false;
+      }
+    }
+  }
+  return true;
+}
+
+// Replace keys in iteration order without repeating equality comparisons.
+// A traced __hash__ may have read a value that is no longer available.
+// In that case Dynamo supplies the guarded insertion hash for that key.
+static py::set clone_set_with_keys(
+    py::handle value,
+    std::optional<py::tuple> replacements,
+    std::optional<py::tuple> insertion_hashes) {
+  TORCH_CHECK_TYPE(PySet_CheckExact(value.ptr()), "expected a set");
+  TORCH_CHECK_VALUE(
+      !insertion_hashes ||
+          (replacements && insertion_hashes->size() == replacements->size()),
+      "expected one hash per replacement");
+  std::vector<Py_hash_t> hashes;
+  if (replacements) {
+    std::unordered_set<PyObject*> unique;
+    hashes.reserve(replacements->size());
+    for (auto replacement : *replacements) {
+      TORCH_CHECK_VALUE(
+          unique.insert(replacement.ptr()).second,
+          "each set member needs a distinct replacement");
+      auto* saved = insertion_hashes
+          ? PyTuple_GET_ITEM(insertion_hashes->ptr(), hashes.size())
+          : Py_None;
+      TORCH_CHECK_TYPE(
+          saved == Py_None || PyLong_CheckExact(saved),
+          "expected an integer hash or None");
+      // Py_hash_t can be wider than the range preserved by hash(int).
+      const auto hash = saved == Py_None ? PyObject_Hash(replacement.ptr())
+                                         : PyLong_AsSsize_t(saved);
+      if (hash == -1 && PyErr_Occurred()) {
+        throw py::error_already_set();
+      }
+      TORCH_CHECK_VALUE(hash != -1, "invalid set key hash");
+      hashes.push_back(hash);
+    }
+  }
+  // PySet_New exposes the empty set to GC. Keep the clone untracked until
+  // every slot is initialized, including on free-threaded Python builds.
+  auto* dst = PyObject_GC_New(PySetObject, &PySet_Type);
+  if (!dst) {
+    throw py::error_already_set();
+  }
+  dst->fill = dst->used = dst->finger = 0;
+  dst->hash = -1;
+  dst->mask = PySet_MINSIZE - 1;
+  dst->table = dst->smalltable;
+  std::fill_n(dst->smalltable, PySet_MINSIZE, setentry{});
+  dst->weakreflist = nullptr;
+  auto result =
+      py::reinterpret_steal<py::set>(reinterpret_cast<PyObject*>(dst));
+  auto* src = reinterpret_cast<PySetObject*>(value.ptr());
+  SetLock lock(value);
+  const auto size = PySet_GET_SIZE(value.ptr());
+  size_t member = 0;
+  if (replacements) {
+    TORCH_CHECK_VALUE(
+        static_cast<size_t>(size) == hashes.size(),
+        "set changed size while wrapping its keys");
+    for (Py_ssize_t i = 0; i <= src->mask; ++i) {
+      const auto& entry = src->table[i];
+      if (entry.key && entry.hash != -1) {
+        TORCH_CHECK_VALUE(
+            entry.hash == hashes[member++], "set key's cached hash changed");
+      }
+    }
+  }
+  if (src->mask != PySet_MINSIZE - 1) {
+    auto* table = PyMem_New(setentry, src->mask + 1);
+    if (!table) {
+      PyErr_NoMemory();
+      throw py::error_already_set();
+    }
+    dst->table = table;
+    dst->mask = src->mask;
+  }
+  member = 0;
+  for (Py_ssize_t i = 0; i <= src->mask; ++i) {
+    auto entry = src->table[i];
+    if (entry.key && entry.hash != -1) {
+      entry.key = Py_NewRef(
+          replacements ? PyTuple_GET_ITEM(replacements->ptr(), member++)
+                       : entry.key);
+    }
+    dst->table[i] = entry;
+  }
+  dst->fill = src->fill;
+  dst->used = size;
+  dst->finger = src->finger;
+  PyObject_GC_Track(dst);
+  return result;
+}
+
+// Replaying a removal by looking the member up again would repeat user
+// callbacks on collisions. Pop the known entries, retaining the table so that
+// an iterator held by the caller observes the same slots as during tracing.
+static py::object remove_set_members(
+    py::object value,
+    py::tuple removed,
+    std::optional<Py_ssize_t> finger) {
+  TORCH_CHECK_TYPE(PySet_CheckExact(value.ptr()), "expected a set");
+  TORCH_CHECK_VALUE(!finger || *finger >= 0, "invalid set pop position");
+  std::unordered_map<PyObject*, Py_ssize_t> slots;
+  for (auto key : removed) {
+    TORCH_CHECK_VALUE(
+        slots.emplace(key.ptr(), -1).second, "repeated set member");
+  }
+  auto* target = reinterpret_cast<PySetObject*>(value.ptr());
+  SetLock lock(value);
+  size_t found = 0;
+  for (Py_ssize_t i = 0; i <= target->mask && !slots.empty(); ++i) {
+    const auto& entry = target->table[i];
+    auto it = slots.find(entry.key);
+    if (it != slots.end()) {
+      TORCH_CHECK_VALUE(it->second == -1, "ambiguous set member");
+      it->second = i;
+      ++found;
+    }
+  }
+  TORCH_CHECK_VALUE(found == slots.size(), "set member is missing");
+  const Py_ssize_t next = finger.value_or(target->finger);
+  for (auto [key, slot] : slots) {
+#if defined(Py_GIL_DISABLED) && !IS_PYTHON_3_14_PLUS
+    // On 3.13t PySet_Pop would suspend our critical section to reacquire
+    // this set's mutex. Mirror set_pop_impl for the already validated slot.
+    auto& entry = target->table[slot];
+    entry.key = _PySet_Dummy;
+    entry.hash = -1;
+    _Py_atomic_store_ssize_relaxed(
+        &target->used, PySet_GET_SIZE(value.ptr()) - 1);
+    Py_DECREF(key); // The argument tuple keeps this member alive.
+#else
+    target->finger = slot;
+    PyObject* popped = PySet_Pop(value.ptr());
+    if (!popped) {
+      throw py::error_already_set();
+    }
+    Py_DECREF(popped); // The argument tuple keeps this member alive.
+#endif
+  }
+  target->finger = next;
+  return value;
+}
+
+#endif
+
 // Order records dense storage indices in linked order, independent of key IDs.
 // Replay this leaf on tag-cache hits: move_to_end does not change dict tags.
 class ORDERED_DICT_ORDER_MATCH : public LeafGuard {
@@ -3190,6 +3544,24 @@ class DICT_CONTAINS : public LeafGuard {
  private:
   int _contains;
   py::object _key;
+};
+
+class SET_STORAGE_MATCH : public LeafGuard {
+ public:
+  SET_STORAGE_MATCH(
+      RootGuardManager* root,
+      py::tuple expected,
+      py::object verbose_code_parts,
+      py::object user_stack)
+      : LeafGuard(root, std::move(verbose_code_parts), std::move(user_stack)),
+        expected_(std::move(expected)) {}
+
+  bool check_nopybind(PyObject* value) override {
+    return set_storage_matches(py::handle(value), expected_);
+  }
+
+ private:
+  py::tuple expected_;
 };
 
 // Check that set contains an item.
@@ -7114,7 +7486,7 @@ static PyObject* set_getitem_new_ref(PyObject* obj, Py_ssize_t index) {
 }
 
 /**
- * Represents set[index] accessor by walking the set iterator.
+ * Read either a member by iteration index, or the next pop result (no index).
  */
 class SetGetItemGuardAccessor : public GuardAccessor {
  public:
@@ -7130,14 +7502,14 @@ class SetGetItemGuardAccessor : public GuardAccessor {
             std::move(source),
             example_value,
             guard_manager_enum),
-        _index(py::cast<Py_ssize_t>(index)) {}
+        _index(index.cast<std::optional<Py_ssize_t>>()) {}
 
   // NB: Intentional duplication between check_nopybind and
   // check_verbose_nopybind.
   bool check_nopybind(PyObject* obj, bool matches_dict_tag = false)
       override { // borrowed ref
 
-    PyObject* x = set_getitem_new_ref(obj, _index);
+    PyObject* x = get_item(obj);
     if (x == nullptr) {
       PyErr_Clear();
       return false;
@@ -7151,7 +7523,7 @@ class SetGetItemGuardAccessor : public GuardAccessor {
   GuardDebugInfo check_verbose_nopybind(
       PyObject* obj) override { // borrowed ref
 
-    PyObject* x = set_getitem_new_ref(obj, _index);
+    PyObject* x = get_item(obj);
 
     if (x == nullptr) {
       PyErr_Clear();
@@ -7163,7 +7535,8 @@ class SetGetItemGuardAccessor : public GuardAccessor {
   }
 
   std::string repr() const override {
-    return fmt::format("SetGetItemGuardAccessor(index={})", _index);
+    return _index ? fmt::format("SetGetItemGuardAccessor(index={})", *_index)
+                  : "SetPopGuardAccessor";
   }
 
  public: // cloning functions
@@ -7185,7 +7558,11 @@ class SetGetItemGuardAccessor : public GuardAccessor {
   }
 
  private:
-  Py_ssize_t _index{-1};
+  PyObject* get_item(PyObject* obj) const {
+    return _index ? set_getitem_new_ref(obj, *_index)
+                  : set_peek_pop_new_ref(obj);
+  }
+  std::optional<Py_ssize_t> _index;
 };
 
 /**
@@ -8994,6 +9371,31 @@ PyObject* torch_c_dynamo_guards_init() {
            py::object>())
       .def("__call__", &ORDERED_DICT_ORDER_MATCH::check);
   py_m.def("ordered_dict_keys", ordered_dict_keys);
+  py_m.def("set_storage_layout", set_storage_layout);
+  py_m.def("set_peek_pop", [](py::handle value) {
+    auto* item = set_peek_pop_new_ref(value.ptr());
+    if (!item) {
+      throw py::error_already_set();
+    }
+    return py::reinterpret_steal<py::object>(item);
+  });
+  py_m.def(
+      "set_storage_matches",
+      set_storage_matches,
+      py::arg("value"),
+      py::arg("expected"));
+  py_m.def(
+      "clone_set_with_keys",
+      clone_set_with_keys,
+      py::arg("value"),
+      py::arg("replacements"),
+      py::arg("insertion_hashes") = py::none());
+  py_m.def(
+      "remove_set_members",
+      remove_set_members,
+      py::arg("target"),
+      py::arg("removed"),
+      py::arg("finger") = py::none());
   py::class_<TYPE_MATCH, LeafGuard, std::shared_ptr<TYPE_MATCH>>(
       py_m, "TYPE_MATCH")
       .def(py::init<RootGuardManager*, py::object, py::list, py::object>())
@@ -9094,6 +9496,10 @@ PyObject* torch_c_dynamo_guards_init() {
       .def(
           py::init<RootGuardManager*, bool, py::object, py::list, py::object>())
       .def("__call__", &DICT_CONTAINS::check);
+  py::class_<SET_STORAGE_MATCH, LeafGuard, std::shared_ptr<SET_STORAGE_MATCH>>(
+      py_m, "SET_STORAGE_MATCH")
+      .def(py::init<RootGuardManager*, py::tuple, py::list, py::object>())
+      .def("__call__", &SET_STORAGE_MATCH::check);
   py::class_<SET_CONTAINS, LeafGuard, std::shared_ptr<SET_CONTAINS>>(
       py_m, "SET_CONTAINS")
       .def(
@@ -9652,6 +10058,18 @@ PyObject* torch_c_dynamo_guards_init() {
                 std::move(user_stack)));
           })
       .def(
+          "add_set_storage_guard",
+          [](GuardManager& self,
+             py::tuple expected,
+             py::object verbose_code_parts,
+             py::object user_stack) {
+            self.add_leaf_guard(std::make_shared<SET_STORAGE_MATCH>(
+                self.get_root(),
+                std::move(expected),
+                std::move(verbose_code_parts),
+                std::move(user_stack)));
+          })
+      .def(
           "add_set_contains_guard",
           [](GuardManager& self,
              bool contains,
@@ -10036,6 +10454,19 @@ PyObject* torch_c_dynamo_guards_init() {
           "set_getitem_manager",
           &GuardManager::get_child_manager<SetGetItemGuardAccessor>,
           py::arg("index"),
+          py::arg("source"),
+          py::arg("example_value"),
+          py::arg("guard_manager_enum"),
+          py::return_value_policy::reference)
+      .def(
+          "set_pop_manager",
+          [](GuardManager& self,
+             const std::string& source,
+             py::handle example_value,
+             py::handle guard_manager_enum) {
+            return self.get_child_manager<SetGetItemGuardAccessor>(
+                py::none(), source, example_value, guard_manager_enum);
+          },
           py::arg("source"),
           py::arg("example_value"),
           py::arg("guard_manager_enum"),
