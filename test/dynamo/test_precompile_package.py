@@ -2857,13 +2857,18 @@ class TestPrecompilePackage(torch._inductor.test_case.TestCase):
         from torch._dynamo.package import CompilePackage
         from torch._dynamo.testing import CompileCounter
         from torch.nn.parallel import DistributedDataParallel
+        from torch.nn.parallel.distributed import _BucketCapacityConfig
 
         def fn(x):
             return x.sin()
 
         # A stub active DDP module takes CatchErrorsWrapper down its DDPOptimizer
         # branch, the one that asks the converter for a clone.
-        ddp_module = types.SimpleNamespace(bucket_bytes_cap=25 * 1024 * 1024)
+        bucket_config = _BucketCapacityConfig.create(25, None, False)
+        ddp_module = types.SimpleNamespace(
+            bucket_bytes_cap=bucket_config.bucket_bytes_cap,
+            _bucket_config=bucket_config,
+        )
         for optimize_ddp in (True, "ddp_optimizer", "no_optimization"):
             torch._dynamo.reset()
             counter = CompileCounter()
