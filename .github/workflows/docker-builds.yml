@@ -114,14 +114,14 @@ jobs:
       image: ghcr.io/actions/actions-runner:latest
     steps:
       - name: Setup Linux
-        uses: pytorch/pytorch/.github/actions/setup-linux@main
+        uses: pytorch/pytorch/.github/actions/setup-linux@542be786b42d40d67e736c531123a41c8dca86ee # main @ #210618
         with:
           use-arc: true
           submodules: false
           github-token: ${{ secrets.GITHUB_TOKEN }}
 
       - name: Login to ECR
-        uses: pytorch/pytorch/.github/actions/ecr-login@main
+        uses: pytorch/pytorch/.github/actions/ecr-login@542be786b42d40d67e736c531123a41c8dca86ee # main @ #210618
         with:
           aws-role-to-assume: arn:aws:iam::308535385114:role/${{ env.TRUSTED_PREFIX && 'ci-image-trusted-push' || 'arc' }}
           # OSDC pods can't reach IMDS, so the instance-profile check only hangs
