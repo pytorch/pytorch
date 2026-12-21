@@ -179,9 +179,12 @@ def reduce_row_xcta(
     block: int | None = None,
     flatten: bool = False,
     subrow_target: int | None = None,
+    *,
+    out: torch.Tensor | None = None,
 ) -> torch.Tensor | None:
+    """`out`, if given, is a contiguous (M,) tensor of out_dtype that receives the rows."""
     res = _reduce_row_xcta(
-        trait, trait_key, x, [out_dtype], 1, block, flatten, subrow_target
+        trait, trait_key, x, [out_dtype], 1, block, flatten, subrow_target, out
     )
     return None if res is None else res[0]
 
@@ -210,6 +213,7 @@ def _reduce_row_xcta(
     block: int | None,
     flatten: bool,
     subrow_target: int | None,
+    out: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, ...] | None:
     # flatten makes M == 1 scalar for reduce-all, unlike reduce-dim. Fusing both launches
     # improved ~0.6x of ATen to ~1.15-1.44x and remains graph-capturable.
@@ -265,7 +269,10 @@ def _reduce_row_xcta(
         torch.empty(M * C, device=x.device, dtype=cute2torch[trait.fdtypes[f]])
         for f in range(trait.nfields)
     ]
-    outs = [torch.empty(M, device=x.device, dtype=d) for d in out_dtypes]
+    if out is None:
+        outs = [torch.empty(M, device=x.device, dtype=d) for d in out_dtypes]
+    else:
+        outs = [out]
     _L.launch(
         fn,
         device,
