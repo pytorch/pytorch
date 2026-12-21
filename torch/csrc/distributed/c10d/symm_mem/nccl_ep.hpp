@@ -4,7 +4,6 @@
 #include <c10/macros/Macros.h>
 #include <c10/util/intrusive_ptr.h>
 #include <torch/csrc/distributed/c10d/ProcessGroup.hpp>
-#include <functional>
 #include <memory>
 #include <optional>
 
@@ -123,9 +122,6 @@ struct NcclEpCommBorrowForTesting {
   ~NcclEpCommBorrowForTesting();
   void release();
 };
-
-TORCH_API void nccl_ep_set_pre_destroy_hook_for_testing(
-    std::function<void()> hook);
 
 TORCH_API std::shared_ptr<NcclEpCommBorrowForTesting>
 nccl_ep_borrow_comm_for_testing(

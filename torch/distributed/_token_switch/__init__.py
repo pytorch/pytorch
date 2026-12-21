@@ -398,13 +398,27 @@ class TokenSwitchNCCL(TokenSwitch):
     and graph replays must also be ordered with all other group work. Reading
     a receive count waits for its device result.
 
+    When constructing a switch on a nonblocking NCCL process group, serialize
+    creation with other submissions on the process group. Finish any CUDA Graph
+    replays that use its communicator before destroying those graphs and
+    constructing the switch.
+
+    NCCL EP failures are fail-stop. If creation, an EP operation, :meth:`close`
+    or teardown fails, for example on a timeout, a lost peer, a native error or
+    a communicator borrow that does not drain, this rank raises
+    :class:`~torch.distributed.DistBackendError` and refuses further NCCL EP use
+    on the process group's current communicator. Reconfigure or recreate the
+    process group to continue. Ranks already blocked in NCCL or NCCL EP calls
+    are left to the job's failure handling, as for any blocking collective.
+
     When tensors cross streams, establish explicit producer/consumer stream
     dependencies and keep their storage alive until all uses finish; before
     replacing or releasing storage, synchronize back to its allocation stream.
 
     Keep this switch and its routing handles alive until every CUDA Graph
-    that uses them has been destroyed. When they are dropped, NCCL EP
-    resources are reclaimed on later creation calls or
+    that uses them has finished replaying and been destroyed. :meth:`close`
+    frees a switch's NCCL EP resources. A switch dropped without it keeps them,
+    and on a nonblocking process group also a private NCCL communicator, until
     :func:`~torch.distributed.destroy_process_group`. If the process group is
     aborted (for example via ``_abort_process_group()`` or backend abort),
     reconfigured, or abandoned after a communicator borrow drain timeout, its
@@ -444,10 +458,10 @@ class TokenSwitchNCCL(TokenSwitch):
     def close(self) -> None:
         """Release EP resources before destroying the process group.
 
-        Tear down captured graphs first. Closing is collective and must be
-        called in the same order on all participating ranks. It waits for
-        each rank's CUDA device to finish before releasing shared buffers,
-        invalidates routing handles, and is idempotent.
+        Finish graph replays and tear down captured graphs before closing or
+        destroying the process group. Closing is collective and must be called
+        in the same order on all participating ranks. It waits for eager EP
+        work before releasing shared buffers and invalidating routing handles.
         """
         self._group.close()
 

@@ -102,20 +102,18 @@ c10::intrusive_ptr<::c10d::Backend> ProcessGroupNCCL::shrink(
       &config,
       shrink_flags);
   bool parentAbortAttempted = false;
-  bool parentActuallyAborted = false;
   auto abortParent = [&]() -> bool {
     parentAbortAttempted = true;
-    parentActuallyAborted = abortCommAndDetachMemory(
+    return abortCommAndDetachMemory(
         childOptions->timeout,
         "Failed to abort parent NCCL communicator",
         /*ignoreErrors=*/true);
-    return parentActuallyAborted;
   };
   try {
     waitForNcclChildComm(
         *nccl_api_,
         parent_comm,
-        childSlot.get(),
+        childSlot,
         shrinkStatus,
         true,
         childOptions->timeout,
@@ -123,10 +121,6 @@ c10::intrusive_ptr<::c10d::Backend> ProcessGroupNCCL::shrink(
         abortParent);
   } catch (...) {
     comm_state_ = CommState::ERROR;
-    if ((shrinkStatus == ncclSuccess || shrinkStatus == ncclInProgress) &&
-        !parentActuallyAborted) {
-      pinAbandonedChildCommSlot(std::move(childSlot));
-    }
     // If waitForNcclChildComm did not invoke abortParent (e.g. synchronous
     // commShrink failure), retire and abandon the parent cleanly.
     if (!parentAbortAttempted) {
