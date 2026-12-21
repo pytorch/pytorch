@@ -34,6 +34,43 @@ from torch.utils._ordered_set import OrderedSet
 
 @instantiate_parametrized_tests
 class TestPythonWrapperCodegen(TestCase):
+    @parametrize("borrows", [False, True])
+    def test_make_buffer_allocation_borrow_kwarg(self, borrows):
+        # https://github.com/pytorch/pytorch/issues/210057
+        # `borrow` is passed only when set, so an out-of-tree wrapper that overrides
+        # make_allocation without the keyword keeps working when nothing borrows.
+        calls = []
+
+        def make_allocation_without_borrow(
+            name, device, dtype, shape, stride, allocation_shape=None, is_pinned=False
+        ):
+            calls.append(name)
+            return name
+
+        def make_allocation_with_borrow(*args, borrow=False):
+            calls.append(borrow)
+            return args[0]
+
+        buffer = mock.Mock()
+        buffer.get_name.return_value = "buf0"
+        buffer.get_device.return_value = torch.device("cpu")
+        buffer.get_dtype.return_value = torch.float32
+        buffer.get_size.return_value = (2,)
+        buffer.get_stride.return_value = (1,)
+        buffer.get_is_pinned.return_value = False
+        graph = mock.Mock()
+        graph.get_allocation_size.return_value = (2,)
+
+        wrapper = SimpleNamespace(borrows=lambda buf: borrows)
+        with V.set_graph_handler(graph):
+            if borrows:
+                wrapper.make_allocation = make_allocation_with_borrow
+            else:
+                wrapper.make_allocation = make_allocation_without_borrow
+            PythonWrapperCodegen.make_buffer_allocation(wrapper, buffer)
+
+        self.assertEqual(calls, [True] if borrows else ["buf0"])
+
     @parametrize("case", ["default", "empty", "partial", "extended"])
     def test_backend_aten_c_shim_ops(self, case):
         from torchgen.aoti.fallback_ops import inductor_fallback_ops

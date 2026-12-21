@@ -6517,6 +6517,9 @@ class PythonWrapperCodegen(CodeGen):
         allocation_shape = tuple(V.graph.get_allocation_size(buffer))
         stride = tuple(buffer.get_stride())
         is_pinned = buffer.get_is_pinned()
+        # Pass `borrow` only when set, so out-of-tree wrappers that override
+        # make_allocation without the keyword keep working.
+        kwargs = {"borrow": True} if self.borrows(buffer) else {}
         return self.make_allocation(
             buffer.get_name(),
             device,
@@ -6525,7 +6528,7 @@ class PythonWrapperCodegen(CodeGen):
             stride,
             allocation_shape,
             is_pinned,
-            borrow=self.borrows(buffer),
+            **kwargs,
         )
 
     @cache_on_self
