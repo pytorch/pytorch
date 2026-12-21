@@ -1,0 +1,165 @@
+"""NormSub calibration for fixed, differentiable weight-only models."""
+
+import math
+from collections.abc import Callable, Iterable, Iterator
+from copy import deepcopy
+from dataclasses import dataclass
+from typing import Literal
+
+import torch
+from torch import nn, Tensor
+from torch.nn import functional as F
+
+
+@dataclass(frozen=True)
+class NormSubConfig:
+    """Optimizer settings per phase. Full consumes twice as many batches."""
+
+    mode: Literal["pre", "post", "full"] = "post"
+    steps: int = 200
+    lr: float = 5e-4
+
+    def __post_init__(self):
+        if self.mode not in ("pre", "post", "full"):
+            raise ValueError(f"Unknown NormSub mode: {self.mode}")
+        if type(self.steps) is not int or self.steps < 1:
+            raise ValueError("steps must be a positive integer")
+        if not math.isfinite(self.lr) or self.lr <= 0:
+            raise ValueError("lr must be finite and positive")
+
+
+def _norm_weights(model, norm_types):
+    weights = {}
+    for name, mod in model.named_modules():
+        if not isinstance(mod, norm_types):
+            continue
+        weight = mod.weight
+        if weight is not None:
+            if not weight.is_floating_point():
+                raise ValueError(f"Expected floating point norm weight at {name}")
+            weights[f"{name}.weight" if name else "weight"] = weight
+    if not weights:
+        raise ValueError("No normalization weights found; check norm_types")
+    return weights
+
+
+def _fit(
+    model: nn.Module,
+    teacher: nn.Module,
+    batches: Iterator[Tensor],
+    config: NormSubConfig,
+    norm_types: tuple[type[nn.Module], ...],
+) -> dict[str, Tensor]:
+    if model.training or teacher.training:
+        raise ValueError("Call eval() on both student and teacher before calibration")
+    weights = _norm_weights(model, norm_types)
+    # Keep optimizer state in float32, even for bfloat16 inference weights.
+    master = {
+        name: w.detach().to(torch.float32, copy=True).requires_grad_()
+        for name, w in weights.items()
+    }
+    frozen = {name: p.detach() for name, p in model.named_parameters()}
+    optimizer = torch.optim.AdamW(master.values(), lr=config.lr, weight_decay=0.0)
+    for _ in range(config.steps):
+        tokens = next(batches, None)
+        if tokens is None:
+            raise ValueError("Insufficient calibration batches for the requested steps")
+        if (
+            tokens.dtype != torch.long
+            or tokens.ndim != 2
+            or tokens.size(0) == 0
+            or tokens.size(1) < 2
+        ):
+            raise ValueError("Expected int64 IDs [batch, sequence] with sequence >= 2")
+        with torch.no_grad():
+            target = teacher(tokens)[:, :-1].float()
+
+        optimizer.zero_grad(set_to_none=True)
+        params = {name: value.to(weights[name]) for name, value in master.items()}
+        logits = torch.func.functional_call(model, frozen | params, (tokens,))
+        logits = logits[:, :-1].float()
+        if target.shape != logits.shape or logits.shape[:-1] != tokens[:, 1:].shape:
+            raise ValueError("Expected matching [batch, sequence, vocab] logits")
+        ce = F.cross_entropy(logits.flatten(0, 1), tokens[:, 1:].reshape(-1))
+        kl = (
+            F.kl_div(logits.log_softmax(-1), target.softmax(-1), reduction="sum")
+            / tokens[:, 1:].numel()
+        )
+        loss = ce + kl
+        if not torch.isfinite(loss):
+            raise FloatingPointError("Non-finite NormSub loss")
+        if not loss.requires_grad:
+            raise RuntimeError("The student must support gradients through its inputs")
+        loss.backward()
+        if any(p.grad is None for p in master.values()):
+            raise RuntimeError("Missing gradient for a normalization weight")
+        nn.utils.clip_grad_norm_(master.values(), 1.0, error_if_nonfinite=True)
+        optimizer.step()
+        del target, logits, ce, kl, loss
+    return {name: p.detach().to(weights[name]) for name, p in master.items()}
+
+
+@torch.no_grad()
+def _transfer(model, values, norm_types, teacher):
+    weights = _norm_weights(model, norm_types)
+    if weights.keys() != values.keys():
+        raise ValueError("Normalization weight names differ between models")
+    # A PTQ state_dict may still reference the original floating point tensors.
+    protected = {p.untyped_storage().data_ptr() for p in teacher.parameters()}
+    for module in (teacher, model):
+        protected.update(b.untyped_storage().data_ptr() for b in module.buffers())
+    for name, p in model.named_parameters(remove_duplicate=False):
+        if name not in weights:
+            protected.add(p.untyped_storage().data_ptr())
+    converted = {}
+    for name, w in weights.items():
+        ptr = w.untyped_storage().data_ptr()
+        if ptr in protected:
+            raise ValueError(f"Shared storage for {name}; use independent models")
+        protected.add(ptr)
+        value = values[name].to(w)
+        if w.shape != value.shape or not torch.isfinite(value).all():
+            raise ValueError(f"Invalid calibration value for {name}")
+        converted[name] = value
+    for name, w in weights.items():
+        w.copy_(converted[name])
+
+
+@torch.enable_grad()
+def apply_normsub(
+    model: nn.Module,
+    teacher: nn.Module,
+    calibration_data: Iterable[Tensor],
+    config: NormSubConfig = NormSubConfig(),
+    *,
+    quantize: Callable[[nn.Module], nn.Module] | None = None,
+    norm_types: tuple[type[nn.Module], ...] = (nn.LayerNorm, nn.RMSNorm),
+) -> nn.Module:
+    """Calibrate normalization scales using next-token CE and teacher KL.
+
+    Both eval-mode models take unpadded token IDs and return [B, T, V] logits.
+    The student must support input gradients. Pass custom RMSNorm classes in
+    norm_types. The teacher and student must not share normalization storage.
+
+    Post updates only the student's norm weights in place. Pre fits a proxy
+    without mutating it, transfers its scales to a fresh copy of the teacher,
+    and calls quantize on that copy. Full also runs Post on the returned model
+    with a new optimizer and the next config.steps batches.
+    """
+    if torch.is_inference_mode_enabled():
+        raise RuntimeError("Run calibration outside torch.inference_mode()")
+    batches = iter(calibration_data)
+    if config.mode in ("pre", "full"):
+        if quantize is None:
+            raise ValueError("Pre and Full require a quantize callback")
+        values = _fit(model, teacher, batches, config, norm_types)
+        original = deepcopy(teacher)
+        _transfer(original, values, norm_types, teacher)
+        model = quantize(original)
+        del original
+        if model is teacher:
+            raise ValueError("quantize must return an independent student")
+    if config.mode in ("post", "full"):
+        values = _fit(model, teacher, batches, config, norm_types)
+        _transfer(model, values, norm_types, teacher)
+    return model
