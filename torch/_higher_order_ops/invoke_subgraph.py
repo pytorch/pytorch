@@ -63,6 +63,10 @@ _SUPPORTED_NESTED_REGION_INDUCTOR_CONFIG_KEYS = frozenset(
         # combo_kernel_peak_memory_*, are not patchable per region and always
         # come from the enclosing compile.
         "combo_kernels",
+        # Read by the region's own scheduler and baked into its combo kernel
+        # nodes. Takes precedence over combo_kernels; the small-kernel
+        # threshold and group size come from the enclosing compile.
+        "combo_kernels_small_only",
         # Read per node while the region is lowered (GraphLowering).
         "fallback_by_default",
         # Read during lowering for GEMM autotuning choices, and baked into the

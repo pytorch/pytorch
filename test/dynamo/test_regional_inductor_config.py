@@ -167,7 +167,9 @@ class NestedRegionInductorConfigTests(torch._inductor.test_case.TestCase):
             "combo_kernel_peak_memory_pct_threshold": None,
         }
     )
-    @parametrize("key", ("combo_kernels", "max_autotune_pointwise"))
+    @parametrize(
+        "key", ("combo_kernels", "combo_kernels_small_only", "max_autotune_pointwise")
+    )
     @parametrize("parent_value", (False, True))
     @parametrize("nested_value", (False, True))
     def test_supported_nested_region_inductor_config(
@@ -204,9 +206,9 @@ class NestedRegionInductorConfigTests(torch._inductor.test_case.TestCase):
         self.assertEqual(result, expected)
         self.assertEqual(len(codes), 2)
         marker = (
-            "'num_kernels': 2"
-            if key == "combo_kernels"
-            else "'max_autotune_pointwise': True"
+            "'max_autotune_pointwise': True"
+            if key == "max_autotune_pointwise"
+            else "'num_kernels': 2"
         )
         fw_code, bw_code = codes
         for code, signature, enabled in (
