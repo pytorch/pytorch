@@ -49,7 +49,12 @@ from torch._prims_common import (
     is_integer_dtype,
     Number,
 )
-from torch.fx.experimental.sym_node import magic_methods, method_to_operator
+from torch.fx.experimental.sym_node import (
+    _elementwise_output_stride,
+    is_non_overlapping_and_dense_indicator,
+    magic_methods,
+    method_to_operator,
+)
 from torch.fx.experimental.symbolic_shapes import (
     free_unbacked_symbols,
     has_free_unbacked_symbols,
@@ -61,6 +66,7 @@ from torch.utils._sympy.functions import (
     CeilDiv,
     FloorDiv,
     Identity,
+    IsNonOverlappingAndDenseIndicator,
     Max,
     Min,
     Mod,
@@ -138,6 +144,8 @@ user_lowerings: dict[torch._ops.OpOverload, Callable[..., Any]] = {}
 # Use maybe_layout_constraints to access this dict, we lazily register tag-based layout constraints
 _maybe_layout_constraints: dict[torch._ops.OpOverload, Callable[..., Any] | None] = {}
 fallbacks = OrderedSet[torch._ops.OpOverload]()
+# Lowerings that receive the FX graph's SymInts as-is instead of sympy.Expr.
+symint_lowerings = OrderedSet[torch._ops.OpOverload]()
 aten = torch.ops.aten
 tr_c10d = torch.ops.tr_c10d
 prims = torch.ops.prims
@@ -476,6 +484,19 @@ def transform_args(
                     and not arg.get_size()
                 ):
                     return arg
+                if (
+                    dtype in (torch.float16, torch.bfloat16)
+                    and arg.get_dtype() == torch.float64
+                    and device.type == "cuda"
+                    and is_triton(device)
+                    and config.triton.codegen_upcast_to_fp32
+                    and not is_strict_cuda_triton(device)
+                ):
+                    # Promotion keeps its path through float32 (in which eager's
+                    # add, sub and mul read CPU scalars): Triton's to_dtype now
+                    # rounds float64 to dtype once, for explicit conversions.
+                    # Strict mode converts once, like TensorIterator.
+                    arg = to_dtype(arg, torch.float32)
                 return to_dtype(arg, dtype)
             elif isinstance(arg, ir.Constant):
                 return ir.Constant(value=arg.value, dtype=dtype, device=device)
@@ -537,6 +558,42 @@ def _register_foreach_lowering(
     return wrapped
 
 
+def _sym_to_expr(a: Any) -> Any:
+    return a.node.expr if isinstance(a, SymTypes) else a
+
+
+def _contains_symtype(a: Any) -> bool:
+    if isinstance(a, SymTypes):
+        return True
+    if isinstance(a, (list, tuple)):
+        return any(map(_contains_symtype, a))
+    if isinstance(a, dict):
+        return any(map(_contains_symtype, a.values()))
+    return False
+
+
+# TODO: temporary; remove once env holds SymInts.
+def fetch_symint_args_kwargs(
+    env: dict[torch.fx.Node, Any], n: torch.fx.Node
+) -> tuple[tuple[Any, ...], dict[str, Any]]:
+    """
+    Like Interpreter.fetch_args_kwargs_from_env, but passes the SymInts recorded
+    in meta["val"], since env holds symbolic scalars as sympy.Expr.
+    """
+
+    def fetch(a: torch.fx.Node) -> Any:
+        val = a.meta.get("val")
+        if isinstance(val, SymTypes):
+            return val
+        val = env[a]
+        if isinstance(val, sympy.Basic) and not val.is_number:
+            msg = f"{n.target} needs a SymType meta['val'] on input {a}, got {val}"
+            raise AssertionError(msg)
+        return val
+
+    return torch.fx.node.map_arg((n.args, n.kwargs), fetch)  # type: ignore[return-value]
+
+
 def _register_lowering(
     aten_fn,
     decomp_fn: Callable[..., Any],
@@ -544,6 +601,7 @@ def _register_lowering(
     type_promotion_kind: ELEMENTWISE_TYPE_PROMOTION_KIND | None,
     convert_input_to_bool: bool,
     lowering_dict: dict[Callable[..., Any] | str, Callable[..., Any]],
+    symint_args: bool = False,
 ):
     """
     Add a lowering to lowerings dict
@@ -554,12 +612,17 @@ def _register_lowering(
         broadcast: True to apply broadcasting to tensor inputs
         type_promotion_kind: kind of type promotion applied to tensor inputs, `None` means no type promotion
         convert_input_to_bool: some logical ops require inputs are converted to bool
+        symint_args: decomp_fn receives the SymInts from the FX graph, and its
+            symbolic results are returned as sympy. Only takes effect when
+            lowering_dict is the global lowerings dict.
     """
 
     @functools.wraps(decomp_fn)
     def wrapped(*args, **kwargs):
         args: list[Any] = list(args)
         kwargs: dict[str, Any] = dict(kwargs)
+        if not symint_args and _contains_symtype((args, kwargs)):
+            args, kwargs = pytree.tree_map(_sym_to_expr, (args, kwargs))
         unpacked = False
         # TODO maybe we need to use pytrees here
         if len(args) == 1 and isinstance(args[0], (list, tuple)):
@@ -581,6 +644,8 @@ def _register_lowering(
             args = [args]
 
         out = decomp_fn(*args, **kwargs)
+        if symint_args:
+            out = pytree.tree_map(_sym_to_expr, out)
         validate_ir(out)
 
         return out
@@ -588,6 +653,11 @@ def _register_lowering(
     aten_fn = get_overloads(aten_fn)
 
     lowering_dict.update(dict.fromkeys(aten_fn, wrapped))
+    if lowering_dict is lowerings:
+        if symint_args:
+            symint_lowerings.update(aten_fn)
+        else:
+            symint_lowerings.difference_update(aten_fn)
     return wrapped
 
 
@@ -598,6 +668,7 @@ def register_lowering(
     | None = ELEMENTWISE_TYPE_PROMOTION_KIND.DEFAULT,
     convert_input_to_bool=False,
     lowering_dict=lowerings,
+    symint_args=False,
 ) -> Callable[[Callable[_P, _T]], Callable[_P, _T]]:
     """
     Shim to support decorator syntax.
@@ -609,6 +680,7 @@ def register_lowering(
         type_promotion_kind=type_promotion_kind,
         convert_input_to_bool=convert_input_to_bool,
         lowering_dict=lowering_dict,
+        symint_args=symint_args,
     )
 
 
@@ -740,6 +812,11 @@ def _add_with_alpha_fma(a, b, alpha):
         b,
         type_promotion_kind=ELEMENTWISE_TYPE_PROMOTION_KIND.DEFAULT,
     )
+    current_node = (
+        getattr(V.graph, "current_node", None) if V.graph is not None else None
+    )
+    is_low_precision = dtype in (torch.bfloat16, torch.float16)
+    round_output = is_low_precision and _has_lowp_pointwise_barrier(current_node)
     a_loader = a.make_loader()
     b_loader = b.make_loader()
     compute_dtype = dtype
@@ -759,8 +836,12 @@ def _add_with_alpha_fma(a, b, alpha):
             alpha_expr = ops.index_expr(alpha, compute_dtype)
         else:
             alpha_expr = ops.constant(alpha, compute_dtype)
-        result = ops.fma(b_val, alpha_expr, a_val)
-        return result if compute_dtype == dtype else ops.to_dtype(result, dtype)
+        out = ops.fma(b_val, alpha_expr, a_val)
+        if compute_dtype != dtype:
+            out = ops.to_dtype(out, dtype)
+        if round_output:
+            out = ops.to_dtype(ops.to_dtype(out, dtype, use_compute_types=False), dtype)
+        return out
 
     return Pointwise.create(
         device=a.get_device(),
@@ -1148,6 +1229,7 @@ for _pointwise_name in (
     "isinf",
     "signbit",
     "to_dtype_bitcast",
+    "to_dtype_rounded",
 ):
     register_pointwise_op(_pointwise_name)
 
@@ -1341,11 +1423,33 @@ def register_pointwise(
         round_scalars_to_tensor_dtype=round_scalars_to_tensor_dtype,
         preserve_scalar_precision=preserve_scalar_precision,
     )
+    native_fallback = bool(getattr(triton_fallback, "_is_fallback_handler", False))
+    if native_fallback:
+        pointwise_fn = fn
+        native_handler = cast(Callable[..., Any], triton_fallback)
+
+        @functools.wraps(pointwise_fn)
+        def native_pointwise(*args, **kwargs):
+            if any(isinstance(arg, IRNode) and is_triton(arg) for arg in args):
+                if allow_alpha:
+                    raise AssertionError("expected: not allow_alpha")
+                return native_handler(*args, **kwargs)
+            args, kwargs = transform_args(
+                list(args),
+                dict(kwargs),
+                broadcast,
+                type_promotion_kind,
+                convert_input_to_bool,
+            )
+            return pointwise_fn(*args, **kwargs)
+
+        fn = native_pointwise
+
     fn = register_lowering(
         aten_fn,
-        broadcast=broadcast,
-        type_promotion_kind=type_promotion_kind,
-        convert_input_to_bool=convert_input_to_bool,
+        broadcast=broadcast and not native_fallback,
+        type_promotion_kind=None if native_fallback else type_promotion_kind,
+        convert_input_to_bool=convert_input_to_bool and not native_fallback,
     )(fn)
 
     if hasattr(prims, name):
@@ -1448,8 +1552,13 @@ def register_foreach_pointwise(
     return fn
 
 
-@register_lowering(aten.where, broadcast=False, type_promotion_kind=None)
+@register_lowering([aten.where, prims.where], broadcast=False, type_promotion_kind=None)
 def where(cond, a, b):
+    r"""Lower selection while preserving native operand precision and strides."""
+    if cond.get_dtype() not in (torch.bool, torch.uint8):
+        raise RuntimeError("where expected condition to be a boolean tensor")
+    cond = to_dtype(cond, torch.bool)
+
     def fn(*args):
         return ops.where(*args)
 
@@ -1656,9 +1765,7 @@ def expand(x, sizes, *, implicit=False, graph_fanout=False):
             x.mark_reuse(
                 int(V.graph.sizevars.guarding_hint_or_throw(sympy_product(sizes)))
                 // x_size_product,
-                graph_reuse=graph_fanout
-                or config.deterministic
-                or torch.are_deterministic_algorithms_enabled(),
+                graph_reuse=graph_fanout or config.deterministic_mode_enabled(),
             )
     return TensorBox(ExpandView.create(x.data, tuple(sizes)))
 
@@ -1930,6 +2037,14 @@ def slice_(x, dim=0, start=0, end=sys.maxsize, step=1, clamp=True):
                 "Unexpected storage_offset unbacked binding when both "
                 "start and end indices are resolved"
             )
+
+        if clamp:
+            # _compute_slice_index above already put start and end in [0, size], so
+            # the only clamping left is end >= start (an empty slice such as x[5:3]).
+            # SliceView.create's own clamping would also ask "start < 0?" with a hard
+            # guard, which raises for an unbacked start it cannot decide.
+            end = _clamp_slice_end_to_start(end, start)
+            clamp = False
 
         return TensorBox(
             ir.SliceView.create(x.data, dim, start, end, step, clamp=clamp)
@@ -3054,6 +3169,10 @@ def glu(x, dim=-1):
     # no need to clamp, index is int based on input size
     a = slice_(x, dim, 0, new_len, clamp=False)
     b = slice_(x, dim, new_len, new_len * 2, clamp=False)
+    if is_strict_cuda_triton(x.get_device()):
+        dtype = get_computation_dtype(x.get_dtype())
+        a, b = to_dtype(a, dtype), to_dtype(b, dtype)
+        return to_dtype(mul(a, sigmoid(b)), x.get_dtype())
     return mul(a, sigmoid(b))
 
 
@@ -3065,6 +3184,16 @@ def fallback_handler(kernel, add_to_fallback_set=True):
         def wrap_tensors(x):
             return x.wrap_for_lowering() if isinstance(x, ir.IRNode) else x
 
+        storage_names = []
+        for arg in pytree.tree_leaves((args, kwargs)):
+            if _is_tensor_irnode(arg) and is_strict_cuda_triton(arg.get_device()):
+                arg.realize()
+                storage_names.append(arg.get_name())
+        if storage_names:
+            V.graph.preserve_input_alignment(
+                storage_names,
+                "native kernels require original input pointer alignment",
+            )
         out = ir.FallbackKernel.create(kernel, *args, **kwargs)
         # The reinplace pass replaces the out-of-place overload with its
         # in-place equivalent, which returns () but retains the original
@@ -3131,7 +3260,13 @@ def unsupported_input_tensor(t: torch.Tensor, node=None):
             or (isinstance(node.target, torch._ops.OpOverload) and is_view(node.target))
         )
 
-    if t.dtype == torch.float8_e8m0fnu:
+    if t.dtype == torch.float6_e2m3fn_x4:
+        # No backend has a type for the 3-byte element, so every op on it runs
+        # as an ATen fallback. That includes views: some view lowerings (unfold,
+        # dynamic reshapes) can still emit a copy kernel.
+        return True
+
+    if t.dtype in (torch.float8_e8m0fnu, torch.float8_e5m3fnu):
         if not node:
             return True
 
@@ -3149,11 +3284,16 @@ def unsupported_input_tensor(t: torch.Tensor, node=None):
             # MXFP8 grouped GEMM: the e8m0 scales are consumed by the kernel,
             # never read arithmetically by generated Triton.
             aten._scaled_grouped_mm_v2.default,
+            # Writes the bits directly, and reads them only in C++: plan has no
+            # steps from float8 dtypes, so Triton falls back.
+            aten._to_dtype_rounded.default,
         ) or is_view(node.target):
             return False
         if node.target == torch.ops.prims.convert_element_type.default:
             return not (
-                len(node.args) >= 2 and node.args[1] in _FLOAT8_E8M0FNU_TO_FLOAT_DTYPES
+                t.dtype == torch.float8_e8m0fnu
+                and len(node.args) >= 2
+                and node.args[1] in _FLOAT8_E8M0FNU_TO_FLOAT_DTYPES
             )
         return True
 
@@ -3175,22 +3315,6 @@ def unsupported_output_tensor(t: torch.Tensor, node=None):
     return t.is_cpu and config.disable_cpp_codegen
 
 
-_strict_complex_lowerings: dict[Any, tuple[torch.dtype, ...]] = {
-    **dict.fromkeys(
-        [
-            aten.mv.default,
-        ],
-        (torch.complex64, torch.complex128),
-    ),
-    **dict.fromkeys(
-        [
-            inductor_prims.masked_sum,
-        ],
-        (torch.complex32, torch.complex64, torch.complex128),
-    ),
-}
-
-
 def fallback_node_due_to_unsupported_type(node: torch.fx.Node, allow_cpu_inputs=True):
     # These wrappers must be decomposed regardless of tensor type. The resulting
     # operators are checked independently for unsupported types during lowering.
@@ -3202,15 +3326,6 @@ def fallback_node_due_to_unsupported_type(node: torch.fx.Node, allow_cpu_inputs=
 
     # Custom fallback lowering
     if node.target is aten.view_as_complex.default:
-        return False
-
-    complex_dtypes = _strict_complex_lowerings.get(node.target, ())
-    value = node.meta.get("val")
-    if (
-        isinstance(value, torch.Tensor)
-        and value.dtype in complex_dtypes
-        and is_strict_cuda_triton(value.device)
-    ):
         return False
 
     if node.op == "placeholder":
@@ -3448,6 +3563,12 @@ def randn(*args, **kwargs):
 
 @register_lowering(inductor_prims.force_stride_order, type_promotion_kind=None)
 def inductor_force_stride_order(input_tensor, stride):
+    if free_unbacked_symbols(stride) and is_strict_cuda_triton(
+        input_tensor.get_device()
+    ):
+        return ir.ExternKernel.require_exact_strides(
+            input_tensor, stride, allow_padding=False
+        )
     stride_order = ir.get_stride_order(stride, V.graph.sizevars.shape_env)
     return ir.ExternKernel.require_stride_order(input_tensor, stride_order)
 
@@ -3557,10 +3678,7 @@ fallback_masked_sum = fallback_handler(inductor_prims.masked_sum)
 
 @register_lowering(inductor_prims.masked_sum, type_promotion_kind=None)
 def masked_sum(input, mask):
-    if is_strict_cuda_triton(input.get_device()) and (
-        is_float_dtype(input.get_dtype())
-        or input.get_dtype() in (torch.complex32, torch.complex64, torch.complex128)
-    ):
+    if is_strict_cuda_triton(input.get_device()) and is_float_dtype(input.get_dtype()):
         from .kernel.cuda_masked_sum import cuda_masked_sum
 
         return cuda_masked_sum(input, mask)
@@ -3951,6 +4069,13 @@ def constrain_to_fake_tensors(args, kwargs, fake_args, fake_kwargs, *, fx_node):
         for arg, fake_arg in zip(args, fake_args)
     )
     kwargs = {k: constrain_to_fake_tensor(v, fake_kwargs[k]) for k, v in kwargs.items()}
+    for arg in pytree.tree_leaves((args, kwargs)):
+        if _is_tensor_irnode(arg) and is_strict_cuda_triton(arg.get_device()):
+            arg.realize()
+            V.graph.preserve_input_alignment(
+                (arg.get_name(),),
+                "strict CUDA exact-stride kernels require original input pointer alignment",
+            )
     return args, kwargs
 
 
@@ -4009,8 +4134,6 @@ def mv(input, vector):
         torch.bfloat16,
         torch.float32,
         torch.float64,
-        torch.complex64,
-        torch.complex128,
     ):
         from .kernel.cuda_native_mv import cuda_native_mv
 
@@ -4403,10 +4526,10 @@ make_fallback(aten.exponential.default, warn=False)  # (fails accuracy on test_t
 make_fallback(aten._pdist_forward, require_contiguous)  # Has decomp. Needs benchmarks
 make_fallback(aten.soft_margin_loss_backward, warn=False)  # py_impl?
 make_fallback(aten._fused_rms_norm, warn=False)  # (MPS-only and faster than decomp)
-if torch.xpu._is_compiled():
+if torch.xpu._is_compiled() or torch.cuda._is_compiled():
     make_fallback(
         aten.embedding_dense_backward, warn=False
-    )  # (XPU-only and faster than decomp)
+    )  # (always on XPU; on CUDA in deterministic mode)
 
 if torch.mtia._is_compiled():
     make_fallback(
@@ -4433,7 +4556,54 @@ make_fallback(aten._histogramdd_bin_edges.default)
 make_fallback(aten._histogramdd_from_bin_cts.default)
 make_fallback(aten._histogramdd_from_bin_tensors.default)
 
+
 # Need templated kernel
+@register_lowering(aten.addr.default, type_promotion_kind=None)
+def addr(self, vec1, vec2, *, beta=1, alpha=1):
+    r"""Lower the outer product using native CUDA arithmetic in strict mode."""
+    dtype = get_promoted_dtype(
+        self, vec1, vec2, type_promotion_kind=ELEMENTWISE_TYPE_PROMOTION_KIND.DEFAULT
+    )
+    if dtype.is_complex:
+        return fallback_handler(aten.addr.default, add_to_fallback_set=False)(
+            self, vec1, vec2, beta=beta, alpha=alpha
+        )
+    shape = [vec1.get_size()[0], vec2.get_size()[0]]
+    self = expand(to_dtype(self, dtype), shape)
+    vec1 = expand(view(to_dtype(vec1, dtype), [shape[0], 1]), shape)
+    vec2 = expand(view(to_dtype(vec2, dtype), [1, shape[1]]), shape)
+    lowp = dtype in (torch.float16, torch.bfloat16)
+    compute_dtype = torch.float32 if lowp else dtype
+
+    round_lowp = functools.partial(
+        round_to_lowp, dtype=dtype, compute_dtype=compute_dtype
+    )
+
+    def inner(a, b, c):
+        scale = round_lowp(
+            ops.index_expr(alpha, compute_dtype)
+            if isinstance(alpha, sympy.Basic)
+            else ops.constant(alpha, compute_dtype)
+        )
+        product = round_lowp(ops.mul(scale, b))
+        product = round_lowp(ops.mul(product, c))
+        if beta == 0:
+            return product
+        scale = round_lowp(
+            ops.index_expr(beta, compute_dtype)
+            if isinstance(beta, sympy.Basic)
+            else ops.constant(beta, compute_dtype)
+        )
+        result = (
+            ops.fma(scale, a, product)
+            if dtype.is_floating_point and not lowp
+            else ops.add(round_lowp(ops.mul(scale, a)), product)
+        )
+        return ops.where(ops.eq(scale, ops.constant(0, compute_dtype)), product, result)
+
+    return make_pointwise(inner, override_return_dtype=dtype)(self, vec1, vec2)
+
+
 make_fallback(aten.addbmm)
 make_fallback(aten._addmm_activation, warn=False)
 
@@ -4667,6 +4837,18 @@ make_fallback(aten._weight_norm_interface_backward.default, require_contiguous)
 def copy(self, src, non_blocking=False):
     if not isinstance(src, ir.IRNode):
         src = tensor(src, dtype=self.get_dtype(), device=self.get_device())
+    from torch.fx.experimental.proxy_tensor import _is_original_aten_mutation
+
+    node = V.graph.current_node
+    if is_strict_cuda_triton(self.get_device()) and _is_original_aten_mutation(node):
+        mutation = node.meta.get("original_aten_mutation")
+        native = mutation[0] if isinstance(mutation, tuple) else None
+        if isinstance(native, torch.Tensor):
+            destination = _cuda_consistent_alias_destination(
+                _cuda_native_typed_destinations(native, native)
+            )
+            if destination is not None:
+                return copy_(destination, src, non_blocking)
     x = src
     if self.get_device() != src.get_device():
         x = to_device(x, self.get_device())
@@ -5325,6 +5507,8 @@ def new_empty_strided(
 
 @register_lowering(prims.copy_strided.default)
 def copy_strided(x, stride):
+    if free_unbacked_symbols(stride):
+        return ir.ExternKernel.require_exact_strides(x, stride, allow_padding=False)
     stride = V.graph.sizevars.guarding_hints_or_throw(stride)
     stride_order = sorted(range(len(stride)), key=stride.__getitem__)
     return ir.ExternKernel.require_stride_order(x, stride_order)
@@ -8408,6 +8592,22 @@ def var_mean_welford_(x, axis, *, correction, keepdim, return_mean):
 
     if return_mean:
         mean.realize()
+        # Replace the mean with nan when the reduction is empty, to match eager.
+        # The Welford mean is 0 there on most codegen paths.
+        # Use value ranges rather than sympy assumptions: under
+        # backed_size_oblivious, backed sizes are positive symbols that can be 0.
+        rnumel_range = V.graph.sizevars.shape_env.bound_sympy(rnumel)
+        if rnumel_range.lower <= 0:  # not == 0: the range of s - 1 can start at -1
+
+            def empty_mean_fn(data):
+                N = get_constant_or_index_expr(rnumel, dtype)
+                return ops.where(
+                    ops.eq(N, ops.constant(0, dtype)),
+                    ops.constant(float("nan"), dtype),
+                    data,
+                )
+
+            mean = make_pointwise(empty_mean_fn)(mean)
         return var, mean
     return (var,)
 
@@ -9434,8 +9634,8 @@ def sum_(x, axis=None, keepdims=False, *, dtype=None):
         and not strict_reduction
         and x.get_device().type == "cuda"
         and torch.version.hip is None
-        and (x.get_dtype().is_floating_point or x.get_dtype().is_complex)
-        and (dtype is None or dtype.is_floating_point or dtype.is_complex)
+        and x.get_dtype().is_floating_point
+        and (dtype is None or dtype.is_floating_point)
     ):
         if (
             dtype is None
@@ -9701,30 +9901,6 @@ add = register_pointwise(
     round_scalars_to_tensor_dtype=True,
     preserve_scalar_precision=True,
 )
-
-
-def complex_components(x):
-    x.realize()
-    conjugate = V.graph.is_conjugate_buffer(x.get_name())
-    if conjugate:
-        x = TensorBox.create(ir.ComplexView.create(aten._conj.default, x))
-    components = TensorBox.create(ir.ComplexView.create(aten.view_as_real.default, x))
-    real, imag = select(components, -1, 0), select(components, -1, 1)
-    return real, neg(imag) if conjugate else imag
-
-
-def _complex_from_parts(
-    real, imag, require=ir.ExternKernel.require_contiguous_strides, constrain=False
-):
-    parts = require(cat((unsqueeze(real, -1), unsqueeze(imag, -1)), -1))
-    result = TensorBox.create(
-        ir.ComplexView.create(aten.view_as_complex.default, parts)
-    )
-    node = V.graph.current_node
-    if constrain and node is not None:
-        return constrain_to_fake_tensor(result, node.meta.get("val"))
-    return result
-
 
 pointwise_add = add
 
@@ -10048,146 +10224,75 @@ register_lowering(aten.sub.Scalar, type_promotion_kind=None)(
 )
 
 
-@register_lowering(aten.addcmul, broadcast=True)
-def addcmul(self, tensor1, tensor2, *, value=1):
-    """
-    Computes self + value * tensor1 * tensor2 using FMA for better precision.
-
-    Matches eager CUDA kernel order: self + value * (tensor1 * tensor2)
-    This is computed as: fma(value, tensor1 * tensor2, self)
-
-    Note: FMA is used for floating-point types on CUDA and ROCm (via tl.fma). For
-    integer types we fall back to regular arithmetic since FMA doesn't support integers.
-
-    For floating-point types, we use mul_rn (round-to-nearest multiplication)
-    to force rounding of the product before the FMA. This prevents Triton's
-    compiler from fusing the multiplication with the FMA, matching eager's
-    rounding behavior. On ROCm, mul_rn falls back to regular multiplication since
-    libdevice.mul_rn is not available; the FMA itself (tl.fma) is still used.
-    """
+def _addc_pointwise(self, tensor1, tensor2, value, multiply):
     dtype = get_promoted_dtype(
         self,
         tensor1,
         tensor2,
-        type_promotion_kind=ELEMENTWISE_TYPE_PROMOTION_KIND.DEFAULT,
+        type_promotion_kind=(
+            ELEMENTWISE_TYPE_PROMOTION_KIND.DEFAULT
+            if multiply
+            else ELEMENTWISE_TYPE_PROMOTION_KIND.INT_TO_FLOAT
+        ),
     )
-
-    self_loader = self.make_loader()
-    t1_loader = tensor1.make_loader()
-    t2_loader = tensor2.make_loader()
-
+    loaders = tuple(inp.make_loader() for inp in (self, tensor1, tensor2))
     device = self.get_device()
-    use_fma = (
-        dtype.is_floating_point
-        and device is not None
-        and device.type in ["cuda", "xpu"]
-    )
+    if multiply:
+        use_fma = inductor_prims.addcmul_uses_fma(device, dtype)
+        use_single_fma = inductor_prims.addcmul_uses_single_fma(device, dtype, value)
+    else:
+        use_fma = (
+            dtype.is_floating_point
+            and device is not None
+            and device.type in ("cuda", "xpu")
+        )
+        use_single_fma = False
 
-    def inner_fn(idx):
-        self_val = self_loader(idx)
-        t1_val = t1_loader(idx)
-        t2_val = t2_loader(idx)
-
-        if value == 1 and use_fma:
-            return ops.fma(t1_val, t2_val, self_val)
-
-        # Match eager order: self + value * (tensor1 * tensor2)
-        # Compute tensor1 * tensor2 first
-        if use_fma:
-            # Use mul_rn to force rounding of the product, preventing Triton
-            # from fusing t1*t2 with the subsequent FMA
-            t1_times_t2 = ops.mul_rn(t1_val, t2_val)
-        else:
-            t1_times_t2 = ops.mul(t1_val, t2_val)
-
-        # Use index_expr for sympy expressions (e.g., from .item()), constant otherwise
-        if isinstance(value, sympy.Basic):
-            value_expr = ops.index_expr(value, dtype)
-        else:
-            value_expr = ops.constant(value, dtype)
-
-        if use_fma:
-            # Use FMA for floating-point types for better precision
-            return ops.fma(value_expr, t1_times_t2, self_val)
-        else:
-            # Fall back to regular arithmetic for integer types
-            return ops.add(self_val, ops.mul(value_expr, t1_times_t2))
+    def inner_fn(index):
+        accumulator, a, b = (load(index) for load in loaders)
+        if use_single_fma:
+            return ops.fma(ops.neg(a) if value == -1 else a, b, accumulator)
+        operation = (
+            (ops.mul_rn if multiply else ops.div_rn)
+            if use_fma
+            else (ops.mul if multiply else ops.truediv)
+        )
+        combined = operation(a, b)
+        if not multiply and value == 1:
+            return ops.add(accumulator, combined)
+        scale = (
+            ops.index_expr(value, dtype)
+            if isinstance(value, sympy.Basic)
+            else ops.constant(value, dtype)
+        )
+        result = (
+            ops.fma(scale, combined, accumulator)
+            if use_fma
+            else ops.add(accumulator, ops.mul(scale, combined))
+        )
+        if isinstance(value, sympy.Basic) and is_strict_cuda_triton(device):
+            # The unit scale uses a direct FMA for addcmul, and plain addition for addcdiv.
+            unit = (
+                ops.fma(a, b, accumulator)
+                if multiply and use_fma
+                else ops.add(accumulator, combined)
+            )
+            result = ops.where(ops.eq(scale, ops.constant(1, dtype)), unit, result)
+        return result
 
     return Pointwise.create(
-        device=self.get_device(),
-        dtype=dtype,
-        inner_fn=inner_fn,
-        ranges=self.get_size(),
+        device=device, dtype=dtype, ranges=self.get_size(), inner_fn=inner_fn
     )
+
+
+@register_lowering(aten.addcmul, broadcast=True)
+def addcmul(self, tensor1, tensor2, *, value=1):
+    return _addc_pointwise(self, tensor1, tensor2, value, True)
 
 
 @register_lowering(aten.addcdiv, broadcast=True)
 def addcdiv(self, tensor1, tensor2, *, value=1):
-    """
-    Computes self + value * (tensor1 / tensor2) using FMA for better precision.
-
-    Matches eager CUDA kernel order: self + value * (tensor1 / tensor2)
-    This is computed as: fma(value, tensor1 / tensor2, self)
-
-    For value=1: self + tensor1 / tensor2 (no FMA needed, just add the division)
-    For value!=1: fma(value, div_rn(tensor1, tensor2), self)
-
-    Note: FMA is used for floating-point types on CUDA and ROCm (via tl.fma). For
-    integer types we fall back to regular arithmetic since FMA doesn't support integers.
-
-    We use div_rn (round-to-nearest division) to force proper rounding, preventing
-    Triton from fusing operations in ways that change the rounding behavior.
-    div_rn emits triton.language.div_rn on both CUDA and ROCm (unlike mul_rn, which
-    falls back to regular multiplication on ROCm where libdevice.mul_rn is unavailable).
-    """
-    dtype = get_promoted_dtype(
-        self,
-        tensor1,
-        tensor2,
-        type_promotion_kind=ELEMENTWISE_TYPE_PROMOTION_KIND.INT_TO_FLOAT,
-    )
-
-    self_loader = self.make_loader()
-    t1_loader = tensor1.make_loader()
-    t2_loader = tensor2.make_loader()
-
-    device = self.get_device()
-    use_fma = (
-        dtype.is_floating_point
-        and device is not None
-        and device.type in ["cuda", "xpu"]
-    )
-
-    def inner_fn(idx):
-        self_val = self_loader(idx)
-        t1_val = t1_loader(idx)
-        t2_val = t2_loader(idx)
-
-        if use_fma:
-            t1_div_t2 = ops.div_rn(t1_val, t2_val)
-        else:
-            t1_div_t2 = ops.truediv(t1_val, t2_val)
-
-        if value == 1:
-            return ops.add(self_val, t1_div_t2)
-
-        # Use index_expr for sympy expressions (e.g., from .item()), constant otherwise
-        if isinstance(value, sympy.Basic):
-            value_expr = ops.index_expr(value, dtype)
-        else:
-            value_expr = ops.constant(value, dtype)
-
-        if use_fma:
-            return ops.fma(value_expr, t1_div_t2, self_val)
-        else:
-            return ops.add(self_val, ops.mul(value_expr, t1_div_t2))
-
-    return Pointwise.create(
-        device=self.get_device(),
-        dtype=dtype,
-        inner_fn=inner_fn,
-        ranges=self.get_size(),
-    )
+    return _addc_pointwise(self, tensor1, tensor2, value, False)
 
 
 _foreach_addcmul_scalar = register_foreach_pointwise(
@@ -10455,6 +10560,44 @@ register_foreach_pointwise(aten._foreach_maximum.List, maximum)
 register_foreach_pointwise(aten._foreach_maximum.Scalar, maximum)
 register_foreach_pointwise(aten._foreach_minimum.List, minimum)
 register_foreach_pointwise(aten._foreach_minimum.Scalar, minimum)
+
+
+def _clamp_scalar_lowering(x: TensorBox, min=None, max=None) -> TensorBox:
+    args = [x]
+    if min is not None:
+        args.append(min)
+    if max is not None:
+        args.append(max)
+    dtype = get_promoted_dtype(
+        *args, type_promotion_kind=ELEMENTWISE_TYPE_PROMOTION_KIND.DEFAULT
+    )
+    if not dtype.is_floating_point and not dtype.is_complex and dtype != torch.bool:
+        limits = torch.iinfo(dtype)
+        if type(min) is int and min < limits.min:
+            min = None
+        if type(max) is int and max > limits.max:
+            max = None
+    x = to_dtype(x, dtype)
+    if min is not None:
+        x = maximum(x, min)
+    if max is not None:
+        x = minimum(x, max)
+    if min is None and max is None:
+        x = clone(x)
+    return x
+
+
+def _foreach_clamp_lowering(
+    self: list[TensorBox], min=None, max=None
+) -> list[TensorBox]:
+    return make_foreach_pointwise(
+        functools.partial(_clamp_scalar_lowering, min=min, max=max)
+    )(self)
+
+
+foreach_clamp = _register_foreach_lowering(
+    aten._foreach_clamp.default, _foreach_clamp_lowering
+)
 register_foreach_pointwise(aten._foreach_clamp_min.List, maximum)
 register_foreach_pointwise(aten._foreach_clamp_min.Scalar, maximum)
 register_foreach_pointwise(aten._foreach_clamp_max.List, minimum)
@@ -10500,6 +10643,9 @@ register_foreach_inplace(
 )
 register_foreach_inplace(
     aten._foreach_div_.Scalar, aten._foreach_div.Scalar, foreach_div_scalar
+)
+register_foreach_inplace(
+    aten._foreach_clamp_.default, aten._foreach_clamp.default, foreach_clamp
 )
 register_foreach_inplace(
     aten._foreach_copy_.default, aten._foreach_copy.default, foreach_copy
@@ -10611,31 +10757,9 @@ def sym_numel(a):
     return a.get_numel()
 
 
-def _unwrap_symbolic_magic_arg(x):
-    if isinstance(x, SymTypes):
-        return x.node.expr
-    if isinstance(x, (int, float, bool)):
-        return sympy.sympify(x)
-    return x
-
-
-for method, func in magic_methods.items():
-
-    @register_lowering(method_to_operator(method))
-    def wrapped(*args, _func=func, **kwargs):
-        node = V.graph.current_node
-        meta_val = node.meta.get("val") if node is not None else None
-        if isinstance(meta_val, SymTypes):
-            return meta_val.node.expr
-        if any(
-            isinstance(x, (SymTypes, sympy.Basic))
-            for x in itertools.chain(args, kwargs.values())
-        ):
-            return _func(
-                *(_unwrap_symbolic_magic_arg(x) for x in args),
-                **{k: _unwrap_symbolic_magic_arg(v) for k, v in kwargs.items()},
-            )
-        return _func(*args, **kwargs)
+for method in magic_methods:
+    op = method_to_operator(method)
+    register_lowering(op, symint_args=True)(op)
 
 
 @register_lowering(torch.sym_sum)
@@ -10645,6 +10769,18 @@ def sym_sum(*args):
     if len(args) == 1 and isinstance(args[0], (list, tuple)):
         args = args[0]
     return sympy.Add(*args)
+
+
+@register_lowering(_elementwise_output_stride, type_promotion_kind=None)
+def symbolic_elementwise_stride(*args):
+    from torch.utils._sympy.functions import ElementwiseOutputStride
+
+    return ElementwiseOutputStride(*args)
+
+
+@register_lowering(is_non_overlapping_and_dense_indicator, type_promotion_kind=None)
+def symbolic_density_indicator(sizes, strides):
+    return IsNonOverlappingAndDenseIndicator(*sizes, *strides)
 
 
 @register_lowering(aten._foobar)
@@ -11299,6 +11435,43 @@ def prepare_softmax_online(x, dim):
         exp = lowerings[aten.exp](sub(x, amax))
         xsum = sum_(exp, dim, keepdims=True)
         return amax, xsum
+
+
+@register_lowering(aten._to_dtype_rounded, type_promotion_kind=None)
+def _to_dtype_rounded(
+    x: TensorBox, dtype: torch.dtype, round: str, *, memory_format=None
+):
+    src_dtype = x.get_dtype()
+    device = x.get_device()
+    graph = V.graph
+    reads = x.get_read_names()
+    # This op's code depends on the device it runs on, so values that kernels on
+    # other devices can take in fall back: values computed from graph constants
+    # only, which DeviceCopy recomputes on their device, and 0-dim CPU tensors
+    # and values that read only those (or constants), which their kernels
+    # inline (in CPU-only graphs too).
+    constant = all(r in graph.constants for r in reads)
+    if device is not None and is_triton(device):
+        from .codegen.triton_utils import rounding_plan
+
+        has_plan = rounding_plan(src_dtype, dtype, round, device) is not None
+        supported = has_plan and not constant
+    else:
+        scalar = len(x.get_size()) == 0 or all(
+            graph.is_zero_dim_cpu_buffer(r) or r in graph.constants for r in reads
+        )
+        supported = ir.is_cpu(x) and config.cpu_backend == "cpp" and not scalar
+    if not supported:
+        return fallback_handler(
+            aten._to_dtype_rounded.default, add_to_fallback_set=False
+        )(x, dtype, round, memory_format=memory_format)
+
+    def fn(value):
+        return ops.to_dtype_rounded(value, dtype, src_dtype, round)
+
+    # Like clone, leave the layout to the scheduler rather than materializing
+    # memory_format here.
+    return make_pointwise(fn, override_return_dtype=dtype)(x)
 
 
 @register_lowering(inductor_prims.cvt_e8m0_rceil, type_promotion_kind=None)
