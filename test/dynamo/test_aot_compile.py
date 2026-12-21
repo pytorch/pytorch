@@ -927,10 +927,13 @@ class SetIterModule(torch.nn.Module):
         return x * total
 
 
-def drop_sequence_length_guards(guard_entries):
-    # SEQUENCE_LENGTH is the guard that would otherwise name a set of the wrong
-    # size before the per-element accessors are reached.
-    return [g.guard_type != "SEQUENCE_LENGTH" for g in guard_entries]
+def drop_set_size_and_layout_guards(guard_entries):
+    # Let the set-index accessor report the missing member. The size and layout
+    # guards would both diagnose the shorter set before we reach that accessor.
+    return [
+        g.guard_type not in ("SEQUENCE_LENGTH", "SET_STORAGE_LAYOUT")
+        for g in guard_entries
+    ]
 
 
 class FlakyTwoTensor(TwoTensor):
@@ -4453,7 +4456,7 @@ from user code:
             SetIterModule(),
             fullgraph=True,
             backend="eager",
-            options={"guard_filter_fn": drop_sequence_length_guards},
+            options={"guard_filter_fn": drop_set_size_and_layout_guards},
         )
         x = torch.randn(3, 3)
         one, two = object(), object()

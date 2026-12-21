@@ -164,6 +164,18 @@ class MiscTests(torch._dynamo.test_case.TestCase):
         y = fn(x)
         self.assertEqual(y, x.sin())
 
+    def test_return_set_preserves_pop_cursor(self):
+        def fn(x):
+            members = {0, 1}
+            members.add(members.pop())
+            return x + 1, members
+
+        x = torch.zeros(1)
+        _, expected = fn(x)
+        _, actual = torch.compile(fn, backend="eager", fullgraph=True)(x)
+        self.assertEqual(actual.pop(), expected.pop())
+        self.assertEqual(actual, expected)
+
     def test_set_iterator_length_hint(self):
         # setiter_len/dictiter_len: __length_hint__ returns the number of
         # not-yet-consumed elements and decreases as the iterator advances.
@@ -2190,6 +2202,23 @@ class SetInputMutationReplayTests(torch._dynamo.test_case.TestCase):
 
     def test_explicit_init_removes_elements(self):
         self._check(lambda: {1, 2, 3}, lambda s: s.__init__([1]))
+
+    def test_pop_after_caller_reinserts_member(self):
+        def fn(x, members):
+            return x + 1, members.pop(), tuple(members)
+
+        compiled = torch.compile(fn, backend="eager", fullgraph=True)
+        for reinsert in (False, True):
+            members, reference = {0, 1, 2}, {0, 1, 2}
+            if reinsert:
+                # A copy would reset the cursor. Replay the same history instead.
+                members.add(members.pop())
+                reference.add(reference.pop())
+            result, popped, remaining = compiled(torch.ones(1), members)
+            self.assertEqual(result, torch.tensor([2.0]))
+            self.assertEqual(popped, reference.pop())
+            self.assertEqual(remaining, tuple(reference))
+            self.assertEqual(members, reference)
 
     @parametrize("op", sorted(_REMOVAL_ONLY_MUTATIONS))
     def test_removal_only_mutations(self, op):

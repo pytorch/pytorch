@@ -1650,6 +1650,39 @@ def _codegen_const_dict_or_set_mutation(ctx: SideEffectReplayContext) -> None:
         ),
     ):
         raise AssertionError(type(var))
+    if type(var) is variables.SetVariable and var.source:
+        var.guard_distinct_inputs(cg.tx.output.side_effects)
+    if type(var) is variables.SetVariable and var.source and var._replay_methods:
+        # pop() and intersection_update() can move the cursor or rebuild the
+        # table without changing the number of members visible to an iterator.
+        ctx.suffixes.append(
+            [
+                *var._set_replay_call(cg, var.source, private=False),
+                create_instruction("POP_TOP"),
+            ]
+        )
+        ctx.log(var)
+        return
+    if (
+        type(var) is variables.SetVariable
+        and (change := var._inplace_removals()) is not None
+    ):
+        removed, finger = change
+        if removed or finger is not None:
+            cg.add_push_null(
+                lambda: cg.load_import_from(
+                    "torch._C._dynamo.guards", "remove_set_members"
+                )
+            )
+            cg(var.source)
+            cg.foreach(key.vt for key in removed)
+            cg.append_output(create_instruction("BUILD_TUPLE", arg=len(removed)))
+            cg.append_output(cg.create_load_const(finger))
+            ctx.suffixes.append(
+                [*create_call_function(3, False), create_instruction("POP_TOP")]
+            )
+            ctx.log(var)
+        return
     # Reconstruct works as follow:
     # (1) Skip codegen if there are no new items
     # (2) codegen(...) each pair of key/value

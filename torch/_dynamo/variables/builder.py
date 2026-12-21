@@ -1412,7 +1412,7 @@ class VariableBuilder:
             return self.tx.output.side_effects.track_mutable(value, result)
         elif isinstance(value, torch.nn.Module):
             return self.wrap_module(value)
-        elif ConstantVariable.is_literal(value):  # non-atomic literals
+        elif type(value) is not set and ConstantVariable.is_literal(value):
             return self.wrap_literal(value)
         elif isinstance(value, torch.overrides.TorchFunctionMode):
             var = TorchFunctionModeVariable(value, source=self.source)
@@ -1455,12 +1455,18 @@ class VariableBuilder:
             items = [
                 LazyVariableTracker.create(
                     v,
-                    source=NonSerializableSetGetItemSource(self.source, i),
+                    source=NonSerializableSetGetItemSource(
+                        self.source, i, is_exact_set=type(value) is set
+                    ),
                     tx=self.tx,
                 )
                 for i, v in enumerate(L)
             ]
-            result = set_var_cls(items, source=self.source)
+            result = set_var_cls(
+                items,
+                source=self.source,
+                _input_set=value if type(value) is set else None,
+            )
             # Value mutation, like the literal-set path through wrap_literal:
             # track_object_existing would give AttributeMutationExisting, which
             # SideEffects.mutation never flags, so add/discard/|= on a

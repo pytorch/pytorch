@@ -10,9 +10,9 @@ This module implements variable tracking for different types of set-like objects
 These classes are responsible for tracking set operations during graph compilation,
 maintaining proper guards for set mutations and element existence checks.
 
-The implementation uses a special HashableTracker wrapper to handle set elements
-while preserving proper aliasing semantics. Sets are modeled internally as
-dictionaries with None values.
+The implementation uses HashableTracker wrappers to preserve element and
+aliasing semantics. Exact mutable sets use native set storage. OrderedSet
+uses dictionary storage to preserve insertion order.
 """
 
 import functools
@@ -24,18 +24,35 @@ from collections.abc import Callable, Collection, Iterable, Iterator
 from contextlib import contextmanager
 from typing import Any, TYPE_CHECKING
 
-from torch._C._dynamo.guards import clone_set_with_keys
+import torch
+from torch._C._dynamo.guards import (
+    clone_set_with_keys,
+    set_peek_pop,
+    set_storage_layout,
+)
 from torch.utils._ordered_set import OrderedSet
 
 from .. import variables
-from ..bytecode_transformation import create_call_function, create_instruction
+from ..bytecode_transformation import (
+    create_call_function,
+    create_call_method,
+    create_instruction,
+)
 from ..exc import raise_observed_exception, raise_type_error
-from ..guards import GuardBuilder, install_guard, strip_local_scope
-from ..source import is_constant_source, is_from_local_source
+from ..guards import (
+    _identity_set_contains,
+    _SCALAR_SET_KEY_TYPE_IDS,
+    _set_has_scalar_keys,
+    GuardBuilder,
+    install_guard,
+    strip_local_scope,
+)
+from ..source import is_constant_source, is_from_local_source, SetPopSource
 from ..utils import (
     _item_debug_repr,
     check_positional,
     cmp_name_to_op_mapping,
+    get_static_address_type,
     istype,
     lazily_unpack,
     no_keywords,
@@ -62,6 +79,7 @@ from .object_protocol import pyanyset_check, pyset_check, repr_guard
 if TYPE_CHECKING:
     from torch._dynamo.codegen import PyCodegen
     from torch._dynamo.symbolic_convert import InstructionTranslatorBase
+    from torch._guards import Source
 
 
 # [Adding a new supported class within the keys of SetVariable]
@@ -71,12 +89,125 @@ if TYPE_CHECKING:
 def set_copy(obj: VariableTracker) -> VariableTracker:
     """Mirrors CPython's internal `set_copy` (Objects/setobject.c).
 
-    Always allocates a fresh set/frozenset with a shallow-copied items dict.
+    Always allocates a fresh set/frozenset from the tracked keys.
     Distinct from the user-visible `.copy()` method, which preserves identity
     for exact frozenset (`frozenset_copy`).  Use this for binary-op scratch
     storage so mutations don't bleed into the input.
     """
-    return obj._new_set(obj.items.keys())  # type: ignore[missing-attribute]
+    if type(obj) is SetVariable:
+        return SetVariable._from_native_items(obj.set_items)
+    return obj._new_set(obj.items)  # type: ignore[missing-attribute]
+
+
+def replay_set_methods(target, methods, operands, private):
+    # A copy taken after a mutation starts from the caller's original table.
+    # An ordinary copy here could already have a different iteration order.
+    if private and methods[0][0] != "copy":
+        target = clone_set_with_keys(target, None)
+    for name, indices in methods:
+        if name == "copy":
+            target = target.copy()
+        else:
+            args = (target if i < 0 else operands[i] for i in indices)
+            getattr(target, name)(*args)
+    return target
+
+
+def _builtin_set_key(key):
+    return isinstance(key, ConstantVariable) and type(key.value) in (
+        int,
+        bool,
+        float,
+        complex,
+        str,
+        bytes,
+        type(None),
+    )
+
+
+def _guardable_scalar(key):
+    # Value guards on NaNs don't distinguish shared and distinct objects.
+    return _builtin_set_key(key) and key.value == key.value
+
+
+def _record_set_operation(method):
+    @functools.wraps(method)
+    def wrapped(self, tx, args, kwargs):
+        if type(self) is not SetVariable or self._replay_methods is None:
+            return method(self, tx, args, kwargs)
+        if method.__name__ == "update" and len(args) > 1 and not kwargs:
+            # Preserve earlier operands if a later one raises a caught error.
+            for arg in args:
+                self.update(tx, [arg], {})
+            return ConstantVariable.create(None)
+        if len(args) == 1 and not kwargs:
+            arg = args[0].realize()
+            if method.__name__ == "add" and _guardable_scalar(arg):
+                with self._defer_scalar_layout([self]):
+                    return record(self, tx, args, kwargs)
+            if method.__name__ in ("update", "symmetric_difference_update") and (
+                arg is self
+                or (
+                    type(arg) is SetVariable
+                    and not tx.output.side_effects.is_modified(arg)
+                )
+            ):
+                with self._defer_scalar_layout([self] if arg is self else [self, arg]):
+                    return record(self, tx, args, kwargs)
+        return record(self, tx, args, kwargs)
+
+    def record(self, tx, args, kwargs):
+        history = self._replay_methods
+        operands = []
+        for item in args:
+            if isinstance(item.source, SetPopSource) and item.python_type() is int:
+                # Keep the original runtime integer for the replayed operation.
+                # It may have been generalized to a symbolic graph input.
+                operands.append(item)
+                continue
+            item = item.realize()
+            if item is self:
+                operands.append(None)
+            elif _builtin_set_key(item):
+                operands.append(item)
+            elif (
+                type(item) is SetVariable
+                and item.source
+                and not tx.output.side_effects.is_modified(item)
+                and all(_builtin_set_key(k.vt) for k in item.items)
+            ):
+                operands.append(item)
+            elif type(item) in (variables.ListVariable, variables.TupleVariable):
+                if all(_builtin_set_key(k) for k in item.items):
+                    # Freeze the sequence now. A later mutation may change a list.
+                    operands.append(variables.TupleVariable(list(item.items)))
+                elif method.__name__ == "update" and len(args) == 1:
+                    # A later key can fail to hash. Record each successful
+                    # insertion so a caught error preserves the table order.
+                    for value in item.items:
+                        self.add(tx, [value], {})
+                    return ConstantVariable.create(None)
+                else:
+                    history = None
+                    break
+            else:
+                history = None
+                break
+        if history is not None and any(v is not None for v in operands):
+            # Running user comparisons a second time would duplicate their effects.
+            if not all(_builtin_set_key(k.vt) for k in self.items):
+                history = None
+        previous_size = (
+            len(self.items) if method.__name__ in ("add", "discard") else None
+        )
+        result = method(self, tx, args, kwargs)
+        if history is not None:
+            self._replay_methods = history
+            if previous_size is None or len(self.items) != previous_size:
+                self._replay_methods += ((method.__name__, tuple(operands)),)
+        return result
+
+    return wrapped
 
 
 @contextmanager
@@ -313,11 +444,16 @@ class BaseSetVariable(VariableTracker):
     iterator_cls: type[DictViewIterator] = SetIterator
 
     _nonvar_fields = {
-        # Same reason as ConstDictVariable.original_items: a construction-time
-        # snapshot read only for still-live keys, so traversing it would make
-        # removed elements look reachable.  Here the mismatch is even wider --
-        # reconstruct emits set_items and never consults original_items at all.
+        # Replay uses the original identities to identify changes. Traversing
+        # this snapshot would make removed elements appear reachable.
         "original_items",
+        # A copy owns its live keys. Its origin may now hold unrelated keys.
+        "_copy_source",
+        "_insertion_order",
+        "_copy_sizes",
+        "_input_set",
+        "_replay_methods",
+        "_input_layout",
         *VariableTracker._nonvar_fields,
     }
 
@@ -329,14 +465,22 @@ class BaseSetVariable(VariableTracker):
                 return VariableTracker.build(tx, f"{name}(...)")
             if not self.items:
                 return VariableTracker.build(tx, f"{name}()")
-            items = ", ".join(tracked_repr(tx, item.vt) for item in self.set_items)
+            # Formatting a member can mutate its set. Take a snapshot in
+            # the live iteration order before invoking user repr methods.
+            snapshot = (
+                list(self.items) if isinstance(self.items, set) else self.set_items
+            )
+            items = ", ".join(tracked_repr(tx, item.vt) for item in snapshot)
         if self.python_type() is set:
             return VariableTracker.build(tx, f"{{{items}}}")
         return VariableTracker.build(tx, f"{name}({{{items}}})")
 
     def __init__(
         self,
-        items: Iterable[VariableTracker | HashableTracker],
+        items: Iterable[VariableTracker | HashableTracker] = (),
+        _input_keys: tuple[VariableTracker, ...] | None = None,
+        _input_set: set[Any] | None = None,
+        _copy_source: "Source | SetVariable | None" = None,
         **kwargs: Any,
     ) -> None:
         # .clone() passes these arguments in kwargs but they're recreated below
@@ -345,29 +489,166 @@ class BaseSetVariable(VariableTracker):
         if "should_reconstruct_all" in kwargs:
             kwargs.pop("should_reconstruct_all")
 
+        kwargs.pop("_replay_methods", None)
+        kwargs.pop("_pending_pop_items", None)
+        kwargs.pop("_pending_update_items", None)
+        kwargs.pop("_input_layout", None)
+        kwargs.pop("_insertion_order", None)
+        kwargs.pop("_copy_sizes", None)
         super().__init__(**kwargs)
+        self.should_reconstruct_all = (
+            not is_from_local_source(self.source) if self.source else True
+        )
+        # Wrapping an existing set or copying it does not hash or compare
+        # the stored keys. Realize aliases now, defer building a lookup table.
+        self._copy_source = _copy_source
+        self._insertion_order: list[HashableTracker] | None = None
+        self._copy_sizes: tuple[int, ...] = ()
+        self._pending_pop_items: set[HashableTracker] | None = None
+        self._pending_update_items: set[HashableTracker] | None = None
+        self._input_layout: (
+            tuple[int, int, tuple[tuple[int, int], ...], tuple[int, ...], int] | None
+        ) = None
+        self._replay_methods: (
+            tuple[tuple[str, tuple[VariableTracker | None, ...]], ...] | None
+        ) = () if _input_set is not None else None
+        self._input_set = _input_set
+        self._input_keys = _input_keys
+        if _input_keys is not None:
+            return
+        if _input_set is not None:
+            keys = []
+            for item, key in zip(items, _input_set, strict=True):
+                if isinstance(item, HashableTracker):
+                    item = item.vt
+                elif id(type(key)) not in _SCALAR_SET_KEY_TYPE_IDS:
+                    item = item.realize()
+                keys.append(item)
+            self._input_keys = tuple(keys)
+            return
 
         # Items can be either VariableTrackers or HashableTrackers (from set ops).
         # For VariableTrackers, realize them to ensure aliasing guards are installed
         # when the same object appears multiple times.
-        hashable_items = []
+        hashable_items: list[HashableTracker] = []
         for item in items:
             if isinstance(item, HashableTracker):
                 # Already a HashableTracker from a set operation
                 hashable_items.append(item)
             else:
                 # VariableTracker - realize to install guards, then wrap
-                # pyrefly: ignore [bad-argument-type]
-                hashable_items.append(HashableTracker(item.realize()))
-        # Internal representation as dict allows for simple integration with
-        # OrderedSet, notably polyfills. Using set moves complexity to OrderedSet
-        self.items = dict.fromkeys(hashable_items, BaseSetVariable._default_value())
-        self.should_reconstruct_all = (
-            not is_from_local_source(self.source) if self.source else True
+                vt = item.realize()
+                hashable_items.append(
+                    _set_key(vt) if type(self) is SetVariable else HashableTracker(vt)
+                )
+        if type(self) is SetVariable:
+            self.items = set(hashable_items)
+            self.original_items: Collection[HashableTracker] = ()
+            # For local BUILD_SET, retain insertion order separately from
+            # the table. A tensor's hash depends on its runtime identity.
+            if len(hashable_items) != len(self.items):
+                live = {id(k): k for k in self.items}
+                hashable_items = [
+                    k for k in hashable_items if live.pop(id(k), None) is not None
+                ]
+            self._insertion_order = hashable_items
+        else:
+            self.items = dict.fromkeys(hashable_items, self._default_value())
+            self.original_items = dict.fromkeys(hashable_items, self._default_value())
+
+    def _guard_pop_position(self) -> None:
+        if self.source and self._input_layout is not None:
+            # A mutation can uncover a slot before the first original member.
+            pure_pop = self._replay_methods is not None and all(
+                name == "pop" for name, _ in self._replay_methods
+            )
+            _, finger, _, _, pop_slot = self._input_layout
+            expected = ("pop", pop_slot) if pure_pop else ("finger", finger)
+            install_guard(
+                self.make_guard(
+                    functools.partial(
+                        GuardBuilder.SET_STORAGE_LAYOUT, expected=expected
+                    )
+                )
+            )
+
+    @staticmethod
+    @contextmanager
+    def _defer_scalar_layout(inputs):
+        # Replaying an update uses the caller's actual table. Its size depends
+        # only on the guarded scalar keys, even if there are holes.
+        for var in inputs:
+            if var._pending_update_items is None and not (
+                var.source
+                and var._input_keys is not None
+                and all(_guardable_scalar(k.realize()) for k in var._input_keys)
+            ):
+                yield
+                return
+        for var in inputs:
+            if var._pending_update_items is None:
+                var._pending_update_items = var._materialize_input()
+        try:
+            for var in inputs:
+                var.items = var._pending_update_items
+            yield
+        finally:
+            for var in inputs:
+                var.__dict__.pop("items", None)
+
+    @functools.cached_property
+    def items(self) -> dict[HashableTracker, VariableTracker] | set[HashableTracker]:
+        if self._pending_pop_items is not None:
+            self._guard_pop_position()
+            items, self._pending_pop_items = self._pending_pop_items, None
+        elif self._pending_update_items is not None:
+            items, self._pending_update_items = self._pending_update_items, None
+            # A later observation of the table also depends on the original
+            # layout of each operand, even if that operand has since changed.
+            for _, operands in self._replay_methods or ():
+                for operand in operands:
+                    if type(operand) is SetVariable:
+                        operand._guard_input_layout()
+        else:
+            items = self._materialize_input()
+        self._guard_input_layout()
+        return items
+
+    def _guard_input_layout(self) -> None:
+        source = self.source or self._copy_source
+        if (
+            self._input_layout is None
+            or source is None
+            or isinstance(source, SetVariable)
+        ):
+            raise AssertionError("Missing input set layout")
+        mask, _, entries, dummies, _ = self._input_layout
+        install_guard(
+            source.make_guard(
+                functools.partial(
+                    GuardBuilder.SET_STORAGE_LAYOUT, expected=(mask, entries, dummies)
+                )
+            )
         )
-        self.original_items = dict.fromkeys(
-            hashable_items, BaseSetVariable._default_value()
+
+    def _materialize_input(self) -> set[HashableTracker]:
+        if self._input_keys is None or self._input_set is None:
+            raise AssertionError("Missing input set")
+        self._input_layout = set_storage_layout(self._input_set)
+        _, _, entries, _, _ = self._input_layout
+        # A hash miss still depends on whether a tensor in a tuple aliases
+        # another input. Realize those keys before checking membership.
+        for key in self._input_keys:
+            if type(key) is variables.TupleVariable:
+                variables.LazyVariableTracker.realize_all(key)
+        self.original_items = tuple(
+            HashableTracker(key, stored_hash=stored_hash)
+            for key, (_, stored_hash) in zip(self._input_keys, entries, strict=True)
         )
+        result = clone_set_with_keys(self._input_set, self.original_items)
+        self._input_keys = None
+        self._input_set = None
+        return result if self.source is not None else result.copy()
 
     @property
     def set_items(self) -> set["HashableTracker"]:
@@ -375,6 +656,53 @@ class BaseSetVariable(VariableTracker):
             return self.items.copy()
         with _copy_unique_keys(self.items):
             return set(self.items)
+
+    def _items_as_dict(self) -> dict["HashableTracker", VariableTracker]:
+        if isinstance(self.items, set):
+            return dict.fromkeys(self.items, self._default_value())
+        return self.items
+
+    def _add_key(self, key: "HashableTracker") -> None:
+        if isinstance(self.items, set):
+            size = len(self.items)
+            self.items.add(key)
+            if self._insertion_order is not None and len(self.items) != size:
+                self._insertion_order.append(key)
+        else:
+            self.items.setdefault(key, self._default_value())
+        self._replay_methods = None
+
+    def _update_keys(
+        self, keys: dict["HashableTracker", VariableTracker] | set["HashableTracker"]
+    ) -> None:
+        items = self.items
+        self._replay_methods = None
+        if isinstance(items, set):
+            self._insertion_order = None
+            items.update(keys)
+        elif isinstance(keys, dict):
+            items.update(keys)
+        else:
+            for key in keys:
+                items.setdefault(key, self._default_value())
+
+    def _discard_key(self, key: "HashableTracker") -> None:
+        if isinstance(self.items, set):
+            size = len(self.items)
+            self.items.discard(key)
+            if len(self.items) != size:
+                self._insertion_order = None
+        else:
+            self.items.pop(key, None)
+        self._replay_methods = None
+
+    def _remove_key(self, key: "HashableTracker") -> None:
+        if isinstance(self.items, set):
+            self.items.remove(key)
+            self._insertion_order = None
+        else:
+            self.items.pop(key)
+        self._replay_methods = None
 
     @staticmethod
     def _default_value() -> VariableTracker:
@@ -388,7 +716,23 @@ class BaseSetVariable(VariableTracker):
         # Avoid the base implementation, which probes as_python_constant() and
         # thus rebuilds a real set, re-hashing the elements (wrong for elements
         # with a side-effecting __hash__).  Check element constness directly.
-        return all(k.vt.is_python_constant() for k in self.set_items)
+        if self._input_keys is not None:
+            return all(v.is_python_constant() for v in self._input_keys)
+        return all(k.vt.is_python_constant() for k in self.items)
+
+    def _input_scalar_contains(self, key: VariableTracker) -> bool | None:
+        # Exact scalar keys cannot invoke custom equality. Their table layout
+        # is immaterial, so the membership guard can use the original set.
+        if (
+            self._input_set is not None
+            and self._input_keys is not None
+            and key.source is None
+            and isinstance(key, ConstantVariable)
+            and ConstantVariable.is_base_literal(key.value)
+            and _set_has_scalar_keys(self._input_set)
+        ):
+            return key.value in self._input_set
+        return None
 
     def __contains__(self, vt: VariableTracker) -> bool:
         if not isinstance(vt, VariableTracker):
@@ -398,6 +742,23 @@ class BaseSetVariable(VariableTracker):
         # tx.exn_vt_stack as a side effect.
         if not is_hashable(vt):
             return False
+        if self.source and self._input_set is not None and self._input_keys is not None:
+            contains = self._input_scalar_contains(vt)
+            if contains is not None:
+                return contains
+            if vt.source and type(vt.realize()) is variables.UserDefinedObjectVariable:
+                contains = _identity_set_contains(self._input_set, vt.value)
+                if contains is not None:
+                    install_guard(
+                        self.make_guard(
+                            functools.partial(
+                                GuardBuilder.IDENTITY_SET_CONTAINS,
+                                key=vt.source,
+                                expected=contains,
+                            )
+                        )
+                    )
+                    return contains
         key = HashableTracker(vt)
         return key in self.items
 
@@ -406,7 +767,22 @@ class BaseSetVariable(VariableTracker):
             self.original_items
         )
 
+    def _has_new_cached_keys(self) -> bool:
+        # Merging into a nonempty set repeats equality on collisions.
+        original = {id(key) for key in self.original_items}
+        return any(
+            key.set_insertion_hash is not None and id(key) not in original
+            for key in self.items
+        )
+
     def should_clear_before_replay(self) -> bool:
+        if type(self) is SetVariable:
+            if self._has_new_cached_keys():
+                return True
+            # Only the identities of the surviving entries matter. A set can
+            # reorder its table even when an operation only appends a new key.
+            live = {id(key) for key in self.items}
+            return any(id(key) not in live for key in self.original_items)
         # The mutation replay calls update() on the original set, which can only
         # append elements, so any other change (a removal, or a reorder for
         # OrderedSet) needs a clear() first. Compare by identity because
@@ -423,8 +799,6 @@ class BaseSetVariable(VariableTracker):
         return [x.vt for x in self.items]
 
     def clone(self, **kwargs: Any) -> VariableTracker:
-        from torch._dynamo.variables.base import AttributeMutationNew, ValueMutationNew
-
         if isinstance(
             kwargs.get("mutation_type"), (ValueMutationNew, AttributeMutationNew)
         ):
@@ -433,26 +807,28 @@ class BaseSetVariable(VariableTracker):
 
     def install_set_contains_guard(
         self, tx: "InstructionTranslatorBase", args: list[VariableTracker]
-    ) -> None:
-        if not self.source:
-            return
+    ) -> bool | None:
+        if not self.source or tx.output.side_effects.is_modified(self):
+            return None
 
-        if tx.output.side_effects.is_modified(self):
-            return
+        key = args[0]
+        if key.source is not None or not key.is_python_constant():
+            return None
 
-        contains = args[0] in self
-        if args[0].source is None and args[0].is_python_constant():
-            guard_fn = (
-                type(self).CONTAINS_GUARD if contains else type(self).NOT_CONTAINS_GUARD
-            )
-            install_guard(
-                self.make_guard(
-                    functools.partial(
-                        guard_fn,
-                        key=args[0].as_python_constant(),
-                    )
-                )
-            )
+        if type(self) is SetVariable:
+            contains = self._input_scalar_contains(key)
+            if contains is None:
+                return None
+            install_guard(self.make_guard(GuardBuilder.SET_SCALAR_KEYS))
+        else:
+            contains = key in self
+        guard_fn = (
+            type(self).CONTAINS_GUARD if contains else type(self).NOT_CONTAINS_GUARD
+        )
+        install_guard(
+            self.make_guard(functools.partial(guard_fn, key=key.as_python_constant()))
+        )
+        return contains if type(self) is SetVariable else None
 
     def _fast_set_method(
         self,
@@ -530,10 +906,9 @@ class BaseSetVariable(VariableTracker):
         # OrderedSet.
         return type(self)(list(items), mutation_type=ValueMutationNew())
 
-    def sq_contains_impl(
+    def _lookup_key(
         self, tx: "InstructionTranslatorBase", item: VariableTracker
     ) -> VariableTracker:
-        # ref: https://github.com/python/cpython/blob/v3.13.0/Objects/setobject.c#L2131-L2149
         if not is_hashable(item):
             # Mirror CPython's set_contains: if hashing fails with TypeError due to
             # an unhashable set, coerce the key to frozenset and retry.
@@ -545,8 +920,54 @@ class BaseSetVariable(VariableTracker):
             # container types, set allows membership testing with a set key, even
             # though it is not hashable.
             item = FrozensetVariable(item.items)  # type: ignore[missing-attribute]
-        self.install_set_contains_guard(tx, [item])
-        contains = item in self
+        return item
+
+    @staticmethod
+    def _can_guard_key(tx: "InstructionTranslatorBase", key: VariableTracker) -> bool:
+        key = key.realize()
+        if type(key) is variables.TupleVariable:
+            return all(BaseSetVariable._can_guard_key(tx, v) for v in key.items)
+        if type(key) is variables.TensorVariable:
+            node = key.graph_input_node(tx)
+            if node is None:
+                return False
+            value = tx.output.example_value_from_input_node(node)
+            if (
+                type(value) is not torch.Tensor
+                and type(value) is not torch.nn.Parameter
+            ):
+                return False
+            if node.op == "get_attr":
+                if key.source is None or get_static_address_type(value) != "guarded":
+                    return False
+                tx.output.tensor_key_sources.add(key.source)
+                return True
+            arg = node.meta.get("grapharg")
+            return arg is not None and arg.source is not None
+        if isinstance(key, variables.SymNodeVariable):
+            return key.python_type() is int
+        return _guardable_scalar(key)
+
+    def sq_contains_impl(
+        self, tx: "InstructionTranslatorBase", item: VariableTracker
+    ) -> VariableTracker:
+        item = self._lookup_key(tx, item)
+        contains = self.install_set_contains_guard(tx, [item])
+        # Tuple membership depends on input aliases and values. Guarding the
+        # table as well would specialize on every fresh tensor's hash.
+        if (
+            contains is None
+            and self.source
+            and self._input_keys is not None
+            and type(item.realize()) is variables.TupleVariable
+            and self._can_guard_key(tx, item)
+            and all(self._can_guard_key(tx, k) for k in self._input_keys)
+        ):
+            contains = HashableTracker(item) in {
+                HashableTracker(k) for k in self._input_keys
+            }
+        if contains is None:
+            contains = item in self
         return VariableTracker.build(tx, contains)
 
     def _try_fast_set_method(
@@ -611,6 +1032,18 @@ class BaseSetVariable(VariableTracker):
         args: list[VariableTracker],
         kwargs: dict[str, VariableTracker],
     ) -> VariableTracker:
+        if type(self) is SetVariable and (
+            not args or (len(args) == 1 and args[0].realize() is self)
+        ):
+            return self.copy(tx, [], {})
+        if isinstance(self.items, set) or (
+            args and pyanyset_check(self) and all(pyanyset_check(arg) for arg in args)
+        ):
+            items = self._native_intersection(tx, args)
+            if type(self) is SetVariable:
+                return SetVariable._from_native_items(items)
+            return self._new_set(items)
+
         fast = self._try_fast_set_method(tx, "intersection", args, kwargs)
         if fast is not None:
             return fast
@@ -626,10 +1059,22 @@ class BaseSetVariable(VariableTracker):
         args: list[VariableTracker],
         kwargs: dict[str, VariableTracker],
     ) -> VariableTracker:
+        if type(self) is SetVariable and (
+            not args or (len(args) == 1 and args[0].realize() is self)
+        ):
+            return self.copy(tx, [], {})
+        if isinstance(self.items, set):
+            result_items = self.items.copy()
+            for other in args:
+                if other is self:
+                    continue
+                result_items.update(self._iter_operand_keys(tx, other, "union"))
+            return SetVariable._from_native_items(result_items)
+
         fast = self._try_fast_set_method(tx, "union", args, kwargs)
         if fast is not None:
             return fast
-        out_items = dict(self.items)
+        out_items = self._items_as_dict().copy()
         for other in args:
             for key in self._operand_keys(tx, other):
                 out_items.setdefault(key, BaseSetVariable._default_value())
@@ -641,10 +1086,23 @@ class BaseSetVariable(VariableTracker):
         args: list[VariableTracker],
         kwargs: dict[str, VariableTracker],
     ) -> VariableTracker:
+        # Non-set empty sequences only copy the input and consume no keys.
+        if type(self) is SetVariable and all(
+            istype(
+                seq := arg.realize(), (variables.ListVariable, variables.TupleVariable)
+            )
+            and not seq.items
+            for arg in args
+        ):
+            return self.copy(tx, [], {})
+        if isinstance(self.items, set):
+            operands = (self._iter_operand_keys(tx, arg, "difference") for arg in args)
+            return SetVariable._from_native_items(self.items.difference(*operands))
+
         fast = self._try_fast_set_method(tx, "difference", args, kwargs)
         if fast is not None:
             return fast
-        out_items = dict(self.items)
+        out_items = self.items.copy()
         for other in args:
             for key in self._operand_keys(tx, other):
                 out_items.pop(key, None)
@@ -656,13 +1114,26 @@ class BaseSetVariable(VariableTracker):
         args: list[VariableTracker],
         kwargs: dict[str, VariableTracker],
     ) -> VariableTracker:
+        if isinstance(self.items, set):
+            other = self._iter_operand_keys(tx, args[0], "symmetric_difference")
+            return SetVariable._from_native_items(
+                self.items.symmetric_difference(other)
+            )
+        operand = args[0].realize()
+        if type(self) is FrozensetVariable and type(operand) is SetVariable:
+            # CPython starts with the right operand's copy. Iterate the
+            # frozen keys in place, as rebuilding them can change their order.
+            result = operand.set_items
+            result.symmetric_difference_update(self.items)
+            return self._new_set(result)
+
         fast = self._try_fast_set_method(tx, "symmetric_difference", args, kwargs)
         if fast is not None:
             return fast
         other = dict.fromkeys(
             self._operand_keys(tx, args[0]), BaseSetVariable._default_value()
         )
-        out_items = {k: v for k, v in self.items.items() if k not in other}
+        out_items = {k: v for k, v in self._items_as_dict().items() if k not in other}
         out_items.update({k: v for k, v in other.items() if k not in self.items})
         return self._new_set(out_items)
 
@@ -696,7 +1167,25 @@ class BaseSetVariable(VariableTracker):
         args: list[VariableTracker],
         kwargs: dict[str, VariableTracker],
     ) -> VariableTracker:
-        return set_copy(self)
+        if self._input_keys is not None:
+            result = SetVariable(
+                mutation_type=ValueMutationNew(),
+                _input_keys=self._input_keys,
+                _input_set=self._input_set,
+                _copy_source=self._copy_source or self.source,
+            )
+        else:
+            result = set_copy(self)
+        if type(self) is SetVariable and isinstance(result, SetVariable):
+            result._copy_source = self._copy_source or self.source or self
+            if self._insertion_order is not None:
+                result._insertion_order = self._insertion_order.copy()
+                result._copy_sizes = (*self._copy_sizes, len(self.items))
+            if self._input_keys is None:
+                result.original_items = self.original_items
+            if self._replay_methods is not None:
+                result._replay_methods = (*self._replay_methods, ("copy", ()))
+        return result
 
     def getitem_const(
         self, tx: "InstructionTranslatorBase", arg: VariableTracker
@@ -723,7 +1212,7 @@ class BaseSetVariable(VariableTracker):
         result = set_copy(self_)
         if self_ is other_:
             return result
-        result.items.update(other_.items)  # type: ignore[missing-attribute]
+        result._update_keys(other_.items)  # type: ignore[missing-attribute]
         return result
 
     def nb_subtract_impl(
@@ -738,9 +1227,11 @@ class BaseSetVariable(VariableTracker):
         if not pyanyset_check(self_) or not pyanyset_check(other_):
             return ConstantVariable.create(NotImplemented)
 
+        if isinstance(self_.items, set):
+            return BaseSetVariable.difference(self_, tx, [other_], {})
         result = set_copy(self_)
-        for k in list(other_.items.keys()):  # type: ignore[missing-attribute]
-            result.items.pop(k, None)  # type: ignore[missing-attribute]
+        for k in list(other_.items):  # type: ignore[missing-attribute]
+            result._discard_key(k)  # type: ignore[missing-attribute]
         return result
 
     def nb_and_impl(
@@ -774,7 +1265,12 @@ class BaseSetVariable(VariableTracker):
         return BaseSetVariable.symmetric_difference(self_, tx, [other_], {})
 
     def sq_length_impl(self, tx: "InstructionTranslatorBase") -> VariableTracker:
-        return VariableTracker.build(tx, len(self.set_items))
+        if self._pending_pop_items is not None:
+            return VariableTracker.build(tx, len(self._pending_pop_items))
+        if self._pending_update_items is not None:
+            return VariableTracker.build(tx, len(self._pending_update_items))
+        items = self._input_keys if self._input_keys is not None else self.items
+        return VariableTracker.build(tx, len(items))
 
     def tp_richcompare_impl(
         self,
@@ -839,7 +1335,42 @@ class SetVariable(BaseSetVariable):  # noqa: RVT001
     # PySet_Type: https://github.com/python/cpython/blob/v3.13.0/Objects/setobject.c#L2436
     _cpython_type = set
 
+    def reduce_ex(
+        self,
+        tx: "InstructionTranslatorBase",
+        args: list[VariableTracker],
+        kwargs: dict[str, VariableTracker],
+    ) -> VariableTracker | None:
+        if type(self) is not SetVariable or not isinstance(args[0], ConstantVariable):
+            return None
+        # Let CPython validate the protocol. Use the tracked members in the
+        # reduction so deepcopy can handle symbolic integers and shared keys.
+        try:
+            constructor, _, state = set().__reduce_ex__(args[0].value)
+        except (TypeError, OverflowError) as exc:
+            raise_observed_exception(type(exc), tx, args=list(exc.args))
+        members = variables.ListVariable(
+            self.unpack_var_sequence(tx), mutation_type=ValueMutationNew()
+        )
+        return variables.TupleVariable(
+            [
+                VariableTracker.build(tx, constructor),
+                variables.TupleVariable([members]),
+                VariableTracker.build(tx, state),
+            ]
+        )
+
+    @classmethod
+    def _from_native_items(cls, items: set[HashableTracker]) -> "SetVariable":
+        # Take ownership of a fresh set without reinserting its stored keys.
+        result = cls((), mutation_type=ValueMutationNew())
+        result.items = items
+        result._insertion_order = None
+        return result
+
     def debug_repr(self) -> str:
+        if self._input_keys is not None:
+            return "{" + ", ".join(map(_item_debug_repr, self._input_keys)) + "}"
         if not self.items:
             return "set()"
         else:
@@ -854,6 +1385,14 @@ class SetVariable(BaseSetVariable):  # noqa: RVT001
         return set
 
     def as_python_constant(self) -> Any:
+        # Inspecting a closure (e.g. a torch.cond branch) can probe for a
+        # constant even when its body only reads len(s). Convert the guarded
+        # input keys directly, without specializing on the table layout.
+        if self.source and self._input_keys is not None:
+            if self._input_set is not None and _set_has_scalar_keys(self._input_set):
+                return {k.as_python_constant() for k in self._input_keys}
+            if not self.is_python_constant():
+                return super().as_python_constant()
         return {k.vt.as_python_constant() for k in self.set_items}
 
     def tp_new_impl(
@@ -875,9 +1414,213 @@ class SetVariable(BaseSetVariable):  # noqa: RVT001
             self, args[0], [], tx=tx
         )
 
+    def _inplace_removals(self) -> tuple[list[HashableTracker], int | None] | None:
+        if self._input_layout is None or not self.source:
+            return None
+        mask, finger, entries, dummies, _ = self._input_layout
+        items = self.items
+        if not isinstance(items, set):
+            return None
+        final_mask, final_finger, live_entries, final_dummies, _ = set_storage_layout(
+            items
+        )
+        if mask != final_mask:
+            return None
+        original = {
+            slot: key
+            for (slot, _), key in zip(entries, self.original_items, strict=True)
+        }
+        for (slot, stored_hash), key in zip(live_entries, items, strict=True):
+            old = original.pop(slot, None)
+            if old is None or old.vt is not key.vt or hash(old) != stored_hash:
+                return None
+        if set(final_dummies) != set(dummies).union(original):
+            return None
+        return list(original.values()), final_finger if finger != final_finger else None
+
+    def guard_distinct_inputs(self, side_effects) -> None:
+        # A mutation visible through a second input can change even len(s).
+        # An alias present at trace time already has a DUPLICATE_INPUT guard.
+        for other in side_effects.id_to_variable.values():
+            if type(other) is SetVariable and other is not self and other.source:
+                install_guard(
+                    self.make_guard(
+                        functools.partial(
+                            GuardBuilder.DISTINCT_SET_INPUTS, other=other.source
+                        )
+                    )
+                )
+
+    def _set_replay_call(self, cg: "PyCodegen", origin: "Source", *, private: bool):
+        methods: list[tuple[str, tuple[int, ...]]] = []
+        operands: list[VariableTracker] = []
+        if self._replay_methods is None:
+            raise AssertionError("set operations are unavailable for replay")
+        for method, args in self._replay_methods:
+            indices = []
+            for arg in args:
+                if arg is None:
+                    indices.append(-1)  # An operation on the set itself.
+                else:
+                    indices.append(len(operands))
+                    operands.append(arg)
+            methods.append((method, tuple(indices)))
+        cg.add_push_null(lambda: cg.load_import_from(__name__, "replay_set_methods"))
+        cg(origin)
+        cg.append_output(cg.create_load_const(tuple(methods)))
+        for arg in operands:
+            if type(arg) is SetVariable and cg.tx.output.side_effects.is_modified(arg):
+                # Prepare operands before replay mutates any of the input sets.
+                cg.add_push_null(
+                    lambda: cg.load_import_from(
+                        "torch._C._dynamo.guards", "clone_set_with_keys"
+                    )
+                )
+                cg(arg.source)
+                cg.append_output(cg.create_load_const(None))
+                cg.extend_output(create_call_function(2, False))
+            else:
+                cg(arg)
+        cg.append_output(create_instruction("BUILD_TUPLE", arg=len(operands)))
+        cg.append_output(cg.create_load_const(private))
+        return create_call_function(4, False)
+
     def reconstruct(self, codegen: "PyCodegen") -> None:
-        codegen.foreach([x.vt for x in self.set_items])
-        codegen.append_output(create_instruction("BUILD_SET", arg=len(self.set_items)))
+        origin = self._copy_source or (
+            self.source if type(self) is SetVariable else None
+        )
+        if (
+            origin is not None
+            and self._input_keys is None
+            and self._has_new_cached_keys()
+        ):
+            origin = None
+        if isinstance(origin, SetVariable):
+            if {id(k) for k in self.items} == {id(k) for k in origin.items}:
+                codegen(origin)
+                codegen.load_method("copy")
+                codegen.extend_output(create_call_method(0))
+                return
+        elif origin is not None:
+            if self._copy_source is not None and self._replay_methods:
+                if self._replay_methods == (("copy", ()),):
+                    codegen(origin)
+                    codegen.load_method("copy")
+                    codegen.extend_output(create_call_method(0))
+                else:
+                    codegen.extend_output(
+                        self._set_replay_call(codegen, origin, private=True)
+                    )
+                return
+            removed: list[HashableTracker] = []
+            added: list[HashableTracker] = []
+            if self._input_keys is None:
+                original = {id(k) for k in self.original_items}
+                live = {id(k) for k in self.items}
+                removed = [k for k in self.original_items if id(k) not in live]
+                added = [k for k in self.items if id(k) not in original]
+            if removed:
+                # Reuse original members' cached hashes without invoking user code.
+                codegen.add_push_null(
+                    lambda: codegen.load_import_from(
+                        "torch._C._dynamo.guards", "remove_set_members"
+                    )
+                )
+                codegen(origin)
+                codegen.load_method("copy")
+                codegen.extend_output(create_call_method(0))
+                codegen.foreach(k.vt for k in removed)
+                codegen.append_output(
+                    create_instruction("BUILD_TUPLE", arg=len(removed))
+                )
+                codegen.extend_output(create_call_function(2, False))
+            elif self._copy_source is not None:
+                codegen(origin)
+                codegen.load_method("copy")
+                codegen.extend_output(create_call_method(0))
+            else:
+                codegen.append_output(create_instruction("BUILD_SET", arg=0))
+            if _needs_set_layout(codegen, added):
+                raise NotImplementedError("set addition needs pending key state")
+            for key in added:
+                self._reconstruct_key(codegen, key)
+                codegen.append_output(create_instruction("SET_ADD", arg=1))
+            return
+
+        items = self.items if isinstance(self.items, set) else self.set_items
+        preserve = _needs_set_layout(codegen, items)
+        dynamic = any(k._hash_is_identity for k in items)
+        keys: Collection[HashableTracker] = items
+        copy_sizes: tuple[int, ...] = ()
+        if (
+            dynamic
+            and self._insertion_order is not None
+            and len(items) == len(self._insertion_order)
+            and {id(k) for k in items} == {id(k) for k in self._insertion_order}
+        ):
+            keys = self._insertion_order
+            copy_sizes = self._copy_sizes
+            preserve = preserve or bool(copy_sizes)
+        slots = ()
+        if not dynamic and type(self) is SetVariable:
+            # Rebuilding in iteration order can swap colliding keys or lose
+            # the pop cursor even when iteration still looks identical.
+            slots = tuple(_SetSlot(hash(key)) for key in items)
+            if not preserve:
+                rebuilt = set(slots)
+                preserve = tuple(rebuilt) != slots or set_storage_layout(
+                    rebuilt
+                ) != set_storage_layout(items)
+        if preserve:
+            if type(self) is not SetVariable:
+                raise NotImplementedError("cannot clone a non-builtin set")
+            if dynamic:
+                codegen.add_push_null(
+                    lambda: codegen.load_import_from(
+                        __name__, "_rebuild_set_with_runtime_hashes"
+                    )
+                )
+                nargs = 1
+            else:
+                template = clone_set_with_keys(items, slots)
+                name = codegen.tx.output.install_global("__set_layout", template)
+                codegen.add_push_null(
+                    lambda: codegen.load_import_from(
+                        "torch._C._dynamo.guards", "clone_set_with_keys"
+                    )
+                )
+                codegen.append_output(codegen.create_load_global(name, add=True))
+                nargs = 2
+            for key in keys:
+                self._reconstruct_key(codegen, key)
+            codegen.append_output(create_instruction("BUILD_TUPLE", arg=len(keys)))
+            if dynamic or any(k.set_insertion_hash is not None for k in items):
+                hashes = tuple(k.set_insertion_hash for k in keys)
+                codegen.append_output(codegen.create_load_const(hashes))
+                nargs += 1
+            if dynamic:
+                codegen.append_output(codegen.create_load_const(copy_sizes))
+                nargs += 1
+            codegen.extend_output(create_call_function(nargs, False))
+        else:
+            for key in keys:
+                self._reconstruct_key(codegen, key)
+            codegen.append_output(create_instruction("BUILD_SET", arg=len(keys)))
+
+    @staticmethod
+    def _reconstruct_key(codegen: "PyCodegen", key: HashableTracker) -> None:
+        # BUILD_SET precedes mutation replay. Initialize ordinary fields at
+        # their insertion values without calling a custom setter twice.
+        if key.set_key_fields is not None:
+            for name, value in key.set_key_fields.items():
+                codegen(value)
+                codegen(key.vt)
+                codegen.store_attr(name)
+        elif isinstance(key.vt, (variables.TupleVariable, FrozensetVariable)):
+            VariableTracker.visit(_check_set_key_reconstruction, key.vt)
+        else:
+            _check_set_key_reconstruction(key.vt)
+        codegen(key.vt)
 
     def is_hashable(self) -> bool:
         return False
@@ -887,15 +1630,15 @@ class SetVariable(BaseSetVariable):  # noqa: RVT001
 
         raise_type_error(tx, f"unhashable type: '{self.python_type_name()}'")
 
+    @_record_set_operation
     def add(
         self,
         tx: "InstructionTranslatorBase",
         args: list[VariableTracker],
         kwargs: dict[str, VariableTracker],
     ) -> VariableTracker:
-        # Convert add to __setitem__ with None value
         tx.output.side_effects.mutation(self)
-        self.items[HashableTracker(args[0])] = BaseSetVariable._default_value()
+        self._add_key(_set_key(args[0]))
         return ConstantVariable.create(None)
 
     def pop(
@@ -903,31 +1646,102 @@ class SetVariable(BaseSetVariable):  # noqa: RVT001
         tx: "InstructionTranslatorBase",
         args: list[VariableTracker],
         kwargs: dict[str, VariableTracker],
+        *,
+        discard_result: bool = False,
     ) -> VariableTracker:
+        sourced_result = None
+        if (
+            not discard_result
+            and self.source
+            and self._input_set
+            and self._replay_methods == ()
+        ):
+            value = set_peek_pop(self._input_set)
+            if type(value) in (int, tuple):
+                # Read the selected key from the caller before replay. A tuple
+                # can contain a different tensor on every invocation.
+                sourced_result = VariableTracker.build(
+                    tx, value, source=SetPopSource(self.source)
+                )
+        defer_layout = (
+            (discard_result or sourced_result is not None)
+            and self._replay_methods is not None
+            and self.source is not None
+        )
+        if defer_layout and self._pending_pop_items is not None:
+            items = self._pending_pop_items
+        elif defer_layout and self._input_set:
+            items = self._materialize_input()
+        else:
+            items = self.items
+        if isinstance(items, set):
+            if not items:
+                raise_observed_exception(KeyError, tx, args=["pop from an empty set"])
+            if defer_layout:
+                # Replay uses the actual cursor. Observing the survivors still
+                # needs the trace-time identity of the removed member.
+                self._pending_pop_items = items
+                self.__dict__.pop("items", None)
+            else:
+                self._guard_pop_position()
+            tx.output.side_effects.mutation(self)
+            if self._replay_methods is not None:
+                self._replay_methods += (("pop", ()),)
+            self._insertion_order = None
+            popped = items.pop().vt
+            return sourced_result if sourced_result is not None else popped
+
         try:
             key = self.set_items.pop()
         except KeyError as e:
             raise_observed_exception(KeyError, tx, args=list(e.args))
         tx.output.side_effects.mutation(self)
         # Reuse the selected key's cached hash for deletion.
-        self.items.pop(key)
+        items.pop(key)
         return key.vt
 
+    @_record_set_operation
     def intersection_update(
         self,
         tx: "InstructionTranslatorBase",
         args: list[VariableTracker],
         kwargs: dict[str, VariableTracker],
     ) -> VariableTracker:
-        kept = dict(self.items)
-        for other in args:
-            other_keys = set(self._operand_keys(tx, other))
-            kept = {k: v for k, v in kept.items() if k in other_keys}
+        items = self.items
+        if isinstance(items, set):
+            tx.output.side_effects.mutation(self)
+            if not args or (len(args) == 1 and args[0].realize() is self):
+                items.intersection_update()
+            else:
+                self._replay_methods = None
+                self._insertion_order = None
+                items.intersection_update(
+                    *(
+                        self._iter_operand_keys(tx, arg, "intersection_update")
+                        for arg in args
+                    )
+                )
+            return ConstantVariable.create(None)
+        # Filtering the original keys would keep the wrong object when
+        # intersection selects an equal member from the other operand.
+        if pyset_check(self):
+            kept = self._native_intersection(tx, args)
+        else:
+            kept = dict(self.items)
+            for other in args:
+                other_keys = set(self._operand_keys(tx, other))
+                kept = {k: v for k, v in kept.items() if k in other_keys}
         tx.output.side_effects.mutation(self)
         self.items.clear()
-        self.items.update(kept)
+        if isinstance(self.items, dict) and isinstance(kept, set):
+            # Rebuild the replay mapping without comparing unique keys again.
+            with _copy_unique_keys(kept):
+                self._update_keys(kept)
+        else:
+            self._update_keys(kept)
         return ConstantVariable.create(None)
 
+    @_record_set_operation
     def difference_update(
         self,
         tx: "InstructionTranslatorBase",
@@ -935,27 +1749,44 @@ class SetVariable(BaseSetVariable):  # noqa: RVT001
         kwargs: dict[str, VariableTracker],
     ) -> VariableTracker:
         tx.output.side_effects.mutation(self)
+        if isinstance(self.items, set):
+            self._replay_methods = None
+            self._insertion_order = None
+            self.items.difference_update(
+                *(self._iter_operand_keys(tx, arg, "difference_update") for arg in args)
+            )
+            return ConstantVariable.create(None)
         for other in args:
             for key in self._operand_keys(tx, other):
-                self.items.pop(key, None)
+                self._discard_key(key)
         return ConstantVariable.create(None)
 
+    @_record_set_operation
     def symmetric_difference_update(
         self,
         tx: "InstructionTranslatorBase",
         args: list[VariableTracker],
         kwargs: dict[str, VariableTracker],
     ) -> VariableTracker:
+        if isinstance(self.items, set):
+            tx.output.side_effects.mutation(self)
+            self._replay_methods = None
+            self._insertion_order = None
+            self.items.symmetric_difference_update(
+                self._iter_operand_keys(tx, args[0], "symmetric_difference_update")
+            )
+            return ConstantVariable.create(None)
         other = dict.fromkeys(
             self._operand_keys(tx, args[0]), BaseSetVariable._default_value()
         )
-        new_items = {k: v for k, v in self.items.items() if k not in other}
+        new_items = {k: v for k, v in self._items_as_dict().items() if k not in other}
         new_items.update({k: v for k, v in other.items() if k not in self.items})
         tx.output.side_effects.mutation(self)
         self.items.clear()
-        self.items.update(new_items)
+        self._update_keys(new_items)
         return ConstantVariable.create(None)
 
+    @_record_set_operation
     def update(
         self,
         tx: "InstructionTranslatorBase",
@@ -965,41 +1796,51 @@ class SetVariable(BaseSetVariable):  # noqa: RVT001
         if not self.is_mutable():
             return None
         tx.output.side_effects.mutation(self)
+        if isinstance(self.items, set):
+            for arg in args:
+                keys = self._iter_operand_keys(tx, arg, "update")
+                if not isinstance(keys, (set, dict)):
+                    # General iterables insert one member at a time. Keep
+                    # the native bulk path for sets and dictionaries.
+                    for key in keys:
+                        self._add_key(key)
+                else:
+                    self._replay_methods = None
+                    self._insertion_order = None
+                    self.items.update(keys)
+            return ConstantVariable.create(None)
         for other in args:
             for key in self._operand_keys(tx, other):
-                self.items.setdefault(key, BaseSetVariable._default_value())
+                self._add_key(key)
         return ConstantVariable.create(None)
 
+    @_record_set_operation
     def remove(
         self,
         tx: "InstructionTranslatorBase",
         args: list[VariableTracker],
         kwargs: dict[str, VariableTracker],
     ) -> VariableTracker:
-        # Explicit unbound dispatch
-        if not BaseSetVariable.sq_contains_impl(self, tx, args[0]).as_python_constant():
+        key = HashableTracker(self._lookup_key(tx, args[0]))
+        try:
+            self._remove_key(key)
+        except KeyError:
             raise_observed_exception(KeyError, tx, args=[args[0]])
         tx.output.side_effects.mutation(self)
-        # sq_contains validated/normalized args[0]; a set key was coerced to
-        # a frozenset, so pop that same normalized key.
-        key = args[0] if is_hashable(args[0]) else FrozensetVariable(args[0].items)  # type: ignore[missing-attribute]
-        self.items.pop(HashableTracker(key))
         return ConstantVariable.create(None)
 
+    @_record_set_operation
     def discard(
         self,
         tx: "InstructionTranslatorBase",
         args: list[VariableTracker],
         kwargs: dict[str, VariableTracker],
     ) -> VariableTracker:
-        if BaseSetVariable.sq_contains_impl(self, tx, args[0]).as_python_constant():
+        key = HashableTracker(self._lookup_key(tx, args[0]))
+        before = len(self.items)
+        self._discard_key(key)
+        if len(self.items) != before:
             tx.output.side_effects.mutation(self)
-            # sq_contains validated/normalized args[0]; a set key was coerced
-            # to a frozenset, so pop that same normalized key.
-            key = (
-                args[0] if is_hashable(args[0]) else FrozensetVariable(args[0].items)  # type: ignore[missing-attribute]
-            )
-            self.items.pop(HashableTracker(key))
         return ConstantVariable.create(None)
 
     def clear(
@@ -1010,6 +1851,13 @@ class SetVariable(BaseSetVariable):  # noqa: RVT001
     ) -> VariableTracker:
         tx.output.side_effects.mutation(self)
         self.items.clear()
+        if type(self) is SetVariable and not self.source and self._input_set is None:
+            self._insertion_order = []
+            self._copy_sizes = ()
+            if isinstance(self._copy_source, SetVariable):
+                self._copy_source = None
+        if self._replay_methods is not None:
+            self._replay_methods += (("clear", ()),)
         return ConstantVariable.create(None)
 
     def tp_init_impl(
@@ -1020,10 +1868,17 @@ class SetVariable(BaseSetVariable):  # noqa: RVT001
     ) -> VariableTracker:
         from .builtin import SetBuiltinVariable
 
+        if type(self) is SetVariable:
+            no_keywords(tx, "set", kwargs)
+            check_positional(tx, "set", len(args), 0, 1)
+            self.clear(tx, [], {})
+            if args:
+                self.update(tx, args, {})
+            return ConstantVariable.create(None)
         temp_set_vt = SetBuiltinVariable().call_function(tx, args, kwargs)  # noqa: RVT001
         tx.output.side_effects.mutation(self)
         self.items.clear()
-        self.items.update(temp_set_vt.items)  # type: ignore[attr-defined]
+        self._update_keys(temp_set_vt.items)  # type: ignore[attr-defined]
         return ConstantVariable.create(None)
 
     def nb_inplace_or_impl(
@@ -1033,8 +1888,11 @@ class SetVariable(BaseSetVariable):  # noqa: RVT001
         if not pyanyset_check(other):
             return ConstantVariable.create(NotImplemented)
 
+        if type(self) is SetVariable:
+            SetVariable.update(self, tx, [other], {})
+            return self
         tx.output.side_effects.mutation(self)
-        self.items.update(other.items)  # type: ignore[missing-attribute]
+        self._update_keys(other.items)  # type: ignore[missing-attribute]
         return self
 
     def nb_inplace_subtract_impl(
@@ -1044,9 +1902,12 @@ class SetVariable(BaseSetVariable):  # noqa: RVT001
         if not pyanyset_check(other):
             return ConstantVariable.create(NotImplemented)
 
+        if type(self) is SetVariable:
+            SetVariable.difference_update(self, tx, [other], {})
+            return self
         tx.output.side_effects.mutation(self)
-        for k in list(other.items.keys()):  # type: ignore[missing-attribute]
-            self.items.pop(k, None)
+        for k in list(other.items):  # type: ignore[missing-attribute]
+            self._discard_key(k)
         return self
 
     def nb_inplace_and_impl(
@@ -1073,6 +1934,7 @@ class SetVariable(BaseSetVariable):  # noqa: RVT001
 
     tp_methods = {
         "__contains__": Method.from_slot(BaseSetVariable.sq_contains_impl),
+        "__reduce_ex__": Method(reduce_ex),
         "intersection": Method(BaseSetVariable.intersection),
         "union": Method(BaseSetVariable.union),
         "difference": Method(BaseSetVariable.difference),
@@ -1180,7 +2042,9 @@ class OrderedSetVariable(BaseSetVariable):  # noqa: RVT001
         # natively instead of graph-breaking on an unmodeled attribute.
         from .dicts import ConstDictVariable
 
-        return ConstDictVariable(self.items, mutation_type=ValueMutationNew())  # type: ignore[bad-argument-type]
+        return ConstDictVariable(
+            self._items_as_dict(), mutation_type=ValueMutationNew()
+        )  # type: ignore[bad-argument-type]
 
     tp_members = {"_dict": Member(_get_internal_dict, readonly_setter)}
 
@@ -1267,7 +2131,7 @@ class OrderedSetVariable(BaseSetVariable):  # noqa: RVT001
         if not self.items:
             raise_observed_exception(KeyError, tx, args=["pop from an empty set"])
         tx.output.side_effects.mutation(self)
-        key, _ = self.items.popitem()
+        key, _ = self._items_as_dict().popitem()
         return key.vt
 
     # ``reverse`` is deliberately ignored by the |, & and ^ slots: in

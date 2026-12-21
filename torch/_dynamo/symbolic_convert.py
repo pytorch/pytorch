@@ -1574,6 +1574,17 @@ class InstructionTranslatorBase(
             forbidden = callable(inner_fn) and is_forbidden(inner_fn)
         if forbidden:
             raise AssertionError(f"Attempt to trace forbidden callable {fn_vt}")
+        if (
+            isinstance(fn_vt, variables.CallMethodVariable)
+            and fn_vt.method_name == "pop"
+            and type(fn_vt.obj) is variables.SetVariable
+            and not args
+            and not kwargs
+            and self.instruction_pointer is not None
+            and self.next_instruction.opname == "POP_TOP"
+        ):
+            self.push(fn_vt.obj.pop(self, args, kwargs, discard_result=True))
+            return
         self.push(fn.call_function(self, args, kwargs))  # type: ignore[arg-type]
 
     def inline_generator_function(

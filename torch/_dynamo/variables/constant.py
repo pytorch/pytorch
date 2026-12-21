@@ -264,7 +264,11 @@ class ConstantVariable(VariableTracker):
         # Routing for supported collection literals.
         if isinstance(value, set):
             items = [ConstantVariable.create(x) for x in value]
-            return variables.SetVariable(items, **kwargs)  # type: ignore[arg-type]
+            return variables.SetVariable(
+                items,
+                _input_set=value if type(value) is set and source else None,
+                **kwargs,
+            )  # type: ignore[arg-type]
         elif isinstance(value, frozenset):
             items = [ConstantVariable.create(x) for x in value]
             return variables.FrozensetVariable(items, **kwargs)  # type: ignore[arg-type]
