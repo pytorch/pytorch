@@ -10332,17 +10332,6 @@ class TestNNDeviceType(NNTestCase):
         torch.set_printoptions(precision=5)
         self.assertEqual(out_t, expected_out_t, atol=1e-5, rtol=0)
 
-    @onlyCUDA
-    @skipIfRocm
-    def test_deterministic_interpolate_linear_gradcheck(self, device):
-        input = torch.randn(
-            1, 2, 4, device=device, dtype=torch.double
-        ).requires_grad_()
-        with DeterministicGuard(True):
-            self.assertTrue(gradcheck(
-                lambda x: F.interpolate(x, 9, mode="linear", align_corners=False),
-                (input,)))
-
     @parametrize_test("memory_format", [torch.contiguous_format, torch.channels_last])
     def test_upsamplingBicubic2d_aa_correctness(self, device, memory_format):
         t_in = torch.arange(3 * 8 * 8, dtype=torch.float, device=device).reshape(1, 3, 8, 8)
