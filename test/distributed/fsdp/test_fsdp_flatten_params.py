@@ -320,6 +320,8 @@ class TestFlattenParamsCPU(FlattenParamsMixin, TestCase):
 
     def setUp(self):
         super().setUp()
+        if not dist.is_gloo_available():
+            self.skipTest("Gloo is unavailable")
         # FlatParamHandle requires a default process group even on CPU.
         self.store = dist.HashStore()
         dist.init_process_group(backend="gloo", rank=0, world_size=1, store=self.store)
