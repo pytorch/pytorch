@@ -69,30 +69,31 @@ TORCH_API void waitForNcclCompletion(
     std::chrono::milliseconds timeout,
     std::string_view operation);
 
-// Aborts comm and logs, rather than throws, on failure.
-TORCH_API void abortCommIgnoringErrors(
+// Aborts comm and logs, rather than throws, on failure. Returns whether the
+// abort completed.
+TORCH_API bool abortCommIgnoringErrors(
     NcclApi& nccl_api,
     ncclComm_t comm,
     std::chrono::milliseconds timeout,
     std::string_view operation);
 
-TORCH_API void pinAbandonedChildCommSlot(std::shared_ptr<ncclComm_t> slot);
-
+// If an issued split, shrink or grow fails, calls abort_parent(). If that
+// returns false, NCCL may still write child_comm, so it is kept until exit.
 TORCH_API void waitForNcclChildComm(
     NcclApi& nccl_api,
     ncclComm_t parent_comm,
-    ncclComm_t* child_comm,
+    const std::shared_ptr<ncclComm_t>& child_comm,
     ncclResult_t status,
     bool expect_child,
     std::chrono::milliseconds timeout,
     std::string_view operation,
-    std::function<bool()> on_parent_abort = nullptr);
+    const std::function<bool()>& abort_parent);
 
 // A coalescing window's batch result; defined in ProcessGroupNCCLBackend.cpp.
 struct CoalescedBatchResult;
 
 // Custom exception class for better error handling
-class NCCLException : public std::exception {
+class TORCH_API NCCLException : public std::exception {
  public:
   NCCLException(
       NcclApi& api,
@@ -160,6 +161,9 @@ class TORCH_API ProcessGroupNCCL : public ::c10d::Backend {
     return std::string(kBackendName);
   }
   c10::intrusive_ptr<::c10d::Backend::Options> getBackendOptions() override;
+
+  // Callers must serialize this with collective submission and graph replay.
+  void drainWorkBeforeSplit(std::chrono::milliseconds timeout);
 
   c10::intrusive_ptr<::c10d::Work> broadcast(
       std::vector<at::Tensor>& tensors,
@@ -422,7 +426,7 @@ class TORCH_API ProcessGroupNCCL : public ::c10d::Backend {
   // a user-initiated abort()/shutdown() must be survivable, matching
   // ::c10d::ProcessGroupNCCL::abort(). Callers that are handling a
   // watchdog-detected timeout or async error use handleWatchdogFailure().
-  void abortNcclComm();
+  bool abortNcclComm();
   // Applies the cleanup/process-teardown action selected by
   // TORCH_NCCL_ASYNC_ERROR_HANDLING. Reconfigurable communicators are revoked
   // instead, independent of the selected mode.
@@ -797,6 +801,7 @@ class TORCH_API ProcessGroupNCCL : public ::c10d::Backend {
   std::list<std::vector<std::shared_ptr<WorkNCCL::State>>>
       retired_graph_work_refs_;
   std::mutex graph_capture_work_mutex_;
+  std::condition_variable graph_capture_work_cv_;
 
   struct GraphCleanupData {
     ProcessGroupNCCL* comm;

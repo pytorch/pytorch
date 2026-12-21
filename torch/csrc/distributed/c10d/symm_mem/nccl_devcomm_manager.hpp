@@ -4,10 +4,11 @@
 #include <c10/cuda/CUDAGuard.h>
 #ifdef USE_ROCM
 #include <c10/cuda/CUDAGraphsC10Utils.h>
+#include <c10/util/env.h>
 #endif
 #include <c10/util/Exception.h>
 #include <c10/util/Logging.h>
-#include <c10/util/env.h>
+#include <torch/csrc/distributed/c10d/Utils.hpp>
 #include <torch/csrc/distributed/c10d/symm_mem/nccl_dev_cap.hpp>
 #include <atomic>
 #include <chrono>
@@ -144,10 +145,6 @@ class TORCH_API NCCLDevCommManager {
       return wait_cv.wait_for(lock, timeout, [&] {
         return (state.load(std::memory_order_acquire) & ~kRetiringMask) == 0;
       });
-    }
-
-    bool retire_and_drain(std::chrono::milliseconds timeout) {
-      return retire_and_drain_lazy([timeout] { return timeout; });
     }
 
     bool is_live() const noexcept {
@@ -292,24 +289,6 @@ class TORCH_API NCCLDevCommManager {
       return std::nullopt;
     }
     return CommBorrowGuard(std::move(lease));
-  }
-
-  // Check without bumping active borrow count that `(expected_comm,
-  // expected_generation)` is still the live registered comm.
-  bool has_live_comm(
-      const std::string& group_name,
-      ncclComm_t expected_comm,
-      uint64_t expected_generation) {
-    if (expected_comm == nullptr || expected_generation == 0) {
-      return false;
-    }
-    std::lock_guard<std::mutex> lock(mutex_);
-    auto it = comm_registry_.find(group_name);
-    if (it == comm_registry_.end() || it->second == nullptr) {
-      return false;
-    }
-    return it->second->comm == expected_comm &&
-        it->second->generation == expected_generation && it->second->is_live();
   }
 
   // Get a host-side NCCL communicator for a group.
@@ -794,27 +773,8 @@ class TORCH_API NCCLDevCommManager {
 #endif // NCCL_HAS_SYMMEM_DEVICE_SUPPORT
 
   static std::chrono::milliseconds comm_borrow_drain_timeout() {
-    constexpr int64_t kDefaultTimeoutMs = 5000;
-    constexpr int64_t kMaxTimeoutMs = 24LL * 60 * 60 * 1000;
-    auto env =
-        c10::utils::get_env("TORCH_NCCL_COMM_BORROW_DRAIN_TIMEOUT_MILSEC");
-    if (env.has_value() && !env->empty()) {
-      try {
-        size_t pos = 0;
-        int64_t parsed = std::stoll(*env, &pos);
-        if (pos == env->size() && parsed >= 0 && parsed <= kMaxTimeoutMs) {
-          return std::chrono::milliseconds(parsed);
-        }
-      } catch (...) {
-      }
-      static std::atomic<bool> warned{false};
-      if (!warned.exchange(true, std::memory_order_relaxed)) {
-        LOG(WARNING) << "Invalid TORCH_NCCL_COMM_BORROW_DRAIN_TIMEOUT_MILSEC='"
-                     << *env << "' (expected 0.." << kMaxTimeoutMs
-                     << "), falling back to " << kDefaultTimeoutMs << "ms";
-      }
-    }
-    return std::chrono::milliseconds(kDefaultTimeoutMs);
+    return std::chrono::milliseconds(
+        getCvarInt({"TORCH_NCCL_COMM_BORROW_DRAIN_TIMEOUT_MILSEC"}, 5000));
   }
 };
 

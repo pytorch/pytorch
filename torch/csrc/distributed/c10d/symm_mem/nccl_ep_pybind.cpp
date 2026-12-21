@@ -8,7 +8,6 @@
 // never references ncclEp* and torch imports with or without nccl-extensions.
 #include <torch/csrc/distributed/c10d/symm_mem/nccl_ep.hpp>
 #include <torch/csrc/utils/pybind.h>
-#include <torch/csrc/utils/pythoncapi_compat.h>
 
 #include <pybind11/pybind11.h>
 
@@ -130,25 +129,4 @@ PYBIND11_MODULE(_nccl_ep, m) {
       &nccl_ep_borrow_comm_for_testing,
       py::arg("pg").none(false),
       ReleaseGil());
-
-  m.def(
-      "_set_pre_destroy_hook_for_testing",
-      [](std::optional<py::function> fn) {
-        if (!fn.has_value()) {
-          nccl_ep_set_pre_destroy_hook_for_testing(nullptr);
-          return;
-        }
-        auto py_fn = std::shared_ptr<py::function>(
-            new py::function(std::move(*fn)), [](py::function* p) {
-              if (Py_IsInitialized() && !Py_IsFinalizing()) {
-                py::gil_scoped_acquire gil;
-                delete p;
-              }
-            });
-        nccl_ep_set_pre_destroy_hook_for_testing([py_fn = std::move(py_fn)]() {
-          py::gil_scoped_acquire gil;
-          (*py_fn)();
-        });
-      },
-      py::arg("hook") = py::none());
 }

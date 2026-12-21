@@ -388,32 +388,32 @@ void ProcessGroupNCCL::timeoutWatchdog() noexcept {
           std::lock_guard<std::mutex> lock(memory_registration_mutex_);
           comm = nccl_comm_;
         }
+        ncclResult_t asyncErr{};
         if (comm != nullptr) {
-          ncclResult_t asyncErr{};
           NCCL_CHECK(
               nccl_api_,
               comm,
               nccl_api_->commGetAsyncError(comm, &asyncErr),
               "failed to get async error");
-          if (asyncErr != ncclSuccess && asyncErr != ncclInProgress) {
-            comm_state_ = CommState::ERROR;
-            // Detected here rather than through the work queue, so this needs
-            // its own notification; see checkWorkQueue() for why detection and
-            // not just teardown.
-            runAbortHooks();
-            if (!options_c10d_->enable_reconfigure) {
-              TC_LOG(ERROR, this) << "nccl hit async error on rank " << rank_
-                                  << ": " << ncclGetErrorString(asyncErr);
-            } else {
-              // Revoked below by the reconfigurable-mode handler.
-              TC_LOG(ERROR, this)
-                  << "Async error on rank " << rank_ << ": "
-                  << ncclGetErrorString(asyncErr) << " (reconfigurable mode)";
-            }
-            handleWatchdogFailure(
-                std::string("error - nccl hit async error: ") +
-                ncclGetErrorString(asyncErr));
+        }
+        if (asyncErr != ncclSuccess && asyncErr != ncclInProgress) {
+          comm_state_ = CommState::ERROR;
+          // Detected here rather than through the work queue, so this needs its
+          // own notification; see checkWorkQueue() for why detection and not
+          // just teardown.
+          runAbortHooks();
+          if (!options_c10d_->enable_reconfigure) {
+            TC_LOG(ERROR, this) << "nccl hit async error on rank " << rank_
+                                << ": " << ncclGetErrorString(asyncErr);
+          } else {
+            // Revoked below by the reconfigurable-mode handler.
+            TC_LOG(ERROR, this)
+                << "Async error on rank " << rank_ << ": "
+                << ncclGetErrorString(asyncErr) << " (reconfigurable mode)";
           }
+          handleWatchdogFailure(
+              std::string("error - nccl hit async error: ") +
+              ncclGetErrorString(asyncErr));
         }
       }
     }
@@ -542,6 +542,25 @@ void ProcessGroupNCCL::addEphemeralTimeout(
   ephemeral_timeout_active_ += timeout;
 }
 
+void ProcessGroupNCCL::drainWorkBeforeSplit(std::chrono::milliseconds timeout) {
+  TORCH_CHECK_WITH(
+      DistBackendError,
+      !coalescing_batch_,
+      "Cannot split NCCL with an open batch");
+  {
+    std::unique_lock<std::mutex> lock(graph_capture_work_mutex_);
+    TORCH_CHECK_WITH(
+        DistBackendError,
+        graph_capture_work_cv_.wait_for(
+            lock, timeout, [this] { return graph_capture_work_refs_.empty(); }),
+        "Timed out waiting to destroy CUDA graphs using the NCCL parent communicator before splitting");
+  }
+  TORCH_CHECK_WITH(
+      DistBackendError,
+      workq_.waitForPendingWork(timeout),
+      "Timed out draining outstanding NCCL work before split");
+}
+
 void ProcessGroupNCCL::enqueueWork(
     const c10::intrusive_ptr<WorkNCCL>& work,
     cudaStream_t stream) {
@@ -594,6 +613,7 @@ void ProcessGroupNCCL::graphCleanupCallback(void* userData) {
   if (it != comm.graph_capture_work_refs_.end()) {
     comm.retired_graph_work_refs_.emplace_back(std::move(it->second));
     comm.graph_capture_work_refs_.erase(it);
+    comm.graph_capture_work_cv_.notify_all();
   }
 
   // Clean up the cleanup data itself
@@ -705,6 +725,9 @@ ncclComm_t ProcessGroupNCCL::abandonNcclComm() {
     std::lock_guard<std::mutex> lock(memory_registration_mutex_);
     comm = std::exchange(nccl_comm_, nullptr);
     memoryRegistrationHandles_.clear();
+  }
+  if (comm) {
+    workq_.pinPendingInputs();
   }
   reconfigure_uuid_.store(-1, std::memory_order_release);
   detachMemoryHook();
