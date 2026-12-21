@@ -2666,7 +2666,7 @@ def _test_case_device_type(slf) -> str | None:
 
 def xfailOn(
     *device_types: str,
-    msg: str = "",
+    msg: str,
     condition: Callable[[dict[str, Any]], bool] | None = None,
 ):
     """Mark a device-generic test as an expected failure on the given device types.
@@ -2693,6 +2693,8 @@ def xfailOn(
         @dtypes(torch.float, torch.bool)
         def test_bar(self, device, dtype): ...
     """
+    if not device_types:
+        raise ValueError("xfailOn requires at least one device type")
 
     def expected_failure(fn):
         @wraps(fn)
@@ -2715,7 +2717,6 @@ def xfailOn(
 
     if condition is None:
         return expected_failure
-
     return decorateIf(expected_failure, condition)
 
 

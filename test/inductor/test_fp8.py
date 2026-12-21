@@ -2895,6 +2895,7 @@ class TestCvtE8M0Rceil(TestCase):
     utils.is_nvidia_sm100_or_later(),
     "Pre-NVIDIA-SM100 path: uses bit-manipulation fallback",
 )
+@skipIfXpu(msg="https://github.com/intel/torch-xpu-ops/issues/6057")
 class TestE8M0Log2PatternBitManip(TestCase):
     """Tests for the e8m0_rceil_log2 pattern on pre-SM100 hardware.
 
@@ -2904,7 +2905,6 @@ class TestE8M0Log2PatternBitManip(TestCase):
     software log2 near exact powers of 2 (gh-178045).
     """
 
-    @xfailOn(msg="https://github.com/intel/torch-xpu-ops/issues/6057")
     def test_pattern_fires_and_is_correct(self):
         """The log2+ceil pattern should be matched and produce correct uint8."""
         _misc_patterns_init("cuda")
@@ -2924,7 +2924,6 @@ class TestE8M0Log2PatternBitManip(TestCase):
         compiled_result = torch.compile(fn)(inp)
         self.assertEqual(compiled_result, eager_result)
 
-    @xfailOn("xpu", msg="https://github.com/intel/torch-xpu-ops/issues/6057")
     def test_correct_for_values_one_ulp_above_power_of_two(self):
         """Values 1 ULP above a power of 2 must produce the correct (higher) exponent.
 
@@ -2955,7 +2954,6 @@ class TestE8M0Log2PatternBitManip(TestCase):
         compiled_result = torch.compile(fn)(inp)
         self.assertEqual(compiled_result, expected)
 
-    @xfailOn("xpu", msg="https://github.com/intel/torch-xpu-ops/issues/6057")
     def test_regression_gh178045_encoding_correctness(self):
         """Regression for gh-178045: encoding must be correct for inputs near power-of-2.
 
