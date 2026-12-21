@@ -67,7 +67,6 @@ jobs:
             docker_image_tag_prefix: "cpu-s390x"
             build_name: "manywheel-py3_11-cpu-s390x"
             timeout_minutes: 420
-            pytorch_extra_install_requirements: ""
           - desired_python: "3.12"
             desired_cuda: "cpu"
             gpu_arch_version: ""
@@ -76,7 +75,6 @@ jobs:
             docker_image_tag_prefix: "cpu-s390x"
             build_name: "manywheel-py3_12-cpu-s390x"
             timeout_minutes: 420
-            pytorch_extra_install_requirements: ""
           - desired_python: "3.13"
             desired_cuda: "cpu"
             gpu_arch_version: ""
@@ -85,7 +83,6 @@ jobs:
             docker_image_tag_prefix: "cpu-s390x"
             build_name: "manywheel-py3_13-cpu-s390x"
             timeout_minutes: 420
-            pytorch_extra_install_requirements: ""
           - desired_python: "3.14"
             desired_cuda: "cpu"
             gpu_arch_version: ""
@@ -94,7 +91,6 @@ jobs:
             docker_image_tag_prefix: "cpu-s390x"
             build_name: "manywheel-py3_14-cpu-s390x"
             timeout_minutes: 420
-            pytorch_extra_install_requirements: ""
           - desired_python: "3.14t"
             desired_cuda: "cpu"
             gpu_arch_version: ""
@@ -103,7 +99,6 @@ jobs:
             docker_image_tag_prefix: "cpu-s390x"
             build_name: "manywheel-py3_14t-cpu-s390x"
             timeout_minutes: 420
-            pytorch_extra_install_requirements: ""
           - desired_python: "3.15"
             desired_cuda: "cpu"
             gpu_arch_version: ""
@@ -112,7 +107,6 @@ jobs:
             docker_image_tag_prefix: "cpu-s390x"
             build_name: "manywheel-py3_15-cpu-s390x"
             timeout_minutes: 420
-            pytorch_extra_install_requirements: ""
           - desired_python: "3.15t"
             desired_cuda: "cpu"
             gpu_arch_version: ""
@@ -121,7 +115,6 @@ jobs:
             docker_image_tag_prefix: "cpu-s390x"
             build_name: "manywheel-py3_15t-cpu-s390x"
             timeout_minutes: 420
-            pytorch_extra_install_requirements: ""
     with:
       PYTORCH_ROOT: /pytorch
       PACKAGE_TYPE: manywheel
@@ -136,7 +129,6 @@ jobs:
       runs_on: linux.s390x
       use_container_directive: false
       ALPINE_IMAGE: "docker.io/s390x/alpine"
-      PYTORCH_EXTRA_INSTALL_REQUIREMENTS: ${{ matrix.pytorch_extra_install_requirements }}
       timeout-minutes: ${{ matrix.timeout_minutes }}
       build_name: ${{ matrix.build_name }}
       build_environment: linux-s390x-binary-manywheel

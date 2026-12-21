@@ -1,8 +1,7 @@
 """The runtime dependencies a CD wheel declares, per build variant.
 
 tools/metadata/dependencies.py picks them by PYTORCH_BUILD_PROFILE and
-PYTORCH_VARIANT. Until CD uses that path, the lists it yields have to equal the
-ones .github/scripts/generate_binary_build_matrix.py passes today.
+PYTORCH_VARIANT, from the rt-<variant> dependency groups of pyproject.toml.
 """
 
 from __future__ import annotations
@@ -42,24 +41,6 @@ def canon(reqs: list[str]) -> list[str]:
     return sorted(str(Requirement(r)) for r in reqs)
 
 
-def split(reqs: str) -> list[str]:
-    return [r.strip() for r in reqs.split("|") if r.strip()]
-
-
-def legacy(variant: str) -> list[str]:
-    """What the matrix script passes for this variant, all platforms together."""
-    table = matrix.PYTORCH_EXTRA_INSTALL_REQUIREMENTS
-    if variant.startswith("cu"):
-        version = f"{variant[2:4]}.{variant[4:]}"
-        return split(table[version]["linux"]) + split(table[version]["windows"])
-    if variant == "rocmpreview":
-        pin = dependencies._pin("ci_commit_pins/rocm-preview.txt")
-        return [f"{r}=={pin}" for r in split(table[matrix.ROCM_PREVIEW.arch])]
-    if variant.startswith("rocm"):
-        return split(table[variant.removeprefix("rocm")])
-    return split(table[variant])
-
-
 class TestVariantRequirements(unittest.TestCase):
     def requirements(self, variant: str, **env: str) -> list[str]:
         env.setdefault("PYTORCH_ROCM_ARCH", DEVICES)
@@ -70,11 +51,24 @@ class TestVariantRequirements(unittest.TestCase):
         tokens = {matrix.translate_desired_cuda(matrix.arch_type(a), a) for a in archs}
         self.assertEqual(sorted(tokens | {"xpu"}), sorted(PUBLISHED))
 
-    def test_lists_equal_what_cd_passes_today(self) -> None:
+    def test_every_published_variant_has_requirements(self) -> None:
         for variant in PUBLISHED:
             with self.subTest(variant=variant):
                 got = self.requirements(variant)
-                self.assertEqual(canon(got[:-1]), canon(legacy(variant)))
+                self.assertGreater(len(got), 1)
+                self.assertEqual(len(set(canon(got))), len(got))
+
+    def test_groups_cover_every_platform_of_the_variant(self) -> None:
+        for arch in matrix.CUDA_ARCHES:
+            group = matrix.runtime_dependency_group(arch)
+            markers = {str(Requirement(r).marker) for r in group}
+            self.assertTrue(any("Linux" in m for m in markers), arch)
+            self.assertTrue(any("Windows" in m for m in markers), arch)
+
+    def test_rocmpreview_is_the_pin_and_the_devices(self) -> None:
+        pin = dependencies._pin("ci_commit_pins/rocm-preview.txt")
+        got = self.requirements("rocmpreview", PYTORCH_ROCM_ARCH="gfx942;gfx950")
+        self.assertEqual(got[0], f"rocm[libraries,device-gfx942,device-gfx950]=={pin}")
 
     def test_rocmpreview_strict_target_has_no_extra_of_its_own(self) -> None:
         pin = dependencies._pin("ci_commit_pins/rocm-preview.txt")
