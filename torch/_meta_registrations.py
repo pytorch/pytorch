@@ -2519,6 +2519,13 @@ def meta_weight_norm_backward(grad_w, saved_v, saved_g, saved_norms, dim):
     return grad_v, grad_g
 
 
+def _pad_new_empty(input, shape):
+    output = input.new_empty(shape)
+    if device_hint(input) == "mps":
+        return output.to(memory_format=utils.suggest_memory_format(input))
+    return output
+
+
 @register_meta(
     [
         aten.reflection_pad2d_backward.default,
@@ -2558,7 +2565,7 @@ def meta_pad2d_backward(grad_output, self, padding):
         output_h == grad_output.size(dim_h),
         lambda: f"grad_output height unexpected. Expected: {output_h}, Got: {grad_output.size(dim_h)}",
     )
-    return self.new_empty(self.shape)
+    return _pad_new_empty(self, self.shape)
 
 
 def _pad3d_common(input, padding, *, is_reflection):
@@ -2621,9 +2628,9 @@ def _pad3d_common(input, padding, *, is_reflection):
     )
 
     if batch_mode:
-        return input.new_empty((nbatch, nplane, output_d, output_h, output_w))  # type: ignore[possibly-undefined]
+        return _pad_new_empty(input, (nbatch, nplane, output_d, output_h, output_w))  # type: ignore[possibly-undefined]
     else:
-        return input.new_empty((nplane, output_d, output_h, output_w))
+        return _pad_new_empty(input, (nplane, output_d, output_h, output_w))
 
 
 @register_meta(aten.reflection_pad3d)
@@ -2696,7 +2703,7 @@ def meta_pad3d_backward(grad_output, input, padding):
         lambda: f"grad_output depth unexpected. Expected: {output_d}, Got: {grad_output.size(dim_d)}",
     )
 
-    return input.new_empty(input.shape)
+    return _pad_new_empty(input, input.shape)
 
 
 @register_meta(aten._pdist_forward)
