@@ -30,8 +30,12 @@ from ..pattern_matcher import (
     PatternMatcherPass as PatternMatcherPassBase,
     stable_topological_sort,
 )
-from ..utils import is_cpu_device, pass_execution_and_save
-from .group_batch_fusion import group_batch_fusion_passes, PRE_GRAD_FUSIONS
+from ..utils import is_cpu_device, is_strict_cuda_triton, pass_execution_and_save
+from .group_batch_fusion import (
+    _normalize_devices,
+    group_batch_fusion_passes,
+    PRE_GRAD_FUSIONS,
+)
 from .misc_patterns import numpy_compat_normalization
 from .split_cat import PRE_GRAD_PATTERNS
 
@@ -322,15 +326,98 @@ def _resolve_pre_grad_fusion_options(
 
     resolved = {}
     for pass_name, options in fusion_options.items():
-        devices = options.get("devices")
-        if (
-            devices is not None
-            and isinstance(devices, (list, tuple, OrderedSet))
-            and example_device_types.isdisjoint(OrderedSet(devices))
-        ):
+        # Same normalization as the post-grad "devices" filter, so the two
+        # parsers accept the same values.
+        devices = _normalize_devices(options.get("devices"), pass_name)
+        if devices is not None and example_device_types.isdisjoint(devices):
             continue
         resolved[pass_name] = {k: v for k, v in options.items() if k != "devices"}
     return resolved
+
+
+def _preserve_symbolic_strides(gm: torch.fx.GraphModule) -> None:
+    from torch.fx.experimental.symbolic_shapes import free_unbacked_symbols
+    from torch.utils._pytree import tree_leaves
+
+    from .. import inductor_prims
+
+    output = gm.graph.find_nodes(op="output")[0]
+    tensors: dict[torch.fx.Node, torch.Tensor] = {}
+    for node in gm.graph.nodes:
+        value = node.meta.get("example_value", node.meta.get("val"))
+        if isinstance(value, torch.Tensor):
+            tensors[node] = value
+    inputs = [value for node, value in tensors.items() if node.op == "placeholder"]
+    outputs = [
+        tensors[node]
+        for node in tree_leaves(output.args)
+        if isinstance(node, torch.fx.Node) and node in tensors
+    ]
+    owners: list[torch.Tensor] = []
+    for node, value in tensors.items():
+        if node.op in ("placeholder", "output"):
+            continue
+        if (
+            value._is_view()
+            or not is_strict_cuda_triton(value.device)
+            or not free_unbacked_symbols(value.stride())
+        ):
+            continue
+        if not any(torch._C._is_alias_of(value, other) for other in outputs):
+            continue
+        if any(torch._C._is_alias_of(value, other) for other in (*inputs, *owners)):
+            continue
+        with gm.graph.inserting_before(node.next):
+            strides = gm.graph.materialize_symints(tuple(value.stride()))
+            replacement = gm.graph.call_function(
+                inductor_prims.force_stride_order, (node, strides)
+            )
+            replacement.meta["example_value"] = value
+        node.replace_all_uses_with(
+            replacement, delete_user_cb=lambda user: user is not replacement
+        )
+        owners.append(value)
+
+    for node in list(gm.graph.nodes):
+        if not (
+            (node.op == "call_method" and node.target == "stride")
+            or (
+                node.op == "call_function"
+                and node.target
+                in (torch.ops.aten.sym_stride.default, torch.ops.aten.sym_stride.int)
+            )
+        ):
+            continue
+        tensor = node.args[0] if node.args else node.kwargs.get("self")
+        if not isinstance(tensor, torch.fx.Node):
+            continue
+        value = tensor.meta.get("example_value", tensor.meta.get("val"))
+        strides = node.meta.get("example_value", node.meta.get("val"))
+        if not (
+            isinstance(value, torch.Tensor)
+            and is_strict_cuda_triton(value.device)
+            and strides is not None
+            and free_unbacked_symbols(strides)
+        ):
+            continue
+        # Functionalization can densify a data-only mutation's replacement.
+        # Preserve the user's captured stride expressions before that tracing.
+        sequence = isinstance(strides, (tuple, list))
+        values = tuple(strides) if sequence else (strides,)
+        container = list if isinstance(strides, list) else tuple
+        with gm.graph.inserting_before(node):
+            materialized = gm.graph.materialize_symints(values)
+            replacement = (
+                gm.graph.call_function(container, (materialized,))
+                if sequence
+                else materialized[0]
+            )
+        if not isinstance(replacement, torch.fx.Node):
+            raise AssertionError(
+                "Expected a symbolic stride to materialize as an FX node"
+            )
+        node.replace_all_uses_with(replacement)
+        gm.graph.erase_node(node)
 
 
 def pre_grad_passes(
@@ -350,6 +437,7 @@ def pre_grad_passes(
     Consider adding a new pass to post_grad.py or joint_graph.py which
     are after functionalization and normalization.
     """
+    _preserve_symbolic_strides(gm)
     if config.pattern_matcher:
         lazy_init()
         if hasattr(
