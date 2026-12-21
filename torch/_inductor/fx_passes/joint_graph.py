@@ -1265,13 +1265,16 @@ for to_dtype in (False, True):
     )(div_softmax_pattern)
 
 
-# Limits for multi-index scatter_add in deterministic mode: each index adds a where
-# to the kernel, and each output compares itself with every index of its row. Past
-# 2**18 compares per row, the wheres lose to ATen's sorting scatter_add when unfused.
-# TODO: the cost also grows with the row count, which this cap ignores so the choice
-# stays independent of batch size. Picking per graph needs scheduler fusion visibility.
+# Caps for multi-index scatter_add and scatter.src in deterministic mode: each index
+# adds a where to the kernel, and each output compares itself with every index of its
+# row. Past the compare cap, ATen's deterministic sorting scatter wins when unfused.
+# TODO: evaluate unifying _MAX_SCATTER_SRC_COMPARES and _MAX_SCATTER_ADD_COMPARES once
+# both caps are tuned across the same shape grid, and gate per graph once the scheduler
+# has fusion visibility.
 _MAX_SCATTER_INDICES = 8
 _MAX_SCATTER_ADD_COMPARES = 2**18
+_MAX_SCATTER_SRC_INDICES = 16
+_MAX_SCATTER_SRC_COMPARES = 2**17
 
 
 def _fits_max_compares(
@@ -1309,18 +1312,21 @@ def scatter_upon_const_tensor_extra_check(m: Match) -> bool:
 
     max_indices = 1
     max_compares: int | None = None
+    deterministic = config.deterministic_mode_enabled() or config.batch_invariant
     if op is aten.scatter_add.default:
         # Allow k > 1 only for floating-point scatter_add in deterministic or
         # batch_invariant mode (GPU atomics vary sum order; integer/bool adds are
         # already exact in any order).
-        # TODO: rejected multi-index scatter_adds still lower to Inductor's atomics
+        # TODO: rejected multi-index scatters still lower to Inductor's atomics/races
         # under config.deterministic or config.batch_invariant alone:
         # use_scatter_fallback checks only torch.are_deterministic_algorithms_enabled().
         src_ft = m.kwargs["val"].meta["val"]
-        deterministic = config.deterministic_mode_enabled() or config.batch_invariant
         if deterministic and src_ft.is_floating_point():
             max_indices = _MAX_SCATTER_INDICES
             max_compares = _MAX_SCATTER_ADD_COMPARES
+    elif op is aten.scatter.src and deterministic:
+        max_indices = _MAX_SCATTER_SRC_INDICES
+        max_compares = _MAX_SCATTER_SRC_COMPARES
 
     # Checked before the sizes below, so a selector these reject adds no size guard.
     num_indices = selector_ft.size(dim)
@@ -1371,9 +1377,9 @@ def scatter_upon_const_tensor(
     """Rewrite full + scatter into pointwise where ops in joint graph.
 
     Covers single-index scatter ops (plus multi-index floating-point scatter_add
-    in deterministic / batch_invariant mode on GPU):
+    and scatter.src in deterministic / batch_invariant mode on GPU):
         scatter.value(full(c), dim, idx, v) -> where(idx == arange, v, c)
-        scatter.src(full(c), dim, idx, src) -> where(idx == arange, src, c)
+        scatter.src(full(c), dim, idx, src) -> chained where(idx_i == arange, src_i, prev)
         scatter_add(full(c), dim, idx, src) -> c + sum_i where(idx_i == arange, src_i, 0)
 
     TODO: for unfused scatter_add, where can be slower than zeros + scatter_add;
@@ -1413,6 +1419,9 @@ def scatter_upon_const_tensor(
 
         # Gathering selector from positions returns the same values while keeping
         # scatter.src / scatter_add's out-of-bounds error check.
+        # Note: scatter.src keeps int64 positions so the partitioner does not save a
+        # narrowed int32 gather from forward (topk(8) router fwd+bwd on GB300:
+        # 10.9 vs 12.3 us).
         selector = torch.gather(positions.expand(shape), dim, selector)
         if op is aten.scatter_add.default and num_indices > 1:
             # Accumulate from +0.0 and add background only at hit positions, matching
@@ -1426,6 +1435,13 @@ def scatter_upon_const_tensor(
                 acc = acc + torch.where(mask, val.narrow(dim, i, 1), zero)
                 any_hit = any_hit | mask
             return torch.where(any_hit, background + acc, background)
+
+        if op is aten.scatter.src and num_indices > 1:
+            result = background
+            for i in range(num_indices):
+                mask = selector.narrow(dim, i, 1) == positions
+                result = torch.where(mask, val.narrow(dim, i, 1), result)
+            return result
 
         scattered = background + val if op is aten.scatter_add.default else val
         return torch.where(selector == positions, scattered, background)

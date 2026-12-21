@@ -1491,8 +1491,8 @@ developer_warnings = is_fbcode() or is_nightly_or_source
 # Rewrite full(c) + scatter (scatter.value, plus GPU-only scatter.src and
 # scatter_add such as gather backward) into a pointwise where kernel for better
 # fusion and lower peak memory. Deterministic / batch_invariant floating-point
-# scatter_add also rewrites multi-index rows up to _MAX_SCATTER_INDICES and
-# _MAX_SCATTER_ADD_COMPARES (see fx_passes/joint_graph.py).
+# scatter_add and scatter.src also rewrite multi-index rows up to the caps in
+# fx_passes/joint_graph.py.
 optimize_scatter_upon_const_tensor = (
     os.environ.get("TORCHINDUCTOR_OPTIMIZE_SCATTER_UPON_CONST_TENSOR", "1") == "1"
 )
