@@ -219,7 +219,6 @@ __global__ void isin_sorted_bsearch_kernel(
   // tail, whereas radix sort places negative NaNs at the head and positive
   // NaNs at the tail. Reading sorted_test[0] once handles both layouts at
   // runtime without an extra NaN-replacement pass.
-  // leading -NaNs and trailing +NaNs without an extra NaN-replacement pass.
   bool has_leading_nan = false;
   if constexpr (is_float) {
     has_leading_nan = at::_isnan(sorted_test[0]);
