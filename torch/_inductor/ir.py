@@ -7951,11 +7951,13 @@ class ConcatKernel(NopKernel):
         )
         kernel = StorageBox(concat_kernel)
         # An input computed straight into the concat storage would leak any
-        # in-place mutation of that input into the concat result. Conservative
-        # on purpose: these are the inputs of the node being lowered (for
-        # aten.cat, the cat's own), and a mutation anywhere in the graph, even
-        # before the cat, turns the aliasing off for all of them.
-        nodes = V.graph.current_node.all_input_nodes
+        # in-place mutation of that input into the concat result, and any
+        # mutation of the concat result into the input's other readers.
+        # Conservative on purpose: these are the inputs of the node being
+        # lowered (for aten.cat, the cat's own) and its output, and a mutation
+        # anywhere in the graph, even before the cat, turns the aliasing off for
+        # all of them.
+        nodes = [*V.graph.current_node.all_input_nodes, V.graph.current_node]
         mutated = V.graph.mutated_storages
         allow_alias = not any(get_node_storage(n) in mutated for n in nodes)
         op_names = []
