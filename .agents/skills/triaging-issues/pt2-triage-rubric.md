@@ -97,7 +97,7 @@ enough: `module: pt2-dispatcher` is the umbrella the PT2 dispatcher owners filte
 | DTensor has a bad error message under compile | Bug is in PT2's error handling → PT2 owns UX |
 | Distributed training fails, but stack trace shows inductor issue | Bug is in inductor → PT2 owns it |
 
-For PT2-D issues, choose a distributed sub-queue using SKILL.md Step 3.1 and keep the `oncall: pt2` label.
+For PT2-D issues, keep `oncall: pt2`. Do not add `oncall: distributed infra` or `module: c10d` for bugs purely in Dynamo, Inductor, AOTAutograd, or precompile/`compile_on_one_rank`; only add a distributed sub-queue (SKILL.md Step 3.1) when distributed infra code itself is at fault or when a parallelism module (`module: fsdp`, `module: ddp`, `module: dtensor`) is involved.
 
 **Examples - DO redirect:**
 

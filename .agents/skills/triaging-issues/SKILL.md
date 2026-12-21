@@ -234,7 +234,7 @@ The sub-oncall team will handle their own triage. Your job is only to route it t
 - **DTensor:** choose a distributed sub-queue using Step 3.1, even if the issue does not mention DDP/FSDP.
 - **ONNX → `module: onnx`.** There is no `oncall: onnx`. Use `module: onnx` and keep in the general queue.
 - **CI/releng → `module: ci`.** Do not use `oncall: releng`. Use `module: ci` for CI infrastructure issues.
-- **torch.compile + distributed.** When `torch.compile` mishandles a distributed op (e.g., `dist.all_reduce`), keep `oncall: pt2` and choose the distributed sub-queue using Step 3.1; the fix may span both codebases.
+- **torch.compile + distributed.** When the bug is in PT2 compiler code (Dynamo, Inductor, AOTAutograd, precompile, `compile_on_one_rank`), route to `oncall: pt2` with its component labels — do not add `oncall: distributed infra` or `module: c10d` unless distributed infra code itself (`c10d`, backends, `DeviceMesh`, `symm_mem`) is at fault. If a parallelism module (`module: fsdp`, `module: ddp`, `module: dtensor`) is involved, also add `oncall: distributed parallelisms` (Step 3.1).
 
 **Note:** `oncall: cpu inductor` is the PT2 sub-queue for Inductor issues that reproduce only on CPU (see "CPU Inductor Routing" in [pt2-triage-rubric.md](pt2-triage-rubric.md)). Redirect those to it instead of `oncall: pt2` and stop; every other PT2 issue gets `oncall: pt2`.
 
@@ -257,7 +257,11 @@ module signals, mislabel traps).
    type label when it is not a bug. When the module is unclear, use `triage_review`; do not guess.
 4. Use `decision: "label"`, not `redirect_oncall`, for a confident route; the apply step marks it
    `triaged`. Steps 1–1.6 (questions, reproduction) and 5 (high priority, release triage) still apply.
-5. For torch.compile + distributed issues, add `oncall: pt2` with its module labels and the sub-queue.
+5. For torch.compile + distributed issues, add `oncall: pt2` with its module labels. Do not add
+   `oncall: distributed infra` or `module: c10d` for bugs purely in Dynamo, Inductor, AOTAutograd,
+   or precompile/`compile_on_one_rank`; add a distributed sub-queue only when distributed infra code
+   itself is at fault or a parallelism module (`module: fsdp`, `module: ddp`, `module: dtensor`) is
+   involved.
 
 ### 3.5) Approved Umbrella Reference
 
