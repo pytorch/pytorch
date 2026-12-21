@@ -44,6 +44,7 @@ from ._capture_patches import (
     _check_capture_options,
     _graph_capture_available,
     _inductor_setting,
+    _tunes_at_replay,
 )
 from ._capture_summary import (
     _check_complete,
@@ -455,10 +456,21 @@ class PrecompileSession(Generic[_P, _R]):
         # can compile for CUDA graphs and, at load, how it is wrapped, so one value
         # holds for the whole capture and is recorded.
         self._inductor_pins: dict[str, bool] = {}
+        # The capture's CUDA graph settings, resolved here like the pins: the
+        # artifact records them beside its options, for a serve-time compile.
+        self._cudagraph_options: dict[str, bool] = {}
+        self.tunes_at_replay = False
         if self._backend_name == "inductor":
             options: Mapping[str, object] = (
                 {} if isinstance(backend, str) else backend.config
             )
+            # Decided once, from incremental_autotune as the compiles see it. An
+            # ambient value is held too, so every kernel gets the plugin (or
+            # not) that the decision assumed.
+            self.tunes_at_replay = _tunes_at_replay(options)
+            if "incremental_autotune" not in options:
+                incremental = _inductor_setting(options, "incremental_autotune")
+                self._inductor_pins["incremental_autotune"] = bool(incremental)
             trees = _inductor_setting(options, "triton.cudagraph_trees")
             self._inductor_pins["triton.cudagraph_trees"] = bool(trees)
             # Dynamo reads triton.cudagraphs too: under it a Python float argument
@@ -474,6 +486,15 @@ class PrecompileSession(Generic[_P, _R]):
             if cudagraphs and unpartitioned and _graph_capture_available():
                 self._inductor_pins["triton.cudagraphs"] = True
                 self._inductor_pins["graph_partition"] = False
+            elif "triton.cudagraphs" not in options:
+                # Read from the ambient config, so held like cudagraph_trees (an
+                # option reaches every compile by itself): the captured calls
+                # compile with the setting the artifact records.
+                self._inductor_pins["triton.cudagraphs"] = bool(cudagraphs)
+            self._cudagraph_options = {
+                "triton.cudagraphs": bool(cudagraphs),
+                "triton.cudagraph_trees": bool(trees),
+            }
         self._recompile_limit = recompile_limit
         self._dynamic = dynamic
         self._custom_guard_filter = guard_filter_fn is not None
@@ -552,7 +573,9 @@ class PrecompileSession(Generic[_P, _R]):
         try:
             with (
                 _capture_config(
-                    lowers_kernels=lowers_kernels, inductor_pins=self._inductor_pins
+                    lowers_kernels=lowers_kernels,
+                    inductor_pins=self._inductor_pins,
+                    tunes_at_replay=self.tunes_at_replay,
                 ),
                 torch._dynamo.config.patch(accumulated_recompile_limit=limit),
             ):
@@ -662,6 +685,8 @@ class PrecompileSession(Generic[_P, _R]):
         entry = self._served_entry()[0]
         sections = self._custom_op_sections(entry, op_devices)
         options = None if isinstance(self._backend, str) else self._backend.config
+        if self._cudagraph_options:
+            options = {**self._cudagraph_options, **(options or {})}
         return _build_multigraph_artifact(
             entry,
             backends,
