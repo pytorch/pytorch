@@ -35,7 +35,7 @@ from torch.testing._internal.common_utils import (
     parametrize,
     runOnRocmArch,
 )
-from torch.testing._internal.inductor_utils import GPU_TYPE, HAS_GPU_AND_TRITON
+from torch.testing._internal.inductor_utils import HAS_TRITON
 
 
 DO_PERF_TEST = os.environ.get("DO_PERF_TEST") == "1"
@@ -603,7 +603,7 @@ def tearDownModule():
         _PRIOR_FP32_MATMUL_PRECISION = None
 
 
-@unittest.skipIf(not HAS_GPU_AND_TRITON, "requires GPU and Triton")
+@unittest.skipIf(not HAS_TRITON, "requires GPU and Triton")
 @unittest.skipIf(not IS_ROCM, "Origami integration is ROCm-only")
 @unittest.skipIf(
     not HAS_ORIGAMI,
@@ -623,16 +623,16 @@ class TestOrigami(TestCase):
 
         if op_name == "bmm":
             batch = 4
-            a = torch.randn(batch, size, size, device=GPU_TYPE, dtype=torch.float16)
-            b = torch.randn(batch, size, size, device=GPU_TYPE, dtype=torch.float16)
+            a = torch.randn(batch, size, size, device="cuda", dtype=torch.float16)
+            b = torch.randn(batch, size, size, device="cuda", dtype=torch.float16)
 
             def fn(x, y):
                 return torch.bmm(x, y)
 
             return fn, (a, b)
 
-        a = torch.randn(size, size, device=GPU_TYPE, dtype=torch.float16)
-        b = torch.randn(size, size, device=GPU_TYPE, dtype=torch.float16)
+        a = torch.randn(size, size, device="cuda", dtype=torch.float16)
+        b = torch.randn(size, size, device="cuda", dtype=torch.float16)
 
         if op_name == "mm":
 
@@ -642,7 +642,7 @@ class TestOrigami(TestCase):
             return fn, (a, b)
 
         if op_name == "addmm":
-            bias = torch.randn(size, size, device=GPU_TYPE, dtype=torch.float16)
+            bias = torch.randn(size, size, device="cuda", dtype=torch.float16)
 
             def fn(inp, x, y):
                 return torch.addmm(inp, x, y)
@@ -737,7 +737,7 @@ class TestOrigami(TestCase):
                 16,
                 1024,
                 64,
-                device=GPU_TYPE,
+                device="cuda",
                 dtype=torch.float16,
                 requires_grad=True,
             )
@@ -833,9 +833,9 @@ class TestOrigami(TestCase):
         from torch.nn.attention.flex_attention import flex_attention
 
         torch.manual_seed(0)
-        q = torch.randn(1, 16, 1, 64, device=GPU_TYPE, dtype=torch.float16)
+        q = torch.randn(1, 16, 1, 64, device="cuda", dtype=torch.float16)
         k, v = (
-            torch.randn(1, 16, 1024, 64, device=GPU_TYPE, dtype=torch.float16)
+            torch.randn(1, 16, 1024, 64, device="cuda", dtype=torch.float16)
             for _ in range(2)
         )
         expected = flex_attention(q, k, v)
@@ -1518,9 +1518,9 @@ class TestOrigami(TestCase):
         def make(rows, cols, transposed, scale):
             # Scale before transposing so the transposed view keeps its strides.
             if transposed:
-                x = torch.randn(*batch, cols, rows, device=GPU_TYPE, dtype=dtype)
+                x = torch.randn(*batch, cols, rows, device="cuda", dtype=dtype)
                 return (x * scale).transpose(-1, -2)
-            return torch.randn(*batch, rows, cols, device=GPU_TYPE, dtype=dtype) * scale
+            return torch.randn(*batch, rows, cols, device="cuda", dtype=dtype) * scale
 
         # 1/sqrt(k) on A keeps outputs near unit scale for every k.
         a = make(m, k, layout == "trans_a", k**-0.5)
@@ -1529,7 +1529,7 @@ class TestOrigami(TestCase):
             return (lambda x, y: torch.mm(x, y)), (a, b)
         if op_name == "bmm":
             return (lambda x, y: torch.bmm(x, y)), (a, b)
-        bias = torch.randn(n, device=GPU_TYPE, dtype=dtype)
+        bias = torch.randn(n, device="cuda", dtype=dtype)
         return (lambda bb, x, y: torch.addmm(bb, x, y)), (bias, a, b)
 
     def _assert_origami_matches_eager(
@@ -1589,8 +1589,8 @@ class TestOrigami(TestCase):
     def test_origami_matches_eager_int8(self, mnk):
         m, n, k = mnk
         torch.manual_seed(0)
-        a = torch.randint(-8, 8, (m, k), device=GPU_TYPE, dtype=torch.int8)
-        b = torch.randint(-8, 8, (k, n), device=GPU_TYPE, dtype=torch.int8)
+        a = torch.randint(-8, 8, (m, k), device="cuda", dtype=torch.int8)
+        b = torch.randint(-8, 8, (k, n), device="cuda", dtype=torch.int8)
         self._assert_origami_matches_eager(lambda x, y: torch._int_mm(x, y), (a, b))
 
     @parametrize("epilogue", ("relu", "bias_gelu"))
@@ -1599,7 +1599,7 @@ class TestOrigami(TestCase):
         if epilogue == "relu":
             fn, args = (lambda x, y: torch.relu(x @ y)), (a, b)
         else:
-            bias = torch.randn(1024, device=GPU_TYPE, dtype=torch.float16)
+            bias = torch.randn(1024, device="cuda", dtype=torch.float16)
 
             def fn(bb, x, y):
                 return torch.nn.functional.gelu(torch.addmm(bb, x, y))
@@ -1683,7 +1683,7 @@ class TestOrigami(TestCase):
         self.assertIn("OK", result.stdout)
 
 
-@unittest.skipIf(not HAS_GPU_AND_TRITON, "requires GPU and Triton")
+@unittest.skipIf(not HAS_TRITON, "requires GPU and Triton")
 @unittest.skipIf(not IS_ROCM, "Origami integration is ROCm-only")
 @unittest.skipIf(
     not HAS_ORIGAMI,
@@ -1695,6 +1695,8 @@ class TestOrigami(TestCase):
     "The installed rocm-origami does not support this ROCm version",
 )
 class TestOrigamiLazyImport(TestCase):
+    hw_classification = HardwareClassification.CUDA
+
     def test_origami_used_when_max_autotune_enabled_after_import(self):
         """Origami is imported on first use, so max-autotune enabled after
         triton.py loads (mode="max-autotune", config.patch) still selects with
@@ -1778,7 +1780,7 @@ class TestOrigamiLazyImport(TestCase):
 
 
 @unittest.skipIf(
-    HAS_GPU_AND_TRITON and IS_ROCM,
+    HAS_TRITON and IS_ROCM,
     "Skipped on ROCm where origami is available",
 )
 class TestOrigamiSkippedOnNonROCm(TestCase):
@@ -1903,7 +1905,7 @@ class TestOrigamiPackageVersionGate(TestCase):
     """_origami_package_supported() decides whether the installed rocm-origami
     works with the ROCm the build targets. No GPU or origami package needed."""
 
-    hw_classification = HardwareClassification.CUDA
+    hw_classification = HardwareClassification.GENERIC
 
     def test_package_version_gate(self):
         from torch._inductor.heuristics.template.triton import (
@@ -2019,5 +2021,5 @@ instantiate_parametrized_tests(TestOrigami)
 
 
 if __name__ == "__main__":
-    if HAS_GPU_AND_TRITON and IS_ROCM:
+    if HAS_TRITON and IS_ROCM:
         run_tests()
