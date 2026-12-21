@@ -101,7 +101,7 @@ jobs:
     timeout-minutes: ${{ inputs.timeout-minutes }}
     steps:
       - name: Checkout PyTorch
-        uses: pytorch/pytorch/.github/actions/checkout-pytorch@main
+        uses: pytorch/pytorch/.github/actions/checkout-pytorch@542be786b42d40d67e736c531123a41c8dca86ee # main @ #210618
         with:
           no-sudo: true
 

@@ -13,5 +13,5 @@ runs:
         # Ignore errors if another runner is already pruning on this node.
         docker container prune -f || true
     - name: Runner diskspace health check
-      uses: pytorch/pytorch/.github/actions/diskspace-cleanup@09152a17f7e72f081290ead5251fddf44fa11b43
+      uses: pytorch/pytorch/.github/actions/diskspace-cleanup@542be786b42d40d67e736c531123a41c8dca86ee # main @ #210618
       if: always()

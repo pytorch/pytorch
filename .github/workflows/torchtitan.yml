@@ -42,7 +42,7 @@ jobs:
       stable-cuda: ${{ steps.get.outputs.stable-cuda }}
     steps:
       - name: Checkout PyTorch
-        uses: pytorch/pytorch/.github/actions/checkout-pytorch@main
+        uses: pytorch/pytorch/.github/actions/checkout-pytorch@542be786b42d40d67e736c531123a41c8dca86ee # main @ #210618
         with:
           submodules: false
           fetch-depth: 1
