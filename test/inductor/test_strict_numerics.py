@@ -616,6 +616,13 @@ def _sliced_integral_values(p):
     return [(x,), (x[1:],)]
 
 
+# Pointwise special functions, losses and scalar arithmetic.
+
+
+def _special_op(p, x):
+    return getattr(torch.special, p.op_name)(x)
+
+
 def _flipped(x):
     return x.flip(0), x
 
@@ -642,6 +649,17 @@ def _arithmetic_opmath(p, x, y):
 
 
 STRICT_CASES += [
+    Case(
+        "bessel_opmath",
+        _special_op,
+        lambda p: (exhaustive_16bit(p.dtype, p.device),),
+        dtypes=HALF_DTYPES,
+        grid={
+            "numerics": STRICT_MODES,
+            "op_name": ("i0", "i1"),
+            "upcast": (False, True),
+        },
+    ),
     Case(
         "logit_backward_bounds",
         lambda p, grad, x: torch.ops.aten.logit_backward.default(grad, x, p.eps),
@@ -2269,9 +2287,6 @@ POINTWISE_XFAIL = frozenset(
         ("float_power", "float32"),
         ("hypot", "float16"),
         ("hypot", "float32"),
-        ("i0", "bfloat16"),
-        ("i0", "float16"),
-        ("i0", "float32"),
         ("mvlgamma_mvlgamma_p_1", "bfloat16"),
         ("mvlgamma_mvlgamma_p_1", "float16"),
         ("mvlgamma_mvlgamma_p_1", "float32"),
@@ -2286,12 +2301,7 @@ POINTWISE_XFAIL = frozenset(
         ("special_bessel_y0", "float32"),
         ("special_bessel_y1", "float32"),
         ("special_erfcx", "float32"),
-        ("special_i1", "bfloat16"),
-        ("special_i1", "float16"),
-        ("special_i1", "float32"),
         ("special_log_ndtr", "float32"),
-        ("special_modified_bessel_i0", "float32"),
-        ("special_modified_bessel_i1", "float32"),
     }
 )
 
@@ -2304,9 +2314,6 @@ BACKWARD_XFAIL = frozenset(
     {
         ("hypot", "float16"),
         ("hypot", "float32"),
-        ("i0", "bfloat16"),
-        ("i0", "float16"),
-        ("i0", "float32"),
         ("mvlgamma_mvlgamma_p_1", "float32"),
         ("mvlgamma_mvlgamma_p_3", "float32"),
         ("mvlgamma_mvlgamma_p_5", "float32"),
@@ -2315,12 +2322,7 @@ BACKWARD_XFAIL = frozenset(
         ("special_bessel_y0", "float32"),
         ("special_bessel_y1", "float32"),
         ("special_erfcx", "float32"),
-        ("special_i1", "bfloat16"),
-        ("special_i1", "float16"),
-        ("special_i1", "float32"),
         ("special_log_ndtr", "float32"),
-        ("special_modified_bessel_i0", "float32"),
-        ("special_modified_bessel_i1", "float32"),
     }
 )
 
