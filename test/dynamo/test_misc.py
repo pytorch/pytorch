@@ -5932,12 +5932,15 @@ not ___dict_contains('cccccccc', G['sys'].modules)""",
 
         def fn(x):
             s = copy.deepcopy(MY_SET)
-            return x + len(s)
+            size = len(s)
+            s.remove(2)
+            return x + size, s
 
         x = torch.randn(4)
         correct = fn(x)
         result = torch.compile(fn, fullgraph=True, backend="eager")(x)
         self.assertEqual(result, correct)
+        self.assertEqual(MY_SET, {1, 2, 3})
 
     def test_deepcopy_frozenset(self):
         MY_FROZENSET = frozenset([1, 2, 3])
@@ -9012,8 +9015,8 @@ not ___dict_contains('cccccccc', G['sys'].modules)""",
     def test_release_input_memory_with_stored_generator(self):
         # A generator stored on an object attribute or in a closure cell is kept
         # in SideEffects.store_attr_mutations; its tracer's output points back at
-        # the OutputGraph. "silent" skips user-stack capture, so only that table
-        # can hold the generator.
+        # the OutputGraph. A custom set key's cached field can also reach a
+        # generator appended after insertion. "silent" skips user-stack capture.
         class State:
             pass
 
@@ -9040,7 +9043,21 @@ not ___dict_contains('cccccccc', G['sys'].modules)""",
                 opaque()
             return y
 
-        for fn in (store_on_attr, store_in_cell):
+        class Key:
+            def __hash__(self):
+                return 1
+
+        def store_in_set_key(x):
+            key = Key()
+            key.values = []
+            members = {key}
+            key.values.append(n for n in (1, 2))
+            y = x + len(members) + next(key.values[0])
+            for _ in range(2):
+                opaque()
+            return y
+
+        for fn in (store_on_attr, store_in_cell, store_in_set_key):
             with self.subTest(fn=fn.__name__):
                 torch._dynamo.reset()
                 x = torch.tensor([1, 3])

@@ -395,6 +395,205 @@ class MiscTests(torch._dynamo.test_case.TestCase):
                     {id(k) for k in members}, {id(first), id(second), id(wrapped)}
                 )
 
+    def test_return_set_copy_with_new_key(self):
+        def fn(x):
+            key = _CollidingKey()
+            members = {key, 17}
+            key.armed = True
+            return x + 1, members.copy(), key
+
+        x = torch.zeros(1)
+        result, copied, key = torch.compile(fn, backend="eager", fullgraph=True)(x)
+        self.assertTrue(key.armed)
+        self.assertEqual(result, x + 1)
+        self.assertTrue(any(item is key for item in copied))
+        self.assertEqual([item for item in copied if item is not key], [17])
+
+    def test_return_set_copy_with_nested_key_fields(self):
+        class Key:
+            def __init__(self, value, shared):
+                self.payload = [[value]]
+                self.shared = shared
+
+            def __hash__(self):
+                return 42
+
+            def __eq__(self, other):
+                if self.shared is not other.shared:
+                    raise AssertionError("keys should share the same list")
+                return getattr(self, "payload", None) == getattr(other, "payload", None)
+
+        def fn(x):
+            shared = []
+            a, b = Key(1, shared), Key(2, shared)
+            return x + 1, {a, b}.copy(), a, b
+
+        compiled = torch.compile(fn, backend="eager", fullgraph=True)
+        for i in range(2):
+            result, members, a, b = compiled(torch.tensor(i))
+            self.assertEqual(result.item(), i + 1)
+            self.assertEqual({id(member) for member in members}, {id(a), id(b)})
+            self.assertIs(a.shared, b.shared)
+
+    def test_return_set_copy_with_colliding_slots(self):
+        def fn(x, a, b):
+            members = {a, b}.copy()
+            return x + len(members), list(members), members
+
+        x = torch.zeros(1)
+        compiled = torch.compile(fn, backend="eager", fullgraph=True)
+        # Both integers start at slot 5 in an eight-slot table. Reinserting
+        # them in iteration order can swap their positions.
+        expected, order, _ = fn(x, 53, 61)
+        for _ in range(2):
+            result, observed, members = compiled(x, 53, 61)
+            self.assertEqual(result, expected)
+            self.assertEqual(observed, order)
+            self.assertEqual(list(members), order)
+
+    @parametrize("write", ["before_tuple", "change_rule", "configure", "same_value"])
+    def test_set_copy_with_mutated_equality_state(self, write):
+        settings = [True, 0]
+        change_rule = write == "change_rule"
+
+        class Key:
+            def __init__(self, value):
+                self.value = value
+
+            def __hash__(self):
+                return 42
+
+            def __eq__(self, other):
+                return self.value == other.value if settings[0] else True
+
+        class InputKey(Key):
+            def __hash__(self):
+                return 42 if settings[0] else 41
+
+        def fn(x, a, b):
+            if change_rule:
+                settings[0] = True
+                a, b = Key(1), Key(2)
+            elif write in ("configure", "same_value"):
+                settings[0] = True
+                if write == "configure":
+                    a, b = InputKey(1), InputKey(2)
+            else:
+                settings[1] = 7
+                a, b = (a,), (b,)
+            members = {a, b}
+            if change_rule:
+                settings[0] = False
+            return x + 1, members.copy(), a, b
+
+        counter = CompileCounter()
+        compiled = torch.compile(fn, backend=counter, fullgraph=True)
+        for i in range(2):
+            settings[:] = [write not in ("change_rule", "configure"), 0]
+            result, copied, a, b = compiled(torch.tensor(i), InputKey(1), InputKey(2))
+            self.assertEqual(result.item(), i + 1)
+            self.assertEqual({id(key) for key in copied}, {id(a), id(b)})
+            if write in ("configure", "same_value"):
+                self.assertEqual(settings, [True, 0])
+                self.assertIn(a, copied)
+                self.assertIn(b, copied)
+            else:
+                self.assertEqual(settings, [False, 0] if change_rule else [True, 7])
+        self.assertEqual(counter.frame_count, 1)
+
+    @parametrize("access", ["direct", "nested"])
+    def test_return_set_with_indirect_hash_inputs(self, access):
+        nested = access == "nested"
+        settings = [0, 43]
+        buckets = [settings] if nested else settings
+
+        def bucket(index):
+            # Mutating the inner list leaves the outer container untouched.
+            values = buckets[0] if nested else buckets
+            return int(values[index])
+
+        class Key:
+            def __init__(self, index):
+                self.index = index
+
+            def __hash__(self):
+                return bucket(self.index)
+
+        def fn(x, b):
+            # Each key's hash stays stable. The second key comes from
+            # the caller and may still be lazy when it is added.
+            settings[0] = 42
+            a = Key(0)
+            members = {a}
+            settings[1] = 43
+            members.add(b)
+            return x + 1, members.copy(), a
+
+        counter = CompileCounter()
+        compiled = torch.compile(fn, backend=counter, fullgraph=True)
+        for i in range(2):
+            settings[:] = [0, 43]
+            b = Key(1)
+            result, members, a = compiled(torch.tensor(i), b)
+            self.assertEqual(result.item(), i + 1)
+            self.assertEqual(settings, [42, 43])
+            self.assertEqual(len(members), 2)
+            self.assertIn(a, members)
+            self.assertIn(b, members)
+        self.assertEqual(counter.frame_count, 1)
+
+    @parametrize(
+        "operation",
+        ["literal", "copy", "add", "update", "copy_then_clear", "copy_then_add"],
+    )
+    def test_return_set_with_tensor_and_colliding_keys(self, operation):
+        settings = [0, 7]
+
+        class Key:
+            def __hash__(self):
+                return settings[-1]
+
+        def fn(x, key):
+            settings[0] = 1
+            # Reinserting in iteration order can swap key and 7.
+            if operation == "add":
+                members = {key, 7}
+                members.add(x)
+            elif operation == "update":
+                members = {key}
+                members.update([7, x])
+            elif operation == "copy_then_add":
+                # The fifth insertion can resize the copied table.
+                members = {key, 7, x, 3}.copy()
+                members.add(17)
+            elif operation == "copy_then_clear":
+                # A copy can have a different table size from its source.
+                source = {key, 7, x, 10, 11}
+                members = source.copy()
+                source.clear()
+            else:
+                members = {key, 7, x}
+                if operation == "copy":
+                    members = members.copy()
+            return x + 1, members
+
+        counter = CompileCounter()
+        compiled = torch.compile(fn, backend=counter, fullgraph=True)
+        for i in range(2):
+            x, key = torch.tensor(i), Key()
+            settings[0] = 0
+            expected, reference = fn(x, key)
+            settings[0] = 0
+            actual, members = compiled(x, key)
+            self.assertEqual(actual, expected)
+            self.assertEqual(settings, [1, 7])
+            self.assertEqual(list(map(id, members)), list(map(id, reference)))
+            self.assertIn(key, members)
+            self.assertIn(x, members)
+            while reference:
+                self.assertIs(members.pop(), reference.pop())
+        self.assertEqual(counter.frame_count, 1)
+
     def test_set_iterator_length_hint(self):
         # setiter_len/dictiter_len: __length_hint__ returns the number of
         # not-yet-consumed elements and decreases as the iterator advances.
