@@ -613,9 +613,27 @@ class TestTritonHeuristics(TestCase):
                 for cfg in self._cuda_pointwise_configs({"x": 8}, inductor_meta)
             ]
 
-        # An atomic-add kernel keeps autotuning, over large-xnumel blocks.
+        # An atomic-add kernel keeps autotuning, over large-xnumel blocks (including the
+        # 4-elements-per-thread config from #207602).
         atomic: InductorMeta = {"dynamic_xnumel": True, "atomic_add_found": True}
-        self.assertEqual(configs(atomic), [(1024, 4), (512, 8)])
+        self.assertEqual(configs(atomic), [(1024, 4), (512, 8), (512, 4)])
+
+        # On Blackwell (cc=103), default dynamic 1D pointwise stays single-config
+        # (no extra 2048/4 autotune on a small warmup batch).
+        sm103 = DeviceProperties(
+            type="cuda", index=0, multi_processor_count=152, cc=103, warp_size=32
+        )
+        sm103_meta: InductorMeta = {"dynamic_xnumel": True}
+        sm103_cfgs = pointwise(
+            {"x": 8},
+            triton_meta={"device": sm103},
+            inductor_meta=sm103_meta,
+            return_configs=True,
+        )
+        self.assertEqual(
+            [(cfg.kwargs["XBLOCK"], cfg.num_warps) for cfg in sm103_cfgs],
+            [(1024, 4)],
+        )
 
         # An xnumel proven <= 48 gets blocks of at most 64.
         bounded: InductorMeta = {"dynamic_xnumel": True, "xnumel_upper_bound": 48}
