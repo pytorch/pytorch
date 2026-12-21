@@ -166,6 +166,7 @@ class ColConfig(NamedTuple):
     partial_layout: str  # stage-one partials, "partition"- or "column"-major
     combine_columns: int = 0  # PartialColumns tile width (8, 16 or 32); 0 is off
     unroll: int = tile._ROLL_UNROLL  # stage one only
+    col_group: int = 1  # rows per equal-count Welford group (1, 4, 8 or 16); 1 is off
 
 
 def select_col_config(
@@ -879,6 +880,7 @@ def _reduce_col_tile(
         batched_col=x.dim() == 3,
         pc=pc,
         unroll=cfg.unroll,
+        col_group=cfg.col_group,
     )
     parts = (
         []
