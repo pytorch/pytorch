@@ -1352,7 +1352,7 @@ comment_origin = False
 conv_1x1_as_mm = False
 
 # Lower the forward of a short depthwise conv1d on CUDA to fused multiply-adds;
-# see `convolution` in `decomposition.py` for which convs qualify.
+# see `_lower_short_depthwise_conv1d` in `kernel/conv.py` for which convs qualify.
 decompose_short_depthwise_conv1d = True
 
 # For reductions with a small output size (usually 1, e.g. x.sum()) there is not enough

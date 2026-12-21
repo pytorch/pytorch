@@ -19,7 +19,6 @@ from torch._dynamo.testing import rand_strided
 from torch._dynamo.utils import same
 from torch._inductor import config
 from torch._inductor.compile_fx import compile_fx_inner
-from torch._inductor.decomposition import select_decomp_table
 from torch._inductor.runtime.benchmarking import benchmarker
 from torch._inductor.runtime.hints import DeviceProperties
 from torch._inductor.utils import (
@@ -938,10 +937,7 @@ class CudaReproTests(TestCase):
         grads = [leaf.grad for leaf in grad_leaves]
 
         self.assertEqual(len(codes), 2)
-        if dtype == torch.float16 and padding > 0 and kernel_width >= 3:
-            self.assertRegex(codes[0], _EXTERN_CONV_CALL)
-        else:
-            self.assertNotRegex(codes[0], _EXTERN_CONV_CALL)
+        self.assertNotRegex(codes[0], _EXTERN_CONV_CALL)
         self.assertIn("aten.convolution_backward.default(", codes[1])
 
         # The forward saves the padded input (rows of 1103) for convolution_backward. The rows
@@ -952,6 +948,13 @@ class CudaReproTests(TestCase):
                 f"empty_strided_cuda((2, 64, {width}), ({64 * width}, {width}, 1)"
             )
             self.assertIn(saved_input, codes[0])
+
+        # Inference pad + conv1d + SiLU fuses into a single Triton kernel.
+        if not bias and padding == 0:
+            with torch.no_grad():
+                inf_leaves = [t.detach() if t is not None else None for t in leaves]
+                _, inf_codes = run_and_get_code(torch.compile(fn), *inf_leaves)
+                self.assertEqual(inf_codes[0].count("def triton_"), 1)
 
         expected = fn(*leaves)
         expected_grads = torch.autograd.grad(expected.sum(), grad_leaves)
@@ -1066,33 +1069,30 @@ class CudaReproTests(TestCase):
                 self.assertRegex(codes[0], _EXTERN_CONV_CALL)
                 self.assertEqual(out, depthwise(x, w))
 
-        # A malformed output_padding still reaches ATen's check, as in eager.
-        def conv_bad_output_padding(inp, wt):
-            return torch.ops.aten.convolution(
-                inp, wt, None, [1], [0], [1], False, [0, 0], 64
-            )
+        # Low-precision output rounding (#201296): a fused consumer must see the
+        # bf16-rounded conv output, not the unrounded fp32 accumulator.
+        if SM80OrLater:
+            with self.subTest(case="bf16_emulate_lowp_output_cast"):
+                x_bf = torch.ones(1, 64, 8, device=device_type, dtype=torch.bfloat16)
+                w_bf = torch.full(
+                    (64, 1, 2), 1.0, device=device_type, dtype=torch.bfloat16
+                )
+                b_bf = torch.full((64,), 1e-3, device=device_type, dtype=torch.bfloat16)
 
-        with self.assertRaisesRegex(RuntimeError, "output_padding"):
-            make_fx(
-                conv_bad_output_padding,
-                decomposition_table=select_decomp_table(),
-                tracing_mode="fake",
-            )(x, w)
+                def conv_then_sub(inp, wt, b):
+                    y = F.conv1d(inp, wt, b, groups=64)
+                    return (y.float() - 2.0) * 1e4
 
-        # Cross-device weight or bias still reaches ATen's convolution device check.
-        for label, args, pattern in (
-            ("cpu_weight", (x, torch.randn(64, 1, 4), None), "weight is on cpu"),
-            ("cpu_bias", (x, w, torch.randn(64)), "bias is on cpu"),
-        ):
-            with (
-                self.subTest(case=label),
-                self.assertRaisesRegex(RuntimeError, pattern),
-            ):
-                make_fx(
-                    lambda inp, wt, b: depthwise(inp, wt, b),
-                    decomposition_table=select_decomp_table(),
-                    tracing_mode="fake",
-                )(*args)
+                with torch.no_grad():
+                    out, codes = run_and_get_code(
+                        torch.compile(conv_then_sub), x_bf, w_bf, b_bf
+                    )
+                    self.assertNotRegex(codes[0], _EXTERN_CONV_CALL)
+                    self.assertEqual(codes[0].count("def triton_"), 1)
+                    # 2.0 + 1e-3 rounds back to 2.0 in bf16 -> (2.0 - 2.0) * 1e4 == 0.
+                    self.assertEqual(
+                        out, conv_then_sub(x_bf, w_bf, b_bf), atol=0, rtol=0
+                    )
 
         cases = {
             "kernel_width_5": (depthwise, x, weight(64, 1, 5)),
@@ -1111,11 +1111,6 @@ class CudaReproTests(TestCase):
             ),
             "float64": (depthwise, x.double(), weight(64, 1, 4, dtype=torch.float64)),
             "groups_1": (F.conv1d, x[:, :1], weight(1, 1, 4)),
-            "float16_padding": (
-                functools.partial(depthwise, padding=3),
-                x.half(),
-                weight(64, 1, 4, dtype=torch.float16),
-            ),
         }
         for name, (conv, case_x, case_w) in cases.items():
             with self.subTest(name):

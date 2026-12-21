@@ -4,9 +4,12 @@ from __future__ import annotations
 import logging
 from typing import TYPE_CHECKING, TypedDict
 
+import sympy
+
 import torch
 from torch._dynamo.device_interface import get_interface_for_device
 from torch._inductor.codegen.rocm.ck_conv_template import CKGroupedConvFwdTemplate
+from torch.fx.experimental.symbolic_shapes import statically_known_true, sym_eq
 
 from .. import config, ir
 from ..lowering import (
@@ -31,7 +34,7 @@ from ..utils import (
     use_ck_conv_template,
     use_triton_template,
 )
-from ..virtualized import V
+from ..virtualized import ops, V
 from .mm_common import load_kernel_template
 
 
@@ -44,6 +47,185 @@ log = logging.getLogger(__name__)
 
 
 aten = torch.ops.aten
+
+_MAX_SHIFTED_CONV1D_WIDTH = 4
+
+
+def _use_triton_conv_backend() -> bool:
+    backends = [
+        b.strip().upper()
+        for b in config.max_autotune_conv_backends.split(",")
+        if b.strip()
+    ]
+    return "TRITON" in backends
+
+
+def _can_lower_short_depthwise_conv1d(
+    x: TensorBox,
+    weight: TensorBox,
+    bias: TensorBox | None,
+    stride: tuple[int, ...],
+    padding: tuple[int, ...],
+    dilation: tuple[int, ...],
+    transposed: bool,
+    output_padding: tuple[int, ...],
+    groups: int,
+    out_chan: int,
+    in_chan: int,
+    kernel_shape: list[int],
+    device_type: str | None,
+) -> bool:
+    """Whether a CUDA depthwise conv1d qualifies for pointwise tap-sum lowering."""
+    if (
+        not config.decompose_short_depthwise_conv1d
+        or device_type != "cuda"
+        # Not measured on ROCm yet.
+        or torch.version.hip is not None
+        or transposed
+        or len(x.get_size()) != 3
+        or len(kernel_shape) != 1
+        or not (1 <= kernel_shape[0] <= _MAX_SHIFTED_CONV1D_WIDTH)
+        or not is_ones(stride)
+        or not is_ones(dilation)
+        or not is_zeros(output_padding)
+        or padding[0] < 0
+        or x.get_dtype() not in (torch.float16, torch.bfloat16, torch.float32)
+        or weight.get_dtype() != x.get_dtype()
+        or (bias is not None and bias.get_dtype() != x.get_dtype())
+        or (
+            (config.max_autotune or config.max_autotune_gemm)
+            and not _use_triton_conv_backend()
+        )
+    ):
+        return False
+
+    # Depthwise: each channel has its own filter. One channel (groups == 1) stays on cuDNN.
+    sizevars = V.graph.sizevars
+    if not (
+        sizevars.statically_known_gt(groups, 1)
+        and sizevars.statically_known_equals(x.get_size()[1], groups)
+        and sizevars.statically_known_equals(out_chan, groups)
+        and sizevars.statically_known_equals(in_chan, 1)
+    ):
+        return False
+
+    out_width = x.get_size()[2] + 2 * padding[0] - kernel_shape[0] + 1
+    return not sizevars.statically_known_lt(out_width, 1)
+
+
+def _lower_short_depthwise_conv1d(
+    x: TensorBox,
+    weight: TensorBox,
+    bias: TensorBox | None,
+    pad: int,
+    kernel_width: int,
+) -> TensorBox:
+    """Lower short depthwise conv1d directly to a single fp32 Pointwise tap-sum
+    and preserve low-precision output rounding via `emulate_lowp_output_cast` (#201296).
+    """
+    orig_dtype = x.get_dtype()
+    batch, channels, in_width = x.get_size()
+    out_width = in_width + 2 * pad - kernel_width + 1
+    x_loader = x.make_loader()
+    w_loader = weight.make_loader()
+    bias_loader = bias.make_loader() if bias is not None else None
+
+    def inner_fn(idx: Sequence[sympy.Expr]):
+        b, c, t = idx
+
+        def tap_val(k: int):
+            src_t = t + (k - pad)
+            if pad == 0:
+                w_val = ops.to_dtype(
+                    w_loader([c, sympy.S.Zero, sympy.Integer(k)]), torch.float32
+                )
+                x_val = ops.to_dtype(x_loader([b, c, src_t]), torch.float32)
+                return ops.mul(x_val, w_val)
+            # Load both x and w inside the masked subblock so an inf weight
+            # never multiplies a padded 0 (`inf * 0 = nan`) and the subblock
+            # graph stays self-contained.
+            src_idx = ops.index_expr(src_t, torch.int64)
+            in_bounds = ops.and_(
+                ops.ge(src_idx, ops.constant(0, torch.int64)),
+                ops.lt(src_idx, ops.index_expr(in_width, torch.int64)),
+            )
+            return ops.masked(
+                in_bounds,
+                lambda st=src_t, ki=k: ops.mul(
+                    ops.to_dtype(x_loader([b, c, st]), torch.float32),
+                    ops.to_dtype(
+                        w_loader([c, sympy.S.Zero, sympy.Integer(ki)]), torch.float32
+                    ),
+                ),
+                0.0,
+            )
+
+        acc = tap_val(0)
+        for k in range(1, kernel_width):
+            acc = ops.add(acc, tap_val(k))
+        if bias_loader is not None:
+            acc = ops.add(acc, ops.to_dtype(bias_loader([c]), torch.float32))
+        return ops.to_dtype(acc, orig_dtype)
+
+    result = ir.Pointwise.create(
+        device=x.get_device(),
+        dtype=orig_dtype,
+        inner_fn=inner_fn,
+        ranges=[batch, channels, out_width],
+    )
+    # Reproduce ATen's low-precision output rounding before fused consumers (#201296).
+    return emulate_lowp_output_cast(result)
+
+
+def _is_short_depthwise_conv1d_fx_node(fx_node: torch.fx.Node) -> bool:
+    """Fast FX-level check so `constrain_conv_to_fx_strides` keeps upstream pads lazy."""
+    if not config.decompose_short_depthwise_conv1d or torch.version.hip is not None:
+        return False
+    args = fx_node.args
+    if len(args) < 9:
+        return False
+    x_node, w_node, b_node, stride, padding, dilation, transposed, out_pad, groups = (
+        args[:9]
+    )
+    if not (isinstance(x_node, torch.fx.Node) and isinstance(w_node, torch.fx.Node)):
+        return False
+    x_val = x_node.meta.get("val")
+    w_val = w_node.meta.get("val")
+    if not (isinstance(x_val, torch.Tensor) and isinstance(w_val, torch.Tensor)):
+        return False
+    if (
+        x_val.device.type != "cuda"
+        or transposed
+        or x_val.dim() != 3
+        or w_val.dim() != 3
+        or len(stride) != 1
+        or len(padding) != 1
+        or len(dilation) != 1
+        or len(out_pad) != 1
+        or not (is_ones(stride) and is_ones(dilation) and is_zeros(out_pad))
+        or padding[0] < 0
+        or x_val.dtype not in (torch.float16, torch.bfloat16, torch.float32)
+        or w_val.dtype != x_val.dtype
+    ):
+        return False
+    if isinstance(b_node, torch.fx.Node):
+        b_val = b_node.meta.get("val")
+        if not (isinstance(b_val, torch.Tensor) and b_val.dtype == x_val.dtype):
+            return False
+    if (
+        config.max_autotune or config.max_autotune_gemm
+    ) and not _use_triton_conv_backend():
+        return False
+    kw = w_val.size(2)
+    kw_hint = kw.hint if isinstance(kw, torch.SymInt) else kw
+    return bool(
+        isinstance(kw_hint, int)
+        and 1 <= kw_hint <= _MAX_SHIFTED_CONV1D_WIDTH
+        and statically_known_true(groups > 1)
+        and statically_known_true(
+            sym_eq([x_val.size(1), w_val.size(0), w_val.size(1)], [groups, groups, 1])
+        )
+    )
 
 
 def _conv_template_allow_tf32(device_type: str | None) -> bool:
@@ -574,6 +756,25 @@ def convolution(
     ):
         return convert_1x1_conv_to_mm(x, weight, bias)
 
+    if _can_lower_short_depthwise_conv1d(
+        x,
+        weight,
+        bias,
+        stride,
+        padding,
+        dilation,
+        transposed,
+        output_padding,
+        groups,
+        out_chan,
+        in_chan,
+        kernel_shape,
+        device_type,
+    ):
+        return _lower_short_depthwise_conv1d(
+            x, weight, bias, padding[0], kernel_shape[0]
+        )
+
     if bias is not None and device_type != "cpu":
         # peel off the bias, cudnn is slower with it
         result = convolution(x, weight, None, **kwargs)
@@ -824,7 +1025,7 @@ def _convolution(
 def constrain_conv_to_fx_strides(fx_node, *args, **kwargs):
     if fx_node.target is not torch.ops.aten.convolution.default:
         raise AssertionError(f"Expected aten.convolution.default, got {fx_node.target}")
-    if V.graph.layout_opt:
+    if V.graph.layout_opt or _is_short_depthwise_conv1d_fx_node(fx_node):
         return args, kwargs
     else:
         return constrain_to_fx_strides(fx_node, *args, **kwargs)
