@@ -32,9 +32,7 @@ from torch.testing._internal.common_device_type import (
     instantiate_device_type_tests,
     ops,
 )
-from torch.testing._internal.common_methods_invocations import (
-    op_db,
-)
+from torch.testing._internal.common_methods_invocations import op_db
 from torch.testing._internal.common_utils import (
     decorateIf,
     dtype_name,
@@ -261,7 +259,9 @@ class StrictNumericsTestCase(TestCase):
                 if callable(call):
                     assert_strict_equal(args, eager_args)
                 if grad_outputs is not None:
-                    upstream = [grad_outputs(t.detach()) for t in _grad_leaves(expected)]
+                    upstream = [
+                        grad_outputs(t.detach()) for t in _grad_leaves(expected)
+                    ]
                     expected_grads = _input_grads(expected, eager_leaves, upstream)
                     actual_grads = _input_grads(actual, leaves, upstream)
                     assert_strict_equal(actual_grads, expected_grads)
@@ -298,7 +298,9 @@ def _grad_leaves(args):
 
 
 def _input_grads(outputs, leaves, upstream):
-    return torch.autograd.grad(_grad_leaves(outputs), leaves, upstream, allow_unused=True)
+    return torch.autograd.grad(
+        _grad_leaves(outputs), leaves, upstream, allow_unused=True
+    )
 
 
 # Declarative cases consumed by StrictCaseTest.test_case.
@@ -516,7 +518,6 @@ STRICT_CASES += [
 
 @REQUIRES_NVIDIA_TRITON
 class StrictNumericsCompileTest(StrictNumericsTestCase):
-
     @ops(
         [op for op in op_db if op.name in ("abs", "neg", "angle", "frexp", "signbit")],
         allowed_dtypes=FLOAT_DTYPES,
@@ -599,12 +600,7 @@ class StrictNumericsCompileTest(StrictNumericsTestCase):
         )
 
     @ops(
-        [
-            op
-            for op in op_db
-            if op.name
-            in ("nn.functional.relu",)
-        ],
+        [op for op in op_db if op.name in ("nn.functional.relu",)],
         allowed_dtypes=FLOAT_DTYPES,
     )
     @parametrize("numerics", STRICT_MODES)
@@ -1168,6 +1164,8 @@ POINTWISE_DTYPES = (torch.float32, torch.bfloat16, torch.float16)
 
 def _dtype_label(dtype):
     return str(dtype).split(".")[-1]
+
+
 # Opt in to all floating dtypes and reference inputs, including arbitrary strides.
 ALL_SAMPLES = os.getenv("PYTORCH_ALL_SAMPLES", "0") == "1"
 
