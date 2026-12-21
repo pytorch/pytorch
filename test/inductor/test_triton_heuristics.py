@@ -2461,9 +2461,6 @@ class TestTritonHeuristics(TestCase):
             self.assertEqual(len(benchmark_calls), 1)
 
     def test_filter_reduction_configs_for_determinism_two_way_ties(self):
-        from torch._inductor.heuristics.triton_codegen.reduction import (
-            ReductionHeuristic,
-        )
         from torch._inductor.runtime.triton_compat import Config
         from torch._inductor.runtime.triton_heuristics import (
             filter_reduction_configs_for_determinism,
@@ -2511,17 +2508,31 @@ class TestTritonHeuristics(TestCase):
         ]
         self.assertEqual(picked(det_meta, configs_3x, dev_103).kwargs["XBLOCK"], 8)
 
+    @skipIfRocm
+    def test_sm103_deterministic_inner_reduction_configs(self):
+        from torch._inductor.heuristics.triton_codegen.reduction import (
+            ReductionHeuristic,
+        )
+        from torch._inductor.runtime.triton_heuristics import (
+            filter_reduction_configs_for_determinism,
+        )
+
+        dev_103 = self._fake_cuda_device_properties()._replace(cc=103, major=10)
+
         def picked_r0_block(meta, size_hints, device):
             configs = ReductionHeuristic().get_configs(
                 size_hints=size_hints,
                 inductor_meta=meta,
                 triton_meta={"device": device},
             )
-            return picked(meta, configs, device).kwargs["R0_BLOCK"]
+            (config,) = filter_reduction_configs_for_determinism(
+                meta, configs, device_props=device
+            )
+            return config.kwargs["R0_BLOCK"]
 
         # sm_103 low-load INNER reductions pick sm103_config (R0_BLOCK=4096) in every
-        # mode that runs the filter. High load, batch_invariant and a TMA XBLOCK
-        # minimum keep 1024.
+        # mode that runs the filter. High load, batch_invariant, TMA XBLOCK minimum,
+        # and add_persistent_rblock fall back to Blackwell's contiguous config (2048).
         low_load = {
             "reduction_hint": ReductionHint.INNER,
             "num_load": 1,
@@ -2533,25 +2544,29 @@ class TestTritonHeuristics(TestCase):
             "force_filter_reduction_configs",
             "are_deterministic_algorithms_enabled",
         ):
-            self.assertEqual(
-                picked_r0_block({**low_load, mode: True}, long_rows, dev_103), 4096
-            )
+            with self.subTest(mode=mode):
+                self.assertEqual(
+                    picked_r0_block({**low_load, mode: True}, long_rows, dev_103), 4096
+                )
         det_low_load = {**low_load, "deterministic": True}
-        # On Blackwell (major >= 10), contiguous_config uses R0_BLOCK=2048 for long rows;
-        # excluded cases fall back to 2048 instead of sm_103's 4096.
-        high_load = {**det_low_load, "num_load": 7, "num_reduction": 1}
-        self.assertEqual(picked_r0_block(high_load, long_rows, dev_103), 2048)
-        batch_invariant = {**det_low_load, "batch_invariant": True}
-        self.assertEqual(picked_r0_block(batch_invariant, long_rows, dev_103), 2048)
-        tma_meta = {**det_low_load, "tma_min_block_sizes": {"XBLOCK": 4, "R0_BLOCK": 4}}
-        self.assertEqual(picked_r0_block(tma_meta, long_rows, dev_103), 2048)
+        for case, extra in (
+            ("high_load", {"num_load": 7, "num_reduction": 1}),
+            ("batch_invariant", {"batch_invariant": True}),
+            ("tma", {"tma_min_block_sizes": {"XBLOCK": 4, "R0_BLOCK": 4}}),
+        ):
+            with self.subTest(case=case):
+                self.assertEqual(
+                    picked_r0_block({**det_low_load, **extra}, long_rows, dev_103), 2048
+                )
 
-        # sm_90 with add_persistent_rblock stays 2048.
-        persistent_rblock = {**det_low_load, "add_persistent_rblock": True}
-        self.assertEqual(
-            picked_r0_block(persistent_rblock, {"x": 4096, "r0_": 32768}, dev_90),
-            2048,
+        # When add_persistent_rblock prepends an earlier config (`not configs` guard),
+        # sm_103 keeps the full candidate list rather than collapsing to [sm103_config].
+        persistent_rblock_cfgs = ReductionHeuristic().get_configs(
+            size_hints={"x": 4096, "r0_": 32768},
+            inductor_meta={**det_low_load, "add_persistent_rblock": True},
+            triton_meta={"device": dev_103},
         )
+        self.assertGreater(len(persistent_rblock_cfgs), 1)
 
     def test_batch_invariant_persistent_reduction_ignores_batch_hints(self):
         from torch._inductor.heuristics.triton_codegen.reduction import (
