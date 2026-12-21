@@ -1037,6 +1037,110 @@ class TestKernelGeneral(TestCase):
             kw = dict(trait=trait, out_dtype=torch.int64, ref=torch.argmax)
         self._assert_replays(key, make, dims, tags, **kw)
 
+    @parametrize(
+        "case",
+        [
+            "row",
+            "ragged_row",
+            "wide_row",
+            "prime_row",
+            "column",
+            "batched_column",
+            "general",
+            "general_split",
+            "all_oneshot",
+            "all_xcta",
+            "all_strided",
+            "all_grid_stride",
+            "row_3d",
+            "row_fp16",
+            "column_fp16",
+            "catch_all",
+        ],
+    )
+    @unittest.skipIf(
+        rt.inner_tree_order_enabled(), "requires unordered reduction order"
+    )
+    def test_replay_writes_out(self, case):
+        """Every unordered route, and its replays, write a caller's out in place: at an
+        offset for the fast routes, and also strided for the catch-all."""
+        shape, dims = {
+            "row": ((64, 256), [1]),
+            "ragged_row": ((64, 1023), [1]),
+            "wide_row": ((4, 1 << 20), [1]),
+            "prime_row": ((3, 1000003), [1]),
+            "column": ((4096, 256), [0]),
+            "batched_column": ((8, 512, 64), [1]),
+            "general": ((8, 16, 16), [0, 2]),
+            "general_split": ((512, 4, 512), [0, 2]),
+            "all_oneshot": ((1000,), None),
+            "all_xcta": ((1 << 22,), None),
+            "all_strided": ((1 << 21,), None),
+            # A prime length makes the cross-CTA split decline (grid-striding all1/all2).
+            "all_grid_stride": ((1000003,), None),
+            "row_3d": ((4, 8, 256), [2]),
+            "row_fp16": ((64, 256), [1]),
+            "column_fp16": ((4096, 256), [0]),
+            "catch_all": ((64, 1001), [1]),
+        }[case]
+        dtype = torch.float16 if case.endswith("_fp16") else torch.float32
+        catch_all = case == "catch_all"
+        view = {
+            "all_strided": lambda t: t[::2],
+            "catch_all": lambda t: t.view(-1)[1:64001].view(64, 1000),
+        }.get(case, lambda t: t)
+        trait = lambda: T.SumOps(acc=cutlass.Float32)  # noqa: E731
+        key = f"out_{case}"
+        x = view(torch.randn(shape, device="cuda", dtype=dtype))
+        want = kg.replay_reduce(trait, key, x, dims, dtype, catch_all=catch_all)
+        n, step = want.numel(), 2 if catch_all else 1
+
+        def run():
+            # NaN guards on both sides of out catch writes outside it; the one-element
+            # offset leaves out at element alignment only.
+            base = torch.full((n * step + 2,), float("nan"), device="cuda", dtype=dtype)
+            out = base[1 : 1 + n * step : step].view(want.shape)
+            got = kg.replay_reduce(
+                trait, key, x, dims, dtype, catch_all=catch_all, out=out
+            )
+            self.assertIs(got, out)
+            self.assertEqual(out, want, atol=0, rtol=0)
+            self.assertTrue(base[0].isnan() and base[-1].isnan())
+
+        kg._REPLAYS.clear()
+        run()
+        (replay,) = [r for k, r in kg._REPLAYS.items() if k[0] == key]
+        self.assertTrue(replay._binds_out)
+        with _replays_only(self):
+            run()
+
+    def test_replay_copies_into_outs_it_cannot_write(self):
+        """Strided outs on fast routes, outs sharing x's storage and inner-tree results
+        are copied into out; a mismatched out raises."""
+        trait = lambda: T.SumOps(acc=cutlass.Float32)  # noqa: E731
+        x = torch.randn(64, 256, device="cuda")
+        want = kg.replay_reduce(trait, "copy_out", x, [1], torch.float32)
+        strided = torch.empty(64, 2, device="cuda")[:, 0]
+        got = kg.replay_reduce(trait, "copy_out", x, [1], torch.float32, out=strided)
+        self.assertIs(got, strided)
+        self.assertEqual(strided, want, atol=0, rtol=0)
+        y = x.clone()
+        kg.replay_reduce(trait, "copy_out", y, [1], torch.float32, out=y[:, 0])
+        self.assertEqual(y[:, 0], want, atol=0, rtol=0)
+        out = torch.empty(64, device="cuda")
+        key = "copy_out_itree"
+        with mock.patch.dict(os.environ, {rt._INNER_TREE_ENV: "1"}):
+            ordered = kg.replay_reduce(trait, key, x, [1], torch.float32)
+            kg._REPLAYS.clear()
+            for _ in range(2):  # record, then replay the recording that ignores out
+                out.fill_(float("nan"))
+                kg.replay_reduce(trait, key, x, [1], torch.float32, out=out)
+                self.assertEqual(out, ordered, atol=0, rtol=0)
+        (replay,) = [r for k, r in kg._REPLAYS.items() if k[0] == key]
+        self.assertFalse(replay._binds_out)
+        with self.assertRaisesRegex(AssertionError, "want out"):
+            kg.replay_reduce(trait, "copy_out", x, [0], torch.float32, out=out)
+
     @parametrize("case", ["row", "column", "ordered_column", "general", "all"])
     def test_replay_matches_a_fresh_inner_tree_call(self, case):
         # "column" has too few columns for the ordered column kernel, so it takes the
