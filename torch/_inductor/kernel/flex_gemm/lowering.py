@@ -476,7 +476,7 @@ def require_tma_loadable_tile_captures(
 
     def freeze_in_place(arg: TensorBox) -> None:
         if is_flexible(arg):
-            ir.as_storage_and_layout(arg, freeze=False)[0].data.freeze_layout()
+            ir.freeze_storage_layout(arg)
 
     def loadable(arg: TensorBox, unit_dims: tuple[int, ...], alignment: int) -> bool:
         stride = final_stride(arg)

@@ -14,8 +14,9 @@ from torch._inductor.utils import fresh_cache
 from torch.utils._ordered_set import OrderedSet
 
 
-# Test files that run with config.strict_flexible_layout_strides on. Files are
-# added as the code they exercise is fixed, until it can be on everywhere.
+# Test files that run with config.test_configs.strict_flexible_layout_strides
+# on. Files are added as the code they exercise is fixed, until it can be on
+# everywhere.
 STRICT_FLEXIBLE_LAYOUT_STRIDES_FILES = OrderedSet(
     [
         "test_flex_attention",
@@ -81,7 +82,7 @@ class TestCase(DynamoTestCase):
         test_file = Path(inspect.getfile(type(self))).stem
         if test_file in STRICT_FLEXIBLE_LAYOUT_STRIDES_FILES:
             self._inductor_test_stack.enter_context(
-                config.patch({"strict_flexible_layout_strides": True})
+                config.patch({"test_configs.strict_flexible_layout_strides": True})
             )
 
         self._inductor_test_stack.enter_context(maybe_fresh_cache())
