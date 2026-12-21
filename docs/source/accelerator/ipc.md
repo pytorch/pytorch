@@ -95,7 +95,7 @@ No extra Python reduction code is required for standard `torch.Event` and `torch
 
 - [`torch/multiprocessing/reductions.py`](https://github.com/pytorch/pytorch/blob/main/torch/multiprocessing/reductions.py) automatically handles `torch.Event`, `torch.cuda.Event`, `torch.xpu.Event`, and all non-CPU, non-meta `torch.Tensor` instances via `storage._share_device_()` and `_new_shared_device()`.
 - Before calling `_new_shared_device()`, `_rebuild_device_tensor` invokes `torch._C._accelerator_init()` so backends that rely on lazy initialization are initialized in the consumer process.
-- Because `ForkingPickler` dispatches by exact `type(obj)` without walking the MRO (and `torch.Event` does not define `__reduce__`), any other Python `Event` class—including subclasses of `torch.Event`—must be registered explicitly via `multiprocessing.reduction.register`. Subclasses of `torch.Event` inherit `device`, `ipc_handle()`, and `from_ipc_handle(device, handle)`; standalone classes must implement all three.
+- Because `ForkingPickler` dispatches by exact `type(obj)` without walking the MRO (and `torch.Event` does not define `__reduce__`), any other Python `Event` class—including subclasses of `torch.Event`—must register its own reducer via `multiprocessing.reduction.register` (serializing `event.device` and `event.ipc_handle()`, and reconstructing via `from_ipc_handle(device, handle)`).
 
 ### 5. Testing
 
