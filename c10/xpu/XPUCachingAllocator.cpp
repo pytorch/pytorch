@@ -11,6 +11,10 @@
 #include <thread>
 #include <vector>
 
+namespace c10::xpu {
+C10_DEFINE_REGISTRY(FreeXPUMemoryCallbacksRegistry, FreeMemoryCallback)
+} // namespace c10::xpu
+
 namespace c10::xpu::XPUCachingAllocator {
 
 using namespace c10::CachingAllocator;
@@ -1135,6 +1139,12 @@ class DeviceCachingAllocator {
     return true;
   }
 
+  void trigger_free_memory_callbacks() {
+    for (const auto& name : FreeXPUMemoryCallbacksRegistry()->Keys()) {
+      FreeXPUMemoryCallbacksRegistry()->Create(name)->Execute();
+    }
+  }
+
   bool alloc_block(
       AllocParams& p,
       bool isRetry,
@@ -1777,7 +1787,7 @@ class DeviceCachingAllocator {
     // Outside mutex to avoid deadlocks.
     auto context = maybeGatherContext(RecordContext::STATE);
 
-    std::scoped_lock<std::recursive_mutex> lock(mutex);
+    std::unique_lock<std::recursive_mutex> lock(mutex);
     if (!is_capture_context()) [[likely]] {
       process_events(context);
     }
@@ -1789,6 +1799,17 @@ class DeviceCachingAllocator {
 
     // First, try to get a block from the existing pool.
     bool block_found = get_free_block(params);
+    if (!block_found) {
+      // Callbacks may free blocks, which acquires the GIL and other devices'
+      // mutexes, so they must run unlocked.
+      lock.unlock();
+      trigger_free_memory_callbacks();
+      lock.lock();
+      // The pool may have changed while unlocked.
+      params.pool = &get_pool(size, &queue);
+      params.stat_types = get_stat_types_for_pool(*params.pool);
+      block_found = get_free_block(params);
+    }
     // Can't reuse an existing block, try to get a new one.
     if (!block_found) {
       block_found = alloc_block(params, false, context) ||
@@ -2291,7 +2312,7 @@ class DeviceCachingAllocator {
     return it->second->use_count;
   }
 
-  ShareableHandle shareIpcHandle(Block* block) {
+  ShareableHandle getShareIpcHandle(Block* block) {
     std::lock_guard<std::recursive_mutex> lock(mutex);
 #ifdef _WIN32
     TORCH_CHECK(false, "IPC sharing is not supported on Windows.");
@@ -2614,13 +2635,19 @@ class NativeCachingAllocator : public XPUAllocator {
     return r;
   }
 
-  void* raw_alloc_with_stream(size_t size, XPUStream stream) {
+  void* raw_alloc_with_stream(size_t size, sycl::queue* queue) override {
     if (size == 0) {
       return nullptr;
     }
+    TORCH_CHECK(queue, "Expected a non-null sycl::queue pointer.");
     auto device = c10::xpu::current_device();
+    TORCH_CHECK(
+        c10::xpu::get_raw_device(device) == queue->get_device(),
+        "The SYCL queue doesn't belong to the current device ",
+        static_cast<int16_t>(device),
+        ".");
     void* r = nullptr;
-    malloc(&r, device, size, stream);
+    malloc(&r, device, size, *queue);
     return r;
   }
 
@@ -2763,13 +2790,13 @@ class NativeCachingAllocator : public XPUAllocator {
     }
   }
 
-  ShareableHandle shareIpcHandle(void* ptr) {
+  ShareableHandle getShareIpcHandle(void* ptr) override {
     Block* block = get_allocated_block(ptr);
     TORCH_CHECK(block, "invalid device pointer: ", ptr);
-    return device_allocators[block->device]->shareIpcHandle(block);
+    return device_allocators[block->device]->getShareIpcHandle(block);
   }
 
-  std::shared_ptr<void> getIpcDevPtr(std::string handle) {
+  std::shared_ptr<void> getIpcDevPtr(std::string handle) override {
     c10::DeviceIndex curr_device = c10::xpu::current_device();
     IpcCacheKey key{curr_device, handle};
     std::lock_guard<std::mutex> lock(ipc_mutex);
@@ -2910,14 +2937,6 @@ void attachAllocatorTraceTracker(AllocatorTraceTracker tracker) {
 
 SnapshotInfo snapshot(MempoolId_t mempool_id) {
   return native_allocator.snapshot(mempool_id);
-}
-
-ShareableHandle shareIpcHandle(void* ptr) {
-  return native_allocator.shareIpcHandle(ptr);
-}
-
-std::shared_ptr<void> getIpcDevPtr(std::string handle) {
-  return native_allocator.getIpcDevPtr(std::move(handle));
 }
 
 void createOrIncrefPool(

@@ -287,6 +287,12 @@ class DtypePropagationOpsHandler:
         return upcast_compute_type(dtype) if use_compute_types else dtype
 
     @staticmethod
+    def to_dtype_rounded(
+        x: DTypeArg, dtype: torch.dtype, src_dtype: torch.dtype, rounding: str
+    ) -> torch.dtype:
+        return upcast_compute_type(dtype)
+
+    @staticmethod
     def to_dtype_bitcast(
         x: DTypeArg, dtype: torch.dtype, src_dtype: torch.dtype
     ) -> torch.dtype:
@@ -295,20 +301,6 @@ class DtypePropagationOpsHandler:
     @staticmethod
     def gelu(x: DTypeArg) -> torch.dtype:
         return promote_types([x])
-
-    @staticmethod
-    def cuda_pointwise(
-        index,
-        numel,
-        contiguous,
-        *,
-        vectorized,
-        alignments,
-        itemsize=8,
-        vectorized_tail=False,
-        unroll_prefix=0,
-    ) -> torch.dtype:
-        return torch.bool
 
     @staticmethod
     def mul(a: DTypeArg, b: DTypeArg) -> torch.dtype:
