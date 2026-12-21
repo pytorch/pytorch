@@ -10,6 +10,7 @@
 #include <charconv>
 #include <cstdlib>
 #include <cstring>
+#include <thread>
 
 #include <infiniband/verbs.h>
 
@@ -41,6 +42,7 @@ namespace {
 
 constexpr const char* kInitCounterKey = "tccl_init_counter";
 constexpr const char* kInitSeqBroadcastKey = "tccl_init_seq";
+constexpr const char* kInitSeqAckKeyPrefix = "tccl_init_ack_s";
 constexpr int kQpMaxSendWr = 32;
 constexpr int kQpMaxRecvWr = 32;
 constexpr int kQpMaxSge = 1;
@@ -839,22 +841,67 @@ void checkLinkLayer(const std::string& rdma_device) {
 int64_t tcclInitSequence(
     Store& store,
     int rank,
+    int size,
     std::chrono::milliseconds timeout) {
   // All ranks must agree on ONE sequence number for this PG instance. Only rank
   // 0 reserves it (Store::add, a server-side atomic) and broadcasts it; others
   // read rank 0's value. A per-rank Store::add would hand each caller a
   // different value, so key prefixes would diverge and ranks never find each
-  // other. Mirrors ProcessGroupNCCL's unique-id broadcast.
+  // other.
+  //
+  // The store can outlive a PG incarnation (torchrun's agent store survives
+  // worker restarts), so a broadcast key may still hold a dead rank 0's number.
+  // Each non-root deletes its own key before reading it, so what it reads was
+  // written later by the live rank 0, then acks. Rank 0 republishes until
+  // every non-root has acked. The counter only grows, so the ack key and the
+  // keys derived from the number are new to this incarnation.
+  const auto seqKey = [](int r) {
+    return std::string(kInitSeqBroadcastKey) + "_" + std::to_string(r);
+  };
   if (rank == 0) {
     const int64_t seq = store.add(kInitCounterKey, 1);
     const std::string s = std::to_string(seq);
-    store.set(kInitSeqBroadcastKey, std::vector<uint8_t>(s.begin(), s.end()));
+    const std::string ackKey = kInitSeqAckKeyPrefix + s;
+    std::vector<std::string> keys;
+    for (int r = 1; r < size; r++) {
+      keys.push_back(seqKey(r));
+    }
+    const std::vector<std::vector<uint8_t>> values(
+        keys.size(), std::vector<uint8_t>(s.begin(), s.end()));
+    const auto deadline = std::chrono::steady_clock::now() + timeout;
+    for (;;) {
+      if (!keys.empty()) {
+        store.multiSet(keys, values);
+      }
+      const int64_t acks = store.add(ackKey, 0);
+      if (acks >= size - 1) {
+        break;
+      }
+      TORCH_CHECK_WITH(
+          DistBackendError,
+          std::chrono::steady_clock::now() < deadline,
+          "TCCL: timed out after ",
+          timeout.count(),
+          " ms waiting for the other ranks to read init sequence ",
+          seq,
+          " (",
+          acks,
+          " of ",
+          size - 1,
+          " read it)");
+      std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+    for (const auto& key : keys) {
+      store.deleteKey(key);
+    }
+    store.deleteKey(ackKey);
     return seq;
   }
   // Non-root ranks block here until rank 0 publishes the number. Bound by the
   // backend timeout instead of the Store's default.
   StoreTimeoutGuard guard(store, timeout);
-  const std::vector<uint8_t> bytes = store.get(kInitSeqBroadcastKey);
+  store.deleteKey(seqKey(rank));
+  const std::vector<uint8_t> bytes = store.get(seqKey(rank));
   const std::string s(bytes.begin(), bytes.end());
   int64_t seq = 0;
   const auto [end, ec] = std::from_chars(s.data(), s.data() + s.size(), seq);
@@ -864,18 +911,8 @@ int64_t tcclInitSequence(
       "TCCL: invalid init sequence '",
       s,
       "' in the store");
+  store.add(kInitSeqAckKeyPrefix + s, 1);
   return seq;
-}
-
-void tcclReleaseInitSequence(Store& store, int rank) noexcept {
-  if (rank != 0) {
-    return;
-  }
-  try {
-    store.deleteKey(kInitSeqBroadcastKey);
-  } catch (const std::exception& e) {
-    TORCH_WARN("TCCL: could not delete the init sequence key: ", e.what());
-  }
 }
 
 void allgatherDestinationsViaStore(
