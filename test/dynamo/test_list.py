@@ -742,7 +742,7 @@ class CustomNewListTests(torch._dynamo.test_case.TestCase):
 class IndexNotFoundTests(torch._dynamo.test_case.TestCase):
     hw_classification = HardwareClassification.GENERIC
 
-    # list/tuple/deque share BaseListVariable.list_index, but CPython's
+    # list/tuple/deque share the same .index() helper, but CPython's
     # ValueError text does not: on <=3.13 list and deque repr the missing
     # value while tuple ignores it; 3.14 dropped the repr everywhere
     # (gh-121288). Each sequence is built twice: from constants (the inline
