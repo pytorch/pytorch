@@ -85,7 +85,7 @@ The base-class method is named `getShareIpcHandle` rather than `shareIpcHandle` 
 
 When your caching allocator fails to find a free block and is about to run out of memory, invoke `at::detail::IPCCollect()` (declared in [`aten/src/ATen/DeviceIPC.h`](https://github.com/pytorch/pytorch/blob/main/aten/src/ATen/DeviceIPC.h)) before giving up. This releases any `IPCSentData` blocks in limbo whose consumers have already exited or dropped their tensors. Users can also trigger collection explicitly from Python via `torch.accelerator.ipc_collect()`.
 
-See [`aten/src/ATen/cuda/IPCCollectCallback.cpp`](https://github.com/pytorch/pytorch/blob/main/aten/src/ATen/cuda/IPCCollectCallback.cpp) for how CUDA hooks `at::detail::IPCCollect()` into its OOM retry path.
+See [`aten/src/ATen/cuda/IPCCollectCallback.cpp`](https://github.com/pytorch/pytorch/blob/main/aten/src/ATen/cuda/IPCCollectCallback.cpp) and [`aten/src/ATen/xpu/IPCCollectCallback.cpp`](https://github.com/pytorch/pytorch/blob/main/aten/src/ATen/xpu/IPCCollectCallback.cpp) for how CUDA and XPU hook `at::detail::IPCCollect()` into their OOM retry paths.
 
 ### 4. Python Multiprocessing Integration
 

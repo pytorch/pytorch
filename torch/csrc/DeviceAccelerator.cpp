@@ -2,9 +2,85 @@
 #include <c10/core/AllocatorConfig.h>
 #include <torch/csrc/DeviceAccelerator.h>
 #include <torch/csrc/Exceptions.h>
+#include <torch/csrc/utils.h>
 #include <torch/csrc/utils/device_lazy_init.h>
 
 namespace torch::accelerator {
+
+namespace {
+
+// The (key, value) pairs of `dict` as a new list, so that, on free-threaded
+// Python, another thread cannot drop an item while it is converted.
+std::vector<std::pair<py::object, py::object>> dictItems(py::handle dict) {
+  PyObject* items = PyDict_Items(dict.ptr());
+  if (!items) {
+    throw py::error_already_set();
+  }
+  return py::reinterpret_steal<py::list>(items)
+      .cast<std::vector<std::pair<py::object, py::object>>>();
+}
+
+// A SettingValue or SettingScalar from None, bool, int, float or str.
+template <typename Value>
+Value settingScalar(const std::string& key, py::handle value) {
+  if (value.is_none()) {
+    return std::monostate{};
+  }
+  if (py::isinstance<py::bool_>(value)) {
+    return value.cast<bool>();
+  }
+  if (py::isinstance<py::int_>(value)) {
+    const auto result = PyLong_AsUnsignedLongLong(value.ptr());
+    if (result != static_cast<unsigned long long>(-1) || !PyErr_Occurred()) {
+      return uint64_t{result};
+    }
+    PyErr_Clear();
+    // A negative int stays an integer, so that an integer option rejects it
+    // as a bad value (ValueError) and not as a bad type.
+    const auto negative = PyLong_AsLongLong(value.ptr());
+    if (negative == -1 && PyErr_Occurred()) {
+      PyErr_Clear();
+      TORCH_CHECK_VALUE(false, "Allocator option '", key, "' is out of range");
+    }
+    return int64_t{negative};
+  }
+  if (py::isinstance<py::float_>(value)) {
+    return value.cast<double>();
+  }
+  TORCH_CHECK_TYPE(
+      py::isinstance<py::str>(value),
+      "Allocator option '",
+      key,
+      "' must be None, bool, int, float, str or a dict of those, got ",
+      THPUtils_typename(value.ptr()));
+  return value.cast<std::string>();
+}
+
+c10::CachingAllocator::SettingKey settingKey(
+    const std::string& key,
+    py::handle name) {
+  if (py::isinstance<py::str>(name)) {
+    return name.cast<std::string>();
+  }
+  TORCH_CHECK_TYPE(
+      py::isinstance<py::int_>(name) && !py::isinstance<py::bool_>(name),
+      "Allocator option '",
+      key,
+      "' dict keys must be int or str, got ",
+      THPUtils_typename(name.ptr()));
+  const auto result = PyLong_AsUnsignedLongLong(name.ptr());
+  if (result == static_cast<unsigned long long>(-1) && PyErr_Occurred()) {
+    PyErr_Clear();
+    TORCH_CHECK_VALUE(
+        false,
+        "Allocator option '",
+        key,
+        "' dict keys must be non-negative integers below 2**64");
+  }
+  return result;
+}
+
+} // namespace
 
 void initModule(PyObject* module) {
   auto m = py::handle(module).cast<py::module>();
@@ -105,7 +181,10 @@ void initModule(PyObject* module) {
     return at::getDeviceAllocator(device_type)->initialized();
   });
 
-  m.def("_accelerator_emptyCache", []() { at::accelerator::emptyCache(); });
+  m.def(
+      "_accelerator_emptyCache",
+      []() { at::accelerator::emptyCache(); },
+      py::call_guard<py::gil_scoped_release>());
 
   m.def("_accelerator_emptyHostCache", []() {
     const auto device_type = at::accelerator::getAccelerator(true).value();
@@ -192,6 +271,35 @@ void initModule(PyObject* module) {
 
   m.def("_accelerator_setAllocatorSettings", [](std::string env) {
     c10::CachingAllocator::setAllocatorSettings(env);
+  });
+
+  m.def("_accelerator_getAllocatorSettingsDict", []() {
+    return c10::CachingAllocator::getAllocatorSettingsDict();
+  });
+
+  m.def("_accelerator_setAllocatorSettingsDict", [](const py::dict& settings) {
+    using c10::CachingAllocator::SettingDict;
+    using c10::CachingAllocator::SettingScalar;
+    using c10::CachingAllocator::SettingValue;
+    c10::CachingAllocator::Settings converted;
+    for (const auto& [key, value] : dictItems(settings)) {
+      TORCH_CHECK_TYPE(
+          py::isinstance<py::str>(key),
+          "Allocator option names must be str, got ",
+          THPUtils_typename(key.ptr()));
+      const auto name = key.cast<std::string>();
+      if (!py::isinstance<py::dict>(value)) {
+        converted.emplace(name, settingScalar<SettingValue>(name, value));
+        continue;
+      }
+      SettingDict dict;
+      for (const auto& [k, v] : dictItems(value)) {
+        dict.emplace(
+            settingKey(name, k), settingScalar<SettingScalar>(name, v));
+      }
+      converted.emplace(name, std::move(dict));
+    }
+    c10::CachingAllocator::setAllocatorSettingsDict(std::move(converted));
   });
 
   m.def("_accelerator_getDefaultGenerator", [](c10::DeviceIndex device_index) {
