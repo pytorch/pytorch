@@ -20,22 +20,34 @@ from torch._decomp import (
     remove_decompositions,
 )
 from torch._decomp.decompositions import (
+    _assert_binary_cross_entropy_inputs,
     _grid_sampler_2d as decomp_grid_sampler_2d,
     _index_add,
     adaptive_max_pool3d as decomp_adaptive_max_pool3d,
+    binary_cross_entropy as decomp_binary_cross_entropy,
+    binary_cross_entropy_backward as decomp_binary_cross_entropy_backward,
+    binary_cross_entropy_with_logits as decomp_binary_cross_entropy_with_logits,
     embedding_dense_backward as decomp_embedding_dense_backward,
     gelu_backward as decomp_gelu_backward,
+    glu_backward as decomp_glu_backward,
     hardsigmoid as decomp_hardsigmoid,
     hardsigmoid_backward as decomp_hardsigmoid_backward,
     hardswish as decomp_hardswish,
     hardswish_backward as decomp_hardswish_backward,
+    huber_loss_backward as decomp_huber_loss_backward,
     logit_backward as decomp_logit_backward,
     mish_backward as decomp_mish_backward,
+    mse_loss as decomp_mse_loss,
+    mse_loss_backward as decomp_mse_loss_backward,
     pw_cast_for_int_to_real,
     pw_cast_for_opmath,
     pw_cast_for_opmath_non_tensor_args,
     sigmoid_backward as decomp_sigmoid_backward,
     silu_backward as decomp_silu_backward,
+    smooth_l1_loss as decomp_smooth_l1_loss,
+    smooth_l1_loss_backward as decomp_smooth_l1_loss_backward,
+    soft_margin_loss as decomp_soft_margin_loss,
+    soft_margin_loss_backward as decomp_soft_margin_loss_backward,
     tanh_backward as decomp_tanh_backward,
 )
 from torch._decomp.decompositions_for_rng import extra_random_decomps
@@ -62,6 +74,7 @@ from torch._refs import (
 from torch._refs.nn.functional import (
     _aten_hardtanh as decomp_hardtanh,
     gelu as decomp_gelu,
+    huber_loss as decomp_huber_loss,
     softplus as decomp_softplus,
     threshold as decomp_threshold,
 )
@@ -158,6 +171,7 @@ decomps_to_exclude: list[torch._ops.OpOverload | torch._ops.OpOverloadPacket] = 
     aten.clamp_min,
     aten.gelu.default,
     aten.gelu_backward.default,
+    aten.glu_backward.default,
     aten.threshold.default,
     aten.hardtanh.default,
     aten.logit_backward.default,
@@ -166,6 +180,17 @@ decomps_to_exclude: list[torch._ops.OpOverload | torch._ops.OpOverloadPacket] = 
     aten.hardsigmoid.default,
     aten.hardsigmoid_backward.default,
     aten.mish_backward.default,
+    aten.huber_loss.default,
+    aten.huber_loss_backward.default,
+    aten.smooth_l1_loss.default,
+    aten.smooth_l1_loss_backward.default,
+    aten.soft_margin_loss.default,
+    aten.soft_margin_loss_backward.default,
+    aten.binary_cross_entropy.default,
+    aten.binary_cross_entropy_backward.default,
+    aten.binary_cross_entropy_with_logits.default,
+    aten.mse_loss.default,
+    aten.mse_loss_backward.default,
     aten.logaddexp2.default,
     aten.logit.default,
     aten.sigmoid_backward.default,
@@ -701,6 +726,291 @@ def _scalar_t_rounding(dtype: torch.dtype) -> Callable[[torch.Tensor], torch.Ten
     if dtype not in (torch.float16, torch.bfloat16):
         return lambda x: x
     return lambda x: x.to(dtype).float()
+
+
+@register_decomposition(aten.huber_loss.default)
+def huber_loss(
+    self: torch.Tensor, target: torch.Tensor, reduction: int = 1, delta: float = 1.0
+) -> torch.Tensor:
+    if not (
+        reduction == 0
+        and is_strict_cuda_triton(self.device)
+        and self.dtype in (torch.float16, torch.bfloat16)
+        and self.dtype == target.dtype
+        and delta > 0
+    ):
+        return decomp_huber_loss(self, target, reduction, delta)
+    r = _scalar_t_rounding(self.dtype)
+    delta_value = torch.scalar_tensor(delta, dtype=torch.float64, device=self.device)
+    delta_value = r(delta_value.float())
+    # Native abs promotes narrow inputs after the subtraction has rounded.
+    z = r(self.float() - target.float()).abs()
+    linear = delta_value * (z - r(0.5 * delta_value))
+    return torch.where(z < delta_value, 0.5 * z * z, linear).to(self.dtype)
+
+
+@register_decomposition(aten.huber_loss_backward.default)
+def huber_loss_backward(
+    grad_output: torch.Tensor,
+    self: torch.Tensor,
+    target: torch.Tensor,
+    reduction: int,
+    delta: float,
+) -> torch.Tensor:
+    if not (
+        reduction == 0
+        and is_strict_cuda_triton(self.device)
+        and self.dtype in (torch.float16, torch.bfloat16)
+        and grad_output.dtype == self.dtype == target.dtype
+        and delta > 0
+    ):
+        return decomp_huber_loss_backward(grad_output, self, target, reduction, delta)
+    r = _scalar_t_rounding(self.dtype)
+    grad = grad_output.float()
+    delta_value = torch.scalar_tensor(delta, dtype=torch.float64, device=self.device)
+    delta_value = r(delta_value.float())
+    x = r(self.float() - target.float())
+    negative = r(-1.0 * grad * delta_value)
+    positive = r(1.0 * grad * delta_value)
+    inner = torch.where(x > delta_value, positive, r(1.0 * x * grad))
+    return torch.where(x < -delta_value, negative, inner).to(self.dtype)
+
+
+@register_decomposition(aten.smooth_l1_loss.default)
+def smooth_l1_loss(
+    self: torch.Tensor, target: torch.Tensor, reduction: int = 1, beta: float = 1.0
+) -> torch.Tensor:
+    if not (
+        reduction == 0
+        and is_strict_cuda_triton(self.device)
+        and self.dtype in (torch.float16, torch.bfloat16, torch.float32, torch.float64)
+        and self.dtype == target.dtype
+        and beta > 0
+    ):
+        return decomp_smooth_l1_loss(self, target, reduction, beta)
+    compute_dtype = utils.get_computation_dtype(self.dtype)
+    r = _scalar_t_rounding(self.dtype)
+    beta_value = torch.scalar_tensor(beta, dtype=torch.float64, device=self.device)
+    beta_value = r(beta_value.to(compute_dtype))
+    z = r(self.to(compute_dtype) - target.to(compute_dtype)).abs()
+    quadratic = 0.5 * z * z / beta_value
+    loss = torch.where(z < beta_value, quadratic, z - r(0.5 * beta_value))
+    return loss.to(self.dtype)
+
+
+@register_decomposition(aten.smooth_l1_loss_backward.default)
+def smooth_l1_loss_backward(
+    grad_output: torch.Tensor,
+    self: torch.Tensor,
+    target: torch.Tensor,
+    reduction: int,
+    beta: float,
+) -> torch.Tensor:
+    if not (
+        reduction == 0
+        and is_strict_cuda_triton(self.device)
+        and self.dtype in (torch.float16, torch.bfloat16, torch.float32, torch.float64)
+        and grad_output.dtype == self.dtype == target.dtype
+        and beta > 0
+    ):
+        return decomp_smooth_l1_loss_backward(
+            grad_output, self, target, reduction, beta
+        )
+    compute_dtype = utils.get_computation_dtype(self.dtype)
+    r = _scalar_t_rounding(self.dtype)
+    grad = grad_output.to(compute_dtype)
+    beta_value = torch.scalar_tensor(beta, dtype=torch.float64, device=self.device)
+    beta_value = r(beta_value.to(compute_dtype))
+    x = r(self.to(compute_dtype) - target.to(compute_dtype))
+    inner = r(r(1.0 * x * grad) / beta_value)
+    inner = torch.where(x > beta_value, 1.0 * grad, inner)
+    return torch.where(x < -beta_value, -1.0 * grad, inner).to(self.dtype)
+
+
+@register_decomposition(aten.soft_margin_loss.default)
+def soft_margin_loss(
+    self: torch.Tensor, target: torch.Tensor, reduction: int = 1
+) -> torch.Tensor:
+    if not (
+        reduction == 0
+        and is_strict_cuda_triton(self.device)
+        and self.dtype in (torch.float16, torch.bfloat16)
+        and self.dtype == target.dtype
+    ):
+        return decomp_soft_margin_loss(self, target, reduction)
+    r = _scalar_t_rounding(self.dtype)
+    product = r(-self.float() * target.float())
+    return torch.log1p(r(torch.exp(product))).to(self.dtype)
+
+
+@register_decomposition(aten.soft_margin_loss_backward.default)
+def soft_margin_loss_backward(
+    grad_output: torch.Tensor,
+    self: torch.Tensor,
+    target: torch.Tensor,
+    reduction: int = 1,
+) -> torch.Tensor:
+    if not (
+        reduction == 0
+        and is_strict_cuda_triton(self.device)
+        and self.dtype in (torch.float16, torch.bfloat16, torch.float32, torch.float64)
+        and grad_output.dtype == self.dtype == target.dtype
+    ):
+        return decomp_soft_margin_loss_backward(grad_output, self, target, reduction)
+    compute_dtype = utils.get_computation_dtype(self.dtype)
+    r = _scalar_t_rounding(self.dtype)
+    x, y = self.to(compute_dtype), target.to(compute_dtype)
+    z = r(torch.exp(r(-y * x)))
+    result = r(r(y * z) * -1.0 / r(z + 1.0)) * grad_output.to(compute_dtype)
+    return result.to(self.dtype)
+
+
+@register_decomposition(aten.binary_cross_entropy_with_logits.default)
+def binary_cross_entropy_with_logits(
+    self: torch.Tensor,
+    target: torch.Tensor,
+    weight: torch.Tensor | None = None,
+    pos_weight: torch.Tensor | None = None,
+    reduction: int = 1,
+) -> torch.Tensor:
+    if not (
+        reduction == 0
+        and is_strict_cuda_triton(self.device)
+        and self.dtype in (torch.float16, torch.bfloat16)
+        and all(
+            value is None or value.dtype == self.dtype
+            for value in (target, weight, pos_weight)
+        )
+    ):
+        return decomp_binary_cross_entropy_with_logits(
+            self, target, weight, pos_weight, reduction
+        )
+    r = _scalar_t_rounding(self.dtype)
+    x, y = self.float(), target.float()
+    # log_sigmoid is its own fp16/bf16 kernel in eager, rounded on output.
+    log_sigmoid = torch.ops.aten.log_sigmoid.default(self).float()
+    if pos_weight is not None:
+        log_weight = r(r(r(pos_weight.float() - 1.0) * y) + 1.0)
+        log_sigmoid = r(log_sigmoid * log_weight)
+    loss = r(r(r(1.0 - y) * x) - log_sigmoid)
+    return (loss if weight is None else loss * weight.float()).to(self.dtype)
+
+
+_CUDA_BCE_EPSILON = struct.unpack("f", struct.pack("f", 1e-12))[0]
+
+
+@register_decomposition(aten.binary_cross_entropy.default)
+def binary_cross_entropy(
+    self: torch.Tensor,
+    target: torch.Tensor,
+    weight: torch.Tensor | None = None,
+    reduction: int = 1,
+) -> torch.Tensor:
+    if not (
+        reduction == 0
+        and is_strict_cuda_triton(self.device)
+        and self.dtype in (torch.float16, torch.bfloat16, torch.float32, torch.float64)
+        and self.dtype == target.dtype
+        and (weight is None or weight.dtype == self.dtype)
+    ):
+        return decomp_binary_cross_entropy(self, target, weight, reduction)
+    _assert_binary_cross_entropy_inputs(self, target)
+    compute_dtype = utils.get_computation_dtype(self.dtype)
+    r = _scalar_t_rounding(self.dtype)
+    x, y = self.to(compute_dtype), target.to(compute_dtype)
+    log_input = torch.clamp_min(r(torch.log(x)), -100)
+    log_complement = torch.clamp_min(r(torch.log1p(-x)), -100)
+    complement = r(y - 1.0)
+    if self.dtype in (torch.float16, torch.bfloat16):
+        loss = r(r(complement * log_complement) - r(y * log_input))
+    else:
+        loss = inductor_prims.fma(complement, log_complement, -(y * log_input))
+    if weight is not None:
+        loss = loss * weight.to(compute_dtype)
+    return loss.to(self.dtype)
+
+
+@register_decomposition(aten.binary_cross_entropy_backward.default)
+def binary_cross_entropy_backward(
+    grad_output: torch.Tensor,
+    self: torch.Tensor,
+    target: torch.Tensor,
+    weight: torch.Tensor | None = None,
+    reduction: int = 1,
+) -> torch.Tensor:
+    if not (
+        reduction == 0
+        and is_strict_cuda_triton(self.device)
+        and self.dtype in (torch.float16, torch.bfloat16, torch.float32, torch.float64)
+        and grad_output.dtype == self.dtype == target.dtype
+        and (weight is None or weight.dtype == self.dtype)
+    ):
+        return decomp_binary_cross_entropy_backward(
+            grad_output, self, target, weight, reduction
+        )
+    compute_dtype = utils.get_computation_dtype(self.dtype)
+    epsilon = torch.scalar_tensor(
+        _CUDA_BCE_EPSILON, dtype=compute_dtype, device=self.device
+    )
+    r = _scalar_t_rounding(self.dtype)
+    x, y = self.to(compute_dtype), target.to(compute_dtype)
+    denominator = torch.clamp_min(r(r(1.0 - x) * x), r(epsilon))
+    result = r(r(grad_output.to(compute_dtype) * r(x - y)) / denominator)
+    if weight is not None:
+        result = result * weight.to(compute_dtype)
+    return result.to(self.dtype)
+
+
+@register_decomposition(aten.mse_loss.default)
+def mse_loss(
+    self: torch.Tensor, target: torch.Tensor, reduction: int = 1
+) -> torch.Tensor:
+    if (
+        reduction == 0
+        and is_strict_cuda_triton(self.device)
+        and self.dtype in (torch.float16, torch.bfloat16)
+        and target.dtype == self.dtype
+    ):
+        r = _scalar_t_rounding(self.dtype)
+        difference = r(self.float() - target.float())
+        return (difference * difference).to(self.dtype)
+    return decomp_mse_loss(self, target, reduction)
+
+
+@register_decomposition(aten.mse_loss_backward.default)
+def mse_loss_backward(
+    grad_output: torch.Tensor,
+    self: torch.Tensor,
+    target: torch.Tensor,
+    reduction: int,
+) -> torch.Tensor:
+    if (
+        reduction == 0
+        and is_strict_cuda_triton(self.device)
+        and self.dtype in (torch.float16, torch.bfloat16)
+        and grad_output.dtype == self.dtype == target.dtype
+    ):
+        r = _scalar_t_rounding(self.dtype)
+        difference = r(self.float() - target.float())
+        return (r(2.0 * difference) * grad_output.float()).to(self.dtype)
+    return decomp_mse_loss_backward(grad_output, self, target, reduction)
+
+
+@register_decomposition(aten.glu_backward.default)
+@_strict_pw_cast(decomp_glu_backward)
+def glu_backward(
+    grad_output: torch.Tensor, self: torch.Tensor, dim: int
+) -> torch.Tensor:
+    if self.dim() == 0:
+        return decomp_glu_backward(grad_output, self, dim)
+    dim = utils.canonicalize_dim(self.dim(), dim)
+    if self.size(dim) % 2:
+        return decomp_glu_backward(grad_output, self, dim)
+    first, second = torch.chunk(self, 2, dim=dim)
+    sigmoid = torch.sigmoid(second)
+    grad_first = sigmoid * grad_output
+    grad_second = (1.0 - sigmoid) * sigmoid * grad_output * first
+    return torch.cat((grad_first, grad_second), dim=dim)
 
 
 @register_decomposition(aten.logaddexp2.default)

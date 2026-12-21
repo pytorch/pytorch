@@ -1024,8 +1024,29 @@ STRICT_CASES += [
             "operation": (
                 "cast",
                 "cube",
+                "mse",
+                "soft_margin",
+                "smooth_l1",
+                "huber",
+                "huber_backward",
+                "binary_cross_entropy",
+                "binary_cross_entropy_with_logits",
             ),
         },
+    ),
+    Case(
+        "binary_cross_entropy_fma",
+        lambda p, x, y, w: tuple(
+            torch.nn.functional.binary_cross_entropy(x, y, weight, reduction="none")
+            for weight in (None, w)
+        ),
+        lambda p: (
+            torch.rand(4096, device=p.device, dtype=p.dtype),
+            torch.rand(4096, device=p.device, dtype=p.dtype),
+            torch.randn(4096, device=p.device, dtype=p.dtype),
+        ),
+        dtypes=(torch.float32, torch.float64),
+        grid={"numerics": STRICT_MODES},
     ),
     Case(
         "quotient_specials",
@@ -1986,6 +2007,7 @@ class StrictNumericsCompileTest(StrictNumericsTestCase):
             if op.name
             in (
                 "nn.functional.gelu",
+                "nn.functional.glu",
                 "nn.functional.hardswish",
                 "nn.functional.mish",
                 "nn.functional.silu",
@@ -2010,6 +2032,8 @@ class StrictNumericsCompileTest(StrictNumericsTestCase):
         ).requires_grad_()
         grad = torch.linspace(-1.3, 1.7, x.numel(), device=device, dtype=dtype)
         grad[:2] = torch.tensor([0.0, -0.0], device=device, dtype=dtype)
+        if op.name == "nn.functional.glu":
+            grad = grad[: x.numel() // 2]
         kwargs = {}
         if op.name == "nn.functional.gelu":
             kwargs = {"approximate": "tanh"}
