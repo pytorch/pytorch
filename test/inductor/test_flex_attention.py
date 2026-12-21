@@ -7,6 +7,7 @@ import json
 import math
 import os
 import random
+import re
 import string
 import tempfile
 import types
@@ -32,7 +33,7 @@ from torch._inductor.exc import InductorError
 from torch._inductor.runtime.hints import DeviceProperties, get_warp_size
 from torch._inductor.runtime.triton_compat import HAS_WARP_SPEC
 from torch._inductor.test_case import TestCase as InductorTestCase
-from torch._inductor.utils import fresh_cache, run_and_get_code
+from torch._inductor.utils import fresh_cache, run_and_get_code, run_and_get_kernels
 from torch.nn.attention import SDPBackend
 from torch.nn.attention.flex_attention import (
     _apply_kernel_options,
@@ -5599,6 +5600,76 @@ def forward(self, arg0_1, arg1_1, arg2_1, arg3_1, arg4_1):
 
     @supported_platform
     @skip_on_cpu
+    @skip_on_mps  # reads the Triton flex template's metadata from generated code
+    def test_packing_in_graph_keeps_flex_kernel(self, device):
+        # Zero-filling and slice-assigning q/k/v in the same graph as
+        # flex_attention (in-context packing) must not change the flex kernel:
+        # the same tile and launch config, and output bitwise equal to a
+        # standalone compile of flex_attention on the packed tensors. The
+        # template kernel's name lists the packing ops (zeros, copy, slice)
+        # because the template gets the origins of its unrealized inputs; it
+        # does not fuse them. Verified on ROCm (MI300X); unverified on CUDA/XPU.
+        B, H, L, D = 1, 2, 256, 64
+        q, k, v = (torch.randn(B, L // 2, H, D, device=device) for _ in range(3))
+        block_mask = create_block_mask(
+            lambda b, h, q_idx, kv_idx: kv_idx <= q_idx, None, None, L, L, device=device
+        )
+
+        def pack(x):
+            out = torch.zeros(B, L, H, D, device=device, dtype=x.dtype)
+            out[:, : L // 2] = x
+            return out
+
+        def attend(qp, kp, vp):
+            return flex_attention(
+                qp.transpose(1, 2),
+                kp.transpose(1, 2),
+                vp.transpose(1, 2),
+                block_mask=block_mask,
+                kernel_options={"BACKEND": "TRITON"},
+            )
+
+        def pack_and_attend(q, k, v):
+            return attend(pack(q), pack(k), pack(v))
+
+        def flex_template_meta(kernels):
+            # (BLOCK_M, BLOCK_N, num_stages, num_warps) of the flex forward
+            # template: the one Triton template kernel that reads the block mask
+            flex = [
+                src
+                for src in kernels
+                if "@triton_heuristics.template(" in src
+                and "SPARSE_KV_BLOCK_SIZE" in src
+            ]
+            self.assertEqual(len(flex), 1)
+            (src,) = flex
+            tiles = [
+                re.search(rf"\b{name} : tl.constexpr = (\d+)", src)
+                for name in ("BLOCK_M", "BLOCK_N")
+            ]
+            launch = re.search(
+                r"@triton_heuristics\.template\(\s*num_stages=(\d+),\s*num_warps=(\d+)",
+                src,
+            )
+            self.assertTrue(all(tiles) and launch is not None)
+            return tuple(int(m.group(1)) for m in tiles) + (
+                int(launch.group(1)),
+                int(launch.group(2)),
+            )
+
+        with config.patch(max_autotune=False):
+            ref, ref_kernels = run_and_get_kernels(
+                torch.compile(attend, fullgraph=True), pack(q), pack(k), pack(v)
+            )
+            torch._dynamo.reset()
+            out, kernels = run_and_get_kernels(
+                torch.compile(pack_and_attend, fullgraph=True), q, k, v
+            )
+        self.assertTrue(torch.equal(out, ref))
+        self.assertEqual(flex_template_meta(kernels), flex_template_meta(ref_kernels))
+
+    @supported_platform
+    @skip_on_cpu
     @skip_on_mps  # asserts Triton "NUM_XCCS : tl.constexpr" in generated code
     def test_xcc_remap(self, device):
         # 2 * 5 * cdiv(448, BLOCK_M) programs is not a multiple of 3 for any
@@ -6744,21 +6815,39 @@ def forward(self, arg0_1, arg1_1, arg2_1, arg3_1, arg4_1):
     @skip_on_cpu
     @skip_on_mps  # asserts Triton-specific BLOCK_M/BLOCK_N divisibility error
     def test_invalid_block_size(self, device):
-        # Create tensors on different devices
-        q, k, v = (torch.randn(1, 8, 128, 64, device=device) for _ in range(3))
+        # An unpinned default tile shrinks to the largest power of two (>= 16)
+        # that divides the sparse block size, so a block size no such power of
+        # two divides (40) still raises.
+        # 160 (a multiple of 40) keeps Q above the decode cutoff, so this hits
+        # the forward template's check.
+        q, k, v = (torch.randn(1, 8, 160, 64, device=device) for _ in range(3))
 
         expected_error_message = (
             "Invalid FlexAttention forward kernel options: Q and KV block sizes "
             "must be divisible by the selected tile sizes.*"
-            "SPARSE_Q_BLOCK_SIZE=96.*SPARSE_KV_BLOCK_SIZE=96.*"
+            "SPARSE_Q_BLOCK_SIZE=40.*SPARSE_KV_BLOCK_SIZE=40.*"
             "BLOCK_M=\\d+.*BLOCK_N=\\d+"
         )
         block_mask = create_block_mask(
-            noop_mask, 1, 8, 128, 128, BLOCK_SIZE=96, device=device
+            noop_mask, 1, 8, 160, 160, BLOCK_SIZE=40, device=device
         )
 
         with self.assertRaisesRegex(RuntimeError, expected_error_message):
             torch.compile(flex_attention)(q, k, v, block_mask=block_mask)
+
+    @supported_platform
+    @skip_on_cpu
+    @skip_on_mps  # Triton-specific default tile fitting
+    def test_default_tile_fits_non_pow2_block_size(self, device):
+        # A 96 block, which used to raise with the default config, now runs:
+        # the unpinned default tile shrinks to 32, which divides 96.
+        q, k, v = (torch.randn(1, 8, 192, 64, device=device) for _ in range(3))
+        block_mask = create_block_mask(
+            noop_mask, 1, 8, 192, 192, BLOCK_SIZE=96, device=device
+        )
+        out = torch.compile(flex_attention)(q, k, v, block_mask=block_mask)
+        ref = flex_attention(q, k, v, block_mask=block_mask)
+        torch.testing.assert_close(out, ref, atol=2e-2, rtol=2e-2)
 
     @supported_platform
     @skip_on_cpu
