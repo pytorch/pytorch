@@ -27,6 +27,7 @@ from torch._higher_order_ops.utils import (
 )
 from torch._ops import HigherOrderOperator
 from torch._subclasses.fake_tensor import FakeTensorMode
+from torch.amp.autocast_mode import _get_autocast_dtypes
 from torch.fx.experimental.proxy_tensor import ProxyTorchDispatchMode, track_tensor_tree
 from torch.utils._python_dispatch import _get_current_dispatch_mode
 
@@ -287,6 +288,7 @@ class SwitchAutogradOp(torch.autograd.Function):
         # bw_graph in backward.
         ctx._fw_include_key_set = torch._C._dispatch_tls_local_include_set()
         ctx._fw_exclude_key_set = torch._C._dispatch_tls_local_exclude_set()
+        ctx._fw_autocast_dtypes = _get_autocast_dtypes()
         save_values_for_backward(ctx, operands)
 
         with torch._C._AutoDispatchBelowAutograd():
@@ -321,6 +323,7 @@ class SwitchAutogradOp(torch.autograd.Function):
                 ctx._fw_include_key_set,
                 ctx._fw_exclude_key_set,
                 force_enable_grad=True,
+                fw_autocast_dtypes=ctx._fw_autocast_dtypes,
             )
             branches_bw_gm.append(bw_gm)
             if not grads_tensor_masks:

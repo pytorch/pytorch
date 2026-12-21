@@ -33,6 +33,7 @@ from torch._higher_order_ops.utils import (
 )
 from torch._ops import HigherOrderOperator
 from torch._subclasses.fake_tensor import FakeTensorMode, is_fake_tensor
+from torch.amp.autocast_mode import _get_autocast_dtypes
 from torch.fx.experimental.proxy_tensor import ProxyTorchDispatchMode, track_tensor_tree
 from torch.utils._python_dispatch import _get_current_dispatch_mode
 
@@ -337,6 +338,7 @@ class CondAutogradOp(torch.autograd.Function):
         # the bw_graph in backward.
         ctx._fw_include_key_set = torch._C._dispatch_tls_local_include_set()
         ctx._fw_exclude_key_set = torch._C._dispatch_tls_local_exclude_set()
+        ctx._fw_autocast_dtypes = _get_autocast_dtypes()
         save_values_for_backward(ctx, operands)
 
         with torch._C._AutoDispatchBelowAutograd():
@@ -355,6 +357,7 @@ class CondAutogradOp(torch.autograd.Function):
             ctx._fw_include_key_set,
             ctx._fw_exclude_key_set,
             force_enable_grad=True,
+            fw_autocast_dtypes=ctx._fw_autocast_dtypes,
         )
         false_wrapped, _ = create_fn_remove_none(ctx._false_bw_fn)
         false_bw_gm = materialize_as_graph(
@@ -363,6 +366,7 @@ class CondAutogradOp(torch.autograd.Function):
             ctx._fw_include_key_set,
             ctx._fw_exclude_key_set,
             force_enable_grad=True,
+            fw_autocast_dtypes=ctx._fw_autocast_dtypes,
         )
         # Keep the seq_nr of the bw subgraphs when the HOP re-traces them, so
         # backward nodes match their own forward node in copy_fwd_metadata_to_bw_nodes.
