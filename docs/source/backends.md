@@ -499,18 +499,19 @@ depending on how many rows the call reduces. `amax` and `amin` results are equal
 though the sign of zero and NaN payloads can differ. The overrides replace the ATen CUDA
 kernels, so internal callers such as autograd's `sum_to` are served too, CUDA graph
 captures and profiler traces show the CuTeDSL kernels in place of ATen's, and a CuTeDSL
-compile or launch failure on a served call raises rather than falling back to ATen. By
-default the Python `out=` overloads (`sum.IntList_out`, `mean.out`, `mean.dtype_out`,
-`amax.out`, `amin.out` and `prod.int_out`), full `prod()`, other input dtypes and `dtype=`
-requests outside float16, bfloat16 and float32 stay on ATen, so
-`torch.sum(x, 1)` and `torch.sum(x, 1, out=o)` can differ bitwise; `aten::sum.out` routes
-through `sum.dim_IntList` and is served. Setting `PYTORCH_NATIVE_INNER_TREE` to `1` puts
-served calls in inner-tree order, warning once per reason and running unordered where a
-layout cannot take it; `strict` raises there instead, `""` or `0` leaves the order off,
-and any other value makes served calls raise `ValueError`. Declined calls and the Python
-`out=` overloads go to ATen and ignore it. To keep ATen, pass the overload names
-`sum.dim_IntList`, `mean.dim`, `prod.dim_int`, `amax` and `amin` to `disable_operations`,
-or set
+compile or launch failure on a served call raises rather than falling back to ATen. Full
+`prod()`, other input dtypes and `dtype=` requests outside float16, bfloat16 and float32
+stay on ATen. The `out=` overloads (`sum.IntList_out`, `mean.out`, `mean.dtype_out`,
+`amax.out`, `amin.out` and `prod.int_out`) are served too, computing in the dtype of
+`out` and resizing it as ATen does; an `out` with stride-0 (expanded) dims, on another
+device or of a dtype other than float16, bfloat16 and float32 stays on ATen.
+`aten::sum.out` routes through `sum.dim_IntList` and is served. Setting
+`PYTORCH_NATIVE_INNER_TREE` to `1` puts served calls in inner-tree order, warning once per
+reason and running unordered where a layout cannot take it; `strict` raises there instead,
+`""` or `0` leaves the order off, and any other value makes served calls raise
+`ValueError`. Declined calls go to ATen and ignore it. To keep ATen, pass the overload
+names `sum.dim_IntList`, `mean.dim`, `prod.dim_int`, `amax` and `amin`, and the `out=`
+overload names above except `mean.dtype_out`, to `disable_operations`, or set
 `torch.backends.python_native.cutedsl.enabled = False`, which turns off every
 conditional CuTeDSL override, not only these reductions (unconditional ones, such as
 `quantize_tensor`'s, stay). The `cutedsl.disabled()` context manager does the

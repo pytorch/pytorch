@@ -102,7 +102,7 @@ def stream(device_index: int | None = None) -> cuda.CUstream:
 
 
 class _View(NamedTuple):
-    slot: int  # -1 for the recorded input, else a buffer index
+    slot: int  # -1 for the recorded input, -2 for the bound output, else a buffer index
     whole: bool  # the operand is the slot's tensor itself
     size: tuple[int, ...]
     stride: tuple[int, ...]
@@ -160,12 +160,21 @@ class LaunchRecord:
     sighting; the first rule above is what protects tensors first passed as launch
     outputs. Buffers are keyed by storage, since views made below autograd do not
     record their base.
+
+    A bound output `out`, which must not share x's storage, is like x: a replay writes
+    the caller's tensor in its place, so the replay key must cover out's metadata too.
     """
 
-    def __init__(self, x: torch.Tensor) -> None:
-        self._x = x
+    def __init__(self, x: torch.Tensor, out: torch.Tensor | None = None) -> None:
         self._device = x.device
         self._slots = {_storage_id(x): -1}
+        # x and the bound output, by slot.
+        self._bound = {-1: x}
+        if out is not None:
+            if _storage_id(out) == _storage_id(x):
+                raise AssertionError("a bound output must not share x's storage")
+            self._slots[_storage_id(out)] = -2
+            self._bound[-2] = out
         # Holding the buffers keeps their storage ids unique while recording.
         self._buffers: list[torch.Tensor] = []
         self._allocs: list[tuple[int, torch.dtype]] = []
@@ -197,7 +206,8 @@ class LaunchRecord:
             numel = t.untyped_storage().nbytes() // t.element_size()
             self._allocs.append((numel, t.dtype))
         if slot < 0:
-            dtype, whole = self._x.dtype, _geometry(self._x)
+            bound = self._bound[slot]
+            dtype, whole = bound.dtype, _geometry(bound)
         else:
             numel, dtype = self._allocs[slot]
             whole = ((numel,), (1,), 0)
@@ -224,7 +234,7 @@ class LaunchRecord:
 
     def finish(self, outs: Sequence[torch.Tensor]) -> "LaunchReplay | None":
         views = [self._view(out, written=False) for out in outs]
-        bufs = [view for view in views if view is not None and view.slot >= 0]
+        bufs = [view for view in views if view is not None and view.slot != -1]
         if not self._ok or not outs or len({view.slot for view in bufs}) < len(outs):
             return None
         devices = list(dict.fromkeys(device for _, device, _, _ in self._launches))
@@ -257,8 +267,9 @@ def _compile_params(
         start = len(slots)
         for i, value in enumerate(values):
             if isinstance(value, _View):
-                # launch() exports ins, params[0], read-only, and only x can be COW.
-                wrapped = (path + (i,))[0] == 0 and value.slot < 0
+                # launch() exports ins, params[0], read-only; of x and the bound out,
+                # which may both be COW, only x is read.
+                wrapped = (path + (i,))[0] == 0 and value.slot == -1
                 slots.append((path, i, value, wrapped))
             elif isinstance(value, list):
                 at = len(lists)
@@ -272,12 +283,15 @@ def _compile_params(
 
 
 @contextmanager
-def recording(x: torch.Tensor) -> Iterator[LaunchRecord]:
-    """Record the launches made from `x` in this context. Recordings must not nest: a
-    nested recording would hide its launches from the outer one, so nesting raises."""
+def recording(
+    x: torch.Tensor, out: torch.Tensor | None = None
+) -> Iterator[LaunchRecord]:
+    """Record the launches made from `x` (writing the bound `out`, if given) in this
+    context. Recordings must not nest: a nested recording would hide its launches from
+    the outer one, so nesting raises."""
     if _RECORD.get() is not None:
         raise RuntimeError("launch recordings must not nest")
-    record = LaunchRecord(x)
+    record = LaunchRecord(x, out)
     token = _RECORD.set(record)
     try:
         yield record
@@ -307,8 +321,15 @@ class LaunchReplay:
         self._devices = devices
         self._launches = launches
         self._outs = outs
+        views = [v for ln in launches for _, _, v, _ in ln.slots] + outs
+        self._binds_out = any(v.slot == -2 for v in views)
 
-    def __call__(self, x: torch.Tensor) -> tuple[torch.Tensor, ...]:
+    def __call__(
+        self, x: torch.Tensor, out: torch.Tensor | None = None
+    ) -> tuple[torch.Tensor, ...]:
+        """Replay on `x`, writing `out` where the recording wrote its bound output."""
+        if self._binds_out and out is None:
+            raise AssertionError("this replay writes a bound output")
         bufs = [
             torch.empty(numel, dtype=dtype, device=self._device)
             for numel, dtype in self._allocs
@@ -317,6 +338,8 @@ class LaunchReplay:
         # would strip) is exported through read_only().
         wrap = type(x) is not torch.Tensor or torch._C._is_cow_tensor(x)
         streams = [stream(device) for device in self._devices]
+        # Slots -1 and -2 (x and the bound output) index this pair from the end.
+        bound = (x if out is None else out, x)
         for fn, device, template, lists, slots in self._launches:
             params = list(template)
             for path in lists:
@@ -325,7 +348,7 @@ class LaunchReplay:
                     parent = parent[i]
                 parent[path[-1]] = list(parent[path[-1]])
             for path, i, view, wrapped in slots:
-                t = x if view.slot < 0 else bufs[view.slot]
+                t = bound[view.slot] if view.slot < 0 else bufs[view.slot]
                 if not view.whole:
                     t = t.as_strided(view.size, view.stride, view.offset)
                 if wrapped and wrap:
@@ -335,11 +358,14 @@ class LaunchReplay:
                     parent = parent[j]
                 parent[i] = t
             fn(*params, streams[device])
-        outs = []
+        results = []
         for view in self._outs:
-            out = bufs[view.slot]
+            if view.slot == -2:
+                results.append(bound[-2])
+                continue
+            res = bufs[view.slot]
             if not view.whole:
                 # Outputs own their storage rather than viewing a buffer.
-                out.as_strided_(view.size, view.stride, view.offset)
-            outs.append(out)
-        return tuple(outs)
+                res.as_strided_(view.size, view.stride, view.offset)
+            results.append(res)
+        return tuple(results)
