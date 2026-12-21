@@ -36,6 +36,7 @@ import torch.random
 from torch import sym_float, sym_int
 from torch._custom_class_base import CustomClassBase
 from torch._dynamo import compiled_autograd
+from torch._guards import ReconstructionStatus
 from torch._library.opaque_object import (
     is_opaque_constant_type,
     is_opaque_symbolic_type,
@@ -406,6 +407,13 @@ class TensorVariable(VariableTracker):
         "_is_name_set",
         *VariableTracker._nonvar_fields,
     }
+
+    def can_reconstruct(
+        self, codegen: "PyCodegen", *, visiting: set[int]
+    ) -> ReconstructionStatus:
+        if type(self) is TensorVariable and isinstance(self.proxy, torch.fx.Proxy):
+            return ReconstructionStatus.PROVEN
+        return ReconstructionStatus.UNKNOWN
 
     def reconstruct_pycode(self, codegen) -> str:
         if id(self.proxy) in codegen.graph_outputs:
@@ -3253,6 +3261,24 @@ class SymNodeVariable(VariableTracker):
         "sym_num",
         *VariableTracker._nonvar_fields,
     }
+
+    def can_reconstruct(
+        self, codegen: "PyCodegen", *, visiting: set[int]
+    ) -> ReconstructionStatus:
+        if type(self) is not SymNodeVariable or not isinstance(
+            self.proxy, torch.fx.Proxy
+        ):
+            return ReconstructionStatus.UNKNOWN
+        if (
+            codegen.graph_output_var is None
+            and not codegen.reconstruction_graph_outputs
+        ):
+            return ReconstructionStatus.UNKNOWN
+        return (
+            ReconstructionStatus.PROVEN
+            if type(self.sym_num) in (torch.SymInt, torch.SymBool)
+            else ReconstructionStatus.UNKNOWN
+        )
 
     def debug_repr(self) -> str:
         return repr(self.sym_num)

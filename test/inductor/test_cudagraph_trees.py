@@ -1938,25 +1938,30 @@ if HAS_CUDA_AND_TRITON or HAS_XPU_AND_TRITON:
         @torch._inductor.config.patch(
             {"fx_graph_cache": True, "fx_graph_remote_cache": False}
         )
+        @parametrize("aliased", (False, True))
         @parametrize("graph_partition", (False, True))
-        def test_input_mutated_in_backward(self, device, graph_partition):
-            # The backward writes to buf, which the forward reads. The compiled
-            # forward returns a static copy of buf, so the write has to go to
-            # the caller's buf instead, also on an AOTAutogradCache hit.
+        def test_input_mutated_in_backward(self, device, graph_partition, aliased):
+            # The backward writes to buf, which the forward reads (when aliased,
+            # through the synthetic base of buf and y). The compiled forward
+            # returns a static copy of that input, so the write has to go to the
+            # caller's buf instead, also on an AOTAutogradCache hit.
             class Fn(torch.autograd.Function):
                 @staticmethod
-                def forward(ctx, x, buf):
+                def forward(ctx, x, buf, y):
                     ctx.save_for_backward(buf)
-                    return x * 2 + buf.sum()
+                    return x * 2 + buf.sum() + y.sum()
 
                 @staticmethod
                 def backward(ctx, grad):
                     (buf,) = ctx.saved_tensors
                     buf.add_(1)
-                    return grad * 2, None
+                    return grad * 2, None, None
 
-            def f(x, buf):
-                return Fn.apply(x, buf)
+            def f(x, buf, y):
+                return Fn.apply(x, buf, y)
+
+            def other_input(buf):
+                return buf.view(-1) if aliased else torch.ones(4, device=device)
 
             counters.clear()
             AOTAutogradCache.clear()
@@ -1971,7 +1976,8 @@ if HAS_CUDA_AND_TRITON or HAS_XPU_AND_TRITON:
                             torch.ones(4, device=device, requires_grad=True)
                             for _ in range(2)
                         )
-                        out, opt_out = f(x, buf), opt_f(opt_x, opt_buf)
+                        out = f(x, buf, other_input(buf))
+                        opt_out = opt_f(opt_x, opt_buf, other_input(opt_buf))
                         out.sum().backward()
                         opt_out.sum().backward()
                         self.assertEqual(out, opt_out)

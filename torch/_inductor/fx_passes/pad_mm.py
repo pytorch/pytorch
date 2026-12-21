@@ -1,6 +1,5 @@
 import functools
 import itertools
-import math
 import operator
 import typing
 from collections.abc import Callable, Sequence
@@ -390,23 +389,20 @@ def get_pad_cache() -> torch._inductor.codecache.LocalCache:
     return torch._inductor.codecache.LocalCache()
 
 
-def _pad_cache_lookup(key: str) -> Any:
-    if torch._inductor.config.force_disable_caches:
-        return None
-    return get_pad_cache().lookup(key)
+def get_cached_should_pad(key: str) -> bool:
+    return get_pad_cache().lookup(key)  # type: ignore[return-value]
 
 
-def _pad_cache_set(key: str, value: Any) -> None:
-    if not torch._inductor.config.force_disable_caches:
-        get_pad_cache().set_value(key, value=value)
+def set_cached_should_pad(key: str, value: bool) -> None:
+    return get_pad_cache().set_value(key, value=value)
 
 
 def get_cached_base_mm_benchmark_time(key: str) -> float:
-    return _pad_cache_lookup(key)
+    return get_pad_cache().lookup(key)  # type: ignore[return-value]
 
 
 def set_cached_base_mm_benchmark_time(key: str, value: float) -> None:
-    _pad_cache_set(key, value)
+    return get_pad_cache().set_value(key, value=value)
 
 
 def _pad_device_key(device: torch.device) -> str:
@@ -516,7 +512,7 @@ def should_exclude_padding_time(match: Match, arg_name: str) -> bool:
     return node_def.op != "placeholder"
 
 
-def is_padded_faster(ori_time: float, pad_time: float) -> bool:
+def is_padded_faster(key: str, ori_time: float, pad_time: float) -> bool:
     """
     Determines if padding is beneficial by comparing benchmark times.
     Helper function that applies a multiplier to account for memory ops overhead.
@@ -530,7 +526,9 @@ def is_padded_faster(ori_time: float, pad_time: float) -> bool:
             "shape_padding_multiplier"
         ].get("value", 1.1)
         counters["inductor"]["shape_padding_multiplier"] += 1
-    return _skip_do_bench_times or ori_time > pad_time * multiplier
+    padded_is_faster = _skip_do_bench_times or ori_time > pad_time * multiplier
+    set_cached_should_pad(key, padded_is_faster)
+    return padded_is_faster
 
 
 def should_pad_mm_bf16(
@@ -587,37 +585,17 @@ def should_pad(
 def get_do_bench(device_type: str) -> Callable[[Callable[[], Any]], float]:
     # A device *type*, not the operand's torch.device: benchmarking's
     # _normalize_gpu_device_type collapses any torch.device to its type. The
-    # Inductor/TorchProfiler benchmarkers honor it (L2 flush buffer and events);
+    # Inductor/TorchProfiler benchmarkers honor it (flush buffer, and timing events
+    # or profiler activities);
     # TritonBenchmarker ignores device_type (not in its triton_do_bench
     # signature), so Triton timings are taken on the process's active device:
     # per-index benchmarking stays a caller-side concern here too.
-    benchmarker = torch._inductor.runtime.benchmarking.benchmarker
-    bench = benchmarker.benchmark_gpu
-    if device_type == "cuda":
-        # Replaying a CUDA graph keeps the host's launch latency out of the
-        # timing; a GEMM shorter than its launch would otherwise be timed as the
-        # launch. Ten calls per replay also amortize the replay's own launch.
-        bench = functools.partial(
-            benchmarker.benchmark_gpu_with_cuda_graph, cudagraph_unroll=10
-        )
     return functools.partial(
         # pyrefly: ignore [bad-argument-type]
-        bench,
+        torch._inductor.runtime.benchmarking.benchmarker.benchmark_gpu,
         warmup=5,
         device_type=device_type,
     )
-
-
-def pad_copy_bytes(t: Tensor, pads: Sequence[int], pre_padded: bool) -> int:
-    """Bytes moved to pad t by pads (one per dim): only the zero tail if its
-    producer can write the padded layout directly, else a copy."""
-    shape = hint_symbols(t.shape)
-    numel = math.prod(shape)
-    padded_numel = math.prod(d + p for d, p in zip(shape, pads))
-    if numel == padded_numel:
-        return 0
-    moved = padded_numel - numel if pre_padded else numel + padded_numel
-    return moved * t.element_size()
 
 
 @memoizers.should_pad_memoizer.memoize(
@@ -673,42 +651,13 @@ def _should_pad(
         ):
             return False
 
-        is_bmm = op is torch.ops.aten.bmm
-        mat1_pre_padded = should_exclude_padding_time(match, "mat1")
-        mat2_pre_padded = should_exclude_padding_time(match, "mat2")
-        # The pad is priced, not timed: in the compiled graph it is an Inductor
-        # kernel, often fused into its producer, not eager constant_pad_nd.
-        batch = (0,) if is_bmm else ()
-        pad_bytes = pad_copy_bytes(
-            mat1, (*batch, m_padded_length, k_padded_length), mat1_pre_padded
-        ) + pad_copy_bytes(
-            mat2, (*batch, k_padded_length, n_padded_length), mat2_pre_padded
-        )
-        input_pads: list[int] = []
-        if input is not None:
-            # the dims pad_addmm pads in the bias: those it does not broadcast
-            input_shape = hint_symbols(input.shape)
-            input_pads = [0] * input.dim()
-            if input.dim() in (1, 2) and input_shape[-1] != 1:
-                input_pads[-1] = n_padded_length
-            if input.dim() == 2 and input_shape[0] != 1:
-                input_pads[0] = m_padded_length
-            pad_bytes += pad_copy_bytes(input, input_pads, False)
-        dram_gbps = utils.get_device_dram_gbps(mat1.device)
-        pad_cost = pad_bytes / (dram_gbps * 1e6) if dram_gbps else 0.0
-
         # We don't want to look up the cache for cases that are trivially false
-        # since it does file io. Times, not decisions, are cached: both are
-        # independent of the operands' producers, which only change pad_cost.
-        # The suffixes keep them apart from entries timed the old way.
-        base_key = should_pad_bench_key(
-            match, mat1, mat2, op, input, is_base_time_key=True
-        )
-        ori_time_key, pad_time_key = f"{base_key} orig", f"{base_key} padded"
-        ori_time = get_cached_base_mm_benchmark_time(ori_time_key)
-        pad_time = get_cached_base_mm_benchmark_time(pad_time_key)
-        if ori_time is not None and pad_time is not None:
-            return is_padded_faster(ori_time, pad_time + pad_cost)
+        # since it does file io
+        key = should_pad_bench_key(match, mat1, mat2, op, input)
+
+        cached_pad = get_cached_should_pad(key)
+        if cached_pad is not None:
+            return cached_pad
 
         def realize_tensor(t):
             if is_fake_tensor(t):
@@ -725,26 +674,98 @@ def _should_pad(
 
         mat1 = realize_tensor(mat1)
         mat2 = realize_tensor(mat2)
-        if input is not None:
-            input = realize_tensor(input)
-        mat1_pad = pad_mat1(
-            mat1,
-            m_padded_length=m_padded_length,
-            k_padded_length=k_padded_length,
-            is_bmm=is_bmm,
-        )
-        mat2_pad = pad_mat2(
-            mat2,
-            k_padded_length=k_padded_length,
-            n_padded_length=n_padded_length,
-            is_bmm=is_bmm,
-        )
-        input_pad = input
-        if input is not None:
-            pad_arg = [x for p in reversed(input_pads) for x in (0, p)]
-            input_pad = aten.constant_pad_nd(input, pad_arg)
 
-        # Each arm is a single GEMM: the pads run outside the timed region.
+        # since we key on whether or not the inputs can be memory planned, set cache for the
+        # original time which is unaffected by whether or not the input can be planned
+        ori_time_key = should_pad_bench_key(
+            match, mat1, mat2, op, input, is_base_time_key=True
+        )
+        ori_time = get_cached_base_mm_benchmark_time(ori_time_key)
+        if ori_time is None and op is torch.ops.aten.addmm and input is not None:
+            # realize bias for addmm
+            input = realize_tensor(input)
+
+        mat1_pad = mat1
+        mat2_pad = mat2
+
+        is_bmm = op is torch.ops.aten.bmm
+
+        mat1_pre_padded = should_exclude_padding_time(match, "mat1")
+        fns = []
+        if mat1_pre_padded and (m_padded_length or k_padded_length):
+            mat1_pad = pad_mat1(
+                mat1_pad,
+                m_padded_length=m_padded_length,
+                k_padded_length=k_padded_length,
+                is_bmm=is_bmm,
+            )
+
+            def write_pad():
+                if is_bmm:
+                    mat1_pad[:, -m_padded_length:, -k_padded_length:].fill_(0)
+                else:
+                    mat1_pad[-m_padded_length:, -k_padded_length:].fill_(0)
+
+            fns.append(write_pad)
+
+        mat2_pre_padded = should_exclude_padding_time(match, "mat2")
+        if mat2_pre_padded and (k_padded_length or n_padded_length):
+            mat2_pad = pad_mat2(
+                mat2_pad,
+                k_padded_length=k_padded_length,
+                n_padded_length=n_padded_length,
+                is_bmm=is_bmm,
+            )
+
+            def write_pad():
+                if is_bmm:
+                    mat2_pad[:, -k_padded_length:, -n_padded_length:].fill_(0)
+                else:
+                    mat2_pad[-k_padded_length:, -n_padded_length:].fill_(0)
+
+            fns.append(write_pad)
+
+        if op is torch.ops.aten.addmm:
+            input_pad = None
+            if input is not None and check_device(input, mat1):
+                input_pad = torch.randn_like(input)
+            fns.append(
+                lambda: pad_addmm(
+                    input_pad,
+                    mat1_pad,
+                    mat2_pad,
+                    m_padded_length,
+                    k_padded_length,
+                    n_padded_length,
+                    mat1_pre_padded=mat1_pre_padded,
+                    mat2_pre_padded=mat2_pre_padded,
+                )
+            )
+        elif op is torch.ops.aten.mm:
+            fns.append(
+                lambda: pad_mm(
+                    mat1_pad,
+                    mat2_pad,
+                    m_padded_length,
+                    k_padded_length,
+                    n_padded_length,
+                    mat1_pre_padded=mat1_pre_padded,
+                    mat2_pre_padded=mat2_pre_padded,
+                )
+            )
+        else:
+            fns.append(
+                lambda: pad_bmm(
+                    mat1_pad,
+                    mat2_pad,
+                    m_padded_length,
+                    k_padded_length,
+                    n_padded_length,
+                    mat1_pre_padded=mat1_pre_padded,
+                    mat2_pre_padded=mat2_pre_padded,
+                )
+            )
+
         def orig_bench_fn():
             if op is torch.ops.aten.bmm or op is torch.ops.aten.mm:
                 op(mat1, mat2)
@@ -752,10 +773,8 @@ def _should_pad(
                 op(input, mat1, mat2)
 
         def pad_bench_fn():
-            if op is torch.ops.aten.bmm or op is torch.ops.aten.mm:
-                op(mat1_pad, mat2_pad)
-            else:
-                op(input_pad, mat1_pad, mat2_pad)
+            for fn in fns:
+                fn()
 
         # AutoHeuristic's metadata comes from process-wide CUDA queries
         # (get_gpu_shared_memory() and torch.cuda.get_device_capability()):
@@ -778,7 +797,7 @@ def _should_pad(
                 mat2_pre_padded,
                 ori_time,
                 ori_time_key,
-                pad_cost,
+                key,
             )
             if ah_should_pad is not None:
                 return ah_should_pad
@@ -790,12 +809,11 @@ def _should_pad(
         if ori_time is None:
             ori_time = do_bench(orig_bench_fn)
             set_cached_base_mm_benchmark_time(ori_time_key, ori_time)
-        if pad_time is None:
-            pad_time = do_bench(pad_bench_fn)
-            set_cached_base_mm_benchmark_time(pad_time_key, pad_time)
+
+        pad_time = do_bench(pad_bench_fn)
 
         counters["inductor"]["pad_mm_bench"] += 1
-        return is_padded_faster(ori_time, pad_time + pad_cost)
+        return is_padded_faster(key, ori_time, pad_time)
 
 
 def get_context(
@@ -844,9 +862,9 @@ def run_autoheuristic(
     do_bench: Callable[[Callable[[], Any]], float],
     mat1_pre_padded: bool,
     mat2_pre_padded: bool,
-    ori_time: float | None,
+    ori_time: float,
     ori_time_key: str,
-    pad_cost: float,
+    key: str,
 ) -> bool | None:
     def feedback_fn(
         choice: str,
@@ -895,7 +913,9 @@ def run_autoheuristic(
         if ah_ori_time is not None and ah_pad_time is not None:
             if ori_time is None:
                 set_cached_base_mm_benchmark_time(ori_time_key, ah_ori_time)
-            return is_padded_faster(ah_ori_time, ah_pad_time + pad_cost)
+            return is_padded_faster(key, ah_ori_time, ah_pad_time)
+    if ah_should_pad is not None:
+        set_cached_should_pad(key, ah_should_pad)
     return ah_should_pad
 
 

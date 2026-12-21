@@ -243,6 +243,8 @@ def reduction_combine(
             mean, m2, weight = reduction_project(reduction_type, next_value)
         return f"welford_combine({var}, {{{mean}, {m2}, {weight}}})"
     if reduction_type in ("argmin", "argmax"):
+        if isinstance(index, sympy.Expr):
+            index = cexpr_index(index)
         if (
             hasattr(next_value, "dtype")
             and next_value.dtype == torch.bool
@@ -737,6 +739,17 @@ class CppOverrides(OpOverrides):
         if dtype not in DTYPE_TO_CPP:
             raise AssertionError(f"{dtype} missing from {__name__}.DTYPE_TO_CPP")
         return f"c10::bit_cast<{DTYPE_TO_CPP[dtype]}>({x})"
+
+    @staticmethod
+    def to_dtype_rounded(x, dtype, src_dtype, rounding):
+        mode = "".join(word.capitalize() for word in rounding.split("_"))
+        # convert_with_rounding takes float or double; narrower sources widen to
+        # float exactly.
+        wide = "double" if src_dtype == torch.float64 else "float"
+        return (
+            f"c10::convert_with_rounding<{DTYPE_TO_CPP[dtype]}>("
+            f"static_cast<{wide}>({x}), c10::FloatRoundingMode::{mode})"
+        )
 
     @staticmethod
     # pyrefly: ignore [bad-override]
@@ -2035,6 +2048,9 @@ class CppVecOverrides(CppOverrides):
                 if (scalar_func.__name__ == "to_dtype_bitcast")
                 else octype
             )
+            if scalar_func.__name__ == "to_dtype_rounded":
+                octype = DTYPE_TO_CPP[args[1]]
+                n_vec = kernel._get_num_vectors(args[1])
             with code.indent():
                 for argidx, arg in enumerate(args):
                     if isinstance(arg, CppCSEVariable):
@@ -3760,7 +3776,7 @@ class CppVecKernel(CppKernel):
                             "expected horizontal_reduction is not None"
                         )
                     t_extra = f", {str(horizontal_reduction).lower()}"
-                    arg_extra = f", {self._adjust_argreduce_index(index)}"
+                    arg_extra = f", {cexpr_index(self._adjust_argreduce_index(index))}"
             if self.tail_size:
                 return (
                     f"{reduction_type}_combine_vec<{cdtype}, {n_src}, {n_idx}{t_extra}>"
@@ -4456,7 +4472,7 @@ class CppKernelProxy(CppKernel):
                     "value_expr",
                 ]:
                     return node.args[-1]  # type: ignore[return-value]
-                elif node.target == "to_dtype_bitcast":
+                elif node.target in ["to_dtype_bitcast", "to_dtype_rounded"]:
                     return node.args[2]  # type: ignore[return-value]
                 else:
                     return None
@@ -4489,9 +4505,10 @@ class CppKernelProxy(CppKernel):
 
             sub_graph_nodes = list(sub_graph.nodes)
             to_lowp_fp_legalized_nodes = []
+            widened_targets = ("load", "index_expr", "value_expr", "to_dtype_rounded")
             for _node in sub_graph_nodes:
                 if (
-                    _node.target in ["load", "index_expr", "value_expr"]
+                    _node.target in widened_targets
                     and (dt := get_output_dtype(_node)) in DTYPE_LOWP_FP
                 ):
                     # No need to promote to float if all users are ops that accepts lowp fp input
