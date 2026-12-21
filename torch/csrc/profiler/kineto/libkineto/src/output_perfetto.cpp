@@ -3741,7 +3741,8 @@ PerfettoTraceLogger::GenericGpuHardwareTracks PerfettoTraceLogger::
     // HSA queue IDs and stream fallbacks are process-local. The key already
     // includes the kind, device and raw ID. For HSA it deliberately excludes
     // the HIP stream: multiple streams may share one queue.
-    const auto hash = fnv1a64(std::to_string(processUuid_) + "_" + descriptorKey);
+    const auto hash =
+        fnv1a64(std::to_string(processUuid_) + "_" + descriptorKey);
     tracks.hwQueueId = hash | kDerivedId;
   }
   byQueue.emplace(hwQueueIid, tracks);
