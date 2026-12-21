@@ -2214,7 +2214,14 @@ class InstructionTranslatorBase(
             raise AssertionError(
                 "expected inst.argval in self.cell_and_freevars() to be true"
             )
-        cell = self._cellvar(inst.argval)
+        name = inst.argval
+        cell = self._cellvar(name)
+        if self.output.side_effects.is_deleted_cell(cell):
+            # _PyEval_FormatExcUnbound
+            if name not in self.freevars():
+                self._raise_unbound_local_error(name)
+            msg = f"cannot access free variable '{name}' where it is not associated with a value in enclosing scope"
+            raise_observed_exception(NameError, self, args=[msg])
         contents_var = self.output.side_effects.load_cell(cell)
         self.push(contents_var)
 
