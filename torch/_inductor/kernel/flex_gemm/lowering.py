@@ -69,6 +69,7 @@ if TYPE_CHECKING:
     from collections.abc import Sequence
 
     from ..gemm_epilogue_analysis import GemmLocalReduceAnalysis
+    from .fx_cutedsl_codegen import FlexGemmEpilogueAnalysis
     from .template import FlexGemmEpilogueConfig
 
 
@@ -126,6 +127,29 @@ def check_quack_fp32_operand(gemm_arg: TensorBox) -> None:
     )
 
 
+def check_quack_sm90_operands(gemm_arg: TensorBox, blockscaled: bool) -> None:
+    """Reject operands QuACK's SM90 (WGMMA) mainloop cannot compute."""
+    if not blockscaled and gemm_arg.get_dtype() is not torch.float32:
+        return
+    device = gemm_arg.get_device_or_error()
+    if device.type != "cuda" or not has_flex_gemm_quack():
+        return
+    # get_device_capacity imports CuTeDSL.
+    from torch._vendor.quack.cute_dsl_utils import get_device_capacity
+
+    if get_device_capacity(device)[0] != 9:
+        return
+    if blockscaled:
+        raise NotImplementedError(
+            "FlexGEMM QUACK block-scaled GEMMs require SM100, SM110, or SM120; "
+            "SM90 has no block-scaled MMA"
+        )
+    raise NotImplementedError(
+        "FlexGEMM QUACK float32 (TF32) GEMMs are not supported on SM90; "
+        "use bfloat16/float16 operands"
+    )
+
+
 def has_flex_gemm_quack() -> bool:
     """Whether the vendored QuACK backend can import its CuTeDSL dependencies."""
     return (
@@ -134,9 +158,9 @@ def has_flex_gemm_quack() -> bool:
     )
 
 
-# QuACK epilogue captures, aux outputs and local reductions are validated for
-# these 2-D, bias-free GEMMs only; grouped_mm additionally rejects the
-# features QuACK's varlen-M path lacks.
+# QuACK aux outputs, local reductions, and 2-D-only capture forms are
+# validated for these 2-D, bias-free GEMMs only; bmm additionally supports
+# batch-aware captures, and grouped_mm rejects features varlen-M lacks.
 QUACK_EPILOGUE_FEATURE_OPS = frozenset(
     (
         torch.ops.aten.mm.default,
@@ -293,30 +317,46 @@ def infer_flex_gemm_epilogue_arg_kinds(
     epilogue_args: Sequence[IRNode],
     output_size: list[Any],
 ) -> tuple[str, ...]:
-    """Classify realized captured epilogue tensors for static wrapper kwargs."""
+    """Classify realized captured epilogue tensors for static wrapper kwargs.
+
+    bmm captures may carry a leading batch dim: ``[B, 1, N]`` rows and
+    ``[B, M, 1]`` columns are read per batch, ``[1, 1, N]`` / ``[1, M, 1]`` /
+    ``[1, 1, 1]`` are shared by every batch, and tiles must be ``[B, M, N]``.
+    """
     if not epilogue_args:
         return ()
-    if gemm_op not in QUACK_EPILOGUE_FEATURE_OPS:
+    batched = gemm_op is torch.ops.aten.bmm.default
+    if gemm_op not in QUACK_EPILOGUE_FEATURE_OPS and not batched:
         raise NotImplementedError(
             "FlexGEMM generated epilogues with captured tensor reads currently "
-            "support only aten.mm, aten._scaled_mm_v2 and aten._grouped_mm"
+            "support only aten.mm, aten.bmm, aten._scaled_mm_v2 and aten._grouped_mm"
         )
     m, n = output_size[-2], output_size[-1]
+    shared_leads = ([], [1]) if batched else ([],)
+    vector_leads = (*shared_leads, output_size[:-2]) if batched else shared_leads
+
+    def matches(
+        size: Sequence[Any], leads: Sequence[Sequence[Any]], inner: Sequence[Any]
+    ) -> bool:
+        return any(
+            statically_known_shape_equal(size, [*lead, *inner]) for lead in leads
+        )
+
     epilogue_arg_kinds = []
     for epilogue_arg in epilogue_args:
         epilogue_arg_size = epilogue_arg.get_size()
-        if statically_known_shape_equal(epilogue_arg_size, [1, 1]):
+        if matches(epilogue_arg_size, shared_leads, [1, 1]):
             epilogue_arg_kinds.append("scalar")
         elif statically_known_shape_equal(epilogue_arg_size, output_size):
             epilogue_arg_kinds.append("tile")
-        elif statically_known_shape_equal(
+        elif not batched and statically_known_shape_equal(
             epilogue_arg_size, [*output_size[:-1], 2 * n]
         ):
             # Two lanes interleaved along N, read as ``h.view(..., N, 2)[..., j]``.
             epilogue_arg_kinds.append("interleaved")
-        elif statically_known_shape_equal(epilogue_arg_size, [1, n]):
+        elif matches(epilogue_arg_size, vector_leads, [1, n]):
             epilogue_arg_kinds.append("row")
-        elif statically_known_shape_equal(epilogue_arg_size, [m, 1]):
+        elif matches(epilogue_arg_size, vector_leads, [m, 1]):
             epilogue_arg_kinds.append("col")
         else:
             raise NotImplementedError(
@@ -441,7 +481,26 @@ def require_tma_loadable_tile_captures(
         if kind in ("row", "col"):
             if ir.is_unaligned(arg):
                 arg = ir.ExternKernel.copy_input(arg)
-            arg = cast(TensorBox, ir.ExternKernel.require_contiguous(arg))
+            if len(arg.get_size()) == 3:
+                # QuACK's batched vector ABI requires unit vector stride and
+                # a batch stride divisible by 4 elements after squeezing.
+                vector_dim = -1 if kind == "row" else -2
+                stride = arg.maybe_get_stride()
+                if (
+                    stride is None
+                    or not statically_known_equal(stride[vector_dim], 1)
+                    or not sizevars.statically_known_multiple_of(stride[0], 4)
+                ):
+                    padded = list(arg.get_size())
+                    padded[vector_dim] = ceildiv(padded[vector_dim], 4) * 4
+                    arg = cast(
+                        TensorBox,
+                        ir.ExternKernel.require_exact_strides(
+                            arg, ir.FlexibleLayout.contiguous_strides(padded)
+                        ),
+                    )
+            else:
+                arg = cast(TensorBox, ir.ExternKernel.require_contiguous(arg))
         alignment = max(16 // arg.get_dtype().itemsize, 1)
         if kind in unit_dims and ir.is_unaligned(arg):
             arg = ir.ExternKernel.copy_input(arg)
@@ -540,6 +599,83 @@ def normalize_flex_gemm_1d_captures(
     return normalized
 
 
+def _capture_view_preserves_axes(
+    source_shape: Sequence[Any], result_shape: Sequence[Any], *, bmm_captures: bool
+) -> bool:
+    """Whether an aliased view preserves broadcast axes (and grouped/interleaved splits)."""
+    src, dst = list(source_shape), list(result_shape)
+    for shape in (src, dst):
+        while shape and statically_known_equal(shape[0], 1):
+            shape.pop(0)
+    if statically_known_shape_equal(src, dst):
+        return True
+    if bmm_captures or not src or len(dst) != len(src) + 1:
+        return False
+    # Allow N-D captures split along the row or column axis for grouped
+    # reductions or interleaved loads (e.g. [1, N] -> [N/g, g], [E, M, 2N] -> [E, M, N, 2]).
+    if statically_known_shape_equal(src[:-1], dst[:-2]) and statically_known_equal(
+        dst[-2] * dst[-1], src[-1]
+    ):
+        return statically_known_equal(src[-1], 1) or not statically_known_equal(
+            dst[-1], 1
+        )
+    return (
+        len(src) >= 2
+        and statically_known_shape_equal(src[:-2], dst[:-3])
+        and statically_known_equal(dst[-1], src[-1])
+        and statically_known_equal(dst[-3] * dst[-2], src[-2])
+    )
+
+
+def validate_flex_gemm_epilogue_views(
+    graph_module: torch.fx.GraphModule,
+    epilogue_analysis: FlexGemmEpilogueAnalysis,
+    *,
+    bmm_captures: bool,
+) -> None:
+    """Views lower as aliases, so they must preserve dtype and capture axes.
+
+    Non-terminal dtype views are dropped by codegen for every GEMM op; capture
+    views that flip or flatten broadcast axes would read captures along the
+    wrong axis. Terminal output storage views are exempt; output plans own those.
+    """
+    from ..gemm_epilogue_codegen import _cute_op_name, ALIASED_VIEW_OPS
+
+    graph = epilogue_analysis.local_reduce.graph
+    gemm_node = epilogue_analysis.gemm
+    storage_nodes = epilogue_analysis.outputs.output_storage_nodes
+    for node in graph_module.graph.nodes:
+        if (
+            node.op != "call_function"
+            or _cute_op_name(node.target) not in ALIASED_VIEW_OPS
+            or node in storage_nodes
+        ):
+            continue
+        source = node.args[0]
+        if not isinstance(source, torch.fx.Node):
+            continue
+        source_meta, result_meta = source.meta["val"], node.meta["val"]
+        gemm_derived = graph.depends_on(source, gemm_node)
+        dtype_changed = source_meta.dtype != result_meta.dtype
+        shape_invalid = (bmm_captures or not gemm_derived) and not (
+            _capture_view_preserves_axes(
+                source_meta.shape, result_meta.shape, bmm_captures=bmm_captures
+            )
+        )
+        if dtype_changed or shape_invalid:
+            if not gemm_derived:
+                fix = "reshape or reinterpret captures before the FlexGEMM call"
+            elif dtype_changed:
+                fix = "GEMM-derived dtype views must be terminal"
+            else:
+                fix = (
+                    "with bmm captures, GEMM-derived views must keep the [B, M, N] axes"
+                )
+            raise NotImplementedError(
+                f"FlexGEMM epilogue views must preserve broadcast axes and dtype; {fix}"
+            )
+
+
 def validate_flex_gemm_aux_outputs(
     gemm_op: torch._ops.OpOverload,
     aux_outputs: tuple[torch.fx.Node, ...],
@@ -606,7 +742,8 @@ def flex_gemm_quack_configs(
         selection_callback,
     )
     from torch._inductor.virtualized import V
-    from torch._vendor.quack.gemm_config import cta_tile_shape_m
+    from torch._vendor.quack.cute_dsl_utils import get_device_capacity
+    from torch._vendor.quack.gemm_config import cta_tile_shape_m, get_all_configs
     from torch._vendor.quack.gemm_runtime.autotune import legal_mod_configs
 
     output_transform = template_config.output_transform
@@ -628,22 +765,53 @@ def flex_gemm_quack_configs(
         varlen_m=template_config.varlen_axis == "m",
         varlen_k=template_config.varlen_axis == "k",
     )
-    legal = legal_mod_configs(
-        epimod, device, problem, preferred_config=flex_gemm_preferred_config(problem)
-    )
-    if mat1.get_dtype() is torch.float32:
+    try:
+        legal = legal_mod_configs(
+            epimod,
+            device,
+            problem,
+            preferred_config=flex_gemm_preferred_config(problem),
+        )
+    except ValueError:
+        cap = get_device_capacity(device)[0]
+        main_store = epimod.output_ops.get("main")
+        if (
+            isinstance(output_transform, FlexGemmOutputContraction)
+            and cap == 9
+            and main_store is not None
+        ):
+            supported = [
+                c
+                for c in get_all_configs()
+                if c.device_capacity == cap and main_store.supports_config(c)
+            ]
+            if supported and problem.n < (
+                min_tile_n := min(c.tile_n for c in supported)
+            ):
+                raise NotImplementedError(
+                    f"FlexGEMM grouped main outputs on SM90 need GEMM N >= {min_tile_n} "
+                    f"(the smallest SM90 tile_n), got {problem.n}"
+                ) from None
+        raise
+    if (
+        mat1.get_dtype() is torch.float32
+        and legal
+        and legal[0].device_capacity in (10, 11)
+    ):
         a_k_major = statically_known_equal(mat1.get_stride()[-1], 1)
         b_n_major = statically_known_equal(mat2.get_stride()[-1], 1)
-        # MN-major TF32 needs a 32-element SW128_32B atom per CTA. Two-CTA MMA
-        # halves B's N extent; smaller swizzles can silently produce zeros.
+        # Two-CTA MMA halves B's N extent per CTA. MN-major TF32 needs whole
+        # 32-element SW128_32B atoms per CTA; smaller swizzles can silently produce
+        # zeros. K-major TF32 uses K_SW128 (S<3,4,3>, 1024-element period), so
+        # slicing the staged smem layout aborts CuTeDSL when cta_n * tile_k > 1024
+        # and is not divisible by 1024 (for default tile_k=32: cta_n > 32, % 32 != 0).
         tf32_legal = []
         for c in legal:
             b_mn_major = not a_k_major if c.swap_ab else b_n_major
-            if c.device_capacity in (10, 11) and b_mn_major:
-                cta_m = cta_tile_shape_m(c.tile_m, c.cluster_m, c.device_capacity)
-                mma_ctas = c.tile_m // cta_m
-                if c.tile_n % (32 * mma_ctas):
-                    continue
+            cta_m = cta_tile_shape_m(c.tile_m, c.cluster_m, c.device_capacity)
+            cta_n = c.tile_n // (c.tile_m // cta_m)
+            if cta_n % 32 and (b_mn_major or cta_n > 32):
+                continue
             tf32_legal.append(c)
         legal = tuple(tf32_legal)
     return tuple(
@@ -806,6 +974,7 @@ def lower_quack_flex_gemm(gemm_op, subgraph, args, gemm_kwargs, kernel_options):
         epilogue_args[capture_start:],
         gemm_fx_node.meta["val"].shape,
     )
+    bmm_captures = gemm_op is torch.ops.aten.bmm.default and bool(epilogue_args)
     gemm_input_names = tuple(
         arg.name if isinstance(arg, torch.fx.Node) else f"gemm_arg{index}"
         for index, arg in enumerate(gemm_operand_nodes)
@@ -943,6 +1112,7 @@ def lower_quack_flex_gemm(gemm_op, subgraph, args, gemm_kwargs, kernel_options):
             "FlexGEMM QUACK backend requires CuTeDSL "
             f"(install `nvidia-cutlass-dsl` and `apache-tvm-ffi`){triton_hint}."
         )
+    check_quack_sm90_operands(gemm_args[mat1_index], blockscaled is not None)
     check_quack_fp32_operand(gemm_args[mat1_index])
     if config_constraints:
         from torch._vendor.quack.gemm_config import GemmConfig
@@ -1007,12 +1177,30 @@ def lower_quack_flex_gemm(gemm_op, subgraph, args, gemm_kwargs, kernel_options):
         output_stride,
     )
     mainloop_scale_count = len(mainloop_scale_nodes)
+    if bmm_captures and output_transform is not None:
+        raise NotImplementedError(
+            "FlexGEMM bmm captured tensor reads require a shape-preserving main output"
+        )
+    validate_flex_gemm_epilogue_views(
+        subgraph.graph_module, epilogue_analysis, bmm_captures=bmm_captures
+    )
     epilogue_arg_kinds = (
         *("scalar" for _ in range(mainloop_scale_count)),
         *infer_flex_gemm_epilogue_arg_kinds(
             gemm_op, epilogue_args[mainloop_scale_count:], epilogue_lane_size
         ),
     )
+    if bmm_captures:
+        # Batch-shared captures become the 2-D forms QuACK broadcasts over every
+        # batch; the runtime then passes rows and columns rank-1.
+        epilogue_args = [
+            view(arg, arg.get_size()[1:])
+            if kind != "tile"
+            and len(arg.get_size()) == 3
+            and statically_known_equal(arg.get_size()[0], 1)
+            else arg
+            for arg, kind in zip(epilogue_args, epilogue_arg_kinds, strict=True)
+        ]
     gemm_input_nodes = [
         ir.TemplateBuffer.realize_template_input(arg) for arg in gemm_args
     ]

@@ -1,0 +1,37 @@
+{
+  "version": 10,
+  "$comment": "PYTORCH_BUILD_PROFILE=cd: every family gets the CD settings of the platform.",
+  "include": [
+    "platform-$penv{PYTORCH_TARGET_PLATFORM}.json"
+  ],
+  "configurePresets": [
+    {
+      "name": "profile-cpu",
+      "hidden": true,
+      "inherits": [
+        "cd-cpu"
+      ]
+    },
+    {
+      "name": "profile-cuda",
+      "hidden": true,
+      "inherits": [
+        "cd-cuda"
+      ]
+    },
+    {
+      "name": "profile-rocm",
+      "hidden": true,
+      "inherits": [
+        "cd-rocm"
+      ]
+    },
+    {
+      "name": "profile-xpu",
+      "hidden": true,
+      "inherits": [
+        "cd-xpu"
+      ]
+    }
+  ]
+}
