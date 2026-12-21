@@ -6,6 +6,7 @@ import random
 import shutil
 import sys
 import tempfile
+import threading
 import unittest
 import weakref
 from contextlib import nullcontext
@@ -20,8 +21,10 @@ from torch._inductor.codecache import PyCodeCache
 from torch._inductor.runtime import triton_helpers
 from torch._inductor.runtime.runtime_utils import triton_hash_to_path_key
 from torch._inductor.runtime.static_triton_launcher import (
+    _hsaco_static_lds,
     _max_tmem_columns,
     _STATIC_LAUNCHER_REGISTRY,
+    hip_kernel_uses_static_lds,
     is_registered_static_launch_device,
     register_statically_launched_kernel,
     statically_launched_kernel_by_device,
@@ -184,20 +187,27 @@ class TestStaticTritonLauncherUnit(TestCase):
         ).load_kernel(0)
 
     @parametrize(
-        "binary,version,is_fbtriton,uses_static_lds",
+        "binary,static_lds,version,is_fbtriton,uses_static_lds",
         [
-            ("hsaco", (3, 8), True, False),
-            ("hsaco", (3, 9), False, False),
-            ("hsaco", (3, 9), True, True),
-            ("hsaco", (3, 10), False, True),
-            ("cubin", (3, 9), True, False),
-            ("cubin", (3, 10), False, False),
+            ("hsaco", 135040, (3, 8), True, False),
+            ("hsaco", 135040, (3, 9), False, False),
+            ("hsaco", 135040, (3, 9), True, True),
+            # A gated build whose kernels still use dynamic LDS.
+            ("hsaco", 0, (3, 9), True, False),
+            # No listing and no readable code object: the version gate decides.
+            ("hsaco", None, (3, 10), False, True),
+            ("hsaco", 135040, (3, 10), False, True),
+            ("cubin", None, (3, 9), True, False),
+            ("cubin", None, (3, 10), False, False),
         ],
     )
     def test_static_lds_launches_without_dynamic_shared_memory(
-        self, binary, version, is_fbtriton, uses_static_lds
+        self, binary, static_lds, version, is_fbtriton, uses_static_lds
     ):
         shared = 135040
+        asm = {binary: binary.encode()}
+        if static_lds is not None:
+            asm["amdgcn"] = f".amdhsa_group_segment_fixed_size {static_lds}\n"
         with (
             mock.patch(
                 "torch._inductor.runtime.static_triton_launcher.get_triton_version",
@@ -209,7 +219,7 @@ class TestStaticTritonLauncherUnit(TestCase):
             ),
         ):
             kernel = self._global_scratch_kernel(
-                asm={binary: binary.encode()}, global_scratch_size=0, shared=shared
+                asm=asm, global_scratch_size=0, shared=shared
             )
         self.assertEqual(kernel.uses_static_lds, uses_static_lds)
         kernel.function = None
@@ -222,6 +232,59 @@ class TestStaticTritonLauncherUnit(TestCase):
             kernel.C_impl._launch_kernel.call_args.args[5],
             0 if uses_static_lds else shared,
         )
+
+    @parametrize("symtab_type", [2, 11])  # SHT_SYMTAB, SHT_DYNSYM
+    @parametrize("static_lds,uses_static_lds", [(135040, True), (0, False)])
+    def test_static_lds_read_from_code_object(
+        self, static_lds, uses_static_lds, symtab_type
+    ):
+        # Without the AMDGCN listing (TRITON_STORE_BINARY_ONLY=1) the kernel
+        # descriptor in the code object decides. As in a real ET_DYN code object,
+        # .rodata has a non-zero address and the descriptor sits inside it.
+        import struct
+
+        rodata_addr = 0x1000
+        kd_offset = 64
+        strtab = b"\0matmul_kernel\0matmul_kernel.kd\0"
+        rodata = bytes(kd_offset) + struct.pack("<I", static_lds) + bytes(60)
+        # The kernel's own symbol comes first and must be skipped for the `.kd` one.
+        symtab = (
+            bytes(24)
+            + struct.pack("<IBBHQQ", 1, 0x12, 0, 1, rodata_addr, 0)
+            + struct.pack("<IBBHQQ", 15, 0x11, 0, 1, rodata_addr + kd_offset, 64)
+        )
+        offsets = [64, 64 + len(rodata), 64 + len(rodata) + len(symtab)]
+
+        def section(sh_type, offset, size, addr=0, link=0, entsize=0):
+            return struct.pack(
+                "<IIQQQQIIQQ", 0, sh_type, 0, addr, offset, size, link, 0, 1, entsize
+            )
+
+        sections = (
+            section(0, 0, 0)
+            + section(1, offsets[0], len(rodata), addr=rodata_addr)
+            + section(symtab_type, offsets[1], len(symtab), link=3, entsize=24)
+            + section(3, offsets[2], len(strtab))
+        )
+        shoff = offsets[2] + len(strtab)
+        header = b"\x7fELF\x02\x01\x01" + bytes(9)
+        header += struct.pack(
+            "<HHIQQQIHHHHHH", 3, 224, 1, 0, 0, shoff, 0, 64, 0, 0, 64, 4, 0
+        )
+        hsaco = header + rodata + symtab + strtab + sections
+        self.assertEqual(_hsaco_static_lds(hsaco), static_lds)
+        with mock.patch(
+            "torch._inductor.runtime.static_triton_launcher._uses_static_amd_lds",
+            return_value=True,
+        ):
+            self.assertEqual(
+                hip_kernel_uses_static_lds({"hsaco": hsaco}, 135040), uses_static_lds
+            )
+            # A listing the regex cannot read defers to the code object too.
+            self.assertEqual(
+                hip_kernel_uses_static_lds({"hsaco": hsaco, "amdgcn": ""}, 135040),
+                uses_static_lds,
+            )
 
     def _compile_result_for_repeated_launcher(self, device=0):
         kernel = self._global_scratch_kernel(global_scratch_size=0)
@@ -413,6 +476,40 @@ class TestStaticTritonLauncherUnit(TestCase):
         self.assertEqual(
             fast_launcher.call_args.args[2], 0 if uses_static_lds else 135040
         )
+
+    def test_build_fast_launcher_device_agnostic(self):
+        # A compile-on-one-rank kernel has one loaded function per device. The
+        # fast launcher binds the current device's and gets kernel.run for
+        # launches under any other context.
+        autotuner, launcher, kernel = self._make_autotuner_and_static_launcher(
+            "cuda", StaticallyLaunchedCudaKernel
+        )
+        kernel.function = None
+        kernel.device_agnostic = True
+        kernel.functions = {1: 0xBEEF}
+        with (
+            mock.patch.object(kernel, "_current_device", return_value=1),
+            mock.patch.object(torch.version, "hip", None),
+            mock.patch("torch._C._FastCudaLauncher", create=True) as fast_launcher,
+        ):
+            self.assertIsNotNone(autotuner._build_fast_launcher(launcher))
+        self.assertEqual(fast_launcher.call_args.args[0], 0xBEEF)
+        self.assertEqual(fast_launcher.call_args.kwargs, {"fallback": kernel.run})
+
+    def test_build_fast_launcher_device_agnostic_not_loaded(self):
+        autotuner, launcher, kernel = self._make_autotuner_and_static_launcher(
+            "cuda", StaticallyLaunchedCudaKernel
+        )
+        kernel.function = None
+        kernel.device_agnostic = True
+        kernel.functions = {0: 0xBEEF}
+        with (
+            mock.patch.object(kernel, "_current_device", return_value=1),
+            mock.patch.object(torch.version, "hip", None),
+            mock.patch("torch._C._FastCudaLauncher", create=True) as fast_launcher,
+        ):
+            self.assertIsNone(autotuner._build_fast_launcher(launcher))
+        fast_launcher.assert_not_called()
 
     @parametrize("uses_static_lds", [False, True, None])
     def test_make_fast_launcher_static_lds(self, uses_static_lds):
@@ -1706,7 +1803,9 @@ class _FastLauncherMixin(StaticLauncherTestMixin):
 
         return _FastCudaLauncher
 
-    def _make_fast_launcher(self, kernel, arg_tys=None, device: str | None = None):
+    def _make_fast_launcher(
+        self, kernel, arg_tys=None, device: str | None = None, **kwargs
+    ):
         n_scratch = 0
         if getattr(kernel, "has_global_scratch", False):
             n_scratch += 1
@@ -1718,6 +1817,7 @@ class _FastLauncherMixin(StaticLauncherTestMixin):
             0 if getattr(kernel, "uses_static_lds", False) else kernel.shared,
             kernel.arg_tys if arg_tys is None else arg_tys,
             n_scratch,
+            **kwargs,
         )
 
     def _stream(self, device: str | None = None) -> int:
@@ -1948,6 +2048,37 @@ class TestFastLauncher(_FastLauncherMixin, TestCase):
         arg0 = torch.zeros(1, dtype=torch.int32, device=device)
         type(fast).__call__(fast, 1, 1, 1, self._stream(device), arg0, 5)
         self.assertEqual(arg0, torch.tensor([5], dtype=torch.int32, device=device))
+
+    @skipIfRocm(msg="hipCtxGetCurrent gives a new thread device 0's context")
+    def test_fallback_under_another_context(self, device):
+        # A launcher built with a fallback launches the kernel under the
+        # context it was built in and forwards the call under any other one.
+        # A new thread has no current context until it makes a CUDA call.
+        if torch.device(device).type != "cuda":
+            self.skipTest("_FastCudaLauncher only")
+        launcher = self._store_sum_launcher(device)
+        fallback = mock.Mock(return_value=None)
+        fast = self._make_fast_launcher(launcher, device=device, fallback=fallback)
+        stream = self._stream(device)
+        expected = torch.tensor([5], dtype=torch.int32, device=device)
+
+        arg0 = torch.zeros(1, dtype=torch.int32, device=device)
+        fast(1, 1, 1, stream, arg0, 5)
+        self.assertEqual(arg0, expected)
+        fallback.assert_not_called()
+
+        thread = threading.Thread(target=fast, args=(1, 1, 1, stream, arg0, 7))
+        thread.start()
+        thread.join()
+        fallback.assert_called_once_with(1, 1, 1, stream, arg0, 7)
+        self.assertEqual(arg0, expected)
+
+    def test_fallback_must_be_callable(self, device):
+        if torch.device(device).type != "cuda":
+            self.skipTest("_FastCudaLauncher only")
+        launcher = self._store_sum_launcher(device)
+        with self.assertRaisesRegex(ValueError, "fallback"):
+            self._make_fast_launcher(launcher, device=device, fallback=5)
 
     def test_pointer_arg_kinds(self, device):
         # Pointer arguments other than a plain tensor: a raw address; a
@@ -2328,6 +2459,42 @@ class TestFastCudaLauncherCompileResult(_FastLauncherCompileMixin, TestCase):
         self.assertGreater(alloc_fn.call_count, 0)
         for call in alloc_fn.call_args_list:
             self.assertGreater(call.args[0], 0)
+
+    @skipIfRocm
+    @torch.compiler.config.patch(compile_on_one_rank=True)
+    def test_compile_on_one_rank(self, device):
+        """Kernels compiled without a device index still get the fast launcher."""
+        built = []
+        original = CachingAutotuner._build_fast_launcher
+
+        def tracking_build(autotuner, launcher):
+            built.append(original(autotuner, launcher))
+            return built[-1]
+
+        @torch.compile
+        def foo(x, y):
+            return x + y
+
+        devices = [device]
+        if torch.cuda.device_count() > 1:
+            devices.append("cuda:0" if torch.device(device).index == 1 else "cuda:1")
+
+        with mock.patch.object(
+            CachingAutotuner, "_build_fast_launcher", tracking_build
+        ):
+            # The second device reuses the kernel, whose fast launcher is bound
+            # to the first device's context and has to fall back.
+            for dev in devices:
+                with torch.cuda.device(dev):
+                    for _ in range(3):
+                        x, y = torch.randn(10, device=dev), torch.randn(10, device=dev)
+                        self.assertEqual(foo(x, y), x + y)
+
+        (fast_launcher,) = built
+        self.assertTrue(fast_launcher._static_kernel_owner.device_agnostic)
+        self.assertEqual(
+            len(fast_launcher._static_kernel_owner.functions), len(devices)
+        )
 
 
 instantiate_device_type_tests(
