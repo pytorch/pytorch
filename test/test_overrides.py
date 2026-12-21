@@ -2106,6 +2106,10 @@ class TestTorchFunctionRedispatchOpsDevice(TestCase):
         # see https://github.com/intel/torch-xpu-ops/issues/5049
         skip("__rmatmul__", device_type="xpu", dtypes=(torch.int8, torch.uint8)),
         skip("tensordot", device_type="xpu", dtypes=(torch.int8, torch.uint8)),
+        # histogram sums weights with an unordered atomicAdd on XPU, so two runs
+        # of the same call differ beyond the reduced-precision tolerance;
+        # see https://github.com/intel/torch-xpu-ops/issues/6741
+        skip("histogram", device_type="xpu", dtypes=(torch.float16, torch.bfloat16)),
     })
     def test_redispatch(self, device, dtype, op):
         if op.has_nondeterministic_output:
