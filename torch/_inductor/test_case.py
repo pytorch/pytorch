@@ -59,7 +59,7 @@ class TestCase(DynamoTestCase):
 
         if "TORCHINDUCTOR_STRICT_FLEXIBLE_LAYOUT_STRIDES" not in os.environ:
             self._inductor_test_stack.enter_context(
-                config.patch({"strict_flexible_layout_strides": True})
+                config.patch({"test_configs.strict_flexible_layout_strides": True})
             )
 
         self._inductor_test_stack.enter_context(maybe_fresh_cache())

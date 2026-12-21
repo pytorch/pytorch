@@ -1688,7 +1688,7 @@ class TritonTemplateKernel(TritonKernel):
             if isinstance(input_node.layout, ir.FlexibleLayout):
                 # This will set a layout constraint on the template
                 self.get_stride_and_maybe_freeze_layout(input_node)
-                with patch.object(ir.FlexibleLayout, "allow_indexing", True):
+                with ir.allow_layout_analysis():
                     output_index = input_node.make_indexer()(index_symbols)
             else:
                 output_index = input_node.make_indexer()(index_symbols)
@@ -5105,9 +5105,7 @@ class AlgorithmSelectorCache(PersistentCache):
                 name, "Input layouts changed during autotuning."
             )
         timings = {
-            choice: time
-            for choice, time in timings.items()
-            if choice.is_layout_compatible()
+            choice: time for choice, time in timings.items() if choice in choices
         }
         # if timings is empty, we really have no choice but to return a semi-random
         # choice. returning the first `ExternKernelCaller` is probably the safest bet
