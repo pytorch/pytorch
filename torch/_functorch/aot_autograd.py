@@ -28,9 +28,12 @@ from torch._dynamo.utils import (
 )
 from torch._guards import detect_fake_mode
 from torch._inductor.codecache import resolve_pre_grad_pass_timing
+from torch._logging import trace_structured
+from torch._logging._internal import trace_log
 from torch._subclasses.fake_tensor import FakeTensorMode, maybe_get_fake_mode
 from torch.export._tree_utils import reorder_kwargs
 from torch.fx.experimental.proxy_tensor import make_fx
+from torchgen.utils import dataclass_repr
 
 from . import config
 from ._aot_autograd import autograd_cache
@@ -474,6 +477,22 @@ AOT_COUNTER = itertools.count()
 aot_autograd_decompositions: dict[OpOverload, Callable[..., Any]] = {}
 
 
+def _log_export_error_fw_metadata(
+    artifact_name: str, fw_metadata: ViewAndMutationMeta
+) -> str:
+    # The aot_export validation errors fire before the regular structured
+    # metadata artifacts are logged, so emit it here instead of in the message.
+    trace_structured(
+        "artifact",
+        metadata_fn=lambda: {"name": artifact_name, "encoding": "string"},
+        payload_fn=lambda: dataclass_repr(fw_metadata),
+        expect_trace_id=False,
+    )
+    if trace_log.handlers:
+        return f"The full fw_metadata is logged to the structured trace as `{artifact_name}`; attach the tlparse output to your issue."
+    return f'To collect the full fw_metadata, rerun with TORCH_TRACE="/tmp/tracedir" and attach the tlparse output (artifact `{artifact_name}`) to your issue.'
+
+
 def create_aot_state(
     stack: contextlib.ExitStack,
     flat_fn: Callable[_P, _R],
@@ -653,35 +672,41 @@ issue""")
         # aot_export: ban input metadata mutations for now to keep shared code paths simpler.
         # Keeping .resize_() in the graph will require some work
         # Allowing it but keeping the graph functional will require some calling convention changes.
-        if len([x for x in fw_metadata.input_info if x.mutates_metadata]) != 0:
+        metadata_mutated = [
+            i for i, x in enumerate(fw_metadata.input_info) if x.mutates_metadata
+        ]
+        if metadata_mutated:
+            hint = _log_export_error_fw_metadata(
+                "aot_export_metadata_mutation_fw_metadata", fw_metadata
+            )
             raise RuntimeError(
                 f"""\
 Found an input that received a metadata mutation, through e.g. a call to `.resize_()` or `.transpose_()`.
 This is currently banned in the aot_export workflow. If you need this functionality, please file a github issue.
 
-fw_metadata={str(fw_metadata)}"""
+Inputs that received a metadata mutation (by flat input index): {metadata_mutated}
+{hint}"""
             )
         # In export, banning data mutations on inputs that require grad for now.
         # This should be rare, and is tricky to get right. When we trace the backward,
         # we currently trace with autograd.grad instead of .backward(), which makes it difficult
         # to ensure that we run autograd all the way through the input **before** it saw the mutation.
-        if (
-            len(
-                [
-                    x
-                    for x in fw_metadata.input_info
-                    if x.requires_grad and x.mutates_data
-                ]
+        grad_mutated = [
+            i
+            for i, x in enumerate(fw_metadata.input_info)
+            if x.requires_grad and x.mutates_data
+        ]
+        if grad_mutated and aot_config.export_trace_joint:
+            hint = _log_export_error_fw_metadata(
+                "aot_export_requires_grad_mutation_fw_metadata", fw_metadata
             )
-            != 0
-            and aot_config.export_trace_joint
-        ):
             raise RuntimeError(
                 f"""\
 Found a graph input that requires gradients, and received a mutation.
 This is currently banned in the aot_export workflow. If you need this functionality, please file a github issue.
 
-fw_metadata={str(fw_metadata)}"""
+Inputs that require gradients and received a mutation (by flat input index): {grad_mutated}
+{hint}"""
             )
         if req_subclass_dispatch:
             raise RuntimeError(
@@ -915,6 +940,7 @@ def autograd_cache_key(
     compiler_config_extra: CompilerConfigExtra,
     keep_inference_input_mutations: bool = False,
     disable_functionalization: bool = False,
+    preserve_tangent_layout: bool = False,
 ):
     (
         _params_buffers_flat,
@@ -931,6 +957,7 @@ def autograd_cache_key(
         ignore_shape_env,
         force_non_lazy_backward_lowering=config.force_non_lazy_backward_lowering,
         disable_functionalization=disable_functionalization,
+        preserve_tangent_layout=preserve_tangent_layout,
     )
 
     fake_mode, shape_env = construct_fake_mode(full_args, aot_config)
@@ -953,6 +980,7 @@ def prepare_aot_config(
     force_non_lazy_backward_lowering: bool = False,
     disable_functionalization: bool = False,
     _disable_torch_fn_metadata_mode: bool = False,
+    preserve_tangent_layout: bool = False,
 ) -> tuple[
     list[torch.nn.Parameter | Tensor],
     list[str],
@@ -1028,6 +1056,7 @@ def prepare_aot_config(
         ignore_shape_env=ignore_shape_env,
         precompile_backend_id=getattr(mod, "_backend_id", None),
         force_non_lazy_backward_lowering=force_non_lazy_backward_lowering,
+        preserve_tangent_layout=preserve_tangent_layout,
         disable_functionalization=disable_functionalization,
         _disable_torch_fn_metadata_mode=_disable_torch_fn_metadata_mode,
     )
@@ -1055,6 +1084,7 @@ def prepare_aot_module_simplified(
     disable_functionalization: bool = False,
     _record_nn_module_stack: bool = False,
     _disable_torch_fn_metadata_mode: bool = False,
+    preserve_tangent_layout: bool = False,
 ) -> tuple[
     Any,
     list[torch.nn.Parameter | Tensor],
@@ -1091,6 +1121,7 @@ def prepare_aot_module_simplified(
         force_non_lazy_backward_lowering=force_non_lazy_backward_lowering,
         disable_functionalization=disable_functionalization,
         _disable_torch_fn_metadata_mode=_disable_torch_fn_metadata_mode,
+        preserve_tangent_layout=preserve_tangent_layout,
     )
 
     params_buffers_spec = params_spec + buffers_spec
@@ -1161,6 +1192,7 @@ def aot_module_simplified(
     ]
     | None = None,
     compile_region_name: str | None = None,
+    preserve_tangent_layout: bool = False,
 ) -> Callable[..., Any]:
     """
     This is the simplified or low overhead version of aot_module. For frontends
@@ -1206,7 +1238,14 @@ def aot_module_simplified(
             flatten=False,
             force_non_lazy_backward_lowering=config.force_non_lazy_backward_lowering,
             disable_functionalization=disable_functionalization,
+            preserve_tangent_layout=preserve_tangent_layout,
         )
+
+        if preserve_tangent_layout:
+            # Cache hits must retain a compiler for later tangent layouts.
+            aot_config = dataclasses.replace(
+                aot_config, bw_compiler=bw_compiler or fw_compiler
+            )
 
         compiled_fn = None
 

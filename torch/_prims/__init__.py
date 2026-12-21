@@ -3,7 +3,7 @@ import operator
 from collections.abc import Callable, Sequence
 from enum import Enum
 from functools import partial, reduce
-from typing import Optional, Union
+from typing import cast, Optional, Union
 
 import torch
 import torch._prims_common as utils
@@ -225,7 +225,7 @@ def TensorMeta(
     tensorlike: NumberType | torch.Tensor | None = None,
     *,
     shape: ShapeType | None = None,
-    strides: StrideType | None = None,
+    strides: Sequence[int | torch.SymInt] | None = None,
     dtype: torch.dtype | None = None,
     device: torch.device | str | None = None,
 ):
@@ -422,7 +422,6 @@ def _prim_elementwise_meta(
     utils.check_same_device(*args_, allow_cpu_scalar_tensors=True)
     utils.check_same_shape(*args_, allow_cpu_scalar_tensors=True)
 
-    l2p_perm, _ = utils.compute_elementwise_output_logical_to_physical_perm(*args_)
     shape = utils.extract_shape(*args_, allow_cpu_scalar_tensors=True)
 
     # Acquires the dtype
@@ -476,6 +475,19 @@ def _prim_elementwise_meta(
 
         if shape is None:
             raise AssertionError("shape must not be None when device is not None")
+        if utils.preserves_unbacked_elementwise_strides(
+            shape, *(a.stride() for a in args_ if isinstance(a, TensorLike))
+        ):
+            return cast(
+                FakeTensor,
+                torch.empty_strided(
+                    shape,
+                    utils.compute_elementwise_output_strides(*args_),
+                    device=device,
+                    dtype=dtype,
+                ),
+            )
+        l2p_perm, _ = utils.compute_elementwise_output_logical_to_physical_perm(*args_)
         return torch.empty_permuted(shape, l2p_perm, device=device, dtype=dtype)  # type: ignore[return-value]
 
     # Number case
@@ -733,6 +745,25 @@ clone = _make_prim(
     return_type=RETURN_TYPE.NEW,
     register_conj_neg_fallthrough=True,
 )
+
+
+def _assert_nonnegative_impl(input: Tensor, message: str) -> None:
+    if torch.any(input < 0):
+        raise ValueError(message)
+
+
+_assert_nonnegative = _make_prim(
+    schema="_assert_nonnegative(Tensor input, str message) -> ()",
+    meta=lambda input, message: None,
+    impl_aten=_assert_nonnegative_impl,
+    doc="Check for negative entries, preserving ValueError validation.",
+    return_type=RETURN_TYPE.NONE,
+    tags=(torch.Tag.cudagraph_unsafe,),
+)
+torch.library._register_effectful_op(
+    _assert_nonnegative, torch.library.EffectType.ORDERED, lib=prim
+)
+
 
 digamma = _make_elementwise_unary_prim(
     "digamma",
@@ -2005,7 +2036,9 @@ def _convert_element_type_meta(a: TensorLikeType, dtype: torch.dtype) -> TensorL
     utils.check_shell_dtype_cast(a.dtype, dtype)
 
     # dtype conversion preserves dense strides
-    if torch._prims_common.is_non_overlapping_and_dense_or_false(a):
+    if utils.preserves_unbacked_elementwise_strides(a.shape, a.stride()):
+        strides = utils.compute_elementwise_output_strides(a, preserve_dense=True)
+    elif torch._prims_common.is_non_overlapping_and_dense_or_false(a):
         strides = a.stride()
     else:
         strides = utils.compute_elementwise_output_strides(a)
@@ -2281,7 +2314,7 @@ resize = _make_prim(
 )
 
 
-def _reduction_meta(inp, dims, *, output_dtype=None):
+def _reduction_meta(inp, dims, *, output_dtype=None, reduce_all_if_empty=True):
     """
     Meta function for single output reduction operations
     Stride logic is incorrect
@@ -2290,6 +2323,8 @@ def _reduction_meta(inp, dims, *, output_dtype=None):
         raise AssertionError(f"inp must be TensorLike, got {type(inp)}")  # mypy
     if output_dtype is None:
         output_dtype = inp.dtype
+    if dims is None or (not dims and reduce_all_if_empty):
+        dims = list(range(inp.ndim))
     output_shape = utils.compute_reduction_output_shape(inp.shape, dims)
     return TensorMeta(
         shape=output_shape,
@@ -2332,11 +2367,11 @@ _var_doc = """
     """
 
 
-def _make_reduction_prim(name: str, impl_aten, doc):
+def _make_reduction_prim(name: str, impl_aten, doc, *, reduce_all_if_empty=True):
     """Creates a reduction prim."""
     return _make_prim(
         schema=f"{name}(Tensor inp, int[]? dims, *, ScalarType? output_dtype=None) -> Tensor",
-        meta=_reduction_meta,
+        meta=partial(_reduction_meta, reduce_all_if_empty=reduce_all_if_empty),
         impl_aten=impl_aten,
         return_type=RETURN_TYPE.NEW,
         doc=doc,
@@ -2374,6 +2409,7 @@ xor_sum = _make_reduction_prim(
     name="xor_sum",
     impl_aten=_xor_sum_aten,
     doc=_xor_sum_doc,
+    reduce_all_if_empty=False,
 )
 
 
@@ -2399,6 +2435,7 @@ prod = _make_reduction_prim(
     name="prod",
     impl_aten=_prod_aten,
     doc=_prod_doc,
+    reduce_all_if_empty=False,
 )
 
 
