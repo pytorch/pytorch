@@ -12,6 +12,8 @@ import importlib.util
 import json
 import os
 import re
+import shutil
+import subprocess
 import sys
 import unittest
 from pathlib import Path
@@ -36,9 +38,27 @@ except ImportError:  # the class below is skipped, so the name stays unused
 REPO = Path(__file__).resolve().parents[2]
 PYPROJECT = REPO / "pyproject.toml"
 PRESETS = REPO / "CMakePresets.json"
+PRESET_DIR = REPO / "cmake" / "presets"
+# Presets that are not variants: a different build path, not another backend.
+BUILD_PATH_PRESETS = ["cpu-tsan"]
+PROFILES = ("ci", "cd")
+PLATFORMS = (
+    "linux-x86_64",
+    "linux-aarch64",
+    "linux-s390x",
+    "windows-x86_64",
+    "windows-arm64",
+    "macos-arm64",
+)
+FAMILIES = ("cpu", "cuda", "rocm", "xpu")
 SETTING = "torch.variant"
 ENV_NAME = "PYTORCH_VARIANT"
 SCRUBBED = (ENV_NAME, "SKBUILD_BUILD_DIR", "SKBUILD_EDITABLE_REBUILD_DIR")
+
+
+def _presets(path: Path) -> list[dict]:
+    with open(path, "rb") as f:
+        return json.load(f)["configurePresets"]
 
 
 def _version_tuple(version: str) -> tuple[int, ...]:
@@ -213,14 +233,141 @@ class TestVariantVocabulary(unittest.TestCase):
         self.assertEqual(len(variants), len(set(variants)))
 
     def test_every_variant_has_a_configure_preset(self) -> None:
+        visible = [p["name"] for p in _presets(PRESETS) if not p.get("hidden")]
+        self.assertEqual(
+            sorted(visible), sorted(declared_variants() + BUILD_PATH_PRESETS)
+        )
+
+    def test_no_preset_fixes_generator_directories_or_build_type(self) -> None:
+        for path in [PRESETS, *sorted(PRESET_DIR.glob("*.json"))]:
+            for p in _presets(path):
+                where = f"{path.name}:{p['name']}"
+                for key in ("generator", "binaryDir", "installDir"):
+                    self.assertNotIn(key, p, where)
+                self.assertNotIn("CMAKE_BUILD_TYPE", p.get("cacheVariables", {}), where)
+
+
+class TestPresetRouting(unittest.TestCase):
+    """CMakePresets.json includes cmake/presets/profile-<profile>.json, named by
+    PYTORCH_BUILD_PROFILE, which includes platform-<platform>.json, named by
+    PYTORCH_TARGET_PLATFORM. A platform file has the CD settings of each backend family
+    as cd-<family> and the CI build as ci-<family>; the profile file picks one.
+    """
+
+    def test_include_line_names_the_profile(self) -> None:
         with open(PRESETS, "rb") as f:
-            presets = json.load(f)["configurePresets"]
-        visible = [p["name"] for p in presets if not p.get("hidden")]
-        self.assertEqual(sorted(visible), sorted(declared_variants()))
-        for p in presets:
-            for key in ("generator", "binaryDir", "installDir"):
-                self.assertNotIn(key, p, p["name"])
-            self.assertNotIn("CMAKE_BUILD_TYPE", p.get("cacheVariables", {}), p["name"])
+            include = json.load(f)["include"]
+        want = "cmake/presets/profile-$penv{PYTORCH_BUILD_PROFILE}.json"
+        self.assertEqual(include, [want])
+
+    def test_one_file_per_platform_and_per_profile(self) -> None:
+        want = {f"platform-{plat}.json" for plat in PLATFORMS}
+        want |= {f"profile-{prof}.json" for prof in ("", *PROFILES)}
+        want |= {"common.json"}
+        self.assertEqual({p.name for p in PRESET_DIR.glob("*.json")}, want)
+
+    def test_profile_files_pick_the_presets_of_the_profile(self) -> None:
+        for prof in ("", *PROFILES):
+            path = PRESET_DIR / f"profile-{prof}.json"
+            with open(path, "rb") as f:
+                include = json.load(f).get("include", [])
+            want = ["platform-$penv{PYTORCH_TARGET_PLATFORM}.json"] if prof else []
+            self.assertEqual(include, want, path.name)
+            for p, family in zip(_presets(path), FAMILIES, strict=True):
+                self.assertEqual(p["name"], f"profile-{family}", path.name)
+                self.assertTrue(p.get("hidden"), path.name)
+                want = [f"{prof}-{family}"] if prof else []
+                self.assertEqual(p.get("inherits", []), want, path.name)
+
+    def test_platform_files_define_every_family(self) -> None:
+        content = {p["name"] for p in _presets(PRESET_DIR / "common.json")}
+        want = [f"{prof}-{family}" for family in FAMILIES for prof in ("cd", "ci")]
+        for path in sorted(PRESET_DIR.glob("platform-*.json")):
+            presets = _presets(path)
+            self.assertEqual([p["name"] for p in presets], want, path.name)
+            for p in presets:
+                where = f"{path.name}:{p['name']}"
+                self.assertTrue(p.get("hidden"), where)
+                for parent in p.get("inherits", []):
+                    self.assertIn(parent, content | set(want), where)
+
+    def test_ci_builds_on_cd(self) -> None:
+        for path in sorted(PRESET_DIR.glob("platform-*.json")):
+            for p in _presets(path):
+                if p["name"].startswith("ci-"):
+                    where = f"{path.name}:{p['name']}"
+                    self.assertIn("cd-" + p["name"][3:], p["inherits"], where)
+
+    def test_content_presets_are_hidden_and_used(self) -> None:
+        used = set()
+        for path in PRESET_DIR.glob("*.json"):
+            for p in _presets(path):
+                used.update(p.get("inherits", []))
+        for p in _presets(PRESET_DIR / "common.json"):
+            self.assertTrue(p.get("hidden"), p["name"])
+            self.assertIn(p["name"], used)
+
+    def test_comments_are_not_cache_variables(self) -> None:
+        # Inside cacheVariables, CMake takes "$comment" for a cache entry of that name.
+        for path in [PRESETS, *sorted(PRESET_DIR.glob("*.json"))]:
+            for p in _presets(path):
+                where = f"{path.name}:{p['name']}"
+                self.assertNotIn("$comment", p.get("cacheVariables", {}), where)
+
+    def test_preset_settings_are_cmake_settings(self) -> None:
+        # A setting that no CMake file reads does nothing as a cache entry. A name that
+        # EnvVarForwarding.cmake only maps from the environment has to be the mapped one.
+        sources = [REPO / "CMakeLists.txt", REPO / "caffe2" / "CMakeLists.txt"]
+        sources += sorted((REPO / "cmake").rglob("*.cmake"))
+        cmake = "\n".join(p.read_text(encoding="utf-8") for p in sources)
+        forwarding = (REPO / "cmake" / "EnvVarForwarding.cmake").read_text()
+        block = forwarding.split("set(_ENV_ALIASES", 1)[1].split("\n)", 1)[0]
+        aliases = dict(re.findall(r'"(\w+)=(\w+)"', block))
+        for path in [PRESETS, *sorted(PRESET_DIR.glob("*.json"))]:
+            for p in _presets(path):
+                for name in p.get("cacheVariables", {}):
+                    where = f"{path.name}:{p['name']}:{name}"
+                    self.assertRegex(cmake, rf"\b{re.escape(name)}\b", where)
+                    self.assertNotIn(name, aliases, where)
+
+    def test_variant_presets_inherit_the_profile_preset(self) -> None:
+        for p in _presets(PRESETS):
+            if p.get("hidden") or p["name"] in BUILD_PATH_PRESETS:
+                continue
+            chosen = [i for i in p["inherits"] if i.startswith("profile-")]
+            self.assertEqual(len(chosen), 1, p["name"])
+            self.assertEqual(p["inherits"][-1], chosen[0], p["name"])
+
+    @unittest.skipUnless(shutil.which("cmake"), "cmake not found")
+    def test_cmake_enables_exactly_the_built_families(self) -> None:
+        family = {}
+        for p in _presets(PRESETS):
+            if not p.get("hidden") and p["name"] not in BUILD_PATH_PRESETS:
+                (chosen,) = [i for i in p["inherits"] if i.startswith("profile-")]
+                family[p["name"]] = chosen
+        base = {k: v for k, v in os.environ.items() if not k.startswith("PYTORCH_")}
+        for prof in PROFILES:
+            for plat in PLATFORMS:
+                built = {
+                    "profile-" + p["name"][3:]
+                    for p in _presets(PRESET_DIR / f"platform-{plat}.json")
+                    if p["name"].startswith("cd-") and "condition" not in p
+                }
+                env = dict(
+                    base, PYTORCH_BUILD_PROFILE=prof, PYTORCH_TARGET_PLATFORM=plat
+                )
+                out = subprocess.run(
+                    ["cmake", "--list-presets"],
+                    cwd=REPO,
+                    env=env,
+                    capture_output=True,
+                    text=True,
+                    check=True,
+                ).stdout
+                listed = set(re.findall(r'^\s+"([^"]+)"', out, flags=re.MULTILINE))
+                want = {v for v, chosen in family.items() if chosen in built}
+                with self.subTest(profile=prof, platform=plat):
+                    self.assertEqual(listed - set(BUILD_PATH_PRESETS), want)
 
 
 if __name__ == "__main__":
