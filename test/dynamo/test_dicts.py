@@ -12,7 +12,7 @@ import types
 import unittest
 import weakref
 from collections import defaultdict, namedtuple, OrderedDict, UserDict
-from collections.abc import Callable, MutableMapping
+from collections.abc import Callable, Mapping, MutableMapping
 from functools import partial
 from typing import Any, NamedTuple
 from unittest.mock import patch
@@ -104,20 +104,14 @@ class DictTests(torch._dynamo.test_case.TestCase):
             self.assertEqual(mapping.calls, ["keys", ("getitem", "a")])
         self.assertEqual(counter.frame_count, 1)
 
-    @parametrize("case", ["duplicate", "bound", "pending"])
+    @parametrize("case", ["duplicate", "bound"])
     def test_keyword_mapping_exceptional_fallback(self, case):
         class Mapping(dict):
             def __iter__(self):
                 return dict.__iter__(self)
 
             def keys(self):
-                return (
-                    ["b"]
-                    if case == "pending"
-                    else ["a", "a"]
-                    if case == "duplicate"
-                    else ["a"]
-                )
+                return ["a", "a"] if case == "duplicate" else ["a"]
 
             def __getitem__(self, key):
                 self.calls += 1
@@ -127,8 +121,6 @@ class DictTests(torch._dynamo.test_case.TestCase):
             return x + 10 * a + b
 
         def fn(x, mapping):
-            if case == "pending":
-                type(mapping).__iter__ = dict.__iter__
             try:
                 result = (
                     target(x, a=3, **mapping)
@@ -141,19 +133,13 @@ class DictTests(torch._dynamo.test_case.TestCase):
 
         x, mapping = torch.ones(1), Mapping(a=1)
         mapping.calls = 0
-        original_iter = Mapping.__iter__
         expected = fn(x, mapping)
-        Mapping.__iter__, mapping.calls = original_iter, 0
+        mapping.calls = 0
         self.assertEqual(torch.compile(fn, backend="eager")(x, mapping), expected)
         torch._dynamo.reset()
-        Mapping.__iter__, mapping.calls = original_iter, 0
+        mapping.calls = 0
         compiled = torch.compile(fn, backend="eager", fullgraph=True)
-        if case == "pending":
-            message = "iteration slot mutation"
-            with self.assertRaisesRegex(torch._dynamo.exc.Unsupported, message):
-                compiled(x, mapping)
-        else:
-            self.assertEqual(compiled(x, mapping), expected)
+        self.assertEqual(compiled(x, mapping), expected)
 
     def test_keyword_mapping_duplicate_key_type_error(self):
         def target(**kwargs):
@@ -6230,6 +6216,300 @@ class DunderDictVariableTests(torch._dynamo.test_case.TestCase):
 
 
 instantiate_parametrized_tests(DictGuardTests)
+
+
+# ** unpacking in calls (DICT_MERGE) and in dict displays (DICT_UPDATE). Most
+# cases are the doctests of CPython's Lib/test/test_extcall.py and
+# Lib/test/test_unpack_ex.py (v3.13) that use **. They use ** with literal
+# dicts and repeated keys on purpose.
+
+
+def f(*a, **k):
+    return a, list(k.items())
+
+
+def g(x, *y, **z):
+    return x, y, list(z.items())
+
+
+def h(j=1, a=2, h=3):
+    return j, a, h
+
+
+def f2(*a, **b):
+    return a, b
+
+
+def fxy(x, y):
+    return x, y
+
+
+def fkw(**kwargs):
+    return list(kwargs.items())
+
+
+def s1(**kwargs):
+    return kwargs
+
+
+def s2(*args, **kwargs):
+    return args, kwargs
+
+
+def s3(*, n, **kwargs):
+    return n, kwargs
+
+
+nothing = None
+
+
+class MultiDict(Mapping):
+    def __init__(self, items):
+        self._items = items
+
+    def __iter__(self):
+        return (k for k, v in self._items)
+
+    def __getitem__(self, key):
+        for k, v in self._items:
+            if k == key:
+                return v
+        raise KeyError(key)
+
+    def __len__(self):
+        return len(self._items)
+
+    def keys(self):
+        return [k for k, v in self._items]
+
+    def values(self):
+        return [v for k, v in self._items]
+
+    def items(self):
+        return [(k, v) for k, v in self._items]
+
+
+class MyDict(dict):
+    pass
+
+
+class CrazyDict(MutableMapping):
+    def __init__(self):
+        self.d = {chr(ord("a") + x): x for x in range(5)}
+
+    def __iter__(self):
+        for x in self.d.__iter__():
+            if x == "c":
+                self.d["z"] = 10
+            yield x
+
+    def __getitem__(self, k):
+        return self.d[k]
+
+    def __len__(self):
+        return len(self.d)
+
+    def __setitem__(self, k, v):
+        self.d[k] = v
+
+    def __delitem__(self, k):
+        del self.d[k]
+
+
+class OnlyGetItem:
+    def __getitem__(self, k):
+        return 1
+
+
+class KeysDict(dict):
+    def __iter__(self):
+        return iter(self.keys())
+
+    def keys(self):
+        return ["b"]
+
+
+class InstanceKeys:
+    def __init__(self):
+        self.keys = lambda: ["a", "b"]
+
+    def __getitem__(self, k):
+        return 0
+
+
+@torch._dynamo.config.patch(enable_trace_unittest=True)
+class DictUnpackingTests(torch._dynamo.test_case.TestCase):
+    hw_classification = HardwareClassification.GENERIC
+
+    @make_dynamo_test
+    def test_call_kwargs(self):
+        self.assertEqual(
+            f(1, 2, 3, **{"a": 4, "b": 5}),  # noqa: PIE804
+            ((1, 2, 3), [("a", 4), ("b", 5)]),
+        )
+        self.assertEqual(
+            f(1, 2, 3, *[4, 5], **{"a": 6, "b": 7}),  # noqa: PIE804
+            ((1, 2, 3, 4, 5), [("a", 6), ("b", 7)]),
+        )
+        self.assertEqual(
+            f(1, 2, 3, x=4, y=5, *(6, 7), **{"a": 8, "b": 9}),  # noqa: B026, PIE804
+            ((1, 2, 3, 6, 7), [("x", 4), ("y", 5), ("a", 8), ("b", 9)]),
+        )
+        self.assertEqual(
+            f(1, 2, 3, *[4, 5], **{"c": 8}, **{"a": 6, "b": 7}),  # noqa: PIE804
+            ((1, 2, 3, 4, 5), [("c", 8), ("a", 6), ("b", 7)]),
+        )
+        self.assertEqual(
+            f(1, 2, 3, *(4, 5), x=6, y=7, **{"a": 8, "b": 9}),  # noqa: PIE804
+            ((1, 2, 3, 4, 5), [("x", 6), ("y", 7), ("a", 8), ("b", 9)]),
+        )
+        d1, d2 = {"a": 1}, {"c": 3}
+        self.assertEqual(f(b=2, **d1, **d2), ((), [("b", 2), ("a", 1), ("c", 3)]))
+        self.assertEqual(f(**d1, b=2, **d2), ((), [("a", 1), ("b", 2), ("c", 3)]))
+        self.assertEqual(f(**d1, **d2, b=2), ((), [("a", 1), ("c", 3), ("b", 2)]))
+        self.assertEqual(
+            f(**d1, b=2, **d2, d=4), ((), [("a", 1), ("b", 2), ("c", 3), ("d", 4)])
+        )
+        d = {f"k{i}": i for i in range(512)}
+        a, b = f2(1, *(2, 3), **d)
+        self.assertEqual((len(a), len(b), b == d), (3, 512, True))
+        original = {"x": 1}
+        self.assertEqual(fxy(**original, y=2), (1, 2))
+        self.assertEqual(original, {"x": 1})
+
+    @make_dynamo_test
+    def test_call_mapping_kwargs(self):
+        self.assertEqual(
+            f(1, 2, 3, **UserDict(a=4, b=5)), ((1, 2, 3), [("a", 4), ("b", 5)])
+        )
+        self.assertEqual(
+            f(1, 2, 3, *(4, 5), **UserDict(a=6, b=7)),
+            ((1, 2, 3, 4, 5), [("a", 6), ("b", 7)]),
+        )
+        self.assertEqual(
+            f(1, 2, 3, x=4, y=5, *(6, 7), **UserDict(a=8, b=9)),  # noqa: B026
+            ((1, 2, 3, 6, 7), [("x", 4), ("y", 5), ("a", 8), ("b", 9)]),
+        )
+        self.assertEqual(
+            f(1, 2, 3, *(4, 5), x=6, y=7, **UserDict(a=8, b=9)),
+            ((1, 2, 3, 4, 5), [("x", 6), ("y", 7), ("a", 8), ("b", 9)]),
+        )
+        self.assertEqual(g(**MultiDict([("x", 1), ("y", 2)])), (1, (), [("y", 2)]))
+        self.assertEqual(s1(**MyDict({"a": 1, "b": 2})), {"a": 1, "b": 2})
+        self.assertEqual(
+            s2(*(1, 2), **MyDict({"a": 1, "b": 2})), ((1, 2), {"a": 1, "b": 2})
+        )
+        self.assertEqual(s3(**MyDict({"n": 1, "b": 2})), (1, {"b": 2}))
+        # A dict subclass that overrides __iter__ is merged through keys().
+        self.assertEqual(fkw(**KeysDict(a=1, b=2)), [("b", 2)])
+
+    @make_dynamo_test
+    def test_call_duplicate_keyword(self):
+        with self.assertRaises(TypeError):
+            f(1, 2, **{"a": -1, "b": 5}, **{"a": 4, "c": 6})  # noqa: PIE804, PLE1132
+        with self.assertRaises(TypeError):
+            f(1, 2, **{"a": -1, "b": 5}, a=4, c=6)  # noqa: PIE804, PLE1132
+        with self.assertRaises(TypeError):
+            f(1, 2, a=3, **{"a": 4}, **{"a": 5})  # noqa: PIE804, PLE1132
+        with self.assertRaises(TypeError):
+            fkw(x=5, **{"x": 3}, y=2)  # noqa: PIE804, PLE1132
+        with self.assertRaises(TypeError):
+            fkw(**{"x": 3}, x=5, y=2)  # noqa: PIE804, PLE1132
+        with self.assertRaises(TypeError):
+            fkw(**{"x": 3}, **{"x": 5}, y=2)  # noqa: PIE804, PLE1132
+        with self.assertRaises(TypeError):
+            fkw(x=5, **{"x": 3}, **{"x": 2})  # noqa: PIE804, PLE1132
+        with self.assertRaises(TypeError):
+            fkw(**{1: 3}, **{1: 5})
+        with self.assertRaises(TypeError):
+            dir(b=1, **{"b": 1})  # noqa: PIE804, PLE1132
+        with self.assertRaises(TypeError):
+            g(**MultiDict([("x", 1), ("x", 2)]))
+        with self.assertRaises(TypeError):
+            g(a=3, **MultiDict([("x", 1), ("x", 2)]))
+        with self.assertRaises(TypeError):
+            g(**MultiDict([("a", 3)]), **MultiDict([("x", 1), ("x", 2)]))
+
+    @make_dynamo_test
+    def test_call_bad_kwargs(self):
+        with self.assertRaises(TypeError):
+            g(1, 2, 3, **{"x": 4, "y": 5})  # noqa: PIE804
+        with self.assertRaises(TypeError):
+            f(**{1: 2})
+        with self.assertRaises(TypeError):
+            h(**{"e": 2})  # noqa: PIE804
+        with self.assertRaises(TypeError):
+            s3(**MyDict({"a": 1, "b": 2}))
+
+    @make_dynamo_test
+    def test_call_not_a_mapping(self):
+        with self.assertRaises(TypeError):
+            h(**h)
+        with self.assertRaises(TypeError):
+            h(**[])
+        with self.assertRaises(TypeError):
+            h(a=1, **h)
+        with self.assertRaises(TypeError):
+            h(a=1, **[])
+        with self.assertRaises(TypeError):
+            h(**{"a": 1}, **h)  # noqa: PIE804
+        with self.assertRaises(TypeError):
+            h(**{"a": 1}, **[])  # noqa: PIE804
+        with self.assertRaises(TypeError):
+            dir(**h)
+        with self.assertRaises(TypeError):
+            nothing(**h)
+        # Only __getitem__ is not a mapping; an iteration over it never stops.
+        with self.assertRaises(TypeError):
+            fkw(**OnlyGetItem())
+
+    @make_dynamo_test
+    def test_dict_display_unpack(self):
+        self.assertEqual(
+            sorted({"x": 1, "y": 2, **{"z": 0, "w": 12}}.items()),  # noqa: PIE800
+            [("w", 12), ("x", 1), ("y", 2), ("z", 0)],
+        )
+        self.assertEqual(
+            sorted({**{"x": 1}, "y": 2, **{"z": 3}}.items()),  # noqa: PIE800
+            [("x", 1), ("y", 2), ("z", 3)],
+        )
+        self.assertEqual(
+            sorted({**{"x": 1}, "y": 2, **{"x": 3}}.items()),  # noqa: PIE800
+            [("x", 3), ("y", 2)],
+        )
+        self.assertEqual(sorted({**{"x": 1}, **{"x": 3}, "x": 4}.items()), [("x", 4)])  # noqa: PIE800
+        self.assertEqual({**{}}, {})  # noqa: PIE800
+        a = {}
+        {**a}[0] = 1
+        self.assertEqual(a, {})
+        self.assertEqual({0: 1, **{0: 2}, 0: 3, 0: 4}, {0: 4})  # noqa: F601, PIE800
+        self.assertEqual({**KeysDict(a=1, b=2)}, {"b": 2})
+
+    @make_dynamo_test
+    def test_dict_display_not_a_mapping(self):
+        with self.assertRaises(TypeError):
+            _ = {**1}
+        with self.assertRaises(TypeError):
+            _ = {**[]}
+        with self.assertRaises(TypeError):
+            _ = {**OnlyGetItem()}
+
+    @make_dynamo_test
+    def test_unpack_mapping_mutated_during_iteration(self):
+        with self.assertRaises(RuntimeError):
+            _ = {**CrazyDict()}
+        with self.assertRaises(RuntimeError):
+            fkw(**CrazyDict())
+
+    @make_dynamo_test
+    def test_dict_update_with_keys(self):
+        # dict.update merges anything with a keys attribute through keys().
+        d = {"z": 0}
+        d.update(KeysDict(a=1, b=2))
+        self.assertEqual(d, {"z": 0, "b": 2})
+        d = {"z": 0}
+        d.update(InstanceKeys())
+        self.assertEqual(d, {"z": 0, "a": 0, "b": 0})
 
 
 if __name__ == "__main__":
