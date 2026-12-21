@@ -79,6 +79,29 @@ constexpr auto kGemvFields = std::to_array<TuningField<GemvTuning>>({
     {"rows_sk_min_k", &GemvTuning::rows_sk_min_k, 0, 1 << 30, true},
 });
 
+// Fixed tile geometry and launch limits. Dispatch thresholds live in
+// mps_tuning.json.
+constexpr int32_t kMppGemmUltraCores = 60; // the smallest Ultra GPU
+// smallest matmul MPP runs as one piece: 16 x 16 x 16 (M x N x K).
+// TM, TN and KC are sized in these units.
+constexpr int32_t kMppGemmUnit = 16;
+constexpr int32_t kMppGemmBlock = 2 * kMppGemmUnit; // max block side
+constexpr int32_t kMppGemmUberTile = 2; // tiles along its side
+constexpr int32_t kMppGemmMaxSplits = 8; // threadgroups along K
+// K groups a tile doubles up to to hide memory latency.
+constexpr int32_t kMppGemmLatencyGroups = 4;
+constexpr int32_t kMppGemmMaxGroupsPerTile = 8; // doubling stops here
+constexpr int32_t kMppGemmPaceEvery = 4; // steps between paces
+constexpr int32_t kMppGemmMinStep = 32; // shortest K step built
+constexpr int32_t kMppGemmMinChunk = 4 * kMppGemmMinStep;
+// Share inputs across four blocks in a row or a 2x2 tile.
+constexpr int32_t kMppGemmReuseGroups = 4;
+// Most units of K a K group of a thin product steps by.
+constexpr int32_t kMppGemmThinStepUnits = 4;
+// Simdgroups along the long side of a shorter thin product.
+constexpr int32_t kMppGemmThinSimdgroups = 2;
+constexpr int64_t kMppGemmMaxGridPlanes = 65535; // max planes along z
+
 constexpr auto kMppGemmFields = std::to_array<TuningField<MppGemmTuning>>({
     {"tile_simdgroups", &MppGemmTuning::tile_simdgroups, 1, 4},
     {"long_tile_simdgroups", &MppGemmTuning::long_tile_simdgroups, 1, 4},
@@ -141,6 +164,7 @@ MppGemmTuning parse_gemm(const json& entry, bool fp32, const std::string& where)
   parse_fields(entry, fields, where, t);
   TORCH_CHECK(t.thin_cap_min_per_core <= t.thin_cap_max_per_core, where, " has an inverted thin cap range");
   if (fp32) {
+    TORCH_CHECK(t.long_step == kMppGemmMinStep, where, ".long_step must be ", kMppGemmMinStep);
     // Each serial pass must fit in one launch for either layout of A.
     TORCH_CHECK(std::max(t.serial_k, t.serial_k_trans_b) <= std::min(t.long_k, t.serial_max_k_trans_a),
                 where,
@@ -214,14 +238,19 @@ const char* reason(const std::exception& e) {
 }
 
 struct LoadedTuning {
+  int generation;
   Tunings values;
   std::array<std::string, kTuningDtypes.size()> t_overrides, nt_overrides, gemm_overrides;
   std::string path;
 };
 
+const Generations& builtin_tuning() {
+  static const auto generations = parse_tuning(json::parse(kMPSTuningJson));
+  return generations;
+}
+
 LoadedTuning load_tuning() {
-  auto root = json::parse(kMPSTuningJson);
-  auto generations = parse_tuning(root);
+  Generations user_generations;
   json user;
   const auto env = c10::utils::get_env("PYTORCH_MPS_TUNING_FILE");
   auto path = env.value_or("");
@@ -229,12 +258,14 @@ LoadedTuning load_tuning() {
     try {
       user = json::parse(read_tuning_file(path));
       TORCH_CHECK(user.is_object(), "expected an object of apple<N> generations");
+      auto root = json::parse(kMPSTuningJson);
       overlay(root, user, "");
-      generations = parse_tuning(root);
+      user_generations = parse_tuning(root);
     } catch (const std::exception& e) {
       TORCH_CHECK(false, "Invalid MPS tuning file ", path, ": ", reason(e));
     }
   }
+  const auto& generations = env ? user_generations : builtin_tuning();
   // GPU families are cumulative, so a GPU newer than every listed generation
   // takes the newest one. Only a GPU supporting none of them, such as a
   // virtualized Mac's, takes the oldest.
@@ -245,7 +276,7 @@ LoadedTuning load_tuning() {
   if (chosen == generations.end()) {
     --chosen;
   }
-  LoadedTuning loaded{.values = chosen->second, .path = std::move(path)};
+  LoadedTuning loaded{.generation = chosen->first, .values = chosen->second, .path = std::move(path)};
   const auto generation = "apple" + std::to_string(chosen->first);
   for (size_t i = 0; i < kTuningDtypes.size(); ++i) {
     for (const auto& f : kGemvFields) {
@@ -291,7 +322,7 @@ const GemvTuning& gemv_tuning(c10::ScalarType dt, bool nt) {
 
 void validate_builtin_tuning() {
   try {
-    parse_tuning(json::parse(kMPSTuningJson));
+    builtin_tuning();
   } catch (const std::exception& e) {
     TORCH_INTERNAL_ASSERT(false, "Built-in MPS tuning JSON is invalid: ", reason(e));
   }
@@ -369,13 +400,23 @@ GemvConfig GemvPolicy::pick_nt(c10::ScalarType dt, int64_t outlen, int64_t K, in
   return clamp_vec({outlen >= t.nt_wide_outlen ? t.nt_nsimd_hi : t.nt_nsimd_lo, t.nt_vec}, align);
 }
 
-const MppGemmTuning& gemm_tuning(c10::ScalarType dtype) {
+MppGemmPolicy MppGemmPolicy::current(c10::ScalarType dtype) {
+  static const auto cores = at::mps::MPSDevice::getInstance()->getCoreCount();
   const auto& loaded = loaded_tuning();
   const auto i = tuning_index(dtype);
   if (!loaded.gemm_overrides[i].empty()) {
     TORCH_WARN_ONCE("Using MPS tuning override ", loaded.gemm_overrides[i], " from ", loaded.path);
   }
-  return loaded.values.gemm[i];
+  return {cores, loaded.generation, loaded.values.gemm[i]};
+}
+
+MppGemmPolicy MppGemmPolicy::for_device(c10::ScalarType dtype, uint32_t cores, int generation) {
+  const auto& generations = builtin_tuning();
+  auto chosen = generations.lower_bound(generation);
+  if (chosen == generations.end()) {
+    --chosen;
+  }
+  return {cores, generation, chosen->second.gemm[tuning_index(dtype)]};
 }
 
 namespace {
@@ -634,22 +675,22 @@ MppGemmPlan gemm_launch_plan(const GemmTile& tile, int64_t kc, int64_t k_chunk, 
 
 } // namespace
 
-int64_t MppGemmShape::serial_k(const MppGemmTuning& tuning) const {
+int64_t MppGemmShape::serial_k(const MppGemmPolicy& policy) const {
+  const auto& tuning = policy.tuning;
   const auto max_k = trans_a ? tuning.serial_max_k_trans_a : tuning.long_k;
   if (dtype != at::kFloat || partials || K <= max_k || M <= kMppGemmBlock || N <= kMppGemmBlock) {
     return K;
   }
-  static const int64_t cores = at::mps::MPSDevice::getInstance()->getCoreCount();
-  if (M * N < tuning.serial_tiles_per_core * cores * kMppGemmBlock * kMppGemmBlock) {
+  if (M * N < tuning.serial_tiles_per_core * policy.cores * kMppGemmBlock * kMppGemmBlock) {
     return K;
   }
   return trans_b ? tuning.serial_k_trans_b : tuning.serial_k;
 }
 
-MppGemmPlan mpp_gemm_plan(const MppGemmShape& shape, const MppGemmTuning& tuning) {
-  static const int64_t device_cores = at::mps::MPSDevice::getInstance()->getCoreCount();
-  static const bool apple10 = at::mps::is_apple_family_or_newer(at::mps::AppleGPUFamily::APPLE_10_PLUS);
-  const auto cores = device_cores > 0 ? device_cores : kGemvDefaultCores;
+MppGemmPlan mpp_gemm_plan(const MppGemmShape& shape, const MppGemmPolicy& policy) {
+  const auto& tuning = policy.tuning;
+  const auto cores = policy.cores > 0 ? policy.cores : kGemvDefaultCores;
+  const bool apple10 = policy.generation >= 10;
 
   auto tile = select_gemm_tile(shape, tuning, cores, apple10);
   shrink_tile_to_fill_grid(tile, cores);
