@@ -37,6 +37,13 @@ DECLARE_DISPATCH(padding_fn, replication_pad3d_backward_kernel)
 // the D/H/W labels in the messages run the other way.
 namespace padding {
 
+// The MPS kernels use explicit strides. Choose the memory format at allocation
+// time so that a correctly sized out= tensor keeps its existing strides.
+inline TensorOptions pad_output_options(const Tensor& input) {
+  auto options = input.options();
+  return input.is_mps() ? options.memory_format(input.suggest_memory_format()) : options;
+}
+
 inline void check_valid_input(const Tensor& input, IntArrayRef padding, int64_t dim) {
   TORCH_CHECK(static_cast<int64_t>(padding.size()) == 2 * dim,
       "padding size is expected to be ", 2 * dim,
