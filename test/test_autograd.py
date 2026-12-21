@@ -5438,6 +5438,28 @@ class TestAutograd(TestCase):
         run_test((10, 10), torch.zeros(10, 10))
         run_test((10,), 0)
 
+    def test_pow_tensor_exponent_backward_dtype(self):
+        # Regression test for https://github.com/pytorch/pytorch/issues/210514
+        # Do not compute `exponent - 1` in the exponent's dtype.
+        cases = [
+            (1.015625, -128, torch.int8),
+            (-1.0, -256, torch.bfloat16),
+        ]
+        for base_value, n, exponent_dtype in cases:
+            x = torch.tensor([base_value], dtype=torch.float64, requires_grad=True)
+            exponent = torch.tensor([n], dtype=exponent_dtype)
+            y = x.pow(exponent)
+            (grad,) = torch.autograd.grad(y, x)
+            expected = torch.tensor([n * base_value ** (n - 1)], dtype=torch.float64)
+            self.assertEqual(grad, expected)
+            gradcheck(lambda x: x.pow(exponent), (x,), check_forward_ad=True)
+
+        # Low-precision bases also need opmath precision to preserve the sign.
+        x = torch.tensor([-1.0], dtype=torch.bfloat16, requires_grad=True)
+        exponent = torch.tensor([-256], dtype=torch.bfloat16)
+        (grad,) = torch.autograd.grad(x.pow(exponent), x)
+        self.assertEqual(grad, torch.tensor([256.0], dtype=torch.bfloat16))
+
     def test_current_graph_task_id(self):
         id = [-1]
 
