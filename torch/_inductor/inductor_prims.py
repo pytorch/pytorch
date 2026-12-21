@@ -40,27 +40,6 @@ def _blackwell_decompose_k_partial_impl(
     return torch.stack(partials).view(k_split * m_pad, n)
 
 
-def _cudnn_batch_norm_statistics_impl(input, running_mean, running_var, momentum, eps):
-    dtype = torch.float64 if input.dtype == torch.float64 else torch.float32
-    shape = (input.shape[1],)
-    mean = (
-        torch.zeros(shape, dtype=dtype, device=input.device)
-        if running_mean is None
-        else running_mean.clone()
-    )
-    var = (
-        torch.ones(shape, dtype=dtype, device=input.device)
-        if running_var is None
-        else running_var.clone()
-    )
-    weight, bias = torch.ones_like(mean), torch.zeros_like(mean)
-    with torch._C._AutoDispatchBelowAutograd():
-        _, save_mean, save_invstd, _ = torch.ops.aten.cudnn_batch_norm.default(
-            input, weight, bias, mean, var, True, momentum, eps
-        )
-    return save_mean, save_invstd, mean, var
-
-
 def make_prim(
     schema: str,
     impl_aten,
@@ -88,14 +67,6 @@ def make_prim(
         doc=doc,
         tags=tags,
     )
-
-
-cudnn_batch_norm_statistics = make_prim(
-    "cudnn_batch_norm_statistics(Tensor input, Tensor? running_mean, Tensor? running_var, float momentum, float eps) -> (Tensor, Tensor, Tensor, Tensor)",
-    _cudnn_batch_norm_statistics_impl,
-    return_type=(_prims.RETURN_TYPE.NEW,) * 4,
-    doc="Compute cuDNN training statistics and updated running statistics without mutating inputs.",
-)
 
 
 def eager_force_stride(input_tensor: Tensor, stride) -> Tensor:
@@ -311,6 +282,27 @@ fma = make_prim(
     doc="Fused multiply add: fma(a, b, c) -> (a * b) + c without rounding after the multiplication",
     tags=(torch.Tag.pointwise,),
 )
+
+
+def addcmul_uses_fma(device: torch.device | None, dtype: torch.dtype | None) -> bool:
+    if dtype is None or not dtype.is_floating_point or device is None:
+        return False
+    if device.type == "cpu":
+        # C++ codegen only widens half and bfloat16; std::fma has no
+        # overload for the float8 types.
+        return dtype in (torch.float16, torch.bfloat16, torch.float32, torch.float64)
+    return device.type in ("cuda", "xpu")
+
+
+def addcmul_uses_single_fma(
+    device: torch.device | None, dtype: torch.dtype | None, value: object
+) -> bool:
+    if not addcmul_uses_fma(device, dtype):
+        return False
+    if value == 1:
+        return True
+    # XPU eager doesn't use one FMA for value=-1, so don't drift from it.
+    return value == -1 and device is not None and device.type != "xpu"
 
 
 def _fma_setup_context(ctx, inputs, output):
