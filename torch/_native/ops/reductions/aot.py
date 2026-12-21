@@ -44,8 +44,8 @@ _SUM_INNER_TREE_ENV = "PYTORCH_SUM_INNER_TREE"
 
 
 def _out_dtypes(dtype, has_dtype):
-    # Like the JIT overrides, dtype= may only keep the input dtype or widen 16-bit
-    # inputs to FP32; ATen casts the input before reducing for any other request.
+    # The AOT kernels load without rounding, so dtype= may only keep the input dtype or
+    # widen 16-bit inputs to FP32; the JIT catch-all serves narrowing requests.
     if has_dtype and dtype != "float32":
         return (dtype, "float32")
     return (dtype,)
