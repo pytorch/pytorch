@@ -203,6 +203,17 @@ class TORCH_API Dispatcher final {
 
   // Invoke an operator via the boxed calling convention using an IValue stack
   void callBoxed(const OperatorHandle& op, Stack* stack) const;
+
+  // For internal use (PyObject dispatch), by code that records a call as call
+  // and callBoxed do but dispatches without them: the sequence number to pass
+  // RecordFunction::before, which ties the call to its autograd node.
+  // dispatchKeySet is the call's full key set; dispatchKey is unused. Such code
+  // must then dispatch with redispatch or redispatchBoxed, as call and
+  // callBoxed would record the call again.
+  static int64_t sequenceNumberForRunningRecordFunction(
+      DispatchKey dispatchKey,
+      DispatchKeySet dispatchKeySet);
+
   void callBoxedForDispatchKey(
       const OperatorHandle& op,
       DispatchKey dk,
@@ -358,9 +369,6 @@ class TORCH_API Dispatcher final {
  private:
   Dispatcher();
 
-  static int64_t sequenceNumberForRunningRecordFunction(
-      DispatchKey dispatchKey,
-      DispatchKeySet dispatchKeySet);
   static void runRecordFunction(
       at::RecordFunction& guard,
       at::RecordFunction::schema_ref_t schema_ref,
@@ -401,13 +409,8 @@ class TORCH_API Dispatcher final {
       const std::string& debug);
 
   std::list<OperatorDef> operators_;
-#if !defined(C10_MOBILE)
   LeftRight<ska::flat_hash_map<OperatorName, OperatorHandle>>
       operatorLookupTable_;
-#else
-  RWSafeLeftRightWrapper<ska::flat_hash_map<OperatorName, OperatorHandle>>
-      operatorLookupTable_;
-#endif
   // Map from namespace to debug string (saying, e.g., where the library was
   // defined)
   ska::flat_hash_map<std::string, std::string> libraries_;
@@ -765,7 +768,7 @@ inline Return Dispatcher::callWithDispatchKeySlowPath(
     runRecordFunction(guard, schema_ref, dispatchKey, dispatchKeySet);
   }
 
-  if (C10_UNLIKELY(guard.needsOutputs())) {
+  if (guard.needsOutputs()) [[unlikely]] {
     // Calls the kernel and capture the output temporarily to pass to
     // RecordFunction.
     detail::CaptureKernelCall<Return> captureKernelCall(
@@ -798,9 +801,9 @@ C10_ALWAYS_INLINE_UNLESS_MOBILE Return Dispatcher::call(
   const KernelFunction& kernel = op.operatorDef_->op.lookup(dispatchKeySet);
 #ifndef PYTORCH_DISABLE_PER_OP_PROFILING
   auto step_callbacks =
-      at::getStepCallbacksUnlessEmpty(at::RecordScope::FUNCTION);
-  if (C10_UNLIKELY(
-          step_callbacks.has_value() && op.operatorDef_->op.isObserved())) {
+      at::getStepCallbacksUnlessEmptyInline(at::RecordScope::FUNCTION);
+  if (step_callbacks.has_value() && op.operatorDef_->op.isObserved())
+      [[unlikely]] {
     return callWithDispatchKeySlowPath<Return, Args...>(
         op,
         *step_callbacks,
@@ -876,8 +879,8 @@ inline void Dispatcher::callBoxed(const OperatorHandle& op, Stack* stack)
   const auto& kernel = entry.lookup(dispatchKeySet);
 #ifndef PYTORCH_DISABLE_PER_OP_PROFILING
   auto step_callbacks =
-      at::getStepCallbacksUnlessEmpty(at::RecordScope::FUNCTION);
-  if (C10_UNLIKELY(step_callbacks.has_value() && entry.isObserved())) {
+      at::getStepCallbacksUnlessEmptyInline(at::RecordScope::FUNCTION);
+  if (step_callbacks.has_value() && entry.isObserved()) [[unlikely]] {
     at::RecordFunction guard(std::move(*step_callbacks));
     auto dispatchKey = dispatchKeySet.highestPriorityTypeId();
     auto& schema = op.schema();
@@ -894,7 +897,7 @@ inline void Dispatcher::callBoxed(const OperatorHandle& op, Stack* stack)
     // keeping the guard alive while executing the kernel
     kernel.callBoxed(op, dispatchKeySet, stack);
 
-    if (C10_UNLIKELY(guard.needsOutputs())) {
+    if (guard.needsOutputs()) [[unlikely]] {
       guard.setOutputs(*stack);
     }
     return;

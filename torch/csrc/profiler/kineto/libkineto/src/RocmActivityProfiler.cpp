@@ -29,8 +29,8 @@ namespace KINETO_NAMESPACE {
 
 RocmActivityProfiler::RocmActivityProfiler(
     RocprofActivityApi& rocprof,
-    bool cpuOnly)
-    : GenericActivityProfiler(cpuOnly), roc_(rocprof) {}
+    bool hasDeviceToTrace)
+    : GenericActivityProfiler(hasDeviceToTrace), roc_(rocprof) {}
 
 void RocmActivityProfiler::recordGpuVersions() {
   const auto rocprofVersion = fmt::format(
@@ -64,7 +64,7 @@ void RocmActivityProfiler::enableGpuTracing() {
     if (rocmAvailable_) {
       recordGpuVersions();
     } else {
-      cpuOnly_ = true;
+      deviceTracingLibraryUsable_ = false;
       VLOG(0) << "ROCm unavailable; continuing with CPU-only profiling";
     }
   });
@@ -203,6 +203,10 @@ void RocmActivityProfiler::handleRocprofActivity(
     case ROCTRACER_ACTIVITY_DEFAULT:
       handleRuntimeActivity(
           reinterpret_cast<const rocprofRow*>(record), logger);
+      break;
+    case ROCTRACER_ACTIVITY_MEMSET:
+      handleRuntimeActivity(
+          reinterpret_cast<const rocprofMemsetRow*>(record), logger);
       break;
     case ROCTRACER_ACTIVITY_KERNEL:
       handleRuntimeActivity(

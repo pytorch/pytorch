@@ -7,6 +7,16 @@
 include(GoogleTest)
 set(CMAKE_CXX_STANDARD 20)
 
+# This is a temporary workaround for the issue with PTI exporting its own copy of std::filesystem.
+# This can be removed once PTI (part of oneAPI) version is updated to 1.2.1
+if(KINETO_BACKEND STREQUAL "xpu" AND LINUX)
+  message(WARNING
+    "Kineto tests: force-linking the C++ standard library ahead of PTI "
+    "(${PTI_LIBRARY}), which exports its own copy of std::filesystem. This "
+    "workaround can be removed once PTI 1.2.1 or newer is required.")
+  add_link_options("LINKER:--push-state,--no-as-needed" -lstdc++ "LINKER:--pop-state")
+endif()
+
 if(KINETO_BACKEND STREQUAL "xpu")
     set(XPU_XPUPTI_LIBRARY ${PTI_LIBRARY} ${SYCL_LIBRARY})
     add_subdirectory(xpupti)
@@ -204,6 +214,19 @@ target_link_libraries(CuptiCallbackApiTest PRIVATE
     kineto_base kineto_api)
 gtest_discover_tests(CuptiCallbackApiTest)
 
+# CuptiTeardownTest: real CUPTI and CUDA, skipped without a GPU
+if(NOT WIN32)
+add_executable(CuptiTeardownTest CuptiTeardownTest.cpp)
+target_link_libraries(CuptiTeardownTest PRIVATE
+    gtest_main
+    kineto_base kineto_api)
+target_include_directories(CuptiTeardownTest PRIVATE
+    "${LIBKINETO_DIR}"
+    "${CUDA_SOURCE_DIR}/include"
+    "${CUPTI_INCLUDE_DIR}")
+gtest_discover_tests(CuptiTeardownTest)
+endif()
+
 # CuptiStringsTest
 add_executable(CuptiStringsTest CuptiStringsTest.cpp)
 target_link_libraries(CuptiStringsTest PRIVATE
@@ -308,6 +331,22 @@ target_include_directories(OutputJsonTest PRIVATE
     "${LIBKINETO_DIR}/include"
     "${LIBKINETO_DIR}/src")
 gtest_discover_tests(OutputJsonTest)
+
+if(KINETO_ENABLE_PERFETTO)
+    # OutputPerfettoTest
+    add_executable(OutputPerfettoTest
+        OutputPerfettoTest.cpp
+        TestUtils.cpp)
+    target_link_libraries(OutputPerfettoTest PRIVATE
+        gtest_main
+        kineto_base kineto_api
+        ${XPU_XPUPTI_LIBRARY})
+    target_include_directories(OutputPerfettoTest PRIVATE
+        "${LIBKINETO_DIR}"
+        "${LIBKINETO_DIR}/include"
+        "${LIBKINETO_DIR}/src")
+    gtest_discover_tests(OutputPerfettoTest)
+endif()
 
 # Every target defined in this directory is a test executable, so the
 # directory's own target list is the set to install. Reading it here, at the
