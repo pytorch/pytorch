@@ -3,6 +3,7 @@
 # Wiring tests for routing, fallback, and CUDA graph capture, plus numerics against ATen
 # for the dtypes, dimension forms, and layouts the overrides serve.
 
+import contextlib
 import functools
 import os
 import subprocess
@@ -33,6 +34,19 @@ def _disabled():
     return torch.backends.python_native.cutedsl.disabled()
 
 
+@contextlib.contextmanager
+def _aot_masked():
+    # Native-AOT-covered calls skip the overrides, so tests of the overrides mask AOT.
+    from torch import _native
+
+    enabled = _native.aot_enabled()
+    _native.set_aot_enabled(False)
+    try:
+        yield
+    finally:
+        _native.set_aot_enabled(enabled)
+
+
 _TOL = {
     torch.float16: {"atol": 1e-2, "rtol": 1e-2},
     torch.bfloat16: {"atol": 1e-2, "rtol": 1e-2},
@@ -47,7 +61,8 @@ def _served(call):
     from torch._native.ops.reductions import kernel_general as kg
 
     kg._REPLAYS.clear()
-    out = call()
+    with _aot_masked():
+        out = call()
     return out, len(kg._REPLAYS)
 
 
@@ -449,20 +464,21 @@ print(torch.equal(got, want), ov._runtime_ok.cache_info().misses, ov._runtime_ok
         x = torch.randn(8192, 1024, device=device)
         f = lambda: torch.sum(x, dim=-1)  # noqa: E731
         self.assertEqual(self._run(f)[1], 1)
-        for _ in range(2):
-            f()
-        torch.cuda.synchronize()
-        s = torch.cuda.Stream()
-        s.wait_stream(torch.cuda.current_stream())
-        with torch.cuda.stream(s):
-            for _ in range(3):
+        with _aot_masked():
+            for _ in range(2):
                 f()
-        torch.cuda.current_stream().wait_stream(s)
-        torch.cuda.synchronize()
-        g = torch.cuda.CUDAGraph()
-        # Capture replays the launches the first call recorded.
-        with torch.cuda.graph(g):
-            out = f()
+            torch.cuda.synchronize()
+            s = torch.cuda.Stream()
+            s.wait_stream(torch.cuda.current_stream())
+            with torch.cuda.stream(s):
+                for _ in range(3):
+                    f()
+            torch.cuda.current_stream().wait_stream(s)
+            torch.cuda.synchronize()
+            g = torch.cuda.CUDAGraph()
+            # Capture replays the launches the first call recorded.
+            with torch.cuda.graph(g):
+                out = f()
         for _ in range(2):
             with _disabled():
                 ref = f()
@@ -475,7 +491,7 @@ print(torch.equal(got, want), ov._runtime_ok.cache_info().misses, ov._runtime_ok
         y = torch.randn(4096, 768, device=device)
         recorded = len(kg._REPLAYS)
         g = torch.cuda.CUDAGraph()
-        with torch.cuda.graph(g):
+        with _aot_masked(), torch.cuda.graph(g):
             out = torch.sum(y, dim=-1)
         self.assertEqual(len(kg._REPLAYS), recorded + 1)
         # _run started from no entries, so both are this test's recordings.
