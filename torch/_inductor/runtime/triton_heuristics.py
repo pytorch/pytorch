@@ -5615,6 +5615,9 @@ def filter_reduction_configs_for_determinism(
       Note [Persistent reduction determinism tie-breaking])
     - otherwise, break remaining ties by second largest num_warps, then second
       largest XBLOCK
+    - on CUDA sm_103, when only two XBLOCK values {1, k} remain, keep k
+    - sm_103 low-load INNER reductions arrive with one config
+      (`ReductionHeuristic.get_configs`)
     """
     configs = unique_configs(configs)
     if len(configs) == 0:
@@ -5704,8 +5707,22 @@ def filter_reduction_configs_for_determinism(
             if use_xblock_before_num_warps
             else (_r0_block, _num_warps, _xblock)
         )
+        # On CUDA sm_103 (B300/GB300), a {1, k} XBLOCK tie keeps k: XBLOCK=1 gives
+        # each thread too few elements for full HBM bandwidth there.
+        is_cuda_sm103 = (
+            device_props is not None
+            and device_props.type == "cuda"
+            and device_props.cc == 103
+        )
         for accessor in tie_break_order:
-            configs = _pick_second_largest(accessor)
+            if accessor is _xblock and is_cuda_sm103:
+                x_vals = sorted(OrderedSet(_xblock(c) for c in configs))
+                if len(x_vals) == 2 and x_vals[0] == 1:
+                    configs = [c for c in configs if _xblock(c) == x_vals[-1]]
+                else:
+                    configs = _pick_second_largest(accessor)
+            else:
+                configs = _pick_second_largest(accessor)
             if len(configs) == 1:
                 return configs[0]
 
