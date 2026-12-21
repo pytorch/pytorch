@@ -241,49 +241,87 @@ def skip_if_lt_x_gpu(x, *, allow_cpu=False):
     return decorator
 
 
+def _variant_device_count(device_type: str | None) -> int | None:
+    """Devices of the type this test variant runs on, or ``None`` if the count is
+    not a gate on world size.
+
+    A CPU/gloo variant returns ``None``: gloo ranks are processes, not devices, so
+    ``torch.get_device_module("cpu").device_count()`` (always 1) is not a meaningful
+    ceiling and must not skip the test. ``None`` device_type (``MultiProcessTestCase``
+    subclasses that never set it) falls back to the process-wide default accelerator.
+    """
+    if device_type == "cpu":
+        return None
+    if device_type is None:
+        if not torch.accelerator.is_available():
+            return 0
+        return torch.accelerator.device_count()
+    return torch.get_device_module(device_type).device_count()
+
+
 def requires_world_size(n: int):
     """
-    Decorator to request a specific world size for a test. The test harness can
-    read this attribute to set the number of ranks to spawn. If there are fewer
-    than ``n`` devices of the type the test will run on, the test is skipped.
+    Decorator to request a specific world size for a test. The harness reads the
+    stamp to decide how many ranks to spawn. If the variant this test runs on has
+    fewer than ``n`` devices, the test is skipped.
 
-    The skip is evaluated in ``_ensure_processes_spawned``, where the device
-    variant is already resolved, instead of here. ``instantiate_device_type_tests``
+    The skip is evaluated when the test method runs, against the resolved device
+    variant, rather than at decoration time. ``instantiate_device_type_tests``
     expands one class into several device variants after this decorator runs, so
     resolving ``torch.accelerator.device_count()`` at decoration time would judge
     every variant by the single default accelerator and admit or skip the wrong
-    ones.
+    ones. The wrapper reads ``self.device_type`` when the harness has one (the
+    per-variant string) and falls back to the default accelerator otherwise, so
+    every harness (``MultiProcessTestCase`` and ``MultiProcContinuousTest`` alike)
+    reaches the same check, on every test rather than only the first.
 
     Usage:
-        @require_world_size(3)
+        @requires_world_size(3)
         def test_something(self):
             ...
     """
 
     def decorator(func):
-        func._required_world_size = n
-        return func
+        @wraps(func)
+        def wrapper(self, *args, **kwargs):
+            device_type = getattr(self, "device_type", None)
+            available = _variant_device_count(device_type)
+            if available is not None and available < n:
+                raise unittest.SkipTest(
+                    f"requires {n} {device_type or 'accelerator'} devices, found {available}"
+                )
+            return func(self, *args, **kwargs)
+
+        # Record the requirement on the wrapper too, so both the collection-time
+        # resolver and the spawn-time rank count read the same stamp.
+        wrapper._required_world_size = n
+        return wrapper
 
     return decorator
+
+
+def _world_size_stamp_of(owner: Any, test_name: str) -> int | None:
+    """The ``_required_world_size`` stamp on the ``test_name`` attribute of
+    ``owner`` (a class or an instance), or ``None`` when unstamped."""
+    fn = getattr(owner, test_name, None)
+    value = getattr(fn, "_required_world_size", None)
+    return None if value is None else int(value)
 
 
 def get_required_world_size(obj: Any, default: int) -> int:
     """
     Returns the requested world size for the currently running unittest method on `obj`
-    if annotated via `@require_world_size(n)`, else returns `default`.
+    if annotated via `@requires_world_size(n)`, else returns `default`.
     """
-    try:
-        # Try MultiProcessTestCase helper first, then unittest fallback
-        test_name = (
-            obj._current_test_name()  # type: ignore[attr-defined]
-            if hasattr(obj, "_current_test_name") and callable(obj._current_test_name)
-            else obj._testMethodName
-        )
-        fn = getattr(obj, test_name)
-        value = fn._required_world_size
-        return int(value)
-    except Exception:
+    test_name = (
+        obj._current_test_name()  # type: ignore[attr-defined]
+        if hasattr(obj, "_current_test_name") and callable(obj._current_test_name)
+        else getattr(obj, "_testMethodName", None)
+    )
+    if test_name is None:
         return default
+    value = _world_size_stamp_of(obj, test_name)
+    return default if value is None else value
 
 
 def verify_ddp_error_logged(model_DDP, err_substr):
@@ -2034,12 +2072,9 @@ class MultiProcContinuousTest(TestCase):
     def _required_world_size_for(cls, test_name: str) -> int | None:
         """``requires_world_size`` stamp on ``test_name``, or ``None``.
 
-        The stamp lives on the test function, so it has to be read back by name;
-        the decorator no longer wraps the function in a skip.
+        The stamp lives on the test function, so it is read back by name.
         """
-        fn = getattr(cls, test_name, None)
-        value = getattr(fn, "_required_world_size", None)
-        return None if value is None else int(value)
+        return _world_size_stamp_of(cls, test_name)
 
     @classmethod
     def _ensure_processes_spawned(cls, test_name: str | None = None):
@@ -2065,18 +2100,6 @@ class MultiProcContinuousTest(TestCase):
             # access class-level attributes.
             device_type = device_type.fget(cls)
 
-        # Honour requires_world_size against the devices this variant really
-        # has. Doing it here rather than in the decorator lets the check use the
-        # resolved device_type instead of the process-wide default accelerator.
-        if test_name is not None:
-            required = cls._required_world_size_for(test_name)
-            if required is not None:
-                available = torch.get_device_module(device_type).device_count()
-                if available < required:
-                    raise unittest.SkipTest(
-                        f"requires {required} {device_type} devices, found {available}"
-                    )
-
         # Get world_size (handles both class variable and property)
         cls.world_size = cls._get_world_size(device_type)
 
@@ -2085,6 +2108,21 @@ class MultiProcContinuousTest(TestCase):
         backend = cls.backend_str(device_type)
         if backend is not None and not c10d.is_backend_available(backend):
             raise unittest.SkipTest(f"Backend '{backend}' is not available")
+
+        # Avoid spawning ranks when the first test's requires_world_size stamp
+        # already exceeds this variant's device count; the skip still applies to
+        # later tests through the runtime wrapper installed by requires_world_size.
+        # Run after the backend check so a missing backend is reported before a
+        # device-count mismatch. _variant_device_count returns None for CPU/gloo,
+        # where rank count is not bounded by a device count, so those run.
+        if test_name is not None:
+            required = cls._required_world_size_for(test_name)
+            if required is not None:
+                available = _variant_device_count(device_type)
+                if available is not None and available < required:
+                    raise unittest.SkipTest(
+                        f"requires {required} {device_type} devices, found {available}"
+                    )
 
         logger.info(
             f"Testing class {cls.__name__} on {cls.world_size} {device_type}"  # noqa: G004
