@@ -16,7 +16,6 @@ from __future__ import annotations
 import ast
 import json
 import os
-import re
 from pathlib import Path
 from typing import NamedTuple
 
@@ -225,95 +224,6 @@ XPU_NIGHTLY_SOURCE_MATRIX = {
 NIGHTLY_SOURCE_MATRIX.update(CUDA_NIGHTLY_SOURCE_MATRIX)
 NIGHTLY_SOURCE_MATRIX.update(ROCM_NIGHTLY_SOURCE_MATRIX)
 NIGHTLY_SOURCE_MATRIX.update(XPU_NIGHTLY_SOURCE_MATRIX)
-
-
-def get_nccl_wheel_version(arch_version: str) -> str:
-    requirements = map(
-        str.strip,
-        re.split("[;|]", PYTORCH_EXTRA_INSTALL_REQUIREMENTS[arch_version]["linux"]),
-    )
-    return next(x for x in requirements if x.startswith("nvidia-nccl")).split("==")[1]
-
-
-def read_nccl_pin(arch_version: str) -> str:
-    import sys
-
-    sys.path.append(str(REPO_ROOT / "tools"))
-    # Single source of truth for NCCL version
-    from optional_submodules import read_nccl_pin
-
-    return read_nccl_pin(arch_version)
-
-
-def validate_nccl_dep_consistency(arch_version: str) -> None:
-    nccl_release_tag = read_nccl_pin(arch_version)
-    wheel_ver = get_nccl_wheel_version(arch_version)
-    if not nccl_release_tag.startswith(f"v{wheel_ver}"):
-        raise RuntimeError(
-            f"{arch_version} NCCL release tag version {nccl_release_tag} "
-            f"does not correspond to wheel version {wheel_ver}"
-        )
-
-
-def _parse_linux_cudnn_versions() -> dict[str, str]:
-    """Return {cuda_short_version: cudnn_version} from install_cuda.sh."""
-    text = (REPO_ROOT / ".ci" / "docker" / "common" / "install_cuda.sh").read_text()
-    results: dict[str, str] = {}
-    func_re = re.compile(r"^function install_(\d+)\s*\{")
-    cudnn_re = re.compile(r"^\s*CUDNN_VERSION=(\S+)")
-    current_func: str | None = None
-    for line in text.splitlines():
-        m = func_re.match(line)
-        if m:
-            digits = m.group(1)
-            current_func = digits[:-1] + "." + digits[-1]
-            continue
-        if current_func is not None:
-            m = cudnn_re.match(line)
-            if m:
-                results[current_func] = m.group(1)
-                current_func = None
-    return results
-
-
-def _parse_windows_cudnn_versions() -> dict[str, str]:
-    """Return {cuda_short_version: cudnn_version} from cuda_install.bat."""
-    text = (
-        REPO_ROOT / ".ci" / "pytorch" / "windows" / "internal" / "cuda_install.bat"
-    ).read_text()
-    results: dict[str, str] = {}
-    label_re = re.compile(r"^:cuda(\d+)\s*$")
-    cudnn_re = re.compile(
-        r"^set CUDNN_FOLDER=cudnn-windows-x86_64-([0-9.]+)_cuda\d+-archive"
-    )
-    current_label: str | None = None
-    for line in text.splitlines():
-        m = label_re.match(line)
-        if m:
-            digits = m.group(1)
-            current_label = digits[:-1] + "." + digits[-1]
-            continue
-        if current_label is not None:
-            m = cudnn_re.match(line)
-            if m:
-                results[current_label] = m.group(1)
-                current_label = None
-    return results
-
-
-def validate_cudnn_version_consistency(arch_version: str) -> None:
-    linux_versions = _parse_linux_cudnn_versions()
-    windows_versions = _parse_windows_cudnn_versions()
-    linux_ver = linux_versions.get(arch_version)
-    windows_ver = windows_versions.get(arch_version)
-    if linux_ver is None or windows_ver is None:
-        return
-    if linux_ver != windows_ver:
-        raise RuntimeError(
-            f"cuDNN version mismatch for CUDA {arch_version}: "
-            f"Linux has {linux_ver} (.ci/docker/common/install_cuda.sh) "
-            f"but Windows has {windows_ver} (.ci/pytorch/windows/internal/cuda_install.bat)"
-        )
 
 
 _BUILD_ENV_SETUP = REPO_ROOT / ".ci" / "wheel" / "linux" / "build_env_setup.py"
@@ -655,11 +565,8 @@ def generate_libtorch_extraction_configs(
     return ret
 
 
-arch_version = ""
-for arch_version in CUDA_ARCHES:
-    validate_nccl_dep_consistency(arch_version)
-    validate_cudnn_version_consistency(arch_version)
-del arch_version
+# Dependency pins are checked against the builders in
+# tools/test/test_binary_dependency_pins.py.
 validate_runtime_release_table_consistency()
 
 

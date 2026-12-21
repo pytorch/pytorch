@@ -32,6 +32,7 @@ import subprocess
 import sys
 import tempfile
 from pathlib import Path
+from typing import NamedTuple
 
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))  # .ci/wheel
@@ -413,6 +414,10 @@ CUDA_LIB_VERSION_MACROS: dict[str, tuple[str, tuple[str, ...]]] = {
 CUDA_TOOLKIT_REPLACEABLE_EXTRAS = ("cublas", "cusolver")
 
 
+def version_str(version: tuple[int, ...]) -> str:
+    return ".".join(map(str, version))
+
+
 def release_tuple(version: str) -> tuple[int, ...]:
     match = re.match(r"\d+(?:\.\d+)*", version)
     if match is None:
@@ -451,6 +456,53 @@ def satisfies(actual: tuple[int, ...], op: str, pinned: tuple[int, ...]) -> bool
     }[op]
 
 
+class Requirement(NamedTuple):
+    text: str
+    # Distribution name without its -cuXX suffix, e.g. nvidia-cudnn.
+    name: str
+    extras: tuple[str, ...]
+    specifiers: tuple[tuple[str, str], ...]
+
+    def admits(self, actual: tuple[int, ...]) -> bool:
+        return all(
+            satisfies(actual, op, release_tuple(version))
+            for op, version in self.specifiers
+        )
+
+
+def parse_requirements(requirements: str, platform_system: str) -> list[Requirement]:
+    """Parse the pipe-separated PEP 508 strings of PYTORCH_EXTRA_INSTALL_REQUIREMENTS.
+
+    Keeps entries whose marker selects platform_system or names no platform.
+    """
+    parsed = []
+    for entry in requirements.split("|"):
+        text, _, marker = entry.strip().partition(";")
+        if not text or (
+            "platform_system" in marker and f"'{platform_system}'" not in marker
+        ):
+            continue
+        match = re.fullmatch(r"\s*([\w.-]+)(?:\[([^\]]*)\])?\s*(.*?)\s*", text)
+        if match is None:
+            raise ValueError(f"cannot parse requirement {text!r}")
+        name, extras, specifiers = match.groups()
+        specs = []
+        for specifier in filter(None, specifiers.split(",")):
+            spec = re.fullmatch(r"\s*(==|!=|<=|>=|<|>)\s*([\w.*]+)\s*", specifier)
+            if spec is None:
+                raise ValueError(f"cannot parse specifier {specifier!r} in {text!r}")
+            specs.append((spec.group(1), spec.group(2)))
+        parsed.append(
+            Requirement(
+                text.strip(),
+                re.sub(r"-cu\d+$", "", name),
+                tuple(e.strip() for e in (extras or "").split(",") if e.strip()),
+                tuple(specs),
+            )
+        )
+    return parsed
+
+
 def check_cuda_requirement_pins(requirements: str, cuda_home: Path) -> list[str]:
     """Compare the Linux CUDA wheel requirements with the libraries this builder links.
 
@@ -462,19 +514,10 @@ def check_cuda_requirement_pins(requirements: str, cuda_home: Path) -> list[str]
     include_dir = cuda_home / "include"
     toolkit = json.loads((cuda_home / "version.json").read_text())
     errors = []
-    for entry in requirements.split("|"):
-        requirement, _, marker = entry.partition(";")
-        if "'Linux'" not in marker:
-            continue
-        match = re.fullmatch(r"\s*([\w.-]+)(?:\[([^\]]*)\])?\s*(.*?)\s*", requirement)
-        if match is None:
-            raise ValueError(f"cannot parse requirement {requirement!r}")
-        name, extras, specifiers = match.groups()
-        base = re.sub(r"-cu\d+$", "", name)
-        if base == "cuda-toolkit":
+    for req in parse_requirements(requirements, "Linux"):
+        if req.name == "cuda-toolkit":
             actual = release_tuple(toolkit["cuda"]["version"])
-            for extra in (extras or "").split(","):
-                extra = extra.strip()
+            for extra in req.extras:
                 if extra not in CUDA_TOOLKIT_REPLACEABLE_EXTRAS:
                     continue
                 runfile = release_tuple(toolkit[f"lib{extra}"]["version"])
@@ -482,24 +525,15 @@ def check_cuda_requirement_pins(requirements: str, cuda_home: Path) -> list[str]
                 installed = header_version(include_dir, header, macros)
                 if installed != runfile:
                     errors.append(
-                        f"{requirement.strip()}: the [{extra}] extra installs the toolkit's "
-                        f"{'.'.join(map(str, runfile))}, but the builder has {'.'.join(map(str, installed))}"
+                        f"{req.text}: the [{extra}] extra installs the toolkit's "
+                        f"{version_str(runfile)}, but the builder has {version_str(installed)}"
                     )
-        elif base in CUDA_LIB_VERSION_MACROS:
-            actual = header_version(include_dir, *CUDA_LIB_VERSION_MACROS[base])
+        elif req.name in CUDA_LIB_VERSION_MACROS:
+            actual = header_version(include_dir, *CUDA_LIB_VERSION_MACROS[req.name])
         else:
             continue
-        for specifier in specifiers.split(","):
-            spec = re.fullmatch(r"\s*(==|!=|<=|>=|<|>)\s*([\w.]+)\s*", specifier)
-            if spec is None:
-                raise ValueError(
-                    f"cannot parse specifier {specifier!r} in {requirement!r}"
-                )
-            if not satisfies(actual, spec.group(1), release_tuple(spec.group(2))):
-                errors.append(
-                    f"{requirement.strip()}: the builder has {'.'.join(map(str, actual))}"
-                )
-                break
+        if not req.admits(actual):
+            errors.append(f"{req.text}: the builder has {version_str(actual)}")
     return errors
 
 
