@@ -273,6 +273,11 @@ class TestCudaBuildTimeCheck(unittest.TestCase):
             [],
         )
 
+    def test_appended_build_requirements(self) -> None:
+        # binary_populate_env.sh appends triton with a local version at build time.
+        triton = "triton==3.9.0+git0914dab3; platform_system == 'Linux' and python_version < '3.16'"
+        self.assertEqual(self.check(f"{MATCHING} | {triton}"), [])
+
     def test_ignores_other_platforms(self) -> None:
         windows = "nvidia-nvshmem-cu13==3.7.2; platform_system == 'Windows' and platform_machine == 'AMD64'"
         self.assertEqual(self.check(f"{MATCHING} | {windows}"), [])

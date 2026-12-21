@@ -446,14 +446,17 @@ def satisfies(actual: tuple[int, ...], op: str, pinned: tuple[int, ...]) -> bool
     # build number its header lacks), so compare the common prefix.
     n = min(len(actual), len(pinned))
     a, p = actual[:n], pinned[:n]
-    return {
+    results = {
         "==": a == p,
         "!=": a != p,
         ">=": a >= p,
         "<=": a <= p,
         ">": a > p,
         "<": a < p,
-    }[op]
+    }
+    if op not in results:
+        raise ValueError(f"unsupported specifier operator {op!r} on a CUDA library pin")
+    return results[op]
 
 
 class Requirement(NamedTuple):
@@ -488,7 +491,11 @@ def parse_requirements(requirements: str, platform_system: str) -> list[Requirem
         name, extras, specifiers = match.groups()
         specs = []
         for specifier in filter(None, specifiers.split(",")):
-            spec = re.fullmatch(r"\s*(==|!=|<=|>=|<|>)\s*([\w.*]+)\s*", specifier)
+            # Any PEP 440 version, e.g. the triton==3.9.0+git<sha> pin that
+            # binary_populate_env.sh appends.
+            spec = re.fullmatch(
+                r"\s*(===|~=|==|!=|<=|>=|<|>)\s*([^\s,]+)\s*", specifier
+            )
             if spec is None:
                 raise ValueError(f"cannot parse specifier {specifier!r} in {text!r}")
             specs.append((spec.group(1), spec.group(2)))
