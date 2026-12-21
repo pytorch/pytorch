@@ -11805,6 +11805,73 @@ not ___dict_contains('cccccccc', G['sys'].modules)""",
         opt_fn = torch.compile(_protocol_check, backend="eager", fullgraph=True)
         self.assertEqual(opt_fn(x, State(), _HasPorts), x - 1)
 
+    @parametrize("on_meta", [False, True])
+    def test_isinstance_protocol_custom_subclasscheck(self, on_meta):
+        checks = []
+
+        def check(cls, subclass):
+            checks.append(subclass)
+            return len(checks) == 1
+
+        class Meta(type(typing.Protocol)):
+            pass
+
+        if on_meta:
+            Meta.__subclasscheck__ = check
+
+        @typing.runtime_checkable
+        class HasPorts(typing.Protocol, metaclass=Meta):
+            ports: int
+
+        if not on_meta:
+            HasPorts.__subclasscheck__ = classmethod(check)
+
+        x = torch.ones(3)
+        opt_fn = torch.compile(_protocol_check, backend="eager")
+        self.assertEqual(opt_fn(x, _Bag(), HasPorts), x + 1)
+        self.assertEqual(opt_fn(x, _Bag(), HasPorts), x - 1)
+        self.assertEqual(checks, [_Bag, _Bag])
+        torch._dynamo.reset()
+        with self.assertRaisesRegex(
+            Unsupported, "Cannot guard a runtime Protocol member"
+        ):
+            torch.compile(_protocol_check, backend="eager", fullgraph=True)(
+                x, _Bag(), HasPorts
+            )
+        self.assertEqual(checks, [_Bag, _Bag])
+
+    @unittest.skipIf(sys.version_info < (3, 12), "typing uses hasattr")
+    def test_isinstance_protocol_shadowed_descriptor_dict(self):
+        class Meta(type):
+            __hash__ = None
+
+            @property
+            def __dict__(cls):
+                return {}
+
+        class Descriptor(metaclass=Meta):
+            def __get__(self, obj, cls):
+                return 1
+
+            def __set__(self, obj, value):
+                pass
+
+        class Obj:
+            foo = Descriptor()
+
+        @typing.runtime_checkable
+        class HasFooAndPorts(typing.Protocol):
+            def foo(self) -> int: ...
+
+            ports: int
+
+        x = torch.ones(3)
+        first, second = _having(Obj(), ports=1), _having(Obj(), ports=1)
+        second.__dict__["foo"] = None
+        opt_fn = torch.compile(_protocol_check, backend="eager", fullgraph=True)
+        self.assertEqual(opt_fn(x, first, HasFooAndPorts), x + 1)
+        self.assertEqual(opt_fn(x, second, HasFooAndPorts), x - 1)
+
     def test_isinstance_protocol_subclasshook_type_error(self):
         @typing.runtime_checkable
         class Raises(typing.Protocol):
@@ -11940,6 +12007,25 @@ not ___dict_contains('cccccccc', G['sys'].modules)""",
             for make in (first, second):
                 expected = x + 1 if _eager_isinstance(make(), proto) else x - 1
                 self.assertEqual(opt_fn(x, make(), proto), expected, msg=str(first))
+
+        if sys.version_info >= (3, 12):
+            # The class attribute is invisible to getattr_static. The in-frame
+            # store changes the Protocol answer even though the class has ports.
+            def store(x, obj):
+                obj.ports = (2,)
+                return _protocol_check(x, obj, _HasPorts)
+
+            torch._dynamo.reset()
+            self.assertEqual(
+                torch.compile(store, backend="eager")(x, Fabricated()), x + 1
+            )
+            torch._dynamo.reset()
+            # The store itself can also break on the custom metaclass.
+            with self.assertRaisesRegex(
+                Unsupported,
+                "Custom metaclass metadata access|Protocol isinstance.. after an in-frame attribute change",
+            ):
+                torch.compile(store, backend="eager", fullgraph=True)(x, Fabricated())
 
         # typing never runs a shadowing __dict__ property, so neither may a guard.
         class CountsDictReads:
@@ -12080,6 +12166,98 @@ not ___dict_contains('cccccccc', G['sys'].modules)""",
             self.assertEqual(
                 opt_fn(x, blocked, proto), x - 1 if method else x + 1, msg=name
             )
+
+    def test_keyword_attribute_guard(self):
+        def fn(x, obj):
+            return x + getattr(obj, "class")
+
+        x = torch.ones(3)
+        obj = _Bag()
+        cnt = CompileCounter()
+        opt_fn = torch.compile(fn, backend=cnt, fullgraph=True)
+        for value, frames in ((2, 1), (2, 1), (3, 2)):
+            setattr(obj, "class", value)
+            self.assertEqual(opt_fn(x, obj), x + value)
+            self.assertEqual(cnt.frame_count, frames)
+
+    def test_keyword_submodule_export(self):
+        class M(torch.nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.add_module("in", torch.nn.Sequential(torch.nn.ReLU()))
+
+            def forward(self, x):
+                return getattr(self, "in")(x)
+
+        ep = torch.export.export(M(), (torch.ones(3),), strict=True)
+        relu = next(
+            n for n in ep.graph.nodes if n.target == torch.ops.aten.relu.default
+        )
+        paths = [name for name, _ in relu.meta["nn_module_stack"].values()]
+        self.assertEqual(paths, ["", "in", "in.0"])
+
+    @unittest.skipIf(sys.version_info >= (3, 12), "typing uses getattr_static")
+    def test_isinstance_protocol_dotted_shadowed_dict(self):
+        class Shadowed:
+            @property
+            def __dict__(self):
+                raise AssertionError("unexpected __dict__ lookup")
+
+        proto = typing.runtime_checkable(
+            type(typing.Protocol)(
+                "Named", (typing.Protocol,), {"__annotations__": {"a.b": int}}
+            )
+        )
+        x = torch.ones(3)
+        opt_fn = torch.compile(_protocol_check, backend="eager")
+        obj = Shadowed()
+        setattr(obj, "a.b", 1)
+        self.assertEqual(opt_fn(x, obj, proto), x + 1)
+        self.assertEqual(opt_fn(x, Shadowed(), proto), x - 1)
+        torch._dynamo.reset()
+        with self.assertRaisesRegex(
+            Unsupported, "Cannot guard a runtime Protocol member"
+        ):
+            torch.compile(_protocol_check, backend="eager", fullgraph=True)(
+                x, obj, proto
+            )
+
+    @unittest.skipIf(sys.version_info >= (3, 12), "typing changed its member order")
+    @parametrize("on_meta", [False, True])
+    def test_isinstance_protocol_short_circuit(self, on_meta):
+        class Raises:
+            def __get__(self, obj, cls):
+                raise TypeError("unreachable")
+
+        class Meta(type(typing.Protocol)):
+            pass
+
+        @typing.runtime_checkable
+        class P(typing.Protocol, metaclass=Meta):
+            a = b = 0
+
+        # typing stops at the first missing data member. Dynamo must not
+        # turn an extra lookup on the Protocol into a user-visible exception.
+        _, second = typing._get_protocol_attrs(P)
+        if on_meta:
+            setattr(Meta, second, property(lambda cls: Raises().__get__(None, cls)))
+        else:
+            setattr(P, second, Raises())
+
+        def fn(x, obj):
+            try:
+                return x + 1 if isinstance(obj, P) else x - 1
+            except TypeError:
+                return x + 2
+
+        x = torch.ones(3)
+        self.assertEqual(fn(x, _Bag()), x - 1)
+        self.assertEqual(torch.compile(fn, backend="eager")(x, _Bag()), x - 1)
+        torch._dynamo.reset()
+        with self.assertRaisesRegex(
+            Unsupported, "Cannot guard a runtime Protocol member"
+        ):
+            torch.compile(fn, backend="eager", fullgraph=True)(x, _Bag())
 
     def test_isinstance_protocol_leaves_abc_cache_alone(self):
         # From 3.12 issubclass raises before checking the cache, so only

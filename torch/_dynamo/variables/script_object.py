@@ -22,7 +22,7 @@ import enum
 import functools
 import inspect
 import types
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Collection, Iterable
 from typing import Any, TYPE_CHECKING, TypeVar
 from typing_extensions import ParamSpec
 
@@ -241,6 +241,14 @@ class CustomClassVariable(UserDefinedVariable):
 
 class CustomClassObjectVariable(UserDefinedObjectVariable):
     _fake_script_object_cache: dict[int, "CustomClassObjectVariable"] = {}
+
+    def guard_protocol_members(
+        self, tx: "InstructionTranslatorBase", proto: type, members: Collection[str]
+    ) -> None:
+        # The source of a fake can resolve to a real opaque object whose
+        # attributes differ from the fake's at runtime.
+        if not isinstance(self.value, FakeScriptObject):
+            super().guard_protocol_members(tx, proto, members)
 
     @classmethod
     def is_matching_cls(cls, user_cls: type) -> bool:

@@ -1558,6 +1558,16 @@ class BackwardStateSource(Source):
         return GuardSource.BACKWARD_STATE
 
 
+def get_nn_module_stack_name(source: Source) -> str:
+    """Keep dotted module paths in export metadata, even for Python keywords."""
+    if not isinstance(source, ChainedSource) or "getattr(" not in source.name:
+        return source.name
+    base = get_nn_module_stack_name(source.base)
+    if isinstance(source, AttrSource) and keyword.iskeyword(source.member):
+        return f"{base}.{source.member}"
+    return source._name_template.format(base)
+
+
 @functools.lru_cache
 def get_local_source_name(
     source: Source, *, only_allow_input: bool = False

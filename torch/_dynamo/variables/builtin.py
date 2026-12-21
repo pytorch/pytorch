@@ -37,7 +37,6 @@ from collections.abc import Callable, Collection, Iterable, Sequence
 from typing import Any, NoReturn, TYPE_CHECKING
 
 import torch
-from torch._library.fake_class_registry import FakeScriptObject
 from torch._subclasses.fake_tensor import _FakeTensorMeta, FakeTensor, is_fake_tensor
 from torch.overrides import BaseTorchFunctionMode
 from torch.utils._python_dispatch import is_traceable_wrapper_subclass
@@ -2847,22 +2846,14 @@ class BuiltinVariable(TypeVariable):
                 else arg.get_real_python_backed_value()
             )
             if value is not NO_SUCH_SUBOBJ:
-                # A FakeScriptObject's source can resolve to the real opaque
-                # object at runtime. Its attributes need not match the fake's.
-                protocol_members = (
-                    _runtime_protocol_members(member, instancecheck)
-                    if isinstance(arg, variables.UserDefinedObjectVariable)
-                    and not issubclass(type(value), FakeScriptObject)
-                    else None
-                )
-                try:
+                if isinstance(arg, variables.UserDefinedObjectVariable):
+                    protocol_members = _runtime_protocol_members(member, instancecheck)
                     if protocol_members is not None:
-                        arg.require_live_protocol_members(tx, member, protocol_members)
+                        arg.guard_protocol_members(tx, member, protocol_members)
+                try:
                     val = isinstance(value, member)
                 except TypeError as e:
                     raise_observed_exception(TypeError, tx, args=list(e.args))
-                if protocol_members is not None:
-                    arg.guard_protocol_members(member, protocol_members)
             else:
                 try:
                     # NB: `isinstance()` does not call `__subclasscheck__` but use `__instancecheck__`.

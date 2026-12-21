@@ -436,11 +436,71 @@ KNOWN_DATA_DESCRIPTOR_TYPES: frozenset[type] = frozenset(
 _type_getattribute = type.__getattribute__
 
 
+def _unsupported_protocol_member(name: str, reason: str) -> typing.NoReturn:
+    unimplemented(
+        gb_type="Cannot guard a runtime Protocol member",
+        context=f"member={name!r}, reason={reason}",
+        explanation="Dynamo cannot safely guard this Protocol member lookup.",
+        hints=[
+            "Move the Protocol check outside the compiled region.",
+            *graph_break_hints.SUPPORTABLE,
+        ],
+    )
+
+
+def _protocol_class_attr(cls: type, name: str) -> object:
+    if sys.version_info < (3, 12) or type(cls) is type:
+        return mro_lookup(cls, name)
+    # inspect.getattr_static skips MRO entries whose metaclass shadows
+    # __dict__. A member on a skipped entry still needs an instance guard.
+    for base, namespace in iter_mro_static_dicts(cls):
+        if (
+            name in namespace
+            and mro_lookup(type(base), "__dict__") is type.__dict__["__dict__"]
+        ):
+            return namespace[name]
+    return NO_SUCH_SUBOBJ
+
+
+def _protocol_data_descriptor(value: object) -> bool:
+    # getattr_static also skips shadowed dictionaries on the descriptor type.
+    cls = type(value)
+    return _protocol_class_attr(cls, "__get__") is not NO_SUCH_SUBOBJ and (
+        _protocol_class_attr(cls, "__set__") is not NO_SUCH_SUBOBJ
+        or _protocol_class_attr(cls, "__delete__") is not NO_SUCH_SUBOBJ
+    )
+
+
 def _protocol_non_methods(proto: type, members: Collection[str]) -> Collection[str]:
-    non_methods = getattr(proto, "__non_callable_proto_members__", None)
-    if non_methods is None:  # before 3.12.2
-        return {m for m in members if not callable(getattr(proto, m, None))}
-    return non_methods
+    if sys.version_info >= (3, 12, 2):
+        non_methods = getattr(proto, "__non_callable_proto_members__", None)
+        if non_methods is not None:
+            return non_methods
+
+    # Older typing classifies members lazily. Inspect the Protocol statically
+    # so we do not run a descriptor that its check might never reach.
+    result = set()
+    meta = type(proto)
+    for name in members:
+        raw = mro_lookup(proto, name)
+        if mro_lookup(meta, name) is not NO_SUCH_SUBOBJ or (
+            raw is NO_SUCH_SUBOBJ
+            and mro_lookup(meta, "__getattr__") is not NO_SUCH_SUBOBJ
+        ):
+            _unsupported_protocol_member(name, "custom Protocol metaclass lookup")
+        if type(raw) is staticmethod:
+            raw = raw.__func__
+        elif type(raw) is classmethod and type(raw.__func__) is types.FunctionType:
+            continue
+        elif (
+            type(raw) is not types.FunctionType
+            and type(raw) is not property
+            and mro_lookup(type(raw), "__get__") is not NO_SUCH_SUBOBJ
+        ):
+            _unsupported_protocol_member(name, "custom Protocol descriptor")
+        if raw is NO_SUCH_SUBOBJ or not callable(raw):
+            result.add(name)
+    return result
 
 
 def _protocol_class_match(
@@ -4731,8 +4791,13 @@ class UserDefinedObjectVariable(UserDefinedVariable):
             source = self._wrap_source(source)
         return source
 
-    def require_live_protocol_members(
-        self, tx: "InstructionTranslatorBase", proto: type, members: Collection[str]
+    def _require_live_protocol_members(
+        self,
+        tx: "InstructionTranslatorBase",
+        proto: type,
+        members: Collection[str],
+        non_methods: Collection[str],
+        instance_dict: dict[str, Any] | None,
     ) -> None:
         """Graph break if the frame changed what the real isinstance() would
         answer, since it only sees the live object."""
@@ -4743,8 +4808,6 @@ class UserDefinedObjectVariable(UserDefinedVariable):
         if sys.version_info >= (3, 12) and isinstance(self.value, threading.local):
             return
         side_effects = tx.output.side_effects
-        non_methods = _protocol_non_methods(proto, members)
-        instance_dict = self._real_instance_dict()
 
         def store_changes_answer(name: str) -> bool:
             if not side_effects.has_pending_mutation_of_attr(self, name):
@@ -4752,7 +4815,7 @@ class UserDefinedObjectVariable(UserDefinedVariable):
             stored = side_effects.load_attr(self, name, deleted_ok=True)
             if isinstance(stored, variables.DeletedVariable):
                 return True
-            live = self._protocol_class_attr(name)
+            live = _protocol_class_attr(type(self.value), name)
             # Before 3.12 hasattr() sees whether a slot is set.
             if sys.version_info < (3, 12) and isinstance(
                 live, types.MemberDescriptorType
@@ -4773,8 +4836,6 @@ class UserDefinedObjectVariable(UserDefinedVariable):
             else next((name for name in members if store_changes_answer(name)), None)
         )
         if changed is not None:
-            if _protocol_class_match(proto, self.value, non_methods):
-                return
             unimplemented(
                 gb_type="Protocol isinstance() after an in-frame attribute change",
                 context=f"isinstance({self}, {proto}), changed attribute: {changed}",
@@ -4786,20 +4847,6 @@ class UserDefinedObjectVariable(UserDefinedVariable):
                     *graph_break_hints.SUPPORTABLE,
                 ],
             )
-
-    def _protocol_class_attr(self, name: str) -> object:
-        cls = type(self.value)
-        if sys.version_info < (3, 12) or type(cls) is type:
-            return self.lookup_class_mro_attr(name)
-        # inspect.getattr_static skips MRO entries whose metaclass shadows
-        # __dict__. A member on a skipped entry still needs an instance guard.
-        for base, namespace in iter_mro_static_dicts(cls):
-            if (
-                name in namespace
-                and mro_lookup(type(base), "__dict__") is type.__dict__["__dict__"]
-            ):
-                return namespace[name]
-        return NO_SUCH_SUBOBJ
 
     def _real_instance_dict(self) -> dict[str, Any] | None:
         """Read a native instance dictionary without calling a user-defined
@@ -4829,17 +4876,36 @@ class UserDefinedObjectVariable(UserDefinedVariable):
             attr, (types.FunctionType, classmethod, staticmethod)
         )
 
-    def guard_protocol_members(self, proto: type, members: Collection[str]) -> None:
-        """Guard the instance state the real isinstance(self.value, proto) just
-        read, stopping at the first member that settles the answer. What it read
-        off the class is not guarded from 3.12, so changing the class after this
-        compiled keeps the old answer.
+    def guard_protocol_members(
+        self, tx: "InstructionTranslatorBase", proto: type, members: Collection[str]
+    ) -> None:
+        """Check pending stores and guard the instance state isinstance() reads.
+        From 3.12 the class attributes themselves remain unguarded.
         """
-        if self.source is None or is_constant_source(self.source):
-            return
+        # Member guards cannot predict a custom subclass check's next result.
+        # Looking up the hook dynamically can itself run a descriptor.
+        meta = type(proto)
+        if (
+            mro_lookup(meta, "__getattribute__") is not _type_getattribute
+            or mro_lookup(meta, "__subclasscheck__")
+            is not type(typing.Protocol).__subclasscheck__
+            or mro_lookup(proto, "__subclasscheck__") is not NO_SUCH_SUBOBJ
+        ):
+            _unsupported_protocol_member(
+                "__subclasscheck__", "custom Protocol class lookup"
+            )
         value = self.value
         non_methods = _protocol_non_methods(proto, members)
-        if _protocol_class_match(proto, value, non_methods):
+        try:
+            if _protocol_class_match(proto, value, non_methods):
+                return
+        except TypeError as e:
+            raise_observed_exception(TypeError, tx, args=list(e.args))
+        instance_dict = self._real_instance_dict()
+        self._require_live_protocol_members(
+            tx, proto, members, non_methods, instance_dict
+        )
+        if self.source is None or is_constant_source(self.source):
             return
         if sys.version_info < (3, 12):
             # typing reads hasattr() and, for a method member, getattr(). A guard
@@ -4852,6 +4918,10 @@ class UserDefinedObjectVariable(UserDefinedVariable):
                 if "." in name:
                     # AttrSource represents a single path component. Guard a
                     # literal dotted key through the instance dict below.
+                    if type(instance_dict) is not dict:
+                        _unsupported_protocol_member(
+                            name, "dotted name without a plain instance dict"
+                        )
                     dotted.append(name)
                     continue
                 install_guard(
@@ -4869,7 +4939,6 @@ class UserDefinedObjectVariable(UserDefinedVariable):
             if not dotted:
                 return
             members = dotted
-        instance_dict = self._real_instance_dict()
         if instance_dict is None:
             return
         # object.__getattribute__, as getattr_static reads it. The type check fails a
@@ -4880,11 +4949,11 @@ class UserDefinedObjectVariable(UserDefinedVariable):
             return
         for name in sorted(members):
             is_method = name not in non_methods
-            class_attr = self._protocol_class_attr(name)
+            class_attr = _protocol_class_attr(type(value), name)
             # A data member the class provides is present whatever the dict holds,
             # and getattr_static returns a data descriptor over any dict entry.
-            if is_data_descriptor(class_attr) or (
-                not is_method and class_attr is not NO_SUCH_SUBOBJ
+            if class_attr is not NO_SUCH_SUBOBJ and (
+                not is_method or _protocol_data_descriptor(class_attr)
             ):
                 continue
             in_dict = name in instance_dict
