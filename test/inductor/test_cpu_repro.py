@@ -179,6 +179,16 @@ class CPUReproTests(TestCase):
         with self.assertRaisesRegex(RuntimeError, "to be True"):
             compiled(torch.rand(101, 101))
 
+    def test_piecewise_loop_size(self):
+        def fn(x):
+            n = torch.sym_ite(x.shape[0] < 10, x.shape[0], x.shape[0] + 1)
+            return x.new_ones(n)
+
+        compiled = torch.compile(fn, backend="inductor", fullgraph=True, dynamic=True)
+        for n in (7, 12):
+            x = torch.randn(n, 5)
+            self.assertEqual(compiled(x), fn(x))
+
     @torch._dynamo.config.patch(prefer_deferred_runtime_asserts_over_guards=True)
     def test_prefer_deferred_runtime_asserts_compound_backed_symint_compile(self):
         def fn(x):
@@ -708,6 +718,19 @@ class CPUReproTests(TestCase):
         compiled = torch.compile(torch.func.grad(fn), backend="inductor", dynamic=True)
         result = compiled(x)
         torch.testing.assert_close(result, expected)
+
+    def test_compile_dynamic_nested_roll(self):
+        # Regression test for https://github.com/pytorch/pytorch/issues/209573
+        def fn(x, w):
+            y = F.conv2d(x, w, padding=1)
+            y = F.interpolate(y, scale_factor=0.5, mode="nearest")
+            y = torch.roll(y, shifts=(1, -1), dims=(2, 3))
+            return torch.roll(y, shifts=(1, -1), dims=(2, 3))
+
+        x = torch.randn(1, 128, 2, 4, dtype=torch.bfloat16)
+        w = torch.randn(1, 128, 2, 2, dtype=torch.bfloat16)
+        compiled = torch.compile(fn, backend="inductor", fullgraph=True, dynamic=True)
+        torch.testing.assert_close(compiled(x, w), fn(x, w))
 
     @config.patch(freezing=True)
     @requires_mkl
@@ -1711,6 +1734,24 @@ class CPUReproTests(TestCase):
                 torch._dynamo.reset()
                 actual, code = run_and_get_cpp_code(torch.compile(fn), x)
             self.assertEqual(".exp_u20()" in code, enabled)
+            self.assertEqual(actual, fn(x), atol=1e-6, rtol=1e-5)
+
+    @requires_vectorization
+    def test_vec_exp_u20_sigmoid(self):
+        def fn(x):
+            return torch.sigmoid(x)
+
+        x = torch.randn(4, 24) * 10
+        # exp_u20 rounds to 0 below -104 and clamps above 88.7.
+        x[3, :11] = torch.tensor(
+            [-math.inf, -1e30, -200, -104.5, -88.8, 88.8, 104.5, 200, 1e30, math.inf]
+            + [math.nan]
+        )
+        for enabled in (False, True):
+            with config.patch({"cpp.vec_exp_u20": enabled}):
+                torch._dynamo.reset()
+                actual, code = run_and_get_cpp_code(torch.compile(fn), x)
+            self.assertEqual(".neg().exp_u20()" in code, enabled)
             self.assertEqual(actual, fn(x), atol=1e-6, rtol=1e-5)
 
     @requires_vectorization
@@ -4775,6 +4816,24 @@ class CPUReproTests(TestCase):
         x[4, 0] = -100
         x[1, 3] = 100
         self.common(argmin_argmax_fn, (x,))
+
+    def test_argmax_argmin_dynamic_shape_index(self):
+        # https://github.com/pytorch/pytorch/issues/209197
+        def fn(x):
+            y = F.interpolate(x, scale_factor=0.5, mode="nearest")
+            return torch.argmax(y), torch.argmin(y)
+
+        x = torch.randn(3, 2, 4, 5)
+        for simdlen in simd_lengths_to_test():
+            with config.patch({"cpp.simdlen": simdlen}):
+                torch._dynamo.reset()
+                metrics.reset()
+                compiled = torch.compile(
+                    fn, backend="inductor", fullgraph=True, dynamic=True
+                )
+                self.assertEqual(compiled(x), fn(x))
+                # Both reductions fuse into one vectorized kernel.
+                check_metrics_vec_kernel_count(1)
 
     @requires_vectorization
     def test_argmax_argmin_cpptile2d_2d_input(self):
