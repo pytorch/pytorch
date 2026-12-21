@@ -92,6 +92,7 @@ from .utils import (
     device_need_guard,
     fx_node_crosses_devices,
     get_current_backend,
+    get_device_dram_gbps,
     get_device_tflops,
     get_dtype_size,
     get_gpu_dram_gbps,
@@ -5816,6 +5817,7 @@ class ForeachKernelSchedulerNode(FusedSchedulerNode):
         prev_node_2: BaseSchedulerNode | None = None,
         enable_autotune: bool = False,
         per_subkernel_blocks: bool = False,
+        untuned: bool = False,
     ) -> None:
         self.read_to_node = {}
         self.name_to_node = {}
@@ -5901,6 +5903,7 @@ class ForeachKernelSchedulerNode(FusedSchedulerNode):
         self.origins = OrderedSet[torch.fx.Node]()
         self.enable_autotune = enable_autotune
         self.per_subkernel_blocks = per_subkernel_blocks
+        self.untuned = untuned
 
     def has_strict_reduction(self) -> bool:
         if self._strict_reduction is None:
@@ -6007,7 +6010,7 @@ class ForeachKernelSchedulerNode(FusedSchedulerNode):
 
         # Synthetic benchmark inputs cannot preserve indirect-index constraints and may
         # produce out-of-bounds indices. Keep these nodes out of benchmarked combos.
-        if config.benchmark_combo_kernel or (
+        if (config.benchmark_combo_kernel and not config.combo_kernels_small_only) or (
             config.combo_kernels_autotune > 0
             and config.combo_kernel_per_subkernel_blocks
             and config.combo_kernel_compile_time_autotune
@@ -6080,14 +6083,99 @@ class ForeachKernelSchedulerNode(FusedSchedulerNode):
         """
         Returns a list of lists of nodes that are to be grouped together.
         """
+        return ForeachKernelSchedulerNode._group_independent_nodes(
+            scheduler, config.combo_kernel_max_num_nodes
+        )
+
+    @staticmethod
+    def _small_kernel_groups(scheduler: Scheduler) -> list[list[BaseSchedulerNode]]:
+        """Groups of independent launch-bound kernels (config.combo_kernels_small_only).
+        A custom grouping algorithm keeps its groups, minus the ineligible nodes."""
+
+        def eligible(node: BaseSchedulerNode) -> bool:
+            return scheduler.small_kernel_estimated_us(node) is not None
+
+        if (
+            ForeachKernelSchedulerNode.group_algorithm_for_combo_kernels
+            is not ForeachKernelSchedulerNode._default_group_nodes_for_combo_kernels
+        ):
+            return [
+                [node for node in group if eligible(node)]
+                for group in ForeachKernelSchedulerNode.group_nodes_for_combo_kernels(
+                    scheduler
+                )
+            ]
+        return ForeachKernelSchedulerNode._group_independent_nodes(
+            scheduler, config.combo_kernel_small_max_num_nodes, include=eligible
+        )
+
+    @staticmethod
+    def estimate_small_kernel_us(node: BaseSchedulerNode) -> float | None:
+        """Estimated runtime (bytes moved / DRAM bandwidth) of a kernel that can
+        join a small-kernel combo, or None if it can't: wrong kind of node, or
+        possibly slower than one launch overhead. Sizes use the size hint, else
+        the symbol's upper bound. Use the cached Scheduler.small_kernel_estimated_us."""
+        device = node.get_device()
+        if (
+            not isinstance(node, (SchedulerNode, FusedSchedulerNode))
+            or isinstance(node, ForeachKernelSchedulerNode)
+            or device is None
+            or device.type in ("mps", "cpu")
+            # combo kernel codegen is Triton-only (not Halide or Pallas)
+            or not V.graph.has_feature(device, BackendFeature.FOREACH)
+        ):
+            return None
+
+        sizevars = V.graph.sizevars
+
+        def hint_or_upper_bound(expr: sympy.Expr) -> int | None:
+            if sizevars.all_unbacked_explicitly_hinted(expr):
+                return sizevars.optimization_hint(expr)
+            upper = sizevars.shape_env.bound_sympy(expr).upper
+            return int(upper) if isinstance(upper, sympy.Integer) else None
+
+        # each access touches at most one element per iteration point
+        iter_numel = hint_or_upper_bound(sympy_product(node.group[1]))
+        if iter_numel is None:
+            return None
+        nbytes = 0
+        for dep in itertools.chain(node.read_writes.reads, node.read_writes.writes):
+            if isinstance(dep, WeakDep):
+                continue
+            try:
+                numel = hint_or_upper_bound(dep.get_numel())
+                itemsize = get_dtype_size(V.graph.get_dtype(dep.name))
+            except (KeyError, NotImplementedError):
+                continue  # NoneLayout: mutation placeholders hold no data
+            if numel is None or iter_numel < numel:
+                numel = iter_numel
+            nbytes += numel * itemsize
+        dram_gbps = get_device_dram_gbps(device)
+        if dram_gbps is None:
+            return None
+        # GB/s == 1e3 bytes/us
+        estimated_us = nbytes / (dram_gbps * 1e3)
+        if estimated_us > config.combo_kernel_small_launch_overhead_us:
+            return None
+        return estimated_us
+
+    @staticmethod
+    def _group_independent_nodes(
+        scheduler: Scheduler,
+        max_num_nodes: int,
+        include: Callable[[BaseSchedulerNode], bool] | None = None,
+    ) -> list[list[BaseSchedulerNode]]:
+        """Chunks of at most max_num_nodes mutually independent nodes (same
+        topological level, device, stream and mempool)."""
         sorted_nodes = scheduler._topological_sort_nodes()
         grouped_nodes = []
-        max_num_nodes = config.combo_kernel_max_num_nodes
         all_sorted_nodes = [node for group in sorted_nodes for node in group]
         grouping_nodes = OrderedSet(
-            ForeachKernelSchedulerNode._filter_nodes_for_combo_kernel_grouping(
+            node
+            for node in ForeachKernelSchedulerNode._filter_nodes_for_combo_kernel_grouping(
                 all_sorted_nodes
             )
+            if include is None or include(node)
         )
         for nodes in sorted_nodes:
             # Group nodes by device first to avoid mixed-device fusion
@@ -6805,6 +6893,8 @@ class Scheduler:
         self._tiling_memory_cache: dict[tuple[Any, ...], Any] = {}
         # buffer name -> reuse key, see _single_user_read_reuse_keys
         self._fusion_reuse_keys: dict[str, Any] = {}
+        # see small_kernel_estimated_us
+        self._small_kernel_us: dict[BaseSchedulerNode, float | None] = {}
         # Failed correctness check of memory timeline modeling disables fusion memory checks
         # for later fusion rounds.
         self._fusion_memory_guard_disabled = False
@@ -6964,13 +7054,18 @@ class Scheduler:
                 OrderedSet(V.graph.get_output_names()),
             )
 
-        if config.combo_kernels and not config.no_fusion:
+        if (
+            config.combo_kernels or config.combo_kernels_small_only
+        ) and not config.no_fusion:
             with dynamo_timed(
                 "Scheduler.create_combo_kernel_nodes",
                 log_pt2_compile_event=True,
                 log_waitcounter=True,
             ):
-                self.create_combo_kernel_nodes(num_ck_nodes=None)
+                self.create_combo_kernel_nodes(
+                    num_ck_nodes=None,
+                    small_kernels_only=config.combo_kernels_small_only,
+                )
             from .memory import assign_memory_planning_info_for_scheduler_buffers
 
             assign_memory_planning_info_for_scheduler_buffers(
@@ -9696,17 +9791,41 @@ class Scheduler:
 
         return candidates
 
-    def create_combo_kernel_nodes(self, num_ck_nodes: int | None = None) -> None:
+    def small_kernel_estimated_us(self, node: BaseSchedulerNode) -> float | None:
+        """ForeachKernelSchedulerNode.estimate_small_kernel_us, computed once per
+        node so that grouping and every eligibility check see the same value."""
+        if node not in self._small_kernel_us:
+            self._small_kernel_us[node] = (
+                ForeachKernelSchedulerNode.estimate_small_kernel_us(node)
+            )
+        return self._small_kernel_us[node]
+
+    def create_combo_kernel_nodes(
+        self, num_ck_nodes: int | None = None, small_kernels_only: bool = False
+    ) -> None:
         """Create combo kernels using the configured memory-gating policy.
 
         Without memory gating, preserve the configured grouping callback. With
         memory gating, collect candidates from bounded baseline-schedule regions
         and halve rejected regions before advancing the cursor.
+
+        With small_kernels_only, only combine launch-bound kernels, untuned
+        (see config.combo_kernels_small_only).
         """
+        if small_kernels_only and (
+            sum(self.small_kernel_estimated_us(node) is not None for node in self.nodes)
+            < 2
+        ):
+            return
         count = 0
         num_nodes_orig = len(self.nodes)
         log.debug("ComboKernels: Generating with num_ck_nodes = %s...", num_ck_nodes)
-        enable_autotune = config.combo_kernels_autotune > 0
+        enable_autotune = config.combo_kernels_autotune > 0 and not small_kernels_only
+        max_members = (
+            config.combo_kernel_small_max_num_nodes
+            if small_kernels_only
+            else config.combo_kernel_max_num_nodes
+        )
 
         abs_thr_gb = config.combo_kernel_peak_memory_increase_gb
         pct_thr = config.combo_kernel_peak_memory_pct_threshold
@@ -9746,9 +9865,12 @@ class Scheduler:
         if not memory_check:
             fused_nodes = OrderedSet(self.nodes)
             output_order = {node: idx for idx, node in enumerate(self.nodes)}
-            for num, node_list in enumerate(
-                ForeachKernelSchedulerNode.group_nodes_for_combo_kernels(self)
-            ):
+            groups = (
+                ForeachKernelSchedulerNode._small_kernel_groups(self)
+                if small_kernels_only
+                else ForeachKernelSchedulerNode.group_nodes_for_combo_kernels(self)
+            )
+            for num, node_list in enumerate(groups):
                 if num_ck_nodes is not None and count > num_ck_nodes:
                     break
                 members = ForeachKernelSchedulerNode.combinable_nodes(node_list)
@@ -9760,7 +9882,9 @@ class Scheduler:
                     members,
                     use_custom_partition_algo=True,
                     enable_autotune=enable_autotune,
-                    per_subkernel_blocks=config.combo_kernel_per_subkernel_blocks,
+                    per_subkernel_blocks=small_kernels_only
+                    or config.combo_kernel_per_subkernel_blocks,
+                    untuned=small_kernels_only,
                 )
                 _register_accept(combo_node, members, num)
                 for node in members:
@@ -9799,7 +9923,10 @@ class Scheduler:
             )
         )
         eligible_nodes = OrderedSet(
-            ForeachKernelSchedulerNode.combinable_nodes(schedule_nodes)
+            node
+            for node in ForeachKernelSchedulerNode.combinable_nodes(schedule_nodes)
+            if not small_kernels_only
+            or self.small_kernel_estimated_us(node) is not None
         )
         max_distance = config.combo_kernel_max_distance
         memory_sim_time = 0.0
@@ -9830,6 +9957,8 @@ class Scheduler:
                 baseline_nodes,
                 mem_ctx,
                 enable_autotune=enable_autotune,
+                untuned=small_kernels_only,
+                max_members=max_members,
                 on_accept=_register_accept,
             )
             memory_sim_time += time.perf_counter() - sim_start
@@ -9904,6 +10033,7 @@ class Scheduler:
         region_start: int,
         region_end: int,
         enable_autotune: bool,
+        untuned: bool = False,
     ) -> tuple[list[ForeachKernelSchedulerNode], list[BaseSchedulerNode]] | None:
         """Build all combos and topologically repair their schedule region."""
         if not (0 <= region_start < region_end <= len(baseline_nodes)):
@@ -9925,7 +10055,9 @@ class Scheduler:
                 group_nodes,
                 use_custom_partition_algo=True,
                 enable_autotune=enable_autotune,
-                per_subkernel_blocks=config.combo_kernel_per_subkernel_blocks,
+                per_subkernel_blocks=untuned
+                or config.combo_kernel_per_subkernel_blocks,
+                untuned=untuned,
             )
             combo_nodes.append(combo_node)
             member_to_combo.update(dict.fromkeys(group_nodes, combo_node))
@@ -9965,6 +10097,7 @@ class Scheduler:
         region_start: int,
         region_end: int,
         enable_autotune: bool,
+        untuned: bool = False,
     ) -> tuple[list[ForeachKernelSchedulerNode], list[BaseSchedulerNode]] | None:
         """Does fusing all candidates keep peak memory under the threshold?
 
@@ -9988,6 +10121,7 @@ class Scheduler:
             region_start=region_start,
             region_end=region_end,
             enable_autotune=enable_autotune,
+            untuned=untuned,
         )
         if build_result is None:
             return None
@@ -10073,11 +10207,15 @@ class Scheduler:
         mem_ctx: ComboKernelMemoryContext,
         *,
         enable_autotune: bool,
+        untuned: bool = False,
+        max_members: int | None = None,
         on_accept: Callable[
             [ForeachKernelSchedulerNode, list[BaseSchedulerNode], int], None
         ],
     ) -> tuple[list[BaseSchedulerNode], int]:
         """Finalize a region, halving and recollecting after memory rejection."""
+        if max_members is None:
+            max_members = config.combo_kernel_max_num_nodes
         if mem_ctx.baseline_nodes is not baseline_nodes:
             raise AssertionError("memory context does not match baseline schedule")
         finalized_nodes: list[BaseSchedulerNode] = []
@@ -10092,7 +10230,7 @@ class Scheduler:
                 eligible_nodes,
                 start,
                 end,
-                config.combo_kernel_max_num_nodes,
+                max_members,
                 speedup_cache=speedup_cache,
             )
             if not candidates:
@@ -10106,6 +10244,7 @@ class Scheduler:
                 region_start=start,
                 region_end=end,
                 enable_autotune=enable_autotune,
+                untuned=untuned,
             )
             if result is not None:
                 combo_nodes, local_nodes = result
@@ -14276,7 +14415,8 @@ class Scheduler:
                 "All nodes in a combo kernel group must be on the same device"
             )
 
-        if not config.benchmark_combo_kernel:
+        # small-only combos are never benchmarked
+        if not config.benchmark_combo_kernel or config.combo_kernels_small_only:
             return True
         if device is None:
             raise AssertionError("expected device to be set")

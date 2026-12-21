@@ -1442,6 +1442,26 @@ combo_kernel_foreach_dynamic_shapes = True
 combo_kernel_max_num_args = 250
 # Maximum number of sub-kernels allowed in a single combo kernel
 combo_kernel_max_num_nodes = 8
+# Restrict combo kernels to launch-bound kernels (takes effect whether or not
+# combo_kernels is set, and takes precedence over it). A kernel qualifies when
+# its estimated runtime (bytes moved / peak DRAM bandwidth, from size hints or
+# else symbol upper bounds) is at most combo_kernel_small_launch_overhead_us,
+# i.e. the next launch would be exposed anyway; any 2 or more independent
+# qualifying kernels are combined, up to combo_kernel_small_max_num_nodes. Each
+# sub-kernel keeps its own tiling (1D, 2D-tiled, looped or persistent reduction)
+# and the one config its heuristic picks without benchmarking; num_warps and
+# num_stages are per launch and come from the member moving the most bytes. No
+# benchmarking, autotuning or coordinate descent. A grouping algorithm set with
+# set_group_algorithm_for_combo_kernels keeps its groups minus ineligible nodes
+# (it is ignored under memory gating, as for regular combo kernels). Per
+# nested_compile_region, patch this key; a region's combo_kernels patch does not
+# switch small-only mode.
+combo_kernels_small_only = False
+# Eligibility threshold for that estimate. Every measurement of this mode used
+# 4.0. The ~2.3 us saved per removed launch measured on H100 is net of the
+# combo's own costs, so it is a lower bound on the launch cost, not a better L.
+combo_kernel_small_launch_overhead_us = 4.0
+combo_kernel_small_max_num_nodes = 16
 # When True, each combo sub-kernel gets its own block sizes (XBLOCK_0, YBLOCK_0, etc.)
 # allowing different sub-kernels to use different tile sizes based on their heuristics.
 # When False, all sub-kernels share block sizes (XBLOCK, YBLOCK, etc.)

@@ -378,6 +378,7 @@ class ComboKernel(Kernel):
         triton_scheduling: SIMDScheduling,
         node_info_map: dict[BaseSchedulerNode, NodeInfo],
         custom_algorithm: bool,
+        mix_block_dims: bool = False,
     ) -> list[list[BaseSchedulerNode]]:
         """Generates a list of lists of node info tuples which consist of (fused_nodes, tiling, numel, rnumel)
         for each subkernel node where each sublist is guaranteed to not exceed CUDA limits for number of args
@@ -428,7 +429,11 @@ class ComboKernel(Kernel):
                 all_partitions.append([node_info])
                 continue
 
-            if not mixed_sizes and ndim == 3:
+            if mix_block_dims:
+                ComboKernel._update_partition(
+                    ndim_to_partition_state[0], read_write_count, node_info, is_dynamic
+                )
+            elif not mixed_sizes and ndim == 3:
                 y_elem = tiled_groups["y"]
                 partition_state = yelem_to_partition_state[y_elem]
                 ComboKernel._update_partition(
@@ -456,6 +461,7 @@ class ComboKernel(Kernel):
         triton_scheduling: SIMDScheduling,
         node_info_map: dict[BaseSchedulerNode, NodeInfo],
         custom_algorithm: bool = False,
+        mix_block_dims: bool = False,
     ) -> list[list[BaseSchedulerNode]]:
         """Generates a list of lists of node info tuples which consist of (fused_nodes, tiling, numel, rnum)
         for each subkernel node where each sublist forms a ComboKernel. It horizontally partitions nodes into
@@ -464,8 +470,16 @@ class ComboKernel(Kernel):
             2) then, call _base_horizontal_partition() to partition nodes into sublists, each sublist is
                guaranteed to not exceed CUDA limits for number of args (read/writes) and to have the same
                2D or 1D blocking strategy.
+        With mix_block_dims (per-subkernel blocks with flattened dispatch, where every sub-kernel
+        computes its own block offsets), 1D, 2D-tiled and reduction sub-kernels share partitions and
+        only the argument limit and the unsupported kinds split them.
         """
-        if custom_algorithm:
+        # The default algorithm splits by block dims, which mix_block_dims does not need.
+        user_algorithm = (
+            _custom_combo_kernel_horizontal_partition_algorithm
+            is not _default_custom_combo_kernel_horizontal_partition
+        )
+        if custom_algorithm and (user_algorithm or not mix_block_dims):
             raw_partitions = _custom_combo_kernel_horizontal_partition_algorithm(
                 nodes, triton_scheduling, node_info_map
             )
@@ -479,7 +493,11 @@ class ComboKernel(Kernel):
         for raw_partition in raw_partitions:
             all_partitions.extend(
                 ComboKernel._base_horizontal_partition(
-                    raw_partition, triton_scheduling, node_info_map, custom_algorithm
+                    raw_partition,
+                    triton_scheduling,
+                    node_info_map,
+                    custom_algorithm,
+                    mix_block_dims,
                 )
             )
         return all_partitions
@@ -638,6 +656,7 @@ class ComboKernel(Kernel):
         enable_autotune: bool = False,
         mixed_sizes: bool = False,
         per_subkernel_blocks: bool = False,
+        untuned: bool = False,
     ) -> None:
         super().__init__()
         self.triton_kernel_cls = triton_kernel_cls
@@ -650,6 +669,9 @@ class ComboKernel(Kernel):
         self.enable_autotune = enable_autotune
         self.mixed_sizes = mixed_sizes
         self.per_subkernel_blocks = per_subkernel_blocks
+        # Combine of launch-bound kernels (config.combo_kernels_small_only):
+        # keep the per-sub-kernel heuristic config, no runtime tuning.
+        self.untuned = untuned
         self.dispatch_class: (
             type[
                 ComboKernel.SequentialDispatch
@@ -1027,6 +1049,13 @@ class ComboKernel(Kernel):
             inductor_meta["max_persistent_rblock"] = max_persistent_rblock
         if any(sub.asserts_need_real_inputs for sub in self.sub_kernels):
             inductor_meta["asserts_need_real_inputs"] = True
+        if self.untuned:
+            # Launch-bound: no config is measurably better, so skip tuning.
+            inductor_meta.update(
+                max_autotune=False,
+                max_autotune_pointwise=False,
+                coordinate_descent_tuning=False,
+            )
 
         # Sum per-sub-kernel bandwidth / FLOP estimates for the combo launch.
         sub_metas = [sub.inductor_meta_per_kernel() for sub in self.sub_kernels]

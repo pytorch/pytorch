@@ -2,9 +2,11 @@
 
 import ast
 import contextlib
+import copy
 import json
 import logging
 import re
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -15,18 +17,25 @@ from unittest.mock import patch
 
 import torch
 import torch._inductor
+from torch._dynamo.testing import CompileCounterWithBackend
 from torch._dynamo.utils import counters
 from torch._inductor.async_compile import AsyncCompile, shutdown_compile_workers
 from torch._inductor.codecache import LambdaFuture
 from torch._inductor.codegen.common import BackendFeature, get_backend_features
+from torch._inductor.codegen import triton_combo_kernel
 from torch._inductor.codegen.simd import NodeInfo
+from torch._inductor.codegen.triton import TritonScheduling
 from torch._inductor.codegen.triton_combo_kernel import (
     _default_custom_combo_kernel_horizontal_partition,
     _log_partition_separation_once,
     LARGE_NUMELS,
 )
 from torch._inductor.compile_worker.subproc_pool import SubprocException
-from torch._inductor.scheduler import _is_loop_carried_compile_error, Scheduler
+from torch._inductor.scheduler import (
+    _is_loop_carried_compile_error,
+    ForeachKernelSchedulerNode,
+    Scheduler,
+)
 from torch._inductor.test_case import TestCase as InductorTestCase
 from torch._inductor.utils import (
     clear_caches,
@@ -41,6 +50,7 @@ from torch.testing import FileCheck
 from torch.testing._internal.common_cuda import SM90OrLater
 from torch.testing._internal.common_utils import (
     instantiate_parametrized_tests,
+    IS_FBCODE,
     parametrize,
     skipIfRocm,
     skipIfXpu,
@@ -3938,6 +3948,8 @@ class ComboKernelPeakMemoryTests(InductorTestCase):
             mem_ctx_arg,
             *,
             enable_autotune,
+            untuned,
+            max_members,
             on_accept,
         ):
             self.assertIs(mem_ctx_arg, mem_ctx)
@@ -4202,6 +4214,7 @@ class ComboKernelPeakMemoryTests(InductorTestCase):
             region_start,
             region_end,
             enable_autotune,
+            untuned,
         ):
             attempts.append(
                 (region_start, region_end, [list(group) for group in combo_groups])
@@ -4264,6 +4277,7 @@ class ComboKernelPeakMemoryTests(InductorTestCase):
             region_start,
             region_end,
             enable_autotune,
+            untuned,
         ):
             attempts.append(
                 (region_start, region_end, [list(group) for group in combo_groups])
@@ -4324,6 +4338,7 @@ class ComboKernelPeakMemoryTests(InductorTestCase):
             region_start,
             region_end,
             enable_autotune,
+            untuned,
         ):
             if (region_start, region_end) == (0, 4):
                 return None
@@ -4442,6 +4457,7 @@ class ComboKernelPeakMemoryTests(InductorTestCase):
             region_start,
             region_end,
             enable_autotune,
+            untuned,
         ):
             attempts.append(
                 (region_start, region_end, [list(group) for group in combo_groups])
@@ -4928,6 +4944,402 @@ class ComboKernelPeakMemoryTests(InductorTestCase):
         # a100 (step 100) is outside the window, so bufD is never seen.
         # bufC is a graph output, so it is never freed.
         self.assertEqual(peak, 350)
+
+
+class SmallKernelComboTests(TestCase):
+    """config.combo_kernels_small_only: launch-bound kernels share one untuned launch."""
+
+    def setUp(self):
+        super().setUp()
+        torch._inductor.metrics.reset()
+        counters.clear()
+        self._test_stack = contextlib.ExitStack()
+        self._test_stack.enter_context(
+            torch._inductor.config.patch(
+                {
+                    "combo_kernels_small_only": True,
+                    # ignored in small-only mode
+                    "benchmark_combo_kernel": True,
+                    "coordinate_descent_tuning": True,
+                    "max_autotune_pointwise": True,
+                }
+            )
+        )
+
+    def tearDown(self):
+        self._test_stack.close()
+        torch._inductor.metrics.reset()
+        super().tearDown()
+
+    @requires_gpu_and_triton
+    def test_small_kernels_share_one_untuned_launch(self):
+        def f(*xs):
+            return [x.tanh() for x in xs]
+
+        xs = [torch.randn(16, 32, device=GPU_TYPE) for _ in range(6)]
+        out, (code,) = run_and_get_code(torch.compile(f), *xs)
+        self.assertEqual(out, f(*xs))
+        self.assertEqual(torch._inductor.metrics.generated_kernel_count, 1)
+        self.assertEqual(counters["inductor"]["combo_small_kernels"], 6)
+        self.assertEqual(counters["inductor"]["combo_small_launches_saved"], 5)
+        # one stitched config from the sub-kernels' own heuristics, no tuning
+        self.assertIn("'stitched_num_warps'", code)
+        self.assertIn("'coordinate_descent_tuning': False", code)
+        self.assertIn("'max_autotune_pointwise': False", code)
+        # named after its sub-kernels' ops, not a bare "fused"
+        self.assertIn("_fused_tanh_", code)
+
+    @requires_gpu_and_triton
+    def test_group_size_cap(self):
+        def f(*xs):
+            return [x.tanh() for x in xs]
+
+        xs = [torch.randn(16, 32, device=GPU_TYPE) for _ in range(6)]
+        with torch._inductor.config.patch(combo_kernel_small_max_num_nodes=4):
+            out = torch.compile(f)(*xs)
+        self.assertEqual(out, f(*xs))
+        self.assertEqual(torch._inductor.metrics.generated_kernel_count, 2)
+
+    @requires_gpu_and_triton
+    def test_large_kernels_stay_separate(self):
+        def f(a, b, c, d):
+            return a.tanh(), b.tanh(), c.sigmoid(), d.sigmoid()
+
+        small = [torch.randn(16, 32, device=GPU_TYPE) for _ in range(2)]
+        # 32 MB moved: over 0.5 us below 64 TB/s; the 4 KB kernels stay well under
+        large = [torch.randn(2048, 2048, device=GPU_TYPE) for _ in range(2)]
+        with torch._inductor.config.patch(combo_kernel_small_launch_overhead_us=0.5):
+            out = torch.compile(f)(*small, *large)
+        self.assertEqual(out, f(*small, *large))
+        self.assertEqual(torch._inductor.metrics.generated_kernel_count, 3)
+        self.assertEqual(counters["inductor"]["combo_small_kernels"], 2)
+
+    @requires_gpu_and_triton
+    def test_launch_overhead_threshold(self):
+        def f(a, b):
+            return a.tanh(), b.sigmoid()
+
+        a, b = (torch.randn(16, 32, device=GPU_TYPE) for _ in range(2))
+        # 4 KB per kernel is ~1-2 ns of DRAM traffic
+        with torch._inductor.config.patch(combo_kernel_small_launch_overhead_us=1e-4):
+            out = torch.compile(f)(a, b)
+        self.assertEqual(out, f(a, b))
+        self.assertEqual(torch._inductor.metrics.generated_kernel_count, 2)
+        self.assertEqual(counters["inductor"]["combo_small_kernels"], 0)
+
+    def test_custom_group_algorithm_keeps_groups(self):
+        estimates = {"a": 1.0, "b": None, "c": 1.0, "d": 1.0}
+        scheduler = SimpleNamespace(small_kernel_estimated_us=estimates.__getitem__)
+        with patch.object(
+            ForeachKernelSchedulerNode,
+            "group_algorithm_for_combo_kernels",
+            lambda scheduler: [["a", "b", "c"], ["d"]],
+        ):
+            groups = ForeachKernelSchedulerNode._small_kernel_groups(scheduler)
+        self.assertEqual(groups, [["a", "c"], ["d"]])
+
+    @requires_gpu_and_triton
+    def test_indirect_indexing_member(self):
+        def f(table, idx, x):
+            return table[idx], x.tanh()
+
+        table = torch.randn(64, 16, device=GPU_TYPE)
+        idx = torch.randint(0, 64, (32,), device=GPU_TYPE)
+        x = torch.randn(16, 32, device=GPU_TYPE)
+        out, (code,) = run_and_get_code(torch.compile(f), table, idx, x)
+        self.assertEqual(out, f(table, idx, x))
+        self.assertEqual(torch._inductor.metrics.generated_kernel_count, 1)
+        self.assertEqual(counters["inductor"]["combo_small_kernels"], 2)
+        # the gather's bounds check runs inside the combo
+        self.assertIn("device_assert", code)
+
+    @requires_gpu_and_triton
+    @unittest.skipIf(IS_FBCODE, "fbcode system python does not provide torch")
+    def test_indirect_indexing_member_out_of_bounds(self):
+        # A device-side assert poisons the CUDA context, so trip it in a subprocess.
+        script = f"""
+import torch
+from torch._dynamo.utils import counters
+torch._inductor.config.combo_kernels_small_only = True
+def f(table, idx, x):
+    return table[idx], x.tanh()
+table = torch.randn(64, 16, device="{GPU_TYPE}")
+idx = torch.full((32,), 64, device="{GPU_TYPE}")
+x = torch.randn(16, 32, device="{GPU_TYPE}")
+try:
+    torch.compile(f)(table, idx, x)
+    torch.{GPU_TYPE}.synchronize()
+finally:
+    print("combo_small_kernels", counters["inductor"]["combo_small_kernels"], flush=True)
+"""
+        proc = subprocess.run(
+            [sys.executable, "-c", script], capture_output=True, text=True
+        )
+        self.assertNotEqual(proc.returncode, 0)
+        self.assertIn("out of bounds", proc.stderr)
+        self.assertIn("combo_small_kernels 2", proc.stdout)
+
+    @requires_gpu_and_triton
+    def test_without_memory_gate(self):
+        def f(*xs):
+            return [x.tanh() for x in xs]
+
+        xs = [torch.randn(16, 32, device=GPU_TYPE) for _ in range(6)]
+        with torch._inductor.config.patch(
+            combo_kernel_peak_memory_increase_gb=None,
+            combo_kernel_peak_memory_pct_threshold=None,
+        ):
+            out, (code,) = run_and_get_code(torch.compile(f), *xs)
+        self.assertEqual(out, f(*xs))
+        self.assertEqual(torch._inductor.metrics.generated_kernel_count, 1)
+        self.assertIn("'stitched_num_warps'", code)
+
+    @requires_gpu_and_triton
+    def test_overrides_combo_kernels(self):
+        def f(a, b, c, d):
+            return a.tanh(), b.tanh(), c.sigmoid(), d.sigmoid()
+
+        small = [torch.randn(16, 32, device=GPU_TYPE) for _ in range(2)]
+        large = [torch.randn(2048, 2048, device=GPU_TYPE) for _ in range(2)]
+        with torch._inductor.config.patch(
+            combo_kernels=True, combo_kernel_small_launch_overhead_us=0.5
+        ):
+            out = torch.compile(f)(*small, *large)
+        self.assertEqual(out, f(*small, *large))
+        self.assertEqual(torch._inductor.metrics.generated_kernel_count, 3)
+
+    @requires_gpu_and_triton
+    # a split reduction would add a dependent second-stage kernel
+    @torch._inductor.config.patch(split_reductions=False)
+    def test_tiled_and_looped_members_share_one_launch(self):
+        def f(a, b):
+            # a 2D-tiled transpose and a looped (non-persistent) reduction
+            return a.t().contiguous(), b.sum(-1)
+
+        a = torch.randn(64, 96, device=GPU_TYPE)
+        b = torch.randn(4, 16384, device=GPU_TYPE)
+        out, (code,) = run_and_get_code(torch.compile(f), a, b)
+        self.assertEqual(out, f(a, b))
+        self.assertEqual(torch._inductor.metrics.generated_kernel_count, 1)
+        self.assertEqual(counters["inductor"]["combo_small_kernels"], 2)
+        self.assertEqual(counters["inductor"]["combo_small_standalone"], 0)
+        # each member keeps its own tiling: YBLOCK for the transpose, a loop
+        # over its own R0_BLOCK for the reduction
+        self.assertIn("YBLOCK_", code)
+        self.assertRegex(code, r"for r0_offset in (tl\.)?range\(")
+        self.assertIn("'stitched_num_warps'", code)
+
+    @requires_gpu_and_triton
+    def test_reductions_and_pointwise(self):
+        def f(a, b, c, d):
+            return a.sum(-1), b.amax(-1), c.tanh(), (d * 2).softmax(-1)
+
+        xs = [torch.randn(8, 64, device=GPU_TYPE) for _ in range(4)]
+        out = torch.compile(f)(*xs)
+        self.assertEqual(out, f(*xs))
+        self.assertEqual(torch._inductor.metrics.generated_kernel_count, 1)
+        self.assertEqual(counters["inductor"]["combo_small_kernels"], 4)
+
+    @requires_gpu_and_triton
+    def test_training_forward_and_backward(self):
+        class M(torch.nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.ln_a = torch.nn.LayerNorm(32)
+                self.ln_b = torch.nn.LayerNorm(64)
+                self.w = torch.nn.Parameter(torch.randn(16, 32))
+
+            def forward(self, a, b):
+                return (self.ln_a(a) * self.w).tanh(), self.ln_b(b).sigmoid()
+
+        model = M().to(GPU_TYPE)
+        ref_model = copy.deepcopy(model)
+        inputs = [
+            torch.randn(*shape, device=GPU_TYPE, requires_grad=True)
+            for shape in ((16, 32), (8, 64))
+        ]
+        ref_inputs = [x.detach().clone().requires_grad_() for x in inputs]
+
+        def step(m, xs):
+            outs = m(*xs)
+            sum(out.sum() for out in outs).backward()
+            return outs
+
+        outs, codes = run_and_get_code(step, torch.compile(model), inputs)
+        self.assertEqual(outs, step(ref_model, ref_inputs))
+        for x, ref_x in zip(inputs, ref_inputs):
+            self.assertEqual(x.grad, ref_x.grad)
+        for p, ref_p in zip(model.parameters(), ref_model.parameters()):
+            self.assertEqual(p.grad, ref_p.grad)
+        # forward and backward graphs each get an untuned combo
+        self.assertEqual(len(codes), 2)
+        for code in codes:
+            self.assertIn("'stitched_num_warps'", code)
+
+    @requires_gpu_and_triton
+    def test_dynamic_shapes(self):
+        def f(a, b, c):
+            return a.tanh(), b.sigmoid() + 1, c.sum(-1)
+
+        cnt = CompileCounterWithBackend("inductor")
+        compiled = torch.compile(f, backend=cnt, dynamic=True)
+        # compiled once at n=16, then reused well past the size it was sized at
+        for n in (16, 37, 64, 4096):
+            xs = [torch.randn(n, 32, device=GPU_TYPE) for _ in range(3)]
+            self.assertEqual(compiled(*xs), f(*xs))
+        self.assertEqual(cnt.frame_count, 1)
+        self.assertGreater(counters["inductor"]["combo_small_kernels"], 1)
+
+    @requires_gpu_and_triton
+    @torch._dynamo.config.patch(capture_scalar_outputs=True)
+    def test_unbacked_size(self):
+        def bounded(a, b, n):
+            u = n.item()
+            torch._check(u >= 1)
+            torch._check(u <= a.size(0))
+            return a[:u].tanh(), b[:u].sigmoid()
+
+        def unbounded(a, n):
+            u = n.item()
+            torch._check(u >= 1)
+            return a.new_ones(u, 32).tanh(), a.tanh()
+
+        a, b = (torch.randn(64, 32, device=GPU_TYPE) for _ in range(2))
+        n = torch.tensor(48)
+        out = torch.compile(bounded, fullgraph=True)(a, b, n)
+        self.assertEqual(out, bounded(a, b, n))
+        # u <= 64: sized at the upper bound
+        self.assertEqual(counters["inductor"]["combo_small_kernels"], 2)
+
+        counters.clear()
+        out = torch.compile(unbounded, fullgraph=True)(a, n)
+        self.assertEqual(out, unbounded(a, n))
+        # no hint and no finite upper bound: not provably launch-bound
+        self.assertEqual(counters["inductor"]["combo_small_kernels"], 0)
+
+        def unbounded_trip_count(a, n):
+            u = n.item()
+            torch._check(u >= 1)
+            return torch.full((u, 32), 1.0, device=GPU_TYPE).sum(0), a.tanh()
+
+        counters.clear()
+        out = torch.compile(unbounded_trip_count, fullgraph=True)(a, n)
+        self.assertEqual(out, unbounded_trip_count(a, n))
+        # every buffer is statically sized, but the reduction's trip count is unbounded
+        self.assertEqual(counters["inductor"]["combo_small_kernels"], 0)
+
+    @requires_gpu_and_triton
+    def test_dynamic_shapes_large_hint_stays_separate(self):
+        def f(a, b):
+            return a.tanh(), b.sigmoid()
+
+        a, b = (torch.randn(2048, 2048, device=GPU_TYPE) for _ in range(2))
+        with torch._inductor.config.patch(combo_kernel_small_launch_overhead_us=0.5):
+            out = torch.compile(f, dynamic=True)(a, b)
+        self.assertEqual(out, f(a, b))
+        self.assertEqual(torch._inductor.metrics.generated_kernel_count, 2)
+        self.assertEqual(counters["inductor"]["combo_small_kernels"], 0)
+
+    @requires_gpu_and_triton
+    def test_backend_without_combo_kernels(self):
+        def f(*xs):
+            return [x.tanh() for x in xs]
+
+        xs = [torch.randn(16, 32, device=GPU_TYPE) for _ in range(4)]
+        features = OrderedSet(TritonScheduling.backend_features) - OrderedSet(
+            [BackendFeature.FOREACH]
+        )
+        with patch.object(TritonScheduling, "backend_features", features):
+            out = torch.compile(f)(*xs)
+        self.assertEqual(out, f(*xs))
+        self.assertEqual(torch._inductor.metrics.generated_kernel_count, 4)
+
+    @requires_gpu_and_triton
+    def test_off_by_default(self):
+        def f(*xs):
+            return [x.tanh() for x in xs]
+
+        xs = [torch.randn(16, 32, device=GPU_TYPE) for _ in range(4)]
+        with torch._inductor.config.patch(combo_kernels_small_only=False):
+            out = torch.compile(f)(*xs)
+        self.assertEqual(out, f(*xs))
+        self.assertEqual(torch._inductor.metrics.generated_kernel_count, 4)
+
+    @requires_gpu_and_triton
+    def test_custom_horizontal_partition(self):
+        def f(*xs):
+            return [x.tanh() for x in xs]
+
+        def one_per_partition(nodes, triton_scheduling, node_info_map):
+            return [[node] for node in nodes]
+
+        xs = [torch.randn(16, 32, device=GPU_TYPE) for _ in range(4)]
+        with patch.object(
+            triton_combo_kernel,
+            "_custom_combo_kernel_horizontal_partition_algorithm",
+            one_per_partition,
+        ):
+            out = torch.compile(f)(*xs)
+        self.assertEqual(out, f(*xs))
+        self.assertEqual(torch._inductor.metrics.generated_kernel_count, 4)
+
+    @requires_gpu_and_triton
+    def test_mutated_inputs(self):
+        def f(a, b):
+            a[:8].add_(1)
+            return a[8:].tanh(), b.sigmoid(), a
+
+        args = [torch.randn(16, 32, device=GPU_TYPE) for _ in range(2)]
+        ref_args = [x.clone() for x in args]
+        compiled = torch.compile(f)
+        for _ in range(2):
+            self.assertEqual(compiled(*args), f(*ref_args))
+            self.assertEqual(args, ref_args)
+        self.assertEqual(counters["inductor"]["combo_small_kernels"], 2)
+
+    @requires_gpu_and_triton
+    def test_cudagraphs(self):
+        def f(a, b, c):
+            return a.tanh(), b.sigmoid(), c.sum(-1)
+
+        xs = [torch.randn(16, 32, device=GPU_TYPE) for _ in range(3)]
+        compiled = torch.compile(f, mode="reduce-overhead")
+        for _ in range(3):
+            self.assertEqual(compiled(*xs), f(*xs))
+        self.assertEqual(counters["inductor"]["cudagraph_skips"], 0)
+        self.assertEqual(counters["inductor"]["combo_small_kernels"], 3)
+
+    @requires_gpu_and_triton
+    @torch._inductor.config.patch(cpp_wrapper=True, split_reductions=False)
+    def test_cpp_wrapper(self):
+        def f(a, b, c):
+            return a.tanh(), b.t().contiguous(), c.sum(-1)
+
+        xs = (
+            torch.randn(16, 32, device=GPU_TYPE),
+            torch.randn(37, 53, device=GPU_TYPE),
+            torch.randn(3, 16384, device=GPU_TYPE),
+        )
+        self.assertEqual(torch.compile(f)(*xs), f(*xs))
+        self.assertEqual(counters["inductor"]["combo_small_kernels"], 3)
+
+    @requires_gpu_and_triton
+    @torch._inductor.config.patch(split_reductions=False)
+    def test_dynamic_rnumel(self):
+        def f(a, b):
+            return a.sum(-1), b.tanh()
+
+        cnt = CompileCounterWithBackend("inductor")
+        compiled = torch.compile(f, backend=cnt)
+        # compiled at rnumel 64, reused up to 2**20; all-ones inputs give exact sums
+        for n in (64, 1000, 4096, 1 << 20):
+            a, b = (torch.ones(4, n, device=GPU_TYPE) for _ in range(2))
+            if n == 64:
+                torch._dynamo.mark_dynamic(a, 1)
+                torch._dynamo.mark_dynamic(b, 1)
+            self.assertEqual(compiled(a, b), f(a, b))
+        self.assertEqual(cnt.frame_count, 1)
+        self.assertEqual(counters["inductor"]["combo_small_kernels"], 2)
 
 
 if __name__ == "__main__":
