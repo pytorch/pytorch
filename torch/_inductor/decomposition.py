@@ -537,7 +537,9 @@ def _strict_integral_clamp(
     return torch.clamp(
         x,
         *(
-            None if v is None else torch.scalar_tensor(v, dtype=x.dtype, device=x.device)
+            None
+            if v is None
+            else torch.scalar_tensor(v, dtype=x.dtype, device=x.device)
             for v in (lower, upper)
         ),
     )
