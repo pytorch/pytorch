@@ -2,6 +2,9 @@ name: Auto PR Triage
 description: Produce a bounded, one-pass ownership plan for a pull request
 
 inputs:
+  github-token:
+    description: Read-only token for the GitHub API calls of intake, ownership input, and planning
+    required: true
   repository:
     description: Target repository in owner/name form
     required: true
@@ -37,7 +40,7 @@ runs:
       shell: bash
       env:
         ACTION_PATH: ${{ github.action_path }}
-        GH_TOKEN: ${{ github.token }}
+        GH_TOKEN: ${{ inputs.github-token }}
         OUTPUT_DIR: ${{ inputs.output-dir }}
         PR_NUMBER: ${{ inputs.pr-number }}
         REPOSITORY: ${{ inputs.repository }}
@@ -56,7 +59,7 @@ runs:
       shell: bash
       env:
         ACTION_PATH: ${{ github.action_path }}
-        GH_TOKEN: ${{ github.token }}
+        GH_TOKEN: ${{ inputs.github-token }}
         OUTPUT_DIR: ${{ inputs.output-dir }}
       run: |
         python3 "$ACTION_PATH/../../../scripts/auto_pr_triage/build_ownership_input.py" \
@@ -130,7 +133,7 @@ runs:
       shell: bash
       env:
         ACTION_PATH: ${{ github.action_path }}
-        GH_TOKEN: ${{ github.token }}
+        GH_TOKEN: ${{ inputs.github-token }}
         OUTPUT_DIR: ${{ inputs.output-dir }}
         PR_NUMBER: ${{ inputs.pr-number }}
         REPOSITORY: ${{ inputs.repository }}
