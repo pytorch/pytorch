@@ -58,8 +58,6 @@ def cuda_dynamic_sum(x, keepdims, dtype):
     if device is None:
         raise AssertionError(f"Expected non-None values, got {device=}")
     x.realize()
-    if V.graph.is_negative_buffer(x.get_name()):
-        x = L.clone(x)
     output_dtype = dtype or x.get_dtype()
     if output_dtype != x.get_dtype() and not (
         x.get_dtype() in (torch.float16, torch.bfloat16)
@@ -150,11 +148,6 @@ def cuda_symbolic_sum(x, dims, keepdims, dtype):
     if source is not None:
         x = L.constrain_to_fake_tensor(x, source)
     x.realize()
-    if V.graph.is_negative_buffer(x.get_name()):
-        x = L.clone(x)
-        if source is not None:
-            source = source.clone()
-            x = L.constrain_to_fake_tensor(x, source)
     if output_dtype != x.get_dtype() and not (
         x.get_dtype() in (torch.float16, torch.bfloat16)
         and output_dtype == torch.float32
@@ -511,16 +504,12 @@ def cuda_native_sum(x, axis, keepdims, dtype):
     if node is not None and isinstance(node.args[0], torch.fx.Node):
         x = L.constrain_to_fake_tensor(x, node.args[0].meta.get("val"))
     x.realize()
-    negative = V.graph.is_negative_buffer(x.get_name())
     if free_unbacked_symbols(x.get_stride()):
         return cuda_symbolic_sum(x, dims, keepdims, dtype)
     size = [V.graph.sizevars.guard_int(s) for s in x.get_size()]
     stride = [V.graph.sizevars.guard_int(s) for s in x.get_stride()]
     with unset_fake_temporarily():
         source = torch.empty_strided(size, stride, device="meta", dtype=x.get_dtype())
-        if negative:
-            source = source.clone()
-            x = L.constrain_to_fake_tensor(L.clone(x), source)
         if output_dtype != x.get_dtype() and not (
             x.get_dtype() in (torch.float16, torch.bfloat16)
             and output_dtype == torch.float32

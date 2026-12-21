@@ -14,8 +14,8 @@ from .mm_common import load_kernel_template
 def cuda_masked_sum_grid(*args):
     meta = args[-1]
     if meta["PHASE"] in (0, 1):
-        return (meta["BLOCKS"], 2 if meta["COMPLEX"] and meta["PHASE"] == 1 else 1, 1)
-    return (1 if meta["FINAL"] else meta["MAX_CTAS"], 2 if meta["COMPLEX"] else 1, 1)
+        return (meta["BLOCKS"], 1, 1)
+    return (1 if meta["FINAL"] else meta["MAX_CTAS"], 1, 1)
 
 
 cuda_masked_sum_template = TritonTemplate(
@@ -30,29 +30,18 @@ def cuda_masked_sum(x, mask):
     device = x.get_device()
     if device is None:
         raise AssertionError(f"Expected non-None values, got {device=}")
-    complex_dtype = x.get_dtype() if x.get_dtype().is_complex else None
     x, mask = L.broadcast_tensors(x, mask)
     x.realize()
-    if V.graph.is_negative_buffer(x.get_name()):
-        x = L.clone(x)
     n = math.prod(V.graph.sizevars.guard_int(s) for s in x.get_size())
     itemsize = torch.empty((), dtype=x.get_dtype()).element_size()
-    if complex_dtype is not None:
-        real, imag = L.complex_components(x)
-        x = L.cat((L.unsqueeze(real, -1), L.unsqueeze(imag, -1)), -1)
     x = ir.ExternKernel.require_contiguous(x)
     mask = ir.ExternKernel.require_contiguous(mask)
     if n == 0:
-        if complex_dtype is not None:
-            parts = L.full([2], 0, device=x.get_device(), dtype=x.get_dtype())
-            return ir.TensorBox.create(
-                ir.ComplexView.create(torch.ops.aten.view_as_complex.default, parts)
-            )
         return L.full([], 0, device=x.get_device(), dtype=x.get_dtype())
     blocks = (n + 1023) // 1024
     props = torch.cuda.get_device_properties(x.get_device())
     iv = 8 if itemsize == 2 else 4
-    max_threads = 256 if complex_dtype == torch.complex128 else 512
+    max_threads = 512
     branches = []
     for vi in (False, True):
         for bw in (1, 2, 4, 8, 16, 32, 64, 128, 256, 512):
@@ -78,7 +67,6 @@ def cuda_masked_sum(x, mask):
         IV=iv,
         BRANCHES=branches,
         ACC_TYPE="tl.float64" if acc_dtype == torch.float64 else "tl.float32",
-        COMPLEX=complex_dtype is not None,
     )
 
     def generate(phase, inputs, dtype, size, final=False):
@@ -101,31 +89,10 @@ def cuda_masked_sum(x, mask):
     if prefix is None:
         raise AssertionError(f"Expected non-None values, got {prefix=}")
     prefix.realize()
-    compact = generate(
-        "compact",
-        (x, mask, prefix),
-        x.get_dtype(),
-        [2, n] if complex_dtype is not None else [n],
-    )
+    compact = generate("compact", (x, mask, prefix), x.get_dtype(), [n])
     # Compaction's write mask cannot cover a sibling pointwise epilogue.
     V.graph.no_fuse_buffer_names.add(compact.get_name())
-    partial = generate(
-        "sum",
-        (compact, prefix),
-        acc_dtype,
-        [2, max_ctas] if complex_dtype is not None else [max_ctas],
-    )
+    partial = generate("sum", (compact, prefix), acc_dtype, [max_ctas])
     V.graph.no_fuse_buffer_names.add(partial.get_name())
-    result = generate(
-        "sum",
-        (compact, prefix, partial),
-        x.get_dtype(),
-        [2, 1] if complex_dtype is not None else [1],
-        final=True,
-    )
-    if complex_dtype is not None:
-        parts = L.view(result, [2])
-        return ir.TensorBox.create(
-            ir.ComplexView.create(torch.ops.aten.view_as_complex.default, parts)
-        )
+    result = generate("sum", (compact, prefix, partial), x.get_dtype(), [1], final=True)
     return L.view(result, [])

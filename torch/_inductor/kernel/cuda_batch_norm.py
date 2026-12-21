@@ -27,8 +27,6 @@ def cuda_bn_statistics(x):
     if device is None:
         raise AssertionError(f"Expected non-None values, got {device=}")
     x.realize()
-    if V.graph.is_negative_buffer(x.get_name()):
-        x = L.clone(x)
     x = ir.ExternKernel.require_contiguous(x)
     size = [V.graph.sizevars.guard_int(s) for s in x.get_size()]
     n, c, spatial = size[0], size[1], math.prod(size[2:])
@@ -145,10 +143,6 @@ def cuda_bn_backward_fused(
 
     for buffer in (x, grad):
         buffer.realize()
-    if V.graph.is_negative_buffer(x.get_name()):
-        x = L.clone(x)
-    if V.graph.is_negative_buffer(grad.get_name()):
-        grad = L.clone(grad)
     if channels_last:
         x = L.constrain_to_fake_tensor(x, value)
         grad = L.constrain_to_fake_tensor(grad, grad_value)
