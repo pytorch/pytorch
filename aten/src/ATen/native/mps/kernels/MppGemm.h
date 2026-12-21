@@ -17,19 +17,9 @@
 C10_METAL_CONSTEXPR int32_t kMppGemmReduceSlotFloats = 4096;
 // Bytes of a row of C mpp_gemm_reduce stores at once.
 C10_METAL_CONSTEXPR int32_t kMppGemmRowStoreBytes = 16;
-// when we do split K kernels, kMppGemmReduceRows is the number of rows
-// one threadgroup gets for reducing the partials (i.e. 2nd kernel launch)
-// e.g. fp32 A @ B where A is [128 x 16384], B is [16384, 2048]
-// we pick to split this into 2, which makes two partial planes,
-// shaped [2x128x2048]
-// then 16 x 32 (i.e. 128 / kMppGemmReduceRows), i.e. 512 threadgroups
-// each add the planes of 4 (i.e. kMppGemmReduceRows) rows x 128 columns of C.
+// Rows reduced per threadgroup in the second pass of split K.
 C10_METAL_CONSTEXPR int32_t kMppGemmReduceRows = 4;
-// number of bytes of a row of output tensor, single thread holds which then
-// we write with store_run(s) functions.
-// e.g. half output: 8 / 2 = 4 elements, so a thread holding row 5,
-// cols 8..11 of its block writes those 4 halves to C in a single 8 byte store.
-// if its elements are not 4 adjacent ones of a row, it tries 2, then 1.
+// Maximum contiguous bytes a thread writes in one store_runs vector store.
 C10_METAL_CONSTEXPR int32_t kMppGemmRunStoreBytes = 8;
 
 // Operand a simdgroup loads to registers before each step.
@@ -146,6 +136,7 @@ enum class MppGemmConstant : uint32_t {
 #include <c10/metal/utils.h>
 #include <metal_stdlib>
 using namespace metal;
+using c10::metal::simdgroup_size;
 
 constant int fc_simd_m
     [[function_constant(static_cast<uint32_t>(MppGemmConstant::simd_m))]];
@@ -847,56 +838,5 @@ kernel void mpp_gemm_reduce(
     }
   }
 }
-
-#define INSTANTIATE_MPP_GEMM_STEPPED(DT, TA, TB, TM, TN, KC)               \
-  template [[host_name("mpp_gemm_stepped_" #DT "_" #TA #TB "_" #TM "_" #TN \
-                       "_" #KC)]] kernel void                              \
-  mpp_gemm_stepped<DT, TA, TB, TM, TN, KC>(                                \
-      device const DT*,                                                    \
-      device const DT*,                                                    \
-      device DT*,                                                          \
-      device float*,                                                       \
-      constant MppGemmParams&,                                             \
-      device const DT*,                                                    \
-      threadgroup float*,                                                  \
-      uint3,                                                               \
-      ushort,                                                              \
-      ushort);
-
-#define INSTANTIATE_MPP_GEMM_REDUCE(DT)                      \
-  template [[host_name("mpp_gemm_reduce_" #DT)]] kernel void \
-  mpp_gemm_reduce<DT>(                                       \
-      device const float*,                                   \
-      device DT*,                                            \
-      constant MppGemmParams&,                               \
-      device const DT*,                                      \
-      uint3);
-
-#define INSTANTIATE_MPP_GEMM_STEPPED_LAYOUTS(DT, TM, TN, KC) \
-  INSTANTIATE_MPP_GEMM_STEPPED(DT, 0, 0, TM, TN, KC)         \
-  INSTANTIATE_MPP_GEMM_STEPPED(DT, 0, 1, TM, TN, KC)         \
-  INSTANTIATE_MPP_GEMM_STEPPED(DT, 1, 0, TM, TN, KC)         \
-  INSTANTIATE_MPP_GEMM_STEPPED(DT, 1, 1, TM, TN, KC)
-
-#define INSTANTIATE_MPP_GEMM_COMMON(DT)                \
-  INSTANTIATE_MPP_GEMM_STEPPED_LAYOUTS(DT, 8, 16, 32)  \
-  INSTANTIATE_MPP_GEMM_STEPPED_LAYOUTS(DT, 16, 8, 32)  \
-  INSTANTIATE_MPP_GEMM_STEPPED_LAYOUTS(DT, 16, 16, 32) \
-  INSTANTIATE_MPP_GEMM_STEPPED_LAYOUTS(DT, 16, 32, 32) \
-  INSTANTIATE_MPP_GEMM_STEPPED_LAYOUTS(DT, 32, 8, 32)  \
-  INSTANTIATE_MPP_GEMM_STEPPED_LAYOUTS(DT, 32, 16, 32) \
-  INSTANTIATE_MPP_GEMM_STEPPED_LAYOUTS(DT, 32, 32, 32) \
-  INSTANTIATE_MPP_GEMM_STEPPED_LAYOUTS(DT, 8, 16, 64)  \
-  INSTANTIATE_MPP_GEMM_STEPPED_LAYOUTS(DT, 16, 8, 64)  \
-  INSTANTIATE_MPP_GEMM_STEPPED_LAYOUTS(DT, 16, 16, 64) \
-  INSTANTIATE_MPP_GEMM_STEPPED_LAYOUTS(DT, 16, 32, 64) \
-  INSTANTIATE_MPP_GEMM_STEPPED_LAYOUTS(DT, 32, 8, 64)  \
-  INSTANTIATE_MPP_GEMM_STEPPED_LAYOUTS(DT, 32, 16, 64) \
-  INSTANTIATE_MPP_GEMM_STEPPED_LAYOUTS(DT, 32, 32, 64) \
-  INSTANTIATE_MPP_GEMM_REDUCE(DT)
-
-INSTANTIATE_MPP_GEMM_COMMON(float)
-INSTANTIATE_MPP_GEMM_COMMON(half)
-INSTANTIATE_MPP_GEMM_COMMON(bfloat)
 
 #endif // __METAL__ && C10_METAL_HAS_MPP
