@@ -29,7 +29,6 @@ from torch._inductor.test_case import TestCase
 from torch._inductor.utils import run_and_get_code
 from torch._inductor.virtualized import V
 from torch.fx.experimental.sym_node import magic_methods, method_to_operator
-from torch.fx.experimental.symbolic_shapes import SymTypes
 from torch.testing import FileCheck
 from torch.testing._internal.common_cuda import IS_SM89
 from torch.testing._internal.common_device_type import (
@@ -673,11 +672,17 @@ def _symbolic_operands_negative(x, t):
 def _assert_lowerings_add_no_guards():
     run_node = GraphLowering.run_node
 
+    def num_asserts(shape_env):
+        return sum(map(len, shape_env.deferred_runtime_asserts.values()))
+
     def checked_run_node(self, n):
         num_guards = len(self._shape_env.guards)
+        asserts = num_asserts(self._shape_env)
         out = run_node(self, n)
         if added := [str(g.expr) for g in self._shape_env.guards[num_guards:]]:
             raise AssertionError(f"lowering {n.target} added guards: {added}")
+        if num_asserts(self._shape_env) != asserts:
+            raise AssertionError(f"lowering {n.target} added runtime asserts")
         return out
 
     return unittest.mock.patch.object(GraphLowering, "run_node", checked_run_node)
@@ -2416,11 +2421,19 @@ else:
 
     def _check_symint_lowering(self, fn, make_inputs):
         lowering = torch._inductor.lowering
-        spy = unittest.mock.Mock(wraps=lowering.transform_args)
+        transform_args = lowering.transform_args
+        calls = []
+
+        def recording_transform_args(*args, **kwargs):
+            calls.append((V.graph.current_node.target, args))
+            return transform_args(*args, **kwargs)
+
         pointwise_spy = unittest.mock.Mock(wraps=ir.Pointwise.create)
         cfn = torch.compile(fn, dynamic=True, fullgraph=True)
         with (
-            unittest.mock.patch.object(lowering, "transform_args", spy),
+            unittest.mock.patch.object(
+                lowering, "transform_args", recording_transform_args
+            ),
             unittest.mock.patch.object(ir.Pointwise, "create", pointwise_spy),
             _assert_lowerings_add_no_guards(),
         ):
@@ -2430,12 +2443,9 @@ else:
 
         for call in pointwise_spy.call_args_list:
             for cell in call.kwargs["inner_fn"].__closure__ or ():
-                val = cell.cell_contents
-                captured = val.values() if isinstance(val, dict) else [val]
-                for v in captured:
-                    self.assertNotIsInstance(v, SymTypes)
+                self.assertFalse(lowering._contains_symtype(cell.cell_contents))
 
-        return spy.call_args_list
+        return calls
 
     @torch._dynamo.config.patch(capture_scalar_outputs=True)
     @config.patch(fx_graph_cache=False)
@@ -2446,43 +2456,23 @@ else:
 
         calls = self._check_symint_lowering(_TENSOR_SCALAR_CASES[case], make_inputs)
         contains_symtype = torch._inductor.lowering._contains_symtype
-        self.assertTrue(any(contains_symtype(c.args[:2]) for c in calls))
+        add_sub = (torch.ops.aten.add, torch.ops.aten.sub)
+        self.assertTrue(
+            any(
+                getattr(target, "overloadpacket", None) in add_sub
+                and contains_symtype(args[:2])
+                for target, args in calls
+            )
+        )
 
     @config.patch(fx_graph_cache=False)
     @parametrize("op", list(_TENSOR_TENSOR_OPS))
     @parametrize("shapes", list(_BROADCAST_SHAPES))
-    def test_pointwise_lowering_broadcasts_symints(self, device, op, shapes):
+    def test_pointwise_lowering_broadcasts(self, device, op, shapes):
         def make_inputs(n):
             return [torch.randn(s, device=device) for s in _BROADCAST_SHAPES[shapes](n)]
 
-        calls = self._check_symint_lowering(_TENSOR_TENSOR_OPS[op], make_inputs)
-        symint_shapes = [c.args[-1] for c in calls if c.args[-1] is not None]
-        self.assertTrue(symint_shapes)
-        for input_shapes, output_shape in symint_shapes:
-            for shape in (*input_shapes, output_shape):
-                self.assertFalse(any(isinstance(s, sympy.Basic) for s in shape))
-            self.assertTrue(any(isinstance(s, torch.SymInt) for s in output_shape))
-
-    @config.patch(fx_graph_cache=False)
-    def test_nested_pointwise_lowering_ignores_symint_shapes(self, device):
-        lowerings = torch._inductor.lowering.lowerings
-        target = torch.ops.aten.add.Tensor
-        add = lowerings[target]
-        slice_ = lowerings[torch.ops.aten.slice.Tensor]
-        nested_sizes = []
-
-        def nested_add(x, y):
-            out = add(slice_(x, 1, 0, 1), slice_(y, 1, 0, 1))
-            nested_sizes.append(out.get_size())
-            return add(x, y)
-
-        x, y = torch.randn(7, 3, device=device), torch.randn(1, 3, device=device)
-        with unittest.mock.patch.dict(lowerings, {target: nested_add}):
-            out = torch.compile(torch.add, dynamic=True)(x, y)
-        self.assertEqual(out, x + y)
-        self.assertTrue(nested_sizes)
-        for size in nested_sizes:
-            self.assertEqual(size[1], 1)
+        self._check_symint_lowering(_TENSOR_TENSOR_OPS[op], make_inputs)
 
     @onlyCPU
     def test_arithmetic_constant_folding(self, device):

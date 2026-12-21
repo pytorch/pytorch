@@ -52,7 +52,6 @@ from torch._prims_common import (
 from torch.fx.experimental.sym_node import magic_methods, method_to_operator
 from torch.fx.experimental.symbolic_shapes import (
     free_unbacked_symbols,
-    guard_or_false,
     has_free_unbacked_symbols,
     resolve_unbacked_bindings,
     statically_known_true,
@@ -324,7 +323,7 @@ def get_promoted_dtype(
     return_compute_dtype: bool = False,
 ) -> torch.dtype:
     def construct_input(inp: Any) -> Any:
-        if isinstance(inp, (Number, sympy.Basic, *SymTypes)):
+        if isinstance(inp, (Number, sympy.Basic)):
             return inp
         else:
             dim = len(inp.get_size())
@@ -429,7 +428,6 @@ def transform_args(
     broadcast: bool,
     type_promotion_kind: ELEMENTWISE_TYPE_PROMOTION_KIND | None,
     convert_input_to_bool: bool,
-    symint_shapes: tuple[list[torch.Size], torch.Size] | None = None,
 ) -> tuple[list[Any], dict[str, Any]]:
     """
     Transforms arguments for broadcasting and type promotion
@@ -449,8 +447,7 @@ def transform_args(
             promoting_args = [
                 a
                 for a in args
-                if isinstance(a, (Number, sympy.Basic, *SymTypes))
-                or hasattr(a, "dtype")
+                if isinstance(a, (Number, sympy.Basic)) or hasattr(a, "dtype")
             ]
             # only consider tensor kwargs for promotion, for now
             promoting_args.extend(a for a in kwargs.values() if hasattr(a, "dtype"))
@@ -493,12 +490,14 @@ def transform_args(
         kwargs = {k: promote(v) for k, v in kwargs.items()}
 
     if broadcast:
-        tensors = [args[i] for i in args_indices] + [kwargs[k] for k in kwargs_indices]
-        # TODO: drop symint_shapes once get_size() returns SymInts.
-        if symint_shapes is None:
-            broadcasted = broadcast_tensors(*tensors)
-        else:
-            broadcasted = _expand_to_symint_shape(tensors, *symint_shapes)
+        broadcasted = broadcast_tensors(
+            *list(
+                itertools.chain(
+                    (args[i] for i in args_indices),
+                    (kwargs[k] for k in kwargs_indices),
+                )
+            )
+        )
         size = list(broadcasted[0].get_size())
 
         for i, x in zip(args_indices, broadcasted[: len(args_indices)]):
@@ -546,35 +545,6 @@ def _sym_to_expr(a: Any) -> Any:
     return a.node.expr if isinstance(a, SymTypes) else a
 
 
-# TODO: temporary; remove once get_size() returns SymInts.
-def _get_symint_shapes(
-    overloads: list[torch._ops.OpOverload], args: list[Any], kwargs: dict[str, Any]
-) -> tuple[list[torch.Size], torch.Size] | None:
-    """Input and output shapes of the current FX node, as SymInts."""
-    node = V.graph.current_node
-    tensors = [a for a in (*args, *kwargs.values()) if isinstance(a, TensorBox)]
-    if len(tensors) < 2 or node is None or node.target not in overloads:
-        return None
-    if not V.graph.reuse_shape_env:
-        return None
-
-    env = V.graph.env
-    nodes = (*node.args, *node.kwargs.values())
-    inputs = [n for n in nodes if isinstance(n, torch.fx.Node)]
-    inputs = [n for n in inputs if isinstance(env.get(n), TensorBox)]
-    if len(inputs) != len(tensors):
-        return None
-    if any(env[n] is not t for n, t in zip(inputs, tensors)):
-        return None
-
-    vals = [n.meta.get("val") for n in (*inputs, node)]
-    shapes = [val.shape for val in vals if isinstance(val, torch.Tensor)]
-    if len(shapes) != len(vals):
-        return None
-    *input_shapes, output_shape = shapes
-    return input_shapes, output_shape
-
-
 def _contains_symtype(a: Any) -> bool:
     if isinstance(a, SymTypes):
         return True
@@ -600,7 +570,10 @@ def fetch_symint_args_kwargs(
             return val
         val = env[a]
         if isinstance(val, sympy.Basic) and not val.is_number:
-            msg = f"{n.target} needs a SymType meta['val'] on input {a}, got {val}"
+            msg = (
+                f"{n.target} needs a SymType meta['val'] on input {a}, got {val}. "
+                "Graph passes that insert this node must set node.meta['val']."
+            )
             raise AssertionError(msg)
         return val
 
@@ -649,17 +622,8 @@ def _register_lowering(
             if any(x == "out" for x in kwargs):
                 raise AssertionError("out= ops aren't yet supported")
 
-        # TODO: drop symint_shapes once get_size() returns SymInts.
-        symint_shapes = None
-        if symint_args and broadcast:
-            symint_shapes = _get_symint_shapes(aten_fn, args, kwargs)
         args, kwargs = transform_args(
-            args,
-            kwargs,
-            broadcast,
-            type_promotion_kind,
-            convert_input_to_bool,
-            symint_shapes,
+            args, kwargs, broadcast, type_promotion_kind, convert_input_to_bool
         )
 
         if unpacked:
@@ -740,7 +704,7 @@ def promote_constants(
     round_scalars_to_tensor_dtype: bool = False,
     preserve_scalar_precision: bool = False,
 ) -> Sequence[_T | BaseView | BaseConstant]:
-    """Convert raw Python scalars and sympy expressions in inputs to IR constants.
+    """Convert raw Python scalars, SymInts and sympy expressions in inputs to IR constants.
 
     When a tensor input is present, scalars become Constants of the tensor's
     dtype, broadcast to its size. For bf16/fp16 tensors, the scalar value is
@@ -1585,24 +1549,6 @@ def broadcast_tensors(*inputs):
             for a, b in zip(sizes, target)
         ):
             x = expand(x, target)
-        outputs.append(x)
-    return outputs
-
-
-# TODO: temporary; use broadcast_tensors once get_size() returns SymInts.
-def _expand_to_symint_shape(tensors, shapes, target):
-    """Like broadcast_tensors, but compares the SymInt shapes from the FX graph."""
-    sizes = [_sym_to_expr(s) for s in target]
-    outputs = []
-    for x, shape in zip(tensors, shapes):
-        # Compare exprs as `==` on SymInts would guard.
-        if [_sym_to_expr(s) for s in shape] == sizes:
-            pass
-        elif len(shape) != len(target) or any(
-            guard_or_false(a == 1) != guard_or_false(b == 1)
-            for a, b in zip(shape, target)
-        ):
-            x = expand(x, sizes)
         outputs.append(x)
     return outputs
 
