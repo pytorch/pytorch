@@ -3132,8 +3132,8 @@ class TestArgumentCloneAndRestore(TestCase):
                 copies_per_call.append(sorted(exclude))
             return maybe_clone_args(exclude, *args, **kwargs)
 
-        # Pin the flush buffer size: it depends on the GPU and on the benchmarker that
-        # config.use_experimental_benchmarker picks.
+        # Pin the flush buffer size (including ROCm MALL): it depends on the GPU
+        # and on the benchmarker that config.use_experimental_benchmarker picks.
         benchmarker = InductorBenchmarker()
         benchmarker.__dict__["L2_cache_size"] = cls.FLUSH_BUFFER_SIZE
 
@@ -3142,6 +3142,10 @@ class TestArgumentCloneAndRestore(TestCase):
         torch.get_device_module(GPU_TYPE).reset_peak_memory_stats()
         with (
             patch("torch._inductor.runtime.triton_heuristics.benchmarker", benchmarker),
+            patch(
+                "torch._inductor.runtime.benchmarking._rocm_mall_size",
+                return_value=0,
+            ),
             patch.object(autotuner, "bench", record_bench),
             patch.object(autotuner, "maybe_clone_args", record_clone),
         ):
