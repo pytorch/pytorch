@@ -28,7 +28,6 @@ from torch._inductor.utils import (
     GPU_TYPES,
     is_strict_cuda_triton,
 )
-from torch._library.utils import zip_schema
 from torch.fx.experimental.symbolic_shapes import (
     guard_or_false,
     guard_or_true,
