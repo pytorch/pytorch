@@ -11,6 +11,10 @@
 #include <thread>
 #include <vector>
 
+namespace c10::xpu {
+C10_DEFINE_REGISTRY(FreeXPUMemoryCallbacksRegistry, FreeMemoryCallback)
+} // namespace c10::xpu
+
 namespace c10::xpu::XPUCachingAllocator {
 
 using namespace c10::CachingAllocator;
@@ -1135,6 +1139,14 @@ class DeviceCachingAllocator {
     return true;
   }
 
+  bool trigger_free_memory_callbacks() {
+    bool freed_memory = false;
+    for (const auto& name : FreeXPUMemoryCallbacksRegistry()->Keys()) {
+      freed_memory |= FreeXPUMemoryCallbacksRegistry()->Create(name)->Execute();
+    }
+    return freed_memory;
+  }
+
   bool alloc_block(
       AllocParams& p,
       bool isRetry,
@@ -1789,6 +1801,9 @@ class DeviceCachingAllocator {
 
     // First, try to get a block from the existing pool.
     bool block_found = get_free_block(params);
+    // Trigger callbacks and retry search
+    block_found = block_found ||
+        (trigger_free_memory_callbacks() && get_free_block(params));
     // Can't reuse an existing block, try to get a new one.
     if (!block_found) {
       block_found = alloc_block(params, false, context) ||
