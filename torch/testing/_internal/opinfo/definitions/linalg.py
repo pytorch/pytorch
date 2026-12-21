@@ -21,7 +21,6 @@ from torch.testing._internal.common_device_type import (
     has_cusolver,
     skipCPUIfNoLapack,
     skipCUDAIfNoCusolver,
-    skipXPU,
     tol,
     toleranceOverride,
 )
@@ -33,6 +32,7 @@ from torch.testing._internal.common_dtype import (
     floating_types,
 )
 from torch.testing._internal.common_utils import (
+    getRocmVersion,
     GRADCHECK_NONDET_TOL,
     IS_ARM64,
     IS_LINUX,
@@ -1658,13 +1658,6 @@ op_db: list[OpInfo] = [
                 device_type="mps",
                 dtypes=(torch.bfloat16, torch.float16),
             ),
-            # regression in ROCm 6.4; f32, f64 re-enabled to validate fix
-            DecorateInfo(
-                unittest.skip("Skipped on ROCm (regression in ROCm 6.4)"),
-                device_type="cuda",
-                dtypes=(torch.complex64, torch.complex128),
-                active_if=TEST_WITH_ROCM,
-            ),
             # ROCm: second-order autograd through vmap (vmap(vjp(vjp(...)))) on
             # linalg.householder_product accumulates an f32 precision difference
             # that exceeds the default tolerance. Other functorch transforms for
@@ -2017,8 +2010,6 @@ op_db: list[OpInfo] = [
         supports_fwgrad_bwgrad=True,
         sample_inputs_func=sample_inputs_linalg_polar,
         decorators=[
-            # torch-xpu-ops/issues/4162
-            skipXPU,
             skipCUDAIfNoCusolver,
             skipCPUIfNoLapack,
             # On CUDA the cuSOLVER QDWH override is the path under test; without
@@ -2347,14 +2338,14 @@ op_db: list[OpInfo] = [
         supports_fwgrad_bwgrad=True,
         skips=(
             skipCPUIfNoLapack,
-            # ROCm returns incorrect complex results for the 64 x 64 batched samples.
+            # rocBLAS before ROCm 10.4 returns incorrect complex results for the 64 x 64 batched samples.
             DecorateInfo(
                 unittest.expectedFailure,
                 "TestCommon",
                 "test_noncontiguous_samples",
                 device_type="cuda",
                 dtypes=[torch.complex64],
-                active_if=TEST_WITH_ROCM,
+                active_if=TEST_WITH_ROCM and getRocmVersion() < (10, 4),
             ),
             DecorateInfo(
                 unittest.expectedFailure,
@@ -2362,7 +2353,7 @@ op_db: list[OpInfo] = [
                 "test_conj_view",
                 device_type="cuda",
                 dtypes=[torch.complex64],
-                active_if=TEST_WITH_ROCM,
+                active_if=TEST_WITH_ROCM and getRocmVersion() < (10, 4),
             ),
             DecorateInfo(
                 unittest.expectedFailure,
@@ -2370,7 +2361,7 @@ op_db: list[OpInfo] = [
                 "test_fn_grad",
                 device_type="cuda",
                 dtypes=[torch.complex128],
-                active_if=TEST_WITH_ROCM,
+                active_if=TEST_WITH_ROCM and getRocmVersion() < (10, 4),
             ),
             DecorateInfo(
                 unittest.expectedFailure,
@@ -2378,7 +2369,7 @@ op_db: list[OpInfo] = [
                 "test_fn_gradgrad",
                 device_type="cuda",
                 dtypes=[torch.complex128],
-                active_if=TEST_WITH_ROCM,
+                active_if=TEST_WITH_ROCM and getRocmVersion() < (10, 4),
             ),
             DecorateInfo(
                 unittest.expectedFailure,
@@ -2386,7 +2377,7 @@ op_db: list[OpInfo] = [
                 "test_fn_fwgrad_bwgrad",
                 device_type="cuda",
                 dtypes=[torch.complex128],
-                active_if=TEST_WITH_ROCM,
+                active_if=TEST_WITH_ROCM and getRocmVersion() < (10, 4),
             ),
         ),
         # linalg.solve_triangular cannot be batched over because of a call to out.copy_(result);

@@ -49,6 +49,9 @@ private:
   c10::impl::LocalDispatchKeySet saved_;
 };
 
+// PyObject dispatch reimplements this and pythonTLSSnapshotFallback for its
+// top-level calls (pyobject_dispatch_python_key in
+// torch/csrc/utils/python_dispatch.cpp); keep them in sync.
 void pythonFallback(const c10::OperatorHandle& op, c10::DispatchKeySet dispatch_keys, torch::jit::Stack* stack) {
   at::impl::MaybeSetTLSOnEntryGuard tls_guard;
   // c10::impl::ForceDispatchKeyGuard dispatcher_guard(tls_on_entry.value());
