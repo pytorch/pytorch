@@ -74,12 +74,13 @@ def set_allocator_settings(settings: dict[str, Any], /) -> None:
             as a negative size.
 
     .. note::
-        Existing memory is not reallocated. On CUDA,
-        ``per_process_memory_fraction`` sets a device's memory limit when its
-        allocator is created; after that, only an allocator with
+        Existing memory is not reallocated. An allocator reads
+        ``per_process_memory_fraction`` as each device's memory limit when it
+        is initialized; after that, only a CUDA allocator with
         ``throw_on_cudamalloc_oom`` checks the new value, when it needs a new
-        segment. Use :func:`torch.cuda.memory.set_per_process_memory_fraction`
-        to change the limit of a device in use.
+        segment. To change the limit of a device in use, call the backend's
+        ``set_per_process_memory_fraction``, such as
+        :func:`torch.cuda.memory.set_per_process_memory_fraction`.
     """
     if not isinstance(settings, dict):
         raise TypeError(f"settings must be a dict, got {type(settings).__name__}")
