@@ -41,6 +41,16 @@ _TOL = {
 _OVERRIDDEN = ("sum", "mean", "amax", "amin", "prod")
 
 
+def _served(call):
+    """Return call's result and how many override calls served it: each adds one replay
+    entry for its metadata."""
+    from torch._native.ops.reductions import kernel_general as kg
+
+    kg._REPLAYS.clear()
+    out = call()
+    return out, len(kg._REPLAYS)
+
+
 def _overrides_inactive():
     """Why the overrides serve nothing here, or None when they are active."""
     # `cu.register_op_override` drops every registration when the runtime is
@@ -71,13 +81,7 @@ class TestCuTeDSLReductionWiring(TestCase):
             self.skipTest("PYTORCH_SUM_INNER_TREE routes sum and prod elsewhere first")
 
     def _run(self, call):
-        """Return call's result and how many override calls served it."""
-        from torch._native.ops.reductions import kernel_general as kg
-
-        # A served call adds one replay entry for its metadata, so start from none.
-        kg._REPLAYS.clear()
-        out = call()
-        return out, len(kg._REPLAYS)
+        return _served(call)
 
     def _check(self, call, fired=1, **tol):
         got, fires = self._run(call)
@@ -184,10 +188,18 @@ print(torch.equal(got, want), ov._runtime_ok.cache_info().misses, ov._runtime_ok
         for call in calls:
             self._check(call, **_TOL[torch.float32])
 
-    def test_scalar_falls_back(self, device):
-        """Decline scalar input without dividing dimension indices by zero."""
+    def test_scalar_is_served(self, device):
+        """Serve 0-d inputs, whose dims wrap as if they had one, through the catch-all."""
         s = torch.tensor(3.5, device=device)
-        self.assertEqual(self._run(lambda: torch.sum(s))[1], 0)
+        for call in (
+            lambda: torch.sum(s),
+            lambda: torch.mean(s, dim=0, keepdim=True),
+            lambda: torch.amax(s, dim=-1),
+            lambda: torch.prod(s, 0),
+        ):
+            self._check(call, atol=0, rtol=0)
+        with self.assertRaisesRegex(IndexError, "Dimension out of range"):
+            torch.sum(s, dim=1)
 
     def test_invalid_dim_defers_to_aten(self, device):
         """Preserve ATen validation for out-of-range and duplicate dimensions."""
@@ -197,8 +209,9 @@ print(torch.equal(got, want), ov._runtime_ok.cache_info().misses, ov._runtime_ok
         with self.assertRaisesRegex(RuntimeError, "appears multiple times"):
             torch.sum(x, dim=(0, 0))
 
-    def test_unsupported_layouts_decline(self, device):
-        """Leave misaligned and empty inputs to ATen, keeping its empty-amax error."""
+    def test_misaligned_and_empty_inputs_are_served(self, device):
+        """Serve misaligned and empty inputs through the catch-all, leaving ATen's
+        errors for empty amax and amin reductions."""
         flat = torch.rand(128 * 512 + 1, device=device, dtype=torch.float16)
         misaligned = flat[1:].view(128, 512)
         self.assertNotEqual(misaligned.data_ptr() % 16, 0)
@@ -206,11 +219,18 @@ print(torch.equal(got, want), ov._runtime_ok.cache_info().misses, ov._runtime_ok
         for call in (
             lambda: torch.sum(misaligned, dim=-1),
             lambda: torch.sum(empty, dim=0),
-            lambda: torch.amax(empty, dim=-1),
+            lambda: torch.prod(empty, 0),
+            lambda: torch.mean(empty, dim=0),
         ):
-            self._check(call, fired=0)
+            self._check(call, **_TOL[torch.float16])
+        self._check(lambda: torch.amin(misaligned, dim=0), atol=0, rtol=0)
+        self._check(lambda: torch.amax(empty, dim=-1))
         with self.assertRaisesRegex(RuntimeError, "reduction dim to be specified"):
             torch.amax(empty)
+        with self.assertRaisesRegex(
+            IndexError, "reduction dim 0 to have non-zero size"
+        ):
+            torch.amin(empty, dim=0)
 
     def test_neg_view_declines(self, device):
         """Decline negative views in the condition; dispatch resolves them before CUDA."""
@@ -299,7 +319,8 @@ print(torch.equal(got, want), ov._runtime_ok.cache_info().misses, ov._runtime_ok
 
     @parametrize("op", ["sum", "mean", "prod"])
     def test_out_dtype_contract(self, device, op):
-        """Serve same-dtype and widening requests and leave input-casting requests to ATen."""
+        """Serve every fp16, bf16 and fp32 request, rounding the input to a narrower
+        requested dtype as ATen does, and leave fp64 requests to ATen."""
         fn = getattr(torch, op)
         x16 = torch.rand(64, 96, device=device, dtype=torch.float16) + 0.5
         if op == "prod":
@@ -307,35 +328,40 @@ print(torch.equal(got, want), ov._runtime_ok.cache_info().misses, ov._runtime_ok
             x16 = torch.randn(64, 96, device=device, dtype=torch.float16) * 0.01 + 1.0
         xb = x16.bfloat16()
         x32 = x16.float()
-        served = ((x16, torch.float32), (xb, torch.float32), (xb, torch.bfloat16))
-        for x, out_dtype in served:
-            call = functools.partial(fn, x, dim=1, dtype=out_dtype)
-            self._check(call, **_TOL[out_dtype])
-        # ATen casts the input to any other requested dtype before reducing.
+        # fp16's range ends below 7e4, so the cast input overflows to +-inf, from fp32
+        # and from bf16.
         big = torch.tensor([[7e4, -7e4]] * 32, device=device)
-        declined = (
-            (x32, torch.float64),
+        served = (
+            (x16, torch.float32),
+            (xb, torch.float32),
+            (xb, torch.bfloat16),
             (big, torch.float16),
+            (big.bfloat16(), torch.float16),
             (x16, torch.bfloat16),
             (xb, torch.float16),
             (x32, torch.bfloat16),
         )
-        for x, out_dtype in declined:
-            self._check(functools.partial(fn, x, dim=1, dtype=out_dtype), fired=0)
+        for x, out_dtype in served:
+            call = functools.partial(fn, x, dim=1, dtype=out_dtype)
+            self._check(call, **_TOL[out_dtype])
+        self._check(functools.partial(fn, x32, dim=1, dtype=torch.float64), fired=0)
 
-    def test_reduce_all_widening(self, device):
-        """Serve reduce-all requests that widen fp16 and bf16 to fp32, with keepdim."""
+    def test_reduce_all_dtype(self, device):
+        """Serve reduce-all requests that widen fp16 and bf16 to fp32 or narrow the
+        input, with keepdim."""
         x16 = torch.rand(64, 96, device=device, dtype=torch.float16) + 0.5
         xb = x16.bfloat16()
-        f32 = torch.float32
+        f32, bf16 = torch.float32, torch.bfloat16
         calls = (
-            lambda: torch.sum(x16, dtype=f32),
-            lambda: torch.mean(xb, dim=None, dtype=f32),
-            lambda: torch.sum(xb, dim=None, keepdim=True, dtype=f32),
-            lambda: torch.mean(x16, dim=None, keepdim=True, dtype=f32),
+            (f32, lambda: torch.sum(x16, dtype=f32)),
+            (f32, lambda: torch.mean(xb, dim=None, dtype=f32)),
+            (f32, lambda: torch.sum(xb, dim=None, keepdim=True, dtype=f32)),
+            (f32, lambda: torch.mean(x16, dim=None, keepdim=True, dtype=f32)),
+            (bf16, lambda: torch.sum(x16.float(), dtype=bf16)),
+            (bf16, lambda: torch.mean(x16, dim=None, keepdim=True, dtype=bf16)),
         )
-        for call in calls:
-            self._check(call, **_TOL[f32])
+        for out_dtype, call in calls:
+            self._check(call, **_TOL[out_dtype])
 
     def test_inner_tree_env_orders_served_calls(self, device):
         """Serve calls under PYTORCH_NATIVE_INNER_TREE in the inner-tree order."""
@@ -448,31 +474,26 @@ class TestCuTeDSLReductionOpInfo(TestCase):
     def test_samples_match_aten(self, device, dtype, op):
         """Match ATen on every OpInfo sample of the overridden operations: amax and amin
         exactly, prod to a relative tolerance, and sum and mean to _TOL. The override's
-        condition must accept every nonempty sample with dimensions, including tuple-dim
-        and keepdim samples, except full prod, which is not registered; a sample must be
-        served exactly when its condition accepts it."""
-        from torch._native.ops.reductions import kernel_general as kg
-
+        condition must accept every sample, including 0-d, empty, tuple-dim and keepdim
+        samples, except full prod, which is not registered; a sample must be served
+        exactly when its condition accepts it."""
         tolerance = _TOL[dtype]
         if op.name in ("amax", "amin"):
             tolerance = {"atol": 0, "rtol": 0}
         elif op.name == "prod":
             tolerance = {"atol": 0, "rtol": tolerance["rtol"]}
         cond = ov._cond if op.name in ("amax", "amin") else ov._dtype_cond
-        # Sum and prod calls served by the inner-tree family add no replay entries.
+        # Sum and prod calls served by the inner-tree family are not counted.
         counted = op.name not in ("sum", "prod") or not cutedsl_impl._INNER_TREE_ENABLED
         for i, sample in enumerate(op.sample_inputs(device, dtype)):
             x, args, kwargs = sample.input, sample.args, sample.kwargs
             full_prod = op.name == "prod" and not args and "dim" not in kwargs
             accepted = not full_prod and cond(x, *args, **kwargs)
             with self.subTest(sample=i, shape=tuple(x.shape), args=args, kwargs=kwargs):
-                if x.numel() and x.dim() and not full_prod:
-                    self.assertTrue(accepted)
-                # A served call adds one replay entry for its metadata, so start from none.
-                kg._REPLAYS.clear()
-                got = op(x, *args, **kwargs)
+                self.assertEqual(accepted, not full_prod)
+                got, fires = _served(lambda: op(x, *args, **kwargs))
                 if counted:
-                    self.assertEqual(len(kg._REPLAYS), int(accepted))
+                    self.assertEqual(fires, int(accepted))
                 with _disabled():
                     ref = op(x, *args, **kwargs)
                 self.assertEqual(got, ref, **tolerance)
