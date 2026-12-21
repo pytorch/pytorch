@@ -686,6 +686,40 @@ class TestDifferentiableOptimizer(TestCase):
             ),
         )
 
+    def test_nadam_differentiable_lr(self):
+        params = torch.rand(10, requires_grad=True, dtype=torch.float64)
+        grad = torch.rand_like(params, requires_grad=True, dtype=torch.float64)
+        lr = torch.tensor(0.001, requires_grad=True, dtype=torch.float64)
+
+        state = {}
+        state["step"] = torch.tensor(10.0, requires_grad=False, dtype=torch.float64)
+        state["mu_product"] = torch.tensor(
+            1.0, requires_grad=False, dtype=torch.float64
+        )
+        state["exp_avg"] = torch.rand(10, requires_grad=True, dtype=torch.float64)
+        state["exp_avg_sq"] = torch.rand(10, requires_grad=True, dtype=torch.float64)
+
+        for decoupled_weight_decay in (False, True):
+            kwargs: dict[str, Any] = {
+                "lr": lr,
+                "weight_decay": 0.1,
+                "decoupled_weight_decay": decoupled_weight_decay,
+                "differentiable": True,
+            }
+
+            gradcheck(
+                _multistep_backprop_diff_hyperparams_fn,
+                (
+                    params,
+                    grad,
+                    state,
+                    NAdam,
+                    kwargs,  # includes lr
+                    *state.values(),
+                    *kwargs.values(),
+                ),
+            )
+
     def test_differentiable_lr(self):
         params = torch.rand(10, requires_grad=True, dtype=torch.float64)
         grad = torch.rand_like(params, requires_grad=True, dtype=torch.float64)

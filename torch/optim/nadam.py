@@ -363,6 +363,10 @@ def _single_tensor_nadam(
             # scalar "value" argument of addcdiv.
             mu_product_next = mu_product * mu_next
             grad = grad * (-lr * (1.0 - mu) / (1.0 - mu_product))
+            if differentiable:
+                # The mul below saves exp_avg for backward when the scale requires
+                # grad (e.g. a Tensor lr), and the next step updates exp_avg in place.
+                exp_avg = exp_avg.clone()
             exp_avg = exp_avg * (-lr * mu_next / (1.0 - mu_product_next))
             param.addcdiv_(grad, denom)
             param.addcdiv_(exp_avg, denom)
