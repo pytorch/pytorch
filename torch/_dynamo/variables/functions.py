@@ -2834,11 +2834,6 @@ class NestedUserFunctionVariable(BaseUserFunctionVariable):
             # frame under aot_compile, where the transformed bytecode runs
             # against a synthetic globals dict rather than the module's.
             codegen(AttrSource(codegen.tx.import_source(*registered), "__dict__"))
-        elif self.f_globals is codegen.tx.f_globals:
-            codegen.add_push_null(
-                lambda: codegen.load_import_from("builtins", "globals")
-            )
-            codegen.extend_output(create_call_function(0, False))
         else:
             codegen.extend_output([codegen.create_load_const_unchecked(self.f_globals)])
         codegen(ConstantVariable.create(self.code.value.co_name))  # type: ignore[attr-defined]
