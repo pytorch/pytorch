@@ -1,12 +1,14 @@
 """CUDA aten reduction overrides backed by the CuteDSL kernels.
 
 Conditions check capability and fall through to ATen for unsupported calls.
-Supported layouts use a fast path or the general TensorIterator decode. Full prod and
-the Python out= overloads (sum.IntList_out, mean.out, mean.dtype_out, amax.out,
-amin.out, prod.int_out) are not registered here, so they stay on ATen, whose results
-can differ bitwise from the served overloads', unless PYTORCH_SUM_INNER_TREE has
-cutedsl_impl register sum.IntList_out and prod.int_out. aten::sum.out (the dtype-only
-at::sum_out) routes through sum.default to sum.dim_IntList and is served.
+Supported layouts use a fast path or the general TensorIterator decode. Misaligned, 0-d
+and empty inputs, and dtype= requests that narrow the input, run the catch-all
+kernel_general.reduce_any. Both replay earlier calls' launches. Full prod and the
+Python out= overloads (sum.IntList_out, mean.out, mean.dtype_out, amax.out, amin.out,
+prod.int_out) are not registered here, so they stay on ATen, whose results can differ
+bitwise from the served overloads', unless PYTORCH_SUM_INNER_TREE has cutedsl_impl
+register sum.IntList_out and prod.int_out. aten::sum.out (the dtype-only at::sum_out)
+routes through sum.default to sum.dim_IntList and is served.
 
 Of the launch policies, these one-field operations reach only the one-field rules;
 index and Welford rules serve direct kernel calls.
@@ -68,7 +70,7 @@ _SUPPORTED_DTYPES = (torch.float16, torch.bfloat16, torch.float32)
 
 def _normalize_dims(dim: _Dim, ndim: int) -> _Red:
     """Normalize aten dimensions, returning None for reduce-all."""
-    if dim is None:
+    if dim is None or ndim == 0:
         return None
     dims = [dim] if isinstance(dim, int) else list(dim)
     if not dims:
@@ -77,18 +79,20 @@ def _normalize_dims(dim: _Dim, ndim: int) -> _Red:
 
 
 def _dims_ok(dim: _Dim, ndim: int) -> bool:
-    if ndim == 0 or ndim > 64:
+    if ndim > 64:
         return False
     if dim is None:
         return True
+    # ATen wraps a 0-d tensor's dims as if it had one.
+    n = max(ndim, 1)
     dims = [dim] if isinstance(dim, int) else list(dim)
     if len(dims) == 1:
-        return -ndim <= dims[0] < ndim
+        return -n <= dims[0] < n
     if not dims:
         return True
-    if not all(-ndim <= d < ndim for d in dims):
+    if not all(-n <= d < n for d in dims):
         return False
-    norm = [d % ndim for d in dims]
+    norm = [d % n for d in dims]
     return len(set(norm)) == len(norm)
 
 
@@ -108,38 +112,36 @@ def _keepdim_reshape(
     return kg._as_shape(out, target)
 
 
-def _out_ok(self: torch.Tensor, dtype: torch.dtype | None) -> bool:
-    # The kernels accumulate the input in fp32. ATen casts the input to any other
-    # requested dtype first, so only these requests keep ATen's results.
-    narrow = (torch.float16, torch.bfloat16)
-    return (
-        dtype is None
-        or dtype == self.dtype
-        or (dtype == torch.float32 and self.dtype in narrow)
-    )
+def _load_dtype(self: torch.Tensor, dtype: torch.dtype | None) -> torch.dtype | None:
+    """The dtype ATen casts the input to before it reduces, if that rounds it; the
+    kernels accumulate in fp32, so same-dtype and fp32 requests need no cast."""
+    return None if dtype in (None, self.dtype, torch.float32) else dtype
+
+
+def _reduces_empty(self: torch.Tensor, dim: _Dim) -> bool:
+    red = _normalize_dims(dim, self.dim())
+    return self.numel() == 0 if red is None else any(self.shape[d] == 0 for d in red)
 
 
 def _base_cond(self: torch.Tensor, dim: _Dim) -> bool:
     # A condition must decline unsupported calls without raising. Cheap metadata checks
     # come first, so unserved GPUs decline right after the dtype and is_traced, which
-    # keeps fake CUDA tensors from querying (and initializing) CUDA. Only const_data_ptr
-    # needs real storage, but numel() also follows is_traced: on a symbolic-shape fake
-    # tensor it would add a guard.
+    # keeps fake CUDA tensors from querying (and initializing) CUDA. _cond's shape checks
+    # also follow is_traced: on a symbolic-shape fake tensor they would add guards. The
+    # Negative fallback resolves negative-bit views before the CUDA key, so is_neg() is a
+    # guard for reduce_any, which reads storage as is.
     return (
         self.dtype in _SUPPORTED_DTYPES
         and not cap.is_traced(self)
         and cap.device_ok(self, _ARCH_MAJORS)
         and _dims_ok(dim, self.dim())
         and not self.is_neg()
-        and self.numel() != 0
-        # Conservative: the kernels narrow their loads for lower alignment, but served
-        # calls are measured and tested from 16-byte aligned bases only.
-        and const_data_ptr(self) % 16 == 0
     )
 
 
 def _cond(self: torch.Tensor, dim: _Dim = None, keepdim: bool = False) -> bool:
-    return _base_cond(self, dim)
+    # amax and amin have no identity, so ATen raises for an empty reduction; keep its error.
+    return _base_cond(self, dim) and not _reduces_empty(self, dim)
 
 
 def _dtype_cond(
@@ -149,7 +151,7 @@ def _dtype_cond(
     *,
     dtype: torch.dtype | None = None,
 ) -> bool:
-    return _base_cond(self, dim) and _out_ok(self, dtype)
+    return _base_cond(self, dim) and (dtype is None or dtype in _SUPPORTED_DTYPES)
 
 
 def _make_impl(trait_type: Callable[[], Any], key: str) -> Callable[..., torch.Tensor]:
@@ -169,7 +171,12 @@ def _make_impl(trait_type: Callable[[], Any], key: str) -> Callable[..., torch.T
         out_dtype = self.dtype if dtype is None else dtype
         red = _normalize_dims(dim, self.dim())
         dims = None if red is None else sorted(red)
-        out = kg.replay_reduce(make_trait, key, self, dims, out_dtype)
+        cast = _load_dtype(self, dtype)
+        # The fast paths are measured and tested from 16-byte aligned bases only.
+        aligned = const_data_ptr(self) % 16 == 0
+        fast = cast is None and aligned and self.dim() > 0 and self.numel() > 0
+        args = (make_trait, key, self, dims, out_dtype)
+        out = kg.replay_reduce(*args, catch_all=not fast, load_dtype=cast)
         return _keepdim_reshape(out, self.shape, red, keepdim)
 
     return impl
