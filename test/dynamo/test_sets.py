@@ -273,9 +273,18 @@ class MiscTests(torch._dynamo.test_case.TestCase):
             self.assertEqual(left, {1})
             self.assertEqual(right, {1, 5})
         self.assertEqual(counter.frame_count, 1)
+        (entry,) = _debug_get_cache_entry_list(fn.__code__)
+        self.assertNotIn("replay_set_methods", entry.code.co_names)
+        self.assertNotIn("clone_set_with_keys", entry.code.co_names)
         self.assertEqual(compiled(x, left, left), x + 2)
         self.assertEqual(left, {1, 5})
         self.assertEqual(counter.frame_count, 2)
+
+        # The update must read right before the later add.
+        left, right = {1}, {2}
+        self.assertEqual(compiled(x, left, right), x + 2)
+        self.assertEqual(left, {1, 2})
+        self.assertEqual(right, {2, 5})
 
     def test_set_update_nan_identity(self):
         def fn(x, left, right):

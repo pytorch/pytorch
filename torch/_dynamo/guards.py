@@ -2117,8 +2117,13 @@ class GuardBuilder(GuardBuilderBase):
 
     @unsupported_guard_check_spec
     def DISTINCT_SET_INPUTS(self, guard: Guard, other: Source) -> None:
-        code = f"{self.arg_ref(guard)} is not {self.arg_ref(other.name)}"
+        # Both mutated sets can request the same check, in opposite directions.
+        left, right = sorted((self.arg_ref(guard), self.arg_ref(other.name)))
+        code = f"{left} is not {right}"
+        if code in self.already_added_code_parts:
+            return
         self._set_pair_guard(guard, other, code)
+        self.already_added_code_parts.add(code)
 
     def _set_pair_guard(self, guard: Guard, key: Source, code: str) -> None:
         if self.save_guards:

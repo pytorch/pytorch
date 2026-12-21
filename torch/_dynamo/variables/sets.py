@@ -1451,11 +1451,51 @@ class SetVariable(BaseSetVariable):  # noqa: RVT001
                     )
                 )
 
-    def _set_replay_call(self, cg: "PyCodegen", origin: "Source", *, private: bool):
-        methods: list[tuple[str, tuple[int, ...]]] = []
-        operands: list[VariableTracker] = []
+    def _set_replay_call(
+        self,
+        cg: "PyCodegen",
+        origin: "Source",
+        *,
+        private: bool,
+        replayed_later: Collection[VariableTracker] = (),
+    ):
         if self._replay_methods is None:
             raise AssertionError("set operations are unavailable for replay")
+
+        def load_operand(arg: VariableTracker) -> None:
+            # Private copies are built before replay. For deferred calls, only
+            # snapshot an operand if its mutation could run before this read.
+            if (
+                not private
+                and type(arg) is SetVariable
+                and arg not in replayed_later
+                and cg.tx.output.side_effects.is_modified(arg)
+            ):
+                cg.add_push_null(
+                    lambda: cg.load_import_from(
+                        "torch._C._dynamo.guards", "clone_set_with_keys"
+                    )
+                )
+                cg(arg.source)
+                cg.append_output(cg.create_load_const(None))
+                cg.extend_output(create_call_function(2, False))
+            else:
+                cg(arg)
+
+        # A private replay returns the modified copy, not the method result.
+        if not private and len(self._replay_methods) == 1:
+            method, args = self._replay_methods[0]
+            cg(origin)
+            cg.load_method(method)
+            for arg in args:
+                if arg is None:
+                    cg(origin)
+                else:
+                    load_operand(arg)
+            return create_call_method(len(args))
+
+        methods: list[tuple[str, tuple[int, ...]]] = []
+        operands: list[VariableTracker] = []
         for method, args in self._replay_methods:
             indices = []
             for arg in args:
@@ -1469,18 +1509,7 @@ class SetVariable(BaseSetVariable):  # noqa: RVT001
         cg(origin)
         cg.append_output(cg.create_load_const(tuple(methods)))
         for arg in operands:
-            if type(arg) is SetVariable and cg.tx.output.side_effects.is_modified(arg):
-                # Prepare operands before replay mutates any of the input sets.
-                cg.add_push_null(
-                    lambda: cg.load_import_from(
-                        "torch._C._dynamo.guards", "clone_set_with_keys"
-                    )
-                )
-                cg(arg.source)
-                cg.append_output(cg.create_load_const(None))
-                cg.extend_output(create_call_function(2, False))
-            else:
-                cg(arg)
+            load_operand(arg)
         cg.append_output(create_instruction("BUILD_TUPLE", arg=len(operands)))
         cg.append_output(cg.create_load_const(private))
         return create_call_function(4, False)
