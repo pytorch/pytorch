@@ -107,6 +107,76 @@ class TestBackwardSymIntGuardBinding(TestCase):
             run(compiled, 7)
             self.assertEqual(run(compiled, 5), run(model, 5))
 
+    @inductor_config.patch(
+        {
+            "fx_graph_cache": True,
+            "fx_graph_remote_cache": False,
+            "compile_threads": 1,
+        }
+    )
+    @functorch_config.patch({"enable_autograd_cache": False})
+    def test_backward_saved_symint_placeholder_replaced_by_compound_expr(self):
+        # Regression test for #208307: a saved SymInt placeholder (`n_plus_1`)
+        # whose raw symbol is replaced by `depth.shape[0] + 1` (e.g. s11 -> s26 + 1)
+        # ends up in `saved_sym_nodes_binding` in `_extract_fwd_bwd_modules`.
+        # The partitioner must still scan `saved_sym_nodes_binding` for replaced
+        # free symbols so the base symbol (`s26`) is passed to the backward;
+        # otherwise backward execution hits `NameError` on a fresh cache and
+        # `FxGraphCache` lookup hits `KeyError: 'depth'` on a warm cache.
+        class M(torch.nn.Module):
+            def __init__(self, weight):
+                super().__init__()
+                self.empty = torch.nn.Parameter(weight.clone())
+
+            def forward(self, depth, n_plus_1):
+                assert depth.shape[0] + 1 == n_plus_1  # noqa: S101
+                y = self.empty * n_plus_1
+                return (y * y).sum()
+
+        base_weight = torch.randn(1, 4)
+
+        def run_eager(n):
+            m_eager = M(base_weight)
+            depth = torch.randn(n)
+            out = m_eager(depth, n + 1)
+            out.backward()
+            return m_eager.empty.grad
+
+        # Case 1: Fresh cache with backward directly (previously NameError).
+        with fresh_cache():
+            torch._dynamo.reset()
+            m = M(base_weight)
+            compiled = torch.compile(m)
+            for n in (10, 17, 23):
+                m.empty.grad = None
+                depth = torch.randn(n)
+                out = compiled(depth, n + 1)
+                out.backward()
+                self.assertEqual(m.empty.grad, run_eager(n))
+
+        # Case 2: Populate FxGraphCache with forward-only run (which eagerly
+        # compiles and caches the dynamic backward), then clear in-memory caches
+        # and run backward so lookup hits find_guarded_entry (previously KeyError).
+        with fresh_cache():
+            torch._dynamo.reset()
+            m = M(base_weight)
+            compiled = torch.compile(m)
+            for n in (10, 17, 23):
+                depth = torch.randn(n)
+                compiled(depth, n + 1)
+
+            clear_caches()
+            torch._dynamo.reset()
+
+            m2 = M(base_weight)
+            compiled2 = torch.compile(m2)
+            for n in (10, 17, 23):
+                m2.empty.grad = None
+                depth = torch.randn(n)
+                out = compiled2(depth, n + 1)
+                out.backward()
+                self.assertEqual(m2.empty.grad, run_eager(n))
+
 
 if __name__ == "__main__":
     run_tests()

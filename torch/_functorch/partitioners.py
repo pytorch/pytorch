@@ -1468,16 +1468,23 @@ def _extract_fwd_bwd_modules(
     # Now go through all of the prospective backward inputs and track any
     # other symbols we need to bind
     symbol_bindings = find_symbol_binding_fx_nodes(joint_module.graph)
-    for node in itertools.chain(saved_sym_nodes_derived, saved_values, tangent_inputs):
+    saved_sym_nodes_binding_set = set(saved_sym_nodes_binding)
+    for node in itertools.chain(
+        list(saved_sym_nodes_binding),
+        saved_sym_nodes_derived,
+        saved_values,
+        tangent_inputs,
+    ):
         if "val" not in node.meta:
             continue
         # Bind both the unreplaced symbols (needed by runtime assertions, which
         # preserve raw placeholder expressions -- see #155468) and the replaced
         # symbols (needed by sizevar codegen and FxGraphCache guards, which use
         # ShapeEnv replacements). Binding only one side can leave the other's
-        # symbols undefined in the backward: e.g. an offsets size that is a
-        # symbol replaced to `s + 1` leaves the base symbol `s` unbound, which
-        # surfaces as a KeyError during backward FxGraphCache guard evaluation.
+        # symbols undefined in the backward: e.g. an offsets size or a saved
+        # SymInt placeholder whose symbol is replaced to `s + 1` leaves the
+        # base symbol `s` unbound, which surfaces as a NameError in backward
+        # codegen or a KeyError during backward FxGraphCache guard evaluation.
         new_symbols = (
             _free_symbols_without_replacements(node.meta["val"])
             | free_symbols(node.meta["val"])
@@ -1489,7 +1496,10 @@ def _extract_fwd_bwd_modules(
             # make_fx usages, so don't choke in this case
             if s not in symbol_bindings:
                 continue
-            saved_sym_nodes_binding.append(symbol_bindings[s])
+            binding_node = symbol_bindings[s]
+            if binding_node not in saved_sym_nodes_binding_set:
+                saved_sym_nodes_binding.append(binding_node)
+                saved_sym_nodes_binding_set.add(binding_node)
         saved_symbols |= new_symbols
 
     # Update saved_sym_nodes that are now reordered to have all bindings at
