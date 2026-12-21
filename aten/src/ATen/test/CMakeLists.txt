@@ -111,7 +111,7 @@ foreach(test_src ${ATen_CUDA_TEST_SRCS})
 endforeach()
 
 list(APPEND ATen_VEC_TEST_SRCS
-  ${CMAKE_CURRENT_SOURCE_DIR}/vec_test_all_types_qint.cpp
+  ${CMAKE_CURRENT_SOURCE_DIR}/vec_test_all_types.cpp
   )
 
 list(APPEND ATen_MPS_TEST_SRCS
