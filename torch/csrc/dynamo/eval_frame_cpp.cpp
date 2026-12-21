@@ -349,7 +349,7 @@ static C10_NOINLINE bool lookup_cache(
     THP_EVAL_API_FRAME_OBJECT* frame,
     int64_t isolate_recompiles_id,
     PyObject* backend,
-    std::unique_ptr<FrameLocalsMapping>& locals,
+    std::optional<FrameLocalsMapping>& locals,
     CacheLookupResult* cache_hit) {
   PyCodeObject* code = F_CODE(frame);
   bool is_skip_guard_eval_unsafe = get_skip_guard_eval_unsafe();
@@ -357,13 +357,13 @@ static C10_NOINLINE bool lookup_cache(
       code, isolate_recompiles_id, backend, is_skip_guard_eval_unsafe);
   if (!try_lookup_without_guard_eval(
           code, snapshot, backend, is_skip_guard_eval_unsafe, cache_hit)) {
-    locals = std::make_unique<FrameLocalsMapping>(frame);
+    locals.emplace(frame);
     _PytorchRecordFunctionState* rf =
         _pytorch_record_function_enter(cache_lookup_profiler_str);
     lookup(
         code,
         snapshot,
-        locals.get(),
+        &*locals,
         backend,
         is_skip_guard_eval_unsafe,
         cache_hit);
@@ -561,7 +561,7 @@ PyObject* dynamo__custom_eval_frame(
   DEBUG_CHECK(PyDict_CheckExact(frame->f_globals));
   DEBUG_CHECK(PyDict_CheckExact(frame->f_builtins));
 
-  std::unique_ptr<FrameLocalsMapping> locals;
+  std::optional<FrameLocalsMapping> locals;
   bool has_relevant_entries =
       lookup_cache(frame, isolate_recompiles_id, backend, locals, &cache_hit);
 
@@ -618,8 +618,8 @@ PyObject* dynamo__custom_eval_frame(
   }
 
   // call callback
-  if (locals == nullptr) {
-    locals = std::make_unique<FrameLocalsMapping>(frame);
+  if (!locals) {
+    locals.emplace(frame);
   }
   py::object callback_result;
   FrameExecStrategy new_strategy;
@@ -640,7 +640,7 @@ PyObject* dynamo__custom_eval_frame(
     callback_result = dynamo_call_callback(
         callback,
         frame,
-        locals.get(),
+        &*locals,
         inputs.cache_entry,
         inputs.frame_state.ptr());
     new_strategy =
