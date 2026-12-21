@@ -663,7 +663,7 @@ class NVUniversalGemmCaller(ChoiceCaller):
             if transpose:
                 size[-2:] = reversed(size[-2:])
                 stride[-2:] = reversed(stride[-2:])
-            yield size, stride, constraint, layout.dtype, layout.offset
+            yield size, stride, constraint, node.get_dtype(), layout.offset
         yield (
             self._kernel_layout.size,
             self._kernel_layout.stride,

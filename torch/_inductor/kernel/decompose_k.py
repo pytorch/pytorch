@@ -49,7 +49,7 @@ def _decompose_k_choice_name(
         tuple(
             (
                 tuple(node.get_size()),
-                tuple(node.get_stride_hint()),
+                tuple(node.get_stride()),
                 node.get_dtype(),
                 node.get_device(),
             )
@@ -57,7 +57,7 @@ def _decompose_k_choice_name(
         ),
         (
             tuple(layout.size),
-            tuple(layout.stride_hint()),
+            tuple(layout.stride),
             layout.dtype,
             layout.device,
         ),

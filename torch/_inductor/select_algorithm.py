@@ -1688,7 +1688,7 @@ class TritonTemplateKernel(TritonKernel):
             if isinstance(input_node.layout, ir.FlexibleLayout):
                 # This will set a layout constraint on the template
                 self.get_stride_and_maybe_freeze_layout(input_node)
-                with patch.object(ir.FlexibleLayout, "allow_indexing", True):
+                with ir.allow_layout_analysis():
                     output_index = input_node.make_indexer()(index_symbols)
             else:
                 output_index = input_node.make_indexer()(index_symbols)
@@ -5105,9 +5105,7 @@ class AlgorithmSelectorCache(PersistentCache):
                 name, "Input layouts changed during autotuning."
             )
         timings = {
-            choice: time
-            for choice, time in timings.items()
-            if choice.is_layout_compatible()
+            choice: time for choice, time in timings.items() if choice in choices
         }
         # if timings is empty, we really have no choice but to return a semi-random
         # choice. returning the first `ExternKernelCaller` is probably the safest bet
@@ -7178,8 +7176,7 @@ def should_use_layout_constraints(node):
 def get_strides_with_layout_constraints(node):
     if should_use_layout_constraints(node):
         return V.graph.buffer_layout_constraints[node.get_name()].stride
-    # only used for benchmark input generation and logging, so a hint is fine
-    return node.get_stride_hint()
+    return node.get_stride()
 
 
 class SymbolicGridFn:
@@ -7215,7 +7212,7 @@ class SymbolicGridFn:
 def _autotune_metadata(input_nodes):
     """Helper function to extract autotune metadata from input nodes."""
     return {
-        "autotune_strides": ", ".join([str(n.get_stride_hint()) for n in input_nodes]),
+        "autotune_strides": ", ".join([str(n.get_stride()) for n in input_nodes]),
         "autotune_dtypes": ", ".join([str(n.get_dtype()) for n in input_nodes]),
         "autotune_shape": ", ".join(
             ["x".join(map(str, n.get_size())) for n in input_nodes]
@@ -7225,7 +7222,7 @@ def _autotune_metadata(input_nodes):
         # argument, and extracting those out there directly
         "autotune_strides_hinted": ", ".join(
             [
-                str(V.graph.sizevars.optimization_hints(n.get_stride_hint()))
+                str(V.graph.sizevars.optimization_hints(n.get_stride()))
                 for n in input_nodes
             ]
         ),
