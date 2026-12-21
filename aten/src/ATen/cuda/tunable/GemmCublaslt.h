@@ -25,7 +25,7 @@
 
 namespace at::cuda::tunable {
 
-namespace {
+namespace detail {
 
 template <typename T>
 int64_t CublasltBatchCount(const GemmParams<T>* /*params*/) {
@@ -241,6 +241,26 @@ class CublasltGemmProblemBase {
   const void* beta_ptr_ = nullptr;
 };
 
+// The cuBLASLt reduction schemes that the reduced-precision and split-K
+// reduction flags allow for inputs of type T.
+template <typename T>
+uint32_t CublasltReductionMask() {
+  auto option = at::CuBLASReductionOption::AllowReducedPrecisionWithSplitK;
+  if constexpr (std::is_same_v<T, at::Half>) {
+    option = at::globalContext().allowFP16ReductionCuBLAS();
+  } else if constexpr (std::is_same_v<T, at::BFloat16>) {
+    option = at::globalContext().allowBF16ReductionCuBLAS();
+  }
+  if (option == at::CuBLASReductionOption::AllowReducedPrecisionWithSplitK) {
+    return std::numeric_limits<uint32_t>::max();
+  }
+  return option ==
+          at::CuBLASReductionOption::DisallowReducedPrecisionAllowSplitK
+      ? (CUBLASLT_REDUCTION_SCHEME_COMPUTE_TYPE |
+         CUBLASLT_REDUCTION_SCHEME_NONE)
+      : CUBLASLT_REDUCTION_SCHEME_NONE;
+}
+
 template <typename T, typename C_Dtype = T>
 class CublasltStandardGemmProblem : public CublasltGemmProblemBase {
  public:
@@ -325,34 +345,10 @@ class CublasltStandardGemmProblem : public CublasltGemmProblemBase {
               at::globalContext()._SMCarveout_EXPERIMENTAL().value());
     }
 
-    if constexpr (std::is_same_v<T, at::Half>) {
-      auto fp16_reduction = at::globalContext().allowFP16ReductionCuBLAS();
-      if (fp16_reduction !=
-          at::CuBLASReductionOption::AllowReducedPrecisionWithSplitK) {
-        reduction_mask_ =
-            fp16_reduction ==
-                    at::CuBLASReductionOption::
-                        DisallowReducedPrecisionAllowSplitK
-                ? (CUBLASLT_REDUCTION_SCHEME_COMPUTE_TYPE |
-                   CUBLASLT_REDUCTION_SCHEME_NONE)
-                : CUBLASLT_REDUCTION_SCHEME_NONE;
-        preference_.setAttribute(
-            CUBLASLT_MATMUL_PREF_REDUCTION_SCHEME_MASK, reduction_mask_);
-      }
-    } else if constexpr (std::is_same_v<T, at::BFloat16>) {
-      auto bf16_reduction = at::globalContext().allowBF16ReductionCuBLAS();
-      if (bf16_reduction !=
-          at::CuBLASReductionOption::AllowReducedPrecisionWithSplitK) {
-        reduction_mask_ =
-            bf16_reduction ==
-                    at::CuBLASReductionOption::
-                        DisallowReducedPrecisionAllowSplitK
-                ? (CUBLASLT_REDUCTION_SCHEME_COMPUTE_TYPE |
-                   CUBLASLT_REDUCTION_SCHEME_NONE)
-                : CUBLASLT_REDUCTION_SCHEME_NONE;
-        preference_.setAttribute(
-            CUBLASLT_MATMUL_PREF_REDUCTION_SCHEME_MASK, reduction_mask_);
-      }
+    reduction_mask_ = CublasltReductionMask<T>();
+    if (reduction_mask_ != std::numeric_limits<uint32_t>::max()) {
+      preference_.setAttribute(
+          CUBLASLT_MATMUL_PREF_REDUCTION_SCHEME_MASK, reduction_mask_);
     }
 
     adesc_ = std::make_unique<at::cuda::blas::detail::CuBlasLtMatrixLayout>(
@@ -838,6 +834,10 @@ bool CublasltValidateAlgo(
 
 template <typename T>
 struct CublasltStandardGemmProblemFactory {
+  uint32_t reduction_mask() const {
+    return CublasltReductionMask<T>();
+  }
+
   template <typename ParamsT>
   auto operator()(const ParamsT* params) const {
     return MakeCublasltStandardGemmProblem<T>(params);
@@ -846,6 +846,11 @@ struct CublasltStandardGemmProblemFactory {
 
 template <typename CT>
 struct CublasltScaledGemmProblemFactory {
+  // Scaled GEMMs do not restrict the reduction scheme.
+  uint32_t reduction_mask() const {
+    return std::numeric_limits<uint32_t>::max();
+  }
+
   auto operator()(const ScaledGemmParams<CT>* params) const {
     return CublasltScaledGemmProblem<CT>(params);
   }
@@ -861,6 +866,9 @@ class CublasltMatmulOp : public Callable<ParamsT> {
       : name_(std::move(name)), config_(config) {}
 
   TuningStatus Call(const ParamsT* params) override {
+    if (!ReductionAllowed()) {
+      return FAIL;
+    }
     auto problem = problem_factory_(params);
     if (problem.workspace() == nullptr && problem.workspace_size() != 0) {
       return FAIL;
@@ -890,6 +898,26 @@ class CublasltMatmulOp : public Callable<ParamsT> {
   }
 
  private:
+  // Configs from a results file, a wildcard match or an earlier tuning run
+  // may come from a heuristic query made under other reduced-precision or
+  // split-K flags, and cublasLtMatmulAlgoCheck ignores the reduction mask.
+  // The mask depends only on the flags, so check it before building the
+  // problem.
+  bool ReductionAllowed() const {
+    if (!config_.has_value() ||
+        (config_->reduction & ~problem_factory_.reduction_mask()) == 0) {
+      return true;
+    }
+    TORCH_WARN_ONCE(
+        "TunableOp: the cuBLASLt solution ",
+        name_,
+        " uses a reduction scheme that the current reduced-precision or "
+        "split-K reduction settings disallow, so it is not used. A tuned "
+        "result that names it falls back to the untuned implementation; "
+        "retune under the current settings to replace it.");
+    return false;
+  }
+
   template <typename ProblemT>
   bool InitializeAlgo(const ProblemT& problem, cublasLtMatmulAlgo_t* algo) {
     if (!config_.has_value() ||
@@ -944,7 +972,7 @@ GetCublasltHeuristicCandidates(const ProblemT& problem) {
   return ret;
 }
 
-} // anonymous namespace
+} // namespace detail
 
 template <typename ParamsT, typename ProblemFactory>
 class CublasltMatmulTunableOp : public TunableOp<ParamsT> {
@@ -962,11 +990,11 @@ class CublasltMatmulTunableOp : public TunableOp<ParamsT> {
 
     std::vector<std::string> candidate_names{"Default"};
     auto problem = problem_factory_(params);
-    for (auto&& [name, config] : GetCublasltHeuristicCandidates(problem)) {
+    for (auto&& [name, config] : detail::GetCublasltHeuristicCandidates(problem)) {
       if (!this->HasOp(name)) {
         this->RegisterOp(
             name,
-            std::make_unique<CublasltMatmulOp<ParamsT, ProblemFactory>>(
+            std::make_unique<detail::CublasltMatmulOp<ParamsT, ProblemFactory>>(
                 name, config));
       }
       candidate_names.emplace_back(std::move(name));
@@ -991,12 +1019,12 @@ class CublasltMatmulTunableOp : public TunableOp<ParamsT> {
     if (this->HasOp(name)) {
       return true;
     }
-    if (!CublasltAlgoConfigFromName(name).has_value()) {
+    if (!detail::CublasltAlgoConfigFromName(name).has_value()) {
       return false;
     }
     this->RegisterOp(
         name,
-        std::make_unique<CublasltMatmulOp<ParamsT, ProblemFactory>>(name));
+        std::make_unique<detail::CublasltMatmulOp<ParamsT, ProblemFactory>>(name));
     return true;
   }
 
@@ -1011,13 +1039,13 @@ template <typename T, typename ParamsT>
 class CublasltGemmTunableOp
     : public CublasltMatmulTunableOp<
           ParamsT,
-          CublasltStandardGemmProblemFactory<T>> {};
+          detail::CublasltStandardGemmProblemFactory<T>> {};
 
 template <typename AT, typename BT, typename CT, typename ParamsT>
 class CublasltScaledGemmTunableOp
     : public CublasltMatmulTunableOp<
           ParamsT,
-          CublasltScaledGemmProblemFactory<CT>> {};
+          detail::CublasltScaledGemmProblemFactory<CT>> {};
 
 } // namespace at::cuda::tunable
 

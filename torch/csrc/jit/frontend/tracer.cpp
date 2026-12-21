@@ -3,6 +3,7 @@
 #include <ATen/ScalarOps.h>
 #include <ATen/TracerMode.h>
 #include <ATen/core/Dict.h>
+#include <ATen/core/LegacyTypeDispatch.h>
 #include <c10/util/Exception.h>
 #include <c10/util/irange.h>
 #include <torch/csrc/autograd/variable.h>
@@ -731,6 +732,12 @@ void addInputs(
     at::ArrayRef<at::Tensor> value,
     bool allow_undefined) {
   addInputs(n, name, at::ITensorListRef(value), allow_undefined);
+}
+void addInputs(
+    Node* n,
+    const char* name,
+    const std::optional<at::TensorList>& value) {
+  detail::genericAddOptionalInput(n, name, value);
 }
 void addInputs(
     Node* n,
