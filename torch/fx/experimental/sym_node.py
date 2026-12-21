@@ -502,8 +502,13 @@ class SymNode:
 
     def elementwise_output_stride(self, args: list[SymNode]) -> SymNode:
         return to_node(
-            self, elementwise_output_stride(*(wrap_node(arg) for arg in args))
+            self, _elementwise_output_stride(*(wrap_node(arg) for arg in args))
         )
+
+    def preserves_elementwise_output_strides(self) -> bool:
+        from torch._inductor import config
+
+        return config.strict_pointwise
 
     # Make C++ happy
     def sym_or(self, other: SymNode) -> SymNode:
@@ -1394,7 +1399,7 @@ def _sympy_is_non_overlapping_and_dense_indicator(
     return IsNonOverlappingAndDenseIndicator(*sizes, *strides)
 
 
-def elementwise_output_stride(*args: Any) -> int | SymInt:
+def _elementwise_output_stride(*args: Any) -> int | SymInt:
     from torch.fx.experimental.proxy_tensor import get_proxy_mode, handle_sym_dispatch
     from torch.utils._sympy.functions import (
         _eval_elementwise_output_stride,
@@ -1410,7 +1415,7 @@ def elementwise_output_stride(*args: Any) -> int | SymInt:
                     wrap_node(
                         to_node(
                             node,
-                            handle_sym_dispatch(elementwise_output_stride, args, {}),
+                            handle_sym_dispatch(_elementwise_output_stride, args, {}),
                         )
                     ),
                 )

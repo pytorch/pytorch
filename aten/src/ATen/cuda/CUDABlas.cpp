@@ -2,17 +2,6 @@
   Provides the implementations of CUDA BLAS function templates.
  */
 
-#include <ATen/Dispatch.h>
-#include <cstring>
-#include <string_view>
-#include <unordered_map>
-#ifndef USE_ROCM
-#include <ATen/cuda/CUDAGraph.h>
-#include <c10/cuda/CUDACachingAllocator.h>
-#include <c10/cuda/CUDAGuard.h>
-#include <c10/cuda/driver_api.h>
-#endif
-
 #include <ATen/cuda/CUDAContextLight.h>
 #include <ATen/cuda/CUDABlas.h>
 #include <ATen/cuda/Exceptions.h>
@@ -27,7 +16,11 @@
 
 #ifdef USE_ROCM
 #include <c10/cuda/CUDAStream.h>
+#include <c10/util/env.h>
 #include <hipblaslt/hipblaslt-ext.hpp>
+#include <cstring>
+#include <list>
+#include <unordered_map>
 // until hipblas has an API to accept flags, we must use rocblas here
 #include <hipblas/hipblas.h>
 #include <rocblas/rocblas.h>
@@ -224,6 +217,208 @@ static void _syncCurrentWithCarveoutStream(hipStream_t stream, bool presync) {
     AT_CUDA_CHECK(hipStreamWaitEvent(current_stream, event, 0));
   }
 }
+
+// Note [hipBLASLt heuristic cache key]
+// hipblasLtMatmul() does not check that an algo fits the problem, so the key
+// must hold every input that reaches hipblasLtMatmulAlgoGetHeuristic(). Any
+// descriptor attribute or layout set on ROCm before the heuristic call must be
+// added to this key. The device is keyed because the heuristic runs on the
+// per-device handle. Deterministic mode and the SM carveout are keyed as a
+// precaution. CUBLASLT_MATMUL_DESC_BIAS_POINTER is not keyed. Bias presence is
+// keyed through the epilogue. Whether the heuristic depends on the bias pointer
+// is not verified yet; it needs an answer from the hipBLASLt team.
+struct HipblasltGemmConfig {
+  int64_t m, n, k;
+  int64_t lda, ldb, ldc, ldd;
+  int64_t batch_count, stride_a, stride_b, stride_c;
+  uint64_t workspace_bytes;
+  int32_t a_type, b_type, c_type, d_type;
+  int32_t compute_type, scale_type;
+  int32_t transa, transb, epilogue;
+  int32_t device, deterministic, sm_carveout;
+};
+static_assert(std::has_unique_object_representations_v<HipblasltGemmConfig>);
+static_assert(sizeof(HipblasltGemmConfig) % sizeof(uint64_t) == 0);
+
+// The hash is computed once per GEMM and kept with the key, so a miss does not
+// hash again when it inserts and evicts.
+struct HipblasltCacheKey {
+  std::size_t hash;
+  HipblasltGemmConfig config;
+};
+
+struct HipblasltCacheKeyHash {
+  std::size_t operator()(const HipblasltCacheKey& key) const noexcept {
+    return key.hash;
+  }
+};
+
+struct HipblasltCacheKeyEqual {
+  bool operator()(const HipblasltCacheKey& a, const HipblasltCacheKey& b) const noexcept {
+    return a.hash == b.hash &&
+        std::memcmp(&a.config, &b.config, sizeof(HipblasltGemmConfig)) == 0;
+  }
+};
+
+// FNV-1a over 8-byte words. Byte-at-a-time hashing of the 144-byte key is a
+// large part of the per-call cost.
+std::size_t hashGemmConfig(const HipblasltGemmConfig& config) {
+  uint64_t words[sizeof(HipblasltGemmConfig) / sizeof(uint64_t)];
+  std::memcpy(words, &config, sizeof(config));
+  uint64_t h = 0xcbf29ce484222325ULL;
+  for (const uint64_t w : words) {
+    h = (h ^ w) * 0x100000001b3ULL;
+  }
+  return static_cast<std::size_t>(h ^ (h >> 32));
+}
+
+// Maximum entries per thread; 0 disables the cache. Read once per process.
+std::size_t hipblasltHeuristicCacheLimit() {
+  static const std::size_t limit = []() -> std::size_t {
+    constexpr std::size_t kDefault = 1024;
+    const auto val = c10::utils::get_env("TORCH_HIPBLASLT_HEURISTIC_CACHE_LIMIT");
+    if (!val) {
+      return kDefault;
+    }
+    const std::string& text = val.value();
+    try {
+      std::size_t pos = 0;
+      const long long parsed = std::stoll(text, &pos);
+      if (pos == text.size() && parsed >= 0) {
+        return static_cast<std::size_t>(parsed);
+      }
+    } catch (const std::exception&) {
+    }
+    TORCH_WARN(
+        "invalid TORCH_HIPBLASLT_HEURISTIC_CACHE_LIMIT=",
+        text,
+        ", expected a non-negative integer (0 disables the cache); using the default of ",
+        kDefault,
+        " entries per thread.");
+    return kDefault;
+  }();
+  return limit;
+}
+
+// One cache per thread, so no lock is needed. It is a plain thread_local, so
+// its entries are freed when the thread exits. The entries are plain data, so
+// the destructor does not call into HIP.
+class HipblasltHeuristicCache {
+ public:
+  static HipblasltHeuristicCache& get() {
+    static thread_local HipblasltHeuristicCache cache;
+    return cache;
+  }
+
+  bool find(const HipblasltCacheKey& key, cublasLtMatmulHeuristicResult_t* out) {
+    if (map_.empty()) {
+      return false;
+    }
+    auto it = map_.find(key);
+    if (it == map_.end()) {
+      return false;
+    }
+    order_.splice(order_.begin(), order_, it->second);
+    *out = it->second->result;
+    return true;
+  }
+
+  // Called after find() missed for this key on this thread, so the key is new.
+  // If it is not, the existing entry is kept.
+  void add(const HipblasltCacheKey& key, const cublasLtMatmulHeuristicResult_t& result) {
+    const std::size_t limit = hipblasltHeuristicCacheLimit();
+    if (limit == 0) {
+      return;
+    }
+    if (order_.size() >= limit) {
+      // Reuse the least recently used entry's list and map nodes, so a miss on
+      // a full cache does not allocate or free.
+      auto victim = std::prev(order_.end());
+      auto node = map_.extract(victim->key);
+      node.key() = key;
+      *victim = Entry{key, result};
+      order_.splice(order_.begin(), order_, victim);
+      if (!map_.insert(std::move(node)).inserted) {
+        order_.pop_front();
+      }
+      return;
+    }
+    order_.push_front(Entry{key, result});
+    try {
+      if (!map_.emplace(key, order_.begin()).second) {
+        order_.pop_front();
+      }
+    } catch (...) {
+      // Keep the list and the map in sync if the map allocation fails.
+      order_.pop_front();
+      throw;
+    }
+  }
+
+  void drop(const HipblasltCacheKey& key) {
+    auto it = map_.find(key);
+    if (it == map_.end()) {
+      return;
+    }
+    order_.erase(it->second);
+    map_.erase(it);
+  }
+
+ private:
+  struct Entry {
+    HipblasltCacheKey key;
+    cublasLtMatmulHeuristicResult_t result;
+  };
+  std::list<Entry> order_;
+  std::unordered_map<
+      HipblasltCacheKey,
+      std::list<Entry>::iterator,
+      HipblasltCacheKeyHash,
+      HipblasltCacheKeyEqual>
+      map_;
+};
+
+HipblasltCacheKey hipblasltCacheKey(
+    cudaDataType_t abType,
+    cudaDataType_t cType,
+    cublasComputeType_t computeType,
+    cudaDataType_t scaleType,
+    cublasOperation_t transa,
+    cublasOperation_t transb,
+    int64_t m, int64_t n, int64_t k,
+    int64_t lda, int64_t ldb, int64_t ldc, int64_t ldd,
+    int64_t num_batches, int64_t stridea, int64_t strideb, int64_t stridec,
+    cublasLtEpilogue_t epilogue,
+    size_t workspace_size) {
+  HipblasltGemmConfig key{};
+  key.m = m;
+  key.n = n;
+  key.k = k;
+  key.lda = lda;
+  key.ldb = ldb;
+  key.ldc = ldc;
+  key.ldd = ldd;
+  if (num_batches > 1) {
+    key.batch_count = num_batches;
+    key.stride_a = stridea;
+    key.stride_b = strideb;
+    key.stride_c = stridec;
+  }
+  key.workspace_bytes = workspace_size;
+  key.a_type = abType;
+  key.b_type = abType;
+  key.c_type = cType;
+  key.d_type = cType;
+  key.compute_type = computeType;
+  key.scale_type = scaleType;
+  key.transa = transa;
+  key.transb = transb;
+  key.epilogue = epilogue;
+  key.device = c10::cuda::current_device();
+  key.deterministic = at::globalContext().deterministicAlgorithms() ? 1 : 0;
+  key.sm_carveout = at::globalContext()._SMCarveout_EXPERIMENTAL().value_or(-1);
+  return HipblasltCacheKey{hashGemmConfig(key), key};
+}
 #endif
 
 } // anonymous namespace
@@ -330,6 +525,7 @@ static inline bool bgemm_internal_cublaslt(CUDABLAS_BGEMM_ARGTYPES_AND_C_DTYPE(D
   cublasOperation_t opb = detail::cublasOpFromChar(transb);
   detail::cublasAdjustLdLevel3(transa, transb, m, n, k, &lda, &ldb, &ldc);
 
+  // See Note [hipBLASLt heuristic cache key].
   CuBlasLtMatmulDescriptor computeDesc(computeType, scaleType);
   computeDesc.setAttribute(CUBLASLT_MATMUL_DESC_TRANSA, opa);
   computeDesc.setAttribute(CUBLASLT_MATMUL_DESC_TRANSB, opb);
@@ -380,6 +576,19 @@ static inline bool bgemm_internal_cublaslt(CUDABLAS_BGEMM_ARGTYPES_AND_C_DTYPE(D
   cublasStatus_t cublasStatus = CUBLAS_STATUS_SUCCESS;
   cublasLtMatmulHeuristicResult_t heuristicResult = {};
   int returnedResult = 0;
+#ifdef USE_ROCM
+  const auto heuristic_key = hipblasltCacheKey(
+      abType, cType, computeType, scaleType, opa, opb, m, n, k, lda, ldb, ldc,
+      ldc, num_batches, stridea, strideb, stridec, CUBLASLT_EPILOGUE_DEFAULT,
+      ltworkspace.size);
+  const bool cached =
+      HipblasltHeuristicCache::get().find(heuristic_key, &heuristicResult);
+  if (cached) {
+    returnedResult = 1;
+  }
+#else
+  const bool cached = false;
+#endif
   // on Blackwell+, we fake a n > 1 matmul when querying heuristics
   // to prevent cuBLASLt from dispatching to a GEMV kernel for batch-invariance
 #ifndef USE_ROCM
@@ -387,46 +596,53 @@ static inline bool bgemm_internal_cublaslt(CUDABLAS_BGEMM_ARGTYPES_AND_C_DTYPE(D
 #else
   const bool lie_to_cublaslt = false;
 #endif
-  if (lie_to_cublaslt) {
-     const auto fake_ldb = ldb == 1 ? 2 : ldb;
-     const auto fake_ldc = ldc == 1 ? 2 : ldc;
-     CuBlasLtMatrixLayout FakeBdesc(abType, k, 2, fake_ldb, opb == CUBLAS_OP_T);
-     CuBlasLtMatrixLayout FakeCdesc(cType, m, 2, fake_ldc);
-     if (num_batches > 1) {
-       int num_batches_as_int = static_cast<int>(num_batches);
-       FakeBdesc.setAttribute(
-           CUBLASLT_MATRIX_LAYOUT_BATCH_COUNT, num_batches_as_int);
-       FakeCdesc.setAttribute(
-           CUBLASLT_MATRIX_LAYOUT_BATCH_COUNT, num_batches_as_int);
-       FakeBdesc.setAttribute(
-           CUBLASLT_MATRIX_LAYOUT_STRIDED_BATCH_OFFSET, strideb);
-       FakeCdesc.setAttribute(
-           CUBLASLT_MATRIX_LAYOUT_STRIDED_BATCH_OFFSET, stridec);
-     }
+  if (!cached) {
+    if (lie_to_cublaslt) {
+      const auto fake_ldb = ldb == 1 ? 2 : ldb;
+      const auto fake_ldc = ldc == 1 ? 2 : ldc;
+      CuBlasLtMatrixLayout FakeBdesc(abType, k, 2, fake_ldb, opb == CUBLAS_OP_T);
+      CuBlasLtMatrixLayout FakeCdesc(cType, m, 2, fake_ldc);
+      if (num_batches > 1) {
+        int num_batches_as_int = static_cast<int>(num_batches);
+        FakeBdesc.setAttribute(
+            CUBLASLT_MATRIX_LAYOUT_BATCH_COUNT, num_batches_as_int);
+        FakeCdesc.setAttribute(
+            CUBLASLT_MATRIX_LAYOUT_BATCH_COUNT, num_batches_as_int);
+        FakeBdesc.setAttribute(
+            CUBLASLT_MATRIX_LAYOUT_STRIDED_BATCH_OFFSET, strideb);
+        FakeCdesc.setAttribute(
+            CUBLASLT_MATRIX_LAYOUT_STRIDED_BATCH_OFFSET, stridec);
+      }
 
-     TORCH_CUDABLAS_CHECK(cublasLtMatmulAlgoGetHeuristic(
-        ltHandle,
-        computeDesc.descriptor(),
-        Adesc.descriptor(),
-        FakeBdesc.descriptor(),
-        FakeCdesc.descriptor(),
-        FakeCdesc.descriptor(),
-        preference.descriptor(),
-        1,
-        &heuristicResult,
-        &returnedResult));
-  } else {
-    TORCH_CUDABLAS_CHECK(cublasLtMatmulAlgoGetHeuristic(
-        ltHandle,
-        computeDesc.descriptor(),
-        Adesc.descriptor(),
-        Bdesc.descriptor(),
-        Cdesc.descriptor(),
-        Cdesc.descriptor(),
-        preference.descriptor(),
-        1,
-        &heuristicResult,
-        &returnedResult));
+      TORCH_CUDABLAS_CHECK(cublasLtMatmulAlgoGetHeuristic(
+          ltHandle,
+          computeDesc.descriptor(),
+          Adesc.descriptor(),
+          FakeBdesc.descriptor(),
+          FakeCdesc.descriptor(),
+          FakeCdesc.descriptor(),
+          preference.descriptor(),
+          1,
+          &heuristicResult,
+          &returnedResult));
+    } else {
+      TORCH_CUDABLAS_CHECK(cublasLtMatmulAlgoGetHeuristic(
+          ltHandle,
+          computeDesc.descriptor(),
+          Adesc.descriptor(),
+          Bdesc.descriptor(),
+          Cdesc.descriptor(),
+          Cdesc.descriptor(),
+          preference.descriptor(),
+          1,
+          &heuristicResult,
+          &returnedResult));
+    }
+#ifdef USE_ROCM
+    if (returnedResult > 0 && heuristicResult.state == CUBLAS_STATUS_SUCCESS) {
+      HipblasltHeuristicCache::get().add(heuristic_key, heuristicResult);
+    }
+#endif
   }
   if (returnedResult == 0) {
     cublasStatus = CUBLAS_STATUS_NOT_SUPPORTED;
@@ -456,6 +672,9 @@ static inline bool bgemm_internal_cublaslt(CUDABLAS_BGEMM_ARGTYPES_AND_C_DTYPE(D
 #endif
   }
   if (cublasStatus != CUBLAS_STATUS_SUCCESS) {
+#ifdef USE_ROCM
+    HipblasltHeuristicCache::get().drop(heuristic_key);
+#endif
     TORCH_WARN(
       "bgemm_internal_cublaslt error: ",
       at::cuda::blas::_cublasGetErrorEnum(cublasStatus),
@@ -1680,6 +1899,7 @@ bool gemm_and_bias(
   }
 #endif
 
+  // See Note [hipBLASLt heuristic cache key].
   CuBlasLtMatmulDescriptor computeDesc(computeType, scaleType);
   cublasOperation_t transa = transpose_mat1 ? CUBLAS_OP_T : CUBLAS_OP_N;
   computeDesc.setAttribute(CUBLASLT_MATMUL_DESC_TRANSA, transa);
@@ -1738,17 +1958,37 @@ bool gemm_and_bias(
   cublasLtMatmulHeuristicResult_t heuristicResult = {};
   int returnedResult = 0;
   cublasLtHandle_t ltHandle = at::cuda::getCurrentCUDABlasLtHandle();
-  TORCH_CUDABLAS_CHECK(cublasLtMatmulAlgoGetHeuristic(
-      ltHandle,
-      computeDesc.descriptor(),
-      Adesc.descriptor(),
-      Bdesc.descriptor(),
-      Cdesc.descriptor(),
-      Ddesc_raw,
-      preference.descriptor(),
-      1,
-      &heuristicResult,
-      &returnedResult));
+#ifdef USE_ROCM
+  const auto heuristic_key = hipblasltCacheKey(
+      abType, cType, computeType, scaleType, transa, transb, m, n, k, mat1_ld,
+      mat2_ld, c_ptr ? c_ld : result_ld, result_ld, /*num_batches=*/1, 0, 0, 0,
+      epilogue, ltworkspace.size);
+  const bool cached =
+      HipblasltHeuristicCache::get().find(heuristic_key, &heuristicResult);
+  if (cached) {
+    returnedResult = 1;
+  }
+#else
+  const bool cached = false;
+#endif
+  if (!cached) {
+    TORCH_CUDABLAS_CHECK(cublasLtMatmulAlgoGetHeuristic(
+        ltHandle,
+        computeDesc.descriptor(),
+        Adesc.descriptor(),
+        Bdesc.descriptor(),
+        Cdesc.descriptor(),
+        Ddesc_raw,
+        preference.descriptor(),
+        1,
+        &heuristicResult,
+        &returnedResult));
+#ifdef USE_ROCM
+    if (returnedResult > 0 && heuristicResult.state == CUBLAS_STATUS_SUCCESS) {
+      HipblasltHeuristicCache::get().add(heuristic_key, heuristicResult);
+    }
+#endif
+  }
   cublasStatus_t cublasStatus = CUBLAS_STATUS_SUCCESS;
   if (returnedResult == 0) {
     cublasStatus = CUBLAS_STATUS_NOT_SUPPORTED;
@@ -1778,6 +2018,9 @@ bool gemm_and_bias(
 #endif
   }
   if (cublasStatus != CUBLAS_STATUS_SUCCESS) {
+#ifdef USE_ROCM
+    HipblasltHeuristicCache::get().drop(heuristic_key);
+#endif
     TORCH_WARN(
       "gemm_and_bias error: ",
       at::cuda::blas::_cublasGetErrorEnum(cublasStatus),
@@ -3060,110 +3303,5 @@ void gelsBatched<c10::complex<float>>(CUDABLAS_GELS_BATCHED_ARGTYPES(c10::comple
       devInfoArray,
       batchSize));
 }
-
-#if !defined(USE_ROCM) && CUDART_VERSION >= 12040
-std::vector<GemvLaunch> getGemvLaunchPlan(
-    at::ScalarType dtype,
-    int64_t rows,
-    int64_t columns,
-    int64_t lda,
-    int64_t incx,
-    bool transposed,
-    int64_t matrix_alignment,
-    int64_t vector_alignment) {
-  TORCH_CHECK(rows > 0 && columns > 0 && lda > 0 && incx > 0);
-  at::globalContext().lazyInitDevice(at::kCUDA);
-  TORCH_CHECK(matrix_alignment >= 0 && matrix_alignment < 16);
-  TORCH_CHECK(vector_alignment >= 0 && vector_alignment < 16);
-  auto* api = c10::cuda::DriverAPI::get();
-  TORCH_CHECK(api->cuFuncGetName_ && api->cuFuncGetParamInfo_, "Strict CUDA GEMV planning requires CUDA driver 12.4 or newer");
-  auto stream = c10::cuda::getStreamFromPool();
-  c10::cuda::CUDAStreamGuard stream_guard(stream);
-  auto storage = c10::cuda::CUDACachingAllocator::get()->allocate(768);
-  auto* base = static_cast<char*>(storage.get());
-  {
-    auto handle = at::cuda::getCurrentCUDABlasHandleWithWorkspace();
-  }
-  // Planning captures never replay; retain one graph to reuse both memory pools.
-  static thread_local std::unordered_map<c10::DeviceIndex, std::unique_ptr<at::cuda::CUDAGraph>> planning_pools;
-  auto& pool_owner = planning_pools[c10::cuda::current_device()];
-  auto graph = std::make_unique<at::cuda::CUDAGraph>(/*keep_graph=*/true);
-  graph->capture_begin(pool_owner ? pool_owner->pool() : c10::MempoolId_t{0, 0}, cudaStreamCaptureModeThreadLocal);
-  try {
-    cudaStreamCaptureStatus status = cudaStreamCaptureStatusNone;
-    C10_CUDA_CHECK(cudaStreamIsCapturing(stream.stream(), &status));
-    TORCH_CHECK(status == cudaStreamCaptureStatusActive);
-    {
-      auto handle = at::cuda::getCurrentCUDABlasHandleWithWorkspace();
-      cudaStream_t blas_stream = nullptr;
-      TORCH_CUDABLAS_CHECK(cublasGetStream(handle, &blas_stream));
-      TORCH_CHECK(blas_stream == stream.stream());
-    }
-    // Capture is never instantiated or replayed. Only aligned addresses are needed.
-    AT_DISPATCH_FLOATING_AND_COMPLEX_TYPES_AND2(
-        at::kHalf, at::kBFloat16, dtype, "getGemvLaunchPlan", [&] {
-          at::cuda::blas::gemv<scalar_t>(
-              transposed ? 't' : 'n', rows, columns,
-              scalar_t(1),
-              reinterpret_cast<const scalar_t*>(base + matrix_alignment), lda,
-              reinterpret_cast<const scalar_t*>(base + 256 + vector_alignment), incx,
-              scalar_t(0), reinterpret_cast<scalar_t*>(base + 512), 1);
-        });
-  } catch (...) {
-    try {
-      graph->capture_end();
-    } catch (...) {
-      TORCH_WARN("Failed to end CUDA GEMV planning capture during exception cleanup");
-    }
-    throw;
-  }
-  graph->capture_end();
-  size_t count = 0;
-  C10_CUDA_DRIVER_CHECK(api->cuGraphGetNodes_(graph->raw_cuda_graph(), nullptr, &count));
-  std::vector<CUgraphNode> nodes(count);
-  C10_CUDA_DRIVER_CHECK(api->cuGraphGetNodes_(graph->raw_cuda_graph(), nodes.data(), &count));
-  std::vector<GemvLaunch> launches;
-  for (auto node : nodes) {
-    CUgraphNodeType type = CU_GRAPH_NODE_TYPE_EMPTY;
-    C10_CUDA_DRIVER_CHECK(api->cuGraphNodeGetType_(node, &type));
-    if (type != CU_GRAPH_NODE_TYPE_KERNEL) {
-      continue;
-    }
-    CUDA_KERNEL_NODE_PARAMS params{};
-    C10_CUDA_DRIVER_CHECK(api->cuGraphKernelNodeGetParams_(node, &params));
-    const char* name = nullptr;
-    C10_CUDA_DRIVER_CHECK(api->cuFuncGetName_(&name, params.func));
-    std::array<int64_t, 3> partition{1, 1, 0};
-    const bool gemvx = std::string_view(name).find("gemvx6kernel") != std::string_view::npos;
-    if (gemvx || std::string_view(name).find("dot_kernel") != std::string_view::npos) {
-      size_t offset = 0, size = 0;
-      C10_CUDA_DRIVER_CHECK(api->cuFuncGetParamInfo_(params.func, 0, &offset, &size));
-      TORCH_CHECK(offset == 0 && size >= sizeof(void*) && params.kernelParams && params.kernelParams[0]);
-      if (gemvx) {
-        std::array<int32_t, 3> tail{};
-        TORCH_CHECK(size >= sizeof(tail));
-        // cublasGemvParamsEx ends with the reduction chunk, stride and alignment.
-        std::memcpy(tail.data(), static_cast<const char*>(params.kernelParams[0]) + size - sizeof(tail), sizeof(tail));
-        TORCH_CHECK(tail[0] > 0 && tail[1] > 0);
-        partition[0] = tail[0];
-        partition[1] = tail[1];
-      }
-      const void* first_input = nullptr;
-      std::memcpy(static_cast<void*>(&first_input), params.kernelParams[0], sizeof(first_input));
-      TORCH_CHECK(first_input == base + matrix_alignment || first_input == base + 256 + vector_alignment);
-      partition[2] = first_input == base + 256 + vector_alignment;
-    }
-    launches.emplace_back(
-        name,
-        std::array<int64_t, 3>{params.gridDimX, params.gridDimY, params.gridDimZ},
-        std::array<int64_t, 3>{params.blockDimX, params.blockDimY, params.blockDimZ},
-        params.sharedMemBytes, partition);
-  }
-  if (!pool_owner) {
-    pool_owner = std::move(graph);
-  }
-  return launches;
-}
-#endif
 
 } // namespace at::cuda::blas

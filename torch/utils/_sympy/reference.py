@@ -234,7 +234,7 @@ class ReferenceAnalysis:
 class PythonReferenceAnalysis(ReferenceAnalysis):
     @staticmethod
     def elementwise_output_stride(*args):
-        from torch.fx.experimental.sym_node import elementwise_output_stride
+        from torch.fx.experimental.sym_node import _elementwise_output_stride
 
         for arg in args:
             if isinstance(arg, torch.fx.Proxy):
@@ -251,9 +251,9 @@ class PythonReferenceAnalysis(ReferenceAnalysis):
                     values.append(value)
                 args = tuple(values)
                 return tracer.create_proxy(
-                    "call_function", elementwise_output_stride, args, {}
+                    "call_function", _elementwise_output_stride, args, {}
                 )
-        return elementwise_output_stride(*args)
+        return _elementwise_output_stride(*args)
 
     @staticmethod
     def is_non_overlapping_and_dense_indicator(*args):
