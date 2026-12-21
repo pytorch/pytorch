@@ -50,6 +50,7 @@ operators
 amp
 profiler
 distributed
+ipc
 ci
 testing
 ```
