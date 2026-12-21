@@ -1,10 +1,12 @@
 # Owner(s): ["oncall: distributed"]
 
 import functools
+import gc
 import os
 import sys
 import unittest
 import warnings
+import weakref
 from collections import namedtuple
 from contextlib import nullcontext
 from copy import deepcopy
@@ -715,6 +717,64 @@ class TestFSDPMiscMultiProcess(FSDPTestContinuous):
         self.assertEqual(
             nested_wrapped_module.module.module[0].buf, torch.zeros((3, 2))
         )
+
+    @skip_if_lt_x_gpu(2)
+    def test_flat_param_gc_after_backward(self):
+        """
+        Tests that wrapped modules, FSDP wrappers, and ``FlatParameter``s are
+        reclaimed by ``gc.collect()`` after forward+backward across sharding
+        strategies, ``use_orig_params`` settings, and shared parameters.
+        """
+        self.run_subtests(
+            {
+                "sharding_strategy": [
+                    ShardingStrategy.FULL_SHARD,
+                    ShardingStrategy.SHARD_GRAD_OP,
+                    ShardingStrategy.NO_SHARD,
+                ],
+                "use_orig_params": [False, True],
+            },
+            self._test_flat_param_gc_after_backward,
+        )
+
+    def _test_flat_param_gc_after_backward(
+        self,
+        sharding_strategy: ShardingStrategy,
+        use_orig_params: bool,
+    ):
+        class TiedLinear(nn.Module):
+            def __init__(self, device: torch.device) -> None:
+                super().__init__()
+                self.l1 = nn.Linear(16, 16, device=device)
+                self.l2 = nn.Linear(16, 16, bias=False, device=device)
+                self.l2.weight = self.l1.weight
+
+            def forward(self, x: torch.Tensor) -> torch.Tensor:
+                return self.l2(self.l1(x))
+
+        device = torch.device(device_type, torch.accelerator.current_device_index())
+
+        def run_once():
+            wrapped = TiedLinear(device)
+            fsdp_model = FSDP(
+                wrapped,
+                self.process_group,
+                sharding_strategy=sharding_strategy,
+                use_orig_params=use_orig_params,
+            )
+            inp = torch.randn((4, 16), device=device)
+            fsdp_model(inp).sum().backward()
+            return (
+                weakref.ref(wrapped),
+                weakref.ref(fsdp_model),
+                weakref.ref(fsdp_model._handle.flat_param),
+            )
+
+        wrapped_ref, fsdp_ref, flat_param_ref = run_once()
+        gc.collect()
+        self.assertIsNone(wrapped_ref())
+        self.assertIsNone(fsdp_ref())
+        self.assertIsNone(flat_param_ref())
 
 
 class TestFSDPMiscMultiThread(FSDPTestMultiThread):
