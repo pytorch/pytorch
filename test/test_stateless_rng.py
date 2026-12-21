@@ -900,19 +900,14 @@ class TestStatelessRNGDistribution(TestCase):
         strided = torch.stack([keys, keys], -1)[..., 0].unsqueeze(1)
         expected = gen(keys.unsqueeze(1), (4, 33), **kwargs)
         self.assertEqual(gen(strided, (4, 33), **kwargs), expected, atol=0, rtol=0)
-        # The XPU kernel requires keys to be 16-byte aligned.
-        singles = [strided[0, 0]]
-        if self.device_type != "xpu":
-            singles.append(keys.view(-1)[1:3])
+        singles = [strided[0, 0], keys.view(-1)[1:3]]
         for single in singles:
             expected = gen(single.clone(), (33,), **kwargs)
             self.assertEqual(gen(single, (33,), **kwargs), expected, atol=0, rtol=0)
         # Batched keys with a unit last-dim stride are read in place.
         flat = random.split(random.key(7, device=device), 12).view(-1)
         perm = flat.view(3, 4, 2).transpose(0, 1)
-        batches = [keys[::2], keys[:1].expand(4, 2), perm]
-        if self.device_type != "xpu":
-            batches.append(flat[1:9].view(4, 2))
+        batches = [keys[::2], keys[:1].expand(4, 2), perm, flat[1:9].view(4, 2)]
         for batched in batches:
             k = batched.unsqueeze(-2)
             shape = (*k.shape[:-2], 33)
@@ -921,7 +916,6 @@ class TestStatelessRNGDistribution(TestCase):
             self.assertEqual(gen(k, shape, **kwargs), expected, atol=0, rtol=0)
 
     @parametrize("op", ["uniform", "normal", "randint"])
-    @skipXPUIf(True, "Philox key/output overlap is not checked on XPU")
     def test_overlapping_output(self, device, op):
         gen_ = getattr(random, f"{op}_")
         kwargs = {"low": 0, "high": 100} if op == "randint" else {}
