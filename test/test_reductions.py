@@ -3871,7 +3871,7 @@ class TestReductionsCudaOnly(TestCase):
         # Covers every CUDA/ROCm innermost-dim launcher regime
         # (num_threads_x in {16, 32, 64, 128, 256, 512}, warps_per_row in {1, 2, 4, 8, 16})
         # with non-power-of-two row_size, multi-tile carry (row_size > 2 * num_threads_x),
-        # NaN-free distinct values, NaN propagation, +-inf, +-0.0, init-boundary values, and dense ties.
+        # monotone finite carry, NaN propagation, +-inf, +-0.0, init-boundary values, and dense ties.
         shapes = [
             (65, 17),    # tx=16,  ty=32, 1 partial tile
             (129, 77),   # tx=16,  ty=32, 3 tiles (warps_per_row=1, sub_width=16)
@@ -3898,8 +3898,8 @@ class TestReductionsCudaOnly(TestCase):
                 # 0: all equal (dense ties across tiles -> iota indices)
                 # 1: all init-boundary (+-inf -> iota indices)
                 # 2: NaN propagation across warp/tile boundaries with a second strictly later NaN
-                # 3: NaN-free distinct finite progression across warp/tile boundaries
-                # 4: +-0.0 and +-inf carry transitions across warp/tile boundaries
+                # 3: monotone finite carry across warp/tile boundaries (leading extremum must win everywhere)
+                # 4: +-0.0 and +-inf carried across warp/tile boundaries over later finite values
                 x_cpu[0, :] = 1.0
                 x_cpu[1, :] = float("-inf") if op == "cummax" else float("inf")
                 x_cpu[2, :] = 1.0
@@ -3907,11 +3907,12 @@ class TestReductionsCudaOnly(TestCase):
                 second_nan = max(first_nan + 1, cols - 5)
                 x_cpu[2, first_nan] = float("nan")
                 x_cpu[2, second_nan] = float("nan")
-                ramp = torch.linspace(-10.0, 10.0, cols, dtype=torch.float32)
+                ramp = torch.linspace(10.0, -10.0, cols, dtype=torch.float32)
                 x_cpu[3, :] = (ramp if op == "cummax" else -ramp).to(dtype)
                 x_cpu[4, :] = -0.0
-                x_cpu[4, cols // 3 :] = 0.0
-                x_cpu[4, (2 * cols) // 3 :] = float("inf") if op == "cummax" else float("-inf")
+                x_cpu[4, cols // 4 : cols // 2] = 0.0
+                x_cpu[4, cols // 2 : (3 * cols) // 4] = float("inf") if op == "cummax" else float("-inf")
+                x_cpu[4, (3 * cols) // 4 :] = 1.0 if op == "cummax" else -1.0
             elif dtype == torch.bool:
                 x_cpu = torch.randint(0, 8, (rows, cols), generator=gen) == 0
                 x_cpu[0, :] = False

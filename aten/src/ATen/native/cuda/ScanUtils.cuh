@@ -98,12 +98,23 @@ __host__ __device__ constexpr inline uint32_t scan_with_indices_warps_per_row(
   return (num_threads_x + kWarp - 1) / kWarp;
 }
 
+__host__ __device__ constexpr inline uint32_t scan_with_indices_row_slots(
+    uint32_t num_threads_x) {
+  // 2 chunks/tile * 2 double-buffered slots * warps_per_row.
+  return 4 * scan_with_indices_warps_per_row(num_threads_x);
+}
+
+__host__ __device__ constexpr inline uint32_t scan_with_indices_total_slots(
+    uint32_t num_threads_x, uint32_t num_threads_y) {
+  return scan_with_indices_row_slots(num_threads_x) * num_threads_y;
+}
+
 template <typename scalar_t>
 __host__ __device__ constexpr inline uint32_t scan_with_indices_smem_bytes(
     uint32_t num_threads_x, uint32_t num_threads_y) {
   const uint32_t warps_per_row = scan_with_indices_warps_per_row(num_threads_x);
-  // 2 chunks/tile * 2 double-buffered slots * warps_per_row * num_threads_y.
-  const uint32_t total_slots = 4 * warps_per_row * num_threads_y;
+  const uint32_t total_slots =
+      scan_with_indices_total_slots(num_threads_x, num_threads_y);
   return warps_per_row > 1
       ? total_slots * (sizeof(int32_t) + sizeof(scalar_t))
       : 0;
@@ -134,8 +145,9 @@ __global__ void tensor_kernel_scan_innermost_dim_with_indices(const scalar_t *se
   // Each tile scans two contiguous chunks of num_threads_x elements; double-buffered
   // across tiles so no extra barrier is needed before overwriting warp totals.
   const uint32_t totals_per_tile = 2 * warps_per_row; // <= 32 since num_threads_x <= 512
-  const uint32_t row_slots = 2 * totals_per_tile;
-  const uint32_t total_slots = row_slots * num_threads_y;
+  const uint32_t row_slots = scan_with_indices_row_slots(num_threads_x);
+  const uint32_t total_slots =
+      scan_with_indices_total_slots(num_threads_x, num_threads_y);
 
   // total_slots is a multiple of 4, so total_slots * sizeof(int32_t) is 16-byte aligned,
   // keeping wvbuf properly aligned for every scalar_t (alignof(scalar_t) <= alignof(double)).
@@ -181,21 +193,24 @@ __global__ void tensor_kernel_scan_innermost_dim_with_indices(const scalar_t *se
         }
       }
 
-      if (warps_per_row == 1) {
-        // Pure register warp-shuffle scan (zero shared memory, zero __syncthreads()).
+      // Intra-warp inclusive scan for both chunks. When warps_per_row > 1,
+      // num_threads_x >= 64 > kLogicalWarp so sub_width == kLogicalWarp and sub_lane == lane.
 #pragma unroll
-        for (uint32_t offset = 1; offset < kLogicalWarp; offset <<= 1) {
-          if (offset < sub_width) {
-            scalar_t lv1 = inner_scan::shfl_up(v1, offset, static_cast<int>(sub_width));
-            int32_t li1 = inner_scan::shfl_up(i1, offset, static_cast<int>(sub_width));
-            scalar_t lv2 = inner_scan::shfl_up(v2, offset, static_cast<int>(sub_width));
-            int32_t li2 = inner_scan::shfl_up(i2, offset, static_cast<int>(sub_width));
-            if (sub_lane >= offset) {
-              binary_op_update(lv1, v1, li1, i1, binary_op);
-              binary_op_update(lv2, v2, li2, i2, binary_op);
-            }
+      for (uint32_t offset = 1; offset < kLogicalWarp; offset <<= 1) {
+        if (offset < sub_width) {
+          scalar_t lv1 = inner_scan::shfl_up(v1, offset, static_cast<int>(sub_width));
+          int32_t li1 = inner_scan::shfl_up(i1, offset, static_cast<int>(sub_width));
+          scalar_t lv2 = inner_scan::shfl_up(v2, offset, static_cast<int>(sub_width));
+          int32_t li2 = inner_scan::shfl_up(i2, offset, static_cast<int>(sub_width));
+          if (sub_lane >= offset) {
+            binary_op_update(lv1, v1, li1, i1, binary_op);
+            binary_op_update(lv2, v2, li2, i2, binary_op);
           }
         }
+      }
+
+      if (warps_per_row == 1) {
+        // Pure register warp-shuffle scan (zero shared memory, zero __syncthreads()).
         binary_op_update(block_total, v1, block_idx_final, i1, binary_op);
         scalar_t c1_v = inner_scan::shfl_idx(v1, static_cast<int>(sub_width - 1), static_cast<int>(sub_width));
         int32_t c1_i = inner_scan::shfl_idx(i1, static_cast<int>(sub_width - 1), static_cast<int>(sub_width));
@@ -203,18 +218,6 @@ __global__ void tensor_kernel_scan_innermost_dim_with_indices(const scalar_t *se
         block_total = inner_scan::shfl_idx(v2, static_cast<int>(sub_width - 1), static_cast<int>(sub_width));
         block_idx_final = inner_scan::shfl_idx(i2, static_cast<int>(sub_width - 1), static_cast<int>(sub_width));
       } else {
-        // Intra-warp inclusive scan for both chunks.
-#pragma unroll
-        for (uint32_t offset = 1; offset < kLogicalWarp; offset <<= 1) {
-          scalar_t lv1 = inner_scan::shfl_up(v1, offset, inner_scan::kLogicalWarp);
-          int32_t li1 = inner_scan::shfl_up(i1, offset, inner_scan::kLogicalWarp);
-          scalar_t lv2 = inner_scan::shfl_up(v2, offset, inner_scan::kLogicalWarp);
-          int32_t li2 = inner_scan::shfl_up(i2, offset, inner_scan::kLogicalWarp);
-          if (lane >= offset) {
-            binary_op_update(lv1, v1, li1, i1, binary_op);
-            binary_op_update(lv2, v2, li2, i2, binary_op);
-          }
-        }
         scalar_t* row_wv = row_wv_base + buf_idx * totals_per_tile;
         int32_t* row_wi = row_wi_base + buf_idx * totals_per_tile;
         if (lane == kLogicalWarp - 1) {
