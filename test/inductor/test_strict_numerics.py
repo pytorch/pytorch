@@ -341,7 +341,9 @@ class StrictNumericsTestCase(TestCase):
                 if callable(call):
                     assert_strict_equal(args, eager_args)
                 if grad_outputs is not None:
-                    upstream = [grad_outputs(t.detach()) for t in _grad_leaves(expected)]
+                    upstream = [
+                        grad_outputs(t.detach()) for t in _grad_leaves(expected)
+                    ]
                     expected_grads = _input_grads(expected, eager_leaves, upstream)
                     actual_grads = _input_grads(actual, leaves, upstream)
                     assert_strict_equal(actual_grads, expected_grads)
@@ -378,7 +380,9 @@ def _grad_leaves(args):
 
 
 def _input_grads(outputs, leaves, upstream):
-    return torch.autograd.grad(_grad_leaves(outputs), leaves, upstream, allow_unused=True)
+    return torch.autograd.grad(
+        _grad_leaves(outputs), leaves, upstream, allow_unused=True
+    )
 
 
 # Declarative cases consumed by StrictCaseTest.test_case.
@@ -1215,7 +1219,20 @@ STRICT_CASES += [
         ),
         grid={
             # 3.0001 and -2.0001 round to 3 and -2 in fp16/bf16, 3.0000001 also in fp32.
-            "exponent": (0.0, 1.0, 2.0, 3.0, -2.0, -1.0, 0.5, -0.5, 0.7, 3.0001, -2.0001, 3.0000001),
+            "exponent": (
+                0.0,
+                1.0,
+                2.0,
+                3.0,
+                -2.0,
+                -1.0,
+                0.5,
+                -0.5,
+                0.7,
+                3.0001,
+                -2.0001,
+                3.0000001,
+            ),
             "source": ("cpu_tensor", "python"),
             "upcast": (False, True),
         },
@@ -1317,11 +1334,17 @@ def _integral_values(dtype, device):
     if dtype.itemsize == 1:
         return torch.arange(limits.min, limits.max + 1, device=device).to(dtype)
     values = {limits.min, limits.min + 1, 0, 1, 5, 100, 300, limits.max - 1, limits.max}
-    return torch.tensor(sorted(v for v in values if limits.min <= v <= limits.max), dtype=dtype, device=device)
+    return torch.tensor(
+        sorted(v for v in values if limits.min <= v <= limits.max),
+        dtype=dtype,
+        device=device,
+    )
+
 
 def _sliced_integral_values(p):
     x = _integral_values(p.dtype, p.device)
     return [(x,), (x[1:],)]
+
 
 STRICT_CASES += [
     Case(
