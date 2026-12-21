@@ -61,12 +61,13 @@ def set_allocator_settings(settings: dict[str, Any], /) -> None:
 
     Args:
         settings (dict): options with the names and value types that
-            :func:`get_allocator_settings` returns. ``roundup_power2_divisions``
-            also takes one int for every size. Its dict replaces the whole
-            table: the sizes up to the smallest key get that key's count, and
-            the sizes between or above the keys get 0 (no rounding) unless a
-            ``">"`` key gives the count above the largest one. Reserves are
-            fractions of device memory or strings such as ``"40G"`` for GiB.
+            :func:`get_allocator_settings` returns.
+            ``roundup_power2_divisions`` also takes one int for every size. Its
+            dict replaces the whole table: the sizes up to the smallest key get
+            that key's count, and the sizes between or above the keys get 0 (no
+            rounding) unless a ``">"`` key gives the count above the largest
+            one. Reserves are fractions of device memory or strings such as
+            ``"40G"`` for GiB.
 
     Raises:
         TypeError: if a value has the wrong type, such as a float for a size.
