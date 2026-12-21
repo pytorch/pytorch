@@ -1355,6 +1355,23 @@ class TestMultiGPUCudaOnly(TestCase):
         with self.assertRaisesRegex(ValueError, "Expected a cuda device, but got: cpu"):
             torch.cuda.default_stream(torch.device("cpu"))
 
+    @unittest.skipIf(
+        not TEST_CUDA_GRAPH, "CUDA >= 11.0 or ROCM >= 5.3 required for graphs"
+    )
+    @unittest.skipIf(not TEST_MULTIGPU, "detected only one GPU")
+    def test_graph_default_capture_stream_per_device(self):
+        # The process-wide default capture stream is on at most one of these devices.
+        for dev in ("cuda:0", "cuda:1"):
+            with torch.cuda.device(dev):
+                x = torch.zeros(4, device=dev)
+                y = x + 1  # warm up
+                g = torch.cuda.CUDAGraph()
+                with torch.cuda.graph(g):
+                    y = x + 1
+                x.fill_(1)
+                g.replay()
+                self.assertEqual(y, torch.full_like(y, 2))
+
     @unittest.skipIf(not TEST_MULTIGPU, "multi-GPU not supported")
     def test_tensor_device(self):
         self.assertEqual(torch.cuda.FloatTensor(1).get_device(), 0)
