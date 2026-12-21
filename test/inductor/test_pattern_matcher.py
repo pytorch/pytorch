@@ -1066,6 +1066,18 @@ class TestPatternMatcher(TestCase):
         joint_graph.joint_graph_passes(gm)
         self.assertEqual(count_calls(gm.graph), 2)
 
+    @parametrize("dtype", [torch.float16, torch.bfloat16])
+    def test_pointless_convert_keeps_float64_through_float32(self, dtype):
+        # Like eager, it rounds twice, unlike a direct conversion.
+        def fn(x):
+            return convert(convert(x, torch.float32), dtype)
+
+        x = torch.randn(8, device=GPU_TYPE, dtype=torch.float64)
+        gm = make_fx(fn)(x)
+        with inductor_config.patch(emulate_precision_casts=False):
+            joint_graph.joint_graph_passes(gm)
+        self.assertEqual(count_calls(gm.graph), 2)
+
     def _run_reuse_dtype_conversions(
         self,
         gm: torch.fx.GraphModule,
@@ -2992,6 +3004,59 @@ class TestPatternMatcher(TestCase):
         self.assertTrue(torch.isnan(actual[0, 0]).item())
         self.assertEqual(actual[1, 0].item(), float("-inf"))
         self.assertGreaterEqual(counters["inductor"]["pattern_matcher_count"], 1)
+
+    @inductor_config.patch(fx_graph_cache=False)
+    def test_scaled_softmax_constant_scale_nonfinite_guard(self):
+        num_where = 0
+
+        def count_where(graph):
+            nonlocal num_where
+            num_where += sum(n.target is aten.where.self for n in graph.nodes)
+
+        def check(fn, guarded, ref=None):
+            nonlocal num_where
+            torch._dynamo.reset()
+            counters.clear()
+            num_where = 0
+            opts = {"joint_custom_post_pass": count_where}
+            self.assertEqual(torch.compile(fn, options=opts)(x), (ref or fn)(x))
+            self.assertGreaterEqual(counters["inductor"]["pattern_matcher_count"], 1)
+            self.assertEqual(num_where > 0, guarded)
+
+        def bf16_softmax(x):
+            return F.softmax(x.bfloat16() * 0.125, dim=-1, dtype=torch.float32)
+
+        def fp8_softmax(x):
+            x = x.to(torch.float8_e4m3fn)
+            return F.softmax(x * 0.5, dim=-1, dtype=torch.float32)
+
+        # Eager has no float8 mul on CPU; x * 0.5 is exact after the upcast.
+        def fp8_softmax_ref(x):
+            x = x.to(torch.float8_e4m3fn).float()
+            return F.softmax(x * 0.5, dim=-1)
+
+        inf, nan = float("inf"), float("nan")
+        x = torch.tensor(
+            [
+                [1.0, -2.0, 3.0],
+                [inf, 1.0, -inf],
+                [-inf, 1.0, 2.0],
+                [-inf, -inf, -inf],
+                [nan, 1.0, 2.0],
+                [3e38, 0.0, -1.0],
+            ]
+        )
+        # Scales that cannot overflow need no guard; the stable form already
+        # matches eager on nonfinite inputs.
+        check(lambda x: F.softmax(x * 0.125, dim=-1), False)
+        check(lambda x: F.softmax(x * -0.125, dim=-1), False)
+        check(lambda x: F.softmax(x / 8.0, dim=-1), False)
+        check(bf16_softmax, False)
+        check(lambda x: F.softmax(x * 1e38, dim=-1), True)
+        check(lambda x: F.softmax(x / 1e-38, dim=-1), True)
+        check(lambda x: F.softmax(x * 0.0, dim=-1), True)
+        # float8 keeps the guard: it has no type promotion.
+        check(fp8_softmax, True, fp8_softmax_ref)
 
     def test_mutation_op_matching(self):
         def check(type, func_name, args, kwargs, expect=True):
