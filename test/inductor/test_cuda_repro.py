@@ -552,6 +552,45 @@ class CudaReproTests(TestCase):
 
             self.assertEqual(out, f(*inputs))
 
+    @skipIfXpu(msg="RuntimeError, not target, torch-xpu-ops: 2697")
+    def test_effn_attn_bias_padding_broadcast_query_dim(self):
+        bsz, num_heads, q_len, seqlen = 8, 4, 25, 67
+        q = torch.randn(
+            bsz, num_heads, q_len, 64, dtype=torch.bfloat16, device=device_type
+        )
+        k = torch.randn(
+            bsz, num_heads, seqlen, 64, dtype=torch.bfloat16, device=device_type
+        )
+        v = torch.randn(
+            bsz, num_heads, seqlen, 64, dtype=torch.bfloat16, device=device_type
+        )
+
+        def f(q, k, v, mask):
+            with sdpa_kernel(SDPBackend.EFFICIENT_ATTENTION):
+                return F.scaled_dot_product_attention(
+                    q, k, v, attn_mask=mask, dropout_p=0.0
+                )
+
+        # Query dim (-2) is broadcast (size 1); keep stride 0 instead of
+        # materializing a q_len-times larger (..., q_len, seqlen) buffer.
+        for mask_shape, dynamic, expected_shape, expected_stride in [
+            ((bsz, 1, 1, seqlen), False, "(8, 1, 1, 67)", ", 0, 0, 1)"),
+            ((bsz, num_heads, 1, seqlen), False, "(8, 4, 1, 67)", ", 0, 1)"),
+            ((bsz, 1, 1, seqlen), True, None, ", 0, 0, 1)"),
+        ]:
+            torch._dynamo.reset()
+            mask = torch.ones(mask_shape, dtype=torch.bool, device=device_type)
+            mask[..., -1] = False
+
+            out, code = run_and_get_code(
+                torch.compile(f, dynamic=dynamic), q, k, v, mask
+            )
+            fc = FileCheck().check("buf0 =")
+            if expected_shape is not None:
+                fc = fc.check_same(expected_shape)
+            fc.check_same(expected_stride).run(code[0])
+            self.assertEqual(out, f(q, k, v, mask))
+
     @unittest.skipIf(
         not PLATFORM_SUPPORTS_MEM_EFF_ATTENTION,
         "Does not support mem_eff_attention",

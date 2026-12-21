@@ -4103,14 +4103,10 @@ def sdpa_constraint(fx_node, *args, **kwargs):
                 if out_strides[i + 1] != 0:
                     stride = stride * out_size[i + 1]
 
-                # the expanded dims still need to be aligned, if they are,
-                # we can make them expanded by setting the stride equal to 0
+                # Expanded dims have stride 0, which is already aligned to ALIGNMENT.
                 if i in expanded_dims:
-                    if V.graph.sizevars.statically_known_equals(
-                        Mod(out_strides[i + 1], ALIGNMENT), 0
-                    ):
-                        out_strides[i] = 0
-                        continue
+                    out_strides[i] = 0
+                    continue
 
                 if not V.graph.sizevars.statically_known_equals(
                     Mod(stride, ALIGNMENT), 0
