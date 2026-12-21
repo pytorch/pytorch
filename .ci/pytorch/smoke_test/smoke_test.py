@@ -556,15 +556,11 @@ def smoke_test_cuda(
         torch_cudnn_runtime_version = tuple(
             [int(x) for x in torch_cudnn_version.split(".")]
         )
-        # Same rule as torch.backends.cudnn: same major, runtime at least as new.
-        if (
-            torch_cudnn_runtime_version[0] != torch_cudnn_compile_version[0]
-            or torch_cudnn_runtime_version < torch_cudnn_compile_version
-        ):
+        if torch_cudnn_runtime_version != torch_cudnn_compile_version:
             raise RuntimeError(
-                "cuDNN runtime version is not compatible with the compile version. "
+                "cuDNN runtime version doesn't match comple version. "
                 f"Loaded: {torch_cudnn_runtime_version} "
-                f"Compiled: {torch_cudnn_compile_version}"
+                f"Expected: {torch_cudnn_compile_version}"
             )
 
         check_cudnn_version(gpu_arch_ver, torch_cudnn_version)
