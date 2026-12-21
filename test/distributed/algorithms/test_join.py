@@ -145,6 +145,8 @@ class AllReducer(Joinable):
 
 
 class TestJoinCompilerSynchronization(TestCase):
+    hw_classification = HardwareClassification.GENERIC
+
     def setUp(self):
         super().setUp()
         dist.init_process_group("fake", store=FakeStore(), rank=0, world_size=1)
