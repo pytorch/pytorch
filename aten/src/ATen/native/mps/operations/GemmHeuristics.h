@@ -115,7 +115,16 @@ struct MppGemmTuning {
   int serial_k_trans_b; // shorter passes when each row of B spans K
 };
 
-const MppGemmTuning& gemm_tuning(c10::ScalarType dtype);
+struct MppGemmPolicy {
+  int64_t cores;
+  int generation; // N in apple<N>
+  const MppGemmTuning& tuning;
+
+  static MppGemmPolicy current(c10::ScalarType dtype);
+  // Use built-in tuning without querying a device or applying local overrides.
+  static TORCH_API MppGemmPolicy
+  for_device(c10::ScalarType dtype, uint32_t cores, int generation);
+};
 
 struct MppGemmShape {
   int64_t M, N, K, batch;
@@ -126,7 +135,7 @@ struct MppGemmShape {
   c10::ScalarType dtype;
 
   // K per launch when accumulating directly into C, or K for a single launch.
-  int64_t serial_k(const MppGemmTuning& tuning) const;
+  TORCH_API int64_t serial_k(const MppGemmPolicy& policy) const;
 };
 
 struct MppGemmPlan {
@@ -137,8 +146,7 @@ struct MppGemmPlan {
   int64_t threads, tgmem_bytes; // per threadgroup
 };
 
-MppGemmPlan mpp_gemm_plan(
-    const MppGemmShape& shape,
-    const MppGemmTuning& tuning);
+TORCH_API MppGemmPlan
+mpp_gemm_plan(const MppGemmShape& shape, const MppGemmPolicy& policy);
 
 } // namespace at::native::mps
