@@ -1688,7 +1688,7 @@ class TritonTemplateKernel(TritonKernel):
             if isinstance(input_node.layout, ir.FlexibleLayout):
                 # This will set a layout constraint on the template
                 self.get_stride_and_maybe_freeze_layout(input_node)
-                with patch.object(ir.FlexibleLayout, "allow_indexing", True):
+                with ir.allow_layout_analysis():
                     output_index = input_node.make_indexer()(index_symbols)
             else:
                 output_index = input_node.make_indexer()(index_symbols)
@@ -4898,6 +4898,8 @@ class AlgorithmSelectorCache(PersistentCache):
         for preprocessing_fn in self.preprocessing_fns:
             choices = preprocessing_fn(choices)
 
+        choices = [choice for choice in choices if choice.is_layout_compatible()]
+
         # Apply benchmark_with_cudagraphs to all choices
         if benchmark_with_cudagraphs:
             for choice in choices:
@@ -5097,6 +5099,14 @@ class AlgorithmSelectorCache(PersistentCache):
             best_config_future=best_config_future,
             is_collective=is_collective,
         )
+        choices = [choice for choice in choices if choice.is_layout_compatible()]
+        if not choices:
+            raise self.create_no_valid_choices(
+                name, "Input layouts changed during autotuning."
+            )
+        timings = {
+            choice: time for choice, time in timings.items() if choice in choices
+        }
         # if timings is empty, we really have no choice but to return a semi-random
         # choice. returning the first `ExternKernelCaller` is probably the safest bet
         # in this case, since it will generally be the ATen kernel. if there are no
