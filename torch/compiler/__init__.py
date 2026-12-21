@@ -442,6 +442,7 @@ def set_stance(
               eager_then_compile, this improves handling of dynamic shapes by avoiding an
               initial static compile.
 
+            Any other value raises a RuntimeError.
 
         skip_guard_eval_unsafe: A flag to run only differentiating guards.
             CAUTION - This flag is unsafe and should only be used if your setup
@@ -593,12 +594,13 @@ _STASH_OBJ_IN_TLS = torch._C._stash_obj_in_tls
 _REMOVE_OBJ_FROM_TLS = torch._C._remove_obj_from_tls
 
 # Sessions entered and not yet exited, counted across all threads. The readers
-# below short-circuit on this count so the common case of no session running
-# costs a module global load instead of a TLS probe, which the runtime overhead
-# paths measured by pr_time_benchmarks are sensitive to. A stale inherited copy
-# (e.g. an autograd worker's mid-session snapshot) is therefore visible only
-# while some session is still running. The count is raised before stashing and
-# lowered after erasing, so it can err only in the direction of probing more.
+# below, and the disable wrapper in torch/_dynamo/eval_frame.py, short-circuit
+# on this count so the common case of no session running costs a module global
+# load instead of a TLS probe, which the runtime overhead paths measured by
+# pr_time_benchmarks are sensitive to. A stale inherited copy (e.g. an autograd
+# worker's mid-session snapshot) is therefore visible only while some session is
+# still running. The count is raised before stashing and lowered after erasing,
+# so it can err only in the direction of probing more.
 _SESSIONS_ACTIVE = 0
 _SESSIONS_ACTIVE_LOCK = threading.Lock()
 

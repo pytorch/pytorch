@@ -46,7 +46,10 @@ C10_HOST_DEVICE inline float round_to_odd_float(double x) {
   // A round-to-nearest result that is inexact (false for NaN) with an even
   // last bit is stepped one ulp toward x, without branches.
   const uint32_t step = (back != x) & (x == x) & ~bits & 1u;
-  const uint32_t up = (back < 0 ? -back : back) < (x < 0 ? -x : x);
+  // |back| < |x|, as back and x have the same sign and x != 0 when step is 1.
+  // Only comparisons and conversions on double: SYCL's FP64 conversion
+  // emulation (for GPUs without FP64) rejects negation, fabs and select.
+  const uint32_t up = (back < x) == (x > 0);
   bits += step * (2 * up - 1);
   return fp32_from_bits(bits);
 #endif
