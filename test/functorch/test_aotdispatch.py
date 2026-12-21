@@ -18,7 +18,7 @@ import unittest
 import warnings
 import weakref
 from collections.abc import Callable
-from contextlib import ContextDecorator, ExitStack, nullcontext
+from contextlib import ContextDecorator, contextmanager, ExitStack, nullcontext
 from functools import partial, wraps
 from types import SimpleNamespace
 from typing import Any
@@ -57,7 +57,7 @@ from functorch.compile import (
 )
 from functorch.experimental import control_flow
 from torch._decomp import decomposition_table
-from torch._dynamo.testing import normalize_gm
+from torch._dynamo.testing import CompileCounterWithBackend, normalize_gm
 from torch._dynamo.utils import counters
 from torch._functorch import config as functorch_config
 from torch._functorch._aot_autograd.utils import (
@@ -124,6 +124,7 @@ from torch.testing._internal.common_utils import (
     parametrize,
     run_tests,
     skipIfCppFakeTensor,
+    skipIfTorchDynamo,
     TEST_MKL,
     TestCase,
     xfail_inherited_tests,
@@ -131,6 +132,7 @@ from torch.testing._internal.common_utils import (
 )
 from torch.testing._internal.custom_tensor import ConstantExtraMetadataTensor
 from torch.testing._internal.hop_db import hop_db
+from torch.testing._internal.logging_tensor import LoggingTensor
 from torch.testing._internal.optests import (
     _test_aot_autograd_forwards_backwards_helper,
     aot_autograd_check,
@@ -894,12 +896,103 @@ def _alloc_unbacked_symint(t):
 
 
 _packed_shapes: list[tuple[int, ...]] = []
+# Whether each packed tensor is a marked input.
+_packed_marked: list[bool] = []
 
 
 @torch.fx.wrap
 def _record_packed_shape(t):
     _packed_shapes.append(tuple(t.shape))
+    ctx = torch._functorch._aot_autograd.graph_compile._get_saved_tensor_hook_context()
+    meta = ctx["_node"].meta if ctx is not None else {}
+    _packed_marked.append(meta.get("saved_tensors_hooks_input", False))
     return t
+
+
+def _hooks(pack=lambda t: _record_packed_shape(t), unpack=lambda t: t, keys=("test",)):
+    hooks = torch.fx.symbolic_trace(pack), torch.fx.symbolic_trace(unpack)
+    hooks[0].meta["saved_tensors_hooks_input_keys"] = keys
+    return hooks
+
+
+@contextmanager
+def _under_hooks(hooks):
+    # Installs `hooks` with a fresh Dynamo cache, counters and recorded shapes.
+    torch._dynamo.reset()
+    counters.clear()
+    _packed_shapes.clear()
+    _packed_marked.clear()
+    try:
+        with torch.autograd.graph.saved_tensors_hooks(*hooks):
+            yield
+    finally:
+        torch._dynamo.reset()
+
+
+def _hook_counts():
+    # Saved tensors handed to the hooks as marked inputs, and marked ones kept.
+    c = counters["aot_autograd"]
+    return c["saved_tensors_hooks_input_handed"], c["saved_tensors_hooks_input_kept"]
+
+
+def _pack_storage(t):
+    # The whole storage of t, doubled, and where t is in it.
+    flat = t.as_strided((t.untyped_storage().nbytes() // t.element_size(),), (1,), 0)
+    return flat * 2, t.size(), t.stride(), t.storage_offset()
+
+
+def _unpack_storage(packed):
+    flat, size, stride, offset = packed
+    return (flat * 0.5).as_strided(size, stride, offset)
+
+
+def _offset_moving_pack(x):
+    # Records x and returns its values at storage offset 1.
+    return torch.cat((x.new_zeros(1), _record_packed_shape(x).flatten()))[1:].view_as(x)
+
+
+@torch.fx.wrap
+def _as_two_tensor(t):
+    return TwoTensor(t, t)
+
+
+@torch.fx.wrap
+def _as_logging_tensor(t):
+    # A wrapper subclass without __tensor_flatten__.
+    return LoggingTensor(t)
+
+
+def _free_storage(x):
+    x.untyped_storage().resize_(0)
+    return x.new_zeros(())
+
+
+# Defined once: redefining an op per test lets a stale Library's finalizer
+# drop it from torch.library._defs, depending on when gc runs.
+@torch.library.custom_op("test::effectful_marked_input", mutates_args=())
+def _effectful_marked_input(x: torch.Tensor) -> None:
+    pass
+
+
+# Its backward zeroes `x1` in place.
+@torch.library.custom_op("test::marked_bw_mutation", mutates_args=())
+def _marked_bw_mutation(x: torch.Tensor, x1: torch.Tensor) -> torch.Tensor:
+    return x.clone()
+
+
+def _zero_x1_backward(ctx, grad):
+    with torch.no_grad():
+        ctx.x1.zero_()
+    return grad * 2, None
+
+
+def _stash_x1(ctx, inputs, output):
+    ctx.x1 = inputs[1]
+
+
+_effectful_marked_input.register_fake(lambda x: None)
+_marked_bw_mutation.register_fake(lambda x, x1: torch.empty_like(x))
+_marked_bw_mutation.register_autograd(_zero_x1_backward, setup_context=_stash_x1)
 
 
 # `type(c) is`, not isinstance: immutable_list / immutable_dict subclass
@@ -1294,6 +1387,24 @@ class _TestAOTAutogradBase(AOTTestCase):
                 )
 
         return fw_graph_cell[0]
+
+    def _run_with_hooks(self, hooks, fn, *args, backend="aot_eager", backward=True):
+        # Compiles and runs `fn`, and by default its backward, under `hooks`.
+        with _under_hooks(hooks):
+            out = torch.compile(fn, backend=backend, fullgraph=True)(*args)
+            if backward:
+                out.backward()
+        return _hook_counts()
+
+    def _run_marked(self, hooks, fn, x, *args, backend="aot_eager"):
+        # Marks `x`, then runs `_run_with_hooks` and compares with eager.
+        ref = copy.deepcopy((x, *args))
+        fn(*ref).backward()
+        torch._dynamo.mark_saved_tensors_hooks_input(x, "test")
+        counts = self._run_with_hooks(hooks, fn, x, *args, backend=backend)
+        for t, t_ref in zip((x, *args), ref):
+            self.assertEqual((t, t.grad), (t_ref, t_ref.grad))
+        return counts
 
 
 class TestAOTAutograd(_TestAOTAutogradBase):
@@ -6250,6 +6361,563 @@ def forward(self, tangents_1):
         self.assertTrue(_uses_streams(graph(stream=1)))
         self.assertTrue(_uses_streams(graph(sync=True)))
 
+    @skipIfTorchDynamo("compiles the function under test itself")
+    @parametrize(
+        "claims,first_marked,dim_marked",
+        [(False, True, False)]
+        + [(True, first, dim) for first in (False, True) for dim in (False, True)],
+    )
+    def test_saved_tensors_hooks_mark_change_recompiles(
+        self, claims, first_marked, dim_marked
+    ):
+        # While the hooks claim keys, a graph traced for one mark is not reused
+        # for another mark, none, or a slice that does not own its storage, also
+        # for a tensor with a dimension marking, and a seen mark reuses its
+        # graph. Only a claimed mark of an input that owns its storage is
+        # recorded on the graph input. Hooks that claim no keys ignore the mark,
+        # so it adds no guard.
+        cnt = CompileCounterWithBackend("aot_eager")
+        fn = torch.compile(lambda x, w: (x * w).sum(), backend=cnt)
+        w = torch.randn(4, 3, requires_grad=True)
+        marks = ["test", None] if first_marked else [None, "test"]
+        inputs = [(mark, torch.randn(4, 3)) for mark in marks + ["other", "test", None]]
+        inputs.append(("test", torch.randn(8, 3)[:4]))
+        counts = []
+        with _under_hooks(_hooks(keys=("test",) if claims else ())):
+            for mark, x in inputs:
+                x.requires_grad_()
+                if dim_marked:
+                    torch._dynamo.maybe_mark_dynamic(x, 0)
+                if mark is not None:
+                    torch._dynamo.decorators.mark_saved_tensors_hooks_input(x, mark)
+                fn(x, w).backward()
+                counts.append(cnt.frame_count)
+        self.assertEqual(counts, [1, 2, 3, 3, 3, 4] if claims else [1] * 6)
+        attr = "_dynamo_saved_tensors_hooks_input"
+        recorded = [
+            (i, mark)
+            for i, gm in enumerate(cnt.graphs)
+            for n in gm.graph.find_nodes(op="placeholder")
+            if (mark := n.meta.get("tensor_dict", {}).get(attr))
+        ]
+        self.assertEqual(recorded, [(marks.index("test"), "test")] if claims else [])
+
+    @skipIfTorchDynamo("Dynamo cannot trace mark_saved_tensors_hooks_input")
+    def test_mark_saved_tensors_hooks_input_validates_arguments(self):
+        mark = torch._dynamo.decorators.mark_saved_tensors_hooks_input
+        x = torch.randn(2)
+        with self.assertRaisesRegex(TypeError, "expects a tensor"):
+            mark([1.0], "test")
+        for key in (None, 1):
+            with self.assertRaisesRegex(TypeError, "key must be a string"):
+                mark(x, key)
+        with self.assertRaisesRegex(ValueError, "non-empty string"):
+            mark(x, "")
+        self.assertFalse(hasattr(x, "_dynamo_saved_tensors_hooks_input"))
+        mark(x, "test")
+        mark(x, key="test")
+        with self.assertRaisesRegex(ValueError, "already marked with key 'test'"):
+            mark(x, "other")
+        self.assertEqual(x._dynamo_saved_tensors_hooks_input, "test")
+        with self.assertRaisesRegex(TypeError, "positional-only"):
+            mark(t=x, key="test")
+
+    @skipIfTorchDynamo("compiles the function under test itself")
+    def test_saved_tensors_hooks_input_keys(self):
+        # A pack hook's first valid claims are used from then on, also when the
+        # hook object is not hashable. Malformed claims are the user's mistake,
+        # also without marks.
+        from torch._functorch._aot_autograd.utils import saved_tensors_hooks_input_keys
+
+        class Unhashable(torch.fx.GraphModule):
+            __hash__ = None
+
+        pack = _hooks()[0]
+        pack = Unhashable(pack, pack.graph)
+        for keys in (["a", "b"], ()):
+            pack.meta["saved_tensors_hooks_input_keys"] = keys
+            self.assertEqual(saved_tensors_hooks_input_keys(pack), {"a", "b"})
+        fn = torch.compile(lambda x: x.sum(), backend="aot_eager", fullgraph=True)
+        for keys in ("k", ("k", 1), ("k", "")):
+            with (
+                _under_hooks(_hooks(keys=keys)),
+                self.assertRaisesRegex(
+                    torch._dynamo.exc.UserError, "frozenset of non-empty strings"
+                ) as caught,
+            ):
+                fn(torch.randn(3))
+            invalid_input = torch._dynamo.exc.UserErrorType.INVALID_INPUT
+            self.assertEqual(caught.exception.error_type, invalid_input)
+
+    @skipIfTorchDynamo("compiles the function under test itself")
+    def test_saved_tensors_hooks_subclass_marks(self):
+        # Dynamo neither reads nor guards on the mark of a subclass input, whose
+        # attribute reads could run its code.
+        reads = []
+
+        class Param(torch.nn.Parameter):
+            def __getattr__(self, name):
+                if name == "_dynamo_saved_tensors_hooks_input":
+                    reads.append(name)
+                raise AttributeError(name)
+
+        def fn(tt, p, w):
+            tt.size()
+            return (p * w).sum()
+
+        cnt = CompileCounterWithBackend("aot_eager")
+        compiled = torch.compile(fn, backend=cnt, fullgraph=True)
+        p = Param(torch.randn(4, 3), requires_grad=False)
+        w = torch.randn(4, 3, requires_grad=True)
+        marked = TwoTensor(torch.randn(4, 3), torch.randn(4, 3))
+        torch._dynamo.decorators.mark_saved_tensors_hooks_input(marked, "test")
+        with _under_hooks(_hooks()):
+            for tt in (marked, TwoTensor(torch.randn(4, 3), torch.randn(4, 3))):
+                compiled(tt, p, w).backward()
+        self.assertEqual((reads, cnt.frame_count), ([], 1))
+
+    def test_owns_storage(self):
+        # The guard's fast path for plain contiguous tensors gives the general
+        # check's answer, also under a mode that answers storage queries as it
+        # likes. A subclass can too, so it never owns its storage for the hooks.
+        from torch._functorch._aot_autograd import utils
+        from torch.overrides import TorchFunctionMode
+
+        class Subclass(torch.Tensor):
+            pass
+
+        class ClaimsToOwn(TorchFunctionMode):
+            # The second half of a 24-element storage, seen through this mode,
+            # starts at its beginning and spans all of it.
+            def __torch_function__(self, func, types, args=(), kwargs=None):
+                if func is torch.Tensor.storage_offset:
+                    return 0
+                if func is torch.Tensor.element_size:
+                    return 8
+                return func(*args, **(kwargs or {}))
+
+        b, x = torch.randn(24), torch.randn(4, 3)
+        nhwc = torch.randn(2, 3, 4, 5).contiguous(memory_format=torch.channels_last)
+        owning = [b.view(4, 6), b.view(4, 6).t(), b.as_strided((1, 24), (7, 1)), nhwc]
+        owning += [torch.empty(0, 3), torch.tensor(1.0), torch.nn.Parameter(x), x]
+        owning += [torch.nn.Parameter(torch.randn(4, 3))]
+        owning += [torch.randn(4, 3, dtype=torch.complex64).conj()]
+        not_owning = [b[:12].view(3, 4), b[12:].view(3, 4), b.view(4, 6)[:, :3]]
+        not_owning += [b.view(4, 6)[::2], b.as_strided((4, 6), (5, 1)), b[24:]]
+        not_owning += [b[:1].view(1, 1).expand(3, 4), b.as_strided((3, 3), (1, 1))]
+        not_owning += [torch.randn(3)[:0], torch.randn(4, 3).to_sparse()]
+        not_owning += [x.as_subclass(Subclass), torch.randn(24)[12:].view(4, 3)]
+        expected = [True] * len(owning) + [False] * len(not_owning)
+        for mode in (nullcontext(), ClaimsToOwn()):
+            with mode:
+                fast = [utils.owns_storage(t) for t in owning + not_owning]
+                general = [utils._owns_storage_general(t) for t in owning + not_owning]
+            self.assertEqual((fast, general), (expected, expected))
+
+    def test_owns_storage_symbolic_cpp_fake(self):
+        # A C++ fake has type Tensor; with symbolic sizes or offsets it answers
+        # a bool, as the general check does, not a SymBool or an error on an
+        # unbacked offset.
+        from torch._functorch._aot_autograd import utils
+        from torch._subclasses.fake_tensor import CppFakeTensorMode
+        from torch.fx.experimental.symbolic_shapes import (
+            DimDynamic,
+            StatelessSymbolicContext,
+        )
+
+        shape_env = ShapeEnv()
+        mode = CppFakeTensorMode(shape_env=shape_env)
+        dynamic = StatelessSymbolicContext(dynamic_sizes=[DimDynamic.DYNAMIC] * 2)
+        x = mode.from_tensor(torch.randn(4, 3), symbolic_context=dynamic)
+        offset = shape_env.create_unbacked_symint()
+        with mode:
+            at_offset = x.flatten().as_strided((2,), (1,), offset)
+        owns = [utils.owns_storage(t) for t in (x, x[1:], at_offset)]
+        self.assertEqual([type(o) for o in owns], [bool] * 3)
+        self.assertEqual(owns, [True, False, False])
+
+    @skipIfTorchDynamo("compiles the function under test itself")
+    @parametrize("with_effect", [False, True])
+    @torch._functorch.config.patch(saved_tensors_hooks_filtering_mode="donated")
+    def test_saved_tensors_hooks_marked_input(self, with_effect):
+        # In "donated" mode the hooks see saved intermediates (without the
+        # effect, the (3,) exp output) but no inputs, unless one is marked: then
+        # they also see it, flagged, though the subclass input before it and the
+        # effect token shift its placeholder. With the effect they also see `y`,
+        # an unmarked input. That comes from a pre-existing effect-token offset
+        # that this test observes, not from intended behavior:
+        # `maybe_inline_graph_saved_tensors_hooks` slices the saved tensors with
+        # `num_inner_fwd_outputs`, which counts effect tokens, while
+        # `collect_bw_donated_buffer_idxs` uses `num_forward`, which does not,
+        # so with `unlift_effect_tokens=False` the forward's loss output lands
+        # in the donated slice.
+        from torch._higher_order_ops.effects import _register_effectful_op
+        from torch._library.effects import EffectType
+
+        defined = torch._dynamo.decorators.mark_saved_tensors_hooks_input
+        self.assertIs(torch._dynamo.mark_saved_tensors_hooks_input, defined)
+
+        def fn(w, x, y):
+            if with_effect:
+                _effectful_marked_input(y)
+            out = (w * 2).sum() + x.sin().sum() + y.cos().sum()
+            return out if with_effect else out + y.sum(0).exp().sum()
+
+        handle = _register_effectful_op(_effectful_marked_input, EffectType.ORDERED)
+        try:
+            for mark in (False, True):
+                w = TwoTensor(torch.randn(3), torch.randn(3)).requires_grad_()
+                x = torch.randn(4, 3, requires_grad=True)
+                y = torch.randn(5, 3, requires_grad=True)
+                if mark:
+                    torch._dynamo.mark_saved_tensors_hooks_input(x, "test")
+                handed, _ = self._run_with_hooks(_hooks(), fn, w, x, y)
+                y_ = y.detach()
+                y_grad = -y_.sin() + (0 if with_effect else y_.sum(0).exp())
+                expected = (int(mark), x.detach().cos(), y_grad)
+                self.assertEqual((handed, x.grad, y.grad), expected)
+                packed = list(zip(_packed_shapes, _packed_marked))
+                self.assertEqual((3,) in _packed_shapes, not with_effect)
+                self.assertEqual(_packed_shapes.count((4, 3)), int(mark))
+                self.assertEqual(((4, 3), True) in packed, mark)
+                if mark and not with_effect:
+                    self.assertNotIn((5, 3), _packed_shapes)
+        finally:
+            handle.destroy()
+
+    @skipIfTorchDynamo("compiles the function under test itself")
+    @torch._functorch.config.patch(saved_tensors_hooks_filtering_mode="donated")
+    def test_saved_tensors_hooks_marked_input_saved_as_view(self):
+        # Only the marked input itself is handed, not a view of it, such as the
+        # transpose mm saves.
+        x, w = torch.randn(4, 3), torch.randn(3, 2, requires_grad=True)
+        counts = self._run_marked(_hooks(), lambda x, w: (x @ w).sum(), x, w)
+        self.assertEqual(counts, (0, 0))
+
+    @skipIfTorchDynamo("compiles the function under test itself")
+    @parametrize("hooks", ["rebuild_storage", "move_offset"])
+    @parametrize("op", ["as_strided", "mincut", "scatter", "view_as_real"])
+    @torch._functorch.config.patch(saved_tensors_hooks_filtering_mode="donated")
+    def test_saved_tensors_hooks_marked_input_storage_reads(self, op, hooks):
+        # Backward reads the marked input `x` through its storage offset (a
+        # view at an offset, recomputed under a checkpoint or by min-cut) or its
+        # conjugate bit. Hooks that rebuild `x`'s storage with its layout are
+        # handed `x`; hooks that move its storage offset are not.
+        def scatter_view(x):
+            # slice_scatter's output keeps x's storage offset.
+            s = torch.slice_scatter(x, x.new_zeros(1, 3), 0, 3, 4)
+            return torch.as_strided_copy(s, (2, 2), (3, 1), x.storage_offset() + 1)
+
+        views = {
+            "as_strided": lambda x: x.as_strided(
+                (2, 2), (3, 1), x.storage_offset() + 1
+            ),
+            "scatter": scatter_view,
+            "view_as_real": torch.view_as_real,
+        }
+
+        def fn(x, v, w):
+            if op == "mincut":
+                return (x * v).sum() + (views["as_strided"](x) * w).sum()
+            out = torch.utils.checkpoint.checkpoint(
+                lambda x, w: (views[op](x) * w).sum(), x, w, use_reentrant=False
+            )
+            return (x * v).real.sum() + out
+
+        if op == "view_as_real":
+            x, w = torch.randn(4, dtype=torch.complex64), torch.randn(4, 2)
+        else:
+            x, w = torch.arange(12.0).view(4, 3), torch.randn(2, 2)
+        v, w = torch.randn_like(x).requires_grad_(), w.requires_grad_()
+        backend = "aot_eager" if op == "mincut" else "aot_eager_default_partitioner"
+        hook_fns = {
+            "rebuild_storage": (_pack_storage, _unpack_storage),
+            "move_offset": (_offset_moving_pack,),
+        }[hooks]
+        handed, _ = self._run_marked(_hooks(*hook_fns), fn, x, v, w, backend=backend)
+        self.assertEqual(handed > 0, hooks == "rebuild_storage")
+
+    @skipIfTorchDynamo("compiles the function under test itself")
+    @torch._functorch.config.patch(
+        saved_tensors_hooks_filtering_mode="donated", enable_autograd_cache=False
+    )
+    @torch._inductor.config.patch(fx_graph_cache=False)
+    def test_saved_tensors_hooks_marked_input_inductor(self):
+        # Under Inductor, hooks that rebuild the storage get the marked input
+        # when backward recomputes a view at an offset.
+        def view_mul(x, w):
+            return (x.as_strided((2, 2), (3, 1), x.storage_offset() + 1) * w[:2]).sum()
+
+        def fn(x, w):
+            return torch.utils.checkpoint.checkpoint(
+                view_mul, x, w, use_reentrant=False
+            )
+
+        x, w = torch.arange(36.0).view(12, 3), torch.randn(3, 2, requires_grad=True)
+        hooks = _hooks(_pack_storage, _unpack_storage)
+        handed, _ = self._run_marked(hooks, fn, x, w, backend="inductor")
+        self.assertGreater(handed, 0)
+
+    @skipIfTorchDynamo("compiles the function under test itself")
+    @torch._functorch.config.patch(saved_tensors_hooks_filtering_mode="donated")
+    def test_saved_tensors_hooks_claimed_keys(self):
+        # A marked input is handed only if both the hooks Dynamo traces under
+        # and those a backend inlines in their place claim its key. A backend's
+        # malformed claims fail only when Dynamo passes a mark on.
+        from torch._dynamo.backends.registry import lookup_backend
+
+        def backend_with(keys):
+            def backend(gm, inputs):
+                with torch.autograd.graph.saved_tensors_hooks(*_hooks(keys=keys)):
+                    return lookup_backend("aot_eager")(gm, inputs)
+
+            return backend
+
+        def mul(x, w):
+            return (x * w).sum()
+
+        cases = [("other", None, 0), ("test", None, 1), ("test", ("other",), 0)]
+        cases += [("other", ("test",), 0), ("test", ("test",), 1), ("other", "k", 0)]
+        for key, inner, n in cases:
+            backend = "aot_eager" if inner is None else backend_with(inner)
+            x, w = torch.randn(4, 3), torch.randn(4, 3, requires_grad=True)
+            counts = self._run_marked(_hooks(keys=(key,)), mul, x, w, backend=backend)
+            self.assertEqual(counts, (n, 0))
+        with self.assertRaises(torch._dynamo.exc.BackendCompilerFailed) as caught:
+            self._run_marked(_hooks(), mul, x, w, backend=backend_with("k"))
+        inner = caught.exception.inner_exception
+        self.assertIsInstance(inner, torch._dynamo.exc.UserError)
+        invalid_input = torch._dynamo.exc.UserErrorType.INVALID_INPUT
+        self.assertEqual(inner.error_type, invalid_input)
+
+    @skipIfTorchDynamo("compiles the function under test itself")
+    @parametrize("case", ["offset", "not_then_owning"])
+    @torch._functorch.config.patch(saved_tensors_hooks_filtering_mode="donated")
+    def test_saved_tensors_hooks_marked_input_not_owning_storage(self, case):
+        # A marked input that does not densely fill its storage is not handed
+        # (Dynamo decides; nothing is kept), and the graph compiled for it is not
+        # reused for an input that owns its storage, which is handed.
+        owning = torch.arange(12.0).view(4, 3)
+        offset = torch.arange(15.0)[3:].view(4, 3)
+        larger = torch.arange(24.0)[:12].view(4, 3)
+        inputs, expected, frames = {
+            "offset": ([offset], [(0, 0)], 1),
+            "not_then_owning": ([larger, owning], [(0, 0), (1, 0)], 2),
+        }[case]
+        cnt = CompileCounterWithBackend("aot_eager")
+        fn = torch.compile(lambda x, w: (x * w).sum(), backend=cnt, fullgraph=True)
+        counts = []
+        with _under_hooks(_hooks(lambda t: t * 2, lambda t: t * 0.5)):
+            for x in inputs:
+                torch._dynamo.mark_saved_tensors_hooks_input(x, "test")
+                w = torch.randn(4, 3, requires_grad=True)
+                counters.clear()
+                fn(x, w).backward()
+                self.assertEqual(w.grad, x)
+                counts.append(_hook_counts())
+        self.assertEqual((counts, cnt.frame_count), (expected, frames))
+
+    @skipIfTorchDynamo("compiles the function under test itself")
+    @torch._functorch.config.patch(saved_tensors_hooks_filtering_mode="donated")
+    def test_saved_tensors_hooks_marked_input_dynamic_shapes(self):
+        # A marked input with a dynamic size is handed to hooks that rebuild its
+        # storage, whose size is then symbolic too.
+        x, w = torch.randn(4, 3), torch.randn(3, requires_grad=True)
+        torch._dynamo.mark_dynamic(x, 0)
+        hooks = _hooks(_pack_storage, _unpack_storage)
+        counts = self._run_marked(hooks, lambda x, w: (x * w).sum(), x, w)
+        self.assertEqual(counts, (1, 0))
+
+    @skipIfTorchDynamo("compiles the function under test itself")
+    @parametrize(
+        "mutation",
+        [
+            "none",
+            "y",
+            "resize",
+            "resize_y",
+            "in_cond",
+            "in_region",
+            "transpose_",
+            "set_data",
+            "bw",
+        ],
+    )
+    @torch._functorch.config.patch(saved_tensors_hooks_filtering_mode="donated")
+    def test_saved_tensors_hooks_marked_input_mutated(self, mutation):
+        # The marked input `x` is not handed when the forward frees its storage
+        # (Inductor's resize_storage_bytes_, not marked as a write) or any
+        # input's (which could share x's storage at runtime), frees any
+        # storage inside torch.cond or a nested compile region (called twice, so
+        # that Dynamo keeps it as a subgraph), transposes `x` in place (applied
+        # after the graph) or points another input at its storage (`y.data =
+        # x`), or when backward writes in place at all (with a `copy_` into
+        # `y`). Without a mutation, or with one of only `y` in the forward, it
+        # is. Only the forward runs.
+        region = torch.compiler.nested_compile_region(_free_storage)
+
+        def fn(x, w, y):
+            if mutation == "transpose_":
+                with torch.no_grad():
+                    # The op itself: Dynamo rejects `x.transpose_` on an input.
+                    torch.ops.aten.transpose_(x, 0, 1)
+            out = (x * w).sum()
+            if mutation == "in_cond":
+                out = out + torch.cond(x.sum() > 0, _free_storage, _free_storage, (x,))
+            elif mutation == "in_region":
+                out = out + region(y) + region(x)
+            elif mutation == "bw":
+                out = out + _marked_bw_mutation(w, y).sum()
+            with torch.no_grad():
+                if mutation == "y":
+                    y.add_(1)
+                elif mutation == "resize":
+                    x.untyped_storage().resize_(0)
+                elif mutation == "resize_y":
+                    y.untyped_storage().resize_(0)
+                elif mutation == "set_data":
+                    y.data = x
+            return out
+
+        x = torch.arange(12.0).view(4, 3)
+        shape = (3, 4) if mutation == "transpose_" else (4, 3)
+        w, y = torch.randn(shape, requires_grad=True), torch.zeros(4, 3)
+        torch._dynamo.mark_saved_tensors_hooks_input(x, "test")
+        counts = self._run_with_hooks(_hooks(), fn, x, w, y, backward=False)
+        expected = (1, [True]) if mutation in ("none", "y") else (0, [])
+        self.assertEqual((counts[0], _packed_marked, x.shape[0]), (*expected, shape[0]))
+
+    def test_saved_tensors_hooks_shallow_copy_data_changes_metadata(self):
+        # `y.data = x` (shallow_copy_data_) is not tagged as an in-place view
+        # op, but changes y's metadata in place, also in a higher-order op's
+        # subgraph.
+        from torch._functorch._aot_autograd.graph_compile import _changes_metadata
+
+        graph = torch.fx.Graph()
+        y, x = graph.placeholder("y"), graph.placeholder("x")
+        graph.call_function(torch.ops.aten.shallow_copy_data_.default, (y, x))
+        graph.output(y)
+        gm = torch.fx.GraphModule(torch.nn.Module(), graph)
+        self.assertTrue(_changes_metadata(gm))
+        outer = torch.fx.Graph()
+        p, y = outer.placeholder("p"), outer.placeholder("y")
+        x, sub = outer.placeholder("x"), outer.get_attr("sub")
+        outer.call_function(torch.ops.higher_order.cond, (p, sub, sub, (y, x)))
+        outer.output(y)
+        self.assertTrue(_changes_metadata(torch.fx.GraphModule({"sub": gm}, outer)))
+
+    @skipIfTorchDynamo("compiles the function under test itself")
+    @parametrize("unpack", ["sparse", "subclass", "untraceable", "none", "dtype"])
+    @torch._functorch.config.patch(saved_tensors_hooks_filtering_mode="donated")
+    def test_saved_tensors_hooks_marked_input_unpack_not_plain(self, unpack):
+        # An unpack hook that does not return one plain strided tensor (also a
+        # subclass make_fx lifts as a constant), or returns one of another
+        # dtype, cannot restore the marked input, which is then kept as is.
+        unpack_fn = {
+            "sparse": lambda t: t.to_sparse(),
+            "subclass": lambda t: _as_two_tensor(t),
+            "untraceable": lambda t: _as_logging_tensor(t),
+            "none": lambda t: None,
+            # Same element size, so only the dtype differs.
+            "dtype": lambda t: t.view(torch.int32),
+        }[unpack]
+        hooks = _hooks(lambda t: t * 2, unpack_fn)
+        x, w = torch.randn(4, 3), torch.randn(4, 3, requires_grad=True)
+        counts = self._run_marked(hooks, lambda x, w: (x * w).sum(), x, w)
+        self.assertEqual(counts, (0, 1))
+
+    @skipIfTorchDynamo("compiles the function under test itself")
+    @torch._functorch.config.patch(saved_tensors_hooks_filtering_mode="all")
+    def test_saved_tensors_hooks_marked_input_layout_change_in_all_mode(self):
+        # Hooks that see every saved tensor and move the marked input's storage
+        # offset are not handed it as marked: the pack hook is traced once
+        # flagged, then again for it as an ordinary saved tensor.
+        x, w = torch.randn(4, 3), torch.randn(4, 3, requires_grad=True)
+        hooks = _hooks(_offset_moving_pack)
+        counts = self._run_marked(hooks, lambda x, w: (x * w).sum(), x, w)
+        packed = list(zip(_packed_shapes, _packed_marked))
+        self.assertEqual((counts, packed), ((0, 1), [((4, 3), True), ((4, 3), False)]))
+
+    @skipIfTorchDynamo("compiles the function under test itself")
+    @parametrize("aliased_first", [False, True])
+    @torch._functorch.config.patch(saved_tensors_hooks_filtering_mode="donated")
+    def test_saved_tensors_hooks_marked_input_aliased_by_unmarked_input(
+        self, aliased_first
+    ):
+        # Only the marked input is handed, not an unmarked input that shares its
+        # storage, whether or not the input that the graph was compiled for did.
+        # One graph serves both calls.
+        def fn(x, z, w, v):
+            return (x * w).sum() + (z * v).sum()
+
+        x = torch.randn(4, 3)
+        torch._dynamo.mark_saved_tensors_hooks_input(x, "test")
+        cnt = CompileCounterWithBackend("aot_eager")
+        compiled = torch.compile(fn, backend=cnt, fullgraph=True)
+        with _under_hooks(_hooks(lambda t: t * 2, lambda t: t)):
+            for aliased in (aliased_first, not aliased_first):
+                w = torch.ones(4, 3, requires_grad=True)
+                v = torch.ones(4, 3, requires_grad=True)
+                z = x.view_as(x) if aliased else torch.randn(4, 3)
+                compiled(x, z, w, v).backward()
+                self.assertEqual((w.grad, v.grad), (2 * x, z))
+            self.assertEqual((cnt.frame_count, _hook_counts()), (1, (1, 0)))
+
+    @skipIfTorchDynamo("compiles the function under test itself")
+    @parametrize(
+        "case",
+        ["none", "cond", "saves", "stashes", "in_cond", "in_region", "allow_in_graph"],
+    )
+    @torch._functorch.config.patch(
+        saved_tensors_hooks_filtering_mode="donated", enable_autograd_cache=False
+    )
+    def test_saved_tensors_hooks_marked_input_autograd_function(self, case):
+        # The marked input `y`, which `y * w` saves, is not handed when an
+        # autograd.Function traced by Dynamo saves or stashes any tensor, also
+        # inside torch.cond or a nested compile region, since its backward may
+        # read it live, nor when the graph calls a Function that Dynamo does not
+        # trace. A torch.cond whose branches run no Function does not prevent it.
+        class Saves(torch.autograd.Function):
+            @staticmethod
+            def forward(ctx, x, t):
+                if case == "stashes":
+                    ctx.t = t
+                else:
+                    ctx.save_for_backward(t)
+                return x * t
+
+            @staticmethod
+            def backward(ctx, grad):
+                t = ctx.t if case == "stashes" else ctx.saved_tensors[0]
+                return grad * t, None
+
+        @torch.compiler.nested_compile_region
+        def region(x, t):
+            return Saves.apply(x, t)
+
+        if case == "allow_in_graph":
+            torch._dynamo.allow_in_graph(Saves)
+
+        def fn(y, x, z, w):
+            if case == "none":
+                out = x * z
+            elif case == "cond":
+                branches = (lambda x, t: x * t, lambda x, t: x + t)
+                out = torch.cond(x.sum() > 0, *branches, (x, z))
+            elif case == "in_cond":
+                out = torch.cond(x.sum() > 0, Saves.apply, lambda x, t: x * t, (x, z))
+            elif case == "in_region":
+                out = region(x, z) + region(x, z)
+            else:
+                out = Saves.apply(x, z)
+            return (y * w).sum() + out.sum()
+
+        x, w = torch.ones(3, requires_grad=True), torch.ones(3, requires_grad=True)
+        y, z = torch.arange(3.0), torch.ones(3)
+        hooks = _hooks(lambda t: t.clone(), lambda t: t)
+        counts = self._run_marked(hooks, fn, y, x, z, w)
+        self.assertEqual(counts, (int(case in ("none", "cond")), 0))
+
     @skipIfCppFakeTensor("no nested tensor support")
     def test_mark_activations_dynamic_with_nested(self):
         # The flattened tensors of the nested tensor aren't
@@ -6557,6 +7225,29 @@ class TestAOTAutogradDevice(_TestAOTAutogradBase):
             out, grad = self._compile_autocast(device, forward_autocast=False)
             self.assertEqual(out, torch.zeros_like(out))
             self.assertEqual(grad, torch.ones_like(grad))
+
+    @onlyAccelerator
+    @skipIfTorchDynamo("compiles the function under test itself")
+    @parametrize("backend", ["aot_eager", "aot_eager_default_partitioner", "inductor"])
+    @torch._functorch.config.patch(
+        saved_tensors_hooks_filtering_mode="donated", enable_autograd_cache=False
+    )
+    @torch._inductor.config.patch(fx_graph_cache=False)
+    def test_saved_tensors_hooks_marked_input_with_rng_state(self, device, backend):
+        # A dropout recomputed in backward adds RNG state inputs after the
+        # user inputs on accelerators; the marked input is still handed.
+        def dropout(w):
+            return F.dropout(w * 2, p=0.5, training=True).sum()
+
+        def fn(x, w):
+            ckpt = torch.utils.checkpoint.checkpoint(dropout, w, use_reentrant=False)
+            return (x * w).sum() + ckpt
+
+        x = torch.randn(4, 3, device=device)
+        w = torch.randn(4, 3, device=device, requires_grad=True)
+        torch._dynamo.mark_saved_tensors_hooks_input(x, "test")
+        handed, _ = self._run_with_hooks(_hooks(), fn, x, w, backend=backend)
+        self.assertEqual(handed, 1)
 
     @onlyAccelerator
     def test_mem_leak_from_save_for_bw(self, device):

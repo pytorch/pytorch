@@ -474,6 +474,9 @@ _sync_cache_decision_cross_ranks = False
 # "no_static" - applied to all saved but not "static"
 # (this includes parameters and user marked as static)
 # "all" - no filtering, everything saved for backward.
+# In every mode, hooks that claim a key are also handed graph inputs marked
+# with it that are saved as themselves, unless a bail-out in the docstring of
+# torch._dynamo.mark_saved_tensors_hooks_input applies.
 saved_tensors_hooks_filtering_mode = "donated"
 
 

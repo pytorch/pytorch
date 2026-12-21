@@ -38,6 +38,7 @@ from .decorators import (
     graph_break,
     is_dynamo_disable_recursive,
     mark_dynamic,
+    mark_saved_tensors_hooks_input,
     mark_static,
     mark_static_address,
     maybe_mark_dynamic,

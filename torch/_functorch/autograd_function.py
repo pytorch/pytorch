@@ -843,6 +843,10 @@ class AutogradFunctionApply(HigherOrderOperator):
                     if idx not in saved_for_backward_idx:
                         for proxy in _get_proxies(t):
                             proxy.node.meta["saved_tensor_with_no_vc_check"] = True
+                    # Every tensor backward reads from forward (see
+                    # torch._dynamo.mark_saved_tensors_hooks_input).
+                    for proxy in _get_proxies(t):
+                        proxy.node.meta["autograd_function_saved_tensor"] = True
 
                 return output
 

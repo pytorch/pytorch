@@ -1226,6 +1226,11 @@ class CacheableAOTConfig:
     # this is always false outside of export.
     pre_dispatch: bool = False
     precompile_backend_id: str | None = None
+    # User-argument positions (not offset by lifted params) of marked inputs
+    # whose key the inlined saved tensors hooks claim, empty if the graph calls
+    # an allow_in_graph autograd.Function; the other bail-outs happen later in
+    # graph_compile.
+    saved_tensors_hooks_input_indices: list[int] | None = None
 
     def __post_init__(self) -> None:
         if self.pre_dispatch and not self.is_export:
@@ -1271,6 +1276,11 @@ class AOTConfig:
     # This mode is used to track torch_fn metadata but can interfere with
     # certain tracing scenarios.
     _disable_torch_fn_metadata_mode: bool = False
+    # User-argument positions (not offset by lifted params) of marked inputs
+    # whose key the inlined saved tensors hooks claim, empty if the graph calls
+    # an allow_in_graph autograd.Function; the other bail-outs happen later in
+    # graph_compile.
+    saved_tensors_hooks_input_indices: list[int] | None = None
 
     def to_cacheable(self) -> CacheableAOTConfig:
         return CacheableAOTConfig(
@@ -1282,6 +1292,7 @@ class AOTConfig:
             dynamic_shapes=self.dynamic_shapes,
             aot_autograd_arg_pos_to_source=self.aot_autograd_arg_pos_to_source,
             static_input_indices=self.static_input_indices,
+            saved_tensors_hooks_input_indices=self.saved_tensors_hooks_input_indices,
             enable_log=self.enable_log,
             pre_dispatch=self.pre_dispatch,
             precompile_backend_id=self.precompile_backend_id,
