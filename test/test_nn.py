@@ -8879,6 +8879,12 @@ class TestNNDeviceType(NNTestCase):
             inp = torch.randn(1, 1, 3, 3, 3, device=device)
             torch.ops.aten.reflection_pad3d(inp, (1, 1, 1, 1, 1, 1, 1))
 
+        # Only a direct call of the backward op can pass a pad that the forward rejects.
+        with self.assertRaisesRegex(RuntimeError, 'Padding size should be less than the corresponding input dimension'):
+            inp = torch.randn(1, 1, 3, 3, 3, device=device)
+            grad_output = torch.randn(1, 1, 3, 3, 9, device=device)
+            torch.ops.aten.reflection_pad3d_backward(grad_output, inp, (3, 3, 0, 0, 0, 0))
+
     @parametrize_test("mode,pad", (("reflect", 1024), ("replicate", 1)))
     @parametrize_test("ndim", (1, 2, 3))
     @parametrize_test("length", (65537, 95520, 200000))
