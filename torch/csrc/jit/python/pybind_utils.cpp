@@ -33,6 +33,12 @@ ToIValueAllowNumbersAsTensors::~ToIValueAllowNumbersAsTensors() {
   allow_numbers_as_tensors = old_;
 }
 
+bool opAllowsNumbersAsTensors(c10::Symbol symbol) {
+  return symbol.is_prims() || symbol.is_nvprims() ||
+      (symbol.is_aten() &&
+       at::should_allow_numbers_as_tensors(symbol.toUnqualString()));
+}
+
 // This is a hack to remove instances deleted in C++ from the PyBind cache
 // C++->Python. We need this because otherwise we may get the old Python object
 // if C++ creates a new object at the memory location of the deleted object.
@@ -927,6 +933,8 @@ py::object invokeOperatorFromPython(
   END_HANDLE_TH_ERRORS_PYBIND
 }
 
+// PyObject dispatch's fast path collects overloaded arguments the same way
+// (pyobject_dispatch_handle_torch_function in python_dispatch.cpp).
 std::optional<py::object> _maybe_handle_torch_function(
     const std::string& ns,
     const std::string& method_name,
