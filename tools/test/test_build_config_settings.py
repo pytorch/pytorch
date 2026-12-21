@@ -8,6 +8,7 @@ build.
 
 from __future__ import annotations
 
+import json
 import os
 import re
 import unittest
@@ -31,6 +32,7 @@ except ImportError:  # the class below is skipped, so the name stays unused
 
 REPO = Path(__file__).resolve().parents[2]
 PYPROJECT = REPO / "pyproject.toml"
+PRESETS = REPO / "CMakePresets.json"
 SETTING = "torch.variant"
 ENV_NAME = "PYTORCH_VARIANT"
 SCRUBBED = (ENV_NAME, "SKBUILD_BUILD_DIR", "SKBUILD_EDITABLE_REBUILD_DIR")
@@ -154,6 +156,16 @@ class TestVariantVocabulary(unittest.TestCase):
     def test_variants_are_unique(self) -> None:
         variants = declared_variants()
         self.assertEqual(len(variants), len(set(variants)))
+
+    def test_every_variant_has_a_configure_preset(self) -> None:
+        with open(PRESETS, "rb") as f:
+            presets = json.load(f)["configurePresets"]
+        visible = [p["name"] for p in presets if not p.get("hidden")]
+        self.assertEqual(sorted(visible), sorted(declared_variants()))
+        for p in presets:
+            for key in ("generator", "binaryDir", "installDir"):
+                self.assertNotIn(key, p, p["name"])
+            self.assertNotIn("CMAKE_BUILD_TYPE", p.get("cacheVariables", {}), p["name"])
 
 
 if __name__ == "__main__":
