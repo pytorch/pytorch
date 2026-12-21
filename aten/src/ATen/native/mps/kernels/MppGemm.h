@@ -17,9 +17,19 @@
 C10_METAL_CONSTEXPR int32_t kMppGemmReduceSlotFloats = 4096;
 // Bytes of a row of C mpp_gemm_reduce stores at once.
 C10_METAL_CONSTEXPR int32_t kMppGemmRowStoreBytes = 16;
-// Rows reduced per threadgroup in the second pass of split K.
+// when we do split K kernels, kMppGemmReduceRows is the number of rows
+// one threadgroup gets for reducing the partials (i.e. 2nd kernel launch)
+// e.g. fp32 A @ B where A is [128 x 16384], B is [16384, 2048]
+// we pick to split this into 2, which makes two partial planes,
+// shaped [2x128x2048]
+// then 16 x 32 (i.e. 128 / kMppGemmReduceRows), i.e. 512 threadgroups
+// each add the planes of 4 (i.e. kMppGemmReduceRows) rows x 128 columns of C.
 C10_METAL_CONSTEXPR int32_t kMppGemmReduceRows = 4;
-// Maximum contiguous bytes a thread writes in one store_runs vector store.
+// number of bytes of a row of output tensor, single thread holds which then
+// we write with store_run(s) functions.
+// e.g. half output: 8 / 2 = 4 elements, so a thread holding row 5,
+// cols 8..11 of its block writes those 4 halves to C in a single 8 byte store.
+// if its elements are not 4 adjacent ones of a row, it tries 2, then 1.
 C10_METAL_CONSTEXPR int32_t kMppGemmRunStoreBytes = 8;
 
 // Operand a simdgroup loads to registers before each step.
