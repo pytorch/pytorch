@@ -10350,6 +10350,16 @@ def forward(self, arg0_1: "Sym(s77)", arg1_1: "Sym(s27)", arg2_1: "Sym(s53)", ar
         self.common(fn, (torch.randn([4096, 16]),))
         assertGeneratedKernelCountEqual(self, 1)
 
+    def test_concat_input_alias_not_mutated_through_cat(self):
+        # a must not be computed into c's storage: index_put_ on c would leak into d.
+        def fn(x, idx):
+            a = x.cos()
+            c = torch.cat([a, x.sin()], 1)
+            c.index_put_((idx,), torch.ones(2, 16, device=x.device), accumulate=True)
+            return torch.cat([a, c * 2.0], 1) * 1.5
+
+        self.common(fn, (torch.randn(4, 8), torch.tensor([0, 2])), check_lowp=False)
+
     @skip_if_device(
         lambda device: device == "cpu", "cat always uses ConcatKernel on CPU"
     )
