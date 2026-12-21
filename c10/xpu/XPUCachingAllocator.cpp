@@ -1771,7 +1771,10 @@ class DeviceCachingAllocator {
   DeviceCachingAllocator(DeviceIndex device_index)
       : large_blocks(/* small */ false),
         small_blocks(/* small */ true),
-        device_index(device_index) {}
+        device_index(device_index) {
+    setMemoryFraction(
+        AcceleratorAllocatorConfig::per_process_memory_fraction());
+  }
 
   Block* malloc(DeviceIndex device, size_t orig_size, sycl::queue& queue) {
     // Outside mutex to avoid deadlocks.
