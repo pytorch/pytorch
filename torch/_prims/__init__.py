@@ -475,10 +475,8 @@ def _prim_elementwise_meta(
 
         if shape is None:
             raise AssertionError("shape must not be None when device is not None")
-        from torch.fx.experimental.symbolic_shapes import free_unbacked_symbols
-
-        if free_unbacked_symbols(
-            (shape, *(a.stride() for a in args_ if isinstance(a, TensorLike)))
+        if utils.preserves_unbacked_elementwise_strides(
+            shape, *(a.stride() for a in args_ if isinstance(a, TensorLike))
         ):
             return cast(
                 FakeTensor,
@@ -2037,10 +2035,8 @@ def _convert_element_type_meta(a: TensorLikeType, dtype: torch.dtype) -> TensorL
         raise AssertionError(f"dtype must be torch.dtype, got {type(dtype)}")
     utils.check_shell_dtype_cast(a.dtype, dtype)
 
-    from torch.fx.experimental.symbolic_shapes import free_unbacked_symbols
-
     # dtype conversion preserves dense strides
-    if free_unbacked_symbols((a.shape, a.stride())):
+    if utils.preserves_unbacked_elementwise_strides(a.shape, a.stride()):
         strides = utils.compute_elementwise_output_strides(a, preserve_dense=True)
     elif torch._prims_common.is_non_overlapping_and_dense_or_false(a):
         strides = a.stride()
@@ -2318,7 +2314,7 @@ resize = _make_prim(
 )
 
 
-def _reduction_meta(inp, dims, *, output_dtype=None):
+def _reduction_meta(inp, dims, *, output_dtype=None, reduce_all_if_empty=True):
     """
     Meta function for single output reduction operations
     Stride logic is incorrect
@@ -2327,6 +2323,8 @@ def _reduction_meta(inp, dims, *, output_dtype=None):
         raise AssertionError(f"inp must be TensorLike, got {type(inp)}")  # mypy
     if output_dtype is None:
         output_dtype = inp.dtype
+    if dims is None or (not dims and reduce_all_if_empty):
+        dims = list(range(inp.ndim))
     output_shape = utils.compute_reduction_output_shape(inp.shape, dims)
     return TensorMeta(
         shape=output_shape,
@@ -2369,11 +2367,11 @@ _var_doc = """
     """
 
 
-def _make_reduction_prim(name: str, impl_aten, doc):
+def _make_reduction_prim(name: str, impl_aten, doc, *, reduce_all_if_empty=True):
     """Creates a reduction prim."""
     return _make_prim(
         schema=f"{name}(Tensor inp, int[]? dims, *, ScalarType? output_dtype=None) -> Tensor",
-        meta=_reduction_meta,
+        meta=partial(_reduction_meta, reduce_all_if_empty=reduce_all_if_empty),
         impl_aten=impl_aten,
         return_type=RETURN_TYPE.NEW,
         doc=doc,
@@ -2411,6 +2409,7 @@ xor_sum = _make_reduction_prim(
     name="xor_sum",
     impl_aten=_xor_sum_aten,
     doc=_xor_sum_doc,
+    reduce_all_if_empty=False,
 )
 
 
@@ -2436,6 +2435,7 @@ prod = _make_reduction_prim(
     name="prod",
     impl_aten=_prod_aten,
     doc=_prod_doc,
+    reduce_all_if_empty=False,
 )
 
 

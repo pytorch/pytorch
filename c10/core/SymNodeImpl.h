@@ -161,6 +161,9 @@ class C10_API SymNodeImpl : public c10::intrusive_ptr_target {
   virtual SymNode elementwise_output_stride(ArrayRef<SymNode> /*args*/) {
     TORCH_CHECK(false, "NYI");
   }
+  virtual bool preserves_elementwise_output_strides() {
+    return false;
+  }
   virtual SymNode clone() {
     TORCH_CHECK(false, "NYI");
   }

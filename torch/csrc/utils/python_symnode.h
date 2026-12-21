@@ -86,6 +86,12 @@ class PythonSymNodeImpl : public c10::SymNodeImpl {
     return c10::make_intrusive<PythonSymNodeImpl>(std::move(result));
   }
 
+  bool preserves_elementwise_output_strides() override {
+    py::gil_scoped_acquire acquire;
+    return getPyObj().attr("preserves_elementwise_output_strides")().is(
+        py::handle(Py_True));
+  }
+
   bool bool_() override {
     py::gil_scoped_acquire acquire;
     return getPyObj().attr("bool_")().is(py::handle(Py_True));

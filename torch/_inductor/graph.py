@@ -60,6 +60,7 @@ from torch.fx.experimental.symbolic_shapes import (
 )
 from torch.fx.node import Node
 from torch.fx.passes.reinplace import _is_view_op
+from torch.utils import _pytree as pytree
 from torch.utils._mode_utils import no_dispatch
 from torch.utils._ordered_set import OrderedSet
 from torch.utils._sympy.numbers import int_oo
@@ -103,18 +104,21 @@ from .ir import (
 from .lowering import (
     _cuda_replay_view_path,
     _cuda_view_copy_destination,
+    _sym_to_expr,
     constrain_to_fake_tensors,
     constrain_to_fx_strides,
     copy_,
     FALLBACK_ALLOW_LIST,
     fallback_handler,
     fallback_node_due_to_unsupported_type,
+    fetch_symint_args_kwargs,
     lowerings,
     make_fallback,
     maybe_layout_constraints,
     mutate_to,
     needs_realized_inputs,
     require_contiguous,
+    symint_lowerings,
     tag_to_layout_constraint,
     unsupported_output_tensor,
     user_lowerings,
@@ -470,8 +474,6 @@ class GraphLowering(torch.fx.Interpreter):
         self.sizevars = SizeVarAllocator(shape_env)
         self.graph_input_names: list[str] = []
         self.graph_inputs: dict[str, TensorBox | TorchBindObject | sympy.Expr] = {}
-        self.negative_buffers: OrderedSet[str] = OrderedSet()
-        self.conjugate_buffers: OrderedSet[str] = OrderedSet()
         self.graph_inputs_original: dict[str, InputBuffer] = {}
         # InputBuffer offsets are relative to input.data_ptr(); explicit FX
         # as_strided storage offsets are relative to the input's storage.
@@ -505,6 +507,16 @@ class GraphLowering(torch.fx.Interpreter):
 
         self.buffers: list[ir.Buffer] = []
         self.operations: list[ir.Operation] = []
+        # Maps FX node name -> fully-qualified module FQN string, e.g.
+        # "convolution_1" -> "networks.1.conv.convolution".
+        # Populated during run_node for every FX node that has nn_module_stack.
+        self.fx_fqn_map: dict[str, str] = {}
+        # FQN strings claimed by ExternKernelSchedulerNodes (e.g. convolution).
+        # get_fused_kernel_module_fqn keeps these out of a fused Triton kernel's
+        # label, unless the kernel computes nothing else.
+        self.fx_extern_fqns: OrderedSet[str] = OrderedSet()
+        # Set per-kernel during SIMD codegen so the wrapper can bake the FQN.
+        self._current_kernel_module_fqn: str | None = None
         self.const_output_index: dict[str, int] = (
             const_output_index if const_output_index else {}
         )
@@ -660,6 +672,10 @@ class GraphLowering(torch.fx.Interpreter):
         # Layout constraints for Triton template buffers.
         # Maps buffer name -> expected FixedLayout (computed speculatively without freezing)
         self.buffer_layout_constraints: dict[str, ir.FixedLayout] = {}
+        # Extern autotune winners awaiting the TunableOp ladder. Per graph, not
+        # global: a subgraph's _update_scheduler would otherwise drain its
+        # parent's winners before the parent's finalize() had decided layouts.
+        self.pending_tunableop_ladder: list[Any] = []
 
         self.low_precision_codegen_ops: OrderedSet[str] = OrderedSet()
         # more aggressive prologue fusion
@@ -1036,16 +1052,6 @@ class GraphLowering(torch.fx.Interpreter):
                             storage_names.add(alias)
                             pending.append(alias)
         if input_names:
-            alias_users: dict[str, list[str]] = {}
-            for name, buffer in self.name_to_buffer.items():
-                for alias in buffer.get_inputs_that_alias_output():
-                    alias_users.setdefault(alias, []).append(name)
-            pending = list(storage_names)
-            while pending:
-                for name in alias_users.get(pending.pop(), ()):
-                    if name not in storage_names:
-                        storage_names.add(name)
-                        pending.append(name)
             self.input_alignment_to_preserve.update(input_names)
             # Neither codegen nor runtime may realign these backing input pointers.
             self.unaligned_buffers.update(storage_names)
@@ -1059,33 +1065,6 @@ class GraphLowering(torch.fx.Interpreter):
                 ]
             # CUDA graph input copies would move these inputs to new storage.
             self.disable_cudagraphs_reason = reason
-
-    def register_lazy_buffer(self, name: str, example: torch.Tensor) -> None:
-        if (
-            example.device.type == "cuda"
-            and torch.version.hip is None
-            and example.is_conj()
-        ):
-            self.conjugate_buffers.add(name)
-            self.never_reuse_but_free_buffers.add(name)
-        if (
-            example.device.type == "cuda"
-            and torch.version.hip is None
-            and example.is_neg()
-        ):
-            self.negative_buffers.add(name)
-            # Reusing this Tensor object retains its flag on an ordinary output.
-            self.never_reuse_but_free_buffers.add(name)
-
-    def is_negative_buffer(self, name: str) -> bool:
-        if self.scheduler is not None:
-            name = self.scheduler.mutation_real_name.get(name, name)
-        return name in self.negative_buffers
-
-    def is_conjugate_buffer(self, name: str) -> bool:
-        if self.scheduler is not None:
-            name = self.scheduler.mutation_real_name.get(name, name)
-        return name in self.conjugate_buffers
 
     def preserve_subgraph_input_alignment(
         self, subgraph: GraphLowering, operands: Sequence[ir.IRNode]
@@ -1575,12 +1554,6 @@ class GraphLowering(torch.fx.Interpreter):
         self.graph_input_names.append(target)
         self.graph_input_storage_offsets[target] = storage_offset
         self.graph_inputs_original[target] = tensor.data.data  # type: ignore[union-attr]
-        self.register_lazy_buffer(target, example)
-        if self.is_negative_buffer(target) or self.is_conjugate_buffer(target):
-            self.preserve_input_alignment(
-                (target,),
-                reason="lazy tensor bits require original input storage",
-            )
         if self.current_node.users:  # cudagraphs should work with an unused CPU input
             self.add_device_info(example.device)
 
@@ -1733,8 +1706,14 @@ class GraphLowering(torch.fx.Interpreter):
                     # User-registered lowering takes priority, with recursion guard
                     V.active_user_lowering_ops.add(target)
                     try:
+                        if target in symint_lowerings:
+                            user_args, user_kwargs = pytree.tree_map(
+                                _sym_to_expr, (args, kwargs)
+                            )
+                        else:
+                            user_args, user_kwargs = args, kwargs
                         # pyrefly: ignore[bad-index]
-                        out = user_lowerings[target](*args, **kwargs)
+                        out = user_lowerings[target](*user_args, **user_kwargs)
                     finally:
                         V.active_user_lowering_ops.discard(target)
 
@@ -1935,9 +1914,20 @@ class GraphLowering(torch.fx.Interpreter):
                     # pyrefly: ignore [missing-attribute]
                     for s in fx_node.meta["val"].stride()
                 ]
-                result_correct_strides.append(
-                    ir.try_match_insignificant_strides(r, meta_strides)
-                )
+                r = ir.try_match_insignificant_strides(r, meta_strides)
+                # ArrayRefTensor outputs are read as numel() contiguous elements,
+                # so copy non-contiguous views such as x[:, :1] of an [N, 2]
+                # buffer. Non-dense constants are rejected at codegen instead.
+                if (
+                    self.aot_mode
+                    and config.aot_inductor.use_minimal_arrayref_interface
+                    and r.get_name() not in self.constants
+                    and not ir.is_contiguous_strides_for_shape(
+                        r.get_stride(), r.get_size()
+                    )
+                ):
+                    r = ir.ExternKernel.require_contiguous(r)
+                result_correct_strides.append(r)
 
         self.graph_outputs = result_correct_strides
         value: ir.IRNode
@@ -2140,6 +2130,13 @@ class GraphLowering(torch.fx.Interpreter):
             if isinstance(ir_value, ir.TensorBox):
                 ir_value.realize()
 
+    def fetch_args_kwargs_from_env(
+        self, n: torch.fx.Node
+    ) -> tuple[tuple[Any, ...], dict[str, Any]]:
+        if n.target in symint_lowerings:
+            return fetch_symint_args_kwargs(self.env, n)
+        return super().fetch_args_kwargs_from_env(n)
+
     def run_node(self, n: torch.fx.Node) -> object:
         """Lower and execute a single FX node into Inductor IR."""
 
@@ -2201,6 +2198,22 @@ class GraphLowering(torch.fx.Interpreter):
             self.disable_cudagraphs_reason = (
                 "user CUDA MemPool contexts are not compatible with CUDA graphs"
             )
+        # Populate fx_fqn_map for n itself if it has nn_module_stack.
+        # Every FX node is processed by run_node exactly once, so iterating
+        # over n (not the accumulated origins) gives us a complete map by the
+        # time lowering finishes.
+        _stack = n.meta.get("nn_module_stack")
+        if _stack and config.triton.cudagraph_kernel_annotations:
+            from torch._inductor.fx_passes.graph_view import (
+                _clean_stack_name,
+                _strip_instance_suffix,
+            )
+
+            _innermost = _clean_stack_name(list(_stack.values())[-1][0])
+            if _innermost:
+                self.fx_fqn_map[n.name] = (
+                    f"{_innermost}.{_strip_instance_suffix(n.name)}"
+                )
         with (
             ir.IRNode.current_origins(origins),
             ir.IRNode.current_stream_idx(self._get_node_stream(n)),
@@ -2281,13 +2294,7 @@ class GraphLowering(torch.fx.Interpreter):
                 copy_args, copy_kwargs = self.fetch_args_kwargs_from_env(n)
                 copy_destination = _cuda_replay_view_path(destination, view_path)
                 copy_source = _cuda_replay_view_path(copy_args[0], view_path)
-                if (
-                    copy_destination.get_dtype().is_complex
-                    or copy_source.get_dtype().is_complex
-                ):
-                    ir.InplaceCopyFallback.create(copy_destination, copy_source)
-                else:
-                    copy_(copy_destination, copy_source)
+                copy_(copy_destination, copy_source)
                 result = fallback_handler(n.target, add_to_fallback_set=False)(
                     destination, *copy_args[1:], **copy_kwargs
                 )
@@ -2494,6 +2501,18 @@ class GraphLowering(torch.fx.Interpreter):
                     # Use inner fn as a rough proxy. Good enough.
                     if curr.has_large_inner_fn(threshold=100):
                         result.realize()
+
+            # With fusion disabled, give every op its own buffer instead of
+            # inlining it into its consumers. Views and inputs are not
+            # Pointwise/Reduction in a StorageBox, so they are left alone.
+            if (
+                config.no_fusion
+                and is_call_function
+                and isinstance(result, TensorBox)
+                and isinstance(result.data, StorageBox)
+                and isinstance(result.data.data, (Pointwise, Reduction))
+            ):
+                result.realize()
 
         assign_origin_node(result, n)
         self.register_users_of(result)
@@ -2985,6 +3004,7 @@ class GraphLowering(torch.fx.Interpreter):
                         raise RuntimeError(
                             "When autotune_at_compile_time is False, AOTInductor generates "
                             "both JIT code and AOT code. The JIT code failed to run."
+                            "\n" + str(exc)
                         ) from exc
 
                 # Prepend config header with kernel compile results
@@ -3243,9 +3263,13 @@ class GraphLowering(torch.fx.Interpreter):
         fusion decisions).
         """
         from .scheduler import Scheduler
+        from .tunableop import run_queued_pretunes
 
         with config.patch("triton.store_cubin", False):
             self.scheduler = Scheduler(self.operations)
+        # Past finalize() and past the scheduler's own extern winners, so the
+        # queued ones now read decided layouts.
+        run_queued_pretunes(self)
 
     def codegen(self) -> tuple[ValueWithLineMap, ValueWithLineMap]:
         with dynamo_timed("GraphLowering.codegen", log_pt2_compile_event=True):
@@ -3471,6 +3495,20 @@ class GraphLowering(torch.fx.Interpreter):
         return (
             name in self.graph_inputs and self.is_zero_dim_cpu_buffer(name)
         ) or name in self.zero_dim_cpu_tensor_list
+
+    @functools.cached_property
+    def input_symbols(self) -> OrderedSet[sympy.Symbol]:
+        symbols = OrderedSet[sympy.Symbol]()
+        for name, value in self.graph_inputs.items():
+            if isinstance(value, ir.TensorBox):
+                layout = self.graph_inputs_original[name].get_layout()
+                expressions = (*layout.size, *layout.stride)
+            else:
+                expressions = (value,)
+            for expr in expressions:
+                if isinstance(expr, sympy.Symbol):
+                    symbols.add(expr)
+        return symbols
 
 
 class SubgraphLowering(GraphLowering):
