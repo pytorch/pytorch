@@ -10,15 +10,17 @@ import torch.utils.flop_counter
 from torch._higher_order_ops.utils import autograd_not_implemented
 from torch._ops import HigherOrderOperator
 from torch._subclasses.fake_tensor import FakeTensorMode
+from torch.nn.attention import sdpa_kernel, SDPBackend
 from torch.testing._internal.common_cuda import (
     PLATFORM_SUPPORTS_CUDNN_ATTENTION,
     PLATFORM_SUPPORTS_FLASH_ATTENTION,
-    PLATFORM_SUPPORTS_FP8,
     PLATFORM_SUPPORTS_MEM_EFF_ATTENTION,
 )
 from torch.testing._internal.common_device_type import (
+    Capability,
     e4m3_type,
     instantiate_device_type_tests,
+    requires_capabilities,
     skipXPUIf,
 )
 from torch.testing._internal.common_utils import (
@@ -26,6 +28,7 @@ from torch.testing._internal.common_utils import (
     instantiate_parametrized_tests,
     parametrize,
     run_tests,
+    skipIfCppFakeTensor,
     subtest,
     TEST_WITH_CROSSREF,
     TEST_WITH_TORCHDYNAMO,
@@ -89,6 +92,30 @@ class TestFlopCounter(TestCase):
         v_bad = (2, 5, 128, 64)
         with self.assertRaises(AssertionError):
             sdpa_flop_count(q_shape, k_bad, v_bad)
+
+    def test_sdpa_flop_count_batch_dims(self):
+        """Leading batch dims may be any number (or none) and broadcast."""
+        flat = sdpa_flop_count((6, 4, 32, 64), (6, 4, 16, 64), (6, 4, 16, 64))
+        self.assertEqual(
+            sdpa_flop_count((2, 3, 4, 32, 64), (2, 3, 4, 16, 64), (2, 3, 4, 16, 64)),
+            flat,
+        )
+        self.assertEqual(
+            sdpa_flop_count((2, 1, 4, 32, 64), (1, 3, 4, 16, 64), (1, 3, 4, 16, 64)),
+            flat,
+        )
+        self.assertEqual(
+            sdpa_flop_count((4, 32, 64), (4, 16, 64), (4, 16, 64)) * 6, flat
+        )
+        grad = (2, 3, 4, 32, 64)
+        self.assertEqual(
+            sdpa_backward_flop_count(
+                grad, (2, 1, 4, 32, 64), (1, 3, 4, 16, 64), (1, 3, 4, 16, 64)
+            ),
+            sdpa_backward_flop_count(
+                (6, 4, 32, 64), (6, 4, 32, 64), (6, 4, 16, 64), (6, 4, 16, 64)
+            ),
+        )
 
     def test_flop_counter_variety(self):
         mod = torch.nn.Linear(9, 10)
@@ -348,6 +375,50 @@ class TestFlopCounter(TestCase):
         self.assertEqual(
             int(get_total_flops(mode)), expected_forward + expected_backward
         )
+
+    @parametrize(
+        "batch_size", [subtest(None, name="unbatched"), subtest(2, name="batched")]
+    )
+    def test_sdpa_overrideable_flops(self, batch_size):
+        """The overrideable fused attention op takes (H, S, D) or (B, H, S, D)."""
+        H_Q, H_KV, S, D = 32, 8, 128, 64
+        batch = () if batch_size is None else (batch_size,)
+        q = torch.randn(*batch, H_Q, S, D, device="meta", dtype=torch.float16)
+        k = torch.randn(*batch, H_KV, S, D, device="meta", dtype=torch.float16)
+        v = torch.randn(*batch, H_KV, S, D, device="meta", dtype=torch.float16)
+        b = 1 if batch_size is None else batch_size
+        q_shape, kv_shape = (b, H_Q, S, D), (b, H_KV, S, D)
+
+        with FlopCounterMode() as mode:
+            fwd = torch.ops.aten._scaled_dot_product_fused_attention_overrideable(
+                q, k, v, None, 0.0, True, False
+            )
+        out, lse, cu_q, cu_k, max_q, max_k, seed, offset, _ = fwd
+        expected = sdpa_flop_count(q_shape, kv_shape, kv_shape)
+        self.assertEqual(int(get_total_flops(mode)), expected)
+
+        bias = torch.empty(0, device="meta", dtype=torch.float16)
+        with FlopCounterMode() as mode:
+            torch.ops.aten._scaled_dot_product_fused_attention_overrideable_backward(
+                torch.empty_like(out),
+                q,
+                k,
+                v,
+                bias,
+                [True, True, True, False],
+                out,
+                lse,
+                cu_q,
+                cu_k,
+                max_q,
+                max_k,
+                0.0,
+                True,
+                seed,
+                offset,
+            )
+        expected = sdpa_backward_flop_count(q_shape, q_shape, kv_shape, kv_shape)
+        self.assertEqual(int(get_total_flops(mode)), expected)
 
     def test_flash_attention_forward_flop_layout(self):
         B, S, H, D = 2, 128, 8, 64
@@ -845,10 +916,7 @@ class TestFlopCounterDevice(TestCase):
             "Custom formula for cos_kernel not recorded during partitioning",
         )
 
-    @unittest.skipIf(
-        not PLATFORM_SUPPORTS_FP8,
-        "FP8 is only supported on H100+, SM 8.9 and MI300+ devices",
-    )
+    @requires_capabilities(Capability.dtype.fp8)
     def test_scaled_mm(self, device):
         dtype = e4m3_type
         with FlopCounterMode() as mode:
@@ -862,11 +930,7 @@ class TestFlopCounterDevice(TestCase):
 
         self.assertExpectedInline(get_total_flops(mode), """860160""")
 
-    @unittest.skipIf(
-        not PLATFORM_SUPPORTS_FLASH_ATTENTION,
-        "Flash attention not supported",
-    )
-    @skipXPUIf(True, "https://github.com/intel/torch-xpu-ops/issues/5522")
+    @requires_capabilities(Capability.attention.flash_attention)
     def test_sdpa_gqa(self, device):
         """Test flop counting for grouped-query attention (GQA)."""
         batch_size = 2
@@ -926,39 +990,23 @@ class TestFlopCounterDevice(TestCase):
         self.assertEqual(gqa_flops, mha_flops)
         self.assertTrue(gqa_flops > 0)
 
-    @unittest.skipIf(
-        not PLATFORM_SUPPORTS_FLASH_ATTENTION
-        or not PLATFORM_SUPPORTS_MEM_EFF_ATTENTION,
-        "Does not support all SDPA backends",
+    @skipIfCppFakeTensor("no nested tensor support")
+    @requires_capabilities(
+        Capability.attention.flash_attention,
+        Capability.attention.mem_efficient_attention,
     )
     @skipXPUIf(True, "https://github.com/intel/torch-xpu-ops/issues/3093")
     def test_sdpa_nested_tensor(self, device):
         def get_flops(q, k, v, backend, with_backward=False):
             mode = FlopCounterMode()
 
-            if backend == "math":
-                backend = torch.backends.cuda.sdp_kernel(
-                    enable_flash=False,
-                    enable_math=True,
-                    enable_mem_efficient=False,
-                    enable_cudnn=False,
-                )
-            elif backend == "flash":
-                backend = torch.backends.cuda.sdp_kernel(
-                    enable_flash=True,
-                    enable_math=False,
-                    enable_mem_efficient=False,
-                    enable_cudnn=False,
-                )
-            elif backend == "mem_efficient":
-                backend = torch.backends.cuda.sdp_kernel(
-                    enable_flash=False,
-                    enable_math=False,
-                    enable_mem_efficient=True,
-                    enable_cudnn=False,
-                )
+            backend = {
+                "math": SDPBackend.MATH,
+                "flash": SDPBackend.FLASH_ATTENTION,
+                "mem_efficient": SDPBackend.EFFICIENT_ATTENTION,
+            }[backend]
 
-            with backend, mode:
+            with sdpa_kernel(backend), mode:
                 out = F.scaled_dot_product_attention(
                     q, k, v, dropout_p=0, is_causal=True
                 )
@@ -1145,10 +1193,7 @@ class TestFlopCounterDevice(TestCase):
             ),
         )
 
-    @unittest.skipIf(
-        not PLATFORM_SUPPORTS_FLASH_ATTENTION,
-        "Does not support all SDPA backends",
-    )
+    @requires_capabilities(Capability.attention.flash_attention)
     @skipXPUIf(True, "https://github.com/intel/torch-xpu-ops/issues/2853")
     def test_nested_attention_fake_tensors(self, device):
         x = torch.randn(123, 4, 16, device=device, dtype=torch.bfloat16)
@@ -1193,10 +1238,7 @@ class TestFlopCounterDevice(TestCase):
             int(get_total_flops(real_flop_counter_mode)),
         )
 
-    @unittest.skipIf(
-        not PLATFORM_SUPPORTS_FLASH_ATTENTION,
-        "Flash attention not supported",
-    )
+    @requires_capabilities(Capability.attention.flash_attention)
     @skipXPUIf(True, "https://github.com/intel/torch-xpu-ops/issues/2853")
     def test_varlen_attn(self, device):
         import torch.nn.attention.varlen
@@ -1344,37 +1386,15 @@ class TestFlopCounterCUDA(TestCase):
                 requires_grad=True,
             )
 
-            if backend == "math":
-                backend = torch.backends.cuda.sdp_kernel(
-                    enable_flash=False,
-                    enable_math=True,
-                    enable_mem_efficient=False,
-                    enable_cudnn=False,
-                )
-            elif backend == "flash":
-                backend = torch.backends.cuda.sdp_kernel(
-                    enable_flash=True,
-                    enable_math=False,
-                    enable_mem_efficient=False,
-                    enable_cudnn=False,
-                )
-            elif backend == "mem_efficient":
-                backend = torch.backends.cuda.sdp_kernel(
-                    enable_flash=False,
-                    enable_math=False,
-                    enable_mem_efficient=True,
-                    enable_cudnn=False,
-                )
-            elif backend == "cudnn":
-                backend = torch.backends.cuda.sdp_kernel(
-                    enable_flash=False,
-                    enable_math=False,
-                    enable_mem_efficient=False,
-                    enable_cudnn=True,
-                )
+            backend = {
+                "math": SDPBackend.MATH,
+                "flash": SDPBackend.FLASH_ATTENTION,
+                "mem_efficient": SDPBackend.EFFICIENT_ATTENTION,
+                "cudnn": SDPBackend.CUDNN_ATTENTION,
+            }[backend]
 
             mode = FlopCounterMode()
-            with backend, mode:
+            with sdpa_kernel(backend), mode:
                 out = F.scaled_dot_product_attention(
                     query, key, value, dropout_p=0, is_causal=True
                 )
@@ -1938,17 +1958,17 @@ class TestSkipUnsupportedDevice(TestCase):
 
 instantiate_parametrized_tests(TestFlopCounter)
 instantiate_device_type_tests(
-    TestFlopCounterDevice, globals(), only_for=("cuda", "xpu"), allow_xpu=True
+    TestFlopCounterDevice, globals(), except_for=("cpu",), allow_xpu=True
 )
 instantiate_device_type_tests(TestFlopCounterCUDA, globals(), only_for="cuda")
 instantiate_device_type_tests(
     TestFlexAttentionEstimationDevice,
     globals(),
-    only_for=("cuda", "xpu"),
+    except_for=("cpu",),
     allow_xpu=True,
 )
 instantiate_device_type_tests(
-    TestSkipUnsupportedDevice, globals(), only_for=("cuda", "xpu"), allow_xpu=True
+    TestSkipUnsupportedDevice, globals(), except_for=("cpu",), allow_xpu=True
 )
 
 

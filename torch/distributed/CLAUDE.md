@@ -10,6 +10,10 @@
 - For security, avoid pickle where possible; prefer `torch.load(..., weights_only=True)`
   when deserializing checkpoints.
 - Support CUDA graphs where possible.
+- When using external communication libraries (NCCL, NIXL, XCCL, etc.), check
+  their upstream API documentation for each call's semantics (collective vs
+  local, blocking, ordering, thread safety, error handling) instead of
+  assuming behavior.
 
 ## Testing
 
