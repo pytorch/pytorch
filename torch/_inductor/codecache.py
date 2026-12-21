@@ -1775,11 +1775,16 @@ class FxGraphHashDetails:
         # so cached code compiled under one default dtype is not valid under another.
         self.default_dtype = torch.get_default_dtype()
 
-        # Global settings affecting matmul codegen.
+        # Global settings affecting matmul codegen and CUDAGraph partition.
         self.cuda_matmul_settings = (
             torch.backends.cuda.matmul.fp32_precision,
             torch.backends.cuda.matmul.allow_fp16_reduced_precision_reduction,
             torch.backends.cuda.matmul.allow_bf16_reduced_precision_reduction,
+            # _grouped_mm with offs is CUDAGraph-unsafe only when ATen falls
+            # back to reading offs on the host; prefer_cublaslt_grouped_gemm
+            # decides that on sm110 bf16, so the partition (and generated
+            # wrapper) differs with this flag.
+            torch.backends.cuda.matmul.prefer_cublaslt_grouped_gemm,
         )
         # MM template ALLOW_TF32 follows DeviceInterface.allow_tf32. CUDA's
         # precision string is already in cuda_matmul_settings; this records the
