@@ -32,6 +32,7 @@ from torch.testing._internal.common_device_type import (
     OpDTypes,
     ops,
 )
+from torch.testing._internal.common_dtype import float8_types
 from torch.testing._internal.common_methods_invocations import ops_and_refs
 from torch.testing._internal.common_optimizers import (
     _get_optim_inputs_including_global_cliquey_kwargs,
@@ -47,6 +48,7 @@ from torch.testing._internal.common_utils import (
     parametrize,
     run_tests,
     serialTest,
+    skipIfCppFakeTensor,
     subtest,
     suppress_warnings,
     TEST_WITH_TSAN,
@@ -171,6 +173,7 @@ class TestXpu(TestCase):
         self.assertTrue(device_capability["last_level_cache_size"] > 0)
         self.assertTrue(device_capability["memory_clock_rate"] > 0)
         self.assertTrue(device_capability["memory_bus_width"] > 0)
+        self.assertTrue(device_capability["xe_core_count"] > 0)
         self.assertEqual(
             device_properties.driver_version, device_capability["driver_version"]
         )
@@ -848,20 +851,6 @@ print(torch.xpu.is_initialized())
 
     @unittest.skipIf(not Xe2_Or_Later, "XPU IPC not available")
     def test_event_ipc_handle(self):
-        if int(torch.version.xpu) < 20260200:
-            with self.assertRaisesRegex(
-                RuntimeError, "XPU IPC events require SYCL compiler 2026.2 or later"
-            ):
-                e0 = torch.xpu.Event(enable_timing=False, interprocess=True)
-                e0.record()
-
-            with self.assertRaisesRegex(
-                RuntimeError, "XPU IPC events require SYCL compiler 2026.2 or later"
-            ):
-                e1 = torch.xpu.Event(enable_timing=False, interprocess=True)
-                e1.ipc_handle()
-            return
-
         if IS_WINDOWS:
             with self.assertRaisesRegex(
                 RuntimeError, "XPU IPC events are not supported on Windows"
@@ -874,6 +863,20 @@ print(torch.xpu.is_initialized())
             ):
                 e3 = torch.xpu.Event(enable_timing=False, interprocess=True)
                 e3.ipc_handle()
+            return
+
+        if int(torch.version.xpu) < 20260200:
+            with self.assertRaisesRegex(
+                RuntimeError, "XPU IPC events require SYCL compiler 2026.2 or later"
+            ):
+                e0 = torch.xpu.Event(enable_timing=False, interprocess=True)
+                e0.record()
+
+            with self.assertRaisesRegex(
+                RuntimeError, "XPU IPC events require SYCL compiler 2026.2 or later"
+            ):
+                e1 = torch.xpu.Event(enable_timing=False, interprocess=True)
+                e1.ipc_handle()
             return
 
         # IPC and timing cannot both be enabled; error fires at record() time.
@@ -964,13 +967,6 @@ print(torch.xpu.is_initialized())
     def test_sleep(self):
         # clock_rate() returns MHz; multiply by 1e6 to get ~1 second of device cycles.
         cycles = int(torch.xpu.clock_rate() * 1_000_000)
-        # Some Xe GPU's bundled IGC is too old to support it.
-        if not Xe2_Or_Later:
-            with self.assertRaisesRegex(
-                NotImplementedError, "is not supported on this device"
-            ):
-                torch.xpu._sleep(cycles)
-            return
         # Drain the stream to a known idle state, then verify _sleep() enqueues
         # asynchronously: stream should be busy right after the call and idle only
         # after synchronize() completes.
@@ -1061,6 +1057,7 @@ print(torch.xpu.is_initialized())
         self.assertIs(result, t)
         self.assertTrue(t.is_shared())
 
+    @skipIfCppFakeTensor("no nested tensor support")
     def test_share_memory_nested(self):
         a = torch.randn(3, 4, device="xpu")
         b = torch.randn(5, 4, device="xpu")
@@ -1084,8 +1081,15 @@ print(torch.xpu.is_initialized())
         if self.expandable_segments:
             self.skipTest("Skipping OOM test for expandable segments allocator.")
         torch.xpu.memory.empty_cache()
+        torch.xpu.reset_accumulated_memory_stats()
         with self.assertRaises(torch.OutOfMemoryError):
             torch.empty(1024 * 1024 * 1024 * 1024, device="xpu")
+        self.assertEqual(torch.xpu.memory_stats()["num_ooms"], 1)
+        self.assertEqual(torch.accelerator.memory_stats()["num_ooms"], 1)
+        torch.xpu.reset_peak_memory_stats()
+        self.assertEqual(torch.xpu.memory_stats()["num_ooms"], 1)
+        torch.xpu.reset_accumulated_memory_stats()
+        self.assertEqual(torch.xpu.memory_stats()["num_ooms"], 0)
 
     @serialTest()
     def test_1mb_allocation_uses_small_block(self):
@@ -1133,8 +1137,13 @@ print(torch.xpu.is_initialized())
         self.assertEqual(fraction, torch.xpu.get_per_process_memory_fraction())
 
         application_memory = int(total_memory * 0.51)
+        torch.xpu.reset_accumulated_memory_stats()
         with self.assertRaises(torch.OutOfMemoryError):
             _ = torch.empty(application_memory, dtype=torch.int8, device="xpu")
+        self.assertEqual(torch.xpu.memory_stats()["num_ooms"], 1)
+        self.assertEqual(torch.accelerator.memory_stats()["num_ooms"], 1)
+        torch.xpu.reset_accumulated_memory_stats()
+        self.assertEqual(torch.xpu.memory_stats()["num_ooms"], 0)
 
         torch.xpu.set_per_process_memory_fraction(orig_fraction)
 
@@ -1830,7 +1839,7 @@ if __name__ == "__main__":
                 self.assertTrue(b"libsycl.so" in result)
 
     def test_xpu_header_installed(self):
-        include_dir = os.path.join(os.path.dirname(torch.__file__), "include")
+        include_dir = torch._utils_internal.get_file_path("torch", "include")
         aten_dir = os.path.join(include_dir, "ATen")
         aten_ops_dir = os.path.join(aten_dir, "ops")
         self.assertTrue(os.path.exists(os.path.join(aten_dir, "XPUFunctions.h")))
@@ -2004,6 +2013,31 @@ if __name__ == "__main__":
 
         torch.xpu.synchronize()
         self.assertTrue(s_cpu.is_pinned())
+
+    @unittest.skipIf(not Xe2_Or_Later, "XPU register/unregister not available")
+    def test_pin_memory(self):
+        import mmap
+
+        import torch.xpu._pin_memory_utils as pin_memory_utils
+
+        # mmap-backed buffers are guaranteed to be page-aligned, which
+        # pin_memory()/register_host_memory() require.
+        page_size = mmap.PAGESIZE
+        buf = mmap.mmap(-1, page_size)
+        a = torch.frombuffer(buf, dtype=torch.uint8, count=page_size)
+        if int(torch.version.xpu) < 20260200:
+            with self.assertRaisesRegex(
+                NotImplementedError,
+                "register_host_memory is not supported for the current SYCL compiler version",
+            ):
+                pin_memory_utils.pin_memory(a.data_ptr(), a.nbytes)
+            return
+
+        self.assertFalse(a.is_pinned())
+        pin_memory_utils.pin_memory(a.data_ptr(), a.nbytes)
+        self.assertTrue(a.is_pinned())
+        pin_memory_utils.unpin_memory(a.data_ptr())
+        self.assertFalse(a.is_pinned())
 
     def test_graph_is_current_stream_capturing(self):
         self.assertFalse(torch.xpu.is_current_stream_capturing())
@@ -2556,6 +2590,114 @@ if __name__ == "__main__":
             raise self.failureException(
                 f"capture with a side-stream free must complete without error, got {e!r}"
             ) from e
+
+    @serialTest()
+    def test_graph_allocator_explicit_stream_preserves_deferred_free(self):
+        torch.xpu.empty_cache()
+        capture_stream = torch.xpu.Stream()
+        auxiliary_stream = torch.xpu.Stream()
+        allocation_stream = torch.xpu.Stream()
+        g = torch.xpu.XPUGraph()
+
+        # Warm the unrelated stream's cache to avoid a device allocation during capture.
+        raw_ptr = torch.xpu.caching_allocator_alloc(256, stream=allocation_stream)
+        torch.xpu.caching_allocator_delete(raw_ptr)
+
+        with torch.xpu.stream(capture_stream):
+            g.capture_begin()
+            temporary = torch.ones(64, device="xpu")
+            temporary_ptr = temporary.data_ptr()
+            auxiliary_stream.wait_stream(capture_stream)
+            with torch.xpu.stream(auxiliary_stream):
+                output = temporary + 1
+            temporary.record_stream(auxiliary_stream)
+            del temporary
+
+            # This request must not drain frees from the ongoing capture.
+            raw_ptr = torch.xpu.caching_allocator_alloc(256, stream=allocation_stream)
+            self.addCleanup(torch.xpu.caching_allocator_delete, raw_ptr)
+            replacement = torch.full((64,), 3, device="xpu")
+            capture_stream.wait_stream(auxiliary_stream)
+            g.capture_end()
+
+        self.assertNotEqual(temporary_ptr, replacement.data_ptr())
+        g.replay()
+        torch.xpu.synchronize()
+        self.assertEqual(output, torch.full_like(output, 2))
+
+    @serialTest()
+    def test_graph_allocator_free_after_auxiliary_capture_invalidation(self):
+        torch.xpu.empty_cache()
+        g = torch.xpu.XPUGraph()
+        pool = torch.xpu.graph_pool_handle()
+        capture_stream = torch.xpu.Stream()
+        auxiliary_stream = torch.xpu.Stream()
+
+        torch.xpu.synchronize()
+        with torch.xpu.stream(capture_stream):
+            g.capture_begin(pool=pool)
+            root = torch.ones((), device="xpu")
+            auxiliary_stream.wait_stream(capture_stream)
+            with torch.xpu.stream(auxiliary_stream):
+                temporary = root + 1
+                self.assertEqual(live_blocks(pool), 2)
+                with self.assertRaises(RuntimeError):
+                    temporary.item()
+                # Freeing after a failed sync during capture must not throw.
+                del temporary
+                self.assertEqual(live_blocks(pool), 1)
+            with self.assertRaises(RuntimeError):
+                capture_stream.synchronize()
+            # A failed sync doesn't invalidate an XPU capture (intel/torch-xpu-ops#6337);
+            # rejoin the fork, or native recording fails capture_end() on unjoined forks.
+            capture_stream.wait_stream(auxiliary_stream)
+            g.capture_end()
+        del root
+        self.assertEqual(live_blocks(pool), 0)
+        g.reset()
+
+        # Metadata from a capture with a failed sync must not poison the next capture.
+        recovery = torch.xpu.XPUGraph()
+        with torch.xpu.graph(recovery, stream=capture_stream):
+            recovered = torch.ones(1, device="xpu") + 1
+        recovery.replay()
+        torch.xpu.synchronize()
+        self.assertEqual(recovered, torch.full_like(recovered, 2))
+
+    @serialTest()
+    @parametrize("allocation_capture_ended", [False, True])
+    def test_graph_allocator_free_in_unrelated_capture(self, allocation_capture_ended):
+        torch.xpu.empty_cache()
+        allocation_graph = torch.xpu.XPUGraph()
+        free_graph = torch.xpu.XPUGraph()
+        allocation_stream = torch.xpu.Stream()
+        free_stream = torch.xpu.Stream()
+
+        torch.xpu.synchronize()
+        with torch.xpu.stream(allocation_stream):
+            allocation_graph.capture_begin()
+            temporary = torch.ones(64, device="xpu")
+            allocation_output = temporary + 1
+            if allocation_capture_ended:
+                allocation_graph.capture_end()
+
+        with torch.xpu.stream(free_stream):
+            free_graph.capture_begin()
+            # Free in a different root, either while the allocation's capture
+            # is still active or after its tracking metadata has been removed.
+            del temporary
+            free_output = torch.full((64,), 3, device="xpu")
+            free_graph.capture_end()
+
+        if not allocation_capture_ended:
+            with torch.xpu.stream(allocation_stream):
+                allocation_graph.capture_end()
+
+        allocation_graph.replay()
+        free_graph.replay()
+        torch.xpu.synchronize()
+        self.assertEqual(allocation_output, torch.full_like(allocation_output, 2))
+        self.assertEqual(free_output, torch.full_like(free_output, 3))
 
     def test_graph_memory_stats_and_use_result_after_destroy_graph(self):
         kSmallSize = 1048576
@@ -3478,6 +3620,56 @@ class TestXPUMultiprocessing(TestCase):
         event.synchronize()
         c2p.put(1)  # notify parent synchronization is done
 
+    @staticmethod
+    def _tensor_multiply_two(queue, ready, done):
+        ready.set()
+        with torch.xpu.Stream():
+            xpu_event, tensor = queue.get(timeout=30)
+            xpu_event.wait()
+            tensor.mul_(2)
+            xpu_event.record()
+            done.set()
+            del xpu_event
+
+    @staticmethod
+    def _send_tensor_with_untyped_storage(queue, event, expandable, peer):
+        torch._C._accelerator_setAllocatorSettings(f"expandable_segments:{expandable}")
+        tensors = (*torch.ones(2, device="xpu").chunk(2), torch.ones(1, device="xpu"))
+        specs = []
+        for tensor in tensors * (2 if peer else 1):
+            storage = tensor.untyped_storage()
+            (
+                storage_device,
+                storage_handle,
+                storage_size_bytes,
+                storage_offset_bytes,
+                ref_counter_handle,
+                ref_counter_offset,
+                event_handle,
+                event_sync_required,
+            ) = storage._share_device_()
+            specs.append(
+                {
+                    "tensor_cls": type(tensor),
+                    "tensor_size": tensor.shape,
+                    "tensor_stride": tensor.stride(),
+                    "tensor_offset": tensor.storage_offset(),
+                    "dtype": tensor.dtype,
+                    "requires_grad": tensor.requires_grad,
+                    "storage_cls": type(storage),
+                    "storage_device": storage_device,
+                    "storage_handle": storage_handle,
+                    "storage_size_bytes": storage_size_bytes,
+                    "storage_offset_bytes": storage_offset_bytes,
+                    "ref_counter_handle": ref_counter_handle,
+                    "ref_counter_offset": ref_counter_offset,
+                    "event_handle": event_handle,
+                    "event_sync_required": event_sync_required,
+                }
+            )
+        queue.put((specs, tensors[2].data_ptr() - tensors[0].data_ptr()))
+        event.wait(timeout=60)
+
     @parametrize(
         "event_cls",
         [
@@ -3565,6 +3757,93 @@ class TestXPUMultiprocessing(TestCase):
         c2p.get()  # wait for synchronization in child
         self.assertTrue(event.query())
         p.join()
+
+    def test_tensor_multiprocess(self):
+        ctx = mp.get_context("spawn")
+        queue = ctx.Queue()
+        ready = ctx.Event()
+        done = ctx.Event()
+        p = ctx.Process(
+            target=TestXPUMultiprocessing._tensor_multiply_two,
+            args=(queue, ready, done),
+        )
+        p.start()
+
+        try:
+            self.assertTrue(ready.wait(timeout=30))
+            with torch.xpu.Stream():
+                tensor = torch.tensor([1, 1, 1, 1], device="xpu")
+                event = torch.xpu.Event(interprocess=True)
+                torch.xpu._sleep(200_000_000)
+                tensor.add_(1)
+                event.record()
+                queue.put((event, tensor))
+                self.assertTrue(done.wait(timeout=60))
+                event.synchronize()
+                self.assertEqual(list(tensor), [4, 4, 4, 4])
+        finally:
+            p.join(30)
+            if p.is_alive():
+                p.kill()
+                p.join()
+        self.assertEqual(p.exitcode, 0)
+
+    @parametrize("expandable", [False, True])
+    @parametrize("peer", [False, True])
+    def test_rebuild_tensor(self, expandable, peer):
+        if peer and (not TEST_MULTIXPU or not torch.xpu.can_device_access_peer(1, 0)):
+            self.skipTest("requires peer access from xpu:1 to xpu:0")
+        ctx = mp.get_context("spawn")
+        queue = ctx.Queue()
+        event = ctx.Event()
+
+        proc = ctx.Process(
+            target=TestXPUMultiprocessing._send_tensor_with_untyped_storage,
+            args=(queue, event, expandable, peer),
+        )
+        proc.start()
+
+        tensors = []
+        try:
+            specs, ptr_delta = queue.get(timeout=30)
+            handles = [s["storage_handle"] for s in specs]
+            handle = handles[0]
+            self.assertEqual(handles, [handle] * len(specs))
+            self.assertEqual(handle[1:2], b"e" if expandable else b"c")
+            wrong_handle = bytearray(handle)
+            wrong_handle[1] = ord("x")
+            with self.assertRaisesRegex(RuntimeError, "illformed shareable handle"):
+                mp.reductions._rebuild_device_tensor(
+                    **dict(specs[0], storage_handle=bytes(wrong_handle))
+                )
+            for dev in range(2 if peer else 1):
+                start = 3 * dev
+                tensors.extend(
+                    mp.reductions._rebuild_device_tensor(**dict(s, storage_device=dev))
+                    for s in specs[start : start + 3]
+                )
+                self.assertEqual([t.device.index for t in tensors[start:]], [dev] * 3)
+                self.assertEqual(tensors[start:], [1, 1, 1])
+                self.assertEqual(
+                    tensors[start + 2].data_ptr() - tensors[start].data_ptr(), ptr_delta
+                )
+                self.assertEqual(
+                    tensors[start].untyped_storage()._cdata,
+                    tensors[start + 1].untyped_storage()._cdata,
+                )
+            with self.assertRaisesRegex(RuntimeError, "received from another process"):
+                mp.reductions.reduce_tensor(tensors[0])
+            if peer:
+                del tensors[:3]
+                self.assertEqual(tensors, [1, 1, 1])
+        finally:
+            tensors.clear()
+            event.set()
+            proc.join(30)
+            if proc.is_alive():
+                proc.kill()
+                proc.join()
+        self.assertEqual(proc.exitcode, 0)
 
 
 @contextlib.contextmanager
@@ -4067,6 +4346,36 @@ class TestXpuOps(TestCase):
                 rtol=0,
                 msg=lambda msg: f"{msg}\nw_grad shape={shape}, dtype={dtype}",
             )
+
+    # See https://github.com/pytorch/pytorch/issues/208703
+    @dtypes(*float8_types())
+    def test_float8_to_float32(self, device, dtype):
+        x = torch.zeros(8, dtype=dtype, device=device)
+        self.assertEqual(x.to(torch.float32), torch.zeros(8, device=device))
+
+        x_cpu = torch.randn(64).to(dtype)
+        y = x_cpu.to(device).to(torch.float32)
+        self.assertEqual(y.cpu(), x_cpu.to(torch.float32))
+
+    # See https://github.com/pytorch/pytorch/issues/191871
+    def test_topk(self, device):
+        x = torch.randn(4096, device=device, dtype=torch.float32)
+        values, indices = torch.topk(x, 50)
+        ref_values, _ = torch.topk(x.cpu(), 50)
+        self.assertEqual(values.cpu(), ref_values)
+        self.assertEqual(x[indices], values)
+
+    # See https://github.com/pytorch/pytorch/issues/201672
+    @parametrize("mode", ["sync", "sum"])
+    def test_index_put_then_next_op(self, device, mode):
+        x = torch.zeros(2, 2, device=device)
+        index = torch.tensor([0], device=device)
+        x[index, index] = 1
+        if mode == "sync":
+            torch.xpu.synchronize()
+        else:
+            x.sum()
+        self.assertEqual(x[0, 0].item(), 1.0)
 
 
 instantiate_device_type_tests(TestXpuOps, globals(), only_for="xpu", allow_xpu=True)
@@ -4574,9 +4883,6 @@ class TestMemPool(TestCase):
 instantiate_parametrized_tests(TestXpu)
 instantiate_device_type_tests(
     TestXpuGraphRng, globals(), only_for="xpu", allow_xpu=True
-)
-instantiate_device_type_tests(
-    TestXPUMultiprocessing, globals(), only_for="xpu", allow_xpu=True
 )
 instantiate_parametrized_tests(TestCachingHostAllocatorXpuGraph)
 instantiate_device_type_tests(TestXpuOptims, globals())
