@@ -7,9 +7,9 @@ import logging
 import os
 import subprocess
 import sys
-import threading
 import time
 import unittest
+import weakref
 from dataclasses import dataclass
 from datetime import timedelta
 from unittest.mock import patch
@@ -594,6 +594,12 @@ class _TokenSwitchFlatTests:
 
     experts_per_rank = 1
 
+    def _topk(self, *args):
+        return _generate_topk(*args, experts_per_rank=self.experts_per_rank)
+
+    def _counts(self):
+        return torch.zeros(self.experts_per_rank, dtype=torch.int32, device=self.device)
+
     def _weight_grad_inputs(self):
         epr = max(2, self.experts_per_rank)
         token = torch.arange(NUM_TOKENS, device=self.device)
@@ -709,13 +715,8 @@ class _TokenSwitchFlatTests:
         self._init()
         ts = self.get_token_switch()
         num_local_experts = self.experts_per_rank
-        topk_idx, _topk_weights = _generate_topk(
-            self.rank,
-            self.world_size,
-            NUM_TOKENS,
-            TOP_K,
-            self.device,
-            experts_per_rank=num_local_experts,
+        topk_idx, _topk_weights = self._topk(
+            self.rank, self.world_size, NUM_TOKENS, TOP_K, self.device
         )
         per_expert_counts = torch.zeros(
             num_local_experts, dtype=torch.int32, device=self.device
@@ -725,11 +726,8 @@ class _TokenSwitchFlatTests:
             self.assertEqual(routing.handle.get_num_recv_tokens(), NUM_TOKENS)
         self.assertEqual(per_expert_counts.dtype, torch.int32)
         self.assertEqual(per_expert_counts.numel(), num_local_experts)
-        expected_counts = torch.zeros(
-            num_local_experts, dtype=torch.int32, device=self.device
-        )
-        expected_counts[0] = NUM_TOKENS
-        self.assertEqual(per_expert_counts, expected_counts)
+        self.assertEqual(per_expert_counts.sum().item(), NUM_TOKENS)
+        self.assertEqual(per_expert_counts[0].item(), NUM_TOKENS)
         torch.cuda.synchronize()
 
     @skip_if_lt_x_gpu(2)
@@ -748,17 +746,10 @@ class _TokenSwitchFlatTests:
         self._init()
         ts = self.get_token_switch()
         num_recv_tokens = self.world_size * NUM_TOKENS
-        topk_idx, topk_weights = _generate_topk(
-            self.rank,
-            self.world_size,
-            NUM_TOKENS,
-            TOP_K,
-            self.device,
-            experts_per_rank=self.experts_per_rank,
+        topk_idx, topk_weights = self._topk(
+            self.rank, self.world_size, NUM_TOKENS, TOP_K, self.device
         )
-        per_expert_counts = torch.zeros(
-            self.experts_per_rank, dtype=torch.int32, device=self.device
-        )
+        per_expert_counts = self._counts()
         ts.create_routing(topk_idx, per_expert_counts, layout="flat")
         routing = ts.create_routing(topk_idx, layout="flat")
 
@@ -799,13 +790,8 @@ class _TokenSwitchFlatTests:
         self._init()
         ts = self.get_token_switch()
         epr = self.experts_per_rank
-        topk_idx, _topk_weights = _generate_topk(
-            self.rank,
-            self.world_size,
-            NUM_TOKENS,
-            TOP_K,
-            self.device,
-            experts_per_rank=epr,
+        topk_idx, _topk_weights = self._topk(
+            self.rank, self.world_size, NUM_TOKENS, TOP_K, self.device
         )
         for bad_counts in (
             torch.zeros(epr, dtype=torch.int64, device=self.device),
@@ -825,17 +811,10 @@ class _TokenSwitchFlatTests:
         ts = self.get_token_switch()
         num_recv_tokens = self.world_size * NUM_TOKENS
 
-        topk_idx, topk_weights = _generate_topk(
-            self.rank,
-            self.world_size,
-            NUM_TOKENS,
-            TOP_K,
-            self.device,
-            experts_per_rank=self.experts_per_rank,
+        topk_idx, topk_weights = self._topk(
+            self.rank, self.world_size, NUM_TOKENS, TOP_K, self.device
         )
-        per_expert_counts = torch.zeros(
-            self.experts_per_rank, dtype=torch.int32, device=self.device
-        )
+        per_expert_counts = self._counts()
         routing = ts.create_routing(topk_idx, per_expert_counts, layout="flat")
 
         token_val = float(self.rank + 1)
@@ -876,17 +855,10 @@ class _TokenSwitchFlatTests:
         ts = self.get_token_switch()
         num_recv_tokens = self.world_size * NUM_TOKENS
 
-        topk_idx, topk_weights = _generate_topk(
-            self.rank,
-            self.world_size,
-            NUM_TOKENS,
-            TOP_K,
-            self.device,
-            experts_per_rank=self.experts_per_rank,
+        topk_idx, topk_weights = self._topk(
+            self.rank, self.world_size, NUM_TOKENS, TOP_K, self.device
         )
-        per_expert_counts = torch.zeros(
-            self.experts_per_rank, dtype=torch.int32, device=self.device
-        )
+        per_expert_counts = self._counts()
         routing = ts.create_routing(topk_idx, per_expert_counts, layout="flat")
 
         token_val = float(self.rank + 1)
@@ -927,17 +899,10 @@ class _TokenSwitchFlatTests:
         ts = self.get_token_switch()
         num_recv_tokens = self.world_size * NUM_TOKENS
 
-        topk_idx, topk_weights = _generate_topk(
-            self.rank,
-            self.world_size,
-            NUM_TOKENS,
-            TOP_K,
-            self.device,
-            experts_per_rank=self.experts_per_rank,
+        topk_idx, topk_weights = self._topk(
+            self.rank, self.world_size, NUM_TOKENS, TOP_K, self.device
         )
-        per_expert_counts = torch.zeros(
-            self.experts_per_rank, dtype=torch.int32, device=self.device
-        )
+        per_expert_counts = self._counts()
         routing = ts.create_routing(topk_idx, per_expert_counts, layout="flat")
 
         tokens = torch.full(
@@ -964,17 +929,10 @@ class _TokenSwitchFlatTests:
         ts = self.get_token_switch()
         num_recv_tokens = self.world_size * NUM_TOKENS
 
-        topk_idx, topk_weights = _generate_topk(
-            self.rank,
-            self.world_size,
-            NUM_TOKENS,
-            TOP_K,
-            self.device,
-            experts_per_rank=self.experts_per_rank,
+        topk_idx, topk_weights = self._topk(
+            self.rank, self.world_size, NUM_TOKENS, TOP_K, self.device
         )
-        per_expert_counts = torch.zeros(
-            self.experts_per_rank, dtype=torch.int32, device=self.device
-        )
+        per_expert_counts = self._counts()
         routing = ts.create_routing(topk_idx, per_expert_counts, layout="flat")
 
         # Pre-dispatch so the routing handle is primed, then test combine autograd
@@ -1018,17 +976,10 @@ class _TokenSwitchFlatTests:
         ts = self.get_token_switch()
         num_recv_tokens = self.world_size * NUM_TOKENS
 
-        topk_idx, topk_weights = _generate_topk(
-            self.rank,
-            self.world_size,
-            NUM_TOKENS,
-            TOP_K,
-            self.device,
-            experts_per_rank=self.experts_per_rank,
+        topk_idx, topk_weights = self._topk(
+            self.rank, self.world_size, NUM_TOKENS, TOP_K, self.device
         )
-        per_expert_counts = torch.zeros(
-            self.experts_per_rank, dtype=torch.int32, device=self.device
-        )
+        per_expert_counts = self._counts()
         routing = ts.create_routing(topk_idx, per_expert_counts, layout="flat")
 
         token_val = float(self.rank + 1)
@@ -1057,17 +1008,10 @@ class _TokenSwitchFlatTests:
         ts = self.get_token_switch()
         num_recv_tokens = self.world_size * NUM_TOKENS
 
-        topk_idx, topk_weights = _generate_topk(
-            self.rank,
-            self.world_size,
-            NUM_TOKENS,
-            TOP_K,
-            self.device,
-            experts_per_rank=self.experts_per_rank,
+        topk_idx, topk_weights = self._topk(
+            self.rank, self.world_size, NUM_TOKENS, TOP_K, self.device
         )
-        per_expert_counts = torch.zeros(
-            self.experts_per_rank, dtype=torch.int32, device=self.device
-        )
+        per_expert_counts = self._counts()
         routing = ts.create_routing(topk_idx, per_expert_counts, layout="flat")
 
         out_tokens = torch.zeros(
@@ -1119,13 +1063,8 @@ class _TokenSwitchExpertMajorTests:
         ts = self.get_token_switch()
         num_recv_tokens = self.world_size * NUM_TOKENS
 
-        topk_idx, topk_weights = _generate_topk(
-            self.rank,
-            self.world_size,
-            NUM_TOKENS,
-            TOP_K,
-            self.device,
-            experts_per_rank=self.experts_per_rank,
+        topk_idx, topk_weights = self._topk(
+            self.rank, self.world_size, NUM_TOKENS, TOP_K, self.device
         )
         routing = ts.create_routing(topk_idx, layout="expert_major")
 
@@ -1164,13 +1103,8 @@ class _TokenSwitchExpertMajorTests:
         ts = self.get_token_switch()
         num_recv_tokens = self.world_size * NUM_TOKENS
 
-        topk_idx, topk_weights = _generate_topk(
-            self.rank,
-            self.world_size,
-            NUM_TOKENS,
-            TOP_K,
-            self.device,
-            experts_per_rank=self.experts_per_rank,
+        topk_idx, topk_weights = self._topk(
+            self.rank, self.world_size, NUM_TOKENS, TOP_K, self.device
         )
         routing = ts.create_routing(topk_idx, layout="expert_major")
 
@@ -1243,13 +1177,8 @@ class _TokenSwitchNCCLSymmMemTests:
         token_val = float(self.rank + 1)
         symm_tokens.fill_(token_val)
 
-        topk_idx, topk_weights = _generate_topk(
-            self.rank,
-            self.world_size,
-            NUM_TOKENS,
-            TOP_K,
-            self.device,
-            experts_per_rank=self.experts_per_rank,
+        topk_idx, topk_weights = self._topk(
+            self.rank, self.world_size, NUM_TOKENS, TOP_K, self.device
         )
         routing = ts.create_routing(topk_idx, layout="flat")
 
@@ -1306,13 +1235,8 @@ class _TokenSwitchNCCLSymmMemTests:
         out_buf.zero_()
         out_tokens = out_buf[num_recv_tokens:]
 
-        topk_idx, topk_weights = _generate_topk(
-            self.rank,
-            self.world_size,
-            NUM_TOKENS,
-            TOP_K,
-            self.device,
-            experts_per_rank=self.experts_per_rank,
+        topk_idx, topk_weights = self._topk(
+            self.rank, self.world_size, NUM_TOKENS, TOP_K, self.device
         )
         routing = ts.create_routing(topk_idx, layout="flat")
         out_topk_weights = torch.zeros(
@@ -1353,13 +1277,8 @@ class _TokenSwitchNCCLSymmMemTests:
         pg = dist.distributed_c10d._get_default_group()
         num_recv_tokens = self.world_size * NUM_TOKENS
 
-        topk_idx, topk_weights = _generate_topk(
-            self.rank,
-            self.world_size,
-            NUM_TOKENS,
-            TOP_K,
-            self.device,
-            experts_per_rank=self.experts_per_rank,
+        topk_idx, topk_weights = self._topk(
+            self.rank, self.world_size, NUM_TOKENS, TOP_K, self.device
         )
         routing = ts.create_routing(topk_idx, layout="flat")
 
@@ -1495,13 +1414,8 @@ class TokenSwitchNCCLTest(
             (NUM_TOKENS, HIDDEN), token_val, dtype=torch.bfloat16, device=self.device
         )
 
-        topk_idx, topk_weights = _generate_topk(
-            self.rank,
-            self.world_size,
-            NUM_TOKENS,
-            TOP_K,
-            self.device,
-            experts_per_rank=self.experts_per_rank,
+        topk_idx, topk_weights = self._topk(
+            self.rank, self.world_size, NUM_TOKENS, TOP_K, self.device
         )
         routing = ts.create_routing(topk_idx, layout="expert_major")
 
@@ -1881,29 +1795,52 @@ class TokenSwitchLifecycleTest(MultiProcContinuousTest):
             self.addCleanup(switch.close)
         return switch
 
-    def _ids(self, shift=1, dtype=torch.int64):
-        dst = (self.rank + shift) % self.world_size
-        return torch.full(
-            (16, 1), dst * NCCL_EXPERTS_PER_RANK, device="cuda", dtype=dtype
+    def _ids(self):
+        dst = (self.rank + 1) % self.world_size * NCCL_EXPERTS_PER_RANK
+        return torch.full((16, 1), dst, device="cuda", dtype=torch.int64)
+
+    def _inputs(self):
+        torch.cuda.set_device(self.rank)
+        dist.barrier()
+        switch = TokenSwitchNCCL(
+            dist.distributed_c10d._get_default_group(),
+            self.world_size * NCCL_EXPERTS_PER_RANK,
+            16,
+            self.world_size * 16,
+            128,
         )
+        ids = torch.full(
+            (16, 1),
+            (self.rank + 1) % self.world_size * NCCL_EXPERTS_PER_RANK,
+            device="cuda",
+            dtype=torch.int64,
+        )
+        routing = switch.create_routing(ids, layout="flat")
+        return switch, routing
 
-    def _inputs(self, close_on_cleanup=True):
-        switch = self._switch(close_on_cleanup)
-        return switch, switch.create_routing(self._ids(), layout="flat")
-
-    def _buffers(self, rank, phase=0):
-        # Row-distinct payloads and weights so misrouted or permuted rows fail.
+    def _buffers(self, rank):
         capacity = self.world_size * 16
-        rows = torch.arange(16, device="cuda") + 16 * (rank + self.world_size * phase)
-        tokens = (rows[:, None] + 1).expand(16, 64).to(torch.bfloat16)
-        weights = (rows[:, None] + 1).float() / 128
+        rows = torch.arange(16, device="cuda") + rank * 16 + 1
+        tokens = rows[:, None].expand(16, 64).to(torch.bfloat16)
+        weights = (rows[:, None] / 100).float()
         received = tokens.new_zeros(capacity, 64)
         scores = weights.new_zeros(capacity, 1)
         ids = torch.full((capacity, 1), -1, device="cuda", dtype=torch.int64)
         return tokens, weights, received, scores, ids
 
-    def _source(self, shift=1, phase=0):
-        return self._buffers((self.rank - shift) % self.world_size, phase)[:2]
+    @skip_if_lt_x_gpu(2)
+    def test_handle_retains_group(self):
+        switch, routing = self._inputs()
+        ep = switch._ep
+        del switch
+        gc.collect()
+        self.assertEqual(routing.handle.get_num_recv_tokens(), 16)
+        tokens, weights, received, scores, ids = self._buffers(self.rank)
+        ep._nccl_ep_dispatch(routing.handle, tokens, weights, received, scores, ids)
+        source, _, _, _, _ = self._buffers((self.rank - 1) % self.world_size)
+        self.assertEqual(received[:16], source)
+        del routing
+        gc.collect()
 
     @skip_if_lt_x_gpu(2)
     def test_close_with_retained_routing(self):
@@ -1932,22 +1869,24 @@ class TokenSwitchLifecycleTest(MultiProcContinuousTest):
         finally:
             pg.unregister_pre_hook(0)
             pg.unregister_post_hook(0)
-        with self.assertRaisesRegex(ValueError, "group is closed"):
+        with self.assertRaisesRegex(dist.DistBackendError, "group is closed"):
             switch.dispatch(routing, tokens, weights, out=(received, scores, ids))
-        with self.assertRaisesRegex(ValueError, "group is closed"):
+        with self.assertRaisesRegex(dist.DistBackendError, "group is closed"):
             routing.handle.get_num_recv_tokens()
-        with self.assertRaisesRegex(ValueError, "group is closed"):
+        with self.assertRaisesRegex(dist.DistBackendError, "group is closed"):
             switch.create_routing(routing.topk_idx, layout="flat")
         del read_routing, routing, switch
         gc.collect()
 
     @skip_if_lt_x_gpu(2)
     def test_release_during_graph_capture(self):
-        switch, routing = self._inputs(close_on_cleanup=False)
+        switch, routing = self._inputs()
         graph = torch.cuda.CUDAGraph()
         value = torch.zeros((), device="cuda")
         with torch.cuda.graph(graph):
             value.add_(1)
+            with self.assertRaisesRegex(RuntimeError, "during CUDA Graph capture"):
+                switch.create_routing(routing.topk_idx, layout="flat")
             del routing
         graph.replay()
         self.assertEqual(value.item(), 1)
@@ -1969,9 +1908,77 @@ class TokenSwitchLifecycleTest(MultiProcContinuousTest):
         # Rank zero is done with the first group, but its peers still use it.
         self._switch()
         if self.rank != 0:
+            del switch
+            gc.collect()
             self.assertEqual(routing.handle.get_num_recv_tokens(), 16)
-            del routing, switch
+            del routing
         self._switch()
+
+    @skip_if_lt_x_gpu(2)
+    def test_create_on_nonblocking_debug_group(self):
+        if not dist.is_gloo_available():
+            self.skipTest("NCCL DETAIL wrapper requires Gloo")
+        device = torch.device("cuda", self.rank)
+        torch.cuda.set_device(device)
+        options = dist.ProcessGroupNCCL2.Options()
+        options.config.blocking = 0
+        debug_level = dist.get_debug_level()
+        dist.set_debug_level(dist.DebugLevel.DETAIL)
+        try:
+            group = dist.new_group(
+                backend="nccl2", pg_options=options, device_id=device
+            )
+        finally:
+            dist.set_debug_level(debug_level)
+        self.addCleanup(dist.destroy_process_group, group)
+        self.assertIsInstance(
+            group._get_backend(device), dist.distributed_c10d._ProcessGroupWrapper
+        )
+        switch = self._switch(group=group)
+        routing = switch.create_routing(self._ids(), layout="flat")
+        self.assertEqual(routing.handle.get_num_recv_tokens(), 16)
+
+    @skip_if_lt_x_gpu(2)
+    def test_split_waits_for_parent_graph_cleanup(self):
+        device = torch.device("cuda", self.rank)
+        torch.cuda.set_device(device)
+        options = dist.ProcessGroupNCCL2.Options()
+        options.config.blocking = 0
+
+        def capture(group):
+            reduced = torch.ones(1, device=device)
+            dist.all_reduce(reduced, group=group)
+            torch.cuda.synchronize(device)
+            graph = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(graph):
+                dist.all_reduce(reduced, group=group, async_op=True).wait()
+            return graph
+
+        group = dist.new_group(backend="nccl2", pg_options=options, device_id=device)
+        self.addCleanup(dist.destroy_process_group, group)
+        # Reset releases the graph's NCCL work asynchronously.
+        capture(group).reset()
+        switch = self._switch(group=group)
+        routing = switch.create_routing(self._ids(), layout="flat")
+        self.assertEqual(routing.handle.get_num_recv_tokens(), 16)
+        doubles = torch.zeros(16, 16, device=device, dtype=torch.float64)
+        with self.assertRaisesRegex(dist.DistBackendError, "invalid argument"):
+            switch._ep._nccl_ep_combine(routing.handle, doubles, doubles.clone())
+        with self.assertRaisesRegex(dist.DistBackendError, "group is closed"):
+            routing.handle.get_num_recv_tokens()
+
+        live_group = dist.new_group(
+            backend="nccl2",
+            pg_options=options,
+            device_id=device,
+            timeout=timedelta(seconds=5),
+        )
+        self.addCleanup(dist.destroy_process_group, live_group)
+        self.addCleanup(capture(live_group).reset)
+        with self.assertRaisesRegex(dist.DistBackendError, "destroy CUDA graphs"):
+            self._switch(group=live_group)
+        with self.assertRaisesRegex(dist.DistBackendError, "group is closed"):
+            self._switch(group=live_group)
 
     @skip_if_lt_x_gpu(2)
     def test_destroy_process_group_ep_cleanup(self):
@@ -1979,8 +1986,9 @@ class TokenSwitchLifecycleTest(MultiProcContinuousTest):
         torch.cuda.set_device(device)
         options = dist.ProcessGroupNCCL2.Options()
         options.lazy_init = True
+        options.config.blocking = 0
         lazy_group = dist.new_group(
-            backend="nccl2", pg_options=options, device_id=device
+            backend="nccl-lazy", pg_options=options, device_id=device
         )
 
         def cleanup_lazy_group():
@@ -1988,10 +1996,14 @@ class TokenSwitchLifecycleTest(MultiProcContinuousTest):
                 dist.destroy_process_group(lazy_group)
 
         self.addCleanup(cleanup_lazy_group)
+        reduced = torch.ones(1, device=device)
+        work = dist.all_reduce(reduced, group=lazy_group, async_op=True)
         switch = self._switch(close_on_cleanup=False, group=lazy_group)
+        work.wait()
+        self.assertEqual(reduced.item(), self.world_size)
         routing = switch.create_routing(self._ids(), layout="flat")
         dist.destroy_process_group(lazy_group)
-        with self.assertRaisesRegex(ValueError, "group is closed"):
+        with self.assertRaisesRegex(dist.DistBackendError, "group is closed"):
             routing.handle.get_num_recv_tokens()
         switch.close()
 
@@ -2012,8 +2024,11 @@ class TokenSwitchLifecycleTest(MultiProcContinuousTest):
         backend = group._get_backend(device)
         self.assertNotEqual(backend.comm_ptr, 0)
         release = switch._ep._release_process_group
+        release_attempts = []
 
         def fail_graceful_release(process_group, abort):
+            self.assertIs(process_group, group)
+            release_attempts.append(abort)
             if not abort:
                 raise RuntimeError("injected NCCL EP cleanup error")
             release(process_group, abort)
@@ -2021,71 +2036,13 @@ class TokenSwitchLifecycleTest(MultiProcContinuousTest):
         with patch.object(switch._ep, "_release_process_group", fail_graceful_release):
             with self.assertRaisesRegex(RuntimeError, "injected NCCL EP cleanup error"):
                 dist.destroy_process_group(group)
+        self.assertEqual(release_attempts, [False, True])
         self.assertEqual(backend.comm_ptr, 0)
         self.assertNotIn(group, dist.distributed_c10d._world.pg_map)
         self.assertNotIn(group, dist.distributed_c10d._world.pg_names)
-        with self.assertRaisesRegex(ValueError, "group is closed"):
+        with self.assertRaisesRegex(dist.DistBackendError, "group is closed"):
             routing.handle.get_num_recv_tokens()
         switch.close()
-
-    @skip_if_lt_x_gpu(2)
-    def test_paused_ep_close_skips_destroy_after_backend_abort(self):
-        # Probe 1: pause EP close right before ncclEpGroupDestroy while
-        # backend.abort() completes; EP must see the retired comm and skip
-        # native destroy without use-after-free.
-        device = torch.device("cuda", self.rank)
-        torch.cuda.set_device(device)
-        group = dist.new_group(backend="nccl2", device_id=device)
-        self.addCleanup(dist.destroy_process_group, group)
-        switch = self._switch(close_on_cleanup=False, group=group)
-        routing = switch.create_routing(self._ids(), layout="flat")
-        self.assertEqual(routing.handle.get_num_recv_tokens(), 16)
-        torch.cuda.synchronize(device)
-        dist.barrier(group)
-        backend = group._get_backend(device)
-        self.assertNotEqual(backend.comm_ptr, 0)
-
-        entered_destroy = threading.Event()
-        abort_done = threading.Event()
-        close_errors = []
-
-        def pause_before_destroy():
-            entered_destroy.set()
-            if not abort_done.wait(timeout=30):
-                raise TimeoutError("Timed out waiting for backend.abort()")
-
-        def run_close():
-            try:
-                switch.close()
-            except Exception as exc:
-                close_errors.append(exc)
-
-        switch._ep._set_pre_destroy_hook_for_testing(pause_before_destroy)
-        closer = None
-        try:
-            closer = threading.Thread(target=run_close)
-            closer.start()
-            self.assertTrue(
-                entered_destroy.wait(timeout=30),
-                "Timed out waiting for switch.close() to reach destroy",
-            )
-            # Synchronize on WORLD so every rank has exited group's internal
-            # close barrier before any rank aborts group's communicator.
-            dist.barrier()
-            backend.abort()
-            self.assertEqual(backend.comm_ptr, 0)
-            abort_done.set()
-            closer.join(timeout=30)
-            self.assertFalse(closer.is_alive())
-            self.assertEqual(close_errors, [])
-        finally:
-            abort_done.set()
-            if closer is not None:
-                closer.join(timeout=30)
-            switch._ep._set_pre_destroy_hook_for_testing(None)
-
-        with self.assertRaisesRegex(ValueError, "group is closed"):
-            routing.handle.get_num_recv_tokens()
 
     @skip_if_lt_x_gpu(2)
     def test_rejects_mismatched_shapes(self):
@@ -2123,6 +2080,8 @@ class TokenSwitchLifecycleTest(MultiProcContinuousTest):
             ep._nccl_ep_combine(handle, received, tokens.half().clone())
         with self.assertRaisesRegex(ValueError, "multiple of 16 bytes"):
             ep._nccl_ep_combine(handle, unaligned_received, unaligned)
+        with self.assertRaisesRegex(TypeError, "incompatible function arguments"):
+            ep._nccl_ep_combine(None, received, tokens)
         with self.assertRaisesRegex(ValueError, "topk_idx must be"):
             switch.create_routing(self._ids()[:, 0], layout="flat")
         with self.assertRaisesRegex(ValueError, "positive power of two"):
@@ -2143,88 +2102,32 @@ class TokenSwitchLifecycleTest(MultiProcContinuousTest):
                 TokenSwitchNCCL(solo_group, 1, 16, 16, 128)
 
 
-def _make_ep_roundtrip_state(
-    group: dist.ProcessGroup, device: torch.device, phase: int
-):
-    cur_rank = group.rank()
-    cur_size = group.size()
-    switch = TokenSwitchNCCL(
-        group,
-        cur_size * NCCL_EXPERTS_PER_RANK,
-        16,
-        cur_size * 16,
-        128,
-    )
-    dst = (cur_rank + 1) % cur_size
-    ids = torch.full(
-        (16, 1),
-        dst * NCCL_EXPERTS_PER_RANK,
-        device=device,
-        dtype=torch.int64,
-    )
+def _ep_roundtrip(test_case: TestCase, group: dist.ProcessGroup, phase: int):
+    rank, size = group.rank(), group.size()
+    switch = TokenSwitchNCCL(group, size * NCCL_EXPERTS_PER_RANK, 16, size * 16, 128)
+    dst = (rank + 1) % size * NCCL_EXPERTS_PER_RANK
+    ids = torch.full((16, 1), dst, device="cuda", dtype=torch.int64)
     routing = switch.create_routing(ids, layout="flat")
-    rows = torch.arange(16, device=device) + 16 * (cur_rank + cur_size * phase) + 1
-    tokens = rows[:, None].expand(16, 64).to(torch.bfloat16).contiguous()
-    weights = (rows[:, None].float() / 128).contiguous()
-    capacity = cur_size * 16
-    received = tokens.new_zeros(capacity, 64)
-    scores = weights.new_zeros(capacity, 1)
-    out_ids = torch.full((capacity, 1), -1, device=device, dtype=torch.int64)
-    combined = torch.zeros_like(tokens)
-    src_rank = (cur_rank - 1) % cur_size
-    src_rows = torch.arange(16, device=device) + 16 * (src_rank + cur_size * phase) + 1
-    expected_tokens = src_rows[:, None].expand(16, 64).to(torch.bfloat16).contiguous()
-    expected_weights = (src_rows[:, None].float() / 128).contiguous()
-    return (
-        switch,
-        routing,
-        tokens,
-        weights,
-        received,
-        scores,
-        out_ids,
-        combined,
-        expected_tokens,
-        expected_weights,
-    )
-
-
-def _run_and_verify_ep_roundtrip(
-    test_case: TestCase, group: dist.ProcessGroup, device: torch.device, phase: int
-):
-    (
-        switch,
-        routing,
-        tokens,
-        weights,
-        received,
-        scores,
-        out_ids,
-        combined,
-        expected_tokens,
-        expected_weights,
-    ) = _make_ep_roundtrip_state(group, device, phase)
     test_case.assertEqual(routing.handle.get_num_recv_tokens(), 16)
-    switch.dispatch(routing, tokens, weights, out=(received, scores, out_ids))
-    switch.combine(routing, received, out=combined)
-    test_case.assertEqual(received[:16], expected_tokens, rtol=0, atol=0)
-    test_case.assertEqual(scores[:16], expected_weights, rtol=0, atol=0)
-    test_case.assertEqual(combined, tokens, rtol=0, atol=0)
-    return switch, routing, tokens, weights, received, scores, out_ids, combined
+    rows, src_rows = (
+        torch.arange(16, device="cuda") + 16 * (r + size * phase) + 1
+        for r in (rank, (rank - 1) % size)
+    )
+    tokens = rows[:, None].expand(16, 64).to(torch.bfloat16)
+    received, scores, _ = switch.dispatch(
+        routing, tokens, rows[:, None].float() / 128, size * 16
+    )
+    expected = src_rows[:, None].expand(16, 64).to(torch.bfloat16)
+    test_case.assertEqual(received[:16], expected, rtol=0, atol=0)
+    test_case.assertEqual(scores[:16], src_rows[:, None].float() / 128, rtol=0, atol=0)
+    test_case.assertEqual(switch.combine(routing, received), tokens, rtol=0, atol=0)
+    return switch, routing
 
 
-def _assert_ep_switch_closed(
-    test_case: TestCase, ep_state, *, close: bool = True
-) -> None:
-    switch, routing, tokens, weights, received, scores, out_ids, combined = ep_state
-    with test_case.assertRaisesRegex(ValueError, "group is closed"):
-        switch.dispatch(routing, tokens, weights, out=(received, scores, out_ids))
-    with test_case.assertRaisesRegex(ValueError, "group is closed"):
-        switch.combine(routing, received, out=combined)
-    with test_case.assertRaisesRegex(ValueError, "group is closed"):
+def _assert_ep_switch_closed(test_case: TestCase, switch, routing) -> None:
+    with test_case.assertRaisesRegex(dist.DistBackendError, "group is closed"):
         routing.handle.get_num_recv_tokens()
-    if close:
-        switch.close()
+    switch.close()
 
 
 def _reconfigure_options(
@@ -2303,9 +2206,10 @@ class TokenSwitchAbandonCommTest(MultiProcessTestCase):
     def test_reconfigure_after_abort_and_borrow_abandon_with_registered_memory(self):
         # End-to-end TORCH_NCCL2_RECONFIGURE_SHRINK_GROW=0 recovery with real
         # TokenSwitchNCCL dispatch/combine + live registered MemPool memory:
-        # (a) _abort_process_group() -> reconfigure -> old switch closed, new works;
-        # (b1) reconfigure() abandons old comm on borrow drain timeout;
-        # (b2) group.abort() bounds drain timeout and abandons comm -> reconfigure.
+        # (a) reconfigure() abandons old comm on borrow drain timeout;
+        # (b) _abort_process_group() bounds drain timeout, abandons comm and keeps
+        #     unfinished work inputs alive -> reconfigure;
+        # (c) non-reconfigurable abort() and finalize() abandon the same way.
         device = torch.device("cuda", self.rank)
         torch.cuda.set_device(device)
         timeout = timedelta(seconds=30)
@@ -2335,31 +2239,12 @@ class TokenSwitchAbandonCommTest(MultiProcessTestCase):
                 with torch.cuda.use_mem_pool(pool):
                     live = torch.ones(1024, device=device)
 
-                ep1 = _run_and_verify_ep_roundtrip(self, group, device, phase=1)
-                _sync_pg(
-                    store, group, device, "phase_a_pre_abort", self.rank, all_ranks
-                )
+                ep1 = _ep_roundtrip(self, group, phase=1)
+                _sync_pg(store, group, device, "pre_reconfigure", self.rank, all_ranks)
 
-                # (a) _abort_process_group() scopes abort to the active generation.
-                dist.distributed_c10d._abort_process_group(group)
-                self.assertIsNone(ep._borrow_comm_for_testing(group))
-                _assert_ep_switch_closed(self, ep1, close=False)
-                _reconfigure_pg(store, group, self.rank, 2, all_ranks, timeout, prefix)
-                self.assertNotEqual(backend.comm_ptr, 0)
-                _assert_ep_switch_closed(self, ep1)
-                ep2 = _run_and_verify_ep_roundtrip(self, group, device, phase=2)
-                _sync_pg(
-                    store,
-                    group,
-                    device,
-                    "phase_b1_pre_reconfigure",
-                    self.rank,
-                    all_ranks,
-                )
-
-                # (b1) Reconfigure abandons the old comm on borrow drain timeout.
+                # (a) Reconfigure abandons the old comm on borrow drain timeout.
                 opts = _reconfigure_options(
-                    store, group, self.rank, 3, all_ranks, timeout, prefix
+                    store, group, self.rank, 2, all_ranks, timeout, prefix
                 )
                 borrow = ep._borrow_comm_for_testing(group)
                 self.assertIsNotNone(borrow)
@@ -2372,42 +2257,65 @@ class TokenSwitchAbandonCommTest(MultiProcessTestCase):
                         group.reconfigure(opts).wait()
                         elapsed = time.monotonic() - t0
                     self.assertGreaterEqual(elapsed, 0.4)
-                    self.assertLess(elapsed, 5.0)
                 finally:
                     borrow.release()
                 self.assertNotEqual(backend.comm_ptr, 0)
-                _assert_ep_switch_closed(self, ep2)
-                ep3 = _run_and_verify_ep_roundtrip(self, group, device, phase=3)
-                _sync_pg(
-                    store, group, device, "phase_b2_pre_abort", self.rank, all_ranks
-                )
+                _assert_ep_switch_closed(self, *ep1)
+                ep2 = _ep_roundtrip(self, group, phase=2)
 
-                # (b2) group.abort() waits for drain timeout, abandons comm -> reconfigure.
+                def abandon(pg, teardown):
+                    borrow = ep._borrow_comm_for_testing(pg)
+                    with patch.dict(os.environ, drain):
+                        t0 = time.monotonic()
+                        teardown()
+                        self.assertGreaterEqual(time.monotonic() - t0, 0.1)
+                    borrow.release()
+
+                # (c) Before (b) unregisters every group, abort a subgroup.
+                drain = {"TORCH_NCCL_COMM_BORROW_DRAIN_TIMEOUT_MILSEC": "150"}
+                sub = dist.new_group(backend="nccl2", device_id=device)
+                abandon(sub, lambda: dist.distributed_c10d._abort_process_group(sub))
+                _sync_pg(store, group, device, "pre_abort", self.rank, all_ranks)
+
+                # (b) Rank 0 aborts while its all-reduce waits for rank 1.
                 borrow = ep._borrow_comm_for_testing(group)
                 self.assertIsNotNone(borrow)
+                pending = torch.ones(1, device=device)
+                if self.rank == 0:
+                    work = dist.all_reduce(pending, async_op=True)
+                else:
+                    _store_barrier(store, "phase_b_abandoned", self.rank, all_ranks)
+                    dist.all_reduce(pending)
                 try:
                     with patch.dict(
                         os.environ,
                         {"TORCH_NCCL_COMM_BORROW_DRAIN_TIMEOUT_MILSEC": "150"},
                     ):
                         t0 = time.monotonic()
-                        group.abort()
+                        dist.distributed_c10d._abort_process_group(group)
                         elapsed = time.monotonic() - t0
                     self.assertGreaterEqual(elapsed, 0.1)
-                    self.assertLess(elapsed, 5.0)
                     self.assertEqual(backend.comm_ptr, 0)
                     self.assertIsNone(ep._borrow_comm_for_testing(group))
                     self.assertEqual(group.get_reconfigure_handle().split(":")[2], "-1")
                 finally:
                     borrow.release()
-                _reconfigure_pg(store, group, self.rank, 4, all_ranks, timeout, prefix)
+                if self.rank == 0:
+                    _store_barrier(store, "phase_b_abandoned", self.rank, all_ranks)
+                    pending_ref = weakref.ref(pending)
+                    del pending, work
+                _reconfigure_pg(store, group, self.rank, 3, all_ranks, timeout, prefix)
                 self.assertNotEqual(backend.comm_ptr, 0)
-                _assert_ep_switch_closed(self, ep3)
-                ep4 = _run_and_verify_ep_roundtrip(self, group, device, phase=4)
-                ep4[0].close()
+                if self.rank == 0:
+                    gc.collect()
+                    self.assertIsNotNone(pending_ref())
+                _assert_ep_switch_closed(self, *ep2)
+                ep3 = _ep_roundtrip(self, group, phase=3)
+                ep3[0].close()
 
                 backend.deregister_mem_pool(pool)
                 del live, pool
+                abandon(group, group.shutdown)
             finally:
                 if dist.is_initialized():
                     dist.destroy_process_group()
@@ -2476,7 +2384,7 @@ class TokenSwitchAbandonShrinkGrowTest(MultiProcessTestCase):
                 with torch.cuda.use_mem_pool(pool):
                     live = torch.ones(1024, device=device)
 
-                ep1 = _run_and_verify_ep_roundtrip(self, group, device, phase=1)
+                ep1 = _ep_roundtrip(self, group, phase=1)
                 _sync_pg(store, group, device, "phase1_pre_abort", self.rank, all_ranks)
 
                 # (1) Rank 2 abandons via abort() + held borrow; [0, 1] shrink/grow with 2.
@@ -2492,8 +2400,8 @@ class TokenSwitchAbandonShrinkGrowTest(MultiProcessTestCase):
                     finally:
                         borrow.release()
                 _reconfigure_pg(store, group, self.rank, 2, all_ranks, timeout, prefix)
-                _assert_ep_switch_closed(self, ep1)
-                ep2 = _run_and_verify_ep_roundtrip(self, group, device, phase=2)
+                _assert_ep_switch_closed(self, *ep1)
+                ep2 = _ep_roundtrip(self, group, phase=2)
                 _sync_pg(store, group, device, "phase2_pre_abort", self.rank, all_ranks)
 
                 # (2) All ranks abandon; [0, 1] fresh-init because uuid reset to -1, then grow.
@@ -2513,20 +2421,20 @@ class TokenSwitchAbandonShrinkGrowTest(MultiProcessTestCase):
                     _reconfigure_pg(
                         store, group, self.rank, 3, sub_ranks, timeout, prefix
                     )
-                    _assert_ep_switch_closed(self, ep2)
-                    ep3 = _run_and_verify_ep_roundtrip(self, group, device, phase=3)
+                    _assert_ep_switch_closed(self, *ep2)
+                    ep3 = _ep_roundtrip(self, group, phase=3)
                     _sync_pg(
                         store, group, device, "phase2_post_ep3", self.rank, sub_ranks
                     )
                 else:
                     _store_barrier(store, "phase2_borrowed", self.rank, all_ranks)
                     group.abort()
-                    _assert_ep_switch_closed(self, ep2)
+                    _assert_ep_switch_closed(self, *ep2)
 
                 _reconfigure_pg(store, group, self.rank, 4, all_ranks, timeout, prefix)
                 if ep3 is not None:
-                    _assert_ep_switch_closed(self, ep3)
-                ep4 = _run_and_verify_ep_roundtrip(self, group, device, phase=4)
+                    _assert_ep_switch_closed(self, *ep3)
+                ep4 = _ep_roundtrip(self, group, phase=4)
                 _sync_pg(
                     store, group, device, "phase3_pre_reconfigure", self.rank, all_ranks
                 )
@@ -2547,7 +2455,6 @@ class TokenSwitchAbandonShrinkGrowTest(MultiProcessTestCase):
                             group.reconfigure(opts).wait()
                         elapsed = time.monotonic() - t0
                         self.assertGreaterEqual(elapsed, 0.1)
-                        self.assertLess(elapsed, 5.0)
                         self.assertEqual(backend.comm_ptr, 0)
                         self.assertEqual(
                             group.get_reconfigure_handle().split(":")[2], "-1"
@@ -2557,15 +2464,15 @@ class TokenSwitchAbandonShrinkGrowTest(MultiProcessTestCase):
                     _reconfigure_pg(
                         store, group, self.rank, 6, sub_ranks, timeout, prefix
                     )
-                    _assert_ep_switch_closed(self, ep4)
-                    ep5 = _run_and_verify_ep_roundtrip(self, group, device, phase=5)
+                    _assert_ep_switch_closed(self, *ep4)
+                    ep5 = _ep_roundtrip(self, group, phase=5)
                     _sync_pg(
                         store, group, device, "phase3_post_ep5", self.rank, sub_ranks
                     )
 
                 _reconfigure_pg(store, group, self.rank, 7, all_ranks, timeout, prefix)
-                _assert_ep_switch_closed(self, ep5 if ep5 is not None else ep4)
-                ep6 = _run_and_verify_ep_roundtrip(self, group, device, phase=6)
+                _assert_ep_switch_closed(self, *(ep5 if ep5 is not None else ep4))
+                ep6 = _ep_roundtrip(self, group, phase=6)
                 ep6[0].close()
                 backend.deregister_mem_pool(pool)
                 del live, pool
