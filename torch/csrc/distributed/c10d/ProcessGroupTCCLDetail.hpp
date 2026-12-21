@@ -327,6 +327,42 @@ class TCCLEngine {
   // every rank.
   void broadcast(void* data, std::size_t total_bytes, int root);
 
+  // Mesh all-gather. `in` is this rank's contiguous shard of `per_rank_bytes`
+  // bytes; on exit out_ptrs[r] receives rank r's shard (per_rank_bytes bytes).
+  void all_gather(
+      const void* in,
+      const std::vector<void*>& out_ptrs,
+      std::size_t per_rank_bytes);
+
+  // Mesh gather (rooted): the root collects rank r's `per_rank_bytes` shard
+  // into out_ptrs[r]; every non-root rank sends `in`. out_ptrs is root-only
+  // (size_ entries); pass empty elsewhere.
+  void gather(
+      const void* in,
+      const std::vector<void*>& out_ptrs,
+      std::size_t per_rank_bytes,
+      int root);
+
+  // Mesh scatter (rooted): the root sends in_ptrs[r] (`per_rank_bytes`) to rank
+  // r; every non-root rank receives its slice into `out`. in_ptrs is root-only
+  // (size_ entries).
+  void scatter(
+      const std::vector<const void*>& in_ptrs,
+      void* out,
+      std::size_t per_rank_bytes,
+      int root);
+
+  // Mesh reduce-scatter. in_chunks[p] points at this rank's contribution
+  // destined for peer p (count_per_rank elements); on exit `out` holds the
+  // element-wise reduction across ranks of chunk number rank_. Reduces straight
+  // into `out` (no scratch).
+  template <typename T, typename ReduceOp>
+  void reduce_scatter(
+      const std::vector<const T*>& in_chunks,
+      T* out,
+      std::size_t count_per_rank,
+      ReduceOp reduce_op);
+
   // Point-to-point streams, advanced together: every (peer, direction) is an
   // ordered list of segments, cut into kChunkSize chunks with up to
   // kPipelineDepth in flight on double-buffered staging, so the copy of one
@@ -377,6 +413,39 @@ class TCCLEngine {
     std::vector<Stream> send_;
     std::vector<Stream> recv_;
   };
+
+  // Mesh (direct) all-to-all. Slab destined for peer p is [send_base +
+  // send_off[p], +send_bytes[p]); slab from peer p lands at [recv_base +
+  // recv_off[p], +recv_bytes[p]). Handles equal AND uneven (alltoallv) splits.
+  // Self slot is a local memcpy. Every peer served simultaneously through
+  // P2pStreams, recv before send (UC discipline).
+  void all_to_all(
+      const char* send_base,
+      char* recv_base,
+      const std::vector<std::size_t>& send_off,
+      const std::vector<std::size_t>& send_bytes,
+      const std::vector<std::size_t>& recv_off,
+      const std::vector<std::size_t>& recv_bytes);
+
+  // One contiguous run of bytes to send to, or receive from, one peer.
+  struct SendSeg {
+    const char* ptr;
+    std::size_t bytes;
+  };
+  struct RecvSeg {
+    char* ptr;
+    std::size_t bytes;
+  };
+
+  // Per-peer exchange, the core of all_to_all: sends
+  // the segments in sends[p] to, and receives into the segments in recvs[p]
+  // from, every peer at once, each list in order. Every (peer, direction)
+  // advances on its own, so none waits on another. Zero-byte segments are
+  // skipped; the self slot is ignored.
+  void exchange(
+      const std::vector<std::vector<SendSeg>>& sends,
+      const std::vector<std::vector<RecvSeg>>& recvs,
+      const char* what);
 
  private:
   // Core mesh primitive shared by the mesh collectives. Exchanges up to
