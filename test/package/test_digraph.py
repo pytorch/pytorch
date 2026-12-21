@@ -1,7 +1,7 @@
 # Owner(s): ["module: package/deploy"]
 
 from torch.package._digraph import DiGraph
-from torch.testing._internal.common_utils import run_tests
+from torch.testing._internal.common_utils import HardwareClassification, run_tests
 
 
 try:
@@ -13,6 +13,8 @@ except ImportError:
 
 class TestDiGraph(PackageTestCase):
     """Test the DiGraph structure we use to represent dependencies in PackageExporter"""
+
+    hw_classification = HardwareClassification.GENERIC
 
     def test_successors(self):
         g = DiGraph()
@@ -124,6 +126,41 @@ class TestDiGraph(PackageTestCase):
             '"1" -> "2"',
             '"8" -> "3"',
         }
+        self.assertEqual(actual, expected)
+
+    def test_forward_closure_multichar(self):
+        g = DiGraph()
+        g.add_edge("foo", "bar")
+        g.add_edge("bar", "baz")
+        g.add_edge("bar", "qux")
+        self.assertEqual(
+            g.forward_transitive_closure("foo"), {"foo", "bar", "baz", "qux"}
+        )
+
+    def test_backward_closure_multichar(self):
+        g = DiGraph()
+        g.add_edge("foo", "bar")
+        g.add_edge("baz", "bar")
+        self.assertEqual(g.backward_transitive_closure("bar"), {"bar", "foo", "baz"})
+
+    def test_all_paths_multichar(self):
+        g = DiGraph()
+        g.add_edge("foo", "bar")
+        g.add_edge("bar", "baz")
+        g.add_edge("qux", "baz")
+        result = g.all_paths("foo", "baz")
+        actual = {i.strip("\n") for i in result.split(";")[2:-1]}
+        expected = {'"foo" -> "bar"', '"bar" -> "baz"'}
+        self.assertEqual(actual, expected)
+
+    def test_all_paths_cycle(self):
+        g = DiGraph()
+        g.add_edge("foo", "bar")
+        g.add_edge("bar", "foo")
+        g.add_edge("bar", "baz")
+        result = g.all_paths("foo", "baz")
+        actual = {i.strip("\n") for i in result.split(";")[2:-1]}
+        expected = {'"foo" -> "bar"', '"bar" -> "foo"', '"bar" -> "baz"'}
         self.assertEqual(actual, expected)
 
 

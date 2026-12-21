@@ -64,7 +64,7 @@ TORCH_PYTHON_API py::object toPyObject(IValue ivalue);
 
 // Hack to overload the behavior of toIValue to accept Python
 // numbers in places where a Tensor is expected
-// See also torch::should_allow_numbers_as_tensors
+// See also at::should_allow_numbers_as_tensors
 class TORCH_PYTHON_API ToIValueAllowNumbersAsTensors {
   bool old_;
 
@@ -72,6 +72,9 @@ class TORCH_PYTHON_API ToIValueAllowNumbersAsTensors {
   ToIValueAllowNumbersAsTensors(bool enable);
   ~ToIValueAllowNumbersAsTensors();
 };
+
+// What an op's Python entry point sets ToIValueAllowNumbersAsTensors to.
+TORCH_PYTHON_API bool opAllowsNumbersAsTensors(c10::Symbol symbol);
 
 // Wrap Python function to guard deref
 // NB: Need VISIBILITY_HIDDEN for silencing compiler error,

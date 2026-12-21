@@ -13,6 +13,7 @@ import unittest
 from datetime import timedelta
 from functools import reduce
 from itertools import groupby
+from types import SimpleNamespace
 
 import torch
 import torch.distributed as c10d
@@ -1669,6 +1670,27 @@ class ProcessGroupGlooTest(MultiProcessTestCase):
             TypeError, "Invalid function argument.*output_tensor_lists"
         ):
             c10d.all_gather_coalesced(dummy_output_lists, dummy_input, pg)
+
+    @requires_gloo()
+    def test_unsupported_device_checks(self):
+        # send, recv and allgather_coalesced hand data pointers straight to
+        # Gloo, so they must refuse tensors outside CPU or CUDA memory (an MPS
+        # tensor's data pointer is its MTLBuffer). A meta tensor stands in for
+        # such a device on any machine.
+        store = c10d.FileStore(self.file_name, self.world_size)
+        pg = self._create_process_group_gloo(
+            store, self.rank, self.world_size, self.opts()
+        )
+        t = torch.zeros(1, device="meta")
+        peer = (self.rank + 1) % self.world_size
+        with self.assertRaisesRegex(RuntimeError, "unsupported device type"):
+            pg.send([t], peer, 0)
+        with self.assertRaisesRegex(RuntimeError, "unsupported device type"):
+            pg.recv([t], peer, 0)
+        with self.assertRaisesRegex(RuntimeError, "unsupported device type"):
+            pg.recv_anysource([t], 0)
+        with self.assertRaisesRegex(RuntimeError, "unsupported device type"):
+            pg.allgather_coalesced([[t]] * self.world_size, [t])
 
     @requires_gloo()
     def test_allgather_coalesced_async(self):
@@ -3607,6 +3629,25 @@ class CommTest(test_c10d_common.AbstractCommTest, MultiProcessTestCase):
         value = torch.tensor(float(self.rank + 1))
         c10d.all_reduce(value, group=child)
         self.assertEqual(value, torch.tensor(float(sum(rank + 1 for rank in ranks))))
+        c10d.destroy_process_group()
+
+    @requires_gloo()
+    def test_split_group_rejects_encryption_psk(self):
+        # Only NCCL backends consume encryption_psk; other parents must not
+        # silently drop it.
+        store = c10d.FileStore(self.file_name, self.world_size)
+        c10d.init_process_group(
+            backend="gloo",
+            store=store,
+            rank=self.rank,
+            world_size=self.world_size,
+        )
+        ranks = list(range(self.world_size))
+        with self.assertRaisesRegex(ValueError, "encryption_psk is not supported"):
+            c10d.split_group(
+                split_ranks=[ranks],
+                pg_options=SimpleNamespace(encryption_psk="secret"),
+            )
         c10d.destroy_process_group()
 
 
