@@ -115,6 +115,7 @@ from .exc import (
     format_frame_info,
     format_user_stack,
     get_stack_above_dynamo,
+    ObservedKeyError,
     raise_name_error,
     raise_observed_exception,
     raise_value_error,
@@ -149,7 +150,6 @@ from .source import (
     LocalSource,
     SkipGuardSource,
     Source,
-    TypeSource,
 )
 from .trace_rules import is_builtin_constant, is_forbidden
 from .utils import (
@@ -162,7 +162,6 @@ from .utils import (
     FrameState,
     get_fake_value,
     get_metrics_context,
-    get_type_mro_no_user_code,
     graph_break_dup_warning_checker,
     istype,
     LazyString,
@@ -224,20 +223,18 @@ from .variables.object_protocol import (
     _is_skipped_constant_property,
     generic_delitem,
     generic_getattr,
-    generic_getitem,
     generic_getiter,
+    generic_hasattr_str,
     generic_is_true,
     generic_setitem,
-    mro_attr_source,
-    mro_lookup,
     Py_TPFLAGS_MAPPING,
     Py_TPFLAGS_SEQUENCE,
+    pydict_merge,
     pyexception_class_check,
     pyexception_instance_check,
     pyiter_send,
     pyobject_format,
     pysequence_contains,
-    type_is_immutable,
 )
 from .variables.sets import SetVariable
 from .variables.streams import SymbolicStreamState
@@ -4411,12 +4408,15 @@ class InstructionTranslatorBase(
             )
         if not obj.is_mutable():
             raise AssertionError("expected obj.is_mutable() to be true")
+        v = v.realize()
+        callee = None
         if inst.opname == "DICT_MERGE":
-            v = v.realize()
-            if isinstance(v, ConstDictVariable):
-                # Match CALL_FUNCTION_EX's callable/NULL stack layout.
-                offset = 3 if sys.version_info >= (3, 13) else 2
-                callee = fn = self.stack[-inst.arg - offset].realize()
+            # Match CALL_FUNCTION_EX's callable/NULL stack layout.
+            offset = 3 if sys.version_info >= (3, 13) else 2
+            callee = self.stack[-inst.arg - offset].realize()
+        if isinstance(v, ConstDictVariable):
+            if callee is not None:
+                fn = callee
                 positional = self.stack[-inst.arg - 1].realize()
                 nargs = 0
                 while isinstance(fn, FunctoolsPartialVariable):
@@ -4476,49 +4476,35 @@ class InstructionTranslatorBase(
                             '`target(x, a=d["a"])` instead of expanding `**d`.'
                         )
                     )
-                side_effects = self.output.side_effects
-                if any(
-                    cls in side_effects
-                    and side_effects.has_pending_mutation_of_attr(
-                        side_effects[cls], "__iter__"
-                    )
-                    for cls in get_type_mro_no_user_code(v.python_type())
-                ):
-                    unimplemented(
-                        gb_type="kwargs expansion after iteration slot mutation",
-                        context="DICT_MERGE",
-                        explanation="Dynamo cannot expand a mapping after changing its type's __iter__.",
-                        hints=["Expand the mapping outside the compiled function."],
-                        skip_frame=True,
-                    )
-                if v.source and not type_is_immutable(v.python_type()):
-                    iter_source = mro_attr_source(
-                        self, v.python_type(), TypeSource(v.source), "__iter__"
-                    )
-                    if iter_source:
-                        install_guard(iter_source.make_guard(GuardBuilder.ID_MATCH))
-                if type_is_immutable(v.python_type()) or (
-                    mro_lookup(v.python_type(), "__iter__") is dict.__iter__
-                ):
-                    for key in v.items:
-                        if key in obj.items:
-                            self._raise_duplicate_keyword(callee, key.vt)
-                    v = ConstDictVariable(v.items, mutation_type=ValueMutationNew())
-                else:
-                    # PyDict_Merge uses the mapping protocol for a different iteration slot.
-                    snapshot = ConstDictVariable(
-                        obj.items, mutation_type=ValueMutationNew()
-                    )
-                    keys = generic_getattr(self, v, "keys").call_function(self, [], {})
-                    for key in unpack_iterable(self, keys):
-                        if pysequence_contains(
-                            self, snapshot, key
-                        ).as_python_constant():
-                            self._raise_duplicate_keyword(callee, key)
-                        value = generic_getitem(self, v, key)
-                        generic_setitem(self, snapshot, key, value)
-                    v = snapshot
-        obj.call_method(self, "update", [v], {})  # type: ignore[arg-type]
+            else:
+                name = strip_local_scope(v.source.name) if v.source else "mapping"
+                v.install_dict_order_guard(
+                    self,
+                    recompile_hint=(
+                        f"`{name}` was unpacked into a dict display; Dynamo "
+                        "copied its keys while tracing. Keeping the same keys "
+                        "in the same order avoids this failure."
+                    ),
+                )
+        # DICT_MERGE is _PyDict_MergeEx(dict, update, 2) and DICT_UPDATE is
+        # PyDict_Update; both raise TypeError for a value without keys().
+        # https://github.com/python/cpython/blob/v3.13.0/Python/bytecodes.c#L1730-L1760
+        if not isinstance(v, ConstDictVariable) and not generic_hasattr_str(
+            self, v, "keys"
+        ):
+            exc.raise_type_error(
+                self, f"'{v.python_type_name()}' object is not a mapping"
+            )
+        try:
+            pydict_merge(self, obj, v, 1 if callee is None else 2)
+        except ObservedKeyError:
+            if callee is None:
+                raise
+            error = self.exn_vt_stack.get_raised_exception()
+            if len(error.args) != 1:
+                raise
+            self.exn_vt_stack.clear_current_exception()
+            self._raise_duplicate_keyword(callee, error.args[0])
 
     DICT_UPDATE = DICT_MERGE
 

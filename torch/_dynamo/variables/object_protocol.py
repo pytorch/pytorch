@@ -65,6 +65,7 @@ from ..utils import (
     iter_mro_static_attrs,
     iter_mro_static_dicts,
     specialize_symnode,
+    unpack_iterable,
 )
 from .base import (
     AsPythonConstantNotImplementedError,
@@ -550,6 +551,52 @@ def pymapping_size(
         raise_type_error(tx, f"{obj.python_type_name()} is not a mapping")
 
     raise_type_error(tx, f"object of type {obj.python_type_name()} has no len()")
+
+
+def pymapping_keys(
+    tx: "InstructionTranslatorBase", o: VariableTracker
+) -> list[VariableTracker]:
+    # PyMapping_Keys: a dict's own keys, else list(o.keys()).
+    # https://github.com/python/cpython/blob/v3.13.0/Objects/abstract.c#L2466-L2476
+    from .dicts import ConstDictVariable
+
+    if isinstance(o, ConstDictVariable) and o.python_type() is dict:
+        return [k.vt for k in o.items]
+    keys = generic_getattr(tx, o, "keys").call_function(tx, [], {})
+    return unpack_iterable(tx, keys)
+
+
+def pydict_merge(
+    tx: "InstructionTranslatorBase",
+    a: "ConstDictVariable",
+    b: VariableTracker,
+    override: int,
+) -> None:
+    # dict_merge: copy mapping b into dict a. For a key that is already in a,
+    # override 0 keeps a's value, 1 replaces it, and 2 raises KeyError(key).
+    # A b without keys() raises AttributeError. The caller guards b's keys.
+    # https://github.com/python/cpython/blob/v3.13.0/Objects/dictobject.c#L3851-L3946
+    from .dicts import ConstDictVariable, HashableTracker
+
+    # Only a dict that keeps dict's iteration slot is read directly.
+    direct: ConstDictVariable | None = None
+    if isinstance(b, ConstDictVariable):
+        b_type = b.python_type()
+        if b.source and not type_is_immutable(b_type):
+            iter_source = mro_attr_source(tx, b_type, TypeSource(b.source), "__iter__")
+            if iter_source:
+                install_guard(iter_source.make_guard(GuardBuilder.ID_MATCH))
+        if type_is_immutable(b_type) or mro_lookup(b_type, "__iter__") is dict.__iter__:
+            direct = b
+    keys = [k.vt for k in direct.items] if direct else pymapping_keys(tx, b)
+    tx.output.side_effects.mutation(a)
+    for key in keys:
+        hkey = HashableTracker(key)
+        if override != 1 and hkey in a.items:
+            if override == 0:
+                continue
+            raise_observed_exception(KeyError, tx, args=[key])
+        a.items[hkey] = direct.items[hkey] if direct else generic_getitem(tx, b, key)
 
 
 def generic_size(
