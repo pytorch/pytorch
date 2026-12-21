@@ -54,6 +54,7 @@ from torch._prims_common import (
     type_to_dtype,
 )
 from torch._refs import (
+    addr as decomp_addr,
     logaddexp2 as decomp_logaddexp2,
     native_layer_norm as decomp_native_layer_norm,
     roll as decomp_roll,
@@ -173,6 +174,7 @@ decomps_to_exclude: list[torch._ops.OpOverload | torch._ops.OpOverloadPacket] = 
     aten.tanh_backward.default,
     aten.embedding_dense_backward,  # we fall back on xpu
     aten.native_layer_norm,  # we fall back on mtia
+    aten.addr.default,
     aten.index_add,  # we conditionally call this decomp
     aten.glu,  # inductor lowers this directly
     aten.select_scatter,  # need to be in the ATen graph in order for it to work with the re-inplacing pass
@@ -282,6 +284,15 @@ def topk_small_k(self, k, dim=-1, largest=True, sorted=True):
         values.append(torch.gather(self, dim, selected))
         key = torch.where(index == selected, torch.iinfo(torch.int32).min, key)
     return torch.cat(values, dim), torch.cat(indices, dim)
+
+
+@register_decomposition(aten.addr.default)
+def addr(self, vec1, vec2, *, beta=1, alpha=1):
+    if is_strict_cuda_triton(self.device) and any(
+        t.is_floating_point() for t in (self, vec1, vec2)
+    ):
+        return NotImplemented
+    return decomp_addr(self, vec1, vec2, beta=beta, alpha=alpha)
 
 
 @register_decomposition(aten.adaptive_max_pool3d.default)
