@@ -619,6 +619,7 @@ class CppWrapperCpuArrayRef(CppWrapperCpu):
 
     @override
     def generate_return(self, output_refs: list[str]):
+        self._end_call_site_record()
         cst_names = V.graph.constants.keys()
         arr_iface = (
             not V.graph.is_const_graph
@@ -902,6 +903,7 @@ class CppWrapperCpuArrayRef(CppWrapperCpu):
         stride,
         buffer_if_can_stack_allocate=None,
         is_pinned=False,
+        borrow=False,
     ):
         orig_stride = stride
         device_str = self.codegen_device(device)
@@ -1049,7 +1051,8 @@ class CppWrapperCpuArrayRef(CppWrapperCpu):
             buf.codegen_reference() for buf in while_loop.carried_inputs
         ]
         outer_additional_inputs = [
-            buf.codegen_reference() for buf in while_loop.additional_inputs
+            self.create_tmp_raii_handle_var_if_needed(buf.codegen_reference())
+            for buf in while_loop.additional_inputs
         ]
         carried_output_names = self._get_while_loop_carried_output_names(while_loop)
         cond_result_name = f"{name}_cond_result"
