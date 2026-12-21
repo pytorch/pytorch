@@ -28,8 +28,8 @@ The design addresses four core aspects:
 Device caching allocators typically sub-allocate many small storages from a single large device allocation, whereas driver IPC APIs export handles at the base-allocation granularity.
 
 - On the **producer** side, `DeviceAllocator::getShareIpcHandle(void* ptr)` returns a `c10::CachingDeviceAllocator::ShareableHandle` containing the base allocation's opaque IPC `handle` (`std::string`) and the byte `offset` (`ptrdiff_t`) of `ptr` within it.
-- On the **consumer** side, `DeviceAllocator::getIpcDevPtr(std::string handle)` opens the IPC handle and returns a `std::shared_ptr<void>` to the mapped base pointer. PyTorch then computes `devPtr = static_cast<char*>(basePtr.get()) + storage_offset_bytes` to reconstruct the exact storage view.
-- As a performance optimization, backends can cache opened IPC handles in `getIpcDevPtr` (for example, via a `std::weak_ptr<void>` map) so multiple storages from the same base allocation reuse a single mapping and avoid repeated driver open/close overhead.
+- On the **consumer** side, `DeviceAllocator::getIpcDevPtr(std::string handle)` opens the IPC handle and returns a `std::shared_ptr<void>` to the mapped base pointer. PyTorch then computes `devPtr = static_cast<char*>(basePtr.get()) + storage_offset_bytes` to reconstruct the exact storage view. `getIpcDevPtr` takes no device argument; PyTorch calls it under `at::DeviceGuard({acc_type, device})`, so implementations must map the handle on the current device.
+- Because the consumer's `shared_cache` is keyed by `(device, handle, offset)`, multiple storages from the same base allocation will invoke `getIpcDevPtr` repeatedly with the same handle while earlier mappings are still alive; `getIpcDevPtr` must handle this safely.
 
 #### 2. Cross-Process Reference Counting and Limbo
 
@@ -45,7 +45,7 @@ The producer's caching allocator must not recycle the underlying memory block wh
 
 To prevent the consumer from reading uninitialized or stale data from asynchronous producer kernels:
 
-- When `IPCSentData` is constructed, PyTorch records an interprocess `c10::Event` on the producer's current stream and serializes its handle via `event_->ipcHandle()`.
+- When `IPCSentData` is constructed, PyTorch records a `c10::Event` created with `EventFlag::INTERPROCESS | EventFlag::BLOCKING` on the producer's current stream and serializes its handle via `event_->ipcHandle()`.
 - Once the live interprocess event limit (`IPC_MAXIMUM_EVENTS_TO_USE`) is reached, PyTorch falls back to synchronizing the producer's current stream (`stream.synchronize()`) and sets `event_sync_required` to `false`.
 - On the consumer side, if `event_sync_required` is `true`, `THPStorage_newSharedDevice` reconstructs the `c10::Event` from `event_handle` and inserts a device-side wait on the consumer's current stream (`event.block(at::accelerator::getCurrentStream(device))`).
 
@@ -61,13 +61,15 @@ To enable Event and Tensor IPC for an accelerator backend (including `PrivateUse
 
 | Component | Base Class | Required Methods | Purpose |
 |---|---|---|---|
-| **Event IPC** | `c10::impl::DeviceGuardImplInterface` | `getEventIPCHandle`, `reconstructEventFromIPCHandle`, `record`, `block`, `destroyEvent` | Export/import interprocess events and order producer/consumer streams |
+| **Event IPC** | `c10::impl::DeviceGuardImplInterface` | `getEventIPCHandle`, `reconstructEventFromIPCHandle`, `record`, `block`, `destroyEvent`, `synchronizeStream` | Export/import interprocess events and synchronize producer/consumer streams |
 | **Memory IPC** | `c10::DeviceAllocator` | `getShareIpcHandle`, `getIpcDevPtr` | Export base allocation handle + byte offset; open mapped base pointers |
 | **OOM Reclamation (Recommended)** | Allocator OOM retry path | Call `at::detail::IPCCollect()` | Reclaim released `IPCSentData` blocks from limbo before failing on OOM |
 
 ### 1. Implement Event IPC in `DeviceGuardImpl`
 
-Override `getEventIPCHandle` and `reconstructEventFromIPCHandle` (along with the standard event lifecycle methods `record`, `block`, `queryEvent`, `synchronizeEvent`, and `destroyEvent`) in your `c10::impl::DeviceGuardImplInterface` implementation (see {doc}`guard`). Validate that `flag & c10::EventFlag::INTERPROCESS` is set when exporting a handle, and lazily create the backend event if `*event == nullptr`.
+Override `getEventIPCHandle`, `reconstructEventFromIPCHandle`, `record`, `block`, `destroyEvent`, and `synchronizeStream` in your `c10::impl::DeviceGuardImplInterface` implementation. `synchronizeStream` is needed because the producer falls back to `stream.synchronize()` once `IPC_MAXIMUM_EVENTS_TO_USE` is reached and the consumer's storage deleter synchronizes its current stream on free; `destroyEvent` defaults to a no-op, so omitting it may leak reconstructed events.
+
+In `getEventIPCHandle`, test `flag & c10::EventFlag::INTERPROCESS` rather than checking `flag` for exact equality (since other flags such as `EventFlag::BLOCKING` may also be set), and lazily create the backend event if `*event == nullptr`.
 
 See [`c10/cuda/impl/CUDAGuardImpl.h`](https://github.com/pytorch/pytorch/blob/main/c10/cuda/impl/CUDAGuardImpl.h) and [`c10/xpu/impl/XPUGuardImpl.h`](https://github.com/pytorch/pytorch/blob/main/c10/xpu/impl/XPUGuardImpl.h) for reference implementations.
 
@@ -91,9 +93,9 @@ See [`aten/src/ATen/cuda/IPCCollectCallback.cpp`](https://github.com/pytorch/pyt
 
 No extra Python reduction code is required for standard `torch.Event` and `torch.Tensor` objects:
 
-- [`torch/multiprocessing/reductions.py`](https://github.com/pytorch/pytorch/blob/main/torch/multiprocessing/reductions.py) automatically handles `torch.Event` and all non-CPU, non-meta `torch.Tensor` instances via `storage._share_device_()` and `_new_shared_device()`.
+- [`torch/multiprocessing/reductions.py`](https://github.com/pytorch/pytorch/blob/main/torch/multiprocessing/reductions.py) automatically handles `torch.Event`, `torch.cuda.Event`, `torch.xpu.Event`, and all non-CPU, non-meta `torch.Tensor` instances via `storage._share_device_()` and `_new_shared_device()`.
 - Before calling `_new_shared_device()`, `_rebuild_device_tensor` invokes `torch._C._accelerator_init()` so backends that rely on lazy initialization are initialized in the consumer process.
-- If your backend exposes a custom Python `Event` subclass (not inheriting from `torch.Event`), register it with `multiprocessing.reduction.register(MyEvent, _reduce_event)` and implement `ipc_handle()` and `from_ipc_handle(device, handle)`.
+- Because `ForkingPickler` dispatches by exact `type(obj)` without walking the MRO (and `torch.Event` does not define `__reduce__`), any other Python `Event` class—including subclasses of `torch.Event`—must be registered explicitly via `multiprocessing.reduction.register`. Subclasses of `torch.Event` inherit `device`, `ipc_handle()`, and `from_ipc_handle(device, handle)`; standalone classes must implement all three.
 
 ### 5. Testing
 
