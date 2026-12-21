@@ -3726,7 +3726,7 @@ PerfettoTraceLogger::GenericGpuHardwareTracks PerfettoTraceLogger::
             static_cast<uint8_t>(hwQueueKey.kind),
             hwQueueKey.deviceId,
             hwQueueKey.id)
-      : "named_" + std::to_string(queueDeviceId) + "_" + std::string(queueName);
+      : fmt::format("named_{}_{}", queueDeviceId, queueName);
   tracks.queueUuid =
       getOrCreateGenericGpuTrackUuid("hardware_queue_" + descriptorKey);
 
@@ -3742,7 +3742,7 @@ PerfettoTraceLogger::GenericGpuHardwareTracks PerfettoTraceLogger::
     // includes the kind, device and raw ID. For HSA it deliberately excludes
     // the HIP stream: multiple streams may share one queue.
     const auto hash =
-        fnv1a64(std::to_string(processUuid_) + "_" + descriptorKey);
+        fnv1a64(fmt::format("{}_{}", processUuid_, descriptorKey));
     tracks.hwQueueId = hash | kDerivedId;
   }
   byQueue.emplace(hwQueueIid, tracks);
