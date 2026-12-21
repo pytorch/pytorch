@@ -39,7 +39,7 @@ class TestTorqTile(TestCase):
         self.assertEqual(
             actual,
             (a.double() @ b.double()).to(dtype),
-            atol=0.25 if dtype == torch.bfloat16 else 0.02,
+            atol=0.02,
             rtol=0.01,
         )
         self.assertEqual(
@@ -57,7 +57,7 @@ class TestTorqTile(TestCase):
         self.assertEqual(
             actual,
             (0.5 * (a.double() @ b.double()) + 0.25 * c.double()).to(dtype),
-            atol=0.25 if dtype == torch.bfloat16 else 0.02,
+            atol=0.02,
             rtol=0.01,
         )
         self.assertEqual(

@@ -9,4 +9,9 @@ Other dtypes and GEMM parameters use the existing CPUBlas implementation.
 Runtime detection checks Vector policy and required ISA before any kernel call.
 Set `TORCH_TORQ_TILE=0` before starting the process to disable this dispatch.
 
-On a compatible board, run `PYTORCH_TEST_WITH_TORQ_TILE=1 python test/test_torq_tile.py`.
+The torq-tile tests are skipped by default. They have been verified on a native
+RISC-V runner in Ruyi CI. To run them on a compatible board, use
+
+```bash
+PYTORCH_TEST_WITH_TORQ_TILE=1 python test/test_torq_tile.py
+```
