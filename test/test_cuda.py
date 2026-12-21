@@ -13902,6 +13902,41 @@ for args in ((a, b), (a, b, False)):
                 None,
             )
 
+    @unittest.skipIf(TEST_CUDAMALLOCASYNC, "requires the native caching allocator")
+    @unittest.skipIf(
+        not TEST_CUDA_GRAPH, "CUDA >= 11.0 or ROCM >= 5.3 required for graphs"
+    )
+    @unittest.skipIf(TEST_WITH_ROCM, "graph allocators are not tested on ROCm")
+    def test_python_allocator_free_keeps_pending_exception(self):
+        # a free through a Python allocator while an exception propagates
+        # keeps the exception (the allocator is made current by routing a
+        # capture's allocations to it)
+        arena = torch.empty(1 << 20, dtype=torch.uint8, device="cuda")
+        top = [arena.data_ptr()]
+        live = {}
+
+        def alloc(size, device, stream):
+            ptr = top[0]
+            top[0] += (size + 511) // 512 * 512
+            live[ptr] = size
+            return ptr
+
+        def free(ptr, size, device, stream):
+            del live[ptr]
+
+        x = torch.ones(1024, device="cuda")
+        allocator = torch._C._cuda_createPythonAllocator(alloc, free)
+        pool = torch.cuda.graph_pool_handle()
+        with (
+            torch.cuda._memory_planning._route_capture_allocations(allocator, pool),
+            torch.cuda.graph(torch.cuda.CUDAGraph(), pool=pool),
+        ):
+            # x * 2, made by the Python allocator, is freed while the
+            # exception propagates
+            with self.assertRaisesRegex(RuntimeError, "must match the size"):
+                (x * 2) + torch.ones(3, device="cuda")
+            self.assertEqual(live, {})
+
     @unittest.skipIf(TEST_WITH_ROCM, "requires CUDA runtime bindings")
     @unittest.skipIf(TEST_CUDAMALLOCASYNC, "requires the native caching allocator")
     @requires_cuda_python_bindings
