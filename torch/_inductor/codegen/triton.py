@@ -1735,6 +1735,16 @@ class TritonOverrides(OpOverrides):
         return cls._shaped_constant(value, dtype, shape=[])
 
     @staticmethod
+    def add(x, y):
+        if (
+            utils.is_strict_cuda_triton()
+            and cast(Any, get_dtype_handler()).add(x, y) == torch.float64
+        ):
+            x = TritonOverrides._cast_libdevice_arg(x, torch.float64)
+            y = TritonOverrides._cast_libdevice_arg(y, torch.float64)
+        return f"{x} + {y}"
+
+    @staticmethod
     def sub(x, y):
         if (
             isinstance(x, CSEVariable)
@@ -1747,6 +1757,12 @@ class TritonOverrides(OpOverrides):
             # inputs; nan/inf inputs should still produce nan like x - x.
             non_finite = f"({TritonOverrides.isnan(x)} | {TritonOverrides.isinf(x)})"
             return f"tl.where({non_finite}, {x} * 0.0, 0.0)"
+        if (
+            utils.is_strict_cuda_triton()
+            and cast(Any, get_dtype_handler()).sub(x, y) == torch.float64
+        ):
+            x = TritonOverrides._cast_libdevice_arg(x, torch.float64)
+            y = TritonOverrides._cast_libdevice_arg(y, torch.float64)
         return f"{x} - {y}"
 
     @staticmethod
@@ -8819,6 +8835,7 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
             ),
             "launch_pdl": cls._enable_pdl_codegen(),
             "disable_ftz": config.eager_numerics.disable_ftz,
+            "strict_pointwise": config.strict_pointwise,
         }
 
     @classmethod
