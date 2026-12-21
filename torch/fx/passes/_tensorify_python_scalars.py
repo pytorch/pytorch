@@ -418,12 +418,22 @@ def _tensorify_impl(
         val_proxy: MetaProxy,
         compute_dtype: torch.dtype,
     ) -> tuple[Any, list[Any]]:
-        # Fold SymFloat value= on addcmul/addcdiv into addcmul(self, op(t1, t2), value).
+        # Match eager's rounding for a value only known at run time:
+        #   value = +-1  -> fma(value * t1, t2, self), and value * t1 is exact
+        #   other values -> fma(value, op(t1, t2), self)
         self_compute = _upcast_tensor_proxy(args[0], compute_dtype)
         tensor1_compute = _upcast_tensor_proxy(args[1], compute_dtype)
         tensor2_compute = _upcast_tensor_proxy(args[2], compute_dtype)
         inner = inner_op(tensor1_compute, tensor2_compute)
-        return torch.ops.aten.addcmul.default, [self_compute, inner, val_proxy]
+
+        # XPU eager uses one FMA for 1 but not for -1 (see addcmul_uses_single_fma).
+        is_xpu = self_compute.node.meta["val"].device.type == "xpu"
+        magnitude = val_proxy if is_xpu else torch.ops.aten.abs.default(val_proxy)
+        is_unit = torch.ops.aten.eq.Scalar(magnitude, 1.0)
+        signed_tensor1 = torch.ops.aten.mul.Tensor(tensor1_compute, val_proxy)
+        factor1 = torch.ops.aten.where.self(is_unit, signed_tensor1, val_proxy)
+        factor2 = torch.ops.aten.where.self(is_unit, tensor2_compute, inner)
+        return torch.ops.aten.addcmul.default, [self_compute, factor1, factor2]
 
     failed_tensorify_ops: set[str] = set()
     nodes = list(graph.nodes)
@@ -551,9 +561,25 @@ def _tensorify_impl(
                                 a, compute_dtype, out_device, local_symbols
                             )
                         except NotImplementedError:
-                            transform = False
-                            failed = True
-                            break
+                            # The sweep at the end specializes a weight made of float
+                            # inputs. It can't specialize an `.item()` weight, and no
+                            # decomposition can branch on one, so keep lerp branchless.
+                            weight_symbols = a.meta["val"].node.expr.free_symbols
+                            if (
+                                node.target is not torch.ops.aten.lerp.Scalar
+                                or not compute_dtype.is_floating_point
+                                or all(
+                                    symbol_is_type(symbol, SymT.FLOAT)
+                                    for symbol in weight_symbols
+                                )
+                            ):
+                                transform = False
+                                failed = True
+                                break
+                            proxy = torch.ops.aten.scalar_tensor.default(
+                                MetaProxy(a, tracer=tracer, fake_mode=fake_mode),
+                                dtype=compute_dtype,
+                            )
                         args.append(proxy)
                     elif isinstance(a, fx.Node):
                         args.append(MetaProxy(a, tracer=tracer, fake_mode=fake_mode))

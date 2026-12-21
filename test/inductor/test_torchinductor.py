@@ -22351,21 +22351,64 @@ def forward(self, arg0_1: "Sym(s77)", arg1_1: "Sym(s27)", arg2_1: "Sym(s53)", ar
         b = torch.randn(64, 64, device=GPU_TYPE, dtype=dtype)
         c = torch.randn(64, 64, device=GPU_TYPE, dtype=dtype)
 
+        # Eager addcmul uses a single FMA for +-1. sub guards on alpha == 1, so 1.0 would
+        # recompile it: check that value on addcmul only.
+        general = (0.9, -0.7, 0.0123)
+        with_units = (*general, 1.0, -1.0)
         for backend in ("inductor", "aot_eager"):
-            for op in (
-                lambda x, y, z, s: torch.add(x, y, alpha=s),
-                lambda x, y, z, s: torch.sub(x, y, alpha=s),
-                lambda x, y, z, s: torch.addcmul(x, y, z, value=s),
-                lambda x, y, z, s: torch.lerp(x, y, s),
+            for op, values in (
+                (
+                    lambda x, y, z, s: torch.add(x, y, alpha=s),
+                    general,
+                ),
+                (
+                    lambda x, y, z, s: torch.sub(x, y, alpha=s),
+                    general,
+                ),
+                (
+                    lambda x, y, z, s: torch.addcmul(x, y, z, value=s),
+                    with_units,
+                ),
+                (
+                    lambda x, y, z, s: x.clone().addcmul_(y, z, value=s),
+                    with_units,
+                ),
+                (
+                    lambda x, y, z, s: torch.lerp(x, y, s),
+                    general,
+                ),
             ):
                 torch._dynamo.reset()
                 cnt = CompileCounterWithBackend(backend)
                 compiled = torch.compile(op, backend=cnt)
-                for s in (0.9, -0.7, 0.0123):
+                for s in values:
                     self.assertEqual(
                         compiled(a, b, c, s), op(a, b, c, s), atol=atol, rtol=rtol
                     )
                 self.assertEqual(cnt.frame_count, 1)
+
+    @xfail_if_triton_cpu
+    @requires_cuda_and_triton
+    @parametrize("dtype", [torch.float32, torch.float64])
+    @torch._dynamo.config.patch(capture_scalar_outputs=True)
+    def test_tensorify_lerp_unsupported_item_weight(self, dtype):
+        """An `.item()` weight that the pass can't translate (Mod) still compiles."""
+        atol = 1e-5 if TEST_WITH_ROCM else 0
+        rtol = 1e-5 if TEST_WITH_ROCM else 0
+        a = torch.randn(16, 16, device=GPU_TYPE, dtype=dtype)
+        b = torch.randn(16, 16, device=GPU_TYPE, dtype=dtype)
+
+        def fn(x, y, w):
+            return torch.lerp(x, y, w.item() % 1.0)
+
+        cnt = CompileCounterWithBackend("inductor")
+        compiled = torch.compile(fn, backend=cnt)
+        for w in (0.3, 0.8, 1.6):
+            weight = torch.tensor(w, device=GPU_TYPE)
+            self.assertEqual(
+                compiled(a, b, weight), fn(a, b, weight), atol=atol, rtol=rtol
+            )
+        self.assertEqual(cnt.frame_count, 1)
 
     @xfail_if_triton_cpu
     @requires_cuda_and_triton

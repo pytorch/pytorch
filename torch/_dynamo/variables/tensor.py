@@ -2217,7 +2217,16 @@ class TensorVariable(VariableTracker):
         *,
         value: Any | None = None,
     ) -> Any | None:
-        if value is not None and config.enable_dynamo_decompositions:
+        # A SymFloat value stays on aten.addcmul_: tensorify_python_scalars picks the
+        # single FMA at run time when the value turns out to be +-1.
+        is_symfloat = (
+            isinstance(value, SymNodeVariable) and value.python_type() is float
+        )
+        if (
+            value is not None
+            and not is_symfloat
+            and config.enable_dynamo_decompositions
+        ):
             from torch._inductor import inductor_prims
 
             fma_var = _create_internal_torch_function(inductor_prims.fma)
