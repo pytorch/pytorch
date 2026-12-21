@@ -5904,11 +5904,22 @@ def inplace_constant_pad_nd(
         current_node = V.graph.current_node
         if current_node is None:
             return True  # be conservative
-        users = tuple(current_node.users)
-        if len(users) == 1 and users[0].target in (
-            aten.mm.default,
-            aten.addmm.default,
-        ):
+        gemm_ops = (aten.mm.default, aten.addmm.default, aten.bmm.default)
+
+        def only_gemm_users(node):
+            # pad_mm shares one pad across the GEMMs reading a source, some of
+            # which read it through a permute / t
+            return bool(node.users) and all(
+                u.target in gemm_ops
+                or (
+                    isinstance(u.target, torch._ops.OpOverload)
+                    and is_view(u.target)
+                    and only_gemm_users(u)
+                )
+                for u in node.users
+            )
+
+        if only_gemm_users(current_node):
             return False
 
         return True  # be conservative
@@ -5920,17 +5931,48 @@ def inplace_constant_pad_nd(
     if len(padding) != 4 or len(x.get_size()) != 2:
         return None
 
-    # No harm to realize since we already know that
-    # the op can not be fused into the single user.
-    # It need to be realized later anyways.
-    x.realize()
+    if padding[0] != 0 or padding[2] != 0 or padding[3] != 0:
+        return None
 
-    # If x is a view (e.g. a SliceView), realizing it just realizing the
-    # underlying storage. x itself is still a view.
+    npad = padding[1]
+    if not V.graph.sizevars.statically_known_gt(npad, 0):
+        return None
+
+    # Realizing a view (e.g. a SliceView) only realizes the underlying storage;
+    # x itself stays a view and the pad would then copy it. Leave views to
+    # _pad_as_cat, which computes the producer straight into the padded buffer.
+    if not isinstance(x, ir.TensorBox) or not isinstance(x.data, ir.StorageBox):
+        return None
+
+    size = x.get_size()
+    rowsize = size[1]
+
+    def has_slack(strides):
+        sizevars = V.graph.sizevars
+        return strides[1] == 1 and sizevars.statically_known_geq(
+            strides[0], rowsize + npad
+        )
+
+    def padded_strides(strides):
+        # the strides a flexible layout gets when frozen (comprehensive padding)
+        if config.comprehensive_padding:
+            return ir.Layout._pad_strides(strides, size, x.get_dtype())
+        return strides
+
+    predicted = None
+    if not isinstance(x.data.data, ir.Buffer):
+        # An unrealized producer only pays for the pad when its padded strides
+        # leave slack; otherwise leave it unrealized, so _pad_as_cat lowers the
+        # pad to one kernel that writes the producer and the zeros over the
+        # padded width (a producer realized into a padded-stride slice of odd
+        # width is a much slower kernel).
+        predicted = padded_strides(ir.FlexibleLayout.contiguous_strides(size))
+        if not has_slack(predicted):
+            return None
+        x.realize()
+
     if (
-        not isinstance(x, ir.TensorBox)
-        or not isinstance(x.data, ir.StorageBox)
-        or not (
+        not (
             isinstance(x.data.data, ir.ComputedBuffer)
             or (
                 config.can_inplace_pad_graph_input
@@ -5940,27 +5982,36 @@ def inplace_constant_pad_nd(
         or not x.data.data.name
     ):
         return None
-    x.freeze_layout()
 
-    _, layout = ir.as_storage_and_layout(x)
+    bufname = x.data.data.name
+    layout = x.data.data.layout
+    if isinstance(layout, ir.FlexibleLayout):
+        # Predict the frozen strides without freezing: a buffer with no slack
+        # stays flexible so _pad_as_cat can realize it into the padded buffer
+        # instead of copying it.
+        if predicted is None:
+            predicted = padded_strides(layout.stride)
+        if not has_slack(predicted):
+            return None
+        x.data.data.freeze_layout_with_exact_strides(predicted)
+        layout = x.data.data.layout
+
+    # The slack past each row must belong to x's own allocation, sized by
+    # buffer_to_padded_size. A NonOwningLayout buffer (e.g. a cat input written into
+    # its slice of the cat output) shares rows with other buffers, a comm buffer is
+    # allocated without the padding, and a second pad of x would overwrite the
+    # first one's padded size.
+    if type(layout) is not ir.FixedLayout or bufname in V.graph.buffer_to_padded_size:
+        return None
     strides = layout.stride
     if strides[1] != 1:
         return None
 
-    if padding[0] != 0 or padding[2] != 0 or padding[3] != 0:
-        return None
-
-    npad = padding[1]
-    if not V.graph.sizevars.statically_known_gt(npad, 0):
-        return None
-
     stride0 = strides[0]
-    rowsize = layout.size[1]
 
     if stride0 < rowsize + npad:
         return None
 
-    bufname = x.data.data.name
     padded_size = [layout.size[0], layout.size[1] + npad]
     V.graph.buffer_to_padded_size[bufname] = padded_size
     resized_x = as_strided(

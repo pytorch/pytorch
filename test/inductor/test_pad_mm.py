@@ -1,4 +1,6 @@
 # Owner(s): ["module: inductor"]
+import contextlib
+import re
 import unittest
 
 import torch
@@ -18,6 +20,7 @@ from torch._inductor.fx_passes.pad_mm import (
     get_padded_length,
     is_mm_compute_bound,
     is_padded_faster,
+    share_pads,
     should_exclude_padding_time,
     should_pad,
     should_pad_bench_key,
@@ -25,6 +28,7 @@ from torch._inductor.fx_passes.pad_mm import (
 )
 from torch._inductor.test_case import run_tests, TestCase
 from torch._inductor.utils import fresh_cache, is_big_gpu, run_and_get_code
+from torch._subclasses.fake_tensor import FakeTensorMode
 from torch.testing import FileCheck
 from torch.testing._internal.common_utils import (
     HardwareClassification,
@@ -821,6 +825,166 @@ class PadMMTest(TestCase):
         compiled = torch.compile(fn)(x, y)
         self.assertEqual(compiled, expected)
         self.assertEqual(compiled.stride(), expected.stride())
+
+    def test_share_pads(self):
+        aten = torch.ops.aten
+        g = torch.fx.Graph()
+        x = g.placeholder("x")
+        with FakeTensorMode():
+            x.meta["val"] = torch.empty(64, 59, dtype=torch.bfloat16)
+        pad_a = g.call_function(aten.constant_pad_nd.default, (x, [0, 5, 0, 0]))
+        xt = g.call_function(aten.permute.default, (x, [1, 0]))
+        xt.meta["val"] = x.meta["val"].permute(1, 0)
+        pad_b = g.call_function(aten.constant_pad_nd.default, (xt, [0, 0, 0, 5]))
+        pad_c = g.call_function(aten.constant_pad_nd.default, (x, [0, 5, 0, 0]))
+        pad_d = g.call_function(aten.constant_pad_nd.default, (x, [0, 0, 0, 8]))
+        xtt = g.call_function(aten.permute.default, (xt, [1, 0]))
+        pad_e = g.call_function(aten.constant_pad_nd.default, (xtt, [0, 5, 0, 0]))
+        out = g.output((pad_a, pad_b, pad_c, pad_d, pad_e))
+
+        # pad_b moved below one permute, pad_e below two; pad_c and both moved
+        # pads deduped into pad_a
+        self.assertEqual(share_pads(g), 6)
+        pads = [n for n in g.nodes if n.target is aten.constant_pad_nd.default]
+        self.assertEqual([n.args for n in pads], [(x, [0, 5, 0, 0]), (x, [0, 0, 0, 8])])
+        a, b, c, d, e = out.args[0]
+        self.assertIs(a, pads[0])
+        self.assertIs(c, pads[0])
+        self.assertIs(d, pads[1])
+        self.assertIs(b.target, aten.permute.default)
+        self.assertIs(b.args[0], pads[0])
+        self.assertEqual(tuple(b.meta["val"].shape), (64, 64))
+        self.assertIs(e.target, aten.permute.default)
+        self.assertIs(e.args[0].args[0], pads[0])
+        self.assertEqual(tuple(e.meta["val"].shape), (64, 64))
+
+    def _two_linears(self):
+        # one bf16 activation (permute + clone) feeds two linears
+        # with K = 689 and N = 59 / 96; fwd + bwd give six misaligned GEMMs
+        def f(x, w1, w2):
+            a = x.t().contiguous()
+            y1 = a @ w1.to(torch.bfloat16).t()
+            y2 = a @ w2.to(torch.bfloat16).t()
+            return y1.float().sigmoid().mean() + y2.float().sigmoid().mean()
+
+        def step(fn, x, w1, w2):
+            for t in (x, w1, w2):
+                t.grad = None
+            fn(x, w1, w2).backward()
+            return [t.grad for t in (x, w1, w2)]
+
+        def inputs(m):
+            torch.manual_seed(0)
+            x = torch.randn(689, m, device=GPU_TYPE, dtype=torch.bfloat16)
+            w1 = torch.randn(59, 689, device=GPU_TYPE)
+            w2 = torch.randn(96, 689, device=GPU_TYPE)
+            return [t.requires_grad_() for t in (x, w1, w2)]
+
+        return f, step, inputs
+
+    def _accept_pads(self):
+        # every pad_mm benchmark says "padded is faster"
+        return (
+            unittest.mock.patch(
+                "torch._inductor.fx_passes.pad_mm.get_do_bench",
+                return_value=lambda fn: (fn(), 1.0)[1],
+            ),
+            unittest.mock.patch(
+                "torch._inductor.fx_passes.pad_mm._skip_do_bench_times", True
+            ),
+        )
+
+    @fresh_cache()
+    def test_pad_shared_producer_once(self):
+        f, step, inputs = self._two_linears()
+        m = 4096
+        ref = step(f, *inputs(m))
+        counters.clear()
+        with contextlib.ExitStack() as stack:
+            for p in self._accept_pads():
+                stack.enter_context(p)
+            got, codes = run_and_get_code(step, torch.compile(f), *inputs(m))
+        for r, g in zip(ref, got):
+            torch.testing.assert_close(r, g, rtol=2e-2, atol=2e-2)
+        fwd, bwd = codes
+        # the activation is written once, straight into its K-padded buffer,
+        # and saved padded: no [m, 689] buffer and no second pad in the backward
+        FileCheck().check_count(
+            f"empty_strided_{GPU_TYPE}(({m}, 696), (696, 1), torch.bfloat16)",
+            1,
+            exactly=True,
+        ).run(fwd)
+        # the unpadded activation is never built; the backward reads the saved
+        # padded one
+        FileCheck().check_not(f"({m}, 689)").run(fwd)
+        FileCheck().check(f"({m}, 696), (696, 1), 'input'").run(bwd)
+
+    @fresh_cache()
+    def test_pad_shared_producer_dynamic_no_recompile(self):
+        from torch._dynamo.testing import CompileCounterWithBackend
+
+        f, step, inputs = self._two_linears()
+        cnt = CompileCounterWithBackend("inductor")
+        cf = torch.compile(f, backend=cnt)
+        with contextlib.ExitStack() as stack:
+            for p in self._accept_pads():
+                stack.enter_context(p)
+            codes = None
+            for m in (4096, 4096 + 64, 2048):
+                args = inputs(m)
+                torch._dynamo.mark_dynamic(args[0], 1)
+                ref = step(f, *args)
+                if codes is None:
+                    got, codes = run_and_get_code(step, cf, *args)
+                else:
+                    got = step(cf, *args)
+                for r, g in zip(ref, got):
+                    torch.testing.assert_close(r, g, rtol=2e-2, atol=2e-2)
+        # K and N are static and padded; the dynamic M is not, and needs no guard
+        self.assertEqual(cnt.frame_count, 1)
+        fwd = codes[0]
+        sym = re.search(r"\((s\d+), 696\), \(696, 1\), torch.bfloat16", fwd).group(1)
+        self.assertNotIn(f"({sym}, 689), (689, 1), torch.bfloat16", fwd)
+
+    @fresh_cache()
+    def test_permuted_producer_pad_is_priced_as_zero_tail(self):
+        # The linear reads the bf16 weight cast through a permute. share_pads
+        # moves the pad below the permute, so the cast writes the padded buffer
+        # and the pad costs its zero tail, not a copy of the weight.
+        def f(x, w, b):
+            w, b = w.to(torch.bfloat16), b.to(torch.bfloat16)
+            return torch.nn.functional.linear(x * 2, w, b)
+
+        x = torch.randn(1024, 689, device=GPU_TYPE, dtype=torch.bfloat16)
+        w = torch.randn(96, 689, device=GPU_TYPE) / 689**0.5
+        b = torch.randn(96, device=GPU_TYPE)
+        times = iter([2.0, 1.0])
+        pad_times = []
+
+        def bench(fn):
+            fn()
+            return next(times)
+
+        def record(ori_time, pad_time):
+            pad_times.append(pad_time)
+            return is_padded_faster(ori_time, pad_time)
+
+        pad_mm = "torch._inductor.fx_passes.pad_mm"
+        with (
+            unittest.mock.patch(f"{pad_mm}.get_do_bench", return_value=bench),
+            unittest.mock.patch(f"{pad_mm}.is_mm_compute_bound", return_value=True),
+            unittest.mock.patch(f"{pad_mm}.is_padded_faster", side_effect=record),
+            # 1e5 bytes/ms: the two zero tails cost 0.16 ms, a weight copy 2.7 ms
+            unittest.mock.patch(
+                "torch._inductor.utils.get_device_dram_gbps", return_value=0.1
+            ),
+        ):
+            out, (code,) = run_and_get_code(torch.compile(f), x, w, b)
+        torch.testing.assert_close(out, f(x, w, b), rtol=5e-2, atol=5e-2)
+        tails = (1024 * 7 + 7 * 96) * 2
+        self.assertEqual(len(pad_times), 1)
+        self.assertAlmostEqual(pad_times[0], 1.0 + tails / 1e5)
+        FileCheck().check("(1024, 696)").run(code)
 
 
 @instantiate_parametrized_tests

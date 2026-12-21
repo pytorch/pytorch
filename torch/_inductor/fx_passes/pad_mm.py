@@ -1,3 +1,4 @@
+import contextlib
 import functools
 import itertools
 import math
@@ -331,7 +332,9 @@ def addmm_replace(
 ) -> Tensor:
     k_padded_length = get_padded_length(mat1.shape[1], get_alignment_size(mat1))
     n_padded_length = get_padded_length(mat2.shape[1], get_alignment_size(mat2))
-    m_padded_length = get_padded_length(mat1.shape[0], get_alignment_size(mat1))
+    m_padded_length = 0
+    if _pad_m(mat1, mat1.shape[0], mat1.shape[1], mat2.shape[1]):
+        m_padded_length = get_padded_length(mat1.shape[0], get_alignment_size(mat1))
     return pad_addmm(
         input,
         mat1,
@@ -383,6 +386,25 @@ def is_mm_compute_bound(
     machine_balance = machine_balance * 0.5
 
     return arithmetic_intensity > machine_balance
+
+
+def _m_contiguous(mat1: Tensor) -> bool:
+    """M is the contiguous dim of mat1 (a transposed read, e.g. grad.t() in a
+    grad-weight GEMM): the one place where cuBLAS alignment applies to M."""
+    return statically_known_true(mat1.stride(-2) == 1)
+
+
+def _pad_m(mat1: Tensor, m: int, k: int, n: int) -> bool:
+    """Whether an odd M is padded. Always on the compute-bound (benchmarked
+    copy) path and under force_shape_pad; a memory-bound GEMM whose pads fold
+    into their producers pads M only when an operand reads M contiguously (the
+    output is row-major, so its alignment depends on N alone)."""
+    m_hint, k_hint, n_hint = hint_symbols((m, k, n))
+    return (
+        torch._inductor.config.force_shape_pad
+        or is_mm_compute_bound(m_hint, k_hint, n_hint, mat1.dtype, mat1.device)
+        or _m_contiguous(mat1)
+    )
 
 
 @functools.cache
@@ -478,13 +500,20 @@ def get_non_view_def(node: torch.fx.Node) -> torch.fx.Node:
 def should_exclude_padding_time(match: Match, arg_name: str) -> bool:
     from torch._prims_common import is_contiguous_or_false
 
-    node_def = get_non_view_def(match.kwargs[arg_name])
+    node = match.kwargs[arg_name]
+    node_def = get_non_view_def(node)
 
     # constant padding converts tensors to contiguous so even if the input tensor
     # can be planned layout transform is not free. TODO - way to pad and preserve layout ?
     # Use is_contiguous_or_false to avoid guarding on data-dependent expressions
     # with unbacked symints - returns False instead of raising an error.
-    if not is_contiguous_or_false(fetch_fake_tensors(match, (arg_name,))[0]):
+    # A permute of a contiguous tensor is as plannable as the tensor: share_pads
+    # moves the pad below the permute, so the producer writes the padded buffer.
+    if not is_contiguous_or_false(node.meta["val"]) and not (
+        node.op == "call_function"
+        and node.target in _PERMUTE_OPS
+        and is_contiguous_or_false(node.args[0].meta["val"])  # type: ignore[union-attr]
+    ):
         return False
 
     # TODO - see issue https://github.com/pytorch/pytorch/issues/128889
@@ -667,15 +696,27 @@ def _should_pad(
         ):
             return True
 
-        # Check if operation is compute bound (performance check)
-        if not is_mm_compute_bound(
-            m_concrete, k_concrete, n_concrete, mat1.dtype, mat1.device
-        ):
-            return False
-
         is_bmm = op is torch.ops.aten.bmm
         mat1_pre_padded = should_exclude_padding_time(match, "mat1")
         mat2_pre_padded = should_exclude_padding_time(match, "mat2")
+        if not is_mm_compute_bound(
+            m_concrete, k_concrete, n_concrete, mat1.dtype, mat1.device
+        ):
+            # A memory-bound GEMM can still win when every operand that needs
+            # padding is written by a producer the pad folds into (the pad then
+            # costs only its zero columns, and misaligned 16-bit operands run on
+            # slower kernels). M matters only where it is read contiguously
+            # (see _pad_m); a candidate that only needs an M pad elsewhere is done.
+            if not _m_contiguous(mat1):
+                m_padded_length = 0
+            pads_absorbed = (
+                mat1_pre_padded or not (m_padded_length or k_padded_length)
+            ) and (mat2_pre_padded or not (k_padded_length or n_padded_length))
+            if not pads_absorbed or not (
+                m_padded_length or k_padded_length or n_padded_length
+            ):
+                return False
+
         # The pad is priced, not timed: in the compiled graph it is an Inductor
         # kernel, often fused into its producer, not eager constant_pad_nd.
         batch = (0,) if is_bmm else ()
@@ -727,14 +768,16 @@ def _should_pad(
         mat2 = realize_tensor(mat2)
         if input is not None:
             input = realize_tensor(input)
-        mat1_pad = pad_mat1(
+        mat1_pad = _pad_keeping_layout(
             mat1,
+            pad_mat1,
             m_padded_length=m_padded_length,
             k_padded_length=k_padded_length,
             is_bmm=is_bmm,
         )
-        mat2_pad = pad_mat2(
+        mat2_pad = _pad_keeping_layout(
             mat2,
+            pad_mat2,
             k_padded_length=k_padded_length,
             n_padded_length=n_padded_length,
             is_bmm=is_bmm,
@@ -961,8 +1004,10 @@ def pad_mm(
 
 def mm_replace(mat1: Tensor, mat2: Tensor) -> Tensor:
     k_padded_length = get_padded_length(mat1.shape[1], get_alignment_size(mat1))
-    m_padded_length = get_padded_length(mat1.shape[0], get_alignment_size(mat1))
     n_padded_length = get_padded_length(mat2.shape[1], get_alignment_size(mat2))
+    m_padded_length = 0
+    if _pad_m(mat1, mat1.shape[0], mat1.shape[1], mat2.shape[1]):
+        m_padded_length = get_padded_length(mat1.shape[0], get_alignment_size(mat1))
     return pad_mm(
         mat1,
         mat2,
@@ -1015,7 +1060,9 @@ def pad_bmm(
 def bmm_replace(mat1: Tensor, mat2: Tensor) -> Tensor:
     k_padded_length = get_padded_length(mat1.shape[2], get_alignment_size(mat1))
     n_padded_length = get_padded_length(mat2.shape[2], get_alignment_size(mat2))
-    m_padded_length = get_padded_length(mat1.shape[1], get_alignment_size(mat1))
+    m_padded_length = 0
+    if _pad_m(mat1, mat1.shape[1], mat1.shape[2], mat2.shape[2]):
+        m_padded_length = get_padded_length(mat1.shape[1], get_alignment_size(mat1))
     return pad_bmm(
         mat1,
         mat2,
@@ -1023,6 +1070,110 @@ def bmm_replace(mat1: Tensor, mat2: Tensor) -> Tensor:
         k_padded_length,
         n_padded_length,
     )
+
+
+_PERMUTE_OPS = (aten.permute.default, aten.t.default)
+
+
+def _pad_keeping_layout(
+    t: Tensor, pad_fn: Callable[..., Tensor], *, is_bmm: bool, **lengths: int
+) -> Tensor:
+    """Benchmark-side pad in the layout the graph will have: share_pads moves
+    the pad of a transposed operand below the permute, so pad the contiguous
+    base and transpose back."""
+    if is_bmm or t.stride(0) != 1 or t.stride(1) == 1:
+        return pad_fn(t, is_bmm=is_bmm, **lengths)
+    if pad_fn is pad_mat1:
+        first, last = lengths["m_padded_length"], lengths["k_padded_length"]
+    else:
+        first, last = lengths["k_padded_length"], lengths["n_padded_length"]
+    return aten.constant_pad_nd(t.t(), [0, first, 0, last]).t()
+
+
+def _pad_through_permute(
+    graph: torch.fx.Graph, pad: torch.fx.Node
+) -> torch.fx.Node | None:
+    """constant_pad_nd(permute(x)) -> permute(constant_pad_nd(x)), so the
+    transposed operand of a grad-weight GEMM pads the same node as the forward
+    GEMM's operand. Returns the new pad node, or None if pad does not read a
+    permute."""
+    from torch._guards import detect_fake_mode
+
+    src = pad.args[0]
+    if (
+        not isinstance(src, torch.fx.Node)
+        or src.op != "call_function"
+        or src.target not in _PERMUTE_OPS
+    ):
+        return None
+    base = src.args[0]
+    if not isinstance(base, torch.fx.Node) or "val" not in base.meta:
+        return None
+    ndim = base.meta["val"].dim()
+    permute_op = (
+        aten.t.default if src.target is aten.t.default else aten.permute.default
+    )
+    if permute_op is aten.t.default:
+        if ndim != 2:
+            return None
+        dims = [1, 0]
+    else:
+        dims = [d % ndim for d in src.args[1]]  # type: ignore[union-attr]
+    padding = pad.args[1]
+    if not isinstance(padding, (list, tuple)) or not all(
+        isinstance(p, int) for p in padding
+    ):
+        return None
+    # padding lists pairs from the last dim backwards; pair j of the permuted
+    # tensor belongs to dim ndim-1-j, i.e. to base dim dims[ndim-1-j]
+    pairs = list(zip(padding[::2], padding[1::2]))
+    pairs += [(0, 0)] * (ndim - len(pairs))
+    base_pairs = [(0, 0)] * ndim
+    for j, pair in enumerate(pairs):
+        base_pairs[ndim - 1 - dims[ndim - 1 - j]] = pair
+    base_padding = [p for pair in base_pairs for p in pair]
+    fake_mode = detect_fake_mode([base.meta["val"]]) or contextlib.nullcontext()
+    with graph.inserting_before(pad):
+        new_pad = graph.call_function(
+            aten.constant_pad_nd.default, (base, base_padding, *pad.args[2:])
+        )
+        new_src = graph.call_function(permute_op, (new_pad, *src.args[1:]))
+    with fake_mode:
+        new_pad.meta.update(pad.meta)
+        new_pad.meta["val"] = aten.constant_pad_nd.default(
+            base.meta["val"], *new_pad.args[1:]
+        )
+        new_src.meta.update(src.meta)
+        new_src.meta["val"] = permute_op(new_pad.meta["val"], *new_src.args[1:])
+    for n in (new_pad, new_src):
+        n.meta.pop("tensor_meta", None)
+    pad.replace_all_uses_with(new_src)
+    graph.erase_node(pad)
+    if not src.users:
+        graph.erase_node(src)
+    return new_pad
+
+
+def share_pads(graph: torch.fx.Graph) -> int:
+    """pad_mm pads per GEMM, so a source read by several GEMMs (the forward,
+    grad-input and grad-weight GEMMs of one linear) gets one pad node, and one
+    padded buffer, per GEMM. Keep one constant_pad_nd per (source, padding,
+    value) so the source is padded, and its producer run, once."""
+    count = 0
+    for pad in [n for n in graph.nodes if n.target is aten.constant_pad_nd.default]:
+        # a transposed read may sit under several permutes (permute(permute(x)))
+        while (moved := _pad_through_permute(graph, pad)) is not None:
+            pad = moved
+            count += 1
+    first: dict[tuple[Any, ...], torch.fx.Node] = {}
+    for node in [n for n in graph.nodes if n.target is aten.constant_pad_nd.default]:
+        key = (node.args[0], tuple(node.args[1]), *node.args[2:], *node.kwargs.items())
+        keep = first.setdefault(key, node)
+        if keep is not node:
+            node.replace_all_uses_with(keep)
+            graph.erase_node(node)
+            count += 1
+    return count
 
 
 @functools.cache
