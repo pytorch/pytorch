@@ -8,7 +8,7 @@ from typing import Any
 from unittest.mock import patch
 
 from ...autotune_process import TensorMeta
-from ...ir import Buffer, FlexibleLayout, IRNode, Layout
+from ...ir import Buffer, fixed_layout_snapshot, IRNode, Layout
 from ...utils import IndentedBuffer, unique
 from ...virtualized import V
 from ..common import KernelTemplate
@@ -52,13 +52,11 @@ class ROCmTemplate(KernelTemplate):
         """
         super().__init__(name)
         self.original_input_nodes = input_nodes
-        self.input_nodes = []
         # Operation choices retain these layouts without constraining other choices.
-        for node in input_nodes:
-            input_layout = node.get_layout()
-            if isinstance(input_layout, FlexibleLayout):
-                input_layout = input_layout.get_fixed_layout_without_freezing()
-            self.input_nodes.append(Buffer(name=node.get_name(), layout=input_layout))
+        self.input_nodes = [
+            Buffer(name=node.get_name(), layout=fixed_layout_snapshot(node))
+            for node in input_nodes
+        ]
         self.output_node: Buffer = Buffer(name="buf_out", layout=layout)
         self.input_reorder = input_reorder
         self.layout = layout

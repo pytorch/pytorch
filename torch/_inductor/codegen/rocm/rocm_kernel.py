@@ -263,13 +263,18 @@ class ROCmTemplateCaller(ChoiceCaller):
             raise AssertionError("expected self.bmreq to be set")
         from ...select_algorithm import get_strides_with_layout_constraints
 
-        nodes_by_name = {node.get_name(): node for node in self.input_nodes}
+        # args follow self.input_nodes; the kernel takes the deduped, reordered
+        # inputs described by input_tensor_meta
+        inputs_by_name = {
+            node.get_name(): (node, arg)
+            for node, arg in zip(self.input_nodes, args, strict=True)
+        }
         sizevars = V.graph.sizevars
         benchmark_inputs = []
-        for arg, meta in zip(args, self.bmreq.input_tensor_meta, strict=True):
+        for meta in self.bmreq.input_tensor_meta:
             if meta.name is None:
                 raise AssertionError("ROCm benchmark inputs must have buffer names")
-            node = nodes_by_name[meta.name]
+            node, arg = inputs_by_name[meta.name]
             source_strides = get_strides_with_layout_constraints(node)
             strides = sizevars.optimization_hints(source_strides)
             if tuple(strides) != tuple(meta.strides):
