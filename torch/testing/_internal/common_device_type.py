@@ -37,6 +37,7 @@ from torch.testing._internal.common_utils import (
     compose_parametrize_fns,
     dtype_name,
     get_tracked_input,
+    has_pytest,
     IS_FBCODE,
     IS_MACOS,
     IS_REMOTE_GPU,
@@ -2128,6 +2129,25 @@ def _test_device(self, device):
     return self.device
 
 
+PYTORCH_SKIP_MPS_LARGE_TESTS = os.getenv("PYTORCH_SKIP_MPS_LARGE_TESTS", "0") == "1"
+
+
+def _maybe_skip_mps_large_test(device):
+    if torch.device(device).type == "mps" and PYTORCH_SKIP_MPS_LARGE_TESTS:
+        raise unittest.SkipTest(
+            "Skipped by env variable PYTORCH_SKIP_MPS_LARGE_TESTS=1"
+        )
+
+
+# The mps_large CI config selects tests with this marker
+def _mark_mps_large_test(fn, device):
+    if has_pytest and (device is None or torch.device(device).type == "mps"):
+        import pytest
+
+        fn = pytest.mark.mps_large(fn)
+    return fn
+
+
 def largeTensorTest(size, device=None, inductor=TEST_WITH_TORCHINDUCTOR):
     """Skip test if the device has insufficient memory to run the test
 
@@ -2146,6 +2166,7 @@ def largeTensorTest(size, device=None, inductor=TEST_WITH_TORCHINDUCTOR):
         def dep_fn(self, *args, **kwargs):
             size_bytes: int = size(self, *args, **kwargs) if callable(size) else size
             _device = _test_device(self, device)
+            _maybe_skip_mps_large_test(_device)
 
             # If this is running with GPU cpp_wrapper, the autotuning step will generate
             # an additional array of the same size as the input.
@@ -2156,7 +2177,7 @@ def largeTensorTest(size, device=None, inductor=TEST_WITH_TORCHINDUCTOR):
 
             return fn(self, *args, **kwargs)
 
-        return dep_fn
+        return _mark_mps_large_test(dep_fn, device)
 
     return inner
 
@@ -2176,6 +2197,7 @@ def largeMPSBufferTest(size, device=None):
         @wraps(fn)
         def dep_fn(self, *args, **kwargs):
             _device = _test_device(self, device)
+            _maybe_skip_mps_large_test(_device)
             if torch.device(_device).type == "mps":
                 size_bytes = size(self, *args, **kwargs) if callable(size) else size
                 # The allocator's check is strict, so match it with >=.
@@ -2186,7 +2208,7 @@ def largeMPSBufferTest(size, device=None):
 
             return fn(self, *args, **kwargs)
 
-        return dep_fn
+        return _mark_mps_large_test(dep_fn, device)
 
     return inner
 

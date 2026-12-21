@@ -49,6 +49,11 @@ test_python_all() {
 test_python_mps() {
   setup_test_python
 
+  # Large tensor tests only run in the mps_large config (mac-mps-large.yml)
+  if [[ "$TEST_CONFIG" != "mps_large" ]]; then
+    export PYTORCH_SKIP_MPS_LARGE_TESTS=1
+  fi
+
   time PYTORCH_TEST_WITH_SLOW=1 python test/run_test.py --verbose --mps
 
   assert_git_not_dirty

@@ -2528,6 +2528,7 @@ def run_tests(
     periodic_marker = {
         "periodic": "periodic and not periodic_daily",
         "periodic_daily": "periodic_daily",
+        "mps_large": "mps_large",
     }.get(TEST_CONFIG)
 
     # Orthogonal min-GPU threshold on the `multigpu` tests, applied by a pytest
