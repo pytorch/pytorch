@@ -2206,7 +2206,10 @@ def native_batch_norm_helper(
         running_var_cast = running_var.to(dtype=computation_dtype, copy=True)
         if _is_strict_cuda(input.device):
             # Eager returns the running stats unchanged, in their own dtype.
-            new_running_mean, new_running_var = running_mean.clone(), running_var.clone()
+            new_running_mean, new_running_var = (
+                running_mean.clone(),
+                running_var.clone(),
+            )
         else:
             new_running_mean, new_running_var = running_mean_cast, running_var_cast
         running_mean, running_var = running_mean_cast, running_var_cast
