@@ -5723,18 +5723,18 @@ def _reflection_or_replication_pad(
     # Use the original input (a), not result, because _unsafe_index can
     # produce non-standard strides — so suggest_memory_format(result) may
     # not reflect the desired output format.
-    #
-    # CPU vs CUDA/XPU/MPS eager behavior differs:
-    #   CPU:  allocates output via at::empty_like with suggest_memory_format,
-    #         preserving the input's format (e.g. channels_last).
-    #   CUDA/XPU/MPS: kernel writes to a flat contiguous buffer with linear indexing,
-    #         always producing contiguous output regardless of input format.
-    if a.device.type in ("cuda", "mps", "xpu"):
-        memory_format = torch.contiguous_format
-    else:
-        memory_format = utils.suggest_memory_format(a)
-    result = result.contiguous(memory_format=memory_format)
-    return result
+    if a.device.type in ("cuda", "xpu"):
+        return result.contiguous()
+    memory_format = utils.suggest_memory_format(a)
+    if a.device.type == "mps" and dim > 1:
+        from torch.fx.experimental.symbolic_shapes import statically_known_true
+
+        # contiguous() can keep ambiguous singleton or empty strides. Match
+        # the exact strides allocated by the MPS kernel, even for empty batches.
+        if statically_known_true(result.numel() == 0):
+            return result.clone(memory_format=memory_format)
+        return result.to(memory_format=memory_format)
+    return result.contiguous(memory_format=memory_format)
 
 
 @register_decomposition(aten.reflection_pad1d_backward)
@@ -5825,6 +5825,8 @@ def _reflection_pad_backward(grad_output, x, padding):
 
         grad = accumulate(grad, outs, index_ranges)
 
+    if x.device.type == "mps" and dim > 1:
+        return grad.to(memory_format=utils.suggest_memory_format(x))
     return grad
 
 
