@@ -1139,12 +1139,10 @@ class DeviceCachingAllocator {
     return true;
   }
 
-  bool trigger_free_memory_callbacks() {
-    bool freed_memory = false;
+  void trigger_free_memory_callbacks() {
     for (const auto& name : FreeXPUMemoryCallbacksRegistry()->Keys()) {
-      freed_memory |= FreeXPUMemoryCallbacksRegistry()->Create(name)->Execute();
+      FreeXPUMemoryCallbacksRegistry()->Create(name)->Execute();
     }
-    return freed_memory;
   }
 
   bool alloc_block(
@@ -1789,7 +1787,7 @@ class DeviceCachingAllocator {
     // Outside mutex to avoid deadlocks.
     auto context = maybeGatherContext(RecordContext::STATE);
 
-    std::scoped_lock<std::recursive_mutex> lock(mutex);
+    std::unique_lock<std::recursive_mutex> lock(mutex);
     if (!is_capture_context()) [[likely]] {
       process_events(context);
     }
@@ -1801,9 +1799,17 @@ class DeviceCachingAllocator {
 
     // First, try to get a block from the existing pool.
     bool block_found = get_free_block(params);
-    // Trigger callbacks and retry search
-    block_found = block_found ||
-        (trigger_free_memory_callbacks() && get_free_block(params));
+    if (!block_found) {
+      // Callbacks may free blocks, which acquires the GIL and other devices'
+      // mutexes, so they must run unlocked.
+      lock.unlock();
+      trigger_free_memory_callbacks();
+      lock.lock();
+      // The pool may have changed while unlocked.
+      params.pool = &get_pool(size, &queue);
+      params.stat_types = get_stat_types_for_pool(*params.pool);
+      block_found = get_free_block(params);
+    }
     // Can't reuse an existing block, try to get a new one.
     if (!block_found) {
       block_found = alloc_block(params, false, context) ||

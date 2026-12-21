@@ -909,8 +909,6 @@ class TestMultiprocessingCUDA(_MultiprocessingTestMixin, TestCase):
     TEST_WITH_TSAN,
     "TSAN is not fork-safe since we're forking in a multi-threaded environment",
 )
-@unittest.skipIf(not TEST_CUDA_IPC, "CUDA IPC not available")
-@unittest.skipIf(not TEST_XPU_IPC, "XPU IPC not available")
 class TestMultiprocessingAccelerator(_MultiprocessingTestMixin, TestCase):
     hw_classification = HardwareClassification.ACCELERATOR
 
@@ -918,6 +916,8 @@ class TestMultiprocessingAccelerator(_MultiprocessingTestMixin, TestCase):
         super().setUp()
         if self.device_type == "cuda" and not TEST_CUDA_IPC:
             self.skipTest("CUDA IPC not available")
+        if self.device_type == "xpu" and not TEST_XPU_IPC:
+            self.skipTest("XPU IPC not available")
 
     def tearDown(self):
         if torch.accelerator.is_available():
