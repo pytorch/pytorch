@@ -477,7 +477,7 @@ class DispatchKeySet final {
     }
   }
 #else
-  // returns the index in the operator table of highest priority key in the the
+  // returns the index in the operator table of highest priority key in the
   // keyset Note that we could in theory implement this using
   // highestPriorityTypeId(), but this code is very hotpath and we can do it
   // faster without it.
