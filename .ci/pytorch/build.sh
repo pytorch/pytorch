@@ -56,11 +56,6 @@ if [[ "$BUILD_ENVIRONMENT" == *cuda* ]]; then
   fi
 fi
 
-if [[ "$BUILD_ENVIRONMENT" == *cuda12* ]]; then
-  # The CI preset for CUDA turns FBGEMM off; the CUDA 12 builds keep it.
-  export USE_FBGEMM=1
-fi
-
 if [[ ${BUILD_ENVIRONMENT} == *"parallelnative"* ]]; then
   export ATEN_THREADING=NATIVE
 fi
@@ -114,6 +109,8 @@ if [[ "$BUILD_ENVIRONMENT" == *riscv64*cross* ]]; then
 
   export USE_CUDA=0
   export USE_MKLDNN=0
+  # This build has no preset; the CPU presets turn the benchmark on for the other builds.
+  export BUILD_STATIC_RUNTIME_BENCHMARK=ON
 
   # common.sh exports CC=gcc/CXX=g++ for every *gcc* BUILD_ENVIRONMENT, which
   # matches this one and clobbers the cross toolchain the image sets. Put it
@@ -302,11 +299,7 @@ if [[ "$BUILD_ENVIRONMENT" != *libtorch* ]]; then
     python -mpip install numpy==2.0.2
   fi
 
-  # WERROR comes from the CI preset: on, except for ROCm and XPU, which fail with it.
-  # s390x also fails with it and shares the CPU preset.
-  if [[ "$BUILD_ENVIRONMENT" == *s390x* ]]; then
-    export WERROR=0
-  fi
+  # WERROR comes from the CI preset: on, except for ROCm, XPU and s390x, which fail with it.
   python -m build --wheel --no-isolation
   pip_install_whl "$(echo dist/*.whl)"
 
