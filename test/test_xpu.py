@@ -1147,6 +1147,28 @@ print(torch.xpu.is_initialized())
 
         torch.xpu.set_per_process_memory_fraction(orig_fraction)
 
+    def test_allocator_memory_fraction_setting(self):
+        def run_test(fraction):
+            env = {k: v for k, v in os.environ.items() if not k.endswith("_ALLOC_CONF")}
+            env["PYTORCH_ALLOC_CONF"] = f"per_process_memory_fraction:{fraction}"
+            script = "import torch; print(torch.xpu.get_per_process_memory_fraction())"
+            return subprocess.run(
+                [sys.executable, "-c", script],
+                env=env,
+                text=True,
+                check=True,
+                capture_output=True,
+            )
+
+        self.assertEqual(run_test(0.5).stdout.strip(), "0.5")
+        self.assertEqual(run_test(1.0).stdout.strip(), "1.0")
+        for fraction in (-0.1, 1.1):
+            with self.assertRaises(subprocess.CalledProcessError) as e:
+                run_test(fraction)
+            self.assertIn(
+                "'per_process_memory_fraction' must be in [0, 1]", e.exception.stderr
+            )
+
     def test_memory_allocation(self):
         torch.xpu.empty_cache()
         prev_allocated = torch.xpu.memory_allocated()

@@ -3,6 +3,7 @@
 #include <c10/util/irange.h>
 #include <c10/xpu/XPUCachingAllocator.h>
 
+#include <cmath>
 #include <deque>
 #include <functional>
 #include <mutex>
@@ -705,8 +706,7 @@ class DeviceCachingAllocator {
   ska::flat_hash_map<xpu::XPUStream, std::deque<std::pair<sycl::event, Block*>>>
       xpu_events;
   DeviceIndex device_index;
-  size_t allowed_memory_maximum = 0;
-  bool set_fraction = false;
+  std::optional<size_t> allowed_memory_maximum{std::nullopt};
   std::vector<ExpandableSegment*> expandable_segments;
   bool record_history = false;
   std::atomic<CreateContextFn> context_recorder_;
@@ -1147,10 +1147,10 @@ class DeviceCachingAllocator {
     }
     bool active_pool =
         p.pool->owner_PrivatePool && p.pool->owner_PrivatePool->allocator();
-    if (set_fraction &&
+    if (allowed_memory_maximum.has_value() &&
         stats.reserved_bytes[static_cast<size_t>(StatType::AGGREGATE)].current +
                 size >
-            allowed_memory_maximum) {
+            allowed_memory_maximum.value()) {
       return false;
     } else if (AcceleratorAllocatorConfig::use_expandable_segments()) {
       TORCH_CHECK(
@@ -1771,7 +1771,10 @@ class DeviceCachingAllocator {
   DeviceCachingAllocator(DeviceIndex device_index)
       : large_blocks(/* small */ false),
         small_blocks(/* small */ true),
-        device_index(device_index) {}
+        device_index(device_index) {
+    setMemoryFraction(
+        AcceleratorAllocatorConfig::per_process_memory_fraction());
+  }
 
   Block* malloc(DeviceIndex device, size_t orig_size, sycl::queue& queue) {
     // Outside mutex to avoid deadlocks.
@@ -1805,8 +1808,9 @@ class DeviceCachingAllocator {
           allocator.load()->getMemoryInfo(device_index);
 
       std::string allowed_info;
-      if (set_fraction) {
-        allowed_info = format_size(allowed_memory_maximum) + " allowed; ";
+      if (allowed_memory_maximum.has_value()) {
+        allowed_info =
+            format_size(allowed_memory_maximum.value()) + " allowed; ";
       }
 
       auto allocated_bytes =
@@ -2238,24 +2242,31 @@ class DeviceCachingAllocator {
   }
 
   double getMemoryFraction() {
-    if (!set_fraction) {
+    if (!allowed_memory_maximum.has_value()) {
       return 1.0;
     }
 
     const auto device_total =
         xpu::get_raw_device(device_index)
             .get_info<sycl::info::device::global_mem_size>();
-    return static_cast<double>(allowed_memory_maximum) /
+    return static_cast<double>(allowed_memory_maximum.value()) /
         static_cast<double>(device_total);
   }
 
   void setMemoryFraction(double fraction) {
-    const auto device_total =
-        xpu::get_raw_device(device_index)
-            .get_info<sycl::info::device::global_mem_size>();
-    allowed_memory_maximum =
-        static_cast<size_t>(fraction * static_cast<double>(device_total));
-    set_fraction = true;
+    TORCH_CHECK(
+        0 <= fraction && fraction <= 1,
+        "invalid fraction:",
+        fraction,
+        ". Please set within [0, 1].");
+    allowed_memory_maximum = std::nullopt;
+    if (fraction < 1.0) {
+      const auto device_total =
+          xpu::get_raw_device(device_index)
+              .get_info<sycl::info::device::global_mem_size>();
+      allowed_memory_maximum = static_cast<size_t>(
+          std::round(fraction * static_cast<double>(device_total)));
+    }
   }
 
   void createOrIncrefPool(
