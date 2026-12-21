@@ -59,8 +59,8 @@ from .constant import ConstantVariable
 from .ctx_manager import GenericContextWrappingVariable
 from .functions import UserFunctionVariable, UserMethodVariable
 from .lazy import LazyVariableTracker
-from .lists import TupleVariable
 from .tensor import TensorVariable
+from .tuples import TupleVariable
 from .user_defined import UserDefinedObjectVariable
 
 

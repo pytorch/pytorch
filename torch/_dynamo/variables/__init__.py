@@ -66,6 +66,7 @@ from .ctx_manager import (
     WithExitFunctionVariable,
     XPUDeviceVariable,
 )
+from .deques import DequeIteratorVariable, DequeReverseIteratorVariable, DequeVariable
 from .descriptors import (
     BoundBuiltinMethodVariable,
     ClassMethodDescriptorVariable,
@@ -147,17 +148,10 @@ from .lists import (
     BaseListVariable,
     ByteArrayIteratorVariable,
     ByteArrayVariable,
-    DequeIteratorVariable,
-    DequeReverseIteratorVariable,
-    DequeVariable,
     ListIteratorVariable,
     ListReverseIteratorVariable,
     ListVariable,
-    RangeVariable,
-    SizeVariable,
     SliceVariable,
-    TupleIteratorVariable,
-    TupleVariable,
 )
 from .memory import CUDAMemPoolContextVariable, CUDAMemPoolVariable
 from .misc import (
@@ -187,6 +181,7 @@ from .nn_module import (
     UnspecializedNNModuleVariable,
 )
 from .optimizer import OptimizerVariable
+from .ranges import RangeVariable
 from .sdpa import SDPAParamsVariable
 from .sets import (
     DictKeySetVariable,
@@ -212,6 +207,7 @@ from .tensor import (
 )
 from .torch import TorchCtxManagerClassVariable, TorchInGraphFunctionVariable
 from .torch_function import TensorWithTFOverrideVariable
+from .tuples import SizeVariable, TupleIteratorVariable, TupleVariable
 from .user_defined import (
     DefaultDictVariable,
     FrozenDataClassVariable,

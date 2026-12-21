@@ -31,7 +31,8 @@ def _check_for_gradient_edge(var: VariableTracker, arg_name: str) -> None:
     cannot be traced through.
     """
     from .dicts import ConstDictVariable
-    from .lists import BaseListVariable, TupleVariable
+    from .lists import BaseListVariable
+    from .tuples import TupleVariable
 
     if isinstance(var, UserDefinedTupleVariable) and type(var.value) is GradientEdge:
         # Try to get source info for context
@@ -110,8 +111,9 @@ def _collect_tensors_with_sources(
 
     from .dicts import ConstDictVariable
     from .lazy import LazyVariableTracker
-    from .lists import BaseListVariable, TupleVariable
+    from .lists import BaseListVariable
     from .tensor import TensorVariable
+    from .tuples import TupleVariable
 
     results: list[tuple[torch.Tensor, str | None]] = []
     if isinstance(var, TensorVariable):
@@ -174,8 +176,9 @@ def _collect_placeholder_nodes(var: "VariableTracker") -> list[torch.fx.Node]:
     See NOTE [Detecting lost autograd linkage in closure-captured tensors].
     """
     from .lazy import LazyVariableTracker
-    from .lists import BaseListVariable, TupleVariable
+    from .lists import BaseListVariable
     from .tensor import TensorVariable
+    from .tuples import TupleVariable
 
     result: list[torch.fx.Node] = []
     if isinstance(var, TensorVariable):
