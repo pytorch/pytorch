@@ -17,6 +17,8 @@ from torch._inductor.fx_passes.pad_mm import (
     get_pad_cache,
     get_padded_length,
     is_mm_compute_bound,
+    is_padded_faster,
+    should_exclude_padding_time,
     should_pad,
     should_pad_bench_key,
     should_pad_mm_bf16,
@@ -479,6 +481,7 @@ class PadMMTest(TestCase):
         # Size must require padding to 4 elements; the compute-bound heuristic is
         # patched below so the cache-key assertions do not depend on GPU model.
         size = [61, 61]
+        counters.clear()
         with (
             unittest.mock.patch(
                 "torch._inductor.fx_passes.pad_mm.is_mm_compute_bound",
@@ -490,27 +493,79 @@ class PadMMTest(TestCase):
             ),
         ):
             mm(torch.rand(size, device=GPU_TYPE), torch.rand(size, device=GPU_TYPE))
-            local_cache = get_pad_cache().get_local_cache()
-            self.assertEqual(len(local_cache), 2)
-            FileCheck().check_count("exclude_pad:False", 2, exactly=True).run(
-                repr(local_cache)
-            )
+            # the unpadded and the padded GEMM's times
+            self.assertEqual(len(get_pad_cache().get_local_cache()), 2)
+            self.assertEqual(counters["inductor"]["pad_mm_bench"], 1)
 
             @torch.compile()
             def mm(a, b):
                 return (a + 1) @ b
 
             mm(torch.rand(size, device=GPU_TYPE), torch.rand(size, device=GPU_TYPE))
-            local_cache = get_pad_cache().get_local_cache()
-            # reuse original base timing
-            self.assertEqual(len(local_cache), 3)
+            # a pre-padded operand only changes the pad's price: both times are reused
+            self.assertEqual(len(get_pad_cache().get_local_cache()), 2)
+            self.assertEqual(counters["inductor"]["pad_mm_bench"], 1)
 
-            FileCheck().check_count("exclude_pad:False", 3, exactly=True).run(
-                repr(local_cache)
+    def test_pad_cost_is_priced_from_bytes(self):
+        # A graph input is padded by a copy; an operand whose producer can write
+        # the padded layout only adds the zero tail.
+        times = iter([2.0, 1.0])
+        decisions = []
+
+        def bench(fn):
+            fn()
+            return next(times)
+
+        def record(ori_time, pad_time):
+            decisions.append(is_padded_faster(ori_time, pad_time))
+            return decisions[-1]
+
+        a = torch.rand([61, 61], device=GPU_TYPE)
+        b = torch.rand([61, 61], device=GPU_TYPE)
+        pad_mod = "torch._inductor.fx_passes.pad_mm"
+        with (
+            unittest.mock.patch(f"{pad_mod}.is_mm_compute_bound", return_value=True),
+            unittest.mock.patch(f"{pad_mod}.get_do_bench", return_value=bench),
+            unittest.mock.patch(f"{pad_mod}.is_padded_faster", side_effect=record),
+            # 1e4 bytes/ms: the two copies cost 6.3 ms, the two zero tails 0.3 ms
+            unittest.mock.patch(
+                "torch._inductor.utils.get_device_dram_gbps", return_value=0.01
+            ),
+        ):
+            torch.compile(lambda a, b: a @ b)(a, b)
+            torch.compile(lambda a, b: (a + 1) @ (b + 1))(a, b)
+        self.assertEqual(decisions, [False, True])
+
+    def test_pad_bench_times_single_gemms(self):
+        # Neither timed arm runs a pad: a host that launches slower than the GPU
+        # runs short kernels would otherwise time the pad kernels' launches.
+        timed_ops = []
+
+        def bench(fn):
+            activities = [torch.profiler.ProfilerActivity.CPU]
+            with torch.profiler.profile(activities=activities) as prof:
+                fn()
+            names = [e.key for e in prof.key_averages()]
+            timed_ops.append(
+                [n for n in names if n in ("aten::addmm", "aten::constant_pad_nd")]
             )
-            FileCheck().check_count("exclude_pad:True", 1, exactly=True).run(
-                repr(local_cache)
-            )
+            return 1.0
+
+        bias = torch.rand([64], device=GPU_TYPE)
+        x = torch.rand([64, 61], device=GPU_TYPE)
+        w = torch.rand([61, 64], device=GPU_TYPE)
+        with (
+            unittest.mock.patch(
+                "torch._inductor.fx_passes.pad_mm.is_mm_compute_bound",
+                return_value=True,
+            ),
+            unittest.mock.patch(
+                "torch._inductor.fx_passes.pad_mm.get_do_bench",
+                return_value=bench,
+            ),
+        ):
+            torch.compile(lambda b, x, w: torch.addmm(b, x, w))(bias, x, w)
+        self.assertEqual(timed_ops, [["aten::addmm"], ["aten::addmm"]])
 
     @inductor_config.patch(force_disable_caches=True)
     def test_force_disable_caches_skips_pad_cache(self):
@@ -543,6 +598,12 @@ class PadMMTest(TestCase):
     @fresh_cache()
     @inductor_config.patch(max_pointwise_cat_inputs=2)
     def test_exclude_cat_padding(self):
+        excluded = []
+
+        def record(match, arg_name):
+            excluded.append((arg_name, should_exclude_padding_time(match, arg_name)))
+            return excluded[-1][1]
+
         @torch.compile()
         def mm(inps, b):
             return torch.cat(inps) @ b
@@ -550,17 +611,16 @@ class PadMMTest(TestCase):
         inp = torch.rand([2046, 2046], device=GPU_TYPE)
         inp2 = torch.rand([2046, 2046], device=GPU_TYPE)
 
-        inps = inp.chunk(3)
-        mm(inps, inp2)
-        FileCheck().check_count("exclude_pad:False", 2, exactly=True).run(
-            repr(get_pad_cache().get_local_cache())
-        )
+        with unittest.mock.patch(
+            "torch._inductor.fx_passes.pad_mm.should_exclude_padding_time",
+            side_effect=record,
+        ):
+            mm(inp.chunk(3), inp2)
+            self.assertNotIn(("mat1", True), excluded)
 
-        inps = inp.chunk(2)
-        mm(inps, inp2)
-        FileCheck().check_count("exclude_pad:False", 3, exactly=True).run(
-            repr(get_pad_cache().get_local_cache())
-        )
+            excluded.clear()
+            mm(inp.chunk(2), inp2)
+            self.assertIn(("mat1", True), excluded)
 
     @unittest.skipIf(
         not HAS_GPU_AND_TRITON or not _bf16_large_k_needs_pad(torch.device(GPU_TYPE)),
@@ -1240,6 +1300,18 @@ class PadMMDeviceAgnosticTest(TestCase):
             get_do_bench("xpu")(lambda: None)
         forwarded = mock_bench.call_args.kwargs
         self.assertEqual(forwarded, {"warmup": 5, "device_type": "xpu"})
+
+    def test_get_do_bench_replays_a_cuda_graph_on_cuda(self):
+        from torch._inductor.runtime.benchmarking import benchmarker
+
+        with unittest.mock.patch.object(
+            benchmarker, "benchmark_gpu_with_cuda_graph", return_value=1.0
+        ) as mock_bench:
+            get_do_bench("cuda")(lambda: None)
+        forwarded = mock_bench.call_args.kwargs
+        self.assertEqual(
+            forwarded, {"cudagraph_unroll": 10, "warmup": 5, "device_type": "cuda"}
+        )
 
 
 if __name__ == "__main__":
