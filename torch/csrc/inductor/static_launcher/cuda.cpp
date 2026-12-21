@@ -782,7 +782,7 @@ inline CUdeviceptr getPointerFast(PyObject* obj) {
   // (or Parameter). Use CheckExact — a single Py_TYPE pointer comparison —
   // instead of THPVariable_Check which also calls PyObject_IsInstance.
   if (THPVariable_CheckExact(obj)) [[likely]] {
-    auto tensor = THPVariable_Unpack(obj);
+    const auto& tensor = THPVariable_Unpack(obj);
     TORCH_CHECK(
         tensor.defined(),
         "_FastCudaLauncher: received undefined tensor argument");
@@ -813,11 +813,18 @@ inline CUdeviceptr getPointerFast(PyObject* obj) {
 // Per-call:  only grid, stream, and kernel args are passed.
 // Skips:     cuCtxGetCurrent, cuPointerGetAttribute, PyArg_ParseTuple for
 //            kernel metadata.
+//
+// A kernel that is loaded once per device (compile-on-one-rank) passes
+// `fallback`. The launcher then binds the context that is current when it is
+// built, checks it on every launch, and forwards the call to `fallback` under
+// any other context, where the pre-bound CUfunction is not valid.
 // ---------------------------------------------------------------------------
 struct FastCudaLauncherObject {
   PyObject_HEAD
   vectorcallfunc vectorcall;
   CUfunction func;
+  CUcontext boundCtx; // only checked when fallback is set
+  PyObject* fallback; // owned, may be nullptr
   uint32_t numWarps;
   uint32_t sharedMemBytes;
   bool launchPdl;
@@ -825,19 +832,15 @@ struct FastCudaLauncherObject {
   int numTotalArgs; // numKernelArgs + nScratch
   // NOLINTNEXTLINE(cppcoreguidelines-avoid-c-arrays,modernize-avoid-c-arrays)
   char argTypes[MAX_ARGS + 1]; // null-terminated
-  // Thread safety: argStorage/kernelArgs are shared across calls but safe
-  // because the GIL is held throughout fast_launcher_vectorcall (no
-  // Py_BEGIN_ALLOW_THREADS).  cuLaunchKernel copies arg values from the
-  // kernelArgs pointers synchronously before returning, so by the time the
-  // GIL could be released the driver already has its own copy.
-  // TODO(T000000): Not safe under free-threaded Python (PEP 703, nogil).
-  // If two threads call the same instance concurrently without the GIL,
-  // they will corrupt argStorage/kernelArgs.  Revisit when nogil is stable.
-  // NOLINTNEXTLINE(cppcoreguidelines-avoid-c-arrays,modernize-avoid-c-arrays)
-  uint64_t argStorage[MAX_ARGS];
-  // NOLINTNEXTLINE(cppcoreguidelines-avoid-c-arrays,modernize-avoid-c-arrays)
-  void* kernelArgs[MAX_ARGS];
 };
+
+bool getCurrentContext(CUcontext* ctx) {
+#if defined(USE_ROCM)
+  return hipCtxGetCurrent(ctx) == hipSuccess;
+#else
+  return nvrtc().cuCtxGetCurrent(ctx) == CUDA_SUCCESS;
+#endif
+}
 
 static PyObject* fast_launcher_vectorcall(
     PyObject* callable,
@@ -850,25 +853,44 @@ static PyObject* FastCudaLauncher_new(
     PyObject* args,
     PyObject* kwds) {
   HANDLE_TH_ERRORS
-  auto* self =
-      reinterpret_cast<FastCudaLauncherObject*>(type->tp_alloc(type, 0));
-  if (!self)
+  // Owns the object until it is returned, also when a call below throws.
+  THPObjectPtr owner{type->tp_alloc(type, 0)};
+  if (!owner)
     return nullptr;
+  auto* self = reinterpret_cast<FastCudaLauncherObject*>(owner.get());
 
   uint64_t func_ptr = 0;
   int numWarps = 0, shared = 0, nScratch = 0, launchPdl = 0;
   const char* argTypes = nullptr;
-  if (!PyArg_ParseTuple(
+  PyObject* fallback = nullptr;
+  // NOLINTNEXTLINE(cppcoreguidelines-avoid-c-arrays,modernize-avoid-c-arrays)
+  static const char* kwlist[] = {"", "", "", "", "", "", "fallback", nullptr};
+  if (!PyArg_ParseTupleAndKeywords(
           args,
-          "Kiisi|p",
+          kwds,
+          "Kiisi|p$O",
+          // NOLINTNEXTLINE(cppcoreguidelines-pro-type-const-cast)
+          const_cast<char**>(kwlist),
           &func_ptr,
           &numWarps,
           &shared,
           &argTypes,
           &nScratch,
-          &launchPdl)) {
-    Py_DECREF(self);
+          &launchPdl,
+          &fallback)) {
     return nullptr;
+  }
+
+  if (fallback != nullptr && !Py_IsNone(fallback)) {
+    CUcontext ctx = nullptr;
+    if (!PyCallable_Check(fallback) || !getCurrentContext(&ctx) || !ctx) {
+      PyErr_SetString(
+          PyExc_ValueError,
+          "_FastCudaLauncher: fallback needs a callable and a current context");
+      return nullptr;
+    }
+    self->boundCtx = ctx;
+    self->fallback = Py_NewRef(fallback);
   }
 
   self->func = reinterpret_cast<CUfunction>(func_ptr); // NOLINT
@@ -877,16 +899,26 @@ static PyObject* FastCudaLauncher_new(
   self->launchPdl = launchPdl;
 
   int nKernel = static_cast<int>(std::strlen(argTypes));
-  int nTotal = nKernel + nScratch;
-  if (nTotal > MAX_ARGS) {
-    Py_DECREF(self);
+  // A negative count would index argTypes and the per-launch arrays out of
+  // bounds.
+  if (nScratch < 0) {
     PyErr_Format(
         PyExc_ValueError,
-        "_FastCudaLauncher: too many arguments (%d > %d)",
-        nTotal,
+        "_FastCudaLauncher: the scratch argument count must be non-negative, "
+        "got %d",
+        nScratch);
+    return nullptr;
+  }
+  if (nKernel > MAX_ARGS || nScratch > MAX_ARGS - nKernel) {
+    PyErr_Format(
+        PyExc_ValueError,
+        "_FastCudaLauncher: too many arguments (%d kernel + %d scratch > %d)",
+        nKernel,
+        nScratch,
         MAX_ARGS);
     return nullptr;
   }
+  int nTotal = nKernel + nScratch;
 
   self->numKernelArgs = nKernel;
   self->numTotalArgs = nTotal;
@@ -897,20 +929,24 @@ static PyObject* FastCudaLauncher_new(
   }
   self->argTypes[nTotal] = '\0';
 
-  // Pre-compute kernelArgs pointers and zero all storage.
-  std::memset(self->argStorage, 0, sizeof(self->argStorage));
-  for (const auto i : c10::irange(nTotal)) {
-    self->kernelArgs[i] = &self->argStorage[i];
-  }
-
   // Set vectorcall function pointer.
   self->vectorcall = fast_launcher_vectorcall;
 
-  return reinterpret_cast<PyObject*>(self);
+  return owner.release();
   END_HANDLE_TH_ERRORS
 }
 
+static int FastCudaLauncher_traverse(
+    PyObject* self,
+    visitproc visit,
+    void* arg) {
+  Py_VISIT(reinterpret_cast<FastCudaLauncherObject*>(self)->fallback);
+  return 0;
+}
+
 static void FastCudaLauncher_dealloc(PyObject* self) {
+  PyObject_GC_UnTrack(self);
+  Py_XDECREF(reinterpret_cast<FastCudaLauncherObject*>(self)->fallback);
   Py_TYPE(self)->tp_free(self);
 }
 
@@ -926,6 +962,15 @@ static PyObject* fast_launcher_vectorcall(
       kwnames == nullptr,
       "_FastCudaLauncher: keyword arguments are not supported");
   auto* self = reinterpret_cast<FastCudaLauncherObject*>(callable);
+  if (self->fallback != nullptr) {
+    CUcontext ctx = nullptr;
+    TORCH_CHECK(
+        getCurrentContext(&ctx),
+        "_FastCudaLauncher: failed to get the current context");
+    if (ctx != self->boundCtx) [[unlikely]] {
+      return PyObject_Vectorcall(self->fallback, args, nargsf, nullptr);
+    }
+  }
   Py_ssize_t nargs = PyVectorcall_NARGS(nargsf);
 
   // We expect at least 4 fixed args (grid_x, grid_y, grid_z, stream)
@@ -955,10 +1000,20 @@ static PyObject* fast_launcher_vectorcall(
 
   uint64_t stream = THPUtils_unpackUInt64(args[3]);
 
-  // Pack kernel args from Python into pre-allocated argStorage.
+  // On the stack, as threads of a free-threaded build can launch through one
+  // launcher at once. Scratch slots stay null: inductor passes None for them.
+  // NOLINTNEXTLINE(cppcoreguidelines-pro-type-member-init)
+  std::array<uint64_t, MAX_ARGS> argStorage;
+  // NOLINTNEXTLINE(cppcoreguidelines-pro-type-member-init)
+  std::array<void*, MAX_ARGS> kernelArgs;
+  for (const auto i : c10::irange(self->numTotalArgs)) {
+    argStorage[i] = 0;
+    kernelArgs[i] = &argStorage[i];
+  }
+
   for (const auto i : c10::irange(self->numKernelArgs)) {
     PyObject* item = args[4 + i];
-    void* slot = static_cast<void*>(&self->argStorage[i]);
+    void* slot = static_cast<void*>(&argStorage[i]);
     char typeChar = self->argTypes[i];
     switch (typeChar) {
       case 'O': {
@@ -969,8 +1024,8 @@ static PyObject* fast_launcher_vectorcall(
 #if defined(USE_ROCM)
         TORCH_CHECK(false, "tensordesc kernel args are not supported on ROCm");
 #else
-        // Override the pre-bound slot to point at the descriptor's 128 bytes.
-        self->kernelArgs[i] = getTmaDescPtr(item);
+        // Point the slot at the descriptor's 128 bytes.
+        kernelArgs[i] = getTmaDescPtr(item);
         continue;
 #endif
       }
@@ -1023,10 +1078,6 @@ static PyObject* fast_launcher_vectorcall(
             false, "_FastCudaLauncher: unknown arg type '", typeChar, "'");
     }
   }
-  // Scratch slots already zeroed at construction time and stay zero.
-  // Invariant: inductor codegen always passes None for scratch args, so the
-  // pre-zeroed nullptr values remain valid across launches.  If scratch
-  // semantics ever require non-null per-launch values, re-zero here.
 
   launchKernel(
       self->func,
@@ -1035,7 +1086,7 @@ static PyObject* fast_launcher_vectorcall(
       static_cast<uint32_t>(gridZ),
       self->numWarps,
       self->sharedMemBytes,
-      self->kernelArgs,
+      kernelArgs.data(),
       reinterpret_cast<cudaStream_t>(stream), // NOLINT
       self->launchPdl);
 
@@ -1063,9 +1114,9 @@ PyTypeObject FastCudaLauncherType = {
     nullptr, // tp_getattro
     nullptr, // tp_setattro
     nullptr, // tp_as_buffer
-    Py_TPFLAGS_DEFAULT | Py_TPFLAGS_HAVE_VECTORCALL,
+    Py_TPFLAGS_DEFAULT | Py_TPFLAGS_HAVE_VECTORCALL | Py_TPFLAGS_HAVE_GC,
     "Pre-bound fast launcher for triton CUDA kernels (vectorcall)", // tp_doc
-    nullptr, // tp_traverse
+    FastCudaLauncher_traverse, // tp_traverse
     nullptr, // tp_clear
     nullptr, // tp_richcompare
     0, // tp_weaklistoffset
