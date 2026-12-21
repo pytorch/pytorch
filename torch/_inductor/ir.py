@@ -9621,6 +9621,10 @@ class TMADescriptor(ExternKernel):
     def __init__(
         self, tensor: IRNode, inputs: Sequence[Any], constant_args: Sequence[Any]
     ) -> None:
+        # Freeze so the ownership ReinterpretView below does not capture a
+        # still-flexible layout (reachable when
+        # triton_kernel_default_layout_constraint is "flexible_layout").
+        as_storage_and_layout(tensor)
         super().__init__(
             None,
             # link back to the underlying tensor in terms of ownership
