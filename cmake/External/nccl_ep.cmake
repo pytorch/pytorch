@@ -41,14 +41,14 @@ if(NOT __NCCL_EP_INCLUDED)
     file(READ "${PROJECT_SOURCE_DIR}/third_party/nccl_ep/pin.txt" __NCCL_EP_PIN)
     string(STRIP "${__NCCL_EP_PIN}" __NCCL_EP_PIN)
     include(FetchContent)
-    FetchContent_Declare(
+    FetchContent_Populate(
       nccl_extensions
+      QUIET
       GIT_REPOSITORY https://github.com/NVIDIA/nccl-extensions.git
       GIT_TAG "${__NCCL_EP_PIN}"
       GIT_SUBMODULES ""
       SOURCE_DIR "${__NCCL_EP_SOURCE_DIR}"
     )
-    FetchContent_Populate(nccl_extensions)
   endif()
 
   if(SKBUILD)
