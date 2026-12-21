@@ -1,1 +1,2 @@
 OIDC mechanism probe (2026-12-21): safe single-file test commit for workflow trigger verification.
+Update: link test issue for auto-pr-triage policy.
