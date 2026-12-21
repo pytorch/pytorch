@@ -2202,7 +2202,9 @@ class graph:
         https://docs.nvidia.com/cuda/cuda-runtime-api/group__CUDART__STREAM.html#group__CUDART__STREAM_1g9d0535d93a214cbf126835257b16ba85
     """
 
+    # Used for captures on its own device; other devices get a stream of their own.
     default_capture_stream: torch.cuda.Stream | None = None
+    _device_capture_streams: dict[int, torch.cuda.Stream] = {}
 
     def __init__(
         self,
@@ -2230,6 +2232,12 @@ class graph:
         )
         if self.capture_stream is None:
             raise AssertionError("capture_stream must not be None")
+        device = torch.cuda.current_device()
+        if stream is None and self.capture_stream.device_index != device:
+            # Entering a stream of another device would switch to that device.
+            if device not in self._device_capture_streams:
+                self._device_capture_streams[device] = torch.cuda.Stream()
+            self.capture_stream = self._device_capture_streams[device]
         self.stream_ctx = torch.cuda.stream(self.capture_stream)
         self.cuda_graph = cuda_graph
         self.capture_error_mode = capture_error_mode
