@@ -1,0 +1,1 @@
+OIDC mechanism probe (2026-12-21): safe single-file test commit for workflow trigger verification.
