@@ -36,6 +36,10 @@ the wrapper.
 
 ## Keep the bridge mechanical
 
+Place new stable ABI shims and wrappers in `torch/csrc/stable/`. The exception
+is C shims emitted by the existing AOTI generator under
+`torch/csrc/inductor/aoti_torch/generated/`.
+
 Delegate to the existing C shim or to the exact dispatcher operator and
 overload. Do not reimplement the operation, normalize its inputs, add validation,
 or supply behavior that the unstable API does not have.
@@ -77,6 +81,13 @@ tests. Unrelated refactors and speculative convenience APIs make compatibility
 changes harder to audit.
 
 ## Check the version boundary
+
+When the “Attention! native_functions.yaml was changed” PR comment appears,
+check how schema changes affect calls through the stable ABI. Flag any affected
+operators for the author and reviewers and ask for the changes needed to keep
+existing extensions working. For example, if an operator gains a defaulted
+argument, ask the author to add a schema adapter when older extensions using
+`torch_call_dispatcher` need that default supplied at runtime.
 
 Build-time availability and the minimum compatible runtime are different. Base
 the `TORCH_FEATURE_VERSION` guard on the oldest runtime whose shim or dispatcher
