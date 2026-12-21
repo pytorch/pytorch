@@ -88,6 +88,7 @@ from .common import (
     InplacedBuffer,
     Kernel,
     PythonPrinter,
+    WorkspaceArg,
 )
 from .multi_kernel import (
     BenchmarkedMultiKernel,
@@ -983,27 +984,17 @@ class SIMDKernel(Kernel[CSEVariableType], Generic[CSEVariableType]):
 
     def make_version_from_shared_body(
         self,
-        index_dtype: torch.dtype | None,
+        index_dtype: torch.dtype,
         optimization_hint_overrides: dict[sympy.Symbol, int] | None,
     ) -> Self:
         """Return the int32 or int64 version of this kernel, whose body was generated
         once with placeholders (config.dual_index_dtype_shared_body). codegen_kernel
         changes the kernel it runs on, so each version is a copy, and generating its
         source changes neither this kernel nor the other version. Called only when
-        _find_attribute_unsafe_to_copy returns None.
-
-        index_dtype None keeps this kernel's index dtype. A combo kernel's sub-kernel
-        whose sizes are known to fit in int32, or known not to, has one index dtype, and
-        is copied into both versions that way, also when it has no placeholders."""
-        if index_dtype is None:
-            index_dtype = self.__index_dtype
-        if (
-            not self.write_index_dtype_as_placeholder
-            and index_dtype != self.__index_dtype
-        ):
+        _find_attribute_unsafe_to_copy returns None."""
+        if not self.write_index_dtype_as_placeholder:
             raise AssertionError(
-                "a body generated without write_index_dtype_as_placeholder keeps its "
-                "own index dtype"
+                "the body must be generated with write_index_dtype_as_placeholder"
             )
         clone = copy.copy(self)
         for name, value in vars(self).items():
@@ -1032,7 +1023,16 @@ class SIMDKernel(Kernel[CSEVariableType], Generic[CSEVariableType]):
         next_id = next(self.cse.iter_buffer_ids)
         self.cse.iter_buffer_ids = itertools.count(next_id)
         clone.cse.iter_buffer_ids = itertools.count(next_id)
-        clone.args = self.args.copy_for_version()
+        clone.args = copy.copy(self.args)
+        for name, value in vars(self.args).items():
+            if isinstance(value, (dict, list)):
+                setattr(clone.args, name, copy.copy(value))
+        # Each version allocates its own workspaces in the wrapper, so each needs its
+        # own wrapper names for them.
+        clone.args.workspace_args = [
+            dataclasses.replace(arg, outer_name=WorkspaceArg.unique_name())
+            for arg in self.args.workspace_args
+        ]
         clone.__index_dtype = index_dtype
         clone.optimization_hint_overrides = optimization_hint_overrides
         return clone
@@ -6177,7 +6177,6 @@ class SIMDScheduling(BaseScheduling):
         def new_kernel(
             index_dtype: torch.dtype | None = None,
             hints: dict[sympy.Symbol, int] | None = None,
-            with_placeholders: bool = False,
         ) -> Any:
             kernel_kwargs: dict[str, Any] = {}
             if (
@@ -6189,8 +6188,6 @@ class SIMDScheduling(BaseScheduling):
                 kernel_kwargs["override_index_dtype"] = index_dtype
             if hints is not None:
                 kernel_kwargs["optimization_hint_overrides"] = hints
-            if with_placeholders:
-                kernel_kwargs["write_index_dtype_as_placeholder"] = True
             self.kernel_type.apply_feature_required_overrides(
                 node_info.features, kernel_kwargs
             )
@@ -6222,41 +6219,16 @@ class SIMDScheduling(BaseScheduling):
 
         sizevars = V.graph.sizevars
 
-        def build(
-            index_dtype: torch.dtype,
-            hints: dict[sympy.Symbol, int] | None,
-            with_placeholders: bool = False,
-        ) -> Any:
-            with sizevars.optimization_hint_overrides(hints):
-                kernel = new_kernel(index_dtype, hints, with_placeholders)
-                self.codegen_node_schedule_with_kernel(node_info.node_schedule, kernel)
-            return kernel
-
-        # As in codegen_node_schedule: generated once, with placeholders for the index
-        # dtype, this kernel is the int32 version, and the int64 version reuses its
-        # body when it can.
-        generic = build(
-            torch.int32,
-            None,
-            self._can_share_index_dtype_body(node_info.features),
-        )
-        reuse = generic.is_generated_body_reusable()
-        if reuse:
-            # The two versions are copies, which are not counted: count one of them.
-            # pyrefly: ignore [bad-assignment]
-            metrics.generated_kernel_count += 1
-
         # create makes one version: the kernel object, with that version's index dtype
         # and size hints, and its body. It changes nothing outside the kernel;
         # _apply_combo_kernel_graph_effects does that once, after both are created.
         def create(
             index_dtype: torch.dtype, hints: dict[sympy.Symbol, int] | None
         ) -> Any:
-            if reuse:
-                return generic.make_version_from_shared_body(index_dtype, hints)
-            if index_dtype == torch.int32:
-                return generic
-            return build(index_dtype, hints)
+            with sizevars.optimization_hint_overrides(hints):
+                kernel = new_kernel(index_dtype, hints)
+                self.codegen_node_schedule_with_kernel(node_info.node_schedule, kernel)
+            return kernel
 
         kernels, versions_hints = self._create_combo_versions(
             _int64_kernel_hint_overrides(int32_conditions), create, lambda k: [k]
@@ -6592,15 +6564,12 @@ class SIMDScheduling(BaseScheduling):
         per_subkernel_blocks: bool,
         index_dtypes: list[torch.dtype | None] | None = None,
         hint_overrides: dict[sympy.Symbol, int] | None = None,
-        with_placeholders: list[bool] | None = None,
     ) -> Any:
         """Create a ComboKernel with a sub-kernel for each node of fusion_pns, changing
         nothing outside it.
         - index_dtypes: each sub-kernel's index dtype, or None to choose it from its
           sizes.
-        - hint_overrides: size hints to use instead of the example's.
-        - with_placeholders: for each sub-kernel, whether its body is generated with
-          placeholders for the index dtype (SIMDKernel.write_index_dtype_as_placeholder)."""
+        - hint_overrides: size hints to use instead of the example's."""
         from .triton_combo_kernel import ComboKernel
 
         kernel = ComboKernel(
@@ -6609,43 +6578,23 @@ class SIMDScheduling(BaseScheduling):
             mixed_sizes=mixed_sizes,
             per_subkernel_blocks=per_subkernel_blocks,
         )
-        for i, pn in enumerate(fusion_pns):
-            self._add_combo_sub_kernel(
-                kernel,
-                node_schedule_map[pn],
-                index_dtypes[i] if index_dtypes else None,
-                hint_overrides,
-                with_placeholders[i] if with_placeholders else False,
-            )
-        return kernel
-
-    def _add_combo_sub_kernel(
-        self,
-        kernel: Any,
-        node_info: NodeInfo,
-        index_dtype: torch.dtype | None,
-        hint_overrides: dict[sympy.Symbol, int] | None,
-        with_placeholders: bool = False,
-    ) -> None:
-        """Generate a sub-kernel for node_info's nodes and add it to the ComboKernel
-        kernel, changing nothing outside it."""
-        from .triton_combo_kernel import ComboKernel
-
         with V.graph.sizevars.optimization_hint_overrides(hint_overrides):
-            subkernel = ComboKernel.create_triton_kernel(
-                node_info.tiling,
-                features=node_info.features,
-                optimize_mask=not kernel.mixed_sizes,
-                triton_kernel_cls=self.kernel_type,
-                tiling_scores=node_info.tiling_scores,
-                per_subkernel_blocks=kernel.per_subkernel_blocks,
-                override_index_dtype=index_dtype,
-                optimization_hint_overrides=hint_overrides,
-                write_index_dtype_as_placeholder=with_placeholders,
-            )
-            self.codegen_node_schedule_with_kernel(
-                node_info.node_schedule, kernel.create_sub_kernel(subkernel)
-            )
+            for i, pn in enumerate(fusion_pns):
+                node_info = node_schedule_map[pn]
+                subkernel = ComboKernel.create_triton_kernel(
+                    node_info.tiling,
+                    features=node_info.features,
+                    optimize_mask=not mixed_sizes,
+                    triton_kernel_cls=self.kernel_type,
+                    tiling_scores=node_info.tiling_scores,
+                    per_subkernel_blocks=per_subkernel_blocks,
+                    override_index_dtype=index_dtypes[i] if index_dtypes else None,
+                    optimization_hint_overrides=hint_overrides,
+                )
+                self.codegen_node_schedule_with_kernel(
+                    node_info.node_schedule, kernel.create_sub_kernel(subkernel)
+                )
+        return kernel
 
     @staticmethod
     def _combo_launch_candidates(winners: list[Any]) -> list[Any]:
@@ -6729,13 +6678,10 @@ class SIMDScheduling(BaseScheduling):
             return their source code and a ConditionalMultiKernel that launches one of them
             after the size check."""
 
-            # build generates a combo kernel from the nodes, with the given index dtype
-            # for the sub-kernels whose sizes might not fit in int32. It changes
-            # nothing outside the kernel.
-            def build(
-                dtype: torch.dtype,
-                hints: dict[sympy.Symbol, int] | None,
-                with_placeholders: list[bool] | None = None,
+            # create makes one version of the combo kernel, with that version's index
+            # dtypes and size hints. It changes nothing outside the kernel.
+            def create(
+                dtype: torch.dtype, hints: dict[sympy.Symbol, int] | None
             ) -> Any:
                 return self._create_combo_kernel(
                     fusion_pns,
@@ -6745,75 +6691,7 @@ class SIMDScheduling(BaseScheduling):
                     per_subkernel_blocks=False,
                     index_dtypes=[dtype if u else None for u in plan.unknown],
                     hint_overrides=hints,
-                    with_placeholders=with_placeholders,
                 )
-
-            # As in codegen_node_schedule, the body of each sub-kernel whose sizes
-            # might not fit in int32 is generated once, with placeholders for the index
-            # dtype, when it can be reused. The int32 version is that combo kernel.
-            # The int64 version reuses the body of each sub-kernel that allows it, and
-            # of the sub-kernels with one index dtype, and generates the others from
-            # the nodes.
-            with_placeholders = [
-                u and self._can_share_index_dtype_body(node_schedule_map[pn].features)
-                for pn, u in zip(fusion_pns, plan.unknown, strict=True)
-            ]
-            generic = build(torch.int32, None, with_placeholders)
-            unsafe = [
-                (i, attribute)
-                for i, sub_kernel in enumerate(generic.sub_kernels)
-                if (attribute := sub_kernel._find_attribute_unsafe_to_copy())
-            ]
-            if any(with_placeholders) and unsafe:
-                i, attribute = unsafe[0]
-                _log_body_not_reusable(
-                    f"attribute {attribute} of sub-kernel {i}, which "
-                    "make_version_from_shared_body cannot copy"
-                )
-            # is_generated_body_reusable logs why a sub-kernel's body is not reused.
-            reusable = (
-                [
-                    not u or (p and sub_kernel.is_generated_body_reusable())
-                    for u, p, sub_kernel in zip(
-                        plan.unknown,
-                        with_placeholders,
-                        generic.sub_kernels,
-                        strict=True,
-                    )
-                ]
-                if not unsafe
-                else []
-            )
-
-            # create makes one version of the combo kernel, with that version's index
-            # dtypes and size hints. It changes nothing outside the kernel.
-            def create(
-                dtype: torch.dtype, hints: dict[sympy.Symbol, int] | None
-            ) -> Any:
-                if not any(with_placeholders) or unsafe:
-                    # No sub-kernel body is reused: as without
-                    # dual_index_dtype_shared_body.
-                    return generic if dtype == torch.int32 else build(dtype, hints)
-                version = generic.new_version()
-                for pn, u, reuse, sub_kernel in zip(
-                    fusion_pns, plan.unknown, reusable, generic.sub_kernels, strict=True
-                ):
-                    if reuse or dtype == torch.int32:
-                        version.add_sub_kernel(
-                            sub_kernel.make_version_from_shared_body(
-                                dtype if u else None, hints
-                            )
-                        )
-                    else:
-                        self._add_combo_sub_kernel(
-                            version, node_schedule_map[pn], dtype, hints
-                        )
-                return version
-
-            if any(with_placeholders) and not unsafe:
-                # The two versions are new combo kernels, so this one is not counted.
-                # pyrefly: ignore [bad-assignment]
-                metrics.generated_kernel_count -= 1
 
             kernels, versions_hints = self._create_combo_versions(
                 plan.int64_hints, create, lambda k: k.sub_kernels
