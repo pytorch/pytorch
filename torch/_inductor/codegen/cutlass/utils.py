@@ -182,8 +182,10 @@ def try_import_cutlass() -> bool:
 
 
 def is_cutlass_arch_supported(device_type: str) -> bool:
+    if device_type == "xpu":
+        return get_xpu_arch_for_sycl_tla() is not None
     if device_type != "cuda":
-        return device_type == "xpu"
+        return False
 
     from ..cuda.compile_utils import _cuda_arch_number
 
@@ -199,13 +201,13 @@ def is_cutlass_arch_supported(device_type: str) -> bool:
     return capability in (80, 86, 89, 90, 100, 101, 103)
 
 
-def _normalize_xpu_arch(arch: str) -> str:
-    if arch.startswith("Xe"):
-        return arch[2:]
-    if 12 <= int(arch) and int(arch) <= 50:
-        return arch
-    else:
-        raise NotImplementedError(f"Unsupported xpu arch: {arch}")
+def _normalize_xpu_arch(arch: str | None) -> str:
+    if arch is not None:
+        if arch.startswith("Xe"):
+            return arch[2:]
+        if 12 <= int(arch) <= 50:
+            return arch
+    raise NotImplementedError(f"Unsupported xpu arch: {arch}")
 
 
 def _normalize_cuda_arch(arch: str) -> str:
