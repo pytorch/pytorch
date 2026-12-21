@@ -1979,7 +1979,7 @@ endif()
 # keep the compiler's default.
 if(NOT MSVC)
   set_property(
-    SOURCE ${TORCH_ROOT}/aten/src/ATen/test/vec_test_all_types_qint.cpp
+    SOURCE ${TORCH_ROOT}/aten/src/ATen/test/vec_test_all_types.cpp
     APPEND PROPERTY COMPILE_OPTIONS -ffp-contract=off)
 endif()
 
