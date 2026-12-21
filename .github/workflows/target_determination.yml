@@ -40,7 +40,7 @@ jobs:
       image: ghcr.io/actions/actions-runner:latest
     steps:
       - name: Setup Linux
-        uses: pytorch/pytorch/.github/actions/setup-linux@main
+        uses: pytorch/pytorch/.github/actions/setup-linux@09152a17f7e72f081290ead5251fddf44fa11b43
         with:
           submodules: false
           use-arc: true
@@ -61,13 +61,13 @@ jobs:
 
       - name: Get workflow job id
         id: get-job-id
-        uses: pytorch/pytorch/.github/actions/get-workflow-job-id@main
+        uses: pytorch/pytorch/.github/actions/get-workflow-job-id@09152a17f7e72f081290ead5251fddf44fa11b43
         if: always()
         with:
           github-token: ${{ secrets.GITHUB_TOKEN }}
 
       - name: Download pytest cache
-        uses: pytorch/pytorch/.github/actions/pytest-cache-download@main
+        uses: pytorch/pytorch/.github/actions/pytest-cache-download@09152a17f7e72f081290ead5251fddf44fa11b43
         # Public-read bucket; works without creds (anonymous fallback) on fork PRs.
         continue-on-error: true
         with:

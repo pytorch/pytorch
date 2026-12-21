@@ -18,7 +18,7 @@ jobs:
     environment: upload-stats
     steps:
       - name: Checkout PyTorch
-        uses: pytorch/pytorch/.github/actions/checkout-pytorch@main
+        uses: pytorch/pytorch/.github/actions/checkout-pytorch@09152a17f7e72f081290ead5251fddf44fa11b43
         with:
           fetch-depth: 1
           submodules: false
