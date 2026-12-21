@@ -73,6 +73,7 @@ from torch._inductor.kernel.mm import (
     blackwell_ws_persistent_tma_mm_template,
     mm_template,
     persistent_mm_template,
+    persistent_tdm_mm_template,
     persistent_tma_mm_template,
 )
 from torch._inductor.kernel.mm_plus_mm import aten_mm_plus_mm
@@ -5676,7 +5677,10 @@ class TestTemplateConfigPruning(TestCase):
 
         Every GEMM template other than the one under test is disabled so that a
         single config reaches the autotuner. The uids are deduplicated because
-        the persistent template is ``persistent_mm_template`` on HIP.
+        the persistent template is ``persistent_mm_template`` on HIP. The gfx1250
+        TDM template is listed because ``pruning_config_context`` sets
+        ``enable_persistent_tma_matmul``, which also admits it; disabling a
+        template the device never adds is a no-op.
         """
         active_uid = self.persistent_template_uid if use_persistent else mm_template.uid
         all_uids = dict.fromkeys(
@@ -5684,6 +5688,7 @@ class TestTemplateConfigPruning(TestCase):
                 mm_template.uid,
                 self.persistent_template_uid,
                 persistent_mm_template.uid,
+                persistent_tdm_mm_template.uid,
             )
         )
         disabled = [(uid, op_name) for uid in all_uids if uid != active_uid]
@@ -5892,6 +5897,7 @@ class TestTemplateConfigPruning(TestCase):
             captured_smem = 0
             triton_compilation_fails = True
             triton_choice_count = 0
+            triton_choice_names: list[str] = []
 
             def mock_precompile(self, *args, **kwargs):
                 original_precompile(self, *args, **kwargs)
@@ -5910,11 +5916,11 @@ class TestTemplateConfigPruning(TestCase):
             def mock_autotune(self, *args, **kwargs):
                 timings = original_autotune(self, *args, **kwargs)
                 nonlocal triton_compilation_fails, triton_choice_count
+                nonlocal triton_choice_names
+                names = [c.name for c in timings if isinstance(c, TritonTemplateCaller)]
                 # max, so a second autotune call cannot mask a first.
-                triton_choice_count = max(
-                    triton_choice_count,
-                    sum(isinstance(caller, TritonTemplateCaller) for caller in timings),
-                )
+                if len(names) > triton_choice_count:
+                    triton_choice_count, triton_choice_names = len(names), names
                 for caller, t in timings.items():
                     if isinstance(caller, TritonTemplateCaller) and t != float("inf"):
                         triton_compilation_fails = False
@@ -5950,7 +5956,8 @@ class TestTemplateConfigPruning(TestCase):
                 triton_choice_count,
                 1,
                 f"Config restriction stopped applying: got {triton_choice_count} "
-                f"Triton choices for config {pinned}, expected at most 1",
+                f"Triton choices for config {pinned}, expected at most 1: "
+                f"{triton_choice_names}",
             )
 
             if triton_compilation_fails:
