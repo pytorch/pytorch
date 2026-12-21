@@ -42,6 +42,7 @@ from .runtime_wrappers import (
     AOTDispatchAutograd,
     AOTDispatchAutogradCompileSpec,
     AOTDispatchSubclassWrapper,
+    AOTSyntheticBaseWrapper,
     CachedAutogradLazyBackwardCompileInfo,
     CompilerWrapper,
     FunctionalizedRngRuntimeWrapper,
@@ -635,6 +636,18 @@ class GenericAOTAutogradResult(Generic[TForward, TBackward]):
                 fw_metadata=self.runtime_metadata,
                 try_save_cache_entry=None,
                 backward_input_signature=self.backward_input_signature,
+                original_view_input_indices=tuple(
+                    idx
+                    for wrapper in self.dispatch_wrappers
+                    if isinstance(wrapper, AOTSyntheticBaseWrapper)
+                    for idx in wrapper.original_view_input_indices
+                ),
+                original_view_output_info={
+                    idx: info
+                    for wrapper in self.dispatch_wrappers
+                    if isinstance(wrapper, AOTSyntheticBaseWrapper)
+                    for idx, info in wrapper.original_view_output_info.items()
+                },
             )
             compiled_function = AOTDispatchAutograd.post_compile(compile_spec)
 
@@ -774,7 +787,8 @@ def deserialize_bundled_cache_entry(
     entry.guards_expr = None
     # TODO: this isn't exactly right, because cudagraphs needs to be a shared config
     # which is set by compile_fx. But in precompile, we never actually call compile_fx
-    # so we don't have a place to track cudagraphs here.
+    # so we don't have a place to track cudagraphs here. torch.compiler.precompile's
+    # drivers patch the artifact's recorded config (CUDAGRAPH_CONFIG) around this call.
     cudagraphs = BoxedBool(torch._inductor.config.triton.cudagraphs)
     boxed_forward_device_index = BoxedDeviceIndex(None)
     # We need to make a clean copy of the cache entry

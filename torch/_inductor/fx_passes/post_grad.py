@@ -17,6 +17,7 @@ from torch import fx
 from torch._decomp import register_decomposition
 from torch._decomp.decompositions import _normalize_start_end
 from torch._dynamo.utils import counters, detect_fake_mode
+from torch._functorch import config as functorch_config
 from torch._higher_order_ops.flex_gemm import _PRESERVE_FLEX_GEMM_GEMM_OP
 from torch._higher_order_ops.user_kernel_hop import (
     is_user_kernel_functional_hop,
@@ -106,6 +107,7 @@ from .reduced_atomic_contention import partitioned_scatter_optimization_pass
 from .reinplace import reinplace_inplaceable_ops
 from .slice_scatter_chunking import slice_scatter_chunking_pass
 from .split_cat import POST_GRAD_PATTERNS
+from .strided_mm_to_bmm import patterns as strided_mm_to_bmm_patterns
 
 
 if TYPE_CHECKING:
@@ -129,6 +131,45 @@ pass_patterns = [
     PatternMatcherPass(),
     PatternMatcherPass(),
 ]
+
+
+def decompose_complex_add(graph: fx.Graph) -> None:
+    from .joint_graph import remove_no_ops
+
+    def add(a, b, alpha):
+        return a + b if alpha is None else torch.add(a, b, alpha=alpha)
+
+    def trace_add(fn, args):
+        gm = fwd_only(fn, args)
+        # The usual joint-graph pass removes the scalar adds used to resolve conjugation.
+        remove_no_ops(gm, OrderedSet(), OrderedSet())
+        gm.recompile()
+        return gm
+
+    # Forward graphs have already been retraced with ComplexTensor. Any complex
+    # adds left here, such as gradient accumulation, use interleaved storage.
+    pattern = CallFunctionVarArgs(aten.add.Tensor, users=MULTIPLE)
+    for node in graph.find_nodes(op="call_function", target=aten.add.Tensor):
+        valid, args, _ = get_fake_args_kwargs(node)
+        if not valid or len(args) != 2:
+            continue
+        x, y = args
+        if not (
+            isinstance(x, torch.Tensor)
+            and isinstance(y, torch.Tensor)
+            and x.is_complex()
+            and x.dtype == y.dtype
+            and x.device == y.device
+            and not x.is_neg()
+            and not y.is_neg()
+        ):
+            continue
+        match = pattern.match(node)
+        if isinstance(match, Match):
+            with functorch_config.patch(enable_complex_wrapper=False):
+                match.replace_by_example(
+                    add, [*node.args, node.kwargs.get("alpha")], trace_fn=trace_add
+                )
 
 
 # Note [CPU flash attention accumulation order]
@@ -411,6 +452,11 @@ def post_grad_passes(gm: torch.fx.GraphModule, is_inference: bool):
 
     fake_tensor_updater = FakeTensorUpdater(gm)
 
+    if functorch_config.enable_complex_wrapper:
+        GraphTransformObserver(gm, "decompose_complex_add").apply_graph_pass(
+            decompose_complex_add
+        )
+
     for post_grad_custom_pre_pass in get_custom_graph_passes(
         config.post_grad_custom_pre_pass
     ):
@@ -516,6 +562,12 @@ def post_grad_passes(gm: torch.fx.GraphModule, is_inference: bool):
             )
         GraphTransformObserver(gm, "post_grad_custom_post_pass").apply_graph_pass(
             post_grad_custom_post_pass
+        )
+
+    # after user passes, which then see the GEMMs as traced; FakeTensorUpdater below re-aliases its views
+    if config.pattern_matcher:
+        GraphTransformObserver(gm, "strided_mm_to_bmm").apply_graph_pass(
+            strided_mm_to_bmm_patterns.apply
         )
 
     if config.fallback_random:
@@ -1888,7 +1940,8 @@ def _depends_on_storage_offset(node: torch.fx.Node) -> bool:
     storage offset is relative to the storage, and user-defined kernels of any DSL,
     which are opaque and may need an aligned base, for example to build a TMA
     descriptor on the host or on the device. Other opaque consumers, such as custom
-    ops and extern fallback kernels, are intentionally not included.
+    ops and extern fallback kernels, are intentionally not included. Views are
+    followed through single- and multi-output view ops.
     """
     return any(
         user.target is aten.as_strided.default
@@ -2003,6 +2056,12 @@ def remove_noop_ops(graph: torch.fx.Graph):
     """
     Removes both operations that are essentially aten.clone and operations that are essentially aten.alias from the graph.
     """
+    from torch.fx.experimental.proxy_tensor import (
+        _is_original_aten_mutation,
+        _original_aten_mutation_storages,
+        _original_mutation_destination,
+    )
+
     inputs = OrderedSet[torch.fx.Node]()
     input_storages = OrderedSet[int | None]()
     output_storages = OrderedSet[int | None]()
@@ -2047,7 +2106,11 @@ def remove_noop_ops(graph: torch.fx.Graph):
             storage = replaced_storages[storage]
         return storage
 
+    if config.strict_pointwise:
+        mutated_storages.update(_original_aten_mutation_storages(graph))
     for node in graph.nodes:
+        if config.strict_pointwise and _is_original_aten_mutation(node):
+            continue
         if node.target in noop_registry:
             cond, src_index = noop_registry[node.target]
             if isinstance(src_index, int):
@@ -2081,6 +2144,15 @@ def remove_noop_ops(graph: torch.fx.Graph):
             node_storage = resolve(get_node_storage(node))
             src_storage = resolve(get_node_storage(src))
             node_is_view = node_storage == src_storage
+            native_src_storage = src_storage
+            if config.strict_pointwise and isinstance(
+                src.meta.get("val"), torch.Tensor
+            ):
+                native_source = _original_mutation_destination(
+                    src.meta["val"], node=src
+                )
+                if isinstance(native_source, torch.Tensor):
+                    native_src_storage = native_source.untyped_storage()._cdata
             if (
                 not node_is_view
                 and node_storage in output_storages
@@ -2098,8 +2170,12 @@ def remove_noop_ops(graph: torch.fx.Graph):
                 continue
 
             # Keep a real copy of a storage that is mutated in this graph.
-            if not node_is_view and any(
-                resolve(storage) == src_storage for storage in mutated_storages
+            if not node_is_view and (
+                any(
+                    resolve(storage) == native_src_storage
+                    for storage in mutated_storages
+                )
+                or (config.strict_pointwise and node_storage in mutated_storages)
             ):
                 continue
 
@@ -2821,6 +2897,9 @@ def should_prefer_unfused_addmm(match):
     # tuned_addmm drops the ignored input when beta == 0.
     if match.kwargs.get("beta", 1) == 0:
         return False
+    # Unfusing would propagate matrix NaNs that alpha == 0 ignores.
+    if match.kwargs.get("alpha", 1) == 0:
+        return False
 
     output = match.output_node()
     if not _is_bias_like_addmm_input(inp, output):
@@ -2836,6 +2915,9 @@ def should_prefer_unfused_baddbmm(match):
         return False
     # tuned_baddbmm drops the ignored input when beta == 0.
     if match.kwargs.get("beta", 1) == 0:
+        return False
+    # Unfusing would propagate matrix NaNs that alpha == 0 ignores.
+    if match.kwargs.get("alpha", 1) == 0:
         return False
 
     output = match.output_node()
