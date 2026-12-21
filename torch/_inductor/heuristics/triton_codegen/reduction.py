@@ -418,6 +418,33 @@ class ReductionHeuristic(CodegenConfigHeuristics):
             register_intensive,
         )
 
+        # sm_103 outer candidates (num_warps=4): below x=16384 or r=512 these
+        # tiles do not beat `outer_config` on GB300, and each candidate adds a
+        # compile and benchmark. Static shapes only: dynamic kernels autotune
+        # once and reuse that winner for every size.
+        sm103_outer_configs: list[Config] = []
+        if (
+            triton_meta["device"].type == "cuda"
+            and triton_meta["device"].cc == 103  # B300/GB300
+            and reduction_hint == ReductionHint.OUTER
+            and "y" not in size_hints
+            and num_dynamic == 0
+            and size_hints["x"] >= 16384
+            and rnumel >= 512
+            and not is_deterministic_mode(inductor_meta)
+        ):
+            sm103_outer_configs.append(
+                make_config(8, 128, num_warps=4, register_intensive=register_intensive)
+            )
+
+            # (128, 16) only beats (8, 128) for wide X and short R on GB300.
+            if size_hints["x"] >= 131072 and rnumel <= 1024:
+                sm103_outer_configs.append(
+                    make_config(
+                        128, 16, num_warps=4, register_intensive=register_intensive
+                    )
+                )
+
         scalar_acc_configs: list[Config] = []
         if scalar_accumulators and "y" not in size_hints:
             scalar_acc_configs = [
@@ -497,7 +524,7 @@ class ReductionHeuristic(CodegenConfigHeuristics):
                 inner_configs.append(sm103_config)
             return configs + inner_configs + extra_configs
         elif reduction_hint == ReductionHint.OUTER:
-            return configs + [outer_config] + extra_configs
+            return configs + [outer_config] + sm103_outer_configs + extra_configs
         elif reduction_hint == ReductionHint.OUTER_TINY:
             return configs + [tiny_config] + extra_configs
 
@@ -512,6 +539,7 @@ class ReductionHeuristic(CodegenConfigHeuristics):
                 make_config(64, 4, num_warps=8),
             ]
             + scalar_acc_configs
+            + sm103_outer_configs
             + extra_configs
         )
 

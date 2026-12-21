@@ -27,6 +27,7 @@ from torch.testing._internal.common_utils import (
     parametrize,
     runOnRocm,
     skipIfRocm,
+    subtest,
 )
 from torch.testing._internal.inductor_utils import (
     GPU_TYPE,
@@ -1219,6 +1220,134 @@ class TestTritonHeuristics(TestCase):
         scalar_tiled_products = tiled_block_products({AutotuneHint.SCALAR_ACCUMULATORS})
         self.assertEqual(scalar_tiled_products[0], 4096)
         self.assertIn(baseline_rblock, scalar_tiled_products)
+
+    def _sm103_outer_config_values(
+        self, cc, size_hints, num_dynamic=0, device_type="cuda", **meta_overrides
+    ):
+        cuda_dev = self._fake_cuda_device_properties()
+        device = cuda_dev._replace(type=device_type, major=cc // 10, cc=cc)
+        meta = {
+            "reduction_hint": ReductionHint.OUTER,
+            "num_load": 2,
+            "num_reduction": 1,
+            **meta_overrides,
+        }
+        configs = _reduction_configs(
+            size_hints=size_hints,
+            inductor_meta=meta,
+            triton_meta={"device": device},
+            num_dynamic=num_dynamic,
+        )
+        return [
+            (
+                config.kwargs.get("XBLOCK"),
+                config.kwargs.get("R0_BLOCK"),
+                config.num_warps,
+            )
+            for config in configs
+        ]
+
+    def test_sm103_outer_reduction_positive(self):
+        """Static large outer reductions on sm_103 add (8, 128, num_warps=4)
+        and, for wide X with short R, (128, 16, num_warps=4)."""
+        cfgs_med = self._sm103_outer_config_values(103, {"x": 16384, "r0_": 512})
+        self.assertIn((16, 32, 4), cfgs_med)
+        self.assertIn((8, 128, 4), cfgs_med)
+        self.assertNotIn((128, 16, 4), cfgs_med)
+
+        cfgs_tall = self._sm103_outer_config_values(103, {"x": 131072, "r0_": 2048})
+        self.assertIn((64, 8, 4), cfgs_tall)
+        self.assertIn((8, 128, 4), cfgs_tall)
+        self.assertNotIn((128, 16, 4), cfgs_tall)
+
+        cfgs_wide = self._sm103_outer_config_values(103, {"x": 131072, "r0_": 1024})
+        self.assertIn((64, 8, 4), cfgs_wide)
+        self.assertIn((8, 128, 4), cfgs_wide)
+        self.assertIn((128, 16, 4), cfgs_wide)
+
+    @parametrize(
+        "cc,size_hints,num_dynamic,extra",
+        [
+            subtest((103, {"x": 8192, "r0_": 1024}, 0, {}), name="small_x"),
+            subtest((103, {"x": 65536, "r0_": 256}, 0, {}), name="small_r"),
+            subtest((103, {"x": 65536, "r0_": 1024}, 1, {}), name="dynamic"),
+            subtest((90, {"x": 65536, "r0_": 1024}, 0, {}), name="sm90"),
+            subtest((100, {"x": 65536, "r0_": 1024}, 0, {}), name="sm100"),
+            subtest(
+                (103, {"x": 65536, "r0_": 1024}, 0, {"deterministic": True}),
+                name="deterministic",
+            ),
+            subtest(
+                (
+                    103,
+                    {"x": 65536, "r0_": 1024},
+                    0,
+                    {"force_filter_reduction_configs": True},
+                ),
+                name="force_filter",
+            ),
+            subtest(
+                (
+                    103,
+                    {"x": 65536, "r0_": 1024},
+                    0,
+                    {"are_deterministic_algorithms_enabled": True},
+                ),
+                name="are_deterministic_algorithms_enabled",
+            ),
+            subtest(
+                (103, {"x": 65536, "r0_": 1024}, 0, {"device_type": "hip"}),
+                name="hip",
+            ),
+        ],
+    )
+    def test_sm103_outer_reduction_excluded(self, cc, size_hints, num_dynamic, extra):
+        got = self._sm103_outer_config_values(cc, size_hints, num_dynamic, **extra)
+        self.assertNotIn((8, 128, 4), got)
+        self.assertNotIn((128, 16, 4), got)
+
+    @parametrize(
+        "hints,sm103_configs,key",
+        [
+            subtest(
+                ({"x": 131072, "r0_": 2048}, [(8, 128, 4)], "max_autotune"),
+                name="tall_r_max_autotune",
+            ),
+            subtest(
+                ({"x": 131072, "r0_": 2048}, [(8, 128, 4)], "max_autotune_reduction"),
+                name="tall_r_max_autotune_reduction",
+            ),
+            subtest(
+                (
+                    {"x": 131072, "r0_": 1024},
+                    [(8, 128, 4), (128, 16, 4)],
+                    "max_autotune",
+                ),
+                name="wide_x_max_autotune",
+            ),
+            subtest(
+                (
+                    {"x": 131072, "r0_": 1024},
+                    [(8, 128, 4), (128, 16, 4)],
+                    "max_autotune_reduction",
+                ),
+                name="wide_x_max_autotune_reduction",
+            ),
+        ],
+    )
+    def test_sm103_outer_max_autotune_includes_default_candidates(
+        self, hints, sm103_configs, key
+    ):
+        """max_autotune includes every default sm_103 candidate outside deterministic mode."""
+        default = self._sm103_outer_config_values(103, hints)
+        autotuned = self._sm103_outer_config_values(103, hints, **{key: True})
+        deterministic = self._sm103_outer_config_values(
+            103, hints, deterministic=True, **{key: True}
+        )
+        for cfg in sm103_configs:
+            self.assertIn(cfg, default)
+            self.assertIn(cfg, autotuned)
+            self.assertNotIn(cfg, deterministic)
 
     def test_inner_reduction_no_split_threshold_is_nvidia_only(self):
         from torch._inductor.choices import InductorChoices
