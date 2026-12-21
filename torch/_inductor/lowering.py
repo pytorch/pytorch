@@ -4141,6 +4141,42 @@ def mv(input, vector):
     return fallback_mv(input, vector)
 
 
+fallback_batch_norm_update_stats = fallback_handler(
+    aten.batch_norm_update_stats.default
+)
+
+
+@register_lowering(aten.batch_norm_update_stats.default, type_promotion_kind=None)
+def batch_norm_update_stats(input, running_mean, running_var, momentum):
+    if (
+        config.strict_reduction
+        and is_strict_cuda_triton(input.get_device())
+        and running_mean is None
+        and running_var is None
+    ):
+        input_node = V.graph.current_node.args[0]
+        if not isinstance(input_node, torch.fx.Node):
+            raise AssertionError(f"Expected torch.fx.Node, got {type(input_node)!r}")
+        value = input_node.meta["val"]
+        channels_last = (
+            value.is_contiguous()
+            and value.stride(1) == 1
+            or value.is_contiguous(memory_format=torch.channels_last)
+        )
+        if channels_last:
+            from .kernel.cuda_batch_norm import cuda_bn_channels_last_statistics
+
+            return cuda_bn_channels_last_statistics(input, value)
+        if value.is_contiguous():
+            from .kernel.cuda_batch_norm import cuda_bn_statistics
+
+            return cuda_bn_statistics(input)
+        from .kernel.cuda_native_welford import cuda_native_bn_welford
+
+        return cuda_native_bn_welford(input, value)
+    return fallback_batch_norm_update_stats(input, running_mean, running_var, momentum)
+
+
 for _batch_norm_op in NATIVE_BATCH_NORM_OPS:
     if not isinstance(_batch_norm_op, torch._ops.OpOverload):
         raise AssertionError(
@@ -9628,6 +9664,29 @@ fallback_sum = fallback_handler(aten.sum.dim_IntList, add_to_fallback_set=False)
 
 @register_lowering([aten.sum, prims.sum])
 def sum_(x, axis=None, keepdims=False, *, dtype=None):
+    if (
+        config.strict_reduction
+        and is_strict_cuda_triton(x.get_device())
+        and x.get_dtype()
+        in (torch.float16, torch.bfloat16, torch.float32, torch.float64)
+        and (
+            dtype is None
+            or dtype in (torch.float16, torch.bfloat16, torch.float32, torch.float64)
+        )
+    ):
+        from torch._native.registry import native_decomp_table
+
+        if aten.sum.dim_IntList in native_decomp_table(
+            overrides_only=True
+        ) and _strict_reduction_layout_eligible(axis, dtype):
+            fn = make_reduction(
+                "sum", override_return_dtype=dtype, strict_reduction=True
+            )
+            return fn(x, axis, keepdims, dtype=dtype)
+
+        from .kernel.cuda_native_sum import cuda_native_sum
+
+        return cuda_native_sum(x, axis, keepdims, dtype)
     strict_reduction = _strict_reduction_layout_eligible(axis, dtype)
     if (
         config.strict_reduction

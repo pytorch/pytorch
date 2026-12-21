@@ -2606,7 +2606,7 @@ class StrictNumericsCompileTest(StrictNumericsTestCase):
         [op for op in op_db if op.name == "_native_batch_norm_legit"],
         allowed_dtypes=FLOAT_DTYPES,
     )
-    @parametrize("view", ("slice", "expand"))
+    @parametrize("view", ("slice", "expand", "convolution"))
     def test_batch_norm_computed_view(self, device, dtype, op, view):
         for sample in op.sample_inputs(device, dtype, requires_grad=False):
             if sample.input.ndim < 3 or (
@@ -4301,8 +4301,9 @@ _NO_CACHES = {"force_disable_caches": True}
 @unittest.skipUnless(
     HAS_CUDA_AND_TRITON
     and torch.version.hip is None
-    and has_triton_reduction_ordering(),
-    "requires CUDA and tl.ReductionOrdering",
+    and has_triton_reduction_ordering()
+    and torch.ops.aten.sum.dim_IntList in native_decomp_table(overrides_only=True),
+    "requires CUDA, tl.ReductionOrdering, and the eager inner-tree implementation",
 )
 class StrictNumericsTest(StrictNumericsTestCase):
     def _assert_eager_equal(self, actual, expected):
@@ -4988,75 +4989,6 @@ class SweepStats:
     generated_fallbacks: int = 0
 
 
-# (op_id, dtype, sweep) cases that still differ from eager because they need
-# reduction changes later in this stack.
-SWEEP_XFAIL = frozenset(
-    {
-        ("__radd__", "float32", "backward"),
-        ("__radd__", "float64", "backward"),
-        ("__rdiv__", "float32", "backward"),
-        ("__rmod__", "float32", "backward"),
-        ("__rmod__", "float64", "backward"),
-        ("__rmul__", "float32", "backward"),
-        ("__rsub__", "float32", "backward"),
-        ("__rsub__", "float64", "backward"),
-        ("add", "float32", "backward"),
-        ("add", "float64", "backward"),
-        ("addcdiv", "float32", "backward"),
-        ("addcdiv", "float64", "backward"),
-        ("addcmul", "float32", "backward"),
-        ("addcmul", "float64", "backward"),
-        ("atan2", "float32", "backward"),
-        ("atan2", "float64", "backward"),
-        ("clamp_max", "float32", "backward"),
-        ("clamp_max", "float64", "backward"),
-        ("copysign", "float32", "backward"),
-        ("div_no_rounding_mode", "float32", "backward"),
-        ("div_no_rounding_mode", "float64", "backward"),
-        ("einsum", "float32", "backward"),
-        ("float_power", "float64", "backward"),
-        ("fmin", "float32", "backward"),
-        ("fmin", "float64", "backward"),
-        ("fmod", "float32", "backward"),
-        ("fmod", "float64", "backward"),
-        ("hypot", "float32", "backward"),
-        ("hypot", "float64", "backward"),
-        ("ldexp", "float32", "backward"),
-        ("ldexp", "float64", "backward"),
-        ("lerp", "float32", "backward"),
-        ("lerp", "float64", "backward"),
-        ("logaddexp", "float32", "backward"),
-        ("logaddexp", "float64", "backward"),
-        ("min_binary", "float32", "backward"),
-        ("min_binary", "float64", "backward"),
-        ("minimum", "float32", "backward"),
-        ("minimum", "float64", "backward"),
-        ("mul", "float32", "backward"),
-        ("nextafter", "float32", "backward"),
-        ("nextafter", "float64", "backward"),
-        ("nn_functional_gaussian_nll_loss", "float32", "backward"),
-        ("nn_functional_gaussian_nll_loss", "float64", "backward"),
-        ("nn_functional_prelu", "float64", "backward"),
-        ("outer", "float32", "backward"),
-        ("outer", "float64", "backward"),
-        ("pow", "float32", "backward"),
-        ("pow", "float64", "backward"),
-        ("remainder", "float32", "backward"),
-        ("remainder", "float64", "backward"),
-        ("rsub", "float32", "backward"),
-        ("rsub", "float64", "backward"),
-        ("special_xlog1py", "float32", "backward"),
-        ("sub", "float32", "backward"),
-        ("sub", "float64", "backward"),
-        ("true_divide", "float32", "backward"),
-        ("true_divide", "float64", "backward"),
-        ("where", "float32", "backward"),
-        ("where", "float64", "backward"),
-        ("xlogy", "float64", "backward"),
-    }
-)
-
-
 @REQUIRES_LEDGER_ARCH
 class PointwiseStrictNumericsTest(PointwiseCoverageMixin, TestCase):
     all_samples = ALL_SAMPLES
@@ -5379,13 +5311,6 @@ class PointwiseStrictNumericsTest(PointwiseCoverageMixin, TestCase):
             what = "backward" if backward else "forward"
             if (*key, what) in LIBDEVICE_DEPENDENT and not strict_libdevice_supported():
                 self.skipTest("needs Triton's strict libdevice options")
-            if (*key, what) in SWEEP_XFAIL:
-                self.assertTrue(
-                    mismatches,
-                    f"{key} {what} now matches eager under strict numerics; "
-                    "remove it from SWEEP_XFAIL.",
-                )
-                return
             self.assertFalse(
                 mismatches,
                 f"{key} {what} differs from eager under strict numerics "
