@@ -199,12 +199,8 @@ class elementwise_type_promotion_wrapper:
             if isinstance(result, TensorLike):
                 result = _maybe_convert_to_dtype(result, result_dtype)
                 if stride_inputs:
-                    from torch.fx.experimental.symbolic_shapes import (
-                        free_unbacked_symbols,
-                    )
-
-                    if free_unbacked_symbols(
-                        tuple((a.shape, a.stride()) for a in stride_inputs)
+                    if utils.preserves_unbacked_elementwise_strides(
+                        *((a.shape, a.stride()) for a in stride_inputs)
                     ):
                         # CPU TensorIterator converts inputs to its common dtype before sorting strides.
                         stride_dtype = utils.elementwise_dtypes(

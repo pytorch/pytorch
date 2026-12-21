@@ -335,9 +335,9 @@ class TestPointwiseCoverage(TestCase):
 
     @parametrize("family", ("test_pointwise_bitwise", "test_pointwise_backward"))
     def test_case_identity(self, family):
-        case = coverage_case(f"{family}_nn_functional_silu_complex_cuda_complex128")
-        self.assertEqual(case["op"], "nn_functional_silu_complex")
-        self.assertEqual(case["dtype"], "complex128")
+        case = coverage_case(f"{family}_div_floor_rounding_cuda_float32")
+        self.assertEqual(case["op"], "div_floor_rounding")
+        self.assertEqual(case["dtype"], "float32")
         self.assertEqual(case["family"], family)
         self.assertIsNone(coverage_case("test_keyword_input_grads_cuda_float16"))
 

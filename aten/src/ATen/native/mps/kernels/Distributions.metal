@@ -1,4 +1,5 @@
 #include <ATen/native/Distributions.h>
+#include <ATen/native/mps/kernels/Distributions.h>
 #include <c10/metal/atomic.h>
 #include <c10/metal/error.h>
 #include <c10/metal/random.h>
@@ -183,7 +184,7 @@ kernel void random_int(
     constant uint& numel [[buffer(3)]],
     uint tid [[thread_position_in_grid]]) {
   constexpr uint kBytes = sizeof(T);
-  constexpr uint kElts = (kBytes == 8) ? 2u : 4u;
+  constexpr uint kElts = random_int_elems_per_thread(kBytes);
 
   uint base_idx = tid * kElts;
   uint4 raw =
@@ -256,14 +257,12 @@ REGISTER_RANDOM_INT(float);
 REGISTER_RANDOM_INT(half);
 REGISTER_RANDOM_INT(bfloat);
 
-// Fisher-Yates shuffle for small `randperm` (n <= N_RANDPERM_SMALL). One
+// Fisher-Yates shuffle for small `randperm` (n <= kRandpermSmallMaxN). One
 // threadgroup performs the shuffle in threadgroup memory: thread 0 walks
 // `i = n - 1 .. 1` swapping `buf[i]` with `buf[rand % (i + 1)]`, and the
 // rest of the threadgroup cooperates on the identity init and the writeout.
 // Avoids the keys + argsort + cast pipeline that the large-n path uses;
 // works for any output dtype that can hold values < n (caller restricts).
-constant constexpr uint N_RANDPERM_SMALL = 4096;
-
 template <typename T>
 kernel void randperm_small(
     device T* output [[buffer(0)]],
@@ -271,7 +270,7 @@ kernel void randperm_small(
     constant uint& n [[buffer(2)]],
     uint tid [[thread_position_in_threadgroup]],
     uint tg_size [[threads_per_threadgroup]]) {
-  threadgroup uint buf[N_RANDPERM_SMALL];
+  threadgroup uint buf[kRandpermSmallMaxN];
   for (uint i = tid; i < n; i += tg_size) {
     buf[i] = i;
   }
@@ -446,8 +445,6 @@ REGISTER_BERNOULLI(short);
 REGISTER_BERNOULLI(int);
 REGISTER_BERNOULLI(long);
 
-constant constexpr int BINOMIAL_RANDOMS_STRIDE = 32;
-
 template <typename T>
 kernel void standard_binomial(
     device T* output [[buffer(0)]],
@@ -459,7 +456,7 @@ kernel void standard_binomial(
   float prob = static_cast<float>(prob_in[tid]);
   long seed = seed_base_offset.x;
   long base =
-      seed_base_offset.y + static_cast<long>(tid) * BINOMIAL_RANDOMS_STRIDE;
+      seed_base_offset.y + static_cast<long>(tid) * kRandomsStridePerElement;
   BaseSampler<float, c10::metal::RandSampler> sampler(
       c10::metal::RandSampler(seed, base));
   output[tid] = static_cast<T>(
@@ -484,15 +481,13 @@ REGISTER_BINOMIAL(bfloat);
 // which originates from NumPy's random module (Copyright 2005 Robert Kern).
 // Each thread uses a per-thread RNG offset stride to allow variable-length
 // rejection loops without colliding with other threads' random streams.
-constant constexpr int GAMMA_RANDOMS_STRIDE = 32;
-
 static float gen_gamma(
     float alpha,
     constant long2& seed_base_offset,
     uint32_t elem_idx) {
   float scale = 1.0f;
-  long base =
-      seed_base_offset.y + static_cast<long>(elem_idx) * GAMMA_RANDOMS_STRIDE;
+  long base = seed_base_offset.y +
+      static_cast<long>(elem_idx) * kRandomsStridePerElement;
   long seed = seed_base_offset.x;
   int rng_idx = 0;
 
@@ -766,7 +761,6 @@ REGISTER_DIRICHLET_GRAD(bfloat);
 // TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE
 // SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 // ============================================================================
-constant constexpr int POISSON_RANDOMS_STRIDE = 32;
 
 inline int sample_poisson_knuth(
     float lambda,
@@ -829,7 +823,7 @@ kernel void poisson_kernel(
     uint tid [[thread_position_in_grid]]) {
   float lambda = static_cast<float>(lambda_in[tid]);
   long base =
-      seed_base_offset.y + static_cast<long>(tid) * POISSON_RANDOMS_STRIDE;
+      seed_base_offset.y + static_cast<long>(tid) * kRandomsStridePerElement;
   long seed = seed_base_offset.x;
   int rng_idx = 0;
 

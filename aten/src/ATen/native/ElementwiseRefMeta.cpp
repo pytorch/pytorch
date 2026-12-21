@@ -360,7 +360,7 @@ bool preserve_symbolic_elementwise_strides(
       }
     }
   }
-  if (!base || out.dim() == 0) {
+  if (!base || out.dim() == 0 || !base->preserves_elementwise_output_strides()) {
     return false;
   }
   std::vector<c10::SymInt> values{

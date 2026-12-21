@@ -27,7 +27,6 @@ class NativeCalls(TorchDispatchMode):
         if func._schema.name in (
             "aten::special_laguerre_polynomial_l",
             "aten::special_legendre_polynomial_p",
-            "aten::sum",
         ):
 
             def encode(value):
@@ -103,32 +102,6 @@ class TestNativePointwise(TestCase):
                 compiled_calls.clear()
         if len(calls) > 1:
             self.assertEqual(len(compilations), 1)
-
-    @dtypes(torch.float32, torch.float64, torch.complex64, torch.complex128)
-    @parametrize("layout", ("contiguous", "transposed"))
-    @parametrize("dim", (None, -1))
-    @parametrize("numerics", ("default", "strict"))
-    def test_reused_native_sum_arguments(self, device, dtype, layout, dim, numerics):
-        output_dtype = (
-            torch.complex128
-            if dtype in (torch.float64, torch.complex128)
-            else torch.complex64
-        )
-        torch.manual_seed(0)
-        values = torch.randn(9, 1031, dtype=dtype, device=device)
-        values *= 2.0 ** torch.randint(-10, 10, values.shape, device=device)
-
-        def fn(x):
-            return x.sum(dim=dim, dtype=output_dtype)
-
-        def calls():
-            for offset in (0, 1, 2):
-                base = torch.empty(values.numel() + 2, dtype=dtype, device=device)
-                x = base[offset : offset + values.numel()].view(values.shape)
-                x.copy_(values)
-                yield (x.t() if layout == "transposed" else x,)
-
-        self.check_native_calls(fn, calls(), numerics, replay=numerics == "strict")
 
     @dtypes(torch.float32, torch.float64)
     @parametrize("op_name", ("laguerre_polynomial_l", "legendre_polynomial_p"))

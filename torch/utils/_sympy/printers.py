@@ -143,7 +143,7 @@ class ExprPrinter(StrPrinter):
 class PythonPrinter(ExprPrinter):
     def _print_ElementwiseOutputStride(self, expr: sympy.Expr) -> str:
         args = ", ".join(self.doprint(arg) for arg in expr.args)
-        return f"torch.fx.experimental.sym_node.elementwise_output_stride({args})"
+        return f"torch.fx.experimental.sym_node._elementwise_output_stride({args})"
 
     def _print_IsNonOverlappingAndDenseIndicator(self, expr: sympy.Expr) -> str:
         dim = len(expr.args) // 2
