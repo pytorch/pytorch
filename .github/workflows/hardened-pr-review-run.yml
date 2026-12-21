@@ -1524,9 +1524,11 @@ jobs:
 
       # `review`'s stage texts with the task pod's paths: the PR checkout at
       # /workspace/repo, the guides under /home/sandbox/trusted and each input
-      # file at /workspace/inputs/<name>. `--model` and `--setting-sources`
-      # are left out: the manifest sets the model, and the harness passes
-      # `--setting-sources user` and sets the sub-agent variables itself.
+      # file at /workspace/inputs/<name>. `--model`, `--setting-sources` and
+      # `--strict-mcp-config` are left out (the dispatcher refuses all three):
+      # the manifest sets the model, and the harness passes `--setting-sources
+      # user`, so the PR's .mcp.json is not read, and sets the sub-agent
+      # variables itself.
       - name: Build the stages' harness arguments
         id: sargs
         if: steps.diff.outputs.too_large == 'false'
@@ -1536,13 +1538,11 @@ jobs:
             --effort high
             --allowedTools "Skill,Read(~/.claude/skills/pr-review/**),Read(~/.claude/skills/cuda-streams/**),Read(//home/sandbox/trusted/REVIEW.md),Read(//home/sandbox/trusted/**/REVIEW.md),Glob(//home/sandbox/trusted/**),Read(//workspace/repo/**),Grep(//workspace/repo/**),Glob(//workspace/repo/**),Read(//workspace/inputs/pr-diff.txt),Read(//workspace/inputs/pr-files.txt),Read(//workspace/inputs/pr-comments.json),Read(//workspace/inputs/pr-interdiff.txt),Agent"
             --disallowedTools "Bash,Write,Edit,MultiEdit,NotebookEdit,WebFetch,WebSearch,Read(//proc/**),Read(~/.aws/**),ScheduleWakeup"
-            --strict-mcp-config
             --max-turns 60
           B_CLAUDE_ARGS: |
             --effort medium
             --allowedTools "Read(//workspace/repo/**),Grep(//workspace/repo/**),Glob(//workspace/repo/**),Read(//workspace/inputs/stage-a-review.md),Read(//workspace/inputs/pr-diff.txt),Read(//workspace/inputs/pr-files.txt)"
             --disallowedTools "Bash,Agent,Write,Edit,MultiEdit,NotebookEdit,WebFetch,WebSearch,Read(//proc/**),Read(~/.aws/**),ScheduleWakeup"
-            --strict-mcp-config
             --max-turns 30
             --json-schema '{"type":"object","additionalProperties":false,"required":["verdict","summary","findings"],"properties":{"verdict":{"type":"string","enum":["ready_for_human_review","changes_requested"]},"summary":{"type":"string"},"findings":{"type":"array","items":{"type":"object","additionalProperties":false,"required":["path","line","severity","message"],"properties":{"path":{"type":"string"},"line":{"type":"integer","minimum":1},"severity":{"type":"string","enum":["info","minor","major"]},"message":{"type":"string"}}}}}}'
         run: python3 trusted/scripts/pr_review/sandbox_args.py
@@ -1578,6 +1578,12 @@ jobs:
         if: steps.diff.outputs.too_large == 'false' && steps.a.outcome == 'success'
         run: |
           set -euo pipefail
+          # The dispatcher drops outputs past the manifest's cap and the action
+          # only warns, so stage A can succeed without execution.json.
+          if [ ! -f /tmp/stage-a-execution.json ]; then
+            echo "::error::stage A returned no execution.json (see its warnings)"
+            exit 1
+          fi
           jq -r '[.[] | select(type == "object" and .type == "result")] | last
                  | .result | strings' /tmp/stage-a-execution.json > /tmp/stage-a-review.md
           if ! grep -q '[^[:space:]]' /tmp/stage-a-review.md; then

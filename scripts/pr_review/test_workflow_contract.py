@@ -7867,8 +7867,38 @@ class TestTheSandboxReviewIsTheHostedOne(unittest.TestCase):
 
     ACTION = "pytorch/ci-infra/osdc/modules/agent-sandbox/action"
     # The flags the sandbox harness sets itself (the model from the manifest,
-    # `--setting-sources user`), so `review`'s are left out.
-    DROPPED = ("--model ${{ env.REVIEW_MODEL }}", "--setting-sources user")
+    # `--setting-sources user`, and `--strict-mcp-config` with its own MCP
+    # config), so `review`'s are left out.
+    DROPPED = (
+        "--model ${{ env.REVIEW_MODEL }}",
+        "--setting-sources user",
+        "--strict-mcp-config",
+    )
+    # DENIED_FLAGS["claude-code"] in pytorch/ci-infra
+    # osdc/modules/agent-sandbox/dispatcher/harness.py at 97e9ea77: the
+    # dispatcher refuses a stage carrying any of them with HTTP 403.
+    DISPATCHER_DENIED = frozenset(
+        {
+            "--dangerously-skip-permissions",
+            "--allow-dangerously-skip-permissions",
+            "--settings",
+            "--setting-sources",
+            "--mcp-config",
+            "--strict-mcp-config",
+            "--plugin-dir",
+            "--plugin-url",
+            "--remote-control",
+            "--agents",
+            "--agent",
+            "--model",
+            "--fallback-model",
+            "-p",
+            "--print",
+            "--output-format",
+            "--input-format",
+            "--system-prompt",
+        }
+    )
     # Each hosted stage's env, all of which the sandbox harness covers: the
     # sub-agent variables it sets, the system prompt it takes as a flag, and
     # what base-action alone needs (Node, the bubblewrap-less scrub).
@@ -8017,9 +8047,18 @@ class TestTheSandboxReviewIsTheHostedOne(unittest.TestCase):
                 # check_args' count and size limits only, not its flag and path checks.
                 self.assertLessEqual(len(args), 64)
                 self.assertLessEqual(sum(len(a.encode()) for a in args), 16 * 1024)
-                for flag in ("--model", "--setting-sources"):
-                    self.assertNotIn(flag, args)
-                self.assertIn("--strict-mcp-config", args)
+                denied = [
+                    a for a in args if a.partition("=")[0] in self.DISPATCHER_DENIED
+                ]
+                self.assertEqual(denied, [])
+
+    def test_stage_a_extraction_fails_clearly_without_its_transcript(self):
+        """The action only warns when the dispatcher drops an output past the
+        manifest's cap, so stage A can succeed with no execution.json."""
+        run = model_step(self.job, "arev")
+        guard = run.index("if [ ! -f /tmp/stage-a-execution.json ]; then")
+        self.assertLess(guard, run.index("jq "))
+        self.assertIn("::error::stage A returned no execution.json", run)
 
     def test_the_job_runs_nothing_but_its_steps_and_the_runner_container(self):
         self.assertEqual(
