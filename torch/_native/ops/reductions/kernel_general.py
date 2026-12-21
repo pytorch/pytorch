@@ -1292,7 +1292,8 @@ def reduce_any(
     scalars at any alignment, stride, rank and extent, including empty reductions (the
     trait's identity) and 0-d inputs. load_dtype rounds each element to that dtype before
     it accumulates, as ATen casts the input for a dtype= request. `out`, if given, has
-    the reduced shape (no keepdim dims) at any strides and receives the result.
+    the reduced shape (no keepdim dims) at any strides without internal overlap and
+    receives the result, staged through a fresh tensor when it shares x's storage.
     One-output, non-index traits only."""
     if not x.is_cuda or x.is_neg():
         raise AssertionError(
@@ -1317,6 +1318,14 @@ def reduce_any(
         raise AssertionError(
             f"want out {out_shape} {out_dtype} on {x.device}, got {got}"
         )
+    elif torch._debug_has_internal_overlap(out) == 1:
+        # TensorIterator would reduce over out's stride-0 dims too; callers decline.
+        raise AssertionError("out has elements that share memory")
+    elif torch._C._is_alias_of(out, x):
+        # Blocks could read inputs that other blocks have already overwritten, so reduce
+        # into a fresh tensor and copy, as if out were separate from x.
+        res = reduce_any(trait, trait_key, x, dims, out_dtype, load_dtype=load_dtype)
+        return out.copy_(res)
     num_o = math.prod(out_shape)
     if num_o == 0:
         return out
