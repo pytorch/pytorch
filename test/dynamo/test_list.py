@@ -6,9 +6,11 @@
 import collections
 import enum
 import sys
+from unittest.mock import patch
 
 import torch
 import torch._dynamo.exc
+import torch._dynamo.side_effects
 import torch._dynamo.test_case
 import torch._dynamo.testing
 from torch.testing._internal.common_utils import (
@@ -98,6 +100,10 @@ class TupleTests(torch._dynamo.test_case.TestCase):
         p = self.thetype("abc")
         self.assertEqual(p.index("a"), 0)
         self.assertRaises(ValueError, p.index, "e")
+
+        # Bounds go through __index__
+        self.assertRaisesRegex(TypeError, "slice indices", p.index, "a", "x")
+        self.assertRaisesRegex(TypeError, "slice indices", p.index, "a", 0, 1.5)
 
         # Wrong number of arguments
         self.assertRaises(TypeError, p.index)
@@ -227,6 +233,46 @@ class TupleTests(torch._dynamo.test_case.TestCase):
         self.assertEqual(result, [tree, tree])
 
 
+class CustomNewTupleTests(torch._dynamo.test_case.TestCase):
+    # No class between GrandchildPlainTuple and tuple overrides __new__ at
+    # all (not even in Python) -- tp_new must resolve by walking the MRO to
+    # find the owner (tuple), not by checking self.value.__new__ identity,
+    # which happens to be depth-independent only for types where it was
+    # explicitly special-cased.
+    class PlainTuple(tuple):  # noqa: SLOT001
+        pass
+
+    class GrandchildPlainTuple(PlainTuple):
+        pass
+
+    def setUp(self):
+        self.old = torch._dynamo.config.enable_trace_unittest
+        torch._dynamo.config.enable_trace_unittest = True
+        super().setUp()
+
+    def tearDown(self):
+        torch._dynamo.config.enable_trace_unittest = self.old
+        return super().tearDown()
+
+    def assertEqual(self, a, b):
+        return self.assertTrue(a == b, lambda msg: f"{msg}\n{a} != {b}")
+
+    @make_dynamo_test
+    def test_tuple_new_exact_type(self):
+        t = tuple.__new__(tuple, [1, 2])
+        self.assertTrue(t == (1, 2))
+
+    @make_dynamo_test
+    def test_tuple_new_rejects_kwargs(self):
+        self.assertRaises(TypeError, lambda: tuple.__new__(tuple, [1, 2], extra=1))
+
+    @make_dynamo_test
+    def test_tuple_new_multilevel_no_override(self):
+        t = self.GrandchildPlainTuple.__new__(self.GrandchildPlainTuple, [1, 2, 3])
+        self.assertTrue(type(t) is self.GrandchildPlainTuple)
+        self.assertTrue(tuple(t) == (1, 2, 3))
+
+
 class ListTests(TupleTests):
     # List methods
     # + append
@@ -257,6 +303,14 @@ class ListTests(TupleTests):
         # Wrong number of arguments
         self.assertRaises(TypeError, p.append)
         self.assertRaises(TypeError, p.append, 2, 3)
+
+    @make_dynamo_test
+    def test_unbound_getitem(self):
+        # list.__getitem__ is a METH_COEXIST method, not a slot wrapper.
+        p = self.thetype([1, 2, 3])
+        self.assertEqual(list.__getitem__(p, 0), 1)
+        self.assertEqual(list.__getitem__(p, slice(1, None)), [2, 3])
+        self.assertRaises(IndexError, list.__getitem__, p, 5)
 
     @make_dynamo_test
     def test_copy(self):
@@ -299,6 +353,28 @@ class ListTests(TupleTests):
         self.assertRaises(TypeError, p.insert)
         self.assertRaises(TypeError, p.insert, 1)
         self.assertRaises(TypeError, p.insert, 1, 2, 3)
+
+    @make_dynamo_test
+    def test_insert_index_conversion(self):
+        p = self.thetype("ab")
+        self.assertIsNone(p.insert(IndexForListPop(), "x"))
+        p.insert(IntEnumForListPop.SECOND, "y")
+        p.insert(True, "z")
+        self.assertEqual(p, ["a", "z", "y", "x", "b"])
+        self.assertRaises(TypeError, p.insert, 1.0, "w")
+        self.assertRaisesRegex(
+            OverflowError, "too large to convert to C ssize_t", p.insert, 2**80, "w"
+        )
+
+    @make_dynamo_test
+    def test_deque_insert_index_conversion(self):
+        d = collections.deque("ab")
+        d.insert(IndexForListPop(), "x")
+        self.assertEqual(list(d), ["a", "x", "b"])
+        # The index converts before the maxlen check.
+        full = collections.deque("a", maxlen=1)
+        self.assertRaises(TypeError, full.insert, 1.0, "w")
+        self.assertRaises(IndexError, full.insert, 0, "w")
 
     @make_dynamo_test
     def test_pop(self):
@@ -580,6 +656,89 @@ class ListTests(TupleTests):
         self.assertEqual(p, ["a", "x", "y", "d", "e", "f"])
 
 
+class CustomNewListTests(torch._dynamo.test_case.TestCase):
+    # No class between GrandchildPlainList and list overrides __new__ at
+    # all -- tp_new must resolve by walking the MRO to find the owner
+    # (list), not by checking self.value.__new__ identity.
+    class PlainList(list):
+        pass
+
+    class GrandchildPlainList(PlainList):
+        pass
+
+    def setUp(self):
+        self.old = torch._dynamo.config.enable_trace_unittest
+        torch._dynamo.config.enable_trace_unittest = True
+        super().setUp()
+
+    def tearDown(self):
+        torch._dynamo.config.enable_trace_unittest = self.old
+        return super().tearDown()
+
+    def assertEqual(self, a, b):
+        return self.assertTrue(a == b, lambda msg: f"{msg}\n{a} != {b}")
+
+    @make_dynamo_test
+    def test_list_new_multilevel_no_override_ignores_extra_args(self):
+        # list.__new__ (PyType_GenericNew) ignores extra args/kwargs even
+        # when reached through a multi-level MRO chain with no override in
+        # between.
+        lst = self.GrandchildPlainList.__new__(
+            self.GrandchildPlainList, [1, 2], extra="ignored"
+        )
+        self.assertTrue(type(lst) is self.GrandchildPlainList)
+        self.assertTrue(lst == [])
+
+    @make_dynamo_test
+    def test_list_new_exact_type(self):
+        lst = list.__new__(list)
+        lst.append(1)
+        self.assertTrue(lst == [1])
+
+    @make_dynamo_test
+    def test_list_new_ignores_kwargs(self):
+        # list.__new__ (PyType_GenericNew) silently ignores extra args/kwargs
+        # -- only list.__init__ (called separately) actually populates it.
+        lst = list.__new__(list, [1, 2], extra="ignored")
+        self.assertTrue(lst == [])
+
+    def test_list_subclass_new_stores_no_init_args(self):
+        # Regression test: list.__new__ ignores its extra (iterable) arg, so
+        # UserDefinedClassVariable.tp_new_impl must not thread it through to
+        # track_new_user_defined_object as init_args (which would otherwise
+        # get replayed, unused, by reconstruction codegen). This used to only
+        # work for the exact self.value.__new__ identities hardcoded there
+        # (dict/set/deque/SimpleNamespace); list was missing from that list.
+        class PlainList(list):
+            pass
+
+        class GrandchildPlainList(PlainList):
+            pass
+
+        def fn(x):
+            return GrandchildPlainList([1, 2, 3]), x + 1
+
+        seen_init_args = []
+        orig = torch._dynamo.side_effects.SideEffects.track_new_user_defined_object
+
+        def spy(self, base_cls_vt, cls_vt, init_args, **kwargs):
+            seen_init_args.append(list(init_args))
+            return orig(self, base_cls_vt, cls_vt, init_args, **kwargs)
+
+        with patch.object(
+            torch._dynamo.side_effects.SideEffects,
+            "track_new_user_defined_object",
+            spy,
+        ):
+            opt_fn = torch.compile(fn, backend="eager", fullgraph=True)
+            lst, _ = opt_fn(torch.ones(2))
+
+        self.assertEqual(list(lst), [1, 2, 3])
+        self.assertTrue(len(seen_init_args) >= 1)
+        for init_args in seen_init_args:
+            self.assertEqual(init_args, [])
+
+
 class IndexNotFoundTests(torch._dynamo.test_case.TestCase):
     hw_classification = HardwareClassification.GENERIC
 
@@ -616,6 +775,15 @@ class IndexNotFoundTests(torch._dynamo.test_case.TestCase):
             try:
                 collections.deque([1, 2, 3]).index("z")
             except ValueError as e:
+                return str(e)
+
+        self._check(fn)
+
+    def test_deque_bad_bound(self):
+        def fn(x):
+            try:
+                collections.deque([1, 2, 3]).index(1, "x")
+            except TypeError as e:
                 return str(e)
 
         self._check(fn)
@@ -801,6 +969,17 @@ class SymIntIndexTests(torch._dynamo.test_case.TestCase):
         def fn(x):
             values = [x + 1, x + 2, x + 3]
             return values.pop(x.shape[0] - 3) * 10 + values[0]
+
+        cnts = self._check(fn, [3, 4])
+        self.assertEqual(cnts.frame_count, 2)
+
+    def test_insert_sym_index_recompiles(self):
+        def fn(x):
+            values = [x + 1, x + 2]
+            values.insert(x.shape[0] - 3, x)
+            q = collections.deque([x + 1, x + 2])
+            q.insert(x.shape[0] - 3, x * 2)
+            return values[0] * 10 + q[0]
 
         cnts = self._check(fn, [3, 4])
         self.assertEqual(cnts.frame_count, 2)

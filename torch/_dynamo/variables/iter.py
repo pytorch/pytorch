@@ -13,13 +13,14 @@ These classes integrate with Dynamo's variable tracking system to enable proper
 handling of iterator operations during code transformation and optimization.
 """
 
+import collections
 import inspect
 import itertools
 import operator
 import sys
 from typing import Any, TYPE_CHECKING
 
-from .. import graph_break_hints, polyfills, variables
+from .. import config, graph_break_hints, polyfills, variables
 from ..bytecode_transformation import (
     create_call_function,
     create_call_function_ex,
@@ -31,13 +32,20 @@ from ..exc import (
     raise_observed_exception,
     raise_type_error,
     raise_value_error,
+    TorchDynamoException,
     unimplemented,
 )
 from ..utils import raise_args_mismatch, tracked_repr, unpack_iterable
 from .base import Method, ValueMutationNew, VariableTracker
 from .constant import ConstantVariable
 from .hashable import HashableTracker
-from .object_protocol import generic_getiter, pyiter_next
+from .object_protocol import (
+    generic_getiter,
+    pyiter_next,
+    pyiter_next_or_none,
+    pylong_as_ssize_t,
+    pynumber_index,
+)
 
 
 # chain.from_iterable is a method descriptor that creates a new object on each
@@ -66,15 +74,40 @@ if TYPE_CHECKING:
 MAX_ITERATOR_LIMIT = 100 * 1024  # 100k
 
 
-def is_iterator_exhausted(
-    tx: "InstructionTranslatorBase", iterator: VariableTracker
-) -> bool:
-    try:
-        pyiter_next(tx, iterator)
-        return False
-    except ObservedUserStopIteration:
+def _next_from_each(
+    tx: "InstructionTranslatorBase",
+    fn_name: str,
+    iterators: list[VariableTracker],
+    strict: bool,
+) -> list[VariableTracker]:
+    """One item from each iterator, as zip_next and map_next pull them.
+
+    Without strict, an exhausted iterator's StopIteration propagates as is,
+    value included. With strict=True, every iterator must run out on the same
+    step; otherwise this raises CPython's ValueError, whose argument numbers
+    are 1-based.
+    https://github.com/python/cpython/blob/v3.14.0/Python/bltinmodule.c#L3216-L3258
+    """
+    items = []
+    for i, it in enumerate(iterators):
+        try:
+            items.append(pyiter_next(tx, it))
+            continue
+        except ObservedUserStopIteration:
+            if not strict:
+                raise
         handle_observed_exception(tx)
-        return True
+        if i:
+            plural = " " if i == 1 else "s 1-"
+            msg = f"{fn_name}() argument {i + 1} is shorter than argument{plural}{i}"
+            raise_value_error(tx, msg)
+        for j in range(1, len(iterators)):
+            if pyiter_next_or_none(tx, iterators[j]) is not None:
+                plural = " " if j == 1 else "s 1-"
+                msg = f"{fn_name}() argument {j + 1} is longer than argument{plural}{j}"
+                raise_value_error(tx, msg)
+        raise_observed_exception(StopIteration, tx)
+    return items
 
 
 class ItertoolsVariable(VariableTracker):
@@ -104,16 +137,23 @@ class ItertoolsVariable(VariableTracker):
         args: list["VariableTracker"],
         kwargs: "dict[str, VariableTracker]",
     ) -> "VariableTracker | None":
+        from .builder import SourcelessBuilder
+
         # Only itertools.chain has from_iterable; declining (None) falls
         # through to the generic protocol for other itertools callables.
         if self.value is not itertools.chain:
             return None
-        return ItertoolsVariable(_CHAIN_FROM_ITERABLE).call_function(tx, args, kwargs)
+        return SourcelessBuilder.create_internal_itertools(
+            _CHAIN_FROM_ITERABLE
+        ).call_function(tx, args, kwargs)
 
     tp_methods = {
         "from_iterable": Method(_from_iterable),
     }
 
+    # Legacy itertools constructors are modeled in host Python and have no
+    # resumable frame. Polyfilled itertools bypass this class.
+    @config.patch(nested_graph_breaks=False)
     def call_function(
         self,
         tx: "InstructionTranslatorBase",
@@ -129,11 +169,11 @@ class ItertoolsVariable(VariableTracker):
             source = variables.ListIteratorVariable(
                 list(args), mutation_type=ValueMutationNew()
             )
-            return ChainVariable(source, mutation_type=ValueMutationNew())
+            return ChainVariable.create(source)
         elif self.value is _CHAIN_FROM_ITERABLE and not kwargs and len(args) == 1:
             # Convert outer iterable to iterator; each sub-iterable converted lazily.
             source = generic_getiter(tx, args[0])
-            return ChainVariable(source, mutation_type=ValueMutationNew())
+            return ChainVariable.create(source)
         elif self.value is itertools.zip_longest:
             fillvalue_vt = kwargs.pop("fillvalue", ConstantVariable.create(None))
             if kwargs:
@@ -145,26 +185,32 @@ class ItertoolsVariable(VariableTracker):
                     hints=[*graph_break_hints.USER_ERROR],
                 )
             iterables = [generic_getiter(tx, arg) for arg in args]
-            return ZipLongestVariable(
-                iterables,
-                fillvalue=fillvalue_vt,
-                mutation_type=ValueMutationNew(),
-            )
+            return ZipLongestVariable.create(iterables, fillvalue=fillvalue_vt)
         elif self.value is itertools.product:
-            if any(kw != "repeat" for kw in kwargs):
-                unimplemented(
-                    gb_type="Unsupported kwargs for itertools.product",
-                    context=f"call_function {self} {args} {kwargs}",
-                    explanation=f"Expected kwargs: 'repeat', but got "
-                    f"{','.join(set(kwargs.keys()) - {'repeat'})}",
-                    hints=[*graph_break_hints.USER_ERROR],
+            # product_new parses kwargs with PyArg_ParseTupleAndKeywords("|n").
+            if len(kwargs) > 1:
+                raise_type_error(
+                    tx,
+                    f"product() takes at most 1 keyword argument ({len(kwargs)} given)",
                 )
+            for kw in kwargs:
+                if kw != "repeat":
+                    if sys.version_info >= (3, 13):
+                        msg = f"product() got an unexpected keyword argument '{kw}'"
+                    else:
+                        msg = f"'{kw}' is an invalid keyword argument for product()"
+                    raise_type_error(tx, msg)
 
+            r = 1
             if "repeat" in kwargs:
-                r = kwargs["repeat"].as_python_constant()
-            else:
-                r = 1
-            seqs = [unpack_iterable(tx, arg) for arg in args]
+                # The Py_ssize_t converter, then product's own sign check.
+                r = pylong_as_ssize_t(tx, pynumber_index(tx, kwargs["repeat"]))
+                if r < 0:
+                    msg = "repeat argument cannot be negative"
+                    raise_observed_exception(ValueError, tx, args=[msg])
+            seqs: list[list[VariableTracker]] = (
+                [] if r == 0 else [unpack_iterable(tx, arg) for arg in args]
+            )
             items = [
                 variables.TupleVariable(list(item))
                 for item in itertools.product(*seqs, repeat=r)
@@ -247,6 +293,8 @@ class ItertoolsVariable(VariableTracker):
                             mutation_type=ValueMutationNew(),
                         )
                     )
+            except TorchDynamoException:
+                raise
             except Exception as e:
                 unimplemented(
                     gb_type="Unexpected failure during itertools.groupby() iteration",
@@ -269,7 +317,7 @@ class ItertoolsVariable(VariableTracker):
             item = bound.arguments["object"]
             times = bound.arguments.get("times")
             if times is None:
-                return RepeatIteratorVariable(item, mutation_type=ValueMutationNew())
+                return RepeatIteratorVariable.create(item)
             if not times.is_python_constant():
                 return tx.inline_user_function_return(
                     VariableTracker.build(tx, polyfills.repeat),
@@ -283,9 +331,7 @@ class ItertoolsVariable(VariableTracker):
                     f"'{times.python_type_name()}' object cannot be interpreted "
                     "as an integer",
                 )
-            return RepeatIteratorVariable(
-                item, times=max(times_val, 0), mutation_type=ValueMutationNew()
-            )
+            return RepeatIteratorVariable.create(item, times=max(times_val, 0))
         elif self.value is itertools.count:
             # count(start=0, step=1): let Python's own argument binding validate
             # the call. Anything it rejects (extra args, duplicate/unknown
@@ -298,9 +344,7 @@ class ItertoolsVariable(VariableTracker):
                 item, step = count_sig(*args, **kwargs)
             except TypeError:
                 return super().call_function(tx, args, kwargs)
-            return variables.CountIteratorVariable(
-                item, step, mutation_type=ValueMutationNew()
-            )
+            return variables.CountIteratorVariable.create(item, step)
         else:
             return super().call_function(tx, args, kwargs)
 
@@ -309,13 +353,6 @@ class IteratorVariable(VariableTracker):
     def __init__(self, **kwargs: Any) -> None:
         super().__init__(**kwargs)
 
-    def tp_richcompare_impl(
-        self, tx: "InstructionTranslatorBase", other: VariableTracker, op: str
-    ) -> VariableTracker:
-        from .object_protocol import object_richcompare
-
-        return object_richcompare(self, tx, other, op)
-
     def tp_iternext_impl(self, tx: "InstructionTranslatorBase") -> VariableTracker:
         unimplemented(
             gb_type="Unimplemented next() call",
@@ -323,13 +360,6 @@ class IteratorVariable(VariableTracker):
             explanation="This abstract method must be implemented",
             hints=[*graph_break_hints.DYNAMO_BUG],
         )
-
-    def call_obj_hasattr(
-        self, tx: "InstructionTranslatorBase", name: str
-    ) -> "ConstantVariable":
-        if name == "__iter__" or name == "__next__":
-            return variables.ConstantVariable.create(True)
-        return super().call_obj_hasattr(tx, name)
 
     def tp_iter_impl(self, tx: "InstructionTranslatorBase") -> "VariableTracker":
         """Iterators are their own iterator."""
@@ -360,30 +390,32 @@ class ChainVariable(IteratorVariable):
         # current sub-iterator (None = not started or just exhausted a sub-iterable)
         self.current = current
 
+    @staticmethod
+    def create(source_iterator: VariableTracker) -> "ChainVariable":
+        return ChainVariable(source_iterator, mutation_type=ValueMutationNew())
+
     def python_type(self) -> type:
         return itertools.chain
 
+    @config.patch(nested_graph_breaks=False)
     def tp_iternext_impl(self, tx: "InstructionTranslatorBase") -> "VariableTracker":
         if not self.is_mutable():
             raise AssertionError("ChainVariable must be mutable for next()")
         while True:
             if self.current is None:
                 # Pull next sub-iterable from source (source is always an iterator)
-                try:
-                    next_raw = pyiter_next(tx, self.source_iterator)
-                except ObservedUserStopIteration:
-                    handle_observed_exception(tx)
+                next_raw = pyiter_next_or_none(tx, self.source_iterator)
+                if next_raw is None:
                     raise_observed_exception(StopIteration, tx)
                 # Convert sub-iterable to iterator lazily — may raise TypeError
                 it = generic_getiter(tx, next_raw)
                 tx.output.side_effects.mutation(self)
                 self.current = it
-            try:
-                return pyiter_next(tx, self.current)
-            except ObservedUserStopIteration:
-                handle_observed_exception(tx)
-                tx.output.side_effects.mutation(self)
-                self.current = None
+            item = pyiter_next_or_none(tx, self.current)
+            if item is not None:
+                return item
+            tx.output.side_effects.mutation(self)
+            self.current = None
 
     def reconstruct(self, codegen: "PyCodegen") -> None:
         # Reconstruct as itertools.chain(current, itertools.chain.from_iterable(source))
@@ -435,6 +467,14 @@ class RepeatIteratorVariable(IteratorVariable):
         self.item = item
         self.times = times
         self.remaining = times if remaining is None else remaining
+
+    @staticmethod
+    def create(
+        item: VariableTracker, *, times: int | None = None
+    ) -> "RepeatIteratorVariable":
+        return RepeatIteratorVariable(
+            item, times=times, mutation_type=ValueMutationNew()
+        )
 
     def python_type(self) -> type:
         return itertools.repeat
@@ -518,6 +558,13 @@ class CountIteratorVariable(IteratorVariable):
         self.step = step
         self.advance_count = advance_count
 
+    @staticmethod
+    def create(
+        item: int | VariableTracker = 0, step: int | VariableTracker = 1
+    ) -> "CountIteratorVariable":
+        return CountIteratorVariable(item, step, mutation_type=ValueMutationNew())
+
+    @config.patch(nested_graph_breaks=False)
     def tp_iternext_impl(self, tx: "InstructionTranslatorBase") -> VariableTracker:
         # ref: https://github.com/python/cpython/blob/3.13/Modules/itertoolsmodule.c#L4189-L4216
         if not self.is_mutable():
@@ -530,16 +577,14 @@ class CountIteratorVariable(IteratorVariable):
 
     def tp_repr_impl(self, tx: "InstructionTranslatorBase") -> VariableTracker:
         # ref: https://github.com/python/cpython/blob/3.13/Modules/itertoolsmodule.c#L4218-L4243
-        if not (self.item.is_python_constant() and self.step.is_python_constant()):
-            return super().tp_repr_impl(tx)
-        cnt = self.item.as_python_constant()
-        step = self.step.as_python_constant()
+        cnt = tracked_repr(tx, self.item)
         # Suppress step in the repr when it is an integer equal to 1.
+        step = (
+            self.step.as_python_constant() if self.step.is_python_constant() else None
+        )
         if isinstance(step, int) and step == 1:
-            result = f"count({cnt!r})"
-        else:
-            result = f"count({cnt!r}, {step!r})"
-        return ConstantVariable.create(result)
+            return ConstantVariable.create(f"count({cnt})")
+        return ConstantVariable.create(f"count({cnt}, {tracked_repr(tx, self.step)})")
 
     def reconstruct(self, codegen: "PyCodegen") -> None:
         codegen.add_push_null(
@@ -581,47 +626,35 @@ class ZipVariable(IteratorVariable):
         self.iterable = iterable
         self.strict = strict
 
+    @staticmethod
+    def create(
+        tx: "InstructionTranslatorBase",
+        args: tuple[VariableTracker, ...],
+        *,
+        strict: VariableTracker,
+    ) -> "ZipVariable":
+        items = []
+        for arg in args:
+            items.append(generic_getiter(tx, arg))
+        iter_args = variables.TupleVariable(items, mutation_type=ValueMutationNew())
+        return ZipVariable(
+            iter_args,
+            strict=strict.as_python_constant(),
+            mutation_type=ValueMutationNew(),
+        )
+
     def python_type(self) -> type[zip]:  # type: ignore[type-arg]
         return zip
 
+    @config.patch(nested_graph_breaks=False)
     def tp_iternext_impl(self, tx: "InstructionTranslatorBase") -> VariableTracker:
         # ref: https://github.com/python/cpython/blob/v3.13.3/Python/bltinmodule.c#L2906-L2994
         if not self.is_mutable():
             raise AssertionError("ZipVariable must be mutable for next()")
         tuplesize = len(self.iterable.items)
-
         if tuplesize == 0:
             raise_observed_exception(StopIteration, tx)
-
-        items = []
-        for i in range(tuplesize):
-            it = self.iterable.items[i]
-            try:
-                items.append(pyiter_next(tx, it))
-            except ObservedUserStopIteration:
-                if not self.strict:
-                    raise
-
-                if i > 0:
-                    raise_value_error(
-                        tx, f"zip() argument {i} shorter than previous arguments"
-                    )
-
-                # In strict mode, if any iterable is exhausted, all must be exhausted
-                for j in range(i + 1, tuplesize):
-                    it_j = self.iterable.items[j]
-                    if is_iterator_exhausted(tx, it_j):
-                        continue
-                    break
-                else:
-                    # all iterables exhausted, raise StopIteration
-                    raise
-
-                handle_observed_exception(tx)  # StopIteration
-                raise_value_error(
-                    tx, f"zip() argument {i} is longer than previous arguments"
-                )
-
+        items = _next_from_each(tx, "zip", self.iterable.items, self.strict)
         return variables.TupleVariable(items)
 
     def reconstruct(self, codegen: "PyCodegen") -> None:
@@ -666,9 +699,18 @@ class ZipLongestVariable(IteratorVariable):
             exhausted if exhausted is not None else [False] * len(iterables)
         )
 
+    @staticmethod
+    def create(
+        iterables: list[VariableTracker], *, fillvalue: VariableTracker
+    ) -> "ZipLongestVariable":
+        return ZipLongestVariable(
+            iterables, fillvalue=fillvalue, mutation_type=ValueMutationNew()
+        )
+
     def python_type(self) -> type:
         return itertools.zip_longest
 
+    @config.patch(nested_graph_breaks=False)
     def tp_iternext_impl(self, tx: "InstructionTranslatorBase") -> "VariableTracker":
         # ref: https://github.com/python/cpython/blob/3.13/Modules/itertoolsmodule.c#L2737-L2808
         if not self.is_mutable():
@@ -682,11 +724,11 @@ class ZipLongestVariable(IteratorVariable):
             if self.exhausted[i]:
                 values.append(self.fillvalue)
             else:
-                try:
-                    values.append(pyiter_next(tx, it))
+                item = pyiter_next_or_none(tx, it)
+                if item is not None:
+                    values.append(item)
                     any_active = True
-                except ObservedUserStopIteration:
-                    handle_observed_exception(tx)
+                else:
                     tx.output.side_effects.mutation(self)
                     self.exhausted[i] = True
                     values.append(self.fillvalue)
@@ -709,9 +751,7 @@ class ZipLongestVariable(IteratorVariable):
                 codegen(it)
             else:
                 codegen.add_push_null(
-                    lambda: codegen.append_output(
-                        codegen.create_load_python_module(iter)  # type: ignore[arg-type]
-                    )
+                    lambda: codegen.load_import_from("builtins", "iter")
                 )
                 codegen.extend_output(
                     [
@@ -761,43 +801,33 @@ class MapVariable(IteratorVariable):
         self.iterable = iterables
         self.strict = strict
 
+    @staticmethod
+    def create(
+        tx: "InstructionTranslatorBase",
+        fn: VariableTracker,
+        seqs: tuple[VariableTracker, ...],
+        *,
+        strict: VariableTracker,
+    ) -> "MapVariable":
+        iterables = [generic_getiter(tx, seq) for seq in seqs]
+        iter_args = variables.TupleVariable(iterables, mutation_type=ValueMutationNew())
+        return MapVariable(
+            fn,
+            iter_args,
+            strict=strict.as_python_constant(),
+            mutation_type=ValueMutationNew(),
+        )
+
     def python_type(self) -> type:
         return map
 
+    @config.patch(nested_graph_breaks=False)
     def tp_iternext_impl(self, tx: "InstructionTranslatorBase") -> VariableTracker:
         # ref: https://github.com/python/cpython/blob/v3.13.3/Python/bltinmodule.c#L1409-L1450
         if not self.is_mutable():
             raise AssertionError("MapVariable must be mutable for next()")
 
-        tuplesize = len(self.iterable.items)
-
-        items = []
-        for i in range(tuplesize):
-            it = self.iterable.items[i]
-            try:
-                items.append(pyiter_next(tx, it))
-            except ObservedUserStopIteration:
-                if not self.strict:
-                    raise
-
-                handle_observed_exception(tx)  # StopIteration
-
-                if i:
-                    raise_value_error(
-                        tx,
-                        f"map() argument {i + 1} shorter than argument {i}",
-                    )
-
-                # In strict mode, if any iterable is exhausted, all must be exhausted.
-                for j in range(1, tuplesize):
-                    it_j = self.iterable.items[j]
-                    if not is_iterator_exhausted(tx, it_j):
-                        raise_value_error(
-                            tx, f"map() argument {j + 1} is longer than argument {j}"
-                        )
-
-                raise_observed_exception(StopIteration, tx)
-
+        items = _next_from_each(tx, "map", self.iterable.items, self.strict)
         # type: ignore[attr-defined]
         return self.fn.call_function(tx, items, {})
 
@@ -841,9 +871,20 @@ class FilterVariable(IteratorVariable):
         self.fn = fn
         self.iterable = iterable
 
+    @staticmethod
+    def create(
+        tx: "InstructionTranslatorBase", fn: VariableTracker, seq: VariableTracker
+    ) -> "FilterVariable":
+        return FilterVariable(
+            fn,
+            generic_getiter(tx, seq),
+            mutation_type=ValueMutationNew(),
+        )
+
     def python_type(self) -> type:
         return filter
 
+    @config.patch(nested_graph_breaks=False)
     def tp_iternext_impl(self, tx: "InstructionTranslatorBase") -> VariableTracker:
         # ref: https://github.com/python/cpython/blob/v3.13.3/Python/bltinmodule.c#L573-L606
         # A do-while loop to find elements that make fn return true
@@ -853,8 +894,10 @@ class FilterVariable(IteratorVariable):
                 res = item
             else:
                 res = self.fn.call_function(tx, [item], {})
-            pred_res = variables.UserFunctionVariable(
-                polyfills.predicate  # type: ignore[arg-type]
+            from .builder import SourcelessBuilder
+
+            pred_res = SourcelessBuilder.create_internal_user_function(
+                polyfills.predicate
             ).call_function(tx, [res], {})
             if pred_res.as_python_constant():
                 return item
@@ -867,52 +910,44 @@ class FilterVariable(IteratorVariable):
 
 
 class DictViewIterator(IteratorVariable):
-    """Base class for dict view iterators (keys, values, or items)."""
+    """Base class for iterators over a dict's or a set's items.
 
-    _nonvar_fields = {
-        "view_type",
-        *IteratorVariable._nonvar_fields,
-    }
-
-    view_type: str = "keys"
+    Subclasses pick what each step yields and declare the CPython iterator
+    type they model; python_type() reports exactly that type.
+    """
 
     def __init__(
-        self,
-        items: dict[HashableTracker, VariableTracker],
-        **kwargs: Any,
+        self, items: dict[HashableTracker, VariableTracker], **kwargs: Any
     ) -> None:
         super().__init__(**kwargs)
-        if self.view_type == "keys":
-            self._iter = iter(items)
-        elif self.view_type == "values":
-            self._iter = iter(items.values())  # type: ignore[bad-assignment]
-        else:
-            if self.view_type != "items":
-                raise AssertionError(
-                    f"Expected view_type 'items', got {self.view_type!r}"
-                )
-            self._iter = iter(items.items())  # type: ignore[bad-assignment]
+        self._iter = iter(items.items())
+
+    @classmethod
+    def create(
+        cls, items: dict[HashableTracker, VariableTracker]
+    ) -> "DictViewIterator":
+        return cls(items)
+
+    def yield_item(
+        self,
+        tx: "InstructionTranslatorBase",
+        key: HashableTracker,
+        value: VariableTracker,
+    ) -> VariableTracker:
+        raise NotImplementedError
 
     def tp_iternext_impl(self, tx: "InstructionTranslatorBase") -> VariableTracker:
-        # dictiter_iternextitem: https://github.com/python/cpython/blob/v3.13.3/Objects/dictobject.c#L5538-L5578
-        # dictiter_iternextkey: https://github.com/python/cpython/blob/v3.13.3/Objects/dictobject.c#L5125-L5144
-        # dictiter_iternextvalue: https://github.com/python/cpython/blob/v3.13.3/Objects/dictobject.c#L5248-L5267
+        # dictiter_iternextkey/value/item and setiter_iternext:
+        # https://github.com/python/cpython/blob/v3.13.3/Objects/dictobject.c#L5125-L5578
         try:
-            item = next(self._iter)
-
-            if self.view_type == "keys":
-                return item.vt
-            elif self.view_type == "values":
-                return item  # type: ignore[bad-return]
-            else:  # items
-                k, v = item  # type: ignore[not-iterable]
-                return VariableTracker.build(tx, (k.vt, v))
+            key, value = next(self._iter)
         except (RuntimeError, StopIteration) as e:
             raise_observed_exception(
                 type(e),
                 tx,
                 args=[VariableTracker.build(tx, a) for a in e.args],
             )
+        return self.yield_item(tx, key, value)
 
     def dict_view_iter_length_hint(
         self,
@@ -932,34 +967,66 @@ class DictViewIterator(IteratorVariable):
     }
 
     def python_type(self) -> type:
-        if self.view_type == "keys":
-            return type(iter({}))
-        elif self.view_type == "values":
-            return type(iter({}.values()))
-        else:  # items
-            return type(iter({}.items()))
-
-
-class DictIterator(DictViewIterator):
-    _cpython_type = type(iter({}))
-    view_type = "keys"
+        # Read the class's own attribute: an inherited one would be another
+        # iterator's type, or VariableTracker's default of object.
+        cpython_type = vars(type(self)).get("_cpython_type")
+        if not isinstance(cpython_type, type):
+            raise AssertionError(f"{type(self).__name__} must declare _cpython_type")
+        return cpython_type
 
 
 class DictKeysIterator(DictViewIterator):
-    _cpython_type = type(iter({}.keys()))
-    view_type = "keys"
+    # iter(d) and iter(d.keys()) are both dict_keyiterator.
+    _cpython_type = type(iter({}))
+
+    def yield_item(
+        self,
+        tx: "InstructionTranslatorBase",
+        key: HashableTracker,
+        value: VariableTracker,
+    ) -> VariableTracker:
+        return key.vt
 
 
 class DictValuesIterator(DictViewIterator):
     _cpython_type = type(iter({}.values()))
-    view_type = "values"
+
+    def yield_item(
+        self,
+        tx: "InstructionTranslatorBase",
+        key: HashableTracker,
+        value: VariableTracker,
+    ) -> VariableTracker:
+        return value
 
 
 class DictItemsIterator(DictViewIterator):
     _cpython_type = type(iter({}.items()))
-    view_type = "items"
+
+    def yield_item(
+        self,
+        tx: "InstructionTranslatorBase",
+        key: HashableTracker,
+        value: VariableTracker,
+    ) -> VariableTracker:
+        return VariableTracker.build(tx, (key.vt, value))
 
 
-class SetIterator(DictViewIterator):
+# OrderedDict has one iterator type for its keys, values and items.
+_ORDERED_DICT_ITERATOR_TYPE = type(iter(collections.OrderedDict()))
+
+
+class OrderedDictKeysIterator(DictKeysIterator):
+    _cpython_type = _ORDERED_DICT_ITERATOR_TYPE
+
+
+class OrderedDictValuesIterator(DictValuesIterator):
+    _cpython_type = _ORDERED_DICT_ITERATOR_TYPE
+
+
+class OrderedDictItemsIterator(DictItemsIterator):
+    _cpython_type = _ORDERED_DICT_ITERATOR_TYPE
+
+
+class SetIterator(DictKeysIterator):
     _cpython_type = type(iter(set()))
-    view_type = "keys"

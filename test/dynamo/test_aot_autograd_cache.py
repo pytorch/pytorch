@@ -10,6 +10,7 @@ import os
 import pickle
 import random
 import shutil
+import tempfile
 import unittest
 from collections.abc import Sequence
 from typing import Literal
@@ -49,6 +50,8 @@ from torch._inductor.runtime.runtime_utils import cache_dir
 from torch._inductor.runtime.triton_compat import tl, triton
 from torch._inductor.standalone_compile import (
     autograd_cache_key as standalone_compile_autograd_cache_key,
+    CompiledArtifact,
+    standalone_compile,
 )
 from torch._inductor.test_case import TestCase as InductorTestCase
 from torch._inductor.utils import fresh_cache, InputType
@@ -56,13 +59,12 @@ from torch._subclasses import FakeTensorMode
 from torch.compiler._cache import CacheArtifactManager
 from torch.fx import GraphModule
 from torch.fx.experimental.symbolic_shapes import ShapeEnv
-from torch.testing._internal.common_cuda import SM80OrLater
+from torch.testing._internal.common_cuda import PLATFORM_SUPPORTS_BF16
 from torch.testing._internal.common_device_type import largeTensorTest
 from torch.testing._internal.common_utils import (
     instantiate_parametrized_tests,
     IS_LINUX,
     parametrize,
-    skipIfWindows,
     subtest,
     TEST_CUDA,
     TEST_WITH_ASAN,
@@ -87,7 +89,7 @@ def _acc_supports_bf16():
     if not HAS_ACCELERATOR:
         return False
     if ACC_TYPE == "cuda":
-        return SM80OrLater
+        return PLATFORM_SUPPORTS_BF16
     return True
 
 
@@ -95,6 +97,11 @@ ACC_SUPPORTS_BF16 = _acc_supports_bf16()
 device_type = (
     acc.type if (acc := torch.accelerator.current_accelerator(True)) else "cpu"
 )
+
+
+@torch._dynamo.allow_in_graph
+def _opaque_scale(x):
+    return x * 2.0
 
 
 class CustomPreGradPassRemoveIdentMuls(CustomGraphPass):
@@ -395,7 +402,7 @@ class AOTAutogradCacheTests(CacheKeyEquivalenceMixin, InductorTestCase):
         """
         if device == GPU_TYPE and not HAS_GPU:
             raise unittest.SkipTest(f"requires {GPU_TYPE}")
-        if device == "cuda" and dtype == torch.bfloat16 and not SM80OrLater:
+        if device == "cuda" and dtype == torch.bfloat16 and not PLATFORM_SUPPORTS_BF16:
             raise unittest.SkipTest("requires SM80 or later")
 
         def fn(x, y):
@@ -504,6 +511,43 @@ class AOTAutogradCacheTests(CacheKeyEquivalenceMixin, InductorTestCase):
     @inductor_config.patch("fx_graph_remote_cache", False)
     @inductor_config.patch("fx_graph_cache", True)
     @functorch_config.patch({"enable_autograd_cache": True})
+    def test_nested_invoke_subgraph(self):
+        """
+        A subgraph HOP nested inside another subgraph must not defeat the cache.
+
+        Loading a cached GraphModule re-traces it symbolically, which calls
+        invoke_subgraph with Proxy operands; rejecting those makes every load
+        fail, so the entry is saved on every run and never hit.
+        """
+        from torch.compiler import nested_compile_region
+
+        @nested_compile_region
+        def inner(x, y):
+            return torch.sigmoid(torch.matmul(x, y))
+
+        @nested_compile_region
+        def outer(x, y):
+            return inner(x, y) + inner(y, x)
+
+        def fn(x, y):
+            return outer(x, y) + outer(y, x)
+
+        x = torch.randn(8, 8, requires_grad=True)
+        y = torch.randn(8, 8, requires_grad=True)
+        compiled_fn = torch.compile(fn, backend="inductor", fullgraph=True)
+
+        compiled_fn(x, y).sum().backward()
+        self.assertEqual(counters["aot_autograd"]["autograd_cache_miss"], 1)
+        self.assertEqual(counters["aot_autograd"]["autograd_cache_hit"], 0)
+
+        self._clear_dynamo_and_codecache()
+        compiled_fn(x, y).sum().backward()
+        self.assertEqual(counters["aot_autograd"]["autograd_cache_hit"], 1)
+        self.assertEqual(counters["aot_autograd"]["autograd_cache_saved"], 1)
+
+    @inductor_config.patch("fx_graph_remote_cache", False)
+    @inductor_config.patch("fx_graph_cache", True)
+    @functorch_config.patch({"enable_autograd_cache": True})
     def test_basic(self):
         """
         Verify the interactions between FXGraphCache and AOTAutogradCache.
@@ -531,6 +575,271 @@ class AOTAutogradCacheTests(CacheKeyEquivalenceMixin, InductorTestCase):
         self.assertEqual(counters["aot_autograd"]["autograd_cache_miss"], 1)
         self.assertEqual(counters["aot_autograd"]["autograd_cache_hit"], 1)
         self.assertEqual(counters["aot_autograd"]["autograd_cache_saved"], 1)
+
+    @inductor_config.patch("fx_graph_remote_cache", False)
+    @inductor_config.patch("fx_graph_cache", True)
+    @functorch_config.patch({"enable_autograd_cache": True})
+    def test_compiled_graph_wrapper_skips_lookup_and_saves(self):
+        """
+        An active hook skips lookup while preserving saves and subsequent hits.
+        """
+        hook_calls: list[str] = []
+
+        def hook(compiled, graph_name, *, graph_role):
+            hook_calls.append(graph_role)
+            return compiled
+
+        def fn(x):
+            return x.sin() * 2
+
+        a = torch.rand(8)
+        compiled_fn = torch.compile(fn, backend="inductor")
+        self.assertEqual(fn(a), compiled_fn(a))
+        self.assertEqual(counters["aot_autograd"]["autograd_cache_saved"], 1)
+
+        with functorch_config.patch(compiled_graph_wrapper=hook):
+            for _ in range(2):
+                self._clear_dynamo_and_codecache()
+                self.assertEqual(fn(a), compiled_fn(a))
+        self.assertEqual(hook_calls, ["inference", "inference"])
+        self.assertEqual(counters["aot_autograd"]["autograd_cache_miss"], 3)
+        self.assertEqual(counters["aot_autograd"]["autograd_cache_saved"], 3)
+        self.assertEqual(counters["aot_autograd"]["autograd_cache_bypass"], 0)
+        self.assertEqual(counters["aot_autograd"]["autograd_cache_hit"], 0)
+
+        self._clear_dynamo_and_codecache()
+        self.assertEqual(fn(a), compiled_fn(a))
+        self.assertEqual(hook_calls, ["inference", "inference"])
+        self.assertEqual(counters["aot_autograd"]["autograd_cache_hit"], 1)
+
+    @inductor_config.patch("fx_graph_remote_cache", False)
+    @inductor_config.patch("fx_graph_cache", True)
+    @functorch_config.patch(enable_autograd_cache=True, compiled_graph_wrapper=None)
+    @parametrize("warm_cache", [False, True])
+    def test_late_compiled_graph_wrapper_only_wraps_uncached_backward(self, warm_cache):
+        hook_calls: list[str] = []
+
+        def hook(compiled, graph_name, *, graph_role):
+            hook_calls.append(graph_role)
+            return compiled
+
+        def fn(x):
+            return x.sin() * 2
+
+        compiled_fn = torch.compile(fn, backend="inductor", dynamic=False)
+        if warm_cache:
+            seed = torch.randn(8, requires_grad=True)
+            compiled_fn(seed).sum().backward()
+            self.assertEqual(counters["aot_autograd"]["autograd_cache_saved"], 1)
+            self._clear_dynamo_and_codecache()
+            counters.clear()
+
+        inp = torch.randn(8, requires_grad=True)
+        output = compiled_fn(inp)
+        self.assertEqual(output, fn(inp))
+        self.assertEqual(
+            counters["aot_autograd"]["autograd_cache_hit"], int(warm_cache)
+        )
+        self.assertEqual(
+            counters["aot_autograd"]["autograd_cache_miss"], int(not warm_cache)
+        )
+        with functorch_config.patch(compiled_graph_wrapper=hook):
+            output.sum().backward()
+
+        self.assertEqual(inp.grad, inp.detach().cos() * 2)
+        self.assertEqual(hook_calls, [] if warm_cache else ["backward"])
+
+    @inductor_config.patch("fx_graph_remote_cache", False)
+    @inductor_config.patch("fx_graph_cache", True)
+    @functorch_config.patch(
+        {"enable_autograd_cache": True, "strict_autograd_cache": True}
+    )
+    def test_storage_overlap_unbacked(self):
+        """
+        Unbacked sizes make the overlap of inputs that share a storage
+        undecidable, which must not keep the graph out of the cache.
+        """
+
+        def fn(x, y):
+            return x.sum() + y.sum()
+
+        def make_args():
+            base = torch.arange(10.0)
+            x, y = base[:6], base[2:]
+            torch._dynamo.decorators.mark_unbacked(x, 0)
+            torch._dynamo.decorators.mark_unbacked(y, 0)
+            return x, y
+
+        compiled_fn = torch.compile(fn, backend="inductor")
+        self.assertEqual(fn(*make_args()), compiled_fn(*make_args()))
+        self.assertEqual(counters["aot_autograd"]["autograd_cache_miss"], 1)
+
+        self._clear_dynamo_and_codecache()
+        self.assertEqual(fn(*make_args()), compiled_fn(*make_args()))
+        self.assertEqual(counters["aot_autograd"]["autograd_cache_hit"], 1)
+
+    @inductor_config.patch("fx_graph_remote_cache", False)
+    @inductor_config.patch("fx_graph_cache", True)
+    @functorch_config.patch({"enable_autograd_cache": True})
+    @parametrize("dynamic", (False, True))
+    def test_input_mutation_storage_overlap(self, dynamic):
+        """
+        Graphs traced with disjoint vs. overlapping mutated inputs must get
+        separate cache entries, and a cache hit must still guard on the input
+        storage overlap so the other aliasing pattern recompiles.
+        """
+
+        def fn(x, y):
+            x.add_(1)
+            y.clamp_(min=0)
+            return x.clone()
+
+        def disjoint():
+            a = torch.full((3,), -10.0)
+            return a, a.clone()
+
+        def aliased():
+            a = torch.full((3,), -10.0)
+            return a, a.view(-1)
+
+        compiled_fn = torch.compile(fn, backend="inductor", dynamic=dynamic)
+
+        def check(make_args):
+            eager_args, compiled_args = make_args(), make_args()
+            self.assertEqual(fn(*eager_args), compiled_fn(*compiled_args))
+            self.assertEqual(eager_args, compiled_args)
+
+        for make_args in (disjoint, aliased):
+            check(make_args)
+        self.assertEqual(counters["aot_autograd"]["autograd_cache_miss"], 2)
+        self.assertEqual(counters["aot_autograd"]["autograd_cache_hit"], 0)
+
+        self._clear_dynamo_and_codecache()
+        for make_args in (disjoint, aliased):
+            check(make_args)
+        self.assertEqual(counters["aot_autograd"]["autograd_cache_miss"], 2)
+        self.assertEqual(counters["aot_autograd"]["autograd_cache_hit"], 2)
+
+    @inductor_config.patch("fx_graph_remote_cache", False)
+    @inductor_config.patch("fx_graph_cache", True)
+    @functorch_config.patch(
+        {
+            "enable_autograd_cache": True,
+            "autograd_cache_allow_custom_autograd_functions": True,
+        }
+    )
+    @parametrize("dynamic", (False, True))
+    def test_input_mutation_in_bw_storage_overlap(self, dynamic):
+        """
+        A cache hit for a graph whose input is mutated only in the backward
+        must still guard on the input storage overlap, so the other aliasing
+        pattern recompiles.
+        """
+
+        class Fn(torch.autograd.Function):
+            @staticmethod
+            def forward(ctx, x, buf, y):
+                ctx.save_for_backward(buf, y)
+                return x * 2
+
+            @staticmethod
+            def backward(ctx, grad):
+                buf, y = ctx.saved_tensors
+                before = y.clone()
+                buf.add_(1)
+                return grad * 2 + (y - before), None, None
+
+        def fn(x, buf, y):
+            return Fn.apply(x, buf, y)
+
+        def disjoint():
+            return torch.ones(4, requires_grad=True), torch.zeros(4), torch.zeros(4)
+
+        def aliased():
+            buf = torch.zeros(4)
+            return torch.ones(4, requires_grad=True), buf, buf.view(-1)
+
+        compiled_fn = torch.compile(fn, backend="inductor", dynamic=dynamic)
+
+        def check(make_args):
+            eager_args, compiled_args = make_args(), make_args()
+            fn(*eager_args).sum().backward()
+            compiled_fn(*compiled_args).sum().backward()
+            self.assertEqual(eager_args, compiled_args)
+            self.assertEqual(eager_args[0].grad, compiled_args[0].grad)
+
+        for make_args in (disjoint, aliased):
+            check(make_args)
+        self.assertEqual(counters["aot_autograd"]["autograd_cache_miss"], 2)
+        self.assertEqual(counters["aot_autograd"]["autograd_cache_hit"], 0)
+
+        self._clear_dynamo_and_codecache()
+        for make_args in (disjoint, aliased):
+            check(make_args)
+        self.assertEqual(counters["aot_autograd"]["autograd_cache_miss"], 2)
+        self.assertEqual(counters["aot_autograd"]["autograd_cache_hit"], 2)
+
+    @inductor_config.patch("fx_graph_remote_cache", False)
+    @inductor_config.patch("fx_graph_cache", True)
+    @functorch_config.patch(
+        {
+            "enable_autograd_cache": True,
+            "autograd_cache_allow_custom_autograd_functions": True,
+        }
+    )
+    def test_input_mutation_in_bw_storage_overlap_killswitch(self):
+        """
+        With the storage-overlap partition guard killswitch off, a cache hit
+        installs no overlap guard, so the graph must not depend on input
+        aliasing that is only mutated in the backward, including when the entry
+        was written with the killswitch on.
+        """
+
+        class Fn(torch.autograd.Function):
+            @staticmethod
+            def forward(ctx, x, buf, y):
+                ctx.save_for_backward(buf)
+                return x * 2 + y
+
+            @staticmethod
+            def backward(ctx, grad):
+                (buf,) = ctx.saved_tensors
+                buf.add_(1)
+                return grad * 2, None, None
+
+        def fn(x, buf, y):
+            return Fn.apply(x, buf, y)
+
+        def disjoint():
+            return torch.ones(4, requires_grad=True), torch.zeros(4), torch.ones(4)
+
+        def aliased():
+            buf = torch.zeros(4)
+            return torch.ones(4, requires_grad=True), buf, buf.view(-1)
+
+        def check(make_args):
+            eager_args, compiled_args = make_args(), make_args()
+            eager_out, compiled_out = fn(*eager_args), compiled_fn(*compiled_args)
+            self.assertEqual(eager_out, compiled_out)
+            eager_out.sum().backward()
+            compiled_out.sum().backward()
+            self.assertEqual(eager_args, compiled_args)
+
+        compiled_fn = torch.compile(fn, backend="inductor")
+        check(aliased)
+        self._clear_dynamo_and_codecache()
+        knob = "pytorch/compiler:aot_autograd_storage_overlap_partition_guard"
+        with patch(
+            "torch._utils_internal.justknobs_check",
+            side_effect=lambda name, default=True: default and name != knob,
+        ):
+            check(aliased)
+            check(disjoint)
+            self._clear_dynamo_and_codecache()
+            check(aliased)
+            check(disjoint)
+        self.assertEqual(counters["aot_autograd"]["autograd_cache_miss"], 2)
+        self.assertEqual(counters["aot_autograd"]["autograd_cache_hit"], 1)
 
     @inductor_config.patch("fx_graph_remote_cache", False)
     @inductor_config.patch("fx_graph_cache", True)
@@ -821,9 +1130,6 @@ class AOTAutogradCacheTests(CacheKeyEquivalenceMixin, InductorTestCase):
     @inductor_config.patch("fx_graph_remote_cache", False)
     @inductor_config.patch("fx_graph_cache", True)
     @functorch_config.patch({"enable_autograd_cache": True})
-    @skipIfWindows(
-        msg="Known issue: Window can't delete loaded modules, so we can't clear module cache."
-    )
     def test_clear_fx_graph_cache(self):
         """
         Verify the interactions between FXGraphCache and AOTAutogradCache.
@@ -1888,7 +2194,7 @@ class AOTAutogradCacheTests(CacheKeyEquivalenceMixin, InductorTestCase):
         """
         if device == GPU_TYPE and not HAS_GPU:
             raise unittest.SkipTest(f"requires {GPU_TYPE}")
-        if device == "cuda" and dtype == torch.bfloat16 and not SM80OrLater:
+        if device == "cuda" and dtype == torch.bfloat16 and not PLATFORM_SUPPORTS_BF16:
             raise unittest.SkipTest("requires CUDA SM80 or later")
 
         def fn(x, y):
@@ -1995,7 +2301,7 @@ class AOTAutogradCacheTests(CacheKeyEquivalenceMixin, InductorTestCase):
         """
         if device == GPU_TYPE and not HAS_GPU:
             raise unittest.SkipTest(f"requires {GPU_TYPE}")
-        if device == "cuda" and dtype == torch.bfloat16 and not SM80OrLater:
+        if device == "cuda" and dtype == torch.bfloat16 and not PLATFORM_SUPPORTS_BF16:
             raise unittest.SkipTest("requires CUDA SM80 or later")
 
         def fn(x, y):
@@ -2216,7 +2522,7 @@ class AOTAutogradCacheTests(CacheKeyEquivalenceMixin, InductorTestCase):
     @unittest.skipIf(not HAS_ACCELERATOR, "requires accelerator")
     @unittest.skipIf(not ACC_SUPPORTS_BF16, "requires bfloat16/float8 support")
     @unittest.skipIf(not (TEST_CUDA or TEST_XPU), "GPU is unavailable")
-    @unittest.skipIf(not SM80OrLater, "bfloat16, float8")
+    @unittest.skipIf(not (TEST_CUDA and PLATFORM_SUPPORTS_BF16), "bfloat16, float8")
     @inductor_config.patch("fx_graph_remote_cache", False)
     @inductor_config.patch("fx_graph_cache", True)
     @functorch_config.patch({"enable_autograd_cache": True})
@@ -2321,7 +2627,7 @@ class AOTAutogradCacheTests(CacheKeyEquivalenceMixin, InductorTestCase):
     @unittest.skipIf(not HAS_ACCELERATOR, "requires accelerator")
     @unittest.skipIf(not ACC_SUPPORTS_BF16, "requires bfloat16/float8 support")
     @unittest.skipIf(not (TEST_CUDA or TEST_XPU), "GPU is unavailable")
-    @unittest.skipIf(not SM80OrLater, "bfloat16, float8")
+    @unittest.skipIf(not (TEST_CUDA and PLATFORM_SUPPORTS_BF16), "bfloat16, float8")
     @inductor_config.patch("fx_graph_remote_cache", False)
     @inductor_config.patch("fx_graph_cache", True)
     @functorch_config.patch({"enable_autograd_cache": True})
@@ -2418,7 +2724,7 @@ class AOTAutogradCacheTests(CacheKeyEquivalenceMixin, InductorTestCase):
         """
         if device == GPU_TYPE and not HAS_GPU:
             raise unittest.SkipTest(f"requires {GPU_TYPE}")
-        if device == "cuda" and dtype == torch.bfloat16 and not SM80OrLater:
+        if device == "cuda" and dtype == torch.bfloat16 and not PLATFORM_SUPPORTS_BF16:
             raise unittest.SkipTest("requires SM80 or later")
 
         def fn(x, y):
@@ -3342,6 +3648,52 @@ class AOTAutogradCacheTests(CacheKeyEquivalenceMixin, InductorTestCase):
             self.assertEqual(counters["aot_autograd"]["autograd_cache_miss"], 1)
             self.assertEqual(counters["aot_autograd"]["autograd_cache_hit"], 1)
 
+    @unittest.skipIf(not torch.distributed.is_available(), "requires distributed")
+    @parametrize("compile_on_one_rank", (False, True))
+    @inductor_config.patch("fx_graph_remote_cache", False)
+    @inductor_config.patch("fx_graph_cache", True)
+    @functorch_config.patch({"enable_autograd_cache": True})
+    def test_dtensor_cache_coordinate(self, compile_on_one_rank):
+        # Without compile_on_one_rank, AOTAutograd bakes the rank's mesh
+        # coordinate into the graph, so another rank on the same local device
+        # string (e.g. CPU or 1 GPU per host) must miss instead of returning
+        # rank 0's shard (#206141). With compile_on_one_rank, the graph is
+        # rank-independent and rank 1 should hit rank 0's entry.
+        from torch.distributed.device_mesh import init_device_mesh
+        from torch.distributed.tensor import DTensor, Replicate, Shard
+
+        def fn(d):
+            return d.redistribute(placements=[Shard(0)]).to_local()
+
+        x = torch.arange(4.0)
+        with torch.compiler.config.patch(compile_on_one_rank=compile_on_one_rank):
+            with _fake_process_group(rank=0, world_size=2):
+                mesh0 = init_device_mesh("cpu", (2,))
+                d0 = DTensor.from_local(x, mesh0, [Replicate()], run_check=False)
+                out = torch.compile(fn, backend="inductor")(d0)
+                self.assertEqual(out, x[:2])
+                self.assertEqual(counters["aot_autograd"]["autograd_cache_miss"], 1)
+                self.assertEqual(counters["aot_autograd"]["autograd_cache_hit"], 0)
+
+                self._clear_dynamo_and_codecache()
+                out = torch.compile(fn, backend="inductor")(d0)
+                self.assertEqual(out, x[:2])
+                self.assertEqual(counters["aot_autograd"]["autograd_cache_miss"], 1)
+                self.assertEqual(counters["aot_autograd"]["autograd_cache_hit"], 1)
+
+            self._clear_dynamo_and_codecache()
+            with _fake_process_group(rank=1, world_size=2):
+                mesh1 = init_device_mesh("cpu", (2,))
+                d1 = DTensor.from_local(x, mesh1, [Replicate()], run_check=False)
+                out = torch.compile(fn, backend="inductor")(d1)
+                self.assertEqual(out, x[2:])
+                if compile_on_one_rank:
+                    self.assertEqual(counters["aot_autograd"]["autograd_cache_miss"], 1)
+                    self.assertEqual(counters["aot_autograd"]["autograd_cache_hit"], 2)
+                else:
+                    self.assertEqual(counters["aot_autograd"]["autograd_cache_miss"], 2)
+                    self.assertEqual(counters["aot_autograd"]["autograd_cache_hit"], 1)
+
     @inductor_config.patch("fx_graph_remote_cache", False)
     @inductor_config.patch("fx_graph_cache", True)
     @functorch_config.patch({"enable_autograd_cache": True})
@@ -3729,6 +4081,36 @@ class AOTAutogradCacheTests(CacheKeyEquivalenceMixin, InductorTestCase):
             self.assertEqual(counters["aot_autograd"]["autograd_cache_miss"], 2)
             self.assertEqual(counters["aot_autograd"]["autograd_cache_hit"], 2)
 
+    @inductor_config.patch("fx_graph_remote_cache", False)
+    @inductor_config.patch("fx_graph_cache", True)
+    @functorch_config.patch({"enable_autograd_cache": True})
+    def test_annotation_value_causes_cache_miss(self):
+        """Dynamo recompiles a frame entered under a different annotation; the
+        resulting graphs differ only in node.meta, so the annotation must be in
+        the cache key for joint passes that read it."""
+
+        def fn(x):
+            return (x + 1).relu()
+
+        with fresh_cache():
+            compiled = torch.compile(fn, backend="inductor")
+            for stage in (0, 1, 0):
+                with torch.fx.traceback.annotate({"stage": stage}):
+                    compiled(torch.randn(10, 10, requires_grad=True)).sum().backward()
+
+            self.assertEqual(counters["aot_autograd"]["autograd_cache_miss"], 2)
+            self.assertEqual(counters["aot_autograd"]["autograd_cache_hit"], 0)
+
+            self._clear_dynamo_and_codecache()
+
+            with torch.fx.traceback.annotate({"stage": 1}):
+                torch.compile(fn, backend="inductor")(
+                    torch.randn(10, 10, requires_grad=True)
+                ).sum().backward()
+
+            self.assertEqual(counters["aot_autograd"]["autograd_cache_miss"], 2)
+            self.assertEqual(counters["aot_autograd"]["autograd_cache_hit"], 1)
+
 
 @functorch_config.patch({"bundled_autograd_cache": True})
 class AOTAutogradCacheBundledTests(AOTAutogradCacheTests):
@@ -3747,6 +4129,7 @@ class _MockEntryForPickleTest:
 
 
 @inductor_config.patch("fx_graph_cache", True)
+@instantiate_parametrized_tests
 class AOTAutogradCachePicklerTests(torch._dynamo.test_case.TestCase):
     @property
     def device_type(self) -> str:
@@ -3806,6 +4189,74 @@ class AOTAutogradCachePicklerTests(torch._dynamo.test_case.TestCase):
                     act_input_paths=act_input_paths,
                 )
 
+    @parametrize("strict_mode", ["autograd_cache", "precompile"])
+    def test_compiled_graph_wrapper_skips_lookup_in_strict_mode(self, strict_mode):
+        def hook(compiled, graph_name, *, graph_role):
+            return compiled
+
+        _, graph, inputs = self._get_dynamo_output(lambda x: x.sin(), torch.ones(3))
+        config = self.default_config()
+        context = TracingContext(FakeTensorMode(shape_env=ShapeEnv()))
+        with (
+            fresh_cache(),
+            torch._guards.tracing(context),
+            functorch_config.patch(
+                compiled_graph_wrapper=hook,
+                strict_autograd_cache=strict_mode == "autograd_cache",
+            ),
+            dynamo_config.patch(strict_precompile=strict_mode == "precompile"),
+        ):
+            keys = []
+            for _ in range(2):
+                compiled, updated_config = AOTAutogradCache.try_load(
+                    graph, inputs, config, None, local=True, remote=False
+                )
+                self.assertIsNone(compiled)
+                self.assertIsNotNone(updated_config.cache_info)
+                keys.append(updated_config.cache_info.cache_key)
+            self.assertEqual(keys[0], keys[1])
+            self.assertIsNone(config.cache_info)
+
+    @parametrize("aot", [False, True])
+    def test_standalone_wrapper_preserves_save_and_reload(self, aot):
+        invocations = []
+
+        def hook(compiled, graph_name, *, graph_role):
+            @functools.wraps(compiled)
+            def replacement(*args):
+                invocations.append(graph_role)
+                return compiled(*args)
+
+            replacement._boxed_call = getattr(compiled, "_boxed_call", False)
+            return replacement
+
+        graph = torch.fx.symbolic_trace(lambda x: (torch.sin(x) * 2,))
+        inp = torch.randn(8)
+        with tempfile.TemporaryDirectory() as root:
+            path = os.path.join(root, "artifact")
+            with fresh_cache(), functorch_config.patch(compiled_graph_wrapper=hook):
+                key, _ = standalone_compile_autograd_cache_key(
+                    graph, [inp], dynamic_shapes="from_example_inputs", aot=aot
+                )
+                self.assertIsInstance(key, str)
+                compiled = standalone_compile(
+                    graph,
+                    [inp],
+                    dynamic_shapes="from_example_inputs",
+                    options={},
+                    aot=aot,
+                )
+                self.assertEqual(compiled(inp), graph(inp))
+                self.assertEqual(invocations, ["inference"])
+                if not aot:
+                    self.assertTrue(compiled.is_saveable())
+                compiled.save(path=path)
+            invocations.clear()
+            with fresh_cache():
+                loaded = CompiledArtifact.load(path=path)
+                self.assertEqual(loaded(inp), graph(inp))
+            self.assertEqual(invocations, [])
+
     @functorch_config.patch({"bypass_autograd_cache_key": True})
     def test_fallback_nonce_cache_dirs_are_unique(self):
         def fn(x):
@@ -3858,6 +4309,21 @@ class AOTAutogradCachePicklerTests(torch._dynamo.test_case.TestCase):
         low_again = self.gen_cache_key(make_fn(0.2), config)
         self.assertNotEqual(low, high)
         self.assertEqual(low, low_again)
+
+    def test_constant_annotation_cache_key(self):
+        def make_fn(value):
+            def fn(x):
+                with torch.fx.traceback.annotate({"knob": value}):
+                    return x.sin()
+
+            return fn
+
+        config = self.default_config()
+        keys = [
+            self.gen_cache_key(make_fn(v), config)[0] for v in (0, 1, True, 1.0, "a")
+        ]
+        self.assertEqual(len(set(keys)), len(keys))
+        self.assertEqual(keys[0], self.gen_cache_key(make_fn(0), config)[0])
 
     def test_region_activation_memory_budget_coverage_config_cache_key(self):
         def fn(x):
@@ -4045,6 +4511,130 @@ class AOTAutogradCachePicklerTests(torch._dynamo.test_case.TestCase):
             self.assertRaises(
                 BypassAOTAutogradCache, lambda: self.gen_cache_key(fn, config)
             )
+
+    @functorch_config.patch({"autograd_cache_allow_custom_autograd_functions": True})
+    def test_incompatible_function_in_autograd_function_body(self):
+        # The fwd body is hashed as code but the allow_in_graph call it makes is not.
+        class MyAutogradFunction(torch.autograd.Function):
+            @staticmethod
+            def forward(ctx, x):
+                return _opaque_scale(x)
+
+            @staticmethod
+            def backward(ctx, grad_output):
+                return grad_output
+
+        def fn(x):
+            return MyAutogradFunction.apply(x)
+
+        config = self.default_config()
+        inputs = [torch.ones(3, requires_grad=True)]
+        self.assertRaisesRegex(
+            BypassAOTAutogradCache,
+            "_opaque_scale",
+            lambda: self.gen_cache_key(fn, config, inputs),
+        )
+
+    @functorch_config.patch({"autograd_cache_allow_custom_autograd_functions": True})
+    def test_incompatible_function_in_autograd_function_backward_body(self):
+        class MyAutogradFunction(torch.autograd.Function):
+            @staticmethod
+            def forward(ctx, x):
+                return x * 3.0
+
+            @staticmethod
+            def backward(ctx, grad_output):
+                return _opaque_scale(grad_output)
+
+        def fn(x):
+            return MyAutogradFunction.apply(x)
+
+        config = self.default_config()
+        inputs = [torch.ones(3, requires_grad=True)]
+        self.assertRaisesRegex(
+            BypassAOTAutogradCache,
+            "_opaque_scale",
+            lambda: self.gen_cache_key(fn, config, inputs),
+        )
+
+    @functorch_config.patch({"autograd_cache_allow_custom_autograd_functions": True})
+    def test_autograd_function_body_with_tensor_methods_is_cacheable(self):
+        class MyAutogradFunction(torch.autograd.Function):
+            @staticmethod
+            def forward(ctx, x):
+                ctx.save_for_backward(x)
+                return x.sin().sum(0, keepdim=True)
+
+            @staticmethod
+            def backward(ctx, grad_output):
+                (x,) = ctx.saved_tensors
+                return grad_output.expand_as(x) * x.cos()
+
+        def fn(x):
+            return MyAutogradFunction.apply(x)
+
+        config = self.default_config()
+        inputs = [torch.ones(3, requires_grad=True)]
+        self.gen_cache_key(fn, config, inputs)
+
+    def test_incompatible_function_in_nested_compile_region(self):
+        from torch.compiler import nested_compile_region
+
+        @nested_compile_region
+        def inner(x):
+            return _opaque_scale(x).sum()
+
+        def fn(x):
+            return inner(x) + inner(x.cos())
+
+        config = self.default_config()
+        self.assertRaisesRegex(
+            BypassAOTAutogradCache,
+            "_opaque_scale",
+            lambda: self.gen_cache_key(fn, config),
+        )
+
+    def test_nested_compile_region_with_tensor_methods_is_cacheable(self):
+        from torch.compiler import nested_compile_region
+
+        @nested_compile_region
+        def inner(x):
+            return x.sin().sum()
+
+        def fn(x):
+            return inner(x) + inner(x.cos())
+
+        config = self.default_config()
+        self.gen_cache_key(fn, config)
+
+    @dynamo_config.patch(use_graph_deduplication=True)
+    def test_graph_deduplication_region_with_tensor_methods_is_cacheable(self):
+        # Deduplicated regions become invoke_subgraph bodies; their placeholders
+        # must carry example_value so Tensor method calls on them pass the check.
+        def inner(x, y):
+            return x.sum() + (y * 2).sum()
+
+        def fn(x, y):
+            return inner(x, y) * inner(x, y.sin())
+
+        captured = []
+
+        def backend(gm, example_inputs):
+            captured.append(gm)
+            return gm
+
+        config = self.default_config()
+        inputs = [torch.ones(3), torch.ones(3)]
+        torch._dynamo.reset()
+        torch.compile(fn, backend=backend, fullgraph=True)(*inputs)
+        self.assertTrue(
+            any(
+                n.target is torch.ops.higher_order.invoke_subgraph
+                for n in captured[0].graph.nodes
+            ),
+            "expected graph deduplication to produce an invoke_subgraph",
+        )
+        self.gen_cache_key(fn, config, inputs)
 
     def test_autocast_no_dtype_in_graph_keys_ambient_dtype(self):
         # torch.autocast(device) with no dtype traces _enter_autocast(device,
@@ -4325,6 +4915,35 @@ class AOTAutogradCachePicklerTests(torch._dynamo.test_case.TestCase):
         self.assertNotEqual(
             AOTAutogradCachePickler(gm1).get_hash(gm1),
             AOTAutogradCachePickler(gm2).get_hash(gm2),
+        )
+
+    def test_graph_module_hash_with_string_annotation_globals(self):
+        # Under `from __future__ import annotations`, symbolic_trace records
+        # string annotations, and codegen emits them as `str` globals.
+        def make_gm(annotation):
+            def pack(x: annotation) -> annotation:
+                return x * 2
+
+            return torch.fx.symbolic_trace(pack)
+
+        gm1 = make_gm("torch.Tensor")
+        gm2 = make_gm("torch.Tensor")
+        # Sanitizes to the same global name as "torch.Tensor", so the
+        # generated code is the same and only the global's value differs.
+        gm3 = make_gm("torch_Tensor")
+        self.assertEqual(gm1.code, gm3.code)
+        self.assertIn(
+            "torch.Tensor",
+            [obj for obj in gm1.recompile().globals.values() if isinstance(obj, str)],
+        )
+
+        self.assertEqual(
+            AOTAutogradCachePickler(gm1).get_hash(gm1),
+            AOTAutogradCachePickler(gm2).get_hash(gm2),
+        )
+        self.assertNotEqual(
+            AOTAutogradCachePickler(gm1).get_hash(gm1),
+            AOTAutogradCachePickler(gm3).get_hash(gm3),
         )
 
     def test_sanitize_gm_for_cache(self):
@@ -4732,6 +5351,38 @@ class AOTAutogradCachePicklerTests(torch._dynamo.test_case.TestCase):
                 cache_key_shard,
                 "DTensor with Replicate() should have different cache key than Shard(0)",
             )
+
+    @unittest.skipIf(not torch.distributed.is_available(), "requires distributed")
+    @parametrize("compile_on_one_rank", (False, True))
+    def test_dtensor_coordinate_cache_key(self, compile_on_one_rank):
+        from torch.distributed.device_mesh import DeviceMesh
+        from torch.distributed.tensor import DTensor, Replicate
+
+        with (
+            _fake_process_group(),
+            torch.compiler.config.patch(compile_on_one_rank=compile_on_one_rank),
+        ):
+            mesh0 = DeviceMesh("cpu", [0, 1])
+            mesh1 = DeviceMesh("cpu", [0, 1], _rank=1)
+            local_tensor = torch.zeros(4, 4)
+            dt0 = DTensor.from_local(
+                local_tensor, mesh0, [Replicate()], run_check=False
+            )
+            dt1 = DTensor.from_local(
+                local_tensor, mesh1, [Replicate()], run_check=False
+            )
+
+            pickler = AOTAutogradCachePickler(
+                torch.fx.GraphModule({}, torch.fx.Graph())
+            )
+            if compile_on_one_rank:
+                self.assertEqual(pickler.get_hash(dt0), pickler.get_hash(dt1))
+            else:
+                self.assertNotEqual(pickler.get_hash(dt0), pickler.get_hash(dt1))
+
+            # XLA meshes omit _coordinate_on_dim and must still hash cleanly.
+            xla_mesh = DeviceMesh("xla", [0, 1], _init_backend=False)
+            self.assertIsInstance(xla_mesh._stable_hash(), str)
 
     def test_reducer_override_fallthrough_for_unpicklable_types(self):
         """

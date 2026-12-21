@@ -8,7 +8,7 @@ import itertools
 import logging
 import re
 from abc import ABC, abstractmethod
-from collections import Counter, defaultdict, deque
+from collections import Counter, defaultdict, deque, OrderedDict
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from enum import Enum
@@ -23,9 +23,11 @@ from torch.cuda.graph_annotations import mark_kernels
 from torch.distributed.fsdp import FSDPModule, UnshardHandle
 from torch.nn.modules.loss import _Loss
 from torch.profiler import record_function
+from torch.utils.hooks import RemovableHandle
 
 from ._p2p import (
     _build_p2p_edge_groups,
+    _PP_EDGE_GROUPS,
     _preconnect_p2p_edge_groups,
     _preconnect_shared_p2p_edges,
     _stage_rank_assignment,
@@ -315,22 +317,41 @@ class _PipelineSchedule(ABC):
         # Derived
         self._has_backward = self._loss_fn is not None
         self._p2p_initialized = False
+        self._post_metadata_inference_cleanups: OrderedDict[int, Callable[[], None]] = (
+            OrderedDict()
+        )
 
         # Holds the losses for each microbatch.
         self._internal_losses: list[torch.Tensor] = []
+        # Per-microbatch loss keyword arguments of the current step. Set by
+        # ``step``.
+        self._loss_kwarg_mbs: list[dict[str, Any]] | None = None
         logger.info("Using %s", self.__class__.__name__)
 
     def _maybe_compute_loss(
         self, stage, output, target_mbs, mb_index, loss_kwargs=None
     ):
         if stage.is_last and self._loss_fn is not None:
-            loss = self._compute_loss(output, target_mbs[mb_index], loss_kwargs)  # type: ignore[index]
+            loss_kwarg_mb = (
+                self._loss_kwarg_mbs[mb_index]
+                if self._loss_kwarg_mbs is not None
+                else None
+            )
+            loss = self._compute_loss(
+                output,
+                target_mbs[mb_index],  # type: ignore[index]
+                loss_kwargs,
+                loss_kwarg_mb,
+            )
             self._internal_losses.append(loss)
 
     def _maybe_get_loss(self, stage, mb_index):
         valid_index = 0 <= mb_index < len(self._internal_losses)
         if stage.is_last and self._loss_fn is not None and valid_index:
-            return self._internal_losses[mb_index]
+            backward_loss = self._internal_losses[mb_index]
+            # Keep a detached reporting value while the caller owns the loss graph.
+            self._internal_losses[mb_index] = backward_loss.detach()
+            return backward_loss
         elif len(self._internal_losses) != 0 and not valid_index:
             raise RuntimeError(
                 f"Loss for microbatch {mb_index} is not available. "
@@ -500,6 +521,24 @@ class _PipelineSchedule(ABC):
                 stage_device,
             )
 
+    def register_post_metadata_inference_cleanup(
+        self, callback: Callable[[], None]
+    ) -> RemovableHandle:
+        """Register a callback after dynamic metadata inference is cleaned up.
+
+        The callback runs after all local stages restore their metadata-inference
+        state. It does not run when stages use constructor-provided static metadata.
+
+        Args:
+            callback: Zero-argument cleanup called after dynamic metadata inference.
+
+        Returns:
+            A handle that removes the callback when no longer needed.
+        """
+        handle = RemovableHandle(self._post_metadata_inference_cleanups)
+        self._post_metadata_inference_cleanups[handle.id] = callback
+        return handle
+
     def _initialize_pp_stages(
         self,
         stages: list[_PipelineStageBase],
@@ -560,6 +599,9 @@ class _PipelineSchedule(ABC):
         pipeline_stages = [
             stage for stage in stages if isinstance(stage, PipelineStage)
         ]
+        uses_dynamic_metadata = any(
+            stage._inference_mode == InferenceMode.DYNAMIC for stage in pipeline_stages
+        )
         for stage in pipeline_stages:
             stage._pre_metadata_inference_backup()
 
@@ -578,6 +620,13 @@ class _PipelineSchedule(ABC):
                     fwd_initialized = True
 
                 if needs_bwd:
+                    # Backward metadata inference runs the loss on the first
+                    # microbatch's target and loss keyword arguments.
+                    if self._loss_kwarg_mbs is not None:
+                        loss_kwargs = {
+                            **(loss_kwargs or {}),
+                            **self._loss_kwarg_mbs[0],
+                        }
                     prev_stage_grad_meta: Any = None
                     for stage in reversed(stages):
                         prev_stage_grad_meta = stage._prepare_backward_infra(
@@ -591,6 +640,9 @@ class _PipelineSchedule(ABC):
         finally:
             for stage in pipeline_stages:
                 stage._post_metadata_inference_cleanup()
+            if uses_dynamic_metadata:
+                for cleanup in tuple(self._post_metadata_inference_cleanups.values()):
+                    cleanup()
 
         return fwd_initialized, bwd_initialized
 
@@ -627,6 +679,7 @@ class _PipelineSchedule(ABC):
         arg_mbs: Any = None,
         kwarg_mbs: Any = None,
         target_mbs: Any = None,
+        loss_kwarg_mbs: list[dict[str, Any]] | None = None,
         finalize_gradients: bool = True,
         **kwargs,
     ):
@@ -715,6 +768,7 @@ class _PipelineSchedule(ABC):
         kwarg_mbs: list | None = None,
         target_mbs: list | None = None,
         losses: list | None = None,
+        loss_kwarg_mbs: list | None = None,
     ) -> tuple[list, list]:
         """
         Pre-process/check inputs
@@ -741,14 +795,19 @@ class _PipelineSchedule(ABC):
         if target_mbs is not None:
             check_type_and_len(target_mbs, "target_mbs")
 
+        if loss_kwarg_mbs is not None:
+            check_type_and_len(loss_kwarg_mbs, "loss_kwarg_mbs")
+
         if losses is not None:
             if not isinstance(losses, list):
                 raise TypeError(f"losses must be a list but got a {type(losses)}")
 
         return arg_mbs, kwarg_mbs
 
-    def _compute_loss(self, output, target, loss_kwargs=None):
-        return self._loss_fn(output, target, **(loss_kwargs or {}))  # type: ignore[misc]
+    def _compute_loss(self, output, target, loss_kwargs=None, loss_kwarg_mb=None):
+        return self._loss_fn(  # type: ignore[misc]
+            output, target, **(loss_kwargs or {}), **(loss_kwarg_mb or {})
+        )
 
     def _split_inputs(
         self,
@@ -781,8 +840,11 @@ class _PipelineSchedule(ABC):
         arg_mbs: Any,
         kwarg_mbs: Any,
         target_mbs: Any,
+        loss_kwarg_mbs: Any = None,
     ) -> tuple[list | None, list | None, list | None]:
-        pre_split = any(mbs is not None for mbs in (arg_mbs, kwarg_mbs, target_mbs))
+        pre_split = any(
+            mbs is not None for mbs in (arg_mbs, kwarg_mbs, target_mbs, loss_kwarg_mbs)
+        )
         if not pre_split:
             args_split, kwargs_split = self._split_inputs(args, kwargs)
             targets_split = (
@@ -811,7 +873,9 @@ class _PipelineSchedule(ABC):
                 "target_mbs=... instead of target=..."
             )
 
-        arg_mbs, kwarg_mbs = self._check_inputs(arg_mbs, kwarg_mbs, target_mbs)
+        arg_mbs, kwarg_mbs = self._check_inputs(
+            arg_mbs, kwarg_mbs, target_mbs, loss_kwarg_mbs=loss_kwarg_mbs
+        )
 
         for mb_index, (arg_mb, kwarg_mb) in enumerate(
             zip(arg_mbs, kwarg_mbs, strict=True)
@@ -828,6 +892,13 @@ class _PipelineSchedule(ABC):
                     f"kwarg_mbs[{mb_index}] is a {type(kwarg_mb)}"
                 )
 
+        for mb_index, loss_kwarg_mb in enumerate(loss_kwarg_mbs or ()):
+            if not isinstance(loss_kwarg_mb, dict):
+                raise TypeError(
+                    "loss_kwarg_mbs must be a list of dicts, but "
+                    f"loss_kwarg_mbs[{mb_index}] is a {type(loss_kwarg_mb)}"
+                )
+
         return arg_mbs, kwarg_mbs, target_mbs
 
     def _merge_outputs(self, output_chunks: list[Any]) -> Any:
@@ -842,12 +913,14 @@ class _PipelineSchedule(ABC):
 
 
 def _batch_p2p(p2p_ops: list[dist.P2POp], desc: str | None = None) -> list[dist.Work]:
-    """
-    Wrapper over batch_isend_irecv that avoids coalescing for homogeneous
-    batches (all-send or all-recv).  Coalescing serializes ops on a single
-    CUDA stream, which causes head-of-line blocking when independent P2P ops
-    could otherwise overlap.  Mixed batches still use batch_isend_irecv for
-    deadlock avoidance.
+    """Wrapper over batch_isend_irecv that avoids coalescing homogeneous
+    batches (all-send or all-recv) on shared process groups. Coalescing can
+    cause head-of-line blocking when independent P2P ops could otherwise
+    overlap.
+
+    On a directed pipeline edge, batch transfers already assigned to the
+    same communicator to reduce kernel launches. Mixed batches still use
+    batch_isend_irecv for deadlock avoidance.
     """
     if len(p2p_ops) == 0:
         return []
@@ -872,6 +945,11 @@ def _batch_p2p(p2p_ops: list[dist.P2POp], desc: str | None = None) -> list[dist.
         for _, group_ops in sorted(ops_by_group.items()):
             works += _batch_p2p(group_ops, desc=desc)
         return works
+
+    # A directed edge already has its own communicator. Grouping its
+    # transfers can reduce NCCL launches without changing the route.
+    if p2p_ops[0].group in _PP_EDGE_GROUPS:
+        return dist.batch_isend_irecv(p2p_ops)
 
     op_types = {p.op for p in p2p_ops}
     if op_types == {dist.isend}:
@@ -1097,6 +1175,7 @@ class PipelineScheduleSingle(_PipelineSchedule):
         arg_mbs: Any = None,
         kwarg_mbs: Any = None,
         target_mbs: Any = None,
+        loss_kwarg_mbs: list[dict[str, Any]] | None = None,
         finalize_gradients: bool = True,
         **kwargs,
     ):
@@ -1118,14 +1197,25 @@ class PipelineScheduleSingle(_PipelineSchedule):
                 ``loss_fn`` was configured. Default: ``None``.
             return_outputs (bool, optional): Whether to merge and return output
                 chunks on the last stage. Default: ``True``.
-            loss_kwargs (dict, optional): Extra keyword arguments forwarded to
-                the configured ``loss_fn``. Default: ``None``.
+            loss_kwargs (dict, optional): Keyword arguments passed unchanged
+                to the configured ``loss_fn`` for every microbatch. Unlike
+                ``kwargs``, they are not split. Default: ``None``.
             arg_mbs (list[tuple], optional): Pre-split positional inputs, one
                 tuple per microbatch. Default: ``None``.
             kwarg_mbs (list[dict], optional): Pre-split keyword inputs, one
                 dict per microbatch. Default: ``None``.
             target_mbs (list, optional): Pre-split targets, one entry per
                 microbatch. Default: ``None``.
+            loss_kwarg_mbs (list[dict], optional): Pre-split loss keyword
+                arguments, one dict per microbatch, such as per-token tensors.
+                Like the other pre-split inputs, pass targets through
+                ``target_mbs`` with it. Microbatch ``i`` computes
+                ``loss_fn(output, target_mbs[i], **loss_kwargs,
+                **loss_kwarg_mbs[i])``, so a key must not appear in both. While
+                inferring stage metadata (on the first step by default), the
+                schedule also calls ``loss_fn`` once with microbatch 0's
+                inputs, so ``loss_fn`` must not accumulate into objects passed
+                this way. Default: ``None``.
             finalize_gradients (bool, optional): Whether to reduce accumulated
                 FSDP gradients and reshard FSDP parameters at the end of this
                 call. If ``False``, FSDP parameters stay unsharded, and a later
@@ -1184,17 +1274,22 @@ class PipelineScheduleSingle(_PipelineSchedule):
             arg_mbs,
             kwarg_mbs,
             target_mbs,
+            loss_kwarg_mbs,
         )
 
-        # Run microbatches
-        self._step_microbatches(
-            args_split,
-            kwargs_split,
-            targets_split,
-            losses,
-            return_outputs,
-            loss_kwargs=loss_kwargs,
-        )
+        self._loss_kwarg_mbs = loss_kwarg_mbs
+        try:
+            # Run microbatches
+            self._step_microbatches(
+                args_split,
+                kwargs_split,
+                targets_split,
+                losses,
+                return_outputs,
+                loss_kwargs=loss_kwargs,
+            )
+        finally:
+            self._loss_kwarg_mbs = None
 
         # Return merged results per original format
         if self._stage.is_last and return_outputs:
@@ -2828,6 +2923,7 @@ class PipelineScheduleMulti(_PipelineSchedule):
         arg_mbs: Any = None,
         kwarg_mbs: Any = None,
         target_mbs: Any = None,
+        loss_kwarg_mbs: list[dict[str, Any]] | None = None,
         finalize_gradients: bool = True,
         **kwargs,
     ):
@@ -2850,14 +2946,25 @@ class PipelineScheduleMulti(_PipelineSchedule):
                 ``loss_fn`` was configured. Default: ``None``.
             return_outputs (bool, optional): Whether to merge and return output
                 chunks on the last stage. Default: ``True``.
-            loss_kwargs (dict, optional): Extra keyword arguments forwarded to
-                the configured ``loss_fn``. Default: ``None``.
+            loss_kwargs (dict, optional): Keyword arguments passed unchanged
+                to the configured ``loss_fn`` for every microbatch. Unlike
+                ``kwargs``, they are not split. Default: ``None``.
             arg_mbs (list[tuple], optional): Pre-split positional inputs, one
                 tuple per microbatch. Default: ``None``.
             kwarg_mbs (list[dict], optional): Pre-split keyword inputs, one
                 dict per microbatch. Default: ``None``.
             target_mbs (list, optional): Pre-split targets, one entry per
                 microbatch. Default: ``None``.
+            loss_kwarg_mbs (list[dict], optional): Pre-split loss keyword
+                arguments, one dict per microbatch, such as per-token tensors.
+                Like the other pre-split inputs, pass targets through
+                ``target_mbs`` with it. Microbatch ``i`` computes
+                ``loss_fn(output, target_mbs[i], **loss_kwargs,
+                **loss_kwarg_mbs[i])``, so a key must not appear in both. While
+                inferring stage metadata (on the first step by default), the
+                schedule also calls ``loss_fn`` once with microbatch 0's
+                inputs, so ``loss_fn`` must not accumulate into objects passed
+                this way. Default: ``None``.
             finalize_gradients (bool, optional): Whether to reduce accumulated
                 FSDP gradients and reshard FSDP parameters at the end of this
                 call. If ``False``, FSDP parameters stay unsharded, and a later
@@ -2923,17 +3030,22 @@ class PipelineScheduleMulti(_PipelineSchedule):
             arg_mbs,
             kwarg_mbs,
             target_mbs,
+            loss_kwarg_mbs,
         )
 
-        # Run microbatches
-        self._step_microbatches(
-            args_split,
-            kwargs_split,
-            targets_split,
-            losses,
-            return_outputs,
-            loss_kwargs=loss_kwargs,
-        )
+        self._loss_kwarg_mbs = loss_kwarg_mbs
+        try:
+            # Run microbatches
+            self._step_microbatches(
+                args_split,
+                kwargs_split,
+                targets_split,
+                losses,
+                return_outputs,
+                loss_kwargs=loss_kwargs,
+            )
+        finally:
+            self._loss_kwarg_mbs = None
 
         # Return merged results per original format
         for stage in self._stages:
