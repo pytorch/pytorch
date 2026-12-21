@@ -22,6 +22,8 @@ variant or change what CI and CD build.
 | `cmake/presets/platform-<platform>.json` | The settings of one platform. Per backend family a hidden preset `cd-<family>`, what the wheels are built with, and `ci-<family>`, the CI build. |
 | `cmake/presets/profile-<profile>.json` | Makes `cd-<family>` or `ci-<family>` the `profile-<family>` preset that the variants inherit. |
 | `cmake/presets/common.json` | What the platform files share: `ci`, `cd`, a preset for each platform with settings of its own, and `cd-cuda-linux`. |
+| `pyproject.toml`, `rt-<variant>` dependency groups | The runtime dependencies of the published wheels of a variant. |
+| `tools/metadata/dependencies.py` | Adds the group of the variant to the wheel metadata under profile `cd`. |
 | `cmake/VariantBackends.cmake` | The check that the enabled backends are those of the variant. |
 
 ## How a build gets its settings
@@ -96,6 +98,28 @@ export their own, and the environment wins.
 The comparison covers the settings that live here. The CI and CD images also
 differ, and some jobs, ASAN for example, add settings of their own.
 
+## Runtime dependencies
+
+The wheels that CD publishes declare the libraries of their toolkit as
+dependencies, for example the `nvidia-*` packages of a CUDA version. These
+lists are the `rt-<variant>` dependency groups in `pyproject.toml`, one group
+per published variant, with markers that tell its platforms apart.
+
+`tools/metadata/dependencies.py` adds the group of `PYTORCH_VARIANT` to the
+wheel's requirements when `PYTORCH_BUILD_PROFILE` is `cd`, and only then. A
+developer or CI build links against the toolkit at hand and declares the base
+list alone.
+
+- The pins have to match what the builder images in `.ci/docker/` install.
+- The Triton requirement is not listed. It is derived from the pin files in
+  `.ci/docker/`, which the Triton wheel build and the images also read.
+- `rt-rocmpreview` is not listed either. It is derived from its pin file and
+  the image's `PYTORCH_ROCM_ARCH`.
+- `cpu` has no group. Asking for a CD wheel of any other variant without a
+  group is an error.
+- `PYTORCH_EXTRA_INSTALL_REQUIREMENTS` still works and adds to the list. It is
+  meant for builders who declare their own requirements.
+
 ## Adding or retiring a variant
 
 To add a variant, for example a new CUDA version:
@@ -105,7 +129,9 @@ To add a variant, for example a new CUDA version:
    to the regex of the block that rejects unknown values.
 2. `CMakePresets.json`: add a configure preset of the same name that inherits
    the family base (`cuda`, `rocm`) and the family's `profile-*` preset.
-3. Add it to the job matrix in
+3. If wheels of it are published, add its `rt-<variant>` group to
+   `pyproject.toml`.
+4. Add it to the job matrix in
    `.github/scripts/generate_binary_build_matrix.py` and provide its builder
    images in `.ci/docker/`, as before.
 
@@ -118,4 +144,6 @@ stays for as long as CI builds it or the community needs it.
 preset and that the only other preset is `cpu-tsan`, that an undeclared value is rejected,
 that there is one file per platform and per profile, that each defines all
 four families, and that every `ci-*` preset builds on its `cd-*` preset. `tools/test/test_variant_backends.py` covers
-the backend check. Both run without a build.
+the backend check. `tools/test/test_runtime_dependencies.py` checks that the
+published variants are exactly those of the CD matrix and that each has a list
+for every platform it is published for. All run without a build.

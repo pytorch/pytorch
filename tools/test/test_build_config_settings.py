@@ -111,6 +111,22 @@ class TestVariantToken(unittest.TestCase):
         base.update(env or {})
         return SettingsReader.from_file(PYPROJECT, config_settings, env=base).settings
 
+    def test_variant_reaches_the_dependencies_provider(self) -> None:
+        def provider_settings(config_settings=None, env=None) -> dict:
+            base = {k: v for k, v in os.environ.items() if k not in SCRUBBED}
+            base.update(env or {})
+            reader = SettingsReader.from_file(PYPROJECT, config_settings, env=base)
+            (entry,) = [
+                e
+                for e in reader.dynamic_metadata
+                if e["provider"]["module"] == "dependencies"
+            ]
+            return {k: v for k, v in entry.items() if k != "provider"}
+
+        self.assertEqual(provider_settings(), {})
+        self.assertEqual(provider_settings({SETTING: "cu132"}), {"variant": "cu132"})
+        self.assertEqual(provider_settings(env={ENV_NAME: "xpu"}), {"variant": "xpu"})
+
     def test_unset_keeps_plain_build_dir(self) -> None:
         s = self.resolve()
         self.assertEqual(s.build_dir, "build")
