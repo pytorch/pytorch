@@ -84,7 +84,7 @@ struct ReduceScatterOffsetsInfo {
   int n_owned;
 };
 
-#if defined(__CUDACC__) && !defined(USE_ROCM)
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700 && defined(__grid_constant__) && !defined(USE_ROCM)
 #define RS_GRID_CONSTANT __grid_constant__
 #else
 #define RS_GRID_CONSTANT
@@ -96,10 +96,59 @@ enum class ReduceScatterMode {
   PerRowWarp,
 };
 
-// Grid: 1D, total_ctas = sum of per-slot CTA counts (info.ctas_offset[n_owned]).
+// Row byte threshold below which a single row spans fewer than two full
+// 16-byte vectorized CTA waves (128 threads * 16 B * 2 = 4096 B), making
+// one-warp-per-row (PerRowWarp) more efficient than one-CTA-per-row.
+constexpr size_t kPerRowWarpMaxRowBytes =
+    static_cast<size_t>(RS_THREADS_PER_CTA) * 16 * 2;
+
+static ReduceScatterMode select_reduce_scatter_mode(
+    bool col_sharded,
+    int fixed_dim_size,
+    int64_t outer_stride,
+    size_t max_owned_bytes,
+    int warps_per_cta) {
+  if (!col_sharded && outer_stride == fixed_dim_size) {
+    return ReduceScatterMode::ContiguousCta;
+  }
+  if (col_sharded && fixed_dim_size >= warps_per_cta &&
+      max_owned_bytes < kPerRowWarpMaxRowBytes) {
+    return ReduceScatterMode::PerRowWarp;
+  }
+  return ReduceScatterMode::PerRowCta;
+}
+
+template <bool UseMultimem, typename Coop, typename T>
+__device__ __forceinline__ void reduce_sum(
+    Coop coop,
+    ncclWindow_t window,
+    size_t byte_off,
+    T* dst_ptr,
+    size_t count,
+    const ncclDevComm& devComm) {
+  if constexpr (UseMultimem) {
+    ncclMultimemReduceSum(
+        coop, window, byte_off, dst_ptr, count, devComm.lsaMultimem);
+  } else {
+    ncclLsaReduceSum(coop, window, byte_off, dst_ptr, count, devComm);
+  }
+}
+
+// Grid: 1D, total_ctas = sum of per-slot CTA counts (info.ctas_offset[n_owned - 1]).
 // Each CTA belongs to one slot; blockIdx.x is the flat CTA index used as the
-// LSA barrier index, ensuring all ranks assign the same index to each logical
-// (slot, local_block) pair (because owned_sizes[j] is consistent across ranks).
+// LSA barrier index. Per-slot CTA counts depend only on rank-consistent
+// dimensions (owned_sizes[j], fixed_dim_size, col_sharded), so every rank
+// launches the same total_ctas and assigns the same barrier index to each
+// (slot, local_block) pair, and every CTA executes both LSA barriers
+// unconditionally regardless of Mode.
+//
+// Mode specializations:
+//   ContiguousCta: contiguous row-sharded slot (dim==0, outer_stride==cols);
+//     splits rows into contiguous per-CTA chunks for a single vectorized reduce.
+//   PerRowWarp: narrow column-sharded rows (dim==1); assigns one warp per row
+//     so all warps in the CTA run concurrently on distinct rows.
+//   PerRowCta: strided row-sharded or wide column-sharded inputs; one CTA per
+//     row with a strided row loop.
 //
 // ROCm drives this same kernel one owned slot at a time (n_owned == 1 per
 // launch), which reduces the indexing above to slot 0, slot_start 0 and
@@ -112,18 +161,18 @@ template <typename T, bool UseMultimem, ReduceScatterMode Mode>
 __global__ void reduce_scatter_offset_kernel(
     ncclWindow_t window,
     const RS_GRID_CONSTANT ReduceScatterOffsetsInfo info,
-    int fixed_dim_size,   // input.size(1-dim): constant across all slots
-    bool col_sharded,     // true when dim==1
-    int64_t outer_stride, // row stride of the input buffer (in elements)
+    int fixed_dim_size,                // input.size(1-dim): constant across all slots
+    [[maybe_unused]] bool col_sharded, // true when dim==1
+    [[maybe_unused]] int64_t outer_stride, // row stride of the input buffer (in elements)
     const RS_GRID_CONSTANT ncclDevComm devComm) {
   // cta_slot maps the flat CTA index to its owned slot.
   const int slot = info.cta_slot[blockIdx.x];
   // ctas_offset is an inclusive prefix sum, so slot_start is the flat index
   // of the first CTA assigned to this slot.
   const int slot_start = slot > 0 ? info.ctas_offset[slot - 1] : 0;
-  // local_block is this CTA's position within its slot (0-based row tile index).
+  // local_block is this CTA's 0-based index among the CTAs sharing this slot.
   const int local_block = static_cast<int>(blockIdx.x) - slot_start;
-  // Number of CTAs sharing this slot; used as the row-loop stride.
+  // Number of CTAs sharing this slot.
   const int ctas_for_slot = info.ctas_offset[slot] - slot_start;
   const ncclCoopCta coop{};
 
@@ -140,12 +189,12 @@ __global__ void reduce_scatter_offset_kernel(
   const size_t base_byte_offset = info.byte_offsets[slot]; // start of this block in the window
   T* dst_base = reinterpret_cast<T*>(info.dst_ptrs[slot]); // start of out[slot]
   const int block_size = info.dst_block_size[slot]; // size along the sharding dim
-  const int rows = col_sharded ? fixed_dim_size : block_size;
-  const int cols = col_sharded ? block_size : fixed_dim_size;
 
   if constexpr (Mode == ReduceScatterMode::ContiguousCta) {
     // Contiguous row-sharded slot (dim==0, outer_stride==cols): split rows into
     // contiguous per-CTA chunks so each CTA issues one vectorized reduce.
+    const int rows = block_size;
+    const int cols = fixed_dim_size;
     const int rows_per_cta = (rows + ctas_for_slot - 1) / ctas_for_slot;
     const int row_begin = local_block * rows_per_cta;
     const int row_end =
@@ -156,17 +205,14 @@ __global__ void reduce_scatter_offset_kernel(
           static_cast<size_t>(row_end - row_begin) * cols;
       const size_t byte_off = base_byte_offset + elem_off * sizeof(T);
       T* dst_ptr = dst_base + elem_off;
-      if constexpr (UseMultimem) {
-        ncclMultimemReduceSum(
-            coop, window, byte_off, dst_ptr, chunk_elems, devComm.lsaMultimem);
-      } else {
-        ncclLsaReduceSum(
-            coop, window, byte_off, dst_ptr, chunk_elems, devComm);
-      }
+      reduce_sum<UseMultimem>(
+          coop, window, byte_off, dst_ptr, chunk_elems, devComm);
     }
   } else if constexpr (Mode == ReduceScatterMode::PerRowWarp) {
     // Narrow column-sharded rows underutilize a full CTA; assign one warp per
     // row so all warps in the CTA work concurrently on distinct rows.
+    const int rows = fixed_dim_size;
+    const int cols = block_size;
     const ncclCoopWarp warp{};
     const int warps_per_cta = RS_THREADS_PER_CTA / warpSize;
     const int warp_id = threadIdx.x / warpSize;
@@ -177,27 +223,21 @@ __global__ void reduce_scatter_offset_kernel(
           base_byte_offset +
           static_cast<size_t>(row * outer_stride) * sizeof(T);
       T* dst_row = dst_base + static_cast<size_t>(row) * cols;
-      if constexpr (UseMultimem) {
-        ncclMultimemReduceSum(
-            warp, window, row_offset, dst_row, cols, devComm.lsaMultimem);
-      } else {
-        ncclLsaReduceSum(warp, window, row_offset, dst_row, cols, devComm);
-      }
+      reduce_sum<UseMultimem>(
+          warp, window, row_offset, dst_row, cols, devComm);
     }
   } else {
     // Each CTA handles a strided subset of rows; the reduce reads from all peers
     // and writes cols elements starting at dst_row.
+    const int rows = col_sharded ? fixed_dim_size : block_size;
+    const int cols = col_sharded ? block_size : fixed_dim_size;
     for (int row = local_block; row < rows; row += ctas_for_slot) {
       const size_t row_offset =
           base_byte_offset +
           static_cast<size_t>(row * outer_stride) * sizeof(T);
       T* dst_row = dst_base + static_cast<size_t>(row) * cols;
-      if constexpr (UseMultimem) {
-        ncclMultimemReduceSum(
-            coop, window, row_offset, dst_row, cols, devComm.lsaMultimem);
-      } else {
-        ncclLsaReduceSum(coop, window, row_offset, dst_row, cols, devComm);
-      }
+      reduce_sum<UseMultimem>(
+          coop, window, row_offset, dst_row, cols, devComm);
     }
   }
 
@@ -456,6 +496,18 @@ void nccl_reduce_scatter_offset(
   const int elems_per_cta = RS_THREADS_PER_CTA * unroll;
   const size_t window_base_offset = nccl_hdl->get_window_offset();
 
+  size_t max_owned_bytes = 0;
+  for (int j = 0; j < n_owned; j++) {
+    const size_t slot_bytes =
+        static_cast<size_t>(owned_sizes[j]) * input.element_size();
+    if (slot_bytes > max_owned_bytes) {
+      max_owned_bytes = slot_bytes;
+    }
+  }
+  const int warps_per_cta = RS_THREADS_PER_CTA / at::cuda::warp_size();
+  const ReduceScatterMode launch_mode = select_reduce_scatter_mode(
+      col_sharded, fixed_dim_size, outer_stride, max_owned_bytes, warps_per_cta);
+
   // Build the per-slot info struct.
   // For dim=1: byte_offsets encodes the column-block start within the window.
   // For dim=0: byte_offsets encodes the row-block start within the window.
@@ -471,30 +523,31 @@ void nccl_reduce_scatter_offset(
     info.byte_offsets[j] = window_base_offset + elem_offset * input.element_size();
     info.dst_ptrs[j] = out[j].data_ptr();
     info.dst_block_size[j] = static_cast<uint16_t>(owned_sizes[j]);
-    const int numel_j = static_cast<int>(owned_sizes[j]) * fixed_dim_size;
-    const int ctas_j = std::max(1, std::min(
-        (numel_j + elems_per_cta - 1) / elems_per_cta, RS_MAX_CTAS_PER_BLOCK));
+    const int64_t numel_j =
+        owned_sizes[j] * static_cast<int64_t>(fixed_dim_size);
+    int ctas_j = static_cast<int>(std::max<int64_t>(
+        1,
+        std::min<int64_t>(
+            (numel_j + elems_per_cta - 1) / elems_per_cta,
+            RS_MAX_CTAS_PER_BLOCK)));
+    // Cap per-slot CTAs to avoid launching completely idle CTAs while keeping
+    // the count dependent only on rank-consistent dimensions (never local
+    // outer_stride), so all ranks still agree on ctas_offset and barrier IDs.
+    if (launch_mode == ReduceScatterMode::PerRowWarp) {
+      const int max_useful_ctas =
+          std::max(1, (fixed_dim_size + warps_per_cta - 1) / warps_per_cta);
+      ctas_j = std::min(ctas_j, max_useful_ctas);
+    } else if (col_sharded) {
+      ctas_j = std::min(ctas_j, std::max(1, fixed_dim_size));
+    } else {
+      ctas_j = std::min(ctas_j, std::max(1, static_cast<int>(owned_sizes[j])));
+    }
     info.ctas_offset[j] = static_cast<uint16_t>((j > 0 ? info.ctas_offset[j - 1] : 0) + ctas_j);
     const int slot_start = j > 0 ? info.ctas_offset[j - 1] : 0;
     for (int k = slot_start; k < info.ctas_offset[j]; ++k) {
       info.cta_slot[k] = static_cast<uint8_t>(j);
     }
   }
-  size_t max_owned_bytes = 0;
-  for (int j = 0; j < n_owned; j++) {
-    const size_t slot_bytes =
-        static_cast<size_t>(owned_sizes[j]) * input.element_size();
-    if (slot_bytes > max_owned_bytes) {
-      max_owned_bytes = slot_bytes;
-    }
-  }
-  const ReduceScatterMode launch_mode =
-      (!col_sharded && outer_stride == fixed_dim_size)
-      ? ReduceScatterMode::ContiguousCta
-      : (col_sharded && fixed_dim_size >= (RS_THREADS_PER_CTA / 32) &&
-         max_owned_bytes < static_cast<size_t>(RS_THREADS_PER_CTA) * 16 * 2)
-      ? ReduceScatterMode::PerRowWarp
-      : ReduceScatterMode::PerRowCta;
 #ifndef USE_ROCM
   const int total_ctas = info.ctas_offset[n_owned - 1];
 
