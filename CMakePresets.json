@@ -1,12 +1,18 @@
 {
-  "version": 7,
+  "version": 10,
+  "$comment": [
+    "One configure preset per build variant, named like the value of PYTORCH_VARIANT.",
+    "Schema 10 is the first with $comment fields and needs CMake 3.31. CMake reads this file only when a build names a preset.",
+    "The include takes the settings of a pipeline from cmake/presets/profile-<profile>.json, named by PYTORCH_BUILD_PROFILE, which reads cmake/presets/platform-<platform>.json, named by PYTORCH_TARGET_PLATFORM. With the profile unset it is profile-.json, which adds nothing. See cmake/presets/README.md."
+  ],
   "include": [
-    "cmake/presets/cell-$penv{PYTORCH_BUILD_PROFILE}-$penv{PYTORCH_TARGET_PLATFORM}.json"
+    "cmake/presets/profile-$penv{PYTORCH_BUILD_PROFILE}.json"
   ],
   "configurePresets": [
     {
       "name": "cuda",
       "hidden": true,
+      "$comment": "The backend of every cuNNN variant. CMakeLists.txt compares PYTORCH_VARIANT_PRESET with PYTORCH_VARIANT.",
       "cacheVariables": {
         "USE_CUDA": "ON",
         "USE_ROCM": "OFF",
@@ -17,6 +23,7 @@
     {
       "name": "rocm",
       "hidden": true,
+      "$comment": "The backend of every rocm variant. CMakeLists.txt compares PYTORCH_VARIANT_PRESET with PYTORCH_VARIANT.",
       "cacheVariables": {
         "USE_CUDA": "OFF",
         "USE_ROCM": "ON",
@@ -29,7 +36,7 @@
       "displayName": "CPU only",
       "description": "No accelerator backend, also on a machine that has a GPU toolkit installed.",
       "inherits": [
-        "cell-cpu"
+        "profile-cpu"
       ],
       "cacheVariables": {
         "USE_CUDA": "OFF",
@@ -39,30 +46,12 @@
       }
     },
     {
-      "name": "cu126",
-      "displayName": "CUDA 12.6",
-      "description": "CUDA backend. The preset does not locate the toolkit: CUDA 12.6 must be the one CMake finds.",
-      "inherits": [
-        "cuda",
-        "cell-cuda"
-      ]
-    },
-    {
-      "name": "cu128",
-      "displayName": "CUDA 12.8",
-      "description": "CUDA backend. The preset does not locate the toolkit: CUDA 12.8 must be the one CMake finds.",
-      "inherits": [
-        "cuda",
-        "cell-cuda"
-      ]
-    },
-    {
       "name": "cu132",
       "displayName": "CUDA 13.2",
       "description": "CUDA backend. The preset does not locate the toolkit: CUDA 13.2 must be the one CMake finds.",
       "inherits": [
         "cuda",
-        "cell-cuda"
+        "profile-cuda"
       ]
     },
     {
@@ -71,7 +60,7 @@
       "description": "CUDA backend. The preset does not locate the toolkit: CUDA 13.4 must be the one CMake finds.",
       "inherits": [
         "cuda",
-        "cell-cuda"
+        "profile-cuda"
       ]
     },
     {
@@ -80,7 +69,7 @@
       "description": "CUDA backend. The preset does not locate the toolkit: CUDA 13.5 must be the one CMake finds.",
       "inherits": [
         "cuda",
-        "cell-cuda"
+        "profile-cuda"
       ]
     },
     {
@@ -89,7 +78,7 @@
       "description": "ROCm backend. Run tools/amd_build/build_amd.py first and set PYTORCH_ROCM_ARCH; ROCm 10.1 must be the one CMake finds.",
       "inherits": [
         "rocm",
-        "cell-rocm"
+        "profile-rocm"
       ]
     },
     {
@@ -98,7 +87,7 @@
       "description": "ROCm backend. Run tools/amd_build/build_amd.py first and set PYTORCH_ROCM_ARCH; ROCm 10.2 must be the one CMake finds.",
       "inherits": [
         "rocm",
-        "cell-rocm"
+        "profile-rocm"
       ]
     },
     {
@@ -107,7 +96,7 @@
       "description": "ROCm backend. Run tools/amd_build/build_amd.py first and set PYTORCH_ROCM_ARCH; the ROCm preview release pinned in .ci/docker/ci_commit_pins/rocm-preview.txt must be the one CMake finds.",
       "inherits": [
         "rocm",
-        "cell-rocm"
+        "profile-rocm"
       ]
     },
     {
@@ -115,7 +104,7 @@
       "displayName": "Intel XPU",
       "description": "XPU backend with XCCL and static MKL, without MPI. Needs the oneAPI environment (vars.sh) in the shell.",
       "inherits": [
-        "cell-xpu"
+        "profile-xpu"
       ],
       "cacheVariables": {
         "USE_CUDA": "OFF",

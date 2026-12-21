@@ -173,15 +173,20 @@ fi
 # (pyproject.toml); with the profile and the platform, CMakePresets.json adds the CD
 # settings for it (cmake/presets/), and tools/metadata/dependencies.py declares the
 # runtime dependencies of the variant.
-case "$(uname -s)-$(uname -m)" in
-  Linux-x86_64) PYTORCH_TARGET_PLATFORM=linux-x86_64 ;;
-  Linux-aarch64) PYTORCH_TARGET_PLATFORM=linux-aarch64 ;;
-  Linux-s390x) PYTORCH_TARGET_PLATFORM=linux-s390x ;;
-  Darwin-arm64) PYTORCH_TARGET_PLATFORM=macos-arm64 ;;
-  MINGW*-x86_64 | MSYS*-x86_64) PYTORCH_TARGET_PLATFORM=windows-x86_64 ;;
-  MINGW*-aarch64 | MSYS*-aarch64 | MINGW*-arm64 | MSYS*-arm64) PYTORCH_TARGET_PLATFORM=windows-arm64 ;;
-  *) PYTORCH_TARGET_PLATFORM="" ;;
-esac
+# The Windows workflows set the platform: the bash of the ARM64 runners is an
+# x86_64 build, so uname cannot tell the two Windows platforms apart.
+if [[ -z "${PYTORCH_TARGET_PLATFORM:-}" ]]; then
+  case "$(uname -s)-$(uname -m)" in
+    Linux-x86_64) PYTORCH_TARGET_PLATFORM=linux-x86_64 ;;
+    Linux-aarch64) PYTORCH_TARGET_PLATFORM=linux-aarch64 ;;
+    Linux-s390x) PYTORCH_TARGET_PLATFORM=linux-s390x ;;
+    Darwin-arm64) PYTORCH_TARGET_PLATFORM=macos-arm64 ;;
+    *)
+      echo "Cannot tell the target platform from $(uname -s)-$(uname -m); set PYTORCH_TARGET_PLATFORM" >&2
+      exit 1
+      ;;
+  esac
+fi
 
 USE_GLOO_WITH_OPENSSL="OFF"
 if [[ "$GPU_ARCH_TYPE" =~ .*aarch64.* ]]; then
@@ -196,13 +201,11 @@ echo "Running on $(uname -a) at $(date)"
 export PACKAGE_TYPE="$PACKAGE_TYPE"
 export DESIRED_PYTHON="${DESIRED_PYTHON:-}"
 export DESIRED_CUDA="$DESIRED_CUDA"
-if [[ -n "${PYTORCH_TARGET_PLATFORM}" ]]; then
-  export PYTORCH_VARIANT="$DESIRED_CUDA"
-  export PYTORCH_BUILD_PROFILE=cd
-  export PYTORCH_TARGET_PLATFORM="${PYTORCH_TARGET_PLATFORM}"
-  # One variant per job; repair and upload expect the build tree in build/.
-  export SKBUILD_BUILD_DIR=build
-fi
+export PYTORCH_VARIANT="$DESIRED_CUDA"
+export PYTORCH_BUILD_PROFILE=cd
+export PYTORCH_TARGET_PLATFORM="${PYTORCH_TARGET_PLATFORM}"
+# One variant per job; repair and upload expect the build tree in build/.
+export SKBUILD_BUILD_DIR=build
 export LIBTORCH_VARIANT="${LIBTORCH_VARIANT:-}"
 export BUILD_PYTHONLESS="${BUILD_PYTHONLESS:-}"
 if [[ "${OSTYPE}" == "msys" ]]; then

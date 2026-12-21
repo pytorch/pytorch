@@ -153,6 +153,8 @@ CPU_BUILD_ENV: dict[str, str] = {
 # XPU builds source the oneAPI environment and enable SYCL/MKL/XCCL.
 XPU_BUILD_ENV: dict[str, str] = {
     "USE_CUDA": "0",
+    # Not a CMake setting, so it has no place in the presets.
+    "USE_ONEMKL": "1",
     "INSTALL_TEST": "0",
 }
 

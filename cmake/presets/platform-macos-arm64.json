@@ -1,0 +1,85 @@
+{
+  "version": 10,
+  "$comment": [
+    "The builds for macos-arm64. cd-<family> is what the wheels are built with.",
+    "ci-<family> is the CI build: cd-<family> plus what CI changes. Its own settings win over inherited ones.",
+    "profile-ci.json and profile-cd.json include this file when PYTORCH_TARGET_PLATFORM names it."
+  ],
+  "include": [
+    "common.json"
+  ],
+  "configurePresets": [
+    {
+      "name": "cd-cpu",
+      "hidden": true,
+      "inherits": [
+        "cd",
+        "macos-arm64"
+      ],
+      "cacheVariables": {
+        "USE_DISTRIBUTED": "ON"
+      }
+    },
+    {
+      "name": "ci-cpu",
+      "hidden": true,
+      "$comment": "macos-build.sh builds this way, except for the job with distributed in its name.",
+      "inherits": [
+        "ci",
+        "cd-cpu"
+      ],
+      "cacheVariables": {
+        "USE_DISTRIBUTED": "OFF",
+        "BUILD_TEST": "OFF"
+      }
+    },
+    {
+      "name": "cd-cuda",
+      "hidden": true,
+      "$comment": "No such build.",
+      "condition": {
+        "type": "const",
+        "value": false
+      }
+    },
+    {
+      "name": "ci-cuda",
+      "hidden": true,
+      "inherits": [
+        "cd-cuda"
+      ]
+    },
+    {
+      "name": "cd-rocm",
+      "hidden": true,
+      "$comment": "No such build.",
+      "condition": {
+        "type": "const",
+        "value": false
+      }
+    },
+    {
+      "name": "ci-rocm",
+      "hidden": true,
+      "inherits": [
+        "cd-rocm"
+      ]
+    },
+    {
+      "name": "cd-xpu",
+      "hidden": true,
+      "$comment": "No such build.",
+      "condition": {
+        "type": "const",
+        "value": false
+      }
+    },
+    {
+      "name": "ci-xpu",
+      "hidden": true,
+      "inherits": [
+        "cd-xpu"
+      ]
+    }
+  ]
+}

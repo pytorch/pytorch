@@ -4,7 +4,7 @@
 #   PYTORCH_VARIANT          the backend; pyproject.toml selects the CMake preset of that name
 #   PYTORCH_BUILD_PROFILE    "ci"
 #   PYTORCH_TARGET_PLATFORM  which platform's settings apply
-# CMakePresets.json includes cmake/presets/cell-<profile>-<platform>.json, which gives the
+# cmake/presets/profile-<profile>.json and platform-<platform>.json give the
 # variant preset the settings of this pipeline. A job that differs from them in one setting
 # exports the usual USE_*/BUILD_* variable; the environment wins over a preset.
 #

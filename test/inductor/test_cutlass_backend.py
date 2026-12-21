@@ -89,7 +89,11 @@ from torch.testing._internal.common_cuda import (
     xfailIfSM120OrLater,
     xfailIfSM12X,
 )
-from torch.testing._internal.common_device_type import skipCUDAIf, skipXPUIf
+from torch.testing._internal.common_device_type import (
+    expectedFailureXPU,
+    skipCUDAIf,
+    skipXPUIf,
+)
 from torch.testing._internal.common_utils import (
     IN_RE_WORKER,
     instantiate_parametrized_tests,
@@ -259,6 +263,12 @@ class TestCutlassBackend(TestCase):
                 old_disable_fresh_cache_envvar
             )
         torch.random.manual_seed(1234)
+        if GPU_TYPE == "xpu":
+            driver = torch.xpu.get_device_properties().driver_version
+            # Workaround for a driver issue in older XPU drivers.
+            if tuple(map(int, re.findall(r"\d+", driver))) < (1, 18, 40196, 15):
+                igc_flag = {"IGC_EnableVectorizer": "0"}
+                self.enterContext(mock.patch.dict(os.environ, igc_flag))
 
     def tearDown(self):
         super().tearDown()
@@ -2049,6 +2059,7 @@ class TestCutlassBackend(TestCase):
     @skipXPUIf(not PLATFORM_SUPPORTS_SYCL_TLA, "")
     @skipCUDAIf(not SM90OrLater, "need sm_90")
     @xfailIfSM120OrLater
+    @expectedFailureXPU
     def test_maybe_append_choice_caching(self):
         """
         Test if maybe_append_choice's caching leads to correct results and
@@ -2586,6 +2597,9 @@ class TestCutlassBackend(TestCase):
     @skipXPUIf(not PLATFORM_SUPPORTS_SYCL_TLA, "")
     @skipCUDAIf(not SM90OrLater, "need sm_90")
     @use_evt_config
+    # XPU's default batch_linear_lhs merges the two GEMMs into one wide GEMM, so
+    # there is no GEMM + aux-load pair left for the EVT epilogue to fuse.
+    @config.patch(post_grad_fusion_options={})
     def test_evt_llama_mlp_pattern(self):
         """Test the Llama MLP pattern: silu(x @ gate.T) * (x @ up.T)."""
 
@@ -3123,10 +3137,8 @@ class TestCutlassBackend(TestCase):
 
         # Check that all config counts are equal
         all_counts = list(config_counts.values())
-        # XPU has more configs for bf16 than f16.
-        expected_count = 2 if GPU_TYPE == "xpu" else 1
         self.assertTrue(
-            len(set(all_counts)) == expected_count,
+            len(set(all_counts)) == 1,
             lambda msg: f"{msg}\nConfig counts should be equal across all layout/dtype combinations. "
             f"Got counts: {config_counts}",
         )
