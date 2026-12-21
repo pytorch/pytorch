@@ -27,10 +27,15 @@ std::string XPUHooks::showConfig() const {
   return "XPU backend";
 }
 
+// Forwards to the deprecated at::xpu::getGlobalIdxFromDevice until both are
+// removed.
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wdeprecated-declarations"
 int32_t XPUHooks::getGlobalIdxFromDevice(const at::Device& device) const {
   TORCH_CHECK(device.is_xpu(), "Only the XPU device type is expected.");
   return at::xpu::getGlobalIdxFromDevice(device.index());
 }
+#pragma GCC diagnostic pop
 
 const Generator& XPUHooks::getDefaultGenerator(DeviceIndex device_index) const {
   return at::xpu::detail::getDefaultXPUGenerator(device_index);
@@ -59,8 +64,6 @@ DeviceIndex XPUHooks::current_device() const {
 }
 
 void XPUHooks::deviceSynchronize(DeviceIndex device_index) const {
-  // Only the SYCL queues we have reserved will be synchronized, see Note
-  // [Synchronize Streams on Device].
   c10::xpu::syncStreamsOnDevice(device_index);
 }
 
