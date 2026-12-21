@@ -25,6 +25,7 @@ from torch.testing._internal.common_device_type import (
     instantiate_device_type_tests,
     skipXPUIf,
 )
+from torch.testing._internal.common_distributed import skip_if_lt_x_gpu
 from torch.testing._internal.common_utils import (
     HardwareClassification,
     instantiate_parametrized_tests,
@@ -40,15 +41,6 @@ from torch.testing._internal.distributed.fake_pg import FakeStore
 from torch.testing._internal.two_tensor import TwoTensor
 
 
-def _requires_devices(count):
-    # setUp and CI use this minimum. Unmarked methods require one device.
-    def decorate(test):
-        test._min_gpus_required = count
-        return test
-
-    return decorate
-
-
 class TestStateDictUtils(DTensorContinuousTestBase):
     hw_classification = HardwareClassification.ACCELERATOR
 
@@ -57,24 +49,14 @@ class TestStateDictUtils(DTensorContinuousTestBase):
         return min(4, torch.get_device_module(self.device_type).device_count())
 
     def setUp(self):
-        method = getattr(self, self._testMethodName)
-        minimum = getattr(method, "_min_gpus_required", 1)
-        if self.world_size < minimum:
-            self.skipTest(f"requires at least {minimum} {self.device_type} devices")
         try:
             self.backend_str(self.device_type)
         except ValueError as error:
             self.skipTest(str(error))
         super().setUp()
 
-    @classmethod
-    def _init_pg(cls, rank, world_size, rdvz_file):
-        torch.get_device_module(cls.device_type).set_device(rank)
-        # DTensorContinuousTestBase would rebind the process to the default accelerator.
-        super(DTensorContinuousTestBase, cls)._init_pg(rank, world_size, rdvz_file)
-
     @with_comms
-    @_requires_devices(2)
+    @skip_if_lt_x_gpu(2)
     def test_gather_state_dict_dtensor(self, device):
         device_type = torch.device(device).type
         device_mesh = self.build_device_mesh()
@@ -92,7 +74,7 @@ class TestStateDictUtils(DTensorContinuousTestBase):
         self.assertEqual(gathered_state_dict["dtensor"].device.type, device_type)
 
     @with_comms
-    @_requires_devices(4)
+    @skip_if_lt_x_gpu(4)
     def test_gather_with_cpu_and_ranks_only(self, device):
         device_type = torch.device(device).type
         device_mesh = self.build_device_mesh()
@@ -115,7 +97,7 @@ class TestStateDictUtils(DTensorContinuousTestBase):
             self.assertEqual(gathered_state_dict, {})
 
     @with_comms
-    @_requires_devices(4)
+    @skip_if_lt_x_gpu(4)
     def test_cpu_and_ranks_only(self, device):
         device_type = torch.device(device).type
         device = torch.device(device_type)
@@ -134,7 +116,7 @@ class TestStateDictUtils(DTensorContinuousTestBase):
             self.assertEqual(cpu_state_dict, {})
 
     @with_comms
-    @_requires_devices(4)
+    @skip_if_lt_x_gpu(4)
     def test_complicated_dict(self, device):
         device_type = torch.device(device).type
 
@@ -172,7 +154,7 @@ class TestStateDictUtils(DTensorContinuousTestBase):
 
     @skipXPUIf(True, "XPU does not support pin_memory from cudart")
     @with_comms
-    @_requires_devices(2)
+    @skip_if_lt_x_gpu(2)
     def test_create_cpu_state_dict(self, device):
         device_type = torch.device(device).type
         device = torch.device(device_type)
@@ -286,7 +268,7 @@ class TestStateDictUtils(DTensorContinuousTestBase):
         _verify_weakref_finalize(cpu_state_dict)
 
     @with_comms
-    @_requires_devices(2)
+    @skip_if_lt_x_gpu(2)
     def test_state_dict_util_distribute_tensors(self, device):
         device_type = torch.device(device).type
         even_tensor = torch.randn(self.world_size, 2)
@@ -318,7 +300,7 @@ class TestStateDictUtils(DTensorContinuousTestBase):
             self.assertEqual(local_v_full_tensor, ref_v[1])
 
     @with_comms
-    @_requires_devices(2)
+    @skip_if_lt_x_gpu(2)
     def test_cpu_offload_for_dtensor(self, device):
         device_type = torch.device(device).type
         device_mesh = init_device_mesh(device_type, mesh_shape=(self.world_size,))
