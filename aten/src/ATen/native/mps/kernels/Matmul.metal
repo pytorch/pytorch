@@ -9,6 +9,9 @@
 
 using namespace metal;
 #include <ATen/native/mps/kernels/Gemv.h>
+#if C10_METAL_HAS_MPP
+#include <ATen/native/mps/kernels/MppGemm.h>
+#endif
 
 constant uint TILE_DIM = 16;
 
