@@ -1,4 +1,5 @@
 
+#include <ATen/Context.h>
 #include <ATen/core/Tensor.h>
 #include <ATen/ops/empty.h>
 
@@ -42,30 +43,12 @@ conv_get_md(
     const at::Tensor& src,
     const at::Tensor& weight,
     const at::Tensor& dst,
-    int64_t groups,
-    bool is_channels_last) {
-  // create memory desc from the src/weight/dst tensors
-  dnnl::memory::desc src_usr_md, weight_usr_md, dst_usr_md;
-  auto ndim = src.ndimension();
-  auto fmt_src = conv_src_fmt(ndim, is_channels_last);
-
-  auto src_size = src.sizes().vec();
-  auto src_data_t = get_onednn_dtype_include_double(src);
-  src_usr_md = dnnl::memory::desc(src_size, src_data_t, fmt_src);
-
-  auto dst_size = dst.sizes().vec();
-  auto dst_data_t = get_onednn_dtype_include_double(dst);
-  dst_usr_md = dnnl::memory::desc(dst_size, dst_data_t, fmt_src);
-
-  auto ic = src.size(1);
-  auto oc = dst.size(1);
-  auto wei_data_t = get_onednn_dtype_include_double(weight);
-  dnnl::memory::dims weight_size =
-      compatible_weight_dims(ndim, groups, oc, ic, weight.sizes());
-  auto fmt_weight = conv_weight_fmt(ndim, groups != 1, is_channels_last);
-  weight_usr_md = dnnl::memory::desc(weight_size, wei_data_t, fmt_weight);
-
-  return {src_usr_md, weight_usr_md, dst_usr_md};
+    int64_t groups) {
+  // oneDNN takes a grouped weight as (g, oc/g, ic/g, k...)
+  auto wei = groups == 1
+      ? weight
+      : weight.unflatten(0, {groups, weight.size(0) / groups});
+  return {get_onednn_md(src), get_onednn_md(wei), get_onednn_md(dst)};
 }
 
 sycl::event convolution(
@@ -83,11 +66,8 @@ sycl::event convolution(
   auto& engine = GpuEngineManager::Instance().get_engine();
   auto& stream = GpuStreamManager::Instance().get_stream();
 
-  bool is_channels_last = use_channels_last_for_conv(src, weight);
-
   // create usr_md for tensors, and md for conv primitive
-  auto [src_md, weight_md, dst_md] =
-      conv_get_md(src, weight, dst, groups, is_channels_last);
+  auto [src_md, weight_md, dst_md] = conv_get_md(src, weight, dst, groups);
 
   auto bia_fmt = dnnl::memory::format_tag::x;
   auto bia_md = bia.defined()
@@ -135,18 +115,18 @@ sycl::event convolution(
   dnnl::memory src_m, weight_m, dst_m, bia_m;
   at::Tensor src_blocked, weight_blocked, dst_blocked = dst;
 
-  src_m = make_onednn_memory(src_md, engine, src.data_ptr());
-  weight_m = make_onednn_memory(weight_md, engine, weight.data_ptr());
-  dst_m = make_onednn_memory(dst_md, engine, dst.data_ptr());
+  src_m = make_onednn_memory(src_md, engine, src.const_data_ptr());
+  weight_m = make_onednn_memory(weight_md, engine, weight.const_data_ptr());
+  dst_m = make_onednn_memory(dst_md, engine, dst.mutable_data_ptr());
 
   std::unordered_map<int, dnnl::memory> args;
   if (bia.defined()) {
-    bia_m = make_onednn_memory(bia_md, engine, bia.data_ptr());
+    bia_m = make_onednn_memory(bia_md, engine, bia.const_data_ptr());
     args.insert({DNNL_ARG_BIAS, bia_m});
   }
   auto expected_dst_md = conv_fwd_pd.dst_desc();
   if (attr.with_binary())
-    attr.construct_post_binary(conv_fwd_pd, args);
+    attr.construct_post_binary(args);
 
   args.insert({DNNL_ARG_SRC, src_m});
   args.insert({DNNL_ARG_WEIGHTS, weight_m});
@@ -158,7 +138,9 @@ sycl::event convolution(
       src.options().dtype(at::kByte),
       std::nullopt);
   auto scratchpad_m = make_onednn_memory(
-      conv_fwd_pd.scratchpad_desc(), engine, scratchpad_tensor.data_ptr());
+      conv_fwd_pd.scratchpad_desc(),
+      engine,
+      scratchpad_tensor.mutable_data_ptr());
   args.insert({DNNL_ARG_SCRATCHPAD, scratchpad_m});
 
   auto conv_forward = dnnl::convolution_forward(conv_fwd_pd);
@@ -183,11 +165,9 @@ sycl::event convolution_backward_weights(
   auto& engine = GpuEngineManager::Instance().get_engine();
   auto& stream = GpuStreamManager::Instance().get_stream();
 
-  bool is_channels_last = use_channels_last_for_conv(src, diff_dst);
-
   // create dnnl::memory desc
   auto [src_md, weight_md, dst_md] =
-      conv_get_md(src, diff_weight, diff_dst, groups, is_channels_last);
+      conv_get_md(src, diff_weight, diff_dst, groups);
   dnnl::memory::format_tag bia_fmt = dnnl::memory::format_tag::x;
   auto bia_md = diff_bia.defined()
       ? dnnl::memory::desc({diff_dst.size(1)}, src_md.get_data_type(), bia_fmt)
@@ -244,9 +224,10 @@ sycl::event convolution_backward_weights(
   at::Tensor expected_src, expected_diff_dst, expected_diff_weight;
   dnnl::memory src_m, diff_dst_m, diff_weight_m;
 
-  src_m = make_onednn_memory(src_md, engine, src.data_ptr());
-  diff_dst_m = make_onednn_memory(dst_md, engine, diff_dst.data_ptr());
-  diff_weight_m = make_onednn_memory(weight_md, engine, diff_weight.data_ptr());
+  src_m = make_onednn_memory(src_md, engine, src.const_data_ptr());
+  diff_dst_m = make_onednn_memory(dst_md, engine, diff_dst.const_data_ptr());
+  diff_weight_m =
+      make_onednn_memory(weight_md, engine, diff_weight.mutable_data_ptr());
 
   // insert args
   std::unordered_map<int, dnnl::memory> args;
@@ -255,7 +236,7 @@ sycl::event convolution_backward_weights(
   args.insert({DNNL_ARG_DIFF_WEIGHTS, diff_weight_m});
   if (diff_bia.defined()) {
     dnnl::memory diff_bia_m =
-        make_onednn_memory(bia_md, engine, diff_bia.data_ptr());
+        make_onednn_memory(bia_md, engine, diff_bia.mutable_data_ptr());
     args.insert({DNNL_ARG_DIFF_BIAS, diff_bia_m});
   }
 
@@ -265,7 +246,9 @@ sycl::event convolution_backward_weights(
       src.options().dtype(at::kByte),
       std::nullopt);
   auto scratchpad_m = make_onednn_memory(
-      conv_bwd_w_pd.scratchpad_desc(), engine, scratchpad_tensor.data_ptr());
+      conv_bwd_w_pd.scratchpad_desc(),
+      engine,
+      scratchpad_tensor.mutable_data_ptr());
   args.insert({DNNL_ARG_SCRATCHPAD, scratchpad_m});
 
   // execute primitive
@@ -290,11 +273,9 @@ sycl::event convolution_backward_data(
   auto& engine = GpuEngineManager::Instance().get_engine();
   auto& stream = GpuStreamManager::Instance().get_stream();
 
-  bool is_channels_last = use_channels_last_for_conv(diff_dst, weight);
-
   // create memory desc
   auto [src_md, weight_md, dst_md] =
-      conv_get_md(diff_src, weight, diff_dst, groups, is_channels_last);
+      conv_get_md(diff_src, weight, diff_dst, groups);
   dnnl::memory::format_tag bia_fmt = dnnl::memory::format_tag::x;
   auto bia_md = bias_defined
       ? dnnl::memory::desc(
@@ -351,9 +332,9 @@ sycl::event convolution_backward_data(
   at::Tensor expected_src, expected_wei, expected_dst;
   dnnl::memory diff_dst_m, wei_m, diff_src_m;
 
-  diff_src_m = make_onednn_memory(src_md, engine, diff_src.data_ptr());
-  wei_m = make_onednn_memory(weight_md, engine, weight.data_ptr());
-  diff_dst_m = make_onednn_memory(dst_md, engine, diff_dst.data_ptr());
+  diff_src_m = make_onednn_memory(src_md, engine, diff_src.mutable_data_ptr());
+  wei_m = make_onednn_memory(weight_md, engine, weight.const_data_ptr());
+  diff_dst_m = make_onednn_memory(dst_md, engine, diff_dst.const_data_ptr());
 
   // insert args
   std::unordered_map<int, dnnl::memory> args;
@@ -365,7 +346,7 @@ sycl::event convolution_backward_data(
   auto scratchpad_memory = make_onednn_memory(
       conv_backward_data_pd.scratchpad_desc(),
       engine,
-      scratchpad_tensor.data_ptr());
+      scratchpad_tensor.mutable_data_ptr());
   args.insert({DNNL_ARG_SCRATCHPAD, scratchpad_memory});
   args.insert({DNNL_ARG_DIFF_DST, diff_dst_m});
   args.insert({DNNL_ARG_WEIGHTS, wei_m});
