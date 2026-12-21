@@ -307,8 +307,9 @@ static PyObject* THPStorage_shareDevice(PyObject* self, PyObject* /*noargs*/) {
         shandle.handle.c_str(), static_cast<Py_ssize_t>(shandle.handle.size()));
     _offset_bytes = PyLong_FromSsize_t(static_cast<Py_ssize_t>(shandle.offset));
 
-    // Put Storage Data behind new ref counting context
-    // See Note [CUDA IPC Refcounting implementation explained]
+    // Put Storage Data behind new ref counting context.
+    // See docs/source/accelerator/ipc.md (Cross-Process Reference Counting and
+    // Limbo).
     at::DataPtr sent_data_ptr = at::detail::GetNewRefCountedSentData(
         storage.mutable_data(), storage.device());
     auto old_data_ptr = storage.set_data_ptr(std::move(sent_data_ptr));
