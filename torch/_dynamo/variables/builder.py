@@ -2841,7 +2841,6 @@ class VariableBuilder:
                 source=self.source,
             )
         else:
-            # type: ignore[arg-type]
             result = sequence_cls_for(type(value))(output, source=self.source)
         if istype(value, (list, collections.deque)):
             return self.tx.output.side_effects.track_mutable(value, result)
