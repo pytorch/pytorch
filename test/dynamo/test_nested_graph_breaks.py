@@ -566,6 +566,85 @@ class NestedGraphBreakTests(torch._dynamo.test_case.TestCase):
         self.assertEqual(ref, res)
         self.assertEqual(cnts.frame_count, 3)
 
+    @torch.compiler.config.patch(
+        dynamic_sources=r"L['x']:0,L\['timestamps'\]\['pixel'\]:0"
+    )
+    def test_dynamic_sources_on_nested_resume(self):
+        def inner(x, times):
+            y = x.sin()
+            torch._dynamo.graph_break()
+            return y + times["pixel"].unsqueeze(-1)
+
+        def fn(x, timestamps):
+            return inner(x, timestamps).cos()
+
+        counter = torch._dynamo.testing.CompileCounterWithBackend("aot_eager")
+        compiled = torch.compile(fn, backend=counter)
+        for size in (7, 9, 11):
+            x = torch.randn(size, 4, requires_grad=True)
+            timestamps = {"pixel": torch.randn(size, requires_grad=True)}
+            actual = compiled(x, timestamps)
+            expected = fn(x, timestamps)
+            self.assertEqual(actual, expected)
+            inputs = (x, timestamps["pixel"])
+            self.assertEqual(
+                torch.autograd.grad(actual.sum(), inputs),
+                torch.autograd.grad(expected.sum(), inputs),
+            )
+            # One graph on each side of the break, with no recompiles.
+            self.assertEqual(counter.frame_count, 2)
+
+    @torch._dynamo.config.patch(automatic_dynamic_shapes=True)
+    @torch.compiler.config.patch(
+        dynamic_sources="L['weight']:0,L['scale']", static_sources="L['weight']:1"
+    )
+    def test_dynamic_sources_on_repeated_nested_resume(self):
+        def inner(x, value, n):
+            y = x.sin()
+            torch._dynamo.graph_break()
+            y = y.cos()
+            torch._dynamo.graph_break()
+            return y.sum() + value * n
+
+        def fn(x, weight, scale):
+            # The caller returns immediately, so inner resumes as the root.
+            return inner(x, weight, scale)
+
+        counter = torch._dynamo.testing.CompileCounterWithBackend("eager")
+        compiled = torch.compile(fn, backend=counter)
+        x = torch.randn(4)
+        for size in (7, 9, 11):
+            weight = torch.nn.Parameter(torch.randn(size, 4))
+            self.assertEqual(compiled(x, weight, size), fn(x, weight, size))
+            self.assertEqual(counter.frame_count, 3)
+
+        # The final graph must keep specializing width even after PGO sees a change.
+        for width in (5, 6):
+            weight = torch.nn.Parameter(torch.randn(11, width))
+            self.assertEqual(compiled(x, weight, 11), fn(x, weight, 11))
+        targets = [n.target for g in counter.graphs for n in g.graph.nodes]
+        self.assertEqual(targets.count(operator.mul), 3)
+
+    @parametrize("source,resumes", [("aux", 1), ("a", 2)])
+    def test_dynamic_sources_resume_cache(self, source, resumes):
+        def inner(value):
+            torch._dynamo.graph_break()
+            return value.cos()
+
+        def fn(aux, a, b, flag):
+            y = aux.sin().sum()
+            selected = a if flag else b
+            return inner(selected) + y
+
+        counter = torch._dynamo.testing.CompileCounter()
+        inputs = torch.randn(4), torch.ones(7), torch.zeros(7)
+        with torch.compiler.config.patch(dynamic_sources=f"L['{source}']:0"):
+            compiled = torch.compile(fn, backend=counter)
+            for flag in (True, False, True):
+                self.assertEqual(compiled(*inputs, flag), fn(*inputs, flag))
+        # Two branches can share their continuation if the rule applies to neither.
+        self.assertEqual(counter.frame_count, 2 + resumes)
+
     def test_cells(self):
         def f1(x1):
             cell1 = x1 + 1
