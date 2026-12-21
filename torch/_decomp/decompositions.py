@@ -1823,9 +1823,11 @@ def native_group_norm_backward(
             + torch.mul(input.reshape(N, group, cpg, HxW), c2)
             + c3
         )
+        # Keep in sync with group_norm_memory_format in aten/src/ATen/native/group_norm.cpp
         supports_memory_format = input.device.type in (
             "cpu",
             "cuda",
+            "xpu",
             "meta",
             torch._C._get_privateuse1_backend_name(),
         )
@@ -2099,10 +2101,14 @@ def _fused_rms_norm_backward(
     M = prod(outer_dims)  # type: ignore[arg-type]
     from torch.fx.experimental.symbolic_shapes import guard_or_false
 
+    # The kernels return d_weight in the weight's dtype, which can differ from the
+    # input's. This decomp is also the op's meta kernel, so it must agree with them.
+    weight_dtype = weight.dtype if weight is not None else input.dtype
+
     if guard_or_false(M == 0) or guard_or_false(N == 0):
         return (
             input.new_zeros(input_shape) if output_mask[0] else None,
-            input.new_zeros(input_shape[axis:]) if output_mask[1] else None,
+            input.new_zeros(inner_dims, dtype=weight_dtype) if output_mask[1] else None,
         )
 
     rstd = _unsqueeze_to_dim(rstd, input_cast.dim())  # type: ignore[union-attr]
@@ -2131,7 +2137,7 @@ def _fused_rms_norm_backward(
 
     return (
         _maybe_cast(d_input, input.dtype),
-        _maybe_cast(d_weight, input.dtype),
+        _maybe_cast(d_weight, weight_dtype),
     )
 
 
@@ -5185,17 +5191,21 @@ def _grid_sampler_2d(
             flips & 1 == 0, extra + coords_min, coords_span + coords_min - extra
         )
 
+    def clip_coordinates(coords: Tensor, size: int) -> Tensor:
+        # Like the CUDA and x86 CPU kernels, map NaN to 0
+        return torch.where(coords > 0, coords, 0).clamp(max=size - 1)
+
     def compute_coordinates(coords: Tensor, size: int) -> Tensor:
         if padding_mode == 0:  # Zero
             return coords
         elif padding_mode == 1:  # Borders
-            return torch.clamp(coords, 0, size - 1)
+            return clip_coordinates(coords, size)
         else:  # padding_mode == 2, Reflection
             if align_corners:
                 coords_reflected = reflect_coordinates(coords, 0, 2 * (size - 1))
             else:
                 coords_reflected = reflect_coordinates(coords, -1, 2 * size - 1)
-            return torch.clamp(coords_reflected, 0, size - 1)
+            return clip_coordinates(coords_reflected, size)
 
     def compute_source_index(coords: Tensor, size: int) -> Tensor:
         coords_un = unnormalize(coords, size)
