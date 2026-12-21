@@ -774,7 +774,7 @@ class BaseListVariable(VariableTracker):
     }
 
 
-class RangeVariable(BaseListVariable):  # noqa: RVT001
+class RangeVariable(VariableTracker):  # noqa: RVT001
     # PyRange_Type: https://github.com/python/cpython/blob/v3.13.0/Objects/rangeobject.c#L767
     _cpython_type = range
     _index_not_found_msg = "sequence.index(x): x not in sequence"
@@ -808,7 +808,9 @@ class RangeVariable(BaseListVariable):  # noqa: RVT001
 
         if stop is None:
             raise AssertionError("stop must not be None after parsing range arguments")
-        super().__init__([start, stop, step], **kwargs)
+        super().__init__(**kwargs)
+        # The bounds, not the elements: range stores start, stop and step.
+        self.items: list[VariableTracker] = [start, stop, step]
 
     def debug_repr(self) -> str:
         repr = f"range({self.start()}, {self.stop()}"
@@ -943,6 +945,9 @@ class RangeVariable(BaseListVariable):  # noqa: RVT001
     def as_python_constant(self) -> range:
         return range(*[x.as_python_constant() for x in self.items])
 
+    def is_python_constant(self) -> bool:
+        return all(x.is_python_constant() for x in self.items)
+
     def getitem_const(
         self, tx: "InstructionTranslatorBase", arg: VariableTracker
     ) -> VariableTracker:
@@ -964,7 +969,7 @@ class RangeVariable(BaseListVariable):  # noqa: RVT001
         )
 
     def as_proxy(self) -> range:
-        return self.python_type()(*self._as_proxy())
+        return self.python_type()(*[x.as_proxy() for x in self.items])
 
     def unpack_var_sequence(
         self, tx: Optional["InstructionTranslatorBase"] = None
@@ -1109,7 +1114,9 @@ class RangeVariable(BaseListVariable):  # noqa: RVT001
 
         # Only exact ints and bools use CPython's arithmetic fast path.
         if maybe_get_python_type(args[0]) not in (int, bool):
-            return self._specialize_bounds().list_count(tx, args, kwargs)
+            return VariableTracker.build(tx, operator.countOf).call_function(
+                tx, [self._specialize_bounds(), args[0]], kwargs
+            )
 
         return SourcelessBuilder.create(tx, self.range_count(*args))
 
@@ -1155,7 +1162,6 @@ class RangeVariable(BaseListVariable):  # noqa: RVT001
         new_step = -step
         return RangeIteratorVariable(new_start, 0, new_step, length)
 
-    # Override BaseListVariable's methods with range-specific implementations.
     # ref: https://github.com/python/cpython/blob/c3aefdb9eff0734058376b96fc86d89b1a345d75/Objects/rangeobject.c#L781-L787
     tp_methods = {
         "count": Method(count),
