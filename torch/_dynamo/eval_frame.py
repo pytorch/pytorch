@@ -58,10 +58,12 @@ from torch import _guards
 # see discussion at https://github.com/pytorch/pytorch/issues/120699
 from torch._C._dynamo.eval_frame import (  # noqa: F401
     get_eval_frame_isolate_recompiles_id,
+    get_eval_frame_shapes_spec,
     reset_code,
     set_code_exec_strategy,
     set_eval_frame,
     set_eval_frame_isolate_recompiles_id,
+    set_eval_frame_shapes_spec,
     set_fullgraph_compiled_frame_count,
     set_fullgraph_error_on_nested_compile,
     set_guard_complete_hook,
@@ -527,6 +529,7 @@ def _debug_get_cache_entry_list(
 def _get_cache_entries_for_region(
     code: types.CodeType | Callable[..., Any],
     isolate_recompiles_id: int,
+    shapes_spec: ShapesSpec | None = None,
 ) -> list[CacheEntry]:
     """
     Return the cache entries for a specific isolate_recompiles region on
@@ -535,16 +538,16 @@ def _get_cache_entries_for_region(
     Pass ``isolate_recompiles_id=-1`` to get the default (non-isolated)
     bucket; pass a region's id (as exposed via
     ``opt._isolate_recompiles_id``) to get that region's bucket.
+    Pass a ``shapes_spec`` to inspect its bucket by identity.
 
     Returns only entries owned by the requested bucket. During an actual
-    lookup, isolated regions also fall back read-only to the default
-    bucket for BC-friendly reuse — this helper does not include those
-    fallback entries.
+    lookup, unscoped isolated regions can also fall back to the unscoped
+    default bucket. This helper returns only the requested bucket.
     """
     if callable(code):
         code = code.__code__
     return torch._C._dynamo.eval_frame._get_cache_entries_for_region(
-        code, isolate_recompiles_id
+        code, isolate_recompiles_id, shapes_spec
     )
 
 
@@ -1018,9 +1021,25 @@ class _TorchDynamoContext:
             self.enter_exit_hooks.append(make_set_enable_dynamic(dynamic))
 
         if dynamic_shapes is not None:
-            self.enter_exit_hooks.append(
-                config._make_closure_patcher(_dynamic_shapes_spec=dynamic_shapes)
+            patch_shapes_spec = config._make_closure_patcher(
+                _dynamic_shapes_spec=dynamic_shapes
             )
+
+            def enter_shapes_spec() -> Callable[[], None]:
+                prior_spec = set_eval_frame_shapes_spec(dynamic_shapes)
+                try:
+                    revert_config = patch_shapes_spec()
+                except BaseException:
+                    set_eval_frame_shapes_spec(prior_spec)
+                    raise
+
+                def restore() -> None:
+                    set_eval_frame_shapes_spec(prior_spec)
+                    revert_config()
+
+                return restore
+
+            self.enter_exit_hooks.append(enter_shapes_spec)
 
         if on_enter is not nothing:
             # this case is not common
@@ -1096,7 +1115,7 @@ class _TorchDynamoContext:
         from .package import DynamoCache
 
         # If self._package is lazily initialized, we should check the dynamo cache now
-        if config.caching_precompile:
+        if config.caching_precompile and self._dynamic_shapes is None:
             if self._package is not None and not self._package.is_initialized():
                 fn_key = fn.forward if isinstance(fn, torch.nn.Module) else fn
                 result = DynamoCache.load(fn_key)
@@ -1380,22 +1399,6 @@ class _TorchDynamoContext:
                     finally:
                         # Restore the dynamic layer stack depth if necessary.
                         set_eval_frame(None)
-                        if fullgraph_count_enabled and call_succeeded:
-                            count = set_fullgraph_compiled_frame_count(-1)
-                            if count == 0 and _stance.stance == "default":
-                                skip_reasons = get_skip_reasons()
-                                msg = "torch.compile with fullgraph=True found no compiled frames."
-                                if skip_reasons:
-                                    reasons_str = "\n".join(
-                                        f"  - {r}" for r in skip_reasons
-                                    )
-                                    msg += f" Skipped frames:\n{reasons_str}"
-                                else:
-                                    msg += (
-                                        " Compilation was not attempted and no cached compiled"
-                                        " code was found."
-                                    )
-                                raise RuntimeError(msg)
                         if prior_error_on_graph_break is not None:
                             _set_error_on_graph_break(prior_error_on_graph_break)
                         if prior_error_on_nested_compile is not None:
@@ -1412,6 +1415,22 @@ class _TorchDynamoContext:
                         )
                         for cleanup in cleanups:
                             cleanup()
+                        if fullgraph_count_enabled and call_succeeded:
+                            count = set_fullgraph_compiled_frame_count(-1)
+                            if count == 0 and _stance.stance == "default":
+                                skip_reasons = get_skip_reasons()
+                                msg = "torch.compile with fullgraph=True found no compiled frames."
+                                if skip_reasons:
+                                    reasons_str = "\n".join(
+                                        f"  - {r}" for r in skip_reasons
+                                    )
+                                    msg += f" Skipped frames:\n{reasons_str}"
+                                else:
+                                    msg += (
+                                        " Compilation was not attempted and no cached compiled"
+                                        " code was found."
+                                    )
+                                raise RuntimeError(msg)
                 finally:
                     # Restore the local dispatch key set snapshotted above. In an
                     # outer finally so it runs even if the inner finally raised,

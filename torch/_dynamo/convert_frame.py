@@ -103,6 +103,7 @@ from .eval_frame import (
     Constraint,
     dynamo_tls,
     get_eval_frame_isolate_recompiles_id,
+    get_eval_frame_shapes_spec,
     innermost_backend,
 )
 from .exc import (
@@ -391,11 +392,13 @@ class ConvertFrameAssert:
         code = frame.f_code
 
         isolate_recompiles_id = get_eval_frame_isolate_recompiles_id()
-        cache_entries = _get_cache_entries_for_region(code, isolate_recompiles_id)
-        # For recompile-reason logging: lookup() also checks the default (-1)
-        # bucket for isolated regions, so include those entries here to avoid
-        # dropping their guard-failure reasons.
-        if isolate_recompiles_id >= 0:
+        shapes_spec = get_eval_frame_shapes_spec()
+        cache_entries = _get_cache_entries_for_region(
+            code, isolate_recompiles_id, shapes_spec
+        )
+        # Unscoped isolated lookups also check the default (-1) bucket. Include
+        # those entries here to retain their guard-failure reasons.
+        if isolate_recompiles_id >= 0 and shapes_spec is None:
             cache_entries_for_reasons = cache_entries + _get_cache_entries_for_region(
                 code, -1
             )
@@ -509,7 +512,7 @@ class ConvertFrameAssert:
             compile_ctx = compile_context(CompileContext(compile_id))
             # A ShapesSpec identity is process-local. Keep these entries in the
             # frame cache instead of persisting them in a compile package.
-            package = self._package if config._dynamic_shapes_spec is None else None
+            package = self._package if shapes_spec is None else None
             # When recompile_limit is set, temporarily override the global
             # config so the existing exceeds_recompile_limit check uses it.
             recompile_ctx = (
@@ -517,7 +520,14 @@ class ConvertFrameAssert:
                 if self._recompile_limit is not None
                 else contextlib.nullcontext()
             )
-            with compile_ctx, recompile_ctx:
+            # The callback may run inside a different Python Context. Trace
+            # with the spec of the C++ bucket where the result will be stored.
+            shapes_ctx = (
+                config.patch(_dynamic_shapes_spec=shapes_spec)
+                if config._dynamic_shapes_spec is not shapes_spec
+                else contextlib.nullcontext()
+            )
+            with compile_ctx, recompile_ctx, shapes_ctx:
                 result = _compile(
                     frame.f_code,
                     frame.f_globals,
@@ -1477,7 +1487,6 @@ def _compile(
     )
 
     check_compilation_allowed("Dynamo graph compilation")
-    shapes_spec = config._dynamic_shapes_spec
 
     # Only nonlocal defs here please!
     # Time spent compiling this frame before restarting or failing analysis
@@ -1750,7 +1759,6 @@ def _compile(
 
         compile_id_str = str(compile_id) if compile_id is not None else "Unknown"
         annotation_str = "Torch-Compiled Region: " + compile_id_str
-        check_fn.guard_manager.add_shapes_spec_guard(shapes_spec)
         guarded_code = GuardedCode(
             out_code,
             check_fn.guard_manager,  # type: ignore[arg-type]

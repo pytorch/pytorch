@@ -10,6 +10,7 @@
 #include <torch/csrc/dynamo/utils.h>
 #include <torch/csrc/utils/pybind.h>
 #include <list>
+#include <memory>
 #include <string>
 #include <unordered_map>
 
@@ -63,26 +64,34 @@ typedef struct VISIBILITY_HIDDEN PrecompileEntry {
   PrecompileEntry(py::object gm, py::object c);
 } PrecompileEntry;
 
-typedef struct VISIBILITY_HIDDEN ExtraState {
-  std::list<PrecompileEntry> precompile_entries;
+struct VISIBILITY_HIDDEN CacheRegions {
   // Per-compile cache map: isolate_recompiles_id -> list of CacheEntry.
   // id -1 is the default (non-isolated) bucket. id >= 0 are isolated compiles.
-  // All cache entries live in this map — there is no separate default list.
   std::unordered_map<int64_t, std::list<CacheEntry>> cache_entry_map;
-  // Total cache entries across all compile scopes (for O(1)
-  // has_any_cache_entries)
-  size_t total_cache_entry_count{0};
-  // Frame state to detect dynamic shape dims
-  py::dict frame_state;
-  // Actions to apply to all frames with this code object (non-isolated)
   FrameExecStrategy strategy{DEFAULT, DEFAULT};
-  // Per-region strategies for isolated compiles. When an isolated region
-  // hits its recompile limit, only that region goes RUN_ONLY.
   std::unordered_map<int64_t, FrameExecStrategy> region_strategy_map;
+};
 
-  std::list<CacheEntry>& cache_entry_list(int64_t isolate_recompiles_id);
-  bool has_any_cache_entries() const;
-  void move_to_front(CacheEntry* cache_entry, std::list<CacheEntry>& entries);
+struct VISIBILITY_HIDDEN ShapesSpecCache {
+  // Keep the identity key alive for as long as the code object caches it.
+  py::object spec;
+  CacheRegions regions;
+
+  explicit ShapesSpecCache(PyObject* spec);
+};
+
+typedef struct VISIBILITY_HIDDEN ExtraState {
+  using ShapesSpecCaches = std::unordered_map<PyObject*, ShapesSpecCache>;
+
+  std::list<PrecompileEntry> precompile_entries;
+  CacheRegions unscoped;
+  std::unique_ptr<ShapesSpecCaches> shapes_spec_caches;
+  // Total cache entries across all compile scopes for the accumulated limit.
+  size_t total_cache_entry_count{0};
+  // Frame state to detect dynamic shape dims.
+  py::dict frame_state;
+
+  void move_to_front(CacheEntry* cache_entry);
   void move_to_back(CacheEntry* cache_entry);
 } ExtraState;
 
@@ -131,6 +140,11 @@ PyObject* get_backend(PyObject* callback);
 
 } // extern "C"
 
+struct FrameCacheKey {
+  int64_t isolate_recompiles_id;
+  PyObject* shapes_spec; // Borrowed from the active compile context, or null.
+};
+
 // One cache entry, copied out under the code object's critical section so that
 // its guards can run without it.  Guard evaluation detaches the thread, which
 // suspends any critical section, so walking the live list across it is unsafe.
@@ -147,7 +161,7 @@ struct CacheCandidate {
   py::object code;
   void* root_mgr{nullptr};
   void* diff_guard_root_mgr{nullptr};
-  int64_t isolate_recompiles_id{-1};
+  FrameCacheKey key{-1, nullptr};
   // The entry's serial, to find it again on a hit.
   uint64_t serial{0};
   // Position within its bucket, for guard_error_hook.
@@ -163,11 +177,10 @@ struct PrecompileCandidate {
 };
 
 struct CacheSnapshot {
-  // Whether the region or the default bucket has any entries, for
-  // guard_complete_hook.
+  // Whether lookup visited a frame-cache bucket, for guard_complete_hook.
   bool has_relevant_entries{false};
   c10::SmallVector<PrecompileCandidate, 1> precompile_entries;
-  // The region's own bucket, then the default bucket.
+  // The region's entries, followed by any unscoped fallbacks.
   c10::SmallVector<CacheCandidate, 8> entries;
 };
 
@@ -192,7 +205,7 @@ struct CompileInputs {
 // not inherited.
 bool get_frame_exec_strategy(
     PyCodeObject* code,
-    int64_t isolate_recompiles_id,
+    FrameCacheKey key,
     bool create,
     FrameExecStrategy* strategy);
 
@@ -203,7 +216,7 @@ void set_code_exec_strategy(PyCodeObject* code, FrameExecStrategy strategy);
 // with no cache state yields an empty snapshot.
 CacheSnapshot snapshot_cache(
     PyCodeObject* code,
-    int64_t isolate_recompiles_id,
+    FrameCacheKey key,
     PyObject* backend,
     bool is_skip_guard_eval_unsafe);
 
@@ -228,16 +241,14 @@ void lookup(
     bool is_skip_guard_eval_unsafe,
     CacheLookupResult* result);
 
-CompileInputs get_compile_inputs(
-    PyCodeObject* code,
-    int64_t isolate_recompiles_id);
+CompileInputs get_compile_inputs(PyCodeObject* code, FrameCacheKey key);
 
 // Applies the callback's result under one critical section: the new strategy
 // when apply_to_code, and a cache entry for guarded_code unless it is None.
 // Returns the new entry's code, or None.
 CacheLookupResult record_compile_result(
     PyCodeObject* code,
-    int64_t isolate_recompiles_id,
+    FrameCacheKey key,
     bool apply_to_code,
     FrameExecStrategy new_strategy,
     PyObject* guarded_code,
@@ -247,10 +258,11 @@ CacheLookupResult record_compile_result(
 // torch._dynamo.reset() frees the cached entries.  Copies of the same entry
 // compare equal.
 py::list _debug_get_cache_entry_list(const py::handle& code_obj);
-// Returns the list of CacheEntry for a given isolate_recompiles_id bucket.
+// Returns the entries owned by a region in the requested ShapesSpec scope.
 py::list _get_cache_entries_for_region(
     const py::handle& code_obj,
-    int64_t isolate_recompiles_id);
+    int64_t isolate_recompiles_id,
+    const py::handle& shapes_spec);
 size_t _get_total_cache_entry_count(const py::handle& code_obj);
 void _reset_precompile_entries(const py::handle& code_obj);
 void _load_precompile_entry(

@@ -1,11 +1,15 @@
 # Owner(s): ["module: dynamo"]
 
+import gc
 import itertools
+import weakref
 
 import torch
 import torch._dynamo
 import torch._dynamo.testing
 import torch.fx.experimental._config as _fx_experimental_config
+from torch._C._dynamo.eval_frame import _load_precompile_entry
+from torch._dynamo.guards import GuardManagerWrapper
 from torch._dynamo.test_case import run_tests, TestCase
 from torch._dynamo.testing import EagerAndRecordGraphs
 from torch.fx.experimental.dynamic_spec import (
@@ -322,6 +326,50 @@ class TestParamsSpecConstruction(TestCase):
 
     hw_classification = HardwareClassification.GENERIC
 
+    def test_shapes_spec_is_immutable(self):
+        width = ShapeVar("F", min=64, max=69, optimization_hint=68)
+        offset = IntVar("offset", min=-3, max=3, optimization_hint=0)
+        derived = width + 1
+        dims = [width, derived]
+        tensor = TensorSpec(dims)
+        options = DictSpec({"offset": offset})
+        args = [SeqSpec([options])]
+        fields = {"tensor": tensor}
+        params = ParamsSpec({"*args": args, "obj": ObjectSpec(fields)})
+        assumption = width % 2 == 0
+        assumptions = [assumption]
+        spec = ShapesSpec(params, assumptions=assumptions)
+        original = repr(spec)
+
+        dims.clear()
+        args.clear()
+        fields.clear()
+        assumptions.clear()
+        spec.assumptions.clear()
+        derived.node = offset.node
+        assumption.node = (offset > 0).node
+        self.assertEqual(repr(spec), original)
+        for obj, attr in (
+            (width, "min"),
+            (width, "max"),
+            (width, "optimization_hint"),
+            (width, "node"),
+            (offset, "min"),
+            (offset, "max"),
+            (offset, "optimization_hint"),
+            (tensor, "_specs"),
+            (tensor[1], "node"),
+            (options, "_entries"),
+            (params, "_named_args"),
+            (spec, "_params"),
+            (spec.assumptions[0], "node"),
+        ):
+            with self.subTest(attr=attr, kind=type(obj).__name__):
+                with self.assertRaisesRegex(AttributeError, "immutable"):
+                    setattr(obj, attr, None)
+        with self.assertRaisesRegex(TypeError, "does not support mutation"):
+            options._entries["offset"] = 0
+
     def setUp(self):
         super().setUp()
         _reset_uid_counter()
@@ -524,6 +572,78 @@ class TestShapeVarCompile(TestCase):
         y = x[:, :69].contiguous()
         self.assertEqual(narrow(y), fn(y))
         self.assertEqual(wide(x), fn(x))
+
+    def test_frame_cache_keeps_spec_identity_alive_until_reset(self):
+        def fn(x):
+            return x + 1
+
+        def run():
+            spec = ShapesSpec({"x": TensorSpec([4, ShapeVar("F", min=64, max=69)])})
+            compiled = torch.compile(
+                fn, backend="eager", fullgraph=True, dynamic_shapes=spec
+            )
+            x = torch.ones(4, 68)
+            self.assertEqual(compiled(x), fn(x))
+            return weakref.ref(spec)
+
+        ref = run()
+        gc.collect()
+        self.assertIsNotNone(ref())
+        torch._dynamo.reset()
+        gc.collect()
+        self.assertIsNone(ref())
+
+    def test_frame_cache_shapes_spec_skips_unkeyed_precompile(self):
+        def fn(x):
+            return x + 1
+
+        def precompiled(x):
+            return x + 2
+
+        _load_precompile_entry(fn.__code__, GuardManagerWrapper(), precompiled.__code__)
+        plain = torch.compile(fn, backend="eager")
+        spec = ShapesSpec({"x": TensorSpec([4, ShapeVar("F", min=64, max=69)])})
+        narrow = torch.compile(fn, fullgraph=True, backend="eager", dynamic_shapes=spec)
+        wide = torch.randn(4, 70)
+        self.assertEqual(plain(wide), precompiled(wide))
+        with self.assertRaisesRegex(AssertionError, r"64 <= x.size\(\)\[1\] <= 69"):
+            narrow(wide)
+        valid = torch.randn(4, 69)
+        self.assertEqual(narrow(valid), fn(valid))
+        self.assertEqual(plain(wide), precompiled(wide))
+
+    @parametrize("isolate_recompiles", [False, True])
+    def test_frame_cache_shared_spec_recompiles(self, isolate_recompiles):
+        def fn(x, scale):
+            return x * scale
+
+        spec = ShapesSpec({"x": TensorSpec([4, ShapeVar("F", min=64, max=69)])})
+        backend = EagerAndRecordGraphs()
+        first = torch.compile(fn, fullgraph=True, backend=backend, dynamic_shapes=spec)
+        second = torch.compile(
+            fn,
+            fullgraph=True,
+            backend=backend,
+            dynamic_shapes=spec,
+            isolate_recompiles=isolate_recompiles,
+        )
+
+        x = torch.randn(4, 69)
+        self.assertEqual(first(x, 2), fn(x, 2))
+        self.assertEqual(second(x, 2), fn(x, 2))
+        self.assertEqual(len(backend.graphs), 2 if isolate_recompiles else 1)
+        self.assertEqual(second(x, 3), fn(x, 3))
+        self.assertEqual(len(backend.graphs), 3 if isolate_recompiles else 2)
+        self.assertEqual(first(x, 3), fn(x, 3))
+        self.assertEqual(len(backend.graphs), 4 if isolate_recompiles else 2)
+
+        # A scalar cache miss must trace with the active spec and reject an
+        # out-of-range dimension even when another scope accepts that call.
+        out_of_range = torch.randn(4, 70)
+        other = torch.compile(fn, fullgraph=True, backend=backend)
+        self.assertEqual(other(out_of_range, 4), fn(out_of_range, 4))
+        with self.assertRaisesRegex(AssertionError, r"64 <= x.size\(\)\[1\] <= 69"):
+            second(out_of_range, 4)
 
     def test_static_int_spec_mismatch_raises(self):
         """If shapes_spec declares a scalar int as static=10, passing 42 should error."""

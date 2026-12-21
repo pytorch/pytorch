@@ -28,6 +28,7 @@ static Py_tss_t eval_frame_callback_key = Py_tss_NEEDS_INIT;
 // The flags below all describe "the Dynamo region this thread is currently
 // inside".  Stored as per-thread tagged pointers.
 static Py_tss_t isolate_recompiles_key = Py_tss_NEEDS_INIT; // int64_t
+static Py_tss_t shapes_spec_key = Py_tss_NEEDS_INIT; // owned PyObject* or NULL
 static Py_tss_t skip_guard_eval_key = Py_tss_NEEDS_INIT; // bool
 static Py_tss_t fullgraph_count_key = Py_tss_NEEDS_INIT; // int64_t
 static Py_tss_t fullgraph_error_key = Py_tss_NEEDS_INIT; // bool
@@ -153,6 +154,29 @@ static PyObject* set_eval_frame_isolate_recompiles_id_py(
   int64_t old_id = get_current_isolate_recompiles_id();
   set_current_isolate_recompiles_id(new_id);
   return PyLong_FromLongLong(old_id);
+}
+
+PyObject* get_current_shapes_spec(void) {
+  return (PyObject*)PyThread_tss_get(&shapes_spec_key);
+}
+
+static PyObject* get_eval_frame_shapes_spec_py(PyObject* dummy, PyObject* args) {
+  PyObject* spec = get_current_shapes_spec();
+  return Py_NewRef(spec == NULL ? Py_None : spec);
+}
+
+static PyObject* set_eval_frame_shapes_spec_py(PyObject* dummy, PyObject* arg) {
+  PyObject* prior = get_current_shapes_spec();
+  PyObject* next = Py_IsNone(arg) ? NULL : arg;
+  if (PyThread_tss_set(&shapes_spec_key, next) != 0) {
+    PyErr_SetString(PyExc_RuntimeError, "dynamo: unable to set the ShapesSpec");
+    return NULL;
+  }
+  Py_XINCREF(next);
+  if (prior == NULL) {
+    Py_RETURN_NONE;
+  }
+  return prior; // Transfer the slot's old reference to the caller.
 }
 
 // 3.16 Not supported at all. See cpython_defs.c for hints
@@ -836,8 +860,19 @@ static PyMethodDef _methods[] = {
      set_fullgraph_error_on_nested_compile_py,
      METH_O,
      NULL},
-    {"set_eval_frame_isolate_recompiles_id", set_eval_frame_isolate_recompiles_id_py, METH_O, NULL},
-    {"get_eval_frame_isolate_recompiles_id", get_eval_frame_isolate_recompiles_id_py, METH_NOARGS, NULL},
+    {"set_eval_frame_isolate_recompiles_id",
+     set_eval_frame_isolate_recompiles_id_py,
+     METH_O,
+     NULL},
+    {"get_eval_frame_isolate_recompiles_id",
+     get_eval_frame_isolate_recompiles_id_py,
+     METH_NOARGS,
+     NULL},
+    {"set_eval_frame_shapes_spec", set_eval_frame_shapes_spec_py, METH_O, NULL},
+    {"get_eval_frame_shapes_spec",
+     get_eval_frame_shapes_spec_py,
+     METH_NOARGS,
+     NULL},
     {NULL, NULL, 0, NULL}};
 
 static struct PyModuleDef _module = {
@@ -873,6 +908,7 @@ PyObject* torch_c_dynamo_eval_frame_init(void) {
 
   Py_tss_t* keys[] = {
       &isolate_recompiles_key,
+      &shapes_spec_key,
       &skip_guard_eval_key,
       &fullgraph_count_key,
       &fullgraph_error_key};

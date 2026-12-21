@@ -347,14 +347,14 @@ struct CRecursionLimitRAII {
 // guarded against.
 static C10_NOINLINE bool lookup_cache(
     THP_EVAL_API_FRAME_OBJECT* frame,
-    int64_t isolate_recompiles_id,
+    FrameCacheKey key,
     PyObject* backend,
     std::unique_ptr<FrameLocalsMapping>& locals,
     CacheLookupResult* cache_hit) {
   PyCodeObject* code = F_CODE(frame);
   bool is_skip_guard_eval_unsafe = get_skip_guard_eval_unsafe();
-  CacheSnapshot snapshot = snapshot_cache(
-      code, isolate_recompiles_id, backend, is_skip_guard_eval_unsafe);
+  CacheSnapshot snapshot =
+      snapshot_cache(code, key, backend, is_skip_guard_eval_unsafe);
   if (!try_lookup_without_guard_eval(
           code, snapshot, backend, is_skip_guard_eval_unsafe, cache_hit)) {
     locals = std::make_unique<FrameLocalsMapping>(frame);
@@ -523,18 +523,16 @@ PyObject* dynamo__custom_eval_frame(
 #endif
 
   PyCodeObject* code = F_CODE(frame);
-  // Resolve strategy per isolate_recompiles scope. For non-isolated
-  // frames (id < 0) this returns extra->strategy; for isolated regions
-  // it returns the region's own strategy with global SKIP applied
-  // (deliberate "do not trace" marks must apply across regions), but
-  // does not inherit RUN_ONLY (recompile-limit hits are per-region).
-  int64_t isolate_recompiles_id = get_current_isolate_recompiles_id();
+  // A recompile-limit hit affects only this cache scope. Deliberate global
+  // SKIP actions still apply across scopes.
+  const FrameCacheKey key{
+      get_current_isolate_recompiles_id(), get_current_shapes_spec()};
   FrameExecStrategy strategy{DEFAULT, DEFAULT};
   // In run-only mode a code object without a cache is never compiled, so do
   // not create one for it.
   if (!get_frame_exec_strategy(
           code,
-          isolate_recompiles_id,
+          key,
           /*create=*/!callback.is(py::bool_(false)),
           &strategy)) {
     DEBUG_TRACE("skip (run only with empty cache) %s", get_frame_name(frame));
@@ -563,7 +561,7 @@ PyObject* dynamo__custom_eval_frame(
 
   std::unique_ptr<FrameLocalsMapping> locals;
   bool has_relevant_entries =
-      lookup_cache(frame, isolate_recompiles_id, backend, locals, &cache_hit);
+      lookup_cache(frame, key, backend, locals, &cache_hit);
 
   // A callback of Py_False indicates "run only" mode, the cache is checked,
   // but we never compile.
@@ -636,7 +634,7 @@ PyObject* dynamo__custom_eval_frame(
     PreserveGlobalState preserve_global_state;
     // Scoped to the callback, so its copy of the entry is not held while the
     // frame runs.
-    CompileInputs inputs = get_compile_inputs(code, isolate_recompiles_id);
+    CompileInputs inputs = get_compile_inputs(code, key);
     callback_result = dynamo_call_callback(
         callback,
         frame,
@@ -681,12 +679,7 @@ PyObject* dynamo__custom_eval_frame(
   // The callback ran arbitrary Python, which may have reset this code object's
   // cache; the strategy and the new entry go on whatever state it has now.
   cache_hit = record_compile_result(
-      code,
-      isolate_recompiles_id,
-      apply_to_code,
-      new_strategy,
-      guarded_code,
-      backend);
+      code, key, apply_to_code, new_strategy, guarded_code, backend);
   if (!cache_hit.code.is_none()) {
     DEBUG_TRACE("create cache %s", get_frame_name(frame));
     // Re-enable custom behavior
