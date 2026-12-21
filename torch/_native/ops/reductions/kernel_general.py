@@ -73,6 +73,11 @@ class ReduceBlock:
         order: Literal["linear", "inner_tree"] = "linear",
         itree: Any = None,
         uniform_tree: bool = False,  # preconditions: tile._uniform_tree_issue
+        load_round: torch.dtype | None = None,
+        # (extent, element-stride) pairs of a strided final output, decoded like the kept
+        # pairs, and its flat storage offset; None stores densely.
+        out_pairs: Sequence[tuple[int, int]] | None = None,
+        out_base: int = 0,
     ) -> None:
         self.trait = trait
         self.count = count  # elements reduced per output (= prod red exts)
@@ -104,6 +109,14 @@ class ReduceBlock:
         self.ragged_chunk = ragged_chunk  # clamp each output's reduced run
         self.from_partials = from_partials
         self.block = block
+        self.out_pairs = None if out_pairs is None else tuple(out_pairs)
+        self.out_base = out_base
+        if self.out_pairs is not None and (
+            flat_tail or ragged_chunk or self.wide_output
+        ):
+            raise ValueError(
+                "strided outputs reuse limit for their base and q for the grid"
+            )
         # Plan one general-axis block per output; the shared body performs mixed-radix folding.
         self.tile = tile.TileReduce(
             trait,
@@ -125,6 +138,8 @@ class ReduceBlock:
             order=order,
             itree=itree,
             uniform_tree_count=count if uniform_tree else None,
+            load_round=None if load_round is None else torch2cute[load_round],
+            npairs_out=0 if self.out_pairs is None else len(self.out_pairs),
         )
 
     @property
@@ -141,6 +156,7 @@ class ReduceBlock:
             self.red_pairs,
             self.kept_pairs,
             self.project_n,
+            self.out_pairs,
         )
 
 
@@ -193,6 +209,8 @@ def _geom_args(op: ReduceBlock) -> tuple[Any, ...]:
     # grid_y dead blocks fold without storing.
     grid_y = -(-op.num_o // _GRID_X_MAX) if op.wide_output else None
     grid_x = None if grid_y is None else -(-op.num_o // grid_y)
+    if grid_x is None and op.out_pairs is not None:
+        grid_x = op.num_o  # TileReduce reads a strided output's grid from q
     return (
         (Int64 if op.wide_count else Int32)(op.count),
         None,
@@ -201,8 +219,9 @@ def _geom_args(op: ReduceBlock) -> tuple[Any, ...]:
         None if grid_y is None else Int32(grid_y),
         _exts(op.red_pairs, op.wide_count),
         _strides(op.red_pairs),
-        _exts(op.kept_pairs, op.wide_output),
-        _strides(op.kept_pairs),
+        # Output pairs follow the kept pairs (TileReduce npairs_out).
+        _exts(op.kept_pairs + (op.out_pairs or ()), op.wide_output),
+        _strides(op.kept_pairs + (op.out_pairs or ())),
     )
 
 
@@ -236,7 +255,8 @@ def _launch(
     device = ins[0].get_device()
     key = (device,) + key
     # The input offset is boxed per call so offset views share a plan.
-    bounds = (Int64(op.in_base), Int64(op.limit))
+    limit = op.limit if op.out_pairs is None else op.out_base
+    bounds = (Int64(op.in_base), Int64(limit))
     plan = _PLAN.get((key, op.geom_sig))
     if plan is None:
         fn = cached_plan(
@@ -247,7 +267,7 @@ def _launch(
                 # A flat input storage span can exceed 2**31 even though each
                 # decoded kept and reduced extent fits Int32.
                 _fakes(ins, int64_extent=True, alignments=alignments),
-                _fakes(outs, int64_extent=op.wide_output),
+                _fakes(outs, int64_extent=op.wide_output or op.out_pairs is not None),
                 *_geom_args(op),
                 *bounds,
                 _stream(device),
@@ -716,9 +736,10 @@ def _try_fast_row(
     x: torch.Tensor,
     out_dtypes: Sequence[torch.dtype],
     nouts: int,
+    out: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, ...] | None:
     # Fast 2D last-dimension path over TI's row view, packed or pitched. It needs no index
-    # remap, so index traits work.
+    # remap, so index traits work. `out` is as for _reduce, flattened to (M,).
     if x.dim() != 2 or x.stride(-1) != 1:
         return None
     N = x.shape[-1]
@@ -743,7 +764,7 @@ def _try_fast_row(
         if not ragged:
             return None
         return rt.reduce_row_tile(
-            trait, trait_key, x, out_dtypes, nouts=nouts, ragged_vector=True
+            trait, trait_key, x, out_dtypes, nouts=nouts, ragged_vector=True, out=out
         )
     kernel_order = rt.select_row_order(
         cc,
@@ -770,13 +791,14 @@ def _try_fast_row(
             nouts=nouts,
             order="unordered",
             ragged_vector=True,
+            out=out,
         )
     if rt.one_thread_row_ok(N, itemsize, M, x.device):
         return rt.reduce_row_tile(
-            trait, trait_key, x, out_dtypes, nouts=nouts, threads_per_row=1
+            trait, trait_key, x, out_dtypes, nouts=nouts, threads_per_row=1, out=out
         )
     if _oneshot_ok(x):
-        return rt.reduce_row_tile(trait, trait_key, x, out_dtypes, nouts=nouts)
+        return rt.reduce_row_tile(trait, trait_key, x, out_dtypes, nouts=nouts, out=out)
 
     if not x.is_contiguous():
         return None  # the splits below take rows packed at stride N
@@ -787,12 +809,12 @@ def _try_fast_row(
         # 2-output reduction lands on one-block-per-row: 0.63x of ATen at N=65536, 0.20x at 131072.
         res = xc.reduce_row_xcta_2out(trait, trait_key, x, out_dtypes)
     else:
-        res = xc.reduce_row_xcta(trait, trait_key, x, out_dtypes[0])
+        res = xc.reduce_row_xcta(trait, trait_key, x, out_dtypes[0], out=out)
         res = None if res is None else (res,)
     if res is not None:
         return res
     # Prime sizes and index traits fall through to the ragged split.
-    return _two_stage_row(trait, trait_key, x, out_dtypes, nouts)
+    return _two_stage_row(trait, trait_key, x, out_dtypes, nouts, out=out)
 
 
 def _as_shape(out: torch.Tensor, out_shape: Sequence[int]) -> torch.Tensor:
@@ -813,6 +835,8 @@ def _two_stage_row(
     out_dtypes: Sequence[torch.dtype],
     nouts: int,
     block: int = _K0_ALL_BLOCK,
+    *,
+    out: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, ...] | None:
     M, N = x.shape
     # A row split is the one-reduced-pair case of the general splitter.
@@ -827,6 +851,7 @@ def _two_stage_row(
         out_dtypes=out_dtypes,
         nouts=nouts,
         block=block,
+        out=out,
     )
 
 
@@ -841,8 +866,12 @@ def _two_stage_general(
     out_dtypes: Sequence[torch.dtype],
     nouts: int,
     block: int = _K0_ALL_BLOCK,
+    *,
+    load_round: torch.dtype | None = None,
+    out: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, ...] | None:
     # Split the slowest-varying reduced run to fill the device when kept coordinates do not.
+    # out (one output) receives the result at its own strides; see reduce_any.
     if not red_pairs:
         return None
     if getattr(trait, "has_index", False) and len(red_pairs) > 1:
@@ -873,7 +902,10 @@ def _two_stage_general(
         torch.empty(num_o * C, device=x.device, dtype=cute2torch[trait.fdtypes[f]])
         for f in range(trait.nfields)
     ]
-    outs = [torch.empty(num_o, device=x.device, dtype=d) for d in out_dtypes]
+    if out is None:
+        outs = [torch.empty(num_o, device=x.device, dtype=d) for d in out_dtypes]
+    else:
+        outs = [out]
 
     # Put the chunk pair first so each kept coordinate's C partials are contiguous.
     s1 = ReduceBlock(
@@ -891,6 +923,7 @@ def _two_stage_general(
         nouts=trait.nfields,
         final=False,
         block=block,
+        load_round=load_round,
     )
     _launch(s1, ("gensplit1", trait_key, x.dtype) + s1.cache_sig, [_flat(x)], parts)
 
@@ -905,10 +938,11 @@ def _two_stage_general(
         nouts=nouts,
         final=True,
         block=block,
+        **_out_geometry(out),
     )
     part_dtypes = tuple(p.dtype for p in parts)
     key = ("gensplit2", trait_key, tuple(out_dtypes), part_dtypes) + s2.cache_sig
-    _launch(s2, key, parts, _flat_outs(outs))
+    _launch(s2, key, parts, _out_operands(outs, out))
     return tuple(outs)
 
 
@@ -1021,6 +1055,14 @@ def _combine_itree_partials(
     _launch(s2, key2, parts, outs)
 
 
+def _check_out(out: torch.Tensor | None, numel: int, dtype: torch.dtype) -> None:
+    if out is not None and not (
+        out.is_contiguous() and out.numel() == numel and out.dtype == dtype
+    ):
+        got = f"{tuple(out.shape)} {out.stride()} {out.dtype}"
+        raise AssertionError(f"want a contiguous out of {numel} {dtype}, got {got}")
+
+
 def _reduce(
     trait: Any,
     trait_key: str,
@@ -1030,8 +1072,11 @@ def _reduce(
     nouts: int,
     *,
     order: Literal["unordered", "inner_tree"] | None = None,
+    out: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, ...]:
-    # TI drives all dimensions and layouts through this path; return nouts tensors.
+    # TI drives all dimensions and layouts through this path; return nouts tensors. The
+    # unordered routes write a one-output result into `out` (contiguous, the output's
+    # numel and dtype) if given; the inner-tree ones return a fresh tensor.
     if not x.is_cuda:
         raise AssertionError(f"need a CUDA input, got {x.device}")
     check_current(x.get_device())
@@ -1044,6 +1089,8 @@ def _reduce(
     count = x.numel() // num_o
     from . import kernel_rowtile as rt
 
+    _check_out(out, math.prod(out_shape), out_dtypes[0])
+    flat_out = None if out is None or nouts != 1 else out.view(-1)
     red_pairs, kept_pairs = _ti_pairs(x, _probe(x, red_axes))
     index = getattr(trait, "has_index", False)
     rows = _ti_rows(x, red_axes, red_pairs, kept_pairs, any_order=not index)
@@ -1107,8 +1154,8 @@ def _reduce(
     if flat is not None or (math.prod(out_shape) == 1 and x.is_contiguous()):
         xa = x if flat is None else flat
         if nouts == 1:
-            out = reduce_all(trait, trait_key, xa, out_dtypes[0], order=order)
-            return (_as_shape(out, out_shape),)
+            res = reduce_all(trait, trait_key, xa, out_dtypes[0], order=order, out=out)
+            return (_as_shape(res, out_shape),)
         outs = reduce_all2(trait, trait_key, xa, out_dtypes, order=order)
         return tuple(_as_shape(o, out_shape) for o in outs)
     cc = _hw.caps(x.device).cc
@@ -1118,7 +1165,7 @@ def _reduce(
     if len(out_shape) > 0 and count < _INT32_LIMIT and num_o < _INT32_LIMIT:
         red_n = x.numel() // max(1, math.prod(out_shape))
         if rows is not None:
-            fast = _try_fast_row(trait, trait_key, rows, out_dtypes, nouts)
+            fast = _try_fast_row(trait, trait_key, rows, out_dtypes, nouts, flat_out)
             if fast is not None:
                 return tuple(_as_shape(o, out_shape) for o in fast)
         col_view = _physical_col_view(x, red_axes, red_pairs, kept_pairs, red_n, num_o)
@@ -1130,18 +1177,19 @@ def _reduce(
                 # inputs: 7.24x, 2.53x, and 1.49x of ATen at (65536, 256),
                 # (16384, 1024), and (4096, 4096).
                 if nouts == 1:
-                    fast = (
-                        ct.reduce_col_tile(trait, trait_key, col_view, out_dtypes[0]),
+                    res = ct.reduce_col_tile(
+                        trait, trait_key, col_view, out_dtypes[0], out=flat_out
                     )
+                    fast = (res,)
                 else:
                     fast = ct.reduce_col_tile_2out(
                         trait, trait_key, col_view, out_dtypes
                     )
             else:
                 fast = ct.reduce_batched_col_tile(
-                    trait, trait_key, col_view, out_dtypes, nouts
+                    trait, trait_key, col_view, out_dtypes, nouts, out=flat_out
                 )
-            return tuple(_as_shape(out, out_shape) for out in fast)
+            return tuple(_as_shape(o, out_shape) for o in fast)
 
     config = select_general_config(
         cc,
@@ -1181,6 +1229,7 @@ def _reduce(
             out_dtypes,
             nouts,
             block,
+            out=flat_out,
         )
         if split is not None:
             return tuple(_as_shape(o, out_shape) for o in split)
@@ -1188,7 +1237,10 @@ def _reduce(
     # Ineligible shapes keep the serial fold.
     nred = len(red_pairs)
     tree_ok = config.uniform_tree and tile.uniform_tree_ok(trait, count, block, nred)
-    outs = [torch.empty(out_shape, device=x.device, dtype=d) for d in out_dtypes]
+    if flat_out is None:
+        outs = [torch.empty(out_shape, device=x.device, dtype=d) for d in out_dtypes]
+    else:
+        outs = [flat_out.view(out_shape)]
     op = ReduceBlock(
         trait,
         count=count,
@@ -1213,8 +1265,9 @@ def reduce_dim(
     out_dtype: torch.dtype,
     *,
     order: Literal["unordered", "inner_tree"] | None = None,
+    out: torch.Tensor | None = None,
 ) -> torch.Tensor:
-    return _reduce(trait, trait_key, x, dims, [out_dtype], 1, order=order)[0]
+    return _reduce(trait, trait_key, x, dims, [out_dtype], 1, order=order, out=out)[0]
 
 
 def reduce_dim2(
@@ -1227,6 +1280,139 @@ def reduce_dim2(
     order: Literal["unordered", "inner_tree"] | None = None,
 ) -> tuple[torch.Tensor, ...]:
     return _reduce(trait, trait_key, x, dims, list(out_dtypes), 2, order=order)
+
+
+def _out_geometry(out: torch.Tensor | None) -> dict[str, Any]:
+    # A non-contiguous out decodes each output index row-major over its own dims, the
+    # order the kept pairs enumerate outputs in.
+    if out is None or out.is_contiguous():
+        return {}
+    # Size-1 dims add nothing to the decode (TensorIterator drops them from kept pairs).
+    pairs = [
+        (e, st) for e, st in zip(reversed(out.shape), reversed(out.stride())) if e != 1
+    ]
+    return {"out_pairs": pairs, "out_base": out.storage_offset()}
+
+
+def _out_operands(
+    outs: Sequence[torch.Tensor], out: torch.Tensor | None
+) -> list[torch.Tensor]:
+    if out is None or out.is_contiguous():
+        return _flat_outs(outs)
+    return [_flat(out)]
+
+
+def reduce_any(
+    trait: Any,
+    trait_key: str,
+    x: torch.Tensor,
+    dims: int | Sequence[int] | None,
+    out_dtype: torch.dtype,
+    *,
+    out: torch.Tensor | None = None,
+    load_dtype: torch.dtype | None = None,
+) -> torch.Tensor:
+    """Reduce `x` over `dims` (None for all) with the general-axis kernel, which reads
+    scalars at any alignment, stride, rank and extent, including empty reductions (the
+    trait's identity) and 0-d inputs. load_dtype rounds each element to that dtype before
+    it accumulates, as ATen casts the input for a dtype= request. `out`, if given, has
+    the reduced shape (no keepdim dims) at any strides without internal overlap and
+    receives the result, staged through a fresh tensor when it shares x's storage.
+    One-output, non-index traits only."""
+    if not x.is_cuda or x.is_neg():
+        raise AssertionError(
+            f"need a resolved CUDA input, got {x.device} {x.is_neg()=}"
+        )
+    # Reduced pairs are in storage order, so an index would be a storage offset.
+    if getattr(trait, "has_index", False):
+        raise AssertionError(f"reduce_any cannot return indices, got {type(trait)}")
+    check_current(x.get_device())
+    if x.dim() == 0:
+        x, dims = x.reshape(1), None
+    red_axes = (
+        set(range(x.dim()))
+        if dims is None
+        else {d % x.dim() for d in ([dims] if isinstance(dims, int) else dims)}
+    )
+    out_shape = [s for i, s in enumerate(x.shape) if i not in red_axes]
+    if out is None:
+        out = torch.empty(out_shape, device=x.device, dtype=out_dtype)
+    elif (list(out.shape), out.dtype, out.device) != (out_shape, out_dtype, x.device):
+        got = f"{out.shape} {out.dtype} on {out.device}"
+        raise AssertionError(
+            f"want out {out_shape} {out_dtype} on {x.device}, got {got}"
+        )
+    elif torch._debug_has_internal_overlap(out) == 1:
+        # TensorIterator would reduce over out's stride-0 dims too; callers decline.
+        raise AssertionError("out has elements that share memory")
+    elif torch._C._is_alias_of(out, x):
+        # Blocks could read inputs that other blocks have already overwritten, so reduce
+        # into a fresh tensor and copy, as if out were separate from x.
+        res = reduce_any(trait, trait_key, x, dims, out_dtype, load_dtype=load_dtype)
+        return out.copy_(res)
+    num_o = math.prod(out_shape)
+    if num_o == 0:
+        return out
+    count = x.numel() // num_o
+    from . import kernel_rowtile as rt
+
+    if count > 1 and rt.reduction_order() == "inner_tree":
+        rt.inner_tree_fallback("the catch-all kernel has no inner-tree order")
+    if count == 0:
+        # Nothing to read: every lane reads a dummy element and discards it (rb == 0).
+        x, red_pairs, kept_pairs = (
+            torch.empty(1, device=x.device, dtype=x.dtype),
+            [],
+            [],
+        )
+    else:
+        red_pairs, kept_pairs = _ti_pairs(x, _probe(x, red_axes))
+    cc, sm = _hw.caps(x.device).cc, _hw.caps(x.device).sm_count
+    config = select_general_config(
+        cc,
+        x.dtype,
+        count,
+        num_o,
+        red_pairs,
+        kept_pairs,
+        trait_type=type(trait),
+        nfields=trait.nfields,
+        nouts=1,
+        welford_outs=welford_outputs(trait),
+        acc_bits=max(dt.width for dt in trait.fdtypes),
+        alignment=_L.supported_alignment(x, tile.TRANSFER_ALIGNMENT),
+    )
+    if num_o < sm * _K0_ALL_GRID_MULT and count >= _SPLIT_MIN_COUNT:
+        split = _two_stage_general(
+            trait,
+            trait_key,
+            x,
+            red_pairs,
+            kept_pairs,
+            num_o,
+            count,
+            [out_dtype],
+            1,
+            config.block,
+            out=out,
+            load_round=load_dtype,
+        )
+        if split is not None:
+            return out
+    op = ReduceBlock(
+        trait,
+        count=count,
+        num_o=num_o,
+        red_pairs=red_pairs,
+        kept_pairs=kept_pairs,
+        in_base=cast(int, x.storage_offset()),
+        block=config.block,
+        load_round=load_dtype,
+        **_out_geometry(out),
+    )
+    key = ("reduce_any", trait_key, x.dtype, out_dtype) + op.cache_sig
+    _launch(op, key, [_flat(x)], _out_operands([out], out))
+    return out
 
 
 def _grid_size(L: int, block: int, sm_count: int, grid_mult: int = 4) -> int:
@@ -1242,8 +1428,9 @@ def reduce_all(
     out_dtype: torch.dtype,
     *,
     order: Literal["unordered", "inner_tree"] | None = None,
+    out: torch.Tensor | None = None,
 ) -> torch.Tensor:
-    return _reduce_all(trait, trait_key, x, [out_dtype], 1, order=order)[0]
+    return _reduce_all(trait, trait_key, x, [out_dtype], 1, order=order, out=out)[0]
 
 
 def reduce_all2(
@@ -1271,49 +1458,85 @@ def replay_reduce(
     x: torch.Tensor,
     dims: int | Sequence[int] | None,
     out_dtype: torch.dtype,
+    *,
+    catch_all: bool = False,
+    load_dtype: torch.dtype | None = None,
+    out: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """reduce_dim over `dims`, or reduce_all when None, replaying the launches of an
-    earlier call with the same metadata. x's device must be current. The trait is not
-    keyed: trait_key, with x.dtype and out_dtype, must determine every parameter of the
-    trait make_trait builds. Routing state read at call time is not keyed either
-    (_hw.caps, _BATCHED_COL_CCS, _ORDERED_COL_CCS, _INT32_LIMIT, the select_* policies
-    and _itree_arch, for example), so it must not change while replays are live.
-    Every route must also follow _L.LaunchRecord's replay contract. Inside an active
-    _L.recording it skips _REPLAYS and runs the full path, so the outer recording
-    captures the launches."""
+    earlier call with the same metadata; catch_all runs reduce_any with load_dtype
+    instead. `out`, if given, has the reduced shape and out_dtype and receives the
+    result: the kernels write it directly when it is contiguous (at any strides for the
+    catch-all) and shares no storage with x; otherwise, and for routes that do not
+    write it (the inner-tree order), the result is copied in. x's device must be
+    current. The trait is not keyed: trait_key, with x.dtype and out_dtype, must
+    determine every parameter of the trait make_trait builds. Routing state read at
+    call time is not keyed either (_hw.caps, _BATCHED_COL_CCS, _ORDERED_COL_CCS,
+    _INT32_LIMIT, the select_* policies and _itree_arch, for example), so it must not
+    change while replays are live. Every route must also follow _L.LaunchRecord's
+    replay contract. Inside an active _L.recording it skips _REPLAYS and runs the full
+    path, so the outer recording captures the launches."""
     if not x.is_cuda:
         raise AssertionError(f"need a CUDA input, got {x.device}")
+    if load_dtype is not None and not catch_all:
+        raise AssertionError("only the catch-all kernel rounds loads")
     # Warm replays skip _reduce's and _reduce_all's checks; without this one they would
     # launch on x's device's stream while another device is current.
     check_current(x.get_device())
     dims = [dims] if isinstance(dims, int) else (None if dims is None else list(dims))
+    if out is not None:
+        red = range(x.dim()) if dims is None else {d % max(x.dim(), 1) for d in dims}
+        want = ([s for i, s in enumerate(x.shape) if i not in red], out_dtype, x.device)
+        if (list(out.shape), out.dtype, out.device) != want:
+            got = f"{list(out.shape)} {out.dtype} on {out.device}"
+            msg = f"want out {want[0]} {out_dtype} on {x.device}, got {got}"
+            raise AssertionError(msg)
+        direct = catch_all or out.is_contiguous()
+        if not direct or torch._C._is_alias_of(out, x):
+            kw = {"catch_all": catch_all, "load_dtype": load_dtype}
+            res = replay_reduce(make_trait, trait_key, x, dims, out_dtype, **kw)
+            return out.copy_(res)
 
     def run() -> torch.Tensor:
         trait = make_trait()
+        if catch_all:
+            return reduce_any(
+                trait, trait_key, x, dims, out_dtype, load_dtype=load_dtype, out=out
+            )
         if dims is None:
-            return reduce_all(trait, trait_key, x, out_dtype)
-        return reduce_dim(trait, trait_key, x, dims, out_dtype)
+            return reduce_all(trait, trait_key, x, out_dtype, out=out)
+        return reduce_dim(trait, trait_key, x, dims, out_dtype, out=out)
+
+    def into_out(res: torch.Tensor) -> torch.Tensor:
+        if out is None:
+            return res
+        if res.untyped_storage()._cdata != out.untyped_storage()._cdata:
+            out.copy_(res)
+        return out
 
     if _L.recording_active():
-        return run()
-    dims_key = None if dims is None else tuple(sorted({d % x.dim() for d in dims}))
+        return into_out(run())
+    n = max(x.dim(), 1)
+    dims_key = None if dims is None else tuple(sorted({d % n for d in dims}))
     # Normalizes kernel_rowtile._inner_tree_env's values, which run() validates: unset,
     # "" and "0" all leave the inner-tree order off; strict mode keys apart.
     order = os.environ.get(_INNER_TREE_ENV, "")
+    align = tile.TRANSFER_ALIGNMENT
     key = (
-        (trait_key, out_dtype, dims_key)
-        + _L.LaunchRecord.input_key(x, tile.TRANSFER_ALIGNMENT)
+        (trait_key, out_dtype, dims_key, catch_all, load_dtype)
+        + _L.LaunchRecord.input_key(x, align)
         + ("" if order == "0" else order,)
+        + (() if out is None else _L.LaunchRecord.input_key(out, align))
     )
     replay = _REPLAYS.get(key, _UNRECORDED)
     if replay is None:
-        return run()
+        return into_out(run())
     if replay is not _UNRECORDED:
-        return replay(x)[0]
-    with _L.recording(x) as record:
-        out = run()
-    _REPLAYS[key] = record.finish([out])
-    return out
+        return into_out(replay(x, out)[0])
+    with _L.recording(x, out) as record:
+        res = run()
+    _REPLAYS[key] = record.finish([res])
+    return into_out(res)
 
 
 def _reduce_all(
@@ -1324,10 +1547,12 @@ def _reduce_all(
     nouts: int,
     *,
     order: Literal["unordered", "inner_tree"] | None = None,
+    out: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, ...]:
     # Noncontiguous inputs go back through _reduce, except index traits, which reduce a
     # contiguous copy so indices stay view-relative. The inner-tree order takes the row
     # tile; otherwise try the one-shot row kernel, fused cross-CTA split, then grid-striding.
+    # `out` is as for _reduce, with one element.
     if not x.is_cuda:
         raise AssertionError(f"reduce-all needs a CUDA input, got {x.device}")
     check_current(x.get_device())
@@ -1346,7 +1571,10 @@ def _reduce_all(
                 out_dtypes,
                 nouts,
                 order=requested,
+                out=out,
             )
+    _check_out(out, 1, out_dtypes[0])
+    out1 = None if out is None or nouts != 1 else out.view(1)
     L = x.numel()
     xf = x.reshape(-1)
     if L == 1 and xf.stride(0) != 1:
@@ -1382,12 +1610,15 @@ def _reduce_all(
             nouts=nouts,
             threads_per_row=None if cfg is None else cfg.threads_per_row,
             threads_per_block=None if cfg is None else cfg.threads_per_block,
+            out=out1,
         )
         return tuple(_as_shape(o, ()) for o in outs)
     from . import kernel_xcta as xc
 
     if nouts == 1:
-        res = xc.reduce_row_xcta(trait, trait_key, xf, out_dtypes[0], flatten=True)
+        res = xc.reduce_row_xcta(
+            trait, trait_key, xf, out_dtypes[0], flatten=True, out=out1
+        )
         res = None if res is None else (res,)
     else:
         res = xc.reduce_row_xcta_2out(trait, trait_key, xf, out_dtypes, flatten=True)
@@ -1410,7 +1641,10 @@ def _reduce_all(
         torch.empty(G, device=x.device, dtype=cute2torch[trait.fdtypes[f]])
         for f in range(trait.nfields)
     ]
-    outs = [torch.empty(1, device=x.device, dtype=d) for d in out_dtypes]
+    if out1 is None:
+        outs = [torch.empty(1, device=x.device, dtype=d) for d in out_dtypes]
+    else:
+        outs = [out1]
 
     # Stage 1 models G contiguous chunks as kept (G, chunk), reduced (chunk, 1);
     # flat_tail guards the last and chunk indices stay relative to the input view.

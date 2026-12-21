@@ -1137,22 +1137,17 @@ def reduce_col_tile(
     threads_per_block: int | None = None,
     npar: int | None = None,
     vec: int | None = None,
+    *,
+    out: torch.Tensor | None = None,
 ) -> torch.Tensor:
-    """Reduce dim 0 of unit-column-stride 2D x to (C,), splitting it npar ways.
-    Inner-tree policies, such as the B200 C = 4095 / 16 MiB anchor
-    (b200_ragged_c4095_ordered), hand off to the ordered inner-tree kernel instead when
-    it accepts the view."""
+    """Reduce dim 0 of unit-column-stride 2D x to (C,), splitting it npar ways, into
+    `out` (contiguous, C elements of out_dtype) if given. Inner-tree policies, such as
+    the B200 C = 4095 / 16 MiB anchor (b200_ragged_c4095_ordered), hand off to the
+    ordered inner-tree kernel instead when it accepts the view; it ignores `out`."""
     if x.dim() != 2:
         raise AssertionError(f"want 2D x, got {tuple(x.shape)}")
     return _reduce_col_tile(
-        trait,
-        trait_key,
-        x,
-        [out_dtype],
-        1,
-        threads_per_block,
-        npar,
-        vec,
+        trait, trait_key, x, [out_dtype], 1, threads_per_block, npar, vec, out
     )[0]
 
 
@@ -1169,14 +1164,7 @@ def reduce_col_tile_2out(
     if x.dim() != 2:
         raise AssertionError(f"want 2D x, got {tuple(x.shape)}")
     return _reduce_col_tile(
-        trait,
-        trait_key,
-        x,
-        out_dtypes,
-        2,
-        threads_per_block,
-        npar,
-        vec,
+        trait, trait_key, x, out_dtypes, 2, threads_per_block, npar, vec
     )
 
 
@@ -1189,12 +1177,15 @@ def reduce_batched_col_tile(
     threads_per_block: int | None = None,
     npar: int | None = None,
     vec: int | None = None,
+    *,
+    out: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, ...]:
-    """Reduce dim 1 of 3D x, batches packing their rows, to nouts (B, C) outputs."""
+    """Reduce dim 1 of 3D x, batches packing their rows, to nouts (B, C) outputs; `out`
+    is as for reduce_col_tile, with B * C elements, when nouts is 1."""
     if x.dim() != 3:
         raise AssertionError(f"want 3D x, got {tuple(x.shape)}")
     return _reduce_col_tile(
-        trait, trait_key, x, out_dtypes, nouts, threads_per_block, npar, vec
+        trait, trait_key, x, out_dtypes, nouts, threads_per_block, npar, vec, out
     )
 
 
@@ -1207,6 +1198,7 @@ def _reduce_col_tile(
     threads_per_block: int | None,
     npar: int | None,
     vec: int | None,
+    out: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, ...]:
     # Stage one compiles a row-major descriptor at a runtime row pitch; batches must pack
     # their rows so (B * R, C) addresses every row.
@@ -1267,11 +1259,14 @@ def _reduce_col_tile(
     threads_per_block, npar, vec = cfg.threads_per_block, cfg.npar, pitch_vec
     if rows.stride(0) % vec:
         raise ValueError(f"vec must divide the row pitch: {rows.stride(0)=} {vec=}")
-    outs = [
-        torch.empty(out_shape, device=x.device, dtype=dtype)
-        for dtype in out_dtypes[:nouts]
-    ]
-    kernel_outs = [out.reshape(-1) for out in outs]
+    if out is not None and nouts == 1:
+        outs = [out.view(out_shape)]
+    else:
+        outs = [
+            torch.empty(out_shape, device=x.device, dtype=dtype)
+            for dtype in out_dtypes[:nouts]
+        ]
+    kernel_outs = [o.reshape(-1) for o in outs]
     total = B * C
     nchunks = Int32(total // vec)
     batch_chunks = Int32(C // vec) if x.dim() == 3 else None
