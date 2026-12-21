@@ -507,6 +507,16 @@ class TestOptimRenewed(TestCase):
                     self.assertEqual(counter.count, 0)
                 self.assertEqual(params, params_ref)
 
+    def test_sgd_capturable_tensor_lr_add_param_group(self, device):
+        if _get_device_type(device) == "cpu":
+            self.skipTest("Test needs params on another device than a CPU lr")
+        lr = torch.tensor(0.1, device=device)
+        params = [torch.zeros(2, device=device, requires_grad=True) for _ in range(2)]
+        optimizer = SGD(params[:1], lr=lr, capturable=True)
+        with self.assertRaisesRegex(ValueError, "lr is on cpu and a param is on"):
+            optimizer.add_param_group({"params": params[1:], "lr": lr.cpu()})
+        self.assertEqual(len(optimizer.param_groups), 1)
+
     @parametrize("with_lrsched", [True, False])
     @optims(
         [o for o in optim_db if o.supports_sparse or o.only_supports_sparse_grads],
@@ -1580,12 +1590,22 @@ class TestOptimRenewed(TestCase):
             # load
             optim_input.kwargs[impl] = True
             lr = optim_input.kwargs.get("lr")
-            if impl == "capturable" and isinstance(lr, torch.Tensor):
+            sgd_capturable_tensor_lr = (
+                opt_name == "SGD"
+                and impl == "capturable"
+                and isinstance(lr, torch.Tensor)
+            )
+            if sgd_capturable_tensor_lr:
                 # SGD requires a capturable Tensor lr on the params' device
                 optim_input.kwargs["lr"] = lr.to(device)
             param_device = param.detach().clone().to(device=device)
             optimizer_device = optim_cls([param_device], **optim_input.kwargs)
             optimizer_device.load_state_dict(optim_state_dict_cpu)
+            if sgd_capturable_tensor_lr:
+                # load_state_dict moves the saved CPU lr to the params' device
+                self.assertEqual(
+                    optimizer_device.param_groups[0]["lr"].device, param_device.device
+                )
             optimizer_device.zero_grad()
             param_device.grad = torch.rand_like(param_device)
             optimizer_device.step()

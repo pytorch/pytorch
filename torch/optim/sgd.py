@@ -1,7 +1,7 @@
 # mypy: allow-untyped-defs
 r"""Implementation for Stochastic Gradient Descent optimizer."""
 
-from typing import cast
+from typing import Any, cast
 
 import torch
 from torch import Tensor
@@ -24,6 +24,21 @@ from .optimizer import (
 
 
 __all__ = ["SGD", "sgd"]
+
+
+def _check_capturable_lr(group: dict[str, Any]) -> None:
+    lr = group["lr"]
+    # A CPU lr is read on the host, so a captured step() would keep its value
+    # from capture time. fused ignores capturable.
+    if group["capturable"] and not group["fused"] and isinstance(lr, Tensor):
+        for p in group["params"]:
+            if p.device != lr.device:
+                raise ValueError(
+                    "If capturable=True, a Tensor lr must be on the same device as "
+                    f"the params, but lr is on {lr.device} and a param is on "
+                    f"{p.device}. A param group whose params span several devices "
+                    "cannot use a Tensor lr with capturable=True."
+                )
 
 
 class SGD(Optimizer):
@@ -77,17 +92,6 @@ class SGD(Optimizer):
             if foreach:
                 raise RuntimeError("`fused` and `foreach` cannot be `True` together.")
 
-        for group in self.param_groups:
-            lr = group["lr"]
-            # A CPU lr is read on the host, so a captured step() would keep its
-            # value from capture time. fused ignores capturable.
-            if group["capturable"] and not group["fused"] and isinstance(lr, Tensor):
-                if any(p.device != lr.device for p in group["params"]):
-                    raise ValueError(
-                        "If capturable=True, a Tensor lr must be on the same device "
-                        f"as the params, but lr is on {lr.device}."
-                    )
-
     def __setstate__(self, state):
         super().__setstate__(state)
         for group in self.param_groups:
@@ -97,6 +101,26 @@ class SGD(Optimizer):
             group.setdefault("capturable", False)
             group.setdefault("differentiable", False)
             group.setdefault("fused", False)
+            lr = group["lr"]
+            if (
+                group["capturable"]
+                and not group["fused"]
+                and isinstance(lr, Tensor)
+                and group["params"]
+            ):
+                # load_state_dict keeps the saved lr, which can be on another
+                # device, e.g. after torch.load(map_location="cpu").
+                group["lr"] = lr.to(group["params"][0].device)
+            _check_capturable_lr(group)
+
+    @torch._disable_dynamo
+    def add_param_group(self, param_group: dict[str, Any]) -> None:
+        super().add_param_group(param_group)
+        try:
+            _check_capturable_lr(self.param_groups[-1])
+        except ValueError:
+            self.param_groups.pop()
+            raise
 
     def _init_group(self, group, params, grads, momentum_buffer_list):
         has_sparse_grad = False
