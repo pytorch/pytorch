@@ -347,8 +347,10 @@ def create_flex_decoding_kernel(*args, out_dtype: torch.dtype, **kwargs):
     from ...heuristics.template.triton import FlexDecodeConfigContext
 
     context = FlexDecodeConfigContext(
-        head_dim=head_dim,
+        qk_head_dim=kernel_options["QK_HEAD_DIM_ROUNDED"],
+        v_head_dim=kernel_options["V_HEAD_DIM_ROUNDED"],
         dtype=dtype,
+        float32_precision=kernel_options["FLOAT32_PRECISION"],
         block_m=kernel_options.get("fwd_BLOCK_M", kernel_options["BLOCK_M"]),
         device=device,
     )

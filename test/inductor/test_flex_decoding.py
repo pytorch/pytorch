@@ -1865,6 +1865,7 @@ def forward(self, arg0_1, arg1_1, arg2_1, arg3_1, arg4_1):
     @skip_on_cpu
     @skip_on_xpu
     @unittest.skipIf(torch.version.hip, "ROCm keeps its own decode config")
+    @with_tf32_off
     @common_utils.parametrize(
         "q_seq_len,head_dim,dtype,block_n,num_warps",
         [
@@ -1948,9 +1949,16 @@ class TestGetSplitKDeviceRouting(common_utils.TestCase):
 
 
 class TestFlexDecodeDefaultConfig(common_utils.TestCase):
-    def refine(self, pool, head_dim, dtype, block_m):
+    def refine(
+        self, pool, dtype, block_m, qk_head_dim, v_head_dim=None, precision="ieee"
+    ):
         context = FlexDecodeConfigContext(
-            head_dim, dtype, block_m, torch.device("cuda")
+            qk_head_dim,
+            v_head_dim or qk_head_dim,
+            dtype,
+            repr(precision),
+            block_m,
+            torch.device("cuda"),
         )
         return CUDAConfigHeuristic().refine_flex_decode_configs(pool, context)
 
@@ -1960,29 +1968,34 @@ class TestFlexDecodeDefaultConfig(common_utils.TestCase):
                 return [FlexDecodeConfig(16, 1, 2)]
 
         pool = [FlexDecodeConfig(16, 1, 2)]
-        context = FlexDecodeConfigContext(64, torch.bfloat16, 16, torch.device("cuda"))
+        context = FlexDecodeConfigContext(
+            64, 64, torch.bfloat16, repr("ieee"), 16, torch.device("cuda")
+        )
         with V.set_choices_handler(Choices()):
             self.assertIs(V.choices.refine_flex_decode_configs(pool, context), pool)
 
     def test_stages_are_kept(self):
-        pool = [FlexDecodeConfig(16, 3, 2)]
-        config = self.refine(pool, 128, torch.bfloat16, 128)
+        config = self.refine([FlexDecodeConfig(16, 3, 2)], torch.bfloat16, 128, 128)
         self.assertEqual(config, [FlexDecodeConfig(64, 3, 8)])
 
     def test_fp32_takes_the_fewest_warps_that_hold_the_tile(self):
-        config = self.refine([FlexDecodeConfig(64, 1, 2)], 64, torch.float32, 16)
+        config = self.refine([FlexDecodeConfig(64, 1, 2)], torch.float32, 16, 64)
         self.assertEqual(config, [FlexDecodeConfig(32, 1, 2)])
 
     def test_wide_fp32_heads_need_more_warps(self):
-        config = self.refine([FlexDecodeConfig(64, 1, 2)], 256, torch.float32, 16)
+        config = self.refine([FlexDecodeConfig(64, 1, 2)], torch.float32, 16, 256)
         self.assertEqual(config, [FlexDecodeConfig(32, 1, 8)])
 
-    def test_head_dim_is_fitted_as_the_kernel_tiles_it(self):
-        # The kernel rounds the head dimension up to a power of two.
+    def test_tf32_fits_like_mma(self):
+        # TF32 dots run on mma, like bf16, with 4-byte operands.
         pool = [FlexDecodeConfig(64, 1, 2)]
-        for dtype in (torch.bfloat16, torch.float32):
-            config = self.refine(pool, 96, dtype, 16)
-            self.assertEqual(config, self.refine(pool, 128, dtype, 16))
+        config = self.refine(pool, torch.float32, 16, 64, precision="tf32")
+        self.assertEqual(config, [FlexDecodeConfig(64, 1, 2)])
+
+    def test_v_head_dim_sizes_the_accumulator(self):
+        pool = [FlexDecodeConfig(64, 1, 2)]
+        config = self.refine(pool, torch.bfloat16, 128, 64, v_head_dim=256)
+        self.assertEqual(config, self.refine(pool, torch.bfloat16, 128, 256))
 
 
 instantiate_device_type_tests(

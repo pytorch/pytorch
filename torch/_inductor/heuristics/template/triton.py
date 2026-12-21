@@ -721,8 +721,10 @@ class FlexAttentionConfigContext:
 class FlexDecodeConfigContext:
     """Facts the decode kernel's tile depends on, to refine its configs."""
 
-    head_dim: int
+    qk_head_dim: int
+    v_head_dim: int
     dtype: torch.dtype
+    float32_precision: str
     block_m: int
     device: torch.device
 
@@ -1828,7 +1830,7 @@ def _fma_block(rows: int, cols: int, threads: int) -> int:
     return min(4, 1 << (per_thread.bit_length() - 1) // 2)
 
 
-def _fit_fma_tile(block_m: int, head_dim: int) -> tuple[int, int]:
+def _fit_fma_tile(block_m: int, v_head_dim: int) -> tuple[int, int]:
     """
     fp32 dots run on FMA, and Triton keeps their operands in unswizzled shared memory:
     every thread holding a key's score reads that key's K row on wavefronts of its own,
@@ -1845,8 +1847,8 @@ def _fit_fma_tile(block_m: int, head_dim: int) -> tuple[int, int]:
         # The accumulator, and about half of the P rows and V columns the PV dot keeps
         # live across BLOCK_N; past 160, ptxas spills on sm80 through sm121.
         threads = 32 * num_warps
-        acc = block_m * head_dim // threads
-        side = _fma_block(block_m, head_dim, threads)
+        acc = block_m * v_head_dim // threads
+        side = _fma_block(block_m, v_head_dim, threads)
         return acc + (side + acc // side) * block_n / 2 <= 160
 
     tiles = [
@@ -1859,7 +1861,9 @@ def _fit_fma_tile(block_m: int, head_dim: int) -> tuple[int, int]:
     return -neg_block_n, num_warps
 
 
-def _fit_mma_tile(block_m: int, head_dim: int, itemsize: int) -> tuple[int, int]:
+def _fit_mma_tile(
+    block_m: int, qk_head_dim: int, v_head_dim: int, itemsize: int
+) -> tuple[int, int]:
     """
     mma splits each tile across threads: the fp32 accumulator and scores, P, and one K
     or V tile at a time. Take the largest BLOCK_N that fits at 8 warps, then the fewest
@@ -1869,8 +1873,10 @@ def _fit_mma_tile(block_m: int, head_dim: int, itemsize: int) -> tuple[int, int]
     def fits_registers(block_n: int, num_warps: int) -> bool:
         # Past 176, ptxas spills on sm80 through sm121; the rest of the 255 registers
         # hold addresses, indices and softmax state.
-        fp32_acc_and_scores = block_m * (head_dim + block_n)
-        p_and_kv_tiles = itemsize / 4 * (block_m + head_dim) * block_n
+        fp32_acc_and_scores = block_m * (v_head_dim + block_n)
+        p_and_kv_tiles = (
+            itemsize / 4 * (block_m + max(qk_head_dim, v_head_dim)) * block_n
+        )
         return (fp32_acc_and_scores + p_and_kv_tiles) / (num_warps * 32) <= 176
 
     block_n = 64
@@ -2142,11 +2148,14 @@ class CUDAConfigHeuristic(BaseConfigHeuristic):
         Decoding is bound by reading K and V, and spills to local memory compete with
         those reads, so BLOCK_N and num_warps keep the tile in registers.
         """
-        # The kernel tiles the head dimension rounded up to a power of two.
-        head_dim = next_power_of_2(context.head_dim)
-        if context.dtype == torch.float32:
-            return _fit_fma_tile(context.block_m, head_dim)
-        return _fit_mma_tile(context.block_m, head_dim, context.dtype.itemsize)
+        if context.dtype == torch.float32 and context.float32_precision == repr("ieee"):
+            return _fit_fma_tile(context.block_m, context.v_head_dim)
+        return _fit_mma_tile(
+            context.block_m,
+            context.qk_head_dim,
+            context.v_head_dim,
+            context.dtype.itemsize,
+        )
 
 
 class ROCmConfigHeuristic(BaseConfigHeuristic):
