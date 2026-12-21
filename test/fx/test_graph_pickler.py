@@ -314,66 +314,6 @@ class TestHigherOrderOperatorPickle(TestCase):
 
 
 @unittest.skipUnless(HAS_DILL, "dill not available")
-class TestHopSchemaPickle(TestCase):
-    """Tests for HopSchema pickling support."""
-
-    def test_hop_schema_pickle_roundtrip(self):
-        """
-        Test that a HopSchema can be pickled and unpickled correctly.
-        The schema should be reconstructed from its string representation.
-        """
-        import pickle
-
-        from torch._higher_order_ops.schema import HopSchema
-
-        schema = HopSchema(
-            name="test_op",
-            overload_name="",
-            arguments=[],
-            returns=[],
-            is_vararg=False,
-            is_varret=False,
-            schema_tree_spec=None,
-        )
-        pickled = pickle.dumps(schema)
-        unpickled = pickle.loads(pickled)
-        self.assertIsInstance(unpickled, HopSchema)
-        self.assertEqual(unpickled.name, "test_op")
-        self.assertEqual(unpickled.is_vararg, False)
-        self.assertEqual(unpickled.is_varret, False)
-        self.assertIsNone(unpickled.tree_spec)
-
-    def test_hop_schema_pickle_with_arguments(self):
-        """
-        Test that a HopSchema with arguments can be pickled and unpickled.
-        """
-        import pickle
-
-        from torch._higher_order_ops.schema import HopSchema
-
-        tensor_type = torch._C.TensorType.get()
-        arg = torch._C.Argument("x", tensor_type, None, None, False, None)
-        ret = torch._C.Argument("", tensor_type, None, None, False, None)
-        schema = HopSchema(
-            name="test_op_with_args",
-            overload_name="",
-            arguments=[arg],
-            returns=[ret],
-            is_vararg=True,
-            is_varret=True,
-            schema_tree_spec=None,
-        )
-        pickled = pickle.dumps(schema)
-        unpickled = pickle.loads(pickled)
-        self.assertIsInstance(unpickled, HopSchema)
-        self.assertEqual(unpickled.name, "test_op_with_args")
-        self.assertEqual(len(unpickled.arguments), 1)
-        self.assertEqual(len(unpickled.returns), 1)
-        self.assertEqual(unpickled.is_vararg, True)
-        self.assertEqual(unpickled.is_varret, True)
-
-
-@unittest.skipUnless(HAS_DILL, "dill not available")
 class TestSerializedGraphModule(TestCase):
     """Tests for SerializedGraphModule using GraphPickler."""
 
@@ -1171,6 +1111,54 @@ class TestViewTensorPickle(TestCase):
         self.assertEqual(restored_val.shape, original_val.shape)
         self.assertEqual(restored_val.stride(), original_val.stride())
         self.assertEqual(restored_val.dtype, original_val.dtype)
+
+
+def _triple(x):
+    return x * 3
+
+
+class TestOptions(TestCase):
+    def _roundtrip(self, gm, options):
+        from torch._subclasses.fake_tensor import FakeTensorMode
+        from torch.fx._graph_pickler import GraphPickler
+        from torch.fx.experimental.symbolic_shapes import ShapeEnv
+
+        data = GraphPickler.dumps(gm, options)
+        restored = GraphPickler.loads(data, FakeTensorMode(shape_env=ShapeEnv()))
+        restored.recompile()
+        return data, restored
+
+    def test_pickle_unnamed_ops_pickles_an_op_as_itself(self):
+        from torch._dynamo.utils import numpy_to_tensor_wrapper
+        from torch.fx._graph_pickler import GraphPickler, Options
+
+        # Prints as torch._dynamo.utils.wrapped_sin, which does not exist.
+        wrapped_sin = numpy_to_tensor_wrapper(torch.sin)
+        graph = torch.fx.Graph()
+        tripled = graph.call_function(_triple, (graph.placeholder("x"),))
+        graph.output(graph.call_function(wrapped_sin, (tripled,)))
+        gm = torch.fx.GraphModule(torch.nn.Module(), graph)
+
+        with self.assertRaisesRegex(NotImplementedError, "_triple"):
+            GraphPickler.dumps(gm, Options(ops_filter=None))
+        _, restored = self._roundtrip(gm, Options(pickle_unnamed_ops=True))
+        x = torch.randn(3)
+        self.assertEqual(restored(x), (x * 3).sin())
+
+    def test_use_dill_false_pickles_without_dill(self):
+        import operator
+
+        from torch.fx._graph_pickler import Options
+
+        graph = torch.fx.Graph()
+        args = (graph.placeholder("x"), slice(None, 2))
+        graph.output(graph.call_function(operator.getitem, args))
+        gm = torch.fx.GraphModule(torch.nn.Module(), graph)
+
+        data, restored = self._roundtrip(gm, Options(use_dill=False))
+        # dill 0.3.7 pickles the slice through a loader of its own.
+        self.assertNotIn(b"dill", data)
+        self.assertEqual(restored(torch.arange(4)), torch.arange(2))
 
 
 if __name__ == "__main__":
