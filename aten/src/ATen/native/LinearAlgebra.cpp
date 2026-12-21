@@ -2630,8 +2630,10 @@ Tensor compute_T18_scale_square(
   // do the matrix multiplication by range.
   // With above example, `sorted_s` is [0, 1, 1, 4], we also will need the index
   // info, so we can use it to compose the result back.
-  // Sanitize only the squaring counts, not the exponents used to scale a.
-  // This preserves NaN propagation while avoiding non-finite-to-integer casts.
+
+  // Sanitize only the squaring counts, not `s` used to scale `a`: keeping `s`
+  // preserves NaN inputs and turns infinite inputs into NaN via `inf * 0` in
+  // `a_scaled`, while avoiding non-finite-to-integer casts.
   const auto s_for_squaring = s.nan_to_num(0.0, 0.0, 0.0);
   auto [sorted_s, sorted_s_inds] = at::sort(s_for_squaring, /*dim=*/0);
   sorted_s = sorted_s.to(at::kLong);

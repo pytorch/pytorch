@@ -7846,6 +7846,7 @@ class TestLinalgDevice(_TestLinalgMixin, TestCase):
         x[nonfinite_index, 0, 0] = value
         actual = torch.linalg.matrix_exp(x)
         if matrix_size == 1:
+            # 1x1 uses the elementwise exp() fast path; 2x2 exercises scale-and-square.
             expected = x.exp()
         else:
             self.assertEqual(actual.shape, x.shape)
