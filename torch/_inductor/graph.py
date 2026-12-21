@@ -327,6 +327,9 @@ def mark_nodes_dislike_padding(
 
         op = _get_overload_packet(cur)
         if not op:
+            # e.g. a lowering-pattern replacement node standing in for an output
+            if not config.pad_outputs and cur in extended_user_visible_nodes:
+                cur.meta["dislike_padding"] = True
             continue
         if op in ops_dislike_padding:
             cur.meta["dislike_padding"] = True
@@ -566,6 +569,9 @@ class GraphLowering(torch.fx.Interpreter):
 
         self.current_node: torch.fx.Node = None  # type: ignore[assignment]
         self.lists: dict[str, list[str]] = {}
+        # Operation names of the slice writers of each ConcatKernel, for
+        # Scheduler.horizontally_fuse_concat_slices.
+        self.concat_slice_groups: list[list[str]] = []
         self.mutated_inputs: OrderedSet[str] = OrderedSet()
         self.mutated_input_idxs: list[int] = []
         self.name_to_buffer: dict[str, ir.Buffer] = {}
