@@ -24,6 +24,7 @@
 #include <optional>
 #include <set>
 #include <string>
+#include <system_error>
 #include <tuple>
 #include <vector>
 
@@ -54,7 +55,12 @@
 #include "TestUtils.h"
 #include "ThreadUtil.h"
 #include "TraceSpan.h"
+#include "include/Config.h"
 #include "output_perfetto.h"
+#include "src/ActivityLoggerFactory.h"
+#include "src/ActivityProfilerController.h"
+#include "src/ActivityTrace.h"
+#include "src/output_membuf.h"
 
 using namespace KINETO_NAMESPACE;
 using namespace libkineto::test;
@@ -447,7 +453,134 @@ std::optional<uint64_t> findExtensionVarint(
   return std::nullopt;
 }
 
+struct GenericGpuDescriptor {
+  bool present{false};
+  std::optional<int32_t> gpuId;
+  std::optional<uint64_t> hwQueueIid;
+  std::optional<uint64_t> logicalQueueId;
+};
+
+GenericGpuDescriptor decodeGenericGpuDescriptor(
+    const protozero::ConstBytes& trackDescriptor) {
+  GenericGpuDescriptor result;
+  protozero::ProtoDecoder descriptor(
+      trackDescriptor.data, trackDescriptor.size);
+  for (auto field = descriptor.ReadField(); field.valid();
+       field = descriptor.ReadField()) {
+    if (field.id() !=
+        perfetto::protos::pbzero::GpuTrackDescriptorExtension::
+            kGpuTrackFieldNumber) {
+      continue;
+    }
+    result.present = true;
+    const auto gpuBytes = field.as_bytes();
+    perfetto::protos::pbzero::GpuTrackDescriptor_Decoder gpu(
+        gpuBytes.data, gpuBytes.size);
+    if (gpu.has_gpu_id()) {
+      result.gpuId = gpu.gpu_id();
+    }
+    if (gpu.has_hw_queue_iid()) {
+      result.hwQueueIid = gpu.hw_queue_iid();
+    }
+    if (gpu.has_logical_queue_id()) {
+      result.logicalQueueId = gpu.logical_queue_id();
+    }
+    break;
+  }
+  return result;
+}
+
 } // namespace
+
+TEST(OutputPerfettoTest, EmitsDistributedRankAsTrackDimension) {
+  const auto traceFile =
+      createTempTraceFile("PerfettoTraceLoggerTest.rank_dimension.", "");
+  const std::string& outputPath = traceFile.path();
+  const int32_t pid = processId();
+
+  {
+    PerfettoTraceLogger logger(/*packet_compression_enabled=*/false);
+    ASSERT_TRUE(logger.initializeOutputStream(outputPath));
+    logger.handleTraceStart(
+        {{"distributedInfo", R"({"rank":3,"world_size":8})"}}, "");
+    logger.handleDeviceInfo(libkineto::DeviceInfo{
+        /*id=*/pid,
+        /*sortIndex=*/0,
+        /*name=*/"python3",
+        /*label=*/""});
+
+    libkineto::GenericTraceActivity activity;
+    activity.startTime = 1000;
+    activity.endTime = 2000;
+    activity.activityType = libkineto::ActivityType::CPU_OP;
+    activity.activityName = "kineto_test_op";
+    activity.device = pid;
+    activity.resource = 42;
+    activity.threadId = 100;
+    logger.handleActivity(activity);
+
+    libkineto::GenericTraceActivity kernel;
+    kernel.startTime = 1100;
+    kernel.endTime = 1500;
+    kernel.activityType = libkineto::ActivityType::CONCURRENT_KERNEL;
+    kernel.activityName = "matmul";
+    kernel.device = 0;
+    kernel.resource = 7;
+    kernel.addMetadata(libkineto::CudaMetadataFields::kDevice, int64_t{0});
+    kernel.addMetadata(libkineto::CudaMetadataFields::kStream, int64_t{7});
+    logger.handleActivity(kernel);
+    logger.finalizeTrace();
+  }
+
+  bool foundProcess = false;
+  bool foundGpuRoot = false;
+  forEachTracePacket(outputPath, [&](const protozero::ConstBytes& pktBytes) {
+    perfetto::protos::pbzero::TracePacket_Decoder packet(
+        pktBytes.data, pktBytes.size);
+    if (!packet.has_track_descriptor()) {
+      return;
+    }
+    const auto tdBlob = packet.track_descriptor();
+    perfetto::protos::pbzero::TrackDescriptor_Decoder track(tdBlob);
+    if (track.has_process()) {
+      perfetto::protos::pbzero::ProcessDescriptor_Decoder process(
+          track.process());
+      ASSERT_TRUE(process.has_process_name());
+      EXPECT_EQ(process.process_name().ToStdString(), "python3");
+      EXPECT_FALSE(process.has_process_labels());
+      auto dims = track.dimensions();
+      ASSERT_TRUE(dims);
+      perfetto::protos::pbzero::TrackDimension_Decoder dim(*dims);
+      ASSERT_TRUE(dim.has_name());
+      EXPECT_EQ(dim.name().ToStdString(), "rank");
+      ASSERT_TRUE(dim.has_int_value());
+      EXPECT_EQ(dim.int_value(), 3);
+      ++dims;
+      EXPECT_FALSE(dims);
+      foundProcess = true;
+      return;
+    }
+
+    const auto gpu = decodeGenericGpuDescriptor(tdBlob);
+    if (!track.has_parent_uuid() && gpu.gpuId && *gpu.gpuId == 0) {
+      auto dims = track.dimensions();
+      ASSERT_TRUE(dims);
+      perfetto::protos::pbzero::TrackDimension_Decoder dim(*dims);
+      ASSERT_TRUE(dim.has_name());
+      EXPECT_EQ(dim.name().ToStdString(), "rank");
+      ASSERT_TRUE(dim.has_int_value());
+      EXPECT_EQ(dim.int_value(), 3);
+      ++dims;
+      EXPECT_FALSE(dims);
+      foundGpuRoot = true;
+    }
+  });
+
+  EXPECT_TRUE(foundProcess)
+      << "process descriptor with distributed rank not found";
+  EXPECT_TRUE(foundGpuRoot)
+      << "top-level GPU track descriptor with distributed rank not found";
+}
 
 TEST(OutputPerfettoTest, DevicePropertiesFillGpuIdentity) {
   // A device name that names no vendor resolves to no graphics API, so
@@ -687,6 +820,755 @@ TEST(OutputPerfettoTest, DevicePropertiesDeriveNvidiaAndAmdIdentity) {
   }
 }
 
+TEST(OutputPerfettoTest, EmitsGpuRenderStageAndHostCorrelation) {
+  // Drive a single CONCURRENT_KERNEL (→ structured GpuRenderStageEvent)
+  // and a CUDA_RUNTIME launch sharing the same correlation_id (→
+  // GpuTrackEvent extension on the host TrackEvent with
+  // gpu_correlation.render_stage_submission_event_ids matching the
+  // kernel's event_id). Asserts the ac2g linking shape end-to-end:
+  //   - exactly one packet carries gpu_render_stage_event(event_id=X)
+  //   - at least one TrackEvent packet carries the GpuCorrelation
+  //     extension (field 3000) with X in the submission ids and the
+  //     GpuApi extension (field 3001) set to CUDA.
+  const auto traceFile =
+      createTempTraceFile("PerfettoTraceLoggerTest.gpu_flow.", /*suffix=*/"");
+  const std::string& outputPath = traceFile.path();
+
+  constexpr int64_t kCorrelationId = 42;
+  constexpr int32_t kGpuDevice = 0;
+  constexpr int32_t kGpuStream = 7;
+  const int32_t kCpuPid = processId();
+  constexpr int32_t kCpuTid = 100;
+
+  {
+    PerfettoTraceLogger logger(/*packet_compression_enabled=*/false);
+    ASSERT_TRUE(logger.initializeOutputStream(outputPath));
+
+    // Drive `handleTraceStart` with a CUDA-shaped deviceProperties
+    // JSON so `graphicsContextApi_` resolves to CUDA from the
+    // "NVIDIA" name match. Both surfaces (InternedGraphicsContext +
+    // per-event gpu_api) read from this — without it both would
+    // emit UNDEFINED.
+    const std::string deviceProps =
+        R"({"id": 0, "name": "NVIDIA GeForce RTX 3090"})";
+    logger.handleTraceStart(/*metadata=*/{}, deviceProps);
+
+    libkineto::ResourceInfo cpuThread{
+        /*id=*/kCpuTid,
+        /*sortIndex=*/0,
+        /*deviceId=*/kCpuPid,
+        /*name=*/"cpu_thread"};
+    logger.handleResourceInfo(cpuThread);
+
+    // GPU kernel — emitGpuRenderStage path.
+    libkineto::GenericTraceActivity kernel;
+    kernel.startTime = 2000;
+    kernel.endTime = 2500;
+    kernel.activityType = libkineto::ActivityType::CONCURRENT_KERNEL;
+    kernel.activityName = "test_kernel";
+    kernel.device = kGpuDevice;
+    kernel.resource = kGpuStream;
+    kernel.id = kCorrelationId;
+    kernel.addMetadata(
+        libkineto::CudaMetadataFields::kStream,
+        static_cast<int64_t>(kGpuStream));
+    kernel.addMetadata(
+        libkineto::CudaMetadataFields::kDevice,
+        static_cast<int64_t>(kGpuDevice));
+
+    // CPU-side CUDA runtime launch — emitBeginEvent path with the
+    // GpuTrackEvent extension. linkedActivity surfaces the typed
+    // external_id field on the KinetoActivity extension.
+    libkineto::GenericTraceActivity launch;
+    launch.startTime = 1000;
+    launch.endTime = 1100;
+    launch.activityType = libkineto::ActivityType::CUDA_RUNTIME;
+    launch.activityName = "cudaLaunchKernel";
+    launch.device = kCpuPid;
+    launch.resource = kCpuTid;
+    launch.threadId = kCpuTid;
+    launch.id = kCorrelationId;
+    launch.linked = &kernel;
+
+    // Order matters slightly: the runtime fires first (CPU-side
+    // launch), then the GPU kernel completes.
+    logger.handleActivity(launch);
+    logger.handleActivity(kernel);
+    logger.finalizeTrace();
+  }
+
+  // Collect every gpu_render_stage_event and every TrackEvent
+  // packet's raw bytes for inspection.
+  int kernelStageCount = 0;
+  bool foundKernelEvent = false;
+  uint64_t observedHwQueueIid = 0;
+  bool foundHostCorrelation = false;
+  bool foundCudaApi = false;
+  bool foundNamedGpuRoot = false;
+  bool foundChannelsGroup = false;
+  std::set<uint64_t> boundHardwareQueues;
+  std::set<uint64_t> boundLogicalQueues;
+  std::optional<uint64_t> eventLogicalQueue;
+  forEachTracePacket(outputPath, [&](const protozero::ConstBytes& pktBytes) {
+    perfetto::protos::pbzero::TracePacket_Decoder pkt(
+        pktBytes.data, pktBytes.size);
+    if (pkt.has_track_descriptor()) {
+      auto blob = pkt.track_descriptor();
+      perfetto::protos::pbzero::TrackDescriptor_Decoder descriptor(
+          blob.data, blob.size);
+      const auto generic = decodeGenericGpuDescriptor(blob);
+      if (generic.present && descriptor.has_name()) {
+        const std::string descriptorName = descriptor.name().ToStdString();
+        foundNamedGpuRoot |= descriptorName == "NVIDIA GeForce RTX 3090" &&
+            generic.gpuId == kGpuDevice;
+        foundChannelsGroup |= descriptorName == "Channels";
+      }
+      if (generic.hwQueueIid) {
+        boundHardwareQueues.insert(*generic.hwQueueIid);
+      }
+      if (generic.logicalQueueId) {
+        boundLogicalQueues.insert(*generic.logicalQueueId);
+      }
+    }
+    if (pkt.has_gpu_render_stage_event()) {
+      auto blob = pkt.gpu_render_stage_event();
+      perfetto::protos::pbzero::GpuRenderStageEvent_Decoder ev(
+          blob.data, blob.size);
+      // Kernel stage uses stage_iid = kGpuKernelStageIid (= 1 in the
+      // producer). Filter to kernel events only — memcpy / memset
+      // would use 2 / 3.
+      if (ev.stage_iid() == 1) {
+        ++kernelStageCount;
+        if (ev.event_id() == static_cast<uint64_t>(kCorrelationId)) {
+          foundKernelEvent = true;
+          EXPECT_EQ(ev.gpu_id(), kGpuDevice);
+          EXPECT_EQ(ev.duration(), 500u);
+          EXPECT_TRUE(ev.has_kernel_iid());
+          EXPECT_TRUE(ev.has_hw_queue_iid());
+          EXPECT_TRUE(ev.has_logical_queue_id());
+          EXPECT_EQ(ev.logical_queue_id(), static_cast<uint64_t>(kGpuStream));
+          observedHwQueueIid = ev.hw_queue_iid();
+          eventLogicalQueue = ev.logical_queue_id();
+        }
+      }
+    }
+    if (pkt.has_track_event()) {
+      auto teBlob = pkt.track_event();
+      // gpu_correlation lives at extension field 3000 (above
+      // TrackEvent_Decoder's MAX_FIELD_ID), so reach for it via raw
+      // field iteration.
+      auto gpuCorrBlob = findExtensionField(teBlob, /*fieldId=*/3000);
+      if (gpuCorrBlob.size > 0) {
+        // GpuCorrelation.render_stage_submission_event_ids = field 1
+        // (repeated uint64). Iterate raw fields and look for our
+        // correlation id.
+        protozero::ProtoDecoder dec(gpuCorrBlob.data, gpuCorrBlob.size);
+        for (auto f = dec.ReadField(); f.valid(); f = dec.ReadField()) {
+          if (f.id() == 1 &&
+              f.as_uint64() == static_cast<uint64_t>(kCorrelationId)) {
+            foundHostCorrelation = true;
+          }
+        }
+      }
+      auto gpuApi = findExtensionVarint(teBlob, /*fieldId=*/3001);
+      if (gpuApi.has_value() && *gpuApi == 4 /* GPU_API_CUDA */) {
+        foundCudaApi = true;
+      }
+    }
+  });
+
+  EXPECT_EQ(kernelStageCount, 1)
+      << "expected exactly one kernel-stage gpu_render_stage_event";
+  EXPECT_TRUE(foundKernelEvent)
+      << "kernel-stage event with event_id=" << kCorrelationId
+      << " not found in trace";
+  EXPECT_GT(observedHwQueueIid, 0u)
+      << "kernel hw_queue_iid should be derived from the stream/channel "
+      << "(allocated by getOrCreateHwQueueIid, starting past the fixed "
+      << "stage iids 1-5)";
+  EXPECT_TRUE(foundHostCorrelation)
+      << "host TrackEvent missing GpuCorrelation extension (field 3000) "
+      << "with render_stage_submission_event_ids=" << kCorrelationId;
+  EXPECT_TRUE(foundCudaApi)
+      << "host TrackEvent missing GpuApi=CUDA extension (field 3001)";
+  EXPECT_TRUE(foundNamedGpuRoot)
+      << "missing generic GPU placement anchor named from GpuInfo";
+  EXPECT_TRUE(foundChannelsGroup) << "missing generic Channels group";
+  EXPECT_TRUE(boundHardwareQueues.contains(observedHwQueueIid))
+      << "hardware descriptor must bind the render event's hw_queue_iid";
+  ASSERT_TRUE(eventLogicalQueue.has_value())
+      << "render event missing logical_queue_id";
+  EXPECT_GT(*eventLogicalQueue, 0u);
+  EXPECT_TRUE(boundLogicalQueues.contains(*eventLogicalQueue))
+      << "logical descriptor must bind the render event's logical queue";
+}
+
+TEST(OutputPerfettoTest, MultiGpuLogicalQueuesAndNamesAreDistinct) {
+  const auto traceFile = createTempTraceFile(
+      "PerfettoTraceLoggerTest.multi_gpu_generic.", /*suffix=*/"");
+  const std::string& outputPath = traceFile.path();
+
+  {
+    PerfettoTraceLogger logger(/*packet_compression_enabled=*/false);
+    ASSERT_TRUE(logger.initializeOutputStream(outputPath));
+    logger.handleTraceStart(
+        /*metadata=*/{},
+        R"({"id": 0, "name": "NVIDIA H100"},)"
+        R"({"id": 1, "name": "NVIDIA H100"})");
+
+    for (int32_t device = 0; device < 2; ++device) {
+      libkineto::GenericTraceActivity kernel;
+      kernel.startTime = 1000 + device * 1000;
+      kernel.endTime = kernel.startTime + 500;
+      kernel.activityType = libkineto::ActivityType::CONCURRENT_KERNEL;
+      kernel.activityName = "kernel";
+      kernel.device = device;
+      kernel.resource = 7;
+      kernel.id = device + 1;
+      kernel.addMetadata(
+          libkineto::CudaMetadataFields::kDevice, int64_t{device});
+      kernel.addMetadata(libkineto::CudaMetadataFields::kStream, int64_t{7});
+      kernel.addMetadata(libkineto::CudaMetadataFields::kChannel, uint64_t{2});
+      logger.handleActivity(kernel);
+    }
+    logger.finalizeTrace();
+  }
+
+  std::map<int32_t, uint64_t> logicalQueueByGpu;
+  std::map<int32_t, uint64_t> hwQueueByGpu;
+  std::set<std::string> gpuRootNames;
+  forEachTracePacket(outputPath, [&](const protozero::ConstBytes& pktBytes) {
+    perfetto::protos::pbzero::TracePacket_Decoder pkt(
+        pktBytes.data, pktBytes.size);
+    if (pkt.has_gpu_render_stage_event()) {
+      const auto blob = pkt.gpu_render_stage_event();
+      perfetto::protos::pbzero::GpuRenderStageEvent_Decoder event(
+          blob.data, blob.size);
+      if (event.has_hw_queue_iid()) {
+        hwQueueByGpu[event.gpu_id()] = event.hw_queue_iid();
+      }
+      if (event.has_logical_queue_id()) {
+        logicalQueueByGpu[event.gpu_id()] = event.logical_queue_id();
+      }
+    }
+    if (pkt.has_track_descriptor()) {
+      const auto blob = pkt.track_descriptor();
+      const auto generic = decodeGenericGpuDescriptor(blob);
+      if (generic.gpuId && !generic.hwQueueIid && !generic.logicalQueueId) {
+        perfetto::protos::pbzero::TrackDescriptor_Decoder descriptor(
+            blob.data, blob.size);
+        if (descriptor.has_name() && !descriptor.has_parent_uuid()) {
+          gpuRootNames.insert(descriptor.name().ToStdString());
+        }
+      }
+    }
+  });
+
+  ASSERT_EQ(logicalQueueByGpu.size(), 2u);
+  EXPECT_NE(logicalQueueByGpu.at(0), logicalQueueByGpu.at(1));
+  ASSERT_EQ(hwQueueByGpu.size(), 2u);
+  EXPECT_NE(hwQueueByGpu.at(0), hwQueueByGpu.at(1))
+      << "same channel ID on different GPUs must bind distinct hw_queue_iid";
+  EXPECT_TRUE(gpuRootNames.contains("NVIDIA H100 #1"));
+  EXPECT_TRUE(gpuRootNames.contains("NVIDIA H100 #2"));
+}
+
+TEST(OutputPerfettoTest, GenericQueueIdentitiesDoNotDependOnOrder) {
+  const auto fileA =
+      createTempTraceFile("PerfettoTraceLoggerTest.queue_order_a.", "");
+  const auto fileB =
+      createTempTraceFile("PerfettoTraceLoggerTest.queue_order_b.", "");
+
+  auto emit = [](const std::string& path, bool reverse) {
+    PerfettoTraceLogger logger(/*packet_compression_enabled=*/false);
+    EXPECT_TRUE(logger.initializeOutputStream(path));
+    logger.handleTraceStart(
+        /*metadata=*/{}, R"({"id": 0, "name": "NVIDIA H100"})");
+    const std::array<int32_t, 2> forward{7, 9};
+    const std::array<int32_t, 2> backward{9, 7};
+    const auto& streams = reverse ? backward : forward;
+    for (int32_t stream : streams) {
+      libkineto::GenericTraceActivity copy;
+      copy.startTime = 1000 + stream;
+      copy.endTime = 1500 + stream;
+      copy.activityType = libkineto::ActivityType::GPU_MEMCPY;
+      copy.activityName = "copy";
+      copy.device = 0;
+      copy.resource = stream;
+      copy.id = stream;
+      copy.addMetadata(libkineto::CudaMetadataFields::kDevice, int64_t{0});
+      copy.addMetadata(libkineto::CudaMetadataFields::kStream, int64_t{stream});
+      logger.handleActivity(copy);
+    }
+    logger.finalizeTrace();
+  };
+  emit(fileA.path(), /*reverse=*/false);
+  emit(fileB.path(), /*reverse=*/true);
+
+  struct QueueIdentities {
+    struct HardwareBinding {
+      uint64_t trackUuid;
+      uint64_t hwQueueIid;
+    };
+    std::map<std::string, HardwareBinding> hardwareBinding;
+    std::map<std::string, uint64_t> logicalQueueId;
+  };
+  auto identities = [](const std::string& path) {
+    QueueIdentities result;
+    forEachTracePacket(path, [&](const protozero::ConstBytes& pktBytes) {
+      perfetto::protos::pbzero::TracePacket_Decoder pkt(
+          pktBytes.data, pktBytes.size);
+      if (!pkt.has_track_descriptor()) {
+        return;
+      }
+      const auto blob = pkt.track_descriptor();
+      perfetto::protos::pbzero::TrackDescriptor_Decoder descriptor(
+          blob.data, blob.size);
+      if (!descriptor.has_name()) {
+        return;
+      }
+      const auto generic = decodeGenericGpuDescriptor(blob);
+      const std::string name = descriptor.name().ToStdString();
+      if (generic.hwQueueIid) {
+        result.hardwareBinding[name] = {descriptor.uuid(), *generic.hwQueueIid};
+      }
+      if (generic.logicalQueueId) {
+        result.logicalQueueId[name] = *generic.logicalQueueId;
+      }
+    });
+    return result;
+  };
+
+  const auto a = identities(fileA.path());
+  const auto b = identities(fileB.path());
+  ASSERT_EQ(a.hardwareBinding.size(), 2u);
+  ASSERT_EQ(b.hardwareBinding.size(), 2u);
+  EXPECT_EQ(a.logicalQueueId, b.logicalQueueId);
+  EXPECT_EQ(a.logicalQueueId.size(), 2u);
+
+  // Reversing first-seen order changes each queue's sequence-local IID. The
+  // source descriptor UUID must therefore change with it; otherwise merging
+  // the traces reserves one UUID with two incompatible hw_queue_iid values.
+  for (const auto& [name, bindingA] : a.hardwareBinding) {
+    const auto& bindingB = b.hardwareBinding.at(name);
+    EXPECT_NE(bindingA.hwQueueIid, bindingB.hwQueueIid);
+    EXPECT_NE(bindingA.trackUuid, bindingB.trackUuid);
+  }
+
+  std::map<uint64_t, std::set<uint64_t>> bindingsByUuid;
+  for (const auto* queues : {&a, &b}) {
+    for (const auto& [_, binding] : queues->hardwareBinding) {
+      bindingsByUuid[binding.trackUuid].insert(binding.hwQueueIid);
+    }
+  }
+  for (const auto& [uuid, bindings] : bindingsByUuid) {
+    EXPECT_EQ(bindings.size(), 1u)
+        << "track UUID " << uuid
+        << " was reserved with conflicting hw_queue_iid values";
+  }
+}
+
+TEST(OutputPerfettoTest, GpuAnnotationUsesLogicalQueueTrackEvent) {
+  const auto traceFile = createTempTraceFile(
+      "PerfettoTraceLoggerTest.gpu_annotation.", /*suffix=*/"");
+  const std::string& outputPath = traceFile.path();
+
+  {
+    PerfettoTraceLogger logger(/*packet_compression_enabled=*/false);
+    ASSERT_TRUE(logger.initializeOutputStream(outputPath));
+    logger.handleTraceStart(
+        /*metadata=*/{}, R"({"id": 0, "name": "NVIDIA GeForce RTX 3090"})");
+
+    const int32_t pid = processId();
+    libkineto::ResourceInfo cpuThread{
+        /*id=*/42,
+        /*sortIndex=*/0,
+        /*deviceId=*/pid,
+        /*name=*/"cpu_thread"};
+    logger.handleResourceInfo(cpuThread);
+    libkineto::GenericTraceActivity cpuInstant;
+    cpuInstant.startTime = 500;
+    cpuInstant.endTime = 500;
+    cpuInstant.activityType = libkineto::ActivityType::CPU_INSTANT_EVENT;
+    cpuInstant.activityName = "set_default_track";
+    cpuInstant.device = pid;
+    cpuInstant.resource = 42;
+    cpuInstant.threadId = 42;
+    logger.handleActivity(cpuInstant);
+
+    libkineto::GenericTraceActivity kernel;
+    kernel.startTime = 1000;
+    kernel.endTime = 2000;
+    kernel.activityType = libkineto::ActivityType::CONCURRENT_KERNEL;
+    kernel.activityName = "kernel";
+    kernel.device = 0;
+    kernel.resource = 7;
+    kernel.id = 1;
+    kernel.addMetadata(libkineto::CudaMetadataFields::kDevice, int64_t{0});
+    kernel.addMetadata(libkineto::CudaMetadataFields::kStream, int64_t{7});
+    logger.handleActivity(kernel);
+
+    libkineto::GenericTraceActivity annotation;
+    annotation.startTime = 1000;
+    annotation.endTime = 2000;
+    annotation.activityType = libkineto::ActivityType::GPU_USER_ANNOTATION;
+    annotation.activityName = "ProfilerStep#1";
+    annotation.device = 0;
+    annotation.resource = 7;
+    logger.handleActivity(annotation);
+
+    libkineto::GenericTraceActivity nestedAnnotation;
+    nestedAnnotation.startTime = 1500;
+    nestedAnnotation.endTime = 1800;
+    nestedAnnotation.activityType =
+        libkineto::ActivityType::GPU_USER_ANNOTATION;
+    nestedAnnotation.activityName = "Inner#1";
+    nestedAnnotation.device = 0;
+    nestedAnnotation.resource = 7;
+    logger.handleActivity(nestedAnnotation);
+
+    libkineto::GenericTraceActivity nextAnnotation;
+    nextAnnotation.startTime = 2000;
+    nextAnnotation.endTime = 3000;
+    nextAnnotation.activityType = libkineto::ActivityType::GPU_USER_ANNOTATION;
+    nextAnnotation.activityName = "ProfilerStep#2";
+    nextAnnotation.device = 0;
+    nextAnnotation.resource = 7;
+    logger.handleActivity(nextAnnotation);
+    logger.finalizeTrace();
+  }
+
+  int renderStageCount = 0;
+  std::optional<uint64_t> kernelStart;
+  std::optional<uint64_t> kernelEnd;
+  std::vector<uint64_t> beginTimestamps;
+  std::vector<uint64_t> endTimestamps;
+  std::optional<uint64_t> logicalTrackUuid;
+  bool annotationUsesLogicalTrack = true;
+  bool foundLogicalQueue = false;
+  forEachTracePacket(outputPath, [&](const protozero::ConstBytes& pktBytes) {
+    perfetto::protos::pbzero::TracePacket_Decoder pkt(
+        pktBytes.data, pktBytes.size);
+    if (pkt.has_gpu_render_stage_event()) {
+      ++renderStageCount;
+      const auto blob = pkt.gpu_render_stage_event();
+      perfetto::protos::pbzero::GpuRenderStageEvent_Decoder event(
+          blob.data, blob.size);
+      kernelStart = pkt.timestamp();
+      kernelEnd = pkt.timestamp() + event.duration();
+    }
+    if (pkt.has_track_descriptor()) {
+      const auto blob = pkt.track_descriptor();
+      const auto generic = decodeGenericGpuDescriptor(blob);
+      if (generic.logicalQueueId) {
+        foundLogicalQueue = true;
+        perfetto::protos::pbzero::TrackDescriptor_Decoder descriptor(
+            blob.data, blob.size);
+        logicalTrackUuid = descriptor.uuid();
+      }
+    }
+    if (pkt.has_track_event()) {
+      const auto blob = pkt.track_event();
+      perfetto::protos::pbzero::TrackEvent_Decoder event(blob.data, blob.size);
+      if (event.type() ==
+          perfetto::protos::pbzero::TrackEvent::TYPE_SLICE_BEGIN) {
+        beginTimestamps.push_back(pkt.timestamp());
+        annotationUsesLogicalTrack &= logicalTrackUuid.has_value() &&
+            event.has_track_uuid() && event.track_uuid() == *logicalTrackUuid;
+      }
+      if (event.type() ==
+          perfetto::protos::pbzero::TrackEvent::TYPE_SLICE_END) {
+        endTimestamps.push_back(pkt.timestamp());
+        annotationUsesLogicalTrack &= logicalTrackUuid.has_value() &&
+            event.has_track_uuid() && event.track_uuid() == *logicalTrackUuid;
+      }
+    }
+  });
+
+  EXPECT_TRUE(foundLogicalQueue);
+  EXPECT_TRUE(annotationUsesLogicalTrack);
+  ASSERT_TRUE(kernelStart.has_value());
+  ASSERT_TRUE(kernelEnd.has_value());
+  EXPECT_EQ(*kernelStart, 1000u);
+  EXPECT_EQ(*kernelEnd, 2000u);
+  EXPECT_EQ(beginTimestamps, (std::vector<uint64_t>{1000u, 1500u, 2000u}));
+  EXPECT_EQ(endTimestamps, (std::vector<uint64_t>{2000u, 1800u, 3000u}));
+  EXPECT_EQ(renderStageCount, 1)
+      << "only the kernel, not the resolved annotation, is a render stage";
+}
+
+TEST(OutputPerfettoTest, UnresolvedGpuAnnotationUsesFallbackLane) {
+  const auto traceFile = createTempTraceFile(
+      "PerfettoTraceLoggerTest.gpu_annotation_fallback.", /*suffix=*/"");
+  const std::string& outputPath = traceFile.path();
+
+  {
+    PerfettoTraceLogger logger(/*packet_compression_enabled=*/false);
+    ASSERT_TRUE(logger.initializeOutputStream(outputPath));
+    logger.handleTraceStart(
+        /*metadata=*/{}, R"({"id": 0, "name": "NVIDIA GeForce RTX 3090"})");
+
+    libkineto::GenericTraceActivity annotation;
+    annotation.startTime = 1000;
+    annotation.endTime = 2000;
+    annotation.activityType = libkineto::ActivityType::GPU_USER_ANNOTATION;
+    annotation.activityName = "unresolved";
+    annotation.device = 0;
+    annotation.resource = -1;
+    logger.handleActivity(annotation);
+    logger.finalizeTrace();
+  }
+
+  int renderStageCount = 0;
+  int rangeTrackEventCount = 0;
+  forEachTracePacket(outputPath, [&](const protozero::ConstBytes& pktBytes) {
+    perfetto::protos::pbzero::TracePacket_Decoder pkt(
+        pktBytes.data, pktBytes.size);
+    renderStageCount += pkt.has_gpu_render_stage_event();
+    if (pkt.has_track_event()) {
+      const auto blob = pkt.track_event();
+      perfetto::protos::pbzero::TrackEvent_Decoder event(blob.data, blob.size);
+      rangeTrackEventCount += event.type() ==
+              perfetto::protos::pbzero::TrackEvent::TYPE_SLICE_BEGIN ||
+          event.type() == perfetto::protos::pbzero::TrackEvent::TYPE_SLICE_END;
+    }
+  });
+
+  EXPECT_EQ(renderStageCount, 1);
+  EXPECT_EQ(rangeTrackEventCount, 0);
+}
+
+TEST(OutputPerfettoTest, HipChannelUsesQueueName) {
+  const auto traceFile = createTempTraceFile(
+      "PerfettoTraceLoggerTest.hip_channel_name.", /*suffix=*/"");
+  const std::string& outputPath = traceFile.path();
+
+  {
+    PerfettoTraceLogger logger(/*packet_compression_enabled=*/false);
+    ASSERT_TRUE(logger.initializeOutputStream(outputPath));
+    logger.handleTraceStart(
+        /*metadata=*/{}, R"({"id": 0, "name": "AMD MI300X"})");
+
+    libkineto::GenericTraceActivity kernel;
+    kernel.startTime = 1000;
+    kernel.endTime = 1500;
+    kernel.activityType = libkineto::ActivityType::CONCURRENT_KERNEL;
+    kernel.activityName = "hip_kernel";
+    kernel.device = 0;
+    kernel.resource = 7;
+    kernel.id = 1;
+    kernel.addMetadata(libkineto::CudaMetadataFields::kDevice, int64_t{0});
+    kernel.addMetadata(libkineto::CudaMetadataFields::kStream, int64_t{7});
+    kernel.addMetadata(libkineto::CudaMetadataFields::kChannel, uint64_t{3});
+    logger.handleActivity(kernel);
+    logger.finalizeTrace();
+  }
+
+  std::optional<std::string> queueTrackName;
+  bool foundQueuesGroup = false;
+  forEachTracePacket(outputPath, [&](const protozero::ConstBytes& pktBytes) {
+    perfetto::protos::pbzero::TracePacket_Decoder pkt(
+        pktBytes.data, pktBytes.size);
+    if (!pkt.has_track_descriptor()) {
+      return;
+    }
+    const auto blob = pkt.track_descriptor();
+    const auto generic = decodeGenericGpuDescriptor(blob);
+    perfetto::protos::pbzero::TrackDescriptor_Decoder descriptor(
+        blob.data, blob.size);
+    if (!descriptor.has_name()) {
+      return;
+    }
+    const std::string name = descriptor.name().ToStdString();
+    foundQueuesGroup |= generic.present && !generic.gpuId &&
+        !generic.hwQueueIid && !generic.logicalQueueId && name == "Queues";
+    if (generic.hwQueueIid) {
+      queueTrackName = name;
+    }
+  });
+
+  EXPECT_TRUE(foundQueuesGroup);
+  EXPECT_EQ(queueTrackName, "Queue #3");
+}
+
+TEST(OutputPerfettoTest, HsaQueueKeysRocmHwQueueLane) {
+  // ROCm surfaces the global hardware queue via the `hsa_queue` metadata
+  // field (the raw HSA `queue_id.handle`). The hw-queue lane must be keyed
+  // on that handle, not on the stream id: two kernels on different software
+  // streams but the same hsa_queue share one lane, and two kernels sharing a
+  // stream but on different hsa_queues land on distinct lanes. The lane is
+  // named by a small per-device ordinal ("Queue #N"), not the raw handle.
+  const auto traceFile =
+      createTempTraceFile("PerfettoTraceLoggerTest.hsa_queue.", /*suffix=*/"");
+  const std::string& outputPath = traceFile.path();
+
+  constexpr int32_t kDevice = 1;
+  // Two large pointer-like HSA queue handles.
+  constexpr uint64_t kQueueA = 0x7f0000001000ull;
+  constexpr uint64_t kQueueB = 0x7f0000002000ull;
+
+  {
+    PerfettoTraceLogger logger(/*packet_compression_enabled=*/false);
+    ASSERT_TRUE(logger.initializeOutputStream(outputPath));
+    logger.handleTraceStart(/*metadata=*/{}, /*deviceProperties=*/"");
+
+    auto makeKernel = [](const char* name, int32_t stream, uint64_t hsaQueue) {
+      libkineto::GenericTraceActivity act;
+      act.startTime = 1000 + stream;
+      act.endTime = 1500 + stream;
+      act.activityType = libkineto::ActivityType::CONCURRENT_KERNEL;
+      act.activityName = name;
+      act.device = kDevice;
+      act.resource = stream;
+      act.id = stream;
+      act.addMetadata(
+          libkineto::RocmMetadataFields::kDevice,
+          static_cast<int64_t>(kDevice));
+      act.addMetadata(
+          libkineto::RocmMetadataFields::kStream, static_cast<int64_t>(stream));
+      act.addMetadata(libkineto::RocmMetadataFields::kHsaQueue, hsaQueue);
+      return act;
+    };
+
+    // Same queue, different streams -> should share a lane.
+    logger.handleActivity(makeKernel("k0", /*stream=*/1, kQueueA));
+    logger.handleActivity(makeKernel("k1", /*stream=*/2, kQueueA));
+    // Same stream as k0, different queue -> distinct lane.
+    logger.handleActivity(makeKernel("k2", /*stream=*/1, kQueueB));
+    logger.finalizeTrace();
+  }
+
+  std::map<uint64_t, std::string> nameByIid;
+  std::vector<uint64_t> hwQueueIids;
+
+  forEachTracePacket(outputPath, [&](const protozero::ConstBytes& pktBytes) {
+    perfetto::protos::pbzero::TracePacket_Decoder pkt(
+        pktBytes.data, pktBytes.size);
+    if (pkt.has_interned_data()) {
+      auto blob = pkt.interned_data();
+      perfetto::protos::pbzero::InternedData_Decoder interned(
+          blob.data, blob.size);
+      for (auto it = interned.gpu_specifications(); it; ++it) {
+        perfetto::protos::pbzero::InternedGpuRenderStageSpecification_Decoder
+            spec(*it);
+        if (spec.has_iid()) {
+          nameByIid[spec.iid()] = spec.name().ToStdString();
+        }
+      }
+    }
+    if (pkt.has_gpu_render_stage_event()) {
+      auto blob = pkt.gpu_render_stage_event();
+      perfetto::protos::pbzero::GpuRenderStageEvent_Decoder ev(
+          blob.data, blob.size);
+      hwQueueIids.push_back(ev.hw_queue_iid());
+    }
+  });
+
+  ASSERT_EQ(hwQueueIids.size(), 3u) << "expected 3 gpu_render_stage events";
+  EXPECT_EQ(hwQueueIids[0], hwQueueIids[1])
+      << "kernels on the same hsa_queue must share a hw-queue lane "
+      << "regardless of stream";
+  EXPECT_NE(hwQueueIids[0], hwQueueIids[2])
+      << "kernels on different hsa_queues must land on distinct lanes "
+      << "even when they share a stream";
+  EXPECT_EQ(nameByIid[hwQueueIids[0]], "Queue #1")
+      << "first hsa_queue on the device is named Queue #1";
+  EXPECT_EQ(nameByIid[hwQueueIids[2]], "Queue #2")
+      << "second hsa_queue on the device is named Queue #2";
+}
+
+TEST(OutputPerfettoTest, ChannelAndStreamFallbackWithSameIdDoNotCollide) {
+  // On any device, a CUDA activity with CUPTI `channelID == N` and an activity
+  // without a channel/hsa_queue falling back to `streamId == N` must receive
+  // distinct HW-queue IIDs and distinct hardware queue TrackDescriptors.
+  const auto traceFile = createTempTraceFile(
+      "PerfettoTraceLoggerTest.channel_stream_disjoint.", /*suffix=*/"");
+  const std::string& outputPath = traceFile.path();
+
+  {
+    PerfettoTraceLogger logger(/*packet_compression_enabled=*/false);
+    ASSERT_TRUE(logger.initializeOutputStream(outputPath));
+
+    libkineto::GenericTraceActivity withChannel;
+    withChannel.startTime = 1000;
+    withChannel.endTime = 2000;
+    withChannel.activityType = libkineto::ActivityType::CONCURRENT_KERNEL;
+    withChannel.activityName = "kernel_on_channel_7";
+    withChannel.device = 1;
+    withChannel.resource = 7;
+    withChannel.id = 1;
+    withChannel.addMetadata(libkineto::CudaMetadataFields::kDevice, int64_t{1});
+    withChannel.addMetadata(libkineto::CudaMetadataFields::kStream, int64_t{7});
+    withChannel.addMetadata(
+        libkineto::CudaMetadataFields::kChannel, uint64_t{7});
+    logger.handleActivity(withChannel);
+
+    libkineto::GenericTraceActivity streamFallback;
+    streamFallback.startTime = 2000;
+    streamFallback.endTime = 3000;
+    streamFallback.activityType = libkineto::ActivityType::GPU_MEMCPY;
+    streamFallback.activityName = "memcpy_stream_7_no_channel";
+    streamFallback.device = 1;
+    streamFallback.resource = 7;
+    streamFallback.id = 2;
+    streamFallback.addMetadata(
+        libkineto::CudaMetadataFields::kDevice, int64_t{1});
+    streamFallback.addMetadata(
+        libkineto::CudaMetadataFields::kStream, int64_t{7});
+    logger.handleActivity(streamFallback);
+
+    logger.finalizeTrace();
+  }
+
+  std::vector<uint64_t> hwQueueIids;
+  std::map<uint64_t, std::string> nameByIid;
+  std::map<uint64_t, uint64_t> trackUuidByHwQueueIid;
+  forEachTracePacket(outputPath, [&](const protozero::ConstBytes& pktBytes) {
+    perfetto::protos::pbzero::TracePacket_Decoder pkt(
+        pktBytes.data, pktBytes.size);
+    if (pkt.has_interned_data()) {
+      perfetto::protos::pbzero::InternedData_Decoder interned(
+          pkt.interned_data());
+      for (auto it = interned.gpu_specifications(); it; ++it) {
+        perfetto::protos::pbzero::InternedGpuRenderStageSpecification_Decoder
+            spec(*it);
+        if (spec.has_iid() && spec.has_name()) {
+          nameByIid[spec.iid()] = spec.name().ToStdString();
+        }
+      }
+    }
+    if (pkt.has_track_descriptor()) {
+      perfetto::protos::pbzero::TrackDescriptor_Decoder td(
+          pkt.track_descriptor());
+      auto gpuExt =
+          findExtensionField(pkt.track_descriptor(), /*fieldId=*/3000);
+      if (gpuExt.size > 0) {
+        auto boundIid = findExtensionVarint(gpuExt, /*fieldId=*/2);
+        if (boundIid && td.has_uuid()) {
+          trackUuidByHwQueueIid[*boundIid] = td.uuid();
+        }
+      }
+    }
+    if (pkt.has_gpu_render_stage_event()) {
+      perfetto::protos::pbzero::GpuRenderStageEvent_Decoder ev(
+          pkt.gpu_render_stage_event());
+      if (ev.has_hw_queue_iid()) {
+        hwQueueIids.push_back(ev.hw_queue_iid());
+      }
+    }
+  });
+
+  ASSERT_EQ(hwQueueIids.size(), 2u);
+  EXPECT_NE(hwQueueIids[0], hwQueueIids[1]);
+  EXPECT_EQ(nameByIid[hwQueueIids[0]], "Channel #7");
+  EXPECT_EQ(nameByIid[hwQueueIids[1]], "Stream #7");
+  ASSERT_EQ(trackUuidByHwQueueIid.count(hwQueueIids[0]), 1u);
+  ASSERT_EQ(trackUuidByHwQueueIid.count(hwQueueIids[1]), 1u);
+  EXPECT_NE(
+      trackUuidByHwQueueIid[hwQueueIids[0]],
+      trackUuidByHwQueueIid[hwQueueIids[1]]);
+}
+
 TEST(OutputPerfettoTest, EmitsAllTypeMetaDtypesAsScalarTypeEnums) {
   const auto traceFile =
       createTempTraceFile("PerfettoTraceLoggerTest.dtypes.", /*suffix=*/"");
@@ -876,6 +1758,1004 @@ TEST(OutputPerfettoTest, EmitsTensorListInputFromTypedMetadata) {
   EXPECT_EQ(tensorCount, 2) << "tensor_list should hold one entry per tensor";
   EXPECT_EQ(tensorsWithStrides, 2)
       << "each nested tensor should carry its own strides";
+}
+
+TEST(OutputPerfettoTest, HipApiCallTaggedAsHipNotCuda) {
+  // On an AMD capture, kineto's HIP backend reports `hip*` runtime
+  // calls under `CUDA_RUNTIME` ActivityType (the activity-type
+  // taxonomy predates a separate HIP namespace). Without a HIP
+  // signal from `handleTraceStart` deviceProperties, every host API
+  // call would land in `gpu_api = GPU_API_UNDEFINED`. With an AMD
+  // device advertised, both the per-event `gpu_api` extension and
+  // the one-shot `InternedGraphicsContext::api` must come out as
+  // HIP.
+  const auto traceFile =
+      createTempTraceFile("PerfettoTraceLoggerTest.hip_api.", /*suffix=*/"");
+  const std::string& outputPath = traceFile.path();
+
+  const int32_t kCpuPid = processId();
+  constexpr int32_t kCpuTid = 100;
+  constexpr int32_t kGpuDevice = 0;
+  constexpr int32_t kGpuStream = 1;
+  constexpr int64_t kCorrelationId = 7;
+
+  {
+    PerfettoTraceLogger logger(/*packet_compression_enabled=*/false);
+    ASSERT_TRUE(logger.initializeOutputStream(outputPath));
+
+    // Drive `handleTraceStart` with an AMD-shaped deviceProperties
+    // JSON so `graphicsContextApi_` resolves to HIP from the "AMD"
+    // name match.
+    const std::string deviceProps =
+        R"({"id": 0, "name": "AMD Radeon Pro VII"})";
+    logger.handleTraceStart(/*metadata=*/{}, deviceProps);
+
+    libkineto::ResourceInfo cpuThread{
+        /*id=*/kCpuTid,
+        /*sortIndex=*/0,
+        /*deviceId=*/kCpuPid,
+        /*name=*/"cpu_thread"};
+    logger.handleResourceInfo(cpuThread);
+
+    libkineto::GenericTraceActivity launch;
+    launch.startTime = 1000;
+    launch.endTime = 1100;
+    // kineto's RocprofActivity backend reports HIP runtime calls with
+    // this ActivityType — see `RocprofActivity.h::type()`.
+    launch.activityType = libkineto::ActivityType::CUDA_RUNTIME;
+    launch.activityName = "hipLaunchKernel";
+    launch.device = kCpuPid;
+    launch.resource = kCpuTid;
+    launch.threadId = kCpuTid;
+    launch.id = kCorrelationId;
+
+    libkineto::GenericTraceActivity kernel;
+    kernel.startTime = 2000;
+    kernel.endTime = 2500;
+    kernel.activityType = libkineto::ActivityType::CONCURRENT_KERNEL;
+    kernel.activityName = "test_kernel";
+    kernel.device = kGpuDevice;
+    kernel.resource = kGpuStream;
+    kernel.id = kCorrelationId;
+    kernel.addMetadata(
+        libkineto::CudaMetadataFields::kStream,
+        static_cast<int64_t>(kGpuStream));
+    kernel.addMetadata(
+        libkineto::CudaMetadataFields::kDevice,
+        static_cast<int64_t>(kGpuDevice));
+
+    logger.handleActivity(launch);
+    logger.handleActivity(kernel);
+    logger.finalizeTrace();
+  }
+
+  bool foundHipApi = false;
+  bool foundCudaApi = false;
+  bool foundHipContext = false;
+  bool foundCudaContext = false;
+  forEachTracePacket(outputPath, [&](const protozero::ConstBytes& pktBytes) {
+    perfetto::protos::pbzero::TracePacket_Decoder pkt(
+        pktBytes.data, pktBytes.size);
+    if (pkt.has_track_event()) {
+      auto teBlob = pkt.track_event();
+      auto gpuApi = findExtensionVarint(teBlob, /*fieldId=*/3001);
+      if (gpuApi.has_value()) {
+        if (*gpuApi == 5 /* GPU_API_HIP */) {
+          foundHipApi = true;
+        } else if (*gpuApi == 4 /* GPU_API_CUDA */) {
+          foundCudaApi = true;
+        }
+      }
+    }
+    if (pkt.has_interned_data()) {
+      perfetto::protos::pbzero::InternedData_Decoder interned(
+          pkt.interned_data());
+      for (auto it = interned.graphics_contexts(); it; ++it) {
+        perfetto::protos::pbzero::InternedGraphicsContext_Decoder ctx(*it);
+        if (ctx.has_api()) {
+          int api = ctx.api();
+          if (api ==
+              perfetto::protos::pbzero::InternedGraphicsContext_Api::HIP) {
+            foundHipContext = true;
+          } else if (
+              api ==
+              perfetto::protos::pbzero::InternedGraphicsContext_Api::CUDA) {
+            foundCudaContext = true;
+          }
+        }
+      }
+    }
+  });
+
+  EXPECT_TRUE(foundHipApi)
+      << "hipLaunchKernel TrackEvent should carry gpu_api=GPU_API_HIP";
+  EXPECT_FALSE(foundCudaApi)
+      << "hipLaunchKernel TrackEvent must not carry gpu_api=GPU_API_CUDA";
+  EXPECT_TRUE(foundHipContext)
+      << "InternedGraphicsContext must carry api=HIP after a hip* host call";
+  EXPECT_FALSE(foundCudaContext)
+      << "InternedGraphicsContext must not carry api=CUDA on a HIP capture";
+}
+
+TEST(OutputPerfettoTest, GpuApiDefaultsToUndefinedWithoutDeviceMatch) {
+  // Detection in `handleTraceStart` matches GPU `name` substrings:
+  // "NVIDIA" → CUDA, "AMD" → HIP, anything else (or no
+  // `handleTraceStart` call at all) → UNDEFINED. Without a
+  // recognisable vendor, the UI falls back to its own categorisation
+  // rather than getting a wrong tag. Drive a session that emits a
+  // kernel + host API call without calling `handleTraceStart` and
+  // assert both the per-event `gpu_api` and the
+  // `InternedGraphicsContext::api` come out as UNDEFINED.
+  const auto traceFile = createTempTraceFile(
+      "PerfettoTraceLoggerTest.undefined_api.", /*suffix=*/"");
+  const std::string& outputPath = traceFile.path();
+
+  {
+    PerfettoTraceLogger logger(/*packet_compression_enabled=*/false);
+    ASSERT_TRUE(logger.initializeOutputStream(outputPath));
+    // No handleTraceStart — graphicsContextApi_ stays at the default
+    // UNDEFINED.
+
+    libkineto::GenericTraceActivity launch;
+    launch.startTime = 1000;
+    launch.endTime = 1100;
+    launch.activityType = libkineto::ActivityType::CUDA_RUNTIME;
+    launch.activityName = "cudaLaunchKernel";
+    launch.device = processId();
+    launch.resource = 100;
+    launch.threadId = 100;
+    launch.id = 1;
+
+    libkineto::GenericTraceActivity kernel;
+    kernel.startTime = 2000;
+    kernel.endTime = 2500;
+    kernel.activityType = libkineto::ActivityType::CONCURRENT_KERNEL;
+    kernel.activityName = "test_kernel";
+    kernel.device = 0;
+    kernel.resource = 1;
+    kernel.id = 1;
+    kernel.addMetadata(libkineto::CudaMetadataFields::kStream, int64_t{1});
+    kernel.addMetadata(libkineto::CudaMetadataFields::kDevice, int64_t{0});
+
+    logger.handleActivity(launch);
+    logger.handleActivity(kernel);
+    logger.finalizeTrace();
+  }
+
+  bool foundCudaApi = false;
+  bool foundHipApi = false;
+  bool foundCudaContext = false;
+  bool foundHipContext = false;
+  bool foundUndefinedContext = false;
+  forEachTracePacket(outputPath, [&](const protozero::ConstBytes& pktBytes) {
+    perfetto::protos::pbzero::TracePacket_Decoder pkt(
+        pktBytes.data, pktBytes.size);
+    if (pkt.has_track_event()) {
+      auto teBlob = pkt.track_event();
+      auto gpuApi = findExtensionVarint(teBlob, /*fieldId=*/3001);
+      if (gpuApi.has_value()) {
+        if (*gpuApi == 4 /* CUDA */) {
+          foundCudaApi = true;
+        } else if (*gpuApi == 5 /* HIP */) {
+          foundHipApi = true;
+        }
+      }
+    }
+    if (pkt.has_interned_data()) {
+      perfetto::protos::pbzero::InternedData_Decoder interned(
+          pkt.interned_data());
+      for (auto it = interned.graphics_contexts(); it; ++it) {
+        perfetto::protos::pbzero::InternedGraphicsContext_Decoder ctx(*it);
+        if (ctx.has_api()) {
+          int api = ctx.api();
+          using ContextApi =
+              perfetto::protos::pbzero::InternedGraphicsContext_Api;
+          if (api == ContextApi::CUDA) {
+            foundCudaContext = true;
+          } else if (api == ContextApi::HIP) {
+            foundHipContext = true;
+          } else if (api == ContextApi::UNDEFINED) {
+            foundUndefinedContext = true;
+          }
+        }
+      }
+    }
+  });
+
+  EXPECT_FALSE(foundCudaApi);
+  EXPECT_FALSE(foundHipApi);
+  EXPECT_FALSE(foundCudaContext);
+  EXPECT_FALSE(foundHipContext);
+  EXPECT_TRUE(foundUndefinedContext);
+}
+
+TEST(OutputPerfettoTest, EmitsKernelMetadataAndLaunchArgs) {
+  // Drive a single CONCURRENT_KERNEL with typed CUPTI metadata
+  // (grid / block / occupancy / channel / device / stream / registers)
+  // and assert that the producer surfaces:
+  //   - launch.grid_size / launch.workgroup_size Dim3 fields
+  //   - launch.args entries keyed by ComputeArgIid values (device,
+  //     stream, shared_mem_dynamic, occupancy_*)
+  //   - InternedComputeKernel record (field 1000 on InternedData)
+  //     with the demangled name and process information
+  const auto traceFile = createTempTraceFile(
+      "PerfettoTraceLoggerTest.gpu_metadata.", /*suffix=*/"");
+  const std::string& outputPath = traceFile.path();
+
+  constexpr int64_t kCorrelationId = 99;
+  constexpr int32_t kGpuDevice = 1;
+  constexpr int32_t kGpuStream = 3;
+  // Stable iids that mirror the producer-side ComputeArgIid enum
+  // (PerfettoTraceLogger.cpp). Reproduced here so the test breaks
+  // loudly if the enum values shift unintentionally. Only args a known
+  // consumer reads by name get a stable iid; the rest (channel,
+  // channel_type, queued, graph_id/graph_node_id) ride the dynamic
+  // fallback and are checked by name below.
+  constexpr uint64_t kIidWorkgroupSize = 1;
+  constexpr uint64_t kIidGridSize = 2;
+  constexpr uint64_t kIidThreadCount = 3;
+  constexpr uint64_t kIidSharedMemDynamic = 4;
+  constexpr uint64_t kIidRegistersPerThread = 5;
+  constexpr uint64_t kIidOccupancyLimitBlocks = 6;
+  constexpr uint64_t kIidOccupancyLimitRegisters = 7;
+  constexpr uint64_t kIidOccupancyLimitSharedMem = 8;
+  constexpr uint64_t kIidOccupancyLimitWarps = 9;
+  constexpr uint64_t kIidOccupancyLimitBarriers = 10;
+  constexpr uint64_t kIidProcessName = 13;
+  constexpr uint64_t kIidProcessId = 14;
+  constexpr uint64_t kIidDevice = 15;
+  constexpr uint64_t kIidStream = 16;
+  constexpr uint64_t kIidContext = 17;
+  // First dynamic compute-arg-name iid; mirrors
+  // kFirstDynamicComputeArgNameIid in PerfettoTraceLogger.cpp.
+  constexpr uint64_t kFirstDynamicIid = 64;
+
+  {
+    PerfettoTraceLogger logger(/*packet_compression_enabled=*/false);
+    ASSERT_TRUE(logger.initializeOutputStream(outputPath));
+
+    libkineto::GenericTraceActivity kernel;
+    kernel.startTime = 1000;
+    kernel.endTime = 2000;
+    kernel.activityType = libkineto::ActivityType::CONCURRENT_KERNEL;
+    kernel.activityName = "metadata_test_kernel";
+    kernel.device = kGpuDevice;
+    kernel.resource = kGpuStream;
+    kernel.id = kCorrelationId;
+    namespace fields = libkineto::CudaMetadataFields;
+    kernel.addMetadata(fields::kGrid, std::vector<int64_t>{2, 3, 4});
+    kernel.addMetadata(fields::kBlock, std::vector<int64_t>{5, 6, 7});
+    kernel.addMetadata(fields::kDevice, static_cast<int64_t>(kGpuDevice));
+    kernel.addMetadata(fields::kStream, static_cast<int64_t>(kGpuStream));
+    kernel.addMetadata(fields::kChannel, uint64_t{2});
+    kernel.addMetadata(fields::kChannelType, int64_t{1}); // 1 = COMPUTE
+    kernel.addMetadata(fields::kRegistersPerThread, uint64_t{42});
+    kernel.addMetadata(fields::kSharedMemory, int64_t{128});
+    kernel.addMetadata(fields::kQueued, uint64_t{555});
+    kernel.addMetadata(fields::kContext, uint64_t{7});
+    kernel.addMetadata(fields::kGraphId, uint64_t{88});
+    kernel.addMetadata(fields::kGraphNodeId, uint64_t{99});
+    kernel.addMetadata(fields::kBlockLimitRegs, int64_t{10});
+    kernel.addMetadata(fields::kBlockLimitSharedMem, int64_t{11});
+    kernel.addMetadata(fields::kBlockLimitWarps, int64_t{12});
+    kernel.addMetadata(fields::kBlockLimitBlocks, int64_t{13});
+    kernel.addMetadata(fields::kBlockLimitBarriers, int64_t{14});
+    kernel.addMetadata(fields::kAllocatedRegistersPerBlock, int64_t{256});
+    kernel.addMetadata(fields::kAllocatedSharedMemPerBlock, uint64_t{2048});
+    kernel.addMetadata(fields::kActiveBlocksPerMultiprocessor, int64_t{2});
+    kernel.addMetadata(fields::kLimitingFactors, std::string{"WARPS"});
+
+    logger.handleActivity(kernel);
+    logger.finalizeTrace();
+  }
+
+  // Walk the trace and capture the kernel event + the InternedData
+  // bytes that arrived alongside it.
+  bool foundKernelEvent = false;
+  std::map<uint64_t, uint64_t> launchArgsUint;
+  std::optional<std::array<uint32_t, 3>> gridDim;
+  std::optional<std::array<uint32_t, 3>> blockDim;
+  std::set<uint64_t> kernelIids;
+  std::string demangledName;
+  std::map<uint64_t, uint64_t> kernelInternedArgsUint;
+  std::map<uint64_t, std::string> kernelInternedArgsString;
+  std::map<uint64_t, std::string> computeArgNames; // iid -> name
+
+  forEachTracePacket(outputPath, [&](const protozero::ConstBytes& pktBytes) {
+    perfetto::protos::pbzero::TracePacket_Decoder pkt(
+        pktBytes.data, pktBytes.size);
+    // Pull the InternedComputeKernel record (field 1000) and the
+    // InternedComputeArgName records (field 1001) on InternedData — both
+    // sit above InternedData_Decoder's MAX_FIELD_ID, so reach for them via
+    // raw field iteration over the InternedData blob.
+    if (pkt.has_interned_data()) {
+      auto idBlob = pkt.interned_data();
+      protozero::ProtoDecoder dec(idBlob.data, idBlob.size);
+      for (auto f = dec.ReadField(); f.valid(); f = dec.ReadField()) {
+        if (f.id() == 1001) {
+          auto nBlob = f.as_bytes();
+          perfetto::protos::pbzero::InternedComputeArgName_Decoder n(
+              nBlob.data, nBlob.size);
+          if (n.has_iid() && n.has_name()) {
+            computeArgNames[n.iid()] = n.name().ToStdString();
+          }
+          continue;
+        }
+        if (f.id() != 1000) {
+          continue;
+        }
+        auto kBlob = f.as_bytes();
+        perfetto::protos::pbzero::InternedComputeKernel_Decoder k(
+            kBlob.data, kBlob.size);
+        if (k.has_iid()) {
+          kernelIids.insert(k.iid());
+        }
+        if (k.has_demangled_name()) {
+          demangledName = k.demangled_name().ToStdString();
+        }
+        // Each ExtraComputeArg: name_iid + one of {uint,int,double,
+        // string}_value. Capture uint + string values so the
+        // assertions below can probe specific iids without re-parsing.
+        if (k.has_args()) {
+          for (auto it = k.args(); it; ++it) {
+            perfetto::protos::pbzero::
+                GpuRenderStageEvent_ExtraComputeArg_Decoder arg(*it);
+            const uint64_t nameIid = arg.name_iid();
+            if (arg.has_uint_value()) {
+              kernelInternedArgsUint[nameIid] = arg.uint_value();
+            }
+            if (arg.has_string_value()) {
+              kernelInternedArgsString[nameIid] =
+                  arg.string_value().ToStdString();
+            }
+          }
+        }
+      }
+    }
+
+    if (!pkt.has_gpu_render_stage_event()) {
+      return;
+    }
+    auto evBlob = pkt.gpu_render_stage_event();
+    perfetto::protos::pbzero::GpuRenderStageEvent_Decoder ev(
+        evBlob.data, evBlob.size);
+    if (ev.event_id() != static_cast<uint64_t>(kCorrelationId)) {
+      return;
+    }
+    foundKernelEvent = true;
+    ASSERT_TRUE(ev.has_launch())
+        << "kernel event missing ComputeKernelLaunch sub-message";
+    auto launchBlob = ev.launch();
+    perfetto::protos::pbzero::GpuRenderStageEvent_ComputeKernelLaunch_Decoder
+        launch(launchBlob.data, launchBlob.size);
+    if (launch.has_grid_size()) {
+      auto g = launch.grid_size();
+      perfetto::protos::pbzero::GpuRenderStageEvent_Dim3_Decoder d(
+          g.data, g.size);
+      gridDim = std::array<uint32_t, 3>{d.x(), d.y(), d.z()};
+    }
+    if (launch.has_workgroup_size()) {
+      auto w = launch.workgroup_size();
+      perfetto::protos::pbzero::GpuRenderStageEvent_Dim3_Decoder d(
+          w.data, w.size);
+      blockDim = std::array<uint32_t, 3>{d.x(), d.y(), d.z()};
+    }
+    for (auto it = launch.args(); it; ++it) {
+      perfetto::protos::pbzero::GpuRenderStageEvent_ExtraComputeArg_Decoder arg(
+          *it);
+      if (arg.has_uint_value()) {
+        launchArgsUint[arg.name_iid()] = arg.uint_value();
+      }
+    }
+  });
+
+  ASSERT_TRUE(foundKernelEvent) << "kernel event was not emitted";
+
+  // --- Dim3 fields surfaced on the typed launch sub-message ---
+  ASSERT_TRUE(gridDim) << "launch.grid_size missing";
+  EXPECT_EQ((*gridDim)[0], 2u);
+  EXPECT_EQ((*gridDim)[1], 3u);
+  EXPECT_EQ((*gridDim)[2], 4u);
+  ASSERT_TRUE(blockDim) << "launch.workgroup_size missing";
+  EXPECT_EQ((*blockDim)[0], 5u);
+  EXPECT_EQ((*blockDim)[1], 6u);
+  EXPECT_EQ((*blockDim)[2], 7u);
+
+  // --- Per-launch args keyed by ComputeArgIid ---
+  // Scalar grid/workgroup/thread counts are derived from the Dim3 fields:
+  // workgroup = 5*6*7 = 210; grid = 2*3*4 = 24; threads = 24*210 = 5040.
+  EXPECT_EQ(launchArgsUint[kIidWorkgroupSize], 210u);
+  EXPECT_EQ(launchArgsUint[kIidGridSize], 24u);
+  EXPECT_EQ(launchArgsUint[kIidThreadCount], 5040u);
+  EXPECT_EQ(launchArgsUint[kIidSharedMemDynamic], 128u);
+  EXPECT_EQ(launchArgsUint[kIidOccupancyLimitBlocks], 13u);
+  EXPECT_EQ(launchArgsUint[kIidOccupancyLimitRegisters], 10u);
+  EXPECT_EQ(launchArgsUint[kIidOccupancyLimitSharedMem], 11u);
+  EXPECT_EQ(launchArgsUint[kIidOccupancyLimitWarps], 12u);
+  EXPECT_EQ(launchArgsUint[kIidOccupancyLimitBarriers], 14u);
+  EXPECT_EQ(launchArgsUint[kIidDevice], static_cast<uint64_t>(kGpuDevice));
+  EXPECT_EQ(launchArgsUint[kIidStream], static_cast<uint64_t>(kGpuStream));
+  EXPECT_EQ(launchArgsUint[kIidContext], 7u);
+  // Kernel attributes stay on each launch because a name does not uniquely
+  // identify a kernel.
+  EXPECT_EQ(launchArgsUint[kIidRegistersPerThread], 42u);
+
+  // --- Demoted fields ride the dynamic fallback (no stable iid) ---
+  // channel, channel_type, queued, graph_id/graph_node_id and the two
+  // `allocated*PerBlock` occupancy values have no consumer that reads them
+  // by name, so they're emitted via dynamically-interned names (iid >=
+  // kFirstDynamicIid) rather than the stable enum. Resolve each by name and
+  // confirm its value survived the move.
+  std::map<std::string, uint64_t> iidByName;
+  for (const auto& [iid, name] : computeArgNames) {
+    iidByName[name] = iid;
+  }
+  const std::map<std::string, uint64_t> fallbackExpected = {
+      {"channel", 2u},
+      {"channel_type", 1u},
+      {"queued", 555u},
+      {"graph id", 88u},
+      {"graph node id", 99u},
+      {"allocatedRegistersPerBlock", 256u},
+      {"allocatedSharedMemPerBlock", 2048u},
+  };
+  for (const auto& [name, value] : fallbackExpected) {
+    auto it = iidByName.find(name);
+    ASSERT_NE(it, iidByName.end())
+        << "demoted field '" << name << "' missing from compute_arg_names";
+    EXPECT_GE(it->second, kFirstDynamicIid)
+        << "demoted field '" << name << "' should use a dynamic iid";
+    EXPECT_EQ(launchArgsUint[it->second], value)
+        << "demoted fallback arg '" << name << "' has wrong value";
+  }
+  // The derived occupancy fields are excluded (a consumer
+  // recomputes them from the block limits), so they must NOT be emitted.
+  EXPECT_EQ(iidByName.find("activeBlocksPerMultiprocessor"), iidByName.end())
+      << "derived activeBlocksPerMultiprocessor should not be emitted";
+  EXPECT_EQ(iidByName.find("limitingFactors"), iidByName.end())
+      << "derived limitingFactors should not be emitted";
+
+  // --- Per-record metadata via InternedComputeKernel ---
+  ASSERT_FALSE(kernelIids.empty()) << "no InternedComputeKernel was emitted";
+  EXPECT_EQ(demangledName, "metadata_test_kernel");
+  EXPECT_EQ(kernelInternedArgsUint.count(kIidRegistersPerThread), 0u);
+  EXPECT_FALSE(kernelInternedArgsString[kIidProcessName].empty())
+      << "process_name should be set on the InternedComputeKernel record";
+  EXPECT_GT(kernelInternedArgsUint[kIidProcessId], 0u);
+}
+
+namespace {
+
+// Decodes the GpuRenderStageEvent with the given correlation id plus the
+// InternedComputeKernel / InternedComputeArgName records that arrived with it,
+// so the typed-metadata tests don't each re-walk the trace.
+struct DecodedGpuEvent {
+  bool found = false;
+  std::optional<std::array<uint32_t, 3>> gridDim;
+  std::optional<std::array<uint32_t, 3>> workgroupDim;
+  std::map<uint64_t, uint64_t> launchArgs; // per-launch ExtraComputeArg uints
+  std::map<uint64_t, std::string> launchStringArgs;
+  std::string kernelName; // InternedComputeKernel demangled_name
+  std::map<uint64_t, uint64_t> kernelArgs; // InternedComputeKernel arg uints
+  std::map<std::string, uint64_t> argIidByName; // InternedComputeArgName
+};
+
+DecodedGpuEvent decodeGpuEvent(const std::string& path, int64_t correlationId) {
+  DecodedGpuEvent out;
+  forEachTracePacket(path, [&](const protozero::ConstBytes& pktBytes) {
+    perfetto::protos::pbzero::TracePacket_Decoder pkt(
+        pktBytes.data, pktBytes.size);
+    if (pkt.has_interned_data()) {
+      auto idBlob = pkt.interned_data();
+      protozero::ProtoDecoder dec(idBlob.data, idBlob.size);
+      for (auto f = dec.ReadField(); f.valid(); f = dec.ReadField()) {
+        auto blob = f.as_bytes();
+        if (f.id() == 1001) {
+          perfetto::protos::pbzero::InternedComputeArgName_Decoder n(
+              blob.data, blob.size);
+          if (n.has_iid() && n.has_name()) {
+            out.argIidByName[n.name().ToStdString()] = n.iid();
+          }
+        } else if (f.id() == 1000) {
+          perfetto::protos::pbzero::InternedComputeKernel_Decoder k(
+              blob.data, blob.size);
+          if (k.has_demangled_name()) {
+            out.kernelName = k.demangled_name().ToStdString();
+          }
+          for (auto it = k.args(); it; ++it) {
+            perfetto::protos::pbzero::
+                GpuRenderStageEvent_ExtraComputeArg_Decoder arg(*it);
+            if (arg.has_uint_value()) {
+              out.kernelArgs[arg.name_iid()] = arg.uint_value();
+            }
+          }
+        }
+      }
+    }
+    if (!pkt.has_gpu_render_stage_event()) {
+      return;
+    }
+    auto evBlob = pkt.gpu_render_stage_event();
+    perfetto::protos::pbzero::GpuRenderStageEvent_Decoder ev(
+        evBlob.data, evBlob.size);
+    if (ev.event_id() != static_cast<uint64_t>(correlationId)) {
+      return;
+    }
+    out.found = true;
+    if (!ev.has_launch()) {
+      return;
+    }
+    auto launchBlob = ev.launch();
+    perfetto::protos::pbzero::GpuRenderStageEvent_ComputeKernelLaunch_Decoder
+        launch(launchBlob.data, launchBlob.size);
+    auto toDim3 = [](protozero::ConstBytes b) {
+      perfetto::protos::pbzero::GpuRenderStageEvent_Dim3_Decoder d(
+          b.data, b.size);
+      return std::array<uint32_t, 3>{d.x(), d.y(), d.z()};
+    };
+    if (launch.has_grid_size()) {
+      out.gridDim = toDim3(launch.grid_size());
+    }
+    if (launch.has_workgroup_size()) {
+      out.workgroupDim = toDim3(launch.workgroup_size());
+    }
+    for (auto it = launch.args(); it; ++it) {
+      perfetto::protos::pbzero::GpuRenderStageEvent_ExtraComputeArg_Decoder arg(
+          *it);
+      if (arg.has_uint_value()) {
+        out.launchArgs[arg.name_iid()] = arg.uint_value();
+      } else if (arg.has_string_value()) {
+        out.launchStringArgs[arg.name_iid()] = arg.string_value().ToStdString();
+      }
+    }
+  });
+  return out;
+}
+
+// A GPU activity whose launch metadata is delivered only via
+// visitTypedMetadata.
+class TypedGpuActivity : public libkineto::GenericTraceActivity {
+ public:
+  void visitTypedMetadata(
+      libkineto::ITypedMetadataVisitor& visitor) const override {
+    namespace f = libkineto::CudaMetadataFields;
+    visitor.visit(f::kGrid, std::vector<int64_t>{2, 3, 4});
+    visitor.visit(f::kBlock, std::vector<int64_t>{5, 6, 7});
+    visitor.visit(f::kDevice, int64_t{1}); // stage-agnostic
+    visitor.visit(f::kSharedMemory, int64_t{128}); // kernel-only
+    visitor.visit(f::kRegistersPerThread, uint64_t{42});
+    visitor.visit(f::kChannel, uint64_t{2});
+    visitor.visit(f::kOccupancy, [](auto& dict) {
+      namespace f = libkineto::CudaMetadataFields;
+      dict.visit(f::kBlockLimitWarps, int64_t{12}); // → stable occupancy slot
+      dict.visit(f::kAllocatedRegistersPerBlock, int64_t{256}); // → fallback
+      dict.visit(f::kActiveBlocksPerMultiprocessor, int64_t{2}); // dropped
+      dict.visit(f::kLimitingFactors, std::string{"WARPS"}); // dropped
+    });
+  }
+};
+
+} // namespace
+
+TEST(OutputPerfettoTest, EmitsKernelMetadataFromTypedMetadata) {
+  const auto traceFile = createTempTraceFile(
+      "PerfettoTraceLoggerTest.typed_metadata.", /*suffix=*/"");
+  const std::string& outputPath = traceFile.path();
+
+  constexpr int64_t kCorrelationId = 99;
+  constexpr int32_t kGpuDevice = 1;
+  constexpr int32_t kGpuStream = 3;
+  constexpr uint64_t kIidWorkgroupSize = 1;
+  constexpr uint64_t kIidGridSize = 2;
+  constexpr uint64_t kIidThreadCount = 3;
+  constexpr uint64_t kIidSharedMemDynamic = 4;
+  constexpr uint64_t kIidRegistersPerThread = 5;
+  constexpr uint64_t kIidOccupancyLimitWarps = 9;
+  constexpr uint64_t kIidDevice = 15;
+  constexpr uint64_t kFirstDynamicIid = 64;
+
+  {
+    PerfettoTraceLogger logger(/*packet_compression_enabled=*/false);
+    ASSERT_TRUE(logger.initializeOutputStream(outputPath));
+
+    TypedGpuActivity kernel;
+    kernel.startTime = 1000;
+    kernel.endTime = 2000;
+    kernel.activityType = libkineto::ActivityType::CONCURRENT_KERNEL;
+    kernel.activityName = "metadata_test_kernel";
+    kernel.device = kGpuDevice;
+    kernel.resource = kGpuStream;
+    kernel.id = kCorrelationId;
+    // No addMetadata: this drives the typed-metadata visitor path only.
+    logger.handleActivity(kernel);
+    logger.finalizeTrace();
+  }
+
+  auto ev = decodeGpuEvent(outputPath, kCorrelationId);
+  ASSERT_TRUE(ev.found) << "kernel event was not emitted";
+
+  // grid/block Dim3, plus the scalars derived from them (24, 210, 5040).
+  EXPECT_EQ(ev.gridDim, (std::array<uint32_t, 3>{2u, 3u, 4u}));
+  EXPECT_EQ(ev.workgroupDim, (std::array<uint32_t, 3>{5u, 6u, 7u}));
+  EXPECT_EQ(ev.launchArgs[kIidGridSize], 24u);
+  EXPECT_EQ(ev.launchArgs[kIidWorkgroupSize], 210u);
+  EXPECT_EQ(ev.launchArgs[kIidThreadCount], 5040u);
+
+  // Stable per-launch args: an all-stage slot (device), a kernel-only slot
+  // (shared mem), and an occupancy-limit slot from the nested dict.
+  EXPECT_EQ(ev.launchArgs[kIidDevice], 1u);
+  EXPECT_EQ(ev.launchArgs[kIidSharedMemDynamic], 128u);
+  EXPECT_EQ(ev.launchArgs[kIidOccupancyLimitWarps], 12u);
+
+  // The interned description contains no register-count attributes.
+  EXPECT_EQ(ev.kernelName, "metadata_test_kernel");
+  EXPECT_EQ(ev.kernelArgs.count(kIidRegistersPerThread), 0u);
+  EXPECT_EQ(ev.launchArgs[kIidRegistersPerThread], 42u);
+
+  // Unmodeled fields ride the dynamic fallback (iid >= kFirstDynamicIid):
+  // channel dual-routes to the hw_queue and the arg stream; allocated* is
+  // hoisted out of the occupancy dict.
+  const std::array<std::pair<std::string, uint64_t>, 2> dynamicArgs{
+      {{"channel", 2u}, {"allocatedRegistersPerBlock", 256u}}};
+  for (const auto& [name, value] : dynamicArgs) {
+    auto it = ev.argIidByName.find(name);
+    ASSERT_NE(it, ev.argIidByName.end()) << name << " missing from fallback";
+    EXPECT_GE(it->second, kFirstDynamicIid);
+    EXPECT_EQ(ev.launchArgs[it->second], value);
+  }
+
+  // Derived occupancy fields are dropped, not emitted.
+  EXPECT_EQ(ev.argIidByName.count("activeBlocksPerMultiprocessor"), 0u);
+  EXPECT_EQ(ev.argIidByName.count("limitingFactors"), 0u);
+}
+
+TEST(OutputPerfettoTest, SameNamedKernelsKeepTheirRegisterCounts) {
+  // Inductor reuses Triton kernel names across graphs. The name description
+  // can be shared, but every launch must retain its own register count,
+  // including the distinction between missing metadata and an explicit zero.
+  const auto traceFile = createTempTraceFile(
+      "PerfettoTraceLoggerTest.same_name_registers.", /*suffix=*/"");
+  const std::string& outputPath = traceFile.path();
+  constexpr uint64_t kIidRegistersPerThread = 5;
+  const std::map<int32_t, std::optional<uint64_t>> registersByCorrelation{
+      {1, std::nullopt}, {2, 0}, {3, 30}, {4, 23}, {5, 30}, {6, std::nullopt}};
+
+  {
+    PerfettoTraceLogger logger(/*packet_compression_enabled=*/false);
+    ASSERT_TRUE(logger.initializeOutputStream(outputPath));
+    for (const auto& [correlationId, registers] : registersByCorrelation) {
+      libkineto::GenericTraceActivity kernel;
+      kernel.startTime = 1000 * static_cast<int64_t>(correlationId);
+      kernel.endTime = kernel.startTime + 500;
+      kernel.activityType = libkineto::ActivityType::CONCURRENT_KERNEL;
+      kernel.activityName = "triton_red_fused_sum_2";
+      kernel.device = correlationId % 2;
+      kernel.resource = 7;
+      kernel.id = correlationId;
+      if (registers) {
+        kernel.addMetadata(
+            libkineto::CudaMetadataFields::kRegistersPerThread, *registers);
+      }
+      logger.handleActivity(kernel);
+    }
+    logger.finalizeTrace();
+  }
+
+  std::set<uint64_t> kernelIids;
+  forEachTracePacket(outputPath, [&](const protozero::ConstBytes& pktBytes) {
+    perfetto::protos::pbzero::TracePacket_Decoder pkt(
+        pktBytes.data, pktBytes.size);
+    if (pkt.has_gpu_render_stage_event()) {
+      auto evBlob = pkt.gpu_render_stage_event();
+      perfetto::protos::pbzero::GpuRenderStageEvent_Decoder ev(
+          evBlob.data, evBlob.size);
+      EXPECT_TRUE(ev.has_kernel_iid());
+      EXPECT_NE(ev.kernel_iid(), 0u);
+      kernelIids.insert(ev.kernel_iid());
+    }
+  });
+  EXPECT_EQ(kernelIids.size(), 1u);
+
+  for (const auto& [correlationId, registers] : registersByCorrelation) {
+    SCOPED_TRACE(correlationId);
+    const auto event = decodeGpuEvent(outputPath, correlationId);
+    ASSERT_TRUE(event.found);
+    EXPECT_EQ(event.kernelName, "triton_red_fused_sum_2");
+    EXPECT_EQ(event.kernelArgs.count(kIidRegistersPerThread), 0u);
+    const auto it = event.launchArgs.find(kIidRegistersPerThread);
+    if (registers) {
+      ASSERT_NE(it, event.launchArgs.end());
+      EXPECT_EQ(it->second, *registers);
+    } else {
+      EXPECT_EQ(it, event.launchArgs.end());
+    }
+  }
+}
+
+TEST(OutputPerfettoTest, EmitsUnmodeledMetadataAsStrings) {
+  const auto traceFile = createTempTraceFile(
+      "PerfettoTraceLoggerTest.unmodeled_metadata_strings.", /*suffix=*/"");
+  constexpr int64_t kGpuCorrelationId = 101;
+  constexpr libkineto::MetadataField<libkineto::RawJson> kCpuRawJson{
+      "cpu_raw_json"};
+  constexpr libkineto::MetadataField<libkineto::RawJson> kGpuRawJson{
+      "gpu_raw_json"};
+  const std::string cpuRawValue = R"({"cpu":"raw-json-value"})";
+  const std::string gpuRawValue = R"([1,{"gpu":"raw-json-value"}])";
+
+  PerfettoTraceLogger logger(/*packet_compression_enabled=*/false);
+  ASSERT_TRUE(logger.initializeOutputStream(traceFile.path()));
+
+  libkineto::GenericTraceActivity cpuActivity;
+  cpuActivity.startTime = 1000;
+  cpuActivity.endTime = 1500;
+  cpuActivity.activityType = libkineto::ActivityType::CPU_OP;
+  cpuActivity.activityName = "raw_json_cpu";
+  cpuActivity.device = processId();
+  cpuActivity.resource = 1;
+  cpuActivity.threadId = 1;
+  cpuActivity.addMetadata(kCpuRawJson, libkineto::RawJson{cpuRawValue});
+  cpuActivity.addTypedMetadata(
+      "custom_shapes", libkineto::InputShapes{std::vector<int64_t>{2, 3}});
+  logger.handleActivity(cpuActivity);
+
+  libkineto::GenericTraceActivity gpuActivity;
+  gpuActivity.startTime = 2000;
+  gpuActivity.endTime = 2500;
+  gpuActivity.activityType = libkineto::ActivityType::CONCURRENT_KERNEL;
+  gpuActivity.activityName = "raw_json_gpu";
+  gpuActivity.device = 1;
+  gpuActivity.resource = 3;
+  gpuActivity.id = kGpuCorrelationId;
+  gpuActivity.addMetadata(libkineto::CudaMetadataFields::kDevice, int64_t{1});
+  gpuActivity.addMetadata(libkineto::CudaMetadataFields::kStream, int64_t{3});
+  gpuActivity.addMetadata(kGpuRawJson, libkineto::RawJson{gpuRawValue});
+  gpuActivity.addTypedMetadata(
+      "custom_shapes", libkineto::InputShapes{std::vector<int64_t>{4, 5}});
+  logger.handleActivity(gpuActivity);
+
+  logger.finalizeTrace();
+
+  std::ifstream trace(traceFile.path(), std::ios::binary);
+  const std::vector<uint8_t> bytes(
+      (std::istreambuf_iterator<char>(trace)),
+      std::istreambuf_iterator<char>());
+  EXPECT_TRUE(containsBytes(bytes, cpuRawValue));
+  EXPECT_TRUE(containsBytes(bytes, "[[2, 3]]"));
+
+  const DecodedGpuEvent gpuEvent =
+      decodeGpuEvent(traceFile.path(), kGpuCorrelationId);
+  ASSERT_TRUE(gpuEvent.found);
+  const auto gpuRawIid =
+      gpuEvent.argIidByName.find(std::string{kGpuRawJson.name});
+  ASSERT_NE(gpuRawIid, gpuEvent.argIidByName.end());
+  EXPECT_EQ(gpuEvent.launchStringArgs.at(gpuRawIid->second), gpuRawValue);
+  EXPECT_EQ(
+      gpuEvent.launchStringArgs.at(gpuEvent.argIidByName.at("custom_shapes")),
+      "[[4, 5]]");
+}
+
+TEST(OutputPerfettoTest, ClampsSignedTypedMetadataValues) {
+  const auto traceFile = createTempTraceFile(
+      "PerfettoTraceLoggerTest.clamped_metadata.", /*suffix=*/"");
+  constexpr int64_t kCorrelationId = 100;
+  constexpr uint64_t kIidDevice = 15;
+
+  {
+    PerfettoTraceLogger logger(/*packet_compression_enabled=*/false);
+    ASSERT_TRUE(logger.initializeOutputStream(traceFile.path()));
+    libkineto::GenericTraceActivity kernel;
+    kernel.startTime = 1000;
+    kernel.endTime = 2000;
+    kernel.activityType = libkineto::ActivityType::CONCURRENT_KERNEL;
+    kernel.activityName = "clamped_metadata_test_kernel";
+    kernel.device = 1;
+    kernel.resource = 3;
+    kernel.id = kCorrelationId;
+    namespace fields = libkineto::CudaMetadataFields;
+    kernel.addMetadata(
+        fields::kGrid,
+        std::vector<int64_t>{
+            std::numeric_limits<int64_t>::min(),
+            std::numeric_limits<int64_t>::max(),
+            3});
+    kernel.addMetadata(fields::kBlock, std::vector<int64_t>{1, 1, 1});
+    kernel.addMetadata(fields::kDevice, std::numeric_limits<int64_t>::min());
+    kernel.addMetadata(fields::kChannel, std::numeric_limits<uint64_t>::max());
+    logger.handleActivity(kernel);
+    logger.finalizeTrace();
+  }
+
+  auto ev = decodeGpuEvent(traceFile.path(), kCorrelationId);
+  ASSERT_TRUE(ev.found);
+  EXPECT_EQ(
+      ev.gridDim,
+      (std::array<uint32_t, 3>{0u, std::numeric_limits<uint32_t>::max(), 3u}));
+  ASSERT_EQ(ev.launchArgs.count(kIidDevice), 1u);
+  EXPECT_EQ(ev.launchArgs.at(kIidDevice), 0u);
+}
+
+TEST(OutputPerfettoTest, KernelOnlyArgsSuppressedOnNonKernelStage) {
+  // The same typed metadata as the kernel test, but run on a non-kernel
+  // (memcpy) stage: the stage gate drops the kernel-only args (shared mem,
+  // occupancy) while the stage-agnostic arg (device) still emits.
+  const auto traceFile =
+      createTempTraceFile("PerfettoTraceLoggerTest.gate.", /*suffix=*/"");
+  const std::string& outputPath = traceFile.path();
+  constexpr int64_t kCorrelationId = 7777;
+  constexpr uint64_t kIidSharedMemDynamic = 4;
+  constexpr uint64_t kIidOccupancyLimitWarps = 9;
+  constexpr uint64_t kIidDevice = 15;
+
+  {
+    PerfettoTraceLogger logger(/*packet_compression_enabled=*/false);
+    ASSERT_TRUE(logger.initializeOutputStream(outputPath));
+    TypedGpuActivity memcpy;
+    memcpy.startTime = 1000;
+    memcpy.endTime = 2000;
+    memcpy.activityType = libkineto::ActivityType::GPU_MEMCPY;
+    memcpy.activityName = "Memcpy HtoD";
+    memcpy.device = 1;
+    memcpy.resource = 3;
+    memcpy.id = kCorrelationId;
+    logger.handleActivity(memcpy);
+    logger.finalizeTrace();
+  }
+
+  auto ev = decodeGpuEvent(outputPath, kCorrelationId);
+  ASSERT_TRUE(ev.found) << "memcpy render-stage event was not emitted";
+  EXPECT_EQ(ev.launchArgs[kIidDevice], 1u); // stage-agnostic → emitted
+  EXPECT_EQ(ev.launchArgs.count(kIidSharedMemDynamic), 0u)
+      << "shared mem (kernel-only) must not appear on a memcpy launch";
+  EXPECT_EQ(ev.launchArgs.count(kIidOccupancyLimitWarps), 0u)
+      << "occupancy (kernel-only) must not appear on a memcpy launch";
+}
+
+TEST(OutputPerfettoTest, EmitsDynamicArgsForUnmodeledMetadataFields) {
+  // Drive a peer-to-peer GPU_MEMCPY whose typed metadata carries the
+  // P2P-only keys (fromDevice / inDevice / toDevice, fromContext /
+  // inContext / toContext) that have no stable ComputeArgIid. This is the
+  // render-stage analog of the TrackEvent debug_annotations fallback:
+  // assert the producer
+  //   - keeps the curated stable args on their `ComputeArgIid` iids, and
+  //   - routes every unmodeled key to a dynamically-interned compute-arg
+  //     name (iid >= kFirstDynamicComputeArgNameIid) with a matching
+  //     launch.arg, so nothing is silently dropped.
+  // The mechanism is stage-independent; exercising the P2P memcpy keeps
+  // the test tied to the concrete coverage gap that motivated it. `stream`
+  // keeps its stable iid; `bytes` is a demoted field, so it rides the
+  // fallback under its raw kineto key.
+  const auto traceFile = createTempTraceFile(
+      "PerfettoTraceLoggerTest.gpu_fallback.", /*suffix=*/"");
+  const std::string& outputPath = traceFile.path();
+
+  constexpr int64_t kCorrelationId = 4242;
+  constexpr int32_t kGpuDevice = 2; // matches inDevice
+  constexpr int32_t kGpuStream = 5;
+  constexpr uint64_t kIidStream = 16;
+  // First dynamic compute-arg-name iid; mirrors
+  // kFirstDynamicComputeArgNameIid in PerfettoTraceLogger.cpp. Reproduced
+  // here so the test breaks loudly if the base shifts into the stable
+  // enum range.
+  constexpr uint64_t kFirstDynamicIid = 64;
+
+  {
+    PerfettoTraceLogger logger(/*packet_compression_enabled=*/false);
+    ASSERT_TRUE(logger.initializeOutputStream(outputPath));
+
+    libkineto::GenericTraceActivity memcpy;
+    memcpy.startTime = 1000;
+    memcpy.endTime = 2000;
+    memcpy.activityType = libkineto::ActivityType::GPU_MEMCPY;
+    memcpy.activityName = "Memcpy PtoP (Device -> Device)";
+    memcpy.device = kGpuDevice;
+    memcpy.resource = kGpuStream;
+    memcpy.id = kCorrelationId;
+    // CUPTI MemcpyPtoP-shaped metadata (CuptiActivity.h): the peer-to-peer
+    // record carries from/in/to device + context instead of the plain
+    // device / context the regular memcpy emits, so all six are unmodeled
+    // and must flow through the fallback.
+    namespace fields = libkineto::CudaMetadataFields;
+    memcpy.addMetadata(fields::kFromDevice, uint64_t{1});
+    memcpy.addMetadata(fields::kInDevice, static_cast<uint64_t>(kGpuDevice));
+    memcpy.addMetadata(fields::kToDevice, uint64_t{3});
+    memcpy.addMetadata(fields::kFromContext, uint64_t{7});
+    memcpy.addMetadata(fields::kInContext, uint64_t{8});
+    memcpy.addMetadata(fields::kToContext, uint64_t{9});
+    memcpy.addMetadata(fields::kStream, static_cast<int64_t>(kGpuStream));
+    memcpy.addMetadata(fields::kBytes, uint64_t{4096});
+
+    logger.handleActivity(memcpy);
+    logger.finalizeTrace();
+  }
+
+  bool foundEvent = false;
+  std::map<uint64_t, uint64_t> launchArgsUint;
+  std::map<uint64_t, std::string> computeArgNames; // iid -> name
+
+  forEachTracePacket(outputPath, [&](const protozero::ConstBytes& pktBytes) {
+    perfetto::protos::pbzero::TracePacket_Decoder pkt(
+        pktBytes.data, pktBytes.size);
+    // InternedComputeArgName lives at field 1001 on InternedData (above
+    // InternedData_Decoder's MAX_FIELD_ID), so reach for it via raw field
+    // iteration — same approach the kernel test uses for field 1000.
+    if (pkt.has_interned_data()) {
+      auto idBlob = pkt.interned_data();
+      protozero::ProtoDecoder dec(idBlob.data, idBlob.size);
+      for (auto f = dec.ReadField(); f.valid(); f = dec.ReadField()) {
+        if (f.id() != 1001) {
+          continue;
+        }
+        auto nBlob = f.as_bytes();
+        perfetto::protos::pbzero::InternedComputeArgName_Decoder n(
+            nBlob.data, nBlob.size);
+        if (n.has_iid() && n.has_name()) {
+          computeArgNames[n.iid()] = n.name().ToStdString();
+        }
+      }
+    }
+
+    if (!pkt.has_gpu_render_stage_event()) {
+      return;
+    }
+    auto evBlob = pkt.gpu_render_stage_event();
+    perfetto::protos::pbzero::GpuRenderStageEvent_Decoder ev(
+        evBlob.data, evBlob.size);
+    if (ev.event_id() != static_cast<uint64_t>(kCorrelationId)) {
+      return;
+    }
+    foundEvent = true;
+    ASSERT_TRUE(ev.has_launch())
+        << "memcpy event missing ComputeKernelLaunch sub-message";
+    auto launchBlob = ev.launch();
+    perfetto::protos::pbzero::GpuRenderStageEvent_ComputeKernelLaunch_Decoder
+        launch(launchBlob.data, launchBlob.size);
+    for (auto it = launch.args(); it; ++it) {
+      perfetto::protos::pbzero::GpuRenderStageEvent_ExtraComputeArg_Decoder arg(
+          *it);
+      if (arg.has_uint_value()) {
+        launchArgsUint[arg.name_iid()] = arg.uint_value();
+      }
+    }
+  });
+
+  ASSERT_TRUE(foundEvent) << "memcpy render-stage event was not emitted";
+
+  // `stream` keeps its stable iid.
+  EXPECT_EQ(launchArgsUint[kIidStream], static_cast<uint64_t>(kGpuStream));
+
+  // Build name -> iid from the interned table. This carries BOTH the
+  // static `kGpuComputeArgNames` entries and the dynamic fallback names —
+  // they share field 1001 — so the stable-range check below is scoped to
+  // the fallback keys specifically.
+  std::map<std::string, uint64_t> iidByName;
+  for (const auto& [iid, name] : computeArgNames) {
+    iidByName[name] = iid;
+  }
+
+  // Every unmodeled P2P key — plus the demoted `bytes` field (which keeps
+  // its raw kineto key, no longer renamed to `num_bytes`) — is recoverable
+  // via a dynamically-interned name (clear of the stable enum range) plus
+  // a matching launch arg carrying its value.
+  const std::map<std::string, uint64_t> expected = {
+      {"fromDevice", 1u},
+      {"inDevice", static_cast<uint64_t>(kGpuDevice)},
+      {"toDevice", 3u},
+      {"fromContext", 7u},
+      {"inContext", 8u},
+      {"toContext", 9u},
+      {"bytes", 4096u},
+  };
+  for (const auto& [name, value] : expected) {
+    auto it = iidByName.find(name);
+    ASSERT_NE(it, iidByName.end())
+        << "no InternedComputeArgName emitted for fallback key '" << name
+        << "'";
+    EXPECT_GE(it->second, kFirstDynamicIid)
+        << "fallback key '" << name << "' collided with the stable iid range";
+    EXPECT_EQ(launchArgsUint[it->second], value)
+        << "fallback launch arg '" << name << "' has wrong value";
+  }
 }
 
 namespace {
@@ -2242,4 +4122,808 @@ TEST(OutputPerfettoTest, UnresolvedTidEventsFoldOntoMainThread) {
       << "the tid=0 activity must be emitted (not dropped) as one slice begin";
   EXPECT_EQ(sliceEndCount, 1)
       << "the tid=0 activity's slice end must be emitted";
+}
+
+TEST(
+    OutputPerfettoTest,
+    SubdeviceHwQueuesParentUnderSubdeviceWithResourceOrder) {
+  // When an activity carries a registered subdevice as deviceId, its hardware
+  // queue hangs directly under that subdevice track (inheriting gpu_id from
+  // the root GPU track) instead of creating a `Channels`/`Queues` group on the
+  // root. The queue track uses the registered resource name and sort order so
+  // render-stage events and resource slices align under the same subdevice.
+  const auto traceFile = createTempTraceFile(
+      "PerfettoTraceLoggerTest.subdevice_hw_queue.", /*suffix=*/"");
+  const std::string& outputPath = traceFile.path();
+
+  constexpr int64_t kRootDeviceId = 2;
+  constexpr int64_t kSubdeviceId = 100;
+  constexpr int64_t kComputeResId = 0;
+  constexpr int64_t kDmaLane0ResId = 1 + (1 << 8);
+  constexpr int64_t kDmaLane1ResId = 1 + (2 << 8);
+  constexpr int64_t kStatsResId = 3;
+
+  {
+    PerfettoTraceLogger logger(/*packet_compression_enabled=*/false);
+    ASSERT_TRUE(logger.initializeOutputStream(outputPath));
+
+    const std::string deviceProperties =
+        R"({"id": 2, "name": "Accel", "vendor": "Example"},)"
+        R"({"id": 100, "parentId": 2, "name": "Subdevice A"})";
+    logger.handleTraceStart({}, deviceProperties);
+    logger.handleDeviceInfo({kRootDeviceId, 0, "Device 2", "Device 2"});
+    logger.handleDeviceInfo({kSubdeviceId, 0, "Subdevice A", "Subdevice A"});
+    logger.handleResourceInfo({kComputeResId, 0, kSubdeviceId, "Compute"});
+    logger.handleResourceInfo({kDmaLane0ResId, 1, kSubdeviceId, "DMA"});
+    logger.handleResourceInfo({kDmaLane1ResId, 1, kSubdeviceId, "DMA"});
+    logger.handleResourceInfo({kStatsResId, 3, kSubdeviceId, "Stats"});
+
+    libkineto::GenericTraceActivity kernel;
+    kernel.startTime = 1000;
+    kernel.endTime = 2000;
+    kernel.activityType = libkineto::ActivityType::CONCURRENT_KERNEL;
+    kernel.activityName = "subdevice_gemm";
+    kernel.device = kSubdeviceId;
+    kernel.resource = kComputeResId;
+    logger.handleActivity(kernel);
+
+    libkineto::GenericTraceActivity dma0;
+    dma0.startTime = 2100;
+    dma0.endTime = 2400;
+    dma0.activityType = libkineto::ActivityType::GPU_MEMCPY;
+    dma0.activityName = "dma_h2d_0";
+    dma0.device = kSubdeviceId;
+    dma0.resource = kDmaLane0ResId;
+    logger.handleActivity(dma0);
+
+    libkineto::GenericTraceActivity dma1;
+    dma1.startTime = 2500;
+    dma1.endTime = 2800;
+    dma1.activityType = libkineto::ActivityType::GPU_MEMCPY;
+    dma1.activityName = "dma_h2d_1";
+    dma1.device = kSubdeviceId;
+    dma1.resource = kDmaLane1ResId;
+    logger.handleActivity(dma1);
+
+    // Generic resource slices on Subdevice A: one on a sibling resource
+    // ("Stats") and one sharing the "Compute" resource with the render-stage
+    // queue.
+    libkineto::GenericTraceActivity statsSlice;
+    statsSlice.startTime = 3000;
+    statsSlice.endTime = 3500;
+    statsSlice.activityType = libkineto::ActivityType::USER_ANNOTATION;
+    statsSlice.activityName = "stat_slice";
+    statsSlice.device = kSubdeviceId;
+    statsSlice.resource = kStatsResId;
+    logger.handleActivity(statsSlice);
+
+    libkineto::GenericTraceActivity computeSlice;
+    computeSlice.startTime = 3600;
+    computeSlice.endTime = 4000;
+    computeSlice.activityType = libkineto::ActivityType::USER_ANNOTATION;
+    computeSlice.activityName = "compute_resource_slice";
+    computeSlice.device = kSubdeviceId;
+    computeSlice.resource = kComputeResId;
+    logger.handleActivity(computeSlice);
+
+    logger.finalizeTrace();
+  }
+
+  struct TrackDesc {
+    uint64_t uuid{0};
+    uint64_t parentUuid{0};
+    std::string name;
+    std::optional<int32_t> siblingOrderRank;
+    std::optional<int32_t> gpuId;
+    std::optional<uint64_t> hwQueueIid;
+  };
+  std::vector<TrackDesc> tracks;
+  std::vector<std::pair<std::optional<int32_t>, uint64_t>>
+      renderStageGpuAndQueue;
+
+  forEachTracePacket(outputPath, [&](const protozero::ConstBytes& pktBytes) {
+    perfetto::protos::pbzero::TracePacket_Decoder pkt(
+        pktBytes.data, pktBytes.size);
+    if (pkt.has_track_descriptor()) {
+      const auto tdBlob = pkt.track_descriptor();
+      perfetto::protos::pbzero::TrackDescriptor_Decoder td(
+          tdBlob.data, tdBlob.size);
+      TrackDesc desc;
+      desc.uuid = td.uuid();
+      desc.parentUuid = td.parent_uuid();
+      if (td.has_name()) {
+        desc.name = td.name().ToStdString();
+      }
+      if (td.has_sibling_order_rank()) {
+        desc.siblingOrderRank = td.sibling_order_rank();
+      }
+      const auto generic = decodeGenericGpuDescriptor(tdBlob);
+      desc.gpuId = generic.gpuId;
+      desc.hwQueueIid = generic.hwQueueIid;
+      tracks.push_back(std::move(desc));
+    }
+    if (pkt.has_gpu_render_stage_event()) {
+      perfetto::protos::pbzero::GpuRenderStageEvent_Decoder ev(
+          pkt.gpu_render_stage_event());
+      std::optional<int32_t> gpuId;
+      if (ev.has_gpu_id()) {
+        gpuId = ev.gpu_id();
+      }
+      renderStageGpuAndQueue.emplace_back(gpuId, ev.hw_queue_iid());
+    }
+  });
+
+  // No `Channels`, `Queues`, or `"Device 2"` placeholder track should be
+  // created.
+  for (const auto& t : tracks) {
+    EXPECT_NE(t.name, "Channels");
+    EXPECT_NE(t.name, "Queues");
+    EXPECT_NE(t.name, "Device 2");
+  }
+
+  // Find root Accel #3 track and Subdevice A track (each emitted once).
+  uint64_t rootUuid = 0;
+  uint64_t subdeviceUuid = 0;
+  int rootCount = 0;
+  int subdeviceCount = 0;
+  for (const auto& t : tracks) {
+    if (t.name == "Accel #3") {
+      rootUuid = t.uuid;
+      ++rootCount;
+      EXPECT_EQ(t.parentUuid, 0u);
+      EXPECT_EQ(t.gpuId, std::optional<int32_t>{kRootDeviceId});
+    } else if (t.name == "Subdevice A") {
+      subdeviceUuid = t.uuid;
+      ++subdeviceCount;
+      EXPECT_EQ(t.parentUuid, rootUuid);
+      EXPECT_FALSE(t.gpuId.has_value());
+    }
+  }
+  ASSERT_EQ(rootCount, 1);
+  ASSERT_EQ(subdeviceCount, 1);
+  ASSERT_NE(rootUuid, 0u);
+  ASSERT_NE(subdeviceUuid, 0u);
+
+  // Verify HW queues and resource tracks all parent directly under Subdevice A
+  // with matching resource names and sort indices.
+  std::optional<uint64_t> computeHwQueueIid;
+  std::optional<uint64_t> dmaHwQueueIid;
+  bool foundStats = false;
+  bool foundComputeResourceTrack = false;
+  for (const auto& t : tracks) {
+    if (t.name == "Compute" && t.hwQueueIid.has_value()) {
+      EXPECT_EQ(t.parentUuid, subdeviceUuid);
+      EXPECT_EQ(t.siblingOrderRank, std::optional<int32_t>{0});
+      computeHwQueueIid = t.hwQueueIid;
+    } else if (t.name == "Compute" && !t.hwQueueIid.has_value()) {
+      EXPECT_EQ(t.parentUuid, subdeviceUuid);
+      EXPECT_EQ(t.siblingOrderRank, std::optional<int32_t>{0});
+      foundComputeResourceTrack = true;
+    } else if (t.name == "DMA" && t.hwQueueIid.has_value()) {
+      EXPECT_EQ(t.parentUuid, subdeviceUuid);
+      EXPECT_EQ(t.siblingOrderRank, std::optional<int32_t>{1});
+      dmaHwQueueIid = t.hwQueueIid;
+    } else if (t.name == "Stats") {
+      EXPECT_EQ(t.parentUuid, subdeviceUuid);
+      EXPECT_EQ(t.siblingOrderRank, std::optional<int32_t>{3});
+      foundStats = true;
+    }
+  }
+  ASSERT_TRUE(computeHwQueueIid.has_value());
+  ASSERT_TRUE(dmaHwQueueIid.has_value());
+  EXPECT_NE(*computeHwQueueIid, *dmaHwQueueIid);
+  EXPECT_TRUE(foundStats);
+  EXPECT_TRUE(foundComputeResourceTrack);
+
+  // All 3 render-stage events carry root gpu_id == 2; both DMA lanes share the
+  // same DMA hw_queue_iid.
+  ASSERT_EQ(renderStageGpuAndQueue.size(), 3u);
+  EXPECT_EQ(renderStageGpuAndQueue[0].first, std::optional<int32_t>{2});
+  EXPECT_EQ(renderStageGpuAndQueue[0].second, *computeHwQueueIid);
+  EXPECT_EQ(renderStageGpuAndQueue[1].first, std::optional<int32_t>{2});
+  EXPECT_EQ(renderStageGpuAndQueue[1].second, *dmaHwQueueIid);
+  EXPECT_EQ(renderStageGpuAndQueue[2].first, std::optional<int32_t>{2});
+  EXPECT_EQ(renderStageGpuAndQueue[2].second, *dmaHwQueueIid);
+}
+
+TEST(OutputPerfettoTest, SubdeviceRenderStageEmitsUnregisteredRootGpuTrack) {
+  // Even if `handleDeviceInfo` was never called for the root physical GPU,
+  // `emitDeviceChainDescriptors` must emit the physical GPU root matching
+  // `rootDeviceId()` so the track tree and `GpuRenderStageEvent.gpu_id` agree,
+  // and a later `handleDeviceInfo` + resource slice must reuse that same UUID.
+  const auto traceFile = createTempTraceFile(
+      "PerfettoTraceLoggerTest.subdevice_unregistered_root.", /*suffix=*/"");
+  const std::string& outputPath = traceFile.path();
+
+  constexpr int64_t kRootDeviceId = 2;
+  constexpr int64_t kSubdeviceId = 900002;
+  constexpr int64_t kComputeResId = 0;
+
+  {
+    PerfettoTraceLogger logger(/*packet_compression_enabled=*/false);
+    ASSERT_TRUE(logger.initializeOutputStream(outputPath));
+
+    logger.handleTraceStart(
+        {},
+        R"({"id": 2, "name": "Accel", "vendor": "Example"},)"
+        R"({"id": 900002, "parentId": 2, "name": "Subdevice A"})");
+    logger.handleDeviceInfo({kSubdeviceId, 0, "Subdevice A", "Subdevice A"});
+    logger.handleResourceInfo({kComputeResId, 0, kSubdeviceId, "Compute"});
+
+    libkineto::GenericTraceActivity kernel;
+    kernel.startTime = 1000;
+    kernel.endTime = 2000;
+    kernel.activityType = libkineto::ActivityType::CONCURRENT_KERNEL;
+    kernel.activityName = "subdevice_kernel";
+    kernel.device = kSubdeviceId;
+    kernel.resource = kComputeResId;
+    logger.handleActivity(kernel);
+
+    // Register root device later and emit a direct resource slice on it.
+    logger.handleDeviceInfo({kRootDeviceId, 0, "Device 2", "Device 2"});
+    logger.handleResourceInfo({7, 0, kRootDeviceId, "Root Resource"});
+    libkineto::GenericTraceActivity rootSlice;
+    rootSlice.startTime = 2100;
+    rootSlice.endTime = 2500;
+    rootSlice.activityType = libkineto::ActivityType::USER_ANNOTATION;
+    rootSlice.activityName = "root_slice";
+    rootSlice.device = kRootDeviceId;
+    rootSlice.resource = 7;
+    logger.handleActivity(rootSlice);
+
+    logger.finalizeTrace();
+  }
+
+  int accelRootCount = 0;
+  uint64_t accelRootUuid = 0;
+  uint64_t subdeviceUuid = 0;
+  uint64_t rootResourceUuid = 0;
+  std::optional<int32_t> eventGpuId;
+
+  forEachTracePacket(outputPath, [&](const protozero::ConstBytes& pktBytes) {
+    perfetto::protos::pbzero::TracePacket_Decoder pkt(
+        pktBytes.data, pktBytes.size);
+    if (pkt.has_track_descriptor()) {
+      const auto tdBlob = pkt.track_descriptor();
+      perfetto::protos::pbzero::TrackDescriptor_Decoder td(
+          tdBlob.data, tdBlob.size);
+      const std::string name = td.has_name() ? td.name().ToStdString() : "";
+      const auto generic = decodeGenericGpuDescriptor(tdBlob);
+      if (name == "Accel #3") {
+        ++accelRootCount;
+        accelRootUuid = td.uuid();
+        EXPECT_EQ(td.parent_uuid(), 0u);
+        EXPECT_EQ(generic.gpuId, std::optional<int32_t>{kRootDeviceId});
+      } else if (name == "Subdevice A") {
+        subdeviceUuid = td.uuid();
+        EXPECT_EQ(td.parent_uuid(), accelRootUuid);
+        EXPECT_FALSE(generic.gpuId.has_value());
+      } else if (name == "Root Resource") {
+        rootResourceUuid = td.uuid();
+        EXPECT_EQ(td.parent_uuid(), accelRootUuid);
+      }
+    }
+    if (pkt.has_gpu_render_stage_event()) {
+      perfetto::protos::pbzero::GpuRenderStageEvent_Decoder ev(
+          pkt.gpu_render_stage_event());
+      ASSERT_TRUE(ev.has_gpu_id());
+      eventGpuId = ev.gpu_id();
+    }
+  });
+
+  EXPECT_EQ(accelRootCount, 1)
+      << "root physical GPU track must be emitted once";
+  EXPECT_NE(accelRootUuid, 0u);
+  EXPECT_NE(subdeviceUuid, 0u);
+  EXPECT_NE(rootResourceUuid, 0u);
+  EXPECT_EQ(eventGpuId, std::optional<int32_t>{kRootDeviceId});
+}
+
+TEST(
+    OutputPerfettoTest,
+    OrphanSubdeviceResourceThenRenderStageUsesConsistentRoot) {
+  // When a subdevice names a parent that is neither registered via
+  // `handleDeviceInfo` nor declared in `deviceProperties`, a resource slice
+  // arriving before a render stage must not emit the subdevice as a fake
+  // physical GPU root with its own `gpu_id`. When the render stage later
+  // resolves the unregistered parent root, the subdevice is reparented under
+  // that root so the hierarchy and `GpuRenderStageEvent.gpu_id` agree.
+  const auto traceFile = createTempTraceFile(
+      "PerfettoTraceLoggerTest.orphan_subdevice_order.", /*suffix=*/"");
+  const std::string& outputPath = traceFile.path();
+
+  constexpr int64_t kOrphanSubdeviceId = 700001;
+  constexpr int64_t kUnknownParentId = 700099;
+  constexpr int64_t kResourceId = 3;
+
+  {
+    PerfettoTraceLogger logger(/*packet_compression_enabled=*/false);
+    ASSERT_TRUE(logger.initializeOutputStream(outputPath));
+
+    logger.handleTraceStart(
+        {}, R"({"id": 700001, "parentId": 700099, "name": "Orphan"})");
+    logger.handleDeviceInfo({kOrphanSubdeviceId, 0, "Orphan", "Orphan"});
+    logger.handleResourceInfo({kResourceId, 0, kOrphanSubdeviceId, "Orphan Q"});
+
+    // Resource slice arrives first.
+    libkineto::GenericTraceActivity resSlice;
+    resSlice.startTime = 1000;
+    resSlice.endTime = 1500;
+    resSlice.activityType = libkineto::ActivityType::USER_ANNOTATION;
+    resSlice.activityName = "orphan_slice";
+    resSlice.device = kOrphanSubdeviceId;
+    resSlice.resource = kResourceId;
+    logger.handleActivity(resSlice);
+
+    // Render stage arrives second on the same subdevice.
+    libkineto::GenericTraceActivity kernel;
+    kernel.startTime = 1600;
+    kernel.endTime = 2000;
+    kernel.activityType = libkineto::ActivityType::CONCURRENT_KERNEL;
+    kernel.activityName = "orphan_kernel";
+    kernel.device = kOrphanSubdeviceId;
+    kernel.resource = kResourceId;
+    logger.handleActivity(kernel);
+
+    logger.finalizeTrace();
+  }
+
+  std::vector<int32_t> rootGpuIds;
+  std::optional<int32_t> renderStageGpuId;
+  uint64_t parentRootUuid = 0;
+  uint64_t subdeviceUuid = 0;
+  uint64_t subdeviceFinalParentUuid = 0;
+  uint64_t resourceTrackParentUuid = 0;
+  uint64_t hwQueueParentUuid = 0;
+
+  forEachTracePacket(outputPath, [&](const protozero::ConstBytes& pktBytes) {
+    perfetto::protos::pbzero::TracePacket_Decoder pkt(
+        pktBytes.data, pktBytes.size);
+    if (pkt.has_track_descriptor()) {
+      const auto tdBlob = pkt.track_descriptor();
+      perfetto::protos::pbzero::TrackDescriptor_Decoder td(
+          tdBlob.data, tdBlob.size);
+      const std::string name = td.has_name() ? td.name().ToStdString() : "";
+      const auto generic = decodeGenericGpuDescriptor(tdBlob);
+      if (generic.gpuId.has_value()) {
+        rootGpuIds.push_back(*generic.gpuId);
+        if (*generic.gpuId == kUnknownParentId) {
+          parentRootUuid = td.uuid();
+        }
+      }
+      if (name == "Orphan") {
+        EXPECT_FALSE(generic.gpuId.has_value())
+            << "subdevice must never be emitted with a fake physical gpu_id";
+        subdeviceUuid = td.uuid();
+        subdeviceFinalParentUuid = td.parent_uuid();
+      } else if (name == "Orphan Q") {
+        if (generic.hwQueueIid.has_value()) {
+          hwQueueParentUuid = td.parent_uuid();
+        } else {
+          resourceTrackParentUuid = td.parent_uuid();
+        }
+      }
+    }
+    if (pkt.has_gpu_render_stage_event()) {
+      perfetto::protos::pbzero::GpuRenderStageEvent_Decoder ev(
+          pkt.gpu_render_stage_event());
+      ASSERT_TRUE(ev.has_gpu_id());
+      renderStageGpuId = ev.gpu_id();
+    }
+  });
+
+  EXPECT_EQ(
+      rootGpuIds, std::vector<int32_t>{static_cast<int32_t>(kUnknownParentId)});
+  EXPECT_NE(parentRootUuid, 0u);
+  EXPECT_NE(subdeviceUuid, 0u);
+  EXPECT_EQ(subdeviceFinalParentUuid, parentRootUuid);
+  EXPECT_EQ(resourceTrackParentUuid, subdeviceUuid);
+  EXPECT_EQ(hwQueueParentUuid, subdeviceUuid);
+  EXPECT_EQ(
+      renderStageGpuId,
+      std::optional<int32_t>{static_cast<int32_t>(kUnknownParentId)});
+}
+
+TEST(
+    OutputPerfettoTest,
+    DevicePropertiesResolvesVendorPerDeviceAndCudaViaComputeMajor) {
+  const auto traceFile = createTempTraceFile(
+      "PerfettoTraceLoggerTest.per_device_vendor.", /*suffix=*/"");
+  const std::string& outputPath = traceFile.path();
+
+  {
+    PerfettoTraceLogger logger(/*packet_compression_enabled=*/false);
+    ASSERT_TRUE(logger.initializeOutputStream(outputPath));
+    // Device 0 is a Tesla V100 with no "NVIDIA" substring in its name,
+    // identified as CUDA via computeMajor + CUDA-only regsPerMultiprocessor.
+    // Device 1 is a co-resident plugin accelerator with explicit vendor/arch.
+    // Device 2 is a ROCm GPU with computeMajor +
+    // maxSharedMemoryPerMultiProcessor and no "AMD" in its name, which must
+    // resolve to AMD (never NVIDIA).
+    logger.handleTraceStart(
+        /*metadata=*/{},
+        R"({"id": 0, "name": "Tesla V100-SXM2-16GB", "computeMajor": 7, "computeMinor": 0, "regsPerMultiprocessor": 65536},)"
+        R"({"id": 1, "name": "CustomAccel", "vendor": "CustomVendor", "architecture": "CustomArch"},)"
+        R"({"id": 2, "name": "Radeon RX 7900 XTX", "computeMajor": 11, "computeMinor": 0, "maxSharedMemoryPerMultiProcessor": 65536})");
+    logger.finalizeTrace();
+  }
+
+  std::vector<std::tuple<std::string, std::string, std::string>> gpus;
+  forEachTracePacket(outputPath, [&](const protozero::ConstBytes& pktBytes) {
+    perfetto::protos::pbzero::TracePacket_Decoder pkt(
+        pktBytes.data, pktBytes.size);
+    if (!pkt.has_gpu_info()) {
+      return;
+    }
+    perfetto::protos::pbzero::GpuInfo_Decoder info(pkt.gpu_info());
+    for (auto it = info.gpus(); it; ++it) {
+      perfetto::protos::pbzero::GpuInfo_Gpu_Decoder gpu(*it);
+      gpus.emplace_back(
+          gpu.has_name() ? gpu.name().ToStdString() : "",
+          gpu.has_vendor() ? gpu.vendor().ToStdString() : "",
+          gpu.has_architecture() ? gpu.architecture().ToStdString() : "");
+    }
+  });
+
+  ASSERT_EQ(gpus.size(), 3u);
+  EXPECT_EQ(std::get<0>(gpus[0]), "Tesla V100-SXM2-16GB");
+  EXPECT_EQ(std::get<1>(gpus[0]), "NVIDIA");
+  EXPECT_EQ(std::get<2>(gpus[0]), "Volta");
+  EXPECT_EQ(std::get<0>(gpus[1]), "CustomAccel");
+  EXPECT_EQ(std::get<1>(gpus[1]), "CustomVendor");
+  EXPECT_EQ(std::get<2>(gpus[1]), "CustomArch");
+  EXPECT_EQ(std::get<0>(gpus[2]), "Radeon RX 7900 XTX");
+  EXPECT_EQ(std::get<1>(gpus[2]), "AMD");
+  EXPECT_EQ(std::get<2>(gpus[2]), "");
+}
+
+TEST(OutputPerfettoTest, SkipsNonFiniteWarpsPerSmAndOccupancyFailureSentinels) {
+  const auto traceFile = createTempTraceFile(
+      "PerfettoTraceLoggerTest.occupancy_sentinels.", /*suffix=*/"");
+  const std::string& outputPath = traceFile.path();
+
+  {
+    PerfettoTraceLogger logger(/*packet_compression_enabled=*/false);
+    ASSERT_TRUE(logger.initializeOutputStream(outputPath));
+    logger.handleTraceStart(
+        /*metadata=*/{}, R"({"id": 0, "name": "NVIDIA H100"})");
+
+    libkineto::GenericTraceActivity kernel;
+    kernel.startTime = 1000;
+    kernel.endTime = 2000;
+    kernel.activityType = libkineto::ActivityType::CONCURRENT_KERNEL;
+    kernel.activityName = "failed_occ_kernel";
+    kernel.device = 0;
+    kernel.resource = 7;
+    kernel.id = 1;
+    namespace fields = libkineto::CudaMetadataFields;
+    kernel.addMetadata(fields::kDevice, int64_t{0});
+    kernel.addMetadata(fields::kStream, int64_t{7});
+    kernel.addMetadata(fields::kBlockLimitBlocks, int64_t{0});
+    kernel.addMetadata(fields::kBlockLimitRegs, int64_t{0});
+    kernel.addMetadata(fields::kBlockLimitSharedMem, int64_t{0});
+    kernel.addMetadata(fields::kBlockLimitWarps, int64_t{0});
+    kernel.addMetadata(fields::kBlockLimitBarriers, int64_t{0});
+    kernel.addMetadata(fields::kEstAchievedOccupancyPercent, int64_t{-100});
+    kernel.addMetadata(
+        fields::kWarpsPerSm, std::numeric_limits<double>::infinity());
+    logger.handleActivity(kernel);
+    logger.finalizeTrace();
+  }
+
+  std::set<uint64_t> emittedArgIids;
+  forEachTracePacket(outputPath, [&](const protozero::ConstBytes& pktBytes) {
+    perfetto::protos::pbzero::TracePacket_Decoder pkt(
+        pktBytes.data, pktBytes.size);
+    if (!pkt.has_gpu_render_stage_event()) {
+      return;
+    }
+    perfetto::protos::pbzero::GpuRenderStageEvent_Decoder ev(
+        pkt.gpu_render_stage_event());
+    if (!ev.has_launch()) {
+      return;
+    }
+    perfetto::protos::pbzero::GpuRenderStageEvent_ComputeKernelLaunch_Decoder
+        launch(ev.launch());
+    for (auto it = launch.args(); it; ++it) {
+      perfetto::protos::pbzero::GpuRenderStageEvent_ExtraComputeArg_Decoder arg(
+          *it);
+      if (arg.has_name_iid()) {
+        emittedArgIids.insert(arg.name_iid());
+      }
+    }
+  });
+
+  // Stable ComputeArgIid values 6..12 cover occupancy_limit_* (6..10) and
+  // sm__maximum_warps_* (11..12); none may be emitted on failure sentinels.
+  for (uint64_t iid = 6; iid <= 12; ++iid) {
+    EXPECT_EQ(emittedArgIids.count(iid), 0u)
+        << "unexpected sentinel ComputeArgIid " << iid;
+  }
+}
+
+TEST(
+    OutputPerfettoTest,
+    FallbackGpuAnnotationOmitsEventIdAndUsesRegisteredResourceTrack) {
+  const auto traceFile = createTempTraceFile(
+      "PerfettoTraceLoggerTest.annotation_fallback_routing.", /*suffix=*/"");
+  const std::string& outputPath = traceFile.path();
+
+  {
+    PerfettoTraceLogger logger(/*packet_compression_enabled=*/false);
+    ASSERT_TRUE(logger.initializeOutputStream(outputPath));
+    logger.handleTraceStart(
+        /*metadata=*/{}, R"({"id": 0, "name": "Intel(R) Data Center GPU"})");
+    logger.handleDeviceInfo(libkineto::DeviceInfo(0, 0, "XPU 0", "XPU 0"));
+    logger.handleResourceInfo(libkineto::ResourceInfo(
+        /*id=*/1, /*sortIndex=*/1, /*deviceId=*/0, "stream 1"));
+
+    // Registered resource track: stays on its per-resource track.
+    libkineto::GenericTraceActivity onResource;
+    onResource.startTime = 1000;
+    onResource.endTime = 2000;
+    onResource.activityType = libkineto::ActivityType::GPU_USER_ANNOTATION;
+    onResource.activityName = "xpu_annot";
+    onResource.device = 0;
+    onResource.resource = 1;
+    onResource.id = 42;
+    logger.handleActivity(onResource);
+
+    // Unregistered resource: falls back to synthetic render-stage lane with no
+    // event_id (avoids colliding with runtime launch correlation ids).
+    libkineto::GenericTraceActivity unregistered;
+    unregistered.startTime = 3000;
+    unregistered.endTime = 4000;
+    unregistered.activityType = libkineto::ActivityType::GPU_USER_ANNOTATION;
+    unregistered.activityName = "unregistered_annot";
+    unregistered.device = 0;
+    unregistered.resource = -1;
+    unregistered.id = 99;
+    logger.handleActivity(unregistered);
+    logger.finalizeTrace();
+  }
+
+  int renderStageCount = 0;
+  bool fallbackHasEventId = false;
+  int resourceSliceBeginCount = 0;
+  forEachTracePacket(outputPath, [&](const protozero::ConstBytes& pktBytes) {
+    perfetto::protos::pbzero::TracePacket_Decoder pkt(
+        pktBytes.data, pktBytes.size);
+    if (pkt.has_gpu_render_stage_event()) {
+      ++renderStageCount;
+      perfetto::protos::pbzero::GpuRenderStageEvent_Decoder ev(
+          pkt.gpu_render_stage_event());
+      fallbackHasEventId |= ev.has_event_id();
+    }
+    if (pkt.has_track_event()) {
+      perfetto::protos::pbzero::TrackEvent_Decoder ev(pkt.track_event());
+      if (ev.type() == perfetto::protos::pbzero::TrackEvent::TYPE_SLICE_BEGIN) {
+        ++resourceSliceBeginCount;
+      }
+    }
+  });
+
+  EXPECT_EQ(renderStageCount, 1);
+  EXPECT_FALSE(fallbackHasEventId);
+  EXPECT_EQ(resourceSliceBeginCount, 1);
+}
+
+TEST(OutputPerfettoTest, ActivityTraceSavePerfettoWritesToExactPath) {
+  const auto traceFile = createTempTraceFile(
+      "OutputPerfettoTest.activity_trace.", /*suffix=*/".pftrace");
+  const std::string& outputPath = traceFile.path();
+
+  Config cfg;
+  auto memLogger = std::make_unique<MemoryTraceLogger>(cfg);
+  memLogger->handleTraceStart({}, "");
+
+  const int32_t kPid = processId();
+  memLogger->handleDeviceInfo(DeviceInfo(kPid, 0, "cpu", "CPU"), 0);
+  memLogger->handleResourceInfo(
+      ResourceInfo(/*id=*/77, /*sortIndex=*/0, /*deviceId=*/kPid, "worker_t"),
+      0);
+
+  auto buffers = std::make_unique<ActivityBuffers>();
+  auto cpuBuf = std::make_unique<CpuTraceBuffer>();
+  cpuBuf->span = TraceSpan(1000, 3000, "PyTorch Profiler");
+  GenericTraceActivity act(
+      cpuBuf->span, ActivityType::CPU_OP, "aten::add_perfetto_save");
+  act.startTime = 1200;
+  act.endTime = 2400;
+  act.device = kPid;
+  act.resource = 77;
+  act.threadId = 77;
+  memLogger->handleGenericActivity(act);
+  buffers->cpu.push_back(std::move(cpuBuf));
+  memLogger->finalizeTrace(cfg, std::move(buffers), 3000);
+
+  ActivityLoggerFactory factory;
+  factory.addProtocol(
+      "file", TraceFormat::Perfetto, [](const std::string& path) {
+        return std::unique_ptr<ActivityLogger>(new PerfettoTraceLogger(
+            path, /*packet_compression_enabled=*/false));
+      });
+
+  ActivityTrace trace(std::move(memLogger), factory);
+  trace.save(outputPath, TraceFormat::Perfetto);
+
+  ASSERT_TRUE(std::filesystem::exists(outputPath));
+  EXPECT_FALSE(std::filesystem::exists(outputPath + ".tmp"));
+
+  bool foundOpName = false;
+  forEachTracePacket(outputPath, [&](const protozero::ConstBytes& pktBytes) {
+    perfetto::protos::pbzero::TracePacket_Decoder pkt(
+        pktBytes.data, pktBytes.size);
+    if (!pkt.has_interned_data()) {
+      return;
+    }
+    perfetto::protos::pbzero::InternedData_Decoder interned(
+        pkt.interned_data());
+    for (auto it = interned.event_names(); it; ++it) {
+      perfetto::protos::pbzero::EventName_Decoder ev(*it);
+      if (ev.has_name() &&
+          ev.name().ToStdString() == "aten::add_perfetto_save") {
+        foundOpName = true;
+      }
+    }
+  });
+  EXPECT_TRUE(foundOpName)
+      << "ActivityTrace::save(Perfetto) must emit GenericTraceActivity slices";
+}
+
+TEST(
+    OutputPerfettoTest,
+    ActivityTraceSavePerfettoReportsWriteErrorOnMissingDir) {
+  Config cfg;
+  auto memLogger = std::make_unique<MemoryTraceLogger>(cfg);
+  memLogger->handleTraceStart({}, "");
+  memLogger->finalizeTrace(cfg, std::make_unique<ActivityBuffers>(), 0);
+
+  ActivityLoggerFactory factory;
+  factory.addProtocol(
+      "file", TraceFormat::Perfetto, [](const std::string& path) {
+        return std::unique_ptr<ActivityLogger>(new PerfettoTraceLogger(
+            path, /*packet_compression_enabled=*/false));
+      });
+
+  ActivityTrace trace(std::move(memLogger), factory);
+  EXPECT_THROW(
+      trace.save(
+          "/kineto-test-nonexistent-dir/trace.pftrace", TraceFormat::Perfetto),
+      std::system_error);
+}
+
+TEST(OutputPerfettoTest, ActivityTraceSavePerfettoRejectsEmptyPath) {
+  Config cfg;
+  auto memLogger = std::make_unique<MemoryTraceLogger>(cfg);
+  memLogger->handleTraceStart({}, "");
+  memLogger->finalizeTrace(cfg, std::make_unique<ActivityBuffers>(), 0);
+
+  ActivityLoggerFactory factory;
+  factory.addProtocol(
+      "file", TraceFormat::Perfetto, [](const std::string& path) {
+        return std::unique_ptr<ActivityLogger>(new PerfettoTraceLogger(
+            path, /*packet_compression_enabled=*/false));
+      });
+
+  ActivityTrace trace(std::move(memLogger), factory);
+  for (const std::string& emptyUrl :
+       {std::string(""), std::string("file://")}) {
+    try {
+      trace.save(emptyUrl, TraceFormat::Perfetto);
+      FAIL() << "expected std::system_error for empty URL '" << emptyUrl << "'";
+    } catch (const std::system_error& err) {
+      EXPECT_EQ(err.code(), std::make_error_code(std::errc::invalid_argument));
+    }
+  }
+}
+
+TEST(OutputPerfettoTest, BaseActivityTraceInterfaceRejectsUnsupportedFormat) {
+  class LegacyJsonOnlyTrace : public ActivityTraceInterface {
+   public:
+    using ActivityTraceInterface::save;
+    void save(const std::string& path) override {
+      savedPath = path;
+    }
+    std::string savedPath;
+  };
+
+  LegacyJsonOnlyTrace trace;
+  trace.save("/tmp/legacy.json", TraceFormat::ChromeJson);
+  EXPECT_EQ(trace.savedPath, "/tmp/legacy.json");
+  EXPECT_THROW(
+      trace.save("/tmp/legacy.pftrace", TraceFormat::Perfetto),
+      std::invalid_argument);
+}
+
+#ifdef KINETO_HAS_PERFETTO
+TEST(
+    OutputPerfettoTest,
+    ActivityProfilerControllerRegistersFilePerfettoFactory) {
+  const auto traceFile = createTempTraceFile(
+      "OutputPerfettoTest.controller_factory.", /*suffix=*/".pftrace");
+  const std::string& outputPath = traceFile.path();
+
+  auto logger = ActivityProfilerController::loggerFactory().makeLogger(
+      "file://" + outputPath, TraceFormat::Perfetto);
+  ASSERT_NE(logger, nullptr);
+  ASSERT_NE(dynamic_cast<PerfettoTraceLogger*>(logger.get()), nullptr);
+
+  Config cfg;
+  logger->handleTraceStart({}, "");
+  GenericTraceActivity act;
+  act.startTime = 1000;
+  act.endTime = 2000;
+  act.activityType = ActivityType::CPU_OP;
+  act.activityName = "controller_factory_op";
+  act.device = processId();
+  act.resource = 42;
+  act.threadId = 42;
+  logger->handleGenericActivity(act);
+  logger->finalizeTrace(cfg, std::make_unique<ActivityBuffers>(), 2000);
+
+  EXPECT_FALSE(logger->writeError());
+  ASSERT_TRUE(std::filesystem::exists(outputPath));
+  EXPECT_GT(std::filesystem::file_size(outputPath), 0u);
+}
+#endif
+
+TEST(OutputPerfettoTest, CStringPathConstructorBindsToPathNotBool) {
+  const auto traceFile = createTempTraceFile(
+      "OutputPerfettoTest.cstr_ctor.", /*suffix=*/".pftrace");
+  const std::string& outputPath = traceFile.path();
+
+  Config cfg;
+  PerfettoTraceLogger logger(
+      outputPath.c_str(), /*packet_compression_enabled=*/false);
+  logger.handleTraceStart({}, "");
+  logger.finalizeTrace(cfg, std::make_unique<ActivityBuffers>(), 0);
+
+  EXPECT_FALSE(logger.writeError());
+  ASSERT_TRUE(std::filesystem::exists(outputPath));
+  EXPECT_FALSE(std::filesystem::exists(outputPath + ".tmp"));
+  EXPECT_GT(std::filesystem::file_size(outputPath), 0u);
+}
+
+TEST(OutputPerfettoTest, FinalizeTraceCleansUpTempFileOnRenameFailure) {
+  const auto tempDir =
+      createTempTraceFile("OutputPerfettoTest.rename_fail_dir.", /*suffix=*/"");
+  const std::string dirPath = tempDir.path();
+  std::error_code ec;
+  std::filesystem::remove(dirPath, ec);
+  ASSERT_TRUE(std::filesystem::create_directory(dirPath, ec)) << ec.message();
+
+  Config cfg;
+  {
+    PerfettoTraceLogger logger(dirPath, /*packet_compression_enabled=*/false);
+    logger.handleTraceStart({}, "");
+    logger.finalizeTrace(cfg, std::make_unique<ActivityBuffers>(), 0);
+
+    EXPECT_TRUE(logger.writeError());
+    EXPECT_FALSE(std::filesystem::exists(dirPath + ".tmp"))
+        << "failed rename must clean up the temporary .tmp file";
+  }
+
+  std::filesystem::remove(dirPath, ec);
+}
+
+TEST(OutputPerfettoTest, DestructorCleansUpOrphanedTempFileWithoutFinalize) {
+  const auto traceFile = createTempTraceFile(
+      "OutputPerfettoTest.destructor_orphan.", /*suffix=*/".pftrace");
+  const std::string& outputPath = traceFile.path();
+  std::error_code ec;
+  std::filesystem::remove(outputPath, ec);
+
+  {
+    PerfettoTraceLogger logger(
+        outputPath, /*packet_compression_enabled=*/false);
+    logger.handleTraceStart({}, "");
+    ASSERT_TRUE(std::filesystem::exists(outputPath + ".tmp"));
+    // Destroy without calling 3-arg finalizeTrace(config, ...).
+  }
+
+  EXPECT_FALSE(std::filesystem::exists(outputPath + ".tmp"))
+      << "destructor must remove unfinished .tmp file";
+  EXPECT_FALSE(std::filesystem::exists(outputPath))
+      << "unfinalized trace must not be published to the final path";
 }

@@ -886,6 +886,41 @@ partial_fn = functools.partial(fn, scale=2)
         self.assertEqual(ref[0], (True, "spam", (), {"bar": True}))
         self.assertEqual(opt_fn(x), ref)
 
+    def test_classmethod_of_nameless_callable(self):
+        # The bound method of classmethod(<callable without __name__>), e.g.
+        # a partial, raises AttributeError on .__name__.
+        class Callable:
+            def __call__(self, *args, **kwargs):
+                return args, kwargs
+
+        class A:
+            cmeth = classmethod(functools.partial(capture_args, 1))
+
+        def fn(x):
+            return x + 1, A.cmeth(2, b=3)
+
+        x = torch.ones(1)
+        self.assertEqual(torch.compile(fn, backend="eager", fullgraph=True)(x), fn(x))
+
+        # On a class built in the graph the bound method may be sourceless;
+        # __func__ can have no __name__ or one naming a different attribute
+        # (str here).
+        def fn_nameless(x):
+            class B:
+                cmeth = classmethod(Callable())
+
+            (cls, *args), kwargs = B.cmeth(2, b=3)
+            return x + 1, cls.__name__, args, kwargs
+
+        def fn_misnamed(x):
+            class B:
+                cmeth = classmethod(str)
+
+            return x + 1, B.cmeth().endswith(".B'>")
+
+        for f in (fn_nameless, fn_misnamed):
+            self.assertEqual(torch.compile(f, backend="eager")(x), f(x))
+
     @make_test
     def test_itertools_product(a, b):
         v = a
@@ -930,6 +965,25 @@ partial_fn = functools.partial(fn, scale=2)
 
         def fn(x):
             return x + len(list(itertools.product(Iterable(), repeat=0)))
+
+        x = torch.tensor(0)
+        self.assertEqual(torch.compile(fn, backend="eager", fullgraph=True)(x), fn(x))
+
+    @parametrize("repeat", ["index", "negative", "float", "str", "too_large"])
+    def test_itertools_product_repeat_conversion(self, repeat):
+        r = {
+            "index": WithIndex(),
+            "negative": -1,
+            "float": 1.5,
+            "str": "x",
+            "too_large": 2**80,
+        }[repeat]
+
+        def fn(x):
+            try:
+                return x + len(list(itertools.product([1, 2], repeat=r))), None
+            except (TypeError, ValueError, OverflowError) as e:
+                return x, (type(e).__name__, str(e))
 
         x = torch.tensor(0)
         self.assertEqual(torch.compile(fn, backend="eager", fullgraph=True)(x), fn(x))
@@ -6489,6 +6543,44 @@ class GraphModule(torch.nn.Module):
         # The rounding is traced symbolically: no recompilation across sizes.
         self.assertEqual(cnt.frame_count, 1)
 
+    def test_round_without_dunder_round_type_error(self):
+        class NoRound:
+            pass
+
+        class InstanceRound:
+            def __init__(self):
+                self.__round__ = lambda: 5
+
+        class Shadowed:
+            def __init__(self):
+                self.__round__ = lambda: 2
+
+            def __round__(self):
+                return 1
+
+        class RoundNone:
+            __round__ = None
+
+        cases = {
+            "str": lambda: round("abc"),
+            "object": lambda: round(NoRound()),
+            "instance_attr": lambda: round(InstanceRound()),
+            "ndigits": lambda: round([1], 2),
+            "shadowed": lambda: round(Shadowed()),
+            "none": lambda: round(RoundNone()),
+        }
+        for name, case in cases.items():
+
+            def fn(x, case=case):
+                try:
+                    return case()
+                except TypeError as e:
+                    return str(e)
+
+            with self.subTest(name):
+                opt = torch.compile(fn, backend="eager", fullgraph=True)
+                self.assertEqual(opt(torch.zeros(1)), fn(None))
+
     def test_round(self):
         def fn(t):
             return t + round(1.00002000011, 7)
@@ -7464,6 +7556,36 @@ class GraphModule(torch.nn.Module):
         self.assertEqual(got[:5], fn(x)[:5])
         self.assertEqual(got[:5], (True, False, False, False, False))
 
+    def test_method_type_richcompare(self):
+        # A types.MethodType(fn, obj) method compares like an attribute-bound one.
+        class Counter:
+            def m(self, x):
+                return x + 1
+
+            def n(self, x):
+                return x + 2
+
+        a, b = Counter(), Counter()
+
+        def fn(x):
+            made = types.MethodType(Counter.m, a)
+            c1, c2 = Counter(), Counter()
+            return (
+                x + 1,
+                made == a.m,
+                a.m == made,
+                made != a.m,
+                made == types.MethodType(Counter.m, a),
+                made == a.n,
+                made == types.MethodType(Counter.m, b),
+                made == 1,
+                # Decided by the functions; c1 and c2 have no known identity.
+                types.MethodType(Counter.m, c1) == types.MethodType(Counter.n, c2),
+            )
+
+        x = torch.randn(3)
+        self.assertEqual(torch.compile(fn, backend="eager", fullgraph=True)(x), fn(x))
+
     def test_method_vt_richcompare_ordering_is_type_error(self):
         class Counter:
             def m(self, x):
@@ -7962,6 +8084,28 @@ class GraphModule(torch.nn.Module):
         self.assertEqual(
             torch.compile(fn, backend="eager", fullgraph=True)(x), expected
         )
+
+    def test_attribute_bound_container_method_comparison(self):
+        # l.append on a list or dict VT is read through the VT's own methods.
+        def fn(x, d):
+            l, m = [], []
+            return (
+                x + 1,
+                l.append == l.append,
+                l.append != l.append,
+                l.append == [].append,
+                l.append == m.append,
+                l.append == l.pop,
+                d.get == d.get,
+                d.get == d.pop,
+                d.get == {}.get,
+                l.append.__self__ is l,
+                d.get.__self__ is d,
+            )
+
+        args = (torch.ones(1), {"a": 1})
+        opt_fn = torch.compile(fn, backend="eager", fullgraph=True)
+        self.assertEqual(opt_fn(*args), fn(*args))
 
     def test_bound_builtin_method_comparison_literal_receivers(self):
         def fn(x):

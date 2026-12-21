@@ -675,8 +675,8 @@ test_python_smoke_b200() {
   install_cutlass_operators
   (
     setup_cuda_smoke_compat
-    time env LD_LIBRARY_PATH="$CUDA_COMPAT_LIBRARY_PATH" python test/run_test.py --include test_cuda -k "greencontext or LocalizedAllocator or rewrite_small_memsets" $PYTHON_TEST_EXTRA_OPTION --upload-artifacts-while-running
-    time env LD_LIBRARY_PATH="$CUDA_COMPAT_LIBRARY_PATH" python test/run_test.py --include test_cuda_graph_utils -k "memset" $PYTHON_TEST_EXTRA_OPTION --upload-artifacts-while-running
+    time env LD_LIBRARY_PATH="$CUDA_COMPAT_LIBRARY_PATH" python test/run_test.py --include test_cuda -k "greencontext or LocalizedAllocator or test_graph_rewrite" $PYTHON_TEST_EXTRA_OPTION --upload-artifacts-while-running
+    time env LD_LIBRARY_PATH="$CUDA_COMPAT_LIBRARY_PATH" python test/run_test.py --include test_cuda_graph_utils -k "test_graph_rewrite" $PYTHON_TEST_EXTRA_OPTION --upload-artifacts-while-running
   )
   time python test/run_test.py \
     --include \
@@ -797,8 +797,7 @@ test_distributed_rdma() {
 test_python_smoke_xpu() {
   # Smoke tests for XPU client
   time python test/run_test.py --include test_transformers test_xpu $PYTHON_TEST_EXTRA_OPTION
-  # Temporary disable sycl-tla backend test for XPU since it's not stable yet. We will re-enable it once the stability is improved.
-  # time test_xpu_sycl_tla_backend
+  time test_xpu_sycl_tla_backend
   assert_git_not_dirty
 }
 
@@ -852,7 +851,7 @@ test_h100_symm_mem() {
 # shellcheck disable=SC2086
 test_h100_fabric() {
   time python test/run_test.py --include distributed/test_p2p_ipc.py $PYTHON_TEST_EXTRA_OPTION --upload-artifacts-while-running
-  time python test/run_test.py --include test_multiprocessing -k test_rebuild_cuda_tensor $PYTHON_TEST_EXTRA_OPTION --upload-artifacts-while-running
+  time python test/run_test.py --include test_multiprocessing -k test_rebuild_device_tensor $PYTHON_TEST_EXTRA_OPTION --upload-artifacts-while-running
   assert_git_not_dirty
 }
 
@@ -918,11 +917,12 @@ test_xpu_sycl_tla_backend() {
   # shellcheck disable=SC1091
   source  /opt/intel/oneapi/mkl/latest/env/vars.sh
   sycl_tla_dir=$(realpath "./third_party/sycl-tla")
-  # sycl-tla pin is the v0.8 tag commit
+  # sycl-tla pin is the v0.9.1 tag commit
   rm -rf "${sycl_tla_dir}" && git init -q "${sycl_tla_dir}"
   git -C "${sycl_tla_dir}" fetch -q --depth 1 https://github.com/intel/sycl-tla.git "$(get_pinned_commit sycl-tla)"
   git -C "${sycl_tla_dir}" checkout -q FETCH_HEAD
   TORCHINDUCTOR_CUTLASS_DIR=$(realpath "./third_party/sycl-tla") python test/run_test.py --include inductor/test_cutlass_backend $PYTHON_TEST_EXTRA_OPTION --upload-artifacts-while-running
+  TORCHINDUCTOR_CUTLASS_DIR=$(realpath "./third_party/sycl-tla") python test/run_test.py --include inductor/test_cutlass_evt $PYTHON_TEST_EXTRA_OPTION --upload-artifacts-while-running
 }
 
 test_lazy_tensor_meta_reference_disabled() {
@@ -2639,17 +2639,15 @@ test_vec_all_types() {
   cpu_capability=$(cd test && env -u ATEN_CPU_CAPABILITY python -c "import torch; print(torch.backends.cpu.get_cpu_capability().replace(' ', ''))")
   pushd build/bin
   vec_all_tests=$(find . -maxdepth 1 -executable -name 'vec_test_all_types_*')
-  # Unlike most tests, deliberately run every binary and report their failures
-  # at the end, so that one CI run shows the failures of all capabilities (few
-  # contributors can run them all locally), and fail if none ran, so that these
-  # tests can't silently stop running.
+  # Run every compatible binary and report failures together. Require at least
+  # one header-only binary so the qint tests alone cannot satisfy this check.
   ran=0
   failed=""
   for vec_all_exec in $vec_all_tests
   do
     # Only run the capabilities that dispatch can pick on this CPU: the others
     # would hit illegal instructions, or for SVE, assume another vector length.
-    capability=${vec_all_exec#./vec_test_all_types_}
+    capability=${vec_all_exec##*_}
     if [[ "$capability" != DEFAULT && "$capability" != "$cpu_capability" &&
           ! ( "$capability" == AVX2 && "$cpu_capability" == AVX512 ) ]]; then
       echo "Skipping $vec_all_exec: PyTorch uses $cpu_capability"
@@ -2661,11 +2659,13 @@ test_vec_all_types() {
     if ! LD_LIBRARY_PATH="${TORCH_LIB_DIR}:${LD_LIBRARY_PATH:-}" $vec_all_exec --gtest_output=xml:../../test/test-reports/vec_test_all_types_"$capability"/"$vec_all_exec".xml; then
       failed="$failed $vec_all_exec"
     fi
-    ran=$((ran + 1))
+    if [[ "$vec_all_exec" == "./vec_test_all_types_$capability" ]]; then
+      ran=$((ran + 1))
+    fi
   done
   popd
   if [[ "$ran" == 0 ]]; then
-    echo "No vec_test_all_types binary ran"
+    echo "No header-only vec_test_all_types binary ran"
     return 1
   fi
   if [[ -n "$failed" ]]; then
@@ -2939,9 +2939,7 @@ elif [[ "${TEST_CONFIG}" == *operator_microbenchmark* ]]; then
     # Derive the nightly wheel channel from BUILD_ENVIRONMENT so baseline matches the PR
     # build's CUDA/ROCm toolchain. Override by setting BASELINE_INDEX_URL in the workflow.
     if [[ -z "${BASELINE_INDEX_URL:-}" ]]; then
-      if [[ "${BUILD_ENVIRONMENT}" == *cuda12.8* ]]; then
-        BASELINE_INDEX_URL="https://download.pytorch.org/whl/nightly/cu128"
-      elif [[ "${BUILD_ENVIRONMENT}" == *cuda13* ]]; then
+      if [[ "${BUILD_ENVIRONMENT}" == *cuda13* ]]; then
         BASELINE_INDEX_URL="https://download.pytorch.org/whl/nightly/cu132"
       elif [[ "${BUILD_ENVIRONMENT}" == *rocm* ]]; then
         # Keep in sync with the ROCm version in the benchmarks docker image
@@ -3130,7 +3128,8 @@ elif [[ "${TEST_CONFIG}" = docs_test ]]; then
   test_docs_test
 elif [[ "${TEST_CONFIG}" == smoke ]]; then
   test_python_smoke
-elif [[ "${TEST_CONFIG}" == smoke_b200 ]]; then
+# smoke_gb300 is the GB300 name for the same Blackwell smoke suite as smoke_b200.
+elif [[ "${TEST_CONFIG}" == smoke_b200 || "${TEST_CONFIG}" == smoke_gb300 ]]; then
   test_python_smoke_b200
 elif [[ "${TEST_CONFIG}" == distributed_rdma ]]; then
   test_distributed_rdma
