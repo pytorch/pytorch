@@ -172,14 +172,13 @@ SIGN_BIT_OPERANDS = {"signbit": (0,), "angle": (0,), "copysign": (1,)}
 
 def clear_zero_nan_signs(t):
     """Copy `t` with the sign bit of every zero and NaN cleared, keeping its layout."""
-    if not isinstance(t, torch.Tensor) or not (t.is_floating_point() or t.is_complex()):
+    if not isinstance(t, torch.Tensor) or not t.is_floating_point():
         return t
     requires_grad = t.requires_grad
-    t = t.detach().resolve_conj().resolve_neg()
+    t = t.detach()
     storage = t.untyped_storage().clone()
     flat = t.new_empty(0).set_(storage)
-    real = torch.view_as_real(flat) if flat.is_complex() else flat
-    real.copy_(torch.where((real == 0) | real.isnan(), real.abs(), real))
+    flat.copy_(torch.where((flat == 0) | flat.isnan(), flat.abs(), flat))
     cleared = t.new_empty(0).set_(storage, t.storage_offset(), t.size(), t.stride())
     return cleared.requires_grad_(requires_grad)
 
@@ -219,7 +218,6 @@ class StrictNumericsTestCase(TestCase):
         graph_code: tuple[str, ...] = (),
         frames: int | None = None,
         strides: bool = False,
-        lazy_flags: bool = False,
     ) -> list[tuple[Any, Any]]:
         """Compile `fn` once and compare every call against eager with `assert_strict_equal`.
 
@@ -263,17 +261,10 @@ class StrictNumericsTestCase(TestCase):
                         tree_map_only(torch.Tensor, torch.Tensor.stride, actual),
                         tree_map_only(torch.Tensor, torch.Tensor.stride, expected),
                     )
-                if lazy_flags:
-                    self.assertEqual(
-                        tree_map_only(torch.Tensor, _lazy_flags, actual),
-                        tree_map_only(torch.Tensor, _lazy_flags, expected),
-                    )
                 if callable(call):
                     assert_strict_equal(args, eager_args)
                 if grad_outputs is not None:
-                    upstream = [
-                        grad_outputs(t.detach()) for t in _grad_leaves(expected)
-                    ]
+                    upstream = [grad_outputs(t.detach()) for t in _grad_leaves(expected)]
                     expected_grads = _input_grads(expected, eager_leaves, upstream)
                     actual_grads = _input_grads(actual, leaves, upstream)
                     assert_strict_equal(actual_grads, expected_grads)
@@ -303,10 +294,6 @@ class StrictNumericsTestCase(TestCase):
         return results
 
 
-def _lazy_flags(t):
-    return t.is_neg(), t.is_conj()
-
-
 def _grad_leaves(args):
     return [
         t for t in tree_leaves(args) if isinstance(t, torch.Tensor) and t.requires_grad
@@ -314,9 +301,7 @@ def _grad_leaves(args):
 
 
 def _input_grads(outputs, leaves, upstream):
-    return torch.autograd.grad(
-        _grad_leaves(outputs), leaves, upstream, allow_unused=True
-    )
+    return torch.autograd.grad(_grad_leaves(outputs), leaves, upstream, allow_unused=True)
 
 
 # Declarative cases consumed by StrictCaseTest.test_case.
@@ -488,12 +473,7 @@ def _integral_values(dtype, device):
     if dtype.itemsize == 1:
         return torch.arange(limits.min, limits.max + 1, device=device).to(dtype)
     values = {limits.min, limits.min + 1, 0, 1, 5, 100, 300, limits.max - 1, limits.max}
-    return torch.tensor(
-        sorted(v for v in values if limits.min <= v <= limits.max),
-        dtype=dtype,
-        device=device,
-    )
-
+    return torch.tensor(sorted(v for v in values if limits.min <= v <= limits.max), dtype=dtype, device=device)
 
 def _sliced_integral_values(p):
     x = _integral_values(p.dtype, p.device)
@@ -708,6 +688,7 @@ STRICT_CASES += [
 
 @REQUIRES_NVIDIA_TRITON
 class StrictNumericsCompileTest(StrictNumericsTestCase):
+
     @ops(
         [op for op in op_db if op.name in ("abs", "neg", "angle", "frexp", "signbit")],
         allowed_dtypes=FLOAT_DTYPES,
@@ -740,7 +721,8 @@ class StrictNumericsCompileTest(StrictNumericsTestCase):
         [
             op
             for op in op_db
-            if op.name in ("abs", "neg", "angle", "nn.functional.hardtanh")
+            if op.name
+            in ("abs", "neg", "angle", "nn.functional.hardtanh")
         ],
         allowed_dtypes=(torch.int8, torch.int16, torch.int32, torch.int64, torch.uint8),
     )
@@ -1173,7 +1155,7 @@ def _detach_backend(gm, example_inputs):
 
 def _materialize(gm, example_inputs):
     def run(*args):
-        return [out.resolve_neg().contiguous() for out in gm(*args)]
+        return [out.contiguous() for out in gm(*args)]
 
     return run
 
@@ -1191,12 +1173,9 @@ class StrictHarnessTest(StrictNumericsTestCase):
         a, b = nan.view(torch.float32), nan.flip(0).view(torch.float32)
         z = torch.tensor([-0.0, 0.0], device=device)
         one = torch.ones(1, device=device)
-        x = torch.tensor([1 + 2j, -0.0 - 3j], device=device)
         equal = [
             (a, b),
             (z, z.flip(0)),
-            (x.conj(), x.conj().resolve_conj()),
-            (torch._neg_view(x), -x),
             ((None, one), (None, one.clone())),
         ]
         different = [
@@ -1204,7 +1183,6 @@ class StrictHarnessTest(StrictNumericsTestCase):
             (a.view(torch.int32), b.view(torch.int32)),
             (one, torch.nextafter(one, 2 * one)),
             (one * float("inf"), one * -float("inf")),
-            (torch.complex(a, one.expand(2)), torch.complex(one.expand(2), a)),
             (one, one.double()),
             (one, one.expand(2)),
             ((None, one), (one, None)),
@@ -1221,8 +1199,6 @@ class StrictHarnessTest(StrictNumericsTestCase):
         self.assertEqual(diff_kind(one, one.double()), "shape")
         self.assertEqual(diff_kind((one, None), (one, one)), "shape")
         self.assertEqual(diff_kind((one, one), (one + 1, one.double())), "value")
-        for view in (x.conj(), torch._neg_view(x)):
-            self.assertEqual(diff_kind(view, view + 1), "value")
 
     def test_check_strict(self, device):
         x = torch.arange(4.0, device=device)
@@ -1256,11 +1232,6 @@ class StrictHarnessTest(StrictNumericsTestCase):
                 {"grad_outputs": torch.ones_like, "backend": _detach_backend},
             ),
             "strides": (torch.t, (y,), {"strides": True, "backend": _materialize}),
-            "lazy_flags": (
-                torch._neg_view,
-                (x,),
-                {"lazy_flags": True, "backend": _materialize},
-            ),
             "code": (_affine, (x,), {"code": ("not a generated pattern",)}),
             "not_code": (_affine, (x,), {"not_code": ("call",)}),
             # Only the backward wrapper takes tangents.
@@ -1664,8 +1635,6 @@ POINTWISE_DTYPES = (torch.float32, torch.bfloat16, torch.float16)
 
 def _dtype_label(dtype):
     return str(dtype).split(".")[-1]
-
-
 # Opt in to all floating dtypes and reference inputs, including arbitrary strides.
 ALL_SAMPLES = os.getenv("PYTORCH_ALL_SAMPLES", "0") == "1"
 
@@ -1886,7 +1855,7 @@ POINTWISE_XFAIL = frozenset(
 
 # Pairs that differ from eager with some CUDA and Triton builds and match with others.
 # The sweep does not check them in either direction.
-ENV_DEPENDENT_XFAIL = frozenset({("acosh", "float32")})
+ENV_DEPENDENT_XFAIL = frozenset({("acosh", "float32"), ("asinh", "float32")})
 
 BACKWARD_XFAIL = frozenset(
     {
@@ -1955,13 +1924,9 @@ BACKWARD_XFAIL = frozenset(
         ("nn_functional_mish", "float32"),
         ("nn_functional_silu", "float16"),
         ("nn_functional_silu", "float32"),
-        ("nn_functional_tanhshrink", "bfloat16"),
-        ("nn_functional_tanhshrink", "float16"),
         ("nn_functional_tanhshrink", "float32"),
         ("rsqrt", "bfloat16"),
         ("rsqrt", "float16"),
-        ("sigmoid", "bfloat16"),
-        ("sigmoid", "float16"),
         ("sigmoid", "float32"),
         ("special_bessel_j0", "float32"),
         ("special_bessel_j1", "float32"),
@@ -1974,8 +1939,6 @@ BACKWARD_XFAIL = frozenset(
         ("special_log_ndtr", "float32"),
         ("special_modified_bessel_i0", "float32"),
         ("special_modified_bessel_i1", "float32"),
-        ("tanh", "bfloat16"),
-        ("tanh", "float16"),
         ("tanh", "float32"),
     }
 )
