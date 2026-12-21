@@ -2,6 +2,10 @@
 #ifdef _WIN32
 #include <torch/headeronly/util/win32-headers.h>
 #include <functional> // std::function
+#if defined(_OPENMP) && defined(_MSC_VER) && !defined(__clang__) && \
+    !defined(_OPENMP_LLVM_RUNTIME)
+#include <omp.h>
+#endif
 #ifdef USE_MMAP_SELF
 #include <errno.h>
 #include <fcntl.h>
@@ -300,12 +304,14 @@ int munmap(void* addr, size_t length) {
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
+#include <functional>
 #include <iostream>
+#include <limits>
 #include <mutex>
 #include <optional>
-#include <regex>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <thread>
 #include <unordered_map>
 #include <utility>
@@ -1519,9 +1525,29 @@ inline void parse_device_str(
     const std::string& device_str,
     int32_t& device_type,
     int32_t& device_idx) {
-  std::regex re("(cpu|cuda|xpu|mps|mtia)(:([0-9]+))?");
-  std::smatch sm;
-  bool matched = std::regex_match(device_str, sm, re);
+  // In-tree devices match (cpu|cuda|xpu|mps|mtia)(:[0-9]+)?.
+  const std::string_view str(device_str);
+  const size_t colon = str.find(':');
+  const std::string_view name = str.substr(0, colon);
+  bool matched = name == "cpu" || name == "cuda" || name == "xpu" ||
+      name == "mps" || name == "mtia";
+  int64_t index = -1;
+  if (matched && colon != std::string_view::npos) {
+    const std::string_view digits = str.substr(colon + 1);
+    matched = !digits.empty();
+    index = 0;
+    for (const char c : digits) {
+      if (c < '0' || c > '9') {
+        matched = false;
+        break;
+      }
+      index = index * 10 + (c - '0');
+      if (index > std::numeric_limits<int32_t>::max()) {
+        matched = false;
+        break;
+      }
+    }
+  }
 #ifdef AOTI_USE_PRIVATEUSE1
   if (!matched) {
     // c10::Device knows the registered PrivateUse1 name and validates the index
@@ -1538,31 +1564,26 @@ inline void parse_device_str(
 #endif
   AOTI_RUNTIME_CHECK(matched, "Invalid device: " + device_str);
 
-  if (sm[1].str() == "cpu") {
+  if (name == "cpu") {
     device_type = aoti_torch_device_type_cpu();
-  } else if (sm[1].str() == "cuda") {
+  } else if (name == "cuda") {
     device_type = aoti_torch_device_type_cuda();
 #ifdef USE_XPU
-  } else if (sm[1].str() == "xpu") {
+  } else if (name == "xpu") {
     device_type = aoti_torch_device_type_xpu();
 #endif
 #ifdef USE_MPS
-  } else if (sm[1].str() == "mps") {
+  } else if (name == "mps") {
     device_type = aoti_torch_device_type_mps();
 #endif
 #if TORCH_FEATURE_VERSION >= TORCH_VERSION_2_16_0 && defined(USE_MTIA)
-  } else if (sm[1].str() == "mtia") {
+  } else if (name == "mtia") {
     device_type = aoti_torch_device_type_mtia();
 #endif
   } else {
     AOTI_RUNTIME_CHECK(false, "Invalid device: " + device_str);
   }
-
-  if (sm[3].matched) {
-    device_idx = stoi(sm[3].str());
-  } else {
-    device_idx = -1;
-  }
+  device_idx = static_cast<int32_t>(index);
 }
 
 #ifdef USE_CUDA
@@ -1637,6 +1658,23 @@ class AOTInductorModelBase {
         constants_info_(num_constants),
         cubin_dir_(std::move(cubin_dir)),
         include_weights(include_weights) {
+#if defined(_WIN32) && defined(_OPENMP) && defined(_MSC_VER) && \
+    !defined(__clang__) && !defined(_OPENMP_LLVM_RUNTIME)
+    // MSVC's omp.h declares this function dllimport, so its address belongs to
+    // the runtime rather than an import thunk in the model DLL.
+    // Keep the runtime alive for its workers without retaining model DLLs.
+    HMODULE openmp_runtime = nullptr;
+    if (!GetModuleHandleExW(
+            GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS |
+                GET_MODULE_HANDLE_EX_FLAG_PIN,
+            reinterpret_cast<LPCWSTR>(&omp_get_max_threads),
+            &openmp_runtime)) {
+      const auto error = GetLastError();
+      AOTI_RUNTIME_CHECK(
+          false,
+          "Failed to retain the OpenMP runtime: " + std::to_string(error));
+    }
+#endif
     parse_device_str(device_str, device_type_, device_idx_);
 
 #if TORCH_FEATURE_VERSION >= TORCH_VERSION_2_16_0 && defined(USE_MTIA)
@@ -1799,61 +1837,12 @@ class AOTInductorModelBase {
       DeviceStreamType stream,
       AOTIProxyExecutorHandle proxy_executor,
       std::optional<int64_t> max_graphs) {
-    AOTI_RUNTIME_CHECK(
-        cudagraphs_,
-        "Running as CUDA graphs requires compiling the model with "
-        "aot_inductor.cudagraphs=True");
-    bind_device_context();
-    if (!run_finished_) {
-      cudaEvent_t run_finished = nullptr;
-      AOTI_RUNTIME_CUDA_CHECK(cudaEventCreate(&run_finished));
-      run_finished_.emplace(run_finished);
-    }
-    if (!cudagraph_manager_) {
-      CudaGraphOptions options;
-      if (max_graphs) {
-        options.max_graphs = *max_graphs;
-      }
-      // Created, and destroyed, only here, so models compiled without
-      // aot_inductor.cudagraphs don't reference the CUDA graph shim
-      // functions through ~CudaGraphManager.
-      cudagraph_manager_ = CudaGraphManagerPtr(
-          new CudaGraphManager(device_idx_, options),
-          [](CudaGraphManager* manager) { delete manager; });
-    }
-
+    auto& manager = cuda_graph_manager(max_graphs);
     auto inputs =
         steal_from_raw_handles_to_raii_handles(input_handles, num_inputs());
-    std::vector<AtenTensorHandle> borrowed_inputs;
-    borrowed_inputs.reserve(inputs.size());
-    for (const auto& input : inputs) {
-      borrowed_inputs.push_back(input.get());
-    }
-    auto* model = static_cast<Model*>(this);
-    // run_impl steals the inputs the manager only lends, so it gets new
-    // handles; it nulls each one it steals, so the rest are freed on error.
-    auto region = [&](AtenTensorHandle* region_inputs,
-                      AtenTensorHandle* region_outputs,
-                      cudaStream_t region_stream) {
-      std::vector<AtenTensorHandle> raw_inputs(borrowed_inputs.size(), nullptr);
-      try {
-        for (size_t i = 0; i < raw_inputs.size(); ++i) {
-          AOTI_TORCH_ERROR_CODE_CHECK(
-              aoti_torch_new_tensor_handle(region_inputs[i], &raw_inputs[i]));
-        }
-        model->run_impl(
-            raw_inputs.data(), region_outputs, region_stream, proxy_executor);
-      } catch (...) {
-        for (auto handle : raw_inputs) {
-          if (handle != nullptr) {
-            aoti_torch_delete_tensor_object(handle);
-          }
-        }
-        throw;
-      }
-    };
-    cudagraph_manager_->run(
-        region,
+    auto borrowed_inputs = borrow_cuda_graph_inputs(inputs);
+    manager.run(
+        cuda_graph_region(proxy_executor),
         borrowed_inputs.data(),
         borrowed_inputs.size(),
         output_handles,
@@ -2594,6 +2583,67 @@ class AOTInductorModelBase {
   using CudaGraphManagerPtr =
       std::unique_ptr<CudaGraphManager, void (*)(CudaGraphManager*)>;
   CudaGraphManagerPtr cudagraph_manager_{nullptr, nullptr};
+
+  CudaGraphManager& cuda_graph_manager(std::optional<int64_t> max_graphs) {
+    AOTI_RUNTIME_CHECK(
+        cudagraphs_,
+        "Running as CUDA graphs requires compiling the model with "
+        "aot_inductor.cudagraphs=True");
+    bind_device_context();
+    if (!run_finished_) {
+      cudaEvent_t run_finished = nullptr;
+      AOTI_RUNTIME_CUDA_CHECK(cudaEventCreate(&run_finished));
+      run_finished_.emplace(run_finished);
+    }
+    if (!cudagraph_manager_) {
+      CudaGraphOptions options;
+      if (max_graphs) {
+        options.max_graphs = *max_graphs;
+      }
+      // Keep the CUDA graph shim references out of models compiled without
+      // aot_inductor.cudagraphs.
+      cudagraph_manager_ = CudaGraphManagerPtr(
+          new CudaGraphManager(device_idx_, options),
+          [](CudaGraphManager* manager) { delete manager; });
+    }
+    return *cudagraph_manager_;
+  }
+
+  static std::vector<AtenTensorHandle> borrow_cuda_graph_inputs(
+      const std::vector<RAIIAtenTensorHandle>& inputs) {
+    std::vector<AtenTensorHandle> borrowed;
+    borrowed.reserve(inputs.size());
+    for (const auto& input : inputs) {
+      borrowed.push_back(input.get());
+    }
+    return borrowed;
+  }
+
+  auto cuda_graph_region(AOTIProxyExecutorHandle proxy_executor) {
+    // run_impl steals the inputs the manager only lends, so it gets new
+    // handles; it nulls each one it steals, so the rest are freed on error.
+    return [this, proxy_executor](
+               AtenTensorHandle* region_inputs,
+               AtenTensorHandle* region_outputs,
+               cudaStream_t region_stream) {
+      std::vector<AtenTensorHandle> raw_inputs(num_inputs(), nullptr);
+      try {
+        for (size_t i = 0; i < raw_inputs.size(); ++i) {
+          AOTI_TORCH_ERROR_CODE_CHECK(
+              aoti_torch_new_tensor_handle(region_inputs[i], &raw_inputs[i]));
+        }
+        static_cast<Model*>(this)->run_impl(
+            raw_inputs.data(), region_outputs, region_stream, proxy_executor);
+      } catch (...) {
+        for (auto handle : raw_inputs) {
+          if (handle != nullptr) {
+            aoti_torch_delete_tensor_object(handle);
+          }
+        }
+        throw;
+      }
+    };
+  }
 #endif // USE_CUDA
 };
 
