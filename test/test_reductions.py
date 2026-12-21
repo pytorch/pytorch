@@ -3991,6 +3991,33 @@ class TestReductionsCudaOnly(TestCase):
 class TestReductionsCpuOnly(TestCase):
     hw_classification = HardwareClassification.CPU
 
+    @dtypes(torch.float16, torch.bfloat16)
+    @parametrize("threads", [1, 4])
+    def test_prod_low_precision_accumulation(self, device, dtype, threads):
+        previous = torch.get_num_threads()
+        try:
+            torch.set_num_threads(threads)
+            value = 1 + torch.finfo(dtype).eps
+            n = 1000 if dtype == torch.bfloat16 else 4096
+            x = torch.full((n, 129), value, device=device, dtype=dtype)
+            expected = x.double().prod(0).to(dtype)
+            for view in (x, x[:, :1].expand_as(x), x.T.contiguous().T):
+                self.assertEqual(view.prod(0), expected, atol=0, rtol=0)
+
+            # Distinguish batches, vector halves, complete tiles and tails.
+            y = torch.ones((2, 65, 549), device=device, dtype=dtype)
+            y[:, 0] = torch.arange(549, device=device) % 127 + 1
+            y[1, -1] = -1
+            for view in (y, y[:, :, ::2], y[:, :, :257]):
+                self.assertEqual(view.prod(1), view.double().prod(1).to(dtype), atol=0, rtol=0)
+
+            # Narrowing per-thread partial products changes the result.
+            z = torch.ones((4, 32768), device=device, dtype=dtype)
+            z[:, :7 if dtype == torch.bfloat16 else 19] = value
+            self.assertEqual(z.prod(), z.double().prod().to(dtype), atol=0, rtol=0)
+        finally:
+            torch.set_num_threads(previous)
+
     # The CPU kernel scans a non-innermost dim of a contiguous tensor row by
     # row; each column must still add up exactly as in a last-dim scan.
     @dtypes(*all_types_and_complex_and(torch.half, torch.bfloat16, torch.bool))
@@ -4153,18 +4180,6 @@ class TestReductionsOnCPU(TestCase):
     def test_sum_integer_upcast(self):
         self._test_reduce_integer_upcast(lambda x, **kwargs: torch.sum(x, **kwargs), False)
         self._test_reduce_integer_upcast(lambda x, **kwargs: torch.sum(x, 0, **kwargs))
-
-    def test_prod_low_precision_accumulation(self):
-        for dtype, n in ((torch.bfloat16, 1000), (torch.float16, 4096)):
-            value = 1 + torch.finfo(dtype).eps
-            x = torch.full((n, 129), value, dtype=dtype, device="cpu")
-            expected = torch.tensor(value**n, dtype=dtype, device="cpu")
-            self.assertEqual(x[:, 0].contiguous().prod(), expected, rtol=0, atol=0)
-            batched = x.unsqueeze(0).expand(3, -1, -1)
-            self.assertEqual(batched.prod(1), expected.expand(3, 129), rtol=0, atol=0)
-            for view in (x, x[:, ::2], x[:, :1].expand_as(x)):
-                self.assertEqual(view.prod(0), expected.expand(view.size(1)), rtol=0, atol=0)
-            self.assertEqual(x.T.contiguous().prod(1), expected.expand(129), rtol=0, atol=0)
 
     def test_prod_integer_upcast(self):
         self._test_reduce_integer_upcast(lambda x, **kwargs: torch.prod(x, **kwargs), False)
