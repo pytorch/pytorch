@@ -28,6 +28,13 @@ drops PYTORCH_SUM_INNER_TREE's registration of that symbol. cutedsl.disabled() d
 same as enabled = False while its block runs (process-wide), along with native AOT for
 every DSL except unconditional kernels.
 
+Builds with the native-AOT reduction kernels (aot.py) also serve covered calls from them,
+including out= calls of the overloads above (mean.dtype_out as a full reduction), except
+while PYTORCH_NATIVE_INNER_TREE is set, or PYTORCH_SUM_INNER_TREE for sum and prod,
+since the kernels have no inner-tree order. Only torch._native.set_aot_enabled(False),
+TORCH_DISABLE_NATIVE_AOT=1 and cutedsl.disabled() turn those kernels off;
+cutedsl.enabled = False, disable_operations and TORCH_DISABLE_NATIVE_JIT=1 do not.
+
 PYTORCH_NATIVE_INNER_TREE also orders served calls: a user who asks for the inner-tree
 order gets it, and serving an unordered request in that order is fine. The condition
 ignores the order, so with the variable set to "strict" a served call whose layout
