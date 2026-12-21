@@ -1381,9 +1381,9 @@ def repro_common(
     # different graph structures so we skip it for now.
     mod = make_fx(
         mod,
-        tracing_mode=options.tracing_mode,
+        tracing_mode=options.tracing_mode,  # type: ignore[arg-type]
         _allow_non_fake_inputs=True,
-    )(*args)  # type: ignore[arg-type]
+    )(*args)
 
     # make_fx's track_tensor_tree eagerly unpacks tuple returns from HOPs (e.g.
     # flex_attention) into dead operator.getitem nodes that its DCE predicate
