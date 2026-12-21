@@ -34,7 +34,6 @@
 #include <c10/util/safe_conv.h>
 #include <algorithm>
 #include <bit>
-#include <cmath>
 #include <limits>
 #include <string>
 #include <string_view>
@@ -663,16 +662,11 @@ std::tuple<MPSGraphTensor*, MPSGraphTensor*, MPSGraphTensor*> do_mm(MPSGraph* gr
   return {selfTensor_, otherTensor_, output};
 }
 
-// Also opts mm, addmm, bmm, baddbmm and addbmm into the MPP GEMM kernels.
-bool always_use_metal() {
-  static const bool value = c10::utils::check_env("PYTORCH_MPS_PREFER_METAL").value_or(false);
-  return value;
-}
-
 bool use_metal_mm(const Tensor& self, const Tensor& other, const Tensor& output) {
+  static bool always_use_metal = c10::utils::has_env("PYTORCH_MPS_PREFER_METAL");
   constexpr auto max_stride_size = 32768;
   constexpr auto max_complex_inner_size = 2048;
-  if (always_use_metal() || c10::isIntegralType(self.scalar_type(), true)) {
+  if (always_use_metal || c10::isIntegralType(self.scalar_type(), true)) {
     return true;
   }
   // MPSGraph mis-writes a non-contiguous output before macOS 26; the metal
@@ -711,315 +705,6 @@ bool use_metal_mm(const Tensor& self, const Tensor& other, const Tensor& output)
       other.size(1) >= min_matrix_dim;
 }
 
-struct GemmOperand {
-  int64_t ld, plane_rows; // leading stride; storage rows per batch plane, 0 when the batch shares one plane
-  bool trans, aligned; // stored column-major; rows start 16-byte aligned
-};
-
-std::optional<GemmOperand> resolve_gemm_operand(const Tensor& t) {
-  const int64_t rows = t.size(-2), cols = t.size(-1), rs = t.stride(-2), cs = t.stride(-1);
-  const bool row_major = (cs == 1 || cols == 1) && (rs >= cols || rows == 1);
-  const bool col_major = (rs == 1 || rows == 1) && (cs >= rows || cols == 1);
-  if (!row_major && !col_major) {
-    return std::nullopt;
-  }
-
-  // MPP steps between batches in storage rows. A singleton row can have an arbitrary stride.
-  const int64_t plane = t.dim() == 3 && t.size(0) > 1 ? t.stride(0) : 0;
-  auto ld = row_major ? rs : cs;
-  if (row_major && rows == 1 && (rs < cols || !std::in_range<int32_t>(rs) || plane % rs != 0)) {
-    ld = cols;
-  }
-  if (plane % ld != 0) {
-    return std::nullopt;
-  }
-  const bool aligned = wide_load_aligned(t.scalar_type(), ld | plane | t.storage_offset());
-  return GemmOperand{.ld = ld, .plane_rows = plane / ld, .trans = !row_major, .aligned = aligned};
-}
-
-enum class GemmSplit { None, Batch, M, N, K };
-
-// MPP uses int32 offsets even for the last, possibly incomplete, block.
-GemmSplit gemm_split(const Tensor& A,
-                     const Tensor& B,
-                     const Tensor& out,
-                     const Tensor& bias,
-                     bool trans_a,
-                     bool trans_b) {
-  const bool a_fits = canUse32BitIndexMath(A, kMppGemmMaxOffset);
-  const bool b_fits = canUse32BitIndexMath(B, kMppGemmMaxOffset);
-  const bool out_fits = canUse32BitIndexMath(out, kMppGemmMaxOffset) && canUse32BitIndexMath(bias, kMppGemmMaxOffset);
-  if (a_fits && b_fits && out_fits) {
-    return GemmSplit::None;
-  }
-
-  // K and summed batches accumulate into the same output, so it must fit before either can split.
-  if (A.dim() == 3 && A.size(0) > 1 && (out.dim() == 3 || out_fits)) {
-    return GemmSplit::Batch;
-  }
-  if (!out_fits) {
-    return out.size(-2) > 1 ? GemmSplit::M : GemmSplit::N;
-  }
-  if (!a_fits) {
-    return trans_a || A.size(-2) == 1 ? GemmSplit::K : GemmSplit::M;
-  }
-  return trans_b || B.size(-2) == 1 ? GemmSplit::N : GemmSplit::K;
-}
-
-bool try_mpp_gemm(const Tensor& A,
-                  const Tensor& B,
-                  const Tensor& out,
-                  const Tensor& bias = {},
-                  const Scalar& alpha = 1,
-                  const Scalar& beta = 0,
-                  const Tensor& workspace = {}) {
-  const auto dt = A.scalar_type(), out_dt = out.scalar_type();
-  if (!has_mpp() || !supportedFloatingType(dt) || B.scalar_type() != dt || (out_dt != dt && out_dt != kFloat)) {
-    return false;
-  }
-  const int64_t M = out.size(-2), N = out.size(-1), K = A.size(-1), batch = A.dim() == 3 ? A.size(0) : 1;
-  const bool sum_batches = batch > 1 && out.dim() == 2;
-  // A zero batch stride means every batch reads the same matrix for that operand.
-  const bool shared_a = batch > 1 && A.stride(0) == 0, shared_b = batch > 1 && B.stride(0) == 0;
-  const bool broadcast = sum_batches && (shared_a || shared_b);
-
-  // Bind out as a placeholder when the kernel skips the bias read.
-  const bool add = bias.defined() && beta.toDouble() != 0;
-  const auto expanded_bias = add ? bias.expand_as(out) : out;
-  const bool bias_is_c = add && expanded_bias.is_alias_of(out);
-  // Snapshot only distinct bias values before any tile can overwrite them.
-  if (bias_is_c && !expanded_bias.is_set_to(out)) {
-    auto src = bias;
-    for (const auto d : c10::irange(bias.dim())) {
-      if (bias.stride(d) == 0) {
-        src = src.narrow(d, 0, 1);
-      }
-    }
-    src = src.clone();
-    // Release the snapshot before allocating addbmm's partials.
-    if (sum_batches && !out.is_alias_of(A) && !out.is_alias_of(B)) {
-      out.copy_(src);
-      src = out;
-    }
-    return try_mpp_gemm(A, B, out, src, alpha, beta);
-  }
-  const float alpha_value = alpha.toFloat(), beta_value = add ? beta.toFloat() : 0.0f;
-
-  // With both inputs broadcast, every product is A[0] @ B[0].
-  // bmm and baddbmm can copy the first result only if the bias is absent or shared too.
-  if (shared_a && shared_b) {
-    // addbmm sums identical products. Scale one product by the batch count before adding the bias once.
-    if (sum_batches) {
-      const float scale = alpha_value * batch;
-      if (std::isfinite(scale)) {
-        return try_mpp_gemm(A[0], B[0], out, bias, scale, beta);
-      }
-    } else if (!add || expanded_bias.stride(0) == 0) {
-      const auto first = out[0];
-      try_mpp_gemm(A[0], B[0], first, expanded_bias[0], alpha, beta_value);
-      out.narrow(0, 1, batch - 1).copy_(first);
-      return true;
-    }
-  }
-
-  // With B broadcast, stack A's rows into [batch * M, K] and multiply by B[0] in one GEMM.
-  // The output and bias must also flatten to [batch * M, N] without a copy.
-  if (shared_b && !sum_batches && A.is_contiguous() && out.is_contiguous() &&
-      (M == 1 || expanded_bias.stride(0) == M * expanded_bias.stride(1))) {
-    return try_mpp_gemm(A.view({-1, K}), B[0], out.view({-1, N}), expanded_bias.view({-1, N}), alpha, beta_value);
-  }
-
-  // Folding the batch into K would materialize every copy of a broadcast operand.
-  if (sum_batches && !broadcast && !workspace.defined()) {
-    const auto pack_elements = M * K + (B.is_contiguous() ? 0 : K * N);
-    if (pack_elements < kMppGemmPartialPasses * M * N || (M == 1 && N == 1)) {
-      return try_mpp_gemm(A.transpose(0, 1).reshape({M, -1}), B.reshape({-1, N}), out, bias, alpha, beta);
-    }
-  }
-
-  // MPP writes rows. For a column-major output compute C^T = B^T A^T directly.
-  if (out.stride(-1) != 1 && N > 1) {
-    if (M == 1 || out.stride(-2) == 1) {
-      return try_mpp_gemm(B.mT(), A.mT(), out.mT(), expanded_bias.mT(), alpha, beta_value);
-    }
-    const auto c = out.new_empty(out.sizes());
-    try_mpp_gemm(A, B, c, expanded_bias, alpha, beta_value);
-    out.copy_(c);
-    return true;
-  }
-  const auto a = resolve_gemm_operand(A), b = resolve_gemm_operand(B);
-  if (!a || !b) {
-    const auto pack = [](const Tensor& t) {
-      if (t.dim() == 3 && t.stride(0) == 0) {
-        return t.select(0, 0).clone(MemoryFormat::Contiguous).expand_as(t);
-      }
-      return t.clone(MemoryFormat::Contiguous);
-    };
-    return try_mpp_gemm(a ? A : pack(A), b ? B : pack(B), out, expanded_bias, alpha, beta_value, workspace);
-  }
-
-  const auto i32 = [](int64_t value) { return c10::safe_conv<int32_t>(value); };
-  const auto with_output = [&](MppGemmParams p) {
-    p.M = i32(M);
-    p.N = i32(N);
-    p.ldc = M > 1 ? i32(out.stride(-2)) : p.N;
-    p.c_plane = out.dim() == 3 ? out.stride(0) : 0;
-    p.bias_plane = out.dim() == 3 ? expanded_bias.stride(0) : 0;
-    p.bias_rs = M > 1 ? i32(expanded_bias.stride(-2)) : 0;
-    p.bias_cs = N > 1 ? i32(expanded_bias.stride(-1)) : 0;
-    p.alpha = alpha_value;
-    p.beta = beta_value;
-    p.bias_is_c = bias_is_c;
-    p.c_aligned = wide_load_aligned(out_dt, (M > 1 ? p.ldc : 0) | p.c_plane | out.storage_offset());
-    return p;
-  };
-  const auto reduce_name = "mpp_gemm_reduce_" + scalarToMetalTypeString(out);
-  // Sum fp32 planes before applying alpha, beta and the final cast.
-  const auto reduce = [&](id<MTLComputeCommandEncoder> enc, const Tensor& P, MppGemmParams r, int64_t splits) {
-    r.splits = i32(splits);
-    const int64_t rows = kMppGemmReduceRows, cols = c10::metal::simdgroup_size * kMppGemmRowStoreBytes / out.itemsize();
-    [enc setComputePipelineState:lib.getPipelineStateForFunc(reduce_name)];
-    mtl_setArgs(enc, P, out, r, expanded_bias);
-    [enc dispatchThreadgroups:MTLSizeMake(at::ceil_div(N, cols), at::ceil_div(M, rows), sum_batches ? 1 : batch)
-        threadsPerThreadgroup:MTLSizeMake(c10::metal::simdgroup_size, rows, 1)];
-  };
-  auto stream = getCurrentMPSStream();
-
-  const auto split_gemm = [&](GemmSplit split) {
-    const auto half = [](const Tensor& t, int d, int i) { return t.tensor_split(IntArrayRef{t.size(d) / 2}, d)[i]; };
-    if (split == GemmSplit::K || (split == GemmSplit::Batch && sum_batches)) {
-      if (out_dt != kFloat) {
-        const auto acc = out.new_empty(out.sizes(), kFloat);
-        try_mpp_gemm(A, B, acc);
-        const auto reduce_pso = lib.getPipelineStateForFunc(reduce_name);
-        dispatch_sync_with_rethrow(stream->queue(), ^() {
-          @autoreleasepool {
-            getMPSProfiler().beginProfileKernel(reduce_pso, reduce_name, {acc}, stream);
-            reduce(stream->commandEncoder(), acc, with_output({}), 1);
-            getMPSProfiler().endProfileKernel(reduce_pso, stream);
-          }
-        });
-        return true;
-      }
-      // Apply the bias once. The second half adds its product to the first.
-      const int da = split == GemmSplit::K ? -1 : 0, db = split == GemmSplit::K ? -2 : 0;
-      try_mpp_gemm(half(A, da, 0), half(B, db, 0), out, expanded_bias, alpha, beta_value);
-      return try_mpp_gemm(half(A, da, 1), half(B, db, 1), out, out, alpha, 1);
-    }
-    // The halves own disjoint slices of the output.
-    const int d = split == GemmSplit::Batch ? 0 : split == GemmSplit::M ? -2 : -1;
-    for (const int i : {0, 1}) {
-      const auto a_half = split == GemmSplit::N ? A : half(A, d, i), b_half = split == GemmSplit::M ? B : half(B, d, i);
-      try_mpp_gemm(a_half, b_half, half(out, d, i), half(expanded_bias, d, i), alpha, beta_value);
-    }
-    return true;
-  };
-  const auto split = gemm_split(A, B, out, expanded_bias, a->trans, b->trans);
-  if (split != GemmSplit::None) {
-    return split_gemm(split);
-  }
-  // MPSGraph stores one input-precision matrix per batch. Fit fp32 partials
-  // in the same space by processing half the output at a time.
-  if (sum_batches && !broadcast && dt != kFloat && !workspace.defined()) {
-    const int d = N > 1 ? -1 : -2;
-    const auto width = out.size(d) / 2;
-    const auto buffer = out.new_empty({batch, d == -1 ? M : width, d == -1 ? width : N}, kFloat);
-    for (int64_t start = 0; start < out.size(d); start += width) {
-      const auto size = std::min(width, out.size(d) - start);
-      try_mpp_gemm(d == -2 ? A.narrow(d, start, size) : A,
-                   d == -1 ? B.narrow(d, start, size) : B,
-                   out.narrow(d, start, size),
-                   expanded_bias.narrow(d, start, size),
-                   alpha,
-                   beta_value,
-                   buffer);
-    }
-    return true;
-  }
-
-  // For broadcast addbmm, fit the same budget by combining batches in each
-  // fp32 plane. A single plane writes the output directly without a buffer.
-  int64_t planes = batch;
-  if (broadcast) {
-    const int64_t ratio = sizeof(float) / A.itemsize();
-    planes = std::clamp(kMppGemmBroadcastPartialFloats / out.numel(), int64_t{1}, batch / ratio);
-  }
-  const MppGemmShape shape{.M = M,
-                           .N = N,
-                           .K = K,
-                           .batch = planes,
-                           .trans_a = a->trans,
-                           .trans_b = b->trans,
-                           .a_aligned = a->aligned,
-                           .b_aligned = b->aligned,
-                           .combine_batches = planes < batch,
-                           .partials = (sum_batches && planes > 1) || out_dt != dt,
-                           .runs_bias_ok = beta_value == 0.0f || (N > 1 && expanded_bias.stride(-1) == 1),
-                           .dtype = dt};
-
-  // Accumulate into fp32 C across passes. Apply the bias only on the first pass.
-  const auto policy = MppGemmPolicy::current(dt);
-  const auto pass_k = shape.serial_k(policy);
-  if (pass_k < K && alpha_value == 1.0f && !out.is_alias_of(A) && !out.is_alias_of(B)) {
-    for (int64_t k = 0; k < K; k += pass_k) {
-      const auto size = std::min(K - k, pass_k);
-      try_mpp_gemm(A.narrow(-1, k, size),
-                   B.narrow(-2, k, size),
-                   out,
-                   k == 0 ? expanded_bias : out,
-                   alpha,
-                   k == 0 ? beta_value : 1.0f);
-    }
-    return true;
-  }
-
-  const auto plan = mpp_gemm_plan(shape, policy);
-  // Only full blocks stage loads. Avoid copying an entire batch to align A.
-  if (batch == 1 && M <= policy.tuning.thin_a_copy_rows && (a->trans || !a->aligned) && b->aligned && M >= plan.tm &&
-      N >= plan.tn && K >= plan.kc && wide_load_aligned(dt, K)) {
-    return try_mpp_gemm(A.clone(MemoryFormat::Contiguous), B, out, expanded_bias, alpha, beta_value);
-  }
-  // Metal wraps the thread count along x at 32 bits.
-  if (static_cast<uint64_t>(plan.grid[0]) * plan.threads > std::numeric_limits<uint32_t>::max()) {
-    return split_gemm(batch > 1 ? GemmSplit::Batch : M > N ? GemmSplit::M : GemmSplit::N);
-  }
-  auto p = with_output(plan.params);
-  p.K = i32(K);
-  p.lda = i32(a->ld);
-  p.ldb = i32(b->ld);
-  p.a_plane_rows = i32(a->plane_rows);
-  p.b_plane_rows = i32(b->plane_rows);
-  p.batch_count = i32(batch);
-  p.batch_step = i32(planes);
-
-  const auto type = scalarToMetalTypeString(dt);
-  const auto name =
-      fmt::format("mpp_gemm_stepped_{}_{:d}{:d}_{}_{}_{}", type, a->trans, b->trans, plan.tm, plan.tn, plan.kc);
-  const auto pso = lib.getPipelineStateForFunc(name, plan.constants);
-  const int64_t max_threads = pso.maxTotalThreadsPerThreadgroup;
-  TORCH_INTERNAL_ASSERT(plan.threads <= max_threads, name, " plans ", plan.threads, " threads, over its ", max_threads);
-  auto partial = workspace;
-  if (!partial.defined()) {
-    partial = p.partials ? out.new_empty({planes * p.splits, M, N}, kFloat) : out;
-  }
-  dispatch_sync_with_rethrow(stream->queue(), ^() {
-    @autoreleasepool {
-      getMPSProfiler().beginProfileKernel(pso, name, {A, B}, stream);
-      auto enc = stream->commandEncoder();
-      [enc setComputePipelineState:pso];
-      mtl_setArgs(enc, A, B, out, partial, p, expanded_bias);
-      [enc setThreadgroupMemoryLength:plan.tgmem_bytes atIndex:0];
-      [enc dispatchThreadgroups:MTLSizeMake(plan.grid[0], plan.grid[1], plan.grid[2])
-          threadsPerThreadgroup:MTLSizeMake(plan.threads, 1, 1)];
-      if (p.partials) {
-        reduce(enc, partial, p, sum_batches ? planes * p.splits : p.splits);
-      }
-      getMPSProfiler().endProfileKernel(pso, stream);
-    }
-  });
-  return true;
-}
-
 } // anonymous namespace
 
 void metal_mm_out(const Tensor& a, const Tensor& b, const Tensor& out) {
@@ -1041,14 +726,18 @@ void metal_mm_out(const Tensor& a, const Tensor& b, const Tensor& out) {
     out.zero_();
     return;
   }
-  // try_mpp_gemm only declines here without MPP (macOS < 26.2 or no Metal 4.0 shaders); matmul_simd runs then.
-  if (try_mpp_gemm(a, b, out)) {
-    return;
-  }
   const auto params = matmul_params<uint64_t>(a, b, out);
   const auto bm = matmul_tile_rows(params.m);
-  const bool use_u32 = offsetsFitIn<int32_t>(a, b, out);
-  const auto name = fmt::format("matmul_simd_{}_bm{}{}", scalarToMetalTypeString(out), bm, mtlIdxSuffix(use_u32));
+  const bool use_mpp = has_mpp() && params.out_stride_n == 1 && (params.a_stride_m == 1 || params.a_stride_k == 1) &&
+      (params.b_stride_k == 1 || params.b_stride_n == 1) && matmul_mpp_indices_fit(params, bm, kMatmulTileN);
+  const bool use_u32 = !use_mpp && offsetsFitIn<int32_t>(a, b, out);
+  const auto dtype = scalarToMetalTypeString(out);
+  const auto name = use_mpp ? fmt::format("matmul_mpp_{}{}_{}_bm{}",
+                                          params.a_stride_k == 1 ? 'n' : 't',
+                                          params.b_stride_k == 1 ? 't' : 'n',
+                                          dtype,
+                                          bm)
+                            : fmt::format("matmul_simd_{}_bm{}{}", dtype, bm, mtlIdxSuffix(use_u32));
   const auto pso = lib.getPipelineStateForFunc(name);
   auto stream = getCurrentMPSStream();
   dispatch_sync_with_rethrow(stream->queue(), ^() {
@@ -1100,9 +789,6 @@ static Tensor& mm_out_mps_impl(const Tensor& self, const Tensor& other, Tensor& 
 
   // Rank-1 (M==1 xor N==1) and few-row shapes: route mm/mv to the metal GEMV kernels.
   if (try_mps_gemv(self, other, output, std::nullopt, 1, 0, GemmEpilogue::None)) {
-    return output;
-  }
-  if (always_use_metal() && try_mpp_gemm(self, other, output)) {
     return output;
   }
 
@@ -1217,9 +903,6 @@ static Tensor& addbmm_or_baddbmm_out_mps_impl(const Tensor& input,
     return result;
   }
   check_matmul_dtype(batch1.scalar_type(), opType == ADDBMM_OP_TYPE ? "addbmm" : "baddbmm");
-  if (always_use_metal() && try_mpp_gemm(batch1, batch2, result, input, alpha, beta)) {
-    return result;
-  }
 
   // Use Metal kernels for integer and complex types
   if (c10::isIntegralType(batch1.scalar_type(), true) || c10::isComplexType(batch1.scalar_type())) {
@@ -1343,9 +1026,6 @@ static Tensor& addmm_out_mps_impl(const Tensor& bias,
 
   // Rank-1 (M==1 xor N==1) and few-row shapes: route addmm/addmv to the metal GEMV kernels.
   if (try_mps_gemv(self, other, output, *bias_, alpha, beta, GemmEpilogue::Bias)) {
-    return output;
-  }
-  if (always_use_metal() && try_mpp_gemm(self, other, output, *bias_, alpha, beta)) {
     return output;
   }
 
@@ -1564,9 +1244,6 @@ static Tensor& bmm_out_mps_impl(const Tensor& batch1, const Tensor& batch2, Tens
     return result;
   }
   check_matmul_dtype(batch1.scalar_type(), "bmm");
-  if (always_use_metal() && try_mpp_gemm(batch1, batch2, result)) {
-    return result;
-  }
 
   if (c10::isIntegralType(batch1.scalar_type(), true)) {
     return do_metal_bmm(batch1, batch2, result);

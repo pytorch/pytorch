@@ -1,7 +1,5 @@
 #pragma once
 
-#include <ATen/native/mps/MetalShaderLibrary.h>
-#include <ATen/native/mps/kernels/MppGemm.h>
 #include <c10/core/ScalarType.h>
 
 #include <cstdint>
@@ -84,108 +82,5 @@ class GemvPolicy {
  private:
   uint32_t cores_; // scales the occupancy targets with device size
 };
-
-// when we do split K kernels, kMppGemmReduceRows is the number of rows
-// one threadgroup gets for reducing the partials (i.e. 2nd kernel launch)
-// e.g. fp32 A @ B where A is [128 x 16384], B is [16384, 2048]
-// we pick to split this into 2, which makes two partial planes,
-// shaped [2x128x2048]
-// then 16 x 32 (i.e. 128 / kMppGemmReduceRows), i.e. 512 threadgroups
-// each add the planes of 4 (i.e. kMppGemmReduceRows) rows x 128 columns of C.
-constexpr int32_t kMppGemmReduceRows = 4;
-
-// longest K step built (i.e. KC)
-constexpr int32_t kMppGemmMaxStep = 64;
-// Look for kMppGemmMaxOffset to check what this is for.
-// (hint its for tensors which need long indexing)
-constexpr int32_t kMppGemmMaxOvershoot =
-    2 * kMppGemmMaxSimdgroups * kMppGemmMaxStep;
-constexpr int64_t kMppGemmMaxOffset = INT32_MAX - kMppGemmMaxOvershoot;
-
-// addbmm sums all products into one [M x N] output. If both inputs repeat,
-// scale a single product by the batch count. Otherwise choose between:
-// 1) partials: every batch writes its [M x N] product to its own fp32 plane,
-//    then the reduce kernel reads the planes back and sums them. each element
-//    of a plane is touched kMppGemmPartialPasses = 2 times (1 write, 1 read),
-//    so this costs 2 * M * N per batch
-// 2) fold: put the batches next to each other along K, so it becomes a single
-//    matmul with no partials. Budget M * K for A and K * N if B is not
-//    contiguous. With one broadcast operand, accumulate batches in registers
-//    so the shared matrix never needs to be repeated in memory.
-// For contiguous B, this reduces to K < kMppGemmPartialPasses * N.
-// e.g. A is [8 x 64 x K], B is [8 x K x 256], output is [64 x 256]
-// K = 100: 100 < 2 * 256, we fold into A [64 x 800] @ B [800 x 256]
-// K = 1024: 1024 > 2 * 256, we use partials shaped [8 x 64 x 256]
-constexpr int32_t kMppGemmPartialPasses = 2;
-// Keep broadcast partials in the MPS allocator's small pool (kMaxSmallAlloc).
-// Larger outputs accumulate all batches directly in the registers of each tile.
-constexpr int64_t kMppGemmBroadcastPartialFloats =
-    (1024 * 1024) / sizeof(float);
-
-constexpr int64_t kMppGemmMinScratchFloats = 4; // 16-byte Metal unit
-
-// One gemm entry in mps_tuning.json per GPU family and dtype.
-struct MppGemmTuning {
-  int tile_simdgroups; // target simdgroups per tile before splitting K
-  int long_tile_simdgroups; // target for dense products above long_k
-  int long_k; // also the target maximum K per split on an Ultra
-  int long_step; // K per step of a long split
-  int long_step_min_units; // minimum tensor units of K for the long step
-  int cache_bytes_per_core; // operand bytes per core taken as cached
-  int full_grid_per_core; // tiles per core of a grid that fills the GPU
-  int latency_simdgroups_per_core; // simdgroups per core that hide memory
-                                   // latency
-  int barrier_max_m; // tallest C that uses barriers when B is row-major
-
-  int thin_a_copy_rows; // tallest A worth copying for aligned loads
-  int thin_rows_per_core; // long side per core needed to use whole tiles
-  int thin_long_side; // threshold for a second set of simdgroups along K
-  int thin_cap_min_per_core; // cap K groups in this range of simdgroups per
-                             // core
-  int thin_cap_max_per_core;
-  int ultra_min_tiles; // tiles along one side needed to grow the tile
-  int ultra_max_splits; // maximum threadgroups per tile on an Ultra
-
-  // FP32 only.
-  int ultra_min_k; // minimum K per split when filling idle Ultra cores
-  int serial_tiles_per_core; // smaller grids need parallelism across K
-  int serial_max_k_trans_a; // column-major A loses locality sooner
-  int serial_k; // K per pass when accumulating into C
-  int serial_k_trans_b; // shorter passes when each row of B spans K
-};
-
-struct MppGemmPolicy {
-  int64_t cores;
-  int generation; // N in apple<N>
-  const MppGemmTuning& tuning;
-
-  static MppGemmPolicy current(c10::ScalarType dtype);
-  // Use built-in tuning without querying a device or applying local overrides.
-  static TORCH_API MppGemmPolicy
-  for_device(c10::ScalarType dtype, uint32_t cores, int generation);
-};
-
-struct MppGemmShape {
-  int64_t M, N, K, batch;
-  bool trans_a, trans_b, a_aligned, b_aligned; // rows are 16-byte aligned
-  bool combine_batches; // accumulate multiple addbmm products in each tile
-  bool partials; // addbmm's summed batches or an fp32 C of narrower operands
-  bool runs_bias_ok; // beta == 0 or bias has unit column stride (N > 1)
-  c10::ScalarType dtype;
-
-  // K per launch when accumulating directly into C, or K for a single launch.
-  TORCH_API int64_t serial_k(const MppGemmPolicy& policy) const;
-};
-
-struct MppGemmPlan {
-  int64_t tm, tn, kc; // the block of C a simdgroup computes and K per step
-  std::vector<MetalFunctionConstant> constants; // in MppGemmConstant order
-  MppGemmParams params; // the tiling fields; the caller fills the operands'
-  std::array<int64_t, 3> grid; // threadgroups
-  int64_t threads, tgmem_bytes; // per threadgroup
-};
-
-TORCH_API MppGemmPlan
-mpp_gemm_plan(const MppGemmShape& shape, const MppGemmPolicy& policy);
 
 } // namespace at::native::mps
