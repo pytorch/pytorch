@@ -9,6 +9,7 @@ import logging
 import math
 import operator
 import textwrap
+import threading
 import traceback
 from collections.abc import Callable, Generator, Iterable, Iterator, Sequence
 from contextlib import AbstractContextManager, nullcontext
@@ -148,6 +149,7 @@ if TYPE_CHECKING:
     from torch.fx.node import Argument
     from torch.types import IntLikeType
 
+    from .codegen.cpp_template import CppTemplate
     from .codegen.cutlass.template import CUTLASSTemplate
     from .codegen.wrapper import PythonWrapperCodegen
     from .graph import GraphLowering
@@ -625,6 +627,32 @@ def try_get_name(x):
     return x.get_name() if isinstance(x, Buffer) else None
 
 
+# Compute-node tracking for FQN annotation of fused kernels.
+# When active, every Loops.inner_fn that executes records its lowering_fx_node
+# into the sink. Tracing a fused buffer's inner_fn therefore collects ALL the
+# original FX nodes inlined into it, one per original layer that was fused.
+# Realized inputs are read via ops.load (not inner_fn descent), so they are
+# natural boundaries with no transitive cascade. Thread-local so concurrent
+# compiles don't share a sink; the sink is None when collection is off.
+_compute_sink_tls = threading.local()
+
+
+def _get_compute_sink() -> OrderedSet[Any] | None:
+    return getattr(_compute_sink_tls, "sink", None)
+
+
+@contextlib.contextmanager
+def collect_compute_nodes(
+    sink: OrderedSet[Any],
+) -> Generator[None, None, None]:
+    prev = _get_compute_sink()
+    _compute_sink_tls.sink = sink
+    try:
+        yield
+    finally:
+        _compute_sink_tls.sink = prev
+
+
 class IRNode:
     """Base class for all intermediate representation (IR) nodes in TorchInductor.
 
@@ -648,6 +676,9 @@ class IRNode:
     stream_idx: int | None = dataclasses.field(init=False)
     # User-annotated CUDA MemPool from FX node metadata (set during lowering)
     mempool: tuple[int, int] | None = dataclasses.field(init=False)
+    # The FX node that is being lowered when this IRNode is created.
+    # Set from V.current_node; None outside of lowering.
+    lowering_fx_node: torch.fx.Node | None = dataclasses.field(init=False)
 
     @staticmethod
     @contextlib.contextmanager
@@ -716,6 +747,11 @@ class IRNode:
         self._post_init_setattr("annotations", {})
         self._post_init_setattr("stream_idx", self._current_stream_idx)
         self._post_init_setattr("mempool", self._current_mempool)
+        current = V.get_current_node()
+        self._post_init_setattr(
+            "lowering_fx_node",
+            current if isinstance(current, torch.fx.Node) else None,
+        )
 
     def get_read_names(self) -> OrderedSet[str]:
         return OrderedSet(dep.name for dep in self.get_reads())
@@ -725,6 +761,9 @@ class IRNode:
 
     def get_origin_node(self) -> torch.fx.Node | None:
         return self.origin_node
+
+    def get_lowering_fx_node(self) -> torch.fx.Node | None:
+        return self.lowering_fx_node
 
     def get_defining_op(self) -> Operation | None:
         return None
@@ -1101,6 +1140,28 @@ class Loops(IRNode):
     inner_fn: Callable[..., Any]
     ranges: Sequence[_IntLike]
 
+    def __post_init__(self) -> None:
+        super().__post_init__()
+        # Wrap inner_fn so executing it under an active collect_compute_nodes
+        # sink records this node's lowering_fx_node. When a fused kernel's
+        # outer inner_fn is traced, it calls each inlined Loops's inner_fn,
+        # which records that Loops's original layer FX node. This gives the
+        # complete set of original layers fused into the kernel.
+        # Only installed when cudagraph_kernel_annotations is on.
+        if not config.triton.cudagraph_kernel_annotations:
+            return
+        orig_inner_fn = self.inner_fn
+
+        def _tracking_inner_fn(*args: Any, **kwargs: Any) -> Any:
+            sink = _get_compute_sink()
+            if sink is not None:
+                node = self.lowering_fx_node
+                if node is not None:
+                    sink.add(node)
+            return orig_inner_fn(*args, **kwargs)
+
+        self._post_init_setattr("inner_fn", _tracking_inner_fn)
+
     @cache_on_self_and_args("Loops")
     def get_free_symbol_uses(
         self, unbacked_only: bool = False
@@ -1166,6 +1227,24 @@ class Loops(IRNode):
         ):
             self.inner_fn(*self.inner_fn_args())
             return opcounter.getvalue()
+
+    def collect_compute_fx_nodes(self) -> OrderedSet[torch.fx.Node]:
+        """Return all FX nodes whose compute is inlined into this loop body.
+
+        Traces inner_fn under MockHandler with an active sink. Each inlined
+        Loops's _tracking_inner_fn fires and records its lowering_fx_node,
+        giving the complete set of original-layer FX nodes fused into this
+        kernel. Reads of realized buffers go through ops.load (not inner_fn
+        descent) so are natural boundaries; no transitive cascade.
+        """
+        sink: OrderedSet[torch.fx.Node] = OrderedSet()
+        with (
+            collect_compute_nodes(sink),
+            V.set_ops_handler(V.MockHandler()),
+            patch.object(FlexibleLayout, "allow_indexing", True),
+        ):
+            self.inner_fn(*self.inner_fn_args())
+        return sink
 
     def inner_fn_args(self) -> Sequence[Sequence[_IntLike]]:
         return (self._index(self.ranges),)
@@ -1312,6 +1391,15 @@ class Scatter(Pointwise):
             output_indexer=self.output_indexer,
             scatter_mode=self.scatter_mode,
         )
+
+    def inner_fn_free_symbols(self, unbacked_only: bool = False) -> OrderedSet[Symbol]:
+        # output_indexer runs ops to compute the scatter index (e.g. the inlined
+        # computation of an unrealized index tensor), which can use symbols.
+        index = self._index(self.ranges)
+        output_symbols = extract_free_symbols(
+            self.output_indexer, index, unbacked_only=unbacked_only
+        )
+        return super().inner_fn_free_symbols(unbacked_only) | output_symbols
 
     def store_output(
         self,
@@ -1668,19 +1756,26 @@ class Reduction(Loops):
             if split == 1:
                 # No need to split.
                 return ReductionHint.INNER, split
-            if input_node is not None and isinstance(input_node, TensorBox):
+            # The reuse loader requires statically proven unit output ranges,
+            # not merely an optimization hint of 1.
+            if (
+                input_node is not None
+                and isinstance(input_node, TensorBox)
+                and all(V.graph.sizevars.statically_known_equals(r, 1) for r in ranges)
+            ):
                 with patch.object(FlexibleLayout, "allow_indexing", True):
                     (
                         new_ranges,
                         new_reduction_ranges,
                     ) = extract_input_node_reduction_ranges(input_node)
                 if new_ranges is not None and new_reduction_ranges is not None:
-                    extracted_numel_hint = (
-                        V.graph.sizevars.replace_backed_symbols_with_hints(
-                            sympy_product(new_ranges + new_reduction_ranges)
-                        )
-                    )
-                    if reduction_numel_hint == extracted_numel_hint:
+                    extracted_numel = sympy_product(new_ranges + new_reduction_ranges)
+                    # Reuse changes iteration-space indexing; equal optimization
+                    # hints cannot prove equal extents. A hint-only choice would
+                    # need a guard, so require static equality to keep reuse guardless.
+                    if V.graph.sizevars.statically_known_equals(
+                        reduction_numel, extracted_numel
+                    ):
                         log.debug(
                             "Use previous IRNode's range and reduction_ranges instead of split. "
                             "current ranges: %s, current reduction ranges: %s, current split: %d, "
@@ -2478,9 +2573,11 @@ class Reduction(Loops):
         new_ranges: Sequence[Integer],
         new_reduction_ranges: Sequence[Integer],
     ) -> Callable[[Sequence[Expr], Sequence[Expr]], OpsValue]:
-        if not all(r == 1 for r in original_ranges):
+        if not all(
+            V.graph.sizevars.statically_known_equals(r, 1) for r in original_ranges
+        ):
             raise AssertionError(
-                f"Only enabled for numel_hint == 1, found {original_ranges=}"
+                f"Only enabled for statically unit output ranges, found {original_ranges=}"
             )
         reindex = View.dynamic_reshape_indexer(
             original_reduction_ranges, tuple(new_ranges) + tuple(new_reduction_ranges)
@@ -5179,7 +5276,7 @@ def is_contiguous_strides_for_shape(
 
 
 def get_align_for_dtype(dtype: torch.dtype) -> int:
-    return config.padding_alignment_bytes // dtype.itemsize
+    return max(1, config.padding_alignment_bytes // dtype.itemsize)
 
 
 class OutputSpec:
@@ -5318,10 +5415,14 @@ class Layout(OutputSpec):
         return True
 
     @staticmethod
-    def _stride_expr_ge_or_false(left: _IntLike, right: _IntLike) -> bool:
+    def _stride_expr_ge_or_false(
+        left: _IntLike, right: _IntLike, *, layout_sizes: Sequence[_IntLike] = ()
+    ) -> bool:
         """
         Returns true if left is symbolically greater than or equal to right,
-        assuming both expressions are tensor strides.
+        assuming both expressions are tensor strides. layout_sizes must describe
+        this same layout; the ordering need only hold for its nonempty instances,
+        whose dimensions are positive.
         """
         sizevars = V.graph.sizevars
         if sizevars.guard_or_false(sympy.Eq(right, 0)):
@@ -5330,10 +5431,23 @@ class Layout(OutputSpec):
             return False
         # Prove unbacked divisibility structurally, and keep SymPy from
         # introducing reciprocal powers into any backed-symbol guard.
-        return (
-            sizevars.guard_or_false(sympy.Ge(left, right))
-            or sizevars.statically_known_multiple_of(left, right)
-            or sizevars.guard_or_false(sympy.Eq(Mod(left, right), 0))
+        if sizevars.guard_or_false(sympy.Ge(left, right)):
+            return True
+        if sizevars.statically_known_multiple_of(left, right):
+            quotient = FloorDiv(left, right)
+            # Stronger divisibility proofs must not imply stronger ordering facts.
+            # For left=256*u0 and right=256, divisibility holds even when u0=0,
+            # but left >= right does not. Require a positive quotient unless it
+            # equals a dimension of this same tensor. Then u0=0 makes it empty,
+            # where stride ordering is irrelevant: there are no elements to access.
+            # Every nonempty instance has u0>=1, so left >= right holds.
+            if sizevars.statically_known_gt(quotient, 0) or any(
+                sizevars.statically_known_equals(quotient, size)
+                for size in layout_sizes
+            ):
+                return True
+        return sizevars.statically_known_gt(left, 0) and sizevars.guard_or_false(
+            sympy.Eq(Mod(left, right), 0)
         )
 
     def is_stride_ordered(self, order: Sequence[int]) -> bool:
@@ -5367,9 +5481,9 @@ class Layout(OutputSpec):
             right = stride_ordered[i + 1]
             if V.graph.sizevars.guard_or_false(sympy.Eq(left, right)):
                 continue
-            if self._stride_expr_ge_or_false(left, right):
+            if self._stride_expr_ge_or_false(left, right, layout_sizes=self.size):
                 return False
-            if not self._stride_expr_ge_or_false(right, left):
+            if not self._stride_expr_ge_or_false(right, left, layout_sizes=self.size):
                 return False
         return True
 
@@ -6264,7 +6378,7 @@ class ComputedBuffer(OperationBuffer):
     _grid_split_factor: int | None = None
 
     @contextlib.contextmanager
-    def with_original_inner_fn(self) -> Iterator[None]:
+    def with_original_inner_fn(self, layout: Layout) -> Iterator[None]:
         if self._split_size is None:
             raise AssertionError("Expected self._split_size is not None")
         if self._original_inner_fn is None:
@@ -6273,6 +6387,12 @@ class ComputedBuffer(OperationBuffer):
             raise AssertionError("Expected self._original_ranges is not None")
         if self._original_reduction_ranges is None:
             raise AssertionError("Expected self._original_reduction_ranges is not None")
+        if not V.graph.sizevars.statically_known_list_equals(
+            layout.size, self._original_ranges
+        ):
+            raise AssertionError(
+                f"Expected layout size {self._original_ranges}, got {layout.size}"
+            )
 
         if not isinstance(self.data, Reduction):
             raise AssertionError(f"{type(self.data)}")
@@ -6292,18 +6412,20 @@ class ComputedBuffer(OperationBuffer):
                 strict_reduction_rblock=old_data.strict_reduction_rblock,
             )
             self.data = new_data
-            # this layout does not matter since we skip tl.store
-            # later
+            # Give the reconstructed store the second stage's output layout.
             self.layout = FixedLayout(
                 old_data.device,
                 old_data.dtype,
                 self._original_ranges,
+                layout.stride,
+                layout.offset,
             )
             self.get_default_sizes_body.clear_cache(self)
             yield
         finally:
             self.data = old_data
             self.layout = old_layout
+            self.get_default_sizes_body.clear_cache(self)
 
     @staticmethod
     @contextlib.contextmanager
@@ -7395,13 +7517,15 @@ class CppTemplateBuffer(TemplateBuffer):
         layout: Layout,
         inputs: Sequence[IRNode],
         make_kernel_render: Callable[_P, _T],
-        template: CUTLASSTemplate,
+        template: CppTemplate,
         choice: Any,
     ) -> None:
         super().__init__(layout, inputs, make_kernel_render)
         self.template = template
         self.choice = choice
         self.outputs: list[Buffer] | None = None
+        if not template.supports_epilogue_fusion:
+            self.allow_epilogue_fusion = False
 
     def get_layout(self) -> Layout:
         if isinstance(self.layout, MultiOutputLayout):
@@ -7798,8 +7922,8 @@ class ConcatKernel(NopKernel):
             any_input_is_storage_and_layout is False
             and isinstance(fx_node_args, list)
             and any(
-                # pyrefly: ignore [missing-attribute]
-                "val" in arg.meta
+                isinstance(arg, torch.fx.Node)
+                and isinstance(arg.meta.get("val"), torch.Tensor)
                 and (
                     is_contiguous_for_memory_format_or_false(
                         # pyrefly: ignore [missing-attribute]
@@ -9472,6 +9596,8 @@ class SubgraphBuffer(ExternKernel):
             if config_patches:
                 for op in self.subgraph.operations:
                     op.set_config_patches(config_patches.copy())
+
+        V.graph.preserve_subgraph_input_alignment(self.subgraph, self.inputs)
 
     def codegen(self, wrapper: PythonWrapperCodegen) -> None:
         class CodegenGraph:
@@ -12088,6 +12214,7 @@ class InvokeSubgraph(ExternKernel):
                 with V.set_graph_handler(subgraph.graph):
                     subgraph.graph.run(*fake_operands)
 
+        V.graph.preserve_subgraph_input_alignment(subgraph.graph, operands)
         outputs = subgraph.graph.graph_outputs
 
         # Find the device - operands could be integers from shapes, so we can't
@@ -12284,6 +12411,8 @@ class Switch(ExternKernel):
                         subgraph.graph.graph_outputs, fake_outputs, branch_fakes
                     )
 
+            V.graph.preserve_subgraph_input_alignment(subgraph.graph, operands)
+
         if any(branch.graph is None for branch in branches):
             raise AssertionError("Expected all branch.graph to be not None")
 
@@ -12464,7 +12593,9 @@ class WhileLoop(ExternKernel):
     # allocated for backward to use gets csed into the same buffer in function fx_graph_cse.
     # See test_scan_multiple_layers_gradient for a concrete example.
     @staticmethod
-    def _clone_aliased_inputs(carried_inputs: Sequence[IRNode]) -> Sequence[IRNode]:
+    def _clone_aliased_inputs(
+        carried_inputs: Sequence[IRNode], protected_storage_names: OrderedSet[str]
+    ) -> Sequence[IRNode]:
         if not _has_aliased_buffers(carried_inputs):
             return carried_inputs
 
@@ -12481,7 +12612,10 @@ class WhileLoop(ExternKernel):
         result: list[IRNode | TensorBox] = []
 
         for original_input, unwrapped_buffer in zip(carried_inputs, unwrapped_buffers):
-            if id(unwrapped_buffer) in seen_buffers:
+            if id(unwrapped_buffer) in seen_buffers and (
+                not protected_storage_names
+                or original_input.get_name() not in protected_storage_names
+            ):
                 result.append(ExternKernel.copy_input(original_input))
             else:
                 seen_buffers.add(id(unwrapped_buffer))
@@ -12552,13 +12686,9 @@ class WhileLoop(ExternKernel):
         fake_additional_inputs = [x.meta["val"] for x in fx_additional_inputs]  # type: ignore[union-attr]
 
         carried_inputs_ = [cls.realize_input(x) for x in carried_inputs]
-        carried_inputs_ = WhileLoop._clone_aliased_inputs(carried_inputs_)
-        carried_inputs_ = _require_exact_strides(carried_inputs_, fake_carried_inputs)
         additional_inputs_ = [cls.realize_input(x) for x in additional_inputs]
-        additional_inputs_ = _require_exact_strides(
-            additional_inputs_, fake_additional_inputs
-        )
         all_inputs = carried_inputs_ + additional_inputs_
+        protected_storage_names: OrderedSet[str] = OrderedSet()
 
         for subgraph in (cond_fn, body_fn):
             if subgraph.graph is None:
@@ -12589,6 +12719,41 @@ class WhileLoop(ExternKernel):
                             subgraph.graph.graph_outputs,
                             fake_carried_inputs,
                         )
+
+            protected_storage_names.update(
+                V.graph.preserve_subgraph_input_alignment(subgraph.graph, all_inputs)
+            )
+
+        # Handling input mutations. Inputs can be mutated by cond_fn,
+        # body_fn or both (e.g. a captured tensor mutated only in cond_fn).
+        subgraph_mutated_idxs: list[OrderedSet[int]] = []
+        for subgraph in (cond_fn, body_fn):
+            if subgraph.graph is None or not isinstance(
+                subgraph.graph.module, torch.fx.GraphModule
+            ):
+                raise AssertionError(
+                    "Expected lowered subgraph with a GraphModule, got "
+                    f"{subgraph.graph and subgraph.graph.module}"
+                )
+            mutated_idxs = check_input_alias_and_mutation(
+                subgraph.graph.module, fake_all_inputs
+            )[3]
+            subgraph_mutated_idxs.append(OrderedSet(mutated_idxs))
+        cond_mutated_idxs, body_mutated_idxs = subgraph_mutated_idxs
+        mutated_idx_set = cond_mutated_idxs | body_mutated_idxs
+
+        protected_storage_names.difference_update(
+            all_inputs[idx].get_name() for idx in mutated_idx_set
+        )
+
+        carried_inputs_ = WhileLoop._clone_aliased_inputs(
+            carried_inputs_, protected_storage_names
+        )
+        carried_inputs_ = _require_exact_strides(carried_inputs_, fake_carried_inputs)
+        additional_inputs_ = _require_exact_strides(
+            additional_inputs_, fake_additional_inputs
+        )
+        all_inputs = carried_inputs_ + additional_inputs_
 
         if not (cond_fn.graph and body_fn.graph):
             raise AssertionError("Expected cond_fn.graph and body_fn.graph")
@@ -12666,24 +12831,6 @@ class WhileLoop(ExternKernel):
             unbacked_bindings=unbacked_bindings,
             stack_output=stack_output,
         )
-
-        # Handling input mutations. Inputs can be mutated by cond_fn,
-        # body_fn or both (e.g. a captured tensor mutated only in cond_fn).
-        subgraph_mutated_idxs: list[OrderedSet[int]] = []
-        for subgraph in (cond_fn, body_fn):
-            if subgraph.graph is None or not isinstance(
-                subgraph.graph.module, torch.fx.GraphModule
-            ):
-                raise AssertionError(
-                    "Expected lowered subgraph with a GraphModule, got "
-                    f"{subgraph.graph and subgraph.graph.module}"
-                )
-            mutated_idxs = check_input_alias_and_mutation(
-                subgraph.graph.module, fake_all_inputs
-            )[3]
-            subgraph_mutated_idxs.append(OrderedSet(mutated_idxs))
-        cond_mutated_idxs, body_mutated_idxs = subgraph_mutated_idxs
-        mutated_idx_set = cond_mutated_idxs | body_mutated_idxs
 
         # Create all outputs first
         all_outputs: list[IRNode] = []

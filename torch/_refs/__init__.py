@@ -560,6 +560,7 @@ def _make_elementwise_unary_reference(
         @out_wrapper(exact_dtype=exact_dtype)
         @elementwise_unary_scalar_wrapper
         @elementwise_type_promotion_wrapper(
+            output_stride_args=("a",),
             type_promoting_args=("a",),
             type_promotion_kind=type_promotion_kind,
         )
@@ -639,10 +640,43 @@ def _make_inplace(fn):
 
 @_make_elementwise_unary_reference(
     ELEMENTWISE_TYPE_PROMOTION_KIND.COMPLEX_TO_FLOAT,
-    exact_dtype=True,
+    aten_op=None,  # Register the public abs below so it validates out before resizing.
 )
-def abs(a):
+def _abs(a):
     return prims.abs(a)
+
+
+@register_decomposition(aten.abs)
+def abs(a: TensorLikeType, *, out: TensorLikeType | None = None) -> TensorLikeType:
+    if out is not None and isinstance(a, TensorLike) and out.dtype != a.dtype:
+        if not a.dtype.is_complex or out.dtype.is_complex:
+            raise RuntimeError(
+                f"Found dtype {_scalar_type_name(out.dtype)} "
+                f"but expected {_scalar_type_name(a.dtype)}"
+            )
+        if not out.dtype.is_floating_point:
+            real_dtype = utils.corresponding_real_dtype(a.dtype)
+            torch._check(
+                torch.can_cast(real_dtype, out.dtype),
+                lambda: f"result type {_scalar_type_name(real_dtype)} can't be cast "
+                f"to the desired output type {_scalar_type_name(out.dtype)}",
+            )
+            # Shell dtypes can pass can_cast while lacking a supported copy.
+            raise RuntimeError(
+                f"Expected out tensor to have dtype {a.dtype} but got {out.dtype} instead"
+            )
+    return _abs(a, out=out)
+
+
+@wraps(abs)  # _make_inplace uses the function name to register aten.abs_.
+def _abs_inplace(a, *args, **kwargs):
+    # abs(z, out=z) is valid for complex z, so abs's out= check cannot reject
+    # the in-place variant, which eager does not support for complex tensors.
+    torch._check(
+        not utils.is_complex_dtype(a.dtype),
+        lambda: "In-place abs is not supported for complex tensors.",
+    )
+    return abs(a, *args, **kwargs)
 
 
 @_make_elementwise_unary_reference(ELEMENTWISE_TYPE_PROMOTION_KIND.INT_TO_FLOAT)
@@ -1022,6 +1056,7 @@ def reciprocal(a):
 @register_decomposition(aten.round)
 @out_wrapper()
 @elementwise_type_promotion_wrapper(
+    output_stride_args=("a",),
     type_promoting_args=("a",),
     type_promotion_kind=ELEMENTWISE_TYPE_PROMOTION_KIND.DEFAULT,
 )
@@ -1167,6 +1202,8 @@ def _make_elementwise_binary_reference(
     supports_rhs_python_scalar=True,
     supports_two_python_scalars=False,
     should_register_decomposition=True,
+    scalar_uses_tensor_iterator=True,
+    output_stride_requires_tensor=(),
 ) -> Callable:
     def inner(prim: Callable):
         nonlocal aten_op, name
@@ -1175,6 +1212,11 @@ def _make_elementwise_binary_reference(
 
         @wraps(prim)
         @elementwise_type_promotion_wrapper(
+            output_stride_args=("a", "b"),
+            output_stride_requires_tensor=output_stride_requires_tensor,
+            tensor_iterator_scalar_args=("a", "b")
+            if scalar_uses_tensor_iterator
+            else (),
             type_promoting_args=("a", "b"),
             type_promotion_kind=type_promotion_kind,
         )
@@ -1229,6 +1271,8 @@ def _binary_op_dtype(
 @register_decomposition(aten.add)
 @out_wrapper()
 @elementwise_type_promotion_wrapper(
+    output_stride_args=("a", "b"),
+    tensor_iterator_scalar_args=("a", "b"),
     type_promoting_args=("a", "b"),
     type_promotion_kind=ELEMENTWISE_TYPE_PROMOTION_KIND.DEFAULT,
 )
@@ -1355,6 +1399,8 @@ def eq(a: TensorLikeType, b: TensorLikeType) -> TensorLikeType:
 
 @_make_elementwise_binary_reference(
     type_promotion_kind=ELEMENTWISE_TYPE_PROMOTION_KIND.BOOL_TO_LONG,
+    scalar_uses_tensor_iterator=False,
+    output_stride_requires_tensor=("a",),
 )
 def pow(
     a: TensorLikeType | NumberType,
@@ -1372,15 +1418,20 @@ def pow(
             return a * a  # type: ignore[return-value]
         elif statically_known_true(b == 0.5):
             return torch.sqrt(a)  # type: ignore[arg-type]
-    elif isinstance(a, Number):
+    elif not isinstance(a, TensorLikeType):
         if statically_known_true(a == 1.0):
-            return torch.fill(b, True)
+            return prims.clone(
+                torch.fill(b, True), memory_format=torch.contiguous_format
+            )
         if statically_known_true(a == 2.0) and (
             utils.is_float_dtype(b.dtype) or utils.is_complex_dtype(b.dtype)
         ):
-            return torch.exp2(b)
+            return prims.clone(torch.exp2(b), memory_format=torch.contiguous_format)
 
-    return prims.pow(a, b)
+    result = prims.pow(a, b)
+    if not isinstance(a, TensorLikeType):
+        return prims.clone(result, memory_format=torch.contiguous_format)
+    return result
 
 
 # Float power has its own implementation because it has unique type promotion.
@@ -1872,6 +1923,8 @@ def rsub(
 @register_decomposition(aten.sub)
 @out_wrapper()
 @elementwise_type_promotion_wrapper(
+    output_stride_args=("a", "b"),
+    tensor_iterator_scalar_args=("a", "b"),
     type_promoting_args=("a", "b"),
     type_promotion_kind=ELEMENTWISE_TYPE_PROMOTION_KIND.DEFAULT,
 )
@@ -1927,6 +1980,8 @@ def true_divide(a: TensorLikeType, b: TensorLikeType) -> TensorLikeType:
 @register_decomposition(aten.xlogy)
 @out_wrapper()
 @elementwise_type_promotion_wrapper(
+    output_stride_args=("a", "b"),
+    tensor_iterator_scalar_args=("a", "b"),
     type_promoting_args=("a", "b"),
     type_promotion_kind=ELEMENTWISE_TYPE_PROMOTION_KIND.INT_TO_FLOAT,
 )
@@ -1974,6 +2029,7 @@ def trunc_divide(a: TensorLikeType | NumberType, b: TensorLikeType | NumberType)
 @register_decomposition(aten.addcdiv)
 @out_wrapper()
 @elementwise_type_promotion_wrapper(
+    output_stride_args=("self", "tensor1", "tensor2"),
     type_promoting_args=("self", "tensor1", "tensor2"),
     type_promotion_kind=ELEMENTWISE_TYPE_PROMOTION_KIND.INT_TO_FLOAT,
 )
@@ -2001,6 +2057,7 @@ def addcdiv(
 @register_decomposition(aten.addcmul)
 @out_wrapper()
 @elementwise_type_promotion_wrapper(
+    output_stride_args=("self", "tensor1", "tensor2"),
     type_promoting_args=("self", "tensor1", "tensor2"),
     type_promotion_kind=ELEMENTWISE_TYPE_PROMOTION_KIND.DEFAULT,
 )
@@ -2028,6 +2085,7 @@ def addcmul(
 @register_decomposition(aten.clamp)
 @out_wrapper()
 @elementwise_type_promotion_wrapper(
+    output_stride_args=("a", "min", "max"),
     type_promoting_args=("a", "min", "max"),
     type_promotion_kind=ELEMENTWISE_TYPE_PROMOTION_KIND.DEFAULT,
 )
@@ -2117,6 +2175,10 @@ def _where_default(pred: Tensor) -> tuple[Tensor, ...]:
 @register_decomposition(aten.where.self_out)
 @out_wrapper(exact_dtype=True)
 @elementwise_type_promotion_wrapper(
+    output_stride_args=("pred", "a", "b"),
+    tensor_iterator_scalar_args=("a", "b"),
+    promote_stride_args_on_all_devices=True,
+    output_stride_fixed_dtypes={"pred": torch.bool},
     type_promoting_args=("a", "b"),
     type_promotion_kind=ELEMENTWISE_TYPE_PROMOTION_KIND.NO_OPMATH,
 )
@@ -2131,6 +2193,8 @@ def where(
         raise NotImplementedError
 
     utils.check_same_device(pred, a, b, allow_cpu_scalar_tensors=True)
+    if pred.dtype is torch.uint8:
+        pred = pred.to(torch.bool)
     torch._check(
         pred.dtype is torch.bool,
         lambda: f"expected predicate to be bool, got {pred.dtype}",
@@ -2303,7 +2367,53 @@ def _canonicalize_to_arguments(a: Tensor, to_kwargs: dict):
                 to_kwargs.pop(kw)
 
 
+def _rounding_narrows(src: torch.dtype, dst: torch.dtype) -> bool:
+    """Whether dst cannot represent all values of src, both floating-point (as
+    check_rounded_conversion in aten/src/ATen/native/RoundedConversion.cpp)."""
+    floating = src.is_floating_point and dst.is_floating_point
+    # finfo also accepts complex dtypes, and rejects the packed float4_e2m1fn_x2.
+    if not floating or torch.float4_e2m1fn_x2 in (src, dst):
+        return False
+
+    def has_infinity(t):
+        # Of the float8 dtypes, only float8_e5m2 has infinities.
+        return t.itemsize > 1 or t == torch.float8_e5m2
+
+    s, d = torch.finfo(src), torch.finfo(dst)
+    return (
+        d.eps > s.eps  # fewer digits
+        or d.max < s.max
+        # The smallest positive value, also without subnormals (as eps is 1).
+        or d.smallest_normal * d.eps > s.smallest_normal * s.eps
+        or s.min < 0 <= d.min
+        or (has_infinity(src) and not has_infinity(dst))
+    )
+
+
+def _check_to_dtype_rounded(a: TensorLikeType, dtype: torch.dtype, rounding: str):
+    """The checks of aten._to_dtype_rounded, in the same order as its kernel
+    (check_to_dtype_rounded in aten/src/ATen/native/RoundedConversion.cpp)."""
+    torch._check(
+        a.layout == torch.strided and not a.is_nested,
+        lambda: "rounding is only supported for strided, non-nested tensors, but got "
+        + ("a nested tensor" if a.is_nested else str(a.layout)),
+    )
+    torch._check(
+        _rounding_narrows(a.dtype, dtype),
+        lambda: "rounding is only supported when converting a floating-point "
+        "tensor to a dtype that cannot represent every value of the tensor's "
+        f"dtype, but got a conversion from {a.dtype} to {dtype}",
+    )
+    modes = ("to_nearest_even", "toward_zero", "toward_positive", "toward_negative")
+    torch._check_value(
+        rounding in modes,
+        lambda: "the rounding mode must be one of 'to_nearest_even', 'toward_zero', "
+        f"'toward_positive' or 'toward_negative', but got '{rounding}'",
+    )
+
+
 def to(a: TensorLikeType, *args, **kwargs) -> TensorLikeType:
+    rounding = kwargs.pop("round", None)
     # handled dispatch via positional arguments
     if len(args) != 0:
         kwargs = _to_dispatch(*args, **kwargs)
@@ -2312,6 +2422,43 @@ def to(a: TensorLikeType, *args, **kwargs) -> TensorLikeType:
     # https://github.com/pytorch/pytorch/issues/84925
     if "pin_memory" in kwargs:
         raise AssertionError("pin_memory is not supported in refs")
+
+    if rounding is not None:
+        dtype = kwargs.pop("dtype", None) or a.dtype
+        memory_format = kwargs.pop("memory_format", None)
+        kwargs.pop("copy", None)
+
+        def convert(t):
+            return torch._to_dtype_rounded(
+                t, dtype, rounding, memory_format=memory_format
+            )
+
+        def has_kernel(device):
+            key = torch._C._dispatch_key_for_device(device.type)
+            return torch._C._dispatch_has_kernel_for_dispatch_key(
+                "aten::_to_dtype_rounded.out", key
+            )
+
+        # Like Tensor.to: fail before any transfer, and convert on a device
+        # with a kernel, preferring an accelerator and, between two, the source.
+        _check_to_dtype_rounded(a, dtype, rounding)
+        device = kwargs.get("device")
+        if device is None:
+            return to(convert(a), **kwargs)
+        device = torch.device(device)
+        # For a target of the same type, dispatch decides where to convert.
+        if device.type == a.device.type or (
+            has_kernel(a.device) and (a.device.type != "cpu" or not has_kernel(device))
+        ):
+            return to(convert(a), **kwargs)
+        torch._check_not_implemented(
+            has_kernel(device),
+            lambda: "Tensor.to(..., round=...) converts on a device with a kernel "
+            f"for it (e.g. CPU or CUDA), but got a conversion from {a.device} to "
+            f"{device}",
+        )
+        return convert(to(a, **kwargs))
+
     _canonicalize_to_arguments(a, kwargs)
 
     if _to_will_alias(a, **kwargs):
@@ -2575,6 +2722,10 @@ def amin(
             f"{a.dtype} for input's dtype and {out.dtype} for out's dtype.",
         )
 
+    if dim is not None:
+        for d in (dim,) if isinstance(dim, Dim) else dim:
+            utils.zero_numel_check_dims(a, utils.canonicalize_dim(a.ndim, d), "amin()")
+
     # reduces over all dimensions if dim=() is passed
     if dim == () or dim == []:
         dim = None
@@ -2605,6 +2756,10 @@ def amax(
             lambda: f"Expected the dtype for input and out to match, but got "
             f"{a.dtype} for input's dtype and {out.dtype} for out's dtype.",
         )
+
+    if dim is not None:
+        for d in (dim,) if isinstance(dim, Dim) else dim:
+            utils.zero_numel_check_dims(a, utils.canonicalize_dim(a.ndim, d), "amax()")
 
     # reduces over all dimensions if dim=() is passed
     if dim == () or dim == []:
@@ -3475,9 +3630,11 @@ def native_group_norm(
         lambda: f"Expected at least 2 dimensions for input tensor but received {input.ndim}",
     )
 
+    # Keep in sync with group_norm_memory_format in aten/src/ATen/native/group_norm.cpp
     supports_memory_format = input.device.type in (
         "cpu",
         "cuda",
+        "xpu",
         "meta",
         torch._C._get_privateuse1_backend_name(),
     )
@@ -5715,6 +5872,7 @@ def arange(
 @register_decomposition(aten.lerp)
 @out_wrapper()
 @elementwise_type_promotion_wrapper(
+    output_stride_args=("start", "end", "weight"),
     type_promoting_args=("start", "end", "weight"),
     type_promotion_kind=ELEMENTWISE_TYPE_PROMOTION_KIND.DEFAULT,
 )
@@ -6988,7 +7146,7 @@ def select_scatter(x: TensorLikeType, src: TensorLikeType, dim: int, index: int)
 
 
 # inplace
-abs_ = _make_inplace(abs)
+abs_ = _make_inplace(_abs_inplace)
 acos_ = _make_inplace(acos)
 acosh_ = _make_inplace(acosh)
 add_ = _make_inplace(add)
