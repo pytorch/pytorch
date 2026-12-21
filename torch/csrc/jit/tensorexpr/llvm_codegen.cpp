@@ -1387,7 +1387,7 @@ void LLVMCodeGenImpl::visit(const RampPtr& v) {
           llvm::dyn_cast<llvm::ConstantInt>(stride)) {
     std::vector<llvm::Constant*> vals = {
         llvm::ConstantInt::get(base->getType(), 0)};
-    for (int i = 1; i < lanes; ++i) {
+    for ([[maybe_unused]] const auto _ : c10::irange(1, lanes)) {
       vals.push_back(llvm::ConstantExpr::getAdd(vals.back(), const_stride));
     }
 
@@ -1420,7 +1420,7 @@ void LLVMCodeGenImpl::visit(const RampPtr& v) {
   }
 
   value_ = llvm::UndefValue::get(vecType);
-  for (int i = 0; i < lanes; ++i) {
+  for (const auto i : c10::irange(lanes)) {
     value_ = irb_.CreateInsertElement(value_, base, i);
     base = irb_.CreateAdd(base, stride);
   }
@@ -2075,7 +2075,7 @@ LLVMCodeGenImpl::SimdCallee LLVMCodeGenImpl::getSimdFunction(
       fntype = llvm::FunctionType::get(type, {type, type}, false);
       break;
   }
-  FunctionCallee callee = module_->getOrInsertFunction(name, fntype, {});
+  FunctionCallee callee = module_->getOrInsertFunction(name, fntype);
   applyMathFunctionAttributes(llvm::cast<llvm::Function>(callee.getCallee()));
   return SimdCallee{callee.getFunctionType(), callee.getCallee(), simdLanes};
 }
@@ -2197,8 +2197,7 @@ void LLVMCodeGenImpl::visit(const IntrinsicsPtr& v) {
       case kRemainder: {
         FunctionCallee callee = module_->getOrInsertFunction(
             "remainderf",
-            llvm::FunctionType::get(FloatTy_, {FloatTy_, FloatTy_}, false),
-            {});
+            llvm::FunctionType::get(FloatTy_, {FloatTy_, FloatTy_}, false));
         call_ty = callee.getFunctionType();
         call_fn = callee.getCallee();
         applyMathFunctionAttributes(llvm::cast<llvm::Function>(call_fn));
@@ -2266,8 +2265,7 @@ void LLVMCodeGenImpl::visit(const IntrinsicsPtr& v) {
       case kRemainder: {
         FunctionCallee callee = module_->getOrInsertFunction(
             "remainder",
-            llvm::FunctionType::get(DoubleTy_, {DoubleTy_, DoubleTy_}, false),
-            {});
+            llvm::FunctionType::get(DoubleTy_, {DoubleTy_, DoubleTy_}, false));
         call_ty = callee.getFunctionType();
         call_fn = callee.getCallee();
         applyMathFunctionAttributes(llvm::cast<llvm::Function>(call_fn));
@@ -2311,7 +2309,7 @@ void LLVMCodeGenImpl::visit(const IntrinsicsPtr& v) {
   } else if (call_simd_lanes == 1) {
     llvm::Type* vecType = params[0]->getType();
     value_ = llvm::UndefValue::get(vecType);
-    for (int i = 0; i < lanes; ++i) {
+    for (const auto i : c10::irange(lanes)) {
       std::vector<llvm::Value*> call_operands;
       for (auto p : params) {
         call_operands.push_back(irb_.CreateExtractElement(p, i));
