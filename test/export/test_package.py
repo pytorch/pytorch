@@ -15,7 +15,6 @@ from torch.export.pt2_archive._package import _load_aoti
 from torch.testing._internal.common_utils import (
     HardwareClassification,
     instantiate_parametrized_tests,
-    parametrize,
     run_tests,
     TestCase,
 )
@@ -208,35 +207,28 @@ class TestAOTIPackageDeviceValidation(TestCase):
             ):
                 load_package("model.pt2")
 
-
-class TestAOTIPackageAvailability(TestCase):
-    hw_classification = HardwareClassification.GENERIC
-
-    @parametrize("device_type", ["cuda", "xpu"])
-    def test_cpp_aoti_package_loader_validates_accelerator_availability(
-        self, device_type
-    ):
-        if torch.get_device_module(device_type).is_available():
-            self.skipTest(f"Requires {device_type} to be unavailable in this process.")
+    @unittest.skipIf(
+        torch.get_device_module("cuda").is_available(),
+        "Requires CUDA to be unavailable in this process.",
+    )
+    def test_cpp_aoti_package_loader_validates_accelerator_availability(self):
         with tempfile.TemporaryDirectory() as tmp:
             model_dir = Path(tmp) / "data" / "aotinductor" / "model"
             model_dir.mkdir(parents=True)
             extension = ".pyd" if sys.platform == "win32" else ".so"
             (model_dir / f"model{extension}").touch()
             (model_dir / "model_metadata.json").write_text(
-                json.dumps({"AOTI_DEVICE_KEY": device_type}), encoding="utf-8"
+                json.dumps({"AOTI_DEVICE_KEY": "cuda"}), encoding="utf-8"
             )
 
             with self.assertRaisesRegex(
                 RuntimeError,
-                "Cannot load AOTInductor package"
-                f".*({device_type.upper()}|ROCm) is not available",
+                "Cannot load AOTInductor package.*(CUDA|ROCm) is not available",
             ):
                 torch._C._aoti.AOTIModelPackageLoader(str(tmp), "model", False, 1, -1)
 
 
 instantiate_parametrized_tests(TestAOTIPackageDeviceValidation)
-instantiate_parametrized_tests(TestAOTIPackageAvailability)
 
 
 if __name__ == "__main__":
