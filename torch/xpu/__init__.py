@@ -1191,7 +1191,10 @@ def power_draw(device: Device = None) -> float:
 
 
 def _get_zes_engine_handle(device: Device = None) -> c_void_p:
-    r"""Return the Level Zero Sysman GPU engine group handle for the specified device.
+    r"""Return the Level Zero Sysman compute engine group handle for the specified device.
+
+    Returns the ``ZES_ENGINE_GROUP_COMPUTE_ALL`` handle if available, otherwise
+    the first ``ZES_ENGINE_GROUP_COMPUTE_SINGLE`` handle for simplicity.
 
     The result is cached in ``_ZesDeviceInfo.engine_handle`` so that
     repeated calls skip group enumeration.  ``_cached_zes_device_infos``
@@ -1240,16 +1243,21 @@ def _get_zes_engine_handle(device: Device = None) -> c_void_p:
             pyzes.zesEngineGetProperties(eng_handle, byref(eng_props)),
             "Can't get Level Zero Sysman engine properties.",
         )
-        if eng_props.type != pyzes.ZES_ENGINE_GROUP_ALL:
+        if eng_props.type not in (
+            pyzes.ZES_ENGINE_GROUP_COMPUTE_ALL,
+            pyzes.ZES_ENGINE_GROUP_COMPUTE_SINGLE,
+        ):
             continue
         if subdevice_id is not None:
-            if eng_props.onSubdevice and eng_props.subdeviceId == subdevice_id:
-                engine_handle = eng_handle
-                break
-        else:
-            if not eng_props.onSubdevice:
-                engine_handle = eng_handle
-                break
+            if not eng_props.onSubdevice or eng_props.subdeviceId != subdevice_id:
+                continue
+        elif eng_props.onSubdevice:
+            continue
+        if eng_props.type == pyzes.ZES_ENGINE_GROUP_COMPUTE_ALL:
+            engine_handle = eng_handle
+            break
+        if engine_handle is None:
+            engine_handle = eng_handle
 
     if engine_handle is None:
         raise RuntimeError("No Level Zero Sysman GPU engine handle found.")
@@ -1258,7 +1266,7 @@ def _get_zes_engine_handle(device: Device = None) -> c_void_p:
 
 
 def utilization(device: Device = None) -> float:
-    r"""Return the GPU engine utilization as a percentage.
+    r"""Return the GPU compute engine utilization as a percentage.
 
     The value is computed by dividing the active-time delta by the time delta
     between two engine-activity reads separated by a 100ms sampling interval.
