@@ -191,7 +191,8 @@ BUILDER_HEADERS = {
     "nvidia-nvshmem": (3, 8, 0),
 }
 VERSION_JSON = {
-    "cuda": {"version": "13.4.3"},
+    # Format from the real cuda13.4 manylinux2_28-builder image.
+    "cuda": {"version": "13.4.20261005"},
     "libcublas": {"version": "13.8.0.4"},
     "libcusolver": {"version": "12.3.5.3"},
 }
@@ -257,7 +258,7 @@ class TestCudaBuildTimeCheck(unittest.TestCase):
         )
 
     def test_toolkit_version_mismatch(self) -> None:
-        self.assertEqual(len(self.check(MATCHING.replace("]==13.4.3", "]==13.4.1"))), 1)
+        self.assertEqual(len(self.check(MATCHING.replace("]==13.4.3", "]==13.2.2"))), 1)
 
     def test_toolkit_extra_replaced_by_builder(self) -> None:
         # The builder's cuBLAS (13.8.1.7) replaced the toolkit's (13.8.0.4).

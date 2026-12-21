@@ -523,7 +523,10 @@ def check_cuda_requirement_pins(requirements: str, cuda_home: Path) -> list[str]
     errors = []
     for req in parse_requirements(requirements, "Linux"):
         if req.name == "cuda-toolkit":
-            actual = release_tuple(toolkit["cuda"]["version"])
+            # version.json reports the SDK as <major>.<minor>.<build date>, so only
+            # major.minor is comparable here; generate_binary_build_matrix.py checks
+            # the full release against install_cuda.sh.
+            actual = release_tuple(toolkit["cuda"]["version"])[:2]
             for extra in req.extras:
                 if extra not in CUDA_TOOLKIT_REPLACEABLE_EXTRAS:
                     continue
