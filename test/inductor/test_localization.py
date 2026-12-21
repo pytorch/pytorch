@@ -1245,6 +1245,29 @@ class TestLocalizationCudagraphs(TestCase):
 
     @_requires_green_contexts
     @torch.inference_mode()
+    @parametrize("cudagraphs", [False, True])
+    def test_cross_thread_compiled_forward(self, device, cudagraphs):
+        model = nn.Linear(64, 128, bias=False, device=device)
+        x = torch.randn(16, 64, device=device)
+        expected = model(x)
+        torch.cuda.localize(model)
+        compiled = torch.compile(
+            model, fullgraph=True, options={"triton.cudagraphs": cudagraphs}
+        )
+        for _ in range(3):
+            torch.compiler.cudagraph_mark_step_begin()
+            self.assertEqual(compiled(x), expected)
+        if cudagraphs:
+            self._assert_localized_replay(x.device.index)
+
+        with ThreadPoolExecutor(1) as pool:
+            with self.assertRaisesRegex(RuntimeError, "single host thread"):
+                pool.submit(torch.inference_mode()(compiled), x).result()
+        torch.compiler.cudagraph_mark_step_begin()
+        self.assertEqual(compiled(x), expected)
+
+    @_requires_green_contexts
+    @torch.inference_mode()
     @parametrize("case", ("fused_qkv", "bf16_linear"))
     def test_localized_replay_numerics(self, device, case):
         torch.manual_seed(0)
