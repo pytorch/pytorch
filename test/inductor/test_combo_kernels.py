@@ -18,6 +18,7 @@ import torch._inductor
 from torch._dynamo.utils import counters
 from torch._inductor.async_compile import AsyncCompile, shutdown_compile_workers
 from torch._inductor.codecache import LambdaFuture
+from torch._inductor.codegen.common import BackendFeature, get_backend_features
 from torch._inductor.codegen.simd import NodeInfo
 from torch._inductor.codegen.triton_combo_kernel import (
     _default_custom_combo_kernel_horizontal_partition,
@@ -582,6 +583,21 @@ class ComboKernelTests(TestCase):
         self.assertEqual(out_eager, out_compiled)
         self.assertEqual(torch._inductor.metrics.generated_kernel_count, 1)
 
+    @requires_gpu_and_triton
+    def test_backend_without_foreach_feature(self):
+        def fn(a, b, c):
+            return torch.relu(a), torch.sigmoid(b), torch.tanh(c)
+
+        def features(device):
+            return get_backend_features(device) - OrderedSet([BackendFeature.FOREACH])
+
+        inps = [torch.rand(size, size, device=GPU_TYPE) for size in (10, 20, 10)]
+        patcher = patch("torch._inductor.graph.get_backend_features", features)
+        # the FX graph cache key does not hold the backend's features
+        with fresh_cache(), patcher:
+            self.assertEqual(torch.compile(fn)(*inps), fn(*inps))
+        self.assertEqual(torch._inductor.metrics.generated_kernel_count, 3)
+
     @requires_cuda_and_triton
     @parametrize("bias_kind", ("causal", "alibi"))
     def test_source_independent_masks_stay_local(self, bias_kind):
@@ -813,6 +829,22 @@ class ComboKernelTests(TestCase):
         out_compiled, code = run_and_get_code(torch.compile(fn), *inps)
         torch.testing.assert_close(out_eager, out_compiled, atol=1e-4, rtol=1e-4)
         FileCheck().check("make_tensor_descriptor").run(code[0])
+
+    @requires_gpu_and_triton
+    def test_split_scans_stay_out_of_combo_kernels(self):
+        # Two independent large cumsums: each is a split scan, which only runs
+        # across many blocks as a standalone TritonSplitScanKernel.
+        def fn(a, b):
+            return a.cumsum(0), b.cumsum(0)
+
+        inps = [
+            torch.randint(0, 3, (1_000_000,), device=GPU_TYPE),
+            torch.randint(0, 3, (2_000_000,), device=GPU_TYPE),
+        ]
+        out_compiled, code = run_and_get_code(torch.compile(fn), *inps)
+        self.assertEqual(fn(*inps), out_compiled)
+        self.assertEqual(code[0].count("triton_heuristics.split_scan"), 2)
+        self.assertNotIn("combo_grid_meta", code[0])
 
     @requires_gpu_and_triton
     def test_sort_in_combo_kernel_forces_persistent_reduction(self):
@@ -1433,7 +1465,7 @@ class ComboKernelTests(TestCase):
     @unittest.skipIf(not kineto_available(), "Kineto is required")
     @skipIfXpu(msg="Profiler JSON traceEvents is not supported on XPU")
     @requires_gpu_and_triton
-    @unittest.skipIf(not SM90OrLater, "Avoid oom on CI")
+    @unittest.skipIf(torch.version.hip is None and not SM90OrLater, "Avoid oom on CI")
     @fresh_cache()
     def test_combo_kernel_yz_overflow(self):
         from torch.profiler import ProfilerActivity
