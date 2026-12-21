@@ -497,7 +497,7 @@ Tensor& _scaled_mm_out_xpu(
     Tensor out_t = out.t();
     std::optional<Tensor> bias_t;
     if (bias) {
-      bias_t = (bias->dim() == 1 ? bias->unsqueeze(0) : *bias).t();
+      bias_t = bias->contiguous().reshape({bias->numel(), 1});
     }
     _scaled_gemm(
         mat2.t(),
@@ -853,7 +853,7 @@ Tensor& _scaled_block128x128_block1x128(
   Tensor out_t = out.t();
   std::optional<Tensor> bias_t;
   if (bias) {
-    bias_t = (bias->dim() == 1 ? bias->unsqueeze(0) : *bias).t();
+    bias_t = bias->contiguous().reshape({bias->numel(), 1});
   }
 
   ScaledGemmEpilogue epilogue_t = epilogue;
