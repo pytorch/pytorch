@@ -528,6 +528,7 @@ def _resolve_fake_mode(
 # under _standalone_context.
 STANDALONE_PYTHON_PINS: dict[str, Any] = {
     "benchmark_harness": False,
+    "constant_fold_constructor_subgraphs": False,
     "cpp_wrapper": False,
     "freezing": False,
     "fx_wrapper": False,
@@ -812,7 +813,9 @@ def compile_to_python(
     # benchmark_compiled_module()/__main__), and cpp_wrapper=False keeps it a python
     # wrapper (the C++ backend emits a C++ ``call`` we cannot inline). freezing=False
     # holds for aot_autograd.compile_to_python's AOTAutograd step, whose captured graph
-    # freezing's forward compiler would rewrite under the runtime wrappers. A caller
+    # freezing's forward compiler would rewrite under the runtime wrappers.
+    # constant_fold_constructor_subgraphs=False: the source declares each tensor constant
+    # as None for its loader to set, and load_from_python has no tensors to set. A caller
     # must not be able to break any of them.
     config_patches: dict[str, Any] = {"keep_static_cubin_raw": True}
     if options is not None:
