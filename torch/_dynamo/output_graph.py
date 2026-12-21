@@ -923,6 +923,10 @@ class OutputGraph(OutputGraphCommon):
         # Cached variable trackers. This makes symbolic analysis of LOAD_GLOBAL
         # and LOAD_ATTR for same python objects free.
         self.variable_tracker_cache: dict[Source, VariableTracker] = {}
+        # Preserve aliases between fields of local set keys during reconstruction.
+        self.set_key_field_snapshots: dict[
+            VariableTracker, tuple[tuple[VariableTracker, ...], VariableTracker]
+        ] = {}
         # Cache for sources resolved via MRO walk, keyed by (id(owning class),
         # name). When the same descriptor (e.g. property) is reached from
         # multiple instances or subclasses, we reuse the first source to avoid
@@ -4320,6 +4324,7 @@ class OutputGraph(OutputGraphCommon):
         )
         self.side_effects.clear()
         self.variable_tracker_cache.clear()
+        self.set_key_field_snapshots.clear()
         self.mro_source_cache.clear()
         self.guarded_mro_absent_keys.clear()
         self.signature_cache.clear()

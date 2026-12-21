@@ -16,11 +16,15 @@ dictionaries with None values.
 """
 
 import functools
+import inspect
+import itertools
 import operator
 import types
-from collections.abc import Iterable, Iterator
+from collections.abc import Callable, Collection, Iterable, Iterator
+from contextlib import contextmanager
 from typing import Any, TYPE_CHECKING
 
+from torch._C._dynamo.guards import clone_set_with_keys
 from torch.utils._ordered_set import OrderedSet
 
 from .. import variables
@@ -40,7 +44,14 @@ from ..utils import (
     tracked_repr,
     unpack_iterable,
 )
-from .base import Member, Method, readonly_setter, ValueMutationNew, VariableTracker
+from .base import (
+    AttributeMutationNew,
+    Member,
+    Method,
+    readonly_setter,
+    ValueMutationNew,
+    VariableTracker,
+)
 from .constant import ConstantVariable
 from .dicts import DictViewSetSlots
 from .hashable import HashableTracker, is_hashable
@@ -66,6 +77,216 @@ def set_copy(obj: VariableTracker) -> VariableTracker:
     storage so mutations don't bleed into the input.
     """
     return obj._new_set(obj.items.keys())  # type: ignore[missing-attribute]
+
+
+@contextmanager
+def _copy_unique_keys(keys: Collection[HashableTracker]) -> Iterator[None]:
+    # Only used while inserting cached hashes into an empty table. No
+    # tracing or user callback can run until the keys are restored.
+    for key in keys:
+        key.copying_unique_keys = True
+    try:
+        yield
+    finally:
+        for key in keys:
+            key.copying_unique_keys = False
+
+
+def _needs_set_key_fields(item: VariableTracker) -> bool:
+    if type(item) is not variables.UserDefinedObjectVariable or not isinstance(
+        item.mutation_type, AttributeMutationNew
+    ):
+        return False
+    cls = item.python_type()
+    return (
+        inspect.getattr_static(cls, "__hash__") is not object.__hash__
+        or inspect.getattr_static(cls, "__eq__") is not object.__eq__
+    )
+
+
+def _check_set_key_reconstruction(item: VariableTracker) -> None:
+    if _needs_set_key_fields(item):
+        # BUILD_SET on partially initialized keys may merge distinct members
+        # before normal attribute mutation replay can run.
+        raise NotImplementedError("cannot reconstruct set key fields")
+
+
+class _SetSlot:
+    """A distinct placeholder with the stored hash, without retaining a user key."""
+
+    __slots__ = ("stored_hash",)
+
+    def __init__(self, stored_hash: int) -> None:
+        self.stored_hash = stored_hash
+
+    def __hash__(self) -> int:
+        return self.stored_hash
+
+
+def _rebuild_set_with_runtime_hashes(
+    keys: tuple[Any, ...],
+    hashes: tuple[int | None, ...],
+    copy_sizes: tuple[int, ...],
+) -> set[Any]:
+    # Tensor hashes depend on the actual runtime objects. Build the slots with
+    # those hashes, keeping the saved hashes of keys that read pending writes.
+    members = {
+        _SetSlot(hash(key) if saved is None else saved): key
+        for key, saved in zip(keys, hashes, strict=True)
+    }
+    # A copy can resize the table. Copying after a later insertion can
+    # change iteration and pop order, even for the same final members.
+    pending = iter(members)
+    slots: set[_SetSlot] = set()
+    for size in copy_sizes:
+        slots.update(itertools.islice(pending, size - len(slots)))
+        slots = slots.copy()
+    slots.update(pending)
+    return clone_set_with_keys(
+        slots,
+        tuple(members[slot] for slot in slots),
+        tuple(slot.stored_hash for slot in slots),
+    )
+
+
+def _visit_set_key(
+    item: VariableTracker, check: Callable[[VariableTracker], None]
+) -> None:
+    # Insertion and reconstruction must check the same nested callbacks.
+    if isinstance(item, (variables.TupleVariable, FrozensetVariable)):
+        VariableTracker.visit(check, item)
+    else:
+        check(item)
+
+
+def _needs_set_layout(codegen: "PyCodegen", keys: Collection[HashableTracker]) -> bool:
+    effects = codegen.tx.output.side_effects
+    if not effects.mutated_sources:
+        return any(k.set_insertion_hash is not None for k in keys)
+    preserve = False
+    changed_key = False
+
+    def check(item: VariableTracker) -> None:
+        nonlocal preserve, changed_key
+        if not isinstance(item, variables.UserDefinedObjectVariable):
+            return
+        # Rebuilding a table can repeat a traced comparison and its effects.
+        eq = inspect.getattr_static(item.python_type(), "__eq__")
+        if (
+            isinstance(eq, types.FunctionType)
+            and eq.__code__ in codegen.tx.output.traced_code
+        ):
+            preserve = True
+        # Codegen assigns a temporary source to new objects too. Their
+        # insertion-time fields are restored by _reconstruct_key.
+        if (
+            key.set_insertion_hash is None
+            and item in effects.store_attr_mutations
+            and not isinstance(item.mutation_type, AttributeMutationNew)
+        ):
+            changed_key = True
+
+    for key in keys:
+        if key.set_insertion_hash is not None:
+            preserve = True
+        _visit_set_key(key.vt, check)
+    if preserve and changed_key:
+        raise NotImplementedError("cannot reuse the traced set key hashes")
+    return preserve
+
+
+def _set_key(item: VariableTracker) -> HashableTracker:
+    """Remember new members' fields before hashing or comparing them."""
+    # Hashing would realize these keys anyway. Inspect the realized type
+    # before taking the fast path so add() keeps the same state as BUILD_SET.
+    item = item.unwrap()
+    if isinstance(item, variables.LazyVariableTracker):
+        if item.is_hashable_lazy():
+            return HashableTracker(item)
+        item = item.realize()
+    if type(item) not in (
+        variables.UserDefinedObjectVariable,
+        variables.TupleVariable,
+        FrozensetVariable,
+    ):
+        return HashableTracker(item)
+    from ..symbolic_convert import InstructionTranslator
+
+    tx = InstructionTranslator.current_tx()
+    fields = _set_key_fields(tx, item) if _needs_set_key_fields(item) else None
+    key = HashableTracker(item)
+    key.set_key_fields = fields
+    if tx.output.side_effects.mutated_sources and not key._hash_is_identity:
+        # tp_hash_impl already specialized Python hash results. Replaying the
+        # callback before pending writes can read stale state, even indirectly.
+        def save_hash(member: VariableTracker) -> None:
+            if not isinstance(member, variables.UserDefinedObjectVariable):
+                return
+            callback = inspect.getattr_static(member.python_type(), "__hash__")
+            if (
+                isinstance(callback, types.FunctionType)
+                and callback.__code__ in tx.output.traced_code
+            ):
+                key.set_insertion_hash = hash(key)
+
+        _visit_set_key(item, save_hash)
+    return key
+
+
+def _set_key_fields(
+    tx: "InstructionTranslatorBase", item: VariableTracker
+) -> dict[str, VariableTracker] | None:
+    cache = tx.output.set_key_field_snapshots
+    visiting: set[VariableTracker] = set()
+
+    def snapshot(value: VariableTracker) -> VariableTracker | None:
+        if isinstance(value, ConstantVariable):
+            return value
+        if (
+            not istype(value, (variables.ListVariable, variables.TupleVariable))
+            or value.source is not None
+            or value in visiting
+        ):
+            return None
+        visiting.add(value)
+        children = []
+        for element in value.items:
+            child = snapshot(element)
+            if child is None:
+                return None
+            children.append(child)
+        visiting.remove(value)
+        contents = tuple(children)
+        if value in cache:
+            previous, saved = cache[value]
+            # Two versions of one container cannot both be installed as its
+            # insertion-time contents while preserving object identity.
+            return saved if contents == previous else None
+        saved = (
+            variables.ListVariable(children, mutation_type=ValueMutationNew())
+            if isinstance(value, variables.ListVariable)
+            else variables.TupleVariable(children)
+        )
+        cache[value] = (contents, saved)
+        return saved
+
+    fields = tx.output.side_effects.store_attr_mutations.get(item, {})
+    saved_fields = {}
+    cls = item.python_type()
+    plain_setattr = inspect.getattr_static(cls, "__setattr__") is object.__setattr__
+    for name, value in fields.items():
+        descriptor = inspect.getattr_static(cls, name, None)
+        if not plain_setattr or (
+            inspect.isdatadescriptor(descriptor)
+            and not isinstance(descriptor, types.MemberDescriptorType)
+        ):
+            break
+        field = snapshot(value)
+        if field is None:
+            break
+        saved_fields[name] = field
+
+    return saved_fields if len(saved_fields) == len(fields) else None
 
 
 class BaseSetVariable(VariableTracker):
@@ -150,7 +371,10 @@ class BaseSetVariable(VariableTracker):
 
     @property
     def set_items(self) -> set["HashableTracker"]:
-        return set(self.items.keys())
+        if isinstance(self.items, set):
+            return self.items.copy()
+        with _copy_unique_keys(self.items):
+            return set(self.items)
 
     @staticmethod
     def _default_value() -> VariableTracker:

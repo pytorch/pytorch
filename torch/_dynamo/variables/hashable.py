@@ -101,11 +101,29 @@ class HashableTracker:
     """
 
     _MISSING = object()
+    # A table can be rebuilt from already distinct keys without invoking
+    # user-defined equality. Never enable this for an actual set lookup.
+    copying_unique_keys = False
+    # Exact set members may need their insertion-time fields for BUILD_SET.
+    set_key_fields: dict[str, VariableTracker] | None = None
+    set_insertion_hash: int | None = None
 
-    def __init__(self, vt: VariableTracker) -> None:
-        # We specialize SymNodes
+    def __init__(self, vt: VariableTracker, *, stored_hash: int | None = None) -> None:
+        if stored_hash is not None:
+            # An exact input set already holds the hash from insertion.
+            # The layout guard also covers this hash. A set operation can
+            # return the key without ever calling its Python __hash__ again.
+            if type(vt) in (
+                variables.UserDefinedObjectVariable,
+                variables.TupleVariable,
+            ):
+                self.set_insertion_hash = stored_hash
+            self._hash = stored_hash
+            self._hash_is_identity = False
+            self.vt = vt
+            return
+
         vt = specialize_symnode(vt)
-
         # Fast path for unrealized LazyVariableTrackers: check and hash without
         # realizing, to avoid inserting guards.  If the fast-path check fails,
         # fall through to realize the VT and try the full is_hashable check.
@@ -187,6 +205,8 @@ class HashableTracker:
         """
         if not isinstance(other, HashableTracker):
             return False
+        if self.copying_unique_keys:
+            return self is other
         if self.vt is other.vt:
             return True
 
