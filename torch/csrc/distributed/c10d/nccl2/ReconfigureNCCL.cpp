@@ -211,46 +211,30 @@ ncclComm_t shrinkAndGrowComm(
     std::this_thread::yield();
   }
 
+  const auto abortParent = [&] {
+    return abortCommIgnoringErrors(
+        api, comm, timeout, "Failed to abort parent NCCL communicator");
+  };
   if (!excluded.empty()) {
-    auto shrunkSlot = std::make_shared<ncclComm_t>(nullptr);
+    auto shrunk = std::make_shared<ncclComm_t>(nullptr);
     auto status = api.commShrink(
         comm,
         excluded.data(),
         static_cast<int>(excluded.size()),
-        shrunkSlot.get(),
+        shrunk.get(),
         &config,
         NCCL_SHRINK_ABORT);
-    bool parentAborted = false;
-    auto abortParent = [&]() -> bool {
-      try {
-        waitForNcclCompletion(
-            api,
-            comm,
-            api.commAbort(comm),
-            timeout,
-            "Failed to abort parent NCCL communicator");
-        parentAborted = true;
-      } catch (const std::exception& error) {
-        LOG(ERROR) << error.what();
-        parentAborted = false;
-      }
-      return parentAborted;
-    };
     try {
       waitForNcclChildComm(
           api,
           comm,
-          shrunkSlot.get(),
+          shrunk,
           status,
           true,
           timeout,
           "NCCL commShrink failed during reconfigure",
           abortParent);
     } catch (...) {
-      if ((status == ncclSuccess || status == ncclInProgress) &&
-          !parentAborted) {
-        pinAbandonedChildCommSlot(std::move(shrunkSlot));
-      }
       // waitForNcclChildComm aborts the parent unless the call itself failed.
       if (status != ncclSuccess && status != ncclInProgress) {
         abortCommIgnoringErrors(
@@ -260,7 +244,7 @@ ncclComm_t shrinkAndGrowComm(
     }
     abortCommIgnoringErrors(
         api, comm, timeout, "NCCL commAbort of pre-shrink comm failed");
-    comm = *shrunkSlot;
+    comm = *shrunk;
   }
 
   int size = 0;
@@ -268,7 +252,7 @@ ncclComm_t shrinkAndGrowComm(
   if (status == ncclSuccess && size == newSize) {
     return comm;
   }
-  auto grownSlot = std::make_shared<ncclComm_t>(nullptr);
+  auto grown = std::make_shared<ncclComm_t>(nullptr);
   try {
     TORCH_CHECK(
         status == ncclSuccess,
@@ -287,42 +271,23 @@ ncclComm_t shrinkAndGrowComm(
       // from commGetUniqueId, which happens before the store key is set.
       waitForUniqueId(store, growIdKey, timeout);
     }
-    status = api.commGrow(comm, newSize, nullptr, -1, grownSlot.get(), &config);
+    status = api.commGrow(comm, newSize, nullptr, -1, grown.get(), &config);
   } catch (...) {
     abortCommIgnoringErrors(
         api, comm, timeout, "NCCL commAbort failed after commGrow");
     throw;
   }
-  bool parentAborted = false;
-  auto abortParent = [&]() -> bool {
-    try {
-      waitForNcclCompletion(
-          api,
-          comm,
-          api.commAbort(comm),
-          timeout,
-          "Failed to abort parent NCCL communicator");
-      parentAborted = true;
-    } catch (const std::exception& error) {
-      LOG(ERROR) << error.what();
-      parentAborted = false;
-    }
-    return parentAborted;
-  };
   try {
     waitForNcclChildComm(
         api,
         comm,
-        grownSlot.get(),
+        grown,
         status,
         true,
         timeout,
         "NCCL commGrow failed during reconfigure",
         abortParent);
   } catch (...) {
-    if ((status == ncclSuccess || status == ncclInProgress) && !parentAborted) {
-      pinAbandonedChildCommSlot(std::move(grownSlot));
-    }
     if (status != ncclSuccess && status != ncclInProgress) {
       abortCommIgnoringErrors(
           api, comm, timeout, "NCCL commAbort failed after commGrow");
@@ -331,7 +296,7 @@ ncclComm_t shrinkAndGrowComm(
   }
   abortCommIgnoringErrors(
       api, comm, timeout, "NCCL commAbort of pre-grow comm failed");
-  return *grownSlot;
+  return *grown;
 }
 
 // Creates a communicator with commInitRankConfig, or joins an existing one
@@ -625,7 +590,7 @@ c10::intrusive_ptr<::c10d::Work> ProcessGroupNCCL::reconfigure(
     comm_nonblocking_ = (config.blocking == 0);
   }
 
-  // The old comm is aborted, so its kernels no longer use the queued inputs.
+  // Abandonment already pinned any inputs still in use by the old generation.
   finalizeOnError.release();
   workq_.finalize();
   initNcclResources();

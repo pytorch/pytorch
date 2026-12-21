@@ -69,33 +69,38 @@ class TestTokenSwitchAutograd(TestCase):
     def _nccl_routing(self, handle=None):
         return token_switch._NCCLRouting(handle, torch.zeros(2, 1, dtype=torch.int64))
 
-    @parametrize("functional_path", [False, True])
-    @parametrize("request_weight_grad", [False, True])
-    @parametrize("received_weights", [False, True])
+    @parametrize(
+        "functional_path,request_weight_grad,received_weights",
+        [
+            (False, False, False),
+            (False, False, True),
+            (False, True, True),
+            (True, False, True),
+            (True, True, True),
+        ],
+    )
     def test_dispatch_backward_variants(
         self, functional_path, request_weight_grad, received_weights
     ):
-        if functional_path and (request_weight_grad or not received_weights):
-            return
         tokens = torch.randn(2, 4, requires_grad=True)
         weights = torch.randn(
-            2,
-            1,
-            dtype=torch.float32 if request_weight_grad else torch.bfloat16,
-            requires_grad=request_weight_grad,
+            2, 1, dtype=torch.float32, requires_grad=request_weight_grad
         )
         if functional_path:
             native = _mock_native()
             routing = self._nccl_routing()
             with patch.object(token_switch, "_import_nccl_ep", return_value=native):
-                received, _, _ = token_switch._dispatch_sync_op(
+                received, scores, _ = token_switch._dispatch_sync_op(
                     routing._opaque_handle, tokens, weights, 2, "flat"
                 )
-                received.square().sum().backward()
+                (received.square().sum() + scores.float().sum()).backward()
             self.assertEqual(tokens.grad, 2 * tokens.detach())
-            native._nccl_ep_combine.assert_called_once()
-            native._nccl_ep_combine_backward.assert_not_called()
-            self.assertIsNone(weights.grad)
+            native._nccl_ep_combine.assert_not_called()
+            native._nccl_ep_combine_backward.assert_called_once()
+            if request_weight_grad:
+                self.assertEqual(weights.grad, torch.ones_like(weights))
+            else:
+                self.assertIsNone(weights.grad)
             return
 
         routing = self._routing()
@@ -117,10 +122,13 @@ class TestTokenSwitchAutograd(TestCase):
         received, scores, _ = token_switch._DispatchAutograd.apply(
             switch, routing, tokens, weights, 2
         )
-        if request_weight_grad and received_weights:
+        if received_weights:
             (received.square().sum() + scores.square().sum()).backward()
             self.assertEqual(tokens.grad, 2 * tokens.detach())
-            self.assertEqual(weights.grad, 2 * weights.detach())
+            if request_weight_grad:
+                self.assertEqual(weights.grad, 2 * weights.detach())
+            else:
+                self.assertIsNone(weights.grad)
             switch._dispatch_backward.assert_called_once()
             switch._combine.assert_not_called()
         else:

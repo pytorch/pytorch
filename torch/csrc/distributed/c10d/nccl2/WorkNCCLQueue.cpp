@@ -73,7 +73,8 @@ WorkNCCL::WorkStatus WorkNCCLQueue::garbageCollect() {
   return status;
 }
 
-WorkNCCL::WorkStatus WorkNCCLQueue::finalize() {
+WorkNCCL::WorkStatus WorkNCCLQueue::finalize(
+    std::vector<at::Tensor>* unfinishedInputs) {
   // Because this function is typically called after the timeout thread has
   // already joined, we might not need to lock here.  But doing the lock anyway,
   // as defensive programming, just in case someone moves the thread join order
@@ -102,8 +103,16 @@ WorkNCCL::WorkStatus WorkNCCLQueue::finalize() {
       : WorkNCCL::WorkStatus::ERROR;
   for (auto& [_, work_queue] : stream_work_queues_) {
     for (; !work_queue.empty(); work_queue.pop()) {
-      auto& state = work_queue.front().state;
+      auto& work = work_queue.front();
+      auto& state = work.state;
       state->checkStatus();
+      if (unfinishedInputs &&
+          state->status() != WorkNCCL::WorkStatus::COMPLETED) {
+        std::lock_guard<std::mutex> shelfLock(work.inputTensors->mutex);
+        const auto& tensors = work.inputTensors->tensors;
+        unfinishedInputs->insert(
+            unfinishedInputs->end(), tensors.begin(), tensors.end());
+      }
       state->setTerminalStatus(forced);
       // If it did not just complete, nothing else returns its timeout.
       state->releaseEphemeralTimeout();
@@ -128,6 +137,36 @@ WorkNCCL::WorkStatus WorkNCCLQueue::finalize() {
     completedInputTensors.pop();
   }
   return status;
+}
+
+void WorkNCCLQueue::pinInputs(std::vector<at::Tensor> inputs) {
+  if (inputs.empty()) {
+    return;
+  }
+  static std::mutex pinnedMutex;
+  static auto* pinned = new std::vector<at::Tensor>;
+  std::lock_guard<std::mutex> lock(pinnedMutex);
+  for (auto& tensor : inputs) {
+    pinned->push_back(std::move(tensor));
+  }
+}
+
+void WorkNCCLQueue::pinPendingInputs() {
+  std::vector<at::Tensor> inputs;
+  std::lock_guard<std::mutex> lock(work_queues_mutex_);
+  // An abandoned communicator may still access these tensors after cancellation
+  // or PG destruction. Copy references because a Work can clear its shelf.
+  for (const auto& [_, queued_works] : stream_work_queues_) {
+    for (auto queue = queued_works; !queue.empty(); queue.pop()) {
+      const auto& work = queue.front();
+      if (work.state->status() != WorkNCCL::WorkStatus::COMPLETED) {
+        std::lock_guard<std::mutex> shelfLock(work.inputTensors->mutex);
+        const auto& tensors = work.inputTensors->tensors;
+        inputs.insert(inputs.end(), tensors.begin(), tensors.end());
+      }
+    }
+  }
+  pinInputs(std::move(inputs));
 }
 
 void WorkNCCLQueue::cancelPending() {

@@ -219,6 +219,17 @@ def _nccl_opaque_handle(routing: Routing) -> _NCCLEPObject:
     return routing._opaque_handle
 
 
+def _validate_count_destination(counts: torch.Tensor | None) -> None:
+    if counts is None:
+        return
+    if not counts.is_contiguous():
+        raise ValueError("per_expert_token_counts must be contiguous")
+    if counts.is_inference() and not torch.is_inference_mode_enabled():
+        raise ValueError(
+            "per_expert_token_counts cannot be an inference tensor outside inference mode"
+        )
+
+
 @torch.library.custom_op(
     "_nccl_ep::create_routing",
     mutates_args=(),
@@ -239,6 +250,7 @@ def _create_routing_op(
     native_layouts = {"flat": ep.Layout.FLAT, "expert_major": ep.Layout.EXPERT_MAJOR}
     if layout not in native_layouts:
         raise ValueError(f"Unsupported NCCL EP routing layout: {layout}")
+    _validate_count_destination(per_expert_token_counts)
     counts = (
         torch.empty_like(per_expert_token_counts)
         if per_expert_token_counts is not None
@@ -276,6 +288,7 @@ def _update_routing_op(
     topk_idx: torch.Tensor,
     per_expert_token_counts: torch.Tensor | None,
 ) -> tuple[_NCCLEPObject, torch.Tensor | None]:
+    _validate_count_destination(per_expert_token_counts)
     counts = (
         torch.empty_like(per_expert_token_counts)
         if per_expert_token_counts is not None
@@ -432,7 +445,7 @@ def _dispatch_sync_setup_context(ctx, inputs, output):
     ctx.top_k = topk_weights.shape[1]
     ctx.token_dtype = tokens.dtype
     ctx.weight_dtype = topk_weights.dtype
-    ctx.capacity = output[0].shape[0]
+    ctx.received_weight_shape = output[1].shape
 
 
 def _dispatch_sync_backward(ctx, grad_tokens, grad_weights, grad_ids):
@@ -441,15 +454,10 @@ def _dispatch_sync_backward(ctx, grad_tokens, grad_weights, grad_ids):
             "TokenSwitch dispatch backward requires a gradient for received tokens"
         )
     grad_tokens = grad_tokens.to(ctx.token_dtype).contiguous()
-    if not ctx.needs_input_grad[2]:
-        token_grads = _combine_sync_op(
-            ctx.handle, grad_tokens, ctx.num_tokens, ctx.capacity
-        )
-        return None, token_grads, None, None, None
+    # A peer may need score gradients even when local weights are frozen.
     if grad_weights is None:
-        raise NotImplementedError(
-            "TokenSwitch dispatch backward requires a gradient for received "
-            "topk_weights when topk_weights requires grad"
+        grad_weights = grad_tokens.new_zeros(
+            ctx.received_weight_shape, dtype=ctx.weight_dtype
         )
     token_grads, weight_grads = _combine_backward_sync_op(
         ctx.handle,
@@ -518,7 +526,9 @@ class _DispatchAutograd(torch.autograd.Function):
         ctx.routing = routing
         ctx.token_dtype = tokens.dtype
         ctx.weight_dtype = topk_weights.dtype
-        ctx.has_received_weights = out_topk_weights is not None
+        ctx.received_weight_shape = (
+            out_topk_weights.shape if out_topk_weights is not None else None
+        )
         return out_tokens, out_topk_weights, out_topk_idx
 
     @staticmethod
@@ -534,16 +544,15 @@ class _DispatchAutograd(torch.autograd.Function):
                 "TokenSwitch dispatch backward requires a gradient for received tokens"
             )
         grad_out_tokens = grad_out_tokens.to(ctx.token_dtype).contiguous()
-        if not ctx.has_received_weights or not ctx.needs_input_grad[3]:
+        if ctx.received_weight_shape is None:
             grad_tokens = grad_out_tokens.new_zeros(
                 ctx.routing.topk_idx.shape[0], grad_out_tokens.shape[-1]
             )
             ctx.ts._combine(ctx.routing, grad_out_tokens, grad_tokens)
             return None, None, grad_tokens, None, None
         if grad_out_topk_weights is None:
-            raise NotImplementedError(
-                "TokenSwitch dispatch backward requires a gradient for received "
-                "topk_weights when topk_weights requires grad"
+            grad_out_topk_weights = grad_out_tokens.new_zeros(
+                ctx.received_weight_shape, dtype=ctx.weight_dtype
             )
         grad_out_topk_weights = grad_out_topk_weights.to(ctx.weight_dtype).contiguous()
         grad_tokens = grad_out_tokens.new_zeros(
@@ -794,13 +803,27 @@ class TokenSwitchNCCL(TokenSwitch):
     and graph replays must also be ordered with all other group work. Reading
     a receive count waits for its device result.
 
+    When constructing a switch on a nonblocking NCCL process group, serialize
+    creation with other submissions on the process group. Finish any CUDA Graph
+    replays that use its communicator before destroying those graphs and
+    constructing the switch.
+
+    NCCL EP failures are fail-stop. If creation, an EP operation, :meth:`close`
+    or teardown fails, for example on a timeout, a lost peer, a native error or
+    a communicator borrow that does not drain, this rank raises
+    :class:`~torch.distributed.DistBackendError` and refuses further NCCL EP use
+    on the process group's current communicator. Reconfigure or recreate the
+    process group to continue. Ranks already blocked in NCCL or NCCL EP calls
+    are left to the job's failure handling, as for any blocking collective.
+
     When tensors cross streams, establish explicit producer/consumer stream
     dependencies and keep their storage alive until all uses finish; before
     replacing or releasing storage, synchronize back to its allocation stream.
 
     Keep this switch and its routing handles alive until every CUDA Graph
-    that uses them has been destroyed. When they are dropped, NCCL EP
-    resources are reclaimed on later creation calls or
+    that uses them has finished replaying and been destroyed. :meth:`close`
+    frees a switch's NCCL EP resources. A switch dropped without it keeps them,
+    and on a nonblocking process group also a private NCCL communicator, until
     :func:`~torch.distributed.destroy_process_group`. If the process group is
     aborted (for example via ``_abort_process_group()`` or backend abort),
     reconfigured, or abandoned after a communicator borrow drain timeout, its
@@ -853,10 +876,10 @@ class TokenSwitchNCCL(TokenSwitch):
     def close(self) -> None:
         """Release EP resources before destroying the process group.
 
-        Tear down captured graphs first. Closing is collective and must be
-        called in the same order on all participating ranks. It waits for
-        each rank's CUDA device to finish before releasing shared buffers,
-        invalidates routing handles, and is idempotent.
+        Finish graph replays and tear down captured graphs before closing or
+        destroying the process group. Closing is collective and must be called
+        in the same order on all participating ranks. It waits for eager EP
+        work before releasing shared buffers and invalidating routing handles.
         """
         self._group.close()
 
