@@ -37,6 +37,13 @@ if not [%XPU_VERSION%]==[] if [%XPU_VERSION%]==[2026.2] (
     set XPU_EXTRA_VERSION=2026.2.1+6
 )
 
+:: Deep Learning Essentials is discontinued after 2026.2; newer versions use the oneAPI Toolkit
+if not [%XPU_VERSION%]==[] if [%XPU_VERSION%]==[2026.3] (
+    set XPU_BUNDLE_URL=https://registrationcenter-download.intel.com/akdlm/IRC_NAS/e228267d-affe-4f42-b1f6-dabb789fe8f3/intel-oneapi-toolkit-2026.3.0.487_offline.exe
+    set XPU_BUNDLE_PRODUCT_NAME=intel.oneapi.win.toolkit.product
+    set XPU_BUNDLE_VERSION=2026.3.0+486
+)
+
 :: Check if XPU bundle is target version or already installed
 if exist "%XPU_BUNDLE_PARENT_DIR%\Installer\installer.exe" goto xpu_bundle_ver_check
 goto xpu_bundle_install
