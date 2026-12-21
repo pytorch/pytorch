@@ -234,8 +234,8 @@ SGD.__doc__ = (
     Args:
         {_params_doc}
         lr (float, Tensor, optional): learning rate (default: 1e-3). To capture
-            step() in a CUDA graph with a Tensor lr, keep lr on the params' device
-            and set capturable=True.
+            step() in a CUDA/XPU graph with a Tensor lr, keep lr on the params'
+            device and set capturable=True.
         momentum (float, optional): momentum factor (default: 0)
         dampening (float, optional): dampening for momentum (default: 0)
         weight_decay (float, optional): weight decay (L2 penalty) (default: 0)
@@ -245,9 +245,11 @@ SGD.__doc__ = (
         {_foreach_doc}
         capturable (bool, optional): whether step() reads a Tensor lr on the
             device instead of on the host, so that step() can be captured in a
-            CUDA graph. The Tensor lr must then be on the params' device. With a
-            float lr this flag changes nothing. A Tensor weight_decay is still read
-            on the host, and so is lr for params with sparse gradients.
+            CUDA/XPU graph. The Tensor lr must then be on the params' device. With
+            a float lr this flag changes nothing. A Tensor weight_decay is still
+            read on the host, and so is lr for params with sparse gradients.
+            fused=True ignores this flag: it reads a Tensor lr on the device if lr
+            is on the params' device, and on the host if lr is on the CPU.
             (default: False)
         {_differentiable_doc}
         {_fused_doc}
