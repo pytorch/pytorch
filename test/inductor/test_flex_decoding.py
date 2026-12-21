@@ -843,6 +843,30 @@ class TestFlexDecoding(InductorTestCase):
         )
 
     @supported_platform
+    @skip_on_cpu
+    @common_utils.parametrize("backend", ["TRITON", "TRITON_DECODE"])
+    def test_score_mod_arange_bias_single_query(self, device, backend):
+        def run(q, k, v):
+            q_pos = torch.arange(q.size(-2), device=device)
+            k_pos = torch.arange(k.size(-2), device=device)
+            bias = (q_pos[:, None] - k_pos).to(q.dtype) / S
+
+            def score_mod(score, b, h, q_idx, kv_idx):
+                return score + bias[q_idx, kv_idx]
+
+            kernel_options = {"BACKEND": backend}
+            return flex_attention(
+                q, k, v, score_mod=score_mod, kernel_options=kernel_options
+            )
+
+        q = torch.randn(B, 8, 1, D, device=device, dtype=torch.float16)
+        k = torch.randn(B, 8, S, D, device=device, dtype=torch.float16)
+        v = torch.randn(B, 8, S, D, device=device, dtype=torch.float16)
+
+        compiled_run = torch.compile(run, fullgraph=True)
+        self.assertEqual(compiled_run(q, k, v), run(q, k, v), atol=2e-2, rtol=2e-2)
+
+    @supported_platform
     @parametrize_device_dtype("dtypes_fast")
     def test_load_from_bias_seq_only(self, device, dtype):
         bias = torch.randn(1, S, device=device, dtype=dtype)
