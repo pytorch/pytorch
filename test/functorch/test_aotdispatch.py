@@ -10,6 +10,7 @@ import copy
 import gc
 import io
 import itertools
+import logging
 import math
 import operator
 import pickle
@@ -79,6 +80,7 @@ from torch._inductor.codecache import compiled_fx_graph_hash
 from torch._inductor.custom_graph_pass import CustomPartitionerFn
 from torch._inductor.output_code import CompiledFxGraph, MockFXGraphCacheOutput
 from torch._inductor.utils import fresh_cache
+from torch._logging._internal import trace_log
 from torch._subclasses.fake_tensor import DynamicOutputShapeException, FakeTensorMode
 from torch.amp.autocast_mode import (
     _get_autocast_dtypes,
@@ -1170,6 +1172,7 @@ class _TestAOTAutogradBase(AOTTestCase):
         inp_: Callable | list[Any],
         *,
         test_mutation: bool = False,
+        check_output: Callable[[Any, list[Any]], None] | None = None,
         keep_inp_mutations: bool = False,
         decompositions: dict | None = None,
         dynamic: bool = False,
@@ -1256,6 +1259,11 @@ class _TestAOTAutogradBase(AOTTestCase):
                 if isinstance(ref_i, torch.Tensor):
                     self.assertEqual(ref_i.requires_grad, test_i.requires_grad)
                 self.assertEqual(ref_i, test_i)
+
+            # outs_and_grads retains the graph and clears the input gradients.
+            # Run extra checks here for both the initial call and cache hits.
+            if check_output is not None:
+                check_output(test_results[0], test_inp)
 
         for keep_input_mutations in [True] if keep_inp_mutations else [True, False]:
             inp, graph_inps = make_inputs(inp_)
@@ -1978,29 +1986,26 @@ def forward(self, primals_1):
     return (mul, mul)""",
         )
 
-    def test_input_mutation_is_output_after_mutated_inputs(self):
+    @parametrize("metadata_mutation", [False, True])
+    def test_input_mutation_is_output_after_mutated_inputs(self, metadata_mutation):
         # b's mutation is applied after the graph and a's stays in it; the
         # graph returns the updated b before a, and b must not get a's value.
         def f(a, b):
-            b.mul_(2)
+            if metadata_mutation:
+                b.t_()
+            else:
+                b.mul_(2)
             a.add_(1)
             return a
 
-        def f_metadata(a, b):
-            b.t_()
-            a.add_(1)
-            return a
-
-        for fn, make_inputs in [
-            # b requires grad: training graph
-            (f, lambda: [torch.zeros(3), torch.ones(3, requires_grad=True).add(1)]),
+        if metadata_mutation:
             # inference graph
-            (f_metadata, lambda: [torch.zeros(3), torch.ones(2, 3)]),
-        ]:
-            compiled_fn = aot_function(fn, nop, keep_inference_input_mutations=True)
-            ref_inp, test_inp = make_inputs(), make_inputs()
-            self.assertEqual(fn(*ref_inp), compiled_fn(*test_inp))
-            self.assertEqual(ref_inp, test_inp)
+            inp = [torch.zeros(3), torch.ones(2, 3)]
+        else:
+            # b requires grad: training graph
+            inp = [torch.zeros(3), torch.ones(3, requires_grad=True).add(1)]
+        # Without test_mutation, the mutated inputs themselves are compared.
+        self.verify_aot_autograd(f, inp, keep_inp_mutations=True)
 
     def test_input_mutation_multiple(self):
         def f(a, b, c):
@@ -3034,30 +3039,65 @@ def forward(self, primals_1):
     return (view, mul, detach)""",
         )
 
-    def test_output_aliases_intermediate_inplace_view(self):
+    @parametrize("op", ["t_", "unsqueeze_"])
+    def test_output_aliases_intermediate_inplace_view(self, op):
+        # https://github.com/pytorch/pytorch/issues/90507
         def f(a):
-            out = torch.mul(a, 3)
-            out.t_()
+            out = a * 2
+            if op == "t_":
+                out.t_()
+            else:
+                out.unsqueeze_(0)
             return out
 
-        # TODO: fix this test.
-        # See https://github.com/pytorch/pytorch/issues/90507
-        # self.verify_aot_autograd(f, inp, test_mutation=True)
+        def check_output(result, inputs):
+            (x,) = inputs
+            self.assertFalse(result._is_view())
+            result.mul_(3).sum().backward()
+            self.assertEqual(x.grad, torch.full_like(x, 6))
+
+        x = torch.randn(2, 4, requires_grad=True)
+        self.verify_aot_autograd(f, [x], test_mutation=True, check_output=check_output)
+
+    def test_inplace_view_output_saved_for_backward(self):
+        def f(a, b):
+            out = a * 2
+            out.t_()
+            return out, out * b
+
+        def check_output(outputs, _inputs):
+            out, product = outputs
+            out.mul_(3)
+            with self.assertRaisesRegex(
+                RuntimeError, "modified by an inplace operation"
+            ):
+                product.sum().backward()
+
+        a = torch.randn(2, 4, requires_grad=True)
+        b = torch.randn(4, 2, requires_grad=True)
+        self.verify_aot_autograd(f, [a, b], check_output=check_output)
 
     def test_output_aliases_intermediate_inplace_view_with_detach(self):
         def f(a):
             out = torch.mul(a, 3)
             out.t_()
             out.detach_()
-            # Thanks to the detach_() AOT Autograd doesn't need to do anything.
-            # `out` will show up as having OutputType.non_alias,
-            # and ._is_view() == False
             return out, a + 1
+
+        def check_output(outputs, inputs):
+            out, _ = outputs
+            (x,) = inputs
+            self.assertFalse(out._is_view())
+            self.assertFalse(out.requires_grad)
+            out.mul_(x.t())
+            self.assertTrue(out.requires_grad)
 
         inp = [torch.ones(2, 4, requires_grad=False)]
         self.verify_aot_autograd(f, inp, test_mutation=True)
         inp = [torch.ones(2, 4, requires_grad=True)]
-        fw_graph = self.verify_aot_autograd(f, inp, test_mutation=True)
+        fw_graph = self.verify_aot_autograd(
+            f, inp, test_mutation=True, check_output=check_output
+        )
         self.assertExpectedInline(
             fw_graph.code.strip(),
             """\
@@ -3910,6 +3950,207 @@ def forward(self, add, tangents_1):
         # buf is the only saved tensor, and the second arg.
         self.assertEqual(recorded, [{0: 1}])
 
+    @functorch_config.patch(debug_assert=True)
+    @parametrize("keep_input_mutations", [False, True])
+    @parametrize("update_uses_grad", [False, True])
+    @parametrize("base_requires_grad", [False, True])
+    def test_backward_mutation_aliased_inputs(
+        self, keep_input_mutations, update_uses_grad, base_requires_grad
+    ):
+        # buf is mutated only in the backward and y aliases it, so they are
+        # merged into a synthetic base. The mutation must stay in the backward.
+        class Fn(torch.autograd.Function):
+            @staticmethod
+            def forward(ctx, x, buf, y):
+                ctx.save_for_backward(buf, y)
+                return x * 2
+
+            @staticmethod
+            def backward(ctx, grad):
+                buf, y = ctx.saved_tensors
+                before = y.clone()
+                buf.add_(grad if update_uses_grad else 1)
+                return grad * 2 + (y - before), None, None
+
+        def fn(x, buf, y):
+            return Fn.apply(x, buf, y)
+
+        def make_inputs():
+            x = torch.ones(4, requires_grad=True)
+            buf = torch.zeros(4, requires_grad=base_requires_grad) * 1
+            return x, buf, buf.view(-1)
+
+        compiled_fn = aot_function(
+            fn, nop, keep_inference_input_mutations=keep_input_mutations
+        )
+        ref_args, args = make_inputs(), make_inputs()
+        counters.clear()
+        ref_out, out = fn(*ref_args), compiled_fn(*args)
+        self.assertEqual(counters["aot_autograd"]["backward_mutation_retrace"], 1)
+        self.assertEqual(ref_out, out)
+        self.assertEqual(ref_args, args)
+        ref_out.sum().backward()
+        out.sum().backward()
+        self.assertEqual(ref_args, args)
+        self.assertEqual(ref_args[0].grad, args[0].grad)
+
+        args = make_inputs()
+        with self.assertRaisesRegex(
+            RuntimeError,
+            "aot_autograd does not support input mutations with requires_grad in backward for create_graph=True",
+        ):
+            torch.autograd.grad(compiled_fn(*args).sum(), args[0], create_graph=True)
+
+    @functorch_config.patch(debug_assert=True)
+    @parametrize(
+        "aliasing",
+        ["leaf_and_view", "detach", "dtype_view", "duplicate", "duplicate_mutated"],
+    )
+    def test_backward_mutation_aliased_inputs_no_synthetic_base(self, aliasing):
+        # These aliased inputs can't be merged into a synthetic base, so when
+        # one is mutated only in the backward they stay separate inputs. That is
+        # correct here because no alias is read after the mutation.
+        class Fn(torch.autograd.Function):
+            @staticmethod
+            def forward(ctx, x, buf, y):
+                ctx.save_for_backward(y if aliasing == "duplicate_mutated" else buf)
+                return x * 2 + y.sum()
+
+            @staticmethod
+            def backward(ctx, grad):
+                (mutated,) = ctx.saved_tensors
+                mutated.add_(1)
+                return grad * 2, None, None
+
+        def fn(x, buf, y):
+            return Fn.apply(x, buf, y)
+
+        def make_inputs():
+            x = torch.ones(4, requires_grad=True)
+            buf = torch.zeros(4, requires_grad=aliasing == "leaf_and_view")
+            if aliasing == "leaf_and_view":
+                y = buf.view(-1)
+            elif aliasing == "detach":
+                y = buf.detach()
+            elif aliasing == "dtype_view":
+                y = buf.view(torch.int32)
+            else:
+                y = buf
+            return x, buf, y
+
+        compiled_fn = aot_function(fn, nop)
+        ref_args, args = make_inputs(), make_inputs()
+        counters.clear()
+        ref_out, out = fn(*ref_args), compiled_fn(*args)
+        # A retrace would trace the same graph, so it is skipped.
+        self.assertEqual(counters["aot_autograd"]["backward_mutation_retrace"], 0)
+        self.assertEqual(ref_out, out)
+        self.assertEqual(ref_args, args)
+        ref_out.sum().backward()
+        out.sum().backward()
+        self.assertEqual(ref_args, args)
+        self.assertEqual([a.grad for a in ref_args[:2]], [a.grad for a in args[:2]])
+
+    @functorch_config.patch(debug_assert=True)
+    def test_backward_mutation_aliased_inputs_requires_grad_view(self):
+        # y requires grad but its base b doesn't, so y regenerated from a
+        # synthetic base would lose its grad; b and y stay separate inputs.
+        class Fn(torch.autograd.Function):
+            @staticmethod
+            def forward(ctx, b, y):
+                ctx.save_for_backward(b)
+                return y * 2
+
+            @staticmethod
+            def backward(ctx, grad):
+                (b,) = ctx.saved_tensors
+                b.add_(1)
+                return None, grad * 2
+
+        def fn(b, y):
+            return Fn.apply(b, y)
+
+        def make_inputs():
+            b = torch.zeros(4)
+            return b, b.view(-1).requires_grad_()
+
+        compiled_fn = aot_function(fn, nop)
+        ref_args, args = make_inputs(), make_inputs()
+        ref_out, out = fn(*ref_args), compiled_fn(*args)
+        self.assertEqual(ref_out, out)
+        ref_out.sum().backward()
+        out.sum().backward()
+        self.assertEqual(ref_args, args)
+        self.assertEqual(ref_args[1].grad, args[1].grad)
+
+    def test_backward_mutation_aliased_inputs_with_forward_synthetic_base(self):
+        # a and a_view get a synthetic base for the forward mutation, which
+        # reorders the inputs that the joint trace reports buf's index in.
+        class Fn(torch.autograd.Function):
+            @staticmethod
+            def forward(ctx, x, buf, y):
+                ctx.save_for_backward(buf, y)
+                return x * 2
+
+            @staticmethod
+            def backward(ctx, grad):
+                buf, y = ctx.saved_tensors
+                before = y.clone()
+                buf.add_(1)
+                return grad * 2 + (y - before), None, None
+
+        def fn(x, a, a_view, buf, y):
+            a.add_(1)
+            return Fn.apply(x, buf, y) + a_view
+
+        def make_inputs():
+            a, buf = torch.zeros(4), torch.zeros(4)
+            x = torch.ones(4, requires_grad=True)
+            return x, a, a.view(-1), buf, buf.view(-1)
+
+        compiled_fn = aot_function(fn, nop)
+        ref_args, args = make_inputs(), make_inputs()
+        ref_out, out = fn(*ref_args), compiled_fn(*args)
+        self.assertEqual(ref_out, out)
+        self.assertEqual(ref_args, args)
+        ref_out.sum().backward()
+        out.sum().backward()
+        self.assertEqual(ref_args, args)
+        self.assertEqual(ref_args[0].grad, args[0].grad)
+
+    def test_backward_mutation_aliased_inputs_effect_tokens(self):
+        # The synthetic base built for buf and y on the retrace has to keep the
+        # effect token of torch.linalg.inv (aten::_linalg_check_errors).
+        class Fn(torch.autograd.Function):
+            @staticmethod
+            def forward(ctx, x, buf, y):
+                ctx.save_for_backward(buf, y)
+                return x * 2
+
+            @staticmethod
+            def backward(ctx, grad):
+                buf, y = ctx.saved_tensors
+                before = y.clone()
+                buf.add_(1)
+                return grad * 2 + (y - before), None, None
+
+        def fn(x, buf, y, m):
+            return Fn.apply(x, buf, y) + torch.linalg.inv(m).sum()
+
+        def make_inputs():
+            buf = torch.zeros(4)
+            x = torch.ones(4, requires_grad=True)
+            return x, buf, buf.view(-1), torch.eye(2) * 2
+
+        compiled_fn = aot_function(fn, nop)
+        ref_args, args = make_inputs(), make_inputs()
+        ref_out, out = fn(*ref_args), compiled_fn(*args)
+        self.assertEqual(ref_out, out)
+        ref_out.sum().backward()
+        out.sum().backward()
+        self.assertEqual(ref_args, args)
+        self.assertEqual(ref_args[0].grad, args[0].grad)
+
     # Partially addresses https://github.com/pytorch/pytorch/issues/106457
     def test_input_mutation_false_aliasing(self):
         def f(a, b):
@@ -4202,6 +4443,30 @@ def forward(self, primals_1):
     add_1 = torch.ops.aten.add.Tensor(as_strided_2, as_strided_5);  as_strided_2 = as_strided_5 = None
     return (as_strided_scatter, add_1)""",
         )
+
+    def test_input_mutation_aliases_other_input_effect_tokens(self):
+        # torch.linalg.inv runs the effectful aten::_linalg_check_errors, so the
+        # synthetic-base metadata has to keep the effect token.
+        def f(a, b, m):
+            a.add_(1)
+            return a + b + torch.linalg.inv(m).sum()
+
+        def inp_callable(req_grad):
+            base = torch.ones(4, 2, requires_grad=req_grad)
+            x = base.add(1)
+            return [base], [x[0], x[0], torch.eye(2) * 2]
+
+        self.verify_aot_autograd(
+            f, partial(inp_callable, req_grad=False), test_mutation=True
+        )
+        fw_graph = self.verify_aot_autograd(
+            f, partial(inp_callable, req_grad=True), test_mutation=True
+        )
+        # The graph threads an effect token and writes a and b back through
+        # their synthetic base.
+        targets = {n.target for n in fw_graph.graph.nodes}
+        self.assertIn(torch.ops.higher_order.with_effects, targets)
+        self.assertIn(torch.ops.aten.as_strided_scatter.default, targets)
 
     def test_input_mutation_aliases_other_input2(self):
         def f(a, b):
@@ -7935,6 +8200,15 @@ class <lambda>(torch.nn.Module):
         targets = [n.target for n in gm.graph.nodes if n.op == "call_function"]
         self.assertEqual(targets, [torch.ops.aten.mm.default])
 
+    def assertFwMetadataArtifact(self, records, name):
+        payloads = [
+            record.payload
+            for record in records
+            if record.metadata.get("artifact", {}).get("name") == name
+        ]
+        self.assertEqual(len(payloads), 1)
+        self.assertIn("ViewAndMutationMeta", payloads[0])
+
     def test_aot_export_metadata_mutation_banned(self):
         def fn(p, x):
             x.t_()
@@ -7942,12 +8216,26 @@ class <lambda>(torch.nn.Module):
 
         mod = TestMod(fn)
         inp = torch.randn(2, 4)
-        with self.assertRaisesRegex(
-            RuntimeError, "Found an input that received a metadata mutation"
-        ):
-            aot_export_joint_simple(fn, [mod.p, inp], trace_joint=False)
-            aot_export_joint_simple(fn, [mod.p, inp], trace_joint=True)
-            aot_export_module(mod, [inp], trace_joint=False)
+        export_calls = (
+            lambda: aot_export_joint_simple(fn, [mod.p, inp], trace_joint=False),
+            lambda: aot_export_joint_simple(fn, [mod.p, inp], trace_joint=True),
+            lambda: aot_export_module(mod, [inp], trace_joint=False),
+        )
+        name = "aot_export_metadata_mutation_fw_metadata"
+        for export_call in export_calls:
+            with (
+                self.assertLogs(trace_log, level=logging.DEBUG) as logs,
+                self.assertRaisesRegex(
+                    RuntimeError,
+                    r"(?s)Found an input that received a metadata mutation.*by flat input index\): \[1\]",
+                ) as cm,
+            ):
+                export_call()
+            self.assertNotIn("ViewAndMutationMeta", str(cm.exception))
+            self.assertIn(
+                f"is logged to the structured trace as `{name}`", str(cm.exception)
+            )
+            self.assertFwMetadataArtifact(logs.records, name)
 
     def test_aot_export_forward_mutation_no_buffer_mut(self):
         class M(torch.nn.Module):
@@ -8039,11 +8327,27 @@ graph():
             "aot_export_joint_simple does not support input mutations. ViewAndMutationMeta",
         ):
             aot_export_joint_simple(fn, [mod.p, inp], trace_joint=False)
-        with self.assertRaisesRegex(
-            RuntimeError,
-            "Found a graph input that requires gradients, and received a mutation",
+        with (
+            patch.object(trace_log, "handlers", []),
+            self.assertRaisesRegex(
+                RuntimeError,
+                r"(?s)Found a graph input that requires gradients, and received a mutation"
+                r".*by flat input index\): \[0\]",
+            ) as cm,
         ):
             aot_export_joint_simple(fn, [mod.p, inp], trace_joint=True)
+        self.assertNotIn("ViewAndMutationMeta", str(cm.exception))
+        self.assertIn("rerun with TORCH_TRACE", str(cm.exception))
+        name = "aot_export_requires_grad_mutation_fw_metadata"
+        with (
+            self.assertLogs(trace_log, level=logging.DEBUG) as logs,
+            self.assertRaisesRegex(
+                RuntimeError, f"is logged to the structured trace as `{name}`"
+            ) as cm,
+        ):
+            aot_export_joint_simple(fn, [mod.p, inp], trace_joint=True)
+        self.assertNotIn("rerun with TORCH_TRACE", str(cm.exception))
+        self.assertFwMetadataArtifact(logs.records, name)
 
         gm, _ = aot_export_module(mod, [inp], trace_joint=False)
         self.assertExpectedInline(
@@ -8574,13 +8878,13 @@ def forward(self, primals_1, tangents_1):
         inp = [torch.ones([10, 10], requires_grad=True)]
         fw_graph, bw_graph = get_fw_bw_graph(f, inp, dynamic=True)
         _, fw_output = get_ins_outs(fw_graph)
-        self.assertEqual(get_num_ins_outs(fw_graph), (1, 3))
-        self.assertEqual(get_num_ins_outs(bw_graph), (3, 1))
+        # Both dims of the square input share one symbol, so one size is saved.
+        self.assertEqual(get_num_ins_outs(fw_graph), (1, 2))
+        self.assertEqual(get_num_ins_outs(bw_graph), (2, 1))
         self.assertEqual(str(fw_output[0]), "sum_1")
         # make sure we don't do the suboptimal thing of saving the bigger primals input to sum,
         # rather than saving the sizes of the primals input for use in backward expand
         self.assertEqual(str(fw_output[1]), "sym_size_int")
-        self.assertEqual(str(fw_output[2]), "sym_size_int_1")
 
         inp = [
             torch.randn(10, requires_grad=True),
@@ -15665,6 +15969,9 @@ FAILING_CACHE_TESTS = (
     "test_backward_mutation_data",  # Custom Autograd Function
     # "test_backward_mutation_metadata",  # Custom Autograd Function
     "test_input_output_aliase_custom_autograd_function",
+    # Not a bypass: effect tokens fail under the cache, even without aliased
+    # inputs.
+    "test_input_mutation_aliases_other_input_effect_tokens",
 )
 
 
@@ -15714,6 +16021,7 @@ class _AOTAutogradCacheMixin(_AOTAutogradDynamoMixin):
         inp_: Callable | list[Any],
         *,
         test_mutation: bool = False,
+        check_output: Callable[[Any, list[Any]], None] | None = None,
         keep_inp_mutations: bool = False,
         decompositions: dict | None = None,
         dynamic: bool = False,
@@ -15734,6 +16042,7 @@ class _AOTAutogradCacheMixin(_AOTAutogradDynamoMixin):
                 f,
                 inp_,
                 test_mutation=test_mutation,
+                check_output=check_output,
                 keep_inp_mutations=keep_inp_mutations,
                 decompositions=decompositions,
                 dynamic=dynamic,

@@ -2324,6 +2324,16 @@ def sample_inputs_pca_lowrank(op_info, device, dtype, requires_grad=False, **kwa
         s1.kwargs['center'] = False
         s2.kwargs['center'] = True
         yield s1
+
+        # Centering random factors can leave a nearly rank-deficient matrix.
+        # Use orthogonal factors with distinct singular values for the centered sample.
+        a, (b,) = s2.input, s2.args
+        with torch.no_grad():
+            a = torch.linalg.qr(a - a.mean(dim=-2, keepdim=True)).Q.contiguous()
+            b = torch.linalg.qr(b).Q.contiguous()
+            a[..., 0].mul_(2)
+        s2.input = a.requires_grad_(requires_grad)
+        s2.args = (b.requires_grad_(requires_grad),)
         yield s2
 
 def np_sinc_with_fp16_as_fp32(x):
@@ -7672,6 +7682,15 @@ def sample_inputs_cutedsl_quantize_tensor(op_info, device, dtype, requires_grad,
     yield SampleInput(input, kwargs={**recipe, "swizzle_type": F.SwizzleType.SWIZZLE_32_4_4,
                                      "scaling_type_use_square_block_size": True})
 
+    scale = input.float().abs().amax() / (6 * 448)
+    yield SampleInput(input, kwargs={
+        **recipe,
+        "qdata_dtype": torch.float4_e2m1fn_x2,
+        "scaling_algorithm": F.ScalingAlgorithm.NVFP4_E4M3_RN,
+        "scaling_type": F.ScalingType.BlockWise1x16,
+        "precalculated_scale": [scale],
+    })
+
 
 def sample_inputs_cutedsl_quantize_tensor_dual(op_info, device, dtype, requires_grad, **kwargs_unused):
     from torch.nn import functional as F
@@ -7686,6 +7705,16 @@ def sample_inputs_cutedsl_quantize_tensor_dual(op_info, device, dtype, requires_
     }
     yield SampleInput(input, kwargs=recipe)
     yield SampleInput(input, kwargs={**recipe, "qdata_dtype": torch.float4_e2m1fn_x2})
+
+    scale = input.float().abs().amax() / (6 * 448)
+    yield SampleInput(input, kwargs={
+        "dim": (-2, -1),
+        "qdata_dtype": torch.float4_e2m1fn_x2,
+        "scaling_algorithm": F.ScalingAlgorithm.NVFP4_E4M3_RN,
+        "scaling_type": F.ScalingType.BlockWise1x16,
+        "swizzle_type": F.SwizzleType.SWIZZLE_32_4_4,
+        "precalculated_scale": ([scale], [scale * 2]),
+    })
 
 
 def _cutedsl_linear_cross_entropy_eligible(sample):
@@ -12857,10 +12886,6 @@ op_db: list[OpInfo] = [
                     supports_fwgrad_bwgrad=True,
                     rhs_make_tensor_kwargs=dict(exclude_zero=False),
                     skips=(
-                        DecorateInfo(unittest.expectedFailure,
-                                     'TestBinaryUfuncsDevice',
-                                     'test_type_promotion',
-                                     device_type='xpu'),
                         # dispatch to lazy test failed
                         DecorateInfo(unittest.expectedFailure, 'TestLazyOpInfoDevice', 'test_dispatched_to_lazy'),
                         # test error disabled since rhs non-tensor python scalar is supported
@@ -12875,10 +12900,6 @@ op_db: list[OpInfo] = [
                     supports_fwgrad_bwgrad=True,
                     rhs_make_tensor_kwargs=dict(exclude_zero=False),
                     skips=(
-                        DecorateInfo(unittest.expectedFailure,
-                                     'TestBinaryUfuncsDevice',
-                                     'test_type_promotion',
-                                     device_type='xpu'),
                         # dispatch to lazy test failed
                         DecorateInfo(unittest.expectedFailure, 'TestLazyOpInfoDevice', 'test_dispatched_to_lazy'),
                         # test error disabled since rhs non-tensor python scalar is supported
@@ -15120,6 +15141,12 @@ op_db: list[OpInfo] = [
                DecorateInfo(toleranceOverride({torch.float32: tol(atol=0, rtol=1e-5)}),
                             'TestCommon', 'test_noncontiguous_samples',
                             device_type='cpu'),
+               # With a strided out=, bmm for the sample with shapes (S, S, M, M), (S, S, M, S) runs
+               # one gemm per matrix instead of one batched gemm on CPU, and a Metal kernel instead
+               # of MPSGraph on MPS before macOS 26, so float32 results can differ in the last bits
+               # (one element by 1.05e-5 on x86 with MKL, one by 1.67e-5 on an M1)
+               DecorateInfo(toleranceOverride({torch.float32: tol(atol=1e-4, rtol=0)}),
+                            'TestCommon', 'test_out', device_type=('cpu', 'mps')),
                DecorateInfo(
                    toleranceOverride({
                        torch.float32: tol(atol=1e-5, rtol=1e-5),
@@ -15129,8 +15156,6 @@ op_db: list[OpInfo] = [
                ),
            ],
            skips=(
-               # Strides are not the same!
-               DecorateInfo(unittest.expectedFailure, 'TestCommon', 'test_out'),
                # https://github.com/pytorch/pytorch/issues/67470
                DecorateInfo(unittest.skip("67470!"),
                             'TestCommon', 'test_noncontiguous_samples',
@@ -15349,7 +15374,6 @@ op_db: list[OpInfo] = [
         skips=(
             # Incorrectly attempts to use a scalar for the second argument
             DecorateInfo(unittest.expectedFailure, 'TestJit', 'test_jit_alias_remapping'),
-            DecorateInfo(unittest.expectedFailure, 'TestBinaryUfuncsDevice', 'test_type_promotion', device_type='xpu'),
         )),
     BinaryUfuncInfo(
         'maximum',
@@ -15358,10 +15382,7 @@ op_db: list[OpInfo] = [
         supports_forward_ad=True,
         supports_fwgrad_bwgrad=True,
         ref=np.maximum,
-        supports_rhs_python_scalar=False,
-        skips=(
-            DecorateInfo(unittest.expectedFailure, 'TestBinaryUfuncsDevice', 'test_type_promotion', device_type='xpu'),
-        )),
+        supports_rhs_python_scalar=False),
     BinaryUfuncInfo(
         'min',
         aliases=('minimum',),
@@ -15376,10 +15397,6 @@ op_db: list[OpInfo] = [
         skips=(
             # Incorrectly attempts to use a scalar for the second argument
             DecorateInfo(unittest.expectedFailure, 'TestJit', 'test_jit_alias_remapping'),
-            DecorateInfo(unittest.expectedFailure,
-                         'TestBinaryUfuncsDevice',
-                         'test_type_promotion',
-                         device_type='xpu'),
         )),
     BinaryUfuncInfo(
         'minimum',
@@ -15389,12 +15406,6 @@ op_db: list[OpInfo] = [
         supports_fwgrad_bwgrad=True,
         ref=np.minimum,
         supports_rhs_python_scalar=False,
-        skips=(
-            DecorateInfo(unittest.expectedFailure,
-                         'TestBinaryUfuncsDevice',
-                         'test_type_promotion',
-                         device_type='xpu'),
-        ),
     ),
     BinaryUfuncInfo('logical_and',
                     ref=np.logical_and,
@@ -17458,10 +17469,6 @@ op_db: list[OpInfo] = [
                DecorateInfo(unittest.expectedFailure, 'TestCommon', device_type='mps', dtypes=(torch.int64,)),
                # https://github.com/pytorch/pytorch/issues/156514
                DecorateInfo(unittest.skip, "TestInductorOpInfo", "test_comprehensive", device_type="cuda", dtypes=(torch.float16,)),
-           ),
-           decorators=(
-               # Strides are not the same!
-               DecorateInfo(unittest.expectedFailure, 'TestCommon', 'test_out'),
            )),
     OpInfo('nn.functional.bilinear',
            aten_name='bilinear',
@@ -17808,6 +17815,7 @@ op_db: list[OpInfo] = [
         if not PLATFORM_SUPPORTS_BF16
         else custom_types(torch.float16, torch.bfloat16),
         dtypesIfXPU=custom_types(torch.float16, torch.bfloat16),
+        backward_dtypesIfXPU=custom_types(torch.float16, torch.bfloat16),
         supports_out=False,
         has_nondeterministic_output=True,
         supports_autograd=True,

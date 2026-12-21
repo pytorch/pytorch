@@ -105,6 +105,7 @@ TEST_SKIPS = {
     ),
     "importerror": TestSkip(88, "Test skipped due to missing import"),
     "no_accelerator": TestSkip(89, "accelerator is not available."),
+    "single_node": TestSkip(90, "Skipped because the world spans multiple nodes."),
 }
 
 
@@ -271,6 +272,16 @@ def requires_world_size(n: int):
     return decorator
 
 
+def requires_single_node(func):
+    @wraps(func)
+    def wrapper(self, *args, **kwargs):
+        if self.world_size != self.local_world_size:
+            sys.exit(TEST_SKIPS["single_node"].exit_code)
+        return func(self, *args, **kwargs)
+
+    return wrapper
+
+
 def get_required_world_size(obj: Any, default: int) -> int:
     """
     Returns the requested world size for the currently running unittest method on `obj`
@@ -410,6 +421,28 @@ def with_dist_debug_levels(levels):
         return wrapper
 
     return decorator
+
+
+def with_comms(func=None):
+    """Run the test with a process group for the injected device."""
+    if func is None:
+        return partial(with_comms)
+
+    @wraps(func)
+    def wrapper(self, *args, **kwargs):
+        device_type = torch.device(kwargs["device"]).type
+        if device_type != "cpu" and torch.accelerator.device_count() < self.world_size:
+            sys.exit(TEST_SKIPS[f"multi-device-{self.world_size}"].exit_code)
+
+        # Drop the injected index so the test uses the device selected by rank.
+        kwargs["device"] = device_type
+        self.pg = self.create_pg(device=device_type)
+        try:
+            return func(self, *args, **kwargs)
+        finally:
+            c10d.destroy_process_group()
+
+    return wrapper
 
 
 def requires_gloo():
