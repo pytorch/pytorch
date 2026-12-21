@@ -3062,7 +3062,12 @@ def forward(self, x):
         [
             common_utils.subtest((True, False), name="fx_static"),
             common_utils.subtest((True, True), name="fx_dynamic"),
-            common_utils.subtest((False, False), name="bytecode"),
+            common_utils.subtest(
+                (False, False),
+                name="bytecode",
+                # Bytecode capture rejects the inline-and-install suite's override.
+                decorators=[config.patch(install_free_tensors=False)],
+            ),
         ],
     )
     def test_strict_export_wrapper_assembly(self, legacy_capture, dynamic):
