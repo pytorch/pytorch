@@ -15378,6 +15378,21 @@ def forward(self, arg0_1: "Sym(s77)", arg1_1: "Sym(s27)", arg2_1: "Sym(s53)", ar
             ],
         )
 
+    def test_roll_noop_channels_last_view(self):
+        # https://github.com/pytorch/pytorch/issues/210549
+        # eager returns a contiguous tensor for a no-op roll, so it can be viewed
+        def fn(x, shifts):
+            return torch.roll(x, shifts, 2).view(x.shape[0], -1)
+
+        cases = [
+            ((2, 4, 3, 2), torch.channels_last, 0),
+            ((2, 4, 3, 2), torch.channels_last, -3),
+            ((2, 4, 3, 2, 2), torch.channels_last_3d, 3),
+            ((2, 4, 1, 2), torch.channels_last, 1),
+        ]
+        for shape, fmt, shifts in cases:
+            self.common(fn, (torch.randn(shape).to(memory_format=fmt), shifts))
+
     def test_argmax_min_int32(self):
         # https://github.com/pytorch/pytorch/issues/94055
         def fn(a, b):
