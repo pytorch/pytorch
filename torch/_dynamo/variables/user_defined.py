@@ -6015,7 +6015,7 @@ class UserDefinedListVariable(UserDefinedObjectVariable, ListVariable):
         mutation_type: MutationType | None = None,
     ) -> "ListVariable":
         # A slice of a list subclass is a plain list in CPython, not the
-        # subclass. Also avoids ListVariable._new_list's type(self)(items),
+        # subclass. Also avoids BaseListVariable._new_list's type(self)(items),
         # which would misfire on this class's (value, items) constructor.
         return ListVariable(list(items), mutation_type=ValueMutationNew())
 
@@ -6096,14 +6096,14 @@ class UserDefinedTupleVariable(UserDefinedObjectVariable, TupleVariable):
         self.tuple_cls = type(value)
         self._base_methods = tuple_methods
 
-    def _new_tuple(
+    def _new_list(
         self,
         items: list[VariableTracker],
         mutation_type: MutationType | None = None,
     ) -> "TupleVariable":
         # A slice of a tuple subclass (including namedtuple, structseq) is a
         # plain tuple in CPython, not the subclass. Also avoids
-        # TupleVariable._new_tuple's type(self)(items), which would misfire
+        # BaseListVariable._new_list's type(self)(items), which would misfire
         # on this class's (value, items) constructor.
         return TupleVariable(list(items), mutation_type=ValueMutationNew())
 

@@ -282,13 +282,13 @@ from .higher_order_ops import (
 from .iter import CountIteratorVariable, ItertoolsVariable
 from .lazy import LazyConstantVariable, LazyVariableTracker
 from .lists import (
+    BaseListVariable,
     ByteArrayVariable,
     DequeVariable,
     ListIteratorVariable,
     ListReverseIteratorVariable,
     ListVariable,
     RangeVariable,
-    sequence_cls_for,
     SizeVariable,
     SliceVariable,
     TupleIteratorVariable,
@@ -2841,7 +2841,10 @@ class VariableBuilder:
                 source=self.source,
             )
         else:
-            result = sequence_cls_for(type(value))(output, source=self.source)
+            # type: ignore[arg-type]
+            result = BaseListVariable.cls_for_instance(value)(
+                output, source=self.source
+            )
         if istype(value, (list, collections.deque)):
             return self.tx.output.side_effects.track_mutable(value, result)
         return result
