@@ -183,11 +183,11 @@ void applyEncryptionPsk(std::optional<std::string> psk) {
     group_constructed.store(true);
     return;
   }
-#if NCCL_VERSION_CODE < NCCL_VERSION(2, 32, 3) || defined(USE_ROCM)
+#if NCCL_VERSION_CODE < NCCL_VERSION(2, 32, 3)
   TORCH_CHECK(
       false,
-      "encryption_psk/TORCH_NCCL_ENCRYPTION_PSK requires NCCL >= 2.32.3 and "
-      "is not supported on ROCm");
+      "encryption_psk/TORCH_NCCL_ENCRYPTION_PSK requires NCCL >= 2.32.3 "
+      "(RCCL >= 2.32.3 on ROCm)");
 #endif
   // NCCL reads the key as a C string.
   TORCH_CHECK_VALUE(

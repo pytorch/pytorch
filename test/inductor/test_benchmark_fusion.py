@@ -273,8 +273,9 @@ class BenchmarkFusionTestTemplate:
 
             _, out_code2 = run_and_get_code(foo_c, m, inp)
 
+        guard = "DeviceGuard|_exchange_device"
         for c in out_code[0], out_code2[0]:
-            FileCheck().check("async_compile.wait").check("DeviceGuard").check_count(
+            FileCheck().check("async_compile.wait").check_regex(guard).check_count(
                 f"empty_strided_{GPU_TYPE}", 1, exactly=True
             ).check_regex("buf[0-9]* = buf[0-9]*; del buf[0-9]*").check("return").run(c)
 
@@ -716,13 +717,23 @@ if HAS_GPU_AND_TRITON:
             self.assertTrue(decline.calls)
             self.assertTrue(all(call.epilogue for call in decline.calls))
 
+        # Fixed epilogue timings, so the benchmark path always fuses: real ones
+        # flip with noise at this size, and on ROCm the fused kernel of some
+        # autotune winners spills and is timed as inf.
+        @unittest.mock.patch.object(
+            Scheduler, "benchmark_fused_nodes", lambda *_: (1.0, "")
+        )
+        @unittest.mock.patch.object(
+            Scheduler, "benchmark_codegened_module", return_value=(1.0, "")
+        )
         @fresh_cache()
-        def test_a_hook_returning_none_keeps_the_default_decision(self):
+        def test_a_hook_returning_none_keeps_the_default_decision(self, fused_bench):
             args = (self._fp16(256, 256), self._fp16(256, 256))
             default = self.compile(self._mm_relu, *args)
             consulted = RecordingFusionChoices()
             code = self.compile(self._mm_relu, *args, choices=consulted)
             self.assertTrue(consulted.calls)
+            self.assertTrue(fused_bench.called)
             # The benchmark path fuses the relu, as without an override.
             for out in (default, code):
                 self.assert_kernels(out, 1)
