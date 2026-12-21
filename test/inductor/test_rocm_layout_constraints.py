@@ -37,10 +37,12 @@ class TestROCmLayoutConstraints(TestCase):
         stack.enter_context(V.set_graph_handler(self.graph))
         stack.enter_context(
             config.patch(
-                strict_flexible_layout_strides=True,
-                comprehensive_padding=True,
-                padding_stride_threshold=0,
-                padding_alignment_bytes=64,
+                {
+                    "test_configs.strict_flexible_layout_strides": True,
+                    "comprehensive_padding": True,
+                    "padding_stride_threshold": 0,
+                    "padding_alignment_bytes": 64,
+                }
             )
         )
 
