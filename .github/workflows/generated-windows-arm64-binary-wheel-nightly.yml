@@ -68,7 +68,6 @@ jobs:
       DESIRED_PYTHONS: "3.11 3.12 3.13 3.14 3.14t 3.15 3.15t"
       BUILD_NAME_PREFIX: "wheel-py"
       BUILD_NAME_SUFFIX: "-cpu"
-      PYTORCH_EXTRA_INSTALL_REQUIREMENTS: ""
     steps:
       - name: Populate binary env
         shell: cmd
