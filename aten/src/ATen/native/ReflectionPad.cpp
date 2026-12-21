@@ -38,7 +38,7 @@ TORCH_META_FUNC(reflection_pad1d_backward)(const Tensor& grad_output,
 TORCH_META_FUNC(reflection_pad3d)(const Tensor& input, IntArrayRef padding) {
   auto output_size = at::native::padding::pad_shape_check(
       input, padding, /*dim=*/3, /*is_reflection=*/true);
-  set_output_raw_strided(0, output_size, {}, input.options());
+  set_output_raw_strided(0, output_size, {}, at::native::padding::pad_output_options(input));
 }
 
 TORCH_META_FUNC(reflection_pad3d_backward)(
@@ -55,7 +55,7 @@ TORCH_META_FUNC(reflection_pad3d_backward)(
 
   at::native::padding::pad_backward_shape_check(grad_output, input, padding, /*dim=*/3);
 
-  set_output_raw_strided(0, input.sizes(), {}, input.options());
+  set_output_raw_strided(0, input.sizes(), {}, at::native::padding::pad_output_options(input));
 }
 } // namespace at::meta
 
