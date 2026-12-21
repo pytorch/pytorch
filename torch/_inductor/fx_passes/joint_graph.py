@@ -16,12 +16,13 @@ from torch._higher_order_ops.flex_gemm import _PRESERVE_FLEX_GEMM_GEMM_OP
 from torch._inductor.constant_folding import ConstantFolder
 from torch._inductor.fx_passes.dedupe_symint_uses import _SymHashingDict
 from torch._inductor.fx_utils import (
+    get_mutated_input_nodes,
+    get_mutated_storages,
     get_node_storage,
     rank_agnostic_device,
     rank_agnostic_passes,
 )
 from torch._inductor.utils import _device_is_available, get_gpu_type, GPU_TYPES
-from torch._library.utils import zip_schema
 from torch.fx.experimental.symbolic_shapes import (
     guard_or_false,
     guard_or_true,
@@ -117,6 +118,7 @@ def remove_no_ops(
 
     with torch.utils._python_dispatch._disable_current_modes():
         graph = gm.graph
+        mutated_storages = get_mutated_storages(gm)
 
         def fake_tensors_eq(t1, t2, fields=("shape", "dtype", "device")):
             if any(not isinstance(t, torch.Tensor) for t in (t1, t2)):
@@ -134,29 +136,17 @@ def remove_no_ops(
             return True
 
         def is_mutated(n):
-            """Check if a node is mutated by any in-place operation."""
-            for user in n.users:
-                if user.op != "call_function" or not hasattr(user.target, "_schema"):
-                    continue
-                for i, arg in enumerate(user.args):
-                    if arg is n:
-                        schema_arg = user.target._schema.arguments[i]
-                        if schema_arg.alias_info and schema_arg.alias_info.is_write:
-                            return True
-            return False
+            """Check if an in-place op writes n, directly or through an alias of
+            its storage (e.g. a write to the base of a view)."""
+            storage = get_node_storage(n)
+            if storage is None:
+                return any(n in get_mutated_input_nodes(user) for user in n.users)
+            return storage in mutated_storages
 
         def isScalarValue(arg):
             return isinstance(arg, (int, float))
 
         def replace_no_op(node, replace_input_index):
-            value = node.meta.get("val")
-            if (
-                config.strict_pointwise
-                and isinstance(value, torch.Tensor)
-                and value.is_complex()
-            ):
-                # Complex x * 1 turns an infinite component's partner into NaN.
-                return
             replacement = node.args[replace_input_index]
 
             # https://github.com/pytorch/pytorch/issues/86128 causes
@@ -169,7 +159,9 @@ def remove_no_ops(
                     return
 
             # https://github.com/pytorch/pytorch/issues/174187
-            # Don't replace if the replacement value is mutated in-place.
+            # Don't replace if the replacement value is mutated in-place, even
+            # through another view of its storage, like the input-mutation
+            # copy_ that AOT emits for `y = buf.view(-1) * 1; buf.copy_(z)`.
             # The original node acts as an implicit copy; removing it would
             # cause users to observe the post-mutation value instead.
             if is_mutated(replacement):
@@ -350,7 +342,6 @@ class UniformValueConstantFolder(ConstantFolder):
         super().__init__(gm, skip_constructors)
         self.node_storages_ptrs: dict[torch.fx.Node, int] = {}
         self.constant_data_ptrs: dict[torch.fx.Node, StorageWeakRef] = {}
-        self.mutated_storages = self._collect_mutated_storages()
         # we may constant fold a tensor which in the graph has a sym size
         # see: [constant folding refining of symints]
         self.node_replacements_shapes: dict[torch.fx.Node, list[int]] = {}
@@ -424,41 +415,6 @@ class UniformValueConstantFolder(ConstantFolder):
             )
             self.add_node_replacement(op, t)
 
-    def _collect_mutated_storages(self) -> OrderedSet[int]:
-        mutated_storages: OrderedSet[int] = OrderedSet()
-
-        def add_mutated_storage(arg: torch.fx.Node) -> None:
-            storage = get_node_storage(arg)
-            if storage is not None:
-                mutated_storages.add(storage)
-
-        graph = typing.cast(torch.fx.Graph, self.module.graph)
-        for op, target in graph._find_nodes_lookup_table.table:
-            if (
-                op != "call_function"
-                or not isinstance(target, torch._ops.OpOverload)
-                or not target._schema.is_mutable
-            ):
-                continue
-
-            for node in graph.find_nodes(op=op, target=target, sort=False):
-                for schema_arg, arg in zip_schema(
-                    target._schema, node.args, node.kwargs
-                ):
-                    if (
-                        schema_arg.alias_info is None
-                        or not schema_arg.alias_info.is_write
-                    ):
-                        continue
-
-                    pytree.tree_map_only(torch.fx.Node, add_mutated_storage, arg)
-
-        return mutated_storages
-
-    def _aliases_mutated_storage(self, node: torch.fx.Node) -> bool:
-        storage = get_node_storage(node)
-        return storage is not None and storage in self.mutated_storages
-
     def _support_dynamic_shape(self):
         return True
 
@@ -484,11 +440,6 @@ class UniformValueConstantFolder(ConstantFolder):
         # 3. for pointwise ops, run node to get the substitute value
         # 4. deal with some special ops
         # otherwise, stop deduce value and return unknown value
-
-        # Values read from a mutated storage must remain runtime reads. Folding
-        # them would make later calls reuse the compile-time value.
-        if self._aliases_mutated_storage(node):
-            return self.unknown_value
 
         # TODO: cat, more indexing
         # TODO - do on cpu to avoid syncs
@@ -906,6 +857,16 @@ def joint_graph_passes(
         graph.recompile()
 
     if config.strict_pointwise:
+        from torch._functorch.partitioners import (
+            _has_tag_is_backward,
+            _has_tag_must_be_in_backward,
+        )
+        from torch.fx.experimental.proxy_tensor import (
+            _original_aten_mutation_storages,
+            _original_mutation_destination,
+        )
+        from torch.utils.checkpoint import CheckpointPolicy
+
         from ..fx_utils import get_node_storage, get_storage
 
         input_storages = OrderedSet(
@@ -915,6 +876,42 @@ def joint_graph_passes(
                 if node.op == "placeholder"
             ]
         )
+
+        # Snapshots before a later native write cannot be rematerialized in backward.
+        mutated_native_storages = _original_aten_mutation_storages(graph.graph)
+        nodes = list(graph.graph.nodes)
+        last_native_write: dict[int, int] = {}
+        for index, node in enumerate(nodes):
+            mutation = node.meta.get("original_aten_mutation")
+            if (
+                isinstance(mutation, tuple)
+                and isinstance(mutation[0], torch.Tensor)
+                and get_storage(mutation[0]) in mutated_native_storages
+            ):
+                last_native_write[get_storage(mutation[0])] = index
+        for index, node in enumerate(nodes):
+            value = node.meta.get("val")
+            if (
+                node.op != "call_function"
+                or not isinstance(value, torch.Tensor)
+                or _has_tag_is_backward(node)
+                or _has_tag_must_be_in_backward(node)
+            ):
+                continue
+            for source in node.all_input_nodes:
+                source_value = source.meta.get("val")
+                if not isinstance(source_value, torch.Tensor) or get_storage(
+                    value
+                ) == get_storage(source_value):
+                    continue
+                native_source = _original_mutation_destination(
+                    source_value, node=source
+                )
+                if isinstance(
+                    native_source, torch.Tensor
+                ) and index < last_native_write.get(get_storage(native_source), -1):
+                    node.meta["recompute"] = CheckpointPolicy.MUST_SAVE
+                    break
 
         # Retain caller ownership for native in-place multiplication.
         for node in graph.graph.nodes:
@@ -1015,6 +1012,11 @@ def pointless_convert(match: Match, arg, dtype1: torch.dtype, dtype2: torch.dtyp
         if config.emulate_precision_casts and not _is_lossless_fp_widening_cast(
             arg_val.dtype, dtype1
         ):
+            return
+        # Like eager, float64 -> float32 -> float16 rounds twice, unlike float64
+        # -> float16 (also for bfloat16).
+        low = (torch.float16, torch.bfloat16)
+        if arg_val.dtype == torch.float64 and dtype1 == torch.float32 and dtype2 in low:
             return
         repl = graph.call_function(
             torch.ops.prims.convert_element_type.default, (arg, dtype2)
@@ -1200,6 +1202,28 @@ def _preserve_scaled_softmax_nonfinite_semantics(scaled, stable, dim, keepdim):
     return torch.where(finite_scaled, stable, original)
 
 
+def _scaled_softmax_needs_nonfinite_guard(inp, other, dtype, is_div):
+    # If other is constant scale and cannot grow |inp| (|other| <= 1 for mul,
+    # >= 1 for div), the stable form reproduces every nan/inf of the original
+    # expression and nonfinite guard is not needed
+    if not isinstance(other, (int, float)):
+        return True
+    val = inp.meta.get("val")
+    if not isinstance(val, torch.Tensor):
+        return True
+    # float8/float4 do not support type promotion and some lack finfo
+    dst = val.dtype if dtype is None else dtype
+    allowed = (torch.float16, torch.bfloat16, torch.float32, torch.float64)
+    if val.dtype not in allowed or dst not in allowed:
+        return True
+    if not _is_lossless_fp_widening_cast(val.dtype, dst):
+        return True
+    finfo = torch.finfo(val.dtype)
+    if is_div:
+        return not (1 <= abs(other) <= finfo.max)
+    return not (finfo.tiny <= abs(other) <= 1)
+
+
 def _other_is_broadcasted_in_dim(match):
     # Check that the scaling factor is constant across the reduction dim,
     # so scaling doesn't change which index corresponds to the maximum value
@@ -1238,6 +1262,8 @@ def _other_is_broadcasted_in_dim(match):
 
 
 def mul_softmax_pattern(match: Match, *, inp, other, dim, keepdim, dtype=None):
+    needs_guard = _scaled_softmax_needs_nonfinite_guard(inp, other, dtype, False)
+
     def repl(inp, other):
         scaled = inp * other
         if dtype is not None:
@@ -1255,6 +1281,8 @@ def mul_softmax_pattern(match: Match, *, inp, other, dim, keepdim, dtype=None):
         max_ = torch.amax(inp, dim=dim, keepdim=keepdim)
 
         stable = (inp - max_) * (sign * other)
+        if not needs_guard:
+            return stable
         return _preserve_scaled_softmax_nonfinite_semantics(
             scaled, stable, dim, keepdim
         )
@@ -1273,6 +1301,8 @@ for reverse, to_dtype in itertools.product((False, True), repeat=2):
 
 
 def div_softmax_pattern(match: Match, *, inp, other, dim, keepdim, dtype=None):
+    needs_guard = _scaled_softmax_needs_nonfinite_guard(inp, other, dtype, True)
+
     def repl(inp, other):
         scaled = inp / other
         if dtype is not None:
@@ -1290,6 +1320,8 @@ def div_softmax_pattern(match: Match, *, inp, other, dim, keepdim, dtype=None):
         max_ = torch.amax(inp, dim=dim, keepdim=keepdim)
 
         stable = (inp - max_) / (sign * other)
+        if not needs_guard:
+            return stable
         return _preserve_scaled_softmax_nonfinite_semantics(
             scaled, stable, dim, keepdim
         )
