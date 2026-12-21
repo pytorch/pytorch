@@ -53,8 +53,8 @@ from ..utils import proxy_args_kwargs
 from .base import VariableTracker
 from .constant import ConstantVariable
 from .dicts import ConstDictVariable
-from .lists import TupleVariable
 from .misc import LambdaVariable
+from .tuples import TupleVariable
 from .user_defined import UserDefinedObjectVariable, UserDefinedVariable
 
 
