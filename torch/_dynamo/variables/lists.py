@@ -322,7 +322,7 @@ def _seq_index_or_raise(
         )
 
 
-def sequence_cls_for(typ: type) -> type[VariableTracker]:
+def sequence_cls_for(typ: type) -> type:
     # Exact-type dispatch; subclasses of these types are not supported.
     return {
         iter: ListIteratorVariable,
