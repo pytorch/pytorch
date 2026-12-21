@@ -103,6 +103,7 @@ from .misc import CellVariable, NullVariable
 from .object_protocol import (
     _is_skipped_constant_property,
     _NO_DEFAULT,
+    _pynumber_index,
     _resolve_descriptor_get,
     binary_iop,
     binary_op,
@@ -147,6 +148,7 @@ from .object_protocol import (
     pysequence_check,
     pysequence_contains,
     python_constant_richcompare_impl,
+    raise_if_immutable_type,
     ternary_iop,
     ternary_op,
     type_init,
@@ -162,8 +164,10 @@ from .tensor import (
     UnspecializedPythonVariable,
 )
 from .user_defined import (
+    _CONSTANT_BASE_TYPES,
     is_data_descriptor,
     setattr_hackcheck,
+    UserDefinedConstantVariable,
     UserDefinedObjectVariable,
     UserDefinedVariable,
 )
@@ -453,6 +457,19 @@ class TypeVariable(VariableTracker):
             return DTYPE[fn]
         return super().as_proxy()
 
+    def tp_setattro_impl(
+        self,
+        tx: "InstructionTranslatorBase",
+        name: VariableTracker,
+        value: VariableTracker | None,
+    ) -> VariableTracker:
+        # type_setattro. type.__setattr__(cls, ...) calls this unbound with a
+        # non-TypeVariable self (e.g. a UDCV), so avoid super(). BuiltinVariable
+        # also wraps builtin functions, which are not types.
+        if self.is_python_constant() and isinstance(self.as_python_constant(), type):
+            raise_if_immutable_type(tx, self.as_python_constant(), name)
+        return object_generic_setattr(tx, self, name, value)
+
     # type_methods[] type___instancecheck__ / type___subclasscheck__
     def _type_instancecheck(
         self,
@@ -529,8 +546,13 @@ class TypeVariable(VariableTracker):
                 f"{fn.__name__}.__new__({cls.__name__}) is not safe, "
                 f"use {base.__name__}.__new__()",
             )
+        init_args = args[1:]
+        if fn in _CONSTANT_BASE_TYPES:
+            # The subtype stores the value T(*args, **kwargs) converts to (via
+            # __str__, __index__, base=, encoding=, ...).
+            init_args = [self.call_function(tx, args[1:], kwargs)]
         return tx.output.side_effects.track_new_user_defined_object(
-            self, args[0], args[1:], tx=tx
+            self, args[0], init_args, tx=tx
         )
 
     # type_as_number.nb_or = _Py_union_type_or, e.g. list | tuple
@@ -1167,9 +1189,23 @@ class BuiltinVariable(TypeVariable):
                 # For constants, speedup the comparison instead of going
                 # through generic_richcompare. Removing this line causes
                 # major regression for pr time benchmark - add_loop_eager.
-                result = [
-                    ((ConstantVariable, ConstantVariable), compare_by_value),
-                ]
+                # Instances of int/str/... subclasses are ConstantVariables
+                # too, but their class may override the dunder, so they take
+                # the generic path below.
+                dunder = _OPERATOR_TO_DUNDER[op]
+
+                def compare_constants(
+                    tx: "InstructionTranslatorBase",
+                    a: VariableTracker,
+                    b: VariableTracker,
+                ) -> VariableTracker:
+                    if isinstance(a, UserDefinedConstantVariable) or isinstance(
+                        b, UserDefinedConstantVariable
+                    ):
+                        return generic_richcompare(tx, a, b, dunder)
+                    return compare_by_value(tx, a, b)
+
+                result = [((ConstantVariable, ConstantVariable), compare_constants)]
 
                 op_var = SourcelessBuilder.create_internal_builtin(op)
                 # Special handling of SymNode variable
@@ -1189,8 +1225,6 @@ class BuiltinVariable(TypeVariable):
                 # COMPARE_OP (a == b) dispatches through generic_richcompare,
                 # which implements do_richcompare via tp_richcompare_impl slots.
                 # See object_protocol.py for details.
-                dunder = _OPERATOR_TO_DUNDER[op]
-
                 def handler(
                     tx: "InstructionTranslatorBase",
                     a: VariableTracker,
@@ -2238,9 +2272,12 @@ class BuiltinVariable(TypeVariable):
                 return default
             raise_value_error(tx, f"{name}() iterable argument is empty")
 
-        if key is None:
-            return self._call_min_max_seq(tx, items)
-        return self._call_min_max_seq_with_key(tx, items, key)
+        if key is not None or not all(
+            i.is_tensor() or isinstance(i, (SymNodeVariable, ConstantVariable))
+            for i in items
+        ):
+            return self._call_min_max_richcompare(tx, items, key)
+        return self._call_min_max_seq(tx, items)
 
     def _call_min_max_seq(
         self, tx: "InstructionTranslatorBase", items: list[VariableTracker]
@@ -2252,26 +2289,29 @@ class BuiltinVariable(TypeVariable):
 
         return functools.reduce(functools.partial(self._call_min_max_binary, tx), items)  # type: ignore[arg-type,return-value]
 
-    def _call_min_max_seq_with_key(
+    def _call_min_max_richcompare(
         self,
         tx: "InstructionTranslatorBase",
         items: list[VariableTracker],
-        key: VariableTracker,
+        key: VariableTracker | None,
     ) -> VariableTracker:
-        # Mirror CPython builtin_min_max: compare on key(item) but return the
-        # original element, keeping the first extremal element on ties (only
-        # replace on a strict comparison). Like list.sort, comparisons are done
-        # through Dynamo and must fold to a compile-time constant, so Tensor and
-        # SymInt keys graph break.
-        keyvals = [key.call_function(tx, [item], {}) for item in items]
+        # Mirror CPython builtin_min_max: compare key(item) (or the item itself)
+        # against the best so far with PyObject_RichCompareBool(val, best, op),
+        # op being Py_GT for max and Py_LT for min, and return the original
+        # element, keeping the first extremal element on ties. Like list.sort,
+        # comparisons are done through Dynamo and must fold to a compile-time
+        # constant, so Tensor and SymInt keys graph break.
+        if key is None:
+            keyvals = items
+        else:
+            keyvals = [key.call_function(tx, [item], {}) for item in items]
         best_item, best_key = items[0], keyvals[0]
         from .builder import SourcelessBuilder
 
+        compare = operator.gt if self.fn is max else operator.lt
+        op = SourcelessBuilder.create_internal_builtin(compare)
         for item, keyval in zip(items[1:], keyvals[1:]):
-            left, right = (best_key, keyval) if self.fn is max else (keyval, best_key)
-            cmp = SourcelessBuilder.create_internal_builtin(operator.lt).call_function(
-                tx, [left, right], {}
-            )
+            cmp = op.call_function(tx, [keyval, best_key], {})
             if not cmp.is_python_constant():
                 unimplemented(
                     gb_type="min/max with non-constant key",
@@ -2396,11 +2436,7 @@ class BuiltinVariable(TypeVariable):
             )
             return SymNodeVariable.create(tx, proxy, None)
         elif isinstance(a, ConstantVariable) and isinstance(b, ConstantVariable):
-            value = self.fn(
-                a.as_python_constant(),
-                b.as_python_constant(),
-            )
-            return VariableTracker.build(tx, value)
+            return constant_fold(self.fn, tx, [a, b], {})
         return None
 
     call_min = _call_min_max
@@ -2430,19 +2466,21 @@ class BuiltinVariable(TypeVariable):
         *args: VariableTracker,
         **kwargs: VariableTracker,
     ) -> VariableTracker:
-        from .builder import SourcelessBuilder
-
-        # builtin_round: call arg.__round__(), passing ndigits positionally
-        # and only when it is not None.
-        round_method = SourcelessBuilder.create(tx, getattr).call_function(
-            tx, [arg, VariableTracker.build(tx, "__round__")], {}
-        )
         if len(args) + len(kwargs) > 1 or kwargs.keys() - {"ndigits"}:
             actual = f"{len(args) + 1} args, kwargs {list(kwargs)}"
             raise_args_mismatch(tx, "round", "number, ndigits=None", actual)
+        # builtin_round: look up __round__ on the type (_PyObject_LookupSpecial),
+        # passing ndigits positionally and only when it is not None.
+        arg_type = maybe_get_python_type(arg)
+        round_attr = inspect.getattr_static(arg_type, "__round__", _MISSING_SENTINEL)
+        if round_attr is _MISSING_SENTINEL:
+            msg = f"type {arg_type.__name__} doesn't define __round__ method"
+            raise_type_error(tx, msg)
+        if round_attr is None:
+            raise_type_error(tx, "'NoneType' object is not callable")
         ndigits = args[0] if args else kwargs.get("ndigits")
         round_args = [] if ndigits is None or ndigits.is_constant_none() else [ndigits]
-        return round_method.call_function(tx, round_args, {})
+        return arg.call_method(tx, "__round__", round_args, {})
 
     def call_range(
         self,
@@ -2574,7 +2612,7 @@ class BuiltinVariable(TypeVariable):
             # The C entry point takes the default as Py_ssize_t: __index__ is
             # applied and the result must fit an ssize_t before the body runs,
             # even when the default is never used.
-            index = specialize_symnode(pynumber_index(tx, args[1]))
+            index = specialize_symnode(_pynumber_index(tx, args[1]))
             if not index.is_python_constant():
                 unimplemented(
                     gb_type="length_hint with a non-constant default",

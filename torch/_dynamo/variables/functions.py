@@ -736,23 +736,19 @@ class UserFunctionVariable(BaseUserFunctionVariable):
 
     def should_allow_nested_graph_breaks(self) -> bool:
         trace_rules = torch._dynamo.trace_rules
-        _is_builtin_inline_when_called = trace_rules._is_builtin_inline_when_called
-        BUILTIN_INLINE_WHEN_CALLED = trace_rules.BUILTIN_INLINE_WHEN_CALLED
-        is_ngb_suppressed_module = trace_rules.is_ngb_suppressed_module
-
         filename = self.get_filename()
-        if _is_builtin_inline_when_called(filename, tuple(BUILTIN_INLINE_WHEN_CALLED)):
-            return False
-        if is_ngb_suppressed_module(filename):
-            return False
-        module = self.fn.__module__
-        qualname = self.fn.__qualname__
-        if (
-            type(module) is str
-            and type(qualname) is str
-            and qualname in trace_rules.NGB_SUPPRESS_FUNCTION_NAMES.get(module, ())
+        if trace_rules._is_builtin_inline_when_called(
+            filename, trace_rules.BUILTIN_INLINE_WHEN_CALLED
         ):
             return False
+        if trace_rules.is_ngb_suppressed_module(filename):
+            return False
+        module = self.fn.__module__
+        if type(module) is str:
+            names = trace_rules.NGB_SUPPRESS_FUNCTION_NAMES.get(module)
+            if names is not None:
+                qualname = self.fn.__qualname__
+                return type(qualname) is not str or qualname not in names
         return True
 
     def bind_args(
@@ -1373,11 +1369,17 @@ class LocalGeneratorObjectVariable(VariableTracker):
         code: types.CodeType,
         f_globals: dict[str, Any],
         inline_tracer: "InliningGeneratorInstructionTranslator",
+        name: VariableTracker,
+        qualname: VariableTracker,
         **kwargs: Any,
     ) -> None:
         super().__init__(**kwargs)
         self.code = code
         self.f_globals = f_globals
+        # gen_new_with_qualname copies the function's __name__/__qualname__
+        # when the generator is created.
+        self.name = name
+        self.qualname = qualname
         self.inline_tracer = inline_tracer
         self.remaining_items: list[VariableTracker] = []
         self.frame = FrameVariable(inline_tracer)  # noqa: RVT001
@@ -1745,7 +1747,13 @@ class LocalGeneratorObjectVariable(VariableTracker):
         "close": Method(gen_close),
         "throw": Method(gen_throw),
     }
-    tp_getset = {"gi_frame": GetSet(_gen_getframe, readonly_setter)}
+    # The generator is reconstructed as a list iterator, so a write to
+    # __name__/__qualname__ could not be replayed.
+    tp_getset = {
+        "gi_frame": GetSet(_gen_getframe, readonly_setter),
+        "__name__": GetSet(lambda self, tx: self.name, unmodeled_setter),
+        "__qualname__": GetSet(lambda self, tx: self.qualname, unmodeled_setter),
+    }
 
 
 class ContextlibContextManagerLocalGeneratorObjectVariable(
@@ -1863,12 +1871,18 @@ class LocalGeneratorFunctionVariable(BaseUserFunctionVariable):
         code = self.vt.get_code()
         f_globals = self.vt.get_globals()
 
+        from .object_protocol import generic_getattr
+
+        name = generic_getattr(tx, self.vt, "__name__")
+        qualname = generic_getattr(tx, self.vt, "__qualname__")
         inline_tracer.inline_call_()
         # calling a generator returns a generator object
         return self.generator_cls(
             code,
             f_globals,
             inline_tracer,  # type: ignore[arg-type]
+            name,
+            qualname,
             source=self.source,
         )
 
@@ -1891,6 +1905,22 @@ class FunctionDecoratedByContextlibContextManagerVariable(
             generator_cls=ContextlibContextManagerLocalGeneratorObjectVariable,
             **kwargs,
         )
+
+
+def unimplemented_undecidable_method_receiver(
+    self: VariableTracker, other: VariableTracker, op: str
+) -> Never:
+    # Receiver identity is not decidable at trace time. Returning
+    # NotImplemented would fall back to comparing the method objects by
+    # identity, which is always False for two separate attribute reads, so
+    # break instead of answering wrongly.
+    unimplemented(
+        gb_type="method comparison with undecidable receiver",
+        context=f"{self} {op} {other}",
+        explanation="Dynamo cannot tell at trace time whether the "
+        "two bound methods share a receiver.",
+        hints=[*graph_break_hints.DIFFICULT],
+    )
 
 
 class UserMethodVariable(BaseUserFunctionVariable):  # noqa: RVT001
@@ -1991,20 +2021,24 @@ class UserMethodVariable(BaseUserFunctionVariable):  # noqa: RVT001
 
             same_self = vt_identity_compare(self.im_self, other.im_self)
             if same_self is None:
-                # Receiver identity is not decidable at trace time. Returning
-                # NotImplemented here would fall back to comparing the method
-                # objects by identity, which is always False for two separate
-                # attribute reads, so break instead of answering wrongly.
-                unimplemented(
-                    gb_type="method comparison with undecidable receiver",
-                    context=f"{self} {op} {other}",
-                    explanation="Dynamo cannot tell at trace time whether the "
-                    "two bound methods share a receiver.",
-                    hints=[*graph_break_hints.DIFFICULT],
-                )
+                unimplemented_undecidable_method_receiver(self, other, op)
             equal = same_self.as_python_constant()
 
         return variables.ConstantVariable.create(equal if op == "__eq__" else not equal)
+
+    def tp_repr_impl(self, tx: "InstructionTranslatorBase") -> VariableTracker:
+        # method_repr in CPython Objects/classobject.c: the function's
+        # __qualname__ ("?" if it is not a str) and repr(im_self).
+        from .object_protocol import generic_getattr, generic_repr
+
+        qualname = generic_getattr(tx, self.im_func, "__qualname__")
+        name = (
+            qualname.as_python_constant()
+            if issubclass(maybe_get_python_type(qualname), str)
+            else "?"
+        )
+        self_repr = generic_repr(tx, self.im_self).as_python_constant()
+        return VariableTracker.build(tx, f"<bound method {name} of {self_repr}>")
 
     def self_args(self) -> list[VariableTracker]:
         return [self.im_self]
@@ -2632,6 +2666,9 @@ class NestedUserFunctionVariable(BaseUserFunctionVariable):
             cells = []
 
             for cell_var in self.closure.items:  # type: ignore[attr-defined]
+                if tx.output.side_effects.is_deleted_cell(cell_var):
+                    cells.append(types.CellType())
+                    continue
                 # Get the cell contents from side_effects or pre_existing_contents
                 # load_cell will replay the side-effects
                 cell_contents = tx.output.side_effects.load_cell(cell_var)
@@ -3060,28 +3097,19 @@ class SkipFunctionVariable(VariableTracker):
                     preserve_skip_frame_after_inline=True,
                 )
 
-        # importlib functions are frozen builtins that Dynamo cannot trace
-        # into.  They are deterministic for a given package name, so
-        # constant-fold them when all args are constants.
-        if self.value in (importlib.util.find_spec, importlib.metadata.version) and all(
-            a.is_python_constant() for a in args
-        ):
-            fn = cast(Callable[..., Any], self.value)
-            return VariableTracker.build(
-                tx, fn(*(a.as_python_constant() for a in args))
-            )
-
+        # The importlib and re functions Dynamo cannot trace into are
+        # deterministic on constant args, so constant-fold them. constant_fold
+        # raises their errors (an unknown package, a bad pattern) as observed
+        # exceptions.
+        importlib_fns = (importlib.util.find_spec, importlib.metadata.version)
         if (
-            self.value in RE_CONSTANT_FOLD_FNS
+            (self.value in importlib_fns or self.value in RE_CONSTANT_FOLD_FNS)
             and all(a.is_python_constant() for a in args)
             and all(v.is_python_constant() for v in kwargs.values())
         ):
-            fold_fn = cast(Callable[..., Any], self.value)
-            result = fold_fn(
-                *(a.as_python_constant() for a in args),
-                **{k: v.as_python_constant() for k, v in kwargs.items()},
-            )
-            return VariableTracker.build(tx, result)
+            from .builtin import constant_fold
+
+            return constant_fold(cast(Callable[..., Any], self.value), tx, args, kwargs)
 
         def unimplemented_direct_disable_call(api_name: str) -> Never:
             # The registry linter keys off this helper name and records concrete
@@ -3793,6 +3821,32 @@ class MethodTypeVariable(VariableTracker):  # noqa: RVT001
         "__self__": Member(lambda s, _: s.obj, readonly_setter),
         "__func__": Member(lambda s, _: s.fn, readonly_setter),
     }
+
+    def tp_richcompare_impl(
+        self, tx: "InstructionTranslatorBase", other: VariableTracker, op: str
+    ) -> VariableTracker:
+        # method_richcompare (Objects/classobject.c): only == and != against
+        # another method; functions by PyObject_RichCompareBool, then
+        # receivers by identity.
+        if op not in ("__eq__", "__ne__"):
+            return variables.ConstantVariable.create(NotImplemented)
+        if isinstance(other, MethodTypeVariable):
+            other_fn, other_self = other.fn, other.obj
+        elif isinstance(other, UserMethodVariable):
+            other_fn, other_self = other.im_func, other.im_self
+        else:
+            return variables.ConstantVariable.create(NotImplemented)
+
+        from .object_protocol import generic_richcompare_bool, vt_identity_compare
+
+        same_fn = generic_richcompare_bool(tx, self.fn, other_fn, "__eq__")
+        equal = same_fn.as_python_constant()
+        if equal:
+            same_self = vt_identity_compare(self.obj, other_self)
+            if same_self is None:
+                unimplemented_undecidable_method_receiver(self, other, op)
+            equal = same_self.as_python_constant()
+        return variables.ConstantVariable.create(equal if op == "__eq__" else not equal)
 
     def reconstruct(self, codegen: "PyCodegen") -> None:
         codegen.add_push_null(lambda: codegen.load_import_from("types", "MethodType"))
