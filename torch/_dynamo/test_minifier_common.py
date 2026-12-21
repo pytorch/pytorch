@@ -128,7 +128,8 @@ torch._inductor.config.{"cpp" if device == "cpu" else "triton"}.inject_relu_bug_
                 raise AssertionError(f"expected at least 2 args, got {args}")
             if args[0] != sys.executable:
                 raise AssertionError(
-                    f"expected args[0] to be sys.executable, got {args}"
+                    f"expected args[0] to be {sys.executable} (sys.executable), "
+                    f"got {args}"
                 )
             if args[1] == "-c":
                 if len(args) != 3:
