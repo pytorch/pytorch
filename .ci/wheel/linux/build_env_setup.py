@@ -32,11 +32,11 @@ import subprocess
 import sys
 import tempfile
 from pathlib import Path
-from typing import NamedTuple
 
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))  # .ci/wheel
 from _common import write_env_exports
+from dependency_pins import parse_requirements, pin_mismatch, release_tuple, version_str
 
 
 # CUDA build flags that don't depend on CUDA version or host arch.
@@ -414,17 +414,6 @@ CUDA_LIB_VERSION_MACROS: dict[str, tuple[str, tuple[str, ...]]] = {
 CUDA_TOOLKIT_REPLACEABLE_EXTRAS = ("cublas", "cusolver")
 
 
-def version_str(version: tuple[int, ...]) -> str:
-    return ".".join(map(str, version))
-
-
-def release_tuple(version: str) -> tuple[int, ...]:
-    match = re.match(r"\d+(?:\.\d+)*", version)
-    if match is None:
-        raise ValueError(f"cannot parse version {version!r}")
-    return tuple(int(part) for part in match.group().split("."))
-
-
 def header_version(
     include_dir: Path, header: str, macros: tuple[str, ...]
 ) -> tuple[int, ...]:
@@ -439,75 +428,6 @@ def header_version(
             raise ValueError(f"{macro} not defined in {path}")
         values.append(int(match.group(1)))
     return tuple(values)
-
-
-def satisfies(actual: tuple[int, ...], op: str, pinned: tuple[int, ...]) -> bool:
-    # Headers carry 3 or 4 version components and pins 3 or 4 (cuDNN pins add a
-    # build number its header lacks), so compare the common prefix.
-    n = min(len(actual), len(pinned))
-    a, p = actual[:n], pinned[:n]
-    results = {
-        "==": a == p,
-        "!=": a != p,
-        ">=": a >= p,
-        "<=": a <= p,
-        ">": a > p,
-        "<": a < p,
-    }
-    if op not in results:
-        raise ValueError(f"unsupported specifier operator {op!r} on a CUDA library pin")
-    return results[op]
-
-
-class Requirement(NamedTuple):
-    text: str
-    # Distribution name without its -cuXX suffix, e.g. nvidia-cudnn.
-    name: str
-    extras: tuple[str, ...]
-    specifiers: tuple[tuple[str, str], ...]
-
-    def admits(self, actual: tuple[int, ...]) -> bool:
-        return all(
-            satisfies(actual, op, release_tuple(version))
-            for op, version in self.specifiers
-        )
-
-
-def parse_requirements(requirements: str, platform_system: str) -> list[Requirement]:
-    """Parse the pipe-separated PEP 508 strings of PYTORCH_EXTRA_INSTALL_REQUIREMENTS.
-
-    Keeps entries whose marker selects platform_system or names no platform.
-    """
-    parsed = []
-    for entry in requirements.split("|"):
-        text, _, marker = entry.strip().partition(";")
-        if not text or (
-            "platform_system" in marker and f"'{platform_system}'" not in marker
-        ):
-            continue
-        match = re.fullmatch(r"\s*([\w.-]+)(?:\[([^\]]*)\])?\s*(.*?)\s*", text)
-        if match is None:
-            raise ValueError(f"cannot parse requirement {text!r}")
-        name, extras, specifiers = match.groups()
-        specs = []
-        for specifier in filter(None, specifiers.split(",")):
-            # Any PEP 440 version, e.g. the triton==3.9.0+git<sha> pin that
-            # binary_populate_env.sh appends.
-            spec = re.fullmatch(
-                r"\s*(===|~=|==|!=|<=|>=|<|>)\s*([^\s,]+)\s*", specifier
-            )
-            if spec is None:
-                raise ValueError(f"cannot parse specifier {specifier!r} in {text!r}")
-            specs.append((spec.group(1), spec.group(2)))
-        parsed.append(
-            Requirement(
-                text.strip(),
-                re.sub(r"-cu\d+$", "", name),
-                tuple(e.strip() for e in (extras or "").split(",") if e.strip()),
-                tuple(specs),
-            )
-        )
-    return parsed
 
 
 def check_cuda_requirement_pins(requirements: str, cuda_home: Path) -> list[str]:
@@ -526,8 +446,10 @@ def check_cuda_requirement_pins(requirements: str, cuda_home: Path) -> list[str]
             # version.json reports the SDK as <major>.<minor>.<build date>, so only
             # major.minor is comparable here; generate_binary_build_matrix.py checks
             # the full release against install_cuda.sh.
-            actual = release_tuple(toolkit["cuda"]["version"])[:2]
-            for extra in req.extras:
+            error = pin_mismatch(
+                req, release_tuple(toolkit["cuda"]["version"])[:2], strict=True
+            )
+            for extra in sorted(req.requirement.extras):
                 if extra not in CUDA_TOOLKIT_REPLACEABLE_EXTRAS:
                     continue
                 runfile = release_tuple(toolkit[f"lib{extra}"]["version"])
@@ -539,11 +461,12 @@ def check_cuda_requirement_pins(requirements: str, cuda_home: Path) -> list[str]
                         f"{version_str(runfile)}, but the builder has {version_str(installed)}"
                     )
         elif req.name in CUDA_LIB_VERSION_MACROS:
-            actual = header_version(include_dir, *CUDA_LIB_VERSION_MACROS[req.name])
+            installed = header_version(include_dir, *CUDA_LIB_VERSION_MACROS[req.name])
+            error = pin_mismatch(req, installed)
         else:
             continue
-        if not req.admits(actual):
-            errors.append(f"{req.text}: the builder has {version_str(actual)}")
+        if error:
+            errors.append(error)
     return errors
 
 

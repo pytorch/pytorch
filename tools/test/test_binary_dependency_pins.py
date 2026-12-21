@@ -46,6 +46,9 @@ def load_module(name: str, path: Path) -> ModuleType:
 build_env_setup = load_module(
     "build_env_setup", REPO_ROOT / ".ci/wheel/linux/build_env_setup.py"
 )
+dependency_pins = load_module(
+    "dependency_pins", REPO_ROOT / ".ci/wheel/dependency_pins.py"
+)
 matrix = load_module(
     "generate_binary_build_matrix",
     REPO_ROOT / ".github/scripts/generate_binary_build_matrix.py",
@@ -87,6 +90,65 @@ def bumped(pin: str) -> str:
     return f"{name}=={'.'.join(parts)}"
 
 
+def lowered(pin: str) -> str:
+    """Pin with its last nonzero numeric component decremented."""
+    name, _, version = pin.partition("==")
+    parts = version.split(".")
+    i = max(i for i, p in enumerate(parts) if p.isdigit() and int(p) > 0)
+    parts[i] = str(int(parts[i]) - 1)
+    return f"{name}=={'.'.join(parts)}"
+
+
+class TestPinPolicy(unittest.TestCase):
+    """dependency_pins.pin_mismatch: strict vs semver libraries."""
+
+    def mismatch(self, requirement: str, builder: str, strict=None):
+        (req,) = dependency_pins.parse_requirements(requirement, "Linux")
+        return dependency_pins.pin_mismatch(
+            req, dependency_pins.release_tuple(builder), strict
+        )
+
+    def test_strict(self) -> None:
+        self.assertIsNone(self.mismatch("nvidia-nvshmem-cu13==3.8.0", "3.8.0"))
+        self.assertIsNotNone(self.mismatch("nvidia-nvshmem-cu13==3.7.2", "3.8.0"))
+        self.assertIsNotNone(self.mismatch("nvidia-nvshmem-cu13==3.9.0", "3.8.0"))
+        self.assertIsNotNone(self.mismatch("nvidia-nvshmem-cu13>=3.8.0,<4", "3.8.0"))
+
+    def test_semver_newer_runtime(self) -> None:
+        # Compiled against cuDNN 9.28.1 headers, shipped with a newer 9.x wheel.
+        self.assertIsNone(self.mismatch("nvidia-cudnn-cu13==9.28.1.4", "9.28.1"))
+        self.assertIsNone(self.mismatch("nvidia-cudnn-cu13==9.29.0.40", "9.28.1"))
+        self.assertIsNone(self.mismatch("nvidia-cudnn-cu13>=9.28.1,<10", "9.28.1"))
+
+    def test_semver_older_runtime(self) -> None:
+        self.assertIsNotNone(self.mismatch("nvidia-cusolver==12.3.2.15", "12.3.5.3"))
+        self.assertIsNotNone(self.mismatch("nvidia-cudnn-cu13>=9.27,<10", "9.28.1"))
+
+    def test_semver_bounds(self) -> None:
+        self.assertIsNotNone(self.mismatch("nvidia-cudnn-cu13==10.0.0.1", "9.28.1"))
+        self.assertIsNotNone(self.mismatch("nvidia-cudnn-cu13>=9.28.1,<11", "9.28.1"))
+        self.assertIsNotNone(self.mismatch("nvidia-cudnn-cu13>=9.28.1", "9.28.1"))
+
+    def test_zero_major_series(self) -> None:
+        # cuSPARSELt 0.8.1.1 ships as 0.8.1.post1; 0.x breaks at the minor version.
+        self.assertIsNone(
+            self.mismatch("nvidia-cusparselt-cu13==0.8.1.post1", "0.8.1.1")
+        )
+        self.assertIsNotNone(self.mismatch("nvidia-cusparselt-cu13==0.9.0", "0.8.1.1"))
+
+    def test_allow_older_runtime(self) -> None:
+        self.assertIsNone(
+            self.mismatch("nvidia-cublas>=13.7.0.27,<=13.8.1.7", "13.8.1.7")
+        )
+        # Specifier order does not matter, but any other range loses the exemption.
+        self.assertIsNone(
+            self.mismatch("nvidia-cublas<=13.8.1.7,>=13.7.0.27", "13.8.1.7")
+        )
+        self.assertIsNotNone(
+            self.mismatch("nvidia-cublas>=13.7.0.27,<13.8.1.7", "13.8.1.7")
+        )
+
+
 class TestMatrixValidators(unittest.TestCase):
     """The validate_*_dep_consistency checks in generate_binary_build_matrix.py.
 
@@ -100,13 +162,18 @@ class TestMatrixValidators(unittest.TestCase):
                 check(*args)
 
     def test_cuda_linux(self) -> None:
+        # Strict pins reject a newer runtime; semver pins only an older one.
         for arch in matrix.CUDA_ARCHES:
-            for package, check in (
-                ("cuda-toolkit", matrix.validate_cuda_toolkit_dep_consistency),
-                ("nvidia-cudnn", matrix.validate_cudnn_dep_consistency),
-                ("nvidia-cusparselt", matrix.validate_cusparselt_dep_consistency),
-                ("nvidia-nvshmem", matrix.validate_nvshmem_dep_consistency),
-                ("nvidia-nccl", matrix.validate_nccl_dep_consistency),
+            for package, check, change in (
+                ("cuda-toolkit", matrix.validate_cuda_toolkit_dep_consistency, bumped),
+                ("nvidia-cudnn", matrix.validate_cudnn_dep_consistency, lowered),
+                (
+                    "nvidia-cusparselt",
+                    matrix.validate_cusparselt_dep_consistency,
+                    lowered,
+                ),
+                ("nvidia-nvshmem", matrix.validate_nvshmem_dep_consistency, bumped),
+                ("nvidia-nccl", matrix.validate_nccl_dep_consistency, bumped),
             ):
                 with self.subTest(arch=arch, package=package):
                     pin = pin_in(arch, "linux", package)
@@ -116,19 +183,28 @@ class TestMatrixValidators(unittest.TestCase):
                         else (arch,)
                     )
                     self.assert_rejects(
-                        with_pin(arch, "linux", pin, bumped(pin)), check, *args
+                        with_pin(arch, "linux", pin, change(pin)), check, *args
                     )
+
+    def test_semver_accepts_newer_runtime(self) -> None:
+        arch = matrix.CUDA_ARCHES[0]
+        pin = pin_in(arch, "linux", "nvidia-cudnn")
+        with mock.patch.dict(
+            matrix.PYTORCH_EXTRA_INSTALL_REQUIREMENTS,
+            with_pin(arch, "linux", pin, bumped(pin)),
+        ):
+            matrix.validate_cudnn_dep_consistency(arch, "Linux")
 
     def test_cuda_windows(self) -> None:
         for arch in matrix.CUDA_WINDOWS_ARCHES:
-            for package, check in (
-                ("cuda-toolkit", matrix.validate_cuda_toolkit_dep_consistency),
-                ("nvidia-cudnn", matrix.validate_cudnn_dep_consistency),
+            for package, check, change in (
+                ("cuda-toolkit", matrix.validate_cuda_toolkit_dep_consistency, bumped),
+                ("nvidia-cudnn", matrix.validate_cudnn_dep_consistency, lowered),
             ):
                 with self.subTest(arch=arch, package=package):
                     pin = pin_in(arch, "windows", package)
                     self.assert_rejects(
-                        with_pin(arch, "windows", pin, bumped(pin)),
+                        with_pin(arch, "windows", pin, change(pin)),
                         check,
                         arch,
                         "Windows",
@@ -139,7 +215,7 @@ class TestMatrixValidators(unittest.TestCase):
         pin = pin_in(arch, "windows", "nvidia-cudnn")
         with mock.patch.dict(
             matrix.PYTORCH_EXTRA_INSTALL_REQUIREMENTS,
-            with_pin(arch, "windows", pin, bumped(pin)),
+            with_pin(arch, "windows", pin, lowered(pin)),
         ):
             matrix.validate_cudnn_dep_consistency(arch, "Linux")
 
@@ -242,14 +318,37 @@ class TestCudaBuildTimeCheck(unittest.TestCase):
         errors = self.check(
             MATCHING.replace("nvshmem-cu13==3.8.0", "nvshmem-cu13==3.7.2")
         )
-        self.assertEqual(errors, ["nvidia-nvshmem-cu13==3.7.2: the builder has 3.8.0"])
+        self.assertEqual(
+            errors,
+            [
+                "nvidia-nvshmem-cu13==3.7.2: must pin ==3.8.0 exactly (the builder has 3.8.0)"
+            ],
+        )
+
+    def test_newer_strict_pin(self) -> None:
+        errors = self.check(
+            MATCHING.replace("nvshmem-cu13==3.8.0", "nvshmem-cu13==3.9.0")
+        )
+        self.assertEqual(len(errors), 1)
+
+    def test_newer_semver_pin(self) -> None:
+        # Built against cuDNN 9.29.0 headers; a newer 9.x runtime is compatible.
+        self.assertEqual(
+            self.check(
+                MATCHING.replace("cudnn-cu13==9.29.0.40", "cudnn-cu13==9.30.0.1")
+            ),
+            [],
+        )
 
     def test_older_cusolver_pin(self) -> None:
         errors = self.check(
             MATCHING.replace("cusolver==12.3.5.3", "cusolver==12.3.2.15")
         )
         self.assertEqual(
-            errors, ["nvidia-cusolver==12.3.2.15: the builder has 12.3.5.3"]
+            errors,
+            [
+                "nvidia-cusolver==12.3.2.15: admits a runtime older than the build (the builder has 12.3.5.3)"
+            ],
         )
 
     def test_range_excluding_builder(self) -> None:

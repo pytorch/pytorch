@@ -17,12 +17,16 @@ import ast
 import json
 import os
 import re
+import sys
 from pathlib import Path
 from typing import NamedTuple
 
 
 SCRIPT_DIR = Path(__file__).absolute().parent
 REPO_ROOT = SCRIPT_DIR.parent.parent
+
+sys.path.insert(0, str(REPO_ROOT / ".ci" / "wheel"))
+from dependency_pins import find_requirement, pin_mismatch, release_tuple
 
 
 CUDA_ARCHES = ["13.2", "13.4", "13.5"]
@@ -335,61 +339,6 @@ XPU_ONEAPI_PACKAGES = (
 )
 
 
-class _Requirement(NamedTuple):
-    text: str
-    extras: tuple[str, ...]
-    specifiers: tuple[tuple[str, str], ...]
-
-
-def _find_requirement(
-    requirements: str, package: str, platform_system: str
-) -> _Requirement | None:
-    """Find package (without its -cuXX suffix) among the entries for platform_system.
-
-    Entries whose marker names no platform apply to every platform.
-    """
-    for entry in requirements.split("|"):
-        text, _, marker = entry.strip().partition(";")
-        if "platform_system" in marker and f"'{platform_system}'" not in marker:
-            continue
-        m = re.fullmatch(r"\s*([\w.-]+)(?:\[([^\]]*)\])?\s*(.*?)\s*", text)
-        if m is None or re.sub(r"-cu\d+$", "", m.group(1)) != package:
-            continue
-        specifiers = tuple(
-            re.fullmatch(r"\s*(==|!=|<=|>=|<|>)\s*(\S+)\s*", spec).groups()  # type: ignore[union-attr]
-            for spec in m.group(3).split(",")
-            if spec.strip()
-        )
-        extras = tuple(e.strip() for e in (m.group(2) or "").split(",") if e.strip())
-        return _Requirement(text.strip(), extras, specifiers)
-    return None
-
-
-def _version_tuple(version: str) -> tuple[int, ...]:
-    return tuple(int(x) for x in re.match(r"\d+(?:\.\d+)*", version).group().split("."))  # type: ignore[union-attr]
-
-
-def _admits(specifiers: tuple[tuple[str, str], ...], version: str) -> bool:
-    # Builder versions and pins carry 3 or 4 components (cuDNN pins add a build
-    # number, cuSPARSELt pins use .postN), so compare the common prefix.
-    actual = _version_tuple(version)
-    for op, pinned_str in specifiers:
-        pinned = _version_tuple(pinned_str)
-        n = min(len(actual), len(pinned))
-        a, p = actual[:n], pinned[:n]
-        ok = {
-            "==": a == p,
-            "!=": a != p,
-            ">=": a >= p,
-            "<=": a <= p,
-            ">": a > p,
-            "<": a < p,
-        }[op]
-        if not ok:
-            return False
-    return True
-
-
 def _check_pin(
     label: str,
     requirements: str,
@@ -397,18 +346,18 @@ def _check_pin(
     platform_system: str,
     builder_version: str,
     source: str,
+    strict: bool | None = None,
 ) -> None:
-    req = _find_requirement(requirements, package, platform_system)
+    """Check a pin against its builder with the policy in .ci/wheel/dependency_pins.py."""
+    req = find_requirement(requirements, package, platform_system)
     if req is None:
         raise RuntimeError(
             f"{label}: no {platform_system} requirement for {package}, "
             f"but {source} installs {builder_version}"
         )
-    if not _admits(req.specifiers, builder_version):
-        raise RuntimeError(
-            f"{label}: {platform_system} requirement {req.text} does not match "
-            f"{builder_version} installed by {source}"
-        )
+    error = pin_mismatch(req, release_tuple(builder_version), strict)
+    if error:
+        raise RuntimeError(f"{label}: {platform_system} {error}, installed by {source}")
 
 
 _INSTALL_CUDA_SH = ".ci/docker/common/install_cuda.sh"
@@ -461,7 +410,15 @@ def validate_cuda_toolkit_dep_consistency(
             )
         builder, source = m.group(1), _CUDA_INSTALL_BAT
         requirements = PYTORCH_EXTRA_INSTALL_REQUIREMENTS[arch_version]["windows"]
-    _check_pin(label, requirements, "cuda-toolkit", platform_system, builder, source)
+    _check_pin(
+        label,
+        requirements,
+        "cuda-toolkit",
+        platform_system,
+        builder,
+        source,
+        strict=True,
+    )
 
 
 def validate_cudnn_dep_consistency(arch_version: str, platform_system: str) -> None:
@@ -492,8 +449,8 @@ def validate_cublas_dep_consistency(arch_version: str) -> None:
         return
     label = f"CUDA {arch_version}"
     requirements = PYTORCH_EXTRA_INSTALL_REQUIREMENTS[arch_version]["linux"]
-    toolkit = _find_requirement(requirements, "cuda-toolkit", "Linux")
-    if toolkit is not None and "cublas" in toolkit.extras:
+    toolkit = find_requirement(requirements, "cuda-toolkit", "Linux")
+    if toolkit is not None and "cublas" in toolkit.requirement.extras:
         raise RuntimeError(
             f"{label}: {_INSTALL_CUDA_SH} replaces the toolkit's cuBLAS with {builder}, "
             f"so drop [cublas] from {toolkit.text} and pin nvidia-cublas instead"
@@ -561,31 +518,31 @@ def validate_xpu_dep_consistency(platform_system: str) -> None:
         )
     requirements = PYTORCH_EXTRA_INSTALL_REQUIREMENTS["xpu"]
     for package in XPU_ONEAPI_PACKAGES:
-        req = _find_requirement(requirements, package, platform_system)
-        if req is not None and not _admits(req.specifiers, xpu_version):
+        req = find_requirement(requirements, package, platform_system)
+        error = req and pin_mismatch(req, release_tuple(xpu_version), strict=True)
+        if error:
             raise RuntimeError(
-                f"XPU: {platform_system} requirement {req.text} does not match "
-                f"oneAPI {xpu_version} installed by {source}"
+                f"XPU: {platform_system} {error}, oneAPI installed by {source}"
             )
 
 
 def validate_rocm_dep_consistency() -> None:
     # The ROCm builder image installs rocm==<GPU_ARCH_VERSION>.* (install_rocm.sh).
     for arch_version in ROCM_ARCHES:
-        req = _find_requirement(
+        req = find_requirement(
             PYTORCH_EXTRA_INSTALL_REQUIREMENTS[arch_version], "rocm", "Linux"
         )
-        if req is None or req.specifiers != (("==", f"{arch_version}.*"),):
+        if req is None or str(req.requirement.specifier) != f"=={arch_version}.*":
             raise RuntimeError(
                 f"ROCm {arch_version}: wheel must require rocm=={arch_version}.* to match "
                 f"its builder image, got {req.text if req else 'no rocm requirement'}"
             )
     # binary_populate_env.sh pins the preview wheel to rocm-preview.txt, the same
     # pin the preview builder image installs, so the matrix leaves it open.
-    req = _find_requirement(
+    req = find_requirement(
         PYTORCH_EXTRA_INSTALL_REQUIREMENTS[ROCM_PREVIEW.arch], "rocm", "Linux"
     )
-    if req is None or req.specifiers:
+    if req is None or str(req.requirement.specifier):
         raise RuntimeError(
             "ROCm preview: the matrix requirement must stay unpinned (binary_populate_env.sh "
             f"pins it to rocm-preview.txt), got {req.text if req else 'no rocm requirement'}"

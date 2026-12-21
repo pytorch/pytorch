@@ -556,11 +556,15 @@ def smoke_test_cuda(
         torch_cudnn_runtime_version = tuple(
             [int(x) for x in torch_cudnn_version.split(".")]
         )
-        if torch_cudnn_runtime_version != torch_cudnn_compile_version:
+        # Same rule as torch.backends.cudnn: same major, runtime at least as new.
+        if (
+            torch_cudnn_runtime_version[0] != torch_cudnn_compile_version[0]
+            or torch_cudnn_runtime_version < torch_cudnn_compile_version
+        ):
             raise RuntimeError(
-                "cuDNN runtime version doesn't match comple version. "
+                "cuDNN runtime version is not compatible with the compile version. "
                 f"Loaded: {torch_cudnn_runtime_version} "
-                f"Expected: {torch_cudnn_compile_version}"
+                f"Compiled: {torch_cudnn_compile_version}"
             )
 
         check_cudnn_version(gpu_arch_ver, torch_cudnn_version)
@@ -568,13 +572,16 @@ def smoke_test_cuda(
         if sys.platform in ["linux", "linux2"]:
             torch_nccl_version = ".".join(str(v) for v in torch.cuda.nccl.version())
             print(f"Torch nccl; version: {torch_nccl_version}")
-            build_nccl_version = (
-                torch.distributed.ProcessGroupNCCL.get_build_nccl_version()
-            )
-            if torch.cuda.nccl.version()[:3] != build_nccl_version:
+            # torch.cuda.nccl.version() is the compile-time version; ask the
+            # loaded libnccl for the runtime one.
+            pg_nccl = torch.distributed.ProcessGroupNCCL
+            build_nccl = pg_nccl.get_build_nccl_version()
+            runtime_nccl = pg_nccl.get_runtime_nccl_version()
+            print(f"NCCL build: {build_nccl}, runtime: {runtime_nccl}")
+            if runtime_nccl[0] != build_nccl[0] or runtime_nccl < build_nccl:
                 raise RuntimeError(
-                    "NCCL runtime version doesn't match compile version. "
-                    f"Loaded: {torch_nccl_version} Expected: {build_nccl_version}"
+                    "NCCL runtime version is not compatible with the compile version. "
+                    f"Loaded: {runtime_nccl} Compiled: {build_nccl}"
                 )
 
         if (
