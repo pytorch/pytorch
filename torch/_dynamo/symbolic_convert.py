@@ -145,6 +145,7 @@ from .source import (
     get_global_source_name,
     GlobalSource,
     GlobalWeakRefSource,
+    is_from_local_source,
     LocalCellSource,
     LocalSource,
     SkipGuardSource,
@@ -179,6 +180,7 @@ from .variables.base import (
 )
 from .variables.builder import (
     FrameStateSizeEntry,
+    get_dynamic_sources,
     SourcelessBuilder,
     VariableBuilder,
     wrap_fx_proxy,
@@ -3403,6 +3405,7 @@ class InstructionTranslatorBase(
         cg: PyCodegen,
         is_leaf: bool,
         handle_inactive_ctx: bool,
+        frame_sources: list[tuple[str | None, ...]] | None = None,
     ) -> tuple[types.CodeType, str]:
         """
         Creates the resume function for the frame corresponding to `self`.
@@ -3430,6 +3433,7 @@ class InstructionTranslatorBase(
             - is_leaf: True if `self` corresponds to the leaf frame.
             - handle_inactive_ctx: If True, handles inactive context variables as described above. This is necessary
                 iff the resume function is traced
+            - frame_sources: original input names for dynamic_sources, in resume argument order.
         """
         # Handle inactive context variables.
         # The resume function assumes that context variables are the class, NOT the object.
@@ -3489,6 +3493,7 @@ class InstructionTranslatorBase(
         # after the unsupported instruction (e.g. branch).
         # There should not be any pruning in the other frames since
         # the current instruction there should be a CALL.
+        bytecode_to_implicit: dict[str, str] = {}
         if is_leaf:
             reads = livevars_analysis(self.instructions, resume_inst)
             # inspect.signature() renames ".N" to "implicitN" for comprehension
@@ -3559,6 +3564,35 @@ class InstructionTranslatorBase(
         # so we should not count NullVariables
         stack_len = len(self.stack) - len(meta.stack_null_idxes)
 
+        if frame_sources is not None:
+            previous = ContinueExecutionCache.generated_code_metadata.get(
+                self.output.root_tx.f_code
+            )
+            # Bare local names cannot match descendants. Keep other patterns
+            # conservative since a child may first be read after the break.
+            patterns = {pattern for pattern, _ in get_dynamic_sources()}
+            only_locals = all(re.fullmatch(r"L\['\w+'\]", p) for p in patterns)
+
+            def input_name(value: VariableTracker) -> str | None:
+                source = value.source
+                if source is None or not is_from_local_source(
+                    source, only_allow_input=True
+                ):
+                    return None
+                if previous is not None and previous.input_origins is not None:
+                    name = previous.input_origin(source)
+                else:
+                    name = source.name
+                return name if not only_locals or name in patterns else None
+
+            values = [
+                v for i, v in enumerate(self.stack) if i not in meta.stack_null_idxes
+            ]
+            values.extend(
+                self.symbolic_locals[bytecode_to_implicit.get(k, k)] for k in argnames
+            )
+            frame_sources.append(tuple(input_name(v) for v in values))
+
         if self.current_instruction.offset is None:
             raise AssertionError(
                 "expected self.current_instruction.offset is not None to be true"
@@ -3580,6 +3614,8 @@ class InstructionTranslatorBase(
             tuple(meta.stack_null_idxes),
             tuple(resume_codes),
             not self.current_instruction_push,
+            # Equal nested code objects can forward different caller inputs.
+            tuple(frame_sources) if frame_sources is not None else (),
         )
 
         # Add original GraphModule context to the resume function to handle
@@ -3794,6 +3830,11 @@ class InstructionTranslatorBase(
 
         resume_codes: list[types.CodeType] = []
         resume_names = []
+        frame_sources: list[tuple[str | None, ...]] | None = None
+        if torch.compiler.config.dynamic_sources:
+            prev = ContinueExecutionCache.generated_code_metadata.get(self.f_code)
+            if self.parent is not None or (prev is not None and prev.input_origins):
+                frame_sources = []
         for i, cur_tx in enumerate(txes):
             resume_code, resume_name = cur_tx.create_resume(
                 i,
@@ -3803,6 +3844,7 @@ class InstructionTranslatorBase(
                 cg,
                 cur_tx is self,
                 True,
+                frame_sources,
             )
             resume_codes.append(resume_code)
             resume_names.append(resume_name)

@@ -20,6 +20,8 @@ import dataclasses
 import sys
 from typing import Any, cast, TYPE_CHECKING
 
+from torch._guards import ChainedSource, Source
+
 from .bytecode_transformation import (
     add_push_null,
     bytecode_from_template,
@@ -276,6 +278,8 @@ class ResumeFunctionMetadata:
     code: types.CodeType
     instructions: list[Instruction] = dataclasses.field(default_factory=list)
     nested_resume_call_offset: int | None = None
+    # For dynamic_sources matching only. Guards still use the resume frame's inputs.
+    input_origins: dict[str, str] | None = None
     # Python 3.11+ fields
     # NOTE: Python 3.11 removed blocks, but for our purposes, a "block" consists
     # of instructions of all exception table entries that have the same target.
@@ -288,6 +292,16 @@ class ResumeFunctionMetadata:
     block_target_offset_remap: dict[tuple[int, int], dict[int, int]] = (
         dataclasses.field(default_factory=dict)
     )
+
+    def input_origin(self, source: Source) -> str | None:
+        if not self.input_origins:
+            return None
+        origin = self.input_origins.get(source.name)
+        if origin is None and isinstance(source, ChainedSource):
+            base = self.input_origin(source.base)
+            if base is not None:
+                return source._name_template.format(base)
+        return origin
 
 
 def _filter_iter(
@@ -359,6 +373,7 @@ class ContinueExecutionCache:
         # its result to the stack? If so, and we are not the leaf resume, then we need to pop
         # the result of calling the next resume function.
         pop_nested_resume_result: bool,
+        frame_sources: tuple[tuple[str | None, ...], ...] = (),
     ) -> types.CodeType:
         if resume_offset is None:
             raise AssertionError("resume_offset must not be None")
@@ -387,6 +402,7 @@ class ContinueExecutionCache:
                 null_idxes,
                 nested_code_objs,
                 pop_nested_resume_result,
+                frame_sources,
             )
 
         meta = ResumeFunctionMetadata(code)
@@ -399,6 +415,18 @@ class ContinueExecutionCache:
             args = ["__nested_resume_fns", "__nested_frame_values"]
             args += [f"___stack{i}" for i in range(nstack)]
             args.extend(v for v in argnames if v not in args)
+            if frame_sources:
+                # The outermost surviving frame takes its arguments directly.
+                # The prologue unpacks all inner frames from __nested_frame_values.
+                meta.input_origins = {
+                    f"L['__nested_frame_values'][{i}][{j}]": origin
+                    for i, frame in enumerate(frame_sources[:-1])
+                    for j, origin in enumerate(frame)
+                    if origin is not None
+                }
+                for name, origin in zip(args[2:], frame_sources[-1]):
+                    if origin is not None:
+                        meta.input_origins[f"L[{name!r}]"] = origin
             # A cellvar that is also a fast local (e.g. an argument captured by a
             # closure) shares one slot in CPython. It becomes a freevar below, so
             # on 3.13+ (where fix_vars maps LOAD_FAST etc. of a free name to its

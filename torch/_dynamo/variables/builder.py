@@ -129,6 +129,7 @@ from ..pgo import (
     InferStride,
     process_automatic_dynamic,
 )
+from ..resume_execution import ContinueExecutionCache
 from ..side_effects import SideEffects
 from ..source import (
     AttrProxySource,
@@ -3130,18 +3131,18 @@ class VariableBuilder:
                         f"{int_spec!r} (expected int, IntVar, or None)"
                     )
 
-            # Precedence, highest first: static-sources, dynamic-sources,
-            # unbacked-sources, dynamic-values.
-            if is_static_source(self.source.name):
+            origin = _resume_input_origin(self.tx, self.source)
+            policy = _source_list_policy(self.source.name, origin)
+            if policy is DimDynamic.STATIC:
                 log.debug("%s marked static via static-sources list", self.source.name)
                 self.install_guards(GuardBuilder.CONSTANT_MATCH)
                 return ConstantVariable.create(value=value, source=self.source)
-            elif is_dynamic_source(self.source.name):
+            elif policy is DimDynamic.DYNAMIC:
                 log.debug(
                     "%s marked dynamic via dynamic-sources list", self.source.name
                 )
                 return self.wrap_symint(value, dynamism=DimDynamic.DYNAMIC)
-            elif is_unbacked_source(self.source.name):
+            elif policy is DimDynamic.UNBACKED:
                 log.debug(
                     "%s marked unbacked via unbacked-sources list", self.source.name
                 )
@@ -4967,6 +4968,34 @@ def is_static_source(source_name: str, dim: int | None = None) -> bool:
     return True
 
 
+def _resume_input_origin(tx: "InstructionTranslatorBase", source: Source) -> str | None:
+    meta = ContinueExecutionCache.generated_code_metadata.get(tx.output.root_tx.f_code)
+    origin = meta.input_origin(source) if meta is not None else None
+    if origin is None or origin == source.name:
+        return None
+    if _match_source_list(get_dynamic_sources(), origin, None) is None:
+        return None
+    return origin
+
+
+def _source_list_policy(
+    name: str, origin: str | None, dim: int | None = None
+) -> DimDynamic | None:
+    if is_static_source(name, dim):
+        return DimDynamic.STATIC
+    if is_dynamic_source(name, dim):
+        return DimDynamic.DYNAMIC
+    if is_unbacked_source(name, dim):
+        return DimDynamic.UNBACKED
+    if origin is not None:
+        # The caller's static exceptions also override automatic promotion.
+        if is_static_source(origin, dim):
+            return DimDynamic.STATIC
+        if is_dynamic_source(origin, dim):
+            return DimDynamic.DYNAMIC
+    return None
+
+
 # Cache for the parsed `torch.compiler.config.dynamic_values` config.
 _DYNAMIC_VALUES: set[int] | None = None
 _DYNAMIC_VALUES_CONFIG_HASH: int | None = None
@@ -5101,6 +5130,7 @@ def _automatic_dynamic(
             shape_env_to_source_to_symbol_cache=shape_env_to_source_to_symbol_cache,
         )
 
+    origin = _resume_input_origin(tx, source)
     # Fast path: when the tensor must be static (and not in the dynamic-source
     # whitelist), short-circuit to a fully-STATIC StatefulSymbolicContext.
     # Important: this must run BEFORE record_automatic_dynamic so that PGO
@@ -5112,6 +5142,13 @@ def _automatic_dynamic(
         config._dynamic_shapes_spec is None
         and static_shapes
         and not is_dynamic_source(name)
+        and (
+            origin is None
+            or all(
+                _source_list_policy(name, origin, i) in (None, DimDynamic.STATIC)
+                for i in range(e.dim())
+            )
+        )
     ):
         return StatefulSymbolicContext(
             dynamic_sizes=[DimDynamic.STATIC] * e.dim(),
@@ -5221,10 +5258,9 @@ def _automatic_dynamic(
             config.automatic_dynamic_shapes and frame_state_entry.is_stride_dynamic(i)
         )
 
-        # Precedence, highest first: static-sources, dynamic-sources,
-        # unbacked-sources, dynamic-values.
+        policy = _source_list_policy(name, origin, i)
         unbacked_via_source = False
-        if is_static_source(name, i):
+        if policy is DimDynamic.STATIC:
             log.debug("%s dim %d marked static via static-sources list", name, i)
             marked_static = True
             automatic_dynamic_size = False
@@ -5234,10 +5270,10 @@ def _automatic_dynamic(
             # request wins. A hard mark_dynamic still takes precedence, matching
             # the precedence mark_static has.
             marked_weak_dynamic = False
-        elif is_dynamic_source(name, i):
+        elif policy is DimDynamic.DYNAMIC:
             log.debug("%s dim %d marked dynamic via dynamic-sources list", name, i)
             automatic_dynamic_size = True
-        elif is_unbacked_source(name, i):
+        elif policy is DimDynamic.UNBACKED:
             log.debug("%s dim %d marked unbacked via unbacked-sources list", name, i)
             unbacked_via_source = True
             automatic_dynamic_size = True
