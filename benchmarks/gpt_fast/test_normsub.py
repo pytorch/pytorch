@@ -1,8 +1,12 @@
 from copy import deepcopy
+from importlib.util import find_spec
+from io import BytesIO
+from unittest import mock, skipUnless
 
-from benchmark_normsub import quantize
+from benchmark_normsub import quantize, torchao_config
 from model import ModelArgs, RMSNorm, Transformer
-from normsub import apply_normsub, NormSubConfig
+from normsub import apply_normsub, calibrate_, NormSubConfig
+from normsub.ao import _Int4CalibrationLinear
 
 import torch
 from torch import nn
@@ -216,7 +220,115 @@ class TestNormSub(TestCase):
             apply_normsub(student.train(), teacher, [batch], one_step)
 
 
+@skipUnless(find_spec("torchao") is not None, "TorchAO is optional")
+class TestTorchAONormSub(TestCase):
+    def backend(self, bits, device):
+        if bits == 4 and device.startswith("cuda"):
+            if torch.cuda.get_device_capability(device)[0] < 8:
+                self.skipTest("INT4 tile packing requires SM80 or newer")
+        if bits == 4 and device == "cpu":
+            from torchao import dtypes
+            from torchao.quantization import Int4WeightOnlyConfig
+
+            if not hasattr(dtypes, "Int4CPULayout") or not hasattr(
+                Int4WeightOnlyConfig, "layout"
+            ):
+                self.skipTest("No TorchAO INT4 CPU layout")
+        return torchao_config(bits, torch.device(device).type, 32)
+
+    @parametrize("bits", [4, 8])
+    @parametrize("mode", ["pre", "post", "full"])
+    def test_pack_and_reload(self, device, bits, mode):
+        from torchao.quantization import quantize_
+
+        backend = self.backend(bits, device)
+        cfg = NormSubConfig(
+            mode=mode, pre_steps=2, post_steps=3, lr=0.01, quant_config=backend
+        )
+        model = tiny_model(device).bfloat16()
+        teacher = tiny_model(device).bfloat16()
+        expected = deepcopy(model)
+        quantize_(expected, backend)
+        old_teacher = deepcopy(teacher.state_dict())
+        rows = torch.randint(32, (6, 8), device=device).split(1)
+        batches = iter(rows)
+        with mock.patch("torchao.quantization.quantize_", wraps=quantize_) as ptq:
+            out = calibrate_(
+                model, cfg, batches, teacher=teacher, norm_types=(RMSNorm,)
+            )
+            self.assertEqual(ptq.call_count, 1 if mode == "post" else 2)
+        self.assertIs(out, model)
+        self.assertIs(next(batches), rows[{"pre": 2, "post": 3, "full": 5}[mode]])
+        self.assertEqual(teacher.state_dict(), old_teacher, rtol=0, atol=0)
+        self.assertNotEqual(out.norm.weight, expected.norm.weight, rtol=0, atol=0)
+        for name, layer in expected.named_modules():
+            if isinstance(layer, nn.Linear):
+                packed = out.get_submodule(name)
+                self.assertIs(type(packed), nn.Linear)
+                self.assertIs(type(packed.weight), type(layer.weight))
+                self.assertIsNot(type(packed.weight), nn.Parameter)
+                self.assertFalse(packed.weight.requires_grad)
+                probe = torch.randn(
+                    4, layer.in_features, dtype=torch.bfloat16, device=device
+                )
+                self.assertEqual(packed(probe), layer(probe), rtol=0, atol=0)
+
+        buf = BytesIO()
+        torch.save(out.state_dict(), buf)
+        buf.seek(0)
+        restored = tiny_model(device).requires_grad_(False)
+        restored.load_state_dict(
+            torch.load(buf, weights_only=True), strict=True, assign=True
+        )
+        with torch.no_grad():
+            self.assertEqual(restored(rows[-1]), out(rows[-1]), rtol=0, atol=0)
+
+    def test_int4_input_gradient(self, device):
+        from torchao.quantization import quantize_
+
+        layer = nn.Linear(32, 32, device=device, dtype=torch.bfloat16)
+        quantize_(layer, self.backend(4, device))
+        proxy = _Int4CalibrationLinear(layer)
+        x = torch.randn(
+            2, 6, 32, device=device, dtype=torch.bfloat16, requires_grad=True
+        )
+        grad = torch.randn_like(x)
+        self.assertEqual(proxy(x), layer(x), rtol=0, atol=0)
+        (dx,) = torch.autograd.grad(proxy(x), x, grad)
+        weight = F.linear(torch.eye(32, device=device, dtype=x.dtype), layer.weight).T
+        self.assertEqual(dx, grad @ weight)
+
+    def test_rollback_and_selection(self, device):
+        model = tiny_model(device)
+        teacher = deepcopy(model)
+        start = deepcopy(model.state_dict())
+        backend = self.backend(8, device)
+        cfg = NormSubConfig(mode="full", steps=1, quant_config=backend)
+        batch = torch.randint(32, (1, 8), device=device)
+        with self.assertRaisesRegex(ValueError, "Insufficient"):
+            calibrate_(model, cfg, [batch], teacher=teacher, norm_types=(RMSNorm,))
+        self.assertEqual(model.state_dict(), start, rtol=0, atol=0)
+        with (
+            self.assertRaisesRegex(RuntimeError, "did not pack"),
+            mock.patch("torchao.quantization.quantize_"),
+        ):
+            calibrate_(model, cfg, [batch], teacher=teacher, norm_types=(RMSNorm,))
+        model.output.weight = model.tok_embeddings.weight
+        with self.assertRaisesRegex(ValueError, "Shared weight"):
+            calibrate_(model, cfg, [batch], teacher=teacher, norm_types=(RMSNorm,))
+        calibrate_(
+            model,
+            cfg,
+            [batch, batch],
+            teacher=teacher,
+            norm_types=(RMSNorm,),
+            filter_fn=lambda mod, name: name != "output",
+        )
+        self.assertIs(model.output.weight, model.tok_embeddings.weight)
+
+
 instantiate_device_type_tests(TestNormSub, globals(), only_for=("cpu", "cuda"))
+instantiate_device_type_tests(TestTorchAONormSub, globals(), only_for=("cpu", "cuda"))
 
 if __name__ == "__main__":
     run_tests()

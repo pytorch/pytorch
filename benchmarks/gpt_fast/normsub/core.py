@@ -13,17 +13,24 @@ from torch.nn import functional as F
 
 @dataclass(frozen=True)
 class NormSubConfig:
-    """Optimizer settings per phase. Full consumes twice as many batches."""
+    """Calibration schedule. Explicit phase budgets override the steps shorthand."""
 
     mode: Literal["pre", "post", "full"] = "post"
     steps: int = 200
     lr: float = 5e-4
+    quant_config: object | None = None
+    pre_steps: int | None = None
+    post_steps: int | None = None
 
     def __post_init__(self):
         if self.mode not in ("pre", "post", "full"):
             raise ValueError(f"Unknown NormSub mode: {self.mode}")
-        if type(self.steps) is not int or self.steps < 1:
-            raise ValueError("steps must be a positive integer")
+        for name in ("steps", "pre_steps", "post_steps"):
+            value = getattr(self, name)
+            if name != "steps" and value is None:
+                continue
+            if type(value) is not int or value < 1:
+                raise ValueError(f"{name} must be a positive integer")
         if not math.isfinite(self.lr) or self.lr <= 0:
             raise ValueError("lr must be finite and positive")
 
@@ -49,6 +56,7 @@ def _fit(
     batches: Iterator[Tensor],
     config: NormSubConfig,
     norm_types: tuple[type[nn.Module], ...],
+    phase: Literal["pre", "post"],
 ) -> dict[str, Tensor]:
     if model.training or teacher.training:
         raise ValueError("Call eval() on both student and teacher before calibration")
@@ -60,7 +68,8 @@ def _fit(
     }
     frozen = {name: p.detach() for name, p in model.named_parameters()}
     optimizer = torch.optim.AdamW(master.values(), lr=config.lr, weight_decay=0.0)
-    for _ in range(config.steps):
+    steps = config.pre_steps if phase == "pre" else config.post_steps
+    for _ in range(steps or config.steps):
         tokens = next(batches, None)
         if tokens is None:
             raise ValueError("Insufficient calibration batches for the requested steps")
@@ -144,15 +153,18 @@ def apply_normsub(
     Post updates only the student's norm weights in place. Pre fits a proxy
     without mutating it, transfers its scales to a fresh copy of the teacher,
     and calls quantize on that copy. Full also runs Post on the returned model
-    with a new optimizer and the next config.steps batches.
+    with a new optimizer and the next batches. This low-level entry point
+    assumes the floating-point teacher is also the original PTQ source.
     """
     if torch.is_inference_mode_enabled():
         raise RuntimeError("Run calibration outside torch.inference_mode()")
+    if config.quant_config is not None:
+        raise ValueError("Use calibrate_ for a TorchAO quant_config")
     batches = iter(calibration_data)
     if config.mode in ("pre", "full"):
         if quantize is None:
             raise ValueError("Pre and Full require a quantize callback")
-        values = _fit(model, teacher, batches, config, norm_types)
+        values = _fit(model, teacher, batches, config, norm_types, "pre")
         original = deepcopy(teacher)
         _transfer(original, values, norm_types, teacher)
         model = quantize(original)
@@ -160,6 +172,6 @@ def apply_normsub(
         if model is teacher:
             raise ValueError("quantize must return an independent student")
     if config.mode in ("post", "full"):
-        values = _fit(model, teacher, batches, config, norm_types)
+        values = _fit(model, teacher, batches, config, norm_types, "post")
         _transfer(model, values, norm_types, teacher)
     return model

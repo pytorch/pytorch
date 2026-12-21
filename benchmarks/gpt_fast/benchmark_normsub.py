@@ -1,10 +1,12 @@
-"""Measure GPT-fast INT8 calibration time and held-out next-token CE and KL."""
+"""Measure weight-only calibration and held-out next-token CE and KL."""
 
 import argparse
 import time
+from copy import deepcopy
+from pathlib import Path
 
 from model import ModelArgs, RMSNorm, Transformer
-from normsub import apply_normsub, NormSubConfig
+from normsub import apply_normsub, calibrate_, NormSubConfig
 from quantize import WeightOnlyInt8Linear, WeightOnlyInt8QuantHandler
 
 import torch
@@ -26,6 +28,35 @@ def quantize(model: Transformer) -> Transformer:
     return student.eval()
 
 
+def torchao_config(bits, device, group_size):
+    from torchao.quantization import Int4WeightOnlyConfig, Int8WeightOnlyConfig
+
+    if bits == 8:
+        if hasattr(Int8WeightOnlyConfig, "version"):
+            return Int8WeightOnlyConfig(version=2, set_inductor_config=False)
+        return Int8WeightOnlyConfig()
+    if device == "cpu":
+        from torchao import dtypes
+
+        if not hasattr(dtypes, "Int4CPULayout") or not hasattr(
+            Int4WeightOnlyConfig, "layout"
+        ):
+            raise RuntimeError(
+                "This TorchAO build has no Int4CPULayout. For CPU INT4 use "
+                "torch 2.6 + torchao 0.9; no INT8 fallback."
+            )
+        return Int4WeightOnlyConfig(
+            group_size=group_size, layout=dtypes.Int4CPULayout()
+        )
+    if hasattr(Int4WeightOnlyConfig, "int4_packing_format"):
+        return Int4WeightOnlyConfig(
+            group_size=group_size,
+            int4_packing_format="tile_packed_to_4d",
+            set_inductor_config=False,
+        )
+    return Int4WeightOnlyConfig(group_size=group_size)
+
+
 @torch.no_grad()
 def evaluate(student, teacher, rows):
     ce = kl = 0.0
@@ -41,6 +72,16 @@ def evaluate(student, teacher, rows):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument(
+        "--backend", choices=("ao-int8", "ao-int4", "gpt-fast"), default="ao-int8"
+    )
+    parser.add_argument("--group-size", type=int, default=32)
+    parser.add_argument(
+        "--save", type=Path, help="New TorchAO state dict; verify reload"
+    )
+    parser.add_argument(
+        "--bf16", action="store_true", help="Use BF16 instead of source dtype"
+    )
     parser.add_argument("--mode", choices=("pre", "post", "full"), default="post")
     parser.add_argument("--steps", type=int, default=4, help="Updates per phase")
     parser.add_argument("--lr", type=float, default=5e-4)
@@ -53,8 +94,14 @@ def main():
     inputs = (args.checkpoint, args.model_name, args.tokens)
     if any(inputs) and not all(inputs):
         parser.error("Provide --checkpoint, --model-name and --tokens together")
-    if args.steps < 1 or args.eval_rows < 1:
-        parser.error("--steps and --eval-rows must be positive")
+    if args.steps < 1 or args.eval_rows < 1 or args.group_size < 1:
+        parser.error("Steps, evaluation rows and group size must be positive")
+    if args.device == "cuda" and not torch.cuda.is_available():
+        parser.error("No CUDA device available; refusing to fall back to CPU")
+    if args.device == "cuda" and args.backend == "ao-int4" and not args.bf16:
+        parser.error("Use --bf16 for the TorchAO CUDA INT4 benchmark")
+    if args.save and (args.save.exists() or args.backend == "gpt-fast"):
+        parser.error("--save requires a new file and a TorchAO backend")
 
     torch.manual_seed(0)
     updates = args.steps * (2 if args.mode == "full" else 1)
@@ -77,7 +124,8 @@ def main():
         tokens = torch.load(args.tokens, map_location="cpu", weights_only=True)
     else:
         print("Synthetic smoke test: random weights and tokens, not model quality.")
-        teacher = Transformer(tiny)
+        cfg = tiny
+        teacher = Transformer(cfg)
         # Keep evaluation fixed when comparing different calibration budgets.
         evaluation = torch.randint(tiny.vocab_size, (args.eval_rows, 32))
         train = torch.randint(tiny.vocab_size, (updates, 32))
@@ -95,17 +143,42 @@ def main():
     calibration = tokens[:updates].split(1)
     held_out = tokens[-args.eval_rows :]
     teacher = teacher.to(args.device).eval().requires_grad_(False)
-    student = quantize(teacher)
-    config = NormSubConfig(mode=args.mode, steps=args.steps, lr=args.lr)
-    before = evaluate(student, teacher, held_out)
+    if args.bf16:
+        teacher.bfloat16()
+    backend = None
+    if args.backend == "gpt-fast":
+        student = quantize(teacher)
+        before = evaluate(student, teacher, held_out)
+    else:
+        from torchao.quantization import quantize_
+
+        backend = torchao_config(
+            4 if args.backend == "ao-int4" else 8, args.device, args.group_size
+        )
+        baseline = deepcopy(teacher)
+        quantize_(baseline, backend)
+        before = evaluate(baseline, teacher, held_out)
+        del baseline
+        student = deepcopy(teacher)
+    config = NormSubConfig(
+        mode=args.mode, steps=args.steps, lr=args.lr, quant_config=backend
+    )
     if args.device == "cuda":
         torch.cuda.synchronize()
         torch.cuda.reset_peak_memory_stats()
         initial_bytes = torch.cuda.memory_allocated()
     start = time.perf_counter()
-    student = apply_normsub(
-        student, teacher, calibration, config, quantize=quantize, norm_types=(RMSNorm,)
-    )
+    if backend is None:
+        student = apply_normsub(
+            student,
+            teacher,
+            calibration,
+            config,
+            quantize=quantize,
+            norm_types=(RMSNorm,),
+        )
+    else:
+        calibrate_(student, config, calibration, teacher=teacher, norm_types=(RMSNorm,))
     if args.device == "cuda":
         torch.cuda.synchronize()
     elapsed = time.perf_counter() - start
@@ -116,9 +189,25 @@ def main():
             f"(+{(peak - initial_bytes) / 2**20:.2f} MiB over start)"
         )
     after = evaluate(student, teacher, held_out)
-    print(f"{args.mode} on {args.device}: {updates} updates in {elapsed:.3f}s")
+    print(
+        f"{args.backend} {args.mode} on {args.device}: {updates} updates in {elapsed:.3f}s"
+    )
     print(f"CE: {before[0]:.6f} -> {after[0]:.6f}")
     print(f"KL(teacher || student): {before[1]:.8f} -> {after[1]:.8f}")
+    if args.save:
+        with args.save.open("xb") as stream:
+            torch.save(student.state_dict(), stream)
+        with torch.no_grad():
+            reference = student(held_out[:1])
+            del student, teacher
+            with torch.device("meta"):
+                restored = Transformer(cfg).eval().requires_grad_(False)
+            state = torch.load(args.save, weights_only=True, map_location=args.device)
+            restored.load_state_dict(state, strict=True, assign=True)
+            torch.testing.assert_close(
+                restored(held_out[:1]), reference, rtol=0, atol=0
+            )
+        print(f"Packed reload PASS: {args.save.stat().st_size} bytes, first row exact")
 
 
 if __name__ == "__main__":
