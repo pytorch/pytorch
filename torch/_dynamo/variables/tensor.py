@@ -36,6 +36,7 @@ import torch.random
 from torch import sym_float, sym_int
 from torch._custom_class_base import CustomClassBase
 from torch._dynamo import compiled_autograd
+from torch._guards import ReconstructionStatus
 from torch._library.opaque_object import (
     is_opaque_constant_type,
     is_opaque_symbolic_type,
@@ -406,6 +407,13 @@ class TensorVariable(VariableTracker):
         "_is_name_set",
         *VariableTracker._nonvar_fields,
     }
+
+    def can_reconstruct(
+        self, codegen: "PyCodegen", *, visiting: set[int]
+    ) -> ReconstructionStatus:
+        if type(self) is TensorVariable and isinstance(self.proxy, torch.fx.Proxy):
+            return ReconstructionStatus.PROVEN
+        return ReconstructionStatus.UNKNOWN
 
     def reconstruct_pycode(self, codegen) -> str:
         if id(self.proxy) in codegen.graph_outputs:
@@ -1488,18 +1496,6 @@ class TensorVariable(VariableTracker):
             return VariableTracker.build(tx, self.dtype.is_complex)
         return None
 
-    def method_is_conj(
-        self, tx: "InstructionTranslatorBase"
-    ) -> ConstantVariable | None:
-        if (fake := self.proxy.node.meta.get("example_value")) is not None:
-            return VariableTracker.build(tx, fake.is_conj())
-        return None
-
-    def method_is_neg(self, tx: "InstructionTranslatorBase") -> ConstantVariable | None:
-        if (fake := self.proxy.node.meta.get("example_value")) is not None:
-            return VariableTracker.build(tx, fake.is_neg())
-        return None
-
     def method_is_contiguous(
         self,
         tx: "InstructionTranslatorBase",
@@ -2213,10 +2209,28 @@ class TensorVariable(VariableTracker):
         if value is not None and config.enable_dynamo_decompositions:
             from torch._inductor import inductor_prims
 
-            mul_var = _create_internal_torch_function(torch.mul)
             fma_var = _create_internal_torch_function(inductor_prims.fma)
-            product = mul_var.call_function(tx, [tensor1, tensor2], {})
-            result = fma_var.call_function(tx, [product, value, self], {})
+            constant = (
+                value.as_python_constant() if value.is_python_constant() else None
+            )
+            device = self.device if isinstance(self.device, torch.device) else None
+            if all(
+                t.is_tensor() and t.dtype is not None and t.dtype.is_floating_point
+                for t in (self, tensor1, tensor2)
+            ) and inductor_prims.addcmul_uses_single_fma(device, self.dtype, constant):
+                # Integer or bool inputs keep the mul path below: negating
+                # them before promotion would wrap, or raise for bool.
+                # Match ATen's single FMA directly, rather than hoping the
+                # backend contracts mul(tensor1, tensor2) into the FMA.
+                if constant == -1:
+                    tensor1 = _create_internal_torch_function(torch.neg).call_function(
+                        tx, [tensor1], {}
+                    )
+                result = fma_var.call_function(tx, [tensor1, tensor2, self], {})
+            else:
+                mul_var = _create_internal_torch_function(torch.mul)
+                product = mul_var.call_function(tx, [tensor1, tensor2], {})
+                result = fma_var.call_function(tx, [product, value, self], {})
             return self.call_method(tx, "copy_", [result], {})
         return None
 
@@ -2931,8 +2945,6 @@ class TensorVariable(VariableTracker):
         "is_floating_point": Method(method_is_floating_point),
         "is_inference": Method(method_is_inference),
         "is_complex": Method(method_is_complex),
-        "is_conj": Method(method_is_conj),
-        "is_neg": Method(method_is_neg),
         "is_pinned": Method(method_is_pinned),
         "is_contiguous": Method(method_is_contiguous),
         "type": Method(method_type),
@@ -3267,6 +3279,24 @@ class SymNodeVariable(VariableTracker):
         "sym_num",
         *VariableTracker._nonvar_fields,
     }
+
+    def can_reconstruct(
+        self, codegen: "PyCodegen", *, visiting: set[int]
+    ) -> ReconstructionStatus:
+        if type(self) is not SymNodeVariable or not isinstance(
+            self.proxy, torch.fx.Proxy
+        ):
+            return ReconstructionStatus.UNKNOWN
+        if (
+            codegen.graph_output_var is None
+            and not codegen.reconstruction_graph_outputs
+        ):
+            return ReconstructionStatus.UNKNOWN
+        return (
+            ReconstructionStatus.PROVEN
+            if type(self.sym_num) in (torch.SymInt, torch.SymBool)
+            else ReconstructionStatus.UNKNOWN
+        )
 
     def debug_repr(self) -> str:
         return repr(self.sym_num)

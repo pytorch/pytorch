@@ -19,6 +19,7 @@
 #include <torch/csrc/jit/serialization/pickle.h>
 #include <torch/csrc/stable/library.h>
 #include <torch/library.h>
+#include <algorithm>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
@@ -40,7 +41,6 @@
 #include <ATen/ops/_embedding_bag.h>
 #include <ATen/ops/_fft_c2c.h>
 #include <ATen/ops/_foreach_copy.h>
-#include <ATen/ops/_neg_view.h>
 #include <ATen/ops/_scaled_dot_product_efficient_attention.h>
 #include <ATen/ops/_scaled_dot_product_flash_attention.h>
 #include <ATen/ops/_scaled_mm.h>
@@ -570,7 +570,7 @@ AOTITorchError aoti_torch_create_tensor_from_blob_v2(
           opaque_metadata,
           opaque_metadata_size));
     } else {
-      aoti_torch_create_tensor_from_blob(
+      return aoti_torch_create_tensor_from_blob(
           data,
           ndim,
           sizes_ptr,
@@ -898,15 +898,6 @@ AOTITorchError aoti_torch_clone(AtenTensorHandle self, AtenTensorHandle* ret) {
   AOTI_TORCH_CONVERT_EXCEPTION_TO_ERROR_CODE({
     at::Tensor* self_tensor = tensor_handle_to_tensor_pointer(self);
     *ret = new_tensor_handle(self_tensor->clone());
-  });
-}
-
-AOTITorchError aoti_torch_neg_view(
-    AtenTensorHandle self,
-    AtenTensorHandle* ret) {
-  AOTI_TORCH_CONVERT_EXCEPTION_TO_ERROR_CODE({
-    *ret = new_tensor_handle(
-        at::_neg_view(*tensor_handle_to_tensor_pointer(self)));
   });
 }
 
@@ -1304,12 +1295,17 @@ void aoti_torch_save_tensor_handle(
       return;
     }
   }
+  std::string device_str = t->device().str();
+#ifdef _WIN32
+  // ':' is not allowed in a Windows file name.
+  std::replace(device_str.begin(), device_str.end(), ':', '_');
+#endif
   // Join as a path component: plain concatenation had no separator, so files
   // landed beside the created directory rather than inside it.
   std::string tensor_filepath_to_save =
       (tmp_folder /
        (std::string(launch_prefix) + "_" + kernel_name + "_" + tensor_name +
-        "_" + t->device().str() + ".pt"))
+        "_" + device_str + ".pt"))
           .string();
 
   auto bytes = torch::jit::pickle_save(c10::IValue(*t));
