@@ -1441,68 +1441,7 @@ class TestSortAndSelectDevice(SortTestHelpers, TestCase):
         finally:
             torch.set_num_threads(prev_num_threads)
 
-
-class TestSortAndSelectCPU(SortTestHelpers, TestCase):
-    hw_classification = HardwareClassification.CPU
-
-    # TODO: consolidate with test_sort_discontiguous once slowTest supports
-    # device/accelerator-level granularity.
-    @slowTest  # this test is slow on CPU, but not on CUDA
-    @dtypes(torch.float32)
-    def test_sort_discontiguous_slow(self, device, dtype):
-        self._test_sort_discontiguous(device, dtype)
-
-    def _check_sort_1d(self, orig, vals, idxs, descending, stable):
-        # Values/indices/ordering (NaN-tolerant); unsqueeze to a batch of 1.
-        self.assertIsOrdered(
-            "descending" if descending else "ascending",
-            orig.unsqueeze(0),
-            vals.unsqueeze(0),
-            idxs.unsqueeze(0),
-            "1d parallel",
-        )
-        # assertIsOrdered doesn't check NaN/zero sign fidelity against orig.
-        self.assertEqual(torch.signbit(vals), torch.signbit(orig[idxs]))
-
-        if not stable:
-            return
-        is_nan = vals.isnan()
-        # Equal elements (incl. -0.0/0.0 and NaN/NaN) must keep their order.
-        equal = (vals[:-1] == vals[1:]) | (is_nan[:-1] & is_nan[1:])
-        self.assertTrue(torch.all(idxs[:-1][equal] < idxs[1:][equal]))
-
-    @slowTest  # this test is slow on CPU
-    @dtypes(*all_types_and(torch.half, torch.bfloat16))
-    @parametrize("descending", [False, True])
-    @parametrize("stable", [False, True])
-    def test_sort_1d_parallel(self, device, dtype, descending, stable):
-        # Large enough that the kernel takes its parallel path.
-        size = 100000
-        if dtype.is_floating_point:
-            tensor = torch.randint(
-                low=-128, high=127, size=(size,), device=device, dtype=torch.int8
-            ).to(dtype)
-            # Values random data won't produce but the fast paths must handle.
-            specials = torch.tensor(
-                [nan, -nan, 0.0, -0.0, float("inf"), -float("inf")],
-                device=device,
-                dtype=dtype,
-            )
-            tensor[: len(specials)] = specials
-            tensor[size // 2 : size // 2 + len(specials)] = specials
-        else:
-            low = 0 if dtype == torch.uint8 else -128
-            tensor = torch.randint(
-                low=low, high=127, size=(size,), device=device, dtype=dtype
-            )
-
-        vals, idxs = torch.sort(tensor, descending=descending, stable=stable)
-        self._check_sort_1d(tensor, vals, idxs, descending, stable)
-
-    @parametrize("path", ["default", "sorting"])
-    def test_isin_dispatch(self, device, path):
-        self._check_isin_path(device, path)
-
+    @onlyAccelerator
     @dtypes(
         torch.uint8,
         torch.int8,
@@ -1655,6 +1594,68 @@ class TestSortAndSelectCPU(SortTestHelpers, TestCase):
                 atol=0,
                 rtol=0,
             )
+
+
+class TestSortAndSelectCPU(SortTestHelpers, TestCase):
+    hw_classification = HardwareClassification.CPU
+
+    # TODO: consolidate with test_sort_discontiguous once slowTest supports
+    # device/accelerator-level granularity.
+    @slowTest  # this test is slow on CPU, but not on CUDA
+    @dtypes(torch.float32)
+    def test_sort_discontiguous_slow(self, device, dtype):
+        self._test_sort_discontiguous(device, dtype)
+
+    def _check_sort_1d(self, orig, vals, idxs, descending, stable):
+        # Values/indices/ordering (NaN-tolerant); unsqueeze to a batch of 1.
+        self.assertIsOrdered(
+            "descending" if descending else "ascending",
+            orig.unsqueeze(0),
+            vals.unsqueeze(0),
+            idxs.unsqueeze(0),
+            "1d parallel",
+        )
+        # assertIsOrdered doesn't check NaN/zero sign fidelity against orig.
+        self.assertEqual(torch.signbit(vals), torch.signbit(orig[idxs]))
+
+        if not stable:
+            return
+        is_nan = vals.isnan()
+        # Equal elements (incl. -0.0/0.0 and NaN/NaN) must keep their order.
+        equal = (vals[:-1] == vals[1:]) | (is_nan[:-1] & is_nan[1:])
+        self.assertTrue(torch.all(idxs[:-1][equal] < idxs[1:][equal]))
+
+    @slowTest  # this test is slow on CPU
+    @dtypes(*all_types_and(torch.half, torch.bfloat16))
+    @parametrize("descending", [False, True])
+    @parametrize("stable", [False, True])
+    def test_sort_1d_parallel(self, device, dtype, descending, stable):
+        # Large enough that the kernel takes its parallel path.
+        size = 100000
+        if dtype.is_floating_point:
+            tensor = torch.randint(
+                low=-128, high=127, size=(size,), device=device, dtype=torch.int8
+            ).to(dtype)
+            # Values random data won't produce but the fast paths must handle.
+            specials = torch.tensor(
+                [nan, -nan, 0.0, -0.0, float("inf"), -float("inf")],
+                device=device,
+                dtype=dtype,
+            )
+            tensor[: len(specials)] = specials
+            tensor[size // 2 : size // 2 + len(specials)] = specials
+        else:
+            low = 0 if dtype == torch.uint8 else -128
+            tensor = torch.randint(
+                low=low, high=127, size=(size,), device=device, dtype=dtype
+            )
+
+        vals, idxs = torch.sort(tensor, descending=descending, stable=stable)
+        self._check_sort_1d(tensor, vals, idxs, descending, stable)
+
+    @parametrize("path", ["default", "sorting"])
+    def test_isin_dispatch(self, device, path):
+        self._check_isin_path(device, path)
 
 
 class TestSortAndSelectCUDA(SortTestHelpers, TestCase):
