@@ -22,7 +22,6 @@ from torch.testing._internal.common_device_type import (
     dtypes,
     instantiate_device_type_tests,
     onlyAccelerator,
-    skipXPUIf,
 )
 from torch.testing._internal.common_utils import (
     getRocmVersion,
@@ -45,6 +44,7 @@ from torch.testing._internal.common_utils import (
     TEST_WITH_TSAN,
     TestCase,
 )
+from torch.testing._internal.common_xpu import Xe2_Or_Later
 
 
 # load_tests from common_utils is used to automatically filter tests for
@@ -57,6 +57,12 @@ MAX_WAITING_TIME_IN_SECONDS = 30
 
 TEST_CUDA_IPC = (
     torch.cuda.is_available()
+    and sys.platform != "darwin"
+    and sys.platform != "win32"
+    and not IS_JETSON
+)
+TEST_XPU_IPC = (
+    Xe2_Or_Later
     and sys.platform != "darwin"
     and sys.platform != "win32"
     and not IS_JETSON
@@ -255,7 +261,7 @@ def queue_get_exception(device, inqueue, outqueue):
 def device_multiply_two(queue, ready, done):
     ready.set()
     with torch.Stream():
-        event, tensor = queue.get()
+        event, tensor = queue.get(timeout=30)
         event.wait()
         tensor.mul_(2)
         event.record()
@@ -578,17 +584,14 @@ class TestMultiprocessingDevice(_MultiprocessingTestMixin, TestCase):
             return mp
         return mp.get_context("spawn")
 
-    @skipXPUIf(True, "https://github.com/intel/torch-xpu-ops/issues/4000")
     def test_simple_sharing(self, device):
         ctx = self._get_ctx(device)
         self._test_sharing(ctx, device, torch.float)
 
-    @skipXPUIf(IS_WINDOWS, "https://github.com/intel/torch-xpu-ops/issues/4068")
     @dtypes(torch.float32, torch.int64)
     def test_empty_tensor_sharing(self, device, dtype):
         self._test_empty_tensor_sharing(dtype, torch.device(device))
 
-    @skipXPUIf(True, "https://github.com/intel/torch-xpu-ops/issues/4000")
     @unittest.skipIf(
         TEST_WITH_ASAN,
         "non-deterministically hangs with ASAN "
@@ -604,17 +607,14 @@ class TestMultiprocessingDevice(_MultiprocessingTestMixin, TestCase):
             )
             self._test_autograd_sharing(var, ctx)
 
-    @skipXPUIf(True, "https://github.com/intel/torch-xpu-ops/issues/4000")
     def test_parameter_sharing(self, device):
         ctx = self._get_ctx(device)
         param = Parameter(torch.arange(1.0, 26, device=device).view(5, 5))
         self._test_autograd_sharing(param, ctx, is_parameter=True)
 
-    @skipXPUIf(True, "https://github.com/intel/torch-xpu-ops/issues/5219")
     def test_integer_parameter_serialization(self, device):
         self._test_integer_parameter_serialization(device=device)
 
-    @skipXPUIf(True, "https://github.com/intel/torch-xpu-ops/issues/5219")
     # See https://github.com/pytorch/pytorch/issues/14997
     @unittest.skipIf(TEST_WITH_ASAN, "non-deterministically hangs with ASAN")
     def test_leaf_variable_sharing(self, device):
@@ -916,6 +916,8 @@ class TestMultiprocessingAccelerator(_MultiprocessingTestMixin, TestCase):
         super().setUp()
         if self.device_type == "cuda" and not TEST_CUDA_IPC:
             self.skipTest("CUDA IPC not available")
+        if self.device_type == "xpu" and not TEST_XPU_IPC:
+            self.skipTest("XPU IPC not available")
 
     def tearDown(self):
         if torch.accelerator.is_available():
@@ -1105,17 +1107,17 @@ class TestMultiprocessingAccelerator(_MultiprocessingTestMixin, TestCase):
                     mp.reductions._rebuild_device_tensor(
                         **dict(specs[0], storage_handle=bytes(wrong_handle))
                     )
-            if expandable and IS_LINUX and handle_type != 2:
-                # POSIX-fd handles are imported by duplicating the exporter's fds with
-                # pidfd_getfd, which sandboxed containers (e.g. the GB300 CI pods) may
-                # deny. Fabric handles never call it, and neither does the wrong-handle
-                # check above, so only the real import below is guarded. Probe by errno
-                # so only a denied syscall skips the test and a real import failure
-                # still fails. fd 0 exists in the child; EBADF would still mean the
-                # permission check passed.
-                err = pidfd_getfd_errno(proc.pid, 0)
-                if err in (errno.EPERM, errno.EACCES, errno.ENOSYS):
-                    self.skipTest(f"pidfd_getfd is denied here: {os.strerror(err)}")
+                if IS_LINUX and handle_type != 2:
+                    # POSIX-fd handles are imported by duplicating the exporter's fds with
+                    # pidfd_getfd, which sandboxed containers (e.g. the GB300 CI pods) may
+                    # deny. Fabric handles never call it, and neither does the wrong-handle
+                    # check above, so only the real import below is guarded. Probe by errno
+                    # so only a denied syscall skips the test and a real import failure
+                    # still fails. fd 0 exists in the child; EBADF would still mean the
+                    # permission check passed.
+                    err = pidfd_getfd_errno(proc.pid, 0)
+                    if err in (errno.EPERM, errno.EACCES, errno.ENOSYS):
+                        self.skipTest(f"pidfd_getfd is denied here: {os.strerror(err)}")
             for dev in range(2 if peer else 1):
                 start = 3 * dev
                 tensors.extend(
@@ -1162,20 +1164,27 @@ class TestMultiprocessingAccelerator(_MultiprocessingTestMixin, TestCase):
         p = ctx.Process(target=device_multiply_two, args=(queue, ready, done))
         p.start()
 
-        ready.wait()
-        with torch.Stream():
-            tensor = torch.tensor([1, 1, 1, 1], device=device, dtype=torch.float32)
-            # Use a sleep kernel to test events. Without the event, the
-            # multiply happens before the add.
-            event = event_cls(interprocess=True)
-            torch.get_device_module()._sleep(20000000)  # about 30 ms
-            tensor.add_(1)
-            event.record()
-            queue.put((event, tensor))
-            done.wait()  # must wait until subprocess records event
-            event.synchronize()
-            self.assertEqual(list(tensor), [4, 4, 4, 4])
-        p.join()
+        try:
+            self.assertTrue(ready.wait(timeout=30))
+            with torch.Stream():
+                tensor = torch.tensor([1, 1, 1, 1], device=device, dtype=torch.float32)
+                # Use a sleep kernel to test events. Without the event, the
+                # multiply happens before the add.
+                event = event_cls(interprocess=True)
+                torch.get_device_module()._sleep(20000000)  # spin for about 30 ms
+                tensor.add_(1)
+                event.record()
+                queue.put((event, tensor))
+                # must wait until subprocess records event
+                self.assertTrue(done.wait(timeout=60))
+                event.synchronize()
+                self.assertEqual(list(tensor), [4, 4, 4, 4])
+        finally:
+            p.join(30)
+            if p.is_alive():
+                p.kill()
+                p.join()
+        self.assertEqual(p.exitcode, 0)
 
     @parametrize(
         "event_cls",
@@ -1333,7 +1342,7 @@ class TestMultiprocessingAccelerator(_MultiprocessingTestMixin, TestCase):
 
 
 instantiate_device_type_tests(
-    TestMultiprocessingAccelerator, globals(), except_for="cpu"
+    TestMultiprocessingAccelerator, globals(), except_for="cpu", allow_xpu=True
 )
 
 
