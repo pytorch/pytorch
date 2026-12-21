@@ -20,7 +20,7 @@ from torch._dynamo.eval_frame import _debug_get_cache_entry_list
 from torch._dynamo.testing import CompileCounterWithBackend, make_test_cls_with_patches
 from torch._dynamo.utils import counters
 from torch._functorch._aot_autograd.autograd_cache import AOTAutogradCache
-from torch._inductor import config, metrics
+from torch._inductor import config, ir, metrics
 from torch._inductor.choices import InductorChoices
 from torch._inductor.codegen.wrapper import PythonWrapperCodegen
 from torch._inductor.graph import GraphLowering
@@ -29,6 +29,7 @@ from torch._inductor.test_case import TestCase
 from torch._inductor.utils import run_and_get_code
 from torch._inductor.virtualized import V
 from torch.fx.experimental.sym_node import magic_methods, method_to_operator
+from torch.fx.experimental.symbolic_shapes import SymTypes
 from torch.testing import FileCheck
 from torch.testing._internal.common_cuda import IS_SM89
 from torch.testing._internal.common_device_type import (
@@ -2416,14 +2417,23 @@ else:
     def _check_symint_lowering(self, fn, make_inputs):
         lowering = torch._inductor.lowering
         spy = unittest.mock.Mock(wraps=lowering.transform_args)
+        pointwise_spy = unittest.mock.Mock(wraps=ir.Pointwise.create)
         cfn = torch.compile(fn, dynamic=True, fullgraph=True)
         with (
             unittest.mock.patch.object(lowering, "transform_args", spy),
+            unittest.mock.patch.object(ir.Pointwise, "create", pointwise_spy),
             _assert_lowerings_add_no_guards(),
         ):
             for n in (7, 4):
                 inputs = make_inputs(n)
                 self.assertEqual(cfn(*inputs), fn(*inputs))
+
+        for call in pointwise_spy.call_args_list:
+            for cell in call.kwargs["inner_fn"].__closure__ or ():
+                val = cell.cell_contents
+                captured = val.values() if isinstance(val, dict) else [val]
+                for v in captured:
+                    self.assertNotIsInstance(v, SymTypes)
 
         return spy.call_args_list
 

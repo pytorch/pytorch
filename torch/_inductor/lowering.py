@@ -831,6 +831,7 @@ def promote_constants(
 
 def _add_with_alpha_fma(a, b, alpha):
     """Compute a + alpha * b using FMA for CUDA floating-point precision."""
+    alpha = _sym_to_expr(alpha)
     dtype = get_promoted_dtype(
         a,
         b,
@@ -847,8 +848,8 @@ def _add_with_alpha_fma(a, b, alpha):
     def inner_fn(idx):
         a_val = a_loader(idx)
         b_val = b_loader(idx)
-        if isinstance(alpha, (sympy.Basic, *SymTypes)):
-            alpha_expr = ops.index_expr(_sym_to_expr(alpha), dtype)
+        if isinstance(alpha, sympy.Basic):
+            alpha_expr = ops.index_expr(alpha, dtype)
         else:
             alpha_expr = ops.constant(alpha, dtype)
         out = ops.fma(b_val, alpha_expr, a_val)
@@ -970,7 +971,7 @@ def make_pointwise(
         original_inputs = inputs
         scalar_inputs = (
             {
-                index: inp
+                index: _sym_to_expr(inp)
                 for index, inp in enumerate(inputs)
                 if isinstance(inp, (int, float, sympy.Basic, *SymTypes))
             }
@@ -1065,10 +1066,10 @@ def make_pointwise(
                         # Eager converts these arithmetic scalars directly to FP32.
                         # Bypass the promoted loader and tensor input-rounding casts.
                         scalar = scalar_inputs[inp_index]
-                        if isinstance(scalar, (int, float)):
-                            out = ops.constant(scalar, torch.float32)
+                        if isinstance(scalar, sympy.Basic):
+                            out = ops.index_expr(scalar, torch.float32)
                         else:
-                            out = ops.index_expr(_sym_to_expr(scalar), torch.float32)
+                            out = ops.constant(scalar, torch.float32)
                     else:
                         out = load(index)
                         if emulate_precision_casts and inp_dtype in low_pr_fp:
