@@ -634,7 +634,9 @@ class ComboKernelTests(TestCase):
             _, code = run_and_get_code(torch.compile(fn), *inps)
 
         source = "\n".join(code)
-        aoti_sdpa = "AOTI_TORCH_ERROR_CODE_CHECK(aoti_torch_cuda__scaled_dot_product_"
+        aoti_sdpa = (
+            f"AOTI_TORCH_ERROR_CODE_CHECK(aoti_torch_{GPU_TYPE}__scaled_dot_product_"
+        )
         events = []
         for line in source.splitlines():
             line = line.lstrip()

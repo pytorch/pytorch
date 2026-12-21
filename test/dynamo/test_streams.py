@@ -26,7 +26,10 @@ from torch._dynamo.graph_bytecode_inputs import (
 from torch._dynamo.testing import extract_graph, remove_trailing_space
 from torch._dynamo.variables.torch import TorchInGraphFunctionVariable
 from torch._dynamo.variables.user_defined import UserDefinedClassVariable
-from torch.testing._internal.common_device_type import instantiate_device_type_tests
+from torch.testing._internal.common_device_type import (
+    instantiate_device_type_tests,
+    onlyOn,
+)
 from torch.testing._internal.common_utils import (
     instantiate_parametrized_tests,
     IS_LINUX,
@@ -34,9 +37,7 @@ from torch.testing._internal.common_utils import (
     IS_WINDOWS,
     parametrize,
     requires_accelerator,
-    requires_cuda,
     requires_multigpu,
-    requires_xpu,
     TEST_WITH_ROCM,
 )
 
@@ -4084,19 +4085,12 @@ class <lambda>(torch.nn.Module):
         self.assertIs(add.args[0].args[0], wait_ctrl[0])
         graph.lint()
 
-
-instantiate_device_type_tests(
-    TestStreams, globals(), allow_xpu=True, except_for=("cpu",)
-)
-
-
-@requires_cuda
-class TestStreamsCUDASpecific(torch._dynamo.test_case.TestCase):
-    def test_dynamo_registry_no_dangling_weakref(self):
+    @onlyOn(["cuda", "xpu"])
+    def test_dynamo_registry_no_dangling_weakref(self, device):
         """Natural repro of the original UAF pattern.
 
         `torch.compile(fn, backend="eager")` with `fn` referencing
-        `torch.cuda.current_stream()` causes dynamo to register a
+        `device_module.current_stream()` causes dynamo to register a
         weakref to the captured stream in
         `index_to_external_object_weakref` (via
         `store_user_object_weakrefs`, which does NOT pin via
@@ -4110,12 +4104,14 @@ class TestStreamsCUDASpecific(torch._dynamo.test_case.TestCase):
         registry at interpreter finalization, dereferencing that
         dangling pointer to clear the weakref hits a use-after-free.
         """
+        device_module = torch.get_device_module(device)
+        attr = "cuda_stream" if self.device_type == "cuda" else "sycl_queue"
         reset_user_object_tracking()
 
         def fn(x):
-            return torch.cuda.current_stream().cuda_stream
+            return getattr(device_module.current_stream(), attr)
 
-        x = torch.zeros(1, device="cuda")
+        x = torch.zeros(1, device=device)
         compiled = torch.compile(fn, backend="eager", fullgraph=True)
         compiled(x)
         del compiled
@@ -4135,45 +4131,52 @@ class TestStreamsCUDASpecific(torch._dynamo.test_case.TestCase):
             "clear it, otherwise the registry retains a dangling pointer",
         )
 
-    def test_get_current_stream_return(self):
+    def test_get_current_stream_return(self, device):
+        device_module = torch.get_device_module(device)
+
         def fn(x, s):
             with s:
-                s0 = torch.cuda.current_stream()
+                s0 = device_module.current_stream()
             return x, s0
 
-        s_inp = torch.Stream(device="cuda")
-        inp = (torch.ones(2, 2, device="cuda") + 1, s_inp)
+        s_inp = torch.Stream(device=device)
+        inp = (torch.ones(2, 2, device=device) + 1, s_inp)
         fn_opt = torch.compile(fn, fullgraph=True)  # noqa: UNSPECIFIED_BACKEND
         _, s0 = fn_opt(*inp)
         _, s1 = fn_opt(*inp)
         self.assertEqual(s_inp, s0)
         self.assertEqual(s0, s1)
 
-    def test_cuda_current_stream_attrs(self):
-        """Verify that torch.cuda.current_stream() attributes are accessible
-        under torch.compile and match eager behavior."""
+    @onlyOn(["cuda", "xpu"])
+    def test_current_stream_attrs(self, device):
+        r"""Verify that the compiled current stream handle matches eager."""
+        device_module = torch.get_device_module(device)
+        attr = "cuda_stream" if self.device_type == "cuda" else "sycl_queue"
 
-        def fn_cuda_stream(x):
-            return torch.cuda.current_stream().cuda_stream
+        def fn(x):
+            return getattr(device_module.current_stream(), attr)
 
-        x = torch.zeros(1, device="cuda")
-        compiled = torch.compile(fn_cuda_stream, backend="eager", fullgraph=True)
-        self.assertEqual(compiled(x), fn_cuda_stream(x))
+        x = torch.zeros(1, device=device)
+        compiled = torch.compile(fn, backend="eager", fullgraph=True)
+        self.assertEqual(compiled(x), fn(x))
 
     @requires_multigpu
-    def test_cuda_current_stream_other_device(self):
+    def test_current_stream_other_device(self, device):
+        device_module = torch.get_device_module(device)
+        self.enterContext(torch.accelerator.device_index(0))
+
         def fn(x):
-            return torch.cuda.current_stream(1)
+            return device_module.current_stream(1)
 
         def key(s):
             return s.device_index, s.stream_id
 
-        x = torch.zeros(1, device="cuda:0")
+        x = torch.zeros(1, device=torch.device(self.device_type, 0))
         counter = torch._dynamo.testing.CompileCounter()
         compiled = torch.compile(fn, backend=counter, fullgraph=True)
         self.assertEqual(key(compiled(x)), key(fn(x)))
-        s = torch.cuda.Stream(device=1)
-        with torch.cuda.stream(s):
+        s = torch.Stream(device=torch.device(self.device_type, 1))
+        with s:
             self.assertEqual(key(compiled(x)), key(s))
         self.assertEqual(counter.frame_count, 1, "stream switch must not recompile")
 
@@ -4188,8 +4191,8 @@ class TestStreamsCUDASpecific(torch._dynamo.test_case.TestCase):
             return gm.forward
 
         def fn_sync(x):
-            torch.cuda.current_stream(1).synchronize()
-            torch.cuda.current_stream().synchronize()
+            device_module.current_stream(1).synchronize()
+            device_module.current_stream().synchronize()
             return x + 1
 
         torch.compile(fn_sync, backend=backend, fullgraph=True)(x)
@@ -4198,20 +4201,21 @@ class TestStreamsCUDASpecific(torch._dynamo.test_case.TestCase):
         self.assertEqual(idxs[1], CURRENT_STREAM_INDEX)
 
     @requires_multigpu
-    def test_cuda_current_stream_queries_distinct_objects(self):
-        """Separate current_stream(1) queries return distinct objects, as in eager."""
+    def test_current_stream_queries_distinct_objects(self, device):
+        r"""Queries on another device return distinct stream objects, as in eager."""
+        device_module = torch.get_device_module(device)
 
         def fn(x, side):
-            a = torch.cuda.current_stream(1)
-            with torch.cuda.stream(side):
-                b = torch.cuda.current_stream(1)
+            a = device_module.current_stream(1)
+            with side:
+                b = device_module.current_stream(1)
             return x + 1, a is b, a == b, a, b
 
         counter = torch._dynamo.testing.CompileCounter()
         compiled = torch.compile(fn, backend=counter, fullgraph=True)
-        with torch.cuda.device(0):
-            side = torch.cuda.Stream(device=0)
-            x = torch.zeros(1, device="cuda:0")
+        with torch.accelerator.device_index(0):
+            side = torch.Stream(device=torch.device(self.device_type, 0))
+            x = torch.zeros(1, device=side.device)
             result = compiled(x, side)
         eager = fn(x, side)
         self.assertEqual(result[0], eager[0])
@@ -4219,25 +4223,30 @@ class TestStreamsCUDASpecific(torch._dynamo.test_case.TestCase):
         self.assertTrue(result[2])
         self.assertIsNot(result[3], result[4])
         # Compare by (device_index, stream_id): the compiled side rebuilds
-        # streams as plain torch.Stream, which torch.cuda.Stream == rejects.
+        # streams as plain torch.Stream, which CUDA and XPU streams reject in __eq__.
         for got, exp in zip(result[3:], eager[3:]):
             self.assertEqual(
                 (got.device_index, got.stream_id), (exp.device_index, exp.stream_id)
             )
 
-    def test_cuda_current_stream_no_index_inside_stream_context(self):
+    def test_current_stream_no_index_inside_stream_context(self, device):
         """An indexless device argument means the current stream of the
         tracked device: inside a stream context entered in the compiled
         function, that is the context's stream."""
 
-        def fn(x, s, arg):
-            with torch.cuda.stream(s):
-                return torch.cuda.current_stream(arg), x + 1
+        device_module = torch.get_device_module(device)
 
-        s = torch.cuda.Stream()
-        x = torch.zeros(2, device="cuda")
+        def fn(x, s, arg):
+            with s:
+                return device_module.current_stream(arg), x + 1
+
+        s = torch.Stream(device=device)
+        x = torch.zeros(2, device=device)
         compiled = torch.compile(fn, backend="eager", fullgraph=True)
-        for name, arg in (("str", "cuda"), ("torch.device", torch.device("cuda"))):
+        for name, arg in (
+            ("str", self.device_type),
+            ("torch.device", torch.device(self.device_type)),
+        ):
             with self.subTest(form=name):
                 got = compiled(x, s, arg)[0]
                 self.assertEqual(
@@ -4245,134 +4254,55 @@ class TestStreamsCUDASpecific(torch._dynamo.test_case.TestCase):
                     (s.device_index, s.stream_id),
                 )
 
-    def test_cuda_current_stream_with_entered_stream(self):
-        """Verify that torch.cuda.current_stream().cuda_stream returns the
-        correct value when inside a stream context for a user-created stream."""
+    @onlyOn(["cuda", "xpu"])
+    def test_current_stream_handle_with_entered_stream(self, device):
+        r"""Check the current stream handle inside a user-created stream context."""
+        device_module = torch.get_device_module(device)
+        attr = "cuda_stream" if self.device_type == "cuda" else "sycl_queue"
 
         def fn(x, s):
             with s:
-                return torch.cuda.current_stream().cuda_stream
+                return getattr(device_module.current_stream(), attr)
 
-        s = torch.cuda.Stream()
-        x = torch.zeros(1, device="cuda")
+        s = torch.Stream(device=device)
+        x = torch.zeros(1, device=device)
         compiled = torch.compile(fn, backend="eager", fullgraph=True)
         self.assertEqual(compiled(x, s), fn(x, s))
 
-    def test_stream_pointer_extraction_edge_cases(self):
+    @onlyOn(["cuda", "xpu"])
+    def test_stream_pointer_extraction_edge_cases(self, device):
+        device_module = torch.get_device_module(device)
+        attr = "cuda_stream" if self.device_type == "cuda" else "sycl_queue"
+
         def get_ptrs(stream_a, stream_b, default_stream):
             return (
-                stream_a.cuda_stream,
-                stream_b.cuda_stream,
-                default_stream.cuda_stream,
+                getattr(stream_a, attr),
+                getattr(stream_b, attr),
+                getattr(default_stream, attr),
             )
 
-        s1, s2 = torch.cuda.Stream(), torch.cuda.Stream()
-        default_s = torch.cuda.default_stream()
-        expected_s1, expected_s2 = s1.cuda_stream, s2.cuda_stream
+        s1 = device_module.Stream(device=device)
+        s2 = device_module.Stream(device=device)
+        default_s = device_module.current_stream(device)
+        expected_s1, expected_s2 = getattr(s1, attr), getattr(s2, attr)
 
         self.assertNotEqual(expected_s1, expected_s2)
         self.assertGreater(expected_s1, 1000)
 
         opt_get_ptrs = torch.compile(get_ptrs, backend="inductor")
 
-        s3 = torch.cuda.Stream()
-        with torch.cuda.stream(s3):
+        s3 = torch.Stream(device=device)
+        with s3:
             actual_s1, actual_s2, actual_default = opt_get_ptrs(s1, s2, default_s)
 
         self.assertEqual(actual_s1, expected_s1)
         self.assertEqual(actual_s2, expected_s2)
-        self.assertEqual(actual_default, default_s.cuda_stream)
+        self.assertEqual(actual_default, getattr(default_s, attr))
 
 
-@requires_xpu
-class TestStreamsXPUSpecific(torch._dynamo.test_case.TestCase):
-    def test_dynamo_registry_no_dangling_weakref(self):
-        reset_user_object_tracking()
-
-        def fn(x):
-            return torch.xpu.current_stream().sycl_queue
-
-        x = torch.zeros(1, device="xpu")
-        compiled = torch.compile(fn, backend="eager", fullgraph=True)
-        compiled(x)
-        del compiled
-        gc.collect()
-
-        self.assertGreaterEqual(
-            len(index_to_external_object_weakref),
-            CURRENT_STREAM_INDEX,
-            "torch.compile of a function referencing current_stream() must "
-            "register a weakref under CURRENT_STREAM_INDEX",
-        )
-
-        self.assertIsNone(
-            index_to_external_object_weakref[CURRENT_STREAM_INDEX](),
-            "dynamo registry holds a weakref to a Stream wrapper that has "
-            "been freed; tp_dealloc must call PyObject_ClearWeakRefs to "
-            "clear it, otherwise the registry retains a dangling pointer",
-        )
-
-    def test_get_current_stream_return(self):
-        def fn(x, s):
-            with s:
-                s0 = torch.xpu.current_stream()
-            return x, s0
-
-        s_inp = torch.Stream(device="xpu")
-        inp = (torch.ones(2, 2, device="xpu") + 1, s_inp)
-        fn_opt = torch.compile(fn, fullgraph=True)  # noqa: UNSPECIFIED_BACKEND
-        _, s0 = fn_opt(*inp)
-        _, s1 = fn_opt(*inp)
-        self.assertEqual(s_inp, s0)
-        self.assertEqual(s0, s1)
-
-    def test_xpu_current_stream_attrs(self):
-        """Verify that torch.xpu.current_stream() attributes are accessible
-        under torch.compile and match eager behavior."""
-
-        def fn_xpu_stream(x):
-            return torch.xpu.current_stream().sycl_queue
-
-        x = torch.zeros(1, device="xpu")
-        compiled = torch.compile(fn_xpu_stream, backend="eager", fullgraph=True)
-        self.assertEqual(compiled(x), fn_xpu_stream(x))
-
-    def test_xpu_current_stream_with_entered_stream(self):
-        """Verify that torch.xpu.current_stream().sycl_queue returns the
-        correct value when inside a stream context for a user-created stream."""
-
-        def fn(x, s):
-            with s:
-                return torch.xpu.current_stream().sycl_queue
-
-        s = torch.xpu.Stream()
-        x = torch.zeros(1, device="xpu")
-        compiled = torch.compile(fn, backend="eager", fullgraph=True)
-        self.assertEqual(compiled(x, s), fn(x, s))
-
-    def test_stream_pointer_extraction_edge_cases(self):
-        def get_ptrs(stream_a, stream_b, default_stream):
-            return (
-                stream_a.sycl_queue,
-                stream_b.sycl_queue,
-                default_stream.sycl_queue,
-            )
-
-        s1, s2 = torch.xpu.Stream(), torch.xpu.Stream()
-        default_s = torch.xpu.current_stream()
-        expected_s1, expected_s2 = s1.sycl_queue, s2.sycl_queue
-
-        self.assertNotEqual(expected_s1, expected_s2)
-
-        opt_get_ptrs = torch.compile(get_ptrs, backend="inductor")
-
-        s3 = torch.xpu.Stream()
-        with torch.xpu.stream(s3):
-            actual_s1, actual_s2, actual_default = opt_get_ptrs(s1, s2, default_s)
-
-        self.assertEqual(actual_s1, expected_s1)
-        self.assertEqual(actual_s2, expected_s2)
-        self.assertEqual(actual_default, default_s.sycl_queue)
+instantiate_device_type_tests(
+    TestStreams, globals(), allow_xpu=True, except_for=("cpu",)
+)
 
 
 def _accelerator_has_stream_api() -> bool:
