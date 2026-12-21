@@ -791,7 +791,13 @@ def copy_fwd_metadata_to_bw_nodes(fx_g: torch.fx.GraphModule) -> None:
 
     This function supports matching forward and backward nodes across different
     subgraphs (e.g., in recursive submodules from HOPs), enabling backward nodes
-    in any submodule to match forward nodes in any submodule.
+    in any submodule to match forward nodes in any submodule. seq_nr is not unique
+    across subgraphs: nodes of a HOP's forward subgraph (e.g. cond/while_loop/map/
+    switch forward branches) share the HOP node's seq_nr, and the first forward
+    node seen for a seq_nr wins, root graph first. What matters is that the
+    seq_nr of backward-subgraph nodes does not collide with that of unrelated
+    forward nodes, so HOP backward subgraphs must keep their seq_nr when
+    re-traced (see `fx_traceback._preserve_node_seq_nr`).
     """
 
     # Build a global mapping of seq_nr to forward nodes across all subgraphs
@@ -863,7 +869,7 @@ def contain_metadata_mutation_ops(module: torch.fx.GraphModule) -> bool:
     return False
 
 
-_GRAPHSAFE_RNG_DEVICE_TYPES: set[str] = {"cuda"}
+_GRAPHSAFE_RNG_DEVICE_TYPES: set[str] = {"cuda", "xpu"}
 
 
 def register_graphsafe_rng_device_type(device_type: str) -> None:
