@@ -21,6 +21,10 @@ inputs:
   HF_TOKEN:
     description: Hugging Face token to also push the image to cr.hf.co (experimental)
     required: false
+  ecr-registry:
+    description: ECR registry host for ciflow/docker pushes
+    required: false
+    default: 308535385114.dkr.ecr.us-east-1.amazonaws.com
 
 runs:
   using: composite
@@ -57,6 +61,7 @@ runs:
         DOCKER_IMAGE_NAME: ${{ inputs.docker-image-name }}
         DOCKER_IMAGE_PREFIX: ${{ inputs.custom-tag-prefix }}
         DOCKER_BUILD_DIR: ${{ inputs.docker-build-dir }}
+        ECR_REGISTRY: ${{ inputs.ecr-registry }}
       shell: bash
       run: |
         set -euxo pipefail
@@ -67,7 +72,7 @@ runs:
 
         # ciflow/docker -> ECR content-addressed tag (<variant>-<.ci/docker hash>); else Docker Hub branch/commit/hash tags (+ floating from main)
         if [[ "${GITHUB_REF:-}" == refs/tags/ciflow/docker/* ]]; then
-          PREFIX="308535385114.dkr.ecr.us-east-1.amazonaws.com/pytorch/${DOCKER_IMAGE_NAME}:${DOCKER_IMAGE_PREFIX}"
+          PREFIX="${ECR_REGISTRY}/pytorch/${DOCKER_IMAGE_NAME}:${DOCKER_IMAGE_PREFIX}"
           TAGS=(-t "${PREFIX}-${CI_FOLDER_SHA}")
         else
           PREFIX="docker.io/pytorch/${DOCKER_IMAGE_NAME}:${DOCKER_IMAGE_PREFIX}"
