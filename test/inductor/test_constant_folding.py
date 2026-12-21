@@ -484,6 +484,36 @@ class TestFoldConstructorSubgraphsTriton(TestCase):
         self.assertEqual(num_folded(), 2)
         self.assertEqual(counters["inductor"]["cudagraph_skips"], 0)
 
+    def test_non_blocking_d2h_sync(self):
+        # Folding a non-blocking D2H copy must sync before copying on CPU.
+        def fn():
+            return (
+                torch.arange(16, device="cuda").cumsum(0).to("cpu", non_blocking=True)
+            )
+
+        compiled = torch.compile(fn)
+        expected = torch.arange(16).cumsum(0)
+        self.assertEqual(compiled(), expected, atol=0, rtol=0)
+        self.assertEqual(compiled(), expected, atol=0, rtol=0)
+
+    def test_set_does_not_alias_folded_constant(self):
+        # `inpt.set_(folded_const)` must receive a clone so later writes to
+        # `inpt` never corrupt the folded module constant.
+        def fn(x):
+            c = torch.arange(16, device=x.device).cumsum(0)
+            x.set_(c)
+            return x
+
+        compiled = torch.compile(fn)
+        expected = torch.arange(16, device="cuda").cumsum(0)
+        x1 = torch.empty(0, dtype=torch.int64, device="cuda")
+        compiled(x1)
+        self.assertEqual(x1, expected, atol=0, rtol=0)
+        x1.fill_(-1)
+        x2 = torch.empty(0, dtype=torch.int64, device="cuda")
+        compiled(x2)
+        self.assertEqual(x2, expected, atol=0, rtol=0)
+
 
 if __name__ == "__main__":
     run_tests()

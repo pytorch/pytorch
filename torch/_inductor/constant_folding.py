@@ -773,6 +773,7 @@ def fold_constructor_subgraphs(gm: torch.fx.GraphModule, *, max_bytes: int) -> b
         torch.inference_mode(False),
         torch.no_grad(),
     ):
+        used_accel_devices: OrderedSet[torch.device] = OrderedSet()
         for node in graph.nodes:
             if node not in subgraph_nodes:
                 continue
@@ -783,7 +784,10 @@ def fold_constructor_subgraphs(gm: torch.fx.GraphModule, *, max_bytes: int) -> b
                     (node.args, node.kwargs), values.__getitem__
                 )
                 try:
-                    values[node] = node.target(*args, **kwargs)  # type: ignore[operator]
+                    result = node.target(*args, **kwargs)  # type: ignore[operator]
+                    values[node] = result
+                    if isinstance(result, torch.Tensor) and result.device.type != "cpu":
+                        used_accel_devices.add(result.device)
                 except (RuntimeError, IndexError, ValueError) as error:
                     # E.g. eager has no kernel for this dtype, or no deterministic one, or an
                     # index is out of bounds. The compiled code then runs the op, as it would
@@ -795,6 +799,14 @@ def fold_constructor_subgraphs(gm: torch.fx.GraphModule, *, max_bytes: int) -> b
                 uses_left[input_node] -= 1
                 if uses_left[input_node] == 0 and input_node not in to_materialize:
                     values.pop(input_node, None)
+
+        # Complete any async accelerator ops or non-blocking D2H transfers before
+        # copying into standalone constants.
+        accel = torch.accelerator.current_accelerator()
+        if accel is not None:
+            for dev in used_accel_devices:
+                if dev.type == accel.type:
+                    torch.accelerator.synchronize(dev)
 
         for node in to_materialize:
             if node not in values:
@@ -822,6 +834,15 @@ def fold_constructor_subgraphs(gm: torch.fx.GraphModule, *, max_bytes: int) -> b
                 pin_memory=fake.is_pinned(),
             )
             constants[node] = aten.copy_.default(constant, value)
+            if constant.device.type != "cpu":
+                used_accel_devices.add(constant.device)
+
+        # Ensure accelerator constants materialized on a side stream are visible to
+        # any runtime stream.
+        if accel is not None:
+            for dev in used_accel_devices:
+                if dev.type == accel.type:
+                    torch.accelerator.synchronize(dev)
 
     # Swap in the constants, then erase the subgraphs they replace.
     # TODO: Inductor inlines small folded constants as literals, splitting 3D RoPE from 1
@@ -1020,9 +1041,14 @@ def _aliases_reach_output(
             if user in visited:
                 continue
 
+            # A mutable op (e.g. `inpt.set_(constant)`) can attach `current`'s
+            # storage to an input or external tensor without `alias_info` on `source`.
+            target = user.target
+            if isinstance(target, torch._ops.OpOverload) and target._schema.is_mutable:
+                return True
+
             # An item of an alias, a HOP that may pass through or alias operands,
             # or an OpOverload whose schema or tags allow aliasing `current`.
-            target = user.target
             if (
                 target is operator.getitem
                 or isinstance(target, torch._ops.HigherOrderOperator)
