@@ -4,11 +4,10 @@
 #include <c10/cuda/CUDAGuard.h>
 #ifdef USE_ROCM
 #include <c10/cuda/CUDAGraphsC10Utils.h>
-#include <c10/util/env.h>
 #endif
 #include <c10/util/Exception.h>
 #include <c10/util/Logging.h>
-#include <torch/csrc/distributed/c10d/Utils.hpp>
+#include <c10/util/env.h>
 #include <torch/csrc/distributed/c10d/symm_mem/nccl_dev_cap.hpp>
 #include <atomic>
 #include <chrono>
@@ -773,8 +772,27 @@ class TORCH_API NCCLDevCommManager {
 #endif // NCCL_HAS_SYMMEM_DEVICE_SUPPORT
 
   static std::chrono::milliseconds comm_borrow_drain_timeout() {
-    return std::chrono::milliseconds(
-        getCvarInt({"TORCH_NCCL_COMM_BORROW_DRAIN_TIMEOUT_MILSEC"}, 5000));
+    constexpr int64_t kDefaultTimeoutMs = 5000;
+    constexpr int64_t kMaxTimeoutMs = 24LL * 60 * 60 * 1000;
+    auto env =
+        c10::utils::get_env("TORCH_NCCL_COMM_BORROW_DRAIN_TIMEOUT_MILSEC");
+    if (env.has_value() && !env->empty()) {
+      try {
+        size_t pos = 0;
+        int64_t parsed = std::stoll(*env, &pos);
+        if (pos == env->size() && parsed >= 0 && parsed <= kMaxTimeoutMs) {
+          return std::chrono::milliseconds(parsed);
+        }
+      } catch (...) {
+      }
+      static std::atomic<bool> warned{false};
+      if (!warned.exchange(true, std::memory_order_relaxed)) {
+        LOG(WARNING) << "Invalid TORCH_NCCL_COMM_BORROW_DRAIN_TIMEOUT_MILSEC='"
+                     << *env << "' (expected 0.." << kMaxTimeoutMs
+                     << "), falling back to " << kDefaultTimeoutMs << "ms";
+      }
+    }
+    return std::chrono::milliseconds(kDefaultTimeoutMs);
   }
 };
 

@@ -2209,7 +2209,8 @@ class TokenSwitchAbandonCommTest(MultiProcessTestCase):
         # (a) reconfigure() abandons old comm on borrow drain timeout;
         # (b) _abort_process_group() bounds drain timeout, abandons comm and keeps
         #     unfinished work inputs alive -> reconfigure;
-        # (c) non-reconfigurable abort() and finalize() abandon the same way.
+        # (c) abort() of a non-reconfigurable subgroup, and finalize() through
+        #     shutdown() of the reconfigurable WORLD group, abandon the same way.
         device = torch.device("cuda", self.rank)
         torch.cuda.set_device(device)
         timeout = timedelta(seconds=30)
@@ -2265,11 +2266,14 @@ class TokenSwitchAbandonCommTest(MultiProcessTestCase):
 
                 def abandon(pg, teardown):
                     borrow = ep._borrow_comm_for_testing(pg)
-                    with patch.dict(os.environ, drain):
-                        t0 = time.monotonic()
-                        teardown()
-                        self.assertGreaterEqual(time.monotonic() - t0, 0.1)
-                    borrow.release()
+                    self.assertIsNotNone(borrow)
+                    try:
+                        with patch.dict(os.environ, drain):
+                            t0 = time.monotonic()
+                            teardown()
+                            self.assertGreaterEqual(time.monotonic() - t0, 0.1)
+                    finally:
+                        borrow.release()
 
                 # (c) Before (b) unregisters every group, abort a subgroup.
                 drain = {"TORCH_NCCL_COMM_BORROW_DRAIN_TIMEOUT_MILSEC": "150"}

@@ -406,10 +406,12 @@ class TokenSwitchNCCL(TokenSwitch):
     NCCL EP failures are fail-stop. If creation, an EP operation, :meth:`close`
     or teardown fails, for example on a timeout, a lost peer, a native error or
     a communicator borrow that does not drain, this rank raises
-    :class:`~torch.distributed.DistBackendError` and refuses further NCCL EP use
-    on the process group's current communicator. Reconfigure or recreate the
-    process group to continue. Ranks already blocked in NCCL or NCCL EP calls
-    are left to the job's failure handling, as for any blocking collective.
+    :class:`~torch.distributed.DistBackendError`, or the process group's own
+    error if its communicator had already failed, and refuses further NCCL EP
+    use on the process group's current communicator. Reconfigure or recreate
+    the process group to continue. Ranks already blocked in NCCL or NCCL EP
+    calls are left to the job's failure handling, as for any blocking
+    collective.
 
     When tensors cross streams, establish explicit producer/consumer stream
     dependencies and keep their storage alive until all uses finish; before
