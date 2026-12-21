@@ -5803,9 +5803,15 @@ class SIMDScheduling(BaseScheduling):
             tiling_scores=node_info.tiling_scores,
             **kernel_kwargs,
         )
+        # The probe is never emitted: keep the members' origin comments for the
+        # combo kernel itself (they are written only once per node).
+        nodes = list(NodeScheduleMarker.only_nodes(node_info.node_schedule))
+        written = [node.written for node in nodes]
         with config.patch(benchmark_kernel=False), V.set_kernel_handler(kernel):
             self.codegen_node_schedule_with_kernel(node_info.node_schedule, kernel)
             _ = kernel.codegen_kernel()
+        for node, was_written in zip(nodes, written):
+            node.written = was_written
 
         size_hints = {
             prefix: next_power_of_2(int(V.graph.sizevars.optimization_hint(numel)))
