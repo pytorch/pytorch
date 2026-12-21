@@ -1006,6 +1006,7 @@ def _dynamo_graph_capture_for_export(
                     tuple(flat_inputs),
                     constraints=_constraints,
                     _is_export_deprecated_do_not_use=True,
+                    assemble_bytecode=False,
                 )
 
                 if out.graph_capture_output.output_graph is None:

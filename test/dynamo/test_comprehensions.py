@@ -11,10 +11,12 @@ skipped (not the entire frame), resulting in multiple graphs being created.
 """
 
 import operator
+from unittest.mock import patch
 
 import torch
 import torch._dynamo.test_case
 import torch._dynamo.testing
+from torch._dynamo import bytecode_transformation, comprehension_graph_break
 from torch._dynamo.testing import skipIfNotPy312
 from torch.testing._internal.common_utils import HardwareClassification
 
@@ -41,10 +43,30 @@ class ComprehensionTests(torch._dynamo.test_case.TestCase):
         compiled = torch.compile(fn, backend=backend)
         x = torch.randn(4)
 
-        self.assertEqual(compiled(x), fn(x))
+        build_comprehension = comprehension_graph_break._build_comprehension_fn
+        preparation_counts = []
+
+        def record_preparation(*args, **kwargs):
+            with patch.object(
+                bytecode_transformation,
+                "cleaned_instructions",
+                wraps=bytecode_transformation.cleaned_instructions,
+            ) as cleaned:
+                result = build_comprehension(*args, **kwargs)
+            preparation_counts.append(cleaned.call_count)
+            return result
+
+        with patch.object(
+            comprehension_graph_break, "_build_comprehension_fn", record_preparation
+        ):
+            result = compiled(x)
+
+        self.assertEqual(result, fn(x))
         self.assertEqual(len(backend.graphs), 2)
         self.assertEqual(count_op(backend.graphs[0], operator.add), 1)
         self.assertEqual(count_op(backend.graphs[1], operator.add), 1)
+        self.assertTrue(preparation_counts)
+        self.assertEqual(sum(preparation_counts), 0)
 
     def test_dict_comprehension_graph_break(self):
         """Test that dict comprehension with graph break creates 2 graphs."""
