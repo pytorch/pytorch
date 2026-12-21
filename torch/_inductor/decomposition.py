@@ -31,7 +31,6 @@ from torch._decomp.decompositions import (
     hardswish_backward as decomp_hardswish_backward,
     logit_backward as decomp_logit_backward,
     mish_backward as decomp_mish_backward,
-    mv as decomp_mv,
     pw_cast_for_int_to_real,
     pw_cast_for_opmath,
     pw_cast_for_opmath_non_tensor_args,
@@ -42,6 +41,7 @@ from torch._decomp.decompositions import (
 from torch._decomp.decompositions_for_rng import extra_random_decomps
 from torch._dynamo.utils import counters
 from torch._environment import is_fbcode
+from torch._functorch import config as functorch_config
 from torch._higher_order_ops.out_dtype import out_dtype
 from torch._inductor.utils import pad_listlike, round_scalar_to_dtype
 from torch._prims_common import (
@@ -53,13 +53,10 @@ from torch._prims_common import (
     suggest_memory_format,
     type_to_dtype,
 )
-from torch._prims_common.wrappers import out_wrapper
 from torch._refs import (
     logaddexp2 as decomp_logaddexp2,
     native_layer_norm as decomp_native_layer_norm,
     roll as decomp_roll,
-    sgn as decomp_sgn,
-    sinc as decomp_sinc,
 )
 from torch._refs.nn.functional import (
     _aten_hardtanh as decomp_hardtanh,
@@ -67,10 +64,7 @@ from torch._refs.nn.functional import (
     softplus as decomp_softplus,
     threshold as decomp_threshold,
 )
-from torch._refs.special import (
-    logit as decomp_logit,
-    multigammaln as decomp_multigammaln,
-)
+from torch._refs.special import logit as decomp_logit
 from torch.fx.experimental.symbolic_shapes import (
     guard_or_false,
     optimization_hint,
@@ -80,7 +74,6 @@ from torch.fx.experimental.symbolic_shapes import (
 
 from . import config, inductor_prims
 from .utils import (
-    cudnn_batch_norm_use_single_read,
     is_bf16x9_matmul,
     is_gpu,
     is_strict_cuda_triton,
@@ -155,7 +148,6 @@ decompositions = {**core_aten_decompositions(), **inductor_decompositions}
 # Remove unwanted decompositions included via the core ATen decompositions from
 # the Inductor decomp table.
 decomps_to_exclude: list[torch._ops.OpOverload | torch._ops.OpOverloadPacket] = [
-    aten.sinc,
     aten._unsafe_index,
     aten._unsafe_masked_index,
     aten._unsafe_masked_index_put_accumulate,
@@ -176,14 +168,11 @@ decomps_to_exclude: list[torch._ops.OpOverload | torch._ops.OpOverloadPacket] = 
     aten.logaddexp2.default,
     aten.logit.default,
     aten.sigmoid_backward.default,
-    aten.sgn,
     aten.silu_backward.default,
     aten.softplus.default,
     aten.tanh_backward.default,
     aten.embedding_dense_backward,  # we fall back on xpu
     aten.native_layer_norm,  # we fall back on mtia
-    aten.mvlgamma,  # preserve eager rounding and reduction order
-    aten.mv.default,
     aten.index_add,  # we conditionally call this decomp
     aten.glu,  # inductor lowers this directly
     aten.select_scatter,  # need to be in the ATen graph in order for it to work with the re-inplacing pass
@@ -295,15 +284,6 @@ def topk_small_k(self, k, dim=-1, largest=True, sorted=True):
     return torch.cat(values, dim), torch.cat(indices, dim)
 
 
-@register_decomposition(aten.mv.default)
-def mv(self, vec):
-    if is_strict_cuda_triton(self.device) and (
-        self.is_floating_point() or self.is_complex()
-    ):
-        return NotImplemented
-    return decomp_mv(self, vec)
-
-
 @register_decomposition(aten.adaptive_max_pool3d.default)
 def adaptive_max_pool3d(input, output_size):
     result = decomp_adaptive_max_pool3d(input, output_size)
@@ -366,90 +346,6 @@ def special_log_ndtr(a: torch.Tensor) -> torch.Tensor | NotImplementedType:
         torch.log1p(-torch.erfc(t) / 2),
     )
     return torch.copysign(res, -1.0)
-
-
-def _cuda_trailing_sum(
-    terms: list[torch.Tensor], reduction_input: torch.Tensor
-) -> torch.Tensor:
-    """Match ATen's CUDA fold order for the callers' 1-16 trailing terms.
-
-    gpu_reduce_kernel (Reduce.cuh) uses last_pow2(n) lanes. Each lane visits at most
-    two terms, then adds the accumulators. The lane-halving fold differs from
-    tl.sum's adjacent pairing.
-    """
-    from torch._native.registry import native_decomp_table
-
-    if aten.sum.dim_IntList in native_decomp_table(overrides_only=True):
-        from torch._native.ops.reductions.cutedsl_impl import (
-            _int32_indexing_safe,
-            _SUPPORTED_DTYPES,
-        )
-
-        # These inputs are fresh dense lgamma/digamma outputs. With a contiguous
-        # sum output, native's iterator coalesces their outer dims iff the input
-        # is contiguous. Meta TensorIterator itself skips reduction coalescing.
-        if (
-            reduction_input.dtype in _SUPPORTED_DTYPES
-            and reduction_input.numel() > 0
-            and reduction_input.is_contiguous()
-            and _int32_indexing_safe(reduction_input, reduction_input.ndim - 1)
-        ):
-            return torch.stack(terms, dim=-1).sum(-1)
-    n = len(terms)
-    width = 1 << (n.bit_length() - 1)
-    lanes = []
-    for lane in range(width):
-        total = terms[lane]
-        if lane + width < n:
-            total = total + terms[lane + width]
-        lanes.append(total)
-    while len(lanes) > 1:
-        half = len(lanes) // 2
-        lanes = [lanes[i] + lanes[i + half] for i in range(half)]
-    return lanes[0]
-
-
-@register_decomposition([aten.mvlgamma])
-@out_wrapper()
-def mvlgamma(self: torch.Tensor, p: int) -> torch.Tensor:
-    if (
-        not is_strict_cuda_triton(self.device)
-        or self.is_complex()
-        or not isinstance(p, int)
-        or p < 1
-    ):
-        return decomp_multigammaln(self, p)
-    if not self.dtype.is_floating_point:
-        # Eager builds the offsets in the default dtype for integral input.
-        self = self.to(torch.get_default_dtype())
-    dtype = self.dtype
-    acc = utils.get_computation_dtype(dtype)
-    # Eager (UnaryOps.cpp) materialises a scalar_t tensor after the offset add, after
-    # lgamma and after the sum, which itself accumulates in acc_type. Without the
-    # intermediate rounding, an fp16 or bf16 offset add that eager rounds onto a
-    # non-positive integer -- an lgamma pole, +inf -- stays just off it and finite.
-    r = _scalar_t_rounding(dtype)
-    offsets = r(0.5 * torch.arange(1 - p, 1, 1, dtype=acc, device=self.device))
-    x = self.to(acc)
-    terms = [r(torch.lgamma(r(x + offset))) for offset in offsets.unbind(0)]
-    from torch._tensor_iterator import binary_op
-    from torch.utils._python_dispatch import _disable_current_modes
-
-    # Eager adds the offset vector before reducing; this preserves permuted
-    # outer dimensions, which can make the native sum override ineligible.
-    with _disable_current_modes():
-        meta_self = torch.empty_strided(
-            tuple(int(s) for s in self.shape),
-            tuple(int(s) for s in self.stride()),
-            dtype=dtype,
-            device="meta",
-        )
-        meta_offsets = torch.empty((p,), dtype=dtype, device="meta")
-        reduction_input = binary_op(
-            None, meta_offsets, meta_self.unsqueeze(-1)
-        ).output()
-    total = r(_cuda_trailing_sum(terms, reduction_input))
-    return (total + p * (p - 1) * math.log(math.pi) * 0.25).to(dtype)
 
 
 if torch.distributed.is_available():
@@ -562,6 +458,11 @@ def _embedding_dense_backward(
     # check torch.xpu.get_device_properties(grad_output.device).architecture
     if grad_output.is_xpu:
         return NotImplemented
+    # In deterministic mode the decomposition lowers to a sort-based index_put
+    # that sums in a different order than the eager kernel, so compiled results
+    # would differ from eager.
+    if grad_output.is_cuda and torch.are_deterministic_algorithms_enabled():
+        return NotImplemented
     # We can write a util function to update decomp table if we have more ops to fallback.
     return decomp_embedding_dense_backward(
         grad_output, indices, num_weights, padding_idx, scale_grad_by_freq
@@ -636,9 +537,7 @@ def _strict_integral_clamp(
     return torch.clamp(
         x,
         *(
-            None
-            if v is None
-            else torch.scalar_tensor(v, dtype=x.dtype, device=x.device)
+            None if v is None else torch.scalar_tensor(v, dtype=x.dtype, device=x.device)
             for v in (lower, upper)
         ),
     )
@@ -875,126 +774,6 @@ def silu_backward(grad_output: torch.Tensor, self: torch.Tensor) -> torch.Tensor
     factor = torch.addcmul(one, self, 1 - s)
     product = grad_output * s
     return product * factor
-
-
-def _cuda_complex_mul_recovery(ar, ai, br, bi, real, imag):
-    """Apply the IEEE recovery in ATen's cuda/llvm_complex.cpp multiplication."""
-    ac, bd, ad, bc = ar * br, ai * bi, ar * bi, ai * br
-    both_nan = torch.isnan(real) & torch.isnan(imag)
-    left_inf = torch.isinf(ar) | torch.isinf(ai)
-    right_inf = torch.isinf(br) | torch.isinf(bi)
-    overflow = torch.isinf(ac) | torch.isinf(bd) | torch.isinf(ad) | torch.isinf(bc)
-    zero, one = torch.zeros_like(ar), torch.ones_like(ar)
-    a = torch.where(
-        left_inf, torch.copysign(torch.where(torch.isinf(ar), one, zero), ar), ar
-    )
-    b = torch.where(
-        left_inf, torch.copysign(torch.where(torch.isinf(ai), one, zero), ai), ai
-    )
-    c = torch.where(left_inf & torch.isnan(br), torch.copysign(zero, br), br)
-    d = torch.where(left_inf & torch.isnan(bi), torch.copysign(zero, bi), bi)
-    c = torch.where(
-        right_inf, torch.copysign(torch.where(torch.isinf(c), one, zero), c), c
-    )
-    d = torch.where(
-        right_inf, torch.copysign(torch.where(torch.isinf(d), one, zero), d), d
-    )
-    a = torch.where(right_inf & torch.isnan(a), torch.copysign(zero, a), a)
-    b = torch.where(right_inf & torch.isnan(b), torch.copysign(zero, b), b)
-    finite_overflow = ~(left_inf | right_inf) & overflow
-    a = torch.where(finite_overflow & torch.isnan(a), torch.copysign(zero, a), a)
-    b = torch.where(finite_overflow & torch.isnan(b), torch.copysign(zero, b), b)
-    c = torch.where(finite_overflow & torch.isnan(c), torch.copysign(zero, c), c)
-    d = torch.where(finite_overflow & torch.isnan(d), torch.copysign(zero, d), d)
-    recalculate = both_nan & (left_inf | right_inf | overflow)
-    infinity = torch.full_like(ar, float("inf"))
-    return (
-        torch.where(recalculate, infinity * (a * c - b * d), real),
-        torch.where(recalculate, infinity * (a * d + b * c), imag),
-    )
-
-
-def _cuda_complex_divide(ar, ai, br, bi):
-    """Scaled division and IEEE recovery from ATen's cuda/llvm_complex.cpp."""
-    magnitude = torch.fmax(br.abs(), bi.abs())
-    _, exponent = torch.frexp(magnitude)
-    shift = torch.where(torch.isfinite(magnitude) & (magnitude != 0), exponent - 1, 0)
-    br, bi = torch.ldexp(br, -shift), torch.ldexp(bi, -shift)
-    denominator = inductor_prims.fma(br, br, bi * bi)
-    real = torch.ldexp(inductor_prims.fma(ar, br, ai * bi) / denominator, -shift)
-    imag = torch.ldexp(inductor_prims.fma(ai, br, -ar * bi) / denominator, -shift)
-    both_nan = torch.isnan(real) & torch.isnan(imag)
-    zero_divisor = both_nan & (denominator == 0) & (~torch.isnan(ar) | ~torch.isnan(ai))
-    infinite_numerator = (
-        both_nan
-        & ~zero_divisor
-        & (torch.isinf(ar) | torch.isinf(ai))
-        & torch.isfinite(br)
-        & torch.isfinite(bi)
-    )
-    infinite_divisor = (
-        both_nan
-        & ~zero_divisor
-        & ~infinite_numerator
-        & torch.isinf(magnitude)
-        & torch.isfinite(ar)
-        & torch.isfinite(ai)
-    )
-    zero, one, infinity = (
-        torch.zeros_like(ar),
-        torch.ones_like(ar),
-        torch.full_like(ar, float("inf")),
-    )
-    a = torch.copysign(torch.where(torch.isinf(ar), one, zero), ar)
-    b = torch.copysign(torch.where(torch.isinf(ai), one, zero), ai)
-    c = torch.copysign(torch.where(torch.isinf(br), one, zero), br)
-    d = torch.copysign(torch.where(torch.isinf(bi), one, zero), bi)
-    real = torch.where(zero_divisor, torch.copysign(infinity, br) * ar, real)
-    imag = torch.where(zero_divisor, torch.copysign(infinity, br) * ai, imag)
-    real = torch.where(infinite_numerator, infinity * (a * br + b * bi), real)
-    imag = torch.where(infinite_numerator, infinity * (b * br - a * bi), imag)
-    return (
-        torch.where(infinite_divisor, zero * (ar * c + ai * d), real),
-        torch.where(infinite_divisor, zero * (ai * c - ar * d), imag),
-    )
-
-
-@register_decomposition(aten.sinc)
-def sinc(x):
-    if not (
-        is_strict_cuda_triton(x.device)
-        and x.dtype in (torch.complex64, torch.complex128)
-    ):
-        return decomp_sinc(x)
-    x = x.resolve_conj().resolve_neg()
-    real, imag = x.real, x.imag
-    pi, zero = torch.full_like(real, math.pi), torch.zeros_like(real)
-    product_real, product_imag = _cuda_complex_mul_recovery(
-        pi,
-        zero,
-        real,
-        imag,
-        inductor_prims.fma(pi, real, -zero * imag),
-        inductor_prims.fma(pi, imag, zero * real),
-    )
-    # Native complex sin rotates sinh(-imag, real), including its nonfinite cases.
-    sinh_real = torch.sinh(-product_imag) * torch.cos(product_real)
-    sinh_imag = torch.cosh(-product_imag) * torch.sin(product_real)
-    special = (torch.isinf(product_imag) | (product_imag == 0)) & ~torch.isfinite(
-        product_real
-    )
-    sinh_real = torch.where(special, -product_imag, sinh_real)
-    sinh_imag = torch.where(special, float("nan"), sinh_imag)
-    preserve_zero = (product_real == 0) & ~torch.isfinite(product_imag) & ~special
-    sinh_real = torch.where(preserve_zero, -product_imag, sinh_real)
-    sinh_imag = torch.where(preserve_zero, product_real, sinh_imag)
-    result_real, result_imag = _cuda_complex_divide(
-        sinh_imag, -sinh_real, product_real, product_imag
-    )
-    is_zero = (real == 0) & (imag == 0)
-    return torch.complex(
-        torch.where(is_zero, 1, result_real), torch.where(is_zero, 0, result_imag)
-    )
 
 
 @register_decomposition(aten.tanh_backward.default)
@@ -1235,6 +1014,9 @@ def addmm(
     # to the tuned_addmm lowering.
     if out_dtype is not None:
         return NotImplemented
+    # The pointwise rewrites form the matrix product before applying alpha.
+    if statically_known_true(alpha == 0):
+        return NotImplemented
 
     def add_input(out: torch.Tensor) -> torch.Tensor:
         # Unconditional: `if alpha != 1` would guard on an unbacked alpha.
@@ -1411,47 +1193,20 @@ def angle(x: torch.Tensor) -> torch.Tensor:
 def add(
     x: torch.Tensor,
     y: torch.Tensor,
-    *,
     alpha: torch.types.Number | None = None,
 ) -> torch.Tensor:
-    r"""Add complex tensors through real views, matching eager CUDA in strict mode."""
     # Require both x and y to be complex tensors.
     x_is_complex_tensor = torch.is_tensor(x) and x.is_complex()
     y_is_complex_tensor = torch.is_tensor(y) and y.is_complex()
     if not x_is_complex_tensor or not y_is_complex_tensor:
         return NotImplemented
 
-    if is_strict_cuda_triton(x.device):
-        if alpha is None or alpha == 1:
-            from torch.fx.experimental.proxy_tensor import get_proxy_mode
-            from torch.fx.traceback import get_current_meta, GRADIENT_ACC_SPECIAL_STACK
-
-            proxy_mode = get_proxy_mode()
-            meta = get_current_meta()
-            if (
-                proxy_mode is not None
-                and proxy_mode.decomp_layers == 1
-                and meta.get("original_aten") == aten.add.Tensor
-                and GRADIENT_ACC_SPECIAL_STACK in meta.get("stack_trace", "")
-                and not meta.get("grad_fn_names")
-            ):
-                # Keep the native engine addition so absent cotangents can bypass
-                # it before complex arithmetic resolves lazy conjugation.
-                return NotImplemented
-        complex_type = torch.promote_types(x.dtype, y.dtype)
-        output_strides = utils.compute_elementwise_output_strides(
-            *torch.broadcast_tensors(x, y), allow_fast_path=False
-        )
-        # CUDA uses complex64 opmath for complex32 alpha arithmetic, and
-        # multiplies by complex alpha even when it is one.
-        compute_type = utils.get_computation_dtype(complex_type)
-        x = x.to(compute_type)
-        z = (1 if alpha is None else alpha) * y.to(compute_type)
-        # Resolve conjugated values before viewing their real storage.
-        real_sum = torch.view_as_real(x.clone()) + torch.view_as_real(z.clone())
-        result = torch.view_as_complex(real_sum).to(complex_type)
-        # Native consumers such as mv observe the complex addition's layout.
-        return inductor_prims.force_stride_order(result, output_strides)
+    # The view(real dtype) below assumes interleaved complex storage. Forward and
+    # inference graphs are later retraced with ComplexTensor, which keeps the real
+    # and imaginary parts as separate tensors, so keep aten.add for it to decompose.
+    # Post-grad handles complex adds left in the partitioned backward graph.
+    if functorch_config.enable_complex_wrapper:
+        return NotImplemented
 
     def _requires_fallback(tensor: torch.Tensor) -> bool:
         if tensor.ndim == 0:
@@ -1513,25 +1268,6 @@ def conj_physical(self: torch.Tensor) -> torch.Tensor:
     if self.is_complex():
         return NotImplemented
     return self
-
-
-@register_decomposition(aten.sgn)
-@out_wrapper(exact_dtype=True)
-def sgn(self: torch.Tensor) -> torch.Tensor:
-    dtype = self.dtype
-    if not is_strict_cuda_triton(self.device) or dtype not in (
-        torch.complex32,
-        torch.complex64,
-        torch.complex128,
-    ):
-        return decomp_sgn(self)
-    real, imag = self.real, self.imag
-    magnitude = self.abs()
-    zero = (real == 0) & (imag == 0)
-    # CUDA sgn divides by a real scalar, rather than using complex division.
-    real = torch.where(zero, 0, real / magnitude)
-    imag = torch.where(zero, 0, imag / magnitude)
-    return torch.view_as_complex(torch.stack((real, imag), dim=-1)).to(dtype)
 
 
 @register_decomposition([aten.lift, aten.detach_])
@@ -1950,268 +1686,6 @@ def _foreach_lerp_scalarlist(
         aten._foreach_mul.ScalarList(
             aten._foreach_sub.List(end_tensors, start_tensors), scalars
         ),
-    )
-
-
-# Batch norm shares native statistics and reduction dispatch with its backward.
-NATIVE_BATCH_NORM_OPS = tuple(
-    get_decompositions(
-        [
-            aten.native_batch_norm,
-            aten.native_batch_norm_backward,
-            aten._native_batch_norm_legit,
-            aten._native_batch_norm_legit_functional,
-            aten._native_batch_norm_legit_no_training,
-            aten._batch_norm_with_update,
-            aten._batch_norm_with_update_functional,
-            aten._batch_norm_no_update,
-            aten.batch_norm_backward,
-        ]
-    )
-)
-
-
-def _strict_native_batch_norm(decomp_fn, op):
-    @functools.wraps(decomp_fn)
-    def decomposition(*args, **kwargs):
-        if config.strict_reduction and any(
-            isinstance(arg, torch.Tensor) and is_strict_cuda_triton(arg.device)
-            for arg in (*args, *kwargs.values())
-        ):
-            values = dict(zip((arg.name for arg in op._schema.arguments), args))
-            values.update(kwargs)
-            input = values["input"]
-            training = values.get(
-                "training",
-                op._schema.name
-                not in (
-                    "aten::_native_batch_norm_legit_no_training",
-                    "aten::_batch_norm_no_update",
-                ),
-            )
-            if "grad_out" in values:
-                return NotImplemented
-            if input.is_neg():
-                input = input.clone()
-            cudnn = False
-            if op._schema.name in (
-                "aten::_batch_norm_with_update",
-                "aten::_batch_norm_with_update_functional",
-                "aten::_batch_norm_no_update",
-            ):
-                backend = torch._C._select_batch_norm_backend(
-                    input,
-                    values.get("weight"),
-                    values.get("bias"),
-                    values.get("running_mean"),
-                    values.get("running_var"),
-                    training,
-                    values["eps"],
-                )
-                cudnn = backend == torch._C._BatchNormBackend.Cudnn
-            dtype = utils.get_computation_dtype(input.dtype)
-            shape = [1, input.shape[1], *([1] * (input.ndim - 2))]
-            new_running_mean = new_running_var = None
-            save_mean = saved_invstd = var = None
-            if training:
-                if cudnn:
-                    save_mean, saved_invstd, new_running_mean, new_running_var = (
-                        inductor_prims.cudnn_batch_norm_statistics(
-                            input,
-                            values.get("running_mean"),
-                            values.get("running_var"),
-                            values["momentum"],
-                            values["eps"],
-                        )
-                    )
-                    variance = None
-                elif input.numel() == 0:
-                    save_mean = torch.zeros(
-                        input.shape[1], dtype=dtype, device=input.device
-                    )
-                    variance = torch.full_like(save_mean, math.nan)
-                else:
-                    save_mean, variance = aten.batch_norm_update_stats.default(
-                        input, None, None, 0.0
-                    )
-                if save_mean is None:
-                    raise AssertionError(f"Expected non-None values, got {save_mean=}")
-                mean = save_mean.reshape(shape)
-                if not cudnn:
-                    if variance is None:
-                        raise AssertionError(
-                            f"Expected non-None values, got {variance=}"
-                        )
-                    var = variance.reshape(shape)
-                running_mean, running_var = (
-                    values.get("running_mean"),
-                    values.get("running_var"),
-                )
-                if running_mean is not None and not cudnn:
-                    if running_var is None or variance is None:
-                        raise AssertionError(
-                            f"Expected non-None values, got {running_var=}, {variance=}"
-                        )
-                    momentum = torch.scalar_tensor(
-                        values["momentum"], dtype=dtype, device=input.device
-                    )
-                    factor = 1 - momentum
-                    n = input.numel() / input.shape[1]
-                    correction = torch.scalar_tensor(
-                        math.inf if n == 1 else n / (n - 1),
-                        dtype=dtype,
-                        device=input.device,
-                    )
-                    new_running_mean = inductor_prims.fma(
-                        save_mean, momentum, factor * running_mean.to(dtype)
-                    ).to(running_mean.dtype)
-                    new_running_var = inductor_prims.fma(
-                        variance * correction, momentum, factor * running_var.to(dtype)
-                    ).to(running_var.dtype)
-                    if "functional" not in op._schema.name:
-                        running_mean.copy_(new_running_mean)
-                        running_var.copy_(new_running_var)
-            else:
-                running_mean, running_var = (
-                    values["running_mean"],
-                    values["running_var"],
-                )
-                if running_mean is None or running_var is None:
-                    raise AssertionError(
-                        f"Expected non-None values, got {running_mean=}, {running_var=}"
-                    )
-                mean = running_mean.to(dtype).reshape(shape)
-                var = running_var.to(dtype).reshape(shape)
-            if training and cudnn:
-                if saved_invstd is None:
-                    raise AssertionError(
-                        f"Expected non-None values, got {saved_invstd=}"
-                    )
-                invstd = saved_invstd.reshape(shape)
-                if (
-                    "functional" not in op._schema.name
-                    and values.get("running_mean") is not None
-                ):
-                    values["running_mean"].copy_(new_running_mean)
-                    values["running_var"].copy_(new_running_var)
-            else:
-                if var is None:
-                    raise AssertionError(f"Expected non-None values, got {var=}")
-                invstd = torch.rsqrt(var + values["eps"])
-            weight = values.get("weight")
-            bias = values.get("bias")
-            weight = (
-                torch.ones_like(mean)
-                if weight is None
-                else weight.to(dtype).reshape(shape)
-            )
-            bias = (
-                torch.zeros_like(mean)
-                if bias is None
-                else bias.to(dtype).reshape(shape)
-            )
-            from torch._prims_common import suggest_memory_format
-
-            channels_last = (
-                input.dtype != torch.float64 or not training
-            ) and suggest_memory_format(input) in (
-                torch.channels_last,
-                torch.channels_last_3d,
-            )
-            if cudnn and channels_last:
-                factor = invstd * weight
-                offset = (
-                    bias
-                    if training
-                    else inductor_prims.fma(-(weight * mean), invstd, bias)
-                )
-                centered = input.to(dtype) - mean if training else input.to(dtype)
-                output = inductor_prims.fma(centered, factor, offset).to(input.dtype)
-            elif (
-                cudnn
-                and training
-                and cudnn_batch_norm_use_single_read(
-                    input.dtype,
-                    input.shape[0],
-                    math.prod(input.shape[2:]),
-                    input.device,
-                )
-            ):
-                factor = invstd * weight
-                output = inductor_prims.fma(
-                    input.to(dtype), factor, bias - mean * factor
-                ).to(input.dtype)
-            else:
-                scaled = (input.to(dtype) - mean) * weight
-                output = inductor_prims.fma(scaled, invstd, bias).to(input.dtype)
-            if training:
-                if save_mean is None:
-                    raise AssertionError(f"Expected non-None values, got {save_mean=}")
-                result = (output, save_mean, invstd.reshape(-1))
-                if op._schema.name in (
-                    "aten::_batch_norm_with_update",
-                    "aten::_batch_norm_with_update_functional",
-                ):
-                    from torch._decomp.decompositions import (
-                        _get_batch_norm_reserve_tensor,
-                    )
-
-                    result += (
-                        _get_batch_norm_reserve_tensor(
-                            input,
-                            values.get("weight"),
-                            values.get("bias"),
-                            values["running_mean"],
-                            values["running_var"],
-                            values["eps"],
-                            True,
-                        ),
-                    )
-                if "functional" in op._schema.name:
-                    result += (new_running_mean, new_running_var)
-            elif cudnn:
-                from torch._decomp.decompositions import _get_batch_norm_reserve_tensor
-
-                empty_stats = torch.empty(0, dtype=dtype, device=input.device)
-                result = (
-                    output,
-                    empty_stats,
-                    empty_stats.clone(),
-                    _get_batch_norm_reserve_tensor(
-                        input,
-                        values.get("weight"),
-                        values.get("bias"),
-                        values["running_mean"],
-                        values["running_var"],
-                        values["eps"],
-                        False,
-                    ),
-                )
-            else:
-                original = decomp_fn(*args, **kwargs)
-                result = (output, *original[1:])
-            result = list(result)
-            for index, key in enumerate(("out", "save_mean", "save_invstd")):
-                destination = values.get(key)
-                if destination is not None:
-                    result[index] = destination.copy_(result[index])
-            if "functional" in op._schema.name:
-                for index, key in (
-                    (len(result) - 2, "running_mean_out"),
-                    (len(result) - 1, "running_var_out"),
-                ):
-                    destination = values.get(key)
-                    if destination is not None:
-                        result[index] = destination.copy_(result[index])
-            return tuple(result)
-        return decomp_fn(*args, **kwargs)
-
-    return decomposition
-
-
-for _batch_norm_op in NATIVE_BATCH_NORM_OPS:
-    decompositions[_batch_norm_op] = _strict_native_batch_norm(
-        decompositions[_batch_norm_op], _batch_norm_op
     )
 
 
