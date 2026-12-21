@@ -203,13 +203,18 @@ def is_sparse_coo(t: object) -> TypeGuard[torch.Tensor]:
     return isinstance(t, torch.Tensor) and t.layout is torch.sparse_coo
 
 
-def is_sparse_compressed_layout(layout: torch.layout) -> bool:
-    return layout in {
+_SPARSE_COMPRESSED_LAYOUTS = frozenset(
+    {
         torch.sparse_csr,
         torch.sparse_csc,
         torch.sparse_bsr,
         torch.sparse_bsc,
     }
+)
+
+
+def is_sparse_compressed_layout(layout: torch.layout) -> bool:
+    return layout in _SPARSE_COMPRESSED_LAYOUTS
 
 
 # TypeGuard (not TypeIs): False does not imply !torch.Tensor
@@ -1097,8 +1102,8 @@ class MetaConverter(Generic[_TensorT]):
         symbolic_context: SymbolicContext | None,
     ) -> _TensorT:
         from torch._subclasses.fake_tensor import (
-            FakeTensor,
             is_fake_tensor,
+            is_python_fake_tensor,
             maybe_get_fake_mode,
             maybe_get_real_tensor,
             maybe_set_fake_device,
@@ -2341,7 +2346,7 @@ class MetaConverter(Generic[_TensorT]):
             # See Note: [Creating symbolic nested int]
             if t.nested_int is not None:
                 # pyrefly: ignore [unbound-name]
-                if not isinstance(r, FakeTensor):  # noqa: ISINSTANCE_FAKE_TENSOR
+                if not is_python_fake_tensor(r):
                     raise RuntimeError(
                         "Symbolic nested ints require a Python FakeTensor"
                     )

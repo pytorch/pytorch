@@ -441,11 +441,7 @@ def view_groups(from_size: Shape, to_size: Shape) -> DimMap:
     - in the above, input is flattened into a single dimension and then split
       into two separate dimensions with different sizes from the input.
     """
-    from torch.fx.experimental.symbolic_shapes import (
-        free_symbols,
-        guard_or_false,
-        guard_or_true,
-    )
+    from torch.fx.experimental.symbolic_shapes import guard_or_false
 
     from_nelem = prod(from_size)
     to_size = infer_size(from_nelem, normalize_sizes(to_size))
@@ -455,15 +451,44 @@ def view_groups(from_size: Shape, to_size: Shape) -> DimMap:
         lambda: "Total view shape does not add up",
     )
 
+    # The grouping loop matches running products of input and output
+    # sizes, which assumes they are nonzero. With a zero-size dim it can stop
+    # making progress (the products match early, leaving dims it never
+    # consumes) or reach `t % f` with a zero product. It still terminates with
+    # a valid map for most empty shapes, so keep its result there and fall back
+    # to _view_groups_empty only when it would hang or divide by zero.
+    is_empty = guard_or_false(from_nelem == 0)
+    try:
+        return _view_groups_loop(from_size, to_size, is_empty)
+    except _EmptyViewGroupsFallback:
+        return _view_groups_empty(from_size, to_size)
+
+
+class _EmptyViewGroupsFallback(Exception):
+    pass
+
+
+def _view_groups_loop(from_size: Shape, to_size: Shape, is_empty: bool) -> DimMap:
+    from torch.fx.experimental.symbolic_shapes import (
+        free_symbols,
+        guard_or_false,
+        guard_or_true,
+    )
+
     from_idx = 0
     to_idx = 0
     from_len = len(from_size)
     to_len = len(to_size)
-
     result_pp: list[DimSpec] = []
+
+    def divisible(num: Any, den: Any) -> bool:
+        if is_empty and guard_or_false(den == 0):
+            raise _EmptyViewGroupsFallback
+        return guard_or_false(num % den == 0)
 
     while from_idx < from_len or to_idx < to_len:
         from_group_dim, to_group_shape = [], []
+        prev_idx = (from_idx, to_idx)
 
         if from_idx >= from_len:
             f = 1
@@ -492,9 +517,7 @@ def view_groups(from_size: Shape, to_size: Shape) -> DimMap:
             # produces ([1], [1]),  ([2], [2]), ([2,3], [6])
             while not guard_or_false(f == t):
                 if from_idx < from_len and (
-                    to_idx >= to_len
-                    or guard_or_false(t % f == 0)
-                    or guard_or_false(t > f)
+                    to_idx >= to_len or divisible(t, f) or guard_or_false(t > f)
                 ):  # for easier symbolic comparisons, e.g. u0*u1 > u0
                     nf = from_size[from_idx]
                     from_group_dim.append(from_idx)
@@ -502,7 +525,7 @@ def view_groups(from_size: Shape, to_size: Shape) -> DimMap:
                     f *= nf
                 elif to_idx < to_len and (
                     from_idx >= from_len
-                    or guard_or_false(f % t == 0)
+                    or divisible(f, t)
                     or guard_or_false(f > t)
                     or (free_symbols(f) and not free_symbols(t))
                 ):
@@ -547,7 +570,44 @@ def view_groups(from_size: Shape, to_size: Shape) -> DimMap:
                 Split.new(flattened, tuple(to_group_shape), i)
                 for i in range(len(to_group_shape))
             ]
+        elif is_empty and (from_idx, to_idx) == prev_idx:
+            # A singleton group backtracked without consuming any dim, so
+            # the next iteration would see the same state.
+            raise _EmptyViewGroupsFallback
 
+    if is_empty and len(result_pp) != len(to_size):
+        raise _EmptyViewGroupsFallback
+    return tuple(result_pp)
+
+
+def _view_groups_empty(from_size: Shape, to_size: Shape) -> DimMap:
+    """view_groups for zero-numel shapes the grouping loop cannot handle.
+
+    Any two empty shapes are views of each other, so forward the leading dims
+    that match one-to-one and put all remaining dims in one reshape group,
+    which the usual Flatten/Split rules shard conservatively.
+    """
+    from torch.fx.experimental.symbolic_shapes import guard_or_false, guard_or_true
+
+    from_len = len(from_size)
+    to_len = len(to_size)
+    prefix = 0
+    while prefix < min(from_len, to_len) - 1 and guard_or_false(
+        from_size[prefix] == to_size[prefix]
+    ):
+        prefix += 1
+    result_pp: list[DimSpec] = [InputDim(i) for i in range(prefix)]
+    flattened = Flatten.new(
+        tuple(
+            InputDim(i)
+            for i in range(prefix, from_len)
+            if guard_or_true(from_size[i] >= 1)
+        )
+    )
+    to_group_shape = tuple(to_size[prefix:])
+    result_pp += [
+        Split.new(flattened, to_group_shape, i) for i in range(len(to_group_shape))
+    ]
     return tuple(result_pp)
 
 
@@ -558,6 +618,14 @@ def dim_tile(ndim: int, dims: tuple[int, ...]) -> DimMap:
 
 
 def dim_transpose(ndim: int, dim1: int, dim2: int) -> DimMap:
+    if ndim == 0:
+        # ATen wraps the dims of a 0-d tensor as if it had one dim, so 0 and -1
+        # are valid and the transpose is the identity.
+        if dim1 not in (0, -1) or dim2 not in (0, -1):
+            raise AssertionError(
+                f"Expected dims in [-1, 0] for a 0-d tensor, got {dim1}, {dim2}"
+            )
+        return ()
     dim1 = normalize_dim(dim1, ndim)
     dim2 = normalize_dim(dim2, ndim)
     if not dim1 < ndim:
@@ -572,8 +640,9 @@ def dim_transpose(ndim: int, dim1: int, dim2: int) -> DimMap:
 
 
 def dim_squeeze(shape: Shape, dim: DimsType | None = None) -> DimMap:
-    # Operates on local shape; sharding_prop rewrites squeeze ops to squeeze.dims
-    # with only globally-singleton dims before this is called.
+    # Operates on the global shape; sharding_prop later rewrites squeeze ops to
+    # squeeze.dims with only globally-singleton dims for local execution.
+    # Must stay consistent with _adjust_squeeze_to_global_singletons.
     from torch.fx.experimental.symbolic_shapes import guard_or_true
 
     ndim = len(shape)
@@ -586,7 +655,7 @@ def dim_squeeze(shape: Shape, dim: DimsType | None = None) -> DimMap:
     return tuple(
         InputDim(i)
         for i, s in enumerate(shape)
-        if guard_or_true(s > 1) or i not in target_dims
+        if guard_or_true(s != 1) or i not in target_dims
     )
 
 
@@ -816,6 +885,8 @@ class _ViewShardingPropagator:
                 input_tgt_placements.append(Replicate())
             else:
                 input_tgt_placements.append(p)
+        # TODO: For non-strict views, replicate incompatible flatten shards before
+        # computing output placements.
         return input_tgt_placements, input_to_output_tensor_dims
 
     def rewrite_output_placements(
@@ -1088,11 +1159,10 @@ class _ViewShardingPropagator:
         flatten_start: int,
         flatten_end: int,
     ) -> bool:
-        """Check if no later mesh dim shards a dim within the flatten range at or above this one.
+        r"""Check for no later shard of this or a later dim in the flatten group.
 
-        Uneven sharding on dim d breaks stride computation for all earlier dims
-        that flatten together with d. Only dims within [flatten_start, flatten_end)
-        matter; shards on dims outside the flatten range are independent.
+        A later shard of this or a later input dim prevents the uneven-sharding
+        exemption. Shards outside [flatten_start, flatten_end) are independent.
 
         Requires: placements[mesh_dim] must be Shard or _StridedShard.
         """
@@ -1107,6 +1177,54 @@ class _ViewShardingPropagator:
             and flatten_start <= other_p.dim < flatten_end
             and other_p.dim >= tensor_dim
             for other_p in placements[mesh_dim + 1 :]
+        )
+
+    def _is_flatten_shard_aligned(
+        self,
+        p: Shard,
+        mesh_dim: int,
+        placements: Sequence[Placement],
+        flatten_start: int,
+        flatten_end: int,
+    ) -> bool:
+        r"""Check whether uneven sharding preserves flattened chunk boundaries.
+
+        Earlier divisions must give uniform sizes throughout the flatten group,
+        including the prefix used for the output split_factor. Recompute those
+        sizes with exact division; the rewrite's floor-divided sizes alone cannot
+        establish uniformity. Preserve the existing last-input-dim exemption.
+        """
+        from torch.fx.experimental.symbolic_shapes import guard_or_false, guard_or_true
+
+        if not self._is_last_shard_in_flatten_range(
+            mesh_dim, placements, flatten_start, flatten_end
+        ):
+            return False
+        if p.dim == flatten_end - 1:
+            return True
+
+        sizes = list(self.global_input_shape[flatten_start:flatten_end])
+        for earlier_dim, earlier in enumerate(placements[:mesh_dim]):
+            if not isinstance(earlier, (Shard, _StridedShard)):
+                continue
+            if not flatten_start <= earlier.dim < flatten_end:
+                continue
+            if isinstance(earlier, _StridedShard):
+                # Logical divisibility alone does not prove uniform strided shards.
+                return False
+            index = earlier.dim - flatten_start
+            divisor = self.mesh_sizes[earlier_dim]
+            if guard_or_true(sizes[index] % divisor != 0):
+                return False
+            sizes[index] //= divisor
+
+        index = p.dim - flatten_start
+        size = sizes[index]
+        trailing_size = math.prod(sizes[index + 1 :])
+        divisor = self.mesh_sizes[mesh_dim]
+        return guard_or_false(
+            ((size + divisor - 1) // divisor) * trailing_size
+            == (size * trailing_size + divisor - 1) // divisor
         )
 
     def _expected_split_factor(
@@ -1196,6 +1314,8 @@ class _ViewShardingPropagator:
         Returns the output placement and a new local_tensor_shapes with this
         mesh dim's division applied.
         """
+        from torch.fx.experimental.symbolic_shapes import guard_or_true
+
         # Output dims that input dim p.dim maps to, filtering out any
         # already claimed by _StridedShard rewriting on earlier mesh dims.
         tgt_shard_dims = [
@@ -1264,23 +1384,19 @@ class _ViewShardingPropagator:
                         f"input_shape={self.global_input_shape}, rule={self.rule}."
                     )
             output_placement = _StridedShard(tgt_shard_dim, split_factor=split_factor)
-        # Uneven sharding on a non-last flatten dim breaks _StridedShard:
-        # split_factor (number of groups) must be the same on all devices,
-        # but uneven division of a non-last dim makes group count vary.
-        # E.g. [3,4]→[12] Shard(0) mesh=2: device 0 has 2 groups of 4,
-        # device 1 has 1 group of 4 — no consistent split_factor.
-        # The last dim is exempt: only group *size* varies, not count.
+        # Splitting before flattening must preserve the output chunk boundaries.
         flatten_end = last_dim.input_dim + 1
-        if local_tensor_shapes[p.dim] % self.mesh_sizes[
-            mesh_dim
-        ] != 0 and not self._is_last_shard_in_flatten_range(
-            mesh_dim, placements, input_start_idx, flatten_end
+        if not self._is_flatten_shard_aligned(
+            p, mesh_dim, placements, input_start_idx, flatten_end
+        ) and guard_or_true(
+            local_tensor_shapes[p.dim] % self.mesh_sizes[mesh_dim] != 0
         ):
             raise RuntimeError(
                 f"Cannot shard unevenly distributed tensor: "
-                f"dimension {p.dim} (size {local_tensor_shapes[p.dim]}) "
+                f"dimension {p.dim} (local size {local_tensor_shapes[p.dim]}) "
                 f"is not evenly divisible by mesh dimension "
                 f"{mesh_dim} (size {self.mesh_sizes[mesh_dim]}). "
+                "Flattening would change local chunk boundaries. "
                 f"Please redistribute the tensor before this operation."
             )
         new_shapes = list(local_tensor_shapes)
@@ -1496,6 +1612,9 @@ register_op_strategy_map(
 )
 register_op_strategy_map(
     aten.transpose.int, torch.transpose, schema_info=RuntimeSchemaInfo(1)
+)
+register_op_strategy_map(
+    aten.transpose_copy.int, torch.transpose, schema_info=RuntimeSchemaInfo(1)
 )
 
 

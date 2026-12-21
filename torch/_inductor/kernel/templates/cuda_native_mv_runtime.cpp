@@ -3,7 +3,6 @@ struct CudaNativeMvContext {
   at::Tensor source_matrix, source_vector, matrix, vector, partial;
   int64_t M, K, S0, S1, VS, CTAS = 1, THREADS = 1, ACTIVE_THREADS = 1;
   int64_t INNER_CHUNK = 1, INNER_STRIDE = 1, KIND = 0, K_SLICE = 0;
-  int64_t SWAP = 0, PRODUCT = 0, PRE_SCALE = 0;
   bool copy_matrix = false, copy_vector = false;
 
   CudaNativeMvContext(AtenTensorHandle x, AtenTensorHandle v, cudaStream_t stream)
@@ -17,18 +16,10 @@ struct CudaNativeMvContext {
     if (M == 0 || K == 0) return;
     const bool native_matrix = (S0 == 1 && S1 >= std::max<int64_t>(1, M)) ||
         (S1 == 1 && S0 >= std::max<int64_t>(1, K));
-    copy_matrix = !native_matrix || matrix.is_neg() || matrix.is_conj();
-    copy_vector = VS == 0 || vector.is_neg() || vector.is_conj();
-    if (copy_matrix) {
-      matrix = native_matrix && matrix.is_non_overlapping_and_dense()
-          ? at::empty_strided(matrix.sizes(), matrix.strides(), matrix.options())
-          : at::empty(matrix.sizes(), matrix.options());
-    }
-    if (copy_vector) {
-      vector = VS != 0 && vector.is_non_overlapping_and_dense()
-          ? at::empty_strided(vector.sizes(), vector.strides(), vector.options())
-          : at::empty(vector.sizes(), vector.options());
-    }
+    copy_matrix = !native_matrix;
+    copy_vector = VS == 0;
+    if (copy_matrix) matrix = at::empty(matrix.sizes(), matrix.options());
+    if (copy_vector) vector = at::empty(vector.sizes(), vector.options());
     S0 = matrix.stride(0);
     S1 = matrix.stride(1);
     VS = vector.stride(0);
@@ -81,15 +72,10 @@ struct CudaNativeMvContext {
     }
     while (THREADS < ACTIVE_THREADS) THREADS *= 2;
     INNER_CHUNK = partition[0]; INNER_STRIDE = partition[1];
-    SWAP = KIND == 2 ? !partition[2] : partition[2];
-    PRODUCT = name.find("gemmk1_kernel") != std::string::npos;
-    PRE_SCALE = name.find("gemv2N_kernel") != std::string::npos;
     if (KIND == 4 || KIND == 5) {
       K_SLICE = ((K + CTAS - 1) / CTAS + tile_k - 1) / tile_k * tile_k;
     }
-    const int64_t components = matrix.is_complex() ? 2 : 1;
-    const auto acc = matrix.scalar_type() == at::kDouble ||
-        matrix.scalar_type() == at::kComplexDouble ? at::kDouble : at::kFloat;
-    partial = at::empty({M, CTAS, components}, matrix.options().dtype(acc));
+    const auto acc = matrix.scalar_type() == at::kDouble ? at::kDouble : at::kFloat;
+    partial = at::empty({M, CTAS}, matrix.options().dtype(acc));
   }
 };
