@@ -390,7 +390,7 @@ class TestSwapInOptimizerParamsAndState(TestCase):
             gm.code.strip(),
             """\
 def forward(self, state, x):
-    state_1, state_2, state_3, state_4, state_5, state_6, state_7, state_8, state_9, state_10, state_11, state_12, state_13, state_14, state_15, state_16, state_17, state_18, state_19, state_20, state_21, x_1, = fx_pytree.tree_flatten_spec([state, x], self._in_spec)
+    state_1, state_2, state_3, state_4, state_5, state_6, state_7, state_8, state_9, state_10, state_11, state_12, state_13, state_14, state_15, state_16, state_17, state_18, state_19, state_20, state_21, state_22, x_1, = fx_pytree.tree_flatten_spec([state, x], self._in_spec)
     zeros_like = torch.ops.aten.zeros_like.default(state_1, pin_memory = False)
     ones_like = torch.ops.aten.ones_like.default(state_1, pin_memory = False)
     ones_like_1 = torch.ops.aten.ones_like.default(state_2, pin_memory = False)
@@ -449,7 +449,7 @@ def forward(self, state, x):
             gm.code.strip(),
             """\
 def forward(self, state, x):
-    state_1, state_2, state_3, state_4, state_5, state_6, state_7, state_8, state_9, state_10, state_11, state_12, state_13, state_14, state_15, state_16, state_17, state_18, state_19, state_20, state_21, x_1, = fx_pytree.tree_flatten_spec([state, x], self._in_spec)
+    state_1, state_2, state_3, state_4, state_5, state_6, state_7, state_8, state_9, state_10, state_11, state_12, state_13, state_14, state_15, state_16, state_17, state_18, state_19, state_20, state_21, state_22, x_1, = fx_pytree.tree_flatten_spec([state, x], self._in_spec)
     t = torch.ops.aten.t.default(state_1)
     addmm = torch.ops.aten.addmm.default(state_2, x_1, t);  x_1 = t = None
     t_1 = torch.ops.aten.t.default(state_3)
