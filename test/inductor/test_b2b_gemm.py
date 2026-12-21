@@ -579,10 +579,13 @@ class B2BGEMMTest(TestCase):
     ):
         torch.backends.cuda.matmul.fp32_precision = "tf32" if cuda_tf32 else "ieee"
         expected = expected_left if left_assoc else expected_right
-        with patch(
-            "torch._dynamo.device_interface.XpuInterface.allow_tf32",
-            return_value=xpu_tf32,
-        ) as xpu_flag:
+        with (
+            patch("torch.cuda.is_tf32_supported", return_value=True),
+            patch(
+                "torch._dynamo.device_interface.XpuInterface.allow_tf32",
+                return_value=xpu_tf32,
+            ) as xpu_flag,
+        ):
             self.check_tf32_policy(
                 left_assoc, device_type, shape, SizeVarAllocator(), expected
             )
@@ -602,9 +605,10 @@ class B2BGEMMTest(TestCase):
         self.assertEqual(sizevars.optimization_hint(m), 16)
         torch.backends.cuda.matmul.fp32_precision = "tf32"
         expected = (False, False) if left_assoc else (True, False)
-        self.check_tf32_policy(
-            left_assoc, "cuda", (m, 512, 512, 512), sizevars, expected
-        )
+        with patch("torch.cuda.is_tf32_supported", return_value=True):
+            self.check_tf32_policy(
+                left_assoc, "cuda", (m, 512, 512, 512), sizevars, expected
+            )
         self.assertEqual(shape_env.guards, [])
 
     @parametrize("left_assoc", (False, True))
@@ -724,7 +728,11 @@ class B2BGEMMTest(TestCase):
             a.fill_(2)
             b.fill_(2)
             c.fill_(2)
-        expected = fn(a.double(), b.double(), c.double()).to(outer_dtype)
+        inter = (a.double() @ b.double()) if left_assoc else (b.double() @ c.double())
+        inter = inter.to(outer_dtype).double()
+        expected = (inter @ c.double() if left_assoc else a.double() @ inter).to(
+            outer_dtype
+        )
 
         with patch(
             "torch._inductor.fx_passes.b2b_gemm.autotune_select_algorithm",
@@ -734,9 +742,19 @@ class B2BGEMMTest(TestCase):
         assoc = "left" if left_assoc else "right"
         code = "\n".join(codes)
         self.assertIn(f"B2B_GEMM_{assoc.upper()}_TRITON_ENTRANCE", code)
+        tf32_supported = GPU_TYPE != "cuda" or torch.cuda.is_tf32_supported()
         for role, dtype in (("INNER", inner_dtype), ("OUTER", outer_dtype)):
-            tf32 = dtype != torch.float32
+            tf32 = dtype != torch.float32 and tf32_supported
             self.assertIn(f"ALLOW_TF32_{role} : tl.constexpr = {tf32}", code)
+        for name in ("a", "b", "c"):
+            load = f"{name} = tl.load({name}_ptrs, mask={name}_mask, other=0.0)"
+            self.assertIn(f"{load}  #", code)
+        outer_call = (
+            "tl.dot(post_subgraph_acc_ab.to(C.dtype.element_ty), c,"
+            if left_assoc
+            else "tl.dot(a, post_subgraph_acc_bc.to(A.dtype.element_ty),"
+        )
+        self.assertIn(outer_call, code)
         precise = outer_dtype == torch.float32
         atol, rtol = (1e-3, 1e-5) if precise else (0.2, 0.01)
         self.assertEqual(actual, expected, atol=atol, rtol=rtol, exact_dtype=True)
