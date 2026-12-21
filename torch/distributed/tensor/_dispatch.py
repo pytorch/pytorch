@@ -572,7 +572,16 @@ class OpDispatcher:
                     int(local_results) if local_results is not None else 1,
                     device=compute_mesh.device_type,
                 )
-                dist.all_reduce(r, op=dist.ReduceOp.MIN)
+                # Reduce only over the compute mesh, one mesh dim at a time, so
+                # that disjoint sub-meshes do not mix their results. Ranks that
+                # are not part of the mesh keep the default value True.
+                if participating:
+                    for mesh_dim in range(compute_mesh.ndim):
+                        dist.all_reduce(
+                            r,
+                            op=dist.ReduceOp.MIN,
+                            group=compute_mesh.get_group(mesh_dim),
+                        )
                 local_results = bool(r.item())
 
         if is_inplace_op:
