@@ -483,34 +483,45 @@ def _protocol_non_methods(proto: type, members: Collection[str]) -> Collection[s
     meta = type(proto)
     for name in members:
         raw = mro_lookup(proto, name)
-        if mro_lookup(meta, name) is not NO_SUCH_SUBOBJ or (
+        meta_attr = mro_lookup(meta, name)
+        if meta_attr is not NO_SUCH_SUBOBJ:
+            if meta_attr is not mro_lookup(type(typing.Protocol), name):
+                _unsupported_protocol_member(name, "custom Protocol metaclass lookup")
+            # type.__call__ loses to the Protocol's own __call__. A native
+            # data descriptor such as type.__name__ takes precedence.
+            if raw is NO_SUCH_SUBOBJ or _protocol_data_descriptor(meta_attr):
+                if not callable(getattr(proto, name, None)):
+                    result.add(name)
+                continue
+        if (
             raw is NO_SUCH_SUBOBJ
             and mro_lookup(meta, "__getattr__") is not NO_SUCH_SUBOBJ
         ):
             _unsupported_protocol_member(name, "custom Protocol metaclass lookup")
+
+        # Only classify descriptors whose binding behavior is known.
+        kind = type(raw)
         if type(raw) is staticmethod:
             raw = raw.__func__
         elif type(raw) is classmethod and type(raw.__func__) is types.FunctionType:
             continue
         elif (
-            type(raw) is not types.FunctionType
-            and type(raw) is not property
-            and mro_lookup(type(raw), "__get__") is not NO_SUCH_SUBOBJ
+            type(raw) is functools.partialmethod
+            or type(raw) is functools.singledispatchmethod
+        ) and type(raw.func) is types.FunctionType:
+            continue
+        elif (
+            kind is not types.FunctionType
+            and kind is not property
+            and kind is not functools.cached_property
+            and kind is not types.MethodDescriptorType
+            and kind is not types.WrapperDescriptorType
+            and mro_lookup(kind, "__get__") is not NO_SUCH_SUBOBJ
         ):
             _unsupported_protocol_member(name, "custom Protocol descriptor")
         if raw is NO_SUCH_SUBOBJ or not callable(raw):
             result.add(name)
     return result
-
-
-def _protocol_class_match(
-    proto: type, value: object, non_methods: Collection[str]
-) -> bool:
-    # typing checks the class before the instance. Before 3.12 that shortcut
-    # only applies to method-only protocols.
-    if sys.version_info < (3, 12):
-        return not non_methods and issubclass(value.__class__, proto)
-    return abc.ABCMeta.__instancecheck__(proto, value)
 
 
 def is_data_descriptor(obj: object) -> bool:
@@ -4885,22 +4896,36 @@ class UserDefinedObjectVariable(UserDefinedVariable):
         # Member guards cannot predict a custom subclass check's next result.
         # Looking up the hook dynamically can itself run a descriptor.
         meta = type(proto)
+        if mro_lookup(meta, "__getattribute__") is not _type_getattribute:
+            _unsupported_protocol_member(
+                "__getattribute__", "custom Protocol metaclass lookup"
+            )
         if (
-            mro_lookup(meta, "__getattribute__") is not _type_getattribute
-            or mro_lookup(meta, "__subclasscheck__")
+            mro_lookup(meta, "__subclasscheck__")
             is not type(typing.Protocol).__subclasscheck__
             or mro_lookup(proto, "__subclasscheck__") is not NO_SUCH_SUBOBJ
         ):
             _unsupported_protocol_member(
-                "__subclasscheck__", "custom Protocol class lookup"
+                "__subclasscheck__", "custom Protocol subclass check"
             )
         value = self.value
-        non_methods = _protocol_non_methods(proto, members)
+        # Before 3.12 only method-only Protocols can take the class shortcut.
+        # From 3.12 typing performs the ABC check before inspecting members.
+        non_methods = (
+            _protocol_non_methods(proto, members)
+            if sys.version_info < (3, 12)
+            else None
+        )
         try:
-            if _protocol_class_match(proto, value, non_methods):
+            if non_methods is None:
+                if abc.ABCMeta.__instancecheck__(proto, value):
+                    return
+            elif not non_methods and issubclass(value.__class__, proto):
                 return
         except TypeError as e:
             raise_observed_exception(TypeError, tx, args=list(e.args))
+        if non_methods is None:
+            non_methods = _protocol_non_methods(proto, members)
         instance_dict = self._real_instance_dict()
         self._require_live_protocol_members(
             tx, proto, members, non_methods, instance_dict

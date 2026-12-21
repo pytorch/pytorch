@@ -11805,6 +11805,75 @@ not ___dict_contains('cccccccc', G['sys'].modules)""",
         opt_fn = torch.compile(_protocol_check, backend="eager", fullgraph=True)
         self.assertEqual(opt_fn(x, State(), _HasPorts), x - 1)
 
+    def test_isinstance_protocol_type_members(self):
+        @typing.runtime_checkable
+        class Callback(typing.Protocol):
+            def __call__(self): ...
+
+        @typing.runtime_checkable
+        class Comparable(typing.Protocol):
+            def __eq__(self, other): ...
+
+        @typing.runtime_checkable
+        class Named(typing.Protocol):
+            __name__: str
+
+        class Structural:
+            def __call__(self):
+                return 1
+
+        class Explicit(Callback, Comparable, Named):
+            def __call__(self):
+                return 1
+
+        x = torch.ones(3)
+        for proto in (Callback, Comparable, Named):
+            torch._dynamo.reset()
+            opt_fn = torch.compile(_protocol_check, backend="eager", fullgraph=True)
+            for obj in (
+                Structural(),
+                _having(Structural(), __name__=None),
+                Explicit(),
+                torch.nn.Identity(),
+            ):
+                expected = x + 1 if _eager_isinstance(obj, proto) else x - 1
+                self.assertEqual(opt_fn(x, obj, proto), expected)
+
+    def test_isinstance_protocol_custom_metaclass_lookup(self):
+        class Meta(type(typing.Protocol)):
+            def __getattribute__(cls, name):
+                return super().__getattribute__(name)
+
+        @typing.runtime_checkable
+        class P(typing.Protocol, metaclass=Meta):
+            ports: int
+
+        opt_fn = torch.compile(_protocol_check, backend="eager", fullgraph=True)
+        with self.assertRaisesRegex(Unsupported, "member='__getattribute__'"):
+            opt_fn(torch.ones(3), _Bag(), P)
+
+    def test_isinstance_protocol_standard_descriptors(self):
+        def f(self, v=1):
+            return v
+
+        x = torch.ones(3)
+        for member, accepts_none in (
+            (functools.cached_property(f), True),
+            (functools.partialmethod(f, 2), False),
+            (functools.singledispatchmethod(f), False),
+            (list.append, False),
+            (object.__str__, False),
+        ):
+            proto = typing.runtime_checkable(
+                type(typing.Protocol)("P", (typing.Protocol,), {"foo": member})
+            )
+            torch._dynamo.reset()
+            opt_fn = torch.compile(_protocol_check, backend="eager", fullgraph=True)
+            obj = _having(_Bag(), foo=None)
+            self.assertEqual(opt_fn(x, obj, proto), x + 1 if accepts_none else x - 1)
+            obj.foo = len
+            self.assertEqual(opt_fn(x, obj, proto), x + 1)
+
     @parametrize("on_meta", [False, True])
     def test_isinstance_protocol_custom_subclasscheck(self, on_meta):
         checks = []
@@ -12009,10 +12078,10 @@ not ___dict_contains('cccccccc', G['sys'].modules)""",
                 self.assertEqual(opt_fn(x, make(), proto), expected, msg=str(first))
 
         if sys.version_info >= (3, 12):
-            # The class attribute is invisible to getattr_static. The in-frame
-            # store changes the Protocol answer even though the class has ports.
+            # A direct attribute store would already break on the metaclass.
+            # Write through the dict to reach the pending Protocol check.
             def store(x, obj):
-                obj.ports = (2,)
+                obj.__dict__["ports"] = (2,)
                 return _protocol_check(x, obj, _HasPorts)
 
             torch._dynamo.reset()
@@ -12020,10 +12089,8 @@ not ___dict_contains('cccccccc', G['sys'].modules)""",
                 torch.compile(store, backend="eager")(x, Fabricated()), x + 1
             )
             torch._dynamo.reset()
-            # The store itself can also break on the custom metaclass.
             with self.assertRaisesRegex(
-                Unsupported,
-                "Custom metaclass metadata access|Protocol isinstance.. after an in-frame attribute change",
+                Unsupported, "Protocol isinstance.. after an in-frame attribute change"
             ):
                 torch.compile(store, backend="eager", fullgraph=True)(x, Fabricated())
 
@@ -12222,7 +12289,6 @@ not ___dict_contains('cccccccc', G['sys'].modules)""",
                 x, obj, proto
             )
 
-    @unittest.skipIf(sys.version_info >= (3, 12), "typing changed its member order")
     @parametrize("on_meta", [False, True])
     def test_isinstance_protocol_short_circuit(self, on_meta):
         class Raises:
@@ -12238,7 +12304,11 @@ not ___dict_contains('cccccccc', G['sys'].modules)""",
 
         # typing stops at the first missing data member. Dynamo must not
         # turn an extra lookup on the Protocol into a user-visible exception.
-        _, second = typing._get_protocol_attrs(P)
+        _, second = (
+            P.__protocol_attrs__
+            if sys.version_info >= (3, 12)
+            else typing._get_protocol_attrs(P)
+        )
         if on_meta:
             setattr(Meta, second, property(lambda cls: Raises().__get__(None, cls)))
         else:
@@ -12253,11 +12323,16 @@ not ___dict_contains('cccccccc', G['sys'].modules)""",
         x = torch.ones(3)
         self.assertEqual(fn(x, _Bag()), x - 1)
         self.assertEqual(torch.compile(fn, backend="eager")(x, _Bag()), x - 1)
+        # From 3.12.2 typing has already classified the members at decoration.
         torch._dynamo.reset()
-        with self.assertRaisesRegex(
-            Unsupported, "Cannot guard a runtime Protocol member"
-        ):
-            torch.compile(fn, backend="eager", fullgraph=True)(x, _Bag())
+        opt_fn = torch.compile(fn, backend="eager", fullgraph=True)
+        if sys.version_info < (3, 12, 2):
+            with self.assertRaisesRegex(
+                Unsupported, "Cannot guard a runtime Protocol member"
+            ):
+                opt_fn(x, _Bag())
+        else:
+            self.assertEqual(opt_fn(x, _Bag()), x - 1)
 
     def test_isinstance_protocol_leaves_abc_cache_alone(self):
         # From 3.12 issubclass raises before checking the cache, so only
