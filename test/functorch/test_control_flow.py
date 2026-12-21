@@ -10941,6 +10941,30 @@ def forward(self, arg0_1, arg1_1, arg2_1):
         else:
             self.assertEqual(res, (a + 1, a - 1))
 
+    def test_cond_vmap_batched_pred_multiple_outputs(self):
+        from torch._higher_order_ops.cond import cond_op
+
+        def fn(pred, x):
+            return torch.cond(
+                pred,
+                lambda x: (x + 1, x * 2),
+                lambda x: (x - 1, x * 3),
+                (x,),
+            )
+
+        def fn_single_output(pred, x):
+            return cond_op(pred, lambda x: x + 1, lambda x: x - 1, (x,))
+
+        preds = torch.tensor([True, False, True])
+        a = torch.randn(3, 4)
+        p = preds.unsqueeze(-1)
+        res = torch.vmap(fn)(preds, a)
+        self.assertEqual(
+            res, (torch.where(p, a + 1, a - 1), torch.where(p, a * 2, a * 3))
+        )
+        res = torch.vmap(fn_single_output)(preds, a)
+        self.assertEqual(res, (torch.where(p, a + 1, a - 1),))
+
     @parametrize("boolcond", [True, False])
     def test_vmap_vmap(self, boolcond):
         def fn(x):

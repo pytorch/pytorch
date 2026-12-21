@@ -789,9 +789,10 @@ def cond_batch_rule(interpreter, pred, true_fn, false_fn, inputs):
         in_dims = (0,) + in_dims
 
         def fn(p, *args):
-            t = true_fn(*args)
-            f = false_fn(*args)
-            return torch.where(p, t[0], f[0])
+            # Select every branch output per batch element, not just the first.
+            return pytree.tree_map(
+                lambda t, f: torch.where(p, t, f), true_fn(*args), false_fn(*args)
+            )
 
         with interpreter.lower():
             result = torch.vmap(fn, in_dims=in_dims)(*tensors)
