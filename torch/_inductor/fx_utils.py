@@ -28,7 +28,11 @@ from torch._dispatch.python import enable_python_dispatcher
 from torch._higher_order_ops.user_kernel_hop import is_user_kernel_mutation_hop
 from torch._inductor.fx_passes.control_dependencies import control_deps
 from torch._library.utils import zip_schema
-from torch._subclasses.fake_tensor import disable_fake_tensor_cache, FakeTensorMode
+from torch._subclasses.fake_tensor import (
+    disable_fake_tensor_cache,
+    FakeTensorMode,
+    is_python_fake_tensor_mode,
+)
 from torch.fx.experimental.proxy_tensor import (
     _coor_device_index_is_current,
     _coor_enabled,
@@ -703,7 +707,7 @@ class FakeTensorUpdater:
         self, node: torch.fx.Node, args: tuple[Any, ...], kwargs: dict[str, Any]
     ) -> Any:
         with V.fake_mode, enable_python_dispatcher(), contextlib.ExitStack() as stack:
-            if isinstance(V.fake_mode, FakeTensorMode) and self._node_invokes_subgraph(
+            if is_python_fake_tensor_mode(V.fake_mode) and self._node_invokes_subgraph(
                 node, *args, **kwargs
             ):
                 # HOP cache reconstruction does not preserve view/output aliases.
@@ -960,6 +964,12 @@ class FakeTensorUpdater:
         """Update FakeTensors on self.graph. We will try to do the minimum amount of work.
 
         Returns the number of nodes updated, including recursive updates on subgraphs."""
+        from torch.fx.experimental.proxy_tensor import (
+            _original_aten_mutation_storages,
+            _preserve_original_aten_mutation_storage,
+        )
+
+        native_mutation_storages = _original_aten_mutation_storages(self.gm.graph)
         existing_storages: defaultdict[int, int] = defaultdict(int)
         for node in self.gm.graph.nodes:
             if storage := get_node_storage(node):
@@ -974,8 +984,20 @@ class FakeTensorUpdater:
             )
 
         def update_node_fake_tensor(node: torch.fx.Node, new_fake_tensor: Any) -> bool:
+            valid, args, kwargs = get_fake_args_kwargs(node, self.gm)
+            retained_native_allocation = (
+                valid
+                and _preserve_original_aten_mutation_storage(
+                    node,
+                    node.meta.get("val"),
+                    new_fake_tensor,
+                    native_mutation_storages,
+                    (args, kwargs),
+                )
+            )
             if (
-                "val" in node.meta
+                not retained_native_allocation
+                and "val" in node.meta
                 and self._same_fake_tensor_metadata(
                     new_fake_tensor, node.meta["val"], node=node
                 )
