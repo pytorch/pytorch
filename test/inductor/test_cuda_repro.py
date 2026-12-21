@@ -1070,23 +1070,55 @@ class CudaReproTests(TestCase):
                 self.assertEqual(out, depthwise(x, w))
 
         # Low-precision output rounding (#201296): a fused consumer must see the
-        # bf16-rounded conv output, not the unrounded fp32 accumulator.
+        # bf16-rounded conv output across inference, training (saved output),
+        # and emulate_precision_casts=True, not the unrounded fp32 accumulator.
         if SM80OrLater:
-            with self.subTest(case="bf16_emulate_lowp_output_cast"):
-                x_bf = torch.ones(1, 64, 8, device=device_type, dtype=torch.bfloat16)
-                w_bf = torch.full(
-                    (64, 1, 2), 1.0, device=device_type, dtype=torch.bfloat16
-                )
-                b_bf = torch.full((64,), 1e-3, device=device_type, dtype=torch.bfloat16)
 
-                def conv_then_sub(inp, wt, b):
-                    y = F.conv1d(inp, wt, b, groups=64)
-                    return (y.float() - 2.0) * 1e4
+            def conv_then_sub(inp, wt, b):
+                y = F.conv1d(inp, wt, b, groups=64)
+                return (y.float() - 2.0) * 1e4
 
-                with torch.no_grad():
-                    out, codes = run_and_get_code(
-                        torch.compile(conv_then_sub), x_bf, w_bf, b_bf
+            for mode, req_grad, cfg_patch in (
+                ("inference", False, {}),
+                ("training", True, {}),
+                ("emulate_precision_casts", False, {"emulate_precision_casts": True}),
+            ):
+                with (
+                    self.subTest(case=f"bf16_output_rounding_{mode}"),
+                    config.patch(cfg_patch),
+                ):
+                    torch._dynamo.reset()
+                    x_bf = torch.ones(
+                        1,
+                        64,
+                        8,
+                        device=device_type,
+                        dtype=torch.bfloat16,
+                        requires_grad=req_grad,
                     )
+                    w_bf = torch.full(
+                        (64, 1, 2),
+                        1.0,
+                        device=device_type,
+                        dtype=torch.bfloat16,
+                        requires_grad=req_grad,
+                    )
+                    b_bf = torch.full(
+                        (64,),
+                        1e-3,
+                        device=device_type,
+                        dtype=torch.bfloat16,
+                        requires_grad=req_grad,
+                    )
+                    if req_grad:
+                        out, codes = run_fw_bw_and_get_code(
+                            lambda: torch.compile(conv_then_sub)(x_bf, w_bf, b_bf)
+                        )
+                    else:
+                        with torch.no_grad():
+                            out, codes = run_and_get_code(
+                                torch.compile(conv_then_sub), x_bf, w_bf, b_bf
+                            )
                     self.assertNotRegex(codes[0], _EXTERN_CONV_CALL)
                     self.assertEqual(codes[0].count("def triton_"), 1)
                     # 2.0 + 1e-3 rounds back to 2.0 in bf16 -> (2.0 - 2.0) * 1e4 == 0.

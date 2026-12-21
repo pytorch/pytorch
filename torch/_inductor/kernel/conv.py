@@ -165,16 +165,21 @@ def _lower_short_depthwise_conv1d(
             acc = ops.add(acc, tap_val(k))
         if bias_loader is not None:
             acc = ops.add(acc, ops.to_dtype(bias_loader([c]), torch.float32))
+        if orig_dtype in (torch.float16, torch.bfloat16):
+            # Round to orig_dtype explicitly (`use_compute_types=False`) so fused
+            # consumers see the declared low-precision conv output across inference,
+            # training (saved tensors), and `emulate_precision_casts=True` (#201296).
+            return ops.to_dtype(
+                ops.to_dtype(acc, orig_dtype, use_compute_types=False), orig_dtype
+            )
         return ops.to_dtype(acc, orig_dtype)
 
-    result = ir.Pointwise.create(
+    return ir.Pointwise.create(
         device=x.get_device(),
         dtype=orig_dtype,
         inner_fn=inner_fn,
         ranges=[batch, channels, out_width],
     )
-    # Reproduce ATen's low-precision output rounding before fused consumers (#201296).
-    return emulate_lowp_output_cast(result)
 
 
 def _is_short_depthwise_conv1d_fx_node(fx_node: torch.fx.Node) -> bool:
@@ -187,7 +192,15 @@ def _is_short_depthwise_conv1d_fx_node(fx_node: torch.fx.Node) -> bool:
     x_node, w_node, b_node, stride, padding, dilation, transposed, out_pad, groups = (
         args[:9]
     )
-    if not (isinstance(x_node, torch.fx.Node) and isinstance(w_node, torch.fx.Node)):
+    if not (
+        isinstance(x_node, torch.fx.Node)
+        and isinstance(w_node, torch.fx.Node)
+        and isinstance(stride, (list, tuple))
+        and isinstance(padding, (list, tuple))
+        and isinstance(dilation, (list, tuple))
+        and isinstance(out_pad, (list, tuple))
+        and isinstance(groups, (int, torch.SymInt))
+    ):
         return False
     x_val = x_node.meta.get("val")
     w_val = w_node.meta.get("val")
@@ -203,6 +216,7 @@ def _is_short_depthwise_conv1d_fx_node(fx_node: torch.fx.Node) -> bool:
         or len(dilation) != 1
         or len(out_pad) != 1
         or not (is_ones(stride) and is_ones(dilation) and is_zeros(out_pad))
+        or not isinstance(padding[0], int)
         or padding[0] < 0
         or x_val.dtype not in (torch.float16, torch.bfloat16, torch.float32)
         or w_val.dtype != x_val.dtype
