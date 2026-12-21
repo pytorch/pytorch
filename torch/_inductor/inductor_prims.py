@@ -132,40 +132,39 @@ blackwell_decompose_k_partial = make_prim(
 
 def _reserve_rng_state(device: torch.device, used_offset):
     """
-    Reserve `used_offset` 32-bit Philox samples on the given CUDA device and
+    Reserve `used_offset` 32-bit Philox samples on the given CUDA/XPU device and
     return (seed, base), where base is in Philox-4x32 units.
 
     This mirrors how Inductor accounts for Philox consumption so compiled
     dropout kernels can reconstruct eager RNG state.
     """
     dev = device if isinstance(device, torch.device) else torch.device(device)
-    if dev.type != "cuda":
-        # Only CUDA devices have Philox-based CUDAGenerator. For non-CUDA
+    if dev.type not in ("cuda", "xpu"):
+        # Only CUDA/XPU devices have a Philox-based generator. For other
         # devices this prim should be dead code and never actually run.
         return 0, 0
 
+    device_module = torch.get_device_module(dev)
     dev_index = _get_device_index(dev, optional=True)
     if dev_index is None:
-        dev_index = torch.cuda.current_device()
+        dev_index = device_module.current_device()
 
-    gen = torch.cuda.default_generators[dev_index]
-    seed_t, off_t, intra_t = torch.ops.inductor_prims.inductor_reserve_rng_state(
-        gen, used_offset
-    )
-
-    # NOTE: for correctness in eager, intra_t should be 0.
-    # Keep everything as tensor math to avoid host sync.
-    if intra_t.device.type != off_t.device.type:
-        intra = int(intra_t.item())
-        base = torch.div(off_t + intra, 4, rounding_mode="floor")
-    else:
-        base = torch.div(off_t + intra_t, 4, rounding_mode="floor")
-    return seed_t, base
+    gen = device_module.default_generators[dev_index]
+    # intra_t is always a CPU scalar (0 outside capture), so .item() does not
+    # sync. seed_t/off_t are CPU outside capture and device aliases of the
+    # graph's extragraph state during capture.
+    seed_t, off_t, intra_t = gen.philox_state(used_offset)
+    base = torch.div(off_t + int(intra_t.item()), 4, rounding_mode="floor")
+    return seed_t.to(dev), base.to(dev)
 
 
-def rand_eager_vec(dtype: torch.dtype | None) -> int:
-    """Vector width of eager CUDA dropout (fused_dropout_kernel_vec) for an aligned tensor."""
-    return 8 if dtype in (torch.float16, torch.bfloat16) else 4
+def rand_eager_vec(dtype: torch.dtype | None, device_type: str) -> int:
+    """Vector width of eager dropout (fused_dropout_kernel_vec) for an aligned tensor.
+
+    XPU caps it at 4 for every dtype (get_vector_size in torch-xpu-ops Dropout.cpp).
+    """
+    is_half = dtype in (torch.float16, torch.bfloat16)
+    return 8 if device_type == "cuda" and is_half else 4
 
 
 def _rand_eager_offset_impl(offset, device: torch.device) -> Tensor:

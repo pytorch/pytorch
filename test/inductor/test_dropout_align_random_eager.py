@@ -7,10 +7,10 @@ import unittest
 
 import torch
 from torch._inductor import config
+from torch._inductor.lowering import get_threads_per_round
 from torch._inductor.test_case import run_tests, TestCase as InductorTestCase
 from torch._inductor.utils import run_and_get_code
 from torch.testing import FileCheck
-from torch.testing._internal.common_utils import skipIfXpu
 from torch.testing._internal.inductor_utils import (
     GPU_TYPE,
     HAS_GPU_AND_TRITON,
@@ -159,7 +159,6 @@ class TestDropoutAlignRandomEager(InductorTestCase):
         )
 
     @requires_gpu()
-    @skipIfXpu(msg="intel/torch-xpu-ops/issue/4851")
     def test_linear_block_compile_parity_forward(self):
         device = torch.device(GPU_TYPE)
 
@@ -189,7 +188,6 @@ class TestDropoutAlignRandomEager(InductorTestCase):
             self.assertSmallMismatchFraction(y_eager, y_comp)
 
     @requires_gpu()
-    @skipIfXpu(msg="intel/torch-xpu-ops/issue/4851")
     def test_linear_block_compile_parity_backward(self):
         device = torch.device(GPU_TYPE)
 
@@ -222,12 +220,10 @@ class TestDropoutAlignRandomEager(InductorTestCase):
             self.assertSmallMismatchFraction(p_ref.grad, p_new.grad)
 
     @requires_gpu()
-    @skipIfXpu(msg="intel/torch-xpu-ops/issue/4851")
     def test_dropout_mask_parity_and_rng_offset_cuda(self):
         device = torch.device(GPU_TYPE)
-        props = torch.cuda.get_device_properties(device)
-        threads = props.multi_processor_count * props.max_threads_per_multi_processor
-        # 4 * threads elements is where fp16/bf16 (VEC=8) need more offset than fp32 (VEC=4).
+        threads = get_threads_per_round(device)
+        # On CUDA, 4 * threads elements is where fp16/bf16 (VEC=8) need more offset than fp32 (VEC=4).
         shapes = [(BATCH * SEQ_LEN, FFN_DIM), (4 * threads,)]
 
         dtypes = [torch.float32, torch.float16, torch.bfloat16]
@@ -275,7 +271,6 @@ class TestDropoutAlignRandomEager(InductorTestCase):
     # multiple dropouts + multiple iterations
     # ───────────────────────────────────────────────────────────
     @requires_gpu()
-    @skipIfXpu(msg="intel/torch-xpu-ops/issue/4851")
     def test_multi_dropout_multi_iterations_parity(self):
         device = torch.device(GPU_TYPE)
 
@@ -305,7 +300,6 @@ class TestDropoutAlignRandomEager(InductorTestCase):
     # dynamic shapes test (a)
     # ───────────────────────────────────────────────────────────
     @requires_gpu()
-    @skipIfXpu(msg="intel/torch-xpu-ops/issue/4851")
     def test_dropout_parity_dynamic_shapes(self):
         device = torch.device(GPU_TYPE)
 
@@ -337,7 +331,6 @@ class TestDropoutAlignRandomEager(InductorTestCase):
     # cudagraphs test via mode='reduce-overhead' (b)
     # ───────────────────────────────────────────────────────────
     @requires_gpu()
-    @skipIfXpu(msg="intel/torch-xpu-ops/issue/4851")
     def test_dropout_parity_cudagraphs_reduce_overhead(self):
         device = torch.device(GPU_TYPE)
 
@@ -468,7 +461,6 @@ class TestDropoutAlignRandomEager(InductorTestCase):
     # nn.Dropout as primitive RNG consumer (should PASS)
     # ───────────────────────────────────────────────────────────
     @requires_gpu()
-    @skipIfXpu(msg="intel/torch-xpu-ops/issue/4851")
     def test_primitive_nn_dropout_parity(self):
         device = torch.device(GPU_TYPE)
         shape = (BATCH, SEQ_LEN, HIDDEN_DIM)
@@ -494,7 +486,6 @@ class TestDropoutAlignRandomEager(InductorTestCase):
     # Seeds > 2^32 overflow.
     # ───────────────────────────────────────────────────────────
     @requires_gpu()
-    @skipIfXpu(msg="intel/torch-xpu-ops/issue/4851")
     def test_large_seed(self):
         for seed in [2**33 + 1, 2**40 + 12345]:
             with self.subTest(seed=seed):
@@ -502,6 +493,42 @@ class TestDropoutAlignRandomEager(InductorTestCase):
                 self.assertTrue(
                     masks_eq, lambda msg: f"{msg}\nseed={seed}: mask mismatch"
                 )
+
+    @requires_gpu()
+    def test_reserve_rng_state_eager_and_graph_capture(self):
+        from torch._inductor.inductor_prims import _reserve_rng_state
+
+        device = torch.device(GPU_TYPE)
+        device_module = torch.get_device_module(device)
+        gen = device_module.default_generators[device_module.current_device()]
+
+        gen.manual_seed(BASE_SEED)
+        gen.set_offset(8)
+        seed_t, base_t = _reserve_rng_state(device, 12)
+        self.assertEqual(seed_t.device.type, device.type)
+        self.assertEqual(base_t.device.type, device.type)
+        self.assertEqual(seed_t.item(), BASE_SEED)
+        self.assertEqual(base_t.item(), 8 // 4)
+        self.assertEqual(gen.get_offset(), 8 + 12)
+
+        torch.rand(1, device=device)
+        gen.manual_seed(BASE_SEED)
+        graph = torch.accelerator.Graph()
+        stream = torch.Stream(device)
+        with device_module.stream(stream):
+            graph.capture_begin()
+            _reserve_rng_state(device, 4)
+            seed_t, base_t = _reserve_rng_state(device, 8)
+            graph.capture_end()
+        torch.accelerator.current_stream().wait_stream(stream)
+
+        for _ in range(2):
+            offset_before = gen.get_offset()
+            graph.replay()
+            self.assertEqual(seed_t.item(), BASE_SEED)
+            # The second reservation starts 4 samples into the graph's range.
+            self.assertEqual(base_t.item(), (offset_before + 4) // 4)
+            self.assertEqual(gen.get_offset(), offset_before + 4 + 8)
 
 
 if __name__ == "__main__":
