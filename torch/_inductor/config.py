@@ -2954,6 +2954,27 @@ class triton:
     mix_order_reduction_finalize_pass = (
         os.environ.get("TORCHINDUCTOR_MIX_ORDER_REDUCTION_FINALIZE_PASS", "1") == "1"
     )
+    # Run the finalize kernels of the column sums of one mix-order reduction as
+    # combo kernels (Scheduler._group_mix_order_finalizes), as part of
+    # mix_order_reduction_finalize_pass. A rollback switch: if False, each finalize
+    # is its own kernel. Unlike other combo kernels, these do not depend on
+    # combo_kernels, combo_kernels_pointwise_only, combo_kernel_max_distance or the
+    # peak-memory gate (combo_kernel_peak_memory_increase_gb and
+    # combo_kernel_peak_memory_pct_threshold), and they skip the speedup check of
+    # benchmark_combo_kernel. They take at most combo_kernel_max_num_nodes
+    # containers each (none if it is below 2), where a container is a finalize with
+    # its fused consumers and can hold several finalizes. They follow
+    # combo_kernels_autotune, combo_kernel_per_subkernel_blocks and
+    # combo_kernel_compile_time_autotune. Like other combo kernels, they get no
+    # cudagraph_kernel_annotations, and codegen can split one into several kernels,
+    # for example for combo_kernel_max_num_args, combo_kernel_allow_mixed_sizes or
+    # benchmark_combo_kernel. The counter mix_order_sched_finalize_combo counts them
+    # before that split. They also ignore a grouping installed with
+    # ForeachKernelSchedulerNode.set_group_algorithm_for_combo_kernels.
+    mix_order_reduction_finalize_combo_kernels = (
+        os.environ.get("TORCHINDUCTOR_MIX_ORDER_REDUCTION_FINALIZE_COMBO_KERNELS", "1")
+        == "1"
+    )
     # If set to true, will skip some non-critical checks in the mix order reduction
     # this could be helpful to avoid recompilations in some cases
     mix_order_reduction_non_strict_mode = False

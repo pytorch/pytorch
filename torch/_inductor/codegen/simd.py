@@ -56,7 +56,12 @@ from ..runtime.tiling import (
     pointwise_prefixes,
     reduction_prefixes,
 )
-from ..scheduler import BaseSchedulerNode, BaseScheduling, WhyNoFuse
+from ..scheduler import (
+    BaseSchedulerNode,
+    BaseScheduling,
+    ForeachKernelSchedulerNode,
+    WhyNoFuse,
+)
 from ..shape_propagation import ShapePropagationOpsHandler
 from ..utils import (
     _IntLike,
@@ -6248,10 +6253,10 @@ class SIMDScheduling(BaseScheduling):
                     and config.deterministic_mode_enabled()
                 )
                 if (
-                    enable_autotune
-                    and per_subkernel_blocks
-                    and config.combo_kernel_compile_time_autotune
-                    and not deterministic_compile_time_fallback
+                    ForeachKernelSchedulerNode.autotunes_with_synthetic_inputs(
+                        enable_autotune=enable_autotune,
+                        per_subkernel_blocks=per_subkernel_blocks,
+                    )
                     and not only_gen_src_code
                 ):
                     group = list(node_group)
@@ -6391,13 +6396,12 @@ class SIMDScheduling(BaseScheduling):
             per_subkernel_blocks=per_subkernel_blocks,
         )
 
-        for src_code, kernel, _ in kernel_code_list:
-            kernel_name = self.define_kernel(src_code, [combo_kernel_node], kernel)
-            self.codegen_comment(combo_kernel_node.snodes, kernel_name)
+        for src_code, kernel, node_group in kernel_code_list:
+            leaves = [n for subkernel in node_group for n in subkernel.get_nodes()]
+            kernel_name = self.define_kernel(src_code, leaves, kernel)
+            self.codegen_comment(leaves, kernel_name)
             log.debug("ComboKernels: generated kernel %s.", kernel_name)
-            with V.graph.wrapper_code.kernel_profile_scope(
-                kernel_name, combo_kernel_node.snodes
-            ):
+            with V.graph.wrapper_code.kernel_profile_scope(kernel_name, leaves):
                 kernel.call_kernel(kernel_name)
 
         self.free_buffers_in_scheduler()

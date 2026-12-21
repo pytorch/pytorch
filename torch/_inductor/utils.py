@@ -1410,7 +1410,18 @@ def aggregate_origins(
 def get_fused_kernel_name(
     node_schedule: Sequence[BaseSchedulerNode],
     descriptive_names: Literal[True, "torch", "original_aten", "inductor_node"],
+    *,
+    max_len: int | None = None,
 ) -> str:
+    """Return the descriptive name of the kernel of node_schedule.
+
+    ``max_len``, if given, caps the name at that many characters, including the
+    9-character ``_<hash>`` suffix that a capped name ends with, so it must be
+    greater than 9. On Windows, the cap is ``min(max_len, 50)``, or 50 if
+    ``max_len`` is None.
+    """
+    if max_len is not None and max_len <= 9:
+        raise ValueError(f"max_len must be greater than 9, got {max_len}")
     all_origins = aggregate_origins(node_schedule)
     if descriptive_names == "original_aten":
 
@@ -1462,11 +1473,13 @@ def get_fused_kernel_name(
     name = "_".join(["fused"] + sources)
     # On Windows the default MAX_PATH (260) limit means a long descriptive
     # kernel name can push the Triton cache path past the limit, making the
-    # generated .ttir unopenable. Cap the name and append a hash to keep it
-    # both short and unique.
-    if is_windows() and len(name) > 50:
+    # generated .ttir unopenable. Cap the name (also at max_len, if given) and
+    # append a hash to keep it both short and unique.
+    if is_windows():
+        max_len = 50 if max_len is None else min(max_len, 50)
+    if max_len is not None and len(name) > max_len:
         h = hashlib.sha256(name.encode("utf-8")).hexdigest()[:8]
-        name = f"{name[:41].rstrip('_')}_{h}"
+        name = f"{name[: max_len - 9].rstrip('_')}_{h}"
     return name
 
 
