@@ -10,6 +10,9 @@ import torch._dynamo.test_case
 import torch._dynamo.testing
 import torch.fx.traceback as fx_traceback
 from torch._dynamo import config as dc
+from torch._dynamo._recompile_reasons import (
+    recompilation_reason_for_no_tensor_aliasing_guard,
+)
 from torch._dynamo.source import (
     AttrSource,
     CallFunctionNoArgsSource,
@@ -311,11 +314,7 @@ class RecompileTests(torch._dynamo.test_case.TestCase):
             }
         }
 
-        reasons = (
-            torch._dynamo.guards.recompilation_reason_for_no_tensor_aliasing_guard(
-                manager, scope
-            )
-        )
+        reasons = recompilation_reason_for_no_tensor_aliasing_guard(manager, scope)
 
         self.assertEqual(len(reasons), 2)
         self.assertIn("Duplicate tensors found", reasons[0])
@@ -342,18 +341,14 @@ class RecompileTests(torch._dynamo.test_case.TestCase):
             LocalSource("duplicate_a"),
         ]
         with self.assertRaisesRegex(TypeError, "has no len"):
-            torch._dynamo.guards.recompilation_reason_for_no_tensor_aliasing_guard(
-                manager, scope
-            )
+            recompilation_reason_for_no_tensor_aliasing_guard(manager, scope)
 
         manager.no_tensor_aliasing_sources = [
             ConstantSource("1 / 0"),
             LocalSource("duplicate_a"),
         ]
         with self.assertRaisesRegex(ZeroDivisionError, "division by zero"):
-            torch._dynamo.guards.recompilation_reason_for_no_tensor_aliasing_guard(
-                manager, scope
-            )
+            recompilation_reason_for_no_tensor_aliasing_guard(manager, scope)
 
     def test_aliasing_guard_recompile_reason_with_mixed_source_errors(self):
         class TypeErrorDescriptor:
@@ -440,7 +435,7 @@ class RecompileTests(torch._dynamo.test_case.TestCase):
                 with self.subTest(source=source.name):
                     manager.no_tensor_aliasing_sources = [source, LocalSource("other")]
                     with self.assertRaisesRegex(TypeError, error):
-                        torch._dynamo.guards.recompilation_reason_for_no_tensor_aliasing_guard(
+                        recompilation_reason_for_no_tensor_aliasing_guard(
                             manager, scope
                         )
 
@@ -449,7 +444,7 @@ class RecompileTests(torch._dynamo.test_case.TestCase):
             LocalSource("other"),
         ]
         with self.assertRaisesRegex(AttributeError, "attribute descriptor failure"):
-            torch._dynamo.guards.recompilation_reason_for_no_tensor_aliasing_guard(
+            recompilation_reason_for_no_tensor_aliasing_guard(
                 manager,
                 {
                     "L": {
@@ -464,7 +459,7 @@ class RecompileTests(torch._dynamo.test_case.TestCase):
             LocalSource("other"),
         ]
         with self.assertRaisesRegex(KeyError, "custom getitem failure"):
-            torch._dynamo.guards.recompilation_reason_for_no_tensor_aliasing_guard(
+            recompilation_reason_for_no_tensor_aliasing_guard(
                 manager,
                 {"L": {"custom_items": KeyErrorContainer(), "other": other}},
             )
@@ -474,7 +469,7 @@ class RecompileTests(torch._dynamo.test_case.TestCase):
             LocalSource("other"),
         ]
         with self.assertRaisesRegex(AttributeError, "custom getattr failure"):
-            torch._dynamo.guards.recompilation_reason_for_no_tensor_aliasing_guard(
+            recompilation_reason_for_no_tensor_aliasing_guard(
                 manager,
                 {"L": {"custom_attr": AttributeErrorGetattr(), "other": other}},
             )
@@ -484,7 +479,7 @@ class RecompileTests(torch._dynamo.test_case.TestCase):
             LocalSource("other"),
         ]
         with self.assertRaisesRegex(AttributeError, "defaults descriptor failure"):
-            torch._dynamo.guards.recompilation_reason_for_no_tensor_aliasing_guard(
+            recompilation_reason_for_no_tensor_aliasing_guard(
                 manager,
                 {
                     "L": {
@@ -499,7 +494,7 @@ class RecompileTests(torch._dynamo.test_case.TestCase):
             LocalSource("other"),
         ]
         with self.assertRaisesRegex(TypeError, "defaults descriptor type failure"):
-            torch._dynamo.guards.recompilation_reason_for_no_tensor_aliasing_guard(
+            recompilation_reason_for_no_tensor_aliasing_guard(
                 manager,
                 {
                     "L": {
@@ -514,7 +509,7 @@ class RecompileTests(torch._dynamo.test_case.TestCase):
             LocalSource("other"),
         ]
         with self.assertRaisesRegex(KeyError, "custom missing failure"):
-            torch._dynamo.guards.recompilation_reason_for_no_tensor_aliasing_guard(
+            recompilation_reason_for_no_tensor_aliasing_guard(
                 manager,
                 {"L": {"custom_mapping": MissingDict(), "other": other}},
             )
@@ -524,16 +519,14 @@ class RecompileTests(torch._dynamo.test_case.TestCase):
             DictSubclassGetItemSource(LocalSource("mapping"), "key"),
             LocalSource("overridden"),
         ]
-        reasons = (
-            torch._dynamo.guards.recompilation_reason_for_no_tensor_aliasing_guard(
-                manager,
-                {
-                    "L": {
-                        "mapping": DictSubclass(torch.randn(4), overridden),
-                        "overridden": overridden,
-                    }
-                },
-            )
+        reasons = recompilation_reason_for_no_tensor_aliasing_guard(
+            manager,
+            {
+                "L": {
+                    "mapping": DictSubclass(torch.randn(4), overridden),
+                    "overridden": overridden,
+                }
+            },
         )
         self.assertIn("Duplicate tensors found", reasons[0])
 
@@ -544,10 +537,8 @@ class RecompileTests(torch._dynamo.test_case.TestCase):
             DictGetItemSource(dict_source, ConstDictKeySource(dict_source, 0)),
             LocalSource("other"),
         ]
-        reasons = (
-            torch._dynamo.guards.recompilation_reason_for_no_tensor_aliasing_guard(
-                manager, {"L": {"holder": holder, "other": torch.randn(4)}}
-            )
+        reasons = recompilation_reason_for_no_tensor_aliasing_guard(
+            manager, {"L": {"holder": holder, "other": torch.randn(4)}}
         )
         self.assertEqual(reasons, ["NO_TENSOR_ALIASING guard failed"])
 
@@ -560,7 +551,7 @@ class RecompileTests(torch._dynamo.test_case.TestCase):
             LocalSource("other"),
         ]
         with self.assertRaisesRegex(TypeError, "key hash failure"):
-            torch._dynamo.guards.recompilation_reason_for_no_tensor_aliasing_guard(
+            recompilation_reason_for_no_tensor_aliasing_guard(
                 manager,
                 {"L": {"mapping": mapping, "other": other}},
             )
@@ -572,10 +563,8 @@ class RecompileTests(torch._dynamo.test_case.TestCase):
             GetItemSource(shared_source, 0),
             GetItemSource(shared_source, 1),
         ]
-        reasons = (
-            torch._dynamo.guards.recompilation_reason_for_no_tensor_aliasing_guard(
-                manager, {"L": {"holder": holder}}
-            )
+        reasons = recompilation_reason_for_no_tensor_aliasing_guard(
+            manager, {"L": {"holder": holder}}
         )
         self.assertIn("Duplicate tensors found", reasons[0])
 
@@ -587,7 +576,7 @@ class RecompileTests(torch._dynamo.test_case.TestCase):
             LocalSource("other"),
         ]
         with self.assertRaisesRegex(TypeError, "index descriptor failure"):
-            torch._dynamo.guards.recompilation_reason_for_no_tensor_aliasing_guard(
+            recompilation_reason_for_no_tensor_aliasing_guard(
                 manager,
                 {
                     "L": {
@@ -1139,6 +1128,39 @@ class RecompileTests(torch._dynamo.test_case.TestCase):
         fn(Model(), x)
         fn(Model(), x)
         self.assertEqual(cnt.frame_count, 1)
+
+    def test_storage_offset_does_not_recompile(self):
+        cnt = torch._dynamo.testing.CompileCounter()
+
+        @torch.compile(backend=cnt, dynamic=True)
+        def f(x):
+            return x * 2
+
+        # Offsets have no 0/1 semantics and are unrelated to sizes: compiling
+        # with offset == size must not duck-size them together, and a nonzero
+        # offset must not guard 2 <= offset.
+        buf = torch.randn(100)
+        for offset, size in [(10, 10), (5, 10), (0, 12), (1, 12), (40, 7)]:
+            x = buf[offset : offset + size]
+            self.assertEqual(f(x), x * 2)
+        self.assertEqual(cnt.frame_count, 1)
+
+    def test_storage_offset_zero_branch_guards(self):
+        cnt = torch._dynamo.testing.CompileCounter()
+
+        @torch.compile(backend=cnt, dynamic=True)
+        def f(x):
+            if x.storage_offset() == 0:
+                return x + 1
+            return x - 1
+
+        # The offset symbol may be 0, so Eq(offset, 0) must be guarded, not
+        # folded to False as for a positive symbol.
+        buf = torch.randn(100)
+        for offset in [5, 0, 1]:
+            x = buf[offset : offset + 10]
+            self.assertEqual(f(x), x + 1 if offset == 0 else x - 1)
+        self.assertEqual(cnt.frame_count, 2)
 
 
 class FloatGuardBitwiseTests(torch._dynamo.test_case.TestCase):

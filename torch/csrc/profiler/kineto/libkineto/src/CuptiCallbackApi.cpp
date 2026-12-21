@@ -18,6 +18,7 @@
 
 #include "DeviceUtil.h"
 #include "Logger.h"
+#include "ScopeExit.h"
 
 namespace KINETO_NAMESPACE {
 
@@ -91,18 +92,18 @@ void CuptiCallbackApi::__callback_switchboard(
       }
       // This is required to teardown cupti after profiling to prevent QPS
       // slowdown.
-      if (CuptiActivityApi::singleton().teardownCupti_) {
-        if (cbInfo->callbackSite == CUPTI_API_EXIT) {
-          LOG(INFO) << "  Calling cuptiFinalize in exit callsite";
-          // Teardown CUPTI calling cuptiFinalize()
-          CUPTI_CALL(cuptiUnsubscribe(subscriber_));
-          CUPTI_CALL(cuptiFinalize());
-          initSuccess_ = false;
-          subscriber_ = nullptr;
-          CuptiActivityApi::singleton().teardownCupti_ = 0;
-          CuptiActivityApi::singleton().finalizeCond_.notify_all();
-          return;
-        }
+      if (cbInfo != nullptr && cbInfo->callbackSite == CUPTI_API_EXIT &&
+          CuptiActivityApi::singleton().tryBeginFinalize()) {
+        // The claim must always be finished, or every later acquire() fails.
+        const auto finish = makeScopeExit(
+            [] { CuptiActivityApi::singleton().finishFinalize(); });
+        LOG(INFO) << "  Calling cuptiFinalize in exit callsite";
+        CUPTI_CALL(cuptiUnsubscribe(subscriber_));
+        CUPTI_CALL(cuptiFinalize());
+        // Other threads read these only once the state has left Finalizing.
+        initSuccess_ = false;
+        subscriber_ = nullptr;
+        return;
       }
       break;
 
