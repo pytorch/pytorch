@@ -50,4 +50,5 @@ jobs:
       label-type: ${{ needs.get-label-type.outputs.label-type }}
       lf-runners: ${{ needs.get-label-type.outputs.lf-runners }}
       ci-docker-hash: ${{ needs.get-label-type.outputs.ci-docker-hash }}
+      ci-docker-prefix: ${{ needs.get-label-type.outputs.ci-docker-prefix }}
     secrets: inherit
