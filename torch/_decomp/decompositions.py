@@ -2668,6 +2668,20 @@ def batch_norm_backward(
     output_mask: list[bool],
     reserve: Tensor,
 ) -> tuple[Tensor | None, Tensor | None, Tensor | None]:
+    if not all(output_mask) and _is_strict_cuda(input.device):
+        # The CUDA wrapper selects cuDNN/MIOpen with a defined dummy bias;
+        # those backends return every gradient regardless of output_mask.
+        backend = torch._C._select_batch_norm_backend(  # type: ignore[attr-defined]
+            input,
+            weight,
+            torch.empty(1, device="cpu"),
+            running_mean,
+            running_var,
+            True,
+            eps,
+        )
+        if backend != torch._C._BatchNormBackend.Native:  # type: ignore[attr-defined]
+            output_mask = [True, True, True]
     return native_batch_norm_backward(
         grad_out,
         input,
