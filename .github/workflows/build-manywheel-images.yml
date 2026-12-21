@@ -63,8 +63,7 @@ jobs:
     name: ${{ matrix.name }}:${{ matrix.tag }}
     steps:
       - name: Build docker image
-        # TEMPORARY: pin to the PR's action commit so ciflow/docker exercises it; revert before merge
-        uses: pytorch/pytorch/.github/actions/binary-docker-build@3ed85dcd3b9568ed731e33e3e02ce6db1ba369db
+        uses: pytorch/pytorch/.github/actions/binary-docker-build@main
         with:
           docker-image-name: ${{ matrix.name }}
           custom-tag-prefix: ${{ matrix.tag }}
