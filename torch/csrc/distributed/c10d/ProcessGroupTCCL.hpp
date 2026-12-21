@@ -107,6 +107,19 @@ class TORCH_API ProcessGroupTCCL : public Backend {
     options_->timeout = timeout;
   }
 
+  // Collective overrides
+  c10::intrusive_ptr<Work> broadcast(
+      std::vector<at::Tensor>& tensors,
+      const BroadcastOptions& opts = BroadcastOptions()) override;
+
+  c10::intrusive_ptr<Work> allreduce(
+      std::vector<at::Tensor>& tensors,
+      const AllreduceOptions& opts = AllreduceOptions()) override;
+
+  c10::intrusive_ptr<Work> reduce(
+      std::vector<at::Tensor>& tensors,
+      const ReduceOptions& opts = ReduceOptions()) override;
+
   c10::intrusive_ptr<Work> send(
       std::vector<at::Tensor>& tensors,
       int dstRank,
@@ -197,6 +210,15 @@ class TORCH_API ProcessGroupTCCL : public Backend {
   std::atomic<bool> broken_{false};
   std::string brokenReason_;
 
+  // Shared async scaffold. Records an MPS event so the worker waits for the GPU
+  // to flush writes to the inputs, enqueues `fn`, and returns a TCCLWork whose
+  // Future completes with `outputs` when `fn` returns. `fn` does the
+  // mpsSharedCpuView + engine_ call; `outputs` are what the Future carries (DDP
+  // getFuture() chaining).
+  c10::intrusive_ptr<Work> enqueueCollective(
+      OpType opType,
+      std::vector<at::Tensor> outputs,
+      std::function<void()> fn);
   // Queues a send or recv; see Task.
   c10::intrusive_ptr<Work> enqueueP2p(P2POp op);
   // Runs `first` and the p2p ops queued behind it until all have completed.

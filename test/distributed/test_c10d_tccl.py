@@ -29,6 +29,8 @@
 # (the launcher sets RANK/WORLD_SIZE/MASTER_ADDR/MASTER_PORT/TCCL_PEER_DEVICES
 # per rank and runs this file on each node).
 
+import contextlib
+import math
 import os
 import sys
 import unittest
@@ -127,6 +129,23 @@ def _ring_topology():
     return os.environ.get("TCCL_TOPOLOGY", "mesh").lower() == "ring"
 
 
+@contextlib.contextmanager
+def _force_algo(algo):
+    """Force the TCCL ring/mesh algorithm for the enclosed collective(s). Every
+    rank runs the identical parametrized test, so all ranks set the same algo (a
+    ring/mesh mix across ranks would deadlock). At world_size <= 2 ring silently
+    falls back to mesh (still correct)."""
+    prev = os.environ.get("TCCL_FORCE_ALGO")
+    os.environ["TCCL_FORCE_ALGO"] = algo
+    try:
+        yield
+    finally:
+        if prev is None:
+            os.environ.pop("TCCL_FORCE_ALGO", None)
+        else:
+            os.environ["TCCL_FORCE_ALGO"] = prev
+
+
 class TcclTestBase(TestCase):
     """Env-launched base: one rank per machine. Inits a single TCCL process group
     for the whole class (rendezvous via TCPStore from the launcher env) and tears
@@ -203,9 +222,108 @@ class ProcessGroupTcclCorrectnessTest(TcclTestBase):
 
     hw_classification = HardwareClassification.MPS
 
+    # ---- allreduce ------------------------------------------------------------
+    @parametrize("dtype", REDUCE_DTYPES)
+    def test_allreduce_sum(self, dtype):
+        t = self._full(dtype)
+        c10d.all_reduce(t, op=c10d.ReduceOp.SUM)
+        ws = self.world_size
+        if dtype == torch.bool:
+            self._assert(t, True, dtype)  # SUM == OR; any rank0 True -> True
+        else:
+            self._assert(t, ws * (ws + 1) // 2, dtype)
+
+    @parametrize("dtype", REDUCE_DTYPES)
+    @parametrize("op", ["MIN", "MAX"])
+    def test_allreduce_minmax(self, dtype, op):
+        t = self._full(dtype)
+        c10d.all_reduce(t, op=getattr(c10d.ReduceOp, op))
+        if dtype == torch.bool:
+            self._assert(t, (op == "MAX"), dtype)  # MIN=AND=False, MAX=OR=True
+        else:
+            self._assert(t, 1 if op == "MIN" else self.world_size, dtype)
+
+    @parametrize("dtype", FLOAT_DTYPES)
+    @parametrize("op", ["MIN", "MAX"])
+    @parametrize("algo", ["mesh"])
+    def test_allreduce_minmax_nan_signed_zero(self, dtype, op, algo):
+        # Each rank puts a NaN at its own index, and even ranks' +0 meets odd
+        # ranks' -0 at index ws: every rank must end with the same values.
+        ws = self.world_size
+        t = self._full(dtype)
+        t[self.rank] = float("nan")
+        t[ws] = -0.0 if self.rank % 2 else 0.0
+        with _force_algo(algo):
+            c10d.all_reduce(t, op=getattr(c10d.ReduceOp, op))
+        got = t.cpu()
+        expected = torch.full_like(got, ws if op == "MAX" else 1)
+        expected[:ws] = float("nan")
+        expected[ws] = 0.0
+        self.assertEqual(got, expected, equal_nan=True)
+        # assertEqual treats -0.0 == 0.0: check the sign itself.
+        self.assertEqual(bool(torch.signbit(got[ws])), op == "MIN")
+
+    @parametrize("dtype", FLOAT_DTYPES)
+    def test_allreduce_avg(self, dtype):
+        t = self._full(dtype)
+        c10d.all_reduce(t, op=c10d.ReduceOp.AVG)
+        self._assert(t, (self.world_size + 1) / 2.0, dtype)
+
+    @parametrize("dtype", REDUCE_DTYPES)
+    def test_allreduce_product(self, dtype):
+        t = self._full(dtype)
+        c10d.all_reduce(t, op=c10d.ReduceOp.PRODUCT)
+        if dtype == torch.bool:
+            self._assert(t, False, dtype)  # PRODUCT == AND; even ranks True, odd False
+        else:
+            # prod over ranks of (rank+1) = world_size! (fits int8 for ws <= 5)
+            self._assert(t, math.factorial(self.world_size), dtype)
+
+    # ---- broadcast (byte-copy, any dtype) -------------------------------------
+    @parametrize("dtype", COPY_DTYPES)
+    def test_broadcast(self, dtype):
+        t = self._full(dtype)
+        c10d.broadcast(t, src=0)
+        self._assert(t, _fill_value(0, dtype), dtype)
+
     # ---- barrier --------------------------------------------------------------
     def test_barrier(self):
         c10d.barrier()  # no data; should not raise
+
+    # ---- reduce (rooted reduction) --------------------------------------------
+    # Reduce lands on every rank (all-reduce), but only the root is guaranteed -
+    # assert there. fill -> SUM = ws(ws+1)/2, MAX = ws.
+    @parametrize("dtype", [torch.float32, torch.bfloat16, torch.int64, torch.bool])
+    @parametrize("op", ["SUM", "MAX"])
+    def test_reduce_to_root(self, dtype, op):
+        root = self.world_size - 1
+        t = self._full(dtype)
+        c10d.reduce(t, dst=root, op=getattr(c10d.ReduceOp, op))
+        if self.rank == root:
+            if dtype == torch.bool:
+                # SUM/MAX = OR -> True
+                self._assert(t, True, dtype)
+            else:
+                ws = self.world_size
+                self._assert(t, ws * (ws + 1) // 2 if op == "SUM" else ws, dtype)
+
+    @parametrize("dtype", FLOAT_DTYPES)
+    def test_reduce_avg(self, dtype):
+        t = self._full(dtype)
+        c10d.reduce(t, dst=0, op=c10d.ReduceOp.AVG)
+        if self.rank == 0:
+            self._assert(t, (self.world_size + 1) / 2.0, dtype)
+
+    @parametrize("dtype", [torch.float32, torch.int64])
+    def test_reduce_product(self, dtype):
+        root = self.world_size - 1
+        t = self._full(dtype)
+        c10d.reduce(t, dst=root, op=c10d.ReduceOp.PRODUCT)
+        if self.rank == root:
+            expected = 1
+            for k in range(1, self.world_size + 1):
+                expected *= k
+            self._assert(t, expected, dtype)
 
     # ---- send / recv (point-to-point over the per-peer UC QP) -----------------
     # Byte-copy, any dtype. The worker runs a send or recv together with the
@@ -436,6 +554,42 @@ class ProcessGroupTcclCorrectnessTest(TcclTestBase):
         self.assertEqual(a, torch.full_like(a, 1.0))
         self.assertEqual(b, torch.full_like(b, 2.0))
 
+    def test_collective_after_isend_irecv_waits_for_them(self):
+        # A collective queued behind p2p ops runs after them, and the p2p
+        # results are not disturbed by it.
+        ws, r = self.world_size, self.rank
+        send = torch.full((1 << 18,), float(r), device=self.device)
+        recv = torch.zeros(1 << 18, device=self.device)
+        works = [c10d.isend(send, dst=(r + 1) % ws), c10d.irecv(recv, src=(r - 1) % ws)]
+        t = torch.full((1024,), float(r + 1), device=self.device)
+        c10d.all_reduce(t)
+        for work in works:
+            self.assertTrue(work.is_completed())
+            work.wait()
+        self.assertEqual(recv, torch.full_like(recv, float((r - 1) % ws)))
+        self._assert(t, ws * (ws + 1) // 2, torch.float32)
+
+    def test_collective_inside_batch_rejects_and_closes_it(self):
+        # A collective after recorded sends/recvs would run before them.
+        pg = c10d.distributed_c10d._get_default_group()
+        ws, r, dev = self.world_size, self.rank, self.device
+        t, s, q = (torch.zeros(8, device=dev) for _ in range(3))
+        try:
+            with self.assertRaisesRegex(c10d.DistBackendError, "cannot also run"):
+                with c10d.distributed_c10d._coalescing_manager(pg, dev, async_ops=True):
+                    c10d.isend(s, dst=(r + 1) % ws)
+                    c10d.irecv(q, src=(r - 1) % ws)
+                    c10d.broadcast(t, src=0)
+        finally:
+            # The coalescing manager has no finally either: drop its window so
+            # later collectives are not deferred into it.
+            c10d.distributed_c10d._world.pg_coalesce_state.pop(pg, None)
+        # TCCL closed its batch: plain collectives run again.
+        t.fill_(float(self.rank + 1))
+        c10d.all_reduce(t)
+        ws = self.world_size
+        self._assert(t, ws * (ws + 1) // 2, torch.float32)
+
     def test_send_recv_nonadjacent(self):
         # rank 0 -> rank (ws-1) directly: any pair has a usable QP (full mesh),
         # not just neighbours.
@@ -457,6 +611,19 @@ class ProcessGroupTcclCorrectnessTest(TcclTestBase):
             c10d.recv(t, src=0)
             self.assertEqual(t, torch.full((n,), 5.0, device=dev))
 
+    # ---- large allreduce: crosses the 512 KB mesh chunk boundary. Tiny dtype-matrix
+    #      cells never reach it. ---------------------------------------------------
+    def test_allreduce_large_fp32(self):
+        n = 3 * 1024 * 1024  # 12 MB fp32, many 512 KB chunks
+        t = torch.full(
+            (n,), float(self.rank + 1), dtype=torch.float32, device=self.device
+        )
+        c10d.all_reduce(t, op=c10d.ReduceOp.SUM)
+        ws = self.world_size
+        self.assertEqual(
+            t, torch.full((n,), float(ws * (ws + 1) // 2), device=self.device)
+        )
+
     def test_send_recv_ragged_multichunk(self):
         # depth-2 pipelined p2p over an odd, non-chunk-aligned payload (rank 0 -> 1).
         ws, r, dev = self.world_size, self.rank, self.device
@@ -474,6 +641,58 @@ class ProcessGroupTcclCorrectnessTest(TcclTestBase):
     def test_rank_world_size(self):
         self.assertEqual(c10d.get_rank(), self.rank)
         self.assertEqual(c10d.get_world_size(), self.world_size)
+
+
+@requires_tccl()
+class ProcessGroupTcclContractTest(TcclTestBase):
+    """Negative/contract tests: the unsupported (op, dtype) cells must reject
+    cleanly (raise), not crash or silently corrupt."""
+
+    hw_classification = HardwareClassification.MPS
+
+    def test_avg_integer_rejects(self):
+        # AVG is float-only (matches NCCL); integer AVG must raise.
+        t = self._full(torch.int32)
+        with self.assertRaises(Exception):
+            c10d.all_reduce(t, op=c10d.ReduceOp.AVG)
+
+    def test_uint16_reduce_rejects(self):
+        # uint16/32/64 have no MPS add kernel -> reduce must reject.
+        t = self._full(torch.uint16)
+        with self.assertRaises(Exception):
+            c10d.all_reduce(t, op=c10d.ReduceOp.SUM)
+
+    def test_complex_minmax_rejects(self):
+        # complex MIN/MAX is undefined; the PyTorch frontend deny-lists it.
+        t = torch.full(
+            (128,), complex(self.rank + 1, 1), dtype=torch.complex64, device=self.device
+        )
+        with self.assertRaises(Exception):
+            c10d.all_reduce(t, op=c10d.ReduceOp.MAX)
+
+    def test_complex_product_rejects(self):
+        # complex PRODUCT is undefined via the real-view; the frontend deny-lists it.
+        t = torch.full(
+            (128,), complex(self.rank + 1, 1), dtype=torch.complex64, device=self.device
+        )
+        with self.assertRaises(Exception):
+            c10d.all_reduce(t, op=c10d.ReduceOp.PRODUCT)
+
+    def test_noncontiguous_rejects(self):
+        # TCCL requires contiguous tensors; a non-contiguous view must reject.
+        t = torch.full(
+            (64, 64), float(self.rank + 1), device=self.device
+        ).t()  # transpose -> non-contiguous
+        self.assertFalse(t.is_contiguous())
+        with self.assertRaises(Exception):
+            c10d.all_reduce(t, op=c10d.ReduceOp.SUM)
+
+    def test_stubbed_collectives_raise(self):
+        # allreduce_coalesced is unimplemented and must raise a clean error at
+        # dispatch, not crash. Every rank raises symmetrically.
+        t = torch.ones(8, device=self.device)
+        with self.assertRaises(Exception):
+            c10d.all_reduce_coalesced([t], op=c10d.ReduceOp.SUM)
 
 
 @requires_tccl()
