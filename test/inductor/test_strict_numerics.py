@@ -264,7 +264,9 @@ class StrictNumericsTestCase(TestCase):
                 if callable(call):
                     assert_strict_equal(args, eager_args)
                 if grad_outputs is not None:
-                    upstream = [grad_outputs(t.detach()) for t in _grad_leaves(expected)]
+                    upstream = [
+                        grad_outputs(t.detach()) for t in _grad_leaves(expected)
+                    ]
                     expected_grads = _input_grads(expected, eager_leaves, upstream)
                     actual_grads = _input_grads(actual, leaves, upstream)
                     assert_strict_equal(actual_grads, expected_grads)
@@ -301,7 +303,9 @@ def _grad_leaves(args):
 
 
 def _input_grads(outputs, leaves, upstream):
-    return torch.autograd.grad(_grad_leaves(outputs), leaves, upstream, allow_unused=True)
+    return torch.autograd.grad(
+        _grad_leaves(outputs), leaves, upstream, allow_unused=True
+    )
 
 
 # Declarative cases consumed by StrictCaseTest.test_case.
@@ -515,7 +519,12 @@ def _integral_values(dtype, device):
     if dtype.itemsize == 1:
         return torch.arange(limits.min, limits.max + 1, device=device).to(dtype)
     values = {limits.min, limits.min + 1, 0, 1, 5, 100, 300, limits.max - 1, limits.max}
-    return torch.tensor(sorted(v for v in values if limits.min <= v <= limits.max), dtype=dtype, device=device)
+    return torch.tensor(
+        sorted(v for v in values if limits.min <= v <= limits.max),
+        dtype=dtype,
+        device=device,
+    )
+
 
 def _sliced_integral_values(p):
     x = _integral_values(p.dtype, p.device)
@@ -796,7 +805,6 @@ STRICT_CASES += [
 
 @REQUIRES_NVIDIA_TRITON
 class StrictNumericsCompileTest(StrictNumericsTestCase):
-
     @ops(
         [op for op in op_db if op.name in ("abs", "neg", "angle", "frexp", "signbit")],
         allowed_dtypes=FLOAT_DTYPES,
@@ -829,8 +837,7 @@ class StrictNumericsCompileTest(StrictNumericsTestCase):
         [
             op
             for op in op_db
-            if op.name
-            in ("abs", "neg", "angle", "nn.functional.hardtanh")
+            if op.name in ("abs", "neg", "angle", "nn.functional.hardtanh")
         ],
         allowed_dtypes=(torch.int8, torch.int16, torch.int32, torch.int64, torch.uint8),
     )
@@ -1801,6 +1808,8 @@ POINTWISE_DTYPES = (torch.float32, torch.bfloat16, torch.float16)
 
 def _dtype_label(dtype):
     return str(dtype).split(".")[-1]
+
+
 # Opt in to all floating dtypes and reference inputs, including arbitrary strides.
 ALL_SAMPLES = os.getenv("PYTORCH_ALL_SAMPLES", "0") == "1"
 
