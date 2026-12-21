@@ -196,11 +196,6 @@ class ROCmPointwiseHeuristic(PointwiseHeuristic):
     Inherits _configs_3d from PointwiseHeuristic (same configs).
     """
 
-    def _dynamic_1d_configs(self, configs, hinted_configs, inductor_meta):
-        # Large-xnumel sizing still applies, but keep autotuning all ROCm configs
-        # (single-config default is only measured on CUDA).
-        return configs
-
     def _configs_1d(
         self, size_hints, bs, hinted_configs, triton_config_fn, inductor_meta
     ):
@@ -267,11 +262,6 @@ class ROCmPointwiseHeuristic(PointwiseHeuristic):
 @register_codegen_heuristic("pointwise", "xpu", register=torch.xpu._is_compiled())
 class XPUPointwiseHeuristic(PointwiseHeuristic):
     """Pointwise configs for XPU devices."""
-
-    def _dynamic_1d_configs(self, configs, hinted_configs, inductor_meta):
-        # Large-xnumel sizing still applies, but keep autotuning all XPU configs
-        # (single-config default is only measured on CUDA).
-        return configs
 
     def _configs_1d(
         self, size_hints, bs, hinted_configs, triton_config_fn, inductor_meta

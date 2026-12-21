@@ -44,10 +44,6 @@ except ImportError:
     raise unittest.SkipTest("requires triton")  # noqa: B904
 
 from torch._inductor import config
-from torch._inductor.heuristics.triton_codegen.pointwise import (
-    ROCmPointwiseHeuristic,
-    XPUPointwiseHeuristic,
-)
 from torch._inductor.heuristics.triton_codegen.reduction import (
     _match_target_block_product,
     ReductionHeuristic,
@@ -666,28 +662,6 @@ class TestTritonHeuristics(TestCase):
             self.assertLessEqual(
                 set(configs(meta)), set(configs({**meta, "max_autotune": True}))
             )
-
-    @parametrize("heuristic_cls", [ROCmPointwiseHeuristic, XPUPointwiseHeuristic])
-    def test_dynamic_xnumel_backend_keeps_device_configs(self, heuristic_cls):
-        def configs(inductor_meta):
-            return [
-                triton_config_to_hashable(cfg)
-                for cfg in heuristic_cls().get_configs(
-                    {"x": TRITON_MAX_BLOCK["X"]},
-                    1024,
-                    triton_config,
-                    [],
-                    inductor_meta=inductor_meta,
-                )
-            ]
-
-        # The backend autotunes a dynamic 1D kernel over its full list: the 2 base
-        # configs and its device configs.
-        dynamic_configs = configs({"dynamic_xnumel": True})
-        self.assertGreater(len(dynamic_configs), 2)
-        self.assertEqual(
-            dynamic_configs, configs({"dynamic_xnumel": True, "max_autotune": True})
-        )
 
     def test_dynamic_xnumel_autotuner_uses_source_size_hints(self):
         @triton.jit
