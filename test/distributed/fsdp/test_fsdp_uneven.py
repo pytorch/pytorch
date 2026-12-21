@@ -1,8 +1,6 @@
 # Owner(s): ["oncall: distributed"]
 
-import os
 import sys
-import unittest
 
 import torch
 from torch import distributed as dist
@@ -37,25 +35,10 @@ class TestUnevenParamShard(FSDPTestContinuous):
     hw_classification = HardwareClassification.ACCELERATOR
 
     @classmethod
-    def _get_world_size(cls, device_type):
-        count = torch.get_device_module(device_type).device_count()
-        if count < 2:
-            raise unittest.SkipTest(f"requires at least two {device_type} devices")
-        return count
-
-    @classmethod
     def backend_str(cls, device=None):
         return dist.get_default_backend_for_device(device or cls.device_type)
 
-    @classmethod
-    def _init_pg(cls, rank, world_size, rdvz_file):
-        os.environ["TORCH_NCCL_DESYNC_DEBUG"] = "0"
-        torch.get_device_module(cls.device_type).set_device(rank)
-        # FSDPTestContinuous would bind the process-wide default accelerator again.
-        super(FSDPTestContinuous, cls)._init_pg(rank, world_size, rdvz_file)
-
-    def _get_ref_results(self, device, model, input, my_lr):
-        device_type = torch.device(device).type
+    def _get_ref_results(self, device_type, model, input, my_lr):
         with torch.no_grad():
             # Compute one iteration local output.
             weight = model.weight.T.clone().to(device_type)
@@ -69,16 +52,15 @@ class TestUnevenParamShard(FSDPTestContinuous):
         return ref_forward_output_my_rank, ref_weight_out
 
     @deviceCountAtLeast(2)
-    def test_one_iteration(self, devices):
+    def test_one_iteration(self, device):
         """Test FSDP with uneven divide of parameter shards."""
-        device = devices[self.rank]
-        device_type = torch.device(device).type
+        device_type = torch.device(device[0]).type
         model = Linear(3, 3, bias=False)
         input = torch.rand(self.world_size, 3)
         my_lr = 0.1
 
         ref_forward_output_my_rank, ref_weight_out = self._get_ref_results(
-            device, model, input, my_lr
+            device_type, model, input, my_lr
         )
 
         model.to(device_type)
