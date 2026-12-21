@@ -47,6 +47,12 @@ from torch._inductor.graph import GraphLowering
 from torch._inductor.package import package_aoti
 from torch._inductor.runtime.hints import HeuristicType
 from torch._inductor.runtime.runtime_utils import cache_dir
+from torch._inductor.runtime.static_triton_launcher import (
+    _AMDHSA_STATIC_LDS,
+    _hsaco_static_lds,
+    _uses_static_amd_lds,
+    hip_kernel_uses_static_lds,
+)
 from torch._inductor.select_algorithm import TritonTemplate
 from torch._inductor.test_case import TestCase
 from torch._inductor.utils import (
@@ -97,6 +103,7 @@ from torch.testing._internal.common_quantization import (
 from torch.testing._internal.common_utils import (
     decorateIf,
     DeterministicGuard,
+    get_cycles_per_ms,
     HardwareClassification,
     IS_CI,
     IS_FBCODE,
@@ -942,7 +949,7 @@ class AOTInductorTestsTemplate:
 
         # Hold the default stream so that the run below is still queued when
         # the in-place update starts copying; the copies must wait for it.
-        torch.cuda._sleep(1_000_000_000)
+        torch.cuda._sleep(int(1000 * get_cycles_per_ms()))
         out = optimized(*example_inputs)
         optimized.load_constants(
             new_weights, check_full_update=True, allow_h2d_copy=True
@@ -5754,6 +5761,70 @@ torch.save(optimized(*torch.load({inputs_path!r})), {output_path!r})
 
         self.check_model(Model(), (a, b))
 
+    # The dual-wrapper run passes launch parameters through config macros.
+    @requires_autotune_at_compile_time
+    def test_triton_kernel_static_lds_shared_mem(self):
+        # A kernel whose LDS is static is loaded and launched with no dynamic
+        # LDS; otherwise with all of metadata.shared.
+        if self.device != GPU_TYPE or not torch.version.hip:
+            raise unittest.SkipTest("requires a ROCm GPU")
+
+        @triton.jit
+        def matmul_kernel(
+            a_ptr,
+            b_ptr,
+            c_ptr,
+            K,
+            N,
+            BLOCK_M: tl.constexpr,
+            BLOCK_N: tl.constexpr,
+            BLOCK_K: tl.constexpr,
+        ):
+            offs_m = tl.program_id(0) * BLOCK_M + tl.arange(0, BLOCK_M)
+            offs_n = tl.program_id(1) * BLOCK_N + tl.arange(0, BLOCK_N)
+            offs_k = tl.arange(0, BLOCK_K)
+            a_ptrs = a_ptr + offs_m[:, None] * K + offs_k[None, :]
+            b_ptrs = b_ptr + offs_k[:, None] * N + offs_n[None, :]
+            acc = tl.zeros((BLOCK_M, BLOCK_N), dtype=tl.float32)
+            for _ in range(0, K, BLOCK_K):
+                acc += tl.dot(tl.load(a_ptrs), tl.load(b_ptrs))
+                a_ptrs += BLOCK_K
+                b_ptrs += BLOCK_K * N
+            c_ptrs = c_ptr + offs_m[:, None] * N + offs_n[None, :]
+            tl.store(c_ptrs, acc.to(tl.float16))
+
+        meta = {"BLOCK_M": 64, "BLOCK_N": 64, "BLOCK_K": 64}
+        launch = {"num_warps": 4, "num_stages": 2}
+        M = N = K = 256
+        grid = (M // 64, N // 64)
+        a = torch.randn(M, K, device=self.device, dtype=torch.float16)
+        b = torch.randn(K, N, device=self.device, dtype=torch.float16)
+        c = torch.empty(M, N, device=self.device, dtype=torch.float16)
+        compiled = matmul_kernel[grid](a, b, c, K, N, **meta, **launch)
+        shared = compiled.metadata.shared
+        self.assertGreater(shared, 0)
+        static = hip_kernel_uses_static_lds(compiled.asm, shared)
+        listing = _AMDHSA_STATIC_LDS.search(compiled.asm["amdgcn"])
+        self.assertIsNotNone(listing)
+        static_lds = int(listing[1])
+        self.assertEqual(_hsaco_static_lds(compiled.asm["hsaco"]), static_lds)
+        self.assertEqual(static, _uses_static_amd_lds() and static_lds >= shared)
+        expected = 0 if static else shared
+        matmul = triton.autotune(configs=[triton.Config(meta, **launch)], key=[])(
+            matmul_kernel
+        )
+
+        class Model(torch.nn.Module):
+            def forward(self, a, b):
+                c = torch.empty(M, N, device=a.device, dtype=torch.float16)
+                matmul[grid](a, b, c, K, N)
+                return c
+
+        _, code = run_and_get_cpp_code(self.check_model, Model(), (a, b))
+        FileCheck().check(f'"matmul_kernel", {expected}').check(
+            f", {launch['num_warps']}, {expected}, kernel_args_"
+        ).run(code)
+
     @decorateIf(
         unittest.skip("requires triton.tools.tensor_descriptor TMA support"),
         lambda params: params["tma_version"] == "new"
@@ -9595,6 +9666,32 @@ torch.save(optimized(*torch.load({inputs_path!r})), {output_path!r})
 
         self.check_model(MyModel(), inps, dynamic_shapes=spec)
 
+    def test_input_codegen_solves_symbol_from_bound_symbols(self):
+        # w.size(1) is b.size(1) + x.size(1). Lowering the conv specializes it
+        # to 7, so b.size(1) is replaced with 7 - x.size(1). x.size(1) must be
+        # solved from the bound b.size(1), not from itself.
+        class Model(torch.nn.Module):
+            def forward(self, b, w, x):
+                x = torch.cat([x, b], dim=1)
+                return torch.nn.functional.conv2d(x, w, stride=2, padding=1)
+
+        def make_inputs(b_channels, x_channels):
+            return (
+                torch.randn(3, b_channels, 5, 3, device=self.device),
+                torch.randn(1, b_channels + x_channels, 2, 2, device=self.device),
+                torch.randn(3, x_channels, 5, 3, device=self.device),
+            )
+
+        model = Model()
+        example_inputs = make_inputs(4, 3)
+        dynamic_shapes = tuple((Dim.AUTO,) * t.dim() for t in example_inputs)
+        # The default guards, not deferred runtime asserts, create the replacement.
+        ep = torch.export.export(model, example_inputs, dynamic_shapes=dynamic_shapes)
+        package_path = torch._inductor.aoti_compile_and_package(ep)
+        compiled = torch._inductor.aoti_load_package(package_path)
+        for inputs in (example_inputs, make_inputs(5, 2)):
+            self.assertEqual(compiled(*inputs), model(*inputs))
+
     @common_utils.parametrize("mark_unbacked", (True, False))
     def test_unbacked_equals_input_size_runtime_assertion(self, mark_unbacked: bool):
         # This test checks the unbacked symint runtime assertions, for the following cases:
@@ -11901,6 +11998,38 @@ torch.save(optimized(*torch.load({inputs_path!r})), {output_path!r})
         for batch in (1, 2, 3, 4, 8):
             inputs = (torch.ones(batch * 1496, 2, device=self.device),)
             self.assertEqual(optimized(*inputs), model(*inputs))
+
+    def test_dynamic_reshape_guard_with_zero_factor(self):
+        # https://github.com/pytorch/pytorch/issues/209364
+        # The second flatten's guard multiplies a factor that is zero at the
+        # sample input. The guard solver used to divide by it and narrow an
+        # unrelated symbol's range to exclude its own sample value.
+        class Model(torch.nn.Module):
+            def forward(self, x, w, w2):
+                y = torch.nn.functional.conv3d(x, w, stride=2, padding=1)
+                y = torch.nn.functional.conv_transpose3d(y, w2, padding=1)
+                y = torch.flatten(y, 3, 4)
+                return torch.flatten(y.transpose(1, 2), 2, 3)
+
+        model = Model()
+        example_inputs = (
+            torch.randn(3, 2, 3, 4, 3, device=self.device),
+            torch.randn(1, 2, 2, 3, 3, device=self.device),
+            torch.randn(1, 2, 2, 2, 2, device=self.device),
+        )
+        dynamic_shapes = {"x": [Dim.AUTO] * 5, "w": [Dim.AUTO] * 5, "w2": None}
+        # Export directly: AOTIRunnerUtil exports with
+        # prefer_deferred_runtime_asserts_over_guards=True, which skips the guard.
+        ep = torch.export.export(model, example_inputs, dynamic_shapes=dynamic_shapes)
+        with config.patch(
+            {
+                "aot_inductor.allow_stack_allocation": self.allow_stack_allocation,
+                "aot_inductor.use_minimal_arrayref_interface": self.use_minimal_arrayref_interface,
+            }
+        ):
+            package_path = torch._inductor.aoti_compile_and_package(ep)
+        compiled = AOTIRunnerUtil.load_package(package_path)
+        self.assertEqual(compiled(*example_inputs), model(*example_inputs))
 
     def test_boolean_indexing(self):
         class Model(torch.nn.Module):
