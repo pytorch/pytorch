@@ -1,6 +1,9 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2024-2026, Advanced Micro Devices, Inc. All rights reserved.
 
+import hashlib
+import inspect
+import sys
 from dataclasses import dataclass
 from typing import Any
 
@@ -11,6 +14,7 @@ from flydsl.expr import const_expr, range_constexpr, rocdl
 from .gemm_gfx950 import (
     __barrier,
     __waitcnt,
+    _KERNEL_SOURCE_KEY as _GEMM_KERNEL_SOURCE_KEY,
     _operand_fragment_dtype,
     BlockSwizzle,
     buffer_load_lds_inline,
@@ -27,23 +31,23 @@ def _grouped_swizzle_tile(param, num_pid_m, num_pid_n, local_tile, grid, tiles_b
     if const_expr(param.group_m <= 0):
         return bid_m, bid_n
 
-    num_xcds = 8
-    # BlockSwizzle maps pid % NUM_XCDS to hardware XCD assignment. In the
+    num_xccs = param.num_xccs
+    # BlockSwizzle maps pid % NUM_XCCS to hardware XCC assignment. In the
     # persistent grouped loop local_tile = blockIdx.x + j * grid - tiles_before,
-    # so local_tile % NUM_XCDS tracks blockIdx.x only when both grid and
-    # tiles_before are NUM_XCDS-aligned. Otherwise fall back to N-major tile
+    # so local_tile % NUM_XCCS tracks blockIdx.x only when both grid and
+    # tiles_before are NUM_XCCS-aligned. Otherwise fall back to N-major tile
     # order so concurrent CTAs share bid_n and reuse the same B tile.
-    xcd_aligned = ((grid % num_xcds) == 0) & ((tiles_before % num_xcds) == 0)
+    xcc_aligned = ((grid % num_xccs) == 0) & ((tiles_before % num_xccs) == 0)
     block_swizzle = BlockSwizzle(
-        NUM_XCDS=num_xcds,
+        NUM_XCCS=num_xccs,
         NUM_PIDS_THRESHOLD=256,
         GROUP_M=param.group_m,
         N_MAJOR_FALLBACK=True,
     )
     swizzled_m, swizzled_n = block_swizzle.swizzle(num_pid_m, num_pid_n, local_tile)
     return (
-        xcd_aligned.select(swizzled_m, bid_m),
-        xcd_aligned.select(swizzled_n, bid_n),
+        xcc_aligned.select(swizzled_m, bid_m),
+        xcc_aligned.select(swizzled_n, bid_n),
     )
 
 
@@ -54,7 +58,7 @@ def make_grouped_gemm_gfx950_kernel_name(param: GemmGfx950Param) -> str:
         f"t{param.block_m}x{param.block_n}x{param.block_k}x{param.stages}"
     )
     name += f"_w{param.m_waves}x{param.n_waves}"
-    name += f"_gm{param.group_m}"
+    name += f"_gm{param.group_m}_xcc{param.num_xccs}"
     name += f"_ktail{int(param.has_k_tail)}"
     name += "_hti" if param.use_half_tile_interleaved else "_ft"
     return name
@@ -851,6 +855,16 @@ def gemm_hti_gfx950_grouped_kernel(
     _for_each_grouped_tile(rs.offs_buf, group_count, n, param, compute_tile)
 
 
+# See gemm_gfx950._KERNEL_SOURCE_KEY. FlyDSL's scan reaches neither grouped
+# kernel from the launcher below, because it rewrites the conditional
+# expression that picks the kernel into lambdas, which the scan skips. Hash
+# this file and gemm_gfx950.py. The grouped kernels also read two gfx950
+# hardware constants from grouped_gemm_gfx950_config.py; those are not hashed.
+_KERNEL_SOURCE_KEY = hashlib.sha256(
+    (_GEMM_KERNEL_SOURCE_KEY + inspect.getsource(sys.modules[__name__])).encode()
+).hexdigest()
+
+
 @flyc.jit
 def launch_gemm_gfx950_grouped(
     out: fx.Tensor,
@@ -864,6 +878,7 @@ def launch_gemm_gfx950_grouped(
     param: GemmGfx950Param,
     stream: fx.Stream = fx.Stream(None),
 ):
+    _ = _KERNEL_SOURCE_KEY  # in the JIT cache key, see above
     tiled_mma = make_gemm_tiled_mma(param)
     kernel_impl = (
         gemm_hti_gfx950_grouped_kernel
