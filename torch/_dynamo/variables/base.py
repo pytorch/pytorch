@@ -1981,6 +1981,12 @@ class VariableTracker(metaclass=VariableTrackerMeta):
                 children.extend(
                     key.vt if isinstance(key, HashableTracker) else key for key in cur
                 )
+            elif type(cur) is set:
+                from .hashable import HashableTracker
+
+                children = [
+                    key.vt if isinstance(key, HashableTracker) else key for key in cur
+                ]
             else:
                 continue
             worklist.extend(reversed(children))

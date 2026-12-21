@@ -471,10 +471,10 @@ class BaseSetVariable(VariableTracker):
         return VariableTracker.build(tx, res)
 
     def _iter_operand_keys(
-        self, tx: "InstructionTranslatorBase", other: VariableTracker
-    ) -> "Iterator[HashableTracker]":
+        self, tx: "InstructionTranslatorBase", other: VariableTracker, method: str
+    ) -> Iterable[HashableTracker]:
         # Lazily yield HashableTracker keys for a set-operation operand, one
-        # element at a time so callers that short-circuit (isdisjoint) observe
+        # element at a time so callers that short-circuit observe
         # the same generator side effects as CPython. A set or dict operand's
         # keys are reused directly (no re-hashing), mirroring CPython's
         # set_update_internal fast path for set/frozenset/dict operands.
@@ -487,17 +487,18 @@ class BaseSetVariable(VariableTracker):
             other.install_dict_order_guard(
                 tx,
                 recompile_hint=(
-                    f"`{name}` supplied dictionary keys to `set.isdisjoint()`; "
-                    "to match python, dynamo must trace until the first key match. "
-                    "To match potential generator side effects, the key order replay "
-                    "must exactly match. Keep the key set and order stable."
+                    f"`{name}` supplied dictionary keys to `set.{method}()`. "
+                    "The order of the keys can affect which comparisons run. "
+                    "Keep the key set and order stable."
                 ),
             )
-        if isinstance(other, (BaseSetVariable, ConstDictVariable)):
-            yield from other.items.keys()
-            return
+            return other.items
+        if isinstance(other, BaseSetVariable):
+            if not pyanyset_check(other):
+                return iter(other.items)
+            return other.items if isinstance(other.items, set) else other.set_items
 
-        yield from (HashableTracker(item) for item in lazily_unpack(tx, other))
+        return (_set_key(item) for item in lazily_unpack(tx, other))
 
     def _operand_keys(
         self, tx: "InstructionTranslatorBase", other: VariableTracker
@@ -520,8 +521,8 @@ class BaseSetVariable(VariableTracker):
                 ),
             )
         if isinstance(other, (BaseSetVariable, ConstDictVariable)):
-            return list(other.items.keys())
-        return [HashableTracker(x) for x in unpack_iterable(tx, other)]
+            return list(other.items)
+        return [_set_key(x) for x in unpack_iterable(tx, other)]
 
     def _new_set(self, items: "Iterable[HashableTracker]") -> "BaseSetVariable":
         # Build a fresh set of the same concrete type (set / frozenset /
@@ -558,6 +559,10 @@ class BaseSetVariable(VariableTracker):
         from ..utils import check_constant_args
         from .dicts import ConstDictVariable
 
+        # Materializing an iterator can consume past the first match.
+        if any(isinstance(arg, variables.IteratorVariable) for arg in args):
+            return None
+
         # Constant, exact-builtin fast path: materialize and call the real
         # method. Set/dict operands take the slow VT path below so their keys
         # are not re-hashed (CPython's do-not-rehash-dict-keys fast path);
@@ -581,10 +586,24 @@ class BaseSetVariable(VariableTracker):
         fast = self._try_fast_set_method(tx, "isdisjoint", args, kwargs)
         if fast is not None:
             return fast
-        for key in self._iter_operand_keys(tx, args[0]):
+        for key in self._iter_operand_keys(tx, args[0], "isdisjoint"):
             if key in self.items:
                 return ConstantVariable.create(False)
         return ConstantVariable.create(True)
+
+    def _native_intersection(
+        self,
+        tx: "InstructionTranslatorBase",
+        args: list[VariableTracker],
+    ) -> set[HashableTracker]:
+        items = self.items if isinstance(self.items, set) else self.set_items
+        if not args:
+            return items.copy()
+        for other in args:
+            items = items.intersection(
+                self._iter_operand_keys(tx, other, "intersection")
+            )
+        return items
 
     def intersection(
         self,

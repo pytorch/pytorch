@@ -5946,7 +5946,7 @@ class UserDefinedFrozensetVariable(UserDefinedObjectVariable, FrozensetVariable)
             if init_args:
                 arg = init_args[0]
                 if isinstance(arg, (SetVariable, ConstDictVariable)):
-                    items = list(arg.items.keys())
+                    items = list(arg.items)
                 else:
                     items = unpack_iterable(tx, arg)
             else:

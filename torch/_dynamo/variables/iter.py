@@ -917,14 +917,16 @@ class DictViewIterator(IteratorVariable):
     """
 
     def __init__(
-        self, items: dict[HashableTracker, VariableTracker], **kwargs: Any
+        self,
+        items: dict[HashableTracker, VariableTracker] | set[HashableTracker],
+        **kwargs: Any,
     ) -> None:
         super().__init__(**kwargs)
-        self._iter = iter(items.items())
+        self._iter = iter(items) if isinstance(items, set) else iter(items.items())
 
     @classmethod
     def create(
-        cls, items: dict[HashableTracker, VariableTracker]
+        cls, items: dict[HashableTracker, VariableTracker] | set[HashableTracker]
     ) -> "DictViewIterator":
         return cls(items)
 
@@ -940,14 +942,17 @@ class DictViewIterator(IteratorVariable):
         # dictiter_iternextkey/value/item and setiter_iternext:
         # https://github.com/python/cpython/blob/v3.13.3/Objects/dictobject.c#L5125-L5578
         try:
-            key, value = next(self._iter)
+            item = next(self._iter)
         except (RuntimeError, StopIteration) as e:
             raise_observed_exception(
                 type(e),
                 tx,
                 args=[VariableTracker.build(tx, a) for a in e.args],
             )
-        return self.yield_item(tx, key, value)
+        # Native sets yield keys directly. Dict-backed views yield pairs.
+        if isinstance(item, HashableTracker):
+            return item.vt
+        return self.yield_item(tx, *item)
 
     def dict_view_iter_length_hint(
         self,
