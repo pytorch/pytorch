@@ -1391,8 +1391,10 @@ class MixOrderReductionTest(TestBase):
         opt_f(torch.randn(4096, 1024, device=GPU_TYPE))
         opt_f(torch.randn(512, 1024, device=GPU_TYPE))
 
-        compile_metrics = torch._dynamo.utils._compilation_metrics
-        self.assertEqual(len(compile_metrics), 1, "Don't recompile")
+        # Runtime rows record Triton autotuning on a kernel's first call, not compiles.
+        compile_metrics = torch._dynamo.utils.get_compilation_metrics()
+        num_compiles = sum(not m.is_runtime for m in compile_metrics)
+        self.assertEqual(num_compiles, 1, "Don't recompile")
 
     def test_additive_rnumel(self):
         """
