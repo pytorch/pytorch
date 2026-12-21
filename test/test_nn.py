@@ -14341,7 +14341,6 @@ class TestNNDeviceType(NNTestCase):
 
     @dtypes(torch.float)
     @dtypesIfCUDA(torch.double, torch.float, torch.half)
-    @xfailOn("xpu", msg="https://github.com/intel/torch-xpu-ops/issues/5510")
     @dtypesIfXPU(torch.double, torch.float, torch.half)
     def test_transformerencoderlayer(self, device, dtype):
         # this is a deterministic test for TransformerEncoderLayer

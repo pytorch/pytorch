@@ -8613,7 +8613,6 @@ class TestTorchAccelerator(TestCase):
     @onlyOn(["cuda", "xpu"])
     @unittest.skipIf(not torch.autograd.kineto_available(), "Kineto is required")
     @unittest.skipIf(TEST_WITH_ROCM, "which path dense zero_ takes is ROCm-version dependent; see zero_cuda_")
-    @xfailOn("xpu", msg="https://github.com/intel/torch-xpu-ops/issues/5371")
     def test_zero_dense_emits_memset(self, device):
         base = torch.ones(64, 96, device=device)
         names = self._kernel_names(lambda: base[16:32].zero_())
