@@ -1416,20 +1416,16 @@ TEST(OutputPerfettoTest, HipChannelUsesQueueName) {
 }
 
 TEST(OutputPerfettoTest, HsaQueueKeysRocmHwQueueLane) {
-  // ROCm surfaces the global hardware queue via the `hsa_queue` metadata
-  // field (the raw HSA `queue_id.handle`). The hw-queue lane must be keyed
-  // on that handle, not on the stream id: two kernels on different software
-  // streams but the same hsa_queue share one lane, and two kernels sharing a
-  // stream but on different hsa_queues land on distinct lanes. The lane is
-  // named by a small per-device ordinal ("Queue #N"), not the raw handle.
+  // Within a process, kernels on the same HSA queue share a lane regardless
+  // of HIP stream. The display ordinal ("Queue #N") is not the queue ID.
   const auto traceFile =
       createTempTraceFile("PerfettoTraceLoggerTest.hsa_queue.", /*suffix=*/"");
   const std::string& outputPath = traceFile.path();
 
   constexpr int32_t kDevice = 1;
-  // Two large pointer-like HSA queue handles.
-  constexpr uint64_t kQueueA = 0x7f0000001000ull;
-  constexpr uint64_t kQueueB = 0x7f0000002000ull;
+  // Equal low bits catch accidental truncation of the raw HSA queue ID.
+  constexpr uint64_t kQueueA = 7;
+  constexpr uint64_t kQueueB = (uint64_t{1} << 32) | kQueueA;
 
   {
     PerfettoTraceLogger logger(/*packet_compression_enabled=*/false);
@@ -1464,6 +1460,7 @@ TEST(OutputPerfettoTest, HsaQueueKeysRocmHwQueueLane) {
 
   std::map<uint64_t, std::string> nameByIid;
   std::vector<uint64_t> hwQueueIids;
+  std::map<std::string, uint64_t> idByTrackName;
 
   forEachTracePacket(outputPath, [&](const protozero::ConstBytes& pktBytes) {
     perfetto::protos::pbzero::TracePacket_Decoder pkt(
@@ -1480,6 +1477,14 @@ TEST(OutputPerfettoTest, HsaQueueKeysRocmHwQueueLane) {
         }
       }
     }
+    if (pkt.has_track_descriptor()) {
+      const auto blob = pkt.track_descriptor();
+      const auto gpu = decodeGenericGpuDescriptor(blob);
+      if (gpu.hwQueueId) {
+        perfetto::protos::pbzero::TrackDescriptor_Decoder td(blob);
+        idByTrackName[td.name().ToStdString()] = *gpu.hwQueueId;
+      }
+    }
     if (pkt.has_gpu_render_stage_event()) {
       auto blob = pkt.gpu_render_stage_event();
       perfetto::protos::pbzero::GpuRenderStageEvent_Decoder ev(
@@ -1490,8 +1495,16 @@ TEST(OutputPerfettoTest, HsaQueueKeysRocmHwQueueLane) {
 
   ASSERT_EQ(hwQueueIids.size(), 3u) << "expected 3 gpu_render_stage events";
   const auto queueIds = hardwareQueueIdsByIid(outputPath);
-  EXPECT_EQ(queueIds.at(hwQueueIids[0]), kQueueA);
-  EXPECT_EQ(queueIds.at(hwQueueIids[2]), kQueueB);
+  ASSERT_TRUE(queueIds.contains(hwQueueIids[0]));
+  ASSERT_TRUE(queueIds.contains(hwQueueIids[2]));
+  const auto idA = queueIds.at(hwQueueIids[0]);
+  const auto idB = queueIds.at(hwQueueIids[2]);
+  EXPECT_NE(idA, idB);
+  EXPECT_NE(idA & (uint64_t{1} << 63), 0u);
+  EXPECT_NE(idB & (uint64_t{1} << 63), 0u);
+  const std::map<std::string, uint64_t> expectedTracks{
+      {"Queue #1", idA}, {"Queue #2", idB}};
+  EXPECT_EQ(idByTrackName, expectedTracks);
   EXPECT_EQ(hwQueueIids[0], hwQueueIids[1])
       << "kernels on the same hsa_queue must share a hw-queue lane "
       << "regardless of stream";

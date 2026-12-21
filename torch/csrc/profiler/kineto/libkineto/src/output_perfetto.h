@@ -222,8 +222,8 @@ class PerfettoTraceLogger : public ActivityLogger {
   // Emit a structured `GpuRenderStageEvent` packet for a GPU activity
   // (CONCURRENT_KERNEL, GPU_MEMCPY, GPU_MEMSET, or an unresolved fallback
   // GPU_USER_ANNOTATION).
-  // The event's sequence-local hw_queue_iid references a specification
-  // with the GPU track's hw_queue_id.
+  // When a hardware track is emitted, its hw_queue_id matches the
+  // specification referenced by the event's sequence-local hw_queue_iid.
   // `stageIid` selects which `InternedGpuRenderStageSpecification` the
   // event references. When `hwQueueIidOverride` is set the event lands on that
   // fixed HW queue spec instead of the channel-derived per-channel
@@ -579,10 +579,8 @@ class PerfettoTraceLogger : public ActivityLogger {
   std::unordered_map<std::string, uint64_t> hwQueueIidByName_;
   uint64_t nextHwQueueIid_{kGpuOtherStageIid + 1};
 
-  // Remaps ROCm global hardware-queue handles (raw `hsa_queue` values) to
-  // a small per-device ordinal for display, so a lane renders as
-  // "Queue #1" instead of a giant handle. The lane is still keyed on the
-  // raw handle via `hwQueueIidByChannel_`; this only affects the name.
+  // Remap process-local ROCm `hsa_queue` IDs to small per-device ordinals
+  // for display ("Queue #1"). This affects only the name, not queue identity.
   std::unordered_map<int64_t, std::unordered_map<uint64_t, uint64_t>>
       hsaQueueDisplayIndex_;
   // Look up (or allocate) the per-device display ordinal for an

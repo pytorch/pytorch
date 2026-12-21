@@ -1946,7 +1946,7 @@ struct KernelLaunchInfo {
   // reports no queue id. Both the display name and the key the queue interns
   // under.
   std::optional<std::string> hwQueueName;
-  // ROCm global hardware queue handle (kineto "hsa_queue"). Drives the
+  // Process-local ROCm queue ID (kineto "hsa_queue"). Drives the
   // `hw_queue_iid`; also left in `remaining` for the dynamic fallback.
   std::optional<uint64_t> hsaQueue;
   // CUDA context id (kineto "context") — distinct from the per-process
@@ -3730,17 +3730,19 @@ PerfettoTraceLogger::GenericGpuHardwareTracks PerfettoTraceLogger::
   tracks.queueUuid =
       getOrCreateGenericGpuTrackUuid("hardware_queue_" + descriptorKey);
 
-  // Hardware IDs are GPU-scoped, unlike track UUIDs and sequence-local IIDs.
-  // Preserve native channel IDs and HSA handles for other data sources.
-  // Give synthetic lanes a separate range above the 32-bit channel IDs;
-  // stream fallbacks are process-local, named hardware lanes are not.
-  if (!queueName.empty() || hwQueueKey.kind == HwQueueKey::Kind::Stream) {
-    const auto hash = queueName.empty()
-        ? fnv1a64(std::to_string(processUuid_) + "_" + descriptorKey)
-        : fnv1a64(descriptorKey);
-    tracks.hwQueueId = hash | (uint64_t{1} << 63);
-  } else {
+  // Preserve GPU-scoped CUPTI channel IDs. Keep derived IDs above the
+  // 32-bit channel range and independent of sequence-local interning order.
+  constexpr uint64_t kDerivedId = uint64_t{1} << 63;
+  if (!queueName.empty()) {
+    tracks.hwQueueId = fnv1a64(descriptorKey) | kDerivedId;
+  } else if (hwQueueKey.kind == HwQueueKey::Kind::Channel) {
     tracks.hwQueueId = hwQueueKey.id;
+  } else {
+    // HSA queue IDs and stream fallbacks are process-local. The key already
+    // includes the kind, device and raw ID. For HSA it deliberately excludes
+    // the HIP stream: multiple streams may share one queue.
+    const auto hash = fnv1a64(std::to_string(processUuid_) + "_" + descriptorKey);
+    tracks.hwQueueId = hash | kDerivedId;
   }
   byQueue.emplace(hwQueueIid, tracks);
   return tracks;
@@ -4194,7 +4196,7 @@ void PerfettoTraceLogger::emitGpuRenderStage(
   //   1. `hwQueueIidOverride` (fixed lane, e.g. fallback GPU_USER_ANNOTATION)
   //   2. `launchInfo.hwQueueName` (producer-supplied queue name, e.g. MTIA)
   //   3. `launchInfo.channel` (CUPTI HW `channelID`)
-  //   4. `launchInfo.hsaQueue` (ROCm global `hsa_queue` handle)
+  //   4. `launchInfo.hsaQueue` (process-local ROCm `hsa_queue` ID)
   //   5. registered subdevice resource name (cached on `ResourceEntry`)
   //   6. stream id fallback
   HwQueueKey hwQueueKey{};
@@ -4256,8 +4258,7 @@ void PerfettoTraceLogger::emitGpuRenderStage(
         cachedQueueName = std::string(isHip ? "Queue #" : "Channel #") +
             std::to_string(*launchInfo.channel);
       } else if (launchInfo.hsaQueue) {
-        // The raw HSA queue handle is a large pointer-like value; remap it to a
-        // small per-device ordinal for display.
+        // Display a small per-device ordinal rather than the raw HSA queue ID.
         const uint64_t displayIndex =
             getOrCreateHsaQueueDisplayIndex(deviceId, *launchInfo.hsaQueue);
         cachedQueueName = "Queue #" + std::to_string(displayIndex);
