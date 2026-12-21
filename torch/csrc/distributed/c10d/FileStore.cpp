@@ -6,8 +6,6 @@
 #include <cstdint>
 
 #ifdef _WIN32
-#include <c10/util/FileSystem.h>
-#include <c10/util/Unicode.h>
 #include <c10/util/win32-headers.h>
 #include <fileapi.h>
 #include <io.h>
@@ -139,18 +137,18 @@ class Lock {
 class File {
  public:
   explicit File(
+#ifdef _WIN32
+      const std::filesystem::path& path,
+#else
       const std::string& path,
+#endif
       int flags,
       std::chrono::milliseconds timeout) {
     const auto start = std::chrono::steady_clock::now();
-#ifdef _WIN32
-    const auto widePath = c10::u8u16(path);
-#endif
     while (true) {
 #ifdef _WIN32
-      fd_ = syscall([&widePath, flags] {
-        return ::_wopen(
-            widePath.c_str(), flags | _O_BINARY, _S_IREAD | _S_IWRITE);
+      fd_ = syscall([&path, flags] {
+        return ::_wopen(path.c_str(), flags | _O_BINARY, _S_IREAD | _S_IWRITE);
       });
 #else
       fd_ = syscall([capture0 = path.c_str(), flags] {
@@ -166,8 +164,7 @@ class File {
 #ifdef _WIN32
       // if the parent folder doesn't exist it will never be able to create the
       // file so we can skip the retry
-      if (!c10::filesystem::exists(
-              c10::filesystem::path(widePath).parent_path())) {
+      if (!std::filesystem::exists(path.parent_path())) {
         break;
       }
 #endif
@@ -178,7 +175,7 @@ class File {
       }
       std::this_thread::sleep_for(std::chrono::milliseconds(10));
     }
-    SYSASSERT(fd_, "open(" + path + ")");
+    SYSASSERT(fd_, "open");
   }
   File(const File&) = delete;
   File& operator=(const File&) = delete;
@@ -294,11 +291,32 @@ off_t refresh(
   return pos;
 }
 
+#ifdef _WIN32
+std::filesystem::path narrowPath(const std::string& path) {
+  try {
+    return std::filesystem::path(path);
+  } catch (const std::system_error& error) {
+    C10_THROW_ERROR(DistStoreError, error.what());
+  }
+}
+#endif
+
 } // namespace
 
 FileStore::FileStore(std::string path, int numWorkers)
-    : path_(std::move(path)),
+#ifdef _WIN32
+    : FileStore(path, numWorkers, narrowPath(path)) {
+}
 
+FileStore::FileStore(
+    std::string path,
+    int numWorkers,
+    std::filesystem::path nativePath)
+#endif
+    : path_(std::move(path)),
+#ifdef _WIN32
+      nativePath_(std::move(nativePath)),
+#endif
       numWorkers_(numWorkers),
       cleanupKey_("cleanup/"),
       refCountKey_("refcount/"),
@@ -308,7 +326,11 @@ FileStore::FileStore(std::string path, int numWorkers)
 }
 
 c10::intrusive_ptr<Store> FileStore::clone() {
+#ifdef _WIN32
+  return c10::make_intrusive<FileStore>(path_, numWorkers_, nativePath_);
+#else
   return c10::make_intrusive<FileStore>(path_, numWorkers_);
+#endif
 }
 
 // NOLINTNEXTLINE(bugprone-exception-escape)
@@ -319,14 +341,7 @@ FileStore::~FileStore() {
   // occur between that code and this destructor. As a result, we check for
   // file existence before cleanup
 #ifdef _WIN32
-  std::wstring widePath;
-  try {
-    widePath = c10::u8u16(path_);
-  } catch (...) {
-    // Skip cleanup if the path cannot be converted during destruction.
-    return;
-  }
-  int res = syscall([&widePath] { return ::_waccess(widePath.c_str(), 0); });
+  int res = syscall([this] { return ::_waccess(nativePath_.c_str(), 0); });
 #else
   int res =
       syscall([filepath = path_.c_str()] { return ::access(filepath, F_OK); });
@@ -346,7 +361,7 @@ FileStore::~FileStore() {
   if (refCount == 0 && numWorkers_ >= 0 && numFinishedWorker >= numWorkers_) {
     // Best effort removal without checking the return
 #ifdef _WIN32
-    ::_wremove(widePath.c_str());
+    ::_wremove(nativePath_.c_str());
 #else
     ::remove(path_.c_str());
 #endif
@@ -356,7 +371,7 @@ FileStore::~FileStore() {
 void FileStore::set(const std::string& key, const std::vector<uint8_t>& value) {
   std::string regKey = regularPrefix_ + key;
   std::unique_lock<std::mutex> l(activeFileOpLock_);
-  File file(path_, O_RDWR | O_CREAT, timeout_);
+  File file(nativePath(), O_RDWR | O_CREAT, timeout_);
   auto lock = file.lockExclusive();
   file.seek(0, SEEK_END);
   file.write(regKey);
@@ -369,7 +384,7 @@ std::vector<uint8_t> FileStore::compareSet(
     const std::vector<uint8_t>& desiredValue) {
   std::string regKey = regularPrefix_ + key;
   std::unique_lock<std::mutex> l(activeFileOpLock_);
-  File file(path_, O_RDWR | O_CREAT, timeout_);
+  File file(nativePath(), O_RDWR | O_CREAT, timeout_);
   auto lock = file.lockExclusive();
   // Always refresh since even though the key exists in the cache,
   // it might be outdated
@@ -396,7 +411,7 @@ std::vector<uint8_t> FileStore::get(const std::string& key) {
   const auto start = std::chrono::steady_clock::now();
   while (true) {
     std::unique_lock<std::mutex> l(activeFileOpLock_);
-    File file(path_, O_RDONLY, timeout_);
+    File file(nativePath(), O_RDONLY, timeout_);
     auto lock = file.lockShared();
     auto size = file.size();
     if (!cache_.contains(regKey) && size == pos_) {
@@ -428,7 +443,7 @@ std::vector<uint8_t> FileStore::get(const std::string& key) {
 
 int64_t FileStore::addHelper(const std::string& key, int64_t i) {
   std::unique_lock<std::mutex> l(activeFileOpLock_);
-  File file(path_, O_RDWR | O_CREAT, timeout_);
+  File file(nativePath(), O_RDWR | O_CREAT, timeout_);
   auto lock = file.lockExclusive();
   pos_ = refresh(file, pos_, cache_, deletePrefix_);
 
@@ -455,7 +470,7 @@ int64_t FileStore::add(const std::string& key, int64_t value) {
 
 int64_t FileStore::getNumKeys() {
   std::unique_lock<std::mutex> l(activeFileOpLock_);
-  File file(path_, O_RDONLY, timeout_);
+  File file(nativePath(), O_RDONLY, timeout_);
   auto lock = file.lockShared();
   pos_ = refresh(file, pos_, cache_, deletePrefix_);
   return static_cast<int64_t>(cache_.size());
@@ -464,7 +479,7 @@ int64_t FileStore::getNumKeys() {
 bool FileStore::deleteKey(const std::string& key) {
   std::string deleteKey = deletePrefix_ + regularPrefix_ + key;
   std::unique_lock<std::mutex> l(activeFileOpLock_);
-  File file(path_, O_RDWR, timeout_);
+  File file(nativePath(), O_RDWR, timeout_);
   auto lock = file.lockExclusive();
   file.seek(0, SEEK_END);
   file.write(deleteKey);
@@ -474,7 +489,7 @@ bool FileStore::deleteKey(const std::string& key) {
 
 bool FileStore::check(const std::vector<std::string>& keys) {
   std::unique_lock<std::mutex> l(activeFileOpLock_);
-  File file(path_, O_RDONLY, timeout_);
+  File file(nativePath(), O_RDONLY, timeout_);
   auto lock = file.lockShared();
   pos_ = refresh(file, pos_, cache_, deletePrefix_);
 
@@ -512,7 +527,7 @@ void FileStore::wait(
 
 std::vector<std::string> FileStore::listKeys() {
   std::unique_lock<std::mutex> l(activeFileOpLock_);
-  File file(path_, O_RDONLY, timeout_);
+  File file(nativePath(), O_RDONLY, timeout_);
   auto lock = file.lockShared();
   pos_ = refresh(file, pos_, cache_, deletePrefix_);
   std::vector<std::string> keys;
