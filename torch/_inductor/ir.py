@@ -10953,8 +10953,6 @@ class FallbackKernel(ExternKernelAlloc):
                         "%s is missing a c-shim implementation, using proxy executor as fallback",
                         kernel,
                     )
-        else:
-            self.use_runtime_dispatch = False
 
         # Scalars the C-shim's double ABI cannot represent must use the proxy executor
         # instead; see _cshim_scalar_abi_forces_proxy.
@@ -11070,18 +11068,24 @@ class FallbackKernel(ExternKernelAlloc):
     def _uses_aot_proxy_executor(
         kernel: _OpOverloads, device: torch.device | None
     ) -> bool:
-        # Share codegen's c-shim availability check: an op with no c-shim
-        # is dispatched through the AOT ProxyExecutor, whose only runtime channels are an
-        # int64[] and an AtenTensorHandle[]. That is the path where a Python scalar bound
-        # to a Tensor-typed schema arg cannot be serialized (fill_args has no channel for
-        # it). C-shim ops handle scalar-in-Tensor-slot already (codegen_scalar_to_tensor),
-        # so restricting to the proxy path keeps this change to cases that otherwise fail.
+        # Decide whether cpp_wrapper dispatches `kernel` through the AOT
+        # ProxyExecutor (True) or emits a direct C-shim call (False). Ops in
+        # custom_ops_to_c_shims, shimmed aten ops, and _QUANTIZED_OPS_WITH_C_SHIM
+        # get direct calls; everything else uses the proxy executor.
+        #
+        # Also queried by _materialize_scalar_tensor_args: the proxy executor
+        # only passes int64[] and AtenTensorHandle[] at runtime, so Python
+        # scalars bound to Tensor-typed schema args must be materialized there
+        # (C-shim ops handle them via codegen_scalar_to_tensor).
         if not V.graph.cpp_wrapper:
             return False
         if kernel.namespace == "aten":
             return str(kernel) not in get_aten_c_shim_ops(device)
         if kernel.namespace == "_quantized":
-            return str(kernel) not in _QUANTIZED_OPS_WITH_C_SHIM
+            return (
+                str(kernel) not in _QUANTIZED_OPS_WITH_C_SHIM
+                and kernel not in config.aot_inductor.custom_ops_to_c_shims
+            )
         return kernel not in config.aot_inductor.custom_ops_to_c_shims
 
     @staticmethod
