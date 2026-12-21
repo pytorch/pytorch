@@ -3560,7 +3560,7 @@ class TestForkCheckoutPreconditionsHold(unittest.TestCase):
     # an input that overrides it, drops the untrusted-content rules silently.
     BASE_ACTION = (
         "anthropics/claude-code-action/base-action@"
-        "9ca9355b36297178e28d37c799d1c9c8a28e6507"
+        "92108e372b32161ccd627db3f850fe4b36e58a10"
     )
 
     def test_the_model_steps_run_base_action(self):
