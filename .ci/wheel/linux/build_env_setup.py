@@ -26,7 +26,6 @@ import argparse
 import json
 import os
 import platform
-import re
 import shutil
 import subprocess
 import sys
@@ -420,14 +419,15 @@ def header_version(
     path = next(include_dir.rglob(header), None)
     if path is None:
         raise FileNotFoundError(f"{header} not found under {include_dir}")
-    text = path.read_text(errors="replace")
-    values = []
-    for macro in macros:
-        match = re.search(rf"^\s*#\s*define\s+{macro}\s+(\d+)", text, re.MULTILINE)
-        if match is None:
-            raise ValueError(f"{macro} not defined in {path}")
-        values.append(int(match.group(1)))
-    return tuple(values)
+    defines = {}
+    for line in path.read_text(errors="replace").splitlines():
+        tokens = line.replace("#", "# ", 1).split()
+        if tokens[:2] == ["#", "define"] and len(tokens) >= 4 and tokens[3].isdigit():
+            defines.setdefault(tokens[2], int(tokens[3]))
+    missing = [m for m in macros if m not in defines]
+    if missing:
+        raise ValueError(f"{', '.join(missing)} not defined in {path}")
+    return tuple(defines[m] for m in macros)
 
 
 def check_cuda_requirement_pins(requirements: str, cuda_home: Path) -> list[str]:

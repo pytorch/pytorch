@@ -17,16 +17,12 @@ import ast
 import json
 import os
 import re
-import sys
 from pathlib import Path
 from typing import NamedTuple
 
 
 SCRIPT_DIR = Path(__file__).absolute().parent
 REPO_ROOT = SCRIPT_DIR.parent.parent
-
-sys.path.insert(0, str(REPO_ROOT / ".ci" / "wheel"))
-from dependency_pins import find_requirement, pin_mismatch, release_tuple
 
 
 CUDA_ARCHES = ["13.2", "13.4", "13.5"]
@@ -317,235 +313,6 @@ def validate_cudnn_version_consistency(arch_version: str) -> None:
             f"cuDNN version mismatch for CUDA {arch_version}: "
             f"Linux has {linux_ver} (.ci/docker/common/install_cuda.sh) "
             f"but Windows has {windows_ver} (.ci/pytorch/windows/internal/cuda_install.bat)"
-        )
-
-
-# Wheels versioned with the oneAPI release (YYYY.N.P) that the XPU builders install.
-XPU_ONEAPI_PACKAGES = (
-    "intel-cmplr-lib-rt",
-    "intel-cmplr-lib-ur",
-    "intel-cmplr-lic-rt",
-    "intel-sycl-rt",
-    "onemkl-license",
-    "onemkl-sycl-blas",
-    "onemkl-sycl-dft",
-    "onemkl-sycl-lapack",
-    "onemkl-sycl-rng",
-    "onemkl-sycl-sparse",
-    "dpcpp-cpp-rt",
-    "intel-opencl-rt",
-    "mkl",
-    "intel-openmp",
-)
-
-
-def _check_pin(
-    label: str,
-    requirements: str,
-    package: str,
-    platform_system: str,
-    builder_version: str,
-    source: str,
-    strict: bool | None = None,
-) -> None:
-    """Check a pin against its builder with the policy in .ci/wheel/dependency_pins.py."""
-    req = find_requirement(requirements, package, platform_system)
-    if req is None:
-        raise RuntimeError(
-            f"{label}: no {platform_system} requirement for {package}, "
-            f"but {source} installs {builder_version}"
-        )
-    error = pin_mismatch(req, release_tuple(builder_version), strict)
-    if error:
-        raise RuntimeError(f"{label}: {platform_system} {error}, installed by {source}")
-
-
-_INSTALL_CUDA_SH = ".ci/docker/common/install_cuda.sh"
-_CUDA_INSTALL_BAT = ".ci/pytorch/windows/internal/cuda_install.bat"
-
-
-def _install_cuda_body(arch_version: str) -> str:
-    """Return the body of install_<XY> in install_cuda.sh for arch_version."""
-    fn = f"install_{arch_version.replace('.', '')}"
-    text = (REPO_ROOT / _INSTALL_CUDA_SH).read_text()
-    m = re.search(rf"^function {fn} \{{\n(.*?)^\}}", text, re.MULTILINE | re.DOTALL)
-    if m is None:
-        raise RuntimeError(f"{_INSTALL_CUDA_SH} has no {fn}")
-    return m.group(1)
-
-
-def _install_cuda_var(arch_version: str, name: str) -> str | None:
-    m = re.search(rf"^\s*{name}=(\S+)", _install_cuda_body(arch_version), re.MULTILINE)
-    return m.group(1) if m else None
-
-
-def validate_cuda_toolkit_dep_consistency(
-    arch_version: str, platform_system: str
-) -> None:
-    label = f"CUDA {arch_version}"
-    if platform_system == "Linux":
-        m = re.search(
-            r"^\s*install_cuda (\S+)", _install_cuda_body(arch_version), re.MULTILINE
-        )
-        if m is None:
-            raise RuntimeError(f"{label}: no install_cuda call in {_INSTALL_CUDA_SH}")
-        builder, source = m.group(1), _INSTALL_CUDA_SH
-        if CUDA_ARCHES_FULL_VERSION[arch_version] != builder:
-            raise RuntimeError(
-                f"{label}: CUDA_ARCHES_FULL_VERSION is {CUDA_ARCHES_FULL_VERSION[arch_version]}, "
-                f"but {source} installs {builder}"
-            )
-        requirements = PYTORCH_EXTRA_INSTALL_REQUIREMENTS[arch_version]["linux"]
-    else:
-        text = (REPO_ROOT / _CUDA_INSTALL_BAT).read_text()
-        label_name = f":cuda{arch_version.replace('.', '')}"
-        m = re.search(
-            rf"^{label_name}\s*$.*?CUDA_INSTALL_VERSION=(\S+)",
-            text,
-            re.MULTILINE | re.DOTALL,
-        )
-        if m is None:
-            raise RuntimeError(
-                f"{label}: no CUDA_INSTALL_VERSION under {label_name} in {_CUDA_INSTALL_BAT}"
-            )
-        builder, source = m.group(1), _CUDA_INSTALL_BAT
-        requirements = PYTORCH_EXTRA_INSTALL_REQUIREMENTS[arch_version]["windows"]
-    _check_pin(
-        label,
-        requirements,
-        "cuda-toolkit",
-        platform_system,
-        builder,
-        source,
-        strict=True,
-    )
-
-
-def validate_cudnn_dep_consistency(arch_version: str, platform_system: str) -> None:
-    if platform_system == "Linux":
-        builder = _parse_linux_cudnn_versions().get(arch_version)
-        source, key = _INSTALL_CUDA_SH, "linux"
-    else:
-        builder = _parse_windows_cudnn_versions().get(arch_version)
-        source, key = _CUDA_INSTALL_BAT, "windows"
-    if builder is None:
-        raise RuntimeError(f"CUDA {arch_version}: no cuDNN version in {source}")
-    requirements = PYTORCH_EXTRA_INSTALL_REQUIREMENTS[arch_version][key]
-    _check_pin(
-        f"CUDA {arch_version}",
-        requirements,
-        "nvidia-cudnn",
-        platform_system,
-        builder,
-        source,
-    )
-
-
-def validate_cublas_dep_consistency(arch_version: str) -> None:
-    # Without CUBLAS_VERSION the builder keeps the runfile's cuBLAS, whose version
-    # is not in the repo; build_env_setup.py checks that case at build time.
-    builder = _install_cuda_var(arch_version, "CUBLAS_VERSION")
-    if builder is None:
-        return
-    label = f"CUDA {arch_version}"
-    requirements = PYTORCH_EXTRA_INSTALL_REQUIREMENTS[arch_version]["linux"]
-    toolkit = find_requirement(requirements, "cuda-toolkit", "Linux")
-    if toolkit is not None and "cublas" in toolkit.requirement.extras:
-        raise RuntimeError(
-            f"{label}: {_INSTALL_CUDA_SH} replaces the toolkit's cuBLAS with {builder}, "
-            f"so drop [cublas] from {toolkit.text} and pin nvidia-cublas instead"
-        )
-    _check_pin(label, requirements, "nvidia-cublas", "Linux", builder, _INSTALL_CUDA_SH)
-
-
-def validate_cusparselt_dep_consistency(arch_version: str) -> None:
-    builder = _install_cuda_var(arch_version, "CUSPARSELT_VERSION")
-    if builder is None:
-        raise RuntimeError(
-            f"CUDA {arch_version}: no CUSPARSELT_VERSION in {_INSTALL_CUDA_SH}"
-        )
-    requirements = PYTORCH_EXTRA_INSTALL_REQUIREMENTS[arch_version]["linux"]
-    _check_pin(
-        f"CUDA {arch_version}",
-        requirements,
-        "nvidia-cusparselt",
-        "Linux",
-        builder,
-        _INSTALL_CUDA_SH,
-    )
-
-
-def validate_nvshmem_dep_consistency(arch_version: str) -> None:
-    text = (REPO_ROOT / _INSTALL_CUDA_SH).read_text()
-    m = re.search(r"^NVSHMEM_VERSION=(\S+)", text, re.MULTILINE)
-    if m is None:
-        raise RuntimeError(f"no NVSHMEM_VERSION in {_INSTALL_CUDA_SH}")
-    requirements = PYTORCH_EXTRA_INSTALL_REQUIREMENTS[arch_version]["linux"]
-    _check_pin(
-        f"CUDA {arch_version}",
-        requirements,
-        "nvidia-nvshmem",
-        "Linux",
-        m.group(1),
-        _INSTALL_CUDA_SH,
-    )
-
-
-def validate_xpu_dep_consistency(platform_system: str) -> None:
-    if platform_system == "Linux":
-        source, pattern = (
-            ".ci/docker/manywheel/Dockerfile_2_28",
-            r"^ENV XPU_VERSION (\S+)",
-        )
-        installer, branch = ".ci/docker/common/install_xpu.sh", '"$XPU_VERSION" == "{}"'
-    else:
-        source, pattern = (
-            ".ci/pytorch/binary_windows_build.sh",
-            r"^\s*export XPU_VERSION=(\S+)",
-        )
-        installer, branch = (
-            ".ci/pytorch/windows/internal/xpu_install.bat",
-            "[%XPU_VERSION%]==[{}]",
-        )
-    m = re.search(pattern, (REPO_ROOT / source).read_text(), re.MULTILINE)
-    if m is None:
-        raise RuntimeError(f"no XPU_VERSION in {source}")
-    xpu_version = m.group(1)
-    # An XPU_VERSION without its own branch silently installs the default bundle.
-    if branch.format(xpu_version) not in (REPO_ROOT / installer).read_text():
-        raise RuntimeError(
-            f"{installer} has no branch for XPU_VERSION {xpu_version} ({source})"
-        )
-    requirements = PYTORCH_EXTRA_INSTALL_REQUIREMENTS["xpu"]
-    for package in XPU_ONEAPI_PACKAGES:
-        req = find_requirement(requirements, package, platform_system)
-        error = req and pin_mismatch(req, release_tuple(xpu_version), strict=True)
-        if error:
-            raise RuntimeError(
-                f"XPU: {platform_system} {error}, oneAPI installed by {source}"
-            )
-
-
-def validate_rocm_dep_consistency() -> None:
-    # The ROCm builder image installs rocm==<GPU_ARCH_VERSION>.* (install_rocm.sh).
-    for arch_version in ROCM_ARCHES:
-        req = find_requirement(
-            PYTORCH_EXTRA_INSTALL_REQUIREMENTS[arch_version], "rocm", "Linux"
-        )
-        if req is None or str(req.requirement.specifier) != f"=={arch_version}.*":
-            raise RuntimeError(
-                f"ROCm {arch_version}: wheel must require rocm=={arch_version}.* to match "
-                f"its builder image, got {req.text if req else 'no rocm requirement'}"
-            )
-    # binary_populate_env.sh pins the preview wheel to rocm-preview.txt, the same
-    # pin the preview builder image installs, so the matrix leaves it open.
-    req = find_requirement(
-        PYTORCH_EXTRA_INSTALL_REQUIREMENTS[ROCM_PREVIEW.arch], "rocm", "Linux"
-    )
-    if req is None or str(req.requirement.specifier):
-        raise RuntimeError(
-            "ROCm preview: the matrix requirement must stay unpinned (binary_populate_env.sh "
-            f"pins it to rocm-preview.txt), got {req.text if req else 'no rocm requirement'}"
         )
 
 
@@ -892,18 +659,7 @@ arch_version = ""
 for arch_version in CUDA_ARCHES:
     validate_nccl_dep_consistency(arch_version)
     validate_cudnn_version_consistency(arch_version)
-    validate_cuda_toolkit_dep_consistency(arch_version, "Linux")
-    validate_cudnn_dep_consistency(arch_version, "Linux")
-    validate_cublas_dep_consistency(arch_version)
-    validate_cusparselt_dep_consistency(arch_version)
-    validate_nvshmem_dep_consistency(arch_version)
-for arch_version in CUDA_WINDOWS_ARCHES:
-    validate_cuda_toolkit_dep_consistency(arch_version, "Windows")
-    validate_cudnn_dep_consistency(arch_version, "Windows")
 del arch_version
-validate_xpu_dep_consistency("Linux")
-validate_xpu_dep_consistency("Windows")
-validate_rocm_dep_consistency()
 validate_runtime_release_table_consistency()
 
 

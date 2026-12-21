@@ -1296,6 +1296,34 @@ command = [
 ]
 
 [[linter]]
+code = 'BINARY_DEPENDENCY_PINS'
+include_patterns = [
+    '.ci/docker/ci_commit_pins/nccl*.txt',
+    '.ci/docker/ci_commit_pins/rocm-preview.txt',
+    '.ci/docker/common/install_cuda.sh',
+    '.ci/docker/common/install_cusparselt.sh',
+    '.ci/docker/common/install_nccl.sh',
+    '.ci/docker/common/install_xpu.sh',
+    '.ci/docker/manywheel/Dockerfile_2_28',
+    '.ci/pytorch/binary_windows_build.sh',
+    '.ci/pytorch/windows/internal/cuda_install.bat',
+    '.ci/pytorch/windows/internal/xpu_install.bat',
+    '.ci/wheel/dependency_pins.py',
+    '.github/scripts/generate_binary_build_matrix.py',
+    'tools/linter/adapters/binary_dependency_pins_linter.py',
+]
+command = [
+    'uv',
+    'run',
+    '--python',
+    '3.11',
+    '--script',
+    'tools/linter/adapters/binary_dependency_pins_linter.py',
+    '--',
+    '@{{PATHSFILE}}'
+]
+
+[[linter]]
 code = 'WORKFLOWSYNC'
 include_patterns = [
     '.github/workflows/*.yml',

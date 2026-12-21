@@ -1,29 +1,21 @@
 # Owner(s): ["module: ci"]
-"""Check binary wheel dependency pins against the builders that produce the wheels.
+"""Tests for the binary dependency pin checks.
 
-The pins in PYTORCH_EXTRA_INSTALL_REQUIREMENTS and the library versions the
-builders install live in separate files; when they drift apart, a wheel installs
-a library it was not built against (https://github.com/pytorch/pytorch/issues/210265).
-
-generate_binary_build_matrix.py checks each library at import time
-(validate_*_dep_consistency), comparing Linux pins with the Linux builder and
-Windows pins with the Windows builder. TestMatrixValidators makes sure each of
-those checks rejects a wrong pin. Libraries bundled in the CUDA runfile have no
-version in the repo; check_cuda_requirement_pins in build_env_setup.py reads them
-from the builder image at wheel build time, tested by TestCudaBuildTimeCheck.
+TestPinPolicy covers the strict/semver policy in .ci/wheel/dependency_pins.py,
+TestLinter the BINARY_DEPENDENCY_PINS lintrunner linter (pins against the builder
+versions in the repo), and TestCudaBuildTimeCheck check_cuda_requirement_pins in
+build_env_setup.py (pins against the headers in the builder image).
 """
 
 from __future__ import annotations
 
 import importlib.util
 import json
-import re
 import sys
 import tempfile
 import unittest
 from pathlib import Path
 from typing import TYPE_CHECKING
-from unittest import mock
 
 
 if TYPE_CHECKING:
@@ -48,6 +40,10 @@ build_env_setup = load_module(
 )
 dependency_pins = load_module(
     "dependency_pins", REPO_ROOT / ".ci/wheel/dependency_pins.py"
+)
+linter = load_module(
+    "binary_dependency_pins_linter",
+    REPO_ROOT / "tools/linter/adapters/binary_dependency_pins_linter.py",
 )
 matrix = load_module(
     "generate_binary_build_matrix",
@@ -75,10 +71,12 @@ def pin_in(key: str, platform_key: str | None, package: str) -> str:
 
 
 def search_pin(text: str, package: str) -> str:
-    m = re.search(rf"{re.escape(package)}[\w.-]*(?:\[[^\]]*\])?==[\w.*]+", text)
-    if m is None:
-        raise AssertionError(f"no == pin for {package}")
-    return m.group(0)
+    """The first ==-pinned requirement of package in a pipe-separated string."""
+    for entry in text.split("|"):
+        requirement = entry.partition(";")[0].strip()
+        if requirement.startswith(package) and "==" in requirement:
+            return requirement
+    raise AssertionError(f"no == pin for {package}")
 
 
 def bumped(pin: str) -> str:
@@ -149,112 +147,91 @@ class TestPinPolicy(unittest.TestCase):
         )
 
 
-class TestMatrixValidators(unittest.TestCase):
-    """The validate_*_dep_consistency checks in generate_binary_build_matrix.py.
+class TestLinter(unittest.TestCase):
+    """binary_dependency_pins_linter.check_all on the matrix with one pin changed."""
 
-    They already ran when the module was imported, so the repo is consistent; each
-    test changes one pin in memory and expects the matching check to reject it.
-    """
+    def errors(self, patch: dict) -> list[str]:
+        return linter.check_all(
+            {**matrix.PYTORCH_EXTRA_INSTALL_REQUIREMENTS, **patch}, matrix
+        )
 
-    def assert_rejects(self, patch: dict, check, *args) -> None:
-        with mock.patch.dict(matrix.PYTORCH_EXTRA_INSTALL_REQUIREMENTS, patch):
-            with self.assertRaises(RuntimeError):
-                check(*args)
+    def assert_rejects(self, patch: dict, package: str) -> None:
+        errors = self.errors(patch)
+        self.assertTrue(errors, f"no error for changed {package} pin")
+        self.assertTrue(all(package in e for e in errors), errors)
+
+    def test_repo_is_consistent(self) -> None:
+        self.assertEqual(self.errors({}), [])
 
     def test_cuda_linux(self) -> None:
         # Strict pins reject a newer runtime; semver pins only an older one.
         for arch in matrix.CUDA_ARCHES:
-            for package, check, change in (
-                ("cuda-toolkit", matrix.validate_cuda_toolkit_dep_consistency, bumped),
-                ("nvidia-cudnn", matrix.validate_cudnn_dep_consistency, lowered),
-                (
-                    "nvidia-cusparselt",
-                    matrix.validate_cusparselt_dep_consistency,
-                    lowered,
-                ),
-                ("nvidia-nvshmem", matrix.validate_nvshmem_dep_consistency, bumped),
-                ("nvidia-nccl", matrix.validate_nccl_dep_consistency, bumped),
+            for package, change in (
+                ("cuda-toolkit", bumped),
+                ("nvidia-cudnn", lowered),
+                ("nvidia-cusparselt", lowered),
+                ("nvidia-nvshmem", bumped),
+                ("nvidia-nccl", lowered),
             ):
                 with self.subTest(arch=arch, package=package):
                     pin = pin_in(arch, "linux", package)
-                    args = (
-                        (arch, "Linux")
-                        if package in ("cuda-toolkit", "nvidia-cudnn")
-                        else (arch,)
-                    )
                     self.assert_rejects(
-                        with_pin(arch, "linux", pin, change(pin)), check, *args
+                        with_pin(arch, "linux", pin, change(pin)), package
+                    )
+
+    def test_cuda_windows(self) -> None:
+        for arch in matrix.CUDA_WINDOWS_ARCHES:
+            for package, change in (
+                ("cuda-toolkit", bumped),
+                ("nvidia-cudnn", lowered),
+            ):
+                with self.subTest(arch=arch, package=package):
+                    pin = pin_in(arch, "windows", package)
+                    errors = self.errors(with_pin(arch, "windows", pin, change(pin)))
+                    self.assertTrue(
+                        errors and all("Windows" in e and package in e for e in errors),
+                        errors,
                     )
 
     def test_semver_accepts_newer_runtime(self) -> None:
         arch = matrix.CUDA_ARCHES[0]
         pin = pin_in(arch, "linux", "nvidia-cudnn")
-        with mock.patch.dict(
-            matrix.PYTORCH_EXTRA_INSTALL_REQUIREMENTS,
-            with_pin(arch, "linux", pin, bumped(pin)),
-        ):
-            matrix.validate_cudnn_dep_consistency(arch, "Linux")
-
-    def test_cuda_windows(self) -> None:
-        for arch in matrix.CUDA_WINDOWS_ARCHES:
-            for package, check, change in (
-                ("cuda-toolkit", matrix.validate_cuda_toolkit_dep_consistency, bumped),
-                ("nvidia-cudnn", matrix.validate_cudnn_dep_consistency, lowered),
-            ):
-                with self.subTest(arch=arch, package=package):
-                    pin = pin_in(arch, "windows", package)
-                    self.assert_rejects(
-                        with_pin(arch, "windows", pin, change(pin)),
-                        check,
-                        arch,
-                        "Windows",
-                    )
-
-    def test_windows_pin_does_not_affect_linux(self) -> None:
-        arch = matrix.CUDA_WINDOWS_ARCHES[0]
-        pin = pin_in(arch, "windows", "nvidia-cudnn")
-        with mock.patch.dict(
-            matrix.PYTORCH_EXTRA_INSTALL_REQUIREMENTS,
-            with_pin(arch, "windows", pin, lowered(pin)),
-        ):
-            matrix.validate_cudnn_dep_consistency(arch, "Linux")
+        self.assertEqual(self.errors(with_pin(arch, "linux", pin, bumped(pin))), [])
 
     def test_nvshmem_210265(self) -> None:
         # The 2.16.0 cu135 wheels: built with NVSHMEM 3.8.0, pinned to 3.7.2.
         arch = matrix.CUDA_ARCHES[-1]
         pin = pin_in(arch, "linux", "nvidia-nvshmem")
-        patch = with_pin(arch, "linux", pin, "nvidia-nvshmem-cu13==3.7.2")
-        self.assert_rejects(patch, matrix.validate_nvshmem_dep_consistency, arch)
+        self.assert_rejects(
+            with_pin(arch, "linux", pin, "nvidia-nvshmem-cu13==3.7.2"), "nvidia-nvshmem"
+        )
 
     def test_cublas_override(self) -> None:
         for arch in matrix.CUDA_ARCHES:
-            if matrix._install_cuda_var(arch, "CUBLAS_VERSION") is None:
+            if "nvidia-cublas" not in linter.linux_cuda_builder(arch):
                 continue
             with self.subTest(arch=arch):
                 linux = matrix.PYTORCH_EXTRA_INSTALL_REQUIREMENTS[arch]["linux"]
-                cublas = re.search(r"nvidia-cublas[^;]*", linux).group(0)  # type: ignore[union-attr]
+                cublas = next(
+                    e.partition(";")[0].strip()
+                    for e in linux.split("|")
+                    if "nvidia-cublas" in e
+                )
                 self.assert_rejects(
                     with_pin(arch, "linux", cublas, "nvidia-cublas==1.0.0"),
-                    matrix.validate_cublas_dep_consistency,
-                    arch,
+                    "nvidia-cublas",
                 )
 
     def test_xpu(self) -> None:
         pin = pin_in("xpu", None, "intel-sycl-rt")
-        for platform_system in ("Linux", "Windows"):
-            with self.subTest(platform_system=platform_system):
-                self.assert_rejects(
-                    with_pin("xpu", None, pin, "intel-sycl-rt==2025.9.0"),
-                    matrix.validate_xpu_dep_consistency,
-                    platform_system,
-                )
+        errors = self.errors(with_pin("xpu", None, pin, "intel-sycl-rt==2025.9.0"))
+        self.assertEqual(len(errors), 2, errors)  # Linux and Windows
 
     def test_rocm(self) -> None:
         arch = matrix.ROCM_ARCHES[-1]
         pin = pin_in(arch, None, "rocm")
         self.assert_rejects(
-            with_pin(arch, None, pin, "rocm[libraries,device-all]==9.9.*"),
-            matrix.validate_rocm_dep_consistency,
+            with_pin(arch, None, pin, "rocm[libraries,device-all]==9.9.*"), "ROCm"
         )
 
 
