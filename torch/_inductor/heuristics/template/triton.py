@@ -5391,7 +5391,8 @@ def _use_xpu_grouped_mm_descriptor_store(
         and xpu_descriptor_store_compatible(layout)
         and not V.graph.sizevars.statically_known_equals(layout.size[-2], 1)
         and _descriptor_shapes_fit_in_int32(
-            [[_descriptor_max_offset(layout.size, layout.stride)]], add_guards=True
+            [[_descriptor_max_offset(layout.size, layout.stride)]],
+            add_guards=not V.graph.aot_mode,
         )
     )
 

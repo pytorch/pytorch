@@ -224,13 +224,14 @@ def get_flydsl_grouped_mm_template_kwargs(
 def _xpu_grouped_mm_operands_compatible(mat_a: TensorBox, mat_b: TensorBox) -> bool:
     # The XPU template only loads through tensor descriptors. Triton does not check
     # a descriptor's base, and an unaligned one silently loads wrong data. One range
-    # check installs at most one guard, and none if it fails.
+    # check installs at most one guard, and none if it fails. Under AOTI the range
+    # must hold without a guard, since AOTI does not check Inductor's guards at runtime.
     if is_unaligned(mat_a) or is_unaligned(mat_b):
         return False
     operands = [(mat.get_size(), mat.get_stride()) for mat in (mat_a, mat_b)]
     return _descriptor_shapes_fit_in_int32(
         [[*size, _descriptor_max_offset(size, stride)] for size, stride in operands],
-        add_guards=True,
+        add_guards=not V.graph.aot_mode,
     )
 
 
