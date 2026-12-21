@@ -512,6 +512,34 @@ class PadMMTest(TestCase):
                 repr(local_cache)
             )
 
+    @inductor_config.patch(force_disable_caches=True)
+    def test_force_disable_caches_skips_pad_cache(self):
+        def bench(fn):
+            fn()
+            return 1.0
+
+        def mm(a, b):
+            return a @ b
+
+        a = torch.rand([61, 61], device=GPU_TYPE)
+        b = torch.rand([61, 61], device=GPU_TYPE)
+        with (
+            unittest.mock.patch(
+                "torch._inductor.fx_passes.pad_mm.is_mm_compute_bound",
+                return_value=True,
+            ),
+            unittest.mock.patch(
+                "torch._inductor.fx_passes.pad_mm.get_do_bench",
+                return_value=bench,
+            ),
+        ):
+            counters.clear()
+            for _ in range(2):
+                torch._dynamo.reset()
+                torch.compile(mm)(a, b)
+        self.assertEqual(counters["inductor"]["pad_mm_bench"], 2)
+        self.assertEqual(len(get_pad_cache().get_local_cache()), 0)
+
     @fresh_cache()
     @inductor_config.patch(max_pointwise_cat_inputs=2)
     def test_exclude_cat_padding(self):
