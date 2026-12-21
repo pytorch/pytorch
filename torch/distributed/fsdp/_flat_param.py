@@ -137,24 +137,27 @@ class ParamInfo:
 
     def __init__(self, param_name: str, module: nn.Module, module_name: str):
         self.param_name = param_name
-        self._module_ref: weakref.ref[nn.Module] | None = (
-            weakref.ref(module) if module is not None else None
-        )
+        self._module_ref: weakref.ref[nn.Module] = weakref.ref(module)
         self.module_name = module_name
 
     @property
-    def module(self) -> nn.Module | None:
-        return self._module_ref() if self._module_ref is not None else None
+    def module(self) -> nn.Module:
+        module = self._module_ref()
+        if module is None:
+            raise RuntimeError(
+                f"ParamInfo.module accessed for {self.param_name!r} "
+                f"(module_name={self.module_name!r}) after the module was "
+                "garbage-collected."
+            )
+        return module
 
-    def __iter__(self):
-        yield self.param_name
-        yield self.module
-        yield self.module_name
+    def __iter__(self) -> Iterator[Any]:
+        return iter((self.param_name, self.module, self.module_name))
 
-    def __repr__(self):
+    def __repr__(self) -> str:
         return (
             f"ParamInfo(param_name={self.param_name!r}, "
-            f"module={self.module!r}, module_name={self.module_name!r})"
+            f"module={self._module_ref()!r}, module_name={self.module_name!r})"
         )
 
 
@@ -190,38 +193,53 @@ class SharedParamInfo:
         prim_module_name: str,
     ):
         self.param_name = param_name
-        self._module_ref: weakref.ref[nn.Module] | None = (
-            weakref.ref(module) if module is not None else None
-        )
+        self._module_ref: weakref.ref[nn.Module] = weakref.ref(module)
         self.module_name = module_name
         self.prim_param_name = prim_param_name
-        self._prim_module_ref: weakref.ref[nn.Module] | None = (
-            weakref.ref(prim_module) if prim_module is not None else None
-        )
+        self._prim_module_ref: weakref.ref[nn.Module] = weakref.ref(prim_module)
         self.prim_module_name = prim_module_name
 
     @property
-    def module(self) -> nn.Module | None:
-        return self._module_ref() if self._module_ref is not None else None
+    def module(self) -> nn.Module:
+        module = self._module_ref()
+        if module is None:
+            raise RuntimeError(
+                f"SharedParamInfo.module accessed for {self.param_name!r} "
+                f"(module_name={self.module_name!r}) after the module was "
+                "garbage-collected."
+            )
+        return module
 
     @property
-    def prim_module(self) -> nn.Module | None:
-        return self._prim_module_ref() if self._prim_module_ref is not None else None
+    def prim_module(self) -> nn.Module:
+        module = self._prim_module_ref()
+        if module is None:
+            raise RuntimeError(
+                f"SharedParamInfo.prim_module accessed for "
+                f"{self.prim_param_name!r} "
+                f"(prim_module_name={self.prim_module_name!r}) after the "
+                "module was garbage-collected."
+            )
+        return module
 
-    def __iter__(self):
-        yield self.param_name
-        yield self.module
-        yield self.module_name
-        yield self.prim_param_name
-        yield self.prim_module
-        yield self.prim_module_name
+    def __iter__(self) -> Iterator[Any]:
+        return iter(
+            (
+                self.param_name,
+                self.module,
+                self.module_name,
+                self.prim_param_name,
+                self.prim_module,
+                self.prim_module_name,
+            )
+        )
 
-    def __repr__(self):
+    def __repr__(self) -> str:
         return (
             f"SharedParamInfo(param_name={self.param_name!r}, "
-            f"module={self.module!r}, module_name={self.module_name!r}, "
+            f"module={self._module_ref()!r}, module_name={self.module_name!r}, "
             f"prim_param_name={self.prim_param_name!r}, "
-            f"prim_module={self.prim_module!r}, "
+            f"prim_module={self._prim_module_ref()!r}, "
             f"prim_module_name={self.prim_module_name!r})"
         )
 
@@ -655,12 +673,7 @@ class FlatParamHandle:
         self._keep_low_precision_grads = keep_low_precision_grads
         self._training_state = HandleTrainingState.IDLE
         self._debug_level = dist.get_debug_level()
-        # Weak back-reference to break the FSDP-module <-> handle cycle.
-        # Access via the `_fully_sharded_module` property; the wrapping FSDP
-        # module is alive on every code path that reaches this handle.
-        self._fully_sharded_module_ref: weakref.ref[nn.Module] = weakref.ref(
-            fully_sharded_module
-        )
+        self._fully_sharded_module = fully_sharded_module
         # For strategies that do not free after forward, we skip using sharded
         # views after forward since the unsharded data exists. We still switch
         # `self.flat_param` to point to the sharded flat parameter since what
@@ -702,16 +715,6 @@ class FlatParamHandle:
 
     def __repr__(self):
         return f"FlatParamHandle(flat_param.fqns={self.flat_param._fqns})"
-
-    @property
-    def _fully_sharded_module(self) -> nn.Module:
-        module = self._fully_sharded_module_ref()
-        if module is None:
-            raise RuntimeError(
-                "FlatParamHandle._fully_sharded_module accessed after the "
-                "wrapping FSDP module was garbage-collected."
-            )
-        return module
 
     def _init_setattr_fns(self):
         use_unsafe_setattr = os.environ.get(_FSDP_USE_UNSAFE_SETATTR, "") == "1"
@@ -1955,6 +1958,16 @@ class FlatParamHandle:
                 self._unsharded_flat_param_for_skipped_views = unsharded_flat_param  # type: ignore[possibly-undefined]
             else:
                 self._use_sharded_views()
+                if (
+                    in_forward  # type: ignore[possibly-undefined]
+                    and not torch.is_grad_enabled()
+                    and flat_param._tensors is not None
+                ):
+                    # No backward will run for a no_grad / inference_mode
+                    # forward, so drop the saved views to avoid pinning
+                    # `flat_param` via ViewBackward or view._base.
+                    for i in range(len(flat_param._tensors)):
+                        flat_param._tensors[i] = None
             # For the post-forward reshard, we may try to use sharded gradient
             # views (or unsharded gradient views if a gradient was accumulated
             # in `no_sync()`), but for the post-backward reshard, we delay the
