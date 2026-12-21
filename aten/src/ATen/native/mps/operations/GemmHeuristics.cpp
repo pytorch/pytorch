@@ -79,6 +79,29 @@ constexpr auto kGemvFields = std::to_array<TuningField<GemvTuning>>({
     {"rows_sk_min_k", &GemvTuning::rows_sk_min_k, 0, 1 << 30, true},
 });
 
+// Fixed tile geometry and launch limits. Dispatch thresholds live in
+// mps_tuning.json.
+constexpr int32_t kMppGemmUltraCores = 60; // the smallest Ultra GPU
+// smallest matmul MPP runs as one piece: 16 x 16 x 16 (M x N x K).
+// TM, TN and KC are sized in these units.
+constexpr int32_t kMppGemmUnit = 16;
+constexpr int32_t kMppGemmBlock = 2 * kMppGemmUnit; // max block side
+constexpr int32_t kMppGemmUberTile = 2; // tiles along its side
+constexpr int32_t kMppGemmMaxSplits = 8; // threadgroups along K
+// K groups a tile doubles up to to hide memory latency.
+constexpr int32_t kMppGemmLatencyGroups = 4;
+constexpr int32_t kMppGemmMaxGroupsPerTile = 8; // doubling stops here
+constexpr int32_t kMppGemmPaceEvery = 4; // steps between paces
+constexpr int32_t kMppGemmMinStep = 32; // shortest K step built
+constexpr int32_t kMppGemmMinChunk = 4 * kMppGemmMinStep;
+// Share inputs across four blocks in a row or a 2x2 tile.
+constexpr int32_t kMppGemmReuseGroups = 4;
+// Most units of K a K group of a thin product steps by.
+constexpr int32_t kMppGemmThinStepUnits = 4;
+// Simdgroups along the long side of a shorter thin product.
+constexpr int32_t kMppGemmThinSimdgroups = 2;
+constexpr int64_t kMppGemmMaxGridPlanes = 65535; // max planes along z
+
 constexpr auto kMppGemmFields = std::to_array<TuningField<MppGemmTuning>>({
     {"tile_simdgroups", &MppGemmTuning::tile_simdgroups, 1, 4},
     {"long_tile_simdgroups", &MppGemmTuning::long_tile_simdgroups, 1, 4},
@@ -141,6 +164,7 @@ MppGemmTuning parse_gemm(const json& entry, bool fp32, const std::string& where)
   parse_fields(entry, fields, where, t);
   TORCH_CHECK(t.thin_cap_min_per_core <= t.thin_cap_max_per_core, where, " has an inverted thin cap range");
   if (fp32) {
+    TORCH_CHECK(t.long_step == kMppGemmMinStep, where, ".long_step must be ", kMppGemmMinStep);
     // Each serial pass must fit in one launch for either layout of A.
     TORCH_CHECK(std::max(t.serial_k, t.serial_k_trans_b) <= std::min(t.long_k, t.serial_max_k_trans_a),
                 where,

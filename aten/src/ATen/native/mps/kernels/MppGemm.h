@@ -17,14 +17,6 @@
 C10_METAL_CONSTEXPR int32_t kMppGemmReduceSlotFloats = 4096;
 // Bytes of a row of C mpp_gemm_reduce stores at once.
 C10_METAL_CONSTEXPR int32_t kMppGemmRowStoreBytes = 16;
-// when we do split K kernels, kMppGemmReduceRows is the number of rows
-// one threadgroup gets for reducing the partials (i.e. 2nd kernel launch)
-// e.g. fp32 A @ B where A is [128 x 16384], B is [16384, 2048]
-// we pick to split this into 2, which makes two partial planes,
-// shaped [2x128x2048]
-// then 16 x 32 (i.e. 128 / kMppGemmReduceRows), i.e. 512 threadgroups
-// each add the planes of 4 (i.e. kMppGemmReduceRows) rows x 128 columns of C.
-C10_METAL_CONSTEXPR int32_t kMppGemmReduceRows = 4;
 // number of bytes of a row of output tensor, single thread holds which then
 // we write with store_run(s) functions.
 // e.g. half output: 8 / 2 = 4 elements, so a thread holding row 5,
@@ -45,60 +37,6 @@ enum class MppGemmPace : int32_t {
 // Simdgroups a threadgroup holds at most: 16 (512 threads) fit every Apple
 // GPU's threadgroup; 32 exceed what Apple7 and Apple8 grant these kernels.
 C10_METAL_CONSTEXPR int32_t kMppGemmMaxSimdgroups = 16;
-// longest K step built (i.e. KC)
-C10_METAL_CONSTEXPR int32_t kMppGemmMaxStep = 64;
-// Look for kMppGemmMaxOffset to check what this is for.
-// (hint its for tensors which need long indexing)
-C10_METAL_CONSTEXPR int32_t kMppGemmMaxOvershoot =
-    2 * kMppGemmMaxSimdgroups * kMppGemmMaxStep;
-
-#ifndef __METAL__
-C10_METAL_CONSTEXPR int64_t kMppGemmMaxOffset =
-    INT32_MAX - kMppGemmMaxOvershoot;
-// addbmm sums all products into one [M x N] output. If both inputs repeat,
-// scale a single product by the batch count. Otherwise choose between:
-// 1) partials: every batch writes its [M x N] product to its own fp32 plane,
-//    then the reduce kernel reads the planes back and sums them. each element
-//    of a plane is touched kMppGemmPartialPasses = 2 times (1 write, 1 read),
-//    so this costs 2 * M * N per batch
-// 2) fold: put the batches next to each other along K, so it becomes a single
-//    matmul with no partials. Budget M * K for A and K * N if B is not
-//    contiguous. With one broadcast operand, accumulate batches in registers
-//    so the shared matrix never needs to be repeated in memory.
-// For contiguous B, this reduces to K < kMppGemmPartialPasses * N.
-// e.g. A is [8 x 64 x K], B is [8 x K x 256], output is [64 x 256]
-// K = 100: 100 < 2 * 256, we fold into A [64 x 800] @ B [800 x 256]
-// K = 1024: 1024 > 2 * 256, we use partials shaped [8 x 64 x 256]
-C10_METAL_CONSTEXPR int32_t kMppGemmPartialPasses = 2;
-// Keep broadcast partials in the MPS allocator's small pool (kMaxSmallAlloc).
-// Larger outputs accumulate all batches directly in the registers of each tile.
-C10_METAL_CONSTEXPR int64_t kMppGemmBroadcastPartialFloats =
-    (1024 * 1024) / sizeof(float);
-#endif
-
-// Fixed tile geometry and launch limits. Dispatch thresholds live in
-// mps_tuning.json.
-C10_METAL_CONSTEXPR int32_t kMppGemmUltraCores = 60; // the smallest Ultra GPU
-// smallest matmul MPP runs as one piece: 16 x 16 x 16 (M x N x K).
-// TM, TN and KC are sized in these units.
-C10_METAL_CONSTEXPR int32_t kMppGemmUnit = 16;
-C10_METAL_CONSTEXPR int32_t kMppGemmBlock = 2 * kMppGemmUnit; // max block side
-C10_METAL_CONSTEXPR int32_t kMppGemmUberTile = 2; // tiles along its side
-C10_METAL_CONSTEXPR int32_t kMppGemmMaxSplits = 8; // threadgroups along K
-// K groups a tile doubles up to to hide memory latency.
-C10_METAL_CONSTEXPR int32_t kMppGemmLatencyGroups = 4;
-C10_METAL_CONSTEXPR int32_t kMppGemmMaxGroupsPerTile = 8; // doubling stops here
-C10_METAL_CONSTEXPR int32_t kMppGemmPaceEvery = 4; // steps between paces
-C10_METAL_CONSTEXPR int32_t kMppGemmMinStep = 32; // shortest K step built
-C10_METAL_CONSTEXPR int32_t kMppGemmMinChunk = 4 * kMppGemmMinStep;
-// Share inputs across four blocks in a row or a 2x2 tile.
-C10_METAL_CONSTEXPR int32_t kMppGemmReuseGroups = 4;
-// Most units of K a K group of a thin product steps by.
-C10_METAL_CONSTEXPR int32_t kMppGemmThinStepUnits = 4;
-// Simdgroups along the long side of a shorter thin product.
-C10_METAL_CONSTEXPR int32_t kMppGemmThinSimdgroups = 2;
-C10_METAL_CONSTEXPR int64_t kMppGemmMinScratchFloats = 4; // 16-byte Metal unit
-C10_METAL_CONSTEXPR int64_t kMppGemmMaxGridPlanes = 65535; // max planes along z
 
 struct MppGemmParams {
   int32_t M, N, K;
