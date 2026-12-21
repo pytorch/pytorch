@@ -36,8 +36,6 @@ export_failures = {
     xfail("equal"),
     xfail("linalg.lstsq"),
     xfail("linalg.lstsq", "grad_oriented"),
-    xfail("nn.functional.ctc_loss"),
-    xfail("nn.functional.gaussian_nll_loss"),
     xfail("tensor_split"),
 }
 
@@ -71,6 +69,9 @@ fake_export_no_gpu_failures = {
 
 # CUDA-specific skip set generation
 fake_export_failures_cuda = fake_export_failures.copy()
+if not torch.cuda.is_available():
+    # _use_cudnn_ctc_loss.Tensor has no fake impl
+    fake_export_failures_cuda.add(xfail("nn.functional.ctc_loss"))
 if not torch.backends.cuda.is_built():
     fake_export_failures_cuda |= fake_export_no_gpu_failures
 
@@ -140,10 +141,7 @@ class TestExportOpInfo(TestCase):
     hw_classification = HardwareClassification.CPU
 
     @ops(op_db, allowed_dtypes=(torch.float,))
-    @skipOps(
-        (export_failures - {xfail("nn.functional.gaussian_nll_loss")})
-        | fake_export_failures_cuda
-    )
+    @skipOps(export_failures | fake_export_failures_cuda)
     @unittest.skipIf(IS_FBCODE, "tests broken with unexpected successes internally")
     def test_fake_export_cuda(self, dtype, op):
         target_device = "cuda:0"
@@ -194,7 +192,7 @@ class TestExportOnFakeDevice(TestCase):
     # Running this on all ops in op_db is too slow, so we only run on a selected subset
     @onlyAccelerator
     @unittest.skipIf(
-        IS_WINDOWS,
+        IS_WINDOWS and torch.version.hip is None,
         "Subprocess with simulated CPU machine imports op_db which triggers "
         "get_device_capability(); 0 devices raises Invalid device id on Windows.",
     )
@@ -265,7 +263,7 @@ for op in ops:
 
     @onlyAccelerator
     @unittest.skipIf(
-        IS_WINDOWS,
+        IS_WINDOWS and torch.version.hip is None,
         "Failing on Windows, device_count() changes from 0 to 1 ",
     )
     def test_preserve_original_behavior(self, device):
