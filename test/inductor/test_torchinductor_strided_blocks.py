@@ -11,6 +11,8 @@ from collections.abc import Callable
 from typing import Any
 from unittest import mock
 
+import sympy
+
 import torch
 import torch.utils._pytree as pytree
 from torch._dynamo.debug_utils import InputReader
@@ -24,12 +26,14 @@ from torch._inductor.codegen.triton import (
     TritonKernel,
     TritonScheduling,
 )
+from torch._inductor.dependencies import MemoryDep
 from torch._inductor.runtime.hints import (
     DeviceProperties,
     ReductionHint,
     TRITON_MAX_BLOCK,
 )
 from torch._inductor.runtime.runtime_utils import get_max_y_grid, is_power_of_2
+from torch._inductor.scheduler import SchedulerNode
 from torch._inductor.test_case import TestCase as InductorTestCase
 from torch._inductor.utils import run_and_get_code
 from torch._inductor.virtualized import V
@@ -47,6 +51,7 @@ from torch.testing._internal.common_utils import (
     subtest,
 )
 from torch.testing._internal.inductor_utils import (
+    dummy_graph,
     GPU_TYPE,
     HAS_GPU,
     platform_supports_tensor_descriptor,
@@ -56,6 +61,7 @@ from torch.testing._internal.inductor_utils import (
     TRITON_HAS_CPU,
 )
 from torch.utils._ordered_set import OrderedSet
+from torch.utils._sympy.functions import FloorDiv, ModularIndexing
 from torch.utils._triton import has_triton_stable_tma_api
 
 
@@ -634,7 +640,8 @@ class CommonTemplate:
             config_patches={"triton.prefer_nd_tiling": prefer_nd_tiling},
         )
 
-    def test_broadcast_with_singleton_dims(self):
+    @parametrize("coalesce_tiling_analysis", [False, True])
+    def test_broadcast_with_singleton_dims(self, coalesce_tiling_analysis):
         # This tests the case when the input / output contains both zero strides
         # and singleton dimensions. In this case the broadcasting dimensions
         # generated for the descriptor need to ignore dimensions that have zero
@@ -698,12 +705,18 @@ class CommonTemplate:
         _result, (code,) = self._run_and_compare(
             forward,
             *args,
-            expected_num_block_pointers=3 if config.triton.use_tensor_descriptor else 4,
+            expected_num_block_pointers=4 if coalesce_tiling_analysis else 3,
+            config_patches={
+                "triton.coalesce_tiling_analysis": coalesce_tiling_analysis,
+            },
             atol=atol,
             rtol=rtol,
         )
         if config.triton.use_tensor_descriptor:
-            self.assertIn("tl.load(", code)
+            if coalesce_tiling_analysis:
+                self.assertNotIn("tl.load(", code)
+            else:
+                self.assertIn("tl.load(", code)
 
     @parametrize(
         "x_size,y_size",
@@ -796,7 +809,7 @@ class CommonTemplate:
                 load_lines,
                 """\
     tmp0 = tl.load(tl.make_block_ptr(in_ptr0, shape=[64], strides=[1], block_shape=[XBLOCK], order=[0], offsets=[xoffset]), boundary_check=[0])
-    tmp1 = tl.reshape(tl.broadcast_to(tl.load(tl.make_block_ptr(in_ptr1, shape=[8], strides=[8], block_shape=[(7 + XBLOCK) // 8], order=[0], offsets=[xoffset // 8]), boundary_check=[0], eviction_policy='evict_last')[:, None, None], [(7 + XBLOCK) // 8, ((1) * ((1) <= ((7 + XBLOCK) // 8)) + ((7 + XBLOCK) // 8) * (((7 + XBLOCK) // 8) < (1))), ((8) * ((8) <= (XBLOCK)) + (XBLOCK) * ((XBLOCK) < (8)))]), [XBLOCK])""",
+    tmp1 = tl.reshape(tl.broadcast_to(tl.load(tl.make_block_ptr(in_ptr1, shape=[8], strides=[8], block_shape=[(7 + XBLOCK) // 8], order=[0], offsets=[xoffset // 8]), boundary_check=[0], eviction_policy='evict_last')[:, None], [(7 + XBLOCK) // 8, ((8) * ((8) <= (XBLOCK)) + (XBLOCK) * ((XBLOCK) < (8)))]), [XBLOCK])""",
             )
             self.assertExpectedInline(
                 store_lines,
@@ -957,6 +970,9 @@ class CommonTemplate:
             (False, 1),  # We can't infer that the load is a power of 2.
         ],
     )
+    # Counts the kernels of one compile, and dual_index_dtype_kernels adds an int64
+    # version; test_dual_index_dtype_kernels_block_pointers covers it.
+    @config.patch(dual_index_dtype_kernels=False)
     def test_dynamic_shapes_pointwise(self, nd_tiling: bool, num_block_pointers: int):
         """
         Test a pointwise kernel with dynamic shapes.
@@ -983,6 +999,9 @@ class CommonTemplate:
             (False, 0),  # We can't infer that the load is a power of 2.
         ],
     )
+    # Counts the kernels of one compile, and dual_index_dtype_kernels adds an int64
+    # version; test_dual_index_dtype_kernels_block_pointers covers it.
+    @config.patch(dual_index_dtype_kernels=False)
     def test_dynamic_shapes_reduction(self, with_tiling: bool, num_block_pointers: int):
         """
         Test a reduction kernel with dynamic shapes.
@@ -1676,6 +1695,10 @@ class CommonTemplate:
 
     @torch._dynamo.config.patch({"capture_scalar_outputs": True})
     @parametrize("num_tile_candidates", (1, 2))
+    # Counts the kernels and block pointers of one compile. Unbacked sizes make the
+    # kernel int64, and dual_index_dtype_kernels adds an int32 version, which can
+    # use block pointers.
+    @config.patch(dual_index_dtype_kernels=False)
     def test_unbacked_size_on_non_contig_dim(self, num_tile_candidates: int):
         # NUM_REPEAT should determine # of candidate_tilings.
         NUM_REPEAT = 2 if num_tile_candidates == 2 else 8
@@ -2023,10 +2046,10 @@ class CommonTemplate:
             subtest(((8, 100004), 1, 4), name="2d_inner"),
             subtest(((100003, 8), 0, 4), name="2d_outer"),
             subtest(((8, 131072), 1, 4), name="2d_pow2"),
-            subtest(((2, 2, 20012), 2, 4), name="3d_inner"),
+            subtest(((2, 2, 100004), 2, 4), name="3d_inner"),
             subtest(((4, 20011, 8), 1, 4), name="3d_middle"),
             subtest(((20011, 4, 8), 0, 4), name="3d_outer"),
-            subtest(((2, 2, 2, 20012), 3, 4), name="4d_inner"),
+            subtest(((2, 2, 2, 100004), 3, 4), name="4d_inner"),
             subtest(((2, 4, 20011, 8), 2, 4), name="4d_middle2"),
             subtest(((2, 20011, 4, 8), 1, 4), name="4d_middle1"),
             subtest(((20011, 2, 4, 8), 0, 4), name="4d_outer"),
@@ -2204,6 +2227,9 @@ class CommonTemplate:
         self.assertNotIn("tl.make_block_ptr", joined)
 
     @_grid_split_reduction_test
+    # Counts the kernels of one compile, and dual_index_dtype_kernels adds an int64
+    # version; test_dual_index_dtype_kernels_block_pointers covers it.
+    @config.patch(dual_index_dtype_kernels=False)
     def test_grid_split_reduction_dynamic_shape(self):
         x = torch.randn(8, 100003, device=self.device)
         torch._dynamo.mark_dynamic(x, 1)
@@ -2548,6 +2574,47 @@ class GridSplitFeatureTest(InductorTestCase):
 @instantiate_parametrized_tests
 class TritonBlockPointerTestGPU(BlockDescriptorTestBase):
     device = GPU_TYPE
+
+    def test_dual_index_dtype_kernels_block_pointers(self):
+        """With dual_index_dtype_kernels, a dynamic-shape kernel gets an int32 version,
+        which uses the same block pointers as the kernel generated without
+        dual_index_dtype_kernels, and an int64 version, which uses none: Inductor only
+        uses block pointers when the index dtype is int32, a workaround for
+        triton#2821."""
+        x = self._discontiguous_tensor((4, 8), self.device)
+        y = self._discontiguous_tensor((4, 8), self.device)
+
+        def compile_code(dual: bool) -> str:
+            torch._dynamo.reset()
+            with config.patch(
+                {"dual_index_dtype_kernels": dual, "triton.prefer_nd_tiling": False}
+            ):
+                compiled = torch.compile(torch.div, dynamic=True)
+                result, (code,) = run_and_get_code(compiled, x, y)
+            self.assertEqual(result, torch.div(x, y))
+            return code
+
+        flag_off = compile_code(False).count("tl.make_block_ptr")
+        self.assertGreater(flag_off, 0)
+        # Each kernel's source, from its `def` to the next top-level line.
+        kernel_sources = re.findall(
+            r"def (triton_\w+_i(?:32|64)_\d+)\((.*?)(?=\n\S|\Z)",
+            compile_code(True),
+            flags=re.DOTALL,
+        )
+        counts = sorted(
+            ("i64" if "_i64_" in name else "i32", source.count("tl.make_block_ptr"))
+            for name, source in kernel_sources
+        )
+        self.assertEqual(counts, [("i32", flag_off), ("i64", 0)])
+
+    def test_as_strided_with_storage_offset(self):
+        def fn(x):
+            return x.as_strided((4, 4), (128, 16), storage_offset=8) + 1
+
+        x = torch.randn(512, device=self.device)
+        _, code = self._run_and_compare(fn, x, compile_kwargs={"fullgraph": True})
+        self.assertIn("tl.make_block_ptr(in_ptr0", "\n".join(code))
 
     @_grid_split_reduction_test
     def test_grid_split_reduction_with_pointwise_output(self):
@@ -3881,6 +3948,140 @@ if GPU_TYPE == "cuda":
 
 @instantiate_parametrized_tests
 class TestNDPointwiseTiling(InductorTestCase):
+    @parametrize("unsupported", [sympy.sin, lambda value: value**2])
+    def test_unsupported_composition_splits_independent_axis(self, unsupported):
+        x, y = sympy.symbols("x y", integer=True, nonnegative=True)
+        sizes = tuple(map(sympy.Integer, (16, 16)))
+        index = unsupported(ModularIndexing(x, 1, 4))
+        index += 16 * FloorDiv(y, 4) + ModularIndexing(y, 1, 4)
+        dep = MemoryDep("input", index, (x, y), sizes)
+        node = mock.Mock(spec=SchedulerNode)
+        node.get_ranges.return_value = (list(sizes), [])
+        node.read_writes = mock.Mock()
+        node.read_writes.reads_and_writes.return_value = [dep]
+        with V.set_graph_handler(dummy_graph()), config.patch("triton.max_tiles", 3):
+            candidates = SIMDScheduling.get_nd_tilings(
+                [node], sympy.prod(sizes), sympy.S.One
+            )
+        expected = SIMDScheduling.create_tiling([16, 4, 4], [sympy.S.One])
+        self.assertIn(expected, candidates)
+        self.assertEqual(dep.index, index)
+
+    @parametrize("max_tiles", [2, 3])
+    @parametrize("is_reduction", [False, True])
+    def test_non_affine_residual_candidates(self, max_tiles, is_reduction):
+        x, y = sympy.symbols("x y", integer=True, nonnegative=True)
+        sizes = tuple(map(sympy.Integer, (16, 8)))
+        index = 16 * FloorDiv(x, 4) + ModularIndexing(x, 1, 4) + y**2
+        dep = MemoryDep("input", index, (x, y), sizes)
+        node = mock.Mock(spec=SchedulerNode)
+        node.get_ranges.return_value = (
+            ([sizes[0]], [sizes[1]]) if is_reduction else (list(sizes), [])
+        )
+        node.read_writes = mock.Mock()
+        node.read_writes.reads_and_writes.return_value = [dep]
+        pointwise_numel = sizes[0] if is_reduction else sympy.prod(sizes)
+        reduction_numel = sizes[1] if is_reduction else sympy.S.One
+        with (
+            V.set_graph_handler(dummy_graph()),
+            config.patch("triton.max_tiles", max_tiles),
+        ):
+            candidates = SIMDScheduling.get_nd_tilings(
+                [node], pointwise_numel, reduction_numel
+            )
+        x_dims = [4, 4] if max_tiles == 3 or is_reduction else [16]
+        pointwise_dims = x_dims if is_reduction else [*x_dims, sizes[1]]
+        expected = SIMDScheduling.create_tiling(
+            pointwise_dims, [sizes[1]] if is_reduction else [sympy.S.One]
+        )
+        self.assertIn(expected, candidates)
+        self.assertEqual(dep.index, index)
+
+    @parametrize("max_tiles", [3, 4])
+    @parametrize("heads", [2, 4])
+    @parametrize("numel", [2048, 2049])
+    @parametrize("independent_term", [False, True])
+    def test_mixed_axis_indexing_candidates(
+        self, max_tiles, heads, numel, independent_term
+    ):
+        z, y, x = sympy.symbols("z y x", integer=True, nonnegative=True)
+        sizes = tuple(map(sympy.Integer, (numel, 20, 64)))
+        index = (
+            (3 * heads * 64 * FloorDiv(z, heads) if independent_term else 0)
+            + 393216 * y
+            + ModularIndexing(x + 64 * z, 1, heads * 64)
+        )
+        dep = MemoryDep("projection", index, (z, y, x), sizes)
+        node = mock.Mock(spec=SchedulerNode)
+        node.get_ranges.return_value = (list(sizes), [])
+        node.read_writes = mock.Mock()
+        node.read_writes.reads_and_writes.return_value = [dep]
+        with (
+            V.set_graph_handler(dummy_graph()),
+            config.patch(
+                {"triton.max_tiles": max_tiles, "triton.prefer_nd_tiling": True}
+            ),
+        ):
+            candidates = SIMDScheduling.get_nd_tilings(
+                [node], sympy.prod(sizes), sympy.S.One
+            )
+            expected = (
+                [sympy.Integer(numel // heads), sympy.Integer(heads), *sizes[1:]]
+                if max_tiles == 4 and numel % heads == 0
+                else list(sizes)
+            )
+            self.assertEqual(
+                candidates[0], SIMDScheduling.create_tiling(expected, [sympy.S.One])
+            )
+            self.assertTrue(
+                SIMDScheduling.tiling_is_compatible(
+                    [node], sympy.prod(sizes), sympy.S.One, candidates[0]
+                )
+            )
+        self.assertEqual(dep.index, index)
+
+    @unittest.skipUnless(
+        platform_supports_tensor_descriptor(), "requires CUDA tensor descriptor support"
+    )
+    @config.patch(
+        {
+            "triton.max_tiles": 4,
+            "triton.prefer_nd_tiling": True,
+            "triton.use_tensor_descriptor": True,
+            "assume_aligned_inputs": True,
+        }
+    )
+    @parametrize("sequence,heads,head_dim", [(20, 2, 64), (99, 4, 16)])
+    @parametrize("batch", [8, 1024])
+    def test_attention_projection_recovers_tensor_descriptors(
+        self, sequence, heads, head_dim, batch
+    ):
+        def fn(projection, bias):
+            biased = (projection + bias).reshape(sequence, batch, 3, heads * head_dim)
+            value = biased.permute(2, 0, 1, 3)[2].reshape(
+                sequence, batch * heads, head_dim
+            )
+            return value.permute(1, 0, 2).contiguous()
+
+        projection = torch.randn(
+            sequence, batch, 3 * heads * head_dim, device=GPU_TYPE, dtype=torch.float16
+        )
+        bias = torch.randn(3 * heads * head_dim, device=GPU_TYPE, dtype=torch.float16)
+        actual, code = run_and_get_code(
+            torch.compile(fn, fullgraph=True), projection, bias
+        )
+        self.assertEqual(actual, fn(projection, bias))
+        source = "\n".join(code)
+        self.assertIn("Z1_BLOCK", source)
+        self.assertNotIn("Z2_BLOCK", source)
+        for pointer, rank in (("in_ptr0", 4), ("in_ptr1", 2)):
+            descriptor = re.search(
+                rf"tl\.make_tensor_descriptor\({pointer}[^,]*, shape=\[([^\]]*)\],.*?\)\.load\(",
+                source,
+            )
+            self.assertIsNotNone(descriptor, source)
+            self.assertEqual(len(descriptor.group(1).split(",")), rank)
+
     @requires_gpu()
     @config.patch(
         {
