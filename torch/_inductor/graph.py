@@ -102,9 +102,12 @@ from .ir import (
     TorchBindObject,
 )
 from .lowering import (
+    _cuda_replay_view_path,
+    _cuda_view_copy_destination,
     _sym_to_expr,
     constrain_to_fake_tensors,
     constrain_to_fx_strides,
+    copy_,
     FALLBACK_ALLOW_LIST,
     fallback_handler,
     fallback_node_due_to_unsupported_type,
@@ -2230,6 +2233,19 @@ class GraphLowering(torch.fx.Interpreter):
                         f"Unknown layout constraint for {info.dsl} user kernels: "
                         f"{constraint}"
                     )
+            elif (
+                is_call_function
+                and isinstance(n.target, torch._ops.OpOverload)
+                and (recovered := _cuda_view_copy_destination(n)) is not None
+            ):
+                destination, view_path = recovered
+                copy_args, copy_kwargs = self.fetch_args_kwargs_from_env(n)
+                copy_destination = _cuda_replay_view_path(destination, view_path)
+                copy_source = _cuda_replay_view_path(copy_args[0], view_path)
+                copy_(copy_destination, copy_source)
+                result = fallback_handler(n.target, add_to_fallback_set=False)(
+                    destination, *copy_args[1:], **copy_kwargs
+                )
             else:
                 debug("")
                 result = super().run_node(n)
