@@ -24,7 +24,7 @@ These schema definitions enable the DTensor system to:
 """
 
 from collections.abc import Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from functools import cached_property
 from typing import Any
 from typing_extensions import deprecated
@@ -580,15 +580,18 @@ class OpSchema:
         return mesh
 
     def is_inplace_op(self) -> bool:
-        # simple analysis of function schema to determine
-        # if this is an inplace variant, it might not
-        # be entirely correct, but it's good enough for now.
-        return self.op._schema.name[-1] == "_"
+        # Inplace ops end in "_" and have a writable first positional argument.
+        schema = self.op._schema
+        if not schema.name.endswith("_"):
+            return False
+        arguments = schema.arguments
+        return bool(arguments) and not arguments[0].kwarg_only and arguments[0].is_write
 
     def is_out_variant_op(self) -> bool:
-        # simple analysis of function schema to determine
-        # if this is an out variant.
-        return any(argument.is_out for argument in self.op._schema.arguments)
+        # Inplace takes precedence over writable keyword-only arguments.
+        return not self.is_inplace_op() and any(
+            argument.is_out for argument in self.op._schema.arguments
+        )
 
     def is_view_op(self) -> bool:
         return self.op._schema._is_view_op()
@@ -656,7 +659,8 @@ class OpSchema:
             else:
                 new_arg_schema.append(arg)
         self.args_schema = tuple(new_arg_schema)
-        self.kwargs_schema = origin_schema.kwargs_schema
+        # Keep the suggested kwarg specs; take every other kwarg from the origin.
+        self.kwargs_schema = {**origin_schema.kwargs_schema, **self.kwargs_schema}
         self._recompute_comparison_key()
 
 
@@ -721,3 +725,7 @@ class OpInfo:
 
     # the output sharding info
     output_sharding: OutputSharding | None = None
+
+    # kwargs with DTensorSpec in place of DTensors. Set even when schema is None,
+    # so redistribute_local_args can reshard tensor kwargs on a C++ cache hit.
+    kwargs_schema: dict[str, object] = field(default_factory=dict)
