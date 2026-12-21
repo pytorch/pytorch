@@ -22,6 +22,14 @@ inputs:
     description: Hugging Face token to also push the image to cr.hf.co (experimental)
     required: false
 
+outputs:
+  image:
+    description: Content-addressed image reference (ECR on ciflow/docker, Docker Hub otherwise)
+    value: ${{ steps.build.outputs.image }}
+  ci-folder-sha:
+    description: Git tree SHA of .ci/docker
+    value: ${{ steps.meta.outputs.ci-folder-sha }}
+
 runs:
   using: composite
   steps:
@@ -49,6 +57,7 @@ runs:
     # registers the remote builder and runs build.sh (which honors
     # REMOTE_BUILDKIT, see .ci/docker/build.sh) with the cold-pool retry.
     - name: Build (and, on push, publish) via remote BuildKit
+      id: build
       env:
         CI_FOLDER_SHA: ${{ steps.meta.outputs.ci-folder-sha }}
         REMOTE_BUILDKIT: "1"
@@ -96,6 +105,8 @@ runs:
 
         bash .github/scripts/build_with_remote_buildkit.sh \
           ".ci/docker/${DOCKER_BUILD_DIR}/build.sh" "${DOCKER_IMAGE_NAME}:${DOCKER_IMAGE_PREFIX}" "${TAGS[@]}"
+
+        echo "image=${PREFIX}-${CI_FOLDER_SHA}" >> "${GITHUB_OUTPUT}"
 
     # Experimental: the Hugging Face registry is Xet-backed, and uncompressed
     # layers let it deduplicate what an image shares with its previous builds.
