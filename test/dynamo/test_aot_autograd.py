@@ -15,7 +15,7 @@ import torch.fx.traceback as fx_traceback
 import torch.utils._pytree as pytree
 from torch._C._dynamo.guards import compute_overlapping_tensors
 from torch._dynamo.exc import Unsupported
-from torch._dynamo.source import ConstantSource
+from torch._dynamo.source import ConstantSource, LocalSource
 from torch._dynamo.testing import (
     CompileCounter,
     CompileCounterWithBackend,
@@ -2606,9 +2606,7 @@ SeqNr|OrigAten|SrcFn|FwdSrcFn
         # Regression test for #208307: when a directly saved SymInt placeholder
         # has its raw symbol replaced by a compound expression (s1 -> s0 + 1),
         # `_extract_fwd_bwd_modules` must also save the binding for the base
-        # symbol `s0` without duplicating placeholders.
-        from torch._dynamo.source import LocalSource
-
+        # symbol `s0`.
         shape_env = ShapeEnv(should_record_events=False)
         s0 = shape_env.create_symbol(17, source=LocalSource("depth_len"))
         s0_sym = shape_env.create_symintnode(s0, hint=17)

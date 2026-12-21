@@ -3,6 +3,7 @@ import torch
 import torch._functorch.config as functorch_config
 import torch._inductor.config as inductor_config
 from torch import Tensor
+from torch._dynamo.utils import counters
 from torch._inductor.test_case import run_tests, TestCase
 from torch._inductor.utils import clear_caches, fresh_cache
 
@@ -167,6 +168,7 @@ class TestBackwardSymIntGuardBinding(TestCase):
 
             clear_caches()
             torch._dynamo.reset()
+            counters.clear()
 
             m2 = M(base_weight)
             compiled2 = torch.compile(m2)
@@ -176,6 +178,7 @@ class TestBackwardSymIntGuardBinding(TestCase):
                 out = compiled2(depth, n + 1)
                 out.backward()
                 self.assertEqual(m2.empty.grad, run_eager(n))
+            self.assertGreater(counters["inductor"]["fxgraph_cache_hit"], 0)
 
 
 if __name__ == "__main__":
