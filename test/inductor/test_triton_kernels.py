@@ -9,6 +9,7 @@ import inspect
 import io
 import json
 import logging
+import math
 import os
 import subprocess
 import sys
@@ -4204,6 +4205,22 @@ def forward(self, x_1, output_1):
         source = user_defined_triton_kernel_transitive_closure_source_code(kernel)
         self.assertNotIn("import sys", source)
         self.assertNotIn("from sys", source)
+
+    @unittest.skipIf(not has_triton_package(), "requires triton")
+    def test_triton_kernel_source_imports_math(self):
+        import triton
+
+        from torch._inductor.codegen.wrapper import (
+            user_defined_triton_kernel_transitive_closure_source_code,
+        )
+
+        # This synthetic fixture is only inspected, never compiled or launched.
+        @triton.jit
+        def kernel():
+            return math.log(2)
+
+        source = user_defined_triton_kernel_transitive_closure_source_code(kernel)
+        self.assertIn("import math as math", source)
 
     @requires_gpu
     def test_triton_kernel_with_imported_symbol(self):
