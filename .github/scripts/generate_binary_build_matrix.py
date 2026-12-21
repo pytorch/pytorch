@@ -176,6 +176,20 @@ PYTORCH_EXTRA_INSTALL_REQUIREMENTS = {
 }
 
 
+def runtime_dependency_group(arch_version: str) -> list[str]:
+    """The runtime requirements of every wheel of arch_version, with platform markers.
+
+    The dependency pin checks (build_env_setup.check_cuda_requirement_pins and
+    tools/linter/adapters/binary_dependency_pins_linter.py) read the pins only
+    through this function, so they keep working when the pins move to the
+    rt-<variant> dependency groups of pyproject.toml.
+    """
+    requirements = PYTORCH_EXTRA_INSTALL_REQUIREMENTS[arch_version]
+    if isinstance(requirements, dict):
+        requirements = " | ".join(requirements.values())
+    return [r.strip() for r in requirements.split("|") if r.strip()]
+
+
 # Used by tools/nightly.py
 PYTORCH_NIGHTLY_PIP_INDEX_URL = "https://download.pytorch.org/whl/nightly"
 NIGHTLY_SOURCE_MATRIX = {

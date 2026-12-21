@@ -33,11 +33,15 @@ import subprocess
 import sys
 import tempfile
 from pathlib import Path
-from typing import NamedTuple
+from typing import NamedTuple, TYPE_CHECKING
 
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))  # .ci/wheel
 from _common import write_env_exports
+
+
+if TYPE_CHECKING:
+    from collections.abc import Iterable
 
 
 try:
@@ -476,8 +480,8 @@ class Pin(NamedTuple):
         return f"{req.name}{extras}{req.specifier}"
 
 
-def parse_requirements(requirements: str, platform_system: str) -> list[Pin]:
-    """Parse the pipe-separated PEP 508 strings of PYTORCH_EXTRA_INSTALL_REQUIREMENTS.
+def parse_requirements(requirements: Iterable[str], platform_system: str) -> list[Pin]:
+    """Parse PEP 508 requirements, e.g. a runtime_dependency_group().
 
     Keeps the entries whose marker applies to platform_system's wheels.
     """
@@ -487,7 +491,7 @@ def parse_requirements(requirements: str, platform_system: str) -> list[Pin]:
         **_MARKER_ENV[platform_system],
     }
     pins = []
-    for entry in filter(None, (e.strip() for e in requirements.split("|"))):
+    for entry in requirements:
         req = Requirement(entry)
         if req.marker is None or req.marker.evaluate(env):
             name = req.name.lower()
@@ -501,7 +505,9 @@ def parse_requirements(requirements: str, platform_system: str) -> list[Pin]:
     return pins
 
 
-def find_requirement(requirements: str, name: str, platform_system: str) -> Pin | None:
+def find_requirement(
+    requirements: Iterable[str], name: str, platform_system: str
+) -> Pin | None:
     return next(
         (
             p
@@ -579,11 +585,13 @@ def pin_mismatch(
     return None
 
 
-def check_cuda_requirement_pins(requirements: str, cuda_home: Path) -> list[str]:
+def check_cuda_requirement_pins(
+    requirements: Iterable[str], cuda_home: Path
+) -> list[str]:
     """Compare the Linux CUDA wheel requirements with the libraries this builder links.
 
-    PYTORCH_EXTRA_INSTALL_REQUIREMENTS and install_cuda.sh are maintained
-    separately; when they disagree the wheel installs a library it was not built
+    The wheel pins (runtime_dependency_group in generate_binary_build_matrix.py)
+    and install_cuda.sh are maintained separately; when they disagree the wheel installs a library it was not built
     against (e.g. https://github.com/pytorch/pytorch/issues/210265). Returns one
     message per mismatched requirement.
     """
@@ -709,14 +717,16 @@ def main() -> None:
                 "Could not determine CUDA version from GPU_ARCH_VERSION/DESIRED_CUDA"
             )
         setup_cuda(cuda_version)
+        sys.path.insert(0, str(repo_root() / ".github" / "scripts"))
+        from generate_binary_build_matrix import runtime_dependency_group
+
         pin_errors = check_cuda_requirement_pins(
-            os.environ.get("PYTORCH_EXTRA_INSTALL_REQUIREMENTS", ""),
-            Path("/usr/local/cuda"),
+            runtime_dependency_group(cuda_version), Path("/usr/local/cuda")
         )
         if pin_errors:
             sys.exit(
-                "PYTORCH_EXTRA_INSTALL_REQUIREMENTS does not match the CUDA libraries "
-                "this wheel is built against:\n  " + "\n  ".join(pin_errors)
+                f"The CUDA {cuda_version} wheel requirements do not match the CUDA "
+                "libraries this wheel is built against:\n  " + "\n  ".join(pin_errors)
             )
         env_out.update(cuda_build_env(cuda_version, arch))
         print(f"CUDA {cuda_version} environment configured")

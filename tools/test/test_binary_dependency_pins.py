@@ -48,32 +48,36 @@ matrix = load_module(
 )
 
 
-def with_pin(key: str, platform_key: str | None, old: str, new: str) -> dict:
-    """PYTORCH_EXTRA_INSTALL_REQUIREMENTS[key] with one pin replaced."""
-    entry = matrix.PYTORCH_EXTRA_INSTALL_REQUIREMENTS[key]
-    if platform_key is None:
-        if old not in entry:
-            raise AssertionError(f"{old!r} not in the {key} requirements")
-        return {key: entry.replace(old, new)}
-    if old not in entry[platform_key]:
-        raise AssertionError(f"{old!r} not in the {key} {platform_key} requirements")
-    return {key: {**entry, platform_key: entry[platform_key].replace(old, new)}}
+def entries(arch: str, platform_system: str | None) -> list[str]:
+    """runtime_dependency_group(arch) entries for platform_system (None: all)."""
+    group = matrix.runtime_dependency_group(arch)
+    if platform_system is None:
+        return group
+    return [e for e in group if f"'{platform_system}'" in e.partition(";")[2]]
 
 
-def pin_in(key: str, platform_key: str | None, package: str) -> str:
-    """The pin of package (e.g. "nvidia-nvshmem-cu13==3.8.0") in the matrix."""
-    entry = matrix.PYTORCH_EXTRA_INSTALL_REQUIREMENTS[key]
-    text = entry if platform_key is None else entry[platform_key]
-    return search_pin(text, package)
-
-
-def search_pin(text: str, package: str) -> str:
-    """The first ==-pinned requirement of package in a pipe-separated string."""
-    for entry in text.split("|"):
+def pin_in(arch: str, platform_system: str | None, package: str) -> str:
+    """The first ==-pinned requirement of package, without its marker."""
+    for entry in entries(arch, platform_system):
         requirement = entry.partition(";")[0].strip()
         if requirement.startswith(package) and "==" in requirement:
             return requirement
-    raise AssertionError(f"no == pin for {package}")
+    raise AssertionError(f"no == pin for {package} in {arch} {platform_system}")
+
+
+def group_with(arch: str, platform_system: str | None, old: str, new: str):  # type: ignore[no-untyped-def]
+    """runtime_dependency_group with one requirement of arch replaced."""
+    targets = entries(arch, platform_system)
+    if not any(old in e for e in targets):
+        raise AssertionError(f"{old!r} not in {arch} {platform_system} requirements")
+
+    def group(a: str) -> list[str]:
+        reqs = matrix.runtime_dependency_group(a)
+        if a != arch:
+            return reqs
+        return [e.replace(old, new) if e in targets else e for e in reqs]
+
+    return group
 
 
 def bumped(pin: str) -> str:
@@ -98,7 +102,7 @@ class TestPinPolicy(unittest.TestCase):
     """build_env_setup.pin_mismatch: strict vs semver libraries."""
 
     def mismatch(self, requirement: str, builder: str, strict=None):
-        (req,) = build_env_setup.parse_requirements(requirement, "Linux")
+        (req,) = build_env_setup.parse_requirements([requirement], "Linux")
         return build_env_setup.pin_mismatch(
             req, build_env_setup.release_tuple(builder), strict
         )
@@ -148,18 +152,16 @@ class TestPinPolicy(unittest.TestCase):
 class TestLinter(unittest.TestCase):
     """binary_dependency_pins_linter.check_all on the matrix with one pin changed."""
 
-    def errors(self, patch: dict) -> list[str]:
-        return linter.check_all(
-            {**matrix.PYTORCH_EXTRA_INSTALL_REQUIREMENTS, **patch}, matrix
-        )
+    def errors(self, group=None) -> list[str]:  # type: ignore[no-untyped-def]
+        return linter.check_all(matrix, group or matrix.runtime_dependency_group)
 
-    def assert_rejects(self, patch: dict, package: str) -> None:
-        errors = self.errors(patch)
+    def assert_rejects(self, group, package: str) -> None:  # type: ignore[no-untyped-def]
+        errors = self.errors(group)
         self.assertTrue(errors, f"no error for changed {package} pin")
         self.assertTrue(all(package in e for e in errors), errors)
 
     def test_repo_is_consistent(self) -> None:
-        self.assertEqual(self.errors({}), [])
+        self.assertEqual(self.errors(), [])
 
     def test_cuda_linux(self) -> None:
         # Strict pins reject a newer runtime; semver pins only an older one.
@@ -172,9 +174,9 @@ class TestLinter(unittest.TestCase):
                 ("nvidia-nccl", lowered),
             ):
                 with self.subTest(arch=arch, package=package):
-                    pin = pin_in(arch, "linux", package)
+                    pin = pin_in(arch, "Linux", package)
                     self.assert_rejects(
-                        with_pin(arch, "linux", pin, change(pin)), package
+                        group_with(arch, "Linux", pin, change(pin)), package
                     )
 
     def test_cuda_windows(self) -> None:
@@ -184,8 +186,8 @@ class TestLinter(unittest.TestCase):
                 ("nvidia-cudnn", lowered),
             ):
                 with self.subTest(arch=arch, package=package):
-                    pin = pin_in(arch, "windows", package)
-                    errors = self.errors(with_pin(arch, "windows", pin, change(pin)))
+                    pin = pin_in(arch, "Windows", package)
+                    errors = self.errors(group_with(arch, "Windows", pin, change(pin)))
                     self.assertTrue(
                         errors and all("Windows" in e and package in e for e in errors),
                         errors,
@@ -193,15 +195,16 @@ class TestLinter(unittest.TestCase):
 
     def test_semver_accepts_newer_runtime(self) -> None:
         arch = matrix.CUDA_ARCHES[0]
-        pin = pin_in(arch, "linux", "nvidia-cudnn")
-        self.assertEqual(self.errors(with_pin(arch, "linux", pin, bumped(pin))), [])
+        pin = pin_in(arch, "Linux", "nvidia-cudnn")
+        self.assertEqual(self.errors(group_with(arch, "Linux", pin, bumped(pin))), [])
 
     def test_nvshmem_210265(self) -> None:
         # The 2.16.0 cu135 wheels: built with NVSHMEM 3.8.0, pinned to 3.7.2.
         arch = matrix.CUDA_ARCHES[-1]
-        pin = pin_in(arch, "linux", "nvidia-nvshmem")
+        pin = pin_in(arch, "Linux", "nvidia-nvshmem")
         self.assert_rejects(
-            with_pin(arch, "linux", pin, "nvidia-nvshmem-cu13==3.7.2"), "nvidia-nvshmem"
+            group_with(arch, "Linux", pin, "nvidia-nvshmem-cu13==3.7.2"),
+            "nvidia-nvshmem",
         )
 
     def test_cublas_override(self) -> None:
@@ -209,27 +212,26 @@ class TestLinter(unittest.TestCase):
             if "nvidia-cublas" not in linter.linux_cuda_builder(arch):
                 continue
             with self.subTest(arch=arch):
-                linux = matrix.PYTORCH_EXTRA_INSTALL_REQUIREMENTS[arch]["linux"]
                 cublas = next(
                     e.partition(";")[0].strip()
-                    for e in linux.split("|")
+                    for e in entries(arch, "Linux")
                     if "nvidia-cublas" in e
                 )
                 self.assert_rejects(
-                    with_pin(arch, "linux", cublas, "nvidia-cublas==1.0.0"),
+                    group_with(arch, "Linux", cublas, "nvidia-cublas==1.0.0"),
                     "nvidia-cublas",
                 )
 
     def test_xpu(self) -> None:
         pin = pin_in("xpu", None, "intel-sycl-rt")
-        errors = self.errors(with_pin("xpu", None, pin, "intel-sycl-rt==2025.9.0"))
+        errors = self.errors(group_with("xpu", None, pin, "intel-sycl-rt==2025.9.0"))
         self.assertEqual(len(errors), 2, errors)  # Linux and Windows
 
     def test_rocm(self) -> None:
         arch = matrix.ROCM_ARCHES[-1]
         pin = pin_in(arch, None, "rocm")
         self.assert_rejects(
-            with_pin(arch, None, pin, "rocm[libraries,device-all]==9.9.*"), "ROCm"
+            group_with(arch, None, pin, "rocm[libraries,device-all]==9.9.*"), "ROCm"
         )
 
 
@@ -281,7 +283,9 @@ class TestCudaBuildTimeCheck(unittest.TestCase):
         (self.cuda_home / "version.json").write_text(json.dumps(VERSION_JSON))
 
     def check(self, requirements: str) -> list[str]:
-        return build_env_setup.check_cuda_requirement_pins(requirements, self.cuda_home)
+        return build_env_setup.check_cuda_requirement_pins(
+            [r for r in requirements.split(" | ") if r], self.cuda_home
+        )
 
     def test_matching_pins(self) -> None:
         self.assertEqual(self.check(MATCHING), [])

@@ -6,8 +6,8 @@
 # ///
 """Check binary wheel dependency pins against the builders that produce the wheels.
 
-PYTORCH_EXTRA_INSTALL_REQUIREMENTS (generate_binary_build_matrix.py) and the
-library versions the builders install are kept in separate files; when they
+The wheel pins (runtime_dependency_group in generate_binary_build_matrix.py) and
+the library versions the builders install are kept in separate files; when they
 drift apart, a wheel installs a library it was not built against
 (https://github.com/pytorch/pytorch/issues/210265). Linux pins are compared with
 the Linux builder and Windows pins with the Windows builder, using the
@@ -27,7 +27,7 @@ import subprocess
 import sys
 from enum import Enum
 from pathlib import Path
-from typing import NamedTuple
+from typing import NamedTuple, TYPE_CHECKING
 
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
@@ -36,6 +36,10 @@ sys.path.insert(0, str(REPO_ROOT / ".github" / "scripts"))
 sys.path.insert(0, str(REPO_ROOT / "tools"))
 
 from build_env_setup import find_requirement, pin_mismatch, release_tuple
+
+
+if TYPE_CHECKING:
+    from collections.abc import Callable
 
 
 LINTER_CODE = "BINARY_DEPENDENCY_PINS"
@@ -154,7 +158,7 @@ def xpu_version(source: str) -> str:
 
 def check_pins(
     label: str,
-    requirements: str,
+    requirements: list[str],
     platform_system: str,
     builder: dict[str, str],
     source: str,
@@ -174,8 +178,11 @@ def check_pins(
     return errors
 
 
-def check_all(requirements: dict, matrix) -> list[str]:  # type: ignore[no-untyped-def]
-    """Every pin mismatch in requirements (shaped like PYTORCH_EXTRA_INSTALL_REQUIREMENTS)."""
+def check_all(matrix, group: Callable[[str], list[str]]) -> list[str]:  # type: ignore[no-untyped-def]
+    """Every pin mismatch, with group(arch) giving the requirements of arch's wheels.
+
+    group is matrix.runtime_dependency_group outside of tests.
+    """
     from optional_submodules import read_nccl_pin
 
     errors = []
@@ -184,7 +191,7 @@ def check_all(requirements: dict, matrix) -> list[str]:  # type: ignore[no-untyp
         builder["nvidia-nccl"] = (
             read_nccl_pin(arch).strip().removeprefix("v").partition("-")[0]
         )
-        linux = requirements[arch]["linux"]
+        linux = group(arch)
         if builder["cuda-toolkit"] != matrix.CUDA_ARCHES_FULL_VERSION[arch]:
             errors.append(
                 f"CUDA {arch}: CUDA_ARCHES_FULL_VERSION is {matrix.CUDA_ARCHES_FULL_VERSION[arch]}, "
@@ -205,7 +212,7 @@ def check_all(requirements: dict, matrix) -> list[str]:  # type: ignore[no-untyp
     for arch in matrix.CUDA_WINDOWS_ARCHES:
         errors += check_pins(
             f"CUDA {arch}",
-            requirements[arch]["windows"],
+            group(arch),
             "Windows",
             windows_cuda_builder(arch),
             CUDA_INSTALL_BAT,
@@ -228,7 +235,7 @@ def check_all(requirements: dict, matrix) -> list[str]:  # type: ignore[no-untyp
                 f"XPU: {installer} has no branch for XPU_VERSION {version} ({source})"
             )
         for package in XPU_ONEAPI_PACKAGES:
-            pin = find_requirement(requirements["xpu"], package, platform_system)
+            pin = find_requirement(group("xpu"), package, platform_system)
             if pin is not None and (
                 error := pin_mismatch(pin, release_tuple(version), strict=True)
             ):
@@ -238,14 +245,14 @@ def check_all(requirements: dict, matrix) -> list[str]:  # type: ignore[no-untyp
 
     # The ROCm builder image installs rocm==<GPU_ARCH_VERSION>.* (install_rocm.sh).
     for arch in matrix.ROCM_ARCHES:
-        pin = find_requirement(requirements[arch], "rocm", "Linux")
+        pin = find_requirement(group(arch), "rocm", "Linux")
         if pin is None or str(pin.requirement.specifier) != f"=={arch}.*":
             errors.append(
                 f"ROCm {arch}: the wheel must require rocm=={arch}.* like its builder image"
             )
     # binary_populate_env.sh pins the preview wheel to rocm-preview.txt, the same
     # pin the preview builder image installs, so the matrix leaves it open.
-    pin = find_requirement(requirements[matrix.ROCM_PREVIEW.arch], "rocm", "Linux")
+    pin = find_requirement(group(matrix.ROCM_PREVIEW.arch), "rocm", "Linux")
     if pin is None or str(pin.requirement.specifier):
         errors.append(
             "ROCm preview: the matrix requirement must stay unpinned (binary_populate_env.sh pins it)"
@@ -285,7 +292,7 @@ def main() -> None:
     except RuntimeError as e:  # the matrix's own import-time validators
         report(str(e))
         return
-    for error in check_all(matrix.PYTORCH_EXTRA_INSTALL_REQUIREMENTS, matrix):
+    for error in check_all(matrix, matrix.runtime_dependency_group):
         report(error)
 
 
