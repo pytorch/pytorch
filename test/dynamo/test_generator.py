@@ -1147,11 +1147,13 @@ class GraphModule(torch.nn.Module):
             name = gfn().__name__
             return x + len(name), name + "!"
 
-        opt_fn = torch.compile(fn, backend="eager", fullgraph=True)
+        cnt = torch._dynamo.testing.CompileCounter()
+        opt_fn = torch.compile(fn, backend=cnt, fullgraph=True)
         x = torch.zeros(1)
         self.assertEqual(opt_fn(x), fn(x))
         gfn.__name__ = "renamed_outside"
         self.assertEqual(opt_fn(x), fn(x))
+        self.assertEqual(cnt.frame_count, 2)
 
     def test_name_via_getset_descriptor(self):
         # The descriptor calls the getter directly, bypassing generic getattr,
@@ -1198,63 +1200,86 @@ class GraphModule(torch.nn.Module):
             return x + 1, gen
 
         x = torch.zeros(1)
-        out, gen = torch.compile(fn, backend="eager")(x)
+        cnt = torch._dynamo.testing.CompileCounter()
+        out, gen = torch.compile(fn, backend=cnt)(x)
+        self.assertEqual(cnt.frame_count, 0)
         self.assertEqual(out, x + 1)
         self.assertEqual(gen.__name__, "renamed")
         self.assertEqual(next(gen), 1)
 
-    @parametrize("rename", [False, True])
-    def test_names_of_generator_passed_in(self, rename):
-        # A generator passed in is rebuilt from its code, so its names are not
-        # modeled. Touching them skips the frame: a graph break would rebuild
-        # the generator as a plain iterator.
+    @parametrize("attr", ["__name__", "__qualname__"])
+    def test_rename_generator_passed_in(self, attr):
+        # A graph break would replay the write on a plain iterator. Skip the
+        # frame so that the change reaches the generator held by the caller.
         def gfn():
             yield 1
 
-        def make():
-            gen = gfn()
-            gen.__name__ = "outside"
-            return gen
-
         def touch(gen):
-            if rename:
-                gen.__name__ = "renamed"
-            return gen.__name__
+            setattr(gen, attr, "renamed")
+            return getattr(gen, attr)
 
         def fn(x, gen):
-            y = x + 1
-            return y, touch(gen)
+            return x + 1, touch(gen)
 
         x = torch.zeros(1)
-        gen = make()
+        gen = gfn()
         cnt = torch._dynamo.testing.CompileCounter()
         counters.clear()
-        self.assertEqual(torch.compile(fn, backend=cnt)(x, gen), fn(x, make()))
+        self.assertEqual(torch.compile(fn, backend=cnt)(x, gen), fn(x, gfn()))
         self.assertEqual(cnt.frame_count, 0)
         self.assertIn("Unmodeled generator name", next(iter(counters["unimplemented"])))
-        self.assertEqual(gen.__name__, "renamed" if rename else "outside")
+        self.assertEqual(getattr(gen, attr), "renamed")
 
-    @parametrize("kind", ["accumulate", "enumerate", "repeat"])
-    @parametrize("rename", [False, True])
-    def test_polyfilled_iterator_has_no_generator_name(self, kind, rename):
+    @parametrize(
+        "kind",
+        ["accumulate", "enumerate", "islice", "repeat"]
+        + (["tee"] if sys.version_info >= (3, 13) else []),
+    )
+    @parametrize("op", ["get", "set", "delete"])
+    def test_polyfilled_iterator_has_no_generator_name(self, kind, op):
         def fn(x):
             if kind == "accumulate":
                 it = itertools.accumulate([1, 2])
             elif kind == "enumerate":
                 it = enumerate([1])
+            elif kind == "islice":
+                it = itertools.islice([1], 1)
+            elif kind == "tee":
+                it = itertools.tee([1])[0]
             else:
                 # A symbolic count inlines polyfills.repeat directly.
                 it = itertools.repeat(x, x.shape[0])
             try:
-                if rename:
+                if op == "set":
                     it.__name__ = "renamed"
+                elif op == "delete":
+                    del it.__qualname__
                 return x + 1, it.__name__
-            except AttributeError:
-                return x + 2, getattr(it, "__name__", None), hasattr(it, "__qualname__")
+            except AttributeError as exc:
+                return (
+                    x + 2,
+                    exc.args,
+                    exc.name,
+                    exc.obj is it,
+                    getattr(it, "__name__", None),
+                    hasattr(it, "__qualname__"),
+                )
 
         x = torch.zeros(3)
         opt_fn = torch.compile(fn, backend="eager", dynamic=True, fullgraph=True)
         self.assertEqual(opt_fn(x), fn(x))
+
+    @unittest.skipIf(sys.version_info < (3, 12), "requires itertools.batched")
+    def test_islice_name_after_batched(self):
+        def fn(x, batch):
+            data = [1, 2, 3]
+            batches = list(batch(data, 2))
+            it = itertools.islice(data, 1)
+            return x + len(batches), getattr(it, "__name__", None)
+
+        args = (torch.zeros(1), itertools.batched)
+        opt_fn = torch.compile(fn, backend="eager", fullgraph=True)
+        self.assertEqual(opt_fn(*args), fn(*args))
 
     @parametrize("attr", ["__name__", "__qualname__"])
     @parametrize("nested", [False, True])
@@ -1290,6 +1315,49 @@ class GraphModule(torch.nn.Module):
         self.assertEqual(torch.compile(fn, backend=cnt)(x), fn(x))
         self.assertEqual(cnt.frame_count, 0)
         self.assertIn("Unmodeled generator name", next(iter(counters["unimplemented"])))
+
+    def test_polyfill_generator_resumes_after_wrapper_returns(self):
+        def original(rows):
+            return map(iter, rows)
+
+        def replacement(rows):
+            for row in rows:
+                yield (v for v in row)
+
+        torch.compiler.substitute_in_graph(original)(replacement)
+        self.addCleanup(
+            torch._dynamo.decorators._unregister_substitute_in_graph, original
+        )
+
+        def fn(x):
+            it = next(original([[1, 2]]))
+            return x + len(list(it)), getattr(it, "__name__", None)
+
+        x = torch.zeros(1)
+        self.assertEqual(torch.compile(fn, backend="eager")(x), fn(x))
+        torch._dynamo.reset()
+        with self.assertRaisesRegex(Unsupported, "Unmodeled generator name"):
+            torch.compile(fn, backend="eager", fullgraph=True)(x)
+
+    def test_generator_called_directly_after_polyfill(self):
+        def original(values):
+            return iter(values)
+
+        def replacement(values):
+            yield from values
+
+        torch.compiler.substitute_in_graph(original)(replacement)
+        self.addCleanup(
+            torch._dynamo.decorators._unregister_substitute_in_graph, original
+        )
+
+        def fn(x):
+            count = len(list(original([1])))
+            gen = replacement([1])
+            return x + count, gen.__name__, gen.__qualname__
+
+        x = torch.zeros(1)
+        self.assertEqual(self._compile_check(fn, (x,)), fn(x))
 
     def test_generator_callback_in_polyfill_keeps_names(self):
         # What a callback builds while a polyfill runs is the caller's generator,
@@ -2517,6 +2585,46 @@ class TestGeneratorCoroutine(GeneratorTestsBase):
             torch.compile(f_back_after_close, backend="eager", fullgraph=True)()
         with self.assertRaisesRegex(Unsupported, "generator frame attribute"):
             torch.compile(f_trace, backend="eager", fullgraph=True)()
+
+    @make_dynamo_test
+    def test_gi_name_and_qualname(self):
+        # A generator copies its function's __name__/__qualname__ on creation.
+        def f():
+            yield
+
+        g = f()
+        self.assertEqual(g.__name__, "f")
+        self.assertEqual(g.__qualname__, f.__qualname__)
+        f.__name__ = "renamed"
+        self.assertEqual(f().__name__, "renamed")
+        self.assertEqual(g.__name__, "f")
+
+    def test_gi_name_returned(self):
+        def f():
+            yield
+
+        def fn(x):
+            return x + 1, f().__name__
+
+        self.assertEqual(
+            torch.compile(fn, backend="eager", fullgraph=True)(torch.ones(1)),
+            fn(torch.ones(1)),
+        )
+
+    def test_gi_name_of_input_generator(self):
+        def f():
+            yield
+
+        f.__name__ = "renamed"
+        g = f()
+
+        def fn(x, g):
+            return x + 1, g.__name__, g.__qualname__
+
+        opt_fn = torch.compile(fn, backend="eager", fullgraph=True)
+        self.assertEqual(opt_fn(torch.ones(1), g), fn(torch.ones(1), g))
+        g.__qualname__ = "other"
+        self.assertEqual(opt_fn(torch.ones(1), g), fn(torch.ones(1), g))
 
     @make_dynamo_test
     def test_generator_exit_not_caught_by_except_exception(self):

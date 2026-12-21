@@ -203,22 +203,6 @@ void initDeviceProperties(DeviceProp* device_prop, DeviceIndex device) {
 
   AT_FORALL_XPU_EXP_DEVICE_PROPERTIES(ASSIGN_EXP_DEVICE_PROP);
 
-#if SYCL_COMPILER_VERSION >= 20260100
-  // TODO: Remove once driver supports querying Xe topology properties.
-#define OVERRIDE_DEVICE_PROP_XE(name, property, default) \
-  device_prop->name = device_prop->name == 0 ? default : device_prop->name;
-
-  namespace syclex = sycl::ext::oneapi::experimental;
-  if (device_prop->architecture >= syclex::architecture::intel_gpu_acm_g10 ||
-      device_prop->architecture <= syclex::architecture::intel_gpu_pvc_vg) {
-    AT_FORALL_XPU_EXT_DEVICE_PROPERTIES_XE(OVERRIDE_DEVICE_PROP_XE)
-    device_prop->xe_cores_per_cluster =
-        (device_prop->gpu_eu_count / device_prop->gpu_eu_count_per_subslice) /
-        (device_prop->xe_stack_count * device_prop->xe_regions_per_stack *
-         device_prop->xe_clusters_per_region);
-    device_prop->eus_per_xe_core = device_prop->gpu_eu_count_per_subslice;
-  }
-#endif
   return;
 }
 
@@ -249,8 +233,7 @@ DeviceIndex get_device_idx_from_pointer(void* ptr) {
   initDevicePoolCallOnce();
   TORCH_CHECK(ptr, "ptr is an invalid pointer.");
   auto type = sycl::get_pointer_type(ptr, get_device_context());
-  TORCH_CHECK(
-      type == sycl::usm::alloc::device, "ptr is not a device type pointer.");
+  TORCH_CHECK(type != sycl::usm::alloc::unknown, "ptr is not a USM pointer.");
 
   sycl::device raw_device = sycl::get_pointer_device(ptr, get_device_context());
   return static_cast<DeviceIndex>(
