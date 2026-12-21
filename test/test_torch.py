@@ -1578,6 +1578,35 @@ class TestTorchDeviceType(TestCase):
             'upsample_bilinear2d_backward_out_cuda',
             False)
 
+    # Calls the aten op directly, so the native backward is checked for both
+    # memory formats without going through F.interpolate.
+    @onlyCUDA
+    @skipIfTorchInductor("https://github.com/pytorch/pytorch/issues/113707")
+    @parametrize("memory_format", [torch.contiguous_format, torch.channels_last],
+                 name_fn=lambda memory_format: str(memory_format).split(".")[-1])
+    def test_deterministic_upsample_bilinear2d_backward_native(self, device, memory_format):
+        input_size = (2, 8, 5, 6)
+        output_size = (17, 23)
+        grad_output = torch.randn(
+            2, 8, *output_size, device=device
+        ).contiguous(memory_format=memory_format)
+
+        def fn():
+            return torch.ops.aten.upsample_bilinear2d_backward(
+                grad_output, output_size, input_size, False)
+
+        self.check_nondeterministic_alert(
+            fn,
+            'upsample_bilinear2d_backward_out_cuda',
+            False)
+        with DeterministicGuard(True):
+            first = fn()
+            second = fn()
+        self.assertEqual(first, second, atol=0, rtol=0)
+        expected = torch.ops.aten.upsample_bilinear2d_backward(
+            grad_output.cpu(), output_size, input_size, False)
+        self.assertEqual(first, expected)
+
     def test_no_nondeterministic_alert_interpolate_trilinear(self, device):
         input = torch.randn(1, 2, 4, 4, 4, device=device, requires_grad=True)
 
@@ -1658,7 +1687,6 @@ class TestTorchDeviceType(TestCase):
     # including the scalar channels-last fallback. Keep dtype-specific vector
     # paths and scale-factor recomputation here.
     @onlyCUDA
-    @skipIfRocm
     @skipIfTorchInductor("https://github.com/pytorch/pytorch/issues/113707")
     @parametrize("case", [
         {"name": "nhwc_vec_fp16", "shape": (1, 8, 4, 5),
@@ -2033,6 +2061,31 @@ class TestTorchDeviceType(TestCase):
             lambda: res.backward(grad, retain_graph=True),
             f'grid_sampler_2d_backward_{device_type}',
             device_type in NONDETERMINISTIC_ALERT_DEVICES)
+
+    @onlyCUDA
+    @skipCUDAIfNotRocm
+    @skipIfTorchInductor("https://github.com/pytorch/pytorch/issues/113707")
+    def test_nondeterministic_alert_grid_sample_2d_rocm_channel_lane(self, device):
+        # The ROCm channel-parallel 2D backward kernel, forced on, raises the
+        # same alert. This channels-last 32-channel call requests both
+        # gradients, so it is eligible, and copies the kernel's channels-last
+        # scratch into the result only when that kernel runs.
+        input = torch.randn(1, 32, 2, 2, device=device).contiguous(memory_format=torch.channels_last)
+        grid = torch.zeros(1, 1, 1, 2, device=device)
+        grad_output = torch.ones(1, 32, 1, 1, device=device)
+
+        def backward():
+            return torch.ops.aten.grid_sampler_2d_backward.default(
+                grad_output, input, grid, 0, 0, False, [True, True])
+
+        for value, runs in (("1", True), ("0", False)):
+            with unittest.mock.patch.dict("os.environ", {"PYTORCH_ROCM_GRID_SAMPLER_CHANNEL_LANE": value}):
+                # Default activities: on ROCm a CPU-only session leaves later
+                # sessions in this process without GPU events.
+                with torch.profiler.profile() as prof:
+                    backward()
+                self.assertEqual("aten::copy_" in {e.name for e in prof.events()}, runs)
+                self.check_nondeterministic_alert(backward, 'grid_sampler_2d_backward_cuda')
 
     @skipIfTorchInductor("https://github.com/pytorch/pytorch/issues/113707")
     def test_nondeterministic_alert_grid_sample_3d(self, device):
@@ -4988,11 +5041,14 @@ class TestTorchDeviceType(TestCase):
     # FIXME: port to test_scatter_gather_ops.py
     def scatter_allow_reduce(self, device, dtype, reduceop):
         device_type = torch.device(device).type
-        return device_type != 'cuda' or (reduceop == 'multiply' and dtype.is_floating_point)
+        if device_type == "cpu":
+            return True
+        if device_type == "cuda":
+            return reduceop == "multiply" and dtype.is_floating_point
+        # Accelerators have no complex scatter_ reduce="multiply" kernel,
+        # see test_scatter_reduce_multiply_unsupported_dtypes
+        return not (reduceop == "multiply" and dtype.is_complex)
 
-    # https://github.com/intel/torch-xpu-ops/issues/5376
-    @decorateIf(unittest.expectedFailure,
-                lambda params: torch.device(params["device"]).type == "xpu" and params["dtype"].is_complex)
     @dtypes(*floating_and_complex_types())
     @dtypesIfCPU(*all_types_and_complex_and(torch.half, torch.bool, torch.bfloat16))
     @dtypesIfCUDA(*all_types_and_complex_and(torch.half, torch.bool, torch.bfloat16))
@@ -5020,9 +5076,6 @@ class TestTorchDeviceType(TestCase):
             input.scatter_(0, index, src, reduce=operation)
             self.assertEqual(input, result)
 
-    # https://github.com/intel/torch-xpu-ops/issues/5376
-    @decorateIf(unittest.expectedFailure,
-                lambda params: torch.device(params["device"]).type == "xpu" and params["dtype"].is_complex)
     @dtypes(*floating_and_complex_types())
     @dtypesIfCPU(*all_types_and_complex_and(torch.half, torch.bool, torch.bfloat16))
     @dtypesIfCUDA(*all_types_and_complex_and(torch.half, torch.bool, torch.bfloat16))
@@ -5062,9 +5115,6 @@ class TestTorchDeviceType(TestCase):
                          torch.tensor([[3], [1]], device=device,
                                       dtype=torch.float32).repeat(1, width))
 
-    # https://github.com/intel/torch-xpu-ops/issues/5376
-    @decorateIf(unittest.expectedFailure,
-                lambda params: torch.device(params["device"]).type == "xpu" and params["dtype"].is_complex)
     @dtypes(*floating_and_complex_types())
     @dtypesIfCPU(*all_types_and_complex_and(torch.half, torch.bool, torch.bfloat16))
     @dtypesIfCUDA(*all_types_and_complex_and(torch.half, torch.bool, torch.bfloat16))
@@ -5725,6 +5775,7 @@ class TestTorchDeviceType(TestCase):
 
     @onlyAccelerator
     @skipCUDAIfNotRocm  # This UT throws an OOM error on CUDA
+    @largeTensorTest('8GB')
     def test_index_add_large_inputs(self, device):
         D = 6144
         x = torch.zeros([16384, D], device=device, dtype=torch.bfloat16)
@@ -8164,7 +8215,6 @@ class TestTorchDeviceType(TestCase):
         with self.assertRaisesRegex(RuntimeError, "expected scalar type .* but found"):
             torch.compile(lambda x, y: torch.matmul(x, y), fullgraph=True)(a, b)
 
-    @skipIfXpu(msg="https://github.com/intel/torch-xpu-ops/issues/5661")
     def test_split_with_sizes_copy_out(self, device):
         shape = (30, 40, 50)
         x = torch.rand(*shape, device=device)
@@ -8639,8 +8689,8 @@ class TestTorchCUDA(TestCase):
         with self.assertRaisesRegex(NotImplementedError, r'Cannot copy out'):
             s0.cuda()
 
-        with self.assertRaisesRegex(RuntimeError, r'only available on CUDA'):
-            s0._share_cuda_()
+        with self.assertRaisesRegex(RuntimeError, r'only available on the current accelerator'):
+            s0._share_device_()
 
         with self.assertRaisesRegex(TypeError, r"cannot pin 'torch.storage.UntypedStorage' only CPU memory can be pinned"):
             s0.pin_memory()
@@ -10874,6 +10924,14 @@ tensor([[[1.+1.j, 1.+1.j, 1.+1.j,  ..., 1.+1.j, 1.+1.j, 1.+1.j],
 
     def test_parallel_info(self):
         torch.__config__.parallel_info()
+
+    @unittest.skipIf(not IS_WINDOWS, "Windows pthreadpool shutdown regression")
+    def test_set_num_threads_exit(self):
+        subprocess.run(
+            [sys.executable, "-c", "import torch; torch.set_num_threads(2)"],
+            check=True,
+            timeout=10,
+        )
 
     def test_get_cpu_capability(self):
         # This method is primarily exposed for torchvision's resize
