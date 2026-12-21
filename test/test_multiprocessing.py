@@ -261,7 +261,7 @@ def queue_get_exception(device, inqueue, outqueue):
 def device_multiply_two(queue, ready, done):
     ready.set()
     with torch.Stream():
-        event, tensor = queue.get()
+        event, tensor = queue.get(timeout=30)
         event.wait()
         tensor.mul_(2)
         event.record()
@@ -904,6 +904,52 @@ class TestMultiprocessingCUDA(_MultiprocessingTestMixin, TestCase):
             ):
                 torch.UntypedStorage._release_ipc_counter_cuda(handle[4], handle[5])
 
+    def test_rebuild_cuda_tensor_expandable_handle(self):
+        if TEST_WITH_ROCM and getRocmVersion() < (10, 2):
+            self.skipTest("expandable-segment IPC import fails before ROCm 10.2")
+        ctx = mp.get_context("spawn")
+        queue = ctx.Queue()
+        event = ctx.Event()
+        proc = ctx.Process(
+            target=send_tensor_with_untyped_storage,
+            args=(queue, event, True, False, "cuda"),
+        )
+        proc.start()
+        try:
+            specs, _ = queue.get(timeout=30)
+            handle = specs[0]["storage_handle"]
+            self.assertEqual(handle[1:2], b"e")
+            self.assertEqual(handle[6:10] + handle[30:34], bytes(8))
+            handle_type = struct.unpack_from("=i", handle, 26)[0]
+            if os.environ.get("TEST_CONFIG") == "h100-fabric":
+                self.assertEqual(handle_type, 2)  # FABRIC_HANDLE
+            wrong_handle = bytearray(handle)
+            struct.pack_into("=i", wrong_handle, 26, 0)  # UNSPECIFIED
+            with self.assertRaisesRegex(RuntimeError, "Unsupported.*IPC"):
+                mp.reductions._rebuild_device_tensor(
+                    **dict(specs[0], storage_handle=bytes(wrong_handle))
+                )
+            if IS_LINUX and handle_type != 2:
+                # POSIX-fd handles are imported by duplicating the exporter's fds with
+                # pidfd_getfd, which sandboxed containers (e.g. the GB300 CI pods) may
+                # deny; fabric handles never call it. Probe by errno so only a denied
+                # syscall skips the test and a real import failure still fails. fd 0
+                # exists in the child; EBADF would still mean the permission check
+                # passed.
+                err = pidfd_getfd_errno(proc.pid, 0)
+                if err in (errno.EPERM, errno.EACCES, errno.ENOSYS):
+                    self.skipTest(f"pidfd_getfd is denied here: {os.strerror(err)}")
+            tensor = mp.reductions._rebuild_device_tensor(**specs[0])
+            self.assertEqual(tensor, [1])
+            del tensor
+        finally:
+            event.set()
+            proc.join(30)
+            if proc.is_alive():
+                proc.kill()
+                proc.join()
+        self.assertEqual(proc.exitcode, 0)
+
 
 @unittest.skipIf(
     TEST_WITH_TSAN,
@@ -1095,29 +1141,6 @@ class TestMultiprocessingAccelerator(_MultiprocessingTestMixin, TestCase):
             handles = [s["storage_handle"] for s in specs]
             handle = handles[0]
             self.assertEqual(handles, [handle] * len(specs))
-            if expandable and device_type == "cuda":
-                self.assertEqual(handle[1:2], b"e")
-                self.assertEqual(handle[6:10] + handle[30:34], bytes(8))
-                wrong_handle = bytearray(handle)
-                handle_type = struct.unpack_from("=i", handle, 26)[0]
-                if os.environ.get("TEST_CONFIG") == "h100-fabric":
-                    self.assertEqual(handle_type, 2)  # FABRIC_HANDLE
-                struct.pack_into("=i", wrong_handle, 26, 0)  # UNSPECIFIED
-                with self.assertRaisesRegex(RuntimeError, "Unsupported.*IPC"):
-                    mp.reductions._rebuild_device_tensor(
-                        **dict(specs[0], storage_handle=bytes(wrong_handle))
-                    )
-            if expandable and IS_LINUX and handle_type != 2:
-                # POSIX-fd handles are imported by duplicating the exporter's fds with
-                # pidfd_getfd, which sandboxed containers (e.g. the GB300 CI pods) may
-                # deny. Fabric handles never call it, and neither does the wrong-handle
-                # check above, so only the real import below is guarded. Probe by errno
-                # so only a denied syscall skips the test and a real import failure
-                # still fails. fd 0 exists in the child; EBADF would still mean the
-                # permission check passed.
-                err = pidfd_getfd_errno(proc.pid, 0)
-                if err in (errno.EPERM, errno.EACCES, errno.ENOSYS):
-                    self.skipTest(f"pidfd_getfd is denied here: {os.strerror(err)}")
             for dev in range(2 if peer else 1):
                 start = 3 * dev
                 tensors.extend(
@@ -1164,20 +1187,27 @@ class TestMultiprocessingAccelerator(_MultiprocessingTestMixin, TestCase):
         p = ctx.Process(target=device_multiply_two, args=(queue, ready, done))
         p.start()
 
-        ready.wait()
-        with torch.Stream():
-            tensor = torch.tensor([1, 1, 1, 1], device=device, dtype=torch.float32)
-            # Use a sleep kernel to test events. Without the event, the
-            # multiply happens before the add.
-            event = event_cls(interprocess=True)
-            torch.get_device_module()._sleep(20000000)  # about 30 ms
-            tensor.add_(1)
-            event.record()
-            queue.put((event, tensor))
-            done.wait()  # must wait until subprocess records event
-            event.synchronize()
-            self.assertEqual(list(tensor), [4, 4, 4, 4])
-        p.join()
+        try:
+            self.assertTrue(ready.wait(timeout=30))
+            with torch.Stream():
+                tensor = torch.tensor([1, 1, 1, 1], device=device, dtype=torch.float32)
+                # Use a sleep kernel to test events. Without the event, the
+                # multiply happens before the add.
+                event = event_cls(interprocess=True)
+                torch.get_device_module()._sleep(20000000)  # spin for about 30 ms
+                tensor.add_(1)
+                event.record()
+                queue.put((event, tensor))
+                # must wait until subprocess records event
+                self.assertTrue(done.wait(timeout=60))
+                event.synchronize()
+                self.assertEqual(list(tensor), [4, 4, 4, 4])
+        finally:
+            p.join(30)
+            if p.is_alive():
+                p.kill()
+                p.join()
+        self.assertEqual(p.exitcode, 0)
 
     @parametrize(
         "event_cls",
