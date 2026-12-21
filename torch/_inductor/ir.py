@@ -1687,6 +1687,8 @@ class Reduction(Loops):
         reduction_type: ReductionType | Literal["scan"],
         reduction_numel: Expr,
         input_node: IRNode | None = None,
+        *,
+        is_full_reduction: bool = False,
     ) -> tuple[ReductionHint, _IntLike]:
         """
         Choose the reduction hint and split count from shape and input stride information.
@@ -1705,12 +1707,15 @@ class Reduction(Loops):
         # split scan if we don't actually do a cooperative reduction.
 
         # Under batch_invariant, reductions with output dims must not split or go
-        # cooperative, because both depend on numel_hint. 0-D reductions (empty
-        # ranges) have no batch dim and keep split reductions.
+        # cooperative, because both depend on numel_hint. Full reductions (0-D, or
+        # keepdim=True over all dims) have no batch dim and keep split reductions.
         # TODO: scan splits still depend on numel_hint under batch_invariant;
         # making scans batch-invariant requires a non-split scan path.
         keep_unsplit_for_batch_invariance = (
-            config.batch_invariant and bool(ranges) and reduction_type != "scan"
+            config.batch_invariant
+            and bool(ranges)
+            and not is_full_reduction
+            and reduction_type != "scan"
         )
 
         should_reduce_to_single_element = (
@@ -1994,6 +1999,7 @@ class Reduction(Loops):
         *,
         strict_reduction: bool = False,
         allow_split: bool = True,
+        is_full_reduction: bool = False,
     ) -> TensorBox:
         """
         Create a reduction node. May split the reduction to multiple layers to expose
@@ -2165,6 +2171,7 @@ class Reduction(Loops):
                 reduction_type,
                 reduction_numel,
                 input_node,
+                is_full_reduction=is_full_reduction,
             )
         else:
             hint, split = ReductionHint.INNER, strict_split

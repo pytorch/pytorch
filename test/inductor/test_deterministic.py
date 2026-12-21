@@ -571,16 +571,22 @@ class DeterministicTest(TestCase):
     @unittest.skipIf(not HAS_GPU_AND_TRITON, "requires GPU + Triton")
     @inductor_config.patch(batch_invariant=True, fx_graph_cache=False)
     def test_batch_invariant_scalar_reduction_keeps_split(self):
-        """0-D scalar reductions have no batch output dim and keep 2-stage split reductions."""
+        """Full reductions (0-D and keepdim=True over all dims) keep 2-stage split reductions."""
         import re
 
         from torch._inductor.utils import run_and_get_code
 
         x_scalar = torch.randn(2048, 4096, device=GPU_TYPE, dtype=torch.float32)
-        torch._dynamo.reset()
-        _, codes = run_and_get_code(torch.compile(lambda x: x.sum()), x_scalar)
-        reduction_kernels = re.findall(r"def triton_(?:red|per)_", codes[0])
-        self.assertGreaterEqual(len(reduction_kernels), 2)
+        for case, fn in (
+            ("0d_sum", lambda x: x.sum()),
+            ("keepdim_amax", lambda x: x.abs().amax(dim=(0, 1), keepdim=True)),
+        ):
+            with self.subTest(case=case):
+                torch._dynamo.reset()
+                out, codes = run_and_get_code(torch.compile(fn), x_scalar)
+                self.assertEqual(out, fn(x_scalar))
+                reduction_kernels = re.findall(r"def triton_(?:red|per)_", codes[0])
+                self.assertGreaterEqual(len(reduction_kernels), 2)
 
     @unittest.skipIf(not HAS_GPU_AND_TRITON, "requires GPU + Triton")
     @inductor_config.patch(batch_invariant=True, fx_graph_cache=False)
@@ -603,7 +609,7 @@ class DeterministicTest(TestCase):
         )
 
         self.assertEqual(out_full[:1].view(torch.int32), out_one.view(torch.int32))
-        if torch.version.hip is None:
+        if GPU_TYPE == "cuda" and not torch.version.hip:
             self.assertIn("SCALAR_ACCUMULATORS", codes_full[0])
             self.assertIn("SCALAR_ACCUMULATORS", codes_one[0])
 

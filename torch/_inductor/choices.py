@@ -729,13 +729,11 @@ class InductorChoices:
         device: torch.device, numel: sympy.Expr, reduction_numel: sympy.Expr
     ) -> bool:
         """Heuristic to decide if a cooperative reduction should be used."""
+        if config.batch_invariant:
+            return False
         if config.triton.force_cooperative_reductions:
             return True
-        if (
-            not config.triton.cooperative_reductions
-            or config.batch_invariant
-            or device.type == "cpu"
-        ):
+        if not config.triton.cooperative_reductions or device.type == "cpu":
             return False
 
         xhint = V.graph.sizevars.optimization_hint(numel, fallback=2)
