@@ -82,6 +82,7 @@ class DecorateInfo:
         "cls_name",
         "test_name",
         "device_type",
+        "excluded_device_types",
         "dtypes",
         "active_if",
     ]
@@ -93,6 +94,7 @@ class DecorateInfo:
         test_name=None,
         *,
         device_type=None,
+        excluded_device_types=(),
         dtypes=None,
         active_if=True,
     ):
@@ -104,6 +106,7 @@ class DecorateInfo:
         self.cls_name = cls_name
         self.test_name = test_name
         self.device_type = device_type
+        self.excluded_device_types = excluded_device_types
         self.dtypes = dtypes
         self.active_if = active_if
 
@@ -127,6 +130,7 @@ class DecorateInfo:
             and (self.cls_name is None or self.cls_name == cls_name)
             and (self.test_name is None or self.test_name == test_name)
             and device_type_matched
+            and device_type not in self.excluded_device_types
             and (self.dtypes is None or dtype in self.dtypes)
             # Support callables over kwargs to determine if the decorator is active.
             and (
@@ -2330,7 +2334,7 @@ def generate_elementwise_binary_with_scalar_samples(
         if op.supports_one_python_scalar:
             yield SampleInput(
                 lhs_scalar,
-                args=(rhs,),
+                args=(rhs if op.supports_lhs_python_scalar_autograd else rhs.detach(),),
                 kwargs=op.sample_kwargs(device, dtype, lhs_scalar)[0],
             )
 
@@ -2402,10 +2406,14 @@ def generate_elementwise_binary_noncontiguous_tensors(
     rhs = make_arg((1026,), noncontiguous=True, **op.rhs_make_tensor_kwargs)
 
     yield SampleInput(
-        lhs.clone(), args=(rhs.clone(),), kwargs=op.sample_kwargs(device, dtype, lhs)[0]
+        lhs.clone().requires_grad_(requires_grad),
+        args=(rhs.clone().requires_grad_(requires_grad),),
+        kwargs=op.sample_kwargs(device, dtype, lhs)[0],
     )
     yield SampleInput(
-        lhs.contiguous(), args=(rhs,), kwargs=op.sample_kwargs(device, dtype, lhs)[0]
+        lhs.contiguous().requires_grad_(requires_grad),
+        args=(rhs,),
+        kwargs=op.sample_kwargs(device, dtype, lhs)[0],
     )
 
     # Transposed
@@ -2424,18 +2432,18 @@ def generate_elementwise_binary_noncontiguous_tensors(
         rhs = make_arg(shape, **op.rhs_make_tensor_kwargs)
 
         lhs_non_contig = torch.empty(shape + (2,), device=device, dtype=dtype)[..., 0]
-        lhs_non_contig.copy_(lhs)
+        lhs_non_contig.copy_(lhs).requires_grad_(requires_grad)
 
         rhs_non_contig = torch.empty(shape + (2,), device=device, dtype=dtype)[..., 0]
-        rhs_non_contig.copy_(rhs)
+        rhs_non_contig.copy_(rhs).requires_grad_(requires_grad)
 
         yield SampleInput(
-            lhs_non_contig.clone(),
-            args=(rhs_non_contig.clone(),),
+            lhs_non_contig.clone().requires_grad_(requires_grad),
+            args=(rhs_non_contig.clone().requires_grad_(requires_grad),),
             kwargs=op.sample_kwargs(device, dtype, lhs)[0],
         )
         yield SampleInput(
-            lhs_non_contig.contiguous(),
+            lhs_non_contig.contiguous().requires_grad_(requires_grad),
             args=(rhs_non_contig,),
             kwargs=op.sample_kwargs(device, dtype, lhs)[0],
         )
@@ -2449,12 +2457,12 @@ def generate_elementwise_binary_noncontiguous_tensors(
     rhs_non_contig = rhs[:, 1, ...]
 
     yield SampleInput(
-        lhs_non_contig.clone(),
-        args=(rhs_non_contig.clone(),),
+        lhs_non_contig.clone().requires_grad_(requires_grad),
+        args=(rhs_non_contig.clone().requires_grad_(requires_grad),),
         kwargs=op.sample_kwargs(device, dtype, lhs)[0],
     )
     yield SampleInput(
-        lhs_non_contig.contiguous(),
+        lhs_non_contig.contiguous().requires_grad_(requires_grad),
         args=(rhs_non_contig,),
         kwargs=op.sample_kwargs(device, dtype, lhs)[0],
     )
@@ -2545,6 +2553,7 @@ class BinaryUfuncInfo(OpInfo):
         always_returns_bool=False,  # Set to true if the op always returns bool tensors
         supports_rhs_python_scalar=True,  # Whether the operator allows Tensor x scalar inputs
         supports_one_python_scalar=False,  # Whether the operator allows scalar x tensor and tensor x scalar inputs
+        supports_lhs_python_scalar_autograd=True,
         supports_two_python_scalars=False,  # Whether the operator allows scalar x scalar inputs
         **kwargs,
     ):
@@ -2583,6 +2592,7 @@ class BinaryUfuncInfo(OpInfo):
         self.always_returns_bool = always_returns_bool
         self.supports_rhs_python_scalar = supports_rhs_python_scalar
         self.supports_one_python_scalar = supports_one_python_scalar
+        self.supports_lhs_python_scalar_autograd = supports_lhs_python_scalar_autograd
         self.supports_two_python_scalars = supports_two_python_scalars
 
         if self.supports_two_python_scalars:
