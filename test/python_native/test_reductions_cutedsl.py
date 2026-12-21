@@ -94,8 +94,11 @@ class TestCuTeDSLReductionWiring(TestCase):
         """Disable every override by the overload names the overrides document."""
         x = torch.randn(128, 512, device=device)
         op_names = ("sum", "mean", "prod", "amax", "amin")
+        out = torch.empty(128, device=device)
         calls = [functools.partial(getattr(torch, op), x, dim=-1) for op in op_names]
+        calls += [functools.partial(c, out=out) for c in calls]
         names = ("sum.dim_IntList", "mean.dim", "prod.dim_int", "amax", "amin")
+        names += ("sum.IntList_out", "mean.out", "prod.int_out", "amax.out", "amin.out")
         with torch.backends.python_native.operations_disabled(*names):
             self.assertEqual([self._run(call)[1] for call in calls], [0] * len(calls))
         self.assertEqual([self._run(call)[1] for call in calls], [1] * len(calls))
@@ -144,15 +147,67 @@ print(torch.equal(got, want), ov._runtime_ok.cache_info().misses, ov._runtime_ok
         xd = torch.randn(64, 64, device=device, dtype=torch.float64)
         self.assertEqual(self._run(lambda: torch.sum(xd, dim=-1))[1], 0)
 
-    def test_unregistered_overloads_fall_back(self, device):
-        """Leave full prod and the dim-taking out= overloads, which have no override, to
-        ATen (aten::sum.out is served; see test_sum_out_is_served)."""
+    def test_full_prod_falls_back(self, device):
+        """Leave full prod, which has no override, to ATen."""
         x = torch.rand(64, 96, device=device) + 0.5
-        out = torch.empty(64, device=device)
         self.assertEqual(self._run(lambda: torch.prod(x))[1], 0)
-        for op in ("sum", "mean", "prod", "amax", "amin"):
-            call = functools.partial(getattr(torch, op), x, dim=1, out=out)
-            self.assertEqual(self._run(call)[1], 0)
+
+    @parametrize("op", _OVERRIDDEN)
+    def test_out_overloads_are_served(self, device, op):
+        """Serve the dim-taking out= overloads into contiguous, offset, strided, keepdim
+        and empty outs, computing in out's dtype as ATen does."""
+        fn = getattr(torch, op)
+        x = torch.randn(64, 96, device=device) * 0.01 + 1.0
+        outs = {
+            "contiguous": lambda: torch.empty(64, device=device),
+            "offset": lambda: torch.empty(65, device=device)[1:],
+            "strided": lambda: torch.empty(64, 2, device=device)[:, 0],
+            "empty": lambda: torch.empty(0, device=device),
+        }
+        for name, make in outs.items():
+            with self.subTest(out=name):
+                self._check(lambda: fn(x, 1, out=make()), **_TOL[torch.float32])
+        keepdim = lambda: fn(x, 1, True, out=torch.empty(64, 1, device=device))  # noqa: E731
+        self._check(keepdim, **_TOL[torch.float32])
+        if op in ("amax", "amin"):
+            self._check(lambda: fn(x, [], out=torch.empty((), device=device)))
+            # ATen raises unless out keeps the input dtype.
+            wide = torch.empty(64, device=device)
+            with self.assertRaisesRegex(RuntimeError, "dtype"):
+                self._run(lambda: fn(x.half(), 1, out=wide))
+            return
+        for xi, out_dtype in ((x.bfloat16(), torch.float32), (x, torch.float16)):
+            with self.subTest(dtype=out_dtype):
+                out = lambda: torch.empty(64, device=device, dtype=out_dtype)  # noqa: E731
+                self._check(lambda: fn(xi, 1, out=out()), **_TOL[out_dtype])
+        # ATen raises for a dtype= that differs from out's.
+        out = torch.empty(64, device=device)
+        with self.assertRaisesRegex(RuntimeError, "dtype"):
+            self._run(lambda: fn(x, 1, dtype=torch.float16, out=out))
+
+    def test_out_semantics_follow_aten(self, device):
+        """Resize a mismatched out with ATen's warning, stage an out that is a view of
+        the input, and leave internally overlapping and fp64 outs to ATen."""
+        x = torch.randn(64, 96, device=device)
+        resized = torch.empty(7, device=device)
+        with self.assertWarnsRegex(UserWarning, "An output with one or more elements"):
+            got, fires = self._run(lambda: torch.sum(x, 1, out=resized))
+        self.assertEqual((fires, got.shape), (1, (64,)))
+        with _disabled():
+            want = torch.sum(x, 1)
+        self.assertEqual(got, want, **_TOL[torch.float32])
+        # A contiguous out in the input's storage is staged through a fresh result.
+        y = x.clone()
+        self.assertEqual(self._run(lambda: torch.sum(y, 0, out=y[0]))[1], 1)
+        with _disabled():
+            self.assertEqual(y[0], torch.sum(x, 0), **_TOL[torch.float32])
+        # mean.dtype_out redispatches to mean.out.
+        scalar = torch.empty((), device=device)
+        self.assertEqual(self._run(lambda: torch.mean(x, out=scalar))[1], 1)
+        expanded = lambda: torch.empty(1, device=device).expand(64)  # noqa: E731
+        self._check(lambda: torch.sum(x, 1, out=expanded()), fired=0)
+        wide = lambda: torch.empty(64, device=device, dtype=torch.float64)  # noqa: E731
+        self._check(lambda: torch.sum(x, 1, out=wide()), fired=0)
 
     def test_sum_out_is_served(self, device):
         """Serve aten::sum.out, which routes through sum.default to sum.dim_IntList."""
