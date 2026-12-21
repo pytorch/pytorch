@@ -1,7 +1,7 @@
 """
 Telling a guard source that no longer exists apart from one whose lookup broke.
 
-``recompilation_reason_for_no_tensor_aliasing_guard`` (``torch/_dynamo/guards.py``)
+``recompilation_reason_for_no_tensor_aliasing_guard`` (``torch/_dynamo/_recompile_reasons.py``)
 re-evaluates each aliasing guard's source to explain a recompile; it passes
 ``_raise_if_unavailable_guard_source`` as the ``on_error`` hook, which raises
 ``_GuardSourceLookupError`` only when the error means the source path is gone
