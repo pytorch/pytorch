@@ -556,7 +556,7 @@ inline at::vec::VectorizedN<scalar_t, N> div_floor_floating_vec(
 }
 
 template <typename T, int NV, int NI>
-struct IndexValueVec {
+struct C10_ATTR_VISIBILITY_HIDDEN IndexValueVec {
   at::vec::VectorizedN<T, NV> value;
   at::vec::VectorizedN<int64_t, NI> index;
 

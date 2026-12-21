@@ -58,7 +58,7 @@ inline bool data_index_step(T& x, const T& X, Args&&... args) {
 // Helper struct for bfloat16/float16 vectorization
 // Useful when you need float as immediate dtype or accumulate dtype
 using namespace vec;
-struct Vec2 {
+struct C10_ATTR_VISIBILITY_HIDDEN Vec2 {
   Vectorized<float> val0, val1;
   Vec2(Vectorized<float> v0, Vectorized<float> v1) : val0(v0), val1(v1) {}
   Vec2(float v) : val0(v), val1(v) {}

@@ -50,10 +50,10 @@ static inline float half2float_scalar(uint16_t val) {
 } // namespace CPU_CAPABILITY
 HIDDEN_NAMESPACE_END(torch, headeronly, vec)
 
-namespace at::vec {
+HIDDEN_NAMESPACE_BEGIN(at, vec)
 #if (defined(CPU_CAPABILITY_AVX2) || defined(CPU_CAPABILITY_AVX512)) && \
     !defined(__APPLE__)
 using torch::headeronly::vec::float2half_scalar;
 using torch::headeronly::vec::half2float_scalar;
 #endif
-} // namespace at::vec
+HIDDEN_NAMESPACE_END(at, vec)
