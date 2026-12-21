@@ -43,6 +43,7 @@ import torch._dynamo.config
 import torch.nn
 from torch._C._dynamo import PyNumberSlots
 from torch._guards import Source, TracingContext
+from torch._library.custom_ops import _CUSTOM_OP_DEF_CALL, CustomOpDef
 from torch.utils._ordered_set import OrderedSet
 from torch.utils._python_dispatch import is_traceable_wrapper_subclass_type
 from torch.utils._pytree import GetAttrKey, is_structseq_class
@@ -154,6 +155,7 @@ from .object_protocol import (
     pydict_check,
     pynumber_as_ssize_t,
     pynumber_index,
+    raise_if_immutable_type,
     repr_guard,
     type_disallows_instantiation,
     type_implements_nb_slot,
@@ -265,6 +267,10 @@ if sys.version_info < (3, 13):
 
 def is_standard_setattr(val: object) -> bool:
     return val in _STANDARD_SETATTRS
+
+
+def is_standard_delattr(val: object) -> bool:
+    return val in _STANDARD_DELATTRS
 
 
 def setattr_hackcheck(
@@ -497,6 +503,30 @@ class UserDefinedClassVariable(UserDefinedVariable):
         name: VariableTracker,
         value: VariableTracker | None,
     ) -> VariableTracker:
+        # slot_tp_setattro: a metaclass __setattr__/__delattr__ (e.g. EnumType's
+        # member guards) runs instead of type_setattro. A hook written in C (e.g.
+        # pybind11's metaclass) keeps the generic store and runs on replay.
+        dunder = self.traced_metaclass_setattr(delete=value is None)
+        if dunder is not None:
+            source = self.source and AttrSource(TypeSource(self.source), dunder)
+            fn = VariableTracker.build(tx, self.lookup_metaclass_attr(dunder), source)
+            args = [self, name] if value is None else [self, name, value]
+            return fn.call_function(tx, args, {})
+        return self.type_setattro(tx, name, value)
+
+    def traced_metaclass_setattr(self, delete: bool) -> str | None:
+        """The metaclass __setattr__/__delattr__ name if it is a Python function."""
+        dunder = "__delattr__" if delete else "__setattr__"
+        hook = self.lookup_metaclass_attr(dunder)
+        return dunder if isinstance(hook, types.FunctionType) else None
+
+    def type_setattro(
+        self,
+        tx: "InstructionTranslatorBase",
+        name: VariableTracker,
+        value: VariableTracker | None,
+    ) -> VariableTracker:
+        raise_if_immutable_type(tx, self.value, name)
         if self.ban_mutation:
             unimplemented(
                 gb_type="Class attribute mutation when the __dict__ was already materialized",
@@ -1388,6 +1418,10 @@ class UserDefinedClassVariable(UserDefinedVariable):
         frozenset,
         list,
         object,
+        int,
+        float,
+        str,
+        complex,
     }
 
     @staticmethod
@@ -3848,6 +3882,22 @@ class UserDefinedObjectVariable(UserDefinedVariable):
             obj_src = AttrSource(self.source, "__self__")
             obj_var = VariableTracker.build(tx, obj, obj_src)
             return func_var.call_function(tx, [obj_var] + args, kwargs)  # type: ignore[arg-type]
+        elif (
+            isinstance(self.value, CustomOpDef)
+            and type(self.value).__call__ is _CUSTOM_OP_DEF_CALL
+        ):
+            # CustomOpDef.__call__ hands the call to its OpOverload from C. A
+            # subclass or patched class with its own __call__ is traced as written.
+            if self.source:
+                if self.cls_source is None:
+                    raise AssertionError(
+                        "cls_source must not be None for CustomOpDef with source"
+                    )
+                source_attr = AttrSource(self.cls_source, "__call__")
+                install_guard(source_attr.make_guard(GuardBuilder.TYPE_MATCH))
+            source = self.source and AttrSource(self.source, "_opoverload")
+            op = VariableTracker.build(tx, self.value._opoverload, source)
+            return op.call_function(tx, args, kwargs)
         elif callable(self.value):
             if self.source:
                 if self.cls_source is None:
@@ -4019,7 +4069,8 @@ class UserDefinedObjectVariable(UserDefinedVariable):
         )
 
     def _class_vt(self, tx: "InstructionTranslatorBase") -> VariableTracker:
-        if self.source:
+        # type(obj); obj.__class__ names it only when __class__ is object's getset.
+        if self.source and self._class_is_object_getset():
             cls_source: Source | None = AttrSource(self.source, "__class__")
         else:
             # An instance built during tracing has no source of its own, but its
@@ -4028,6 +4079,15 @@ class UserDefinedObjectVariable(UserDefinedVariable):
             # (e.g. dataclasses.replace) traceable.
             cls_source = self.cls_source
         return VariableTracker.build(tx, self.python_type(), cls_source)
+
+    def _class_is_object_getset(self) -> bool:
+        # A class body may define __class__ itself (e.g. a property, as proxy
+        # and mock classes do); _PyType_Lookup then finds it before object's
+        # getset, so the modeled getset must decline.
+        return self.lookup_class_mro_attr("__class__") is object.__dict__["__class__"]
+
+    def _get_class(self, tx: "InstructionTranslatorBase") -> VariableTracker | None:
+        return self._class_vt(tx) if self._class_is_object_getset() else None
 
     def _dict_is_c_descriptor(self) -> bool:
         # A class body may define __dict__ itself (e.g. as a property). type_ready
@@ -4081,7 +4141,7 @@ class UserDefinedObjectVariable(UserDefinedVariable):
         return ConstantVariable.create(None)
 
     tp_getset = {
-        "__class__": GetSet(_class_vt, unmodeled_setter),
+        "__class__": GetSet(_get_class, unmodeled_setter),
         "__dict__": GetSet(_get_dict, _set_dict),
     }
 
@@ -4109,7 +4169,7 @@ class UserDefinedObjectVariable(UserDefinedVariable):
         # TODO(anijain2305) - Investigate if we need specialization for more
         # dunder attrs. inspect.getattr_static does not return correct value for
         # them.
-        if name == "__class__":
+        if name == "__class__" and self._class_is_object_getset():
             return self._class_vt(tx)
 
         from ..mutation_guard import unpatched_nn_module_init
@@ -4268,9 +4328,7 @@ class UserDefinedObjectVariable(UserDefinedVariable):
             if self.cls_source is not None:
                 source = self.get_source_by_walking_mro(tx, name)
             prop_vt = variables.PropertyVariable.create(type_attr, source)
-            return prop_vt.tp_descr_get_impl(
-                tx, self, self.tp_getattro_impl(tx, "__class__")
-            )
+            return prop_vt.tp_descr_get_impl(tx, self, self._class_vt(tx))
         if isinstance(type_attr, types.MemberDescriptorType):
             if tx.output.side_effects.has_pending_mutation_of_attr(
                 self, name, AttrMutationKind.GENERIC_SETATTR
@@ -4286,9 +4344,7 @@ class UserDefinedObjectVariable(UserDefinedVariable):
                     )
                 return result
             md_vt = variables.MemberDescriptorVariable.create(type_attr, source)
-            return md_vt.tp_descr_get_impl(
-                tx, self, self.tp_getattro_impl(tx, "__class__")
-            )
+            return md_vt.tp_descr_get_impl(tx, self, self._class_vt(tx))
 
         if isinstance(type_attr, types.GetSetDescriptorType):
             if tx.output.side_effects.has_pending_mutation_of_attr(
@@ -4305,15 +4361,11 @@ class UserDefinedObjectVariable(UserDefinedVariable):
                     )
                 return result
             gs_vt = variables.GetSetDescriptorVariable.create(type_attr, source)
-            return gs_vt.tp_descr_get_impl(
-                tx, self, self.tp_getattro_impl(tx, "__class__")
-            )
+            return gs_vt.tp_descr_get_impl(tx, self, self._class_vt(tx))
 
         if isinstance(type_attr, _collections._tuplegetter):
             tg_vt = variables.TupleGetterVariable.create(type_attr, source)
-            return tg_vt.tp_descr_get_impl(
-                tx, self, self.tp_getattro_impl(tx, "__class__")
-            )
+            return tg_vt.tp_descr_get_impl(tx, self, self._class_vt(tx))
 
         get_fn = inspect.getattr_static(type(type_attr), "__get__", None)
         if isinstance(get_fn, types.FunctionType):
@@ -4376,9 +4428,7 @@ class UserDefinedObjectVariable(UserDefinedVariable):
             sm_vt = variables.StaticMethodVariable.from_descriptor(
                 tx, type_attr, source=source
             )
-            return sm_vt.tp_descr_get_impl(
-                tx, self, self.tp_getattro_impl(tx, "__class__")
-            )
+            return sm_vt.tp_descr_get_impl(tx, self, self._class_vt(tx))
         elif isinstance(type_attr, classmethod):
             # Source points to the descriptor in the class __dict__ via MRO
             # walk, not via AttrSource(cls, name) which would trigger the
@@ -4388,22 +4438,18 @@ class UserDefinedObjectVariable(UserDefinedVariable):
             cm_vt = variables.ClassMethodVariable.from_descriptor(
                 tx, type_attr, name, source=source
             )
-            return cm_vt.tp_descr_get_impl(
-                tx, self, self.tp_getattro_impl(tx, "__class__")
-            )
+            return cm_vt.tp_descr_get_impl(tx, self, self._class_vt(tx))
         elif isinstance(type_attr, types.ClassMethodDescriptorType):
             cmd_vt = variables.ClassMethodDescriptorVariable.create(type_attr, source)
-            return cmd_vt.tp_descr_get_impl(
-                tx, self, self.tp_getattro_impl(tx, "__class__")
-            )
+            return cmd_vt.tp_descr_get_impl(tx, self, self._class_vt(tx))
         elif isinstance(type_attr, types.WrapperDescriptorType):
-            class_vt = self.tp_getattro_impl(tx, "__class__")
+            class_vt = self._class_vt(tx)
             wd_vt = VariableBuilder.create_internal_wrapper_descriptor(
                 type_attr, owner=class_vt, source=source
             )
             return wd_vt.tp_descr_get_impl(tx, self, class_vt)
         elif isinstance(type_attr, types.MethodDescriptorType):
-            class_vt = self.tp_getattro_impl(tx, "__class__")
+            class_vt = self._class_vt(tx)
             md_vt = VariableBuilder.create_internal_method_descriptor(
                 type_attr, owner=class_vt, source=source
             )
@@ -4802,6 +4848,16 @@ class UserDefinedObjectVariable(UserDefinedVariable):
                     ):
                         return resolved.call_function(tx, [other], {})
                 break
+
+            # wrapperdescr_call rejects a slot wrapper taken from an unrelated
+            # class, e.g. `__eq__ = str.__eq__` on an int subclass (bpo-37619).
+            if isinstance(method, types.WrapperDescriptorType) and not isinstance(
+                self.value, method.__objclass__
+            ):
+                raise_type_error(
+                    tx,
+                    f"descriptor '{op}' requires a '{method.__objclass__.__name__}' object but received a '{obj_type.__name__}'",
+                )
 
             # C comparison method. For a builtin-container subclass (multiple
             # inheritance) the base VT already implements this type's C-level

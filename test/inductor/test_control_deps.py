@@ -78,13 +78,20 @@ class TestControlDeps(InductorTestCase):
 
     def test_control_deps_eager_functionalization(self):
         from torch._inductor.fx_passes.control_dependencies import control_deps
-        from torch._subclasses.functional_tensor import FunctionalTensorMode
+        from torch._subclasses.functional_tensor import (
+            FunctionalTensor,
+            FunctionalTensorMode,
+        )
 
         x = torch.randn(4)
         x0 = x.clone()
         with FunctionalTensorMode():
-            out = control_deps((x,), lambda t: t.add_(1), x)
+            functional_x = FunctionalTensor.to_functional(x)
+            out = control_deps(
+                (functional_x,), lambda t: t.add_(1), functional_x
+            ).from_functional()
         self.assertEqual(out, x0 + 1)
+        self.assertEqual(x, x0)
 
     def test_control_deps_proxy_dynamic_kwargs(self):
         from torch._inductor.fx_passes.control_dependencies import control_deps
@@ -96,6 +103,9 @@ class TestControlDeps(InductorTestCase):
         x = torch.randn(4)
         y = torch.randn(4)
         gm = make_fx(lambda a, b: control_deps((a,), sub, a, b=b))(x, y)
+        self.assertEqual(
+            len(gm.graph.find_nodes(op="call_function", target=control_deps)), 1
+        )
         self.assertEqual(gm(x, y * 2), x + y * 2)
 
     def test_control_deps_proxy_single_execution(self):
@@ -103,8 +113,74 @@ class TestControlDeps(InductorTestCase):
         from torch.fx.experimental.proxy_tensor import make_fx
 
         x = torch.zeros(4)
-        make_fx(lambda t: control_deps((t,), lambda t: t.add_(1), t))(x)
+        gm = make_fx(lambda t: control_deps((t,), lambda t: t.add_(1), t))(x)
+        self.assertEqual(
+            len(gm.graph.find_nodes(op="call_function", target=control_deps)), 1
+        )
         self.assertEqual(x, torch.ones(4))
+
+    def test_control_deps_survives_user_mode_over_proxy(self):
+        from torch._inductor.fx_passes.control_dependencies import control_deps
+        from torch.fx.experimental.proxy_tensor import make_fx
+        from torch.utils._python_dispatch import TorchDispatchMode
+
+        class UserMode(TorchDispatchMode):
+            supports_higher_order_operators = True
+
+            def __torch_dispatch__(self, func, types, args=(), kwargs=None):
+                return func(*args, **(kwargs or {}))
+
+        x = torch.randn(4)
+        with UserMode():
+            gm = make_fx(lambda a: control_deps((a,), lambda t: t + 1, a))(x)
+        self.assertEqual(
+            len(gm.graph.find_nodes(op="call_function", target=control_deps)), 1
+        )
+        self.assertEqual(gm(x), x + 1)
+
+    def test_control_deps_traces_autograd_saved_tensors(self):
+        from torch._inductor.fx_passes.control_dependencies import control_deps
+        from torch.fx.experimental.proxy_tensor import make_fx
+
+        def f(x):
+            y = control_deps((x,), lambda t: (t + 1) * (t + 2), x)
+            return torch.autograd.grad(y.sum(), x)[0]
+
+        gm = make_fx(f)(torch.tensor([1.0, 2.0], requires_grad=True))
+        self.assertEqual(
+            gm(torch.tensor([3.0, 4.0], requires_grad=True)),
+            torch.tensor([9.0, 11.0]),
+        )
+
+    def test_control_deps_proxy_nested_args(self):
+        from operator import getitem
+
+        from torch._inductor.fx_passes.control_dependencies import control_deps
+        from torch.fx import traceback as fx_traceback
+        from torch.fx.experimental.proxy_tensor import make_fx
+
+        graph = torch.fx.Graph()
+        xs = graph.placeholder("xs")
+        other = graph.placeholder("other")
+        left = graph.call_function(getitem, (xs, 0))
+        right = graph.call_function(getitem, (xs, 1))
+        total = graph.call_function(torch.ops.aten.add.Tensor, (left, right))
+        graph.output(graph.call_function(torch.ops.aten.add.Tensor, (total, other)))
+        sub_gm = torch.fx.GraphModule(torch.nn.Module(), graph)
+
+        x = torch.ones(2)
+        y = torch.full((2,), 3.0)
+        with fx_traceback.preserve_node_meta():
+            gm = make_fx(lambda a, b: control_deps((a,), sub_gm, [a, a], b))(x, y)
+        self.assertEqual(gm(x, y), torch.full((2,), 5.0))
+
+    def test_control_deps_proxy_normalizes_additional_deps(self):
+        from torch._inductor.fx_passes.control_dependencies import control_deps
+        from torch.fx.experimental.proxy_tensor import make_fx
+
+        gm = make_fx(lambda a: control_deps([a], lambda t: t + 1, a))(torch.randn(4))
+        (node,) = gm.graph.find_nodes(op="call_function", target=control_deps)
+        self.assertIsInstance(node.args[0], tuple)
 
     def test_control_deps_compile_functional_over_proxy(self):
         from torch._inductor.fx_passes.control_dependencies import (
@@ -125,8 +201,9 @@ class TestControlDeps(InductorTestCase):
         preserve_node_ordering(gm.graph, {mul: OrderedSet([add])})
         gm.recompile()
         x = torch.randn(4)
+        expected = gm(x)
         compiled = torch._inductor.compile(gm, [x])
-        self.assertEqual(compiled(x), gm(x)[0])
+        self.assertEqual(compiled(x), expected)
 
     def test_control_deps_respects_no_dispatch(self):
         from torch._inductor.fx_passes.control_dependencies import control_deps
@@ -185,6 +262,9 @@ class TestControlDeps(InductorTestCase):
         y = torch.randn(4)
         with fx_traceback.preserve_node_meta():
             gm = make_fx(lambda a, b: control_deps((a,), sub_gm, a, b=b))(x, y)
+        self.assertEqual(
+            len(gm.graph.find_nodes(op="call_function", target=control_deps)), 1
+        )
         self.assertEqual(gm(x, y * 2), x + y * 2)
 
     def test_control_deps_graphmodule_kwargs_order(self):
@@ -203,6 +283,9 @@ class TestControlDeps(InductorTestCase):
             gm = make_fx(lambda a, b, c: control_deps((a,), sub_gm, a, c=c, b=b))(
                 x, y, z
             )
+        self.assertEqual(
+            len(gm.graph.find_nodes(op="call_function", target=control_deps)), 1
+        )
         self.assertEqual(gm(x, y, z), torch.full((4,), 14.0))
         self.assertEqual(gm(2 * x, y, z), torch.full((4,), 15.0))
 

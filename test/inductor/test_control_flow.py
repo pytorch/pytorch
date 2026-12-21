@@ -2905,7 +2905,7 @@ class ControlDepsRandomOrderingTests(TestCase):
     @torch._inductor.config.patch(fallback_random=True)
     def test_scan_fallback_random_control_deps(self, device):
         def combine(carry, x):
-            out = torch.tanh(carry + x + torch.randn_like(x) + torch.randn_like(x))
+            out = torch.tanh(carry + x + torch.randn_like(x) + 2 * torch.randn_like(x))
             return out, out.clone()
 
         def fn(init, xs):
@@ -2922,7 +2922,7 @@ class ControlDepsRandomOrderingTests(TestCase):
     @torch._inductor.config.patch(fallback_random=True)
     def test_map_fallback_random_control_deps(self, device):
         def body(x):
-            return torch.tanh(x + torch.randn_like(x) + torch.randn_like(x))
+            return torch.tanh(x + torch.randn_like(x) + 2 * torch.randn_like(x))
 
         def fn(xs):
             return torch._higher_order_ops.map(body, xs)
