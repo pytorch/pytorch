@@ -1868,7 +1868,16 @@ class Reduction(Loops):
             changed = False
             for md in sorted(read_writes.reads, key=lambda x: x.name):
                 free_symbols = md.index.free_symbols
-                is_full_size_read = all(var in free_symbols for var in range_vars)
+                if keep_unsplit_for_batch_invariance:
+                    # Under batch_invariant, size-1 batch dims are squeezed out of
+                    # range_vars, which would let batch-broadcast reads vote at B=1
+                    # but not at B>1. Vote using reduction vars only so B=1 and B>1
+                    # pick the same hint.
+                    is_full_size_read = bool(reduction_vars) and all(
+                        var in free_symbols for var in reduction_vars
+                    )
+                else:
+                    is_full_size_read = all(var in free_symbols for var in range_vars)
                 # Prefer full-size reads, but fall back to reads that still
                 # vary across the reduction.  Missing reduction vars are
                 # zero-stride broadcasts, not proof of an inner reduction.

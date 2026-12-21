@@ -615,6 +615,38 @@ class DeterministicTest(TestCase):
             self.assertIn("SCALAR_ACCUMULATORS", codes_full[0])
             self.assertIn("SCALAR_ACCUMULATORS", codes_one[0])
 
+        # Broadcast non-contiguous operand: B=1, B=2, and B=16 must pick the same
+        # reduction hint (B=2 vs B=16 stays bitwise identical; B=1 hits the
+        # TritonKernel.load 1-row broadcast TODO when XBLOCK > 1).
+        import re
+
+        for r_size in (512, 2048):
+            with self.subTest(case="broadcast_strided_operand", r_size=r_size):
+                x_s = torch.randn(16, r_size, device=GPU_TYPE, dtype=torch.float32)
+                w_big = torch.randn(r_size * 2, device=GPU_TYPE, dtype=torch.float32)
+
+                def strided_fn(inp, w):
+                    return (inp * w[::2]).sum(dim=-1)
+
+                torch._dynamo.reset()
+                y_full, c_full = run_and_get_code(torch.compile(strided_fn), x_s, w_big)
+                torch._dynamo.reset()
+                y_two, c_two = run_and_get_code(
+                    torch.compile(strided_fn), x_s[:2].contiguous(), w_big
+                )
+                torch._dynamo.reset()
+                y_one, c_one = run_and_get_code(
+                    torch.compile(strided_fn), x_s[:1].contiguous(), w_big
+                )
+                self.assertEqual(y_full[:2].view(torch.int32), y_two.view(torch.int32))
+                self.assertEqual(y_full[:1], y_one)
+                h_full = re.findall(r"reduction_hint=ReductionHint\.\w+", c_full[0])
+                h_two = re.findall(r"reduction_hint=ReductionHint\.\w+", c_two[0])
+                h_one = re.findall(r"reduction_hint=ReductionHint\.\w+", c_one[0])
+                self.assertTrue(h_full)
+                self.assertEqual(h_full, h_two)
+                self.assertEqual(h_full, h_one)
+
     @unittest.skipIf(not HAS_GPU_AND_TRITON, "requires GPU + Triton")
     @inductor_config.patch(batch_invariant=True, fx_graph_cache=False)
     def test_rms_norm_backward_batch_invariance(self):
