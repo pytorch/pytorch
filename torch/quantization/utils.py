@@ -1,4 +1,4 @@
-# flake8: noqa: F401
+# ruff: noqa: F401
 r"""
 Utils shared by different modes of quantization (eager/graph)
 

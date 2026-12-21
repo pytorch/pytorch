@@ -1,6 +1,5 @@
 # Owner(s): ["module: fx"]
 # ruff: noqa: F841
-# flake8: noqa: E221
 
 import builtins
 import collections
@@ -3174,7 +3173,8 @@ def forward(self, x : _torch_Tensor_) -> _torch_Tensor_:
                         f"Expected tensor_meta[1].shape == torch.Size([]), "
                         f"got {tensor_meta[1].shape}"
                     )
-    @xfailIf(IS_ARM64 and IS_LINUX and IS_CPU_CAPABILITY_SVE256) # RuntimeError: label is too far
+
+    @xfailIf(IS_ARM64 and IS_LINUX and IS_CPU_CAPABILITY_SVE256)  # RuntimeError: label is too far
     def test_shape_prop_layout_3d(self):
         class ConvTest3d(torch.nn.Module):
             def __init__(self) -> None:
@@ -3796,7 +3796,7 @@ def forward(self, x : _torch_Tensor_) -> _torch_Tensor_:
         graph: torch.fx.Graph = torch.fx.Graph()
         x: torch.fx.Node = graph.create_node("placeholder", "x")
         b: torch.fx.Node = graph.create_node(
-            "call_function", target=torch.relu, args=(x,), type_expr=float|torch.Tensor|None
+            "call_function", target=torch.relu, args=(x,), type_expr=float | torch.Tensor | None
         )
         output: torch.fx.Node = graph.output(b)
 

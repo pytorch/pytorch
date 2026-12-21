@@ -1,4 +1,3 @@
-# flake8: noqa: E266
 from mixtral_moe_model import ConditionalFeedForward
 
 import torch
@@ -6,7 +5,7 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 
-##### Quantization Primitives ######
+# Quantization Primitives
 
 
 def dynamically_quantize_per_channel(x, quant_min, quant_max, target_dtype):
@@ -44,7 +43,7 @@ def dynamically_quantize_per_channel(x, quant_min, quant_max, target_dtype):
     return quant, scales, zero_points
 
 
-##### Weight-only int8 per-channel quantized code ######
+# Weight-only int8 per-channel quantized code
 
 
 def replace_linear_weight_only_int8_per_channel(module):

@@ -1,5 +1,8 @@
 # Owner(s): ["module: dynamo"]
 # ruff: noqa: F841
+# This turns off flake8 and ruff for the whole file.
+# TODO: fix the errors it hides and remove it.
+# flake8: noqa
 import abc
 import builtins
 import collections
@@ -13138,7 +13141,6 @@ not ___dict_contains('cccccccc', G['sys'].modules)""",
     @unittest.skipIf(sys.version_info >= (3, 13), "feature landed in 3.13")
     def test_get_instruction_source_311(self):
         def f():
-            # flake8: noqa
             # fmt: off
             # test binary ops
             a = ( b   )   +   c

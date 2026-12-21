@@ -492,6 +492,36 @@ command = [
 ]
 
 [[linter]]
+code = 'FLAKE8_NOQA'
+include_patterns = ['**/*.py']
+exclude_patterns = [
+    'caffe2/**',
+    'fb/**',
+    '**/fb/**',
+    'test/cpython/**',
+    'third_party/**',
+    'torch/_vendor/**',
+]
+command = [
+    'python3',
+    'tools/linter/adapters/grep_linter.py',
+    '--pattern=^[[:space:]]+#[[:space:]]*[Ff][Ll][Aa][Kk][Ee]8[:=][[:space:]]*[Nn][Oo][Qq][Aa]|^#[[:space:]]*[Ff][Ll][Aa][Kk][Ee]8[:=][[:space:]]*[Nn][Oo][Qq][Aa][[:space:]]*(:|[A-Za-z]+[0-9])',
+    '--linter-name=FLAKE8_NOQA',
+    '--error-name=flake8: noqa applies to the whole file',
+    """--error-description=\
+        `# flake8: noqa` turns off flake8 for the whole file, wherever it is \
+        and even if it lists codes. Use `# noqa: XXXX` for one line. For some \
+        codes in a whole file, use `# ruff: noqa: XXXX` for ruff and \
+        per-file-ignores in .flake8 for flake8; codes that both check need \
+        both. As a last resort, a bare `# flake8: noqa` at the top turns off \
+        flake8 and ruff for the file, and needs a PGH004 ignore in \
+        pyproject.toml.\
+    """,
+    '--',
+    '@{{PATHSFILE}}'
+]
+
+[[linter]]
 code = 'NATIVEFUNCTIONS'
 include_patterns=['aten/src/ATen/native/native_functions.yaml']
 command = [

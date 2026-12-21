@@ -1,4 +1,4 @@
-# flake8: noqa: G004
+# ruff: noqa: G004
 
 """
 This runner determinator is used to determine which set of runners to run a

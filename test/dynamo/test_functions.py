@@ -1,5 +1,5 @@
 # Owner(s): ["module: dynamo"]
-# flake8: noqa: E731, C405, F811, C418, C417
+# ruff: noqa: E731, C405, F811, C418, C417
 import cmath
 import collections
 import collections.abc
