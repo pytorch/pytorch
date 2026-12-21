@@ -12,6 +12,7 @@ import torch.distributed as dist
 import torch.distributed._functional_collectives as _functional_collectives
 from torch._dynamo.testing import CompileCounterWithBackend
 from torch._subclasses.fake_tensor import FakeTensorMode
+from torch.distributed._backends.fake import FakeProcessGroup
 from torch.distributed.tensor import (
     DeviceMesh,
     distribute_tensor,
@@ -30,6 +31,7 @@ from torch.testing._internal.common_distributed import (
 from torch.testing._internal.common_utils import (
     expectedIfCppFakeTensor,
     HardwareClassification,
+    instantiate_parametrized_tests,
     parametrize,
     run_tests,
     TestCase,
@@ -738,7 +740,7 @@ class TestDTensorDebugMode(_DebugModeTestCase):
         if device_module.get_device_properties(device).total_memory < 2**26:
             self.skipTest("requires at least 64 MiB of device memory")
 
-        # test that hashing collectives gives correct results
+        # test that the collective itself is not hashed, only its wait (and the wrapper that waits)
         mesh = DeviceMesh(torch.device(device).type, list(range(self.world_size)))
 
         local_tensor = torch.ones(2**18, device=device)
@@ -747,16 +749,20 @@ class TestDTensorDebugMode(_DebugModeTestCase):
         with DebugMode() as debug_mode, DebugMode.log_tensor_hashes():
             dt.redistribute(mesh, [Replicate()])
 
-        # Find all_gather hash
-        all_gather_logs = [
-            op
-            for op in debug_mode.logs
-            if isinstance(op, _OpCall)
-            and op.op == torch.ops._c10d_functional.all_gather_into_tensor.default
-        ]
-        self.assertEqual(len(all_gather_logs), 1)
-        actual_hash = all_gather_logs[0].log["hash"]
-        self.assertEqual(actual_hash, float(local_tensor.numel() * self.world_size))
+        def op_logs(op):
+            return [
+                call.log
+                for call in debug_mode.logs
+                if isinstance(call, _OpCall) and call.op == op
+            ]
+
+        funcol = torch.ops._c10d_functional
+        expected_hash = float(local_tensor.numel() * self.world_size)
+        self.assertEqual(op_logs(funcol.all_gather_into_tensor.default), [{}])
+        self.assertEqual(op_logs(funcol.wait_tensor.default), [{"hash": expected_hash}])
+        self.assertEqual(
+            op_logs(funcol._wrap_tensor_autograd.default), [{"hash": expected_hash}]
+        )
 
     def test_check_triton_hash_mismatches(self, device):
         if not has_triton_for_device(device):
@@ -1407,6 +1413,114 @@ class TestDebugModeUtils(TestCase):
         self.assertTrue(isinstance(out, int))
 
 
+class TestDebugModeFunctionalCollectives(TestCase):
+    """Functional collectives are in flight until the wait, so only final outputs are hashed."""
+
+    hw_classification = HardwareClassification.GENERIC
+
+    def setUp(self):
+        super().setUp()
+        # Reductions apply to the data. FakeProcessGroup writes results when the collective is issued,
+        # so a hash value cannot tell pre-wait from post-wait data: only which rows have a "hash"
+        # key tests that in-flight outputs are skipped.
+        opts = FakeProcessGroup.Options()
+        opts.simulate_uniform_ranks = True
+        dist.init_process_group(
+            backend="fake", rank=0, world_size=2, store=FakeStore(), pg_options=opts
+        )
+        self.addCleanup(self._destroy_process_group)
+
+    @staticmethod
+    def _destroy_process_group():
+        if dist.is_initialized():
+            dist.destroy_process_group()
+
+    def test_hashed_ops_exist(self):
+        # guards the op-name allow-list against renames of the funcol ops
+        from torch.utils._debug_mode._utils import _FINAL_OUTPUT_COLLECTIVE_OPS
+
+        for name in _FINAL_OUTPUT_COLLECTIVE_OPS:
+            self.assertTrue(
+                hasattr(torch.ops._c10d_functional, name)
+                or hasattr(torch.ops._c10d_functional_autograd, name),
+                name,
+            )
+
+    def _functional_op_logs(self, dm):
+        prefix = "_c10d_functional"
+        return [
+            call.log
+            for call in dm.logs
+            if isinstance(call, _OpCall) and call.op.namespace.startswith(prefix)
+        ]
+
+    def test_wait_and_wrap_outputs_hashed(self):
+        x = torch.arange(1, 5, dtype=torch.float32)
+        group = dist.group.WORLD
+
+        with DebugMode() as dm, DebugMode.log_tensor_hashes(hash_inputs=True):
+            gathered = _functional_collectives.all_gather_single(x + 1, 0, group)
+            gathered.wait().mul(2)
+
+        self.assertExpectedInline(
+            dm.debug_string(),
+            """\
+    aten::add.Tensor(t: f32[4], 1)  ->  t: f32[4]  # {'input_hash': ((10.0, None), {}), 'hash': 14.0}
+    _c10d_functional::all_gather_into_tensor(t: f32[4], 2, 0)  ->  t: f32[8]
+    _c10d_functional::_wrap_tensor_autograd(t: f32[8])  ->  t: f32[8]  # {'hash': 28.0}
+    _c10d_functional::wait_tensor(t: f32[8])  ->  t: f32[8]  # {'hash': 28.0}
+    aten::mul.Tensor(t: f32[8], 2)  ->  t: f32[8]  # {'input_hash': ((28.0, None), {}), 'hash': 56.0}""",
+        )
+
+    def test_wrap_tensor_autograd_hashed(self):
+        x = torch.arange(1, 5, dtype=torch.float32)
+
+        with DebugMode() as dm, DebugMode.log_tensor_hashes():
+            out = _functional_collectives.all_reduce(x, "sum", dist.group.WORLD)
+
+        # hashing the AsyncCollectiveTensor waits on it, without an explicit wait_tensor
+        self.assertTrue(out.completed)
+        self.assertEqual(self._functional_op_logs(dm), [{}, {"hash": 20.0}])
+
+    @parametrize("hash_inputs", [False, True])
+    @parametrize(
+        "namespace,collective,args,expected_hash",
+        [
+            ("_c10d_functional", "all_reduce", ("sum",), 20.0),
+            ("_c10d_functional", "all_reduce_", ("sum",), 20.0),
+            ("_c10d_functional", "all_gather_into_tensor", (2,), 20.0),
+            ("_c10d_functional", "reduce_scatter_tensor", ("sum", 2), 6.0),
+            ("_c10d_functional", "all_to_all_single", ([2, 2], [2, 2]), 6.0),
+            ("_c10d_functional", "broadcast", (0,), 10.0),
+            ("_c10d_functional_autograd", "all_gather_into_tensor", (2,), 20.0),
+        ],
+        name_fn=lambda namespace, collective, args, expected_hash: (
+            f"{namespace.removeprefix('_c10d_')}_{collective}"
+        ),
+    )
+    def test_only_wait_tensor_hashed(
+        self, namespace, collective, args, expected_hash, hash_inputs
+    ):
+        x = torch.arange(1, 5, dtype=torch.float32)
+
+        with DebugMode() as dm, DebugMode.log_tensor_hashes(hash_inputs=hash_inputs):
+            ops = getattr(torch.ops, namespace)
+            out = getattr(ops, collective)(x, *args, dist.group.WORLD.group_name)
+            torch.ops._c10d_functional.wait_tensor(out)
+
+        self.assertEqual(self._functional_op_logs(dm), [{}, {"hash": expected_hash}])
+
+    def test_only_wait_tensors_hashed(self):
+        ops = torch.ops._c10d_functional
+        tensors = [torch.ones(2), torch.full((3,), 2.0)]
+
+        with DebugMode() as dm, DebugMode.log_tensor_hashes(hash_inputs=True):
+            outs = ops.all_reduce_coalesced(tensors, "sum", dist.group.WORLD.group_name)
+            ops.wait_tensors(outs)
+
+        self.assertEqual(self._functional_op_logs(dm), [{}, {"hash": [4.0, 12.0]}])
+
+
 class TestDTensorDebugModeCollectives(MultiProcessTestCase):
     hw_classification = HardwareClassification.ACCELERATOR
 
@@ -1517,7 +1631,19 @@ class TestDTensorDebugModeCollectives(MultiProcessTestCase):
         result = result.wait()
         hash_ = lambda x: norm_hash_fn(x, use_scalar=True)  # noqa: E731
 
-        self.assertEqual(debug_mode.operators[-1].log["hash"], hash_(result))
+        # the all_gather output isn't ready until the wait; the wrapper hashes it after waiting
+        def op_logs(op):
+            return [
+                call.log
+                for call in debug_mode.operators
+                if isinstance(call, _OpCall) and call.op == op
+            ]
+
+        funcol = torch.ops._c10d_functional
+        self.assertEqual(op_logs(funcol.all_gather_into_tensor.default), [{}])
+        self.assertEqual(
+            op_logs(funcol._wrap_tensor_autograd.default), [{"hash": hash_(result)}]
+        )
 
         self.assertTrue(
             "_c10d_functional::all_gather_into_tensor" in debug_mode.debug_string()
@@ -1533,6 +1659,7 @@ class TestDTensorDebugModeCollectives(MultiProcessTestCase):
         self._destroy_process_group()
 
 
+instantiate_parametrized_tests(TestDebugModeFunctionalCollectives)
 instantiate_device_type_tests(
     TestDTensorDebugMode,
     globals(),
