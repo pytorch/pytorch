@@ -31,9 +31,9 @@ Device caching allocators typically sub-allocate many small storages from a sing
 - On the **consumer** side, `DeviceAllocator::getIpcDevPtr(std::string handle)` opens the IPC handle and returns a `std::shared_ptr<void>` to the mapped base pointer. PyTorch then computes `devPtr = static_cast<char*>(basePtr.get()) + storage_offset_bytes` to reconstruct the exact storage view.
 - As a performance optimization, backends can cache opened IPC handles in `getIpcDevPtr` (for example, via a `std::weak_ptr<void>` map) so multiple storages from the same base allocation reuse a single mapping and avoid repeated driver open/close overhead.
 
-#### 2. Cross-Process Reference Counting and Limbo (`aten/src/ATen/DeviceIPC.{h,cpp}`)
+#### 2. Cross-Process Reference Counting and Limbo
 
-The producer's caching allocator must not recycle the underlying memory block while any consumer process is still using it. Manually keeping memory alive via host-side `event.wait()` would block the producer and quickly become error-prone with multiple consumers; instead, PyTorch uses cross-process reference counting:
+The producer's caching allocator must not recycle the underlying memory block while any consumer process is still using it. Manually keeping memory alive via host-side `event.wait()` would block the producer and quickly become error-prone with multiple consumers; instead, PyTorch uses cross-process reference counting (implemented in [`aten/src/ATen/DeviceIPC.h`](https://github.com/pytorch/pytorch/blob/main/aten/src/ATen/DeviceIPC.h) and [`aten/src/ATen/DeviceIPC.cpp`](https://github.com/pytorch/pytorch/blob/main/aten/src/ATen/DeviceIPC.cpp)):
 
 - `at::detail::GetNewRefCountedSentData(void* data, at::Device device)` replaces the producer storage's `DataPtr` with a reference-counted wrapper holding an `at::detail::IPCSentData` context, storing the original `DataPtr` in `IPCSentData::original_ptr_`.
 - Reference counts live in shared-memory files (`IPCRefCountersFile`, `IPC_REF_COUNTER_FILE_SIZE` slots per file) created via `at::RefcountedMapAllocator`. Each file serves multiple tensors by sequentially allocating the next available slot via an increasing `offset` (creating a new file when full, and reclaiming a file once all its slots are returned).
