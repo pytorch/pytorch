@@ -460,6 +460,7 @@ experimental and may change without notice.
 ### Fault-tolerant reconfiguration
 
 ```{eval-rst}
+.. autofunction:: torch.distributed.distributed_c10d._new_reconfigurable_group
 .. autofunction:: torch.distributed.distributed_c10d._supports_reconfigure
 .. autofunction:: torch.distributed.distributed_c10d._get_reconfigure_handle
 .. autofunction:: torch.distributed.distributed_c10d._reconfigure

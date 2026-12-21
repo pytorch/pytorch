@@ -8193,6 +8193,151 @@ def _reconfigure(
     return pg.reconfigure(opts)
 
 
+def _new_reconfigurable_group(
+    backend: str,
+    store: Store,
+    rank: int,
+    world_size: int,
+    timeout: timedelta | None = None,
+    *,
+    group_name: str,
+    group_desc: str | None = None,
+    global_ranks: list[int] | None = None,
+    pg_options: object | None = None,
+) -> ProcessGroup:
+    """
+    Create a reconfigurable process group whose members need not share a world.
+
+    :func:`new_group` only makes groups of processes in the default group.
+    This function makes a group from ``store``, ``rank`` and ``world_size``
+    instead, so its members can come from separate launches, each with its own
+    default group (for example one ``torchrun`` launch per replica group in
+    fault-tolerant training). It needs no default group.
+
+    The backend is created with ``enable_reconfigure=True``: the group connects
+    on its first :func:`_reconfigure`, which every member must call before the
+    first collective. With a CUDA backend, set the current device before then;
+    the group uses it.
+
+    The group is not registered with ``torch.distributed``: the caller owns it
+    and calls ``group.shutdown()``, and functions that map default-group ranks
+    or look groups up by name don't know it, so use group ranks
+    (``group_src``, ``group_dst``, ``group_peer``) and ``group.rank()``.
+
+    .. warning::
+        This API is experimental and subject to change or removal.
+
+    Args:
+        backend (str): A backend registered with
+            ``Backend.register_backend(..., extended_api=True)`` whose
+            ``Backend`` supports reconfigure, for example ``"gloo"`` or
+            ``"nccl2"``.
+        store (Store): A store that every member reaches.
+        rank (int): This process's rank at creation, in ``[0, world_size)``.
+        world_size (int): The number of members at creation.
+        timeout (timedelta, optional): The timeout of the backend's
+            operations. The default is the backend's default timeout.
+        group_name (str): The group's name, the same on every member: its key
+            prefix in ``store`` and its group ID. Other groups on ``store``
+            must use other names.
+        group_desc (str, optional): A description of the group, for logs.
+        global_ranks (list[int], optional): The members' ranks at creation in a
+            numbering that spans the launches. The default is
+            ``range(world_size)``.
+        pg_options (object, optional): Passed to the backend's creator, as by
+            :func:`new_group`.
+
+    Returns:
+        ProcessGroup: The new group, not yet connected.
+
+    Raises:
+        ValueError: The backend can't make a reconfigurable group, or an
+            argument is invalid. A backend's creator can raise its own error.
+
+    Example::
+        >>> # xdoctest: +SKIP("requires a store shared across launches")
+        >>> # Rank r of every replica group joins one group across the replica groups.
+        >>> store = dist.TCPStore(host, port, is_master=False)
+        >>> pg = dist._new_reconfigurable_group(
+        ...     "gloo", store, replica_rank, num_replicas, group_name=f"replicas_{r}"
+        ... )
+        >>> uuid, handles = rendezvous_reconfigure(dist._get_reconfigure_handle(pg))
+        >>> dist._reconfigure(uuid, handles, group=pg).wait()
+        >>> dist.all_reduce(tensor, group=pg)
+    """
+    # ProcessGroup and the backends don't check these.
+    if world_size < 1 or not 0 <= rank < world_size:
+        raise ValueError(
+            f"rank must be in [0, world_size) and world_size >= 1, got rank "
+            f"{rank} and world_size {world_size}"
+        )
+    if global_ranks is not None and len(global_ranks) != world_size:
+        raise ValueError(
+            f"global_ranks must have world_size ({world_size}) ranks, got {global_ranks}"
+        )
+    if not group_name:
+        raise ValueError("group_name must not be empty")
+    if group_name in _world.pg_names.values():
+        raise ValueError(
+            f"group_name {group_name!r} is the name of a group of this process's world"
+        )
+    name = backend.lower()
+    # MPI connects over the MPI world when it is created.
+    if name == Backend.MPI:
+        raise ValueError(f"backend {backend!r} does not support reconfigure")
+    Backend._ensure_backend_registered(name)
+    plugin = Backend._plugins.get(name.upper())
+    if plugin is None or not plugin.extended_api:
+        raise ValueError(
+            f"backend {backend!r} is not registered with "
+            "Backend.register_backend(..., extended_api=True)"
+        )
+    if timeout is None:
+        timeout = _get_default_timeout(name)
+    _check_valid_timeout(timeout)
+    pg_name = GroupName(group_name)
+    group_desc = "undefined" if group_desc is None else group_desc
+    devices = Backend.backend_capability[name]
+
+    # The store layout of _new_process_group_helper, which creates one
+    # backend for all of a backend's devices under the first device's prefix.
+    prefix_store = PrefixStore(f"{pg_name}/", store)
+    pg = ProcessGroup(prefix_store, rank, world_size)
+    opts = _DistributedBackendOptions()
+    opts.store = PrefixStore(f"{devices[0]}/", prefix_store)
+    opts.group_rank = rank
+    opts.group_size = world_size
+    opts.timeout = timeout
+    opts.group_id = pg_name
+    opts.group_desc = group_desc
+    opts.global_ranks_in_group = (
+        list(range(world_size)) if global_ranks is None else global_ranks
+    )
+    opts.process_group = pg
+    opts.enable_reconfigure = True
+    created = plugin.creator_fn(opts, pg_options)
+
+    # Unlike in _new_process_group_helper, the creator can't return a
+    # ProcessGroup: the group and its store layout are this function's.
+    if not (isinstance(created, C10DBackend) and created.supports_reconfigure):
+        if isinstance(created, (C10DBackend, ProcessGroup)):
+            created.shutdown()
+        raise ValueError(
+            f"backend {backend!r} does not support reconfigure: its creator "
+            f"returned {type(created).__name__}"
+        )
+
+    backend_type = Backend.backend_type_map.get(name, ProcessGroup.BackendType.CUSTOM)
+    for device in devices:
+        pg._register_backend(torch.device(device), backend_type, created)
+    pg._set_default_backend(backend_type)
+    pg._set_group_name(pg_name)
+    pg._set_group_desc(group_desc)
+    if os.environ.get("TORCH_DIST_NAN_CHECK", "0") == "1":
+        NanCheckHook.attach(pg)
+    return pg
+
+
 def _supports_window(group: ProcessGroup | None = None) -> bool:
     """
     Return whether ``group`` supports one-sided (RMA) window operations.
