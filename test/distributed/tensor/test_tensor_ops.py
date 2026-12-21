@@ -997,6 +997,18 @@ class DistTensorOpsTest(DTensorContinuousTestBase):
             self.assertEqual(output_dt.placements, [Shard(gather_dim)])
             self.assertEqual(output_dt.full_tensor(), global_output)
 
+        # case 4 non-gather dim sharding with different input and index sizes
+        # on that dim: gather allows index.size(d) <= input.size(d), so the
+        # local shards cover different global rows and must not stay sharded
+        gather_dim = 1
+        global_input = torch.randn(4 * self.world_size, 8)
+        global_index = torch.randint(8, (2 * self.world_size, 3))
+        global_output = torch.gather(global_input, gather_dim, global_index)
+        input_dt = distribute_tensor(global_input, device_mesh, [Shard(0)])
+        index_dt = distribute_tensor(global_index, device_mesh, [Shard(0)])
+        output_dt = torch.gather(input_dt, gather_dim, index_dt)
+        self.assertEqual(output_dt.full_tensor(), global_output)
+
     @serialTest()  # heavy combinatorial _test_op calls, serialize to avoid OOM
     def test_index(self):
         meshes = [
