@@ -160,6 +160,14 @@ def parse_args():
     )
 
     parser.add_argument(
+        "--cuda-events",
+        "--cuda_events",
+        help="Time CUDA tests with events on the current stream, including idle "
+        "gaps between launches. Other devices keep their default timer.",
+        action="store_true",
+    )
+
+    parser.add_argument(
         "--output-csv",
         "--output_csv",
         help="CSV file path to store the results",
@@ -181,6 +189,9 @@ def parse_args():
     ]
     if retired_args:
         parser.error(f"unrecognized arguments: {' '.join(retired_args)}")
+
+    if args.cuda_events and args.device not in ("None", "cuda"):
+        parser.error("--cuda-events requires --device cuda or no device filter")
 
     if args.omp_num_threads:
         # benchmark_utils.set_omp_threads sets the env variable OMP_NUM_THREADS

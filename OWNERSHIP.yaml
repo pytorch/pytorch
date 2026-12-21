@@ -1121,6 +1121,7 @@ ownership:
       - /benchmarks/sparse/
       - /benchmarks/static_runtime/
       - /test/test_functional_autograd_benchmark.py
+      - /test/test_operator_benchmark.py
   - name: models_benchmark
     labels: ["module: benchmark", "module: models"]
     owners: []

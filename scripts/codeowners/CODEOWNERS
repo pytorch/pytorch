@@ -1354,6 +1354,7 @@
 # /benchmarks/sparse/
 # /benchmarks/static_runtime/
 # /test/test_functional_autograd_benchmark.py
+# /test/test_operator_benchmark.py
 #
 # [benchmark_models]
 # label: module: benchmark, module: models
