@@ -1,0 +1,22 @@
+{
+  "version": 10,
+  "$comment": "Included when PYTORCH_BUILD_PROFILE is not set: a developer build, no settings.",
+  "configurePresets": [
+    {
+      "name": "profile-cpu",
+      "hidden": true
+    },
+    {
+      "name": "profile-cuda",
+      "hidden": true
+    },
+    {
+      "name": "profile-rocm",
+      "hidden": true
+    },
+    {
+      "name": "profile-xpu",
+      "hidden": true
+    }
+  ]
+}
