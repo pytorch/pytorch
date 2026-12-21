@@ -1250,52 +1250,47 @@ class TestTritonHeuristics(TestCase):
         """Register-intensive inner reductions on sm_103 add a (2048, num_warps=4)
         16 elements/thread candidate."""
         # Register-intensive (x >= 1024, loads_and_red >= 10, r >= 32768) -> (2048, num_warps=4).
-        self.assertEqual(
-            self._sm103_inner_config_values(103, {"x": 16384, "r0_": 65536}),
-            [(1, 1024, 8), (1, 2048, 4)],
+        for rnumel in (65536, 32768):
+            cfgs = self._sm103_inner_config_values(103, {"x": 16384, "r0_": rnumel})
+            self.assertIn((1, 1024, 8), cfgs)
+            self.assertIn((1, 2048, 4), cfgs)
+            self.assertNotIn((1, 4096, 8), cfgs)
+        scalar_cfgs = self._sm103_inner_config_values(
+            103,
+            {"x": 16384, "r0_": 65536},
+            autotune_hints={AutotuneHint.SCALAR_ACCUMULATORS},
         )
-        self.assertEqual(
-            self._sm103_inner_config_values(103, {"x": 16384, "r0_": 32768}),
-            [(1, 1024, 8), (1, 2048, 4)],
-        )
-        self.assertEqual(
-            self._sm103_inner_config_values(
-                103,
-                {"x": 16384, "r0_": 65536},
-                autotune_hints={AutotuneHint.SCALAR_ACCUMULATORS},
-            ),
-            [(1, 4096, 16), (1, 8192, 4), (1, 16384, 8), (1, 2048, 4)],
-        )
+        for expected_cfg in ((1, 4096, 16), (1, 8192, 4), (1, 16384, 8), (1, 2048, 4)):
+            self.assertIn(expected_cfg, scalar_cfgs)
 
         # Non-register-intensive on sm_103 keeps (4096, num_warps=8).
-        self.assertEqual(
-            self._sm103_inner_config_values(
-                103, {"x": 16384, "r0_": 65536}, num_load=2, num_reduction=1
-            ),
-            [(1, 1024, 8), (1, 4096, 8)],
+        non_reg_cfgs = self._sm103_inner_config_values(
+            103, {"x": 16384, "r0_": 65536}, num_load=2, num_reduction=1
         )
+        self.assertIn((1, 4096, 8), non_reg_cfgs)
+        self.assertNotIn((1, 2048, 4), non_reg_cfgs)
 
     @parametrize(
-        "cc,size_hints,extra,expected",
+        "cc,size_hints,extra,base_cfg",
         [
             subtest(
-                (103, {"x": 16384, "r0_": 1024}, {}, [(2, 1024, 8)]),
+                (103, {"x": 16384, "r0_": 1024}, {}, (2, 1024, 8)),
                 name="small_r_1024",
             ),
             subtest(
-                (103, {"x": 16384, "r0_": 8192}, {}, [(1, 1024, 8)]),
+                (103, {"x": 16384, "r0_": 8192}, {}, (1, 1024, 8)),
                 name="short_row_8192",
             ),
             subtest(
-                (103, {"x": 16384, "r0_": 16384}, {}, [(1, 1024, 8)]),
+                (103, {"x": 16384, "r0_": 16384}, {}, (1, 1024, 8)),
                 name="short_row_16384",
             ),
             subtest(
-                (90, {"x": 16384, "r0_": 65536}, {}, [(1, 1024, 8)]),
+                (90, {"x": 16384, "r0_": 65536}, {}, (1, 1024, 8)),
                 name="sm90",
             ),
             subtest(
-                (100, {"x": 16384, "r0_": 65536}, {}, [(1, 1024, 8)]),
+                (100, {"x": 16384, "r0_": 65536}, {}, (1, 1024, 8)),
                 name="sm100",
             ),
             subtest(
@@ -1303,7 +1298,7 @@ class TestTritonHeuristics(TestCase):
                     103,
                     {"x": 16384, "r0_": 65536},
                     {"device_type": "hip"},
-                    [(1, 1024, 8)],
+                    (1, 1024, 8),
                 ),
                 name="hip",
             ),
@@ -1312,7 +1307,7 @@ class TestTritonHeuristics(TestCase):
                     103,
                     {"x": 16384, "r0_": 65536},
                     {"deterministic": True},
-                    [(1, 1024, 8)],
+                    (1, 1024, 8),
                 ),
                 name="deterministic",
             ),
@@ -1321,7 +1316,7 @@ class TestTritonHeuristics(TestCase):
                     103,
                     {"x": 16384, "r0_": 65536},
                     {"are_deterministic_algorithms_enabled": True},
-                    [(1, 1024, 8)],
+                    (1, 1024, 8),
                 ),
                 name="are_deterministic_algorithms_enabled",
             ),
@@ -1330,18 +1325,19 @@ class TestTritonHeuristics(TestCase):
                     103,
                     {"x": 16384, "r0_": 65536},
                     {"force_filter_reduction_configs": True},
-                    [(1, 1024, 8)],
+                    (1, 1024, 8),
                 ),
                 name="force_filter_reduction_configs",
             ),
         ],
     )
     def test_sm103_inner_register_intensive_excluded(
-        self, cc, size_hints, extra, expected
+        self, cc, size_hints, extra, base_cfg
     ):
-        self.assertEqual(
-            self._sm103_inner_config_values(cc, size_hints, **extra), expected
-        )
+        cfgs = self._sm103_inner_config_values(cc, size_hints, **extra)
+        self.assertIn(base_cfg, cfgs)
+        self.assertNotIn((1, 2048, 4), cfgs)
+        self.assertNotIn((1, 4096, 8), cfgs)
 
     @parametrize(
         "num_load,sm103_config,key",

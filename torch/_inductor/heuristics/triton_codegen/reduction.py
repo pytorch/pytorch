@@ -266,7 +266,6 @@ class ReductionHeuristic(CodegenConfigHeuristics):
         from torch._inductor.runtime.triton_heuristics import (
             _enforce_native_matmul_config_min_xblock,
             get_total_reduction_numel,
-            is_deterministic_mode,
             make_matmul_triton_config,
             is_deterministic_mode,
             triton_config_reduction,
@@ -366,9 +365,7 @@ class ReductionHeuristic(CodegenConfigHeuristics):
             register_intensive=register_intensive,
         )
 
-        filtered_for_determinism = is_deterministic_mode(
-            inductor_meta
-        )
+        filtered_for_determinism = is_deterministic_mode(inductor_meta)
 
         # Register-intensive rows under 32768 do not beat `contiguous_config` on
         # GB300; skipping the candidate avoids an extra compile and benchmark.
