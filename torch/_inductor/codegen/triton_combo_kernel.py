@@ -684,15 +684,44 @@ class ComboKernel(Kernel):
         return not self.enable_autotune
 
     def create_sub_kernel(self, triton_kernel: TritonKernel) -> TritonKernel:
-        sub_kernel = triton_kernel
         # pyrefly: ignore [bad-assignment]
         metrics.generated_kernel_count -= 1
+        return self.add_sub_kernel(triton_kernel)
+
+    def add_sub_kernel(self, sub_kernel: TritonKernel) -> TritonKernel:
+        """Add sub_kernel, which shares this kernel's args and the counters that name
+        its temporaries and range tree entries, unless each sub-kernel has its own
+        block sizes. create_sub_kernel adds a new sub-kernel; new_version's caller adds
+        copies of another combo kernel's sub-kernels."""
         if not self.per_subkernel_blocks:
             sub_kernel.args = self.args
             sub_kernel.iter_vars_count = self.iter_vars_count
             sub_kernel.cse.iter_buffer_ids = self.cse.iter_buffer_ids
         self.sub_kernels.append(sub_kernel)
         return sub_kernel
+
+    def new_version(self) -> "ComboKernel":
+        """A new combo kernel for the int32 or int64 version of this one, whose body
+        was generated once (config.dual_index_dtype_shared_body). The caller adds its
+        sub-kernels: copies of this kernel's (SIMDKernel.make_version_from_shared_body)
+        or new ones. Its args start as a copy of this kernel's, and its temporaries are
+        numbered on from where this kernel's stopped, so that its source is the one
+        this kernel would give."""
+        if self.per_subkernel_blocks:
+            raise AssertionError("dual combo kernels share their sub-kernels' args")
+        version = ComboKernel(
+            triton_kernel_cls=self.triton_kernel_cls,
+            enable_autotune=self.enable_autotune,
+            mixed_sizes=self.mixed_sizes,
+            per_subkernel_blocks=self.per_subkernel_blocks,
+        )
+        version.args = self.args.copy_for_version()
+        next_id = next(self.cse.iter_buffer_ids)
+        self.cse.iter_buffer_ids = itertools.count(next_id)
+        version.cse.iter_buffer_ids = itertools.count(next_id)
+        # Shared, like the range trees whose entries it names.
+        version.iter_vars_count = self.iter_vars_count
+        return version
 
     @staticmethod
     def create_triton_kernel(
@@ -704,6 +733,7 @@ class ComboKernel(Kernel):
         per_subkernel_blocks: bool = False,
         override_index_dtype: torch.dtype | None = None,
         optimization_hint_overrides: dict[sympy.Symbol, int] | None = None,
+        write_index_dtype_as_placeholder: bool = False,
     ) -> TritonKernel:
         """
         Only allow optimize_mask=True when 1) sequential dispatch is used,
@@ -713,6 +743,7 @@ class ComboKernel(Kernel):
         chosen from its sizes. optimization_hint_overrides are size hints to generate it
         with, instead of the example's. SIMDScheduling._create_combo_kernel sets both to
         build the int32 and int64 versions of a combo kernel.
+        write_index_dtype_as_placeholder: see SIMDKernel.
         """
         # Flattened dispatch: all dimensions derived from single pid
         if per_subkernel_blocks:
@@ -734,6 +765,8 @@ class ComboKernel(Kernel):
             override_index_dtype=override_index_dtype,
             optimization_hint_overrides=optimization_hint_overrides,
         )
+        if write_index_dtype_as_placeholder:
+            kwargs["write_index_dtype_as_placeholder"] = True
         triton_kernel_cls.apply_feature_required_overrides(features, kwargs)
 
         return triton_kernel_cls(tiling, features=features, **kwargs)
@@ -1609,9 +1642,12 @@ class ComboKernel(Kernel):
                 sub_kernel.codegen_body()
                 sub_kernel._filter_pdl(sub_kernel.body)
                 # Resolve the stores now, while sub_kernel is the active kernel, so
-                # that its own removed buffers drop them, as for a single kernel.
+                # that its own removed buffers drop them, as for a single kernel. A
+                # sub-kernel with placeholders for the index dtype fills them in here.
                 resolved = IndentedBuffer()
-                resolved.splice(sub_kernel.body.getvalue())
+                resolved.splice(
+                    sub_kernel.render_index_dtype(sub_kernel.body.getvalue())
+                )
             uniquify = (
                 []
                 if self.per_subkernel_blocks
@@ -1736,6 +1772,7 @@ class ComboKernel(Kernel):
         seen_helpers: OrderedSet[str] = OrderedSet()
         for sub_kernel in self.sub_kernels:
             for helper in sub_kernel.helper_functions:
+                helper = sub_kernel.render_index_dtype(helper)
                 if helper not in seen_helpers:
                     code.writeline("")
                     code.splice(helper)
