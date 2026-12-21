@@ -1864,6 +1864,7 @@ def forward(self, arg0_1, arg1_1, arg2_1, arg3_1, arg4_1):
     @supported_platform
     @skip_on_cpu
     @skip_on_xpu
+    @unittest.skipIf(torch.version.hip, "ROCm keeps its own decode config")
     @common_utils.parametrize(
         "q_seq_len,head_dim,dtype,block_n,num_warps",
         [
