@@ -1276,6 +1276,35 @@ def _mul_input_provenance_calls(p):
     return [(a.view(p.input_dtype), b.view(p.input_dtype)) for a, b in calls]
 
 
+@torch.library.custom_op(
+    "strict_numerics_test::pointer_alignment",
+    mutates_args=(),
+    tags=(torch.Tag.needs_exact_strides,),
+)
+def _pointer_alignment(x: torch.Tensor) -> torch.Tensor:
+    return torch.full((1,), x.data_ptr() % 16, dtype=torch.int64, device=x.device)
+
+
+_pointer_alignment.register_fake(
+    lambda x: torch.empty((1,), dtype=torch.int64, device=x.device)
+)
+
+
+def _exact_stride_input_alignment(p, predicate, x):
+    def branch(scale):
+        return lambda x: (_pointer_alignment(x), x * scale)
+
+    if p.mode == "cond":
+        return torch.cond(predicate, branch(2), branch(3), (x,))
+    return branch(2)(x)
+
+
+def _exact_stride_input_alignment_calls(p):
+    values = torch.arange(1, 65, device=p.device, dtype=p.dtype)
+    predicate = torch.tensor(True, device=p.device)
+    return [(predicate, values[offset : offset + 32]) for offset in (0, 1, 0, 2)]
+
+
 def _mul_prior_reader(p, a, b, dst):
     if p.producer == "out":
         old = dst + 1
@@ -1484,6 +1513,21 @@ STRICT_CASES += [
             "options": {"triton.cudagraphs": p.cudagraphs},
             "code": ("@triton.jit",),
             "frames": 1,
+        },
+    ),
+    # An exact-stride native call sees eager's input pointer (its vectorization can
+    # depend on the alignment), also inside control flow and with CUDA graphs enabled.
+    Case(
+        "exact_stride_input_alignment",
+        _exact_stride_input_alignment,
+        _exact_stride_input_alignment_calls,
+        dtypes=(torch.float32,),
+        grid={"numerics": STRICT_MODES, "mode": ("plain", "cond", "cudagraphs")},
+        check=lambda p: {
+            "options": {"triton.cudagraphs": p.mode == "cudagraphs"},
+            "frames": 1,
+            # Codegen must not assume the preserved input is 16-byte aligned.
+            "not_code": ("'configs': [{(0,): [['tt.divisibility'",),
         },
     ),
     # A read of an operand before its in-place or out= update keeps the old value.
@@ -3069,6 +3113,78 @@ class StrictNumericsCompileTest(StrictNumericsTestCase):
 instantiate_device_type_tests(StrictNumericsCompileTest, globals(), only_for="cuda")
 
 
+# Pointwise op regressions found by the OpInfo sweep. They ran with
+# POINTWISE_STRICT_CFG = strict numerics without pointwise autotuning, and seed 0 for
+# the random parts of their inputs.
+_NO_POINTWISE_AUTOTUNE = {"options": {"triton.autotune_pointwise": False}}
+# The sweep ledger and these regressions were measured on sm_89 (CUDA 13.0/13.2), sm_90
+# and sm_100.
+_LEDGER_ARCH = LazyVal(lambda: bool(IS_SM89 or IS_SM90 or IS_SM100))
+REQUIRES_LEDGER_ARCH = unittest.skipUnless(
+    HAS_CUDA_AND_TRITON and torch.version.hip is None and _LEDGER_ARCH,
+    "requires CUDA and Triton on sm_89, sm_90 or sm_100 (the ledger's measured arches)",
+)
+
+
+def _modified_bessel_inputs(p):
+    torch.manual_seed(0)
+    x = torch.empty(p.length, device=p.device, dtype=p.dtype).uniform_(-10, 10)
+    x[0] = 8.905643855488954
+    return (x,)
+
+
+_EXPONENTS = (4, 7, -2, -3, 31)
+STRICT_CASES += [
+    Case(
+        "scalar_power_rounds_before_widening",
+        lambda p, x: torch.pow(x, -2).double(),
+        lambda p: (torch.tensor([3.0, 9.0], device=p.device, dtype=p.dtype),),
+        check=_NO_POINTWISE_AUTOTUNE,
+        decorators=(REQUIRES_LEDGER_ARCH,),
+    ),
+    Case(
+        "scalar_power_native_specializations",
+        lambda p, x: torch.pow(x, p.exponent),
+        lambda p: (
+            torch.tensor(
+                [-8, -2.3, -0.3, 0, 0.1, 2.3, 8], device=p.device, dtype=p.dtype
+            ),
+        ),
+        grid={"exponent": _EXPONENTS},
+        check=_NO_POINTWISE_AUTOTUNE,
+        decorators=(REQUIRES_LEDGER_ARCH,),
+    ),
+    Case(
+        "float_power_native_specializations",
+        lambda p, x: torch.float_power(x, p.exponent),
+        lambda p: (torch.tensor([0, 1, 2, 3, 8], device=p.device, dtype=p.dtype),),
+        dtypes=(
+            torch.uint8,
+            torch.int8,
+            torch.int16,
+            torch.int32,
+            torch.int64,
+            torch.float64,
+        ),
+        grid={"exponent": _EXPONENTS},
+        check=_NO_POINTWISE_AUTOTUNE,
+        decorators=(REQUIRES_LEDGER_ARCH,),
+    ),
+    Case(
+        "modified_bessel_recurrence",
+        lambda p, x: getattr(torch.special, p.op_name)(x),
+        _modified_bessel_inputs,
+        dtypes=(torch.float64,),
+        grid={
+            "op_name": ("modified_bessel_i0", "modified_bessel_i1"),
+            "length": (1, 128, 1024),
+        },
+        check=_NO_POINTWISE_AUTOTUNE,
+        decorators=(REQUIRES_LEDGER_ARCH,),
+    ),
+]
+
+
 @REQUIRES_NVIDIA_TRITON
 class StrictCaseTest(StrictNumericsTestCase):
     @parametrize("case,params", list(_expand_cases(STRICT_CASES)))
@@ -3854,10 +3970,6 @@ class _RngOpDetector(TorchDispatchMode):
         if torch.Tag.nondeterministic_seeded in getattr(func, "tags", ()):
             self.has_rng = True
         return func(*args, **(kwargs or {}))
-
-
-# The ledger was measured on sm_89 (CUDA 13.0/13.2), sm_90, and sm_100.
-_LEDGER_ARCH = LazyVal(lambda: bool(IS_SM89 or IS_SM90 or IS_SM100))
 
 
 @unittest.skipUnless(
