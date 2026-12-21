@@ -1105,6 +1105,7 @@ def reduce_row_tile(
     use_tma: bool | None = None,
     order: Literal["unordered", "inner_tree"] | None = None,
     ragged_vector: bool = False,
+    out: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, ...]:
     """Reduce 2-D `x` rows, returning outputs or raw field partials when `final=False`.
 
@@ -1118,7 +1119,8 @@ def reduce_row_tile(
     ATen's in the last bits, and a ragged row's scalar prefix depends on its start, so
     identical ragged rows can also round differently from each other. use_tma=True also
     requires threads_per_row=1, a 16-byte aligned base and stride, and a nonempty
-    power-of-two N.
+    power-of-two N. `out`, a contiguous (M,) tensor of out_dtypes[0], receives a final
+    one-output result; the inner-tree order ignores it and returns a fresh tensor.
     """
     if x.dim() != 2 or not x.is_cuda or x.stride(-1) != 1:
         raise AssertionError(f"want 2D contiguous-last-dim CUDA, got {tuple(x.shape)}")
@@ -1220,7 +1222,10 @@ def reduce_row_tile(
 
     # Final projects nouts; stage 1 stores one raw buffer per field.
     ndst = nouts if final else trait.nfields
-    outs = [torch.empty(M, device=x.device, dtype=dt) for dt in out_dtypes[:ndst]]
+    if out is not None and final and nouts == 1:
+        outs = [out]
+    else:
+        outs = [torch.empty(M, device=x.device, dtype=dt) for dt in out_dtypes[:ndst]]
     # fold_row_aligned derives its own groups and waves.
     nvec = N // op.vec
     nchunks = None if ragged_vector else Int32(nvec)
