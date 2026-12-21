@@ -5,7 +5,7 @@ import time
 
 from model import ModelArgs, RMSNorm, Transformer
 from normsub import apply_normsub, NormSubConfig
-from quantize import WeightOnlyInt8QuantHandler
+from quantize import WeightOnlyInt8Linear, WeightOnlyInt8QuantHandler
 
 import torch
 from torch.nn import functional as F
@@ -20,6 +20,9 @@ def quantize(model: Transformer) -> Transformer:
     student.to(dtype=weight.dtype).to_empty(device=weight.device)
     # Copy into independent storage: the handler returns views of the FP norms.
     student.load_state_dict(state)
+    for module in student.modules():
+        if isinstance(module, WeightOnlyInt8Linear):
+            module.recompute_weight = True
     return student.eval()
 
 
@@ -97,6 +100,8 @@ def main():
     before = evaluate(student, teacher, held_out)
     if args.device == "cuda":
         torch.cuda.synchronize()
+        torch.cuda.reset_peak_memory_stats()
+        initial_bytes = torch.cuda.memory_allocated()
     start = time.perf_counter()
     student = apply_normsub(
         student, teacher, calibration, config, quantize=quantize, norm_types=(RMSNorm,)
@@ -104,6 +109,12 @@ def main():
     if args.device == "cuda":
         torch.cuda.synchronize()
     elapsed = time.perf_counter() - start
+    if args.device == "cuda":
+        peak = torch.cuda.max_memory_allocated()
+        print(
+            f"Calibration peak allocated: {peak / 2**20:.2f} MiB "
+            f"(+{(peak - initial_bytes) / 2**20:.2f} MiB over start)"
+        )
     after = evaluate(student, teacher, held_out)
     print(f"{args.mode} on {args.device}: {updates} updates in {elapsed:.3f}s")
     print(f"CE: {before[0]:.6f} -> {after[0]:.6f}")

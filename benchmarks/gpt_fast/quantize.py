@@ -2,6 +2,7 @@
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
+from torch.utils.checkpoint import checkpoint
 
 
 ##### Quantization Primitives ######
@@ -96,10 +97,19 @@ class WeightOnlyInt8Linear(torch.nn.Module):
         super().__init__()
         self.in_features = in_features
         self.out_features = out_features
+        self.recompute_weight = False
         self.register_buffer(
             "weight", torch.empty((out_features, in_features), dtype=torch.int8)
         )
         self.register_buffer("scales", torch.ones(out_features, dtype=torch.bfloat16))
 
     def forward(self, input: torch.Tensor) -> torch.Tensor:
+        if self.recompute_weight and torch.is_grad_enabled() and input.requires_grad:
+            # Input gradients need the cast weight, not a persistent copy per layer.
+            return checkpoint(
+                self._linear, input, use_reentrant=False, preserve_rng_state=False
+            )
+        return self._linear(input)
+
+    def _linear(self, input: torch.Tensor) -> torch.Tensor:
         return F.linear(input, self.weight.to(dtype=input.dtype)) * self.scales

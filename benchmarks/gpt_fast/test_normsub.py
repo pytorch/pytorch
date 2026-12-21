@@ -25,6 +25,25 @@ def tiny_model(device):
 
 
 class TestNormSub(TestCase):
+    def test_recompute_preserves_int8_input_gradient(self, device):
+        linear = quantize(tiny_model(device)).output
+        x = torch.randn(2, 3, linear.in_features, device=device, requires_grad=True)
+        expected = F.linear(x, linear.weight.float()) * linear.scales
+        grad = torch.randn_like(expected)
+        (expected_grad,) = torch.autograd.grad(expected, x, grad)
+        saved = []
+
+        def pack(tensor):
+            saved.append((tensor.dtype, tensor.numel()))
+            return tensor.detach()
+
+        with torch.autograd.graph.saved_tensors_hooks(pack, lambda t: t):
+            actual = linear(x)
+        self.assertNotIn((x.dtype, linear.weight.numel()), saved)
+        (actual_grad,) = torch.autograd.grad(actual, x, grad)
+        self.assertEqual(actual, expected)
+        self.assertEqual(actual_grad, expected_grad)
+
     @parametrize("mode", ["pre", "post", "full"])
     def test_int8_recovery(self, device, mode):
         teacher = tiny_model(device)

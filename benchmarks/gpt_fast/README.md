@@ -28,6 +28,13 @@ update. Evaluation uses the final `--eval-rows` rows before and after adaptation
 Use independent documents for these splits. The timer excludes initial PTQ and
 both evaluations. It includes the second PTQ pass in Pre and Full.
 
+On CUDA, the benchmark reports peak allocated tensor memory during that same
+interval and the increase over its starting allocation. This is not total
+device usage. During calibration GPT-fast casts INT8 weights to the input
+dtype for each linear operation and repeats the cast for backward, trading
+extra work for avoiding retained floating-point copies of all linear weights.
+Inference and the saved INT8 state dict are unchanged.
+
 | Mode | Calibration rows | Returned model |
 | --- | ---: | --- |
 | post | steps | The input student, updated in place |
