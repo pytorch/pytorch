@@ -1,9 +1,14 @@
 {
-  "version": 7,
+  "version": 10,
+  "$comment": [
+    "One configure preset per build variant, named like the value of PYTORCH_VARIANT.",
+    "Schema 10 is the first with $comment fields and needs CMake 3.31. CMake reads this file only when a build names a preset."
+  ],
   "configurePresets": [
     {
       "name": "cuda",
       "hidden": true,
+      "$comment": "The backend of every cuNNN variant. CMakeLists.txt compares PYTORCH_VARIANT_PRESET with PYTORCH_VARIANT.",
       "cacheVariables": {
         "USE_CUDA": "ON",
         "USE_ROCM": "OFF",
@@ -14,6 +19,7 @@
     {
       "name": "rocm",
       "hidden": true,
+      "$comment": "The backend of every rocm variant. CMakeLists.txt compares PYTORCH_VARIANT_PRESET with PYTORCH_VARIANT.",
       "cacheVariables": {
         "USE_CUDA": "OFF",
         "USE_ROCM": "ON",
@@ -31,18 +37,6 @@
         "USE_XPU": "OFF",
         "PYTORCH_VARIANT_PRESET": "${presetName}"
       }
-    },
-    {
-      "name": "cu126",
-      "displayName": "CUDA 12.6",
-      "description": "CUDA backend. The preset does not locate the toolkit: CUDA 12.6 must be the one CMake finds.",
-      "inherits": "cuda"
-    },
-    {
-      "name": "cu128",
-      "displayName": "CUDA 12.8",
-      "description": "CUDA backend. The preset does not locate the toolkit: CUDA 12.8 must be the one CMake finds.",
-      "inherits": "cuda"
     },
     {
       "name": "cu132",
