@@ -39,6 +39,7 @@ from torch._decomp.decompositions import (
 from torch._decomp.decompositions_for_rng import extra_random_decomps
 from torch._dynamo.utils import counters
 from torch._environment import is_fbcode
+from torch._functorch import config as functorch_config
 from torch._higher_order_ops.out_dtype import out_dtype
 from torch._inductor.utils import pad_listlike, round_scalar_to_dtype
 from torch._prims_common import (
@@ -54,7 +55,6 @@ from torch._refs import (
     logaddexp2 as decomp_logaddexp2,
     native_layer_norm as decomp_native_layer_norm,
     roll as decomp_roll,
-    sinc as decomp_sinc,
 )
 from torch._refs.nn.functional import (
     _aten_hardtanh as decomp_hardtanh,
@@ -145,7 +145,6 @@ decompositions = {**core_aten_decompositions(), **inductor_decompositions}
 # Remove unwanted decompositions included via the core ATen decompositions from
 # the Inductor decomp table.
 decomps_to_exclude: list[torch._ops.OpOverload | torch._ops.OpOverloadPacket] = [
-    aten.sinc,
     aten._unsafe_index,
     aten._unsafe_masked_index,
     aten._unsafe_masked_index_put_accumulate,
@@ -448,6 +447,11 @@ def _embedding_dense_backward(
     # check torch.xpu.get_device_properties(grad_output.device).architecture
     if grad_output.is_xpu:
         return NotImplemented
+    # In deterministic mode the decomposition lowers to a sort-based index_put
+    # that sums in a different order than the eager kernel, so compiled results
+    # would differ from eager.
+    if grad_output.is_cuda and torch.are_deterministic_algorithms_enabled():
+        return NotImplemented
     # We can write a util function to update decomp table if we have more ops to fallback.
     return decomp_embedding_dense_backward(
         grad_output, indices, num_weights, padding_idx, scale_grad_by_freq
@@ -522,9 +526,7 @@ def _strict_integral_clamp(
     return torch.clamp(
         x,
         *(
-            None
-            if v is None
-            else torch.scalar_tensor(v, dtype=x.dtype, device=x.device)
+            None if v is None else torch.scalar_tensor(v, dtype=x.dtype, device=x.device)
             for v in (lower, upper)
         ),
     )
@@ -746,126 +748,6 @@ def silu_backward(grad_output: torch.Tensor, self: torch.Tensor) -> torch.Tensor
     factor = torch.addcmul(one, self, 1 - s)
     product = grad_output * s
     return product * factor
-
-
-def _cuda_complex_mul_recovery(ar, ai, br, bi, real, imag):
-    """Apply the IEEE recovery in ATen's cuda/llvm_complex.cpp multiplication."""
-    ac, bd, ad, bc = ar * br, ai * bi, ar * bi, ai * br
-    both_nan = torch.isnan(real) & torch.isnan(imag)
-    left_inf = torch.isinf(ar) | torch.isinf(ai)
-    right_inf = torch.isinf(br) | torch.isinf(bi)
-    overflow = torch.isinf(ac) | torch.isinf(bd) | torch.isinf(ad) | torch.isinf(bc)
-    zero, one = torch.zeros_like(ar), torch.ones_like(ar)
-    a = torch.where(
-        left_inf, torch.copysign(torch.where(torch.isinf(ar), one, zero), ar), ar
-    )
-    b = torch.where(
-        left_inf, torch.copysign(torch.where(torch.isinf(ai), one, zero), ai), ai
-    )
-    c = torch.where(left_inf & torch.isnan(br), torch.copysign(zero, br), br)
-    d = torch.where(left_inf & torch.isnan(bi), torch.copysign(zero, bi), bi)
-    c = torch.where(
-        right_inf, torch.copysign(torch.where(torch.isinf(c), one, zero), c), c
-    )
-    d = torch.where(
-        right_inf, torch.copysign(torch.where(torch.isinf(d), one, zero), d), d
-    )
-    a = torch.where(right_inf & torch.isnan(a), torch.copysign(zero, a), a)
-    b = torch.where(right_inf & torch.isnan(b), torch.copysign(zero, b), b)
-    finite_overflow = ~(left_inf | right_inf) & overflow
-    a = torch.where(finite_overflow & torch.isnan(a), torch.copysign(zero, a), a)
-    b = torch.where(finite_overflow & torch.isnan(b), torch.copysign(zero, b), b)
-    c = torch.where(finite_overflow & torch.isnan(c), torch.copysign(zero, c), c)
-    d = torch.where(finite_overflow & torch.isnan(d), torch.copysign(zero, d), d)
-    recalculate = both_nan & (left_inf | right_inf | overflow)
-    infinity = torch.full_like(ar, float("inf"))
-    return (
-        torch.where(recalculate, infinity * (a * c - b * d), real),
-        torch.where(recalculate, infinity * (a * d + b * c), imag),
-    )
-
-
-def _cuda_complex_divide(ar, ai, br, bi):
-    """Scaled division and IEEE recovery from ATen's cuda/llvm_complex.cpp."""
-    magnitude = torch.fmax(br.abs(), bi.abs())
-    _, exponent = torch.frexp(magnitude)
-    shift = torch.where(torch.isfinite(magnitude) & (magnitude != 0), exponent - 1, 0)
-    br, bi = torch.ldexp(br, -shift), torch.ldexp(bi, -shift)
-    denominator = inductor_prims.fma(br, br, bi * bi)
-    real = torch.ldexp(inductor_prims.fma(ar, br, ai * bi) / denominator, -shift)
-    imag = torch.ldexp(inductor_prims.fma(ai, br, -ar * bi) / denominator, -shift)
-    both_nan = torch.isnan(real) & torch.isnan(imag)
-    zero_divisor = both_nan & (denominator == 0) & (~torch.isnan(ar) | ~torch.isnan(ai))
-    infinite_numerator = (
-        both_nan
-        & ~zero_divisor
-        & (torch.isinf(ar) | torch.isinf(ai))
-        & torch.isfinite(br)
-        & torch.isfinite(bi)
-    )
-    infinite_divisor = (
-        both_nan
-        & ~zero_divisor
-        & ~infinite_numerator
-        & torch.isinf(magnitude)
-        & torch.isfinite(ar)
-        & torch.isfinite(ai)
-    )
-    zero, one, infinity = (
-        torch.zeros_like(ar),
-        torch.ones_like(ar),
-        torch.full_like(ar, float("inf")),
-    )
-    a = torch.copysign(torch.where(torch.isinf(ar), one, zero), ar)
-    b = torch.copysign(torch.where(torch.isinf(ai), one, zero), ai)
-    c = torch.copysign(torch.where(torch.isinf(br), one, zero), br)
-    d = torch.copysign(torch.where(torch.isinf(bi), one, zero), bi)
-    real = torch.where(zero_divisor, torch.copysign(infinity, br) * ar, real)
-    imag = torch.where(zero_divisor, torch.copysign(infinity, br) * ai, imag)
-    real = torch.where(infinite_numerator, infinity * (a * br + b * bi), real)
-    imag = torch.where(infinite_numerator, infinity * (b * br - a * bi), imag)
-    return (
-        torch.where(infinite_divisor, zero * (ar * c + ai * d), real),
-        torch.where(infinite_divisor, zero * (ai * c - ar * d), imag),
-    )
-
-
-@register_decomposition(aten.sinc)
-def sinc(x):
-    if not (
-        is_strict_cuda_triton(x.device)
-        and x.dtype in (torch.complex64, torch.complex128)
-    ):
-        return decomp_sinc(x)
-    x = x.resolve_conj().resolve_neg()
-    real, imag = x.real, x.imag
-    pi, zero = torch.full_like(real, math.pi), torch.zeros_like(real)
-    product_real, product_imag = _cuda_complex_mul_recovery(
-        pi,
-        zero,
-        real,
-        imag,
-        inductor_prims.fma(pi, real, -zero * imag),
-        inductor_prims.fma(pi, imag, zero * real),
-    )
-    # Native complex sin rotates sinh(-imag, real), including its nonfinite cases.
-    sinh_real = torch.sinh(-product_imag) * torch.cos(product_real)
-    sinh_imag = torch.cosh(-product_imag) * torch.sin(product_real)
-    special = (torch.isinf(product_imag) | (product_imag == 0)) & ~torch.isfinite(
-        product_real
-    )
-    sinh_real = torch.where(special, -product_imag, sinh_real)
-    sinh_imag = torch.where(special, float("nan"), sinh_imag)
-    preserve_zero = (product_real == 0) & ~torch.isfinite(product_imag) & ~special
-    sinh_real = torch.where(preserve_zero, -product_imag, sinh_real)
-    sinh_imag = torch.where(preserve_zero, product_real, sinh_imag)
-    result_real, result_imag = _cuda_complex_divide(
-        sinh_imag, -sinh_real, product_real, product_imag
-    )
-    is_zero = (real == 0) & (imag == 0)
-    return torch.complex(
-        torch.where(is_zero, 1, result_real), torch.where(is_zero, 0, result_imag)
-    )
 
 
 @register_decomposition(aten.tanh_backward.default)
@@ -1098,6 +980,9 @@ def addmm(
     # to the tuned_addmm lowering.
     if out_dtype is not None:
         return NotImplemented
+    # The pointwise rewrites form the matrix product before applying alpha.
+    if statically_known_true(alpha == 0):
+        return NotImplemented
 
     def add_input(out: torch.Tensor) -> torch.Tensor:
         # Unconditional: `if alpha != 1` would guard on an unbacked alpha.
@@ -1274,13 +1159,19 @@ def angle(x: torch.Tensor) -> torch.Tensor:
 def add(
     x: torch.Tensor,
     y: torch.Tensor,
-    *,
     alpha: torch.types.Number | None = None,
 ) -> torch.Tensor:
     # Require both x and y to be complex tensors.
     x_is_complex_tensor = torch.is_tensor(x) and x.is_complex()
     y_is_complex_tensor = torch.is_tensor(y) and y.is_complex()
     if not x_is_complex_tensor or not y_is_complex_tensor:
+        return NotImplemented
+
+    # The view(real dtype) below assumes interleaved complex storage. Forward and
+    # inference graphs are later retraced with ComplexTensor, which keeps the real
+    # and imaginary parts as separate tensors, so keep aten.add for it to decompose.
+    # Post-grad handles complex adds left in the partitioned backward graph.
+    if functorch_config.enable_complex_wrapper:
         return NotImplemented
 
     def _requires_fallback(tensor: torch.Tensor) -> bool:
