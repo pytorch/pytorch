@@ -3673,6 +3673,18 @@ def inductor_random(
 
 make_fallback(inductor_prims.rand_eager_offset)
 make_fallback(inductor_prims.rand_eager_offsets)
+fallback_masked_sum = fallback_handler(inductor_prims.masked_sum)
+
+
+@register_lowering(inductor_prims.masked_sum, type_promotion_kind=None)
+def masked_sum(input, mask):
+    if is_strict_cuda_triton(input.get_device()) and is_float_dtype(input.get_dtype()):
+        from .kernel.cuda_masked_sum import cuda_masked_sum
+
+        return cuda_masked_sum(input, mask)
+    return fallback_masked_sum(input, mask)
+
+
 make_fallback(torch.ops.prims._assert_nonnegative.default)
 
 
@@ -4130,11 +4142,140 @@ def mv(input, vector):
 
 
 for _batch_norm_op in NATIVE_BATCH_NORM_OPS:
+    if not isinstance(_batch_norm_op, torch._ops.OpOverload):
+        raise AssertionError(
+            f"Expected torch._ops.OpOverload, got {type(_batch_norm_op)!r}"
+        )
     make_fallback(
         _batch_norm_op,
         layout_constraint=constrain_to_fx_exact_strides,
         override_decomp=True,
     )
+
+
+fallback_native_batch_norm_backward = fallback_handler(
+    aten.native_batch_norm_backward.default
+)
+
+
+@register_lowering(aten.native_batch_norm_backward.default, type_promotion_kind=None)
+def native_batch_norm_backward(
+    grad_out,
+    input,
+    weight,
+    running_mean,
+    running_var,
+    save_mean,
+    save_invstd,
+    train,
+    eps,
+    output_mask,
+):
+    r"""Generate CUDA batch norm gradients with native reduction order."""
+    if config.strict_reduction and is_strict_cuda_triton(input.get_device()):
+        from .kernel.cuda_batch_norm import (
+            cuda_bn_backward_eval_input,
+            cuda_bn_backward_fused,
+        )
+
+        if not any(output_mask) and not train:
+            return None, None, None
+        if not train and not output_mask[1] and not output_mask[2]:
+            return cuda_bn_backward_eval_input(
+                grad_out, input, weight, running_var, save_invstd, eps
+            )
+        node = V.graph.current_node
+        grad_node, input_node = node.args[:2]
+        if not isinstance(grad_node, torch.fx.Node) or not isinstance(
+            input_node, torch.fx.Node
+        ):
+            raise AssertionError(
+                f"Expected non-None values, got {isinstance=}, {grad_node=}, {input_node=}, {torch=}"
+            )
+        value = input_node.meta["val"]
+        grad_value = grad_node.meta["val"]
+        input_channels_last = (
+            value.is_contiguous()
+            and value.stride(1) == 1
+            or value.is_contiguous(memory_format=torch.channels_last)
+            or value.is_contiguous(memory_format=torch.channels_last_3d)
+        )
+        grad_channels_last = (
+            grad_value.is_contiguous()
+            and grad_value.stride(1) == 1
+            or grad_value.is_contiguous(memory_format=torch.channels_last)
+            or grad_value.is_contiguous(memory_format=torch.channels_last_3d)
+        )
+        can_index = all(
+            tensor.numel() < 2**31
+            and sum(
+                (size - 1) * stride
+                for size, stride in zip(tensor.shape, tensor.stride())
+            )
+            < 2**31
+            for tensor in (value, grad_value)
+        )
+        fused = bool(output_mask[0] and not input_channels_last and can_index)
+        channels_last = False
+        if not fused and input_channels_last and grad_channels_last and can_index:
+            dtype = torch.float64 if value.dtype == torch.float64 else torch.float32
+            mean_node, invstd_node = node.args[5:7]
+            mean = (
+                mean_node.meta["val"] if isinstance(mean_node, torch.fx.Node) else None
+            )
+            invstd = (
+                invstd_node.meta["val"]
+                if isinstance(invstd_node, torch.fx.Node)
+                else None
+            )
+            if not train and (mean is None or mean.numel() == 0):
+                running_mean_node = node.args[3]
+                if not isinstance(running_mean_node, torch.fx.Node):
+                    raise AssertionError(
+                        f"Expected torch.fx.Node, got {type(running_mean_node)!r}"
+                    )
+                mean = running_mean_node.meta["val"].to(dtype)
+            weight_node = node.args[2]
+            weight_contiguous = weight is None or (
+                isinstance(weight_node, torch.fx.Node)
+                and weight_node.meta["val"].is_contiguous()
+            )
+            channels_last = (
+                weight_contiguous
+                and mean is not None
+                and mean.is_contiguous()
+                and (invstd is None or invstd.is_contiguous())
+            )
+        return cuda_bn_backward_fused(
+            grad_out,
+            input,
+            weight,
+            running_mean,
+            running_var,
+            save_mean,
+            save_invstd,
+            train,
+            eps,
+            output_mask,
+            channels_last=channels_last,
+            value=value,
+            grad_value=grad_value,
+            fused=fused,
+        )
+    return fallback_native_batch_norm_backward(
+        grad_out,
+        input,
+        weight,
+        running_mean,
+        running_var,
+        save_mean,
+        save_invstd,
+        train,
+        eps,
+        output_mask,
+    )
+
+
 fallback_batch_norm_backward = fallback_handler(aten.batch_norm_backward.default)
 
 
@@ -4152,6 +4293,19 @@ def batch_norm_backward(
     output_mask,
     reserve,
 ):
+    if config.strict_reduction and is_strict_cuda_triton(input.get_device()):
+        return native_batch_norm_backward(
+            grad_out,
+            input,
+            weight,
+            running_mean,
+            running_var,
+            save_mean,
+            save_invstd,
+            train,
+            eps,
+            output_mask,
+        )
     return fallback_batch_norm_backward(
         grad_out,
         input,
