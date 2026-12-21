@@ -12419,11 +12419,6 @@ op_db: list[OpInfo] = [
                                     device_type='cpu', dtypes=[torch.cfloat, torch.cdouble]),
                        DecorateInfo(unittest.skip("Skipped!"), 'TestUnaryUfuncs', 'test_reference_numerics_large',
                                     device_type='cpu', dtypes=[torch.cfloat, torch.cdouble]),
-                       # test_reference_numerics_large_acosh_xpu_complex64 and its _refs variant
-                       # produce inf where the reference is finite
-                       DecorateInfo(unittest.skip("https://github.com/intel/torch-xpu-ops/issues/2257"),
-                                    'TestUnaryUfuncs', 'test_reference_numerics_large',
-                                    device_type='xpu', dtypes=[torch.cfloat]),
                        DecorateInfo(unittest.skip("Skipped!"), 'TestUnaryUfuncs', 'test_reference_numerics_extremal',
                                     device_type='cuda', dtypes=[torch.cdouble],
                                     active_if=IS_WINDOWS),
@@ -13143,7 +13138,7 @@ op_db: list[OpInfo] = [
                        ),
                        DecorateInfo(
                            toleranceOverride({torch.complex64: tol(atol=5e-05, rtol=2e-05)}),
-                           'TestUnaryUfuncs', 'test_reference_numerics_extremal', device_type=('cpu', 'xpu')
+                           'TestUnaryUfuncs', 'test_reference_numerics_extremal', device_type='cpu'
                        ),
                        precisionOverride({torch.bfloat16: 1e-2}),
                    ],
@@ -13197,11 +13192,6 @@ op_db: list[OpInfo] = [
                                     device_type='cpu', dtypes=[torch.cfloat, torch.cdouble]),
                        DecorateInfo(unittest.skip("Skipped!"), 'TestUnaryUfuncs', 'test_reference_numerics_normal',
                                     device_type='cpu', dtypes=[torch.cfloat, torch.cdouble]),
-                       # test_reference_numerics_large_asinh_xpu_complex32/complex64/complex128 and
-                       # their _refs variants produce inf where the reference is finite
-                       DecorateInfo(unittest.skip("https://github.com/intel/torch-xpu-ops/issues/2257"),
-                                    'TestUnaryUfuncs', 'test_reference_numerics_large',
-                                    device_type='xpu', dtypes=[torch.chalf, torch.cfloat, torch.cdouble]),
                        DecorateInfo(unittest.skip("Skipped!"), 'TestUnaryUfuncs', 'test_reference_numerics_extremal',
                                     device_type='cuda', dtypes=[torch.cdouble],
                                     active_if=IS_WINDOWS),
@@ -14966,6 +14956,7 @@ op_db: list[OpInfo] = [
                                                        *[torch.bfloat16]
                                                        if SM53OrLater or TEST_WITH_ROCM or TEST_XPU else []),
            dtypesIfHpu=custom_types(torch.float32, torch.bfloat16),
+           dtypesIfXPU=floating_and_complex_types_and(torch.float16, torch.uint8, torch.int8, torch.bfloat16),
            backward_dtypesIfXPU=floating_and_complex_types_and(torch.float16, torch.bfloat16),
            assert_autodiffed=True,
            assert_jit_shape_analysis=True,
@@ -14978,7 +14969,7 @@ op_db: list[OpInfo] = [
            decorators=[
                # NVIDIA only assures that bfloat16 is supported by bmm if SM >= 5.3
                DecorateInfo(unittest.skip("Skipped!"), 'TestCommon', 'test_dtypes',
-                            device_type='cuda', active_if=not SM53OrLater),
+                            device_type=('cuda', 'xpu'), active_if=not SM53OrLater),
                # ROCm intermittently fails the test with standard atol/rtol
                DecorateInfo(toleranceOverride({torch.float32: tol(atol=1e-4, rtol=0)}),
                             'TestCommon', 'test_noncontiguous_samples', device_type=('cuda', 'xpu'),
@@ -17536,7 +17527,7 @@ op_db: list[OpInfo] = [
         supports_out=True,
         supports_forward_ad=False,
         supports_autograd=False,
-        decorators=[onlyOn(["cuda", "mps", "xpu"]), skipCUDAIf(not PLATFORM_SUPPORTS_FP8, 'Requires FP8 support')],
+        decorators=[onlyOn(("cuda", "mps", "xpu")), skipCUDAIf(not PLATFORM_SUPPORTS_FP8, 'Requires FP8 support')],
         skips=(
             # Sample inputs isn't really parametrized on dtype
             DecorateInfo(unittest.skip("Skipped!"), 'TestCommon', 'test_dtypes'),
@@ -17923,9 +17914,6 @@ op_db: list[OpInfo] = [
         ],
         skips=(
             # in each case, pytorch will produce a nan while numpy will not
-            DecorateInfo(unittest.skip("https://github.com/intel/torch-xpu-ops/issues/2257"),
-                         'TestUnaryUfuncs', 'test_reference_numerics_normal',
-                         device_type='xpu', dtypes=[torch.complex64]),
             DecorateInfo(unittest.skip("Fails on some jobs works on others!"),
                          'TestUnaryUfuncs', "test_reference_numerics_large",
                          dtypes=(torch.complex64, torch.complex128), active_if=(IS_MACOS)),
@@ -19412,13 +19400,7 @@ op_db: list[OpInfo] = [
                    supports_sparse_csc=True,
                    supports_sparse_bsr=True,
                    supports_sparse_bsc=True,
-                   supports_complex_to_float=True,
-                   skips=(
-                       DecorateInfo(unittest.skip("https://github.com/intel/torch-xpu-ops/issues/5924"),
-                                    'TestUnaryUfuncs', 'test_reference_numerics_small',
-                                    device_type='xpu',
-                                    dtypes=[torch.float16, torch.bfloat16, torch.float32, torch.float64]),
-                   )),
+                   supports_complex_to_float=True),
     UnaryUfuncInfo('isfinite',
                    ref=np.isfinite,
                    dtypes=all_types_and_complex_and(torch.bool, torch.bfloat16, torch.float16, torch.chalf),
@@ -20841,8 +20823,6 @@ DecorateInfo(unittest.skip("Skipped!"), 'TestDecomp', 'test_quick'),
     OpInfo('histogram',
            dtypes=floating_types(),
            dtypesIfCUDA=_dispatch_dtypes(),  # histogram is only implemented on CPU
-           # XPU has no histogram kernel either, but the op falls back to CPU, so the
-           # float dtypes do work there.
            dtypesIfXPU=floating_types_and(torch.half, torch.bfloat16),
            sample_inputs_func=sample_inputs_histogram,
            supports_autograd=False,
@@ -20858,14 +20838,6 @@ DecorateInfo(unittest.skip("Skipped!"), 'TestDecomp', 'test_quick'),
                DecorateInfo(unittest.expectedFailure, 'TestJit', 'test_variant_consistency_jit'),
                # Not Implemented on XLA.
                DecorateInfo(unittest.skip("Skipped!"), 'TestOpInfo', device_type='xla'),
-               # No meta kernel for histogram; test_meta.py lists f32/f64 as expected
-               # failures, the XPU-only half/bfloat16 dtypes need the same.
-               DecorateInfo(unittest.expectedFailure, 'TestMeta', 'test_meta_outplace',
-                            device_type='xpu', dtypes=(torch.half, torch.bfloat16)),
-               DecorateInfo(unittest.expectedFailure, 'TestMeta', 'test_dispatch_meta_outplace',
-                            device_type='xpu', dtypes=(torch.half, torch.bfloat16)),
-               DecorateInfo(unittest.expectedFailure, 'TestMeta', 'test_dispatch_symbolic_meta_outplace',
-                            device_type='xpu', dtypes=(torch.half, torch.bfloat16)),
            ),
            decorators=(
                DecorateInfo(
@@ -21756,7 +21728,7 @@ DecorateInfo(unittest.skip("Skipped!"), 'TestDecomp', 'test_quick'),
            supports_forward_ad=True,
            supports_fwgrad_bwgrad=True,
            decorators=(
-               DecorateInfo(onlyOn(["cuda", "xpu"]), "TestCommon", 'test_errors'),),
+               DecorateInfo(onlyOn(("cuda", "xpu")), "TestCommon", 'test_errors'),),
            skips=(
                # lambda impl
                DecorateInfo(unittest.expectedFailure, "TestNormalizeOperators", "test_normalize_operator_exhaustive"),
@@ -23665,7 +23637,7 @@ python_ref_db = [
                 'TestUnaryUfuncs', device_type='cuda'),
             DecorateInfo(
                 toleranceOverride({torch.complex64: tol(atol=5e-05, rtol=2e-05)}),
-                'TestUnaryUfuncs', 'test_reference_numerics_extremal', device_type=('cpu', 'xpu')
+                'TestUnaryUfuncs', 'test_reference_numerics_extremal', device_type='cpu'
             ),
             precisionOverride({torch.bfloat16: 1e-2}),
         ],
@@ -24909,9 +24881,6 @@ python_ref_db = [
                 'TestUnaryUfuncs', 'test_reference_numerics_extremal', device_type=('cuda', 'xpu')),
         ],
         skips=(
-            DecorateInfo(unittest.skip("https://github.com/intel/torch-xpu-ops/issues/2257"),
-                         'TestUnaryUfuncs', 'test_reference_numerics_extremal',
-                         device_type='xpu', dtypes=[torch.complex64]),
             DecorateInfo(unittest.skip("Skipped!"), 'TestUnaryUfuncs',
                          'test_reference_numerics_extremal',
                          device_type='cpu', dtypes=[torch.cfloat, torch.cdouble],
