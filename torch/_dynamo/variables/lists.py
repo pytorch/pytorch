@@ -331,12 +331,14 @@ def _seq_index_or_raise(
 
 
 class BaseListVariable(VariableTracker):
+    # CPython's ValueError text for a failed .index(); set by each subclass.
+    _index_not_found_msg: str
     # CPython's ValueError text for a failed .remove(); list never reprs the
     # value, deque does before 3.14 (see DequeVariable).
     _remove_not_found_msg = "list.remove(x): x not in list"
 
     @staticmethod
-    def cls_for_instance(obj: object) -> type[VariableTracker]:
+    def cls_for_instance(obj: object) -> type:
         return BaseListVariable.cls_for(type(obj))
 
     @staticmethod
