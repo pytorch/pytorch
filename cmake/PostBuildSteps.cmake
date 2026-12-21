@@ -136,6 +136,25 @@ if(WIN32 AND BUILD_PYTHON)
   endif()
 endif()
 
+# --- Linux oneTBB runtime embedding (non-x86_64 fallback; x86_64 uses PyPI tbb) ---
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux"
+   AND BUILD_PYTHON
+   AND USE_TBB
+   AND NOT CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64)$")
+  foreach(_tbb_target IN ITEMS TBB::tbb tbb)
+    if(TARGET ${_tbb_target})
+      get_target_property(_tbb_type ${_tbb_target} TYPE)
+      if(_tbb_type STREQUAL "SHARED_LIBRARY")
+        install(FILES "$<TARGET_FILE:${_tbb_target}>"
+                DESTINATION "${TORCH_INSTALL_LIB_DIR}"
+                RENAME "$<TARGET_SONAME_FILE_NAME:${_tbb_target}>")
+      endif()
+      break()
+    endif()
+  endforeach()
+  unset(_tbb_type)
+endif()
+
 # --- macOS OpenMP embedding ---
 # Copy libomp.dylib / libiomp5.dylib into the wheel and fix rpaths so the
 # wheel is self-contained (replicates setup.py's _embed_libomp).

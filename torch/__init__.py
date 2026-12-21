@@ -436,10 +436,34 @@ def _preload_cuda_deps(err: OSError | None = None, required: bool = True) -> Non
     _preload_cuda_lib("nvtx", "libnvToolsExt.so.*[0-9]", required=False)
 
 
+def _preload_tbb_dep() -> None:
+    if platform.system() != "Linux" or os.path.exists(
+        get_file_path("torch", "lib", "libtbb.so.12")
+    ):
+        return
+
+    # PyPI `tbb` installs libtbb.so.12 under <prefix>/lib outside $ORIGIN.
+    torch_dir = os.path.dirname(os.path.realpath(__file__))
+    for lib_dir in dict.fromkeys(
+        (
+            os.path.join(sys.prefix, "lib"),
+            os.path.normpath(os.path.join(torch_dir, "..", "..", "..")),
+            os.path.normpath(os.path.join(torch_dir, "..", "lib")),
+        )
+    ):
+        lib_path = os.path.join(lib_dir, "libtbb.so.12")
+        if os.path.isfile(lib_path):
+            with contextlib.suppress(OSError):
+                ctypes.CDLL(lib_path)
+            return
+
+
 # See Note [Global dependencies]
 def _load_global_deps() -> None:
     if platform.system() == "Windows":
         return
+
+    _preload_tbb_dep()
 
     # Determine the file extension based on the platform
     lib_ext = ".dylib" if platform.system() == "Darwin" else ".so"
