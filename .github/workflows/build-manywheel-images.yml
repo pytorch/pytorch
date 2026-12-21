@@ -97,8 +97,6 @@ jobs:
           # Mirror into public ci-image under a builder-prefixed tag: pytorch/pytorch
           # can already push there (docker-builds), unlike a new package.
           ecr="308535385114.dkr.ecr.us-east-1.amazonaws.com/pytorch/${NAME}:${TAG}-${hash}"
-          # The build step already selected this remote builder (no host dockerd).
-          docker buildx use remote-buildkit
           # Server-side cross-registry copy, so the GHCR tag has the ECR digest.
           docker buildx imagetools create -t "ghcr.io/pytorch/ci-image:${NAME}-${TAG}-${hash}" "${ecr}"
 
