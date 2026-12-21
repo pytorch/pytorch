@@ -97,10 +97,10 @@ auto withFilename(py::handle name, F&& fn) {
     return fn(name.cast<std::filesystem::path>());
   }
 #endif
-  if (!PyUnicode_Check(name.ptr()) && !PyBytes_Check(name.ptr()) &&
-      !PyByteArray_Check(name.ptr())) {
-    throw py::type_error("expected a str or bytes filename");
-  }
+  TORCH_CHECK_TYPE(
+      PyUnicode_Check(name.ptr()) || PyBytes_Check(name.ptr()) ||
+          PyByteArray_Check(name.ptr()),
+      "expected a str or bytes filename");
   return fn(name.cast<std::string>());
 }
 
@@ -2270,14 +2270,12 @@ void initJitScriptBindings(PyObject* module) {
 
         return py_extra_files;
       });
-  m.def(
-      "_get_mobile_model_contained_types",
-      [](py::handle filename) {
-        return withFilename(filename, [](const auto& path) {
-          return _get_mobile_model_contained_types(
-              std::make_shared<caffe2::serialize::FileAdapter>(path));
-        });
-      });
+  m.def("_get_mobile_model_contained_types", [](py::handle filename) {
+    return withFilename(filename, [](const auto& path) {
+      return _get_mobile_model_contained_types(
+          std::make_shared<caffe2::serialize::FileAdapter>(path));
+    });
+  });
   m.def(
       "_get_mobile_model_contained_types_from_buffer",
       [](const std::string& buffer) {
