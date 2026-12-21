@@ -1257,6 +1257,7 @@ class BuiltinVariable(TypeVariable):
                     SymNodeVariable,
                     NNModuleVariable,
                     BaseListVariable,
+                    TupleVariable,
                     UserDefinedVariable,
                     BaseUserFunctionVariable,
                     ConstDictVariable,
