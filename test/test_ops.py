@@ -49,6 +49,7 @@ from torch.testing._internal.common_device_type import (
 )
 from torch.testing._internal.common_dtype import (
     all_types_and_complex_and,
+    barebones_unsigned_types,
     floating_and_complex_types_and,
     highest_precision_float,
     integral_types_and,
@@ -83,6 +84,7 @@ from torch.testing._internal.common_utils import (
     TEST_WITH_TORCHDYNAMO,
     TEST_WITH_TORCHINDUCTOR,
     TestCase,
+    torch_to_numpy_dtype_dict,
     unMarkDynamoStrictTest,
 )
 from torch.testing._internal.inductor_utils import maybe_skip_size_asserts
@@ -3241,9 +3243,9 @@ class TestFakeTensor(TestCase):
 
 
 class TestUnsignedBinaryUfuncs(TestCase):
-    hw_classification = HardwareClassification.GENERIC
+    hw_classification = HardwareClassification.ACCELERATOR
 
-    _UNSIGNED_DTYPES = [torch.uint8, torch.uint16, torch.uint32, torch.uint64]
+    _UNSIGNED_DTYPES = [torch.uint8, *barebones_unsigned_types()]
     _UNSIGNED_BINARY_OPS = [
         "add",
         "sub",
@@ -3291,9 +3293,7 @@ class TestUnsignedBinaryUfuncs(TestCase):
     ]
 
     def _unsigned_binary_inputs(self, op, dtype, shape):
-        # Full-range operands with the wraparound-relevant values pinned in front; divisors are zero-free,
-        # shift counts stay below the bit width, and pow/lcm operands are kept small enough to be meaningful.
-        np_dtype = torch.empty(0, dtype=dtype).numpy().dtype
+        np_dtype = torch_to_numpy_dtype_dict[dtype]
         bits = torch.iinfo(dtype).bits
         rng = np.random.default_rng(0)
 
@@ -3317,11 +3317,11 @@ class TestUnsignedBinaryUfuncs(TestCase):
             return rng.integers(
                 0, min(4096, 1 << bits), size=shape, dtype=np_dtype
             ), rng.integers(0, 6, size=shape, dtype=np_dtype)
-        if op == "lcm":
-            return rng.integers(1, 256, size=shape, dtype=np_dtype), rng.integers(
-                1, 256, size=shape, dtype=np_dtype
-            )
         a, b = full_range(), full_range()
+        if op == "lcm":
+            # lcm(65535, 65534) exceeds INT_MAX and must wrap to 2 in uint16.
+            limit = np.iinfo(np_dtype).max
+            a.flat[2], b.flat[2] = limit, limit - 1
         if op in (
             "floor_divide",
             "trunc_divide",
@@ -3376,11 +3376,12 @@ class TestUnsignedBinaryUfuncs(TestCase):
             )
             return res
 
-        a_np, b_np = self._unsigned_binary_inputs(op, dtype, (4, 6))
+        a_np, b_np = self._unsigned_binary_inputs(op, dtype, (4, 17))
         a, b = torch.from_numpy(a_np).to(device), torch.from_numpy(b_np).to(device)
         res = check(a_np, b_np, a, b)
         check(a_np, b_np, a, b, out=torch.empty_like(res))
         check(a_np[:, ::2], b_np[:, ::2], a[:, ::2], b[:, ::2])
+        check(a_np[:, :-1], b_np[:, :-1], a[:, :-1], b[:, :-1])
         check(a_np, b_np[0], a, b[0])
         check(a_np[:, :1], b_np[:1], a[:, :1], b[:1])
         scalar = int(b_np[1, 1])
@@ -3392,6 +3393,18 @@ class TestUnsignedBinaryUfuncs(TestCase):
         )
         if op in self._UNSIGNED_SCALAR_RHS_OPS:
             check(a_np, np.asarray(scalar, dtype=a_np.dtype), a, scalar)
+            if dtype == torch.uint64 and op == "add":
+                for value in (1, 1 << 63):
+                    check(a_np, np.asarray(value, dtype=a_np.dtype), a, value)
+        if op == "true_divide":
+            # Exercise the MPS dense ILP kernel, including its partial final tile.
+            large_a, large_b = self._unsigned_binary_inputs(op, dtype, ((1 << 18) + 1,))
+            check(
+                large_a,
+                large_b,
+                torch.from_numpy(large_a).to(device),
+                torch.from_numpy(large_b).to(device),
+            )
 
     @dtypes(torch.uint8)
     @dtypesIfMPS(*_UNSIGNED_DTYPES)

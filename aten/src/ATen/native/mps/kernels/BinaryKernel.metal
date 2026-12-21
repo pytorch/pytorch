@@ -521,11 +521,12 @@ struct lcm_functor {
     if (g == 0) {
       return 0;
     }
-    // `auto` keeps the C++ integer-promoted type (sub-int types widen to int),
-    // so the abs matches the CPU/CUDA kernels: abs is taken before narrowing
-    // back to T on return. Divide before multiplying to limit overflow.
-    auto r = a / g * b;
-    return ::metal::abs(r);
+    if IF_CONSTEXPR (::metal::is_unsigned_v<T>) {
+      // ushort promotes to signed int, which can overflow in the product.
+      using U = ::metal::make_unsigned_t<decltype(a / g)>;
+      return static_cast<U>(a / g) * b;
+    }
+    return ::metal::abs(a / g * b);
   }
 };
 
@@ -589,7 +590,10 @@ struct logical_xor_functor {
   REGISTER_BINARY_OP(NAME, int, int);            \
   REGISTER_BINARY_OP(NAME, short, short);        \
   REGISTER_BINARY_OP(NAME, uchar, uchar);        \
-  REGISTER_BINARY_OP(NAME, char, char)
+  REGISTER_BINARY_OP(NAME, char, char);          \
+  REGISTER_BINARY_OP(NAME, ushort, ushort);      \
+  REGISTER_BINARY_OP(NAME, uint, uint);          \
+  REGISTER_BINARY_OP(NAME, ulong, ulong)
 
 #define REGISTER_INTEGER_BINARY_OP(NAME)    \
   REGISTER_INTEGER_BINARY_OP_NO_BOOL(NAME); \
@@ -602,14 +606,6 @@ struct logical_xor_functor {
   REGISTER_BINARY_OP(NAME, uchar, float);  \
   REGISTER_BINARY_OP(NAME, char, float);   \
   REGISTER_BINARY_OP(NAME, bool, float)
-
-// uint16/uint32/uint64 are registered separately from the core integer types
-// so it is explicit which ops support them (see #176296); unary ops,
-// reductions, clamp, matmul and lerp still lack unsigned kernels.
-#define REGISTER_UNSIGNED_BINARY_OP(NAME)   \
-  REGISTER_BINARY_OP(NAME, ushort, ushort); \
-  REGISTER_BINARY_OP(NAME, uint, uint);     \
-  REGISTER_BINARY_OP(NAME, ulong, ulong)
 
 #define REGISTER_UNSIGNED2FLOAT_BINARY_OP(NAME) \
   REGISTER_BINARY_OP(NAME, ushort, float);      \
@@ -679,10 +675,8 @@ REGISTER_FLOAT_BINARY_OP(fmax);
 REGISTER_FLOAT_BINARY_OP(fmin);
 REGISTER_FLOAT_BINARY_OP(maximum);
 REGISTER_INTEGER_BINARY_OP(maximum);
-REGISTER_UNSIGNED_BINARY_OP(maximum);
 REGISTER_FLOAT_BINARY_OP(minimum);
 REGISTER_INTEGER_BINARY_OP(minimum);
-REGISTER_UNSIGNED_BINARY_OP(minimum);
 REGISTER_FLOAT_BINARY_OP(nextafter);
 REGISTER_FLOAT_BINARY_OP(zeta);
 REGISTER_INT2FLOAT_BINARY_OP(zeta);
@@ -721,54 +715,38 @@ REGISTER_FLOAT_BINARY_OP(legendre_polynomial_p);
 REGISTER_INT2FLOAT_BINARY_OP(legendre_polynomial_p);
 REGISTER_FLOAT_BINARY_OP(pow);
 REGISTER_INTEGER_BINARY_OP(pow);
-REGISTER_UNSIGNED_BINARY_OP(pow);
 REGISTER_BINARY_OP(pow, float2, float2);
 // chalf pow must accumulate in float2: the polar form exp(y*log(x)) overflows
 // half for moderately large magnitudes (e.g. (300+0j)**1 -> inf), see #195585
 REGISTER_OPMATH_BINARY_OP(pow, half2, half2);
 REGISTER_FLOAT_BINARY_OP(add);
 REGISTER_INTEGER_BINARY_OP(add);
-REGISTER_UNSIGNED_BINARY_OP(add);
 REGISTER_OPMATH_FLOAT_BINARY_OP(mul);
 REGISTER_INTEGER_BINARY_OP(mul);
-REGISTER_UNSIGNED_BINARY_OP(mul);
 REGISTER_FLOAT_BINARY_OP(sub);
 REGISTER_INTEGER_BINARY_OP(sub);
-REGISTER_UNSIGNED_BINARY_OP(sub);
 REGISTER_OPMATH_FLOAT_BINARY_OP(div_floor);
 REGISTER_INTEGER_BINARY_OP(div_floor);
-REGISTER_UNSIGNED_BINARY_OP(div_floor);
 REGISTER_FLOAT_BINARY_OP(div_trunc);
 REGISTER_INTEGER_BINARY_OP(div_trunc);
-REGISTER_UNSIGNED_BINARY_OP(div_trunc);
 REGISTER_OPMATH_FLOAT_BINARY_OP(div_true);
 REGISTER_INT2FLOAT_BINARY_OP(div_true);
 REGISTER_UNSIGNED2FLOAT_BINARY_OP(div_true);
 REGISTER_OPMATH_FLOAT_BINARY_OP(remainder);
 REGISTER_INTEGER_BINARY_OP(remainder);
-REGISTER_UNSIGNED_BINARY_OP(remainder);
 REGISTER_OPMATH_FLOAT_BINARY_OP(fmod);
 REGISTER_INTEGER_BINARY_OP(fmod);
-REGISTER_UNSIGNED_BINARY_OP(fmod);
 REGISTER_OPMATH_FLOAT_BINARY_OP(igamma);
 REGISTER_OPMATH_FLOAT_BINARY_OP(igammac);
 REGISTER_INTEGER_BINARY_OP(gcd);
-REGISTER_UNSIGNED_BINARY_OP(gcd);
 REGISTER_INTEGER_BINARY_OP(lcm);
-REGISTER_UNSIGNED_BINARY_OP(lcm);
 REGISTER_FLOAT_BINARY_OP(heaviside);
 REGISTER_INTEGER_BINARY_OP(heaviside);
-REGISTER_UNSIGNED_BINARY_OP(heaviside);
 REGISTER_INTEGER_BINARY_OP(bitwise_and);
-REGISTER_UNSIGNED_BINARY_OP(bitwise_and);
 REGISTER_INTEGER_BINARY_OP(bitwise_or);
-REGISTER_UNSIGNED_BINARY_OP(bitwise_or);
 REGISTER_INTEGER_BINARY_OP(bitwise_xor);
-REGISTER_UNSIGNED_BINARY_OP(bitwise_xor);
 REGISTER_INTEGER_BINARY_OP_NO_BOOL(bitwise_left_shift);
-REGISTER_UNSIGNED_BINARY_OP(bitwise_left_shift);
 REGISTER_INTEGER_BINARY_OP_NO_BOOL(bitwise_right_shift);
-REGISTER_UNSIGNED_BINARY_OP(bitwise_right_shift);
 REGISTER_COMPARISON_OP(eq);
 REGISTER_COMPLEX_EQ_OP(eq);
 REGISTER_FP8_EQ_OP(eq);
