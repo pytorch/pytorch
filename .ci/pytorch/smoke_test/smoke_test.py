@@ -236,8 +236,11 @@ def find_torch_cuda_toolkit_metadata_version() -> str | None:
         return None
 
     for requirement in requirements:
-        package, _, _ = requirement.partition(";")
+        package, _, marker = requirement.partition(";")
         if not package.strip().lower().startswith("cuda-toolkit"):
+            continue
+        # Windows wheels also list the Linux pin; this check only runs on Windows.
+        if "Windows" not in marker:
             continue
         match = re.search(r"==\s*(\d+\.\d+\.\d+)", package)
         if match:
