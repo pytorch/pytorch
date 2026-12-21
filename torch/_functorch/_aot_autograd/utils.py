@@ -20,10 +20,15 @@ import torch.utils._pytree as pytree
 from torch._library.fake_class_registry import FakeScriptObject
 from torch._library.opaque_object import is_custom_class_obj
 from torch._logging import getArtifactLogger
-from torch._subclasses.fake_tensor import is_fake_tensor
+from torch._prims_common import (
+    compute_required_storage_length,
+    is_non_overlapping_and_dense_or_false,
+)
+from torch._subclasses.fake_tensor import is_fake_tensor, is_python_fake_tensor
 from torch._subclasses.functional_tensor import FunctionalTensor
 from torch.fx.experimental._backward_state import BackwardState
 from torch.fx.experimental.proxy_tensor import py_sym_types
+from torch.utils.weak import WeakIdKeyDictionary
 
 
 _P = ParamSpec("_P")
@@ -924,6 +929,100 @@ def get_device_rng_state(device: torch.device) -> torch.Tensor:
 
 def top_saved_tensors_hooks() -> Any:
     return torch._C._autograd._top_saved_tensors_default_hooks(True)
+
+
+# The first valid keys each pack hook claimed (claims are validated on every
+# read). They stay in effect for that hook object, since compiled graphs are
+# reused for it.
+_claimed_keys: WeakIdKeyDictionary = WeakIdKeyDictionary()
+
+
+def saved_tensors_hooks_input_keys(
+    pack_hook: torch.fx.GraphModule, /
+) -> frozenset[str]:
+    """The keys of `torch._dynamo.decorators.mark_saved_tensors_hooks_input`
+    marks that this pack hook claims in meta["saved_tensors_hooks_input_keys"].
+    The first valid claims are kept; claims are validated on every read."""
+    keys = pack_hook.meta.get("saved_tensors_hooks_input_keys", ())
+    if not isinstance(keys, (tuple, list, set, frozenset)) or not all(
+        isinstance(k, str) and k for k in keys
+    ):
+        from torch._dynamo.exc import UserError, UserErrorType
+
+        msg = (
+            'meta["saved_tensors_hooks_input_keys"] must be a tuple, list, set or '
+            f"frozenset of non-empty strings, got {keys!r}"
+        )
+        # Without fullgraph=True, Dynamo logs a UserError only at INFO level.
+        torch._logging.warning_once(log, "saved tensors hooks: %s", msg)
+        raise UserError(UserErrorType.INVALID_INPUT, msg)
+    claimed = _claimed_keys.get(pack_hook)
+    if claimed is None:
+        _claimed_keys[pack_hook] = claimed = frozenset(keys)
+    elif frozenset(keys) != claimed:
+        torch._logging.warning_once(
+            log,
+            "saved tensors hooks: changing the pack hook's "
+            'meta["saved_tensors_hooks_input_keys"] after its first use has no '
+            "effect; install new hooks instead",
+        )
+    return claimed
+
+
+def storage_span(t: torch.Tensor, /) -> Any:
+    """The bytes from the start of `t`'s first element to the end of its last."""
+    return compute_required_storage_length(t.size(), t.stride(), 0) * t.element_size()
+
+
+def has_trusted_tensor_type(t: object, /) -> bool:
+    """Whether `t`'s type is exactly `Tensor` or `Parameter`, or `t` is a Python
+    fake tensor: types whose attribute reads run no user code."""
+    return type(t) in (torch.Tensor, torch.nn.Parameter) or is_python_fake_tensor(t)
+
+
+def owns_storage(t: torch.Tensor, /) -> bool:
+    """Whether `t` is a plain strided tensor that densely fills its storage from
+    its beginning to its end."""
+    # The OWNS_STORAGE_MATCH guard runs this on every call, so a real plain
+    # contiguous tensor is read with native methods, outside any torch function
+    # mode, which could answer for it. A C++ fake tensor, whose type is Tensor,
+    # may have symbolic sizes, which only the general check handles.
+    if (
+        (type(t) is torch.Tensor or type(t) is torch.nn.Parameter)
+        and not torch._C._is_fake_tensor(t)
+        and not torch._C._is_torch_function_mode_enabled()
+        and t.layout == torch.strided
+        and not t.is_nested
+        and torch._C._has_storage(t)
+        and t.is_contiguous()
+    ):
+        return (
+            not t.storage_offset()
+            and t.untyped_storage().nbytes() == t.numel() * t.element_size()
+        )
+    return _owns_storage_general(t)
+
+
+def _owns_storage_general(t: torch.Tensor, /) -> bool:
+    # Imported here: `import torch` loads this module, and symbolic_shapes
+    # imports sympy.
+    from torch.fx.experimental.symbolic_shapes import statically_known_true
+
+    # A subclass could answer these queries differently when Dynamo traces and
+    # when guards run.
+    if not has_trusted_tensor_type(t):
+        return False
+    with torch._C.DisableTorchFunction():
+        if (
+            t.layout != torch.strided
+            or t.is_nested
+            or not torch._C._has_storage(t)
+            or not is_non_overlapping_and_dense_or_false(t)
+        ):
+            return False
+        return statically_known_true(t.storage_offset() == 0) and statically_known_true(
+            t.untyped_storage().nbytes() == storage_span(t)
+        )
 
 
 def saved_tensors_hooks_are_inlineable(hooks: Any) -> bool:

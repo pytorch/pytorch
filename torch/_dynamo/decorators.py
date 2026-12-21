@@ -1495,6 +1495,38 @@ def mark_static_address(t: Any, guard: bool = False) -> None:
         t._dynamo_static_input_type = "unguarded"  # type: ignore[attr-defined]
 
 
+@forbid_in_graph
+def mark_saved_tensors_hooks_input(t: Any, /, key: str) -> None:
+    """
+    Private. Marks the input tensor ``t`` of a compiled graph for inlined saved
+    tensors hooks whose pack GraphModule claims ``key`` in
+    ``meta["saved_tensors_hooks_input_keys"]``, a tuple, list, set or frozenset
+    of non-empty strings. Only plain tensors and Parameters that densely fill
+    their storage from its beginning to its end are supported; others are
+    treated as unmarked, and a mark whose key the hooks do not claim has no
+    effect.
+
+    While the hooks active when Dynamo traces claim keys, Dynamo guards on the
+    mark and, for a claimed key, on whether the input owns its storage, and
+    records a claimed mark on the graph input. A hook object's first valid
+    claims are used from then on; claims are validated whenever they are read,
+    and malformed ones raise a Dynamo ``UserError``. Marking a tensor again
+    with the same key does nothing; another key raises a ``ValueError``.
+    """
+    if not isinstance(t, torch.Tensor):
+        raise TypeError(
+            f"mark_saved_tensors_hooks_input expects a tensor but received {type(t)}"
+        )
+    if not isinstance(key, str):
+        raise TypeError(f"key must be a string, got {type(key)}")
+    if not key:
+        raise ValueError("key must be a non-empty string")
+    existing = getattr(t, "_dynamo_saved_tensors_hooks_input", key)
+    if existing != key:
+        raise ValueError(f"tensor is already marked with key {existing!r}")
+    t._dynamo_saved_tensors_hooks_input = key  # type: ignore[attr-defined]
+
+
 def _patch_einops_symint_compat(einops_mod: Any) -> None:
     """Backport the SymInt lru_cache fix from einops 0.7.0 into einops <= 0.6.1."""
     for name in ("_reconstruct_from_shape", "_prepare_transformation_recipe"):

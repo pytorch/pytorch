@@ -18,7 +18,7 @@ import unittest
 import warnings
 import weakref
 from collections.abc import Callable
-from contextlib import ContextDecorator, ExitStack, nullcontext
+from contextlib import ContextDecorator, contextmanager, ExitStack, nullcontext
 from functools import partial, wraps
 from types import SimpleNamespace
 from typing import Any
@@ -57,7 +57,7 @@ from functorch.compile import (
 )
 from functorch.experimental import control_flow
 from torch._decomp import decomposition_table
-from torch._dynamo.testing import normalize_gm
+from torch._dynamo.testing import CompileCounterWithBackend, normalize_gm
 from torch._dynamo.utils import counters
 from torch._functorch import config as functorch_config
 from torch._functorch._aot_autograd.utils import (
@@ -124,6 +124,7 @@ from torch.testing._internal.common_utils import (
     parametrize,
     run_tests,
     skipIfCppFakeTensor,
+    skipIfTorchDynamo,
     TEST_MKL,
     TestCase,
     xfail_inherited_tests,
@@ -900,6 +901,25 @@ _packed_shapes: list[tuple[int, ...]] = []
 def _record_packed_shape(t):
     _packed_shapes.append(tuple(t.shape))
     return t
+
+
+def _hooks(pack=lambda t: _record_packed_shape(t), unpack=lambda t: t, keys=("test",)):
+    hooks = torch.fx.symbolic_trace(pack), torch.fx.symbolic_trace(unpack)
+    hooks[0].meta["saved_tensors_hooks_input_keys"] = keys
+    return hooks
+
+
+@contextmanager
+def _under_hooks(hooks):
+    # Installs `hooks` with a fresh Dynamo cache, counters and recorded shapes.
+    torch._dynamo.reset()
+    counters.clear()
+    _packed_shapes.clear()
+    try:
+        with torch.autograd.graph.saved_tensors_hooks(*hooks):
+            yield
+    finally:
+        torch._dynamo.reset()
 
 
 # `type(c) is`, not isinstance: immutable_list / immutable_dict subclass
@@ -6249,6 +6269,181 @@ def forward(self, tangents_1):
         self.assertFalse(_uses_streams(graph()))
         self.assertTrue(_uses_streams(graph(stream=1)))
         self.assertTrue(_uses_streams(graph(sync=True)))
+
+    @skipIfTorchDynamo("compiles the function under test itself")
+    @parametrize(
+        "claims,first_marked,dim_marked",
+        [(False, True, False)]
+        + [(True, first, dim) for first in (False, True) for dim in (False, True)],
+    )
+    def test_saved_tensors_hooks_mark_change_recompiles(
+        self, claims, first_marked, dim_marked
+    ):
+        # While the hooks claim keys, a graph traced for one mark is not reused
+        # for another mark, none, or a slice that does not own its storage, also
+        # for a tensor with a dimension marking, and a seen mark reuses its
+        # graph. Only a claimed mark of an input that owns its storage is
+        # recorded on the graph input. Hooks that claim no keys ignore the mark,
+        # so it adds no guard.
+        cnt = CompileCounterWithBackend("aot_eager")
+        fn = torch.compile(lambda x, w: (x * w).sum(), backend=cnt)
+        w = torch.randn(4, 3, requires_grad=True)
+        marks = ["test", None] if first_marked else [None, "test"]
+        inputs = [(mark, torch.randn(4, 3)) for mark in marks + ["other", "test", None]]
+        inputs.append(("test", torch.randn(8, 3)[:4]))
+        counts = []
+        with _under_hooks(_hooks(keys=("test",) if claims else ())):
+            for mark, x in inputs:
+                x.requires_grad_()
+                if dim_marked:
+                    torch._dynamo.maybe_mark_dynamic(x, 0)
+                if mark is not None:
+                    torch._dynamo.decorators.mark_saved_tensors_hooks_input(x, mark)
+                fn(x, w).backward()
+                counts.append(cnt.frame_count)
+        self.assertEqual(counts, [1, 2, 3, 3, 3, 4] if claims else [1] * 6)
+        attr = "_dynamo_saved_tensors_hooks_input"
+        recorded = [
+            (i, mark)
+            for i, gm in enumerate(cnt.graphs)
+            for n in gm.graph.find_nodes(op="placeholder")
+            if (mark := n.meta.get("tensor_dict", {}).get(attr))
+        ]
+        self.assertEqual(recorded, [(marks.index("test"), "test")] if claims else [])
+
+    @skipIfTorchDynamo("Dynamo cannot trace mark_saved_tensors_hooks_input")
+    def test_mark_saved_tensors_hooks_input_validates_arguments(self):
+        mark = torch._dynamo.decorators.mark_saved_tensors_hooks_input
+        x = torch.randn(2)
+        with self.assertRaisesRegex(TypeError, "expects a tensor"):
+            mark([1.0], "test")
+        for key in (None, 1):
+            with self.assertRaisesRegex(TypeError, "key must be a string"):
+                mark(x, key)
+        with self.assertRaisesRegex(ValueError, "non-empty string"):
+            mark(x, "")
+        self.assertFalse(hasattr(x, "_dynamo_saved_tensors_hooks_input"))
+        mark(x, "test")
+        mark(x, key="test")
+        with self.assertRaisesRegex(ValueError, "already marked with key 'test'"):
+            mark(x, "other")
+        self.assertEqual(x._dynamo_saved_tensors_hooks_input, "test")
+        with self.assertRaisesRegex(TypeError, "positional-only"):
+            mark(t=x, key="test")
+
+    @skipIfTorchDynamo("compiles the function under test itself")
+    def test_saved_tensors_hooks_input_keys(self):
+        # A pack hook's first valid claims are used from then on, also when the
+        # hook object is not hashable. Malformed claims are the user's mistake,
+        # also without marks.
+        from torch._functorch._aot_autograd.utils import saved_tensors_hooks_input_keys
+
+        class Unhashable(torch.fx.GraphModule):
+            __hash__ = None
+
+        pack = _hooks()[0]
+        pack = Unhashable(pack, pack.graph)
+        for keys in (["a", "b"], ()):
+            pack.meta["saved_tensors_hooks_input_keys"] = keys
+            self.assertEqual(saved_tensors_hooks_input_keys(pack), {"a", "b"})
+        fn = torch.compile(lambda x: x.sum(), backend="aot_eager", fullgraph=True)
+        for keys in ("k", ("k", 1), ("k", "")):
+            with (
+                _under_hooks(_hooks(keys=keys)),
+                self.assertRaisesRegex(
+                    torch._dynamo.exc.UserError, "frozenset of non-empty strings"
+                ) as caught,
+            ):
+                fn(torch.randn(3))
+            invalid_input = torch._dynamo.exc.UserErrorType.INVALID_INPUT
+            self.assertEqual(caught.exception.error_type, invalid_input)
+
+    @skipIfTorchDynamo("compiles the function under test itself")
+    def test_saved_tensors_hooks_subclass_marks(self):
+        # Dynamo neither reads nor guards on the mark of a subclass input, whose
+        # attribute reads could run its code.
+        reads = []
+
+        class Param(torch.nn.Parameter):
+            def __getattr__(self, name):
+                if name == "_dynamo_saved_tensors_hooks_input":
+                    reads.append(name)
+                raise AttributeError(name)
+
+        def fn(tt, p, w):
+            tt.size()
+            return (p * w).sum()
+
+        cnt = CompileCounterWithBackend("aot_eager")
+        compiled = torch.compile(fn, backend=cnt, fullgraph=True)
+        p = Param(torch.randn(4, 3), requires_grad=False)
+        w = torch.randn(4, 3, requires_grad=True)
+        marked = TwoTensor(torch.randn(4, 3), torch.randn(4, 3))
+        torch._dynamo.decorators.mark_saved_tensors_hooks_input(marked, "test")
+        with _under_hooks(_hooks()):
+            for tt in (marked, TwoTensor(torch.randn(4, 3), torch.randn(4, 3))):
+                compiled(tt, p, w).backward()
+        self.assertEqual((reads, cnt.frame_count), ([], 1))
+
+    def test_owns_storage(self):
+        # The guard's fast path for plain contiguous tensors gives the general
+        # check's answer, also under a mode that answers storage queries as it
+        # likes. A subclass can too, so it never owns its storage for the hooks.
+        from torch._functorch._aot_autograd import utils
+        from torch.overrides import TorchFunctionMode
+
+        class Subclass(torch.Tensor):
+            pass
+
+        class ClaimsToOwn(TorchFunctionMode):
+            # The second half of a 24-element storage, seen through this mode,
+            # starts at its beginning and spans all of it.
+            def __torch_function__(self, func, types, args=(), kwargs=None):
+                if func is torch.Tensor.storage_offset:
+                    return 0
+                if func is torch.Tensor.element_size:
+                    return 8
+                return func(*args, **(kwargs or {}))
+
+        b, x = torch.randn(24), torch.randn(4, 3)
+        nhwc = torch.randn(2, 3, 4, 5).contiguous(memory_format=torch.channels_last)
+        owning = [b.view(4, 6), b.view(4, 6).t(), b.as_strided((1, 24), (7, 1)), nhwc]
+        owning += [torch.empty(0, 3), torch.tensor(1.0), torch.nn.Parameter(x), x]
+        owning += [torch.nn.Parameter(torch.randn(4, 3))]
+        owning += [torch.randn(4, 3, dtype=torch.complex64).conj()]
+        not_owning = [b[:12].view(3, 4), b[12:].view(3, 4), b.view(4, 6)[:, :3]]
+        not_owning += [b.view(4, 6)[::2], b.as_strided((4, 6), (5, 1)), b[24:]]
+        not_owning += [b[:1].view(1, 1).expand(3, 4), b.as_strided((3, 3), (1, 1))]
+        not_owning += [torch.randn(3)[:0], torch.randn(4, 3).to_sparse()]
+        not_owning += [x.as_subclass(Subclass), torch.randn(24)[12:].view(4, 3)]
+        expected = [True] * len(owning) + [False] * len(not_owning)
+        for mode in (nullcontext(), ClaimsToOwn()):
+            with mode:
+                fast = [utils.owns_storage(t) for t in owning + not_owning]
+                general = [utils._owns_storage_general(t) for t in owning + not_owning]
+            self.assertEqual((fast, general), (expected, expected))
+
+    def test_owns_storage_symbolic_cpp_fake(self):
+        # A C++ fake has type Tensor; with symbolic sizes or offsets it answers
+        # a bool, as the general check does, not a SymBool or an error on an
+        # unbacked offset.
+        from torch._functorch._aot_autograd import utils
+        from torch._subclasses.fake_tensor import CppFakeTensorMode
+        from torch.fx.experimental.symbolic_shapes import (
+            DimDynamic,
+            StatelessSymbolicContext,
+        )
+
+        shape_env = ShapeEnv()
+        mode = CppFakeTensorMode(shape_env=shape_env)
+        dynamic = StatelessSymbolicContext(dynamic_sizes=[DimDynamic.DYNAMIC] * 2)
+        x = mode.from_tensor(torch.randn(4, 3), symbolic_context=dynamic)
+        offset = shape_env.create_unbacked_symint()
+        with mode:
+            at_offset = x.flatten().as_strided((2,), (1,), offset)
+        owns = [utils.owns_storage(t) for t in (x, x[1:], at_offset)]
+        self.assertEqual([type(o) for o in owns], [bool] * 3)
+        self.assertEqual(owns, [True, False, False])
 
     @skipIfCppFakeTensor("no nested tensor support")
     def test_mark_activations_dynamic_with_nested(self):

@@ -5348,6 +5348,45 @@ class TestGuardSerialization(TestGuardSerializationBase):
         with torch.autograd.graph.saved_tensors_hooks(*hooks("v2")):
             self._test_check_fn(loaded, loaded, {"x": x}, False)
 
+    def _keyed_hooks(self, keys):
+        pack = torch.fx.symbolic_trace(lambda x: x * 2)
+        pack.meta["saved_tensors_hooks_input_keys"] = keys
+        return pack, torch.fx.symbolic_trace(lambda x: x / 2)
+
+    def test_autograd_saved_tensors_hooks_compare_input_keys(self):
+        x = torch.randn(3, 2)
+        with torch.autograd.graph.saved_tensors_hooks(*self._keyed_hooks(("a", "b"))):
+            _, loaded = self._test_serialization(
+                "AUTOGRAD_SAVED_TENSORS_HOOKS", lambda x: x + 1, x
+            )
+        for keys in (("b", "a"), ("b",), (), ("a,b",), ("a", "b", 1)):
+            with torch.autograd.graph.saved_tensors_hooks(*self._keyed_hooks(keys)):
+                self._test_check_fn(loaded, loaded, {"x": x}, keys == ("b", "a"))
+
+    def test_owns_storage_match(self):
+        hooks = self._keyed_hooks(("a",))
+        owning = torch.randn(4, 3)
+        larger = torch.randn(24)[:12].view(4, 3)
+        for t in (owning, larger):
+            torch._dynamo.decorators.mark_saved_tensors_hooks_input(t, "a")
+        for x, other in ((owning, larger), (larger, owning)):
+            with torch.autograd.graph.saved_tensors_hooks(*hooks):
+                guards = ("OWNS_STORAGE_MATCH", "EQUALS_MATCH")
+                ref, loaded = self._test_serialization(guards, lambda x: x + 1, x)
+                self._test_check_fn(ref, loaded, {"x": x}, True)
+                self._test_check_fn(ref, loaded, {"x": other}, False)
+
+    def test_marked_tensor_subclass_needs_no_mark_guard(self):
+        # A serialized subclass does not carry the mark, so no guard reads it.
+        from torch.testing._internal.two_tensor import TwoTensor
+
+        tt = TwoTensor(torch.randn(3), torch.randn(3))
+        torch._dynamo.decorators.mark_saved_tensors_hooks_input(tt, "a")
+        guards = ("TENSOR_SUBCLASS_METADATA_MATCH", "EQUALS_MATCH", "HASATTR")
+        with torch.autograd.graph.saved_tensors_hooks(*self._keyed_hooks(("a",))):
+            ref, loaded = self._test_serialization(guards, lambda x: x + 1, tt)
+            self._test_check_fn(ref, loaded, {"x": tt}, True)
+
     def test_autograd_saved_tensors_hooks_reuses_result_per_hook_set(self):
         def fn(x):
             return x + 1

@@ -268,6 +268,7 @@ _SHAPE_BEARING_GUARD_TYPES = frozenset(
         "NO_TANGENT_MATCH",
         "ORDERED_DICT_KEYS_MATCH",
         "ORDERED_DICT_ORDER_MATCH",
+        "OWNS_STORAGE_MATCH",
         "RANGE_ITERATOR_MATCH",
         "SEQUENCE_LENGTH",
         "SET_CONTAINS",
@@ -343,8 +344,9 @@ def _saved_hooks_fingerprint() -> str:
     A serialized AUTOGRAD_SAVED_TENSORS_HOOKS guard compares
     ``guards._saved_tensors_hooks_fingerprint``: None for hooks it cannot inline,
     so plain-Python hooks and no hooks at all are one value, and otherwise a
-    content hash of each hook's graph and fx.wrap ``user_cache_hash``es, with
-    None for a graph the guard never accepts. Reusing it keeps two hook sets one
+    content hash of each hook's graph and fx.wrap ``user_cache_hash``es, and of
+    the keys the pack hook claims, with None for a graph or claims the guard
+    never accepts. Reusing it keeps two hook sets one
     line here exactly when the loaded guard treats them alike; an id could not
     go in a committed, diffable file anyway.
     """
