@@ -160,6 +160,14 @@ def _rotate(r, shift, rb):
 
 
 @cute.jit
+def _load_value(v, acc_dt, round_dt: cutlass.Constexpr):
+    # ATen casts the input to a dtype= request's dtype before it reduces.
+    if const_expr(round_dt is not None):
+        v = round_dt(v)
+    return acc_dt(v)
+
+
+@cute.jit
 def fold_decoded(
     trait,
     mX,
@@ -175,12 +183,13 @@ def fold_decoded(
     gidx: cutlass.Constexpr = "r",
     native_div: cutlass.Constexpr = False,
     shift=None,
+    load_round: cutlass.Constexpr = None,
 ):
     """Grid-stride one output using mixed-radix addressing.
 
     Runtime decodes cover arbitrary layouts; threads_per_block threads cooperate and gidx selects
     the index reported to traits. A runtime shift (below rb) folds element (r + shift) % rb
-    in place of r.
+    in place of r. load_round, if set, rounds each element to that type as it loads.
     """
     reduce_fn, acc_dt = trait.reduce, trait.acc
     acc = trait.init()
@@ -191,7 +200,7 @@ def fold_decoded(
         if const_expr(gidx == "chunk"):
             acc = reduce_fn(
                 acc,
-                acc_dt(
+                _load_value(
                     mX[
                         obase
                         + _decode_offset(
@@ -201,7 +210,9 @@ def fold_decoded(
                             npairs,
                             native_div,
                         )
-                    ]
+                    ],
+                    acc_dt,
+                    load_round,
                 ),
                 chunk_base + _rotate(base_r, shift, rb),
                 True,
@@ -209,7 +220,7 @@ def fold_decoded(
         else:
             acc = reduce_fn(
                 acc,
-                acc_dt(
+                _load_value(
                     mX[
                         obase
                         + _decode_offset(
@@ -219,7 +230,9 @@ def fold_decoded(
                             npairs,
                             native_div,
                         )
-                    ]
+                    ],
+                    acc_dt,
+                    load_round,
                 ),
                 _rotate(base_r, shift, rb),
                 True,
@@ -231,7 +244,7 @@ def fold_decoded(
         _rotate(base_r, shift, rb), rdivs, rstrides, npairs, native_div
     )
     off_s = off if valid else in_base
-    val = acc_dt(mX[off_s])
+    val = _load_value(mX[off_s], acc_dt, load_round)
     if const_expr(gidx == "chunk"):
         return reduce_fn(acc, val, chunk_base + _rotate(base_r, shift, rb), valid)
     return reduce_fn(acc, val, _rotate(base_r, shift, rb), valid)
@@ -1106,6 +1119,12 @@ class TileReduce:
         col_group: int = 1,
         # Rotate each ragged chunk's fold by its chunk index (see the general kernel).
         rotate_chunks: bool = False,
+        # General axis only: round each loaded element to load_round (a CuTe float type)
+        # before it reaches the trait.
+        load_round: Any = None,
+        # General axis only: store final outputs through npairs_out (extent, stride)
+        # pairs that follow the kept pairs in the kept decode lists; 0 stores densely.
+        npairs_out: int = 0,
     ) -> None:
         if axis not in ("row", "col", "general"):
             raise ValueError(f"axis must be 'row', 'col' or 'general', got {axis!r}")
@@ -1128,6 +1147,14 @@ class TileReduce:
                 raise ValueError(f"the uniform Welford tree needs {issue}")
         if rotate_chunks and not ragged_chunk:
             raise ValueError("rotate_chunks needs ragged_chunk")
+        # Only the linear general-axis fold rounds loads and decodes strided outputs.
+        direct = axis == "general" and order == "linear"
+        if load_round is not None and (not direct or combine or uniform_tree_count):
+            raise ValueError("load_round needs a direct general-axis fold")
+        if npairs_out and (
+            not direct or not final or flat_tail or ragged_chunk or wide_output
+        ):
+            raise ValueError("strided outputs need a final general-axis store")
         if axis == "col" and vec is None:
             # Column vec cannot be inferred from load width.
             raise ValueError("the col axis needs an explicit vec")
@@ -1271,6 +1298,8 @@ class TileReduce:
         self.flat_tail = flat_tail
         self.ragged_chunk = ragged_chunk
         self.rotate_chunks = rotate_chunks
+        self.load_round = load_round
+        self.npairs_out = npairs_out
         self.order = order
         self.itree = itree
         # Runtime row folds map one load; TMA declares static staged depth. Column and
@@ -1366,6 +1395,8 @@ class TileReduce:
             self.col_group,
             self.order,
             self.rotate_chunks,
+            self.load_round,
+            self.npairs_out,
             # Fixed DAGs key on N, requiring one kernel per shape instead of per vec class.
             self.itree.sig if self.itree is not None else None,
         )
@@ -1981,7 +2012,8 @@ class TileReduce:
             if const_expr(self.wide_output):
                 gx, gy = q, npar
             else:
-                gx = mOuts[0].shape[0]
+                # A strided output is its whole storage, so q carries the output count.
+                gx = q if const_expr(self.npairs_out > 0) else mOuts[0].shape[0]
                 gy = Int32(1)
         elif const_expr(self.axis == "row"):
             gx = cute.ceil_div(mIns[0].shape[0], const_expr(self.rows_per_block))
@@ -2276,6 +2308,7 @@ class TileReduce:
                         const_expr(self.gidx_from),
                         const_expr(self.wide_count),
                         shift,
+                        self.load_round,
                     ),
                 )
             accs = (merge_lanes(trait, accs[0], const_expr(self.threads_per_row)),)
@@ -2376,6 +2409,17 @@ class TileReduce:
             part_stride = Int32(1) if const_expr(self.pc) else npar
 
         # Project before the dynamic store branch; binding there is rejected and leaks the trait.
+        if const_expr(self.npairs_out > 0):
+            # Output pairs follow the kept pairs in kdivs/kstrides; limit is the output's
+            # flat storage offset.
+            nk = const_expr(self.npairs_kept)
+            out_base = limit + _decode_offset(
+                unit,
+                kdivs[nk:],
+                kstrides[nk:],
+                const_expr(self.npairs_out),
+                const_expr(self.wide_output),
+            )
         if const_expr(self.final):
             res = tuple(trait.project(a, trait.acc(project_n)) for a in accs)
             if lane == 0 and alive:
