@@ -383,12 +383,19 @@ void ProcessGroupNCCL::timeoutWatchdog() noexcept {
       // Detect a communicator-level async error while the comm is still
       // healthy.
       if (comm_state_ == CommState::NORMAL) {
+        ncclComm_t comm = nullptr;
+        {
+          std::lock_guard<std::mutex> lock(memory_registration_mutex_);
+          comm = nccl_comm_;
+        }
         ncclResult_t asyncErr{};
-        NCCL_CHECK(
-            nccl_api_,
-            nccl_comm_,
-            nccl_api_->commGetAsyncError(nccl_comm_, &asyncErr),
-            "failed to get async error");
+        if (comm != nullptr) {
+          NCCL_CHECK(
+              nccl_api_,
+              comm,
+              nccl_api_->commGetAsyncError(comm, &asyncErr),
+              "failed to get async error");
+        }
         if (asyncErr != ncclSuccess && asyncErr != ncclInProgress) {
           comm_state_ = CommState::ERROR;
           // Detected here rather than through the work queue, so this needs its
@@ -453,16 +460,19 @@ void ProcessGroupNCCL::checkAndAbortIfTimedOutOrError() {
   } else if (comm_state_ == CommState::ERROR) {
     // CleanUpOnly may have already removed the communicator on the watchdog
     // thread, so a later collective cannot query the original NCCL error.
-    TORCH_CHECK(
-        nccl_comm_, "NCCL communicator was aborted after a previous error");
+    ncclComm_t comm = nullptr;
+    {
+      std::lock_guard<std::mutex> lock(memory_registration_mutex_);
+      comm = nccl_comm_;
+    }
+    TORCH_CHECK(comm, "NCCL communicator was aborted after a previous error");
     ncclResult_t asyncErr{};
     NCCL_CHECK(
         nccl_api_,
-        nccl_comm_,
-        nccl_api_->commGetAsyncError(nccl_comm_, &asyncErr),
+        comm,
+        nccl_api_->commGetAsyncError(comm, &asyncErr),
         "failed to get async error");
-    NCCLException ncclException(
-        *nccl_api_, "NCCL Async Error", asyncErr, nccl_comm_);
+    NCCLException ncclException(*nccl_api_, "NCCL Async Error", asyncErr, comm);
     if (options_c10d_->enable_reconfigure) {
       // In reconfigurable mode we never abort the process: revoke the comm so
       // it can be reconfigured and surface the error to the caller.
@@ -532,6 +542,25 @@ void ProcessGroupNCCL::addEphemeralTimeout(
   ephemeral_timeout_active_ += timeout;
 }
 
+void ProcessGroupNCCL::drainWorkBeforeSplit(std::chrono::milliseconds timeout) {
+  TORCH_CHECK_WITH(
+      DistBackendError,
+      !coalescing_batch_,
+      "Cannot split NCCL with an open batch");
+  {
+    std::unique_lock<std::mutex> lock(graph_capture_work_mutex_);
+    TORCH_CHECK_WITH(
+        DistBackendError,
+        graph_capture_work_cv_.wait_for(
+            lock, timeout, [this] { return graph_capture_work_refs_.empty(); }),
+        "Timed out waiting to destroy CUDA graphs using the NCCL parent communicator before splitting");
+  }
+  TORCH_CHECK_WITH(
+      DistBackendError,
+      workq_.waitForPendingWork(timeout),
+      "Timed out draining outstanding NCCL work before split");
+}
+
 void ProcessGroupNCCL::enqueueWork(
     const c10::intrusive_ptr<WorkNCCL>& work,
     cudaStream_t stream) {
@@ -584,6 +613,7 @@ void ProcessGroupNCCL::graphCleanupCallback(void* userData) {
   if (it != comm.graph_capture_work_refs_.end()) {
     comm.retired_graph_work_refs_.emplace_back(std::move(it->second));
     comm.graph_capture_work_refs_.erase(it);
+    comm.graph_capture_work_cv_.notify_all();
   }
 
   // Clean up the cleanup data itself
@@ -689,36 +719,73 @@ void ProcessGroupNCCL::detachMemoryHook() {
   memoryRegistrationHandles_.clear();
 }
 
-void ProcessGroupNCCL::abortCommAndDetachMemory(
+ncclComm_t ProcessGroupNCCL::abandonNcclComm() {
+  ncclComm_t comm = nullptr;
+  {
+    std::lock_guard<std::mutex> lock(memory_registration_mutex_);
+    comm = std::exchange(nccl_comm_, nullptr);
+    memoryRegistrationHandles_.clear();
+  }
+  if (comm) {
+    workq_.pinPendingInputs();
+  }
+  reconfigure_uuid_.store(-1, std::memory_order_release);
+  detachMemoryHook();
+  return comm;
+}
+
+bool ProcessGroupNCCL::abortCommAndDetachMemory(
     std::chrono::milliseconds timeout,
     std::string_view operation,
     bool ignoreErrors) {
-  try {
+  std::lock_guard<std::mutex> revokeLock(revoke_mutex_);
+  ncclComm_t commToAbort = nullptr;
+  {
     std::lock_guard<std::mutex> lock(memory_registration_mutex_);
-    abortCommLocked(timeout);
+    commToAbort = nccl_comm_;
+  }
+  if (commToAbort == nullptr) {
+    return false;
+  }
+  // Retire outside memory_registration_mutex_: waiting for comm borrows to
+  // drain can otherwise deadlock if a borrower allocates/frees CUDA memory
+  // through NCCLCachingAllocatorHook.
+  if (!retireComm(commToAbort)) {
+    TC_LOG(ERROR, this)
+        << "Skipping ncclCommAbort because a communicator borrow did not "
+           "drain before timeout; abandoning communicator to avoid "
+           "use-after-free";
+    abandonNcclComm();
+    return false;
+  }
+  ncclComm_t comm = nullptr;
+  {
+    std::lock_guard<std::mutex> lock(memory_registration_mutex_);
+    comm = std::exchange(nccl_comm_, nullptr);
+    memoryRegistrationHandles_.clear();
+  }
+  reconfigure_uuid_.store(-1, std::memory_order_release);
+  if (comm == nullptr) {
+    detachMemoryHook();
+    return false;
+  }
+  try {
+    waitForNcclCompletion(
+        *nccl_api_,
+        comm,
+        nccl_api_->commAbort(comm),
+        timeout,
+        "NCCL Abort failed");
   } catch (const std::exception& e) {
     detachMemoryHook();
     if (!ignoreErrors) {
       throw;
     }
     TC_LOG(ERROR, this) << operation << ": " << e.what();
-    return;
+    return false;
   }
   detachMemoryHook();
-}
-
-void ProcessGroupNCCL::abortCommLocked(std::chrono::milliseconds timeout) {
-  if (nccl_comm_ == nullptr) {
-    return;
-  }
-  retireComm();
-  auto comm = std::exchange(nccl_comm_, nullptr);
-  waitForNcclCompletion(
-      *nccl_api_,
-      comm,
-      nccl_api_->commAbort(comm),
-      timeout,
-      "NCCL Abort failed");
+  return true;
 }
 
 void ProcessGroupNCCL::registerAddressLocked(void* addr, size_t len) {
@@ -925,8 +992,11 @@ constexpr const char* kUninitializedCommError =
 } // namespace
 
 void ProcessGroupNCCL::registerMemPool(at::cuda::MemPool* pool, bool symm) {
-  if (nccl_comm_ == nullptr) {
-    C10_THROW_ERROR(DistBackendError, kUninitializedCommError);
+  {
+    std::lock_guard<std::mutex> lock(memory_registration_mutex_);
+    if (nccl_comm_ == nullptr) {
+      C10_THROW_ERROR(DistBackendError, kUninitializedCommError);
+    }
   }
   TORCH_CHECK(
       pool->device() == device_.index(),
@@ -976,6 +1046,9 @@ void ProcessGroupNCCL::registerMemPool(at::cuda::MemPool* pool, bool symm) {
     void* addr = reinterpret_cast<void*>(segment.address);
     {
       std::lock_guard<std::mutex> lock(memory_registration_mutex_);
+      if (nccl_comm_ == nullptr) {
+        C10_THROW_ERROR(DistBackendError, kUninitializedCommError);
+      }
       // The allocator hook normally registered this segment already; only the
       // ones it could not reach (allocated while the comm was down, or
       // deregistered by an earlier deregisterMemPool) are left to do here.
@@ -1012,11 +1085,11 @@ void ProcessGroupNCCL::registerMemPool(at::cuda::MemPool* pool, bool symm) {
 }
 
 void ProcessGroupNCCL::deregisterMemPool(at::cuda::MemPool* pool) {
-  if (nccl_comm_ == nullptr) {
-    C10_THROW_ERROR(DistBackendError, kUninitializedCommError);
-  }
   {
     std::lock_guard<std::mutex> lock(memory_registration_mutex_);
+    if (nccl_comm_ == nullptr) {
+      C10_THROW_ERROR(DistBackendError, kUninitializedCommError);
+    }
     TORCH_CHECK(
         registeredMemPools_.erase(pool->id()) == 1,
         "Trying to unregister not previously registered pool");

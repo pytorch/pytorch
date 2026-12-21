@@ -16,6 +16,7 @@
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
+#include <functional>
 #include <list>
 #include <map>
 #include <memory>
@@ -68,27 +69,31 @@ TORCH_API void waitForNcclCompletion(
     std::chrono::milliseconds timeout,
     std::string_view operation);
 
-// Aborts comm and logs, rather than throws, on failure.
-TORCH_API void abortCommIgnoringErrors(
+// Aborts comm and logs, rather than throws, on failure. Returns whether the
+// abort completed.
+TORCH_API bool abortCommIgnoringErrors(
     NcclApi& nccl_api,
     ncclComm_t comm,
     std::chrono::milliseconds timeout,
     std::string_view operation);
 
+// If an issued split, shrink or grow fails, calls abort_parent(). If that
+// returns false, NCCL may still write child_comm, so it is kept until exit.
 TORCH_API void waitForNcclChildComm(
     NcclApi& nccl_api,
     ncclComm_t parent_comm,
-    ncclComm_t* child_comm,
+    const std::shared_ptr<ncclComm_t>& child_comm,
     ncclResult_t status,
     bool expect_child,
     std::chrono::milliseconds timeout,
-    std::string_view operation);
+    std::string_view operation,
+    const std::function<bool()>& abort_parent);
 
 // A coalescing window's batch result; defined in ProcessGroupNCCLBackend.cpp.
 struct CoalescedBatchResult;
 
 // Custom exception class for better error handling
-class NCCLException : public std::exception {
+class TORCH_API NCCLException : public std::exception {
  public:
   NCCLException(
       NcclApi& api,
@@ -156,6 +161,9 @@ class TORCH_API ProcessGroupNCCL : public ::c10d::Backend {
     return std::string(kBackendName);
   }
   c10::intrusive_ptr<::c10d::Backend::Options> getBackendOptions() override;
+
+  // Callers must serialize this with collective submission and graph replay.
+  void drainWorkBeforeSplit(std::chrono::milliseconds timeout);
 
   c10::intrusive_ptr<::c10d::Work> broadcast(
       std::vector<at::Tensor>& tensors,
@@ -418,7 +426,7 @@ class TORCH_API ProcessGroupNCCL : public ::c10d::Backend {
   // a user-initiated abort()/shutdown() must be survivable, matching
   // ::c10d::ProcessGroupNCCL::abort(). Callers that are handling a
   // watchdog-detected timeout or async error use handleWatchdogFailure().
-  void abortNcclComm();
+  bool abortNcclComm();
   // Applies the cleanup/process-teardown action selected by
   // TORCH_NCCL_ASYNC_ERROR_HANDLING. Reconfigurable communicators are revoked
   // instead, independent of the selected mode.
@@ -657,24 +665,29 @@ class TORCH_API ProcessGroupNCCL : public ::c10d::Backend {
   // Drops every registration and window. Without a communicator (after an
   // abort), it makes no NCCL calls.
   void detachMemoryHook();
-  // Aborts nccl_comm_, then drops every registration and window.
-  void abortCommAndDetachMemory(
+  // Clears nccl_comm_, resets reconfigure_uuid_, and detaches memory hooks
+  // without calling NCCL teardown on an abandoned communicator. Returns the
+  // previous nccl_comm_ (if any) so callers can retire it after detaching.
+  ncclComm_t abandonNcclComm();
+  // Retires nccl_comm_, aborts it (or abandons it on borrow drain timeout),
+  // then drops every registration and window. Returns true iff commAbort
+  // completed without throwing.
+  bool abortCommAndDetachMemory(
       std::chrono::milliseconds timeout,
       std::string_view operation,
       bool ignoreErrors);
-  // Clears nccl_comm_ before aborting it. Caller holds
-  // memory_registration_mutex_.
-  void abortCommLocked(std::chrono::milliseconds timeout);
 
   // Publish/retire nccl_comm_ to the symmetric-memory registry via the NCCL
   // comm-registration hook (NCCLCommRegistrationHook.hpp), so this class does
   // not depend on the symm_mem DevCommManager header. Fired from
   // initNcclResources() and the comm-teardown paths, respectively.
   void publishComm();
-  void retireComm();
+  bool retireComm();
+  bool retireComm(ncclComm_t comm);
 
   // Member variables (port of TorchCommNCCL).
   ncclComm_t nccl_comm_{};
+  bool comm_nonblocking_{false};
   at::Device device_;
   int comm_size_{};
   // NOTE: the rank is stored in the inherited c10d::Backend::rank_ (set in the
@@ -723,7 +736,7 @@ class TORCH_API ProcessGroupNCCL : public ::c10d::Backend {
   // Identifies the current communicator generation in the reconfigure regime;
   // -1 until the first reconfigure(). Baked into the reconfigure handle so
   // peers can detect membership of the same generation.
-  int64_t reconfigure_uuid_{-1};
+  std::atomic<int64_t> reconfigure_uuid_{-1};
   // Keeps handles unique when rank and uuid collide, e.g. a fresh process and
   // a rank that lost its communicator both advertising uuid -1.
   const uint64_t reconfigure_instance_id_{
@@ -745,11 +758,12 @@ class TORCH_API ProcessGroupNCCL : public ::c10d::Backend {
   // ensureSegmentWindow for a known registration; caller must hold
   // memory_registration_mutex_.
   ncclResult_t ensureSymmetricWindow(RegistrationMap::iterator it);
-  // Guards memoryRegistrationHandles_ and registeredMemPools_:
+  // Guards nccl_comm_, memoryRegistrationHandles_, and registeredMemPools_:
   // register/deregister_address run on allocator threads while window ops look
-  // segments up on the main thread. Aborting nccl_comm_ holds it too, so
-  // registration does not call NCCL on a communicator that is being aborted.
-  std::mutex memory_registration_mutex_;
+  // segments up on the main thread. Teardown clears nccl_comm_ under this lock
+  // before destroying or aborting it, so registration does not call NCCL on a
+  // communicator that is being torn down.
+  mutable std::mutex memory_registration_mutex_;
   // MemPools passed to registerMemPool -> whether any registration asked for
   // symm. deregisterMemPool uses it to reject a pool that was never registered
   // (stock does the same via its global ncclCommMemPoolMap); register_address
@@ -787,6 +801,7 @@ class TORCH_API ProcessGroupNCCL : public ::c10d::Backend {
   std::list<std::vector<std::shared_ptr<WorkNCCL::State>>>
       retired_graph_work_refs_;
   std::mutex graph_capture_work_mutex_;
+  std::condition_variable graph_capture_work_cv_;
 
   struct GraphCleanupData {
     ProcessGroupNCCL* comm;
