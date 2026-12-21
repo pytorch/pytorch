@@ -9317,6 +9317,22 @@ class TestNNDeviceType(NNTestCase):
                                  [1, 0, 0, 0, 0]], device=device)
         self.assertEqual(t, expected)
 
+        for dtype in (torch.bool, torch.uint8, torch.float32):
+            t = torch.nn.functional.one_hot(
+                torch.tensor([3, 4, 1, 0], device=device), 5, dtype=dtype
+            )
+            expected = torch.tensor(
+                [
+                    [0, 0, 0, 1, 0],
+                    [0, 0, 0, 0, 1],
+                    [0, 1, 0, 0, 0],
+                    [1, 0, 0, 0, 0],
+                ],
+                device=device,
+                dtype=dtype,
+            )
+            self.assertEqual(t, expected)
+
         t = torch.nn.functional.one_hot(torch.tensor([3, 4, 1, 0], device=device), -1)
         expected = torch.tensor([[0, 0, 0, 1, 0],
                                  [0, 0, 0, 0, 1],
@@ -9344,6 +9360,14 @@ class TestNNDeviceType(NNTestCase):
 
         t = torch.nn.functional.one_hot(torch.empty([4, 0], dtype=torch.long, device=device), 100)
         expected = torch.empty([4, 0, 100], dtype=torch.long)
+        self.assertEqual(t, expected)
+
+        t = torch.nn.functional.one_hot(
+            torch.empty([4, 0], dtype=torch.long, device=device),
+            100,
+            dtype=torch.float32,
+        )
+        expected = torch.empty([4, 0, 100], dtype=torch.float32, device=device)
         self.assertEqual(t, expected)
 
         with self.assertRaises(RuntimeError):

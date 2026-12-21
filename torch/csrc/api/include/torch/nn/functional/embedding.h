@@ -8,6 +8,13 @@ inline Tensor one_hot(const Tensor& tensor, int64_t num_classes = -1) {
   return torch::one_hot(tensor, num_classes);
 }
 
+inline Tensor one_hot(
+    const Tensor& tensor,
+    int64_t num_classes,
+    ScalarType dtype) {
+  return torch::one_hot(tensor, num_classes, dtype);
+}
+
 #ifndef DOXYGEN_SHOULD_SKIP_THIS
 namespace detail {
 inline void _no_grad_embedding_renorm_(

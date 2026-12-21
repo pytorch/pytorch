@@ -547,7 +547,12 @@ def gen_nn_functional(fm: FileManager) -> None:
                 )
             ],
             "one_hot": [
-                defs("one_hot", ["tensor: Tensor", "num_classes: int = ..."], "Tensor")
+                defs("one_hot", ["tensor: Tensor", "num_classes: int = ..."], "Tensor"),
+                defs(
+                    "one_hot",
+                    ["tensor: Tensor", "num_classes: int", "*", "dtype: _dtype"],
+                    "Tensor",
+                ),
             ],
             "scaled_dot_product_attention": [
                 defs(

@@ -15572,6 +15572,15 @@ def ___make_guard_fn():
         self.assertEqual(counter.frame_count, 2)
         self.assertEqual(counter.op_count, 2)
 
+    def test_one_hot_dtype(self):
+        def fn(x):
+            return torch.nn.functional.one_hot(x, 4, dtype=torch.float32)
+
+        inp = torch.arange(20) % 4
+        self.assertEqual(
+            torch.compile(fn, backend="eager", fullgraph=True)(inp), fn(inp)
+        )
+
     def test_jacfwd_one_hot_dynamic_compile(self):
         import torch.nn.functional as F
 

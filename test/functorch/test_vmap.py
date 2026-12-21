@@ -3421,10 +3421,11 @@ class TestVmapOperators(Namespace.TestVmapBase):
             (torch.randint(0, 3, [2, 3, 4]), 4),
         ]
         for args in sample_inputs:
-            for loop_out, batched_out in get_fallback_and_vmap_exhaustive(
-                F.one_hot, args, {}
-            ):
-                self.assertEqual(loop_out, batched_out)
+            for kwargs in ({}, {"dtype": torch.float32}):
+                for loop_out, batched_out in get_fallback_and_vmap_exhaustive(
+                    F.one_hot, args, kwargs
+                ):
+                    self.assertEqual(loop_out, batched_out)
 
     def test_conj_bit(self):
         x = torch.tensor([1 + 1j, 2 + 1j])

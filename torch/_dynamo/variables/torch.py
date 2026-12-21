@@ -2457,9 +2457,8 @@ class TorchInGraphFunctionVariable(BaseTorchVariable):
             *args: VariableTracker,
             **kwargs: VariableTracker,
         ) -> None:
-            if len(args) + len(kwargs) == 1 or (
-                len(args) == 2 and args[1].is_constant_match(-1)
-            ):
+            num_classes = args[1] if len(args) > 1 else kwargs.get("num_classes")
+            if num_classes is None or num_classes.is_constant_match(-1):
                 unimplemented(
                     gb_type="Attempted to use `torch.nn.functional.one_hot` with data-dependent output shape",
                     context=f"args={args}, kwargs={kwargs}",

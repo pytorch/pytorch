@@ -6156,6 +6156,11 @@
   variants: function
   tags: dynamic_output_shape
 
+- func: one_hot.dtype(Tensor self, int num_classes, *, ScalarType dtype) -> Tensor
+  python_module: nn
+  variants: function
+  tags: dynamic_output_shape
+
 - func: flip(Tensor self, int[] dims) -> Tensor
   variants: function, method
   dispatch:
