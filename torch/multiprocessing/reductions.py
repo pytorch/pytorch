@@ -155,7 +155,7 @@ def rebuild_meta_tensor(
     return t
 
 
-def rebuild_cuda_tensor(
+def _rebuild_device_tensor(
     tensor_cls,
     tensor_size,
     tensor_stride,
@@ -179,8 +179,12 @@ def rebuild_cuda_tensor(
         cache_key = (storage_device, storage_handle, storage_offset_bytes)
         storage = storage_from_cache(storage_cls, cache_key)
         if storage is None:
-            torch.cuda._lazy_init()
-            storage = storage_cls._new_shared_cuda(
+            # _new_shared_device does not trigger device lazy init, and this may
+            # be the consumer's first device use. torch._C._accelerator_init
+            # initializes the accelerator if it supports _lazy_init, and is a
+            # no-op otherwise.
+            torch._C._accelerator_init()
+            storage = storage_cls._new_shared_device(
                 storage_device,
                 storage_handle,
                 storage_size_bytes,
@@ -218,6 +222,11 @@ def rebuild_cuda_tensor(
         t.requires_grad = requires_grad
 
     return t
+
+
+# Pickled by name and monkey-patched by downstream libraries (e.g. SGLang); keep it.
+def rebuild_cuda_tensor(*args, **kwargs):
+    return _rebuild_device_tensor(*args, **kwargs)
 
 
 def reduce_tensor(tensor):
@@ -340,7 +349,21 @@ def reduce_tensor(tensor):
 
     storage = tensor._typed_storage()
 
-    if storage._untyped_storage.device.type == "cuda":
+    device_type = storage._untyped_storage.device.type
+    if device_type == "meta":
+        return (
+            rebuild_meta_tensor,
+            (
+                type(tensor),
+                tensor.size(),
+                tensor.stride(),
+                tensor.storage_offset(),
+                tensor.dtype,
+                tensor.untyped_storage().size(),
+                tensor.requires_grad,
+            ),
+        )
+    elif device_type != "cpu":
         (
             device,
             handle,
@@ -350,7 +373,7 @@ def reduce_tensor(tensor):
             ref_counter_offset,
             event_handle,
             event_sync_required,
-        ) = storage._share_cuda_()
+        ) = storage._share_device_()
         tensor_offset = tensor.storage_offset()
         shared_cache[handle] = StorageWeakRef(storage)
         # _backward_hooks purposely omitted here, see
@@ -365,27 +388,14 @@ def reduce_tensor(tensor):
                 type(storage),
                 tensor.dtype,
                 device,
-                handle,  # identifier which CUDA allocation is the storage in.
+                handle,  # identifier which device allocation is the storage in.
                 storage_size_bytes,  # size(in bytes) of the storage
-                storage_offset_bytes,  # offset(in bytes) of the storage in the CUDA allocation
+                storage_offset_bytes,  # offset(in bytes) of the storage in the device allocation
                 tensor.requires_grad,
                 ref_counter_handle,
                 ref_counter_offset,
                 event_handle,
                 event_sync_required,
-            ),
-        )
-    elif storage._untyped_storage.device.type == "meta":
-        return (
-            rebuild_meta_tensor,
-            (
-                type(tensor),
-                tensor.size(),
-                tensor.stride(),
-                tensor.storage_offset(),
-                tensor.dtype,
-                tensor.untyped_storage().size(),
-                tensor.requires_grad,
             ),
         )
 
@@ -592,13 +602,14 @@ def reduce_typed_storage_child(storage):
 def reduce_storage(storage):
     from . import get_sharing_strategy
 
-    if storage.is_cuda:
-        raise RuntimeError(
-            "Cannot pickle CUDA storage; try pickling a CUDA tensor instead"
-        )
-    elif storage.device.type == "meta":
+    device_type = storage.device.type
+    if device_type == "meta":
         raise RuntimeError(
             "Cannot pickle meta storage; try pickling a meta tensor instead"
+        )
+    elif device_type != "cpu":
+        raise RuntimeError(
+            f"Cannot pickle {device_type} storage; try pickling a {device_type} tensor instead"
         )
     elif get_sharing_strategy() == "file_system":
         metadata = storage._share_filename_cpu_()
