@@ -580,6 +580,8 @@ class DeterministicTest(TestCase):
         for case, fn in (
             ("0d_sum", lambda x: x.sum()),
             ("keepdim_amax", lambda x: x.abs().amax(dim=(0, 1), keepdim=True)),
+            ("keepdim_var", lambda x: x.var(dim=None, keepdim=True)),
+            ("1d_softmax", lambda x: torch.softmax(x.reshape(-1), dim=0)),
         ):
             with self.subTest(case=case):
                 torch._dynamo.reset()

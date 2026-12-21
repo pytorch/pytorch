@@ -1692,6 +1692,10 @@ class Reduction(Loops):
     ) -> tuple[ReductionHint, _IntLike]:
         """
         Choose the reduction hint and split count from shape and input stride information.
+
+        `is_full_reduction`: True when every input dim was reduced (e.g. `keepdim=True`
+        over all dims), so `config.batch_invariant` still allows split reductions even
+        though `ranges` contains unit dims.
         """
         # Use optimization_hint when all unbacked symbols have explicit hints,
         # otherwise fall back conservatively.
@@ -1709,6 +1713,9 @@ class Reduction(Loops):
         # Under batch_invariant, reductions with output dims must not split or go
         # cooperative, because both depend on numel_hint. Full reductions (0-D, or
         # keepdim=True over all dims) have no batch dim and keep split reductions.
+        # TODO: compute a reduction_numel-only split factor (and pin
+        # _multilayer_second_step_hint) so narrow-output outer reductions and
+        # small-B large-R reductions can split without breaking batch invariance.
         # TODO: scan splits still depend on numel_hint under batch_invariant;
         # making scans batch-invariant requires a non-split scan path.
         keep_unsplit_for_batch_invariance = (
@@ -2003,7 +2010,8 @@ class Reduction(Loops):
     ) -> TensorBox:
         """
         Create a reduction node. May split the reduction to multiple layers to expose
-        more parallelism.
+        more parallelism. `is_full_reduction` marks keepdim reductions over every input
+        dim so `config.batch_invariant` keeps split reductions.
         """
         reduction_numel = V.graph.sizevars.simplify(sympy_product(reduction_ranges))
 
@@ -3172,6 +3180,8 @@ class OnlineSoftmaxReduction(MultiOutputReduction):
         num_output: int,
         reduction_hint: ReductionHint = ReductionHint.DEFAULT,
         input_node: IRNode | None = None,
+        *,
+        is_full_reduction: bool = False,
     ) -> Sequence[TensorBox]:
         reduction_numel = V.graph.sizevars.simplify(sympy_product(reduction_ranges))
         hint, split = Reduction.num_splits(
@@ -3184,6 +3194,7 @@ class OnlineSoftmaxReduction(MultiOutputReduction):
             reduction_type="online_softmax_reduce",
             reduction_numel=reduction_numel,
             input_node=input_node,
+            is_full_reduction=is_full_reduction,
         )
         if reduction_hint == ReductionHint.DEFAULT:
             reduction_hint = hint
@@ -3352,6 +3363,7 @@ class WelfordReduction(MultiOutputReduction):
         reduction_hint: ReductionHint = ReductionHint.DEFAULT,
         *,
         allow_split: bool = True,
+        is_full_reduction: bool = False,
     ) -> Sequence[TensorBox]:
         if reduction_type not in ("welford_reduce", "welford_combine"):
             raise AssertionError(
@@ -3431,6 +3443,7 @@ class WelfordReduction(MultiOutputReduction):
             reduction_ranges,
             reduction_type=reduction_type,
             reduction_numel=reduction_numel,
+            is_full_reduction=is_full_reduction,
         )
         # intermediate reduction in split can contain complex indexing,
         # and num_splits will fail to correctly set the hint

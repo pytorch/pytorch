@@ -7975,6 +7975,7 @@ def _make_reduction_inner(
         inner_fn=loader,
         ranges=new_size,
         reduction_ranges=reduced_sizes,
+        is_full_reduction=not kept_sizes,
     )
 
 
@@ -7992,7 +7993,6 @@ def make_reduction(
         # and https://github.com/pytorch/pytorch/issues/184893
         if reduction_type in ("argmax", "argmin") and x.get_dtype() == torch.bool:
             x = to_dtype(x, torch.int32)
-        is_full_reduction = len(_validate_reduction_axis(x, axis)) == len(x.get_size())
         kwargs = _make_reduction_inner(
             x,
             axis=axis,
@@ -8005,7 +8005,6 @@ def make_reduction(
             reduction_type=reduction_type,
             input_node=x,
             strict_reduction=strict_reduction,
-            is_full_reduction=is_full_reduction,
             **kwargs,
         )
         if isinstance(
@@ -8030,6 +8029,7 @@ def make_arg_with_value_reduction(
             override_return_dtype=x.get_dtype(),
             reduction_type=reduction_type,
         )
+        kwargs.pop("is_full_reduction", None)
         return ir.ArgReduction.create(
             reduction_type=reduction_type, input_node=x, **kwargs
         )
