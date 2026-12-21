@@ -2495,7 +2495,7 @@ class CppWrapperCpu(PythonWrapperCodegen):
 
         name = node.get_name()
         in_vars: dict[str, str] = {}
-        for i, inp in enumerate(node.inputs):
+        for i, inp in enumerate(node.scalar_inputs):
             in_var = f"{name}_in_{i}"
             self.codegen_tensor_item(inp.get_dtype(), inp.codegen_reference(), in_var)
             in_vars[inp.get_name()] = in_var

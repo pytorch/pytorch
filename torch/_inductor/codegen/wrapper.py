@@ -4934,7 +4934,9 @@ class PythonWrapperCodegen(CodeGen):
         )
 
         name = node.get_name()
-        in_refs = {inp.get_name(): inp.codegen_reference() for inp in node.inputs}
+        in_refs = {
+            inp.get_name(): inp.codegen_reference() for inp in node.scalar_inputs
+        }
 
         def render_const(val: Any, dtype: torch.dtype) -> str:
             if dtype == torch.bool:

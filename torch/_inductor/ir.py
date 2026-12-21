@@ -10586,6 +10586,7 @@ class HostScalar(ExternKernel):
             FixedLayout(torch.device("cpu"), dtype, size=[]),
             unwrapped_inputs,
         )
+        self.scalar_inputs: list[IRNode] = unwrapped_inputs
         self.expr = expr
         self.free_symbols = free_symbols
 
