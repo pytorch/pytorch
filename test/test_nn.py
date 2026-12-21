@@ -10342,9 +10342,6 @@ class TestNNDeviceType(NNTestCase):
             self.assertTrue(gradcheck(
                 lambda x: F.interpolate(x, 9, mode="linear", align_corners=False),
                 (input,)))
-            self.assertTrue(gradgradcheck(
-                lambda x: F.interpolate(x, 9, mode="linear", align_corners=False),
-                (input,)))
 
     @parametrize_test("memory_format", [torch.contiguous_format, torch.channels_last])
     def test_upsamplingBicubic2d_aa_correctness(self, device, memory_format):

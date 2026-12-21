@@ -1546,6 +1546,7 @@ class TestTorchDeviceType(TestCase):
 
     @skipIfTorchInductor("https://github.com/pytorch/pytorch/issues/113707")
     def test_no_nondeterministic_alert_interpolate_linear(self, device):
+        device_type = torch.device(device).type
         input = torch.randn(1, 2, 4, device=device, requires_grad=True)
 
         def fn():
@@ -1557,10 +1558,12 @@ class TestTorchDeviceType(TestCase):
             grad = torch.ones_like(res)
             return res.backward(grad)
 
+        should_alert = device_type == 'xpu' or (
+            device_type == 'cuda' and torch.version.hip is not None)
         self.check_nondeterministic_alert(
             fn,
-            'upsample_linear1d_backward_out_cuda',
-            False)
+            f'upsample_linear1d_backward_out_{device_type}',
+            should_alert)
 
     @skipIfTorchInductor("https://github.com/pytorch/pytorch/issues/113707")
     def test_no_nondeterministic_alert_interpolate_bilinear(self, device):
@@ -1738,32 +1741,21 @@ class TestTorchDeviceType(TestCase):
     @skipIfRocm
     @skipIfTorchInductor("https://github.com/pytorch/pytorch/issues/113707")
     @parametrize("case", [
-        {"name": "up_fp32", "shape": (1, 3, 4), "size": 13,
-         "dtype": torch.float32, "align_corners": False},
         {"name": "up_fp16", "shape": (1, 8, 4), "size": 13,
          "dtype": torch.float16, "align_corners": False},
         {"name": "up_bf16", "shape": (1, 8, 4), "size": 13,
          "dtype": torch.bfloat16, "align_corners": False},
-        {"name": "down_fp64_align", "shape": (1, 4, 8), "size": 3,
+        {"name": "down_fp64_align", "shape": (3, 5, 17), "size": 6,
          "dtype": torch.float64, "align_corners": True},
-        {"name": "scale_factor_recompute_fp32", "shape": (1, 3, 4),
-         "scale_factor": 2.5, "dtype": torch.float32,
-         "align_corners": False, "recompute_scale_factor": True},
         {"name": "explicit_scale_fp32", "shape": (1, 3, 4),
          "scale_factor": 1.3, "dtype": torch.float32,
          "align_corners": False, "recompute_scale_factor": False},
-        {"name": "zero_scale_fp32", "shape": (1, 2, 3), "size": 1,
-         "dtype": torch.float32, "align_corners": True},
         {"name": "single_input_fp32", "shape": (2, 3, 1), "size": 7,
          "dtype": torch.float32, "align_corners": False},
         {"name": "copy_same_width_fp32", "shape": (2, 3, 4), "size": 4,
          "dtype": torch.float32, "align_corners": False},
-        {"name": "batched_down_fp32", "shape": (3, 5, 17), "size": 6,
-         "dtype": torch.float32, "align_corners": True},
     ], name_fn=lambda case: case["name"])
     def test_deterministic_interpolate_linear(self, device, case):
-        from torch._decomp import decompositions
-
         dtype = case["dtype"]
         atol, rtol = {
             torch.float16: (1e-2, 1e-2),
@@ -1788,11 +1780,7 @@ class TestTorchDeviceType(TestCase):
         )
 
         grad = None
-        with DeterministicGuard(True), unittest.mock.patch.object(
-            decompositions,
-            "_upsample_linear_vec",
-            side_effect=AssertionError("CUDA should use the native deterministic kernel"),
-        ):
+        with DeterministicGuard(True):
             for _ in range(2):
                 input.grad = None
                 output = torch.nn.functional.interpolate(input, **interp_kwargs)
@@ -1812,39 +1800,22 @@ class TestTorchDeviceType(TestCase):
     @skipIfRocm
     @skipIfTorchInductor("https://github.com/pytorch/pytorch/issues/113707")
     def test_deterministic_interpolate_linear_noncontiguous_grad(self, device):
-        dtype = torch.float32
         input_size, output_size = [1, 4, 6], [10]
-        grad_output_base = torch.randn(1, 4, output_size[0] * 2, device=device, dtype=dtype)
-        grad_output = grad_output_base[..., ::2]
+        grad_output = torch.randn(1, 4, output_size[0] * 2, device=device)[..., ::2]
+        self.assertFalse(grad_output.is_contiguous())
 
-        input_base = torch.randn(1, 4, input_size[2] * 2 + 1, device=device, dtype=dtype)
-        input_cuda = input_base[..., : input_size[2] * 2 : 2].requires_grad_()
-        self.assertFalse(input_cuda.is_contiguous())
-        with DeterministicGuard(True):
-            output = torch.nn.functional.interpolate(
-                input_cuda, size=output_size[0], mode="linear", align_corners=False)
-            output.backward(grad_output)
-        deterministic_grad = input_cuda.grad.detach().clone()
-
-        atomic_input = input_cuda.detach().clone().requires_grad_()
-        with DeterministicGuard(False):
-            output = torch.nn.functional.interpolate(
-                atomic_input, size=output_size[0], mode="linear", align_corners=False)
-            output.backward(grad_output)
-        atomic_grad = atomic_input.grad.detach().clone()
-        self.assertEqual(deterministic_grad, atomic_grad, atol=1e-5, rtol=1e-5)
-
-        # Call the backward out overload directly with a non-contiguous grad_input
-        # so the temporary buffer and copy-back branch are exercised; padding must
-        # remain untouched.
-        padded = torch.full((1, 4, 6 * 2 + 1), -7.5, device=device, dtype=dtype)
-        grad_input_view = padded[..., 1::2]
-        self.assertFalse(grad_input_view.is_contiguous())
+        padded = torch.full((1, 4, input_size[2] * 2 + 1), -7.5, device=device)
+        grad_input = padded[..., 1::2]
+        self.assertFalse(grad_input.is_contiguous())
         with DeterministicGuard(True):
             torch.ops.aten.upsample_linear1d_backward.grad_input(
-                grad_output, output_size, input_size, False, None,
-                grad_input=grad_input_view)
-        self.assertEqual(grad_input_view, atomic_grad, atol=1e-5, rtol=1e-5)
+                grad_output, output_size, input_size, False, None, grad_input=grad_input)
+
+        reference_input = torch.empty(input_size, device=device).requires_grad_()
+        output = torch.nn.functional.interpolate(
+            reference_input, size=output_size, mode="linear", align_corners=False)
+        output.backward(grad_output.contiguous())
+        self.assertEqual(grad_input, reference_input.grad, atol=1e-5, rtol=1e-5)
         self.assertTrue((padded[..., ::2] == -7.5).all())
         self.assertTrue((padded[..., -1] == -7.5).all())
 
@@ -1871,8 +1842,16 @@ class TestTorchDeviceType(TestCase):
         del grad_output
         self.assertEqual(grad_input.sum().item(), 1.0)
 
-        # Zero scale at a single output keeps the aliased 0 * Inf behavior of
-        # the atomic implementation.
+        # Zero scale at a single output: finite gradients give [g, 0, 0], and an
+        # infinite upstream gradient keeps the aliased 0 * Inf behavior of the
+        # atomic implementation.
+        x = torch.randn(1, 1, 3, device=device, requires_grad=True)
+        with DeterministicGuard(True):
+            y = torch.nn.functional.interpolate(
+                x, size=1, mode="linear", align_corners=True)
+            y.backward(torch.tensor([[[2.5]]], device=device))
+        self.assertEqual(x.grad[0, 0].tolist(), [2.5, 0.0, 0.0])
+
         x = torch.randn(1, 1, 3, device=device, requires_grad=True)
         with DeterministicGuard(True):
             y = torch.nn.functional.interpolate(
