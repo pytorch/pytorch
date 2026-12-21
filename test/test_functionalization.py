@@ -2348,6 +2348,158 @@ def forward(self, x_1):
         )(x)
         self.assertEqual(fx_g_cpp.code.strip(), fx_g.code.strip())
 
+    def test_proxy_only_decomposition_registry(self):
+        import functools
+        import gc
+
+        from torch._decomp import (
+            decomposition_table,
+            get_decompositions,
+            register_decomposition,
+            remove_decompositions,
+        )
+        from torch._decomp.decompositions_for_rng import rng_decompositions
+        from torch._export.utils import _get_decomp_for_cia
+        from torch._higher_order_ops.flex_gemm import (
+            flex_gemm_body_decomposition_table,
+            FLEX_GEMM_FAST_MATH_DECOMPOSITIONS,
+        )
+        from torch._inductor.decomposition import (
+            decompositions as inductor_decomps,
+            fast_random_decomps,
+        )
+        from torch._subclasses.functional_tensor import (
+            _is_proxy_only_decomp,
+            _mark_proxy_only_decomp,
+            _PROXY_ONLY_DECOMP_IDS,
+        )
+
+        # Built-in decompositions across core ATen, RNG, Inductor, flex_gemm,
+        # and export CIA partials are classified as proxy-only.
+        quack_opts = {"backend": "QUACK", "fast_math": True}
+        flex_builtin_table = flex_gemm_body_decomposition_table(
+            quack_opts, inductor_decomps
+        )
+        for op, fn in (
+            (
+                torch.ops.aten.silu.default,
+                decomposition_table[torch.ops.aten.silu.default],
+            ),
+            (
+                torch.ops.aten.detach.default,
+                torch._decomp.decompositions.nop_decomposition,
+            ),
+            (
+                torch.ops.aten.rand.default,
+                rng_decompositions[torch.ops.aten.rand.default],
+            ),
+            (
+                torch.ops.aten.native_layer_norm.default,
+                inductor_decomps[torch.ops.aten.native_layer_norm.default],
+            ),
+            (
+                torch.ops.aten.randn_like.default,
+                fast_random_decomps()[torch.ops.aten.randn_like.default],
+            ),
+            (
+                torch.ops.aten.sigmoid.default,
+                FLEX_GEMM_FAST_MATH_DECOMPOSITIONS[torch.ops.aten.sigmoid.default],
+            ),
+            (
+                torch.ops.aten.gelu.default,
+                flex_builtin_table[torch.ops.aten.gelu.default],
+            ),
+            (
+                torch.ops.aten.linear.default,
+                _get_decomp_for_cia(torch.ops.aten.linear.default),
+            ),
+        ):
+            self.assertTrue(_is_proxy_only_decomp(op, fn))
+
+        # Unmodified ATen CompositeImplicitAutograd Python kernels are also
+        # treated as proxy-only without mutating the kernel object.
+        cia_key = torch._C.DispatchKey.CompositeImplicitAutograd
+        cia_op = torch.ops.aten.matmul.default
+        cia_kernel = cia_op.py_kernels[cia_key]
+        self.assertTrue(_is_proxy_only_decomp(cia_op, cia_kernel))
+        self.assertFalse(
+            _is_proxy_only_decomp(torch.ops.aten.linear.default, cia_kernel)
+        )
+
+        # flex_gemm gelu wrapping a custom user fallback must NOT be proxy-only.
+        def custom_gelu(x, approximate="none"):
+            return x
+
+        flex_custom_table = flex_gemm_body_decomposition_table(
+            quack_opts, {torch.ops.aten.gelu.default: custom_gelu}
+        )
+        self.assertFalse(
+            _is_proxy_only_decomp(
+                torch.ops.aten.gelu.default,
+                flex_custom_table[torch.ops.aten.gelu.default],
+            )
+        )
+
+        # User @register_decomposition (both custom dict and global registry +
+        # get_decompositions) must NOT be classified as proxy-only.
+        custom_registry = {}
+
+        @register_decomposition(torch.ops.aten.neg.default, registry=custom_registry)
+        def user_neg(x):
+            return -x
+
+        self.assertFalse(
+            _is_proxy_only_decomp(
+                torch.ops.aten.neg.default, custom_registry[torch.ops.aten.neg.default]
+            )
+        )
+
+        @torch.library.custom_op("test_proxy_only_reg::global_op", mutates_args=())
+        def global_op_fn(x: torch.Tensor) -> torch.Tensor:
+            return -x
+
+        @global_op_fn.register_fake
+        def _(x: torch.Tensor) -> torch.Tensor:
+            return torch.empty_like(x)
+
+        global_op = torch.ops.test_proxy_only_reg.global_op.default
+        try:
+
+            @register_decomposition(global_op)
+            def global_op_decomp(x):
+                return -x
+
+            user_global_table = get_decompositions([global_op])
+            self.assertFalse(
+                _is_proxy_only_decomp(global_op, user_global_table[global_op])
+            )
+        finally:
+            remove_decompositions(decomposition_table, [global_op])
+
+        # User functools.wraps and functools.partial wrappers around a built-in
+        # decomposition must NOT inherit proxy-only status.
+        orig_silu = decomposition_table[torch.ops.aten.silu.default]
+
+        @functools.wraps(orig_silu)
+        def wrapped_silu(x):
+            return orig_silu(x)
+
+        partial_silu = functools.partial(orig_silu)
+        self.assertFalse(
+            _is_proxy_only_decomp(torch.ops.aten.silu.default, wrapped_silu)
+        )
+        self.assertFalse(
+            _is_proxy_only_decomp(torch.ops.aten.silu.default, partial_silu)
+        )
+
+        # weakref.finalize cleans up ephemeral callables on GC.
+        ephemeral = functools.partial(lambda x, y: x + y, y=1)
+        ephemeral_id = id(_mark_proxy_only_decomp(ephemeral))
+        self.assertIn(ephemeral_id, _PROXY_ONLY_DECOMP_IDS)
+        del ephemeral
+        gc.collect()
+        self.assertNotIn(ephemeral_id, _PROXY_ONLY_DECOMP_IDS)
+
     def test_python_functionalization_to_dense(self):
         maybe_disable = torch._C._ExcludeDispatchKeyGuard(
             torch._C.DispatchKeySet(torch._C.DispatchKey.Functionalize)

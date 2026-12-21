@@ -16,7 +16,7 @@ rng_decompositions: dict[str, dict[OpOverload, Callable]] = defaultdict(dict)
 
 
 def register_rng_decomposition(aten_op):
-    return decomp.register_decomposition(aten_op, rng_decompositions)
+    return decomp._register_proxy_only_decomposition(aten_op, rng_decompositions)
 
 
 def throw_on_non_cuda(device):
@@ -250,7 +250,7 @@ extra_random_decomps = get_decompositions(
     ]
 )
 register_extra_random_decomp = functools.partial(
-    decomp.register_decomposition, registry=extra_random_decomps
+    decomp._register_proxy_only_decomposition, registry=extra_random_decomps
 )
 
 
