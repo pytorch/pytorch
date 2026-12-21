@@ -62,8 +62,48 @@ class BackendCacheArtifact(Generic[T]):
 
 
 class EagerCacheArtifact(BackendCacheArtifact[Any]):
+    """
+    The eager backend's compiled function. A GraphModule's forward is held as
+    GraphPickler bytes, which carry the graph node by node. GraphModule's own
+    pickling keeps the generated source and retraces it at load, where a call
+    with no Proxy argument (torch.zeros, _set_grad_enabled) runs instead of
+    being recorded.
+    """
+
+    def __init__(self, key: str, content: Any) -> None:
+        gm = getattr(content, "__self__", None)
+        if isinstance(gm, torch.fx.GraphModule) and content == gm.forward:
+            from torch.fx._graph_pickler import GraphPickler, Options
+
+            # A served graph has no use for the fake tensors in its nodes' meta.
+            # Dynamo graphs call ops GraphPickler has no name for (allow_in_graph
+            # functions, numpy wrappers), and the artifact has to load where dill
+            # is not installed.
+            options = Options(
+                ops_filter=None,
+                node_metadata_key_filter=lambda key: key == "stack_trace",
+                pickle_unnamed_ops=True,
+                use_dill=False,
+            )
+            content = GraphPickler.dumps(gm, options)
+        super().__init__(key, content)
+
     def after_deserialization(self) -> Any:
-        return self.content
+        if not isinstance(self.content, bytes):
+            return self.content
+        from torch._subclasses.fake_tensor import FakeTensorMode
+        from torch.fx._graph_pickler import GraphPickler
+        from torch.fx.experimental.symbolic_shapes import ShapeEnv
+
+        # GraphPickler restores the graph's ShapeEnv into the mode's.
+        fake_mode = FakeTensorMode(shape_env=ShapeEnv())
+        gm = GraphPickler.loads(self.content, fake_mode)
+        if not isinstance(gm, torch.fx.GraphModule):
+            raise AssertionError(f"Expected torch.fx.GraphModule, got {type(gm)}")
+        for submodule in gm.modules():
+            if isinstance(submodule, torch.fx.GraphModule):
+                submodule.recompile()
+        return gm.forward
 
 
 class BypassDynamoCacheEntry(Exception):

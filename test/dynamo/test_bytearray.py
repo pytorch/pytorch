@@ -340,6 +340,20 @@ class ByteArrayTest(torch._dynamo.test_case.TestCase):
             b.count(b"i", None, None, None)
 
     @make_dynamo_test
+    def test_index(self):
+        b = self.type2test(b"abcabc")
+
+        self.assertEqual(b.index(b"b"), 1)
+        self.assertEqual(b.index(b"b", 2), 4)
+
+        with self.assertRaises(ValueError):
+            b.index(b"x")
+        with self.assertRaisesRegex(TypeError, "integer or bytes-like object"):
+            b.index("b")
+        with self.assertRaisesRegex(TypeError, "slice indices"):
+            b.index(b"b", "x")
+
+    @make_dynamo_test
     def test_rindex(self):
         b = self.type2test(b"abcabc")
 
@@ -1865,6 +1879,214 @@ class ByteArrayTest(torch._dynamo.test_case.TestCase):
         self.assertEqual(out, ord("c"))
         self.assertEqual(b, bytearray(b"ab"))
         self.assertEqual(out_y, torch.ones(1) + 1)
+
+    @make_dynamo_test
+    def test_remove(self):
+        b = self.type2test(b"hello")
+        self.assertEqual(b.remove(ord("l")), None)
+        self.assertEqual(b, b"helo")
+        b.remove(ord("l"))
+        self.assertEqual(b, b"heo")
+        with self.assertRaisesRegex(ValueError, "value not found in bytearray"):
+            b.remove(ord("l"))
+        for value in (-1, 256, 2**64):
+            with self.assertRaisesRegex(ValueError, "byte must be in range"):
+                b.remove(value)
+        for value in ("e", b"e", 1.0):
+            with self.assertRaisesRegex(
+                TypeError, "cannot be interpreted as an integer"
+            ):
+                b.remove(value)
+        with self.assertRaisesRegex(TypeError, "takes exactly one argument"):
+            b.remove()
+        self.assertEqual(b, b"heo")
+        b.remove(ord("o"))
+        b.remove(ord("h"))
+        b.remove(Indexable(ord("e")))
+        self.assertEqual(b, b"")
+        b = self.type2test([0, 1, 126, 127, 128, 255])
+        b.remove(True)
+        b.remove(127)
+        b.remove(255)
+        self.assertEqual(b, bytes([0, 126, 128]))
+
+    @make_dynamo_test
+    def test_clear(self):
+        b = self.type2test(b"python")
+        it = iter(b)
+        next(it)
+        self.assertEqual(b.clear(), None)
+        self.assertEqual(b, b"")
+        self.assertEqual(list(it), [])
+        b.clear()
+        self.assertEqual(b, b"")
+        with self.assertRaisesRegex(TypeError, "takes no arguments"):
+            b.clear(1)
+        b.append(ord("p"))
+        self.assertEqual(b, b"p")
+
+    def test_remove_clear_arg_mutation(self):
+        @torch.compile(backend="eager", fullgraph=True)
+        def f(a, b, x):
+            a.remove(ord("b"))
+            b.clear()
+            return len(a), len(b), x + 1
+
+        x = torch.ones(1)
+        a, b = bytearray(b"abcb"), bytearray(b"xyz")
+        self.assertEqual(f(a, b, x), (3, 0, x + 1))
+        self.assertEqual(a, b"acb")
+        self.assertEqual(b, b"")
+
+    def test_remove_clear_unbound_subclass(self):
+        class Sub(bytearray):
+            pass
+
+        def remove(value, x):
+            y = x + 1
+            bytearray.remove(value, ord("b"))
+            return y
+
+        def clear(value, x):
+            y = x + 1
+            bytearray.clear(value)
+            return y
+
+        # One method per frame: a graph break in one must not hide the other.
+        x = torch.ones(1)
+        for f in (remove, clear):
+            value, expected = Sub(b"abc"), Sub(b"abc")
+            self.assertEqual(
+                torch.compile(f, backend="eager")(value, x), f(expected, x)
+            )
+            self.assertEqual(value, expected)
+
+    @make_dynamo_test
+    def test_reverse(self):
+        b = self.type2test(b"hello")
+        alias = b
+        it = iter(b)
+        next(it)
+        self.assertEqual(b.reverse(), None)
+        self.assertEqual(b, b"olleh")
+        self.assertIs(alias, b)
+        self.assertEqual(alias, b"olleh")
+        self.assertEqual(bytes(list(it)), b"lleh")
+        b.append(ord("1"))
+        b.reverse()
+        self.assertEqual(b, b"1hello")
+        with self.assertRaisesRegex(TypeError, "takes no arguments"):
+            b.reverse(1)
+        with self.assertRaisesRegex(TypeError, "takes no keyword arguments"):
+            b.reverse(x=1)
+        self.assertEqual(b, b"1hello")
+        b = self.type2test()
+        b.reverse()
+        self.assertEqual(b, b"")
+
+    @make_dynamo_test
+    def test_copy(self):
+        b = self.type2test(b"abc")
+        c = b.copy()
+        self.assertIs(type(c), bytearray)
+        self.assertEqual(c, b"abc")
+        self.assertIsNot(b, c)
+        c.append(ord("d"))
+        self.assertEqual(b, b"abc")
+        b.reverse()
+        self.assertEqual(b, b"cba")
+        self.assertEqual(c, b"abcd")
+        self.assertEqual(self.type2test().copy(), b"")
+        with self.assertRaisesRegex(TypeError, "takes no arguments"):
+            b.copy(1)
+        with self.assertRaisesRegex(TypeError, "takes no keyword arguments"):
+            b.copy(x=1)
+
+    def test_input_bytearray_copy(self):
+        # copy() of an input bytearray graph breaks, see
+        # test_copy_existing_bytearray_with_export.
+        @torch.compile(backend="eager")
+        def f(a, x):
+            c = a.copy()
+            c.reverse()
+            c.append(ord("!"))
+            a.append(ord("d"))
+            return c, c, x + 1
+
+        x = torch.ones(1)
+        for data in (b"abc", b"xyz"):
+            a = bytearray(data)
+            c, c2, y = f(a, x)
+            self.assertEqual(c, data[::-1] + b"!")
+            self.assertIs(c, c2)
+            self.assertEqual(a, data + b"d")
+            self.assertEqual(y, x + 1)
+
+    @skipIfTorchDynamo("Not a suitable dynamo wrapped test")
+    def test_reverse_existing_bytearray_with_export(self):
+        def f(value, tensor):
+            value.reverse()
+            return tensor + 1
+
+        def run(fn):
+            value = bytearray(b"\x01\x02\x03")
+            tensor = torch.frombuffer(value, dtype=torch.uint8)
+            return fn(value, tensor), value
+
+        with self.assertRaisesRegex(
+            torch._dynamo.exc.Unsupported,
+            r"bytearray method on an existing bytearray(.|\n)*bytearray.reverse\(\)",
+        ):
+            run(torch.compile(f, backend="eager", fullgraph=True))
+        # The tensor shares the buffer, so the graph must read the new bytes.
+        self.assertEqual(run(torch.compile(f, backend="eager")), run(f))
+
+    @skipIfTorchDynamo("Not a suitable dynamo wrapped test")
+    def test_copy_existing_bytearray_with_export(self):
+        def f(value, tensor):
+            tensor.add_(1)
+            return value.copy()
+
+        def run(fn):
+            value = bytearray(b"\x01\x02\x03")
+            tensor = torch.frombuffer(value, dtype=torch.uint8)
+            return fn(value, tensor), value
+
+        with self.assertRaisesRegex(
+            torch._dynamo.exc.Unsupported,
+            r"bytearray method on an existing bytearray(.|\n)*bytearray.copy\(\)",
+        ):
+            run(torch.compile(f, backend="eager", fullgraph=True))
+        # The graph writes the shared buffer, so copy() must see the new bytes.
+        self.assertEqual(run(torch.compile(f, backend="eager")), run(f))
+
+    def test_reverse_copy_subclass(self):
+        class Sub(bytearray):
+            pass
+
+        def reverse(value, x):
+            return value.reverse(), x + 1
+
+        def copy(value, x):
+            return value.copy(), x + 1
+
+        def unbound_reverse(value, x):
+            return bytearray.reverse(value), x + 1
+
+        def unbound_copy(value, x):
+            return bytearray.copy(value), x + 1
+
+        x = torch.ones(1)
+        for f in (reverse, copy, unbound_reverse, unbound_copy):
+            value, expected = Sub(b"abc"), Sub(b"abc")
+            out, y = torch.compile(f, backend="eager")(value, x)
+            expected_out, expected_y = f(expected, x)
+            self.assertEqual(out, expected_out)
+            # Like CPython, copy() of a subclass returns a plain bytearray.
+            self.assertIs(type(out), type(expected_out))
+            self.assertEqual(y, expected_y)
+            self.assertIs(type(value), Sub)
+            self.assertEqual(value, expected)
 
     def test_repr(self):
         @torch.compile(backend="eager")
