@@ -1297,6 +1297,28 @@ class TestKernelGeneral(TestCase):
         with self.assertRaisesRegex(AssertionError, "cannot return indices"):
             kg.reduce_any(T.ArgMaxOps(acc=acc), "any_idx", x, 1, torch.int64)
 
+    def test_reduce_any_stages_outputs_that_alias_the_input(self):
+        trait = T.SumOps(acc=cutlass.Float32)
+        # A strided column and a dense row of x, short and long enough for each path.
+        cases = (
+            ("col_single", (512, 64), 1, lambda x: x[:, 0]),
+            ("col_split", (8, 4096), 1, lambda x: x[:, 0]),
+            ("row_single", (64, 512), 0, lambda x: x[0]),
+        )
+        for name, shape, dim, view in cases:
+            with self.subTest(name=name):
+                x = torch.randn(shape, device="cuda")
+                with torch.backends.python_native.cutedsl.disabled():
+                    want = x.sum(dim)
+                out = view(x)
+                got = kg.reduce_any(trait, "any_alias", x, dim, torch.float32, out=out)
+                self.assertIs(got, out)
+                self.assertEqual(got, want)
+        x = torch.randn(64, 8, device="cuda")
+        shared = torch.empty(1, device="cuda").expand(64)
+        with self.assertRaisesRegex(AssertionError, "share memory"):
+            kg.reduce_any(trait, "any_alias", x, 1, torch.float32, out=shared)
+
     def test_reduce_any_has_no_inner_tree_order(self):
         x = torch.randn(64, 1001, device="cuda")[:, 1:]
         trait = T.SumOps(acc=cutlass.Float32)
