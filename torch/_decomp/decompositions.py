@@ -2743,6 +2743,40 @@ def native_batch_norm_backward(
     if input_rank < 2:
         raise AssertionError(f"rank of the input must be at least 2, got {input_rank}")
 
+    strict = _is_strict_cuda(input.device)
+    channels_last = (
+        strict
+        and (train or any(output_mask[1:]))
+        and all(
+            (value.is_contiguous() and value.stride(1) == 1)
+            or value.is_contiguous(memory_format=torch.channels_last)
+            or value.is_contiguous(memory_format=torch.channels_last_3d)
+            for value in (input, grad_out)
+        )
+        and grad_out.numel() < 2**31
+        and sum(
+            (size - 1) * stride
+            for size, stride in zip(grad_out.shape, grad_out.stride())
+        )
+        < 2**31
+    )
+    mean_value = (
+        running_mean_cast
+        if not train and save_mean is not None and save_mean.numel() == 0
+        else save_mean
+    )
+    channels_last = (
+        channels_last
+        and mean_value is not None
+        and mean_value.is_contiguous()
+        and save_invstd is not None
+        and save_invstd.is_contiguous()
+        and (weight is None or weight.is_contiguous())
+    )
+    if channels_last:
+        # Native CUDA's channels-last reduction ignores the parameter output masks.
+        output_mask = [output_mask[0], weight is not None, weight is not None]
+
     axis = 1
     num_features = prod(list(input_shape)) / input_shape[axis]
     mean = save_mean_cast
@@ -2801,6 +2835,11 @@ def native_batch_norm_backward(
 
     grad_weight = dot_p * invstd if output_mask[1] else None
     grad_bias = grad_output_sum if output_mask[2] else None
+
+    if channels_last and weight is None:
+        grad_weight = torch.empty(0, dtype=computation_dtype, device=input.device)
+        grad_bias = torch.empty_like(grad_weight)
+        weight_dtype = computation_dtype
 
     return (
         _maybe_cast(grad_input, input_dtype),

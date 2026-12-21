@@ -167,6 +167,7 @@ _COPY_META_FIELDS = [
     "custom",
     "partitioner_tag",
     "grad_fn_names",
+    "tensor_subclass_dispatch",
 ]
 
 
