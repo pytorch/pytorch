@@ -2031,6 +2031,18 @@ class TestJacDevice(VmapTearDownMixin, TestCase):
         if not torch.allclose(y, expected):
             raise AssertionError("torch.allclose failed: y and expected differ")
 
+    def test_jacrev_untyped_storage_error(self, device):
+        def f(x):
+            x.untyped_storage()
+            return x.sin()
+
+        x = torch.randn(3, device=device)
+        with self.assertRaisesRegex(
+            NotImplementedError,
+            r"Cannot access storage of TensorWrapper.*torch\.func.*jacrev",
+        ):
+            torch.func.jacrev(f)(x)
+
     @jacrev_and_jacfwd
     def test_simple_not_flat(self, device, jacapi):
         x = torch.randn(2, 3, device=device)

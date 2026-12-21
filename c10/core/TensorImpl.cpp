@@ -449,6 +449,13 @@ void TensorImpl::throw_storage_access_error() const {
     TORCH_CHECK(false, *extra_meta_->custom_storage_error_msg_);
   }
   TORCH_CHECK_NOT_IMPLEMENTED(
+      !key_set_.has(DispatchKey::FuncTorchGradWrapper),
+      "Cannot access storage of ",
+      tensorimpl_type_name(),
+      ". torch.func transforms such as jacrev use tensor wrappers that have "
+      "no storage of their own. Use tensor operations instead of accessing "
+      "storage directly.");
+  TORCH_CHECK_NOT_IMPLEMENTED(
       false, "Cannot access storage of ", tensorimpl_type_name());
 }
 
