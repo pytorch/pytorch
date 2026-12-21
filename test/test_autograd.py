@@ -14455,7 +14455,7 @@ class TestAutogradDeviceType(TestCase):
 
         torch.autograd.gradcheck(fn, (exponent,))
 
-    @onlyCUDA
+    @onlyAccelerator
     @dtypes(torch.double, torch.cdouble)
     @parametrize("base", [1.5, 0.0])
     def test_pow_cpu_scalar_tensor_base_grad_exponent(self, device, dtype, base):

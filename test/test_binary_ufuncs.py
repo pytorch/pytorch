@@ -3705,7 +3705,7 @@ class TestBinaryUfuncsDevice(TestCase):
             device, dtypes, "logical_or", [10, 0, 1, 0], [1, 0, 0, 10], [1, 0, 1, 1]
         )
 
-    @onlyOn(["cuda", "xpu"])
+    @onlyAccelerator
     @parametrize("op", ["logical_and", "logical_or", "logical_xor"])
     def test_logical_cpu_scalar_tensor(self, device, op):
         # A 0-dim cpu tensor is accepted on either side, as for other binary ops.
