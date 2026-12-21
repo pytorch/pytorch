@@ -5,10 +5,9 @@ requires = [
     "numpy",
     "packaging>=24.2",  # required by setuptools>=77 to validate PEP 639 license expressions
     "pyyaml",
-    # The floor usually names a minor release; this one needs the patch level
-    # too. CI pins the exact version we test against in
+    # CI pins the exact version we test against in
     # .ci/docker/requirements-ci.txt.
-    "scikit-build-core>=1.1.1",
+    "scikit-build-core>=1.2",
     # Imported by torchgen at build time (cmake/Codegen.cmake runs
     # `python -m torchgen.gen`, and torchgen/utils.py uses `Self` /
     # `assert_never`). Currently also pulled in transitively through
@@ -81,110 +80,71 @@ env.CXX = "cl"
 # cmake/presets/README.md describes the variants and how to add one.
 # One build variant token. PYTORCH_VARIANT (or -C torch.variant=...) names the
 # accelerator build in the same spelling CD uses for DESIRED_CUDA, and keys the
-# build tree and the editable install tree on it, so two toolkits built from one
-# checkout never share build/ or build/install/<wheel tag>/. Unset means today's
-# layout. The environment variable wins over -C, like every declared setting.
-# SKBUILD_BUILD_DIR still overrides build-dir; set SKBUILD_EDITABLE_REBUILD_DIR
-# with it. Each value also selects the CMake configure preset of the same name
+# build tree on it. The editable install tree follows the build tree
+# (editable.rebuild-dir), so two toolkits built from one checkout never share
+# build/ or build/install/<wheel tag>/. Unset means today's layout. The
+# environment variable wins over -C, like every declared setting, and
+# SKBUILD_BUILD_DIR still overrides build-dir.
+# Each value also selects the CMake configure preset of the same name
 # (CMakePresets.json) and tells CMake which one it asked for, so that an explicit
 # cmake.args, which replaces the preset, fails the configure instead of building
 # a different backend into build/<variant>/.
 # inherit keeps the defines of earlier blocks (CMAKE_GENERATOR on Windows): an
 # override that sets one define otherwise replaces the whole cmake.define table.
-# One block per value until PyTorch requires scikit-build-core 1.2.0, which takes
-# declared settings as template keys (scikit-build/scikit-build-core#1607); the test in
-# tools/test/test_build_config_settings.py keeps the blocks and the regex below
-# in step with each other.
+# The {variant} key is declared in the override, not at the top level: a
+# top-level key is an error while the setting is unset, and unset has to keep
+# build/. cmake.args takes no template keys, so the presets need one block per
+# value; the test in tools/test/test_build_config_settings.py keeps these
+# blocks, the help text and the regex below in step with each other.
 [tool.scikit-build.config-setting."torch.variant"]
 type = "str"
 env = "PYTORCH_VARIANT"
-help = "Build variant, keys build/<variant>/: cpu, cu126, cu128, cu132, cu134, cu135, rocm10.1, rocm10.2, rocmpreview, xpu."
+help = "Build variant, keys build/<variant>/: cpu, cu132, cu134, cu135, rocm10.1, rocm10.2, rocmpreview, xpu."
+
+[[tool.scikit-build.overrides]]
+if.config-setting."torch.variant" = ".+"
+build-dir = "build/{variant}"
+format-keys.variant = { config-setting = "torch.variant" }
+inherit.cmake.define = "append"
+cmake.define.PYTORCH_VARIANT = { config-setting = "torch.variant" }
 
 [[tool.scikit-build.overrides]]
 if.config-setting."torch.variant" = "cpu"
-build-dir = "build/cpu"
-editable.rebuild-dir = "build/cpu/install/{wheel_tag}"
 cmake.args = ["--preset=cpu"]
-inherit.cmake.define = "append"
-cmake.define.PYTORCH_VARIANT = "cpu"
-
-[[tool.scikit-build.overrides]]
-if.config-setting."torch.variant" = "cu126"
-build-dir = "build/cu126"
-editable.rebuild-dir = "build/cu126/install/{wheel_tag}"
-cmake.args = ["--preset=cu126"]
-inherit.cmake.define = "append"
-cmake.define.PYTORCH_VARIANT = "cu126"
-
-[[tool.scikit-build.overrides]]
-if.config-setting."torch.variant" = "cu128"
-build-dir = "build/cu128"
-editable.rebuild-dir = "build/cu128/install/{wheel_tag}"
-cmake.args = ["--preset=cu128"]
-inherit.cmake.define = "append"
-cmake.define.PYTORCH_VARIANT = "cu128"
 
 [[tool.scikit-build.overrides]]
 if.config-setting."torch.variant" = "cu132"
-build-dir = "build/cu132"
-editable.rebuild-dir = "build/cu132/install/{wheel_tag}"
 cmake.args = ["--preset=cu132"]
-inherit.cmake.define = "append"
-cmake.define.PYTORCH_VARIANT = "cu132"
 
 [[tool.scikit-build.overrides]]
 if.config-setting."torch.variant" = "cu134"
-build-dir = "build/cu134"
-editable.rebuild-dir = "build/cu134/install/{wheel_tag}"
 cmake.args = ["--preset=cu134"]
-inherit.cmake.define = "append"
-cmake.define.PYTORCH_VARIANT = "cu134"
 
 [[tool.scikit-build.overrides]]
 if.config-setting."torch.variant" = "cu135"
-build-dir = "build/cu135"
-editable.rebuild-dir = "build/cu135/install/{wheel_tag}"
 cmake.args = ["--preset=cu135"]
-inherit.cmake.define = "append"
-cmake.define.PYTORCH_VARIANT = "cu135"
 
 [[tool.scikit-build.overrides]]
 if.config-setting."torch.variant" = "rocm10.1"
-build-dir = "build/rocm10.1"
-editable.rebuild-dir = "build/rocm10.1/install/{wheel_tag}"
 cmake.args = ["--preset=rocm10.1"]
-inherit.cmake.define = "append"
-cmake.define.PYTORCH_VARIANT = "rocm10.1"
 
 [[tool.scikit-build.overrides]]
 if.config-setting."torch.variant" = "rocm10.2"
-build-dir = "build/rocm10.2"
-editable.rebuild-dir = "build/rocm10.2/install/{wheel_tag}"
 cmake.args = ["--preset=rocm10.2"]
-inherit.cmake.define = "append"
-cmake.define.PYTORCH_VARIANT = "rocm10.2"
 
 [[tool.scikit-build.overrides]]
 if.config-setting."torch.variant" = "rocmpreview"
-build-dir = "build/rocmpreview"
-editable.rebuild-dir = "build/rocmpreview/install/{wheel_tag}"
 cmake.args = ["--preset=rocmpreview"]
-inherit.cmake.define = "append"
-cmake.define.PYTORCH_VARIANT = "rocmpreview"
 
 [[tool.scikit-build.overrides]]
 if.config-setting."torch.variant" = "xpu"
-build-dir = "build/xpu"
-editable.rebuild-dir = "build/xpu/install/{wheel_tag}"
 cmake.args = ["--preset=xpu"]
-inherit.cmake.define = "append"
-cmake.define.PYTORCH_VARIANT = "xpu"
 
 [[tool.scikit-build.overrides]]
 # Any other value is a typo, not a request to build into build/.
-if.config-setting."torch.variant" = "^(?!(cpu|cu126|cu128|cu132|cu134|cu135|rocm10\\.1|rocm10\\.2|rocmpreview|xpu)$).+"
+if.config-setting."torch.variant" = "^(?!(cpu|cu132|cu134|cu135|rocm10\\.1|rocm10\\.2|rocmpreview|xpu)$).+"
 fail = true
-messages.after-failure = "Unknown torch.variant / PYTORCH_VARIANT value; expected one of cpu, cu126, cu128, cu132, cu134, cu135, rocm10.1, rocm10.2, rocmpreview, xpu."
+messages.after-failure = "Unknown torch.variant / PYTORCH_VARIANT value; expected one of cpu, cu132, cu134, cu135, rocm10.1, rocm10.2, rocmpreview, xpu."
 
 [[tool.dynamic-metadata]]
 # Delegates to tools/generate_torch_version.py which resolves the version from
@@ -195,6 +155,9 @@ provider = { path = "tools/metadata", module = "version" }
 # Reads PYTORCH_EXTRA_INSTALL_REQUIREMENTS env var (pipe-separated PEP 508
 # strings) to inject CUDA/ROCm/XPU pip package dependencies into the wheel.
 provider = { path = "tools/metadata", module = "dependencies" }
+# The provider gets the build variant as its "variant" setting, whether it was
+# given as PYTORCH_VARIANT or as -C torch.variant=...
+tool.scikit-build.config-setting.variant = "torch.variant"
 
 [tool.scikit-build.sdist]
 # Goal: ship exactly the git-tracked sources, minus repo/CI plumbing. The
@@ -358,6 +321,7 @@ exclude = [
     # required for Windows downstream linking and must stay.
     "torch/lib/dnnl.lib",
     "torch/lib/kineto.lib",
+    "torch/lib/perfetto_sdk.lib",
     "torch/lib/libprotobuf.lib",
     "torch/lib/libprotobuf-lite.lib",
     "torch/lib/libprotoc.lib",
@@ -431,11 +395,13 @@ exclude = [
 
 [tool.scikit-build.editable]
 # Editable installs use redirect mode: Python files come from the source tree,
-# CMake-built artifacts from a persistent install tree, rebuild-dir, under
-# build/. Installing straight into that tree keeps the artifacts out of the
-# editable wheel, which otherwise had to be zipped and unpacked once per install
-# (several GB and minutes on a debug build, #196619). The tree is keyed by wheel
-# tag so editable installs for several interpreters can share one checkout.
+# CMake-built artifacts from a persistent install tree, rebuild-dir, under the
+# build directory. Installing straight into that tree keeps the artifacts out of
+# the editable wheel, which otherwise had to be zipped and unpacked once per
+# install (several GB and minutes on a debug build, #196619). It is keyed by wheel
+# tag so editable installs for several interpreters can share one checkout, and
+# it follows the build directory, so a second build tree (SKBUILD_BUILD_DIR)
+# gets its own install tree.
 # Auto-rebuild-on-import is left OFF: scikit-build-core's redirect finder
 # otherwise re-runs cmake/ninja on every import (~7x, ~25s per `import torch`
 # with no source change, plus build chatter on captured stderr). Rebuild
@@ -444,7 +410,7 @@ exclude = [
 # `torch.__loader__.rebuild()` refreshes the tree on demand.
 mode = "redirect"
 rebuild = false
-rebuild-dir = "build/install/{wheel_tag}"
+rebuild-dir = "{build_dir}/install/{wheel_tag}"
 
 [dependency-groups]
 dev = [
@@ -452,7 +418,7 @@ dev = [
     # in PyTorch root until the project fully migrates to pyproject.toml
     # after which this can be removed as it is already specified in the
     # [build-system] section
-    "scikit-build-core>=1.1.1",
+    "scikit-build-core>=1.2",
     "setuptools>=77.0.0,<82",  # 77.0 is the first release with PEP 639 license-files support
     "spin",
     "cmake>=3.27",
@@ -496,13 +462,13 @@ rt-cu132 = [
     "nvidia-cublas==13.4.3.11; platform_system == 'Linux'",
     "nvidia-cusolver==12.2.0.11; platform_system == 'Linux'",
     "cuda-bindings>=13.0.3,<14; platform_system == 'Linux' and python_version < '3.15'",
-    "nvidia-cudnn-cu13==9.28.1.4; platform_system == 'Linux'",
+    "nvidia-cudnn-cu13==9.29.0.40; platform_system == 'Linux'",
     "nvidia-cusparselt-cu13==0.8.1.post1; platform_system == 'Linux'",
     "nvidia-nccl-cu13==2.32.3; platform_system == 'Linux'",
     "nvidia-nvshmem-cu13==3.8.0; platform_system == 'Linux'",
     "cuda-toolkit[nvrtc,cudart,cupti,cufft,curand,cusolver,cusparse,cublas,cufile,nvjitlink,nvtx]==13.2.2; platform_system == 'Windows' and platform_machine == 'AMD64'",
     "cuda-pathfinder>=1.8.5; platform_system == 'Windows' and platform_machine == 'AMD64'",
-    "nvidia-cudnn-cu13==9.28.1.4; platform_system == 'Windows' and platform_machine == 'AMD64'",
+    "nvidia-cudnn-cu13==9.29.0.40; platform_system == 'Windows' and platform_machine == 'AMD64'",
     "nvidia-cusparselt-cu13==0.8.1.post1; platform_system == 'Windows' and platform_machine == 'AMD64'",
 ]
 rt-cu134 = [
@@ -511,26 +477,26 @@ rt-cu134 = [
     "nvidia-cusolver==12.3.2.15; platform_system == 'Linux'",
     "cuda-bindings>=13.0.3,<14; platform_system == 'Linux' and python_version < '3.15'",
     "cupti-python==13.4.0; platform_system == 'Linux' and python_version < '3.15'",
-    "nvidia-cudnn-cu13==9.28.1.4; platform_system == 'Linux'",
+    "nvidia-cudnn-cu13==9.29.0.40; platform_system == 'Linux'",
     "nvidia-cusparselt-cu13==0.8.1.post1; platform_system == 'Linux'",
     "nvidia-nccl-cu13==2.32.3; platform_system == 'Linux'",
     "nvidia-nvshmem-cu13==3.8.0; platform_system == 'Linux'",
     "cuda-toolkit[nvrtc,cudart,cupti,cufft,curand,cusolver,cusparse,cublas,cufile,nvjitlink,nvtx]==13.4.3; platform_system == 'Windows' and platform_machine == 'AMD64'",
     "cuda-pathfinder>=1.8.5; platform_system == 'Windows' and platform_machine == 'AMD64'",
-    "nvidia-cudnn-cu13==9.28.1.4; platform_system == 'Windows' and platform_machine == 'AMD64'",
+    "nvidia-cudnn-cu13==9.29.0.40; platform_system == 'Windows' and platform_machine == 'AMD64'",
     "nvidia-cusparselt-cu13==0.8.1.post1; platform_system == 'Windows' and platform_machine == 'AMD64'",
 ]
 rt-cu135 = [
     "cuda-toolkit[nvrtc,cudart,cupti,cufft,cusolver,cusparse,cublas,cufile,nvjitlink,nvtx]==13.5.1; platform_system == 'Linux'",
     "cuda-bindings>=13.0.3,<14; platform_system == 'Linux' and python_version < '3.15'",
     "cupti-python==13.5.0; platform_system == 'Linux' and python_version < '3.15'",
-    "nvidia-cudnn-cu13==9.28.1.4; platform_system == 'Linux'",
+    "nvidia-cudnn-cu13==9.29.0.40; platform_system == 'Linux'",
     "nvidia-cusparselt-cu13==0.8.1.post1; platform_system == 'Linux'",
     "nvidia-nccl-cu13==2.32.3; platform_system == 'Linux'",
-    "nvidia-nvshmem-cu13==3.7.2; platform_system == 'Linux'",
+    "nvidia-nvshmem-cu13==3.8.0; platform_system == 'Linux'",
     "cuda-toolkit[nvrtc,cudart,cupti,cufft,curand,cusolver,cusparse,cublas,cufile,nvjitlink,nvtx]==13.5.0; platform_system == 'Windows' and platform_machine == 'AMD64'",
     "cuda-pathfinder>=1.8.5; platform_system == 'Windows' and platform_machine == 'AMD64'",
-    "nvidia-cudnn-cu13==9.28.1.4; platform_system == 'Windows' and platform_machine == 'AMD64'",
+    "nvidia-cudnn-cu13==9.29.0.40; platform_system == 'Windows' and platform_machine == 'AMD64'",
     "nvidia-cusparselt-cu13==0.8.1.post1; platform_system == 'Windows' and platform_machine == 'AMD64'",
 ]
 "rt-rocm10.1" = [
@@ -619,8 +585,6 @@ license-files = [
     "third_party/mslk/external/composable_kernel/LICENSE",
     "third_party/mslk/external/cutlass/LICENSE.txt",
     "third_party/mslk/mslk/attention/flash_attn/LICENSE",
-    "third_party/nccl_ep/LICENSE.txt",
-    "third_party/nccl_ep/ThirdPartyNotices.txt",
     "third_party/nlohmann/LICENSE.MIT",
     "third_party/oneDNN/LICENSE",
     "third_party/oneDNN/third_party/ittnotify/LICENSE.BSD",

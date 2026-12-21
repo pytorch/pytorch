@@ -1,0 +1,37 @@
+{
+  "version": 10,
+  "$comment": "PYTORCH_BUILD_PROFILE=ci: every family gets the CI settings of the platform, which build on the CD settings.",
+  "include": [
+    "platform-$penv{PYTORCH_TARGET_PLATFORM}.json"
+  ],
+  "configurePresets": [
+    {
+      "name": "profile-cpu",
+      "hidden": true,
+      "inherits": [
+        "ci-cpu"
+      ]
+    },
+    {
+      "name": "profile-cuda",
+      "hidden": true,
+      "inherits": [
+        "ci-cuda"
+      ]
+    },
+    {
+      "name": "profile-rocm",
+      "hidden": true,
+      "inherits": [
+        "ci-rocm"
+      ]
+    },
+    {
+      "name": "profile-xpu",
+      "hidden": true,
+      "inherits": [
+        "ci-xpu"
+      ]
+    }
+  ]
+}
