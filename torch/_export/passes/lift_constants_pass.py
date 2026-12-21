@@ -12,10 +12,7 @@ from torch._library.opaque_object import (
     is_custom_class,
     is_opaque_symbolic_type,
 )
-from torch._subclasses.fake_tensor import (
-    maybe_set_fake_constant,
-    unset_fake_temporarily,
-)
+from torch._subclasses.fake_tensor import set_fake_constant, unset_fake_temporarily
 from torch.export.exported_program import (
     ArgumentSpec,
     CustomObjArgument,
@@ -335,7 +332,7 @@ def lift_constants_pass(
                         fake_constant = fake_mode.from_tensor(
                             constant_val, static_shapes=True
                         )
-                        maybe_set_fake_constant(fake_constant, constant_val)
+                        set_fake_constant(fake_constant, constant_val)
                         const_placeholder_node.meta["val"] = fake_constant
                     else:
                         const_placeholder_node.meta["val"] = constant_val

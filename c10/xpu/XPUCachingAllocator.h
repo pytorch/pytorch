@@ -2,15 +2,28 @@
 
 #include <c10/core/AllocatorConfig.h>
 #include <c10/core/CachingDeviceAllocator.h>
+#include <c10/util/Deprecated.h>
+#include <c10/util/Registry.h>
 #include <c10/util/llvmMathExtras.h>
 #include <c10/xpu/XPUStream.h>
 
-namespace c10::xpu::XPUCachingAllocator {
+namespace c10::xpu {
 
-struct ShareableHandle {
-  ptrdiff_t offset;
-  std::string handle;
+// Caching allocator will execute every registered callback if it unable to find
+// block inside of already allocated area.
+class C10_XPU_API FreeMemoryCallback {
+ public:
+  virtual ~FreeMemoryCallback() = default;
+  virtual bool Execute() = 0;
 };
+
+C10_DECLARE_REGISTRY(FreeXPUMemoryCallbacksRegistry, FreeMemoryCallback);
+#define REGISTER_XPU_FREE_MEMORY_CALLBACK(name, ...) \
+  C10_REGISTER_CLASS(FreeXPUMemoryCallbacksRegistry, name, __VA_ARGS__)
+
+} // namespace c10::xpu
+
+namespace c10::xpu::XPUCachingAllocator {
 
 class XPUAllocator : public DeviceAllocator {
  public:
@@ -154,9 +167,19 @@ C10_XPU_API void attachAllocatorTraceTracker(
 
 C10_XPU_API SnapshotInfo snapshot(MempoolId_t mempool_id = {0, 0});
 
-C10_XPU_API ShareableHandle shareIpcHandle(void* ptr);
+C10_DEPRECATED_MESSAGE(
+    "Deprecated in 2.17, removal target 2.19; please use "
+    "c10::getDeviceAllocator(c10::kXPU)->getShareIpcHandle(ptr) instead.")
+inline CachingDeviceAllocator::ShareableHandle shareIpcHandle(void* ptr) {
+  return c10::getDeviceAllocator(c10::kXPU)->getShareIpcHandle(ptr);
+}
 
-C10_XPU_API std::shared_ptr<void> getIpcDevPtr(std::string handle);
+C10_DEPRECATED_MESSAGE(
+    "Deprecated in 2.17, removal target 2.19; please use "
+    "c10::getDeviceAllocator(c10::kXPU)->getIpcDevPtr(handle) instead.")
+inline std::shared_ptr<void> getIpcDevPtr(std::string handle) {
+  return c10::getDeviceAllocator(c10::kXPU)->getIpcDevPtr(std::move(handle));
+}
 
 C10_XPU_API void createOrIncrefPool(
     c10::DeviceIndex device,
