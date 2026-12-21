@@ -1504,14 +1504,46 @@ def mark_saved_tensors_hooks_input(t: Any, /, key: str) -> None:
     of non-empty strings. Only plain tensors and Parameters that densely fill
     their storage from its beginning to its end are supported; others are
     treated as unmarked, and a mark whose key the hooks do not claim has no
-    effect.
+    effect. Both the hooks active when Dynamo traces and the hooks AOTAutograd
+    inlines (a backend may install others) must claim it.
+
+    When backward saves the marked input itself (not a view of it), the hooks
+    are handed it in every
+    ``torch._functorch.config.saved_tensors_hooks_filtering_mode``, and the
+    saved node gets ``node.meta["saved_tensors_hooks_input"] = True``, which a
+    hook reads through the private saved tensor hook context
+    (``torch._functorch._aot_autograd.graph_compile._get_saved_tensor_hook_context()``).
+    For such a node the unpack hook is traced before the pack hook is inlined.
+    For a marked input, the pack hook is traced with the flag set before the
+    unpack hook's layout check; if the check fails, that trace is discarded
+    and, in modes that hook the input anyway, the pack hook is traced again
+    without the flag. As for any hooked tensor, backward then reads what the
+    unpack hook returns, without a version check.
+
+    With a warning, the input is treated as unmarked if the traced unpack hook
+    does not return a plain tensor with its dtype, device, conjugate and
+    negative bits, size, strides, storage offset and storage size, or if the
+    forward writes to it; and every marked input is, if an autograd.Function
+    traced by Dynamo saves tensors, the graph calls an ``allow_in_graph``
+    autograd.Function, the compiled backward writes in place, a compiled graph
+    changes tensor metadata in place (such as ``y.data = x``), an input's
+    metadata or storage size changes (such as with ``transpose_`` or
+    ``untyped_storage().resize_``), or a write's target has no known storage,
+    as in a higher-order op's subgraph. Not detected, as for any hooked tensor:
+    mutations outside the compiled graphs, and tensors kept for backward
+    without being saved by code that AOTAutograd traces but Dynamo does not (a
+    custom op's autograd, a C++ autograd kernel, or a plain function, not an
+    autograd.Function, marked ``allow_in_graph``).
 
     While the hooks active when Dynamo traces claim keys, Dynamo guards on the
     mark and, for a claimed key, on whether the input owns its storage, and
     records a claimed mark on the graph input. A hook object's first valid
     claims are used from then on; claims are validated whenever they are read,
-    and malformed ones raise a Dynamo ``UserError``. Marking a tensor again
-    with the same key does nothing; another key raises a ``ValueError``.
+    and malformed ones raise a Dynamo ``UserError`` (within
+    ``BackendCompilerFailed`` for hooks a backend installs). Marking a tensor
+    again with the same key does nothing; another key raises a ``ValueError``.
+    Parameters that AOTAutograd lifts from the graph module, export and
+    compiled autograd are not covered.
     """
     if not isinstance(t, torch.Tensor):
         raise TypeError(

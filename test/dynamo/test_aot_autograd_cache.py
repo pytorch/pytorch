@@ -4393,6 +4393,9 @@ class AOTAutogradCachePicklerTests(torch._dynamo.test_case.TestCase):
         )
         self.assertNotEqual(base, self.gen_cache_key(fn, config_with_static_inputs))
 
+        marked = dataclasses.replace(base_config, saved_tensors_hooks_input_indices=[0])
+        self.assertNotEqual(base, self.gen_cache_key(fn, marked))
+
         config_with_backend = self.default_config()
         config_with_backend = dataclasses.replace(
             config_with_backend, precompile_backend_id="backend"
