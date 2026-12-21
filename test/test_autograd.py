@@ -5456,9 +5456,17 @@ class TestAutograd(TestCase):
 
         # Low-precision bases also need opmath precision to preserve the sign.
         x = torch.tensor([-1.0], dtype=torch.bfloat16, requires_grad=True)
-        exponent = torch.tensor([-256], dtype=torch.bfloat16)
-        (grad,) = torch.autograd.grad(x.pow(exponent), x)
-        self.assertEqual(grad, torch.tensor([256.0], dtype=torch.bfloat16))
+        for n in ([-256], -256):
+            exponent = torch.tensor(n, dtype=torch.bfloat16)
+            (grad,) = torch.autograd.grad(x.pow(exponent), x)
+            self.assertEqual(grad, torch.tensor([256.0], dtype=torch.bfloat16))
+
+        # The intermediate power must not overflow in the base's dtype.
+        x = torch.tensor([0.25], dtype=torch.float16, requires_grad=True)
+        exponent = torch.tensor(-7, dtype=torch.float16)
+        seed = torch.tensor([0.0625], dtype=torch.float16)
+        (grad,) = torch.autograd.grad(x.pow(exponent), x, seed)
+        self.assertEqual(grad, torch.tensor([-28672.0], dtype=torch.float16))
 
     def test_current_graph_task_id(self):
         id = [-1]
