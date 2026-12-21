@@ -158,6 +158,36 @@ class TestNativeUtils(TestCase):
         ):
             self.assertFalse(cap.on_current_device(x))
 
+    @unittest.skipIf(torch.cuda.device_count() < 2, "requires 2 CUDA devices")
+    def test_cuda_device_guard_switches_device(self):
+        from torch._native.utils.device import cuda_device_guard
+
+        seen = []
+
+        def fn(t, fail=False):
+            seen.append(torch.cuda.current_device())
+            if fail:
+                raise RuntimeError("fn failed")
+            return t
+
+        guarded = cuda_device_guard(fn)
+        with torch.cuda.device(0):
+            for index in (0, 1):
+                x = torch.ones(2, device=f"cuda:{index}")
+                self.assertIs(guarded(x), x)
+                with self.assertRaisesRegex(RuntimeError, "fn failed"):
+                    guarded(x, fail=True)
+                # fn ran on the input's device, which is restored even when fn raises.
+                self.assertEqual(torch.cuda.current_device(), 0)
+        self.assertEqual(seen, [0, 0, 1, 1])
+
+    def test_cuda_device_guard_passes_non_cuda_inputs_through(self):
+        # On CPU-only builds, querying the current CUDA device raises.
+        from torch._native.utils.device import cuda_device_guard
+
+        x = torch.ones(2)
+        self.assertIs(cuda_device_guard(lambda t: t)(x), x)
+
     def test_conds_never_raise_without_a_usable_device(self):
         # On CPU-only systems, fake CUDA tensors normalize to cuda:0 but device queries raise.
         # Both conditions must return False to preserve the dispatcher's fallback.
