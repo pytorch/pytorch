@@ -815,6 +815,24 @@ class PaddingTest(TestCaseBase):
         self.assertTrue(output_line in code[0])
 
     @requires_gpu()
+    def test_lowering_pattern_output_not_padded(self):
+        # cat_slice_cat replaces the output cat with a node whose target is not an
+        # OpOverload; it must still be marked dislike_padding, or the ConcatKernel
+        # pads its strides and needs a copy into the unpadded output.
+        def f(x, y):
+            c = torch.cat([x * 2, y], 1)
+            return torch.cat([c, c[:, :19]], 1)
+
+        x = torch.randn(1024, 1001, device=GPU_TYPE)
+        y = torch.randn(1024, 30, device=GPU_TYPE)
+        with config.patch(comprehensive_padding=True, pad_outputs=False):
+            result, (code,) = run_and_get_code(torch.compile(f), x, y)
+
+        self.assertEqual(result, f(x, y))
+        self.assertEqual(result.stride(), (1050, 1))
+        self.assertEqual(code.count("@triton.jit"), 2)
+
+    @requires_gpu()
     def test_concat_output_no_redundant_copy_with_padding(self):
         """
         When comprehensive_padding is enabled, ConcatKernel pads its output

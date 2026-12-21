@@ -10350,6 +10350,73 @@ def forward(self, arg0_1: "Sym(s77)", arg1_1: "Sym(s27)", arg2_1: "Sym(s53)", ar
         self.common(fn, (torch.randn([4096, 16]),))
         assertGeneratedKernelCountEqual(self, 1)
 
+    def test_concat_zero_size_inner_and_0d_permute(self):
+        def fn(a, b):
+            c = torch.cat([a.sin(), b.cos()], 1)
+            return c, c.sum(1)
+
+        self.common(fn, (torch.randn(4, 3, 0), torch.randn(4, 5, 0)))
+
+        def fn2(a, b):
+            c = torch.cat([a.sin(), b.cos()], 1)
+            return c, c[0, 0].permute(()) + 1
+
+        self.common(fn2, (torch.randn(4, 3), torch.randn(4, 5)))
+
+    @skip_if_device(
+        lambda device: device == "cpu", "cat always uses ConcatKernel on CPU"
+    )
+    def test_concat_narrow_groups_cap_pointwise_cat_inputs(self):
+        # 16 width-1 slices are all narrow; one 16-way pointwise cat would
+        # evaluate every input's sin/cos/exp per element.
+        def fn(*xs):
+            return torch.stack([(x.sin() * x.cos()).exp() for x in xs], -1)
+
+        inputs = [torch.randn(4096) for _ in range(16)]
+        _, (code,) = run_and_get_code(
+            torch.compile(fn), *[x.to(self.device) for x in inputs]
+        )
+        self.assertLessEqual(
+            max(k.count("tl_math.exp(") for k in code.split("@triton.jit")),
+            config.max_pointwise_cat_inputs,
+        )
+        self.common(fn, inputs)
+
+    @skip_if_device(
+        lambda device: device == "cpu", "cat always uses ConcatKernel on CPU"
+    )
+    def test_concat_dynamic_width_not_narrow(self):
+        # A symbolic width with a large hint must not be treated as a narrow slice.
+        def fn(x, y):
+            return torch.cat([x.sin(), y.cos()], 1)
+
+        x, y = (
+            torch.randn(64, 256, device=self.device),
+            torch.randn(64, 256, device=self.device),
+        )
+        torch._dynamo.mark_dynamic(x, 1)
+        torch._dynamo.mark_dynamic(y, 1)
+        _, (code,) = run_and_get_code(torch.compile(fn), x, y)
+        self.assertNotIn("tl.where", code)
+
+    @skip_if_device(
+        lambda device: device == "cpu", "cat always uses ConcatKernel on CPU"
+    )
+    def test_concat_dynamic_width_no_recompile(self):
+        # The narrow-slice grouping reads size hints only, so a width that is
+        # narrow at compile time and wide later does not recompile.
+        def fn(x, y):
+            return torch.cat([x.sin(), y.cos()], 1)
+
+        cnts = CompileCounterWithBackend("inductor")
+        compiled = torch.compile(fn, backend=cnts)
+        y = torch.randn(64, 256, device=self.device)
+        for width in (4, 40):
+            x = torch.randn(64, width, device=self.device)
+            torch._dynamo.mark_dynamic(x, 1)
+            self.assertEqual(compiled(x, y), fn(x, y))
+        self.assertEqual(cnts.frame_count, 1)
+
     def test_concat_input_alias_not_mutated_through_cat(self):
         # a must not be computed into c's storage: index_put_ on c would leak into d.
         def fn(x, idx):

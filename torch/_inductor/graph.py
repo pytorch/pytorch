@@ -327,6 +327,9 @@ def mark_nodes_dislike_padding(
 
         op = _get_overload_packet(cur)
         if not op:
+            # e.g. a lowering-pattern replacement node standing in for an output
+            if not config.pad_outputs and cur in extended_user_visible_nodes:
+                cur.meta["dislike_padding"] = True
             continue
         if op in ops_dislike_padding:
             cur.meta["dislike_padding"] = True
