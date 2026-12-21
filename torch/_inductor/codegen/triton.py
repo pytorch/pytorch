@@ -8804,16 +8804,27 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
             if self.mix_order_row_groups > 1:
                 out["mix_order_row_groups"] = self.mix_order_row_groups
 
-        # Only 1D pointwise kernels consume dynamic_xnumel / xnumel_upper_bound.
-        # An xnumel provably equal to 1 has no mask (`_has_constant_mask`), so its
-        # kernel needs the XBLOCK=1 config of its size hint.
+        # Only non-ROCm CUDA 1D pointwise kernels consume dynamic_xnumel /
+        # xnumel_upper_bound (temporary stopgap until size-based dispatch like
+        # #205794 covers 1D pointwise). Skipped when every symbol in xnumel has
+        # an explicit `hint_override`, or when xnumel is provably 1 (no x mask).
         if (
-            self._get_heuristic() == "pointwise"
+            config.triton.dynamic_1d_pointwise_large_block
+            and self._get_heuristic() == "pointwise"
             and len(get_pointwise_prefixes(self.numels)) == 1
         ):
+            device = V.graph.get_current_device_or_throw()
             xnumel = V.graph.sizevars.simplify(self.numels["x"])
-            if not isinstance(xnumel, (sympy.Integer, int)) and not (
-                V.graph.sizevars.statically_known_equals(xnumel, 1)
+            hint_overrides = V.graph.sizevars.var_to_hint_override
+            all_explicitly_hinted = bool(xnumel.free_symbols) and all(
+                sym in hint_overrides for sym in xnumel.free_symbols
+            )
+            if (
+                device.type == "cuda"
+                and torch.version.hip is None
+                and not all_explicitly_hinted
+                and not isinstance(xnumel, (sympy.Integer, int))
+                and not V.graph.sizevars.statically_known_equals(xnumel, 1)
             ):
                 out["dynamic_xnumel"] = True
 

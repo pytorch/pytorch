@@ -2629,10 +2629,21 @@ class triton:
     prefer_nd_tiling: bool = False
 
     # use triton.autotune for pointwise ops with complex layouts
-    # (on CUDA, most 1D kernels with a dynamic xnumel get one config and are not
-    # autotuned: `PointwiseHeuristic._dynamic_1d_configs`)
+    # (on non-ROCm CUDA, when `dynamic_1d_pointwise_large_block` is on, default-mode
+    # 1D pointwise kernels with a dynamic xnumel use one large-block config instead
+    # of autotuning on the first call, except atomic-add, bucketize-hinted, and
+    # max-autotune kernels: see `PointwiseHeuristic._dynamic_1d_configs`)
     # this should only be disabled for debugging/testing
     autotune_pointwise = True
+
+    # On non-ROCm CUDA, size dynamic 1D pointwise configs for large inputs (up to
+    # the proven upper bound) instead of the first call's size hint, and use a
+    # single default config. Skipped when all symbols in xnumel have an explicit
+    # `mark_dynamic(..., hint_override=...)`. Temporary stopgap until size-based
+    # kernel dispatch (#205794) covers 1D pointwise.
+    dynamic_1d_pointwise_large_block: bool = (
+        os.environ.get("TORCHINDUCTOR_DYNAMIC_1D_POINTWISE_LARGE_BLOCK", "1") == "1"
+    )
 
     # Let Triton contract multiply-adds in Inductor's generated kernels into FMAs.
     # Which multiply-adds become FMAs can depend on the block size, so disable this

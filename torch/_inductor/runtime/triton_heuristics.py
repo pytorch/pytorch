@@ -5477,7 +5477,12 @@ def pointwise(
     bs = max(256, min(numel // 128, max_bs))
     config_size_hints = size_hints
 
-    if len(size_hints) == 1 and inductor_meta.get("dynamic_xnumel"):
+    if (
+        len(size_hints) == 1
+        and inductor_meta.get("dynamic_xnumel")
+        and triton_meta["device"].type == "cuda"
+        and torch.version.hip is None
+    ):
         # A dynamic xnumel's hint is one sample size, often a small warmup batch.
         # Use the block of a large xnumel, up to the xnumel's upper bound.
         # TODO: 2D/3D pointwise, reduction and shared-block combo kernels still size
@@ -5516,7 +5521,7 @@ def pointwise(
         inductor_meta=inductor_meta,
         triton_meta=triton_meta,
     )
-    configs = _add_extra_autotune_configs(configs, size_hints, inductor_meta)
+    configs = _add_extra_autotune_configs(configs, config_size_hints, inductor_meta)
 
     configs = _maybe_filter_configs_for_tma_restrictions(inductor_meta, configs)
     if return_configs:

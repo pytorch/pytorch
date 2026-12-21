@@ -76,14 +76,9 @@ class PointwiseHeuristic(CodegenConfigHeuristics):
             configs = self._configs_1d(
                 size_hints, bs, hinted_configs, triton_config_fn, inductor_meta
             )
-            max_autotune = inductor_meta.get("max_autotune") or inductor_meta.get(
-                "max_autotune_pointwise"
-            )
-            if (
-                not max_autotune
-                and inductor_meta.get("dynamic_xnumel")
-                and not inductor_meta.get("atomic_add_found")
-            ):
+            # When `_configs_1d` intentionally collapsed a dynamic 1D kernel to a
+            # single default config, keep it single-config on Blackwell too.
+            if inductor_meta.get("dynamic_xnumel") and len(configs) == 1:
                 return configs
             return configs + extra_configs
         if n == 2:

@@ -635,6 +635,28 @@ class TestTritonHeuristics(TestCase):
             [(1024, 4)],
         )
 
+        # User extra_kernel_configs clamp against config_size_hints (4096), not
+        # the tiny warmup hint (8), so a 4096/4 extra stays 4096/4 instead of 8/4.
+        extra_meta: InductorMeta = {
+            "dynamic_xnumel": True,
+            "extra_autotune_configs": [
+                {"XBLOCK": 4096, "num_warps": 4, "num_stages": 1},
+                {"XBLOCK": 512, "num_warps": 4, "num_stages": 1},
+            ],
+        }
+        extra_cfgs = pointwise(
+            {"x": 8},
+            triton_meta={"device": sm103},
+            inductor_meta=extra_meta,
+            return_configs=True,
+        )
+        self.assertIn(
+            (4096, 4), [(c.kwargs["XBLOCK"], c.num_warps) for c in extra_cfgs]
+        )
+        self.assertNotIn(
+            (8, 4), [(c.kwargs["XBLOCK"], c.num_warps) for c in extra_cfgs]
+        )
+
         # An xnumel proven <= 48 gets blocks of at most 64.
         bounded: InductorMeta = {"dynamic_xnumel": True, "xnumel_upper_bound": 48}
         self.assertEqual(configs(bounded), [(64, 1)])

@@ -1154,6 +1154,27 @@ def helper(x):
             self.assertNotIn("dynamic_xnumel", meta)
             self.assertNotIn("xnumel_upper_bound", meta)
 
+        # Explicit hint_override on every symbol in xnumel or disabling the flag
+        # omits dynamic_xnumel so hint-based sizing is preserved.
+        u_hinted = shape_env.create_unbacked_symint().node.expr
+        shape_env.var_to_hint_override[u_hinted] = 32
+        kernel_hinted = TritonKernel(
+            {"x": u_hinted}, features=SIMDKernelFeatures([], u_hinted, sympy.S.One)
+        )
+        with V.set_kernel_handler(kernel_hinted):
+            self.assertNotIn("dynamic_xnumel", kernel_hinted.inductor_meta_per_kernel())
+
+        with torch._inductor.config.patch(
+            "triton.dynamic_1d_pointwise_large_block", False
+        ):
+            kernel_off = TritonKernel(
+                {"x": u0}, features=SIMDKernelFeatures([], u0, sympy.S.One)
+            )
+            with V.set_kernel_handler(kernel_off):
+                self.assertNotIn(
+                    "dynamic_xnumel", kernel_off.inductor_meta_per_kernel()
+                )
+
     def test_reduction_invariant_load_indexing(self):
         self._stack.enter_context(self._graph.set_current_device(torch.device("cuda")))
         xnumel = sympy.Integer(65)
