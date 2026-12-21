@@ -162,8 +162,8 @@ const std::string jit_preamble = R"ESCAPE(
 // long double, integers, and user classes keep HIP's double erfinv(double), and a future
 // non-template HIP float erfinv(float) wins over this template.
 namespace at {
-struct alignas(2) Half;
-struct alignas(2) BFloat16;
+struct Half;
+struct BFloat16;
 }
 template <bool B> struct __jit_erfinv_enable {};
 template <> struct __jit_erfinv_enable<true> { using type = float; };
