@@ -6,6 +6,7 @@ import itertools
 import functools
 import operator
 import random
+import threading
 import unittest
 import warnings
 from torch.testing import make_tensor
@@ -22,7 +23,7 @@ from torch.testing._internal.common_cuda import \
 from torch.testing._internal.common_device_type import \
     (instantiate_device_type_tests, ops, dtypes, dtypesIfCUDA, dtypesIfMPS, dtypesIfXPU, precisionOverride,
      deviceCountAtLeast, OpDTypes, skipCUDAIf, expectedFailureMPS,
-     onlyAccelerator, largeTensorTest, skipCUDAIfRocm)
+     onlyAccelerator, largeTensorTest, skipCUDAIfRocm, skipXPUIf)
 from torch.testing._internal.common_methods_invocations import \
     (op_db, reduction_ops, sparse_unary_ufuncs, sparse_masked_reduction_ops, binary_ufuncs)
 from torch.testing._internal.common_dtype import (
@@ -798,6 +799,14 @@ class TestSparse(TestSparseBase):
             actual = t.to(device).coalesce()
             self.assertEqual(actual._indices(), expected._indices())
             self.assertEqual(actual._values(), expected._values())
+
+    @onlyAccelerator
+    @dtypes(torch.float16, torch.bfloat16)
+    @dtypesIfMPS(torch.float16, torch.bfloat16, torch.complex32)
+    def test_coalesce_accumulates_in_float(self, device, dtype):
+        # Half and bfloat16 accumulators get stuck at 2048 and 256, as adding 1 rounds back down
+        t = torch.sparse_coo_tensor(torch.zeros(1, 4096, dtype=torch.long), torch.ones(4096, dtype=dtype), (2,), device=device)
+        self.assertEqual(t.coalesce()._values(), torch.tensor([4096], dtype=dtype, device=device))
 
     @dtypes(torch.float32)
     @expectedFailureMPS
@@ -3814,6 +3823,10 @@ class TestSparse(TestSparseBase):
                                lambda: torch.tensor(1., device=device).to_sparse()
                                // torch.tensor(1., device=device).to_sparse())
 
+    @skipXPUIf(
+        True,
+        "https://github.com/intel/torch-xpu-ops/issues/6518",
+    )
     @coalescedonoff
     @dtypes(torch.double)
     @dtypesIfMPS(torch.float32)
@@ -3969,15 +3982,16 @@ class TestSparse(TestSparseBase):
             dtype = x.dtype
             device = x.device
             shape = tuple(x.shape)
-            J = torch.zeros((shape[dim],) + shape, dtype=dtype, device=device)
-            for i in range(shape[dim]):
+            pos_dim = dim if dim >= 0 else dim + len(shape)
+            J = torch.zeros((shape[pos_dim],) + shape, dtype=dtype, device=device)
+            for i in range(shape[pos_dim]):
                 if x.is_sparse:
                     sparse_dim = x.sparse_dim()
                     dense_dim = x.dense_dim()
-                    if dim < sparse_dim:
+                    if pos_dim < sparse_dim:
                         ranges = []
                         for j, sz in enumerate(shape[:sparse_dim]):
-                            if dim == j:
+                            if pos_dim == j:
                                 ranges.append([i])
                             else:
                                 ranges.append(list(range(sz)))
@@ -3990,13 +4004,13 @@ class TestSparse(TestSparseBase):
                         indices = torch.tensor(list(itertools.product(*ranges)), dtype=torch.long, device=device).t()
                         values = torch.zeros((indices.shape[1],) + shape[sparse_dim:], dtype=dtype, device=device)
                         sv = [slice(None)] * (dense_dim + 1)
-                        sv[dim - sparse_dim + 1] = i
+                        sv[pos_dim - sparse_dim + 1] = i
                         values[tuple(sv)] = 1
                     v = torch.sparse_coo_tensor(indices, values, shape, dtype=dtype, device=device)
                 else:
                     v = torch.zeros_like(x)
                     sv = [slice(None)] * len(v.shape)
-                    sv[dim] = i
+                    sv[pos_dim] = i
                     v[tuple(sv)] = 1
                 x_ = x.clone()
                 x_.requires_grad_(True)
@@ -4071,8 +4085,9 @@ class TestSparse(TestSparseBase):
                 self.assertEqual(J, J2)
 
                 # check softmax Jacobian from autograd, sparse input
-                J3 = softmax_jacobian_autograd(x, dim)
-                self.assertEqual(J, J3)
+                for d in (dim, dim - x.dim()):
+                    J3 = softmax_jacobian_autograd(x, d)
+                    self.assertEqual(J, J3)
 
                 '''
                 y = softmax(x, dim)
@@ -4084,14 +4099,15 @@ class TestSparse(TestSparseBase):
                 # log_softmax Jacobian from autograd, dense input
                 J2_log = softmax_jacobian_autograd(x1, dim, log=True)
 
-                # log_softmax Jacobian from autograd, sparse input
-                J3_log = softmax_jacobian_autograd(x, dim, log=True)
-
                 J = J.transpose(0, dim + 1)
                 J2_log = J2_log.transpose(0, dim + 1)
-                J3_log = J3_log.transpose(0, dim + 1)
                 self.assertEqual(J, J2_log * r1)
-                self.assertEqual(J, J3_log * r1)
+
+                # log_softmax Jacobian from autograd, sparse input
+                for d in (dim, dim - x.dim()):
+                    J3_log = softmax_jacobian_autograd(x, d, log=True)
+                    J3_log = J3_log.transpose(0, dim + 1)
+                    self.assertEqual(J, J3_log * r1)
 
                 if dim == 0:
                     # check dtype argument
@@ -4578,6 +4594,55 @@ class TestSparseOneOff(TestCase):
             f"add: expected 'self' to be a {torch.device(device).type.upper()} tensor, but got a CPU tensor",
         ):
             x + sparse_y
+
+    def test_sparse_multiple_threads_same_device(self, device):
+        device_mod = torch.get_device_module(device)
+        size = 1024
+        num_threads = 2
+        trials = 3
+        test_iters = 500
+
+        def ones_sparse(size):
+            a = torch.arange(size, device=device)
+            indices = torch.cartesian_prod(a, a).t()
+            values = torch.ones(size * size, device=device)
+            return torch.sparse_coo_tensor(indices, values)
+
+        weight = ones_sparse(size)
+        results = {}
+        barrier = threading.Barrier(num_threads)
+
+        def _worker(t):
+            my_stream = device_mod.Stream()
+            # Hard sync so we don't need to worry about creating and using tensors
+            # across streams or the fact that default streams are thread-local.
+            # Those issues are not the target of this test.
+            device_mod.synchronize()
+            # Line up threads to increase likelihood of race conditions.
+            barrier.wait()
+            with device_mod.stream(my_stream):
+                for _ in range(test_iters):
+                    # If threads share a library handle bound to one stream, a thread's
+                    # mm can run on another thread's stream and race with its div_.
+                    results[t] = weight.mm(results[t])
+                    results[t].div_(float(size))
+            device_mod.synchronize()
+
+        for _ in range(trials):
+            for t in range(num_threads):
+                results[t] = torch.ones((size, size), device=device)
+
+            threads = [
+                threading.Thread(target=_worker, args=(t,)) for t in range(num_threads)
+            ]
+
+            for thread in threads:
+                thread.start()
+            for thread in threads:
+                thread.join()
+
+            for t in range(num_threads):
+                self.assertEqual(results[t].sum().item(), size * size)
 
 
 def _sparse_to_dense(tensor):
