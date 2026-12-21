@@ -37,7 +37,7 @@ class TestLayoutFreezing(TestCase):
         )
         return ir.Buffer(name="buf_test", layout=layout)
 
-    @inductor_config.patch(strict_flexible_layout_strides=True)
+    @inductor_config.patch("test_configs.strict_flexible_layout_strides", True)
     def test_reinterpret_view_requires_frozen_base(self):
         buf = self._flexible_buffer()
         view_layout = ir.FixedLayout(
@@ -51,7 +51,7 @@ class TestLayoutFreezing(TestCase):
     def test_strict_mode_blocks_stride_reads(self):
         buf = self._flexible_buffer()
         layout = buf.get_layout()
-        with inductor_config.patch(strict_flexible_layout_strides=True):
+        with inductor_config.patch("test_configs.strict_flexible_layout_strides", True):
             with self.assertRaisesRegex(AssertionError, "unfrozen FlexibleLayout"):
                 layout.stride
             with self.assertRaisesRegex(AssertionError, "unfrozen FlexibleLayout"):
@@ -65,7 +65,7 @@ class TestLayoutFreezing(TestCase):
     def test_analysis_mode_allows_stride_reads(self):
         buf = self._flexible_buffer()
         layout = buf.get_layout()
-        with inductor_config.patch(strict_flexible_layout_strides=True):
+        with inductor_config.patch("test_configs.strict_flexible_layout_strides", True):
             with ir.allow_layout_analysis():
                 self.assertEqual(list(layout.stride), [128, 1])
                 # compositional: evaluate a region against hypothetical strides
@@ -76,7 +76,7 @@ class TestLayoutFreezing(TestCase):
                 layout.stride
 
     @parametrize("frozen", [False, True])
-    @inductor_config.patch(strict_flexible_layout_strides=True)
+    @inductor_config.patch("test_configs.strict_flexible_layout_strides", True)
     def test_mutation_stride_hint(self, frozen):
         buf = self._flexible_buffer((2, 3))
         buf.get_layout().stride = [1, 2]
@@ -90,7 +90,7 @@ class TestLayoutFreezing(TestCase):
         self.assertEqual(mutation.get_stride_hint(), [1, 2])
 
     @parametrize("frozen", [False, True])
-    @inductor_config.patch(strict_flexible_layout_strides=True)
+    @inductor_config.patch("test_configs.strict_flexible_layout_strides", True)
     def test_permute_stride_hint(self, frozen):
         buf = self._flexible_buffer((2, 3))
         if frozen:
@@ -129,10 +129,12 @@ class TestLayoutFreezing(TestCase):
     @parametrize("transposed", [False, True])
     @parametrize("aten_fallback", [False, True])
     @inductor_config.patch(
-        strict_flexible_layout_strides=True,
-        comprehensive_padding=True,
-        padding_stride_threshold=0,
-        padding_alignment_bytes=64,
+        {
+            "test_configs.strict_flexible_layout_strides": True,
+            "comprehensive_padding": True,
+            "padding_stride_threshold": 0,
+            "padding_alignment_bytes": 64,
+        }
     )
     def test_tma_orientation_preserves_layout_freedom(self, transposed, aten_fallback):
         from torch._inductor.heuristics.template import triton as tma_heuristics
