@@ -7,7 +7,6 @@ import re
 import warnings
 from io import StringIO
 from typing import Any, Generic, Literal, NamedTuple, TYPE_CHECKING, TypeVar
-from unittest.mock import patch
 
 import sympy
 
@@ -1049,7 +1048,7 @@ class KernelFormatterHandler(DefaultHandler):
 
     @staticmethod
     def ir_to_string(ir_fn, index, rindex=None) -> str:
-        from .ir import FlexibleLayout
+        from .ir import allow_layout_analysis
         from .virtualized import V
 
         args = [index, rindex] if rindex is not None else [index]
@@ -1070,7 +1069,7 @@ class KernelFormatterHandler(DefaultHandler):
 
         with (
             V.set_ops_handler(formatter),
-            patch.object(FlexibleLayout, "allow_indexing", True),
+            allow_layout_analysis(),
         ):
             result = ir_fn(*args)
             return formatter.getvalue(result)
