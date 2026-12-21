@@ -258,6 +258,7 @@ class MemoryFormatMeta:
 
         return MemoryFormatMeta(
             size=t.size(),
+            # pyrefly: ignore [bad-argument-type]
             stride=stride,
         )
 
