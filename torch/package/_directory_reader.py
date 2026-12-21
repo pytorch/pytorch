@@ -51,7 +51,8 @@ class DirectoryReader:
         self,
     ):
         files = [
-            filename[len(self.directory) + 1 :]
+            # PackageImporter expects archive names with forward slashes.
+            os.path.relpath(filename, self.directory).replace(os.sep, "/")
             for filename in glob(f"{self.directory}/**", recursive=True)
             if not os.path.isdir(filename)
         ]

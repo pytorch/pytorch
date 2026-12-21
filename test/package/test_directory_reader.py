@@ -12,7 +12,6 @@ from torch.package import PackageExporter, PackageImporter
 from torch.testing._internal.common_utils import (
     IS_FBCODE,
     IS_SANDCASTLE,
-    IS_WINDOWS,
     run_tests,
 )
 
@@ -39,7 +38,7 @@ packaging_directory = Path(__file__).parent
 
 
 @skipIf(
-    IS_FBCODE or IS_SANDCASTLE or IS_WINDOWS,
+    IS_FBCODE or IS_SANDCASTLE,
     "Tests that use temporary files are disabled in fbcode",
 )
 class DirectoryReaderTest(PackageTestCase):
@@ -256,6 +255,25 @@ class DirectoryReaderTest(PackageTestCase):
             dir_importer = PackageImporter(Path(temp_dir) / Path(filename).name)
             m = dir_importer.import_module("main")
             self.assertEqual(m.s, "my string")
+
+    def test_record_paths(self):
+        filename = self.temp()
+        with PackageExporter(filename) as exporter:
+            exporter.save_text("main.sub", "data.txt", "my string")
+
+        with TemporaryDirectory() as temp_dir:
+            with zipfile.ZipFile(filename) as archive:
+                archive.extractall(temp_dir)
+            directory = os.path.join(temp_dir, Path(filename).name)
+            for path in (directory, os.path.join(directory, "")):
+                with self.subTest(path=path):
+                    importer = PackageImporter(path)
+                    self.assertIn(
+                        "main/sub/data.txt", importer.zip_reader.get_all_records()
+                    )
+                    self.assertEqual(
+                        importer.load_text("main.sub", "data.txt"), "my string"
+                    )
 
     def test_scriptobject_failure_message(self):
         """
