@@ -124,20 +124,17 @@ def _cpython_has_simple_slice_bug() -> bool:
 
 
 def _seq_tree_map_branch(
-    self: "BaseListVariable | TupleVariable",
+    self: "ListVariable | TupleVariable",
     tx: "InstructionTranslatorBase",
     tree_map_fn: "UserFunctionVariable",
     map_fn: VariableTracker,
     rest: list[VariableTracker],
     tree_map_kwargs: dict[str, VariableTracker],
 ) -> VariableTracker:
-    if not isinstance(self, (ListVariable, TupleVariable)):
-        return self._tree_map_fallback(tx, tree_map_fn, map_fn, rest, tree_map_kwargs)
-
-    other_lists: list[BaseListVariable | TupleVariable] = []
+    other_lists: list[ListVariable | TupleVariable] = []
     for candidate in rest:
         if (
-            not isinstance(candidate, (BaseListVariable, TupleVariable))
+            not isinstance(candidate, (ListVariable, TupleVariable))
             or len(candidate.items) != len(self.items)
             or self.python_type() != candidate.python_type()
         ):
@@ -167,7 +164,7 @@ def _seq_tree_map_branch(
 
 
 def _seq_tree_map_with_path_branch(
-    self: "BaseListVariable | TupleVariable",
+    self: "ListVariable | TupleVariable",
     tx: "InstructionTranslatorBase",
     tree_map_fn: "UserFunctionVariable",
     map_fn: VariableTracker,
@@ -175,15 +172,10 @@ def _seq_tree_map_with_path_branch(
     tree_map_kwargs: dict[str, VariableTracker],
     keypath: tuple[Any, ...],
 ) -> VariableTracker:
-    if not isinstance(self, (ListVariable, TupleVariable)):
-        return self._tree_map_with_path_fallback(
-            tx, tree_map_fn, map_fn, rest, tree_map_kwargs, keypath
-        )
-
-    other_lists: list[BaseListVariable | TupleVariable] = []
+    other_lists: list[ListVariable | TupleVariable] = []
     for candidate in rest:
         if (
-            not isinstance(candidate, (BaseListVariable, TupleVariable))
+            not isinstance(candidate, (ListVariable, TupleVariable))
             or len(candidate.items) != len(self.items)
             or self.python_type() != candidate.python_type()
         ):
@@ -215,7 +207,7 @@ def _seq_tree_map_with_path_branch(
 
 
 def _seq_richcompare(
-    self: "BaseListVariable | TupleVariable | DequeVariable",
+    self: "ListVariable | TupleVariable | DequeVariable",
     tx: "InstructionTranslatorBase",
     other: VariableTracker,
     op: str,
@@ -302,7 +294,7 @@ def _seq_richcompare(
 
 
 def _seq_index_or_raise(
-    self: "BaseListVariable | TupleVariable | DequeVariable",
+    self: "ListVariable | TupleVariable | DequeVariable",
     tx: "InstructionTranslatorBase",
     args: list[VariableTracker],
     kwargs: dict[str, VariableTracker],
@@ -330,29 +322,34 @@ def _seq_index_or_raise(
         )
 
 
-class BaseListVariable(VariableTracker):
+def sequence_cls_for(typ: type) -> type[VariableTracker]:
+    # Exact-type dispatch; subclasses of these types are not supported.
+    return {
+        iter: ListIteratorVariable,
+        list: ListVariable,
+        slice: SliceVariable,
+        torch.Size: SizeVariable,
+        tuple: TupleVariable,
+        odict_values: ListVariable,
+        torch.nn.ParameterList: ListVariable,
+        torch.nn.ModuleList: ListVariable,
+        collections.deque: DequeVariable,
+    }[typ]
+
+
+class ListVariable(VariableTracker):  # noqa: RVT001
+    # PyList_Type: https://github.com/python/cpython/blob/v3.13.0/Objects/listobject.c#L3776
+    _cpython_type = list
+    # CPython 3.14 stopped including the repr of the searched value (gh-121288)
+    _index_not_found_msg = (
+        "list.index(x): x not in list"
+        if sys.version_info >= (3, 14)
+        else "{!r} is not in list"
+    )
+
     # CPython's ValueError text for a failed .remove(); list never reprs the
     # value, deque does before 3.14 (see DequeVariable).
     _remove_not_found_msg = "list.remove(x): x not in list"
-
-    @staticmethod
-    def cls_for_instance(obj: object) -> type[VariableTracker]:
-        return BaseListVariable.cls_for(type(obj))
-
-    @staticmethod
-    def cls_for(obj: Any) -> type:
-        # Exact-type dispatch; subclasses of these types are not supported.
-        return {
-            iter: ListIteratorVariable,
-            list: ListVariable,
-            slice: SliceVariable,
-            torch.Size: SizeVariable,
-            tuple: TupleVariable,
-            odict_values: ListVariable,
-            torch.nn.ParameterList: ListVariable,
-            torch.nn.ModuleList: ListVariable,
-            collections.deque: DequeVariable,
-        }[obj]
 
     _nonvar_fields = {
         "_checking_python_constant",
@@ -382,7 +379,7 @@ class BaseListVariable(VariableTracker):
         self,
         items: list[VariableTracker],
         mutation_type: MutationType | None = None,
-    ) -> "BaseListVariable":
+    ) -> "ListVariable":
         return type(self)(items, mutation_type=mutation_type)
 
     def debug_repr_helper(self, prefix: str, suffix: str) -> str:
@@ -453,8 +450,6 @@ class BaseListVariable(VariableTracker):
 
     call_tree_map_branch = _seq_tree_map_branch
     call_tree_map_with_path_branch = _seq_tree_map_with_path_branch
-    _seq_richcompare = _seq_richcompare
-    _index_or_raise = _seq_index_or_raise
 
     def mp_subscript_impl(
         self,
@@ -501,7 +496,7 @@ class BaseListVariable(VariableTracker):
         kwargs: dict[str, VariableTracker],
     ) -> VariableTracker:
         check_positional(tx, "index", len(args), 1, 3)
-        return self._index_or_raise(tx, args, kwargs, self._index_not_found_msg)
+        return _seq_index_or_raise(self, tx, args, kwargs, self._index_not_found_msg)
 
     def list_count(
         self,
@@ -677,7 +672,7 @@ class BaseListVariable(VariableTracker):
             return None
         # list_remove deletes in place (list_ass_slice) rather than calling the
         # public pop, whose arity differs per type (deque.pop takes no index).
-        idx = self._index_or_raise(tx, args, kwargs, self._remove_not_found_msg)
+        idx = _seq_index_or_raise(self, tx, args, kwargs, self._remove_not_found_msg)
         tx.output.side_effects.mutation(self)
         del self.items[idx.as_python_constant()]
         return ConstantVariable.create(None)
@@ -767,10 +762,282 @@ class BaseListVariable(VariableTracker):
             raise_observed_exception(ValueError, tx, args=["list modified during sort"])
         return ConstantVariable.create(None)
 
+    def tp_richcompare_impl(
+        self,
+        tx: "InstructionTranslatorBase",
+        other: VariableTracker,
+        op: str,
+    ) -> VariableTracker:
+        return _seq_richcompare(self, tx, other, op, list)
+
+    def python_type(self) -> type:
+        return list
+
+    def __repr__(self) -> str:
+        return f"{self.__class__.__name__}(length={len(self.items)})"
+
+    def debug_repr(self) -> str:
+        return self.debug_repr_helper("[", "]")
+
+    def tp_repr_impl(self, tx: "InstructionTranslatorBase") -> VariableTracker:
+        # https://github.com/python/cpython/blob/v3.13.3/Objects/listobject.c#L452-L503
+        with repr_guard(self) as recursive:
+            if recursive:
+                return VariableTracker.build(tx, "[...]")
+            items = ", ".join(tracked_repr(tx, item) for item in self.items)
+        return VariableTracker.build(tx, f"[{items}]")
+
+    def tp_new_impl(
+        self,
+        tx: "InstructionTranslatorBase",
+        args: list[VariableTracker],
+        kwargs: dict[str, VariableTracker],
+    ) -> VariableTracker:
+        # list.__new__(cls); `self` is the ListBuiltinVariable __new__ was
+        # found on, `args[0]` is the actual (possibly subclassed) cls.
+        # list.__new__ (PyType_GenericNew) ignores extra args *and* kwargs --
+        # population happens later via __init__.
+        from .builtin import ListBuiltinVariable
+
+        if not args:
+            return VariableTracker.tp_new_impl(self, tx, args, kwargs)
+        if isinstance(args[0], ListBuiltinVariable):
+            return ListVariable([], mutation_type=ValueMutationNew())
+        return tx.output.side_effects.track_new_user_defined_object(
+            self, args[0], [], tx=tx
+        )
+
+    def can_reconstruct(
+        self, codegen: "PyCodegen", *, visiting: set[int]
+    ) -> ReconstructionStatus:
+        if type(self) is not ListVariable:
+            return super().can_reconstruct(codegen, visiting=visiting)
+        return codegen.can_reconstruct_values(self.items, visiting=visiting)
+
+    def reconstruct(self, codegen: "PyCodegen") -> None:
+        # Only a sourceless object needs the empty-then-fill placeholder. Once
+        # it has a source -- including the TempLocalSource that
+        # codegen_save_tempvars assigns after materializing it -- the
+        # self-reference loads from that source, and caching a throwaway here
+        # would rebind every later codegen of this VT to the throwaway.
+        if self._contains_self_reference() and self.source is None:
+            # Self-referential list: create empty, cache, then extend
+            codegen.extend_output(
+                [
+                    create_instruction("BUILD_LIST", arg=0),
+                    create_dup_top(),
+                ]
+            )
+            codegen.add_cache(self)
+
+            codegen.foreach(self.items)
+            codegen.extend_output(
+                [
+                    create_instruction("BUILD_LIST", arg=len(self.items)),
+                    create_instruction("LIST_EXTEND", arg=1),
+                ]
+            )
+        else:
+            # Non-self-referential: use simple codegen
+            codegen.foreach(self.items)
+            codegen.append_output(create_instruction("BUILD_LIST", arg=len(self.items)))
+
+    def tp_iter_impl(self, tx: "InstructionTranslatorBase") -> VariableTracker:
+        # ref: https://github.com/python/cpython/blob/v3.13.0/Include/internal/pycore_list.h#L55-L59
+        return ListIteratorVariable(self.items, mutation_type=ValueMutationNew())
+
+    def sq_inplace_repeat_impl(
+        self,
+        tx: "InstructionTranslatorBase",
+        count: VariableTracker,
+    ) -> VariableTracker:
+        # list_inplace_repeat: https://github.com/python/cpython/blob/v3.13.13/Objects/listobject.c#L1071
+        if not self.is_mutable():
+            raise AssertionError(
+                f"sq_inplace_repeat_impl reached an immutable {type(self).__name__}; "
+                "every construction site should set mutation_type."
+            )
+        n = count.as_python_constant()
+        try:
+            new_items = self.items * n
+        except (MemoryError, OverflowError) as e:
+            raise_observed_exception(type(e), tx, args=list(e.args))
+        tx.output.side_effects.mutation(self)
+        self.items[:] = new_items
+        return self
+
+    def tp_init_impl(
+        self,
+        tx: "InstructionTranslatorBase",
+        args: list[VariableTracker],
+        kwargs: dict[str, VariableTracker],
+    ) -> VariableTracker:
+        # list___init___impl: clear the list, then extend with the optional
+        # iterable arg.
+        # https://github.com/python/cpython/blob/v3.13.0/Objects/listobject.c#L2966-L2986
+        no_keywords(tx, "list", kwargs)
+        check_positional(tx, "list", len(args), 0, 1)
+        tx.output.side_effects.mutation(self)
+        self.items.clear()
+        if len(args) == 1:
+            # list.__init__ uses the internal C-level extend, which bypasses a
+            # subclass's overridden extend/append (e.g. fx immutable_list).
+            ListVariable.list_extend(self, tx, args, {})
+        return ConstantVariable.create(None)
+
+    def sq_ass_item_impl(
+        self,
+        tx: "InstructionTranslatorBase",
+        key: VariableTracker,
+        value: VariableTracker | None,
+    ) -> VariableTracker:
+        # ref: https://github.com/python/cpython/blob/v3.13.0/Objects/listobject.c#L865-L890 (list_ass_item)
+        if not self.is_mutable():
+            return super().sq_ass_item_impl(tx, key, value)
+        # value=None signals delete (CPython NULL sentinel).
+        idx = key.nb_index_impl(tx).as_python_constant()
+        if not (0 <= idx < len(self.items)):
+            raise_observed_exception(
+                IndexError, tx, args=["list assignment index out of range"]
+            )
+        try:
+            if value is None:
+                self.items.__delitem__(idx)
+            else:
+                self.items[idx] = value
+        except (IndexError, TypeError) as e:
+            raise_observed_exception(type(e), tx, args=list(e.args))
+        tx.output.side_effects.mutation(self)
+        return ConstantVariable.create(None)
+
+    def mp_ass_subscript_impl(
+        self,
+        tx: "InstructionTranslatorBase",
+        key: VariableTracker,
+        value: VariableTracker | None,
+    ) -> VariableTracker:
+        # ref: https://github.com/python/cpython/blob/v3.13.0/Objects/listobject.c#L3119-L3150 (list_ass_subscript)
+        if not self.is_mutable():
+            return super().mp_ass_subscript_impl(tx, key, value)
+        # value=None signals delete (CPython NULL sentinel).
+        if pyindex_check(key.python_type()):
+            i = key.nb_index_impl(tx).as_python_constant()
+            if i < 0:
+                i += len(self.items)
+            # Explicit unbound dispatch
+            return ListVariable.sq_ass_item_impl(
+                self, tx, VariableTracker.build(tx, i), value
+            )
+        elif pyslice_check(key):
+            # CPython runs PySlice_Unpack first, which raises ValueError on
+            # step==0 before the iterable check.
+            key_as_const = key.as_python_constant()
+            if key_as_const.step == 0:
+                raise_observed_exception(
+                    ValueError, tx, args=["slice step cannot be zero"]
+                )
+            if value is None:
+                # delete slice
+                try:
+                    self.items.__delitem__(key_as_const)
+                except ValueError as exc:
+                    raise_observed_exception(
+                        ValueError,
+                        tx,
+                        args=list(exc.args),
+                    )
+                tx.output.side_effects.mutation(self)
+            else:
+                # assign slice
+                # CPython list_ass_subscript runs PySequence_Fast on value
+                # before the step==1 branch, so this message applies to all
+                # slice forms.
+                if not vt_is_iterable(value):
+                    msg = "must assign iterable to extended slice"
+                    step = key_as_const.step
+                    if step in (None, 1) and _cpython_has_simple_slice_bug():
+                        msg = "can only assign an iterable"
+                    raise_type_error(tx, msg)
+
+                value_unpack = unpack_iterable(tx, value)
+                try:
+                    self.items[key_as_const] = value_unpack
+                except ValueError as exc:
+                    raise_observed_exception(
+                        ValueError,
+                        tx,
+                        args=list(exc.args),
+                    )
+                tx.output.side_effects.mutation(self)
+        else:
+            raise_type_error(
+                tx,
+                f"list indices must be integers or slices, not {key.python_type_name()}",
+            )
+        return ConstantVariable.create(None)
+
+    def sq_concat_impl(
+        self,
+        tx: "InstructionTranslatorBase",
+        other: VariableTracker,
+    ) -> VariableTracker:
+        # Implements PySequence_Concat for sequences
+        # ref: https://github.com/python/cpython/blob/v3.13.0/Objects/listobject.c#L725-L773 (list_concat)
+        if not pylist_check(other):
+            raise_type_error(
+                tx,
+                f"can only concatenate list (not '{other.python_type_name()}') to list",
+            )
+
+        items = self.items + unpack_iterable(tx, other)
+        return ListVariable(items, mutation_type=ValueMutationNew())
+
+    def sq_inplace_concat_impl(
+        self,
+        tx: "InstructionTranslatorBase",
+        other: VariableTracker,
+    ) -> VariableTracker:
+        # Implements PySequence_InPlaceConcat for sequences
+        # ref: https://github.com/python/cpython/blob/v3.13.0/Objects/listobject.c#L1464-L1472
+        # Uses the native extend, which bypasses a subclass's overridden extend.
+        ListVariable.list_extend(self, tx, [other], {})
+        return self
+
+    def is_hashable(self) -> bool:
+        return False
+
+    def tp_hash_impl(self, tx: "InstructionTranslatorBase") -> tuple[int, bool]:
+        from ..exc import raise_type_error
+
+        raise_type_error(tx, f"unhashable type: '{self.python_type_name()}'")
+
+    def list_reversed(
+        self,
+        tx: "InstructionTranslatorBase",
+        args: list[VariableTracker],
+        kwargs: dict[str, VariableTracker],
+    ) -> VariableTracker:
+        # list __reversed__: reverse iterator over items.
+        return ListReverseIteratorVariable(  # noqa: RVT001
+            source_seq=self,
+            mutation_type=ValueMutationNew(),
+        )
+
     # ref: https://github.com/python/cpython/blob/c3aefdb9eff0734058376b96fc86d89b1a345d75/Objects/listobject.c#L3597-L3616
     tp_methods = {
+        "__getitem__": Method.from_slot(mp_subscript_impl),
+        "append": Method(list_append),
+        "extend": Method(list_extend),
+        "insert": Method(list_insert),
+        "pop": Method(list_pop),
+        "clear": Method(list_clear),
+        "copy": Method(list_copy),
+        "reverse": Method(list_reverse),
         "index": Method(list_index),
         "count": Method(list_count),
+        "remove": Method(list_remove),
+        "sort": Method(list_sort),
+        "__reversed__": Method(list_reversed),
     }
 
 
@@ -1181,293 +1448,6 @@ class RangeVariable(VariableTracker):  # noqa: RVT001
         # CPython range_hash: https://github.com/python/cpython/blob/e76aa128fe/Objects/rangeobject.c#L572
         # Symbolic bounds are specialized, as SymNodeVariable.tp_hash_impl does.
         return hash(self._specialize_bounds().as_python_constant()), False
-
-
-class ListVariable(BaseListVariable):  # noqa: RVT001
-    # PyList_Type: https://github.com/python/cpython/blob/v3.13.0/Objects/listobject.c#L3776
-    _cpython_type = list
-    # CPython 3.14 stopped including the repr of the searched value (gh-121288)
-    _index_not_found_msg = (
-        "list.index(x): x not in list"
-        if sys.version_info >= (3, 14)
-        else "{!r} is not in list"
-    )
-
-    def tp_richcompare_impl(
-        self,
-        tx: "InstructionTranslatorBase",
-        other: VariableTracker,
-        op: str,
-    ) -> VariableTracker:
-        return self._seq_richcompare(tx, other, op, list)
-
-    def python_type(self) -> type:
-        return list
-
-    def __repr__(self) -> str:
-        return f"{self.__class__.__name__}(length={len(self.items)})"
-
-    def debug_repr(self) -> str:
-        return self.debug_repr_helper("[", "]")
-
-    def tp_repr_impl(self, tx: "InstructionTranslatorBase") -> VariableTracker:
-        # https://github.com/python/cpython/blob/v3.13.3/Objects/listobject.c#L452-L503
-        with repr_guard(self) as recursive:
-            if recursive:
-                return VariableTracker.build(tx, "[...]")
-            items = ", ".join(tracked_repr(tx, item) for item in self.items)
-        return VariableTracker.build(tx, f"[{items}]")
-
-    def tp_new_impl(
-        self,
-        tx: "InstructionTranslatorBase",
-        args: list[VariableTracker],
-        kwargs: dict[str, VariableTracker],
-    ) -> VariableTracker:
-        # list.__new__(cls); `self` is the ListBuiltinVariable __new__ was
-        # found on, `args[0]` is the actual (possibly subclassed) cls.
-        # list.__new__ (PyType_GenericNew) ignores extra args *and* kwargs --
-        # population happens later via __init__.
-        from .builtin import ListBuiltinVariable
-
-        if not args:
-            return VariableTracker.tp_new_impl(self, tx, args, kwargs)
-        if isinstance(args[0], ListBuiltinVariable):
-            return ListVariable([], mutation_type=ValueMutationNew())
-        return tx.output.side_effects.track_new_user_defined_object(
-            self, args[0], [], tx=tx
-        )
-
-    def can_reconstruct(
-        self, codegen: "PyCodegen", *, visiting: set[int]
-    ) -> ReconstructionStatus:
-        if type(self) is not ListVariable:
-            return super().can_reconstruct(codegen, visiting=visiting)
-        return codegen.can_reconstruct_values(self.items, visiting=visiting)
-
-    def reconstruct(self, codegen: "PyCodegen") -> None:
-        # Only a sourceless object needs the empty-then-fill placeholder. Once
-        # it has a source -- including the TempLocalSource that
-        # codegen_save_tempvars assigns after materializing it -- the
-        # self-reference loads from that source, and caching a throwaway here
-        # would rebind every later codegen of this VT to the throwaway.
-        if self._contains_self_reference() and self.source is None:
-            # Self-referential list: create empty, cache, then extend
-            codegen.extend_output(
-                [
-                    create_instruction("BUILD_LIST", arg=0),
-                    create_dup_top(),
-                ]
-            )
-            codegen.add_cache(self)
-
-            codegen.foreach(self.items)
-            codegen.extend_output(
-                [
-                    create_instruction("BUILD_LIST", arg=len(self.items)),
-                    create_instruction("LIST_EXTEND", arg=1),
-                ]
-            )
-        else:
-            # Non-self-referential: use simple codegen
-            codegen.foreach(self.items)
-            codegen.append_output(create_instruction("BUILD_LIST", arg=len(self.items)))
-
-    def tp_iter_impl(self, tx: "InstructionTranslatorBase") -> VariableTracker:
-        # ref: https://github.com/python/cpython/blob/v3.13.0/Include/internal/pycore_list.h#L55-L59
-        return ListIteratorVariable(self.items, mutation_type=ValueMutationNew())
-
-    def sq_inplace_repeat_impl(
-        self,
-        tx: "InstructionTranslatorBase",
-        count: VariableTracker,
-    ) -> VariableTracker:
-        # list_inplace_repeat: https://github.com/python/cpython/blob/v3.13.13/Objects/listobject.c#L1071
-        if not self.is_mutable():
-            raise AssertionError(
-                f"sq_inplace_repeat_impl reached an immutable {type(self).__name__}; "
-                "every construction site should set mutation_type."
-            )
-        n = count.as_python_constant()
-        try:
-            new_items = self.items * n
-        except (MemoryError, OverflowError) as e:
-            raise_observed_exception(type(e), tx, args=list(e.args))
-        tx.output.side_effects.mutation(self)
-        self.items[:] = new_items
-        return self
-
-    def tp_init_impl(
-        self,
-        tx: "InstructionTranslatorBase",
-        args: list[VariableTracker],
-        kwargs: dict[str, VariableTracker],
-    ) -> VariableTracker:
-        # list___init___impl: clear the list, then extend with the optional
-        # iterable arg.
-        # https://github.com/python/cpython/blob/v3.13.0/Objects/listobject.c#L2966-L2986
-        no_keywords(tx, "list", kwargs)
-        check_positional(tx, "list", len(args), 0, 1)
-        tx.output.side_effects.mutation(self)
-        self.items.clear()
-        if len(args) == 1:
-            # list.__init__ uses the internal C-level extend, which bypasses a
-            # subclass's overridden extend/append (e.g. fx immutable_list).
-            ListVariable.list_extend(self, tx, args, {})
-        return ConstantVariable.create(None)
-
-    def sq_ass_item_impl(
-        self,
-        tx: "InstructionTranslatorBase",
-        key: VariableTracker,
-        value: VariableTracker | None,
-    ) -> VariableTracker:
-        # ref: https://github.com/python/cpython/blob/v3.13.0/Objects/listobject.c#L865-L890 (list_ass_item)
-        if not self.is_mutable():
-            return super().sq_ass_item_impl(tx, key, value)
-        # value=None signals delete (CPython NULL sentinel).
-        idx = key.nb_index_impl(tx).as_python_constant()
-        if not (0 <= idx < len(self.items)):
-            raise_observed_exception(
-                IndexError, tx, args=["list assignment index out of range"]
-            )
-        try:
-            if value is None:
-                self.items.__delitem__(idx)
-            else:
-                self.items[idx] = value
-        except (IndexError, TypeError) as e:
-            raise_observed_exception(type(e), tx, args=list(e.args))
-        tx.output.side_effects.mutation(self)
-        return ConstantVariable.create(None)
-
-    def mp_ass_subscript_impl(
-        self,
-        tx: "InstructionTranslatorBase",
-        key: VariableTracker,
-        value: VariableTracker | None,
-    ) -> VariableTracker:
-        # ref: https://github.com/python/cpython/blob/v3.13.0/Objects/listobject.c#L3119-L3150 (list_ass_subscript)
-        if not self.is_mutable():
-            return super().mp_ass_subscript_impl(tx, key, value)
-        # value=None signals delete (CPython NULL sentinel).
-        if pyindex_check(key.python_type()):
-            i = key.nb_index_impl(tx).as_python_constant()
-            if i < 0:
-                i += len(self.items)
-            # Explicit unbound dispatch
-            return ListVariable.sq_ass_item_impl(
-                self, tx, VariableTracker.build(tx, i), value
-            )
-        elif pyslice_check(key):
-            # CPython runs PySlice_Unpack first, which raises ValueError on
-            # step==0 before the iterable check.
-            key_as_const = key.as_python_constant()
-            if key_as_const.step == 0:
-                raise_observed_exception(
-                    ValueError, tx, args=["slice step cannot be zero"]
-                )
-            if value is None:
-                # delete slice
-                try:
-                    self.items.__delitem__(key_as_const)
-                except ValueError as exc:
-                    raise_observed_exception(
-                        ValueError,
-                        tx,
-                        args=list(exc.args),
-                    )
-                tx.output.side_effects.mutation(self)
-            else:
-                # assign slice
-                # CPython list_ass_subscript runs PySequence_Fast on value
-                # before the step==1 branch, so this message applies to all
-                # slice forms.
-                if not vt_is_iterable(value):
-                    msg = "must assign iterable to extended slice"
-                    step = key_as_const.step
-                    if step in (None, 1) and _cpython_has_simple_slice_bug():
-                        msg = "can only assign an iterable"
-                    raise_type_error(tx, msg)
-
-                value_unpack = unpack_iterable(tx, value)
-                try:
-                    self.items[key_as_const] = value_unpack
-                except ValueError as exc:
-                    raise_observed_exception(
-                        ValueError,
-                        tx,
-                        args=list(exc.args),
-                    )
-                tx.output.side_effects.mutation(self)
-        else:
-            raise_type_error(
-                tx,
-                f"list indices must be integers or slices, not {key.python_type_name()}",
-            )
-        return ConstantVariable.create(None)
-
-    def sq_concat_impl(
-        self,
-        tx: "InstructionTranslatorBase",
-        other: VariableTracker,
-    ) -> VariableTracker:
-        # Implements PySequence_Concat for sequences
-        # ref: https://github.com/python/cpython/blob/v3.13.0/Objects/listobject.c#L725-L773 (list_concat)
-        if not pylist_check(other):
-            raise_type_error(
-                tx,
-                f"can only concatenate list (not '{other.python_type_name()}') to list",
-            )
-
-        items = self.items + unpack_iterable(tx, other)
-        return ListVariable(items, mutation_type=ValueMutationNew())
-
-    def sq_inplace_concat_impl(
-        self,
-        tx: "InstructionTranslatorBase",
-        other: VariableTracker,
-    ) -> VariableTracker:
-        # Implements PySequence_InPlaceConcat for sequences
-        # ref: https://github.com/python/cpython/blob/v3.13.0/Objects/listobject.c#L1464-L1472
-        # Uses the native extend, which bypasses a subclass's overridden extend.
-        ListVariable.list_extend(self, tx, [other], {})
-        return self
-
-    def is_hashable(self) -> bool:
-        return False
-
-    def tp_hash_impl(self, tx: "InstructionTranslatorBase") -> tuple[int, bool]:
-        from ..exc import raise_type_error
-
-        raise_type_error(tx, f"unhashable type: '{self.python_type_name()}'")
-
-    def list_reversed(
-        self,
-        tx: "InstructionTranslatorBase",
-        args: list[VariableTracker],
-        kwargs: dict[str, VariableTracker],
-    ) -> VariableTracker:
-        # list __reversed__: reverse iterator over items.
-        return ListReverseIteratorVariable(  # noqa: RVT001
-            source_seq=self,
-            mutation_type=ValueMutationNew(),
-        )
-
-    # ref: https://github.com/python/cpython/blob/c3aefdb9eff0734058376b96fc86d89b1a345d75/Objects/listobject.c#L3597-L3616
-    tp_methods = {
-        "__getitem__": Method.from_slot(BaseListVariable.mp_subscript_impl),
-        "append": Method(BaseListVariable.list_append),
-        "extend": Method(BaseListVariable.list_extend),
-        "insert": Method(BaseListVariable.list_insert),
-        "pop": Method(BaseListVariable.list_pop),
-        "clear": Method(BaseListVariable.list_clear),
-        "copy": Method(BaseListVariable.list_copy),
-        "reverse": Method(BaseListVariable.list_reverse),
-        "remove": Method(BaseListVariable.list_remove),
-        "sort": Method(BaseListVariable.list_sort),
-        "__reversed__": Method(list_reversed),
-    }
 
 
 class DequeVariable(VariableTracker):  # noqa: RVT001
