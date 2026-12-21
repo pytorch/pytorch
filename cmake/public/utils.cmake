@@ -152,7 +152,7 @@ endmacro()
 # the request
 function(pytorch_guard_explicit_request option feature reason)
   if(_${option}_EXPLICITLY_SET AND ${option})
-    string(JOIN " " _advice ${ARGN})
+    string(JOIN " " _advice "${ARGN}")
     message(FATAL_ERROR
       "PyTorch: ${feature} was explicitly requested (${option}=1) but ${reason}. "
       "${_advice} "

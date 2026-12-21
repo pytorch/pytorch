@@ -7,8 +7,9 @@
 ##############################################################################
 # Record whether <option> was set by the user and not just defaulted.
 #
-# call this right above the option's own option() / cmake_dependent_option()
-# line, passing the doc string that declaration uses. the cache entry found
+# prefer the record_explicit_request_* wrappers over calling this by hand:
+# they sit with the option's own option() / cmake_dependent_option() line
+# and pass the doc string that declaration uses. the cache entry found
 # there was set by the user (-D or an initial cache script with its own
 # wording), forwarded from the env by cmake/EnvVarForwarding.cmake, or
 # written by an earlier configure's declaration or fallback, and only the
