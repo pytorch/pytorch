@@ -505,7 +505,19 @@ class TensorVariable(VariableTracker):
         """Source of the graph input this tensor is (possibly a source-less alias like x.contiguous()), else None."""
         if self.source is not None:
             return self.source
-        self_fake = self.proxy.node.meta.get("example_value")
+        node = self.graph_input_node(tx)
+        arg = node.meta.get("grapharg") if node is not None else None
+        return arg.source if arg is not None else None
+
+    def graph_input_node(self, tx: "InstructionTranslatorBase") -> torch.fx.Node | None:
+        """Find the original argument even through an identity-preserving alias."""
+        node = self.proxy.node
+        arg = node.meta.get("grapharg")
+        if arg is not None and arg.is_tensor:
+            return node
+        if node.op == "get_attr" and node.target in tx.output.nn_modules:
+            return node
+        self_fake = node.meta.get("example_value")
         if self_fake is None:
             return None
         # Use the root tracer: inside a higher-order op, tx.output.graph is the subgraph,
@@ -513,7 +525,13 @@ class TensorVariable(VariableTracker):
         for node in tx.output.root_tracer.graph.find_nodes(op="placeholder"):
             arg = node.meta.get("grapharg")
             if arg is not None and arg.fake_tensor is self_fake:
-                return arg.source
+                return node
+        for node in tx.output.root_tracer.graph.find_nodes(op="get_attr"):
+            if (
+                node.meta.get("example_value") is self_fake
+                and node.target in tx.output.nn_modules
+            ):
+                return node
         return None
 
     def _sync_if_inplace_mutation(

@@ -948,6 +948,7 @@ class ConstDictKeySource(ChainedSource):
 @dataclass_with_cached_hash(frozen=True)
 class NonSerializableSetGetItemSource(ChainedSource):
     index: int
+    is_exact_set: bool = False
 
     def __post_init__(self) -> None:
         from .variables import ConstantVariable
@@ -992,6 +993,22 @@ class NonSerializableSetGetItemSource(ChainedSource):
 
     def is_dict_key(self) -> bool:
         return False
+
+
+@dataclass_with_cached_hash(frozen=True)
+class SetPopSource(ChainedSource):
+    """The next member of a captured set, read before its pop is replayed."""
+
+    def reconstruct(self, codegen: "PyCodegen") -> None:
+        codegen.add_push_null(
+            lambda: codegen.load_import_from("torch._C._dynamo.guards", "set_peek_pop")
+        )
+        codegen(self.base)
+        codegen.extend_output(create_call_function(1, False))
+
+    @functools.cached_property
+    def _name_template(self) -> str:
+        return "___set_peek_pop({0})"
 
 
 # Used to access an item from the dictionary
@@ -1624,6 +1641,15 @@ def is_from_attr_proxy_source(source: Source) -> bool:
         return True
     if isinstance(source, ChainedSource):
         return is_from_attr_proxy_source(source.base)
+    return False
+
+
+@functools.lru_cache
+def is_from_set_member(source: Source) -> bool:
+    if isinstance(source, NonSerializableSetGetItemSource):
+        return source.is_exact_set
+    if isinstance(source, ChainedSource):
+        return is_from_set_member(source.base)
     return False
 
 

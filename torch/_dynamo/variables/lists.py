@@ -42,6 +42,7 @@ from ..exc import (
     unimplemented,
     Unsupported,
 )
+from ..source import is_from_set_member
 from ..utils import (
     _unpack_fast_types,
     check_positional,
@@ -416,10 +417,22 @@ class BaseListVariable(VariableTracker):
         if cmp_op is operator.ne and len(left) != len(right):
             return ConstantVariable.create(True)
 
+        set_key = accepted_type is tuple and (
+            (self.source is not None and is_from_set_member(self.source))
+            or (other.source is not None and is_from_set_member(other.source))
+        )
         sym_eq_acc = None
         for a, b in zip(left, right):
             # CPython uses PyObject_RichCompareBool per element, which has
             # an identity shortcut before the full do_richcompare dispatch.
+            if (
+                set_key
+                and a.is_tensor()
+                and b.is_tensor()
+                and a.as_proxy().node.meta["example_value"]
+                is b.as_proxy().node.meta["example_value"]
+            ):
+                continue
             eq_result = generic_richcompare_bool(tx, a, b, "__eq__")
             if eq_result.is_python_constant():
                 if not eq_result.as_python_constant():
@@ -2123,11 +2136,21 @@ class TupleVariable(BaseListVariable):  # noqa: RVT001
         # so tuplehash sees the original hash values — matching CPython exactly.
         from .hashable import RawHash
         from .object_protocol import generic_hash_impl
+        from .tensor import TensorVariable
 
         is_fake = False
         raw_hashes = []
         for item in self.items:
             h, fake = generic_hash_impl(tx, item)
+            # Captured sets retain the original tuple hash. An input tensor
+            # must contribute its runtime identity, even through an alias.
+            if fake and isinstance(item, TensorVariable):
+                node = item.graph_input_node(tx)
+                if node is not None:
+                    h = id(tx.output.example_value_from_input_node(node))
+                    arg = node.meta.get("grapharg")
+                    if arg is not None and arg.source is not None:
+                        tx.output.tensor_key_sources.add(arg.source)
             is_fake = is_fake or fake
             raw_hashes.append(RawHash(h))
         return hash(tuple(raw_hashes)), is_fake

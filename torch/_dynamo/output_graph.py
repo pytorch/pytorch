@@ -500,6 +500,8 @@ class OutputGraphGuardsState:
     fx_annotation: dict[str, Any] | None = None
     # ___unnamed_scope_* key -> source of the namespace it was minted for
     unnamed_scope_sources: dict[str, Source] = dc_field(default_factory=dict)
+    # A tuple key can distinguish two otherwise interchangeable parameters.
+    tensor_key_sources: set[Source] = dc_field(default_factory=set)
 
     @property
     def shape_env(self) -> ShapeEnv:
@@ -520,6 +522,7 @@ class OutputGraphGuardsState:
             global_scope=self.global_scope,
             torch_function_mode_stack=self.torch_function_mode_stack,
             guard_on_key_order=self.guard_on_key_order,
+            tensor_key_sources=self.tensor_key_sources,
             input_source_to_sizes_strides=self.input_source_to_sizes_strides,
             dual_level=self.dual_level,
             functorch_layers=self.functorch_layers,
@@ -709,6 +712,7 @@ class OutputGraphCommon(OutputGraphGuardsState):
             output_graph_guards_state.compile_on_one_rank,
             fx_annotation=output_graph_guards_state.fx_annotation,
             unnamed_scope_sources=output_graph_guards_state.unnamed_scope_sources,
+            tensor_key_sources=output_graph_guards_state.tensor_key_sources,
         )
 
         self.import_sources = import_sources or {}

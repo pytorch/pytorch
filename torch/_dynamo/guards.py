@@ -61,6 +61,8 @@ from torch._C._dynamo.guards import (
     install_storage_overlapping_guard,
     install_symbolic_shape_guard,
     profile_guard_manager,
+    set_peek_pop,
+    set_storage_matches as _set_storage_matches,
 )
 from torch._C._functorch import (
     get_unwrapped,
@@ -112,6 +114,7 @@ from torch._dynamo.source import (
     is_from_flatten_script_object_source,
     is_from_local_source,
     is_from_optimizer_source,
+    is_from_set_member,
     is_from_skip_guard_source,
     is_from_unspecialized_builtin_nn_module_source,
     TensorProperty,
@@ -202,6 +205,7 @@ from .source import (
     NumpyTensorSource,
     OptimizerSource,
     ScriptObjectQualifiedNameSource,
+    SetPopSource,
     ShapeEnvSource,
     SubclassAttrListSource,
     TorchFunctionModeStackSource,
@@ -232,6 +236,7 @@ from .utils import (
     dict_keys,
     enumerate_items_with_dict_position,
     get_current_stream,
+    get_static_address_type,
     get_torch_function_mode_stack,
     get_torch_function_mode_stack_at,
     InvalidOrderedDict,
@@ -483,6 +488,10 @@ def _get_closure_vars() -> dict[str, object]:
             "___list_reverseiterator_len": list_reverseiterator_len,
             "___list_reverseiterator_backing_list": list_reverseiterator_backing_list,
             "___set_getitem": set_getitem,
+            "___set_peek_pop": set_peek_pop,
+            "___set_storage_matches": _set_storage_matches,
+            "___identity_set_contains": _identity_set_contains,
+            "___set_has_scalar_keys": _set_has_scalar_keys,
             "___dataclass_fields": dataclass_fields,
             "___namedtuple_fields": lambda x: x._fields,
             "___get_torch_function_mode_stack_at": get_torch_function_mode_stack_at,
@@ -856,6 +865,40 @@ def _native_subscript_matches(
     return False
 
 
+# Exact scalar keys have builtin equality, even when their hashes collide.
+# Check type identities without invoking a user metaclass's equality or hash.
+_SCALAR_SET_KEY_TYPES = (
+    int,
+    bool,
+    float,
+    complex,
+    str,
+    bytes,
+    type(None),
+    types.BuiltinFunctionType,
+)
+_SCALAR_SET_KEY_TYPE_IDS = frozenset(map(id, _SCALAR_SET_KEY_TYPES))
+_SCALAR_SET_KEY_CHECK = ("types", _SCALAR_SET_KEY_TYPES)
+
+
+def _set_has_scalar_keys(value: object) -> bool:
+    return _set_storage_matches(value, _SCALAR_SET_KEY_CHECK)
+
+
+def _identity_set_contains(value: object, key: object) -> bool | None:
+    if (
+        type(value) is set
+        and inspect.getattr_static(type(key), "__hash__") is object.__hash__
+        and all(
+            inspect.getattr_static(type(member), "__eq__") is object.__eq__
+            for member in value
+        )
+        and inspect.getattr_static(type(key), "__eq__") is object.__eq__
+    ):
+        return key in value
+    return None
+
+
 def _ordered_dict_order(value: object) -> tuple[int, ...] | None:
     if not issubclass(type(value), collections.OrderedDict):
         return None
@@ -941,6 +984,7 @@ class GuardBuilder(GuardBuilderBase):
         self.no_tensor_aliasing_names: list[str] = []
         self.no_tensor_aliasing_sources: list[Source] = []
         self.no_tensor_aliasing_guard_managers: list[GuardManager] = []
+        self._static_set_key_ids: set[int] = set()
 
         self.check_fn_manager: CheckFunctionManager = check_fn_manager
 
@@ -1603,6 +1647,12 @@ class GuardBuilder(GuardBuilderBase):
                 example_value=example_value,
                 guard_manager_enum=guard_manager_enum,
             )
+        if istype(source, SetPopSource):
+            return base_guard_manager.set_pop_manager(
+                source=source_name,
+                example_value=example_value,
+                guard_manager_enum=guard_manager_enum,
+            )
         if istype(source, WeakRefCallSource):
             return base_guard_manager.weakref_call_manager(
                 source=source_name,
@@ -1979,6 +2029,19 @@ class GuardBuilder(GuardBuilderBase):
         self.already_added_code_parts.add(code)
 
     @register_guard_check_spec(
+        get_metadata_fn=lambda guard, value: None,
+        eval_fn=lambda value, metadata: _set_has_scalar_keys(value),
+    )
+    def SET_SCALAR_KEYS(self, guard: Guard) -> None:
+        # Run before SET_CONTAINS: a cached membership guard must not execute a
+        # new key's custom __eq__ while checking whether to recompile.
+        code = f"___set_has_scalar_keys({self.arg_ref(guard)})"
+        self._set_guard_export_info(guard, [code])
+        self.get_guard_manager(guard).add_set_storage_guard(
+            _SCALAR_SET_KEY_CHECK, get_verbose_code_parts(code, guard), guard.user_stack
+        )
+
+    @register_guard_check_spec(
         get_metadata_fn=lambda guard, value: _guard_create_fn_keyword(guard, "key"),
         eval_fn=lambda value, metadata: metadata in value,
     )
@@ -2029,6 +2092,44 @@ class GuardBuilder(GuardBuilderBase):
             guard.user_stack,
         )
         self.already_added_code_parts.add(code)
+
+    @register_guard_check_spec(
+        get_metadata_fn=lambda guard, value: _guard_create_fn_keyword(
+            guard, "expected"
+        ),
+        eval_fn=_set_storage_matches,
+    )
+    def SET_STORAGE_LAYOUT(self, guard: Guard, expected: tuple[object, ...]) -> None:
+        # Equal contents can have different probe chains or pop cursors.
+        code = f"___set_storage_matches({self.arg_ref(guard)}, {expected!r})"
+        self._set_guard_export_info(guard, [code])
+        self.get_guard_manager(guard).add_set_storage_guard(
+            expected,
+            get_verbose_code_parts(code, guard),
+            guard.user_stack,
+        )
+
+    # A nested subgraph reuse check cannot evaluate both input sources.
+    @unsupported_guard_check_spec
+    def IDENTITY_SET_CONTAINS(self, guard: Guard, key: Source, expected: bool) -> None:
+        code = f"___identity_set_contains({self.arg_ref(guard)}, {self.arg_ref(key.name)}) is {expected!r}"
+        self._set_pair_guard(guard, key, code)
+
+    @unsupported_guard_check_spec
+    def DISTINCT_SET_INPUTS(self, guard: Guard, other: Source) -> None:
+        code = f"{self.arg_ref(guard)} is not {self.arg_ref(other.name)}"
+        self._set_pair_guard(guard, other, code)
+
+    def _set_pair_guard(self, guard: Guard, key: Source, code: str) -> None:
+        if self.save_guards:
+            if name := get_local_source_name(key):
+                self.check_fn_manager.additional_used_local_vars.add(name)
+            if name := get_global_source_name(key):
+                self.check_fn_manager.additional_used_global_vars.add(name)
+        self._set_guard_export_info(guard, [code])
+        self.add_python_lambda_leaf_guard_to_root(
+            [code], get_verbose_code_parts(code, guard)
+        )
 
     @register_guard_check_spec(
         get_metadata_fn=lambda guard, value: value,
@@ -2134,6 +2235,11 @@ class GuardBuilder(GuardBuilderBase):
         #     raise AssertionError(f"{guard.name} is a module, use MODULE_MATCH guard")
         return self.id_match_unchecked(guard, recompile_hint)
 
+    def _record_tensor_alias_guard(self, guard: Guard, name: str) -> None:
+        self.no_tensor_aliasing_names.append(name)
+        self.no_tensor_aliasing_sources.append(guard.originating_source)
+        self.no_tensor_aliasing_guard_managers.append(self.get_guard_manager(guard))
+
     def id_match_unchecked(
         self, guard: Guard, recompile_hint: str | None = None
     ) -> None:
@@ -2155,6 +2261,26 @@ class GuardBuilder(GuardBuilderBase):
             get_verbose_code_parts(code, guard, recompile_hint),
             guard.user_stack,
         )
+
+        output_graph = self.check_fn_manager.output_graph
+        # A static tensor used for lookup or stored in a set key only gets
+        # ID_MATCH. Another input can start aliasing it on a later call.
+        if (
+            isinstance(val, torch.Tensor)
+            and id_val not in self._static_set_key_ids
+            and (
+                is_from_set_member(guard.originating_source)
+                or (
+                    output_graph is not None
+                    and guard.originating_source in output_graph.tensor_key_sources
+                )
+            )
+            and get_static_address_type(val) == "guarded"
+        ):
+            # Two ID_MATCH guards for the same static tensor already prove
+            # aliasing (e.g. a local lookup into a global set).
+            self._static_set_key_ids.add(id_val)
+            self._record_tensor_alias_guard(guard, ref)
 
         # Keep track of ID_MATCH'd objects. This will be used to modify the
         # cache size logic
@@ -3540,6 +3666,7 @@ class GuardBuilder(GuardBuilderBase):
                 # guard overhead.
                 # For numpy tensors, since those are ephemeral, we don't have to
                 # insert aliasing guards on them
+                output_graph = self.check_fn_manager.output_graph
                 if not (
                     config.skip_no_tensor_aliasing_guards_on_parameters
                     and (
@@ -3548,14 +3675,13 @@ class GuardBuilder(GuardBuilderBase):
                             guard.originating_source
                         )
                     )
+                    and guard.originating_source not in output_graph.tensor_key_sources
+                    and not is_from_set_member(guard.originating_source)
                 ) and not isinstance(guard.originating_source, NumpyTensorSource):
                     # Keep track of all the tensor guard managers to insert
                     # NoAliasing check at the end.
-                    self.no_tensor_aliasing_names.append(tensor_name)
-                    self.no_tensor_aliasing_sources.append(guard.originating_source)
-                    self.no_tensor_aliasing_guard_managers.append(guard_manager)
+                    self._record_tensor_alias_guard(guard, tensor_name)
 
-                output_graph = self.check_fn_manager.output_graph
                 metadata = output_graph.input_source_to_sizes_strides[
                     guard.originating_source
                 ]
