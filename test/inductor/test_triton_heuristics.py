@@ -1269,18 +1269,18 @@ class TestTritonHeuristics(TestCase):
         "cc,size_hints,num_dynamic,extra",
         [
             subtest((103, {"x": 8192, "r0_": 1024}, 0, {}), name="small_x"),
-            subtest((103, {"x": 65536, "r0_": 256}, 0, {}), name="small_r"),
-            subtest((103, {"x": 65536, "r0_": 1024}, 1, {}), name="dynamic"),
-            subtest((90, {"x": 65536, "r0_": 1024}, 0, {}), name="sm90"),
-            subtest((100, {"x": 65536, "r0_": 1024}, 0, {}), name="sm100"),
+            subtest((103, {"x": 131072, "r0_": 256}, 0, {}), name="small_r"),
+            subtest((103, {"x": 131072, "r0_": 1024}, 1, {}), name="dynamic"),
+            subtest((90, {"x": 131072, "r0_": 1024}, 0, {}), name="sm90"),
+            subtest((100, {"x": 131072, "r0_": 1024}, 0, {}), name="sm100"),
             subtest(
-                (103, {"x": 65536, "r0_": 1024}, 0, {"deterministic": True}),
+                (103, {"x": 131072, "r0_": 1024}, 0, {"deterministic": True}),
                 name="deterministic",
             ),
             subtest(
                 (
                     103,
-                    {"x": 65536, "r0_": 1024},
+                    {"x": 131072, "r0_": 1024},
                     0,
                     {"force_filter_reduction_configs": True},
                 ),
@@ -1289,15 +1289,20 @@ class TestTritonHeuristics(TestCase):
             subtest(
                 (
                     103,
-                    {"x": 65536, "r0_": 1024},
+                    {"x": 131072, "r0_": 1024},
                     0,
                     {"are_deterministic_algorithms_enabled": True},
                 ),
                 name="are_deterministic_algorithms_enabled",
             ),
             subtest(
-                (103, {"x": 65536, "r0_": 1024}, 0, {"device_type": "hip"}),
-                name="hip",
+                (
+                    103,
+                    {"x": 131072, "r0_": 1024},
+                    0,
+                    {"skip_extra_autotune_configs": True},
+                ),
+                name="skip_extra_autotune_configs",
             ),
         ],
     )

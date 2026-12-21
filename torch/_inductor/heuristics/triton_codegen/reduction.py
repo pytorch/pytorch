@@ -424,14 +424,14 @@ class ReductionHeuristic(CodegenConfigHeuristics):
         # once and reuse that winner for every size.
         sm103_outer_configs: list[Config] = []
         if (
-            triton_meta["device"].type == "cuda"
-            and triton_meta["device"].cc == 103  # B300/GB300
+            triton_meta["device"].cc == 103  # B300/GB300
             and reduction_hint == ReductionHint.OUTER
             and "y" not in size_hints
             and num_dynamic == 0
             and size_hints["x"] >= 16384
             and rnumel >= 512
             and not is_deterministic_mode(inductor_meta)
+            and not inductor_meta.get("skip_extra_autotune_configs")
         ):
             sm103_outer_configs.append(
                 make_config(8, 128, num_warps=4, register_intensive=register_intensive)
