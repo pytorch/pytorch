@@ -10376,6 +10376,7 @@ class TestBinaryDispatchRouting(TestCaseMPS):
             "probe op unexpectedly found a kernel -- dispatcher should always fail")
         return msg
 
+    # Dense keys end in the scalar buffer index (0 for two tensors).
     def _assert_kernel(self, msg, expected):
         self.assertIn(
             f"Failed to create function state object for: {expected}", msg,
@@ -10384,7 +10385,7 @@ class TestBinaryDispatchRouting(TestCaseMPS):
     def test_dense_contiguous(self):
         a = torch.empty(8, dtype=torch.float32, device="mps")
         b = torch.empty(8, dtype=torch.float32, device="mps")
-        self._assert_kernel(self._probe(a, b), "probe_dense_float_float")
+        self._assert_kernel(self._probe(a, b), "probe_dense_float_float:0")
 
     def test_strided(self):
         a = torch.empty(16, dtype=torch.float32, device="mps")[::2]
@@ -10394,7 +10395,7 @@ class TestBinaryDispatchRouting(TestCaseMPS):
     def test_dense_cast(self):
         a = torch.empty(8, dtype=torch.int32, device="mps")
         b = torch.empty(8, dtype=torch.float32, device="mps")
-        self._assert_kernel(self._probe(a, b), "probe_dense_cast_float_float")
+        self._assert_kernel(self._probe(a, b), "probe_dense_cast_float_float:0")
 
     def test_strided_cast(self):
         a = torch.empty(16, dtype=torch.int32, device="mps")[::2]
@@ -10404,12 +10405,12 @@ class TestBinaryDispatchRouting(TestCaseMPS):
     def test_dense_scalar_rhs(self):
         a = torch.empty(8, dtype=torch.float32, device="mps")
         b = torch.empty((), dtype=torch.float32, device="mps")
-        self._assert_kernel(self._probe(a, b), "probe_dense_scalar_float_float")
+        self._assert_kernel(self._probe(a, b), "probe_dense_float_float:2")
 
     def test_dense_scalar_lhs(self):
         a = torch.empty((), dtype=torch.float32, device="mps")
         b = torch.empty(8, dtype=torch.float32, device="mps")
-        self._assert_kernel(self._probe(a, b), "probe_dense_scalar_lhs_float_float")
+        self._assert_kernel(self._probe(a, b), "probe_dense_float_float:1")
 
     def test_dense_scalar_cast(self):
         # Tensor int + scalar float -> tensor dtype != common, so the
@@ -10418,7 +10419,7 @@ class TestBinaryDispatchRouting(TestCaseMPS):
         a = torch.empty(8, dtype=torch.int32, device="mps")
         b = torch.empty((), dtype=torch.float32, device="mps")
         self._assert_kernel(
-            self._probe(a, b), "probe_dense_scalar_cast_float_float")
+            self._probe(a, b), "probe_dense_cast_float_float:2")
 
     def test_scalar_host_promote_float(self):
         # float tensor + int scalar: tensor matches common, scalar is
@@ -10427,7 +10428,7 @@ class TestBinaryDispatchRouting(TestCaseMPS):
         a = torch.empty(8, dtype=torch.float32, device="mps")
         b = torch.empty((), dtype=torch.int64, device="mps")
         self._assert_kernel(
-            self._probe(a, b), "probe_dense_scalar_float_float")
+            self._probe(a, b), "probe_dense_float_float:2")
 
     def test_scalar_host_promote_complex(self):
         # cfloat tensor + int scalar: complex backed by float32, so host
@@ -10435,7 +10436,7 @@ class TestBinaryDispatchRouting(TestCaseMPS):
         a = torch.empty(8, dtype=torch.complex64, device="mps")
         b = torch.empty((), dtype=torch.int64, device="mps")
         self._assert_kernel(
-            self._probe(a, b), "probe_dense_scalar_float2_float2")
+            self._probe(a, b), "probe_dense_float2_float2:2")
 
     def test_broadcast_strided(self):
         # A broadcasting operand has no dedicated kernel: the strided kernel
@@ -10461,7 +10462,7 @@ class TestBinaryDispatchRouting(TestCaseMPS):
         b_small = torch.empty(64, dtype=torch.float32, device="mps")
         self._assert_kernel(
             self._probe(a_small, b_small, ilp_threshold=128),
-            "probe_dense_float_float")
+            "probe_dense_float_float:0")
         a_large = torch.empty(256, dtype=torch.float32, device="mps")
         b_large = torch.empty(256, dtype=torch.float32, device="mps")
         self._assert_kernel(
@@ -10475,7 +10476,7 @@ class TestBinaryDispatchRouting(TestCaseMPS):
         b = torch.empty(8, dtype=torch.float32, device="mps")
         self._assert_kernel(
             self._probe(a, b, alpha=2.0),
-            "probe_dense_float_float_float")
+            "probe_dense_float_float_float:0")
 
     def test_castout_routes_to_strided_castout(self):
         # natural=kBool with float `out=` forces the strided_castout path
@@ -10495,7 +10496,7 @@ class TestBinaryDispatchRouting(TestCaseMPS):
         out = torch.empty(8, dtype=torch.bool, device="mps")
         self._assert_kernel(
             self._probe(a, b, out=out, natural=torch.bool),
-            "probe_dense_bool_float")
+            "probe_dense_bool_float:0")
 
 
 # Sliced/narrowed views route through the inner_contiguous kernels once

@@ -871,7 +871,8 @@ void MetalShaderLibrary::exec_binary_kernel_with_params(TensorIteratorBase& iter
   dispatch_sync_with_rethrow(mpsStream->queue(), ^() {
     @autoreleasepool {
       auto computeEncoder = mpsStream->commandEncoder();
-      auto binaryPSO = getPipelineStateForFunc(kernel_name);
+      auto binaryPSO = iter.is_contiguous() ? getPipelineStateForFunc(kernel_name, {MetalFunctionConstant{0}})
+                                            : getPipelineStateForFunc(kernel_name);
       // this function call is a no-op if MPS Profiler is not enabled
       getMPSProfiler().beginProfileKernel(binaryPSO, kernel_name, {input, other}, mpsStream);
       [computeEncoder setComputePipelineState:binaryPSO];

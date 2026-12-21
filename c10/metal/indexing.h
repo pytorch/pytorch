@@ -715,8 +715,8 @@ kernel void unary_inner_contiguous_castout(
 
 // Binary elementwise ops kernels
 // Right now the following flavors are available:
-// - binary_dense where both input, other and output are dense and share the
-// same type
+// - binary_dense where inputs and output share a type. The dense kernels
+//   also handle a scalar input on either side.
 // - binary_strided when all inputs are of the same types, but some elements are
 // strided
 // - binary_inner_contiguous - strided, but the innermost dim is unit-stride for
@@ -844,6 +844,14 @@ kernel void binary_alpha_strided_cast(
   ref_at_offs<result_of<F, T, T, T2>>(output, offs[2]) = f(a, b, alpha);
 }
 
+// The broadcast scalar's buffer index, or zero for two dense tensors.
+constant int binary_scalar_buffer [[function_constant(0)]];
+
+inline uint2 binary_dense_indices(uint tid) {
+  return uint2(
+      binary_scalar_buffer == 1 ? 0 : tid, binary_scalar_buffer == 2 ? 0 : tid);
+}
+
 template <typename T, typename F, typename om_t = opmath_t<T>>
 kernel void binary_dense(
     device result_of<F, T, T>* out [[buffer(0)]],
@@ -851,8 +859,9 @@ kernel void binary_dense(
     device const T* other [[buffer(2)]],
     uint tid [[thread_position_in_grid]]) {
   F f;
+  const auto idx = binary_dense_indices(tid);
   using res_t = result_of<F, T, T>;
-  out[tid] = static_cast<res_t>(f(om_t(input[tid]), om_t(other[tid])));
+  out[tid] = static_cast<res_t>(f(om_t(input[idx.x]), om_t(other[idx.y])));
 }
 
 static_assert(
@@ -968,7 +977,8 @@ kernel void binary_alpha_dense(
     constant T2& alpha [[buffer(3)]],
     uint tid [[thread_position_in_grid]]) {
   F f;
-  out[tid] = f(input[tid], other[tid], alpha);
+  const auto idx = binary_dense_indices(tid);
+  out[tid] = f(input[idx.x], other[idx.y], alpha);
 }
 
 template <typename T, typename F, typename om_t = T>
@@ -979,11 +989,12 @@ kernel void binary_dense_cast(
     constant uint4& sizes_types [[buffer(3)]],
     uint tid [[thread_position_in_grid]]) {
   F f;
+  const auto idx = binary_dense_indices(tid);
   using res_t = result_of<F, T, T>;
   const auto a = val_at_offs<om_t>(
-      input, tid * sizes_types.x, static_cast<ScalarType>(sizes_types.z));
+      input, idx.x * sizes_types.x, static_cast<ScalarType>(sizes_types.z));
   const auto b = val_at_offs<om_t>(
-      other, tid * sizes_types.y, static_cast<ScalarType>(sizes_types.w));
+      other, idx.y * sizes_types.y, static_cast<ScalarType>(sizes_types.w));
   out[tid] = static_cast<res_t>(f(a, b));
 }
 
@@ -996,118 +1007,11 @@ kernel void binary_alpha_dense_cast(
     constant uint4& sizes_types [[buffer(4)]],
     uint tid [[thread_position_in_grid]]) {
   F f;
+  const auto idx = binary_dense_indices(tid);
   const auto a = val_at_offs<T>(
-      input, tid * sizes_types.x, static_cast<ScalarType>(sizes_types.z));
+      input, idx.x * sizes_types.x, static_cast<ScalarType>(sizes_types.z));
   const auto b = val_at_offs<T>(
-      other, tid * sizes_types.y, static_cast<ScalarType>(sizes_types.w));
-  out[tid] = f(a, b, alpha);
-}
-
-template <typename T, typename F, typename om_t = opmath_t<T>>
-kernel void binary_dense_scalar(
-    device result_of<F, T, T>* out [[buffer(0)]],
-    device const T* input [[buffer(1)]],
-    device const T* scalar [[buffer(2)]],
-    uint tid [[thread_position_in_grid]]) {
-  F f;
-  using res_t = result_of<F, T, T>;
-  out[tid] = static_cast<res_t>(f(om_t(input[tid]), om_t(scalar[0])));
-}
-
-template <typename T, typename F, typename om_t = opmath_t<T>>
-kernel void binary_dense_scalar_lhs(
-    device result_of<F, T, T>* out [[buffer(0)]],
-    device const T* scalar [[buffer(1)]],
-    device const T* input [[buffer(2)]],
-    uint tid [[thread_position_in_grid]]) {
-  F f;
-  using res_t = result_of<F, T, T>;
-  out[tid] = static_cast<res_t>(f(om_t(scalar[0]), om_t(input[tid])));
-}
-
-template <typename T, typename F, typename om_t = T>
-kernel void binary_dense_scalar_cast(
-    device result_of<F, T, T>* out [[buffer(0)]],
-    device const char* input [[buffer(1)]],
-    device const uchar* scalar [[buffer(2)]],
-    constant uint4& sizes_types [[buffer(3)]],
-    uint tid [[thread_position_in_grid]]) {
-  F f;
-  using res_t = result_of<F, T, T>;
-  const auto a = val_at_offs<om_t>(
-      input, tid * sizes_types.x, static_cast<ScalarType>(sizes_types.z));
-  const auto b =
-      val_at_offs<om_t>(scalar, 0, static_cast<ScalarType>(sizes_types.w));
-  out[tid] = static_cast<res_t>(f(a, b));
-}
-
-template <typename T, typename F, typename om_t = T>
-kernel void binary_dense_scalar_lhs_cast(
-    device result_of<F, T, T>* out [[buffer(0)]],
-    device const uchar* scalar [[buffer(1)]],
-    device const char* input [[buffer(2)]],
-    constant uint4& sizes_types [[buffer(3)]],
-    uint tid [[thread_position_in_grid]]) {
-  F f;
-  using res_t = result_of<F, T, T>;
-  const auto a =
-      val_at_offs<om_t>(scalar, 0, static_cast<ScalarType>(sizes_types.z));
-  const auto b = val_at_offs<om_t>(
-      input, tid * sizes_types.y, static_cast<ScalarType>(sizes_types.w));
-  out[tid] = static_cast<res_t>(f(a, b));
-}
-
-template <typename T, typename T2, typename F>
-kernel void binary_alpha_dense_scalar(
-    device result_of<F, T, T, T2>* out [[buffer(0)]],
-    device const T* input [[buffer(1)]],
-    device const T* scalar [[buffer(2)]],
-    constant T2& alpha [[buffer(3)]],
-    uint tid [[thread_position_in_grid]]) {
-  F f;
-  out[tid] = f(input[tid], scalar[0], alpha);
-}
-
-template <typename T, typename T2, typename F>
-kernel void binary_alpha_dense_scalar_lhs(
-    device result_of<F, T, T, T2>* out [[buffer(0)]],
-    device const T* scalar [[buffer(1)]],
-    device const T* input [[buffer(2)]],
-    constant T2& alpha [[buffer(3)]],
-    uint tid [[thread_position_in_grid]]) {
-  F f;
-  out[tid] = f(scalar[0], input[tid], alpha);
-}
-
-template <typename T, typename T2, typename F>
-kernel void binary_alpha_dense_scalar_cast(
-    device result_of<F, T, T, T2>* out [[buffer(0)]],
-    device const char* input [[buffer(1)]],
-    device const uchar* scalar [[buffer(2)]],
-    constant T2& alpha [[buffer(3)]],
-    constant uint4& sizes_types [[buffer(4)]],
-    uint tid [[thread_position_in_grid]]) {
-  F f;
-  const auto a = val_at_offs<T>(
-      input, tid * sizes_types.x, static_cast<ScalarType>(sizes_types.z));
-  const auto b =
-      val_at_offs<T>(scalar, 0, static_cast<ScalarType>(sizes_types.w));
-  out[tid] = f(a, b, alpha);
-}
-
-template <typename T, typename T2, typename F>
-kernel void binary_alpha_dense_scalar_lhs_cast(
-    device result_of<F, T, T, T2>* out [[buffer(0)]],
-    device const uchar* scalar [[buffer(1)]],
-    device const char* input [[buffer(2)]],
-    constant T2& alpha [[buffer(3)]],
-    constant uint4& sizes_types [[buffer(4)]],
-    uint tid [[thread_position_in_grid]]) {
-  F f;
-  const auto a =
-      val_at_offs<T>(scalar, 0, static_cast<ScalarType>(sizes_types.z));
-  const auto b = val_at_offs<T>(
-      input, tid * sizes_types.y, static_cast<ScalarType>(sizes_types.w));
+      other, idx.y * sizes_types.y, static_cast<ScalarType>(sizes_types.w));
   out[tid] = f(a, b, alpha);
 }
 
@@ -1176,39 +1080,7 @@ kernel void binary_alpha_dense_scalar_lhs_cast(
               device const char* input,                                        \
               device const char* other,                                        \
               constant uint4& sizes_types,                                     \
-              uint tid);                                                       \
-  template [[host_name(#NAME "_dense_scalar_" #DTYPEO "_" #DTYPEI)]]           \
-  kernel void ::c10::metal::binary_dense_scalar<DTYPEI, NAME##_functor, OMT>(  \
-      device ::c10::metal::result_of<NAME##_functor, DTYPEI, DTYPEI> * out_,   \
-      device const DTYPEI* input_,                                             \
-      device const DTYPEI* scalar_,                                            \
-      uint tid);                                                               \
-  template [[host_name(#NAME "_dense_scalar_lhs_" #DTYPEO "_" #DTYPEI)]]       \
-  kernel void ::c10::metal::                                                   \
-      binary_dense_scalar_lhs<DTYPEI, NAME##_functor, OMT>(                    \
-          device ::c10::metal::result_of<NAME##_functor, DTYPEI, DTYPEI> *     \
-              out_,                                                            \
-          device const DTYPEI* scalar_,                                        \
-          device const DTYPEI* input_,                                         \
-          uint tid);                                                           \
-  template [[host_name(#NAME "_dense_scalar_cast_" #DTYPEO "_" #DTYPEI)]]      \
-  kernel void ::c10::metal::                                                   \
-      binary_dense_scalar_cast<DTYPEI, NAME##_functor, OMT>(                   \
-          device ::c10::metal::result_of<NAME##_functor, DTYPEI, DTYPEI> *     \
-              out_,                                                            \
-          device const char* input_,                                           \
-          device const uchar* scalar_,                                         \
-          constant uint4& sizes_types,                                         \
-          uint tid);                                                           \
-  template [[host_name(#NAME "_dense_scalar_lhs_cast_" #DTYPEO                 \
-                             "_" #DTYPEI)]] kernel void ::c10::metal::         \
-      binary_dense_scalar_lhs_cast<DTYPEI, NAME##_functor, OMT>(               \
-          device ::c10::metal::result_of<NAME##_functor, DTYPEI, DTYPEI> *     \
-              out_,                                                            \
-          device const uchar* scalar_,                                         \
-          device const char* input_,                                           \
-          constant uint4& sizes_types,                                         \
-          uint tid)
+              uint tid)
 
 // OpMath Binary Op promotes inputs to higher precision type before Functor call
 #define REGISTER_OPMATH_BINARY_OP(NAME, DTYPEI, DTYPEO) \
@@ -1286,48 +1158,6 @@ kernel void binary_alpha_dense_scalar_lhs_cast(
               out_,                                                         \
           device const char* input,                                         \
           device const char* other,                                         \
-          constant DTYPEA& alpha,                                           \
-          constant uint4& sizes_types,                                      \
-          uint tid);                                                        \
-  template [[host_name(#NAME "_dense_scalar_" #DTYPEO "_" #DTYPEI           \
-                             "_" #DTYPEA)]] kernel void ::c10::metal::      \
-      binary_alpha_dense_scalar<DTYPEI, DTYPEA, NAME##_functor>(            \
-          device ::c10::metal::                                             \
-                  result_of<NAME##_functor, DTYPEI, DTYPEI, DTYPEA> *       \
-              out_,                                                         \
-          device const DTYPEI* input_,                                      \
-          device const DTYPEI* scalar_,                                     \
-          constant DTYPEA& alpha,                                           \
-          uint tid);                                                        \
-  template [[host_name(#NAME "_dense_scalar_lhs_" #DTYPEO "_" #DTYPEI       \
-                             "_" #DTYPEA)]] kernel void ::c10::metal::      \
-      binary_alpha_dense_scalar_lhs<DTYPEI, DTYPEA, NAME##_functor>(        \
-          device ::c10::metal::                                             \
-                  result_of<NAME##_functor, DTYPEI, DTYPEI, DTYPEA> *       \
-              out_,                                                         \
-          device const DTYPEI* scalar_,                                     \
-          device const DTYPEI* input_,                                      \
-          constant DTYPEA& alpha,                                           \
-          uint tid);                                                        \
-  template [[host_name(#NAME "_dense_scalar_cast_" #DTYPEO "_" #DTYPEI      \
-                             "_" #DTYPEA)]] kernel void ::c10::metal::      \
-      binary_alpha_dense_scalar_cast<DTYPEI, DTYPEA, NAME##_functor>(       \
-          device ::c10::metal::                                             \
-                  result_of<NAME##_functor, DTYPEI, DTYPEI, DTYPEA> *       \
-              out_,                                                         \
-          device const char* input_,                                        \
-          device const uchar* scalar_,                                      \
-          constant DTYPEA& alpha,                                           \
-          constant uint4& sizes_types,                                      \
-          uint tid);                                                        \
-  template [[host_name(#NAME "_dense_scalar_lhs_cast_" #DTYPEO "_" #DTYPEI  \
-                             "_" #DTYPEA)]] kernel void ::c10::metal::      \
-      binary_alpha_dense_scalar_lhs_cast<DTYPEI, DTYPEA, NAME##_functor>(   \
-          device ::c10::metal::                                             \
-                  result_of<NAME##_functor, DTYPEI, DTYPEI, DTYPEA> *       \
-              out_,                                                         \
-          device const uchar* scalar_,                                      \
-          device const char* input_,                                        \
           constant DTYPEA& alpha,                                           \
           constant uint4& sizes_types,                                      \
           uint tid)
