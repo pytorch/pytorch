@@ -568,9 +568,10 @@ def _get_symint_shapes(
         return None
 
     vals = [n.meta.get("val") for n in (*inputs, node)]
-    if not all(isinstance(val, torch.Tensor) for val in vals):
+    shapes = [val.shape for val in vals if isinstance(val, torch.Tensor)]
+    if len(shapes) != len(vals):
         return None
-    *input_shapes, output_shape = (val.shape for val in vals)
+    *input_shapes, output_shape = shapes
     return input_shapes, output_shape
 
 
@@ -1064,10 +1065,10 @@ def make_pointwise(
                         # Eager converts these arithmetic scalars directly to FP32.
                         # Bypass the promoted loader and tensor input-rounding casts.
                         scalar = scalar_inputs[inp_index]
-                        if isinstance(scalar, (sympy.Basic, *SymTypes)):
-                            out = ops.index_expr(_sym_to_expr(scalar), torch.float32)
-                        else:
+                        if isinstance(scalar, (int, float)):
                             out = ops.constant(scalar, torch.float32)
+                        else:
+                            out = ops.index_expr(_sym_to_expr(scalar), torch.float32)
                     else:
                         out = load(index)
                         if emulate_precision_casts and inp_dtype in low_pr_fp:
