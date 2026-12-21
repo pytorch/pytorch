@@ -5255,6 +5255,18 @@ finally:
         self.assertEqual(torch._inductor.metrics.generated_kernel_count, 4)
 
     @requires_gpu_and_triton
+    @torch._inductor.config.patch(comment_origin=True)
+    def test_members_keep_origin_comments(self):
+        def f(a, b):
+            return a.sin(), b.cos()
+
+        inps = [torch.randn(16, device=GPU_TYPE), torch.randn(32, device=GPU_TYPE)]
+        _, (code,) = run_and_get_code(torch.compile(f), *inps)
+        self.assertEqual(torch._inductor.metrics.generated_kernel_count, 1)
+        self.assertIn("call_function aten.sin.default", code)
+        self.assertIn("call_function aten.cos.default", code)
+
+    @requires_gpu_and_triton
     def test_off_by_default(self):
         def f(*xs):
             return [x.tanh() for x in xs]
