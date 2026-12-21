@@ -2297,6 +2297,46 @@ class TestGeneratorCoroutine(GeneratorTestsBase):
             torch.compile(f_trace, backend="eager", fullgraph=True)()
 
     @make_dynamo_test
+    def test_gi_name_and_qualname(self):
+        # A generator copies its function's __name__/__qualname__ on creation.
+        def f():
+            yield
+
+        g = f()
+        self.assertEqual(g.__name__, "f")
+        self.assertEqual(g.__qualname__, f.__qualname__)
+        f.__name__ = "renamed"
+        self.assertEqual(f().__name__, "renamed")
+        self.assertEqual(g.__name__, "f")
+
+    def test_gi_name_returned(self):
+        def f():
+            yield
+
+        def fn(x):
+            return x + 1, f().__name__
+
+        self.assertEqual(
+            torch.compile(fn, backend="eager", fullgraph=True)(torch.ones(1)),
+            fn(torch.ones(1)),
+        )
+
+    def test_gi_name_of_input_generator(self):
+        def f():
+            yield
+
+        f.__name__ = "renamed"
+        g = f()
+
+        def fn(x, g):
+            return x + 1, g.__name__, g.__qualname__
+
+        opt_fn = torch.compile(fn, backend="eager", fullgraph=True)
+        self.assertEqual(opt_fn(torch.ones(1), g), fn(torch.ones(1), g))
+        g.__qualname__ = "other"
+        self.assertEqual(opt_fn(torch.ones(1), g), fn(torch.ones(1), g))
+
+    @make_dynamo_test
     def test_generator_exit_not_caught_by_except_exception(self):
         log = []
 
