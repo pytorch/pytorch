@@ -40,7 +40,7 @@ from ...kernel.mm import (
 from ...kernel.mm_plus_mm import mm_plus_mm_template
 from ...kernel_inputs import KernelInputs, MMKernelInputs
 from ...runtime.hints import DeviceProperties
-from ...runtime.runtime_utils import ceildiv, next_power_of_2
+from ...runtime.runtime_utils import next_power_of_2
 from ...utils import (
     _rocm_version_tuple,
     _TDM_DIRECT_PATH_RELATIVE_POLICY_BYTES,
@@ -719,12 +719,11 @@ class FlexAttentionConfigContext:
 
 @dataclasses.dataclass(frozen=True)
 class FlexDecodeConfigContext:
-    """Facts the decode kernel's tile and grid depend on, to refine its configs."""
+    """Facts the decode kernel's tile depends on, to refine its configs."""
 
     head_dim: int
     dtype: torch.dtype
     block_m: int
-    num_ctas: int
     device: torch.device
 
 
@@ -1727,7 +1726,7 @@ class BaseConfigHeuristic(metaclass=BaseHeuristicSingleton):
         configs: list[FlexDecodeConfig],
         context: FlexDecodeConfigContext,
     ) -> list[FlexDecodeConfig]:
-        """Return the decode configs to use, given the tile and grid they run."""
+        """Return the decode configs to use, given the tile they run."""
         return configs
 
 
@@ -2093,52 +2092,61 @@ class CUDAConfigHeuristic(BaseConfigHeuristic):
 
         return flex_attn_bwd_configs
 
+    def get_flex_decode_configs(
+        self, head_dim: int, dtype: Any
+    ) -> list[FlexDecodeConfig]:
+        capability = torch.cuda.get_device_capability()
+
+        default_config = FlexDecodeConfig(64, 1, 2)
+
+        flex_decode_configs: list[FlexDecodeConfig] = []
+
+        if config.max_autotune:
+            if config.max_autotune_flex_search_space == "EXHAUSTIVE":
+                return self.exhaustive_flex_decode_configs
+            flex_decode_configs += self.flex_decode_autotune_configs
+
+        if capability in [(9, 0), (10, 0), (10, 3)]:  # sm_90, sm_100, sm_103
+            if head_dim > 128 and dtype == torch.float32:
+                default_config = FlexDecodeConfig(64, 1, 2)
+            else:
+                default_config = FlexDecodeConfig(64, 3, 2)
+        if capability == (11, 0):
+            default_config = FlexDecodeConfig(16, 1, 2)
+        else:
+            default_config = FlexDecodeConfig(64, 1, 2)
+
+        if default_config not in flex_decode_configs:
+            flex_decode_configs.append(default_config)
+
+        return flex_decode_configs
+
     def refine_flex_decode_configs(
         self,
         configs: list[FlexDecodeConfig],
         context: FlexDecodeConfigContext,
     ) -> list[FlexDecodeConfig]:
-        """Replace the untuned default with one fitted to the SM; autotuning measures
-        its own pool."""
+        """Fit the untuned default's tile to the registers; autotuning measures its own
+        pool."""
         if config.max_autotune:
             return configs
-        return [self._fit_flex_decode_config(context)]
+        block_n, num_warps = self._fit_flex_decode_tile(context)
+        return [
+            dataclasses.replace(c, block_n=block_n, num_warps=num_warps)
+            for c in configs
+        ]
 
     @staticmethod
-    def _fit_flex_decode_config(context: FlexDecodeConfigContext) -> FlexDecodeConfig:
+    def _fit_flex_decode_tile(context: FlexDecodeConfigContext) -> tuple[int, int]:
         """
-        Decoding is bound by reading K and V. The tile must stay in registers, since
-        spills compete with those reads; shared memory then goes to as many CTAs per SM
-        as the grid supplies, and only what is left to deeper pipelining.
+        Decoding is bound by reading K and V, and spills to local memory compete with
+        those reads, so BLOCK_N and num_warps keep the tile in registers.
         """
-        props = torch.cuda.get_device_properties(context.device)
         # The kernel tiles the head dimension rounded up to a power of two.
-        block_m, head_dim = context.block_m, next_power_of_2(context.head_dim)
-        itemsize = context.dtype.itemsize
+        head_dim = next_power_of_2(context.head_dim)
         if context.dtype == torch.float32:
-            block_n, num_warps = _fit_fma_tile(block_m, head_dim)
-        else:
-            block_n, num_warps = _fit_mma_tile(block_m, head_dim, itemsize)
-
-        ctas_per_sm = min(
-            ceildiv(context.num_ctas, props.multi_processor_count),
-            max(props.regs_per_multiprocessor // (num_warps * 32 * 255), 1),
-        )
-
-        def smem_bytes(num_stages: int) -> int:
-            # Triton keeps num_stages - 1 K/V buffers, plus scratch for Q and layout changes.
-            return itemsize * head_dim * (2 * block_m + 2 * (num_stages - 1) * block_n)
-
-        def fits_smem(num_stages: int) -> bool:
-            return (
-                smem_bytes(num_stages) <= props.shared_memory_per_block_optin
-                and props.shared_memory_per_multiprocessor // smem_bytes(num_stages)
-                >= ctas_per_sm
-            )
-
-        # Two stages leave one buffer, so each copy is awaited before any compute overlaps it.
-        num_stages = 3 if fits_smem(3) else 1
-        return FlexDecodeConfig(block_n, num_stages, num_warps)
+            return _fit_fma_tile(context.block_m, head_dim)
+        return _fit_mma_tile(context.block_m, head_dim, context.dtype.itemsize)
 
 
 class ROCmConfigHeuristic(BaseConfigHeuristic):

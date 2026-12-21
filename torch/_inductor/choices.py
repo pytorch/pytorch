@@ -277,7 +277,7 @@ class InductorChoices:
     def refine_flex_decode_configs(
         self, configs: list[Any], context: FlexDecodeConfigContext
     ) -> list[Any]:
-        """Return the decode configs to use, given the tile and grid they run.
+        """Return the decode configs to use, given the tile they run.
 
         Only the stock pool is refined: when the active handler overrides
         ``get_flex_decode_configs``, its pool is returned unchanged.

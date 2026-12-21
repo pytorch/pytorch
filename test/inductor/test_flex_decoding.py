@@ -5,7 +5,6 @@ import sys
 import unittest
 from collections import namedtuple
 from collections.abc import Callable
-from types import SimpleNamespace
 from unittest import expectedFailure
 from unittest.mock import patch
 
@@ -1948,20 +1947,11 @@ class TestGetSplitKDeviceRouting(common_utils.TestCase):
 
 
 class TestFlexDecodeDefaultConfig(common_utils.TestCase):
-    # 228 KiB of shared memory and 64K registers per SM, as on sm_90, sm_100 and sm_110.
-    datacenter_sm = dict(
-        regs_per_multiprocessor=65536,
-        shared_memory_per_block_optin=227 * 1024,
-        shared_memory_per_multiprocessor=228 * 1024,
-    )
-
-    def fit(self, sm, num_sms, head_dim, dtype, block_m, num_ctas):
-        props = SimpleNamespace(multi_processor_count=num_sms, **sm)
+    def refine(self, pool, head_dim, dtype, block_m):
         context = FlexDecodeConfigContext(
-            head_dim, dtype, block_m, num_ctas, torch.device("cuda")
+            head_dim, dtype, block_m, torch.device("cuda")
         )
-        with patch.object(torch.cuda, "get_device_properties", lambda device: props):
-            return CUDAConfigHeuristic._fit_flex_decode_config(context)
+        return CUDAConfigHeuristic().refine_flex_decode_configs(pool, context)
 
     def test_overridden_pool_is_not_refined(self):
         class Choices(InductorChoices):
@@ -1969,55 +1959,29 @@ class TestFlexDecodeDefaultConfig(common_utils.TestCase):
                 return [FlexDecodeConfig(16, 1, 2)]
 
         pool = [FlexDecodeConfig(16, 1, 2)]
-        context = FlexDecodeConfigContext(
-            64, torch.bfloat16, 16, 64, torch.device("cuda")
-        )
+        context = FlexDecodeConfigContext(64, torch.bfloat16, 16, torch.device("cuda"))
         with V.set_choices_handler(Choices()):
             self.assertIs(V.choices.refine_flex_decode_configs(pool, context), pool)
 
-    def test_few_ctas_pipeline_deeply(self):
-        config = self.fit(self.datacenter_sm, 132, 64, torch.bfloat16, 16, 64)
-        self.assertEqual(config, FlexDecodeConfig(64, 3, 2))
-
-    def test_many_ctas_take_shared_memory_from_stages(self):
-        # 64 CTAs on 20 SMs: four per SM fit only with one stage each.
-        config = self.fit(self.datacenter_sm, 20, 128, torch.bfloat16, 16, 64)
-        self.assertEqual(config, FlexDecodeConfig(64, 1, 2))
-
-    def test_registers_cap_ctas_per_sm(self):
-        # An eight-warp CTA may take every register on the SM, so a second CTA
-        # cannot be counted on and the one that runs keeps three stages.
-        config = self.fit(self.datacenter_sm, 20, 128, torch.bfloat16, 128, 640)
-        self.assertEqual(config, FlexDecodeConfig(64, 3, 8))
+    def test_stages_are_kept(self):
+        pool = [FlexDecodeConfig(16, 3, 2)]
+        config = self.refine(pool, 128, torch.bfloat16, 128)
+        self.assertEqual(config, [FlexDecodeConfig(64, 3, 8)])
 
     def test_fp32_takes_the_fewest_warps_that_hold_the_tile(self):
-        config = self.fit(self.datacenter_sm, 132, 64, torch.float32, 16, 8)
-        self.assertEqual(config, FlexDecodeConfig(32, 3, 2))
+        config = self.refine([FlexDecodeConfig(64, 1, 2)], 64, torch.float32, 16)
+        self.assertEqual(config, [FlexDecodeConfig(32, 1, 2)])
 
     def test_wide_fp32_heads_need_more_warps(self):
-        config = self.fit(self.datacenter_sm, 132, 256, torch.float32, 16, 8)
-        self.assertEqual(config, FlexDecodeConfig(32, 3, 8))
+        config = self.refine([FlexDecodeConfig(64, 1, 2)], 256, torch.float32, 16)
+        self.assertEqual(config, [FlexDecodeConfig(32, 1, 8)])
 
     def test_head_dim_is_fitted_as_the_kernel_tiles_it(self):
         # The kernel rounds the head dimension up to a power of two.
+        pool = [FlexDecodeConfig(64, 1, 2)]
         for dtype in (torch.bfloat16, torch.float32):
-            config = self.fit(self.datacenter_sm, 132, 96, dtype, 16, 8)
-            rounded = self.fit(self.datacenter_sm, 132, 128, dtype, 16, 8)
-            self.assertEqual(config, rounded)
-
-    def test_two_stages_are_never_chosen(self):
-        # Triton keeps num_stages - 1 K/V buffers, so two stages overlap no copy with
-        # compute. With 99 KiB per SM, as on sm_120 and sm_121, one CTA per SM fits three
-        # stages and two CTAs per SM fit one each.
-        consumer_sm = dict(
-            regs_per_multiprocessor=65536,
-            shared_memory_per_block_optin=99 * 1024,
-            shared_memory_per_multiprocessor=100 * 1024,
-        )
-        config = self.fit(consumer_sm, 48, 128, torch.bfloat16, 16, 48)
-        self.assertEqual(config, FlexDecodeConfig(64, 3, 2))
-        config = self.fit(consumer_sm, 48, 128, torch.bfloat16, 16, 96)
-        self.assertEqual(config, FlexDecodeConfig(64, 1, 2))
+            config = self.refine(pool, 96, dtype, 16)
+            self.assertEqual(config, self.refine(pool, 128, dtype, 16))
 
 
 instantiate_device_type_tests(
