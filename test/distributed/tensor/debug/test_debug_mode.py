@@ -218,11 +218,8 @@ class TestDTensorDebugMode(_DebugModeTestCase):
         super().setUp()
         self.world_size = 8
         store = FakeStore()
-        backend = "fake"
-        if self.device_type not in dist.Backend.backend_capability[backend]:
-            backend = f"cpu:fake,{self.device_type}:fake"
         dist.init_process_group(
-            backend=backend, rank=0, world_size=self.world_size, store=store
+            backend="fake", rank=0, world_size=self.world_size, store=store
         )
 
     def test_debug_mode_mm(self, device):
