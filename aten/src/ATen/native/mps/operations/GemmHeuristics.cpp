@@ -146,7 +146,7 @@ MppGemmTuning parse_gemm(const json& entry, bool fp32, const std::string& where)
                 where,
                 " serial_k and serial_k_trans_b must not exceed long_k or serial_max_k_trans_a");
   }
-  // The planner doubles simdgroups and splits. MppGemm.h builds only power-of-two K steps.
+  // The planner doubles simdgroups and splits. Matmul.metal instantiates only power-of-two K steps.
   TORCH_CHECK(
       pow2(t.tile_simdgroups) && pow2(t.long_tile_simdgroups) && pow2(t.long_step) && pow2(t.ultra_max_splits),
       where,
