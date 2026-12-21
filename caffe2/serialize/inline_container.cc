@@ -19,6 +19,7 @@
 
 #include "caffe2/core/common.h"
 #include "caffe2/serialize/file_adapter.h"
+#include "caffe2/serialize/file_path.h"
 #include "caffe2/serialize/inline_container.h"
 #include "caffe2/serialize/istream_adapter.h"
 #include "caffe2/serialize/read_adapter_interface.h"
@@ -119,10 +120,10 @@ size_t PyTorchStreamReader::read(uint64_t pos, char* buf, size_t n) {
 
 // NOLINTNEXTLINE(cppcoreguidelines-pro-type-member-init)
 PyTorchStreamReader::PyTorchStreamReader(const std::string& file_name)
-    : ar_(std::make_unique<mz_zip_archive>()),
-      in_(std::make_unique<FileAdapter>(file_name)) {
-  init();
-}
+    : PyTorchStreamReader(std::make_shared<FileAdapter>(file_name)) {}
+
+PyTorchStreamReader::PyTorchStreamReader(const std::filesystem::path& file_name)
+    : PyTorchStreamReader(std::make_shared<FileAdapter>(file_name)) {}
 
 // NOLINTNEXTLINE(cppcoreguidelines-pro-type-member-init)
 PyTorchStreamReader::PyTorchStreamReader(std::istream* in)
@@ -700,22 +701,15 @@ PyTorchStreamWriter::PyTorchStreamWriter(
     const std::string& file_name,
     bool compute_crc32,
     uint64_t alignment)
-    : PyTorchStreamWriter(file_name, nullptr, compute_crc32, alignment) {}
+    : compute_crc32_(compute_crc32), alignment_(alignment) {
+  setup(file_name);
+}
 
 PyTorchStreamWriter::PyTorchStreamWriter(
-    const std::string& file_name,
-    const std::function<std::ofstream()>& open_stream,
+    const std::filesystem::path& file_name,
     bool compute_crc32,
     uint64_t alignment)
-    : archive_name_(basename(file_name)),
-      compute_crc32_(compute_crc32),
-      alignment_(alignment) {
-  if (archive_name_.empty()) {
-    CAFFE_THROW("invalid file name: ", file_name);
-  }
-  if (open_stream) {
-    file_stream_ = open_stream();
-  }
+    : compute_crc32_(compute_crc32), alignment_(alignment) {
   setup(file_name);
 }
 
@@ -730,18 +724,36 @@ PyTorchStreamWriter::PyTorchStreamWriter(
   setup(archive_name_);
 }
 
-void PyTorchStreamWriter::setup(const string& file_name) {
+template <typename Path>
+void PyTorchStreamWriter::setup(const Path& path) {
+  const auto& file_name = detail::filenameString(path);
+  if (!writer_func_) {
+    archive_name_ = basename(file_name);
+  }
+  if (archive_name_.empty()) {
+    CAFFE_THROW("invalid file name: ", file_name);
+  }
   ar_ = std::make_unique<mz_zip_archive>();
   memset(ar_.get(), 0, sizeof(mz_zip_archive));
   archive_name_plus_slash_ = archive_name_ + "/"; // for writeRecord().
 
-  const std::string dir_name = parentdir(file_name);
-  if (!file_stream_.is_open() && !dir_name.empty()) {
-    struct stat st;
-    bool dir_exists =
-        (stat(dir_name.c_str(), &st) == 0 && (st.st_mode & S_IFDIR));
+  if constexpr (std::is_same_v<Path, std::filesystem::path>) {
+    std::error_code ec;
     TORCH_CHECK(
-        dir_exists, "Parent directory ", dir_name, " does not exist.");
+        !path.has_parent_path() ||
+            std::filesystem::is_directory(path.parent_path(), ec),
+        "Parent directory ",
+        detail::filenameString(path.parent_path()),
+        " does not exist.");
+  } else {
+    const std::string dir_name = parentdir(file_name);
+    if (!dir_name.empty()) {
+      struct stat st;
+      bool dir_exists =
+          (stat(dir_name.c_str(), &st) == 0 && (st.st_mode & S_IFDIR));
+      TORCH_CHECK(
+          dir_exists, "Parent directory ", dir_name, " does not exist.");
+    }
   }
   TORCH_CHECK(file_stream_, "File ", file_name, " cannot be opened.");
 
@@ -749,11 +761,8 @@ void PyTorchStreamWriter::setup(const string& file_name) {
     valid("opening archive ", file_name.c_str());
     try {
       file_stream_.exceptions(std::ios_base::failbit | std::ios_base::badbit);
-      if (!file_stream_.is_open()) {
-        file_stream_.open(
-            file_name,
-            std::ofstream::out | std::ofstream::trunc | std::ofstream::binary);
-      }
+      file_stream_.open(
+          path, std::ofstream::out | std::ofstream::trunc | std::ofstream::binary);
     } catch (const std::ios_base::failure&) {
 #ifdef _WIN32
       // Windows have verbose error code, we prefer to use it than std errno.

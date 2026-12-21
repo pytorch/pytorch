@@ -638,8 +638,9 @@ mobile::Module _load_for_mobile(
       filename, device, extra_files, kDefaultMobileLoadOptions);
 }
 
-mobile::Module _load_for_mobile(
-    const std::string& filename,
+template <typename Path>
+static mobile::Module loadMobileFromFile(
+    const Path& filename,
     std::optional<at::Device> device,
     ExtraFilesMap& extra_files,
     uint64_t module_load_options) {
@@ -648,7 +649,8 @@ mobile::Module _load_for_mobile(
 #endif
   auto observer = torch::observerConfig().getModuleObserver();
   if (observer) {
-    extra_files.insert(std::make_pair("model_path", filename));
+    extra_files.emplace(
+        "model_path", caffe2::serialize::detail::filenameString(filename));
   }
   auto format = getFileFormat(filename);
 
@@ -661,6 +663,22 @@ mobile::Module _load_for_mobile(
   auto rai = std::make_unique<caffe2::serialize::FileAdapter>(filename);
   return _load_for_mobile_impl(
       std::move(rai), device, extra_files, module_load_options);
+}
+
+mobile::Module _load_for_mobile(
+    const std::string& filename,
+    std::optional<at::Device> device,
+    ExtraFilesMap& extra_files,
+    uint64_t module_load_options) {
+  return loadMobileFromFile(filename, device, extra_files, module_load_options);
+}
+
+mobile::Module _load_for_mobile(
+    const std::filesystem::path& filename,
+    std::optional<at::Device> device,
+    ExtraFilesMap& extra_files,
+    uint64_t module_load_options) {
+  return loadMobileFromFile(filename, device, extra_files, module_load_options);
 }
 
 TORCH_API mobile::Module _load_for_mobile(

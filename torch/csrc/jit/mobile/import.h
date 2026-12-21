@@ -2,6 +2,7 @@
 #include <torch/csrc/jit/mobile/module.h>
 #include <torch/csrc/jit/mobile/parse_operators.h>
 
+#include <filesystem>
 #include <istream>
 #include <memory>
 
@@ -39,6 +40,21 @@ TORCH_API mobile::Module _load_for_mobile(
     std::optional<at::Device> device,
     ExtraFilesMap& extra_files,
     uint64_t module_load_options);
+
+TORCH_API mobile::Module _load_for_mobile(
+    const std::filesystem::path& filename,
+    std::optional<at::Device> device,
+    ExtraFilesMap& extra_files,
+    uint64_t module_load_options = kDefaultMobileLoadOptions);
+
+inline mobile::Module _load_for_mobile(
+    const char* filename,
+    std::optional<at::Device> device,
+    ExtraFilesMap& extra_files,
+    uint64_t module_load_options = kDefaultMobileLoadOptions) {
+  return _load_for_mobile(
+      std::string(filename), device, extra_files, module_load_options);
+}
 
 TORCH_API mobile::Module _load_for_mobile(
     std::istream& in,

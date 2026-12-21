@@ -2,10 +2,14 @@
 
 #include <test/cpp/jit/test_utils.h>
 #include <cstdlib>
+#include <filesystem>
 #include <iostream>
 #include <sstream>
 
+#include <c10/util/ScopeExit.h>
+#include <c10/util/tempfile.h>
 #include <caffe2/serialize/inline_container.h>
+#include <torch/csrc/jit/mobile/import.h>
 #include <torch/csrc/jit/mobile/module.h>
 #include <torch/csrc/jit/runtime/calculate_necessary_args.h>
 #include <torch/csrc/jit/serialization/export.h>
@@ -340,6 +344,40 @@ TEST(TestSourceRoundTrip,
     auto refd = ref.toTensor().item<float>();
     AT_ASSERT(resd == refd);
   }
+}
+
+TEST(SerializationTest, NativeFilesystemPath) {
+  const auto dir = c10::make_tempdir();
+  const auto path = std::filesystem::path(dir.name) / u8"\u56fe\u7247.pt";
+  auto cleanup = c10::make_scope_exit([&] {
+    std::error_code ec;
+    std::filesystem::remove(path, ec);
+  });
+  Module module("Model");
+  module.define(R"JIT(
+    def forward(self, x: int) -> int:
+      return x + 1
+  )JIT");
+  ExportModule(module, path, {{"metadata", "zip"}});
+  ExtraFilesMap files{{"metadata", ""}};
+  auto zip = torch::jit::load(path, std::nullopt, files);
+  EXPECT_EQ(files.at("metadata"), "zip");
+  EXPECT_EQ(zip.forward({1}).toInt(), 2);
+
+  ExportModule(module, path, {}, true, false, true);
+  auto flatbuffer = torch::jit::load(path);
+  EXPECT_EQ(flatbuffer.forward({1}).toInt(), 2);
+
+  save_jit_module(module, path, {{"metadata", "jit"}});
+  auto jit = torch::jit::load(path, std::nullopt, files);
+  EXPECT_EQ(files.at("metadata"), "jit");
+  EXPECT_EQ(jit.forward({2}).toInt(), 3);
+
+  auto mobile = jitModuleToMobile(module, getOptionsFromGlobal());
+  save_mobile_module(mobile, path, {{"metadata", "mobile"}});
+  auto loaded = _load_for_mobile(path, std::nullopt, files);
+  EXPECT_EQ(files.at("metadata"), "mobile");
+  EXPECT_EQ(loaded.forward({3}).toInt(), 4);
 }
 
 TEST(SerializationTest, ParentDirNotExist) {

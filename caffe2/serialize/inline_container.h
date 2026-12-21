@@ -4,6 +4,7 @@
 #include <cstdio>
 #include <cstring>
 #include <exception>
+#include <filesystem>
 #include <fstream>
 #include <istream>
 #include <mutex>
@@ -127,6 +128,9 @@ class TORCH_API ChunkRecordIterator {
 class TORCH_API PyTorchStreamReader final {
  public:
   explicit PyTorchStreamReader(const std::string& file_name);
+  explicit PyTorchStreamReader(const std::filesystem::path& file_name);
+  explicit PyTorchStreamReader(const char* file_name)
+      : PyTorchStreamReader(std::string(file_name)) {}
   explicit PyTorchStreamReader(std::istream* in);
   explicit PyTorchStreamReader(std::shared_ptr<ReadAdapterInterface> in);
 
@@ -226,16 +230,21 @@ class TORCH_API PyTorchStreamReader final {
   size_t additional_reader_size_threshold_;
 };
 
-namespace detail {
-struct PythonArchiveWriter;
-}
-
 class TORCH_API PyTorchStreamWriter final {
  public:
   explicit PyTorchStreamWriter(
       const std::string& archive_name,
       bool compute_crc32 = true,
       uint64_t alignment = 64);
+  explicit PyTorchStreamWriter(
+      const std::filesystem::path& file_name,
+      bool compute_crc32 = true,
+      uint64_t alignment = 64);
+  explicit PyTorchStreamWriter(
+      const char* file_name,
+      bool compute_crc32 = true,
+      uint64_t alignment = 64)
+      : PyTorchStreamWriter(std::string(file_name), compute_crc32, alignment) {}
   explicit PyTorchStreamWriter(
       const std::function<size_t(const void*, size_t)> writer_func,
       bool compute_crc32 = true,
@@ -267,13 +276,8 @@ class TORCH_API PyTorchStreamWriter final {
   ~PyTorchStreamWriter();
 
  private:
-  friend struct detail::PythonArchiveWriter;
-  PyTorchStreamWriter(
-      const std::string& file_name,
-      const std::function<std::ofstream()>& open_stream,
-      bool compute_crc32,
-      uint64_t alignment);
-  void setup(const std::string& file_name);
+  template <typename Path>
+  void setup(const Path& path);
   void throwIfWriterFuncError();
   void valid(const char* what, const char* info = "");
   void writeSerializationId();

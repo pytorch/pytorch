@@ -5,6 +5,7 @@
 #include <torch/csrc/jit/api/module.h>
 #include <torch/csrc/jit/ir/ir.h>
 
+#include <filesystem>
 #include <istream>
 
 namespace caffe2::serialize {
@@ -40,6 +41,30 @@ TORCH_API Module import_ir_module(
     ExtraFilesMap& extra_files,
     bool load_debug_files = true,
     bool restore_shapes = false);
+
+TORCH_API Module import_ir_module(
+    std::shared_ptr<CompilationUnit> cu,
+    const std::filesystem::path& filename,
+    std::optional<c10::Device> device,
+    ExtraFilesMap& extra_files,
+    bool load_debug_files = true,
+    bool restore_shapes = false);
+
+inline Module import_ir_module(
+    std::shared_ptr<CompilationUnit> cu,
+    const char* filename,
+    std::optional<c10::Device> device,
+    ExtraFilesMap& extra_files,
+    bool load_debug_files = true,
+    bool restore_shapes = false) {
+  return import_ir_module(
+      std::move(cu),
+      std::string(filename),
+      device,
+      extra_files,
+      load_debug_files,
+      restore_shapes);
+}
 
 // For reading unified serialization format from torch.Package
 TORCH_API Module import_ir_module(
@@ -101,6 +126,32 @@ TORCH_API Module load(
     std::optional<c10::Device> device,
     ExtraFilesMap& extra_files,
     bool load_debug_files = true);
+
+// Accept native paths without changing how string literals and argv resolve.
+template <typename Path>
+  requires std::is_same_v<Path, std::filesystem::path>
+Module load(
+    const Path& filename,
+    std::optional<c10::Device> device,
+    ExtraFilesMap& extra_files,
+    bool load_debug_files = true) {
+  return import_ir_module(
+      std::make_shared<CompilationUnit>(),
+      filename,
+      device,
+      extra_files,
+      load_debug_files);
+}
+
+template <typename Path>
+  requires std::is_same_v<Path, std::filesystem::path>
+Module load(
+    const Path& filename,
+    std::optional<c10::Device> device = std::nullopt,
+    bool load_debug_files = true) {
+  ExtraFilesMap extra_files;
+  return load(filename, device, extra_files, load_debug_files);
+}
 
 /// Loads a serialized `Module` from the given shared_ptr `rai`.
 ///

@@ -1,9 +1,11 @@
 #include <pybind11/detail/common.h>
 #include <pybind11/pytypes.h>
+#include <pybind11/stl/filesystem.h>
 #include <torch/csrc/jit/api/object.h>
 #include <torch/csrc/jit/python/script_init.h>
 #include <torch/csrc/utils/pybind.h>
 
+#include <caffe2/serialize/file_adapter.h>
 #include <caffe2/serialize/versions.h>
 #include <torch/csrc/Device.h>
 #include <torch/csrc/DynamicTypes.h>
@@ -25,7 +27,6 @@
 #include <torch/csrc/jit/python/module_python.h>
 #include <torch/csrc/jit/python/python_ivalue.h>
 #include <torch/csrc/jit/python/python_sugared_value.h>
-#include <torch/csrc/jit/python/serialization.h>
 #include <torch/csrc/jit/serialization/export.h>
 #include <torch/csrc/jit/serialization/export_bytecode.h>
 #include <torch/csrc/jit/serialization/flatbuffer_serializer.h>
@@ -87,48 +88,21 @@ using ClassMethodDefaults = std::unordered_map<std::string, FunctionDefaults>;
 
 namespace {
 
-void saveModule(
-    const Module& module,
-    const python::Filename& filename,
-    const ExtraFilesMap& extra_files,
-    bool mobile = false,
-    bool save_debug_info = false,
-    bool flatbuffer = false) {
+// A Python str is Unicode. Bytes must keep the narrow filename semantics
+// even when they also happen to be valid UTF-8.
+template <typename F>
+auto withFilename(py::handle name, F&& fn) {
 #ifdef _WIN32
-  if (python::needsWidePath(filename)) {
-    if (flatbuffer) {
-      auto out = python::openOutput(filename);
-      ExportModule(module, out, extra_files, mobile, save_debug_info, true);
-      out.close();
-    } else {
-      auto writer =
-          caffe2::serialize::detail::PythonArchiveWriter::create(filename);
-      ScriptModuleSerializer(*writer).serialize(
-          module, extra_files, mobile, save_debug_info);
-    }
-    return;
+  if (PyUnicode_Check(name.ptr())) {
+    return fn(name.cast<std::filesystem::path>());
   }
 #endif
-  ExportModule(
-      module,
-      python::filenameBytes(filename),
-      extra_files,
-      mobile,
-      save_debug_info,
-      flatbuffer);
+  if (!PyUnicode_Check(name.ptr()) && !PyBytes_Check(name.ptr()) &&
+      !PyByteArray_Check(name.ptr())) {
+    throw py::type_error("expected a str or bytes filename");
+  }
+  return fn(name.cast<std::string>());
 }
-
-#ifdef _WIN32
-void writeFlatbuffer(
-    const python::Filename& filename,
-    const DetachedBuffer& buffer) {
-  auto out = python::openOutput(filename);
-  out.write(
-      static_cast<const char*>(buffer.data()),
-      static_cast<std::streamsize>(buffer.size()));
-  out.close();
-}
-#endif
 
 std::unordered_set<TypePtr> getSharedModuleTypes(Module& mod) {
   std::unordered_set<TypePtr> types;
@@ -1290,9 +1264,11 @@ void initJitScriptBindings(PyObject* module) {
       .def(
           "save",
           [](Module& m,
-             const python::Filename& filename,
+             py::handle filename,
              const ExtraFilesMap& _extra_files = ExtraFilesMap()) {
-            saveModule(m, filename, _extra_files);
+            withFilename(filename, [&](const auto& path) {
+              ExportModule(m, path, _extra_files);
+            });
           },
           py::arg("filename"),
           py::arg("_extra_files") = ExtraFilesMap())
@@ -1307,17 +1283,19 @@ void initJitScriptBindings(PyObject* module) {
       .def(
           "_save_for_mobile",
           [](Module& m,
-             const python::Filename& filename,
+             py::handle filename,
              const ExtraFilesMap& _extra_files = ExtraFilesMap(),
              bool _save_mobile_debug_info = false,
              bool _use_flatbuffer = false) {
-            saveModule(
-                m,
-                filename,
-                _extra_files,
-                /*mobile=*/true,
-                _save_mobile_debug_info,
-                _use_flatbuffer);
+            withFilename(filename, [&](const auto& path) {
+              ExportModule(
+                  m,
+                  path,
+                  _extra_files,
+                  /*bytecode_format=*/true,
+                  _save_mobile_debug_info,
+                  _use_flatbuffer);
+            });
           },
           py::arg("filename"),
           py::arg("_extra_files") = ExtraFilesMap(),
@@ -1710,7 +1688,7 @@ void initJitScriptBindings(PyObject* module) {
       .def(
           "save",
           [](const StrongFunctionPtr& self,
-             const python::Filename& filename,
+             py::handle filename,
              const ExtraFilesMap& _extra_files = ExtraFilesMap()) {
             Module module("__torch__.PlaceholderModule");
             // [issue 27343]
@@ -1722,7 +1700,9 @@ void initJitScriptBindings(PyObject* module) {
             // be deleted.
             module.register_attribute("training", BoolType::get(), true);
             addFunctionToModule(module, self);
-            saveModule(module, filename, _extra_files);
+            withFilename(filename, [&](const auto& path) {
+              ExportModule(module, path, _extra_files);
+            });
           },
           py::arg("filename"),
           py::arg("_extra_files") = ExtraFilesMap())
@@ -2120,7 +2100,7 @@ void initJitScriptBindings(PyObject* module) {
   m.def(
       "import_ir_module",
       [](std::shared_ptr<CompilationUnit> cu,
-         const python::Filename& filename,
+         py::handle filename,
          py::object map_location,
          const py::dict& extra_files,
          bool restore_shapes = false) {
@@ -2131,7 +2111,7 @@ void initJitScriptBindings(PyObject* module) {
               reinterpret_cast<THPDevice*>(map_location.ptr())->device;
         }
         ExtraFilesMap extra_files_map = extra_files_from_python(extra_files);
-        auto ret = python::withInput(filename, [&](auto& input) {
+        auto ret = withFilename(filename, [&](const auto& input) {
           return import_ir_module(
               std::move(cu),
               input,
@@ -2191,15 +2171,16 @@ void initJitScriptBindings(PyObject* module) {
       });
   m.def(
       "_load_for_lite_interpreter",
-      [](const python::Filename& filename, py::object map_location) {
+      [](py::handle filename, py::object map_location) {
         std::optional<at::Device> optional_device;
         if (!map_location.is_none()) {
           AT_ASSERT(THPDevice_Check(map_location.ptr()));
           optional_device =
               reinterpret_cast<THPDevice*>(map_location.ptr())->device;
         }
-        return python::withInput(filename, [&](auto& input) {
-          return _load_for_mobile(input, optional_device);
+        return withFilename(filename, [&](const auto& input) {
+          ExtraFilesMap extra_files;
+          return _load_for_mobile(input, optional_device, extra_files);
         });
       });
   m.def(
@@ -2247,17 +2228,26 @@ void initJitScriptBindings(PyObject* module) {
         return success ? py::bytes(std::move(buffer_output).str())
                        : py::bytes("");
       });
-  m.def("_get_model_bytecode_version", [](const python::Filename& filename) {
-    return python::withInput(filename, [](auto& input) {
-      return _get_model_bytecode_version(input);
+  m.def("_get_model_bytecode_version", [](py::handle filename) {
+    return withFilename(filename, [](const auto& path) {
+      if constexpr (std::is_same_v<decltype(path), const std::string&>) {
+        return _get_model_bytecode_version(path);
+      } else {
+        std::ifstream in(path, std::ios::binary);
+        TORCH_CHECK(
+            in,
+            "Failed to open model: ",
+            caffe2::serialize::detail::filenameString(path));
+        return _get_model_bytecode_version(in);
+      }
     });
   });
   m.def(
       "_get_model_extra_files",
-      [](const python::Filename& filename, const py::dict& py_extra_files) {
+      [](py::handle filename, const py::dict& py_extra_files) {
         std::optional<at::Device> optional_device;
         ExtraFilesMap cpp_extra_files = ExtraFilesMap();
-        python::withInput(filename, [&](auto& input) {
+        withFilename(filename, [&](const auto& input) {
           _load_for_mobile(input, optional_device, cpp_extra_files);
         });
         extra_files_to_python(cpp_extra_files, py_extra_files);
@@ -2282,9 +2272,10 @@ void initJitScriptBindings(PyObject* module) {
       });
   m.def(
       "_get_mobile_model_contained_types",
-      [](const python::Filename& filename) {
-        return python::withInput(filename, [](auto& input) {
-          return _get_mobile_model_contained_types(input);
+      [](py::handle filename) {
+        return withFilename(filename, [](const auto& path) {
+          return _get_mobile_model_contained_types(
+              std::make_shared<caffe2::serialize::FileAdapter>(path));
         });
       });
   m.def(
@@ -2299,9 +2290,11 @@ void initJitScriptBindings(PyObject* module) {
   });
   py::class_<OperatorInfo>(m, "OperatorInfo")
       .def_readonly("num_schema_args", &OperatorInfo::num_schema_args);
-  m.def("_get_model_ops_and_info", [](const python::Filename& filename) {
-    return python::withInput(
-        filename, [](auto& input) { return _get_model_ops_and_info(input); });
+  m.def("_get_model_ops_and_info", [](py::handle filename) {
+    return withFilename(filename, [](const auto& path) {
+      return _get_model_ops_and_info(
+          std::make_shared<caffe2::serialize::FileAdapter>(path));
+    });
   });
   m.def("_get_model_ops_and_info_from_buffer", [](const std::string& buffer) {
     std::istringstream in(buffer);
@@ -2724,17 +2717,10 @@ void initJitScriptBindings(PyObject* module) {
         return root;
       });
 
-  m.def("_get_file_format", [](const python::Filename& path) {
-    std::ifstream input;
-#ifdef _WIN32
-    if (python::needsWidePath(path)) {
-      input.open(python::widePath(path), std::ios::binary);
-    } else
-#endif
-    {
-      input.open(python::filenameBytes(path), std::ios::binary);
-    }
-    switch (getFileFormat(input)) {
+  m.def("_get_file_format", [](py::handle path) {
+    auto format = withFilename(
+        path, [](const auto& filename) { return getFileFormat(filename); });
+    switch (format) {
       case FileFormat::FlatbufferFileFormat:
         return "flatbuffer";
       case FileFormat::ZipFileFormat:
@@ -2752,30 +2738,31 @@ void initJitScriptBindings(PyObject* module) {
         _save_parameters(map, filename, use_flatbuffer);
       });
 
-  m.def("_load_mobile_module_from_file", [](const python::Filename& filename) {
-#ifdef _WIN32
-    if (python::needsWidePath(filename)) {
-      auto in = python::openInput(filename);
-      return load_mobile_module_from_stream_with_copy(in);
-    }
-#endif
-    return load_mobile_module_from_file(python::filenameBytes(filename));
+  m.def("_load_mobile_module_from_file", [](py::handle filename) {
+    return withFilename(filename, [](const auto& path) {
+      if constexpr (std::is_same_v<decltype(path), const std::string&>) {
+        return load_mobile_module_from_file(path);
+      } else {
+        auto [data, size] = get_file_content(path.c_str());
+        return parse_and_initialize_mobile_module(std::move(data), size);
+      }
+    });
   });
   m.def("_load_mobile_module_from_bytes", [](const std::string& bytes) {
     auto bytes_copy = copyStr(bytes);
     return torch::jit::parse_and_initialize_mobile_module(
         bytes_copy, bytes.size());
   });
-  m.def("_load_jit_module_from_file", [](const python::Filename& filename) {
-    ExtraFilesMap extra_files = ExtraFilesMap();
-#ifdef _WIN32
-    if (python::needsWidePath(filename)) {
-      auto in = python::openInput(filename);
-      return load_jit_module_from_stream(in, extra_files);
-    }
-#endif
-    return load_jit_module_from_file(
-        python::filenameBytes(filename), extra_files);
+  m.def("_load_jit_module_from_file", [](py::handle filename) {
+    return withFilename(filename, [](const auto& path) {
+      ExtraFilesMap extra_files;
+      if constexpr (std::is_same_v<decltype(path), const std::string&>) {
+        return load_jit_module_from_file(path, extra_files);
+      } else {
+        auto [data, size] = get_file_content(path.c_str());
+        return parse_and_initialize_jit_module(data, size, extra_files);
+      }
+    });
   });
   m.def("_load_jit_module_from_bytes", [](const std::string& bytes) {
     auto bytes_copy = copyStr(bytes);
@@ -2786,30 +2773,20 @@ void initJitScriptBindings(PyObject* module) {
   m.def(
       "_save_mobile_module",
       [](const torch::jit::mobile::Module& module,
-         const python::Filename& filename,
+         py::handle filename,
          const ExtraFilesMap& _extra_files = ExtraFilesMap()) {
-#ifdef _WIN32
-        if (python::needsWidePath(filename)) {
-          return writeFlatbuffer(
-              filename, *save_mobile_module_to_bytes(module, _extra_files));
-        }
-#endif
-        return save_mobile_module(
-            module, python::filenameBytes(filename), _extra_files);
+        withFilename(filename, [&](const auto& path) {
+          save_mobile_module(module, path, _extra_files);
+        });
       });
   m.def(
       "_save_jit_module",
       [](const torch::jit::Module& module,
-         const python::Filename& filename,
+         py::handle filename,
          const ExtraFilesMap& _extra_files = ExtraFilesMap()) {
-#ifdef _WIN32
-        if (python::needsWidePath(filename)) {
-          return writeFlatbuffer(
-              filename, *save_jit_module_to_bytes(module, _extra_files));
-        }
-#endif
-        return save_jit_module(
-            module, python::filenameBytes(filename), _extra_files);
+        withFilename(filename, [&](const auto& path) {
+          save_jit_module(module, path, _extra_files);
+        });
       });
   m.def(
       "_save_mobile_module_to_bytes",

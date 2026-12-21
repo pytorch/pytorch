@@ -1,5 +1,6 @@
 #pragma once
 
+#include <filesystem>
 #include <functional>
 #include <memory>
 #include <string>
@@ -75,6 +76,23 @@ TORCH_API void save_mobile_module(
     const ExtraFilesMap& extra_files = ExtraFilesMap(),
     const ExtraFilesMap& jit_sources = ExtraFilesMap(),
     const std::vector<IValue>& jit_constants = {});
+
+TORCH_API void save_mobile_module(
+    const mobile::Module& module,
+    const std::filesystem::path& filename,
+    const ExtraFilesMap& extra_files = ExtraFilesMap(),
+    const ExtraFilesMap& jit_sources = ExtraFilesMap(),
+    const std::vector<IValue>& jit_constants = {});
+
+inline void save_mobile_module(
+    const mobile::Module& module,
+    const char* filename,
+    const ExtraFilesMap& extra_files = ExtraFilesMap(),
+    const ExtraFilesMap& jit_sources = ExtraFilesMap(),
+    const std::vector<IValue>& jit_constants = {}) {
+  save_mobile_module(
+      module, std::string(filename), extra_files, jit_sources, jit_constants);
+}
 
 TORCH_API DetachedBuffer::UniqueDetachedBuffer save_mobile_module_to_bytes(
     const mobile::Module& module,
