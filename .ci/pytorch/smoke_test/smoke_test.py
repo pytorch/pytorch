@@ -925,12 +925,15 @@ def smoke_test_nvshmem() -> None:
     # The first allocation initializes NVSHMEM, which aborts the process when the
     # installed nvidia-nvshmem wheel differs from the version torch was built with
     # (https://github.com/pytorch/pytorch/issues/210265), so run it in a child.
+    # `python -c` puts the cwd on sys.path, and CI runs this from the source
+    # checkout, so run it from the temp dir to import the installed torch.
     with TemporaryDirectory() as tmp:
         result = subprocess.run(
             [sys.executable, "-c", NVSHMEM_ALLOC_SCRIPT, os.path.join(tmp, "store")],
             capture_output=True,
             text=True,
             timeout=300,
+            cwd=tmp,
         )
     if result.returncode != 0:
         raise RuntimeError(
