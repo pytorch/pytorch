@@ -4,9 +4,17 @@ import dataclasses
 import enum
 import importlib
 import math
+import typing as _typing
 import warnings
 from collections.abc import Callable
-from typing import Any as _Any, Optional, TYPE_CHECKING
+from typing import (
+    Any as _Any,
+    cast as _cast,
+    Optional,
+    TYPE_CHECKING,
+    TypedDict as _TypedDict,
+    TypeVar as _TypeVar,
+)
 
 import torch
 from torch import _VF, sym_int as _sym_int, Tensor
@@ -51,6 +59,15 @@ class ScalingAlgorithm(enum.IntEnum):
     block is ``NaN`` or ``+/-Inf``, the scale is E8M0 ``NaN`` (byte ``0xff``).
     An all-zero block instead receives the smallest E8M0 scale,
     :math:`2^{-127}` (byte ``0x00``), because E8M0 has no zero encoding.
+    """
+
+    NVFP4_E4M3_RN = 1
+    r"""NVFP4 E4M3 nearest-even scaling for 1x16 blocks with supplied outer scales.
+
+    Take one sixth of the block's maximum absolute value and multiply it
+    by the reciprocal of the supplied decoding scale. Cap the result at
+    448 and round to E4M3. The rounded block scale can be subnormal or zero.
+    If any input in the block is ``NaN`` or ``+/-Inf``, the block scale is ``NaN``.
     """
 
 
@@ -914,7 +931,11 @@ def max_pool3d_with_indices(
     if stride is None:
         stride = torch.jit.annotate(list[int], [])
     if not torch.jit.is_scripting():
-        if input.is_cuda and torch.are_deterministic_algorithms_enabled():
+        # Check the device first; FX functional-tracing tests expect bool() on a
+        # Proxy here to raise a control-flow error.
+        if (input.is_cuda or input.is_xpu) and (
+            torch.are_deterministic_algorithms_enabled()
+        ):
             return importlib.import_module(
                 "torch._decomp.decompositions"
             ).max_pool3d_with_indices(
@@ -4299,7 +4320,7 @@ def l1_loss(
     Returns:
         Tensor: L1 loss (optionally weighted).
     """
-    if has_torch_function_variadic(input, target):
+    if has_torch_function_variadic(input, target, weight):
         return handle_torch_function(
             l1_loss,
             (input, target, weight),
@@ -4308,6 +4329,7 @@ def l1_loss(
             size_average=size_average,
             reduce=reduce,
             reduction=reduction,
+            weight=weight,
         )
     if target.size() != input.size():
         warnings.warn(
@@ -5360,11 +5382,11 @@ def interpolate(  # noqa: F811
             )
         # Two levels are necessary to prevent TorchScript from touching
         # are_deterministic_algorithms_enabled.
-        # Use the native path only for non-HIP CUDA; preserve fallbacks elsewhere.
+        # Use the native path on CUDA and ROCm; preserve fallbacks elsewhere.
         if not torch.jit.is_scripting():
             if (
                 not input.is_cpu
-                and not (input.is_cuda and torch.version.hip is None)
+                and not input.is_cuda
                 and torch.are_deterministic_algorithms_enabled()
             ):
                 # Use slow decomp whose backward will be in terms of index_put
@@ -7307,11 +7329,7 @@ def _expand_single_value(v: _Any | list[_Any] | None) -> list[_Any]:
 
 
 def _list_or_empty(l: list[_Any] | None) -> list[_Any]:
-    """Convert None to a list for native_functions list arguments.
-
-    native_functions cannot pass std::optional<ArrayRef<T>>, but can pass an
-    empty vector, so None arguments for lists must be converted explicitly.
-    """
+    r"""Convert ``None`` to an empty list for a non-optional native list argument."""
     return l if l else []
 
 
@@ -7330,21 +7348,21 @@ def quantize_tensor(
     scaling_algorithm: ScalingAlgorithm,
     swizzle_type: SwizzleType,
     scaling_type_use_square_block_size: bool = False,
+    precalculated_scale: list[Tensor] | None = None,
 ) -> tuple[Tensor, Tensor]:
-    r"""quantize_tensor(input, *, dim, scaling_type, qdata_dtype, scaling_algorithm, swizzle_type, scaling_type_use_square_block_size=False) -> tuple[Tensor, Tensor]
+    r"""quantize_tensor(input, *, dim, scaling_type, qdata_dtype, scaling_algorithm, swizzle_type, scaling_type_use_square_block_size=False, precalculated_scale=None) -> tuple[Tensor, Tensor]
 
     Subdivide ``input`` into 2D regions of ``scaling_type`` along the axes
     specified in ``dim``, then quantize according to ``scaling_algorithm``
     and ``qdata_dtype`` and return ``(qdata, scale)`` for use with
     :func:`scaled_mm`.
-    Currently supported formats: ``mxfp8``. See the code samples at the bottom
-    of this docblock for how to configure supported formats.
+    Currently supported formats: ``mxfp8``, ``mxfp4``, and ``nvfp4``. See the code samples
+    below for how to configure supported formats.
 
-    A swizzled scale layout is modeled as packed ``[1, L]`` over the requested
-    quantization dims, with ``L`` being swizzle-specific.  For example, for an input
-    of shape ``(B, M, K)`` and ``dim=(1, 2)`` and
-    ``swizzle_type=SwizzleType.SWIZZLE_32_4_4``, the output scale shape will be
-    ``(B, 1, ceil_div(M, 128) * ceil_div(K, 128) * 32 * 16)``.
+    For input shape ``(B, M, K)``, ``dim=(1, 2)``, and
+    ``swizzle_type=SwizzleType.SWIZZLE_32_4_4``, the output scale shape is
+    ``(B, 1, L)``. For MXFP, ``L = ceil_div(M, 128) * ceil_div(K, 128) * 32 * 16``.
+    For NVFP4, ``L = ceil_div(M, 128) * ceil_div(K, 64) * 32 * 16``.
 
     Both outputs preserve the axis positions of the input. For both outputs,
     the quantization axes from ``dim`` form contiguous slices when viewed
@@ -7380,38 +7398,66 @@ def quantize_tensor(
 
     Args:
         input (Tensor): Tensor with at least two dimensions and dtype
-          ``float16``, ``bfloat16``, or ``float32``.
+          ``float16``, ``bfloat16``, or ``float32``. NVFP4 currently requires
+          the quantized axis to be divisible by 32.
         dim (tuple[int, int]): Ordered outer and inner quantization axes.
         scaling_type (ScalingType): The size of the local region corresponding to
           a single inner scale, as well as the layout of the output inner scale.
-          Currently supported values: ``ScalingType.BlockWise1x32``.
+          Currently supported values: ``ScalingType.BlockWise1x32`` for MXFP
+          and ``ScalingType.BlockWise1x16`` for NVFP4.
         qdata_dtype (:class:`torch.dtype`): The dtype of the resulting quantized
-          data. Currently supported values: ``torch.float8_e4m3fn``. Special value
-          handling is format dependent. For example, for ``mxfp8`` an input
+          data. Currently supported values: ``torch.float8_e4m3fn`` and
+          ``torch.float4_e2m1fn_x2``. Special value handling is format dependent.
+          For example, for ``mxfp8`` an input
           ``NaN`` or ``Inf`` makes every quantized value sharing its scale ``NaN``;
-          all-zero blocks quantize to zero.
+          all-zero blocks quantize to zero. For ``mxfp4``, an input ``NaN`` or
+          ``Inf`` produces a NaN scale and quantized values of +6 throughout
+          the block (packed bytes ``0x77``).
         scaling_algorithm (ScalingAlgorithm): The algorithm to convert from a
           local region of the ``input`` (with its size specified by ``scaling_type``)
           to the inner scale and inverse inner scale corresponding to that region.
-          Currently supported values: ``ScalingAlgorithm.MXFP_E8M0_RU``.
+          Currently supported values: ``ScalingAlgorithm.MXFP_E8M0_RU`` and
+          ``ScalingAlgorithm.NVFP4_E4M3_RN``.
         swizzle_type (SwizzleType): The swizzle to apply to output inner scale.
           Currently supported values: ``SwizzleType.NO_SWIZZLE`` and
           ``SwizzleType.SWIZZLE_32_4_4``.
         scaling_type_use_square_block_size (bool, optional): When ``True``,
           modify the size of the local region corresponding to a single scale
           value to be a square (for example, modify ``1x32`` to be ``32x32``).
+          Square scaling is supported only for ``mxfp8``.
           Note that the output scale size is still controlled by ``scaling_type``
           and ``swizzle_type``. If this flag is ``True``, currently only
           ``SwizzleType.SWIZZLE_32_4_4`` is supported. Default: ``False``.
 
+        precalculated_scale (list[Tensor], optional): Supplied decoding scales.
+          NVFP4 requires a list containing one FP32 tensor.
+          Each tensor must be on the input device and broadcastable to ``input``,
+          with singleton dimensions along both axes in ``dim``. For example,
+          ``(B, 1, 1)`` supplies one scale per plane for input ``(B, M, K)``
+          and ``dim=(1, 2)``. Reconstruction is ``qdata * block_scale * supplied_scale``;
+          the same supplied scale can be used with :func:`scaled_mm`.
+          The usual supplied scale is the maximum absolute value in the plane
+          divided by ``6 * 448``. The supplied outer scale must be nonnegative
+          or NaN. The result is unspecified for nonfinite scales and for a
+          zero scale on a nonzero plane.
+          MXFP formats require ``None``. Default: ``None``.
+
     Returns:
-        tuple[Tensor, Tensor]: Quantized data in the logical input shape and
-          scales with the dtype and layout honoring the ``scaling_algorithm``,
-          ``scaling_type``, and ``swizzle_type`` settings. For example, for
-          ``mxfp8`` on a 2D tensor with ``dim=(0, 1)``, unswizzled scales have
-          shape ``(rows, cols // 32)``; swizzled scales have shape ``(1, L)``, where
-          ``L = 512 * ceil(rows / 128) * ceil(cols / 128)``. Batch axes retain
-          their positions in both results.
+        tuple[Tensor, Tensor]: Quantized data and block scales. Batch axes
+          retain their positions in both outputs. For FP4 (MXFP4 and NVFP4),
+          each qdata element packs two values along ``dim[1]``, first value
+          in the low nibble, halving that axis. For input ``(M, K)`` and
+          ``dim=(0, 1)``, packed qdata has shape ``(M, K // 2)`` and strides
+          ``(K // 2, 1)``. With ``dim=(1, 0)``, it has shape ``(M // 2, K)``
+          and strides ``(1, M // 2)``.
+
+          In the selected axis order ``(outer, inner)``, MXFP scales have
+          dtype ``torch.float8_e8m0fnu`` and compact shape
+          ``(outer, inner // 32)``. NVFP4 scales have dtype
+          ``torch.float8_e4m3fn`` and compact shape ``(outer, inner // 16)``.
+          With ``SwizzleType.SWIZZLE_32_4_4``, both use shape ``(1, L)``.
+          For MXFP, ``L = 512 * ceil(outer / 128) * ceil(inner / 128)``.
+          For NVFP4, ``L = 512 * ceil(outer / 128) * ceil(inner / 64)``.
 
     Examples::
 
@@ -7436,6 +7482,23 @@ def quantize_tensor(
         >>> # mxfp8 dim-k with unswizzled scales
         >>> plain_kwargs = {**mxfp8_kwargs, "swizzle_type": F.SwizzleType.NO_SWIZZLE}
         >>> qdata_plain, scale_plain = F.quantize_tensor(x, dim=(-2, -1), **plain_kwargs)
+        >>> # mxfp4 uses the same scale configuration and packs two values per element
+        >>> mxfp4_kwargs = dict(
+        ...     scaling_type=F.ScalingType.BlockWise1x32,
+        ...     qdata_dtype=torch.float4_e2m1fn_x2,
+        ...     scaling_algorithm=F.ScalingAlgorithm.MXFP_E8M0_RU,
+        ...     swizzle_type=F.SwizzleType.SWIZZLE_32_4_4,
+        ... )
+        >>> qdata_fp4, scale_fp4 = F.quantize_tensor(x, dim=(-2, -1), **mxfp4_kwargs)
+        >>> outer_scale = x.float().abs().amax(dim=(-2, -1), keepdim=True) / (6 * 448)
+        >>> nvfp4_kwargs = dict(
+        ...     scaling_type=F.ScalingType.BlockWise1x16,
+        ...     qdata_dtype=torch.float4_e2m1fn_x2,
+        ...     scaling_algorithm=F.ScalingAlgorithm.NVFP4_E4M3_RN,
+        ...     swizzle_type=F.SwizzleType.SWIZZLE_32_4_4,
+        ...     precalculated_scale=[outer_scale],
+        ... )
+        >>> qdata_fp4, scale_fp4 = F.quantize_tensor(x, dim=(-2, -1), **nvfp4_kwargs)
     """
     # TODO(future PR): add torch.export support for the native quantization op.
     outputs = torch.ops.aten._quantize_tensor.default(
@@ -7446,6 +7509,7 @@ def quantize_tensor(
         scaling_algorithm=getattr(scaling_algorithm, "value", scaling_algorithm),
         swizzle_type=swizzle_type.value,
         scaling_type_use_square_block_size=scaling_type_use_square_block_size,
+        precalculated_scale=precalculated_scale,
     )
     return outputs[0], outputs[1]
 
@@ -7459,8 +7523,9 @@ def quantize_tensor_dual(
     scaling_algorithm: ScalingAlgorithm,
     swizzle_type: SwizzleType,
     scaling_type_use_square_block_size: bool = False,
+    precalculated_scale: list[Tensor] | tuple[list[Tensor], list[Tensor]] | None = None,
 ) -> tuple[Tensor, Tensor, Tensor, Tensor]:
-    r"""quantize_tensor_dual(input, *, dim, scaling_type, qdata_dtype, scaling_algorithm, swizzle_type, scaling_type_use_square_block_size=False) -> tuple[Tensor, Tensor, Tensor, Tensor]
+    r"""quantize_tensor_dual(input, *, dim, scaling_type, qdata_dtype, scaling_algorithm, swizzle_type, scaling_type_use_square_block_size=False, precalculated_scale=None) -> tuple[Tensor, Tensor, Tensor, Tensor]
 
     Subdivide ``input`` into 2D regions of ``scaling_type`` along the axes
     specified in ``dim`` as well as ``dim[::-1]``, then quantize according to
@@ -7478,37 +7543,69 @@ def quantize_tensor_dual(
 
     Args:
         input (Tensor): Tensor with at least two dimensions and dtype
-          ``float16``, ``bfloat16``, or ``float32``.
+          ``float16``, ``bfloat16``, or ``float32``. NVFP4 currently requires
+          both selected axes to be divisible by 32.
         dim (tuple[int, int]): Ordered outer and inner quantization axes.
         scaling_type (ScalingType): The size of the local region corresponding to
           a single inner scale, as well as the layout of the output inner scale.
-          Currently supported values: ``ScalingType.BlockWise1x32``.
+          Currently supported values: ``ScalingType.BlockWise1x32`` for MXFP
+          and ``ScalingType.BlockWise1x16`` for NVFP4.
         qdata_dtype (:class:`torch.dtype`): The dtype of the resulting quantized
-          data. Currently supported values: ``torch.float8_e4m3fn``. Special value
-          handling is format dependent. For example, for ``mxfp8`` an input
+          data. Currently supported values: ``torch.float8_e4m3fn`` and
+          ``torch.float4_e2m1fn_x2``. Special value handling is format dependent.
+          For example, for ``mxfp8`` an input
           ``NaN`` or ``Inf`` makes every quantized value sharing its scale ``NaN``;
-          all-zero blocks quantize to zero.
+          all-zero blocks quantize to zero. For ``mxfp4``, an input ``NaN`` or
+          ``Inf`` produces a NaN scale and quantized values of +6 throughout
+          the block (packed bytes ``0x77``).
         scaling_algorithm (ScalingAlgorithm): The algorithm to convert from a
           local region of the ``input`` (with its size specified by ``scaling_type``)
           to the inner scale and inverse inner scale corresponding to that region.
-          Currently supported values: ``ScalingAlgorithm.MXFP_E8M0_RU``.
+          Currently supported values: ``ScalingAlgorithm.MXFP_E8M0_RU`` and
+          ``ScalingAlgorithm.NVFP4_E4M3_RN``.
         swizzle_type (SwizzleType): The swizzle to apply to output inner scale.
           Currently supported values: ``SwizzleType.SWIZZLE_32_4_4``.
         scaling_type_use_square_block_size (bool, optional): When ``True``,
           modify the size of the local region corresponding to a single scale
           value to be a square (for example, modify ``1x32`` to be ``32x32``).
+          Square scaling is supported only for ``mxfp8``.
           Note that the output scale size is still controlled by ``scaling_type``
-          and ``swizzle_type``. Note: currently only ``False`` is supported.
-          Default: ``False``.
+          and ``swizzle_type``. Default: ``False``.
+
+        precalculated_scale (list[Tensor] or tuple[list[Tensor], list[Tensor]], optional):
+          Supplied decoding scales. For NVFP4, pass one list to share a scale
+          across both orientations, or a pair of lists for the first and
+          reverse outputs, in that order. Each list must contain one FP32 tensor.
+          Each tensor must be on the input device and broadcastable to ``input``,
+          with singleton dimensions along both axes in ``dim``. For example,
+          ``(B, 1, 1)`` supplies one scale per plane for input ``(B, M, K)``
+          and ``dim=(1, 2)``. Reconstruction is ``qdata * block_scale * supplied_scale``;
+          the same supplied scale can be used with :func:`scaled_mm`.
+          The supplied outer scale must be nonnegative or NaN. The result is
+          unspecified for nonfinite scales and for a zero scale on a nonzero
+          plane. See :func:`quantize_tensor` for how to compute the supplied scale.
+          MXFP formats require ``None``. Default: ``None``.
 
     Returns:
         tuple[Tensor, Tensor, Tensor, Tensor]: ``(qdata, scale, qdata_reverse, scale_reverse)``.
+          With square scaling, ``qdata`` and ``qdata_reverse`` contain identical
+          values with different strides; the scale tensors retain their respective
+          swizzled layouts.
           For example, for input of shape ``(M, K)`` and the
           ``mxfp8`` format, both quantized tensors have shape ``(M, K)``.
           When ``dim=(0, 1)``, the dim-K result is contiguous; the dim-M result has strides
           ``(1, M)``. Their E8M0 scales have shapes ``(1, L)`` and
           ``(L, 1)``, respectively, where
-          ``L = 512 * ceil(M / 128) * ceil(K / 128)``.
+          ``L = 512 * ceil(M / 128) * ceil(K / 128)``. For ``mxfp4`` and
+          ``dim=(0, 1)``, qdata shapes are ``(M, K // 2)`` and ``(M // 2, K)``,
+          with strides ``(K // 2, 1)`` and ``(1, M // 2)``. Each packs pairs
+          along its quantized axis, first value in the low nibble; the scale
+          shapes are unchanged. NVFP4 uses the same qdata packing as MXFP4
+          and returns ``torch.float8_e4m3fn`` block scales. In the axis order of
+          each result pair, the scale shape is ``(1, L)``, with
+          ``L = 512 * ceil(outer / 128) * ceil(inner / 64)``. The reverse pair
+          uses ``dim[::-1]`` for ``(outer, inner)``. Reversing ``dim`` reverses
+          the result pairs.
 
     Examples::
 
@@ -7524,7 +7621,27 @@ def quantize_tensor_dual(
         ... )
         >>> # mxfp8 dim-km with swizzled scales
         >>> qdata_k, scale_k, qdata_m, scale_m = F.quantize_tensor_dual(x, dim=(-2, -1), **mxfp8_kwargs)
+        >>> mxfp4_kwargs = dict(
+        ...     scaling_type=F.ScalingType.BlockWise1x32,
+        ...     qdata_dtype=torch.float4_e2m1fn_x2,
+        ...     scaling_algorithm=F.ScalingAlgorithm.MXFP_E8M0_RU,
+        ...     swizzle_type=F.SwizzleType.SWIZZLE_32_4_4,
+        ... )
+        >>> qdata_k, scale_k, qdata_m, scale_m = F.quantize_tensor_dual(x, dim=(-2, -1), **mxfp4_kwargs)
+        >>> outer_scale = x.float().abs().amax(dim=(-2, -1), keepdim=True) / (6 * 448)
+        >>> nvfp4_kwargs = dict(
+        ...     scaling_type=F.ScalingType.BlockWise1x16,
+        ...     qdata_dtype=torch.float4_e2m1fn_x2,
+        ...     scaling_algorithm=F.ScalingAlgorithm.NVFP4_E4M3_RN,
+        ...     swizzle_type=F.SwizzleType.SWIZZLE_32_4_4,
+        ...     precalculated_scale=[outer_scale],
+        ... )
+        >>> qdata_k, scale_k, qdata_m, scale_m = F.quantize_tensor_dual(x, dim=(-2, -1), **nvfp4_kwargs)
     """
+    # Import here so symbolic tracing sees the helper patched by torch.fx.wrap.
+    from torch.utils._quantize_tensor_validation import _split_precalculated_scales
+
+    first_scales, reverse_scales = _split_precalculated_scales(precalculated_scale)
     outputs = torch.ops.aten._quantize_tensor_dual.default(
         input,
         dim=dim,
@@ -7533,6 +7650,8 @@ def quantize_tensor_dual(
         scaling_algorithm=getattr(scaling_algorithm, "value", scaling_algorithm),
         swizzle_type=swizzle_type.value,
         scaling_type_use_square_block_size=scaling_type_use_square_block_size,
+        precalculated_scale=first_scales,
+        precalculated_scale_reverse=reverse_scales,
     )
     return outputs[0], outputs[1], outputs[2], outputs[3]
 
@@ -7851,3 +7970,324 @@ def scaled_grouped_mm(
     )
 
     return out
+
+
+_T_flex_gemm = _TypeVar("_T_flex_gemm", bound=Tensor | tuple[Tensor, ...])
+
+
+class FlexGemmKernelOptions(_TypedDict, total=False):
+    r"""Options controlling FlexGEMM backend selection and code generation.
+
+    .. warning::
+        This API is currently in beta and its keys and semantics may change
+        in future releases.
+
+    Pass a plain ``dict`` matching this schema as ``kernel_options`` to
+    :func:`flex_mm`, :func:`flex_bmm`, :func:`flex_scaled_mm`, or
+    :func:`flex_grouped_mm` (all keys are optional). Use this class as a type
+    annotation rather than constructing ``FlexGemmKernelOptions(...)`` inside
+    a :func:`torch.compile` region.
+    """
+
+    # TODO: Add "NVGEMM" to FlexGemmKernelOptions once verified across more inputs.
+    backend: _typing.Literal["AUTO", "QUACK", "TRITON"]
+    r"""Execution backend for compiled FlexGEMM lowering.
+
+    Defaults to ``"AUTO"``, which resolves during compilation (AOT tracing /
+    Inductor lowering) to ``"QUACK"`` on non-Windows Hopper+
+    (:math:`SM \ge 90`) NVIDIA CUDA
+    devices and ``"TRITON"`` otherwise for :func:`flex_mm`, :func:`flex_bmm`,
+    and :func:`flex_grouped_mm`, and always to ``"QUACK"`` for
+    :func:`flex_scaled_mm`.
+
+    If ``"QUACK"`` is selected (by default or explicitly) and CuTeDSL
+    (``nvidia-cutlass-dsl`` and ``apache-tvm-ffi``) is not installed,
+    :func:`torch.compile` fails with an Inductor error wrapping
+    :class:`NotImplementedError` advising to install CuTeDSL (or, for
+    :func:`flex_mm`, :func:`flex_bmm`, and :func:`flex_grouped_mm`, to pass
+    ``kernel_options={"backend": "TRITON"}``). ``"QUACK"`` is not supported
+    on Windows. CUDA ``"QUACK"`` supports ``float32`` GEMMs only on
+    SM100--SM11x in TF32 and requires
+    ``torch.set_float32_matmul_precision("high")``
+    (``torch.backends.cuda.matmul.fp32_precision == "tf32"``); on SM90/SM12x
+    or IEEE ``float32``, pass ``kernel_options={"backend": "TRITON"}`` (it
+    does not silently fall back to ``"TRITON"``).
+    """
+
+    autotune: bool
+    r"""Enable backend kernel autotuning when supported (used by ``"QUACK"``; ignored by ``"TRITON"``)."""
+
+    fast_math: bool
+    r"""Enable fast-math approximations for supported epilogue operations (used by ``"QUACK"``; ignored by ``"TRITON"``)."""
+
+    config: dict[str, _Any]
+    r"""Explicit backend kernel configuration overrides forwarded directly to
+    the ``"QUACK"`` backend (for example ``tile_m``, ``tile_n``, ``cluster_m``,
+    ``cluster_n``).
+
+    .. note::
+        Backend-specific config keys are experimental and have no backwards
+        compatibility guarantees.
+    """
+
+
+def _call_flex_gemm(
+    gemm_op: _Any,
+    gemm_args: tuple[_Any, ...],
+    epilogue_fn: Callable[[Tensor], _T_flex_gemm],
+    kernel_options: FlexGemmKernelOptions | None,
+    *,
+    gemm_kwargs: dict[str, _Any] | None = None,
+) -> _T_flex_gemm:
+    if kernel_options is not None and not isinstance(kernel_options, dict):
+        raise RuntimeError(
+            f"kernel_options must be a dict, got {type(kernel_options).__name__}"
+        )
+    resolved: dict[str, _Any] = (
+        dict(kernel_options) if kernel_options is not None else {}
+    )
+    resolved.setdefault("backend", "AUTO")
+    return _cast(
+        _T_flex_gemm,
+        torch._higher_order_ops.flex_gemm(
+            gemm_op,
+            gemm_args,
+            epilogue_fn,
+            gemm_kwargs=gemm_kwargs,
+            kernel_options=resolved,
+        ),
+    )
+
+
+def flex_mm(
+    mat_a: Tensor,
+    mat_b: Tensor,
+    *,
+    epilogue_fn: Callable[[Tensor], _T_flex_gemm],
+    kernel_options: FlexGemmKernelOptions | None = None,
+) -> _T_flex_gemm:
+    r"""Matrix multiply with a custom fusible epilogue: ``epilogue_fn(torch.mm(mat_a, mat_b))``.
+
+    .. warning::
+        This function is currently in beta and its API may change in future
+        releases.
+
+    Under :func:`torch.compile` with the ``"QUACK"`` backend, Inductor fuses
+    supported ``epilogue_fn`` graphs directly into the GEMM kernel epilogue
+    (evaluating on the FP32 accumulator before casting, without materializing
+    the intermediate GEMM output in global memory). With ``"TRITON"``, lowering
+    falls through to ordinary Inductor compilation. In eager mode, this
+    executes the unfused dense reference ``epilogue_fn(torch.mm(mat_a, mat_b))``
+    on the rounded GEMM output.
+
+    ``epilogue_fn`` takes the single GEMM accumulator tensor and returns either
+    a single output :class:`~torch.Tensor` or a tuple of tensors (for example,
+    fused reductions or pre-activation values). Captured tensors commonly match
+    the GEMM output shape ``[M, N]`` or broadcast as ``[1, N]``, ``[M, 1]``,
+    ``[1, 1]``, or 1-D ``[N]`` (and ``w[:, None]`` for ``[M, 1]``).
+
+    .. note::
+        Autograd is not built into FlexGEMM. Calling ``.backward()`` on
+        outputs requiring gradients raises :class:`NotImplementedError` (in
+        eager mode, tensors captured only by ``epilogue_fn`` detach silently
+        instead). Wrap forward and backward passes in a custom
+        :class:`torch.autograd.Function` when training.
+
+    Args:
+        mat_a (Tensor): Left 2-D matrix of shape ``[M, K]``.
+        mat_b (Tensor): Right 2-D matrix of shape ``[K, N]``.
+        epilogue_fn (Callable[[Tensor], Tensor | tuple[Tensor, ...]]): Pure
+            PyTorch function applied to the GEMM output tensor.
+        kernel_options (FlexGemmKernelOptions, optional): Backend and kernel
+            configuration options. See :class:`FlexGemmKernelOptions` for
+            default backend selection.
+
+    Returns:
+        Tensor | tuple[Tensor, ...]: Output tensor (or tuple of tensors)
+        returned by ``epilogue_fn``.
+
+    Example::
+
+        >>> # xdoctest: +SKIP("requires NVIDIA SM90+ and CuTeDSL")
+        >>> a = torch.randn(128, 256, device="cuda", dtype=torch.bfloat16)
+        >>> b = torch.randn(256, 128, device="cuda", dtype=torch.bfloat16)
+        >>> bias = torch.randn(128, device="cuda", dtype=torch.bfloat16)
+        >>> fn = torch.compile(
+        ...     lambda x, y: torch.nn.functional.flex_mm(
+        ...         x, y, epilogue_fn=lambda acc: torch.relu(acc + bias)
+        ...     )
+        ... )
+        >>> out = fn(a, b)
+    """
+    return _call_flex_gemm(torch.mm, (mat_a, mat_b), epilogue_fn, kernel_options)
+
+
+def flex_bmm(
+    mat_a: Tensor,
+    mat_b: Tensor,
+    *,
+    epilogue_fn: Callable[[Tensor], _T_flex_gemm],
+    kernel_options: FlexGemmKernelOptions | None = None,
+) -> _T_flex_gemm:
+    r"""Batched matrix multiply with a custom fusible epilogue: ``epilogue_fn(torch.bmm(mat_a, mat_b))``.
+
+    .. warning::
+        This function is currently in beta and its API may change in future
+        releases.
+
+    Under :func:`torch.compile` with ``"QUACK"``, Inductor fuses supported
+    epilogues into the batched GEMM epilogue (evaluating on the FP32
+    accumulator); ``"TRITON"`` lowers through ordinary Inductor compilation.
+    In eager mode, this runs the unfused dense reference
+    ``epilogue_fn(torch.bmm(mat_a, mat_b))``.
+
+    With the ``"QUACK"`` backend, ``flex_bmm`` supports pointwise epilogues on
+    the GEMM accumulator; captured tensor reads, auxiliary outputs, and fused
+    reductions are currently supported only on :func:`flex_mm`,
+    :func:`flex_scaled_mm`, and :func:`flex_grouped_mm`. See :func:`flex_mm`
+    for autograd behavior.
+
+    Args:
+        mat_a (Tensor): Left 3-D tensor of shape ``[B, M, K]``.
+        mat_b (Tensor): Right 3-D tensor of shape ``[B, K, N]``.
+        epilogue_fn (Callable[[Tensor], Tensor | tuple[Tensor, ...]]): Pure
+            PyTorch function applied to the batched GEMM output tensor.
+        kernel_options (FlexGemmKernelOptions, optional): Backend and kernel
+            configuration options. See :class:`FlexGemmKernelOptions` for
+            default backend selection.
+
+    Returns:
+        Tensor | tuple[Tensor, ...]: Output tensor (or tuple of tensors)
+        returned by ``epilogue_fn``.
+    """
+    return _call_flex_gemm(torch.bmm, (mat_a, mat_b), epilogue_fn, kernel_options)
+
+
+def flex_scaled_mm(
+    mat_a: Tensor,
+    mat_b: Tensor,
+    scale_a: Tensor | list[Tensor],
+    scale_recipe_a: ScalingType | list[ScalingType],
+    scale_b: Tensor | list[Tensor],
+    scale_recipe_b: ScalingType | list[ScalingType],
+    swizzle_a: SwizzleType | list[SwizzleType] | None = None,
+    swizzle_b: SwizzleType | list[SwizzleType] | None = None,
+    *,
+    output_dtype: torch.dtype = torch.bfloat16,
+    epilogue_fn: Callable[[Tensor], _T_flex_gemm],
+    kernel_options: FlexGemmKernelOptions | None = None,
+) -> _T_flex_gemm:
+    r"""Scaled matrix multiply with a custom fusible epilogue.
+
+    .. warning::
+        This function is currently in beta and its API may change in future
+        releases.
+
+    Computes ``epilogue_fn(scaled_mm(mat_a, mat_b, ...))`` and fuses
+    ``epilogue_fn`` into the scaled GEMM epilogue under :func:`torch.compile`.
+    In eager mode, this runs the unfused dense reference via :func:`scaled_mm`.
+
+    The first eight arguments match :func:`scaled_mm` (without ``bias`` --
+    express bias addition inside ``epilogue_fn`` instead -- and with
+    ``output_dtype`` keyword-only so positional calls cannot collide with
+    ``scaled_mm``'s ``bias`` slot). Currently supported recipes are MXFP8
+    (``ScalingType.BlockWise1x32``) and NVFP4 (``ScalingType.BlockWise1x16``,
+    with optional ``ScalingType.TensorWise`` scales using
+    ``SwizzleType.NO_SWIZZLE``), with ``SwizzleType.SWIZZLE_32_4_4`` on both
+    block scales. Execution requires ``backend="QUACK"`` (which ``"AUTO"``
+    selects by default); compiled execution requires a non-Windows
+    SM100--SM11x NVIDIA GPU with CuTeDSL installed.
+
+    See :func:`flex_mm` for ``epilogue_fn`` capture/multi-output rules and
+    autograd behavior.
+
+    Args:
+        mat_a (Tensor): First quantized 2-D operand.
+        mat_b (Tensor): Second quantized 2-D operand.
+        scale_a (Tensor | list[Tensor]): Decoding scale tensor(s) for ``mat_a``.
+        scale_recipe_a (ScalingType | list[ScalingType]): Scaling recipe for
+            ``mat_a``.
+        scale_b (Tensor | list[Tensor]): Decoding scale tensor(s) for ``mat_b``.
+        scale_recipe_b (ScalingType | list[ScalingType]): Scaling recipe for
+            ``mat_b``.
+        swizzle_a (SwizzleType | list[SwizzleType], optional): Scale swizzle
+            pattern for ``scale_a`` (required for all currently supported
+            recipes; default ``None`` preserves :func:`scaled_mm` parity).
+        swizzle_b (SwizzleType | list[SwizzleType], optional): Scale swizzle
+            pattern for ``scale_b`` (required for all currently supported
+            recipes; default ``None`` preserves :func:`scaled_mm` parity).
+        output_dtype (torch.dtype, optional): Output dtype of the scaled GEMM
+            passed to ``epilogue_fn``. Default: ``torch.bfloat16``.
+        epilogue_fn (Callable[[Tensor], Tensor | tuple[Tensor, ...]]): Pure
+            PyTorch function applied to the scaled GEMM output tensor.
+        kernel_options (FlexGemmKernelOptions, optional): Backend and kernel
+            configuration options. Defaults to ``{"backend": "AUTO"}``
+            (resolving to ``"QUACK"``).
+
+    Returns:
+        Tensor | tuple[Tensor, ...]: Output tensor (or tuple of tensors)
+        returned by ``epilogue_fn``.
+    """
+    return _call_flex_gemm(
+        scaled_mm,
+        (mat_a, mat_b, scale_a, scale_b),
+        epilogue_fn,
+        kernel_options,
+        gemm_kwargs={
+            "scale_recipe_a": scale_recipe_a,
+            "scale_recipe_b": scale_recipe_b,
+            "swizzle_a": swizzle_a,
+            "swizzle_b": swizzle_b,
+            "output_dtype": output_dtype,
+        },
+    )
+
+
+def flex_grouped_mm(
+    mat_a: Tensor,
+    mat_b: Tensor,
+    *,
+    offs: Tensor,
+    epilogue_fn: Callable[[Tensor], _T_flex_gemm],
+    kernel_options: FlexGemmKernelOptions | None = None,
+) -> _T_flex_gemm:
+    r"""Grouped matrix multiply with a custom fusible epilogue.
+
+    .. warning::
+        This function is currently in beta and its API may change in future
+        releases.
+
+    Computes ``epilogue_fn(grouped_mm(mat_a, mat_b, offs=offs))``, fusing
+    supported epilogues into the grouped GEMM epilogue under ``"QUACK"`` (and
+    lowering through ordinary Inductor compilation under ``"TRITON"``).
+    In eager mode, this runs the unfused dense reference
+    ``epilogue_fn(grouped_mm(mat_a, mat_b, offs=offs))``. With ``"QUACK"``,
+    operands must be matching ``bfloat16`` or ``float16``: variable-length-M
+    expects 2-D k-major ``mat_a`` (``stride(-1) == 1``) and 3-D ``mat_b``;
+    variable-length-K expects 2-D m-major ``mat_a`` (``stride(-2) == 1``) and
+    2-D n-major ``mat_b`` (``stride(-1) == 1``), producing shape
+    ``[num_groups, M, N]`` with support for full-shape captures of that rank.
+    See :func:`flex_mm` for general epilogue rules and autograd behavior.
+
+    Args:
+        mat_a (Tensor): Left operand (2-D for variable-length M or K).
+        mat_b (Tensor): Right operand (3-D for variable-length M, or 2-D for
+            variable-length K).
+        offs (Tensor): 1-D ``int32`` cumulative group end-offset tensor.
+        epilogue_fn (Callable[[Tensor], Tensor | tuple[Tensor, ...]]): Pure
+            PyTorch function applied to the grouped GEMM output tensor.
+        kernel_options (FlexGemmKernelOptions, optional): Backend and kernel
+            configuration options. See :class:`FlexGemmKernelOptions` for
+            default backend selection.
+
+    Returns:
+        Tensor | tuple[Tensor, ...]: Output tensor (or tuple of tensors)
+        returned by ``epilogue_fn``.
+    """
+    return _call_flex_gemm(
+        grouped_mm,
+        (mat_a, mat_b),
+        epilogue_fn,
+        kernel_options,
+        gemm_kwargs={"offs": offs},
+    )

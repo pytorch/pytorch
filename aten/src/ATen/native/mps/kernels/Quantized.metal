@@ -412,6 +412,7 @@ Outer product:
             }
         }
     }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
 
     /**
  * Each sgitg 0,1,2,3 handles 2x4 8x8.
@@ -457,6 +458,7 @@ Outer product:
         simdgroup_multiply(simdgroup_C[i], simdgroup_C[i], simd_scale);
         simdgroup_store(simdgroup_C[i], temp_str + 8 * (i%4) + 8 * BLOCK_SIZE_N * (i/4), BLOCK_SIZE_N);
     }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
 
     device T * C = outputData + (BLOCK_SIZE_N * threadgroup_N) + (BLOCK_SIZE_M * threadgroup_M) * N;
     if (sgitg == 0) {
