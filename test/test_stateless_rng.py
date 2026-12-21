@@ -1772,7 +1772,7 @@ instantiate_device_type_tests(TestStatelessRNGKeyFoldIn, globals(), allow_xpu=Tr
 instantiate_device_type_tests(TestStatelessRNGDistribution, globals(), allow_xpu=True)
 instantiate_device_type_tests(TestStatelessRNGCompile, globals(), allow_xpu=True)
 instantiate_device_type_tests(TestStatelessRNGInteger, globals(), allow_xpu=True)
-instantiate_device_type_tests(TestStatelessRNGDropout, globals(), except_for="xpu")
+instantiate_device_type_tests(TestStatelessRNGDropout, globals())
 
 if __name__ == "__main__":
     run_tests()
