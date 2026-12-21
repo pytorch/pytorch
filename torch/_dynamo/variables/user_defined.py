@@ -4055,10 +4055,9 @@ class UserDefinedObjectVariable(UserDefinedVariable):
                     recompile_hint=(
                         f"Dynamo found {name!r} on the class of "
                         f"{strip_local_scope(self.source.name)!r} while tracing "
-                        "because the instance lacked that attribute. It guarded "
-                        "this lookup because adding an instance attribute could "
-                        "shadow the class attribute and change what the compiled "
-                        "code uses."
+                        "because that object's __dict__ had no such key. It "
+                        "guarded this lookup because adding that key would shadow "
+                        "the class attribute and change what the compiled code uses."
                     ),
                 )
 
