@@ -5780,7 +5780,9 @@ class SIMDScheduling(BaseScheduling):
             src_code = kernel.codegen_kernel()
         return src_code, kernel
 
-    def _probe_subkernel_heuristic(self, node_info: NodeInfo) -> tuple[list[Any], Any]:
+    def _probe_subkernel_heuristic(
+        self, node_info: NodeInfo, single_config: bool = False
+    ) -> tuple[list[Any], Any]:
         from ..runtime.triton_heuristics import (
             persistent_reduction,
             pointwise,
@@ -5818,6 +5820,10 @@ class SIMDScheduling(BaseScheduling):
                 "skip_extra_autotune_configs": True,
             },
         )
+        if single_config:
+            # reductions: the one config Inductor picks without benchmarking
+            # (as under deterministic mode); pointwise: the heuristic's first
+            inductor_meta["force_filter_reduction_configs"] = True
         if kernel.persistent_reduction:
             configs = persistent_reduction(
                 size_hints,
@@ -6068,6 +6074,7 @@ class SIMDScheduling(BaseScheduling):
         mixed_sizes: bool,
         per_subkernel_blocks: bool,
         only_gen_src_code: bool,
+        untuned: bool = False,
     ) -> Any:
         """Build a ComboKernel and its sub-kernels from a list of partition nodes."""
         from .triton_combo_kernel import ComboKernel
@@ -6077,6 +6084,7 @@ class SIMDScheduling(BaseScheduling):
             enable_autotune=enable_autotune,
             mixed_sizes=mixed_sizes,
             per_subkernel_blocks=per_subkernel_blocks,
+            untuned=untuned,
         )
         for pn in fusion_pns:
             node_info = node_schedule_map[pn]
@@ -6116,6 +6124,7 @@ class SIMDScheduling(BaseScheduling):
         mixed_sizes: bool,
         only_gen_src_code: bool = False,
         per_subkernel_blocks: bool = False,
+        untuned: bool = False,
     ) -> list[tuple[str | None, Any, Any]]:
         """
         Generate kernel code for combo kernel partitions.
@@ -6187,6 +6196,9 @@ class SIMDScheduling(BaseScheduling):
             triton_scheduling=self,
             custom_algorithm=custom_part_algorithm,
             node_info_map=node_schedule_map,
+            # flattened per-subkernel dispatch gives each member its own grid;
+            # mixed sizes keep every sub-kernel's masks
+            mix_block_dims=untuned and mixed_sizes,
         )
         # Combo launch configs do not enforce the complete-row XBLOCK minimum.
         # Keep the native matmul and its row epilogue fused in a standalone kernel.
@@ -6292,12 +6304,26 @@ class SIMDScheduling(BaseScheduling):
                 carve_out_pns: list[Any] = []
                 if no_bench_mode:
                     old_kernel_count = metrics.generated_kernel_count
+                    # Untuned combos take each sub-kernel's default heuristic config.
+                    default_heuristics = (
+                        config.patch(
+                            max_autotune=False,
+                            max_autotune_pointwise=False,
+                            coordinate_descent_tuning=False,
+                        )
+                        if untuned
+                        else contextlib.nullcontext()
+                    )
                     try:
                         for pn in node_group:
-                            configs, probe_kernel = self._probe_subkernel_heuristic(
-                                node_schedule_map[pn]
-                            )
-                            if torch.version.hip or torch.xpu.is_available():
+                            with default_heuristics:
+                                configs, probe_kernel = self._probe_subkernel_heuristic(
+                                    node_schedule_map[pn], single_config=untuned
+                                )
+                            if untuned:
+                                # every member keeps its own tiling and one config
+                                fuse_ok = bool(configs)
+                            elif torch.version.hip or torch.xpu.is_available():
                                 fuse_ok = configs and not probe_kernel.autotune_hints
                             else:
                                 # TODO: fusing based on a hardcoded config count is
@@ -6315,7 +6341,8 @@ class SIMDScheduling(BaseScheduling):
                             else:
                                 carve_out_pns.append(pn)
                     finally:
-                        if only_gen_src_code:
+                        if only_gen_src_code or untuned:
+                            # Probe kernels are never emitted into the wrapper.
                             metrics.generated_kernel_count = old_kernel_count
                     if len(fusion_pns) < 2:
                         fusion_pns = []
@@ -6333,6 +6360,7 @@ class SIMDScheduling(BaseScheduling):
                         mixed_sizes=mixed_sizes,
                         per_subkernel_blocks=per_subkernel_blocks,
                         only_gen_src_code=only_gen_src_code,
+                        untuned=untuned,
                     )
 
                     if no_bench_mode and fusion_configs:
@@ -6354,6 +6382,13 @@ class SIMDScheduling(BaseScheduling):
                     )
                     # pyrefly: ignore [bad-argument-type]
                     kernel_code_list.append((co_src_code, co_kernel, [pn]))
+        if untuned and not only_gen_src_code:
+            for _, _, pns in kernel_code_list:
+                if len(pns) == 1:
+                    counters["inductor"]["combo_small_standalone"] += 1
+                    continue
+                counters["inductor"]["combo_small_kernels"] += len(pns)
+                counters["inductor"]["combo_small_launches_saved"] += len(pns) - 1
         # pyrefly: ignore [bad-return]
         return kernel_code_list
 
@@ -6373,11 +6408,18 @@ class SIMDScheduling(BaseScheduling):
             enable_autotune,
             mixed_sizes,
             per_subkernel_blocks=per_subkernel_blocks,
+            untuned=combo_kernel_node.untuned,
         )
 
-        for src_code, kernel, _ in kernel_code_list:
-            kernel_name = self.define_kernel(src_code, [combo_kernel_node], kernel)
-            self.codegen_comment(combo_kernel_node.snodes, kernel_name)
+        for src_code, kernel, node_group in kernel_code_list:
+            if combo_kernel_node.untuned:
+                # Small-kernel combos are named after the nodes they contain.
+                nodes = [node for pn in node_group for node in pn.get_nodes()]
+                kernel_name = self.define_kernel(src_code, nodes, kernel)
+                self.codegen_comment(node_group, kernel_name)
+            else:
+                kernel_name = self.define_kernel(src_code, [combo_kernel_node], kernel)
+                self.codegen_comment(combo_kernel_node.snodes, kernel_name)
             log.debug("ComboKernels: generated kernel %s.", kernel_name)
             with V.graph.wrapper_code.kernel_profile_scope(
                 kernel_name, combo_kernel_node.snodes
