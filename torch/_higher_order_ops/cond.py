@@ -789,7 +789,7 @@ def cond_batch_rule(interpreter, pred, true_fn, false_fn, inputs):
         in_dims = (0,) + in_dims
 
         def fn(p, *args):
-            # Select every branch output per batch element, not just the first.
+            # Each batch element selects every output of its own branch.
             return pytree.tree_map(
                 lambda t, f: torch.where(p, t, f), true_fn(*args), false_fn(*args)
             )
