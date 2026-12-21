@@ -447,13 +447,19 @@ def _effective_numerics():
 @instantiate_parametrized_tests
 class StrictNumericsConfigTest(TestCase):
     @parametrize("numerics", NUMERICS_MODES)
+    @config.patch({"triton.enable_pdl": False})
     def test_config_patch_enables_eager_numerics(self, numerics):
+        from torch._inductor.codegen.triton import TritonKernel
+
         enabled = numerics in ("strict_pointwise", "strict")
         reduction_enabled = numerics in ("strict_reduction", "strict")
         with config.patch(_numerics_options("strict", False)):
             with config.patch(numerics=numerics):
                 self.assertEqual(config.strict_pointwise, enabled)
                 self.assertEqual(config.strict_reduction, reduction_enabled)
+                self.assertEqual(
+                    TritonKernel.triton_meta_common()["strict_pointwise"], enabled
+                )
                 self.assertEqual(
                     _effective_numerics(), dict.fromkeys(EFFECTIVE_NUMERICS, enabled)
                 )
@@ -699,6 +705,18 @@ STRICT_CASES += [
 ]
 
 
+def _double_narrow_midpoints(p):
+    values = (
+        torch.arange(0, 65536, device=p.device, dtype=torch.int32)
+        .to(torch.uint16)
+        .view(p.target)
+    )
+    following = torch.nextafter(values, torch.full_like(values, float("inf")))
+    finite = torch.isfinite(values) & torch.isfinite(following)
+    midpoint = (values[finite].to(p.dtype) + following[finite].to(p.dtype)) / 2
+    return (neighbors(midpoint, p.dtype),)
+
+
 INTEGRAL_DTYPES = (
     *(torch.uint8, torch.uint16, torch.uint32, torch.uint64),
     *(torch.int8, torch.int16, torch.int32, torch.int64),
@@ -722,6 +740,17 @@ def _integral_values(dtype, device):
 def _sliced_integral_values(p):
     x = _integral_values(p.dtype, p.device)
     return [(x,), (x[1:],)]
+
+
+STRICT_CASES += [
+    Case(
+        "generated_double_narrow_rounding",
+        lambda p, x: x.to(p.target),
+        _double_narrow_midpoints,
+        dtypes=(torch.float64,),
+        grid={"target": HALF_DTYPES},
+    ),
+]
 
 
 # Pointwise special functions, losses and scalar arithmetic.
@@ -1230,7 +1259,7 @@ STRICT_CASES += [
         _clamp_mixed_tensor_dtypes,
         _clamp_mixed_tensor_dtypes_calls,
         dtypes=HALF_DTYPES,
-        grid={"zero_dim": (False, True), "op": ("clamp",)},
+        grid={"zero_dim": (False, True), "op": ("clamp", "clamp_min", "clamp_max")},
         check={"numerics": "strict_pointwise"},
     ),
     Case(

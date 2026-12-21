@@ -484,10 +484,12 @@ def transform_args(
                     and device.type == "cuda"
                     and is_triton(device)
                     and config.triton.codegen_upcast_to_fp32
+                    and not is_strict_cuda_triton(device)
                 ):
                     # Promotion keeps its path through float32 (in which eager's
                     # add, sub and mul read CPU scalars): Triton's to_dtype now
                     # rounds float64 to dtype once, for explicit conversions.
+                    # Strict mode converts once, like TensorIterator.
                     arg = to_dtype(arg, torch.float32)
                 return to_dtype(arg, dtype)
             elif isinstance(arg, ir.Constant):
@@ -3618,6 +3620,7 @@ def inductor_random(
 
 make_fallback(inductor_prims.rand_eager_offset)
 make_fallback(inductor_prims.rand_eager_offsets)
+make_fallback(torch.ops.prims._assert_nonnegative.default)
 
 
 @register_lowering(inductor_prims.randint, type_promotion_kind=None)
@@ -8741,6 +8744,301 @@ def div_mode(a, b, rounding_mode=None):
 def _original_aten_reference_value(node):
     mutation = node.meta.get("original_aten_mutation")
     return mutation[1] if isinstance(mutation, tuple) else node.meta.get("val")
+
+
+def _cuda_native_typed_destinations(native, source_value, view_path=()):
+    from torch.fx.experimental.proxy_tensor import (
+        _replay_original_aten_view,
+        disable_proxy_modes_tracing,
+    )
+    from torch.fx.experimental.symbolic_shapes import (
+        _ignore_fresh_unbacked_symbols_tls_context,
+        statically_known_true,
+        sym_eq,
+    )
+    from torch.utils._python_dispatch import _disable_current_modes
+
+    from .fx_utils import get_storage
+
+    # A native dtype view can outlive its FX value in the interpreter env.
+    typed_sources = (
+        (buffer.fx_node, TensorBox.create(buffer))
+        for buffer in V.graph.buffers
+        if isinstance(buffer, ir.ExternKernel)
+        and buffer.fx_node is not None
+        and isinstance(buffer.layout, ir.Layout)
+    )
+    exact = []
+    for source, destination in itertools.chain(V.graph.env.items(), typed_sources):
+        value = _original_aten_reference_value(source)
+        if not (
+            isinstance(value, torch.Tensor)
+            and isinstance(destination, TensorBox)
+            and value.dtype == native.dtype == destination.get_dtype()
+            and value.device == native.device
+            and get_storage(value) == get_storage(native)
+            and statically_known_true(sym_eq(value.size(), source_value.size()))
+        ):
+            continue
+        with (
+            disable_proxy_modes_tracing(),
+            _disable_current_modes(),
+            _ignore_fresh_unbacked_symbols_tls_context(),
+        ):
+            for view_op, args, kwargs in view_path:
+                value = _replay_original_aten_view(value, view_op, args, kwargs, None)
+        if (
+            value.dtype == native.dtype
+            and value.device == native.device
+            and value.is_neg() == native.is_neg()
+            and value.is_conj() == native.is_conj()
+            and get_storage(value) == get_storage(native)
+            and statically_known_true(sym_eq(value.size(), native.size()))
+            and statically_known_true(sym_eq(value.stride(), native.stride()))
+            and statically_known_true(value.storage_offset() == native.storage_offset())
+        ):
+            destination.realize()
+            exact.append(destination)
+    return exact
+
+
+def _cuda_consistent_alias_destination(destinations):
+    def alias_root(destination):
+        name = destination.get_name()
+        seen = OrderedSet()
+        while name not in seen:
+            seen.add(name)
+            buffer = V.graph.try_get_buffer(name)
+            if buffer is None:
+                return None
+            if not isinstance(buffer, ir.Buffer):
+                return name
+            aliases = buffer.get_inputs_that_alias_output()
+            if not aliases:
+                return name
+            if len(aliases) != 1:
+                return None
+            name = aliases[0]
+        return None
+
+    if not destinations:
+        return None
+    first = destinations[0]
+    root = alias_root(first)
+    if root is None or any(
+        alias_root(destination) != root
+        or destination.get_layout() != first.get_layout()
+        for destination in destinations[1:]
+    ):
+        return None
+    return first
+
+
+def _cuda_native_mutation_destination(node, native_destination):
+    from torch.fx.experimental.symbolic_shapes import statically_known_true, sym_eq
+
+    from .fx_utils import get_storage
+
+    if not statically_known_true(
+        sym_eq(native_destination.size(), node.meta["val"].size())
+    ):
+        # Resizing an out= tensor is not a write into its existing layout.
+        return None
+    if V.graph.sizevars.statically_known_equals(
+        sympy.prod(convert_symint_to_expr(s) for s in native_destination.size()), 0
+    ):
+        return None
+    exact = _cuda_native_typed_destinations(native_destination, native_destination)
+    if exact:
+        return _cuda_consistent_alias_destination(exact)
+
+    destinations = []
+    for source, destination in V.graph.env.items():
+        value = _original_aten_reference_value(source)
+        if isinstance(value, torch.Tensor) and get_storage(value) == get_storage(
+            native_destination
+        ):
+            destination.realize()
+            storage, layout = ir.as_storage_and_layout(destination, freeze=False)
+            offset_bytes = (
+                layout.offset * value.element_size()
+                + convert_symint_to_expr(native_destination.storage_offset())
+                * native_destination.element_size()
+                - convert_symint_to_expr(value.storage_offset()) * value.element_size()
+            )
+            native_layout = ir.FixedLayout(
+                native_destination.device,
+                native_destination.dtype,
+                [convert_symint_to_expr(s) for s in native_destination.size()],
+                [convert_symint_to_expr(s) for s in native_destination.stride()],
+                sympy.expand(offset_bytes / native_destination.element_size()),
+            )
+            destinations.append(
+                TensorBox(ir.ReinterpretView(data=storage, layout=native_layout))
+            )
+    if not destinations or any(
+        destination.get_name() != destinations[0].get_name()
+        or destination.get_layout() != destinations[0].get_layout()
+        for destination in destinations[1:]
+    ):
+        return None
+    destination = destinations[0]
+    storage, layout = ir.as_storage_and_layout(destination, freeze=False)
+    if storage.dtype != native_destination.dtype:
+        # A write needs a tensor pointer with the native dtype. A bitcast view
+        # only changes loaded values and cannot change the destination pointer.
+        offset_bytes = layout.offset * native_destination.element_size()
+        base_offset = sympy.floor(offset_bytes / storage.dtype.itemsize)
+        base = as_strided(
+            TensorBox(storage),
+            [math.ceil(native_destination.element_size() / storage.dtype.itemsize)],
+            [1],
+            base_offset,
+            storage_offset_relative_to_input_storage=False,
+        )
+        typed = TensorBox.create(
+            ir.ComplexView.create(aten.view.dtype, base, native_destination.dtype)
+        )
+        typed.realize()
+        typed_storage, typed_layout = ir.as_storage_and_layout(typed, freeze=False)
+        destination = TensorBox(
+            ir.ReinterpretView(
+                data=typed_storage,
+                layout=ir.FixedLayout(
+                    layout.device,
+                    layout.dtype,
+                    layout.size,
+                    layout.stride,
+                    typed_layout.offset
+                    + (offset_bytes - base_offset * storage.dtype.itemsize)
+                    / native_destination.element_size(),
+                ),
+            )
+        )
+    return destination
+
+
+def _cuda_view_copy_destination(node):
+    from torch.fx.experimental.symbolic_shapes import statically_known_true, sym_eq
+    from torch.fx.passes.reinplace import _is_view_op, _VIEW_INVERSE_MAP
+
+    from .fx_utils import get_node_storage
+
+    mutation = node.meta.get("original_aten_mutation")
+    value = node.meta.get("val")
+    if not (
+        isinstance(original := node.meta.get("original_aten"), torch._ops.OpOverload)
+        and original._schema.is_mutable
+        and isinstance(node.target, torch._ops.OpOverload)
+        and _is_view_op(node.target)
+        and isinstance(mutation, tuple)
+        and isinstance(native := mutation[0], torch.Tensor)
+        and is_strict_cuda_triton(native.device)
+        and isinstance(value, torch.Tensor)
+        and value.dtype != native.dtype
+        and node.args
+        and isinstance(source := node.args[0], torch.fx.Node)
+        and isinstance(source_value := source.meta.get("val"), torch.Tensor)
+        and source_value.dtype == native.dtype
+    ):
+        return None
+    view_path = []
+    leaf = source
+    while isinstance(leaf, torch.fx.Node) and leaf.target in _VIEW_INVERSE_MAP:
+        args, kwargs = pytree.tree_map(
+            lambda arg: arg.meta["val"] if isinstance(arg, torch.fx.Node) else arg,
+            (leaf.args[2:], leaf.kwargs),
+        )
+        view_path.append((_VIEW_INVERSE_MAP[leaf.target], args, kwargs))
+        leaf = leaf.args[1]
+    from torch.fx.experimental.proxy_tensor import _is_original_aten_mutation
+
+    producer = leaf
+    while isinstance(producer, torch.fx.Node):
+        if _is_original_aten_mutation(producer):
+            break
+        if (
+            _is_view_op(producer.target)
+            or producer.meta.get("original_aten") != original
+            or not producer.args
+            or not isinstance(producer.args[0], torch.fx.Node)
+        ):
+            break
+        producer = producer.args[0]
+    if not isinstance(producer, torch.fx.Node) or not _is_original_aten_mutation(
+        producer
+    ):
+        # A decomposed inverse writes through schema views of a fresh clone.
+        writes = []
+        for writer in node.graph.find_nodes(
+            op="call_function", target=aten.copy_.default
+        ):
+            if len(writer.args) < 2:
+                continue
+            destination = writer.args[0]
+            path = []
+            while (
+                destination is not source
+                and isinstance(destination, torch.fx.Node)
+                and isinstance(destination.target, torch._ops.OpOverload)
+                and _is_view_op(destination.target)
+                and destination.args
+                and get_node_storage(destination) == get_node_storage(source)
+            ):
+                args, kwargs = pytree.tree_map(
+                    lambda arg: arg.meta["val"]
+                    if isinstance(arg, torch.fx.Node)
+                    else arg,
+                    (destination.args[1:], destination.kwargs),
+                )
+                path.append((destination.target, args, kwargs))
+                destination = destination.args[0]
+            if destination is source:
+                writes.append((writer.args[1], path[::-1]))
+        if len(writes) != 1 or view_path:
+            return None
+        producer, view_path = writes[0]
+        producer_mutation = (
+            producer.meta.get("original_aten_mutation")
+            if isinstance(producer, torch.fx.Node)
+            else None
+        )
+        if not (
+            isinstance(producer, torch.fx.Node)
+            and _is_original_aten_mutation(producer)
+            and producer.meta.get("original_aten") == original
+            and isinstance(producer_mutation, tuple)
+            and isinstance(partial := producer_mutation[0], torch.Tensor)
+            and partial.dtype == native.dtype
+            and partial.device == native.device
+            and get_node_storage(source) is not None
+            and partial.untyped_storage() == native.untyped_storage()
+        ):
+            return None
+        native = partial
+    if view_path:
+        destination = _cuda_consistent_alias_destination(
+            _cuda_native_typed_destinations(native, source_value, view_path)
+        )
+    else:
+        if not statically_known_true(
+            sym_eq(source_value.size(), native.size())
+        ) or get_node_storage(node) != get_node_storage(source):
+            return None
+        destination = _cuda_native_mutation_destination(source, native)
+    return (destination, view_path) if destination is not None else None
+
+
+def _cuda_replay_view_path(value, view_path):
+    for view_op, args, kwargs in view_path:
+        args, kwargs = pytree.tree_map(
+            lambda arg: convert_symint_to_expr(arg)
+            if isinstance(arg, torch.SymInt)
+            else arg,
+            (args, kwargs),
+        )
+        value = lowerings[view_op](value, *args, **kwargs)
+    return value
 
 
 def _strict_cpu_scalar_op(a, b, fn):
