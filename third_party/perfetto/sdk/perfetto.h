@@ -167910,7 +167910,7 @@ class InternedComputeKernel : public ::protozero::Message {
 
 };
 
-class InternedGpuRenderStageSpecification_Decoder : public ::protozero::TypedProtoDecoder</*MAX_FIELD_ID=*/4> {
+class InternedGpuRenderStageSpecification_Decoder : public ::protozero::TypedProtoDecoder</*MAX_FIELD_ID=*/5> {
  public:
   InternedGpuRenderStageSpecification_Decoder(const uint8_t* data, size_t len) : TypedProtoDecoder(data, len) {}
   explicit InternedGpuRenderStageSpecification_Decoder(const std::string& raw) : TypedProtoDecoder(reinterpret_cast<const uint8_t*>(raw.data()), raw.size()) {}
@@ -167923,6 +167923,8 @@ class InternedGpuRenderStageSpecification_Decoder : public ::protozero::TypedPro
   ::protozero::ConstChars description() const { return at<3>().as_string(); }
   bool has_category() const { return at<4>().valid(); }
   int32_t category() const { return at<4>().as_int32(); }
+  bool has_hw_queue_id() const { return at<5>().valid(); }
+  uint64_t hw_queue_id() const { return at<5>().as_uint64(); }
 };
 
 class InternedGpuRenderStageSpecification : public ::protozero::Message {
@@ -167933,6 +167935,7 @@ class InternedGpuRenderStageSpecification : public ::protozero::Message {
     kNameFieldNumber = 2,
     kDescriptionFieldNumber = 3,
     kCategoryFieldNumber = 4,
+    kHwQueueIdFieldNumber = 5,
   };
   static constexpr const char* GetName() { return ".perfetto.protos.InternedGpuRenderStageSpecification"; }
 
@@ -168026,6 +168029,24 @@ class InternedGpuRenderStageSpecification : public ::protozero::Message {
     // method based on the type of the field.
     ::protozero::internal::FieldWriter<
       ::protozero::proto_utils::ProtoSchemaType::kEnum>
+        ::Append(*this, field_id, value);
+  }
+
+  using FieldMetadata_HwQueueId =
+    ::protozero::proto_utils::FieldMetadata<
+      5,
+      ::protozero::proto_utils::RepetitionType::kNotRepeated,
+      ::protozero::proto_utils::ProtoSchemaType::kUint64,
+      uint64_t,
+      InternedGpuRenderStageSpecification>;
+
+  static constexpr FieldMetadata_HwQueueId kHwQueueId{};
+  void set_hw_queue_id(uint64_t value) {
+    static constexpr uint32_t field_id = FieldMetadata_HwQueueId::kFieldId;
+    // Call the appropriate protozero::Message::Append(field_id, ...)
+    // method based on the type of the field.
+    ::protozero::internal::FieldWriter<
+      ::protozero::proto_utils::ProtoSchemaType::kUint64>
         ::Append(*this, field_id, value);
   }
 };
@@ -203739,8 +203760,8 @@ class GpuTrackDescriptor_Decoder : public ::protozero::TypedProtoDecoder</*MAX_F
   explicit GpuTrackDescriptor_Decoder(const ::protozero::ConstBytes& raw) : TypedProtoDecoder(raw.data, raw.size) {}
   bool has_gpu_id() const { return at<1>().valid(); }
   int32_t gpu_id() const { return at<1>().as_int32(); }
-  bool has_hw_queue_iid() const { return at<2>().valid(); }
-  uint64_t hw_queue_iid() const { return at<2>().as_uint64(); }
+  bool has_hw_queue_id() const { return at<2>().valid(); }
+  uint64_t hw_queue_id() const { return at<2>().as_uint64(); }
   bool has_logical_queue_id() const { return at<3>().valid(); }
   uint64_t logical_queue_id() const { return at<3>().as_uint64(); }
   bool has_gpu_domain_id() const { return at<4>().valid(); }
@@ -203752,7 +203773,7 @@ class GpuTrackDescriptor : public ::protozero::Message {
   using Decoder = GpuTrackDescriptor_Decoder;
   enum : int32_t {
     kGpuIdFieldNumber = 1,
-    kHwQueueIidFieldNumber = 2,
+    kHwQueueIdFieldNumber = 2,
     kLogicalQueueIdFieldNumber = 3,
     kGpuDomainIdFieldNumber = 4,
   };
@@ -203777,7 +203798,7 @@ class GpuTrackDescriptor : public ::protozero::Message {
         ::Append(*this, field_id, value);
   }
 
-  using FieldMetadata_HwQueueIid =
+  using FieldMetadata_HwQueueId =
     ::protozero::proto_utils::FieldMetadata<
       2,
       ::protozero::proto_utils::RepetitionType::kNotRepeated,
@@ -203785,9 +203806,9 @@ class GpuTrackDescriptor : public ::protozero::Message {
       uint64_t,
       GpuTrackDescriptor>;
 
-  static constexpr FieldMetadata_HwQueueIid kHwQueueIid{};
-  void set_hw_queue_iid(uint64_t value) {
-    static constexpr uint32_t field_id = FieldMetadata_HwQueueIid::kFieldId;
+  static constexpr FieldMetadata_HwQueueId kHwQueueId{};
+  void set_hw_queue_id(uint64_t value) {
+    static constexpr uint32_t field_id = FieldMetadata_HwQueueId::kFieldId;
     // Call the appropriate protozero::Message::Append(field_id, ...)
     // method based on the type of the field.
     ::protozero::internal::FieldWriter<
