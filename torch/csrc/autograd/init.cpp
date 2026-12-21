@@ -14,6 +14,7 @@
 #include <c10/core/SafePyObject.h>
 #include <c10/core/impl/FakeTensorModeTLS.h>
 #include <c10/core/impl/PythonDispatcherTLS.h>
+#include <c10/util/SmallVector.h>
 #include <torch/csrc/Exceptions.h>
 #include <torch/csrc/FakeTensorMode.h>
 #include <torch/csrc/autograd/VariableTypeUtils.h>
@@ -44,6 +45,8 @@
 #include <torch/csrc/utils/python_raii.h>
 #include <torch/csrc/utils/python_torch_function_mode.h>
 
+#include <algorithm>
+#include <functional>
 #include <optional>
 #include <set>
 #include <unordered_set>
@@ -417,6 +420,7 @@ PyObject* THPAutograd_initExtension(PyObject* _unused, PyObject* unused) {
       .def("experimental_event_tree", &ProfilerResult::event_tree)
 #ifdef USE_KINETO
       .def("save", &ProfilerResult::save)
+      .def("save_perfetto", &ProfilerResult::savePerfetto)
       .def(
           "trace_activities",
           [](py::object self) {
@@ -450,20 +454,21 @@ PyObject* THPAutograd_initExtension(PyObject* _unused, PyObject* unused) {
       "_disable_profiler",
       disableProfiler,
       py::call_guard<py::gil_scoped_release>());
+  // Wrapped so that TORCH_WARN from preparing the trace reaches Python.
   m.def(
       "_prepare_profiler",
-      [](const ProfilerConfig& config,
-         const std::set<ActivityType>& activities,
-         const ActivityFilter& activity_filter,
-         const ProfilerExtensionMap& profiler_extensions) {
-        prepareProfiler(
-            config, activities, activity_filter, profiler_extensions);
-      },
+      torch::wrap_pybind_function_no_gil(
+          [](const ProfilerConfig& config,
+             const std::set<ActivityType>& activities,
+             const ActivityFilter& activity_filter,
+             const ProfilerExtensionMap& profiler_extensions) {
+            prepareProfiler(
+                config, activities, activity_filter, profiler_extensions);
+          }),
       py::arg("config"),
       py::arg("activities"),
       py::arg("activity_filter") = ActivityFilter{},
-      py::arg("profiler_extensions") = ProfilerExtensionMap{},
-      py::call_guard<py::gil_scoped_release>());
+      py::arg("profiler_extensions") = ProfilerExtensionMap{});
   m.def(
       "_toggle_collection_dynamic",
       toggleCollectionDynamic,
@@ -480,6 +485,9 @@ PyObject* THPAutograd_initExtension(PyObject* _unused, PyObject* unused) {
   m.def("_add_metadata_json", addMetadataJson); // Only if `USE_KINETO` is set
   m.def("_kineto_step", profilerStep); // Only if `USE_KINETO` is set
   m.def("kineto_available", []() { return torch::profiler::kKinetoAvailable; });
+  m.def(
+      "_kineto_perfetto_available",
+      torch::profiler::impl::kineto::isKinetoPerfettoAvailable);
 
   // NOTICE: These record functions are not torch operators and may not show up
   // in TorchScript tracing, FX transforms, or operator serialization. For these
@@ -1142,13 +1150,10 @@ static PyObject* is_fwd_grad_enabled(PyObject* _unused, PyObject* arg) {
   END_HANDLE_TH_ERRORS
 }
 
-template <bool skip_tensors_in_non_tensorlist>
-static bool visit(
-    PyObject* o,
-    const std::function<bool(at::Tensor&)>& visit_tensor) {
+template <bool skip_tensors_in_non_tensorlist, typename VisitTensor>
+static bool visit(PyObject* o, const VisitTensor& visit_tensor) {
   if (THPVariable_Check(o)) {
-    auto t = THPVariable_Unpack(o);
-    if (visit_tensor(t)) {
+    if (visit_tensor(THPVariable_Unpack(o))) {
       return true;
     }
   } else if (PyList_Check(o)) {
@@ -1174,11 +1179,11 @@ static bool visit(
 // only List container is visited.
 // skip_tensors_in_non_tensorlist will skip any List with non-Tensor.
 // Lambda returning true means short circuit, traversal stops after that.
-template <bool skip_tensors_in_non_tensorlist>
+template <bool skip_tensors_in_non_tensorlist, typename VisitTensor>
 static void visit_tensors(
     PyObject* args,
     PyObject* kwargs,
-    const std::function<bool(at::Tensor&)>& visit_tensor) {
+    const VisitTensor& visit_tensor) {
   if (args && PyTuple_Check(args)) {
     for (const auto i : c10::irange(PyTuple_GET_SIZE(args))) {
       if (visit<skip_tensors_in_non_tensorlist>(
@@ -1187,7 +1192,7 @@ static void visit_tensors(
       }
     }
   }
-  if (kwargs && PyDict_Check(kwargs)) {
+  if (kwargs && PyDict_Check(kwargs) && PyDict_GET_SIZE(kwargs) != 0) {
     auto vals = THPObjectPtr{PyDict_Values(kwargs)};
     for (const auto i : c10::irange(PyList_Size(vals))) {
       if (visit<skip_tensors_in_non_tensorlist>(
@@ -1206,7 +1211,7 @@ static PyObject* any_requires_grad(
     PyObject* kwargs) {
   HANDLE_TH_ERRORS
   bool has_requires_grad = false;
-  visit_tensors<true>(args, kwargs, [&has_requires_grad](at::Tensor& t) {
+  visit_tensors<true>(args, kwargs, [&has_requires_grad](const at::Tensor& t) {
     if (t.requires_grad()) {
       has_requires_grad = true;
       return true;
@@ -1225,43 +1230,59 @@ static PyObject* any_requires_grad(
 // Args:
 // args[0] - inputs args
 // args[1] - inputs kwargs
-// args[2] - outputs
+// args[2] - outputs: a tuple of them, or a single output
 // Only List container is supported.
 // Tensors in Lists that has not only Tensor are checked.
 static PyObject* any_output_is_alias_to_input_or_output(
     PyObject* _unused,
     PyObject* args) {
   HANDLE_TH_ERRORS
+  TORCH_CHECK_TYPE(
+      PyTuple_GET_SIZE(args) == 3,
+      "_any_output_is_alias_to_input_or_output takes 3 arguments, got ",
+      PyTuple_GET_SIZE(args));
   PyObject* inps = PyTuple_GET_ITEM(args, 0);
   PyObject* inps_kwargs = PyTuple_GET_ITEM(args, 1);
   PyObject* outs = PyTuple_GET_ITEM(args, 2);
-  std::unordered_set<void*> s;
-  visit_tensors<false>(inps, inps_kwargs, [&s](at::Tensor& t) {
-    if (!t.has_storage()) {
-      return false;
-    }
-    auto* cp = t.storage().unsafeGetStorageImpl();
-    if (cp) {
-      s.insert(cp);
+  c10::SmallVector<const c10::StorageImpl*, 8> out_storages;
+  auto collect_out = [&out_storages](const at::Tensor& t) {
+    if (t.has_storage()) {
+      if (const auto* cp = t.storage().unsafeGetStorageImpl()) {
+        out_storages.push_back(cp);
+      }
     }
     return false;
-  });
+  };
+  if (PyTuple_Check(outs)) {
+    visit_tensors<false>(outs, nullptr, collect_out);
+  } else {
+    visit<false>(outs, collect_out);
+  }
+  if (out_storages.empty()) {
+    Py_RETURN_FALSE;
+  }
+  // Sort outputs rather than building a hash set: no allocation for the usual
+  // few tensors, and still O((n + m) log m) for long Tensor lists. std::less,
+  // as `<` on unrelated pointers has no specified order.
+  std::sort(out_storages.begin(), out_storages.end(), std::less<>());
+  const auto outs_begin = out_storages.begin();
+  const auto outs_end = out_storages.end();
+  if (std::adjacent_find(outs_begin, outs_end) != outs_end) {
+    Py_RETURN_TRUE;
+  }
   bool ret = false;
-  visit_tensors<false>(outs, nullptr, [&s, &ret](at::Tensor& t) {
-    if (!t.has_storage()) {
-      return false;
-    }
-    auto* cp = t.storage().unsafeGetStorageImpl();
-    if (!cp) {
-      return false;
-    }
-    if (s.contains(cp)) {
-      ret = true;
-      return true;
-    }
-    s.insert(cp);
-    return false;
-  });
+  visit_tensors<false>(
+      inps, inps_kwargs, [outs_begin, outs_end, &ret](const at::Tensor& t) {
+        if (t.has_storage()) {
+          if (const auto* cp = t.storage().unsafeGetStorageImpl()) {
+            if (std::binary_search(outs_begin, outs_end, cp, std::less<>())) {
+              ret = true;
+              return true;
+            }
+          }
+        }
+        return false;
+      });
   if (ret) {
     Py_RETURN_TRUE;
   }
@@ -1746,7 +1767,7 @@ static PyObject* THPModule_increment_version(
     TORCH_CHECK(
         THPVariable_Check(item),
         "increment_version expects each element of the iterable to be a tensor");
-    auto t = THPVariable_Unpack(item);
+    const auto& t = THPVariable_Unpack(item);
     if (!t.is_inference()) {
       torch::autograd::increment_version(t);
     }
