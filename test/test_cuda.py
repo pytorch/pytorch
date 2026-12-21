@@ -10778,12 +10778,12 @@ print(value, end="")
 
         with self.assertRaises(subprocess.CalledProcessError) as e:
             run_test(-0.1)
-        if "per_process_memory_fraction is invalid" not in e.exception.stderr:
+        if "'per_process_memory_fraction' must be in [0, 1]" not in e.exception.stderr:
             raise AssertionError(e.exception.stderr)
 
         with self.assertRaises(subprocess.CalledProcessError) as e:
             run_test(1.1)
-        if "per_process_memory_fraction is invalid" not in e.exception.stderr:
+        if "'per_process_memory_fraction' must be in [0, 1]" not in e.exception.stderr:
             raise AssertionError(e.exception.stderr)
 
     def test_cachingAllocator_raw_alloc(self):
