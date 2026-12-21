@@ -11,8 +11,10 @@ from __future__ import annotations
 import json
 import os
 import re
+import sys
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 
 try:
@@ -125,6 +127,35 @@ class TestVariantToken(unittest.TestCase):
         self.assertEqual(s.build_dir, "build")
         self.assertFalse(s.fail)
 
+    def test_variant_selects_its_preset(self) -> None:
+        for v in declared_variants():
+            with self.subTest(variant=v):
+                s = self.resolve(env={ENV_NAME: v})
+                self.assertEqual(s.cmake.args, [f"--preset={v}"])
+                self.assertEqual(s.cmake.define["PYTORCH_VARIANT"], v)
+
+    def test_unset_selects_no_preset(self) -> None:
+        s = self.resolve()
+        self.assertEqual(s.cmake.args, [])
+        self.assertNotIn("PYTORCH_VARIANT", s.cmake.define)
+
+    def test_explicit_cmake_args_replace_the_preset(self) -> None:
+        # CMakeLists.txt turns this into a configure error through PYTORCH_VARIANT.
+        s = self.resolve({SETTING: "cu132", "cmake.args": "-Wdev"})
+        self.assertEqual(s.cmake.args, ["-Wdev"])
+        self.assertEqual(s.cmake.define["PYTORCH_VARIANT"], "cu132")
+
+    def test_defines_add_to_the_variant(self) -> None:
+        s = self.resolve({SETTING: "cu132", "cmake.define.USE_FBGEMM": "ON"})
+        self.assertEqual(s.cmake.args, ["--preset=cu132"])
+        self.assertEqual(s.cmake.define["USE_FBGEMM"], "ON")
+
+    def test_variant_keeps_the_windows_generator(self) -> None:
+        with patch.object(sys, "platform", "win32"):
+            s = self.resolve({SETTING: "cu132"})
+        self.assertEqual(s.cmake.define["CMAKE_GENERATOR"], "Ninja")
+        self.assertEqual(s.cmake.define["PYTORCH_VARIANT"], "cu132")
+
     def test_build_dir_env_still_overrides(self) -> None:
         s = self.resolve(env={ENV_NAME: "cu132", "SKBUILD_BUILD_DIR": "elsewhere"})
         self.assertEqual(s.build_dir, "elsewhere")
@@ -132,7 +163,7 @@ class TestVariantToken(unittest.TestCase):
 
 
 class TestVariantVocabulary(unittest.TestCase):
-    """The vocabulary is spelled twice in pyproject.toml; keep the two in step."""
+    """The vocabulary is spelled three times in pyproject.toml; keep them in step."""
 
     def test_rejection_regex_matches_exactly_the_undeclared(self) -> None:
         variants = declared_variants()
@@ -152,6 +183,14 @@ class TestVariantVocabulary(unittest.TestCase):
         self.assertEqual(declared["env"], ENV_NAME)
         for v in declared_variants():
             self.assertIn(v, declared["help"])
+
+    def test_preset_blocks_are_the_declared_variants(self) -> None:
+        blocks = [
+            block["if"]["config-setting"][SETTING]
+            for block in _overrides()
+            if "args" in block.get("cmake", {})
+        ]
+        self.assertEqual(blocks, declared_variants())
 
     def test_variants_are_unique(self) -> None:
         variants = declared_variants()
