@@ -40,7 +40,6 @@ from torch._prims_common import (
     canonicalize_dim,
     canonicalize_dims,
     check,
-    corresponding_real_dtype,
     dtype_to_type,
     elementwise_dtypes,
     ELEMENTWISE_TYPE_PROMOTION_KIND,
@@ -71,7 +70,7 @@ from torch.utils._triton import has_triton_reduction_ordering
 
 from .._dynamo.utils import import_submodule
 from . import config, inductor_prims, ir, test_operators  # NOQA: F401
-from .decomposition import decompositions, get_decompositions, NATIVE_BATCH_NORM_OPS
+from .decomposition import decompositions, get_decompositions
 from .fx_utils import get_mutated_schema_args
 from .ir import (
     BaseView,
@@ -139,6 +138,8 @@ user_lowerings: dict[torch._ops.OpOverload, Callable[..., Any]] = {}
 # Use maybe_layout_constraints to access this dict, we lazily register tag-based layout constraints
 _maybe_layout_constraints: dict[torch._ops.OpOverload, Callable[..., Any] | None] = {}
 fallbacks = OrderedSet[torch._ops.OpOverload]()
+# Lowerings that receive the FX graph's SymInts as-is instead of sympy.Expr.
+symint_lowerings = OrderedSet[torch._ops.OpOverload]()
 aten = torch.ops.aten
 tr_c10d = torch.ops.tr_c10d
 prims = torch.ops.prims
@@ -477,6 +478,19 @@ def transform_args(
                     and not arg.get_size()
                 ):
                     return arg
+                if (
+                    dtype in (torch.float16, torch.bfloat16)
+                    and arg.get_dtype() == torch.float64
+                    and device.type == "cuda"
+                    and is_triton(device)
+                    and config.triton.codegen_upcast_to_fp32
+                    and not is_strict_cuda_triton(device)
+                ):
+                    # Promotion keeps its path through float32 (in which eager's
+                    # add, sub and mul read CPU scalars): Triton's to_dtype now
+                    # rounds float64 to dtype once, for explicit conversions.
+                    # Strict mode converts once, like TensorIterator.
+                    arg = to_dtype(arg, torch.float32)
                 return to_dtype(arg, dtype)
             elif isinstance(arg, ir.Constant):
                 return ir.Constant(value=arg.value, dtype=dtype, device=device)
@@ -538,6 +552,42 @@ def _register_foreach_lowering(
     return wrapped
 
 
+def _sym_to_expr(a: Any) -> Any:
+    return a.node.expr if isinstance(a, SymTypes) else a
+
+
+def _contains_symtype(a: Any) -> bool:
+    if isinstance(a, SymTypes):
+        return True
+    if isinstance(a, (list, tuple)):
+        return any(map(_contains_symtype, a))
+    if isinstance(a, dict):
+        return any(map(_contains_symtype, a.values()))
+    return False
+
+
+# TODO: temporary; remove once env holds SymInts.
+def fetch_symint_args_kwargs(
+    env: dict[torch.fx.Node, Any], n: torch.fx.Node
+) -> tuple[tuple[Any, ...], dict[str, Any]]:
+    """
+    Like Interpreter.fetch_args_kwargs_from_env, but passes the SymInts recorded
+    in meta["val"], since env holds symbolic scalars as sympy.Expr.
+    """
+
+    def fetch(a: torch.fx.Node) -> Any:
+        val = a.meta.get("val")
+        if isinstance(val, SymTypes):
+            return val
+        val = env[a]
+        if isinstance(val, sympy.Basic) and not val.is_number:
+            msg = f"{n.target} needs a SymType meta['val'] on input {a}, got {val}"
+            raise AssertionError(msg)
+        return val
+
+    return torch.fx.node.map_arg((n.args, n.kwargs), fetch)  # type: ignore[return-value]
+
+
 def _register_lowering(
     aten_fn,
     decomp_fn: Callable[..., Any],
@@ -545,6 +595,7 @@ def _register_lowering(
     type_promotion_kind: ELEMENTWISE_TYPE_PROMOTION_KIND | None,
     convert_input_to_bool: bool,
     lowering_dict: dict[Callable[..., Any] | str, Callable[..., Any]],
+    symint_args: bool = False,
 ):
     """
     Add a lowering to lowerings dict
@@ -555,12 +606,17 @@ def _register_lowering(
         broadcast: True to apply broadcasting to tensor inputs
         type_promotion_kind: kind of type promotion applied to tensor inputs, `None` means no type promotion
         convert_input_to_bool: some logical ops require inputs are converted to bool
+        symint_args: decomp_fn receives the SymInts from the FX graph, and its
+            symbolic results are returned as sympy. Only takes effect when
+            lowering_dict is the global lowerings dict.
     """
 
     @functools.wraps(decomp_fn)
     def wrapped(*args, **kwargs):
         args: list[Any] = list(args)
         kwargs: dict[str, Any] = dict(kwargs)
+        if not symint_args and _contains_symtype((args, kwargs)):
+            args, kwargs = pytree.tree_map(_sym_to_expr, (args, kwargs))
         unpacked = False
         # TODO maybe we need to use pytrees here
         if len(args) == 1 and isinstance(args[0], (list, tuple)):
@@ -582,6 +638,8 @@ def _register_lowering(
             args = [args]
 
         out = decomp_fn(*args, **kwargs)
+        if symint_args:
+            out = pytree.tree_map(_sym_to_expr, out)
         validate_ir(out)
 
         return out
@@ -589,6 +647,11 @@ def _register_lowering(
     aten_fn = get_overloads(aten_fn)
 
     lowering_dict.update(dict.fromkeys(aten_fn, wrapped))
+    if lowering_dict is lowerings:
+        if symint_args:
+            symint_lowerings.update(aten_fn)
+        else:
+            symint_lowerings.difference_update(aten_fn)
     return wrapped
 
 
@@ -599,6 +662,7 @@ def register_lowering(
     | None = ELEMENTWISE_TYPE_PROMOTION_KIND.DEFAULT,
     convert_input_to_bool=False,
     lowering_dict=lowerings,
+    symint_args=False,
 ) -> Callable[[Callable[_P, _T]], Callable[_P, _T]]:
     """
     Shim to support decorator syntax.
@@ -610,6 +674,7 @@ def register_lowering(
         type_promotion_kind=type_promotion_kind,
         convert_input_to_bool=convert_input_to_bool,
         lowering_dict=lowering_dict,
+        symint_args=symint_args,
     )
 
 
@@ -741,6 +806,11 @@ def _add_with_alpha_fma(a, b, alpha):
         b,
         type_promotion_kind=ELEMENTWISE_TYPE_PROMOTION_KIND.DEFAULT,
     )
+    current_node = (
+        getattr(V.graph, "current_node", None) if V.graph is not None else None
+    )
+    is_low_precision = dtype in (torch.bfloat16, torch.float16)
+    round_output = is_low_precision and _has_lowp_pointwise_barrier(current_node)
     a_loader = a.make_loader()
     b_loader = b.make_loader()
     compute_dtype = dtype
@@ -760,8 +830,12 @@ def _add_with_alpha_fma(a, b, alpha):
             alpha_expr = ops.index_expr(alpha, compute_dtype)
         else:
             alpha_expr = ops.constant(alpha, compute_dtype)
-        result = ops.fma(b_val, alpha_expr, a_val)
-        return result if compute_dtype == dtype else ops.to_dtype(result, dtype)
+        out = ops.fma(b_val, alpha_expr, a_val)
+        if compute_dtype != dtype:
+            out = ops.to_dtype(out, dtype)
+        if round_output:
+            out = ops.to_dtype(ops.to_dtype(out, dtype, use_compute_types=False), dtype)
+        return out
 
     return Pointwise.create(
         device=a.get_device(),
@@ -1113,22 +1187,6 @@ def to_dtype(
     src_dtype = x.get_dtype()
     if src_dtype == dtype:
         return clone(x) if copy else x
-    if (dtype.is_complex or src_dtype.is_complex) and is_strict_cuda_triton(
-        x.get_device()
-    ):
-        if src_dtype.is_complex:
-            real, imag = complex_components(x)
-        else:
-            real = x
-            imag = full(x.get_size(), 0, device=x.get_device(), dtype=src_dtype)
-        if not dtype.is_complex:
-            if dtype == torch.bool:
-                return logical_or(to_dtype(real, dtype), to_dtype(imag, dtype))
-            return to_dtype(real, dtype, copy=copy, use_compute_types=use_compute_types)
-        component_dtype = corresponding_real_dtype(dtype)
-        real = to_dtype(real, component_dtype, use_compute_types=use_compute_types)
-        imag = to_dtype(imag, component_dtype, use_compute_types=use_compute_types)
-        return _complex_from_parts(real, imag)
 
     def _to_dtype(x):
         result = ops.to_dtype(
@@ -1165,6 +1223,7 @@ for _pointwise_name in (
     "isinf",
     "signbit",
     "to_dtype_bitcast",
+    "to_dtype_rounded",
 ):
     register_pointwise_op(_pointwise_name)
 
@@ -1253,18 +1312,6 @@ def _foreach_map(subgraph, *args, **kwargs):
 @register_lowering(prims.convert_element_type, type_promotion_kind=None)
 def _convert_element_type(x: TensorBox, dtype: torch.dtype):
     if dtype.is_complex or x.get_dtype().is_complex:
-        if (
-            is_strict_cuda_triton(x.get_device())
-            and dtype != torch.bcomplex32
-            and x.get_dtype() != torch.bcomplex32
-        ):
-            result = to_dtype(x, dtype, copy=True, use_compute_types=False)
-            node = V.graph.current_node
-            return (
-                constrain_to_fake_tensor(result, node.meta.get("val"))
-                if node is not None
-                else result
-            )
         if x.get_size():
             # Decompose since aa aten fallback is more friendly for c++ codegen.
             # This decomposition doesn't work for empty tensor, which needs more investigation.
@@ -1496,56 +1543,6 @@ def where(cond, a, b):
     dtype = get_promoted_dtype(
         args[1], args[2], type_promotion_kind=ELEMENTWISE_TYPE_PROMOTION_KIND.DEFAULT
     )
-    device = next(
-        (
-            x.get_device_or_error()
-            for x in args
-            if isinstance(x, TensorBox) and is_gpu(x.get_device_or_error().type)
-        ),
-        cond.get_device_or_error(),
-    )
-    if dtype in (
-        torch.complex32,
-        torch.complex64,
-        torch.complex128,
-    ) and is_strict_cuda_triton(device):
-        cond = to_device(cond, device)
-        real_dtype = corresponding_real_dtype(dtype)
-
-        def components_of(x):
-            # Eager promotes on the original device before copying CPU scalars.
-            if (
-                x.get_device().type == "cpu"
-                and not x.get_size()
-                and x.get_dtype() != dtype
-            ):
-                if x.get_dtype().is_complex:
-                    real, imag = complex_components(x)
-                else:
-                    real, imag = (
-                        x,
-                        full([], 0, dtype=x.get_dtype(), device=x.get_device()),
-                    )
-                real, imag = to_dtype(real, real_dtype), to_dtype(imag, real_dtype)
-                return cat(
-                    (
-                        unsqueeze(to_device(real, device), -1),
-                        unsqueeze(to_device(imag, device), -1),
-                    ),
-                    -1,
-                )
-            if x.get_dtype() != dtype:
-                x = _convert_element_type(x, dtype)
-            x = to_device(x, device)
-            return TensorBox.create(ir.ComplexView.create(aten.view_as_real.default, x))
-
-        components = where(unsqueeze(cond, -1), components_of(a), components_of(b))
-        return TensorBox.create(
-            ir.ComplexView.create(
-                aten.view_as_complex.default,
-                ir.ExternKernel.require_contiguous_strides(components),
-            )
-        )
     indices = [i for i, x in enumerate(args) if isinstance(x, TensorBox)]
     for i, x in zip(indices, broadcast_tensors(*[args[i] for i in indices])):
         args[i] = x
@@ -1740,9 +1737,7 @@ def expand(x, sizes, *, implicit=False, graph_fanout=False):
             x.mark_reuse(
                 int(V.graph.sizevars.guarding_hint_or_throw(sympy_product(sizes)))
                 // x_size_product,
-                graph_reuse=graph_fanout
-                or config.deterministic
-                or torch.are_deterministic_algorithms_enabled(),
+                graph_reuse=graph_fanout or config.deterministic_mode_enabled(),
             )
     return TensorBox(ExpandView.create(x.data, tuple(sizes)))
 
@@ -2014,6 +2009,14 @@ def slice_(x, dim=0, start=0, end=sys.maxsize, step=1, clamp=True):
                 "Unexpected storage_offset unbacked binding when both "
                 "start and end indices are resolved"
             )
+
+        if clamp:
+            # _compute_slice_index above already put start and end in [0, size], so
+            # the only clamping left is end >= start (an empty slice such as x[5:3]).
+            # SliceView.create's own clamping would also ask "start < 0?" with a hard
+            # guard, which raises for an unbacked start it cannot decide.
+            end = _clamp_slice_end_to_start(end, start)
+            clamp = False
 
         return TensorBox(
             ir.SliceView.create(x.data, dim, start, end, step, clamp=clamp)
@@ -3219,7 +3222,13 @@ def unsupported_input_tensor(t: torch.Tensor, node=None):
             or (isinstance(node.target, torch._ops.OpOverload) and is_view(node.target))
         )
 
-    if t.dtype == torch.float8_e8m0fnu:
+    if t.dtype == torch.float6_e2m3fn_x4:
+        # No backend has a type for the 3-byte element, so every op on it runs
+        # as an ATen fallback. That includes views: some view lowerings (unfold,
+        # dynamic reshapes) can still emit a copy kernel.
+        return True
+
+    if t.dtype in (torch.float8_e8m0fnu, torch.float8_e5m3fnu):
         if not node:
             return True
 
@@ -3237,11 +3246,16 @@ def unsupported_input_tensor(t: torch.Tensor, node=None):
             # MXFP8 grouped GEMM: the e8m0 scales are consumed by the kernel,
             # never read arithmetically by generated Triton.
             aten._scaled_grouped_mm_v2.default,
+            # Writes the bits directly, and reads them only in C++: plan has no
+            # steps from float8 dtypes, so Triton falls back.
+            aten._to_dtype_rounded.default,
         ) or is_view(node.target):
             return False
         if node.target == torch.ops.prims.convert_element_type.default:
             return not (
-                len(node.args) >= 2 and node.args[1] in _FLOAT8_E8M0FNU_TO_FLOAT_DTYPES
+                t.dtype == torch.float8_e8m0fnu
+                and len(node.args) >= 2
+                and node.args[1] in _FLOAT8_E8M0FNU_TO_FLOAT_DTYPES
             )
         return True
 
@@ -3263,37 +3277,7 @@ def unsupported_output_tensor(t: torch.Tensor, node=None):
     return t.is_cpu and config.disable_cpp_codegen
 
 
-_strict_complex_lowerings: dict[Any, tuple[torch.dtype, ...]] = {
-    **dict.fromkeys(
-        [
-            aten.mv.default,
-            aten.addcdiv.default,
-            aten.addr.default,
-            aten.mul.Tensor,
-            aten.mul.Scalar,
-        ],
-        (torch.complex64, torch.complex128),
-    ),
-    **dict.fromkeys(
-        [
-            aten.clone.default,
-            aten.full.default,
-            aten.complex.default,
-            aten.lerp.Scalar,
-            aten.lerp.Tensor,
-            aten.add.Tensor,
-            aten.where.self,
-            prims.where.default,
-            inductor_prims.masked_sum,
-            inductor_prims.force_stride_order,
-        ],
-        (torch.complex32, torch.complex64, torch.complex128),
-    ),
-}
-
-
 def fallback_node_due_to_unsupported_type(node: torch.fx.Node, allow_cpu_inputs=True):
-    r"""Identify input and output types that require native execution."""
     # These wrappers must be decomposed regardless of tensor type. The resulting
     # operators are checked independently for unsupported types during lowering.
     if node.target in (
@@ -3305,48 +3289,6 @@ def fallback_node_due_to_unsupported_type(node: torch.fx.Node, allow_cpu_inputs=
     # Custom fallback lowering
     if node.target is aten.view_as_complex.default:
         return False
-
-    if node.target == prims.convert_element_type.default:
-        value = node.meta.get("val")
-        input = node.args[0]
-        source = input.meta.get("val") if isinstance(input, torch.fx.Node) else None
-        if (
-            isinstance(value, torch.Tensor)
-            and value.dtype != torch.bcomplex32
-            and not (
-                isinstance(source, torch.Tensor) and source.dtype == torch.bcomplex32
-            )
-            and is_strict_cuda_triton(value.device)
-        ):
-            return False
-
-    complex_dtypes = _strict_complex_lowerings.get(node.target, ())
-    if node.target == aten.add.Tensor and not node.meta.get("is_gradient_acc", False):
-        complex_dtypes = ()
-    if node.target in (aten.mul.Tensor, aten.mul.Scalar) and not any(
-        isinstance(arg, (int, float, complex)) for arg in node.args
-    ):
-        complex_dtypes = ()
-    value = node.meta.get("val")
-    if (
-        isinstance(value, torch.Tensor)
-        and value.dtype in complex_dtypes
-        and is_strict_cuda_triton(value.device)
-    ):
-        return False
-
-    if node.target == inductor_prims.cuda_pointwise_iteration:
-        values = [
-            arg.meta.get("val") for arg in cast(list[torch.fx.Node], node.args[0])
-        ]
-        if values and all(
-            isinstance(value, torch.Tensor)
-            and value.dtype
-            in (torch.float64, torch.complex32, torch.complex64, torch.complex128)
-            and is_strict_cuda_triton(value.device)
-            for value in values
-        ):
-            return False
 
     if node.op == "placeholder":
         return False
@@ -3584,14 +3526,6 @@ def randn(*args, **kwargs):
 @register_lowering(inductor_prims.force_stride_order, type_promotion_kind=None)
 def inductor_force_stride_order(input_tensor, stride):
     stride_order = ir.get_stride_order(stride, V.graph.sizevars.shape_env)
-    if input_tensor.get_dtype().is_complex and is_strict_cuda_triton(
-        input_tensor.get_device()
-    ):
-        order = [*[s + 1 for s in stride_order], 0]
-        real, imag = complex_components(input_tensor)
-        return _complex_from_parts(
-            real, imag, lambda parts: ir.ExternKernel.require_stride_order(parts, order)
-        )
     return ir.ExternKernel.require_stride_order(input_tensor, stride_order)
 
 
@@ -3695,21 +3629,6 @@ def inductor_random(
 
 make_fallback(inductor_prims.rand_eager_offset)
 make_fallback(inductor_prims.rand_eager_offsets)
-fallback_masked_sum = fallback_handler(inductor_prims.masked_sum)
-
-
-@register_lowering(inductor_prims.masked_sum, type_promotion_kind=None)
-def masked_sum(input, mask):
-    if is_strict_cuda_triton(input.get_device()) and (
-        is_float_dtype(input.get_dtype())
-        or input.get_dtype() in (torch.complex32, torch.complex64, torch.complex128)
-    ):
-        from .kernel.cuda_masked_sum import cuda_masked_sum
-
-        return cuda_masked_sum(input, mask)
-    return fallback_masked_sum(input, mask)
-
-
 make_fallback(torch.ops.prims._assert_nonnegative.default)
 
 
@@ -4130,296 +4049,6 @@ def constrain_to_fx_strides(fx_node, *args, **kwargs):
     return args, kwargs
 
 
-def constrain_to_fx_exact_strides(fx_node, *args, **kwargs):
-    fake_args, fake_kwargs = pytree.tree_map_only(
-        torch.fx.Node,
-        lambda node: node.meta.get("val"),
-        (fx_node.args, fx_node.kwargs),
-    )
-    return constrain_to_fake_tensors(
-        args, kwargs, fake_args, fake_kwargs, fx_node=fx_node
-    )
-
-
-fallback_mv = fallback_handler(aten.mv.default)
-_maybe_layout_constraints[aten.mv.default] = constrain_to_fx_exact_strides
-
-
-@register_lowering(aten.mv.default, type_promotion_kind=None)
-def mv(input, vector):
-    if is_strict_cuda_triton(input.get_device()) and input.get_dtype() in (
-        torch.float16,
-        torch.bfloat16,
-        torch.float32,
-        torch.float64,
-        torch.complex64,
-        torch.complex128,
-    ):
-        from .kernel.cuda_native_mv import cuda_native_mv
-
-        return cuda_native_mv(input, vector)
-    return fallback_mv(input, vector)
-
-
-fallback_batch_norm_update_stats = fallback_handler(
-    aten.batch_norm_update_stats.default
-)
-
-
-@register_lowering(inductor_prims.cudnn_batch_norm_statistics, type_promotion_kind=None)
-def cudnn_batch_norm_statistics(input, running_mean, running_var, momentum, eps):
-    from .kernel.cuda_cudnn_batch_norm import cudnn_bn_statistics
-
-    return cudnn_bn_statistics(input, running_mean, running_var, momentum, eps)
-
-
-@register_lowering(aten.batch_norm_update_stats.default, type_promotion_kind=None)
-def batch_norm_update_stats(input, running_mean, running_var, momentum):
-    if (
-        config.strict_reduction
-        and is_strict_cuda_triton(input.get_device())
-        and running_mean is None
-        and running_var is None
-    ):
-        input_node = V.graph.current_node.args[0]
-        if not isinstance(input_node, torch.fx.Node):
-            raise AssertionError(f"Expected torch.fx.Node, got {type(input_node)!r}")
-        value = input_node.meta["val"]
-        if value.is_neg():
-            input = clone(input)
-            value = value.clone()
-        channels_last = (
-            value.is_contiguous()
-            and value.stride(1) == 1
-            or value.is_contiguous(memory_format=torch.channels_last)
-        )
-        if channels_last:
-            from .kernel.cuda_batch_norm import cuda_bn_channels_last_statistics
-
-            return cuda_bn_channels_last_statistics(input, value)
-        if value.is_contiguous():
-            from .kernel.cuda_batch_norm import cuda_bn_statistics
-
-            return cuda_bn_statistics(input)
-        from .kernel.cuda_native_welford import cuda_native_bn_welford
-
-        return cuda_native_bn_welford(input, value)
-    return fallback_batch_norm_update_stats(input, running_mean, running_var, momentum)
-
-
-for _batch_norm_op in NATIVE_BATCH_NORM_OPS:
-    if not isinstance(_batch_norm_op, torch._ops.OpOverload):
-        raise AssertionError(
-            f"Expected torch._ops.OpOverload, got {type(_batch_norm_op)!r}"
-        )
-    make_fallback(
-        _batch_norm_op,
-        layout_constraint=constrain_to_fx_exact_strides,
-        override_decomp=True,
-    )
-
-
-fallback_native_batch_norm_backward = fallback_handler(
-    aten.native_batch_norm_backward.default
-)
-
-
-@register_lowering(aten.native_batch_norm_backward.default, type_promotion_kind=None)
-def native_batch_norm_backward(
-    grad_out,
-    input,
-    weight,
-    running_mean,
-    running_var,
-    save_mean,
-    save_invstd,
-    train,
-    eps,
-    output_mask,
-):
-    r"""Generate CUDA batch norm gradients with native reduction order."""
-    if config.strict_reduction and is_strict_cuda_triton(input.get_device()):
-        from .kernel.cuda_batch_norm import (
-            cuda_bn_backward_eval_input,
-            cuda_bn_backward_fused,
-        )
-
-        if not any(output_mask) and not train:
-            return None, None, None
-        if not train and not output_mask[1] and not output_mask[2]:
-            return cuda_bn_backward_eval_input(
-                grad_out, input, weight, running_var, save_invstd, eps
-            )
-        node = V.graph.current_node
-        grad_node, input_node = node.args[:2]
-        if not isinstance(grad_node, torch.fx.Node) or not isinstance(
-            input_node, torch.fx.Node
-        ):
-            raise AssertionError(
-                f"Expected non-None values, got {isinstance=}, {grad_node=}, {input_node=}, {torch=}"
-            )
-        value = input_node.meta["val"]
-        grad_value = grad_node.meta["val"]
-        input_channels_last = (
-            value.is_contiguous()
-            and value.stride(1) == 1
-            or value.is_contiguous(memory_format=torch.channels_last)
-            or value.is_contiguous(memory_format=torch.channels_last_3d)
-        )
-        grad_channels_last = (
-            grad_value.is_contiguous()
-            and grad_value.stride(1) == 1
-            or grad_value.is_contiguous(memory_format=torch.channels_last)
-            or grad_value.is_contiguous(memory_format=torch.channels_last_3d)
-        )
-        can_index = all(
-            tensor.numel() < 2**31
-            and sum(
-                (size - 1) * stride
-                for size, stride in zip(tensor.shape, tensor.stride())
-            )
-            < 2**31
-            for tensor in (value, grad_value)
-        )
-        fused = bool(output_mask[0] and not input_channels_last and can_index)
-        channels_last = False
-        if not fused and input_channels_last and grad_channels_last and can_index:
-            dtype = torch.float64 if value.dtype == torch.float64 else torch.float32
-            mean_node, invstd_node = node.args[5:7]
-            mean = (
-                mean_node.meta["val"] if isinstance(mean_node, torch.fx.Node) else None
-            )
-            invstd = (
-                invstd_node.meta["val"]
-                if isinstance(invstd_node, torch.fx.Node)
-                else None
-            )
-            if not train and (mean is None or mean.numel() == 0):
-                running_mean_node = node.args[3]
-                if not isinstance(running_mean_node, torch.fx.Node):
-                    raise AssertionError(
-                        f"Expected torch.fx.Node, got {type(running_mean_node)!r}"
-                    )
-                mean = running_mean_node.meta["val"].to(dtype)
-            weight_node = node.args[2]
-            weight_contiguous = weight is None or (
-                isinstance(weight_node, torch.fx.Node)
-                and weight_node.meta["val"].is_contiguous()
-            )
-            channels_last = (
-                weight_contiguous
-                and mean is not None
-                and mean.is_contiguous()
-                and (invstd is None or invstd.is_contiguous())
-            )
-        return cuda_bn_backward_fused(
-            grad_out,
-            input,
-            weight,
-            running_mean,
-            running_var,
-            save_mean,
-            save_invstd,
-            train,
-            eps,
-            output_mask,
-            channels_last=channels_last,
-            value=value,
-            grad_value=grad_value,
-            fused=fused,
-        )
-    return fallback_native_batch_norm_backward(
-        grad_out,
-        input,
-        weight,
-        running_mean,
-        running_var,
-        save_mean,
-        save_invstd,
-        train,
-        eps,
-        output_mask,
-    )
-
-
-fallback_batch_norm_backward = fallback_handler(aten.batch_norm_backward.default)
-
-
-@register_lowering(aten.batch_norm_backward.default, type_promotion_kind=None)
-def batch_norm_backward(
-    grad_out,
-    input,
-    weight,
-    running_mean,
-    running_var,
-    save_mean,
-    save_invstd,
-    train,
-    eps,
-    output_mask,
-    reserve,
-):
-    if config.strict_reduction and is_strict_cuda_triton(input.get_device()):
-        node = V.graph.current_node
-        input_node = node.args[1]
-        if not isinstance(input_node, torch.fx.Node):
-            raise AssertionError(f"Expected torch.fx.Node, got {type(input_node)!r}")
-        input_value = input_node.meta["val"]
-        weight_value = (
-            node.args[2].meta["val"]
-            if isinstance(node.args[2], torch.fx.Node)
-            else None
-        )
-        running_mean_value = (
-            node.args[3].meta["val"]
-            if isinstance(node.args[3], torch.fx.Node)
-            else None
-        )
-        running_var_value = (
-            node.args[4].meta["val"]
-            if isinstance(node.args[4], torch.fx.Node)
-            else None
-        )
-        backend = torch._C._select_batch_norm_backend(
-            input_value,
-            weight_value,
-            torch.empty(1, device="cpu"),
-            running_mean_value,
-            running_var_value,
-            True,
-            eps,
-        )
-        if backend == torch._C._BatchNormBackend.Cudnn:
-            from .kernel.cuda_cudnn_batch_norm import cudnn_bn_backward
-
-            return cudnn_bn_backward(grad_out, input, weight, save_mean, save_invstd)
-        return native_batch_norm_backward(
-            grad_out,
-            input,
-            weight,
-            running_mean,
-            running_var,
-            save_mean,
-            save_invstd,
-            train,
-            eps,
-            output_mask,
-        )
-    return fallback_batch_norm_backward(
-        grad_out,
-        input,
-        weight,
-        running_mean,
-        running_var,
-        save_mean,
-        save_invstd,
-        train,
-        eps,
-        output_mask,
-        reserve,
-    )
-
-
 def constrain_to_fx_strides_if_fallback_random(fx_node, *args, **kwargs):
     if not config.fallback_random:
         return args, kwargs
@@ -4625,10 +4254,10 @@ make_fallback(aten.exponential.default, warn=False)  # (fails accuracy on test_t
 make_fallback(aten._pdist_forward, require_contiguous)  # Has decomp. Needs benchmarks
 make_fallback(aten.soft_margin_loss_backward, warn=False)  # py_impl?
 make_fallback(aten._fused_rms_norm, warn=False)  # (MPS-only and faster than decomp)
-if torch.xpu._is_compiled():
+if torch.xpu._is_compiled() or torch.cuda._is_compiled():
     make_fallback(
         aten.embedding_dense_backward, warn=False
-    )  # (XPU-only and faster than decomp)
+    )  # (always on XPU; on CUDA in deterministic mode)
 
 if torch.mtia._is_compiled():
     make_fallback(
@@ -4663,7 +4292,7 @@ def addr(self, vec1, vec2, *, beta=1, alpha=1):
     dtype = get_promoted_dtype(
         self, vec1, vec2, type_promotion_kind=ELEMENTWISE_TYPE_PROMOTION_KIND.DEFAULT
     )
-    if dtype.is_complex and not is_strict_cuda_triton(self.get_device()):
+    if dtype.is_complex:
         return fallback_handler(aten.addr.default, add_to_fallback_set=False)(
             self, vec1, vec2, beta=beta, alpha=alpha
         )
@@ -4671,33 +4300,6 @@ def addr(self, vec1, vec2, *, beta=1, alpha=1):
     self = expand(to_dtype(self, dtype), shape)
     vec1 = expand(view(to_dtype(vec1, dtype), [shape[0], 1]), shape)
     vec2 = expand(view(to_dtype(vec2, dtype), [1, shape[1]]), shape)
-    if dtype.is_complex:
-        sr, si = complex_components(self)
-        vr, vi = complex_components(vec1)
-        wr, wi = complex_components(vec2)
-        component_dtype = sr.get_dtype()
-        alpha, beta = complex(alpha), complex(beta)
-
-        def constants(value):
-            return (
-                ops.constant(value.real, component_dtype),
-                ops.constant(value.imag, component_dtype),
-            )
-
-        def component(imaginary):
-            def fn(a, b, c, d, e, f):
-                sr, si = constants(alpha)
-                pr, pi = _complex_scale(sr, si, c, d)
-                product = _complex_scale(pr, pi, e, f)[imaginary]
-                if beta == 0:
-                    return product
-                br, bi = constants(beta)
-                accumulator = _complex_scale(br, bi, a, b)[imaginary]
-                return ops.add(accumulator, product)
-
-            return make_pointwise(fn)(sr, si, vr, vi, wr, wi)
-
-        return _complex_from_parts(component(False), component(True))
     lowp = dtype in (torch.float16, torch.bfloat16)
     compute_dtype = torch.float32 if lowp else dtype
 
@@ -4995,17 +4597,6 @@ def copy(self, src, non_blocking=False):
 
 @register_lowering(aten.clone)
 def clone(x, *, memory_format=None):
-    if x.get_dtype().is_complex and is_strict_cuda_triton(x.get_device()):
-        real, imag = complex_components(x)
-        with V.graph.fake_mode:
-            example = ir.ir_node_to_tensor(x).clone(
-                memory_format=memory_format or torch.preserve_format
-            )
-            parts_example = torch.view_as_real(example)
-        return _complex_from_parts(
-            real, imag, lambda parts: constrain_to_fake_tensor(parts, parts_example)
-        )
-
     # Don't materialize the layout here based on memory_format,
     # as we want to give the scheduler opportunity to perform layout optimization.
     # Let the downstream op handle the input stride as needed.
@@ -5653,19 +5244,6 @@ def copy_strided(x, stride):
 def full(size, fill_value, **kwargs):
     if kwargs.get("dtype") is None:
         raise AssertionError("dtype should be handled by decomposition")
-    dtype = decode_dtype(kwargs["dtype"])
-    if dtype.is_complex and is_strict_cuda_triton(decode_device(kwargs.get("device"))):
-        value = (
-            complex(fill_value)
-            if isinstance(fill_value, (int, float, complex))
-            else None
-        )
-        component_kwargs = {**kwargs, "dtype": corresponding_real_dtype(dtype)}
-        real = full(
-            size, value.real if value is not None else fill_value, **component_kwargs
-        )
-        imag = full(size, value.imag if value is not None else 0.0, **component_kwargs)
-        return _complex_from_parts(real, imag, ir.ExternKernel.require_contiguous)
     return tensor_constructor(fill_value)(size, **kwargs)
 
 
@@ -8740,6 +8318,22 @@ def var_mean_welford_(x, axis, *, correction, keepdim, return_mean):
 
     if return_mean:
         mean.realize()
+        # Replace the mean with nan when the reduction is empty, to match eager.
+        # The Welford mean is 0 there on most codegen paths.
+        # Use value ranges rather than sympy assumptions: under
+        # backed_size_oblivious, backed sizes are positive symbols that can be 0.
+        rnumel_range = V.graph.sizevars.shape_env.bound_sympy(rnumel)
+        if rnumel_range.lower <= 0:  # not == 0: the range of s - 1 can start at -1
+
+            def empty_mean_fn(data):
+                N = get_constant_or_index_expr(rnumel, dtype)
+                return ops.where(
+                    ops.eq(N, ops.constant(0, dtype)),
+                    ops.constant(float("nan"), dtype),
+                    data,
+                )
+
+            mean = make_pointwise(empty_mean_fn)(mean)
         return var, mean
     return (var,)
 
@@ -9515,291 +9109,6 @@ def _cuda_replay_view_path(value, view_path):
     return value
 
 
-def _cuda_pointwise_execution(inputs, values, *, native_output, with_chunks=False):
-    from torch._tensor_iterator import TensorIterator
-    from torch.utils._python_dispatch import _disable_current_modes
-
-    chunks = None
-    geometry = []
-    for inp, value in zip(inputs, values):
-        data = inp
-        while isinstance(data, (MutableBox, BaseView)):
-            data = data.data
-        if isinstance(data, ir.Buffer) and not isinstance(data, ir.ComputedBuffer):
-            _, layout = ir.as_storage_and_layout(inp, freeze=False)
-            geometry.append((inp.get_size(), layout.stride))
-        else:
-            geometry.append((value.shape, value.stride()))
-    if with_chunks:
-        # Native's recursive split decisions require concrete byte extents.
-        # Guard backed symbolic geometry so a different shape recompiles.
-        geometry = [
-            (
-                V.graph.sizevars.guard_int_seq(
-                    [convert_symint_to_expr(s) for s in size]
-                ),
-                V.graph.sizevars.guard_int_seq(
-                    [convert_symint_to_expr(s) for s in stride]
-                ),
-            )
-            for size, stride in geometry
-        ]
-    if any(
-        isinstance(s, torch.SymInt)
-        or (isinstance(s, sympy.Expr) and bool(s.free_symbols))
-        for size, stride in geometry
-        for s in (*size, *stride)
-    ):
-        # For symbolic geometry, match TensorIterator's byte strides to the fresh
-        # dense output. Singleton dimensions do not constrain coalescing.
-        strides = tuple(convert_symint_to_expr(s) for s in native_output.stride())
-        shape = tuple(convert_symint_to_expr(s) for s in native_output.shape)
-        conditions = []
-        for size, stride in geometry:
-            pad = len(shape) - len(size)
-            in_shape = (sympy.Integer(1),) * pad + tuple(
-                convert_symint_to_expr(s) for s in size
-            )
-            in_stride = (sympy.Integer(0),) * pad + tuple(
-                convert_symint_to_expr(s) for s in stride
-            )
-            conditions.extend(
-                sympy.Or(
-                    sympy.Eq(size, 1),
-                    sympy.And(sympy.Eq(size, inp_size), sympy.Eq(stride, inp_stride)),
-                )
-                for size, inp_size, stride, inp_stride in zip(
-                    shape, in_shape, strides, in_stride
-                )
-            )
-        contiguous = sympy.And(*conditions)
-    else:
-        with _disable_current_modes():
-            meta_inputs = [
-                torch.empty_strided(
-                    tuple(int(s) for s in size),
-                    tuple(int(s) for s in stride),
-                    dtype=value.dtype,
-                    device="meta",
-                )
-                for value, (size, stride) in zip(values, geometry)
-            ]
-            output = torch.empty_strided(
-                V.graph.sizevars.guard_int_seq(
-                    [convert_symint_to_expr(s) for s in native_output.shape]
-                )
-                if with_chunks
-                else native_output.shape,
-                V.graph.sizevars.guard_int_seq(
-                    [convert_symint_to_expr(s) for s in native_output.stride()]
-                )
-                if with_chunks
-                else native_output.stride(),
-                dtype=values[0].dtype,
-                device="meta",
-            )
-            iterator = TensorIterator(
-                outputs=[output],
-                const_inputs=meta_inputs,
-                promote_inputs_to_common_dtype=True,
-                cast_common_dtype_to_outputs=True,
-                enforce_safe_casting_to_output=True,
-            )
-        if not iterator.is_contiguous and not with_chunks:
-            return None
-        strides = tuple(iterator.output().stride())
-        contiguous = sympy.true if iterator.is_contiguous else sympy.false
-        if with_chunks:
-            chunks = inductor_prims._cuda_pointwise_chunks(
-                tuple(iterator.shape),
-                [tuple(iterator.strides(i)) for i in range(iterator.ntensors)],
-            )
-    alignments: list[tuple[str | None, sympy.Expr]] = []
-    for inp, value in zip(inputs, values):
-        data = inp
-        while isinstance(data, (MutableBox, BaseView)):
-            data = data.data
-        if isinstance(data, (ir.Loops, ir.ComputedBuffer)):
-            # A fused native pointwise result has a fresh allocator-aligned base.
-            alignments.append((None, convert_symint_to_expr(value.storage_offset())))
-        elif isinstance(data, ir.Buffer):
-            # IR input pointers already include their own runtime storage offset.
-            storage, layout = ir.as_storage_and_layout(inp, freeze=False)
-            alignments.append((storage.get_name(), layout.offset))
-        else:
-            raise NotImplementedError(
-                "strict CUDA pointwise execution requires original operand pointer provenance"
-            )
-    V.graph.preserve_input_alignment(name for name, _ in alignments if name is not None)
-    if with_chunks:
-        if chunks is None:
-            raise AssertionError("native pointwise chunks require concrete geometry")
-        return strides, alignments, contiguous, chunks
-    return strides, alignments, contiguous
-
-
-def _cuda_pointwise_iteration(index, ranges, execution):
-    strides, alignments, contiguous = execution
-
-    def native_contiguous(expr):
-        if expr in (sympy.true, sympy.false):
-            return ops.constant(bool(expr), torch.bool)
-        if isinstance(expr, sympy.Equality):
-            return ops.eq(*(ops.index_expr(arg, torch.int64) for arg in expr.args))
-        operation = ops.logical_and if isinstance(expr, sympy.And) else ops.logical_or
-        result = native_contiguous(expr.args[0])
-        for arg in expr.args[1:]:
-            result = operation(result, native_contiguous(arg))
-        return result
-
-    for name, _ in alignments:
-        if name is not None:
-            # Alignment observes the backing pointer even when values come from
-            # a clone. Retain its lifetime before scheduling.
-            ops.load(name, sympy.Integer(0))
-    return (
-        ops.index_expr(sum(i * s for i, s in zip(index, strides)), torch.int64),
-        ops.index_expr(sympy_product(ranges), torch.int64),
-        tuple(
-            (name, ops.index_expr(offset, torch.int64)) for name, offset in alignments
-        ),
-        native_contiguous(contiguous),
-    )
-
-
-@register_lowering(inductor_prims.cuda_pointwise_iteration, type_promotion_kind=None)
-def cuda_pointwise_iteration(inputs, *, vectorized_tail=False, unroll_prefix=0):
-    if not all(
-        inp.get_dtype() == inputs[0].get_dtype()
-        and inp.get_dtype()
-        in (torch.float64, torch.complex32, torch.complex64, torch.complex128)
-        and is_strict_cuda_triton(inp.get_device())
-        for inp in inputs
-    ):
-        raise NotImplementedError(
-            "native CUDA pointwise geometry requires matching strict float64 or complex inputs"
-        )
-    node = V.graph.current_node
-    values = [arg.meta["val"] for arg in cast(list[torch.fx.Node], node.args[0])]
-    output = node.meta["val"][0]
-    if vectorized_tail or unroll_prefix or inputs[0].get_dtype().is_complex:
-        return _cuda_pointwise_prefix_masks(
-            inputs, values, output, vectorized_tail, unroll_prefix
-        )
-    execution = _cuda_pointwise_execution(inputs, values, native_output=output)
-    ranges = [convert_symint_to_expr(size) for size in output.shape]
-
-    def mask(vectorized):
-        def inner_fn(index):
-            if execution is None:
-                return ops.constant(False, torch.bool)
-            native_index, numel, alignments, contiguous = _cuda_pointwise_iteration(
-                index, ranges, execution
-            )
-            return ops.cuda_pointwise(
-                native_index,
-                numel,
-                contiguous,
-                vectorized=vectorized,
-                alignments=alignments,
-            )
-
-        return Pointwise.create(
-            device=inputs[0].get_device(),
-            dtype=torch.bool,
-            ranges=ranges,
-            inner_fn=inner_fn,
-        )
-
-    return mask(False), mask(True)
-
-
-def _cuda_pointwise_prefix_masks(
-    inputs, values, output, vectorized_tail, unroll_prefix
-):
-    strides, alignments, contiguous, chunks = _cuda_pointwise_execution(
-        inputs, values, native_output=output, with_chunks=True
-    )
-    itemsize = inputs[0].get_dtype().itemsize
-    # A complex pointer cannot be loaded by Triton. Bind the same storage through
-    # a supported real view while keeping geometry in original complex bytes.
-    if inputs[0].get_dtype().is_complex:
-        for i, (name, offset) in enumerate(alignments):
-            if name is not None:
-                components = TensorBox.create(
-                    ir.ComplexView.create(aten.view_as_real.default, inputs[i])
-                )
-                storage, _ = ir.as_storage_and_layout(components, freeze=False)
-                alignments[i] = (storage.get_name(), sympy.Integer(0))
-    ranges = [convert_symint_to_expr(size) for size in output.shape]
-
-    def mask(vectorized):
-        def inner_fn(index):
-            result = ops.constant(False, torch.bool)
-            physical = sum(i * s for i, s in zip(index, strides)) * itemsize
-            for chunk in chunks:
-                coordinates, remainder, local, count = (
-                    inductor_prims._cuda_pointwise_chunk_index(
-                        physical, chunk, floor_div=FloorDiv, mod=sympy.Mod
-                    )
-                )
-                active = ops.ge(
-                    ops.index_expr(physical, torch.int64),
-                    ops.constant(chunk.offsets[0], torch.int64),
-                )
-                active = ops.logical_and(
-                    active,
-                    ops.eq(
-                        ops.index_expr(remainder, torch.int64),
-                        ops.constant(0, torch.int64),
-                    ),
-                )
-                for coord, size in zip(coordinates, chunk.shape):
-                    active = ops.logical_and(
-                        active,
-                        ops.lt(
-                            ops.index_expr(coord, torch.int64),
-                            ops.constant(size, torch.int64),
-                        ),
-                    )
-                dense = (
-                    count == 1
-                    or len(chunk.shape) == 1
-                    and all(s[0] == itemsize for s in chunk.strides)
-                )
-                chunk_alignments = [
-                    (name, ops.index_expr(offset + advance // itemsize, torch.int64))
-                    for (name, offset), advance in zip(alignments, chunk.offsets[1:])
-                ]
-                chunk_alignments.append(
-                    (None, ops.constant(chunk.offsets[0] // itemsize, torch.int64))
-                )
-                for name, _ in alignments:
-                    if name is not None:
-                        ops.load(name, sympy.Integer(0))
-                selected = ops.cuda_pointwise(
-                    ops.index_expr(local, torch.int64),
-                    ops.constant(count, torch.int64),
-                    ops.constant(dense, torch.bool),
-                    vectorized=vectorized,
-                    alignments=tuple(chunk_alignments),
-                    itemsize=itemsize,
-                    vectorized_tail=vectorized_tail,
-                    unroll_prefix=unroll_prefix,
-                )
-                result = ops.logical_or(result, ops.logical_and(active, selected))
-            return result
-
-        return Pointwise.create(
-            device=inputs[0].get_device(),
-            dtype=torch.bool,
-            ranges=ranges,
-            inner_fn=inner_fn,
-        )
-
-    return mask(False), mask(True)
-
-
 def _strict_cpu_scalar_op(a, b, fn):
     """Eager CUDA mul/add/sub read a CPU 0-dim operand in opmath like a Python scalar,
     instead of first casting it to the fp16/bf16 result dtype. None if not applicable."""
@@ -9845,36 +9154,6 @@ def mul(a, b):
     )
     tensors = [x for x in (a, b) if isinstance(x, TensorBox)]
     strict = any(is_strict_cuda_triton(x.get_device()) for x in tensors)
-    for tensor, scalar in ((a, b), (b, a)):
-        if (
-            strict
-            and isinstance(tensor, TensorBox)
-            and isinstance(scalar, (int, float, complex))
-            and tensor.get_dtype() in (torch.complex64, torch.complex128)
-        ):
-            real, imag = complex_components(tensor)
-            dtype = real.get_dtype()
-            scale = complex(scalar)
-
-            def component(imaginary, x, y):
-                sr, si = (ops.constant(v, dtype) for v in (scale.real, scale.imag))
-                return _complex_scale(sr, si, x, y)[imaginary]
-
-            node = V.graph.current_node
-            fake = node.meta.get("val") if node is not None else None
-            strides = (
-                [s * 2 for s in fake.stride()] + [1]
-                if fake is not None
-                else ir.FlexibleLayout.contiguous_strides([*real.get_size(), 2])
-            )
-            require = functools.partial(
-                ir.ExternKernel.require_exact_strides, exact_strides=strides
-            )
-            parts = [
-                make_pointwise(functools.partial(component, i))(real, imag)
-                for i in (False, True)
-            ]
-            return _complex_from_parts(parts[0], parts[1], require)
     if is_boolean_type(a) and is_boolean_type(b):
         return logical_and(a, b)
     # Like add/sub, eager CUDA mul reads Python scalars in opmath.
@@ -10070,69 +9349,9 @@ def _strict_reduction_layout_eligible(axis, dtype) -> bool:
     return collapsible
 
 
-fallback_sum = fallback_handler(aten.sum.dim_IntList, add_to_fallback_set=False)
-
-
 @register_lowering([aten.sum, prims.sum])
 def sum_(x, axis=None, keepdims=False, *, dtype=None):
-    if (
-        config.strict_reduction
-        and is_strict_cuda_triton(x.get_device())
-        and x.get_dtype()
-        in (torch.float16, torch.bfloat16, torch.float32, torch.float64)
-        and (
-            dtype is None
-            or dtype in (torch.float16, torch.bfloat16, torch.float32, torch.float64)
-        )
-    ):
-        from torch._native.registry import native_decomp_table
-
-        if aten.sum.dim_IntList in native_decomp_table(
-            overrides_only=True
-        ) and _strict_reduction_layout_eligible(axis, dtype):
-            fn = make_reduction(
-                "sum", override_return_dtype=dtype, strict_reduction=True
-            )
-            return fn(x, axis, keepdims, dtype=dtype)
-
-        from .kernel.cuda_native_sum import cuda_native_sum
-
-        return cuda_native_sum(x, axis, keepdims, dtype)
     strict_reduction = _strict_reduction_layout_eligible(axis, dtype)
-    if (
-        config.strict_reduction
-        and not strict_reduction
-        and x.get_device().type == "cuda"
-        and torch.version.hip is None
-        and (x.get_dtype().is_floating_point or x.get_dtype().is_complex)
-        and (dtype is None or dtype.is_floating_point or dtype.is_complex)
-    ):
-        if (
-            dtype is None
-            or dtype in (torch.float16, torch.bfloat16, torch.float32, torch.float64)
-        ) and x.get_dtype() in (
-            torch.float16,
-            torch.bfloat16,
-            torch.float32,
-            torch.float64,
-        ):
-            from .kernel.cuda_native_sum import cuda_native_sum
-
-            return cuda_native_sum(x, axis, keepdims, dtype)
-        node = V.graph.current_node
-        if (
-            node is not None
-            and node.target
-            in (
-                aten.sum.default,
-                aten.sum.dim_IntList,
-                prims.sum.default,
-            )
-            and isinstance(node.args[0], torch.fx.Node)
-        ):
-            x = constrain_to_fake_tensor(x, node.args[0].meta.get("val"))
-        dims = [axis] if isinstance(axis, int) else axis
-        return fallback_sum(x, dims, keepdims, dtype=dtype)
     if (
         is_integer_dtype(x.get_dtype()) or is_boolean_dtype(x.get_dtype())
     ) and dtype is None:
@@ -10372,152 +9591,6 @@ add = register_pointwise(
     preserve_scalar_precision=True,
 )
 
-
-@register_lowering(aten.complex, type_promotion_kind=None)
-def complex_tensor(real, imag):
-    if not is_strict_cuda_triton(real.get_device()):
-        return fallback_handler(aten.complex.default, add_to_fallback_set=False)(
-            real, imag
-        )
-    return _complex_from_parts(*broadcast_tensors(real, imag), constrain=True)
-
-
-def complex_components(x):
-    x.realize()
-    conjugate = V.graph.is_conjugate_buffer(x.get_name())
-    if conjugate:
-        x = TensorBox.create(ir.ComplexView.create(aten._conj.default, x))
-    components = TensorBox.create(ir.ComplexView.create(aten.view_as_real.default, x))
-    real, imag = select(components, -1, 0), select(components, -1, 1)
-    return real, neg(imag) if conjugate else imag
-
-
-def _complex_from_parts(
-    real, imag, require=ir.ExternKernel.require_contiguous_strides, constrain=False
-):
-    parts = require(cat((unsqueeze(real, -1), unsqueeze(imag, -1)), -1))
-    result = TensorBox.create(
-        ir.ComplexView.create(aten.view_as_complex.default, parts)
-    )
-    node = V.graph.current_node
-    if constrain and node is not None:
-        return constrain_to_fake_tensor(result, node.meta.get("val"))
-    return result
-
-
-def _complex_scale(sr, si, x, y):
-    return ops.fma(sr, x, ops.neg(ops.mul(si, y))), ops.fma(sr, y, ops.mul(si, x))
-
-
-def _inf_unit(x, one, zero):
-    return ops.copysign(ops.where(ops.isinf(x), one, zero), x)
-
-
-def _jiterator_complex_mul(a, b, c, d, dtype, fused=None, reverse_imag=False):
-    ac, bd, ad, bc = ops.mul(a, c), ops.mul(b, d), ops.mul(a, d), ops.mul(b, c)
-    real = ops.sub(ac, bd)
-    imag = ops.add(ad, bc)
-    if fused is not None:
-        real = ops.where(fused, ops.fma(a, c, ops.neg(bd)), real)
-        fused_imag = ops.fma(b, c, ad) if reverse_imag else ops.fma(a, d, bc)
-        imag = ops.where(fused, fused_imag, imag)
-    both_nan = ops.logical_and(ops.isnan(real), ops.isnan(imag))
-    zero, one = ops.constant(0.0, dtype), ops.constant(1.0, dtype)
-    left_inf = ops.logical_or(ops.isinf(a), ops.isinf(b))
-    right_inf = ops.logical_or(ops.isinf(c), ops.isinf(d))
-
-    def without_nan(x):
-        return ops.where(ops.isnan(x), ops.copysign(zero, x), x)
-
-    a = ops.where(left_inf, _inf_unit(a, one, zero), a)
-    b = ops.where(left_inf, _inf_unit(b, one, zero), b)
-    c = ops.where(left_inf, without_nan(c), c)
-    d = ops.where(left_inf, without_nan(d), d)
-    c = ops.where(right_inf, _inf_unit(c, one, zero), c)
-    d = ops.where(right_inf, _inf_unit(d, one, zero), d)
-    a = ops.where(right_inf, without_nan(a), a)
-    b = ops.where(right_inf, without_nan(b), b)
-    recalc = ops.logical_or(left_inf, right_inf)
-    overflow = ops.logical_or(
-        ops.logical_or(ops.isinf(ac), ops.isinf(bd)),
-        ops.logical_or(ops.isinf(ad), ops.isinf(bc)),
-    )
-    overflow = ops.logical_and(ops.logical_not(recalc), overflow)
-    a = ops.where(overflow, without_nan(a), a)
-    b = ops.where(overflow, without_nan(b), b)
-    c = ops.where(overflow, without_nan(c), c)
-    d = ops.where(overflow, without_nan(d), d)
-    repair = ops.logical_and(both_nan, ops.logical_or(recalc, overflow))
-    infinity = ops.constant(float("inf"), dtype)
-    fixed_real = ops.mul(infinity, ops.sub(ops.mul(a, c), ops.mul(b, d)))
-    fixed_imag = ops.mul(infinity, ops.add(ops.mul(a, d), ops.mul(b, c)))
-    return ops.where(repair, fixed_real, real), ops.where(repair, fixed_imag, imag)
-
-
-@register_lowering([aten.lerp.Scalar, aten.lerp.Tensor], type_promotion_kind=None)
-def complex_lerp(start, end, weight):
-    r"""Generate complex CUDA lerp with the native Jiterator formulas."""
-    if not (start.get_dtype().is_complex and is_strict_cuda_triton(start.get_device())):
-        overload = (
-            aten.lerp.Tensor if isinstance(weight, TensorBox) else aten.lerp.Scalar
-        )
-        return fallback_handler(overload)(start, end, weight)
-    dtype = torch.float64 if start.get_dtype() == torch.complex128 else torch.float32
-    scalar_weight = not isinstance(weight, TensorBox)
-    fused = None
-    if start.get_dtype() in (torch.complex32, torch.complex64):
-        node = V.graph.current_node
-        operands = [start, end] if scalar_weight else [start, end, weight]
-        values = [
-            arg.meta["val"]
-            for arg in cast(tuple[torch.fx.Node, ...], node.args[: len(operands)])
-        ]
-        fused, _ = _cuda_pointwise_prefix_masks(
-            operands, values, node.meta["val"], True, 128
-        )
-    sr, si = complex_components(start)
-    er, ei = complex_components(end)
-    inputs = [to_dtype(x, dtype) for x in (sr, si, er, ei)]
-    if scalar_weight:
-        weight_dtype = torch.complex128 if dtype == torch.float64 else torch.complex64
-        scale = complex(torch.tensor(weight, dtype=weight_dtype).item())
-        wr = full([], scale.real, dtype=dtype, device=start.get_device())
-        wi = full([], scale.imag, dtype=dtype, device=start.get_device())
-    else:
-        wr, wi = complex_components(to_device(weight, start.get_device()))
-        wr, wi = to_dtype(wr, dtype), to_dtype(wi, dtype)
-    inputs.extend((wr, wi))
-    if fused is not None:
-        inputs.append(fused)
-    inputs = broadcast_tensors(*inputs)
-
-    def component(imaginary):
-        def fn(sr, si, er, ei, wr, wi, fused=None):
-            dr, di = ops.sub(er, sr), ops.sub(ei, si)
-            small = ops.lt(ops.hypot(wr, wi), ops.constant(0.5, dtype))
-            lr, li = _jiterator_complex_mul(
-                wr, wi, dr, di, dtype, fused, reverse_imag=scalar_weight
-            )
-            hr, hi = _jiterator_complex_mul(
-                dr,
-                di,
-                ops.sub(ops.constant(1.0, dtype), wr),
-                ops.sub(ops.constant(0.0, dtype), wi),
-                dtype,
-                fused if scalar_weight else None,
-            )
-            return (
-                ops.where(small, ops.add(si, li), ops.sub(ei, hi))
-                if imaginary
-                else ops.where(small, ops.add(sr, lr), ops.sub(er, hr))
-            )
-
-        return make_pointwise(fn)(*inputs)
-
-    real, imag = (to_dtype(component(i), sr.get_dtype()) for i in (False, True))
-    return _complex_from_parts(real, imag, constrain=True)
-
-
 pointwise_add = add
 
 
@@ -10525,31 +9598,6 @@ pointwise_add = add
 def add(a, b, *, alpha=1):
     if (out := _strict_cpu_scalar_add(a, b, alpha)) is not None:
         return out
-    if (
-        isinstance(a, TensorBox)
-        and isinstance(b, TensorBox)
-        and a.get_dtype() in (torch.complex32, torch.complex64, torch.complex128)
-        and b.get_dtype() == a.get_dtype()
-        and is_strict_cuda_triton(a.get_device())
-    ):
-        ar, ai = complex_components(a)
-        br, bi = complex_components(b)
-        component_dtype = ar.get_dtype()
-        dtype = torch.float32 if component_dtype == torch.float16 else component_dtype
-        ar, ai, br, bi = broadcast_tensors(
-            *(to_dtype(x, dtype) for x in (ar, ai, br, bi))
-        )
-        scale = complex(alpha)
-
-        def component(imaginary):
-            def fn(x, y, z):
-                sr, si = (ops.constant(v, dtype) for v in (scale.real, scale.imag))
-                return ops.add(x, _complex_scale(sr, si, y, z)[imaginary])
-
-            accumulator = ai if imaginary else ar
-            return to_dtype(make_pointwise(fn)(accumulator, br, bi), component_dtype)
-
-        return _complex_from_parts(component(False), component(True), constrain=True)
     return pointwise_add(a, b, alpha=alpha)
 
 
@@ -10878,16 +9926,21 @@ def _addc_pointwise(self, tensor1, tensor2, value, multiply):
     )
     loaders = tuple(inp.make_loader() for inp in (self, tensor1, tensor2))
     device = self.get_device()
-    use_fma = (
-        dtype.is_floating_point
-        and device is not None
-        and device.type in ("cuda", "xpu")
-    )
+    if multiply:
+        use_fma = inductor_prims.addcmul_uses_fma(device, dtype)
+        use_single_fma = inductor_prims.addcmul_uses_single_fma(device, dtype, value)
+    else:
+        use_fma = (
+            dtype.is_floating_point
+            and device is not None
+            and device.type in ("cuda", "xpu")
+        )
+        use_single_fma = False
 
     def inner_fn(index):
         accumulator, a, b = (load(index) for load in loaders)
-        if multiply and use_fma and value == 1:
-            return ops.fma(a, b, accumulator)
+        if use_single_fma:
+            return ops.fma(ops.neg(a) if value == -1 else a, b, accumulator)
         operation = (
             (ops.mul_rn if multiply else ops.div_rn)
             if use_fma
@@ -10928,101 +9981,6 @@ def addcmul(self, tensor1, tensor2, *, value=1):
 
 @register_lowering(aten.addcdiv, broadcast=True)
 def addcdiv(self, tensor1, tensor2, *, value=1):
-    r"""Lower scaled division using native real or complex CUDA arithmetic."""
-    if self.get_dtype() in (
-        torch.complex64,
-        torch.complex128,
-    ) and is_strict_cuda_triton(self.get_device()):
-        ar, ai = complex_components(self)
-        br, bi = complex_components(tensor1)
-        cr, ci = complex_components(tensor2)
-        dtype = ar.get_dtype()
-        scale = complex(value)
-
-        def component(imaginary, a, b, c, d, e, f):
-            zero = ops.constant(0, dtype)
-            one = ops.constant(1, dtype)
-            inf = ops.constant(float("inf"), dtype)
-            largest = ops.fmaximum(ops.abs(e), ops.abs(f))
-            _, exponent = ops.frexp(largest)
-            exponent = ops.where(
-                ops.and_(ops.lt(ops.abs(largest), inf), ops.ne(largest, zero)),
-                ops.sub(exponent, ops.constant(1, torch.int32)),
-                ops.constant(0, torch.int32),
-            )
-            e, f = ops.ldexp(e, ops.neg(exponent)), ops.ldexp(f, ops.neg(exponent))
-            denominator = ops.fma(e, e, ops.mul(f, f))
-            real = ops.ldexp(
-                ops.div_rn(ops.fma(c, e, ops.mul(d, f)), denominator), ops.neg(exponent)
-            )
-            imag = ops.ldexp(
-                ops.div_rn(ops.fma(d, e, ops.neg(ops.mul(c, f))), denominator),
-                ops.neg(exponent),
-            )
-            both_nan = ops.and_(ops.isnan(real), ops.isnan(imag))
-            divide_zero = ops.and_(
-                ops.eq(denominator, zero),
-                ops.or_(ops.logical_not(ops.isnan(c)), ops.logical_not(ops.isnan(d))),
-            )
-            # llvm_complex.cpp tries the three recoveries as an if/else-if chain.
-            numerator_inf = ops.and_(
-                ops.logical_not(divide_zero),
-                ops.and_(
-                    ops.or_(ops.isinf(c), ops.isinf(d)),
-                    ops.and_(ops.lt(ops.abs(e), inf), ops.lt(ops.abs(f), inf)),
-                ),
-            )
-            denominator_inf = ops.and_(
-                ops.logical_not(ops.or_(divide_zero, numerator_inf)),
-                ops.and_(
-                    ops.isinf(largest),
-                    ops.and_(ops.lt(ops.abs(c), inf), ops.lt(ops.abs(d), inf)),
-                ),
-            )
-            cn, dn, en, fn = (_inf_unit(x, one, zero) for x in (c, d, e, f))
-            real = ops.where(
-                ops.and_(both_nan, divide_zero), ops.mul(ops.copysign(inf, e), c), real
-            )
-            imag = ops.where(
-                ops.and_(both_nan, divide_zero), ops.mul(ops.copysign(inf, e), d), imag
-            )
-            real = ops.where(
-                ops.and_(both_nan, numerator_inf),
-                ops.mul(inf, ops.fma(cn, e, ops.mul(dn, f))),
-                real,
-            )
-            imag = ops.where(
-                ops.and_(both_nan, numerator_inf),
-                ops.mul(inf, ops.fma(dn, e, ops.neg(ops.mul(cn, f)))),
-                imag,
-            )
-            real = ops.where(
-                ops.and_(both_nan, denominator_inf),
-                ops.mul(zero, ops.fma(c, en, ops.mul(d, fn))),
-                real,
-            )
-            imag = ops.where(
-                ops.and_(both_nan, denominator_inf),
-                ops.mul(zero, ops.fma(d, en, ops.neg(ops.mul(c, fn)))),
-                imag,
-            )
-            sr, si = ops.constant(scale.real, dtype), ops.constant(scale.imag, dtype)
-            product_real, product_imag = _complex_scale(sr, si, real, imag)
-            recalculate = ops.and_(
-                ops.and_(ops.isnan(product_real), ops.isnan(product_imag)),
-                ops.or_(ops.isinf(real), ops.isinf(imag)),
-            )
-            rn, im = _inf_unit(real, one, zero), _inf_unit(imag, one, zero)
-            fixed = ops.mul(inf, _complex_scale(sr, si, rn, im)[imaginary])
-            product = product_imag if imaginary else product_real
-            accumulator = b if imaginary else a
-            return ops.add(accumulator, ops.where(recalculate, fixed, product))
-
-        real, imag = (
-            make_pointwise(functools.partial(component, i))(ar, ai, br, bi, cr, ci)
-            for i in (False, True)
-        )
-        return _complex_from_parts(real, imag)
     return _addc_pointwise(self, tensor1, tensor2, value, False)
 
 
@@ -11136,12 +10094,7 @@ def signbit(x):
     return make_pointwise(fn, override_return_dtype=torch.bool)(x)
 
 
-@register_lowering(aten._neg_view, type_promotion_kind=None)
-def neg_view(x):
-    if is_strict_cuda_triton(x.get_device()):
-        return TensorBox.create(ir.NegativeView(x))
-    return neg(x)
-
+register_lowering(aten._neg_view)(neg)
 
 register_pointwise(aten.le, override_return_dtype=torch.bool)
 register_pointwise(aten.lt, override_return_dtype=torch.bool)
@@ -11296,6 +10249,44 @@ register_foreach_pointwise(aten._foreach_maximum.List, maximum)
 register_foreach_pointwise(aten._foreach_maximum.Scalar, maximum)
 register_foreach_pointwise(aten._foreach_minimum.List, minimum)
 register_foreach_pointwise(aten._foreach_minimum.Scalar, minimum)
+
+
+def _clamp_scalar_lowering(x: TensorBox, min=None, max=None) -> TensorBox:
+    args = [x]
+    if min is not None:
+        args.append(min)
+    if max is not None:
+        args.append(max)
+    dtype = get_promoted_dtype(
+        *args, type_promotion_kind=ELEMENTWISE_TYPE_PROMOTION_KIND.DEFAULT
+    )
+    if not dtype.is_floating_point and not dtype.is_complex and dtype != torch.bool:
+        limits = torch.iinfo(dtype)
+        if type(min) is int and min < limits.min:
+            min = None
+        if type(max) is int and max > limits.max:
+            max = None
+    x = to_dtype(x, dtype)
+    if min is not None:
+        x = maximum(x, min)
+    if max is not None:
+        x = minimum(x, max)
+    if min is None and max is None:
+        x = clone(x)
+    return x
+
+
+def _foreach_clamp_lowering(
+    self: list[TensorBox], min=None, max=None
+) -> list[TensorBox]:
+    return make_foreach_pointwise(
+        functools.partial(_clamp_scalar_lowering, min=min, max=max)
+    )(self)
+
+
+foreach_clamp = _register_foreach_lowering(
+    aten._foreach_clamp.default, _foreach_clamp_lowering
+)
 register_foreach_pointwise(aten._foreach_clamp_min.List, maximum)
 register_foreach_pointwise(aten._foreach_clamp_min.Scalar, maximum)
 register_foreach_pointwise(aten._foreach_clamp_max.List, minimum)
@@ -11341,6 +10332,9 @@ register_foreach_inplace(
 )
 register_foreach_inplace(
     aten._foreach_div_.Scalar, aten._foreach_div.Scalar, foreach_div_scalar
+)
+register_foreach_inplace(
+    aten._foreach_clamp_.default, aten._foreach_clamp.default, foreach_clamp
 )
 register_foreach_inplace(
     aten._foreach_copy_.default, aten._foreach_copy.default, foreach_copy
@@ -11452,31 +10446,9 @@ def sym_numel(a):
     return a.get_numel()
 
 
-def _unwrap_symbolic_magic_arg(x):
-    if isinstance(x, SymTypes):
-        return x.node.expr
-    if isinstance(x, (int, float, bool)):
-        return sympy.sympify(x)
-    return x
-
-
-for method, func in magic_methods.items():
-
-    @register_lowering(method_to_operator(method))
-    def wrapped(*args, _func=func, **kwargs):
-        node = V.graph.current_node
-        meta_val = node.meta.get("val") if node is not None else None
-        if isinstance(meta_val, SymTypes):
-            return meta_val.node.expr
-        if any(
-            isinstance(x, (SymTypes, sympy.Basic))
-            for x in itertools.chain(args, kwargs.values())
-        ):
-            return _func(
-                *(_unwrap_symbolic_magic_arg(x) for x in args),
-                **{k: _unwrap_symbolic_magic_arg(v) for k, v in kwargs.items()},
-            )
-        return _func(*args, **kwargs)
+for method in magic_methods:
+    op = method_to_operator(method)
+    register_lowering(op, symint_args=True)(op)
 
 
 @register_lowering(torch.sym_sum)
@@ -12140,6 +11112,43 @@ def prepare_softmax_online(x, dim):
         exp = lowerings[aten.exp](sub(x, amax))
         xsum = sum_(exp, dim, keepdims=True)
         return amax, xsum
+
+
+@register_lowering(aten._to_dtype_rounded, type_promotion_kind=None)
+def _to_dtype_rounded(
+    x: TensorBox, dtype: torch.dtype, round: str, *, memory_format=None
+):
+    src_dtype = x.get_dtype()
+    device = x.get_device()
+    graph = V.graph
+    reads = x.get_read_names()
+    # This op's code depends on the device it runs on, so values that kernels on
+    # other devices can take in fall back: values computed from graph constants
+    # only, which DeviceCopy recomputes on their device, and 0-dim CPU tensors
+    # and values that read only those (or constants), which their kernels
+    # inline (in CPU-only graphs too).
+    constant = all(r in graph.constants for r in reads)
+    if device is not None and is_triton(device):
+        from .codegen.triton_utils import rounding_plan
+
+        has_plan = rounding_plan(src_dtype, dtype, round, device) is not None
+        supported = has_plan and not constant
+    else:
+        scalar = len(x.get_size()) == 0 or all(
+            graph.is_zero_dim_cpu_buffer(r) or r in graph.constants for r in reads
+        )
+        supported = ir.is_cpu(x) and config.cpu_backend == "cpp" and not scalar
+    if not supported:
+        return fallback_handler(
+            aten._to_dtype_rounded.default, add_to_fallback_set=False
+        )(x, dtype, round, memory_format=memory_format)
+
+    def fn(value):
+        return ops.to_dtype_rounded(value, dtype, src_dtype, round)
+
+    # Like clone, leave the layout to the scheduler rather than materializing
+    # memory_format here.
+    return make_pointwise(fn, override_return_dtype=dtype)(x)
 
 
 @register_lowering(inductor_prims.cvt_e8m0_rceil, type_promotion_kind=None)
