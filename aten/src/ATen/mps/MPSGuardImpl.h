@@ -136,6 +136,8 @@ struct TORCH_API MPSGuardImpl final
 
   void synchronizeDevice(const DeviceIndex device_index) const override;
 
+  void synchronizeStream(const Stream& stream) const override;
+
   void recordDataPtrOnStream(const c10::DataPtr& data_ptr, const Stream& stream)
       const override;
 };
