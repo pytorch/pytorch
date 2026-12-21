@@ -3452,6 +3452,194 @@ class DictTests(torch._dynamo.test_case.TestCase):
         opt_fn = torch.compile(fn, backend="eager", fullgraph=True)
         self.assertEqual(fn(x), opt_fn(x))
 
+    @parametrize("outer", [tuple, frozenset])
+    @parametrize("inner", [tuple, frozenset])
+    def test_container_dict_key_element_type(self, outer, inner):
+        def fn(d):
+            key, value = next(iter(d.items()))
+            element = next(iter(next(iter(key))))
+            return value + 1 if type(element) is bool else value - 1
+
+        counter = torch._dynamo.testing.CompileCounter()
+        compiled = torch.compile(fn, backend=counter, fullgraph=True)
+        for element in (1, True, 1):
+            key = outer([inner([element])])
+            d = {key: torch.tensor(3.0)}
+            self.assertEqual(compiled(d), fn(d))
+        self.assertEqual(counter.frame_count, 2)
+
+    @parametrize("backend", ["eager", "aot_eager"])
+    def test_nested_dict_key_does_not_retain_tensor(self, backend):
+        class Key(NamedTuple):
+            items: frozenset[torch.Tensor]
+
+        def fn(d):
+            return next(iter(d.values())) + 1
+
+        compiled = torch.compile(fn, backend=backend, fullgraph=True)
+        key = torch.tensor(1)
+        ref = weakref.ref(key)
+        compiled({(Key(frozenset([key])),): torch.tensor(3)})
+        del key
+        self.assertIsNone(ref())
+
+    @parametrize("backend", ["eager", "aot_eager"])
+    def test_custom_tuple_dict_key_does_not_retain_tensor(self, backend):
+        class Key(tuple):
+            __slots__ = ()
+            __hash__ = tuple.__hash__
+
+            def __eq__(self, other):
+                return self is other
+
+        def fn(d):
+            return next(iter(d.values())) + 1
+
+        compiled = torch.compile(fn, backend=backend, fullgraph=True)
+        key = torch.tensor(1)
+        ref = weakref.ref(key)
+        compiled({Key([key]): torch.tensor(3)})
+        del key
+        self.assertIsNone(ref())
+
+    def test_frozenset_dict_key_iteration_order(self):
+        def fn(d):
+            key, value = next(iter(d.items()))
+            return value + next(iter(key))
+
+        counter = torch._dynamo.testing.CompileCounter()
+        compiled = torch.compile(fn, backend=counter, fullgraph=True)
+        # Equal frozensets can iterate in different orders after slot collisions.
+        for items in ((1, 9), (9, 1), (1, 9)):
+            d = {frozenset(items): torch.tensor(3.0)}
+            self.assertEqual(compiled(d), fn(d))
+        self.assertEqual(counter.frame_count, 2)
+
+    @parametrize("number", [float, complex])
+    def test_tuple_dict_key_nan_identity(self, number):
+        def fn(d):
+            key, value = next(iter(d.items()))
+            return value + 1 if key[0] is key[1] else value - 1
+
+        counter = torch._dynamo.testing.CompileCounter()
+        compiled = torch.compile(fn, backend=counter, fullgraph=True)
+        nan = number("nan")
+        for other in (nan, number("nan"), nan):
+            d = {(nan, other): torch.tensor(3.0)}
+            self.assertEqual(compiled(d), fn(d))
+        self.assertEqual(counter.frame_count, 2)
+
+    def test_immutable_dict_key_value_reuse(self):
+        def fn(d):
+            (device,), x = next(iter(d.items()))
+            return x + 1 if device.type == "cpu" else x - 1
+
+        counter = torch._dynamo.testing.CompileCounter()
+        compiled = torch.compile(fn, backend=counter, fullgraph=True)
+        for name in ("cpu", "cpu", "meta"):
+            d = {(torch.device(name),): torch.tensor(3)}
+            self.assertEqual(compiled(d), fn(d))
+        self.assertEqual(counter.frame_count, 2)
+
+    def test_pytree_dict_key_element_type(self):
+        def fn(d):
+            (entry,), x = next(iter(d.items()))
+            return x + 1 if type(entry.key) is bool else x - 1
+
+        counter = torch._dynamo.testing.CompileCounter()
+        compiled = torch.compile(fn, backend=counter, fullgraph=True)
+        for value in (1, True, 1):
+            d = {(torch.utils._pytree.MappingKey(value),): torch.tensor(3)}
+            self.assertEqual(compiled(d), fn(d))
+        self.assertEqual(counter.frame_count, 2)
+
+    def test_frozenset_dict_key_comparison(self):
+        comparisons = []
+
+        class Key:
+            def __hash__(self):
+                return 1
+
+            def __eq__(self, other):
+                comparisons.append(other)
+                return self is other
+
+        def fn(d):
+            return next(iter(d.values())) + 1
+
+        compiled = torch.compile(fn, backend="eager", fullgraph=True)
+        first, second = Key(), Key()
+        for key in (first, second):
+            compiled({frozenset([key]): torch.tensor(3)})
+        self.assertEqual(comparisons, [])
+
+    def test_frozenset_dict_key_spoofed_class(self):
+        class Key(frozenset):
+            @property
+            def __class__(self):
+                return tuple
+
+        def fn(d):
+            return next(iter(d.values())) + 1
+
+        d = {Key(): torch.tensor(3)}
+        compiled = torch.compile(fn, backend="eager", fullgraph=True)
+        self.assertEqual(compiled(d), fn(d))
+
+    def test_nested_method_wrapper_dict_key(self):
+        def fn(d):
+            (method,), x = next(iter(d.items()))
+            return x + method(2)
+
+        counter = torch._dynamo.testing.CompileCounter()
+        compiled = torch.compile(fn, backend=counter, fullgraph=True)
+        for name in ("__add__", "__sub__", "__add__"):
+            d = {(getattr(4, name),): torch.tensor(3)}
+            self.assertEqual(compiled(d), fn(d))
+            del d
+        self.assertEqual(counter.frame_count, 2)
+
+    @parametrize("backend", ["eager", "aot_eager"])
+    def test_method_wrapper_dict_key_does_not_retain_receiver(self, backend):
+        class Scalar(float):
+            pass
+
+        def fn(d):
+            (method,), x = next(iter(d.items()))
+            return x + 1 if method.__name__ == "__getattribute__" else x - 1
+
+        counter = torch._dynamo.testing.CompileCounterWithBackend(backend)
+        compiled = torch.compile(fn, backend=counter, fullgraph=True)
+        obj = Scalar(4)
+        ref = weakref.ref(obj)
+        for name in ("__getattribute__", "__setattr__", "__getattribute__"):
+            d = {(getattr(obj, name),): torch.tensor(3)}
+            self.assertEqual(compiled(d), fn(d))
+            del d
+        self.assertEqual(counter.frame_count, 2)
+        del obj
+        self.assertIsNone(ref())
+
+    @parametrize("in_tuple", [False, True])
+    @parametrize("backend", ["eager", "aot_eager"])
+    def test_method_wrapper_dict_key_with_non_weakrefable_receiver(
+        self, in_tuple, backend
+    ):
+        class Scalar(float):
+            __slots__ = ("tensor",)
+
+        def fn(d):
+            return next(iter(d.values())) + 1
+
+        compiled = torch.compile(fn, backend=backend, fullgraph=True)
+        obj = Scalar(4)
+        obj.tensor = torch.tensor(1)
+        ref = weakref.ref(obj.tensor)
+        method = (obj,).__len__ if in_tuple else obj.__getattribute__
+        compiled({method: torch.tensor(3)})
+        del obj, method
+        self.assertIsNone(ref())
+
     def test_enum_as_dict_key(self):
         class Color(enum.Enum):
             RED = 1

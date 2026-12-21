@@ -3256,8 +3256,23 @@ class GuardCheckSpecTests(torch._dynamo.test_case.TestCase):
         expected = handler.get_metadata_fn(guard, {0.0: None})
         self.assertFalse(handler.eval_fn({-0.0: None}, expected))
 
-        expected = handler.get_metadata_fn(guard, {float("nan"): None})
-        self.assertTrue(handler.eval_fn({float("nan"): None}, expected))
+        nan = float("nan")
+        expected = handler.get_metadata_fn(guard, {nan: None})
+        self.assertTrue(handler.eval_fn({nan: None}, expected))
+        self.assertFalse(handler.eval_fn({float("nan"): None}, expected))
+
+        code = self.test_dict_keys_match.__code__
+        expected = handler.get_metadata_fn(guard, {(code,): None})
+        other = code.replace(co_filename="other.py")
+        self.assertFalse(handler.eval_fn({(other,): None}, expected))
+
+        expected = handler.get_metadata_fn(guard, {torch.Size([2, 3]): None})
+        self.assertTrue(handler.eval_fn({torch.Size([2, 3]): None}, expected))
+        self.assertFalse(handler.eval_fn({(2, 3): None}, expected))
+
+        expected = handler.get_metadata_fn(guard, {(frozenset([1]),): None})
+        self.assertTrue(handler.eval_fn({(frozenset([1]),): None}, expected))
+        self.assertFalse(handler.eval_fn({(frozenset([True]),): None}, expected))
 
 
 if __name__ == "__main__":
