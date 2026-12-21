@@ -33,6 +33,8 @@ from torch.utils._ordered_set import OrderedSet
 
 
 if TYPE_CHECKING:
+    from collections.abc import Sequence
+
     from torch._inductor.runtime.triton_compat import Config
 
 
@@ -248,6 +250,16 @@ def _max_autotune_reduction_enabled(inductor_meta: dict[str, Any]) -> bool:
             "max_autotune_reduction", inductor_meta.get("max_autotune_pointwise")
         )
     )
+
+
+def _clamp_mix_order_xblock(x_block: int, rsplit_size: int) -> int:
+    """Return the largest power of 2 that is at most x_block and
+    TRITON_MAX_MIX_ORDER_XBLOCK and divides rsplit_size, so that a tile of XBLOCK
+    rows of a mix-order kernel stays in one split."""
+    x_block = last_power_of_2(min(x_block, TRITON_MAX_MIX_ORDER_XBLOCK))
+    while rsplit_size % x_block:
+        x_block //= 2
+    return x_block
 
 
 @register_codegen_heuristic("reduction")
@@ -942,14 +954,9 @@ class ReductionHeuristic(CodegenConfigHeuristics):
             required_x_block = max(
                 required_x_block, tma_min_block_sizes.get("XBLOCK", 1)
             )
-        x_block = last_power_of_2(
-            min(
-                max(rsplit_size // 32, min_x_block, required_x_block),
-                TRITON_MAX_MIX_ORDER_XBLOCK,
-            )
+        x_block = _clamp_mix_order_xblock(
+            max(rsplit_size // 32, min_x_block, required_x_block), rsplit_size
         )
-        while rsplit_size % x_block != 0:
-            x_block //= 2
         if x_block < required_x_block:
             raise ValueError(
                 f"RSPLIT_SIZE={rsplit_size} is incompatible with the required "
@@ -1008,6 +1015,71 @@ class ReductionHeuristic(CodegenConfigHeuristics):
     def _max_warps_limit(self) -> int:
         """Max warps limit for RSPLIT_SIZE processing."""
         return 32
+
+    def get_mix_order_chunked_configs(
+        self, *, size_hints: dict[str, int], triton_meta: dict[str, Any]
+    ) -> list[Config]:
+        """Built-in configs of a column-chunked mix-order kernel (see Note
+        [Column-chunked mix-order kernels] in codegen/simd.py). Unless R0_BLOCK is
+        clamped to the columns, they give each warp of 32 threads 256 columns, so
+        the XBLOCK rows of a tile stay in one thread and the column sums of a tile
+        need no reduction across warps. fit_mix_order_chunked_configs fits them to
+        the kernel."""
+        from torch._inductor.runtime.triton_heuristics import triton_config_reduction
+
+        warp_size = triton_meta["device"].warp_size_or_default
+        return [
+            triton_config_reduction(
+                size_hints,
+                x_block,
+                r0_block,
+                num_warps=num_warps,
+                warp_size=warp_size,
+            )
+            for x_block, r0_block, num_warps in (
+                (2, 1024, 4),
+                (4, 1024, 4),
+                (2, 2048, 8),
+            )
+        ]
+
+    def clamp_mix_order_chunked_extra_configs(
+        self, inductor_meta: dict[str, Any]
+    ) -> list[dict[str, int]]:
+        """The extra configs of a column-chunked mix-order kernel with XBLOCK
+        clamped as in fit_mix_order_chunked_configs, so that the launch check of
+        _add_extra_autotune_configs sees the tiles that the kernel runs."""
+        rsplit_size = inductor_meta["RSPLIT_SIZE"]
+        return [
+            {
+                **kwargs,
+                "XBLOCK": _clamp_mix_order_xblock(kwargs.get("XBLOCK", 1), rsplit_size),
+            }
+            for kwargs in inductor_meta.get("extra_autotune_configs", ())
+        ]
+
+    def fit_mix_order_chunked_configs(
+        self,
+        configs: Sequence[Config],
+        *,
+        inductor_meta: dict[str, Any],
+    ) -> list[Config]:
+        """Fit configs of a column-chunked mix-order kernel to it, in place: the
+        built-in configs and the configs from InductorChoices.extra_kernel_configs,
+        which keep their R0_BLOCK (already clamped to the size hints), num_warps and
+        num_stages. XBLOCK is clamped by _clamp_mix_order_xblock, and the configs
+        get the split size and the NUM_STAGES kernel argument set to 1."""
+        from torch._inductor.runtime.triton_heuristics import unique_configs
+
+        rsplit_size = inductor_meta["RSPLIT_SIZE"]
+        for c in configs:
+            c.kwargs["XBLOCK"] = _clamp_mix_order_xblock(  # type: ignore[union-attr]
+                c.kwargs.get("XBLOCK", 1),  # type: ignore[union-attr]
+                rsplit_size,
+            )
+            c.kwargs["RSPLIT_SIZE"] = rsplit_size  # type: ignore[union-attr]
+            c.kwargs["NUM_STAGES"] = 1  # type: ignore[union-attr]
+        return unique_configs(list(configs))
 
     def get_split_scan_configs(
         self,

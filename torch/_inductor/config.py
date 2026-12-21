@@ -2987,6 +2987,16 @@ class triton:
         os.environ.get("TORCHINDUCTOR_MIX_ORDER_REDUCTION_ROW_GROUPS", "0") == "1"
     )
 
+    # Make a mix-order kernel a looped reduction over column chunks when the fp32
+    # accumulators of its column sums would take half of the registers of an SM or
+    # more, unless it has row groups or a fixed config. A rollback switch: if False,
+    # every mix-order kernel is persistent. It was tuned on B200 and runs only on
+    # GPUs of compute capability 10.0 and 10.3 (B200/GB200, B300/GB300). See Note
+    # [Column-chunked mix-order kernels] in codegen/simd.py.
+    mix_order_reduction_chunked = (
+        os.environ.get("TORCHINDUCTOR_MIX_ORDER_REDUCTION_CHUNKED", "1") == "1"
+    )
+
     # Maximum external read buffers (loads) in a mix-order reduction
     # kernel. Set to 0 to disable the check.
     mix_order_reduction_max_reads = 10
@@ -3057,7 +3067,9 @@ class triton:
 
     # Extra autotuning configs for generated Triton kernels, as plain data rules
     # parsed by torch._inductor.kernel_configs.kernel_config_rules and read by the
-    # default InductorChoices.extra_kernel_configs.
+    # default InductorChoices.extra_kernel_configs. Column-chunked mix-order
+    # kernels match REDUCTION rules and change their configs; see
+    # torch._inductor.kernel_configs.
     #
     # Recommended setting for B300/GB300 (compute capability 10.3), derived from
     # comprehensively benchmarking the inductor kernels of 13 top internal Ads
