@@ -17,12 +17,14 @@ from typing_extensions import TypeIs
 
 import torch
 from torch._dynamo.source import GetItemSource
+from torch._guards import ReconstructionStatus
 
 from .. import graph_break_hints, variables
-from ..exc import raise_observed_exception, unimplemented
-from ..utils import common_constant_types, np, unpack_iterable
+from ..exc import raise_observed_exception, raise_type_error, unimplemented
+from ..utils import common_constant_types, is_safe_constant, np, unpack_iterable
 from .base import (
     GetSet,
+    maybe_get_python_type,
     Member,
     Method,
     readonly_setter,
@@ -33,6 +35,7 @@ from .base import (
 
 
 if TYPE_CHECKING:
+    from torch._dynamo.codegen import PyCodegen
     from torch._dynamo.symbolic_convert import InstructionTranslatorBase
 
     from .functions import UserFunctionVariable
@@ -187,6 +190,33 @@ class ConstantVariable(VariableTracker):
 
         return impl
 
+    @staticmethod
+    def _subscript_slot(ty: type, type_error_fmt: str) -> SlotImpl:
+        # unicode_subscript / bytes_subscript: an __index__ key is converted
+        # with PyNumber_AsSsize_t(key, IndexError) and slice bounds with
+        # PySlice_Unpack, so user objects with __index__ are valid keys.
+        def impl(self, tx, key):  # type: ignore[no-untyped-def]
+            from .object_protocol import (
+                pyindex_check,
+                pynumber_as_ssize_t,
+                pyslice_check,
+            )
+
+            if key.is_python_constant():
+                return ConstantVariable._fold(tx, ty.__getitem__, self, key)
+            if pyindex_check(maybe_get_python_type(key)):
+                index = pynumber_as_ssize_t(tx, key, IndexError).as_python_constant()
+            elif pyslice_check(key):
+                index = key.as_index_slice(tx)
+            else:
+                raise_type_error(tx, type_error_fmt.format(key.python_type_name()))
+            try:
+                return ConstantVariable.create(ty.__getitem__(self.value, index))
+            except (IndexError, ValueError) as e:
+                raise_observed_exception(type(e), tx, args=list(e.args))
+
+        return impl
+
     @overload
     @staticmethod
     def create(value: None) -> ConstantVariable: ...
@@ -284,6 +314,17 @@ class ConstantVariable(VariableTracker):
     def as_python_constant(self) -> Any:
         return self.value
 
+    def can_reconstruct(
+        self, codegen: PyCodegen, *, visiting: set[int]
+    ) -> ReconstructionStatus:
+        if not ConstantVariable.is_constant_vt(self):
+            return super().can_reconstruct(codegen, visiting=visiting)
+        return (
+            ReconstructionStatus.PROVEN
+            if is_safe_constant(self.value)
+            else ReconstructionStatus.UNKNOWN
+        )
+
     def is_python_constant(self) -> Literal[True]:
         return True
 
@@ -376,9 +417,7 @@ class ConstantVariable(VariableTracker):
                         tree_map_kwargs,
                     )
             else:
-                tree_map_module = getattr(
-                    getattr(tree_map_fn, "fn", None), "__module__", ""
-                )
+                tree_map_module = tree_map_fn.fn.__module__
                 # torch.utils._pytree and torch.utils._cxx_pytree treat None as a leaf
                 # by default, while optree keeps it as an internal node unless
                 # none_is_leaf=True is provided.
@@ -541,8 +580,8 @@ class StrConstantVariable(ConstantVariable):
     tp_repr_impl = ConstantVariable._unary_slot(str.__repr__)
     tp_richcompare_impl = ConstantVariable._richcompare_slot(str)
     nb_remainder_impl = ConstantVariable._binary_slot(str, "mod")
-    mp_subscript_impl = ConstantVariable._sequence_slot(
-        str.__getitem__, VariableTracker.mp_subscript_impl
+    mp_subscript_impl = ConstantVariable._subscript_slot(
+        str, "string indices must be integers, not '{}'"
     )
     sq_item_impl = ConstantVariable._sequence_slot(
         str.__getitem__, VariableTracker.sq_item_impl
@@ -586,12 +625,7 @@ class StrConstantVariable(ConstantVariable):
         args: list[VariableTracker],
         kwargs: dict[str, VariableTracker],
     ) -> VariableTracker:
-        # str.format with non-constant arguments (e.g. a tensor) builds a
-        # StringFormatVariable through the str.format builtin.
-        from .builder import SourcelessBuilder
-
-        fmt = SourcelessBuilder.create_internal_builtin(str.format)
-        return fmt.call_function(tx, [self, *args], kwargs)
+        return variables.StringFormatVariable.create(tx, self.value, args, kwargs)
 
     tp_methods = {
         **_tp_methods,
@@ -608,8 +642,8 @@ class BytesConstantVariable(ConstantVariable):
     tp_repr_impl = ConstantVariable._unary_slot(bytes.__repr__)
     tp_richcompare_impl = ConstantVariable._richcompare_slot(bytes)
     nb_remainder_impl = ConstantVariable._binary_slot(bytes, "mod")
-    mp_subscript_impl = ConstantVariable._sequence_slot(
-        bytes.__getitem__, VariableTracker.mp_subscript_impl
+    mp_subscript_impl = ConstantVariable._subscript_slot(
+        bytes, "byte indices must be integers or slices, not {}"
     )
     sq_item_impl = ConstantVariable._sequence_slot(
         bytes.__getitem__, VariableTracker.sq_item_impl
