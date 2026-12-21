@@ -25,6 +25,15 @@
 # guard. When absent, the declaration is emitted ungated, which would signify that the op was
 # available since torch 2.9. ALL NEWLY ADDED OPS MUST INCLUDE A "since" KEY WITH THE VALUE SET
 # TO THE CURRENT TORCH VERSION (the version when the op was added).
+#
+# When a backend gets a kernel for an op after the op shipped, that backend's shims are new too.
+# A "since_by_device" key gives their version, a floor for every variant on that device:
+#   "aten.mm.dtype_out": {
+#       "since": "TORCH_VERSION_2_11_0",
+#       "since_by_device": {"cpu": "TORCH_VERSION_2_17_0"},
+#   }
+#   -> c_shim_cuda.h guards aoti_torch_cuda_mm_dtype_out with 2.11; c_shim_cpu.h guards
+#      aoti_torch_cpu_mm_dtype_out with 2.17.
 
 inductor_fallback_ops: dict[str, dict[str, str | dict[str, list[str] | str]]] = {
     "aten._adaptive_avg_pool2d_backward.default": {},
@@ -111,7 +120,10 @@ inductor_fallback_ops: dict[str, dict[str, str | dict[str, list[str] | str]]] = 
     "aten.baddbmm.out": {},
     "aten.bernoulli_.float": {},
     "aten.bernoulli_.Tensor": {},
-    "aten.bmm.dtype_out": {"since": "TORCH_VERSION_2_16_0"},
+    "aten.bmm.dtype_out": {
+        "since": "TORCH_VERSION_2_16_0",
+        "since_by_device": {"cpu": "TORCH_VERSION_2_17_0"},
+    },
     "aten.bmm.out": {},
     "aten.bucketize.Tensor": {},
     "aten.cat.default": {},
@@ -154,7 +166,10 @@ inductor_fallback_ops: dict[str, dict[str, str | dict[str, list[str] | str]]] = 
     "aten.max_unpool3d.default": {},
     "aten.median.default": {},
     "aten.mm.out": {},
-    "aten.mm.dtype_out": {"since": "TORCH_VERSION_2_11_0"},
+    "aten.mm.dtype_out": {
+        "since": "TORCH_VERSION_2_11_0",
+        "since_by_device": {"cpu": "TORCH_VERSION_2_17_0"},
+    },
     "aten.mode.default": {},
     "aten.mul.Scalar": {},
     "aten.mul.Tensor": {},

@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
 """
-GENERATED_SHIMS_VERSION: Ensures that newly added entries (or vN variants) in
-torchgen/aoti/fallback_ops.py carry a "since" key set to the current
-TORCH_VERSION, and that "since" values on already-shipped entries are not
-modified.
+GENERATED_SHIMS_VERSION: Ensures that newly added entries (vN variants and
+"since_by_device" entries too) in torchgen/aoti/fallback_ops.py carry a "since"
+version set to the current TORCH_VERSION, and that "since" values on
+already-shipped entries are not modified.
 """
 
 from __future__ import annotations
@@ -35,8 +35,9 @@ _TORCH_VERSION_PATTERN = re.compile(r"^TORCH_VERSION_\d+_\d+_\d+$")
 
 # {op_name: {op_version: (since_value_or_None, lineno)}}
 # op_version == 1 represents the base op (top-level "since" in the per-op dict);
-# op_version >= 2 represents a "vN" variant.
-ParsedOps = dict[str, dict[int, tuple[str | None, int]]]
+# op_version >= 2 represents a "vN" variant; a device name such as "cpu"
+# represents that device's entry in "since_by_device".
+ParsedOps = dict[str, dict[int | str, tuple[str | None, int]]]
 
 
 def _const_str(node: ast.expr | None) -> str | None:
@@ -63,13 +64,22 @@ def _ingest_op_dict(dict_node: ast.Dict) -> ParsedOps:
         op_name = _const_str(op_key_node)
         if op_name is None:
             continue
-        per_op: dict[int, tuple[str | None, int]] = {
+        per_op: dict[int | str, tuple[str | None, int]] = {
             1: (_str_value_for_key(op_val_node, "since"), op_key_node.lineno),
         }
         for var_key_node, var_val_node in zip(op_val_node.keys, op_val_node.values):
             if var_key_node is None:
                 continue
             var_key = _const_str(var_key_node)
+
+            if var_key == "since_by_device" and isinstance(var_val_node, ast.Dict):
+                for device_node, since_node in zip(
+                    var_val_node.keys, var_val_node.values
+                ):
+                    device = _const_str(device_node)
+                    if device_node is not None and device is not None:
+                        per_op[device] = (_const_str(since_node), device_node.lineno)
+                continue
             if var_key is None or not (
                 var_key.startswith("v") and var_key[1:].isdigit()
             ):
@@ -140,12 +150,26 @@ def _check_one_dict(
     messages: list[LintMessage] = []
     for op_name, variants in current.items():
         prev_variants = base.get(op_name, {})
-        for ver_id, (since, lineno) in variants.items():
-            label = f"'{op_name}'" if ver_id == 1 else f"'{op_name}' v{ver_id}"
-            prev = prev_variants.get(ver_id)
+        # A removed "since_by_device" entry counts as a changed one: its device's
+        # shims would fall back to the op's older guard.
+        _, op_lineno = variants[1]
+        removed_devices = {
+            version_key: (None, op_lineno)
+            for version_key in prev_variants
+            if isinstance(version_key, str) and version_key not in variants
+        }
+
+        for version_key, (since, lineno) in {**variants, **removed_devices}.items():
+            if isinstance(version_key, str):
+                label = f"'{op_name}' on {version_key}"
+            elif version_key == 1:
+                label = f"'{op_name}'"
+            else:
+                label = f"'{op_name}' v{version_key}"
+            prev = prev_variants.get(version_key)
 
             if prev is None:
-                # Newly added op (ver_id == 1) or newly added vN variant.
+                # Newly added op (version_key == 1), vN variant or since_by_device entry.
                 if since is None:
                     messages.append(
                         _msg(
