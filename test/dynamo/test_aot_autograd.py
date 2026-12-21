@@ -2573,6 +2573,37 @@ SeqNr|OrigAten|SrcFn|FwdSrcFn
             [size if binding == "exact" else alias, expr],
         )
 
+    @fx_config.patch(use_duck_shape=False)
+    @torch._inductor.config.patch(size_asserts=True)
+    def test_backward_with_aliased_size_after_split_module(self):
+        from torch._dynamo.backends import distributed
+        from torch._guards import detect_fake_mode
+        from torch._inductor.compile_fx import compile_fx
+        from torch.fx.passes.split_module import split_module
+
+        def backend(gm, inputs):
+            # Split before sin so the second partition gets a lifted size
+            # alias for the reshape, independent of DDP bucket boundaries.
+            split = split_module(gm, gm, lambda n: int(n.target in ("sin", "sum")))
+            self.assertEqual(len(split.meta["partition_names"]), 2)
+            distributed.propagate_dynamo_source(gm, split)
+            distributed.propagate_metadata(gm, split)
+            fake_mode = detect_fake_mode(inputs) or FakeTensorMode()
+            compiler = distributed.SubmodCompiler(split, compile_fx, fake_mode)
+            with torch._dynamo.utils._disable_saved_tensors_hooks_during_tracing():
+                compiler.run(*inputs)
+            split.recompile()
+            return split
+
+        def fn(a, b, top):
+            x = a + b
+            y = x.unsqueeze(1).expand(-1, top.shape[0] // b.shape[0], -1)
+            return y.reshape(-1, 80).sin().sum()
+
+        compiled = torch.compile(fn, backend=backend, fullgraph=True, dynamic=True)
+        a, b = (torch.rand(10, 80, requires_grad=True) for _ in range(2))
+        compare_equal_outs_and_grads(self, fn, compiled, (a, b, torch.rand(43)))
+
     @fx_config.patch(translation_validation=False)
     def test_partitioner_saves_unreplaced_input_symbols_for_bw(self):
         shape_env = ShapeEnv(should_record_events=False)
