@@ -354,7 +354,7 @@ def enable_aot_logging() -> Iterator[None]:
 # _inductor_triton_kernel_to_post_grad_node_info's Debug Context
 _inductor_post_to_pre_grad_nodes: dict[str, dict[str, list[str]]] = {}
 _inductor_triton_kernel_to_post_grad_node_info: dict[str, list[str]] = {}
-_pre_grad_graph_id: int | None = None
+_pre_grad_graph_id: int | None = None  # NodeSource.graph_uid of the pre-grad graph
 _inductor_pre_grad_node_stack_trace: dict[str, str] = {}
 _inductor_kernel_stack_trace: dict[str, list[str]] = {}
 _inductor_kernel_module_fqn: dict[str, list[str]] = {}
@@ -1056,23 +1056,22 @@ def create_mapping_pre_post_grad_nodes(
             for node in node_array:
                 if not check_format(node):
                     return empty_return
-                # graph_id is id() of the source graph, so a graph freed before
-                # the pre-grad graph was allocated can share its id. Such graphs
-                # only appear as ancestors of pre-grad nodes, so once a path has
-                # reached the pre-grad graph, stop at the first other graph.
-                stack = [(node, False)]
+                # Check the current node first
+                if node.get("graph_uid") == pre_grad_graph_id:
+                    pre_to_post[node["name"]].add(outer_key)
+                    post_to_pre[outer_key].add(node["name"])
+
+                # Check nested from_node array recursively, add node with the right graph_uid to the map
+                stack = [(n, outer_key) for n in node.get("from_node", [])]
                 while stack:
-                    current_node, below_pre_grad = stack.pop()
+                    current_node, parent_key = stack.pop()
                     if not check_format(current_node):
                         return empty_return
-                    if current_node.get("graph_id") == pre_grad_graph_id:
-                        pre_to_post[current_node["name"]].add(outer_key)
-                        post_to_pre[outer_key].add(current_node["name"])
-                        below_pre_grad = True
-                    elif below_pre_grad:
-                        continue
+                    if current_node.get("graph_uid") == pre_grad_graph_id:
+                        pre_to_post[current_node["name"]].add(parent_key)
+                        post_to_pre[parent_key].add(current_node["name"])
                     stack.extend(
-                        (n, below_pre_grad) for n in current_node.get("from_node", [])
+                        (n, parent_key) for n in current_node.get("from_node", [])
                     )
 
         def convert_sets_to_lists(d: dict[str, Any]) -> None:

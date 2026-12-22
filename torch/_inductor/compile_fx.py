@@ -3250,7 +3250,8 @@ def run_pre_grad_passes(
             colored=True,
         ),
     )
-    torch._inductor.debug._pre_grad_graph_id = id(model_.graph)
+    graph_uid = torch.fx.traceback._graph_uid(model_.graph)
+    torch._inductor.debug._pre_grad_graph_id = graph_uid
 
     if config.effective_provenance_tracking_level() == 1:
         for node in model_.graph.nodes:
