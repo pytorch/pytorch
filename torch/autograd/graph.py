@@ -337,15 +337,20 @@ def get_saved_tensors(
     """
     if isinstance(outputs, (torch.Tensor, GradientEdge)):
         outputs = (outputs,)
+    outputs = cast(Sequence[torch.Tensor | GradientEdge], outputs)
     roots = [o.node if isinstance(o, GradientEdge) else o.grad_fn for o in outputs]
 
     prefix = "_raw_saved_"
     attrs: dict[type, list[str]] = {}
     result = []
     for graph_node in _iter_graph(roots):
+        nodes = [graph_node]
         # An in-place operation on a view is recorded as a CopySlices node that
         # wraps the node of the operation, which is not part of next_functions.
-        for node in (graph_node, getattr(graph_node, "_wrapped_node", None)):
+        wrapped_node = getattr(graph_node, "_wrapped_node", None)
+        if wrapped_node is not None:
+            nodes.append(wrapped_node)
+        for node in nodes:
             node_type = type(node)
             if node_type not in attrs:
                 attrs[node_type] = [a for a in dir(node_type) if a.startswith(prefix)]
