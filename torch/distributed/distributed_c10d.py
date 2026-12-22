@@ -6704,7 +6704,8 @@ def _local_sync_group_name(ranks: Sequence[int]) -> GroupName:
     key = tuple(ranks)
     count = _world._local_sync_group_counts.get(key, 0)
     _world._local_sync_group_counts[key] = count + 1
-    unique_str = "_".join([*map(str, ranks), "local", str(count)])
+    rank_join: str = "_".join(map(str, ranks))
+    unique_str = "_".join([rank_join, "local", str(count)])
     name = hashlib.sha1(bytes(unique_str, "utf-8"), usedforsecurity=False)
     return GroupName(name.hexdigest())
 
