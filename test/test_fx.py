@@ -80,6 +80,7 @@ from fx.test_subgraph_rewriter import TestSubgraphRewriter  # noqa: F401
 from torch.fx._compatibility import _BACK_COMPAT_OBJECTS, _MARKED_WITH_COMPATIBILITY
 from torch.fx._symbolic_trace import PHBase, PHWithMeta
 
+from torch.fx.experimental.proxy_tensor import PythonKeyTracer
 from torch.fx.proxy import TraceError
 from torch.testing._internal.common_cuda import blas_library_context
 from torch.testing._internal.common_utils import (
@@ -1789,6 +1790,47 @@ class TestFX(JitTestCase):
         traced = symbolic_trace(ct)
         traced.graph.lint()
         traced(torch.rand(4, 4))
+
+    def test_create_arg_lowering(self):
+        Pair = namedtuple("Pair", ["x", "y"])
+
+        def check(tracer_cls):
+            seen = []
+
+            class RecordingTracer(tracer_cls):
+                def create_arg(self, a):
+                    seen.append(type(a))
+                    return super().create_arg(a)
+
+            tracer = RecordingTracer()
+            tracer.root = torch.nn.Linear(2, 2)
+            tracer.graph = Graph(tracer_cls=RecordingTracer)
+            tracer.tensor_attrs = {}
+            proxy = tracer.create_proxy("placeholder", "x", (), {})
+            node = proxy.node
+
+            constants = (1, 2.0, True, "s", None, ..., torch.float32, torch.strided, torch.ops.aten.add.Tensor)
+            for constant in constants:
+                self.assertIs(tracer.create_arg(constant), constant)
+            self.assertIs(tracer.create_arg(proxy), node)
+
+            # An override still sees every element of a container.
+            seen.clear()
+            self.assertEqual(tracer.create_arg((proxy, [1, {"k": proxy}])), (node, [1, {"k": node}]))
+            self.assertEqual(seen, [tuple, Proxy, list, int, dict, Proxy])
+
+            # Types with their own lowering still get it, also inside a container.
+            param, const, pair = tracer.create_arg([tracer.root.weight, torch.ones(2), Pair(proxy, 1)])
+            self.assertEqual((param.op, param.target), ("get_attr", "weight"))
+            self.assertEqual((const.op, const.target), ("get_attr", "_tensor_constant0"))
+            self.assertEqual((pair.op, pair.target, pair.args), ("call_function", Pair, (node, 1)))
+
+            with self.assertRaisesRegex(RuntimeError, "cannot contain a Node"):
+                tracer.create_arg({(proxy,): 1})
+
+        for tracer_cls in (Tracer, PythonKeyTracer):
+            with self.subTest(tracer_cls=tracer_cls):
+                check(tracer_cls)
 
     def test_pickle_graphmodule(self):
         class Nested(torch.nn.Module):
