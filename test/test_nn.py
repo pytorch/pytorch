@@ -8105,7 +8105,7 @@ class TestNNDeviceType(NNTestCase):
     @dtypes(torch.float16, torch.bfloat16)
     @parametrize_test("op", ["layer_norm", "rms_norm"])
     def test_layer_norm_gamma_beta_backward_huge_M_cancellation(self, device, dtype, op):
-        # Two 32-row tiles contribute ~3.6e5 each to weight.grad[0] with opposite signs,
+        # Two 32-row blocks contribute ~3.6e5 each to weight.grad[0] with opposite signs,
         # leaving a small exact total. Partial sums rounded to dtype overflow fp16 (inf - inf)
         # and swallow the remainder in bf16; fp32 accumulation must recover it.
         M, N = 131072, 128
@@ -8122,7 +8122,7 @@ class TestNNDeviceType(NNTestCase):
         for dev, dt in ((device, dtype), ("cpu", torch.float64)):
             w = weight.to(dev, dt, copy=True).requires_grad_(True)
             b = bias.to(dev, dt, copy=True).requires_grad_(True) if bias is not None else None
-            # Keep rms_norm on the ATen kernels when a Python-native override is installed.
+            # Keep rms_norm on the ATen kernels when a Python-native override is installed (CUDA only).
             with torch.backends.python_native.operations_disabled("_fused_rms_norm", "_fused_rms_norm_backward"):
                 if op == "layer_norm":
                     out = torch.nn.functional.layer_norm(x.to(dev, dt), [N], w, b, 1e-5)
@@ -8134,6 +8134,31 @@ class TestNNDeviceType(NNTestCase):
         self.assertEqual(dgamma.cpu().double(), dgamma_ref, atol=1, rtol=1e-2)
         if dbeta_ref is not None:
             self.assertEqual(dbeta.cpu().double(), dbeta_ref, atol=1, rtol=1e-2)
+
+    @onlyCPU
+    @dtypes(torch.float16, torch.bfloat16)
+    def test_layer_norm_gamma_beta_backward_mixed_dtype_cancellation(self, device, dtype):
+        # fp32 weight and bias with a reduced precision input, as under CPU autocast.
+        # N is not a multiple of any vector width, so the last columns use the tail path.
+        M, N = 128, 130
+        x = torch.zeros(M, N, dtype=dtype, device=device)
+        x[:, 0] = 1
+        x[:, -1] = 1
+        grad_out = torch.zeros(M, N, dtype=dtype, device=device)
+        grad_out[:32] = 1000
+        grad_out[32:64] = -1000
+        grad_out[0] = 1008
+
+        grads = []
+        for input_dtype, param_dtype in ((dtype, torch.float32), (torch.float64, torch.float64)):
+            weight = torch.ones(N, dtype=param_dtype, device=device, requires_grad=True)
+            bias = torch.zeros(N, dtype=param_dtype, device=device, requires_grad=True)
+            out = torch.nn.functional.layer_norm(x.to(input_dtype), [N], weight, bias, 1e-5)
+            out.backward(grad_out.to(input_dtype))
+            grads.append((weight.grad.double(), bias.grad.double()))
+        (dgamma, dbeta), (dgamma_ref, dbeta_ref) = grads
+        self.assertEqual(dgamma, dgamma_ref, atol=1, rtol=1e-2)
+        self.assertEqual(dbeta, dbeta_ref, atol=1, rtol=1e-2)
 
     @onlyAccelerator
     def test_layer_norm_backward_undefined_gamma(self, device):
