@@ -2468,11 +2468,38 @@ else:
     @config.patch(fx_graph_cache=False)
     @parametrize("op", list(_TENSOR_TENSOR_OPS))
     @parametrize("shapes", list(_BROADCAST_SHAPES))
-    def test_pointwise_lowering_broadcasts(self, device, op, shapes):
+    def test_pointwise_lowering_broadcasts_symints(self, device, op, shapes):
         def make_inputs(n):
             return [torch.randn(s, device=device) for s in _BROADCAST_SHAPES[shapes](n)]
 
-        self._check_symint_lowering(_TENSOR_TENSOR_OPS[op], make_inputs)
+        calls = self._check_symint_lowering(_TENSOR_TENSOR_OPS[op], make_inputs)
+        symint_shapes = [args[5] for _, args in calls if len(args) > 5 and args[5]]
+        self.assertTrue(symint_shapes)
+        for input_shapes, output_shape in symint_shapes:
+            for shape in (*input_shapes, output_shape):
+                self.assertFalse(any(isinstance(s, sympy.Basic) for s in shape))
+            self.assertTrue(any(isinstance(s, torch.SymInt) for s in output_shape))
+
+    @config.patch(fx_graph_cache=False)
+    def test_nested_pointwise_lowering_ignores_symint_shapes(self, device):
+        lowerings = torch._inductor.lowering.lowerings
+        target = torch.ops.aten.add.Tensor
+        add = lowerings[target]
+        slice_ = lowerings[torch.ops.aten.slice.Tensor]
+        nested_sizes = []
+
+        def nested_add(x, y):
+            out = add(slice_(x, 1, 0, 1), slice_(y, 1, 0, 1))
+            nested_sizes.append(out.get_size())
+            return add(x, y)
+
+        x, y = torch.randn(7, 3, device=device), torch.randn(1, 3, device=device)
+        with unittest.mock.patch.dict(lowerings, {target: nested_add}):
+            out = torch.compile(torch.add, dynamic=True)(x, y)
+        self.assertEqual(out, x + y)
+        self.assertTrue(nested_sizes)
+        for size in nested_sizes:
+            self.assertEqual(size[1], 1)
 
     @onlyCPU
     def test_arithmetic_constant_folding(self, device):
