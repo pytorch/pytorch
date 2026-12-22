@@ -450,6 +450,7 @@ class Tracer(TracerBase):
 
             The value ``a`` converted into the appropriate ``Argument``
         """
+        # The checks below don't apply to these types; see _create_arg_common.
         handler = _create_arg_common.get(type(a))
         if handler is not None:
             return handler(self, a)
