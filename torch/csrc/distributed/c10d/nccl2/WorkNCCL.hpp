@@ -227,11 +227,7 @@ class WorkNCCLQueue {
 
   WorkNCCL::WorkStatus garbageCollect();
   // Finalize function can only be called from the main thread
-  WorkNCCL::WorkStatus finalize(
-      std::vector<at::Tensor>* unfinishedInputs = nullptr);
-  static void pinInputs(std::vector<at::Tensor> inputs);
-  void pinPendingInputs();
-  bool waitForPendingWork(std::chrono::milliseconds timeout);
+  WorkNCCL::WorkStatus finalize();
   // Cancels the queued work that has not completed; finalize() dequeues it.
   void cancelPending();
   void enqueueWork(

@@ -785,56 +785,13 @@ class TokenSwitchNCCL(TokenSwitch):
     The dispatch output layout is chosen per routing via
     :meth:`create_routing`'s ``layout`` argument.
     All dispatch output buffers must have at least ``max_recv_tokens_per_rank``
-    rows, even when the actual receive count is smaller. ``num_experts``,
-    ``max_dispatch_tokens_per_rank``, ``max_recv_tokens_per_rank``, and
-    ``max_token_bytes`` must lie in ``(0, UINT_MAX]``, ``num_experts`` must be
-    divisible by the process group world size with
-    ``ncclTeamLsa(comm).nRanks * (num_experts // world_size)`` a multiple of 4
-    (for example, 4 experts per rank), and dispatch/combine token rows and
-    storage pointers must be 16-byte aligned.
+    rows, even when the actual receive count is smaller.
 
-    Callers must serialize conflicting host access to mutable routing state.
-    ``ht_flow`` selects the NCCL EP high-throughput transport flow
-    (``"auto"``, ``"push_pull"``, or ``"pull_push"``).
-    Native operations use the caller's current CUDA stream. Routing creation,
-    updates, dispatch, combine and their backward passes share staging buffers
-    across all routing handles in a group. Use one stream per group, or
-    explicitly order operations when switching streams. Receive-count reads
-    and graph replays must also be ordered with all other group work. Reading
-    a receive count waits for its device result.
-
-    When constructing a switch on a nonblocking NCCL process group, serialize
-    creation with other submissions on the process group. Finish any CUDA Graph
-    replays that use its communicator before destroying those graphs and
-    constructing the switch.
-
-    NCCL EP failures are fail-stop. If creation, an EP operation, :meth:`close`
-    or teardown fails, for example on a timeout, a lost peer, a native error or
-    a communicator borrow that does not drain, this rank raises
-    :class:`~torch.distributed.DistBackendError`, or the process group's own
-    error if its communicator had already failed, and refuses further NCCL EP
-    use on the process group's current communicator. Reconfigure or recreate
-    the process group to continue. Ranks already blocked in NCCL or NCCL EP
-    calls are left to the job's failure handling, as for any blocking
-    collective.
-
-    When tensors cross streams, establish explicit producer/consumer stream
-    dependencies and keep their storage alive until all uses finish; before
-    replacing or releasing storage, synchronize back to its allocation stream.
-
-    Keep this switch and its routing handles alive until every CUDA Graph
-    that uses them has finished replaying and been destroyed. :meth:`close`
-    frees a switch's NCCL EP resources. A switch dropped without it keeps them,
-    and on a nonblocking process group also a private NCCL communicator, until
-    :func:`~torch.distributed.destroy_process_group`. If the process group is
-    aborted (for example via ``_abort_process_group()`` or backend abort),
-    reconfigured, or abandoned after a communicator borrow drain timeout, its
-    remaining NCCL EP resources and the tensor storage they reference remain
-    allocated until process exit. Run group and routing creation, explicit
-    close, and :func:`~torch.distributed.destroy_process_group` outside CUDA
-    Graph capture. Serialize :func:`~torch.distributed.destroy_process_group`
-    and ``_abort_process_group()`` with group and routing creation and with
-    explicit close.
+    Routing creation, routing updates, dispatch, combine and backward share
+    mutable state across handles in a group. Serialize conflicting host calls.
+    Native operations use the current CUDA stream. Use one stream per group or
+    order work explicitly across streams, including graph replay and receive-count
+    reads. Callers must also order any host destruction after outstanding work.
     """
 
     def __init__(
@@ -876,14 +833,14 @@ class TokenSwitchNCCL(TokenSwitch):
         self._opaque_group = _NCCLEPObject(self._group)
 
     def close(self) -> None:
-        """Release EP resources before destroying the process group.
+        """Release the switch's ownership of the native group.
 
-        Finish graph replays and tear down captured graphs before closing or
-        destroying the process group. Closing is collective and must be called
-        in the same order on all participating ranks. It waits for eager EP
-        work before releasing shared buffers and invalidating routing handles.
+        Finish all work and release CUDA graphs and routing handles before
+        closing the switch and destroying its process group. Any live routing
+        retains the group until that routing is released.
         """
-        self._group.close()
+        self._opaque_group = None
+        self._group = None
 
     @property
     def max_recv_tokens_per_rank(self) -> int:
@@ -931,8 +888,11 @@ class TokenSwitchNCCL(TokenSwitch):
             raise ValueError(
                 f"layout must be one of {list(self._layout_map)}; got {layout!r}"
             )
+        group = self._opaque_group
+        if group is None:
+            raise RuntimeError("TokenSwitchNCCL is closed")
         handle, counts = _create_routing_op(
-            self._opaque_group,
+            group,
             topk_idx,
             per_expert_token_counts,
             layout,

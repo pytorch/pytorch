@@ -10069,6 +10069,29 @@ for dtype in (torch.int32, torch.int64):
                 out, matmul_with_op(inps[0], inps[1], fn), atol=atol, rtol=rtol
             )
 
+    def test_remove_no_ops_keeps_copy_of_mutated_buffer_view(self):
+        # x * 1 and x + 0 on views of a buffer copy its value before the
+        # in-place update; dropping them would return views of the updated
+        # buffer.
+        class KVCache(torch.nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.cache = torch.nn.Buffer(torch.randn(4, 8))
+
+            def forward(self, x, idx):
+                flat = self.cache.view(-1) * 1
+                row = self.cache[1] + 0
+                self.cache.index_copy_(0, idx, x)
+                return flat, row
+
+        model = KVCache().to(self.device)
+        compiled = torch.compile(copy.deepcopy(model), fullgraph=True)
+        for i in (1, 3, 1):
+            x = torch.randn(1, 8, device=self.device)
+            idx = torch.tensor([i], device=self.device)
+            self.assertEqual(compiled(x, idx), model(x, idx))
+        self.assertEqual(compiled.cache, model.cache)
+
     def test_remove_noop_copy(self):
         def fn(x, y):
             x = x.cos()
@@ -21751,6 +21774,35 @@ def forward(self, arg0_1: "Sym(s77)", arg1_1: "Sym(s27)", arg2_1: "Sym(s53)", ar
         compiled_result = fn(self_tensor, tensor1, tensor2)
         self.assertEqual(eager_result, compiled_result, atol=atol, rtol=rtol)
 
+        # Test value=-1, which should also use one FMA
+        eager_result_neg = torch.addcmul(self_tensor, tensor1, tensor2, value=-1)
+
+        @torch.compile(fullgraph=True)
+        def fn_neg(s, t1, t2):
+            return torch.addcmul(s, t1, t2, value=-1)
+
+        self.assertEqual(
+            eager_result_neg,
+            fn_neg(self_tensor, tensor1, tensor2),
+            atol=atol,
+            rtol=rtol,
+        )
+
+        # The in-place form goes through Dynamo's decomposition, not the
+        # Inductor lowering above.
+        with torch._dynamo.config.patch(enable_dynamo_decompositions=True):
+
+            @torch.compile(fullgraph=True)
+            def fn_neg_inplace(s, t1, t2):
+                return s.addcmul_(t1, t2, value=-1)
+
+            self.assertEqual(
+                eager_result_neg,
+                fn_neg_inplace(self_tensor.clone(), tensor1, tensor2),
+                atol=atol,
+                rtol=rtol,
+            )
+
         # Test value != 1
         eager_result2 = torch.addcmul(self_tensor, tensor1, tensor2, value=2.5)
 
@@ -22975,6 +23027,29 @@ if RUN_CPU:
 
             _, code_vec = run_and_get_cpp_code(opt_f, x_vec)
             FileCheck().check_not(".abs()").run(code_vec)
+
+        # Pallas emits JAX rather than C++ and has an unfused fma override.
+        @xfail_if_pallas
+        def test_addcmul_fma_bitwise_equal(self):
+            from torch._inductor.utils import run_and_get_cpp_code
+            from torch.testing import FileCheck
+
+            torch.manual_seed(0)
+            tensors = [torch.randn(8192) for _ in range(3)]
+            for value in (1.0, -1.0, 2.5, 0.37):
+
+                def fn(s, t1, t2, value=value):
+                    return torch.addcmul(s, t1, t2, value=value)
+
+                out, code = run_and_get_cpp_code(
+                    torch.compile(fn, fullgraph=True), *tensors
+                )
+                self.assertEqual(fn(*tensors), out, atol=0, rtol=0)
+                FileCheck().check_regex(r"(fmadd|std::fma)\(").check_not(
+                    "tmpbuf_out"
+                ).run(code)
+
+        test_addcmul_fma_bitwise_equal._expected_failure_halide = True
 
     copy_tests(CommonTemplate, CpuTests, "cpu")
 

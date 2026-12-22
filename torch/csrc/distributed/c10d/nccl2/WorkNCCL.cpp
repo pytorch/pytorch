@@ -93,28 +93,6 @@ struct WorkNCCL::Events {
   std::unique_ptr<at::cuda::CUDAEvent> end;
 };
 
-bool WorkNCCLQueue::waitForPendingWork(std::chrono::milliseconds timeout) {
-  std::vector<std::shared_ptr<WorkNCCL::Events>> tails;
-  {
-    std::lock_guard<std::mutex> lock(work_queues_mutex_);
-    for (const auto& [_, queue] : stream_work_queues_) {
-      if (!queue.empty()) {
-        tails.push_back(queue.back().state->events);
-      }
-    }
-  }
-  const auto deadline = std::chrono::steady_clock::now() + timeout;
-  for (const auto& tail : tails) {
-    while (!tail->end->query()) {
-      if (std::chrono::steady_clock::now() >= deadline) {
-        return false;
-      }
-      std::this_thread::sleep_for(std::chrono::milliseconds(1));
-    }
-  }
-  return true;
-}
-
 WorkNCCL::InputTensorShelf::InputTensorShelf(std::vector<at::Tensor> tensors)
     : tensors(std::move(tensors)) {}
 
@@ -142,7 +120,7 @@ WorkNCCL::State::State(
     cudaStream_t stream,
     std::chrono::milliseconds timeout)
     : comm(comm),
-      reconfigureUuid(comm->reconfigure_uuid_.load(std::memory_order_acquire)),
+      reconfigureUuid(comm->reconfigure_uuid_),
       blockingWait(comm->blocking_wait_),
       stream(
           at::cuda::getStreamFromExternal(stream, comm->getDevice().index())),
