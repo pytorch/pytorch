@@ -806,7 +806,7 @@ def getitem_on_dict_manager(
     )
 
 
-def match_on_id_for_tensor(guard: Guard) -> bool:
+def match_on_id_for_tensor(guard: Guard, builder: GuardBuilder) -> bool:
     source = guard.originating_source
     # For numpy tensors, always use TENSOR_MATCH because __from_numpy leads
     # to a new tensor every time and therefore id differs.
@@ -816,10 +816,16 @@ def match_on_id_for_tensor(guard: Guard) -> bool:
     if guard.is_specialized_nn_module():
         return True
 
-    # Tensors that take part in a dict key lookup (the key itself, or a member
-    # of a tuple, dataclass or tensor subclass key) are looked up by identity,
-    # so they need an identity guard. The .grad of a tensor key is not part of
-    # the lookup and is a new tensor on every training step.
+    # Tensors reached through a dict key generally need ID_MATCH:
+    # - A direct tensor key or a member of a tuple/dataclass/namedtuple key
+    #   takes part in the key's hash and equality by identity.
+    # - For a DTensor key, the outer DTensor hashes by identity and
+    #   _local_tensor plays no part in the lookup, but builder.py skips
+    #   TENSOR_MATCH/ID_MATCH on the outer DTensor and only guards
+    #   _local_tensor, so _local_tensor keeps ID_MATCH as a stand-in.
+    # A tensor's .grad is not part of its hash and is replaced on every
+    # training step, so exempt GradSource and AttrSource("grad") on a Tensor
+    # (but not a non-Tensor attribute named "grad", such as a dataclass field).
     if not source.is_dict_key():
         return False
     current: Source = source
@@ -827,7 +833,9 @@ def match_on_id_for_tensor(guard: Guard) -> bool:
         current, ConstDictKeySource
     ):
         if isinstance(current, GradSource) or (
-            isinstance(current, AttrSource) and current.member == "grad"
+            isinstance(current, AttrSource)
+            and current.member == "grad"
+            and isinstance(builder.get(current.base), torch.Tensor)
         ):
             return False
         current = current.base
@@ -3472,7 +3480,7 @@ class GuardBuilder(GuardBuilderBase):
             return
         # For tensors that are part of the Dynamo extracted Fx graph module, an
         # ID_MATCH suffices.
-        if match_on_id_for_tensor(guard):
+        if match_on_id_for_tensor(guard, self):
             self.ID_MATCH(guard)
         else:
             if isinstance(value, TensorWeakRef):
