@@ -5,7 +5,7 @@
 
 namespace at::vec {
 inline namespace CPU_CAPABILITY {
-#if defined(__aarch64__)
+#if defined(__aarch64__) || defined(_M_ARM64)
 
 // Define these specializations to match c10::convert, as defined in TypeCast.h,
 // which narrows float -> uint8_t via int64_t for CPU/CUDA consistency (see
@@ -388,6 +388,16 @@ inline uint8x16_t convert_float_to_uint8(const VectorizedN<float, src_n>& src) {
   // zero, so only the low half of the result carries bytes.
   const auto low_bytes =
       [](int64x2_t a, int64x2_t b, int64x2_t c, int64x2_t d) {
+#if defined(_M_ARM64) && !defined(__clang__)
+        uint8x16x4_t table;
+        table.val[0] = vreinterpretq_u8_s64(a);
+        table.val[1] = vreinterpretq_u8_s64(b);
+        table.val[2] = vreinterpretq_u8_s64(c);
+        table.val[3] = vreinterpretq_u8_s64(d);
+        const uint8_t low_byte_of_each_i64[] = {
+            0, 8, 16, 24, 32, 40, 48, 56, 64, 72, 80, 88, 96, 104, 112, 120};
+        return vqtbl4q_u8(table, vld1q_u8(low_byte_of_each_i64));
+#else
         const uint8x16x4_t table = {
             vreinterpretq_u8_s64(a),
             vreinterpretq_u8_s64(b),
@@ -396,6 +406,7 @@ inline uint8x16_t convert_float_to_uint8(const VectorizedN<float, src_n>& src) {
         const uint8x16_t low_byte_of_each_i64 = {
             0, 8, 16, 24, 32, 40, 48, 56, 64, 72, 80, 88, 96, 104, 112, 120};
         return vqtbl4q_u8(table, low_byte_of_each_i64);
+#endif
       };
 
   // Lanes past the source are zeroed, matching the VectorizedN::loadu(buf,
@@ -533,6 +544,6 @@ struct VecConvert<Half, 1, float, 2> {
 
 #endif // !defined(C10_MOBILE)
 #endif // !defined(CPU_CAPABILITY_SVE256)
-#endif // defined(__aarch64__)
+#endif // defined(__aarch64__) || defined(_M_ARM64)
 } // namespace CPU_CAPABILITY
 } // namespace at::vec
