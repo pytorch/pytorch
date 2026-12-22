@@ -139,7 +139,8 @@ class FunctionCtx:
         Note that if intermediary tensors, tensors that are neither inputs
         nor outputs of :func:`forward`, are saved for backward, autograd does not
         know how they depend on the inputs. Double backward through such a tensor
-        raises an error.
+        raises an error, except under :mod:`torch.func` transforms, where its
+        contribution is silently ignored.
         Custom Functions that do not support double backward should decorate their
         :func:`backward` method with ``@once_differentiable`` so that performing
         double backward raises an error. If you'd like to support double backward,

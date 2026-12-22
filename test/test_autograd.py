@@ -10712,6 +10712,9 @@ Done""",
         with self.assertRaisesRegex(RuntimeError, msg):
             gx.sum().backward()
 
+        # Reading the saved tensor outside of backward is not affected.
+        self.assertFalse(Square.apply(x).grad_fn.saved_tensors[0].requires_grad)
+
     def test_custom_function_double_backward_saved_intermediate_allowed(self):
         class Fn(Function):
             @staticmethod

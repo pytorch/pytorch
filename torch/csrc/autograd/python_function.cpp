@@ -118,11 +118,12 @@ static bool are_functorch_transforms_active() {
 // forward runs with grad mode disabled, so a tensor that is computed in forward
 // and saved for backward, but is not an output, has no history: autograd does
 // not know how it depends on the inputs. If backward is itself differentiated,
-// that contribution would be silently dropped. So when such a tensor is
-// unpacked while a double backward graph is being recorded, we return an alias
-// whose grad_fn raises. The edges of that grad_fn are the ones of the custom
-// Function, so it only runs when the derivative with respect to something the
-// inputs depend on is requested.
+// that contribution would be silently dropped. So when backward unpacks such a
+// tensor with grad mode enabled, we return an alias whose grad_fn raises. The
+// edges of that grad_fn are the ones of the custom Function, so it only runs
+// when the derivative with respect to something the inputs depend on is
+// requested. Reading saved_tensors outside of backward returns the tensor as it
+// was saved.
 //
 // This is not done under functorch transforms. The grad_fn would belong to the
 // current level only, and outer levels would not see it.
@@ -167,8 +168,8 @@ static PyObject* unpack_saved_variables(
   // because we will never hit this line of code if the buffers are freed--
   // and in any case saved_for will be non-NULL.)
   TORCH_INTERNAL_ASSERT(saved_for);
-  const bool guard_intermediates =
-      GradMode::is_enabled() && !are_functorch_transforms_active();
+  const bool guard_intermediates = GradMode::is_enabled() &&
+      get_current_node() == saved_for && !are_functorch_transforms_active();
   for (const auto i : c10::irange(num_saved)) {
     auto unpacked_var = saved_variables[i].unpack(saved_for);
     if (guard_intermediates && self->is_saved_intermediate[i] &&
