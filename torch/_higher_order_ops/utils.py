@@ -1,7 +1,7 @@
 # mypy: allow-untyped-defs
+import bisect
 import contextlib
 import functools
-import weakref
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from contextlib import AbstractContextManager, contextmanager, ExitStack, nullcontext
 from dataclasses import dataclass
@@ -685,22 +685,22 @@ def unique_graph_id(proxy_mode, prefix):
     return unique_graph_name_with_root(proxy_mode.tracer.root, prefix)
 
 
-_GRAPH_NAME_COUNTERS: weakref.WeakKeyDictionary[torch.nn.Module, dict[str, int]] = (
-    weakref.WeakKeyDictionary()
-)
-
-
 def unique_graph_name_with_root(
-    root: torch.fx.GraphModule, prefix: str
+    root: torch.nn.Module, prefix: str
 ) -> tuple[int, str]:
-    try:
-        counters = _GRAPH_NAME_COUNTERS.setdefault(root, {})
-    except TypeError:
-        counters = {}
-    i = counters.get(prefix, 0)
-    while hasattr(root, f"{prefix}_{i}"):
-        i += 1
-    counters[prefix] = i + 1
+    """Returns a free index and name, not necessarily the smallest if there are gaps.
+
+    The name is not reserved: register it on root before asking for another one.
+    """
+    hi = 1
+    while hasattr(root, f"{prefix}_{hi}"):
+        hi *= 2
+    i = bisect.bisect_left(
+        range(hi),
+        True,
+        lo=hi // 2,
+        key=lambda idx: not hasattr(root, f"{prefix}_{idx}"),
+    )
     return i, f"{prefix}_{i}"
 
 

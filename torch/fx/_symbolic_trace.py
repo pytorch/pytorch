@@ -54,16 +54,21 @@ _module_getattr_stack: list[Callable[..., Any]] = []
 
 @functools.wraps(_orig_module_getattr)
 def _module_getattr_dispatcher(mod: torch.nn.Module, attr: str) -> Any:
-    if _module_getattr_stack:
-        return _module_getattr_stack[-1](mod, attr)
-    return _orig_module_getattr(mod, attr)
+    # One subscript, so another thread cannot empty the stack between check and use.
+    try:
+        fn = _module_getattr_stack[-1]
+    except IndexError:
+        fn = _orig_module_getattr
+    return fn(mod, attr)
 
 
 @functools.wraps(_orig_module_call)
 def _module_call_dispatcher(mod: torch.nn.Module, *args: Any, **kwargs: Any) -> Any:
-    if _module_call_stack:
-        return _module_call_stack[-1](mod, *args, **kwargs)
-    return _orig_module_call(mod, *args, **kwargs)
+    try:
+        fn = _module_call_stack[-1]
+    except IndexError:
+        fn = _orig_module_call
+    return fn(mod, *args, **kwargs)
 
 
 _proxyable_classes: dict[type, None] = {}
@@ -1263,13 +1268,11 @@ class _PatchedModuleMethod:
         self.stack.append(self.new_fn)
 
     def revert(self) -> None:
-        if self.stack and self.stack[-1] is self.new_fn:
-            self.stack.pop()
-        else:
-            for idx in range(len(self.stack) - 1, -1, -1):
-                if self.stack[idx] is self.new_fn:
-                    self.stack.pop(idx)
-                    break
+        if not self.stack or self.stack[-1] is not self.new_fn:
+            raise AssertionError(
+                f"out-of-order revert of the torch.nn.Module.{self.fn_name} patch"
+            )
+        self.stack.pop()
         if self.orig_fn is not None:
             setattr(torch.nn.Module, self.fn_name, self.orig_fn)
             self.orig_fn = None
@@ -1384,10 +1387,12 @@ def _new_patcher() -> Iterator[_Patcher]:
         yield CURRENT_PATCHER
     finally:
         # Clear all the patches made by when using current patcher.
-        if CURRENT_PATCHER is None:
-            raise AssertionError("CURRENT_PATCHER is None in finally block")
-        CURRENT_PATCHER.revert_all_patches()
-        CURRENT_PATCHER = prior_patcher
+        try:
+            if CURRENT_PATCHER is None:
+                raise AssertionError("CURRENT_PATCHER is None in finally block")
+            CURRENT_PATCHER.revert_all_patches()
+        finally:
+            CURRENT_PATCHER = prior_patcher
 
 
 @contextlib.contextmanager

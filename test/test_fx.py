@@ -2621,6 +2621,56 @@ assert torch.equal(gm(torch.ones(2)), torch.full((2,), 4.0))
         self.assertIs(torch.nn.Module.__getattr__, _orig_module_getattr)
         self.assertIs(torch.nn.Module.__call__, _orig_module_call)
 
+    def test_module_dispatchers_fall_back_to_originals_on_empty_stack(self):
+        from torch.fx._symbolic_trace import (
+            _module_call_dispatcher,
+            _module_call_stack,
+            _module_getattr_dispatcher,
+            _module_getattr_stack,
+        )
+
+        self.assertEqual(_module_getattr_stack, [])
+        self.assertEqual(_module_call_stack, [])
+        mod = torch.nn.Linear(2, 2)
+        x = torch.randn(2)
+        self.assertIs(_module_getattr_dispatcher(mod, "weight"), mod.weight)
+        self.assertEqual(_module_call_dispatcher(mod, x), mod(x))
+        with self.assertRaisesRegex(AttributeError, "missing") as cm:
+            _module_getattr_dispatcher(mod, "missing")
+        self.assertIsNone(cm.exception.__context__)
+
+    def test_patched_module_method_out_of_order_revert_raises(self):
+        from torch.fx._symbolic_trace import (
+            _module_call_dispatcher,
+            _module_call_stack,
+            _orig_module_call,
+            _PatchedModuleMethod,
+        )
+
+        def make_patch():
+            def wrapper(mod, *args, **kwargs):
+                return _orig_module_call(mod, *args, **kwargs)
+
+            return _PatchedModuleMethod(
+                "__call__", _module_call_dispatcher, _module_call_stack, wrapper
+            )
+
+        outer, inner = make_patch(), make_patch()
+        outer.patch()
+        try:
+            inner.patch()
+            try:
+                with self.assertRaisesRegex(AssertionError, "out-of-order"):
+                    outer.revert()
+                self.assertEqual(_module_call_stack, [outer.new_fn, inner.new_fn])
+                self.assertIs(torch.nn.Module.__call__, _module_call_dispatcher)
+            finally:
+                inner.revert()
+        finally:
+            outer.revert()
+        self.assertEqual(_module_call_stack, [])
+        self.assertIs(torch.nn.Module.__call__, _orig_module_call)
+
     def _builtin_patch(self, patcher):
         # What torch.fx.wrap("len") makes: a patch deleted, not restored, on revert.
         frame_dict = {"__builtins__": builtins}

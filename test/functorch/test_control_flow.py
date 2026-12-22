@@ -14933,27 +14933,27 @@ class TestControlFlowAndRNGCUDA(TestCase):
 class TestUniqueGraphName(TestCase):
     hw_classification = HardwareClassification.GENERIC
 
-    def test_unique_graph_name_with_root_counter_and_collision(self):
+    def test_unique_graph_name_with_root_and_collision(self):
         from torch._higher_order_ops.utils import unique_graph_name_with_root
 
         root = torch.fx.GraphModule(torch.nn.Module(), torch.fx.Graph())
-        self.assertEqual(
-            unique_graph_name_with_root(root, "scan_body"),
-            (0, "scan_body_0"),
-        )
-        self.assertEqual(
-            unique_graph_name_with_root(root, "scan_body"),
-            (1, "scan_body_1"),
-        )
+        for i in range(6):
+            expected = (i, f"scan_body_{i}")
+            self.assertEqual(unique_graph_name_with_root(root, "scan_body"), expected)
+            # Nothing is reserved until the name is registered.
+            self.assertEqual(unique_graph_name_with_root(root, "scan_body"), expected)
+            root.register_module(expected[1], torch.nn.Module())
 
-        root.register_module(
-            "scan_body_2", torch.fx.GraphModule(torch.nn.Module(), torch.fx.Graph())
-        )
-        self.assertEqual(
-            unique_graph_name_with_root(root, "scan_body"),
-            (3, "scan_body_3"),
-        )
-        self.assertEqual(unique_graph_name_with_root(root, "other"), (0, "other_0"))
+        for prefix, taken, free in (
+            ("a", (1,), 2),
+            ("b", (0, 1, 3), 2),
+            ("c", (0, 1, 2), 3),
+        ):
+            for i in taken:
+                root.register_module(f"{prefix}_{i}", torch.nn.Module())
+            self.assertEqual(
+                unique_graph_name_with_root(root, prefix), (free, f"{prefix}_{free}")
+            )
 
     @torch._dynamo.disable
     def test_make_fx_many_scan_ops(self):
