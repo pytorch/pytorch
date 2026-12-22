@@ -65,8 +65,6 @@ def resolve_flex_gemm_backend(
     backend = kernel_options.get("backend", "TRITON")
     if backend != "AUTO":
         return backend
-    if body_gemm_op is torch.ops.aten._scaled_mm_v2.default:
-        return "QUACK"
     spec = FLEX_GEMM_OP_SPECS.get(body_gemm_op)
     mat1 = (
         args[spec.mat1_index]
@@ -80,6 +78,10 @@ def resolve_flex_gemm_backend(
         if hasattr(mat1, "get_device_or_error")
         else None
     )
+    if body_gemm_op is torch.ops.aten._scaled_mm_v2.default:
+        if device is not None and device.type == "xpu":
+            return "TRITON"
+        return "QUACK"
     if (
         device is None
         or _is_windows()
@@ -446,12 +448,18 @@ def validate_scaled_mm(
             "BlockWise1x16 NVFP4 recipes, with optional NVFP4 TensorWise global scales"
         )
     format_name, swizzles, data_dtype, scale_dtype = contract
+    is_xpu = isinstance(mat_a, torch.Tensor) and mat_a.device.type == "xpu"
+    valid_swizzles = ((), (_NO_SWIZZLE,) * len(recipe)) if is_xpu else (swizzles,)
     if (
-        tuple(swizzle_a) != swizzles
-        or tuple(swizzle_b) != swizzles
+        tuple(swizzle_a) not in valid_swizzles
+        or tuple(swizzle_b) not in valid_swizzles
         or len(scale_a) != len(recipe)
         or len(scale_b) != len(recipe)
     ):
+        if is_xpu:
+            raise NotImplementedError(
+                "FlexGEMM scaled-mm on XPU requires NO_SWIZZLE (or omitted) scales"
+            )
         raise NotImplementedError(
             "FlexGEMM scaled-mm requires one SWIZZLE_32_4_4 block scale per operand "
             "and optional unswizzled NVFP4 TensorWise scales"
@@ -485,13 +493,19 @@ def flex_gemm_scaled_mm(
     kernel_options: dict[str, Any],
 ) -> Any:
     """Normalize the public scaled-mm call without allowing an unfused fallback."""
-    if kernel_options.get("backend", "TRITON") not in ("AUTO", "QUACK"):
-        raise NotImplementedError("FlexGEMM F.scaled_mm requires backend='QUACK'")
     if len(gemm_args) != 4:
         raise RuntimeError(
             "FlexGEMM F.scaled_mm expects gemm_args=(mat_a, mat_b, scale_a, scale_b)"
         )
     mat_a, mat_b, scale_a_arg, scale_b_arg = gemm_args
+    is_xpu = isinstance(mat_a, torch.Tensor) and mat_a.device.type == "xpu"
+    allowed_backends = ("AUTO", "TRITON") if is_xpu else ("AUTO", "QUACK")
+    if kernel_options.get("backend", "TRITON") not in allowed_backends:
+        if is_xpu:
+            raise NotImplementedError(
+                "FlexGEMM F.scaled_mm on XPU requires backend='TRITON' or 'AUTO'"
+            )
+        raise NotImplementedError("FlexGEMM F.scaled_mm requires backend='QUACK'")
     scale_a = scaled_mm_arg_list(scale_a_arg, "scale_a")
     scale_b = scaled_mm_arg_list(scale_b_arg, "scale_b")
     options = dict(gemm_kwargs)

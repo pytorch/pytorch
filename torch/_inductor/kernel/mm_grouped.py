@@ -266,6 +266,8 @@ def get_flydsl_grouped_mm_template_kwargs(
 
 
 def has_grouped_mm_triton_support() -> bool:
+    if torch.xpu.is_available():
+        return True
     if not torch.cuda.is_available():
         return False
     if torch.version.hip:
@@ -300,6 +302,8 @@ def has_rocm_fp8_hardware_support() -> bool:
 
 
 def has_scaled_grouped_mm_triton_support(mat_a: TensorBox, mat_b: TensorBox) -> bool:
+    if mat_a.get_device().type == "xpu":
+        return False
     if not torch.version.hip:
         return True
     if not has_rocm_fp8_hardware_support():
