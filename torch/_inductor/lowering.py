@@ -637,9 +637,11 @@ def _register_lowering(
         kwargs: dict[str, Any] = dict(kwargs)
         if not symint_args and _contains_symtype((args, kwargs)):
             args, kwargs = pytree.tree_map(_sym_to_expr, (args, kwargs))
-        args_spec = None
-        if len(args) == 1 and isinstance(args[0], (list, tuple, dict)):
-            args, args_spec = pytree.tree_flatten(args[0])
+        unpacked = False
+        # TODO maybe we need to use pytrees here
+        if len(args) == 1 and isinstance(args[0], (list, tuple)):
+            unpacked = True
+            args = list(args[0])
 
         if not all(
             (fn in fallbacks or in_namespace(fn, "_c10d_functional")) for fn in aten_fn
@@ -660,8 +662,8 @@ def _register_lowering(
             symint_shapes,
         )
 
-        if args_spec is not None:
-            args = [pytree.tree_unflatten(args, args_spec)]
+        if unpacked:
+            args = [args]
 
         out = decomp_fn(*args, **kwargs)
         if symint_args:
