@@ -2,6 +2,7 @@
 #define TORCH_ASSERT_ONLY_METHOD_OPERATORS
 #include <ATen/mps/MPSProfiler.h>
 #include <ATen/native/Padding.h>
+#include <ATen/native/Resize.h>
 #include <ATen/native/mps/OperationUtils.h>
 #include <ATen/native/mps/kernels/Pad.h>
 #include <c10/metal/common.h>
@@ -64,7 +65,7 @@ static Tensor& pad_out_template(Tensor& output,
   // Only choose strides when resizing. Structured ops and out= callers may
   // already have provided a correctly sized, non-contiguous output.
   auto resize_output = [&](IntArrayRef sizes) {
-    if (output.sizes() != sizes) {
+    if (at::native::resize_output_check(output, sizes)) {
       output.resize_(sizes, input.suggest_memory_format());
     }
   };
