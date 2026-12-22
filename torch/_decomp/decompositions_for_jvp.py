@@ -11,8 +11,7 @@ from torch._prims_common.wrappers import _maybe_remove_out_wrapper
 
 decomposition_table = torch._decomp.decomposition_table
 decomposition_table_for_jvp: dict[torch._ops.OperatorBase, Callable] = {}
-# See Note [Proxy-only decompositions].
-register_decomposition = torch._decomp._register_proxy_only_decomposition
+register_decomposition = torch._decomp.register_decomposition
 aten = torch.ops.aten
 
 # NOTE: [forward-mode AD decompositions mechanism]
@@ -42,7 +41,8 @@ aten = torch.ops.aten
 def maybe_register_decomposition(op):
     def decorator(f):
         try:
-            return register_decomposition(op)(f)
+            # See Note [Proxy-only decompositions].
+            return torch._decomp._register_proxy_only_decomposition(op)(f)
         except Exception:
             return f
 
@@ -56,7 +56,10 @@ decomposition_table_for_jvp = {}
 
 
 def register_decomposition_for_jvp(fn):
-    return register_decomposition(fn, registry=decomposition_table_for_jvp)
+    # See Note [Proxy-only decompositions].
+    return torch._decomp._register_proxy_only_decomposition(
+        fn, registry=decomposition_table_for_jvp
+    )
 
 
 def _register_jit_decomposition_for_jvp(decomp, use_python=False):

@@ -9,7 +9,6 @@ from typing import Any, cast
 import torch
 import torch.utils._pytree as pytree
 from torch._C import DispatchKey
-from torch._decomp import _mark_proxy_only_decomp_table
 from torch._higher_order_ops.inline_asm_elementwise import inline_asm_elementwise
 from torch._higher_order_ops.utils import (
     potential_input_alias_or_mutation,
@@ -157,8 +156,6 @@ FLEX_GEMM_FAST_MATH_DECOMPOSITIONS: dict[torch._ops.OpOverload, Callable[..., An
     torch.ops.aten.sigmoid.default: flex_gemm_fast_math_sigmoid,
     torch.ops.aten.silu.default: flex_gemm_fast_math_silu,
 }
-# See Note [Proxy-only decompositions].
-_mark_proxy_only_decomp_table(FLEX_GEMM_FAST_MATH_DECOMPOSITIONS)
 
 
 def flex_gemm_body_decomposition_table(
@@ -175,11 +172,8 @@ def flex_gemm_body_decomposition_table(
     merged_decompositions.update(FLEX_GEMM_FAST_MATH_DECOMPOSITIONS)
     gelu = torch.ops.aten.gelu.default
     if gelu in merged_decompositions:
-        # Proxy-only status is propagated structurally by `_is_proxy_only_decomp`.
-        # See Note [Proxy-only decompositions].
         merged_decompositions[gelu] = partial(
-            flex_gemm_fast_math_gelu,
-            fallback=merged_decompositions[gelu],
+            flex_gemm_fast_math_gelu, fallback=merged_decompositions[gelu]
         )
     return merged_decompositions
 

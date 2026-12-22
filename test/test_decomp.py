@@ -2583,6 +2583,8 @@ class HasDecompTest(TestCase):
 
 
 class TestProxyOnlyDecompositionRegistry(TestCase):
+    hw_classification = HardwareClassification.GENERIC
+
     def test_builtin_tables_invariant(self):
         import torch._meta_registrations
         import torch.onnx.ops
@@ -2631,7 +2633,7 @@ class TestProxyOnlyDecompositionRegistry(TestCase):
                 )
 
         # Every built-in ATen Python CompositeImplicitAutograd py_impl must be
-        # marked proxy-only at registration time.
+        # classified as proxy-only.
         cia_key = DispatchKey.CompositeImplicitAutograd
         builtin_cia_kernels = []
         for name in dir(aten):
@@ -2648,7 +2650,11 @@ class TestProxyOnlyDecompositionRegistry(TestCase):
                 self.assertTrue(_is_proxy_only_decomp(kernel))
 
         # Original module-level callables distinct from their `_convert_out_params`
-        # wrappers and direct module-level helpers must also be marked.
+        # wrappers, direct module-level helpers, and built-in CIA kernels
+        # registered before `torch._decomp` loads must also be classified as
+        # proxy-only.
+        from torch._subclasses.fake_impls import to_dense_composite_impl
+
         self.assertIsNot(
             torch._decomp.decompositions.tanh_backward,
             decomposition_table[aten.tanh_backward.default],
@@ -2659,6 +2665,7 @@ class TestProxyOnlyDecompositionRegistry(TestCase):
         self.assertTrue(
             _is_proxy_only_decomp(torch._decomp.decompositions.nop_decomposition)
         )
+        self.assertTrue(_is_proxy_only_decomp(to_dense_composite_impl))
 
     def test_export_cia_and_user_cia_overrides(self):
         from torch._decomp import _is_proxy_only_decomp, _PROXY_ONLY_DECOMPS
@@ -2697,11 +2704,14 @@ class TestProxyOnlyDecompositionRegistry(TestCase):
         self.assertFalse(_is_proxy_only_decomp(user_linear_cia))
         self.assertFalse(_is_proxy_only_decomp(_get_decomp_for_cia(target_op)))
 
-        # Custom non-ATen op with a user Python CIA py_impl must NOT be
-        # proxy-only, whereas a C++ CIA delegation shim is recognized as
-        # proxy-only.
+        # Custom non-ATen op: a dispatcher-level CompositeImplicitAutograd impl
+        # (`Library.impl(..., "CompositeImplicitAutograd")`) resolves to the
+        # `_special_op_to_decompose_cia` delegation shim (proxy-only), whereas
+        # a user Python `py_impl(CompositeImplicitAutograd)` override remains
+        # unmarked.
         with torch.library._scoped_library("test_proxy_only_cia", "DEF") as lib:
             lib.define("custom_cia(Tensor x) -> Tensor")
+            lib.impl("custom_cia", lambda x: x + 1, "CompositeImplicitAutograd")
             custom_op = torch.ops.test_proxy_only_cia.custom_cia.default
             cpp_shim = _get_decomp_for_cia(custom_op)
             self.assertTrue(_is_proxy_only_decomp(cpp_shim))

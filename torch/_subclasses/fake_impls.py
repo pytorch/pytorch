@@ -2086,6 +2086,8 @@ _to_dense_python_tls_lib.impl("to_dense", to_dense_python_tls_impl)
 
 # Keep this as a Python decomposition for FakeTensorMode fallback paths without
 # replacing the eager dispatcher entry for every ordinary to_dense() call.
+# Recognized as proxy-only by torch._decomp._is_proxy_only_decomp;
+# see Note [Proxy-only decompositions].
 aten.to_dense.default.py_impl(torch._C.DispatchKey.CompositeImplicitAutograd)(
     to_dense_composite_impl
 )
