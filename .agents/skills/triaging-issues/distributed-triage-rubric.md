@@ -159,7 +159,5 @@ unclear, use `triage_review` as described in SKILL.md Step 3.1; do not guess fro
 
 When an issue involves BOTH `torch.compile` and distributed:
 
-- If the error is in the **compiler** (dynamo trace, inductor codegen, AOTAutograd) when compiling distributed ops, keep `oncall: pt2` and choose a distributed sub-queue with module labels using SKILL.md Step 3.1.
-- If the error is in the **distributed runtime** but triggered after compilation → primarily distributed, still keep `oncall: pt2` if present.
-- **Keep `oncall: pt2`** and add the distributed labels alongside it.
-- Common pattern: "torch.compile breaks FSDP" needs `oncall: pt2` plus the distributed sub-queue and module labels from SKILL.md Step 3.1.
+- **Pure compiler bug** (Dynamo, Inductor, AOTAutograd, precompile) on collectives/distributed ops → `oncall: pt2` with PT2 module labels; do not add `oncall: distributed infra` or `module: c10d`.
+- **Distributed runtime or parallelism** (`c10d`/backends/FSDP/DDP/DTensor) under compilation → keep `oncall: pt2` and add the distributed sub-queue (Step 3.1).
