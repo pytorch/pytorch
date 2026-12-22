@@ -92,13 +92,11 @@ def default_guard_filter_fn(guard_entries: Sequence[GuardFilterEntry]) -> list[b
     nested nor local and whose reduction (its ``copyreg.dispatch_table``
     entry, else ``__reduce_ex__``) names that global, such as
     ``typing.List``. A ``<locals>`` class, a module missing from
-    ``sys.modules``, a ``functools.wraps`` wrapper, a NamedTuple class nested
-    in a class (the guard-state pickler rebuilds it as a fresh class) and a
-    singleton stored as a class attribute are still dropped, and so is a class
-    whose metaclass is nested or local. An object defined in
-    ``__main__`` is kept like any other and resolves against the loading
-    process's ``__main__``: a serving script that does not define it fails the
-    load with an ``AttributeError`` rather than serving without the guard.
+    ``sys.modules``, a ``functools.wraps`` wrapper, a singleton stored as a
+    class attribute and a class with a nested or local metaclass are still
+    dropped. Objects defined in ``__main__`` resolve against the loading
+    process's ``__main__``. Loading raises ``AttributeError`` if a serving
+    script does not define the referenced object.
     A CLOSURE_MATCH on a plain function is kept when
     ``is_portable_function_guard`` finds that an importable module owns the
     function's globals: the save rewrites it into a FUNCTION_CODE_MATCH, which

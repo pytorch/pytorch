@@ -10,7 +10,7 @@ import threading
 import time
 import unittest
 import weakref
-from collections import OrderedDict
+from collections import namedtuple, OrderedDict
 from concurrent.futures import ThreadPoolExecutor
 from unittest import mock
 
@@ -1783,7 +1783,7 @@ user_stack=None)
         root.add_equals_match_guard((1,), ["key"], None)
         self.assertTrue(root.check((True,)))
 
-        root.add_dict_key_match_guard((1,), ["key"], None)
+        root.add_dict_key_match_guard((1,), ["key"], None, [])
         self.assertTrue(root.check((1,)))
         self.assertFalse(root.check((True,)))
 
@@ -3258,6 +3258,11 @@ class GuardCheckSpecTests(torch._dynamo.test_case.TestCase):
         self.assertTrue(handler.eval_fn(frozenset([1]), expected))
         self.assertFalse(handler.eval_fn(frozenset([True]), expected))
 
+        entry = torch.utils._pytree.MappingKey(1)
+        expected = handler.get_metadata_fn(guard, entry)
+        object.__setattr__(entry, "key", True)
+        self.assertFalse(handler.eval_fn(entry, expected))
+
     def test_dict_keys_match(self):
         from torch._dynamo.guards import GuardBuilder
 
@@ -3266,7 +3271,7 @@ class GuardCheckSpecTests(torch._dynamo.test_case.TestCase):
 
         d = {"a": 1, "b": 2, "c": 3}
         expected = handler.get_metadata_fn(guard, d)
-        self.assertEqual(expected, ["a", "b", "c"])
+        self.assertFalse(handler.eval_fn({"b": 2, "a": 1, "c": 3}, expected))
         self.assertTrue(handler.eval_fn({"a": 10, "b": 20, "c": 30}, expected))
         self.assertFalse(handler.eval_fn({"a": 1, "b": 2}, expected))
         self.assertFalse(handler.eval_fn({"x": 1, "y": 2, "z": 3}, expected))
@@ -3281,6 +3286,29 @@ class GuardCheckSpecTests(torch._dynamo.test_case.TestCase):
         expected = handler.get_metadata_fn(guard, {(nan,): None})
         self.assertTrue(handler.eval_fn({(nan,): None}, expected))
         self.assertFalse(handler.eval_fn({(float("nan"),): None}, expected))
+
+        Point = namedtuple("Point", "x y")
+        expected = handler.get_metadata_fn(guard, {(Point(1, 2),): None})
+        self.assertTrue(handler.eval_fn({(Point(1, 2),): None}, expected))
+        self.assertFalse(handler.eval_fn({(Point(True, 2),): None}, expected))
+
+        class Equality:
+            def __get__(self, obj, owner=None):
+                if obj is None:
+                    raise AssertionError("Unexpected descriptor lookup on class")
+                return tuple.__eq__.__get__(obj, owner)
+
+        class Key(tuple):
+            __slots__ = ()
+            __hash__ = tuple.__hash__
+            __eq__ = Equality()
+
+        entry = torch.utils._pytree.MappingKey(1)
+        key = Key((entry,))
+        expected = handler.get_metadata_fn(guard, {key: None})
+        self.assertFalse(handler.eval_fn({Key((entry,)): None}, expected))
+        object.__setattr__(entry, "key", True)
+        self.assertFalse(handler.eval_fn({key: None}, expected))
 
         expected = handler.get_metadata_fn(guard, {(frozenset([1]),): None})
         self.assertTrue(handler.eval_fn({(frozenset([1]),): None}, expected))

@@ -1,5 +1,6 @@
 import enum
 import traceback
+import types
 from collections.abc import Callable, Sequence
 from typing import Any, TypeAlias
 
@@ -28,18 +29,9 @@ class ORDERED_DICT_ORDER_MATCH(LeafGuard):
     def __call__(self, value: Any) -> bool: ...
 
 class DICT_KEY_MATCH(LeafGuard):
-    def __init__(
-        self,
-        root: RootGuardManager,
-        key: Any,
-        verbose_code_parts: list[str],
-        user_stack: traceback.StackSummary | None,
-        /,
-    ) -> None: ...
     def __call__(self, value: Any, /) -> bool: ...
 
 def ordered_dict_keys(value: Any) -> list[Any] | None: ...
-def dict_key_matches(value: Any, expected: Any, /) -> bool: ...
 
 class RelationalGuard: ...
 
@@ -279,7 +271,9 @@ class GuardManager:
         key: Any,
         verbose_code_parts: list[str],
         user_stack: traceback.StackSummary | None,
-        snapshots: Sequence[tuple[object, type, str | None, object]] = ...,
+        snapshots: Sequence[
+            tuple[object, type, types.MemberDescriptorType | None, object]
+        ],
         /,
     ) -> None: ...
     def add_global_state_guard(

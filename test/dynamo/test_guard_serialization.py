@@ -256,6 +256,11 @@ class _Mode(enum.Enum):
     SLOW = 2
 
 
+class _KeyMember(enum.IntEnum):
+    FIRST = -3
+    SECOND = 5
+
+
 class _NameClash(enum.Enum):
     name = 1
 
@@ -4311,7 +4316,7 @@ class TestGuardSerialization(TestGuardSerializationBase):
             (Local, False),
             # Its __qualname__ leads to _wrapped_target instead.
             (_wraps_wrapper, False),
-            (_TupleOwner.Point, False),
+            (_TupleOwner.Point, True),
             # The guard-state pickler refuses a class with a nested metaclass.
             (_WithNestedMeta, False),
             # Bound to the module's Random instance, with no __module__.
@@ -4349,11 +4354,9 @@ class TestGuardSerialization(TestGuardSerializationBase):
                 return x
             return x + 1
 
-        # The guard-state pickler rebuilds a nested NamedTuple as a fresh class.
-        with self.assertRaisesRegex(
-            PackageError, "CLASS_MATCH guard cannot be serialized."
-        ):
-            self._test_serialization("CLASS_MATCH", fn, torch.randn(3))
+        x = torch.randn(3)
+        ref, loaded = self._test_serialization("CLASS_MATCH", fn, x)
+        self._test_check_fn(ref, loaded, {"x": x}, True)
 
     def test_guarded_user_object_prunes_unguarded_attributes(self):
         def fn(x, holder):
@@ -5092,17 +5095,12 @@ class TestGuardSerialization(TestGuardSerializationBase):
     @parametrize("guard", ["DICT_KEY_MATCH", "DICT_KEYS_MATCH"])
     def test_frozenset_dict_key(self, guard):
         def fn(d):
-            (key,), x = next(iter(d.items()))
+            _, ((_, _, key), x) = d.items()
             return x + next(iter(key))
 
         # A nonliteral key makes Dynamo track each key by position.
-        marker = object()
-
         def mapping(items):
-            d = {(frozenset(items),): torch.ones(1)}
-            if guard == "DICT_KEY_MATCH":
-                d[marker] = None
-            return d
+            return {"start": None, (int, _Mode.FAST, frozenset(items)): torch.ones(1)}
 
         # Rebuilding a frozenset from its iteration order can reverse it.
         first, second = [-3, 5], [5, -3]
@@ -5111,6 +5109,52 @@ class TestGuardSerialization(TestGuardSerializationBase):
         self._test_check_fn(ref, loaded, {"d": mapping(first)}, True)
         self._test_check_fn(ref, loaded, {"d": mapping(second)}, False)
         self._test_check_fn(ref, loaded, {"d": mapping([-3, 5.0])}, False)
+
+    def test_dict_key_restored_by_reference(self):
+        def fn(d):
+            return next(iter(d.values())) + 1
+
+        def mapping(point):
+            key = pytree.MappingKey((point, dict.get, type(None)))
+            return {key: torch.ones(1)}
+
+        d = mapping(_TupleOwner.Point(1))
+        ref, loaded = self._test_serialization("DICT_KEYS_MATCH", fn, d)
+        self._test_check_fn(ref, loaded, {"d": d}, True)
+        self._test_check_fn(ref, loaded, {"d": mapping((1,))}, False)
+
+    def test_frozenset_dict_key_member_guards(self):
+        def fn(d):
+            key, x = next(iter(d.items()))
+            first, _ = next(iter(key))
+            return x + next(iter(first)).value
+
+        def mapping(items):
+            shared = frozenset(items)
+            return {frozenset([(shared, shared)]): torch.ones(1)}
+
+        first = [_KeyMember.FIRST, _KeyMember.SECOND]
+        ref, loaded = self._test_serialization(
+            ("DICT_KEYS_MATCH", "ID_MATCH"), fn, mapping(first)
+        )
+        self._test_check_fn(ref, loaded, {"d": mapping(first)}, True)
+        self._test_check_fn(ref, loaded, {"d": mapping(first[::-1])}, False)
+
+    @parametrize("is_nan", [False, True])
+    def test_frozenset_dict_key_with_identity_member(self, is_nan):
+        class Marker:
+            @property
+            def __class__(self):
+                raise AssertionError("Unexpected __class__ lookup")
+
+        def fn(d):
+            return next(iter(d.values())) + 1
+
+        member = float("nan") if is_nan else Marker()
+        d = {pytree.MappingKey((member, frozenset([1, 2]))): torch.ones(1)}
+        pattern = "NaN" if is_nan else r"identity.*Marker.*L\['d'\]"
+        with self.assertRaisesRegex(PackageError, pattern):
+            self._test_serialization("DICT_KEYS_MATCH", fn, d)
 
     def test_dict_keys_match(self):
         def fn(x):

@@ -57,6 +57,18 @@ class _BadCmp:
         return 1
 
 
+class _CountingKey:
+    def __init__(self, calls):
+        self.calls = calls
+
+    def __hash__(self):
+        return 0
+
+    def __eq__(self, other):
+        self.calls.append(None)
+        return type(other) is _CountingKey
+
+
 class SimpleDict(dict):
     pass
 
@@ -3456,6 +3468,7 @@ class DictTests(torch._dynamo.test_case.TestCase):
         "make_key",
         [
             subtest(lambda n: (n,), name="tuple"),
+            subtest(namedtuple("Field", "value"), name="namedtuple"),
             subtest(lambda n: (frozenset([n]),), name="nested_frozenset"),
             subtest(lambda n: frozenset([(n,)]), name="nested_tuple"),
         ],
@@ -3471,6 +3484,17 @@ class DictTests(torch._dynamo.test_case.TestCase):
         compiled = torch.compile(fn, backend=counter, fullgraph=True, dynamic=True)
         for element in (1, True, 1):
             d = {make_key(element): torch.ones(3, 4).T}
+            self.assertEqual(compiled(d), fn(d))
+        self.assertEqual(counter.frame_count, 2)
+
+    def test_dict_values_key_type(self):
+        def fn(d):
+            return next(iter(d.values())) + 1
+
+        counter = torch._dynamo.testing.CompileCounter()
+        compiled = torch.compile(fn, backend=counter, fullgraph=True)
+        for element in (1, True, 1):
+            d = {(element,): torch.ones(1)}
             self.assertEqual(compiled(d), fn(d))
         self.assertEqual(counter.frame_count, 2)
 
@@ -3502,32 +3526,39 @@ class DictTests(torch._dynamo.test_case.TestCase):
             def __eq__(self, other):
                 return tuple.__eq__(self, other)
 
-        class Marker:
-            def __hash__(self):
-                return 42
-
-            def __eq__(self, other):
-                calls.append(None)
-                return type(other) is Marker
-
         def fn(d):
             key, x = next(iter(d.items()))
             (entry,) = key
-            return x + (type(entry[1]) is bool)
+            return x + next(iter(entry[1]))
 
         def make_key(item):
-            return frozenset([Entry((Marker(), item))])
+            return frozenset([Entry((_CountingKey(calls), frozenset(item)))])
 
         x = torch.ones(1)
         counter = torch._dynamo.testing.CompileCounter()
         compiled = torch.compile(fn, backend=counter, fullgraph=True)
 
-        for item in (1, True):
+        for item in ([-1, -2], [-2, -1]):
             compiled({make_key(item): x})
             d = {make_key(item): x}
             calls.clear()
             self.assertEqual(compiled(d), fn(d))
             self.assertEqual(len(calls), 1)
+        self.assertEqual(counter.frame_count, 2)
+
+    def test_frozenset_dict_key_hash_mismatch(self):
+        calls = []
+
+        def fn(d):
+            key, x = next(iter(d.items()))
+            return x + len(key)
+
+        counter = torch._dynamo.testing.CompileCounter()
+        compiled = torch.compile(fn, backend=counter, fullgraph=True)
+        for n in (1, 2):
+            d = {frozenset([_CountingKey(calls), n]): torch.ones(1)}
+            self.assertEqual(compiled(d), fn(d))
+        self.assertEqual(calls, [])
         self.assertEqual(counter.frame_count, 2)
 
     @parametrize("number", [float, complex])
@@ -3552,13 +3583,24 @@ class DictTests(torch._dynamo.test_case.TestCase):
             path, x = next(iter(d.items()))
             return x + next(iter(path.key)).key.value
 
-        compiled = torch.compile(fn, backend="eager", fullgraph=True)
-        for items in ((-1, -2), (-2, -1)):
-            key = MappingKey(frozenset(MappingKey(Field(n)) for n in items))
-            d = {key: torch.ones(1)}
-            self.assertEqual(compiled(d), fn(d))
+        counter = torch._dynamo.testing.CompileCounter()
+        compiled = torch.compile(fn, backend=counter, fullgraph=True)
 
-    def test_mixed_pytree_dict_key(self):
+        def mapping(items):
+            key = MappingKey(frozenset(MappingKey(Field(n)) for n in items))
+            return {key: torch.ones(1)}
+
+        first, second = (-1, -2), (-2, -1)
+        self.assertNotEqual(fn(mapping(first)), fn(mapping(second)))
+        for items in (first, second, first):
+            d = mapping(items)
+            self.assertEqual(compiled(d), fn(d))
+        self.assertEqual(counter.frame_count, 2)
+
+    @parametrize("reuse", [False, True])
+    def test_mixed_pytree_dict_key(self, reuse):
+        from torch.utils._pytree import MappingKey
+
         class Marker:
             @property
             def __class__(self):
@@ -3571,10 +3613,13 @@ class DictTests(torch._dynamo.test_case.TestCase):
         counter = torch._dynamo.testing.CompileCounter()
         compiled = torch.compile(fn, backend=counter, fullgraph=True)
         marker = Marker()
-        entry = torch.utils._pytree.MappingKey(1)
+        entry = MappingKey(1)
         for value in (1, True, 1):
-            object.__setattr__(entry, "key", value)
-            key = (torch.utils._pytree.MappingKey((marker, (4).__add__)), entry)
+            if reuse:
+                object.__setattr__(entry, "key", value)
+            else:
+                entry = MappingKey(value)
+            key = (MappingKey((marker, (4).__add__)), entry)
             d = {key: torch.ones(3, 4).T}
             self.assertEqual(compiled(d), fn(d))
         self.assertEqual(counter.frame_count, 2)
