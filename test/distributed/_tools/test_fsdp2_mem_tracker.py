@@ -97,16 +97,18 @@ class TestTrackerFullyShard1DTrainingCore(FSDPTest):
                 ],
             },
             self._test_tracker_multi_group,
+            device,
         )
 
     def _test_tracker_multi_group(
         self,
+        device: str,
         reshard_after_forward: bool | int,
         offload_policy: OffloadPolicy,
         mp_policy: MixedPrecisionPolicy,
     ):
         debug = False
-        dev = torch.device(torch.accelerator.current_device_index())
+        dev = torch.device(torch.device(device).type, self.rank)
         _disable_blas_workspaces(dev, self.addCleanup)
         _init_cublas_workspace(dev)
         gc.collect()
@@ -165,7 +167,7 @@ class TestTrackerFullyShard1DTrainingCore(FSDPTest):
         Tests tracker accuracy when running forward/backward through a non-root.
         """
         debug = False
-        dev = torch.device(torch.accelerator.current_device_index())
+        dev = torch.device(torch.device(device).type, self.rank)
         _disable_blas_workspaces(dev, self.addCleanup)
         _init_cublas_workspace(dev)
         gc.collect()
@@ -270,17 +272,21 @@ class TestTrackerFullyShard1DTrainingCompose(FSDPTest):
                 "checkpoint_impl": ["composable", "wrapper"],
             },
             self._test_tracker_with_activation_checkpointing,
+            device,
         )
 
     def _test_tracker_with_activation_checkpointing(
-        self, reshard_after_forward: bool | int, checkpoint_impl: str
+        self,
+        device: str,
+        reshard_after_forward: bool | int,
+        checkpoint_impl: str,
     ):
         if checkpoint_impl not in ("composable", "wrapper"):
             raise AssertionError(
                 f"Expected checkpoint_impl in ('composable', 'wrapper'), got {checkpoint_impl}"
             )
         debug = False
-        dev = torch.device(torch.accelerator.current_device_index())
+        dev = torch.device(torch.device(device).type, self.rank)
         _disable_blas_workspaces(dev, self.addCleanup)
         _init_cublas_workspace(dev)
         gc.collect()
