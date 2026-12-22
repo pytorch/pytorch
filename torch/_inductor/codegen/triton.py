@@ -44,6 +44,7 @@ from torch.utils._triton import (
     get_triton_version,
     has_triton_cpu_backend,
     has_triton_package,
+    has_triton_reduction_ordering,
     has_triton_stable_tma_api,
 )
 
@@ -72,6 +73,7 @@ from ..runtime.hints import (
     DeviceProperties,
     get_warp_size,
     native_matmul_persistent_rblock,
+    REDUCTION_ORDER_NAME,
     ReductionHint,
     TileHint,
     TRITON_MAX_BLOCK,
@@ -210,6 +212,59 @@ def get_triton_reduction_function(reduction_type):
         return f"{module}.{reduction_type}2{strict}"
     else:
         return f"{module}.{reduction_type}"
+
+
+# With triton.per_kernel_reduction_order, reductions read the kernel module's
+# REDUCTION_ORDER (default None, inheriting Triton's default), which a plugin
+# may set per kernel when the heuristic decorator runs.
+REDUCTION_ORDER = REDUCTION_ORDER_NAME
+_ORDERED_COMBINE = {
+    "triton_helpers.max2": "triton_helpers.maximum",
+    "triton_helpers.min2": "triton_helpers.minimum",
+    "triton_helpers.max2_strict": "triton_helpers._maximum_reduce",
+    "triton_helpers.min2_strict": "triton_helpers._minimum_reduce",
+    "triton_helpers.fmax2": "triton_helpers.fmaximum",
+    "triton_helpers.prod": "triton_helpers._prod_accumulate",
+    "triton_helpers.any": "triton_helpers._any_combine",
+    "triton_helpers.max_with_index": "triton_helpers.maximum_with_index",
+    "triton_helpers.min_with_index": "triton_helpers.minimum_with_index",
+    "triton_helpers.welford": "triton_helpers.welford_combine",
+}
+_ORDERED_TWINS = (
+    "triton_helpers.max_with_first_index",
+    "triton_helpers.min_with_first_index",
+)
+
+
+def per_kernel_reduction_order() -> bool:
+    return config.triton.per_kernel_reduction_order and has_triton_reduction_ordering()
+
+
+def reduction_order_module_default(code: IndentedBuffer) -> None:
+    if per_kernel_reduction_order():
+        code.writeline(f"{REDUCTION_ORDER} = tl.constexpr(None)")
+
+
+def reduction_order_twin() -> tuple[str, str]:
+    if per_kernel_reduction_order():
+        return "_ordered", f", {REDUCTION_ORDER}"
+    return "", ""
+
+
+def ordered_reduction_call(fn: str, args: Sequence[object], dim: object) -> str:
+    """Emit a reduction using the module's REDUCTION_ORDER when enabled."""
+    plain = ", ".join(str(a) for a in (*args, dim))
+    if not per_kernel_reduction_order():
+        return f"{fn}({plain})"
+    order = f"reduction_ordering={REDUCTION_ORDER}"
+    if fn == "tl.sum":
+        return f"{fn}({plain}, {order})"
+    if combine := _ORDERED_COMBINE.get(fn):
+        value = str(args[0]) if len(args) == 1 else f"({', '.join(map(str, args))})"
+        return f"tl.reduce({value}, {dim}, {combine}, {order})"
+    if fn in _ORDERED_TWINS:
+        return f"{fn}_ordered({plain}, {REDUCTION_ORDER})"
+    return f"{fn}({plain})"
 
 
 def is_sympy_integer_like(expr: object):
@@ -3696,6 +3751,10 @@ class TMACompatibilityChecker:
                     persistent_rblock,
                 )
                 return False
+            if self._persistent_tdm_tile_exceeds_shared_memory(
+                device, block_params.block_shape
+            ):
+                return False
 
         else:
             # E.g. if the innermost block shape is Min(2, XBLOCK)
@@ -3803,6 +3862,12 @@ class TMACompatibilityChecker:
                         )
                         return False
                 else:
+                    if self._persistent_tdm_tile_exceeds_shared_memory(
+                        device,
+                        block_params.block_shape,
+                        pending_min_block_size=(block_type_str, min_block_size),
+                    ):
+                        return False
                     self.kernel._record_tma_min_block_size(
                         self.buffer_name,
                         block_type_str,
@@ -3817,7 +3882,87 @@ class TMACompatibilityChecker:
                 )
                 return False
 
+        if self._tracks_persistent_tdm_tiles(device):
+            self.kernel._record_tdm_tile(
+                self.buffer_name, block_params.block_shape, element_size
+            )
         return True
+
+    def _tracks_persistent_tdm_tiles(self, device: torch.device) -> bool:
+        # Cooperative reductions split RBLOCK by an RSPLIT that is only chosen
+        # with the configs, so their tile sizes are unknown here.
+        kernel = self.kernel
+        return (
+            kernel.persistent_reduction
+            and not kernel.cooperative_reduction
+            and self._gfx1250_capable(device)
+        )
+
+    def _persistent_tdm_tile_exceeds_shared_memory(
+        self,
+        device: torch.device,
+        block_shape: Sequence[sympy.Expr],
+        *,
+        pending_min_block_size: tuple[str, int] | None = None,
+    ) -> bool:
+        """
+        TDM stages every descriptor tile in shared memory, and a persistent
+        reduction fixes RBLOCK at compile time. If one of the kernel's tiles,
+        including this access's, cannot fit at the smallest block sizes a config
+        can take (the descriptors' minimums with `pending_min_block_size`
+        applied, and `min_xblock`), no config can launch, so this access must
+        use a regular load / store. Each tile is checked on its own, not their
+        sum, because Triton reuses shared memory between tiles that are not live
+        together. This only rejects descriptors that cannot fit; Triton needs
+        shared memory for other values too, so passing does not guarantee that a
+        config fits.
+        """
+        if not self._tracks_persistent_tdm_tiles(device):
+            return False
+        kernel = self.kernel
+        min_blocks = kernel.tma_min_block_sizes
+        if pending_min_block_size is not None:
+            block_type, size = pending_min_block_size
+            min_blocks[block_type] = max(min_blocks.get(block_type, 1), size)
+        if kernel.min_xblock is not None:
+            min_blocks["XBLOCK"] = max(min_blocks.get("XBLOCK", 1), kernel.min_xblock)
+
+        # Reduction blocks take the persistent RBLOCK of the kernel's numels,
+        # which codegen_static_numels emits, rather than that of the active
+        # range trees: a derived iteration family divides the trees' numels.
+        block_values: dict[sympy.Expr, int] = {}
+        for tree in kernel.range_trees:
+            block_size = TritonSymbols.get_block_size_symbol(tree)
+            if tree.is_reduction:
+                block_values[block_size] = kernel._get_persistent_reduction_block(
+                    kernel.numels[tree.prefix]
+                )
+            else:
+                block_values[block_size] = min_blocks.get(
+                    kernel.index_to_str(block_size), 1
+                )
+
+        limit = torch.cuda.get_device_properties(device).shared_memory_per_block
+        tiles = kernel.tdm_tiles
+        tiles.add((tuple(block_shape), self.dtype.itemsize))
+        # A tile whose size is unknown, e.g. one over a nested reduction's
+        # kernel-local block, must not stop the others from being checked.
+        for shape, itemsize in tiles:
+            tile_bytes = sympy_subs(sympy_product(shape), block_values) * itemsize
+            if V.graph.sizevars.statically_known_gt(tile_bytes, limit):
+                log.debug(
+                    "%s with this access (block shape %s), the TDM tile of block "
+                    "shape %s needs %s bytes of shared memory at block sizes %s, "
+                    "above the %d byte limit",
+                    self.failed_debug_prefix,
+                    block_shape,
+                    shape,
+                    tile_bytes,
+                    block_values,
+                    limit,
+                )
+                return True
+        return False
 
     def can_lift(self) -> bool:
         """
@@ -3913,6 +4058,11 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
         self.helper_functions = HelperFunctions()
         self.pointer_advancements: dict[str, dict[str, list[sympy.Expr]]] = {}
         self._tma_min_block_sizes_by_buffer: dict[str | None, dict[str, int]] = {}
+        # (block shape, itemsize) of the descriptors of gfx1250 persistent
+        # reductions, whose tiles TDM stages in shared memory.
+        self._tdm_tiles_by_buffer: dict[
+            str | None, OrderedSet[tuple[tuple[sympy.Expr, ...], int]]
+        ] = {}
         # TensorDescriptorOptions for pointwise/reduction kernels; template
         # kernels set a resolved {block_shape, shape, strides} dict directly
         # (see TritonTemplateKernel.tma_descriptor).
@@ -3960,6 +4110,7 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
             self.init_cooperative_reduction_mask()
 
         self.has_load_with_contiguous_rdim = False
+        self.has_welford_reduction = False
         # We track the store name since a store can be canceled later
         self.stores_with_contiguous_rdim: list[str] = []
         # Set on HIP when this kernel may access a graph input that as_strided
@@ -4035,11 +4186,31 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
                 result[block_type] = max(min_block_size, result.get(block_type, 1))
         return result
 
+    @property
+    def tdm_tiles(self) -> OrderedSet[tuple[tuple[sympy.Expr, ...], int]]:
+        active_buffers = self._active_tma_buffer_names()
+        return OrderedSet(
+            tile
+            for buffer_name, tiles in self._tdm_tiles_by_buffer.items()
+            if buffer_name is None or buffer_name in active_buffers
+            for tile in tiles
+        )
+
     def _record_tma_min_block_size(
         self, buffer_name: str | None, block_type: str, min_block_size: int
     ) -> None:
         requirements = self._tma_min_block_sizes_by_buffer.setdefault(buffer_name, {})
         requirements[block_type] = max(min_block_size, requirements.get(block_type, 1))
+
+    def _record_tdm_tile(
+        self,
+        buffer_name: str | None,
+        block_shape: Sequence[sympy.Expr],
+        itemsize: int,
+    ) -> None:
+        self._tdm_tiles_by_buffer.setdefault(buffer_name, OrderedSet()).add(
+            (tuple(block_shape), itemsize)
+        )
 
     def _discard_host_tma_descriptor(self, var: str) -> None:
         self.host_tma_descriptor_args.pop(var, None)
@@ -6627,13 +6798,14 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
                     result = f"{value}[:,:,None]"  # (Y,X) to (Y,X,R=1)
                     shape = [*value.shape, 1]
             else:
-                reduction_ordering = (
-                    ", reduction_ordering=tl.constexpr(tl.ReductionOrdering.INNER_TREE)"
+                call = (
+                    f"{triton_reduction_fn}({value}, {dim}, reduction_ordering="
+                    "tl.constexpr(tl.ReductionOrdering.INNER_TREE))"
                     if strict_reduction
-                    else ""
+                    else ordered_reduction_call(triton_reduction_fn, [value], dim)
                 )
                 result, shape = self.reduction_resize_and_shape(  # type: ignore[assignment]
-                    f"{triton_reduction_fn}({value}, {dim}{reduction_ordering})",
+                    call,
                     value.shape,
                 )
 
@@ -6669,11 +6841,14 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
                 if isinstance(index, CSEVariable)
                 else V.kernel.get_index_dtype_as_torch_dtype(),
             )
+            call = ordered_reduction_call(
+                f"triton_helpers.{helper}", [value, index], dim
+            )
             if result_kind == "value_and_index":
                 result_value, result_index = result_var
                 buffer.splice(
                     f"""\
-                    {result_value}, {result_index} = triton_helpers.{helper}({value}, {index}, {dim})
+                    {result_value}, {result_index} = {call}
                     {result_value} = {self.reduction_resize(f"{result_value}")}
                     {result_index} = {self.reduction_resize(f"{result_index}")}
                     """
@@ -6681,14 +6856,14 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
             elif result_kind == "value":
                 buffer.splice(
                     f"""\
-                    {result_var}_val, {result_var}_idx = triton_helpers.{helper}({value}, {index}, {dim})
+                    {result_var}_val, {result_var}_idx = {call}
                     {result_var} = {self.reduction_resize(f"{result_var}_val")}
                     """
                 )
             else:
                 buffer.splice(
                     f"""\
-                    {result_var}_val, {result_var}_idx = triton_helpers.{helper}({value}, {index}, {dim})
+                    {result_var}_val, {result_var}_idx = {call}
                     {result_var} = {self.reduction_resize(f"{result_var}_idx")}
                     """
                 )
@@ -6846,6 +7021,7 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
                     whole_tile=True,
                 )
             elif reduction_type == "welford_reduce":
+                self.has_welford_reduction = True
                 if self.cooperative_reduction:
                     # cooperative reductions require full welford for correctness
                     result_var = self.welford_reduce(
@@ -6857,6 +7033,7 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
                     # taking two reductions doesn't increase memory usage.
                     result_var = self.welford_reduce_fallback(dtype, value)
             elif reduction_type == "welford_combine":
+                self.has_welford_reduction = True
                 if not isinstance(masked_value, Sequence):
                     raise AssertionError(f"expected Sequence, got {type(masked_value)}")
                 (mean, m2, weight) = masked_value
@@ -6992,11 +7169,14 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
                 if scalar_argreduce:
                     helper = argreduce_helper(True)
                     block_index = f"tl.broadcast_to({where_cond(index_var, index_max)}, {self.dense_size_str()})"
+                    block_call = ordered_reduction_call(
+                        f"triton_helpers.{helper}",
+                        [where_cond(value, default), block_index],
+                        dim,
+                    )
                     self.compute.splice(
                         f"""\
-                    {accumulator}_block, {accumulator_index}_block = triton_helpers.{helper}(
-                        {where_cond(value, default)}, {block_index}, {dim}
-                    )
+                    {accumulator}_block, {accumulator_index}_block = {block_call}
                     {accumulator}, {accumulator_index} = triton_helpers.{root_op}imum_with_index(
                         {accumulator}, {accumulator_index}, {accumulator}_block, {accumulator_index}_block
                     )
@@ -7036,6 +7216,7 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
                         argreduce_result_kind(),
                     )
             elif is_welford_reduction(reduction_type):
+                self.has_welford_reduction = True
                 result_var = self.welford_reduce(
                     result_var, reduction_type, value, where_cond, acc_type, dtype
                 )
@@ -7050,11 +7231,12 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
                 self.body.writeline(
                     f"{accumulator_sum} = tl.full({scalar_size_str}, 0.0, {acc_type})"
                 )
+                twin, order = reduction_order_twin()
                 self.compute.splice(
                     f"""
-                    {accumulator_max}, {accumulator_sum} = triton_helpers.online_softmax_reduce_scalar_combine(
+                    {accumulator_max}, {accumulator_sum} = triton_helpers.online_softmax_reduce_scalar_combine{twin}(
                         {accumulator_max}, {accumulator_sum}, {value}, {cond or True}, {dim},
-                        {config.use_fast_math}, {config.strict_signed_zero}
+                        {config.use_fast_math}, {config.strict_signed_zero}{order}
                     )
                     """
                 )
@@ -7325,11 +7507,12 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
         accumulator_max = self.reduction_collapse_dims(buffer, accumulator_max, dtype)
         accumulator_sum = self.reduction_collapse_dims(buffer, accumulator_sum, dtype)
         result_max, result_sum = [str(self.cse.newvar(dtype=dtype)) for _ in range(2)]
+        twin, order = reduction_order_twin()
         buffer.splice(
             f"""
-            {result_max}, {result_sum} = triton_helpers.online_softmax_reduce(
+            {result_max}, {result_sum} = triton_helpers.online_softmax_reduce{twin}(
                 {accumulator_max}, {accumulator_sum}, {dim},
-                {config.use_fast_math}, {config.strict_signed_zero})
+                {config.use_fast_math}, {config.strict_signed_zero}{order})
             {result_max} = {self.reduction_resize(f"{result_max}")}
             {result_sum} = {self.reduction_resize(f"{result_sum}")}
             """
@@ -7345,7 +7528,9 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
             self.reduction_collapse_dims(buffer, value, dtype)
             for value in (mean, m2, weight)
         )
-        welford = f"triton_helpers.welford({mean}, {m2}, {weight}, {dim})"
+        welford = ordered_reduction_call(
+            "triton_helpers.welford", [mean, m2, weight], dim
+        )
 
         def reduced_shape(shape):
             return tuple(shape[0:dim] + shape[dim + 1 :])
@@ -7465,11 +7650,12 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
     ):
         accumulator_max = self.reduction_collapse_dims(buffer, peer_max, dtype)
         accumulator_sum = self.reduction_collapse_dims(buffer, peer_sum, dtype)
+        twin, order = reduction_order_twin()
         buffer.splice(
             f"""
-            {result_max}, {result_sum} = triton_helpers.online_softmax_reduce(
+            {result_max}, {result_sum} = triton_helpers.online_softmax_reduce{twin}(
                 {accumulator_max}, {accumulator_sum}, {dim},
-                {config.use_fast_math}, {config.strict_signed_zero})
+                {config.use_fast_math}, {config.strict_signed_zero}{order})
             {result_max} = {self.reduction_resize(f"{result_max}")}
             {result_sum} = {self.reduction_resize(f"{result_sum}")}
             """
@@ -7609,7 +7795,7 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
         reduce_fn = get_triton_reduction_function(reduction_type)
         return self.cse.generate(
             self.compute,
-            f"{reduce_fn}({value}, {axis})",
+            ordered_reduction_call(reduce_fn, [value], axis),
             dtype=dtype,
             shape=shape,
         )
@@ -8165,7 +8351,7 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
                     )
                     newval = self.cse.generate(
                         self.body,
-                        f"{triton_reduction_function}({var}, 0)",
+                        ordered_reduction_call(triton_reduction_function, [var], 0),
                         dtype=var.dtype,
                         shape=("R0_BLOCK",),
                     )
@@ -8640,6 +8826,9 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
                 config.incremental_autotune_max_dispatches
             )
 
+        if per_kernel_reduction_order():
+            inductor_meta["per_kernel_reduction_order"] = True
+
         if config.write_are_deterministic_algorithms_enabled:
             inductor_meta["are_deterministic_algorithms_enabled"] = (
                 torch.are_deterministic_algorithms_enabled()
@@ -8703,6 +8892,8 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
                 self.has_load_with_contiguous_rdim
                 or self.has_store_with_contiguous_rdim
             )
+        if self.has_welford_reduction and per_kernel_reduction_order():
+            out["has_welford"] = True
         if self.tma_min_block_sizes:
             out["tma_min_block_sizes"] = self.tma_min_block_sizes
         if self.uses_tma:
@@ -8905,6 +9096,8 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
 
         if name is None:
             code.splice(self.gen_common_triton_imports())
+            if self.inside_reduction:
+                reduction_order_module_default(code)
             device_type = V.graph.get_current_device_or_throw().type
             if driver_setup := self.gen_driver_setup(device_type):
                 code.splice(driver_setup)
