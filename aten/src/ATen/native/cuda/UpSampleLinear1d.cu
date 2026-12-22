@@ -40,9 +40,8 @@ struct LinearScale {
 // First input read by output pixel `output_pos`, computed with the same
 // rounded source coordinate as the forward kernel. Input `p` is read by an
 // output when this base is `p` or `p - 1` (the second tap is `base + 1`).
-// The coordinate is clamped into the input like the forward's
-// guard_index_and_lambda: for large sizes fp32 can round the coordinate to
-// input_size itself, which no input owns.
+// For large sizes fp32 can round the coordinate to input_size itself, which
+// no input owns, so it is clamped into the input before narrowing.
 template <typename accscalar_t>
 __device__ __forceinline__ int linear_source_base(
     const LinearScale<accscalar_t> scale,
@@ -65,7 +64,7 @@ __device__ __forceinline__ void compute_output_range(
     int& min_output,
     int& max_output) {
   if (scale.scale == static_cast<accscalar_t>(0)) {
-    // A single output reads only the first two inputs; others contribute nothing.
+    // A single output reads the first two inputs; nothing else contributes.
     min_output = 0;
     max_output = input_pos <= 1 ? output_size - 1 : -1;
     return;
@@ -88,8 +87,9 @@ __device__ __forceinline__ void compute_output_range(
   // the narrowing to int cannot overflow, then refine below using the exact
   // forward mapping.
   int first;
-  // With align_corners=false the source index is clamped from below at 0, so
-  // every output participates in input 0 and input 1.
+  // With align_corners=false the source index of the first output is clamped
+  // from below at 0, so inputs 0 and 1 can be read by any output; skip the
+  // estimate and refine from 0.
   if (input_pos <= 1 || !(lo > static_cast<accscalar_t>(0))) {
     first = 0;
   } else if (lo >= static_cast<accscalar_t>(output_size)) {

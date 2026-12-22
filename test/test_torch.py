@@ -1773,7 +1773,7 @@ class TestTorchDeviceType(TestCase):
     @onlyCUDA
     @skipIfRocm
     @skipIfTorchInductor("https://github.com/pytorch/pytorch/issues/113707")
-    def test_deterministic_interpolate_linear_edge_cases(self, device):
+    def test_deterministic_interpolate_linear_noncontiguous_grad(self, device):
         # Non-contiguous grad tensors through the backward out overload; padding
         # must remain untouched.
         input_size, output_size = [1, 4, 6], [10]
@@ -1821,7 +1821,8 @@ class TestTorchDeviceType(TestCase):
         self.assertEqual(grad_input.sum().item(), 1.0)
 
         # Zero scale at a single output: finite gradients give [g, 0, 0], and an
-        # infinite upstream gradient keeps the aliased 0 * Inf behavior.
+        # infinite upstream gradient makes input 1 NaN through its zero-weight
+        # alias, matching the atomic kernel.
         x = torch.randn(2, 1, 3, device=device, requires_grad=True)
         with DeterministicGuard(True):
             y = torch.nn.functional.interpolate(x, size=1, mode="linear", align_corners=True)
@@ -1841,16 +1842,16 @@ class TestTorchDeviceType(TestCase):
 
     @onlyCUDA
     @skipIfRocm
-    @largeTensorTest("9GB")
     def test_deterministic_interpolate_linear_width_limit(self, device):
-        # Widths past INT_MAX cannot be narrowed for the gather kernels. The
-        # check runs after the copy fast path, so grad_input must differ in size
-        # from grad_output to reach it.
-        with self.assertRaisesRegex(RuntimeError, "width exceeds"):
-            torch.ops.aten.upsample_linear1d_backward.grad_input(
-                torch.empty(1, 1, 2, device=device),
-                [2], [1, 1, 2**31], False, None,
-                grad_input=torch.empty(1, 1, 2**31, device=device))
+        # Widths past INT_MAX cannot be narrowed for the gather kernels. An
+        # expanded view keeps the allocation tiny while the logical width
+        # reaches the check.
+        width = 2**31
+        grad_output = torch.empty(1, 1, 1, device=device).expand(1, 1, width)
+        with DeterministicGuard(True), self.assertRaisesRegex(
+                RuntimeError, "width exceeds"):
+            torch.ops.aten.upsample_linear1d_backward.default(
+                grad_output, [width], [1, 1, 2], False, None)
 
     @skipIfTorchInductor("https://github.com/pytorch/pytorch/issues/113707")
     def test_nondeterministic_alert_interpolate_bicubic(self, device):
