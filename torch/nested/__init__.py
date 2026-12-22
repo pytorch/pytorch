@@ -40,7 +40,7 @@ def as_nested_tensor(
     the nested tensor.
 
     With jagged layout, an empty list gives shape ``(0, j)`` with a ragged
-    dimension ``j``. Omitted dtype and device use the defaults of :func:`torch.empty`.
+    dimension ``j``.
 
     Args:
         ts (Tensor or List[Tensor] or Tuple[Tensor]): a tensor to treat as a nested tensor OR a
@@ -225,7 +225,7 @@ def nested_tensor(
     :ref:`Autograd mechanics <autograd-mechanics>`) from :attr:`tensor_list` a list of tensors.
 
     With jagged layout, an empty list gives shape ``(0, j)`` with a ragged
-    dimension ``j``. Omitted dtype and device use the defaults of :func:`torch.empty`.
+    dimension ``j``.
 
     Args:
         tensor_list (List[array_like]): a list of tensors, or anything that can be passed to torch.tensor,

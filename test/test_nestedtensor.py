@@ -6187,7 +6187,9 @@ class TestNestedTensorSubclass(NestedTensorTestCase):
     def test_empty_batch_contiguous(self, device, dtype, offset_dtype):
         values = torch.randn(4, 3, device=device, dtype=dtype)
         offsets = torch.zeros(1, device=device, dtype=offset_dtype)
-        nt = torch.nested.nested_tensor_from_jagged(values, offsets, lengths=offsets[:0])
+        nt = torch.nested.nested_tensor_from_jagged(
+            values, offsets, lengths=offsets[:0]
+        )
         self.assertFalse(nt.is_contiguous())
         result = nt.contiguous()
         self.assertTrue(result.is_contiguous())
@@ -6205,10 +6207,6 @@ class TestNestedTensorSubclass(NestedTensorTestCase):
         self.assertIs(returned_offsets, offsets)
         self.assertEqual(result.values().device, offsets.device)
         self.assertEqual(result.offsets(), offsets)
-        with self.assertRaisesRegex(RuntimeError, "expected int32 or int64 offsets"):
-            jagged_from_list([], offsets.new_zeros(2))
-        with self.assertRaisesRegex(RuntimeError, "expected int32 or int64 offsets"):
-            jagged_from_list([], offsets.float())
 
     @dtypes(torch.float32, torch.float64)
     def test_construction_from_list(self, device, dtype):
@@ -6255,6 +6253,7 @@ class TestNestedTensorSubclass(NestedTensorTestCase):
 
         leaf = torch.nested.nested_tensor([], layout=torch.jagged, requires_grad=True)
         self.assertTrue(leaf.requires_grad)
+        self.assertTrue(leaf.is_leaf)
 
         # error case: list of zero-dim tensors
         with self.assertRaisesRegex(

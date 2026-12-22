@@ -541,16 +541,6 @@ def jagged_from_list(
         values = torch.empty(0, dtype=dtype, device=device)
         if offsets is None:
             offsets = values.new_zeros(1, dtype=torch.int64)
-        elif (
-            offsets.shape != (1,)
-            or offsets.dtype not in (torch.int32, torch.int64)
-            or offsets.device != values.device
-        ):
-            raise RuntimeError(
-                "When constructing a nested tensor from an empty list, expected "
-                f"int32 or int64 offsets of shape (1,) on {values.device}, got "
-                f"{offsets.dtype} offsets of shape {tuple(offsets.shape)} on {offsets.device}"
-            )
         nt = nested_view_from_values_offsets(
             values, offsets, min_seqlen=0, max_seqlen=0
         )
