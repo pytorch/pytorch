@@ -9,7 +9,6 @@
 #include <ATen/FunctionalTensorWrapper.h>
 #include <ATen/DTensorState.h>
 #include <c10/core/impl/FakeTensorModeTLS.h>
-#include <c10/util/irange.h>
 
 namespace at {
 
@@ -31,9 +30,7 @@ ThreadLocalState::ThreadLocalState()
       deterministic_algorithms_override_(at::getDeterministicAlgorithmsOverride()),
       saved_objects_(at::impl::ThreadLocalPythonObjects::get_state()) {
 #if !defined(CAFFE2_IS_XPLAT_BUILD) && !defined(C10_MOBILE) && !defined(BUILD_LITE_INTERPRETER)
-  for(size_t i=0; i<autocast_dtypes_.size(); i++) {
-     autocast_dtypes_[i] = at::autocast::get_autocast_dtype(static_cast<at::DeviceType>(i));
-  }
+  autocast_dtypes_ = at::autocast::detail::get_autocast_dtypes();
 #endif
 }
 
@@ -89,9 +86,7 @@ void ThreadLocalState::setThreadLocalState(
 
   at::impl::ThreadLocalPythonObjects::set_state(state.saved_objects_);
 #if !defined(CAFFE2_IS_XPLAT_BUILD) && !defined(C10_MOBILE) && !defined(BUILD_LITE_INTERPRETER)
-  for(const auto i : c10::irange(state.autocast_dtypes_.size())) {
-     at::autocast::set_autocast_dtype(static_cast<at::DeviceType>(i), state.autocast_dtypes_[i]);
-  }
+  at::autocast::detail::set_autocast_dtypes(state.autocast_dtypes_);
 #endif
 }
 

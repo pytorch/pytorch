@@ -2,6 +2,7 @@
 
 
 import torch
+from torch.amp.autocast_mode import _get_autocast_dtypes
 from torch.testing._internal.autocast_test_lists import (
     AutocastCPUTestLists,
     TestAutocast,
@@ -261,6 +262,31 @@ class TestAutocastDevice(TestCase):
 
         finally:
             torch._C._set_cached_tensors_enabled(False)
+
+    def test_autocast_dtype_in_backward(self, device):
+        device_type = torch.device(device).type
+        original = _get_autocast_dtypes()
+        dtype = original[device_type]
+        other = torch.float16 if dtype == torch.bfloat16 else torch.bfloat16
+        expected = {**original, device_type: other}
+        seen = []
+
+        def record_dtypes(grad):
+            seen.append(_get_autocast_dtypes())
+            # The engine must undo changes made by the hook.
+            torch.set_autocast_dtype(device_type, dtype)
+
+        x = torch.ones((), device=device, requires_grad=True)
+        x.register_hook(record_dtypes)
+        # The dtype is part of TLS even when casting is disabled.
+        with torch.autocast(device_type, dtype=other, enabled=False):
+            x.square().backward()
+            self.assertEqual(_get_autocast_dtypes(), expected)
+            with torch.autocast(device_type, dtype=dtype):
+                x.square().backward()
+            x.square().backward()
+        self.assertEqual(seen, [expected, original, expected])
+        self.assertEqual(_get_autocast_dtypes(), original)
 
     # index_put under AMP follows a cast policy called "promote",
     # https://github.com/pytorch/pytorch/blob/4fcd15a667df5b80e81db6563d8d3123a0cbd051/aten/src/ATen/autocast_mode.h#L205-L230
