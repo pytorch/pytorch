@@ -2620,8 +2620,7 @@ class Kernel(CodeGen, Generic[CSEVariableType]):
           incremental autotuning tunes kernels at replay, so the next check does not
           cover it.
         - triton.autotune_at_compile_time, whose autotune block compiles every kernel
-          with the graph. Dual kernels are not built in that mode yet, so this check
-          only takes effect once they are."""
+          with the graph."""
         return (
             self.dual_index_dtype_version == "i64"
             and not config.triton.autotune_at_compile_time
