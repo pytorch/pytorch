@@ -4106,7 +4106,6 @@ class DistributedTest:
             not IS_ACCEL_BACKEND,
             "Only NCCL and XCCL support all_to_all",
         )
-        @skip_if_rocm_multiprocess
         def test_all_to_all_cuda(self):
             group, group_id, rank = self._init_global_test()
             rank_to_GPU = init_multigpu_helper(dist.get_world_size(), BACKEND)
@@ -4123,7 +4122,6 @@ class DistributedTest:
             not IS_ACCEL_BACKEND,
             "Only NCCL and XCCL support all_to_all",
         )
-        @skip_if_rocm_multiprocess
         def test_all_to_all_cuda_complex(self):
             group, group_id, rank = self._init_global_test()
             rank_to_GPU = init_multigpu_helper(dist.get_world_size(), BACKEND)
@@ -4257,7 +4255,6 @@ class DistributedTest:
             not IS_ACCEL_BACKEND,
             "Only NCCL and XCCL support all_to_all",
         )
-        @skip_if_rocm_multiprocess
         def test_all_to_all_full_group_cuda(self):
             group, group_id, rank = self._init_full_group_test()
             rank_to_GPU = init_multigpu_helper(dist.get_world_size(), BACKEND)
