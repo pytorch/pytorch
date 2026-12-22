@@ -243,6 +243,46 @@ Below table is showing the stability status for fused implementations:
     :class:`SGD`;beta;beta;beta
 ```
 
+(optimizer-dict)=
+
+## Combining several optimizers
+
+{class}`OptimizerDict` holds several optimizers and drives them as one, with a
+single {func}`~OptimizerDict.step` and a single {func}`~OptimizerDict.state_dict`.
+For example, to train the hidden weight matrices with {class}`Muon` and all other
+parameters with {class}`AdamW`:
+
+```python
+muon_params, adamw_params = [], []
+for name, param in model.named_parameters():
+    is_hidden_matrix = param.ndim == 2 and "embed" not in name
+    (muon_params if is_hidden_matrix else adamw_params).append(param)
+
+optimizer = optim.OptimizerDict({
+    "muon": optim.Muon(muon_params, lr=1e-3),
+    "adamw": optim.AdamW(adamw_params, lr=3e-4),
+})
+scheduler = ExponentialLR(optimizer, gamma=0.9)
+
+for epoch in range(20):
+    for input, target in dataset:
+        optimizer.zero_grad()
+        loss_fn(model(input), target).backward()
+        optimizer.step()
+    scheduler.step()
+
+# {"muon": <state dict of Muon>, "adamw": <state dict of AdamW>}
+torch.save(optimizer.state_dict(), PATH)
+```
+
+```{eval-rst}
+.. autosummary::
+    :toctree: generated
+    :nosignatures:
+
+    OptimizerDict
+```
+
 (functional-optimizer-api)=
 
 ## Functional optimizer API
