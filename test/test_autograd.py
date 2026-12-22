@@ -10749,7 +10749,8 @@ Done""",
                 (gx,) = torch.autograd.grad(out.sum(), x, create_graph=True)
                 self.assertEqual(gx, 2 * x)
                 with self.assertRaisesRegex(
-                    RuntimeError, "SquareBackward: cannot differentiate through backward"
+                    RuntimeError,
+                    "SquareBackward: cannot differentiate through backward",
                 ):
                     torch.autograd.grad(gx.sum(), x)
 
