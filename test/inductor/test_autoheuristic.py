@@ -92,7 +92,6 @@ class AutoHeuristicTestDevice(AutoHeuristicTestBase):
         self.run_mm(device)
         self.assertFalse(os.path.exists(self.get_path_to_autoheuristic_log("pad_mm")))
 
-    @skipIfXpu(msg="AutoHeuristic doesn't currently work on the XPU stack")
     @inductor_config.patch("autoheuristic_collect.pad_mm", True)
     def test_autoheuristic_pad_mm_collect_data(self, device):
         # this test ensures that data is collected for pad_mm when autoheuristic_collect.pad_mm=True
@@ -144,7 +143,11 @@ class AutoHeuristicTestCuda(AutoHeuristicTestBase):
         self.assertEqual(num_lines, 5)
 
         shared_memory = get_gpu_shared_memory()
-        device_capa = list(torch.cuda.get_device_capability())
+        device_capa = (
+            list(torch.cuda.get_device_capability())
+            if torch.cuda.is_available()
+            else [0, 0]
+        )
 
         with open(path) as file:
             lines = file.readlines()
