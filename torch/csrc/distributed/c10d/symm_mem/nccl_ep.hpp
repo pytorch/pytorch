@@ -18,10 +18,18 @@ enum class NcclEpLayout : int64_t {
   Flat = 3,
 };
 
+// Values mirror ncclEpHtFlow_t without exposing native headers here.
+enum class NcclEpHtFlow : int64_t { Auto = 0, PushPull = 1, PullPush = 2 };
+
 struct NcclEpGroup : c10::intrusive_ptr_target {
   void* group{nullptr}; // ncclEpGroup_t, opaque to avoid including nccl_ep.h
   std::string group_name;
   int64_t num_local_experts{0};
+  int64_t world_size{0};
+  int64_t max_dispatch_tokens_per_rank{0};
+  int64_t max_recv_tokens_per_rank{0};
+  int64_t max_token_bytes{0};
+  c10::DeviceIndex device{-1};
 
   NcclEpGroup() = default;
   ~NcclEpGroup();
@@ -42,6 +50,10 @@ struct NcclEpHandle : c10::intrusive_ptr_target {
   at::Tensor topk_idx;
   at::Tensor recv_total_counter;
   at::Tensor recv_expert_counter;
+  // A failed update may already have cached the new pointers. Preserve both
+  // versions until the native handle is destroyed.
+  at::Tensor failed_update_topk_idx;
+  at::Tensor failed_update_expert_counter;
 
   NcclEpHandle(
       c10::intrusive_ptr<NcclEpGroup> group,
@@ -66,13 +78,26 @@ TORCH_API c10::intrusive_ptr<NcclEpGroup> nccl_ep_create_group(
     int64_t num_experts,
     int64_t max_dispatch_tokens_per_rank,
     int64_t max_recv_tokens_per_rank,
-    int64_t max_token_bytes);
+    int64_t max_token_bytes,
+    NcclEpHtFlow ht_flow = NcclEpHtFlow::Auto);
 
+// Expert-major alignment is measured in receive rows. The reported expert
+// counts include padded rows.
 TORCH_API c10::intrusive_ptr<NcclEpHandle> nccl_ep_create_handle(
     const c10::intrusive_ptr<NcclEpGroup>& group,
     const at::Tensor& topk_idx,
     const std::optional<at::Tensor>& recv_expert_counter,
-    NcclEpLayout layout);
+    NcclEpLayout layout,
+    int64_t alignment = 1);
+
+// Every rank updates in the same collective order using the original top-k
+// shape and device. Native callers serialize conflicting host accesses and
+// order operations across CUDA streams. A backend failure invalidates the
+// handle.
+TORCH_API void nccl_ep_update_handle(
+    const c10::intrusive_ptr<NcclEpHandle>& handle,
+    const at::Tensor& topk_idx,
+    const std::optional<at::Tensor>& recv_expert_counter);
 
 TORCH_API int64_t nccl_ep_handle_get_num_recv_tokens(
     const c10::intrusive_ptr<NcclEpHandle>& handle);
