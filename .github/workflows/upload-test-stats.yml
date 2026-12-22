@@ -35,6 +35,7 @@ on:
       - inductor-perf-nightly-rocm-mi300
       - inductor-perf-nightly-rocm-mi350
       - mac-mps
+      - mac-mps-large
     types:
       - completed
 

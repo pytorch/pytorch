@@ -1,0 +1,54 @@
+# Owner(s): ["module: mps"]
+# Runs only the MPS large tensor tests (largeTensorTest / largeMPSBufferTest),
+# which the other MPS jobs skip. Runs daily on main and on PRs labeled
+# ciflow/mps-large.
+name: mac-mps-large
+
+on:
+  push:
+    tags:
+      - ciflow/mps-large/*
+  schedule:
+    - cron: 17 9 * * *  # about 2:17am PDT
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref_name }}-${{ github.ref_type == 'branch' && github.sha }}-${{ github.event_name == 'workflow_dispatch' }}-${{ github.event_name == 'schedule' }}
+  cancel-in-progress: true
+
+permissions: read-all
+
+jobs:
+  check-ci:
+    if: ${{ (github.event_name != 'schedule' || github.repository == 'pytorch/pytorch') && github.repository_owner == 'pytorch' }}
+    uses: ./.github/workflows/_check-ci.yml
+
+  macos-py3-arm64-build:
+    needs: check-ci
+    name: macos-py3-arm64
+    uses: ./.github/workflows/_mac-build.yml
+    with:
+      build-environment: macos-py3-arm64
+      runner-type: macos-m1-stable
+      build-generates-artifacts: true
+      # To match the one pre-installed in the m1 runners
+      python-version: 3.12.7
+      test-matrix: |
+        { include: [
+          { config: "mps_large", shard: 1, num_shards: 1, runner: "macos-m1-15" },
+          { config: "mps_large", shard: 1, num_shards: 1, runner: "macos-m2-26" },
+          { config: "mps_large", shard: 1, num_shards: 1, runner: "macos-m2-27" },
+        ]}
+    secrets: inherit
+
+  macos-py3-arm64-mps-large-test:
+    name: macos-py3-arm64-mps-large
+    uses: ./.github/workflows/_mac-test.yml
+    needs: macos-py3-arm64-build
+    with:
+      build-environment: ${{ needs.macos-py3-arm64-build.outputs.build-environment }}
+      # Same as the build job
+      python-version: 3.12.7
+      test-matrix: ${{ needs.macos-py3-arm64-build.outputs.test-matrix }}
+      disable-monitor: false
+    secrets: inherit

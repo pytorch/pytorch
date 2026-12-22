@@ -3753,7 +3753,7 @@ class TestReductionsDevice(TestCase):
         # mean_cuda is not implemented for ComplexHalf
         err_msg = "not implemented for 'ComplexHalf'"
         ctx = self.assertRaisesRegex(
-            RuntimeError, err_msg) if dtype is torch.chalf else contextlib.nullcontext()
+            RuntimeError, err_msg) if dtype is torch.chalf and torch.device(device).type != "mps" else contextlib.nullcontext()
         with ctx:
             self.assertEqual(torch.mean(t), expected)
 
