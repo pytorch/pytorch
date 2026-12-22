@@ -4129,6 +4129,8 @@ def _run_compare_backed_unbacked(runner, args):
                 )
                 if err_match:
                     print("FAILED", flush=True)
+                    for line in (stdout + stderr).strip().splitlines()[-15:]:
+                        print(f"    | {line}", flush=True)
                 else:
                     print("SKIP", flush=True)
 
