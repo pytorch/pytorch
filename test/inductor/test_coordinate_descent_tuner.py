@@ -477,6 +477,7 @@ class TestCoordinateDescentTuner(TestCase):
             "compilation_forbidden",
         ],
     )
+    @config.patch(coordinate_descent_compile_ahead=True)
     def test_coordesc_compiles_here_without_subprocess_workers(self, case):
         """With thread workers, a kernel def outside its module file, an unstarted
         pool, or forbidden compilation, coordesc compiles in this process and never
@@ -511,6 +512,7 @@ class TestCoordinateDescentTuner(TestCase):
     @parametrize(
         "error", [RuntimeError, BrokenPipeError], name_fn=lambda error: error.__name__
     )
+    @config.patch(coordinate_descent_compile_ahead=True)
     def test_coordesc_falls_back_when_pool_breaks(self, error):
         """The pool fails on its second job: coordinate descent waits for the first
         job, sends no more, and benchmarks the same configs as without workers."""
@@ -599,6 +601,7 @@ class TestCoordinateDescentTuner(TestCase):
             )
 
     @unittest.skipIf(getattr(triton, "knobs", None) is None, "needs triton.knobs")
+    @config.patch(coordinate_descent_compile_ahead=True)
     def test_coordesc_compiles_candidates_in_workers(self):
         """With a ready compile pool, the workers compile the coordesc candidates and
         this process loads each one from Triton's disk cache. The winner is the
