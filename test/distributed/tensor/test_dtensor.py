@@ -1369,21 +1369,27 @@ class DTensorMeshTest(DTensorTestBase):
 
     @with_comms
     def test_equal_disjoint_sub_meshes(self):
-        # The (2, 2) sub-meshes [0, 1, 2, 3] and [4, 5, 6, 7] run equal on
-        # their own tensors. Only rank 7 holds a different shard, so equal
-        # must be False on [4, 5, 6, 7] and True on [0, 1, 2, 3].
+        # Disjoint sub-meshes run equal on their own tensors. Only ranks 4 to 7
+        # compare different tensors, so equal must stay True on ranks 0 to 3.
         mesh_3d = init_device_mesh(
             self.device_type, (2, 2, 2), mesh_dim_names=("dp", "tp", "cp")
         )
-        sub_mesh = mesh_3d["tp", "cp"]
-        placements = [Shard(0), Shard(0)]
-        tensor = torch.arange(4.0)
+        tensor = torch.arange(8.0)
         other = tensor.clone()
         if self.rank >= 4:
             other[-1] = 99.0
-        dtensor = distribute_tensor(tensor, sub_mesh, placements)
-        other_dtensor = distribute_tensor(other, sub_mesh, placements)
-        self.assertEqual(torch.equal(dtensor, other_dtensor), self.rank < 4)
+
+        def equal_on(mesh):
+            placements = [Shard(0)] * mesh.ndim
+            return torch.equal(
+                distribute_tensor(tensor, mesh, placements, src_data_rank=None),
+                distribute_tensor(other, mesh, placements, src_data_rank=None),
+            )
+
+        self.assertEqual(equal_on(mesh_3d["tp", "cp"]), self.rank < 4)
+        self.assertEqual(equal_on(mesh_3d["cp"]), self.rank < 4)
+        # On the full mesh, every rank must see the shard that differs.
+        self.assertFalse(equal_on(mesh_3d))
 
     @with_comms
     def test_distribute_partial_sum_integer_sub_mesh(self):

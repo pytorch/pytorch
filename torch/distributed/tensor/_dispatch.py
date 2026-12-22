@@ -568,21 +568,23 @@ class OpDispatcher:
                 # to simulate logical and.
                 if not (local_results is None or isinstance(local_results, bool)):
                     raise AssertionError
-                r = torch.tensor(
-                    int(local_results) if local_results is not None else 1,
-                    device=compute_mesh.device_type,
-                )
-                # Reduce only over the compute mesh, one mesh dim at a time, so
-                # that disjoint sub-meshes do not mix their results. Ranks that
-                # are not part of the mesh keep the default value True.
                 if participating:
+                    # Reduce only over the compute mesh, one mesh dim at a time,
+                    # so that disjoint sub-meshes do not mix their results.
+                    r = torch.tensor(
+                        int(local_results), device=compute_mesh.device_type
+                    )
                     for mesh_dim in range(compute_mesh.ndim):
-                        dist.all_reduce(
-                            r,
-                            op=dist.ReduceOp.MIN,
-                            group=compute_mesh.get_group(mesh_dim),
-                        )
-                local_results = bool(r.item())
+                        if compute_mesh.size(mesh_dim) > 1:
+                            dist.all_reduce(
+                                r,
+                                op=dist.ReduceOp.MIN,
+                                group=compute_mesh.get_group(mesh_dim),
+                            )
+                    local_results = bool(r.item())
+                else:
+                    # Ranks outside the mesh take no part in the comparison.
+                    local_results = True
 
         if is_inplace_op:
             # inplace op should return self instead of re-wrapping
