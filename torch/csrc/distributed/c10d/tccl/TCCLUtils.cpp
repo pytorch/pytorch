@@ -1,6 +1,6 @@
 #ifdef USE_C10D_TCCL
 
-#include <torch/csrc/distributed/c10d/TCCLUtils.hpp>
+#include <torch/csrc/distributed/c10d/tccl/TCCLUtils.hpp>
 
 #include <arpa/inet.h>
 #include <dlfcn.h>
