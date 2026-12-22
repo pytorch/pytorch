@@ -10412,6 +10412,44 @@ def forward(self, c_lifted_tensor_0, x):
     return (x,)""",
         )
 
+    def test_batch_norm_cpu_noncontiguous_view(self):
+        # https://github.com/pytorch/pytorch/issues/192668
+        class M(torch.nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.bn = torch.nn.BatchNorm1d(4)
+
+            def forward(self, x):
+                return self.bn(x.transpose(1, 2)).view(-1)
+
+        m = M().eval()
+        x = torch.randn(2, 3, 4)
+        ep = export(m, (x,), dynamic_shapes=({0: Dim.DYNAMIC},))
+        ep = ep.run_decompositions()
+        x = torch.randn(5, 3, 4)
+        self.assertEqual(ep.module()(x), m(x))
+
+    def test_batch_norm_cpu_no_extra_constraint(self):
+        # The input is channels-last contiguous for every width. Comparing its batch
+        # stride of 30 with the other dimensions would limit the width to 5.
+        class M(torch.nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.bn = torch.nn.BatchNorm2d(3)
+
+            def forward(self, x):
+                w = x.size(1)
+                return self.bn(x.as_strided((1, 3, 2, w), (30, 1, 3 * w, 3)))
+
+        m = M().eval()
+        ep = export(
+            m,
+            (torch.randn(2, 4, 3),),
+            dynamic_shapes=({1: Dim("width", min=2, max=9)},),
+        )
+        x = torch.randn(2, 9, 3)
+        self.assertEqual(ep.module()(x), m(x))
+
     def test_decomp_batch_norm_functional_predispatch(self):
         class ConvBatchnorm(torch.nn.Module):
             def __init__(self) -> None:

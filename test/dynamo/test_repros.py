@@ -668,6 +668,23 @@ class ReproTests(torch._dynamo.test_case.TestCase):
         self.assertEqual(foo.new, expected_new)
         self.assertEqual(cnt.frame_count, 1)
 
+    @parametrize("backend", ["eager", "aot_eager_decomp_partition"])
+    def test_batch_norm_cpu_noncontiguous_view(self, backend):
+        # https://github.com/pytorch/pytorch/issues/192668
+        def fn(x):
+            mean, var = torch.zeros(4), torch.ones(4)
+            return F.batch_norm(x, mean, var, training=True).view(-1)
+
+        x = torch.randn(2, 3, 4).transpose(1, 2)
+        x_ref = x.clone().requires_grad_()
+        x_opt = x.clone().requires_grad_()
+        expected = fn(x_ref)
+        actual = torch.compile(fn, backend=backend, fullgraph=True)(x_opt)
+        self.assertEqual(actual, expected)
+        expected.sin().sum().backward()
+        actual.sin().sum().backward()
+        self.assertEqual(x_opt.grad, x_ref.grad)
+
     def test_nn_parameter(self):
         def test_fn():
             a = torch.nn.Parameter(torch.randn(5, 5))

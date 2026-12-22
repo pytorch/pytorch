@@ -2141,6 +2141,62 @@ def _fused_rms_norm_backward(
     )
 
 
+def _is_contiguous_in_any_format(t: Tensor) -> bool:
+    return utils.is_contiguous_or_false(
+        t
+    ) or utils.is_channels_last_contiguous_or_false(t)
+
+
+def _batch_norm_cpu_memory_format(
+    input: Tensor,
+    *params: Tensor | None,
+    grad_out: Tensor | None = None,
+) -> torch.memory_format | None:
+    # The CPU kernels in Normalization.cpp allocate their output in this format
+    # instead of preserving the strides of the input. None means unknown.
+    from torch.fx.experimental.symbolic_shapes import has_free_unbacked_symbols
+
+    tensors = [input] if grad_out is None else [input, grad_out]
+    # Here the format can depend on the unbacked values, and asking for it can raise.
+    if input.dim() in (4, 5) and any(
+        has_free_unbacked_symbols((*t.shape, *t.stride())) for t in tensors
+    ):
+        return None
+    all_contiguous = (
+        all(_is_contiguous_in_any_format(t) for t in tensors)
+        and all(p is None or utils.is_contiguous_or_false(p) for p in params)
+        and (
+            grad_out is None
+            or suggest_memory_format(input) == suggest_memory_format(grad_out)
+        )
+    )
+    if not all_contiguous:
+        return suggest_memory_format(input)
+    # Same as suggest_memory_format_contig in Normalization.cpp: an input that is
+    # contiguous in both formats counts as contiguous.
+    if utils.is_contiguous_or_false(input):
+        return torch.contiguous_format
+    return torch.channels_last if input.dim() == 4 else torch.channels_last_3d
+
+
+def _cast_and_restride(
+    x: Tensor, dtype: torch.dtype, memory_format: torch.memory_format | None
+) -> Tensor:
+    from torch.fx.experimental.symbolic_shapes import statically_known_true
+
+    if memory_format is None:  # keep the strides
+        return x.to(dtype=dtype)
+    if memory_format == torch.contiguous_format:
+        strides = utils.make_contiguous_strides_for(x.shape)
+    else:
+        # pyrefly: ignore [bad-specialization]
+        strides = utils.make_channels_last_strides_for(x.shape)
+    if all(statically_known_true(a == b) for a, b in zip(x.stride(), strides)):
+        return x.to(dtype=dtype)
+    # Without copy=True, to() can return x with its old strides.
+    return x.to(dtype=dtype, memory_format=memory_format, copy=True)
+
+
 def native_batch_norm_helper(
     input: Tensor,
     weight: Tensor | None,
@@ -2152,6 +2208,12 @@ def native_batch_norm_helper(
     eps: float,
     functional: bool,
 ) -> tuple[Tensor, Tensor, Tensor, Tensor | None, Tensor | None]:
+    output_memory_format = None
+    if input.device.type == "cpu":
+        # Computed here because weight, bias and the running stats are reassigned below.
+        output_memory_format = _batch_norm_cpu_memory_format(
+            input, weight, bias, running_mean, running_var
+        )
     reduction_dims = [0] + list(range(2, input.dim()))
     computation_dtype = utils.get_computation_dtype(input.dtype)
     new_running_mean = running_mean
@@ -2217,8 +2279,9 @@ def native_batch_norm_helper(
     if input.device.type == "cpu":
         save_mean = save_mean.to(dtype=input.dtype)
         save_rstd = save_rstd.to(dtype=input.dtype)
+    output = _cast_and_restride(output, input.dtype, output_memory_format)
     return (
-        output.to(dtype=input.dtype),
+        output,
         save_mean,
         save_rstd,
         new_running_mean,
@@ -2762,6 +2825,13 @@ def native_batch_norm_backward(
             grad_input = ((grad_out_cast - proj) - grad_mean) * grad_scale
         else:
             grad_input = grad_out_cast * grad_scale
+
+        if input.device.type == "cpu":
+            grad_input = _cast_and_restride(
+                grad_input,
+                input_dtype,
+                _batch_norm_cpu_memory_format(input, grad_out=grad_out),
+            )
 
     grad_weight = dot_p * invstd if output_mask[1] else None
     grad_bias = grad_output_sum if output_mask[2] else None
