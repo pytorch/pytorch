@@ -2757,9 +2757,19 @@ test_torchtitan() {
 
   # torchtitan loads checkpoints from a RUNNER_TEMP path but saves them to
   # OUTPUT_DIR, which defaults relative to cwd. Point both at the same directory.
+  # ROCm jobs inherit the host RUNNER_TEMP but don't mount it into the container.
   export NGPU=8
-  if [[ -n "${RUNNER_TEMP:-}" ]]; then
+  # The checkpointer requires an absolute initial_load_path.
+  if [[ -n "${RUNNER_TEMP:-}" && -w "${RUNNER_TEMP}" ]]; then
     export OUTPUT_DIR="${RUNNER_TEMP}/artifacts-to-be-uploaded"
+  else
+    export OUTPUT_DIR="${PWD}/artifacts-to-be-uploaded"
+  fi
+
+  # torchtitan's `pytorch_ci_test_runner.sh` reads `GPU_ARCH_TYPE` and forwards it as `--gpu_arch_type` (as of pytorch/torchtitan #6900).
+  # Without that, ROCm loss comparison uses the A10G golden numerics.
+  if [[ "${BUILD_ENVIRONMENT}" == *rocm* ]]; then
+    export GPU_ARCH_TYPE=rocm
   fi
 
   if [[ "${TEST_CONFIG}" == *features* ]]; then

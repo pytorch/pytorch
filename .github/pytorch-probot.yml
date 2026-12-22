@@ -49,6 +49,7 @@ ciflow_push_tags:
 - ciflow/slow
 - ciflow/slow-rocm-mi200
 - ciflow/torchtitan
+- ciflow/torchtitan-rocm
 - ciflow/triton_binaries
 - ciflow/trunk
 - ciflow/tsan
