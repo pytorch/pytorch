@@ -665,7 +665,7 @@ class SubgraphTemplate(KernelTemplate):
                 if input_gen_fns and i in input_gen_fns:
                     # only drives benchmarking: the winning decomposition is
                     # re-inlined and the fallback layout is recomputed later
-                    with ir.allow_layout_analysis():
+                    with ir.allow_accessing_flexible_strides():
                         fake_tensor = input_gen_fns[i](inp)
                 else:
                     # the inferred output layout below persists as the choice's
