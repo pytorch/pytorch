@@ -5406,6 +5406,17 @@ class TestAutograd(TestCase):
             run_symeig_test(3, (2, 9, 9), largest=largest)
             run_symeig_test(3, (2, 2, 9, 9), largest=largest)
 
+        # forward uses a contiguous copy of A, but backward must depend on A
+        A = torch.rand(6, 6).double()
+        A = (A @ A.mT / 10).requires_grad_()
+        gradgradcheck(
+            lambda A: func(2, A.mT),
+            A,
+            [torch.rand(2) / 100, torch.rand(6, 2) / 100],
+            atol=1e-4,
+            check_batched_grad=False,
+        )
+
     def test_variable_traverse(self):
         def get_out_and_unrefed_cycle():
             inp = torch.randn(10, requires_grad=True)
