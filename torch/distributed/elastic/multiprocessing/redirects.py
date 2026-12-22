@@ -210,19 +210,42 @@ else:
 
         c_std = _c_std(std)
         python_std = _python_std(std)
-        std_fd = python_std.fileno()
+        # C stdio and child processes always write to fd 1 or 2. Capture
+        # tools such as pytest may give Python a different fd, or none.
+        std_fd = 1 if std == "stdout" else 2
+        try:
+            should_replace_stream = python_std.fileno() != std_fd
+        except (AttributeError, OSError):
+            # Some streams lack fileno(); others, like io.StringIO, raise
+            # io.UnsupportedOperation, a subclass of OSError.
+            should_replace_stream = True
 
-        def _redirect(dst):
+        with (
+            os.fdopen(os.dup(std_fd), "wb") as orig_std,
+            open(
+                to_file,
+                mode="w",
+                encoding=getattr(python_std, "encoding", None),
+                errors=getattr(python_std, "errors", None),
+                buffering=1,
+            ) as dst,
+        ):
+            active_stream = dst if should_replace_stream else python_std
             libc.fflush(c_std)
             python_std.flush()
             os.dup2(dst.fileno(), std_fd)
-
-        with os.fdopen(os.dup(std_fd)) as orig_std, open(to_file, mode="w+b") as dst:
-            _redirect(dst)
             try:
-                yield
+                if should_replace_stream:
+                    setattr(sys, std, dst)
+                try:
+                    yield
+                finally:
+                    libc.fflush(c_std)
+                    active_stream.flush()
             finally:
-                _redirect(orig_std)
+                if should_replace_stream:
+                    setattr(sys, std, python_std)
+                os.dup2(orig_std.fileno(), std_fd)
 
 
 redirect_stdout = partial(redirect, "stdout")
