@@ -1,5 +1,6 @@
 """Implementation of OptimizerDict, which drives several optimizers as one."""
 
+import inspect
 from collections.abc import Callable, ItemsView, Iterator, KeysView, Mapping, ValuesView
 from types import MappingProxyType
 from typing import Any, overload
@@ -155,6 +156,38 @@ class OptimizerDict(Optimizer):
             for optimizer in self.values():
                 optimizer.zero_grad(set_to_none=set_to_none)
 
+    @property
+    def _step_supports_amp_scaling(self) -> bool:
+        # GradScaler reads this. An optimizer whose step() takes a grad_scaler expects
+        # that instead of the attributes set in _step_with_amp_scaling, so its gradients
+        # have to be unscaled before the step.
+        return all(
+            getattr(opt, "_step_supports_amp_scaling", False)
+            and "grad_scaler" not in inspect.signature(opt.step).parameters
+            for opt in self.values()
+        )
+
+    # Dynamo misses attributes that are set on an optimizer right before its step
+    @torch._disable_dynamo
+    def _step_with_amp_scaling(self, optimizer: Optimizer) -> None:
+        r"""Step an optimizer with the attributes that GradScaler set on ``self``."""
+        scaling = {}
+        if (grad_scale := getattr(self, "grad_scale", None)) is not None:
+            scaling["grad_scale"] = grad_scale * getattr(optimizer, "grad_scale", 1)
+        if (found_inf := getattr(self, "found_inf", None)) is not None:
+            # GradScaler sums it over the devices, but fused kernels only check for 1
+            scaling["found_inf"] = torch.as_tensor(found_inf).clamp(max=1)
+
+        attributes = vars(optimizer)
+        previous = {name: attributes[name] for name in scaling if name in attributes}
+        attributes.update(scaling)
+        try:
+            optimizer.step()
+        finally:
+            for name in scaling:
+                attributes.pop(name, None)
+            attributes.update(previous)
+
     @overload
     def step(self, closure: None = None) -> None: ...
 
@@ -174,7 +207,10 @@ class OptimizerDict(Optimizer):
                 loss = closure()
 
         for optimizer in self.values():
-            optimizer.step()
+            if hasattr(self, "grad_scale") or hasattr(self, "found_inf"):
+                self._step_with_amp_scaling(optimizer)
+            else:
+                optimizer.step()
         return loss
 
     @torch._disable_dynamo

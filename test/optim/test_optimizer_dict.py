@@ -8,7 +8,16 @@ import torch
 import torch._dynamo
 from torch import nn
 from torch._dynamo.testing import CompileCounter
-from torch.optim import Adam, AdamW, LBFGS, Muon, OptimizerDict, RMSprop, SGD
+from torch.optim import (
+    Adagrad,
+    Adam,
+    AdamW,
+    LBFGS,
+    Muon,
+    OptimizerDict,
+    RMSprop,
+    SGD,
+)
 from torch.optim.lr_scheduler import LambdaLR, OneCycleLR, SequentialLR, StepLR
 from torch.optim.optimizer import (
     register_optimizer_step_post_hook,
@@ -22,6 +31,7 @@ from torch.testing._internal.common_utils import (
     run_tests,
     skipIfTorchDynamo,
     TestCase,
+    xfailIfTorchDynamo,
 )
 
 
@@ -33,6 +43,10 @@ OPTIMIZERS = {
     "fused": lambda matrices, rest: {
         "sgd": SGD(matrices, lr=0.02, momentum=0.9, fused=True),
         "adam": Adam(rest, lr=0.01, fused=True),
+    },
+    "mixed_fused": lambda matrices, rest: {
+        "sgd": SGD(matrices, lr=0.02, momentum=0.9, fused=True),
+        "adam": Adam(rest, lr=0.01),
     },
     "three": lambda matrices, rest: {
         "sgd": SGD(matrices[:1], lr=0.02),
@@ -171,8 +185,9 @@ class TestOptimizerDict(TestCase):
         with self.assertRaisesRegex(ValueError, "must support momentum or beta1"):
             OneCycleLR(opt, max_lr=0.1, total_steps=10, cycle_momentum=True)
 
-    @parametrize("optimizers", ["muon_adamw", "fused"])
-    def test_grad_scaler(self, optimizers):
+    @parametrize("optimizers", ["muon_adamw", "fused", "mixed_fused"])
+    @parametrize("clip", [False, True])
+    def test_grad_scaler(self, optimizers, clip):
         model, ref_model = _make_model(), _make_model()
         opt = OptimizerDict(_make_optimizers(model, optimizers))
         ref_opts = _make_optimizers(ref_model, optimizers)
@@ -181,16 +196,18 @@ class TestOptimizerDict(TestCase):
 
         for step in range(3):
             _backward(model, step, scaler.scale)
-            scaler.unscale_(opt)
-            nn.utils.clip_grad_norm_(model.parameters(), 0.1)
+            if clip:
+                scaler.unscale_(opt)
+                nn.utils.clip_grad_norm_(model.parameters(), 0.1)
             scaler.step(opt)
             scaler.update()
             opt.zero_grad()
 
             _backward(ref_model, step, ref_scaler.scale)
-            for ref in ref_opts.values():
-                ref_scaler.unscale_(ref)
-            nn.utils.clip_grad_norm_(ref_model.parameters(), 0.1)
+            if clip:
+                for ref in ref_opts.values():
+                    ref_scaler.unscale_(ref)
+                nn.utils.clip_grad_norm_(ref_model.parameters(), 0.1)
             for ref in ref_opts.values():
                 ref_scaler.step(ref)
                 ref.zero_grad()
@@ -204,6 +221,100 @@ class TestOptimizerDict(TestCase):
         scaler.update()
         self._assert_matches_separate(model, opt, ref_model, ref_opts)
         self.assertEqual(scaler.get_scale(), 512.0)
+
+    @parametrize("optimizer_cls", [Adagrad, Adam, AdamW, SGD])
+    @parametrize("nested", [False, True])
+    def test_grad_scaler_fused_fp16(self, optimizer_cls, nested):
+        def make():
+            params = [nn.Parameter(torch.ones(3, dtype=torch.half)) for _ in range(2)]
+            return params, [optimizer_cls([p], lr=0.1, fused=True) for p in params]
+
+        params, (a, b) = make()
+        opt = OptimizerDict({"a": OptimizerDict({"a": a}) if nested else a, "b": b})
+        ref_params, ref_opts = make()
+        scaler = torch.amp.GradScaler("cpu", init_scale=8.0)
+        ref_scaler = torch.amp.GradScaler("cpu", init_scale=8.0)
+
+        def set_grads(params, scaler, step):
+            for i, p in enumerate(params):
+                p.grad = scaler.scale(torch.full_like(p, 0.1 * (i + step + 1)))
+
+        for step in range(3):
+            set_grads(params, scaler, step)
+            scaler.step(opt)
+            scaler.update()
+            set_grads(ref_params, ref_scaler, step)
+            for ref in ref_opts:
+                ref_scaler.step(ref)
+            ref_scaler.update()
+            self._assert_bitwise_equal(params, ref_params)
+
+        # An inf in the gradients of one optimizer skips the step of all of them
+        set_grads(params, scaler, 3)
+        params[1].grad[0] = float("inf")
+        scaler.step(opt)
+        scaler.update()
+        self._assert_bitwise_equal(params, ref_params)
+        self.assertEqual(scaler.get_scale(), 4.0)
+
+    def test_grad_scaler_passed_to_step(self):
+        class TakesGradScaler(SGD):
+            def step(self, closure=None, *, grad_scaler=None):
+                return super().step(closure)
+
+        p, q = nn.Parameter(torch.ones(2)), nn.Parameter(torch.ones(2))
+        opt = OptimizerDict(
+            {
+                "custom": TakesGradScaler([p], lr=1.0, fused=True),
+                "sgd": SGD([q], lr=1.0, fused=True),
+            }
+        )
+        scaler = torch.amp.GradScaler("cpu", init_scale=4.0)
+        p.grad, q.grad = scaler.scale([torch.ones(2), torch.ones(2)])
+        scaler.step(opt)
+        self.assertEqual([p, q], [torch.zeros(2), torch.zeros(2)])
+
+    # Dynamo misses attributes that are set on an optimizer right before its step
+    @xfailIfTorchDynamo
+    def test_amp_scaling_attributes(self):
+        class Failing(SGD):
+            def step(self, closure=None):
+                raise RuntimeError("failed step")
+
+        p, q = nn.Parameter(torch.ones(2)), nn.Parameter(torch.ones(2))
+        opt = OptimizerDict(
+            {"a": SGD([p], lr=1.0, fused=True), "b": Failing([q], fused=True)}
+        )
+        self.assertTrue(opt._step_supports_amp_scaling)
+        opt["b"]._step_supports_amp_scaling = False
+        self.assertFalse(opt._step_supports_amp_scaling)
+
+        opt.grad_scale, opt.found_inf = torch.tensor(4.0), torch.tensor(0.0)
+        opt["a"].grad_scale = torch.tensor(2.0)
+        p.grad = torch.full((2,), 8.0)
+        with self.assertRaisesRegex(RuntimeError, "failed step"):
+            opt.step()
+        self.assertEqual(p, torch.zeros(2))
+        self.assertEqual(opt["a"].grad_scale, torch.tensor(2.0))
+        self.assertFalse(hasattr(opt["a"], "found_inf"))
+        self.assertFalse(hasattr(opt["b"], "found_inf"))
+        self.assertFalse(hasattr(opt["b"], "grad_scale"))
+
+        # GradScaler adds up the found_inf of each device
+        opt.found_inf = torch.tensor(2.0)
+        with self.assertRaisesRegex(RuntimeError, "failed step"):
+            opt.step()
+        self.assertEqual(p, torch.zeros(2))
+
+    @skipIfTorchDynamo("compiles the step itself")
+    def test_compiled_step_with_grad_scaler(self):
+        p = nn.Parameter(torch.ones(2))
+        opt = OptimizerDict({"sgd": SGD([p], lr=1.0, fused=True)})
+        opt.step = torch.compile(opt.step, backend="eager")
+        scaler = torch.amp.GradScaler("cpu", init_scale=4.0)
+        p.grad = scaler.scale(torch.ones(2))
+        scaler.step(opt)
+        self.assertEqual(p, torch.zeros(2))
 
     def test_closure_runs_once_with_grad_enabled(self):
         opt = OptimizerDict(_make_optimizers(_make_model()))
