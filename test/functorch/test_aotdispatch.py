@@ -88,6 +88,7 @@ from torch.amp.autocast_mode import (
     _restore_autocast_state,
     _snapshot_autocast_state,
 )
+from torch.fx._lazy_graph_module import _LazyGraphModule, _use_lazy_graph_module
 from torch.fx.experimental.proxy_tensor import (
     _FAKE_TENSOR_ID_TO_PROXY_MAP_FOR_EXPORT,
     _ModuleStackTracer,
@@ -8667,6 +8668,28 @@ class TestPartitioning(AOTTestCase):
         for name in ("aot_joint_graph", "aot_forward_graph", "aot_backward_graph"):
             (payload,) = (r.payload for r in logs.records if name in r.metadata)
             self.assertIn("def forward(", payload)
+
+    @unittest.skipIf(not USE_NETWORKX, "networkx not available")
+    def test_partitioned_modules_are_not_compiled(self):
+        modules = []
+
+        def partition_fn(joint_module, joint_inputs, **kwargs):
+            with _use_lazy_graph_module(True):
+                modules.extend(
+                    min_cut_rematerialization_partition(
+                        joint_module, joint_inputs, **kwargs
+                    )
+                )
+            for module in modules:
+                self.assertIsInstance(module, _LazyGraphModule)
+                self.assertTrue(module._needs_recompile())
+            return tuple(modules)
+
+        x = torch.randn(4, requires_grad=True)
+        fn = aot_function(lambda x: x.sin().exp(), nop, partition_fn=partition_fn)
+        fn(x).sum().backward()
+        self.assertEqual(len(modules), 2)
+        self.assertEqual(x.grad, x.cos() * x.sin().exp())
 
     @unittest.skipIf(not USE_NETWORKX, "networkx not available")
     def test_partitioned_backward_nodes_are_backward_tagged(self):
