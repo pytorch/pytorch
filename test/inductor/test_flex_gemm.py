@@ -63,10 +63,7 @@ from torch.testing._internal.common_utils import (
     subtest,
     TestCase,
 )
-from torch.testing._internal.inductor_utils import (
-    HAS_CUDA_AND_TRITON,
-    HAS_GPU_AND_TRITON,
-)
+from torch.testing._internal.inductor_utils import HAS_GPU_AND_TRITON
 
 
 def mx_e8m0_scale(
@@ -12852,9 +12849,7 @@ class TestFlexGemmPublicAPIDevice(TestCase):
     def test_flex_mm_default_quack_and_triton_override(self, device):
         is_cuda = torch.device(device).type == "cuda"
         dtype = (
-            torch.bfloat16
-            if (not is_cuda or PLATFORM_SUPPORTS_BF16)
-            else torch.float16
+            torch.bfloat16 if (not is_cuda or PLATFORM_SUPPORTS_BF16) else torch.float16
         )
         a = torch.randn(128, 64, device=device, dtype=dtype)
         b = torch.randn(64, 128, device=device, dtype=dtype)
