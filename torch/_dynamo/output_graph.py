@@ -25,7 +25,6 @@ import copy
 import functools
 import inspect
 import itertools
-import linecache
 import logging
 import operator
 import re
@@ -4542,7 +4541,11 @@ class SubgraphTracer(fx.Tracer):
         self.dynamic_scalar_nodes: dict[int, torch.SymInt] = {}
 
         self.prev_inst = None
-        self.stack_trace_cache: dict[tuple[tuple[object, ...], ...], str] = {}
+        # Maps the location of each enclosing frame to the formatted stack trace.
+        # The key has the ids of the code objects, so the value keeps them alive.
+        self.stack_trace_cache: dict[
+            tuple[tuple[object, ...], ...], tuple[str, list[types.CodeType]]
+        ] = {}
         # True if we want to allow externally visible side-effects (doesn't throw error on their existence)
         # during this tracer's tracing. This is currently only used by experimental AC out-of-tree
         # via torch._dynamo.utils._disable_side_effect_safety_checks_for_current_subtracer.
@@ -4795,61 +4798,34 @@ class SubgraphTracer(fx.Tracer):
                     ]
 
         if "stack_trace" not in rv.node.meta:
-            frame_summaries: list[traceback.FrameSummary] = []
+            frames: list[InstructionTranslatorBase] = []
             while tx:
+                frames.append(tx)
+                tx = getattr(tx, "parent", None)
+            cache_key = tuple(
+                (id(f.f_code), f.lineno, f.current_instruction.positions)
+                for f in frames
+            )
+            cached = self.stack_trace_cache.get(cache_key)
+            if cached is None:
                 # Avoid frame summaries from inside the torch/nn/modules. This ensures that we keep the stack trace of
                 # the user code.
-                if not tx.is_co_filename_from_nn_modules():
-                    frame_summaries.append(tx.frame_summary())
-                tx = getattr(tx, "parent", None)
-
-            filtered_frame_summaries = [
-                frame
-                for frame in frame_summaries
-                if frame.filename not in uninteresting_files()
-            ]
-
-            # Reverse the frame_summaries, such that the innermost frame is at the last
-            filtered_frame_summaries.reverse()
-
-            frame_keys = []
-            for frame in filtered_frame_summaries:
-                end_lineno = getattr(frame, "end_lineno", None)
-                start_lineno = frame.lineno
-                if start_lineno is None:
-                    source_lines = ()
-                else:
-                    # Traceback formats multiline source spans starting in Python 3.13.
-                    last_source_line = (
-                        end_lineno
-                        if sys.version_info >= (3, 13) and end_lineno is not None
-                        else start_lineno
-                    )
-                    source_lines = tuple(
-                        linecache.getline(frame.filename, lineno)
-                        for lineno in range(start_lineno, last_source_line + 1)
-                    )
-                frame_keys.append(
-                    (
-                        frame.filename,
-                        frame.lineno,
-                        frame.name,
-                        end_lineno,
-                        getattr(frame, "colno", None),
-                        getattr(frame, "end_colno", None),
-                        source_lines,
-                    )
-                )
-            cache_key = tuple(frame_keys)
-            stack_trace = self.stack_trace_cache.get(cache_key)
-            if stack_trace is None:
+                frame_summaries = [
+                    f.frame_summary()
+                    for f in frames
+                    if not f.is_co_filename_from_nn_modules()
+                ]
+                # Reverse the frame_summaries, such that the innermost frame is at the last
+                user_frames = [
+                    frame
+                    for frame in reversed(frame_summaries)
+                    if frame.filename not in uninteresting_files()
+                ]
                 # official from_list stub doesn't have new-style type
-                msgs = traceback.StackSummary.from_list(
-                    filtered_frame_summaries
-                ).format()
-                stack_trace = "".join(msgs)
-                self.stack_trace_cache[cache_key] = stack_trace
-            rv.node.stack_trace = stack_trace
+                msgs = traceback.StackSummary.from_list(user_frames).format()
+                cached = "".join(msgs), [f.f_code for f in frames]
+                self.stack_trace_cache[cache_key] = cached
+            rv.node.stack_trace = cached[0]
 
         if (
             torch._dynamo.config.use_graph_deduplication
