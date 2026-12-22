@@ -6,6 +6,7 @@ import dataclasses
 import enum
 import itertools as it
 import logging
+from contextlib import nullcontext
 from typing import Any, cast, Literal, TYPE_CHECKING
 
 import torch
@@ -1082,23 +1083,16 @@ class MemoryProfileTimeline:
         times = [t_min if t < 0 else t for t in times]
         return times, sizes
 
-    @staticmethod
-    def _dump_json(data: Any, path) -> None:
-        import json
-
-        if hasattr(path, "write"):
-            json.dump(data, path)
-        else:
-            with open(path, "w") as f:
-                json.dump(data, f)
-
     def export_memory_timeline(self, path, device_str) -> None:
         """Saves the memory timeline as [times, sizes by category]
         as a JSON formatted file to the given path for the given
         device."""
         times, sizes = self._coalesce_timeline(device_str)
         # TODO: Write a faster serialize (orjson not available in CI)
-        self._dump_json([times, sizes], path)
+        import json
+
+        with nullcontext(path) if hasattr(path, "write") else open(path, "w") as f:
+            json.dump([times, sizes], f)
 
     def export_memory_timeline_raw(self, path, device_str) -> None:
         """Saves the memory timeline as raw memory event tuples in the
@@ -1165,7 +1159,10 @@ class MemoryProfileTimeline:
             else:
                 raise ValueError(f"Unknown action: {action}")
 
-        self._dump_json(raw_events, path)
+        import json
+
+        with nullcontext(path) if hasattr(path, "write") else open(path, "w") as f:
+            json.dump(raw_events, f)
 
     def export_memory_timeline_html(
         self, path, device_str, figsize=(20, 12), title=None
