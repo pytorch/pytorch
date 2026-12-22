@@ -57,7 +57,7 @@ enum class GemmEpilogue : int { None = 0, Bias = 1 };
 // ms - matrix stride along the reduction/output dimension
 // xs - vector stride
 // bias_r/bias_c - row/col strides of the bias (for addmm)
-// rows, x_ld/y_ld - gemv_rows: rows of x, row strides of x and y
+// rows, x_ld/y_ld - rows of x and row strides of x and y for multi-row GEMV
 // 64-bit so huge operands fit; kernels narrow to their IDX template width.
 struct GemvDims {
   int64_t n, K, ld, ms, xs;
@@ -76,19 +76,17 @@ C10_METAL_CONSTEXPR int kGemvRowsMax = 4; // most rows of x gemv_rows takes
 C10_METAL_CONSTEXPR int kGemvRowsSplitBytes = 1 << 18; // longest row split by K
 C10_METAL_CONSTEXPR int kGemvDefaultCores = 10; // fallback core count
 
-// Multi-row t2d tiles in increasing width. Halve the SIMD groups on the
-// widest tile to keep the four-row kernel's FP32 partials near 16 KiB.
-struct GemvT2dTile {
+struct GemvRowsTile {
   int cols;
   int nsimd;
 };
-C10_METAL_CONSTEXPR GemvT2dTile kGemvT2dTiles[] = {
+
+// Multi-row t2d tiles in increasing width. Halve the SIMD groups on the
+// widest tile to keep the four-row kernel's FP32 partials near 16 KiB.
+C10_METAL_CONSTEXPR GemvRowsTile kGemvT2dTiles[] = {
     {32, kGemvT2dSimdgroups},
     {64, kGemvT2dSimdgroups},
-    {128, 8}};
-// This empirical target keeps at least four 64-column or eight 128-column
-// threadgroups per core when widening the tile.
-C10_METAL_CONSTEXPR int kGemvT2dSimdgroupsPerCore = 64;
+    {128, kGemvT2dSimdgroups / 2}};
 
 // A 32-bit-index gemv K loop steps at most this far past K (gemv_nt_sk at 2x
 // unroll, at most one element per load byte); closer than that to INT32_MAX
