@@ -4252,6 +4252,50 @@ tensor(..., device='meta', size=(1,), requires_grad=True)""")
         test_huber_loss_negative_delta()
         test_huber_loss_zero_delta()
 
+    def test_softmax_and_huber_scalar_types(self):
+        # Regression test for #208093: accept NumPy and 0-D Tensor scalars like F.*,
+        # while still rejecting booleans, complex numbers, strings, and non-0-D tensors.
+        x = torch.randn(2, 3)
+        a, b = torch.randn(2, 3), torch.randn(2, 3)
+
+        dims = [1, torch.tensor(1)]
+        bad_dims = [True, torch.tensor(True), 1.5, "1", torch.tensor([1])]
+        deltas = [0.5, 1, torch.tensor(0.5)]
+        bad_deltas = [
+            True,
+            torch.tensor(True),
+            1 + 2j,
+            "0.5",
+            torch.tensor([0.5]),
+            torch.tensor(1 + 2j),
+        ]
+        if TEST_NUMPY:
+            dims.extend([np.int64(1), np.int32(1)])
+            bad_dims.append(np.bool_(True))
+            deltas.extend([np.float32(0.5), np.int64(2)])
+            bad_deltas.append(np.bool_(True))
+
+        for dim in dims:
+            self.assertEqual(nn.Softmax(dim=dim)(x), F.softmax(x, dim=1))
+            self.assertEqual(nn.LogSoftmax(dim=dim)(x), F.log_softmax(x, dim=1))
+        self.assertEqual(nn.Softmax(dim=None)(x), F.softmax(x, dim=None))
+
+        for bad_dim in bad_dims:
+            with self.assertRaises(TypeError):
+                nn.Softmax(dim=bad_dim)
+            with self.assertRaises(TypeError):
+                nn.LogSoftmax(dim=bad_dim)
+
+        for delta in deltas:
+            self.assertEqual(
+                nn.HuberLoss(delta=delta)(a, b),
+                F.huber_loss(a, b, delta=float(delta)),
+            )
+
+        for bad_delta in bad_deltas:
+            with self.assertRaises(TypeError):
+                nn.HuberLoss(delta=bad_delta)
+
     @set_default_dtype(torch.double)
     def test_cosine_similarity(self):
         # Check cosine_similarity input/output shapes
