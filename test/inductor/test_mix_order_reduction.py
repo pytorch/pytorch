@@ -13,7 +13,7 @@ import torch.nn.functional as F
 import torch.utils._pytree as pytree
 from torch import nn
 from torch._dynamo.testing import CompileCounterWithBackend
-from torch._dynamo.utils import same
+from torch._dynamo.utils import counters, same
 from torch._inductor import metrics, utils
 from torch._inductor.choices import InductorChoices
 from torch._inductor.codecache import PyCodeCache
@@ -684,26 +684,43 @@ class MixOrderReductionTest(TestBase):
         split_size = 4096 if pick_split_size == "config" else 2048
         self.assertIn(f"'RSPLIT_SIZE': {split_size}", code)
 
+    @parametrize("dynamic", (False, True))
+    @parametrize("skip_dynamic_graphs", (False, True))
     @inductor_config.patch(
         {
+            "graph_partition": True,
             "triton.mix_order_reduction_non_strict_mode": True,
-            "triton.cudagraph_skip_dynamic_graphs": True,
         }
     )
-    def test_dynamic_rows_with_graph_partition(self):
-        """The two stages of the split column sum land in different partitions here."""
+    def test_second_stage_in_another_partition(self, dynamic, skip_dynamic_graphs):
+        """CUDA graphs split at the device copy, between the two stages of x.sum(dim=0):
+
+            partition 0:  mix-order kernel -> buf1[1024, nsplit]
+            partition 1:  y.cpu().to(GPU)
+            partition 2:  second stage of buf1 + the add
+
+        With dynamic rows, nsplit depends on them, so partition 2 needs the row count.
+        """
         M, N = 8192, 1024
         self._require_mix_order_split(M, N)
 
-        def f(x):
-            return x.sum(dim=-1), x.sum(dim=0).to(torch.bfloat16)
+        def f(x, y):
+            copied = y.sin().cpu().to(GPU_TYPE)
+            return x.sum(dim=-1), x.sum(dim=0).to(torch.bfloat16) + copied
 
-        opt_f = torch.compile(f, mode="reduce-overhead")
-        for num_rows in (M, 5000, 7):
-            x = torch.randn(num_rows, N, device=GPU_TYPE)
-            torch._dynamo.mark_dynamic(x, 0)
-            self.assertTrue(same(f(x), opt_f(x), tol=1e-2))
-        self.assertEqual(metrics.codegen_mix_order_reduction, 0)
+        with inductor_config.patch(
+            {"triton.cudagraph_skip_dynamic_graphs": skip_dynamic_graphs}
+        ):
+            opt_f = torch.compile(f, mode="reduce-overhead")
+            for num_rows in (M, 5000, 7) if dynamic else (M,):
+                x = torch.randn(num_rows, N, device=GPU_TYPE)
+                y = torch.randn(N, device=GPU_TYPE)
+                if dynamic:
+                    torch._dynamo.mark_dynamic(x, 0)
+                self.assertTrue(same(f(x, y), opt_f(x, y), tol=1e-2))
+
+        self.assertEqual(metrics.codegen_mix_order_reduction, 1)
+        self.assertGreater(counters["inductor"]["cudagraph_partitions"], 1)
 
     @parametrize("int64_indexing", (False, True))
     @inductor_config.patch({"triton.mix_order_reduction_non_strict_mode": True})

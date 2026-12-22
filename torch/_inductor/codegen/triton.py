@@ -4098,9 +4098,9 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
         self._device_tma_buffers: OrderedSet[str] = OrderedSet()
         self.hint_override = hint_override
         # Set on mix-order split-size candidates: the benchmark module then also
-        # times a finish of the partials (see
-        # codegen_benchmark_post_call). Maps split-reduction intermediates to
-        # the final outputs.
+        # times a finish of the partials (see codegen_benchmark_post_call). Maps
+        # split-reduction intermediates to the final outputs. Empty when the
+        # partials go to the first-stage buffers, which are not renamed.
         self.mix_order_benchmark_rename: dict[str, str] | None = None
         self._load_counts: collections.Counter[str] = collections.Counter()
         self._pdl_load_index = 0

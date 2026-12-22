@@ -775,15 +775,6 @@ class MixOrderReduction:
             # Mix-order reductions are sibling reductions, not producer-consumer.
             return None
 
-        # graph_partition() fixes each partition's inputs before codegen, which then moves
-        # the partials of a split reduction between its two stages. With dynamic rows,
-        # those stages can be in different partitions.
-        if V.graph.partition_plan.cudagraphs_per_partition and any(
-            cls.is_split_reduction(node) and cls.get_numel_rnumel(node)[1].free_symbols
-            for node in (node1, node2)
-        ):
-            return None
-
         # Reductions not in mixed order can fuse only over row groups.
         mixed = cls.has_mix_reduction_orders(node1, node2)
         if not (mixed or cls.row_groups_enabled(device)):
@@ -4752,7 +4743,6 @@ class SchedulerNode(BaseSchedulerNode):
         # Before codegen, every node's deps are normalized (by _compute_attrs or
         # Scheduler.merge_loops). Also drop the caches built from the old loop body.
         self.refresh_dependencies(normalize=True, need_clear_tiling_cache=True)
-        self.reduction_read_writes.clear_cache(self)
 
     def expand_dimension_for_pointwise_node(
         self, dimension: int, new_range: int
@@ -6545,6 +6535,19 @@ def get_scheduler_node_symbol_uses(
     free_symbol_uses.update(
         *(get_layout_symints(ir_node) for ir_node in node.node.get_outputs())
     )
+    # Mix-order codegen resizes the buffer between the two stages of a split reduction
+    # from [D, split] to [D, CeilDiv(rows, split_size)], so the second stage uses the rows.
+    for read in node.read_writes.reads:
+        buf = node.scheduler.name_to_buf.get(read.name)
+        if buf is None or buf.defining_op is None:
+            continue
+        first_stage = buf.defining_op
+        fused = node.scheduler.name_to_fused_node[first_stage.get_name()]
+        if isinstance(
+            fused, FusedMixOrderReductions
+        ) and MixOrderReduction.is_split_reduction(first_stage):
+            _, rows = MixOrderReduction.get_numel_rnumel(first_stage)
+            free_symbol_uses.update(rows.free_symbols)
     expanded_symbol_uses = OrderedSet[sympy.Symbol]()
     for symbol in free_symbol_uses:
         expanded_symbol_uses.update(

@@ -4130,17 +4130,15 @@ class SIMDScheduling(BaseScheduling):
         second_stages = {}
         for stage1 in node2_reductions:
             buf = stage1.node
-            users = stage1.get_outputs()[0].users
+            stage2 = stage1._split_second_stage()
             if (
                 not isinstance(buf, ir.ComputedBuffer)
                 or buf._original_ranges is None
                 or len(buf._original_ranges) != 1
                 or buf.get_dtype() != torch.float
-                or len(users) != 1
             ):
                 return {}
 
-            stage2 = users[0].node
             if not (
                 isinstance(stage2, scheduler.SchedulerNode)
                 and isinstance(stage2.node, ir.ComputedBuffer)
