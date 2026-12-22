@@ -8388,9 +8388,7 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
                     self.body.writeline(f"{name} = {updated}")
 
             # Like iteration_ranges_get_pid: an int32 pid * r0_numel can pass 2**31.
-            pid = "tl.program_id(0)"
-            if self.index_dtype != "tl.int32":
-                pid = f"{pid}.to({self.index_dtype})"
+            pid = f"tl.program_id(0){self.index_dtype_cast_or_placeholder()}"
 
             for idx, partial_accum in enumerate(self.saved_partial_accumulate):
                 if self.mix_order_partials_to_first_stage:
