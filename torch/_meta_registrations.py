@@ -1026,9 +1026,12 @@ def meta__cslt_sparse_mm(
     return dense_B.new_empty(output_shape, dtype=out_dtype)
 
 
-# From TORCH_PRECOMPUTE_META_FUNC(index_reduce) and index_func_meta_impl in
-# aten/src/ATen/native/TensorAdvancedIndexing.cpp
+# Mirror the index_reduce input checks in TensorAdvancedIndexing.cpp.
+# This omits storage overlap checks. In a FakeTensor kernel the device
+# check sees meta devices, so it cannot validate the original devices.
 def index_reduce_meta_impl(self, dim, index, source, reduce):
+    from torch.fx.experimental.symbolic_shapes import sym_eq
+
     torch._check(
         reduce in ("prod", "mean", "amax", "amin"),
         lambda: "index_reduce(): Expected reduce to be one of prod, mean, amax or "
@@ -1074,9 +1077,7 @@ def index_reduce_meta_impl(self, dim, index, source, reduce):
     # A scalar self or source is compared whole, so a scalar only matches a scalar.
     if self.dim() != 0 and source.dim() != 0:
         del self_sizes[dim], source_sizes[dim]
-    torch._check(len(self_sizes) == len(source_sizes), shape_mismatch)
-    for self_size, source_size in zip(self_sizes, source_sizes):
-        torch._check(self_size == source_size, shape_mismatch)
+    torch._check(sym_eq(self_sizes, source_sizes), shape_mismatch)
     torch._check(
         self.device == source.device and self.device == index.device,
         lambda: "index_reduce_(): self, index and source expected to be in the same "
