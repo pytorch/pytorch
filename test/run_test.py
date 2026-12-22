@@ -2115,6 +2115,15 @@ def can_run_in_pytest(test):
     return os.getenv("PYTORCH_TEST_DO_NOT_USE_PYTEST", "0") == "0"
 
 
+def has_large_tensor_tests(test: str) -> bool:
+    if test.startswith(DISTRIBUTED_TEST_PREFIX):
+        return False
+    path = REPO_ROOT / "test" / f"{test}.py"
+    return path.is_file() and bool(
+        re.search(r"\b(largeTensorTest|largeMPSBufferTest)\b", path.read_text())
+    )
+
+
 def get_selected_tests(options) -> list[str]:
     selected_tests = options.include[:]
 
@@ -2178,25 +2187,29 @@ def get_selected_tests(options) -> list[str]:
 
     if options.mps:
         os.environ["PYTORCH_TESTING_DEVICE_ONLY_FOR"] = "mps"
-        selected_tests = [
-            "test_ops",
-            "test_mps",
-            "test_modules",
-            "test_linalg",
-            "test_scaled_matmul_cuda",
-            "test_stream",
-            "quantization/core/experimental/test_floatx",
-            "nn/test_convolution",
-            "nn/test_dropout",
-            "nn/test_pooling",
-            "test_view_ops",
-            "test_nn",
-            "distributions/test_distributions",
-            "inductor/test_mps_basic",
-            "inductor/test_torchinductor",
-            "inductor/test_aot_inductor",
-            "inductor/test_torchinductor_dynamic_shapes",
-        ]
+        if TEST_CONFIG == "mps_large":
+            # -m mps_large picks out the large tests in these files
+            selected_tests = list(filter(has_large_tensor_tests, selected_tests))
+        else:
+            selected_tests = [
+                "test_ops",
+                "test_mps",
+                "test_modules",
+                "test_linalg",
+                "test_scaled_matmul_cuda",
+                "test_stream",
+                "quantization/core/experimental/test_floatx",
+                "nn/test_convolution",
+                "nn/test_dropout",
+                "nn/test_pooling",
+                "test_view_ops",
+                "test_nn",
+                "distributions/test_distributions",
+                "inductor/test_mps_basic",
+                "inductor/test_torchinductor",
+                "inductor/test_aot_inductor",
+                "inductor/test_torchinductor_dynamic_shapes",
+            ]
     if options.xpu:
         selected_tests = exclude_tests(XPU_BLOCKLIST, selected_tests, "on XPU")
     else:

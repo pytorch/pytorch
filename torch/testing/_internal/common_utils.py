@@ -2016,6 +2016,13 @@ TEST_WITH_PERIODIC: bool = TestEnvironment.def_flag(
     env_var="PYTORCH_TEST_WITH_PERIODIC",
     implied_by_fn=lambda: TEST_CONFIG in ("periodic", "periodic_daily"),
 )
+# Skips MPS largeTensorTest / largeMPSBufferTest tests, which CI runs only in
+# the mps_large config
+TEST_SKIP_MPS_LARGE: bool = TestEnvironment.def_flag(
+    "TEST_SKIP_MPS_LARGE",
+    env_var="PYTORCH_SKIP_MPS_LARGE_TESTS",
+    implied_by_fn=lambda: IS_CI and TEST_CONFIG != "mps_large",
+)
 # Runs inductor's RUN_CPU test classes even when ONLY_FOR leaves out cpu (unless
 # EXCEPT_FOR excludes it); see inductor_utils.RUN_CPU
 TEST_INDUCTOR_RUN_CPU: bool = TestEnvironment.def_flag(

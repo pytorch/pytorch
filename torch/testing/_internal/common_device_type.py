@@ -51,6 +51,7 @@ from torch.testing._internal.common_utils import (
     TEST_HPU,
     TEST_MKL,
     TEST_MPS,
+    TEST_SKIP_MPS_LARGE,
     TEST_WITH_ASAN,
     TEST_WITH_MIOPEN_SUGGEST_NHWC,
     TEST_WITH_MTIA,
@@ -2129,13 +2130,10 @@ def _test_device(self, device):
     return self.device
 
 
-PYTORCH_SKIP_MPS_LARGE_TESTS = os.getenv("PYTORCH_SKIP_MPS_LARGE_TESTS", "0") == "1"
-
-
 def _maybe_skip_mps_large_test(device):
-    if torch.device(device).type == "mps" and PYTORCH_SKIP_MPS_LARGE_TESTS:
+    if torch.device(device).type == "mps" and TEST_SKIP_MPS_LARGE:
         raise unittest.SkipTest(
-            "Skipped by env variable PYTORCH_SKIP_MPS_LARGE_TESTS=1"
+            "MPS large tensor test; set PYTORCH_SKIP_MPS_LARGE_TESTS=0 to run it"
         )
 
 
