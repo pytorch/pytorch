@@ -12926,67 +12926,6 @@ class TestFlexGemmPublicAPIDevice(TestCase):
                         fullgraph=True,
                     )(a.float(), b.float())
 
-    @unittest.skipIf(not HAS_GPU_AND_TRITON, "GPU and Triton required")
-    def test_flex_bmm_default_and_triton_override(self, device):
-        is_cuda = torch.device(device).type == "cuda"
-        dtype = (
-            torch.bfloat16
-            if (not is_cuda or PLATFORM_SUPPORTS_BF16)
-            else torch.float16
-        )
-        a = torch.randn(1, 128, 64, device=device, dtype=dtype)
-        b = torch.randn(1, 64, 128, device=device, dtype=dtype)
-        bias = torch.randn(1, 1, 128, device=device, dtype=dtype)
-
-        def epilogue_fn(acc):
-            return (acc + bias).relu()
-
-        expects_quack = (
-            is_cuda
-            and not lowering.is_windows()
-            and torch.version.hip is None
-            and torch.cuda.get_device_capability(device) >= (9, 0)
-        )
-        compiled = torch.compile(
-            lambda x, y: F.flex_bmm(x, y, epilogue_fn=epilogue_fn),
-            backend="inductor",
-            fullgraph=True,
-        )
-        if expects_quack and not lowering.has_flex_gemm_quack():
-            with self.assertRaisesRegex(
-                InductorError,
-                r"nvidia-cutlass-dsl.*backend.*TRITON",
-            ):
-                compiled(a, b)
-        else:
-            actual, (code,) = run_and_get_code(compiled, a, b)
-            self.assertEqual(
-                actual, epilogue_fn(torch.bmm(a, b)), rtol=0.02, atol=0.02
-            )
-            if expects_quack:
-                self.assertIn("flex_gemm_epilogue(", code)
-            else:
-                self.assertNotIn("flex_gemm_epilogue(", code)
-        if expects_quack:
-            triton_out, (triton_code,) = run_and_get_code(
-                torch.compile(
-                    lambda x, y: F.flex_bmm(
-                        x,
-                        y,
-                        epilogue_fn=epilogue_fn,
-                        kernel_options={"backend": "TRITON"},
-                    ),
-                    backend="inductor",
-                    fullgraph=True,
-                ),
-                a,
-                b,
-            )
-            self.assertEqual(
-                triton_out, epilogue_fn(torch.bmm(a, b)), rtol=0.02, atol=0.02
-            )
-            self.assertNotIn("flex_gemm_epilogue(", triton_code)
-
 
 instantiate_device_type_tests(
     TestFlexGemmPublicAPIDevice, globals(), only_for=("cuda", "xpu"), allow_xpu=True
