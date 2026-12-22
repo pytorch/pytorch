@@ -18371,6 +18371,43 @@ class TestAutogradMultipleDispatch(TestCase):
         TestFn.apply(inp, None).sum().backward()
         self.assertFalse(threads_eq)
 
+    def test_saved_tensor_hooks_tls_in_reentrant_backward(self, device):
+        from torch._dynamo.utils import _disable_saved_tensors_hooks_during_tracing
+
+        events = []
+
+        def pack(t):
+            events.append("pack")
+            return t.detach()
+
+        def unpack(t):
+            events.append("unpack")
+            return t
+
+        def run_backward(grad):
+            with torch.enable_grad():
+                t = grad.detach().requires_grad_()
+                with torch.autograd.graph.saved_tensors_hooks(pack, unpack):
+                    t.sin().backward()
+                # Only hooks propagated from the caller should be active here.
+                t.sin().backward()
+
+        x = torch.ones((), device=device, requires_grad=True)
+        x.register_hook(run_backward)
+        # Both contexts have an empty hook stack, but neither is the default state.
+        with torch.autograd.graph.disable_saved_tensors_hooks("hooks disabled"):
+            with self.assertRaisesRegex(RuntimeError, "hooks disabled"):
+                x.sum().backward()
+        with _disable_saved_tensors_hooks_during_tracing():
+            x.sum().backward()
+        self.assertEqual(events, [])
+        with torch.autograd.graph.saved_tensors_hooks(pack, unpack):
+            x.sum().backward()
+        self.assertEqual(events, ["pack", "unpack"] * 2)
+        events.clear()
+        x.sum().backward()
+        self.assertEqual(events, ["pack", "unpack"])
+
     @onlyAccelerator
     def test_backward_tls_stash(self, device):
         local = threading.local()
