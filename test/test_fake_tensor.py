@@ -5865,6 +5865,15 @@ class TestFakeTensorDispatchCache(_TestFakeTensorDispatchCacheHelpers, TestCase)
                 before_downstream_hit.misses,
             )
 
+    def test_dispatch_debug_log(self):
+        with FakeTensorMode():
+            x = torch.randn(2)
+            with self.assertLogs("torch._subclasses.fake_tensor", "DEBUG") as logs:
+                aten.neg.default(x)
+        messages = "\n".join(record.getMessage() for record in logs.records)
+        self.assertIn("aten.neg.default (FakeTensor(", messages)
+        self.assertIn("FakeTensorMode.__torch_dispatch__: aten.neg.default", messages)
+
     def test_cache_symbolic_dtype_changing_view_preserves_dtype(self):
         fake_mode, x = self._symbolic_cache_input(dtype=torch.complex64)
         fake_mode.cache_crosscheck_enabled = False
