@@ -5719,21 +5719,15 @@ def _reflection_or_replication_pad(
         idx[i + nc_dim] = idx_fn(padding_left[i], inp_shape[i], padding_right[i])
         result = aten._unsafe_index(result, idx)
 
-    # Convert output to correct memory format, if necessary.
-    # Use the original input (a), not result, because _unsafe_index can
-    # produce non-standard strides — so suggest_memory_format(result) may
-    # not reflect the desired output format.
+    # CUDA and XPU padding kernels write to a contiguous buffer.
     if a.device.type in ("cuda", "xpu"):
         return result.contiguous()
+    # Use the input's format because _unsafe_index can change strides.
     memory_format = utils.suggest_memory_format(a)
     if a.device.type == "mps" and dim > 1:
-        from torch.fx.experimental.symbolic_shapes import statically_known_true
-
-        # contiguous() can keep ambiguous singleton or empty strides. Match
-        # the exact strides allocated by the MPS kernel, even for empty batches.
-        if statically_known_true(result.numel() == 0):
-            return result.clone(memory_format=memory_format)
-        return result.to(memory_format=memory_format)
+        # Match eager strides even for transposed inputs, singleton dimensions
+        # and empty batches, where to() or contiguous() can be a no-op.
+        return result.clone(memory_format=memory_format)
     return result.contiguous(memory_format=memory_format)
 
 
