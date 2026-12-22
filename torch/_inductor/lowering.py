@@ -2892,7 +2892,8 @@ def _concat_with_narrow_groups(inputs, dim, dtype) -> TensorBox:
     outer = sympy_product(inputs[0].get_size()[:dim])
     min_bytes = _CONCAT_MIN_SLICE_BYTES
     if (
-        sizevars.statically_known_equals(outer, 1)
+        config.max_pointwise_cat_inputs < 2
+        or sizevars.statically_known_equals(outer, 1)
         or sizevars.optimization_hint(inner) == 0
         or not sizevars.statically_known_leq(inner * dtype.itemsize, min_bytes)
     ):
