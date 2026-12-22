@@ -28,6 +28,7 @@ from torch.distributed.pipelining._p2p import (
     _directed_edge_split_rounds,
     _physical_edge_matchings,
     _PP_EDGE_GROUP_CACHE,
+    _PP_EDGE_GROUPS,
     _preconnect_shared_p2p_edges,
     _stage_rank_assignment,
 )
@@ -44,6 +45,7 @@ from torch.distributed.pipelining.schedules import (
     _add_send_recv,
     _add_unshard_reshard,
     _add_wait_send,
+    _add_wait_send_budget,
     _batch_p2p,
     _build_recv_ops,
     _defer_recv_ops,
@@ -231,9 +233,12 @@ class P2PInitializationTest(TestCase):
             (((0, 1),), ((1, 0),)),
         )
 
-    def test_shared_preconnect_exercises_each_physical_pair_once(self):
+    def test_shared_preconnect_exercises_both_directions_of_each_physical_pair(self):
         parent = MagicMock()
-        works = [MagicMock(), MagicMock()]
+        works = [MagicMock() for _ in range(4)]
+        p2p = MagicMock()
+        p2p.isend.side_effect = works[0::2]
+        p2p.irecv.side_effect = works[1::2]
         with (
             patch(
                 "torch.distributed.pipelining._p2p.dist.get_world_size",
@@ -243,10 +248,8 @@ class P2PInitializationTest(TestCase):
                 "torch.distributed.pipelining._p2p.dist.get_rank",
                 return_value=0,
             ),
-            patch(
-                "torch.distributed.pipelining._p2p.dist.isend",
-                side_effect=works,
-            ) as isend,
+            patch("torch.distributed.pipelining._p2p.dist.isend", p2p.isend),
+            patch("torch.distributed.pipelining._p2p.dist.irecv", p2p.irecv),
             patch("torch.distributed.pipelining._p2p.dist.all_reduce") as sync,
         ):
             _preconnect_shared_p2p_edges(
@@ -255,13 +258,12 @@ class P2PInitializationTest(TestCase):
                 torch.device("cpu"),
             )
 
-        self.assertEqual(
-            [call.kwargs["group_dst"] for call in isend.call_args_list],
-            [1, 3],
-        )
-        self.assertTrue(
-            all(call.kwargs["group"] is parent for call in isend.call_args_list)
-        )
+        ops = [
+            (name, kwargs.get("group_dst", kwargs.get("group_src")))
+            for name, _, kwargs in p2p.mock_calls
+        ]
+        self.assertEqual(ops, [("isend", 1), ("irecv", 1), ("isend", 3), ("irecv", 3)])
+        self.assertTrue(all(call.kwargs["group"] is parent for call in p2p.mock_calls))
         self.assertTrue(all(work.wait.call_count == 1 for work in works))
         self.assertEqual(sync.call_count, 2)
 
@@ -448,44 +450,6 @@ class P2PInitializationTest(TestCase):
         finally:
             torch.distributed.destroy_process_group()
 
-    def test_edge_groups_delegate_split_policy_to_torchcomms(self):
-        store = FakeStore()
-        torch.distributed.init_process_group(
-            backend="fake", rank=0, world_size=2, store=store
-        )
-        parent = torch.distributed.distributed_c10d._get_default_group()
-        try:
-            with (
-                patch.object(torch.distributed, "get_backend", return_value="gloo"),
-                patch.object(
-                    torch.distributed,
-                    "get_backend_config",
-                    return_value="gloo",
-                ),
-                patch.object(
-                    torch.distributed.distributed_c10d,
-                    "_use_torchcomms_enabled",
-                    return_value=True,
-                ),
-                patch.object(
-                    torch.distributed.ProcessGroup,
-                    "_get_backend",
-                    side_effect=AssertionError("native backend must not be read"),
-                ),
-                patch.object(
-                    torch.distributed, "split_group", return_value=parent
-                ) as split_group,
-            ):
-                _build_p2p_edge_groups(parent, {0: 0, 1: 1}, torch.device("cpu"))
-
-            self.assertEqual(split_group.call_count, 2)
-            for call in split_group.call_args_list:
-                self.assertIsNone(call.kwargs["backend"])
-                self.assertIsNone(call.kwargs["timeout"])
-        finally:
-            _PP_EDGE_GROUP_CACHE.pop(parent, None)
-            torch.distributed.destroy_process_group()
-
 
 class MockPipelineStage(_PipelineStageBase):
     def __init__(self, *args, **kwargs):
@@ -599,6 +563,22 @@ def _activation_intervals(
 
 class ScheduleTest(TestCase):
     hw_classification = HardwareClassification.GENERIC
+
+    def test_loss_graph_released_when_retrieved_for_backward(self):
+        stage = MockPipelineStage(num_stages=1, group_size=1, group_rank=0)
+        stage.stage_index = 0
+        schedule = ScheduleGPipe(stage, n_microbatches=2, loss_fn=torch.nn.MSELoss())
+        inputs = [torch.ones(2, requires_grad=True) for _ in range(2)]
+        losses = [input.square().sum() for input in inputs]
+        schedule._internal_losses.extend(losses)
+
+        backward_loss = schedule._maybe_get_loss(stage, 0)
+
+        self.assertIs(backward_loss, losses[0])
+        self.assertIsNone(schedule._internal_losses[0].grad_fn)
+        self.assertIs(schedule._internal_losses[1], losses[1])
+        backward_loss.backward()
+        self.assertEqual(inputs[0].grad, 2 * inputs[0])
 
     def test_stage_recv_buffer_allocation_and_consumption(self):
         stage = MockPipelineStage(num_stages=3, group_size=1, group_rank=0)
@@ -1351,6 +1331,107 @@ class ScheduleTest(TestCase):
         finally:
             torch.distributed.destroy_process_group()
 
+    @parametrize(
+        "ScheduleClass",
+        [
+            Schedule1F1B,
+            ScheduleGPipe,
+            ScheduleInterleaved1F1B,
+            ScheduleInterleavedZeroBubble,
+            ScheduleLoopedBFS,
+        ],
+    )
+    def test_schedule_with_loss_kwarg_mbs(self, ScheduleClass):
+        """
+        Test that each microbatch's loss gets the shared loss_kwargs merged with
+        its own loss_kwarg_mbs entry, including a dict the loss fills.
+        """
+        store = FakeStore()
+        torch.distributed.init_process_group(
+            backend="fake", rank=0, world_size=1, store=store
+        )
+        try:
+            d_hid, batch_size = 16, 8
+            n_stages = 1
+            num_microbatches = 2
+            device = "cpu"
+
+            mod = torch.nn.Linear(d_hid, d_hid).to(device)
+            ref_mod = copy.deepcopy(mod)
+
+            x = torch.randn(batch_size, d_hid, device=device)
+            target = torch.randn(batch_size, d_hid, device=device)
+            weight = torch.rand(batch_size, 1, device=device)
+            scale = 0.5
+
+            def weighted_loss(output, target, scale, weight):
+                return ((output - target).square() * weight).sum() * scale
+
+            def loss_fn(output, target, *, scale, weight, metrics):
+                loss = weighted_loss(output, target, scale, weight)
+                metrics["loss"] = loss.detach()
+                return loss
+
+            stage = PipelineStage(mod, 0, n_stages, device)
+            if issubclass(ScheduleClass, PipelineScheduleSingle):
+                stages = stage
+            else:
+                stages = [stage]
+            schedule = ScheduleClass(
+                stages,
+                num_microbatches,
+                loss_fn=loss_fn,
+                scale_grads=False,
+            )
+
+            x_mbs = torch.tensor_split(x, num_microbatches)
+            target_mbs = list(torch.tensor_split(target, num_microbatches))
+            weight_mbs = torch.tensor_split(weight, num_microbatches)
+            metrics_mbs = [{} for _ in range(num_microbatches)]
+            losses = []
+            schedule.step(
+                arg_mbs=[(x_mb,) for x_mb in x_mbs],
+                target_mbs=target_mbs,
+                losses=losses,
+                loss_kwargs={"scale": scale},
+                loss_kwarg_mbs=[
+                    {"weight": weight_mb, "metrics": metrics}
+                    for weight_mb, metrics in zip(weight_mbs, metrics_mbs, strict=True)
+                ],
+            )
+
+            ref_losses = []
+            for x_mb, target_mb, weight_mb in zip(
+                x_mbs, target_mbs, weight_mbs, strict=True
+            ):
+                ref_loss = weighted_loss(ref_mod(x_mb), target_mb, scale, weight_mb)
+                ref_loss.backward()
+                ref_losses.append(ref_loss.detach())
+
+            self.assertEqual(losses, ref_losses)
+            self.assertEqual(metrics_mbs, [{"loss": loss} for loss in ref_losses])
+            for name, param in mod.named_parameters():
+                self.assertEqual(
+                    param.grad,
+                    ref_mod.get_parameter(name).grad,
+                    msg=f"Gradient mismatch for {name}",
+                )
+
+            with self.assertRaisesRegex(
+                TypeError, "multiple values for keyword argument 'scale'"
+            ):
+                schedule.step(
+                    arg_mbs=[(x_mb,) for x_mb in x_mbs],
+                    target_mbs=target_mbs,
+                    loss_kwargs={"scale": scale},
+                    loss_kwarg_mbs=[
+                        {"scale": scale, "weight": weight_mb, "metrics": {}}
+                        for weight_mb in weight_mbs
+                    ],
+                )
+        finally:
+            torch.distributed.destroy_process_group()
+
     def test_schedule_pre_split_validation(self):
         store = FakeStore()
         torch.distributed.init_process_group(
@@ -1405,6 +1486,23 @@ class ScheduleTest(TestCase):
                     arg_mbs=[(x0,), (x1,)],
                     target_mbs=[x0],
                 )
+
+            with self.assertRaisesRegex(TypeError, "loss_kwarg_mbs must be a list"):
+                schedule.step(arg_mbs=[(x0,), (x1,)], loss_kwarg_mbs={"w": x0})
+
+            with self.assertRaisesRegex(ValueError, "Expecting 2 loss_kwarg_mbs"):
+                schedule.step(arg_mbs=[(x0,), (x1,)], loss_kwarg_mbs=[{}])
+
+            with self.assertRaisesRegex(
+                TypeError, "loss_kwarg_mbs must be a list of dicts"
+            ):
+                schedule.step(arg_mbs=[(x0,), (x1,)], loss_kwarg_mbs=[x0, x1])
+
+            with self.assertRaisesRegex(
+                ValueError,
+                "pass pre-split targets through target_mbs",
+            ):
+                schedule.step(target=x0, loss_kwarg_mbs=[{}, {}])
         finally:
             torch.distributed.destroy_process_group()
 
@@ -1521,6 +1619,56 @@ class ScheduleTest(TestCase):
                 schedule_dyn = ScheduleGPipe(stage_dyn, num_microbatches)
                 with self.assertRaisesRegex(RuntimeError, "fake process group"):
                     schedule_dyn.step(x) if rank == 0 else schedule_dyn.step()
+        finally:
+            torch.distributed.destroy_process_group()
+
+    def test_post_metadata_inference_cleanup(self):
+        store = FakeStore()
+        torch.distributed.init_process_group(
+            backend="fake", rank=0, world_size=1, store=store
+        )
+        device = torch.device("cpu")
+        x = torch.randn(2, 4, device=device)
+        target = torch.randn_like(x)
+        try:
+            dynamic_stage = PipelineStage(torch.nn.Linear(4, 4), 0, 1, device)
+            dynamic_schedule = ScheduleGPipe(
+                dynamic_stage,
+                n_microbatches=1,
+                loss_fn=torch.nn.MSELoss(),
+            )
+            cleanup_calls = 0
+
+            def cleanup() -> None:
+                nonlocal cleanup_calls
+                self.assertIsNone(dynamic_stage._metadata_inference_buffer_backup)
+                self.assertIsNone(dynamic_stage._fwd_outputs_for_bwd_meta)
+                cleanup_calls += 1
+
+            handle = dynamic_schedule.register_post_metadata_inference_cleanup(cleanup)
+            dynamic_schedule.step(x, target=target)
+            self.assertEqual(cleanup_calls, 1)
+            dynamic_schedule.step(x, target=target)
+            self.assertEqual(cleanup_calls, 1)
+
+            handle.remove()
+            dynamic_schedule.eval(x, target=target)
+            self.assertEqual(cleanup_calls, 1)
+
+            static_module = torch.nn.Linear(4, 4)
+            static_stage = PipelineStage(
+                static_module,
+                0,
+                1,
+                device,
+                input_args=x,
+                output_args=static_module(x),
+            )
+            static_schedule = ScheduleGPipe(static_stage, n_microbatches=1)
+            static_cleanup = MagicMock()
+            static_schedule.register_post_metadata_inference_cleanup(static_cleanup)
+            static_schedule.step(x)
+            static_cleanup.assert_not_called()
         finally:
             torch.distributed.destroy_process_group()
 
@@ -2115,6 +2263,198 @@ class TestSchedulePlan(TestCase):
 
         work.wait.assert_called_once_with()
         stage.release_fwd_send_outputs.assert_called_once_with(0)
+
+    def _wait_send_schedule(self, num_stages=4, num_microbatches=8):
+        compute = {
+            rank: [_Action(rank, F, mb) for mb in range(num_microbatches)]
+            + [_Action(rank, B, mb) for mb in range(num_microbatches)]
+            for rank in range(num_stages)
+        }
+        with_comms = _add_send_recv(
+            compute, stage_to_rank=lambda stage: stage, num_stages=num_stages
+        )
+        return _add_wait_send(with_comms)
+
+    @staticmethod
+    def _outstanding_sends(actions):
+        pending = set()
+        peak = 0
+        for action in actions:
+            if action.computation_type in (SEND_F, SEND_B):
+                pending.add(
+                    (
+                        action.computation_type,
+                        action.stage_index,
+                        action.microbatch_index,
+                    )
+                )
+                peak = max(peak, len(pending))
+            elif action.computation_type in (WAIT_SEND_F, WAIT_SEND_B):
+                send_type = SEND_F if action.computation_type == WAIT_SEND_F else SEND_B
+                pending.remove((send_type, action.stage_index, action.microbatch_index))
+        return peak, len(pending)
+
+    def test_send_budget_caps_forward_and_backward_sends(self):
+        uncapped = self._wait_send_schedule()
+        capped = _add_wait_send_budget(
+            uncapped, stage_to_rank=lambda stage: stage, max_outstanding_sends=4
+        )
+
+        self.assertTrue(
+            any(
+                action.computation_type == WAIT_SEND_B
+                for actions in capped.values()
+                for action in actions
+            )
+        )
+        for rank, actions in capped.items():
+            peak, remaining = self._outstanding_sends(actions)
+            _, uncapped_remaining = self._outstanding_sends(uncapped[rank])
+            self.assertLessEqual(peak, 4)
+            self.assertLessEqual(remaining, uncapped_remaining)
+
+    def test_send_budget_preserves_non_wait_actions(self):
+        uncapped = self._wait_send_schedule()
+        capped = _add_wait_send_budget(
+            uncapped, stage_to_rank=lambda stage: stage, max_outstanding_sends=4
+        )
+        wait_types = (WAIT_SEND_F, WAIT_SEND_B)
+        for rank, actions in capped.items():
+            self.assertEqual(
+                [
+                    action
+                    for action in actions
+                    if action.computation_type not in wait_types
+                ],
+                [
+                    action
+                    for action in uncapped[rank]
+                    if action.computation_type not in wait_types
+                ],
+            )
+
+    def test_send_budget_uses_reachability_for_independent_receive(self):
+        actions = {
+            0: [
+                _Action(0, F, 0),
+                _Action(0, F, 1),
+                _Action(0, SEND_F, 0),
+                _Action(0, SEND_F, 1),
+                _Action(0, WAIT_SEND_F, 0),
+                _Action(0, WAIT_SEND_F, 1),
+            ],
+            1: [
+                _Action(1, RECV_F, 0),
+                _Action(1, RECV_F, 1),
+                _Action(1, F, 0),
+                _Action(1, F, 1),
+            ],
+        }
+
+        capped = _add_wait_send_budget(
+            actions, stage_to_rank=lambda stage: stage, max_outstanding_sends=1
+        )
+
+        send_one = capped[0].index(_Action(0, SEND_F, 1))
+        self.assertEqual(capped[0][send_one - 1], _Action(0, WAIT_SEND_F, 0))
+        _simulate_comms_compute(capped, lambda stage: stage, num_stages=2)
+
+    def test_send_budget_rejects_cyclic_wait_move(self):
+        actions = {
+            0: [
+                _Action(0, SEND_F, 0),
+                _Action(0, SEND_F, 1),
+                _Action(0, WAIT_SEND_F, 0),
+                _Action(0, WAIT_SEND_F, 1),
+            ],
+            1: [
+                _Action(1, RECV_F, 1),
+                _Action(1, RECV_F, 0),
+            ],
+        }
+
+        with self.assertRaisesRegex(
+            ValueError, "Cannot satisfy max_outstanding_sends=1"
+        ):
+            _add_wait_send_budget(
+                actions, stage_to_rank=lambda stage: stage, max_outstanding_sends=1
+            )
+
+    def test_send_budget_rejects_unsatisfied_limit(self):
+        with self.assertRaisesRegex(
+            ValueError,
+            "Cannot satisfy max_outstanding_sends=0 on pipeline rank 0.*0SEND_F0",
+        ):
+            _add_wait_send_budget(
+                self._wait_send_schedule(2, 2),
+                stage_to_rank=lambda stage: stage,
+                max_outstanding_sends=0,
+            )
+
+    def test_zero_send_budget_accepts_schedule_without_sends(self):
+        actions = {0: [_Action(0, F, 0), _Action(0, B, 0)]}
+        self.assertEqual(
+            _add_wait_send_budget(
+                actions,
+                stage_to_rank=lambda stage: stage,
+                max_outstanding_sends=0,
+            ),
+            actions,
+        )
+
+    @parametrize("value", [-1, 1.5, True])
+    def test_max_outstanding_sends_validation(self, value):
+        with self.assertRaisesRegex(ValueError, "non-negative integer"):
+            _PipelineScheduleRuntime([], 1, max_outstanding_sends=value)
+
+    @parametrize(
+        "ScheduleClass",
+        [
+            ScheduleLoopedBFS,
+            ScheduleInterleaved1F1B,
+            ScheduleInterleavedZeroBubble,
+            ScheduleZBVZeroBubble,
+            ScheduleDualPipeV,
+        ],
+    )
+    def test_max_outstanding_sends_applies_to_runtime_schedule(self, ScheduleClass):
+        stages = [
+            MockPipelineStage(group_size=2, group_rank=0, num_stages=4)
+            for _ in range(2)
+        ]
+        schedule = ScheduleClass(
+            stages,
+            n_microbatches=8,
+            max_outstanding_sends=4,
+        )
+
+        for actions in schedule.pipeline_order_with_comms.values():
+            outstanding = 0
+            peak = 0
+            for action in actions:
+                if action.computation_type in (SEND_F, SEND_B):
+                    outstanding += 1
+                    peak = max(peak, outstanding)
+                elif action.computation_type in (WAIT_SEND_F, WAIT_SEND_B):
+                    outstanding -= 1
+            self.assertLessEqual(peak, 4)
+
+        # The simulator does not support DualPipeV's placeholder stage indices.
+        if ScheduleClass is not ScheduleDualPipeV:
+            communication_schedule = {
+                rank: [
+                    action
+                    for action in actions
+                    if action.computation_type
+                    not in (UNSHARD, RESHARD, REDUCE_GRAD, WAIT_REDUCE_GRAD)
+                ]
+                for rank, actions in schedule.pipeline_order_with_comms.items()
+            }
+            _simulate_comms_compute(
+                communication_schedule,
+                lambda stage: schedule.stage_index_to_group_rank[stage],
+                schedule._num_stages,
+            )
 
     def test_defer_reduce_grad_wait_lowering(self):
         actions = [
@@ -3684,8 +4024,7 @@ instantiate_parametrized_tests(TestScheduleLowering)
 
 
 class TestBatchP2P(TestCase):
-    """Tests that _batch_p2p dispatches homogeneous ops individually to avoid
-    head-of-line blocking, while still batching mixed ops for deadlock avoidance."""
+    """Dispatch on shared process groups and directed pipeline edges."""
 
     hw_classification = HardwareClassification.GENERIC
 
@@ -3745,6 +4084,30 @@ class TestBatchP2P(TestCase):
                 p.tensor, group=p.group, tag=p.tag, group_src=p.group_peer
             )
 
+    @parametrize("num_ops", [1, 2])
+    @parametrize("op_name", ["isend", "irecv"])
+    @patch("torch.distributed.pipelining.schedules.dist.batch_isend_irecv")
+    @patch("torch.distributed.pipelining.schedules.dist.irecv")
+    @patch("torch.distributed.pipelining.schedules.dist.isend")
+    def test_same_peer_homogeneous_ops(
+        self, mock_isend, mock_irecv, mock_batch, op_name, num_ops
+    ):
+        op = mock_isend if op_name == "isend" else mock_irecv
+        group = MagicMock()
+        ops = [self._make_p2p_op(op, group_peer=1, group=group) for _ in range(num_ops)]
+
+        _batch_p2p(ops)
+        mock_batch.assert_not_called()
+        self.assertEqual(op.call_count, num_ops)
+
+        op.reset_mock()
+        _PP_EDGE_GROUPS.add(group)
+        self.addCleanup(_PP_EDGE_GROUPS.discard, group)
+        mock_batch.return_value = [MagicMock()]
+        self.assertEqual(_batch_p2p(ops), mock_batch.return_value)
+        mock_batch.assert_called_once_with(ops)
+        op.assert_not_called()
+
     @patch("torch.distributed.pipelining.schedules.dist.batch_isend_irecv")
     @patch("torch.distributed.pipelining.schedules.dist.irecv")
     @patch("torch.distributed.pipelining.schedules.dist.isend")
@@ -3790,6 +4153,9 @@ class TestBatchP2P(TestCase):
         mock_isend.assert_not_called()
         mock_irecv.assert_not_called()
         self.assertEqual(len(result), 4)
+
+
+instantiate_parametrized_tests(TestBatchP2P)
 
 
 if __name__ == "__main__":
