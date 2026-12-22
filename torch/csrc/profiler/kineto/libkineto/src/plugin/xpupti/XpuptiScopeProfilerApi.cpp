@@ -11,9 +11,9 @@
 #include "Logger.h"
 #include "ScopeExit.h"
 #include "ThrowUtil.h"
-#include "XpuptiDevices.h"
 #include "XpuptiProfilerMacros.h"
 #include "XpuptiScopeProfilerConfig.h"
+#include "XpuptiSyclDevices.h"
 
 #include <algorithm>
 #include <cstddef>
@@ -94,19 +94,16 @@ std::vector<pti_device_handle_t> orderMetricDevices(
 
 namespace {
 
-// The UUIDs of the XPU devices, torch.xpu's first and in its order; none if
-// SYCL cannot list them, which leaves the metric devices in PTI's order.
-std::vector<std::optional<XpuDeviceUuid>> listXpuDeviceUuids() {
+// The UUIDs of the XPU devices in trace order; none if SYCL cannot list
+// them, which leaves the metric devices in PTI's order.
+std::vector<std::optional<XpuDeviceUuid>> listXpuDeviceUuids(
+    std::span<const XpuDeviceUuid> torchDevices) {
   std::vector<std::optional<XpuDeviceUuid>> uuids;
   try {
-    for (const auto& device : enumerateXpuDevicesTorchFirst()) {
-      if (device.has(sycl::aspect::ext_intel_device_info_uuid)) {
-        uuids.emplace_back(
-            device.get_info<sycl::ext::intel::info::device::uuid>());
-      } else {
-        uuids.emplace_back(std::nullopt);
-      }
-    }
+    std::ranges::transform(
+        enumerateXpuDevices(torchDevices),
+        std::back_inserter(uuids),
+        xpuDeviceUuid);
   } catch (const sycl::exception& e) {
     LOG(WARNING) << "XPU devices could not be listed, so "
                     "XPUPTI_PROFILER_DEVICES counts PTI's metric devices: "
@@ -195,7 +192,10 @@ void XpuptiScopeProfilerApi::enableScopeProfiler(const Config& cfg) {
     // Explicit subset: map requested indices to device handles, in torch.xpu
     // order, so that XPUPTI_PROFILER_DEVICES lists torch.xpu device indices.
     auto selectedHandles = selectDeviceHandles(
-        orderMetricDevices(listXpuDeviceUuids(), {devices.get(), deviceCount}),
+        orderMetricDevices(
+            listXpuDeviceUuids(
+                XpuptiScopeProfilerConfig::torchDeviceUuids(cfg)),
+            {devices.get(), deviceCount}),
         requestedDevices);
     XPUPTI_CALL(ptiMetricsScopeConfigure(
         *scopeHandleOpt_,

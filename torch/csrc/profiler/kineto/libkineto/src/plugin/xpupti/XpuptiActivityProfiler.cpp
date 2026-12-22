@@ -13,8 +13,8 @@
 #include "TypedMetadata.h"
 #include "TypedMetadataJson.h"
 #include "XpuptiActivityApi.h"
-#include "XpuptiDevices.h"
 #include "XpuptiScopeProfilerSession.h"
+#include "XpuptiSyclDevices.h"
 
 #include <algorithm>
 #include <cstddef>
@@ -74,10 +74,10 @@ void visitXpuDeviceMetadata(
 
 } // namespace
 
-std::string getXpuDeviceProperties() {
+std::string getXpuDeviceProperties(
+    std::span<const XpuDeviceUuid> torchDevices) {
   std::vector<std::string> jsonProps;
-  // Numbered as the records are.
-  const auto devices = enumerateXpuDevicesTorchFirst();
+  const auto devices = enumerateXpuDevices(torchDevices);
   for (size_t i = 0; i < devices.size(); i++) {
     libkineto::internal::JsonTypedMetadataVisitor visitor;
     visitXpuDeviceMetadata(i, devices[i], visitor);

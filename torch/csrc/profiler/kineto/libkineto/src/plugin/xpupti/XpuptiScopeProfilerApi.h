@@ -8,13 +8,13 @@
 
 #pragma once
 
-#include <array>
-#include <cstdint>
 #include <exception>
 #include <functional>
 #include <optional>
 #include <span>
 #include <vector>
+
+#include "XpuptiDevices.h"
 
 #include <pti/pti.h>
 #include <pti/pti_metrics_scope.h>
@@ -65,8 +65,6 @@ class XpuptiScopeProfilerApi {
 std::vector<pti_device_handle_t> selectDeviceHandles(
     std::span<const pti_device_handle_t> handles,
     std::span<const int> indices);
-
-using XpuDeviceUuid = std::array<uint8_t, 16>;
 
 // The metric device of each XPU device, by UUID and in the order given (null
 // where PTI has none), then the metric devices no UUID matched.

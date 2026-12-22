@@ -137,7 +137,7 @@ void expectTwoUserAnnotations(const KN::CpuTraceBuffer& buffer) {
 
 TEST(XpuptiProfilerTest, DevicePropertiesJsonPreservesLegacyFields) {
   const auto devices =
-      nlohmann::json::parse("[" + KN::getXpuDeviceProperties() + "]");
+      nlohmann::json::parse("[" + KN::getXpuDeviceProperties({}) + "]");
   ASSERT_FALSE(devices.empty());
 
   for (const auto& device : devices) {

@@ -5,84 +5,96 @@
  * LICENSE file in the root directory of this source tree.
  */
 
-#include "XpuptiDevices.h"
+#include "XpuptiSyclDevices.h"
+
+#include "Logger.h"
 
 #include <algorithm>
+#include <charconv>
+#include <iterator>
 
 namespace KINETO_NAMESPACE {
-namespace {
 
-struct LevelZeroGpus {
-  std::vector<sycl::device> devices;
-  std::vector<XpuGpuInfo> infos;
-};
-
-LevelZeroGpus listLevelZeroGpus() {
-  LevelZeroGpus gpus;
-  size_t platformPosition = 0;
-  for (const auto& platform : sycl::platform::get_platforms()) {
-    if (platform.get_backend() != sycl::backend::ext_oneapi_level_zero) {
-      continue;
+std::optional<std::vector<XpuDeviceUuid>> parseXpuDeviceUuids(
+    std::string_view text) {
+  std::vector<XpuDeviceUuid> uuids;
+  while (!text.empty()) {
+    const auto comma = text.find(',');
+    const auto entry = text.substr(0, comma);
+    text = comma == std::string_view::npos ? std::string_view{}
+                                           : text.substr(comma + 1);
+    if (entry.size() != 2 * XpuDeviceUuid{}.size()) {
+      return std::nullopt;
     }
-    for (const auto& device : platform.get_devices()) {
-      if (device.is_gpu()) {
-        gpus.devices.push_back(device);
-        gpus.infos.push_back(
-            {platformPosition,
-             device.has(sycl::aspect::ext_oneapi_is_integrated_gpu)});
+    XpuDeviceUuid& uuid = uuids.emplace_back();
+    for (size_t i = 0; i < uuid.size(); ++i) {
+      const char* first = entry.data() + 2 * i;
+      const auto [end, error] =
+          std::from_chars(first, first + 2, uuid[i], /*base=*/16);
+      if (error != std::errc{} || end != first + 2) {
+        return std::nullopt;
       }
     }
-    ++platformPosition;
   }
-  return gpus;
+  return uuids;
 }
 
-std::vector<sycl::device> enumerateXpuDevices(bool torchOnly) {
-  const auto gpus = listLevelZeroGpus();
-  const auto order = orderXpuDevices(gpus.infos);
-  const size_t count =
-      torchOnly ? order.torchDeviceCount : order.positions.size();
+std::vector<size_t> orderXpuDevices(
+    std::span<const std::optional<XpuDeviceUuid>> gpus,
+    std::span<const XpuDeviceUuid> torchDevices) {
+  std::vector<size_t> positions;
+  positions.reserve(gpus.size());
+  for (const auto& uuid : torchDevices) {
+    const auto it = std::ranges::find(gpus, std::optional{uuid});
+    const auto position = static_cast<size_t>(it - gpus.begin());
+    if (it == gpus.end() ||
+        std::ranges::find(positions, position) != positions.end()) {
+      LOG(WARNING) << "XPUPTI_TORCH_DEVICE_UUIDS does not match the XPU "
+                      "devices one to one, so trace devices keep the Level "
+                      "Zero order";
+      positions.clear();
+      break;
+    }
+    positions.push_back(position);
+  }
+  for (size_t i = 0; i < gpus.size(); ++i) {
+    if (std::ranges::find(positions, i) == positions.end()) {
+      positions.push_back(i);
+    }
+  }
+  return positions;
+}
+
+std::optional<XpuDeviceUuid> xpuDeviceUuid(const sycl::device& device) {
+  if (!device.has(sycl::aspect::ext_intel_device_info_uuid)) {
+    return std::nullopt;
+  }
+  const auto uuid = device.get_info<sycl::ext::intel::info::device::uuid>();
+  XpuDeviceUuid result;
+  std::ranges::copy(uuid, result.begin());
+  return result;
+}
+
+std::vector<sycl::device> enumerateXpuDevices(
+    std::span<const XpuDeviceUuid> torchDevices) {
+  std::vector<sycl::device> gpus;
+  for (const auto& platform : sycl::platform::get_platforms()) {
+    if (platform.get_backend() == sycl::backend::ext_oneapi_level_zero) {
+      std::ranges::copy_if(
+          platform.get_devices(),
+          std::back_inserter(gpus),
+          &sycl::device::is_gpu);
+    }
+  }
+  std::vector<std::optional<XpuDeviceUuid>> uuids;
+  uuids.reserve(gpus.size());
+  std::ranges::transform(gpus, std::back_inserter(uuids), xpuDeviceUuid);
   std::vector<sycl::device> devices;
-  devices.reserve(count);
-  for (size_t i = 0; i < count; ++i) {
-    devices.push_back(gpus.devices[order.positions[i]]);
+  devices.reserve(gpus.size());
+  for (const size_t position : orderXpuDevices(uuids, torchDevices)) {
+    devices.push_back(gpus[position]);
   }
   return devices;
-}
-
-} // namespace
-
-XpuDeviceOrder orderXpuDevices(std::span<const XpuGpuInfo> gpus) {
-  XpuDeviceOrder order{{}, 0};
-  for (const bool integrated : {false, true}) {
-    const auto first =
-        std::ranges::find(gpus, integrated, &XpuGpuInfo::integrated);
-    if (first == gpus.end()) {
-      continue;
-    }
-    for (size_t i = 0; i < gpus.size(); ++i) {
-      if (gpus[i].platform == first->platform &&
-          gpus[i].integrated == integrated) {
-        order.positions.push_back(i);
-      }
-    }
-    break;
-  }
-  order.torchDeviceCount = order.positions.size();
-  for (size_t i = 0; i < gpus.size(); ++i) {
-    if (std::ranges::find(order.positions, i) == order.positions.end()) {
-      order.positions.push_back(i);
-    }
-  }
-  return order;
-}
-
-std::vector<sycl::device> enumerateTorchXpuDevices() {
-  return enumerateXpuDevices(/*torchOnly=*/true);
-}
-
-std::vector<sycl::device> enumerateXpuDevicesTorchFirst() {
-  return enumerateXpuDevices(/*torchOnly=*/false);
 }
 
 } // namespace KINETO_NAMESPACE

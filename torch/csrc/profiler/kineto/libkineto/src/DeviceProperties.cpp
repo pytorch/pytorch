@@ -22,8 +22,6 @@
 #include <cuda_runtime.h>
 #elif defined(HAS_ROCTRACER)
 #include <hip/hip_runtime.h>
-#elif defined(HAS_XPUPTI)
-#include "plugin/xpupti/XpuptiActivityProfiler.h"
 #endif
 
 #include "Logger.h"
@@ -140,8 +138,6 @@ static std::string createDevicePropertiesJson() {
 const std::string& devicePropertiesJson() {
 #if defined(HAS_CUPTI) || defined(HAS_ROCTRACER)
   static std::string devicePropsJson = createDevicePropertiesJson();
-#elif defined(HAS_XPUPTI)
-  static std::string devicePropsJson = getXpuDeviceProperties();
 #else
   static std::string devicePropsJson;
 #endif

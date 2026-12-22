@@ -7,37 +7,30 @@
 
 #pragma once
 
+#include <array>
 #include <cstddef>
+#include <cstdint>
+#include <optional>
 #include <span>
+#include <string_view>
 #include <vector>
-
-#include <sycl/sycl.hpp>
 
 namespace KINETO_NAMESPACE {
 
-// A Level Zero GPU, as far as the order of XPU devices depends on it.
-struct XpuGpuInfo {
-  size_t platform; // Position among the Level Zero platforms.
-  bool integrated;
-};
+using XpuDeviceUuid = std::array<std::uint8_t, 16>;
 
-struct XpuDeviceOrder {
-  // Positions in the list of GPUs: the torch.xpu devices first and in its
-  // order, then the other GPUs in the order of the list.
-  std::vector<size_t> positions;
-  size_t torchDeviceCount;
-};
+// Parses XPUPTI_TORCH_DEVICE_UUIDS, which PyTorch sets to the UUIDs of the
+// torch.xpu devices in index order: 32 hex digits each, comma-separated.
+// Returns nullopt if an entry is malformed.
+[[nodiscard]] std::optional<std::vector<XpuDeviceUuid>> parseXpuDeviceUuids(
+    std::string_view text);
 
-// Orders the Level Zero GPUs, listed platform by platform, by the rule of
-// c10/xpu/XPUFunctions.cpp: torch.xpu takes the dGPUs of the first platform
-// that has one, otherwise the iGPUs of the first platform that has one.
-[[nodiscard]] XpuDeviceOrder orderXpuDevices(std::span<const XpuGpuInfo> gpus);
-
-// The XPU devices in the order of torch.xpu device indices.
-[[nodiscard]] std::vector<sycl::device> enumerateTorchXpuDevices();
-
-// Every Level Zero GPU, those of torch.xpu first and in its order, so that a
-// device's index is its torch.xpu index wherever it has one.
-[[nodiscard]] std::vector<sycl::device> enumerateXpuDevicesTorchFirst();
+// Positions in `gpus` in trace order: the GPUs of `torchDevices` first and in
+// its order, then the others in the order of `gpus`. If a torch device matches
+// no GPU or repeats, all keep the order of `gpus`, since the torch indices
+// could not be kept.
+[[nodiscard]] std::vector<size_t> orderXpuDevices(
+    std::span<const std::optional<XpuDeviceUuid>> gpus,
+    std::span<const XpuDeviceUuid> torchDevices);
 
 } // namespace KINETO_NAMESPACE

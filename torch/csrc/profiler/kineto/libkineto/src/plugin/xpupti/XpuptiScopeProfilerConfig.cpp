@@ -16,6 +16,7 @@
 #include <ranges>
 #include <string_view>
 #include <unordered_set>
+#include <utility>
 
 #include <fmt/ostream.h>
 #include <fmt/ranges.h>
@@ -58,6 +59,13 @@ bool XpuptiScopeProfilerConfig::handleOption(
         tokens | std::views::filter(nonEmpty) | std::views::transform(toIndex),
         std::back_inserter(xpuptiProfilerDevices_),
         firstSeen);
+  } else if (name == "XPUPTI_TORCH_DEVICE_UUIDS"sv) {
+    if (auto uuids = parseXpuDeviceUuids(val)) {
+      torchDeviceUuids_ = std::move(*uuids);
+    } else {
+      LOG(WARNING) << "Ignoring malformed XPUPTI_TORCH_DEVICE_UUIDS: " << val;
+      torchDeviceUuids_.clear();
+    }
   } else {
     return false;
   }

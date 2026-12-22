@@ -9,8 +9,10 @@
 #include "XpuptiActivityProfilerSession.h"
 #include "TraceSpan.h"
 #include "XpuptiActivityApi.h"
-#include "XpuptiDevices.h"
+#include "XpuptiActivityProfiler.h"
 #include "XpuptiProfilerMacros.h"
+#include "XpuptiScopeProfilerConfig.h"
+#include "XpuptiSyclDevices.h"
 
 #include "Logger.h"
 #include "time_since_epoch.h"
@@ -30,7 +32,6 @@
 namespace KINETO_NAMESPACE {
 
 uint32_t XpuptiActivityProfilerSession::iterationCount_ = 0;
-std::vector<DeviceUUIDsT> XpuptiActivityProfilerSession::deviceUUIDs_ = {};
 
 // =========== Session Constructor ============= //
 XpuptiActivityProfilerSession::XpuptiActivityProfilerSession(
@@ -40,6 +41,7 @@ XpuptiActivityProfilerSession::XpuptiActivityProfilerSession(
     const std::set<ActivityType>& activity_types)
     : xpti_(xpti),
       config_(config.clone()),
+      torchDeviceUuids_(XpuptiScopeProfilerConfig::torchDeviceUuids(*config_)),
       tracedTypes_(activity_types),
       name_(name) {
   enumDeviceUUIDs();
@@ -145,28 +147,26 @@ void XpuptiActivityProfilerSession::popUserCorrelationId() {
 }
 
 void XpuptiActivityProfilerSession::enumDeviceUUIDs() {
-  if (!deviceUUIDs_.empty()) {
-    return;
-  }
-  // So that the device of a record is its torch.xpu device index; torch.xpu
-  // leaves out the iGPUs of a machine that also has a dGPU.
-  for (const auto& device : enumerateXpuDevicesTorchFirst()) {
-    if (device.has(sycl::aspect::ext_intel_device_info_uuid)) {
-      deviceUUIDs_.push_back(
-          device.get_info<sycl::ext::intel::info::device::uuid>());
+  // So that the device of a record is its torch.xpu device index.
+  for (const auto& device : enumerateXpuDevices(torchDeviceUuids_)) {
+    if (const auto uuid = xpuDeviceUuid(device)) {
+      deviceUUIDs_.push_back(*uuid);
     } else {
-      std::cerr
-          << "Warnings: UUID is not supported for this XPU device, so its records may be shown on another device."
-          << std::endl;
-      deviceUUIDs_.push_back(DeviceUUIDsT{});
+      LOG(WARNING) << "An XPU device has no UUID, so its records are shown on "
+                      "device 0";
+      deviceUUIDs_.push_back(XpuDeviceUuid{});
     }
   }
+}
+
+std::string XpuptiActivityProfilerSession::getDeviceProperties() {
+  return getXpuDeviceProperties(torchDeviceUuids_);
 }
 
 DeviceIndex_t XpuptiActivityProfilerSession::getDeviceIdxFromUUID(
     const uint8_t deviceUUID[16]) {
   auto it = std::ranges::find_if(
-      deviceUUIDs_, [deviceUUID](const DeviceUUIDsT& deviceUUIDinVec) {
+      deviceUUIDs_, [deviceUUID](const XpuDeviceUuid& deviceUUIDinVec) {
         return std::equal(
             deviceUUIDinVec.begin(),
             deviceUUIDinVec.end(),

@@ -9,94 +9,108 @@
 
 #include <algorithm>
 #include <cstddef>
+#include <cstdint>
+#include <iterator>
+#include <optional>
+#include <ranges>
 #include <vector>
 
 #include <sycl/sycl.hpp>
 
-#include "src/plugin/xpupti/XpuptiDevices.h"
+#include "src/plugin/xpupti/XpuptiSyclDevices.h"
 
 namespace KN = KINETO_NAMESPACE;
 
 namespace {
 
-constexpr KN::XpuGpuInfo dGpu(size_t platform) {
-  return {platform, /*integrated=*/false};
+KN::XpuDeviceUuid uuid(std::uint8_t byte) {
+  KN::XpuDeviceUuid id{};
+  id.fill(byte);
+  return id;
 }
 
-constexpr KN::XpuGpuInfo iGpu(size_t platform) {
-  return {platform, /*integrated=*/true};
-}
-
-size_t countLevelZeroGpus() {
-  size_t count = 0;
+std::vector<sycl::device> levelZeroGpus() {
+  std::vector<sycl::device> gpus;
   for (const auto& platform : sycl::platform::get_platforms()) {
     if (platform.get_backend() == sycl::backend::ext_oneapi_level_zero) {
-      count += std::ranges::count_if(
+      std::ranges::copy_if(
           platform.get_devices(),
-          [](const sycl::device& device) { return device.is_gpu(); });
+          std::back_inserter(gpus),
+          &sycl::device::is_gpu);
     }
   }
-  return count;
+  return gpus;
 }
 
 } // namespace
 
-TEST(XpuDeviceOrderTest, TakesTheDGpusAndPutsAnIGpuNextToThemLast) {
-  const std::vector<KN::XpuGpuInfo> gpus{iGpu(0), dGpu(0), dGpu(0)};
-  const auto order = KN::orderXpuDevices(gpus);
-  EXPECT_EQ(order.positions, (std::vector<size_t>{1, 2, 0}));
-  EXPECT_EQ(order.torchDeviceCount, 2);
+TEST(XpuDeviceUuidsTest, ParsesHexUuidsInOrder) {
+  const auto uuids = KN::parseXpuDeviceUuids(
+      "01010101010101010101010101010101,"
+      "ABABABABABABABABABABABABABABABAB");
+  ASSERT_TRUE(uuids);
+  EXPECT_EQ(*uuids, (std::vector{uuid(0x01), uuid(0xab)}));
 }
 
-TEST(XpuDeviceOrderTest, SkipsAnEarlierPlatformWithIGpusOnly) {
-  // Windows lists the iGPU and the dGPU on separate platforms.
-  const std::vector<KN::XpuGpuInfo> gpus{iGpu(0), dGpu(1)};
-  const auto order = KN::orderXpuDevices(gpus);
-  EXPECT_EQ(order.positions, (std::vector<size_t>{1, 0}));
-  EXPECT_EQ(order.torchDeviceCount, 1);
+TEST(XpuDeviceUuidsTest, ParsesAnEmptyListAsNoDevice) {
+  const auto uuids = KN::parseXpuDeviceUuids("");
+  ASSERT_TRUE(uuids);
+  EXPECT_TRUE(uuids->empty());
 }
 
-TEST(XpuDeviceOrderTest, TakesTheDGpusOfTheFirstPlatformOnly) {
-  const std::vector<KN::XpuGpuInfo> gpus{dGpu(0), dGpu(1), dGpu(0)};
-  const auto order = KN::orderXpuDevices(gpus);
-  EXPECT_EQ(order.positions, (std::vector<size_t>{0, 2, 1}));
-  EXPECT_EQ(order.torchDeviceCount, 2);
+TEST(XpuDeviceUuidsTest, RejectsAMalformedEntry) {
+  EXPECT_FALSE(KN::parseXpuDeviceUuids("0101"));
+  EXPECT_FALSE(KN::parseXpuDeviceUuids("0g010101010101010101010101010101"));
+  EXPECT_FALSE(
+      KN::parseXpuDeviceUuids("01010101010101010101010101010101,,"
+                              "02020202020202020202020202020202"));
 }
 
-TEST(XpuDeviceOrderTest, TakesIGpusWhereThereIsNoDGpu) {
-  const std::vector<KN::XpuGpuInfo> gpus{iGpu(0), iGpu(1)};
-  const auto order = KN::orderXpuDevices(gpus);
-  EXPECT_EQ(order.positions, (std::vector<size_t>{0, 1}));
-  EXPECT_EQ(order.torchDeviceCount, 1);
+TEST(XpuDeviceOrderTest, PutsTheTorchDevicesFirstInTheirOrder) {
+  const std::vector<std::optional<KN::XpuDeviceUuid>> gpus{
+      uuid(1), uuid(2), uuid(3)};
+  const std::vector<KN::XpuDeviceUuid> torchDevices{uuid(3), uuid(2)};
+  EXPECT_EQ(
+      KN::orderXpuDevices(gpus, torchDevices), (std::vector<size_t>{2, 1, 0}));
 }
 
-TEST(XpuDeviceOrderTest, HasNoDeviceWithoutAGpu) {
-  const auto order = KN::orderXpuDevices({});
-  EXPECT_TRUE(order.positions.empty());
-  EXPECT_EQ(order.torchDeviceCount, 0);
+TEST(XpuDeviceOrderTest, KeepsTheGpuOrderWithoutTorchDevices) {
+  const std::vector<std::optional<KN::XpuDeviceUuid>> gpus{
+      uuid(1), std::nullopt, uuid(3)};
+  EXPECT_EQ(KN::orderXpuDevices(gpus, {}), (std::vector<size_t>{0, 1, 2}));
 }
 
-TEST(XpuptiDevicesTest, TorchDevicesAreGpusOfOneKindOnOnePlatform) {
-  const auto devices = KN::enumerateTorchXpuDevices();
-  if (devices.empty()) {
+TEST(XpuDeviceOrderTest, KeepsTheGpuOrderIfATorchDeviceMatchesNoGpu) {
+  const std::vector<std::optional<KN::XpuDeviceUuid>> gpus{
+      uuid(1), std::nullopt, uuid(2)};
+  // c10 gives a device without a UUID an all-zero one.
+  const std::vector<KN::XpuDeviceUuid> torchDevices{uuid(2), uuid(0)};
+  EXPECT_EQ(
+      KN::orderXpuDevices(gpus, torchDevices), (std::vector<size_t>{0, 1, 2}));
+}
+
+TEST(XpuDeviceOrderTest, KeepsTheGpuOrderIfATorchDeviceRepeats) {
+  const std::vector<std::optional<KN::XpuDeviceUuid>> gpus{uuid(1), uuid(2)};
+  const std::vector<KN::XpuDeviceUuid> torchDevices{uuid(2), uuid(2)};
+  EXPECT_EQ(
+      KN::orderXpuDevices(gpus, torchDevices), (std::vector<size_t>{0, 1}));
+}
+
+TEST(XpuptiDevicesTest, ListsEveryGpuInTheTorchOrder) {
+  const auto gpus = levelZeroGpus();
+  if (gpus.empty()) {
     GTEST_SKIP() << "no Level Zero GPU";
   }
-  const auto platform = devices.front().get_platform();
-  const bool integrated =
-      devices.front().has(sycl::aspect::ext_oneapi_is_integrated_gpu);
-  for (const auto& device : devices) {
-    EXPECT_TRUE(device.is_gpu());
-    EXPECT_EQ(device.get_platform(), platform);
-    EXPECT_EQ(
-        device.has(sycl::aspect::ext_oneapi_is_integrated_gpu), integrated);
+  std::vector<KN::XpuDeviceUuid> torchDevices;
+  for (const auto& gpu : gpus | std::views::reverse) {
+    if (const auto id = KN::xpuDeviceUuid(gpu)) {
+      torchDevices.push_back(*id);
+    }
   }
-}
-
-TEST(XpuptiDevicesTest, OtherGpusComeAfterTheTorchDevices) {
-  const auto torchDevices = KN::enumerateTorchXpuDevices();
-  const auto devices = KN::enumerateXpuDevicesTorchFirst();
-  ASSERT_GE(devices.size(), torchDevices.size());
-  EXPECT_TRUE(
-      std::equal(torchDevices.begin(), torchDevices.end(), devices.begin()));
-  EXPECT_EQ(devices.size(), countLevelZeroGpus());
+  if (torchDevices.size() != gpus.size()) {
+    GTEST_SKIP() << "a GPU has no UUID";
+  }
+  const auto devices = KN::enumerateXpuDevices(torchDevices);
+  EXPECT_TRUE(std::ranges::equal(devices, gpus | std::views::reverse));
+  EXPECT_TRUE(std::ranges::equal(KN::enumerateXpuDevices({}), gpus));
 }

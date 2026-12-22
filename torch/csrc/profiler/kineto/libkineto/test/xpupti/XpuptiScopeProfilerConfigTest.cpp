@@ -124,6 +124,26 @@ TEST_F(XpuptiScopeProfilerConfigTest, DevicesDuplicatesDropped) {
   EXPECT_EQ(xpupti_cfg.xpuptiProfilerDevices(), expected);
 }
 
+TEST_F(XpuptiScopeProfilerConfigTest, TorchDeviceUuidsParsed) {
+  KN::Config cfg;
+  EXPECT_TRUE(
+      cfg.parse("XPUPTI_TORCH_DEVICE_UUIDS = 02020202020202020202020202020202,"
+                "01010101010101010101010101010101"));
+  KN::XpuDeviceUuid first{};
+  first.fill(2);
+  KN::XpuDeviceUuid second{};
+  second.fill(1);
+  EXPECT_EQ(
+      KN::XpuptiScopeProfilerConfig::torchDeviceUuids(cfg),
+      (std::vector{first, second}));
+}
+
+TEST_F(XpuptiScopeProfilerConfigTest, TorchDeviceUuidsMalformedIgnored) {
+  KN::Config cfg;
+  EXPECT_TRUE(cfg.parse("XPUPTI_TORCH_DEVICE_UUIDS = 0102"));
+  EXPECT_TRUE(KN::XpuptiScopeProfilerConfig::torchDeviceUuids(cfg).empty());
+}
+
 TEST_F(XpuptiScopeProfilerConfigTest, SelectDeviceHandlesSubset) {
   // Fabricate 4 distinct opaque handles; the helper never dereferences them.
   std::array<pti_device_handle_t, 4> handles{
