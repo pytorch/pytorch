@@ -9,12 +9,21 @@
 #include <type_traits>
 #include <utility>
 
+#include <cstring>
+
 namespace torch::distributed::ibverbs {
 
 namespace {
 
 using torch::distributed::c10d::IntrusivePtrNoGilDestructor;
 using NoGil = py::call_guard<py::gil_scoped_release>;
+template <typename T>
+c10::intrusive_ptr<T> toIntrusive(
+    const IntrusivePtrNoGilDestructor<T>& holder) {
+  return holder
+      ? c10::intrusive_ptr<T>::unsafe_reclaim_from_nonowning(holder.get())
+      : c10::intrusive_ptr<T>{};
+}
 
 constexpr unsigned int kQpAccess = abi::IBV_ACCESS_LOCAL_WRITE |
     abi::IBV_ACCESS_REMOTE_WRITE | abi::IBV_ACCESS_REMOTE_READ |
@@ -47,6 +56,25 @@ py::object bindEnum(
   pyEnum.attr("__doc__") = doc;
   m.attr(name) = pyEnum;
   return pyEnum;
+}
+
+Gid toGid(const std::string& raw) {
+  TORCH_CHECK_VALUE(
+      raw.size() == 16, "gid must have 16 bytes, but it has ", raw.size());
+  Gid gid;
+  std::memcpy(gid.data(), raw.data(), gid.size());
+  return gid;
+}
+
+QPInfo makeQpInfo(
+    uint32_t qpNum,
+    uint32_t psn,
+    uint16_t lid,
+    const py::bytes& gid,
+    uint8_t port,
+    uint8_t mtu) {
+  QPInfo::validate(qpNum, psn, port, mtu);
+  return QPInfo{qpNum, psn, lid, toGid(gid), port, mtu};
 }
 
 PyObject* ibverbs_init(PyObject* /*_unused*/, PyObject* /*noargs*/) {
@@ -104,6 +132,18 @@ PyObject* ibverbs_init(PyObject* /*_unused*/, PyObject* /*noargs*/) {
   m.attr("DEFAULT_QP_ACCESS") = pyAccessFlags(kQpAccess);
   m.attr("DEFAULT_MR_ACCESS") = pyAccessFlags(kMrAccess);
 
+  bindEnum<abi::ibv_qp_state>(
+      m,
+      "IntEnum",
+      "QPState",
+      R"(Queue pair state machine values (``ibv_qp_state``).)",
+      {{"RESET", abi::IBV_QPS_RESET},
+       {"INIT", abi::IBV_QPS_INIT},
+       {"RTR", abi::IBV_QPS_RTR},
+       {"RTS", abi::IBV_QPS_RTS},
+       {"SQD", abi::IBV_QPS_SQD},
+       {"SQE", abi::IBV_QPS_SQE},
+       {"ERR", abi::IBV_QPS_ERR}});
   bindEnum<abi::ibv_mtu>(
       m,
       "IntEnum",
@@ -229,6 +269,21 @@ a successful completion.)");
 
 Supports the context-manager protocol. :meth:`close` raises ``RuntimeError``
 while any queue pair referencing this CQ remains open.)");
+  auto pyQpInfo = py::class_<QPInfo>(
+      m,
+      "QPInfo",
+      R"(Serializable endpoint descriptor exchanged between peers to connect RC queue pairs.
+
+Constructed via :meth:`QueuePair.local_info`, :meth:`from_bytes`, or directly.
+Supports value equality, hashing, and a fixed 28-byte big-endian wire format
+(``!IIH16sBB``: ``qp_num``, ``psn``, ``lid``, ``gid``, ``port``, ``mtu``).)");
+  auto pyQp = py::class_<QueuePair, IntrusivePtrNoGilDestructor<QueuePair>>(
+      m,
+      "QueuePair",
+      R"(Reliable Connected (RC) RDMA queue pair (``ibv_qp``).
+
+Supports the context-manager protocol. Keeps its protection domain and
+completion queues alive until closed.)");
 
   m.def(
        "is_available",
@@ -402,6 +457,78 @@ Raises:
           "phys_port_cnt",
           &DeviceAttr::physPortCnt,
           R"(Number of physical ports on the device (ports are numbered starting at 1).)");
+
+  pyQpInfo
+      .def(
+          py::init(&makeQpInfo),
+          py::arg("qp_num"),
+          py::arg("psn"),
+          py::arg("lid"),
+          py::arg("gid"),
+          py::arg("port"),
+          py::arg("mtu"),
+          R"(
+Create a validated :class:`QPInfo`.
+
+Args:
+    qp_num (int): 24-bit queue pair number (``0`` to ``0xFFFFFF``).
+    psn (int): 24-bit initial packet sequence number (``0`` to ``0xFFFFFF``).
+    lid (int): 16-bit InfiniBand Local Identifier (``0`` on RoCE).
+    gid (bytes): 16-byte Global Identifier.
+    port (int): 1-based physical port number.
+    mtu (int): Active port :class:`MTU` value (``1`` to ``5``).
+)")
+      .def_readonly("qp_num", &QPInfo::qpNum, R"(24-bit queue pair number.)")
+      .def_readonly(
+          "psn", &QPInfo::psn, R"(24-bit initial packet sequence number.)")
+      .def_readonly(
+          "lid", &QPInfo::lid, R"(16-bit InfiniBand LID (``0`` on RoCE).)")
+      .def_property_readonly(
+          "gid",
+          [](const QPInfo& i) { return gidBytes(i.gid); },
+          R"(16-byte Global Identifier (``bytes``).)")
+      .def_readonly("port", &QPInfo::port, R"(1-based physical port number.)")
+      .def_readonly(
+          "mtu",
+          &QPInfo::mtu,
+          R"(Port MTU as an :class:`MTU` integer value (``1`` to ``5``).)")
+      .def(
+          "to_bytes",
+          [](const QPInfo& i) { return py::bytes(i.toBytes()); },
+          R"(Serialize to a 28-byte big-endian wire representation (``!IIH16sBB``).)")
+      .def_static(
+          "from_bytes",
+          [](const py::bytes& data) { return QPInfo::fromBytes(data); },
+          py::arg("data"),
+          R"(
+Deserialize and validate a :class:`QPInfo` from 28 wire bytes produced by :meth:`to_bytes`.
+
+Args:
+    data (bytes): 28-byte big-endian payload.
+
+Returns:
+    QPInfo: Decoded endpoint descriptor.
+
+Raises:
+    ValueError: If length is not 28 or any field is out of range.
+)")
+      .def(
+          "__eq__",
+          [](const QPInfo& a, const QPInfo& b) {
+            return a.qpNum == b.qpNum && a.psn == b.psn && a.lid == b.lid &&
+                a.gid == b.gid && a.port == b.port && a.mtu == b.mtu;
+          },
+          py::is_operator())
+      .def(
+          "__hash__",
+          [](const QPInfo& i) { return py::hash(py::bytes(i.toBytes())); })
+      .def("__repr__", [](const QPInfo& i) {
+        return "QPInfo(qp_num=" + std::to_string(i.qpNum) +
+            ", psn=" + std::to_string(i.psn) +
+            ", lid=" + std::to_string(i.lid) +
+            ", port=" + std::to_string(i.port) +
+            ", mtu=" + std::to_string(i.mtu) + ")";
+      });
 
   pyWc.def_readonly(
           "wr_id",
@@ -623,6 +750,52 @@ Args:
 Returns:
     MemoryRegion: Registered DMA-BUF memory region.
 )")
+      .def(
+          "create_qp",
+          [](ProtectionDomain& pd,
+             const IntrusivePtrNoGilDestructor<CompletionQueue>& sendCq,
+             const IntrusivePtrNoGilDestructor<CompletionQueue>& recvCq,
+             uint32_t maxSendWr,
+             uint32_t maxRecvWr,
+             uint32_t maxSendSge,
+             uint32_t maxRecvSge,
+             uint32_t maxInlineData) {
+            return IntrusivePtrNoGilDestructor<QueuePair>(pd.createQp(
+                toIntrusive(sendCq),
+                toIntrusive(recvCq),
+                maxSendWr,
+                maxRecvWr,
+                maxSendSge,
+                maxRecvSge,
+                maxInlineData));
+          },
+          py::arg("send_cq"),
+          py::arg("recv_cq"),
+          py::kw_only(),
+          py::arg("max_send_wr") = 256,
+          py::arg("max_recv_wr") = 256,
+          py::arg("max_send_sge") = 1,
+          py::arg("max_recv_sge") = 1,
+          py::arg("max_inline_data") = 0,
+          NoGil(),
+          R"(
+Create a Reliable Connected (``IBV_QPT_RC``) :class:`QueuePair` in ``QPState.RESET``.
+
+Both completion queues must belong to this protection domain's :class:`Context`
+and may be the same object.
+
+Args:
+    send_cq (CompletionQueue): Completion queue for send work requests.
+    recv_cq (CompletionQueue): Completion queue for receive work requests.
+    max_send_wr (int): Requested send queue capacity (default: ``256``).
+    max_recv_wr (int): Requested receive queue capacity (default: ``256``).
+    max_send_sge (int): Max scatter/gather entries per send WQE (default: ``1``).
+    max_recv_sge (int): Max scatter/gather entries per receive WQE (default: ``1``).
+    max_inline_data (int): Max inline payload bytes per send WQE (default: ``0``).
+
+Returns:
+    QueuePair: New RC queue pair.
+)")
       .def("__enter__", [](py::object self) { return self; })
       .def("__exit__", [](ProtectionDomain& pd, py::args) {
         py::gil_scoped_release release;
@@ -710,6 +883,51 @@ Raises:
       .def("__exit__", [](CompletionQueue& cq, py::args) {
         py::gil_scoped_release release;
         cq.close();
+      });
+
+  pyQp.def_property_readonly(
+          "closed",
+          py::cpp_function(&QueuePair::closed, NoGil()),
+          R"(``True`` if :meth:`close` has been called.)")
+      .def(
+          "close",
+          &QueuePair::close,
+          NoGil(),
+          R"(Destroy the ``ibv_qp`` (``ibv_destroy_qp``). Idempotent.
+
+Raises:
+    RuntimeError: If an external owner (e.g. ``mlx5.ExportedQueue``) still holds its data path.
+    IbVerbsError: If ``ibv_destroy_qp`` fails.)")
+      .def_property_readonly(
+          "qp_num",
+          py::cpp_function(&QueuePair::qpNum, NoGil()),
+          R"(24-bit local queue pair number assigned by the device.)")
+      .def_property_readonly(
+          "state",
+          py::cpp_function(&QueuePair::state, NoGil()),
+          R"(Current queue pair state queried via ``ibv_query_qp``, as a :class:`QPState` integer.)")
+      .def(
+          "local_info",
+          &QueuePair::localInfo,
+          py::arg("port"),
+          py::arg("gid_index"),
+          py::arg("psn") = 0,
+          NoGil(),
+          R"(
+Build a :class:`QPInfo` describing this queue pair to send to a remote peer.
+
+Args:
+    port (int): 1-based physical port number.
+    gid_index (int): GID table index on ``port``.
+    psn (int): 24-bit initial packet sequence number (``0`` to ``0xFFFFFF``, default: ``0``).
+
+Returns:
+    QPInfo: Local endpoint descriptor.
+)")
+      .def("__enter__", [](py::object self) { return self; })
+      .def("__exit__", [](QueuePair& qp, py::args) {
+        py::gil_scoped_release release;
+        qp.close();
       });
 
   initialized = true;
