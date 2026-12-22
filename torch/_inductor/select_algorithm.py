@@ -2326,11 +2326,15 @@ class TritonTemplateKernel(TritonKernel):
         pass  # noqa: PIE790
 
     def kernel_benchmark_extra_args(self) -> list[str]:
-        # Grid args are only used for benchmarking, not correctness
+        # The benchmark inputs are sized for hint_override; a grid for any other
+        # size launches blocks past their bounds.
         return [
             str(x)
             for x in self.grid_fn(
-                *V.graph.sizevars.optimization_hints(self.call_sizes), self.meta
+                *V.graph.sizevars.optimization_hints_with_override(
+                    self.call_sizes, self.hint_override
+                ),
+                self.meta,
             )
         ]
 
