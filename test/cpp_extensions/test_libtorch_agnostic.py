@@ -1,6 +1,7 @@
 # Owner(s): ["module: cpp"]
 
 import gc
+import importlib
 import math
 import sysconfig
 import unittest
@@ -1680,6 +1681,8 @@ for warning in w:
         ],
     )
     def test_my_empty_strided(self, device, target):
+        from torch.testing._internal.common_utils import DeterministicGuard
+
         libtorch_agnostic = importlib.import_module(f"libtorch_agn_{target}")
 
         size, stride = (2, 3), (1, 4)
