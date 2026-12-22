@@ -2342,6 +2342,82 @@ class Reduction(Loops):
         return reduction_hint
 
     @classmethod
+    def _split_for_outer_first_stage(
+        cls,
+        aligned: AlignedSplit,
+        device: torch.device,
+        dtype: torch.dtype,
+        inner_fns: Sequence[Callable[..., Any]],
+        ranges: Sequence[_IntLike],
+        reduction_ranges: Sequence[_IntLike],
+        reduction_type: ReductionType,
+        input_node: IRNode | None = None,
+    ) -> AlignedSplit | None:
+        """
+        Return a split whose first stage is an OUTER reduction, or None to
+        keep aligned. GroupNorm reduces [C // G, H * W]; on channels-last
+        data C // G is dense, so the whole reduction is hinted INNER although
+        H * W alone is strided. Move the fewest leading reduction dims to the
+        outputs so that num_splits hints the rest OUTER, then split as it
+        asks. The first stage becomes many short partials read in memory
+        order instead of a few long strided ones.
+        """
+        if not (is_gpu(device.type) and is_triton(device)):
+            return None
+        if aligned.perm is not None:
+            return None  # the dense dim is reduced innermost already
+        with patch.object(FlexibleLayout, "allow_indexing", True):
+            rw = dependencies.extract_read_writes(
+                inner_fns[0], ranges, reduction_ranges
+            )
+        reads = [dep for dep in rw.reads if isinstance(dep, dependencies.MemoryDep)]
+        # Operands with different layouts: keep aligned. The aligned split can be
+        # what lets the kernel producing one operand fuse into this first stage;
+        # re-splitting then adds a pass over the data (measured with a trilinear
+        # upsample feeding GroupNorm).
+        var_ranges = rw.var_ranges or {}
+        rvars = (rw.range_vars or [])[len(ranges) :]
+        dims = [i for i, v in enumerate(rvars) if isinstance(v, sympy.Symbol)]
+        layouts = OrderedSet[tuple[bool, ...]]()
+        for dep in reads:
+            index = V.graph.sizevars.simplify_with_ranges(dep.index, var_ranges)
+            strides = V.graph.sizevars.stride_hints(index, rvars, list(var_ranges))
+            # ignore reads broadcast over a reduction dim
+            if all(strides[i] != 0 for i in dims):
+                layouts.add(tuple(strides[i] == 1 for i in dims))
+        if len(layouts) > 1:
+            return None
+        # A dense last dim (e.g. contiguous data) stays in every suffix of the
+        # reduction dims, so no first stage can be hinted OUTER.
+        if any(layout and layout[-1] for layout in layouts):
+            return None
+        sizes = [Integer(r) for r in reduction_ranges]
+        n = len(ranges)
+        for k in range(1, len(sizes)):
+            hint, split = cls.num_splits(
+                device,
+                dtype,
+                dtype,
+                lambda index, rindex: inner_fns[0](index[:n], [*index[n:], *rindex]),
+                [*ranges, *sizes[:k]],
+                sizes[k:],
+                reduction_type,
+                sympy_product(sizes[k:]),
+            )
+            if hint == ReductionHint.INNER:
+                continue  # the rest still has a dense dim
+            if hint != ReductionHint.OUTER:
+                return None
+            args = (device, inner_fns, ranges, reduction_ranges)
+            count = sympy_product(sizes[:k]) * split
+            finer = cls._split_reduction_ranges(*args, count, input_node)
+            # the first k dims must not be chunked
+            if finer is None or finer.outer_ranges[:k] != sizes[:k]:
+                return None
+            return finer
+        return None
+
+    @classmethod
     def check_for_split_dense_dim_reindexing(
         cls, reduction_numel: _IntLike, input_node: IRNode | None
     ) -> int | None:
@@ -2614,11 +2690,14 @@ class Reduction(Loops):
         *,
         split_first_stage: bool = True,
         grid_split: _IntLike | None = None,
+        first_stage_hint: ReductionHint | None = None,
     ) -> TensorBox:
         """
         Break a large reduction up into multiple smaller reductions
         recursively. With `grid_split`, stage 1 is built as is and tagged with
-        the split factor (see create_multilayer_split_as_grid).
+        the split factor (see create_multilayer_split_as_grid). `first_stage_hint`
+        hints stage 1 on its own; the last stage reads its partials contiguously
+        and keeps `reduction_hint`.
         """
         # triton will automatically compute reductions in fp32 if reducing over fp16/bf16
         # within the kernel. keep the intermediate in fp32 so as to keep the whole reduction
@@ -2637,7 +2716,7 @@ class Reduction(Loops):
                 new_ranges,
                 new_reduction_ranges,
                 reduction_type,
-                reduction_hint,
+                reduction_hint if first_stage_hint is None else first_stage_hint,
                 strict_reduction=strict_reduction,
                 allow_split=split_first_stage,
             )
@@ -2721,6 +2800,13 @@ class Reduction(Loops):
             )
         )
         if aligned is not None:
+            finer = None
+            if reduction_hint == ReductionHint.INNER:
+                args = (device, src_dtype, [inner_fn], ranges, reduction_ranges)
+                finer = cls._split_for_outer_first_stage(
+                    aligned, *args, reduction_type, input_node
+                )
+            aligned = finer or aligned
             return cls.create_multilayer_helper(
                 device,
                 dst_dtype,
@@ -2742,6 +2828,7 @@ class Reduction(Loops):
                 # again would only add a kernel. An outer reduction over few
                 # outputs is split recursively by design.
                 split_first_stage=reduction_hint != ReductionHint.INNER,
+                first_stage_hint=ReductionHint.OUTER if finer else None,
             )
 
         # strict_reduction needs the classic lowering's fixed summation order.
@@ -3477,6 +3564,12 @@ class WelfordReduction(MultiOutputReduction):
         aligned = cls._split_reduction_ranges(
             device, inner_fns, ranges, reduction_ranges, split
         )
+        first_stage_hint = reduction_hint
+        if aligned is not None and reduction_hint == ReductionHint.INNER:
+            args = (device, dtype, inner_fns, ranges, reduction_ranges)
+            finer = cls._split_for_outer_first_stage(aligned, *args, reduction_type)
+            if finer is not None:
+                aligned, first_stage_hint = finer, ReductionHint.OUTER
         if aligned is not None:
             need_mask = aligned.need_mask
         else:
@@ -3537,7 +3630,7 @@ class WelfordReduction(MultiOutputReduction):
             new_ranges,
             new_reduction_ranges,
             reduction_type,
-            reduction_hint,
+            first_stage_hint,
             # like Reduction.create_multilayer
             allow_split=aligned is None or reduction_hint != ReductionHint.INNER,
         )

@@ -6,12 +6,19 @@ import unittest
 
 import torch
 import torch.distributed as dist
+import torch.nn.functional as F
 from torch import nn
 from torch._dynamo.utils import same
 from torch._inductor import config
 from torch._inductor.test_case import run_tests, TestCase
+from torch._inductor.utils import run_and_get_code
 from torch.testing._internal.common_cuda import tf32_off
-from torch.testing._internal.common_utils import skipIfXpu
+from torch.testing._internal.common_utils import (
+    instantiate_parametrized_tests,
+    parametrize,
+    skipIfXpu,
+    subtest,
+)
 from torch.testing._internal.inductor_utils import GPU_TYPE, HAS_GPU
 
 
@@ -349,6 +356,85 @@ class TestLayoutOptim(TestCase):
 
         ref = model(x, targets)
         self.assertTrue(torch.allclose(ref, loss))
+
+    @unittest.skipIf(GPU_TYPE != "cuda", "only verified on CUDA and ROCm")
+    @parametrize(
+        "fn,shape,channels_last,outer",
+        [
+            subtest(
+                (lambda x: F.group_norm(x, 8), (1, 64, 256, 256), [True], True),
+                name="group_norm_4d",
+            ),
+            subtest(
+                (lambda x: F.group_norm(x, 8), (1, 64, 32, 64, 64), [True], True),
+                name="group_norm_5d",
+            ),
+            # split by Reduction, not WelfordReduction
+            subtest(
+                (lambda x: x.sum(dim=(1, 2, 3)), (2, 64, 128, 128), [True], True),
+                name="sum",
+            ),
+            # the batch and the channel both move to the outputs
+            subtest(
+                (lambda x: x.var(), (4, 64, 128, 128), [True], True),
+                name="var_of_all_dims",
+            ),
+            subtest(
+                (
+                    lambda x, y: F.group_norm(x + y, 8),
+                    (1, 64, 256, 256),
+                    [True, False],
+                    False,
+                ),
+                name="mixed_layouts",
+            ),
+            # the spatial dims are dense: no dim to move
+            subtest(
+                (
+                    lambda x: F.group_norm(x * x[..., :1, :1], 8),
+                    (1, 64, 256, 256),
+                    [False],
+                    False,
+                ),
+                name="contiguous",
+            ),
+            # 65536 outputs need no split, so num_splits gives no hint
+            subtest(
+                (lambda x: F.group_norm(x, 8), (1, 65536, 8, 8), [True], False),
+                name="enough_outputs",
+            ),
+            # a full reduction over its input reduces the dense dim innermost
+            subtest(
+                (lambda x: x.sum(dim=(1, 2, 3)), (1, 128, 128, 128), [True], False),
+                name="dense_dim_innermost",
+            ),
+            # 1296 elements per channel are unrolled: a split cannot end at the channel
+            subtest(
+                (lambda x: F.group_norm(x, 1), (1, 2048, 36, 36), [True], False),
+                name="split_inside_channel",
+                decorators=[config.patch(unroll_reductions_threshold=2048)],
+            ),
+        ],
+    )
+    def test_split_reduction_outer_first_stage(self, fn, shape, channels_last, outer):
+        """
+        GroupNorm reduces [C // G, prod(spatial)]. On channels-last data the
+        channel is the dense dim, so the first stage of the split reduction
+        must be an OUTER kernel, whose blocks run along the channel. An INNER
+        kernel would step C elements between loads. Where the split is kept
+        as it was, no kernel is OUTER.
+        """
+        cl = torch.channels_last if len(shape) == 4 else torch.channels_last_3d
+        args = [torch.randn(shape, device=GPU_TYPE) for _ in channels_last]
+        for i, c in enumerate(channels_last):
+            args[i] = args[i].contiguous(memory_format=cl) if c else args[i]
+        expected = fn(*args)
+        actual, (code,) = run_and_get_code(torch.compile(fn), *args)
+        self.assertEqual(actual, expected, atol=1e-3, rtol=1e-3)
+        self.assertEqual("ReductionHint.OUTER" in code, outer, code)
+
+
+instantiate_parametrized_tests(TestLayoutOptim)
 
 
 if __name__ == "__main__":
