@@ -2556,6 +2556,11 @@ def _same_int_expr(a: _MetadataIntLike, b: _MetadataIntLike) -> bool:
     return a == b
 
 
+_HASHABLE_ARG_TYPES = frozenset(
+    (int, float, bool, complex, str, type(None), torch.dtype, torch.layout)
+)
+
+
 _tensor_metadata_values = operator.attrgetter(
     *(f.name for f in dataclasses.fields(TensorMetadata))
 )
@@ -3231,11 +3236,6 @@ class FakeTensorMode(TorchDispatchMode, metaclass=abc.ABCMeta):
         convert FakeTensors into metadata. Raises _BypassDispatchCache to signal
         unsupported cases that should bypass caching.
         """
-        from torch._higher_order_ops.auto_functionalize import (
-            FunctionalCallableWithEpilogue,
-        )
-        from torch._higher_order_ops.utils import SubgraphCallableWrapper
-
         if isinstance(args, (list, tuple, dict)):
             result.append(type(args))
             result.append(f"length_{len(args)}")
@@ -3254,10 +3254,16 @@ class FakeTensorMode(TorchDispatchMode, metaclass=abc.ABCMeta):
                 layout = arg.layout
                 if layout is torch.sparse_coo or is_sparse_compressed_layout(layout):
                     raise _BypassDispatchCache(f"{layout} tensor")
-                if arg.is_mkldnn:
+                if layout is torch._mkldnn:  # type: ignore[attr-defined]
                     raise _BypassDispatchCache("mkldnn tensor")
                 metadata = extract_tensor_metadata(arg)
                 metadata._flatten_into(result, self, state)
+            elif type(arg) in _HASHABLE_ARG_TYPES:
+                # It's important to capture the type of the arg since, e.g., 1 and 1.0
+                # hash to the same value, but can produce different dtypes for the
+                # output tensor.
+                result.append(type(arg))
+                result.append(arg)
             elif isinstance(arg, Tensor):
                 raise _BypassDispatchCache("non-fake tensor")
             elif isinstance(arg, SymInt):
@@ -3274,10 +3280,13 @@ class FakeTensorMode(TorchDispatchMode, metaclass=abc.ABCMeta):
                 result.append(type(arg))
                 result.append(id(arg))
                 id_hashed_objects.append(arg)
-            elif isinstance(arg, SubgraphCallableWrapper):
+            elif isinstance(arg, torch._higher_order_ops.utils.SubgraphCallableWrapper):
                 result.append(hash(arg))
                 id_hashed_objects.append(arg.subgraph)
-            elif isinstance(arg, FunctionalCallableWithEpilogue):
+            elif isinstance(
+                arg,
+                torch._higher_order_ops.auto_functionalize.FunctionalCallableWithEpilogue,
+            ):
                 result.append(type(arg))
                 result.append(hash(arg))
                 id_hashed_objects.append(arg.orig_callable)
@@ -3290,9 +3299,6 @@ class FakeTensorMode(TorchDispatchMode, metaclass=abc.ABCMeta):
                 result.append(type(arg))
                 result.append(_pin_device_index(arg))
             else:
-                # It's important to capture the type of the arg since, e.g., 1 and 1.0
-                # hash to the same value, but can produce different dtypes for the
-                # output tensor.
                 result.append(type(arg))
                 result.append(arg)
 
@@ -3609,7 +3615,7 @@ class FakeTensorMode(TorchDispatchMode, metaclass=abc.ABCMeta):
         maybe_suppress: Callable[[], typing.ContextManager[None]] = (
             contextlib.nullcontext
         )
-        if self.shape_env is not None:
+        if self.shape_env is not None and state.cache_on_shape_env():
             maybe_suppress = self.shape_env.suppress_guards
 
         view_idx = entry.view_idx
@@ -3690,7 +3696,12 @@ class FakeTensorMode(TorchDispatchMode, metaclass=abc.ABCMeta):
         # Reconstructing a cached FakeTensor may run symbolic checks inside
         # empty_strided()/set_().  Those checks are cache internals, not user
         # operations, so they must not be recorded by an active proxy tracer.
-        with torch.fx.experimental.proxy_tensor.disable_proxy_modes_tracing():
+        # An entry in the global cache has no symbols, so it runs no such checks.
+        with (
+            torch.fx.experimental.proxy_tensor.disable_proxy_modes_tracing()
+            if state.cache_on_shape_env()
+            else contextlib.nullcontext()
+        ):
             if entry.is_output_tuple:
                 outputs = [
                     self._get_output_tensor_from_cache_entry(
@@ -3764,13 +3775,15 @@ class FakeTensorMode(TorchDispatchMode, metaclass=abc.ABCMeta):
         kwargs: Mapping[str, object] = immutable_dict(),
     ) -> object:
         kwargs = kwargs or {}
-        with no_dispatch():
-            log.debug("%s %s %s", func, args, kwargs)
+        debug_logging = log.isEnabledFor(logging.DEBUG)
+        if debug_logging:
+            with no_dispatch():
+                log.debug("%s %s %s", func, args, kwargs)
 
         if func in _DISPATCH_META_HANDLERS:
             return _DISPATCH_META_HANDLERS[func](args)
 
-        if log.getEffectiveLevel() <= logging.DEBUG:
+        if debug_logging:
             log.debug(
                 "%sFakeTensorMode.__torch_dispatch__: %s", " " * RECURSION_COUNT, func
             )

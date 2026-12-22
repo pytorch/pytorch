@@ -5864,6 +5864,45 @@ class TestFakeTensorDispatchCache(_TestFakeTensorDispatchCacheHelpers, TestCase)
                 before_downstream_hit.misses,
             )
 
+    def test_cache_static_view_of_symbolic_storage(self):
+        # The view has static sizes, but its storage size is symbolic, so
+        # rebuilding the output must not add guards.
+        fake_mode, x = self._symbolic_cache_input()
+        fake_mode.cache_crosscheck_enabled = False
+
+        with fake_mode:
+            row = x[0]
+            self.assertFalse(row._has_symbolic_sizes_strides)
+            FakeTensorMode.cache_clear()
+            expected = aten.view.default(row, [2, 4])
+            before_hit = FakeTensorMode.cache_info()
+            with fake_mode.shape_env.error_on_new_guards():
+                actual = aten.view.default(row, [2, 4])
+            self._assert_symbolic_cache_hit(before_hit, actual, expected)
+
+    def test_cache_static_hit_leaves_shape_env_alone(self):
+        fake_mode = FakeTensorMode(shape_env=ShapeEnv())
+        fake_mode.cache_crosscheck_enabled = False
+
+        with fake_mode:
+            x = torch.randn(4, 8)
+            for op in (aten.clone.default, aten.t.default):
+                FakeTensorMode.cache_clear()
+                expected = op(x)
+                before_hit = FakeTensorMode.cache_info()
+                with fake_mode.shape_env.error_on_new_guards():
+                    actual = op(x)
+                self._assert_symbolic_cache_hit(before_hit, actual, expected)
+
+    def test_dispatch_debug_log(self):
+        with FakeTensorMode():
+            x = torch.randn(2)
+            with self.assertLogs("torch._subclasses.fake_tensor", "DEBUG") as logs:
+                aten.neg.default(x)
+        messages = [record.getMessage() for record in logs.records]
+        self.assertTrue(messages[0].startswith("aten.neg.default (FakeTensor("))
+        self.assertIn("FakeTensorMode.__torch_dispatch__: aten.neg", messages[1])
+
     def test_cache_symbolic_dtype_changing_view_preserves_dtype(self):
         fake_mode, x = self._symbolic_cache_input(dtype=torch.complex64)
         fake_mode.cache_crosscheck_enabled = False
