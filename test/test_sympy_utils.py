@@ -1212,9 +1212,25 @@ class TestSympySolve(TestCase):
         self.assertEqual(simple_floordiv_gcd(x * y, x), x)
         self.assertEqual(simple_floordiv_gcd(384 * x * y, x * y), x * y)
         self.assertEqual(simple_floordiv_gcd(256 * x * y, 8 * x), 8 * x)
+        # positive integer powers
+        self.assertEqual(simple_floordiv_gcd(x**2, x), x)
+        self.assertEqual(simple_floordiv_gcd(32 * x**2, x), x)
+        self.assertEqual(simple_floordiv_gcd(x**3, x**2), x**2)
+        self.assertEqual(simple_floordiv_gcd(64 * x**2 + 32 * x, 16 * x), 16 * x)
+        self.assertEqual(simple_floordiv_gcd(x**3 * y**2, x**2 * y), x**2 * y)
+        self.assertEqual(simple_floordiv_gcd(x**2, x**3), x**2)
+
+        # FloorDiv exact cancellation with powers
+        s = sympy.Symbol("s", integer=True, positive=True)
+        self.assertEqual(FloorDiv(32 * s**2, s), 32 * s)
+        self.assertEqual(FloorDiv(s**3, s**2), s)
+        self.assertEqual(FloorDiv(64 * s**2 + 32 * s, 16 * s), 4 * s + 2)
+        self.assertEqual(FloorDiv(s**2, -s), -s)
 
         # negative tests
         self.assertEqual(simple_floordiv_gcd(x * y + x + y + 1, x + 1), 1)
+        self.assertEqual(simple_floordiv_gcd(x**2 + 1, x), 1)
+        self.assertEqual(simple_floordiv_gcd(x**(-1), x), 1)
 
 
 class TestSympyFunctions(TestCase):
