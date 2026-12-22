@@ -64,6 +64,8 @@ class ControlDeps(HigherOrderOperator):
 
 
 control_deps = ControlDeps()
+control_deps.fallthrough(DispatchKey.Conjugate)
+control_deps.fallthrough(DispatchKey.Negative)
 
 # control_deps wraps side-effecting ops (e.g. record_event, wait_event)
 # and must not be eliminated by DCE even when its outputs are unused.
