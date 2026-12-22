@@ -464,6 +464,8 @@ _sync_decision_cross_ranks = False
 # backend serialization, enable_autograd_cache, force_disable_caches and
 # local/remote cache settings (including remote JustKnobs) aligned on all
 # ranks. Backend and key bypasses vote miss. Nested FX lookups never vote.
+# Neither does the lazy retry of a backward whose eager compile failed, since
+# that failure can be local to one rank.
 _sync_cache_decision_cross_ranks = False
 
 # By default apply inlined saved_tensors_hooks only for "donated" buffers.

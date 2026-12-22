@@ -2598,6 +2598,9 @@ class AutogradLazyBackwardCompileInfo:
     placeholder_list: list[Any]
     saved_context: TracingContext | None
     saved_compile_context: CompileContext | None
+    # The eager compile raised and was suppressed. Peers whose eager compile
+    # succeeded never compile this backward again, so the retry is rank local.
+    eager_compile_failed: bool = False
 
 
 # On an AOT Autograd cache hit, we already have a lowered backward, so there is usually
@@ -3017,7 +3020,15 @@ class _AutogradBackwardCompiler:
 
         context = torch._C._DisableAutocast() if self.disable_amp else _NULL_CONTEXT
         metrics_context = get_metrics_context()
+        # The failed eager compile already took part in the cross rank cache
+        # decision. No peer is waiting for the retry, so voting again would hang.
+        cache_sync_context = (
+            config.patch(_sync_cache_decision_cross_ranks=False)
+            if self.lazy_backward_info.eager_compile_failed
+            else nullcontext()
+        )
         with (
+            cache_sync_context,
             # Lazily compiling the backward builds as much graph as the forward
             # did, and it runs outside Dynamo's compile, so it needs its own
             # deferral of full collections.

@@ -2502,7 +2502,7 @@ class FxGraphCache(GuardedCache[CompiledFxGraph]):
                 cache_info["cache_status_detailed"] = "guard_miss"
                 return None, cache_info
 
-        def commit_hit() -> None:
+        def commit_hit(graph: CompiledFxGraph) -> None:
             CacheArtifactRecorder(InductorCacheArtifact.type(), key).record_if_present(
                 pickled_content
             )
@@ -2517,7 +2517,7 @@ class FxGraphCache(GuardedCache[CompiledFxGraph]):
                 )
 
         if accept_hit is None:
-            commit_hit()
+            commit_hit(graph)
             return FxGraphCache.cache_hit_post_compile(
                 graph, cache_info, constants, fx_kwargs
             )
@@ -2527,7 +2527,7 @@ class FxGraphCache(GuardedCache[CompiledFxGraph]):
         )
         if artifact_path is None:
             return None, cache_info
-        commit_hit()
+        commit_hit(graph)
         return FxGraphCache._finish_cache_hit(
             graph, cache_info, artifact_path, fx_kwargs
         )
