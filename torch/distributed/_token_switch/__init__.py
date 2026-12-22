@@ -830,7 +830,7 @@ class TokenSwitchNCCL(TokenSwitch):
             max_token_bytes,
             flow_map[ht_flow],
         )
-        self._opaque_group = _NCCLEPObject(self._group)
+        self._opaque_group: _NCCLEPObject | None = _NCCLEPObject(self._group)
 
     def close(self) -> None:
         """Release the switch's ownership of the native group.

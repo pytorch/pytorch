@@ -17,6 +17,8 @@ namespace py = pybind11;
 
 PYBIND11_MODULE(_nccl_ep, m) {
   using namespace c10d::nccl_ep;
+  // Keep the GIL around handle calls so dispatch cannot observe a Python
+  // routing update in progress. Group creation operates on a new group.
   using ReleaseGil = py::call_guard<py::gil_scoped_release>;
 
 #ifdef NCCL_EP_JIT_HOME
@@ -65,8 +67,7 @@ PYBIND11_MODULE(_nccl_ep, m) {
       &nccl_ep_update_handle,
       py::arg("handle").none(false),
       py::arg("topk_idx"),
-      py::arg("recv_expert_counter") = py::none(),
-      ReleaseGil());
+      py::arg("recv_expert_counter") = py::none());
 
   m.def(
       "_nccl_ep_dispatch",
