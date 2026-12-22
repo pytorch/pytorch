@@ -148,6 +148,9 @@ _T = TypeVar("_T")
 _P = ParamSpec("_P")
 _FLATTENED_READ_VAR = sympy.Dummy("flattened_read", integer=True, nonnegative=True)
 _REINDEXING_FUSION_LAUNCH_OVERHEAD_NS = 1_000
+# Max numel of a ConcatKernel slice writer that horizontally_fuse_concat_slices
+# combines; a larger writer is bandwidth bound, so sharing a launch saves little.
+_CONCAT_SLICE_MAX_NUMEL = 1 << 22
 
 
 @dataclasses.dataclass
@@ -6977,6 +6980,14 @@ class Scheduler:
                 self.nodes, self.name_to_buf
             )
 
+        if not config.combo_kernels and V.graph.concat_slice_groups:
+            self.horizontally_fuse_concat_slices()
+            from .memory import assign_memory_planning_info_for_scheduler_buffers
+
+            assign_memory_planning_info_for_scheduler_buffers(
+                self.nodes, self.name_to_buf
+            )
+
         # reorder_for_compute_comm_overlap may do benchmarking to estimate
         # op runtime. Disable it for now in deterministic mode.
         if (
@@ -9695,6 +9706,101 @@ class Scheduler:
             remaining.difference_update(members)
 
         return candidates
+
+    def horizontally_fuse_concat_slices(self) -> None:
+        """Combine the slice writers of each ConcatKernel that normal fusion
+        left as separate small kernels into one combo kernel."""
+        current = OrderedSet(self.nodes)
+        order = {node: idx for idx, node in enumerate(self.nodes)}
+
+        def small_pointwise(node: BaseSchedulerNode) -> bool:
+            if node.is_reduction() or node.is_template() or node.is_foreach():
+                return False
+            if not isinstance(node, (SchedulerNode, FusedSchedulerNode)):
+                return False
+            device = node.get_device()
+            if device is None or not is_gpu(device.type):
+                return False
+            numel = sympy_product(node.group[1])
+            # Same dynamic-shape rule as ConcatKernel's foreach copies.
+            if numel.free_symbols and (
+                device.type == "mtia" or not config.combo_kernel_foreach_dynamic_shapes
+            ):
+                return False
+            return V.graph.sizevars.optimization_hint(numel) <= _CONCAT_SLICE_MAX_NUMEL
+
+        # Pool across concats: many cats each contribute one small writer
+        # (e.g. N cats sharing a big input, each adding a narrow slice).
+        pooled = OrderedSet(
+            self.name_to_fused_node[name]
+            for names in V.graph.concat_slice_groups
+            for name in names
+            if name in self.name_to_fused_node
+        )
+        # Same exclusion as the generic combo pass (see #169721).
+        mix_order_bufs = OrderedSet(
+            name
+            for node in self.nodes
+            if isinstance(node, FusedMixOrderReductions)
+            for name in node.get_buffer_names()
+        )
+        candidates = sorted(
+            (
+                n
+                for n in pooled
+                if n in current
+                and small_pointwise(n)
+                and not (n.used_buffer_names() & mix_order_bufs)
+            ),
+            key=order.__getitem__,
+        )
+
+        def placement(node: BaseSchedulerNode) -> tuple[Any, ...]:
+            return (
+                node.get_device(),
+                self.get_node_stream(node),
+                self.node_to_mempool.get(node),
+            )
+
+        remaining = ForeachKernelSchedulerNode.combinable_nodes(candidates)
+        while len(remaining) >= 2:
+            members: list[BaseSchedulerNode] = []
+            deferred: list[BaseSchedulerNode] = []
+            for node in remaining:
+                # will_fusion_create_cycle also catches paths through nodes that
+                # earlier fusions merged, which per-node ancestors miss.
+                if (not members or placement(node) == placement(members[0])) and all(
+                    not (m.get_operation_names() & node.ancestors)
+                    and not (node.get_operation_names() & m.ancestors)
+                    and not self.will_fusion_create_cycle(m, node)
+                    for m in members
+                ):
+                    members.append(node)
+                else:
+                    deferred.append(node)
+            remaining = deferred
+            if len(members) < 2:
+                continue
+            combo = ForeachKernelSchedulerNode(
+                self,
+                members,
+                use_custom_partition_algo=True,
+                enable_autotune=config.combo_kernels_autotune > 0,
+                per_subkernel_blocks=config.combo_kernel_per_subkernel_blocks,
+            )
+            self.name_to_fused_node.update(
+                {n.get_name(): combo for n in combo.get_nodes()}
+            )
+            self.node_to_stream[combo] = self.get_node_stream(members[0])
+            self.node_to_mempool[combo] = self.node_to_mempool.get(members[0])
+            for node in members:
+                current.remove(node)
+            current.add(combo)
+            order[combo] = min(order[node] for node in members)
+
+        self.nodes = sorted(current, key=order.__getitem__)
+        self.nodes = self.topological_sort_schedule(self.nodes)
+        self.prune_redundant_deps(self.nodes)
 
     def create_combo_kernel_nodes(self, num_ck_nodes: int | None = None) -> None:
         """Create combo kernels using the configured memory-gating policy.

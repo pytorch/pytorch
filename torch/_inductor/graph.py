@@ -566,6 +566,9 @@ class GraphLowering(torch.fx.Interpreter):
 
         self.current_node: torch.fx.Node = None  # type: ignore[assignment]
         self.lists: dict[str, list[str]] = {}
+        # Operation names of the slice writers of each ConcatKernel, for
+        # Scheduler.horizontally_fuse_concat_slices.
+        self.concat_slice_groups: list[list[str]] = []
         self.mutated_inputs: OrderedSet[str] = OrderedSet()
         self.mutated_input_idxs: list[int] = []
         self.name_to_buffer: dict[str, ir.Buffer] = {}
