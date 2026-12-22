@@ -18,8 +18,10 @@
 #include <torch/headeronly/util/Exception.h>
 #include <torch/headeronly/util/shim_utils.h>
 
+#include <array>
 #include <memory>
 #include <optional>
+#include <utility>
 
 HIDDEN_NAMESPACE_BEGIN(torch, stable, detail)
 
@@ -583,59 +585,46 @@ struct ToImpl<ScalarType> {
       [[maybe_unused]] uint64_t extension_build_version,
       [[maybe_unused]] bool is_internal) {
     int32_t shim_scalartype = torch::stable::detail::to<int32_t>(val);
-    if (shim_scalartype == aoti_torch_dtype_uint8()) {
-      return ScalarType::Byte;
-    } else if (shim_scalartype == aoti_torch_dtype_int8()) {
-      return ScalarType::Char;
-    } else if (shim_scalartype == aoti_torch_dtype_int16()) {
-      return ScalarType::Short;
-    } else if (shim_scalartype == aoti_torch_dtype_int32()) {
-      return ScalarType::Int;
-    } else if (shim_scalartype == aoti_torch_dtype_int64()) {
-      return ScalarType::Long;
-    } else if (shim_scalartype == aoti_torch_dtype_float16()) {
-      return ScalarType::Half;
-    } else if (shim_scalartype == aoti_torch_dtype_float32()) {
-      return ScalarType::Float;
-    } else if (shim_scalartype == aoti_torch_dtype_float64()) {
-      return ScalarType::Double;
-    } else if (shim_scalartype == aoti_torch_dtype_complex32()) {
-      return ScalarType::ComplexHalf;
-    } else if (shim_scalartype == aoti_torch_dtype_complex64()) {
-      return ScalarType::ComplexFloat;
-    } else if (shim_scalartype == aoti_torch_dtype_complex128()) {
-      return ScalarType::ComplexDouble;
-    } else if (shim_scalartype == aoti_torch_dtype_bool()) {
-      return ScalarType::Bool;
-    } else if (shim_scalartype == aoti_torch_dtype_bfloat16()) {
-      return ScalarType::BFloat16;
-    } else if (shim_scalartype == aoti_torch_dtype_float8_e5m2()) {
-      return ScalarType::Float8_e5m2;
-    } else if (shim_scalartype == aoti_torch_dtype_float8_e4m3fn()) {
-      return ScalarType::Float8_e4m3fn;
-    } else if (shim_scalartype == aoti_torch_dtype_float8_e5m2fnuz()) {
-      return ScalarType::Float8_e5m2fnuz;
-    } else if (shim_scalartype == aoti_torch_dtype_float8_e4m3fnuz()) {
-      return ScalarType::Float8_e4m3fnuz;
-    } else if (shim_scalartype == aoti_torch_dtype_uint16()) {
-      return ScalarType::UInt16;
-    } else if (shim_scalartype == aoti_torch_dtype_uint32()) {
-      return ScalarType::UInt32;
-    } else if (shim_scalartype == aoti_torch_dtype_uint64()) {
-      return ScalarType::UInt64;
+    // Cache the loaded runtime's dtype codes, not any tensor's dtype. They
+    // need not match the ScalarType values in the extension's headers.
+    static const std::array dtypes = {
+        std::pair{aoti_torch_dtype_uint8(), ScalarType::Byte},
+        std::pair{aoti_torch_dtype_int8(), ScalarType::Char},
+        std::pair{aoti_torch_dtype_int16(), ScalarType::Short},
+        std::pair{aoti_torch_dtype_int32(), ScalarType::Int},
+        std::pair{aoti_torch_dtype_int64(), ScalarType::Long},
+        std::pair{aoti_torch_dtype_float16(), ScalarType::Half},
+        std::pair{aoti_torch_dtype_float32(), ScalarType::Float},
+        std::pair{aoti_torch_dtype_float64(), ScalarType::Double},
+        std::pair{aoti_torch_dtype_complex32(), ScalarType::ComplexHalf},
+        std::pair{aoti_torch_dtype_complex64(), ScalarType::ComplexFloat},
+        std::pair{aoti_torch_dtype_complex128(), ScalarType::ComplexDouble},
+        std::pair{aoti_torch_dtype_bool(), ScalarType::Bool},
+        std::pair{aoti_torch_dtype_bfloat16(), ScalarType::BFloat16},
+        std::pair{aoti_torch_dtype_float8_e5m2(), ScalarType::Float8_e5m2},
+        std::pair{aoti_torch_dtype_float8_e4m3fn(), ScalarType::Float8_e4m3fn},
+        std::pair{
+            aoti_torch_dtype_float8_e5m2fnuz(), ScalarType::Float8_e5m2fnuz},
+        std::pair{
+            aoti_torch_dtype_float8_e4m3fnuz(), ScalarType::Float8_e4m3fnuz},
+        std::pair{aoti_torch_dtype_uint16(), ScalarType::UInt16},
+        std::pair{aoti_torch_dtype_uint32(), ScalarType::UInt32},
+        std::pair{aoti_torch_dtype_uint64(), ScalarType::UInt64},
 #if TORCH_FEATURE_VERSION >= TORCH_VERSION_2_11_0
-    } else if (shim_scalartype == torch_dtype_float8_e8m0fnu()) {
-      return ScalarType::Float8_e8m0fnu;
-    } else if (shim_scalartype == torch_dtype_float4_e2m1fn_x2()) {
-      return ScalarType::Float4_e2m1fn_x2;
+        std::pair{torch_dtype_float8_e8m0fnu(), ScalarType::Float8_e8m0fnu},
+        std::pair{torch_dtype_float4_e2m1fn_x2(), ScalarType::Float4_e2m1fn_x2},
 #endif // TORCH_FEATURE_VERSION >= TORCH_VERSION_2_11_0
-    } else {
-      STD_TORCH_CHECK(
-          false,
-          "Not yet supported ScalarType ",
-          std::to_string(shim_scalartype),
-          ", please file an issue describing your use case.");
+    };
+    for (const auto& [runtime_code, dtype] : dtypes) {
+      if (shim_scalartype == runtime_code) {
+        return dtype;
+      }
     }
+    STD_TORCH_CHECK(
+        false,
+        "Not yet supported ScalarType ",
+        std::to_string(shim_scalartype),
+        ", please file an issue describing your use case.");
   }
 };
 
