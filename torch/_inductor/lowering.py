@@ -90,7 +90,7 @@ from .ir import (
     validate_ir,
     View,
 )
-from .ops_handler import register_pointwise_op
+from .ops_handler import MockHandler, register_pointwise_op
 from .utils import (
     ceildiv,
     convert_symint_to_expr,
@@ -5447,7 +5447,65 @@ def _unsafe_index_put_(self, indices, values, accumulate=False):
     )
 
 
+def _reads_self_only_at_write_index(self, values, output_indexer, ranges):
+    # Run values' loader and the scatter's output indexer on the same symbolic
+    # index. MockHandler renders loads as strings, so two loads of the same index
+    # element yield the same indirect symbol and the flat indices compare equal.
+    # The q-prefixed Dummy names keep those strings apart from real SymT names.
+    self_reads = []
+    unsafe = False
+
+    class Recorder(MockHandler):
+        def __init__(self):
+            super().__init__()
+            self.symbols = {}
+
+        def _default(self, name, args, kwargs):
+            nonlocal unsafe
+            if name == "load" and args[0] == self_name:
+                self_reads.append(args[1])
+            elif any(a == self_name for a in pytree.tree_leaves((args, kwargs))):
+                unsafe = True
+            return super()._default(name, args, kwargs)
+
+        def indirect_indexing(self, index_var, size, check=True, wrap_neg=True):
+            key = (str(index_var), size, wrap_neg)
+            if key not in self.symbols:
+                n = len(self.symbols)
+                self.symbols[key] = sympy.Dummy(
+                    f"q_ind{n}", integer=True, nonnegative=True
+                )
+            return self.symbols[key]
+
+    try:
+        self_name = self.get_name()
+        idx = [
+            sympy.S.Zero
+            if s == 1
+            else sympy.Dummy(f"q{i}", integer=True, nonnegative=True)
+            for i, s in enumerate(ranges)
+        ]
+        with V.set_ops_handler(Recorder()):
+            values.make_loader()(idx)
+            write = self.get_layout().make_indexer()(output_indexer(idx))
+        write = V.graph.sizevars.simplify(write)
+        return (
+            not unsafe
+            and bool(self_reads)
+            and all(V.graph.sizevars.simplify(r) == write for r in self_reads)
+        )
+    except Exception:
+        return False
+
+
 def index_put_impl_(self, indices, values, accumulate, check, may_realize=False):
+    """Lower an index_put into a Scatter that writes values into self in place.
+
+    With may_realize, values that read self are realized first, unless the
+    indices are unique randperm slices and values reads self only at the
+    element being written (see _reads_self_only_at_write_index).
+    """
+    check_values_reads = False
     if may_realize:
 
         def indice_slice_from_randperm(indice):
@@ -5464,15 +5522,18 @@ def index_put_impl_(self, indices, values, accumulate, check, may_realize=False)
                 )
             return False
 
-        if ir.try_get_name(self) in values.get_read_names() and not all(
-            indice_slice_from_randperm(indice) for indice in indices
-        ):
+        if ir.try_get_name(self) in values.get_read_names():
             # Fix issue: https://github.com/pytorch/pytorch/issues/138908
             # When self and values have memory overlapping, indices may
             # contain duplicate values, potentially causing incorrect results since
             # the load of `values` might contain modified value from the store of `self`.
             # To address this, store values in a temporary buffer in such cases.
-            values.realize()
+            # Unique randperm indices only make it safe if values reads self at
+            # the element being written; that is checked once the scatter is known.
+            if all(indice_slice_from_randperm(indice) for indice in indices):
+                check_values_reads = True
+            else:
+                values.realize()
 
     # Dispatch to masked fill for single boolean index with single value
     if (
@@ -5549,6 +5610,10 @@ def index_put_impl_(self, indices, values, accumulate, check, may_realize=False)
     # see expand()
     values = expand(values, expected_vals_size, graph_fanout=True)
     # all guards are set above during broadcast_tensors and expand
+    if check_values_reads and not _reads_self_only_at_write_index(
+        self, values, inner_fn, expected_vals_size
+    ):
+        values.realize()
 
     device = self.get_device()
     if device is None:

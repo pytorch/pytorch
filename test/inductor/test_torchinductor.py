@@ -1248,6 +1248,28 @@ def assertGeneratedKernelCountGreater(self: TestCase, expected: int):
     self.assertGreater(torch._inductor.metrics.generated_kernel_count, expected)
 
 
+def check_randperm_write(self: TestCase, write, bases, view=None, **compile_kwargs):
+    # Eager and compiled draw different permutations, so rebuild the
+    # expected result from the indices the compiled call returns.
+    def fn(x):
+        n = x.shape[0]
+        idx = torch.randperm(n, device=x.device)[: n - 1]
+        idx2 = torch.randperm(n, device=x.device)[: n - 1]
+        write(x, idx, idx2)
+        return idx, idx2
+
+    view = view or (lambda t: t)
+    torch._dynamo.reset()
+    torch._inductor.metrics.generated_kernel_count = 0
+    compiled = torch.compile(fn, **compile_kwargs)
+    for base in bases:
+        actual = base.clone()
+        idx, idx2 = compiled(view(actual))
+        expected = base.clone()
+        write(view(expected), idx, idx2)
+        self.assertEqual(actual, expected)
+
+
 class SweepInputs2:
     input_gen_types1 = [
         "dense",
@@ -13080,6 +13102,101 @@ def forward(self, arg0_1: "Sym(s77)", arg1_1: "Sym(s27)", arg2_1: "Sym(s53)", ar
                 return x
 
             self.common(bf16_fn, (torch.zeros(1, dtype=torch.bfloat16),))
+
+    @skip_if_halide
+    @skip_if_pallas
+    @parametrize("op", ["index_put_", "setitem", "accumulate", "index_add_"])
+    def test_index_put_randperm_values_read_self(self, op):
+        # https://github.com/pytorch/pytorch/issues/210782
+        # randperm indices are unique, so values that read self may skip
+        # realization only if every read is at the element being written.
+        if is_dynamic_shape_enabled():
+            raise unittest.SkipTest("dynamic shapes: see the _shapes test")
+
+        def write_fn(values_fn):
+            def write(x, idx, idx2):
+                values = values_fn(x, idx)
+                if op == "index_put_":
+                    x.index_put_((idx,), values)
+                elif op == "setitem":
+                    x[idx] = values
+                elif op == "accumulate":
+                    x.index_put_((idx,), values, accumulate=True)
+                else:
+                    x.index_add_(0, idx, values)
+
+            return write
+
+        x0 = torch.rand(16, 8, device=self.device)
+        for values_fn, realized in [
+            (lambda x, idx: x[1:] * 2, True),
+            (lambda x, idx: (x[idx][:, :1] * 2).expand(-1, x.shape[1]), True),
+            (lambda x, idx: x[idx] + x[1:], True),
+            (lambda x, idx: x[idx] * 2, False),
+            (lambda x, idx: x[idx] * x[idx] + 1, False),
+        ]:
+            check_randperm_write(self, write_fn(values_fn), [x0])
+            assertGeneratedKernelCountEqual(self, 2 if realized else 1)
+
+    @skip_if_halide
+    @skip_if_pallas
+    def test_index_put_randperm_values_read_self_indices(self):
+        def same_pair(x, i, j):
+            x.index_put_((i, j), x[i, j] * 2)
+
+        def flipped_pair(x, i, j):
+            # reads elements that other (i, j) pairs write
+            x.index_put_((i, j), x[i.flip(0), j.flip(0)] * 2)
+
+        def column(x, i, j):
+            x[:, j] = x[:, j] * 2
+
+        def flipped_column(x, i, j):
+            x[:, j] = x[:, j].flip(0)
+
+        x0 = torch.rand(12, 12, device=self.device)
+        for write in [same_pair, flipped_pair, column, flipped_column]:
+            check_randperm_write(self, write, [x0])
+
+    @skip_if_halide
+    @skip_if_pallas
+    def test_index_put_randperm_values_read_self_shapes(self):
+        if is_dynamic_shape_enabled():
+            raise unittest.SkipTest("compiles with dynamic=True itself")
+
+        def shifted(x, idx, idx2):
+            x.index_put_((idx,), x[1:] * 2)
+
+        def broadcast(x, idx, idx2):
+            x.index_put_((idx,), x[idx][:, :1] * 2)
+
+        def same(x, idx, idx2):
+            x.index_put_((idx,), x[idx] * 2)
+
+        # one compiled function sees dims change between 1 and larger sizes
+        shapes = [(16, 8), (16, 1), (9, 1), (9, 5), (16, 8)]
+        bases = [torch.rand(shape, device=self.device) for shape in shapes]
+        for write in [shifted, broadcast, same]:
+            check_randperm_write(self, write, bases, dynamic=True)
+
+    @skip_if_halide
+    @skip_if_pallas
+    def test_index_put_randperm_values_read_self_views(self):
+        def shifted(x, idx, idx2):
+            x.index_put_((idx,), x[1:] * 2)
+
+        def same(x, idx, idx2):
+            x.index_put_((idx,), x[idx] * 2)
+
+        def column_view(write):
+            # self is a noncontiguous view with a nonzero offset into the input
+            return lambda x, idx, idx2: write(x[:, 1:], idx, idx2)
+
+        base = torch.rand(20, 12, device=self.device)
+        for write in [shifted, same]:
+            check_randperm_write(self, write, [base], view=lambda t: t[2:18, 1:9])
+            check_randperm_write(self, write, [base], view=lambda t: t.t())
+            check_randperm_write(self, column_view(write), [base])
 
     @skipCPUIf(True, "requires Triton atomic_or on tl.int1")
     @skip_if_pallas
