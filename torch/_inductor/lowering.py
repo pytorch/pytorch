@@ -2644,6 +2644,17 @@ def cat(inputs, dim=0):
     if cpu_device:
         return TensorBox(ir.ConcatKernel.create(inputs, dim))
 
+    if (
+        config.cat_concat_when_realized
+        and _cat_materialized(V.current_node)
+        and not all(
+            _reads_only_graph_inputs(x, any_ops=False)
+            or (_has_pointwise_user(V.current_node) and not _has_fusable_producer(x))
+            for x in inputs
+        )
+    ):
+        return _concat_with_narrow_groups(inputs, dim, dtype)
+
     def op_count(x):
         if isinstance(x, (TensorBox, ir.StorageBox)):
             return op_count(unwrap_tensor(x))
@@ -2714,6 +2725,10 @@ def cat(inputs, dim=0):
             for arg, ir_input in zip(input_nodes, inputs):
                 if not hasattr(arg, "users") or len(arg.users) <= 1:
                     continue
+                # nothing to recompute: re-reading a graph input is no worse than
+                # re-reading its ConcatKernel copy
+                if _reads_only_graph_inputs(ir_input, any_ops=False):
+                    continue
                 external_users = [
                     u
                     for u in arg.users
@@ -2742,6 +2757,207 @@ def cat(inputs, dim=0):
             return pointwise_cat(inputs, dim)
 
     return TensorBox(ir.ConcatKernel.create(inputs, dim))
+
+
+def _cat_materialized(node: torch.fx.Node | None) -> bool:
+    """True if some user materializes node (graph output, extern or fallback op)
+    and every other user is pointwise or a view with the same property. The
+    buffer exists anyway, so a ConcatKernel writes it once and pointwise users
+    read it instead of re-evaluating every cat input; reduction users keep the
+    pointwise cat, which fuses into them."""
+
+    def visit(n: torch.fx.Node) -> bool | None:
+        materialized = False
+        for user in n.users:
+            target = user.target
+            if user.op == "output" or target in needs_realized_inputs:
+                materialized = True
+            elif isinstance(target, torch._ops.OpOverload) and target not in lowerings:
+                materialized = True
+            elif (
+                target is operator.getitem
+                or (isinstance(target, torch._ops.OpOverload) and target.is_view)
+            ) and user.args[0] is n:
+                sub = visit(user)
+                if sub is None:
+                    return None
+                materialized |= sub
+            elif not is_pointwise_use(user, lambda op: op is aten.clone.default):
+                return None
+        return materialized
+
+    return node is not None and bool(visit(node))
+
+
+def _has_pointwise_user(node: torch.fx.Node) -> bool:
+    for user in node.users:
+        if user.op == "output":
+            continue
+        if user.target is operator.getitem or (
+            isinstance(user.target, torch._ops.OpOverload) and user.target.is_view
+        ):
+            # a consumer reached through a transpose stores in a different order
+            # than the cat; fusing it into a pointwise cat gives a poorly tiled kernel
+            permute = user.target is aten.permute.default
+            dims = cast(Sequence[int], user.args[1]) if permute else ()
+            if dims and dims[-1] % len(dims) != len(dims) - 1:
+                continue
+            if _has_pointwise_user(user):
+                return True
+        elif is_pointwise_use(user):
+            return True
+    return False
+
+
+def _reads_only_graph_inputs(x, any_ops: bool) -> bool:
+    """True if x is a graph input (possibly viewed or cast). A ConcatKernel
+    slice of it can never be realized into its producer, so a pointwise cat's
+    full-row stores are strictly cheaper."""
+    if ir.is_storage_and_layout(x):
+        storage, _ = ir.as_storage_and_layout(x, freeze=False)
+        return isinstance(storage.data, ir.InputBuffer)
+    if isinstance(x, (TensorBox, ir.StorageBox)):
+        return _reads_only_graph_inputs(x.data, any_ops)
+    if isinstance(x, ir.BaseView):
+        return _reads_only_graph_inputs(x.unwrap_view(), any_ops)
+    if isinstance(x, ir.Pointwise):
+        counts = x.inner_fn_opcount()
+        return (any_ops or counts.used_ops <= OrderedSet(["load", "to_dtype"])) and all(
+            name in V.graph.graph_inputs or name in V.graph.constants
+            for name in counts.read_buffers
+        )
+    return False
+
+
+def _reads_epilogue_source(
+    names: Iterable[str], seen: OrderedSet[str] | None = None
+) -> bool:
+    """True if any of names is a reduction or template output, directly or
+    through realized pointwise buffers (which fuse into the same kernel)."""
+    seen = OrderedSet() if seen is None else seen
+    for name in names:
+        if name in seen:
+            continue
+        seen.add(name)
+        buf = V.graph.try_get_buffer(name)
+        if isinstance(buf, ir.TemplateBuffer):
+            return True
+        if not isinstance(buf, ir.ComputedBuffer):
+            continue
+        if isinstance(buf.data, ir.Reduction):
+            return True
+        if isinstance(buf.data, ir.Pointwise) and _reads_epilogue_source(
+            buf.data.inner_fn_opcount().read_buffers, seen
+        ):
+            return True
+    return False
+
+
+def _has_fusable_producer(x) -> bool:
+    """True if a ConcatKernel slice of x could be written by x's producer: x is
+    realized into the slice in place (e.g. an extern kernel output), or x reads
+    a reduction or template output and its slice writer can fuse as an epilogue.
+    Otherwise the slice writer is a standalone copy, and a pointwise cat lets the
+    cat's pointwise consumer store the cat instead of re-reading it."""
+
+    if isinstance(x, TensorBox):
+        return _has_fusable_producer(x.data)
+    if isinstance(x, ir.BaseView) and not ir.is_storage_and_layout(x):
+        return _has_fusable_producer(x.unwrap_view())
+    if ir.is_storage_and_layout(x):
+        storage, _ = ir.as_storage_and_layout(x, freeze=False)
+        if isinstance(storage.data, ir.InputBuffer):
+            return False
+        return ir.ConcatKernel.can_realize_into_without_copy(
+            storage
+        ) or _reads_epilogue_source([storage.get_name()])
+    if isinstance(x, ir.StorageBox):
+        return _has_fusable_producer(x.data)
+    if isinstance(x, ir.Pointwise):
+        return _reads_epilogue_source(x.inner_fn_opcount().read_buffers)
+    return True
+
+
+# Two 32-byte sectors; a shorter contiguous run per row makes partial-sector stores.
+_CONCAT_MIN_SLICE_BYTES = 64
+
+
+def _concat_with_narrow_groups(inputs, dim, dtype) -> TensorBox:
+    """ConcatKernel over inputs; an input whose contiguous run per output row
+    (its width along dim times the inner dims) is under _CONCAT_MIN_SLICE_BYTES
+    joins a neighbor in a pointwise cat, since writing a few bytes per row is
+    slow."""
+    sizevars = V.graph.sizevars
+    inner = sympy_product(inputs[0].get_size()[dim + 1 :])
+    outer = sympy_product(inputs[0].get_size()[:dim])
+    min_bytes = _CONCAT_MIN_SLICE_BYTES
+    if (
+        config.max_pointwise_cat_inputs < 2
+        or sizevars.statically_known_equals(outer, 1)
+        or sizevars.optimization_hint(inner) == 0
+        or not sizevars.statically_known_leq(inner * dtype.itemsize, min_bytes)
+    ):
+        return TensorBox(ir.ConcatKernel.create(inputs, dim))
+    inner_bytes = dtype.itemsize * sizevars.optimization_hint(inner)
+    min_width = max(1, -(-min_bytes // inner_bytes))
+
+    def written_in_place(x) -> bool:
+        # e.g. an extern kernel output, which ConcatKernel writes into its slice
+        # directly, or a computed buffer whose copy fuses into its producer
+        if not ir.is_storage_and_layout(x):
+            return False
+        storage = ir.as_storage_and_layout(x, freeze=False)[0]
+        if ir.ConcatKernel.can_realize_into_without_copy(storage):
+            return True
+        return (
+            config.cat_fuse_computed_input_copies
+            and isinstance(storage.data, ir.ComputedBuffer)
+            and not storage.data.is_no_op()
+            and sizevars.statically_known_equals(x.get_numel(), storage.get_numel())
+        )
+
+    groups: list[list[TensorBox]] = []
+    fixed: OrderedSet[int] = OrderedSet()
+    pending: list[TensorBox] = []
+    for x in inputs:
+        if written_in_place(x):
+            if pending:
+                groups.append(pending)
+                pending = []
+            fixed.add(len(groups))
+            groups.append([x])
+        elif sizevars.optimization_hint(x.get_size()[dim]) < min_width:
+            if (
+                groups
+                and not pending
+                and len(groups) - 1 not in fixed
+                and len(groups[-1]) < config.max_pointwise_cat_inputs
+            ):
+                groups[-1].append(x)
+            else:
+                if len(pending) == config.max_pointwise_cat_inputs:
+                    groups.append(pending)
+                    pending = []
+                pending.append(x)
+        elif len(pending) < config.max_pointwise_cat_inputs:
+            groups.append([*pending, x])
+            pending = []
+        else:
+            groups.extend([pending, [x]])
+            pending = []
+    if pending:
+        if (
+            groups
+            and len(groups) - 1 not in fixed
+            and len(groups[-1]) + len(pending) <= config.max_pointwise_cat_inputs
+        ):
+            groups[-1].extend(pending)
+        else:
+            groups.append(pending)
+    if len(groups) == 1:
+        return pointwise_cat(groups[0], dim)
+    slices = [g[0] if len(g) == 1 else pointwise_cat(g, dim) for g in groups]
+    return TensorBox(ir.ConcatKernel.create(slices, dim))
 
 
 @register_lowering(aten.diagonal, type_promotion_kind=None)

@@ -1382,6 +1382,55 @@ def mm_plus_mm(match: Match, mat1, mat2, mat3, mat4):
     return inductor.kernel.mm_plus_mm.tuned_mm_plus_mm(mat1, mat2, mat3, mat4)
 
 
+def _is_cat_convert_sink(match: Match) -> bool:
+    if not config.cat_concat_when_realized:
+        return False
+    cat_node = next(n for n in match.nodes if n.target is aten.cat.default)
+    src = cat_node.meta["val"].dtype
+    dst = match.output_node().meta["val"].dtype
+    if not (src.is_floating_point and dst.is_floating_point and src != dst):
+        return False
+    # Only worth it when the cat will be realized (ConcatKernel); a fusable
+    # consumer absorbs the cast into pointwise_cat anyway.
+    from ..lowering import _cat_materialized
+
+    return _cat_materialized(match.output_node())
+
+
+@register_lowering_pattern(
+    CallFunction(
+        prims.convert_element_type.default,
+        CallFunction(aten.cat.default, Arg(), Arg(), _users=1),
+        Arg(),
+    ),
+    extra_check=_is_cat_convert_sink,
+)
+def cat_convert_sink(match: Match, inputs, dim, dtype):
+    """convert(cat(xs)) -> cat([convert(x) for x in xs]), so the cast does not
+    count as a pointwise consumer of the cat. Each input is first cast to the
+    cat dtype, so rounding is unchanged."""
+    return _cat_convert_sink(match, inputs, dim, dtype)
+
+
+@register_lowering_pattern(
+    CallFunction(
+        prims.convert_element_type.default,
+        CallFunction(aten.cat.default, Arg(), _users=1),
+        Arg(),
+    ),
+    extra_check=_is_cat_convert_sink,
+)
+def cat_convert_sink_default_dim(match: Match, inputs, dtype):
+    return _cat_convert_sink(match, inputs, 0, dtype)
+
+
+def _cat_convert_sink(match: Match, inputs, dim, dtype):
+    cat_node = next(n for n in match.nodes if n.target is aten.cat.default)
+    cat_dtype = cat_node.meta["val"].dtype
+    cvt = L[prims.convert_element_type.default]
+    return L[aten.cat]([cvt(cvt(x, cat_dtype), dtype) for x in inputs], dim)
+
+
 def pointless_cumsum_check(match: Match) -> bool:
     # Scalar cumsum is already handled directly by lowering.cumsum.
     if len(match.kwargs["shape"]) == 0:

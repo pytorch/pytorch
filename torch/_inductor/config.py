@@ -1329,6 +1329,11 @@ max_pointwise_cat_inputs = 8
 # force concat to be generated as a pointwise op with masked loads
 force_pointwise_cat = False
 
+# Lower a cat whose users all realize it (outputs, extern kernels, fallbacks) as
+# a ConcatKernel. Also turns on the cast sink into such cats (cat_convert_sink)
+# and the horizontal fusion of ConcatKernel slice writers.
+cat_concat_when_realized = True
+
 # Lower a cat input that is all of an already-laid-out computed buffer through
 # ConcatKernel, so its copy can fuse into the producer instead of being re-read
 # by a pointwise cat. Off by default: profitability depends on the destination

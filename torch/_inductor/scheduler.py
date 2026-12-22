@@ -6980,7 +6980,11 @@ class Scheduler:
                 self.nodes, self.name_to_buf
             )
 
-        if not config.combo_kernels and V.graph.concat_slice_groups:
+        if (
+            config.cat_concat_when_realized
+            and not config.combo_kernels
+            and V.graph.concat_slice_groups
+        ):
             self.horizontally_fuse_concat_slices()
             from .memory import assign_memory_planning_info_for_scheduler_buffers
 
