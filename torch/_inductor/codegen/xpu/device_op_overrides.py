@@ -48,12 +48,6 @@ class XPUDeviceOpOverrides(DeviceOpOverrides):
     def cpp_getStreamFromExternal(self) -> str:
         return "at::xpu::getStreamFromExternal"
 
-    def kernel_header(self) -> str:
-        source_codes = """
-        #include <torch/csrc/inductor/aoti_runtime/sycl_runtime_wrappers.h>
-        """
-        return source_codes
-
     def kernel_driver(self) -> str:
         return ""
 
