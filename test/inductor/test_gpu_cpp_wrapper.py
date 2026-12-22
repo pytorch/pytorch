@@ -1313,6 +1313,64 @@ class TestLazyTmaGlobalScratch(InductorTestCase):
         )
 
 
+# Helper script for test_dynamic_shared_memory. Triton's XPU backend reads
+# TRITON_INTEL_DYNAMIC_SHARED_MEMORY when it is imported, so the variable must be
+# set when the process starts.
+_XPU_DYNAMIC_SHARED_MEMORY_SCRIPT = """\
+import json
+import os
+from pathlib import Path
+
+import torch
+from torch._inductor import config
+
+config.cpp_wrapper = True
+
+
+def fn(x):
+    return x.sum(-1)
+
+
+x = torch.randint(-8, 8, (64, 2048), dtype=torch.float32, device="xpu")
+torch.testing.assert_close(torch.compile(fn)(x), fn(x))
+cache = Path(os.environ["TRITON_CACHE_DIR"])
+metadata = [json.loads(p.read_text()) for p in cache.glob("*/triton_*.json")]
+assert metadata
+assert all(m["dynamic_shared_memory"] and m["shared"] > 0 for m in metadata), metadata
+"""
+
+
+class TestXpuDynamicSharedMemory(InductorTestCase):
+    device = GPU_TYPE
+
+    def test_dynamic_shared_memory(self):
+        """A kernel built for dynamic shared memory takes a local accessor after
+        its scratch arguments, which the launch must bind."""
+        if GPU_TYPE != "xpu":
+            self.skipTest("TRITON_INTEL_DYNAMIC_SHARED_MEMORY is an XPU option")
+
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            # Keep the cache off sys.path; see TestLazyCompileKernelCollision.
+            env = {
+                **os.environ,
+                "TORCHINDUCTOR_CACHE_DIR": os.path.join(tmp_dir, "inductor_cache"),
+                "TRITON_CACHE_DIR": os.path.join(tmp_dir, "triton_cache"),
+                "TRITON_INTEL_DYNAMIC_SHARED_MEMORY": "1",
+            }
+            r = subprocess.run(
+                [sys.executable, "-c", _XPU_DYNAMIC_SHARED_MEMORY_SCRIPT],
+                capture_output=True,
+                cwd=tmp_dir,
+                text=True,
+                env=env,
+            )
+        self.assertEqual(
+            r.returncode,
+            0,
+            lambda msg: f"{msg}\nSubprocess failed:\nstderr:\n{r.stderr[-2000:]}",
+        )
+
+
 class DynamicShapesGpuWrapperGpuTests(InductorTestCase):
     device = GPU_TYPE
 

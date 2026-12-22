@@ -58,7 +58,7 @@ class XPUDeviceOpOverrides(DeviceOpOverrides):
         return "aoti_torch_get_current_xpu_stream"
 
     def cpp_kernel_type(self) -> str:
-        return "std::unique_ptr<sycl::kernel>"
+        return "std::unique_ptr<torch::aot_inductor::XpuKernel>"
 
     def cpp_device_ptr(self) -> str:
         return "void *"

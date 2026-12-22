@@ -4,11 +4,15 @@
 
 #include <level_zero/ze_api.h>
 #include <sycl/sycl.hpp>
+#include <array>
 #include <cassert>
 #include <cstdint>
+#include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <iostream>
 #include <memory>
+#include <optional>
 #include <sstream>
 #include <string>
 #include <type_traits>
@@ -173,6 +177,58 @@ LoadedKernel createKernel(
   return LoadedKernel{std::move(fun), threadsPerWarp, props.numKernelArgs};
 }
 
+/**
+ * Whether to submit kernels without creating a sycl::event, which nothing on
+ * the launch path uses. TORCHINDUCTOR_XPU_EVENTLESS_SUBMIT=0 or 1 overrides
+ * the check.
+ */
+inline bool useEventlessSubmit([[maybe_unused]] const sycl::device& device) {
+  // Generated code compiles against the SYCL headers in SYCL_HOME, which can
+  // predate the extension.
+#ifdef SYCL_EXT_ONEAPI_ENQUEUE_FUNCTIONS
+  if (const char* env = std::getenv("TORCHINDUCTOR_XPU_EVENTLESS_SUBMIT")) {
+    if (std::strcmp(env, "0") == 0 || std::strcmp(env, "1") == 0) {
+      return env[0] == '1';
+    }
+    std::cerr << "Ignoring invalid value for boolean flag "
+                 "TORCHINDUCTOR_XPU_EVENTLESS_SUBMIT: "
+              << env << ", valid values are 0 or 1.\n";
+  }
+  // Below 1.6.35096+9 the device-side assert and printf buffers are harvested
+  // only when the host waits on the kernel's event. A version that does not
+  // parse counts as too old.
+  const auto ver = device.get_info<sycl::info::device::driver_version>();
+  std::array<unsigned, 4> v{}; // major, minor, patch, build
+  // NOLINTNEXTLINE(bugprone-unchecked-string-to-number-conversion)
+  int n = std::sscanf(ver.c_str(), "%u.%u.%u+%u", &v[0], &v[1], &v[2], &v[3]);
+  if (n < 3 || v < std::array<unsigned, 4>{1, 6, 35096, 9}) {
+    return false;
+  }
+  namespace syclex = sycl::ext::oneapi::experimental;
+  return device.get_info<syclex::info::device::architecture>() >=
+      syclex::architecture::intel_gpu_bmg_g21;
+#else
+  return false;
+#endif
+}
+
+/**
+ * Whether a launch with numParams arguments also binds a local accessor of
+ * sharedMemBytes. A kernel built for dynamic SLM takes one as its last
+ * argument, while Triton's default static SLM is declared in the binary.
+ * Returns nullopt when the kernel's argument count fits neither.
+ */
+inline std::optional<bool> bindLocalArg(
+    const LoadedKernel& kernel,
+    uint32_t numParams,
+    uint32_t sharedMemBytes) {
+  const bool bindLocal = sharedMemBytes > 0 && kernel.numArgs == numParams + 1;
+  if (kernel.numArgs != numParams + (bindLocal ? 1 : 0)) {
+    return std::nullopt;
+  }
+  return bindLocal;
+}
+
 template <typename T>
 void setKernelArg(sycl::handler& cgh, int index, const void* argStorage) {
   T value{};
@@ -222,7 +278,9 @@ inline void setKernelArg(
   }
 }
 
-inline void submitKernel(
+// argAt(i) points at the value of argument i, of the type argTypes[i] names.
+template <typename ArgAt>
+void submitKernel(
     const LoadedKernel* loadedKernel,
     uint32_t gridX,
     uint32_t gridY,
@@ -231,7 +289,7 @@ inline void submitKernel(
     uint32_t sharedMemBytes,
     const char* argTypes,
     uint32_t numParams,
-    const uint64_t* argStorage,
+    const ArgAt& argAt,
     sycl::queue* queuePtr,
     bool bindLocal) {
   size_t localRangeX =
@@ -241,7 +299,7 @@ inline void submitKernel(
   sycl::nd_range<3> parallelWorkSize(globalRange, localRange);
   auto cgf = [&](sycl::handler& cgh) {
     for (uint32_t i = 0; i < numParams; ++i) {
-      setKernelArg(cgh, static_cast<int>(i), argTypes[i], &argStorage[i]);
+      setKernelArg(cgh, static_cast<int>(i), argTypes[i], argAt(i));
     }
 
     if (bindLocal) {
@@ -253,10 +311,12 @@ inline void submitKernel(
       cgh.parallel_for(parallelWorkSize, loadedKernel->kernel);
     }
   };
+#ifdef SYCL_EXT_ONEAPI_ENQUEUE_FUNCTIONS
   if (loadedKernel->eventlessSubmit) {
     sycl::ext::oneapi::experimental::submit(*queuePtr, cgf);
     return;
   }
+#endif
   queuePtr->submit(cgf);
 }
 
