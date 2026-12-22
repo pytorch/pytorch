@@ -280,7 +280,8 @@ class TestIndexingSimplification(InductorTestCase):
         sizevars = SizeVarAllocator()
         xnumel = sympy.Integer(128)
         rnumel = sympy.Integer(1)
-        with V.set_graph_handler(SimpleNamespace(sizevars=sizevars)):
+        graph = SimpleNamespace(sizevars=sizevars, current_device=None)
+        with V.set_graph_handler(graph):
             kernel = TritonKernel(
                 {"x": xnumel, "r0_": rnumel},
                 features=SIMDKernelFeatures([], xnumel, rnumel),
