@@ -2976,6 +2976,51 @@ except RuntimeError as e:
 
         self.assertEqual(converted, [0, 1])
 
+    @unittest.skipIf(not TEST_NUMPY, "numpy unavailable")
+    def test_default_convert_numpy_bytes(self):
+        import numpy as np
+
+        scalar = np.array([b"cat"])[0]
+        converted = dataloader.default_convert(scalar)
+        self.assertIsInstance(converted, np.bytes_)
+        self.assertEqual(converted, scalar)
+
+        arr = np.array([b"cat"])
+        converted_arr = dataloader.default_convert(arr)
+        self.assertIsInstance(converted_arr, np.ndarray)
+        self.assertEqual(converted_arr, arr)
+
+        nested = {
+            "x": np.zeros(2),
+            "name": scalar,
+            "items": [np.bytes_(b""), np.str_("dog")],
+            "pair": (np.int64(3), scalar),
+        }
+        converted_nested = dataloader.default_convert(nested)
+        self.assertEqual(converted_nested["x"], torch.zeros(2, dtype=torch.float64))
+        self.assertIsInstance(converted_nested["name"], np.bytes_)
+        self.assertEqual(converted_nested["name"], scalar)
+        self.assertIsInstance(converted_nested["items"][0], np.bytes_)
+        self.assertEqual(converted_nested["items"][0], np.bytes_(b""))
+        self.assertIsInstance(converted_nested["items"][1], np.str_)
+        self.assertEqual(converted_nested["items"][1], np.str_("dog"))
+        self.assertEqual(converted_nested["pair"][0], torch.tensor(3))
+        self.assertIsInstance(converted_nested["pair"][1], np.bytes_)
+        self.assertEqual(converted_nested["pair"][1], scalar)
+
+        samples = [{"x": np.zeros(2), "name": np.array([b"cat"])[0]}]
+        loaded = list(self._get_data_loader(samples, batch_size=None))
+        self.assertEqual(len(loaded), 1)
+        self.assertEqual(loaded[0]["x"], torch.zeros(2, dtype=torch.float64))
+        self.assertIsInstance(loaded[0]["name"], np.bytes_)
+        self.assertEqual(loaded[0]["name"], np.bytes_(b"cat"))
+
+        batched = list(self._get_data_loader(samples, batch_size=1))
+        self.assertEqual(len(batched), 1)
+        self.assertEqual(batched[0]["x"], torch.zeros(1, 2, dtype=torch.float64))
+        self.assertIsInstance(batched[0]["name"][0], np.bytes_)
+        self.assertEqual(batched[0]["name"][0], np.bytes_(b"cat"))
+
     def test_default_collate_dtype(self):
         arr = [1, 2, -1]
         collated = dataloader.default_collate(arr)
