@@ -994,7 +994,6 @@ class TestSliceScatterChunking(TestCase):
         self.assertEqual(actual, fn(*args))
         self.assertEqual(code.count(".run("), 1)
 
-    @onlyAccelerator
     @inductor_config.patch(force_disable_caches=True)
     @parametrize("source_kind", ("distinct", "reused", "views"))
     def test_external_chunks_codegen(self, device, source_kind):
@@ -1032,15 +1031,7 @@ class TestSliceScatterChunking(TestCase):
         self.assertEqual(actual, fn(x, src))
         self.assertEqual(code.count(".run("), 1)
 
-
-class TestSliceScatterChunkingPinnedCopyBase(TestCase):
-    hw_classification = HardwareClassification.CPU
-
-    setUp = preserves_device_selection(TestCase.setUp)
-    setUpClass = classmethod(preserves_device_selection(TestCase.setUpClass.__func__))
-
-    @onlyCPU
-    @requires_gpu()
+    @onlyAccelerator
     @skipIf(IS_MACOS, "pinned memory is not available on macOS")
     @inductor_config.patch(force_disable_caches=True)
     def test_rejects_pinned_functionalized_copy_base(self, device):
@@ -1051,8 +1042,8 @@ class TestSliceScatterChunkingPinnedCopyBase(TestCase):
             last = aten.copy.default(out[2:4], tail)
             return aten.slice_scatter.default(out, last, 0, 2, 4)
 
-        head = torch.randn(2, 4, device=device)
-        tail = torch.randn(2, 4, device=device)
+        head = torch.randn(2, 4, device="cpu")
+        tail = torch.randn(2, 4, device="cpu")
         expected = fn(head, tail)
         gm = make_fx(fn, tracing_mode="fake")(head, tail)
         with mock.patch.object(
@@ -1074,12 +1065,6 @@ instantiate_device_type_tests(
     globals(),
     allow_xpu=True,
 )
-instantiate_device_type_tests(
-    TestSliceScatterChunkingPinnedCopyBase,
-    globals(),
-    only_for="cpu",
-)
-
 
 if __name__ == "__main__":
     run_tests(needs="filelock")
