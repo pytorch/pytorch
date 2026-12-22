@@ -2989,7 +2989,7 @@ class CachingAutotuner(KernelInterface):
         compile_ahead: Callable[[list[Config]], None] | None = None
         compile_ahead_batch_size = None
         if (
-            torch._inductor.config.coordinate_descent_compile_ahead
+            self.inductor_meta.get("coordinate_descent_compile_ahead")
             and kernel_path == self.filename
             and not is_compilation_forbidden()
             and not AsyncCompile.should_use_thread_workers()

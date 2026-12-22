@@ -453,6 +453,7 @@ class TestCoordinateDescentTuner(TestCase):
         )
         autotuner.heuristic_type = HeuristicType.POINTWISE
         autotuner.size_hints = {"x": 1024}
+        autotuner.inductor_meta = {"coordinate_descent_compile_ahead": True}
         autotuner.coordesc_tuner = CoordescTuner(
             size_hints=autotuner.size_hints,
             inductor_meta={"warp_size": 32, "max_threads_per_block": 1024},
@@ -477,7 +478,6 @@ class TestCoordinateDescentTuner(TestCase):
             "compilation_forbidden",
         ],
     )
-    @config.patch(coordinate_descent_compile_ahead=True)
     def test_coordesc_compiles_here_without_subprocess_workers(self, case):
         """With thread workers, a kernel def outside its module file, an unstarted
         pool, or forbidden compilation, coordesc compiles in this process and never
@@ -512,7 +512,6 @@ class TestCoordinateDescentTuner(TestCase):
     @parametrize(
         "error", [RuntimeError, BrokenPipeError], name_fn=lambda error: error.__name__
     )
-    @config.patch(coordinate_descent_compile_ahead=True)
     def test_coordesc_falls_back_when_pool_breaks(self, error):
         """The pool fails on its second job: coordinate descent waits for the first
         job, sends no more, and benchmarks the same configs as without workers."""
@@ -601,7 +600,6 @@ class TestCoordinateDescentTuner(TestCase):
             )
 
     @unittest.skipIf(getattr(triton, "knobs", None) is None, "needs triton.knobs")
-    @config.patch(coordinate_descent_compile_ahead=True)
     def test_coordesc_compiles_candidates_in_workers(self):
         """With a ready compile pool, the workers compile the coordesc candidates and
         this process loads each one from Triton's disk cache. The winner is the
@@ -609,6 +607,9 @@ class TestCoordinateDescentTuner(TestCase):
 
         def f(x):
             return x.sum(dim=-1)
+
+        # As a torch.compile option, which is not set when the kernel first runs.
+        options = {"coordinate_descent_compile_ahead": True}
 
         # Ones: the sum is exact under every config.
         x = torch.ones(64, 4096, device=GPU_TYPE)
@@ -665,7 +666,7 @@ class TestCoordinateDescentTuner(TestCase):
                     # Start the workers first: each job must carry fresh_cache's dirs.
                     AsyncCompile.wait_pool_ready()
                 with fresh_cache():
-                    self.assertEqual(torch.compile(f)(x), f(x))
+                    self.assertEqual(torch.compile(f, options=options)(x), f(x))
             # XBLOCK=3 was tried and never benchmarked: it failed to compile.
             self.assertTrue(failing_offers)
             self.assertNotIn(3, benchmarked_xblocks)
