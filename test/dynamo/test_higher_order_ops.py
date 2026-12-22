@@ -3642,6 +3642,7 @@ class GraphModule(torch.nn.Module):
     @torch._dynamo.compiled_autograd._disable()
     def test_flex_attention_backward_joint_graph_warns(self):
         from torch._higher_order_ops.flex_attention import create_fw_bw_graph
+        from torch.fx.experimental.proxy_tensor import make_fx
         from torch.nn.attention.flex_attention import create_block_mask
 
         def score_mod(score, b, h, q, k):
@@ -3677,9 +3678,12 @@ class GraphModule(torch.nn.Module):
         msg = "graph-breaks on flex_attention_backward with a precomputed joint_graph"
         compiled = torch.compile(backward, backend="eager")
         with torch.no_grad():
+            traced = make_fx(lambda x, lse: backward(x, lse, joint_graph))(x, logsumexp)
             with warnings.catch_warnings():
                 warnings.filterwarnings("error", message=f".*{msg}")
                 expected = compiled(x, logsumexp, None)
+                # make_fx graphs hold pretraced submodules but don't graph-break
+                torch.compile(traced, backend="eager", fullgraph=True)(x, logsumexp)
             with self.assertWarnsRegex(UserWarning, msg):
                 actual = compiled(x, logsumexp, joint_graph)
         self.assertEqual(actual, expected)
