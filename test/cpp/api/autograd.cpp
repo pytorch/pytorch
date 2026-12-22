@@ -6,6 +6,7 @@
 
 #include <torch/csrc/autograd/FunctionsManual.h>
 #include <torch/csrc/autograd/engine.h>
+#include <torch/csrc/autograd/function.h>
 #include <torch/csrc/autograd/functions/basic_ops.h>
 
 #include <test/cpp/api/support.h>
@@ -46,6 +47,34 @@ TEST(AutogradAPITests, RegisterHookTensorReturnAcceptsUndefinedTensor) {
   x.register_hook([](at::Tensor x) -> at::Tensor { return x; });
   auto y = torch::autograd::UndefinedGrad().apply({x});
   y[0].backward();
+}
+
+TEST(AutogradAPITests, CollectNextEdgesPreservesInputSlots) {
+  const auto parts = torch::ones({2}, torch::requires_grad()).unbind();
+  const auto node = parts[0].grad_fn();
+  const Edge first(node, 0);
+  const Edge second(node, 1);
+  const std::optional<Variable> missing;
+  const c10::List<Variable> boxed{parts[1], parts[0]};
+  const at::ITensorListRef list(boxed);
+  const std::vector<const Variable*> pointers{&parts[1], &parts[0]};
+
+  const auto edges =
+      collect_next_edges(parts[0], missing, list, Variable(), pointers);
+  const edge_list expected{first, {}, second, first, {}, second, first};
+  EXPECT_EQ(edges, expected);
+}
+
+TEST(AutogradAPITests, CollectNextEdgesSizeHint) {
+  using torch::autograd::detail::next_edges_size_hint;
+  EXPECT_EQ(next_edges_size_hint(std::optional<Variable>{}), 1);
+  EXPECT_EQ(next_edges_size_hint(at::TensorList{}), 0);
+  const variable_list inputs(3);
+  EXPECT_EQ(next_edges_size_hint(at::ITensorListRef(inputs)), 3);
+  const std::vector<variable_list> nested{inputs, {}, inputs};
+  const at::ArrayRef<const variable_list> lists(nested.data(), nested.size());
+  EXPECT_EQ(next_edges_size_hint(lists), 0);
+  EXPECT_EQ(collect_next_edges(lists).size(), 6);
 }
 
 TEST(AutogradAPITests, BackwardSimpleTest) {
