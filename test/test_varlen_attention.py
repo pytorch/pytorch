@@ -1521,7 +1521,7 @@ class TestVarlenAttentionCUDA(_VarlenVsSdpaMixin, NNTestCase):
     )
     @decorateIf(
         unittest.expectedFailure,
-        lambda params: params["backend"] != "fa2"
+        lambda params: params["backend"] not in ("fa2", "fa4")
         and any(kv_len < 128 for kv_len in params["actual_kv_lens"]),
     )
     @setSdpaBackendsToDefaultFinally
