@@ -267,44 +267,6 @@ def check_contiguous_sizes_strides(sizes, strides):
     return torch._C._is_contiguous_or_false(sizes, strides)
 
 
-def _is_trivially_contiguous(sizes, strides) -> bool:
-    """
-    Whether each stride is the same expression as the product of the sizes after it,
-    and no symbolic size could be 0 or 1. Most tensors with symbolic sizes look like
-    this. Finding out that they are contiguous by evaluating symbolic comparisons is
-    much slower, and wouldn't add any guards.
-    """
-    from torch.fx.experimental.sym_node import SymNode
-
-    for size in sizes:
-        if isinstance(size, torch.SymInt):
-            node = size.node
-            # Nested ints have other kinds of nodes, without an expression.
-            if not isinstance(node, SymNode) or node.shape_env is None:
-                return False
-            expr, ranges = node.expr, node.shape_env.var_to_range
-            for factor in expr.args if expr.is_Mul else (expr,):
-                if factor.is_Integer:
-                    continue
-                if factor not in ranges or ranges[factor].lower < 2:
-                    return False
-
-    last = len(sizes) - 1
-    expected = 1
-    for i in range(last, -1, -1):
-        stride = strides[i]
-        if isinstance(stride, torch.SymInt) and isinstance(expected, torch.SymInt):
-            if stride.node.expr != expected.node.expr:
-                return False
-        elif isinstance(stride, torch.SymInt) or isinstance(expected, torch.SymInt):
-            return False
-        elif stride != expected:
-            return False
-        if i > 0:
-            expected = sizes[i] if i == last else expected * sizes[i]
-    return True
-
-
 # This function is equivalent to compute_contiguous() from TensorImpl.cpp
 def is_contiguous(a: TensorLikeType, false_if_dde=False) -> bool:
     """
@@ -315,9 +277,6 @@ def is_contiguous(a: TensorLikeType, false_if_dde=False) -> bool:
     """
     if not false_if_dde:
         return torch._C._is_contiguous(a.shape, a.stride(), a.numel())
-
-    if _is_trivially_contiguous(a.shape, a.stride()):
-        return True
 
     from torch.fx.experimental.symbolic_shapes import guard_or_false
 

@@ -1779,9 +1779,10 @@ class PythonKeyTracer(Tracer):
         return attr_val
 
     def create_arg(self, a: object) -> fx.node.Node:
+        # The checks below don't apply to these types; see _create_arg_common.
         handler = _create_arg_common.get(type(a))
         if handler is not None:
-            return handler(self, a)  # type: ignore[return-value]
+            return handler(self, a)
 
         if isinstance(a, torch.nn.Parameter):
             for n, p in self.root.named_parameters():

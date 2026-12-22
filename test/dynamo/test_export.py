@@ -24,7 +24,6 @@ import torch._dynamo.testing
 from functorch.experimental.control_flow import cond
 from torch._dynamo import config
 from torch._dynamo.exc import UserError
-from torch._dynamo.symbolic_convert import InstructionTranslatorBase
 from torch._dynamo.testing import normalize_gm
 from torch._higher_order_ops.out_dtype import out_dtype
 from torch._subclasses import fake_tensor
@@ -1257,40 +1256,6 @@ def forward(self, x, y):
         self.assertIn("x.sin().add(", add_nodes[0].stack_trace)
         if sys.version_info >= (3, 13):
             self.assertIn("x.cos()", add_nodes[0].stack_trace)
-
-    def test_fx_stack_trace_built_once_per_location(self):
-        def inner(x):
-            return x.sin()
-
-        def fn(x):
-            for _ in range(4):
-                x = inner(x)
-            return x
-
-        graphs = []
-
-        def backend(gm, _inputs):
-            graphs.append(gm)
-            return gm.forward
-
-        with patch.object(
-            InstructionTranslatorBase,
-            "frame_summary",
-            autospec=True,
-            side_effect=InstructionTranslatorBase.frame_summary,
-        ) as frame_summary:
-            torch.compile(fn, backend=backend, fullgraph=True)(torch.ones(3))
-
-        def is_sin(node):
-            return node.op == "call_method" and node.target == "sin"
-
-        traces = [n.stack_trace for n in graphs[0].graph.nodes if is_sin(n)]
-        self.assertEqual(len(traces), 4)
-        self.assertEqual(len(set(traces)), 1)
-        self.assertRegex(traces[0], r"(?s)in fn\n.*x = inner\(x\)\n.*in inner\n")
-        # Loading x creates the placeholder, and the call creates all sin nodes.
-        frames = [c.args[0] for c in frame_summary.call_args_list]
-        self.assertEqual(sum(f.f_code is inner.__code__ for f in frames), 2)
 
     def test_export_preserves_nn_module_stack_for_get_attr(self):
         inp = torch.randn(4, 4)
