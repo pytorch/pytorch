@@ -333,7 +333,7 @@ class Match:
         Args:
             run_functional_passes (bool). If we should run passes that
                 assume functional IR (like DCE, remove_noop_ops), on the
-                replacement graph.
+                replacement graph. Ignored if trace_fn is given.
 
         """
         from torch._inductor.virtualized import NullHandler, V
@@ -3229,16 +3229,31 @@ def fwd_only(
 
 
 def fwd_only_no_lowp_barrier(
-    fn: Callable[..., Any], args: Sequence[Any], **kwargs: Any
+    fn: Callable[..., Any],
+    args: Sequence[Any],
+    *,
+    run_functional_passes: bool = True,
+    get_decomp_fn: Callable[..., Any] = select_decomp_table,
 ) -> torch.fx.GraphModule:
-    """fwd_only for replacements whose steps aren't ops that eager runs.
+    """fwd_only, but no traced node gets low_precision_pointwise_barrier.
 
-    emulate_precision_casts then leaves them unrounded. E.g. eager's mm rounds the
-    finished sum to bf16/fp16, so mm expanded into mul + sum must not round each product.
+    For replacements that compute intermediates eager doesn't, so that
+    emulate_precision_casts doesn't round them. E.g. eager's mm rounds the finished sum
+    to bf16/fp16, so mm expanded into mul + sum must not round each product. Algebraic
+    rewrites, such as the scaled softmax one, are another case.
     """
-    gm = fwd_only(fn, args, **kwargs)
-    for node in gm.graph.nodes:
-        node.meta.pop("low_precision_pointwise_barrier", None)
+    gm = fwd_only(
+        fn,
+        args,
+        run_functional_passes=run_functional_passes,
+        get_decomp_fn=get_decomp_fn,
+    )
+    # Patching emulate_precision_casts off instead has no effect under strict_pointwise,
+    # which implies it.
+    for module in gm.modules():
+        if isinstance(module, torch.fx.GraphModule):
+            for node in module.graph.nodes:
+                node.meta.pop("low_precision_pointwise_barrier", None)
     return gm
 
 

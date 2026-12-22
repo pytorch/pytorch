@@ -667,8 +667,9 @@ class TestDecomposeAddmmScalars(TestCase):
             args = (mat1.reshape(-1, 1, k), mat2.expand(m, k, n).contiguous())
         elif op == "addmm":
             # On CPU the sum is stored in dtype before the bias is added, so a nonzero
-            # bias would round twice.
-            args = (torch.zeros(n, device=device, dtype=dtype), mat1, mat2)
+            # bias would round twice. On GPU both are in one kernel.
+            bias = torch.zeros(n, dtype=dtype) if device == "cpu" else make(n)
+            args = (bias, mat1, mat2)
         else:
             args = (mat1, mat2)
         fn = getattr(torch, op)

@@ -3986,6 +3986,35 @@ class TestPatternMatcher(TestCase):
         )
         compiled_fn(x, y)
 
+    @inductor_config.patch(emulate_precision_casts=True)
+    def test_emulate_precision_casts_replace_by_example(self):
+        """Replacement ops must round like the same ops written inline."""
+
+        def repl(x, y):
+            return x * y + y
+
+        test_pass = PatternMatcherPass()
+
+        @register_graph_pattern(
+            CallFunction(aten.mul.Tensor, KeywordArg("x"), KeywordArg("y")),
+            pass_dict=test_pass,
+        )
+        def mul_to_mul_add(match: Match, x, y):
+            with V.fake_mode:
+                match.replace_by_example(repl, [x, y])
+
+        def custom_pass(graph: torch.fx.Graph):
+            self.assertEqual(test_pass.apply(graph), 1)
+
+        for dtype in (torch.bfloat16, torch.float16):
+            x = torch.randn(1024, device=GPU_TYPE, dtype=dtype)
+            y = torch.randn(1024, device=GPU_TYPE, dtype=dtype)
+            compiled_fn = torch.compile(
+                lambda x, y: x * y,
+                options={"post_grad_custom_post_pass": custom_pass},
+            )
+            self.assertEqual(compiled_fn(x, y), repl(x, y), rtol=0, atol=0)
+
     def test_replace_by_example_returns_inserted_nodes(self):
         test_pass = PatternMatcherPass()
         replacement_targets = []
