@@ -232,6 +232,60 @@ class TestTransforms(TestCase):
         if transform.inv.inv is not transform:
             raise AssertionError("Expected transform.inv.inv is transform")
 
+    def test_inv_does_not_create_reference_cycle(self):
+        # Regression test for #209002: calling .inv must not keep transform
+        # parameter tensors alive until a cyclic GC run.
+        import gc
+        import weakref
+
+        gc.collect()
+        gc_was_enabled = gc.isenabled()
+        gc.disable()
+        try:
+            for make_transform in (
+                lambda loc: AffineTransform(loc, 2.0),
+                lambda loc: ComposeTransform([AffineTransform(loc, 2.0), ExpTransform()]),
+                lambda loc: ComposeTransform(
+                    [ComposeTransform([AffineTransform(loc, 2.0)]), ExpTransform()]
+                ),
+            ):
+                loc = torch.zeros(10)
+                loc_ref = weakref.ref(loc)
+                t = make_transform(loc)
+                t_ref = weakref.ref(t)
+                del loc
+                _ = t.inv(torch.ones(10))
+                assert t.inv.inv is t
+                del t
+                assert t_ref() is None
+                assert loc_ref() is None
+        finally:
+            if gc_was_enabled:
+                gc.enable()
+
+    def test_inv_outlives_forward_transform(self):
+        loc = torch.tensor([1.0, 2.0])
+        t = AffineTransform(loc, 2.0)
+        inv = t.inv
+        del t
+        assert torch.allclose(inv(torch.tensor([3.0, 6.0])), torch.tensor([1.0, 2.0]))
+
+        c = ComposeTransform([AffineTransform(loc, 2.0), ExpTransform()])
+        cinv = c.inv
+        del c
+        assert torch.allclose(cinv(torch.exp(torch.tensor([3.0, 6.0]))), torch.tensor([1.0, 2.0]))
+
+    def test_inv_under_compile_eager(self):
+        t = AffineTransform(torch.tensor([1.0, 2.0]), 2.0)
+        # Warm eager cache first so compiling exercises the weakref-skipping guard.
+        _ = t.inv
+
+        @torch.compile(backend="eager", fullgraph=True)
+        def f(y):
+            return t.inv(y)
+
+        assert torch.allclose(f(torch.tensor([3.0, 6.0])), torch.tensor([1.0, 2.0]))
+
     @parametrize("x", TRANSFORMS_CACHE_INACTIVE)
     @parametrize("y", TRANSFORMS_CACHE_INACTIVE)
     def test_equality(self, x, y):
