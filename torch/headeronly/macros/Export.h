@@ -48,7 +48,9 @@
 
 #ifdef _WIN32
 #define C10_HIDDEN
-#if defined(C10_BUILD_SHARED_LIBS)
+// The HIP device pass targets amdgcn, which has no DLLs; clang ignores
+// __declspec(dllexport/dllimport) there and warns (-Wignored-attributes).
+#if defined(C10_BUILD_SHARED_LIBS) && !defined(__HIP_DEVICE_COMPILE__)
 #define C10_EXPORT __declspec(dllexport)
 #define C10_IMPORT __declspec(dllimport)
 #else
