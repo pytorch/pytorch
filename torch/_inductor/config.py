@@ -2459,6 +2459,11 @@ class triton:
     Config specific to codegen/triton.py
     """
 
+    # Emit reductions reading the kernel module's REDUCTION_ORDER global
+    # (default None, inheriting Triton's default) so a plugin can pick per kernel.
+    per_kernel_reduction_order: bool = (
+        os.environ.get("TORCHINDUCTOR_PER_KERNEL_REDUCTION_ORDER", "0") == "1"
+    )
     # torchTLX enablement. None (off) means TLX is never considered (standard
     # Inductor behavior); "allow" lets TLX compete via autotuning; "force"
     # uses only TLX templates plus forced epilogue fusion. Also a no-op
