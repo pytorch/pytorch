@@ -1680,12 +1680,16 @@ class AOTAutogradCacheTests(CacheKeyEquivalenceMixin, InductorTestCase):
                 )
 
             x1 = torch.randn(4, 4)
-            self.assertEqual(torch.compile(fn, dynamic=True)(x1), fn(x1))
+            self.assertEqual(
+                torch.compile(fn, backend="inductor", dynamic=True)(x1), fn(x1)
+            )
             self.assertEqual(counters["aot_autograd"]["autograd_cache_miss"], 1)
 
             self._clear_dynamo_and_codecache()
             x2 = torch.randn(6, 6)
-            self.assertEqual(torch.compile(fn, dynamic=True)(x2), fn(x2))
+            self.assertEqual(
+                torch.compile(fn, backend="inductor", dynamic=True)(x2), fn(x2)
+            )
             self.assertEqual(counters["aot_autograd"]["autograd_cache_hit"], 1)
 
     @inductor_config.patch("fx_graph_remote_cache", False)
@@ -1706,18 +1710,24 @@ class AOTAutogradCacheTests(CacheKeyEquivalenceMixin, InductorTestCase):
 
         op.register_fake(lambda x: x.shape[0] / 2.0)
         x1 = torch.randn(4, 4)
-        self.assertEqual(torch.compile(fn, dynamic=True)(x1), fn(x1))
+        self.assertEqual(
+            torch.compile(fn, backend="inductor", dynamic=True)(x1), fn(x1)
+        )
         self.assertEqual(counters["aot_autograd"]["autograd_cache_miss"], 1)
 
         self._clear_dynamo_and_codecache()
         x2 = torch.randn(6, 6)
-        self.assertEqual(torch.compile(fn, dynamic=True)(x2), fn(x2))
+        self.assertEqual(
+            torch.compile(fn, backend="inductor", dynamic=True)(x2), fn(x2)
+        )
         self.assertEqual(counters["aot_autograd"]["autograd_cache_hit"], 1)
 
         self._clear_dynamo_and_codecache()
         divisor = 4.0
         op.register_fake(lambda x: x.shape[0] / 4.0)
-        self.assertEqual(torch.compile(fn, dynamic=True)(x2), fn(x2))
+        self.assertEqual(
+            torch.compile(fn, backend="inductor", dynamic=True)(x2), fn(x2)
+        )
         self.assertEqual(counters["aot_autograd"]["autograd_cache_miss"], 2)
         self.assertEqual(counters["aot_autograd"]["autograd_cache_hit"], 1)
 
