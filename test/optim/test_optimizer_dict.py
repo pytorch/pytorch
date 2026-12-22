@@ -5,7 +5,9 @@ import io
 import pickle
 
 import torch
+import torch._dynamo
 from torch import nn
+from torch._dynamo.testing import CompileCounter
 from torch.optim import Adam, AdamW, LBFGS, Muon, OptimizerDict, RMSprop, SGD
 from torch.optim.lr_scheduler import LambdaLR, OneCycleLR, SequentialLR, StepLR
 from torch.optim.optimizer import (
@@ -111,7 +113,9 @@ class TestOptimizerDict(TestCase):
         model, ref_model = _make_model(), _make_model()
         opt = OptimizerDict(_make_optimizers(model))
         ref_opts = _make_optimizers(ref_model)
-        step_fn = torch.compile(opt.step, backend="eager")
+        # Optimizer steps have a deliberate graph break, so fullgraph=True is not possible
+        counter = CompileCounter()
+        step_fn = torch.compile(opt.step, backend=counter)
         ref_step_fns = [
             torch.compile(ref.step, backend="eager") for ref in ref_opts.values()
         ]
@@ -124,10 +128,10 @@ class TestOptimizerDict(TestCase):
                 ref_step_fn()
                 ref.zero_grad()
             self._assert_matches_separate(model, opt, ref_model, ref_opts)
+        self.assertEqual(counter.frame_count, len(opt))
 
-    @skipIfTorchDynamo(
-        "hits the recompile limit, and compiled and eager steps round differently"
-    )
+    # With PYTORCH_TEST_WITH_DYNAMO, steps past the limit run in eager and round differently
+    @torch._dynamo.config.patch(recompile_limit=32)
     @parametrize("scheduler", list(SCHEDULERS))
     def test_lr_scheduler_and_checkpoint(self, scheduler):
         def make():
@@ -224,9 +228,14 @@ class TestOptimizerDict(TestCase):
         opt.zero_grad(set_to_none=False)
         self.assertEqual(p.grad, torch.ones(2))
         self.assertEqual(q.grad, torch.zeros(2))
-        opt.zero_grad()
+        with torch.autograd.profiler.profile() as prof:
+            opt.zero_grad()
         self.assertEqual(p.grad, torch.ones(2))
         self.assertIsNone(q.grad)
+        self.assertIn(
+            "Optimizer.zero_grad#OptimizerDict.zero_grad",
+            [event.key for event in prof.key_averages()],
+        )
 
     def test_mapping_access(self):
         optimizers = _make_optimizers(_make_model())
@@ -260,7 +269,7 @@ class TestOptimizerDict(TestCase):
         opt = OptimizerDict(_make_optimizers(model))
         param = model[0].bias
         # Unlike the defaultdict of an optimizer, a lookup does not create an entry
-        with self.assertRaises(KeyError):
+        with self.assertRaisesRegex(KeyError, "Parameter containing"):
             opt.state[param]
         self.assertEqual(len(opt["adamw"].state), 0)
 
@@ -268,8 +277,8 @@ class TestOptimizerDict(TestCase):
         opt.step()
         self.assertEqual(len(opt.state), 4)
         self.assertIs(opt.state[param], opt["adamw"].state[param])
-        with self.assertRaises(TypeError):
-            opt.state[param] = {}
+        with self.assertRaisesRegex(TypeError, "does not support item assignment"):
+            opt.state["key"] = {}
 
     def test_load_state_dict_checks_names(self):
         opt = OptimizerDict(_make_optimizers(_make_model()))

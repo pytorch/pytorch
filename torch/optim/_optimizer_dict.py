@@ -2,7 +2,7 @@
 
 from collections.abc import Callable, ItemsView, Iterator, KeysView, Mapping, ValuesView
 from types import MappingProxyType
-from typing import Any
+from typing import Any, overload
 
 import torch
 from torch import Tensor
@@ -29,8 +29,10 @@ class OptimizerDict(Optimizer):
 
     Args:
         optimizers (Mapping[str, Optimizer]): the optimizers, by name. A parameter
-            can belong to only one of them. :class:`LBFGS` is not supported because
-            it reevaluates the closure.
+            can belong to only one of them. This is checked here, but not when a param
+            group is added to one of the optimizers later. Optimizers that need a
+            closure, such as :class:`LBFGS`, are not supported because :meth:`step`
+            steps each optimizer without one.
 
     Example::
 
@@ -55,14 +57,18 @@ class OptimizerDict(Optimizer):
     .. note::
         :class:`torch.amp.GradScaler` treats the ``OptimizerDict`` as one optimizer:
         if any gradient has infs or NaNs, none of the optimizers step. Its
-        ``unscale_`` must also get the ``OptimizerDict``, not one of the optimizers.
+        ``unscale_`` must also get the ``OptimizerDict``. After ``unscale_`` of one of
+        the optimizers, ``scaler.step(opt)`` silently unscales its gradients again.
 
     .. note::
-        The functions in :mod:`torch.distributed.checkpoint.state_dict` do not accept
-        an ``OptimizerDict``. Pass them ``list(opt.values())`` instead.
+        Code that reads ``"state"`` and ``"param_groups"`` from the state dict of an
+        optimizer, or that assigns its ``state``, needs the individual optimizers. For
+        example, pass ``list(opt.values())`` to the functions in
+        :mod:`torch.distributed.checkpoint.state_dict`.
     """
 
     def __init__(self, optimizers: Mapping[str, Optimizer]) -> None:
+        torch._C._log_api_usage_once("python.optimizer.OptimizerDict")
         self._optimizers = dict(optimizers)
         if len(self._optimizers) == 0:
             raise ValueError("OptimizerDict got an empty mapping of optimizers")
@@ -86,7 +92,7 @@ class OptimizerDict(Optimizer):
             seen |= params
 
         # Optimizer.__init__ would create a separate state and param_groups. Both are
-        # views of the optimizers here, so only set up the hooks.
+        # computed from the optimizers here, so only set up the hooks.
         super().__setstate__({"defaults": {}})
 
     def __getstate__(self) -> dict[str, Any]:
@@ -126,7 +132,11 @@ class OptimizerDict(Optimizer):
 
     @property
     def state(self) -> Mapping[Tensor, Any]:  # type: ignore[override]
-        r"""The state of all the optimizers, merged into a read-only mapping."""
+        r"""The state of all the optimizers, merged into a read-only mapping.
+
+        The mapping is a snapshot, but it shares the state of each parameter with the
+        optimizers. A parameter without state raises a :class:`KeyError`.
+        """
         return MappingProxyType(
             {p: state for opt in self.values() for p, state in opt.state.items()}
         )
@@ -138,12 +148,20 @@ class OptimizerDict(Optimizer):
             f"to one of them instead, e.g. opt[{next(iter(self))!r}].add_param_group(...)"
         )
 
+    @torch._disable_dynamo
     def zero_grad(self, set_to_none: bool = True) -> None:
         r"""Call :meth:`~torch.optim.Optimizer.zero_grad` of each optimizer."""
-        for optimizer in self.values():
-            optimizer.zero_grad(set_to_none=set_to_none)
+        with torch.autograd.profiler.record_function(self._zero_grad_profile_name):
+            for optimizer in self.values():
+                optimizer.zero_grad(set_to_none=set_to_none)
 
-    def step(self, closure: Callable[[], float] | None = None) -> float | None:  # type: ignore[override]
+    @overload
+    def step(self, closure: None = None) -> None: ...
+
+    @overload
+    def step(self, closure: Callable[[], float]) -> float: ...
+
+    def step(self, closure: Callable[[], float] | None = None) -> float | None:
         r"""Step each optimizer, in order.
 
         Args:
