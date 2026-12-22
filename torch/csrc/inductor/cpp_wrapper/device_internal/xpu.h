@@ -10,7 +10,6 @@
 
 #include <level_zero/ze_api.h>
 #include <sycl/sycl.hpp>
-#include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <memory>
@@ -36,7 +35,9 @@ struct ZeLoader {
 };
 
 // Generated code launches with CUDA's launchKernel signature, which carries no
-// argument types, so loadKernel binds them to the kernel.
+// argument types, so every argument is set as a pointer-sized value; Level Zero
+// uses only the parameter's size. A launch with shared memory binds it as the
+// kernel's last argument.
 struct XpuKernel {
   torch::inductor::xpu::LoadedKernel loaded;
   std::string argTypes;
@@ -48,8 +49,7 @@ inline std::unique_ptr<XpuKernel> loadXpuKernel(
     size_t binarySize,
     bool isSpirv,
     const std::string& funcName,
-    uint32_t sharedMemBytes,
-    const char* argTypes) {
+    uint32_t sharedMemBytes) {
   namespace xpu = torch::inductor::xpu;
   const ZeLoader ze;
   const sycl::device& device =
@@ -69,15 +69,10 @@ inline std::unique_ptr<XpuKernel> loadXpuKernel(
   static const bool eventlessSubmit = xpu::useEventlessSubmit(device);
   loaded.eventlessSubmit = eventlessSubmit;
 
-  const auto numParams = static_cast<uint32_t>(std::strlen(argTypes));
-  const auto bindLocal = xpu::bindLocalArg(loaded, numParams, sharedMemBytes);
-  AOTI_RUNTIME_CHECK(
-      bindLocal.has_value(),
-      "Kernel argument count mismatch: " + funcName + " expects " +
-          std::to_string(loaded.numArgs) + " arguments, generated code has " +
-          std::to_string(numParams) + " scalar/pointer arguments");
+  const bool bindLocal = sharedMemBytes > 0;
+  std::string argTypes(loaded.numArgs - (bindLocal ? 1 : 0), 'O');
   return std::make_unique<XpuKernel>(
-      XpuKernel{std::move(loaded), argTypes, *bindLocal});
+      XpuKernel{std::move(loaded), std::move(argTypes), bindLocal});
 }
 
 } // namespace torch::aot_inductor
@@ -88,7 +83,6 @@ loadKernel(
     std::string filePath,
     const std::string& funcName,
     uint32_t sharedMemBytes,
-    const char* argTypes,
     const std::optional<std::string>& binDir = std::nullopt) {
   if (binDir) {
     std::filesystem::path p1{*binDir};
@@ -108,8 +102,7 @@ loadKernel(
       data.size(),
       isSpirv,
       funcName,
-      sharedMemBytes,
-      argTypes);
+      sharedMemBytes);
 }
 
 // GPU Cpp Wrapper API
@@ -119,7 +112,6 @@ loadKernel(
     const void* end,
     const std::string& funcName,
     uint32_t sharedMemBytes,
-    const char* argTypes,
     bool isSpirv) {
   size_t size = reinterpret_cast<const uint8_t*>(end) -
       reinterpret_cast<const uint8_t*>(start);
@@ -128,8 +120,7 @@ loadKernel(
       size,
       isSpirv,
       funcName,
-      sharedMemBytes,
-      argTypes);
+      sharedMemBytes);
 }
 
 // GPU Cpp Wrapper API

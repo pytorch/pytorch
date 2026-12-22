@@ -261,30 +261,6 @@ TRITON_SIGNATURE_TO_CPP = {
     "fp64": "double",
 }
 
-# Pointer arguments Triton appends after a kernel's own arguments.
-_SCRATCH_NAMES = ("global_scratch", "profile_scratch")
-
-
-def _xpu_kernel_arg_types(arg_signatures: Sequence[str], num_scratch: int) -> str:
-    """Type chars of an XPU kernel's arguments, which loadKernel binds.
-
-    SYCL, unlike cuLaunchKernel, sets each argument by its type. These are the
-    static launcher's chars, except that i1 is set as one byte: the wrapper
-    declares it as a C++ bool.
-    """
-    from ..runtime.static_triton_launcher import StaticallyLaunchedTritonKernel
-
-    type_mappings = {**StaticallyLaunchedTritonKernel.type_mappings(), "i1": "b"}
-    chars = []
-    for sig in arg_signatures:
-        if sig.startswith("*"):
-            chars.append("O")
-        elif sig in type_mappings:
-            chars.append(type_mappings[sig])
-        else:
-            raise NotImplementedError(f"Unsupported XPU kernel argument type {sig}")
-    return "".join(chars) + "O" * num_scratch
-
 
 def signature_is_tma_desc(sig: str | None) -> bool:
     """Check if a Triton signature represents a TMA descriptor."""
@@ -888,7 +864,7 @@ class DeferredTritonCallWrapper:
         # the kernel writes its slot at offset (pid * scratch_size). Scale by the
         # full launch grid so concurrent CTAs don't collide.
         grid_extent = "static_cast<int64_t>(grid_0) * grid_1 * grid_2"
-        for scratch_name in _SCRATCH_NAMES:
+        for scratch_name in ("global_scratch", "profile_scratch"):
             size_expr = f"{kernel_name}_result.{scratch_name}"
             var = f"{scratch_name}_ptr"
             prefix.splice(
@@ -1107,13 +1083,6 @@ class DeferredTritonCallWrapper:
                 autotune_arg_list.append(name)
         autotune_args = ", ".join(autotune_arg_list)
 
-        arg_types_arg = ""
-        if V.graph.device_type == "xpu":
-            arg_types = _xpu_kernel_arg_types(
-                [signature[name] for name in kernel_arg_names], len(_SCRATCH_NAMES)
-            )
-            arg_types_arg = f", {cpp_string_literal(arg_types)}"
-
         with prefix.indent():
             # First-call initialization: JIT lazy compiles, AOTI loads cubin
 
@@ -1134,7 +1103,7 @@ class DeferredTritonCallWrapper:
                     {kernel_name} = loadKernel(
                         {kernel_name}_result.cubin_path,
                         {kernel_name}_result.mangled_name,
-                        {kernel_name}_result.shared_mem{arg_types_arg});
+                        {kernel_name}_result.shared_mem);
 
                     // First invocation already ran the kernel, so return early
                     return;
@@ -1157,7 +1126,7 @@ class DeferredTritonCallWrapper:
                     kernels_.{kernel_name} = loadKernel(
                         {kernel_name}_result.cubin_path,
                         {kernel_name}_result.mangled_name,
-                        {kernel_name}_result.shared_mem{arg_types_arg},
+                        {kernel_name}_result.shared_mem,
                         cubin_dir_{loaded_modules_arg});
                     """
                 )
@@ -1197,25 +1166,6 @@ class DeferredTritonCallWrapper:
         )
         prefix.writeline("if (grid_0 == 0 || grid_1 == 0 || grid_2 == 0) return;")
 
-    @staticmethod
-    def _kernel_args(
-        params: dict[str, Any],
-    ) -> tuple[list[str], list[str], dict[str, int]]:
-        """The kernel's call args, their signatures, and its scratch sizes."""
-        triton_meta = params["triton_meta"]
-        # difference between Python and C++ wrapper: C++ wrapper strips out equal_to_1 constants
-        call_args = [
-            name for name in params["call_args"] if name not in triton_meta["constants"]
-        ]
-        arg_signatures = [triton_meta["signature"][name] for name in call_args]
-        num_ctas = params.get("config", {}).get("num_ctas", 1)
-        scratch_spaces = {
-            name: params[name] * num_ctas
-            for name in _SCRATCH_NAMES
-            if params.get(name) is not None
-        }
-        return call_args, arg_signatures, scratch_spaces
-
     def generate_load_kernel(self, prefix, kernel_var_name, params):
         prefix.writeline(f"if ({kernel_var_name} == nullptr) {{")
         with prefix.indent():
@@ -1226,21 +1176,11 @@ class DeferredTritonCallWrapper:
                     f"__{params['inductor_meta']['kernel_name']}_end"
                 )
 
-            arg_types = []
-            if V.graph.device_type == "xpu":
-                _, arg_signatures, scratch_spaces = self._kernel_args(params)
-                arg_types.append(
-                    cpp_string_literal(
-                        _xpu_kernel_arg_types(arg_signatures, len(scratch_spaces))
-                    )
-                )
-
             if V.graph.aot_mode and config.aot_inductor.embed_kernel_binary:
                 load_kernel_args = [
                     *embed_kernel_args,
                     cpp_string_literal(params["mangled_name"]),
                     str(params["shared_mem"]),
-                    *arg_types,
                 ]
                 if torch.xpu.is_available():
                     is_spv = "true" if XPU_KERNEL_FORMAT == "spv" else "false"
@@ -1252,7 +1192,6 @@ class DeferredTritonCallWrapper:
                     cpp_string_literal(params[get_cpp_wrapper_cubin_path_name()]),
                     cpp_string_literal(params["mangled_name"]),
                     str(params["shared_mem"]),
-                    *arg_types,
                     "cubin_dir_",
                 ]
 
@@ -1278,8 +1217,18 @@ class DeferredTritonCallWrapper:
         if len(self.arg_types) != len(params["def_args"]):
             raise AssertionError((self.arg_types, params["def_args"]))
         arg_type_lookup = dict(zip(params["def_args"], self.arg_types))
-        call_args, arg_signatures, scratch_spaces = self._kernel_args(params)
+        # difference between Python and C++ wrapper: C++ wrapper strips out equal_to_1 constants
+        call_args = [
+            name for name in params["call_args"] if name not in triton_meta["constants"]
+        ]
         arg_types = [arg_type_lookup[name] for name in call_args]
+        arg_signatures = [triton_meta["signature"][name] for name in call_args]
+        num_ctas = params.get("config", {}).get("num_ctas", 1)
+        scratch_spaces = {
+            name: params[name] * num_ctas
+            for name in ["global_scratch", "profile_scratch"]
+            if params.get(name, None) is not None
+        }
         call_args_str = wrapper.generate_args_decl(
             prefix,
             call_args,
@@ -1327,7 +1276,7 @@ class DeferredTritonCallWrapper:
         kernel_var_name: str,
         call_args: list[str],
         arg_types: list[Any],
-        arg_signatures: Sequence[str | None],
+        arg_signatures: list[str | None],
         launch_kernel_args: list[str],
         num_warps: str,
         shared_mem: str,
