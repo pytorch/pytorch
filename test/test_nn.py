@@ -15615,6 +15615,31 @@ class TestNNDeviceType(NNTestCase):
         self.assertEqual(empty.dtype, torch.float32)
 
     @parametrize_test('foreach', (False, True))
+    def test_get_total_norm_zero(self, foreach, device):
+        # Regression test for #204269: norm_type=0 must count non-zero elements across
+        # all tensors, not the number of tensors containing a non-zero element.
+        if torch.device(device).type == 'xla' and foreach:
+            raise SkipTest('foreach not supported on XLA')
+        if torch.device(device).type == 'mps' and foreach:
+            raise SkipTest('foreach not supported on MPS')
+
+        grads = [
+            torch.tensor([3.0, -4.0, 0.0], device=device),
+            torch.tensor([1.0, 0.0], device=device),
+            torch.zeros(2, device=device),
+        ]
+        expected = torch.linalg.vector_norm(torch.cat(grads), ord=0)
+        self.assertEqual(get_total_norm(grads, norm_type=0, foreach=foreach), expected)
+        self.assertEqual(get_total_norm(grads[0], norm_type=0, foreach=foreach), torch.tensor(2.0, device=device))
+
+        p = nn.Parameter(torch.zeros(3, device=device))
+        p.grad = torch.tensor([3.0, -4.0, 0.0], device=device)
+        self.assertEqual(
+            clip_grad_norm_([p], max_norm=1.0, norm_type=0, foreach=foreach),
+            torch.tensor(2.0, device=device),
+        )
+
+    @parametrize_test('foreach', (False, True))
     @parametrize_test('norm_type', (0.5, 1.5, 2, 4, 'inf'))
     @decorateIf(
         unittest.skip('foreach not supported on XLA'),
