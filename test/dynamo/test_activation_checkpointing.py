@@ -35,7 +35,7 @@ from torch._higher_order_ops.wrap import tag_activation_checkpoint
 from torch.fx.experimental.sym_node import SymNode
 from torch.fx.experimental.symbolic_shapes import DimDynamic, ShapeEnv
 from torch.testing._internal.common_cuda import (
-    evaluate_gfx_arch_within,
+    gcn_arch_matches,
     PLATFORM_SUPPORTS_CUDNN_ATTENTION,
     PLATFORM_SUPPORTS_FLASH_ATTENTION,
     PLATFORM_SUPPORTS_MEM_EFF_ATTENTION,
@@ -1870,7 +1870,10 @@ class ActivationCheckpointingViaTagsTests(ActivationCheckpointingViaTagsTestBase
             prefer_cudnn = (
                 PLATFORM_SUPPORTS_CUDNN_ATTENTION
                 and os.environ.get("TORCH_CUDNN_SDPA_DEPRIORITIZED", "0") != "1"
-                and evaluate_gfx_arch_within(["gfx950", "gfx11"])
+                and any(
+                    gcn_arch_matches(dprops.gcnArchName, arch)
+                    for arch in ("gfx950", "gfx11")
+                )
             )
         if prefer_cudnn and TEST_CUDA:
             sdpa_op = torch.ops.aten._scaled_dot_product_cudnn_attention.default

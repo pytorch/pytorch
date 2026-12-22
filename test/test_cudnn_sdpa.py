@@ -24,6 +24,7 @@ from torch.testing._internal.common_utils import (
     HardwareClassification,
     parametrize,
     run_tests,
+    skipIfRocm,
     TestCase,
 )
 
@@ -85,6 +86,9 @@ class TestCudnnSDPA(TestCase):
                     "cuDNN decode is disabled on this Blackwell/runtime combination"
                 )
 
+    @skipIfRocm(
+        msg="hipDNN SDPA does not support ragged-in-dense (TORCH_CUDNN_SDPA_AVOID_RECOMPILE=1)"
+    )
     @dtypes(torch.float16, torch.bfloat16)
     @parametrize("training", [False, True])
     @parametrize("gqa", [False, True])

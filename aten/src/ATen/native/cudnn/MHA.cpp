@@ -273,6 +273,19 @@ bool use_ragged_in_dense(
   if (!flag) {
     return flag;
   }
+#if AT_HIPDNN_ENABLED()
+  (void)q;
+  (void)k;
+  (void)v;
+  (void)o;
+  (void)has_bias;
+  (void)dropout_probability;
+  (void)return_softmaxstats;
+  TORCH_WARN_ONCE(
+      "TORCH_CUDNN_SDPA_AVOID_RECOMPILE=1 is not supported with hipDNN. "
+      "Falling back to regular dense case.");
+  return false;
+#else
   TORCH_WARN_ONCE(
       "TORCH_CUDNN_SDPA_AVOID_RECOMPILE=1 is currently experimental. "
       "Please report any issues to https://github.com/pytorch/pytorch/issues.");
@@ -320,6 +333,7 @@ bool use_ragged_in_dense(
     return false;
   }
   return true;
+#endif
 }
 
 int roundup_power2(int dim) {

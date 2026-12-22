@@ -79,7 +79,7 @@ from torch.testing._internal.common_cuda import (
     PLATFORM_SUPPORTS_CK_SDPA,
     PLATFORM_FUSED_ATTENTION_SUPPORTS_HDIM512,
     PLATFORM_SUPPORTS_BF16,
-    evaluate_gfx_arch_within,
+    gcn_arch_matches,
     tf32_off,
     tf32_on_and_off,
     tf32_enabled,
@@ -6094,9 +6094,10 @@ with sdpa_kernel([SDPBackend.CUDNN_ATTENTION]):
         prefer_cudnn = prefer_cudnn and is_hopper_or_newer and cudnn_version > 91500
         if TEST_WITH_ROCM:
             # sdp_utils.cpp puts hipDNN first on gfx950 and gfx11 unless deprioritized.
+            gcn_arch = torch.cuda.get_device_properties(device).gcnArchName
             prefer_cudnn = (
                 os.environ.get("TORCH_CUDNN_SDPA_DEPRIORITIZED", "0") != "1"
-                and evaluate_gfx_arch_within(["gfx950", "gfx11"])
+                and any(gcn_arch_matches(gcn_arch, arch) for arch in ("gfx950", "gfx11"))
             )
 
         # cuDNN is enabled by default on SM 9.0/10.0 with cuDNN > 9.15.0 (per #169849)
