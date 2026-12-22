@@ -266,8 +266,8 @@ class ReductionHeuristic(CodegenConfigHeuristics):
         from torch._inductor.runtime.triton_heuristics import (
             _enforce_native_matmul_config_min_xblock,
             get_total_reduction_numel,
-            make_matmul_triton_config,
             is_deterministic_mode,
+            make_matmul_triton_config,
             triton_config_reduction,
             triton_native_bmm_configs,
             triton_native_mm_configs,
