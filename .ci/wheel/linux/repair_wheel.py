@@ -29,6 +29,7 @@ import runpy
 import shutil
 import subprocess
 import sys
+import tempfile
 from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
@@ -69,6 +70,31 @@ def detect_libgomp() -> Path:
     return Path("/usr/lib64/libgomp.so.1")
 
 
+def detect_libomp() -> Path | None:
+    cc = os.environ.get("CC", "")
+    if "clang" not in Path(cc).name:
+        return None
+    with tempfile.TemporaryDirectory() as tmp:
+        source = Path(tmp) / "probe.c"
+        source.write_text("int main(void) { return 0; }\n", encoding="utf-8")
+        process = subprocess.run(
+            [cc, "-fopenmp", str(source), "-Wl,-t", "-o", str(Path(tmp) / "probe")],
+            text=True,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            check=False,
+        )
+        if process.returncode != 0:
+            print(f"{cc} could not link an OpenMP program:\n{process.stdout}")
+            return None
+        match = re.search(r"(/[^\s]*/libomp\.so(?:\.\d+)*)", process.stdout)
+        if match is None or not Path(match.group(1)).is_file():
+            raise RuntimeError(
+                f"Cannot locate linked libomp in linker trace:\n{process.stdout}"
+            )
+        return Path(match.group(1)).resolve()
+
+
 def copy_runtime_dependencies(
     torch_dir: Path,
     arch: str,
@@ -94,12 +120,14 @@ def copy_runtime_dependencies(
         gpu_arch_version (str): Accelerator SDK version from GPU_ARCH_VERSION.
     """
     torch_lib = torch_dir / "lib"
-    libgomp_path = detect_libgomp()
-    if not libgomp_path.exists():
-        sys.exit(f"libgomp not found at {libgomp_path}")
+    openmp_path = None
+    if arch == "aarch64" and gpu_arch_type in ("cpu", "cpu-aarch64"):
+        openmp_path = detect_libomp()
+    openmp_path = openmp_path or detect_libgomp()
+    if not openmp_path.exists():
+        sys.exit(f"OpenMP library not found at {openmp_path}")
 
-    # Bundle libgomp.
-    shutil.copy(libgomp_path, torch_lib / "libgomp.so.1")
+    shutil.copy(openmp_path, torch_lib / openmp_path.name)
 
     # Bundle aarch64 BLAS/LAPACK/ACL dependencies (no-op on x86)
     for dep in arch_extra_deps(arch, use_cuda):

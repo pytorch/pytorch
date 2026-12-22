@@ -1215,6 +1215,8 @@ def _get_optimization_cflags(
     if _IS_WINDOWS:
         pass
     else:
+        # Dtype views can alias kernel arguments with different scalar types.
+        cflags.append("fno-strict-aliasing")
         # on macos, unknown argument: '-fno-tree-loop-vectorize'
         if sys.platform != "darwin" and _is_gcc(cpp_compiler):
             cflags.append("fno-tree-loop-vectorize")
@@ -1737,9 +1739,7 @@ def _get_openmp_args(
             libs.append("omp")
         else:
             if _is_clang(cpp_compiler):
-                # TODO: fix issue, can't find omp.h
                 cflags.append("fopenmp")
-                libs.append("gomp")
             elif _is_intel_compiler(cpp_compiler):
                 cflags.append("fiopenmp")
             else:
@@ -1934,7 +1934,8 @@ def get_cpp_torch_options(
         and config.aot_inductor.cross_target_platform is None
     ):
         ldflags.append("Wl,--as-needed")
-    libraries_dirs = python_libraries_dirs + torch_libraries_dirs + omp_lib_dir_paths
+    # Prefer PyTorch's bundled runtimes over libraries in Python's system LIBDIR.
+    libraries_dirs = torch_libraries_dirs + omp_lib_dir_paths + python_libraries_dirs
     libraries = torch_libraries + omp_lib
     passthrough_args = (
         sys_libs_passthrough_args + isa_ps_args_build_flags + omp_passthrough_args

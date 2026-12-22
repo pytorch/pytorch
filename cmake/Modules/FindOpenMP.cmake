@@ -279,22 +279,23 @@ function(_OPENMP_GET_FLAGS LANG FLAG_MODE OPENMP_FLAG_VAR OPENMP_LIB_NAMES_VAR)
       mark_as_advanced(OpenMP_libomp_LIBRARY)
     endif()
 
-    # For Clang, ask the compiler where it keeps libomp.so before falling back
-    # to the generic search. This avoids picking up GCC's libgomp (which lacks
-    # the __kmpc_* ABI) when libomp lives in a non-standard location (e.g.
-    # inside a ROCm venv SDK directory not in CMAKE_IMPLICIT_LINK_DIRECTORIES).
+    # Ask Clang's linker which libomp it uses before falling back to libgomp.
     if (NOT OpenMP_libomp_LIBRARY AND CMAKE_${LANG}_COMPILER_ID MATCHES "Clang")
-      execute_process(
-        COMMAND "${CMAKE_${LANG}_COMPILER}" -print-file-name=libomp.so
-        OUTPUT_VARIABLE _omp_clang_lib
-        OUTPUT_STRIP_TRAILING_WHITESPACE
-        ERROR_QUIET
+      try_compile(OpenMP_CLANG_LIBOMP_PROBE_${FLAG_MODE} ${CMAKE_BINARY_DIR} ${_OPENMP_TEST_SRC}
+        CMAKE_FLAGS "-DCOMPILE_DEFINITIONS:STRING=${OPENMP_FLAGS_TEST}"
+        LINK_OPTIONS "-Wl,-t"
+        OUTPUT_VARIABLE OpenMP_CLANG_LIBOMP_PROBE_OUTPUT
       )
-      if(_omp_clang_lib AND NOT _omp_clang_lib STREQUAL "libomp.so")
-        set(OpenMP_libomp_LIBRARY "${_omp_clang_lib}" CACHE STRING "libomp location for OpenMP")
-        mark_as_advanced(OpenMP_libomp_LIBRARY)
+      if(OpenMP_CLANG_LIBOMP_PROBE_${FLAG_MODE})
+        string(REGEX MATCH "/[^ \t\r\n]*/libomp\\.so(\\.[0-9]+)*"
+          _OpenMP_clang_libomp "${OpenMP_CLANG_LIBOMP_PROBE_OUTPUT}")
+        if(EXISTS "${_OpenMP_clang_libomp}" AND NOT IS_DIRECTORY "${_OpenMP_clang_libomp}")
+          get_filename_component(_OpenMP_clang_libomp "${_OpenMP_clang_libomp}" REALPATH)
+          set(OpenMP_libomp_LIBRARY "${_OpenMP_clang_libomp}" CACHE FILEPATH "libomp location for OpenMP" FORCE)
+          mark_as_advanced(OpenMP_libomp_LIBRARY)
+        endif()
+        unset(_OpenMP_clang_libomp)
       endif()
-      unset(_omp_clang_lib)
     endif()
 
     # cl.exe links the OpenMP runtime matching its -openmp flag by itself (vcomp

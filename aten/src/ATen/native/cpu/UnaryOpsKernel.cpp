@@ -313,13 +313,13 @@ static void sign_kernel(TensorIteratorBase& iter){
       cpu_kernel(iter, [=](bool x) -> bool { return x; });
   } else {
     AT_DISPATCH_ALL_TYPES_AND2(kBFloat16, ScalarType::Half, iter.dtype(), "sign_cpu", [&]() {
-        auto zero_vec = Vectorized<scalar_t>(static_cast<scalar_t>(0));
-        auto one_vec = Vectorized<scalar_t>(static_cast<scalar_t>(1));
-
         cpu_kernel_vec(
           iter,
           [=](scalar_t a) -> scalar_t { return (0 < a) - c10::is_negative(a); },
-          [=](Vectorized<scalar_t> self_vec){
+          [](Vectorized<scalar_t> self_vec){
+              // Avoid capturing SVE vectors, which triggers a Clang ABI bug.
+              auto zero_vec = Vectorized<scalar_t>(static_cast<scalar_t>(0));
+              auto one_vec = Vectorized<scalar_t>(static_cast<scalar_t>(1));
 
               // Comparison operators returns bitmask.
               auto left = Vectorized<scalar_t>::blendv(zero_vec, one_vec, zero_vec < self_vec);

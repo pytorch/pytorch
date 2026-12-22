@@ -2416,6 +2416,7 @@ class CommonTemplate:
         self.assertEqual(expect, actual)
 
     @unittest.skipIf(TEST_WITH_ASAN, "inf to int cast is UB under sanitizers")
+    @skipCPUIf(IS_ARM64, "inf to int cast is compiler-dependent on ARM64 CPU")
     def test_index_propagation_to_dtype_inf(self):
         if is_cpp_backend(self.device) and not cpu_vec_isa.pick_vec_isa():
             raise unittest.SkipTest(

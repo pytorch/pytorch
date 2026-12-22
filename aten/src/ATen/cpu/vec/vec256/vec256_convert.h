@@ -296,6 +296,28 @@ struct VecConvert<
 
 #if defined(CPU_CAPABILITY_SVE256)
 
+// Widen bytes directly with SVE instead of auto-vectorizing a scalar loop.
+template <int dst_n>
+struct VecConvert<
+    float,
+    dst_n,
+    uint8_t,
+    1,
+    std::enable_if_t<(dst_n >= 1 && dst_n <= 4)>> {
+  static inline VectorizedN<float, dst_n> apply(
+      const VectorizedN<uint8_t, 1>& src) {
+    __at_align__ uint8_t buf[Vectorized<uint8_t>::size()];
+    src.store(buf);
+    const auto pg = svptrue_b32();
+    VectorizedN<float, dst_n> result;
+    for (int i = 0; i < dst_n; ++i) {
+      result[i] = Vectorized<float>(svcvt_f32_u32_x(
+          pg, svld1ub_u32(pg, buf + i * Vectorized<float>::size())));
+    }
+    return result;
+  }
+};
+
 // Store the low byte of (int64_t)f for each float lane of src into dst.
 // Widening to double before FCVTZS (svct) puts the saturation point at the
 // int64_t bounds rather than the int32_t ones, so every input that is not
