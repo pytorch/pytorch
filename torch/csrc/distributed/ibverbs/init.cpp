@@ -3,6 +3,7 @@
 #include <torch/csrc/Exceptions.h>
 #include <torch/csrc/distributed/c10d/py/IntrusivePtrNoGilDestructor.hpp>
 #include <torch/csrc/distributed/ibverbs/IbVerbs.h>
+#include <torch/csrc/distributed/ibverbs/mlx5/Mlx5.h>
 #include <torch/csrc/utils/pybind.h>
 
 #include <initializer_list>
@@ -75,6 +76,202 @@ QPInfo makeQpInfo(
     uint8_t mtu) {
   QPInfo::validate(qpNum, psn, port, mtu);
   return QPInfo{qpNum, psn, lid, toGid(gid), port, mtu};
+}
+
+template <typename Field>
+auto queueField(Field field) {
+  return py::cpp_function(
+      [field](mlx5::ExportedQueue& q) { return q.info().*field; }, NoGil());
+}
+
+void initMlx5(py::module& torch_C) {
+  auto m = torch_C.def_submodule(
+      "_distributed_ibverbs_mlx5", "mlx5 direct verbs bindings");
+
+  auto pyCqInfo = py::class_<mlx5::CqInfo>(
+      m,
+      "CqInfo",
+      R"(Host ring addresses and geometry of an exported mlx5 completion queue.)");
+  auto pyExportedQueue = py::class_<
+      mlx5::ExportedQueue,
+      IntrusivePtrNoGilDestructor<mlx5::ExportedQueue>>(
+      m,
+      "ExportedQueue",
+      R"(Handle to an exported mlx5 queue pair's host rings, doorbell records, and UAR doorbell.
+
+Returned by :func:`export_queue`. Supports the context-manager protocol.
+Destroying or garbage-collecting this object automatically calls :meth:`close`
+and releases the hold on the underlying :class:`~torch.distributed._ibverbs.QueuePair`,
+so callers must keep the :class:`ExportedQueue` alive until all external users
+(e.g. GPU kernels) have finished referencing its exported addresses, and close
+it before closing the queue pair.)");
+  m.def(
+       "is_available",
+       &mlx5::isAvailable,
+       R"(Return ``True`` if ``libibverbs`` and ``libmlx5.so.1`` loaded with required symbols.)")
+      .def(
+          "unavailable_reason",
+          &mlx5::unavailableReason,
+          R"(Return the reason mlx5 direct verbs is unavailable, or ``""`` when available.)")
+      .def(
+          "is_supported",
+          &mlx5::isSupported,
+          py::arg("ctx"),
+          NoGil(),
+          R"(
+Return ``True`` if ``ctx`` is backed by the ``mlx5`` provider (``mlx5dv_is_supported``).
+
+Args:
+    ctx (Context): Open ibverbs device context.
+)")
+      .def(
+          "export_queue",
+          [](const IntrusivePtrNoGilDestructor<QueuePair>& qp) {
+            return IntrusivePtrNoGilDestructor<mlx5::ExportedQueue>(
+                mlx5::exportQueue(toIntrusive(qp)));
+          },
+          py::arg("qp"),
+          NoGil(),
+          R"(
+Hand off the send/receive queues and CQs of ``qp`` for external (e.g. GPU) access.
+
+Calls ``mlx5dv_init_obj`` to query the raw host ring, doorbell record, and
+UAR/BlueFlame doorbell register addresses. Exporting permanently takes the host
+data path: host ``post_*`` and ``poll`` calls on ``qp`` and its CQs raise
+``RuntimeError`` and no other QP may use those CQs (even after the export closes).
+``qp.close()`` fails until the returned :class:`ExportedQueue` is closed or
+garbage-collected; keep the returned handle alive until every external user
+(e.g. GPU kernel) has finished referencing its exported addresses.
+
+Args:
+    qp (QueuePair): Unused mlx5 RC queue pair with exclusive CQs.
+
+Returns:
+    ExportedQueue: Handle owning the exported data path and host queue addresses.
+)");
+
+  pyCqInfo
+      .def_readonly(
+          "buf",
+          &mlx5::CqInfo::buf,
+          R"(Host virtual address of the CQE ring buffer.)")
+      .def_readonly(
+          "dbrec",
+          &mlx5::CqInfo::dbrec,
+          R"(Host virtual address of the 32-bit big-endian CQ doorbell record.)")
+      .def_readonly(
+          "cqe_cnt",
+          &mlx5::CqInfo::cqeCnt,
+          R"(Number of CQE slots in the ring.)")
+      .def_readonly(
+          "cqe_size",
+          &mlx5::CqInfo::cqeSize,
+          R"(Size of each CQE slot in bytes (typically 64).)")
+      .def_readonly(
+          "cqn", &mlx5::CqInfo::cqn, R"(Hardware completion queue number.)")
+      .def(
+          "__eq__",
+          [](const mlx5::CqInfo& a, const mlx5::CqInfo& b) {
+            return a.buf == b.buf && a.dbrec == b.dbrec &&
+                a.cqeCnt == b.cqeCnt && a.cqeSize == b.cqeSize &&
+                a.cqn == b.cqn;
+          },
+          py::is_operator())
+      .def(
+          "__hash__",
+          [](const mlx5::CqInfo& c) {
+            return py::hash(
+                py::make_tuple(c.buf, c.dbrec, c.cqeCnt, c.cqeSize, c.cqn));
+          })
+      .def("__repr__", [](const mlx5::CqInfo& c) {
+        return "CqInfo(cqn=" + std::to_string(c.cqn) +
+            ", cqe_cnt=" + std::to_string(c.cqeCnt) +
+            ", cqe_size=" + std::to_string(c.cqeSize) + ")";
+      });
+
+  using mlx5::QueueInfo;
+  pyExportedQueue
+      .def_property_readonly(
+          "closed",
+          py::cpp_function(&mlx5::ExportedQueue::closed, NoGil()),
+          R"(``True`` if :meth:`close` has been called.)")
+      .def(
+          "close",
+          &mlx5::ExportedQueue::close,
+          NoGil(),
+          R"(Release the external hold on the queue pair so ``qp.close()`` may proceed. Idempotent.)")
+      .def("__enter__", [](py::object self) { return self; })
+      .def(
+          "__exit__",
+          [](mlx5::ExportedQueue& q, const py::args&) {
+            py::gil_scoped_release release;
+            q.close();
+          })
+      .def_property_readonly(
+          "qpn",
+          queueField(&QueueInfo::qpn),
+          R"(24-bit hardware queue pair number.)")
+      .def_property_readonly(
+          "sq_buf",
+          queueField(&QueueInfo::sqBuf),
+          R"(Host virtual address of the send queue WQE ring.)")
+      .def_property_readonly(
+          "sq_wqe_cnt",
+          queueField(&QueueInfo::sqWqeCnt),
+          R"(Number of WQEBB slots in the send queue ring.)")
+      .def_property_readonly(
+          "sq_stride",
+          queueField(&QueueInfo::sqStride),
+          R"(Send queue WQEBB stride in bytes (typically 64).)")
+      .def_property_readonly(
+          "rq_buf",
+          queueField(&QueueInfo::rqBuf),
+          R"(Host virtual address of the receive queue WQE ring.)")
+      .def_property_readonly(
+          "rq_wqe_cnt",
+          queueField(&QueueInfo::rqWqeCnt),
+          R"(Number of WQE slots in the receive queue ring.)")
+      .def_property_readonly(
+          "rq_stride",
+          queueField(&QueueInfo::rqStride),
+          R"(Receive queue WQE stride in bytes.)")
+      .def_property_readonly(
+          "sq_dbrec",
+          queueField(&QueueInfo::sqDbrec),
+          R"(Host virtual address of the 32-bit big-endian send doorbell record.)")
+      .def_property_readonly(
+          "rq_dbrec",
+          queueField(&QueueInfo::rqDbrec),
+          R"(Host virtual address of the 32-bit big-endian receive doorbell record.)")
+      .def_property_readonly(
+          "bf_reg",
+          queueField(&QueueInfo::bfReg),
+          R"(Host virtual address of the UAR doorbell / BlueFlame register.)")
+      .def_property_readonly(
+          "bf_size",
+          queueField(&QueueInfo::bfSize),
+          R"(BlueFlame buffer size in bytes, or ``0`` for a plain doorbell register.)")
+      .def_property_readonly(
+          "send_cq",
+          queueField(&QueueInfo::sendCq),
+          R"(:class:`CqInfo` for the send completion queue.)")
+      .def_property_readonly(
+          "recv_cq",
+          queueField(&QueueInfo::recvCq),
+          R"(:class:`CqInfo` for the receive completion queue.)")
+      .def(
+          "__repr__",
+          [](mlx5::ExportedQueue& q) {
+            auto info = q.tryInfo();
+            if (!info) {
+              return std::string("ExportedQueue(closed)");
+            }
+            return "ExportedQueue(qpn=" + std::to_string(info->qpn) +
+                ", sq_wqe_cnt=" + std::to_string(info->sqWqeCnt) +
+                ", rq_wqe_cnt=" + std::to_string(info->rqWqeCnt) +
+                ", bf_size=" + std::to_string(info->bfSize) + ")";
+          },
+          NoGil());
 }
 
 PyObject* ibverbs_init(PyObject* /*_unused*/, PyObject* /*noargs*/) {
@@ -1101,6 +1298,7 @@ Args:
         qp.close();
       });
 
+  initMlx5(torch_C);
   initialized = true;
   Py_RETURN_TRUE;
   END_HANDLE_TH_ERRORS
