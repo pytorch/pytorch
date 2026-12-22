@@ -7581,7 +7581,7 @@ class TestTorchDeviceType(TestCase):
         scaler.update()
 
     # The deprecated per-device GradScaler aliases only exist for cpu and cuda.
-    @onlyOn(["cpu", "cuda"])
+    @onlyOn(("cpu", "cuda"))
     def test_grad_scaler_deprecated_warning(self, device):
         device = torch.device(device)
         GradScaler = torch.cuda.amp.GradScaler if "cuda" == device.type else torch.cpu.amp.GradScaler
