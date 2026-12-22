@@ -1337,6 +1337,29 @@ class TestFX(JitTestCase):
         with self.assertRaisesRegex(AssertionError, "doesn't exist in"):
             tracer.trace(f)
 
+    def test_create_node_warns_on_raw_symint(self):
+        import sympy
+
+        from torch.fx.experimental.sym_node import SymNode
+        from torch.fx.experimental.symbolic_shapes import ShapeEnv
+
+        s = torch.SymInt(SymNode(sympy.Symbol("s"), ShapeEnv(), int, 3))
+        graph = torch.fx.Graph()
+        x = graph.placeholder("x")
+        for args, kwargs in (
+            ((x, s), {}),
+            ((x, [1, (x, s)]), {}),
+            ((x,), {"size": s}),
+            ((x,), {"size": {"a": [s]}}),
+        ):
+            with self.assertWarnsRegex(UserWarning, "Raw SymInt value"):
+                graph.create_node("call_function", torch.add, args, kwargs)
+
+        with warnings.catch_warnings():
+            warnings.simplefilter("error")
+            graph.create_node("call_function", torch.add, (x, x), {"alpha": 2})
+            graph.create_node("call_function", torch.cat, ([x, x], 0))
+
     def test_graph_unique_names(self):
         class M(torch.nn.Module):
             def forward(self, a, b):
