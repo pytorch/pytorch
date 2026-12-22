@@ -86,6 +86,10 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
+      # the GHCR tag layout differs from ECR
+      # ECR: pytorch/manylinux2_28-builder:rocm10.1-<sha>
+      # vs
+      # GHCR: pytorch/ci-image:manylinux2_28-builder-rocm10.1-<sha>
       - name: Mirror ROCm builder to GHCR ci-image
         if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/ciflow/docker/') && startsWith(matrix.tag, 'rocm')
         env:
