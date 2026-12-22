@@ -110,7 +110,13 @@ from .dependencies import (
 )
 from .fx_utils import get_node_storage
 from .loop_body import LoopBody
-from .ops_handler import OpCounterCSE, OpCountResult, ReductionType, StoreMode
+from .ops_handler import (
+    OpCounterCSE,
+    OpCountResult,
+    ReductionType,
+    SimpleCSEHandler,
+    StoreMode,
+)
 from .runtime.benchmarking import benchmarker
 from .runtime.hints import DeviceProperties, ReductionHint
 from .sizevars import is_range_bound
@@ -6078,6 +6084,40 @@ class NoneLayout(OutputSpec):
         return self.device
 
 
+def reads_only_where_it_writes(
+    dst: IRNode | TensorBox,
+    loader: Callable[[Sequence[Expr]], OpsValue],
+    ranges: Sequence[Expr],
+    output_indexer: Callable[[Sequence[Expr]], Sequence[Expr]] = lambda i: i,
+) -> bool:
+    """
+    Whether a kernel that stores loader(index) into dst at output_indexer(index),
+    for index over ranges, reads dst's buffer only at the element it writes:
+    x + y does, x + x.flip(0) does not. This is the same index rule that
+    Scheduler.fusable_weak_dep applies to a read and a later in-place write of
+    the same buffer. It compares one element's reads with that element's write,
+    so for a scatter the caller must also know that no two elements write the
+    same position.
+    """
+    name = dst.get_name()
+
+    def body(index: Sequence[Expr]) -> None:
+        # Tracing names every load anew. CSE gives the index tensor loads in
+        # loader and output_indexer one name, so x[idx] matches a write to x[idx].
+        with V.set_ops_handler(SimpleCSEHandler(V.get_ops_handler())):
+            value, write_index = loader(index), output_indexer(index)
+        ops.store(name, dst.make_indexer()(write_index), value)
+
+    with allow_accessing_flexible_strides():
+        read_writes = extract_read_writes(body, ranges)
+    (write,) = read_writes.writes
+    return all(
+        isinstance(read, dependencies.MemoryDep) and read.index == write.index
+        for read in read_writes.reads
+        if read.name == name
+    )
+
+
 class MutationLayoutSHOULDREMOVE(Layout):
     """Layout for an operation that writes into an existing tensor or view.
 
@@ -6133,32 +6173,6 @@ class MutationLayoutSHOULDREMOVE(Layout):
             raise AssertionError("Expected isinstance(layout, Layout)")
         return layout
 
-    @staticmethod
-    def _reads_only_where_it_writes(node: Pointwise, dst: IRNode) -> bool:
-        """
-        Whether the kernel that computes node, storing straight into dst's
-        buffer, reads that buffer only at the element it writes: x + y does,
-        x + x.flip(0) does not. This is the same index rule that
-        Scheduler.fusable_weak_dep applies to a read and a later in-place write
-        of the same buffer.
-        """
-        name = dst.get_name()
-        if name not in node.get_read_names():
-            return True
-        with allow_accessing_flexible_strides():
-            loader, indexer = node.make_loader(), dst.make_indexer()
-
-            def body(index: Sequence[Expr]) -> None:
-                ops.store(name, indexer(index), loader(index))
-
-            read_writes = extract_read_writes(body, node.get_size())
-        (write,) = read_writes.writes
-        return all(
-            isinstance(read, dependencies.MemoryDep) and read.index == write.index
-            for read in read_writes.reads
-            if read.name == name
-        )
-
     @classmethod
     def realize_into(
         cls, src: IRNode, dst: IRNode, unsafe_alias: bool = False
@@ -6189,7 +6203,9 @@ class MutationLayoutSHOULDREMOVE(Layout):
                 loops = loops.data
             if not (
                 isinstance(loops, Pointwise)
-                and cls._reads_only_where_it_writes(loops, dst)
+                and reads_only_where_it_writes(
+                    dst, loops.make_loader(), loops.get_size()
+                )
             ):
                 src.realize()
                 unsafe_alias = False
