@@ -204,9 +204,24 @@ jobs:
       test-matrix: ${{ steps.filter.outputs.test-matrix }}
       build-environment: ${{ inputs.build-environment }}
     steps:
+      - name: Fetch CI actions
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          ref: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.sha || github.sha }}
+          path: .ci-actions
+          sparse-checkout: .github/actions
+          fetch-depth: 1
+          show-progress: false
+
+      - name: Checkout PyTorch
+        uses: ./.ci-actions/.github/actions/checkout-pytorch
+        with:
+          no-sudo: true
+          checkout-mode: treeless
+
       - name: Setup Linux
         id: setup-linux
-        uses: pytorch/pytorch/.github/actions/setup-linux@main
+        uses: ./.github/actions/setup-linux
         with:
           use-arc: true
           python-version: ${{ inputs.python-version }}
@@ -216,7 +231,7 @@ jobs:
 
       - name: Check if can use old whl build
         id: use-old-whl
-        uses: pytorch/pytorch/.github/actions/reuse-old-whl@main
+        uses: ./.github/actions/reuse-old-whl
         if: ${{ inputs.allow-reuse-old-whl }}
         with:
           build-environment: ${{ inputs.build-environment }}
@@ -228,7 +243,7 @@ jobs:
       # Apply the filter logic to the build step too if the test-config label is already there
       - name: Select all requested test configurations (if the test matrix is available)
         id: filter
-        uses: pytorch/pytorch/.github/actions/filter-test-configs@main
+        uses: ./.github/actions/filter-test-configs
         with:
           github-token: ${{ secrets.GITHUB_TOKEN }}
           test-matrix: ${{ inputs.test-matrix }}
@@ -280,7 +295,7 @@ jobs:
 
       - name: Store build artifacts
         if: inputs.build-generates-artifacts && (steps.build.outcome != 'skipped' || steps.use-old-whl.outputs.reuse == 'true')
-        uses: pytorch/pytorch/.github/actions/upload-build-artifacts@main
+        uses: ./.github/actions/upload-build-artifacts
         with:
           name: ${{ inputs.build-environment }}
           s3-bucket: ${{ inputs.s3-bucket }}
@@ -300,7 +315,7 @@ jobs:
 
       - name: Upload sccache stats
         if: steps.build.outcome != 'skipped' && steps.aws-creds.outcome == 'success'
-        uses: pytorch/pytorch/.github/actions/upload-sccache-stats@main
+        uses: ./.github/actions/upload-sccache-stats
         with:
           github-token: ${{ secrets.GITHUB_TOKEN }}
           build-time: ${{ steps.build.outputs.build_time }}

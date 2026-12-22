@@ -96,11 +96,26 @@ jobs:
             All testing is done inside the container, to start an interactive session run:
               docker exec -it $(docker container ps --format '{{.ID}}') bash
 
+      - name: Fetch CI actions
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          ref: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.sha || github.sha }}
+          path: .ci-actions
+          sparse-checkout: .github/actions
+          fetch-depth: 1
+          show-progress: false
+
+      - name: Checkout PyTorch
+        uses: ./.ci-actions/.github/actions/checkout-pytorch
+        with:
+          no-sudo: true
+          checkout-mode: treeless
+          submodules: 'false'
+
       - name: Setup Linux
         id: setup-linux
-        uses: pytorch/pytorch/.github/actions/setup-linux@main
+        uses: ./.github/actions/setup-linux
         with:
-          submodules: 'false'
           github-token: ${{ secrets.GITHUB_TOKEN }}
 
       - name: Setup TPU docker flags
