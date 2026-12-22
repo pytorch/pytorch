@@ -1811,6 +1811,15 @@ class TestTorchDeviceType(TestCase):
         del grad_output
         self.assertEqual(grad_input.sum().item(), 1.0)
 
+        # The last source coordinate of a valid shape can round up to the input
+        # size itself; the clamped gather must still land on the last input.
+        grad_output = torch.tensor([[[0.0, 1.0]]], device=device)
+        with DeterministicGuard(True):
+            grad_input = torch.ops.aten.upsample_linear1d_backward.default(
+                grad_output, [2], [1, 1, 2**24 + 4], True, None)
+        self.assertEqual(grad_input[0, 0, -1].item(), 1.0)
+        self.assertEqual(grad_input.sum().item(), 1.0)
+
         # Zero scale at a single output: finite gradients give [g, 0, 0], and an
         # infinite upstream gradient keeps the aliased 0 * Inf behavior.
         x = torch.randn(2, 1, 3, device=device, requires_grad=True)
@@ -1821,6 +1830,27 @@ class TestTorchDeviceType(TestCase):
         self.assertTrue(x.grad[1, 0, 0].isinf())
         self.assertTrue(x.grad[1, 0, 1].isnan())
         self.assertEqual(x.grad[1, 0, 2].item(), 0.0)
+
+        # The gather accumulates in accscalar_t; an fp16 atomic sum of 4096 ones
+        # would stall at 2048.
+        grad_output = torch.ones(1, 1, 4096, device=device, dtype=torch.float16)
+        with DeterministicGuard(True):
+            grad_input = torch.ops.aten.upsample_linear1d_backward.default(
+                grad_output, [4096], [1, 1, 1], True, None)
+        self.assertEqual(grad_input.item(), 4096.0)
+
+    @onlyCUDA
+    @skipIfRocm
+    @largeTensorTest("9GB")
+    def test_deterministic_interpolate_linear_width_limit(self, device):
+        # Widths past INT_MAX cannot be narrowed for the gather kernels. The
+        # check runs after the copy fast path, so grad_input must differ in size
+        # from grad_output to reach it.
+        with self.assertRaisesRegex(RuntimeError, "width exceeds"):
+            torch.ops.aten.upsample_linear1d_backward.grad_input(
+                torch.empty(1, 1, 2, device=device),
+                [2], [1, 1, 2**31], False, None,
+                grad_input=torch.empty(1, 1, 2**31, device=device))
 
     @skipIfTorchInductor("https://github.com/pytorch/pytorch/issues/113707")
     def test_nondeterministic_alert_interpolate_bicubic(self, device):
