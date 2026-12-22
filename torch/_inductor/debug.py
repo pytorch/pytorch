@@ -1056,22 +1056,23 @@ def create_mapping_pre_post_grad_nodes(
             for node in node_array:
                 if not check_format(node):
                     return empty_return
-                # Check the current node first
-                if node.get("graph_id") == pre_grad_graph_id:
-                    pre_to_post[node["name"]].add(outer_key)
-                    post_to_pre[outer_key].add(node["name"])
-
-                # Check nested from_node array recursively, add node with the right graph_id to the map
-                stack = [(n, outer_key) for n in node.get("from_node", [])]
+                # graph_id is id() of the source graph, so a graph freed before
+                # the pre-grad graph was allocated can share its id. Such graphs
+                # only appear as ancestors of pre-grad nodes, so once a path has
+                # reached the pre-grad graph, stop at the first other graph.
+                stack = [(node, False)]
                 while stack:
-                    current_node, parent_key = stack.pop()
+                    current_node, below_pre_grad = stack.pop()
                     if not check_format(current_node):
                         return empty_return
                     if current_node.get("graph_id") == pre_grad_graph_id:
-                        pre_to_post[current_node["name"]].add(parent_key)
-                        post_to_pre[parent_key].add(current_node["name"])
+                        pre_to_post[current_node["name"]].add(outer_key)
+                        post_to_pre[outer_key].add(current_node["name"])
+                        below_pre_grad = True
+                    elif below_pre_grad:
+                        continue
                     stack.extend(
-                        (n, parent_key) for n in current_node.get("from_node", [])
+                        (n, below_pre_grad) for n in current_node.get("from_node", [])
                     )
 
         def convert_sets_to_lists(d: dict[str, Any]) -> None:

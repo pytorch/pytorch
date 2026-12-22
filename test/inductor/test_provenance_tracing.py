@@ -516,6 +516,33 @@ class TestProvenanceTracingNodeMapping(TestCase):
             },
         )
 
+    def test_create_node_mapping_ignores_reused_graph_id(self):
+        # "z" comes from a freed graph whose id() was reused by the pre-grad graph.
+        pre_grad_graph_id = 1
+
+        def node(name, graph_id, *from_node):
+            return {"name": name, "graph_id": graph_id, "from_node": list(from_node)}
+
+        post_to_pre_grad_nodes_json = {
+            "add": [
+                node(
+                    "gelu_default",
+                    pre_grad_graph_id,
+                    node("gelu", pre_grad_graph_id, node("z", 2, node("z", 1))),
+                )
+            ]
+        }
+        result = create_mapping_pre_post_grad_nodes(
+            pre_grad_graph_id, post_to_pre_grad_nodes_json
+        )
+        self.assertEqual(
+            result,
+            {
+                "preToPost": {"gelu_default": ["add"], "gelu": ["add"]},
+                "postToPre": {"add": ["gelu_default", "gelu"]},
+            },
+        )
+
 
 class TestProvenanceTracingNodeMeta(TestCase):
     def get_node_with_target(self, gm, target):
