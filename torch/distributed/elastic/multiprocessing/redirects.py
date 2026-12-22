@@ -175,11 +175,12 @@ else:
 
     @contextmanager
     def _redirect_fd(std_fd: int, to_file: str):
-        """Redirect the process descriptor for native writes and child processes."""
+        """Redirect a standard file descriptor and restore it on exit."""
         with ExitStack() as stack:
             with open(to_file, "wb") as destination:
                 if destination.fileno() == std_fd:
-                    # The file owns the previously closed standard descriptor.
+                    # open() reused the closed standard descriptor, so closing
+                    # the destination restores the original state.
                     os.set_inheritable(std_fd, True)
                     yield
                     return
@@ -189,7 +190,7 @@ else:
                 except OSError as exc:
                     if exc.errno != errno.EBADF:
                         raise
-                    # open() reused a lower-numbered closed descriptor.
+                    # open() reused a lower fd. Close std_fd again on exit.
                     os.dup2(destination.fileno(), std_fd)
                     stack.callback(os.close, std_fd)
                 else:
@@ -203,27 +204,25 @@ else:
 
     @contextmanager
     def redirect(std: str, to_file: str):
-        """
-        Redirect ``std`` (one of ``"stdout"`` or ``"stderr"``) to a file in the path specified by ``to_file``.
+        """Temporarily redirect stdout or stderr to ``to_file``.
 
-        Redirect file descriptor 1 (stdout) or 2 (stderr) for C stdio and child
-        processes. If ``sys.stdout`` or ``sys.stderr`` uses a different descriptor
-        or has none, temporarily replace it with a stream on the standard
-        descriptor. Existing references to the original Python stream still
-        write to their original destination. On exit, restore the Python stream
-        and the descriptor, including its closed state.
+        Set ``std`` to ``"stdout"`` (fd 1) or ``"stderr"`` (fd 2). Redirecting
+        the descriptor also captures C stdio and child process output.
+        If the Python stream uses a different descriptor or has none, replace
+        it temporarily. Existing references to that stream keep writing to
+        their original destination.
 
-        Directory of ``to_file`` is assumed to exist and the destination file
-        is overwritten if it already exists.
+        On exit, restore the Python stream and the descriptor. If the
+        descriptor was closed on entry, close it again.
 
-        .. note:: Due to buffering cross source writes are not guaranteed to
-                  appear in wall-clock order. For instance in the example below
-                  it is possible for the C-outputs to appear before the python
-                  outputs in the log file.
+        The destination directory must exist. Any existing file is overwritten.
+
+        .. note:: Buffering can change the order in which output from different
+                  sources appears in the file.
 
         Usage::
 
-            # syntactic-sugar for redirect("stdout", "tmp/stdout.log")
+            # Equivalent to redirect("stdout", "/tmp/stdout.log").
             with redirect_stdout("/tmp/stdout.log"):
                 print("python stdouts are redirected")
                 libc = ctypes.CDLL("libc.so.6")
@@ -243,8 +242,8 @@ else:
         try:
             should_replace_stream = original_stream.fileno() != std_fd
         except (AttributeError, OSError):
-            # Some streams lack fileno(); io.StringIO raises io.UnsupportedOperation,
-            # a subclass of OSError.
+            # Some streams lack fileno(). Others, such as io.StringIO, raise
+            # io.UnsupportedOperation, a subclass of OSError.
             should_replace_stream = True
 
         libc.fflush(c_stream)
@@ -252,8 +251,8 @@ else:
         with _redirect_fd(std_fd, to_file):
             active_stream = original_stream
             if should_replace_stream:
-                # Logging handlers can retain the stream and faulthandler
-                # retains its fd. Both must follow std_fd after restoration.
+                # Wrap the standard fd directly so logging handlers and
+                # faulthandler remain usable after the redirect exits.
                 active_stream = os.fdopen(
                     std_fd,
                     "w",
