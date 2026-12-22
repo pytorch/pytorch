@@ -11,7 +11,7 @@ on:
       - release/*
     tags:
       # Same ciflow as CUDA torchtitan.yml — applying ciflow/torchtitan runs both.
-      - ciflow/torchtitan/*
+      - ciflow/torchtitan-rocm/*
   workflow_dispatch:
 
 concurrency:
