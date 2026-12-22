@@ -2826,15 +2826,15 @@ def native_batch_norm_backward(
         else:
             grad_input = grad_out_cast * grad_scale
 
-        if input.device.type == "cpu":
-            grad_input = _cast_and_restride(
-                grad_input,
-                input_dtype,
-                _batch_norm_cpu_memory_format(input, grad_out=grad_out),
-            )
-
     grad_weight = dot_p * invstd if output_mask[1] else None
     grad_bias = grad_output_sum if output_mask[2] else None
+
+    if grad_input is not None and input.device.type == "cpu":
+        grad_input = _cast_and_restride(
+            grad_input,
+            input_dtype,
+            _batch_norm_cpu_memory_format(input, grad_out=grad_out),
+        )
 
     return (
         _maybe_cast(grad_input, input_dtype),

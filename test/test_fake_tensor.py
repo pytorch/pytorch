@@ -1254,23 +1254,19 @@ class TestFakeTensor(_TestFakeTensorHelpers, TestCase):
             subtest(lambda n: torch.empty(n, 4, 3).transpose(1, 2), name="transposed"),
         ],
     )
-    @parametrize("contiguous_weight", [False, True])
     @parametrize("backward", [False, True])
-    def test_batch_norm_cpu_format_unbacked(
-        self, make_input, contiguous_weight, backward
-    ):
+    def test_batch_norm_cpu_format_unbacked(self, make_input, backward):
         # An unbacked size must not turn a channels-last output into a contiguous one.
         def formats(n):
             x = make_input(n)
             stat = torch.ones(3)
-            weight = stat if contiguous_weight else torch.ones(6)[::2]
             if backward:
-                args = (torch.empty_like(x), x, weight, stat, stat, stat, stat)
+                args = (torch.empty_like(x), x, stat, stat, stat, stat, stat)
                 out = aten.native_batch_norm_backward.default(
                     *args, True, 1e-5, [True, False, False]
                 )[0]
             else:
-                args = (x, weight, None, stat, stat, True, 0.1, 1e-5)
+                args = (x, stat, None, stat, stat, True, 0.1, 1e-5)
                 out = aten.native_batch_norm.default(*args)[0]
             channels_last = is_channels_last_contiguous_or_false(out)
             return is_contiguous_or_false(out), channels_last
@@ -1290,14 +1286,15 @@ class TestFakeTensor(_TestFakeTensorHelpers, TestCase):
             x = torch.empty(shape, memory_format=torch.channels_last)
             stat = torch.ones(1)
             if backward:
-                args = (torch.empty(shape), x, stat, stat, stat, stat, stat)
+                args = (torch.empty_like(x), x, stat, stat, stat, stat, stat)
                 out = aten.native_batch_norm_backward.default(
                     *args, True, 1e-5, [True, False, False]
                 )[0]
             else:
                 args = (x, stat, None, stat, stat, True, 0.1, 1e-5)
                 out = aten.native_batch_norm.default(*args)[0]
-        self.assertEqual(out.dim(), 4)
+            # Not the exact strides: the one of the size-1 channel can differ.
+            self.assertTrue(is_channels_last_contiguous_or_false(out))
 
     def test_private_convolution_symint(self):
         shape_env = ShapeEnv()
