@@ -116,6 +116,7 @@ from torch._inductor.freezing_utils import has_frozen_params, is_frozen_param
 from torch._inductor.runtime.compile_tasks import _reload_python_module
 from torch._inductor.runtime.runtime_utils import cache_dir, default_cache_dir
 from torch._inductor.utils import (
+    _rocm_version_at_least,
     ALIGN_BYTES,
     clear_on_fresh_cache,
     determine_aoti_mmap_flags,
@@ -928,9 +929,8 @@ class FxGraphCachePickler(pickle.Pickler):
         """
         Custom reducer to pickle SymInts.
         """
-        # For hashing purposes, we only care about the name of the symbol and not the
-        # backed value. We evaluate guards stored with a cached graph to ensure a cached
-        # entity with SymInt args is safe to reuse.
+        # Hash the symbolic expression without its concrete hint. FxGraphHashDetails
+        # records strict input ranges separately. Guards are checked on lookup.
         return (_ident, (str(s),))
 
     def _reduce_symbool(self, s: torch.SymBool) -> tuple[Callable[[T], T], tuple[str]]:
@@ -1796,7 +1796,7 @@ class FxGraphHashDetails:
             device_types, lambda iface: iface.conv_allow_tf32()
         )
         # mm_allow_tf32 adds no hint guard for dims under a strict user min/max,
-        # and neither the key nor the replayed guards record those constraints.
+        # so the key must distinguish strict dimensions from unconstrained ones.
         # Without this, an entry compiled with a plain mark_dynamic would replay
         # its guard onto a constrained dim and raise ConstraintViolationError.
         shape_env = FxGraphCache._get_shape_env()
@@ -1804,6 +1804,13 @@ class FxGraphHashDetails:
             strict_syms := strict_constraint_symbols(shape_env)
         ):
             self.strict_constraint_symbols = sorted(str(s) for s in strict_syms)
+            # Two strict ranges can cover the same example size. Replaying a
+            # guard from [3, 10] at size 5 would narrow a later [3, 20] range.
+            # Only strict symbols can trigger a constraint violation here.
+            if not config.unsafe_skip_cache_dynamic_shape_guards:
+                self.strict_constraint_ranges = sorted(
+                    (str(s), str(shape_env.bound_sympy(s))) for s in strict_syms
+                )
 
         # compile-on-one-rank changes wrapper and kernel codegen (runtime device
         # resolution, DeviceProperties(index=None)) even for graphs that contain no
@@ -1896,7 +1903,6 @@ class FxGraphHashDetails:
         # Include hint overrides in the cache key because _reduce_symint
         # only hashes symbol names, not hint values.
         self.var_to_hint_override: dict[str, int] = {}
-        shape_env = FxGraphCache._get_shape_env()
         if shape_env is not None and shape_env.var_to_hint_override:
             self.var_to_hint_override = {
                 str(sym): val
@@ -3672,6 +3678,7 @@ end
                                 llvm_ir_path=asm_file,
                                 output_bundle_path=cubin_file,
                                 target_archs=None,
+                                kernel_name=kernel_name,
                             )
 
                             if not success:
@@ -5463,6 +5470,12 @@ class DLLWrapper:
                 return
         except Exception:
             # import machinery may already be torn down
+            return
+        # Before ROCm 10.3, rocprofiler-sdk keeps a pointer to the last HIP fat
+        # binary it saw and rereads it on every later code object load, so
+        # unloading a HIP library leaves it dangling and the next load can
+        # segfault (ROCm/rocm-systems#13668).
+        if torch.version.hip and not _rocm_version_at_least(10, 3):
             return
         if is_linux():
             syms = CDLL(None)

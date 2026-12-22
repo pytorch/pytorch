@@ -296,6 +296,32 @@ void ActivityTraceWrapper::save(const std::string& path) {
 #endif // USE_KINETO
 }
 
+void ActivityTraceWrapper::savePerfetto(const std::string& path) {
+#ifdef USE_KINETO
+  TORCH_CHECK(!saved_, "Trace is already saved.");
+  TORCH_CHECK(trace_ != nullptr, "Missing trace.");
+  TORCH_CHECK(
+      isKinetoPerfettoAvailable(),
+      "Saving a Perfetto trace requires Kineto built with Perfetto support");
+  trace_->save(path, libkineto::TraceFormat::Perfetto);
+  saved_ = true;
+#else
+  TORCH_CHECK(
+      false,
+      "Saving a Perfetto trace requires using torch.profiler with Kineto support (USE_KINETO=1)");
+#endif // USE_KINETO
+}
+
+// Keep out of line: KINETO_HAS_PERFETTO is a PUBLIC define on the `kineto`
+// target, visible to `torch_cpu` sources but not to `torch_python`.
+bool isKinetoPerfettoAvailable() {
+#if defined(USE_KINETO) && defined(KINETO_HAS_PERFETTO)
+  return true;
+#else
+  return false;
+#endif
+}
+
 ActivitySet supportedDeviceActivities() {
   using torch::autograd::profiler::ActivityType;
   ActivitySet activities;

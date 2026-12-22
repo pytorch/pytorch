@@ -655,6 +655,42 @@ class TestUnbackedSymints(InductorTestCase):
 
     @skipIf(not has_triton(), "requires triton", device_type=("cuda", "xpu"))
     @dynamo_config.patch({"capture_scalar_outputs": True})
+    def test_mm_backward_unbacked_stride(self, device):
+        def fn(x, y, n):
+            u0 = n.item()
+            return torch.mm(x.expand(4, u0).contiguous(), y.expand(u0, u0).contiguous())
+
+        x = torch.randn(4, 1, device=device, requires_grad=True)
+        y = torch.randn(1, 1, device=device, requires_grad=True)
+        n = torch.tensor(16, device=device)
+
+        expected = torch.autograd.grad(fn(x, y, n).sum(), (x, y))
+        compiled_fn = torch.compile(fn, fullgraph=True)
+        actual = torch.autograd.grad(compiled_fn(x, y, n).sum(), (x, y))
+        self.assertEqual(actual, expected)
+
+    @skipIf(not has_triton(), "requires triton", device_type=("cuda", "xpu"))
+    @dynamo_config.patch({"capture_scalar_outputs": True})
+    def test_grouped_mm_backward_unbacked_stride(self, device):
+        def fn(a, b, n):
+            u0 = n.item()
+            torch._check(u0 >= 16)
+            mat1 = a.expand(2, 16, u0).contiguous()[..., :16].transpose(-2, -1)
+            mat2 = b.expand(2, 16, u0).contiguous()[..., :16].transpose(-2, -1)
+            return torch._grouped_mm(mat1, mat2)
+
+        a = torch.randn(2, 16, 1, device=device, requires_grad=True)
+        b = torch.randn(2, 16, 1, device=device, requires_grad=True)
+        n = torch.tensor(32, device=device)
+        grad = torch.randn(2, 16, 16, device=device)
+
+        expected = torch.autograd.grad(fn(a, b, n), (a, b), grad)
+        compiled_fn = torch.compile(fn, fullgraph=True)
+        actual = torch.autograd.grad(compiled_fn(a, b, n), (a, b), grad)
+        self.assertEqual(actual, expected)
+
+    @skipIf(not has_triton(), "requires triton", device_type=("cuda", "xpu"))
+    @dynamo_config.patch({"capture_scalar_outputs": True})
     def test_to_int_with_unbacked_size(self, device):
         def fn(x):
             unbacked = x.item()
@@ -958,6 +994,26 @@ class TestUnbackedSymints(InductorTestCase):
             actual = compiled_fn(tensor_span)
             expected = fn(tensor_span)
             torch.testing.assert_close(actual, expected)
+
+    @dynamo_config.patch({"capture_scalar_outputs": True})
+    def test_slice_of_slice_with_unbacked_start(self, device):
+        # `rest[b - a:]` has start `b - a`, known to be >= 0 from the checks but
+        # not known to be <= rest's size, so slice resolves it to
+        # Min(b - a, rest's size). SliceView used to ask whether that Min is
+        # negative with a hard guard, which raised a data-dependent error.
+        def fn(x, n):
+            a, b, c = n.tolist()
+            torch._check(a >= 0)
+            torch._check(b >= a)
+            torch._check(c >= 0)
+            rest = x[a : a + c]
+            return rest[b - a :] * 2
+
+        x = torch.randn(64, 8, device=device)
+        compiled_fn = torch.compile(fn, fullgraph=True)
+        for counts in ([10, 20, 30], [0, 0, 64], [5, 60, 10], [3, 3, 0]):
+            n = torch.tensor(counts, device=device)
+            torch.testing.assert_close(compiled_fn(x, n), fn(x, n))
 
     @dynamo_config.patch({"capture_scalar_outputs": True})
     def test_slice_scatter_dynamic_end_invalid_src_size(self, device):
