@@ -38,7 +38,6 @@ from torch._subclasses.fake_tensor import is_python_fake_tensor_mode
 from torch.fx.experimental.symbolic_shapes import (
     compute_unbacked_bindings,
     GuardOnDataDependentSymNode,
-    statically_known_true,
 )
 from torch.fx.immutable_collections import immutable_dict, immutable_list
 from torch.fx.passes.reinplace import _is_view_op
@@ -706,24 +705,6 @@ def _is_control_deps_ordering_only_use(
     additional_deps = cast(tuple[torch.fx.Node, ...], user.args[0])
     pass_through = cast(tuple[torch.fx.Node, ...], user.args[2:])
     return view in additional_deps and view not in pass_through
-
-
-def _has_disjoint_strides(tensor: torch.Tensor) -> bool:
-    # Each stride must step past the span of all faster dimensions.
-    dims: list[tuple[int, int | torch.SymInt]] = []
-    for size, stride in zip(tensor.shape, tensor.stride()):
-        if statically_known_true(size <= 1):
-            continue
-        if not isinstance(stride, int):
-            return False
-        dims.append((stride, size))
-
-    span: int | torch.SymInt = 1
-    for stride, size in sorted(dims, key=operator.itemgetter(0)):
-        if not statically_known_true(stride >= span):
-            return False
-        span += (size - 1) * stride
-    return True
 
 
 # Note [foreach in-place reads of another target]
