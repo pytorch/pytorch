@@ -838,6 +838,40 @@ class TestScheduler(TestCase):
         snode.node = node
         return snode
 
+    def test_fused_scheduler_node_prefers_template_group_over_prologue(self):
+        from torch._inductor.scheduler import FusedSchedulerNode
+
+        dev = torch.device("cuda", 0)
+        prologue = self._mock_base_snode("op0", device=dev)
+        prologue.group = (dev, (131072, 1))
+        prologue.read_writes = Mock(reads=OrderedSet(), writes=OrderedSet())
+        prologue.unmet_dependencies = OrderedSet()
+        prologue.ancestors = OrderedSet()
+        prologue.min_order = 0
+        prologue.max_order = 0
+        prologue.node = Mock(origins=OrderedSet())
+
+        template = self._mock_base_snode("op1", device=dev)
+        template.is_template.return_value = True
+        template.group = (dev, (196608, 1))
+        template.read_writes = Mock(reads=OrderedSet(), writes=OrderedSet())
+        template.unmet_dependencies = OrderedSet()
+        template.ancestors = OrderedSet()
+        template.min_order = 1
+        template.max_order = 1
+        template.node = Mock(origins=OrderedSet())
+
+        scheduler = Mock()
+        with patch("torch._inductor.scheduler.init_group_node"):
+            fused = FusedSchedulerNode(scheduler, [prologue, template])
+            self.assertEqual(fused.group, template.group)
+
+            reduction = self._mock_base_snode("op2", device=dev)
+            reduction.is_reduction.return_value = True
+            reduction.group = (dev, (512, 384))
+            fused_red = FusedSchedulerNode(scheduler, [prologue, template, reduction])
+            self.assertEqual(fused_red.group, reduction.group)
+
     @skipIf(not HAS_GPU, "candidate_tilings is used by the GPU scheduling backends")
     @inductor_config.patch({"triton.coalesce_tiling_analysis": False})
     def test_candidate_tilings_cache_cleared_after_codegen(self):
