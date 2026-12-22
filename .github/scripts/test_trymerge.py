@@ -22,7 +22,7 @@ from dataclasses import replace
 from hashlib import sha256
 from http.client import IncompleteRead, RemoteDisconnected
 from io import BytesIO, StringIO
-from itertools import pairwise
+from itertools import pairwise, repeat
 from types import MethodType
 from typing import Any, TYPE_CHECKING
 from unittest import main, mock, TestCase
@@ -5647,7 +5647,12 @@ class TestFetchUrlRetry(TestCase):
         mock_sleep.reset_mock()
         response = mock.MagicMock()
         response.__enter__.return_value.read.return_value = b'{"sha": "abc"}'
-        mock_urlopen.side_effect = [err, response]
+        failure: Any = err
+        if isinstance(err, (IncompleteRead, TimeoutError)):
+            # Raised while the response is read, not by urlopen
+            failure = mock.MagicMock()
+            failure.__enter__.return_value.read.side_effect = err
+        mock_urlopen.side_effect = [failure, response]
         if retried:
             request()
             self.assertEqual(mock_urlopen.call_count, 2)
@@ -5663,7 +5668,7 @@ class TestFetchUrlRetry(TestCase):
 
         mock_urlopen.reset_mock()
         mock_sleep.reset_mock()
-        mock_urlopen.side_effect = err
+        mock_urlopen.side_effect = repeat(failure)
         with self.assertRaises(type(err)):
             request()
         delays = list(GH_RETRY_DELAYS_SECONDS) if retried else []

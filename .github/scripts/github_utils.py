@@ -295,8 +295,8 @@ def _gh_post_comment(
     if dry_run:
         print(comment)
         return []
-    # Sending it again can post the comment twice, which is better than failing the
-    # merge or leaving its outcome unreported.
+    # Sending it again can post the comment more than once, which is better than
+    # failing the merge or leaving its outcome unreported.
     return cast(
         list[dict[str, Any]],
         gh_fetch_url(
