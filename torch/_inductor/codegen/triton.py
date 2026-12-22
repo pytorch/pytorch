@@ -202,8 +202,10 @@ TRITON_MAX_TENSOR_DESCRIPTOR_DIMS = 5
 
 # Largest XBLOCK the default CUDA heuristics (heuristics/triton_codegen/) pick for
 # each kernel kind, when outer dims have size hints >= 2. `TritonKernel._max_xblock`
-# never caps XBLOCK below these values, so default configs are never dropped.
+# never caps XBLOCK below these values.
 CUDA_HEURISTIC_MAX_XBLOCK = {
+    # The cap can drop the extra XBLOCK=2048 config of sm_100 and sm_103. Dropping the
+    # xmask saves more on kernels with many loads (14 loads on GB300: 331 -> 258 us).
     "pointwise_1d": 1024,
     # y hint 2: the 64x64 config grows XBLOCK to 2048.
     "pointwise_2d": 2048,
@@ -211,9 +213,9 @@ CUDA_HEURISTIC_MAX_XBLOCK = {
     "looped_reduction": 512,
     # Looped reductions with a y tree (config.triton.tile_reductions).
     "tiled_looped_reduction": 1024,
-    "persistent_reduction": 128,
-    # rnumel < 4 or unknown: the tiny config uses XBLOCK = 2 * (256 // rnumel).
-    "persistent_reduction_small_rnumel": 512,
+    "persistent_reduction": 1024,
+    # rnumel < 4 or unknown: a config keeps XBLOCK * rnumel near 4096.
+    "persistent_reduction_small_rnumel": 4096,
 }
 
 

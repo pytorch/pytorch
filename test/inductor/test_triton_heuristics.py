@@ -5644,19 +5644,18 @@ class TestPerKernelMaxXblock(TestCase):
 
         pointwise = PointwiseHeuristic()
         reduction = ReductionHeuristic()
-        triton_meta = {
-            "device": DeviceProperties(
-                type="cuda",
-                index=0,
-                multi_processor_count=132,
-                cc=90,
-                major=9,
-                regs_per_multiprocessor=65536,
-                max_threads_per_multi_processor=2048,
-                max_threads_per_block=1024,
-                warp_size=32,
-            )
-        }
+        sm90 = DeviceProperties(
+            type="cuda",
+            index=0,
+            multi_processor_count=132,
+            cc=90,
+            major=9,
+            regs_per_multiprocessor=65536,
+            max_threads_per_multi_processor=2048,
+            max_threads_per_block=1024,
+            warp_size=32,
+        )
+        sm103 = sm90._replace(cc=103, major=10)
         observed_max_xblock = dict.fromkeys(CUDA_HEURISTIC_MAX_XBLOCK, 0)
 
         def record(kind, configs):
@@ -5669,8 +5668,14 @@ class TestPerKernelMaxXblock(TestCase):
             ReductionHint.OUTER_TINY,
             ReductionHint.DEFAULT,
         )
-        for max_autotune in (False, True):
-            for x in (1 << 10, 1 << 16, 1 << 24):
+        for device, max_autotune in (
+            (sm90, False),
+            (sm90, True),
+            (sm103, False),
+            (sm103, True),
+        ):
+            triton_meta = {"device": device}
+            for x in (1 << 10, 1 << 12, 1 << 16, 1 << 24):
                 pointwise_meta = {"max_autotune_pointwise": max_autotune}
                 for kind, size_hints in (
                     ("pointwise_1d", {"x": x}),
@@ -5686,7 +5691,7 @@ class TestPerKernelMaxXblock(TestCase):
                     )
                     record(kind, configs)
 
-                for rnumel in (1, 2, 16, 4096):
+                for rnumel in (1, 2, 4, 16, 4096):
                     for reduction_hint in reduction_hints:
                         meta = {
                             "reduction_hint": reduction_hint,
