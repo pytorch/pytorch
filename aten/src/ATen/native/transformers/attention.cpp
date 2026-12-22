@@ -1036,6 +1036,26 @@ std::tuple<Tensor, Tensor> _scaled_dot_product_attention_math(
     return std::make_tuple(at::matmul(attn, value_expanded).to(origin_dtype), attn.to(origin_dtype));
 }
 
+// The CPU flash attention kernels support grouped-query attention by mapping
+// each query head j to key/value head j / (num_head / kv_num_head), so the
+// number of query heads must be a positive multiple of the number of key/value
+// heads (otherwise the kernels divide by zero or index out of bounds).
+static void check_flash_attention_cpu_num_heads(
+    const Tensor& query,
+    const Tensor& key,
+    const Tensor& value) {
+  TORCH_CHECK(query.dim() == 4 && key.dim() == 4 && value.dim() == 4,
+    "scaled_dot_product_attention_flash_attention: Accept only 4 dims inputs shape of {B, H, T, K}");
+  const int64_t num_head = query.size(1);
+  const int64_t kv_num_head = key.size(1);
+  TORCH_CHECK(key.size(1) == value.size(1),
+    "scaled_dot_product_attention_flash_attention: Key and value must have the same number of heads, but got ",
+    key.size(1), " key heads and ", value.size(1), " value heads");
+  TORCH_CHECK(kv_num_head > 0 && num_head % kv_num_head == 0,
+    "scaled_dot_product_attention_flash_attention: The number of query heads (", num_head,
+    ") must be a multiple of the number of key/value heads (", kv_num_head, ")");
+}
+
 std::tuple<at::Tensor, at::Tensor>
 _scaled_dot_product_flash_attention_cpu(
     const Tensor& query,
@@ -1052,8 +1072,7 @@ _scaled_dot_product_flash_attention_cpu(
 
   TORCH_CHECK(c10::isFloatingType(dtype),
     "scaled_dot_product_attention_flash_attention: Expected data type in FP32, FP64, BF16, FP16, but got ", dtype, " instead.");
-  TORCH_CHECK(query.dim() == 4 && key.dim() == 4 && value.dim() == 4,
-    "scaled_dot_product_attention_flash_attention: Accept only 4 dims inputs shape of {B, H, T, K}");
+  check_flash_attention_cpu_num_heads(query, key, value);
   TORCH_CHECK(dropout_p == 0.0,
     "scaled_dot_product_attention_flash_attention: Currently do not support dropout > 0");
   TORCH_CHECK((query.size(3) == value.size(3)) && (key.size(3) == value.size(3)),
@@ -1095,6 +1114,7 @@ _scaled_dot_product_flash_attention_cpu_backward(
   if (!grad_out.defined()) {
     return std::make_tuple(Tensor{}, Tensor{}, Tensor{});
   }
+  check_flash_attention_cpu_num_heads(query, key, value);
   auto grad_out_t = grad_out.transpose(1, 2);
   auto q_t = query.transpose(1, 2);
   auto k_t = key.transpose(1, 2);
