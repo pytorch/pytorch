@@ -110,6 +110,11 @@ if IS_WINDOWS:  # libc is None on macOS; all of the below is Windows-only
                   (e.g. at ``import torch`` time), set up the redirect *before*
                   importing torch/ROCm to capture all output.
 
+        .. warning:: On Windows the temporary Python stream uses the
+                     destination file descriptor, which closes on exit.
+                     Reconfigure logging handlers and ``faulthandler`` that
+                     captured this stream or descriptor before reusing them.
+
         Directory of ``to_file`` is assumed to exist. The destination file is
         overwritten if it already exists.
         """
