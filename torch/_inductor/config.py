@@ -1333,6 +1333,11 @@ force_pointwise_cat = False
 # a ConcatKernel. Also turns on the cast sink into such cats (cat_convert_sink)
 # and the horizontal fusion of ConcatKernel slice writers.
 cat_concat_when_realized = True
+# Before fusion, rewrite a ConcatKernel whose slice writers are all standalone
+# pointwise copies (no reduction/template producer to fuse into) and which has a
+# fusable reader into one full-range pointwise cat buffer, so the reader can fuse
+# with it instead of re-reading the concat buffer.
+concat_merge_standalone_slices = True
 
 # Lower a cat input that is all of an already-laid-out computed buffer through
 # ConcatKernel, so its copy can fuse into the producer instead of being re-read

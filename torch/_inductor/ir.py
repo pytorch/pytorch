@@ -7857,6 +7857,8 @@ class ConcatKernel(NopKernel):
     storage for the upstream data.
     """
 
+    concat_dim: int = 0
+
     @classmethod
     def create(cls, inputs: Sequence[IRNode], dim: int) -> StorageBox:
         """
@@ -7949,6 +7951,7 @@ class ConcatKernel(NopKernel):
             ),
             inputs=[],
         )
+        concat_kernel.concat_dim = dim
         kernel = StorageBox(concat_kernel)
         # An input computed straight into the concat storage would leak any
         # in-place mutation of that input into the concat result, and any

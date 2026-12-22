@@ -559,6 +559,8 @@ class FxirTestCase(InductorTestCase):
         num_allocs = self._count_ops(gm, torch.empty_strided)
         self.assertEqual(num_allocs, 1)
 
+    # Keep the ConcatKernel, whose slices are ReinterpretViews.
+    @config.patch(concat_merge_standalone_slices=False)
     def test_cat_reinterpret_view(self):
         """
         Test torch.cat using ReinterpretView.
