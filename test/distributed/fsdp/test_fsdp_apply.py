@@ -37,10 +37,6 @@ if TEST_WITH_DEV_DBG_ASAN:
 class TestApply(FSDPTestContinuous):
     hw_classification = HardwareClassification.ACCELERATOR
 
-    # FSDP v1 has reference cycles that prevent GC from freeing model tensors,
-    # causing false positives in the CUDA memory leak checker.
-    _do_cuda_memory_leak_check = False
-
     @property
     def world_size(self):
         if torch.accelerator.is_available():
