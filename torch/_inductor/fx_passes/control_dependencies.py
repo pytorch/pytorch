@@ -8,14 +8,18 @@ operations (e.g., collective_start -> mm -> wait), this pass wraps operations
 with control_deps to make dependencies explicit.
 """
 
+import inspect
 from operator import attrgetter
 from typing import cast
 
 import torch.fx as fx
+import torch.fx.traceback as fx_traceback
 import torch.utils._pytree as pytree
 from torch._C import DispatchKey
 from torch._higher_order_ops.utils import (
     _maybe_run_with_interpreter,
+    check_input_alias_and_mutation_return_outputs,
+    materialize_as_graph,
     reenter_make_fx,
     register_fake,
 )
@@ -36,6 +40,10 @@ class ControlDeps(HigherOrderOperator):
     - subgraph: GraphModule or callable containing the operation(s) to execute
     - *args, **kwargs: arguments forwarded to the subgraph; proxy retracing
       flattens their leaves into positional HOP operands
+    - grad-requiring tensors used by the subgraph must be passed explicitly
+      through *args or **kwargs
+    - dispatch modes without a registered control_deps rule must handle the HOP
+      or raise
 
     Semantics:
     - All tensors in additional_deps are computed before the subgraph executes.
@@ -79,6 +87,28 @@ from torch.fx.node import has_side_effect
 has_side_effect(control_deps)
 
 
+def _run_subgraph(subgraph, *args, **kwargs):
+    if not kwargs:
+        return _maybe_run_with_interpreter(subgraph)(*args)
+    if not isinstance(subgraph, fx.GraphModule):
+        return subgraph(*args, **kwargs)
+    with fx_traceback.preserve_node_meta():
+        return fx.Interpreter(subgraph).run(
+            *_ordered_subgraph_inputs(subgraph, args, kwargs)
+        )
+
+
+def _ordered_subgraph_inputs(subgraph, args, kwargs):
+    if not kwargs or not isinstance(subgraph, fx.GraphModule):
+        return tuple(pytree.tree_leaves(args))
+    bound = inspect.signature(subgraph.forward).bind(*args, **kwargs)
+    bound.apply_defaults()
+    placeholders = [
+        node.target for node in subgraph.graph.nodes if node.op == "placeholder"
+    ]
+    return tuple(bound.arguments[name] for name in placeholders)
+
+
 # Register fake implementation for tracing
 @register_fake(control_deps)
 def _(additional_deps, subgraph, *args, **kwargs):
@@ -108,15 +138,61 @@ def control_deps_functionalize(ctx, additional_deps, subgraph, *args, **kwargs):
     unwrapped_additional_deps = ctx.unwrap_tensors(additional_deps)
     unwrapped_args = ctx.unwrap_tensors(args)
     unwrapped_kwargs = ctx.unwrap_tensors(kwargs)
+
+    if isinstance(subgraph, fx.GraphModule):
+        subgraph_gm = subgraph
+    else:
+        args_spec = pytree.tree_structure(unwrapped_args)
+
+        def bound_subgraph(*flat_args):
+            return subgraph(
+                *pytree.tree_unflatten(flat_args, args_spec), **unwrapped_kwargs
+            )
+
+        subgraph_gm = materialize_as_graph(bound_subgraph, unwrapped_args)
+
+    _, inp_out_alias_map, out_out_alias_map, mutated_inputs, _ = (
+        check_input_alias_and_mutation_return_outputs(subgraph_gm)
+    )
+    mutated_inputs = tuple(dict.fromkeys(mutated_inputs))
+
+    def run_subgraph(*subgraph_args, **subgraph_kwargs):
+        out = _run_subgraph(subgraph, *subgraph_args, **subgraph_kwargs)
+        if not mutated_inputs:
+            return out
+        inputs = _ordered_subgraph_inputs(subgraph, subgraph_args, subgraph_kwargs)
+        return (out, *(inputs[idx] for idx in mutated_inputs))
+
+    functionalized_subgraph = ctx.functionalize(run_subgraph)
     with ctx.redispatch_to_next():
-        functionalized_subgraph = ctx.functionalize(subgraph)
-        out = control_deps(
+        result = control_deps(
             unwrapped_additional_deps,
             functionalized_subgraph,
             *unwrapped_args,
             **unwrapped_kwargs,
         )
-    return ctx.wrap_tensors(out)
+
+    input_leaves = _ordered_subgraph_inputs(subgraph, args, kwargs)
+    if mutated_inputs:
+        out, *updated_inputs = result
+        for input_idx, updated_input in zip(
+            mutated_inputs, updated_inputs, strict=True
+        ):
+            input_tensor = input_leaves[input_idx]
+            ctx.replace(input_tensor, updated_input)
+            ctx.commit_update(input_tensor)
+            ctx.sync(input_tensor)
+    else:
+        out = result
+
+    wrapped_out = ctx.wrap_tensors(out)
+
+    flat_out, out_spec = pytree.tree_flatten(wrapped_out)
+    for input_idx, output_idx in inp_out_alias_map.items():
+        flat_out[output_idx] = input_leaves[input_idx]
+    for output_idx, alias_idx in out_out_alias_map.items():
+        flat_out[output_idx] = flat_out[alias_idx]
+    return pytree.tree_unflatten(flat_out, out_spec)
 
 
 # Needed when a pass retraces a graph that already contains control_deps, e.g.
@@ -132,10 +208,7 @@ def control_deps_proxy(proxy_mode, additional_deps, subgraph, *args, **kwargs):
     def call_subgraph(*flat):
         nonlocal out
         a, kw = pytree.tree_unflatten(flat, spec)
-        if kw:
-            out = subgraph(*a, **kw)
-        else:
-            out = _maybe_run_with_interpreter(subgraph)(*a)
+        out = _run_subgraph(subgraph, *a, **kw)
         return out
 
     # The subgraph holds post-grad ops chosen by earlier passes (e.g. fallback
@@ -147,6 +220,10 @@ def control_deps_proxy(proxy_mode, additional_deps, subgraph, *args, **kwargs):
     )
     qualname = proxy_mode.tracer.get_fresh_qualname("subgraph")
     proxy_mode.tracer.root.register_module(qualname, traced_graph)
+    for leaf in flat_args_kwargs:
+        if isinstance(leaf, fx.GraphModule):
+            arg_qualname = proxy_mode.tracer.get_fresh_qualname("subgraph_arg")
+            proxy_mode.tracer.root.register_module(arg_qualname, leaf)
 
     node_args = (tuple(additional_deps), traced_graph, *flat_args_kwargs)
     proxy_args = pytree.tree_map(proxy_mode.tracer.unwrap_proxy, node_args)
@@ -157,6 +234,30 @@ def control_deps_proxy(proxy_mode, additional_deps, subgraph, *args, **kwargs):
     # None outputs keep no proxy, so the node survives DCE but cannot carry an
     # ordering edge to a later control_deps through its None value.
     return track_tensor_tree(out, out_proxy, constant=None, tracer=proxy_mode.tracer)
+
+
+def _run_subgraph_under_mode(mode, additional_deps, subgraph, *args, **kwargs):
+    with mode:
+        return subgraph(*args, **kwargs)
+
+
+def _register_mode_handlers():
+    from torch._higher_order_ops.utils import redirect_to_mode
+    from torch._subclasses.fake_utils import CrossRefFakeMode
+    from torch.utils._debug_mode import DebugMode
+    from torch.utils.checkpoint import (
+        _CachedTorchDispatchMode,
+        _CachingTorchDispatchMode,
+    )
+    from torch.utils.flop_counter import _FlopCounterMode
+
+    redirect_to_mode(control_deps, _CachingTorchDispatchMode)
+    redirect_to_mode(control_deps, _CachedTorchDispatchMode)
+    for mode in (CrossRefFakeMode, DebugMode, _FlopCounterMode):
+        control_deps.py_impl(mode)(_run_subgraph_under_mode)
+
+
+_register_mode_handlers()
 
 
 def get_subgraph_name(gm: fx.GraphModule, name):

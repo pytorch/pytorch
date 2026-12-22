@@ -830,6 +830,7 @@ def user_defined_triton_kernel_transitive_closure(
                     and (
                         symbol.__name__ == "triton"
                         or symbol.__name__.startswith("triton.")
+                        or symbol.__name__ == "math"
                     )
                 ):
                     # Module objects have __name__ but not __module__, so they

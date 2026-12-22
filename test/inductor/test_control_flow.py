@@ -2899,6 +2899,33 @@ instantiate_parametrized_tests(MapTests)
 instantiate_parametrized_tests(SwitchTests)
 
 
+def _compile_with_captured_graphs(fn):
+    from torch._inductor.compile_fx import compile_fx, compile_fx_inner
+
+    captured_gms = []
+
+    def inner_compile(gm, example_inputs, *args, **kwargs):
+        captured_gms.append(gm)
+        return compile_fx_inner(gm, example_inputs, *args, **kwargs)
+
+    def backend(gm, example_inputs):
+        return compile_fx(gm, example_inputs, inner_compile=inner_compile)
+
+    return torch.compile(fn, fullgraph=True, backend=backend), captured_gms
+
+
+def _has_control_deps_in_while_body(gm):
+    from torch._inductor.fx_passes.control_dependencies import control_deps
+
+    for node in gm.graph.find_nodes(
+        op="call_function", target=torch.ops.higher_order.while_loop
+    ):
+        body = getattr(gm, node.args[1].target)
+        if body.graph.find_nodes(op="call_function", target=control_deps):
+            return True
+    return False
+
+
 class ControlDepsRandomOrderingTests(TestCase):
     hw_classification = HardwareClassification.ACCELERATOR
 
@@ -2913,11 +2940,12 @@ class ControlDepsRandomOrderingTests(TestCase):
 
         init = torch.randn(2, 4, device=device)
         xs = torch.randn(5, 2, 4, device=device)
-        compiled = torch.compile(fn, fullgraph=True)
+        compiled, captured_gms = _compile_with_captured_graphs(fn)
         torch.manual_seed(42)
         expected = fn(init, xs)
         torch.manual_seed(42)
         self.assertEqual(compiled(init, xs), expected)
+        self.assertTrue(any(_has_control_deps_in_while_body(gm) for gm in captured_gms))
 
     @torch._inductor.config.patch(fallback_random=True)
     def test_map_fallback_random_control_deps(self, device):
@@ -2928,11 +2956,12 @@ class ControlDepsRandomOrderingTests(TestCase):
             return torch._higher_order_ops.map(body, xs)
 
         xs = torch.randn(5, 2, 4, device=device)
-        compiled = torch.compile(fn, fullgraph=True)
+        compiled, captured_gms = _compile_with_captured_graphs(fn)
         torch.manual_seed(42)
         expected = fn(xs)
         torch.manual_seed(42)
         self.assertEqual(compiled(xs), expected)
+        self.assertTrue(any(_has_control_deps_in_while_body(gm) for gm in captured_gms))
 
 
 instantiate_device_type_tests(ControlDepsRandomOrderingTests, globals())
