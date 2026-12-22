@@ -17,6 +17,8 @@ namespace py = pybind11;
 
 PYBIND11_MODULE(_nccl_ep, m) {
   using namespace c10d::nccl_ep;
+  // Keep the GIL around handle calls so dispatch cannot observe a Python
+  // routing update in progress. Group creation operates on a new group.
   using ReleaseGil = py::call_guard<py::gil_scoped_release>;
 
 #ifdef NCCL_EP_JIT_HOME
@@ -65,8 +67,7 @@ PYBIND11_MODULE(_nccl_ep, m) {
       &nccl_ep_update_handle,
       py::arg("handle").none(false),
       py::arg("topk_idx"),
-      py::arg("recv_expert_counter") = py::none(),
-      ReleaseGil());
+      py::arg("recv_expert_counter") = py::none());
 
   m.def(
       "_nccl_ep_dispatch",
@@ -111,8 +112,7 @@ PYBIND11_MODULE(_nccl_ep, m) {
       py::arg("out_tokens"),
       py::arg("out_scales"),
       py::arg("out_topk_weights"),
-      py::arg("out_topk_idx"),
-      ReleaseGil());
+      py::arg("out_topk_idx"));
 
   m.def(
       "_nccl_ep_dispatch_backward_quantized",
@@ -121,16 +121,14 @@ PYBIND11_MODULE(_nccl_ep, m) {
       py::arg("grad_tokens"),
       py::arg("scales"),
       py::arg("out_tokens"),
-      py::arg("out_scales"),
-      ReleaseGil());
+      py::arg("out_scales"));
 
   m.def(
       "_nccl_ep_combine_quantized",
       &nccl_ep_combine_quantized,
       py::arg("handle").none(false),
       py::arg("expert_tokens"),
-      py::arg("out_tokens"),
-      ReleaseGil());
+      py::arg("out_tokens"));
 
   m.def(
       "_nccl_ep_combine_backward_quantized",
@@ -139,6 +137,5 @@ PYBIND11_MODULE(_nccl_ep, m) {
       py::arg("grad_tokens"),
       py::arg("grad_topk_weights"),
       py::arg("out_tokens"),
-      py::arg("out_topk_weights"),
-      ReleaseGil());
+      py::arg("out_topk_weights"));
 }

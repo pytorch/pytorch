@@ -25,6 +25,7 @@ struct NcclEpGroup : c10::intrusive_ptr_target {
   void* group{nullptr}; // ncclEpGroup_t, opaque to avoid including nccl_ep.h
   std::string group_name;
   int64_t num_local_experts{0};
+  int64_t world_size{0};
   int64_t max_dispatch_tokens_per_rank{0};
   int64_t max_recv_tokens_per_rank{0};
   int64_t max_token_bytes{0};
@@ -80,6 +81,8 @@ TORCH_API c10::intrusive_ptr<NcclEpGroup> nccl_ep_create_group(
     int64_t max_token_bytes,
     NcclEpHtFlow ht_flow = NcclEpHtFlow::Auto);
 
+// Expert-major alignment is measured in receive rows. The reported expert
+// counts include padded rows.
 TORCH_API c10::intrusive_ptr<NcclEpHandle> nccl_ep_create_handle(
     const c10::intrusive_ptr<NcclEpGroup>& group,
     const at::Tensor& topk_idx,
@@ -87,6 +90,10 @@ TORCH_API c10::intrusive_ptr<NcclEpHandle> nccl_ep_create_handle(
     NcclEpLayout layout,
     int64_t alignment = 1);
 
+// Every rank updates in the same collective order using the original top-k
+// shape and device. Native callers serialize conflicting host accesses and
+// order operations across CUDA streams. A backend failure invalidates the
+// handle.
 TORCH_API void nccl_ep_update_handle(
     const c10::intrusive_ptr<NcclEpHandle>& handle,
     const at::Tensor& topk_idx,
