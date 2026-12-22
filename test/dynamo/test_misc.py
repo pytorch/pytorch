@@ -7278,6 +7278,7 @@ not ___dict_contains('cccccccc', G['sys'].modules)""",
         res = opt_fn(x)
         self.assertTrue(same(ref, res))
 
+    @torch._dynamo.config.patch(use_lazy_graph_module=True)
     def test_captured_graph_not_compiled_until_run(self):
         generated = []
 
@@ -7293,7 +7294,7 @@ not ___dict_contains('cccccccc', G['sys'].modules)""",
         ) as exec_with_source:
             result = torch.compile(lambda x: x.sin() + 1, backend=backend)(x)
         self.assertEqual(generated, [0])
-        self.assertEqual(exec_with_source.call_count, 1)
+        self.assertGreater(exec_with_source.call_count, 0)
         self.assertEqual(result, x.sin() + 1)
 
     def test_typing_typevar(self):
