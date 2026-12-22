@@ -45,9 +45,14 @@ class RedirectsTest(TestCase):
     def setUp(self):
         super().setUp()
         self.test_dir = tempfile.mkdtemp(prefix=f"{self.__class__.__name__}_")
+        self.addCleanup(shutil.rmtree, self.test_dir)
 
-    def tearDown(self):
-        shutil.rmtree(self.test_dir)
+        # Keep failure reports visible even if redirect() fails to restore
+        # stdout or stderr. Cleanups run in reverse registration order.
+        for fd in (1, 2):
+            saved_fd = os.dup(fd)
+            self.addCleanup(os.close, saved_fd)
+            self.addCleanup(os.dup2, saved_fd, fd, inheritable=os.get_inheritable(fd))
 
     def test_redirect_invalid_std(self):
         with self.assertRaises(ValueError):
