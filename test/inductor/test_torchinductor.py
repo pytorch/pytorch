@@ -10452,6 +10452,17 @@ def forward(self, arg0_1: "Sym(s77)", arg1_1: "Sym(s27)", arg2_1: "Sym(s53)", ar
     @skip_if_device(
         lambda device: device == "cpu", "cat always uses ConcatKernel on CPU"
     )
+    @config.patch(max_pointwise_cat_inputs=0)
+    def test_concat_narrow_groups_no_pointwise_cat(self):
+        # max_pointwise_cat_inputs=0 means every slice is copied by ConcatKernel.
+        def fn(*xs):
+            return torch.stack([(x.sin() * x.cos()).exp() for x in xs], -1)
+
+        self.common(fn, [torch.randn(4096) for _ in range(4)])
+
+    @skip_if_device(
+        lambda device: device == "cpu", "cat always uses ConcatKernel on CPU"
+    )
     def test_concat_dynamic_width_not_narrow(self):
         # A symbolic width with a large hint must not be treated as a narrow slice.
         def fn(x, y):
