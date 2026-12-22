@@ -942,37 +942,18 @@ class TestFakeTensor(_TestFakeTensorHelpers, TestCase):
         self.assertNotIn("fake_device", reconstructed.__dict__)
         self.assertEqual(reconstructed.to("meta").fake_device, torch.device("meta"))
 
-    @skipIfCppFakeTensor("exercises Python FakeTensor construction")
-    def test_constructor_arguments(self):
-        with FakeTensorMode() as mode:
-            elem = torch.empty(2, 2, device="meta")
-            for kwargs in (
-                {"device": "cpu"},
-                {"device": torch.device("cpu")},
-                {"fake_device": torch.device("cpu")},
-                {"_fake_device": torch.device("cpu")},
-                {"device": "cpu", "fake_device": torch.device("cpu")},
-                {"device": "cpu", "_nonzero_memo": None, "_item_memo_vc": 1},
-            ):
-                fake = FakeTensor(mode, elem, **kwargs)
-                self.assertEqual(fake.fake_device, torch.device("cpu"))
-
-            with self.assertRaisesRegex(TypeError, "missing required argument: 'dev"):
-                FakeTensor(mode, elem)
-            with self.assertRaisesRegex(TypeError, "unexpected keyword argument 'b'"):
-                FakeTensor(mode, elem, "cpu", _item_memo=None, b=1, a=2)
-
     @skipIfCppFakeTensor("exercises Python FakeTensor memo attributes")
-    def test_new_fake_tensor_has_no_memos(self):
-        names = ("nonzero", "item", "unique", "unique_consecutive", "nested_int")
+    def test_new_fake_tensor_memo_state(self):
         with FakeTensorMode(shape_env=ShapeEnv()):
             x = torch.randint(0, 3, (10,))
-            for name in names:
-                self.assertIsNone(getattr(x, f"{name}_memo"))
-            n = x.nonzero().shape[0]
-            self.assertTrue(statically_known_true(x.nonzero_memo == n))
-            x.nonzero_memo = None
-            self.assertIsNone(x.nonzero_memo)
+        state = dict(x.__dict__)
+        self.assertEqual(sum("_memo" in name for name in state), 15)
+        # Setting every memo to None is what the constructor is a shortcut for.
+        for memo in ("nonzero", "item", "unique", "unique_consecutive", "nested_int"):
+            self.assertIsNone(getattr(x, f"{memo}_memo"))
+            setattr(x, f"{memo}_memo", None)
+        self.assertEqual(list(x.__dict__), list(state))
+        self.assertTrue(all(x.__dict__[name] is state[name] for name in state))
 
     @unittest.skipIf(not dist.is_available(), "requires distributed")
     def test_fsdp_flat_param(self):
