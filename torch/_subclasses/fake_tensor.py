@@ -1944,7 +1944,8 @@ class SymNumberMemoDescriptor:
     def __get__(
         self, obj: FakeTensor, objtype: type[FakeTensor] | None = None
     ) -> torch.SymInt | torch.SymFloat | None:
-        if (r := getattr(obj, self._memo(obj))) is None:
+        # A FakeTensor starts out without any memo attributes.
+        if (r := getattr(obj, self._memo(obj), None)) is None:
             return None
 
         # Version counter based tracking isn't 100% sound but it's close
@@ -2101,6 +2102,35 @@ class FakeTensor(Tensor, metaclass=_FakeTensorMeta):
         return _pin_device_index(device)
 
     @staticmethod
+    def _resolve_device_args(
+        device: torch.device | str | None,
+        fake_device: torch.device | str | None,
+        _fake_device: torch.device | str | None,
+    ) -> torch.device:
+        specified_devices = [
+            (name, FakeTensor._normalize_fake_device(torch.device(value)))
+            for name, value in (
+                ("device", device),
+                ("fake_device", fake_device),
+                ("_fake_device", _fake_device),
+            )
+            if value is not None
+        ]
+        if specified_devices:
+            first_name, resolved_device = specified_devices[0]
+            for name, candidate_device in specified_devices[1:]:
+                if resolved_device != candidate_device:
+                    raise ValueError(
+                        "FakeTensor.__new__() got conflicting device values: "
+                        f"{first_name}={resolved_device}, {name}={candidate_device}"
+                    )
+            return resolved_device
+        raise TypeError(
+            "FakeTensor.__new__() missing required argument: "
+            "'device' (or 'fake_device')"
+        )
+
+    @staticmethod
     def __new__(
         cls,
         fake_mode_or_elem: FakeTensorMode | Tensor | None = None,
@@ -2118,11 +2148,9 @@ class FakeTensor(Tensor, metaclass=_FakeTensorMeta):
         _is_param: bool = False,
         **state: Unpack[_FakeTensorConstructorIgnoredState],
     ) -> Self:
-        state_dict = cast(dict[str, object], state)
-        for attr_name in _FAKE_TENSOR_CONSTRUCTOR_IGNORED_STATE_ATTRS:
-            state_dict.pop(attr_name, None)
-        if state_dict:
-            unexpected = next(iter(state_dict))
+        ignored = _FAKE_TENSOR_CONSTRUCTOR_IGNORED_STATE_ATTRS
+        if not state.keys() <= ignored:
+            unexpected = next(name for name in state if name not in ignored)
             raise TypeError(
                 "FakeTensor.__new__() got an unexpected keyword argument "
                 f"{unexpected!r}"
@@ -2155,29 +2183,14 @@ class FakeTensor(Tensor, metaclass=_FakeTensorMeta):
         if elem is None:
             raise TypeError("FakeTensor.__new__() missing required argument: 'elem'")
 
-        specified_devices = [
-            (name, FakeTensor._normalize_fake_device(torch.device(value)))
-            for name, value in (
-                ("device", device),
-                ("fake_device", fake_device),
-                ("_fake_device", _fake_device),
-            )
-            if value is not None
-        ]
-        if specified_devices:
-            first_name, resolved_device = specified_devices[0]
-            for name, candidate_device in specified_devices[1:]:
-                if resolved_device != candidate_device:
-                    raise ValueError(
-                        "FakeTensor.__new__() got conflicting device values: "
-                        f"{first_name}={resolved_device}, {name}={candidate_device}"
-                    )
-            device = resolved_device
+        if (
+            fake_device is None
+            and _fake_device is None
+            and type(device) is torch.device
+        ):
+            device = FakeTensor._normalize_fake_device(device)
         else:
-            raise TypeError(
-                "FakeTensor.__new__() missing required argument: "
-                "'device' (or 'fake_device')"
-            )
+            device = FakeTensor._resolve_device_args(device, fake_device, _fake_device)
 
         if isinstance(fake_mode, CppFakeTensorMode):
             # Legacy FakeTensor(mode, ...) under a C++ mode: return a C++ fake.
@@ -2221,7 +2234,7 @@ class FakeTensor(Tensor, metaclass=_FakeTensorMeta):
                 raise AssertionError(
                     "device.type must not be 'meta' when allow_meta is False"
                 )
-        self.fake_device = device
+        self._fake_device = device
         self.fake_mode = fake_mode
         self.constant = constant
         self.pytype = pytype
@@ -2229,11 +2242,6 @@ class FakeTensor(Tensor, metaclass=_FakeTensorMeta):
         if is_python_fake_tensor(real_tensor):
             raise AssertionError("real_tensor must not be a FakeTensor")
         self.real_tensor = real_tensor
-        self.nonzero_memo = None
-        self.item_memo = None
-        self.unique_memo = None
-        self.unique_consecutive_memo = None
-        self.nested_int_memo = None
 
         if _is_param:
             self._is_param = _is_param
