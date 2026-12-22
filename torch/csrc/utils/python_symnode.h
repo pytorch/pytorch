@@ -18,19 +18,11 @@ namespace detail {
 inline bool is_symnode_instance(py::handle obj, py::handle cls) {
   if (PyType_CheckExact(cls.ptr())) {
     auto* target = reinterpret_cast<PyTypeObject*>(cls.ptr());
-    auto* type = Py_TYPE(obj.ptr());
-    if (type == target) {
+    if (Py_IS_TYPE(obj.ptr(), target)) {
       return true;
     }
-    // Heap types like Tensor can skip the list. These exact builtins cannot
-    // inherit from a heap type or override __class__. Do not reject all
-    // static types: weakref proxies forward __class__ to the referent.
-    if (!PyType_HasFeature(type, Py_TPFLAGS_HEAPTYPE) &&
-        PyType_HasFeature(target, Py_TPFLAGS_HEAPTYPE) &&
-        (type == &PyLong_Type || type == &PyFloat_Type ||
-         type == &PyBool_Type || type == &PyComplex_Type ||
-         type == &PySlice_Type || type == &PyTuple_Type ||
-         type == &PyList_Type || obj.is_none() || obj.ptr() == Py_Ellipsis)) {
+    if (is_common_builtin(obj.ptr()) &&
+        PyType_HasFeature(target, Py_TPFLAGS_HEAPTYPE)) {
       return false;
     }
   }

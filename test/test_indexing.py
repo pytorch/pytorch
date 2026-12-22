@@ -80,6 +80,28 @@ class TestIndexing(TestCase):
         with self.assertRaises(IndexError):
             a.index_copy_(1, idx, c)
 
+    def test_basic_indexing_uses_sym_sizes(self):
+        class Wrapper(torch.Tensor):
+            @classmethod
+            def __torch_dispatch__(cls, func, types, args=(), kwargs=None):
+                if func == torch.ops.aten.sym_size.default:
+                    return (2, 3)
+                if func == torch.ops.aten.dim.default:
+                    return 2
+                if func == torch.ops.aten.select.int:
+                    return torch.empty(2, 3).select(args[1], args[2])
+                return NotImplemented
+
+        x = torch.Tensor._make_wrapper_subclass(
+            Wrapper, (4, 5), dispatch_sizes_strides_policy="sizes"
+        )
+        self.assertEqual(x[0].shape, (3,))
+        self.assertEqual(x[:, 0].shape, (2,))
+        with self.assertRaisesRegex(IndexError, "dimension 0 with size 2"):
+            x[2]
+        with self.assertRaisesRegex(IndexError, "dimension 1 with size 3"):
+            x[:, 3]
+
     def test_index_no_defined_indices_meta(self):
         # The meta implementation lives in meta_index_Tensor and must
         # agree with eager aten::index on all-undefined indices and on
@@ -926,6 +948,13 @@ class TestIndexingDevice(TestCase):
         self.assertEqual(v[::3].tolist(), [0, 3, 6, 9])
         self.assertEqual(v[::11].tolist(), [0])
         self.assertEqual(v[1:6:2].tolist(), [1, 3, 5])
+
+    def test_full_slice_leaf_assignment(self, device):
+        x = torch.ones(2, 3, device=device, requires_grad=True)
+        with self.assertRaisesRegex(RuntimeError, "^a leaf Variable"):
+            x[:, :] = 1.0
+        with self.assertRaisesRegex(RuntimeError, "^a view of a leaf Variable"):
+            x[:, 0] = 1.0
 
     def test_step_assignment(self, device):
         v = torch.zeros(4, 4, device=device)

@@ -15,6 +15,7 @@ import tempfile
 import threading
 import typing
 import unittest
+import weakref
 from functools import partial, wraps
 from pathlib import Path
 from types import SimpleNamespace
@@ -8016,6 +8017,18 @@ Please use `add.register_fake` to add an fake impl.""",
         result = torch.vmap(f)(x, y)
         self.assertTrue(called)
         self.assertEqual(result, x + y)
+
+    @parametrize("use_proxy", [False, True])
+    def test_any_requires_grad_preserves_class_lookup(self, use_proxy):
+        class BrokenList(list):
+            @property
+            def __class__(self):
+                raise ValueError("class lookup")
+
+        obj = BrokenList()
+        arg = weakref.proxy(obj) if use_proxy else obj
+        with self.assertRaisesRegex(ValueError, "class lookup"):
+            torch._C._any_requires_grad(arg)
 
     @skipIfTorchDynamo("Skip due to sys.refcount")
     def test_any_requires_grad(self):

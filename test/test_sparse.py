@@ -1722,6 +1722,10 @@ class TestSparse(TestSparseBase):
             for i in range(sizes[d]):
                 test_shape(1, 10, sizes, d, i)
 
+    def test_select_with_full_slice(self, device):
+        x = torch.sparse_coo_tensor([[0, 1], [1, 0]], [2.0, 3.0], (2, 2), device=device)
+        self.assertEqual(x[:, 0].to_dense(), x.to_dense().select(1, 0))
+
     @dtypes(*integral_types())
     def test_select_no_type_promotion(self, device, dtype):
         # see https://github.com/pytorch/pytorch/issues/82150
@@ -4808,6 +4812,10 @@ class TestSparseMaskedReductions(TestCase):
 class TestSparseMeta(TestCase):
     hw_classification = HardwareClassification.GENERIC
     exact_dtype = True
+
+    def test_csr_select_with_full_slice(self):
+        x = torch.empty((2, 3, 4), device='meta', layout=torch.sparse_csr)
+        self.assertEqual(x[0, :].shape, (3, 4))
 
     def _test_meta_sparse_coo(self, dtype):
         r = torch.empty(4, 4, layout=torch.sparse_coo, device='meta', dtype=dtype)
