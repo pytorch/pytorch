@@ -3992,31 +3992,23 @@ class TestReductionsCpuOnly(TestCase):
     hw_classification = HardwareClassification.CPU
 
     @dtypes(torch.float16, torch.bfloat16)
-    @parametrize("threads", [1, 4])
-    def test_prod_low_precision_accumulation(self, device, dtype, threads):
-        previous = torch.get_num_threads()
-        try:
-            torch.set_num_threads(threads)
-            value = 1 + torch.finfo(dtype).eps
-            n = 1000 if dtype == torch.bfloat16 else 4096
-            x = torch.full((n, 129), value, device=device, dtype=dtype)
-            expected = x.double().prod(0).to(dtype)
-            for view in (x, x[:, :1].expand_as(x), x.T.contiguous().T):
-                self.assertEqual(view.prod(0), expected, atol=0, rtol=0)
+    def test_prod_low_precision_accumulation(self, device, dtype):
+        # 3**8 fits exactly in float32. Rounding 3**7 before the final
+        # multiply changes the result in both float16 and bfloat16.
+        # Use an odd width for vectorized columns and a scalar tail.
+        x = torch.full((8, 129), 3, device=device, dtype=dtype)
+        x[-1, 1::2] = -3
+        for view in (x, x[:, :1].expand_as(x), x[:, ::2], x.T.contiguous().T):
+            expected = view.float().prod(0).to(dtype)
+            self.assertEqual(view.prod(0), expected, atol=0, rtol=0)
 
-            # Distinguish batches, vector halves, complete tiles and tails.
-            y = torch.ones((2, 65, 549), device=device, dtype=dtype)
-            y[:, 0] = torch.arange(549, device=device) % 127 + 1
-            y[1, -1] = -1
-            for view in (y, y[:, :, ::2], y[:, :, :257]):
-                self.assertEqual(view.prod(1), view.double().prod(1).to(dtype), atol=0, rtol=0)
-
-            # Narrowing per-thread partial products changes the result.
-            z = torch.ones((4, 32768), device=device, dtype=dtype)
-            z[:, :7 if dtype == torch.bfloat16 else 19] = value
-            self.assertEqual(z.prod(), z.double().prod().to(dtype), atol=0, rtol=0)
-        finally:
-            torch.set_num_threads(previous)
+        # Above the parallel grain size, the first seven factors and the
+        # last can land in different chunks. The result must not depend
+        # on how the work is split.
+        z = torch.ones(1 << 16, device=device, dtype=dtype)
+        z[:7] = 3
+        z[-1] = 3
+        self.assertEqual(z.prod(), z.float().prod().to(dtype), atol=0, rtol=0)
 
     # The CPU kernel scans a non-innermost dim of a contiguous tensor row by
     # row; each column must still add up exactly as in a last-dim scan.
