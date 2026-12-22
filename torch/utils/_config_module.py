@@ -1358,22 +1358,26 @@ class ConfigModule(ModuleType):
                 revert()
 
         """
-        config = self._config
+        # A function compiled with torch.compile(dynamic=...) applies and reverts
+        # its patch on every call, so do the lookups once here.
+        overrides = [(k, self._config[k].user_override, v) for k, v in changes.items()]
+        hash_dirty_var = self._hash_dirty_var
+        mark_get_dict_dirty = self._mark_get_dict_dirty
 
         def change() -> Callable[[], None]:
-            prior = {k: config[k].user_override.get() for k in changes}
-            for k, v in changes.items():
+            prior = [override.get() for _, override, _ in overrides]
+            for k, override, v in overrides:
                 if k == "_custom_ops_profile":
                     self._enable_cpp_fake_custom_op_profiles(v)
-                config[k].user_override.set(v)
-                self._hash_dirty_var.set(True)
-                self._mark_get_dict_dirty(k)
+                override.set(v)
+                mark_get_dict_dirty(k)
+            hash_dirty_var.set(True)
 
             def revert() -> None:
-                for k, v in prior.items():
-                    config[k].user_override.set(v)
-                    self._hash_dirty_var.set(True)
-                    self._mark_get_dict_dirty(k)
+                for (k, override, _), v in zip(overrides, prior):
+                    override.set(v)
+                    mark_get_dict_dirty(k)
+                hash_dirty_var.set(True)
 
             return revert
 
