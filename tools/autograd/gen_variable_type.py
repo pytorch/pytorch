@@ -69,6 +69,7 @@ from torchgen.context import (
 )
 from torchgen.model import (
     Argument,
+    BaseTy,
     BaseType,
     ListType,
     NativeFunction,
@@ -1828,12 +1829,14 @@ def emit_body(
 
     def emit_history() -> str:
         fn = "rebase" if modifies_arguments(f) and view_info is None else "set"
-        output_names = [r.name for r in differentiable_outputs]
-        # TODO: flatten allocates a std::vector, which could be expensive
-        outs = CodeTemplate("flatten_tensor_args( ${outs} )").substitute(
-            outs=output_names if not is_inplace_foreach else "self"
-        )
         if not is_inplace_foreach:
+            outputs = differentiable_outputs
+            if len(outputs) == 1 and outputs[0].type == BaseType(BaseTy.Tensor):
+                # Use the Tensor overload instead of allocating a one-element vector.
+                outs = outputs[0].name
+            else:
+                names = ", ".join(r.name for r in outputs)
+                outs = f"flatten_tensor_args( {names} )"
             if fn == "rebase":
                 return REBASE_HISTORY.substitute(differentiable_outputs=outs)
             return SET_HISTORY.substitute(fn=fn, differentiable_outputs=outs)
@@ -1845,8 +1848,8 @@ def emit_body(
                 capture = "_rebased_fns[i] = "
             return decl + LOOP_OVER_VECTOR_OF_GRAD_FNS.substitute(
                 preamble=(
-                    f"auto differentiable_outputs = {outs};\n"
-                    f"TORCH_INTERNAL_ASSERT(differentiable_outputs.size() == grad_fns.size());"
+                    "auto differentiable_outputs = flatten_tensor_args( self );\n"
+                    "TORCH_INTERNAL_ASSERT(differentiable_outputs.size() == grad_fns.size());"
                 ),
                 statements=f"{capture}{fn}_history(differentiable_outputs[i], grad_fns[i]);",
             )
