@@ -2163,7 +2163,7 @@ class {test_classname}(torch.nn.Module):
 
 
 class TestNormalizeOperators(JitTestCase):
-    hw_classification = HardwareClassification.CPU
+    hw_classification = HardwareClassification.ACCELERATOR
     setUp = preserves_device_selection(JitTestCase.setUp)
 
     @ops(op_db, allowed_dtypes=(torch.float,))
@@ -2523,7 +2523,7 @@ if TEST_Z3:
 
 
 instantiate_parametrized_tests(TestFXExperimental)
-instantiate_device_type_tests(TestNormalizeOperators, globals(), only_for="cpu")
+instantiate_device_type_tests(TestNormalizeOperators, globals(), allow_xpu=True)
 
 if __name__ == "__main__":
     run_tests()
