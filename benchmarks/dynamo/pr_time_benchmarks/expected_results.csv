@@ -58,15 +58,15 @@ aotdispatcher_inference_subclass_cpu,compile_time_instruction_count,4252000000,0
 
 
 
-aotdispatcher_partitioner_cpu,compile_time_instruction_count,6072000000,0.1
+aotdispatcher_partitioner_cpu,compile_time_instruction_count,5751000000,0.1
 
 
 
-aotdispatcher_partitioner_cpu2,compile_time_instruction_count,1417000000,0.1
+aotdispatcher_partitioner_cpu2,compile_time_instruction_count,1331000000,0.1
 
 
 
-aotdispatcher_training_nosubclass_cpu,compile_time_instruction_count,2436000000,0.1
+aotdispatcher_training_nosubclass_cpu,compile_time_instruction_count,2380000000,0.1
 
 
 
