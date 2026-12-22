@@ -8802,6 +8802,7 @@ if HAS_CUDA_AND_TRITON or HAS_XPU_AND_TRITON:
         def _test_cudagraphs_aot_eager_compat_equal(self, device):
             if self.device_type == "xpu":
                 self.skipTest("XPUGraph needs an updated RNG implementation")
+
             def gn(x, y):
                 # Graphsafe RNG functionalization gives each recomputed RNG op its own state.
                 for _ in range(9):
