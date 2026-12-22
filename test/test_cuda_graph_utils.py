@@ -1759,8 +1759,10 @@ class TestGetGraphData(TestCase):
     def test_edges_empty_fanout_and_edge_data(self):
         from cuda.bindings import driver, runtime
 
-        from torch.cuda._graph_annotations import _get_graph_nodes
-        from torch.cuda.graphs import _DEPENDENT_NODE_PROBE
+        from torch.cuda._graph_annotations import (
+            _DEPENDENT_NODE_PROBE,
+            _get_graph_nodes,
+        )
 
         # Empty graph (0 nodes, 0 edges).
         empty = torch.cuda.CUDAGraph(keep_graph=True)
