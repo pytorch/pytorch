@@ -218,6 +218,7 @@ c10::intrusive_ptr<NcclEpGroup> nccl_ep_create_group(
     result->group = ep_group;
     result->group_name = pg->getGroupName();
     result->num_local_experts = num_local_experts;
+    result->world_size = world_size;
     result->max_dispatch_tokens_per_rank = max_dispatch_tokens_per_rank;
     result->max_recv_tokens_per_rank = max_recv_tokens_per_rank;
     result->max_token_bytes = max_token_bytes;
@@ -247,6 +248,25 @@ c10::intrusive_ptr<NcclEpHandle> nccl_ep_create_handle(
         "expert alignment must be a positive power of two that fits in a signed int");
     TORCH_CHECK_VALUE(layout == NcclEpLayout::ExpertMajor || alignment == 1,
         "expert alignment is only supported for expert_major routing");
+    if (alignment > 1) {
+        constexpr int64_t kMaxSlots = std::numeric_limits<int>::max();
+        const int64_t padding_per_expert = alignment - 1;
+        // The SDK can add the worst-case padding to its signed receive budget.
+        // Check by division before multiplying the number of experts by padding.
+        TORCH_CHECK_VALUE(
+            group->num_local_experts <=
+                (kMaxSlots - group->max_recv_tokens_per_rank) / padding_per_expert,
+            "expert alignment may overflow the NCCL EP receive-slot count");
+        const int64_t unpadded_limit =
+            kMaxSlots - group->num_local_experts * padding_per_expert;
+        const int64_t top_k = topk_idx.size(1);
+        // The scan sums padded counts before it compares them with the receive
+        // budget. Bound incoming assignments even if routing exceeds that budget.
+        TORCH_CHECK_VALUE(
+            top_k > 0 && group->max_dispatch_tokens_per_rank <=
+                unpadded_limit / group->world_size / top_k,
+            "expert alignment may overflow the NCCL EP routing-slot count");
+    }
     c10::cuda::CUDAGuard guard(group->device);
     TORCH_CHECK_VALUE(
         topk_idx.is_cuda() && topk_idx.get_device() == group->device,
