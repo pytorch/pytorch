@@ -1,6 +1,7 @@
 #define TORCH_ASSERT_ONLY_METHOD_OPERATORS
 #include <ATen/native/layer_norm.h>
 
+#include <algorithm>
 #include <cmath>
 #include <tuple>
 
@@ -197,39 +198,43 @@ void LayerNormKernelImpl(
 
 // Keeps the per-thread dgamma/dbeta partial sums in opmath_t. Rounding them to
 // a reduced floating type after every row loses most of the sum.
-template <typename T, typename Op>
+// Computes acc[j] = op(acc[j], in[j]...) for one or two inputs.
+template <typename T, typename Op, typename... In>
 void accumulate_row(
     opmath_type<T>* acc,
-    const T* dy,
-    const T* x,
     int64_t N,
-    const Op& op) {
+    const Op& op,
+    const In*... in) {
+  static_assert(sizeof...(In) == 1 || sizeof...(In) == 2);
   if constexpr (is_reduced_floating_point_v<T>) {
-    using bVec = vec::Vectorized<T>;
     using fVec = vec::Vectorized<float>;
+    constexpr int64_t kVecSize = vec::Vectorized<T>::size();
     int64_t d = 0;
-    for (; d < N - (N % bVec::size()); d += bVec::size()) {
-      auto [dy_fvec0, dy_fvec1] = convert_to_float<T>(bVec::loadu(dy + d));
-      auto [x_fvec0, x_fvec1] = convert_to_float<T>(bVec::loadu(x + d));
-      op(fVec::loadu(acc + d), dy_fvec0, x_fvec0).store(acc + d);
-      op(fVec::loadu(acc + d + fVec::size()), dy_fvec1, x_fvec1)
-          .store(acc + d + fVec::size());
+    for (; d < N - (N % kVecSize); d += kVecSize) {
+      auto update = [&](const auto&... x) {
+        op(fVec::loadu(acc + d), std::get<0>(x)...).store(acc + d);
+        op(fVec::loadu(acc + d + fVec::size()), std::get<1>(x)...)
+            .store(acc + d + fVec::size());
+      };
+      update(load2f(in + d)...);
     }
     const int64_t rem = N - d;
     if (rem > 0) {
-      auto [dy_fvec0, dy_fvec1] = convert_to_float<T>(bVec::loadu(dy + d, rem));
-      auto [x_fvec0, x_fvec1] = convert_to_float<T>(bVec::loadu(x + d, rem));
-      if (rem > fVec::size()) {
-        const int64_t rem1 = rem - fVec::size();
-        op(fVec::loadu(acc + d), dy_fvec0, x_fvec0).store(acc + d);
-        op(fVec::loadu(acc + d + fVec::size(), rem1), dy_fvec1, x_fvec1)
-            .store(acc + d + fVec::size(), rem1);
-      } else {
-        op(fVec::loadu(acc + d, rem), dy_fvec0, x_fvec0).store(acc + d, rem);
-      }
+      const int64_t rem0 = std::min<int64_t>(rem, fVec::size());
+      const int64_t rem1 = rem - rem0;
+      auto update = [&](const auto&... x) {
+        op(fVec::loadu(acc + d, rem0), std::get<0>(x)...).store(acc + d, rem0);
+        if (rem1 > 0) {
+          op(fVec::loadu(acc + d + rem0, rem1), std::get<1>(x)...)
+              .store(acc + d + rem0, rem1);
+        }
+      };
+      update(load2f(in + d, rem)...);
     }
+  } else if constexpr (sizeof...(In) == 1) {
+    vec::map2<T>(op, acc, acc, in..., N);
   } else {
-    vec::map3<T>(op, acc, acc, dy, x, N);
+    vec::map3<T>(op, acc, acc, in..., N);
   }
 }
 
@@ -270,12 +275,12 @@ void layer_norm_backward_frame(
     // }
     accumulate_row<T>(
         dgamma_buffer_ptr,
-        dY_ptr,
-        X_ptr,
         N,
         [a, b](Vec dgamma, Vec dy, Vec x) {
           return dgamma + dy * (Vec(a) * x + Vec(b));
-        });
+        },
+        dY_ptr,
+        X_ptr);
   }
   if (!dbeta_null) {
     // Scalar math:
@@ -283,9 +288,10 @@ void layer_norm_backward_frame(
     //   dbeta_data[j] += dY_ptr[j];
     // }
     accumulate_row<T>(
-        dbeta_buffer_ptr, dY_ptr, dY_ptr, N, [](Vec dbeta, Vec dy, Vec) {
-          return dbeta + dy;
-        });
+        dbeta_buffer_ptr,
+        N,
+        [](Vec dbeta, Vec dy) { return dbeta + dy; },
+        dY_ptr);
   }
   if (!dX_null) {
     T* dX_ptr = dX_data + i * N;
@@ -383,12 +389,12 @@ void layer_norm_backward_frame(
     // }
     accumulate_row<T>(
         dgamma_buffer_ptr,
-        dY_ptr,
-        X_ptr,
         N,
         [a, b](fVec dgamma, fVec dy, fVec x) {
           return dgamma + dy * (fVec(a) * x + fVec(b));
-        });
+        },
+        dY_ptr,
+        X_ptr);
   }
   if (!dbeta_null) {
     // Scalar math:
@@ -396,9 +402,10 @@ void layer_norm_backward_frame(
     //   dbeta_data[j] += dY_ptr[j];
     // }
     accumulate_row<T>(
-        dbeta_buffer_ptr, dY_ptr, dY_ptr, N, [](fVec dbeta, fVec dy, fVec) {
-          return dbeta + dy;
-        });
+        dbeta_buffer_ptr,
+        N,
+        [](fVec dbeta, fVec dy) { return dbeta + dy; },
+        dY_ptr);
   }
   if (!dX_null) {
     T* dX_ptr = dX_data + i * N;
