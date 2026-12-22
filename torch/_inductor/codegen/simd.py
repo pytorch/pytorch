@@ -5418,6 +5418,16 @@ class SIMDScheduling(BaseScheduling):
             log.debug("dual_index_dtype_kernels: single kernel for %s", skipped_for)
         return skipped_for is None
 
+    def _dual_index_dtype_conditions(
+        self, kernel_features: SIMDKernelFeatures
+    ) -> list[sympy.Expr] | None:
+        """kernel_features.int32_index_conditions() when dual_index_dtype_kernels
+        applies to this graph's kernels, else None. When it is not empty, the kernel
+        is built as an int32 and an int64 version."""
+        if not self._should_build_int32_and_int64():
+            return None
+        return kernel_features.int32_index_conditions()
+
     def codegen_node_schedule(self, kernel_features: SIMDKernelFeatures):
         """
         Generate code for one fused scheduler node. kernel_features holds its
@@ -5447,9 +5457,7 @@ class SIMDScheduling(BaseScheduling):
         final_kernel: SIMDKernel | MultiKernelBase
         # Empty or None conditions: select_index_dtype picks int32 or int64 without a
         # guard, so a single kernel suffices.
-        if self._should_build_int32_and_int64() and (
-            int32_conditions := kernel_features.int32_index_conditions()
-        ):
+        if int32_conditions := self._dual_index_dtype_conditions(kernel_features):
             int64_hints = _int64_kernel_hint_overrides(int32_conditions)
             build = functools.partial(
                 self._create_node_schedule_kernel, kernel_features
@@ -7606,6 +7614,9 @@ class SIMDScheduling(BaseScheduling):
         hint_override: int | None = None,
         coalesce_analysis: CoalesceVarAnalysis | None = None,
     ):
+        """The code of a kernel for nodes, generated to benchmark it
+        (benchmark_kernel) or to print it, not to launch it. hint_override, if set,
+        is the hint of every dynamic size."""
         if not any(n.is_template() for n in nodes):
             features = self._kernel_features_from_nodes(nodes, coalesce_analysis)
             if (
@@ -7628,6 +7639,31 @@ class SIMDScheduling(BaseScheduling):
             kernel_kwargs: dict[str, Any] = {}
             if features.indexing_node_schedule is not features.node_schedule:
                 kernel_kwargs["override_cooperative_reduction"] = False
+            if int32_conditions := self._dual_index_dtype_conditions(features):
+                # This kernel is benchmarked, and its time decides which fusions are
+                # kept, or its code is printed for debugging; the graph does not launch
+                # it. Choosing its index dtype from the sizes would install the guard
+                # that a backed size fits in int32, which dual_index_dtype_kernels
+                # avoids. Build, without a guard, the version that the benchmark's
+                # inputs launch: they are sized by the optimization hints.
+                sizevars = V.graph.sizevars
+                hints = {
+                    symbol: sizevars.optimization_hint_with_override(
+                        symbol, hint_override
+                    )
+                    for condition in int32_conditions
+                    for symbol in condition.free_symbols
+                }
+                fits = all(
+                    condition.xreplace(hints) is sympy.true
+                    for condition in int32_conditions
+                )
+                kernel_kwargs["override_index_dtype"] = (
+                    torch.int32 if fits else torch.int64
+                )
+            if hint_override is not None:
+                # The benchmark's inputs use it too.
+                kernel_kwargs["hint_override"] = hint_override
             self.kernel_type.apply_feature_required_overrides(features, kernel_kwargs)
             apply_grid_split_kernel_kwargs(features, kernel_kwargs)
             kernel = self.kernel_type(
