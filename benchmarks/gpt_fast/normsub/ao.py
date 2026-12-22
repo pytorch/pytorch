@@ -8,7 +8,7 @@ import torch
 from torch import nn, Tensor
 from torch.nn import functional as F
 
-from .core import _fit, _norm_weights, _transfer, NormSubConfig
+from .core import _fit, _norm_weights, _storage_keys, _transfer, NormSubConfig
 
 
 class _Int4InputGrad(torch.autograd.Function):
@@ -47,8 +47,11 @@ class _Int4CalibrationLinear(nn.Module):
         return _Int4InputGrad.apply(x, self.weight, self.bias, self.matrix)
 
 
-def _select(model, filter_fn, group_size):
+def _select(model, teacher, filter_fn, group_size):
+    if group_size < 1:
+        raise ValueError("Weight group size must be positive")
     layers = {}
+    teacher_modules = {id(module) for module in teacher.modules()}
     for name, layer in model.named_modules():
         if not isinstance(layer, nn.Linear):
             continue
@@ -56,17 +59,20 @@ def _select(model, filter_fn, group_size):
             continue
         if type(layer) is not nn.Linear or type(layer.weight) is not nn.Parameter:
             raise TypeError(f"Expected an unpacked nn.Linear at {name}")
+        if id(layer) in teacher_modules:
+            raise ValueError(f"Shared linear at {name}; use independent models")
         if layer.in_features % group_size:
             raise ValueError(f"{name}: input size must be divisible by {group_size}")
         layers[name] = layer
     if not layers:
         raise ValueError("No linear layers selected")
     uses = Counter(
-        p.untyped_storage().data_ptr()
+        key
         for _, p in model.named_parameters(remove_duplicate=False)
+        for key in _storage_keys(p)
     )
     for name, layer in layers.items():
-        if uses[layer.weight.untyped_storage().data_ptr()] > 1:
+        if any(uses[key] > 1 for key in _storage_keys(layer.weight)):
             raise ValueError(
                 f"Shared weight at {name}; exclude tied layers via filter_fn"
             )
@@ -82,31 +88,31 @@ def calibrate_(
     norm_types: tuple[type[nn.Module], ...] = (nn.LayerNorm, nn.RMSNorm),
     filter_fn: Callable[[nn.Module, str], bool] | None = None,
 ) -> nn.Module:
-    """Pack an FP model and calibrate its normalization weights in place.
+    """Quantize an FP model and calibrate its normalization weights in place.
 
-    Supports TorchAO INT8 and INT4 weight-only configs on ordinary linear
+    Supports TorchAO INT8, INT4 and Intx weight-only configs on ordinary linear
     layers. Both models must be independent, in eval mode and return [B,T,V]
     logits on unpadded tokens. The teacher supplies targets, never PTQ weights.
     filter_fn(linear, qualified_name) selects layers to pack. No change is
     committed to model until all calibration steps have succeeded.
     """
-    from torchao.quantization import (
-        Int4WeightOnlyConfig,
-        Int8WeightOnlyConfig,
-        quantize_,
-    )
+    from torchao import quantization as ao
 
     if torch.is_inference_mode_enabled():
         raise RuntimeError("Run calibration outside torch.inference_mode()")
     if model is teacher or model.training or teacher.training:
         raise ValueError("Use independent student and teacher models in eval mode")
     backend = config.quant_config
-    if not isinstance(backend, (Int4WeightOnlyConfig, Int8WeightOnlyConfig)):
+    if isinstance(backend, getattr(ao, "IntxWeightOnlyConfig", ())):
+        group_size = getattr(backend.granularity, "group_size", 1)
+    elif isinstance(backend, (ao.Int4WeightOnlyConfig, ao.Int8WeightOnlyConfig)):
+        group_size = getattr(backend, "group_size", None) or 1
+    else:
         raise TypeError(
-            "quant_config must be a TorchAO INT4 or INT8 weight-only config"
+            "quant_config must be a TorchAO INT4, INT8 or Intx weight-only config"
         )
-    int4 = isinstance(backend, Int4WeightOnlyConfig)
-    layers = _select(model, filter_fn, getattr(backend, "group_size", None) or 1)
+    int4 = isinstance(backend, ao.Int4WeightOnlyConfig)
+    layers = _select(model, teacher, filter_fn, group_size)
     if int4 and hasattr(backend, "int4_packing_format"):
         if any(layer.weight.device.type == "cpu" for layer in layers.values()):
             raise ValueError(
@@ -123,7 +129,7 @@ def calibrate_(
         candidate = deepcopy(model, frozen.copy())
         if scales is not None:
             _transfer(candidate, scales, norm_types, teacher)
-        quantize_(candidate, backend, filter_fn=lambda mod, name: name in layers)
+        ao.quantize_(candidate, backend, filter_fn=lambda mod, name: name in layers)
         if scales is not None:
             current = _norm_weights(candidate, norm_types)
             if current.keys() != scales.keys() or any(

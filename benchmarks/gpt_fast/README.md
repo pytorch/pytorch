@@ -14,17 +14,22 @@ checkpoint or downloads are required for the random two-layer smoke test.
 ```bash
 python benchmark_normsub.py --backend ao-int8 --mode full --steps 4 --bf16 --save int8.pt
 python benchmark_normsub.py --backend ao-int4 --mode full --steps 4 --bf16 --save int4.pt
+python benchmark_normsub.py --backend ao-int3 --mode full --steps 4 --bf16 --save int3.pt
 ```
 
-`--save` requires a new path. The benchmark reloads the packed state dict
+`--save` requires a new path. The benchmark reloads the quantized state dict
 without another quantization and checks exact logits on the first held-out
 row. Random inputs check mechanics only, not model quality.
 
 | Environment | Weight-only path |
 | --- | --- |
 | PyTorch 2.6 CPU + TorchAO 0.9 | INT8 and INT4 with `Int4CPULayout` |
-| PyTorch 2.11 CPU + TorchAO 0.17 | INT8 v2. No CPU INT4 layout in this build. |
+| PyTorch 2.11 CPU + TorchAO 0.17 | INT8 v2 and groupwise INT3. No CPU INT4 layout in this build. |
 | CUDA | Add `--device cuda --bf16`. INT4 targets a compatible NVIDIA GPU (SM80+). Not validated here. |
+
+The INT3 example uses TorchAO's `IntxWeightOnlyConfig` v2. Codes in
+`[-4, 3]` are stored in INT8 tensors in the tested build. This tests the
+3-bit quantization levels, not compact 3-bit storage or native INT3 kernels.
 
 No automatic precision or device fallback. Use a supported group size that
 divides every selected linear input width (default 32 in the benchmark).
@@ -71,6 +76,18 @@ calibrate_(student, cfg, calibration_data=batches, teacher=teacher)
 torch.save(student.state_dict(), "student.pt")
 ```
 
+For groupwise INT3, replace the `quant_config` value above with `int3`:
+
+```python
+from torchao.quantization import IntxWeightOnlyConfig
+from torchao.quantization.granularity import PerGroup
+
+int3 = IntxWeightOnlyConfig(
+    weight_dtype=torch.int3, granularity=PerGroup(128), version=2
+)
+```
+
+Use a group size that divides the input width of every selected layer.
 For INT4, use the layout appropriate for the installed backend. For example,
 with the CPU 0.9 build, use `Int4WeightOnlyConfig(group_size=32,
 layout=Int4CPULayout())` from `torchao.quantization` and `torchao.dtypes`,

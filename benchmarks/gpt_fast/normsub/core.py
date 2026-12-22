@@ -9,6 +9,7 @@ from typing import Literal
 import torch
 from torch import nn, Tensor
 from torch.nn import functional as F
+from torch.utils._python_dispatch import is_traceable_wrapper_subclass
 
 
 @dataclass(frozen=True)
@@ -108,24 +109,37 @@ def _fit(
     return {name: p.detach().to(weights[name]) for name, p in master.items()}
 
 
+def _storage_keys(tensor):
+    # A wrapper may have no storage of its own. Its scales or codes can still
+    # alias a normalization weight, so check every component, including views.
+    if is_traceable_wrapper_subclass(tensor):
+        names, _ = tensor.__tensor_flatten__()
+        for name in names:
+            yield from _storage_keys(getattr(tensor, name))
+    else:
+        storage = tensor.untyped_storage()
+        yield storage.device, storage.data_ptr()
+
+
 @torch.no_grad()
 def _transfer(model, values, norm_types, teacher):
     weights = _norm_weights(model, norm_types)
     if weights.keys() != values.keys():
         raise ValueError("Normalization weight names differ between models")
     # A PTQ state_dict may still reference the original floating point tensors.
-    protected = {p.untyped_storage().data_ptr() for p in teacher.parameters()}
+    protected = {key for p in teacher.parameters() for key in _storage_keys(p)}
     for module in (teacher, model):
-        protected.update(b.untyped_storage().data_ptr() for b in module.buffers())
+        for buffer in module.buffers():
+            protected.update(_storage_keys(buffer))
     for name, p in model.named_parameters(remove_duplicate=False):
         if name not in weights:
-            protected.add(p.untyped_storage().data_ptr())
+            protected.update(_storage_keys(p))
     converted = {}
     for name, w in weights.items():
-        ptr = w.untyped_storage().data_ptr()
-        if ptr in protected:
+        keys = set(_storage_keys(w))
+        if not keys.isdisjoint(protected):
             raise ValueError(f"Shared storage for {name}; use independent models")
-        protected.add(ptr)
+        protected.update(keys)
         value = values[name].to(w)
         if w.shape != value.shape or not torch.isfinite(value).all():
             raise ValueError(f"Invalid calibration value for {name}")

@@ -31,10 +31,22 @@ def quantize(model: Transformer) -> Transformer:
 def torchao_config(bits, device, group_size):
     from torchao.quantization import Int4WeightOnlyConfig, Int8WeightOnlyConfig
 
+    if bits == 3:
+        from torchao import quantization
+
+        if not hasattr(quantization, "IntxWeightOnlyConfig"):
+            raise RuntimeError("INT3 requires TorchAO with IntxWeightOnlyConfig")
+        from torchao.quantization.granularity import PerGroup
+
+        return quantization.IntxWeightOnlyConfig(
+            weight_dtype=torch.int3, granularity=PerGroup(group_size), version=2
+        )
     if bits == 8:
         if hasattr(Int8WeightOnlyConfig, "version"):
             return Int8WeightOnlyConfig(version=2, set_inductor_config=False)
         return Int8WeightOnlyConfig()
+    if bits != 4:
+        raise ValueError(f"Unsupported weight precision: {bits}")
     if device == "cpu":
         from torchao import dtypes
 
@@ -73,7 +85,9 @@ def evaluate(student, teacher, rows):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
-        "--backend", choices=("ao-int8", "ao-int4", "gpt-fast"), default="ao-int8"
+        "--backend",
+        choices=("ao-int8", "ao-int4", "ao-int3", "gpt-fast"),
+        default="ao-int8",
     )
     parser.add_argument("--group-size", type=int, default=32)
     parser.add_argument(
@@ -152,9 +166,10 @@ def main():
     else:
         from torchao.quantization import quantize_
 
-        backend = torchao_config(
-            4 if args.backend == "ao-int4" else 8, args.device, args.group_size
-        )
+        bits = int(args.backend.removeprefix("ao-int"))
+        backend = torchao_config(bits, args.device, args.group_size)
+        if bits == 3:
+            print("INT3 weight values in INT8 storage, not a native INT3 benchmark.")
         baseline = deepcopy(teacher)
         quantize_(baseline, backend)
         before = evaluate(baseline, teacher, held_out)
@@ -207,7 +222,7 @@ def main():
             torch.testing.assert_close(
                 restored(held_out[:1]), reference, rtol=0, atol=0
             )
-        print(f"Packed reload PASS: {args.save.stat().st_size} bytes, first row exact")
+        print(f"Reload PASS: {args.save.stat().st_size} bytes, first row exact")
 
 
 if __name__ == "__main__":

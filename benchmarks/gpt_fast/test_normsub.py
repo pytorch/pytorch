@@ -222,7 +222,12 @@ class TestNormSub(TestCase):
 
 @skipUnless(find_spec("torchao") is not None, "TorchAO is optional")
 class TestTorchAONormSub(TestCase):
-    def backend(self, bits, device):
+    def backend(self, bits, device, group_size=32):
+        if bits == 3:
+            from torchao import quantization
+
+            if not hasattr(quantization, "IntxWeightOnlyConfig"):
+                self.skipTest("TorchAO does not expose IntxWeightOnlyConfig")
         if bits == 4 and device.startswith("cuda"):
             if torch.cuda.get_device_capability(device)[0] < 8:
                 self.skipTest("INT4 tile packing requires SM80 or newer")
@@ -234,9 +239,9 @@ class TestTorchAONormSub(TestCase):
                 Int4WeightOnlyConfig, "layout"
             ):
                 self.skipTest("No TorchAO INT4 CPU layout")
-        return torchao_config(bits, torch.device(device).type, 32)
+        return torchao_config(bits, torch.device(device).type, group_size)
 
-    @parametrize("bits", [4, 8])
+    @parametrize("bits", [3, 4, 8])
     @parametrize("mode", ["pre", "post", "full"])
     def test_pack_and_reload(self, device, bits, mode):
         from torchao.quantization import quantize_
@@ -268,6 +273,12 @@ class TestTorchAONormSub(TestCase):
                 self.assertIs(type(packed.weight), type(layer.weight))
                 self.assertIsNot(type(packed.weight), nn.Parameter)
                 self.assertFalse(packed.weight.requires_grad)
+                if bits == 3:
+                    self.assertEqual(packed.weight.block_size, (1, 32))
+                    codes = packed.weight.qdata
+                    self.assertEqual(codes.dtype, torch.int8)
+                    self.assertGreaterEqual(codes.min().item(), -4)
+                    self.assertLessEqual(codes.max().item(), 3)
                 probe = torch.randn(
                     4, layer.in_features, dtype=torch.bfloat16, device=device
                 )
@@ -282,6 +293,45 @@ class TestTorchAONormSub(TestCase):
         )
         with torch.no_grad():
             self.assertEqual(restored(rows[-1]), out(rows[-1]), rtol=0, atol=0)
+
+    def test_intx_post_and_shared_scale(self, device):
+        from torchao.quantization import quantize_
+
+        backend = self.backend(3, device)
+        teacher = tiny_model(device).requires_grad_(False)
+        student = deepcopy(teacher)
+        quantize_(student, backend)
+        tokens = torch.randint(32, (1, 8), device=device)
+        cfg = NormSubConfig(steps=1)
+        weight = student.output.weight
+        codes = weight.qdata.clone()
+        apply_normsub(student, teacher, [tokens], cfg, norm_types=(RMSNorm,))
+        self.assertNotEqual(student.norm.weight, teacher.norm.weight)
+        self.assertEqual(weight.qdata, codes)
+        # A view into the wrapper's scale must not be reachable by calibration.
+        student.norm.weight = nn.Parameter(weight.scale.view(-1), requires_grad=False)
+        before = deepcopy(student.layers[0].attention_norm.weight)
+        with self.assertRaisesRegex(ValueError, "Shared storage"):
+            apply_normsub(student, teacher, [tokens], cfg, norm_types=(RMSNorm,))
+        self.assertEqual(
+            student.layers[0].attention_norm.weight, before, rtol=0, atol=0
+        )
+
+    def test_intx_group_size(self, device):
+        model = tiny_model(device)
+        cfg = NormSubConfig(
+            steps=1, quant_config=self.backend(3, device, group_size=64)
+        )
+        with self.assertRaisesRegex(ValueError, "divisible by 64"):
+            calibrate_(model, cfg, [], teacher=deepcopy(model), norm_types=(RMSNorm,))
+
+    def test_shared_teacher_linear(self, device):
+        teacher = tiny_model(device)
+        student = deepcopy(teacher)
+        student.output = teacher.output
+        cfg = NormSubConfig(steps=1, quant_config=self.backend(8, device))
+        with self.assertRaisesRegex(ValueError, "Shared linear"):
+            calibrate_(student, cfg, [], teacher=teacher, norm_types=(RMSNorm,))
 
     def test_int4_input_gradient(self, device):
         from torchao.quantization import quantize_
