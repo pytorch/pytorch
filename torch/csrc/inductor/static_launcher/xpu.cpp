@@ -22,7 +22,6 @@
 #include <ATen/xpu/XPUContext.h>
 #include <ATen/xpu/level_zero_stub/ATenLevelZero.h>
 #include <c10/core/DeviceGuard.h>
-#include <c10/util/env.h>
 #include <c10/xpu/XPUFunctions.h>
 #include <c10/xpu/XPUStream.h>
 #include <torch/csrc/autograd/python_variable.h>
@@ -30,7 +29,6 @@
 #include <torch/csrc/inductor/static_launcher/xpu.h>
 #include <torch/csrc/inductor/sycl_runtime_wrappers.h>
 #include <cstdint>
-#include <cstdio>
 #include <cstring>
 
 #include <level_zero/ze_api.h>
@@ -38,10 +36,12 @@
 #include <torch/csrc/utils/python_numbers.h>
 
 namespace {
+using torch::inductor::xpu::bindLocalArg;
 using torch::inductor::xpu::createKernel;
 using torch::inductor::xpu::createModule;
 using torch::inductor::xpu::LoadedKernel;
 using torch::inductor::xpu::submitKernel;
+using torch::inductor::xpu::useEventlessSubmit;
 
 const at::xpu::LevelZero& ze() {
   return at::globalContext().getLevelZero();
@@ -241,26 +241,6 @@ void parseKernelArgs(
   }
 }
 
-bool useEventlessSubmit(const sycl::device& device) {
-  const auto env = c10::utils::check_env("TORCHINDUCTOR_XPU_EVENTLESS_SUBMIT");
-  if (env) {
-    return *env;
-  }
-  // Below 1.6.35096+9 the device-side assert and printf buffers are harvested
-  // only when the host waits on the kernel's event. A version that does not
-  // parse counts as too old.
-  const auto ver = device.get_info<sycl::info::device::driver_version>();
-  std::array<unsigned, 4> v{}; // major, minor, patch, build
-  // NOLINTNEXTLINE(bugprone-unchecked-string-to-number-conversion)
-  int n = std::sscanf(ver.c_str(), "%u.%u.%u+%u", &v[0], &v[1], &v[2], &v[3]);
-  if (n < 3 || v < std::array<unsigned, 4>{1, 6, 35096, 9}) {
-    return false;
-  }
-  namespace syclex = sycl::ext::oneapi::experimental;
-  return device.get_info<syclex::info::device::architecture>() >=
-      syclex::architecture::intel_gpu_bmg_g21;
-}
-
 std::unique_ptr<LoadedKernel> loadKernel(
     const char* filePath,
     const char* funcName,
@@ -320,13 +300,12 @@ void launchKernel(
     const char* argTypes,
     const uint64_t* argStorage,
     sycl::queue* queuePtr) {
-  const uint32_t kernelNumArgs = loadedKernel->numArgs;
   const uint32_t numParams = static_cast<uint32_t>(std::strlen(argTypes));
-  const bool bindLocal = sharedMemBytes > 0 && kernelNumArgs == numParams + 1;
+  const auto bindLocal = bindLocalArg(*loadedKernel, numParams, sharedMemBytes);
   TORCH_CHECK(
-      kernelNumArgs == numParams + (bindLocal ? 1 : 0),
+      bindLocal.has_value(),
       "Kernel argument count mismatch: kernel expects ",
-      kernelNumArgs,
+      loadedKernel->numArgs,
       " arguments, launcher has ",
       numParams,
       " scalar/pointer arguments");
@@ -339,9 +318,9 @@ void launchKernel(
       sharedMemBytes,
       argTypes,
       numParams,
-      argStorage,
+      [argStorage](uint32_t i) { return &argStorage[i]; },
       queuePtr,
-      bindLocal);
+      *bindLocal);
 }
 
 /* Load the kernel into memory (called during torch.compile), and
@@ -681,8 +660,9 @@ PyObject* FastXpuLauncher_new(
     return nullptr;
   }
   const uint32_t numParams = static_cast<uint32_t>(numTotalArgs);
-  const bool bindLocal = shared > 0 && kernel->numArgs == numParams + 1;
-  if (kernel->numArgs != numParams + (bindLocal ? 1 : 0)) {
+  const auto bindLocal =
+      bindLocalArg(*kernel, numParams, static_cast<uint32_t>(shared));
+  if (!bindLocal) {
     PyErr_Format(
         PyExc_ValueError,
         "Kernel argument count mismatch: kernel expects %u arguments, launcher "
@@ -703,7 +683,7 @@ PyObject* FastXpuLauncher_new(
   self->sharedMemBytes = static_cast<uint32_t>(shared);
   self->numKernelArgs = numKernelArgs;
   self->numTotalArgs = numTotalArgs;
-  self->bindLocal = bindLocal;
+  self->bindLocal = *bindLocal;
   std::memcpy(self->argTypes, argTypes, numKernelArgs);
   // Scratch slots are pointer type; inductor codegen always passes None for
   // them, so each launch binds them as the null pointer.
@@ -793,7 +773,7 @@ PyObject* fast_launcher_vectorcall(
       self->sharedMemBytes,
       self->argTypes,
       static_cast<uint32_t>(self->numTotalArgs),
-      argStorage.data(),
+      [&argStorage](uint32_t i) { return &argStorage[i]; },
       queuePtr,
       self->bindLocal);
   Py_RETURN_NONE;
