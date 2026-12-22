@@ -942,6 +942,38 @@ class TestFakeTensor(_TestFakeTensorHelpers, TestCase):
         self.assertNotIn("fake_device", reconstructed.__dict__)
         self.assertEqual(reconstructed.to("meta").fake_device, torch.device("meta"))
 
+    @skipIfCppFakeTensor("exercises Python FakeTensor construction")
+    def test_constructor_arguments(self):
+        with FakeTensorMode() as mode:
+            elem = torch.empty(2, 2, device="meta")
+            for kwargs in (
+                {"device": "cpu"},
+                {"device": torch.device("cpu")},
+                {"fake_device": torch.device("cpu")},
+                {"_fake_device": torch.device("cpu")},
+                {"device": "cpu", "fake_device": torch.device("cpu")},
+                {"device": "cpu", "_nonzero_memo": None, "_item_memo_vc": 1},
+            ):
+                fake = FakeTensor(mode, elem, **kwargs)
+                self.assertEqual(fake.fake_device, torch.device("cpu"))
+
+            with self.assertRaisesRegex(TypeError, "missing required argument: 'dev"):
+                FakeTensor(mode, elem)
+            with self.assertRaisesRegex(TypeError, "unexpected keyword argument 'b'"):
+                FakeTensor(mode, elem, "cpu", _item_memo=None, b=1, a=2)
+
+    @skipIfCppFakeTensor("exercises Python FakeTensor memo attributes")
+    def test_new_fake_tensor_has_no_memos(self):
+        names = ("nonzero", "item", "unique", "unique_consecutive", "nested_int")
+        with FakeTensorMode(shape_env=ShapeEnv()):
+            x = torch.randint(0, 3, (10,))
+            for name in names:
+                self.assertIsNone(getattr(x, f"{name}_memo"))
+            n = x.nonzero().shape[0]
+            self.assertTrue(statically_known_true(x.nonzero_memo == n))
+            x.nonzero_memo = None
+            self.assertIsNone(x.nonzero_memo)
+
     @unittest.skipIf(not dist.is_available(), "requires distributed")
     def test_fsdp_flat_param(self):
         from torch.distributed.fsdp._flat_param import FlatParameter
@@ -5831,6 +5863,45 @@ class TestFakeTensorDispatchCache(_TestFakeTensorDispatchCacheHelpers, TestCase)
                 after_downstream_hit.misses,
                 before_downstream_hit.misses,
             )
+
+    def test_cache_static_view_of_symbolic_storage(self):
+        # The view has static sizes, but its storage size is symbolic, so
+        # rebuilding the output must not add guards.
+        fake_mode, x = self._symbolic_cache_input()
+        fake_mode.cache_crosscheck_enabled = False
+
+        with fake_mode:
+            row = x[0]
+            self.assertFalse(row._has_symbolic_sizes_strides)
+            FakeTensorMode.cache_clear()
+            expected = aten.view.default(row, [2, 4])
+            before_hit = FakeTensorMode.cache_info()
+            with fake_mode.shape_env.error_on_new_guards():
+                actual = aten.view.default(row, [2, 4])
+            self._assert_symbolic_cache_hit(before_hit, actual, expected)
+
+    def test_cache_static_hit_leaves_shape_env_alone(self):
+        fake_mode = FakeTensorMode(shape_env=ShapeEnv())
+        fake_mode.cache_crosscheck_enabled = False
+
+        with fake_mode:
+            x = torch.randn(4, 8)
+            for op in (aten.clone.default, aten.t.default):
+                FakeTensorMode.cache_clear()
+                expected = op(x)
+                before_hit = FakeTensorMode.cache_info()
+                with fake_mode.shape_env.error_on_new_guards():
+                    actual = op(x)
+                self._assert_symbolic_cache_hit(before_hit, actual, expected)
+
+    def test_dispatch_debug_log(self):
+        with FakeTensorMode():
+            x = torch.randn(2)
+            with self.assertLogs("torch._subclasses.fake_tensor", "DEBUG") as logs:
+                aten.neg.default(x)
+        messages = [record.getMessage() for record in logs.records]
+        self.assertTrue(messages[0].startswith("aten.neg.default (FakeTensor("))
+        self.assertIn("FakeTensorMode.__torch_dispatch__: aten.neg", messages[1])
 
     def test_cache_symbolic_dtype_changing_view_preserves_dtype(self):
         fake_mode, x = self._symbolic_cache_input(dtype=torch.complex64)
