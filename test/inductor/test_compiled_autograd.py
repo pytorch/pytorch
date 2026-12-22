@@ -4746,6 +4746,31 @@ class CompiledAutograd1(torch.nn.Module):
         finally:
             dist.destroy_process_group()
 
+    @unittest.skipIf(
+        not torch.distributed.is_available(),
+        "FakePG relies on distributed build",
+    )
+    @config.patch(optimize_ddp="python_reducer")
+    def test_ddp_python_reducer_syncs_buffers(self):
+        from torch.testing._internal.distributed.fake_pg import FakeStore
+
+        store = FakeStore()
+        dist.init_process_group(backend="fake", rank=1, world_size=2, store=store)
+        try:
+            model = torch.nn.Sequential(torch.nn.Linear(2, 2), torch.nn.BatchNorm1d(2))
+            ddp_model = DDP(model, forward_sync_buffers=True)
+            with unittest.mock.patch.object(
+                ddp_model, "_sync_buffers", wraps=ddp_model._sync_buffers
+            ) as sync_spy:
+                inputs = torch.randn(2, 2)
+                loss = ddp_model(inputs).sum()
+                self.assertEqual(sync_spy.call_count, 1)
+                with compiled_autograd._enable(compiler_fn):
+                    loss.backward()
+                self.assertTrue(ddp_model.require_forward_param_sync)
+        finally:
+            dist.destroy_process_group()
+
     # Case 1.1: Stealable dense new_grad
     # if (!GradMode::is_enabled() && !new_grad.is_sparse() &&
     #     !new_grad.is_sparse_csr() &&

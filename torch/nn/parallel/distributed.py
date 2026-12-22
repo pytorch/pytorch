@@ -1780,6 +1780,8 @@ class DistributedDataParallel(Module, Joinable):
 
     def _pre_forward(self, *inputs, **kwargs):
         if self._use_python_reducer:
+            if self._check_sync_bufs_pre_fwd():
+                self._sync_buffers()
             return inputs, kwargs
 
         if not self._lazy_init_ran and not torch.compiler.is_compiling():
@@ -1851,6 +1853,12 @@ class DistributedDataParallel(Module, Joinable):
 
     def _post_forward(self, output):
         if self._use_python_reducer:
+            if self._check_sync_bufs_post_fwd():
+                self._sync_buffers()
+            if torch.is_grad_enabled() and self.require_backward_grad_sync:
+                self.require_forward_param_sync = True
+            else:
+                self.require_forward_param_sync = False
             return output
 
         if self._delay_all_reduce_all_params:
