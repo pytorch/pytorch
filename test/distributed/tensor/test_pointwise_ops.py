@@ -642,6 +642,46 @@ class DistElementwiseOpsTest(DTensorOpTestBase):
         self.assertEqual(d_angle.grad.full_tensor(), angle.grad)
 
     @with_comms
+    def test_inplace_binary_empty_shard_replicate_rhs(self):
+        # A Shard(0) self with fewer rows than ranks has empty shards. The
+        # Replicate RHS must be sharded to match it, since self cannot be
+        # redistributed (FSDP2 + Muon on [1, N] params, issue #207121).
+        device_mesh = self.build_device_mesh()
+        for rows in (1, self.world_size + 1):
+            x = torch.arange(rows * 8, device=self.device_type).view(rows, 8).float()
+            y = torch.linspace(-1, 1, rows * 8, device=self.device_type).view(rows, 8)
+            dx = distribute_tensor(x, device_mesh, [Shard(0)])
+            dy = distribute_tensor(y, device_mesh, [Replicate()])
+            dx.add_(dy)
+            self.assertEqual(dx.placements, (Shard(0),))
+            self.assertEqual(dx.full_tensor(), x + y)
+            dx.mul_(dy)
+            self.assertEqual(dx.full_tensor(), (x + y) * y)
+
+            # Out-of-place reuses the existing layout instead of gathering.
+            dx = distribute_tensor(x, device_mesh, [Shard(0)])
+            with CommDebugMode() as comm_mode:
+                out = dx + dy
+            self.assertEqual(comm_mode.get_total_counts(), 0)
+            self.assertEqual(out.placements, (Shard(0),))
+            self.assertEqual(out.full_tensor(), x + y)
+
+    @with_comms
+    def test_uneven_peer_layout_only_for_pointwise(self):
+        # Copying a same-shaped input's uneven layout onto a Replicate input is
+        # only accepted for pointwise ops. linalg_cross allows uneven sharding
+        # but is not pointwise, so with a Shard(0) input that has empty shards
+        # it keeps gathering instead of sharding the Replicate input.
+        device_mesh = self.build_device_mesh()
+        a = torch.tensor([[1.0, 2.0, 3.0]], device=self.device_type)
+        b = torch.tensor([[-2.0, 0.5, 4.0]], device=self.device_type)
+        da = distribute_tensor(a, device_mesh, [Shard(0)])
+        db = distribute_tensor(b, device_mesh, [Replicate()])
+        out = torch.linalg.cross(da, db, dim=1)
+        self.assertEqual(out.placements, (Replicate(),))
+        self.assertEqual(out.full_tensor(), torch.linalg.cross(a, b, dim=1))
+
+    @with_comms
     def test_mul_div_scalar_partial(self):
         aten = torch.ops.aten
         mesh = self.build_device_mesh()
