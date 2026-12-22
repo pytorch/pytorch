@@ -265,11 +265,11 @@ class DtypePropagationOpsHandler:
         # participates in tensor computation), `value_expr` is the right op
         # - see `convert_index_expr_to_value_expr` which rewrites accordingly.
         if dtype not in (torch.int32, torch.int64) or not hasattr(
-            V.kernel, "index_dtype"
+            V.kernel, "_access_underlying_dtype_unsafe"
         ):
             return upcast_compute_type(dtype)
 
-        return V.kernel.get_index_dtype_as_torch_dtype()
+        return V.kernel._access_underlying_dtype_unsafe()
 
     @staticmethod
     def value_expr(expr: sympy.Expr, dtype: torch.dtype) -> torch.dtype:
