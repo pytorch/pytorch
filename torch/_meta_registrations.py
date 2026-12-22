@@ -12,6 +12,7 @@ from torch import SymBool, SymFloat, Tensor
 from torch._decomp import (
     _add_op_to_registry,
     _convert_out_params,
+    _mark_proxy_only_registration,
     decomposition_table,
     global_decomposition_table,
     is_torch_decomp_decomposition,
@@ -74,12 +75,15 @@ def round_up(x, y):
 
 def register_meta(op) -> Callable[[Callable[_P, _T]], Callable[_P, _T]]:
     def wrapper(fn):
+        orig_fn = fn
         fn = _convert_out_params(fn)
 
         def register(op):
             _add_op_to_registry(meta_table, op, fn)
 
         pytree.tree_map_(register, op)
+        # See Note [Proxy-only decompositions].
+        _mark_proxy_only_registration(fn, orig_fn)
         return fn
 
     return wrapper

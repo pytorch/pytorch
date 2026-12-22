@@ -11,16 +11,17 @@ from typing import Any, cast, Self, TYPE_CHECKING
 
 if TYPE_CHECKING:
     import builtins
-    from collections.abc import Callable, Generator, Mapping, Sequence
+    from collections.abc import Callable, Generator, Sequence
     from types import TracebackType
 
     from torch._functorch.pyfunctorch import FunctionalizeInterpreter
+    from torch._ops import OpOverload
 
 import torch
 import torch.fx.traceback as fx_traceback
 import torch.utils._pytree as pytree
 from torch._C import _functionalization_reapply_views_tls as _reapply_views
-from torch._ops import _get_dispatch_mode_pre_dispatch, OpOverload, TorchBindOpOverload
+from torch._ops import _get_dispatch_mode_pre_dispatch, TorchBindOpOverload
 from torch._subclasses.meta_utils import is_sparse_any, is_sparse_compressed
 from torch.utils._python_dispatch import (
     _detect_infra_mode,
@@ -81,43 +82,6 @@ def _can_decompose_fast(
         return True
 
     return None
-
-
-# Built-in proxy-only decomposition callables (core ATen, RNG, Inductor,
-# flex_gemm, export CIA) are tracked by object ID with weakref cleanup so
-# ephemeral wrappers cannot leak or collide on address reuse. Matching is by
-# exact callable identity so user wrappers (e.g. functools.wraps/partial) are
-# not treated as proxy-only.
-_PROXY_ONLY_DECOMP_IDS: set[int] = set()
-
-
-def _mark_proxy_only_decomp(decomp_fn: Callable[..., Any]) -> Callable[..., Any]:
-    fn_id = id(decomp_fn)
-    if fn_id not in _PROXY_ONLY_DECOMP_IDS:
-        _PROXY_ONLY_DECOMP_IDS.add(fn_id)
-        weakref.finalize(decomp_fn, _PROXY_ONLY_DECOMP_IDS.discard, fn_id)
-    return decomp_fn
-
-
-def _mark_proxy_only_decomp_table(
-    table: Mapping[Any, Callable[..., Any]],
-) -> None:
-    for decomp_fn in table.values():
-        _mark_proxy_only_decomp(decomp_fn)
-
-
-def _is_proxy_only_decomp(op: Any, decomp_fn: Callable[..., Any]) -> bool:
-    """Return True if ``decomp_fn`` is a registered built-in proxy-only
-    decomposition rather than a user-provided custom decomposition.
-    """
-    if id(decomp_fn) in _PROXY_ONLY_DECOMP_IDS:
-        return True
-    return (
-        isinstance(op, OpOverload)
-        and op.namespace == "aten"
-        and op.py_kernels.get(torch._C.DispatchKey.CompositeImplicitAutograd)
-        is decomp_fn
-    )
 
 
 def _assert_functionalize_not_active(msg: str) -> None:

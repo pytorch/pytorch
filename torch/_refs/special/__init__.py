@@ -7,7 +7,9 @@ import torch._prims as prims
 import torch._prims_common as utils
 import torch._refs as refs
 from torch import Tensor
-from torch._decomp import register_decomposition
+from torch._decomp import (  # See Note [Proxy-only decompositions].
+    _register_proxy_only_decomposition as register_decomposition,
+)
 from torch._prims_common import (
     ELEMENTWISE_TYPE_PROMOTION_KIND,
     Number,

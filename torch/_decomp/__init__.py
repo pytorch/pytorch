@@ -1,11 +1,12 @@
 # mypy: allow-untyped-defs
 import inspect
+import sys
 import typing
 from collections import defaultdict
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from functools import lru_cache, partial, wraps
 from itertools import chain
-from typing import Optional, TYPE_CHECKING, TypeVar, Union
+from typing import Any, Optional, TYPE_CHECKING, TypeVar, Union
 from typing_extensions import ParamSpec
 
 
@@ -16,10 +17,7 @@ import torch
 import torch.library
 from torch._ops import HigherOrderOperator, OperatorBase, OpOverload, OpOverloadPacket
 from torch._prims_common import CustomOutParamAnnotation
-from torch._subclasses.functional_tensor import (
-    _mark_proxy_only_decomp,
-    FunctionalTensor,
-)
+from torch._subclasses.functional_tensor import FunctionalTensor
 from torch.utils import _pytree as pytree
 
 
@@ -54,6 +52,127 @@ def is_torch_decomp_decomposition(func: OpOverload) -> bool:
     fn = decomposition_table[func]
     in_decomp_module = fn.__module__.startswith("torch._decomp")
     return in_decomp_module and hasattr(decompositions, fn.__name__)
+
+
+# Note [Proxy-only decompositions]
+#
+# Built-in PyTorch decompositions are tagged as "proxy-only" so follow-up
+# functionalization work (#129418) can keep built-in decompositions on the
+# proxy path (below FunctionalTensorMode) while running user-provided custom
+# decompositions underneath FunctionalTensorMode.
+#
+# Relationship with `is_torch_decomp_decomposition`:
+#   - `is_torch_decomp_decomposition` is a module/name check used by
+#     `FakeTensorMode` solely for `torch._decomp/decompositions.py` entries.
+#   - `_is_proxy_only_decomp` is an exact callable-identity (plus structural
+#     wrapper) predicate spanning all built-in decomposition subsystems
+#     (`torch._decomp`, `torch._refs`, `torch._meta_registrations`,
+#     `torch._inductor.decomposition`, `torch._decomp.decompositions_for_rng`,
+#     `torch._decomp.decompositions_for_jvp`, `flex_gemm`, export C++ CIA
+#     delegation shims, `torch.onnx.ops`, and `torch._native`).
+#
+# Registration contract:
+#   - In-tree built-in decompositions MUST opt in explicitly at their
+#     registration site via `_register_proxy_only_decomposition`,
+#     `_register_proxy_only_cia_impl`, `_mark_proxy_only_decomp`, or
+#     `_mark_proxy_only_decomp_table`. Public `register_decomposition` does not
+#     mark callables so user and out-of-tree registrations remain unmarked.
+#   - Marks live in `_PROXY_ONLY_DECOMPS` (keyed by `id(fn)` while retaining a
+#     reference to permanent module-lifetime built-in callables so GC address
+#     reuse cannot happen and no `weakref.finalize` overhead is incurred at
+#     import time). Marks are global and never removed.
+#   - Wrapping a built-in (e.g. `functools.wraps` or `functools.partial`)
+#     intentionally drops the mark so user wrappers are classified as user
+#     decompositions.
+#   - Ephemeral per-call built-in wrappers are recognized structurally without
+#     mutating `_PROXY_ONLY_DECOMPS`:
+#       * `functools.partial(torch._export.utils._special_op_to_decompose_cia, ...)`
+#         delegates to an operator's C++ CompositeImplicitAutograd dispatcher
+#         kernel (as materialized by `CustomDecompTable` for built-in aten and
+#         non-aten C++ CIA ops such as `c10d_functional.*` and `quantized.*`),
+#         in contrast to user Python `py_impl(CompositeImplicitAutograd)`
+#         overrides which are unmarked and therefore classified as user decomps.
+#       * `functools.partial(torch._higher_order_ops.flex_gemm.flex_gemm_fast_math_gelu, fallback=...)`
+#         propagates `_is_proxy_only_decomp(fallback)`.
+#       * `torch._native.registry._DispatchKeyRouter` routes to compiled native
+#         overrides below functionalization.
+_PROXY_ONLY_DECOMPS: dict[int, Callable[..., Any]] = {}
+
+
+def _mark_proxy_only_decomp(decomp_fn: Callable[_P, _T]) -> Callable[_P, _T]:
+    """Mark a module-lifetime built-in decomposition callable as proxy-only.
+
+    See Note [Proxy-only decompositions].
+    """
+    _PROXY_ONLY_DECOMPS[id(decomp_fn)] = decomp_fn
+    return decomp_fn
+
+
+def _mark_proxy_only_decomp_table(
+    table: Mapping[Any, Callable[..., Any]],
+) -> None:
+    """Mark all module-lifetime callables in a built-in table as proxy-only.
+
+    See Note [Proxy-only decompositions].
+    """
+    for decomp_fn in table.values():
+        _mark_proxy_only_decomp(decomp_fn)
+
+
+def _mark_proxy_only_registration(
+    fn: Callable[..., Any],
+    orig_fn: Callable[..., Any],
+) -> None:
+    """Mark a registered built-in decomposition and its original callable.
+
+    See Note [Proxy-only decompositions].
+    """
+    _mark_proxy_only_decomp(fn)
+    if orig_fn is not fn:
+        _mark_proxy_only_decomp(orig_fn)
+
+
+def _register_proxy_only_cia_impl(
+    op: OpOverload,
+) -> Callable[[Callable[_P, _T]], Callable[_P, _T]]:
+    """Register an in-tree CompositeImplicitAutograd py_impl as proxy-only.
+
+    See Note [Proxy-only decompositions].
+    """
+
+    def decorator(fn: Callable[_P, _T]) -> Callable[_P, _T]:
+        op.py_impl(torch._C.DispatchKey.CompositeImplicitAutograd)(fn)
+        return _mark_proxy_only_decomp(fn)
+
+    return decorator
+
+
+def _is_proxy_only_decomp(decomp_fn: Callable[..., Any]) -> bool:
+    """Return True if ``decomp_fn`` is a built-in proxy-only decomposition
+    rather than a user-provided custom decomposition.
+
+    See Note [Proxy-only decompositions].
+    """
+    if id(decomp_fn) in _PROXY_ONLY_DECOMPS:
+        return True
+    if isinstance(decomp_fn, partial):
+        export_utils = sys.modules.get("torch._export.utils")
+        if export_utils is not None and decomp_fn.func is getattr(
+            export_utils, "_special_op_to_decompose_cia", None
+        ):
+            return True
+        flex_gemm = sys.modules.get("torch._higher_order_ops.flex_gemm")
+        if flex_gemm is not None and decomp_fn.func is getattr(
+            flex_gemm, "flex_gemm_fast_math_gelu", None
+        ):
+            fallback = decomp_fn.keywords.get("fallback")
+            return callable(fallback) and _is_proxy_only_decomp(fallback)
+    native_registry = sys.modules.get("torch._native.registry")
+    if native_registry is not None:
+        router_cls = getattr(native_registry, "_DispatchKeyRouter", None)
+        if router_cls is not None and isinstance(decomp_fn, router_cls):
+            return True
+    return False
 
 
 def _should_decompose_because_unsafe_op(op: torch._ops.OperatorBase) -> bool:
@@ -231,14 +350,13 @@ def _register_decomposition_impl(
         if registry is None:
             registry = global_decomposition_table[type]
 
-        if proxy_only and not unsafe:
-            _mark_proxy_only_decomp(fn)
-
         def register(op):
             _add_op_to_registry(registry, op, fn)
 
         # To handle allowing multiple aten_ops at once
         pytree.tree_map_(register, aten_op)
+        if proxy_only:
+            _mark_proxy_only_registration(fn, orig_fn)
         return orig_fn
 
     return decomposition_decorator
@@ -246,16 +364,17 @@ def _register_decomposition_impl(
 
 def _register_proxy_only_decomposition(
     aten_op,
-    registry,
+    registry=None,
     *,
     type: str = "post_autograd",
-    unsafe: bool = False,
 ) -> Callable[[Callable[_P, _T]], Callable[_P, _T]]:
     """Internal helper for built-in registries whose decompositions remain on
     the proxy path rather than running underneath ``FunctionalTensorMode``.
+
+    See Note [Proxy-only decompositions].
     """
     return _register_decomposition_impl(
-        aten_op, registry, type=type, unsafe=unsafe, proxy_only=True
+        aten_op, registry, type=type, unsafe=False, proxy_only=True
     )
 
 
@@ -358,18 +477,6 @@ def remove_decompositions(
 # populate the table
 import torch._decomp.decompositions
 import torch._refs
-
-
-# Built-in decompositions populated above remain on the proxy path (below
-# FunctionalTensorMode); user calls to `register_decomposition` after module
-# init are not marked here so user decompositions still get functionalized.
-for _table in global_decomposition_table.values():
-    for _fn in _table.values():
-        _mark_proxy_only_decomp(_fn)
-        # Also mark the unwrapped built-in function when wrapped by
-        # _convert_out_params or out_wrapper.
-        if (_wrapped := getattr(_fn, "__wrapped__", None)) is not None:
-            _mark_proxy_only_decomp(_wrapped)
 
 
 def core_aten_decompositions() -> "CustomDecompTable":

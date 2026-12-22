@@ -11,7 +11,8 @@ from torch._prims_common.wrappers import _maybe_remove_out_wrapper
 
 decomposition_table = torch._decomp.decomposition_table
 decomposition_table_for_jvp: dict[torch._ops.OperatorBase, Callable] = {}
-register_decomposition = torch._decomp.register_decomposition
+# See Note [Proxy-only decompositions].
+register_decomposition = torch._decomp._register_proxy_only_decomposition
 aten = torch.ops.aten
 
 # NOTE: [forward-mode AD decompositions mechanism]

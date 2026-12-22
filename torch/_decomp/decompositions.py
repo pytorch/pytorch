@@ -19,7 +19,10 @@ import torch._prims as prims
 import torch._prims_common as utils
 import torch.nn.functional as F
 from torch import sym_float, sym_int, Tensor
-from torch._decomp import register_decomposition
+from torch._decomp import (  # See Note [Proxy-only decompositions].
+    _register_proxy_only_cia_impl,
+    _register_proxy_only_decomposition as register_decomposition,
+)
 from torch._higher_order_ops.out_dtype import out_dtype
 from torch._prims_common import (
     IntLike,
@@ -1299,7 +1302,7 @@ def logit_backward(
 
 
 @register_decomposition(aten.dropout)
-@aten.dropout.default.py_impl(DispatchKey.CompositeImplicitAutograd)
+@_register_proxy_only_cia_impl(aten.dropout.default)
 @aten.dropout.default.py_impl(DispatchKey.Autograd)
 def dropout(input: Tensor, p: float, train: bool | None):
     if train and p != 0:
@@ -1612,9 +1615,7 @@ def split(self: Tensor, split_size: int, dim: int = 0) -> tuple[Tensor, ...]:
     return torch.split(self, split_sizes, dim)
 
 
-@aten.tensor_split.tensor_indices_or_sections.py_impl(
-    DispatchKey.CompositeImplicitAutograd
-)
+@_register_proxy_only_cia_impl(aten.tensor_split.tensor_indices_or_sections)
 def tensor_split_tensor_indices_or_sections_py_impl(
     self: Tensor,
     tensor_indices_or_sections: Tensor,
@@ -2255,7 +2256,7 @@ def native_batch_norm(
 # In two weeks or so, we should remove this decomposition and phase out the current native_batch_norm
 # to be _native_batch_norm_legit and have the right schema (stating that there are input mutations).
 @aten.native_batch_norm.default.py_impl(DispatchKey.Autograd)
-@aten.native_batch_norm.default.py_impl(DispatchKey.CompositeImplicitAutograd)
+@_register_proxy_only_cia_impl(aten.native_batch_norm.default)
 def native_batch_norm_decomposition(
     input: Tensor,
     weight: Tensor | None,
@@ -2291,7 +2292,7 @@ def native_batch_norm_decomposition(
         )
 
 
-@aten.unsafe_chunk.default.py_impl(DispatchKey.CompositeImplicitAutograd)
+@_register_proxy_only_cia_impl(aten.unsafe_chunk.default)
 def unsafe_chunk_py_impl(tensor, chunks, dim=0) -> list[Tensor]:
     dim_size = tensor.size(dim)
     split_size = (dim_size + chunks - 1) // chunks
@@ -3509,7 +3510,7 @@ def _index_add(
 
 
 @register_decomposition(aten.pad_sequence.default)
-@aten.pad_sequence.default.py_impl(DispatchKey.CompositeImplicitAutograd)
+@_register_proxy_only_cia_impl(aten.pad_sequence.default)
 def pad_sequence(sequences, batch_first=False, padding_value=0.0, padding_side="right"):
     torch._check(len(sequences) > 0, lambda: "received an empty list of sequences")
     torch._check(
@@ -3723,11 +3724,11 @@ def get_scale_value(scales, idx):
 @register_decomposition(aten.upsample_nearest1d.vec)
 @register_decomposition(aten.upsample_nearest2d.vec)
 @register_decomposition(aten.upsample_nearest3d.vec)
-@aten.upsample_nearest1d.vec.py_impl(DispatchKey.CompositeImplicitAutograd)
+@_register_proxy_only_cia_impl(aten.upsample_nearest1d.vec)
 @aten.upsample_nearest1d.vec.py_impl(DispatchKey.Autograd)
-@aten.upsample_nearest2d.vec.py_impl(DispatchKey.CompositeImplicitAutograd)
+@_register_proxy_only_cia_impl(aten.upsample_nearest2d.vec)
 @aten.upsample_nearest2d.vec.py_impl(DispatchKey.Autograd)
-@aten.upsample_nearest3d.vec.py_impl(DispatchKey.CompositeImplicitAutograd)
+@_register_proxy_only_cia_impl(aten.upsample_nearest3d.vec)
 @aten.upsample_nearest3d.vec.py_impl(DispatchKey.Autograd)
 def _upsample_nearest_vec(
     input: Tensor,
@@ -3744,11 +3745,11 @@ def _upsample_nearest_vec(
 @register_decomposition(aten._upsample_nearest_exact1d.vec)
 @register_decomposition(aten._upsample_nearest_exact2d.vec)
 @register_decomposition(aten._upsample_nearest_exact3d.vec)
-@aten._upsample_nearest_exact1d.vec.py_impl(DispatchKey.CompositeImplicitAutograd)
+@_register_proxy_only_cia_impl(aten._upsample_nearest_exact1d.vec)
 @aten._upsample_nearest_exact1d.vec.py_impl(DispatchKey.Autograd)
-@aten._upsample_nearest_exact2d.vec.py_impl(DispatchKey.CompositeImplicitAutograd)
+@_register_proxy_only_cia_impl(aten._upsample_nearest_exact2d.vec)
 @aten._upsample_nearest_exact2d.vec.py_impl(DispatchKey.Autograd)
-@aten._upsample_nearest_exact3d.vec.py_impl(DispatchKey.CompositeImplicitAutograd)
+@_register_proxy_only_cia_impl(aten._upsample_nearest_exact3d.vec)
 @aten._upsample_nearest_exact3d.vec.py_impl(DispatchKey.Autograd)
 def _upsample_nearest_exact_vec(
     input: Tensor,
@@ -3801,7 +3802,7 @@ def _compute_upsample_nearest_indices(input, output_size, scales, exact=False):
 
 
 @register_decomposition([aten.upsample_nearest1d.default, aten.upsample_nearest1d.out])
-@aten.upsample_nearest1d.default.py_impl(DispatchKey.CompositeImplicitAutograd)
+@_register_proxy_only_cia_impl(aten.upsample_nearest1d.default)
 @aten.upsample_nearest1d.default.py_impl(DispatchKey.Autograd)
 @out_wrapper(preserve_memory_format=True, exact_dtype=True)
 def upsample_nearest1d(
@@ -3815,7 +3816,7 @@ def upsample_nearest1d(
 @register_decomposition(
     [aten._upsample_nearest_exact1d.default, aten._upsample_nearest_exact1d.out]
 )
-@aten._upsample_nearest_exact1d.default.py_impl(DispatchKey.CompositeImplicitAutograd)
+@_register_proxy_only_cia_impl(aten._upsample_nearest_exact1d.default)
 @aten._upsample_nearest_exact1d.default.py_impl(DispatchKey.Autograd)
 @out_wrapper(preserve_memory_format=True, exact_dtype=True)
 def upsample_nearest_exact1d(
@@ -3827,7 +3828,7 @@ def upsample_nearest_exact1d(
 
 
 @register_decomposition([aten.upsample_nearest2d.default, aten.upsample_nearest2d.out])
-@aten.upsample_nearest2d.default.py_impl(DispatchKey.CompositeImplicitAutograd)
+@_register_proxy_only_cia_impl(aten.upsample_nearest2d.default)
 @aten.upsample_nearest2d.default.py_impl(DispatchKey.Autograd)
 @out_wrapper(preserve_memory_format=True, exact_dtype=True)
 def upsample_nearest2d(
@@ -3842,7 +3843,7 @@ def upsample_nearest2d(
 @register_decomposition(
     [aten._upsample_nearest_exact2d.default, aten._upsample_nearest_exact2d.out]
 )
-@aten._upsample_nearest_exact2d.default.py_impl(DispatchKey.CompositeImplicitAutograd)
+@_register_proxy_only_cia_impl(aten._upsample_nearest_exact2d.default)
 @aten._upsample_nearest_exact2d.default.py_impl(DispatchKey.Autograd)
 @out_wrapper(preserve_memory_format=True, exact_dtype=True)
 def _upsample_nearest_exact2d(
@@ -3855,7 +3856,7 @@ def _upsample_nearest_exact2d(
 
 
 @register_decomposition([aten.upsample_nearest3d.default, aten.upsample_nearest3d.out])
-@aten.upsample_nearest3d.default.py_impl(DispatchKey.CompositeImplicitAutograd)
+@_register_proxy_only_cia_impl(aten.upsample_nearest3d.default)
 @aten.upsample_nearest3d.default.py_impl(DispatchKey.Autograd)
 @out_wrapper(preserve_memory_format=True, exact_dtype=True)
 def upsample_nearest3d(
@@ -3871,7 +3872,7 @@ def upsample_nearest3d(
 @register_decomposition(
     [aten._upsample_nearest_exact3d.default, aten._upsample_nearest_exact3d.out]
 )
-@aten._upsample_nearest_exact3d.default.py_impl(DispatchKey.CompositeImplicitAutograd)
+@_register_proxy_only_cia_impl(aten._upsample_nearest_exact3d.default)
 @aten._upsample_nearest_exact3d.default.py_impl(DispatchKey.Autograd)
 @out_wrapper(preserve_memory_format=True, exact_dtype=True)
 def _upsample_nearest_exact3d(
@@ -4144,7 +4145,7 @@ def _rnn_helper(
 
 
 @register_decomposition(aten.rnn_tanh.input)
-@aten.rnn_tanh.input.py_impl(DispatchKey.CompositeImplicitAutograd)
+@_register_proxy_only_cia_impl(aten.rnn_tanh.input)
 @aten.rnn_tanh.input.py_impl(DispatchKey.Autograd)
 def rnn_tanh_input(
     input,
@@ -4175,7 +4176,7 @@ def rnn_tanh_input(
 
 
 @register_decomposition(aten.rnn_relu.input)
-@aten.rnn_relu.input.py_impl(DispatchKey.CompositeImplicitAutograd)
+@_register_proxy_only_cia_impl(aten.rnn_relu.input)
 @aten.rnn_relu.input.py_impl(DispatchKey.Autograd)
 def rnn_relu_input(
     input,
@@ -4206,7 +4207,7 @@ def rnn_relu_input(
 
 
 @register_decomposition(aten.rnn_relu.data)
-@aten.rnn_relu.data.py_impl(DispatchKey.CompositeImplicitAutograd)
+@_register_proxy_only_cia_impl(aten.rnn_relu.data)
 @aten.rnn_relu.data.py_impl(DispatchKey.Autograd)
 def rnn_relu_data(
     data,
@@ -4241,7 +4242,7 @@ def rnn_relu_data(
 
 
 @register_decomposition(aten.rnn_tanh.data)
-@aten.rnn_tanh.data.py_impl(DispatchKey.CompositeImplicitAutograd)
+@_register_proxy_only_cia_impl(aten.rnn_tanh.data)
 @aten.rnn_tanh.data.py_impl(DispatchKey.Autograd)
 def rnn_tanh_data(
     data,
@@ -4431,7 +4432,7 @@ def select_one_layer_lstm_function(input, hx, params):
 
 
 @register_decomposition(aten.lstm.input)
-@aten.lstm.input.py_impl(DispatchKey.CompositeImplicitAutograd)
+@_register_proxy_only_cia_impl(aten.lstm.input)
 @aten.lstm.input.py_impl(DispatchKey.Autograd)
 def lstm_impl(
     input,
@@ -4466,7 +4467,7 @@ def lstm_impl(
 
 
 @register_decomposition(aten.lstm.data)
-@aten.lstm.data.py_impl(DispatchKey.CompositeImplicitAutograd)
+@_register_proxy_only_cia_impl(aten.lstm.data)
 @aten.lstm.data.py_impl(DispatchKey.Autograd)
 def lstm_data_impl(
     data,
@@ -4518,7 +4519,7 @@ def gru_cell_data(inp, cur_hidden, ih_weight, ih_bias, hh_weight, hh_bias):
 
 
 @register_decomposition(aten.gru.data)
-@aten.gru.data.py_impl(DispatchKey.CompositeImplicitAutograd)
+@_register_proxy_only_cia_impl(aten.gru.data)
 @aten.gru.data.py_impl(DispatchKey.Autograd)
 def gru_impl_data(
     data,
@@ -4548,7 +4549,7 @@ def gru_impl_data(
 
 
 @register_decomposition(aten.gru.input)
-@aten.gru.input.py_impl(DispatchKey.CompositeImplicitAutograd)
+@_register_proxy_only_cia_impl(aten.gru.input)
 @aten.gru.input.py_impl(DispatchKey.Autograd)
 def gru_impl(
     input,
@@ -4578,7 +4579,7 @@ def gru_impl(
 
 
 @register_decomposition(aten._upsample_bilinear2d_aa.vec)
-@aten._upsample_bilinear2d_aa.vec.py_impl(DispatchKey.CompositeImplicitAutograd)
+@_register_proxy_only_cia_impl(aten._upsample_bilinear2d_aa.vec)
 @aten._upsample_bilinear2d_aa.vec.py_impl(DispatchKey.Autograd)
 def upsample_bilinear2d_aa_vec(input, output_size, align_corners, scale_factors):
     osize = upsample_compute_output_size(input.size(), output_size, scale_factors)
@@ -4590,7 +4591,7 @@ def upsample_bilinear2d_aa_vec(input, output_size, align_corners, scale_factors)
 
 
 @register_decomposition(aten._upsample_bicubic2d_aa.vec)
-@aten._upsample_bicubic2d_aa.vec.py_impl(DispatchKey.CompositeImplicitAutograd)
+@_register_proxy_only_cia_impl(aten._upsample_bicubic2d_aa.vec)
 @aten._upsample_bicubic2d_aa.vec.py_impl(DispatchKey.Autograd)
 def upsample_bicubic2d_aa_vec(input, output_size, align_corners, scale_factors):
     osize = upsample_compute_output_size(input.size(), output_size, scale_factors)
@@ -4602,7 +4603,7 @@ def upsample_bicubic2d_aa_vec(input, output_size, align_corners, scale_factors):
 
 
 @register_decomposition(aten._upsample_inter_area2d.vec)
-@aten._upsample_inter_area2d.vec.py_impl(DispatchKey.CompositeImplicitAutograd)
+@_register_proxy_only_cia_impl(aten._upsample_inter_area2d.vec)
 @aten._upsample_inter_area2d.vec.py_impl(DispatchKey.Autograd)
 def upsample_inter_area2d_vec(input, output_size, scale_factors):
     osize = upsample_compute_output_size(input.size(), output_size, scale_factors)
@@ -4612,7 +4613,7 @@ def upsample_inter_area2d_vec(input, output_size, scale_factors):
 
 
 @register_decomposition(aten._upsample_lanczos2d_aa.vec)
-@aten._upsample_lanczos2d_aa.vec.py_impl(DispatchKey.CompositeImplicitAutograd)
+@_register_proxy_only_cia_impl(aten._upsample_lanczos2d_aa.vec)
 @aten._upsample_lanczos2d_aa.vec.py_impl(DispatchKey.Autograd)
 def upsample_lanczos2d_aa_vec(input, output_size, align_corners, scale_factors):
     osize = upsample_compute_output_size(input.size(), output_size, scale_factors)
@@ -4625,11 +4626,11 @@ def upsample_lanczos2d_aa_vec(input, output_size, align_corners, scale_factors):
 
 @register_decomposition(aten.upsample_bilinear2d.vec)
 @register_decomposition(aten.upsample_trilinear3d.vec)
-@aten.upsample_linear1d.vec.py_impl(DispatchKey.CompositeImplicitAutograd)
+@_register_proxy_only_cia_impl(aten.upsample_linear1d.vec)
 @aten.upsample_linear1d.vec.py_impl(DispatchKey.Autograd)
-@aten.upsample_bilinear2d.vec.py_impl(DispatchKey.CompositeImplicitAutograd)
+@_register_proxy_only_cia_impl(aten.upsample_bilinear2d.vec)
 @aten.upsample_bilinear2d.vec.py_impl(DispatchKey.Autograd)
-@aten.upsample_trilinear3d.vec.py_impl(DispatchKey.CompositeImplicitAutograd)
+@_register_proxy_only_cia_impl(aten.upsample_trilinear3d.vec)
 @aten.upsample_trilinear3d.vec.py_impl(DispatchKey.Autograd)
 def _upsample_linear_vec(input, output_size, align_corners, scale_factors):
     osize = upsample_compute_output_size(input.size(), output_size, scale_factors)
@@ -5414,8 +5415,8 @@ def should_fold(tensor1: torch.Tensor, tensor2: torch.Tensor, is_out: bool) -> b
     )
 
 
-@aten.matmul.default.py_impl(DispatchKey.CompositeImplicitAutograd)
-@aten.matmul.out.py_impl(DispatchKey.CompositeImplicitAutograd)
+@_register_proxy_only_cia_impl(aten.matmul.default)
+@_register_proxy_only_cia_impl(aten.matmul.out)
 @out_wrapper(pass_is_out=True)
 def matmul(tensor1, tensor2, *, is_out=False):
     from torch.fx.experimental.symbolic_shapes import guard_or_false, guard_or_true
@@ -5633,7 +5634,7 @@ def upsample_bicubic2d_default(
 
 
 @register_decomposition(aten.upsample_bicubic2d.vec)
-@aten.upsample_bicubic2d.vec.py_impl(DispatchKey.CompositeImplicitAutograd)
+@_register_proxy_only_cia_impl(aten.upsample_bicubic2d.vec)
 @aten.upsample_bicubic2d.vec.py_impl(DispatchKey.Autograd)
 @out_wrapper()
 @pw_cast_for_opmath
@@ -6560,7 +6561,7 @@ register_inplace(aten.scatter_reduce_, aten.scatter_reduce)
 register_inplace(aten.silu_, aten.silu)
 
 
-@aten.one_hot.default.py_impl(DispatchKey.CompositeImplicitAutograd)
+@_register_proxy_only_cia_impl(aten.one_hot.default)
 def one_hot(self: Tensor, num_classes: int = -1) -> Tensor:
     if num_classes == -1:
         num_classes = int(self.max().item()) + 1

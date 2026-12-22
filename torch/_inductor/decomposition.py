@@ -44,7 +44,6 @@ from torch._refs import (
     native_layer_norm as decomp_native_layer_norm,
     roll as decomp_roll,
 )
-from torch._subclasses.functional_tensor import _mark_proxy_only_decomp_table
 from torch.fx.experimental.symbolic_shapes import (
     guard_or_false,
     optimization_hint,
@@ -122,7 +121,6 @@ inductor_decompositions = get_decompositions(
         _quantized.wrapped_quantized_linear,
     ]
 )
-_mark_proxy_only_decomp_table(inductor_decompositions)
 decompositions = {**core_aten_decompositions(), **inductor_decompositions}
 
 # Remove unwanted decompositions included via the core ATen decompositions from
@@ -171,6 +169,7 @@ def register_decomposition(
     for op in ops if isinstance(ops, list) else [ops]:
         if op in decompositions:
             log.warning("duplicate decomp: %s", ops)
+    # See Note [Proxy-only decompositions].
     return decomp._register_proxy_only_decomposition(ops, decompositions)
 
 

@@ -1475,6 +1475,25 @@ def _collect_all_valid_cia_ops() -> set["OperatorBase"]:
     return cia_ops
 
 
+def _special_op_to_decompose_cia(*args: Any, **kwargs: Any) -> Any:
+    # Hoisted to module scope so `_is_proxy_only_decomp` can recognize
+    # `_get_decomp_for_cia` partials structurally without per-call registration.
+    # See Note [Proxy-only decompositions].
+    kernel = kwargs["kernel"]
+    del kwargs["kernel"]
+    # Can't call kernel.decompose due to infinite recursion as
+    # we register this kernel to py_impl directly
+    dk = torch._C.DispatchKey.CompositeImplicitAutograd
+    if torch._C._dispatch_has_kernel_for_dispatch_key(
+        kernel.name(), torch._C.DispatchKey.CompositeImplicitAutograd
+    ):
+        return kernel._op_dk(dk, *args, **kwargs)
+    else:
+        raise AssertionError(
+            f"Expected {kernel} to have CompositeImplicitAutograd kernel"
+        )
+
+
 def _get_decomp_for_cia(op: "OperatorBase") -> Callable[..., object]:
     # [NOTE] Separating out func.decompose
     # Ideally we should be able to just register func.decompose but
@@ -1486,26 +1505,7 @@ def _get_decomp_for_cia(op: "OperatorBase") -> Callable[..., object]:
     if dk in op.py_kernels and not isinstance(op.py_kernels[dk], torch._C.DispatchKey):
         return op.py_kernels[dk]
 
-    def _special_op_to_decompose_cia(*args: Any, **kwargs: Any) -> Any:
-        kernel = kwargs["kernel"]
-        del kwargs["kernel"]
-        # Can't call kernel.decompose due to infinite recursion as
-        # we register this kernel to py_impl directly
-        dk = torch._C.DispatchKey.CompositeImplicitAutograd
-        if torch._C._dispatch_has_kernel_for_dispatch_key(
-            kernel.name(), torch._C.DispatchKey.CompositeImplicitAutograd
-        ):
-            return kernel._op_dk(dk, *args, **kwargs)
-        else:
-            raise AssertionError(
-                f"Expected {kernel} to have CompositeImplicitAutograd kernel"
-            )
-
-    from torch._subclasses.functional_tensor import _mark_proxy_only_decomp
-
-    return _mark_proxy_only_decomp(
-        functools.partial(_special_op_to_decompose_cia, kernel=op)
-    )
+    return functools.partial(_special_op_to_decompose_cia, kernel=op)
 
 
 def _compiling_state_context() -> AbstractContextManager[None]:
