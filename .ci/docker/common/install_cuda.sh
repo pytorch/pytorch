@@ -82,7 +82,7 @@ function install_cusparse {
   wget -q "https://developer.download.nvidia.com/compute/cuda/redist/libcusparse/linux-${arch_path}/${archive}.tar.xz"
   tar --no-same-owner -xf "${archive}.tar.xz"
   # Remove old libraries so ldconfig cannot restore links to the toolkit version.
-  rm -f /usr/local/cuda/lib64/libcusparse.so*
+  rm -f /usr/local/cuda/lib64/libcusparse.so* /usr/local/cuda/lib64/libcusparse_static.a
   cp -a "${archive}/include/"* /usr/local/cuda/include/
   cp -a "${archive}/lib/"* /usr/local/cuda/lib64/
   popd
