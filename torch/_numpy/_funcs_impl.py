@@ -1617,12 +1617,7 @@ def squeeze(a: ArrayLike, axis: int | tuple[int, ...] | None = None) -> torch.Te
     elif axis is None:
         result = a.squeeze()
     else:
-        if isinstance(axis, tuple):
-            result = a
-            for ax in axis:
-                result = a.squeeze(ax)
-        else:
-            result = a.squeeze(axis)
+        result = a.squeeze(axis)
     return result
 
 
