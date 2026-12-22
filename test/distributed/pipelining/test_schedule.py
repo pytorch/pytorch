@@ -3616,6 +3616,20 @@ class TestScheduleLowering(ScheduleLoweringTestBase):
                 )
             self.assertEqual(len(result_sch[rank]), len(expected_sch[rank]))
 
+    @parametrize("same_peer", [True, False])
+    def test_defer_recv_preserves_peer_order(self, same_peer):
+        # Stage 2 consumes the second message first. Only receives from
+        # different peers can be posted out of order.
+        ranks = (0, 1, 1, 0 if same_peer else 2)
+        actions = self._parse_actions(["1RECV_F2", "2RECV_B0", "2I0", "1F2"])
+        result = _defer_recv_ops({1: actions}, lambda stage: ranks[stage])
+        expected = (
+            actions
+            if same_peer
+            else self._parse_actions(["2RECV_B0", "2I0", "1RECV_F2", "1F2"])
+        )
+        self.assertEqual(result[1], expected)
+
     def test_defer_recv_ops_no_deadlock(self):
         """Tests the issue from pytorch/pytorch#172668: RECV_F for stage 2 should not
         be placed before unrelated compute op 0F1 on the same rank, and the deferred
