@@ -12,6 +12,12 @@ This directory contains workflows and scripts to support our CI infrastructure t
 - Scheduled CI (`periodic.yml`) is a subset of trunk CI that is run every few hours on main.
 - Binary CI is run to package binaries for distribution for all platforms.
 
+## Build settings
+
+The CMake settings and the runtime dependencies of the binary builds are not in the
+workflow files. They are selected by build variant, profile and platform; see
+[cmake/presets/README.md](../../cmake/presets/README.md).
+
 ## Templates
 
 Templates written in [Jinja](https://jinja.palletsprojects.com/en/3.0.x/) are located in the `.github/templates` directory

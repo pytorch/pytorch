@@ -50,6 +50,7 @@ env:
   SHA1: ${{ github.event.pull_request.head.sha || github.sha }}
   SKIP_ALL_TESTS: 1
   OS: !{{ os }}
+  PYTORCH_TARGET_PLATFORM: !{{ "windows-arm64" if os == "windows-arm64" else "windows-x86_64" }}
 {%- if os == "windows-arm64" %}
   PYTORCH_ROOT: /pytorch
   DOWNLOADS_DIR: c:\temp\downloads
@@ -146,7 +147,6 @@ jobs:
       DESIRED_PYTHONS: "!{{ lane['configs'] | map(attribute='python_version') | join(' ') }}"
       BUILD_NAME_PREFIX: "wheel-py"
       BUILD_NAME_SUFFIX: "!{{ build_name_suffix }}"
-      PYTORCH_EXTRA_INSTALL_REQUIREMENTS: "!{{ lane_first['pytorch_extra_install_requirements'] | d('') }}"
     steps:
 {%- if os == "windows-arm64" %}
       - name: Populate binary env
