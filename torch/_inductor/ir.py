@@ -7996,8 +7996,19 @@ class ConcatKernel(NopKernel):
             ):
                 op_names.append(input_buffer.get_operation_name())
 
-        if len(op_names) > 1 and V.graph.has_feature(device, BackendFeature.FOREACH):
+        foreach = len(op_names) > 1 and V.graph.has_feature(
+            device, BackendFeature.FOREACH
+        )
+        if foreach:
             V.graph.register_operation_list(op_names)
+        slice_writers = [
+            buf.get_operation_name()
+            for buf in concat_kernel.inputs
+            if isinstance(buf, ComputedBuffer)
+            and not (foreach and buf.get_operation_name() in op_names)
+        ]
+        if len(slice_writers) > 1:
+            V.graph.concat_slice_groups.append(slice_writers)
 
         concat_kernel.name = V.graph.register_buffer(concat_kernel)
         concat_kernel.inputs = cls.unwrap_storage(concat_kernel.inputs)
