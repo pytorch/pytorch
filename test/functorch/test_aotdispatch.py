@@ -8749,6 +8749,34 @@ class TestPartitioning(AOTTestCase):
         self.assertEqual(x.grad, x.cos() * x.sin().exp())
 
     @unittest.skipIf(not USE_NETWORKX, "networkx not available")
+    @parametrize(
+        "partition_fn,num_backward_extractions",
+        [
+            (min_cut_rematerialization_partition, 1),
+            # Saves the output of exp, which the backward then turns out not to use.
+            (default_partition, 2),
+        ],
+        name_fn=lambda partition_fn, _: partition_fn.__name__,
+    )
+    def test_backward_extracted_again_only_if_inputs_change(
+        self, partition_fn, num_backward_extractions
+    ):
+        from torch._functorch import partitioners
+
+        x = torch.randn(4, requires_grad=True)
+        with patch.object(
+            partitioners,
+            "_extract_graph_with_inputs_outputs",
+            side_effect=partitioners._extract_graph_with_inputs_outputs,
+        ) as extract:
+            fn = aot_function(lambda x: x.sin().exp(), nop, partition_fn=partition_fn)
+            out = fn(x)
+        subgraphs = [call.args[4] for call in extract.call_args_list]
+        self.assertEqual(subgraphs.count("backward"), num_backward_extractions)
+        out.sum().backward()
+        self.assertEqual(x.grad, x.cos() * x.sin().exp())
+
+    @unittest.skipIf(not USE_NETWORKX, "networkx not available")
     def test_partitioned_backward_nodes_are_backward_tagged(self):
         from torch._functorch.partitioners import CheckpointPolicy
 

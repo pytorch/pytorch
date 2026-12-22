@@ -1404,13 +1404,16 @@ def _extract_fwd_bwd_modules(
     if saved_opaque_nodes is None:
         saved_opaque_nodes = []
 
-    bwd_graph = _extract_graph_with_inputs_outputs(
-        joint_module.graph,
+    candidate_bwd_inputs = (
         saved_sym_nodes
         + saved_opaque_nodes
         + saved_values
         + tangent_inputs
-        + bwd_seed_offset_inputs,
+        + bwd_seed_offset_inputs
+    )
+    bwd_graph = _extract_graph_with_inputs_outputs(
+        joint_module.graph,
+        candidate_bwd_inputs,
         bwd_outputs,
         bwd_outputs_descs,
         "backward",
@@ -1532,8 +1535,7 @@ def _extract_fwd_bwd_modules(
                         f"i={i}, no_vc_check_start_idx={no_vc_check_start_idx}, len(saved_values)={len(saved_values)}"
                     )
 
-        # Now, we re-generate the fwd/bwd graphs.
-        # NB: This might increase compilation time, but I doubt it matters
+        # Now, we re-generate the fwd graph, and the bwd graph if its inputs changed.
         # Convention for saved acts is (tensors_with_vc_check, tensors_no_vc_check, opaque_objects, symints, opaque_nodes)
         fwd_graph = _extract_graph_with_inputs_outputs(
             joint_module.graph,
@@ -1558,20 +1560,25 @@ def _extract_fwd_bwd_modules(
             "forward",
             ignore_must_be_in_fw_bw=ignore_must_be_in_fw_bw,
         )
-        bwd_graph = _extract_graph_with_inputs_outputs(
-            joint_module.graph,
+        bwd_inputs = (
             saved_sym_nodes
             + saved_values
             + saved_opaque_objects
             + saved_opaque_nodes
             + tangent_inputs
             + bwd_seed_offset_inputs
-            + backward_state_inputs,
-            bwd_outputs,
-            bwd_outputs_descs,
-            "backward",
-            ignore_must_be_in_fw_bw=ignore_must_be_in_fw_bw,
+            + backward_state_inputs
         )
+        # With the same inputs, the graph extracted above is already the result.
+        if bwd_inputs != candidate_bwd_inputs:
+            bwd_graph = _extract_graph_with_inputs_outputs(
+                joint_module.graph,
+                bwd_inputs,
+                bwd_outputs,
+                bwd_outputs_descs,
+                "backward",
+                ignore_must_be_in_fw_bw=ignore_must_be_in_fw_bw,
+            )
     else:
         # Raw fwd/bwd split for direct execution without autograd
         fwd_graph = _extract_graph_with_inputs_outputs(
