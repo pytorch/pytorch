@@ -830,6 +830,7 @@ def user_defined_triton_kernel_transitive_closure(
                     and (
                         symbol.__name__ == "triton"
                         or symbol.__name__.startswith("triton.")
+                        or symbol.__name__ == "math"
                     )
                 ):
                     # Module objects have __name__ but not __module__, so they
@@ -3932,6 +3933,9 @@ class PythonWrapperCodegen(CodeGen):
         self.writeline(line)
 
     def generate_scatter_fallback(self, node: ir.ScatterFallback):
+        node.codegen_comment(
+            self, self.scatter_fallback_kernel_name(node.get_kernel_name())
+        )
         self.writeline(ScatterFallbackLine(self, node))
 
     def scatter_fallback_kernel_name(self, kernel_name: str) -> str:
@@ -3998,6 +4002,7 @@ class PythonWrapperCodegen(CodeGen):
             else:
                 indices.append(None)
 
+        node.codegen_comment(self)
         self.writeline(IndexPutFallbackLine(self, node, indices))
 
     def _generate_index_put_fallback(self, kernel, x, indices, values, accumulate):
@@ -4097,6 +4102,7 @@ class PythonWrapperCodegen(CodeGen):
             stack.enter_context(self.wrapper_call.indent())
             if config.profiler_mark_wrapper_call:
                 self.generate_profiler_mark_wrapper_call(stack)
+            self.generate_wrapper_call_locals()
             if config.profile_bandwidth:
                 self.generate_start_graph()
 
@@ -5693,6 +5699,9 @@ class PythonWrapperCodegen(CodeGen):
         )
         stack.enter_context(self.wrapper_call.indent())
 
+    def generate_wrapper_call_locals(self) -> None:
+        """Declare locals after the wrapper call's profiler record, so they are destroyed first."""
+
     def generate_start_graph(self):
         self.wrapper_call.writeline("start_graph()")
 
@@ -6598,12 +6607,13 @@ class PythonWrapperCodegen(CodeGen):
             self.make_comment(
                 f"{self.comment} [Provenance debug handles] {kernel_name}:{debug_handle}"
             )
-            if config.trace.provenance_profiler_markers and not V.graph.cpp_wrapper:
-                self.writeline(
-                    ProfilerMarkerLine(
-                        f"inductor_provenance:{kernel_name}:{debug_handle}"
-                    )
+            if config.trace.provenance_profiler_markers:
+                self.write_provenance_profiler_marker(
+                    f"inductor_provenance:{kernel_name}:{debug_handle}"
                 )
+
+    def write_provenance_profiler_marker(self, marker: str) -> None:
+        self.writeline(ProfilerMarkerLine(marker))
 
     def make_buffer_reuse(self, old: BufferLike, new: BufferLike, delete_old: bool):
         if old.get_dtype() != new.get_dtype():

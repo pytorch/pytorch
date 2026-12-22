@@ -43,6 +43,7 @@ std::ostream& operator<<(std::ostream& os, const Usage& u) {
 struct HookCall {
   ReclaimContext context;
   int64_t stats_reserved;
+  int64_t stats_max_split_size;
   std::vector<ReclaimCandidate> candidates;
 };
 
@@ -228,6 +229,7 @@ class AllocFailReclaimHookTest : public ::testing::Test {
           calls_.push_back(HookCall{
               ctx,
               ctx.stats ? ctx.stats->reserved_bytes[kAggregate].current : -1,
+              ctx.stats ? ctx.stats->max_split_size : 0,
               std::vector<ReclaimCandidate>(
                   candidates.begin(), candidates.end())});
           return policy(ctx, candidates);
@@ -303,6 +305,20 @@ TEST_F(AllocFailReclaimHookTest, HookSeesContextAndCandidates) {
   }
   std::sort(reclaimable.begin(), reclaimable.end());
   EXPECT_EQ(reclaimable, (std::vector<size_t>{page_, 6 * page_}));
+}
+
+TEST_F(AllocFailReclaimHookTest, HookSeesMaxSplitSizeInEffect) {
+  // Set after the device allocator was created. No block reaches the limit, so
+  // the allocations are the same as without it.
+  c10::CachingAllocator::setAllocatorSettings(
+      "expandable_segments:True,max_split_size_mb:1024");
+  buildTwoFreeBlocks();
+  installRecordingHook(largestFirst);
+
+  requestPages(7);
+
+  ASSERT_EQ(calls_.size(), 1);
+  EXPECT_EQ(calls_.front().stats_max_split_size, int64_t{1024} << 20);
 }
 
 TEST_F(AllocFailReclaimHookTest, LargestFirstReleasesOnlyChosenBlock) {

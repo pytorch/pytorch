@@ -625,7 +625,8 @@ use_torch_profiler_benchmarker: bool = Config(
 max_autotune = os.environ.get("TORCHINDUCTOR_MAX_AUTOTUNE") == "1"
 
 # enable slow autotuning passes to select pointwise algorithms. Until
-# max_autotune_reduction stops defaulting to None, this also covers reductions.
+# max_autotune_reduction and max_autotune_foreach stop defaulting to None,
+# this also covers reductions and the foreach heuristic.
 max_autotune_pointwise = os.environ.get("TORCHINDUCTOR_MAX_AUTOTUNE_POINTWISE") == "1"
 
 # Widen the configs tried for reduction, persistent reduction and split
@@ -637,6 +638,16 @@ max_autotune_pointwise = os.environ.get("TORCHINDUCTOR_MAX_AUTOTUNE_POINTWISE") 
 # kernels.
 max_autotune_reduction: bool | None = get_tristate_env(
     "TORCHINDUCTOR_MAX_AUTOTUNE_REDUCTION"
+)
+
+# Widen the num_warps configs tried by the `foreach` heuristic, which handles
+# combo kernels that are not autotuned. None follows max_autotune_pointwise.
+# max_autotune=True enables this regardless.
+# TODO: once no callers rely on max_autotune_pointwise also covering the
+# foreach heuristic (they set max_autotune_foreach=True instead), default this
+# to False and remove the None fallback.
+max_autotune_foreach: bool | None = get_tristate_env(
+    "TORCHINDUCTOR_MAX_AUTOTUNE_FOREACH"
 )
 
 # enable slow autotuning passes to select gemm algorithms
@@ -2448,6 +2459,11 @@ class triton:
     Config specific to codegen/triton.py
     """
 
+    # Emit reductions reading the kernel module's REDUCTION_ORDER global
+    # (default None, inheriting Triton's default) so a plugin can pick per kernel.
+    per_kernel_reduction_order: bool = (
+        os.environ.get("TORCHINDUCTOR_PER_KERNEL_REDUCTION_ORDER", "0") == "1"
+    )
     # torchTLX enablement. None (off) means TLX is never considered (standard
     # Inductor behavior); "allow" lets TLX compete via autotuning; "force"
     # uses only TLX templates plus forced epilogue fusion. Also a no-op
@@ -3790,9 +3806,15 @@ class trace:
         os.environ.get("TORCH_COMPILE_DEBUG_EXTEND", "0") == "1"
     )
 
-    # Emit a zero-length profiler event "inductor_provenance:<kernel>:<debug_handle>"
-    # before each Python wrapper kernel launch that has a provenance debug handle,
-    # so kernels in any profiler trace can be joined to the provenance artifacts.
+    # Emit a profiler event "inductor_provenance:<kernel>:<debug_handle>" at each
+    # kernel launch with a provenance debug handle (needs provenance tracking), so
+    # profiler traces can be joined to the provenance artifacts. Per wrapper:
+    # - Python wrapper: a zero-length event just before the launch.
+    # - AOTInductor: a record held open until the next call site, so a launch's
+    #   External id names its call site or a record nested in it. Costs a
+    #   RecordFunction per call site even with no profiler attached; CUDA graph
+    #   replays emit none.
+    # - JIT cpp_wrapper (non-AOT) and the constant-folding graph: nothing.
     provenance_profiler_markers = (
         os.environ.get("TORCHINDUCTOR_PROVENANCE_PROFILER_MARKERS", "0") == "1"
     )
