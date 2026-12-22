@@ -23,14 +23,18 @@
 # weights = torch.load(buf, weights_only = True)
 
 import functools as _functools
+import io
 import warnings
 
 from _codecs import encode
 from collections import Counter, OrderedDict
 from collections.abc import Callable
 from pickle import (
+    ADDITEMS,
     APPEND,
     APPENDS,
+    BINBYTES,
+    BINBYTES8,
     BINFLOAT,
     BINGET,
     BININT,
@@ -39,27 +43,36 @@ from pickle import (
     BINPERSID,
     BINPUT,
     BINUNICODE,
+    BINUNICODE8,
     BUILD,
+    BYTEARRAY8,
     bytes_types,
     decode_long,
     EMPTY_DICT,
     EMPTY_LIST,
     EMPTY_SET,
     EMPTY_TUPLE,
+    FRAME,
+    FROZENSET,
     GLOBAL,
     LONG1,
     LONG_BINGET,
     LONG_BINPUT,
     MARK,
+    MEMOIZE,
     NEWFALSE,
     NEWOBJ,
+    NEWOBJ_EX,
     NEWTRUE,
     NONE,
     PROTO,
     REDUCE,
     SETITEM,
     SETITEMS,
+    SHORT_BINBYTES,
     SHORT_BINSTRING,
+    SHORT_BINUNICODE,
+    STACK_GLOBAL,
     STOP,
     TUPLE,
     TUPLE1,
@@ -314,19 +327,134 @@ def get_globals_in_pkl(file) -> set[str]:
             raise UnpicklingError(f"Unsupported operand {key[0]}")
 
 
+# Based on pickle._Unframer, handles FRAME opcode introduced in protocol 4
+class _Unframer:
+    def __init__(self, file_read, file_readline) -> None:
+        self.file_read = file_read
+        self.file_readline = file_readline
+        self.current_frame: io.BytesIO | None = None
+
+    def read(self, n):
+        if not self.current_frame:
+            return self.file_read(n)
+        data = self.current_frame.read(n)
+        if not data and n != 0:
+            self.current_frame = None
+            return self.file_read(n)
+        if len(data) < n:
+            raise UnpicklingError("pickle exhausted before end of frame")
+        return data
+
+    def readline(self):
+        if not self.current_frame:
+            return self.file_readline()
+        data = self.current_frame.readline()
+        if not data:
+            self.current_frame = None
+            return self.file_readline()
+        if data[-1] != b"\n"[0]:
+            raise UnpicklingError("pickle exhausted before end of frame")
+        return data
+
+    def load_frame(self, frame_size):
+        if self.current_frame and self.current_frame.read() != b"":
+            raise UnpicklingError(
+                "beginning of a new frame before end of current frame"
+            )
+        self.current_frame = io.BytesIO(self.file_read(frame_size))
+
+
 class Unpickler:
     def __init__(self, file, *, encoding: str = "bytes"):
         self.encoding = encoding
-        self.readline = file.readline
-        self.read = file.read
+        self._file_readline = file.readline
+        self._file_read = file.read
         self.memo: dict[int, Any] = {}
         self.proto: int = -1
+
+    def _find_global(self, module: str, name: str):
+        full_path = f"{module}.{name}"
+        if module in _blocklisted_modules:
+            raise UnpicklingError(
+                f"Trying to load unsupported GLOBAL {full_path} whose module {module} is blocked."
+            )
+        if full_path in _get_allowed_globals():
+            return _get_allowed_globals()[full_path]
+        if full_path in _get_user_allowed_globals():
+            return _get_user_allowed_globals()[full_path]
+        if full_path in (
+            [
+                "torch.distributed.device_mesh.DeviceMesh",
+                "torch.distributed.tensor._dtensor_spec.DTensorSpec",
+                "torch.distributed.tensor._dtensor_spec.TensorMeta",
+                "torch.distributed.tensor.DTensor",
+                "torch.distributed.tensor.placement_types.Partial",
+                "torch.distributed.tensor.placement_types.Replicate",
+                "torch.distributed.tensor.placement_types.Shard",
+            ]
+        ):
+            raise UnpicklingError(
+                "``torch.distributed.tensor`` must be imported to load DTensors"
+            )
+        builtins_name = "builtins"
+        if (
+            builtins_name in full_path
+            and builtins_name == full_path[: len(builtins_name)]
+        ):
+            full_path = full_path[len(builtins_name) :]
+            full_path = (
+                full_path[1:]
+                if len(full_path) > 0 and full_path[0] == "."
+                else builtins_name + full_path
+            )
+        raise UnpicklingError(
+            f"Unsupported global: GLOBAL {full_path} was not an allowed global by default. "
+            f"Please use `torch.serialization.add_safe_globals([{full_path}])` or the "
+            f"`torch.serialization.safe_globals([{full_path}])` context manager to allowlist this global "
+            "if you trust this class/function."
+        )
+
+    def _new_obj(self, cls, args, kwargs, pending_newobjs):
+        if type(args) is not tuple:
+            raise UnpicklingError(
+                f"NEWOBJ args argument must be a tuple, but got {type(args)}"
+            )
+        if type(kwargs) is not dict:
+            raise UnpicklingError(
+                f"NEWOBJ_EX kwargs argument must be a dict, but got {type(kwargs)}"
+            )
+        if cls is torch.nn.Parameter:
+            return torch.nn.Parameter(*args, **kwargs)
+        if (
+            cls not in _get_user_allowed_globals().values()
+            and cls not in _get_allowed_globals().values()
+        ):
+            raise UnpicklingError(
+                "Can only create new object for nn.Parameter or classes allowlisted "
+                f"via `add_safe_globals` but got {cls}"
+            )
+        result: Any
+        if torch._C._is_pybind11_type(cls):
+            if kwargs:
+                raise UnpicklingError(
+                    f"NEWOBJ_EX with keyword arguments is not supported for {cls}"
+                )
+            result = _PendingNewobj(cls, args)
+            pending_newobjs.add(result)
+        else:
+            result = cls.__new__(cls, *args, **kwargs)
+        if cls in torch._tensor_classes and "sparse" in cls.__module__:
+            _get_sparse_tensors_to_validate().append(result)
+        return result
 
     def load(self):
         """Read a pickled object representation from the open file.
 
         Return the reconstituted object hierarchy specified in the file.
         """
+        self._unframer = _Unframer(self._file_read, self._file_readline)
+        self.read = self._unframer.read
+        self.readline = self._unframer.readline
         self.metastack = []
         self.stack: list[Any] = []
         pending_newobjs: set[_PendingNewobj] = set()
@@ -341,70 +469,22 @@ class Unpickler:
             # Risky operators
             if key[0] == GLOBAL[0]:
                 module, name = _read_global_instruction(self.readline)
-                full_path = f"{module}.{name}"
-                if module in _blocklisted_modules:
-                    raise UnpicklingError(
-                        f"Trying to load unsupported GLOBAL {full_path} whose module {module} is blocked."
-                    )
-                if full_path in _get_allowed_globals():
-                    self.append(_get_allowed_globals()[full_path])
-                elif full_path in _get_user_allowed_globals():
-                    self.append(_get_user_allowed_globals()[full_path])
-                elif full_path in (
-                    [
-                        "torch.distributed.device_mesh.DeviceMesh",
-                        "torch.distributed.tensor._dtensor_spec.DTensorSpec",
-                        "torch.distributed.tensor._dtensor_spec.TensorMeta",
-                        "torch.distributed.tensor.DTensor",
-                        "torch.distributed.tensor.placement_types.Partial",
-                        "torch.distributed.tensor.placement_types.Replicate",
-                        "torch.distributed.tensor.placement_types.Shard",
-                    ]
-                ):
-                    raise UnpicklingError(
-                        "``torch.distributed.tensor`` must be imported to load DTensors"
-                    )
-                else:
-                    builtins_name = "builtins"
-                    if (
-                        builtins_name in full_path
-                        and builtins_name == full_path[: len(builtins_name)]
-                    ):
-                        full_path = full_path[len(builtins_name) :]
-                        full_path = (
-                            full_path[1:]
-                            if len(full_path) > 0 and full_path[0] == "."
-                            else builtins_name + full_path
-                        )
-                    raise UnpicklingError(
-                        f"Unsupported global: GLOBAL {full_path} was not an allowed global by default. "
-                        f"Please use `torch.serialization.add_safe_globals([{full_path}])` or the "
-                        f"`torch.serialization.safe_globals([{full_path}])` context manager to allowlist this global "
-                        "if you trust this class/function."
-                    )
+                self.append(self._find_global(module, name))
+            elif key[0] == STACK_GLOBAL[0]:
+                name = self.stack.pop()
+                module = self.stack.pop()
+                if type(name) is not str or type(module) is not str:
+                    raise UnpicklingError("STACK_GLOBAL requires str")
+                self.append(self._find_global(module, name))
             elif key[0] == NEWOBJ[0]:
                 args = self.stack.pop()
                 cls = self.stack.pop()
-                if cls is torch.nn.Parameter:
-                    self.append(torch.nn.Parameter(*args))
-                elif (
-                    cls in _get_user_allowed_globals().values()
-                    or cls in _get_allowed_globals().values()
-                ):
-                    result: Any
-                    if torch._C._is_pybind11_type(cls):
-                        result = _PendingNewobj(cls, args)
-                        pending_newobjs.add(result)
-                    else:
-                        result = cls.__new__(cls, *args)
-                    if cls in torch._tensor_classes and "sparse" in cls.__module__:
-                        _get_sparse_tensors_to_validate().append(result)
-                    self.append(result)
-                else:
-                    raise UnpicklingError(
-                        "Can only create new object for nn.Parameter or classes allowlisted "
-                        f"via `add_safe_globals` but got {cls}"
-                    )
+                self.append(self._new_obj(cls, args, {}, pending_newobjs))
+            elif key[0] == NEWOBJ_EX[0]:
+                kwargs = self.stack.pop()
+                args = self.stack.pop()
+                cls = self.stack.pop()
+                self.append(self._new_obj(cls, args, kwargs, pending_newobjs))
             elif key[0] == REDUCE[0]:
                 args = self.stack.pop()
                 func = self.stack[-1]
@@ -568,12 +648,12 @@ class Unpickler:
             # First and last deserializer ops
             elif key[0] == PROTO[0]:
                 self.proto = read(1)[0]
-                if self.proto != 2:
+                if self.proto > 5:
                     warnings.warn(
-                        f"Detected pickle protocol {self.proto} in the checkpoint, which was "
-                        "not the default pickle protocol used by `torch.load` (2). The weights_only "
-                        "Unpickler might not support all instructions implemented by this protocol, "
-                        "please file an issue for adding support if you encounter this.",
+                        f"Detected pickle protocol {self.proto} in the checkpoint, which is "
+                        "newer than the highest protocol supported by the weights_only "
+                        "Unpickler (5). It might not support all instructions implemented by "
+                        "this protocol, please file an issue for adding support if you encounter this.",
                         stacklevel=2,
                     )
             elif key[0] == STOP[0]:
@@ -584,6 +664,53 @@ class Unpickler:
                     )
                 rc = self.stack.pop()
                 return rc
+            # Protocol 3
+            elif key[0] == BINBYTES[0]:
+                n = unpack("<I", read(4))[0]
+                if n > maxsize:
+                    raise UnpicklingError("BINBYTES is too long")
+                self.append(read(n))
+            elif key[0] == SHORT_BINBYTES[0]:
+                n = read(1)[0]
+                self.append(read(n))
+            # Protocol 4
+            elif key[0] == FRAME[0]:
+                frame_size = unpack("<Q", read(8))[0]
+                if frame_size > maxsize:
+                    raise UnpicklingError("Frame size is too long")
+                self._unframer.load_frame(frame_size)
+            elif key[0] == SHORT_BINUNICODE[0]:
+                n = read(1)[0]
+                self.append(str(read(n), "utf-8", "surrogatepass"))
+            elif key[0] == BINUNICODE8[0]:
+                n = unpack("<Q", read(8))[0]
+                if n > maxsize:
+                    raise UnpicklingError("String is too long")
+                self.append(str(read(n), "utf-8", "surrogatepass"))
+            elif key[0] == BINBYTES8[0]:
+                n = unpack("<Q", read(8))[0]
+                if n > maxsize:
+                    raise UnpicklingError("BINBYTES8 is too long")
+                self.append(read(n))
+            elif key[0] == ADDITEMS[0]:
+                items = self.pop_mark()
+                set_obj = self.stack[-1]
+                if type(set_obj) is not set:
+                    raise UnpicklingError(
+                        f"Can only add items to sets, but got {type(set_obj)}"
+                    )
+                set_obj.update(items)
+            elif key[0] == FROZENSET[0]:
+                items = self.pop_mark()
+                self.append(frozenset(items))
+            elif key[0] == MEMOIZE[0]:
+                self.memo[len(self.memo)] = self.stack[-1]
+            # Protocol 5 (out-of-band buffers are not supported)
+            elif key[0] == BYTEARRAY8[0]:
+                n = unpack("<Q", read(8))[0]
+                if n > maxsize:
+                    raise UnpicklingError("BYTEARRAY8 is too long")
+                self.append(bytearray(read(n)))
             else:
                 raise UnpicklingError(f"Unsupported operand {key[0]}")
 
