@@ -20,17 +20,17 @@ jobs:
       runner: mt-l-x86iamx-8-16
       docker-image: ${{ inputs.docker-image }}
       script: |
-        ./scripts/lint_urls.sh $(
-          if [ "${{ github.event_name }}" = "pull_request" ]; then
-            echo "${{ github.event.pull_request.base.sha }}" "${{ github.event.pull_request.head.sha }}"
-          else
-            echo "${{ github.event.before }}" "${{ github.sha }}"
-          fi
-        ) || {
+        refs=()
+        if [ "${{ github.event_name }}" = "pull_request" ]; then
+          refs=("${{ github.event.pull_request.base.sha }}" "${{ github.event.pull_request.head.sha }}")
+        elif [ "${{ github.event_name }}" = "push" ]; then
+          refs=("${{ github.event.before }}" "${{ github.sha }}")
+        fi
+        ./scripts/lint_urls.sh "${refs[@]}" || {
           echo
-          echo "URL lint failed."
-          echo "If this is a transient outage, you can bypass it by adding the \`skip-url-lint\` label to your PR."
-          echo "Or add \`@lint-ignore\` somewhere on the same line as the URL you want to skip checking."
+          echo "URL lint failed. Check the errors above."
+          echo "For a transient URL outage on a PR, add the \`skip-url-lint\` label to that PR."
+          echo "To skip a URL, add \`@lint-ignore\` after it on the same line."
           exit 1
         }
 
@@ -41,13 +41,13 @@ jobs:
       runner: mt-l-x86iamx-8-16
       docker-image: ${{ inputs.docker-image }}
       script: |
-        ./scripts/lint_xrefs.sh $(
-          if [ "${{ github.event_name }}" = "pull_request" ]; then
-            echo "${{ github.event.pull_request.base.sha }}" "${{ github.event.pull_request.head.sha }}"
-          else
-            echo "${{ github.event.before }}" "${{ github.sha }}"
-          fi
-        ) || {
+        refs=()
+        if [ "${{ github.event_name }}" = "pull_request" ]; then
+          refs=("${{ github.event.pull_request.base.sha }}" "${{ github.event.pull_request.head.sha }}")
+        elif [ "${{ github.event_name }}" = "push" ]; then
+          refs=("${{ github.event.before }}" "${{ github.sha }}")
+        fi
+        ./scripts/lint_xrefs.sh "${refs[@]}" || {
           echo
           echo "Xref lint failed."
           echo "If this is a transient outage, you can bypass it by adding the \`skip-xref-lint\` label to your PR."
