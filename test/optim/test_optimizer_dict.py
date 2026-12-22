@@ -8,16 +8,7 @@ import torch
 import torch._dynamo
 from torch import nn
 from torch._dynamo.testing import CompileCounter
-from torch.optim import (
-    Adagrad,
-    Adam,
-    AdamW,
-    LBFGS,
-    Muon,
-    OptimizerDict,
-    RMSprop,
-    SGD,
-)
+from torch.optim import Adagrad, Adam, AdamW, LBFGS, Muon, OptimizerDict, RMSprop, SGD
 from torch.optim.lr_scheduler import LambdaLR, OneCycleLR, SequentialLR, StepLR
 from torch.optim.optimizer import (
     register_optimizer_step_post_hook,
@@ -222,7 +213,9 @@ class TestOptimizerDict(TestCase):
         self._assert_matches_separate(model, opt, ref_model, ref_opts)
         self.assertEqual(scaler.get_scale(), 512.0)
 
-    @parametrize("optimizer_cls", [Adagrad, Adam, AdamW, SGD])
+    @parametrize(
+        "optimizer_cls", [Adagrad, Adam, AdamW, SGD], name_fn=lambda cls: cls.__name__
+    )
     @parametrize("nested", [False, True])
     def test_grad_scaler_fused_fp16(self, optimizer_cls, nested):
         def make():
@@ -259,13 +252,15 @@ class TestOptimizerDict(TestCase):
 
     def test_grad_scaler_passed_to_step(self):
         class TakesGradScaler(SGD):
+            _step_supports_amp_scaling = True
+
             def step(self, closure=None, *, grad_scaler=None):
                 return super().step(closure)
 
         p, q = nn.Parameter(torch.ones(2)), nn.Parameter(torch.ones(2))
         opt = OptimizerDict(
             {
-                "custom": TakesGradScaler([p], lr=1.0, fused=True),
+                "custom": TakesGradScaler([p], lr=1.0),
                 "sgd": SGD([q], lr=1.0, fused=True),
             }
         )
