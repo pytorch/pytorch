@@ -1,6 +1,7 @@
 # Owner(s): ["module: dynamo"]
 """Tests for nb_index_impl: unified __index__ / operator.index protocol in Dynamo."""
 
+import collections
 import operator
 
 import torch
@@ -344,6 +345,30 @@ class NbIndexTests(TestCase):
         eager_result = fn(torch.tensor(0))
         self.assertIn("NoneType", result)
         self.assertEqual(result, eager_result)
+
+    def test_int_subclass_index_not_called(self):
+        # _PyNumber_Index returns an int subclass as is, without __index__.
+        class MyInt(int):
+            def __index__(self):
+                return 99
+
+        def fn(x):
+            lst = [1, 2, 3]
+            del lst[MyInt(1)]
+            lst[MyInt(0)] = 7
+            lst *= MyInt(2)
+            d = collections.deque([1, 2, 3])
+            d.rotate(MyInt(1))
+            return (
+                lst,
+                list(d),
+                [1, 2] * MyInt(2),
+                x.size()[MyInt(0)],
+                slice(MyInt(1), None).indices(MyInt(5)),
+            )
+
+        x = torch.ones(1)
+        self.assertEqual(torch.compile(fn, backend="eager", fullgraph=True)(x), fn(x))
 
     # --- Tensor __index__ ---
 

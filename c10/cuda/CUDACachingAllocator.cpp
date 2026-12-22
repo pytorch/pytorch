@@ -244,6 +244,11 @@ struct Block {
   BlockPool* pool{nullptr}; // owning memory pool
   void* ptr{nullptr}; // memory address
   bool allocated{false}; // in-use flag
+  // Whether stats.oversize_allocations and stats.oversize_segments count this
+  // block. max_split_size can change between the increase and the decrease.
+  // oversize_segment follows merges, as context_when_segment_allocated does.
+  bool oversize_allocation{false};
+  bool oversize_segment{false};
   bool mapped{true}; // is the virtual address range this Block references
                      // backed by physical pages. Always true when
                      // expandable_segment_ is null. When false
@@ -804,7 +809,7 @@ struct ExpandableSegment {
         // of device memory is the direct scalar read in
         // _local_scalar_dense_cuda_impl, which requires this allocator's
         // raw_deleter, and IPC-rebuilt storages install their own deleter
-        // (_new_shared_cuda).
+        // (_new_shared_device).
         /*host_access=*/header.handle_type !=
             Expandable_Segments_Handle_Type::FABRIC_HANDLE);
 // older build setups (e.g. multiwheels) do not have this syscall, added 2020
@@ -2521,7 +2526,9 @@ class DeviceCachingAllocator {
       stats.active_bytes[stat_type].increase(block->size);
       stats.requested_bytes[stat_type].increase(block->requested_size);
     });
-    if (block->size >= AcceleratorAllocatorConfig::max_split_size())
+    block->oversize_allocation =
+        block->size >= AcceleratorAllocatorConfig::max_split_size();
+    if (block->oversize_allocation)
       stats.oversize_allocations.increase(1);
 
     auto allocated_bytes_gauge =
@@ -2796,7 +2803,7 @@ class DeviceCachingAllocator {
         block->pool->owner_MempoolId(),
         context ? context : block->context_when_allocated);
 
-    if (block->size >= AcceleratorAllocatorConfig::max_split_size())
+    if (block->oversize_allocation)
       stats.oversize_allocations.decrease(1);
 
     // If the block has been used on more than one stream, handle accordingly.
@@ -2978,7 +2985,11 @@ class DeviceCachingAllocator {
   /** Returns a copy of the memory allocator stats **/
   DeviceStats getStats() const {
     std::lock_guard<std::recursive_mutex> lock(mutex);
-    return stats;
+    DeviceStats result = stats;
+    // The setting in effect, which can change at runtime.
+    result.max_split_size =
+        static_cast<int64_t>(AcceleratorAllocatorConfig::max_split_size());
+    return result;
   }
 
   /** Resets the historical accumulation stats for the device **/
@@ -4266,6 +4277,7 @@ class DeviceCachingAllocator {
         dst->next->prev = dst;
       }
     }
+    dst->oversize_segment = dst->oversize_segment || src->oversize_segment;
     const size_t subsumed_size = src->size;
     dst->size += subsumed_size;
     // NOLINTNEXTLINE(clang-analyzer-deadcode.DeadStores)
@@ -4663,7 +4675,9 @@ class DeviceCachingAllocator {
             size);
       }
     });
-    if (size >= AcceleratorAllocatorConfig::max_split_size())
+    p.block->oversize_segment =
+        size >= AcceleratorAllocatorConfig::max_split_size();
+    if (p.block->oversize_segment)
       stats.oversize_segments.increase(1);
     auto reserved_bytes_gauge =
         STATIC_GAUGE(pytorch.CUDACachingAllocator.reserved_bytes);
@@ -4714,9 +4728,12 @@ class DeviceCachingAllocator {
     key.size = (key.size < AcceleratorAllocatorConfig::max_split_size())
         ? AcceleratorAllocatorConfig::max_split_size()
         : key.size;
+    // A split block, which is not a whole segment, is skipped. Blocks of
+    // max_split_size or more are split only if max_split_size_mb was lowered
+    // after the split.
     auto it = pool.blocks.lower_bound(&key);
     if (it == pool.blocks.end() || (*it)->stream != p.stream() ||
-        (*it)->expandable_segment_) {
+        (*it)->expandable_segment_ || (*it)->is_split()) {
       // No single block is large enough; free multiple oversize blocks,
       // starting with the largest
       if (it == pool.blocks.begin())
@@ -4732,7 +4749,7 @@ class DeviceCachingAllocator {
         if (!is_first) {
           --it;
         }
-        if (!(*cur)->expandable_segment_) {
+        if (!(*cur)->expandable_segment_ && !(*cur)->is_split()) {
           totalReleased += (*cur)->size;
           release_block(*cur, context);
         }
@@ -4825,6 +4842,9 @@ class DeviceCachingAllocator {
     if (candidates.empty()) {
       return false;
     }
+    // The setting in effect, as getStats() reports it.
+    stats.max_split_size =
+        static_cast<int64_t>(AcceleratorAllocatorConfig::max_split_size());
     const ReclaimContext reclaim_context{
         device_id,
         p.stream(),
@@ -4969,7 +4989,7 @@ class DeviceCachingAllocator {
         stats.reserved_bytes[static_cast<int64_t>(StatType::AGGREGATE)]
             .current);
 
-    if (block->size >= AcceleratorAllocatorConfig::max_split_size())
+    if (block->oversize_segment)
       stats.oversize_segments.decrease(1);
     pool->erase_from_blocks(block);
     delete block;
@@ -5699,12 +5719,16 @@ class NativeCachingAllocator : public CUDAAllocator {
           block->pool->owner_PrivatePool->allocator());
   }
 
-  ShareableHandle shareIpcHandle(void* ptr) override {
+  ShareableHandle getShareIpcHandle(void* ptr) override {
     Block* block = get_allocated_block(ptr);
     if (!block) {
       TORCH_CHECK(false, "invalid device pointer: ", ptr);
     }
     return device_allocator[block->device]->shareIpcHandle(block);
+  }
+
+  ShareableHandle shareIpcHandle(void* ptr) override {
+    return getShareIpcHandle(ptr);
   }
 
   void recordStream(const DataPtr& ptr, cuda::CUDAStream stream) override {

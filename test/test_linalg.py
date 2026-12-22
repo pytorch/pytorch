@@ -17,6 +17,7 @@ import math
 from math import inf, nan, isnan
 import re
 import random
+import tempfile
 from random import randrange
 from itertools import product
 from functools import reduce, partial
@@ -1519,7 +1520,6 @@ class TestLinalgDevice(_TestLinalgMixin, TestCase):
     # with XsyevBatched (see #166004 and #203815). Keep these small enough
     # for regular CUDA CI rather than relying on largeTensorTest.
     @skipCPUIfNoLapack
-    @skipCUDAIfRocm
     @skipCUDAIfNoCusolver
     @dtypes(torch.float32)
     @parametrize("batch_size", [65535, 65536, 100000])
@@ -5285,6 +5285,36 @@ class TestLinalgDevice(_TestLinalgMixin, TestCase):
         self.assertEqual(torch.linalg.inv(a), torch.linalg.inv(a.cpu()))
         self.assertEqual(torch.linalg.solve(a, b), torch.linalg.solve(a.cpu(), b.cpu()))
 
+    @onlyCUDA
+    @dtypes(torch.float32, torch.float64)
+    @precisionOverride({torch.float32: 1e-4})
+    def test_linalg_svd_large_batch(self, device, dtype):
+        # rocSOLVER refuses batched launches above 65535 matrices
+        # (https://github.com/pytorch/pytorch/issues/200879), so the batch must
+        # exceed that to exercise the 65535-element chunking.
+        batch = 2 * 65535 + 1
+        a = torch.randn(batch, 3, 3, device=device, dtype=dtype)
+        # Rank-deficient matrices also take the ill-conditioned SVD path on ROCm
+        a_singular = a.clone()
+        a_singular[..., 2] = a_singular[..., 1]
+        for x in (a, a_singular):
+            self.assertEqual(torch.linalg.svdvals(x), torch.linalg.svdvals(x.cpu()))
+            U, S, Vh = torch.linalg.svd(x)
+            self.assertEqual(U @ torch.diag_embed(S) @ Vh, x)
+
+    @onlyCUDA
+    @skipCUDAIfNotRocm  # cuSOLVER batched eigh limits differ, see #166004; drop once #203815 lands
+    @dtypes(torch.float32, torch.float64)
+    @precisionOverride({torch.float32: 1e-4})
+    def test_linalg_eigh_large_batch(self, device, dtype):
+        # See test_linalg_svd_large_batch
+        batch = 2 * 65535 + 1
+        a = torch.randn(batch, 3, 3, device=device, dtype=dtype)
+        a = a @ a.mT
+        self.assertEqual(torch.linalg.eigvalsh(a), torch.linalg.eigvalsh(a.cpu()))
+        L, Q = torch.linalg.eigh(a)
+        self.assertEqual(Q @ torch.diag_embed(L) @ Q.mT, a)
+
     @dtypes(*floating_and_complex_types())
     @precisionOverride({torch.float32: 1e-2, torch.complex64: 1e-2,
                         torch.float64: 1e-8, torch.complex128: 1e-8})
@@ -5627,6 +5657,27 @@ class TestLinalgDevice(_TestLinalgMixin, TestCase):
 
         with torch.no_grad():
             torch.matmul(a, b, out=c)
+
+    @dtypes(torch.float, torch.complex64)
+    def test_matmul_vector_matrix_out(self, device, dtype):
+        a = make_tensor((4,), device=device, dtype=dtype)
+        b = make_tensor((4, 3), device=device, dtype=dtype)
+        expected = a @ b
+
+        out = torch.empty(3, device=device, dtype=dtype)
+        with warnings.catch_warnings(record=True) as w:
+            warnings.simplefilter("always")
+            torch.matmul(a, b, out=out)
+        self.assertEqual(len(w), 0)
+        self.assertEqual(out, expected)
+
+        # A stepped out keeps its strides, and the elements between its entries are not touched.
+        base = torch.zeros(6, device=device, dtype=dtype)
+        out = base[::2]
+        torch.matmul(a, b, out=out)
+        self.assertEqual(out.stride(), (2,))
+        self.assertEqual(base[::2], expected)
+        self.assertEqual(base[1::2], torch.zeros(3, device=device, dtype=dtype))
 
     @dtypes(torch.float, torch.complex64)
     def test_tensordot_out_kernel_errors_with_autograd(self, device, dtype):
@@ -6856,9 +6907,17 @@ class TestLinalgDevice(_TestLinalgMixin, TestCase):
     @dtypesIfCUDA(torch.bfloat16)
     @dtypesIfCPU(torch.bfloat16, torch.float16, torch.float32)
     @dtypes(torch.bfloat16, torch.float16)
+    @decorateIf(
+        unittest.skip('XPU int4 dequant (used for M > 1) requires N % 16 == 0'),
+        lambda p: p['n'] % 16 == 8 and torch.device(p['device']).type == 'xpu',
+    )
+    @decorateIf(
+        skipIfTorchDynamo("dynamo's eager_noexcept backend rewraps the expected RuntimeError"),
+        lambda p: p['n'] % 16 == 8,
+    )
     @parametrize("m", [32, 64])
     @parametrize("k", [32, 64])
-    @parametrize("n", [48, 64])
+    @parametrize("n", [40, 48, 64])
     @decorateIf(
         unittest.skip('requires SM80 or later'),
         lambda p: torch.device(p['device']).type == 'cuda' and (not PLATFORM_SUPPORTS_BF16),
@@ -6926,6 +6985,23 @@ class TestLinalgDevice(_TestLinalgMixin, TestCase):
             return torch._weight_int4pack_mm(
                 a, b_int4pack, q_group, b_scales_and_zeros
             )
+
+        if self.device_type == 'cpu' and n % 16 != 0:
+            with self.assertRaisesRegex(RuntimeError, "dividable by 16"):
+                convert_weight_to_int4pack(b_bf16)
+            return
+
+        if TEST_WITH_ROCM and self.device_type == 'cuda' and n % 16 == 8:
+            # ROCm packs N in 16-row tiles: the pack op rejects N % 16 in 1..8 and the mm op rejects an odd B.size(0)
+            with self.assertRaisesRegex(RuntimeError, "N % 16 must be 0 or greater than 8"):
+                convert_weight_to_int4pack(b_bf16)
+            _, b_scales_and_zeros = _group_quantize_tensor(b_bf16, n_bit=4, q_group_size=q_group)
+            b_int4pack = torch.zeros(
+                (n // 8, k // (inner_k_tiles * 16), 32, inner_k_tiles // 2), dtype=torch.int32, device=device
+            )
+            with self.assertRaisesRegex(RuntimeError, r"B.size\(0\) must be even"):
+                weight_int4pack_mm(a_bf16, b_int4pack, b_scales_and_zeros)
+            return
 
         b_int4pack, b_scales_and_zeros_bf16 = convert_weight_to_int4pack(b_bf16)
 
@@ -8743,7 +8819,6 @@ class TestLinalgDevice(_TestLinalgMixin, TestCase):
     @slowTest
     @skipCPUIfNoLapack
     @skipCUDAIfNoCusolver
-    @skipIfRocmVersionInRange([10, 2], [10, 3], "rocSOLVER gesvdj fails for batch > 65536, fixed by rocm-libraries#14170")
     @dtypes(*floating_and_complex_types())
     def test_lu_solve_batched_many_batches(self, device, dtype):
         def run_test(A_dims, b_dims):
@@ -13666,6 +13741,60 @@ scipy_lobpcg  | {eq_err_scipy:10.2e}  | {eq_err_general_scipy:10.2e}  | {iters2:
             check(a.as_strided((1, k), a_stride), b)
         # with a size-1 contraction dim it is the other stride that is arbitrary
         check(genf(n, 1, x_dtype).as_strided((n, 1), (1, 0)), genf(1, n, torch.int8))
+
+    @onlyCPU
+    @unittest.skipIf(
+        not (torch.backends.mkldnn.is_available() and torch.cpu._is_vnni_supported()),
+        "_int_mm only dispatches to oneDNN gemm on x86 with AVX512-VNNI",
+    )
+    @parametrize("x_dtype", [torch.int8, torch.uint8])
+    def test__int_mm_cpu_operand_layouts(self, device, x_dtype):
+        # Operands oneDNN's gemm cannot read in place must be copied for it. The matmul
+        # primitive computes with a reference kernel, so check oneDNN's verbose log
+        m, k, n = 8, 32, 16
+        mkldnn = torch.backends.mkldnn
+
+        def genf(rows, cols, dtype=torch.int8):
+            info = torch.iinfo(dtype)
+            return torch.randint(
+                info.min, info.max, (rows, cols), dtype=dtype, device=device
+            )
+
+        def int_mm_logged(a, b):
+            # oneDNN flushes each verbose line to fd 1, so capture it at the fd level
+            with tempfile.TemporaryFile() as log, warnings.catch_warnings(record=True) as warns:
+                warnings.simplefilter("always")
+                stdout = os.dup(1)
+                os.dup2(log.fileno(), 1)
+                try:
+                    with mkldnn.verbose(mkldnn.VERBOSE_ON):
+                        out = torch._int_mm(a, b)
+                finally:
+                    os.dup2(stdout, 1)
+                    os.close(stdout)
+                log.seek(0)
+                execs = [line for line in log.read().decode().splitlines() if ",exec," in line]
+            return out, execs, [str(w.message) for w in warns]
+
+        cases = [
+            # size-1 dims whose arbitrary stride is not 1
+            (genf(1, 2 * k, x_dtype).as_strided((1, k), (0, 2)), genf(k, n)),
+            (genf(m, 3, x_dtype).as_strided((m, 1), (3, 0)), genf(1, n)),
+            (genf(m, k, x_dtype), genf(k, 3).as_strided((k, 1), (3, 0))),
+            (genf(m, 1, x_dtype), genf(1, 3 * n).as_strided((1, n), (0, 3))),
+            # no unit stride, broadcast, and overlapping operands
+            (genf(m, 2 * k, x_dtype)[:, ::2], genf(k, 2 * n)[:, ::2]),
+            (genf(k, 2 * m, x_dtype)[:, ::2].t(), genf(n, 2 * k)[:, ::2].t()),
+            (genf(1, k, x_dtype).expand(m, k), genf(1, n).expand(k, n)),
+            (genf(1, m + k, x_dtype).as_strided((m, k), (1, 1)), genf(k, n)),
+        ]
+        for a, b in cases:
+            layout = f"{a.stride()} @ {b.stride()}"
+            out, execs, warns = int_mm_logged(a, b)
+            self.assertEqual(out.float(), torch.mm(a.float(), b.float()), msg=layout)
+            # a gemm call oneDNN rejects is still logged, then falls back with a warning
+            self.assertFalse(warns, msg=f"{layout} fell back from oneDNN: {warns}")
+            self.assertTrue(len(execs) == 1 and ",cpu,gemm_api," in execs[0], msg=f"{layout} did not run oneDNN gemm: {execs}")
 
     @dtypes(torch.bfloat16, torch.float32, torch.float16)
     def test_grouped_mm_cpu_unaligned(self, device, dtype):

@@ -56,10 +56,8 @@ USE_BUILDX               ?=
 BUILD_PLATFORMS          ?=
 WITH_PUSH                ?= false
 # BuildKit registry cache (buildx only), e.g. ghcr.io/pytorch/pytorch-nightly:buildcache-x.
-# Lets a builder with an empty local cache reuse the layers an earlier build
-# produced, with the same digests, so the unchanged layers of a nightly image
-# are not pushed, or pulled by users, again. Read on every build; written only
-# when pushing, and a failure to write never fails the build.
+# Written by publishing builds and read by the others (PRs), so they reuse the
+# layers of the last published image. A failure to write never fails the build.
 CACHE_REF                ?=
 # Setup buildx flags
 ifneq ("$(USE_BUILDX)","")
@@ -70,12 +68,14 @@ endif
 # Only set platforms flags if using buildx
 ifeq ("$(WITH_PUSH)","true")
 PUSH_FLAG                 = --push
-endif
+# Build from scratch, without reusing a cache that another build (e.g. a PR on
+# the same BuildKit pods) could have written.
+EXTRA_DOCKER_BUILD_FLAGS += --no-cache
 ifneq ("$(CACHE_REF)","")
-EXTRA_DOCKER_BUILD_FLAGS += --cache-from=type=registry,ref=$(CACHE_REF)
-ifeq ("$(WITH_PUSH)","true")
 EXTRA_DOCKER_BUILD_FLAGS += --cache-to=type=registry,ref=$(CACHE_REF),mode=max,image-manifest=true,oci-mediatypes=true,ignore-error=true
 endif
+else ifneq ("$(CACHE_REF)","")
+EXTRA_DOCKER_BUILD_FLAGS += --cache-from=type=registry,ref=$(CACHE_REF)
 endif
 endif
 

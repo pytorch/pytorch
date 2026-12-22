@@ -1392,6 +1392,15 @@ class Scatter(Pointwise):
             scatter_mode=self.scatter_mode,
         )
 
+    def inner_fn_free_symbols(self, unbacked_only: bool = False) -> OrderedSet[Symbol]:
+        # output_indexer runs ops to compute the scatter index (e.g. the inlined
+        # computation of an unrealized index tensor), which can use symbols.
+        index = self._index(self.ranges)
+        output_symbols = extract_free_symbols(
+            self.output_indexer, index, unbacked_only=unbacked_only
+        )
+        return super().inner_fn_free_symbols(unbacked_only) | output_symbols
+
     def store_output(
         self,
         output_name: str | None,
@@ -10477,6 +10486,19 @@ class ExternKernelNode:
     node: export_schema.Node
 
 
+# The _quantized ops with a hand-written C shim (see shim.h). Other _quantized
+# ops, e.g. wrapped_quantized_linear left undecomposed in lite mode, use the
+# proxy executor.
+_QUANTIZED_OPS_WITH_C_SHIM = OrderedSet(
+    [
+        "_quantized._wrapped_linear_prepack.default",
+        "_quantized._wrapped_quantized_linear_prepacked.default",
+        "_quantized.wrapped_fbgemm_linear_fp16_weight.default",
+        "_quantized.wrapped_fbgemm_pack_gemm_matrix_fp16.default",
+    ]
+)
+
+
 class FallbackKernel(ExternKernelAlloc):
     """
     A class that represents a fallback kernel for handling operators that are not
@@ -10915,33 +10937,22 @@ class FallbackKernel(ExternKernelAlloc):
         kernel = self.op_overload
         if kernel is None:
             raise AssertionError("Expected kernel is not None")
-        if kernel.namespace == "aten":
-            # Aten Fallback Ops
+        if kernel.namespace in ("aten", "_quantized"):
             if not isinstance(kernel, torch._ops.OpOverload):
                 raise AssertionError(type(kernel))
-            if V.graph.cpp_wrapper:
-                device = self.get_device()
-                if self._uses_aot_proxy_executor(kernel, device):
-                    self.use_runtime_dispatch = True
-                    from torchgen.aoti.fallback_ops import inductor_fallback_ops
+        if V.graph.cpp_wrapper:
+            device = self.get_device()
+            self.use_runtime_dispatch = self._uses_aot_proxy_executor(kernel, device)
+            if self.use_runtime_dispatch and kernel.namespace == "aten":
+                from torchgen.aoti.fallback_ops import inductor_fallback_ops
 
-                    if get_aten_c_shim_ops(device) is inductor_fallback_ops:
-                        # C shim v2 is torchgen-ed, which should cover all aten ops.
-                        # If you do hit a missed op, please update fallback_ops.py.
-                        log.warning(
-                            "%s is missing a c-shim implementation, using proxy executor as fallback",
-                            kernel,
-                        )
-        elif kernel.namespace == "_quantized":
-            # Internal Quantized Fallback Ops
-            if not isinstance(kernel, torch._ops.OpOverload):
-                raise AssertionError(type(kernel))
-        elif V.graph.cpp_wrapper:
-            # For non-aten OpOverload, i.e. custom ops
-            # If the op is in custom_ops_to_c_shims, generate direct function call
-            self.use_runtime_dispatch = (
-                kernel not in config.aot_inductor.custom_ops_to_c_shims
-            )
+                if get_aten_c_shim_ops(device) is inductor_fallback_ops:
+                    # C shim v2 is torchgen-ed, which should cover all aten ops.
+                    # If you do hit a missed op, please update fallback_ops.py.
+                    log.warning(
+                        "%s is missing a c-shim implementation, using proxy executor as fallback",
+                        kernel,
+                    )
 
         # Scalars the C-shim's double ABI cannot represent must use the proxy executor
         # instead; see _cshim_scalar_abi_forces_proxy.
@@ -11055,20 +11066,26 @@ class FallbackKernel(ExternKernelAlloc):
 
     @staticmethod
     def _uses_aot_proxy_executor(
-        kernel: torch._ops.OpOverload, device: torch.device | None
+        kernel: _OpOverloads, device: torch.device | None
     ) -> bool:
-        # Share codegen's c-shim availability check: an op with no c-shim
-        # is dispatched through the AOT ProxyExecutor, whose only runtime channels are an
-        # int64[] and an AtenTensorHandle[]. That is the path where a Python scalar bound
-        # to a Tensor-typed schema arg cannot be serialized (fill_args has no channel for
-        # it). C-shim ops handle scalar-in-Tensor-slot already (codegen_scalar_to_tensor),
-        # so restricting to the proxy path keeps this change to cases that otherwise fail.
+        # Decide whether cpp_wrapper dispatches `kernel` through the AOT
+        # ProxyExecutor (True) or emits a direct C-shim call (False). Ops in
+        # custom_ops_to_c_shims, shimmed aten ops, and _QUANTIZED_OPS_WITH_C_SHIM
+        # get direct calls; everything else uses the proxy executor.
+        #
+        # Also queried by _materialize_scalar_tensor_args: the proxy executor
+        # only passes int64[] and AtenTensorHandle[] at runtime, so Python
+        # scalars bound to Tensor-typed schema args must be materialized there
+        # (C-shim ops handle them via codegen_scalar_to_tensor).
         if not V.graph.cpp_wrapper:
             return False
         if kernel.namespace == "aten":
             return str(kernel) not in get_aten_c_shim_ops(device)
         if kernel.namespace == "_quantized":
-            return False
+            return (
+                str(kernel) not in _QUANTIZED_OPS_WITH_C_SHIM
+                and kernel not in config.aot_inductor.custom_ops_to_c_shims
+            )
         return kernel not in config.aot_inductor.custom_ops_to_c_shims
 
     @staticmethod
