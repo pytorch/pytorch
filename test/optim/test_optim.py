@@ -759,6 +759,44 @@ class TestDifferentiableOptimizer(TestCase):
             ),
         )
 
+    def test_sgd_momentum_differentiable_weight_decay_and_lr(self):
+        params = torch.rand(10, requires_grad=True, dtype=torch.float64)
+        grad = torch.rand_like(params, requires_grad=True, dtype=torch.float64)
+
+        weight_decay = torch.tensor(0.9, requires_grad=True, dtype=torch.float64)
+        lr = torch.tensor(0.001, requires_grad=True, dtype=torch.float64)
+
+        mbuff = torch.rand_like(params, requires_grad=True, dtype=torch.float64)
+        state = {"momentum_buffer": mbuff}
+
+        for flags in (
+            {},
+            {"dampening": 0.5},
+            {"maximize": True},
+            {"nesterov": True},
+        ):
+            with self.subTest(**flags):
+                kwargs: dict[str, Any] = {
+                    "weight_decay": weight_decay,
+                    "lr": lr,
+                    "momentum": 0.9,
+                    "differentiable": True,
+                    **flags,
+                }
+
+                gradcheck(
+                    _multistep_backprop_diff_hyperparams_fn,
+                    (
+                        params,
+                        grad,
+                        state,
+                        SGD,
+                        kwargs,  # includes lr & weight_decay
+                        *state.values(),
+                        *kwargs.values(),
+                    ),
+                )
+
 
 if __name__ == "__main__":
     print("These tests should be run through test/test_optim.py instead")

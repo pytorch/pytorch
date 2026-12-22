@@ -342,6 +342,9 @@ def _single_tensor_sgd(
     if not torch.jit.is_scripting():
         lr = _to_scalar(lr)
 
+    # step() enables grad mode only if differentiable=True.
+    differentiable = torch.is_grad_enabled()
+
     for i, param in enumerate(params):
         grad = grads[i] if not maximize else -grads[i]
 
@@ -367,6 +370,10 @@ def _single_tensor_sgd(
 
             if nesterov:
                 grad = grad.add(buf, alpha=momentum)
+            elif differentiable:
+                # The param update below saves grad for backward when lr requires
+                # grad, and the next step updates buf in place.
+                grad = buf.clone()
             else:
                 grad = buf
 
