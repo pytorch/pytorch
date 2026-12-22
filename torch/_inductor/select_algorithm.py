@@ -596,6 +596,9 @@ class TritonTemplateKernel(TritonKernel):
     arguments, and prologue/epilogue fusion.
     """
 
+    # A template picks its own tiles, so nothing would keep XBLOCK under a cap.
+    _max_xblock = None
+
     def __init__(
         self,
         kernel_name,
