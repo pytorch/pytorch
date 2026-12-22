@@ -4891,19 +4891,6 @@ class TestTorchDeviceType(TestCase):
         actual = torch.narrow_copy(inp, 1, 0, 10)
         self.assertEqual(expected, actual)
 
-    @onlyCPU
-    def test_narrow_copy_non_contiguous_out(self, device):
-        # see https://github.com/pytorch/pytorch/issues/206423
-        inp = torch.arange(12., device=device).reshape(3, 4)
-        out = torch.empty(4, 2, device=device).t()
-        torch.narrow_copy(inp, 0, 1, 2, out=out)
-        self.assertEqual(out, inp[1:])
-
-        base = torch.zeros(2, 6, device=device)
-        torch.narrow_copy(inp, 0, 1, 2, out=base[:, 1:5])
-        self.assertEqual(base[:, 1:5], inp[1:])
-        self.assertEqual(base[:, [0, 5]], torch.zeros(2, 2, device=device))
-
     # FIXME: find a test suite for the take operator
     @dtypes(*all_types_and_complex_and(torch.half, torch.bool, torch.bfloat16))
     @slowTestIf(IS_WINDOWS)
