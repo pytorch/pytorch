@@ -139,9 +139,11 @@ def large_tensor_test_class(
     size: str, device: torch.device | str | None = None
 ) -> Callable[[type[T]], type[T]]:
     def decorator(cls: type[T]) -> type[T]:
+        # A memory guard on ordinary tests, so keep them in per-commit MPS CI
+        guard = largeTensorTest(size, device, disable_mps_large_skip=True)
         for name, method in list(cls.__dict__.items()):
             if callable(method) and name.startswith("test_"):
-                setattr(cls, name, largeTensorTest(size, device)(method))
+                setattr(cls, name, guard(method))
         return cls
 
     return decorator

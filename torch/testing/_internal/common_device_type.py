@@ -2146,7 +2146,9 @@ def _mark_mps_large_test(fn, device):
     return fn
 
 
-def largeTensorTest(size, device=None, inductor=TEST_WITH_TORCHINDUCTOR):
+def largeTensorTest(
+    size, device=None, inductor=TEST_WITH_TORCHINDUCTOR, disable_mps_large_skip=False
+):
     """Skip test if the device has insufficient memory to run the test
 
     size is the test's total memory footprint, and may be a number of bytes, a
@@ -2156,6 +2158,11 @@ def largeTensorTest(size, device=None, inductor=TEST_WITH_TORCHINDUCTOR):
     If the test is a device generic test, available memory on the primary device will be checked.
     It can also be overridden by the optional `device=` argument.
     In other tests, the `device=` argument needs to be specified.
+
+    On MPS, the test is skipped if `PYTORCH_SKIP_MPS_LARGE_TESTS` is enabled,
+    which is the default in CI outside the `mps_large` config. Pass
+    `disable_mps_large_skip=True` to avoid skipping due to
+    `PYTORCH_SKIP_MPS_LARGE_TESTS`.
     """
     size = _parse_size(size)
 
@@ -2164,7 +2171,8 @@ def largeTensorTest(size, device=None, inductor=TEST_WITH_TORCHINDUCTOR):
         def dep_fn(self, *args, **kwargs):
             size_bytes: int = size(self, *args, **kwargs) if callable(size) else size
             _device = _test_device(self, device)
-            _maybe_skip_mps_large_test(_device)
+            if not disable_mps_large_skip:
+                _maybe_skip_mps_large_test(_device)
 
             # If this is running with GPU cpp_wrapper, the autotuning step will generate
             # an additional array of the same size as the input.
@@ -2175,6 +2183,8 @@ def largeTensorTest(size, device=None, inductor=TEST_WITH_TORCHINDUCTOR):
 
             return fn(self, *args, **kwargs)
 
+        if disable_mps_large_skip:
+            return dep_fn
         return _mark_mps_large_test(dep_fn, device)
 
     return inner
