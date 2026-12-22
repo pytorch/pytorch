@@ -13993,6 +13993,24 @@ class TestAutogradDeviceType(TestCase):
             z = x.to(torch.bfloat16)
             self.assertTrue(z.requires_grad)
 
+    def test_forward_ad_view_across_levels(self, device):
+        base = torch.zeros(3, device=device)
+        view = base[1:]
+        primal = torch.ones_like(base)
+        tangent = torch.tensor([2.0, 3.0, 4.0], device=device)
+
+        # The view predates the level and picks up its tangent from the base.
+        with fwAD.dual_level() as level:
+            base.copy_(fwAD.make_dual(primal, tangent))
+            self.assertEqual(fwAD.unpack_dual(view * 2).tangent, tangent[1:] * 2)
+
+        # Pass the level explicitly so unpack_dual doesn't short-circuit in Python.
+        self.assertIsNone(fwAD.unpack_dual(view, level=level).tangent)
+        with fwAD.dual_level():
+            self.assertIsNone(fwAD.unpack_dual(view).tangent)
+            base.copy_(fwAD.make_dual(primal, -tangent))
+            self.assertEqual(fwAD.unpack_dual(view * 2).tangent, -tangent[1:] * 2)
+
     def test_copy_forward_ad_broadcasting(self, device):
         # copy_ allows the src to have a different shape from self as long as src is
         # broadcastable to self. Make sure forward AD handles this case.
