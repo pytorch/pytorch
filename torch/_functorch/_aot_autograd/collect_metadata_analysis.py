@@ -764,6 +764,17 @@ from a multi-output view call"
                 # its base but has no grad_fn and does not participate in
                 # differentiation.
                 requires_grad_for_backward=requires_grad_for_backward,
+                # An in-place view on a fresh intermediate (e.g. t_()) is a
+                # non-view in eager. Functionalization turns it into a view.
+                # Only restore that metadata for a standalone output.
+                detach_in_forward=(
+                    output_type is OutputType.non_alias
+                    and isinstance(o, FunctionalTensor)
+                    and o._base is None
+                    and not functional_tensor_storage_changed
+                    and out_tensor_alias_counts[curr_storage] == 1
+                    and torch._functionalize_has_metadata_mutation(o.elem)
+                ),
                 replay_under_no_grad=(
                     output_type
                     in (
