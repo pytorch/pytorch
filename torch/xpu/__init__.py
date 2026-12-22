@@ -1232,7 +1232,18 @@ def _get_zes_engine_handle(device: Device = None) -> c_void_p:
         "Can't get Level Zero Sysman engine group handles.",
     )
 
+    # Prefer COMPUTE_ALL: utilization() reports compute-engine activity, and
+    # the ALL group's activeTime under-reports it on some drivers (see #210214).
+    # Fall back to ALL only when no matching compute group exists. This
+    # deliberately excludes copy/media/render-only activity from the metric.
+    # COMPUTE_SINGLE is not used: with several per-engine groups it would
+    # arbitrarily measure only the first enumerated engine.
+    engine_ranks = {
+        pyzes.ZES_ENGINE_GROUP_COMPUTE_ALL: 0,
+        pyzes.ZES_ENGINE_GROUP_ALL: 1,
+    }
     engine_handle = None
+    best_rank = len(engine_ranks)
     for eng_handle in engine_handles:
         eng_props = pyzes.zes_engine_properties_t()
         eng_props.stype = pyzes.ZES_STRUCTURE_TYPE_ENGINE_PROPERTIES
@@ -1240,16 +1251,20 @@ def _get_zes_engine_handle(device: Device = None) -> c_void_p:
             pyzes.zesEngineGetProperties(eng_handle, byref(eng_props)),
             "Can't get Level Zero Sysman engine properties.",
         )
-        if eng_props.type != pyzes.ZES_ENGINE_GROUP_ALL:
+        rank = engine_ranks.get(eng_props.type)
+        if rank is None or rank >= best_rank:
             continue
         if subdevice_id is not None:
-            if eng_props.onSubdevice and eng_props.subdeviceId == subdevice_id:
-                engine_handle = eng_handle
-                break
-        else:
-            if not eng_props.onSubdevice:
-                engine_handle = eng_handle
-                break
+            if not (
+                eng_props.onSubdevice and eng_props.subdeviceId == subdevice_id
+            ):
+                continue
+        elif eng_props.onSubdevice:
+            continue
+        engine_handle = eng_handle
+        best_rank = rank
+        if best_rank == 0:
+            break
 
     if engine_handle is None:
         raise RuntimeError("No Level Zero Sysman GPU engine handle found.")
@@ -1272,6 +1287,10 @@ def utilization(device: Device = None) -> float:
         sampling interval required to compute an accurate utilization reading.
 
     .. note:: This API may require elevated privileges (e.g. ``sudo``) to access GPU utilization information.
+
+    .. note:: This reports compute-engine utilization when a compute engine
+        group is available, and falls back to the all-engines group otherwise.
+        Copy, media, and render-only activity may not be counted.
     """
     engine_handle = _get_zes_engine_handle(device)
 
