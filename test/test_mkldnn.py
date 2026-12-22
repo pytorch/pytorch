@@ -638,6 +638,20 @@ class TestMkldnn(TestCase):
         self.assertEqual(y1, y2)
         self.assertEqual(x1.grad, x2.grad.to_dense())
 
+    def test_gelu_backward_strided_grad(self):
+        # oneDNN >= 3.15 rejects zero strides on non-unit dims, e.g. from sum().backward().
+        x = torch.randn((4, 5), dtype=torch.float32) * 10
+        grads = [
+            torch.randn(()).expand(4, 5),
+            torch.randn(4, 1).expand(4, 5),
+            torch.randn(5, 4).t(),
+        ]
+        for grad in grads:
+            with torch.backends.mkldnn.flags(enabled=False):
+                ref = torch.ops.aten.gelu_backward(grad, x)
+            self.assertEqual(torch.ops.aten.gelu_backward(grad, x), ref)
+            self.assertEqual(torch.ops.aten.gelu_backward(grad, x.to_mkldnn()).to_dense(), ref)
+
     @unittest.skipIf(IS_WINDOWS, "Limit support for bf16 path")
     def test_gelu_bf16(self):
         m = torch.nn.GELU()
