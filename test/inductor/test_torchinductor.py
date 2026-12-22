@@ -21541,8 +21541,8 @@ def forward(self, arg0_1: "Sym(s77)", arg1_1: "Sym(s27)", arg2_1: "Sym(s53)", ar
         num_sm = torch.cuda.get_device_properties(self.device).multi_processor_count
         from torch._inductor.ir import Reduction
 
-        in_band = Reduction._is_experimental_large_output_outer_default_mode_outputs
-        if not in_band(12288, num_sm) or in_band(16384, num_sm):
+        in_band = Reduction._is_experimental_large_output_outer_default_mode_shape
+        if not in_band(2048, 12288, num_sm) or in_band(2048, 16384, num_sm):
             self.skipTest(
                 "needs 12288 outputs inside the default-mode band, 16384 outside"
             )
@@ -21582,18 +21582,40 @@ def forward(self, arg0_1: "Sym(s77)", arg1_1: "Sym(s27)", arg2_1: "Sym(s53)", ar
             self.assertIn(f"r0_numel = {depth // split}", code)
             self.assertIn(f"r0_numel = {split}", code)
 
-        # Outside the default-mode output band the sum stays one-pass.
-        torch._dynamo.reset()
-        wide = tuple(
-            torch.randn(2048, 16384, device=self.device, dtype=torch.bfloat16)
-            for _ in range(4)
-        )
-        actual_wide, wide_source_codes = run_and_get_code(
-            torch.compile(f, fullgraph=True), *wide
-        )
-        self.assertEqual(f(*wide), actual_wide, atol=1e-2, rtol=1e-3)
-        self.assertNotIn("ReductionHint.OUTER_NO_SPLIT", wide_source_codes[0])
-        self.assertEqual(num_reductions(wide_source_codes[0]), 1)
+        # Outside the default-mode band (too many outputs, too deep) it stays one-pass.
+        for shape in ((2048, 16384), (16448, 9472)):
+            torch._dynamo.reset()
+            outside = tuple(
+                torch.randn(shape, device=self.device, dtype=torch.bfloat16)
+                for _ in range(4)
+            )
+            actual_out, out_source_codes = run_and_get_code(
+                torch.compile(f, fullgraph=True), *outside
+            )
+            self.assertEqual(f(*outside), actual_out, atol=1e-2, rtol=1e-3)
+            self.assertNotIn("ReductionHint.OUTER_NO_SPLIT", out_source_codes[0])
+            self.assertEqual(num_reductions(out_source_codes[0]), 1)
+            del outside
+
+        # A sum that stays one-pass keeps its producer's layout: with the plan off
+        # or on, p is written straight into the cat output.
+        def g(a, b, c, d, e):
+            p = a.float() * b.float() * c.float() * d.float() * e.float()
+            return p.sum(0), torch.cat([p, p.new_zeros(8, 12288)])
+
+        ts = [
+            torch.randn(12288, 2048, device=self.device, dtype=torch.bfloat16).t()
+            for _ in range(5)
+        ]
+        alloc_counts = []
+        for enabled in (True, False):
+            torch._dynamo.reset()
+            with config.patch(
+                {"triton.enable_experimental_large_output_outer_reductions": enabled}
+            ):
+                _, g_codes = run_and_get_code(torch.compile(g, fullgraph=True), *ts)
+            alloc_counts.append(g_codes[0].count("empty_strided_cuda("))
+        self.assertEqual(alloc_counts[0], alloc_counts[1])
 
         # A cheap producer keeps the one-pass reduction and its DEFAULT hint.
         def simple(x):

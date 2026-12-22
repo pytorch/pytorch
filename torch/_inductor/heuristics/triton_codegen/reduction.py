@@ -529,6 +529,7 @@ class ReductionHeuristic(CodegenConfigHeuristics):
                 size_hints["x"] < 65536
                 or short_single_load
                 or triton_meta["device"].cc not in (100, 103)
+                or inductor_meta.get("disable_large_output_outer_reductions")
             ):
                 return configs + [outer_config] + extra_configs
             return configs + [outer_config] + extra_configs + large_output_outer_configs

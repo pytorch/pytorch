@@ -944,11 +944,12 @@ class TestTritonHeuristics(TestCase):
         self.assertFalse(should_use(2048, 37888, 16, num_sm=148))
         self.assertFalse(should_use(2048, 16384, 1, num_sm=148))
 
-        # Without max-autotune the plan is taken only under three quarters of
-        # one 128-wide one-pass CTA per SM.
-        in_band = Reduction._is_experimental_large_output_outer_default_mode_outputs
-        self.assertTrue(in_band(14207, 148))
-        self.assertFalse(in_band(14208, 148))
+        # Without max-autotune the plan is taken only up to depth 16384 and under
+        # three quarters of one 128-wide one-pass CTA per SM.
+        in_band = Reduction._is_experimental_large_output_outer_default_mode_shape
+        self.assertTrue(in_band(16384, 14207, 148))
+        self.assertFalse(in_band(16385, 12288, 148))
+        self.assertFalse(in_band(2048, 14208, 148))
 
     @skipIfRocm
     def test_large_output_outer_first_stage_config(self):

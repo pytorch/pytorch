@@ -2436,8 +2436,8 @@ class triton:
     Config specific to codegen/triton.py
     """
 
-    # Two-stage plan for large-output leading-dimension fp32 sums on SM 10.x;
-    # False keeps the one-pass reduction.
+    # Two-stage plan for large-output leading-dimension fp32 sums (SM 10.x with
+    # max-autotune, cc 10.0/10.3 without); False keeps the one-pass reduction.
     enable_experimental_large_output_outer_reductions = (
         os.environ.get(
             "TORCHINDUCTOR_ENABLE_EXPERIMENTAL_LARGE_OUTPUT_OUTER_REDUCTIONS", "1"
