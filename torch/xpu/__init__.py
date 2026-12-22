@@ -946,10 +946,9 @@ def _get_zes_temperature_handle(device: Device = None) -> c_void_p:
         )
         if temp_props.type != pyzes.ZES_TEMP_SENSORS_GPU:
             continue
-        if not _zes_matches_subdevice(temp_props, subdevice_id):
-            continue
-        temperature_handle = temp_handle
-        break
+        if _zes_matches_subdevice(temp_props, subdevice_id):
+            temperature_handle = temp_handle
+            break
 
     if temperature_handle is None:
         raise RuntimeError("No Level Zero Sysman GPU temperature handle found.")
@@ -1037,10 +1036,9 @@ def _get_zes_frequency_handle(device: Device = None) -> c_void_p:
         )
         if freq_props.type != pyzes.ZES_FREQ_DOMAIN_GPU:
             continue
-        if not _zes_matches_subdevice(freq_props, subdevice_id):
-            continue
-        frequency_handle = freq_handle
-        break
+        if _zes_matches_subdevice(freq_props, subdevice_id):
+            frequency_handle = freq_handle
+            break
 
     if frequency_handle is None:
         raise RuntimeError("No Level Zero Sysman GPU frequency handle found.")
@@ -1125,11 +1123,10 @@ def _get_zes_power_handle(device: Device = None) -> c_void_p:
             pyzes.ZES_POWER_DOMAIN_PACKAGE,
         ):
             continue
-        if not _zes_matches_subdevice(pwr_props, subdevice_id):
-            continue
-        power_handle = pwr_handle
-        if ext_pwr_props.domain == pyzes.ZES_POWER_DOMAIN_CARD:
-            break
+        if _zes_matches_subdevice(pwr_props, subdevice_id):
+            power_handle = pwr_handle
+            if ext_pwr_props.domain == pyzes.ZES_POWER_DOMAIN_CARD:
+                break
 
     if power_handle is None:
         raise RuntimeError("No Level Zero Sysman GPU power handle found.")
@@ -1247,11 +1244,10 @@ def _get_zes_engine_handle(device: Device = None) -> c_void_p:
             pyzes.ZES_ENGINE_GROUP_COMPUTE_SINGLE,
         ):
             continue
-        if not _zes_matches_subdevice(eng_props, subdevice_id):
-            continue
-        engine_handle = eng_handle
-        if eng_props.type == pyzes.ZES_ENGINE_GROUP_COMPUTE_ALL:
-            break
+        if _zes_matches_subdevice(eng_props, subdevice_id):
+            engine_handle = eng_handle
+            if eng_props.type == pyzes.ZES_ENGINE_GROUP_COMPUTE_ALL:
+                break
 
     if engine_handle is None:
         raise RuntimeError("No Level Zero Sysman GPU engine handle found.")
@@ -1354,10 +1350,9 @@ def _zes_get_memory_handle(device: Device = None) -> c_void_p:
         )
         if mem_props.location != pyzes.ZES_MEM_LOC_DEVICE:
             continue
-        if not _zes_matches_subdevice(mem_props, subdevice_id):
-            continue
-        memory_handle = mem_handle
-        break
+        if _zes_matches_subdevice(mem_props, subdevice_id):
+            memory_handle = mem_handle
+            break
 
     if memory_handle is None:
         raise RuntimeError("No Level Zero Sysman GPU memory handle found.")
