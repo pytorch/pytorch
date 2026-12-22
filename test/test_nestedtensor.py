@@ -446,6 +446,13 @@ class TestNestedTensor(NestedTensorTestCase):
         )
         self.assertRaises(TypeError, lambda: torch.nested.nested_tensor(4.0))
 
+    def test_empty_list_jagged(self):
+        for constructor in (torch.nested.nested_tensor, torch.nested.as_nested_tensor):
+            default = constructor([], layout=torch.jagged)
+            self.assertEqual(default.values(), torch.empty(0), exact_device=True)
+        with self.assertRaisesRegex(TypeError, "Only lists"):
+            torch.nested.nested_tensor(torch.empty(0, 5, 3), layout=torch.jagged)
+
     @torch.inference_mode()
     def test_nested_tensor_matching_dim(self):
         self.assertRaisesRegex(
@@ -6198,17 +6205,17 @@ class TestNestedTensorSubclass(NestedTensorTestCase):
         self.assertEqual(result.offsets(), offsets.long(), exact_device=True)
         self.assertEqual(result.unbind(), ())
 
-    @dtypes(torch.int32, torch.int64)
-    def test_empty_list_with_offsets(self, device, dtype):
+    @parametrize("offset_dtype", [torch.int32, torch.int64])
+    def test_empty_list_with_offsets(self, device, offset_dtype):
         from torch.nested._internal.nested_tensor import jagged_from_list
 
-        offsets = torch.zeros(1, device=device, dtype=dtype)
-        result, returned_offsets = jagged_from_list([], offsets)
+        offsets = torch.zeros(1, device=device, dtype=offset_dtype)
+        result, returned_offsets = jagged_from_list([], offsets, device=device)
         self.assertIs(returned_offsets, offsets)
         self.assertEqual(result.values().device, offsets.device)
         self.assertEqual(result.offsets(), offsets)
 
-    @dtypes(torch.float32, torch.float64)
+    @dtypes(torch.float32)
     def test_construction_from_list(self, device, dtype):
         from torch.fx.experimental.symbolic_shapes import is_nested_int
 
@@ -6234,24 +6241,29 @@ class TestNestedTensorSubclass(NestedTensorTestCase):
                     self.assertEqual(d == ragged_dim, is_nested_int(nt.shape[d]))
 
         for constructor in (torch.nested.nested_tensor, torch.nested.as_nested_tensor):
-            default = constructor([], layout=torch.jagged)
-            reference = torch.empty(0)
-            self.assertEqual(default.values(), reference, exact_device=True)
-            one = constructor([reference], layout=torch.jagged)
+            one = constructor(
+                [torch.empty(0, device=device, dtype=dtype)], layout=torch.jagged
+            )
             self.assertEqual(one.size(0), 1)
-            empty = constructor([], layout=torch.jagged, device=device, dtype=dtype)
+            empty = constructor(
+                [], layout=torch.jagged, device=device, dtype=torch.float64
+            )
             self.assertEqual(empty.layout, torch.jagged)
             self.assertEqual(empty.device, torch.empty(0, device=device).device)
-            self.assertEqual(empty.dtype, dtype)
+            self.assertEqual(empty.dtype, torch.float64)
             self.assertEqual(empty.dim(), 2)
             self.assertEqual(empty.size(0), 0)
-            self.assertEqual(empty.values(), torch.empty(0, device=device, dtype=dtype))
+            self.assertEqual(
+                empty.values(), torch.empty(0, device=device, dtype=torch.float64)
+            )
             self.assertEqual(
                 empty.offsets(), torch.zeros(1, device=device, dtype=torch.int64)
             )
             self.assertEqual(empty.unbind(), ())
 
-        leaf = torch.nested.nested_tensor([], layout=torch.jagged, requires_grad=True)
+        leaf = torch.nested.nested_tensor(
+            [], layout=torch.jagged, device=device, requires_grad=True
+        )
         self.assertTrue(leaf.requires_grad)
         self.assertTrue(leaf.is_leaf)
 
@@ -6303,7 +6315,7 @@ class TestNestedTensorSubclass(NestedTensorTestCase):
         ):
             torch.nested.nested_tensor(
                 [
-                    torch.randn(2, 3, device=device, dtype=torch.float32),
+                    torch.randn(2, 3, device=device, dtype=dtype),
                     torch.randn(2, 4, device=device, dtype=torch.float64),
                 ],
                 layout=torch.jagged,

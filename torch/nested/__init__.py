@@ -264,6 +264,11 @@ def nested_tensor(
             pin_memory=pin_memory,
         )
     elif layout == torch.jagged:
+        if isinstance(tensor_list, Tensor):
+            raise TypeError(
+                "nested_tensor(): Only lists (List[Tensor] and List[List...[Scalar]]) "
+                "are accepted in nested_tensor"
+            )
         # Need to wrap lists of scalars as tensors
         list_of_tensors = [
             t if isinstance(t, Tensor) else torch.as_tensor(t) for t in tensor_list

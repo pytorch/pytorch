@@ -536,8 +536,6 @@ def jagged_from_list(
 
     if len(tensors) == 0:
         # With no components to infer trailing dimensions from, use (0, jagged).
-        if device is None and offsets is not None:
-            device = offsets.device
         values = torch.empty(0, dtype=dtype, device=device)
         if offsets is None:
             offsets = values.new_zeros(1, dtype=torch.int64)
