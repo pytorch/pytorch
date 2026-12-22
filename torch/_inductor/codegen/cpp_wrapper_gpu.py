@@ -262,6 +262,27 @@ TRITON_SIGNATURE_TO_CPP = {
 }
 
 
+def _xpu_kernel_arg_types(arg_signatures: Sequence[str], num_scratch: int) -> str:
+    """Type chars of an XPU kernel's arguments, which loadKernel binds.
+
+    SYCL, unlike cuLaunchKernel, sets each argument by its type. These are the
+    static launcher's chars, except that i1 is set as one byte: the wrapper
+    declares it as a C++ bool.
+    """
+    from ..runtime.static_triton_launcher import StaticallyLaunchedTritonKernel
+
+    type_mappings = {**StaticallyLaunchedTritonKernel.type_mappings(), "i1": "b"}
+    chars = []
+    for sig in arg_signatures:
+        if sig.startswith("*"):
+            chars.append("O")
+        elif sig in type_mappings:
+            chars.append(type_mappings[sig])
+        else:
+            raise NotImplementedError(f"Unsupported XPU kernel argument type {sig}")
+    return "".join(chars) + "O" * num_scratch
+
+
 def signature_is_tma_desc(sig: str | None) -> bool:
     """Check if a Triton signature represents a TMA descriptor."""
     if not sig:
@@ -1083,6 +1104,14 @@ class DeferredTritonCallWrapper:
                 autotune_arg_list.append(name)
         autotune_args = ", ".join(autotune_arg_list)
 
+        arg_types_arg = ""
+        if V.graph.device_type == "xpu":
+            # Lazy launches always pass global_scratch and profile_scratch.
+            arg_types = _xpu_kernel_arg_types(
+                [signature[name] for name in kernel_arg_names], 2
+            )
+            arg_types_arg = f", {cpp_string_literal(arg_types)}"
+
         with prefix.indent():
             # First-call initialization: JIT lazy compiles, AOTI loads cubin
 
@@ -1103,7 +1132,7 @@ class DeferredTritonCallWrapper:
                     {kernel_name} = loadKernel(
                         {kernel_name}_result.cubin_path,
                         {kernel_name}_result.mangled_name,
-                        {kernel_name}_result.shared_mem);
+                        {kernel_name}_result.shared_mem{arg_types_arg});
 
                     // First invocation already ran the kernel, so return early
                     return;
@@ -1126,7 +1155,7 @@ class DeferredTritonCallWrapper:
                     kernels_.{kernel_name} = loadKernel(
                         {kernel_name}_result.cubin_path,
                         {kernel_name}_result.mangled_name,
-                        {kernel_name}_result.shared_mem,
+                        {kernel_name}_result.shared_mem{arg_types_arg},
                         cubin_dir_{loaded_modules_arg});
                     """
                 )
@@ -1176,11 +1205,31 @@ class DeferredTritonCallWrapper:
                     f"__{params['inductor_meta']['kernel_name']}_end"
                 )
 
+            arg_types = []
+            if V.graph.device_type == "xpu":
+                # The args generate_launch_kernel passes, then its scratch args.
+                triton_meta = params["triton_meta"]
+                arg_signatures = [
+                    triton_meta["signature"][name]
+                    for name in params["call_args"]
+                    if name not in triton_meta["constants"]
+                ]
+                num_scratch = sum(
+                    params.get(name) is not None
+                    for name in ("global_scratch", "profile_scratch")
+                )
+                arg_types.append(
+                    cpp_string_literal(
+                        _xpu_kernel_arg_types(arg_signatures, num_scratch)
+                    )
+                )
+
             if V.graph.aot_mode and config.aot_inductor.embed_kernel_binary:
                 load_kernel_args = [
                     *embed_kernel_args,
                     cpp_string_literal(params["mangled_name"]),
                     str(params["shared_mem"]),
+                    *arg_types,
                 ]
                 if torch.xpu.is_available():
                     is_spv = "true" if XPU_KERNEL_FORMAT == "spv" else "false"
@@ -1192,6 +1241,7 @@ class DeferredTritonCallWrapper:
                     cpp_string_literal(params[get_cpp_wrapper_cubin_path_name()]),
                     cpp_string_literal(params["mangled_name"]),
                     str(params["shared_mem"]),
+                    *arg_types,
                     "cubin_dir_",
                 ]
 
