@@ -64,6 +64,19 @@ TORCH_API mobile::Module _load_for_mobile(
     const std::string& filename,
     std::optional<at::Device> device = std::nullopt);
 
+inline mobile::Module _load_for_mobile(
+    const std::filesystem::path& filename,
+    std::optional<at::Device> device = std::nullopt) {
+  ExtraFilesMap extra_files;
+  return _load_for_mobile(filename, device, extra_files);
+}
+
+inline mobile::Module _load_for_mobile(
+    const char* filename,
+    std::optional<at::Device> device = std::nullopt) {
+  return _load_for_mobile(std::string(filename), device);
+}
+
 TORCH_API mobile::Module _load_for_mobile(
     std::unique_ptr<ReadAdapterInterface> rai,
     std::optional<c10::Device> device = std::nullopt);
@@ -80,10 +93,22 @@ TORCH_API mobile::Module _load_for_mobile(
  * generated.
  *
  */
-void _load_extra_only_for_mobile(
+TORCH_API void _load_extra_only_for_mobile(
     const std::string& filename,
     std::optional<at::Device> device,
     ExtraFilesMap& extra_files);
+
+TORCH_API void _load_extra_only_for_mobile(
+    const std::filesystem::path& filename,
+    std::optional<at::Device> device,
+    ExtraFilesMap& extra_files);
+
+inline void _load_extra_only_for_mobile(
+    const char* filename,
+    std::optional<at::Device> device,
+    ExtraFilesMap& extra_files) {
+  _load_extra_only_for_mobile(std::string(filename), device, extra_files);
+}
 
 // Currently used by both mobile/import.cpp and model_compatibility.cpp.
 // Should be removed after model_compatibility.cpp start using simplified

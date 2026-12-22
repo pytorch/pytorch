@@ -1231,6 +1231,21 @@ class TestSerialization(TestCase, SerializationMixin):
                 lite = torch._C._load_for_lite_interpreter(output, None)
                 self.assertEqual(lite.forward((1,)), 2)
 
+    @parametrize("as_bytes", [False, True])
+    def test_flatbuffer_write_error(self, as_bytes):
+        from torch.jit._script import script_method
+
+        class Model(torch.jit.ScriptModule):
+            @script_method
+            def forward(self, x: int) -> int:
+                return x + 1
+
+        with TemporaryDirectoryName() as dname:
+            filename = os.path.join(dname, "missing", "model.pt")
+            path = os.fsencode(filename) if as_bytes else filename
+            with self.assertRaisesRegex(RuntimeError, re.escape(filename)):
+                torch._C._save_jit_module(Model()._c, path, {})
+
     @unittest.skipUnless(IS_WINDOWS, "Windows wide paths")
     def test_non_ascii_path_errors(self):
         with TemporaryDirectoryName(suffix="\u76ee\u5f55") as dname:

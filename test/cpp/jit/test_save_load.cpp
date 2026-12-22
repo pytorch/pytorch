@@ -9,6 +9,7 @@
 #include <c10/util/ScopeExit.h>
 #include <c10/util/tempfile.h>
 #include <caffe2/serialize/inline_container.h>
+#include <torch/csrc/jit/mobile/file_format.h>
 #include <torch/csrc/jit/mobile/import.h>
 #include <torch/csrc/jit/mobile/module.h>
 #include <torch/csrc/jit/runtime/calculate_necessary_args.h>
@@ -351,33 +352,53 @@ TEST(SerializationTest, NativeFilesystemPath) {
   const auto path = std::filesystem::path(dir.name) / u8"\u56fe\u7247.pt";
   auto cleanup = c10::make_scope_exit([&] {
     std::error_code ec;
-    std::filesystem::remove(path, ec);
+    for (const auto& entry :
+         std::filesystem::directory_iterator(dir.name, ec)) {
+      std::filesystem::remove(entry.path(), ec);
+    }
   });
+  auto checkFile = [&](FileFormat expected) {
+    auto it = std::filesystem::directory_iterator(dir.name);
+    const auto end = std::filesystem::directory_iterator();
+    ASSERT_NE(it, end);
+    EXPECT_EQ(it->path().filename(), path.filename());
+    EXPECT_EQ(++it, end);
+    EXPECT_EQ(getFileFormat(path), expected);
+  };
   Module module("Model");
   module.define(R"JIT(
     def forward(self, x: int) -> int:
       return x + 1
   )JIT");
   ExportModule(module, path, {{"metadata", "zip"}});
+  checkFile(FileFormat::ZipFileFormat);
   ExtraFilesMap files{{"metadata", ""}};
   auto zip = torch::jit::load(path, std::nullopt, files);
   EXPECT_EQ(files.at("metadata"), "zip");
   EXPECT_EQ(zip.forward({1}).toInt(), 2);
 
   ExportModule(module, path, {}, true, false, true);
+  checkFile(FileFormat::FlatbufferFileFormat);
   auto flatbuffer = torch::jit::load(path);
   EXPECT_EQ(flatbuffer.forward({1}).toInt(), 2);
 
   save_jit_module(module, path, {{"metadata", "jit"}});
+  checkFile(FileFormat::FlatbufferFileFormat);
   auto jit = torch::jit::load(path, std::nullopt, files);
   EXPECT_EQ(files.at("metadata"), "jit");
   EXPECT_EQ(jit.forward({2}).toInt(), 3);
 
   auto mobile = jitModuleToMobile(module, getOptionsFromGlobal());
   save_mobile_module(mobile, path, {{"metadata", "mobile"}});
+  checkFile(FileFormat::FlatbufferFileFormat);
+  EXPECT_EQ(_load_for_mobile(path).forward({1}).toInt(), 2);
+  EXPECT_EQ(_load_for_mobile(path, at::kCPU).forward({2}).toInt(), 3);
   auto loaded = _load_for_mobile(path, std::nullopt, files);
   EXPECT_EQ(files.at("metadata"), "mobile");
   EXPECT_EQ(loaded.forward({3}).toInt(), 4);
+  files.at("metadata").clear();
+  _load_extra_only_for_mobile(path, std::nullopt, files);
+  EXPECT_EQ(files.at("metadata"), "mobile");
 }
 
 TEST(SerializationTest, ParentDirNotExist) {

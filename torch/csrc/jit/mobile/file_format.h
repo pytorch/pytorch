@@ -109,17 +109,19 @@ static inline FileFormat getFileFormat(std::istream& data) {
  * named @p filename.
  */
 // NOLINTNEXTLINE(facebook-hte-NamespaceScopedStaticDeclaration)
-template <typename Path>
-  requires(
-      std::is_same_v<Path, std::string> ||
-      std::is_same_v<Path, std::filesystem::path>)
-static inline FileFormat getFileFormat(const Path& filename) {
+static inline FileFormat getFileFormat(const std::string& filename) {
   std::ifstream data(filename, std::ifstream::binary);
   return getFileFormat(data);
 }
 
 // NOLINTNEXTLINE(facebook-hte-NamespaceScopedStaticDeclaration)
-static void file_not_found_error() {
+static inline FileFormat getFileFormat(const std::filesystem::path& filename) {
+  std::ifstream data(filename, std::ifstream::binary);
+  return getFileFormat(data);
+}
+
+// NOLINTNEXTLINE(facebook-hte-NamespaceScopedStaticDeclaration)
+static inline void file_not_found_error() {
   std::stringstream message;
   message << "Error while opening file: ";
   if (errno == ENOENT) {
