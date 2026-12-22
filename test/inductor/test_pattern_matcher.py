@@ -3058,6 +3058,51 @@ class TestPatternMatcher(TestCase):
         # float8 keeps the guard: it has no type promotion.
         check(fp8_softmax, True, fp8_softmax_ref)
 
+    @inductor_config.patch(fx_graph_cache=False)
+    def test_scaled_amax_global_dim_and_dtype_promotion(self):
+        def mul_global_amax(inp, other):
+            scaled = inp * other
+            return scaled - torch.amax(scaled, keepdim=True)
+
+        def div_global_amax(inp, other):
+            scaled = inp / other
+            return scaled - torch.amax(scaled, keepdim=True)
+
+        def mul_dim_amax(inp, other):
+            scaled = inp * other
+            return scaled - torch.amax(scaled, dim=-1, keepdim=True)
+
+        def div_dim_amax(inp, other):
+            scaled = inp / other
+            return scaled - torch.amax(scaled, dim=-1, keepdim=True)
+
+        # Non-constant scale must not match when amax reduces all dims (dim=[]).
+        inp = torch.tensor([[1.0, 2.0], [3.0, 4.0]])
+        other = torch.tensor([[10.0, 1.0], [1.0, 1.0]])
+        self.common(mul_global_amax, (inp, other), 0, 0)
+        self.common(div_global_amax, (inp, other), 0, 0)
+
+        # Constant scale with dim=[] and nonfinite overflow must preserve eager semantics.
+        torch._dynamo.reset()
+        x_big = torch.tensor([[10.0, 0.0], [1.0, 2.0]])
+        scale_big = torch.tensor(1e38)
+        expected = mul_global_amax(x_big, scale_big)
+        actual = torch.compile(mul_global_amax)(x_big, scale_big)
+        self.assertEqual(actual, expected)
+
+        # Type promotion: inp must be promoted to scaled.dtype before inp - amax(inp).
+        for fn, other_val in (
+            (mul_dim_amax, torch.tensor(0.5, dtype=torch.float32)),
+            (div_dim_amax, torch.tensor(2.0, dtype=torch.float32)),
+        ):
+            torch._dynamo.reset()
+            u = torch.tensor([1, 2], dtype=torch.uint8)
+            self.assertEqual(torch.compile(fn)(u, other_val), fn(u, other_val))
+
+            torch._dynamo.reset()
+            f16 = torch.tensor([-60000.0, 60000.0], dtype=torch.float16)
+            self.assertEqual(torch.compile(fn)(f16, other_val), fn(f16, other_val))
+
     def test_mutation_op_matching(self):
         def check(type, func_name, args, kwargs, expect=True):
             if type not in ["call_function", "call_method"]:

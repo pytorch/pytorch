@@ -1123,7 +1123,14 @@ def _preserve_scaled_softmax_nonfinite_semantics(scaled, stable, dim, keepdim):
     # This pattern also matches the raw scaled - amax(scaled) expression.  Only
     # use the stable form when it preserves that expression's nonfinite behavior.
     original = scaled - torch.amax(scaled, dim=dim, keepdim=keepdim)
-    finite_scaled = torch.all(torch.isfinite(scaled), dim=dim, keepdim=True)
+    reduce_dim = (
+        tuple(range(scaled.ndim)) if not isinstance(dim, int) and len(dim) == 0 else dim
+    )
+    finite_scaled = (
+        torch.all(torch.isfinite(scaled), dim=reduce_dim, keepdim=True)
+        if reduce_dim != ()
+        else torch.isfinite(scaled)
+    )
     return torch.where(finite_scaled, stable, original)
 
 
@@ -1179,6 +1186,9 @@ def _other_is_broadcasted_in_dim(match):
     dim = match.kwargs["dim"]
     if isinstance(dim, int):
         dim = (dim,)
+    elif len(dim) == 0:
+        # Empty dim in aten.amax means reducing over all dimensions.
+        dim = tuple(range(len(other_shape)))
 
     if any(d >= len(other_shape) for d in dim):
         return False
@@ -1193,7 +1203,8 @@ def mul_softmax_pattern(match: Match, *, inp, other, dim, keepdim, dtype=None):
         scaled = inp * other
         if dtype is not None:
             scaled = scaled.to(dtype)
-            inp = inp.to(dtype)
+        if inp.dtype != scaled.dtype:
+            inp = inp.to(scaled.dtype)
 
         sign: int | float | torch.Tensor
         if isinstance(other, (int, float, torch.SymInt, torch.SymFloat)):
@@ -1232,7 +1243,8 @@ def div_softmax_pattern(match: Match, *, inp, other, dim, keepdim, dtype=None):
         scaled = inp / other
         if dtype is not None:
             scaled = scaled.to(dtype)
-            inp = inp.to(dtype)
+        if inp.dtype != scaled.dtype:
+            inp = inp.to(scaled.dtype)
 
         sign: int | float | torch.Tensor
         if isinstance(other, (int, float, torch.SymInt, torch.SymFloat)):
