@@ -10965,18 +10965,19 @@ def forward(self, arg0_1, arg1_1, arg2_1):
     def test_cond_op_vmap_output_structure(self, batched_pred):
         def fn(pred, x):
             return torch.ops.higher_order.cond(
-                pred, lambda x: ([x + 1], x), lambda x: ([x - 1], x), (x,)
+                pred, lambda x: ([x + 1], 2 * x), lambda x: ([x - 1], x / 2), (x,)
             )
 
         a = torch.randn(3, 4)
         pred = torch.tensor([True] * 3 if batched_pred else True)
         res = torch.vmap(fn, in_dims=(0 if batched_pred else None, 0))(pred, a)
-        self.assertEqual(res, ([a + 1], a))
+        self.assertEqual(res, ([a + 1], 2 * a))
 
+    @skipIfTorchDynamo("Dynamo reports the mismatch with its own error")
     def test_cond_op_vmap_batched_pred_mismatched_outputs(self):
         def fn(pred, x):
             return torch.ops.higher_order.cond(
-                pred, lambda x: (x, x), lambda x: (x,), (x,)
+                pred, lambda x: (x + 1, 2 * x), lambda x: (x - 1,), (x,)
             )
 
         with self.assertRaisesRegex(RuntimeError, "Unmatched output spec"):
