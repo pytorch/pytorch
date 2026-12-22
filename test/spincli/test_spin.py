@@ -10,6 +10,7 @@ import sys
 import tempfile
 import tomllib
 import unittest
+from contextlib import chdir
 from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
@@ -92,6 +93,37 @@ class TestSpin(TestCase):
                 ast.dump(typed_ast),
                 ast.dump(retyped_ast),
             )
+
+
+@instantiate_parametrized_tests
+class TestSpinLintCommand(TestCase):
+    @parametrize("name", ["lint", "quicklint", "fixlint", "quickfix"])
+    def test_python_only_lint_skips_native_setup(self, name):
+        runner = CliRunner()
+        with (
+            chdir(PYTORCH_ROOT),
+            tempfile.TemporaryDirectory() as tmp,
+            mock.patch.object(
+                cmds,
+                "LINTRUNNER_CACHE_INFO",
+                (Path(tmp) / "cache", [".lintrunner.toml"]),
+            ),
+            mock.patch.object(cmds, "_check_linters"),
+            mock.patch.object(cmds.spin.util, "run") as run,
+            mock.patch.object(cmds.subprocess, "run") as init,
+        ):
+            run.return_value.returncode = 0
+            result = runner.invoke(getattr(cmds, name), ["--", "--take", "RUFF"])
+            self.assertEqual(result.exit_code, 0, result.output)
+            init.assert_not_called()
+            args = run.call_args.args[0]
+            self.assertIn("RUFF", args)
+            self.assertEqual("--apply-patches" in args, "fix" in name)
+
+            # A filtered run must not mark native tools as initialized.
+            result = runner.invoke(cmds.quicklint, ["--", "--take=RUFF,CLANGFORMAT"])
+            self.assertEqual(result.exit_code, 0, result.output)
+            init.assert_called_once()
 
 
 @instantiate_parametrized_tests
