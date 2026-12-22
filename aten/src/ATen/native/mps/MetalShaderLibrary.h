@@ -26,7 +26,6 @@ typedef void* MTLBuffer_t;
 #include <unordered_map>
 #include <unordered_set>
 #include <utility>
-#include <variant>
 #include <vector>
 
 // Forward declaration of TensorBase and TensorIteratorBase
@@ -106,8 +105,8 @@ class MetalKernelFunction {
   MTLComputeCommandEncoder_t encoder = nullptr;
 };
 
-// Value of a Metal function constant; its position in the list is its index.
-using MetalFunctionConstant = std::variant<bool, int32_t>;
+// Forward declare to avoid a circular include with OperationUtils.h.
+struct MPSScalar;
 
 class MetalShaderLibrary {
  public:
@@ -135,9 +134,10 @@ class MetalShaderLibrary {
       const std::string& fname) {
     return getLibraryPipelineState(fname).first;
   }
-  inline MTLComputePipelineState_t getPipelineStateForFunc(
+  // Pass MPSScalar values in Metal function constant index order.
+  inline MTLComputePipelineState_t getPipelineStateForFuncWithConstants(
       const std::string& fname,
-      const std::vector<MetalFunctionConstant>& constants) {
+      c10::ArrayRef<MPSScalar> constants) {
     return getLibraryPipelineState(fname, nullptr, constants).first;
   }
   MTLComputePipelineState_t getPipelineStateForFunc(
@@ -244,7 +244,7 @@ class MetalShaderLibrary {
   std::pair<MTLComputePipelineState_t, MTLFunction_t> getLibraryPipelineState(
       const std::string& fname,
       MTLLibrary_t lib = nullptr,
-      const std::vector<MetalFunctionConstant>& constants = {});
+      c10::ArrayRef<MPSScalar> constants = {});
   MTLLibrary_t compileLibrary(const std::string& src);
   std::string shaderSource;
   unsigned nparams;

@@ -175,6 +175,43 @@ std::string getMPSTypeString(ScalarType scalar_type, bool short_name) {
   }
 }
 
+static MTLDataType scalarToMetalDataType(ScalarType type) {
+  switch (type) {
+    case kBool:
+      return MTLDataTypeBool;
+    case kChar:
+      return MTLDataTypeChar;
+    case kByte:
+      return MTLDataTypeUChar;
+    case kShort:
+      return MTLDataTypeShort;
+    case kUInt16:
+      return MTLDataTypeUShort;
+    case kInt:
+      return MTLDataTypeInt;
+    case kUInt32:
+      return MTLDataTypeUInt;
+    case kLong:
+      return MTLDataTypeLong;
+    case kUInt64:
+      return MTLDataTypeULong;
+    case kHalf:
+      return MTLDataTypeHalf;
+    case kBFloat16:
+      return MTLDataTypeBFloat;
+    case kFloat:
+    case kDouble:
+      return MTLDataTypeFloat;
+    case kComplexHalf:
+      return MTLDataTypeHalf2;
+    case kComplexFloat:
+    case kComplexDouble:
+      return MTLDataTypeFloat2;
+    default:
+      TORCH_CHECK(false, "Unsupported Metal function constant type: ", type);
+  }
+}
+
 std::string scalarToMetalTypeString(const c10::ScalarType& scalar_type) {
   switch (scalar_type) {
     case ScalarType::Float:
@@ -873,10 +910,14 @@ id<MTLLibrary> MetalShaderLibrary::compileLibrary(const std::string& src) {
 std::pair<id<MTLComputePipelineState>, id<MTLFunction>> MetalShaderLibrary::getLibraryPipelineState(
     const std::string& fname,
     id<MTLLibrary> lib,
-    const std::vector<MetalFunctionConstant>& constants) {
+    c10::ArrayRef<MPSScalar> constants) {
   auto key = lib ? fmt::format("{}:{}", reinterpret_cast<void*>(lib), fname) : fname;
   for (const auto& constant : constants) {
-    std::visit([&](auto value) { fmt::format_to(std::back_inserter(key), ":{}", value); }, constant);
+    // Preserve the exact bits sent to Metal, including signed zeros and NaN payloads.
+    uint64_t bits = 0;
+    TORCH_INTERNAL_ASSERT(constant.size <= sizeof(bits));
+    std::memcpy(&bits, &constant.value, constant.size);
+    fmt::format_to(std::back_inserter(key), ":{}={:#x}", c10::toString(constant.type), bits);
   }
   {
     std::lock_guard guard(cache_mutex);
@@ -893,19 +934,23 @@ std::pair<id<MTLComputePipelineState>, id<MTLFunction>> MetalShaderLibrary::getL
   auto name = [NSString stringWithUTF8String:fname.c_str()];
   id<MTLFunction> func = [lib newFunctionWithName:name];
   TORCH_CHECK(func, "Failed to create function state object for: ", constants.empty() ? fname : key);
-  const auto expected = [[func functionConstantsDictionary] count];
-  // Metal can fold away all uses of a constant, e.g. for the FFT unpack pass.
-  if (expected > 0) {
-    [func release];
-    TORCH_CHECK(expected == constants.size(), fname, " has ", expected, " function constants, got ", constants.size());
+  auto declarations = func.functionConstantsDictionary;
+  if (declarations.count || !constants.empty()) {
+    [func autorelease];
     auto values = [[MTLFunctionConstantValues new] autorelease];
-    for (const auto i : c10::irange(constants.size())) {
-      if (const auto* flag = std::get_if<bool>(&constants[i])) {
-        [values setConstantValue:flag type:MTLDataTypeBool atIndex:i];
-      } else {
-        [values setConstantValue:&std::get<int32_t>(constants[i]) type:MTLDataTypeInt atIndex:i];
+    size_t assigned = 0;
+    for (MTLFunctionConstant* decl in declarations.allValues) {
+      if (decl.index >= constants.size()) {
+        TORCH_CHECK(!decl.required, fname, " missing function constant at index ", decl.index);
+        continue;
       }
+      const auto& constant = constants[decl.index];
+      const auto type = scalarToMetalDataType(constant.type);
+      TORCH_CHECK(decl.type == type, fname, " incorrect type for function constant at index ", decl.index);
+      [values setConstantValue:&constant.value type:type atIndex:decl.index];
+      ++assigned;
     }
+    TORCH_CHECK(assigned == constants.size(), fname, " received undeclared function constants");
     func = [lib newFunctionWithName:name constantValues:values error:&error];
     TORCH_CHECK(func, "Failed to specialize ", fname, ", error: ", [[error description] UTF8String]);
   }
@@ -1517,8 +1562,9 @@ void MetalShaderLibrary::exec_binary_kernel(TensorIteratorBase& iter,
   dispatch_sync_with_rethrow(mpsStream->queue(), ^() {
     @autoreleasepool {
       auto computeEncoder = mpsStream->commandEncoder();
-      auto binaryPSO =
-          dense ? getPipelineStateForFunc(kernel_name, {scalar_buffer}) : getPipelineStateForFunc(kernel_name);
+      auto binaryPSO = use_scalar_kernel
+          ? getPipelineStateForFuncWithConstants(kernel_name, {getMPSScalar(scalar_buffer, kInt)})
+          : getPipelineStateForFunc(kernel_name);
       // this function call is a no-op if MPS Profiler is not enabled
       getMPSProfiler().beginProfileKernel(binaryPSO, kernel_name, {input, other}, mpsStream);
       [computeEncoder setComputePipelineState:binaryPSO];

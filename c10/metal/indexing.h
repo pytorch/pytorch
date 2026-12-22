@@ -844,12 +844,14 @@ kernel void binary_alpha_strided_cast(
   ref_at_offs<result_of<F, T, T, T2>>(output, offs[2]) = f(a, b, alpha);
 }
 
-// The broadcast scalar's buffer index, or zero for two dense tensors.
+// The broadcast scalar's buffer index, omitted for two dense tensors.
 constant int binary_scalar_buffer [[function_constant(0)]];
 
 inline uint2 binary_dense_indices(uint tid) {
-  return uint2(
-      binary_scalar_buffer == 1 ? 0 : tid, binary_scalar_buffer == 2 ? 0 : tid);
+  const int scalar = is_function_constant_defined(binary_scalar_buffer)
+      ? binary_scalar_buffer
+      : 0;
+  return uint2(scalar == 1 ? 0 : tid, scalar == 2 ? 0 : tid);
 }
 
 template <typename T, typename F, typename om_t = opmath_t<T>>
