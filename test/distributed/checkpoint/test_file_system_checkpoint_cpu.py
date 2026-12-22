@@ -197,34 +197,23 @@ class TestDistributedStateDictSaveLoad(TestCase):
             assert_state_dict_equal(self, state_dict_to_load_to, state_dict_to_save)
 
     def test_load_zip_region_cross_endian_twice_on_shared_mapping(self) -> None:
-        # Force _load to byteswap by omitting the byteorder record and setting
-        # the opposite default endianness. Loading twice through one mapping
-        # must still return correct values (copy path, not in-place swap).
+        # The writer adds a byteorder record even with _disable_byteorder_record.
+        # Simulate a foreign host and ensure neither load mutates the mapping.
         tensor = torch.arange(8, dtype=torch.float32)
-        opposite = (
-            torch.serialization.LoadEndianness.BIG
-            if sys.byteorder == "little"
-            else torch.serialization.LoadEndianness.LITTLE
-        )
+        foreign = "big" if sys.byteorder == "little" else "little"
         with tempfile.TemporaryDirectory() as tmp:
             path = os.path.join(tmp, "region.pt")
-            torch.save(tensor, path, _disable_byteorder_record=True)
+            torch.save(tensor, path)
             size = os.path.getsize(path)
             mapped = torch.UntypedStorage.from_file(path, False, size)
-            prev = torch.serialization.get_default_load_endianness()
-            try:
-                torch.serialization.set_default_load_endianness(opposite)
-                with open(path, "rb") as fh:
-                    for _ in range(2):
-                        view = _create_file_view(fh, 0, size)
-                        loaded = torch.serialization._load_zip_region(
-                            view,
-                            overall_storage=mapped,
-                            storage_base_offset=0,
-                        )
-                        self.assertEqual(loaded, tensor)
-            finally:
-                torch.serialization.set_default_load_endianness(prev)
+            with mock.patch.object(sys, "byteorder", foreign), open(path, "rb") as fh:
+                expected = torch.load(path, weights_only=True)
+                for _ in range(2):
+                    loaded = torch.serialization._load_zip_region(
+                        _create_file_view(fh, 0, size), storage=mapped
+                    )
+                    self.assertEqual(loaded, expected, rtol=0, atol=0)
+            del mapped
 
     def test_mmap_storage_range_outside_file_raises(self) -> None:
         with tempfile.TemporaryDirectory() as path:

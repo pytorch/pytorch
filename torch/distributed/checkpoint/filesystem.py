@@ -935,14 +935,9 @@ class FileSystemReader(StorageReader):
         file_slice: IO[bytes],
         *,
         mapped_storage: torch.UntypedStorage,
-        storage_base_offset: int,
     ) -> Tensor:
         """Deserialize via mapped storage, copying on cross-endian loads."""
-        tensor = torch.serialization._load_zip_region(
-            file_slice,
-            overall_storage=mapped_storage,
-            storage_base_offset=storage_base_offset,
-        )
+        tensor = torch.serialization._load_zip_region(file_slice, storage=mapped_storage)
         return narrow_tensor_by_index(tensor, req.storage_offsets, req.lengths)
 
     def _resolve_item(
@@ -978,7 +973,7 @@ class FileSystemReader(StorageReader):
                         item = self._load_item(req, file_slice)
                         planner.load_bytes(req, cast(io.BytesIO, item))
                     else:
-                        if can_mmap and not (item_md.transform_descriptors or ()):
+                        if can_mmap and not item_md.transform_descriptors:
                             if file_size is None:
                                 file_size = os.fstat(stream.fileno()).st_size
                             end = item_md.offset + item_md.length
@@ -1002,8 +997,7 @@ class FileSystemReader(StorageReader):
                             tensor = self._load_item_mmap(
                                 req,
                                 file_slice,
-                                mapped_storage=mapped_storage,
-                                storage_base_offset=item_md.offset,
+                                mapped_storage=mapped_storage[item_md.offset : end],
                             )
                         else:
                             tensor = cast(Tensor, self._load_item(req, file_slice))

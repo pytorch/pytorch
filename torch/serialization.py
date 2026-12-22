@@ -16,7 +16,7 @@ import warnings
 from collections.abc import Callable
 from contextlib import closing, contextmanager
 from enum import Enum
-from typing import Any, cast, Generic, IO, TypeAlias, TypeVar
+from typing import Any, cast, Generic, IO, Literal, TypeAlias, TypeVar
 from typing_extensions import TypeIs
 
 import torch
@@ -843,22 +843,22 @@ class _open_zipfile_reader(_opener[torch._C.PyTorchFileReader]):
         super().__init__(torch._C.PyTorchFileReader(name_or_buffer))
 
 
-def _get_load_byteorder(zip_file) -> bytes | None:
+def _get_load_byteorder(zip_file) -> Literal["little", "big"] | None:
     """Resolve the effective load byte order for a ZIP archive.
 
     Matches the historical :func:`_load` rules, including treating an unset
     default as little-endian.
     """
     if zip_file.has_record("byteorder"):
-        byteorderdata = zip_file.get_record("byteorder")
-        if byteorderdata not in [b"little", b"big"]:
-            raise ValueError("Unknown endianness type: " + byteorderdata.decode())
+        byteorderdata = zip_file.get_record("byteorder").decode()
+        if byteorderdata not in ["little", "big"]:
+            raise ValueError("Unknown endianness type: " + byteorderdata)
         return byteorderdata
     endian = get_default_load_endianness()
     if endian == LoadEndianness.LITTLE or endian is None:
-        return b"little"
+        return "little"
     if endian == LoadEndianness.BIG:
-        return b"big"
+        return "big"
     if endian == LoadEndianness.NATIVE:
         return None
     raise ValueError("Invalid load endianness type")
@@ -867,41 +867,30 @@ def _get_load_byteorder(zip_file) -> bytes | None:
 def _load_zip_region(
     zip_view: IO[bytes],
     *,
-    overall_storage: torch.UntypedStorage,
-    storage_base_offset: int,
+    storage: torch.UntypedStorage,
 ) -> Any:
-    """Load one torch.save ZIP region, aliasing ``overall_storage`` when safe.
+    """Load one torch.save ZIP region, aliasing ``storage`` when safe.
 
     Uses the same ``weights_only`` unpickler setup as :func:`torch.load`
     (``encoding="utf-8"`` and :func:`_get_wo_message` on ``UnpicklingError``).
 
     Like ``FsspecReader``'s aliased loader: if the region would need an
-    in-place ``byteswap``, ``overall_storage`` is ignored and ``_load`` copies.
+    in-place ``byteswap``, ``storage`` is ignored and ``_load`` copies.
     """
-    original_position = zip_view.tell()
     try:
-        region_length = zip_view.seek(0, os.SEEK_END)
-        zip_view.seek(0)
-        try:
-            with _open_zipfile_reader(zip_view) as zip_file:
-                storage = overall_storage[
-                    storage_base_offset : storage_base_offset + region_length
-                ]
-                order = _get_load_byteorder(zip_file)
-                if order is not None and order != sys.byteorder.encode():
-                    storage = None
-                return _load(
-                    zip_file,
-                    map_location="cpu",
-                    pickle_module=_weights_only_unpickler,
-                    overall_storage=storage,
-                    weights_only=True,
-                    encoding="utf-8",
-                )
-        except pickle.UnpicklingError as e:
-            raise pickle.UnpicklingError(_get_wo_message(str(e))) from None
-    finally:
-        zip_view.seek(original_position)
+        with _open_zipfile_reader(zip_view) as zip_file:
+            order = _get_load_byteorder(zip_file)
+            aliased = storage if order in (None, sys.byteorder) else None
+            return _load(
+                zip_file,
+                map_location="cpu",
+                pickle_module=_weights_only_unpickler,
+                overall_storage=aliased,
+                weights_only=True,
+                encoding="utf-8",
+            )
+    except pickle.UnpicklingError as e:
+        raise pickle.UnpicklingError(_get_wo_message(str(e))) from None
 
 
 class _open_zipfile_writer_file(_opener[torch._C.PyTorchFileWriter]):
@@ -2207,7 +2196,7 @@ def _load(
             )
         # swap here if byteswapping is needed
         if byteorderdata is not None:
-            if byteorderdata.decode() != sys.byteorder:
+            if byteorderdata != sys.byteorder:
                 storage.byteswap(dtype)
 
         # TODO: Once we decide to break serialization FC, we can
