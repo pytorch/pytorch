@@ -1,5 +1,4 @@
 # Owner(s): ["oncall: distributed"]
-import os
 import sys
 import unittest
 
@@ -43,13 +42,6 @@ class TestTraversal(FSDPTestContinuous):
             return dist.get_default_backend_for_device(device or cls.device_type)
         except ValueError as error:
             raise unittest.SkipTest(str(error)) from error
-
-    @classmethod
-    def _init_pg(cls, rank, world_size, rdvz_file):
-        os.environ["TORCH_NCCL_DESYNC_DEBUG"] = "0"
-        torch.get_device_module(cls.device_type).set_device(rank)
-        # FSDPTestContinuous would bind the default accelerator again.
-        super(FSDPTestContinuous, cls)._init_pg(rank, world_size, rdvz_file)
 
     def setUp(self):
         if torch.get_device_module(self.device_type).device_count() < self.world_size:
