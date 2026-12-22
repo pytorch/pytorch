@@ -5949,13 +5949,7 @@ class AlgorithmSelectorCache(PersistentCache):
         """
         import torch.distributed as dist
 
-        acc = torch.accelerator.current_accelerator()
-        device_idx: int | None = None
-        if acc is not None:
-            for t in (output, *inputs):
-                if isinstance(t, torch.Tensor) and t.device.type == acc.type:
-                    device_idx = t.device.index
-                    break
+        device_idx = output.device.index
 
         # Scope synchronization and timing events to the collective tensors'
         # device so ranks whose current device differs from their tensor device
