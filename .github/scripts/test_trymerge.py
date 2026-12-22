@@ -5623,6 +5623,8 @@ def _server_errors() -> list[Exception]:
         *(_http_error(code) for code in (500, 502, 503, 504)),
         RemoteDisconnected("Remote end closed connection without response"),
         URLError(ssl.SSLEOFError("EOF occurred in violation of protocol")),
+        IncompleteRead(b"{", 10),
+        TimeoutError("The read operation timed out"),
     ]
 
 
@@ -5650,6 +5652,14 @@ class TestFetchUrlRetry(TestCase):
             request()
             self.assertEqual(mock_urlopen.call_count, 2)
             mock_sleep.assert_called_once_with(GH_RETRY_DELAYS_SECONDS[0])
+            first, second = (c.args[0] for c in mock_urlopen.call_args_list)
+            token = os.environ.get("GITHUB_TOKEN")
+            for sent in (first, second):
+                self.assertEqual(
+                    sent.get_header("Authorization"), token and f"token {token}"
+                )
+            self.assertEqual(second.data, first.data)
+            self.assertEqual(second.get_method(), first.get_method())
 
         mock_urlopen.reset_mock()
         mock_sleep.reset_mock()
@@ -5683,6 +5693,7 @@ class TestFetchUrlRetry(TestCase):
         requests: dict[str, Callable[[], Any]] = {
             "merge": lambda: gh_merge_pr("o", "r", 1),
             "POST": lambda: gh_fetch_url(GITHUB_URL, method="POST", data={"a": "b"}),
+            "POST without a body": lambda: gh_fetch_url(GITHUB_URL, method="POST"),
         }
         for name, request in requests.items():
             for err in [_http_error(401), *_server_errors()]:
@@ -5694,6 +5705,15 @@ class TestFetchUrlRetry(TestCase):
                         request,
                         retried=isinstance(err, HTTPError) and err.code == 401,
                     )
+
+    def test_a_delete_that_worked_despite_its_5xx_succeeds(
+        self, mock_urlopen: Any, mock_sleep: Any, _: Any
+    ) -> None:
+        mock_urlopen.side_effect = [_http_error(502), _http_error(404)]
+        gh_remove_label("o", "r", 1, "label", False)
+        mock_urlopen.side_effect = _http_error(404)
+        with self.assertRaises(HTTPError):
+            gh_remove_label("o", "r", 1, "label", False)
 
     def test_other_errors_are_not_retried(
         self, mock_urlopen: Any, mock_sleep: Any, _: Any

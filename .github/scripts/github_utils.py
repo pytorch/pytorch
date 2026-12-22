@@ -7,8 +7,9 @@ import os
 import time
 import warnings
 from dataclasses import dataclass
+from http.client import HTTPException
 from typing import Any, cast, TYPE_CHECKING
-from urllib.error import HTTPError, URLError
+from urllib.error import HTTPError
 from urllib.parse import quote
 from urllib.request import Request, urlopen
 
@@ -36,7 +37,9 @@ class GitHubComment:
     url: str
 
 
-def _is_transient(err: OSError, *, has_token: bool, retry_server_errors: bool) -> bool:
+def _is_transient(
+    err: Exception, *, has_token: bool, retry_server_errors: bool
+) -> bool:
     if isinstance(err, HTTPError) and err.code < 500:
         # GitHub now and then answers 401 to a valid token. It did not act on
         # the request, so any request can be sent again.
@@ -58,13 +61,13 @@ def gh_fetch_url_and_headers(
     """Fetch a URL, retrying GitHub API calls that fail on GitHub's side.
 
     After a 5xx or a dropped connection GitHub may already have done what was
-    asked, so by default only requests without a body are retried then. Pass
-    `retry_server_errors=True` for one with a body that is safe to send twice.
+    asked, so by default only a GET or DELETE is retried then. Pass
+    `retry_server_errors=True` for another request that is safe to send twice.
     """
     if headers is None:
         headers = {}
     if retry_server_errors is None:
-        retry_server_errors = data is None
+        retry_server_errors = data is None and method in (None, "GET", "DELETE")
     token = os.environ.get("GITHUB_TOKEN")
     retry_delays: list[float] = []
     if url.startswith(f"{GITHUB_API_URL}/"):
@@ -76,6 +79,7 @@ def gh_fetch_url_and_headers(
     if data is not None:
         data_ = data.encode() if isinstance(data, str) else json.dumps(data).encode()
 
+    retried = False
     while True:
         try:
             request = Request(url, headers=headers, data=data_, method=method)
@@ -83,7 +87,15 @@ def gh_fetch_url_and_headers(
             kwargs = {} if timeout is None else {"timeout": timeout}
             with urlopen(request, **kwargs) as conn:
                 return conn.headers, reader(conn)
-        except (URLError, ConnectionError) as err:  # HTTPError is a URLError
+        except (OSError, HTTPException) as err:  # HTTPError is an OSError
+            if (
+                retried
+                and method == "DELETE"
+                and isinstance(err, HTTPError)
+                and err.code == 404
+            ):
+                # Already gone: an attempt that got a 5xx may have deleted it
+                return err.headers, None
             if retry_delays and _is_transient(
                 err,
                 has_token=token is not None,
@@ -92,6 +104,7 @@ def gh_fetch_url_and_headers(
                 delay = retry_delays.pop(0)
                 print(f"Error fetching {url} {err}, retrying in {delay} seconds")
                 time.sleep(delay)
+                retried = True
                 continue
             if (
                 isinstance(err, HTTPError)
