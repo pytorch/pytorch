@@ -12,7 +12,7 @@ import warnings
 from torch.testing import make_tensor
 from torch.testing._internal.common_utils import HardwareClassification, TestCase, run_tests, do_test_dtypes, \
     load_tests, TEST_NUMPY, TEST_SCIPY, IS_WINDOWS, gradcheck, coalescedonoff, \
-    DeterministicGuard, first_sample, TEST_WITH_CROSSREF, TEST_WITH_ROCM, skipIfTorchDynamo, skipIfMPS, \
+    DeterministicGuard, first_sample, TEST_WITH_CROSSREF, TEST_WITH_ROCM, TEST_XPU, skipIfTorchDynamo, skipIfMPS, \
     parametrize, subtest, is_coalesced_indices, suppress_warnings, instantiate_parametrized_tests, \
     skipIfCrossRef, set_warn_always_context, decorateIf
 from torch.testing._internal.common_mps import mps_ops_modifier
@@ -770,7 +770,7 @@ class TestSparse(TestSparseBase):
             _test_coalesce(t)  # this tests correctness
 
     @onlyAccelerator
-    @largeTensorTest("30GB", "cuda")
+    @largeTensorTest("30GB")
     @skipCUDAIf(not SM80OrLater and not TEST_WITH_ROCM, "CUDA capability < SM80 and not ROCM")
     @dtypes(torch.float)
     @skipIfMPS
@@ -2113,7 +2113,7 @@ class TestSparse(TestSparseBase):
         test_shape(7, 8, 9, 20, False)
         test_shape(7, 8, 9, 20, True)
 
-    @unittest.skipIf(IS_LINUX or IS_MACOS or TEST_WITH_ROCM or IS_WINDOWS, "https://github.com/pytorch/pytorch/issues/174389")
+    @unittest.skipIf(not TEST_XPU and (IS_LINUX or IS_MACOS or TEST_WITH_ROCM or IS_WINDOWS), "https://github.com/pytorch/pytorch/issues/174389")
     @coalescedonoff
     @dtypes(torch.double)
     @dtypesIfMPS(torch.float32)
