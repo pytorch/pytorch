@@ -10,6 +10,7 @@
 
 #include <c10/util/error.h>
 #ifdef _WIN32
+#include <ATen/detail/WindowsFileMapping.h>
 #include <c10/util/ScopeExit.h>
 #include <c10/util/Unicode.h>
 #endif
@@ -224,15 +225,8 @@ MapAllocator::MapAllocator(WithFd /*unused*/, std::string_view filename, int fd,
     auto mapping_handle_guard =
         c10::make_scope_exit([hmfile]() { CloseHandle(hmfile); });
 
-    base_ptr_ = MapViewOfFile(
-        hmfile, flags_ ? FILE_MAP_ALL_ACCESS : FILE_MAP_COPY, 0, 0, 0);
-    TORCH_CHECK(
-        base_ptr_,
-        "could not map view of file <",
-        filename_,
-        ">; error code: <",
-        GetLastError(),
-        ">");
+    base_ptr_ = detail::map_file_view(
+        hmfile, flags_ ? FILE_MAP_ALL_ACCESS : FILE_MAP_COPY, filename_);
   }
 #else /* _WIN32 */
   {
