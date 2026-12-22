@@ -11,7 +11,13 @@ from torch.fx.experimental.symbolic_shapes import (
 )
 
 from .. import config
-from ..pattern_matcher import Arg, CallFunction, Match, register_graph_pattern
+from ..pattern_matcher import (
+    Arg,
+    CallFunction,
+    fwd_only_no_lowp_barrier,
+    Match,
+    register_graph_pattern,
+)
 from ..utils import is_bf16x9_matmul
 from .split_cat import construct_pattern_matcher_pass
 
@@ -268,7 +274,7 @@ def decompose_bmm(match: Match, mat1: torch.fx.Node, mat2: torch.fx.Node):
     if should_decompose_bmm(mat1, mat2):
         counters["inductor"]["decompose_bmm"] += 1
         # pyrefly: ignore [bad-argument-type]
-        match.replace_by_example(repl, [mat1, mat2])
+        match.replace_by_example(repl, [mat1, mat2], trace_fn=fwd_only_no_lowp_barrier)
         print_decompose_pattern(match, [mat1, mat2])
         realize_inputs([mat1, mat2])
     return
@@ -292,8 +298,12 @@ def decompose_addmm(
 
     if should_decompose_mm(mat2, mat3):
         counters["inductor"]["decompose_addmm"] += 1
-        # pyrefly: ignore [bad-argument-type]
-        match.replace_by_example(repl, [mat1, mat2, mat3])
+        match.replace_by_example(
+            # pyrefly: ignore [bad-argument-type]
+            repl,
+            [mat1, mat2, mat3],
+            trace_fn=fwd_only_no_lowp_barrier,
+        )
         print_decompose_pattern(match, [mat1, mat2, mat3])
         realize_inputs([mat1, mat2, mat3])
     return
@@ -314,7 +324,7 @@ def decompose_mm(
     if should_decompose_mm(mat1, mat2):
         counters["inductor"]["decompose_mm"] += 1
         # pyrefly: ignore [bad-argument-type]
-        match.replace_by_example(repl, [mat1, mat2])
+        match.replace_by_example(repl, [mat1, mat2], trace_fn=fwd_only_no_lowp_barrier)
         print_decompose_pattern(match, [mat1, mat2])
         realize_inputs([mat1, mat2])
     return

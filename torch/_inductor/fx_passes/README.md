@@ -6,7 +6,7 @@ Each FX node has metadata on it, and in particular, stores a faketensor represen
 
 Passes may assume that FakeTensor metadata is consistent when they begin. If a rewrite makes downstream metadata stale, the pass must update the affected metadata itself or use `FakeTensorUpdater` from `torch._inductor.fx_utils`. Create `FakeTensorUpdater(gm)` before rewriting the graph, then call its `incremental_update()` method afterwards, before returning. The updater detects changes relative to its snapshot at construction; creating it after the rewrite will not detect those changes. The outermost graph's input/output semantics must remain unchanged after the updater is created.
 
-Other `node.meta` entries, in particular `eager_input_vals` (used by lowering to enforce stride requirements), must also be preserved when a pass replaces or rebuilds a node.
+Other `node.meta` entries, in particular `eager_input_vals` (used by lowering to enforce stride requirements) and `low_precision_pointwise_barrier` (marks the ops that `emulate_precision_casts` rounds), must also be preserved when a pass replaces or rebuilds a node. If a replacement's steps aren't ops that eager runs (e.g. `mm` expanded into `mul` + `sum`, where eager rounds only the finished sum), pass `trace_fn=fwd_only_no_lowp_barrier` to `replace_by_example`.
 
 ## Operator arguments
 Passes cannot assume that an operator's arguments have been normalized into `Node.args`, because manually constructed nodes may place schema arguments in `Node.kwargs`. When inspecting a known operator, use `get_arg_value(node, index, kwarg_name)` to handle either representation:

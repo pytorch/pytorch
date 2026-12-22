@@ -648,6 +648,37 @@ class TestDecomposeAddmmScalars(TestCase):
         self.assertEqual(torch.compile(fn)(*args), fn(*args), rtol=1e-3, atol=1e-3)
         self.assertEqual(counters["inductor"]["decompose_addmm"], int(should_decompose))
 
+    @parametrize("op", ["mm", "addmm", "bmm"])
+    @parametrize("dtype", [torch.bfloat16, torch.float16])
+    @torch._inductor.config.patch(
+        post_grad_fusion_options={"decompose_mm_pass": {}},
+        emulate_precision_casts=True,
+    )
+    def test_decompose_rounds_once(self, device, op, dtype):
+        # Like the eager kernel, the decomposition must round the finished sum, not each
+        # product. These sums are exact in fp32, so the order of additions doesn't matter.
+        m, k, n = (1 if device == "cpu" else 10240), 24, 24
+
+        def make(*shape):
+            return (torch.randint(-255, 256, shape, device=device) / 256).to(dtype)
+
+        mat1, mat2 = make(m, k), make(k, n)
+        if op == "bmm":
+            args = (mat1.reshape(-1, 1, k), mat2.expand(m, k, n).contiguous())
+        elif op == "addmm":
+            # On CPU the sum is stored in dtype before the bias is added, so a nonzero
+            # bias would round twice.
+            args = (torch.zeros(n, device=device, dtype=dtype), mat1, mat2)
+        else:
+            args = (mat1, mat2)
+        fn = getattr(torch, op)
+        expected = fn(*(arg.float() for arg in args)).to(dtype)
+
+        counters.clear()
+        actual = torch.compile(lambda *args: fn(*args))(*args)
+        self.assertEqual(actual, expected, rtol=0, atol=0)
+        self.assertEqual(counters["inductor"][f"decompose_{op}"], 1)
+
 
 class _FakeTensorMeta:
     """Duck-typed stand-in for node.meta["val"].

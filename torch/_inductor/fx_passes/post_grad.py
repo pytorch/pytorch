@@ -67,6 +67,7 @@ from ..pattern_matcher import (
     CallFunctionVarArgs,
     filter_nodes,
     fwd_only,
+    fwd_only_no_lowp_barrier,
     get_arg_value,
     get_mutation_region_id,
     Ignored,
@@ -2875,8 +2876,12 @@ def unfuse_bias_add_to_pointwise(match: Match, mat1, mat2, *, inp, alpha, beta):
             inp = beta * inp
         return inp + mm_result
 
-    # pyrefly: ignore [bad-argument-type]
-    match.replace_by_example(repl, [inp, mat1, mat2, alpha, beta])
+    match.replace_by_example(
+        # pyrefly: ignore [bad-argument-type]
+        repl,
+        [inp, mat1, mat2, alpha, beta],
+        trace_fn=fwd_only_no_lowp_barrier,
+    )
 
 
 @register_graph_pattern(
@@ -2916,8 +2921,12 @@ def unfuse_bias_baddbmm_to_pointwise(match: Match, mat1, mat2, *, inp, alpha, be
             inp = beta * inp
         return inp + bmm_result
 
-    # pyrefly: ignore [bad-argument-type]
-    match.replace_by_example(repl, [inp, mat1, mat2, alpha, beta])
+    match.replace_by_example(
+        # pyrefly: ignore [bad-argument-type]
+        repl,
+        [inp, mat1, mat2, alpha, beta],
+        trace_fn=fwd_only_no_lowp_barrier,
+    )
 
 
 def is_valid_addmm_fusion(match):

@@ -3228,6 +3228,20 @@ def fwd_only(
     return gm
 
 
+def fwd_only_no_lowp_barrier(
+    fn: Callable[..., Any], args: Sequence[Any], **kwargs: Any
+) -> torch.fx.GraphModule:
+    """fwd_only for replacements whose steps aren't ops that eager runs.
+
+    emulate_precision_casts then leaves them unrounded. E.g. eager's mm rounds the
+    finished sum to bf16/fp16, so mm expanded into mul + sum must not round each product.
+    """
+    gm = fwd_only(fn, args, **kwargs)
+    for node in gm.graph.nodes:
+        node.meta.pop("low_precision_pointwise_barrier", None)
+    return gm
+
+
 @torch.enable_grad()
 def joint_fwd_bwd(
     fn: Callable[..., Any],
