@@ -28,8 +28,6 @@ class FsdpModelStateCheckpoint(DTensorContinuousTestBase):
     @classmethod
     def backend_str(cls, device):
         device_type = torch.device(device).type
-        if device_type == "cpu":
-            return "gloo"
         curr_backend = dist.get_default_backend_for_device(device_type)
         return f"cpu:gloo,{device_type}:{curr_backend}"
 
