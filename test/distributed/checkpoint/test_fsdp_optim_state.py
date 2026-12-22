@@ -17,7 +17,6 @@ from torch.testing._internal.common_utils import (
     run_tests,
 )
 from torch.testing._internal.distributed._tensor.common_dtensor import (
-    _get_device_type,
     DTensorContinuousTestBase,
     NUM_DEVICES,
     with_comms,
@@ -60,7 +59,7 @@ class FsdpOptimStateCheckpoint(DTensorContinuousTestBase):
 
     @classmethod
     def backend_str(cls, device):
-        device_type = _get_device_type(cls.world_size)
+        device_type = torch.device(device).type
         if device_type == "cpu":
             return "gloo"
         curr_backend = dist.get_default_backend_for_device(device_type)
