@@ -834,8 +834,10 @@ class TestCase(InductorTestCase):
                 return self._map[sym]
 
         class _StubTritonKernel(TritonKernel):
-            index_dtype = "tl.int32"
             uses_tma = False
+
+            def _access_underlying_dtype_unsafe(self):
+                return torch.int32
 
         def _make_kernel():
             kernel = object.__new__(_StubTritonKernel)
