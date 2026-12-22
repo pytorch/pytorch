@@ -231,7 +231,7 @@ const auto lcm_string = jiterator_stringify(
 const auto digamma_string = jiterator_stringify(
   template <typename T>
   T digamma(T x) {
-    static constexpr double PI_f64 = 3.14159265358979323846;
+    static constexpr T PI = 3.14159265358979323846;
 
     // Short-circuits if x is +/- 0 and returns -/+ ∞ per the C++ standard
     if (x == 0) {
@@ -251,9 +251,9 @@ const auto digamma_string = jiterator_stringify(
       // accurate than tan(pi * x). While these operations are mathematically equivalent
       // since both x and r are in radians and tan() has a periodicity of pi, in practice
       // the computation of pi * x is a source of error (when |x| > 1).
-      double q, r;
-      r = modf(static_cast<double>(x), &q);
-      result = - PI_f64 / tan(PI_f64 * r);
+      T q, r;
+      r = modf(x, &q);
+      result = - PI / tan(PI * r);
       x = 1 - x;
     }
 
@@ -3072,7 +3072,7 @@ template <typename scalar_t>
 static inline C10_HOST_DEVICE scalar_t calc_digamma(scalar_t in) {
   // [C++ Standard Reference: Gamma Function] https://en.cppreference.com/w/cpp/numeric/math/tgamma
   using accscalar_t = at::acc_type<scalar_t, /*is_cuda=*/true>;
-  static constexpr double PI_f64 = 3.14159265358979323846;
+  static constexpr accscalar_t PI = 3.14159265358979323846;
   constexpr accscalar_t PSI_10 = 2.25175258906672110764;
   static constexpr accscalar_t A[] = {
       8.33333333333333333333E-2,
@@ -3103,9 +3103,9 @@ static inline C10_HOST_DEVICE scalar_t calc_digamma(scalar_t in) {
     // accurate than tan(pi * x). While these operations are mathematically equivalent
     // since both x and r are in radians and tan() has a periodicity of pi, in practice
     // the computation of pi * x is a source of error (when |x| > 1).
-    double q, r;
-    r = ::modf(static_cast<double>(x), &q);
-    result = static_cast<accscalar_t>(- PI_f64 / ::tan(PI_f64 * r));
+    accscalar_t q, r;
+    r = ::modf(x, &q);
+    result = - PI / ::tan(PI * r);
     x = 1 - x;
   }
 
