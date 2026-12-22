@@ -48,7 +48,9 @@ def _make_mock_launcher(
         "cubin": b"\x00",
         "ptx": "mock_ptx",
         "hsaco": b"\x00",
-        "amdgcn": "mock_amdgcn",
+        # A listing whose kernel reserves no static LDS, so HIP launches keep
+        # shared_mem as dynamic LDS.
+        "amdgcn": ".amdhsa_group_segment_fixed_size 0\n",
         "spv": b"\x00",
         "zebin": b"\x00",
     }
@@ -225,6 +227,10 @@ class SaveGpuKernelAOTIE2ETest(TestCase):
         result = loaded(x, y)
         torch.testing.assert_close(result, expected)
 
+    @unittest.skipIf(
+        GPU_TYPE == "mps",
+        "AOTI on MPS never goes through Triton's CachingAutotuner.save_gpu_kernel",
+    )
     def test_aoti_schema_populated(self):
         """AOTI compilation should call save_gpu_kernel with a populated schema."""
         if GPU_TYPE == "mps":

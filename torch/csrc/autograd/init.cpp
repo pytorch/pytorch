@@ -12,8 +12,11 @@
 #include <c10/core/GraphExecGroupState.h>
 #include <c10/core/InferenceMode.h>
 #include <c10/core/SafePyObject.h>
+#include <c10/core/impl/FakeTensorModeTLS.h>
 #include <c10/core/impl/PythonDispatcherTLS.h>
+#include <c10/util/SmallVector.h>
 #include <torch/csrc/Exceptions.h>
+#include <torch/csrc/FakeTensorMode.h>
 #include <torch/csrc/autograd/VariableTypeUtils.h>
 #include <torch/csrc/autograd/autograd.h>
 #include <torch/csrc/autograd/autograd_not_implemented_fallback.h>
@@ -42,6 +45,8 @@
 #include <torch/csrc/utils/python_raii.h>
 #include <torch/csrc/utils/python_torch_function_mode.h>
 
+#include <algorithm>
+#include <functional>
 #include <optional>
 #include <set>
 #include <unordered_set>
@@ -415,6 +420,7 @@ PyObject* THPAutograd_initExtension(PyObject* _unused, PyObject* unused) {
       .def("experimental_event_tree", &ProfilerResult::event_tree)
 #ifdef USE_KINETO
       .def("save", &ProfilerResult::save)
+      .def("save_perfetto", &ProfilerResult::savePerfetto)
       .def(
           "trace_activities",
           [](py::object self) {
@@ -448,28 +454,40 @@ PyObject* THPAutograd_initExtension(PyObject* _unused, PyObject* unused) {
       "_disable_profiler",
       disableProfiler,
       py::call_guard<py::gil_scoped_release>());
+  // Wrapped so that TORCH_WARN from preparing the trace reaches Python.
   m.def(
       "_prepare_profiler",
-      [](const ProfilerConfig& config,
-         const std::set<ActivityType>& activities,
-         const ActivityFilter& activity_filter,
-         const ProfilerExtensionMap& profiler_extensions) {
-        prepareProfiler(
-            config, activities, activity_filter, profiler_extensions);
-      },
+      torch::wrap_pybind_function_no_gil(
+          [](const ProfilerConfig& config,
+             const std::set<ActivityType>& activities,
+             const ActivityFilter& activity_filter,
+             const ProfilerExtensionMap& profiler_extensions) {
+            prepareProfiler(
+                config, activities, activity_filter, profiler_extensions);
+          }),
       py::arg("config"),
       py::arg("activities"),
       py::arg("activity_filter") = ActivityFilter{},
-      py::arg("profiler_extensions") = ProfilerExtensionMap{},
-      py::call_guard<py::gil_scoped_release>());
+      py::arg("profiler_extensions") = ProfilerExtensionMap{});
   m.def(
       "_toggle_collection_dynamic",
       toggleCollectionDynamic,
+      py::call_guard<py::gil_scoped_release>());
+  m.def(
+      "_toggle_python_collection_dynamic",
+      togglePythonCollectionDynamic,
+      py::call_guard<py::gil_scoped_release>());
+  m.def(
+      "_stop_profiler_collection",
+      stopProfilerCollection,
       py::call_guard<py::gil_scoped_release>());
   m.def("_is_kineto_stopped", isKinetoStopped);
   m.def("_add_metadata_json", addMetadataJson); // Only if `USE_KINETO` is set
   m.def("_kineto_step", profilerStep); // Only if `USE_KINETO` is set
   m.def("kineto_available", []() { return torch::profiler::kKinetoAvailable; });
+  m.def(
+      "_kineto_perfetto_available",
+      torch::profiler::impl::kineto::isKinetoPerfettoAvailable);
 
   // NOTICE: These record functions are not torch operators and may not show up
   // in TorchScript tracing, FX transforms, or operator serialization. For these
@@ -511,27 +529,9 @@ PyObject* THPAutograd_initExtension(PyObject* _unused, PyObject* unused) {
   });
 
   m.def("_supported_activities", []() {
-    std::set<torch::profiler::impl::ActivityType> activities{
-        torch::profiler::impl::ActivityType::CPU};
-#if defined(USE_KINETO)
-#if defined(HAS_CUPTI) || defined(HAS_ROCTRACER)
-    if (at::getNumGPUs() > 0) {
-      activities.insert(torch::profiler::impl::ActivityType::CUDA);
-    }
-#endif // defined(HAS_CUPTI) || defined(HAS_ROCTRACER)
-    if (at::hasXPU()) {
-      activities.insert(torch::profiler::impl::ActivityType::XPU);
-    }
-    if (at::hasMTIA()) {
-      activities.insert(torch::profiler::impl::ActivityType::MTIA);
-    }
-    if (at::hasHPU()) {
-      activities.insert(torch::profiler::impl::ActivityType::HPU);
-    }
-    if (c10::get_privateuse1_backend() != "privateuseone") {
-      activities.insert(torch::profiler::impl::ActivityType::PrivateUse1);
-    }
-#endif // defined(USE_KINETO)
+    auto activities =
+        torch::profiler::impl::kineto::supportedDeviceActivities();
+    activities.insert(torch::profiler::impl::ActivityType::CPU);
     return activities;
   });
 
@@ -852,18 +852,12 @@ static PyObject* set_autocast_dtype(
 
 static PyObject* is_any_autocast_enabled(PyObject* _unused, PyObject* arg) {
   HANDLE_TH_ERRORS
-  if (at::autocast::is_autocast_enabled(at::kCPU) ||
-      at::autocast::is_autocast_enabled(at::kCUDA) ||
-      at::autocast::is_autocast_enabled(at::kXPU) ||
-      at::autocast::is_autocast_enabled(at::kIPU) ||
-      at::autocast::is_autocast_enabled(at::kXLA) ||
-      at::autocast::is_autocast_enabled(at::kHPU) ||
-      at::autocast::is_autocast_enabled(at::kMTIA) ||
-      at::autocast::is_autocast_enabled(at::kPrivateUse1)) {
-    Py_RETURN_TRUE;
-  } else {
-    Py_RETURN_FALSE;
+  for (const auto& device_type : at::autocast::_AUTOCAST_SUPPORTED_DEVICES) {
+    if (at::autocast::is_autocast_enabled(device_type)) {
+      Py_RETURN_TRUE;
+    }
   }
+  Py_RETURN_FALSE;
   END_HANDLE_TH_ERRORS
 }
 
@@ -1156,13 +1150,10 @@ static PyObject* is_fwd_grad_enabled(PyObject* _unused, PyObject* arg) {
   END_HANDLE_TH_ERRORS
 }
 
-template <bool skip_tensors_in_non_tensorlist>
-static bool visit(
-    PyObject* o,
-    const std::function<bool(at::Tensor&)>& visit_tensor) {
+template <bool skip_tensors_in_non_tensorlist, typename VisitTensor>
+static bool visit(PyObject* o, const VisitTensor& visit_tensor) {
   if (THPVariable_Check(o)) {
-    auto t = THPVariable_Unpack(o);
-    if (visit_tensor(t)) {
+    if (visit_tensor(THPVariable_Unpack(o))) {
       return true;
     }
   } else if (PyList_Check(o)) {
@@ -1188,11 +1179,11 @@ static bool visit(
 // only List container is visited.
 // skip_tensors_in_non_tensorlist will skip any List with non-Tensor.
 // Lambda returning true means short circuit, traversal stops after that.
-template <bool skip_tensors_in_non_tensorlist>
+template <bool skip_tensors_in_non_tensorlist, typename VisitTensor>
 static void visit_tensors(
     PyObject* args,
     PyObject* kwargs,
-    const std::function<bool(at::Tensor&)>& visit_tensor) {
+    const VisitTensor& visit_tensor) {
   if (args && PyTuple_Check(args)) {
     for (const auto i : c10::irange(PyTuple_GET_SIZE(args))) {
       if (visit<skip_tensors_in_non_tensorlist>(
@@ -1201,7 +1192,7 @@ static void visit_tensors(
       }
     }
   }
-  if (kwargs && PyDict_Check(kwargs)) {
+  if (kwargs && PyDict_Check(kwargs) && PyDict_GET_SIZE(kwargs) != 0) {
     auto vals = THPObjectPtr{PyDict_Values(kwargs)};
     for (const auto i : c10::irange(PyList_Size(vals))) {
       if (visit<skip_tensors_in_non_tensorlist>(
@@ -1220,7 +1211,7 @@ static PyObject* any_requires_grad(
     PyObject* kwargs) {
   HANDLE_TH_ERRORS
   bool has_requires_grad = false;
-  visit_tensors<true>(args, kwargs, [&has_requires_grad](at::Tensor& t) {
+  visit_tensors<true>(args, kwargs, [&has_requires_grad](const at::Tensor& t) {
     if (t.requires_grad()) {
       has_requires_grad = true;
       return true;
@@ -1239,43 +1230,59 @@ static PyObject* any_requires_grad(
 // Args:
 // args[0] - inputs args
 // args[1] - inputs kwargs
-// args[2] - outputs
+// args[2] - outputs: a tuple of them, or a single output
 // Only List container is supported.
 // Tensors in Lists that has not only Tensor are checked.
 static PyObject* any_output_is_alias_to_input_or_output(
     PyObject* _unused,
     PyObject* args) {
   HANDLE_TH_ERRORS
+  TORCH_CHECK_TYPE(
+      PyTuple_GET_SIZE(args) == 3,
+      "_any_output_is_alias_to_input_or_output takes 3 arguments, got ",
+      PyTuple_GET_SIZE(args));
   PyObject* inps = PyTuple_GET_ITEM(args, 0);
   PyObject* inps_kwargs = PyTuple_GET_ITEM(args, 1);
   PyObject* outs = PyTuple_GET_ITEM(args, 2);
-  std::unordered_set<void*> s;
-  visit_tensors<false>(inps, inps_kwargs, [&s](at::Tensor& t) {
-    if (!t.has_storage()) {
-      return false;
-    }
-    auto* cp = t.storage().unsafeGetStorageImpl();
-    if (cp) {
-      s.insert(cp);
+  c10::SmallVector<const c10::StorageImpl*, 8> out_storages;
+  auto collect_out = [&out_storages](const at::Tensor& t) {
+    if (t.has_storage()) {
+      if (const auto* cp = t.storage().unsafeGetStorageImpl()) {
+        out_storages.push_back(cp);
+      }
     }
     return false;
-  });
+  };
+  if (PyTuple_Check(outs)) {
+    visit_tensors<false>(outs, nullptr, collect_out);
+  } else {
+    visit<false>(outs, collect_out);
+  }
+  if (out_storages.empty()) {
+    Py_RETURN_FALSE;
+  }
+  // Sort outputs rather than building a hash set: no allocation for the usual
+  // few tensors, and still O((n + m) log m) for long Tensor lists. std::less,
+  // as `<` on unrelated pointers has no specified order.
+  std::sort(out_storages.begin(), out_storages.end(), std::less<>());
+  const auto outs_begin = out_storages.begin();
+  const auto outs_end = out_storages.end();
+  if (std::adjacent_find(outs_begin, outs_end) != outs_end) {
+    Py_RETURN_TRUE;
+  }
   bool ret = false;
-  visit_tensors<false>(outs, nullptr, [&s, &ret](at::Tensor& t) {
-    if (!t.has_storage()) {
-      return false;
-    }
-    auto* cp = t.storage().unsafeGetStorageImpl();
-    if (!cp) {
-      return false;
-    }
-    if (s.contains(cp)) {
-      ret = true;
-      return true;
-    }
-    s.insert(cp);
-    return false;
-  });
+  visit_tensors<false>(
+      inps, inps_kwargs, [outs_begin, outs_end, &ret](const at::Tensor& t) {
+        if (t.has_storage()) {
+          if (const auto* cp = t.storage().unsafeGetStorageImpl()) {
+            if (std::binary_search(outs_begin, outs_end, cp, std::less<>())) {
+              ret = true;
+              return true;
+            }
+          }
+        }
+        return false;
+      });
   if (ret) {
     Py_RETURN_TRUE;
   }
@@ -1559,6 +1566,17 @@ static PyObject* len_torch_function_stack(
   END_HANDLE_TH_ERRORS
 }
 
+// A Python FakeTensorMode and a C++ one each read as the FAKE mode, so the
+// Python APIs that install a mode refuse to install one while the other is set.
+// C++ guards that restore a stashed mode (StashTorchDispatchModeGuard,
+// StashTorchDispatchStackGuard) bypass these checks.
+static void check_no_cpp_fake_mode(c10::impl::TorchDispatchModeKey mode_key) {
+  TORCH_CHECK(
+      mode_key != c10::impl::TorchDispatchModeKey::FAKE ||
+          c10::impl::FakeTensorModeTLS::get_state() == nullptr,
+      "trying to set a Python FakeTensorMode while a C++ FakeTensorMode is set");
+}
+
 static PyObject* push_on_torch_dispatch_stack(
     PyObject* _unused,
     PyObject* arg) {
@@ -1572,6 +1590,7 @@ static PyObject* push_on_torch_dispatch_stack(
         PyObject_FastGetAttrString(arg, "_mode_key");
     if (maybe_mode_key_obj) {
       mode_key = py::cast<c10::impl::TorchDispatchModeKey>(maybe_mode_key_obj);
+      check_no_cpp_fake_mode(mode_key.value());
       c10::impl::TorchDispatchModeTLS::set_mode(
           std::make_shared<c10::impl::PyObject_TorchDispatchMode>(
               arg, getPyInterpreter()),
@@ -1637,15 +1656,41 @@ static PyObject* get_dispatch_stack_at(
   END_HANDLE_TH_ERRORS
 }
 
+// A C++ FakeTensorMode lives in FakeTensorModeTLS rather than the FAKE infra
+// mode slot, but set/get/unset_dispatch_mode treat it as the FAKE mode (through
+// its Python object, a CppFakeTensorMode) whenever no Python FakeTensorMode is
+// set, so callers that enter, suspend and restore the fake mode through these
+// calls handle either kind the same way; they use that object as the fake mode
+// (e.g. read its shape_env). The mode stack APIs
+// (push/pop_torch_dispatch_stack, _len_torch_dispatch_stack) do not see it, so
+// a C++ mode is installed and removed only through set/unset_dispatch_mode.
+// The slot owns the C++ mode. Lookups reuse or recreate its Python wrapper;
+// see Note [C++ FakeTensorMode Python object lifetime].
 static PyObject* set_dispatch_mode(PyObject* _unused, PyObject* mode) {
   HANDLE_TH_ERRORS
   TORCH_CHECK(!Py_IsNone(mode));
 
+  if (PyObject_TypeCheck(mode, &torch::fake_tensor::PyCppFakeTensorModeType)) {
+    // Raises for a bare _CppFakeTensorMode or a subclass of CppFakeTensorMode
+    auto cpp_mode = torch::fake_tensor::getCppFakeTensorMode(mode);
+    TORCH_CHECK(
+        !c10::impl::TorchDispatchModeTLS::get_mode(
+             c10::impl::TorchDispatchModeKey::FAKE)
+             .has_value(),
+        "trying to set a C++ FakeTensorMode while a Python FakeTensorMode is set");
+    TORCH_CHECK(
+        c10::impl::FakeTensorModeTLS::get_state() == nullptr,
+        "trying to set the current C++ FakeTensorMode, but one already exists");
+    c10::impl::FakeTensorModeTLS::set_state(std::move(cpp_mode));
+    Py_RETURN_NONE;
+  }
+
   py::object maybe_mode_key_obj = PyObject_FastGetAttrString(mode, "_mode_key");
   TORCH_CHECK(
       maybe_mode_key_obj,
-      "set_dispatch_mode() called with a mode that does not contain a _mode_key attribute!");
+      "set_dispatch_mode() called with a mode that is not a CppFakeTensorMode and has no _mode_key attribute!");
   auto mode_key = py::cast<c10::impl::TorchDispatchModeKey>(maybe_mode_key_obj);
+  check_no_cpp_fake_mode(mode_key);
 
   Py_INCREF(mode);
   c10::impl::TorchDispatchModeTLS::set_mode(
@@ -1664,6 +1709,12 @@ static PyObject* get_dispatch_mode(PyObject* _unused, PyObject* arg) {
 
   auto maybe_mode = c10::impl::TorchDispatchModeTLS::get_mode(mode_key);
   if (!maybe_mode.has_value()) {
+    if (mode_key == c10::impl::TorchDispatchModeKey::FAKE) {
+      return torch::fake_tensor::getCppFakeTensorModePyObj(
+                 c10::impl::FakeTensorModeTLS::get_state())
+          .release()
+          .ptr();
+    }
     Py_RETURN_NONE;
   }
   auto* r = maybe_mode.value()->ptr(getPyInterpreter());
@@ -1676,6 +1727,19 @@ static PyObject* unset_dispatch_mode(PyObject* _unused, PyObject* arg) {
   TORCH_CHECK(!Py_IsNone(arg));
   auto mode_key = py::cast<c10::impl::TorchDispatchModeKey>(arg);
 
+  if (mode_key == c10::impl::TorchDispatchModeKey::FAKE) {
+    auto cpp_mode = c10::impl::FakeTensorModeTLS::get_state();
+    if (cpp_mode != nullptr) {
+      TORCH_CHECK(
+          !c10::impl::TorchDispatchModeTLS::get_mode(mode_key).has_value(),
+          "both a Python FakeTensorMode and a C++ FakeTensorMode are set");
+      // Rebuild before clearing TLS, so a failed reconstruction leaves the
+      // installed mode and dispatch keys unchanged.
+      auto py_mode = torch::fake_tensor::getCppFakeTensorModePyObj(cpp_mode);
+      c10::impl::FakeTensorModeTLS::reset_state();
+      return py_mode.release().ptr();
+    }
+  }
   const auto maybe_mode = c10::impl::TorchDispatchModeTLS::unset_mode(mode_key);
   if (!maybe_mode.has_value()) {
     Py_RETURN_NONE;
@@ -1703,7 +1767,7 @@ static PyObject* THPModule_increment_version(
     TORCH_CHECK(
         THPVariable_Check(item),
         "increment_version expects each element of the iterable to be a tensor");
-    auto t = THPVariable_Unpack(item);
+    const auto& t = THPVariable_Unpack(item);
     if (!t.is_inference()) {
       torch::autograd::increment_version(t);
     }
