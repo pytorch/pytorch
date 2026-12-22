@@ -1782,6 +1782,14 @@ class Reduction(Loops):
         return reduction_numel_hint >= 1024 and numel_hint < 2 * 128 * num_sm
 
     @staticmethod
+    def _is_experimental_large_output_outer_default_mode_shape(
+        reduction_numel_hint: int, numel_hint: int, num_sm: int
+    ) -> bool:
+        """Default-mode band: depth <= 16384 and under 3/4 of one 128-wide
+        one-pass CTA per SM."""
+        return reduction_numel_hint <= 16384 and 4 * numel_hint < 3 * 128 * num_sm
+
+    @staticmethod
     def num_splits(
         device: torch.device,
         dst_dtype: torch.dtype,
@@ -1907,8 +1915,30 @@ class Reduction(Loops):
         numel_static = _is_static(numel) or V.graph.sizevars.statically_known_equals(
             numel, numel_hint
         )
+        structural_plan_allowed = (
+            config.triton.enable_experimental_large_output_outer_reductions
+            and should_split
+            and (
+                not config.triton.autotune_experimental_large_output_outer_reductions
+                or (not V.graph.cpp_wrapper and not V.graph.aot_mode)
+            )
+            and not config.deterministic
+            and not config.batch_invariant
+            and not torch.are_deterministic_algorithms_enabled()
+        )
+        if not config.max_autotune:
+            # Measured devices and band only, for static sizes.
+            structural_plan_allowed = (
+                structural_plan_allowed
+                and props.cc in (100, 103)
+                and numel_static
+                and reduction_numel_static
+                and Reduction._is_experimental_large_output_outer_default_mode_shape(
+                    reduction_numel_hint, numel_hint, num_sm
+                )
+            )
         preserve_large_outer_hint = (
-            config.max_autotune
+            (config.max_autotune or structural_plan_allowed)
             and reduction_type == "sum"
             and src_dtype in (torch.float16, torch.bfloat16, torch.float32)
             and dst_dtype == torch.float32
@@ -1935,17 +1965,7 @@ class Reduction(Loops):
                 )
             )
         )
-        split_large_outer = (
-            preserve_large_outer_hint
-            and should_split
-            and (
-                not config.triton.autotune_experimental_large_output_outer_reductions
-                or (not V.graph.cpp_wrapper and not V.graph.aot_mode)
-            )
-            and not config.deterministic
-            and not config.batch_invariant
-            and not torch.are_deterministic_algorithms_enabled()
-        )
+        split_large_outer = preserve_large_outer_hint and structural_plan_allowed
         if large_output and not preserve_large_outer_hint:
             return ReductionHint.DEFAULT, 1
 
@@ -1960,7 +1980,9 @@ class Reduction(Loops):
             reduction_hint=ReductionHint.DEFAULT,
         )
 
-        def get_read_indices(r: Reduction) -> _ReductionReads:
+        def get_read_indices(
+            r: Reduction, decide_layouts: bool = True
+        ) -> _ReductionReads:
             device = r.get_device()
             if device is None:
                 raise AssertionError("Expected device is not None")
@@ -2044,7 +2066,7 @@ class Reduction(Loops):
                 if is_full_size_read or is_broadcasted_reduction_read:
                     if split_large_outer:
                         source_dtypes.append(V.graph.get_dtype(md.name))
-                    if md.name in V.graph.name_to_buffer:
+                    if decide_layouts and md.name in V.graph.name_to_buffer:
                         buf = V.graph.name_to_buffer[md.name]
                         original_stride = getattr(buf.layout, "stride", None)
                         buf.decide_layout()
@@ -2058,13 +2080,62 @@ class Reduction(Loops):
                 tiles_in_3d,
             )
 
+        def large_outer_split(reads: _ReductionReads) -> int:
+            if not split_large_outer:
+                return 1
+            # The plan pays for a workspace and a final reduction, so it needs a
+            # fused producer with enough work and read pressure.
+            opcount = r.inner_fn_opcount()
+            producer_profitable = opcount.num_ops >= 8 and (
+                opcount.nontrivial_read_count >= 4
+                or reads.has_partial_output_broadcast_read
+            )
+            if not (
+                torch.bfloat16 in reads.source_dtypes
+                and all(
+                    dtype in (torch.bfloat16, torch.float32)
+                    for dtype in reads.source_dtypes
+                )
+                # The direct structural mode keeps the conservative producer guard
+                # and splits only 2D (x, r) kernels: a one-pass kernel tiled in 3D
+                # (y, x, r) keeps up once its reduction block grows. Whole-plan
+                # autotuning can safely admit the broader shape-eligible family
+                # because it benchmarks the complete structural sequence against
+                # one-pass.
+                and (
+                    config.triton.autotune_experimental_large_output_outer_reductions
+                    or (producer_profitable and not reads.tiles_in_3d)
+                )
+            ):
+                return 1
+            split = Reduction._experimental_large_output_outer_split_factor(
+                reduction_numel_hint,
+                numel_hint,
+                num_sm,
+                reduction_numel_is_static=reduction_numel_static,
+            )
+            if Reduction._should_use_experimental_large_output_outer_plan(
+                reduction_numel_hint,
+                numel_hint,
+                split,
+                reduction_numel_is_static=reduction_numel_static,
+                num_sm=num_sm,
+            ):
+                return split
+            return 1
+
+        # Without max-autotune, rule the plan out before freezing producer layouts.
+        if (
+            large_output
+            and not config.max_autotune
+            and large_outer_split(get_read_indices(r, decide_layouts=False)) == 1
+        ):
+            return ReductionHint.DEFAULT, 1
+
         reads = get_read_indices(r)
         if reads.changed:
             reads = get_read_indices(r)
         indices = reads.indices
-        source_dtypes = reads.source_dtypes
-        has_partial_output_broadcast_read = reads.has_partial_output_broadcast_read
-        tiles_in_3d = reads.tiles_in_3d
 
         if len(indices) == 0:
             # TODO determine splits when all inputs are broadcast
@@ -2105,47 +2176,12 @@ class Reduction(Loops):
             )
         else:
             if large_output:
-                producer_profitable = False
-                if split_large_outer:
-                    # The plan pays for a workspace and a final reduction, so it
-                    # needs a fused producer with enough work and read pressure.
-                    opcount = r.inner_fn_opcount()
-                    producer_profitable = opcount.num_ops >= 8 and (
-                        opcount.nontrivial_read_count >= 4
-                        or has_partial_output_broadcast_read
-                    )
-                if (
-                    split_large_outer
-                    and torch.bfloat16 in source_dtypes
-                    and all(
-                        dtype in (torch.bfloat16, torch.float32)
-                        for dtype in source_dtypes
-                    )
-                    # The direct structural mode keeps the conservative
-                    # producer guard and splits only 2D (x, r) kernels: a
-                    # one-pass kernel tiled in 3D (y, x, r) keeps up once its
-                    # reduction block grows.  Whole-plan autotuning can safely
-                    # admit the broader shape-eligible family because it
-                    # benchmarks the complete structural sequence against one-pass.
-                    and (
-                        config.triton.autotune_experimental_large_output_outer_reductions
-                        or (producer_profitable and not tiles_in_3d)
-                    )
-                ):
-                    split = Reduction._experimental_large_output_outer_split_factor(
-                        reduction_numel_hint,
-                        numel_hint,
-                        num_sm,
-                        reduction_numel_is_static=reduction_numel_static,
-                    )
-                    if Reduction._should_use_experimental_large_output_outer_plan(
-                        reduction_numel_hint,
-                        numel_hint,
-                        split,
-                        reduction_numel_is_static=reduction_numel_static,
-                        num_sm=num_sm,
-                    ):
-                        return ReductionHint.OUTER, split
+                split = large_outer_split(reads)
+                if split > 1:
+                    return ReductionHint.OUTER, split
+                # Keep DEFAULT's configs and tiling for sums that do not split.
+                if not config.max_autotune:
+                    return ReductionHint.DEFAULT, 1
                 return ReductionHint.OUTER_NO_SPLIT, 1
             return ReductionHint.OUTER, outer_reduction_splits(
                 reduction_numel_hint, numel_hint
