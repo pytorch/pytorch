@@ -6131,22 +6131,29 @@ class SIMDScheduling(BaseScheduling):
         self,
         int64_hints: dict[sympy.Symbol, int] | None,
         create: Callable[[torch.dtype, dict[sympy.Symbol, int] | None], Any],
-        leaves: Callable[[Any], list[Any]],
     ) -> tuple[list[Any], list[dict[sympy.Symbol, int] | None]]:
         """Create the int32 version of a combo partition's kernel with the example's
         hints and the int64 version with int64_hints, by calling create(index_dtype,
-        hints), which changes nothing outside the kernel. leaves(kernel) lists the
-        kernels whose in-place updates must agree between the two versions: the
-        kernel itself, or each sub-kernel of a combo kernel. Returns the two kernels,
-        int32 first, and the hints each was created with. The kernels are named as
-        the two versions before their source is generated, since the int64
-        version's source records that it is compiled on its first launch."""
+        hints), which changes nothing outside the kernel. Returns the two kernels,
+        int32 first, and the hints each was created with.
+
+        The two versions must make the same in-place updates, because the wrapper
+        writes them once, before the size check. If they do not, the int64 version is
+        created again with the example's hints. The kernels are named as the two
+        versions before their source is generated, since the int64 version's source
+        records that it is compiled on its first launch."""
+        from .triton_combo_kernel import ComboKernel
+
+        def triton_kernels(kernel: Any) -> list[Any]:
+            # A combo kernel's in-place updates are made by its sub-kernels.
+            return kernel.sub_kernels if isinstance(kernel, ComboKernel) else [kernel]
+
         versions: list[tuple[torch.dtype, dict[sympy.Symbol, int] | None]] = [
             (torch.int32, None),
             (torch.int64, int64_hints),
         ]
         kernels = [create(*version) for version in versions]
-        pairs = zip(leaves(kernels[0]), leaves(kernels[1]), strict=True)
+        pairs = zip(triton_kernels(kernels[0]), triton_kernels(kernels[1]), strict=True)
         if not all(self._same_inplace_updates(list(pair)) for pair in pairs):
             # Not expected to happen, see _same_inplace_updates; kept as a safety net.
             # Rebuild the int64 version from the example's hints, like the int32
@@ -6155,7 +6162,9 @@ class SIMDScheduling(BaseScheduling):
             kernels[1] = create(*versions[1])
             # pyrefly: ignore [bad-assignment]
             metrics.generated_kernel_count -= 1
-            for pair in zip(leaves(kernels[0]), leaves(kernels[1]), strict=True):
+            for pair in zip(
+                triton_kernels(kernels[0]), triton_kernels(kernels[1]), strict=True
+            ):
                 self._check_same_graph_effects(list(pair))
         self._name_index_dtype_versions(*kernels)
         return kernels, [hints for _, hints in versions]
@@ -6231,7 +6240,7 @@ class SIMDScheduling(BaseScheduling):
             return kernel
 
         kernels, versions_hints = self._create_combo_versions(
-            _int64_kernel_hint_overrides(int32_conditions), create, lambda k: [k]
+            _int64_kernel_hint_overrides(int32_conditions), create
         )
         src_codes = []
         for kernel, hints in zip(kernels, versions_hints, strict=True):
@@ -6694,7 +6703,7 @@ class SIMDScheduling(BaseScheduling):
                 )
 
             kernels, versions_hints = self._create_combo_versions(
-                plan.int64_hints, create, lambda k: k.sub_kernels
+                plan.int64_hints, create
             )
             src_codes = []
             for kernel, hints in zip(kernels, versions_hints, strict=True):
