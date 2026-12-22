@@ -7,6 +7,7 @@ import inspect
 import itertools
 import operator
 import sys
+import threading
 import types
 import unittest
 import weakref
@@ -709,7 +710,10 @@ class DictTests(torch._dynamo.test_case.TestCase):
         )
 
     @parametrize("mapping_type", [dict, OrderedDict, defaultdict])
-    @parametrize("operation", ["contains", "items_contains", "get", "pop", "delitem"])
+    @parametrize(
+        "operation",
+        ["contains", "items_contains", "get", "pop", "delitem", "setdefault"],
+    )
     @parametrize("present", [False, True])
     def test_input_dict_lookup_comparison_count(self, mapping_type, operation, present):
         class Key:
@@ -748,6 +752,7 @@ class DictTests(torch._dynamo.test_case.TestCase):
             x, compiled_mapping, stored, probe
         )
         self.assertEqual(actual, expected)
+        self.assertEqual(len(compiled_mapping), len(eager_mapping))
 
     @parametrize("key", ["a", 3, (1, 2)])
     @parametrize("items_view", [False, True])
@@ -4330,6 +4335,118 @@ class DictTests(torch._dynamo.test_case.TestCase):
             torch.compile(fn, backend="eager", fullgraph=True)(x), expected
         )
 
+    def test_dict_key_param_grad_replaced_each_step(self):
+        # A parameter's .grad is a new tensor after every zero_grad(set_to_none=True)
+        # + backward(), so it must not be guarded by identity (#208765).
+        params = [torch.nn.Parameter(torch.randn(4, 3)) for _ in range(2)]
+        state = {p: {"buf": torch.zeros_like(p)} for p in params}
+
+        def fn(params, state):
+            out = torch.zeros(())
+            for p in params:
+                out = out + state[p]["buf"].lerp_(p.grad, 0.1).sum()
+            return out
+
+        cnts = torch._dynamo.testing.CompileCounter()
+        opt_fn = torch.compile(fn, backend=cnts, fullgraph=True)
+        for _ in range(4):
+            for p in params:
+                p.grad = None  # zero_grad(set_to_none=True)
+                (p * torch.randn_like(p)).sum().backward()
+            ref_state = {p: {"buf": v["buf"].clone()} for p, v in state.items()}
+            expected = fn(params, ref_state)
+            self.assertEqual(opt_fn(params, state), expected)
+            for p in params:
+                self.assertEqual(state[p]["buf"], ref_state[p]["buf"])
+        self.assertEqual(cnts.frame_count, 1)
+
+    def test_dict_tensor_key_swap_same_metadata_recompiles(self):
+        def fn(d, x):
+            return x + d[next(iter(d.keys()))]
+
+        x = torch.randn(3)
+        k1 = torch.randn(3)
+        k2 = torch.randn(3)
+        cnts = torch._dynamo.testing.CompileCounter()
+        opt_fn = torch.compile(fn, backend=cnts, fullgraph=True)
+
+        d1 = {k1: torch.ones(3)}
+        self.assertEqual(opt_fn(d1, x), fn(d1, x))
+        self.assertEqual(cnts.frame_count, 1)
+        opt_fn(d1, x)
+        self.assertEqual(cnts.frame_count, 1)
+
+        # k2 has the same metadata as k1 but is a different object
+        d2 = {k2: torch.zeros(3)}
+        self.assertEqual(opt_fn(d2, x), fn(d2, x))
+        self.assertEqual(cnts.frame_count, 2)
+
+    def test_dict_tuple_of_tensors_key_swap_matches_eager(self):
+        global _tuple_key_w1, _tuple_key_w2
+        _tuple_key_w1 = torch.randn(3)
+        _tuple_key_w2 = torch.randn(3)
+
+        def fn(x, d):
+            return x + d[(_tuple_key_w1, _tuple_key_w2)]
+
+        def call(f, x, d):
+            try:
+                return f(x, d)
+            except KeyError:
+                return None
+
+        x = torch.randn(3)
+        cnts = torch._dynamo.testing.CompileCounter()
+        # Tuple keys of tensors graph break on the tuple comparison, so the
+        # lookup runs in the resumed frame.
+        opt_fn = torch.compile(fn, backend=cnts)
+
+        d1 = {(_tuple_key_w1, _tuple_key_w2): torch.ones(3)}
+        self.assertEqual(call(opt_fn, x, d1), call(fn, x, d1))
+        self.assertEqual(cnts.frame_count, 1)
+
+        # The tuple members are hashed and compared by identity, so a tuple of
+        # different tensors with the same metadata is a missing key.
+        d2 = {(torch.randn(3), torch.randn(3)): torch.zeros(3)}
+        with self.assertRaises(KeyError):
+            fn(x, d2)
+        with self.assertRaises(KeyError):
+            opt_fn(x, d2)
+
+    @unittest.skipIf(not torch.distributed.is_available(), "requires torch.distributed")
+    def test_dict_dtensor_key_swap_matches_eager(self):
+        import torch.distributed as dist
+        from torch.distributed.device_mesh import init_device_mesh
+        from torch.distributed.tensor import DTensor, Replicate
+        from torch.testing._internal.distributed.fake_pg import FakeStore
+
+        dist.init_process_group(backend="fake", store=FakeStore(), rank=0, world_size=1)
+        self.addCleanup(dist.destroy_process_group)
+        global _dtensor_key
+        mesh = init_device_mesh("cpu", (1,))
+        # A global, so the compiled function reads the key through a global
+        # source rather than a closure cell.
+        _dtensor_key = DTensor.from_local(torch.ones(3), mesh, [Replicate()])
+        dt2 = DTensor.from_local(torch.ones(3), mesh, [Replicate()])
+
+        def fn(d):
+            return d[_dtensor_key] * 2
+
+        cnts = torch._dynamo.testing.CompileCounter()
+        opt_fn = torch.compile(fn, backend=cnts)
+
+        d1 = {_dtensor_key: torch.tensor(3.0)}
+        self.assertEqual(opt_fn(d1), fn(d1))
+        self.assertEqual(cnts.frame_count, 1)
+
+        # DTensor keys are hashed by identity, and dt2 is a different object
+        # with the same local tensor metadata.
+        d2 = {dt2: torch.tensor(5.0)}
+        with self.assertRaises(KeyError):
+            fn(d2)
+        with self.assertRaises(KeyError):
+            opt_fn(d2)
+
 
 instantiate_parametrized_tests(DictTests)
 
@@ -6118,6 +6235,110 @@ class DunderDictVariableTests(torch._dynamo.test_case.TestCase):
         f.d, f.e = 4, 5
         fn(f, x)
         self.assertEqual(cnts.frame_count, 1)
+
+    def test_dunder_dict_reconstruct_preserves_identity_across_graph_break(self):
+        class Foo:
+            def __init__(self, x):
+                self.x = x
+
+        @torch.compile(backend="eager")
+        def fn(x):
+            f = Foo(x + 1)
+            d = f.__dict__
+            torch._dynamo.graph_break()
+            d["k"] = 42
+            return f, d
+
+        x = torch.ones(2)
+        f, d = fn(x)
+        self.assertIs(d, f.__dict__)
+        self.assertEqual(f.k, 42)
+        self.assertEqual(f.x, x + 1)
+
+    def test_dunder_dict_reconstruct_nested_graph_break_cached_property(self):
+        # Mirrors Python 3.11's functools.cached_property.__get__, which holds
+        # `cache = instance.__dict__` across `with self.lock:` (a graph break).
+        class LockedCachedProperty:
+            def __init__(self, func):
+                self.func = func
+                self.attrname = None
+                self.lock = threading.RLock()
+
+            def __set_name__(self, owner, name):
+                self.attrname = name
+
+            def __get__(self, instance, owner=None):
+                if instance is None:
+                    return self
+                cache = instance.__dict__
+                val = cache.get(self.attrname)
+                if val is None:
+                    with self.lock:
+                        val = cache.get(self.attrname)
+                        if val is None:
+                            val = self.func(instance)
+                            cache[self.attrname] = val
+                return val
+
+        calls = 0
+
+        class Holder:
+            def __init__(self, x):
+                self.x = x
+
+            @LockedCachedProperty
+            def val(self):
+                nonlocal calls
+                calls += 1
+                return self.x * 2
+
+        @torch.compile(backend="eager")
+        def fn(x):
+            h = Holder(x + 1)
+            a = h.val
+            b = h.val
+            return a, b
+
+        x = torch.ones(2)
+        a, b = fn(x)
+        self.assertEqual(calls, 1)
+        self.assertIs(a, b)
+        self.assertEqual(a, (x + 1) * 2)
+
+    def test_dunder_dict_reconstruct_owner_only_reachable_via_dict(self):
+        class Foo:
+            def __init__(self, x):
+                self.x = x
+
+        @torch.compile(backend="eager")
+        def fn(x):
+            f = Foo(x + 1)
+            d = f.__dict__
+            torch._dynamo.graph_break()
+            d["k"] = 42
+            return d
+
+        x = torch.ones(2)
+        d = fn(x)
+        self.assertEqual(set(d.keys()), {"x", "k"})
+        self.assertEqual(d["k"], 42)
+        self.assertEqual(d["x"], x + 1)
+
+    def test_dunder_dict_reconstruct_threading_local(self):
+        @torch.compile(backend="eager")
+        def fn(x):
+            tl = threading.local()
+            tl.x = x + 1
+            d = tl.__dict__
+            torch._dynamo.graph_break()
+            d["k"] = 99
+            return tl, d
+
+        x = torch.ones(2)
+        tl, d = fn(x)
+        self.assertIs(d, tl.__dict__)
+        self.assertEqual(tl.k, 99)
+        self.assertEqual(tl.x, x + 1)
 
 
 instantiate_parametrized_tests(DictGuardTests)
