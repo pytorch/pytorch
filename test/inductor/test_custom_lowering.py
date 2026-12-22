@@ -19,6 +19,7 @@ from torch._inductor.codegen.common import (
 from torch._inductor.codegen.cpp import CppScheduling
 from torch._inductor.ir import Pointwise
 from torch._inductor.lowering import (
+    force_fallback,
     lowerings,
     make_fallback,
     make_pointwise,
@@ -130,6 +131,13 @@ class TestCustomLowering(InductorTestCase):
         finally:
             lowerings.pop(op, None)
             symint_lowerings.discard(op)
+
+    def test_force_fallback_restores_symint_lowering(self):
+        op = torch.ops.aten.add.Tensor
+        self.assertIn(op, symint_lowerings)
+        with force_fallback(op):
+            self.assertNotIn(op, symint_lowerings)
+        self.assertIn(op, symint_lowerings)
 
     @config.patch(fx_graph_cache=False)
     def test_user_lowering_of_symint_args_op_receives_sympy(self):

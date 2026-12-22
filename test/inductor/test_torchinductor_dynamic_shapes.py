@@ -2515,15 +2515,6 @@ else:
         self.assertIsNone(shapes["nested"])
 
     @onlyCPU
-    def test_force_fallback_restores_symint_lowering(self, device):
-        lowering = torch._inductor.lowering
-        op = torch.ops.aten.add.Tensor
-        self.assertIn(op, lowering.symint_lowerings)
-        with lowering.force_fallback(op):
-            self.assertNotIn(op, lowering.symint_lowerings)
-        self.assertIn(op, lowering.symint_lowerings)
-
-    @onlyCPU
     def test_arithmetic_constant_folding(self, device):
         def test(fn):
             cfn = self.compile_fn(fn)
