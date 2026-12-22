@@ -1460,18 +1460,16 @@ def _collapse_view_helper(
     valid_op = True
     if guard_or_false(a.numel() != 0):
         for idx in range(end - 1, start - 1, -1):
-            valid_op = sym_and(
-                valid_op,
-                sym_or(
-                    shape[idx] == 1,
-                    shape[idx + 1] == 1,
-                    strides[idx] == strides[idx + 1] * shape[idx + 1],
-                ),
-            )  # type: ignore[assignment]
-
-            # early exit if we already know its invalid.
-            if guard_or_false(valid_op is False):
-                break
+            dim_valid = sym_or(
+                shape[idx] == 1,
+                shape[idx + 1] == 1,
+                strides[idx] == strides[idx + 1] * shape[idx + 1],
+            )
+            if must_be_valid:
+                valid_op = sym_and(valid_op, dim_valid)  # type: ignore[assignment]
+            # Avoid compound guards whose negations expand exponentially in get_implications CNF conversion.
+            elif not guard_or_false(dim_valid):
+                return None, None
 
     # for unbacked this becomes a runtime assertion.
     valid_op = sym_or(valid_op, a.numel() == 0)

@@ -6,6 +6,9 @@ import functools
 import itertools
 import math
 import operator
+import subprocess
+import sys
+import textwrap
 import unittest
 from unittest import mock
 
@@ -283,6 +286,35 @@ def create_symfloat(shape_env, f: float) -> SymFloat:
 )
 class TestPySymInt(TestCase):
     hw_classification = HardwareClassification.GENERIC
+
+    def test_invalid_channels_last_view_does_not_hang(self):
+        code = textwrap.dedent(
+            """
+            import torch
+            from torch._dynamo.exc import TorchRuntimeError
+
+            x = torch.randn(10, 16, 2, 1).to(memory_format=torch.channels_last)
+            v = torch.randn(1, 1, 1, 15)
+            try:
+                torch.compile(
+                    lambda a, b: (a + b).view(1, 48, 10, 10),
+                    backend="eager",
+                    dynamic=True,
+                )(x, v)
+            except TorchRuntimeError as exc:
+                assert "Cannot view a tensor with shape" in str(exc)
+                assert "(1, 48, 10, 10)" in str(exc)
+            else:
+                raise AssertionError("Expected the invalid view to fail")
+            """
+        )
+        result = subprocess.run(
+            [sys.executable, "-X", "faulthandler", "-c", code],
+            capture_output=True,
+            text=True,
+            timeout=60,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
 
     def test_symint_array_ref_error_message(self):
         shape_env = ShapeEnv()
