@@ -775,6 +775,15 @@ class MixOrderReduction:
             # Mix-order reductions are sibling reductions, not producer-consumer.
             return None
 
+        # graph_partition() fixes each partition's inputs before codegen, which then moves
+        # the partials of a split reduction between its two stages. With dynamic rows,
+        # those stages can be in different partitions.
+        if V.graph.partition_plan.cudagraphs_per_partition and any(
+            cls.is_split_reduction(node) and cls.get_numel_rnumel(node)[1].free_symbols
+            for node in (node1, node2)
+        ):
+            return None
+
         # Reductions not in mixed order can fuse only over row groups.
         mixed = cls.has_mix_reduction_orders(node1, node2)
         if not (mixed or cls.row_groups_enabled(device)):

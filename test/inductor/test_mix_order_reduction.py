@@ -684,6 +684,27 @@ class MixOrderReductionTest(TestBase):
         split_size = 4096 if pick_split_size == "config" else 2048
         self.assertIn(f"'RSPLIT_SIZE': {split_size}", code)
 
+    @inductor_config.patch(
+        {
+            "triton.mix_order_reduction_non_strict_mode": True,
+            "triton.cudagraph_skip_dynamic_graphs": True,
+        }
+    )
+    def test_dynamic_rows_with_graph_partition(self):
+        """The two stages of the split column sum land in different partitions here."""
+        M, N = 8192, 1024
+        self._require_mix_order_split(M, N)
+
+        def f(x):
+            return x.sum(dim=-1), x.sum(dim=0).to(torch.bfloat16)
+
+        opt_f = torch.compile(f, mode="reduce-overhead")
+        for num_rows in (M, 5000, 7):
+            x = torch.randn(num_rows, N, device=GPU_TYPE)
+            torch._dynamo.mark_dynamic(x, 0)
+            self.assertTrue(same(f(x), opt_f(x), tol=1e-2))
+        self.assertEqual(metrics.codegen_mix_order_reduction, 0)
+
     @parametrize("int64_indexing", (False, True))
     @inductor_config.patch({"triton.mix_order_reduction_non_strict_mode": True})
     def test_split_column_sum_with_dynamic_rows(self, int64_indexing):
