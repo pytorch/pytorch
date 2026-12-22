@@ -40,13 +40,18 @@ struct LinearScale {
 // First input read by output pixel `output_pos`, computed with the same
 // rounded source coordinate as the forward kernel. Input `p` is read by an
 // output when this base is `p` or `p - 1` (the second tap is `base + 1`).
+// The coordinate is clamped into the input like the forward's
+// guard_index_and_lambda: for large sizes fp32 can round the coordinate to
+// input_size itself, which no input owns.
 template <typename accscalar_t>
 __device__ __forceinline__ int linear_source_base(
     const LinearScale<accscalar_t> scale,
     const int output_pos,
-    const bool align_corners) {
-  return static_cast<int>(area_pixel_compute_source_index<accscalar_t>(
-      scale.scale, output_pos, align_corners, /*cubic=*/false));
+    const bool align_corners,
+    const int width1) {
+  const accscalar_t w1r = area_pixel_compute_source_index<accscalar_t>(
+      scale.scale, output_pos, align_corners, /*cubic=*/false);
+  return min(static_cast<int>(w1r), width1 - 1);
 }
 
 // Helper function to compute output pixel range that can contribute to input pixel
@@ -56,11 +61,13 @@ __device__ __forceinline__ void compute_output_range(
     LinearScale<accscalar_t> scale,
     int output_size,
     bool align_corners,
+    int width1,
     int& min_output,
     int& max_output) {
   if (scale.scale == static_cast<accscalar_t>(0)) {
+    // A single output reads only the first two inputs; others contribute nothing.
     min_output = 0;
-    max_output = output_size - 1;
+    max_output = input_pos <= 1 ? output_size - 1 : -1;
     return;
   }
 
@@ -100,18 +107,18 @@ __device__ __forceinline__ void compute_output_range(
     last = static_cast<int>(std::floor(hi));
   }
 
-  // First output whose rounded base reaches input_pos - 1.
-  while (first > 0 && linear_source_base(scale, first - 1, align_corners) >= input_pos - 1) {
+  // First output whose clamped base reaches input_pos - 1.
+  while (first > 0 && linear_source_base(scale, first - 1, align_corners, width1) >= input_pos - 1) {
     --first;
   }
-  while (first < output_size && linear_source_base(scale, first, align_corners) < input_pos - 1) {
+  while (first < output_size && linear_source_base(scale, first, align_corners, width1) < input_pos - 1) {
     ++first;
   }
-  // Last output whose rounded base does not exceed input_pos.
-  while (last < output_size - 1 && linear_source_base(scale, last + 1, align_corners) <= input_pos) {
+  // Last output whose clamped base does not exceed input_pos.
+  while (last < output_size - 1 && linear_source_base(scale, last + 1, align_corners, width1) <= input_pos) {
     ++last;
   }
-  while (last >= 0 && linear_source_base(scale, last, align_corners) > input_pos) {
+  while (last >= 0 && linear_source_base(scale, last, align_corners, width1) > input_pos) {
     --last;
   }
 
@@ -144,15 +151,18 @@ __device__ __forceinline__ void upsample_linear1d_backward_gather(
   const index_t nc_idx = index / width1;
 
   int w2_min, w2_max;
-  compute_output_range<accscalar_t>(static_cast<int>(w1), scale, width2, align_corners, w2_min, w2_max);
+  compute_output_range<accscalar_t>(
+      static_cast<int>(w1), scale, width2, align_corners, width1, w2_min, w2_max);
 
   accscalar_t grad_sum = 0;
   for (int w2 = w2_min; w2 <= w2_max; w2++) {
     const accscalar_t w1r = area_pixel_compute_source_index<accscalar_t>(
         scale.scale, w2, align_corners, /*cubic=*/false);
-    const int w1_base = static_cast<int>(w1r);
+    const int w1_base = min(static_cast<int>(w1r), width1 - 1);
     const int w1p = (w1_base < width1 - 1) ? 1 : 0;
-    const accscalar_t w1lambda = w1r - w1_base;
+    const accscalar_t w1lambda = min(
+        max(w1r - w1_base, static_cast<accscalar_t>(0)),
+        static_cast<accscalar_t>(1));
     const accscalar_t output =
         static_cast<accscalar_t>(odata[nc_idx * width2 + w2]);
 
@@ -557,10 +567,8 @@ static void upsample_linear1d_backward_out_cuda_template_deterministic(
       grad_output_arg{grad_output_, "grad_output_", 2};
   checkAllSameGPU(__func__, {grad_output_arg, grad_input_arg});
 
-  const int output_width = output_size[0];
-  const int nbatch = input_size[0];
-  const int channels = input_size[1];
-  const int input_width = input_size[2];
+  const int64_t nbatch = input_size[0];
+  const int64_t channels = input_size[1];
 
   if (grad_input.numel() == 0) {
     return;
@@ -570,6 +578,13 @@ static void upsample_linear1d_backward_out_cuda_template_deterministic(
     grad_input.copy_(grad_output_);
     return;
   }
+
+  TORCH_CHECK(
+      output_size[0] <= std::numeric_limits<int>::max() &&
+          input_size[2] <= std::numeric_limits<int>::max(),
+      "upsample_linear1d_backward: width exceeds ", std::numeric_limits<int>::max());
+  const int output_width = static_cast<int>(output_size[0]);
+  const int input_width = static_cast<int>(input_size[2]);
 
   const int num_threads = std::min(
       at::cuda::getCurrentDeviceProperties()->maxThreadsPerBlock, 1024);
@@ -592,8 +607,8 @@ static void upsample_linear1d_backward_out_cuda_template_deterministic(
             : at::empty(grad_input.sizes(), grad_input.options());
         Tensor grad_output = grad_output_.contiguous();
 
-        const size_t num_input_elements =
-            static_cast<size_t>(nbatch) * channels * input_width;
+        const int64_t nc = nbatch * channels;
+        const size_t num_input_elements = static_cast<size_t>(nc) * input_width;
         const size_t num_blocks = std::min(
             ceil_div(num_input_elements, static_cast<size_t>(num_threads)),
             static_cast<size_t>(
@@ -604,7 +619,7 @@ static void upsample_linear1d_backward_out_cuda_template_deterministic(
           upsample_linear1d_backward_gather_out_frame<
               scalar_t, accscalar_t, int32_t>
               <<<num_blocks, num_threads, 0, stream>>>(
-                  static_cast<int32_t>(nbatch) * channels,
+                  static_cast<int32_t>(nc),
                   input_width,
                   output_width,
                   width_scale,
@@ -615,7 +630,7 @@ static void upsample_linear1d_backward_out_cuda_template_deterministic(
           upsample_linear1d_backward_gather_out_frame<
               scalar_t, accscalar_t, int64_t>
               <<<num_blocks, num_threads, 0, stream>>>(
-                  static_cast<int64_t>(nbatch) * channels,
+                  nc,
                   input_width,
                   output_width,
                   width_scale,
