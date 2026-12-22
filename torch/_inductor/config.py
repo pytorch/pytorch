@@ -3928,13 +3928,9 @@ class lookup_table:
 class test_configs:
     force_extern_kernel_in_multi_template: bool = False
 
-    # Raise when FlexibleLayout.stride is read directly. The strides of an
-    # unfrozen flexible layout are provisional: freezing may reorder or pad them,
-    # so a read that outlives the freeze silently produces wrong results (see
-    # https://github.com/pytorch/pytorch/pull/192575). Code that persists strides
-    # must freeze first (as_storage_and_layout); heuristics that tolerate stale
-    # values should read Layout.stride_hint() instead. Off in production; on in
-    # inductor tests (torch/_inductor/test_case.py) and CI (.ci/pytorch/test.sh).
+    # Raise on reads of an unfrozen FlexibleLayout's strides; see
+    # Note [FlexibleLayout strides] in ir.py. Off in production; on in inductor tests
+    # and CI.
     strict_flexible_layout_strides = (
         os.environ.get("TORCHINDUCTOR_STRICT_FLEXIBLE_LAYOUT_STRIDES", "0") == "1"
     )

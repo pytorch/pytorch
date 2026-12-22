@@ -9,7 +9,7 @@ from torch._prims_common import make_channels_last_strides_for, StrideType
 from torch.utils._ordered_set import OrderedSet
 
 from .ir import (
-    allow_layout_analysis,
+    allow_accessing_flexible_strides,
     ExternKernelAlloc,
     FixedLayout,
     FlexibleLayout,
@@ -139,7 +139,7 @@ def _prepare_convolution_fusion_create(
     # required to the derived stride order below, so provisional stride reads
     # here are self-healing and must not freeze (an early freeze would stop
     # require_stride_order from imposing the order in place, forcing copies)
-    with V.graph.fake_mode, allow_layout_analysis():
+    with V.graph.fake_mode, allow_accessing_flexible_strides():
         # TODO <Leslie> cleaned up the fake_tensor trace as Linear implementation
         x_fake = ir_node_to_tensor(x)
         weight_fake = ir_node_to_tensor(weight)
