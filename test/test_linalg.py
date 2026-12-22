@@ -6907,9 +6907,17 @@ class TestLinalgDevice(_TestLinalgMixin, TestCase):
     @dtypesIfCUDA(torch.bfloat16)
     @dtypesIfCPU(torch.bfloat16, torch.float16, torch.float32)
     @dtypes(torch.bfloat16, torch.float16)
+    @decorateIf(
+        unittest.skip('XPU int4 dequant (used for M > 1) requires N % 16 == 0'),
+        lambda p: p['n'] % 16 == 8 and torch.device(p['device']).type == 'xpu',
+    )
+    @decorateIf(
+        skipIfTorchDynamo("dynamo's eager_noexcept backend rewraps the expected RuntimeError"),
+        lambda p: p['n'] % 16 == 8,
+    )
     @parametrize("m", [32, 64])
     @parametrize("k", [32, 64])
-    @parametrize("n", [48, 64])
+    @parametrize("n", [40, 48, 64])
     @decorateIf(
         unittest.skip('requires SM80 or later'),
         lambda p: torch.device(p['device']).type == 'cuda' and (not PLATFORM_SUPPORTS_BF16),
@@ -6977,6 +6985,23 @@ class TestLinalgDevice(_TestLinalgMixin, TestCase):
             return torch._weight_int4pack_mm(
                 a, b_int4pack, q_group, b_scales_and_zeros
             )
+
+        if self.device_type == 'cpu' and n % 16 != 0:
+            with self.assertRaisesRegex(RuntimeError, "dividable by 16"):
+                convert_weight_to_int4pack(b_bf16)
+            return
+
+        if TEST_WITH_ROCM and self.device_type == 'cuda' and n % 16 == 8:
+            # ROCm packs N in 16-row tiles: the pack op rejects N % 16 in 1..8 and the mm op rejects an odd B.size(0)
+            with self.assertRaisesRegex(RuntimeError, "N % 16 must be 0 or greater than 8"):
+                convert_weight_to_int4pack(b_bf16)
+            _, b_scales_and_zeros = _group_quantize_tensor(b_bf16, n_bit=4, q_group_size=q_group)
+            b_int4pack = torch.zeros(
+                (n // 8, k // (inner_k_tiles * 16), 32, inner_k_tiles // 2), dtype=torch.int32, device=device
+            )
+            with self.assertRaisesRegex(RuntimeError, r"B.size\(0\) must be even"):
+                weight_int4pack_mm(a_bf16, b_int4pack, b_scales_and_zeros)
+            return
 
         b_int4pack, b_scales_and_zeros_bf16 = convert_weight_to_int4pack(b_bf16)
 
