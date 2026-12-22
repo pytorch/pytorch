@@ -16126,6 +16126,32 @@ class TestNNDeviceType(NNTestCase):
         self.assertEqual(gi2, gi1)
         self.assertEqual(gw2, gw1)
 
+    def test_linear_cross_entropy_none_reduction_create_graph(self, device):
+        """reduction='none' recompute backward writes into preallocated
+        buffers, so it is not differentiable. It must still run once with
+        ``create_graph=True``; only a double backward raises.
+        """
+        torch.manual_seed(0)
+        N, F_, C = 8, 5, 4
+        inp = torch.randn(N, F_, device=device, requires_grad=True)
+        lw = torch.randn(C, F_, device=device, requires_grad=True)
+        target = torch.randint(0, C, (N,), device=device)
+
+        ref = nn.functional.cross_entropy(
+            nn.functional.linear(inp, lw), target, reduction="none",
+        )
+        options = nn.LinearCrossEntropyOptions(batch_chunk_size=2)
+        out = nn.functional.linear_cross_entropy(
+            inp, lw, target, reduction="none", options=options,
+        )
+        for fn in (torch.sum, lambda loss: (loss ** 2).sum()):
+            expected = torch.autograd.grad(fn(ref), [inp, lw], retain_graph=True)
+            grads = torch.autograd.grad(fn(out), [inp, lw], create_graph=True)
+            self.assertEqual(grads, expected)
+
+        with self.assertRaisesRegex(RuntimeError, "marked with @once_differentiable"):
+            grads[0].sum().backward()
+
     @parametrize_test("out_features", [(), (3,), (3, 2)])
     def test_linear_cross_entropy_loss_bias(self, device, out_features):
         """``LinearCrossEntropyLoss(bias=True)`` forwards module.linear.bias
