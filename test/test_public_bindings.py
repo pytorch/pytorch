@@ -287,10 +287,10 @@ class TestPublicBindings(TestCase):
         "Inductor/Distributed modules hard fail on windows and macos",
     )
     @skipIfTorchDynamo("Broken and not relevant for now")
-    def test_modules_can_be_imported(self):
+    def test_modules_can_be_imported(self) -> None:
         failures = []
 
-        def onerror(modname):
+        def onerror(modname: str) -> None:
             failures.append(
                 (modname, ImportError("exception occurred importing package"))
             )
@@ -310,6 +310,7 @@ class TestPublicBindings(TestCase):
         # do not get imported by public code.
         # DO NOT add public modules here.
         private_allowlist = {
+            "torch._nccl_ep",  # Loaded by torch.distributed._token_switch._import_nccl_ep.
             "torch._inductor.codegen.cutlass.cuda_kernel",
             "torch._native.flydsl.intrinsics",  # depends on flydsl
             # TODO(#133647): Remove the onnx._internal entries after
@@ -450,12 +451,21 @@ class TestPublicBindings(TestCase):
             # aren't available in CPU-only CI. Registrations are no-ops when the
             # runtime is missing, so it's safe to skip them here.
             cuda_dep_prefixes = (
+                "torch._native.ops.pointwise.kernel",
+                "torch._native.ops.pointwise.ops",
+                "torch._native.ops.pointwise.tma",
+                "torch._native.ops.pointwise.transpose_copy",
+                "torch._native.ops.pointwise.transpose_tma",
+                "torch._native.ops.pointwise._packing",
+                "torch._native.ops.pointwise._transpose",
+                "torch._native.ops.rng.cutedsl_kernels",
                 "torch._native.cutedsl.",
                 "torch._native.ops.reductions.traits",
                 "torch._native.ops.foreach_mm.",
                 "torch._native.ops.linear_cross_entropy.fused_grad_logits_kernel",
                 "torch._native.ops.norm.rmsnorm_kernels",
                 "torch._native.ops.polar.",
+                "torch._native.ops.quantize_tensor.blockscaled_tma.",
                 "torch._native.ops.reductions.kernel_general",
                 "torch._native.ops.reductions.kernel_rowtile",
                 "torch._native.ops.reductions.tile",

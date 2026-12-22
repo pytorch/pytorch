@@ -55,6 +55,7 @@ from torch.fx.passes.annotate_getitem_nodes import annotate_getitem_nodes
 from torch.testing._internal.common_device_type import (
     instantiate_device_type_tests,
     ops,
+    preserves_device_selection,
 )
 from torch.testing._internal.common_methods_invocations import op_db
 from torch.testing._internal.common_nn import module_tests, get_new_module_tests
@@ -2163,6 +2164,7 @@ class {test_classname}(torch.nn.Module):
 
 class TestNormalizeOperators(JitTestCase):
     hw_classification = HardwareClassification.CPU
+    setUp = preserves_device_selection(JitTestCase.setUp)
 
     @ops(op_db, allowed_dtypes=(torch.float,))
     def test_normalize_operator_exhaustive(self, device, dtype, op):
@@ -2468,6 +2470,19 @@ if TEST_Z3:
             validator.add_target_expr(s1 > s0 + 2)
 
             with self.assertRaisesRegex(ValidationException, "translation validation failed."):
+                validator.validate()
+
+        def test_solve_eqs_fallback_for_bitwise_guard(self):
+            (sx, sy, sh), (x, y, h), validator = self._prepare_for_translation_validation()
+
+            validator.add_assertion(y != 0)
+            validator.add_assertion(h == z3.ToInt(z3.ToReal(x) / z3.ToReal(y)))
+            validator.add_source_expr(z3.BV2Int(z3.Int2BV(h, 64) & 3) == 0)
+            validator.add_target_expr(sympy.Eq(sh, 6))
+            for symbol in (sx, sy, sh):
+                validator.add_target_expr(symbol >= 2)
+
+            with self.assertRaises(ValidationException):
                 validator.validate()
 
         def test_z3str(self):

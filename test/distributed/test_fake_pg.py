@@ -9,7 +9,7 @@ import torch
 import torch.distributed as dist
 import torch.distributed._functional_collectives as funcol
 import torch.nn as nn
-from torch._C._distributed_c10d import FakeWork
+from torch._C._distributed_c10d import FakeWork, WorkResult
 from torch.distributed.device_mesh import init_device_mesh
 from torch.distributed.fsdp import FullyShardedDataParallel as FSDP
 from torch.distributed.tensor import Shard
@@ -42,6 +42,10 @@ device_type = get_devtype().type
 
 
 class TestFakePG(TestCase):
+    device_type = (
+        torch.accelerator.current_accelerator().type if HAS_ACCELERATOR else "cpu"
+    )
+
     def tearDown(self):
         super().tearDown()
         try:
@@ -59,8 +63,12 @@ class TestFakePG(TestCase):
         dist.init_process_group(backend="fake", rank=1, world_size=2)
 
         output = torch.ones(3, 3) * dist.get_rank()
-        dist.all_reduce(output)
+        work = dist.all_reduce(output, async_op=True)
         self.assertEqual(tuple(output.shape), (3, 3))
+        # A fake op is done when issued.
+        fut = work.get_future_result()
+        self.assertTrue(fut.done())
+        self.assertEqual(WorkResult(fut.value()), WorkResult.SUCCESS)
 
     def test_compile_sync_pg_stays_fake(self):
         # One real rank under a fake default group sized to a larger world must not
@@ -302,6 +310,54 @@ class TestFakePG(TestCase):
         group.allreduce(tensor).wait()
         self.assertEqual(tensor, torch.ones(2))
 
+    def test_c10d_ops_have_mps_kernels(self):
+        # Ops.cpp registers these for MPS on every build, so this runs without a
+        # Mac.
+        ops = (
+            "send",
+            "recv_",
+            "recv_any_source_",
+            "reduce_",
+            "broadcast_",
+            "allreduce_",
+            "allreduce_coalesced_",
+            "allgather_",
+            "_allgather_base_",
+            "allgather_coalesced_",
+            "allgather_into_tensor_coalesced_",
+            "reduce_scatter_",
+            "_reduce_scatter_base_",
+            "reduce_scatter_tensor_coalesced_",
+            "gather_",
+            "gather_into_tensor_",
+            "scatter_",
+            "alltoall_",
+            "alltoall_base_",
+            "barrier",
+        )
+        for op in ops:
+            has_kernel = torch._C._dispatch_has_kernel_for_dispatch_key
+            self.assertTrue(has_kernel(f"c10d::{op}", "MPS"), op)
+
+    @skipIfHpu
+    def test_c10d_ops_on_accelerator(self):
+        # A ProcessGroup reaches its backends through the c10d ops, which
+        # Ops.cpp registers per dispatch key.
+        acc = torch.accelerator.current_accelerator(check_available=True)
+        if acc is None:
+            self.skipTest("No accelerator")
+        group = dist.ProcessGroup(FakeStore(), 0, 2)
+        opts = FakeProcessGroup.Options()
+        opts.simulate_uniform_ranks = True
+        backend = FakeProcessGroup._create_internal(0, 2, opts)
+        group._register_backend(acc, dist.ProcessGroup.BackendType.CUSTOM, backend)
+        group._set_default_backend(dist.ProcessGroup.BackendType.CUSTOM)
+        tensor = torch.ones(2, device=acc)
+        group.allreduce(tensor).wait()
+        self.assertEqual(tensor, torch.full((2,), 2.0, device=acc))
+        group.broadcast(tensor, 0).wait()
+        self.assertEqual(tensor, torch.full((2,), 2.0, device=acc))
+
     def test_split_group_options(self):
         dist.init_process_group(backend="fake", rank=0, world_size=4, store=FakeStore())
         parent = dist.distributed_c10d._get_default_group()
@@ -414,7 +470,7 @@ class TestFakePG(TestCase):
     def test_construct_fsdp(self):
         store = FakeStore()
         dist.init_process_group(backend="fake", rank=0, world_size=2, store=store)
-        FSDP(nn.Linear(2, 3, device=device_type))
+        FSDP(nn.Linear(2, 3, device=self.device_type))
 
     @skipIfHpu
     @unittest.skipIf(not HAS_ACCELERATOR, "No accelerator")

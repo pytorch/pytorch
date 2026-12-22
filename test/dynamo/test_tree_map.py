@@ -1,5 +1,6 @@
 # Owner(s): ["module: dynamo"]
 
+import unittest
 from collections import namedtuple
 from dataclasses import dataclass
 from typing import NamedTuple
@@ -9,6 +10,8 @@ import torch._dynamo
 import torch.utils._pytree as python_pytree
 from torch._dynamo.test_case import run_tests, TestCase
 from torch.testing._internal.common_utils import (
+    decorateIf,
+    HardwareClassification,
     instantiate_parametrized_tests,
     parametrize,
     subtest,
@@ -129,6 +132,8 @@ def _assert_trees_allclose(test_case: TestCase, ref, res) -> None:
 
 @instantiate_parametrized_tests
 class TreeMapCompileTests(TestCase):
+    hw_classification = HardwareClassification.GENERIC
+
     def setUp(self):
         super().setUp()
         torch._dynamo.reset()
@@ -145,6 +150,11 @@ class TreeMapCompileTests(TestCase):
         result = compiled(lhs, rhs)
         _assert_trees_allclose(self, expected, result)
 
+    @decorateIf(
+        unittest.skip("kwargs unsupported for implementation"),
+        lambda params: params["allowed_impls"] is not None
+        and params["pytree_name"] not in params["allowed_impls"],
+    )
     @parametrize_pytree_module
     @parametrize("kwargs_name,kwargs,allowed_impls", KWARG_CASES)
     def test_tree_map_variants(
@@ -355,6 +365,10 @@ class TreeMapCompileTests(TestCase):
         ):
             compiled(lhs, rhs)
 
+    @decorateIf(
+        unittest.skip("optree treats None as an internal node by default"),
+        lambda params: params["pytree_name"] == "native_optree",
+    )
     @parametrize_pytree_module
     def test_tree_map_none_nodes_default_behavior(
         self, pytree_name: str, pytree
@@ -1119,6 +1133,8 @@ class TreeMapCompileTests(TestCase):
 
 @instantiate_parametrized_tests
 class TreeMapWithPathCompileTests(TestCase):
+    hw_classification = HardwareClassification.GENERIC
+
     def setUp(self):
         super().setUp()
         torch._dynamo.reset()
