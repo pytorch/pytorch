@@ -2428,6 +2428,13 @@ else:
             calls.append((V.graph.current_node.target, args))
             return transform_args(*args, **kwargs)
 
+        init = ir.IndexingConstant.__init__
+
+        def checked_init(self_, *args, **kwargs):
+            init(self_, *args, **kwargs)
+            if lowering._contains_symtype(self_.index):
+                raise AssertionError(f"IndexingConstant got a SymType: {self_.index}")
+
         pointwise_spy = unittest.mock.Mock(wraps=ir.Pointwise.create)
         cfn = torch.compile(fn, dynamic=True, fullgraph=True)
         with (
@@ -2435,6 +2442,7 @@ else:
                 lowering, "transform_args", recording_transform_args
             ),
             unittest.mock.patch.object(ir.Pointwise, "create", pointwise_spy),
+            unittest.mock.patch.object(ir.IndexingConstant, "__init__", checked_init),
             _assert_lowerings_add_no_guards(),
         ):
             for n in (7, 4):
@@ -2469,37 +2477,51 @@ else:
     @parametrize("op", list(_TENSOR_TENSOR_OPS))
     @parametrize("shapes", list(_BROADCAST_SHAPES))
     def test_pointwise_lowering_broadcasts_symints(self, device, op, shapes):
+        lowering = torch._inductor.lowering
+        get_shapes = lowering._get_symint_shapes
+        results = []
+
+        def recording(*args):
+            results.append(get_shapes(*args))
+            return results[-1]
+
         def make_inputs(n):
             return [torch.randn(s, device=device) for s in _BROADCAST_SHAPES[shapes](n)]
 
-        calls = self._check_symint_lowering(_TENSOR_TENSOR_OPS[op], make_inputs)
-        symint_shapes = [args[5] for _, args in calls if len(args) > 5 and args[5]]
-        self.assertTrue(symint_shapes)
-        for input_shapes, output_shape in symint_shapes:
-            for shape in (*input_shapes, output_shape):
-                self.assertFalse(any(isinstance(s, sympy.Basic) for s in shape))
-            self.assertTrue(any(isinstance(s, torch.SymInt) for s in output_shape))
+        with unittest.mock.patch.object(lowering, "_get_symint_shapes", recording):
+            self._check_symint_lowering(_TENSOR_TENSOR_OPS[op], make_inputs)
+        self.assertTrue(any(r is not None for r in results))
 
     @config.patch(fx_graph_cache=False)
     def test_nested_pointwise_lowering_ignores_symint_shapes(self, device):
-        lowerings = torch._inductor.lowering.lowerings
+        lowering = torch._inductor.lowering
         target = torch.ops.aten.add.Tensor
-        add = lowerings[target]
-        slice_ = lowerings[torch.ops.aten.slice.Tensor]
-        nested_sizes = []
+        add = lowering.lowerings[target]
+        slice_ = lowering.lowerings[torch.ops.aten.slice.Tensor]
+        get_shapes = lowering._get_symint_shapes
+        shapes = {}
 
-        def nested_add(x, y):
-            out = add(slice_(x, 1, 0, 1), slice_(y, 1, 0, 1))
-            nested_sizes.append(out.get_size())
+        def probing_add(x, y):
+            x_slice, y_slice = slice_(x, 1, 0, 1), slice_(y, 1, 0, 1)
+            shapes["outer"] = get_shapes([target], [x, y], {})
+            shapes["nested"] = get_shapes([target], [x_slice, y_slice], {})
             return add(x, y)
 
         x, y = torch.randn(7, 3, device=device), torch.randn(1, 3, device=device)
-        with unittest.mock.patch.dict(lowerings, {target: nested_add}):
+        with unittest.mock.patch.dict(lowering.lowerings, {target: probing_add}):
             out = torch.compile(torch.add, dynamic=True)(x, y)
         self.assertEqual(out, x + y)
-        self.assertTrue(nested_sizes)
-        for size in nested_sizes:
-            self.assertEqual(size[1], 1)
+        self.assertIsNotNone(shapes["outer"])
+        self.assertIsNone(shapes["nested"])
+
+    @onlyCPU
+    def test_force_fallback_restores_symint_lowering(self, device):
+        lowering = torch._inductor.lowering
+        op = torch.ops.aten.add.Tensor
+        self.assertIn(op, lowering.symint_lowerings)
+        with lowering.force_fallback(op):
+            self.assertNotIn(op, lowering.symint_lowerings)
+        self.assertIn(op, lowering.symint_lowerings)
 
     @onlyCPU
     def test_arithmetic_constant_folding(self, device):

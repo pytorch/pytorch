@@ -600,7 +600,7 @@ def fetch_symint_args_kwargs(
         if isinstance(val, sympy.Basic) and not val.is_number:
             msg = (
                 f"{n.target} needs a SymType meta['val'] on input {a}, got {val}. "
-                "Graph passes that insert this node must set node.meta['val']."
+                f"Graph passes that insert {a} must set its meta['val']."
             )
             raise AssertionError(msg)
         return val
@@ -627,8 +627,8 @@ def _register_lowering(
         type_promotion_kind: kind of type promotion applied to tensor inputs, `None` means no type promotion
         convert_input_to_bool: some logical ops require inputs are converted to bool
         symint_args: decomp_fn receives the SymInts from the FX graph, and its
-            symbolic results are returned as sympy. Only takes effect when
-            lowering_dict is the global lowerings dict.
+            symbolic results are returned as sympy. SymInts are only passed in
+            when lowering_dict is the global lowerings dict.
     """
 
     @functools.wraps(decomp_fn)
@@ -740,7 +740,7 @@ def promote_constants(
     round_scalars_to_tensor_dtype: bool = False,
     preserve_scalar_precision: bool = False,
 ) -> Sequence[_T | BaseView | BaseConstant]:
-    """Convert raw Python scalars, SymInts and sympy expressions in inputs to IR constants.
+    """Convert raw Python scalars, SymTypes and sympy expressions in inputs to IR constants.
 
     When a tensor input is present, scalars become Constants of the tensor's
     dtype, broadcast to its size. For bf16/fp16 tensors, the scalar value is
@@ -10642,6 +10642,7 @@ def force_fallback(op: torch._ops.OpOverload):
     if not (isinstance(op, torch._ops.OpOverload)):
         raise AssertionError("Only OpOverload to make the clean up easier")
     old_handler = lowerings.get(op)
+    was_symint_lowering = op in symint_lowerings
     try:
         register_lowering(op)(fallback_handler(op))
         yield
@@ -10650,3 +10651,5 @@ def force_fallback(op: torch._ops.OpOverload):
             lowerings[op] = old_handler
         else:
             lowerings.pop(op)
+        if was_symint_lowering:
+            symint_lowerings.add(op)
