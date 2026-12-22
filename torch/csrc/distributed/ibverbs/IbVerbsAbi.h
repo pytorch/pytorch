@@ -94,6 +94,22 @@ struct ibv_port_attr {
   uint32_t active_speed_ex;
 };
 
+struct ibv_wc {
+  uint64_t wr_id;
+  int status;
+  int opcode;
+  uint32_t vendor_err;
+  uint32_t byte_len;
+  uint32_t imm_data; // network byte order
+  uint32_t qp_num;
+  uint32_t src_qp;
+  unsigned int wc_flags;
+  uint16_t pkey_index;
+  uint16_t slid;
+  uint8_t sl;
+  uint8_t dlid_path_bits;
+};
+
 struct ibv_pd {
   ibv_context* context;
   uint32_t handle;
@@ -114,6 +130,36 @@ struct ibv_cq;
 struct ibv_qp_init_attr;
 struct ibv_qp_attr;
 struct ibv_qp;
+
+struct ibv_send_wr;
+struct ibv_recv_wr;
+
+struct ibv_cq {
+  ibv_context* context;
+  ibv_comp_channel* channel;
+  void* cq_context;
+  uint32_t handle;
+  int cqe;
+};
+
+// The data path verbs are inline functions in verbs.h that call through this
+// table. Only the entries that we call have a type.
+struct ibv_context_ops {
+  void* compat_0_10[11];
+  int (*poll_cq)(ibv_cq* cq, int num_entries, ibv_wc* wc);
+  void* compat_12_24[13];
+  int (*post_send)(ibv_qp* qp, ibv_send_wr* wr, ibv_send_wr** bad_wr);
+  int (*post_recv)(ibv_qp* qp, ibv_recv_wr* wr, ibv_recv_wr** bad_wr);
+  void* compat_27_31[5];
+};
+
+struct ibv_context {
+  ibv_device* device;
+  ibv_context_ops ops;
+  int cmd_fd;
+  int async_fd;
+  int num_comp_vectors;
+};
 
 enum ibv_mtu : int {
   IBV_MTU_256 = 1,
@@ -144,6 +190,43 @@ enum ibv_access_flags : unsigned int {
   IBV_ACCESS_REMOTE_READ = 1 << 2,
   IBV_ACCESS_REMOTE_ATOMIC = 1 << 3,
   IBV_ACCESS_RELAXED_ORDERING = 1 << 20,
+};
+
+enum ibv_wc_status : int {
+  IBV_WC_SUCCESS = 0,
+  IBV_WC_LOC_LEN_ERR = 1,
+  IBV_WC_LOC_QP_OP_ERR = 2,
+  IBV_WC_LOC_EEC_OP_ERR = 3,
+  IBV_WC_LOC_PROT_ERR = 4,
+  IBV_WC_WR_FLUSH_ERR = 5,
+  IBV_WC_MW_BIND_ERR = 6,
+  IBV_WC_BAD_RESP_ERR = 7,
+  IBV_WC_LOC_ACCESS_ERR = 8,
+  IBV_WC_REM_INV_REQ_ERR = 9,
+  IBV_WC_REM_ACCESS_ERR = 10,
+  IBV_WC_REM_OP_ERR = 11,
+  IBV_WC_RETRY_EXC_ERR = 12,
+  IBV_WC_RNR_RETRY_EXC_ERR = 13,
+  IBV_WC_LOC_RDD_VIOL_ERR = 14,
+  IBV_WC_REM_INV_RD_REQ_ERR = 15,
+  IBV_WC_REM_ABORT_ERR = 16,
+  IBV_WC_INV_EECN_ERR = 17,
+  IBV_WC_INV_EEC_STATE_ERR = 18,
+  IBV_WC_FATAL_ERR = 19,
+  IBV_WC_RESP_TIMEOUT_ERR = 20,
+  IBV_WC_GENERAL_ERR = 21,
+  IBV_WC_TM_ERR = 22,
+  IBV_WC_TM_RNDV_INCOMPLETE = 23,
+};
+
+enum ibv_wc_opcode : int {
+  IBV_WC_SEND = 0,
+  IBV_WC_RDMA_WRITE = 1,
+  IBV_WC_RDMA_READ = 2,
+  IBV_WC_COMP_SWAP = 3,
+  IBV_WC_FETCH_ADD = 4,
+  IBV_WC_RECV = 1 << 7,
+  IBV_WC_RECV_RDMA_WITH_IMM = (1 << 7) + 1,
 };
 
 } // namespace torch::distributed::ibverbs::abi
