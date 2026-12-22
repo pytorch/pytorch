@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import itertools
 from typing import Any
 
 import torch
@@ -767,15 +768,13 @@ class TestDifferentiableOptimizer(TestCase):
         lr = torch.tensor(0.001, requires_grad=True, dtype=torch.float64)
 
         mbuff = torch.rand_like(params, requires_grad=True, dtype=torch.float64)
-        state = {"momentum_buffer": mbuff}
 
-        for flags in (
-            {},
-            {"dampening": 0.5},
-            {"maximize": True},
-            {"nesterov": True},
+        # An empty state checks the step that creates the momentum buffer.
+        for state, flags in itertools.product(
+            ({"momentum_buffer": mbuff}, {}),
+            ({}, {"dampening": 0.5}, {"maximize": True}, {"nesterov": True}),
         ):
-            with self.subTest(**flags):
+            with self.subTest(state=list(state), **flags):
                 kwargs: dict[str, Any] = {
                     "weight_decay": weight_decay,
                     "lr": lr,
