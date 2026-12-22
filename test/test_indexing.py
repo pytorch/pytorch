@@ -1967,6 +1967,23 @@ class TestIndexingDevice(TestCase):
 
         _test_against_numpy(t, indices, 1)
 
+    @dtypes(torch.long, torch.float32)
+    def test_take_along_dim_noncontiguous_dim_none(self, device, dtype):
+        # dim=None flattens input and indices; this must work for tensors
+        # that can't be viewed as 1-D, like a transposed tensor (gh-210727).
+        t = make_tensor((3, 4), device=device, dtype=dtype).t()
+        self.assertFalse(t.is_contiguous())
+        expected_flat = t.reshape(-1)
+        idx = torch.tensor([[0, 5, 11], [2, 7, 3]], device=device)
+        for indices in (idx, idx.t()):
+            expected = expected_flat[indices.reshape(-1)]
+            actual = torch.take_along_dim(t, indices)
+            self.assertEqual(actual, expected, atol=0, rtol=0)
+
+            out = torch.empty(indices.numel(), device=device, dtype=dtype)
+            torch.take_along_dim(t, indices, out=out)
+            self.assertEqual(out, expected, atol=0, rtol=0)
+
     @dtypes(torch.long, torch.float)
     def test_take_along_dim_invalid(self, device, dtype):
         shape = (2, 3, 1, 4)

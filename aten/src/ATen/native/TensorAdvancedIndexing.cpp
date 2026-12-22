@@ -2797,7 +2797,7 @@ Tensor take_along_dim(
   }
 
   // similar to `take`, but `take` doesn't support the same dtypes as `gather`.
-  return self.view(-1).gather(0, indices.view(-1));
+  return self.reshape(-1).gather(0, indices.reshape(-1));
 }
 
 Tensor& take_along_dim_out(
@@ -2814,7 +2814,7 @@ Tensor& take_along_dim_out(
   }
 
   // similar to `take`, but `take` doesn't support the same dtypes as `gather`.
-  return at::gather_out(result, self.view(-1), 0, indices.view(-1));
+  return at::gather_out(result, self.reshape(-1), 0, indices.reshape(-1));
 }
 
 Tensor _gather_sparse_backward(
