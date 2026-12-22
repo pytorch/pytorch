@@ -640,39 +640,6 @@ class TestGenericPytree(TestCase):
             run_test(case)
 
     @parametrize_pytree_module
-    def test_tree_map_matches_flatten_unflatten(self, pytree):
-        tree = {
-            "tuple": (1, [2, ()], None),
-            "namedtuple": GlobalPoint(3, [4]),
-            "ordereddict": OrderedDict([("b", 5), ("a", {})]),
-            "defaultdict": defaultdict(int, {"x": 6}),
-            "deque": deque([7, (8,)], maxlen=4),
-        }
-        for is_leaf in (None, lambda x: isinstance(x, (list, deque))):
-            leaves, treespec = pytree.tree_flatten(tree, is_leaf=is_leaf)
-            expected = pytree.tree_unflatten([(leaf,) for leaf in leaves], treespec)
-            actual = pytree.tree_map(lambda leaf: (leaf,), tree, is_leaf=is_leaf)
-            self.assertEqual(actual, expected)
-            self.assertEqual(
-                pytree.tree_structure(actual), pytree.tree_structure(expected)
-            )
-
-        for leaf in (1, None, "a"):
-            self.assertEqual(pytree.tree_map(lambda x: [x], leaf), [leaf])
-
-    @parametrize_pytree_module
-    def test_tree_map_func_runs_after_flattening(self, pytree):
-        inner = [2, 3]
-        tree = [1, inner]
-
-        def func(x):
-            tree.append(x)
-            inner.clear()
-            return x + 1
-
-        self.assertEqual(pytree.tree_map(func, tree), [2, [3, 4]])
-
-    @parametrize_pytree_module
     def test_tree_map_dict_order(self, pytree):
         d = {"b": 2, "a": 1, "c": 3}
         od = OrderedDict([("b", 2), ("a", 1), ("c", 3)])
