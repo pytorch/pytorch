@@ -9726,7 +9726,7 @@ class Scheduler:
             if device is None or not is_gpu(device.type):
                 return False
             numel = sympy_product(node.group[1])
-            return V.graph.sizevars.statically_known_leq(numel, _CONCAT_SLICE_MAX_NUMEL)
+            return V.graph.sizevars.optimization_hint(numel) <= _CONCAT_SLICE_MAX_NUMEL
 
         # Pool across concats: many cats each contribute one small writer
         # (e.g. N cats sharing a big input, each adding a narrow slice).
