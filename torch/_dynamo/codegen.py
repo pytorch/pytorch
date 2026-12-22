@@ -43,6 +43,7 @@ from .exc import unimplemented
 from .source import AttrSource, ChainedSource, DictGetItemSource, Source
 from .utils import is_safe_constant
 from .variables.base import ValueMutationExisting, VariableTracker
+from .variables.constant import ComplexConstantVariable, FloatConstantVariable
 from .variables.functions import (
     ContextlibContextManagerLocalGeneratorObjectVariable,
     LocalGeneratorObjectVariable,
@@ -85,7 +86,7 @@ def _pregraph_marker_exit_template(cm, utils_module):
         utils_module.record_pregraph_bytecode_exit(cm)
 
 
-def _contains_unrealized_lazy_constant(
+def _requires_runtime_reconstruction(
     value: VariableTracker, side_effects: "SideEffects"
 ) -> bool:
     found = False
@@ -96,6 +97,13 @@ def _contains_unrealized_lazy_constant(
             isinstance(vt, (LazyConstantVariable, ComputedLazyConstantVariable))
             and not vt.is_realized()
         ):
+            found = True
+        elif (
+            type(vt) in (FloatConstantVariable, ComplexConstantVariable)
+            and vt.source is not None
+            and vt.value != vt.value
+        ):
+            # LOAD_CONST would replay the tracing frame's NaN inside the key.
             found = True
 
     VariableTracker.visit(check, value, side_effects=side_effects)
@@ -429,9 +437,7 @@ class PyCodegen:
             # is_python_constant() would realize (and value-guard) lazy constants
             # that can be reloaded or recomputed instead
             value is not self.eager_resume_args
-            and not _contains_unrealized_lazy_constant(
-                value, self.tx.output.side_effects
-            )
+            and not _requires_runtime_reconstruction(value, self.tx.output.side_effects)
             and value.is_python_constant()
             and is_safe_constant(value.as_python_constant())
         ):

@@ -5474,6 +5474,59 @@ class TestGuardSerialization(TestGuardSerializationBase):
             with torch.autograd.graph.saved_tensors_hooks(*hooks()):
                 self._test_check_fn(ref, loaded, {"x": x}, False)
 
+    @parametrize("index", [1, torch.utils._pytree.MappingKey("item")])
+    def test_shape_env_tuple_dict_key(self, index):
+        key = (0, index)
+
+        def fn(d):
+            return d[key] + 1
+
+        x = torch.randn(3, 2)
+        torch._dynamo.mark_dynamic(x, 0, min=3, max=10)
+        ref, loaded = self._test_serialization("SHAPE_ENV", fn, {key: x})
+        self._test_check_fn(ref, loaded, {"d": {key: torch.randn(4, 2)}}, True)
+        self._test_check_fn(ref, loaded, {"d": {key: torch.randn(11, 2)}}, False)
+
+    def test_nan_key_contains(self):
+        def fn(x, d, n):
+            return x + ((n,) in d)
+
+        n = float("nan")
+        d = {(n,): None}
+        ref, loaded = self._test_serialization(
+            "NAN_KEY_CONTAINS", fn, torch.ones(1), d, n
+        )
+        self._test_check_fn(ref, loaded, {"d": d, "n": n}, True)
+        self._test_check_fn(ref, loaded, {"d": d, "n": float("nan")}, False)
+
+    def test_nan_key_alias(self):
+        def fn(x, a, b):
+            return x + len({a, b})
+
+        n = float("nan")
+        ref, loaded = self._test_serialization("NAN_KEY_ALIAS", fn, torch.ones(1), n, n)
+        self._test_check_fn(ref, loaded, {"a": n, "b": n}, True)
+        self._test_check_fn(ref, loaded, {"a": n, "b": float("nan")}, False)
+
+    def test_nan_key_constant_is_not_portable(self):
+        n = float("nan")
+
+        @torch._dynamo.assume_constant_result
+        def constant():
+            return n
+
+        def fn(x, d, a):
+            return x + (frozenset({constant(), a}) in d)
+
+        with self.assertRaisesRegex(torch._dynamo.exc.PackageError, "constant NaN"):
+            self._test_serialization(
+                "NAN_KEY_CONTAINS",
+                fn,
+                torch.ones(1),
+                {frozenset([n]): None},
+                float("nan"),
+            )
+
     def test_shape_env(self):
         def fn(x):
             return x + 1

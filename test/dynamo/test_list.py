@@ -1027,6 +1027,21 @@ class SubclassSideEffectTests(torch._dynamo.test_case.TestCase):
     hw_classification = HardwareClassification.GENERIC
 
     @parametrize("cls", [tuple, collections.deque])
+    def test_unpack_subclass_after_getitem_change(self, cls):
+        class Sequence(cls):
+            pass
+
+        def fn(seq):
+            (item,) = seq
+            return item + item.shape[0]
+
+        compiled = torch.compile(fn, backend="eager", fullgraph=True, dynamic=True)
+        seq = Sequence([torch.ones(3)])
+        self.assertEqual(compiled(seq), fn(seq))
+        Sequence.__getitem__ = lambda self, index: torch.ones(11)
+        self.assertEqual(compiled(seq), fn(seq))
+
+    @parametrize("cls", [tuple, collections.deque])
     def test_unpack_subclass_with_overridden_getitem(self, cls):
         class Sequence(cls):
             def __getitem__(self, index):

@@ -17,14 +17,15 @@ guard generation, and in code reconstruction by providing methods to rebuild
 the code needed to recreate values.
 """
 
+import cmath
 import collections
 import dataclasses
 import enum
 import functools
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from typing import Any, ClassVar, TYPE_CHECKING
 
-from torch import device as device_type
+from torch import device as device_type, dtype, Size
 from torch._guards import (
     ChainedSource,
     dataclass_with_cached_hash,
@@ -33,6 +34,7 @@ from torch._guards import (
     ReconstructionStatus,
     Source,
 )
+from torch.utils._pytree import MappingKey
 
 from . import utils
 from .bytecode_transformation import (
@@ -995,22 +997,45 @@ class NonSerializableSetGetItemSource(ChainedSource):
         return False
 
 
-def _guard_literal_name(value: object) -> str:
-    return f"___literal{id(value)}"
+def _key_needs_binding(key: Any) -> bool:
+    """Only inline dictionary keys whose repr is a valid guard expression."""
+    if type(key) in (tuple, frozenset):
+        return any(_key_needs_binding(item) for item in key)
+    if type(key) in (float, complex):
+        return not cmath.isfinite(key)
+    return type(key) not in (
+        str,
+        int,
+        bool,
+        bytes,
+        type(None),
+        device_type,
+        dtype,
+        Size,
+    )
+
+
+def _key_nans(value: Any) -> Iterator[float | complex]:
+    cls = type(value)
+    if cls is MappingKey:
+        yield from _key_nans(value.key)
+    elif cls is frozenset or issubclass(cls, tuple):
+        items = value if cls is frozenset else tuple.__iter__(value)
+        for item in items:
+            yield from _key_nans(item)
+    elif (type(value) is float or type(value) is complex) and value != value:
+        yield value
 
 
 def _contains_nan(value: Any) -> bool:
-    if type(value) in (tuple, frozenset):
-        return any(_contains_nan(item) for item in value)
-    return type(value) in (float, complex) and value != value
+    return next(_key_nans(value), None) is not None
 
 
 @dataclass_with_cached_hash(frozen=True)
 class DictGetItemSource(ChainedSource):
-    # Key to access in the dictionary. It can be one of the following types
-    # 1) ConstDictKeySource
-    # 2) constant - like string, integer
     index: object
+    # Bind keys whose repr cannot reconstruct a lookup (e.g. distinct NaNs).
+    key_name: str | None = None
 
     def __post_init__(self) -> None:
         from .variables import ConstantVariable
@@ -1079,9 +1104,8 @@ class DictGetItemSource(ChainedSource):
     def _name_template(self) -> str:
         if isinstance(self.index, ConstDictKeySource):
             return f"{{0}}[{_esc_str(self.index.name)}]"
-        # Distinct NaNs can share a repr. Guard code binds the key by identity.
-        if _contains_nan(self.index):
-            return f"{{0}}[{_guard_literal_name(self.index)}]"
+        if self.key_name:
+            return f"{{0}}[{self.key_name}]"
         return f"{{0}}[{_esc_str(self.index, apply_repr=True)}]"
 
 
@@ -1154,9 +1178,8 @@ class DictSubclassGetItemSource(ChainedSource):
     @functools.cached_property
     def _name_template(self) -> str:
         if isinstance(self.index, ConstDictKeySource):
-            return f"dict.__getitem__({{0}}, {_esc_str(self.index.name)})"
-        else:
-            return f"{{0}}[{_esc_str(self.index, apply_repr=True)}]"
+            return f"list(dict.values({{0}}))[{self.index.index}]"
+        return f"{{0}}[{_esc_str(self.index, apply_repr=True)}]"
 
 
 @dataclass_with_cached_hash(frozen=True)

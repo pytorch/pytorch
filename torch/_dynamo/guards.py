@@ -165,7 +165,9 @@ from torch.utils.weak import TensorWeakRef
 from . import config, convert_frame, exc
 from .eval_frame import set_guard_error_hook
 from .source import (
-    _guard_literal_name,
+    _contains_nan,
+    _key_nans,
+    _key_needs_binding,
     AttrProxySource,
     AttrSource,
     CallFunctionNoArgsSource,
@@ -331,6 +333,13 @@ def _function_code_matches(value: object, expected: FunctionCodeMetadata) -> boo
         and getattr(_globals_module(value.__globals__), "__name__", None)
         == expected.globals_module
     )
+
+
+class KeyConstructor(NamedTuple):
+    """Rebuild an immutable key from runtime sources in a membership guard."""
+
+    constructor: type
+    args: tuple[object, ...]
 
 
 class NativeMethodMetadata(NamedTuple):
@@ -846,6 +855,14 @@ def _native_subscript_matches(
 ) -> bool:
     slot, absent_key = metadata
     cls = slot.__objclass__
+    if (cls is tuple or cls is collections.deque) and absent_key is None:
+        # A subclass may have acquired an override after we chose native indexing.
+        if type(type(value)) is not type:
+            return False
+        for base in type(value).__mro__:
+            if "__getitem__" in base.__dict__:
+                return base.__dict__["__getitem__"] is slot
+        return False
     if (
         type(value) is not cls
         or get_type_dict_no_user_code(cls).get("__getitem__") is not slot
@@ -977,6 +994,8 @@ class GuardBuilder(GuardBuilderBase):
         self._cached_guard_managers: dict[str, GuardManager] = {}
         self._cached_duplicate_input_guards: set[tuple[str, str]] = set()
         self.epilogue_checks: dict[str, str] = {}
+        self.nan_keys: dict[int, tuple[str, float | complex]] = {}
+        self.guarded_keys: list[collections.abc.Iterable[object]] = []
         self.guard_literals: dict[str, object] = {}
         self.guard_nn_modules = config.guard_nn_modules and justknobs_check(
             "pytorch/compiler:guard_nn_modules"
@@ -1910,43 +1929,84 @@ class GuardBuilder(GuardBuilderBase):
             val, get_verbose_code_parts(code, guard), guard.user_stack
         )
 
-    def _literal_ref(self, value: object) -> str:
-        name = _guard_literal_name(value)
+    def _bind_key(self, name: str, value: object) -> str:
         self.guard_literals[name] = value
         return name
 
     def _source_ref(self, source: Source) -> str:
-        if not isinstance(source, ChainedSource):
-            return self.arg_ref(source.name)
-        base = self._source_ref(source.base)
-        if isinstance(source, (DictGetItemSource, DictSubclassGetItemSource)):
-            if isinstance(source.index, ConstDictKeySource):
-                return f"list(dict.values({base}))[{source.index.index}]"
-            if type(source.index) not in (str, int, bool, bytes, type(None)):
-                return f"dict.__getitem__({base}, {self._literal_ref(source.index)})"
-        return source._name_template.format(base)
+        current = source
+        while isinstance(current, ChainedSource):
+            if isinstance(current, DictGetItemSource) and current.key_name:
+                self._bind_key(current.key_name, current.index)
+            current = current.base
+        return self.arg_ref(source.name)
 
     def _add_epilogue_check(self, code: str, guard: Guard) -> None:
         if code not in self.epilogue_checks:
             self.epilogue_checks[code] = get_verbose_code_parts(code, guard)[0]
 
     @disable_subgraph_reuse
+    def NAN_KEY_ALIAS(self, guard: Guard, *, group: int, key: float | complex) -> None:
+        source = guard.originating_source
+        ref = (
+            self._bind_key(f"___nan_{group}", key)
+            if isinstance(source, GlobalStateSource)
+            else self._source_ref(source)
+        )
+        other, _ = self.nan_keys.setdefault(group, (ref, key))
+        if other != ref:
+            self._add_epilogue_check(f"{ref} is {other}", guard)
+
+    def _guard_nan_aliases(self) -> None:
+        # Copies and mutations use the original keys captured by container guards.
+        # Keep misses reusable without rebuilding a set of fixed keys at runtime.
+        pinned = frozenset(
+            n for keys in self.guarded_keys for key in keys for n in _key_nans(key)
+        )
+        if pinned:
+            for group, (ref, n) in self.nan_keys.items():
+                if n in pinned:
+                    target = self._bind_key(f"___nan_{group}", n)
+                    code = f"{ref} is {target}"
+                else:
+                    target = self._bind_key("___pinned_nans", pinned)
+                    code = f"{ref} not in {target}"
+                self.epilogue_checks[code] = code
+        if len(self.nan_keys) > 1:
+            keys = ", ".join(ref for ref, _ in self.nan_keys.values())
+            code = f"len({{{keys}}}) == {len(self.nan_keys)}"
+            self.epilogue_checks[code] = code
+
+    @disable_subgraph_reuse
     def NAN_KEY_CONTAINS(
         self, guard: Guard, /, *, probe: object, present: bool, container_type: type
     ) -> None:
         def render(value: object) -> str:
-            if type(value) is tuple or type(value) is list:
-                items = "".join(f"{render(x)}," for x in value)
-                return f"({items})" if type(value) is tuple else f"frozenset(({items}))"
+            if type(value) is tuple:
+                return "(" + "".join(f"{render(x)}," for x in value) + ")"
+            if isinstance(value, KeyConstructor):
+                cls = value.constructor
+                if issubclass(cls, tuple) and cls is not torch.Size:
+                    return f"tuple.__new__({render(cls)}, {render(value.args)})"
+                name = cls.__name__
+                if cls.__module__ != "builtins":
+                    name = f"{cls.__module__}.{name}"
+                return f"{name}({', '.join(map(render, value.args))})"
             if isinstance(value, Source):
                 if self.save_guards:
                     self.check_fn_manager._record_additional_source(value)
                 return self._source_ref(value)
-            return self._literal_ref(value)
+            if _key_needs_binding(value):
+                return self._bind_key(f"___literal_{len(self.guard_literals)}", value)
+            return repr(value)
 
         ref = self._source_ref(guard.originating_source)
         key = render(probe)
-        code = f"{container_type.__name__}.__contains__({ref}, {key}) is {present}"
+        if type(self.get(guard)) is container_type:
+            op = "in" if present else "not in"
+            code = f"{key} {op} {ref}"
+        else:
+            code = f"{container_type.__name__}.__contains__({ref}, {key}) is {present}"
         self._add_epilogue_check(code, guard)
         self._set_guard_export_info(guard, [code])
 
@@ -2575,6 +2635,12 @@ class GuardBuilder(GuardBuilderBase):
             val = deepcopy(val)
 
         verbose_code_parts = get_verbose_code_parts(code, guard)
+        if type(val) is set or type(val) is frozenset:
+            self.guarded_keys.append(val)
+        elif type(val) is pytree.MappingKey:
+            self.guarded_keys.append((val,))
+        if type(val) is frozenset and _contains_nan(val) and not recompile_hint:
+            recompile_hint = "NaNs in a frozenset only match the same NaN objects."
         if recompile_hint:
             verbose_code_parts = [
                 f"{part} (HINT: {recompile_hint})" for part in verbose_code_parts
@@ -2983,13 +3049,14 @@ class GuardBuilder(GuardBuilderBase):
         if self.save_guards:
             self.check_fn_manager._record_additional_source(source_b)
 
+        ref_a = self._source_ref(guard.originating_source)
+        ref_b = self._source_ref(source_b)
+
         if is_from_optimizer_source(
             guard.originating_source
         ) or is_from_optimizer_source(source_b):
             return
 
-        ref_a = self._source_ref(guard.originating_source)
-        ref_b = self._source_ref(source_b)
         # Check that the guard has not been inserted already
         key = (ref_a, ref_b)
         if key in self._cached_duplicate_input_guards:
@@ -3115,6 +3182,7 @@ class GuardBuilder(GuardBuilderBase):
                 return
 
         self.SEQUENCE_LENGTH(guard)
+        self.guarded_keys.append(dict.keys(value))
 
         code = []
         # Ensure that we call dict.keys and not value.keys (which can call
@@ -3231,6 +3299,7 @@ class GuardBuilder(GuardBuilderBase):
             raise AssertionError("output_graph must not be None")
         if self.check_fn_manager.shape_code_parts is not None:
             shape_code_parts = self.check_fn_manager.shape_code_parts
+            self.guard_literals.update(shape_code_parts.literal_keys)
             python_code_parts = shape_code_parts.python_code_parts
             verbose_code_parts = shape_code_parts.verbose_code_parts
             if shape_code_parts.cpp_code_parts is not None:
@@ -3351,6 +3420,7 @@ class GuardBuilder(GuardBuilderBase):
                 cpp_code_parts=maybe_cpp_code_parts,
                 python_fallback=python_fallback,
                 shape_env_sources=maybe_shape_env_sources,
+                literal_keys=self.guard_literals.copy(),
             )
 
         for code in python_code_parts.exprs:
@@ -3823,6 +3893,7 @@ class ShapeCodeParts:
     cpp_code_parts: _CppShapeGuardsHelper | None
     python_fallback: bool
     shape_env_sources: list[Source]
+    literal_keys: dict[str, object] = dataclasses.field(default_factory=dict)
 
 
 @dataclasses.dataclass
@@ -5119,6 +5190,10 @@ class CheckFunctionManager:
                 for keep, g in zip(_guard_filter_fn(guards), guards):
                     if not keep:
                         ret.append(False)
+                    elif g.guard_type == "ID_MATCH" and _contains_nan(g.value):
+                        # A lookup can select different values for two distinct NaNs.
+                        # Keep the guard at runtime and bypass nonportable packages.
+                        ret.append(True)
                     elif g.guard_type == "CLOSURE_MATCH":
                         # Saving rewrites this guard or bypasses packaging.
                         ret.append(True)
@@ -5335,6 +5410,9 @@ class CheckFunctionManager:
         sorted_guards: list[Guard],
         output_graph: OutputGraphCommon,
     ) -> bytes:
+        if any(_contains_nan(key) for key in builder.guard_literals.values()):
+            raise exc.PackageError("Cannot serialize a guard on a constant NaN key.")
+
         # We check whether our list of guards are serializable here
         for guard in sorted_guards:
             guard_type = guard.create_fn_name()
@@ -5664,8 +5742,8 @@ class CheckFunctionManager:
         # This repeats the access in Python—adding a bit of work—but the
         # overhead is outweighed by the gains from enabling recursive-dict guard
         # optimization.
-        # Compile checks together so repeated accesses like dict.values()
-        # are evaluated only once by the guard function.
+        if builder.nan_keys:
+            builder._guard_nan_aliases()
         if builder.epilogue_checks:
             builder.add_python_lambda_leaf_guard_to_root(
                 list(builder.epilogue_checks),

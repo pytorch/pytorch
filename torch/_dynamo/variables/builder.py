@@ -121,7 +121,12 @@ from ..exc import (
     unimplemented,
     Unsupported,
 )
-from ..guards import GuardBuilder, install_guard, make_dupe_guard
+from ..guards import (
+    _native_subscript_matches,
+    GuardBuilder,
+    install_guard,
+    make_dupe_guard,
+)
 from ..pgo import (
     auto_dynamic,
     auto_unset,
@@ -131,6 +136,7 @@ from ..pgo import (
 )
 from ..side_effects import SideEffects
 from ..source import (
+    _key_needs_binding,
     AttrProxySource,
     AttrSource,
     CallMethodItemSource,
@@ -162,6 +168,7 @@ from ..source import (
     NumpyTensorSource,
     OptimizerSource,
     RandomValueSource,
+    SequenceGetItemSource,
     SkipGuardSource,
     Source,
     SubclassAttrListSource,
@@ -1071,6 +1078,19 @@ class VariableBuilder:
             PolyfilledFunctionVariable,
         }
 
+    def _sequence_item_source(
+        self, value: object, storage_source: type[SequenceGetItemSource]
+    ) -> type[GetItemSource]:
+        slot = storage_source.sequence_type.__getitem__
+        if not _native_subscript_matches(value, (slot, None)):
+            return storage_source
+        self.install_guards(
+            functools.partial(
+                GuardBuilder.NATIVE_SUBSCRIPT_MATCH, slot=slot, absent_key=None
+            )
+        )
+        return GetItemSource
+
     def get_source(self) -> Source:
         return self.source
 
@@ -1375,7 +1395,10 @@ class VariableBuilder:
                 else:
                     source_key = ConstDictKeySource(base, i)
                     key = LazyVariableTracker.create(k, source_key, tx=self.tx)
-                source_value = DictGetItemSource(base, source_key)
+                name = None
+                if all_const and type(k) is not str and _key_needs_binding(k):
+                    name = f"___dict_key_{next(self.tx.output.unique_var_id)}"
+                source_value = DictGetItemSource(base, source_key, name)
                 res_value = LazyVariableTracker.create(v, source_value, tx=self.tx)
 
                 return key, res_value
@@ -2507,10 +2530,11 @@ class VariableBuilder:
 
             # NB - Be careful in not triggering user code. Guards also work on
             # the underlying tuple data structure.
+            item_source = self._sequence_item_source(value, TupleGetItemSource)
             output = [
                 LazyVariableTracker.create(
                     tuple.__getitem__(value, i),
-                    source=TupleGetItemSource(self.get_source(), i),
+                    source=item_source(self.get_source(), i),
                     tx=self.tx,
                 )
                 for i in range(tuple.__len__(value))
@@ -2554,10 +2578,11 @@ class VariableBuilder:
                 AttrSource(self.source, "maxlen").make_guard(GuardBuilder.EQUALS_MATCH)
             )
 
+            item_source = self._sequence_item_source(value, DequeGetItemSource)
             output = [
                 LazyVariableTracker.create(
                     collections.deque.__getitem__(value, i),
-                    source=DequeGetItemSource(self.get_source(), i),
+                    source=item_source(self.get_source(), i),
                     tx=self.tx,
                 )
                 for i in range(collections.deque.__len__(value))

@@ -91,22 +91,6 @@ if TYPE_CHECKING:
     from .sets import BaseSetVariable, SetVariable
 
 
-def _guard_nan_alias(source: Source | None, other: Source | None) -> None:
-    # Set deduplication can discard the second source when NaNs alias.
-    if not source or not other or source == other:
-        return
-    if is_constant_source(source):
-        source, other = other, source
-    if is_constant_source(source):
-        return
-    guard = (
-        GuardBuilder.ID_MATCH
-        if is_constant_source(other)
-        else partial(GuardBuilder.DUPLICATE_INPUT, source_b=other)
-    )
-    install_guard(source.make_guard(guard))
-
-
 def vt_identity_compare(
     left: VariableTracker,
     right: VariableTracker,
@@ -125,13 +109,11 @@ def vt_identity_compare(
     right_known = right_val is not NO_SUCH_SUBOBJ
 
     if left_known and right_known:
-        if left_val is not right_val:
-            return ConstantVariable.create(False)
-        if (
-            type(left_val) is float or type(left_val) is complex
-        ) and left_val != left_val:
-            _guard_nan_alias(left.source, right.source)
-        return ConstantVariable.create(True)
+        return (
+            ConstantVariable.create(True)
+            if left_val is right_val
+            else ConstantVariable.create(False)
+        )
 
     # One side has a concrete backing object, the other doesn't — they can't
     # be the same object.

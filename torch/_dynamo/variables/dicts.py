@@ -18,6 +18,7 @@ in sets.py.
 """
 
 import collections
+import dataclasses
 import functools
 import gc
 import sys
@@ -27,7 +28,7 @@ from collections.abc import Callable, Iterator
 from typing import Any, cast, NoReturn, TYPE_CHECKING, Union
 
 from torch._guards import ReconstructionStatus
-from torch.utils._pytree import MappingKey
+from torch.utils._pytree import GetAttrKey, MappingKey, SequenceKey, tree_map_only
 
 from .. import graph_break_hints, polyfills, utils, variables
 from ..bytecode_transformation import (
@@ -45,7 +46,7 @@ from ..exc import (
     Unsupported,
     UserError,
 )
-from ..guards import GuardBuilder, install_guard, strip_local_scope
+from ..guards import GuardBuilder, install_guard, KeyConstructor, strip_local_scope
 from ..source import (
     _contains_nan,
     AttrSource,
@@ -141,7 +142,14 @@ def _guard_nan_lookup(
     key = key.unwrap()
     if (
         not container.source
-        or type(key) not in (variables.TupleVariable, variables.FrozensetVariable)
+        or type(key)
+        not in (
+            variables.TupleVariable,
+            variables.NamedTupleVariable,
+            variables.UserDefinedTupleVariable,
+            variables.FrozensetVariable,
+            variables.FrozenDataClassVariable,
+        )
         or is_constant_source(container.source)
         or tx.output.side_effects.is_modified(container)
     ):
@@ -170,7 +178,7 @@ def _guard_nan_lookup(
 
 
 def _nan_probe(key: VariableTracker, /, *, select_value: bool) -> object:
-    """Encode inputs as Sources and frozensets as lists for NAN_KEY_CONTAINS."""
+    """Specialize symbolic dimensions only for supported NaN lookups."""
     selected_sources = []
     has_nan = False
     supported = True
@@ -178,56 +186,81 @@ def _nan_probe(key: VariableTracker, /, *, select_value: bool) -> object:
     def probe(vt: VariableTracker) -> object:
         nonlocal has_nan, supported
         vt = vt.unwrap()
-        if istype(vt, (variables.TupleVariable, variables.SizeVariable)):
-            parts = tuple(map(probe, vt.items))
-            return vt.python_type()(parts) if supported else NO_SUCH_SUBOBJ
+        if type(vt) is variables.TupleVariable:
+            return tuple(map(probe, vt.items))
+        if istype(
+            vt, (variables.NamedTupleVariable, variables.UserDefinedTupleVariable)
+        ):
+            cls = vt.tuple_cls
+            if (
+                mro_lookup(cls, "__eq__") is not tuple.__eq__
+                or mro_lookup(cls, "__hash__") is not tuple.__hash__
+            ):
+                supported = False
+            return KeyConstructor(cls, tuple(map(probe, vt.items)))
+        if type(vt) is variables.SizeVariable:
+            return KeyConstructor(vt.python_type(), (tuple(map(probe, vt.items)),))
         if type(vt) is variables.FrozensetVariable:
-            # Keep frozenset parts in a list to avoid calling __hash__ again.
-            return [probe(item.vt) for item in vt.items]
+            parts = tuple(probe(item.vt) for item in vt.items)
+            return KeyConstructor(frozenset, (parts,))
+        if type(vt) is variables.FrozenDataClassVariable and istype(
+            vt.value, (MappingKey, SequenceKey, GetAttrKey)
+        ):
+            parts = tuple(
+                probe(vt._get_field_vt(field.name))
+                for field in dataclasses.fields(vt.value)
+            )
+            return KeyConstructor(vt.python_type(), parts)
         if type(vt) is variables.SymNodeVariable:
-            return vt.evaluate_expr()
+            return vt
         value = _get_literal_key(vt)
         if value is NO_SUCH_SUBOBJ:
             supported = False
         elif _contains_nan(value):
             has_nan = True
             if vt.source and not is_constant_source(vt.source):
-                if select_value:
-                    selected_sources.append(vt.source)
+                selected_sources.append(vt.source)
                 return vt.source
         return value
 
     result = probe(key)
-    if not supported or not has_nan:
+    if not has_nan:
         return NO_SUCH_SUBOBJ
-    # Two present keys can select different values.
-    for source in selected_sources:
-        install_guard(source.make_guard(GuardBuilder.ID_MATCH))
-    return result
+    # An opaque component cannot be replayed safely in a guard.
+    if select_value or not supported:
+        for source in selected_sources:
+            install_guard(source.make_guard(GuardBuilder.ID_MATCH))
+    if not supported:
+        return NO_SUCH_SUBOBJ
+    return tree_map_only(variables.SymNodeVariable, lambda v: v.evaluate_expr(), result)
 
 
 def _guard_nan_key(key: VariableTracker, *, site_orig: str | None = None) -> None:
     # CONSTANT_MATCH accepts distinct NaNs, but dictionary lookups depend
     # on their identity, including NaNs nested inside tuple keys.
-    if not key.source or is_constant_source(key.source):
+    source = key.source
+    if not source or is_constant_source(source):
+        return
+    key = key.unwrap()
+    # Other tuple elements can be symbolic, so inspect the leaves independently.
+    if key.is_realized() and isinstance(key, variables.TupleVariable):
+        for item in key.items:
+            _guard_nan_key(item, site_orig=site_orig)
         return
     value = _get_literal_key(key)
     if not _contains_nan(value):
         return
-    if type(value) is tuple:
-        seq = key.realize()
-        if type(seq) is variables.TupleVariable and all(v.source for v in seq.items):
-            for item in seq.items:
-                _guard_nan_key(item, site_orig=site_orig)
-            return
+    if type(value) is tuple and isinstance(key, variables.LazyVariableTracker):
+        _guard_nan_key(key.realize(), site_orig=site_orig)
+        return
     if type(value) is frozenset:
         # Realizing a literal frozenset guards it by equality, including NaN identity.
         key.realize()
         return
     install_guard(
-        key.make_guard(GuardBuilder.ID_MATCH),
+        source.make_guard(GuardBuilder.ID_MATCH),
         recompile_hint=(
-            f"`{site_orig or key.source.name}` requires a recompile: "
+            f"`{site_orig or source.name}` requires a recompile: "
             "the NaN-containing key changed identity. Distinct NaN instances can "
             "hash differently because CPython uses object identity."
         ),
@@ -765,6 +798,7 @@ class ConstDictVariable(VariableTracker):  # noqa: RVT001
         key: HashableTracker,
         *,
         key_present: bool | None = None,
+        select_value: bool = False,
         recompile_hint: str | None = None,
     ) -> None:
         # Key guarding - These are the cases to consider
@@ -794,7 +828,7 @@ class ConstDictVariable(VariableTracker):  # noqa: RVT001
             key_present = (
                 value is not None and type(value) is not variables.DeletedVariable
             )
-        if _guard_nan_lookup(tx, self, arg, key_present):
+        if _guard_nan_lookup(tx, self, arg, key_present, select_value=select_value):
             return
         if _get_literal_key(arg) is not NO_SUCH_SUBOBJ or (
             arg.source is None and arg.is_python_constant()
@@ -835,9 +869,10 @@ class ConstDictVariable(VariableTracker):  # noqa: RVT001
         *,
         site_orig: str | None = None,
     ) -> HashableTracker:
-        _guard_nan_key(key, site_orig=site_orig)
         try:
-            return HashableTracker(key)
+            hashed = HashableTracker(key)
+            _guard_nan_key(key, site_orig=site_orig)
+            return hashed
         except ObservedTypeError:
             if sys.version_info < (3, 14):
                 raise
@@ -1116,6 +1151,7 @@ class ConstDictVariable(VariableTracker):  # noqa: RVT001
                 # if default is not given, raise KeyError
                 raise_observed_exception(KeyError, tx, args=[args[0]])
             return args[1]
+        _guard_nan_lookup(tx, self, key.vt, True, select_value=True)
         self.should_reconstruct_all = True
         tx.output.side_effects.mutation(self)
         if is_proxy:
@@ -1942,6 +1978,7 @@ class NNModuleHooksDictVariable(OrderedDictVariable):
         key: HashableTracker,
         *,
         key_present: bool | None = None,
+        select_value: bool = False,
         recompile_hint: str | None = None,
     ) -> None:
         pass
@@ -2267,7 +2304,9 @@ class DictItemsVariable(DictViewSetSlots, BaseDictViewVariable):
         )
         stored = self.dv_dict.items.get(key_ht)
         present = stored is not None and type(stored) is not variables.DeletedVariable
-        self.dv_dict.install_dict_contains_guard(tx, key_ht, key_present=present)
+        self.dv_dict.install_dict_contains_guard(
+            tx, key_ht, key_present=present, select_value=present
+        )
         if not present:
             return ConstantVariable.create(False)
         return generic_richcompare_bool(tx, stored, val, "__eq__")
@@ -2602,6 +2641,7 @@ class DunderDictVariable(ConstDictVariable):
         key: HashableTracker,
         *,
         key_present: bool | None = None,
+        select_value: bool = False,
         recompile_hint: str | None = None,
     ) -> None:
         pass

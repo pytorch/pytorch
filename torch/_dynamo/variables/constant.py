@@ -9,6 +9,7 @@ maintaining type safety through the compilation process.
 from __future__ import annotations
 
 import enum
+import functools
 import operator
 import types
 from collections.abc import Callable
@@ -16,7 +17,7 @@ from typing import Any, cast, Literal, overload, TYPE_CHECKING
 from typing_extensions import TypeIs
 
 import torch
-from torch._dynamo.source import GetItemSource
+from torch._dynamo.source import GetItemSource, GlobalStateSource, is_constant_source
 from torch._guards import ReconstructionStatus
 
 from .. import graph_break_hints, variables
@@ -364,6 +365,26 @@ class ConstantVariable(VariableTracker):
         from torch.fx.experimental.proxy_tensor import _coor_enabled
 
         from .user_defined import _CONSTANT_BASE_TYPES
+
+        if (
+            (type(self.value) is float or type(self.value) is complex)
+            and self.value != self.value
+            and self.source
+        ):
+            from ..guards import GuardBuilder, install_guard
+
+            # Different NaNs can hash differently without ever being compared.
+            # Keep a stable group number because pickle copies NaNs by value.
+            groups = tx.output.nan_key_guards
+            if self.value not in groups:
+                groups[self.value] = functools.partial(
+                    GuardBuilder.NAN_KEY_ALIAS, group=len(groups), key=self.value
+                )
+            source = (
+                GlobalStateSource() if is_constant_source(self.source) else self.source
+            )
+            tx.output.current_tracer.traced_sources.add(source)
+            install_guard(source.make_guard(groups[self.value]))
 
         if isinstance(self.value, torch.device) and _coor_enabled():
             # Drop the index so an explicit cuda:N lands in the same bucket as a
