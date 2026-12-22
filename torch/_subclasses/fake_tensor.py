@@ -3168,6 +3168,10 @@ class FakeTensorMode(TorchDispatchMode, metaclass=abc.ABCMeta):
         if torch.Tag.inplace_view in func.tags:
             raise _BypassDispatchCache("inplace view")
 
+        if func is aten.requires_grad_.default:
+            # A cache hit would return the input without updating its flag.
+            raise _BypassDispatchCache("requires_grad_")
+
         if func is torch.ops.prims.as_strided.default:
             raise _BypassDispatchCache("prims.as_strided")
 
@@ -3912,9 +3916,13 @@ class FakeTensorMode(TorchDispatchMode, metaclass=abc.ABCMeta):
         # We will rely on functionalization for use of fake tensors constants as persistent
         # objects on an FX Graph.
 
+        # requires_grad_ must run on the fake itself, leaving its constant
+        # value available for subsequent operations such as item().
+        is_requires_grad = func is aten.requires_grad_.default
         all_constant = all(e.constant is not None for e in flat_arg_fake_tensors)
         if (
-            isinstance(func, torch._ops.OpOverload)
+            not is_requires_grad
+            and isinstance(func, torch._ops.OpOverload)
             and torch.Tag.nondeterministic_seeded not in func.tags
             # We dispatch size/stride/numel on the FakeTensor not its constant, so bail on inplace_view.
             # Example: fake_a.transpose_(0,1) would mutate fake_a.constant in-place, changing its
@@ -3974,7 +3982,10 @@ class FakeTensorMode(TorchDispatchMode, metaclass=abc.ABCMeta):
             with self, maybe_ignore_fresh_unbacked_symbols():
                 return registered_hop_fake_fns[func](*args, **kwargs)
 
-        self.invalidate_written_to_constants(func, flat_arg_fake_tensors, args, kwargs)
+        if not is_requires_grad:
+            self.invalidate_written_to_constants(
+                func, flat_arg_fake_tensors, args, kwargs
+            )
 
         return self._dispatch_impl_after_validation(
             func,

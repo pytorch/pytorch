@@ -1291,7 +1291,11 @@ void fakeFallback(
       });
   // Detach copies its constant and shadow real tensor in C++; generic
   // propagation would attach a Python object before _make_subclass can wrap it.
-  if (!is_detach && any_constant && all_constant && !symbolic_sizes &&
+  // requires_grad_ updates the fake's metadata without changing its value.
+  const bool preserve_constant = is_detach ||
+      (schema.name() == "aten::requires_grad_" &&
+       schema.overload_name().empty());
+  if (!preserve_constant && any_constant && all_constant && !symbolic_sizes &&
       !op.hasTag(at::Tag::nondeterministic_seeded) &&
       (!op.hasTag(at::Tag::inplace_view) ||
        (schema.name() == "aten::detach_" && schema.overload_name().empty())) &&
@@ -1360,7 +1364,7 @@ void fakeFallback(
       }
     });
   }
-  if (!is_detach && any_constant) {
+  if (!preserve_constant && any_constant) {
     invalidate_written_to_constants(op, *stack, mode);
   }
 
