@@ -73,6 +73,7 @@ from torch._inductor.kernel.mm import (
     blackwell_ws_persistent_tma_mm_template,
     mm_template,
     persistent_mm_template,
+    persistent_tdm_mm_template,
     persistent_tma_mm_template,
 )
 from torch._inductor.kernel.mm_plus_mm import aten_mm_plus_mm
@@ -5684,6 +5685,7 @@ class TestTemplateConfigPruning(TestCase):
                 mm_template.uid,
                 self.persistent_template_uid,
                 persistent_mm_template.uid,
+                persistent_tdm_mm_template.uid,
             )
         )
         disabled = [(uid, op_name) for uid in all_uids if uid != active_uid]
