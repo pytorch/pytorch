@@ -1015,6 +1015,30 @@ class TestHubCache(TestCase):
         self.assertEqual(state_dict["w"], torch.arange(10))
         self.assertNotIn("Waiting for another process", stderr.getvalue())
 
+    @unittest.skipUnless(IS_WINDOWS, "Windows can briefly deny directory renames")
+    def test_get_cache_or_reload_retries_transient_publish_error(self):
+        url = self._make_hub_archive("repo")
+        repo_dir = os.path.join(hub.get_dir(), "owner_repo_main")
+        real_rename = os.rename
+        attempts = 0
+
+        def rename(src, dst, **kwargs):
+            nonlocal attempts
+            if dst == repo_dir:
+                attempts += 1
+                if attempts == 1:
+                    raise PermissionError(errno.EACCES, "Access is denied", dst)
+            return real_rename(src, dst, **kwargs)
+
+        with (
+            patch.object(hub, "_git_archive_link", return_value=url),
+            patch("os.rename", side_effect=rename),
+        ):
+            self.assertEqual(self._load_repo("repo"), repo_dir)
+        self.assertEqual(attempts, 2)
+        self.assertTrue(os.path.isfile(os.path.join(repo_dir, "hubconf.py")))
+        self._assert_no_leftovers()
+
     def test_get_cache_or_reload_failed_publish_raises(self):
         url = self._make_hub_archive("repo")
         repo_dir = os.path.join(hub.get_dir(), "owner_repo_main")

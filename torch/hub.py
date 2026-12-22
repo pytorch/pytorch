@@ -557,13 +557,23 @@ def _get_cache_or_reload(
 
             if force_reload:
                 _remove_if_exists(repo_dir)
-            try:
-                # Unlike shutil.move, os.rename never moves into an existing repo_dir.
-                os.rename(os.path.join(work_dir, extracted_repo_name), repo_dir)
-            except OSError:
-                # Another process published it first, which can happen without the lock.
-                if not os.path.isdir(repo_dir):
-                    raise
+            extracted_dir = os.path.join(work_dir, extracted_repo_name)
+            for attempt in range(2):
+                try:
+                    # os.rename never moves into an existing repo_dir.
+                    os.rename(extracted_dir, repo_dir)
+                    break
+                except OSError as exc:
+                    if os.path.isdir(repo_dir):
+                        break  # Another process published it first.
+                    # Windows may briefly lock a freshly extracted file.
+                    if (
+                        attempt
+                        or sys.platform != "win32"
+                        or not isinstance(exc, PermissionError)
+                    ):
+                        raise
+                    time.sleep(0.1)
 
     return repo_dir
 
