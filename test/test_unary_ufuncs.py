@@ -1306,7 +1306,7 @@ class TestUnaryUfuncs(TestCase):
         )
 
     @dtypes(torch.complex64, torch.complex128)
-    @parametrize("x", [-3 / 32, -0.5])
+    @parametrize("x", [-3 / 32, -0.5, -(2.0**-61)])
     def test_log1p_complex_unit_circle(self, device, dtype, x):
         # Compute |1 + z|**2 - 1 exactly for the rounded input (#210513).
         z = torch.tensor(complex(x, math.sqrt(-x * (2 + x))), device=device, dtype=dtype)

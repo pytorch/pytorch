@@ -420,14 +420,32 @@ C10_HOST_DEVICE inline c10::complex<T> log1p(const c10::complex<T>& z) {
     // Near the unit circle, r = |1 + z|^2 - 1 can cancel to zero.
     // Recover square errors with FMA and addition errors with TwoSum,
     // as in c10/metal/utils.h. The addition of 2*x is exact on cancellation.
+    // Contracting x * x or y * y into a later addition would count its
+    // rounding error twice, so keep those products rounded.
+#if defined(__clang__) && !defined(__NVCC__)
+#pragma clang fp contract(off)
+#endif
     auto two_sum = [](T a, T b, T& error) {
       const T sum = a + b;
       const T bb = sum - a;
       error = (a - (sum - bb)) + (b - bb);
       return sum;
     };
+#if defined(__CUDA_ARCH__)
+    // CUDA compilers may ignore the pragma but never fuse __fmul_rn/__dmul_rn.
+    auto square = [](T v) {
+      if constexpr (std::is_same_v<T, float>) {
+        return __fmul_rn(v, v);
+      } else {
+        return __dmul_rn(v, v);
+      }
+    };
+    const T xx = square(x);
+    const T yy = square(y);
+#else
     const T xx = x * x;
     const T yy = y * y;
+#endif
     T e, ea, eb, ec;
     const T s = two_sum(xx, yy, e);
     const T a = two_sum(T(2) * x + s, e, ea);
