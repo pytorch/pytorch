@@ -5087,7 +5087,10 @@ class PyTreeTreeIsLeafFunctionVariable(UserFunctionVariable):
     ) -> bool:
         if is_leaf is not None and is_leaf(tree):
             return True
-        return _get_node_type(tree) not in SUPPORTED_NODES
+        node_type = type(tree)
+        if node_type in SUPPORTED_NODES:
+            return False
+        return not (issubclass(node_type, tuple) and is_namedtuple_class(node_type))
 
     When is_leaf is None (the common case), we can optimize by not tracing into the function.
     When is_leaf is not None, we fall back to regular tracing since it requires executing user code.
@@ -5113,8 +5116,8 @@ class PyTreeTreeIsLeafFunctionVariable(UserFunctionVariable):
         if not is_leaf.is_constant_none():
             return super().call_function(tx, args, kwargs)
 
-        # Optimize the case where is_leaf is None
-        # return _get_node_type(tree) not in SUPPORTED_NODES
+        # Optimize the case where is_leaf is None. The result is the same as
+        # _get_node_type(tree) not in SUPPORTED_NODES
         tree = args[0]
         from .builder import SourcelessBuilder
 
