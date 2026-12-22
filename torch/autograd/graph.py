@@ -261,11 +261,14 @@ class SavedTensorInfo(NamedTuple):
     - ``name``: the name of the slot, for example ``"self"``, or ``"indices[1]"`` if
       the node saved a list. The tensors that a custom
       :class:`torch.autograd.Function` passed to ``save_for_backward`` are named
-      ``"tensors[0]"``, ``"tensors[1]"``, etc.
+      ``"tensors[0]"``, ``"tensors[1]"``, etc. Names are informational: they come from
+      internal attributes of the node and can change between releases.
     - ``data``: the saved tensor, or whatever the ``pack_hook`` returned if the slot
       has hooks (see :class:`saved_tensors_hooks`). For example, this is a
       ``(device, tensor)`` tuple for :class:`save_on_cpu`, and an opaque object
-      without tensors for ``checkpoint(..., use_reentrant=False)``.
+      without tensors for ``checkpoint(..., use_reentrant=False)``. If the node saved
+      its own output, this is a detached alias that shares storage with the output.
+      Do not modify it.
     """
 
     node: Node
@@ -275,8 +278,9 @@ class SavedTensorInfo(NamedTuple):
 
 def get_saved_tensors(
     outputs: torch.Tensor | GradientEdge | Sequence[torch.Tensor | GradientEdge],
+    /,
 ) -> list[SavedTensorInfo]:
-    """List the tensors that the autograd graph of the given outputs saved for backward.
+    """List what the autograd graph of the given outputs saved for backward.
 
     Use this to understand the memory used by training, for example to compare dtypes,
     attention implementations or checkpointing policies. No ``unpack_hook`` is called,
@@ -292,7 +296,8 @@ def get_saved_tensors(
     Returns:
         list[SavedTensorInfo]: one entry per saved tensor slot, in a deterministic order
         that starts at the outputs. Slots that hold nothing are skipped: ``None`` was
-        saved or returned by the ``pack_hook``, or backward already freed them.
+        saved or returned by the ``pack_hook``, or backward already freed them. If a
+        ``pack_hook`` raised and left a slot without data, this raises a ``RuntimeError``.
 
     .. note::
         Entries are slots, not allocations: several of them can share a storage, and
@@ -311,8 +316,10 @@ def get_saved_tensors(
           ``torch._foreach_*`` operators
 
     .. note::
-        The returned list keeps the tensors alive. Delete it before calling backward if
-        they should be freed as usual.
+        The returned list keeps the tensors alive. Each ``node`` also keeps the graph
+        that can be reached from it alive, including the ``ctx`` of a custom
+        :class:`torch.autograd.Function`, even after backward. Delete the list before
+        calling backward if they should be freed as usual.
 
     .. warning::
         Do not call this while another thread runs backward on the same graph. Backward
@@ -335,7 +342,7 @@ def get_saved_tensors(
     prefix = "_raw_saved_"
     attrs: dict[type, list[str]] = {}
     result = []
-    for graph_node in _iter_graph(dict.fromkeys(roots)):
+    for graph_node in _iter_graph(roots):
         # An in-place operation on a view is recorded as a CopySlices node that
         # wraps the node of the operation, which is not part of next_functions.
         for node in (graph_node, getattr(graph_node, "_wrapped_node", None)):
@@ -1165,7 +1172,7 @@ def _iter_graph(roots: Iterable[Node | None]) -> Iterator[Node]:
     seen: set[Node] = set()
     q: deque[Node] = deque()
     for node in roots:
-        if node is not None:
+        if node is not None and node not in seen:
             seen.add(node)
             q.append(node)
 
