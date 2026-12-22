@@ -310,8 +310,7 @@ off_t refresh(
       auto keyRemaining = static_cast<int64_t>(size - pos);
       file.read(tmpKey, keyRemaining);
       auto valueRemaining =
-          keyRemaining -
-          static_cast<int64_t>(sizeof(uint32_t) + tmpKey.size());
+          keyRemaining - static_cast<int64_t>(sizeof(uint32_t) + tmpKey.size());
       file.read(tmpValue, valueRemaining);
       if (tmpKey.starts_with(deletePrefix)) {
         cache.erase(tmpKey.substr(deletePrefix.size()));

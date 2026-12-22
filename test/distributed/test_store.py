@@ -341,10 +341,10 @@ class FileStoreTest(TestCase, StoreTestBase):
                 raise AssertionError(f"Expected file {file.name} to not exist")
 
     def _write_corrupt_file(self, payload):
-        with tempfile.NamedTemporaryFile(delete=False) as f:
+        tmpdir = self.enterContext(tempfile.TemporaryDirectory())
+        path = os.path.join(tmpdir, "filestore")
+        with open(path, "wb") as f:
             f.write(payload)
-            path = f.name
-        self.addCleanup(lambda: os.path.exists(path) and os.remove(path))
         return path
 
     @staticmethod
