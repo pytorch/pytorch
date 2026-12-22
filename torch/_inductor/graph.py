@@ -3159,6 +3159,131 @@ class GraphLowering(torch.fx.Interpreter):
             if params and cubin_path_name in params:
                 self.wrapper_code.additional_files.append(params[cubin_path_name])
 
+    def merge_standalone_concat_slices(self) -> None:
+        """Replace a GPU ConcatKernel whose slice writers are all standalone
+        pointwise copies, and which a reader can fuse with, by one pointwise cat
+        buffer with the same name and layout, so the reader fuses with it instead
+        of re-reading the concat buffer. Runs after lowering, since the cat is
+        lowered before its readers and before its inputs' realization is known."""
+        from .dependencies import MemoryDep
+        from .lowering import pointwise_cat
+        from .utils import is_gpu
+
+        # Direct producers only, unlike lowering's _reads_epilogue_source: when the
+        # reduction is behind a realized pointwise buffer, merging into the
+        # consumer measured faster than an epilogue store plus a re-read.
+        def epilogue_source(name: str) -> bool:
+            buf = self.try_get_buffer(name)
+            return isinstance(buf, ir.TemplateBuffer) or (
+                isinstance(buf, ir.ComputedBuffer)
+                and isinstance(buf.data, ir.Reduction)
+            )
+
+        readers: dict[str, list[ir.Operation]] = defaultdict(list)
+        for op in self.operations:
+            # get_read_writes, not get_read_names: extern kernels inherit
+            # Buffer.get_read_names, which returns their own name. A ConcatKernel
+            # lists its own slices as reads.
+            for dep in op.get_read_writes().reads:
+                readers[dep.name].append(op)
+            # e.g. the in-place Scatter of index_put, which mutates its slice without reading it
+            for buf in op.get_outputs():
+                for name in buf.get_mutation_names():
+                    readers[name].append(op)
+
+        # Only a reader that walks the concat buffer in its memory order can fuse
+        # with the merged copy: nonzero strides non-increasing in loop order and
+        # ending in 1. A transposing reader, or a reduction over an outer dim
+        # with a middle dim kept, would leave the merged copy standalone.
+        def same_order_reader(r: ir.Operation, concat_name: str) -> bool:
+            if not (
+                isinstance(r, ir.ComputedBuffer)
+                and isinstance(r.data, (ir.Pointwise, ir.Reduction))
+            ):
+                return False
+            deps = [d for d in r.get_read_writes().reads if d.name == concat_name]
+            if not deps or not all(isinstance(d, MemoryDep) for d in deps):
+                return False
+            for d in cast(list[MemoryDep], deps):
+                hints = self.sizevars.stride_hints(d.index, d.var_names)
+                strides = [s for s in hints if s != 0]
+                if not strides or strides[-1] != 1:
+                    return False
+                if any(a < b for a, b in itertools.pairwise(strides)):
+                    return False
+            return True
+
+        # A dropped slice buffer must not be referenced outside the operation
+        # list, e.g. by a graph output that views it.
+        outputs = OrderedSet(self.get_output_names())
+        replace: dict[str, ir.ComputedBuffer] = {}
+        drop: OrderedSet[str] = OrderedSet()
+        for op in self.operations:
+            # CPU lowers every cat to ConcatKernel on purpose (see cat())
+            device = op.get_device()
+            if (
+                not isinstance(op, ir.ConcatKernel)
+                or device is None
+                or not is_gpu(device.type)
+            ):
+                continue
+            concat_name = op.get_name()
+            slices = cast(list[ir.ComputedBuffer], op.inputs)
+            if len(slices) > config.max_pointwise_cat_inputs:
+                continue
+            if not all(
+                isinstance(b, ir.ComputedBuffer)
+                and isinstance(b.data, ir.Pointwise)
+                and isinstance(b.layout, ir.NonOwningLayout)
+                and all(r is op for r in readers.get(b.get_name(), []))
+                and b.get_name() not in outputs
+                and (b.stream_idx, b.mempool) == (op.stream_idx, op.mempool)
+                # the merged copy runs at the ConcatKernel's position, so a buffer
+                # mutated in between would be read after the mutation
+                and not (b.get_read_names() & self.mutated_buffers)
+                and not any(epilogue_source(n) for n in b.get_read_names())
+                for b in slices
+            ):
+                continue
+            if not any(
+                same_order_reader(r, concat_name) for r in readers.get(concat_name, [])
+            ):
+                continue
+            merged_box = pointwise_cat([b.data for b in slices], op.concat_dim)
+            merged = ir.ComputedBuffer(
+                name=concat_name, layout=op.layout, data=merged_box.data.data
+            )
+            merged.operation_name = op.get_operation_name()
+            merged.stream_idx, merged.mempool = op.stream_idx, op.mempool
+            merged.origins = OrderedSet(op.origins)
+            for b in slices:
+                merged.origins |= b.origins
+                drop.add(b.get_operation_name())
+            replace[op.get_operation_name()] = merged
+            log.debug(
+                "merged %d standalone concat slices into %s", len(slices), concat_name
+            )
+
+        if not replace:
+            return
+        for name, new in replace.items():
+            old = self.name_to_op[name]
+            self.name_to_buffer[new.get_name()] = new
+            self.name_to_op[name] = new
+            self.buffers[self.buffers.index(cast(ir.Buffer, old))] = new
+            self.operations[self.operations.index(old)] = new
+        for name in drop:
+            for buf in self.name_to_op.pop(name).get_outputs():
+                self.name_to_buffer.pop(buf.get_name(), None)
+        self.buffers = [
+            b
+            for b in self.buffers
+            if not (isinstance(b, ir.Operation) and b.get_operation_name() in drop)
+        ]
+        self.operations = [
+            o for o in self.operations if o.get_operation_name() not in drop
+        ]
+
     def _update_scheduler(self) -> None:
         """
         (Re)initializes the scheduler member.  When initializing the scheduler, no CUBIN
@@ -3168,6 +3293,8 @@ class GraphLowering(torch.fx.Interpreter):
         from .scheduler import Scheduler
         from .tunableop import run_queued_pretunes
 
+        if config.concat_merge_standalone_slices:
+            self.merge_standalone_concat_slices()
         with config.patch("triton.store_cubin", False):
             self.scheduler = Scheduler(self.operations)
         # Past finalize() and past the scheduler's own extern winners, so the
