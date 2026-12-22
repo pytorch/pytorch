@@ -54,7 +54,8 @@ class OptimizerDict(Optimizer):
 
     .. note::
         :class:`torch.amp.GradScaler` treats the ``OptimizerDict`` as one optimizer:
-        if any gradient has infs or NaNs, none of the optimizers step.
+        if any gradient has infs or NaNs, none of the optimizers step. Its
+        ``unscale_`` must also get the ``OptimizerDict``, not one of the optimizers.
 
     .. note::
         The functions in :mod:`torch.distributed.checkpoint.state_dict` do not accept
@@ -70,13 +71,12 @@ class OptimizerDict(Optimizer):
         for name, optimizer in self.items():
             if not isinstance(optimizer, Optimizer):
                 raise TypeError(
-                    f"OptimizerDict values must be Optimizers, but {name!r} is a "
-                    + torch.typename(optimizer)
+                    f"{name!r} is a {type(optimizer).__name__}, not an Optimizer"
                 )
             if isinstance(optimizer, LBFGS):
                 raise ValueError(
-                    f"OptimizerDict does not support LBFGS (got {name!r}) because it "
-                    "reevaluates the closure"
+                    "OptimizerDict does not support LBFGS because it reevaluates the "
+                    "closure"
                 )
             params = {p for group in optimizer.param_groups for p in group["params"]}
             if not seen.isdisjoint(params):
@@ -118,7 +118,10 @@ class OptimizerDict(Optimizer):
 
     @property
     def param_groups(self) -> list[dict[str, Any]]:  # type: ignore[override]
-        r"""The param groups of all the optimizers, in order."""
+        r"""The param groups of all the optimizers, in order.
+
+        The list is new on each access: edit the groups in it, not the list itself.
+        """
         return [group for opt in self.values() for group in opt.param_groups]
 
     @property
@@ -134,6 +137,11 @@ class OptimizerDict(Optimizer):
             "OptimizerDict cannot tell which optimizer the param group is for. Add it "
             f"to one of them instead, e.g. opt[{next(iter(self))!r}].add_param_group(...)"
         )
+
+    def zero_grad(self, set_to_none: bool = True) -> None:
+        r"""Call :meth:`~torch.optim.Optimizer.zero_grad` of each optimizer."""
+        for optimizer in self.values():
+            optimizer.zero_grad(set_to_none=set_to_none)
 
     def step(self, closure: Callable[[], float] | None = None) -> float | None:  # type: ignore[override]
         r"""Step each optimizer, in order.

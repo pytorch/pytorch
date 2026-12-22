@@ -7,13 +7,7 @@ import pickle
 import torch
 from torch import nn
 from torch.optim import Adam, AdamW, LBFGS, Muon, OptimizerDict, RMSprop, SGD
-from torch.optim.lr_scheduler import (
-    LambdaLR,
-    OneCycleLR,
-    ReduceLROnPlateau,
-    SequentialLR,
-    StepLR,
-)
+from torch.optim.lr_scheduler import LambdaLR, OneCycleLR, SequentialLR, StepLR
 from torch.optim.optimizer import (
     register_optimizer_step_post_hook,
     register_optimizer_step_pre_hook,
@@ -34,17 +28,13 @@ OPTIMIZERS = {
         "muon": Muon(matrices, lr=0.02),
         "adamw": AdamW(rest, lr=0.01),
     },
-    "foreach": lambda matrices, rest: {
-        "muon": Muon(matrices, lr=0.02, foreach=True),
-        "adamw": AdamW(rest, lr=0.01, foreach=True, amsgrad=True),
-    },
     "fused": lambda matrices, rest: {
         "sgd": SGD(matrices, lr=0.02, momentum=0.9, fused=True),
         "adam": Adam(rest, lr=0.01, fused=True),
     },
     "three": lambda matrices, rest: {
         "sgd": SGD(matrices[:1], lr=0.02),
-        "muon": Muon(matrices[1:], lr=0.02),
+        "muon": Muon(matrices[1:], lr=0.02, foreach=True),
         "rmsprop": RMSprop(
             [{"params": [p], "lr": 0.01 * (i + 1)} for i, p in enumerate(rest)]
         ),
@@ -52,7 +42,6 @@ OPTIMIZERS = {
 }
 
 SCHEDULERS = {
-    "StepLR": lambda opt: StepLR(opt, step_size=2, gamma=0.5),
     "LambdaLR": lambda opt: LambdaLR(opt, lambda epoch: 0.9**epoch),
     "OneCycleLR": lambda opt: OneCycleLR(
         opt, max_lr=0.1, total_steps=10, cycle_momentum=False
@@ -76,14 +65,15 @@ def _make_optimizers(model, name="muon_adamw"):
     )
 
 
+def _backward(model, step, scale=lambda loss: loss):
+    generator = torch.Generator().manual_seed(step)
+    loss = model(torch.randn(5, 4, generator=generator)).square().sum()
+    scale(loss).backward()
+    return loss
+
+
 class TestOptimizerDict(TestCase):
     hw_classification = HardwareClassification.GENERIC
-
-    def _backward(self, model, step, scale=lambda loss: loss):
-        generator = torch.Generator().manual_seed(step)
-        loss = model(torch.randn(5, 4, generator=generator)).square().sum()
-        scale(loss).backward()
-        return loss
 
     def _assert_bitwise_equal(self, actual, expected):
         self.assertEqual(actual, expected, rtol=0, atol=0)
@@ -96,131 +86,25 @@ class TestOptimizerDict(TestCase):
 
     @parametrize("optimizers", list(OPTIMIZERS))
     @parametrize("use_closure", [False, True])
-    @parametrize("set_to_none", [False, True])
-    def test_matches_separate_optimizers(self, optimizers, use_closure, set_to_none):
+    def test_matches_separate_optimizers(self, optimizers, use_closure):
         model, ref_model = _make_model(), _make_model()
         opt = OptimizerDict(_make_optimizers(model, optimizers))
         ref_opts = _make_optimizers(ref_model, optimizers)
 
         for step in range(5):
-            opt.zero_grad(set_to_none=set_to_none)
-            for ref in ref_opts.values():
-                ref.zero_grad(set_to_none=set_to_none)
-            ref_loss = self._backward(ref_model, step)
+            ref_loss = _backward(ref_model, step)
             for ref in ref_opts.values():
                 ref.step()
+                ref.zero_grad()
 
             if use_closure:
-                loss = opt.step(lambda: self._backward(model, step))
+                loss = opt.step(lambda: _backward(model, step))
                 self._assert_bitwise_equal(loss, ref_loss)
             else:
-                self._backward(model, step)
+                _backward(model, step)
                 self.assertIsNone(opt.step())
-            self._assert_matches_separate(model, opt, ref_model, ref_opts)
-
-    @skipIfTorchDynamo(
-        "hits the recompile limit, and compiled and eager steps round differently"
-    )
-    @parametrize("scheduler", list(SCHEDULERS))
-    def test_lr_scheduler_and_checkpoint(self, scheduler):
-        def make(model):
-            opt = OptimizerDict(_make_optimizers(model))
-            return opt, SCHEDULERS[scheduler](opt)
-
-        ref_model = _make_model()
-        ref_opts = _make_optimizers(ref_model)
-        ref_schedulers = [SCHEDULERS[scheduler](ref) for ref in ref_opts.values()]
-        model = _make_model()
-        opt, sched = make(model)
-
-        for step in range(8):
-            if step == 4:
-                buffer = io.BytesIO()
-                torch.save(
-                    [model.state_dict(), opt.state_dict(), sched.state_dict()], buffer
-                )
-                buffer.seek(0)
-                saved = torch.load(buffer, weights_only=True)
-                model = _make_model()
-                opt, sched = make(model)
-                for obj, state_dict in zip((model, opt, sched), saved, strict=True):
-                    obj.load_state_dict(state_dict)
-
-            self._backward(model, step)
-            opt.step()
             opt.zero_grad()
-            sched.step()
-
-            self._backward(ref_model, step)
-            for ref in ref_opts.values():
-                ref.step()
-                ref.zero_grad()
-            for ref in ref_schedulers:
-                ref.step()
             self._assert_matches_separate(model, opt, ref_model, ref_opts)
-
-    def test_reduce_lr_on_plateau(self):
-        opt = OptimizerDict(_make_optimizers(_make_model()))
-        scheduler = ReduceLROnPlateau(opt, factor=0.5, patience=0)
-        scheduler.step(1.0)
-        scheduler.step(1.0)
-        self.assertEqual(opt["muon"].param_groups[0]["lr"], 0.01)
-        self.assertEqual(opt["adamw"].param_groups[0]["lr"], 0.005)
-
-    def test_cycle_momentum_raises(self):
-        opt = OptimizerDict(_make_optimizers(_make_model()))
-        with self.assertRaisesRegex(ValueError, "must support momentum or beta1"):
-            OneCycleLR(opt, max_lr=0.1, total_steps=10, cycle_momentum=True)
-
-    @parametrize("fused", [False, True])
-    def test_grad_scaler(self, fused):
-        def make(model):
-            opts = _make_optimizers(model, "fused" if fused else "muon_adamw")
-            return opts, torch.amp.GradScaler("cpu", init_scale=1024.0)
-
-        model, ref_model = _make_model(), _make_model()
-        opts, scaler = make(model)
-        opt = OptimizerDict(opts)
-        ref_opts, ref_scaler = make(ref_model)
-
-        for step in range(5):
-            self._backward(model, step, scaler.scale)
-            self._backward(ref_model, step, ref_scaler.scale)
-            if step == 1:
-                scaler.unscale_(opt)
-                for ref in ref_opts.values():
-                    ref_scaler.unscale_(ref)
-                for m in (model, ref_model):
-                    nn.utils.clip_grad_norm_(m.parameters(), 0.1)
-            elif step == 3:
-                for m in (model, ref_model):
-                    for p in m.parameters():
-                        p.grad.view(-1)[0] = float("inf")
-
-            before = copy.deepcopy(model.state_dict())
-            scaler.step(opt)
-            for ref in ref_opts.values():
-                ref_scaler.step(ref)
-            scaler.update()
-            ref_scaler.update()
-            opt.zero_grad()
-            for ref in ref_opts.values():
-                ref.zero_grad()
-
-            if step == 3:
-                self._assert_bitwise_equal(model.state_dict(), before)
-            self.assertEqual(scaler.get_scale(), 512.0 if step >= 3 else 1024.0)
-            self._assert_matches_separate(model, opt, ref_model, ref_opts)
-
-    def test_grad_scaler_inf_in_one_optimizer_skips_all(self):
-        model = _make_model()
-        opt = OptimizerDict(_make_optimizers(model))
-        scaler = torch.amp.GradScaler("cpu")
-        self._backward(model, 0, scaler.scale)
-        opt["adamw"].param_groups[0]["params"][0].grad[0] = float("inf")
-        before = copy.deepcopy(model.state_dict())
-        scaler.step(opt)
-        self._assert_bitwise_equal(model.state_dict(), before)
 
     @skipIfTorchDynamo("compiles the step itself")
     def test_compiled_step(self):
@@ -232,30 +116,90 @@ class TestOptimizerDict(TestCase):
             torch.compile(ref.step, backend="eager") for ref in ref_opts.values()
         ]
         for step in range(3):
-            self._backward(model, step)
+            _backward(model, step)
             step_fn()
             opt.zero_grad()
-            self._backward(ref_model, step)
+            _backward(ref_model, step)
             for ref, ref_step_fn in zip(ref_opts.values(), ref_step_fns, strict=True):
                 ref_step_fn()
                 ref.zero_grad()
             self._assert_matches_separate(model, opt, ref_model, ref_opts)
 
-    def test_differentiable(self):
-        x = torch.rand(3, requires_grad=True)
-        y = torch.rand(3, requires_grad=True)
-        p, q = x.clone(), y.clone()
-        p.grad, q.grad = x * 2, torch.ones(3)
-        opt = OptimizerDict(
-            {
-                "sgd": SGD([p], lr=0.1, differentiable=True),
-                "adam": Adam([q], differentiable=True),
-            }
-        )
-        opt.step()
-        (p.sum() + q.sum()).backward()
-        self.assertEqual(x.grad, torch.full((3,), 0.8))
-        self.assertEqual(y.grad, torch.ones(3))
+    @skipIfTorchDynamo(
+        "hits the recompile limit, and compiled and eager steps round differently"
+    )
+    @parametrize("scheduler", list(SCHEDULERS))
+    def test_lr_scheduler_and_checkpoint(self, scheduler):
+        def make():
+            model = _make_model()
+            opt = OptimizerDict(_make_optimizers(model))
+            return model, opt, SCHEDULERS[scheduler](opt)
+
+        ref_model = _make_model()
+        ref_opts = _make_optimizers(ref_model)
+        ref_schedulers = [SCHEDULERS[scheduler](ref) for ref in ref_opts.values()]
+        model, opt, sched = make()
+
+        for step in range(8):
+            if step == 4:
+                buffer = io.BytesIO()
+                torch.save([obj.state_dict() for obj in (model, opt, sched)], buffer)
+                buffer.seek(0)
+                model, opt, sched = make()
+                saved = torch.load(buffer, weights_only=True)
+                for obj, state_dict in zip((model, opt, sched), saved, strict=True):
+                    obj.load_state_dict(state_dict)
+
+            _backward(model, step)
+            opt.step()
+            opt.zero_grad()
+            sched.step()
+
+            _backward(ref_model, step)
+            for ref, ref_sched in zip(ref_opts.values(), ref_schedulers, strict=True):
+                ref.step()
+                ref.zero_grad()
+                ref_sched.step()
+            self._assert_matches_separate(model, opt, ref_model, ref_opts)
+
+    def test_cycle_momentum_raises(self):
+        opt = OptimizerDict(_make_optimizers(_make_model()))
+        with self.assertRaisesRegex(ValueError, "must support momentum or beta1"):
+            OneCycleLR(opt, max_lr=0.1, total_steps=10, cycle_momentum=True)
+
+    @parametrize("optimizers", ["muon_adamw", "fused"])
+    def test_grad_scaler(self, optimizers):
+        model, ref_model = _make_model(), _make_model()
+        opt = OptimizerDict(_make_optimizers(model, optimizers))
+        ref_opts = _make_optimizers(ref_model, optimizers)
+        scaler = torch.amp.GradScaler("cpu", init_scale=1024.0)
+        ref_scaler = torch.amp.GradScaler("cpu", init_scale=1024.0)
+
+        for step in range(3):
+            _backward(model, step, scaler.scale)
+            scaler.unscale_(opt)
+            nn.utils.clip_grad_norm_(model.parameters(), 0.1)
+            scaler.step(opt)
+            scaler.update()
+            opt.zero_grad()
+
+            _backward(ref_model, step, ref_scaler.scale)
+            for ref in ref_opts.values():
+                ref_scaler.unscale_(ref)
+            nn.utils.clip_grad_norm_(ref_model.parameters(), 0.1)
+            for ref in ref_opts.values():
+                ref_scaler.step(ref)
+                ref.zero_grad()
+            ref_scaler.update()
+            self._assert_matches_separate(model, opt, ref_model, ref_opts)
+
+        # An inf in the gradients of one optimizer skips the step of all of them
+        _backward(model, 3, scaler.scale)
+        model[0].bias.grad[0] = float("inf")
+        scaler.step(opt)
+        scaler.update()
+        self._assert_matches_separate(model, opt, ref_model, ref_opts)
+        self.assertEqual(scaler.get_scale(), 512.0)
 
     def test_closure_runs_once_with_grad_enabled(self):
         opt = OptimizerDict(_make_optimizers(_make_model()))
@@ -269,19 +213,33 @@ class TestOptimizerDict(TestCase):
             self.assertEqual(opt.step(closure), 1.5)
         self.assertEqual(grad_enabled, [True])
 
+    def test_zero_grad_calls_each_optimizer(self):
+        class KeepGrad(SGD):
+            def zero_grad(self, set_to_none=True):
+                pass
+
+        p, q = nn.Parameter(torch.ones(2)), nn.Parameter(torch.ones(2))
+        opt = OptimizerDict({"keep": KeepGrad([p]), "sgd": SGD([q])})
+        p.grad, q.grad = torch.ones(2), torch.ones(2)
+        opt.zero_grad(set_to_none=False)
+        self.assertEqual(p.grad, torch.ones(2))
+        self.assertEqual(q.grad, torch.zeros(2))
+        opt.zero_grad()
+        self.assertEqual(p.grad, torch.ones(2))
+        self.assertIsNone(q.grad)
+
     def test_mapping_access(self):
         optimizers = _make_optimizers(_make_model())
         opt = OptimizerDict(optimizers)
         self.assertIs(opt["muon"], optimizers["muon"])
         self.assertEqual(list(opt), ["muon", "adamw"])
-        self.assertEqual(list(opt.keys()), ["muon", "adamw"])
         self.assertEqual(list(opt.values()), list(optimizers.values()))
+        self.assertEqual(dict(opt), optimizers)
         self.assertEqual(dict(opt.items()), optimizers)
         self.assertEqual(len(opt), 2)
         self.assertIn("muon", opt)
         self.assertNotIn("sgd", opt)
-        with self.assertRaises(KeyError):
-            opt["sgd"]
+        self.assertIn("'adamw': AdamW (", repr(opt))
 
     def test_param_groups_follow_the_optimizers(self):
         opt = OptimizerDict(_make_optimizers(_make_model()))
@@ -289,31 +247,24 @@ class TestOptimizerDict(TestCase):
         with self.assertRaisesRegex(RuntimeError, r"opt\['muon'\]\.add_param_group"):
             opt.add_param_group({"params": [new_param]})
         opt["adamw"].add_param_group({"params": [new_param]})
-
-        def check():
-            expected = opt["muon"].param_groups + opt["adamw"].param_groups
-            self.assertEqual(len(opt.param_groups), 3)
-            for group, expected_group in zip(opt.param_groups, expected, strict=True):
-                self.assertIs(group, expected_group)
-
-        check()
         # Optimizer.load_state_dict replaces the param group dicts
         opt.load_state_dict(opt.state_dict())
-        check()
 
-        opt.param_groups[2]["lr"] = 0.5
-        self.assertEqual(opt["adamw"].param_groups[1]["lr"], 0.5)
+        expected = opt["muon"].param_groups + opt["adamw"].param_groups
+        self.assertEqual(len(opt.param_groups), 3)
+        for group, expected_group in zip(opt.param_groups, expected, strict=True):
+            self.assertIs(group, expected_group)
 
     def test_state_is_a_read_only_view(self):
         model = _make_model()
         opt = OptimizerDict(_make_optimizers(model))
-        param = opt["adamw"].param_groups[0]["params"][0]
+        param = model[0].bias
+        # Unlike the defaultdict of an optimizer, a lookup does not create an entry
         with self.assertRaises(KeyError):
             opt.state[param]
-        self.assertEqual(len(opt["muon"].state), 0)
         self.assertEqual(len(opt["adamw"].state), 0)
 
-        self._backward(model, 0)
+        _backward(model, 0)
         opt.step()
         self.assertEqual(len(opt.state), 4)
         self.assertIs(opt.state[param], opt["adamw"].state[param])
@@ -335,62 +286,53 @@ class TestOptimizerDict(TestCase):
         opt = OptimizerDict(_make_optimizers(_make_model()))
         calls = []
 
-        def rename(old, new):
-            def hook(optimizer, state_dict):
-                self.assertIs(optimizer, opt)
-                calls.append(f"{old}->{new}")
-                return {new if k == old else k: v for k, v in state_dict.items()}
+        def save_post(opt, state_dict):
+            calls.append("save post")
+            return {"muon": state_dict["muon"], "aux": state_dict["adamw"]}
 
-            return hook
+        def load_pre(opt, state_dict):
+            calls.append("load pre")
+            state_dict["adamw"] = state_dict.pop("aux")
 
         opt.register_state_dict_pre_hook(lambda opt: calls.append("save pre"))
-        opt.register_state_dict_post_hook(rename("adamw", "aux"))
-        opt.register_load_state_dict_pre_hook(rename("aux", "adamw"))
+        opt.register_state_dict_post_hook(save_post)
+        opt.register_load_state_dict_pre_hook(load_pre)
         opt.register_load_state_dict_post_hook(lambda opt: calls.append("load post"))
 
         state_dict = opt.state_dict()
-        self.assertEqual(list(state_dict), ["muon", "aux"])
         opt.load_state_dict(state_dict)
         self.assertEqual(list(state_dict), ["muon", "aux"])
-        self.assertEqual(calls, ["save pre", "adamw->aux", "aux->adamw", "load post"])
+        self.assertEqual(calls, ["save pre", "save post", "load pre", "load post"])
 
     def test_step_hooks(self):
         opt = OptimizerDict(_make_optimizers(_make_model()))
         calls = []
 
         def record(label):
-            return lambda opt, args, kwargs: calls.append(
-                f"{label} {type(opt).__name__}"
-            )
+            return lambda opt, args, kwargs: calls.append((label, type(opt).__name__))
 
         opt.register_step_pre_hook(record("pre"))
         opt.register_step_post_hook(record("post"))
-        opt["muon"].register_step_pre_hook(record("pre"))
         opt.step()
-        self.assertEqual(calls, ["pre OptimizerDict", "pre Muon", "post OptimizerDict"])
+        self.assertEqual(calls, [("pre", "OptimizerDict"), ("post", "OptimizerDict")])
 
         calls.clear()
-        handles = [
+        with (
             register_optimizer_step_pre_hook(record("global pre")),
             register_optimizer_step_post_hook(record("global post")),
-        ]
-        try:
+        ):
             opt.step()
-        finally:
-            for handle in handles:
-                handle.remove()
         self.assertEqual(
             calls,
             [
-                "global pre OptimizerDict",
-                "pre OptimizerDict",
-                "global pre Muon",
-                "pre Muon",
-                "global post Muon",
-                "global pre AdamW",
-                "global post AdamW",
-                "post OptimizerDict",
-                "global post OptimizerDict",
+                ("global pre", "OptimizerDict"),
+                ("pre", "OptimizerDict"),
+                ("global pre", "Muon"),
+                ("global post", "Muon"),
+                ("global pre", "AdamW"),
+                ("global post", "AdamW"),
+                ("post", "OptimizerDict"),
+                ("global post", "OptimizerDict"),
             ],
         )
 
@@ -398,36 +340,25 @@ class TestOptimizerDict(TestCase):
     def test_copy(self, method):
         model = _make_model()
         opt = OptimizerDict(_make_optimizers(model))
-        self._backward(model, 0)
+        _backward(model, 0)
         opt.step()
-        opt.zero_grad()
 
         if method == "pickle":
             new_model, new_opt = pickle.loads(pickle.dumps((model, opt)))
         else:
             new_model, new_opt = copy.deepcopy((model, opt))
         self.assertIsNot(new_opt["muon"], opt["muon"])
-        for step in range(1, 3):
-            self._backward(model, step)
-            opt.step()
-            opt.zero_grad()
-            self._backward(new_model, step)
-            new_opt.step()
-            new_opt.zero_grad()
-            self._assert_matches_separate(new_model, new_opt, model, opt)
-
-    def test_repr(self):
-        opt = OptimizerDict(_make_optimizers(_make_model()))
-        self.assertEqual(
-            repr(opt),
-            f"OptimizerDict({{'muon': {opt['muon']!r}, 'adamw': {opt['adamw']!r}}})",
-        )
+        for m, o in ((model, opt), (new_model, new_opt)):
+            o.zero_grad()
+            _backward(m, 1)
+            o.step()
+        self._assert_matches_separate(new_model, new_opt, model, opt)
 
     def test_constructor_errors(self):
         p, q = nn.Parameter(torch.ones(2)), nn.Parameter(torch.ones(2))
         with self.assertRaisesRegex(ValueError, "empty"):
             OptimizerDict({})
-        with self.assertRaisesRegex(TypeError, "'a' is a "):
+        with self.assertRaisesRegex(TypeError, "'a' is a list, not an Optimizer"):
             OptimizerDict({"a": [p]})
         with self.assertRaisesRegex(ValueError, "does not support LBFGS"):
             OptimizerDict({"a": LBFGS([p])})

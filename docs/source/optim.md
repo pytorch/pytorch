@@ -255,7 +255,7 @@ parameters with {class}`AdamW`:
 ```python
 muon_params, adamw_params = [], []
 for name, param in model.named_parameters():
-    is_hidden_matrix = param.ndim == 2 and "embed" not in name
+    is_hidden_matrix = param.ndim == 2 and not name.startswith(("embed", "head"))
     (muon_params if is_hidden_matrix else adamw_params).append(param)
 
 optimizer = optim.OptimizerDict({
