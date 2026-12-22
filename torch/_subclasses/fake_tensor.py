@@ -138,6 +138,14 @@ _FAKE_TENSOR_CONSTRUCTOR_IGNORED_STATE_ATTRS = frozenset(
 )
 
 
+# What SymNumberMemoDescriptor stores for all memos of a tensor when they are None.
+_EMPTY_MEMO_STATE = {
+    f"_{memo}_memo{suffix}": None
+    for memo in ("nonzero", "item", "unique", "unique_consecutive", "nested_int")
+    for suffix in ("", "_vc", "_epoch")
+}
+
+
 # Check if device type supports device index
 @functools.cache
 def _is_indexed_device_type(device_type: str) -> bool:
@@ -1944,8 +1952,7 @@ class SymNumberMemoDescriptor:
     def __get__(
         self, obj: FakeTensor, objtype: type[FakeTensor] | None = None
     ) -> torch.SymInt | torch.SymFloat | None:
-        # A FakeTensor starts out without any memo attributes.
-        if (r := getattr(obj, self._memo(obj), None)) is None:
+        if (r := getattr(obj, self._memo(obj))) is None:
             return None
 
         # Version counter based tracking isn't 100% sound but it's close
@@ -2102,35 +2109,6 @@ class FakeTensor(Tensor, metaclass=_FakeTensorMeta):
         return _pin_device_index(device)
 
     @staticmethod
-    def _resolve_device_args(
-        device: torch.device | str | None,
-        fake_device: torch.device | str | None,
-        _fake_device: torch.device | str | None,
-    ) -> torch.device:
-        specified_devices = [
-            (name, FakeTensor._normalize_fake_device(torch.device(value)))
-            for name, value in (
-                ("device", device),
-                ("fake_device", fake_device),
-                ("_fake_device", _fake_device),
-            )
-            if value is not None
-        ]
-        if specified_devices:
-            first_name, resolved_device = specified_devices[0]
-            for name, candidate_device in specified_devices[1:]:
-                if resolved_device != candidate_device:
-                    raise ValueError(
-                        "FakeTensor.__new__() got conflicting device values: "
-                        f"{first_name}={resolved_device}, {name}={candidate_device}"
-                    )
-            return resolved_device
-        raise TypeError(
-            "FakeTensor.__new__() missing required argument: "
-            "'device' (or 'fake_device')"
-        )
-
-    @staticmethod
     def __new__(
         cls,
         fake_mode_or_elem: FakeTensorMode | Tensor | None = None,
@@ -2148,13 +2126,16 @@ class FakeTensor(Tensor, metaclass=_FakeTensorMeta):
         _is_param: bool = False,
         **state: Unpack[_FakeTensorConstructorIgnoredState],
     ) -> Self:
-        ignored = _FAKE_TENSOR_CONSTRUCTOR_IGNORED_STATE_ATTRS
-        if not state.keys() <= ignored:
-            unexpected = next(name for name in state if name not in ignored)
-            raise TypeError(
-                "FakeTensor.__new__() got an unexpected keyword argument "
-                f"{unexpected!r}"
-            )
+        if state:
+            state_dict = cast(dict[str, object], state)
+            for attr_name in _FAKE_TENSOR_CONSTRUCTOR_IGNORED_STATE_ATTRS:
+                state_dict.pop(attr_name, None)
+            if state_dict:
+                unexpected = next(iter(state_dict))
+                raise TypeError(
+                    "FakeTensor.__new__() got an unexpected keyword argument "
+                    f"{unexpected!r}"
+                )
 
         if isinstance(fake_mode_or_elem, FakeTensorMode):
             if fake_mode is not None and fake_mode is not fake_mode_or_elem:
@@ -2188,9 +2169,32 @@ class FakeTensor(Tensor, metaclass=_FakeTensorMeta):
             and _fake_device is None
             and type(device) is torch.device
         ):
+            # No need to compare the three arguments if only this one is given.
             device = FakeTensor._normalize_fake_device(device)
         else:
-            device = FakeTensor._resolve_device_args(device, fake_device, _fake_device)
+            specified_devices = [
+                (name, FakeTensor._normalize_fake_device(torch.device(value)))
+                for name, value in (
+                    ("device", device),
+                    ("fake_device", fake_device),
+                    ("_fake_device", _fake_device),
+                )
+                if value is not None
+            ]
+            if specified_devices:
+                first_name, resolved_device = specified_devices[0]
+                for name, candidate_device in specified_devices[1:]:
+                    if resolved_device != candidate_device:
+                        raise ValueError(
+                            "FakeTensor.__new__() got conflicting device values: "
+                            f"{first_name}={resolved_device}, {name}={candidate_device}"
+                        )
+                device = resolved_device
+            else:
+                raise TypeError(
+                    "FakeTensor.__new__() missing required argument: "
+                    "'device' (or 'fake_device')"
+                )
 
         if isinstance(fake_mode, CppFakeTensorMode):
             # Legacy FakeTensor(mode, ...) under a C++ mode: return a C++ fake.
@@ -2242,6 +2246,8 @@ class FakeTensor(Tensor, metaclass=_FakeTensorMeta):
         if is_python_fake_tensor(real_tensor):
             raise AssertionError("real_tensor must not be a FakeTensor")
         self.real_tensor = real_tensor
+        # The same as setting every memo to None, but much cheaper.
+        self.__dict__.update(_EMPTY_MEMO_STATE)
 
         if _is_param:
             self._is_param = _is_param
@@ -2554,11 +2560,6 @@ def _same_int_expr(a: _MetadataIntLike, b: _MetadataIntLike) -> bool:
     if isinstance(b, (_SymIntOutputStub, SymInt)):
         return False
     return a == b
-
-
-_HASHABLE_ARG_TYPES = frozenset(
-    (int, float, bool, complex, str, type(None), torch.dtype, torch.layout)
-)
 
 
 _tensor_metadata_values = operator.attrgetter(
@@ -3236,6 +3237,11 @@ class FakeTensorMode(TorchDispatchMode, metaclass=abc.ABCMeta):
         convert FakeTensors into metadata. Raises _BypassDispatchCache to signal
         unsupported cases that should bypass caching.
         """
+        from torch._higher_order_ops.auto_functionalize import (
+            FunctionalCallableWithEpilogue,
+        )
+        from torch._higher_order_ops.utils import SubgraphCallableWrapper
+
         if isinstance(args, (list, tuple, dict)):
             result.append(type(args))
             result.append(f"length_{len(args)}")
@@ -3254,16 +3260,10 @@ class FakeTensorMode(TorchDispatchMode, metaclass=abc.ABCMeta):
                 layout = arg.layout
                 if layout is torch.sparse_coo or is_sparse_compressed_layout(layout):
                     raise _BypassDispatchCache(f"{layout} tensor")
-                if layout is torch._mkldnn:  # type: ignore[attr-defined]
+                if arg.is_mkldnn:
                     raise _BypassDispatchCache("mkldnn tensor")
                 metadata = extract_tensor_metadata(arg)
                 metadata._flatten_into(result, self, state)
-            elif type(arg) in _HASHABLE_ARG_TYPES:
-                # It's important to capture the type of the arg since, e.g., 1 and 1.0
-                # hash to the same value, but can produce different dtypes for the
-                # output tensor.
-                result.append(type(arg))
-                result.append(arg)
             elif isinstance(arg, Tensor):
                 raise _BypassDispatchCache("non-fake tensor")
             elif isinstance(arg, SymInt):
@@ -3280,13 +3280,10 @@ class FakeTensorMode(TorchDispatchMode, metaclass=abc.ABCMeta):
                 result.append(type(arg))
                 result.append(id(arg))
                 id_hashed_objects.append(arg)
-            elif isinstance(arg, torch._higher_order_ops.utils.SubgraphCallableWrapper):
+            elif isinstance(arg, SubgraphCallableWrapper):
                 result.append(hash(arg))
                 id_hashed_objects.append(arg.subgraph)
-            elif isinstance(
-                arg,
-                torch._higher_order_ops.auto_functionalize.FunctionalCallableWithEpilogue,
-            ):
+            elif isinstance(arg, FunctionalCallableWithEpilogue):
                 result.append(type(arg))
                 result.append(hash(arg))
                 id_hashed_objects.append(arg.orig_callable)
@@ -3299,6 +3296,9 @@ class FakeTensorMode(TorchDispatchMode, metaclass=abc.ABCMeta):
                 result.append(type(arg))
                 result.append(_pin_device_index(arg))
             else:
+                # It's important to capture the type of the arg since, e.g., 1 and 1.0
+                # hash to the same value, but can produce different dtypes for the
+                # output tensor.
                 result.append(type(arg))
                 result.append(arg)
 
@@ -3615,7 +3615,7 @@ class FakeTensorMode(TorchDispatchMode, metaclass=abc.ABCMeta):
         maybe_suppress: Callable[[], typing.ContextManager[None]] = (
             contextlib.nullcontext
         )
-        if self.shape_env is not None and state.cache_on_shape_env():
+        if self.shape_env is not None:
             maybe_suppress = self.shape_env.suppress_guards
 
         view_idx = entry.view_idx
@@ -3696,12 +3696,7 @@ class FakeTensorMode(TorchDispatchMode, metaclass=abc.ABCMeta):
         # Reconstructing a cached FakeTensor may run symbolic checks inside
         # empty_strided()/set_().  Those checks are cache internals, not user
         # operations, so they must not be recorded by an active proxy tracer.
-        # An entry in the global cache has no symbols, so it runs no such checks.
-        with (
-            torch.fx.experimental.proxy_tensor.disable_proxy_modes_tracing()
-            if state.cache_on_shape_env()
-            else contextlib.nullcontext()
-        ):
+        with torch.fx.experimental.proxy_tensor.disable_proxy_modes_tracing():
             if entry.is_output_tuple:
                 outputs = [
                     self._get_output_tensor_from_cache_entry(
