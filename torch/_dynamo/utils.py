@@ -5411,8 +5411,61 @@ def get_type_mro_no_user_code(cls: type) -> tuple[type, ...]:
 
 def get_display_name_no_user_code(value: object) -> str:
     """Return a concise display name without invoking user code."""
+    if isinstance(value, types.ModuleType):
+        return get_module_name_no_user_code(value)
+    if type(value) in (
+        types.FunctionType,
+        types.BuiltinFunctionType,
+        types.MethodType,
+        types.MethodDescriptorType,
+        types.WrapperDescriptorType,
+        types.ClassMethodDescriptorType,
+        types.MethodWrapperType,
+    ):
+        return get_callable_name_no_user_code(value)
     if isinstance(value, type):
         return get_type_name_no_user_code(value)
+    return get_type_name_no_user_code(type(value))
+
+
+def get_module_name_no_user_code(module: types.ModuleType) -> str:
+    """Return a module display name without invoking module hooks."""
+    name = module.__dict__.get("__name__")
+    return name if type(name) is str else get_type_name_no_user_code(type(module))
+
+
+def get_callable_name_no_user_code(value: object) -> str:
+    """Return a callable display name without invoking user code."""
+    if isinstance(value, (types.FunctionType, types.BuiltinFunctionType)):
+        name = getattr(value, "__qualname__", None)
+        module = getattr(value, "__module__", None)
+        if type(name) is str and type(module) is str:
+            return f"{module}.{name}" if module != "builtins" else name
+        return get_type_name_no_user_code(type(value))
+    if isinstance(value, types.MethodType):
+        return (
+            f"{get_callable_name_no_user_code(value.__func__)} "
+            f"bound to {get_display_name_no_user_code(value.__self__)}"
+        )
+    if isinstance(
+        value,
+        (
+            types.MethodDescriptorType,
+            types.WrapperDescriptorType,
+            types.ClassMethodDescriptorType,
+        ),
+    ):
+        name = getattr(value, "__name__", None)
+        owner = getattr(value, "__objclass__", None)
+        if type(name) is str and owner is not None:
+            return f"{get_display_name_no_user_code(owner)}.{name}"
+        return get_type_name_no_user_code(type(value))
+    if isinstance(value, types.MethodWrapperType):
+        name = getattr(value, "__name__", None)
+        receiver = getattr(value, "__self__", None)
+        if type(name) is str and receiver is not None:
+            return f"{get_display_name_no_user_code(receiver)}.{name}"
+        return get_type_name_no_user_code(type(value))
     return get_type_name_no_user_code(type(value))
 
 
