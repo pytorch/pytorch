@@ -1781,6 +1781,8 @@ user_stack=None)
     def test_dict_key_guard_with_ordinary_equality(self):
         root = RootGuardManager()
         root.add_equals_match_guard((1,), ["key"], None)
+        self.assertTrue(root.check((True,)))
+
         root.add_dict_key_match_guard((1,), ["key"], None)
         self.assertTrue(root.check((1,)))
         self.assertFalse(root.check((True,)))

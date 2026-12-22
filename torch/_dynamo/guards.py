@@ -476,6 +476,7 @@ def _get_closure_vars() -> dict[str, object]:
             "___key_to_id": key_to_id,
             "___dict_version": dict_version,
             "___dict_key_matches": _dict_key_matches,
+            "___ordered_key": _ordered_key,
             "___dict_contains": lambda a, b: dict.__contains__(b, a),
             "___ordered_dict_order": _ordered_dict_order,
             "___tuple_iterator_len": tuple_iterator_len,
@@ -859,19 +860,33 @@ def _native_subscript_matches(
 
 
 # PyTree path entries are literals, but their fields can hold arbitrary objects.
-_KEY_ENTRIES = {cls for cls in common_constant_types if dataclasses.is_dataclass(cls)}
-_KEY_CONTAINERS = {tuple, frozenset, torch.Size}
-_KEY_LITERALS = common_constant_types - _KEY_ENTRIES
-_KEY_NODES = _KEY_ENTRIES | _KEY_CONTAINERS
+_KEY_FIELDS = {
+    pytree.MappingKey: "key",
+    pytree.SequenceKey: "idx",
+    pytree.GetAttrKey: "name",
+}
+_KEY_CONTAINERS: set[type] = {tuple, frozenset, torch.Size}
+_KEY_NODES = _KEY_CONTAINERS | _KEY_FIELDS.keys()
+_SavedKeys = dict[int, Any]
 
 
-def _is_literal_key(key: Any) -> bool:
+class _KeySnapshot(NamedTuple):
+    obj: object
+    cls: type
+    name: str | None = None
+    field: object = None
+
+
+def _ordered_key(key: Any) -> Any:
     cls = type(key)
-    if type(cls) is not type:
-        return False
-    if cls in _KEY_CONTAINERS:
-        return all(_is_literal_key(item) for item in key)
-    return cls in _KEY_LITERALS
+    if type(cls) is type:
+        if cls is frozenset:
+            return cls, tuple(map(_ordered_key, key))
+        if issubclass(cls, tuple):
+            return cls, tuple(map(_ordered_key, tuple.__iter__(key)))
+        if cls in _KEY_FIELDS:
+            return cls, _ordered_key(getattr(key, _KEY_FIELDS[cls]))
+    return key
 
 
 def _dict_key_matches(key: Any, expected: Any) -> bool:
@@ -880,17 +895,15 @@ def _dict_key_matches(key: Any, expected: Any) -> bool:
     cls = type(expected)
     if cls is not type(key) or type(cls) is not type:
         return False
-    if _is_literal_key(expected):
-        return dict_key_matches(key, expected)
+    if cls in _KEY_FIELDS:
+        name = _KEY_FIELDS[cls]
+        return _dict_key_matches(getattr(key, name), getattr(expected, name))
     if cls in _KEY_CONTAINERS:
         return len(key) == len(expected) and all(
             _dict_key_matches(a, b) for a, b in zip(key, expected)
         )
-    if cls in _KEY_ENTRIES:
-        return all(
-            _dict_key_matches(getattr(key, field.name), getattr(expected, field.name))
-            for field in dataclasses.fields(expected)
-        )
+    if cls in common_constant_types:
+        return dict_key_matches(key, expected)
     return False
 
 
@@ -996,7 +1009,7 @@ class GuardBuilder(GuardBuilderBase):
         self.check_fn_manager: CheckFunctionManager = check_fn_manager
 
         self.guard_tree_values: dict[int, Any] = {}
-        # The plain tuples a guard reads whole, keyed by id and holding
+        # The plain tuples an EQUALS_MATCH reads whole, keyed by id and holding
         # the value so the id stays live; see Note [Reconstructing a function a
         # guard is rooted at] in GuardsStatePickler. Save-path only.
         self.value_guarded_containers: dict[int, Any] = {}
@@ -1030,6 +1043,8 @@ class GuardBuilder(GuardBuilderBase):
         self.already_added_code_parts: OrderedSet[str] = OrderedSet()
         # Avoid checking a key again when we later guard its value by position.
         self._guarded_dicts: set[DictGuardManager] = set()
+        self.opaque_frozenset_key = False
+        self.frozenset_key_orders: dict[int, _SavedKeys] = {}
 
     def guard_on_dict_keys_and_ignore_order(
         self, example_value: dict[Any, Any], guard: Guard
@@ -1061,7 +1076,9 @@ class GuardBuilder(GuardBuilderBase):
                 guard_manager_enum=guard_manager_enum,
             )
 
-    def guard_on_dict_keys_and_order(self, value: dict[Any, Any], guard: Guard) -> None:
+    def guard_on_dict_keys_and_order(
+        self, value: dict[Any, Any], guard: Guard, saved_keys: _SavedKeys | None = None
+    ) -> None:
         dict_mgr = self.get_guard_manager(guard)
         if not isinstance(dict_mgr, DictGuardManager):
             raise NotImplementedError(
@@ -1083,16 +1100,68 @@ class GuardBuilder(GuardBuilderBase):
                 example_value=key,
                 guard_manager_enum=GuardManagerType.GUARD_MANAGER,
             )
-            self._guard_dict_key(key_manager, key, key_source, guard)
+            self._guard_dict_key(key_manager, key, key_source, guard, saved_keys, idx)
         self._guarded_dicts.add(dict_mgr)
 
+    def _snapshot_key(self, key: Any, snapshots: list[_KeySnapshot]) -> bool:
+        """Snapshot mutable parts and report whether pickle can change key order."""
+        cls = type(key)
+        if type(cls) is type and cls in _KEY_FIELDS:
+            name = _KEY_FIELDS[cls]
+            value = getattr(key, name)
+            snapshots.append(_KeySnapshot(key, cls, name, value))
+            return self._snapshot_key(value, snapshots)
+        if cls is frozenset or issubclass(cls, tuple):
+            if cls is not frozenset and cls is not tuple and cls is not torch.Size:
+                snapshots.append(_KeySnapshot(key, cls))
+            ordered = cls is frozenset and len(key) > 1
+            items = key if cls is frozenset else tuple.__iter__(key)
+            for item in items:
+                ordered |= self._snapshot_key(item, snapshots)
+            return ordered
+        if not any(cls is literal for literal in common_constant_types):
+            snapshots.append(_KeySnapshot(key, cls))
+        return False
+
     def _guard_dict_key(
-        self, manager: GuardManager, key: Any, source: str, guard: Guard
+        self,
+        manager: GuardManager,
+        key: Any,
+        source: str,
+        guard: Guard,
+        saved_keys: _SavedKeys | None,
+        index: int = 0,
     ) -> None:
         cls = type(key)
-        if type(cls) is type and cls in _KEY_NODES:
-            if self._guard_key_parts(manager, key, source, guard):
-                return
+        ordered = saved_keys.get(index) if saved_keys else None
+        if ordered is not None or (type(cls) is type and cls in _KEY_NODES):
+            snapshots: list[_KeySnapshot] = []
+            if ordered is None:
+                preserve_order = self._snapshot_key(key, snapshots)
+                if preserve_order and self.save_guards:
+                    if any(s.name is None for s in snapshots):
+                        self.opaque_frozenset_key = True
+                    else:
+                        ordered = _ordered_key(key)
+                        self.frozenset_key_orders.setdefault(id(guard), {})[index] = (
+                            ordered
+                        )
+            if ordered is not None:
+                key = ordered
+                # Pickle can rebuild a frozenset in a different iteration order.
+                source = f"___ordered_key({source})"
+                snapshots.clear()
+                manager = manager.lambda_manager(
+                    python_lambda=_ordered_key,
+                    source=source,
+                    example_value=key,
+                    guard_manager_enum=GuardManagerType.GUARD_MANAGER,
+                )
+            check = f"___dict_key_matches({source}, {key!r})"
+            manager.add_dict_key_match_guard(
+                key, get_verbose_code_parts(check, guard), guard.user_stack, snapshots
+            )
+            return
 
         if key_is_id(key):
             ref = self.id_ref(key, source)
@@ -1107,63 +1176,6 @@ class GuardBuilder(GuardBuilderBase):
                 get_verbose_code_parts(f"{source} == {key!r}", guard),
                 guard.user_stack,
             )
-
-    def _guard_key_parts(
-        self, manager: GuardManager, key: Any, source: str, guard: Guard
-    ) -> bool:
-        """Return whether every part was guarded without whole-key equality."""
-        if _is_literal_key(key):
-            manager.add_dict_key_match_guard(
-                key,
-                get_verbose_code_parts(
-                    f"___dict_key_matches({source}, {key!r})", guard
-                ),
-                guard.user_stack,
-            )
-            return True
-
-        cls = type(key)
-        manager.add_type_match_guard(
-            self.id_ref(cls, f"type({source})"),
-            get_verbose_code_parts(f"type({source}) is {_safe_type_repr(cls)}", guard),
-            guard.user_stack,
-        )
-        if type(cls) is not type or cls not in _KEY_NODES:
-            # Comparing opaque fields directly could call extra __eq__ methods.
-            return False
-
-        complete = True
-        if cls in _KEY_ENTRIES:
-            for field in dataclasses.fields(key):
-                value = getattr(key, field.name)
-                name = f"{source}.{field.name}"
-                child = manager.getattr_manager(
-                    field.name, name, value, GuardManagerType.GUARD_MANAGER
-                )
-                complete &= self._guard_key_parts(child, value, name, guard)
-            return complete
-
-        if cls is frozenset:
-            key = tuple(key)
-            source = f"tuple({source})"
-            manager = manager.lambda_manager(
-                python_lambda=tuple,
-                source=source,
-                example_value=key,
-                guard_manager_enum=GuardManagerType.GUARD_MANAGER,
-            )
-        manager.add_length_check_guard(
-            len(key),
-            get_verbose_code_parts(f"len({source}) == {len(key)}", guard),
-            guard.user_stack,
-        )
-        for i, item in enumerate(key):
-            name = f"{source}[{i}]"
-            child = manager.tuple_getitem_manager(
-                i, name, item, GuardManagerType.GUARD_MANAGER
-            )
-            complete &= self._guard_key_parts(child, item, name, guard)
-        return complete
 
     @staticmethod
     def _get_generic_dict_manager_example_value(example_value: Any) -> Any | None:
@@ -3170,19 +3182,21 @@ class GuardBuilder(GuardBuilderBase):
         get_metadata_fn=lambda guard, value: value,
         eval_fn=_dict_key_matches,
     )
-    def DICT_KEY_MATCH(self, guard: Guard) -> None:
+    def DICT_KEY_MATCH(
+        self, guard: Guard, *, saved_keys: _SavedKeys | None = None
+    ) -> None:
         key = self.get(guard)
         ref = self.arg_ref(guard)
-        if self.save_guards and type(key) is tuple:
-            self.value_guarded_containers[id(key)] = key
         self._set_guard_export_info(guard, [f"___dict_key_matches({ref}, {key!r})"])
-        self._guard_dict_key(self.get_guard_manager(guard), key, ref, guard)
+        self._guard_dict_key(self.get_guard_manager(guard), key, ref, guard, saved_keys)
 
     @register_guard_check_spec(
         get_metadata_fn=lambda guard, value: list(dict.keys(value)),
         eval_fn=_dict_keys_match,
     )
-    def DICT_KEYS_MATCH(self, guard: Guard) -> None:
+    def DICT_KEYS_MATCH(
+        self, guard: Guard, *, saved_keys: _SavedKeys | None = None
+    ) -> None:
         """Insert guard to check that the keys of a dict are same"""
         ref = self.arg_ref(guard)
         value = self.get(guard)
@@ -3210,7 +3224,7 @@ class GuardBuilder(GuardBuilderBase):
         self._set_guard_export_info(guard, code)
 
         if self.requires_key_order_guarding(guard.originating_source):
-            self.guard_on_dict_keys_and_order(value, guard)
+            self.guard_on_dict_keys_and_order(value, guard, saved_keys)
         else:
             self.guard_on_dict_keys_and_ignore_order(value, guard)
 
@@ -5411,6 +5425,10 @@ class CheckFunctionManager:
         output_graph: OutputGraphCommon,
     ) -> bytes:
         # We check whether our list of guards are serializable here
+        if builder.opaque_frozenset_key:
+            raise exc.PackageError(
+                "Cannot serialize a frozenset key with opaque members."
+            )
         for guard in sorted_guards:
             guard_type = guard.create_fn_name()
             derived_guard_types = tuple(guard.guard_types) if guard.guard_types else ()
@@ -5500,7 +5518,10 @@ class CheckFunctionManager:
 
             return x
 
-        def portable_create_fn(x: Callable[..., None]) -> Callable[..., None]:
+        def portable_create_fn(guard: Guard) -> Callable[..., None]:
+            x = guard.create_fn
+            if saved_keys := builder.frozenset_key_orders.get(id(guard)):
+                return functools.partial(x, saved_keys=saved_keys)
             if x is GuardBuilder.AUTOGRAD_SAVED_TENSORS_HOOKS:
                 fingerprint = builder.saved_tensors_hooks_fingerprint
                 if fingerprint is _LIVE_SAVED_TENSORS_HOOKS:
@@ -5537,7 +5558,7 @@ class CheckFunctionManager:
                         guard,
                         obj_weakref=None,
                         guarded_class_weakref=None,
-                        create_fn=portable_create_fn(guard.create_fn),
+                        create_fn=portable_create_fn(guard),
                     )
                     for guard in sorted_guards
                 )

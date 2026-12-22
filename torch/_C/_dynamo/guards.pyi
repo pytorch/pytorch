@@ -279,6 +279,7 @@ class GuardManager:
         key: Any,
         verbose_code_parts: list[str],
         user_stack: traceback.StackSummary | None,
+        snapshots: Sequence[tuple[object, type, str | None, object]] = ...,
         /,
     ) -> None: ...
     def add_global_state_guard(

@@ -3214,7 +3214,7 @@ class VariableBuilder:
             return self._wrap_lazy_constant(value)
         else:
             if self.source.is_dict_key() and (
-                isinstance(value, (tuple, frozenset)) or dataclasses.is_dataclass(value)
+                type(value) is frozenset or dataclasses.is_dataclass(value)
             ):
                 self.install_guards(GuardBuilder.DICT_KEY_MATCH)
             else:

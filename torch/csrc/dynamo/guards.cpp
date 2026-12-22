@@ -16,7 +16,6 @@
 #include <fmt/format.h>
 #include <torch/csrc/Device.h>
 #include <torch/csrc/DynamicTypes.h>
-#include <torch/csrc/Size.h>
 #include <torch/csrc/autograd/grad_mode.h>
 #include <torch/csrc/autograd/utils/wrap_outputs.h>
 #include <torch/csrc/dynamo/guards.h>
@@ -1573,11 +1572,7 @@ bool is_immutable_object(py::handle example_value) {
       PyUnicode_Check(example_value.ptr()) ||
       PyCode_Check(example_value.ptr()) ||
       (Py_TYPE(example_value.ptr()) == &PyCFunction_Type) ||
-      // Classifying nested keys must not invoke a user-defined __class__.
-      (is_tensor_immutable && THPVariableClass &&
-       PyObject_TypeCheck(
-           example_value.ptr(),
-           reinterpret_cast<PyTypeObject*>(THPVariableClass)));
+      (is_tensor_immutable && THPVariable_Check(example_value.ptr()));
 }
 
 bool is_parameter(py::handle tensor) {
@@ -2798,26 +2793,55 @@ class EQUALS_MATCH : public LeafGuard {
   PyTypeObject* _value_type;
 };
 
-// Iteration exposes element types and order in literal dictionary keys.
-// Python checks PyTree path entries field by field.
+// Iteration exposes element types and order in dictionary keys.
 class DICT_KEY_MATCH : public LeafGuard {
  public:
+  using Snapshot = std::tuple<py::object, py::type, py::object, py::object>;
+  using FieldNames = std::unordered_map<PyTypeObject*, PyObject*>;
+
   DICT_KEY_MATCH(
       RootGuardManager* root_guard_manager,
       py::object key,
       py::object verbose_code_parts,
-      py::object user_stack)
+      py::object user_stack,
+      std::vector<Snapshot> snapshots = {})
       : LeafGuard(
             root_guard_manager,
             std::move(verbose_code_parts),
             std::move(user_stack)),
-        _key(std::move(key)) {}
-
-  bool check_nopybind(PyObject* value) override {
-    return matches(value, _key.ptr());
+        _key(std::move(key)),
+        _snapshots(std::move(snapshots)) {
+    for (const auto& [obj, cls, name, value] : _snapshots) {
+      _fields.emplace(Py_TYPE(obj.ptr()), name.ptr());
+    }
   }
 
-  static bool matches(PyObject* value, PyObject* expected) {
+  bool check_nopybind(PyObject* value) override {
+    // Reusing an immutable container doesn't imply that its members still
+    // have the same class or that a PyTree entry still has its original field.
+    for (const auto& [obj, cls, name, field] : _snapshots) {
+      if (reinterpret_cast<PyObject*>(Py_TYPE(obj.ptr())) != cls.ptr()) {
+        return false;
+      }
+      if (!name.is_none()) {
+        THPObjectPtr current(PyObject_GetAttr(obj.ptr(), name.ptr()));
+        if (!current) {
+          PyErr_Clear();
+          return false;
+        }
+        if (current.get() != field.ptr()) {
+          return false;
+        }
+      }
+    }
+    return matches(value, _key.ptr(), _fields.empty() ? nullptr : &_fields);
+  }
+
+  static bool matches(
+      PyObject* value,
+      PyObject* expected,
+      const FieldNames* key_fields = nullptr,
+      bool compare_objects = true) {
     if (value == expected) {
       return true;
     }
@@ -2834,9 +2858,16 @@ class DICT_KEY_MATCH : public LeafGuard {
       }
       return result.ptr() == Py_True;
     }
-    if (PyTuple_CheckExact(value) || THPSize_Check(value) ||
-        PyFrozenSet_CheckExact(value)) {
-      return match_container(value, expected);
+    if (PyTuple_Check(value) || PyFrozenSet_CheckExact(value)) {
+      if (compare_objects && PyTuple_Check(value) &&
+          Py_TYPE(value)->tp_richcompare != PyTuple_Type.tp_richcompare) {
+        // Respect subclass equality without calling its members' __eq__ twice.
+        if (!py_equals(value, expected, /*false_on_error=*/true)) {
+          return false;
+        }
+        compare_objects = false;
+      }
+      return match_container(value, expected, key_fields, compare_objects);
     }
     if (PyFloat_CheckExact(value)) {
       return same_number(PyFloat_AS_DOUBLE(value), PyFloat_AS_DOUBLE(expected));
@@ -2845,6 +2876,30 @@ class DICT_KEY_MATCH : public LeafGuard {
       const auto a = PyComplex_AsCComplex(value);
       const auto b = PyComplex_AsCComplex(expected);
       return same_number(a.real, b.real) && same_number(a.imag, b.imag);
+    }
+    if (key_fields) {
+      auto it = key_fields->find(Py_TYPE(value));
+      if (it != key_fields->end() && it->second != Py_None) {
+        if (Py_EnterRecursiveCall(" in dictionary key comparison")) {
+          PyErr_Clear();
+          return false;
+        }
+        auto leave = c10::make_scope_exit([] { Py_LeaveRecursiveCall(); });
+        THPObjectPtr a(PyObject_GetAttr(value, it->second));
+        THPObjectPtr b(PyObject_GetAttr(expected, it->second));
+        if (!a || !b) {
+          PyErr_Clear();
+          return false;
+        }
+        return matches(a.get(), b.get(), key_fields, compare_objects);
+      }
+      if (!compare_objects && it != key_fields->end() &&
+          PyType_HasFeature(Py_TYPE(value), Py_TPFLAGS_HEAPTYPE)) {
+        // The enclosing tuple already compared user objects. Identity-only
+        // members must still match the original pointer.
+        return Py_TYPE(value)->tp_richcompare !=
+            PyBaseObject_Type.tp_richcompare;
+      }
     }
     return py_equals(value, expected, /*false_on_error=*/true);
   }
@@ -2855,20 +2910,27 @@ class DICT_KEY_MATCH : public LeafGuard {
     return a == b && EQUALS_MATCH::bits_of(a) == EQUALS_MATCH::bits_of(b);
   }
 
-  static bool match_container(PyObject* value, PyObject* expected) {
+  static bool match_container(
+      PyObject* value,
+      PyObject* expected,
+      const FieldNames* key_fields,
+      bool compare_objects) {
     if (Py_EnterRecursiveCall(" in dictionary key comparison")) {
       PyErr_Clear();
       return false;
     }
     auto leave = c10::make_scope_exit([] { Py_LeaveRecursiveCall(); });
-    if (PyTuple_CheckExact(value) || THPSize_Check(value)) {
+    if (PyTuple_Check(value)) {
       const auto size = PyTuple_GET_SIZE(value);
       if (size != PyTuple_GET_SIZE(expected)) {
         return false;
       }
       for (auto i : c10::irange(size)) {
         if (!matches(
-                PyTuple_GET_ITEM(value, i), PyTuple_GET_ITEM(expected, i))) {
+                PyTuple_GET_ITEM(value, i),
+                PyTuple_GET_ITEM(expected, i),
+                key_fields,
+                compare_objects)) {
           return false;
         }
       }
@@ -2877,29 +2939,36 @@ class DICT_KEY_MATCH : public LeafGuard {
     if (PySet_GET_SIZE(value) != PySet_GET_SIZE(expected)) {
       return false;
     }
-    // Exact frozensets are immutable. Walk their tables in iteration order
-    // to avoid allocating two iterators on every guard check.
-    auto next = [](PyObject* set, Py_ssize_t& pos) -> PyObject* {
-      const auto* storage = reinterpret_cast<const PySetObject*>(set);
-      while (pos <= storage->mask) {
-        const auto& entry = storage->table[pos++];
-        if (entry.key && entry.hash != -1) {
-          return entry.key;
-        }
-      }
-      return nullptr;
-    };
     Py_ssize_t i = 0, j = 0;
-    while (PyObject* item = next(value, i)) {
-      PyObject* other = next(expected, j);
-      if (!other || !matches(item, other)) {
+    while (const auto* item = next(value, i)) {
+      const auto* other = next(expected, j);
+      // A frozenset compares against the stored key only on a hash match.
+      if (!other || item->hash != other->hash ||
+          !matches(other->key, item->key, key_fields, compare_objects)) {
         return false;
       }
     }
     return true;
   }
 
+  // Mirror CPython's set_next on immutable exact frozensets to avoid
+  // allocating iterators. In cpython/setobject.h unused slots have a null
+  // key and dummy slots have hash -1. Checked on 3.11 through 3.15 beta,
+  // including free-threaded builds from 3.13.
+  static const setentry* next(PyObject* set, Py_ssize_t& pos) {
+    const auto* storage = reinterpret_cast<const PySetObject*>(set);
+    while (pos <= storage->mask) {
+      const auto& entry = storage->table[pos++];
+      if (entry.key && entry.hash != -1) {
+        return &entry;
+      }
+    }
+    return nullptr;
+  }
+
   py::object _key;
+  std::vector<Snapshot> _snapshots;
+  FieldNames _fields;
 };
 
 class RANGE_ITERATOR_MATCH : public LeafGuard {
@@ -9590,14 +9659,21 @@ PyObject* torch_c_dynamo_guards_init() {
           [](GuardManager& self,
              py::object value,
              py::object verbose_code_parts,
-             py::object user_stack) -> void {
+             py::object user_stack,
+             std::vector<DICT_KEY_MATCH::Snapshot> snapshots) -> void {
             SKIP_IF_GUARD_ALREADY_PRESENT("DICT_KEY_MATCH");
             self.add_leaf_guard(std::make_shared<DICT_KEY_MATCH>(
                 self.get_root(),
                 std::move(value),
                 std::move(verbose_code_parts),
-                std::move(user_stack)));
-          })
+                std::move(user_stack),
+                std::move(snapshots)));
+          },
+          py::arg("key"),
+          py::arg("verbose_code_parts"),
+          py::arg("user_stack"),
+          py::arg("snapshots") = py::tuple(),
+          py::pos_only())
       .def(
           "add_length_check_guard",
           [](GuardManager& self,

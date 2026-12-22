@@ -250,6 +250,7 @@ _SHAPE_BEARING_GUARD_TYPES = frozenset(
         "COW_TENSOR_MATCH",
         "DICT_CONTAINS",
         "DICT_KEYS_MATCH",
+        "DICT_KEY_MATCH",
         "DICT_NOT_CONTAINS",
         "DUPLICATE_INPUT",
         "EMPTY_NN_MODULE_HOOKS_DICT",

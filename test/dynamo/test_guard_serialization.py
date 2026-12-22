@@ -5089,6 +5089,29 @@ class TestGuardSerialization(TestGuardSerializationBase):
             ref, loaded, {"mp": types.MappingProxyType({"a": torch.randn(3, 2)})}, False
         )
 
+    @parametrize("guard", ["DICT_KEY_MATCH", "DICT_KEYS_MATCH"])
+    def test_frozenset_dict_key(self, guard):
+        def fn(d):
+            (key,), x = next(iter(d.items()))
+            return x + next(iter(key))
+
+        # A nonliteral key makes Dynamo track each key by position.
+        marker = object()
+
+        def mapping(items):
+            d = {(frozenset(items),): torch.ones(1)}
+            if guard == "DICT_KEY_MATCH":
+                d[marker] = None
+            return d
+
+        # Rebuilding a frozenset from its iteration order can reverse it.
+        first, second = [-3, 5], [5, -3]
+        self.assertNotEqual(tuple(frozenset(first)), tuple(frozenset(second)))
+        ref, loaded = self._test_serialization(guard, fn, mapping(first))
+        self._test_check_fn(ref, loaded, {"d": mapping(first)}, True)
+        self._test_check_fn(ref, loaded, {"d": mapping(second)}, False)
+        self._test_check_fn(ref, loaded, {"d": mapping([-3, 5.0])}, False)
+
     def test_dict_keys_match(self):
         def fn(x):
             ret = 1
