@@ -893,10 +893,18 @@ class _PyObjectDispatcher(Generic[_P, _T]):
     # After we have computed a DispatchKey to dispatch on, we query the C++
     # Dispatcher for the kernel to be dispatched on. If the kernel is a Python
     # kernel, then we directly pass the PyObject args to the Python kernel.
-    # if the kernel is a C++ kernel, then we perform a C++ Dispatcher redispatch
-    # (which ends up doing the expensive at::Tensor copies).
+    # If the kernel is a C++ kernel, then we convert the args to IValues and
+    # call it through the C++ Dispatcher (redispatchBoxed with the computed key
+    # set, which still does the expensive at::Tensor copies). A top-level call
+    # whose key set has the Python key goes to its __torch_dispatch__ handlers
+    # directly. A redispatch (OpOverload.redispatch), including one with the
+    # Python key, and a few other cases instead go back through the Python
+    # binding OpOverload._handle.redispatch_boxed (TODO(#187974)).
     dispatch: Callable[_P, _T]
     redispatch: Callable[Concatenate[DispatchKeySet, _P], _T]
+    # redispatch(keyset & _after_autograd_keyset, ...) under
+    # _AutoDispatchBelowAutograd, for an Autograd kernel's redispatch.
+    redispatch_below_autograd: Callable[Concatenate[DispatchKeySet, _P], _T]
 
 
 class _OpOverloadCall(property):
@@ -1009,12 +1017,14 @@ class OpOverload(OperatorBase, Generic[_P, _T]):
     def __repr__(self):
         return f"<OpOverload(op='{self._namespace}.{self._opname}', overload='{self._overloadname}')>"
 
+    # Use positional-only argument to avoid naming collision with aten ops arguments
+    # that are named "self". This way, all the aten ops can be called by kwargs.
     if TYPE_CHECKING:
 
         def __call__(self, /, *args: _P.args, **kwargs: _P.kwargs) -> _T: ...
     else:
         # Resolve the current dispatch target without a Python forwarding frame.
-        # PyObject dispatch handles the one-shot __torch_function__ skip in C++.
+        # CustomOpDef.__call__ calls _op directly, so this must stay just _op.
         __call__ = _OpOverloadCall(
             operator.attrgetter("_op"),
             doc="Call the operator through its current dispatch target.",
@@ -1084,13 +1094,6 @@ class OpOverload(OperatorBase, Generic[_P, _T]):
     def _is_pyobj_dispatcher_enabled(self) -> bool:
         return self._pyobj_dispatcher is not None
 
-    def _can_enable_pyobj_dispatch(self) -> bool:
-        # TODO(#187974): Support non-Tensor returns by normalizing Python kernel
-        # returns against the operator schema in the PyObject fast path.
-        return all(
-            isinstance(ret.type, torch.TensorType) for ret in self._schema.returns
-        )
-
     def _enable_pyobj_dispatch(self, enabled: bool = True) -> None:
         if self._is_pyobj_dispatcher_enabled() == enabled:
             return
@@ -1098,14 +1101,17 @@ class OpOverload(OperatorBase, Generic[_P, _T]):
             self._pyobj_dispatcher = None
             self._op = self._cpp_dispatch_handle
             return
-        if not self._can_enable_pyobj_dispatch():
-            return
-        dispatch, redispatch = torch._C._dispatch_make_pyobj_dispatch_fns(
-            self._handle,
-            self._cpp_dispatch_handle,
-            self._handle.redispatch_boxed,
+        dispatch, redispatch, redispatch_below_autograd = (
+            torch._C._dispatch_make_pyobj_dispatch_fns(
+                self._handle,
+                self._cpp_dispatch_handle,
+                self._handle.redispatch_boxed,
+                self,
+            )
         )
-        self._pyobj_dispatcher = _PyObjectDispatcher(dispatch, redispatch)
+        self._pyobj_dispatcher = _PyObjectDispatcher(
+            dispatch, redispatch, redispatch_below_autograd
+        )
         self._op = dispatch
 
     # This implements the pre-computation logic for the Python dispatcher.
