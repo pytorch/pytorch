@@ -837,6 +837,38 @@ class TestFxGraphCache(TestCase):
         self.assertEqual(counters["inductor"]["fxgraph_cache_miss"], 1)
         self.assertEqual(counters["inductor"]["fxgraph_cache_hit"], 1)
 
+    @config.patch({"fx_graph_cache": True, "fx_graph_remote_cache": False})
+    @parametrize("aot_cache", [False, True])
+    def test_cache_guard_different_dynamic_ranges(self, aot_cache):
+        def f(x):
+            return x * 10
+
+        with fresh_cache(), functorch_config.patch(enable_autograd_cache=aot_cache):
+            # Both ranges are strict, so strict_constraint_symbols is identical.
+            # Widening the range must miss even at the same example size.
+            for size, upper, hit in ((5, 10, 0), (5, 20, 0), (7, 20, 1)):
+                torch._dynamo.reset()
+                counters.clear()
+                x = torch.rand(size, 10)
+                torch._dynamo.mark_dynamic(x, 0, min=3, max=upper)
+                compiled = torch.compile(f, fullgraph=True)
+                self.assertEqual(compiled(x), f(x))
+
+                fx = counters["inductor"]
+                self.assertEqual(fx["fxgraph_cache_bypass"], 0)
+                self.assertEqual(fx["fxgraph_cache_miss"], 1 - hit)
+                self.assertEqual(fx["fxgraph_cache_hit"], hit)
+                if aot_cache:
+                    aot = counters["aot_autograd"]
+                    self.assertEqual(aot["autograd_cache_bypass"], 0)
+                    self.assertEqual(aot["autograd_cache_miss"], 1 - hit)
+                    self.assertEqual(aot["autograd_cache_saved"], 1 - hit)
+                    self.assertEqual(aot["autograd_cache_hit"], hit)
+
+                with torch.compiler.set_stance("fail_on_recompile"):
+                    endpoint = torch.rand(upper, 10)
+                    self.assertEqual(compiled(endpoint), f(endpoint))
+
     def test_lookup_graph_preserves_positional_evaluate_guards(self) -> None:
         shape_env = mock.Mock()
         evaluate_guards = mock.Mock()
@@ -5599,6 +5631,36 @@ class TestAutotuneCache(TestCase):
         artifacts = cast(tuple[bytes, CacheInfo], artifacts)
         _, cache_info = artifacts
         self.assertEqual(cache_info.autotune_artifacts, [expected_artifact_key])
+
+    def test_unpickled_autotune_cache_saves_to_local_cache_dir(self):
+        from torch._inductor.runtime.autotune_cache import AutotuneCache
+
+        class ConfigStub:
+            kwargs = {"XBLOCK": 128}
+            num_warps = 4
+            num_stages = 1
+
+        inductor_meta = {
+            "autotune_local_cache": True,
+            "autotune_remote_cache": False,
+            "is_fbcode": False,
+        }
+        # Pickled on a host whose cache dir does not exist on this one.
+        with tempfile.TemporaryDirectory() as other_cache_dir:
+            autotune_cache = AutotuneCache.create(
+                inductor_meta,
+                os.path.join(other_cache_dir, "aa", "kernel.py"),
+                "configs_hash",
+            )
+            payload = pickle.dumps(autotune_cache)
+
+        autotune_cache = pickle.loads(payload)
+        autotune_cache.save(ConfigStub(), time_taken_ns=1_000_000)
+
+        _, local_key = autotune_cache.local_cache
+        self.assertEqual(os.path.dirname(local_key), os.path.join(cache_dir(), "aa"))
+        self.assertTrue(os.path.isfile(local_key))
+        self.assertFalse(os.path.exists(other_cache_dir))
 
     @config.patch({"bundled_autotune_remote_cache": True})
     def test_autotune_cache_bundler_is_compile_context_scoped(self):
