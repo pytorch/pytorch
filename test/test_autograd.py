@@ -10726,6 +10726,31 @@ Done""",
         # Reading the saved tensor outside of backward is not affected.
         self.assertFalse(Square.apply(x).grad_fn.saved_tensors[0].requires_grad)
 
+    def test_custom_function_double_backward_through_saved_view(self):
+        class Square(Function):
+            @staticmethod
+            def forward(ctx, x):
+                ctx.save_for_backward(x.t(), x[:])
+                return x**2
+
+            @staticmethod
+            def backward(ctx, grad_output):
+                x_t, x_view = ctx.saved_tensors
+                return grad_output * (x_t.t() + x_view)
+
+        x = torch.randn(2, 3, dtype=torch.double, requires_grad=True)
+        # With hooks, the saved views are unpacked as leaves that require grad.
+        for hooks in (contextlib.nullcontext, torch.autograd.graph.save_on_cpu):
+            for inp in (x, x.clone()):
+                with hooks():
+                    out = Square.apply(inp)
+                (gx,) = torch.autograd.grad(out.sum(), x, create_graph=True)
+                self.assertEqual(gx, 2 * x)
+                with self.assertRaisesRegex(
+                    RuntimeError, "SquareBackward: cannot differentiate through backward"
+                ):
+                    torch.autograd.grad(gx.sum(), x)
+
     def test_custom_function_double_backward_saved_intermediate_allowed(self):
         class Fn(Function):
             @staticmethod
@@ -10748,6 +10773,26 @@ Done""",
         x = torch.tensor([1.0, -1.0, 2.0], dtype=torch.double, requires_grad=True)
         self.assertTrue(gradcheck(Fn.apply, x))
         self.assertTrue(gradgradcheck(Fn.apply, x))
+
+    def test_custom_function_saved_intermediate_keeps_subclass(self):
+        class SubTensor(torch.Tensor):
+            pass
+
+        class Double(Function):
+            @staticmethod
+            def forward(ctx, x):
+                ctx.save_for_backward(torch.full_like(x, 2).as_subclass(SubTensor))
+                return 2 * x
+
+            @staticmethod
+            def backward(ctx, grad_output):
+                (two,) = ctx.saved_tensors
+                self.assertIs(type(two), SubTensor)
+                return grad_output * two
+
+        x = torch.randn(3, requires_grad=True)
+        for create_graph in (False, True):
+            torch.autograd.grad(Double.apply(x).sum(), x, create_graph=create_graph)
 
     def test_custom_function_saved_constant_forward_over_reverse(self):
         class Mul(Function):

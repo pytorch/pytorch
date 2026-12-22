@@ -119,9 +119,13 @@ the autograd engine.
   features like activation checkpointing and offloading that rely on
   {class}`torch.autograd.graph.saved_tensors_hooks`.
 
-  If tensors that are neither inputs nor outputs are saved for backward your
-  {class}`~Function` does not support double backward through them: an attempt to do
-  so raises an error (see step 3).
+  If tensors that are neither inputs nor outputs are saved for backward, autograd does
+  not know how they depend on the inputs, and double backward through them raises an
+  error. The exceptions are {mod}`torch.func` transforms and compiled autograd, where
+  their contribution is silently ignored. If such a tensor does not depend on the
+  inputs, call ``.detach()`` on it in {meth}`~Function.backward`. If your
+  {class}`~Function` does not support double backward at all, declare it as described
+  in step 3.
 - {meth}`~torch.autograd.function.FunctionCtx.mark_dirty` must be used to
   mark any input that is modified inplace by the forward function.
 - {meth}`~torch.autograd.function.FunctionCtx.mark_non_differentiable` must
