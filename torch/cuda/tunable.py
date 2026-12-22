@@ -690,9 +690,9 @@ def _create_matrices(
 
         if randn:
             matA = torch.randn(rowsA, lda, dtype=dtypeA, device=deviceid)
-            matB = torch.randn(rowsB, ldb, dtype=dtypeA, device=deviceid)
+            matB = torch.randn(rowsB, ldb, dtype=dtypeB, device=deviceid)
         else:
-            matA = torch.full((rowsA, lda), fillA, dtype=dtypeB, device=deviceid)
+            matA = torch.full((rowsA, lda), fillA, dtype=dtypeA, device=deviceid)
             matB = torch.full((rowsB, ldb), fillB, dtype=dtypeB, device=deviceid)
 
         subA = matA[:k, :m].t() if transA else matA[:m, :k]
@@ -880,7 +880,15 @@ def _parse_rocm_scaled_gemm_options(
         else _get_dtype_from_string(tokens[11], dtype_dict, "bias_dtype")
     )
     return _ScaledGemmOptions(
-        dtypeA, dtypeB, dtypeC, tokens[9] == "1", bias_dtype, False
+        # cublasCommonArgs represents a row-major result as B.T @ A.T, so
+        # its A and B operands (AT and BT in the op signature) are the second
+        # and first scaled_mm inputs.
+        dtypeA=dtypeB,
+        dtypeB=dtypeA,
+        dtypeC=dtypeC,
+        rowwise=tokens[9] == "1",
+        bias_dtype=bias_dtype,
+        use_fast_accum=False,
     )
 
 

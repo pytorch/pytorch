@@ -484,6 +484,80 @@ class TestLinalg(TestCase):
         self.assertEqual(options.dtypeA, torch.float8_e4m3fn)
         self.assertEqual(options.dtypeB, torch.float8_e5m2)
 
+    def test_parse_rocm_scaled_gemm_options_preserves_input_dtype_order(self):
+        tokens = [
+            "tn",
+            "16",
+            "32",
+            "64",
+            "ld",
+            "64",
+            "64",
+            "16",
+            "rw",
+            "0",
+            "bias",
+            "None",
+        ]
+        dtype_dict = {
+            "BFloat16": torch.bfloat16,
+            "Float": torch.float32,
+            "Float8_e4m3fn": torch.float8_e4m3fn,
+            "Float8_e5m2": torch.float8_e5m2,
+            "Float8_e4m3fnuz": torch.float8_e4m3fnuz,
+            "Float8_e5m2fnuz": torch.float8_e5m2fnuz,
+        }
+
+        for blas_a_dtype, blas_b_dtype in (
+            (torch.float8_e5m2, torch.float8_e4m3fn),
+            (torch.float8_e4m3fn, torch.float8_e5m2),
+            (torch.float8_e5m2fnuz, torch.float8_e4m3fnuz),
+            (torch.float8_e4m3fnuz, torch.float8_e5m2fnuz),
+        ):
+            options = torch.cuda.tunable._parse_rocm_scaled_gemm_options(
+                tokens, dtype_dict, blas_a_dtype, blas_b_dtype, torch.bfloat16
+            )
+            self.assertEqual(options.dtypeA, blas_b_dtype)
+            self.assertEqual(options.dtypeB, blas_a_dtype)
+            self.assertEqual(options.dtypeC, torch.bfloat16)
+
+    def test_create_matrices_submatrix_preserves_mixed_dtypes(self):
+        matA, matB = torch.cuda.tunable._create_matrices(
+            m=16,
+            n=32,
+            k=64,
+            lda=128,
+            ldb=128,
+            ldc=32,
+            transA=False,
+            transB=True,
+            dtypeA=torch.float8_e5m2,
+            deviceid="cpu",
+            dtypeB=torch.float8_e4m3fn,
+            randn=False,
+            subMatrix=True,
+        )
+        self.assertEqual(matA.dtype, torch.float8_e5m2)
+        self.assertEqual(matB.dtype, torch.float8_e4m3fn)
+
+        matA_r, matB_r = torch.cuda.tunable._create_matrices(
+            m=16,
+            n=32,
+            k=64,
+            lda=128,
+            ldb=128,
+            ldc=32,
+            transA=False,
+            transB=True,
+            dtypeA=torch.float32,
+            deviceid="cpu",
+            dtypeB=torch.float16,
+            randn=True,
+            subMatrix=True,
+        )
+        self.assertEqual(matA_r.dtype, torch.float32)
+        self.assertEqual(matB_r.dtype, torch.float16)
+
     def test_vector_norm_decom_unbacked_checks(self):
         from torch._refs.linalg import _check_vector_norm_args
 
@@ -9852,6 +9926,47 @@ class TestLinalgCudaOnly(_TestLinalgMixin, TestCase):
             ok = self._compare_untuned_tuned_entries()
             self.assertTrue(ok)
 
+    @unittest.skipIf(not PLATFORM_SUPPORTS_FP8, f8_msg)
+    @parametrize(
+        "dtype_a,dtype_b",
+        [
+            subtest((e4m3_type, e5m2_type), name="e4m3_e5m2"),
+            subtest((e5m2_type, e4m3_type), name="e5m2_e4m3"),
+        ],
+    )
+    def test_scaled_gemm_mixed_fp8_offline_tunableop(self, device, dtype_a, dtype_b):
+        import os
+
+        with self._tunableop_ctx():
+            torch.cuda.tunable.set_rotating_buffer_size(0)
+            torch.cuda.tunable.tuning_enable(False)
+            torch.cuda.tunable.record_untuned_enable(True)
+
+            m, n, k = 32, 64, 64
+            matA = torch.full((m, k), 0.25, dtype=dtype_a, device=device)
+            matB = torch.full((n, k), 0.75, dtype=dtype_b, device=device).t()
+            scaleA = torch.tensor(0.8, device=device)
+            scaleB = torch.tensor(0.9, device=device)
+
+            torch._scaled_mm(
+                matA, matB, scale_a=scaleA, scale_b=scaleB, out_dtype=torch.bfloat16
+            )
+
+            untuned_filename = get_tunableop_untuned_filename()
+
+            torch.cuda.tunable.tuning_enable(True)
+            torch.cuda.tunable.record_untuned_enable(False)
+            torch.cuda.tunable.set_max_tuning_duration(1)
+            torch.cuda.tunable.set_max_tuning_iterations(1)
+
+            ref_results = len(torch.cuda.tunable.get_results())
+            torch.cuda.tunable.tune_gemm_in_file(untuned_filename)
+            new_results = len(torch.cuda.tunable.get_results())
+
+            self.assertEqual(new_results - ref_results, 1)
+            self.assertTrue(os.path.exists(torch.cuda.tunable.get_filename()))
+            self.assertTrue(self._compare_untuned_tuned_entries())
+
     @unittest.skipIf(not TEST_MULTIGPU, "Requires at least 2 GPUs")
     @dtypes(torch.float)
     def test_matmul_offline_mgpu_tunableop(self, device, dtype):
@@ -10637,6 +10752,92 @@ class TestLinalgCudaOnly(_TestLinalgMixin, TestCase):
             else:
                 count = 6
             self.assertEqual((total_num_results - ref_num_results), count)
+
+    @unittest.skipIf(not PLATFORM_SUPPORTS_FP8, f8_msg)
+    @parametrize(
+        "dtype_a,dtype_b",
+        [
+            subtest((e4m3_type, e5m2_type), name="e4m3_e5m2"),
+            subtest((e5m2_type, e4m3_type), name="e5m2_e4m3"),
+        ],
+    )
+    @parametrize("out_row_major", [True, False])
+    def test_scaled_gemm_mixed_fp8_tunableop(
+        self, device, dtype_a, dtype_b, out_row_major
+    ):
+        torch.manual_seed(0)
+        m, n, k = 32, 64, 64
+        matA = torch.randn((m, k), dtype=torch.bfloat16, device=device).to(dtype_a)
+        matB = torch.randn((n, k), dtype=torch.bfloat16, device=device).to(dtype_b).t()
+        scaleA = torch.tensor(0.8, device=device)
+        scaleB = torch.tensor(0.9, device=device)
+
+        def run_scaled_mm():
+            if out_row_major:
+                return torch._scaled_mm(
+                    matA,
+                    matB,
+                    scale_a=scaleA,
+                    scale_b=scaleB,
+                    out_dtype=torch.bfloat16,
+                )
+            out = torch.empty((n, m), dtype=torch.bfloat16, device=device).t()
+            return torch._scaled_mm(
+                matA,
+                matB,
+                scale_a=scaleA,
+                scale_b=scaleB,
+                out_dtype=torch.bfloat16,
+                out=out,
+            )
+
+        torch.cuda.tunable.enable(False)
+        ref = run_scaled_mm()
+
+        fp8_type_names = {
+            torch.float8_e4m3fn: "Float8_e4m3fn",
+            torch.float8_e5m2: "Float8_e5m2",
+            torch.float8_e4m3fnuz: "Float8_e4m3fnuz",
+            torch.float8_e5m2fnuz: "Float8_e5m2fnuz",
+        }
+
+        with self._tunableop_ctx():
+            torch.cuda.tunable.set_rotating_buffer_size(0)
+            torch.cuda.tunable.set_max_tuning_duration(1)
+            torch.cuda.tunable.set_max_tuning_iterations(1)
+
+            out_tuned = run_scaled_mm()
+            results = torch.cuda.tunable.get_results()
+            self.assertEqual(len(results), 1)
+            # Row-major out computes B^T @ A^T in BLAS frame (swapping A/B);
+            # column-major out keeps matA/matB unswapped.
+            blas_a_dtype, blas_b_dtype = (
+                (dtype_b, dtype_a) if out_row_major else (dtype_a, dtype_b)
+            )
+            if TEST_WITH_ROCM:
+                expected_op = (
+                    f"ScaledGemmTunableOp_{fp8_type_names[blas_a_dtype]}"
+                    f"_{fp8_type_names[blas_b_dtype]}_BFloat16_TN"
+                )
+                self.assertEqual(results[0][0], expected_op)
+            else:
+                expected_dtypes = (
+                    f"_a_{fp8_type_names[blas_a_dtype]}"
+                    f"_b_{fp8_type_names[blas_b_dtype]}_"
+                )
+                self.assertIn(expected_dtypes, results[0][1])
+            self.assertEqual(out_tuned, ref, atol=1e-2, rtol=2e-2)
+
+            # Reload from the written tuning file and verify cached replay too.
+            filename = torch.cuda.tunable.get_filename()
+            torch.cuda.tunable._clear_all()
+            torch.cuda.tunable.tuning_enable(False)
+            self.assertTrue(torch.cuda.tunable.read_file(filename))
+            reloaded = torch.cuda.tunable.get_results()
+            self.assertEqual(len(reloaded), 1)
+            self.assertEqual(reloaded[0][:3], results[0][:3])
+            out_cached = run_scaled_mm()
+            self.assertEqual(out_cached, ref, atol=1e-2, rtol=2e-2)
 
     @unittest.skipUnless(
         BF16X9_SUPPORTED, "requires CUDA 12.9+ and compute capability 10.0 or 10.3"

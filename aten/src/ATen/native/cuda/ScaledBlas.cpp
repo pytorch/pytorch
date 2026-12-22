@@ -394,7 +394,6 @@ std::pair<ScalingType, ScalingType> get_joint_scaling(
 bool
 _tunable_scaled_gemm(
           cublasCommonArgs& args,
-          const Tensor& mat1, const Tensor& mat2,
           const Tensor& scale_a, const Tensor& scale_b,
           const ScalingType scaling_choice_a, const ScalingType scaling_choice_b,
           const std::optional<Tensor>& bias,
@@ -406,56 +405,56 @@ _tunable_scaled_gemm(
 #ifdef USE_ROCM
   (void)alpha;
 #define TUNABLE_DISPATCH(BLASOP_A, BLASOP_B)                            \
-      if (mat1.scalar_type() == ScalarType::Float8_e4m3fnuz) {        \
-        if (mat2.scalar_type() == ScalarType::Float8_e4m3fnuz) {      \
+      if (params.a_dtype == ScalarType::Float8_e4m3fnuz) {            \
+        if (params.b_dtype == ScalarType::Float8_e4m3fnuz) {          \
           static at::cuda::tunable::ScaledGemmTunableOp<              \
               at::Float8_e4m3fnuz, at::Float8_e4m3fnuz, scalar_t,     \
               BLASOP_A, BLASOP_B> scaledgemm{};                       \
           dispatched = scaledgemm(&params) == at::cuda::tunable::OK;                              \
         }                                                             \
-        else if (mat2.scalar_type() == ScalarType::Float8_e5m2fnuz) { \
+        else if (params.b_dtype == ScalarType::Float8_e5m2fnuz) {     \
           static at::cuda::tunable::ScaledGemmTunableOp<              \
               at::Float8_e4m3fnuz, at::Float8_e5m2fnuz, scalar_t,     \
               BLASOP_A, BLASOP_B> scaledgemm{};                       \
           dispatched = scaledgemm(&params) == at::cuda::tunable::OK;                              \
         }                                                             \
       }                                                               \
-      else if (mat1.scalar_type() == ScalarType::Float8_e5m2fnuz) {   \
-        if (mat2.scalar_type() == ScalarType::Float8_e4m3fnuz) {      \
+      else if (params.a_dtype == ScalarType::Float8_e5m2fnuz) {       \
+        if (params.b_dtype == ScalarType::Float8_e4m3fnuz) {          \
           static at::cuda::tunable::ScaledGemmTunableOp<              \
               at::Float8_e5m2fnuz, at::Float8_e4m3fnuz, scalar_t,     \
               BLASOP_A, BLASOP_B> scaledgemm{};                       \
           dispatched = scaledgemm(&params) == at::cuda::tunable::OK;                              \
         }                                                             \
-        else if (mat2.scalar_type() == ScalarType::Float8_e5m2fnuz) { \
+        else if (params.b_dtype == ScalarType::Float8_e5m2fnuz) {     \
           static at::cuda::tunable::ScaledGemmTunableOp<              \
               at::Float8_e5m2fnuz, at::Float8_e5m2fnuz, scalar_t,     \
               BLASOP_A, BLASOP_B> scaledgemm{};                       \
           dispatched = scaledgemm(&params) == at::cuda::tunable::OK;                              \
         }                                                             \
       }                                                               \
-      else if (mat1.scalar_type() == ScalarType::Float8_e4m3fn) {     \
-        if (mat2.scalar_type() == ScalarType::Float8_e4m3fn) {        \
+      else if (params.a_dtype == ScalarType::Float8_e4m3fn) {         \
+        if (params.b_dtype == ScalarType::Float8_e4m3fn) {            \
           static at::cuda::tunable::ScaledGemmTunableOp<              \
               at::Float8_e4m3fn, at::Float8_e4m3fn, scalar_t,         \
               BLASOP_A, BLASOP_B> scaledgemm{};                       \
           dispatched = scaledgemm(&params) == at::cuda::tunable::OK;                              \
         }                                                             \
-        else if (mat2.scalar_type() == ScalarType::Float8_e5m2) {     \
+        else if (params.b_dtype == ScalarType::Float8_e5m2) {         \
           static at::cuda::tunable::ScaledGemmTunableOp<              \
               at::Float8_e4m3fn, at::Float8_e5m2, scalar_t,           \
               BLASOP_A, BLASOP_B> scaledgemm{};                       \
           dispatched = scaledgemm(&params) == at::cuda::tunable::OK;                              \
         }                                                             \
       }                                                               \
-      else if (mat1.scalar_type() == ScalarType::Float8_e5m2) {       \
-        if (mat2.scalar_type() == ScalarType::Float8_e4m3fn) {        \
+      else if (params.a_dtype == ScalarType::Float8_e5m2) {           \
+        if (params.b_dtype == ScalarType::Float8_e4m3fn) {            \
           static at::cuda::tunable::ScaledGemmTunableOp<              \
               at::Float8_e5m2, at::Float8_e4m3fn, scalar_t,           \
               BLASOP_A, BLASOP_B> scaledgemm{};                       \
           dispatched = scaledgemm(&params) == at::cuda::tunable::OK;                              \
         }                                                             \
-        else if (mat2.scalar_type() == ScalarType::Float8_e5m2) {     \
+        else if (params.b_dtype == ScalarType::Float8_e5m2) {         \
           static at::cuda::tunable::ScaledGemmTunableOp<              \
               at::Float8_e5m2, at::Float8_e5m2, scalar_t,             \
               BLASOP_A, BLASOP_B> scaledgemm{};                       \
@@ -631,7 +630,6 @@ _scaled_gemm(
       // fallback in launchGemmAndBiasCublasLt.
       if (_tunable_scaled_gemm(
               args,
-              mat1, mat2,
               scale_a, scale_b,
               scaling_choice_a, scaling_choice_b,
               bias,
