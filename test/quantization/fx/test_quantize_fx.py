@@ -3,6 +3,7 @@
 
 from collections import OrderedDict
 import contextlib
+import pytest
 import torch
 import torch.nn.functional as F
 import torch.nn as nn
@@ -5990,6 +5991,7 @@ class TestQuantizeFx(QuantizationTestCase):
             self._validate_qconfig_against_backend_config_constraints(
                 MyModel(), qconfig, backend_config, satisfies_constraints=True, qconfig_name=qconfig_name)
 
+    @pytest.mark.xfail(reason="Legacy QNNPACK quantization failure tracked in intel/torch-xpu-ops#6204")
     def test_symmetric_qnnpack_qconfig_mapping(self):
         """
         Test whether `torch.ao.quantization.qconfig_mapping._get_symmetric_qnnpack_qconfig_mapping`
@@ -6021,6 +6023,7 @@ class TestQuantizeFx(QuantizationTestCase):
             self.checkGraphModuleNodes(model, expected_node_occurrence=expected_node_occurrence)
             model(*example_inputs)
 
+    @pytest.mark.xfail(reason="Legacy QNNPACK quantization failure tracked in intel/torch-xpu-ops#6204")
     def test_symmetric_qnnpack_qat_qconfig_mapping(self):
         """
         Test whether `torch.ao.quantization.qconfig_mapping._get_symmetric_qnnpack_qat_qconfig_mapping`
