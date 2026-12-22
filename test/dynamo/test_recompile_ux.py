@@ -1036,7 +1036,7 @@ class RecompileUxTests(torch._dynamo.test_case.TestCase):
 
         self.assertEqual(len(reasons), 1)
         self.assertIn(
-            "Dynamo traced `dtype` as the NumPy dtype `dtype('float32')`",
+            "Dynamo traced `dtype` as the NumPy dtype `Float32DType`",
             reasons[0],
         )
         self.assertIn(
@@ -1332,18 +1332,10 @@ class RecompileUxTests(torch._dynamo.test_case.TestCase):
         from unittest import mock
 
         from torch._dynamo.source import LocalSource
+        from torch._dynamo.variables import builder as builder_module
         from torch._dynamo.variables.builder import VariableBuilder
         from torch._dynamo.variables.constant import ConstantVariable
         from torch._dynamo.variables.lazy import LazyConstantVariable
-
-        formatted = []
-
-        class SourceName(str):
-            __slots__ = ()
-
-            def __format__(self, spec):
-                formatted.append(spec)
-                return super().__format__(spec)
 
         source = LocalSource("hint_value")
         builder = object.__new__(VariableBuilder)
@@ -1351,11 +1343,10 @@ class RecompileUxTests(torch._dynamo.test_case.TestCase):
         builder.allow_lazy_constant = True
         with (
             mock.patch.object(
-                LocalSource,
-                "name",
-                new_callable=mock.PropertyMock,
-                return_value=SourceName(source.name),
-            ),
+                builder_module,
+                "strip_local_scope",
+                wraps=builder_module.strip_local_scope,
+            ) as strip_local_scope,
             mock.patch.object(builder, "install_guards") as install_guards,
         ):
             lazy = builder.wrap_literal(value)
@@ -1363,7 +1354,7 @@ class RecompileUxTests(torch._dynamo.test_case.TestCase):
             self.assertFalse(lazy.is_realized())
             self.assertEqual(lazy.original_value(), value)
             self.assertIs(lazy.original_source(), source)
-            self.assertEqual(formatted, [])
+            self.assertEqual(strip_local_scope.call_count, 0)
             install_guards.assert_not_called()
 
             builder.allow_lazy_constant = False
@@ -1373,11 +1364,11 @@ class RecompileUxTests(torch._dynamo.test_case.TestCase):
             )
             self.assertEqual(constant.as_python_constant(), value)
             self.assertIs(constant.source, source)
-            self.assertTrue(formatted)
+            self.assertGreater(strip_local_scope.call_count, 0)
             install_guards.assert_called_once()
-            self.assertIn(
-                "Dynamo specialized", install_guards.call_args.kwargs["recompile_hint"]
-            )
+            hint = install_guards.call_args.kwargs["recompile_hint"]
+            self.assertIn("Dynamo specialized", hint)
+            self.assertIn("`hint_value`", hint)
 
     @parametrize("kind", ["bytes", "bytearray", "size", "module_tuple", "str"])
     @torch._dynamo.config.patch(specialize_int=True)

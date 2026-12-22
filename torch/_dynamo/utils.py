@@ -5332,12 +5332,85 @@ def is_tensor_getset_descriptor(name: str) -> bool:
         return False
 
 
+def get_type_name_no_user_code(cls: type) -> str:
+    return type.__dict__["__name__"].__get__(cls, type(cls))
+
+
 def get_type_dict_no_user_code(cls: type) -> Mapping[str, object]:
     return type.__dict__["__dict__"].__get__(cls, type(cls))
 
 
 def get_type_mro_no_user_code(cls: type) -> tuple[type, ...]:
     return type.__dict__["__mro__"].__get__(cls, type(cls))
+
+
+def get_display_name_no_user_code(value: object) -> str:
+    """Return a concise display name without invoking user code."""
+    if isinstance(value, types.ModuleType):
+        return get_module_name_no_user_code(value)
+    if isinstance(value, enum.Enum):
+        return get_enum_name_no_user_code(value)
+    if type(value) in (
+        types.FunctionType,
+        types.BuiltinFunctionType,
+        types.MethodType,
+        types.MethodDescriptorType,
+        types.WrapperDescriptorType,
+        types.ClassMethodDescriptorType,
+        types.MethodWrapperType,
+    ):
+        return get_callable_name_no_user_code(value)
+    if isinstance(value, type):
+        return get_type_name_no_user_code(value)
+    return get_type_name_no_user_code(type(value))
+
+
+def get_module_name_no_user_code(module: types.ModuleType) -> str:
+    """Return a module display name without invoking module hooks."""
+    name = module.__dict__.get("__name__")
+    return name if type(name) is str else get_type_name_no_user_code(type(module))
+
+
+def get_enum_name_no_user_code(value: enum.Enum) -> str:
+    """Return an enum display name without invoking enum hooks."""
+    name = inspect.getattr_static(value, "_name_", None)
+    type_name = get_type_name_no_user_code(type(value))
+    return f"{type_name}.{name}" if type(name) is str else type_name
+
+
+def get_callable_name_no_user_code(value: object) -> str:
+    """Return a callable display name without invoking user code."""
+    if isinstance(value, (types.FunctionType, types.BuiltinFunctionType)):
+        name = getattr(value, "__qualname__", None)
+        module = getattr(value, "__module__", None)
+        if type(name) is str and type(module) is str:
+            return f"{module}.{name}" if module != "builtins" else name
+        return get_type_name_no_user_code(type(value))
+    if isinstance(value, types.MethodType):
+        return (
+            f"{get_callable_name_no_user_code(value.__func__)} "
+            f"bound to {get_display_name_no_user_code(value.__self__)}"
+        )
+    if isinstance(
+        value,
+        (
+            types.MethodDescriptorType,
+            types.WrapperDescriptorType,
+            types.ClassMethodDescriptorType,
+        ),
+    ):
+        name = getattr(value, "__name__", None)
+        owner = getattr(value, "__objclass__", None)
+        if type(name) is str and owner is not None:
+            return f"{get_display_name_no_user_code(owner)}.{name}"
+        return get_type_name_no_user_code(type(value))
+    if isinstance(value, types.MethodWrapperType):
+        name = getattr(value, "__name__", None)
+        receiver = getattr(value, "__self__", None)
+        if type(name) is str and receiver is not None:
+            return f"{get_display_name_no_user_code(receiver)}.{name}"
+        return get_type_name_no_user_code(type(value))
+    return get_type_name_no_user_code(type(value))
 
 
 def iter_mro_static_dicts(cls: type) -> Iterator[tuple[type, Mapping[str, object]]]:
