@@ -255,10 +255,13 @@ class TestTransforms(TestCase):
                 t_ref = weakref.ref(t)
                 del loc
                 _ = t.inv(torch.ones(10))
-                assert t.inv.inv is t
+                if t.inv.inv is not t:
+                    raise AssertionError("Expected t.inv.inv is t")
                 del t
-                assert t_ref() is None
-                assert loc_ref() is None
+                if t_ref() is not None:
+                    raise AssertionError("Expected transform to be freed without cyclic GC")
+                if loc_ref() is not None:
+                    raise AssertionError("Expected parameter tensor to be freed without cyclic GC")
         finally:
             if gc_was_enabled:
                 gc.enable()
@@ -268,12 +271,16 @@ class TestTransforms(TestCase):
         t = AffineTransform(loc, 2.0)
         inv = t.inv
         del t
-        assert torch.allclose(inv(torch.tensor([3.0, 6.0])), torch.tensor([1.0, 2.0]))
+        if not torch.allclose(inv(torch.tensor([3.0, 6.0])), torch.tensor([1.0, 2.0])):
+            raise AssertionError("Inverse transform failed after deleting forward transform")
 
         c = ComposeTransform([AffineTransform(loc, 2.0), ExpTransform()])
         cinv = c.inv
         del c
-        assert torch.allclose(cinv(torch.exp(torch.tensor([3.0, 6.0]))), torch.tensor([1.0, 2.0]))
+        if not torch.allclose(
+            cinv(torch.exp(torch.tensor([3.0, 6.0]))), torch.tensor([1.0, 2.0])
+        ):
+            raise AssertionError("Composed inverse failed after deleting forward transform")
 
     def test_inv_under_compile_eager(self):
         t = AffineTransform(torch.tensor([1.0, 2.0]), 2.0)
@@ -284,7 +291,8 @@ class TestTransforms(TestCase):
         def f(y):
             return t.inv(y)
 
-        assert torch.allclose(f(torch.tensor([3.0, 6.0])), torch.tensor([1.0, 2.0]))
+        if not torch.allclose(f(torch.tensor([3.0, 6.0])), torch.tensor([1.0, 2.0])):
+            raise AssertionError("Compiled transform.inv returned unexpected value")
 
     @parametrize("x", TRANSFORMS_CACHE_INACTIVE)
     @parametrize("y", TRANSFORMS_CACHE_INACTIVE)
