@@ -7,11 +7,12 @@ from torch.fx.experimental.proxy_tensor import make_fx
 from torch.fx.graph_module import GraphModule
 from torch.fx.passes.dialect.common.cse_pass import CSEPass
 from torch.testing._internal.common_utils import (
-    instantiate_parametrized_tests,
     parametrize,
     raise_on_run_directly,
     TestCase,
+    HardwareClassification,
 )
+from torch.testing._internal.common_device_type import instantiate_device_type_tests
 
 
 def FactoryFunctionCall(x, device):
@@ -75,24 +76,20 @@ Test_Cases = [
     MutationTorchTensorCall,
 ]
 Factory_Test_Cases = [FactoryFunctionCall, MutationFactory]
-Devices = ["cpu"]
-if torch.cuda.is_available():
-    Devices.append("cuda")
-if torch.xpu.is_available():
-    Devices.append("xpu")
 
 
-def name_fn(common_pass, f, device):
+def name_fn(common_pass, f):
     """Names parameterized test cases."""
-    return f"{type(common_pass()).__name__}_{f.__name__}_{device}"
+    return f"{type(common_pass()).__name__}_{f.__name__}"
 
 
-@instantiate_parametrized_tests
 class TestCommonPass(TestCase):
+    hw_classification = HardwareClassification.ACCELERATOR
+
     @parametrize(
-        "common_pass,f,device", itertools.product(Passes, Test_Cases, Devices), name_fn
+        "common_pass,f", list(itertools.product(Passes, Test_Cases)), name_fn
     )
-    def test_correctness(self, common_pass, f, device):
+    def test_correctness(self, device, common_pass, f):
         inp = torch.randn(10, device=device)
 
         traced_m = make_fx(f)(inp)
@@ -112,11 +109,11 @@ class TestCommonPass(TestCase):
         self.assertEqual(result, expected)
 
     @parametrize(
-        "common_pass,f,device",
-        itertools.product(Passes, Factory_Test_Cases, Devices),
+        "common_pass,f",
+        list(itertools.product(Passes, Factory_Test_Cases)),
         name_fn,
     )
-    def test_correctness_factory(self, common_pass, f, device):
+    def test_correctness_factory(self, device, common_pass, f):
         inp = torch.randn(10, device=device)
         traced_m = make_fx(f)(inp, device)
         P = common_pass()
@@ -134,6 +131,8 @@ class TestCommonPass(TestCase):
 
         self.assertEqual(result, expected)
 
-
+instantiate_device_type_tests(
+    TestCommonPass, globals(), allow_xpu=True
+)
 if __name__ == "__main__":
     raise_on_run_directly("test/test_fx.py")
