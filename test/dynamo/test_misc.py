@@ -7278,6 +7278,25 @@ not ___dict_contains('cccccccc', G['sys'].modules)""",
         res = opt_fn(x)
         self.assertTrue(same(ref, res))
 
+    @torch._dynamo.config.patch(use_lazy_graph_module=True)
+    def test_captured_graph_not_compiled_until_run(self):
+        generated = []
+
+        def backend(gm, example_inputs):
+            generated.append(exec_with_source.call_count)
+            return gm
+
+        x = torch.randn(4)
+        with mock.patch.object(
+            torch.fx.graph_module,
+            "_exec_with_source",
+            side_effect=torch.fx.graph_module._exec_with_source,
+        ) as exec_with_source:
+            result = torch.compile(lambda x: x.sin() + 1, backend=backend)(x)
+        self.assertEqual(generated, [0])
+        self.assertGreater(exec_with_source.call_count, 0)
+        self.assertEqual(result, x.sin() + 1)
+
     def test_typing_typevar(self):
         def fn(x):
             def sumt(y: torch.Tensor) -> torch.Tensor:
