@@ -1761,11 +1761,16 @@ test_unbacked_parity_smoketest() {
   TEST_REPORTS_DIR=$(pwd)/test/test-reports
   mkdir -p "$TEST_REPORTS_DIR"
 
-  # 1.0% was below a100 timing noise (DistillGPT2/T5Small ~1.2-1.5% slower);
-  # 3.0% still catches real, much larger parity regressions.
-  local THRESHOLD=3.0
+  # On a100, T5Small is a steady ~2.6% slower unbacked (stddev ~0.8), so 3.0%
+  # failed about 1 in 13 a100 jobs on noise alone. 5.0% still catches real,
+  # much larger parity regressions.
+  local THRESHOLD=5.0
   local MAX_RETRIES=3
   local MODELS="MobileBertForMaskedLM|DistilBertForMaskedLM|DistillGPT2|T5Small"
+
+  # Number of runs each model regressed in. Counting per model keeps different
+  # models blipping in different runs from adding up to a confirmed regression.
+  local -A regressed_runs=()
 
   # Issue 6: Write per-run output files for post-failure debugging
   run_comparison() {
@@ -1792,6 +1797,7 @@ test_unbacked_parity_smoketest() {
         # Nit: Use awk instead of bc -l to avoid dependency on bc
         if awk "BEGIN{exit !($diff > $THRESHOLD)}"; then
           regressions+=("$model:+${diff}%")
+          regressed_runs["$model"]=$(( ${regressed_runs["$model"]:-0} + 1 ))
         fi
       fi
     done < "$output_file"
@@ -1806,46 +1812,21 @@ test_unbacked_parity_smoketest() {
   check_failures() {
     local run_num=$1
     local output_file="$TEST_REPORTS_DIR/unbacked_parity_results_run${run_num}.txt"
-    # Issue 2: Check for any model failure — not just paired failures.
-    # Specifically flags when unbacked fails but backed succeeds (regression signal).
+    # A model that fails in either mode has no comparison, so any failure counts.
     # Returns 0 if failures found, 1 if no failures
     local current_model=""
-    local backed_failed=false
-    local unbacked_failed=false
-    local both_failures=()
-    local unbacked_only_failures=()
-
-    # Append a sentinel header so the loop naturally evaluates the last real model
+    local failures=()
     while IFS= read -r line; do
       if [[ "$line" =~ ^---[[:space:]]+([A-Za-z0-9_./-]+)[[:space:]]+--- ]]; then
-        if [[ -n "$current_model" ]]; then
-          if $backed_failed && $unbacked_failed; then
-            both_failures+=("$current_model")
-          elif $unbacked_failed && ! $backed_failed; then
-            unbacked_only_failures+=("$current_model")
-          fi
-        fi
         current_model="${BASH_REMATCH[1]}"
-        backed_failed=false
-        unbacked_failed=false
-      elif [[ "$line" =~ backed.*FAILED|backed.*TIMEOUT|backed.*ERROR ]]; then
-        backed_failed=true
-      elif [[ "$line" =~ unbacked.*FAILED|unbacked.*TIMEOUT|unbacked.*ERROR ]]; then
-        unbacked_failed=true
+      # Anchored on the mode: "unbacked" also contains "backed".
+      elif [[ "$line" =~ ^[[:space:]]+(backed|unbacked)\.\.\.[[:space:]]+(FAILED|TIMEOUT|ERROR) ]]; then
+        failures+=("$current_model:${BASH_REMATCH[1]}:${BASH_REMATCH[2]}")
       fi
-    done < <(cat "$output_file"; echo "--- END ---")
+    done < "$output_file"
 
-    local has_failures=false
-    if [[ ${#both_failures[@]} -gt 0 ]]; then
-      echo "❌ FAILURES DETECTED: Both backed and unbacked failed for: ${both_failures[*]}"
-      has_failures=true
-    fi
-    if [[ ${#unbacked_only_failures[@]} -gt 0 ]]; then
-      echo "❌ FAILURES DETECTED: Unbacked failed (but backed succeeded) for: ${unbacked_only_failures[*]}"
-      has_failures=true
-    fi
-
-    if $has_failures; then
+    if [[ ${#failures[@]} -gt 0 ]]; then
+      echo "❌ FAILURES DETECTED: ${failures[*]}"
       return 0
     fi
     return 1
@@ -1868,7 +1849,6 @@ test_unbacked_parity_smoketest() {
   fi
 
   # Regression detected - retry to confirm
-  local regression_count=1
   for ((retry=2; retry<=MAX_RETRIES; retry++)); do
     echo ""
     echo "=== Retry $retry/$MAX_RETRIES (potential regression detected) ==="
@@ -1880,20 +1860,25 @@ test_unbacked_parity_smoketest() {
       exit 1
     fi
 
-    if check_regressions "$retry"; then
-      ((regression_count++))
+    check_regressions "$retry" || true
+  done
+
+  # Confirm only when the same model regressed in a majority of runs
+  local required=$((MAX_RETRIES / 2 + 1))
+  local model
+  local confirmed=()
+  for model in "${!regressed_runs[@]}"; do
+    if [[ ${regressed_runs["$model"]} -ge $required ]]; then
+      confirmed+=("$model (${regressed_runs["$model"]}/$MAX_RETRIES runs)")
     fi
   done
 
-  # Check if regression was consistent (majority of runs)
-  local required=$((MAX_RETRIES / 2 + 1))
-  if [[ $regression_count -ge $required ]]; then
-    echo ""
-    echo "❌ REGRESSION CONFIRMED: Detected in $regression_count/$MAX_RETRIES runs (threshold: ${THRESHOLD}%)"
+  echo ""
+  if [[ ${#confirmed[@]} -gt 0 ]]; then
+    echo "❌ REGRESSION CONFIRMED: ${confirmed[*]} (threshold: ${THRESHOLD}%)"
     exit 1
   else
-    echo ""
-    echo "✅ PASSED: Regressions were not consistent ($regression_count/$MAX_RETRIES runs, needed $required)"
+    echo "✅ PASSED: No model regressed in $required/$MAX_RETRIES runs"
     exit 0
   fi
 }
