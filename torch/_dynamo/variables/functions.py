@@ -80,7 +80,6 @@ from ..source import (
 )
 from ..utils import (
     check_constant_args,
-    check_unspec_or_constant_args,
     FrameState,
     identity,
     is_function,
@@ -531,6 +530,12 @@ class BaseUserFunctionVariable(VariableTracker):
     def get_function(self) -> types.FunctionType:
         raise NotImplementedError
 
+    def is_compiler_disabled(self) -> bool:
+        raise NotImplementedError
+
+    def is_forbidden(self) -> bool:
+        raise NotImplementedError
+
     def bind_args(
         self,
         parent: "InstructionTranslatorBase",
@@ -703,6 +708,12 @@ class UserFunctionVariable(BaseUserFunctionVariable):
     def get_function(self) -> types.FunctionType:
         return self.fn
 
+    def is_compiler_disabled(self) -> bool:
+        return inspect.getattr_static(self.fn, "_torchdynamo_disable", False)
+
+    def is_forbidden(self) -> bool:
+        return torch._dynamo.trace_rules.is_forbidden(self.fn)
+
     def get_name(self) -> str:
         # A function's __name__ is a writable attribute (e.g. set by
         # functools.wraps) and can differ from its code object's co_name.
@@ -725,23 +736,19 @@ class UserFunctionVariable(BaseUserFunctionVariable):
 
     def should_allow_nested_graph_breaks(self) -> bool:
         trace_rules = torch._dynamo.trace_rules
-        _is_builtin_inline_when_called = trace_rules._is_builtin_inline_when_called
-        BUILTIN_INLINE_WHEN_CALLED = trace_rules.BUILTIN_INLINE_WHEN_CALLED
-        is_ngb_suppressed_module = trace_rules.is_ngb_suppressed_module
-
         filename = self.get_filename()
-        if _is_builtin_inline_when_called(filename, tuple(BUILTIN_INLINE_WHEN_CALLED)):
-            return False
-        if is_ngb_suppressed_module(filename):
-            return False
-        module = self.fn.__module__
-        qualname = self.fn.__qualname__
-        if (
-            type(module) is str
-            and type(qualname) is str
-            and qualname in trace_rules.NGB_SUPPRESS_FUNCTION_NAMES.get(module, ())
+        if trace_rules._is_builtin_inline_when_called(
+            filename, trace_rules.BUILTIN_INLINE_WHEN_CALLED
         ):
             return False
+        if trace_rules.is_ngb_suppressed_module(filename):
+            return False
+        module = self.fn.__module__
+        if type(module) is str:
+            names = trace_rules.NGB_SUPPRESS_FUNCTION_NAMES.get(module)
+            if names is not None:
+                qualname = self.fn.__qualname__
+                return type(qualname) is not str or qualname not in names
         return True
 
     def bind_args(
@@ -1324,6 +1331,10 @@ class TreeMapOnlyFunctionVariable(BaseUserFunctionVariable):
     def python_type(self) -> type:
         return FunctionType
 
+    def is_forbidden(self) -> bool:
+        # Forwards every call to map_fn; it has no function of its own.
+        return False
+
     def _matches_allowed_type(self, node: VariableTracker) -> bool:
         try:
             node_type = node.python_type()
@@ -1358,11 +1369,17 @@ class LocalGeneratorObjectVariable(VariableTracker):
         code: types.CodeType,
         f_globals: dict[str, Any],
         inline_tracer: "InliningGeneratorInstructionTranslator",
+        name: VariableTracker,
+        qualname: VariableTracker,
         **kwargs: Any,
     ) -> None:
         super().__init__(**kwargs)
         self.code = code
         self.f_globals = f_globals
+        # gen_new_with_qualname copies the function's __name__/__qualname__
+        # when the generator is created.
+        self.name = name
+        self.qualname = qualname
         self.inline_tracer = inline_tracer
         self.remaining_items: list[VariableTracker] = []
         self.frame = FrameVariable(inline_tracer)  # noqa: RVT001
@@ -1730,7 +1747,13 @@ class LocalGeneratorObjectVariable(VariableTracker):
         "close": Method(gen_close),
         "throw": Method(gen_throw),
     }
-    tp_getset = {"gi_frame": GetSet(_gen_getframe, readonly_setter)}
+    # The generator is reconstructed as a list iterator, so a write to
+    # __name__/__qualname__ could not be replayed.
+    tp_getset = {
+        "gi_frame": GetSet(_gen_getframe, readonly_setter),
+        "__name__": GetSet(lambda self, tx: self.name, unmodeled_setter),
+        "__qualname__": GetSet(lambda self, tx: self.qualname, unmodeled_setter),
+    }
 
 
 class ContextlibContextManagerLocalGeneratorObjectVariable(
@@ -1797,6 +1820,12 @@ class LocalGeneratorFunctionVariable(BaseUserFunctionVariable):
     def has_self(self) -> bool:
         return self.vt.has_self()
 
+    def is_compiler_disabled(self) -> bool:
+        return self.vt.is_compiler_disabled()
+
+    def is_forbidden(self) -> bool:
+        return self.vt.is_forbidden()
+
     def _build_inline_tracer(
         self,
         tx: "InstructionTranslatorBase",
@@ -1842,12 +1871,18 @@ class LocalGeneratorFunctionVariable(BaseUserFunctionVariable):
         code = self.vt.get_code()
         f_globals = self.vt.get_globals()
 
+        from .object_protocol import generic_getattr
+
+        name = generic_getattr(tx, self.vt, "__name__")
+        qualname = generic_getattr(tx, self.vt, "__qualname__")
         inline_tracer.inline_call_()
         # calling a generator returns a generator object
         return self.generator_cls(
             code,
             f_globals,
             inline_tracer,  # type: ignore[arg-type]
+            name,
+            qualname,
             source=self.source,
         )
 
@@ -1870,6 +1905,22 @@ class FunctionDecoratedByContextlibContextManagerVariable(
             generator_cls=ContextlibContextManagerLocalGeneratorObjectVariable,
             **kwargs,
         )
+
+
+def unimplemented_undecidable_method_receiver(
+    self: VariableTracker, other: VariableTracker, op: str
+) -> Never:
+    # Receiver identity is not decidable at trace time. Returning
+    # NotImplemented would fall back to comparing the method objects by
+    # identity, which is always False for two separate attribute reads, so
+    # break instead of answering wrongly.
+    unimplemented(
+        gb_type="method comparison with undecidable receiver",
+        context=f"{self} {op} {other}",
+        explanation="Dynamo cannot tell at trace time whether the "
+        "two bound methods share a receiver.",
+        hints=[*graph_break_hints.DIFFICULT],
+    )
 
 
 class UserMethodVariable(BaseUserFunctionVariable):  # noqa: RVT001
@@ -1900,6 +1951,12 @@ class UserMethodVariable(BaseUserFunctionVariable):  # noqa: RVT001
     def get_function(self) -> types.FunctionType:
         return self.im_func.get_function()
 
+    def is_compiler_disabled(self) -> bool:
+        return self.im_func.is_compiler_disabled()
+
+    def is_forbidden(self) -> bool:
+        return self.im_func.is_forbidden()
+
     def get_code(self) -> types.CodeType:
         return self.im_func.get_code()
 
@@ -1922,13 +1979,6 @@ class UserMethodVariable(BaseUserFunctionVariable):  # noqa: RVT001
 
     def should_allow_nested_graph_breaks(self) -> bool:
         return self.im_func.should_allow_nested_graph_breaks()
-
-    @property
-    def fn(self) -> types.FunctionType:
-        # Call sites probe `vt.fn` to reach the underlying function (e.g. the
-        # skipped-function message in symbolic_convert); keep that working
-        # without duplicating im_func's state.
-        return self.get_function()
 
     @property
     def is_constant(self) -> bool:
@@ -1971,20 +2021,24 @@ class UserMethodVariable(BaseUserFunctionVariable):  # noqa: RVT001
 
             same_self = vt_identity_compare(self.im_self, other.im_self)
             if same_self is None:
-                # Receiver identity is not decidable at trace time. Returning
-                # NotImplemented here would fall back to comparing the method
-                # objects by identity, which is always False for two separate
-                # attribute reads, so break instead of answering wrongly.
-                unimplemented(
-                    gb_type="method comparison with undecidable receiver",
-                    context=f"{self} {op} {other}",
-                    explanation="Dynamo cannot tell at trace time whether the "
-                    "two bound methods share a receiver.",
-                    hints=[*graph_break_hints.DIFFICULT],
-                )
+                unimplemented_undecidable_method_receiver(self, other, op)
             equal = same_self.as_python_constant()
 
         return variables.ConstantVariable.create(equal if op == "__eq__" else not equal)
+
+    def tp_repr_impl(self, tx: "InstructionTranslatorBase") -> VariableTracker:
+        # method_repr in CPython Objects/classobject.c: the function's
+        # __qualname__ ("?" if it is not a str) and repr(im_self).
+        from .object_protocol import generic_getattr, generic_repr
+
+        qualname = generic_getattr(tx, self.im_func, "__qualname__")
+        name = (
+            qualname.as_python_constant()
+            if issubclass(maybe_get_python_type(qualname), str)
+            else "?"
+        )
+        self_repr = generic_repr(tx, self.im_self).as_python_constant()
+        return VariableTracker.build(tx, f"<bound method {name} of {self_repr}>")
 
     def self_args(self) -> list[VariableTracker]:
         return [self.im_self]
@@ -2029,6 +2083,10 @@ class UserMethodVariable(BaseUserFunctionVariable):  # noqa: RVT001
         # function/method wrapping code paths.
         from ..trace_rules import is_leaf_function, is_nonstrict_trace_callable
         from .builder import SourcelessBuilder
+
+        # A nested function matches none of the special cases below.
+        if isinstance(self.im_func, NestedUserFunctionVariable):
+            return super().call_function(tx, args, kwargs)
 
         func = self.get_function()
 
@@ -2083,6 +2141,16 @@ class UserMethodVariable(BaseUserFunctionVariable):  # noqa: RVT001
             # A function decorated with use_mem_pool: rebuild the context from
             # the decorator's arguments, as for the `with` form.
             args_var = self.im_self.tp_getattro_impl(tx, "_args")
+            no_grow = self.im_self.tp_getattro_impl(tx, "_no_grow")
+            if not (
+                no_grow.is_python_constant() and no_grow.as_python_constant() is False
+            ):
+                unimplemented(
+                    gb_type="torch.cuda.use_mem_pool with no_grow",
+                    context=f"no_grow={no_grow}",
+                    explanation="Dynamo doesn't support torch.cuda.use_mem_pool(no_grow=True).",
+                    hints=["Enter the context outside the compiled region."],
+                )
             use_mem_pool = torch.cuda.use_mem_pool
             ctx = SourcelessBuilder.create_internal_torch_ctx_manager(use_mem_pool)
             return ctx.call_function(tx, args_var.unpack_var_sequence(tx), {})
@@ -2534,6 +2602,25 @@ class NestedUserFunctionVariable(BaseUserFunctionVariable):
     def python_type(self) -> type[types.FunctionType]:
         return types.FunctionType
 
+    def tp_descr_get_impl(
+        self,
+        tx: "InstructionTranslatorBase",
+        obj: VariableTracker | None,
+        owner: VariableTracker,
+    ) -> VariableTracker:
+        # func_descr_get, as in UserFunctionVariable.tp_descr_get_impl.
+        if obj is None:
+            return self
+        return UserMethodVariable(self, obj)
+
+    def is_compiler_disabled(self) -> bool:
+        # Created during tracing, so torch.compiler.disable never marked it.
+        return False
+
+    def is_forbidden(self) -> bool:
+        # Created during tracing, so forbid_in_graph never marked it.
+        return False
+
     def get_function(
         self,
         _converting: set[int] | None = None,
@@ -2579,6 +2666,9 @@ class NestedUserFunctionVariable(BaseUserFunctionVariable):
             cells = []
 
             for cell_var in self.closure.items:  # type: ignore[attr-defined]
+                if tx.output.side_effects.is_deleted_cell(cell_var):
+                    cells.append(types.CellType())
+                    continue
                 # Get the cell contents from side_effects or pre_existing_contents
                 # load_cell will replay the side-effects
                 cell_contents = tx.output.side_effects.load_cell(cell_var)
@@ -3007,28 +3097,19 @@ class SkipFunctionVariable(VariableTracker):
                     preserve_skip_frame_after_inline=True,
                 )
 
-        # importlib functions are frozen builtins that Dynamo cannot trace
-        # into.  They are deterministic for a given package name, so
-        # constant-fold them when all args are constants.
-        if self.value in (importlib.util.find_spec, importlib.metadata.version) and all(
-            a.is_python_constant() for a in args
-        ):
-            fn = cast(Callable[..., Any], self.value)
-            return VariableTracker.build(
-                tx, fn(*(a.as_python_constant() for a in args))
-            )
-
+        # The importlib and re functions Dynamo cannot trace into are
+        # deterministic on constant args, so constant-fold them. constant_fold
+        # raises their errors (an unknown package, a bad pattern) as observed
+        # exceptions.
+        importlib_fns = (importlib.util.find_spec, importlib.metadata.version)
         if (
-            self.value in RE_CONSTANT_FOLD_FNS
+            (self.value in importlib_fns or self.value in RE_CONSTANT_FOLD_FNS)
             and all(a.is_python_constant() for a in args)
             and all(v.is_python_constant() for v in kwargs.values())
         ):
-            fold_fn = cast(Callable[..., Any], self.value)
-            result = fold_fn(
-                *(a.as_python_constant() for a in args),
-                **{k: v.as_python_constant() for k, v in kwargs.items()},
-            )
-            return VariableTracker.build(tx, result)
+            from .builtin import constant_fold
+
+            return constant_fold(cast(Callable[..., Any], self.value), tx, args, kwargs)
 
         def unimplemented_direct_disable_call(api_name: str) -> Never:
             # The registry linter keys off this helper name and records concrete
@@ -3476,6 +3557,14 @@ class WrapperUserFunctionVariable(BaseUserFunctionVariable):
     def get_function(self):
         return getattr(self.wrapper_obj, self.attr_to_trace)
 
+    def is_compiler_disabled(self) -> bool:
+        return inspect.getattr_static(
+            self.get_function(), "_torchdynamo_disable", False
+        )
+
+    def is_forbidden(self) -> bool:
+        return torch._dynamo.trace_rules.is_forbidden(self.get_function())
+
     def call_obj_hasattr(
         self, tx: "InstructionTranslatorBase", name: str
     ) -> ConstantVariable:
@@ -3668,6 +3757,12 @@ class WrapperUserMethodVariable(BaseUserFunctionVariable):
     def get_function(self):
         return self.fn.get_function()
 
+    def is_compiler_disabled(self) -> bool:
+        return self.fn.is_compiler_disabled()
+
+    def is_forbidden(self) -> bool:
+        return self.fn.is_forbidden()
+
     def lookup_instance_dict(
         self, tx: "InstructionTranslatorBase", name: str
     ) -> "VariableTracker | None":
@@ -3683,6 +3778,81 @@ class WrapperUserMethodVariable(BaseUserFunctionVariable):
 
     def get_real_python_backed_value(self) -> object:
         return self.fn.get_real_python_backed_value()
+
+
+class MethodTypeVariable(VariableTracker):  # noqa: RVT001
+    """A method created by an explicit types.MethodType(fn, obj) call, where
+    fn can be any callable VT."""
+
+    _cpython_type = types.MethodType
+
+    def __init__(
+        self, fn: VariableTracker, obj: VariableTracker, **kwargs: Any
+    ) -> None:
+        super().__init__(**kwargs)
+        self.fn = fn
+        self.obj = obj
+
+    def __repr__(self) -> str:
+        return f"{self.__class__.__name__}({self.fn}, {self.obj})"
+
+    def python_type(self) -> type:
+        return types.MethodType
+
+    def call_function(
+        self,
+        tx: "InstructionTranslatorBase",
+        args: list[VariableTracker],
+        kwargs: dict[str, VariableTracker],
+    ) -> VariableTracker:
+        return self.fn.call_function(tx, [self.obj, *args], kwargs)
+
+    def tp_getattro_impl(
+        self, tx: "InstructionTranslatorBase", name: str
+    ) -> VariableTracker:
+        # Same as UserMethodVariable: method_getattro forwards to __func__.
+        from .object_protocol import generic_getattr
+
+        if any(name in t.__dict__ for t in types.MethodType.__mro__):
+            return super().tp_getattro_impl(tx, name)
+        return generic_getattr(tx, self.fn, name)
+
+    tp_members = {
+        "__self__": Member(lambda s, _: s.obj, readonly_setter),
+        "__func__": Member(lambda s, _: s.fn, readonly_setter),
+    }
+
+    def tp_richcompare_impl(
+        self, tx: "InstructionTranslatorBase", other: VariableTracker, op: str
+    ) -> VariableTracker:
+        # method_richcompare (Objects/classobject.c): only == and != against
+        # another method; functions by PyObject_RichCompareBool, then
+        # receivers by identity.
+        if op not in ("__eq__", "__ne__"):
+            return variables.ConstantVariable.create(NotImplemented)
+        if isinstance(other, MethodTypeVariable):
+            other_fn, other_self = other.fn, other.obj
+        elif isinstance(other, UserMethodVariable):
+            other_fn, other_self = other.im_func, other.im_self
+        else:
+            return variables.ConstantVariable.create(NotImplemented)
+
+        from .object_protocol import generic_richcompare_bool, vt_identity_compare
+
+        same_fn = generic_richcompare_bool(tx, self.fn, other_fn, "__eq__")
+        equal = same_fn.as_python_constant()
+        if equal:
+            same_self = vt_identity_compare(self.obj, other_self)
+            if same_self is None:
+                unimplemented_undecidable_method_receiver(self, other, op)
+            equal = same_self.as_python_constant()
+        return variables.ConstantVariable.create(equal if op == "__eq__" else not equal)
+
+    def reconstruct(self, codegen: "PyCodegen") -> None:
+        codegen.add_push_null(lambda: codegen.load_import_from("types", "MethodType"))
+        codegen(self.fn)
+        codegen(self.obj)
+        codegen.extend_output(create_call_function(2, False))
 
 
 def _traceable_collective_remaps() -> dict[Any, Any]:
@@ -4008,6 +4178,19 @@ class FunctoolsPartialVariable(VariableTracker):
         merged_kwargs = {**self.keywords, **kwargs}
         return self.func.call_function(tx, merged_args, merged_kwargs)
 
+    def tp_descr_get_impl(
+        self,
+        tx: "InstructionTranslatorBase",
+        obj: VariableTracker | None,
+        owner: VariableTracker,
+    ) -> VariableTracker:
+        # partial_descr_get (3.14+): binds like a function, but a None instance
+        # also returns the partial itself.
+        # https://github.com/python/cpython/blob/v3.14.0/Modules/_functoolsmodule.c
+        if obj is None or obj.is_constant_none():
+            return self
+        return variables.MethodTypeVariable(self, obj)
+
     def call_obj_hasattr(
         self, tx: "InstructionTranslatorBase", name: str
     ) -> ConstantVariable:
@@ -4150,9 +4333,7 @@ class PolyfilledFunctionVariable(VariableTracker):
         args: list[VariableTracker],
         kwargs: dict[str, VariableTracker],
     ) -> VariableTracker:
-        if self.can_constant_fold_through() and check_unspec_or_constant_args(
-            args, kwargs
-        ):
+        if self.can_constant_fold_through() and check_constant_args(args, kwargs):
             const_args = [x.as_python_constant() for x in args]
             const_kwargs = {k: v.as_python_constant() for k, v in kwargs.items()}
             try:
