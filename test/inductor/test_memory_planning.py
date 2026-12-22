@@ -35,10 +35,11 @@ from torch.testing._internal.common_utils import (
 
 
 try:
-    from .test_aot_inductor import AOTIRunnerUtil
+    from .test_aot_inductor import AOTIRunnerUtil, INT64_LITERAL_SUFFIX
 except ImportError:
     from test_aot_inductor import (  # @manual=fbcode//caffe2/test/inductor:test_aot_inductor-library
         AOTIRunnerUtil,
+        INT64_LITERAL_SUFFIX,
     )
 
 
@@ -106,6 +107,41 @@ class TestMemoryPlanningOutputGroups(TestCase):
         group = self.compute_single_group(scheduler_buffers=scheduler_buffers)
         self.assertEqual(group.names, ["buf16", "buf48"])
         self.assertTrue(group.is_output)
+
+
+class TestAllocFromPool(TestCase):
+    hw_classification = HardwareClassification.ACCELERATOR
+
+    @parametrize(
+        "scalar_type,size,stride",
+        [
+            (torch.float32, (4, 8), (8, 1)),
+            (torch.float16, (3, 5), (1, 3)),
+            (torch.int64, (), ()),
+        ],
+        # Each test uses a unique dtype, so override test name to only include that.
+        name_fn=lambda scalar_type, *_: str(scalar_type).removeprefix("torch."),
+    )
+    def test_views_pool_bytes(self, device, scalar_type, size, stride):
+        pool = torch.randint(256, (1024,), dtype=torch.uint8, device=device)
+        offset_bytes = 64
+        elem_offset = offset_bytes // scalar_type.itemsize
+        expected = pool.view(scalar_type).as_strided(size, stride, elem_offset)
+
+        actual = torch._C._dynamo.guards._alloc_from_pool(
+            pool, offset_bytes, scalar_type, size, stride
+        )
+
+        self.assertEqual(actual, expected, exact_device=True, exact_stride=True)
+        self.assertEqual(actual.data_ptr(), expected.data_ptr())
+
+    def test_rejects_pool_with_storage_offset(self, device):
+        pool = torch.empty(1024, dtype=torch.uint8, device=device)[8:]
+        with self.assertRaisesRegex(RuntimeError, "storage_offset"):
+            torch._C._dynamo.guards._alloc_from_pool(pool, 0, torch.float32, (4,), (1,))
+
+
+instantiate_device_type_tests(TestAllocFromPool, globals(), allow_xpu=True)
 
 
 class TestMemoryPlanning(TestCase):
@@ -328,15 +364,16 @@ class TestMemoryPlanning(TestCase):
             lambda: AOTIRunnerUtil.run(f, args, dynamic_shapes=dynamic_shapes)
         )
 
+        sfx = INT64_LITERAL_SUFFIX
         FileCheck().check(
-            "int64_t int_array_0[] = {24L + align(12L*s6), };"
-        ).check_next("int64_t int_array_1[] = {1L, };").check_next(
+            f"int64_t int_array_0[] = {{24{sfx} + align(12{sfx}*s6), }};"
+        ).check_next(f"int64_t int_array_1[] = {{1{sfx}, }};").check_next(
             "AtenTensorHandle pool1_handle;"
         ).check_next(
             "aoti_torch_empty_strided(1, int_array_0, int_array_1,"
         ).check_next("RAIIAtenTensorHandle pool1(pool1_handle);").check_next(
-            "int64_t int_array_2[] = {s6, 3L};"
-        ).check_next("int64_t int_array_3[] = {3L, 1L};").check_next(
+            f"int64_t int_array_2[] = {{s6, 3{sfx}}};"
+        ).check_next(f"int64_t int_array_3[] = {{3{sfx}, 1{sfx}}};").check_next(
             "AtenTensorHandle tmp_tensor_handle_0;"
         ).check_next("aoti_torch__alloc_from_pool(pool1, 0").run(code)
         self.assertTrue(same(f(*args), result))

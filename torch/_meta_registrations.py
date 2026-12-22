@@ -43,13 +43,14 @@ from torch._prims_common.wrappers import (
     _safe_copy_out,
     out_wrapper,
 )
-from torch._refs import _broadcast_shapes, _maybe_broadcast
+from torch._refs import _broadcast_shapes, _check_to_dtype_rounded, _maybe_broadcast
 from torch.fx.experimental import _config as exp_config
 from torch.utils import _pytree as pytree
 from torch.utils._quantize_tensor_validation import (
     _get_quant_format,
     _quantize_tensor_dual_validate_inputs,
     _quantize_tensor_validate_inputs,
+    _validate_precalculated_scales,
 )
 
 
@@ -203,6 +204,30 @@ def meta__standard_gamma(self, generator=None):
     return torch.empty_like(self)
 
 
+# The C++ meta kernel uses TensorIterator, which does not support symbolic
+# shapes.
+@register_meta(aten._to_dtype_rounded.default)
+def meta__to_dtype_rounded(self, dtype, round, *, memory_format=None):
+    _check_to_dtype_rounded(self, dtype, round)
+    return torch.empty_like(
+        self, dtype=dtype, memory_format=memory_format or torch.preserve_format
+    )
+
+
+@register_meta(aten._to_dtype_rounded.out)
+def meta__to_dtype_rounded_out(self, dtype, round, *, memory_format=None, out):
+    _check_to_dtype_rounded(self, dtype, round)
+    torch._check(
+        out.dtype == dtype,
+        lambda: f"_to_dtype_rounded: expected out to have dtype {dtype}, but got {out.dtype}",
+    )
+    # Like TensorIterator, give a resized out the stride order of self.
+    if _resize_output_check(out, self.shape):
+        out.resize_(self.shape)
+        out.as_strided_(self.shape, utils.compute_elementwise_output_strides(self))
+    return out
+
+
 @register_meta(
     [
         aten._transformer_encoder_layer_fwd.default,
@@ -314,6 +339,38 @@ def logcumsumexp(self, dim):
     # Checks that dim is within bounds
     maybe_wrap_dim(dim, self.ndim)
     return torch.empty_like(self, memory_format=torch.contiguous_format)
+
+
+# Functional and inplace variants use SymInt-aware C++ Meta kernels in
+# ReduceOps.cpp (via cpp_meta_supports_symint_ops); torchgen forbids explicit
+# Meta dispatch overrides on structured .out functions, so keep a direct meta
+# here to avoid falling back to the quadratic _cumsumprod_common decomposition.
+@register_meta([aten.cumsum.out, aten.cumprod.out])
+def meta_cumsum_cumprod_out(
+    self: Tensor,
+    dim: int,
+    *,
+    dtype: torch.dtype | None = None,
+    out: Tensor,
+) -> Tensor:
+    maybe_wrap_dim(dim, self.ndim)
+    out_dtype = out.dtype if dtype is None else dtype
+    torch._check(
+        out_dtype == out.dtype,
+        lambda: (
+            f"Expected out tensor to have dtype {out_dtype}, "
+            f"but got {out.dtype} instead"
+        ),
+    )
+    torch._check(
+        out.device == self.device,
+        lambda: (
+            f"Expected out tensor to have device {self.device}, "
+            f"but got {out.device} instead"
+        ),
+    )
+    _maybe_resize_out(out, self.shape, torch.contiguous_format)
+    return out
 
 
 # Stride-related code from _exec_fft in aten/src/ATen/native/mkl/SpectralOps.cpp
@@ -792,6 +849,14 @@ def meta_philox_uniform_tensor_(self, key, low, high):
 def meta_philox_normal_tensor_(self, key, mean, std):
     _check_philox_distribution_args("_philox_normal_", self, key, mean=mean, std=std)
     return self
+
+
+@register_meta(aten._philox_dropout.default)
+def meta_philox_dropout(self, key, p):
+    result = torch.empty_like(self)
+    _check_philox_distribution_args("_philox_dropout", result, key)
+    torch._check(0 <= p <= 1, lambda: f"_philox_dropout: p must be in [0, 1], got {p}")
+    return result
 
 
 @register_meta([aten._fft_c2r.default, aten._fft_c2r.out])
@@ -4077,10 +4142,33 @@ def meta_index_Tensor(self, indices):
     # aten::index is the internal advanced indexing implementation
     # checkIndexTensorTypes and expandTensors
     _check_index_tensor_types(indices)
+    # Check the raw list length, like the C++ META function does before
+    # expandTensors (a dropped 0-dim mask must not shorten the list here).
+    torch._check_index(
+        len(indices) <= self.ndim,
+        lambda: f"too many indices for tensor of dimension {self.ndim}"
+        f" (got {len(indices)})",
+    )
+    # Mirror the C++ META check: expandTensors drops 0-dim bool/byte
+    # masks, so a list whose only defined entries are such masks yields
+    # no index tensors, which the index kernels cannot handle.
+    if any(index is not None for index in indices):
+        torch._check_index(
+            any(
+                index is not None
+                and not (index.ndim == 0 and index.dtype in [torch.uint8, torch.bool])
+                for index in indices
+            ),
+            lambda: "0-dim bool/byte indices are not supported by aten::index",
+        )
     result: list[Tensor | None] = []
     for i, index in enumerate(indices):
         if index is not None:
             if index.dtype in [torch.uint8, torch.bool]:
+                if index.ndim == 0:
+                    # expandTensors drops 0-dim masks; mixed lists keep
+                    # the remaining index tensors.
+                    continue
                 nonzero = index.nonzero()
                 k = len(result)
                 torch._check_index(
@@ -7676,6 +7764,7 @@ def meta_quantize_tensor(
     scaling_algorithm: int,
     swizzle_type: int,
     scaling_type_use_square_block_size: bool = False,
+    precalculated_scale: list[torch.Tensor] | None = None,
 ) -> list[torch.Tensor]:
     from torch._native.ops.quantize_tensor.blockscaled_tma.blockscaled_tma_layout import (
         _get_quant_block_size,
@@ -7696,6 +7785,8 @@ def meta_quantize_tensor(
     axes = _quantize_tensor_validate_inputs(
         quant_format, input, dim, swizzle_type, scaling_type_use_square_block_size
     )
+    _validate_precalculated_scales(quant_format, input, axes, precalculated_scale)
+
     return infer_blockscaled_tma_outputs(
         input,
         axes,
@@ -7703,6 +7794,7 @@ def meta_quantize_tensor(
         swizzle_type == SwizzleType.SWIZZLE_32_4_4.value,
         False,
         quant_block_size=quant_block_size,
+        qdata_dtype=qdata_dtype,
     )
 
 
@@ -7715,6 +7807,8 @@ def meta_quantize_tensor_dual(
     scaling_algorithm: int,
     swizzle_type: int,
     scaling_type_use_square_block_size: bool = False,
+    precalculated_scale: list[torch.Tensor] | None = None,
+    precalculated_scale_reverse: list[torch.Tensor] | None = None,
 ) -> list[torch.Tensor]:
     from torch._native.ops.quantize_tensor.blockscaled_tma.blockscaled_tma_layout import (
         _get_quant_block_size,
@@ -7734,8 +7828,29 @@ def meta_quantize_tensor_dual(
     axes = _quantize_tensor_dual_validate_inputs(
         quant_format, input, dim, swizzle_type, scaling_type_use_square_block_size
     )
+    _validate_precalculated_scales(
+        quant_format,
+        input,
+        axes,
+        precalculated_scale,
+        name="precalculated_scale for the first output",
+    )
+    _validate_precalculated_scales(
+        quant_format,
+        input,
+        axes,
+        precalculated_scale_reverse,
+        name="precalculated_scale for the reverse output",
+    )
+
     return infer_blockscaled_tma_outputs(
-        input, axes, False, True, True, quant_block_size=quant_block_size
+        input,
+        axes,
+        scaling_type_use_square_block_size,
+        True,
+        True,
+        quant_block_size=quant_block_size,
+        qdata_dtype=qdata_dtype,
     )
 
 
@@ -8521,7 +8636,7 @@ def mkldnn_rnn_layer_backward(
 
 
 @register_meta([aten.bucketize.Tensor, aten.bucketize.Tensor_out])
-@out_wrapper()
+@out_wrapper(exact_dtype=True)
 def meta_bucketize(self, boundaries, *, out_int32=False, right=False):
     return torch.empty_like(
         self,
@@ -8531,6 +8646,7 @@ def meta_bucketize(self, boundaries, *, out_int32=False, right=False):
 
 
 @register_meta([aten.bucketize.Scalar, aten.bucketize.Scalar_out])
+@out_wrapper(exact_dtype=True)
 def meta_bucketize_scalar(
     self: NumberType,
     boundaries: Tensor,
@@ -8920,6 +9036,21 @@ def meta_embedding_bag_dense_backward(
         torch._check(maximum_indices is not None)
     index_grad_weight = grad.new_empty((num_weights, grad.size(1)))
     return index_grad_weight
+
+
+@register_meta([aten._ctc_loss_backward.default, aten._ctc_loss_backward.Tensor])
+def meta_ctc_loss_backward(
+    grad,
+    log_probs,
+    targets,
+    input_lengths,
+    target_lengths,
+    neg_log_likelihood,
+    log_alpha,
+    blank,
+    zero_infinity=False,
+):
+    return torch.empty_like(log_probs, memory_format=torch.contiguous_format)
 
 
 @register_meta(aten._embedding_bag_per_sample_weights_backward)
@@ -9753,6 +9884,10 @@ cpp_meta_supports_symint_ops = {
     aten.le.Scalar,
     aten.eq.Tensor,
     aten.ne.Scalar,
+    aten.cumsum.default,
+    aten.cumsum_.default,
+    aten.cumprod.default,
+    aten.cumprod_.default,
 }
 
 

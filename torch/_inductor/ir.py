@@ -149,6 +149,7 @@ if TYPE_CHECKING:
     from torch.fx.node import Argument
     from torch.types import IntLikeType
 
+    from .codegen.cpp_template import CppTemplate
     from .codegen.cutlass.template import CUTLASSTemplate
     from .codegen.wrapper import PythonWrapperCodegen
     from .graph import GraphLowering
@@ -1391,6 +1392,15 @@ class Scatter(Pointwise):
             scatter_mode=self.scatter_mode,
         )
 
+    def inner_fn_free_symbols(self, unbacked_only: bool = False) -> OrderedSet[Symbol]:
+        # output_indexer runs ops to compute the scatter index (e.g. the inlined
+        # computation of an unrealized index tensor), which can use symbols.
+        index = self._index(self.ranges)
+        output_symbols = extract_free_symbols(
+            self.output_indexer, index, unbacked_only=unbacked_only
+        )
+        return super().inner_fn_free_symbols(unbacked_only) | output_symbols
+
     def store_output(
         self,
         output_name: str | None,
@@ -1746,19 +1756,26 @@ class Reduction(Loops):
             if split == 1:
                 # No need to split.
                 return ReductionHint.INNER, split
-            if input_node is not None and isinstance(input_node, TensorBox):
+            # The reuse loader requires statically proven unit output ranges,
+            # not merely an optimization hint of 1.
+            if (
+                input_node is not None
+                and isinstance(input_node, TensorBox)
+                and all(V.graph.sizevars.statically_known_equals(r, 1) for r in ranges)
+            ):
                 with patch.object(FlexibleLayout, "allow_indexing", True):
                     (
                         new_ranges,
                         new_reduction_ranges,
                     ) = extract_input_node_reduction_ranges(input_node)
                 if new_ranges is not None and new_reduction_ranges is not None:
-                    extracted_numel_hint = (
-                        V.graph.sizevars.replace_backed_symbols_with_hints(
-                            sympy_product(new_ranges + new_reduction_ranges)
-                        )
-                    )
-                    if reduction_numel_hint == extracted_numel_hint:
+                    extracted_numel = sympy_product(new_ranges + new_reduction_ranges)
+                    # Reuse changes iteration-space indexing; equal optimization
+                    # hints cannot prove equal extents. A hint-only choice would
+                    # need a guard, so require static equality to keep reuse guardless.
+                    if V.graph.sizevars.statically_known_equals(
+                        reduction_numel, extracted_numel
+                    ):
                         log.debug(
                             "Use previous IRNode's range and reduction_ranges instead of split. "
                             "current ranges: %s, current reduction ranges: %s, current split: %d, "
@@ -2556,9 +2573,11 @@ class Reduction(Loops):
         new_ranges: Sequence[Integer],
         new_reduction_ranges: Sequence[Integer],
     ) -> Callable[[Sequence[Expr], Sequence[Expr]], OpsValue]:
-        if not all(r == 1 for r in original_ranges):
+        if not all(
+            V.graph.sizevars.statically_known_equals(r, 1) for r in original_ranges
+        ):
             raise AssertionError(
-                f"Only enabled for numel_hint == 1, found {original_ranges=}"
+                f"Only enabled for statically unit output ranges, found {original_ranges=}"
             )
         reindex = View.dynamic_reshape_indexer(
             original_reduction_ranges, tuple(new_ranges) + tuple(new_reduction_ranges)
@@ -5396,10 +5415,14 @@ class Layout(OutputSpec):
         return True
 
     @staticmethod
-    def _stride_expr_ge_or_false(left: _IntLike, right: _IntLike) -> bool:
+    def _stride_expr_ge_or_false(
+        left: _IntLike, right: _IntLike, *, layout_sizes: Sequence[_IntLike] = ()
+    ) -> bool:
         """
         Returns true if left is symbolically greater than or equal to right,
-        assuming both expressions are tensor strides.
+        assuming both expressions are tensor strides. layout_sizes must describe
+        this same layout; the ordering need only hold for its nonempty instances,
+        whose dimensions are positive.
         """
         sizevars = V.graph.sizevars
         if sizevars.guard_or_false(sympy.Eq(right, 0)):
@@ -5408,10 +5431,23 @@ class Layout(OutputSpec):
             return False
         # Prove unbacked divisibility structurally, and keep SymPy from
         # introducing reciprocal powers into any backed-symbol guard.
-        return (
-            sizevars.guard_or_false(sympy.Ge(left, right))
-            or sizevars.statically_known_multiple_of(left, right)
-            or sizevars.guard_or_false(sympy.Eq(Mod(left, right), 0))
+        if sizevars.guard_or_false(sympy.Ge(left, right)):
+            return True
+        if sizevars.statically_known_multiple_of(left, right):
+            quotient = FloorDiv(left, right)
+            # Stronger divisibility proofs must not imply stronger ordering facts.
+            # For left=256*u0 and right=256, divisibility holds even when u0=0,
+            # but left >= right does not. Require a positive quotient unless it
+            # equals a dimension of this same tensor. Then u0=0 makes it empty,
+            # where stride ordering is irrelevant: there are no elements to access.
+            # Every nonempty instance has u0>=1, so left >= right holds.
+            if sizevars.statically_known_gt(quotient, 0) or any(
+                sizevars.statically_known_equals(quotient, size)
+                for size in layout_sizes
+            ):
+                return True
+        return sizevars.statically_known_gt(left, 0) and sizevars.guard_or_false(
+            sympy.Eq(Mod(left, right), 0)
         )
 
     def is_stride_ordered(self, order: Sequence[int]) -> bool:
@@ -5445,9 +5481,9 @@ class Layout(OutputSpec):
             right = stride_ordered[i + 1]
             if V.graph.sizevars.guard_or_false(sympy.Eq(left, right)):
                 continue
-            if self._stride_expr_ge_or_false(left, right):
+            if self._stride_expr_ge_or_false(left, right, layout_sizes=self.size):
                 return False
-            if not self._stride_expr_ge_or_false(right, left):
+            if not self._stride_expr_ge_or_false(right, left, layout_sizes=self.size):
                 return False
         return True
 
@@ -7481,13 +7517,15 @@ class CppTemplateBuffer(TemplateBuffer):
         layout: Layout,
         inputs: Sequence[IRNode],
         make_kernel_render: Callable[_P, _T],
-        template: CUTLASSTemplate,
+        template: CppTemplate,
         choice: Any,
     ) -> None:
         super().__init__(layout, inputs, make_kernel_render)
         self.template = template
         self.choice = choice
         self.outputs: list[Buffer] | None = None
+        if not template.supports_epilogue_fusion:
+            self.allow_epilogue_fusion = False
 
     def get_layout(self) -> Layout:
         if isinstance(self.layout, MultiOutputLayout):
@@ -10448,6 +10486,19 @@ class ExternKernelNode:
     node: export_schema.Node
 
 
+# The _quantized ops with a hand-written C shim (see shim.h). Other _quantized
+# ops, e.g. wrapped_quantized_linear left undecomposed in lite mode, use the
+# proxy executor.
+_QUANTIZED_OPS_WITH_C_SHIM = OrderedSet(
+    [
+        "_quantized._wrapped_linear_prepack.default",
+        "_quantized._wrapped_quantized_linear_prepacked.default",
+        "_quantized.wrapped_fbgemm_linear_fp16_weight.default",
+        "_quantized.wrapped_fbgemm_pack_gemm_matrix_fp16.default",
+    ]
+)
+
+
 class FallbackKernel(ExternKernelAlloc):
     """
     A class that represents a fallback kernel for handling operators that are not
@@ -10886,33 +10937,22 @@ class FallbackKernel(ExternKernelAlloc):
         kernel = self.op_overload
         if kernel is None:
             raise AssertionError("Expected kernel is not None")
-        if kernel.namespace == "aten":
-            # Aten Fallback Ops
+        if kernel.namespace in ("aten", "_quantized"):
             if not isinstance(kernel, torch._ops.OpOverload):
                 raise AssertionError(type(kernel))
-            if V.graph.cpp_wrapper:
-                device = self.get_device()
-                if self._uses_aot_proxy_executor(kernel, device):
-                    self.use_runtime_dispatch = True
-                    from torchgen.aoti.fallback_ops import inductor_fallback_ops
+        if V.graph.cpp_wrapper:
+            device = self.get_device()
+            self.use_runtime_dispatch = self._uses_aot_proxy_executor(kernel, device)
+            if self.use_runtime_dispatch and kernel.namespace == "aten":
+                from torchgen.aoti.fallback_ops import inductor_fallback_ops
 
-                    if get_aten_c_shim_ops(device) is inductor_fallback_ops:
-                        # C shim v2 is torchgen-ed, which should cover all aten ops.
-                        # If you do hit a missed op, please update fallback_ops.py.
-                        log.warning(
-                            "%s is missing a c-shim implementation, using proxy executor as fallback",
-                            kernel,
-                        )
-        elif kernel.namespace == "_quantized":
-            # Internal Quantized Fallback Ops
-            if not isinstance(kernel, torch._ops.OpOverload):
-                raise AssertionError(type(kernel))
-        elif V.graph.cpp_wrapper:
-            # For non-aten OpOverload, i.e. custom ops
-            # If the op is in custom_ops_to_c_shims, generate direct function call
-            self.use_runtime_dispatch = (
-                kernel not in config.aot_inductor.custom_ops_to_c_shims
-            )
+                if get_aten_c_shim_ops(device) is inductor_fallback_ops:
+                    # C shim v2 is torchgen-ed, which should cover all aten ops.
+                    # If you do hit a missed op, please update fallback_ops.py.
+                    log.warning(
+                        "%s is missing a c-shim implementation, using proxy executor as fallback",
+                        kernel,
+                    )
 
         # Scalars the C-shim's double ABI cannot represent must use the proxy executor
         # instead; see _cshim_scalar_abi_forces_proxy.
@@ -11026,20 +11066,26 @@ class FallbackKernel(ExternKernelAlloc):
 
     @staticmethod
     def _uses_aot_proxy_executor(
-        kernel: torch._ops.OpOverload, device: torch.device | None
+        kernel: _OpOverloads, device: torch.device | None
     ) -> bool:
-        # Share codegen's c-shim availability check: an op with no c-shim
-        # is dispatched through the AOT ProxyExecutor, whose only runtime channels are an
-        # int64[] and an AtenTensorHandle[]. That is the path where a Python scalar bound
-        # to a Tensor-typed schema arg cannot be serialized (fill_args has no channel for
-        # it). C-shim ops handle scalar-in-Tensor-slot already (codegen_scalar_to_tensor),
-        # so restricting to the proxy path keeps this change to cases that otherwise fail.
+        # Decide whether cpp_wrapper dispatches `kernel` through the AOT
+        # ProxyExecutor (True) or emits a direct C-shim call (False). Ops in
+        # custom_ops_to_c_shims, shimmed aten ops, and _QUANTIZED_OPS_WITH_C_SHIM
+        # get direct calls; everything else uses the proxy executor.
+        #
+        # Also queried by _materialize_scalar_tensor_args: the proxy executor
+        # only passes int64[] and AtenTensorHandle[] at runtime, so Python
+        # scalars bound to Tensor-typed schema args must be materialized there
+        # (C-shim ops handle them via codegen_scalar_to_tensor).
         if not V.graph.cpp_wrapper:
             return False
         if kernel.namespace == "aten":
             return str(kernel) not in get_aten_c_shim_ops(device)
         if kernel.namespace == "_quantized":
-            return False
+            return (
+                str(kernel) not in _QUANTIZED_OPS_WITH_C_SHIM
+                and kernel not in config.aot_inductor.custom_ops_to_c_shims
+            )
         return kernel not in config.aot_inductor.custom_ops_to_c_shims
 
     @staticmethod
