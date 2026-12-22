@@ -141,7 +141,11 @@ class Transformer(nn.Module):
         self.max_batch_size = max_batch_size
         for b in self.layers:
             b.attention.kv_cache = KVCache(
-                max_batch_size, max_seq_length, self.config.n_local_heads, head_dim
+                max_batch_size,
+                max_seq_length,
+                self.config.n_local_heads,
+                head_dim,
+                dtype=self.tok_embeddings.weight.dtype,
             )
 
         self.freqs_cis = precompute_freqs_cis(
@@ -158,10 +162,12 @@ class Transformer(nn.Module):
             # Full sequences used for calibration must not read or update decode state.
             if idx.size(1) > self.config.block_size:
                 raise ValueError("Sequence exceeds the configured block size")
-            with torch.device(idx.device):
-                freqs_cis = precompute_freqs_cis(
-                    idx.size(1), self.config.head_dim, self.config.rope_base
-                )
+            freqs_cis = precompute_freqs_cis(
+                idx.size(1),
+                self.config.head_dim,
+                self.config.rope_base,
+                device=idx.device,
+            )
             mask = None
         else:
             if self.freqs_cis is None:
@@ -289,9 +295,12 @@ class RMSNorm(nn.Module):
         return output * self.weight
 
 
-def precompute_freqs_cis(seq_len: int, n_elem: int, base: int = 10000) -> Tensor:
+def precompute_freqs_cis(
+    seq_len: int, n_elem: int, base: int = 10000, *, device: torch.device | None = None
+) -> Tensor:
     freqs = 1.0 / (
-        base ** (torch.arange(0, n_elem, 2)[: (n_elem // 2)].float() / n_elem)
+        base
+        ** (torch.arange(0, n_elem, 2, device=device)[: (n_elem // 2)].float() / n_elem)
     )
     t = torch.arange(seq_len, device=freqs.device)
     freqs = torch.outer(t, freqs)

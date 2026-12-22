@@ -11,6 +11,7 @@ from normsub.ao import _Int4CalibrationLinear
 import torch
 from torch import nn
 from torch.nn import functional as F
+from torch.testing._internal.common_cuda import tf32_off
 from torch.testing._internal.common_device_type import instantiate_device_type_tests
 from torch.testing._internal.common_utils import parametrize, run_tests, TestCase
 
@@ -157,21 +158,40 @@ class TestNormSub(TestCase):
         self.assertEqual(student.norm.weight.dtype, torch.bfloat16)
         self.assertNotEqual(student.norm.weight, before, rtol=0, atol=0)
 
+    def test_compile_without_caches(self, device):
+        model = tiny_model(device)
+        tokens = torch.randint(32, (2, 7), device=device)
+        compiled = torch.compile(model, backend="eager", fullgraph=True)
+        self.assertEqual(compiled(tokens), model(tokens))
+
+    def test_script_int8_inference(self, device):
+        layer = quantize(tiny_model(device)).output
+        x = torch.randn(2, layer.in_features, device=device)
+        self.assertEqual(torch.jit.script(layer)(x), layer(x))
+
+    @parametrize("precision", [torch.bfloat16, torch.float32])
     @torch.no_grad()
-    def test_unchanged_cached_decode(self, device):
-        model = quantize(tiny_model(device).to(dtype=torch.bfloat16))
+    @tf32_off()
+    def test_unchanged_cached_decode(self, device, precision):
+        model = quantize(tiny_model(device).to(dtype=precision))
+        control = deepcopy(model)
         tokens = torch.randint(32, (1, 7), device=device)
         expected = model(tokens)
         with torch.device(device):
             model.setup_caches(max_batch_size=1, max_seq_length=8)
-        prefix = model(tokens[:, :-1], torch.arange(6, device=device))
+            control.setup_caches(max_batch_size=1, max_seq_length=8)
+        positions = torch.arange(7, device=device)
+        control(tokens[:, :-1], positions[:-1])
+        reference = control(tokens[:, -1:], positions[-1:])
+        prefix = model(tokens[:, :-1], positions[:-1])
         state = deepcopy(model.state_dict())
         model(tokens.flip(1))
-        self.assertEqual(model.state_dict(), state)
-        last = model(tokens[:, -1:], torch.tensor([6], device=device))
-        self.assertEqual(
-            torch.cat([prefix, last], dim=1), expected, atol=0.03, rtol=0.03
-        )
+        self.assertEqual(model.state_dict(), state, atol=0, rtol=0)
+        last = model(tokens[:, -1:], positions[-1:])
+        self.assertEqual(last, reference, atol=0, rtol=0)
+        # Scoring a sequence and decoding one token use different GEMM shapes.
+        tol = 0.03 if precision == torch.bfloat16 else 1e-5
+        self.assertEqual(torch.cat([prefix, last], dim=1), expected, atol=tol, rtol=tol)
 
     def test_failed_fit_is_atomic(self, device):
         teacher = tiny_model(device)
@@ -222,7 +242,7 @@ class TestNormSub(TestCase):
 
 @skipUnless(find_spec("torchao") is not None, "TorchAO is optional")
 class TestTorchAONormSub(TestCase):
-    def backend(self, bits, device, group_size=32):
+    def backend(self, bits, device, group_size=None):
         if bits == 3:
             from torchao import quantization
 
@@ -347,6 +367,40 @@ class TestTorchAONormSub(TestCase):
         (dx,) = torch.autograd.grad(proxy(x), x, grad)
         weight = F.linear(torch.eye(32, device=device, dtype=x.dtype), layer.weight).T
         self.assertEqual(dx, grad @ weight)
+
+    def test_groupwise_int8_under_no_grad(self, device):
+        teacher = tiny_model(device).requires_grad_(False)
+        model = deepcopy(teacher)
+        tokens = torch.randint(32, (1, 7), device=device)
+        backend = self.backend(8, device, group_size=16)
+        cfg = NormSubConfig(mode="full", steps=1, quant_config=backend)
+        with (
+            torch.inference_mode(),
+            self.assertRaisesRegex(RuntimeError, "inference_mode"),
+        ):
+            calibrate_(
+                model, cfg, [tokens, tokens], teacher=teacher, norm_types=(RMSNorm,)
+            )
+        with torch.no_grad():
+            calibrate_(
+                model, cfg, [tokens, tokens], teacher=teacher, norm_types=(RMSNorm,)
+            )
+            self.assertFalse(torch.is_grad_enabled())
+        self.assertEqual(tuple(model.output.weight.block_size), (1, 16))
+        self.assertNotEqual(model.norm.weight, teacher.norm.weight, rtol=0, atol=0)
+        self.assertTrue(all(p.grad is None for p in model.parameters()))
+
+    def test_reject_overlapping_scale_before_commit(self, device):
+        teacher = tiny_model(device).requires_grad_(False)
+        model = deepcopy(teacher)
+        value = torch.ones(1, device=device).expand_as(model.norm.weight)
+        model.norm.weight = nn.Parameter(value, requires_grad=False)
+        start = deepcopy(model.state_dict())
+        cfg = NormSubConfig(steps=1, quant_config=self.backend(8, device))
+        tokens = torch.randint(32, (1, 7), device=device)
+        with self.assertRaisesRegex(ValueError, "overlapping"):
+            calibrate_(model, cfg, [tokens], teacher=teacher, norm_types=(RMSNorm,))
+        self.assertEqual(model.state_dict(), start, rtol=0, atol=0)
 
     def test_rollback_and_selection(self, device):
         model = tiny_model(device)

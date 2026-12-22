@@ -104,6 +104,8 @@ class WeightOnlyInt8Linear(torch.nn.Module):
         self.register_buffer("scales", torch.ones(out_features, dtype=torch.bfloat16))
 
     def forward(self, input: torch.Tensor) -> torch.Tensor:
+        if torch.jit.is_scripting():
+            return self._linear(input)
         if self.recompute_weight and torch.is_grad_enabled() and input.requires_grad:
             # Input gradients need the cast weight, not a persistent copy per layer.
             return checkpoint(

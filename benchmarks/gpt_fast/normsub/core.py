@@ -51,6 +51,7 @@ def _norm_weights(model, norm_types):
     return weights
 
 
+@torch.enable_grad()
 def _fit(
     model: nn.Module,
     teacher: nn.Module,
@@ -136,6 +137,8 @@ def _transfer(model, values, norm_types, teacher):
             protected.update(_storage_keys(p))
     converted = {}
     for name, w in weights.items():
+        if w.is_inference() or torch._debug_has_internal_overlap(w) == 1:
+            raise ValueError(f"Expected a writable, non-overlapping weight at {name}")
         keys = set(_storage_keys(w))
         if not keys.isdisjoint(protected):
             raise ValueError(f"Shared storage for {name}; use independent models")
@@ -148,7 +151,6 @@ def _transfer(model, values, norm_types, teacher):
         w.copy_(converted[name])
 
 
-@torch.enable_grad()
 def apply_normsub(
     model: nn.Module,
     teacher: nn.Module,

@@ -31,8 +31,11 @@ The INT3 example uses TorchAO's `IntxWeightOnlyConfig` v2. Codes in
 `[-4, 3]` are stored in INT8 tensors in the tested build. This tests the
 3-bit quantization levels, not compact 3-bit storage or native INT3 kernels.
 
-No automatic precision or device fallback. Use a supported group size that
-divides every selected linear input width (default 32 in the benchmark).
+No automatic precision or device fallback. By default, INT8 is per row
+and INT3/INT4 use groups of 32. For these TorchAO backends,
+`--group-size N` selects a group size that must divide every selected
+linear input width. The built-in GPT-fast INT8 path is per row only.
+
 For a local GPT-fast model supply a floating-point state dict before cache
 setup and a 2-D `torch.long` tensor of unpadded tokens from its tokenizer:
 
@@ -120,7 +123,9 @@ weights used by the packer; new integer codes are not expected.
 
 - Supply independent eval-mode models on one device with stable, stateless
   forwards. Wrap other model output formats to return logits only. No
-  padded examples, KV cache updates or inference mode during calibration.
+  padded examples or KV cache updates during calibration. Both entry
+  points support `torch.no_grad()` around the call: the fit enables gradients
+  locally. Run outside `torch.inference_mode()` with writable norm weights.
 - Only ordinary, unpacked `nn.Linear` layers are supported. For tied weights
   use e.g. `filter_fn=lambda layer, name: not name.endswith("lm_head")`.
   Filtered layers keep their original weights. Unsupported shapes fail.

@@ -31,6 +31,18 @@ def quantize(model: Transformer) -> Transformer:
 def torchao_config(bits, device, group_size):
     from torchao.quantization import Int4WeightOnlyConfig, Int8WeightOnlyConfig
 
+    if bits == 8:
+        if not hasattr(Int8WeightOnlyConfig, "version"):
+            return Int8WeightOnlyConfig(group_size=group_size)
+        if group_size is None:
+            return Int8WeightOnlyConfig(version=2, set_inductor_config=False)
+        from torchao.quantization.granularity import PerGroup
+
+        return Int8WeightOnlyConfig(
+            version=2, granularity=PerGroup(group_size), set_inductor_config=False
+        )
+    if group_size is None:
+        group_size = 32
     if bits == 3:
         from torchao import quantization
 
@@ -41,10 +53,6 @@ def torchao_config(bits, device, group_size):
         return quantization.IntxWeightOnlyConfig(
             weight_dtype=torch.int3, granularity=PerGroup(group_size), version=2
         )
-    if bits == 8:
-        if hasattr(Int8WeightOnlyConfig, "version"):
-            return Int8WeightOnlyConfig(version=2, set_inductor_config=False)
-        return Int8WeightOnlyConfig()
     if bits != 4:
         raise ValueError(f"Unsupported weight precision: {bits}")
     if device == "cpu":
@@ -89,7 +97,11 @@ def main():
         choices=("ao-int8", "ao-int4", "ao-int3", "gpt-fast"),
         default="ao-int8",
     )
-    parser.add_argument("--group-size", type=int, default=32)
+    parser.add_argument(
+        "--group-size",
+        type=int,
+        help="TorchAO only (INT3/4 default: 32; INT8 default: per row)",
+    )
     parser.add_argument(
         "--save", type=Path, help="New TorchAO state dict; verify reload"
     )
@@ -108,8 +120,11 @@ def main():
     inputs = (args.checkpoint, args.model_name, args.tokens)
     if any(inputs) and not all(inputs):
         parser.error("Provide --checkpoint, --model-name and --tokens together")
-    if args.steps < 1 or args.eval_rows < 1 or args.group_size < 1:
-        parser.error("Steps, evaluation rows and group size must be positive")
+    if args.steps < 1 or args.eval_rows < 1:
+        parser.error("Steps and evaluation rows must be positive")
+    if args.group_size is not None:
+        if args.group_size < 1 or args.backend == "gpt-fast":
+            parser.error("--group-size requires a positive size and a TorchAO backend")
     if args.device == "cuda" and not torch.cuda.is_available():
         parser.error("No CUDA device available; refusing to fall back to CPU")
     if args.device == "cuda" and args.backend == "ao-int4" and not args.bf16:

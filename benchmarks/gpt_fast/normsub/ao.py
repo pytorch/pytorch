@@ -103,15 +103,21 @@ def calibrate_(
     if model is teacher or model.training or teacher.training:
         raise ValueError("Use independent student and teacher models in eval mode")
     backend = config.quant_config
-    if isinstance(backend, getattr(ao, "IntxWeightOnlyConfig", ())):
-        group_size = getattr(backend.granularity, "group_size", 1)
-    elif isinstance(backend, (ao.Int4WeightOnlyConfig, ao.Int8WeightOnlyConfig)):
-        group_size = getattr(backend, "group_size", None) or 1
-    else:
+    if not isinstance(
+        backend,
+        (
+            ao.Int4WeightOnlyConfig,
+            ao.Int8WeightOnlyConfig,
+            getattr(ao, "IntxWeightOnlyConfig", ()),
+        ),
+    ):
         raise TypeError(
             "quant_config must be a TorchAO INT4, INT8 or Intx weight-only config"
         )
     int4 = isinstance(backend, ao.Int4WeightOnlyConfig)
+    group_size = getattr(backend, "group_size", None)
+    if group_size is None:
+        group_size = getattr(getattr(backend, "granularity", None), "group_size", 1)
     layers = _select(model, teacher, filter_fn, group_size)
     if int4 and hasattr(backend, "int4_packing_format"):
         if any(layer.weight.device.type == "cpu" for layer in layers.values()):
