@@ -264,11 +264,16 @@ def nested_tensor(
             pin_memory=pin_memory,
         )
     elif layout == torch.jagged:
-        if isinstance(tensor_list, Tensor):
-            raise TypeError(
-                "nested_tensor(): Only lists (List[Tensor] and List[List...[Scalar]]) "
-                "are accepted in nested_tensor"
-            )
+        if not isinstance(tensor_list, (list, tuple)):
+            # Non-list iterables are still iterated into components below, but an
+            # empty one must not silently become an empty list.
+            input_type = type(tensor_list).__name__
+            tensor_list = list(tensor_list)
+            if not tensor_list:
+                raise TypeError(
+                    "nested_tensor(): Expected a list or tuple of tensors, "
+                    f"got an empty {input_type}"
+                )
         # Need to wrap lists of scalars as tensors
         list_of_tensors = [
             t if isinstance(t, Tensor) else torch.as_tensor(t) for t in tensor_list

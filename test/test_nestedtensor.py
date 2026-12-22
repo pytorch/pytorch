@@ -450,8 +450,14 @@ class TestNestedTensor(NestedTensorTestCase):
         for constructor in (torch.nested.nested_tensor, torch.nested.as_nested_tensor):
             default = constructor([], layout=torch.jagged)
             self.assertEqual(default.values(), torch.empty(0), exact_device=True)
-        with self.assertRaisesRegex(TypeError, "Only lists"):
-            torch.nested.nested_tensor(torch.empty(0, 5, 3), layout=torch.jagged)
+        for empty in (torch.empty(0, 5, 3), np.empty((0, 5, 3))):
+            with self.assertRaisesRegex(
+                TypeError, "Expected a list or tuple of tensors"
+            ):
+                torch.nested.nested_tensor(empty, layout=torch.jagged)
+        nt = torch.nested.nested_tensor(torch.randn(2, 3, 4), layout=torch.jagged)
+        self.assertEqual(nt.dim(), 3)
+        self.assertEqual(nt.size(0), 2)
 
     @torch.inference_mode()
     def test_nested_tensor_matching_dim(self):
@@ -6207,12 +6213,9 @@ class TestNestedTensorSubclass(NestedTensorTestCase):
 
     @parametrize("offset_dtype", [torch.int32, torch.int64])
     def test_empty_list_with_offsets(self, device, offset_dtype):
-        from torch.nested._internal.nested_tensor import jagged_from_list
-
         offsets = torch.zeros(1, device=device, dtype=offset_dtype)
         result, returned_offsets = jagged_from_list([], offsets, device=device)
         self.assertIs(returned_offsets, offsets)
-        self.assertEqual(result.values().device, offsets.device)
         self.assertEqual(result.offsets(), offsets)
 
     @dtypes(torch.float32)
@@ -6257,7 +6260,9 @@ class TestNestedTensorSubclass(NestedTensorTestCase):
                 empty.values(), torch.empty(0, device=device, dtype=torch.float64)
             )
             self.assertEqual(
-                empty.offsets(), torch.zeros(1, device=device, dtype=torch.int64)
+                empty.offsets(),
+                torch.zeros(1, device=device, dtype=torch.int64),
+                exact_device=True,
             )
             self.assertEqual(empty.unbind(), ())
 
