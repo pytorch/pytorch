@@ -11177,6 +11177,178 @@ Done""",
         # a is left untouched
         self.assertEqual(a, a_orig)
 
+    def test_get_saved_tensors(self):
+        get_saved_tensors = torch.autograd.graph.get_saved_tensors
+
+        def names(outputs):
+            return [(s.node.name(), s.name) for s in get_saved_tensors(outputs)]
+
+        a = torch.randn(3, requires_grad=True)
+        w = torch.randn(3)
+        b = a.exp()
+        c = b * w
+        out = c.sum()
+
+        saved = get_saved_tensors(out)
+        # w does not require grad, so MulBackward0 does not save self
+        self.assertEqual(
+            [(s.node, s.name) for s in saved],
+            [(c.grad_fn, "other"), (b.grad_fn, "result")],
+        )
+        self.assertIs(saved[0].data, w)
+        self.assertEqual(saved[1].data, b)
+        self.assertEqual(saved[1].data.data_ptr(), b.data_ptr())
+
+        # GradientEdge, sequences, and nodes that are reachable more than once
+        expected = names(out)
+        edge = torch.autograd.graph.get_gradient_edge(out)
+        self.assertEqual(names(edge), expected)
+        self.assertEqual(names([out]), expected)
+        self.assertEqual(names((out, edge)), expected)
+        self.assertEqual(names((out, b)), expected[::-1])
+        d = b * b
+        self.assertEqual(
+            names(d + d.sin()),
+            [
+                ("MulBackward0", "other"),
+                ("MulBackward0", "self"),
+                ("SinBackward0", "self"),
+                ("ExpBackward0", "result"),
+            ],
+        )
+
+        # No graph
+        self.assertEqual(get_saved_tensors(a), [])
+        self.assertEqual(get_saved_tensors(w), [])
+        self.assertEqual(get_saved_tensors([]), [])
+
+        # Only the slots that backward did not free yet are listed
+        torch.autograd.grad(out, b)
+        self.assertEqual(names(out), [("ExpBackward0", "result")])
+        b.sum().backward()
+        self.assertEqual(names(out), [])
+
+    def test_get_saved_tensors_tensor_list(self):
+        x = torch.randn(2, 3, requires_grad=True)
+        idx = torch.tensor([0, 2])
+        out = x[:, idx]
+        ((node, name, data),) = torch.autograd.graph.get_saved_tensors(out)
+        self.assertIs(node, out.grad_fn)
+        self.assertEqual(name, "indices[1]")
+        self.assertIs(data, idx)
+
+        out.sum().backward()
+        self.assertEqual(torch.autograd.graph.get_saved_tensors(out), [])
+
+    @parametrize("clear_on_access", [True, False])
+    def test_get_saved_tensors_custom_function(self, clear_on_access):
+        class MyFn(Function):
+            clear_saved_tensors_on_access = clear_on_access
+
+            @staticmethod
+            def forward(ctx, x):
+                ctx.save_for_backward(x, None, x * 2)
+                ctx.not_listed = x * 3
+                return x.clone()
+
+            @staticmethod
+            def backward(ctx, g):
+                x, _, y = ctx.saved_tensors
+                return g * x * y
+
+        x = torch.randn(3, requires_grad=True)
+        out = MyFn.apply(x)
+        # Listing the saved tensors must not count as an access
+        for _ in range(2):
+            saved = torch.autograd.graph.get_saved_tensors(out)
+            self.assertEqual([s.name for s in saved], ["tensors[0]", "tensors[2]"])
+            self.assertTrue(all(s.node is out.grad_fn for s in saved))
+            self.assertIs(saved[0].data, x)
+            self.assertEqual(saved[1].data, x * 2)
+
+        out.sum().backward()
+        self.assertEqual(x.grad, 2 * x**2)
+        self.assertEqual(torch.autograd.graph.get_saved_tensors(out), [])
+
+    def test_get_saved_tensors_inplace_on_view(self):
+        w = torch.randn(3)
+        base = torch.randn(2, 3, requires_grad=True).clone()
+        base[0].mul_(w)
+        self.assertIsInstance(base.grad_fn, torch._C._functions.CopySlices)
+
+        ((node, name, data),) = torch.autograd.graph.get_saved_tensors(base)
+        self.assertEqual((node.name(), name), ("MulBackward0", "other"))
+        self.assertIs(data, w)
+
+        base.sum().backward()
+        self.assertEqual(torch.autograd.graph.get_saved_tensors(base), [])
+
+    def test_get_saved_tensors_does_not_unpack(self):
+        def unpack_hook(packed):
+            raise AssertionError("unpack_hook must not run")
+
+        packed = []
+
+        def pack_hook(x):
+            # The first saved tensor is packed as a tensor, the second one is not
+            packed.append(x.to(torch.float16) if not packed else ("file", 1))
+            return packed[-1]
+
+        a = torch.randn(3, requires_grad=True)
+        with torch.autograd.graph.saved_tensors_hooks(pack_hook, unpack_hook):
+            out = a.exp().sin()
+        # The graph is walked from the output, so SinBackward0 comes first
+        sin_saved, exp_saved = torch.autograd.graph.get_saved_tensors(out)
+        self.assertIs(exp_saved.data, packed[0])
+        self.assertIs(sin_saved.data, packed[1])
+
+        # Hooks registered on a single slot
+        out = a.exp()
+        out.grad_fn._raw_saved_result.register_hooks(lambda x: x + 1, unpack_hook)
+        (saved,) = torch.autograd.graph.get_saved_tensors(out)
+        self.assertEqual(saved.data, a.exp() + 1)
+
+        # The hooks are still in place for backward
+        with self.assertRaisesRegex(AssertionError, "unpack_hook must not run"):
+            out.sum().backward()
+
+        with torch.autograd.graph.save_on_cpu():
+            out = a.exp()
+        (saved,) = torch.autograd.graph.get_saved_tensors(out)
+        self.assertEqual(saved.data, (a.device, out))
+
+    @parametrize("use_reentrant", [True, False])
+    def test_get_saved_tensors_checkpoint(self, use_reentrant):
+        calls = 0
+
+        def fn(x):
+            nonlocal calls
+            calls += 1
+            return x.exp().sin()
+
+        a = torch.randn(3, requires_grad=True)
+        out = checkpoint(fn, a, use_reentrant=use_reentrant)
+        saved = torch.autograd.graph.get_saved_tensors(out)
+        self.assertEqual(calls, 1)
+        if use_reentrant:
+            self.assertEqual([s.name for s in saved], ["tensors[0]"])
+            self.assertIs(saved[0].data, a)
+        else:
+            self.assertEqual([s.name for s in saved], ["self", "result"])
+            self.assertFalse(any(isinstance(s.data, torch.Tensor) for s in saved))
+
+        out.sum().backward()
+        self.assertEqual(calls, 2)
+        self.assertEqual(a.grad, a.exp() * a.exp().cos())
+
+    def test_get_saved_tensors_deep_graph(self):
+        x = torch.randn(1, requires_grad=True)
+        out = x
+        depth = 10000
+        for _ in range(depth):
+            out = out.sin()
+        self.assertEqual(len(torch.autograd.graph.get_saved_tensors(out)), depth)
+
     def test_saved_variable_version_counter(self):
         a = torch.rand(2, requires_grad=True)
 

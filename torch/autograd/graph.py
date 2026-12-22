@@ -45,6 +45,8 @@ __all__ = [
     "Node",
     "GradientEdge",
     "get_gradient_edge",
+    "SavedTensorInfo",
+    "get_saved_tensors",
     "increment_version",
     "queue_callback",
     "region_activation_memory_budget",
@@ -248,6 +250,109 @@ def get_gradient_edge(tensor: torch.Tensor) -> GradientEdge:
     # for the AccumulateGrad node.
     # pyrefly: ignore [bad-argument-type]
     return GradientEdge(grad_fn, tensor.output_nr, ownership_token=token)
+
+
+class SavedTensorInfo(NamedTuple):
+    """Object representing a saved tensor slot of an autograd graph.
+
+    See :func:`get_saved_tensors`. The fields are:
+
+    - ``node``: the :class:`Node` that owns the slot.
+    - ``name``: the name of the slot, for example ``"self"``, or ``"indices[1]"`` if
+      the node saved a list. The tensors that a custom
+      :class:`torch.autograd.Function` passed to ``save_for_backward`` are named
+      ``"tensors[0]"``, ``"tensors[1]"``, etc.
+    - ``data``: the saved tensor, or whatever the ``pack_hook`` returned if the slot
+      has hooks (see :class:`saved_tensors_hooks`). For example, this is a
+      ``(device, tensor)`` tuple for :class:`save_on_cpu`, and an opaque object
+      without tensors for ``checkpoint(..., use_reentrant=False)``.
+    """
+
+    node: Node
+    name: str
+    data: Any
+
+
+def get_saved_tensors(
+    outputs: torch.Tensor | GradientEdge | Sequence[torch.Tensor | GradientEdge],
+) -> list[SavedTensorInfo]:
+    """List the tensors that the autograd graph of the given outputs saved for backward.
+
+    Use this to understand the memory used by training, for example to compare dtypes,
+    attention implementations or checkpointing policies. No ``unpack_hook`` is called,
+    so this does not recompute the forward under
+    :func:`torch.utils.checkpoint.checkpoint` and does not copy tensors back to their
+    original device under :class:`save_on_cpu`.
+
+    Args:
+        outputs (Tensor, GradientEdge or sequence of them): roots of the graph,
+            typically the loss. Tensors without a ``grad_fn`` have no graph and
+            contribute nothing.
+
+    Returns:
+        list[SavedTensorInfo]: one entry per saved tensor slot, in a deterministic order
+        that starts at the outputs. Slots that hold nothing are skipped, either because
+        ``None`` was saved or because backward already freed them.
+
+    .. note::
+        Entries are slots, not allocations: several of them can share a storage, and
+        they include the parameters and inputs that an operation saved. Group them by
+        :meth:`torch.Tensor.untyped_storage` before adding up sizes.
+
+    .. note::
+        Tensors that are kept alive outside of the saved tensor slots are not listed:
+
+        - the inputs of a ``checkpoint(..., use_reentrant=False)`` region, and the
+          tensors cached by selective activation checkpointing
+        - tensors that a custom :class:`torch.autograd.Function` stored as attributes
+          of ``ctx`` instead of using ``save_for_backward``
+        - tensors saved by nodes without Python bindings, which are of type
+          ``CppFunction``, such as a C++ ``torch::autograd::Function`` and most
+          ``torch._foreach_*`` operators
+
+    .. note::
+        The returned list keeps the tensors alive. Delete it before calling backward if
+        they should be freed as usual.
+
+    Example::
+
+        >>> x = torch.ones(3, requires_grad=True)
+        >>> loss = (x.exp() * x).sum()
+        >>> for node, name, data in torch.autograd.graph.get_saved_tensors(loss):
+        ...     print(node.name(), name, tuple(data.shape))
+        MulBackward0 other (3,)
+        MulBackward0 self (3,)
+        ExpBackward0 result (3,)
+    """
+    if isinstance(outputs, (torch.Tensor, GradientEdge)):
+        outputs = (outputs,)
+    roots = [o.node if isinstance(o, GradientEdge) else o.grad_fn for o in outputs]
+
+    prefix = "_raw_saved_"
+    result = []
+    for graph_node in _iter_graph(roots):
+        # An in-place operation on a view is recorded as a CopySlices node that
+        # wraps the node of the operation, which is not part of next_functions.
+        for node in (graph_node, getattr(graph_node, "_wrapped_node", None)):
+            for attr in dir(type(node)):
+                if not attr.startswith(prefix):
+                    continue
+                try:
+                    raw = getattr(node, attr)
+                except RuntimeError:
+                    # Lists of saved tensors raise once backward has freed them
+                    continue
+                name = attr.removeprefix(prefix)
+                if isinstance(raw, tuple):
+                    slots = {f"{name}[{i}]": slot for i, slot in enumerate(raw)}
+                else:
+                    slots = {name: raw}
+                for slot_name, slot in slots.items():
+                    # Unlike SavedTensor.unpack(), this does not call the unpack hook
+                    data = slot.data
+                    if data is not None:
+                        result.append(SavedTensorInfo(node, slot_name, data))
+    return result
 
 
 def increment_version(tensor: torch.Tensor | Iterable[torch.Tensor]) -> None:
@@ -1050,30 +1155,29 @@ def allow_mutation_on_saved_tensors() -> Generator[
             _allow_mutation_on_saved_tensors_enabled = False
 
 
+def _iter_graph(roots: Iterable[Node | None]) -> Iterator[Node]:
+    seen: set[Node] = set()
+    q: deque[Node] = deque()
+    for node in roots:
+        if node is not None and node not in seen:
+            seen.add(node)
+            q.append(node)
+
+    while q:
+        node = q.popleft()
+        for fn, _ in node.next_functions:
+            if fn in seen or fn is None:
+                continue
+            seen.add(fn)
+            q.append(fn)
+
+        yield node
+
+
 def _register_logging_hooks_on_whole_graph(
     t_outputs: Sequence[torch.Tensor | GradientEdge],
 ) -> Callable[[], None]:
     grad_fns = list(map(_get_grad_fn_or_grad_acc, t_outputs))
-
-    def iter_graph(roots: list[Node]) -> Iterator[Node]:
-        if not roots:
-            return
-        seen: set[Node] = set()
-        q: deque[Node] = deque()
-        for node in roots:
-            if node is not None:
-                seen.add(node)
-                q.append(node)
-
-        while q:
-            node = q.popleft()
-            for fn, _ in node.next_functions:
-                if fn in seen or fn is None:
-                    continue
-                seen.add(fn)
-                q.append(fn)
-
-            yield node
 
     def fmt(t: torch.Tensor | None) -> str:
         # Avoid circular import
@@ -1089,7 +1193,7 @@ def _register_logging_hooks_on_whole_graph(
         log_str = f"Executing: {node} with grad_outputs: {grad_outputs_str}"
         log.debug(log_str)
 
-    handles = [node.register_prehook(prehook) for node in iter_graph(grad_fns)]
+    handles = [node.register_prehook(prehook) for node in _iter_graph(grad_fns)]
 
     def unregister_hooks() -> None:
         for handle in handles:
