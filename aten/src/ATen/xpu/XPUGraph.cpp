@@ -30,8 +30,7 @@ MempoolId_t graph_pool_handle() {
   return at::xpu::MemPool::graph_pool_handle();
 }
 
-XPUGraphImpl::XPUGraphImpl(const GraphImplArgs& args)
-    : XPUGraphImpl(args, 8) {
+XPUGraphImpl::XPUGraphImpl(const GraphImplArgs& args) : XPUGraphImpl(args, 8) {
   record_rng_replay_stream_ = true;
 }
 
