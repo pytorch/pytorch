@@ -5413,6 +5413,8 @@ def get_display_name_no_user_code(value: object) -> str:
     """Return a concise display name without invoking user code."""
     if isinstance(value, types.ModuleType):
         return get_module_name_no_user_code(value)
+    if isinstance(value, enum.Enum):
+        return get_enum_name_no_user_code(value)
     if type(value) in (
         types.FunctionType,
         types.BuiltinFunctionType,
@@ -5432,6 +5434,13 @@ def get_module_name_no_user_code(module: types.ModuleType) -> str:
     """Return a module display name without invoking module hooks."""
     name = module.__dict__.get("__name__")
     return name if type(name) is str else get_type_name_no_user_code(type(module))
+
+
+def get_enum_name_no_user_code(value: enum.Enum) -> str:
+    """Return an enum display name without invoking enum hooks."""
+    name = inspect.getattr_static(value, "_name_", None)
+    type_name = get_type_name_no_user_code(type(value))
+    return f"{type_name}.{name}" if type(name) is str else type_name
 
 
 def get_callable_name_no_user_code(value: object) -> str:
