@@ -452,9 +452,10 @@ void TensorImpl::throw_storage_access_error() const {
       !key_set_.has(DispatchKey::FuncTorchGradWrapper),
       "Cannot access storage of ",
       tensorimpl_type_name(),
-      ". torch.func transforms such as jacrev use tensor wrappers that have "
-      "no storage of their own. Use tensor operations instead of accessing "
-      "storage directly.");
+      ". Inside torch.func transforms (grad, vjp, jvp, jacrev, jacfwd, "
+      "hessian), tensors have no storage of their own. Move code that needs "
+      "storage, such as copy.deepcopy or torch.save, outside the transformed "
+      "function.");
   TORCH_CHECK_NOT_IMPLEMENTED(
       false, "Cannot access storage of ", tensorimpl_type_name());
 }
