@@ -31,11 +31,15 @@
 #include <c10/util/StringUtil.h>
 #include <c10/util/intrusive_ptr.h>
 #include <c10/util/irange.h>
+#include <ATen/ops/amax.h>
+#include <ATen/ops/amin.h>
+#include <ATen/ops/mean.h>
+#include <ATen/ops/prod.h>
+#include <ATen/ops/sum.h>
 #include <c10/util/thread_name.h>
-#include <gloo/alltoall.h>
 #include <gloo/rendezvous/context.h>
 #include <gloo/rendezvous/prefix_store.h>
-#include <limits>
+#include <cstdlib>
 
 namespace c10d {
 
@@ -1607,18 +1611,36 @@ class LambdaWork : public Work {
   c10::intrusive_ptr<c10::ivalue::Future> resultFuture_;
 };
 
+constexpr int64_t kMaxRetainedReduceScatterScratchBytes = 64LL * 1024 * 1024;
+
+int64_t getReduceScatterAlltoallMaxBytes() {
+  static const int64_t maxBytes = []() -> int64_t {
+    auto env = c10::utils::get_env("TORCH_GLOO_RS_ALLTOALL_MAX_BYTES");
+    if (!env.has_value() || env->empty()) {
+      return -1; // -1 = no size cap
+    }
+    return std::max<int64_t>(0, std::strtoll(env->c_str(), nullptr, 10));
+  }();
+  return maxBytes;
+}
+
 bool canUseNativeReduceScatter(
     const at::Tensor& output,
     const at::Tensor& input,
     const ReduceOp& reduceOp) {
   // Timeouts are rank-local and must never select the collective. Limit the
-  // exchange to the floating types validated for local reduction. Gloo's
-  // math.h reduction loops use an int index within each destination chunk.
+  // exchange to CPU float32/float64 tensors with supported elementwise ops.
   const auto dtype = input.scalar_type();
   if ((dtype != at::kFloat && dtype != at::kDouble) || !input.is_cpu() ||
       !output.is_cpu() || input.layout() != at::kStrided ||
       output.layout() != at::kStrided || input.dim() == 0 ||
-      input.numel() == 0 || output.numel() > std::numeric_limits<int>::max()) {
+      input.numel() == 0) {
+    return false;
+  }
+  const int64_t maxBytes = getReduceScatterAlltoallMaxBytes();
+  const int64_t totalBytes =
+      input.numel() * static_cast<int64_t>(input.element_size());
+  if (maxBytes >= 0 && totalBytes > maxBytes) {
     return false;
   }
   return reduceOp == ReduceOp::SUM || reduceOp == ReduceOp::AVG ||
@@ -1670,8 +1692,26 @@ class AsyncReduceScatterWork : public ProcessGroupGloo::AsyncWork {
   template <typename T>
   void reduceScatter(at::Tensor& input, at::Tensor& output) {
     // Route each chunk to its owner. The receive buffer holds one contribution
-    // from each rank in rank order, and doubles as the reduction workspace.
-    auto received = at::empty_like(input);
+    // from each rank in rank order. Reuse a capped thread-local scratch buffer
+    // to avoid repeated page-fault overhead on medium/large messages.
+    const int64_t neededElems = input.numel();
+    const int64_t neededBytes = neededElems * static_cast<int64_t>(sizeof(T));
+    at::Tensor received;
+    if (neededBytes <= kMaxRetainedReduceScatterScratchBytes) {
+      thread_local at::Tensor scratch;
+      if (!scratch.defined() || scratch.scalar_type() != input.scalar_type() ||
+          scratch.numel() < neededElems) {
+        scratch = at::empty(
+            {neededElems},
+            input.options().memory_format(at::MemoryFormat::Contiguous));
+      }
+      received = scratch.narrow(0, 0, neededElems);
+    } else {
+      received = at::empty(
+          {neededElems},
+          input.options().memory_format(at::MemoryFormat::Contiguous));
+    }
+
     gloo::AlltoallOptions opts(context_);
     opts.setTag(tag_);
     opts.setTimeout(getTimeout());
@@ -1679,17 +1719,42 @@ class AsyncReduceScatterWork : public ProcessGroupGloo::AsyncWork {
     setOutput<T>(opts, received);
     gloo::alltoall(opts);
 
-    const auto count = output.numel();
-    auto* data = received.mutable_data_ptr<T>();
-    const auto reduce = toFunction<T>(reduceOp_);
-    for (const auto rank : c10::irange(1, context_->size)) {
-      reduce(data, data, data + rank * count, count);
+    // Vectorized ATen reduction along dim 0 writes directly into contiguous
+    // `output` without a separate div_ or copy_ pass.
+    std::vector<int64_t> viewShape;
+    viewShape.reserve(output.dim() + 1);
+    viewShape.push_back(context_->size);
+    viewShape.insert(
+        viewShape.end(), output.sizes().begin(), output.sizes().end());
+    auto view = received.view(viewShape);
+
+    at::Tensor target = output.is_contiguous()
+        ? output
+        : at::empty(output.sizes(), output.options());
+    switch (reduceOp_) {
+      case ReduceOp::SUM:
+        at::sum_out(target, view, {0}, false);
+        break;
+      case ReduceOp::AVG:
+        at::mean_out(target, view, {0}, false);
+        break;
+      case ReduceOp::PRODUCT:
+        at::prod_out(target, view, 0, false);
+        break;
+      case ReduceOp::MIN:
+        at::amin_out(target, view, {0}, false);
+        break;
+      case ReduceOp::MAX:
+        at::amax_out(target, view, {0}, false);
+        break;
+      default:
+        TORCH_CHECK(
+            false,
+            "ProcessGroupGloo::reduce_scatter: unsupported reduce op");
     }
-    auto result = received.narrow(0, 0, output.size(0));
-    if (reduceOp_ == ReduceOp::AVG) {
-      result.div_(context_->size);
+    if (!output.is_contiguous()) {
+      output.copy_(target);
     }
-    output.copy_(result);
   }
 
   std::vector<at::Tensor> outputs_;
@@ -2454,7 +2519,7 @@ c10::intrusive_ptr<Work> ProcessGroupGloo::reduce_scatter(
             chunk.sizes() == output.sizes() &&
             canUseNativeReduceScatter(output, chunk, opts.reduceOp);
       })) {
-    auto flat = at::cat(chunks, 0);
+    auto flat = at::cat(chunks, 0).contiguous(at::MemoryFormat::Contiguous);
     return reduce_scatter_single(output, flat, opts);
   }
 
