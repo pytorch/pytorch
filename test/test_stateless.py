@@ -471,6 +471,35 @@ class TestStatelessFunctionalAPI(TestCase):
             parameters['tied_buffer'] = torch.tensor([5.0])
             functional_call(module, parameters, x, tie_weights=True)
 
+    @parametrize("functional_call", [
+        subtest(torch.func.functional_call, "torch_func"),
+        subtest(stateless._functional_call, "stateless")
+    ])
+    def test_tied_weights_three_names_some_given(self, functional_call):
+        class ThreeTied(torch.nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.a = torch.nn.Linear(2, 2, bias=False)
+                self.b = torch.nn.Linear(2, 2, bias=False)
+                self.c = torch.nn.Linear(2, 2, bias=False)
+                self.b.weight = self.a.weight
+                self.c.weight = self.a.weight
+
+            def forward(self, x):
+                return self.a(x) + self.b(x) + self.c(x)
+
+        module = ThreeTied()
+        weight = torch.ones(2, 2)
+        x = torch.ones(1, 2)
+        out = functional_call(module, {'a.weight': weight, 'b.weight': weight}, x, tie_weights=True)
+        self.assertEqual(out, 3 * x @ weight.T)
+
+        with self.assertRaisesRegex(
+            ValueError,
+            re.escape("functional_call got multiple values for keys ['a.weight', 'b.weight']"),
+        ):
+            functional_call(module, {'a.weight': weight, 'b.weight': torch.zeros(2, 2)}, x, tie_weights=True)
+
     def test_tied_weights_no_error_without_flag(self):
         module = MockTiedModule()
         weight = torch.tensor([[1.0]])
