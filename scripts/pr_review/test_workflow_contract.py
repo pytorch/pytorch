@@ -3028,11 +3028,21 @@ class TestTheFindingsPathIsPinned(unittest.TestCase):
     def test_every_env_var_that_names_it_is_present_and_agrees(self):
         # Presence asserted FIRST. Iterating matches alone made DELETING a
         # binding pass vacuously.
-        for var in ("FINDINGS_FILE",):
-            values = env_values(self.review, var)
-            self.assertTrue(values, f"{var} is no longer set in the review job")
-            for value in values:
-                self.assertEqual(value, self.EXPECTED, f"{var} drifted to {value!r}")
+        # review_sandbox writes and sanitizes the file in its own steps.
+        text = strip_comments(STAGE2.read_text())
+        for job in ("review", "review_sandbox"):
+            block = job_block(text, job)
+            for step in (
+                "Write stage B's result to the findings file",
+                "Sanitize the verdict",
+            ):
+                env = mapping_items(indented_block(named_step(block, step), "env"))
+                self.assertEqual(env.get("FINDINGS_FILE"), self.EXPECTED, (job, step))
+            for var in ("FINDINGS_FILE",):
+                for value in env_values(block, var):
+                    self.assertEqual(
+                        value, self.EXPECTED, f"{job}: {var} drifted to {value!r}"
+                    )
 
     def test_no_model_step_is_granted_the_file(self):
         # Stage B returns its result through `--json-schema`; a trusted step
@@ -3078,6 +3088,10 @@ class TestNoWorkflowSetsAnUnmodelledEnvironmentName(unittest.TestCase):
             "GH_TOKEN",
             "HARNESS",
             "HARNESS_VERSION",
+            # review_sandbox's stage B result: the action's file, and whether
+            # it read one.
+            "HAS_STRUCTURED_OUTPUT",
+            "OUTPUTS_DIR",
             "HEAD_SHA",
             "HEAD_TREE_SHA",
             # Stage A's appended system prompt, read by base-action.
@@ -8146,32 +8160,58 @@ class TestTheSandboxReviewIsTheHostedOne(unittest.TestCase):
         )
 
     def test_the_verdict_leaves_the_job_as_it_leaves_review(self):
-        """The findings and upload steps are `review`'s, so `publish` reads either
-        job's artifact alike."""
-        for name in (
-            "Write stage B's result to the findings file",
-            "Upload the sanitized verdict",
-        ):
-            with self.subTest(step=name):
-                self.assertEqual(
-                    named_step(self.job, name), named_step(self.review, name)
-                )
-        self.assertEqual(step_if(self.job, "Upload the sanitized verdict"), "always()")
-        for structured in ('{"verdict":"x"}', ""):
+        """The upload step is `review`'s, and the findings file holds the same
+        JSON, so `publish` reads either job's artifact alike."""
+        name = "Upload the sanitized verdict"
+        self.assertEqual(named_step(self.job, name), named_step(self.review, name))
+        self.assertEqual(step_if(self.job, name), "always()")
+        write = "Write stage B's result to the findings file"
+        self.assertEqual(step_if(self.job, write), step_if(self.review, write))
+
+    def test_the_findings_file_is_copied_not_passed_through_the_environment(self):
+        """Stage B's JSON reaches the findings file as the action's file: an
+        environment variable over 128 KiB fails the step (E2BIG)."""
+        step = named_step(self.job, "Write stage B's result to the findings file")
+        self.assertEqual(
+            mapping_items(indented_block(step, "env")),
+            {
+                "FINDINGS_FILE": TestTheFindingsPathIsPinned.EXPECTED,
+                "OUTPUTS_DIR": "${{ steps.claude.outputs.outputs-dir }}",
+                "HAS_STRUCTURED_OUTPUT": (
+                    "${{ steps.claude.outputs.structured_output != '' }}"
+                ),
+            },
+        )
+        big = json.dumps({"verdict": "x", "summary": "s" * 200_000})
+        for has, written in (("true", big), ("false", big), ("false", None)):
             with (
-                self.subTest(structured=structured),
+                self.subTest(has=has, written=written is not None),
                 tempfile.TemporaryDirectory() as td,
             ):
+                outputs = Path(td) / "outputs"
+                outputs.mkdir()
+                if written is not None:
+                    (outputs / "structured_output.json").write_text(written)
                 findings = Path(td) / "findings.json"
                 proc, _ = run_step(
                     self.raw,
                     "Write stage B's result to the findings file",
                     td,
-                    {"FINDINGS_FILE": str(findings), "STRUCTURED_OUTPUT": structured},
+                    {
+                        "FINDINGS_FILE": str(findings),
+                        "OUTPUTS_DIR": str(outputs),
+                        "HAS_STRUCTURED_OUTPUT": has,
+                    },
                     {},
                 )
                 self.assertEqual(proc.returncode, 0, proc.stderr)
-                self.assertEqual(findings.exists(), bool(structured))
+                if has == "true":
+                    self.assertEqual(findings.read_text(), big)
+                else:
+                    # The action left `structured_output` unset: no JSON, or
+                    # JSON it refused. Either way there is nothing to read.
+                    self.assertFalse(findings.exists())
+                    self.assertIn("no structured output", proc.stdout)
 
     def test_the_diff_step_builds_the_inputs_and_checks_out_nothing(self):
         with tempfile.TemporaryDirectory() as td:

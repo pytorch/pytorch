@@ -1669,11 +1669,14 @@ jobs:
         if: always() && steps.arev.outcome == 'success'
         env:
           FINDINGS_FILE: ${{ runner.temp }}/pr-review-findings.json
-          STRUCTURED_OUTPUT: ${{ steps.claude.outputs.structured_output }}
+          # The file the action read `structured_output` from, not the value:
+          # an environment variable over 128 KiB fails the step outright.
+          OUTPUTS_DIR: ${{ steps.claude.outputs.outputs-dir }}
+          HAS_STRUCTURED_OUTPUT: ${{ steps.claude.outputs.structured_output != '' }}
         run: |
           set -euo pipefail
-          if [ -n "$STRUCTURED_OUTPUT" ]; then
-            printf '%s' "$STRUCTURED_OUTPUT" > "$FINDINGS_FILE"
+          if [ "$HAS_STRUCTURED_OUTPUT" = "true" ]; then
+            cp "$OUTPUTS_DIR/structured_output.json" "$FINDINGS_FILE"
           else
             echo "::warning::stage B returned no structured output"
           fi
