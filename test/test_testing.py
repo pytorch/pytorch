@@ -51,7 +51,8 @@ from torch.testing._internal.common_device_type import \
     (PYTORCH_TESTING_DEVICE_EXCEPT_FOR_KEY, PYTORCH_TESTING_DEVICE_ONLY_FOR_KEY, dtypes,
      get_device_type_test_bases, instantiate_device_type_tests, onlyCPU, onlyCUDA, onlyNativeDeviceTypes,
      deviceCountAtLeast, ops, expectedFailureMeta, OpDTypes, skipCPUIf, skipCUDAIf, skipCUDAIfNoMagma, skipIf,
-     DeviceTypeTestBase, PrivateUse1TestBase, preserves_device_selection, MPSTestBase, CPUTestBase, onlyAccelerator)
+     DeviceTypeTestBase, PrivateUse1TestBase, preserves_device_selection, MPSTestBase, CPUTestBase, onlyAccelerator,
+     xfailOn)
 from torch.testing._internal.common_methods_invocations import op_db
 from torch.testing._internal import common_cuda, opinfo
 from torch.testing._internal.common_dtype import all_types_and_complex_and, floating_types
@@ -4417,6 +4418,43 @@ class TestTestParametrizationDeviceType(TestCase):
 
 instantiate_parametrized_tests(TestTestParametrization)
 instantiate_device_type_tests(TestTestParametrizationDeviceType, globals())
+
+
+class TestXfailOn(TestCase):
+    class _FakeTest:
+        def __init__(self, device_type):
+            self.device_type = device_type
+
+    def test_runs_on_other_device(self):
+        @xfailOn("xpu", msg="issue")
+        def test_fn(slf):
+            return "ran"
+
+        self.assertEqual(test_fn(self._FakeTest("cpu")), "ran")
+
+    def test_unexpected_success(self):
+        @xfailOn("xpu", msg="issue")
+        def test_fn(slf):
+            pass
+
+        with self.assertRaisesRegex(AssertionError, "Unexpected success: issue"):
+            test_fn(self._FakeTest("xpu"))
+
+    def test_failure_is_xfailed(self):
+        @xfailOn("xpu", msg="issue")
+        def test_fn(slf):
+            raise RuntimeError("boom")
+
+        # unittest reports a skip, pytest an xfail; neither surfaces the error
+        with self.assertRaises(BaseException) as cm:
+            test_fn(self._FakeTest("xpu"))
+        self.assertIn(type(cm.exception).__name__, ("SkipTest", "XFailed"))
+
+    def test_requires_device_type_and_msg(self):
+        with self.assertRaises(ValueError):
+            xfailOn(msg="issue")
+        with self.assertRaises(TypeError):
+            xfailOn("xpu")
 
 
 class TestImports(TestCase):
