@@ -854,6 +854,18 @@ def _zes_check(rc: int, msg: str) -> None:
         raise RuntimeError(f"{msg} (rc={rc})")
 
 
+def _zes_matches_subdevice(props: Any, subdevice_id: int | None) -> bool:
+    r"""Return whether the handle's subdevice matches ``subdevice_id`` (``None`` means the root device).
+
+    Note [telemetry handle selection]:
+    For tiled dGPUs, match the handle whose ``subdeviceId`` equals ``subdevice_id``.
+    For non-tiled devices, match the root-level (non-subdevice) handle.
+    """
+    if subdevice_id is None:
+        return not props.onSubdevice
+    return bool(props.onSubdevice) and props.subdeviceId == subdevice_id
+
+
 def _get_zes_device_info(device: Device = None) -> _ZesDeviceInfo:
     r"""Return the cached Level Zero Sysman device info for the specified device.
 
@@ -904,9 +916,7 @@ def _get_zes_temperature_handle(device: Device = None) -> c_void_p:
     device_handle = info.device_handle
     subdevice_id = info.subdevice_id
 
-    # Note [telemetry handle selection]:
-    # For tiled dGPUs, pick the handle whose subdeviceId matches.
-    # For non-tiled devices, pick the root-level (non-subdevice) handle.
+    # See Note [telemetry handle selection]
     temp_count = c_uint32(0)
     # TODO: zesDeviceEnumTemperatureSensors does not return ZE_RESULT_ERROR_INSUFFICIENT_PERMISSIONS on privilege errors on Xe2+.
     rc = pyzes.zesDeviceEnumTemperatureSensors(device_handle, byref(temp_count), None)
@@ -936,14 +946,10 @@ def _get_zes_temperature_handle(device: Device = None) -> c_void_p:
         )
         if temp_props.type != pyzes.ZES_TEMP_SENSORS_GPU:
             continue
-        if subdevice_id is not None:
-            if temp_props.onSubdevice and temp_props.subdeviceId == subdevice_id:
-                temperature_handle = temp_handle
-                break
-        else:
-            if not temp_props.onSubdevice:
-                temperature_handle = temp_handle
-                break
+        if not _zes_matches_subdevice(temp_props, subdevice_id):
+            continue
+        temperature_handle = temp_handle
+        break
 
     if temperature_handle is None:
         raise RuntimeError("No Level Zero Sysman GPU temperature handle found.")
@@ -1031,14 +1037,10 @@ def _get_zes_frequency_handle(device: Device = None) -> c_void_p:
         )
         if freq_props.type != pyzes.ZES_FREQ_DOMAIN_GPU:
             continue
-        if subdevice_id is not None:
-            if freq_props.onSubdevice and freq_props.subdeviceId == subdevice_id:
-                frequency_handle = freq_handle
-                break
-        else:
-            if not freq_props.onSubdevice:
-                frequency_handle = freq_handle
-                break
+        if not _zes_matches_subdevice(freq_props, subdevice_id):
+            continue
+        frequency_handle = freq_handle
+        break
 
     if frequency_handle is None:
         raise RuntimeError("No Level Zero Sysman GPU frequency handle found.")
@@ -1123,16 +1125,11 @@ def _get_zes_power_handle(device: Device = None) -> c_void_p:
             pyzes.ZES_POWER_DOMAIN_PACKAGE,
         ):
             continue
-        if subdevice_id is not None:
-            if pwr_props.onSubdevice and pwr_props.subdeviceId == subdevice_id:
-                power_handle = pwr_handle
-                if ext_pwr_props.domain == pyzes.ZES_POWER_DOMAIN_CARD:
-                    break
-        else:
-            if not pwr_props.onSubdevice:
-                power_handle = pwr_handle
-                if ext_pwr_props.domain == pyzes.ZES_POWER_DOMAIN_CARD:
-                    break
+        if not _zes_matches_subdevice(pwr_props, subdevice_id):
+            continue
+        power_handle = pwr_handle
+        if ext_pwr_props.domain == pyzes.ZES_POWER_DOMAIN_CARD:
+            break
 
     if power_handle is None:
         raise RuntimeError("No Level Zero Sysman GPU power handle found.")
@@ -1193,11 +1190,13 @@ def power_draw(device: Device = None) -> float:
 def _get_zes_engine_handle(device: Device = None) -> c_void_p:
     r"""Return the Level Zero Sysman compute engine group handle for the specified device.
 
-    Returns the ``ZES_ENGINE_GROUP_COMPUTE_ALL`` handle if available, otherwise
-    the first ``ZES_ENGINE_GROUP_COMPUTE_SINGLE`` handle for simplicity.
+    Prefers ``ZES_ENGINE_GROUP_COMPUTE_ALL`` if available, and falls back to
+    ``ZES_ENGINE_GROUP_COMPUTE_SINGLE``. The i915 driver only exposes
+    ``ZES_ENGINE_GROUP_COMPUTE_SINGLE`` (whereas the xe driver exposes both),
+    and GPUs using i915 only have a single CCS engine.
 
     The result is cached in ``_ZesDeviceInfo.engine_handle`` so that
-    repeated calls skip group enumeration.  ``_cached_zes_device_infos``
+    repeated calls skip group enumeration. ``_cached_zes_device_infos``
     is lazily populated on the first call.
 
     Args:
@@ -1248,16 +1247,11 @@ def _get_zes_engine_handle(device: Device = None) -> c_void_p:
             pyzes.ZES_ENGINE_GROUP_COMPUTE_SINGLE,
         ):
             continue
-        if subdevice_id is not None:
-            if not eng_props.onSubdevice or eng_props.subdeviceId != subdevice_id:
-                continue
-        elif eng_props.onSubdevice:
+        if not _zes_matches_subdevice(eng_props, subdevice_id):
             continue
+        engine_handle = eng_handle
         if eng_props.type == pyzes.ZES_ENGINE_GROUP_COMPUTE_ALL:
-            engine_handle = eng_handle
             break
-        if engine_handle is None:
-            engine_handle = eng_handle
 
     if engine_handle is None:
         raise RuntimeError("No Level Zero Sysman GPU engine handle found.")
@@ -1360,14 +1354,10 @@ def _zes_get_memory_handle(device: Device = None) -> c_void_p:
         )
         if mem_props.location != pyzes.ZES_MEM_LOC_DEVICE:
             continue
-        if subdevice_id is not None:
-            if mem_props.onSubdevice and mem_props.subdeviceId == subdevice_id:
-                memory_handle = mem_handle
-                break
-        else:
-            if not mem_props.onSubdevice:
-                memory_handle = mem_handle
-                break
+        if not _zes_matches_subdevice(mem_props, subdevice_id):
+            continue
+        memory_handle = mem_handle
+        break
 
     if memory_handle is None:
         raise RuntimeError("No Level Zero Sysman GPU memory handle found.")
