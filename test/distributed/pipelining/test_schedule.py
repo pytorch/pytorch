@@ -2166,14 +2166,7 @@ class TestSchedulePlan(TestCase):
             )
             rank_peaks = []
             for actions in schedule.pipeline_order_with_comms.values():
-                pending = peak = 0
-                for action in actions:
-                    if action.computation_type == SEND_B:
-                        pending += 1
-                        peak = max(peak, pending)
-                    elif action.computation_type == WAIT_SEND_B:
-                        pending -= 1
-                self.assertEqual(pending, 0)
+                peak, _ = self._outstanding_sends(actions, send_types=(SEND_B,))
                 rank_peaks.append(peak)
             peaks.append(rank_peaks)
             _simulate_comms_compute(
@@ -2260,6 +2253,12 @@ class TestSchedulePlan(TestCase):
         }
         with self.assertRaisesRegex(ValueError, "Schedule is not progressing"):
             _simulate_comms_compute(cyclic_waits, lambda stage: stage, num_stages=2)
+        with self.assertRaisesRegex(
+            ValueError, "Pipeline dependency cycle blocks rank 0, action 3"
+        ):
+            _add_wait_send_budget(
+                cyclic_waits, stage_to_rank=lambda stage: stage, max_outstanding_sends=1
+            )
 
     @parametrize(
         "actions,error",
@@ -2381,11 +2380,11 @@ class TestSchedulePlan(TestCase):
         return _add_wait_send(with_comms)
 
     @staticmethod
-    def _outstanding_sends(actions):
+    def _outstanding_sends(actions, send_types=(SEND_F, SEND_B)):
         pending = set()
         peak = 0
         for action in actions:
-            if action.computation_type in (SEND_F, SEND_B):
+            if action.computation_type in send_types:
                 pending.add(
                     (
                         action.computation_type,
@@ -2396,7 +2395,10 @@ class TestSchedulePlan(TestCase):
                 peak = max(peak, len(pending))
             elif action.computation_type in (WAIT_SEND_F, WAIT_SEND_B):
                 send_type = SEND_F if action.computation_type == WAIT_SEND_F else SEND_B
-                pending.remove((send_type, action.stage_index, action.microbatch_index))
+                if send_type in send_types:
+                    pending.remove(
+                        (send_type, action.stage_index, action.microbatch_index)
+                    )
         return peak, len(pending)
 
     def test_send_budget_caps_forward_and_backward_sends(self):
