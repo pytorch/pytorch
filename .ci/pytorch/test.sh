@@ -2752,7 +2752,7 @@ test_torchtitan() {
     export OUTPUT_DIR="${PWD}/artifacts-to-be-uploaded"
   fi
 
-  # The runner reads GPU_ARCH_TYPE and forwards it as --gpu_arch_type.
+  # torchtitan's `pytorch_ci_test_runner.sh` reads `GPU_ARCH_TYPE` and forwards it as `--gpu_arch_type` (as of pytorch/torchtitan #6900).
   # Without that, ROCm loss comparison uses the A10G golden numerics.
   if [[ "${BUILD_ENVIRONMENT}" == *rocm* ]]; then
     export GPU_ARCH_TYPE=rocm
