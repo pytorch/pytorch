@@ -8,12 +8,13 @@ import unittest.mock
 from collections import defaultdict
 
 import yaml
-from tools.autograd import gen_autograd_functions, load_derivatives
+from tools.autograd import gen_autograd_functions, gen_variable_type, load_derivatives
 from tools.pyi.gen_pyi import generate_type_hints
 from tools.test.codegen_test_utils import gen_register_dispatch_key
 
 # usort: skip
 from torchgen import dest
+from torchgen.api.autograd import NativeFunctionWithDifferentiabilityInfo
 from torchgen.api.lazy import LazyIrSchema
 from torchgen.api.python import argument_type_str, PythonSignatureGroup, signature
 from torchgen.api.types import BaseCppType, CppSignatureGroup, DispatcherSignature
@@ -221,6 +222,35 @@ class TestCreateDerivative(unittest.TestCase):
                 op_counter=typing.Counter[str](),
                 used_dispatch_keys=set(),
             )
+
+
+class TestGenVariableType(unittest.TestCase):
+    def test_history_overload(self) -> None:
+        flattened_result = "set_history(flatten_tensor_args( result ), grad_fn)"
+        for schema, expected in (
+            ("foo(Tensor self) -> Tensor", "set_history(result, grad_fn)"),
+            ("foo_(Tensor(a!) self) -> Tensor(a!)", "rebase_history(self, grad_fn)"),
+            ("foo(Tensor self) -> (Tensor x, bool y)", "set_history(x, grad_fn)"),
+            ("foo(Tensor self) -> Tensor?", flattened_result),
+            ("foo(Tensor self) -> Tensor[]", flattened_result),
+            (
+                "foo(Tensor self) -> (Tensor, Tensor)",
+                "set_history(flatten_tensor_args( result0, result1 ), grad_fn)",
+            ),
+            (
+                "foo.out(Tensor self, *, Tensor(a!) a, Tensor(b!) b) -> (Tensor(a!), Tensor(b!))",
+                "rebase_history(flatten_tensor_args( a, b ), grad_fn)",
+            ),
+        ):
+            with self.subTest(schema=schema):
+                f, _ = NativeFunction.from_yaml(
+                    {"func": schema, "dispatch": {"CPU": "foo_cpu"}},
+                    loc=Location(__file__, 1),
+                    valid_tags=set(),
+                )
+                fn = NativeFunctionWithDifferentiabilityInfo(f, None, None)
+                body = gen_variable_type.emit_body(fn, "Default")
+                self.assertIn(expected, "\n".join(body))
 
 
 class TestGenAutogradFunctions(unittest.TestCase):
