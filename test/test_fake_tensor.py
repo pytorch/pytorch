@@ -942,6 +942,26 @@ class TestFakeTensor(_TestFakeTensorHelpers, TestCase):
         self.assertNotIn("fake_device", reconstructed.__dict__)
         self.assertEqual(reconstructed.to("meta").fake_device, torch.device("meta"))
 
+    @skipIfCppFakeTensor("exercises Python FakeTensor construction")
+    def test_constructor_arguments(self):
+        with FakeTensorMode() as mode:
+            elem = torch.empty(2, 2, device="meta")
+            for kwargs in (
+                {"device": "cpu"},
+                {"device": torch.device("cpu")},
+                {"fake_device": torch.device("cpu")},
+                {"_fake_device": torch.device("cpu")},
+                {"device": "cpu", "fake_device": torch.device("cpu")},
+                {"device": "cpu", "_nonzero_memo": None, "_item_memo_vc": 1},
+            ):
+                fake = FakeTensor(mode, elem, **kwargs)
+                self.assertEqual(fake.fake_device, torch.device("cpu"))
+
+            with self.assertRaisesRegex(TypeError, "missing required argument: 'dev"):
+                FakeTensor(mode, elem)
+            with self.assertRaisesRegex(TypeError, "unexpected keyword argument 'b'"):
+                FakeTensor(mode, elem, "cpu", _item_memo=None, b=1, a=2)
+
     @skipIfCppFakeTensor("exercises Python FakeTensor memo attributes")
     def test_new_fake_tensor_memo_state(self):
         with FakeTensorMode(shape_env=ShapeEnv()):
