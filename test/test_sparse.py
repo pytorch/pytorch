@@ -20,8 +20,8 @@ from typing import Any
 from torch.testing._internal.common_cuda import \
     (ROCM_VERSION, SM80OrLater)
 from torch.testing._internal.common_device_type import \
-    (instantiate_device_type_tests, ops, dtypes, dtypesIfCUDA, dtypesIfMPS, dtypesIfXPU, onlyCPU, precisionOverride,
-     deviceCountAtLeast, OpDTypes, onlyNativeDeviceTypes, skipCUDAIf, expectedFailureMPS, expectedFailureXPU,
+    (instantiate_device_type_tests, ops, dtypes, dtypesIfCUDA, dtypesIfMPS, dtypesIfXPU, precisionOverride,
+     deviceCountAtLeast, OpDTypes, skipCUDAIf, expectedFailureMPS, expectedFailureXPU,
      onlyAccelerator, largeTensorTest)
 from torch.testing._internal.common_methods_invocations import \
     (op_db, reduction_ops, sparse_unary_ufuncs, sparse_masked_reduction_ops, binary_ufuncs)
@@ -756,6 +756,157 @@ class TestSparseOnlyCPU(TestSparseBase):
         test_shape(0, 100, 100, 0)
         test_shape(1000, 0, 100, 0)
         test_shape(1000, 100, 0, 0)
+
+    @all_sparse_layouts('layout', include_strided=False)
+    @dtypes(torch.double)
+    def test_dataloader(self, device, layout, dtype):
+
+        data = list(self.generate_simple_inputs(layout, device=device, dtype=dtype))
+
+        dataset = _SparseDataset(data)
+        loader = torch.utils.data.DataLoader(dataset, batch_size=None, num_workers=2)
+
+        loaded_data = list(loader)
+        self.assertEqual(data, loaded_data)
+
+    @unittest.skipIf(not torch.cuda.is_available(), 'requires cuda')
+    @all_sparse_layouts('layout', include_strided=True)
+    def test_constructor_pin_memory(self, device, layout):
+        """Tests sparse_xyz_tensor(indices, values, pin_memory=True)
+        """
+        self.assertEqual(device, "cpu")
+        for t in self.generate_simple_inputs(
+                layout, device=device, dtype=torch.float64,
+                enable_zero_sized=False,  # pinning zero-sized tensors is a no-op
+                pin_memory=True,
+        ):
+            if layout is torch.sparse_coo:
+                self.assertTrue(t._indices().is_pinned())
+                self.assertTrue(t._values().is_pinned())
+            elif layout in {torch.sparse_csr, torch.sparse_bsr}:
+                self.assertTrue(t.crow_indices().is_pinned())
+                self.assertTrue(t.col_indices().is_pinned())
+                self.assertTrue(t.values().is_pinned())
+            elif layout in {torch.sparse_csc, torch.sparse_bsc}:
+                self.assertTrue(t.ccol_indices().is_pinned())
+                self.assertTrue(t.row_indices().is_pinned())
+                self.assertTrue(t.values().is_pinned())
+            elif layout is torch.strided:
+                pass
+            else:
+                raise AssertionError(f"unreachable: layout={layout}")
+            self.assertTrue(t.is_pinned())
+
+    @unittest.skipIf(not torch.cuda.is_available(), 'requires cuda')
+    @all_sparse_layouts('layout', include_strided=True)
+    def test_method_pin_memory(self, device, layout):
+        """Tests sparse_xyz_tensor(indices, values, pin_memory=False).pin_memory()
+        """
+
+        for t_ in self.generate_simple_inputs(
+                layout, device=device, dtype=torch.float64,
+                enable_zero_sized=False,  # pinning zero-sized tensors is a no-op
+                pin_memory=False,         # no pinning
+        ):
+            t = t_.pin_memory()
+            self.assertTrue(t.is_pinned())
+
+            # registering a non-pinned tensor with CUDA memory is a
+            # clone operation
+            self.assertFalse(t_.is_pinned())
+
+            # registering already pinned tensor with CUDA memory is an
+            # identity operation:
+            t2 = t.pin_memory()
+            self.assertTrue(t2 is t)
+
+            if layout is torch.sparse_coo:
+                self.assertTrue(t._indices().is_pinned())
+                self.assertTrue(t._values().is_pinned())
+                self.assertFalse(t_._indices().is_pinned())
+                self.assertFalse(t_._values().is_pinned())
+            elif layout in {torch.sparse_csr, torch.sparse_bsr}:
+                self.assertTrue(t.crow_indices().is_pinned())
+                self.assertTrue(t.col_indices().is_pinned())
+                self.assertTrue(t.values().is_pinned())
+                self.assertFalse(t_.crow_indices().is_pinned())
+                self.assertFalse(t_.col_indices().is_pinned())
+                self.assertFalse(t_.values().is_pinned())
+            elif layout in {torch.sparse_csc, torch.sparse_bsc}:
+                self.assertTrue(t.ccol_indices().is_pinned())
+                self.assertTrue(t.row_indices().is_pinned())
+                self.assertTrue(t.values().is_pinned())
+                self.assertFalse(t_.ccol_indices().is_pinned())
+                self.assertFalse(t_.row_indices().is_pinned())
+                self.assertFalse(t_.values().is_pinned())
+            elif layout is torch.strided:
+                pass
+            else:
+                raise AssertionError(f"unreachable: layout={layout}")
+
+
+    @unittest.skipIf(not torch.cuda.is_available(), 'requires cuda')
+    @all_sparse_layouts('layout', include_strided=True)
+    def test_constructor_pinned_memory(self, device, layout):
+        """Tests sparse_xyz_tensor(indices.pin_memory(device), values.pin_memory(device))
+        """
+        pin_memory_device = "cuda"
+        for t in self.generate_simple_inputs(
+                layout, device=device, dtype=torch.float64,
+                enable_zero_sized=False,     # pinning zero-sized tensors is a no-op
+                pin_memory=None,             # constructor does not specify pin_memory=...
+                members_pin_memory=True,     # indices and values are pinned
+        ):
+            if layout is torch.sparse_coo:
+                self.assertTrue(t._indices().is_pinned())
+                self.assertTrue(t._values().is_pinned())
+            elif layout in {torch.sparse_csr, torch.sparse_bsr}:
+                self.assertTrue(t.crow_indices().is_pinned())
+                self.assertTrue(t.col_indices().is_pinned())
+                self.assertTrue(t.values().is_pinned())
+            elif layout in {torch.sparse_csc, torch.sparse_bsc}:
+                self.assertTrue(t.ccol_indices().is_pinned())
+                self.assertTrue(t.row_indices().is_pinned())
+                self.assertTrue(t.values().is_pinned())
+            elif layout is torch.strided:
+                pass
+            else:
+                raise AssertionError(f"unreachable: layout={layout}")
+            self.assertTrue(t.is_pinned())
+
+    @unittest.skipIf(not torch.cuda.is_available(), 'requires cuda')
+    @all_sparse_layouts('layout', include_strided=False)
+    def test_constructor_mismatched_pinned_memory(self, device, layout):
+        """Test the failure to construct sparse tensor from indices and values
+        that have different pinning states.
+        """
+        def generic_constructor(*args, **kwargs):
+            if layout in {torch.sparse_csr, torch.sparse_csc, torch.sparse_bsr, torch.sparse_bsc}:
+                kwargs.update(layout=layout)
+                return torch.sparse_compressed_tensor(*args, **kwargs)
+            elif layout is torch.sparse_coo:
+                return torch.sparse_coo_tensor(*args, **kwargs)
+            else:
+                raise NotImplementedError(layout)
+
+        for args, kwargs in self.generate_simple_inputs(
+                layout, device=device, dtype=torch.float64,
+                enable_zero_sized=False,     # pinning zero-sized tensors is a no-op
+                output_tensor=False):
+
+            # indices are pinned, values is a non-pinned tensor
+            args1 = (args[0].pin_memory(), *args[1:])
+
+            # indices are non-pinned, values is a pinned tensor
+            args2 = (*args[:-1], args[-1].pin_memory())
+
+            with self.assertRaisesRegex(
+                    RuntimeError, r"memory pinning of \w*indices \(=1\) must match memory pinning of values \(=0\)"):
+                generic_constructor(*args1, **kwargs)
+
+            with self.assertRaisesRegex(
+                    RuntimeError, r"memory pinning of \w*indices \(=0\) must match memory pinning of values \(=1\)"):
+                generic_constructor(*args2, **kwargs)
 
 
 class TestSparse(TestSparseBase):
@@ -5162,7 +5313,7 @@ class TestSparseMeta(TestCase):
 
 
 class _SparseDataset(torch.utils.data.Dataset):
-    # An utility class used in TestSparseAny.test_dataloader method.
+    # An utility class used in TestSparseOnlyCPU.test_dataloader method.
 
     def __init__(self, sparse_tensors):
         self.sparse_tensors = sparse_tensors
@@ -5175,6 +5326,7 @@ class _SparseDataset(torch.utils.data.Dataset):
 
 
 class TestSparseAny(TestCase):
+    hw_classification = HardwareClassification.ACCELERATOR
 
     @all_sparse_layouts('layout', include_strided=False)
     def test_constructor_autograd(self, device, layout):
@@ -5442,7 +5594,6 @@ class TestSparseAny(TestCase):
             torch._validate_sparse_compressed_tensor_args(compressed_indices, plain_indices, r.values(), r.shape, r.layout)
             self.assertEqual(r, t)
 
-    @onlyNativeDeviceTypes
     @suppress_warnings
     @ops(reduction_ops_with_sparse_support)
     @precisionOverride({torch.bfloat16: 5e-4, torch.float16: 5e-3})
@@ -5463,7 +5614,6 @@ class TestSparseAny(TestCase):
             # we count samples to avoid false-positive test reports
             self.skipTest('no sample inputs')
 
-    @onlyNativeDeviceTypes
     @suppress_warnings
     @ops(reduction_ops_with_sparse_support, allowed_dtypes=(torch.float32, torch.float64, torch.complex64, torch.complex128))
     @all_sparse_layouts('layout', include_strided=False)
@@ -5486,7 +5636,6 @@ class TestSparseAny(TestCase):
             # we count samples to avoid false-positive test reports
             self.skipTest('no sample inputs')
 
-    @onlyNativeDeviceTypes
     @suppress_warnings
     @parametrize("mth", [subtest(mth, name=mth.__name__)
                          for mth in [torch.Tensor.is_coalesced,
@@ -5532,7 +5681,6 @@ class TestSparseAny(TestCase):
             with self.assertRaisesRegex(RuntimeError, expected_behaviour[1]):
                 mth(inp)
 
-    @onlyNativeDeviceTypes
     @all_sparse_layouts('layout', include_strided=not True)
     @dtypes(torch.float64, torch.cdouble)
     @parametrize("masked", [subtest(False, name='sparse'), subtest(True, name='masked')])
@@ -5579,7 +5727,6 @@ class TestSparseAny(TestCase):
         else:
             torch.autograd.gradcheck(mm, (x, y), fast_mode=fast_mode, masked=masked)
 
-    @onlyNativeDeviceTypes
     @suppress_warnings
     @ops(binary_ufuncs_with_sparse_support)
     @all_sparse_layouts('layout', include_strided=False)
@@ -5619,10 +5766,8 @@ class TestSparseAny(TestCase):
                 raise
             self.assertEqual(result, dense)
 
-    @onlyCPU
-    @all_sparse_layouts('layout', include_strided=True)
     @dtypes(torch.double)
-    def test_to_sparse_identity(self, device, layout, dtype):
+    def test_to_sparse_identity(self, device, dtype):
         for dense_dim in range(4):
             x_dense = torch.eye(dense_dim, dtype=dtype, device=device)
             for sparse_dim_in in range(1, dense_dim):
@@ -5638,7 +5783,6 @@ class TestSparseAny(TestCase):
                             x_sparse.to_sparse(sparse_dim_out)
 
 
-    @onlyNativeDeviceTypes
     @suppress_warnings
     @ops(like_fns_with_sparse_support)
     @all_sparse_layouts('layout', include_strided=False)
@@ -5695,7 +5839,6 @@ class TestSparseAny(TestCase):
                                                               result.shape, result.layout)
 
     @all_sparse_layouts('mask_layout', include_strided=False)
-    @onlyNativeDeviceTypes
     @dtypes(*all_types_and_complex_and(torch.half, torch.bool, torch.bfloat16))
     def test_sparse_mask(self, mask_layout, device, dtype):
         input_layout = torch.strided
@@ -5778,163 +5921,6 @@ class TestSparseAny(TestCase):
 
                 gradcheck(func, x.requires_grad_(True), masked=masked, fast_mode=fast_mode)
 
-    @onlyCPU
-    @all_sparse_layouts('layout', include_strided=False)
-    @dtypes(torch.double)
-    def test_dataloader(self, device, layout, dtype):
-
-        data = list(self.generate_simple_inputs(layout, device=device, dtype=dtype))
-
-        dataset = _SparseDataset(data)
-        loader = torch.utils.data.DataLoader(dataset, batch_size=None, num_workers=2)
-
-        loaded_data = list(loader)
-        self.assertEqual(data, loaded_data)
-
-    @unittest.skipIf(not torch.cuda.is_available(), 'requires cuda')
-    @onlyCPU
-    @all_sparse_layouts('layout', include_strided=True)
-    def test_constructor_pin_memory(self, device, layout):
-        """Tests sparse_xyz_tensor(indices, values, pin_memory=True)
-        """
-        self.assertEqual(device, "cpu")
-        for t in self.generate_simple_inputs(
-                layout, device=device, dtype=torch.float64,
-                enable_zero_sized=False,  # pinning zero-sized tensors is a no-op
-                pin_memory=True,
-        ):
-            if layout is torch.sparse_coo:
-                self.assertTrue(t._indices().is_pinned())
-                self.assertTrue(t._values().is_pinned())
-            elif layout in {torch.sparse_csr, torch.sparse_bsr}:
-                self.assertTrue(t.crow_indices().is_pinned())
-                self.assertTrue(t.col_indices().is_pinned())
-                self.assertTrue(t.values().is_pinned())
-            elif layout in {torch.sparse_csc, torch.sparse_bsc}:
-                self.assertTrue(t.ccol_indices().is_pinned())
-                self.assertTrue(t.row_indices().is_pinned())
-                self.assertTrue(t.values().is_pinned())
-            elif layout is torch.strided:
-                pass
-            else:
-                raise AssertionError(f"unreachable: layout={layout}")
-            self.assertTrue(t.is_pinned())
-
-    @unittest.skipIf(not torch.cuda.is_available(), 'requires cuda')
-    @onlyCPU
-    @all_sparse_layouts('layout', include_strided=True)
-    def test_method_pin_memory(self, device, layout):
-        """Tests sparse_xyz_tensor(indices, values, pin_memory=False).pin_memory()
-        """
-
-        for t_ in self.generate_simple_inputs(
-                layout, device=device, dtype=torch.float64,
-                enable_zero_sized=False,  # pinning zero-sized tensors is a no-op
-                pin_memory=False,         # no pinning
-        ):
-            t = t_.pin_memory()
-            self.assertTrue(t.is_pinned())
-
-            # registering a non-pinned tensor with CUDA memory is a
-            # clone operation
-            self.assertFalse(t_.is_pinned())
-
-            # registering already pinned tensor with CUDA memory is an
-            # identity operation:
-            t2 = t.pin_memory()
-            self.assertTrue(t2 is t)
-
-            if layout is torch.sparse_coo:
-                self.assertTrue(t._indices().is_pinned())
-                self.assertTrue(t._values().is_pinned())
-                self.assertFalse(t_._indices().is_pinned())
-                self.assertFalse(t_._values().is_pinned())
-            elif layout in {torch.sparse_csr, torch.sparse_bsr}:
-                self.assertTrue(t.crow_indices().is_pinned())
-                self.assertTrue(t.col_indices().is_pinned())
-                self.assertTrue(t.values().is_pinned())
-                self.assertFalse(t_.crow_indices().is_pinned())
-                self.assertFalse(t_.col_indices().is_pinned())
-                self.assertFalse(t_.values().is_pinned())
-            elif layout in {torch.sparse_csc, torch.sparse_bsc}:
-                self.assertTrue(t.ccol_indices().is_pinned())
-                self.assertTrue(t.row_indices().is_pinned())
-                self.assertTrue(t.values().is_pinned())
-                self.assertFalse(t_.ccol_indices().is_pinned())
-                self.assertFalse(t_.row_indices().is_pinned())
-                self.assertFalse(t_.values().is_pinned())
-            elif layout is torch.strided:
-                pass
-            else:
-                raise AssertionError(f"unreachable: layout={layout}")
-
-
-    @unittest.skipIf(not torch.cuda.is_available(), 'requires cuda')
-    @onlyCPU
-    @all_sparse_layouts('layout', include_strided=True)
-    def test_constructor_pinned_memory(self, device, layout):
-        """Tests sparse_xyz_tensor(indices.pin_memory(device), values.pin_memory(device))
-        """
-        pin_memory_device = "cuda"
-        for t in self.generate_simple_inputs(
-                layout, device=device, dtype=torch.float64,
-                enable_zero_sized=False,     # pinning zero-sized tensors is a no-op
-                pin_memory=None,             # constructor does not specify pin_memory=...
-                members_pin_memory=True,     # indices and values are pinned
-        ):
-            if layout is torch.sparse_coo:
-                self.assertTrue(t._indices().is_pinned())
-                self.assertTrue(t._values().is_pinned())
-            elif layout in {torch.sparse_csr, torch.sparse_bsr}:
-                self.assertTrue(t.crow_indices().is_pinned())
-                self.assertTrue(t.col_indices().is_pinned())
-                self.assertTrue(t.values().is_pinned())
-            elif layout in {torch.sparse_csc, torch.sparse_bsc}:
-                self.assertTrue(t.ccol_indices().is_pinned())
-                self.assertTrue(t.row_indices().is_pinned())
-                self.assertTrue(t.values().is_pinned())
-            elif layout is torch.strided:
-                pass
-            else:
-                raise AssertionError(f"unreachable: layout={layout}")
-            self.assertTrue(t.is_pinned())
-
-    @unittest.skipIf(not torch.cuda.is_available(), 'requires cuda')
-    @onlyCPU
-    @all_sparse_layouts('layout', include_strided=False)
-    def test_constructor_mismatched_pinned_memory(self, device, layout):
-        """Test the failure to construct sparse tensor from indices and values
-        that have different pinning states.
-        """
-        def generic_constructor(*args, **kwargs):
-            if layout in {torch.sparse_csr, torch.sparse_csc, torch.sparse_bsr, torch.sparse_bsc}:
-                kwargs.update(layout=layout)
-                return torch.sparse_compressed_tensor(*args, **kwargs)
-            elif layout is torch.sparse_coo:
-                return torch.sparse_coo_tensor(*args, **kwargs)
-            else:
-                raise NotImplementedError(layout)
-
-        for args, kwargs in self.generate_simple_inputs(
-                layout, device=device, dtype=torch.float64,
-                enable_zero_sized=False,     # pinning zero-sized tensors is a no-op
-                output_tensor=False):
-
-            # indices are pinned, values is a non-pinned tensor
-            args1 = (args[0].pin_memory(), *args[1:])
-
-            # indices are non-pinned, values is a pinned tensor
-            args2 = (*args[:-1], args[-1].pin_memory())
-
-            with self.assertRaisesRegex(
-                    RuntimeError, r"memory pinning of \w*indices \(=1\) must match memory pinning of values \(=0\)"):
-                generic_constructor(*args1, **kwargs)
-
-            with self.assertRaisesRegex(
-                    RuntimeError, r"memory pinning of \w*indices \(=0\) must match memory pinning of values \(=1\)"):
-                generic_constructor(*args2, **kwargs)
-
-    @onlyNativeDeviceTypes
     @dtypes(torch.complex32, torch.complex64, torch.complex128)
     def test_view_as_real(self, device, dtype):
         for xs in self.generate_simple_inputs(torch.sparse_coo, device=device, dtype=dtype):
@@ -5952,7 +5938,6 @@ class TestSparseAny(TestCase):
                 self.assertEqual(res.to_dense(), torch.view_as_real(xs.to_dense()))
             self.assertEqual(torch.view_as_complex(torch.view_as_real(xs)), xs)
 
-    @onlyNativeDeviceTypes
     @dtypes(torch.float16, torch.float32, torch.float64)
     def test_view_as_complex(self, device, dtype):
         for xs in self.generate_simple_inputs(torch.sparse_coo, device=device, dtype=dtype):
@@ -5991,7 +5976,7 @@ instantiate_device_type_tests(TestSparse, globals(), allow_mps=True, allow_xpu=T
 instantiate_device_type_tests(TestSparseAny, globals(), allow_xpu=True, except_for='meta')
 
 instantiate_device_type_tests(
-    TestSparseOneOff, globals(), only_for=("cuda", "xpu"), allow_xpu=True
+    TestSparseOneOff, globals(), allow_xpu=True, except_for=("cpu", "meta")
 )
 
 instantiate_parametrized_tests(TestSparseMeta)
