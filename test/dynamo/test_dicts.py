@@ -4381,37 +4381,58 @@ class DictTests(torch._dynamo.test_case.TestCase):
         self.assertEqual(opt_fn(d2, x), fn(d2, x))
         self.assertEqual(cnts.frame_count, 2)
 
-    def test_dict_tuple_of_tensors_key_swap_matches_eager(self):
-        global _tuple_key_w1, _tuple_key_w2
-        _tuple_key_w1 = torch.randn(3)
-        _tuple_key_w2 = torch.randn(3)
+    def test_dict_dataclass_grad_field_key_swap_matches_eager(self):
+        import dataclasses
+
+        @dataclasses.dataclass(frozen=True)
+        class KeyWithGrad:
+            grad: torch.Tensor
+
+        global _dc_grad_key
+        w1 = torch.randn(3)
+        w2 = torch.randn(3)
+        _dc_grad_key = KeyWithGrad(grad=w1)
 
         def fn(x, d):
-            return x + d[(_tuple_key_w1, _tuple_key_w2)]
-
-        def call(f, x, d):
             try:
-                return f(x, d)
+                return x + d[_dc_grad_key]
             except KeyError:
-                return None
+                return x - 1
 
         x = torch.randn(3)
         cnts = torch._dynamo.testing.CompileCounter()
-        # Tuple keys of tensors graph break on the tuple comparison, so the
-        # lookup runs in the resumed frame.
-        opt_fn = torch.compile(fn, backend=cnts)
+        opt_fn = torch.compile(fn, backend=cnts, fullgraph=True)
 
-        d1 = {(_tuple_key_w1, _tuple_key_w2): torch.ones(3)}
-        self.assertEqual(call(opt_fn, x, d1), call(fn, x, d1))
+        d1 = {_dc_grad_key: torch.ones(3)}
+        self.assertEqual(opt_fn(x, d1), fn(x, d1))
         self.assertEqual(cnts.frame_count, 1)
 
-        # The tuple members are hashed and compared by identity, so a tuple of
-        # different tensors with the same metadata is a missing key.
-        d2 = {(torch.randn(3), torch.randn(3)): torch.zeros(3)}
-        with self.assertRaises(KeyError):
-            fn(x, d2)
-        with self.assertRaises(KeyError):
-            opt_fn(x, d2)
+        # A dataclass field named "grad" is part of the key's hash, so swapping
+        # in a different tensor with the same metadata must recompile and match eager.
+        d2 = {KeyWithGrad(grad=w2): torch.zeros(3)}
+        self.assertEqual(opt_fn(x, d2), fn(x, d2))
+        self.assertEqual(cnts.frame_count, 2)
+
+    def test_dict_tuple_of_tensors_key_swap_recompiles(self):
+        def fn(x, d):
+            return x + d[next(iter(d))]
+
+        x = torch.randn(3)
+        cnts = torch._dynamo.testing.CompileCounter()
+        opt_fn = torch.compile(fn, backend=cnts, fullgraph=True)
+
+        # Equal-valued scalar tensors pass the tuple EQUALS_MATCH guard, so
+        # swapping in a tuple of different tensor objects relies on per-element
+        # ID_MATCH to trigger recompilation.
+        d1 = {(torch.tensor(1.0), torch.tensor(2.0)): torch.ones(3)}
+        self.assertEqual(opt_fn(x, d1), fn(x, d1))
+        self.assertEqual(cnts.frame_count, 1)
+        opt_fn(x, d1)
+        self.assertEqual(cnts.frame_count, 1)
+
+        d2 = {(torch.tensor(1.0), torch.tensor(2.0)): torch.zeros(3)}
+        self.assertEqual(opt_fn(x, d2), fn(x, d2))
+        self.assertEqual(cnts.frame_count, 2)
 
     @unittest.skipIf(not torch.distributed.is_available(), "requires torch.distributed")
     def test_dict_dtensor_key_swap_matches_eager(self):
@@ -4430,10 +4451,13 @@ class DictTests(torch._dynamo.test_case.TestCase):
         dt2 = DTensor.from_local(torch.ones(3), mesh, [Replicate()])
 
         def fn(d):
-            return d[_dtensor_key] * 2
+            try:
+                return d[_dtensor_key] * 2
+            except KeyError:
+                return torch.tensor(-1.0)
 
         cnts = torch._dynamo.testing.CompileCounter()
-        opt_fn = torch.compile(fn, backend=cnts)
+        opt_fn = torch.compile(fn, backend=cnts, fullgraph=True)
 
         d1 = {_dtensor_key: torch.tensor(3.0)}
         self.assertEqual(opt_fn(d1), fn(d1))
@@ -4442,10 +4466,8 @@ class DictTests(torch._dynamo.test_case.TestCase):
         # DTensor keys are hashed by identity, and dt2 is a different object
         # with the same local tensor metadata.
         d2 = {dt2: torch.tensor(5.0)}
-        with self.assertRaises(KeyError):
-            fn(d2)
-        with self.assertRaises(KeyError):
-            opt_fn(d2)
+        self.assertEqual(opt_fn(d2), fn(d2))
+        self.assertEqual(cnts.frame_count, 2)
 
 
 instantiate_parametrized_tests(DictTests)
