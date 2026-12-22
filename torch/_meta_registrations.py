@@ -2484,8 +2484,8 @@ def _pad2d_common(input, padding, *, is_reflection):
         return input.new_empty((nplane, output_h, output_w))
     else:
         output = input.new_empty((nbatch, nplane, output_h, output_w))
-        # CPU kernels preserve channels_last via suggest_memory_format(),
-        # but CUDA kernels always produce contiguous output.
+        # CPU and MPS preserve channels_last for 2D padding.
+        # CUDA kernels always produce contiguous output.
         if (
             device_hint(input) != "cuda"
             and utils.suggest_memory_format(input) == torch.channels_last
