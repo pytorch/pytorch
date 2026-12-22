@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import itertools
 from typing import Any
+from unittest.mock import patch
 
 import torch
 from torch import nn, Tensor
@@ -795,6 +796,24 @@ class TestDifferentiableOptimizer(TestCase):
                         *kwargs.values(),
                     ),
                 )
+
+    def test_sgd_differentiable_does_not_use_foreach(self):
+        def step(**kwargs):
+            param = torch.rand(3, requires_grad=True).clone()
+            param.grad = torch.rand(3)
+            lr = torch.tensor(0.1, requires_grad=True)
+            SGD([param], lr=lr, differentiable=True, **kwargs).step()
+            return torch.autograd.grad(param.sum(), lr)[0], -param.grad.sum()
+
+        # foreach is the default on accelerators.
+        with patch(
+            "torch.optim.optimizer._get_foreach_kernels_supported_devices",
+            return_value=["cpu"],
+        ):
+            self.assertEqual(*step())
+
+        with self.assertRaisesRegex(AssertionError, "don't support autograd"):
+            step(foreach=True)
 
 
 if __name__ == "__main__":
