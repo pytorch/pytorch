@@ -27,7 +27,6 @@ if not c10d.is_available() or not (
 import torch.distributed as dist
 from torch.testing._internal.common_cuda import PLATFORM_SUPPORTS_FP8
 from torch.testing._internal.common_distributed import (
-    init_multigpu_helper,
     MultiProcContinuousTest,
     requires_accelerator_dist_backend,
     requires_nccl_version,
@@ -87,18 +86,13 @@ class ProcessGroupNCCLOpTest(MultiProcContinuousTest):
         opts.is_high_priority_stream = high_priority_stream
         return opts
 
-    @property
-    def rank_to_GPU(self):
-        # return rank to GPU map
-        return init_multigpu_helper(self.world_size, self.backend_str(self.device_type))
-
     @requires_accelerator_dist_backend(["nccl", "xccl"])
     @skip_but_pass_in_sandcastle_if(
         not TEST_MULTIACCELERATOR, "test requires 2+ accelerators"
     )
     def test_empty_tensors(self):
         pg = self.pg
-        local_device_idx = self.rank_to_GPU[self.rank][0]
+        local_device_idx = self.local_rank
 
         xs = [torch.FloatTensor([]).to(torch.device(device_type, local_device_idx))]
         pg.broadcast(xs).wait()
@@ -136,6 +130,7 @@ class ProcessGroupNCCLOpTest(MultiProcContinuousTest):
     )
     def test_broadcast_ops(self):
         pg = self.pg
+        local_device_ids = [self.local_rank]
 
         def broadcast(xs, rootRank, rootTensor):
             opts = c10d.BroadcastOptions()
@@ -148,9 +143,7 @@ class ProcessGroupNCCLOpTest(MultiProcContinuousTest):
         # Every rank is root once
         for i in range(self.world_size):
             # Run with 1 input tensor
-            x = torch.tensor([self.rank]).to(
-                torch.device(device_type, self.rank_to_GPU[self.rank][0])
-            )
+            x = torch.tensor([self.rank]).to(torch.device(device_type, self.local_rank))
             output = broadcast([x], i, 0)
             self.assertEqual(torch.tensor([i]), output[0])
 
@@ -159,14 +152,14 @@ class ProcessGroupNCCLOpTest(MultiProcContinuousTest):
                 torch.empty([i + 1, i + 1])
                 .fill_(-1)
                 .to(torch.device(device_type, device_idx))
-                for device_idx in self.rank_to_GPU[self.rank]
+                for device_idx in [self.local_rank]
             ]
 
             # test with multiple input tensors (multiple gpu in one rank)
             for j in range(len(xs)):
                 if self.rank == i:
                     xs[j] = expected_tensor.to(
-                        torch.device(device_type, self.rank_to_GPU[self.rank][j])
+                        torch.device(device_type, local_device_ids[j])
                     )
 
                 broadcast(xs, i, j)
@@ -187,7 +180,7 @@ class ProcessGroupNCCLOpTest(MultiProcContinuousTest):
         indices = torch.tensor([[0, 1]])
         values = torch.tensor([[1, 2, 0], [4, 0, 6]])
         sparse_tensor = torch.sparse_coo_tensor(indices, values, size=(2, 3)).to(
-            self.rank
+            self.local_rank
         )
 
         # sparse allreduce call is wrapped in a try catch since the c10d API is only available in the nccl experimental branch
@@ -197,7 +190,7 @@ class ProcessGroupNCCLOpTest(MultiProcContinuousTest):
             work.wait()
 
             # tensor_list is a list of size 1, with the allreduce output as a dense tensor
-            a = torch.tensor([[2, 4, 0], [8, 0, 12]]).to(self.rank)
+            a = torch.tensor([[2, 4, 0], [8, 0, 12]]).to(self.local_rank)
             self.assertEqual(tensor_list[0], a)
         except RuntimeError as e:
             if "NCCL does not support all_reduce with sparse tensors" in str(e):
@@ -212,7 +205,7 @@ class ProcessGroupNCCLOpTest(MultiProcContinuousTest):
     )
     def test_allreduce_ops(self):
         pg = self.pg
-        local_device_id = self.rank_to_GPU[self.rank][0]
+        local_device_id = self.local_rank
         device = torch.device(device_type, local_device_id)
 
         def allreduce(tensors, op):
@@ -298,7 +291,7 @@ class ProcessGroupNCCLOpTest(MultiProcContinuousTest):
         not PLATFORM_SUPPORTS_FP8, "Float8 requires sm >= 90"
     )
     def test_allreduce_float8(self):
-        device = torch.device(device_type, self.rank_to_GPU[self.rank][0])
+        device = torch.device(device_type, self.local_rank)
 
         numel = 1024
         tensor = torch.ones(numel, dtype=torch.float32, device=device).to(
@@ -318,7 +311,7 @@ class ProcessGroupNCCLOpTest(MultiProcContinuousTest):
     def test_alltoall_ops_with_cudafree_race(self):
         pg = self.pg
         opts = c10d.AllToAllOptions()
-        local_device = f"{device_type}:{self.rank_to_GPU[self.rank][0]}"
+        local_device = f"{device_type}:{self.local_rank}"
         torch.accelerator.set_device_index(local_device)
         input = torch.rand(1000, 1000, device=local_device)
         output = torch.rand(1000, 1000, device=local_device)
@@ -346,7 +339,7 @@ class ProcessGroupNCCLOpTest(MultiProcContinuousTest):
         msg="XCCL collectives captured in an XPU graph are not replayed"
     )
     def test_allreduce_in_cudagraph(self):
-        local_device_idx = self.rank_to_GPU[self.rank][0]
+        local_device_idx = self.local_rank
         # This device setting is needed by the CUDAGraph API to understand on
         # which device to find the current stream
         torch.accelerator.set_device_index(local_device_idx)
@@ -383,10 +376,10 @@ class ProcessGroupNCCLOpTest(MultiProcContinuousTest):
     def test_nccl_watchdog_cudagraph(self):
         # test that the watchdog does not crash graphs with disallowed event query
         pg = self.pg
-        rank = self.rank_to_GPU[self.rank][0]
-        with torch.accelerator.device_index(rank):
+        local_rank = self.local_rank
+        with torch.accelerator.device_index(local_rank):
             for _ in range(10):
-                xs = [torch.FloatTensor([1]).to(torch.device(device_type, rank))]
+                xs = [torch.FloatTensor([1]).to(torch.device(device_type, local_rank))]
                 for _ in range(30):
                     pg.allreduce(xs[0]).wait()
 
@@ -414,7 +407,7 @@ class ProcessGroupNCCLOpTest(MultiProcContinuousTest):
     def test_nccl_cudagraph_multisegment(self):
         # Prior to NCCL 2.29, this would cause an Invalid Memory Access (IMA)
         # because NCCL didn't properly handle multisegment memory in graphs.
-        local_device_idx = self.rank_to_GPU[self.rank][0]
+        local_device_idx = self.local_rank
         torch.accelerator.set_device_index(local_device_idx)
         torch._C._accelerator_setAllocatorSettings("expandable_segments:True")
 
@@ -447,7 +440,7 @@ class ProcessGroupNCCLOpTest(MultiProcContinuousTest):
     )
     def test_reduce_ops(self):
         pg = self.pg
-        local_device_id = self.rank_to_GPU[self.rank][0]
+        local_device_id = self.local_rank
         device = torch.device(device_type, local_device_id)
 
         def reduce(xs, rootRank, rootTensor, op=None):
@@ -511,7 +504,7 @@ class ProcessGroupNCCLOpTest(MultiProcContinuousTest):
     )
     def test_allgather_ops(self):
         pg = self.pg
-        local_device_ids = self.rank_to_GPU[self.rank]
+        local_device_ids = [self.local_rank]
 
         def allgather(output_ts, input_ts):
             work = pg.allgather(output_ts, input_ts)
@@ -550,7 +543,7 @@ class ProcessGroupNCCLOpTest(MultiProcContinuousTest):
     )
     def test_allgather_base_ops(self):
         pg = self.pg
-        device = torch.device(device_type, self.rank_to_GPU[self.rank][0])
+        device = torch.device(device_type, self.local_rank)
 
         def allgather_base(output_t, input_t):
             work = pg.all_gather_single(output_t, input_t)
@@ -572,7 +565,7 @@ class ProcessGroupNCCLOpTest(MultiProcContinuousTest):
     )
     def test_allgather_base_basics(self):
         pg = self.pg
-        device = torch.device(device_type, self.rank_to_GPU[self.rank][0])
+        device = torch.device(device_type, self.local_rank)
 
         def allgather_base(output_t, input_t):
             work = pg.all_gather_single(output_t, input_t)
@@ -603,7 +596,7 @@ class ProcessGroupNCCLOpTest(MultiProcContinuousTest):
     )
     def test_gather_ops(self):
         pg = self.pg
-        local_device_ids = self.rank_to_GPU[self.rank]
+        local_device_ids = [self.local_rank]
         num_gpus = len(local_device_ids)
 
         def gather(output_t, input_t, rootRank):
@@ -644,7 +637,7 @@ class ProcessGroupNCCLOpTest(MultiProcContinuousTest):
     )
     def test_gather_stress(self):
         pg = self.pg
-        local_device_ids = self.rank_to_GPU[self.rank]
+        local_device_ids = [self.local_rank]
         num_gpus = len(local_device_ids)
 
         def gather(output_t, input_t, rootRank):
@@ -690,7 +683,7 @@ class ProcessGroupNCCLOpTest(MultiProcContinuousTest):
     )
     def test_gather_checks(self):
         pg = self.pg
-        device_id = self.rank_to_GPU[self.rank][0]
+        device_id = self.local_rank
 
         # init input
         tensor = torch.tensor([self.rank]).to(torch.device(device_type, device_id))
@@ -730,7 +723,7 @@ class ProcessGroupNCCLOpTest(MultiProcContinuousTest):
     )
     def test_scatter_ops(self):
         pg = self.pg
-        local_device_ids = self.rank_to_GPU[self.rank]
+        local_device_ids = [self.local_rank]
         num_gpus = len(local_device_ids)
 
         def scatter(output_t, input_t, rootRank):
@@ -769,7 +762,7 @@ class ProcessGroupNCCLOpTest(MultiProcContinuousTest):
     )
     def test_scatter_stress(self):
         pg = self.pg
-        local_device_ids = self.rank_to_GPU[self.rank]
+        local_device_ids = [self.local_rank]
         num_gpus = len(local_device_ids)
 
         def scatter(output_t, input_t, rootRank):
@@ -817,7 +810,7 @@ class ProcessGroupNCCLOpTest(MultiProcContinuousTest):
     )
     def test_scatter_checks(self):
         pg = self.pg
-        local_device_ids = self.rank_to_GPU[self.rank]
+        local_device_ids = [self.local_rank]
         num_gpus = len(local_device_ids)
 
         # init output
@@ -863,7 +856,7 @@ class ProcessGroupNCCLOpTest(MultiProcContinuousTest):
     )
     def test_reduce_scatter_base_basics(self):
         pg = self.pg
-        device = torch.device(device_type, self.rank_to_GPU[self.rank][0])
+        device = torch.device(device_type, self.local_rank)
 
         def reduce_scatter_base(output_t, input_t):
             work = pg.reduce_scatter_single(output_t, input_t)
@@ -895,7 +888,7 @@ class ProcessGroupNCCLOpTest(MultiProcContinuousTest):
         not TEST_MULTIACCELERATOR, "test requires 2+ accelerators"
     )
     def test_reduce_scatter_v(self):
-        device = torch.device(device_type, self.rank_to_GPU[self.rank][0])
+        device = torch.device(device_type, self.local_rank)
         # A list of tensors with different sizes
         input_list = [torch.ones(i, device=device) for i in range(self.world_size)]
         # The i-th output should have size i
@@ -910,7 +903,7 @@ class ProcessGroupNCCLOpTest(MultiProcContinuousTest):
         not TEST_MULTIACCELERATOR, "test requires 2+ accelerators"
     )
     def test_all_gather_v(self):
-        device = torch.device(device_type, self.rank_to_GPU[self.rank][0])
+        device = torch.device(device_type, self.local_rank)
         # A list of tensors with different sizes
         output_list = [torch.zeros(i, device=device) for i in range(self.world_size)]
         # The i-th input has size i, filled with value i
@@ -926,7 +919,7 @@ class ProcessGroupNCCLOpTest(MultiProcContinuousTest):
     )
     def test_reduce_scatter_ops(self):
         pg = self.pg
-        local_device_ids = self.rank_to_GPU[self.rank]
+        local_device_ids = [self.local_rank]
         num_gpus = len(local_device_ids)
 
         def reduce_scatter(outputs, input_lists, op):
@@ -996,10 +989,10 @@ class ProcessGroupNCCLOpTest(MultiProcContinuousTest):
         # a list and output is just one tensor.
         # Sum
         output_tensor = torch.empty_like(input_per_gpu[0][0]).to(
-            torch.device(device_type, self.rank)
+            torch.device(device_type, self.local_rank)
         )
         input_list = [
-            tensor[0].to(torch.device(device_type, self.rank))
+            tensor[0].to(torch.device(device_type, self.local_rank))
             for tensor in input_per_gpu
         ]
         pg.reduce_scatter(output_tensor, input_list, c10d.ReduceOp.SUM).wait()
@@ -1027,7 +1020,7 @@ class ProcessGroupNCCLOpTest(MultiProcContinuousTest):
         self.assertEqual(expected, output_tensor)
 
         if _nccl_version_at_least((2, 11, 1)):
-            for factor in (3.0, torch.tensor([5.0], device=self.rank)):
+            for factor in (3.0, torch.tensor([5.0], device=self.local_rank)):
                 if isinstance(factor, torch.Tensor):
                     factor_ref = factor.cpu().item()
                 else:
@@ -1048,7 +1041,7 @@ class ProcessGroupNCCLOpTest(MultiProcContinuousTest):
     )
     def test_reduce_scatter_base_ops(self):
         pg = self.pg
-        device = torch.device(device_type, self.rank_to_GPU[self.rank][0])
+        device = torch.device(device_type, self.local_rank)
 
         def reduce_scatter_base(output_t, input_t):
             work = pg.reduce_scatter_single(output_t, input_t)
@@ -1073,7 +1066,7 @@ class ProcessGroupNCCLOpTest(MultiProcContinuousTest):
         not PLATFORM_SUPPORTS_FP8, "Float8 requires sm >= 90"
     )
     def test_reduce_scatter_float8(self):
-        device = torch.device(device_type, self.rank_to_GPU[self.rank][0])
+        device = torch.device(device_type, self.local_rank)
 
         numel = 1024
         output_tensor = torch.zeros(numel, dtype=torch.float32, device=device).to(
@@ -1093,7 +1086,7 @@ class ProcessGroupNCCLOpTest(MultiProcContinuousTest):
         not TEST_MULTIACCELERATOR, "test requires 2+ accelerators"
     )
     def test_reduce_scatter_bfloat16(self):
-        device = torch.device(device_type, self.rank_to_GPU[self.rank][0])
+        device = torch.device(device_type, self.local_rank)
 
         numel = 1024
         output_tensor = torch.zeros(numel, dtype=torch.float32, device=device).to(
@@ -1116,7 +1109,7 @@ class ProcessGroupNCCLOpTest(MultiProcContinuousTest):
     )
     def test_barrier(self):
         pg = self.pg
-        local_device_ids = self.rank_to_GPU[self.rank]
+        local_device_ids = [self.local_rank]
 
         def allreduce(tensors):
             opts = c10d.AllreduceOptions()
@@ -1154,7 +1147,7 @@ class ProcessGroupNCCLOpTest(MultiProcContinuousTest):
         not TEST_MULTIACCELERATOR, "test requires 2+ accelerators"
     )
     def test_send_recv(self):
-        device = self.rank_to_GPU[self.rank][0]
+        device = self.local_rank
 
         # Generate the same random tensor
         torch.manual_seed(0)
@@ -1171,7 +1164,7 @@ class ProcessGroupNCCLOpTest(MultiProcContinuousTest):
         not TEST_MULTIACCELERATOR, "test requires 2+ accelerators"
     )
     def test_send_recv_complex(self):
-        device = self.rank_to_GPU[self.rank][0]
+        device = self.local_rank
 
         # Generate the same random tensor
         torch.manual_seed(0)
@@ -1188,7 +1181,7 @@ class ProcessGroupNCCLOpTest(MultiProcContinuousTest):
         not TEST_MULTIACCELERATOR, "test requires 2+ accelerators"
     )
     def test_send_recv_object_list(self):
-        device = self.rank_to_GPU[self.rank][0]
+        device = self.local_rank
 
         val = 99 if self.rank == 0 else None
         object_list = [val] * self.world_size
@@ -1206,7 +1199,7 @@ class ProcessGroupNCCLOpTest(MultiProcContinuousTest):
         os.environ["TORCH_NCCL_USE_TENSOR_REGISTER_ALLOCATOR_HOOK"] = "1"
 
         pg = self.pg
-        device = torch.device(device_type, self.rank_to_GPU[self.rank][0])
+        device = torch.device(device_type, self.local_rank)
 
         def allgather_base(output_t, input_t):
             work = pg.all_gather_single(output_t, input_t)
@@ -1234,7 +1227,7 @@ class ProcessGroupNCCLOpTest(MultiProcContinuousTest):
             self.skipTest("NCCL 2.11.1+ is required for PREMUL_SUM")
 
         pg = self.pg
-        device = torch.device(device_type, self.rank_to_GPU[self.rank][0])
+        device = torch.device(device_type, self.local_rank)
 
         def allreduce(tensors, op):
             opts = c10d.AllreduceOptions()
