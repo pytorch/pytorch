@@ -8646,6 +8646,28 @@ class TestPartitioning(AOTTestCase):
         if not torch.allclose(ref_b.grad, res_b.grad, atol=1e-3, rtol=1e-3):
             raise AssertionError("ref_b.grad and res_b.grad not allclose")
 
+    def test_training_graphs_only_formatted_when_logged(self):
+        def compile_and_count_prints():
+            x = torch.randn(4, requires_grad=True)
+            with patch.object(
+                torch.fx.GraphModule,
+                "print_readable",
+                autospec=True,
+                side_effect=torch.fx.GraphModule.print_readable,
+            ) as print_readable:
+                aot_function(lambda x: x.sin().exp(), nop)(x).sum().backward()
+            self.assertEqual(x.grad, x.cos() * x.sin().exp())
+            return print_readable.call_count
+
+        with patch.object(trace_log, "handlers", []):
+            self.assertEqual(compile_and_count_prints(), 0)
+
+        with self.assertLogs(trace_log, level=logging.DEBUG) as logs:
+            self.assertGreater(compile_and_count_prints(), 0)
+        for name in ("aot_joint_graph", "aot_forward_graph", "aot_backward_graph"):
+            (payload,) = (r.payload for r in logs.records if name in r.metadata)
+            self.assertIn("def forward(", payload)
+
     @unittest.skipIf(not USE_NETWORKX, "networkx not available")
     def test_partitioned_backward_nodes_are_backward_tagged(self):
         from torch._functorch.partitioners import CheckpointPolicy
