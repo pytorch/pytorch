@@ -43,6 +43,7 @@ from torch._guards import (
 from torch._library.fake_class_registry import FakeScriptObject
 from torch._library.opaque_object import is_custom_class_obj
 from torch._logging import getArtifactLogger, trace_structured
+from torch._logging._internal import trace_log
 from torch._subclasses.fake_tensor import is_fake_tensor
 from torch._subclasses.meta_utils import is_sparse_any
 from torch.fx.experimental._backward_state import BackwardState
@@ -2144,6 +2145,11 @@ def maybe_inline_graph_saved_tensors_hooks(
     bw_module.recompile()
 
 
+def _needs_graph_str(aot_config: AOTConfig) -> bool:
+    """Whether a graph's code is logged now, or cached to be logged on a cache hit."""
+    return bool(trace_log.handlers) or aot_config.cache_info is not None
+
+
 def _log_joint_graph(
     fx_g: torch.fx.GraphModule,
     aot_config: AOTConfig,
@@ -2165,12 +2171,13 @@ def _log_joint_graph(
                 colored=True,
             ),
         )
-        joint_graph_str = fx_g.print_readable(
-            print_output=False,
-            include_stride=True,
-            include_device=True,
-            expanded_def=True,
-        )
+        if _needs_graph_str(aot_config):
+            joint_graph_str = fx_g.print_readable(
+                print_output=False,
+                include_stride=True,
+                include_device=True,
+                expanded_def=True,
+            )
         trace_structured(
             "aot_joint_graph",
             payload_fn=lambda: joint_graph_str,
@@ -2229,18 +2236,19 @@ def _log_fw_bw_graphs(
                 colored=True,
             ),
         )
-        fw_module_str = fw_module.print_readable(
-            print_output=False,
-            include_stride=True,
-            include_device=True,
-            expanded_def=True,
-        )
-        bw_module_str = bw_module.print_readable(
-            print_output=False,
-            include_stride=True,
-            include_device=True,
-            expanded_def=True,
-        )
+        if _needs_graph_str(aot_config):
+            fw_module_str = fw_module.print_readable(
+                print_output=False,
+                include_stride=True,
+                include_device=True,
+                expanded_def=True,
+            )
+            bw_module_str = bw_module.print_readable(
+                print_output=False,
+                include_stride=True,
+                include_device=True,
+                expanded_def=True,
+            )
 
         trace_structured(
             "artifact",

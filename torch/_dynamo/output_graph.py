@@ -3551,7 +3551,7 @@ class OutputGraph(OutputGraphCommon):
                             )
                     self.remove_unused_get_attr_nodes()
                     insert_deferred_runtime_asserts(
-                        fx.GraphModule(root, self.graph),
+                        _make_graph_module(root, self.graph),
                         self.shape_env,
                         name,
                         export=self.export,
