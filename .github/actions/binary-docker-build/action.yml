@@ -34,7 +34,7 @@ runs:
   using: composite
   steps:
     - name: Checkout PyTorch
-      uses: pytorch/pytorch/.github/actions/checkout-pytorch@main
+      uses: pytorch/test-infra/.github/actions/checkout-pytorch@main
 
     # ciflow/docker publishes to ECR via OIDC (works for fork SHAs too); other refs use Docker Hub
     - name: Login to ECR
