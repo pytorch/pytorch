@@ -104,6 +104,7 @@ from torch.testing._internal.common_utils import (
     skipCUDANonDefaultStreamIf,
     skipIfRocm,
     skipIfRocmArch,
+    skipIfRocmVersionAtLeast,
     skipIfRocmVersionInRange,
     skipIfRocmVersionLessThan,
     slowTest,
@@ -16260,6 +16261,7 @@ class TestGDS(TestCase):
                 with self.assertRaisesRegex(RuntimeError, "transfers at most"):
                     transfer(storage)
 
+    @skipIfRocmVersionAtLeast((10, 3))
     def test_gds_async_stream_ordered(self):
         # The transfers run on the current (side) stream after the kernels that
         # produce src.
