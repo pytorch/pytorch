@@ -1288,6 +1288,53 @@ Ne(Eq(u1, 1), Eq(u0, 1))""",
             )
         )
 
+    def test_is_contiguous_or_false_symbolic(self):
+        from torch._prims_common import is_contiguous, is_contiguous_or_false
+
+        shape_env = ShapeEnv()
+        a, b = (create_symint(shape_env, i, duck=False) for i in (5, 7))
+
+        # Strides that are the products of the sizes need no symbolic comparisons.
+        for sizes in ((a,), (a, 4), (a, b, 4), (2, a, b), (a * b, 4), (4 * a, b)):
+            x = torch.empty(sizes, device="meta")
+            with (
+                shape_env.error_on_new_guards(),
+                mock.patch.object(shape_env, "evaluate_sym_node") as evaluate,
+            ):
+                self.assertTrue(is_contiguous_or_false(x))
+            evaluate.assert_not_called()
+
+        # Contiguity of a size that could be 0 or 1 still adds a guard.
+        c = create_symint(shape_env, 10, duck=False)
+        self.assertTrue(is_contiguous_or_false(torch.empty(c - 6, device="meta")))
+        self.assertEqual(shape_env.bound_sympy(c.node.expr).lower, 8)
+
+        # The rest still get the same answer as with hints.
+        for sizes, strides in (
+            ((a, b), (1, a)),
+            ((a, b, 4), (4 * b + 1, 4, 1)),
+            ((a, b), (b * 2, 2)),
+            ((a, 4), (create_symint(shape_env, 4, duck=False), 1)),
+            ((a, 4), (create_symint(shape_env, 3, duck=False), 1)),
+            ((1, a), (3, 1)),
+            ((0, a), (3, 5)),
+            ((1, 1), (7, 7)),
+        ):
+            x = torch.empty_strided(sizes, strides, device="meta")
+            self.assertEqual(is_contiguous_or_false(x), is_contiguous(x))
+
+    def test_is_contiguous_or_false_nested_int(self):
+        from torch._prims_common import is_contiguous_or_false
+        from torch.nested._internal.nested_int import NestedIntNode
+
+        for j in (torch._C._get_nested_int(1, 1), SymInt(NestedIntNode(1, 1))):
+            contiguous = mock.Mock(shape=(3, j, 8), stride=lambda j=j: (8 * j, 8, 1))
+            contiguous.numel.return_value = 24 * j
+            self.assertTrue(is_contiguous_or_false(contiguous))
+            transposed = mock.Mock(shape=(3, 8, j), stride=lambda j=j: (8 * j, 1, 8))
+            transposed.numel.return_value = 24 * j
+            self.assertFalse(is_contiguous_or_false(transposed))
+
     def test_sympy_interp_is_non_overlapping_and_dense_flat_args(self):
         # SYMPY_INTERP is used as the eval() namespace for guard code strings.
         # Guard code prints IsNonOverlappingAndDenseIndicator(s0, s1, ..., st0, st1, ...)
