@@ -102,6 +102,7 @@ from .base import (
     NO_SUCH_SUBOBJ,
     readonly_setter,
     store_attr_mutation,
+    type_qualified_name,
     unmodeled_get,
     unmodeled_setter,
     ValueMutationNew,
@@ -1369,8 +1370,9 @@ class LocalGeneratorObjectVariable(VariableTracker):
         code: types.CodeType,
         f_globals: dict[str, Any],
         inline_tracer: "InliningGeneratorInstructionTranslator",
-        name: VariableTracker,
-        qualname: VariableTracker,
+        name: VariableTracker | None,
+        qualname: VariableTracker | None,
+        iterator_type: type | None = None,
         **kwargs: Any,
     ) -> None:
         super().__init__(**kwargs)
@@ -1381,6 +1383,7 @@ class LocalGeneratorObjectVariable(VariableTracker):
         self.name = name
         self.qualname = qualname
         self.inline_tracer = inline_tracer
+        self.iterator_type = iterator_type
         self.remaining_items: list[VariableTracker] = []
         self.frame = FrameVariable(inline_tracer)  # noqa: RVT001
         inline_tracer.output.track_generator(self)
@@ -1742,17 +1745,75 @@ class LocalGeneratorObjectVariable(VariableTracker):
             return ConstantVariable.create(None)
         return self.frame
 
+    def _unmodeled_name(
+        self, tx: "InstructionTranslatorBase", name: str, *, setting: bool = False
+    ) -> Never:
+        if self.iterator_type is not None:
+            typ = type_qualified_name(self.iterator_type)
+            msg = f"'{typ}' object has no attribute '{name}'"
+            if setting and sys.version_info >= (3, 13):
+                msg += " and no __dict__ for setting new attributes"
+            # CPython started attaching the name and object to write and
+            # delete errors in 3.13. Reads already had them.
+            raise_observed_exception(
+                AttributeError,
+                tx,
+                args=[msg],
+                kwargs={"name": ConstantVariable.create(name), "obj": self}
+                if not setting or sys.version_info >= (3, 13)
+                else None,
+            )
+        # Skips the frame: an ordinary graph break rebuilds a live generator as
+        # a plain iterator, which has no names to read or set.
+        unimplemented(
+            gb_type="Unmodeled generator name",
+            context=str(self),
+            explanation="Dynamo cannot access the names of an iterator implemented "
+            "by a polyfill or replay a rename on a generator input.",
+            hints=[
+                "Read or set the generator name outside the compiled region.",
+                *graph_break_hints.SUPPORTABLE,
+            ],
+            skip_frame=True,
+            preserve_skip_frame_after_inline=True,
+        )
+
+    def _gen_get_name(self, tx: "InstructionTranslatorBase") -> VariableTracker:
+        if self.name is None:
+            self._unmodeled_name(tx, "__name__")
+        pending = load_pending_mutation(tx, self, "__name__")
+        return self.name if pending is None else pending
+
+    def _gen_get_qualname(self, tx: "InstructionTranslatorBase") -> VariableTracker:
+        if self.qualname is None:
+            self._unmodeled_name(tx, "__qualname__")
+        pending = load_pending_mutation(tx, self, "__qualname__")
+        return self.qualname if pending is None else pending
+
+    def _gen_set_name(
+        self, tx: "InstructionTranslatorBase", value: "VariableTracker | None"
+    ) -> None:
+        if self.name is None or self.source is not None:
+            self._unmodeled_name(tx, "__name__", setting=True)
+        # gen_set_name words its TypeError as func_set_name does.
+        _set_name(self, tx, value)
+
+    def _gen_set_qualname(
+        self, tx: "InstructionTranslatorBase", value: "VariableTracker | None"
+    ) -> None:
+        if self.qualname is None or self.source is not None:
+            self._unmodeled_name(tx, "__qualname__", setting=True)
+        _set_qualname(self, tx, value)
+
     tp_methods = {
         "send": Method(gen_send),
         "close": Method(gen_close),
         "throw": Method(gen_throw),
     }
-    # The generator is reconstructed as a list iterator, so a write to
-    # __name__/__qualname__ could not be replayed.
     tp_getset = {
         "gi_frame": GetSet(_gen_getframe, readonly_setter),
-        "__name__": GetSet(lambda self, tx: self.name, unmodeled_setter),
-        "__qualname__": GetSet(lambda self, tx: self.qualname, unmodeled_setter),
+        "__name__": GetSet(_gen_get_name, _gen_set_name),
+        "__qualname__": GetSet(_gen_get_qualname, _gen_set_qualname),
     }
 
 
@@ -1767,6 +1828,14 @@ class ContextlibContextManagerLocalGeneratorObjectVariable(
         It is a special case of a generator function as we do not allow return a context manager
         from a torch.compile function.
     """
+
+
+def _contains_code(root: types.CodeType, code: types.CodeType) -> bool:
+    # Distinct code objects can compare equal.
+    return root is code or any(
+        isinstance(const, types.CodeType) and _contains_code(const, code)
+        for const in root.co_consts
+    )
 
 
 class LocalGeneratorFunctionVariable(BaseUserFunctionVariable):
@@ -1846,7 +1915,9 @@ class LocalGeneratorFunctionVariable(BaseUserFunctionVariable):
         tx: "InstructionTranslatorBase",
         args: list[VariableTracker],
         kwargs: dict[str, VariableTracker],
-    ) -> VariableTracker:
+        *,
+        rebuilt_from_live_generator: bool = False,
+    ) -> LocalGeneratorObjectVariable:
         if isinstance(self.vt, SkipFunctionVariable):
             unimplemented(
                 gb_type="generator function over a skipped function",
@@ -1873,8 +1944,21 @@ class LocalGeneratorFunctionVariable(BaseUserFunctionVariable):
 
         from .object_protocol import generic_getattr
 
-        name = generic_getattr(tx, self.vt, "__name__")
-        qualname = generic_getattr(tx, self.vt, "__qualname__")
+        # Only the polyfill's own generator stands in for the iterator.
+        # A generator returned by a user callback keeps its real names.
+        polyfill = tx.active_polyfill
+        if (
+            rebuilt_from_live_generator
+            or polyfill is None
+            or not _contains_code(polyfill[0], code)
+        ):
+            inline_tracer.active_polyfill = None
+            name = generic_getattr(tx, self.vt, "__name__")
+            qualname = generic_getattr(tx, self.vt, "__qualname__")
+            iterator_type = None
+        else:
+            name = qualname = None
+            _, iterator_type = polyfill
         inline_tracer.inline_call_()
         # calling a generator returns a generator object
         return self.generator_cls(
@@ -1883,6 +1967,7 @@ class LocalGeneratorFunctionVariable(BaseUserFunctionVariable):
             inline_tracer,  # type: ignore[arg-type]
             name,
             qualname,
+            iterator_type=iterator_type,
             source=self.source,
         )
 
@@ -4375,12 +4460,25 @@ class PolyfilledFunctionVariable(VariableTracker):
                 ),
             )
 
+        # A call inside another polyfill (e.g. batched calling islice)
+        # sees the registered wrapper instead of the original iterator type.
+        original = getattr(self.wrapped_fn, "__torch_dynamo_original__", self.fn)
+        iterator_type = None
+        if isinstance(original, type) and original.__module__ in (
+            "builtins",
+            "itertools",
+        ):
+            iterator_type = original
+        elif original is itertools.tee and sys.version_info >= (3, 13):
+            # Earlier versions can return copies of the input iterator.
+            iterator_type = getattr(itertools, "_tee", None)
         traceable_function_variable = VariableTracker.build(tx, self.traceable_fn)
-        return tx.inline_user_function_return(
-            traceable_function_variable,
-            list(args),
-            dict(kwargs),
-        )
+        with tx.tracing_polyfill(self.traceable_fn, iterator_type):
+            return tx.inline_user_function_return(
+                traceable_function_variable,
+                list(args),
+                dict(kwargs),
+            )
 
     def call_method(
         self,

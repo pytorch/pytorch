@@ -3706,9 +3706,10 @@ class UserDefinedObjectVariable(UserDefinedVariable):
                     traceable_fn = wrapped.__torch_dynamo_polyfill__
                     from .builder import SourcelessBuilder
 
-                    return SourcelessBuilder.create(tx, traceable_fn).call_function(
-                        tx, [self, *args], kwargs
-                    )
+                    with tx.tracing_polyfill(traceable_fn):
+                        return SourcelessBuilder.create(tx, traceable_fn).call_function(
+                            tx, [self, *args], kwargs
+                        )
 
         if name == "__call__":
             unimplemented(

@@ -319,11 +319,12 @@ class ItertoolsVariable(VariableTracker):
             if times is None:
                 return RepeatIteratorVariable.create(item)
             if not times.is_python_constant():
-                return tx.inline_user_function_return(
-                    VariableTracker.build(tx, polyfills.repeat),
-                    [item, times],
-                    {},
-                )
+                with tx.tracing_polyfill(polyfills.repeat, itertools.repeat):
+                    return tx.inline_user_function_return(
+                        VariableTracker.build(tx, polyfills.repeat),
+                        [item, times],
+                        {},
+                    )
             times_val = times.as_python_constant()
             if not isinstance(times_val, int):
                 raise_type_error(

@@ -1339,6 +1339,8 @@ class InstructionTranslatorBase(
     start_point: int | None
     # Does this function make no inlined function calls?
     has_no_inlined_calls: bool
+    # The active replacement and the iterator type it models, if known.
+    active_polyfill: tuple[types.CodeType, type | None] | None = None
     parent: InstructionTranslatorBase | None
     # Does this tx currently have a child tx tracing?
     # Used to correctly implement should_compile_partial_graph
@@ -1589,6 +1591,21 @@ class InstructionTranslatorBase(
         if not isinstance(fn, LocalGeneratorFunctionVariable):
             fn = LocalGeneratorFunctionVariable.create(fn)
         return fn.call_function(self, args, kwargs)  # type: ignore[arg-type]
+
+    @contextlib.contextmanager
+    def tracing_polyfill(
+        self, fn: Callable[..., Any], iterator_type: type | None = None
+    ) -> Generator[None, None, None]:
+        """Only calls through the registered wrapper stand in for an iterator."""
+        previous = self.active_polyfill
+        code = getattr(fn, "__code__", None)
+        self.active_polyfill = (
+            (code, iterator_type) if isinstance(code, types.CodeType) else None
+        )
+        try:
+            yield
+        finally:
+            self.active_polyfill = previous
 
     def inline_user_function_return(
         self,
@@ -6303,6 +6320,8 @@ class InliningInstructionTranslator(InstructionTranslatorBase):
         )
         self.funcvar = funcvar
         self.parent = parent
+        # A suspended generator may resume after the wrapper has returned.
+        self.active_polyfill = parent.active_polyfill
         self.num_calls = parent.num_calls
         self.symbolic_result = None
         self.nn_module_stack = parent.nn_module_stack.copy()
