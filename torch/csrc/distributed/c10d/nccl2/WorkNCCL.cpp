@@ -68,31 +68,6 @@ bool NCCLEventPool::timingEnabled() const {
   return timing_enabled_.load();
 }
 
-struct WorkNCCL::Events {
-  Events(const std::shared_ptr<NCCLEventPool>& eventPool, bool timing_enabled)
-      : eventPool(eventPool),
-        timingEnabled(timing_enabled),
-        start(eventPool->getEvent(timing_enabled)),
-        end(eventPool->getEvent(timing_enabled)) {}
-
-  Events(const Events&) = delete;
-  Events(Events&&) = delete;
-  Events& operator=(const Events&) = delete;
-  Events& operator=(Events&&) = delete;
-
-  ~Events() {
-    if (auto pool = eventPool.lock()) {
-      pool->returnEvent(std::move(start), timingEnabled);
-      pool->returnEvent(std::move(end), timingEnabled);
-    }
-  }
-
-  std::weak_ptr<NCCLEventPool> eventPool;
-  bool timingEnabled;
-  std::unique_ptr<at::cuda::CUDAEvent> start;
-  std::unique_ptr<at::cuda::CUDAEvent> end;
-};
-
 WorkNCCL::InputTensorShelf::InputTensorShelf(std::vector<at::Tensor> tensors)
     : tensors(std::move(tensors)) {}
 
@@ -103,11 +78,6 @@ void WorkNCCL::InputTensorShelf::append(InputTensorShelf& other) {
       std::make_move_iterator(other.tensors.begin()),
       std::make_move_iterator(other.tensors.end()));
   other.tensors.clear();
-}
-
-void WorkNCCL::InputTensorShelf::appendCopy(InputTensorShelf& other) {
-  std::scoped_lock lock(mutex, other.mutex);
-  tensors.insert(tensors.end(), other.tensors.begin(), other.tensors.end());
 }
 
 void WorkNCCL::InputTensorShelf::clear() {
@@ -149,6 +119,11 @@ WorkNCCL::WorkNCCL(
       inputTensors_(std::make_shared<InputTensorShelf>(
           std::vector<at::Tensor>{std::move(inputTensor)})) {}
 
+WorkNCCL::WorkNCCL(std::shared_ptr<State> state)
+    : state_(std::move(state)),
+      inputTensors_(
+          std::make_shared<InputTensorShelf>(std::vector<at::Tensor>{})) {}
+
 WorkNCCL::~WorkNCCL() = default;
 
 void WorkNCCL::recordFunctionStart(
@@ -180,6 +155,10 @@ void WorkNCCL::recordStart(
     at::ArrayRef<at::Tensor> inputs) {
   recordFunctionStart(coll_name, inputs);
   state_->events->start->record(state_->stream);
+}
+
+void WorkNCCL::copyOutput(const at::Tensor& dst, const at::Tensor& src) {
+  dst.copy_(src, /*non_blocking=*/true);
 }
 
 void WorkNCCL::recordEnd() {
@@ -284,32 +263,19 @@ void WorkNCCL::setChildren(std::vector<c10::intrusive_ptr<WorkNCCL>> children) {
   }
 }
 
-void WorkNCCL::retainInputs(
-    const std::vector<c10::intrusive_ptr<WorkNCCL>>& works) {
-  for (const auto& work : works) {
-    inputTensors_->appendCopy(*work->inputTensors_);
-  }
-}
-
-void WorkNCCL::waitFor(const std::vector<c10::intrusive_ptr<WorkNCCL>>& works) {
-  for (const auto& work : works) {
-    if (work->state_->stream == state_->stream) {
-      continue;
-    }
-    work->state_->events->end->block(state_->stream);
-  }
-}
-
 void WorkNCCL::setSequenceNumber(uint64_t seq) {
   state_->seq = seq;
 }
 
 void WorkNCCL::setOwnedEphemeralTimeout(std::chrono::milliseconds timeout) {
-  state_->ownedEphemeralTimeout = timeout;
+  // Added: the tensors of a *_coalesced call may share the work.
+  state_->ownedEphemeralTimeout += timeout;
 }
 
 void WorkNCCL::setHostBlocking(bool host_blocking) {
-  state_->hostBlocking = host_blocking;
+  // Sticky: a coalescing batch shares one state, and an async barrier in a
+  // window must not clear what a synchronous one asked for.
+  state_->hostBlocking = state_->hostBlocking || host_blocking;
 }
 
 WorkNCCL::WorkStatus WorkNCCL::checkStatus(
@@ -501,6 +467,15 @@ float WorkNCCL::getDuration() const {
 }
 
 float WorkNCCL::State::getDuration() {
+  std::shared_ptr<Events> start_events;
+  {
+    std::lock_guard<std::mutex> lock(durationMutex);
+    start_events = durationStartEvents;
+  }
+  return getDuration(*start_events);
+}
+
+float WorkNCCL::State::getDuration(const Events& startEvents) {
   TORCH_CHECK(
       timingEnabled,
       "getDuration only works if timing was enabled, see ProcessGroup::_enable_collectives_timing");
@@ -508,12 +483,7 @@ float WorkNCCL::State::getDuration() {
   TORCH_CHECK(
       events->end->isCreated() && events->end->query(),
       "getDuration only works after the work has completed");
-  std::shared_ptr<Events> start_events;
-  {
-    std::lock_guard<std::mutex> lock(durationMutex);
-    start_events = durationStartEvents;
-  }
-  return start_events->start->elapsed_time(*events->end);
+  return startEvents.start->elapsed_time(*events->end);
 }
 
 uint64_t WorkNCCL::getSequencenumber() const {
@@ -521,6 +491,7 @@ uint64_t WorkNCCL::getSequencenumber() const {
 }
 
 c10::intrusive_ptr<c10::ivalue::Future> WorkNCCL::getFuture() {
+  std::lock_guard<std::recursive_mutex> lock(futureMutex_);
   if (future_) {
     return future_;
   }
@@ -534,13 +505,17 @@ c10::intrusive_ptr<c10::ivalue::Future> WorkNCCL::getFuture() {
   }
   future_ = c10::make_intrusive<c10::ivalue::Future>(
       c10::ListType::create(c10::TensorType::get()), devices);
+  completeFuture();
+  return future_;
+}
 
+void WorkNCCL::completeFuture() {
   // Without a device the future records no CUDA event, so order the current
   // stream here instead (this includes barriers, which have no outputs).
-  if (devices.empty()) {
+  if (future_->devices().empty()) {
     synchronize();
     future_->markCompleted(c10::IValue(outputs_));
-    return future_;
+    return;
   }
 
   // Complete on the stream that last wrote the outputs (the collective's
@@ -550,7 +525,6 @@ c10::intrusive_ptr<c10::ivalue::Future> WorkNCCL::getFuture() {
   // getFuture() right after launching each bucket's allreduce).
   at::cuda::CUDAStreamGuard guard(outputsStream_.value_or(state_->stream));
   future_->markCompleted(c10::IValue(outputs_));
-  return future_;
 }
 
 c10::intrusive_ptr<c10::ivalue::Future> WorkNCCL::getFutureResult() {

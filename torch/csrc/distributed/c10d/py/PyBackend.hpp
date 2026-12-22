@@ -272,6 +272,7 @@ class PyBackend : public Backend {
         static_cast<const Backend*>(this), "start_coalescing");
     if (override) {
       override();
+      window_open_ = true;
       return;
     }
     return Backend::startCoalescing();
@@ -283,12 +284,36 @@ class PyBackend : public Backend {
         static_cast<const Backend*>(this), "end_coalescing");
     if (override) {
       auto o = override();
+      window_open_ = false;
       if (o.is_none()) {
         return c10::intrusive_ptr<Work>();
       }
       return c10::make_intrusive<PyProcessGroup::PyWorkHolder>(o);
     }
     return Backend::endCoalescing();
+  }
+
+  void cancelCoalescing() noexcept override {
+    if (!window_open_) {
+      return;
+    }
+    try {
+      pybind11::gil_scoped_acquire gil;
+      pybind11::function override = pybind11::get_override(
+          static_cast<const Backend*>(this), "cancel_coalescing");
+      if (!override) {
+        TORCH_WARN(
+            "This Python backend doesn't implement cancel_coalescing(), so "
+            "the coalescing window is still open rather than launched in "
+            "part. The process group shouldn't be used again until it's "
+            "destroyed.");
+        return;
+      }
+      override();
+      window_open_ = false;
+    } catch (const std::exception& e) {
+      TORCH_WARN("Failed to cancel a coalescing window: ", e.what());
+    }
   }
 
   void startTimeEstimate() override {
@@ -639,6 +664,8 @@ class PyBackend : public Backend {
     }
     return defaultValue;
   }
+
+  bool window_open_ = false;
 };
 
 } // namespace c10d
