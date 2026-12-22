@@ -6,7 +6,9 @@
 #
 # This source code is licensed under the BSD-style license found in the
 # LICENSE file in the root directory of this source tree.
+import contextlib
 import ctypes
+import io
 import os
 import shutil
 import sys
@@ -17,13 +19,19 @@ from torch.distributed.elastic.multiprocessing.redirects import (
     redirect_stderr,
     redirect_stdout,
 )
-from torch.testing._internal.common_utils import HardwareClassification, TestCase
+from torch.testing._internal.common_utils import (
+    HardwareClassification,
+    instantiate_parametrized_tests,
+    parametrize,
+    TestCase,
+)
 
 
 libc = ctypes.CDLL("libc.so.6")
 c_stderr = ctypes.c_void_p.in_dll(libc, "stderr")
 
 
+@instantiate_parametrized_tests
 class RedirectsTest(TestCase):
     hw_classification = HardwareClassification.GENERIC
 
@@ -38,6 +46,29 @@ class RedirectsTest(TestCase):
         with self.assertRaises(ValueError):
             with redirect("stdfoo", os.path.join(self.test_dir, "stdfoo.log")):
                 pass
+
+    @parametrize("has_fd", [True, False])
+    def test_redirect_wrapped_stdout(self, has_fd):
+        stdout_log = os.path.join(self.test_dir, "stdout.log")
+        # A capture stream may have a different fd from stdout, or none at all.
+        with (
+            tempfile.TemporaryFile(mode="w+") if has_fd else io.StringIO() as stream,
+            contextlib.redirect_stdout(stream),
+        ):
+            original_stat = os.fstat(1)
+            with self.assertRaisesRegex(RuntimeError, "test error"):
+                with redirect_stdout(stdout_log):
+                    print("python")
+                    os.write(1, b"native\n")
+                    raise RuntimeError("test error")
+            self.assertIs(sys.stdout, stream)
+            self.assertTrue(os.path.samestat(original_stat, os.fstat(1)))
+            print("restored")
+            stream.seek(0)
+            self.assertEqual(stream.read(), "restored\n")
+
+        with open(stdout_log) as f:
+            self.assertCountEqual(f.readlines(), ["python\n", "native\n"])
 
     def test_redirect_stdout(self):
         stdout_log = os.path.join(self.test_dir, "stdout.log")
