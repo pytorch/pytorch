@@ -4,12 +4,14 @@
 
 #include <ATen/cuda/CUDAContext.h>
 #include <c10/cuda/CUDAGuard.h>
+#include <c10/cuda/CUDAGraphsC10Utils.h>
 #include <torch/csrc/distributed/c10d/NCCLUtils.hpp>
 #include <torch/csrc/distributed/c10d/symm_mem/NCCLSymmetricMemory.hpp>
 #include <torch/csrc/distributed/c10d/symm_mem/SymmetricMemory.hpp>
 #include <torch/csrc/distributed/c10d/symm_mem/nccl_devcomm_manager.hpp>
 #include <nccl_ep.h>
 
+#include <limits>
 #include <string_view>
 
 namespace c10d::nccl_ep {
@@ -140,17 +142,62 @@ c10::intrusive_ptr<NcclEpGroup> nccl_ep_create_group(
     int64_t num_experts,
     int64_t max_dispatch_tokens_per_rank,
     int64_t max_recv_tokens_per_rank,
-    int64_t max_token_bytes) {
+    int64_t max_token_bytes,
+    NcclEpHtFlow ht_flow) {
     const int64_t world_size = pg->getSize();
-    TORCH_CHECK(
-        world_size > 0 && num_experts % world_size == 0,
+    constexpr int64_t kMaxUint = std::numeric_limits<unsigned int>::max();
+    TORCH_CHECK_VALUE(
+        world_size > 0 && num_experts > 0 && num_experts <= kMaxUint &&
+            num_experts % world_size == 0,
         "nccl_ep: num_experts (",
         num_experts,
-        ") must be divisible by world size (",
+        ") must be in (0, ",
+        kMaxUint,
+        "] and divisible by world size (",
         world_size,
         ")");
+    TORCH_CHECK_VALUE(
+        max_dispatch_tokens_per_rank > 0 &&
+            max_dispatch_tokens_per_rank <= kMaxUint,
+        "nccl_ep: max_dispatch_tokens_per_rank (",
+        max_dispatch_tokens_per_rank,
+        ") must be in (0, ",
+        kMaxUint,
+        "]");
+    TORCH_CHECK_VALUE(
+        max_recv_tokens_per_rank > 0 && max_recv_tokens_per_rank <= kMaxUint,
+        "nccl_ep: max_recv_tokens_per_rank (",
+        max_recv_tokens_per_rank,
+        ") must be in (0, ",
+        kMaxUint,
+        "]");
+    TORCH_CHECK_VALUE(
+        max_token_bytes > 0 && max_token_bytes <= kMaxUint,
+        "nccl_ep: max_token_bytes (",
+        max_token_bytes,
+        ") must be in (0, ",
+        kMaxUint,
+        "]");
+    const auto device_index = at::cuda::current_device();
+    if (pg->hasBackendForDeviceType(at::kCUDA)) {
+        auto backend = pg->getBackend(at::kCUDA);
+        const auto name = backend->getBackendName();
+        if (name == "nccl" || name == "nccl2" || name == "nccl-lazy") {
+            // Publish a lazy NCCL communicator before looking it up.
+            ::c10d::BarrierOptions barrier;
+            barrier.device = c10::Device(at::kCUDA, device_index);
+            barrier.device_ids = {device_index};
+            barrier.timeout = backend->getBackendOptions()->timeout;
+            barrier.asyncOp = true;
+            auto work = backend->barrier(barrier);
+            TORCH_CHECK_WITH(
+                DistBackendError,
+                work->wait(barrier.timeout),
+                "Timed out initializing the NCCL EP communicator");
+        }
+    }
     ncclComm_t comm = get_nccl_comm(pg);
-
+    const auto num_local_experts = num_experts / world_size;
     ncclEpGroupConfig_t config = NCCL_EP_GROUP_CONFIG_INIT;
     config.algorithm = NCCL_EP_ALGO_HIGH_THROUGHPUT;
     config.num_experts = static_cast<unsigned int>(num_experts);
@@ -162,6 +209,7 @@ c10::intrusive_ptr<NcclEpGroup> nccl_ep_create_group(
     config.rdma_buffer_size = NCCL_EP_AUTO;
     config.num_qp_per_rank = NCCL_EP_AUTO;
     config.num_channels = NCCL_EP_AUTO;
+    config.ht_flow = static_cast<ncclEpHtFlow_t>(ht_flow);
 
     ncclEpGroup_t ep_group = nullptr;
     NCCL_EP_CHECK(ncclEpCreateGroup(&ep_group, comm, &config));
@@ -169,7 +217,12 @@ c10::intrusive_ptr<NcclEpGroup> nccl_ep_create_group(
     auto result = c10::make_intrusive<NcclEpGroup>();
     result->group = ep_group;
     result->group_name = pg->getGroupName();
-    result->num_local_experts = num_experts / world_size;
+    result->num_local_experts = num_local_experts;
+    result->world_size = world_size;
+    result->max_dispatch_tokens_per_rank = max_dispatch_tokens_per_rank;
+    result->max_recv_tokens_per_rank = max_recv_tokens_per_rank;
+    result->max_token_bytes = max_token_bytes;
+    result->device = device_index;
     return result;
 }
 
@@ -177,12 +230,51 @@ c10::intrusive_ptr<NcclEpHandle> nccl_ep_create_handle(
     const c10::intrusive_ptr<NcclEpGroup>& group,
     const at::Tensor& topk_idx,
     const std::optional<at::Tensor>& recv_expert_counter,
-    NcclEpLayout layout) {
+    NcclEpLayout layout,
+    int64_t alignment) {
     TORCH_CHECK_TYPE(
         topk_idx.scalar_type() == at::kInt || topk_idx.scalar_type() == at::kLong,
         "topk_idx must have dtype int32 or int64, got ",
         topk_idx.scalar_type());
+    TORCH_CHECK_VALUE(
+        topk_idx.dim() == 2 && topk_idx.size(0) <= group->max_dispatch_tokens_per_rank,
+        "topk_idx must be [num_tokens, top_k] with at most ",
+        group->max_dispatch_tokens_per_rank,
+        " tokens (max_dispatch_tokens_per_rank), got ",
+        topk_idx.sizes());
+    TORCH_CHECK_VALUE(
+        alignment > 0 && alignment <= std::numeric_limits<int>::max() &&
+            (alignment & (alignment - 1)) == 0,
+        "expert alignment must be a positive power of two that fits in a signed int");
+    TORCH_CHECK_VALUE(layout == NcclEpLayout::ExpertMajor || alignment == 1,
+        "expert alignment is only supported for expert_major routing");
+    if (alignment > 1) {
+        constexpr int64_t kMaxSlots = std::numeric_limits<int>::max();
+        const int64_t padding_per_expert = alignment - 1;
+        // The SDK can add the worst-case padding to its signed receive budget.
+        // Check by division before multiplying the number of experts by padding.
+        TORCH_CHECK_VALUE(
+            group->num_local_experts <=
+                (kMaxSlots - group->max_recv_tokens_per_rank) / padding_per_expert,
+            "expert alignment may overflow the NCCL EP receive-slot count");
+        const int64_t unpadded_limit =
+            kMaxSlots - group->num_local_experts * padding_per_expert;
+        const int64_t top_k = topk_idx.size(1);
+        // The scan sums padded counts before it compares them with the receive
+        // budget. Bound incoming assignments even if routing exceeds that budget.
+        TORCH_CHECK_VALUE(
+            top_k > 0 && group->max_dispatch_tokens_per_rank <=
+                unpadded_limit / group->world_size / top_k,
+            "expert alignment may overflow the NCCL EP routing-slot count");
+    }
+    c10::cuda::CUDAGuard guard(group->device);
+    TORCH_CHECK_VALUE(
+        topk_idx.is_cuda() && topk_idx.get_device() == group->device,
+        "Routing indices must be on the NCCL EP group's CUDA device");
     auto stream = at::cuda::getCurrentCUDAStream();
+    TORCH_CHECK(
+        !c10::cuda::isStreamCapturingMayInitCtx(stream),
+        "nccl_ep_create_handle cannot be called during CUDA Graph capture");
     auto ep_group = reinterpret_cast<ncclEpGroup_t>(group->group);
 
     auto recv_total_counter = at::empty(
@@ -194,7 +286,7 @@ c10::intrusive_ptr<NcclEpHandle> nccl_ep_create_handle(
     at::Tensor expert_counter;
     if (recv_expert_counter.has_value()) {
       expert_counter = *recv_expert_counter;
-      TORCH_CHECK(
+      TORCH_CHECK_VALUE(
           expert_counter.dim() == 1 &&
               expert_counter.scalar_type() == at::kInt &&
               expert_counter.device() == topk_idx.device() &&
@@ -230,13 +322,15 @@ c10::intrusive_ptr<NcclEpHandle> nccl_ep_create_handle(
         layout_info.expert_counters = &counter->desc;
     }
 
+    ncclEpHandleConfig_t handle_config = NCCL_EP_HANDLE_CONFIG_INIT;
+    handle_config.dispatch_output_per_expert_alignment = static_cast<size_t>(alignment);
     ncclEpHandle_t ep_handle = nullptr;
     NCCL_EP_CHECK(ncclEpCreateHandle(
         &ep_handle, ep_group,
         to_nccl_layout(layout),
         &topk.desc,
         &layout_info,
-        /*config=*/nullptr,
+        &handle_config,
         stream));
 
     return c10::make_intrusive<NcclEpHandle>(
@@ -249,15 +343,212 @@ c10::intrusive_ptr<NcclEpHandle> nccl_ep_create_handle(
         std::move(expert_counter));
 }
 
+static void check_handle_usable(const NcclEpHandle& handle) {
+    TORCH_CHECK_WITH(
+        DistBackendError,
+        !handle.failed_update_topk_idx.defined(),
+        "NCCL EP routing handle is unusable after a failed update");
+}
+
+void nccl_ep_update_handle(
+    const c10::intrusive_ptr<NcclEpHandle>& handle,
+    const at::Tensor& topk_idx,
+    const std::optional<at::Tensor>& recv_expert_counter) {
+    check_handle_usable(*handle);
+    TORCH_CHECK_TYPE(
+        topk_idx.scalar_type() == at::kInt || topk_idx.scalar_type() == at::kLong,
+        "topk_idx must have dtype int32 or int64, got ",
+        topk_idx.scalar_type());
+    c10::cuda::CUDAGuard guard(handle->group->device);
+    TORCH_CHECK_VALUE(
+        topk_idx.sizes() == handle->topk_idx.sizes(),
+        "Routing updates must preserve the original top-k shape");
+    TORCH_CHECK_VALUE(
+        topk_idx.device() == handle->topk_idx.device(),
+        "Routing updates must preserve the original device");
+    TORCH_CHECK_VALUE(
+        handle->layout != NcclEpLayout::ExpertMajor ||
+            (recv_expert_counter.has_value() && recv_expert_counter->defined()),
+        "expert_major routing updates require per-expert token counts");
+    at::Tensor expert_counter = recv_expert_counter.value_or(handle->recv_expert_counter);
+    if (expert_counter.defined()) {
+        TORCH_CHECK_VALUE(
+            expert_counter.dim() == 1 && expert_counter.scalar_type() == at::kInt &&
+                expert_counter.device() == topk_idx.device() &&
+                expert_counter.numel() == handle->group->num_local_experts,
+            "recv_expert_counter must be a 1D int32 tensor with one entry per local expert");
+    }
+    EpTensor topk(topk_idx.to(at::kLong));
+    std::optional<EpTensor> total;
+    if (handle->recv_total_counter.defined()) total.emplace(handle->recv_total_counter);
+    std::optional<EpTensor> counter;
+    if (expert_counter.defined()) counter.emplace(expert_counter);
+    ncclEpLayoutInfo_t layout_info = NCCL_EP_LAYOUT_INFO_INIT;
+    layout_info.recv_total_counter = total ? &total->desc : nullptr;
+    layout_info.expert_counters = counter ? &counter->desc : nullptr;
+    auto stream = at::cuda::getCurrentCUDAStream();
+    try {
+        NCCL_EP_CHECK(ncclEpUpdateHandle(
+            reinterpret_cast<ncclEpHandle_t>(handle->handle),
+            &topk.desc,
+            &layout_info,
+            stream));
+    } catch (...) {
+        handle->failed_update_topk_idx = std::move(topk.t);
+        handle->failed_update_expert_counter = std::move(expert_counter);
+        throw;
+    }
+    handle->topk_idx = std::move(topk.t);
+    handle->recv_expert_counter = std::move(expert_counter);
+}
+
 int64_t nccl_ep_handle_get_num_recv_tokens(
     const c10::intrusive_ptr<NcclEpHandle>& handle) {
+    check_handle_usable(*handle);
     TORCH_CHECK(
         handle->recv_total_counter.defined(),
         "nccl_ep_handle_get_num_recv_tokens: handle has no recv_total_counter");
+    c10::cuda::CUDAGuard guard(handle->group->device);
     // The counter is written by the metadata kernel launched in
     // ncclEpCreateHandle / ncclEpUpdateHandle on the current stream; item()
     // does a stream-correct synchronizing read.
     return handle->recv_total_counter.item<int32_t>();
+}
+
+// libnccl_ep checks these shapes only with assert(), which Release builds
+// compile out, so mismatches would become out-of-bounds device accesses.
+// Combine inputs are not bounded here: they may be sliced to the device-side
+// receive count.
+static int64_t check_rows(
+    const NcclEpHandle& handle, const at::Tensor& tokens, const char* name) {
+    TORCH_CHECK_VALUE(tokens.dim() == 2, name, " must be 2D, got ", tokens.sizes());
+    const int64_t elem_size = tokens.element_size();
+    TORCH_CHECK_VALUE(
+        tokens.size(1) <= handle.group->max_token_bytes / elem_size,
+        name, " row width (", tokens.size(1), " x ", elem_size,
+        " bytes) is above max_token_bytes (", handle.group->max_token_bytes, ")");
+    return tokens.size(1) * elem_size;
+}
+
+static void check_16b_aligned(const at::Tensor& tensor, const char* name) {
+    TORCH_CHECK_VALUE(
+        tensor.numel() == 0 ||
+            reinterpret_cast<uintptr_t>(tensor.data_ptr()) % 16 == 0,
+        name, " data pointer must be 16-byte aligned");
+}
+
+static void check_weights(
+    const at::Tensor& weights, int64_t top_k, bool expert_major, const char* name) {
+    if (expert_major) {
+        TORCH_CHECK_VALUE(
+            weights.scalar_type() == at::kFloat && weights.dim() == 1,
+            name, " must be float32 [slots], got ",
+            weights.scalar_type(), " ", weights.sizes());
+    } else {
+        TORCH_CHECK_VALUE(
+            weights.scalar_type() == at::kFloat &&
+                weights.dim() == 2 && weights.size(1) == top_k,
+            name, " must be float32 [slots, top_k] with top_k=", top_k,
+            ", got ", weights.scalar_type(), " ", weights.sizes());
+    }
+}
+
+static void check_dispatch_shapes(
+    const NcclEpHandle& handle,
+    const at::Tensor& tokens,
+    const std::optional<at::Tensor>& topk_weights,
+    const at::Tensor& out_tokens,
+    const std::optional<at::Tensor>& out_topk_weights,
+    const std::optional<at::Tensor>& out_topk_idx) {
+    const auto& topk = handle.topk_idx;
+    const int64_t capacity = handle.group->max_recv_tokens_per_rank;
+    const auto row_bytes = check_rows(handle, tokens, "tokens");
+    TORCH_CHECK_VALUE(
+        row_bytes > 0 && row_bytes % 16 == 0,
+        "NCCL EP dispatch token rows must be a positive multiple of 16 bytes, got ",
+        row_bytes);
+    check_16b_aligned(tokens, "tokens");
+    TORCH_CHECK_VALUE(
+        tokens.size(0) == topk.size(0),
+        "tokens must have one row per routed token (", topk.size(0), "), got ",
+        tokens.size(0));
+    if (topk_weights) {
+        TORCH_CHECK_VALUE(
+            topk_weights->scalar_type() == at::kFloat &&
+                topk_weights->sizes() == topk.sizes(),
+            "topk_weights must be float32 with the routing's shape ", topk.sizes(),
+            ", got ", topk_weights->scalar_type(), " ", topk_weights->sizes());
+    }
+    TORCH_CHECK_VALUE(
+        out_tokens.dim() == 2 && out_tokens.size(0) >= capacity &&
+            out_tokens.size(1) == tokens.size(1) &&
+            out_tokens.scalar_type() == tokens.scalar_type(),
+        "out_tokens must have at least ", capacity,
+        " rows (max_recv_tokens_per_rank) and match the token row width and "
+        "dtype, got ", out_tokens.scalar_type(), " ", out_tokens.sizes());
+    check_16b_aligned(out_tokens, "out_tokens");
+    if (out_topk_weights) {
+        check_weights(
+            *out_topk_weights, topk.size(1),
+            handle.layout == NcclEpLayout::ExpertMajor, "out_topk_weights");
+        TORCH_CHECK_VALUE(
+            out_topk_weights->size(0) >= capacity,
+            "out_topk_weights must have at least ", capacity, " rows");
+    }
+    if (out_topk_idx) {
+        TORCH_CHECK_VALUE(
+            out_topk_idx->scalar_type() == at::kLong &&
+                out_topk_idx->dim() == 2 && out_topk_idx->size(0) >= capacity &&
+                out_topk_idx->size(1) == topk.size(1),
+            "out_topk_idx must be int64 [>= ", capacity, ", ", topk.size(1), "], got ",
+            out_topk_idx->scalar_type(), " ", out_topk_idx->sizes());
+    }
+}
+
+static void check_combine_shapes(
+    const NcclEpHandle& handle,
+    const at::Tensor& expert_tokens,
+    const at::Tensor& out_tokens,
+    const std::optional<at::Tensor>& topk_weights,
+    const std::optional<at::Tensor>& out_topk_weights) {
+    const auto& topk = handle.topk_idx;
+    const auto row_bytes = check_rows(handle, expert_tokens, "expert_tokens");
+    TORCH_CHECK_VALUE(
+        row_bytes > 0 && row_bytes % 16 == 0,
+        "NCCL EP combine token rows must be a positive multiple of 16 bytes, got ",
+        row_bytes);
+    check_16b_aligned(expert_tokens, "expert_tokens");
+    TORCH_CHECK_VALUE(
+        out_tokens.dim() == 2 && out_tokens.size(0) == topk.size(0) &&
+            out_tokens.size(1) == expert_tokens.size(1) &&
+            out_tokens.scalar_type() == expert_tokens.scalar_type(),
+        "combine output must be [", topk.size(0), ", ", expert_tokens.size(1),
+        "] with the expert token dtype, got ", out_tokens.scalar_type(),
+        " ", out_tokens.sizes());
+    check_16b_aligned(out_tokens, "out_tokens");
+    if (topk_weights) {
+        check_weights(
+            *topk_weights, topk.size(1),
+            handle.layout == NcclEpLayout::ExpertMajor, "topk_weights");
+        TORCH_CHECK_VALUE(
+            topk_weights->size(0) == expert_tokens.size(0),
+            "topk_weights must have the same number of rows as expert_tokens (",
+            expert_tokens.size(0), "), got ", topk_weights->size(0));
+    }
+    if (out_topk_weights) {
+        TORCH_CHECK_VALUE(
+            out_topk_weights->scalar_type() == at::kFloat &&
+                out_topk_weights->sizes() == topk.sizes(),
+            "out_topk_weights must be float32 with the routing's shape ",
+            topk.sizes(), ", got ", out_topk_weights->scalar_type(), " ",
+            out_topk_weights->sizes());
+    }
+}
+
+static void check_device(const NcclEpHandle& handle, const at::Tensor& tensor) {
+    TORCH_CHECK_VALUE(
+        tensor.is_cuda() && tensor.get_device() == handle.group->device,
+        "NCCL EP tensors must be on the group's CUDA device");
 }
 
 static void nccl_ep_dispatch_impl(
@@ -268,6 +559,15 @@ static void nccl_ep_dispatch_impl(
     std::optional<at::Tensor> out_topk_weights,
     std::optional<at::Tensor> out_topk_idx,
     bool backward) {
+    check_handle_usable(*handle);
+    c10::cuda::CUDAGuard guard(handle->group->device);
+    check_dispatch_shapes(
+        *handle, tokens, topk_weights, out_tokens, out_topk_weights, out_topk_idx);
+    check_device(*handle, tokens);
+    check_device(*handle, out_tokens);
+    if (topk_weights) check_device(*handle, *topk_weights);
+    if (out_topk_weights) check_device(*handle, *out_topk_weights);
+    if (out_topk_idx) check_device(*handle, *out_topk_idx);
     auto stream = at::cuda::getCurrentCUDAStream();
     auto ep_handle = reinterpret_cast<ncclEpHandle_t>(handle->handle);
 
@@ -326,6 +626,13 @@ static void nccl_ep_combine_impl(
     const std::optional<at::Tensor>& topk_weights,
     const std::optional<at::Tensor>& out_topk_weights,
     bool backward) {
+    check_handle_usable(*handle);
+    c10::cuda::CUDAGuard guard(handle->group->device);
+    check_combine_shapes(*handle, expert_tokens, out_tokens, topk_weights, out_topk_weights);
+    check_device(*handle, expert_tokens);
+    check_device(*handle, out_tokens);
+    if (topk_weights) check_device(*handle, *topk_weights);
+    if (out_topk_weights) check_device(*handle, *out_topk_weights);
     auto stream = at::cuda::getCurrentCUDAStream();
     auto ep_handle = reinterpret_cast<ncclEpHandle_t>(handle->handle);
 
@@ -384,7 +691,7 @@ NcclEpHandle::~NcclEpHandle() = default;
 
 c10::intrusive_ptr<NcclEpGroup> nccl_ep_create_group(
     const c10::intrusive_ptr<::c10d::ProcessGroup>&,
-    int64_t, int64_t, int64_t, int64_t) {
+    int64_t, int64_t, int64_t, int64_t, NcclEpHtFlow) {
     not_supported();
 }
 
@@ -392,7 +699,15 @@ c10::intrusive_ptr<NcclEpHandle> nccl_ep_create_handle(
     const c10::intrusive_ptr<NcclEpGroup>&,
     const at::Tensor&,
     const std::optional<at::Tensor>&,
-    NcclEpLayout) {
+    NcclEpLayout,
+    int64_t) {
+    not_supported();
+}
+
+void nccl_ep_update_handle(
+    const c10::intrusive_ptr<NcclEpHandle>&,
+    const at::Tensor&,
+    const std::optional<at::Tensor>&) {
     not_supported();
 }
 
