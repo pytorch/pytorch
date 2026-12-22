@@ -1,8 +1,11 @@
 #include <gtest/gtest.h>
 
+#include <chrono>
 #include <cstdio>
 #include <fstream>
 #include <memory>
+#include <thread>
+#include <utility>
 
 #include <ATen/cuda/CUDAContext.h>
 #include <ATen/cuda/tunable/GemmCommon.h>
@@ -18,11 +21,14 @@
 // No GEMM is launched, but using either context queries the device,
 // so these tests skip without one. The parser tests need no device.
 
+using at::cuda::tunable::Callable;
+using at::cuda::tunable::FAIL;
 using at::cuda::tunable::getTuningContext;
 using at::cuda::tunable::OK;
 using at::cuda::tunable::ResultEntry;
 using at::cuda::tunable::TuningContext;
 using at::cuda::tunable::TuningResultsManager;
+using at::cuda::tunable::TuningStatus;
 
 namespace {
 
@@ -61,8 +67,15 @@ struct FlagGuard {
     auto* ctx = getTuningContext();
     tuning_ = ctx->IsTuningEnabled();
     untuned_ = ctx->IsRecordUntunedEnabled();
-    nearest_ = ctx->IsNearestMatchEnabled();
     borrowed_ = ctx->IsRecordBorrowedEnabled();
+    // IsNearestMatchEnabled() folds in recording, so reading it directly
+    // would snapshot false whenever recording is off and the destructor would
+    // then clear the raw setting. Recording on makes it report the raw member.
+    // Not under an env kill switch, where it stays false -- but there nothing
+    // the restore could get wrong is reachable either.
+    ctx->EnableRecordBorrowed(true);
+    nearest_ = ctx->IsNearestMatchEnabled();
+    ctx->EnableRecordBorrowed(borrowed_);
   }
   ~FlagGuard() {
     auto* ctx = getTuningContext();
@@ -73,6 +86,18 @@ struct FlagGuard {
   }
   bool tuning_, untuned_, nearest_, borrowed_;
 };
+
+// Bytes out, megabytes in: GetRotatingBufferSize returns a byte count, or
+// the L2 size when unset, while SetRotatingBufferSize multiplies by 1 MiB.
+// Restoring the raw getter's value overflows int and silently turns rotation
+// off for the rest of the binary; rounding it turns "use L2" into a constant,
+// and into no rotation at all below 1 MiB. Any negative value means "use L2".
+int RotatingBufferMb(int bytes) {
+  if (bytes == at::cuda::getCurrentDeviceProperties()->l2CacheSize) {
+    return -1;
+  }
+  return bytes / (1024 * 1024);
+}
 
 // Read an entire file into a string for content assertions.
 std::string ReadFile(const std::string& path) {
@@ -241,10 +266,10 @@ INSTANTIATE_TEST_SUITE_P(
     }));
 
 TEST_F(TunableNearestTest, LookupNearestIgnoresPolicyFlags) {
-  // Calling LookupNearest is itself the opt-in: dispatch never reaches it, so
-  // it answers the question asked rather than re-deciding from the pass's
-  // mutable policy flags. The env kill switch IS still honoured here -- see
-  // EnvKillSwitchVetoesLookupAndRecord below.
+  // Calling LookupNearest is itself the opt-in: ResolveWithoutExactHit checks
+  // the policy flags before it calls in, so LookupNearest answers the question
+  // asked rather than re-deciding from them. The env kill switch IS still
+  // honoured here -- see EnvKillSwitchVetoesLookupAndRecord below.
   FlagGuard g;
   auto* ctx = getTuningContext();
   TuningResultsManager mgr;
@@ -427,6 +452,24 @@ TEST_F(TunableNearestTest, RecordBorrowedDoesNotWidenAddPersistence) {
     }
     EXPECT_TRUE(results.Contents().empty());
   }
+}
+
+TEST_F(TunableNearestTest, LookupNearestIgnoresAnExistingExactEntry) {
+  // Unconditional by design: an exact entry does not suppress the scan,
+  // because a candidate equal to the query differs in no dim and so never
+  // matches. Callers must miss Lookup first -- ResolveWithoutExactHit is
+  // reached only on !concrete_hit, which is what keeps a recorded verdict
+  // from being validated twice.
+  FlagGuard g;
+  TempResultsFile results("tunableop-exact-skip-");
+  TuningResultsManager mgr;
+  SeedDonor(mgr);
+  // Non-Default on purpose: the scan drops Default candidates before it
+  // compares any shape, so a recorded Default would pass this without the
+  // equal-shape rejection ever running.
+  mgr.RecordBorrowed(kOp, kQSig, Donor("exact"));
+  EXPECT_EQ(Key(mgr.Lookup(kOp, kQSig)), Key(Donor("exact")));
+  EXPECT_EQ(Key(mgr.LookupNearest(kOp, kQSig)), Key(Donor("k64")));
 }
 
 TEST_F(TunableNearestTest, EnvKillSwitchVetoesLookupAndRecord) {
