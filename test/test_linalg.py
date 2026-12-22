@@ -10765,6 +10765,8 @@ class TestLinalgCudaOnly(_TestLinalgMixin, TestCase):
     def test_scaled_gemm_mixed_fp8_tunableop(
         self, device, dtype_a, dtype_b, out_row_major
     ):
+        import os
+
         torch.manual_seed(0)
         m, n, k = 32, 64, 64
         matA = torch.randn((m, k), dtype=torch.bfloat16, device=device).to(dtype_a)
@@ -10828,15 +10830,23 @@ class TestLinalgCudaOnly(_TestLinalgMixin, TestCase):
                 self.assertIn(expected_dtypes, results[0][1])
             self.assertEqual(out_tuned, ref, atol=1e-2, rtol=2e-2)
 
-            # Reload from the written tuning file and verify cached replay too.
+            # Reload from the written tuning file and verify cached replay hits
+            # the reloaded entry rather than falling back to Default on a miss.
             filename = torch.cuda.tunable.get_filename()
+            untuned_filename = get_tunableop_untuned_filename()
             torch.cuda.tunable._clear_all()
             torch.cuda.tunable.tuning_enable(False)
             self.assertTrue(torch.cuda.tunable.read_file(filename))
             reloaded = torch.cuda.tunable.get_results()
             self.assertEqual(len(reloaded), 1)
             self.assertEqual(reloaded[0][:3], results[0][:3])
+            torch.cuda.tunable.record_untuned_enable(True)
             out_cached = run_scaled_mm()
+            torch.cuda.tunable.record_untuned_enable(False)
+            self.assertFalse(
+                os.path.exists(untuned_filename)
+                and os.path.getsize(untuned_filename) > 0
+            )
             self.assertEqual(out_cached, ref, atol=1e-2, rtol=2e-2)
 
     @unittest.skipUnless(

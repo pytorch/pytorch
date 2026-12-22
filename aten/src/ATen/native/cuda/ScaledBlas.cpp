@@ -394,12 +394,9 @@ std::pair<ScalingType, ScalingType> get_joint_scaling(
 bool
 _tunable_scaled_gemm(
           cublasCommonArgs& args,
-          const Tensor& scale_a, const Tensor& scale_b,
-          const ScalingType scaling_choice_a, const ScalingType scaling_choice_b,
           const std::optional<Tensor>& bias,
           const bool use_fast_accum,
           const at::ScalarType out_dtype,
-          Tensor& out,
           const std::optional<Tensor>& alpha) {
   bool dispatched = false;
 #ifdef USE_ROCM
@@ -630,12 +627,9 @@ _scaled_gemm(
       // fallback in launchGemmAndBiasCublasLt.
       if (_tunable_scaled_gemm(
               args,
-              scale_a, scale_b,
-              scaling_choice_a, scaling_choice_b,
               bias,
               use_fast_accum,
               out_dtype_,
-              out,
               device_alpha)) {
         return out;
       }

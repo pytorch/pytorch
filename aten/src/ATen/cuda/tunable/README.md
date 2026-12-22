@@ -48,7 +48,10 @@ changed to "Default" and it will fall back to the original PyTorch untuned imple
 hipBLAS or hipBLASLt libraries, if you know the specific solution index you can override the solution that TunableOp
 selected by replacing the value. The operator name and parameters (fields 1 and 2) are internally named and should not
 be modified. In the case of GemmTunableOp, field 1 indicates the datatype and whether the inputs are transposed (T) or
-not (N) and field 2 indicates the M, N, K input shapes.
+not (N) and field 2 indicates the M, N, K input shapes. For ROCm `ScaledGemmTunableOp`, field 1 records operand dtypes
+in BLAS frame (`AT`, `BT`), which swaps `mat1`/`mat2` dtypes for row-major outputs; ROCm users upgrading from builds
+before this fix should regenerate any tuned (`tunableop_results*.csv`) or untuned (`tunableop_untuned*.csv`) files
+containing mixed-FP8 `ScaledGemmTunableOp` rows.
 
 There is an option to enable verbose output but it is only recommended for debugging purposes. This will produce a lot
 of diagnostic messages but may be useful to see if TunableOp is being used at all. Otherwise, TunableOp is completely
