@@ -10425,7 +10425,12 @@ def forward(self, c_lifted_tensor_0, x):
         m = M().eval()
         x = torch.randn(2, 3, 4)
         ep = export(m, (x,), dynamic_shapes=({0: Dim.DYNAMIC},))
-        ep = ep.run_decompositions()
+        # The default table keeps batch norm.
+        aten = torch.ops.aten
+        ops = [aten._native_batch_norm_legit, aten._native_batch_norm_legit_no_training]
+        table = {**default_decompositions(), **get_decompositions(ops)}
+        ep = ep.run_decompositions(table)
+        self.assertNotIn("batch_norm", str(ep.graph))
         x = torch.randn(5, 3, 4)
         self.assertEqual(ep.module()(x), m(x))
 
@@ -10447,6 +10452,12 @@ def forward(self, c_lifted_tensor_0, x):
             (torch.randn(2, 4, 3),),
             dynamic_shapes=({1: Dim("width", min=2, max=9)},),
         )
+        # The default table keeps batch norm.
+        aten = torch.ops.aten
+        ops = [aten._native_batch_norm_legit, aten._native_batch_norm_legit_no_training]
+        table = {**default_decompositions(), **get_decompositions(ops)}
+        ep = ep.run_decompositions(table)
+        self.assertNotIn("batch_norm", str(ep.graph))
         x = torch.randn(2, 9, 3)
         self.assertEqual(ep.module()(x), m(x))
 
