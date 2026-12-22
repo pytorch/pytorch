@@ -2487,6 +2487,32 @@ class TestSchedulePlan(TestCase):
                 actions, stage_to_rank=lambda stage: stage, max_outstanding_sends=1
             )
 
+    def test_send_budget_accounts_for_previously_moved_wait(self):
+        # Rank 0 must wait for 1RECV_F2 before 0SEND_F3. This makes
+        # 0RECV_B0 depend on 1SEND_B1, so rank 1 cannot move its wait
+        # for 1SEND_B0 ahead of 1SEND_B1 without creating a cycle.
+        actions = {
+            0: [
+                _Action(0, kind, mb)
+                for kinds in ((F, SEND_F), (RECV_B, B))
+                for mb in range(4)
+                for kind in kinds
+            ],
+            1: [
+                _Action(1, kind, mb)
+                for start in (0, 2)
+                for kinds in ((RECV_F, F), (B, SEND_B))
+                for mb in range(start, start + 2)
+                for kind in kinds
+            ],
+        }
+        with self.assertRaisesRegex(ValueError, "rank 1 before 1SEND_B1"):
+            _add_wait_send_budget(
+                _add_wait_send(actions),
+                stage_to_rank=lambda stage: stage,
+                max_outstanding_sends=1,
+            )
+
     def test_send_budget_rejects_unsatisfied_limit(self):
         with self.assertRaisesRegex(
             ValueError,
