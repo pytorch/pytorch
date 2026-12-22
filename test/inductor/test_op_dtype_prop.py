@@ -895,7 +895,7 @@ class TestCase(InductorTestCase):
             # 5. Freezing _ks_fit_int32_proven rejects late unseen size expressions.
             kernel._ks_fit_int32_proven = True
             kernel._record_symbolic_size_expr(x1 * (s0 + 1))  # already recorded: ok
-            with self.assertRaises(RuntimeError):
+            with self.assertRaisesRegex(RuntimeError, "after the int32 proof"):
                 kernel._record_symbolic_size_expr(s0 + 123)
 
     @requires_gpu()
