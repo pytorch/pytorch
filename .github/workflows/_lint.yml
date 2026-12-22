@@ -23,8 +23,23 @@ jobs:
       image: ${{ inputs.docker-image }}
     timeout-minutes: 120
     steps:
+      - name: Fetch CI actions
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          ref: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.sha || github.sha }}
+          path: .ci-actions
+          sparse-checkout: .github/actions
+          fetch-depth: 1
+          show-progress: false
+
+      - name: Checkout PyTorch
+        uses: ./.ci-actions/.github/actions/checkout-pytorch
+        with:
+          no-sudo: true
+          checkout-mode: treeless
+
       - name: Setup Linux
-        uses: pytorch/pytorch/.github/actions/setup-linux@main
+        uses: ./.github/actions/setup-linux
         with:
           use-arc: true
 
