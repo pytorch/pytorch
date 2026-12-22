@@ -138,6 +138,9 @@ jobs:
       # merge_base_sha; the review job replays the earlier version onto this
       # run's merge base so a rebase does not read as the author's change.
       previous_merge_base_sha: ${{ steps.conversation.outputs.previous_merge_base_sha }}
+      # When the conversation was read. `publish` asks for a fresh review
+      # instead of posting if the author or a maintainer spoke after it.
+      fetched_at: ${{ steps.conversation.outputs.fetched_at }}
     steps:
       # FIRST, before anything is checked out or downloaded. The `if:` above
       # pins the same path, but GitHub's `==` IGNORES CASE (docs.github.com,
@@ -1462,6 +1465,8 @@ jobs:
         # Posts the verdict, or the too-large notice on a `skipped_too_large`
         # row, as a GitHub review and hides the previous one.
         # Runs after the terminal row is in S3, so a posting failure cannot cost telemetry.
+        # If the author or a maintainer spoke after CONVERSATION_FETCHED_AT, it
+        # comments `@pytorchbot review` instead, once in a row.
         # See the docstring of post_review.py.
         env:
           GH_TOKEN: ${{ steps.app-token.outputs.token || secrets.GITHUB_TOKEN }}
@@ -1469,6 +1474,9 @@ jobs:
           PR_NUMBER: ${{ needs.prepare.outputs.pr_number }}
           REVIEWED_SHA: ${{ needs.prepare.outputs.head_sha }}
           OPT_OUT_LABEL: ${{ env.OPT_OUT_LABEL }}
+          CONVERSATION_FETCHED_AT: ${{ needs.prepare.outputs.fetched_at }}
+          REVIEW_LABEL: ${{ env.REVIEW_LABEL }}
+          DONE_LABEL: ${{ env.DONE_LABEL }}
         run: python3 scripts/pr_review/post_review.py --row-file terminal.json
 
       - name: Put back the previous review if this run did not replace it
