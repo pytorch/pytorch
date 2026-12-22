@@ -150,6 +150,7 @@ TESTS = discover_tests(
         "distributed/elastic/utils/util_test",
         "distributed/elastic/utils/distributed_test",
         "distributed/elastic/multiprocessing/api_test",
+        "distributed/elastic/multiprocessing/redirects_test",
         "doctests",
         "test_autoload_enable",
         "test_autoload_disable",

@@ -8,12 +8,14 @@
 # LICENSE file in the root directory of this source tree.
 import contextlib
 import ctypes
+import errno
 import io
 import logging
 import os
 import shutil
 import sys
 import tempfile
+import unittest
 
 from torch.distributed.elastic.multiprocessing.redirects import (
     redirect,
@@ -23,15 +25,19 @@ from torch.distributed.elastic.multiprocessing.redirects import (
 from torch.testing._internal.common_utils import (
     HardwareClassification,
     instantiate_parametrized_tests,
+    IS_LINUX,
     parametrize,
+    run_tests,
     TestCase,
 )
 
 
-libc = ctypes.CDLL("libc.so.6")
-c_stderr = ctypes.c_void_p.in_dll(libc, "stderr")
+if IS_LINUX:
+    libc = ctypes.CDLL("libc.so.6")
+    c_stderr = ctypes.c_void_p.in_dll(libc, "stderr")
 
 
+@unittest.skipUnless(IS_LINUX, "Requires Linux libc streams")
 @instantiate_parametrized_tests
 class RedirectsTest(TestCase):
     hw_classification = HardwareClassification.GENERIC
@@ -70,6 +76,36 @@ class RedirectsTest(TestCase):
 
         with open(stdout_log) as f:
             self.assertCountEqual(f.readlines(), ["python\n", "native\n"])
+
+    def test_redirect_capture_encoding(self):
+        stdout_log = os.path.join(self.test_dir, "stdout.log")
+        with contextlib.redirect_stdout(io.StringIO()), redirect_stdout(stdout_log):
+            print("é\udcff")
+        with open(stdout_log, encoding="utf-8") as f:
+            self.assertEqual(f.read(), "é?\n")
+
+    def test_redirect_closed_stdout(self):
+        stdout_log = os.path.join(self.test_dir, "stdout.log")
+        with (
+            tempfile.TemporaryFile(mode="w+") as stream,
+            contextlib.redirect_stdout(stream),
+        ):
+            saved_fd = os.dup(1)
+            try:
+                os.close(1)
+                with redirect_stdout(stdout_log):
+                    print("python")
+                    os.system("echo child")
+                self.assertIs(sys.stdout, stream)
+                with self.assertRaises(OSError) as error:
+                    os.fstat(1)
+                self.assertEqual(error.exception.errno, errno.EBADF)
+            finally:
+                os.dup2(saved_fd, 1)
+                os.close(saved_fd)
+
+        with open(stdout_log) as f:
+            self.assertCountEqual(f.readlines(), ["python\n", "child\n"])
 
     def test_redirect_retained_stderr_handler(self):
         outer_log = os.path.join(self.test_dir, "outer.log")
@@ -193,7 +229,4 @@ class RedirectsTest(TestCase):
 
 
 if __name__ == "__main__":
-    raise RuntimeError(
-        "This test is not currently used and should be "
-        "enabled in discover_tests.py if required."
-    )
+    run_tests()

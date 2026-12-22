@@ -10,10 +10,11 @@
 # Taken and modified from original source:
 # https://eli.thegreenplace.net/2015/redirecting-all-kinds-of-stdout-in-python/
 import ctypes
+import errno
 import logging
 import os
 import sys
-from contextlib import contextmanager
+from contextlib import contextmanager, ExitStack
 from functools import partial
 
 
@@ -181,8 +182,12 @@ else:
         """
         Redirect ``std`` (one of ``"stdout"`` or ``"stderr"``) to a file in the path specified by ``to_file``.
 
-        This method redirects the underlying std file descriptor (not just python's ``sys.stdout|stderr``).
-        See usage for details.
+        Redirect file descriptor 1 (stdout) or 2 (stderr) for C stdio and child
+        processes. If ``sys.stdout`` or ``sys.stderr`` uses a different descriptor
+        or has none, temporarily replace it with a stream on the standard
+        descriptor. Existing references to the original Python stream still
+        write to their original destination. On exit, restore the Python stream
+        and the descriptor, including its closed state.
 
         Directory of ``to_file`` is assumed to exist and the destination file
         is overwritten if it already exists.
@@ -220,36 +225,48 @@ else:
             # io.UnsupportedOperation, a subclass of OSError.
             should_replace_stream = True
 
-        with (
-            os.fdopen(os.dup(std_fd), "wb") as orig_std,
-            open(to_file, "wb") as dst,
-        ):
+        with ExitStack() as stack:
+            try:
+                saved_fd = os.dup(std_fd)
+            except OSError as exc:
+                if exc.errno != errno.EBADF:
+                    raise
+                saved_fd = None
+            else:
+                stack.callback(os.close, saved_fd)
+
             libc.fflush(c_std)
             python_std.flush()
-            os.dup2(dst.fileno(), std_fd)
+            dst = stack.enter_context(open(to_file, "wb"))
+            if dst.fileno() == std_fd:
+                # open() reused the closed descriptor. Closing dst restores it.
+                os.set_inheritable(std_fd, True)
+            else:
+                os.dup2(dst.fileno(), std_fd)
+                if saved_fd is None:
+                    stack.callback(os.close, std_fd)
+                else:
+                    stack.callback(os.dup2, saved_fd, std_fd)
+
+            active_stream = python_std
+            if should_replace_stream:
+                # Logging handlers can retain the stream and faulthandler
+                # retains its fd. Both must follow std_fd after restoration.
+                active_stream = os.fdopen(
+                    std_fd,
+                    "w",
+                    closefd=False,
+                    buffering=1,
+                    encoding=getattr(python_std, "encoding", None) or "utf-8",
+                    errors="replace",
+                )
+                stack.callback(setattr, sys, std, python_std)
+                setattr(sys, std, active_stream)
             try:
-                active_stream = python_std
-                if should_replace_stream:
-                    # Logging handlers can retain the stream and faulthandler
-                    # retains its fd. Both must follow std_fd after restoration.
-                    active_stream = os.fdopen(
-                        std_fd,
-                        "w",
-                        closefd=False,
-                        buffering=1,
-                        encoding=getattr(python_std, "encoding", None) or "utf-8",
-                        errors=getattr(python_std, "errors", None) or "replace",
-                    )
-                    setattr(sys, std, active_stream)
-                try:
-                    yield
-                finally:
-                    libc.fflush(c_std)
-                    active_stream.flush()
+                yield
             finally:
-                if should_replace_stream:
-                    setattr(sys, std, python_std)
-                os.dup2(orig_std.fileno(), std_fd)
+                libc.fflush(c_std)
+                active_stream.flush()
 
 
 redirect_stdout = partial(redirect, "stdout")

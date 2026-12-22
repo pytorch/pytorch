@@ -1222,7 +1222,6 @@ exclude_patterns = [
     'test/distributed/elastic/multiprocessing/bin/zombie_test.py',
     'test/distributed/elastic/multiprocessing/errors/api_test.py',
     'test/distributed/elastic/multiprocessing/errors/error_handler_test.py',
-    'test/distributed/elastic/multiprocessing/redirects_test.py',
     'test/distributed/elastic/multiprocessing/tail_log_test.py',
     'test/distributed/elastic/rendezvous/api_test.py',
     'test/distributed/elastic/rendezvous/c10d_rendezvous_backend_test.py',
