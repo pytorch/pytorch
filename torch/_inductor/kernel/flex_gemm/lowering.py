@@ -28,7 +28,7 @@ from torch._higher_order_ops.flex_gemm import (
 )
 from torch._inductor import config
 from torch._logging import warning_once
-from torch._native.cutedsl_utils import _CUTEDSL_MIN_VERSION, runtime_version_supported
+from torch._native.cutedsl_utils import _CUTEDSL_REQUIRED_VERSIONS, _version_is_ok
 from torch.fx.operator_schemas import normalize_function
 from torch.utils._ordered_set import OrderedSet
 
@@ -128,11 +128,11 @@ def check_quack_fp32_operand(gemm_arg: TensorBox) -> None:
 
 
 def has_flex_gemm_quack() -> bool:
-    """Whether the vendored QuACK backend can import its CuTeDSL dependencies at a supported version."""
+    """Whether the vendored QuACK backend can import its CuTeDSL dependencies at a known-good version."""
     return (
         importlib.util.find_spec("cutlass") is not None
         and importlib.util.find_spec("tvm_ffi") is not None
-        and runtime_version_supported()
+        and _version_is_ok()
     )
 
 
@@ -941,9 +941,18 @@ def lower_quack_flex_gemm(gemm_op, subgraph, args, gemm_kwargs, kernel_options):
             f"FlexGEMM QUACK backend is not supported on Windows{triton_hint}."
         )
     if not has_flex_gemm_quack():
+        versions = [str(version) for version in sorted(_CUTEDSL_REQUIRED_VERSIONS)]
+        supported = (
+            f"{', '.join(versions[:-1])} or {versions[-1]}"
+            if len(versions) > 1
+            else ", ".join(versions)
+        )
         raise NotImplementedError(
-            f"FlexGEMM QUACK backend requires CuTeDSL >= {_CUTEDSL_MIN_VERSION} "
-            f"(install `nvidia-cutlass-dsl` and `apache-tvm-ffi`){triton_hint}."
+            f"FlexGEMM QUACK backend requires `nvidia-cutlass-dsl` {supported} "
+            "and `apache-tvm-ffi` (install `nvidia-cutlass-dsl` and "
+            "`apache-tvm-ffi`; if the installed version is outside that set, "
+            "set TORCH_NATIVE_SKIP_VERSION_CHECK=1 before importing torch to "
+            f"override the version check){triton_hint}."
         )
     check_quack_fp32_operand(gemm_args[mat1_index])
     if config_constraints:

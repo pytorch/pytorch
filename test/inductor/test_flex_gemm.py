@@ -174,16 +174,12 @@ class TestFlexGemmRuntimeImport(TestCase):
             side_effect=lambda name: SimpleNamespace() if name == "cutlass" else None,
         ):
             self.assertFalse(lowering.has_flex_gemm_quack())
-        with mock.patch.object(
-            lowering, "runtime_version_supported", return_value=True
-        ):
+        with mock.patch.object(lowering, "_version_is_ok", return_value=True):
             with mock.patch.object(
                 lowering.importlib.util, "find_spec", return_value=SimpleNamespace()
             ):
                 self.assertTrue(lowering.has_flex_gemm_quack())
-        with mock.patch.object(
-            lowering, "runtime_version_supported", return_value=False
-        ):
+        with mock.patch.object(lowering, "_version_is_ok", return_value=False):
             with mock.patch.object(
                 lowering.importlib.util, "find_spec", return_value=SimpleNamespace()
             ):
@@ -288,12 +284,16 @@ class TestFlexGemmOutputLayout(TestCase):
 
 def _skip_unless_quack_deps(test, block_copy=False):
     # Skip on the production probe itself so a test runs exactly where the
-    # QUACK backend runs; test_quack_support_probe_requires_cutlass pins the
-    # probe's logic, so these tests cannot mask a gate regression. Copy utils
-    # additionally need cutlass.utils.block_copy, which older releases (e.g.
-    # fbcode's default) do not provide.
+    # QUACK backend runs. test_quack_support_probe_requires_cutlass pins the
+    # probe's find_spec logic with the version gate mocked; the gate itself
+    # is covered with mocked metadata in TestCuteDSLVersionGate, so a
+    # real-gate failure on a host with both packages present still skips here.
+    # Copy utils additionally need cutlass.utils.block_copy, which older
+    # releases (e.g. fbcode's default) do not provide.
     if not lowering.has_flex_gemm_quack():
-        test.skipTest("vendored QuACK needs tvm_ffi and nvidia-cutlass-dsl >= 4.7")
+        test.skipTest(
+            "vendored QuACK needs tvm_ffi and nvidia-cutlass-dsl 4.7.1, 4.8.0 or 4.8.1"
+        )
     if block_copy:
         if not hasattr(importlib.import_module("cutlass.utils"), "block_copy"):
             test.skipTest("vendored QuACK needs a newer nvidia-cutlass-dsl")
@@ -390,6 +390,7 @@ class TestFlexGemmRuntimeHelpers(TestCase):
     @skipIfNoCuteDSL
     @unittest.skipIf(not TEST_CUDA, "CUDA required")
     def test_epimod_cache_identity_and_capture_load_selection(self):
+        _skip_unless_quack_deps(self)
         from torch._inductor.kernel.flex_gemm import runtime
         from torch._inductor.kernel.flex_gemm.quack_ops.col_load import ScalarColVecLoad
         from torch._vendor.quack.epilogue.ops import ColVecLoad, RowVecLoad
@@ -12019,7 +12020,9 @@ class TestFlexGemmPublicAPIDevice(TestCase):
                         fullgraph=True,
                     )(a.float(), b.float())
 
-    @skipIfNoCuteDSL
+    @unittest.skipIf(
+        lowering.is_windows(), "FlexGEMM QUACK backend is not supported on Windows"
+    )
     @unittest.skipIf(not HAS_CUDA_AND_TRITON, "CUDA and Triton required")
     @unittest.skipIf(not SM90OrLater, "PDL requires SM90+")
     @inductor_config.patch({"triton.enable_pdl": True})
