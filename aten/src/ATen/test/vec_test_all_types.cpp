@@ -1783,7 +1783,7 @@ namespace {
         CACHE_ALIGN VT y[L];
         CACHE_ALIGN VT ref[L];
         auto seed = TestSeed();
-        ValueGen<VT> generator(VT(-100), VT(100), seed);
+        ValueGen<VT> generator(seed);
         for (const auto i : c10::irange(L)) {
           x[i] = generator.get();
         }
@@ -1813,7 +1813,7 @@ namespace {
         CACHE_ALIGN VT y[L];
         CACHE_ALIGN VT ref[L];
         auto seed = TestSeed();
-        ValueGen<VT> generator(VT(-100), VT(100), seed);
+        ValueGen<VT> generator(seed);
         for (const auto i : c10::irange(L)) {
           x[i] = generator.get();
         }
@@ -1845,7 +1845,7 @@ namespace {
         CACHE_ALIGN VT y[L];
         CACHE_ALIGN VT ref[L];
         auto seed = TestSeed();
-        ValueGen<VT> generator(VT(-100), VT(100), seed);
+        ValueGen<VT> generator(seed);
         for (const auto i : c10::irange(L)) {
           x[i] = generator.get();
         }
