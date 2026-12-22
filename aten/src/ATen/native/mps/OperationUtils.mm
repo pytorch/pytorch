@@ -935,10 +935,12 @@ std::pair<id<MTLComputePipelineState>, id<MTLFunction>> MetalShaderLibrary::getL
   id<MTLFunction> func = [lib newFunctionWithName:name];
   TORCH_CHECK(func, "Failed to create function state object for: ", constants.empty() ? fname : key);
   auto declarations = func.functionConstantsDictionary;
-  if (declarations.count || !constants.empty()) {
+  // Only set constants reported by Metal, since the compiler may optimize
+  // away some of the supplied constants (e.g. binary_scalar_buffer when
+  // bool remainder is folded to zero).
+  if (declarations.count) {
     [func autorelease];
     auto values = [[MTLFunctionConstantValues new] autorelease];
-    size_t assigned = 0;
     for (MTLFunctionConstant* decl in declarations.allValues) {
       if (decl.index >= constants.size()) {
         TORCH_CHECK(!decl.required, fname, " missing function constant at index ", decl.index);
@@ -948,9 +950,7 @@ std::pair<id<MTLComputePipelineState>, id<MTLFunction>> MetalShaderLibrary::getL
       const auto type = scalarToMetalDataType(constant.type);
       TORCH_CHECK(decl.type == type, fname, " incorrect type for function constant at index ", decl.index);
       [values setConstantValue:&constant.value type:type atIndex:decl.index];
-      ++assigned;
     }
-    TORCH_CHECK(assigned == constants.size(), fname, " received undeclared function constants");
     func = [lib newFunctionWithName:name constantValues:values error:&error];
     TORCH_CHECK(func, "Failed to specialize ", fname, ", error: ", [[error description] UTF8String]);
   }
