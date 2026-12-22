@@ -6076,6 +6076,8 @@ def _apply_reduction_autotune_hook(
     )
     if not triton_meta.get("native_matmul"):
         cfgs = _enforce_reduction_config_block_minimums(cfgs, size_hints, merged_meta)
+    if (max_xblock := merged_meta.get("max_xblock")) is not None:
+        cfgs = _enforce_max_xblock(cfgs, max_xblock)
     return unique_configs(cfgs), merged_meta
 
 
