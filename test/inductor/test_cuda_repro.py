@@ -217,7 +217,6 @@ class CudaReproTests(TestCase):
         self.assertEqual(actual_mantissa, expected_mantissa, equal_nan=True)
         self.assertEqual(actual_exponent, expected_exponent)
 
-    @xfailOn("xpu", msg="https://github.com/intel/torch-xpu-ops/issues/6008")
     @unittest.skipIf(not TEST_CUDA and not TEST_XPU, "requires CUDA/XPU")
     def test_frexp_subnormal(self):
         # https://github.com/pytorch/pytorch/issues/195007
