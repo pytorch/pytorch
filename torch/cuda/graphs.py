@@ -2217,27 +2217,32 @@ class graph:
         check_input_liveness: bool = False,
     ):
         self._annotation_config = _parse_annotation_config(annotation_config)
-        # Lazy-init of default_capture_stream helps avoid circular-import errors.
-        # Not thread safe, but graphs already have the general (explicitly documented)
-        # restriction that only one capture may be underway at a time in the process.
-        if stream is None and self.__class__.default_capture_stream is None:
-            self.__class__.default_capture_stream = torch.cuda.Stream()
 
         # Keep a MemPool object so that capture_begin can check its device.
         if not _is_mem_pool(pool):
             pool = _get_pool_id(pool)
         self.pool: tuple[()] | tuple[_GraphPool] = () if pool is None else (pool,)
-        self.capture_stream = (
-            stream if stream is not None else self.__class__.default_capture_stream
-        )
-        if self.capture_stream is None:
-            raise AssertionError("capture_stream must not be None")
-        device = torch.cuda.current_device()
-        if stream is None and self.capture_stream.device_index != device:
-            # Entering a stream of another device would switch to that device.
-            if device not in self._device_capture_streams:
-                self._device_capture_streams[device] = torch.cuda.Stream()
-            self.capture_stream = self._device_capture_streams[device]
+        if stream is not None:
+            self.capture_stream = stream
+        else:
+            # Lazy-init of default_capture_stream helps avoid circular-import errors.
+            # Not thread safe, but graphs already have the general (explicitly documented)
+            # restriction that only one capture may be underway at a time in the process.
+            default_stream = self.__class__.default_capture_stream
+            if default_stream is None:
+                default_stream = torch.cuda.Stream()
+                self.__class__.default_capture_stream = default_stream
+                self.capture_stream = default_stream
+            else:
+                device = torch.cuda.current_device()
+                if default_stream.device_index == device:
+                    self.capture_stream = default_stream
+                else:
+                    # Entering a stream of another device would switch to that device.
+                    device_streams = self.__class__._device_capture_streams
+                    if device not in device_streams:
+                        device_streams[device] = torch.cuda.Stream()
+                    self.capture_stream = device_streams[device]
         self.stream_ctx = torch.cuda.stream(self.capture_stream)
         self.cuda_graph = cuda_graph
         self.capture_error_mode = capture_error_mode
