@@ -28,7 +28,7 @@ from torch._inductor.lowering import (
 )
 from torch._inductor.test_case import TestCase as InductorTestCase
 from torch._inductor.utils import run_and_get_code
-from torch._inductor.virtualized import ops
+from torch._inductor.virtualized import ops, V
 from torch.testing._internal.common_device_type import instantiate_device_type_tests
 from torch.testing._internal.common_utils import HardwareClassification, skipIfRocm
 from torch.testing._internal.inductor_utils import HAS_CPU, HAS_TRITON, requires_triton
@@ -164,6 +164,52 @@ class TestCustomLowering(InductorTestCase):
             symint_lowerings.discard(op)
         self.assertEqual(len(received), 1)
         self.assertIsInstance(received[0], sympy.Expr)
+
+    @config.patch(fx_graph_cache=False)
+    def test_sym_sum_lowering_receives_symints(self):
+        sym_sum_lowering = lowerings[torch.sym_sum]
+        received_args = []
+        results = []
+
+        def spy(args):
+            received_args.extend(args)
+            out = sym_sum_lowering(args)
+            results.append(out)
+            return out
+
+        def fn(x, y):
+            return torch.ones(torch.sym_sum([x.shape[0], y.shape[0], 3])) * 2
+
+        x, y = torch.randn(4), torch.randn(5)
+        with mock.patch.dict(lowerings, {torch.sym_sum: spy}):
+            out = torch.compile(fn, dynamic=True, fullgraph=True)(x, y)
+
+        self.assertEqual(out, fn(x, y))
+        self.assertEqual([type(a) for a in received_args], [torch.SymInt, torch.SymInt, int])
+        self.assertEqual(len(results), 1)
+        self.assertIsInstance(results[0], sympy.Add)
+
+    @config.patch(fx_graph_cache=False)
+    def test_sym_sum_lowering_adds_no_guards(self):
+        sym_sum_lowering = lowerings[torch.sym_sum]
+        new_guards = []
+
+        def spy(args):
+            guards = V.graph.sizevars.shape_env.guards
+            num_guards_before = len(guards)
+            out = sym_sum_lowering(args)
+            new_guards.extend(guards[num_guards_before:])
+            return out
+
+        def fn(x, y):
+            return torch.ones(torch.sym_sum([x.shape[0], y.shape[0], 3])) * 2
+
+        x, y = torch.randn(4), torch.randn(5)
+        with mock.patch.dict(lowerings, {torch.sym_sum: spy}):
+            out = torch.compile(fn, dynamic=True, fullgraph=True)(x, y)
+
+        self.assertEqual(out, fn(x, y))
+        self.assertEqual(new_guards, [])
 
     @config.patch(joint_graph_constant_folding=False)
     def test_constant_creation(self):
