@@ -54,28 +54,42 @@ class RedirectsTest(TestCase):
             with redirect("stdfoo", os.path.join(self.test_dir, "stdfoo.log")):
                 pass
 
-    @parametrize("has_fd", [True, False])
-    def test_redirect_wrapped_stdout(self, has_fd):
+    @parametrize("capture_has_fd", [True, False])
+    def test_redirect_wrapped_stdout(self, capture_has_fd):
         stdout_log = os.path.join(self.test_dir, "stdout.log")
         # A capture stream may have a different fd from stdout, or none at all.
         with (
-            tempfile.TemporaryFile(mode="w+") if has_fd else io.StringIO() as stream,
-            contextlib.redirect_stdout(stream),
+            (
+                tempfile.TemporaryFile(mode="w+") if capture_has_fd else io.StringIO()
+            ) as capture,
+            contextlib.redirect_stdout(capture),
         ):
-            original_stat = os.fstat(1)
-            with self.assertRaisesRegex(RuntimeError, "test error"):
+            original_stdout_stat = os.fstat(1)
+            with self.assertRaisesRegex(RuntimeError, "worker failed"):
                 with redirect_stdout(stdout_log):
-                    print("python")
                     os.write(1, b"native\n")
-                    raise RuntimeError("test error")
-            self.assertIs(sys.stdout, stream)
-            self.assertTrue(os.path.samestat(original_stat, os.fstat(1)))
+                    # No newline: cleanup must flush buffered text on exception.
+                    print("python", end="")
+                    raise RuntimeError("worker failed")
+            self.assertIs(sys.stdout, capture)
+            self.assertTrue(os.path.samestat(original_stdout_stat, os.fstat(1)))
             print("restored")
-            stream.seek(0)
-            self.assertEqual(stream.read(), "restored\n")
+            capture.seek(0)
+            self.assertEqual(capture.read(), "restored\n")
 
         with open(stdout_log) as f:
-            self.assertCountEqual(f.readlines(), ["python\n", "native\n"])
+            self.assertEqual(f.read(), "native\npython")
+
+    def test_redirect_restores_non_inheritable_stdout(self):
+        stdout_log = os.path.join(self.test_dir, "stdout.log")
+        was_inheritable = os.get_inheritable(1)
+        try:
+            os.set_inheritable(1, False)
+            with redirect_stdout(stdout_log):
+                self.assertTrue(os.get_inheritable(1))
+            self.assertFalse(os.get_inheritable(1))
+        finally:
+            os.set_inheritable(1, was_inheritable)
 
     def test_redirect_capture_encoding(self):
         stdout_log = os.path.join(self.test_dir, "stdout.log")
@@ -84,27 +98,37 @@ class RedirectsTest(TestCase):
         with open(stdout_log, encoding="utf-8") as f:
             self.assertEqual(f.read(), "é?\n")
 
-    def test_redirect_closed_stdout(self):
-        stdout_log = os.path.join(self.test_dir, "stdout.log")
-        with (
-            tempfile.TemporaryFile(mode="w+") as stream,
-            contextlib.redirect_stdout(stream),
-        ):
-            saved_fd = os.dup(1)
-            try:
-                os.close(1)
-                with redirect_stdout(stdout_log):
-                    print("python")
-                    os.system("echo child")
-                self.assertIs(sys.stdout, stream)
-                with self.assertRaises(OSError) as error:
-                    os.fstat(1)
-                self.assertEqual(error.exception.errno, errno.EBADF)
-            finally:
-                os.dup2(saved_fd, 1)
-                os.close(saved_fd)
+    def _assert_fd_closed(self, fd):
+        with self.assertRaises(OSError) as error:
+            os.fstat(fd)
+        self.assertEqual(error.exception.errno, errno.EBADF)
 
-        with open(stdout_log) as f:
+    @parametrize("close_stdout", [False, True])
+    def test_redirect_closed_stderr(self, close_stdout):
+        stderr_log = os.path.join(self.test_dir, "stderr.log")
+        # With stdout closed too, open() reuses fd 1 instead of fd 2.
+        with contextlib.ExitStack() as stack:
+            capture = stack.enter_context(contextlib.redirect_stderr(io.StringIO()))
+            closed_fds = (2, 1) if close_stdout else (2,)
+            for fd in closed_fds:
+                saved_fd = os.dup(fd)
+                stack.callback(os.close, saved_fd)
+                stack.callback(
+                    os.dup2, saved_fd, fd, inheritable=os.get_inheritable(fd)
+                )
+            for fd in closed_fds:
+                os.close(fd)
+
+            with redirect_stderr(stderr_log):
+                if close_stdout:
+                    self._assert_fd_closed(1)
+                print("python", file=sys.stderr)
+                os.system("echo child >&2")
+            self.assertIs(sys.stderr, capture)
+            for fd in closed_fds:
+                self._assert_fd_closed(fd)
+
+        with open(stderr_log) as f:
             self.assertCountEqual(f.readlines(), ["python\n", "child\n"])
 
     def test_redirect_retained_stderr_handler(self):
@@ -153,7 +177,7 @@ class RedirectsTest(TestCase):
     def test_redirect_stderr(self):
         stderr_log = os.path.join(self.test_dir, "stderr.log")
 
-        print("bar first from python")
+        print("bar first from python", file=sys.stderr)
         libc.fprintf(c_stderr, b"bar first from c\n")
         os.system("echo bar first from cmd 1>&2")
 
@@ -162,7 +186,7 @@ class RedirectsTest(TestCase):
             libc.fprintf(c_stderr, b"bar from c\n")
             os.system("echo bar from cmd 1>&2")
 
-        print("bar again from python")
+        print("bar again from python", file=sys.stderr)
         libc.fprintf(c_stderr, b"bar again from c\n")
         os.system("echo bar again from cmd 1>&2")
 

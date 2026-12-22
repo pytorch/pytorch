@@ -76,10 +76,6 @@ def _c_std(stream: str):
     return ctypes.c_void_p.in_dll(libc, stream)
 
 
-def _python_std(stream: str):
-    return {"stdout": sys.stdout, "stderr": sys.stderr}[stream]
-
-
 _VALID_STD = {"stdout", "stderr"}
 
 
@@ -178,6 +174,34 @@ if IS_WINDOWS:  # libc is None on macOS; all of the below is Windows-only
 else:
 
     @contextmanager
+    def _redirect_fd(std_fd: int, to_file: str):
+        """Redirect the process descriptor for native writes and child processes."""
+        with ExitStack() as stack:
+            with open(to_file, "wb") as destination:
+                if destination.fileno() == std_fd:
+                    # The file owns the previously closed standard descriptor.
+                    os.set_inheritable(std_fd, True)
+                    yield
+                    return
+
+                try:
+                    saved_fd = os.dup(std_fd)
+                except OSError as exc:
+                    if exc.errno != errno.EBADF:
+                        raise
+                    # open() reused a lower-numbered closed descriptor.
+                    os.dup2(destination.fileno(), std_fd)
+                    stack.callback(os.close, std_fd)
+                else:
+                    stack.callback(os.close, saved_fd)
+                    was_inheritable = os.get_inheritable(std_fd)
+                    os.dup2(destination.fileno(), std_fd)
+                    stack.callback(
+                        os.dup2, saved_fd, std_fd, inheritable=was_inheritable
+                    )
+            yield
+
+    @contextmanager
     def redirect(std: str, to_file: str):
         """
         Redirect ``std`` (one of ``"stdout"`` or ``"stderr"``) to a file in the path specified by ``to_file``.
@@ -213,42 +237,20 @@ else:
                 f"unknown standard stream <{std}>, must be one of {_VALID_STD}"
             )
 
-        c_std = _c_std(std)
-        python_std = _python_std(std)
-        # C stdio and child processes always write to fd 1 or 2. Capture
-        # tools such as pytest may give Python a different fd, or none.
+        c_stream = _c_std(std)
+        original_stream = getattr(sys, std)
         std_fd = 1 if std == "stdout" else 2
         try:
-            should_replace_stream = python_std.fileno() != std_fd
+            should_replace_stream = original_stream.fileno() != std_fd
         except (AttributeError, OSError):
-            # Some streams lack fileno(); others, like io.StringIO, raise
-            # io.UnsupportedOperation, a subclass of OSError.
+            # Some streams lack fileno(); io.StringIO raises io.UnsupportedOperation,
+            # a subclass of OSError.
             should_replace_stream = True
 
-        with ExitStack() as stack:
-            try:
-                saved_fd = os.dup(std_fd)
-            except OSError as exc:
-                if exc.errno != errno.EBADF:
-                    raise
-                saved_fd = None
-            else:
-                stack.callback(os.close, saved_fd)
-
-            libc.fflush(c_std)
-            python_std.flush()
-            dst = stack.enter_context(open(to_file, "wb"))
-            if dst.fileno() == std_fd:
-                # open() reused the closed descriptor. Closing dst restores it.
-                os.set_inheritable(std_fd, True)
-            else:
-                os.dup2(dst.fileno(), std_fd)
-                if saved_fd is None:
-                    stack.callback(os.close, std_fd)
-                else:
-                    stack.callback(os.dup2, saved_fd, std_fd)
-
-            active_stream = python_std
+        libc.fflush(c_stream)
+        original_stream.flush()
+        with _redirect_fd(std_fd, to_file):
+            active_stream = original_stream
             if should_replace_stream:
                 # Logging handlers can retain the stream and faulthandler
                 # retains its fd. Both must follow std_fd after restoration.
@@ -257,15 +259,16 @@ else:
                     "w",
                     closefd=False,
                     buffering=1,
-                    encoding=getattr(python_std, "encoding", None) or "utf-8",
+                    encoding=getattr(original_stream, "encoding", None) or "utf-8",
                     errors="replace",
                 )
-                stack.callback(setattr, sys, std, python_std)
                 setattr(sys, std, active_stream)
             try:
                 yield
             finally:
-                libc.fflush(c_std)
+                if should_replace_stream:
+                    setattr(sys, std, original_stream)
+                libc.fflush(c_stream)
                 active_stream.flush()
 
 
