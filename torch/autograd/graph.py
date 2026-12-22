@@ -333,14 +333,16 @@ def get_saved_tensors(
     roots = [o.node if isinstance(o, GradientEdge) else o.grad_fn for o in outputs]
 
     prefix = "_raw_saved_"
+    attrs: dict[type, list[str]] = {}
     result = []
-    for graph_node in _iter_graph(roots):
+    for graph_node in _iter_graph(dict.fromkeys(roots)):
         # An in-place operation on a view is recorded as a CopySlices node that
         # wraps the node of the operation, which is not part of next_functions.
         for node in (graph_node, getattr(graph_node, "_wrapped_node", None)):
-            for attr in dir(type(node)):
-                if not attr.startswith(prefix):
-                    continue
+            node_type = type(node)
+            if node_type not in attrs:
+                attrs[node_type] = [a for a in dir(node_type) if a.startswith(prefix)]
+            for attr in attrs[node_type]:
                 try:
                     raw = getattr(node, attr)
                 except RuntimeError:
@@ -1163,7 +1165,7 @@ def _iter_graph(roots: Iterable[Node | None]) -> Iterator[Node]:
     seen: set[Node] = set()
     q: deque[Node] = deque()
     for node in roots:
-        if node is not None and node not in seen:
+        if node is not None:
             seen.add(node)
             q.append(node)
 
