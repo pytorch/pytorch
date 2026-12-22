@@ -3,6 +3,7 @@
 import functools
 import gc
 import os
+import pickle
 import sys
 import unittest
 import warnings
@@ -50,11 +51,13 @@ from torch.testing._internal.common_fsdp import (
     TransformerWithSharedParams,
 )
 from torch.testing._internal.common_utils import (
+    HardwareClassification,
     instantiate_parametrized_tests,
     IS_LINUX,
     parametrize,
     run_tests,
     TEST_WITH_DEV_DBG_ASAN,
+    TestCase,
 )
 
 
@@ -723,13 +726,13 @@ class TestFSDPMiscMultiProcess(FSDPTestContinuous):
         )
 
     @skip_if_lt_x_gpu(2)
-    def test_flat_param_gc_after_backward(self):
+    def test_flat_param_gc(self):
         """
         Tests that parameter-owning modules, FSDP wrappers, and
         ``FlatParameter``s are reclaimed by ``gc.collect()`` after
-        forward+backward and after ``no_grad``/``inference_mode`` forward
-        across sharding strategies, ``use_orig_params`` settings, and shared
-        parameters.
+        forward+backward, mixed grad/``no_grad`` forward+backward, and
+        ``no_grad``/``inference_mode`` forward across sharding strategies,
+        ``use_orig_params`` settings, and shared parameters.
         """
         self.run_subtests(
             {
@@ -739,27 +742,12 @@ class TestFSDPMiscMultiProcess(FSDPTestContinuous):
                     ShardingStrategy.NO_SHARD,
                 ],
                 "use_orig_params": [False, True],
-                "mode": ["fwd_bwd", "no_grad", "inference_mode"],
+                "mode": ["fwd_bwd", "fwd_nograd_bwd", "no_grad", "inference_mode"],
             },
-            self._test_flat_param_gc_after_backward,
+            self._test_flat_param_gc,
         )
 
-        mod = nn.Linear(4, 4)
-        prim = nn.Linear(4, 4)
-        pi = ParamInfo("weight", mod, "mod")
-        spi = SharedParamInfo("weight", mod, "mod", "weight", prim, "prim")
-        del mod, prim
-        gc.collect()
-        self.assertIn("module=None", repr(pi))
-        self.assertIn("prim_module=None", repr(spi))
-        with self.assertRaisesRegex(RuntimeError, "garbage-collected"):
-            _ = pi.module
-        with self.assertRaisesRegex(RuntimeError, "garbage-collected"):
-            _ = spi.module
-        with self.assertRaisesRegex(RuntimeError, "garbage-collected"):
-            _ = spi.prim_module
-
-    def _test_flat_param_gc_after_backward(
+    def _test_flat_param_gc(
         self,
         sharding_strategy: ShardingStrategy,
         use_orig_params: bool,
@@ -788,12 +776,19 @@ class TestFSDPMiscMultiProcess(FSDPTestContinuous):
             inp = torch.randn((4, 16), device=device)
             if mode == "fwd_bwd":
                 fsdp_model(inp).sum().backward()
+            elif mode == "fwd_nograd_bwd":
+                loss = fsdp_model(inp).sum()
+                with torch.no_grad():
+                    fsdp_model(inp)
+                loss.backward()
             elif mode == "no_grad":
                 with torch.no_grad():
                     fsdp_model(inp)
             elif mode == "inference_mode":
                 with torch.inference_mode():
                     fsdp_model(inp)
+            else:
+                raise ValueError(f"Unknown mode: {mode}")
             return (
                 weakref.ref(wrapped),
                 weakref.ref(wrapped.l1),
@@ -1315,6 +1310,34 @@ class TestFSDPMiscWorldSize1(FSDPTestMultiThread):
         called_setattr_override = False
         fsdp_module(inp)
         self.assertTrue(called_setattr_override)
+
+
+class TestParamInfo(TestCase):
+    hw_classification = HardwareClassification.GENERIC
+
+    def test_weakref_dead_module_and_pickle(self):
+        mod = nn.Linear(4, 4)
+        prim = nn.Linear(4, 4)
+        pi = ParamInfo("weight", mod, "mod")
+        spi = SharedParamInfo("weight", mod, "mod", "weight", prim, "prim")
+
+        # Pickling round-trips cleanly when the referenced modules are in the
+        # same payload.
+        mod2, pi2, prim2, spi2 = pickle.loads(pickle.dumps((mod, pi, prim, spi)))
+        self.assertIs(pi2.module, mod2)
+        self.assertIs(spi2.module, mod2)
+        self.assertIs(spi2.prim_module, prim2)
+
+        del mod, prim, mod2, pi2, prim2, spi2
+        gc.collect()
+        self.assertIn("module=None", repr(pi))
+        self.assertIn("prim_module=None", repr(spi))
+        with self.assertRaisesRegex(RuntimeError, "FSDP: module.*garbage-collected"):
+            _ = pi.module
+        with self.assertRaisesRegex(RuntimeError, "FSDP: module.*garbage-collected"):
+            _ = spi.module
+        with self.assertRaisesRegex(RuntimeError, "FSDP: module.*garbage-collected"):
+            _ = spi.prim_module
 
 
 instantiate_parametrized_tests(TestFSDPMiscMultiThread)

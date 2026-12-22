@@ -120,17 +120,38 @@ NO_RESHARD_AFTER_FORWARD_HANDLE_STRATEGIES = (
 )
 
 
+def _deref_module(
+    ref: weakref.ref[nn.Module],
+    param_name: str,
+    module_name: str,
+) -> nn.Module:
+    module = ref()
+    if module is None:
+        raise RuntimeError(
+            f"FSDP: module {module_name!r} owning flattened parameter "
+            f"{param_name!r} was garbage-collected (e.g. deleted or replaced "
+            "after wrapping); modify the model before wrapping with FSDP."
+        )
+    return module
+
+
 class ParamInfo:
     """
     Information for an original parameter.
 
     ``module`` is stored as a ``weakref`` so the ``FlatParameter`` does not
-    pin the wrapped ``nn.Module`` alive. Otherwise the chain
-    ``FlatParameter -> ParamInfo.module -> Module._parameters (view of
-    FlatParameter) -> view.grad_fn (ViewBackward) -> Edge -> AccumulateGrad
-    -> variable -> FlatParameter`` forms a Python/C++ cross-language cycle
-    that ``gc.collect`` cannot break (``THPCppFunction_traverse`` bails out
-    when an autograd ``Node`` has ``use_count != 1``).
+    pin the parameter-owning ``nn.Module`` alive. Otherwise the chain
+    ``FlatParameter -> ParamInfo.module -> module attribute / _parameters
+    (view of FlatParameter) -> view.grad_fn (ViewBackward) -> Edge ->
+    AccumulateGrad -> variable -> FlatParameter`` forms a Python/C++
+    cross-language cycle that ``gc.collect`` cannot break
+    (``THPCppFunction_traverse`` bails out when an autograd ``Node`` has
+    ``use_count != 1``).
+
+    Because ``module`` is a weak reference, unpickling a standalone
+    ``ParamInfo`` or ``FlatParameter`` without a strong reference to the owning
+    module in the same pickle payload yields a dead weak reference (saving
+    works, and round-tripping alongside the owning module preserves it).
     """
 
     __slots__ = ("param_name", "_module_ref", "module_name")
@@ -142,17 +163,13 @@ class ParamInfo:
 
     @property
     def module(self) -> nn.Module:
-        module = self._module_ref()
-        if module is None:
-            raise RuntimeError(
-                f"ParamInfo.module accessed for {self.param_name!r} "
-                f"(module_name={self.module_name!r}) after the module was "
-                "garbage-collected."
-            )
-        return module
+        return _deref_module(self._module_ref, self.param_name, self.module_name)
 
     def __iter__(self) -> Iterator[Any]:
         return iter((self.param_name, self.module, self.module_name))
+
+    def __reduce__(self) -> tuple[type["ParamInfo"], tuple[str, nn.Module, str]]:
+        return (ParamInfo, (self.param_name, self.module, self.module_name))
 
     def __repr__(self) -> str:
         return (
@@ -201,26 +218,13 @@ class SharedParamInfo:
 
     @property
     def module(self) -> nn.Module:
-        module = self._module_ref()
-        if module is None:
-            raise RuntimeError(
-                f"SharedParamInfo.module accessed for {self.param_name!r} "
-                f"(module_name={self.module_name!r}) after the module was "
-                "garbage-collected."
-            )
-        return module
+        return _deref_module(self._module_ref, self.param_name, self.module_name)
 
     @property
     def prim_module(self) -> nn.Module:
-        module = self._prim_module_ref()
-        if module is None:
-            raise RuntimeError(
-                f"SharedParamInfo.prim_module accessed for "
-                f"{self.prim_param_name!r} "
-                f"(prim_module_name={self.prim_module_name!r}) after the "
-                "module was garbage-collected."
-            )
-        return module
+        return _deref_module(
+            self._prim_module_ref, self.prim_param_name, self.prim_module_name
+        )
 
     def __iter__(self) -> Iterator[Any]:
         return iter(
@@ -232,6 +236,23 @@ class SharedParamInfo:
                 self.prim_module,
                 self.prim_module_name,
             )
+        )
+
+    def __reduce__(
+        self,
+    ) -> tuple[
+        type["SharedParamInfo"], tuple[str, nn.Module, str, str, nn.Module, str]
+    ]:
+        return (
+            SharedParamInfo,
+            (
+                self.param_name,
+                self.module,
+                self.module_name,
+                self.prim_param_name,
+                self.prim_module,
+                self.prim_module_name,
+            ),
         )
 
     def __repr__(self) -> str:
@@ -1961,13 +1982,12 @@ class FlatParamHandle:
                 if (
                     in_forward  # type: ignore[possibly-undefined]
                     and not torch.is_grad_enabled()
-                    and flat_param._tensors is not None
+                    and not self._needs_pre_backward_unshard
                 ):
-                    # No backward will run for a no_grad / inference_mode
-                    # forward, so drop the saved views to avoid pinning
-                    # `flat_param` via ViewBackward or view._base.
-                    for i in range(len(flat_param._tensors)):
-                        flat_param._tensors[i] = None
+                    # No backward is pending for this handle, so drop the saved
+                    # views to avoid pinning `flat_param` via ViewBackward or
+                    # view._base.
+                    self._clear_saved_tensors()
             # For the post-forward reshard, we may try to use sharded gradient
             # views (or unsharded gradient views if a gradient was accumulated
             # in `no_sync()`), but for the post-backward reshard, we delay the
@@ -2245,6 +2265,11 @@ class FlatParamHandle:
         finally:
             self._use_unsharded_views(as_params=False)
 
+    def _clear_saved_tensors(self) -> None:
+        if self.flat_param._tensors is not None:
+            for i in range(len(self.flat_param._tensors)):
+                self.flat_param._tensors[i] = None
+
     @no_type_check
     @torch.no_grad()
     def _use_sharded_views(self) -> None:
@@ -2263,8 +2288,7 @@ class FlatParamHandle:
             # Clear the saved `Tensor`s since they are unneeded now; do this
             # before the `NO_SHARD` early return so forward view tensors don't
             # keep `flat_param` alive via ViewBackward -> AccumulateGrad.
-            for i in range(len(self.flat_param._tensors)):
-                self.flat_param._tensors[i] = None
+            self._clear_saved_tensors()
         if not self.uses_sharded_strategy:
             # For `NO_SHARD`, use the *unflattened* unsharded views since we
             # have the unsharded parameter
@@ -2350,9 +2374,11 @@ class FlatParamHandle:
                     param.grad = None
         if flat_param._shared_params is None:
             raise AssertionError("Expected _shared_params to be not None")
-        for param, (_, _, _, prim_param_name, prim_module, _) in zip(
+        for param, spi in zip(
             flat_param._shared_params, flat_param._shared_param_infos
         ):
+            prim_module = spi.prim_module
+            prim_param_name = spi.prim_param_name
             in_sharded_flat_param = hasattr(prim_module, prim_param_name)
             if in_sharded_flat_param and param.requires_grad:
                 prim_param = getattr(prim_module, prim_param_name)
@@ -2652,9 +2678,9 @@ class FlatParamHandle:
             param_name, module, _ = param_info
             if hasattr(module, param_name):
                 delattr(module, param_name)
-        for param_name, module, _, _, _, _ in self.flat_param._shared_param_infos:
-            if hasattr(module, param_name):
-                delattr(module, param_name)
+        for spi in self.flat_param._shared_param_infos:
+            if hasattr(spi.module, spi.param_name):
+                delattr(spi.module, spi.param_name)
 
     ###########
     # HELPERS #
@@ -2696,34 +2722,14 @@ class FlatParamHandle:
         )
 
     def param_module_names(self) -> Iterator[tuple[str, str]]:
-        shared_param_infos = [
-            ParamInfo(param_name, module, module_name)
-            for (
-                param_name,
-                module,
-                module_name,
-                _,
-                _,
-                _,
-            ) in self.flat_param._shared_param_infos
-        ]
-        for param_info in chain(self.flat_param._param_infos, shared_param_infos):
-            param_name, _, module_name = param_info  # type: ignore[misc]
-            yield (param_name, module_name)
+        for param_info in chain(
+            self.flat_param._param_infos, self.flat_param._shared_param_infos
+        ):
+            yield (param_info.param_name, param_info.module_name)
 
     def shared_param_module_names(self) -> Iterator[tuple[str, str]]:
-        for param_name, _, module_name in [
-            ParamInfo(param_name, module, module_name)
-            for (
-                param_name,
-                module,
-                module_name,
-                _,
-                _,
-                _,
-            ) in self.flat_param._shared_param_infos
-        ]:
-            yield (param_name, module_name)
+        for shared_param_info in self.flat_param._shared_param_infos:
+            yield (shared_param_info.param_name, shared_param_info.module_name)
 
     @property
     def _fqns_in_shard(self) -> list[str]:
