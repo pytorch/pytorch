@@ -821,6 +821,7 @@ ownership:
       - /.github/ci_commit_pins/fbgemm_rocm.txt: [jeffdaily]
       - /.github/scripts/amd/: [jeffdaily]
       - /.github/workflows/*rocm*: [jeffdaily]
+      - /.github/workflows/_binary-test-rocm-linux.yml: [jeffdaily]
   - name: xpu_ci
     labels: ["module: ci", "module: xpu"]
     owners: [EikanWang, gujinghui]
