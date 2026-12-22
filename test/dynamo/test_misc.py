@@ -3527,24 +3527,43 @@ not ___dict_contains('cccccccc', G['sys'].modules)""",
         self.assertIn("_IsTestMissing", dupes[0].code_list[0])
 
     def test_containment_adds_no_relation_guard(self):
-        # `in`, dict lookups, list.index, list.count and dict == also compare by
-        # identity (the last three in traced polyfills), but only an explicit
-        # `is` adds a relation guard. Known limitation, not changed here: those
-        # identity checks fold unguarded.
+        # `in` and dict lookups also compare by identity, but only an `is` adds
+        # a relation guard. Known limitation, not changed here: those identity
+        # checks fold unguarded.
         class Key:
             pass
 
-        def fn(x, items, table, d1, d2, key):
-            found = (key in items) + (key in table) + items.count(key)
-            return x + found + items.index(items[1]) + (d1 == d2)
+        def fn(x, items, table, key):
+            return x + (key in items) + (key in table)
 
         guards = []
         opt_fn = torch._dynamo.optimize("eager", guard_export_fn=guards.extend)(fn)
         x = torch.ones(2)
-        args = (x, [Key(), Key()], {Key(): 0}, {0: Key()}, {0: Key()}, Key())
+        args = (x, [Key(), Key()], {Key(): 0}, Key())
         self.assertEqual(opt_fn(*args), fn(*args))
         relation_guards = {"NOT_ALIASING", "DUPLICATE_INPUT"}
         self.assertFalse([g for g in guards if g.create_fn_name() in relation_guards])
+
+    @parametrize("kind", ["index", "count", "dict_eq"])
+    def test_is_in_polyfill_guards_identity(self, kind):
+        # list.index, list.count and dict == run `is` in a traced polyfill, which
+        # is guarded like an `is` in user code.
+        class Key:
+            pass
+
+        fn = {
+            "index": lambda x, items, key: x + [*items, key].index(key),
+            "count": lambda x, items, key: x + items.count(key),
+            "dict_eq": lambda x, items, key: x + ({0: items[0]} == {0: key}),
+        }[kind]
+        a, b, other = Key(), Key(), Key()
+        cnt = torch._dynamo.testing.CompileCounter()
+        opt_fn = torch.compile(fn, backend=cnt)
+        x = torch.ones(2)
+        # The unrelated key goes first: its graph must not be reused for `a`.
+        for key in (other, a, other, a):
+            self.assertEqual(opt_fn(x, [a, b], key), fn(x, [a, b], key))
+        self.assertEqual(cnt.frame_count, 2)
 
     def test_is_source_with_itself_adds_no_relation_guard(self):
         # A source compared with itself is not a relation between two inputs:

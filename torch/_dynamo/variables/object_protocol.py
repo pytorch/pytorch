@@ -13,7 +13,6 @@ import contextlib
 import enum
 import functools
 import inspect
-import os
 import sys
 import threading
 import types
@@ -183,11 +182,6 @@ _IDENTITY_GUARDS = frozenset(
 )
 
 
-@functools.cache
-def _polyfills_dir() -> str:
-    return os.path.dirname(polyfills.__file__)
-
-
 def _unguardable_identity(a: Source, b: Source, reason: str) -> NoReturn:
     unimplemented(
         gb_type="identity comparison that cannot be guarded",
@@ -224,10 +218,6 @@ def _guard_identity(
         or a.get_real_python_backed_value() is NO_SUCH_SUBOBJ
         or b.get_real_python_backed_value() is NO_SUCH_SUBOBJ
     ):
-        return is_same
-    # Polyfills such as list.index, operator.countOf and dict.__eq__ compare
-    # elements with `is`; like `in`, they add no relation guard.
-    if tx.f_code.co_filename.startswith(_polyfills_dir()):
         return is_same
     if is_from_context_var_source(a.source) or is_from_context_var_source(b.source):
         # A ContextVar value depends on the context the guard runs in, so it can
