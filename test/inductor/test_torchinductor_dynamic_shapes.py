@@ -1721,6 +1721,560 @@ else:
             )
 
     @onlyAccelerator
+    def test_dual_index_dtype_int64_compiled_on_first_launch(self, device):
+        """The int64 version of a dual kernel is not compiled with the graph's other
+        kernels but by its first launch, so a graph whose sizes stay within int32
+        never compiles it, also when the graph is loaded from the FX graph cache. Once
+        it is compiled, another precompile, such as from a thread that waited on the
+        kernel's lock, returns without compiling or timing anything."""
+        from torch._inductor.codecache import PyCodeCache
+        from torch._inductor.runtime import triton_heuristics
+        from torch._inductor.runtime.triton_heuristics import CachingAutotuner
+        from torch._inductor.utils import clear_caches, fresh_cache
+
+        compiled_kernels = []
+        precompile = CachingAutotuner.precompile
+
+        def record_compile(self, warm_cache_only=False, *args, **kwargs):
+            if not warm_cache_only:
+                compiled_kernels.append(self.inductor_meta.get("kernel_name", ""))
+            return precompile(self, warm_cache_only, *args, **kwargs)
+
+        def fn(x):
+            return (x.sin() + 1).sum(-1)
+
+        with (
+            fresh_cache(),
+            config.patch(dual_index_dtype_kernels=True),
+            _lowered_int32_limit(),
+            unittest.mock.patch.object(CachingAutotuner, "precompile", record_compile),
+        ):
+            for cache_hit in (False, True):
+                torch._dynamo.reset()
+                clear_caches()
+                counters.clear()
+                compiled_kernels.clear()
+                compiled = torch.compile(fn, dynamic=True)
+                x = torch.randn(64, 512, device=device)
+                actual, (code, *_) = run_and_get_code(compiled, x)
+                self.assertEqual(actual, fn(x))
+                self.assertEqual(
+                    counters["inductor"]["fxgraph_cache_hit"], int(cache_hit)
+                )
+                self.assertIn("'compile_on_first_launch': True", code)
+                self.assertTrue(any("_i32_" in name for name in compiled_kernels))
+                self.assertFalse(any("_i64_" in name for name in compiled_kernels))
+                # Past the lowered int32 limit: the int64 version is compiled and runs.
+                y = torch.randn(256, 512, device=device)
+                self._assert_dual_launch(compiled, fn, (y,), y.numel())
+                self.assertTrue(any("_i64_" in name for name in compiled_kernels))
+            (int64,) = {
+                kernel
+                for module in PyCodeCache.modules
+                for kernel in vars(module).values()
+                if isinstance(kernel, CachingAutotuner)
+                and "_i64_" in kernel.inductor_meta.get("kernel_name", "")
+            }
+            launchers = int64.launchers
+            timed = []
+            dynamo_timed = triton_heuristics.dynamo_timed
+
+            def record(name, *args, **kwargs):
+                timed.append(name)
+                return dynamo_timed(name, *args, **kwargs)
+
+            with (
+                unittest.mock.patch.object(triton_heuristics, "dynamo_timed", record),
+                unittest.mock.patch.object(
+                    CachingAutotuner, "_dynamic_scale_rblock"
+                ) as scale_rblock,
+            ):
+                int64.precompile()
+            self.assertIs(int64.launchers, launchers)
+            self.assertEqual(timed, [])
+            # It would compile more configs.
+            scale_rblock.assert_not_called()
+
+    @onlyAccelerator
+    def test_dual_index_dtype_int64_reads_autotune_cache_on_first_launch(self, device):
+        """The int64 version reads the autotune cache when its first launch compiles
+        it, not when the module that defines it loads, and it reads the entry that its
+        tuning saved: compiling the same graph again with empty in-memory caches gets a
+        hit. A split scan, whose configs lose XBLOCK when the kernel is built, checks
+        that the read uses the cache key the save used."""
+        import torch._inductor.runtime.triton_heuristics as triton_heuristics
+        from torch._inductor.runtime.triton_heuristics import CachingAutotuner
+        from torch._inductor.utils import clear_caches, fresh_cache
+
+        reads = []
+        check_autotune_cache = triton_heuristics.check_autotune_cache
+
+        def record_read(configs, filename, inductor_meta, *args, **kwargs):
+            if "_i64_" in inductor_meta.get("kernel_name", ""):
+                reads.append(kwargs.get("skip_read", False))
+            return check_autotune_cache(
+                configs, filename, inductor_meta, *args, **kwargs
+            )
+
+        launched = []
+        run = CachingAutotuner.run
+
+        def record_launch(kernel, *args, **kwargs):
+            launched.append(kernel)
+            return run(kernel, *args, **kwargs)
+
+        def fn(x):
+            return torch.cumsum(x, -1)
+
+        states = []
+        with (
+            fresh_cache(),
+            # Gives the split scan several configs on every GPU, and so an autotune
+            # cache: without it only B200 and B300 get more than one.
+            config.patch(dual_index_dtype_kernels=True, max_autotune_reduction=True),
+            _lowered_int32_limit(),
+            unittest.mock.patch.object(
+                triton_heuristics, "check_autotune_cache", record_read
+            ),
+        ):
+            for _ in range(2):
+                torch._dynamo.reset()
+                clear_caches()
+                reads.clear()
+                compiled = torch.compile(fn, dynamic=True)
+                x = torch.rand(60000, device=device)
+                actual, (code, *_) = run_and_get_code(compiled, x)
+                self.assertEqual(actual, fn(x), atol=1e-2, rtol=1e-3)
+                # The split scan, whose configs lose XBLOCK.
+                self.assertIn("exclusive_scan_decoupled_lookback", code)
+                self.assertTrue(reads)
+                self.assertTrue(all(reads))
+                launched.clear()
+                y = torch.rand(3 * 352 * 352 * 10, device=device)
+                with unittest.mock.patch.object(CachingAutotuner, "run", record_launch):
+                    self.assertEqual(compiled(y), fn(y), atol=1e-2, rtol=1e-3)
+                kernels = {
+                    k for k in launched if "_i64_" in k.inductor_meta["kernel_name"]
+                }
+                self.assertEqual(len(kernels), 1)
+                (int64,) = kernels
+                states.append(int64.autotune_cache_info.get("autotune_cache_state"))
+        self.assertEqual(states, ["miss", "hit"])
+
+    @onlyAccelerator
+    @parametrize("form", ["def", "string"])
+    def test_dual_index_dtype_int64_compile_sets_triton_paths(self, device, form):
+        """The int64 version compiles in this process on its first launch, so that
+        compile points Triton at the ptxas and libdevice the compile workers use, in
+        both the def form and the string form of the kernel."""
+        import torch._inductor.runtime.compile_tasks as compile_tasks
+        from torch._inductor.codegen.wrapper import PythonWrapperCodegen
+
+        def fn(x):
+            return (x.sin() + 1).sum(-1)
+
+        calls = []
+
+        def recording(name):
+            def record(*args):
+                calls.append(name)
+
+            return record
+
+        compiled = torch.compile(fn, dynamic=True)
+        with (
+            config.patch(dual_index_dtype_kernels=True),
+            _lowered_int32_limit(),
+            unittest.mock.patch.object(
+                PythonWrapperCodegen,
+                "defines_triton_kernels_as_code",
+                return_value=form == "def",
+            ),
+        ):
+            x = torch.randn(64, 512, device=device)
+            self.assertEqual(compiled(x), fn(x))
+            with (
+                unittest.mock.patch.object(
+                    compile_tasks, "_set_triton_ptxas_path", recording("ptxas")
+                ),
+                unittest.mock.patch.object(
+                    compile_tasks, "_set_triton_libdevice_path", recording("libdevice")
+                ),
+            ):
+                y = torch.randn(256, 512, device=device)
+                self._assert_dual_launch(compiled, fn, (y,), y.numel())
+        self.assertIn("ptxas", calls)
+        self.assertIn("libdevice", calls)
+
+    @onlyAccelerator
+    def test_dual_index_dtype_int64_compile_info(self, device):
+        """The int64 version records the compile id of its graph and whether that graph
+        is a backward graph, like the graph's other kernels, although it is compiled
+        only by its first launch."""
+        from torch._inductor.runtime.triton_heuristics import CachingAutotuner
+
+        launched = []
+        run = CachingAutotuner.run
+
+        def record(kernel, *args, **kwargs):
+            launched.append(kernel)
+            return run(kernel, *args, **kwargs)
+
+        def fn(x):
+            return (x.sin() * 2).sum()
+
+        compiled = torch.compile(fn, dynamic=True)
+        with config.patch(dual_index_dtype_kernels=True), _lowered_int32_limit():
+            x = torch.randn(64, 512, device=device, requires_grad=True)
+            compiled(x).backward()
+            with unittest.mock.patch.object(CachingAutotuner, "run", record):
+                y = torch.randn(256, 512, device=device, requires_grad=True)
+                compiled(y).backward()
+        int64 = [k for k in launched if "_i64_" in k.inductor_meta["kernel_name"]]
+        self.assertTrue(int64)
+        self.assertTrue(all(k.compile_id is not None for k in int64))
+        self.assertTrue(any(k.is_backward for k in int64))
+        self.assertTrue(any(not k.is_backward for k in int64))
+
+    @onlyAccelerator
+    def test_dual_index_dtype_int64_compile_uses_compile_options(self, device):
+        """The int64 version's first launch compiles it after torch.compile's options=
+        have stopped applying, with the settings of the compile that generated it: here
+        no static launcher, and the CUDA toolkit's libdevice, like its int32 version."""
+        import torch._inductor.runtime.compile_tasks as compile_tasks
+        from torch._inductor.runtime.triton_heuristics import (
+            CachingAutotuner,
+            StaticTritonCompileResult,
+        )
+
+        launched = []
+        run = CachingAutotuner.run
+
+        def record(kernel, *args, **kwargs):
+            launched.append(kernel)
+            return run(kernel, *args, **kwargs)
+
+        def fn(x):
+            return (x.sin() + 1).sum(-1)
+
+        # The int32 version's compile points this process at the CUDA toolkit's
+        # libdevice, in os.environ and in Triton's knobs; restore both afterwards.
+        libdevice = os.environ.get("TRITON_LIBDEVICE_PATH")
+
+        def restore_libdevice():
+            if libdevice is None:
+                os.environ.pop("TRITON_LIBDEVICE_PATH", None)
+            else:
+                os.environ["TRITON_LIBDEVICE_PATH"] = libdevice
+
+        self.addCleanup(restore_libdevice)
+        if torch.device(device).type == "cuda":
+            from triton import knobs
+
+            self.enterContext(unittest.mock.patch.dict(vars(knobs.nvidia)))
+
+        options = {
+            "dual_index_dtype_kernels": True,
+            "use_static_triton_launcher": False,
+            "eager_numerics.use_pytorch_libdevice": True,
+        }
+        compiled = torch.compile(fn, dynamic=True, options=options)
+        with _lowered_int32_limit():
+            x = torch.randn(64, 512, device=device)
+            self.assertEqual(compiled(x), fn(x))
+            with (
+                unittest.mock.patch.object(CachingAutotuner, "run", record),
+                unittest.mock.patch.object(
+                    compile_tasks, "_set_triton_libdevice_path_impl"
+                ) as set_libdevice,
+            ):
+                y = torch.randn(256, 512, device=device)
+                self._assert_dual_launch(compiled, fn, (y,), y.numel())
+        (int64,) = [k for k in launched if "_i64_" in k.inductor_meta["kernel_name"]]
+        self.assertFalse(
+            any(isinstance(r, StaticTritonCompileResult) for r in int64.compile_results)
+        )
+        if torch.version.cuda is not None:
+            set_libdevice.assert_called()
+        from torch._inductor.utils import XPU_KERNEL_FORMAT
+
+        static_launch = config.use_static_triton_launcher and not (
+            torch.device(device).type == "xpu" and XPU_KERNEL_FORMAT == "spv"
+        )
+        if static_launch:
+            # Without those options, the same int64 version is statically launched.
+            torch._dynamo.reset()
+            launched.clear()
+            compiled = torch.compile(
+                fn, dynamic=True, options={"dual_index_dtype_kernels": True}
+            )
+            with _lowered_int32_limit():
+                self.assertEqual(compiled(x), fn(x))
+                with unittest.mock.patch.object(CachingAutotuner, "run", record):
+                    self._assert_dual_launch(compiled, fn, (y,), y.numel())
+            (int64,) = [
+                k for k in launched if "_i64_" in k.inductor_meta["kernel_name"]
+            ]
+            self.assertTrue(
+                any(
+                    isinstance(r, StaticTritonCompileResult)
+                    for r in int64.compile_results
+                )
+            )
+
+    @onlyAccelerator
+    @parametrize("form", ["def", "string"])
+    def test_dual_index_dtype_int64_kernels_in_both_forms(self, device, form):
+        """run_and_get_kernels returns the int64 versions as well as the int32 ones, in
+        both forms of the kernels, and with benchmark_kernel each one's module, which
+        benchmark_all_kernels runs, is written."""
+        from torch._inductor.codecache import get_path
+        from torch._inductor.codegen.wrapper import PythonWrapperCodegen
+        from torch._inductor.utils import run_and_get_kernels
+
+        def fn(x):
+            return (x.sin() + 1).sum(-1)
+
+        with (
+            config.patch(dual_index_dtype_kernels=True, benchmark_kernel=True),
+            _lowered_int32_limit(),
+            unittest.mock.patch.object(
+                PythonWrapperCodegen,
+                "defines_triton_kernels_as_code",
+                return_value=form == "def",
+            ),
+        ):
+            x = torch.randn(64, 512, device=device)
+            _, kernels = run_and_get_kernels(torch.compile(fn, dynamic=True), x)
+            _, (code, *_) = run_and_get_code(torch.compile(fn, dynamic=True), x)
+        names = [n for k in kernels for n in re.findall(r"def (triton_\w+)\(", k)]
+        self.assertTrue(any("_i32_" in n for n in names))
+        self.assertTrue(any("_i64_" in n for n in names))
+        if form == "def":
+            keys = re.search(r"kernel_modules=\[(.*?)\]", code)
+            self.assertIsNotNone(keys)
+            for key in re.findall(r"'(\w+)'", keys[1]):
+                self.assertTrue(os.path.exists(get_path(key, "py")[2]), key)
+
+    @onlyAccelerator
+    @parametrize("fx_compile", ["in_process", "subprocess"])
+    def test_dual_index_dtype_int64_compiled_with_graph_for_artifacts(
+        self, device, fx_compile
+    ):
+        """A compile saved into an artifact (bundled_autograd_cache: precompile
+        capture, AOT compile) compiles the int64 version with the graph's other
+        kernels, not on its first launch: the artifact ships only the kernels its
+        compile compiled. Also when the FX compile runs in a subprocess, which gets the
+        parent's functorch config."""
+        from torch._inductor.compile_fx import FxCompile, FxCompileMode
+        from torch._inductor.compile_fx_subproc import _SubprocessFxCompile
+        from torch._inductor.runtime.triton_heuristics import CachingAutotuner
+
+        mode = (
+            FxCompileMode.SUBPROCESS
+            if fx_compile == "subprocess"
+            else FxCompileMode.NORMAL
+        )
+
+        compiled_kernels = []
+        precompile = CachingAutotuner.precompile
+
+        def record_compile(self, warm_cache_only=False, *args, **kwargs):
+            if not warm_cache_only:
+                compiled_kernels.append(self.inductor_meta.get("kernel_name", ""))
+            return precompile(self, warm_cache_only, *args, **kwargs)
+
+        def fn(x):
+            return (x.sin() + 1).sum(-1)
+
+        class Unpicklable:
+            def __call__(self, *args):
+                return None
+
+            def __reduce__(self):
+                raise TypeError("not picklable")
+
+        FxCompile._reset_stats()
+        with (
+            config.patch(dual_index_dtype_kernels=True),
+            # A functorch setting that holds a callable, which cannot be pickled and
+            # must not be sent to the child. Nothing calls it here: the activation
+            # memory budget stays 1.
+            torch._functorch.config.patch(
+                bundled_autograd_cache=True,
+                activation_memory_budget_solver=Unpicklable(),
+            ),
+            _lowered_int32_limit(),
+            unittest.mock.patch.object(CachingAutotuner, "precompile", record_compile),
+            unittest.mock.patch("torch._inductor.compile_fx.fx_compile_mode", mode),
+        ):
+            x = torch.randn(64, 512, device=device)
+            actual, (code, *_) = run_and_get_code(torch.compile(fn, dynamic=True), x)
+        self.assertEqual(actual, fn(x))
+        self.assertIn("_i64_", code)
+        self.assertNotIn("compile_on_first_launch", code)
+        self.assertTrue(any("_i64_" in name for name in compiled_kernels))
+        if fx_compile == "subprocess":
+            stats = FxCompile._compile_stats[_SubprocessFxCompile]
+            self.assertGreaterEqual(stats.codegen_and_compile, 1)
+
+    @onlyAccelerator
+    def test_dual_index_dtype_int64_compile_forbidden(self, device):
+        """Under torch.compiler.precompile.no_compilation(), the int64 version, which
+        was never compiled, raises only when it is launched: inputs that fit int32
+        still run. It raises before setting the process-wide ptxas and libdevice
+        paths that its compile would use, and before its compile is timed."""
+        import torch._inductor.runtime.compile_tasks as compile_tasks
+        from torch._inductor.runtime import triton_heuristics
+        from torch._precompile import PrecompileError
+
+        timed = []
+        dynamo_timed = triton_heuristics.dynamo_timed
+
+        def record(name, *args, **kwargs):
+            timed.append(name)
+            return dynamo_timed(name, *args, **kwargs)
+
+        def fn(x):
+            return (x.sin() + 1).sum(-1)
+
+        compiled = torch.compile(fn, dynamic=True)
+        with config.patch(dual_index_dtype_kernels=True), _lowered_int32_limit():
+            x = torch.randn(64, 512, device=device)
+            self.assertEqual(compiled(x), fn(x))
+            with (
+                torch.compiler.precompile.no_compilation(),
+                unittest.mock.patch.object(
+                    compile_tasks, "_set_triton_ptxas_path"
+                ) as set_ptxas,
+                unittest.mock.patch.object(
+                    compile_tasks, "_set_triton_libdevice_path"
+                ) as set_libdevice,
+                unittest.mock.patch.object(triton_heuristics, "dynamo_timed", record),
+            ):
+                self.assertEqual(compiled(x), fn(x))
+                with self.assertRaisesRegex(
+                    PrecompileError,
+                    "int64 version of a dual_index_dtype_kernels kernel",
+                ):
+                    compiled(torch.randn(256, 512, device=device))
+            set_ptxas.assert_not_called()
+            set_libdevice.assert_not_called()
+            self.assertNotIn("CachingAutotuner.compile_on_first_launch", timed)
+
+    @onlyAccelerator
+    def test_dual_index_dtype_loads_two_field_kernel_sources(self, device):
+        """A cached graph whose kernel_sources entries have two fields, as saved before
+        the compile_on_first_launch field was added, still loads: each such kernel
+        compiles with the graph, as it did then."""
+        from torch._inductor.codecache import PyCodeCache
+        from torch._inductor.codegen.wrapper import PythonWrapperCodegen
+        from torch._inductor.output_code import CompiledFxGraph
+        from torch._inductor.runtime.triton_heuristics import CachingAutotuner
+        from torch._inductor.utils import clear_caches, fresh_cache
+
+        def fn(x):
+            return (x.sin() + 1).sum(-1)
+
+        after_deserialization = CompiledFxGraph.after_deserialization
+        loaded = []
+
+        def two_fields(graph, constants):
+            if graph.kernel_sources:
+                graph.kernel_sources = {
+                    name: entry[:2] for name, entry in graph.kernel_sources.items()
+                }
+                loaded.append(len(graph.kernel_sources))
+            return after_deserialization(graph, constants)
+
+        x = torch.randn(64, 512, device=device)
+        with (
+            fresh_cache(),
+            config.patch(dual_index_dtype_kernels=True),
+            _lowered_int32_limit(),
+            unittest.mock.patch.object(
+                PythonWrapperCodegen,
+                "defines_triton_kernels_as_code",
+                return_value=True,
+            ),
+        ):
+            torch.compile(fn, dynamic=True)(x)
+            torch._dynamo.reset()
+            clear_caches()
+            with unittest.mock.patch.object(
+                CompiledFxGraph, "after_deserialization", two_fields
+            ):
+                compiled = torch.compile(fn, dynamic=True)
+                self.assertEqual(compiled(x), fn(x))
+            self.assertTrue(loaded)
+            # Compiled with the graph, before any input past the limit launches it.
+            int64 = [
+                kernel
+                for module in PyCodeCache.modules
+                for kernel in vars(module).values()
+                if isinstance(kernel, CachingAutotuner)
+                and "_i64_" in kernel.inductor_meta.get("kernel_name", "")
+            ]
+            self.assertTrue(int64)
+            self.assertTrue(all(kernel.compile_results for kernel in int64))
+            y = torch.randn(256, 512, device=device)
+            self.assertEqual(compiled(y), fn(y))
+
+    @onlyAccelerator
+    def test_dual_index_dtype_benchmark_all_configs_compiles_int64_version(
+        self, device
+    ):
+        """benchmark_all_kernels with benchmark_all_configs, which the wrapper's -kc
+        runs, compiles the int64 version first, in CachingAutotuner.benchmark_all_configs:
+        the wrapper builds it without compiling, and without launchers no config would
+        be benchmarked."""
+        import contextlib
+        import io
+
+        from torch._inductor.codecache import PyCodeCache
+        from torch._inductor.codegen.wrapper import PythonWrapperCodegen
+        from torch._inductor.utils import clear_caches, fresh_cache
+        from torch._inductor.wrapper_benchmark import (
+            benchmark_all_kernels,
+            get_triton_kernel,
+        )
+
+        def fn(x):
+            return (x.sin() + 1).sum(-1)
+
+        with (
+            fresh_cache(),
+            config.patch(dual_index_dtype_kernels=True, benchmark_kernel=True),
+            # Keeps the int64 version's benchmark inputs small.
+            _lowered_int32_limit(),
+            unittest.mock.patch.object(
+                PythonWrapperCodegen,
+                "defines_triton_kernels_as_code",
+                return_value=False,
+            ),
+        ):
+            clear_caches()
+            torch.compile(fn, dynamic=True)(torch.randn(64, 512, device=device))
+            # The kernel modules, without the wrapper, which a run of the wrapper as a
+            # script does not load into PyCodeCache.
+            modules = [
+                m
+                for m in PyCodeCache.modules
+                if hasattr(m, "get_args")
+                and not hasattr(m, "benchmark_compiled_module")
+            ]
+            kernels = [get_triton_kernel(m) for m in modules]
+            int64 = [k for k in kernels if "_i64_" in k.inductor_meta["kernel_name"]]
+            self.assertTrue(int64)
+            self.assertFalse(any(k.launchers for k in int64))
+            with (
+                unittest.mock.patch.object(PyCodeCache, "modules", modules),
+                contextlib.redirect_stdout(io.StringIO()),
+            ):
+                benchmark_all_kernels("test", benchmark_all_configs=True)
+            self.assertTrue(all(k.launchers for k in int64))
+
+    @onlyAccelerator
     def test_dual_index_dtype_multi_kernel(self, device):
         """dual_index_dtype_kernels with triton.multi_kernel: each side of the
         int32/int64 dispatch is itself a multi-kernel (persistent and looped variants),

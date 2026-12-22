@@ -407,6 +407,11 @@ class InductorMeta(typing.TypedDict, total=False):
     # the combo kernel no-bench check, which fuses a sub-kernel only if its
     # heuristic returns at most 2 configs.
     skip_extra_autotune_configs: bool
+    # Compile the kernel on its first launch, not with the graph's other kernels
+    # (Kernel.compile_on_first_launch), with these settings from the compile that
+    # generated it.
+    compile_on_first_launch: bool
+    first_launch_config: dict[str, bool]
 
     # Injected at runtime (CachingAutotuner, reduction heuristics, combo kernels)
     warp_size: int | None

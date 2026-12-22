@@ -2091,17 +2091,21 @@ assume_32bit_indexing: bool = False
 # no guard: one variant that serves every size, at the cost of 64-bit index math.
 avoid_32bit_indexing_guards: bool = False
 
-# When the sizes of a kernel cannot be proven to fit in int32, compile it with both
+# When the sizes of a kernel cannot be proven to fit in int32, generate it with both
 # 32-bit and 64-bit indexing and have the wrapper launch the 32-bit kernel whenever every
-# size fits, instead of guarding on the sizes. Costs a second compile of each covered
-# kernel (of every variant, with triton.multi_kernel). The 64-bit kernel is generated
-# with hints past int32 (codegen/simd.py _int64_kernel_hint_overrides): its size_hints,
-# from which its autotuning configs are generated, and the other hint-based choices
-# made while generating it. Choices made before that keep the example's hints, e.g.
+# size fits, instead of guarding on the sizes. Costs a second codegen of each covered
+# kernel (of every variant, with triton.multi_kernel); Triton compiles the 64-bit kernel
+# only on its first launch, when a size first passes int32, or with the graph in a
+# compile with torch._functorch.config.bundled_autograd_cache, which saves it into an
+# artifact; see Kernel.compile_on_first_launch. The 64-bit
+# kernel is generated with hints past int32, see codegen/simd.py
+# _int64_kernel_hint_overrides: its size_hints, from which its autotuning configs are
+# generated, and the other hint-based choices made while generating it. Choices made
+# before that keep the example's hints, e.g.
 # Reduction.num_splits at lowering and the memory-coalescing analysis that ranks
 # tilings. If the example inputs already exceed int32, only the 64-bit kernel is built,
 # as without this flag. Unbacked sizes, which have no hint to guard on, already get one
-# 64-bit kernel with no guard; for them, this adds the second compile to get 32-bit
+# 64-bit kernel with no guard; for them, this adds the second codegen to get 32-bit
 # speed when the sizes fit.
 # So far covers Triton pointwise and reduction kernels from the main SIMD codegen path.
 # Takes precedence over avoid_32bit_indexing_guards for the kernels it covers;
