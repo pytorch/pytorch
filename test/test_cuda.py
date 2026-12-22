@@ -4959,11 +4959,7 @@ torch.cuda.synchronize()
         def capture(dev):
             with torch.cuda.device(dev):
                 bufs = [torch.ones(152, device=dev) for _ in range(4)]
-                # torch.cuda.graph's default capture stream is a process-wide stream on the
-                # device of the first capture; capture on an explicit stream of this device.
-                g = self._capture_zeroing_graph(
-                    bufs, hook, add_one=True, stream=torch.cuda.Stream()
-                )
+                g = self._capture_zeroing_graph(bufs, hook, add_one=True)
                 return g, bufs
 
         g0, bufs0 = capture("cuda:0")
