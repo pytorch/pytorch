@@ -10691,7 +10691,6 @@ Done""",
                 with self.assertRaisesRegex(RuntimeError, error_regex):
                     gradcheck(MyFn.apply, (a, c), check_forward_ad=True)
 
-    @skipIfTorchDynamo("Dynamo inlines backward, which does not raise")
     def test_custom_function_double_backward_through_saved_intermediate(self):
         class Square(Function):
             @staticmethod
@@ -10727,7 +10726,6 @@ Done""",
         # Reading the saved tensor outside of backward is not affected.
         self.assertFalse(Square.apply(x).grad_fn.saved_tensors[0].requires_grad)
 
-    @skipIfTorchDynamo("Dynamo inlines backward, which does not raise")
     def test_custom_function_double_backward_through_saved_view(self):
         class Square(Function):
             @staticmethod
@@ -10777,7 +10775,6 @@ Done""",
         self.assertTrue(gradcheck(Fn.apply, x))
         self.assertTrue(gradgradcheck(Fn.apply, x))
 
-    @skipIfTorchDynamo("Dynamo inlines backward, which loses the subclass")
     def test_custom_function_saved_intermediate_keeps_subclass(self):
         class SubTensor(torch.Tensor):
             pass
@@ -10798,7 +10795,6 @@ Done""",
         for create_graph in (False, True):
             torch.autograd.grad(Double.apply(x).sum(), x, create_graph=create_graph)
 
-    @skipIfTorchDynamo("Dynamo requires a jvp under forward AD")
     def test_custom_function_saved_constant_forward_over_reverse(self):
         class Mul(Function):
             @staticmethod
