@@ -426,8 +426,10 @@ TORCH_IMPL_FUNC(gelu_backward_out_cpu) (
 auto approximate_type = get_gelutype_enum(approximate);
 #if AT_MKLDNN_ENABLED()
   if (use_mkldnn(self) && (approximate_type == GeluType::None)) {
+    // oneDNN rejects zero strides (e.g. expanded grads from sum().backward()).
+    const Tensor grad_contig = grad.contiguous();
     const mkldnn::MkldnnMemory& x = memory_from_const_tensor(self);
-    mkldnn::MkldnnMemory grady = memory_from_const_tensor(grad);
+    mkldnn::MkldnnMemory grady = memory_from_const_tensor(grad_contig);
     mkldnn::MkldnnMemory gradx = memory_from_tensor(grad_input);
     mkldnn::eltwise_backward(x, grady, gradx,
       dnnl::algorithm::eltwise_gelu_erf, /*alpha*/ 0.0);
