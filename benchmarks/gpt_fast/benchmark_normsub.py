@@ -7,6 +7,7 @@ from pathlib import Path
 
 from model import ModelArgs, RMSNorm, Transformer
 from normsub import apply_normsub, calibrate_, NormSubConfig
+from normsub.core import _check_no_kv_cache
 from quantize import WeightOnlyInt8Linear, WeightOnlyInt8QuantHandler
 
 import torch
@@ -14,6 +15,7 @@ from torch.nn import functional as F
 
 
 def quantize(model: Transformer) -> Transformer:
+    _check_no_kv_cache(model)
     state = WeightOnlyInt8QuantHandler(model).create_quantized_state_dict()
     with torch.device("meta"):
         handler = WeightOnlyInt8QuantHandler(Transformer(model.config))
@@ -28,9 +30,25 @@ def quantize(model: Transformer) -> Transformer:
     return student.eval()
 
 
-def torchao_config(bits, device, group_size):
+def torchao_config(bits, device, group_size, *, intx=False):
     from torchao.quantization import Int4WeightOnlyConfig, Int8WeightOnlyConfig
 
+    if intx or bits == 3:
+        from torchao import quantization
+
+        if bits not in range(2, 9):
+            raise ValueError("Intx requires a weight width between 2 and 8")
+        if not hasattr(quantization, "IntxWeightOnlyConfig"):
+            raise RuntimeError(
+                "This backend requires TorchAO with IntxWeightOnlyConfig"
+            )
+        from torchao.quantization.granularity import PerGroup
+
+        return quantization.IntxWeightOnlyConfig(
+            weight_dtype=getattr(torch, f"int{bits}"),
+            granularity=PerGroup(32 if group_size is None else group_size),
+            version=2,
+        )
     if bits == 8:
         if not hasattr(Int8WeightOnlyConfig, "version"):
             return Int8WeightOnlyConfig(group_size=group_size)
@@ -43,16 +61,6 @@ def torchao_config(bits, device, group_size):
         )
     if group_size is None:
         group_size = 32
-    if bits == 3:
-        from torchao import quantization
-
-        if not hasattr(quantization, "IntxWeightOnlyConfig"):
-            raise RuntimeError("INT3 requires TorchAO with IntxWeightOnlyConfig")
-        from torchao.quantization.granularity import PerGroup
-
-        return quantization.IntxWeightOnlyConfig(
-            weight_dtype=torch.int3, granularity=PerGroup(group_size), version=2
-        )
     if bits != 4:
         raise ValueError(f"Unsupported weight precision: {bits}")
     if device == "cpu":
@@ -94,13 +102,16 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
         "--backend",
-        choices=("ao-int8", "ao-int4", "ao-int3", "gpt-fast"),
+        choices=("ao-int8", "ao-int4", "ao-int3", "ao-intx", "gpt-fast"),
         default="ao-int8",
+    )
+    parser.add_argument(
+        "--weight-bits", type=int, choices=range(2, 9), help="Required for ao-intx only"
     )
     parser.add_argument(
         "--group-size",
         type=int,
-        help="TorchAO only (INT3/4 default: 32; INT8 default: per row)",
+        help="TorchAO only (Intx/INT3/INT4 default: 32; INT8 default: per row)",
     )
     parser.add_argument(
         "--save", type=Path, help="New TorchAO state dict; verify reload"
@@ -117,6 +128,9 @@ def main():
     parser.add_argument("--model-name", help="GPT-fast model name, e.g. 7B or tiny")
     parser.add_argument("--tokens", help="Local [rows, sequence] torch.long tensor")
     args = parser.parse_args()
+    intx = args.backend == "ao-intx"
+    if intx != (args.weight_bits is not None):
+        parser.error("Specify --weight-bits if and only if --backend is ao-intx")
     inputs = (args.checkpoint, args.model_name, args.tokens)
     if any(inputs) and not all(inputs):
         parser.error("Provide --checkpoint, --model-name and --tokens together")
@@ -181,10 +195,10 @@ def main():
     else:
         from torchao.quantization import quantize_
 
-        bits = int(args.backend.removeprefix("ao-int"))
-        backend = torchao_config(bits, args.device, args.group_size)
-        if bits == 3:
-            print("INT3 weight values in INT8 storage, not a native INT3 benchmark.")
+        bits = args.weight_bits if intx else int(args.backend.removeprefix("ao-int"))
+        backend = torchao_config(bits, args.device, args.group_size, intx=intx)
+        if intx or bits == 3:
+            print(f"Intx W{bits}: INT8 storage, not a native low-bit benchmark.")
         baseline = deepcopy(teacher)
         quantize_(baseline, backend)
         before = evaluate(baseline, teacher, held_out)

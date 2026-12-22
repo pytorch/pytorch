@@ -8,7 +8,14 @@ import torch
 from torch import nn, Tensor
 from torch.nn import functional as F
 
-from .core import _fit, _norm_weights, _storage_keys, _transfer, NormSubConfig
+from .core import (
+    _check_no_kv_cache,
+    _fit,
+    _norm_weights,
+    _storage_keys,
+    _transfer,
+    NormSubConfig,
+)
 
 
 class _Int4InputGrad(torch.autograd.Function):
@@ -29,6 +36,8 @@ class _Int4CalibrationLinear(nn.Module):
     @torch.no_grad()
     def __init__(self, linear):
         super().__init__()
+        self.in_features = linear.in_features
+        self.out_features = linear.out_features
         self.weight = linear.weight
         self.bias = linear.bias
         # Some packed layouts have neither a backward nor a dequantize method.
@@ -102,6 +111,7 @@ def calibrate_(
         raise RuntimeError("Run calibration outside torch.inference_mode()")
     if model is teacher or model.training or teacher.training:
         raise ValueError("Use independent student and teacher models in eval mode")
+    _check_no_kv_cache(model, teacher)
     backend = config.quant_config
     if not isinstance(
         backend,

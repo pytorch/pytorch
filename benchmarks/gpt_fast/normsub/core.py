@@ -36,6 +36,15 @@ class NormSubConfig:
             raise ValueError("lr must be finite and positive")
 
 
+def _check_no_kv_cache(*models):
+    # A cache built before packing or changing the norms is no longer valid.
+    for model in models:
+        if any(
+            isinstance(getattr(m, "kv_cache", None), nn.Module) for m in model.modules()
+        ):
+            raise ValueError("Quantize and calibrate before setting up the KV cache")
+
+
 def _norm_weights(model, norm_types):
     weights = {}
     for name, mod in model.named_modules():
@@ -176,6 +185,7 @@ def apply_normsub(
         raise RuntimeError("Run calibration outside torch.inference_mode()")
     if config.quant_config is not None:
         raise ValueError("Use calibrate_ for a TorchAO quant_config")
+    _check_no_kv_cache(model, teacher)
     batches = iter(calibration_data)
     if config.mode in ("pre", "full"):
         if quantize is None:

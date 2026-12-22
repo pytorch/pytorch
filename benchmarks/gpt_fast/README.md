@@ -15,6 +15,7 @@ checkpoint or downloads are required for the random two-layer smoke test.
 python benchmark_normsub.py --backend ao-int8 --mode full --steps 4 --bf16 --save int8.pt
 python benchmark_normsub.py --backend ao-int4 --mode full --steps 4 --bf16 --save int4.pt
 python benchmark_normsub.py --backend ao-int3 --mode full --steps 4 --bf16 --save int3.pt
+python benchmark_normsub.py --backend ao-intx --weight-bits 5 --group-size 32 --mode post
 ```
 
 `--save` requires a new path. The benchmark reloads the quantized state dict
@@ -24,15 +25,18 @@ row. Random inputs check mechanics only, not model quality.
 | Environment | Weight-only path |
 | --- | --- |
 | PyTorch 2.6 CPU + TorchAO 0.9 | INT8 and INT4 with `Int4CPULayout` |
-| PyTorch 2.11 CPU + TorchAO 0.17 | INT8 v2 and groupwise INT3. No CPU INT4 layout in this build. |
+| PyTorch 2.11 CPU + TorchAO 0.17 | INT8 v2 and groupwise Intx (2-8 bits). No packed CPU INT4 layout in this build. |
 | CUDA | Add `--device cuda --bf16`. INT4 targets a compatible NVIDIA GPU (SM80+). Not validated here. |
 
-The INT3 example uses TorchAO's `IntxWeightOnlyConfig` v2. Codes in
-`[-4, 3]` are stored in INT8 tensors in the tested build. This tests the
-3-bit quantization levels, not compact 3-bit storage or native INT3 kernels.
+For TorchAO's `IntxWeightOnlyConfig` v2, choose `--backend ao-intx`
+and specify `--weight-bits` from 2 through 8. The tested build stores
+signed codes in INT8 tensors. For example, `ao-int3` is shorthand for
+`ao-intx --weight-bits 3` with values in `[-4, 3]`. This tests quantization
+levels, not native sub-byte kernels. `ao-intx --weight-bits 4` is distinct
+from `ao-int4`, which requires a compatible packed layout.
 
 No automatic precision or device fallback. By default, INT8 is per row
-and INT3/INT4 use groups of 32. For these TorchAO backends,
+and Intx/INT3/INT4 use groups of 32. For these TorchAO backends,
 `--group-size N` selects a group size that must divide every selected
 linear input width. The built-in GPT-fast INT8 path is per row only.
 
@@ -121,6 +125,9 @@ weight decay and a global gradient norm bound of 1. Biases are not optimized.
 For these weight-only backends, scale transfer does not change the linear
 weights used by the packer; new integer codes are not expected.
 
+- For GPT-fast, calibrate and save **before** calling `setup_caches`.
+  Both calibration entry points reject initialized KV caches. After loading
+  the calibrated model, create fresh caches and prefill the prompt again.
 - Supply independent eval-mode models on one device with stable, stateless
   forwards. Wrap other model output formats to return logits only. No
   padded examples or KV cache updates during calibration. Both entry

@@ -193,6 +193,18 @@ class TestNormSub(TestCase):
         tol = 0.03 if precision == torch.bfloat16 else 1e-5
         self.assertEqual(torch.cat([prefix, last], dim=1), expected, atol=tol, rtol=tol)
 
+    def test_reject_initialized_cache(self, device):
+        teacher = tiny_model(device)
+        student = quantize(teacher)
+        with torch.device(device):
+            student.setup_caches(1, 16)
+        with self.assertRaisesRegex(ValueError, "KV cache"):
+            apply_normsub(student, teacher, [], norm_types=(RMSNorm,))
+        with torch.device(device):
+            teacher.setup_caches(1, 16)
+        with self.assertRaisesRegex(ValueError, "KV cache"):
+            quantize(teacher)
+
     def test_failed_fit_is_atomic(self, device):
         teacher = tiny_model(device)
         student = quantize(teacher)
@@ -314,6 +326,27 @@ class TestTorchAONormSub(TestCase):
         with torch.no_grad():
             self.assertEqual(restored(rows[-1]), out(rows[-1]), rtol=0, atol=0)
 
+    @parametrize("bits", list(range(2, 9)))
+    def test_intx_widths(self, device, bits):
+        from torchao import quantization
+
+        if not hasattr(quantization, "IntxWeightOnlyConfig"):
+            self.skipTest("TorchAO does not expose IntxWeightOnlyConfig")
+        teacher = tiny_model(device).requires_grad_(False)
+        model = deepcopy(teacher)
+        backend = torchao_config(bits, torch.device(device).type, 16, intx=True)
+        cfg = NormSubConfig(mode="full", steps=1, quant_config=backend)
+        rows = torch.randint(32, (2, 8), device=device).split(1)
+        calibrate_(model, cfg, rows, teacher=teacher, norm_types=(RMSNorm,))
+        weight = model.output.weight
+        self.assertEqual(weight.block_size, (1, 16))
+        self.assertEqual(weight.target_dtype, getattr(torch, f"int{bits}"))
+        self.assertEqual(weight.qdata.dtype, torch.int8)
+        limit = 1 << (bits - 1)
+        self.assertGreaterEqual(weight.qdata.min().item(), -limit)
+        self.assertLess(weight.qdata.max().item(), limit)
+        self.assertNotEqual(model.norm.weight, teacher.norm.weight, rtol=0, atol=0)
+
     def test_intx_post_and_shared_scale(self, device):
         from torchao.quantization import quantize_
 
@@ -345,6 +378,19 @@ class TestTorchAONormSub(TestCase):
         with self.assertRaisesRegex(ValueError, "divisible by 64"):
             calibrate_(model, cfg, [], teacher=deepcopy(model), norm_types=(RMSNorm,))
 
+    def test_reject_prefilled_student(self, device):
+        teacher = tiny_model(device).requires_grad_(False)
+        student = deepcopy(teacher)
+        with torch.device(device):
+            student.setup_caches(1, 16)
+        ids = torch.randint(32, (1, 7), device=device)
+        student(ids, torch.arange(7, device=device))
+        before = deepcopy(student.state_dict())
+        cfg = NormSubConfig(steps=1, quant_config=self.backend(8, device))
+        with self.assertRaisesRegex(ValueError, "KV cache"):
+            calibrate_(student, cfg, [ids], teacher=teacher, norm_types=(RMSNorm,))
+        self.assertEqual(student.state_dict(), before, rtol=0, atol=0)
+
     def test_shared_teacher_linear(self, device):
         teacher = tiny_model(device)
         student = deepcopy(teacher)
@@ -359,6 +405,8 @@ class TestTorchAONormSub(TestCase):
         layer = nn.Linear(32, 32, device=device, dtype=torch.bfloat16)
         quantize_(layer, self.backend(4, device))
         proxy = _Int4CalibrationLinear(layer)
+        self.assertEqual(proxy.in_features, layer.in_features)
+        self.assertEqual(proxy.out_features, layer.out_features)
         x = torch.randn(
             2, 6, 32, device=device, dtype=torch.bfloat16, requires_grad=True
         )
