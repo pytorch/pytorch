@@ -55,6 +55,7 @@ from torch._dynamo.graph_bytecode_inputs import (
     register_user_object,
 )
 from torch._dynamo.utils import (
+    get_display_name_no_user_code,
     get_metrics_context,
     is_int_specialization_case,
     is_torch_sym,
@@ -114,7 +115,7 @@ from torch.utils.weak import TensorWeakRef
 from .. import config, graph_break_hints, mutation_guard, replay_record, trace_rules
 from ..device_interface import get_registered_device_interfaces
 from ..exc import InternalTorchDynamoError, raise_observed_exception, unimplemented
-from ..guards import GuardBuilder, install_guard, make_dupe_guard
+from ..guards import GuardBuilder, install_guard, make_dupe_guard, strip_local_scope
 from ..pgo import (
     auto_dynamic,
     auto_unset,
@@ -757,7 +758,8 @@ def _dict_items_and_order(
             install_guard(
                 source.make_guard(GuardBuilder.ORDERED_DICT_ORDER_MATCH),
                 recompile_hint=(
-                    f"Dynamo captured the iteration order of `{source.name}`. Changing "
+                    f"Dynamo captured the iteration order of "
+                    f"`{strip_local_scope(source.name)}`. Changing "
                     "that order with `move_to_end()` or by adding/removing keys would "
                     "make the compiled graph read values in a different sequence."
                 ),
@@ -806,22 +808,22 @@ class VariableBuilder:
         if inspect.isclass(value):
             guard_type = GuardBuilder.CLASS_MATCH
             recompile_hint = (
-                f"Dynamo traced `{self.source.name}` as the polyfilled class "
-                f"`{value.__name__}`. A different class changes which "
+                f"Dynamo traced `{strip_local_scope(self.source.name)}` as the polyfilled class "
+                f"`{get_display_name_no_user_code(value)}`. A different class changes which "
                 "replacement implementation the compiled graph uses."
             )
         elif inspect.ismodule(value):
             guard_type = GuardBuilder.MODULE_MATCH
             recompile_hint = (
-                f"Dynamo traced `{self.source.name}` as the polyfilled module "
-                f"`{value.__name__}`. A different module changes which functions "
+                f"Dynamo traced `{strip_local_scope(self.source.name)}` as the polyfilled module "
+                f"`{get_display_name_no_user_code(value)}`. A different module changes which functions "
                 "or constants the compiled graph uses."
             )
         else:
             guard_type = GuardBuilder.ID_MATCH
             recompile_hint = (
-                f"Dynamo traced `{self.source.name}` as the polyfilled callable "
-                f"`{value!r}`. Replacing it changes which replacement "
+                f"Dynamo traced `{strip_local_scope(self.source.name)}` as the polyfilled callable "
+                f"`{get_display_name_no_user_code(value)}`. Replacing it changes which replacement "
                 "implementation the compiled graph uses."
             )
         guards = self.install_guards(guard_type, recompile_hint=recompile_hint)
@@ -1021,8 +1023,8 @@ class VariableBuilder:
                 self.install_guards(
                     dup_guard,
                     recompile_hint=(
-                        f"Dynamo saw {self.source.name!r} and "
-                        f"{(result.source.name if result.source else 'another source')!r} "
+                        f"Dynamo saw {strip_local_scope(self.source.name)!r} and "
+                        f"{(strip_local_scope(result.source.name) if result.source else 'another source')!r} "
                         "resolve to the same object and used one tracked value for both. It "
                         "guarded that those sources still resolve to the same object (`is`); "
                         "otherwise a cached graph could use one object where both were expected, "
@@ -1050,8 +1052,9 @@ class VariableBuilder:
                     self.source.make_guard(GuardBuilder.ID_MATCH),
                     result.source.make_guard(GuardBuilder.ID_MATCH),
                     recompile_hint=(
-                        f"Dynamo reused one tracked value for {self.source.name!r} and "
-                        f"{result.source.name!r} because both sources resolved to the same "
+                        f"Dynamo reused one tracked value for "
+                        f"{strip_local_scope(self.source.name)!r} and "
+                        f"{strip_local_scope(result.source.name)!r} because both sources resolved to the same "
                         "object while tracing. Dynamo cannot relate a local and a global "
                         "source with one alias guard, so it pins each source to its "
                         "compile-time object with ID_MATCH. If possible, keep both source "
@@ -1206,7 +1209,7 @@ class VariableBuilder:
         self.install_guards(
             GuardBuilder.TYPE_MATCH,
             recompile_hint=(
-                f"Dynamo traced {self.source.name!r} as a `mappingproxy` and "
+                f"Dynamo traced {strip_local_scope(self.source.name)!r} as a `mappingproxy` and "
                 "specialized its read-only mapping behavior. Replacing it with a "
                 "different type forces a recompile."
             ),
@@ -1217,7 +1220,8 @@ class VariableBuilder:
             GuardBuilder.MAPPING_KEYS_CHECK,
             recompile_hint=(
                 f"Dynamo snapshots every MappingProxyType key and its order in "
-                f"{self.source.name!r}. This full-key guard may be overconservative "
+                f"{strip_local_scope(self.source.name)!r}. This full-key guard may be "
+                "overconservative "
                 "when the compiled code uses only some keys. Adding, removing, or "
                 "reordering any key forces a recompile. If this is too restrictive "
                 "for a real workload, please open a PyTorch issue."
@@ -1259,7 +1263,7 @@ class VariableBuilder:
                     **self.install_guards(
                         GuardBuilder.CLOSURE_MATCH,
                         recompile_hint=(
-                            f"Dynamo traced `{self.source.name}` as "
+                            f"Dynamo traced `{strip_local_scope(self.source.name)}` as "
                             "`dataclasses.fields`. Replacing it with another "
                             "function changes which fields the compiled graph "
                             "reads."
@@ -1372,7 +1376,8 @@ class VariableBuilder:
             self.install_guards(
                 GuardBuilder.SEQUENCE_LENGTH,
                 recompile_hint=(
-                    f"Dynamo unrolled {self.source.name!r} as the exact namedtuple "
+                    f"Dynamo unrolled {strip_local_scope(self.source.name)!r} as the exact "
+                    "namedtuple "
                     f"type/layout. Passing a different "
                     "namedtuple class or a different-length sequence forces a "
                     "recompile."
@@ -1397,7 +1402,9 @@ class VariableBuilder:
             self.install_guards(
                 GuardBuilder.TYPE_MATCH,
                 recompile_hint=(
-                    f"Dynamo compiled this call for a `{type(value).__name__}`. Passing "
+                    f"Dynamo compiled this call for "
+                    f"`{strip_local_scope(self.source.name)}` as a "
+                    f"`{get_display_name_no_user_code(value)}`. Passing "
                     "a different mapping type would change lookup and mutation behavior."
                 ),
             )
@@ -1500,7 +1507,8 @@ class VariableBuilder:
             self.install_guards(
                 GuardBuilder.TYPE_MATCH,
                 recompile_hint=(
-                    f"Dynamo treats `{self.source.name}` as a `{type(value).__name__}`. "
+                    f"Dynamo treats `{strip_local_scope(self.source.name)}` as a "
+                    f"`{get_display_name_no_user_code(value)}`. "
                     "Passing a different set type would change how items are ordered "
                     "and looked up."
                 ),
@@ -1508,7 +1516,7 @@ class VariableBuilder:
             self.install_guards(
                 GuardBuilder.SEQUENCE_LENGTH,
                 recompile_hint=(
-                    f"Dynamo captured `{self.source.name}` with its item layout. A "
+                    f"Dynamo captured `{strip_local_scope(self.source.name)}` with its item layout. A "
                     "different number of items would map positions to different values."
                 ),
             )
@@ -1520,7 +1528,8 @@ class VariableBuilder:
                 install_guard(
                     internal_dict_source.make_guard(GuardBuilder.DICT_KEYS_MATCH),
                     recompile_hint=(
-                        f"Dynamo captured the internal key order of `{self.source.name}`. "
+                        f"Dynamo captured the internal key order of "
+                        f"`{strip_local_scope(self.source.name)}`. "
                         "Adding, removing, or reordering keys would change which items "
                         "the compiled code sees."
                     ),
@@ -1569,7 +1578,7 @@ class VariableBuilder:
                 GuardBuilder.EQUALS_MATCH,
                 recompile_hint=(
                     f"Dynamo captured the exact contents of the frozenset "
-                    f"`{self.source.name}` used by the traced operation. Replacing it "
+                    f"`{strip_local_scope(self.source.name)}` used by the traced operation. Replacing it "
                     "with a different frozenset would change which builtins or ops "
                     "the compiled graph uses."
                 ),
@@ -1589,8 +1598,8 @@ class VariableBuilder:
             self.install_guards(
                 GuardBuilder.BUILTIN_MATCH,
                 recompile_hint=(
-                    f"Dynamo traced `{self.source.name}` as the builtin "
-                    f"`{value!r}`. Using a different builtin changes the traced "
+                    f"Dynamo traced `{strip_local_scope(self.source.name)}` as the builtin "
+                    f"`{get_display_name_no_user_code(value)}`. Using a different builtin changes the traced "
                     "operation or output."
                 ),
             )
@@ -1602,8 +1611,8 @@ class VariableBuilder:
             self.install_guards(
                 GuardBuilder.ID_MATCH,
                 recompile_hint=(
-                    f"Dynamo traced `{self.source.name}` as the ignored "
-                    f"function `{value!r}`. Replacing it changes which function "
+                    f"Dynamo traced `{strip_local_scope(self.source.name)}` as the ignored "
+                    f"function `{get_display_name_no_user_code(value)}`. Replacing it changes which function "
                     "Dynamo skips during tracing."
                 ),
             )
@@ -1647,7 +1656,7 @@ class VariableBuilder:
                 keywords_source.make_guard(GuardBuilder.DICT_KEYS_MATCH),
                 args_source.make_guard(GuardBuilder.SEQUENCE_LENGTH),
                 recompile_hint=(
-                    f"Dynamo traced `{self.source.name}` as "
+                    f"Dynamo traced `{strip_local_scope(self.source.name)}` as "
                     "`functools.partial` with "
                     "its positional arguments and keyword keys "
                     f"`{list(value.keywords)}`. Changing the partial's type, "
@@ -1721,8 +1730,8 @@ class VariableBuilder:
                             GuardBuilder.CLOSURE_MATCH
                         ),
                         recompile_hint=(
-                            f"Dynamo traced `{self.source.name}` as the NumPy "
-                            f"method `{value!r}`. Rebinding it to another NumPy "
+                            f"Dynamo traced `{strip_local_scope(self.source.name)}` as the NumPy "
+                            f"method `{get_display_name_no_user_code(value)}`. Rebinding it to another NumPy "
                             "operation changes the compiled graph."
                         ),
                     )
@@ -1730,8 +1739,8 @@ class VariableBuilder:
                 self.install_guards(
                     GuardBuilder.CLASS_MATCH,
                     recompile_hint=(
-                        f"Dynamo traced `{self.source.name}` as the exact NumPy "
-                        f"class `{value.__name__}`. Using a different class "
+                        f"Dynamo traced `{strip_local_scope(self.source.name)}` as the exact NumPy "
+                        f"class `{get_display_name_no_user_code(value)}`. Using a different class "
                         "changes the operation or dtype behavior."
                     ),
                 )
@@ -1739,8 +1748,8 @@ class VariableBuilder:
                 self.install_guards(
                     GuardBuilder.CLOSURE_MATCH,
                     recompile_hint=(
-                        f"Dynamo traced `{self.source.name}` as the NumPy "
-                        f"function `{value.__name__}`. Replacing it with a "
+                        f"Dynamo traced `{strip_local_scope(self.source.name)}` as the NumPy "
+                        f"function `{get_display_name_no_user_code(value)}`. Replacing it with a "
                         "different function changes which operation the "
                         "compiled graph runs."
                     ),
@@ -1749,8 +1758,8 @@ class VariableBuilder:
                 self.install_guards(
                     GuardBuilder.ID_MATCH,
                     recompile_hint=(
-                        f"Dynamo traced `{self.source.name}` as the NumPy "
-                        f"callable `{value!r}`. Replacing it with a different "
+                        f"Dynamo traced `{strip_local_scope(self.source.name)}` as the NumPy "
+                        f"callable `{get_display_name_no_user_code(value)}`. Replacing it with a different "
                         "callable changes which operation the compiled graph "
                         "runs."
                     ),
@@ -1759,8 +1768,8 @@ class VariableBuilder:
                 self.install_guards(
                     GuardBuilder.TYPE_MATCH,
                     recompile_hint=(
-                        f"Dynamo traced `{self.source.name}` as a "
-                        f"`{type(value).__name__}`. Passing a different NumPy "
+                        f"Dynamo traced `{strip_local_scope(self.source.name)}` as a "
+                        f"`{get_display_name_no_user_code(value)}`. Passing a different NumPy "
                         "type changes how the value is interpreted."
                     ),
                 )
@@ -1769,8 +1778,8 @@ class VariableBuilder:
             self.install_guards(
                 GuardBuilder.ID_MATCH,
                 recompile_hint=(
-                    f"Dynamo traced `{self.source.name}` as the NumPy dtype "
-                    f"`{value!r}`. Passing a different dtype changes the traced "
+                    f"Dynamo traced `{strip_local_scope(self.source.name)}` as the NumPy dtype "
+                    f"`{get_display_name_no_user_code(value)}`. Passing a different dtype changes the traced "
                     "operation and result."
                 ),
             )
@@ -1780,8 +1789,8 @@ class VariableBuilder:
                 self.install_guards(
                     GuardBuilder.TYPE_MATCH,
                     recompile_hint=(
-                        f"Dynamo traced `{self.source.name}` as a NumPy "
-                        f"`{type(value).__name__}`. Passing a different "
+                        f"Dynamo traced `{strip_local_scope(self.source.name)}` as a NumPy "
+                        f"`{get_display_name_no_user_code(value)}`. Passing a different "
                         "type-info object changes how NumPy type metadata are read."
                     ),
                 )
@@ -1789,8 +1798,8 @@ class VariableBuilder:
                 install_guard(
                     dt_source.make_guard(GuardBuilder.ID_MATCH),
                     recompile_hint=(
-                        f"Dynamo traced the dtype of `{self.source.name}` as "
-                        f"`{value.dtype!r}`. A different dtype changes the "
+                        f"Dynamo traced the dtype of `{strip_local_scope(self.source.name)}` as "
+                        f"`{get_display_name_no_user_code(value.dtype)}`. A different dtype changes the "
                         "type metadata used by the compiled graph."
                     ),
                 )
@@ -1798,8 +1807,8 @@ class VariableBuilder:
                 self.install_guards(
                     GuardBuilder.ID_MATCH,
                     recompile_hint=(
-                        f"Dynamo traced `{self.source.name}` as the NumPy "
-                        f"type-info object `{type(value).__name__}`. Replacing "
+                        f"Dynamo traced `{strip_local_scope(self.source.name)}` as the NumPy "
+                        f"type-info object `{get_display_name_no_user_code(value)}`. Replacing "
                         "it changes the metadata and limits available to the "
                         "compiled graph."
                     ),
@@ -1810,8 +1819,8 @@ class VariableBuilder:
             self.install_guards(
                 GuardBuilder.CLOSURE_MATCH,
                 recompile_hint=(
-                    f"Dynamo traced `{self.source.name}` as the collective "
-                    f"function `{value!r}`. Replacing it changes the rewritten "
+                    f"Dynamo traced `{strip_local_scope(self.source.name)}` as the collective "
+                    f"function `{get_display_name_no_user_code(value)}`. Replacing it changes the rewritten "
                     "collective operation."
                 ),
             )
@@ -1824,8 +1833,8 @@ class VariableBuilder:
             self.install_guards(
                 GuardBuilder.CLASS_MATCH,
                 recompile_hint=(
-                    f"Dynamo traced `{self.source.name}` as the exact "
-                    f"autograd.Function class `{value.__name__}`. A different "
+                    f"Dynamo traced `{strip_local_scope(self.source.name)}` as the exact "
+                    f"autograd.Function class `{get_display_name_no_user_code(value)}`. A different "
                     "class changes forward/backward behavior."
                 ),
             )
@@ -1878,8 +1887,8 @@ class VariableBuilder:
                     GuardBuilder.CLOSURE_MATCH
                 ),
                 recompile_hint=(
-                    f"Dynamo traced `{self.source.name}` as the autograd "
-                    f"`apply` method `{value!r}`. Rebinding it to another "
+                    f"Dynamo traced `{strip_local_scope(self.source.name)}` as the autograd "
+                    f"`apply` method `{get_display_name_no_user_code(value)}`. Rebinding it to another "
                     "autograd function changes forward/backward behavior."
                 ),
             )
@@ -1922,8 +1931,8 @@ class VariableBuilder:
             self.install_guards(
                 GuardBuilder.FUNCTION_MATCH,
                 recompile_hint=(
-                    f"Dynamo traced `{self.source.name}` as the random method "
-                    f"`{value!r}`. Replacing it changes random-number "
+                    f"Dynamo traced `{strip_local_scope(self.source.name)}` as the random method "
+                    f"`{get_display_name_no_user_code(value)}`. Replacing it changes random-number "
                     "generation."
                 ),
             )
@@ -1932,8 +1941,8 @@ class VariableBuilder:
             self.install_guards(
                 GuardBuilder.ID_MATCH,
                 recompile_hint=(
-                    f"Dynamo traced `{self.source.name}` as the autograd engine "
-                    f"object `{value!r}`. A different engine object changes "
+                    f"Dynamo traced `{strip_local_scope(self.source.name)}` as the autograd engine "
+                    f"object `{get_display_name_no_user_code(value)}`. A different engine object changes "
                     "gradient execution."
                 ),
             )
@@ -1945,9 +1954,9 @@ class VariableBuilder:
             self.install_guards(
                 GuardBuilder.CLOSURE_MATCH,
                 recompile_hint=(
-                    f"Dynamo traced `{self.source.name}` as the "
+                    f"Dynamo traced `{strip_local_scope(self.source.name)}` as the "
                     "compiled-autograd callback "
-                    f"`{value!r}`. Replacing it changes when compiled-autograd "
+                    f"`{get_display_name_no_user_code(value)}`. Replacing it changes when compiled-autograd "
                     "callbacks run."
                 ),
             )
@@ -2067,8 +2076,8 @@ class VariableBuilder:
             self.install_guards(
                 GuardBuilder.ID_MATCH,
                 recompile_hint=(
-                    f"Dynamo traced `{self.source.name}` as the exact "
-                    f"`{value.__name__}` class. A different class changes set "
+                    f"Dynamo traced `{strip_local_scope(self.source.name)}` as the exact "
+                    f"`{get_display_name_no_user_code(value)}` class. A different class changes set "
                     "ordering and lookup behavior."
                 ),
             )
@@ -2080,8 +2089,8 @@ class VariableBuilder:
             self.install_guards(
                 GuardBuilder.CLASS_MATCH,
                 recompile_hint=(
-                    f"Dynamo traced `{self.source.name}` as the exact itertools "
-                    f"class `{value.__name__}`. A different class changes which "
+                    f"Dynamo traced `{strip_local_scope(self.source.name)}` as the exact itertools "
+                    f"class `{get_display_name_no_user_code(value)}`. A different class changes which "
                     "iterator protocol the compiled code uses."
                 ),
             )
@@ -2211,8 +2220,8 @@ class VariableBuilder:
             self.install_guards(
                 GuardBuilder.ID_MATCH,
                 recompile_hint=(
-                    f"Dynamo traced `{self.source.name}` as the Triton JIT "
-                    f"function `{value!r}`. A different kernel changes the "
+                    f"Dynamo traced `{strip_local_scope(self.source.name)}` as the Triton JIT "
+                    f"function `{get_display_name_no_user_code(value)}`. A different kernel changes the "
                     "compiled graph."
                 ),
             )
@@ -2230,7 +2239,7 @@ class VariableBuilder:
             self.install_guards(
                 GuardBuilder.FUNCTION_MATCH,
                 recompile_hint=(
-                    f"Dynamo traced `{self.source.name}` as `{value!r}`. "
+                    f"Dynamo traced `{strip_local_scope(self.source.name)}` as `{get_display_name_no_user_code(value)}`. "
                     "Replacing it changes how tensor descriptors are created."
                 ),
             )
@@ -2246,8 +2255,8 @@ class VariableBuilder:
                         GuardBuilder.FUNCTION_MATCH
                     ),
                     recompile_hint=(
-                        f"Dynamo traced `{self.source.name}` as the "
-                        f"tensor-descriptor method `{value!r}`. Replacing it "
+                        f"Dynamo traced `{strip_local_scope(self.source.name)}` as the "
+                        f"tensor-descriptor method `{get_display_name_no_user_code(value)}`. Replacing it "
                         "changes descriptor creation."
                     ),
                 )
@@ -2255,8 +2264,8 @@ class VariableBuilder:
                 install_guard(
                     owner_source.make_guard(GuardBuilder.ID_MATCH),
                     recompile_hint=(
-                        f"Dynamo traced the receiver of `{self.source.name}` as "
-                        f"`{value.__self__!r}`. Replacing the receiver changes "
+                        f"Dynamo traced the receiver of `{strip_local_scope(self.source.name)}` as "
+                        f"`{get_display_name_no_user_code(value.__self__)}`. Replacing the receiver changes "
                         "which object the method operates on."
                     ),
                 )
@@ -2269,8 +2278,8 @@ class VariableBuilder:
                 self.install_guards(
                     GuardBuilder.FUNCTION_MATCH,
                     recompile_hint=(
-                        f"Dynamo traced `{self.source.name}` as the descriptor "
-                        f"factory `{value!r}`. Replacing it changes descriptor "
+                        f"Dynamo traced `{strip_local_scope(self.source.name)}` as the descriptor "
+                        f"factory `{get_display_name_no_user_code(value)}`. Replacing it changes descriptor "
                         "creation."
                     ),
                 )
@@ -2307,8 +2316,8 @@ class VariableBuilder:
                 self.install_guards(
                     GuardBuilder.CLASS_MATCH,
                     recompile_hint=(
-                        f"Dynamo traced `{self.source.name}` as the "
-                        f"context-manager class `{value.__name__}`. A different "
+                        f"Dynamo traced `{strip_local_scope(self.source.name)}` as the "
+                        f"context-manager class `{get_display_name_no_user_code(value)}`. A different "
                         "class changes enter/exit behavior."
                     ),
                 )
@@ -2316,8 +2325,8 @@ class VariableBuilder:
                 self.install_guards(
                     GuardBuilder.CLOSURE_MATCH,
                     recompile_hint=(
-                        f"Dynamo traced `{self.source.name}` as the "
-                        f"context-manager function `{value.__name__}`. "
+                        f"Dynamo traced `{strip_local_scope(self.source.name)}` as the "
+                        f"context-manager function `{get_display_name_no_user_code(value)}`. "
                         "Replacing it changes enter/exit behavior."
                     ),
                 )
@@ -2328,8 +2337,8 @@ class VariableBuilder:
             self.install_guards(
                 GuardBuilder.TYPE_MATCH,
                 recompile_hint=(
-                    f"Dynamo traced `{self.source.name}` as a "
-                    f"`{type(value).__name__}`. Passing a different wrapper type "
+                    f"Dynamo traced `{strip_local_scope(self.source.name)}` as a "
+                    f"`{get_display_name_no_user_code(value)}`. Passing a different wrapper type "
                     "changes how the wrapped function is invoked."
                 ),
             )
@@ -2339,8 +2348,8 @@ class VariableBuilder:
             self.install_guards(
                 GuardBuilder.TYPE_MATCH,
                 recompile_hint=(
-                    f"Dynamo traced `{self.source.name}` as an `lru_cache`-"
-                    f"wrapped function of type `{type(value).__name__}`. A "
+                    f"Dynamo traced `{strip_local_scope(self.source.name)}` as an `lru_cache`-"
+                    f"wrapped function of type `{get_display_name_no_user_code(value)}`. A "
                     "different wrapper type changes how the function is called."
                 ),
             )
@@ -2354,8 +2363,8 @@ class VariableBuilder:
             self.install_guards(
                 GuardBuilder.TYPE_MATCH,
                 recompile_hint=(
-                    f"Dynamo traced `{self.source.name}` as a "
-                    f"`{type(value).__name__}`. Passing a different inline-"
+                    f"Dynamo traced `{strip_local_scope(self.source.name)}` as a "
+                    f"`{get_display_name_no_user_code(value)}`. Passing a different inline-"
                     "wrapper type changes how the wrapped function is invoked."
                 ),
             )
@@ -2374,7 +2383,7 @@ class VariableBuilder:
             self.install_guards(
                 GuardBuilder.ID_MATCH,
                 recompile_hint=(
-                    f"Dynamo traced `{self.source.name}` as "
+                    f"Dynamo traced `{strip_local_scope(self.source.name)}` as "
                     "`collections.namedtuple`. Replacing it changes how "
                     "namedtuples are constructed."
                 ),
@@ -2395,8 +2404,8 @@ class VariableBuilder:
             self.install_guards(
                 GuardBuilder.ID_MATCH,
                 recompile_hint=(
-                    f"Dynamo traced `{self.source.name}` as the bound builtin "
-                    f"method `{value!r}`. Replacing it or its receiver makes "
+                    f"Dynamo traced `{strip_local_scope(self.source.name)}` as the bound builtin "
+                    f"method `{get_display_name_no_user_code(value)}`. Replacing it or its receiver makes "
                     "the runtime call disagree with the operation Dynamo "
                     "traced, so the compiled graph would no longer match the "
                     "original traced code."
@@ -2416,8 +2425,8 @@ class VariableBuilder:
             install_guard(
                 source.make_guard(GuardBuilder.BUILTIN_MATCH),
                 recompile_hint=(
-                    f"Dynamo traced `{self.source.name}` as the non-Torch builtin "
-                    f"method descriptor `{value!r}`. Replacing it makes the "
+                    f"Dynamo traced `{strip_local_scope(self.source.name)}` as the non-Torch builtin "
+                    f"method descriptor `{get_display_name_no_user_code(value)}`. Replacing it makes the "
                     "runtime call use a different builtin method than the one "
                     "Dynamo traced."
                 ),
@@ -2429,7 +2438,7 @@ class VariableBuilder:
             self.install_guards(
                 GuardBuilder.ID_MATCH,
                 recompile_hint=(
-                    f"Dynamo traced `{self.source.name}` as `{value!r}`. "
+                    f"Dynamo traced `{strip_local_scope(self.source.name)}` as `{get_display_name_no_user_code(value)}`. "
                     "Replacing it makes the runtime call use a different float "
                     "conversion than the one Dynamo traced."
                 ),
@@ -2453,7 +2462,7 @@ class VariableBuilder:
             self.install_guards(
                 GuardBuilder.ID_MATCH,
                 recompile_hint=(
-                    f"Dynamo traced `{self.source.name}` as the exact "
+                    f"Dynamo traced `{strip_local_scope(self.source.name)}` as the exact "
                     "`random.Random` class. A different class makes the runtime "
                     "call use a different random-number implementation than the "
                     "one Dynamo traced."
@@ -2485,8 +2494,8 @@ class VariableBuilder:
                 self.install_guards(
                     GuardBuilder.MODULE_MATCH,
                     recompile_hint=(
-                        f"Dynamo traced `{self.source.name}` as the module "
-                        f"`{value.__name__}`. Replacing it with another module "
+                        f"Dynamo traced `{strip_local_scope(self.source.name)}` as the module "
+                        f"`{get_display_name_no_user_code(value)}`. Replacing it with another module "
                         "makes runtime attribute lookups resolve in a different "
                         "namespace than the one Dynamo traced."
                     ),
@@ -2495,8 +2504,8 @@ class VariableBuilder:
             self.install_guards(
                 GuardBuilder.MODULE_MATCH,
                 recompile_hint=(
-                    f"Dynamo traced `{self.source.name}` as the module "
-                    f"`{value.__name__}`. Replacing it with another module "
+                    f"Dynamo traced `{strip_local_scope(self.source.name)}` as the module "
+                    f"`{get_display_name_no_user_code(value)}`. Replacing it with another module "
                     "makes runtime attribute lookups resolve in a different "
                     "namespace than the one Dynamo traced."
                 ),
@@ -2537,8 +2546,8 @@ class VariableBuilder:
             install_guard(
                 source.make_guard(GuardBuilder.BUILTIN_MATCH),
                 recompile_hint=(
-                    f"Dynamo traced `{self.source.name}` as the classmethod "
-                    f"descriptor `{value!r}`. Replacing it makes the runtime "
+                    f"Dynamo traced `{strip_local_scope(self.source.name)}` as the classmethod "
+                    f"descriptor `{get_display_name_no_user_code(value)}`. Replacing it makes the runtime "
                     "call use a different classmethod than the one Dynamo traced."
                 ),
             )
@@ -2577,8 +2586,8 @@ class VariableBuilder:
                 self.install_guards(
                     GuardBuilder.TYPE_MATCH,
                     recompile_hint=(
-                        f"Dynamo traced `{self.source.name}` as a "
-                        f"`{type(value).__name__}`. Passing a different "
+                        f"Dynamo traced `{strip_local_scope(self.source.name)}` as a "
+                        f"`{get_display_name_no_user_code(value)}`. Passing a different "
                         "method-wrapper type makes the runtime call dispatch "
                         "through a different CPython slot than the one Dynamo "
                         "traced."
@@ -2590,7 +2599,7 @@ class VariableBuilder:
                     ),
                     recompile_hint=(
                         f"Dynamo traced the operation name of "
-                        f"`{self.source.name}` as `{value.__name__!r}`. Changing "
+                        f"`{strip_local_scope(self.source.name)}` as `{get_display_name_no_user_code(value)}`. Changing "
                         "the method name makes the runtime call dispatch to a "
                         "different operation than the one Dynamo traced."
                     ),
@@ -2598,8 +2607,8 @@ class VariableBuilder:
                 install_guard(
                     obj_source.make_guard(GuardBuilder.ID_MATCH),
                     recompile_hint=(
-                        f"Dynamo traced the receiver of `{self.source.name}` as "
-                        f"`{value.__self__!r}`. Replacing the receiver makes "
+                        f"Dynamo traced the receiver of `{strip_local_scope(self.source.name)}` as "
+                        f"`{get_display_name_no_user_code(value.__self__)}`. Replacing the receiver makes "
                         "the runtime call operate on a different object than "
                         "the one Dynamo traced."
                     ),
@@ -2626,7 +2635,7 @@ class VariableBuilder:
                 self.install_guards(
                     GuardBuilder.CLASS_MATCH,
                     recompile_hint=(
-                        f"Dynamo traced `{self.source.name}` as the exact "
+                        f"Dynamo traced `{strip_local_scope(self.source.name)}` as the exact "
                         "`torch.autograd._unsafe_preserve_version_counter` class. "
                         "A different class changes the version-counter context."
                     ),
@@ -2657,8 +2666,8 @@ class VariableBuilder:
                 self.install_guards(
                     GuardBuilder.CLASS_MATCH,
                     recompile_hint=(
-                        f"Dynamo traced `{self.source.name}` as the exact "
-                        f"user-defined class `{value.__name__}`. A different class "
+                        f"Dynamo traced `{strip_local_scope(self.source.name)}` as the exact "
+                        f"user-defined class `{get_display_name_no_user_code(value)}`. A different class "
                         "changes construction, methods, or metaclass behavior."
                     ),
                 )
@@ -2749,8 +2758,8 @@ class VariableBuilder:
                 self.install_guards(
                     GuardBuilder.CONSTANT_MATCH,
                     recompile_hint=(
-                        f"Dynamo baked the exact {type(value).__name__} "
-                        f"`{self.source.name}` into the graph. Changing its value "
+                        f"Dynamo baked the exact {get_display_name_no_user_code(value)} "
+                        f"`{strip_local_scope(self.source.name)}` into the graph. Changing its value "
                         "or identity would change opaque object behavior."
                     ),
                 )
@@ -2830,7 +2839,8 @@ class VariableBuilder:
             self.install_guards(
                 GuardBuilder.TYPE_MATCH,
                 recompile_hint=(
-                    f"Dynamo compiled this call for a `{type(value).__name__}`. Passing "
+                    f"Dynamo compiled this call for a "
+                    f"`{get_display_name_no_user_code(value)}`. Passing "
                     "a different mapping type would change lookup and mutation behavior."
                 ),
             )
@@ -2838,7 +2848,7 @@ class VariableBuilder:
                 GuardBuilder.SEQUENCE_LENGTH,
                 recompile_hint=(
                     f"Dynamo snapshotted the full mapping layout of "
-                    f"{self.source.name!r} with its key set. Adding or removing "
+                    f"{strip_local_scope(self.source.name)!r} with its key set. Adding or removing "
                     "a key changes that snapshot and forces a recompile, even when "
                     "this call only uses unrelated attributes."
                 ),
@@ -2888,14 +2898,16 @@ class VariableBuilder:
             self.install_guards(
                 GuardBuilder.TYPE_MATCH,
                 recompile_hint=(
-                    f"Dynamo compiled this call for a `{type(value).__name__}`. Passing "
+                    f"Dynamo compiled this call for "
+                    f"`{strip_local_scope(self.source.name)}` as a "
+                    f"`{get_display_name_no_user_code(value)}`. Passing "
                     "a different sequence type would change how items are indexed."
                 ),
             )
             self.install_guards(
                 GuardBuilder.SEQUENCE_LENGTH,
                 recompile_hint=(
-                    f"Dynamo unrolled {self.source.name!r} positionally and captured "
+                    f"Dynamo unrolled {strip_local_scope(self.source.name)!r} positionally and captured "
                     f"its positional layout. For tensor indexing, this length "
                     "is part of the result shape; otherwise the full-layout guard "
                     "may be overconservative. Changing the length forces a recompile."
@@ -2923,14 +2935,16 @@ class VariableBuilder:
             self.install_guards(
                 GuardBuilder.TYPE_MATCH,
                 recompile_hint=(
-                    f"Dynamo compiled this call for a `{type(value).__name__}`. Passing "
+                    f"Dynamo compiled this call for "
+                    f"`{strip_local_scope(self.source.name)}` as a "
+                    f"`{get_display_name_no_user_code(value)}`. Passing "
                     "a different sequence type would change how items are indexed."
                 ),
             )
             self.install_guards(
                 GuardBuilder.SEQUENCE_LENGTH,
                 recompile_hint=(
-                    f"Dynamo unrolled {self.source.name!r} positionally and captured "
+                    f"Dynamo unrolled {strip_local_scope(self.source.name)!r} positionally and captured "
                     f"its positional layout. For tensor indexing, this length "
                     "is part of the result shape; otherwise the full-layout guard "
                     "may be overconservative. Changing the length forces a recompile."
@@ -2959,14 +2973,16 @@ class VariableBuilder:
             self.install_guards(
                 GuardBuilder.TYPE_MATCH,
                 recompile_hint=(
-                    f"Dynamo compiled this call for a `{type(value).__name__}`. Passing "
+                    f"Dynamo compiled this call for "
+                    f"`{strip_local_scope(self.source.name)}` as a "
+                    f"`{get_display_name_no_user_code(value)}`. Passing "
                     "a different sequence type would change how items are indexed."
                 ),
             )
             self.install_guards(
                 GuardBuilder.SEQUENCE_LENGTH,
                 recompile_hint=(
-                    f"Dynamo unrolled {self.source.name!r} positionally and captured "
+                    f"Dynamo unrolled {strip_local_scope(self.source.name)!r} positionally and captured "
                     f"its positional layout. Changing the length forces a "
                     "recompile, even when the compiled code uses only part of the "
                     "deque."
@@ -2978,7 +2994,8 @@ class VariableBuilder:
             install_guard(
                 AttrSource(self.source, "maxlen").make_guard(GuardBuilder.EQUALS_MATCH),
                 recompile_hint=(
-                    f"Dynamo baked the maximum length of `{self.source.name}` into the "
+                    f"Dynamo baked the maximum length of "
+                    f"`{strip_local_scope(self.source.name)}` into the "
                     "compiled graph. A deque with a different `maxlen` would drop or "
                     "admit different elements."
                 ),
@@ -3005,14 +3022,16 @@ class VariableBuilder:
             self.install_guards(
                 GuardBuilder.TYPE_MATCH,
                 recompile_hint=(
-                    f"Dynamo compiled this call for a `{type(value).__name__}`. Passing "
+                    f"Dynamo compiled this call for "
+                    f"`{strip_local_scope(self.source.name)}` as a "
+                    f"`{get_display_name_no_user_code(value)}`. Passing "
                     "a different set type would change how items are ordered and looked up."
                 ),
             )
             self.install_guards(
                 GuardBuilder.SEQUENCE_LENGTH,
                 recompile_hint=(
-                    f"Dynamo snapshotted {self.source.name!r} as a set. "
+                    f"Dynamo snapshotted {strip_local_scope(self.source.name)!r} as a set. "
                     "Adding or removing any item changes that snapshot and "
                     "forces a recompile, even when the compiled code uses only part "
                     "of the set."
@@ -3043,7 +3062,9 @@ class VariableBuilder:
             self.install_guards(
                 GuardBuilder.TYPE_MATCH,
                 recompile_hint=(
-                    f"Dynamo compiled this call for a `{type(value).__name__}`. Passing "
+                    f"Dynamo compiled this call for "
+                    f"`{strip_local_scope(self.source.name)}` as a "
+                    f"`{get_display_name_no_user_code(value)}`. Passing "
                     "a different dataclass type would change which fields are read."
                 ),
             )
@@ -3063,7 +3084,8 @@ class VariableBuilder:
                     dict_source.make_guard(GuardBuilder.DICT_KEYS_MATCH),
                     recompile_hint=(
                         f"Dynamo captured the exact keys and their order in "
-                        f"`{self.source.name}`. Adding, removing, or reordering keys "
+                        f"`{strip_local_scope(self.source.name)}`. Adding, removing, or "
+                        "reordering keys "
                         "would change which values the compiled code reads."
                     ),
                 )
@@ -3135,8 +3157,8 @@ class VariableBuilder:
             self.install_guards(
                 GuardBuilder.CONSTANT_SUBCLASS_MATCH,
                 recompile_hint=(
-                    f"Dynamo specialized `{self.source.name}` as a constant-like "
-                    f"{type(value).__name__}. Its underlying primitive value is "
+                    f"Dynamo specialized `{strip_local_scope(self.source.name)}` as a constant-like "
+                    f"{get_display_name_no_user_code(value)}. Its underlying primitive value is "
                     "baked into the graph; a different value forces a recompile."
                 ),
             )
@@ -3162,7 +3184,7 @@ class VariableBuilder:
         self.install_guards(
             GuardBuilder.EQUALS_MATCH,
             recompile_hint=(
-                f"Dynamo captured the contents of bytearray `{self.source.name}`. "
+                f"Dynamo captured the contents of bytearray `{strip_local_scope(self.source.name)}`. "
                 "Mutating it or passing a bytearray with different contents "
                 "changes indexing and arithmetic."
             ),
@@ -3180,7 +3202,7 @@ class VariableBuilder:
             self.install_guards(
                 GuardBuilder.CONSTANT_MATCH,
                 recompile_hint=(
-                    f"Dynamo specialized the torch.Size `{self.source.name}` "
+                    f"Dynamo specialized the torch.Size `{strip_local_scope(self.source.name)}` "
                     "because `torch._dynamo.config.specialize_int=True`. A different "
                     "size changes shape metadata and forces a recompile. Setting "
                     "`torch._dynamo.config.specialize_int=False` removes this "
@@ -3196,7 +3218,7 @@ class VariableBuilder:
         self.install_guards(
             GuardBuilder.SEQUENCE_LENGTH,
             recompile_hint=(
-                f"Dynamo unrolled {self.source.name!r} positionally and captured its "
+                f"Dynamo unrolled {strip_local_scope(self.source.name)!r} positionally and captured its "
                 f"positional layout. For list/tuple tensor indexing, this "
                 "length is part of the result shape; for other uses, the "
                 "full-layout guard may be overconservative. Changing the length "
@@ -3215,7 +3237,7 @@ class VariableBuilder:
             self.install_guards(
                 GuardBuilder.CONSTANT_MATCH,
                 recompile_hint=(
-                    f"Dynamo specialized the nn.Module tuple `{self.source.name}`. "
+                    f"Dynamo specialized the nn.Module tuple `{strip_local_scope(self.source.name)}`. "
                     "Changing any item changes module "
                     "configuration and forces a recompile."
                 ),
@@ -3335,7 +3357,8 @@ class VariableBuilder:
             install_guard(
                 AttrSource(self.source, "maxlen").make_guard(GuardBuilder.EQUALS_MATCH),
                 recompile_hint=(
-                    f"Dynamo baked the maximum length of `{self.source.name}` into the "
+                    f"Dynamo baked the maximum length of "
+                    f"`{strip_local_scope(self.source.name)}` into the "
                     "compiled graph. A deque with a different `maxlen` would drop or "
                     "admit different elements."
                 ),
@@ -3369,7 +3392,8 @@ class VariableBuilder:
         self.install_guards(
             GuardBuilder.LIST_REVERSEITERATOR_LEN,
             recompile_hint=(
-                f"Dynamo captured how many items `{self.source.name}` had left. Calling "
+                f"Dynamo captured how many items "
+                f"`{strip_local_scope(self.source.name)}` had left. Calling "
                 "`next()` or passing an iterator with a different remaining count would "
                 "change which items the compiled code sees."
             ),
@@ -3389,7 +3413,8 @@ class VariableBuilder:
         self.install_guards(
             GuardBuilder.RANGE_ITERATOR_MATCH,
             recompile_hint=(
-                f"Dynamo captured the exact `{self.source.name}` range iterator. A "
+                f"Dynamo captured the exact "
+                f"`{strip_local_scope(self.source.name)}` range iterator. A "
                 "different range would produce different items."
             ),
         )
@@ -3412,7 +3437,8 @@ class VariableBuilder:
         self.install_guards(
             GuardBuilder.COUNT_ITERATOR_MATCH,
             recompile_hint=(
-                f"Dynamo captured the starting value and step of `{self.source.name}`. "
+                f"Dynamo captured the starting value and step of "
+                f"`{strip_local_scope(self.source.name)}`. "
                 "A different count iterator would produce different values."
             ),
         )
@@ -3433,8 +3459,8 @@ class VariableBuilder:
         self.install_guards(
             GuardBuilder.TYPE_MATCH,
             recompile_hint=(
-                f"Dynamo traced {self.source.name!r} as a "
-                f"{type(value).__name__!r}. Replacing it with a different type forces "
+                f"Dynamo traced {strip_local_scope(self.source.name)!r} as a "
+                f"{get_display_name_no_user_code(value)!r}. Replacing it with a different type forces "
                 "a recompile."
             ),
         )
@@ -3652,7 +3678,7 @@ class VariableBuilder:
                     self.install_guards(
                         GuardBuilder.CONSTANT_MATCH,
                         recompile_hint=(
-                            f"Dynamo specialized the integer `{self.source.name}` "
+                            f"Dynamo specialized the integer `{strip_local_scope(self.source.name)}` "
                             f"to `{value!r}` because no dynamic shape was declared "
                             "for it. Changing the value changes the traced "
                             "computation. Declare varying integer inputs with an "
@@ -3672,7 +3698,7 @@ class VariableBuilder:
                     self.install_guards(
                         GuardBuilder.CONSTANT_MATCH,
                         recompile_hint=(
-                            f"Dynamo specialized the integer `{self.source.name}` "
+                            f"Dynamo specialized the integer `{strip_local_scope(self.source.name)}` "
                             f"to the static value `{value!r}` declared by the "
                             "shape spec. Passing a different value violates that "
                             "spec and raises an error when Dynamo retraces. Use "
@@ -3699,7 +3725,7 @@ class VariableBuilder:
                 self.install_guards(
                     GuardBuilder.CONSTANT_MATCH,
                     recompile_hint=(
-                        f"Dynamo specialized the integer `{self.source.name}` to "
+                        f"Dynamo specialized the integer `{strip_local_scope(self.source.name)}` to "
                         f"`{value!r}` because this source is marked static. "
                         "Changing it changes the traced computation. Remove "
                         "the matching `torch.compiler.config.static_sources` "
@@ -3744,7 +3770,7 @@ class VariableBuilder:
                         # for recompilation later.
                         recompile_hint = (
                             f"Dynamo specialized the nn.Module integer "
-                            f"`{self.source.name}` to `{value!r}` as module "
+                            f"`{strip_local_scope(self.source.name)}` to `{value!r}` as module "
                             "configuration. Changing it invalidates the traced "
                             "computation. Setting "
                             "`torch._dynamo.config.allow_unspec_int_on_nn_module=True` "
@@ -3785,7 +3811,7 @@ class VariableBuilder:
             self.install_guards(
                 GuardBuilder.CONSTANT_MATCH,
                 recompile_hint=(
-                    f"Dynamo baked the exact value from `{self.source.name}` "
+                    f"Dynamo baked the exact value from `{strip_local_scope(self.source.name)}` "
                     "into the graph. Changing any part of "
                     "it changes the traced computation."
                 ),
@@ -3833,7 +3859,7 @@ class VariableBuilder:
                 return wrap_fn(value)
             if type(value) is int:
                 recompile_hint = (
-                    f"Dynamo specialized the integer `{self.source.name}` to "
+                    f"Dynamo specialized the integer `{strip_local_scope(self.source.name)}` to "
                     f"`{value!r}` because `torch._dynamo.config.specialize_int=True`. "
                     "Changing it forces a recompile. Mark this source with "
                     "`torch.compiler.config.dynamic_sources` or "
@@ -3845,7 +3871,7 @@ class VariableBuilder:
                 )
             elif type(value) is float:
                 recompile_hint = (
-                    f"Dynamo specialized the float `{self.source.name}` to "
+                    f"Dynamo specialized the float `{strip_local_scope(self.source.name)}` to "
                     f"`{value!r}` because `torch._dynamo.config.specialize_float=True`. "
                     "Changing it forces a recompile. Set "
                     "`torch._dynamo.config.specialize_float=False` and use "
@@ -3859,7 +3885,7 @@ class VariableBuilder:
                 )
             else:
                 recompile_hint = (
-                    f"Dynamo specialized the constant `{self.source.name}`. "
+                    f"Dynamo specialized the constant `{strip_local_scope(self.source.name)}`. "
                     "A different value changes the traced computation."
                 )
             self.install_guards(
@@ -4403,7 +4429,7 @@ class VariableBuilder:
                 self.install_guards(
                     GuardBuilder.CONSTANT_MATCH,
                     recompile_hint=(
-                        f"Dynamo specialized the integer `{self.source.name}` to "
+                        f"Dynamo specialized the integer `{strip_local_scope(self.source.name)}` to "
                         f"`{value!r}` because unmarked integers are static by "
                         "default. Use `torch.compile(dynamic=True)`, mark this "
                         "source with `torch.compiler.config.dynamic_sources` or "
@@ -4456,7 +4482,7 @@ class VariableBuilder:
         install_guard(
             self.get_source().make_guard(GuardBuilder.TYPE_MATCH),
             recompile_hint=(
-                f"Dynamo wrapped `{self.source.name}` as a symbolic integer and "
+                f"Dynamo wrapped `{strip_local_scope(self.source.name)}` as a symbolic integer and "
                 "guards that it remains an int. Changing the Python type changes "
                 "graph construction and forces a recompile; changing only the "
                 "integer value does not fail this guard. If tensor semantics are "
@@ -4532,7 +4558,7 @@ class VariableBuilder:
             self.install_guards(
                 GuardBuilder.CONSTANT_MATCH,
                 recompile_hint=(
-                    f"Dynamo specialized the float `{self.source.name}` to "
+                    f"Dynamo specialized the float `{strip_local_scope(self.source.name)}` to "
                     f"`{value!r}` because it is static on this path "
                     "(float specialization, NaN/Infinity, cudagraphs, or "
                     "static-by-default). Set "
@@ -4568,7 +4594,7 @@ class VariableBuilder:
             self.install_guards(
                 GuardBuilder.CONSTANT_MATCH,
                 recompile_hint=(
-                    f"Dynamo specialized the float `{self.source.name}` to "
+                    f"Dynamo specialized the float `{strip_local_scope(self.source.name)}` to "
                     f"`{value!r}` because torch.func grad tracking tensorifies "
                     "the value. There is no dynamic-shape setting for this path; "
                     "keep the value stable or move the computation out of the "
@@ -4586,7 +4612,7 @@ class VariableBuilder:
         install_guard(
             self.get_source().make_guard(GuardBuilder.TYPE_MATCH),
             recompile_hint=(
-                f"Dynamo wrapped `{self.source.name}` as a symbolic float and "
+                f"Dynamo wrapped `{strip_local_scope(self.source.name)}` as a symbolic float and "
                 "guards that it remains a float. Changing only the value does "
                 "not fail this guard; changing the Python type changes graph "
                 "construction and forces a recompile. If tensor semantics are "
