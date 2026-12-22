@@ -15,6 +15,7 @@ import gzip
 import json
 import os
 import socket
+import ssl
 import warnings
 from contextlib import redirect_stdout
 from dataclasses import replace
@@ -28,9 +29,13 @@ from unittest import main, mock, TestCase
 from urllib.error import HTTPError, URLError
 
 from github_utils import (
+    gh_close_pr,
     gh_fetch_url,
     gh_graphql,
-    GH_UNAUTHORIZED_RETRY_DELAYS_SECONDS,
+    gh_merge_pr,
+    gh_post_pr_comment,
+    GH_RETRY_DELAYS_SECONDS,
+    gh_update_pr_state,
     GHGraphQLError,
     GitHubComment,
 )
@@ -42,6 +47,7 @@ from greenlight_guard import (
     GuardVerdict,
 )
 from greenlight_identity import normalize_login
+from label_utils import gh_add_labels, gh_remove_label
 from mergebot_status import (
     MERGE_FAILURE,
     MERGE_SUCCESS,
@@ -466,8 +472,11 @@ class TestFailureComment(TestCase):
     )
 
     def graphql_error(self) -> GHGraphQLError:
-        with mock.patch(
-            "github_utils.gh_fetch_url", return_value={"errors": self.errors}
+        with (
+            mock.patch(
+                "github_utils.gh_fetch_url", return_value={"errors": self.errors}
+            ),
+            mock.patch("github_utils.time.sleep"),
         ):
             try:
                 gh_graphql(self.query, number=200980, cursor="Y3Vyc29y")
@@ -5602,64 +5611,176 @@ class TestFetchUrlTimeout(TestCase):
         self.assertEqual(mock_urlopen.call_args.kwargs, {})
 
 
-def _unauthorized(url: str) -> HTTPError:
-    return HTTPError(url, 401, "Unauthorized", {}, None)  # type: ignore[arg-type]
+GITHUB_URL = "https://api.github.com/repos/pytorch/pytorch"  # @lint-ignore
 
 
+def _http_error(code: int, url: str = GITHUB_URL) -> HTTPError:
+    return HTTPError(url, code, "error", {}, None)  # type: ignore[arg-type]
+
+
+def _server_errors() -> list[Exception]:
+    return [
+        *(_http_error(code) for code in (500, 502, 503, 504)),
+        RemoteDisconnected("Remote end closed connection without response"),
+        URLError(ssl.SSLEOFError("EOF occurred in violation of protocol")),
+    ]
+
+
+@mock.patch("builtins.print")
 @mock.patch("github_utils.time.sleep")
 @mock.patch("github_utils.urlopen")
 @mock.patch.dict(os.environ, {"GITHUB_TOKEN": "token"})
-class TestFetchUrlUnauthorizedRetry(TestCase):
-    url = "https://api.github.com/graphql"  # @lint-ignore
-
-    def _fetch(self, url: str) -> Any:
-        with mock.patch("builtins.print"):
-            return gh_fetch_url(url, reader=lambda conn: "ok")
-
-    def test_retries_a_401_from_github(
-        self, mock_urlopen: Any, mock_sleep: Any
+class TestFetchUrlRetry(TestCase):
+    def _check(
+        self,
+        mock_urlopen: Any,
+        mock_sleep: Any,
+        err: Exception,
+        request: Callable[[], Any],
+        *,
+        retried: bool,
     ) -> None:
-        mock_urlopen.side_effect = [_unauthorized(self.url), mock.MagicMock()]
-        self.assertEqual(self._fetch(self.url), "ok")
-        self.assertEqual(mock_urlopen.call_count, 2)
-        mock_sleep.assert_called_once_with(GH_UNAUTHORIZED_RETRY_DELAYS_SECONDS[0])
+        """Fail `request` with `err` once, then on every attempt."""
+        mock_urlopen.reset_mock()
+        mock_sleep.reset_mock()
+        response = mock.MagicMock()
+        response.__enter__.return_value.read.return_value = b'{"sha": "abc"}'
+        mock_urlopen.side_effect = [err, response]
+        if retried:
+            request()
+            self.assertEqual(mock_urlopen.call_count, 2)
+            mock_sleep.assert_called_once_with(GH_RETRY_DELAYS_SECONDS[0])
 
-    def test_gives_up_after_the_last_retry(
-        self, mock_urlopen: Any, mock_sleep: Any
+        mock_urlopen.reset_mock()
+        mock_sleep.reset_mock()
+        mock_urlopen.side_effect = err
+        with self.assertRaises(type(err)):
+            request()
+        delays = list(GH_RETRY_DELAYS_SECONDS) if retried else []
+        self.assertEqual([c.args[0] for c in mock_sleep.call_args_list], delays)
+        self.assertEqual(mock_urlopen.call_count, len(delays) + 1)
+
+    def test_requests_safe_to_repeat_retry_every_transient_error(
+        self, mock_urlopen: Any, mock_sleep: Any, _: Any
     ) -> None:
-        mock_urlopen.side_effect = _unauthorized(self.url)
-        with self.assertRaises(HTTPError):
-            self._fetch(self.url)
-        self.assertEqual(
-            mock_urlopen.call_count, len(GH_UNAUTHORIZED_RETRY_DELAYS_SECONDS) + 1
-        )
-        self.assertEqual(
-            [c.args[0] for c in mock_sleep.call_args_list],
-            list(GH_UNAUTHORIZED_RETRY_DELAYS_SECONDS),
-        )
+        requests: dict[str, Callable[[], Any]] = {
+            "GET": lambda: gh_fetch_url(GITHUB_URL),
+            "DELETE": lambda: gh_remove_label("o", "r", 1, "label", False),
+            "query": lambda: gh_graphql("query { viewer { login } }"),
+            "label": lambda: gh_add_labels("o", "r", 1, ["label"], False),
+            "comment": lambda: gh_post_pr_comment("o", "r", 1, "hi"),
+            "close": lambda: gh_close_pr("o", "r", 1),
+            "reopen": lambda: gh_update_pr_state("o", "r", 1),
+        }
+        for name, request in requests.items():
+            for err in [_http_error(401), *_server_errors()]:
+                with self.subTest(request=name, err=err):
+                    self._check(mock_urlopen, mock_sleep, err, request, retried=True)
+
+    def test_other_writes_retry_only_a_401(
+        self, mock_urlopen: Any, mock_sleep: Any, _: Any
+    ) -> None:
+        requests: dict[str, Callable[[], Any]] = {
+            "merge": lambda: gh_merge_pr("o", "r", 1),
+            "POST": lambda: gh_fetch_url(GITHUB_URL, method="POST", data={"a": "b"}),
+        }
+        for name, request in requests.items():
+            for err in [_http_error(401), *_server_errors()]:
+                with self.subTest(request=name, err=err):
+                    self._check(
+                        mock_urlopen,
+                        mock_sleep,
+                        err,
+                        request,
+                        retried=isinstance(err, HTTPError) and err.code == 401,
+                    )
 
     def test_other_errors_are_not_retried(
-        self, mock_urlopen: Any, mock_sleep: Any
+        self, mock_urlopen: Any, mock_sleep: Any, _: Any
     ) -> None:
-        mock_urlopen.side_effect = HTTPError(self.url, 403, "Forbidden", {}, None)  # type: ignore[arg-type]
-        with self.assertRaises(HTTPError):
-            self._fetch(self.url)
-        self.assertEqual(mock_urlopen.call_count, 1)
-        mock_sleep.assert_not_called()
+        for code in (400, 403, 404, 409, 422, 429):
+            with self.subTest(code=code):
+                self._check(
+                    mock_urlopen,
+                    mock_sleep,
+                    _http_error(code),
+                    lambda: gh_fetch_url(GITHUB_URL),
+                    retried=False,
+                )
 
-    def test_no_retry_without_a_github_token(
-        self, mock_urlopen: Any, mock_sleep: Any
+    def test_a_401_without_a_token_is_not_retried(
+        self, mock_urlopen: Any, mock_sleep: Any, _: Any
     ) -> None:
-        # Without our token, or for a URL outside the GitHub API that never
-        # gets it (e.g. Dr.CI on HUD), a 401 is real and retrying cannot help.
+        with mock.patch.dict(os.environ, clear=True):
+            for err in [_http_error(401), *_server_errors()]:
+                with self.subTest(err=err):
+                    self._check(
+                        mock_urlopen,
+                        mock_sleep,
+                        err,
+                        lambda: gh_fetch_url(GITHUB_URL),
+                        retried=not (isinstance(err, HTTPError) and err.code == 401),
+                    )
+
+    def test_other_hosts_are_not_retried(
+        self, mock_urlopen: Any, mock_sleep: Any, _: Any
+    ) -> None:
+        # Their callers, e.g. the one for Dr.CI on HUD, have their own retries
         hud_url = "https://hud.pytorch.org/api/drci/drci"  # @lint-ignore
-        for url, env in ((self.url, {}), (hud_url, {"GITHUB_TOKEN": "token"})):
-            mock_urlopen.reset_mock()
-            mock_urlopen.side_effect = _unauthorized(url)
-            with mock.patch.dict(os.environ, env, clear=True):
-                with self.assertRaises(HTTPError):
-                    self._fetch(url)
-            self.assertEqual(mock_urlopen.call_count, 1)
+        for err in [_http_error(401, hud_url), *_server_errors()]:
+            with self.subTest(err=err):
+                self._check(
+                    mock_urlopen,
+                    mock_sleep,
+                    err,
+                    lambda: gh_fetch_url(hud_url),
+                    retried=False,
+                )
+
+
+@mock.patch("builtins.print")
+@mock.patch("github_utils.time.sleep")
+@mock.patch("github_utils.gh_fetch_url")
+class TestGraphQLRetry(TestCase):
+    transient = {
+        "message": "Something went wrong while executing your query on "
+        "2026-12-10T16:00:23Z. Please include `6C52:3971D6` when reporting this issue."
+    }
+    forbidden = {"type": "FORBIDDEN", "message": "Resource not accessible"}
+
+    def test_retries_a_query_github_gave_up_on(
+        self, mock_fetch: Any, mock_sleep: Any, _: Any
+    ) -> None:
+        for errors in ([self.transient], [self.forbidden, self.transient]):
+            with self.subTest(errors=errors):
+                mock_fetch.reset_mock()
+                mock_sleep.reset_mock()
+                mock_fetch.side_effect = [{"errors": errors}, {"data": {}}]
+                self.assertEqual(gh_graphql("query"), {"data": {}})
+                mock_sleep.assert_called_once_with(GH_RETRY_DELAYS_SECONDS[0])
+
+    def test_raises_the_error_after_the_last_retry(
+        self, mock_fetch: Any, mock_sleep: Any, _: Any
+    ) -> None:
+        mock_fetch.return_value = {"errors": [self.transient]}
+        with self.assertRaisesRegex(GHGraphQLError, "Something went wrong"):
+            gh_graphql("query")
+        self.assertEqual(
+            [c.args[0] for c in mock_sleep.call_args_list],
+            list(GH_RETRY_DELAYS_SECONDS),
+        )
+        self.assertEqual(mock_fetch.call_count, len(GH_RETRY_DELAYS_SECONDS) + 1)
+
+    def test_other_graphql_errors_are_not_retried(
+        self, mock_fetch: Any, mock_sleep: Any, _: Any
+    ) -> None:
+        for errors in ([self.forbidden], [], None, ["text"], {"message": "x"}):
+            with self.subTest(errors=errors):
+                mock_fetch.reset_mock()
+                mock_fetch.return_value = {"errors": errors}
+                with self.assertRaises(GHGraphQLError):
+                    gh_graphql("query")
+                self.assertEqual(mock_fetch.call_count, 1)
         mock_sleep.assert_not_called()
 
 

@@ -8,7 +8,7 @@ import time
 import warnings
 from dataclasses import dataclass
 from typing import Any, cast, TYPE_CHECKING
-from urllib.error import HTTPError
+from urllib.error import HTTPError, URLError
 from urllib.parse import quote
 from urllib.request import Request, urlopen
 
@@ -18,11 +18,10 @@ if TYPE_CHECKING:
 
 
 GITHUB_API_URL = "https://api.github.com"
-# GitHub now and then answers 401 to one request made with a valid token, while
-# the same token keeps working for other requests. Retry those a few times, but
-# no more, so a token that is really revoked still fails quickly. A 401 means
-# GitHub did not act on the request, so retrying a POST or PATCH is safe too.
-GH_UNAUTHORIZED_RETRY_DELAYS_SECONDS = (5, 15)
+# Waits before retrying a request that failed on GitHub's side. These failures
+# usually clear within seconds, and a token that is really revoked still fails
+# quickly.
+GH_RETRY_DELAYS_SECONDS = (5, 15)
 
 
 @dataclass
@@ -37,6 +36,15 @@ class GitHubComment:
     url: str
 
 
+def _is_transient(err: OSError, *, has_token: bool, retry_server_errors: bool) -> bool:
+    if isinstance(err, HTTPError) and err.code < 500:
+        # GitHub now and then answers 401 to a valid token. It did not act on
+        # the request, so any request can be sent again.
+        return err.code == 401 and has_token
+    # A 5xx or a dropped connection: GitHub may have acted on the request.
+    return retry_server_errors
+
+
 def gh_fetch_url_and_headers(
     url: str,
     *,
@@ -45,14 +53,24 @@ def gh_fetch_url_and_headers(
     method: str | None = None,
     reader: Callable[[Any], Any] = lambda x: x.read(),
     timeout: float | None = None,
+    retry_server_errors: bool | None = None,
 ) -> tuple[Any, Any]:
+    """Fetch a URL, retrying GitHub API calls that fail on GitHub's side.
+
+    After a 5xx or a dropped connection GitHub may already have done what was
+    asked, so by default only requests without a body are retried then. Pass
+    `retry_server_errors=True` for one with a body that is safe to send twice.
+    """
     if headers is None:
         headers = {}
+    if retry_server_errors is None:
+        retry_server_errors = data is None
     token = os.environ.get("GITHUB_TOKEN")
     retry_delays: list[float] = []
-    if token is not None and url.startswith(f"{GITHUB_API_URL}/"):
-        headers["Authorization"] = f"token {token}"
-        retry_delays = list(GH_UNAUTHORIZED_RETRY_DELAYS_SECONDS)
+    if url.startswith(f"{GITHUB_API_URL}/"):
+        retry_delays = list(GH_RETRY_DELAYS_SECONDS)
+        if token is not None:
+            headers["Authorization"] = f"token {token}"
 
     data_ = None
     if data is not None:
@@ -65,14 +83,19 @@ def gh_fetch_url_and_headers(
             kwargs = {} if timeout is None else {"timeout": timeout}
             with urlopen(request, **kwargs) as conn:
                 return conn.headers, reader(conn)
-        except HTTPError as err:
-            if err.code == 401 and retry_delays:
+        except (URLError, ConnectionError) as err:  # HTTPError is a URLError
+            if retry_delays and _is_transient(
+                err,
+                has_token=token is not None,
+                retry_server_errors=retry_server_errors,
+            ):
                 delay = retry_delays.pop(0)
                 print(f"Error fetching {url} {err}, retrying in {delay} seconds")
                 time.sleep(delay)
                 continue
             if (
-                err.code == 403
+                isinstance(err, HTTPError)
+                and err.code == 403
                 and all(
                     key in err.headers
                     for key in ["X-RateLimit-Limit", "X-RateLimit-Remaining"]
@@ -100,9 +123,16 @@ def gh_fetch_url(
     method: str | None = None,
     reader: Callable[[Any], Any] = json.load,
     timeout: float | None = None,
+    retry_server_errors: bool | None = None,
 ) -> Any:
     return gh_fetch_url_and_headers(
-        url, headers=headers, data=data, reader=reader, method=method, timeout=timeout
+        url,
+        headers=headers,
+        data=data,
+        reader=reader,
+        method=method,
+        timeout=timeout,
+        retry_server_errors=retry_server_errors,
     )[1]
 
 
@@ -196,12 +226,33 @@ class GHGraphQLError(RuntimeError):
         return "\n\n".join(parts)
 
 
-def gh_graphql(query: str, **kwargs: Any) -> dict[str, Any]:
-    rc = gh_fetch_url(
-        "https://api.github.com/graphql",  # @lint-ignore
-        data={"query": query, "variables": kwargs},
-        reader=json.load,
+def _has_transient_graphql_error(rc: dict[str, Any]) -> bool:
+    """Whether GitHub gave up on the query, which it reports in a 200 response with
+    no error type. Errors about the query itself or its permissions don't clear."""
+    return any(
+        isinstance(err, dict)
+        and str(err.get("message")).startswith("Something went wrong while executing")
+        for err in rc.get("errors") or []
     )
+
+
+def gh_graphql(query: str, **kwargs: Any) -> dict[str, Any]:
+    """Run a GraphQL query, not a mutation: a failed request is sent again."""
+    retry_delays = list(GH_RETRY_DELAYS_SECONDS)
+    while True:
+        rc = gh_fetch_url(
+            "https://api.github.com/graphql",  # @lint-ignore
+            data={"query": query, "variables": kwargs},
+            reader=json.load,
+            retry_server_errors=True,
+        )
+        if not retry_delays or not _has_transient_graphql_error(rc):
+            break
+        delay = retry_delays.pop(0)
+        print(
+            f"GitHub GraphQL query failed: {rc['errors']}, retrying in {delay} seconds"
+        )
+        time.sleep(delay)
     if "errors" in rc:
         errors = rc["errors"]
         if not isinstance(errors, list):
@@ -231,7 +282,17 @@ def _gh_post_comment(
     if dry_run:
         print(comment)
         return []
-    return gh_fetch_json_list(url, data={"body": comment})
+    # Sending it again can post the comment twice, which is better than failing the
+    # merge or leaving its outcome unreported.
+    return cast(
+        list[dict[str, Any]],
+        gh_fetch_url(
+            url,
+            headers={"Accept": "application/vnd.github.v3+json"},
+            data={"body": comment},
+            retry_server_errors=True,
+        ),
+    )
 
 
 def gh_post_pr_comment(
@@ -259,7 +320,9 @@ def gh_close_pr(org: str, repo: str, pr_num: int, dry_run: bool = False) -> None
     if dry_run:
         print(f"Dry run closing PR {pr_num}")
     else:
-        gh_fetch_url(url, method="PATCH", data={"state": "closed"})
+        gh_fetch_url(
+            url, method="PATCH", data={"state": "closed"}, retry_server_errors=True
+        )
 
 
 def gh_merge_pr(
@@ -286,6 +349,8 @@ def gh_merge_pr(
         print(f"[dry_run] Merging PR {pr_num} via GitHub API with {data}")
         return ""
     headers = {"Accept": "application/vnd.github.v3+json"}
+    # Not retried on a 5xx: if GitHub did merge the PR, a second attempt is refused
+    # and would report a landed PR as failed.
     resp = gh_fetch_url(url, headers=headers, data=data, method="PUT", reader=json.load)
     return cast(str, resp["sha"])
 
@@ -321,7 +386,9 @@ def gh_fetch_merge_base(org: str, repo: str, base: str, head: str) -> str:
 def gh_update_pr_state(org: str, repo: str, pr_num: int, state: str = "open") -> None:
     url = f"{GITHUB_API_URL}/repos/{org}/{repo}/pulls/{pr_num}"
     try:
-        gh_fetch_url(url, method="PATCH", data={"state": state})
+        gh_fetch_url(
+            url, method="PATCH", data={"state": state}, retry_server_errors=True
+        )
     except HTTPError as err:
         # When trying to open the pull request, error 422 means that the branch
         # has been deleted and the API couldn't re-open it
