@@ -8,6 +8,8 @@
 #include <c10/core/impl/LocalDispatchKeySet.h>
 #include <c10/util/intrusive_ptr.h>
 
+#include <array>
+
 namespace at::autocast {
 
 TORCH_API bool is_autocast_enabled(at::DeviceType device_type);
@@ -21,6 +23,13 @@ TORCH_API int increment_nesting();
 TORCH_API int decrement_nesting();
 TORCH_API bool is_autocast_cache_enabled();
 TORCH_API void set_autocast_cache_enabled(bool enabled);
+
+namespace detail {
+// ThreadLocalState saves and restores these dtypes for each backward node.
+using AutocastDtypes = std::array<ScalarType, COMPILE_TIME_MAX_DEVICE_TYPES>;
+AutocastDtypes get_autocast_dtypes();
+void set_autocast_dtypes(const AutocastDtypes& dtypes);
+} // namespace detail
 
 // deprecated CUDA-specific autocast APIs
 C10_DEPRECATED_MESSAGE(
