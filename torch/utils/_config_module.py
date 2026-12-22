@@ -1359,6 +1359,10 @@ class ConfigModule(ModuleType):
 
         """
         config = self._config
+        # A function compiled with torch.compile(dynamic=...) applies and reverts
+        # its patch on every call, and looking these up is much of the cost.
+        hash_dirty_var = self._hash_dirty_var
+        mark_get_dict_dirty = self._mark_get_dict_dirty
 
         def change() -> Callable[[], None]:
             prior = {k: config[k].user_override.get() for k in changes}
@@ -1366,14 +1370,14 @@ class ConfigModule(ModuleType):
                 if k == "_custom_ops_profile":
                     self._enable_cpp_fake_custom_op_profiles(v)
                 config[k].user_override.set(v)
-                self._hash_dirty_var.set(True)
-                self._mark_get_dict_dirty(k)
+                hash_dirty_var.set(True)
+                mark_get_dict_dirty(k)
 
             def revert() -> None:
                 for k, v in prior.items():
                     config[k].user_override.set(v)
-                    self._hash_dirty_var.set(True)
-                    self._mark_get_dict_dirty(k)
+                    hash_dirty_var.set(True)
+                    mark_get_dict_dirty(k)
 
             return revert
 
