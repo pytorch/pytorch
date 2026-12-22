@@ -119,6 +119,7 @@
   "ciflow/torchao",
   "ciflow/torchbench",
   "ciflow/torchtitan",
+  "ciflow/torchtitan-rocm",
   "ciflow/triton_binaries",
   "ciflow/trunk",
   "ciflow/tsan",

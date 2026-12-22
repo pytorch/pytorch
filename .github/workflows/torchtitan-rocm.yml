@@ -10,7 +10,8 @@ on:
       - main
       - release/*
     tags:
-      # Same ciflow as CUDA torchtitan.yml — applying ciflow/torchtitan runs both.
+      # ROCm only. The ciflow/torchtitan-rocm label pushes this tag.
+      # ciflow/torchtitan stays on the CUDA workflow.
       - ciflow/torchtitan-rocm/*
   workflow_dispatch:
 
