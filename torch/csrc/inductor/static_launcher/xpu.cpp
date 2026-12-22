@@ -15,7 +15,6 @@
 #include <limits>
 #include <memory>
 #include <optional>
-#include <type_traits>
 
 #include <torch/csrc/utils/pythoncapi_compat.h>
 
@@ -23,30 +22,27 @@
 #include <ATen/xpu/XPUContext.h>
 #include <ATen/xpu/level_zero_stub/ATenLevelZero.h>
 #include <c10/core/DeviceGuard.h>
-#include <c10/util/env.h>
 #include <c10/xpu/XPUFunctions.h>
 #include <c10/xpu/XPUStream.h>
 #include <torch/csrc/autograd/python_variable.h>
 #include <torch/csrc/inductor/static_launcher/common.h>
 #include <torch/csrc/inductor/static_launcher/xpu.h>
+#include <torch/csrc/inductor/sycl_runtime_wrappers.h>
 #include <cstdint>
-#include <cstdio>
 #include <cstring>
 
 #include <level_zero/ze_api.h>
 #include <sycl/sycl.hpp>
 #include <torch/csrc/utils/python_numbers.h>
 
-#define ZE_CHECK(status)                                                  \
-  {                                                                       \
-    if (status != ZE_RESULT_SUCCESS) {                                    \
-      std::stringstream ss;                                               \
-      ss << "L0 runtime error: " << std::hex << std::uppercase << status; \
-      TORCH_CHECK(false, std::move(ss).str());                            \
-    }                                                                     \
-  }
-
 namespace {
+using torch::inductor::xpu::bindLocalArg;
+using torch::inductor::xpu::createKernel;
+using torch::inductor::xpu::createModule;
+using torch::inductor::xpu::LoadedKernel;
+using torch::inductor::xpu::submitKernel;
+using torch::inductor::xpu::useEventlessSubmit;
+
 const at::xpu::LevelZero& ze() {
   return at::globalContext().getLevelZero();
 }
@@ -61,18 +57,6 @@ const at::xpu::LevelZero& ze() {
 // back to the generic launcher.
 #define MAX_ARGS 121
 typedef void* syclDevicePtr_t;
-
-/**
- * A loaded kernel and the launch properties that are fixed once it is loaded:
- * the threads per warp used with num_warps to size the work-group, its
- * argument count, and whether it is submitted without a sycl::event.
- */
-struct LoadedKernel {
-  sycl::kernel kernel;
-  uint32_t threadsPerWarp = 0;
-  uint32_t numArgs = 0;
-  bool eventlessSubmit = false;
-};
 
 syclDevicePtr_t callDataPtrMethod(PyObject* obj) {
   auto ptr = THPObjectPtr{PyObject_GetAttrString(obj, "data_ptr")};
@@ -257,156 +241,13 @@ void parseKernelArgs(
   }
 }
 
-// A Level Zero handle owns its resource until make_kernel_bundle/make_kernel
-// transfers it to SYCL. The ZE_CHECKs in between throw, and nothing else holds
-// the handle, so the load path keeps one of these over that window.
-struct ZeModuleDeleter {
-  void operator()(ze_module_handle_t module) const {
-    ze().zeModuleDestroy(module);
-  }
-};
-struct ZeKernelDeleter {
-  void operator()(ze_kernel_handle_t kernel) const {
-    ze().zeKernelDestroy(kernel);
-  }
-};
-using ZeModulePtr =
-    std::unique_ptr<std::remove_pointer_t<ze_module_handle_t>, ZeModuleDeleter>;
-using ZeKernelPtr =
-    std::unique_ptr<std::remove_pointer_t<ze_kernel_handle_t>, ZeKernelDeleter>;
-
-inline ZeModulePtr _createModule(
-    const uint8_t* binaryPtr,
-    size_t binarySize,
-    const int device_idx) {
-  auto& syclDevice =
-      c10::xpu::get_raw_device(static_cast<c10::DeviceIndex>(device_idx));
-  auto& syclContext = c10::xpu::get_device_context();
-  auto device =
-      sycl::get_native<sycl::backend::ext_oneapi_level_zero>(syclDevice);
-  auto context =
-      sycl::get_native<sycl::backend::ext_oneapi_level_zero>(syclContext);
-
-  const char* buildFlags = "";
-  const ze_module_format_t format = ZE_MODULE_FORMAT_NATIVE;
-  ze_module_desc_t moduleDescription = {};
-  moduleDescription.stype = ZE_STRUCTURE_TYPE_MODULE_DESC;
-  moduleDescription.format = format;
-  moduleDescription.inputSize = binarySize;
-  moduleDescription.pInputModule = binaryPtr;
-  moduleDescription.pBuildFlags = buildFlags;
-  ze_module_build_log_handle_t buildLog = nullptr;
-  ze_module_handle_t rawModule = nullptr;
-  ze_result_t error_no = ze().zeModuleCreate(
-      context, device, &moduleDescription, &rawModule, &buildLog);
-  // The spec leaves *phModule undefined on failure, so adopt it only on
-  // success.
-  ZeModulePtr module(error_no == ZE_RESULT_SUCCESS ? rawModule : nullptr);
-
-  if (error_no != ZE_RESULT_SUCCESS) {
-    // Retrieve the build log on a best-effort basis; failures here must not
-    // mask the real build error reported via ZE_CHECK(error_no) below, and
-    // must not skip the buildLog cleanup that follows.
-    size_t szLog = 0;
-    std::string strLog;
-    if (ze().zeModuleBuildLogGetString(buildLog, &szLog, nullptr) ==
-            ZE_RESULT_SUCCESS &&
-        szLog > 0) {
-      strLog.resize(szLog);
-      ze().zeModuleBuildLogGetString(buildLog, &szLog, strLog.data());
-    }
-    std::cerr << "L0 build module failed. Log: " << strLog.c_str() << '\n';
-  }
-  if (buildLog) {
-    ZE_CHECK(ze().zeModuleBuildLogDestroy(buildLog));
-  }
-  ZE_CHECK(error_no);
-  return module;
-}
-
-inline LoadedKernel _createKernel(
-    ZeModulePtr module,
-    const char* kernelName,
-    uint32_t& nSpills) {
-  assert(module);
-  assert(kernelName);
-  auto& syclContext = c10::xpu::get_device_context();
-  // Hand the module to SYCL before creating a kernel from it. zeModuleDestroy
-  // requires every kernel handle created from the module to be destroyed first,
-  // so the bundle has to be declared ahead of the kernel guard to be torn down
-  // after it when anything below throws.
-  ze_module_handle_t rawModule = module.get();
-  auto mod = sycl::make_kernel_bundle<
-      sycl::backend::ext_oneapi_level_zero,
-      sycl::bundle_state::executable>(
-      {rawModule, sycl::ext::oneapi::level_zero::ownership::transfer},
-      syclContext);
-  module.release();
-
-  ze_kernel_handle_t rawKernel = nullptr;
-  ze_kernel_desc_t kernelDescription = {};
-  kernelDescription.stype = ZE_STRUCTURE_TYPE_KERNEL_DESC;
-  kernelDescription.pNext = nullptr;
-  kernelDescription.flags = ZE_KERNEL_FLAG_FORCE_RESIDENCY;
-  kernelDescription.pKernelName = kernelName;
-  ZE_CHECK(ze().zeKernelCreate(rawModule, &kernelDescription, &rawKernel));
-  ZeKernelPtr kernel(rawKernel);
-  ze_kernel_properties_t props{};
-  props.stype = ZE_STRUCTURE_TYPE_KERNEL_PROPERTIES;
-  props.pNext = nullptr;
-  ZE_CHECK(ze().zeKernelGetProperties(kernel.get(), &props));
-  // requiredSubgroupSize is the intel_reqd_sub_group_size attribute triton
-  // always emits. If a kernel declares none, the compiler picks its SIMD width;
-  // only for the work-group size do we assume triton's default warp size of 32.
-  const uint32_t requiredSimd = props.requiredSubgroupSize;
-  const uint32_t threadsPerWarp = requiredSimd != 0 ? requiredSimd : 32;
-  // Level Zero reports spillMemSize in bytes per hardware thread, while
-  // CUDA/HIP report n_spills as LOCAL_SIZE_BYTES / 4, i.e. dword-equivalents
-  // per lane. Inductor's spill thresholds are calibrated on the latter, so
-  // normalize the same way the Intel triton driver does; otherwise the
-  // statically launched kernel reports a value 4 * SIMD width too large.
-  // maxSubgroupSize is only a best-effort stand-in here: Level Zero documents
-  // it as a maximum, not as the compiled width. Truncating division matches
-  // CUDA/HIP, so a scratch allocation below one dword per lane reports 0. With
-  // an unknown SIMD width, report the raw bytes: over-reporting beats hiding an
-  // allocation.
-  const uint32_t spillSimd =
-      requiredSimd != 0 ? requiredSimd : props.maxSubgroupSize;
-  nSpills = spillSimd != 0 ? props.spillMemSize / (4 * spillSimd)
-                           : props.spillMemSize;
-  auto fun = sycl::make_kernel<sycl::backend::ext_oneapi_level_zero>(
-      {mod, kernel.get(), sycl::ext::oneapi::level_zero::ownership::transfer},
-      syclContext);
-  kernel.release();
-  return LoadedKernel{std::move(fun), threadsPerWarp, props.numKernelArgs};
-}
-
-bool useEventlessSubmit(const sycl::device& device) {
-  const auto env = c10::utils::check_env("TORCHINDUCTOR_XPU_EVENTLESS_SUBMIT");
-  if (env) {
-    return *env;
-  }
-  // Below 1.6.35096+9 the device-side assert and printf buffers are harvested
-  // only when the host waits on the kernel's event. A version that does not
-  // parse counts as too old.
-  const auto ver = device.get_info<sycl::info::device::driver_version>();
-  std::array<unsigned, 4> v{}; // major, minor, patch, build
-  // NOLINTNEXTLINE(bugprone-unchecked-string-to-number-conversion)
-  int n = std::sscanf(ver.c_str(), "%u.%u.%u+%u", &v[0], &v[1], &v[2], &v[3]);
-  if (n < 3 || v < std::array<unsigned, 4>{1, 6, 35096, 9}) {
-    return false;
-  }
-  namespace syclex = sycl::ext::oneapi::experimental;
-  return device.get_info<syclex::info::device::architecture>() >=
-      syclex::architecture::intel_gpu_bmg_g21;
-}
-
 std::unique_ptr<LoadedKernel> loadKernel(
     const char* filePath,
     const char* funcName,
     uint32_t sharedMemBytes,
     uint32_t& nSpills,
     int device_idx) {
+  // NOLINTNEXTLINE(bugprone-signed-char-misuse)
   const auto deviceCount = static_cast<int>(c10::xpu::device_count());
   // Check the full int; narrowing DeviceIndex (int8_t) would wrap 256 to 0.
   TORCH_CHECK(
@@ -430,103 +271,23 @@ std::unique_ptr<LoadedKernel> loadKernel(
   std::ostringstream OSS;
   OSS << IFS.rdbuf();
   std::string data(std::move(OSS).str());
-  auto mod = _createModule(
-      reinterpret_cast<const uint8_t*>(data.c_str()), data.size(), device_idx);
+  const auto& device =
+      c10::xpu::get_raw_device(static_cast<c10::DeviceIndex>(device_idx));
+  const auto& context = c10::xpu::get_device_context();
+  auto mod = createModule(
+      ze(),
+      reinterpret_cast<const uint8_t*>(data.c_str()),
+      data.size(),
+      ZE_MODULE_FORMAT_NATIVE,
+      device,
+      context);
 
   auto kernel = std::make_unique<LoadedKernel>(
-      _createKernel(std::move(mod), funcName, nSpills));
+      createKernel(ze(), std::move(mod), funcName, context, nSpills));
   // Decided once: all XPU devices share one Level Zero platform and driver.
-  static const bool eventlessSubmit = useEventlessSubmit(
-      c10::xpu::get_raw_device(static_cast<c10::DeviceIndex>(device_idx)));
+  static const bool eventlessSubmit = useEventlessSubmit(device);
   kernel->eventlessSubmit = eventlessSubmit;
   return kernel;
-}
-
-template <typename T>
-void setKernelArg(sycl::handler& cgh, int index, const void* argStorage) {
-  T value{};
-  std::memcpy(&value, argStorage, sizeof(value));
-  cgh.set_arg(index, value);
-}
-
-void setKernelArg(
-    sycl::handler& cgh,
-    int index,
-    char typeChar,
-    const void* argStorage) {
-  switch (typeChar) {
-    case 'b':
-      setKernelArg<int8_t>(cgh, index, argStorage);
-      break;
-    case 'h':
-      setKernelArg<int16_t>(cgh, index, argStorage);
-      break;
-    case 'i':
-      setKernelArg<int32_t>(cgh, index, argStorage);
-      break;
-    case 'l':
-      setKernelArg<int64_t>(cgh, index, argStorage);
-      break;
-    case 'B':
-      setKernelArg<uint8_t>(cgh, index, argStorage);
-      break;
-    case 'H':
-    case 'e':
-    case 'y':
-      setKernelArg<uint16_t>(cgh, index, argStorage);
-      break;
-    case 'I':
-    case 'f':
-      setKernelArg<uint32_t>(cgh, index, argStorage);
-      break;
-    case 'K':
-    case 'd':
-      setKernelArg<uint64_t>(cgh, index, argStorage);
-      break;
-    case 'O':
-      setKernelArg<syclDevicePtr_t>(cgh, index, argStorage);
-      break;
-    default:
-      TORCH_CHECK(false, "Unknown type passed in: ", typeChar);
-  }
-}
-
-void submitKernel(
-    const LoadedKernel* loadedKernel,
-    uint32_t gridX,
-    uint32_t gridY,
-    uint32_t gridZ,
-    uint32_t numWarps,
-    uint32_t sharedMemBytes,
-    const char* argTypes,
-    uint32_t numParams,
-    const uint64_t* argStorage,
-    sycl::queue* queuePtr,
-    bool bindLocal) {
-  size_t localRangeX =
-      static_cast<size_t>(numWarps) * loadedKernel->threadsPerWarp;
-  sycl::range<3> globalRange(gridZ, gridY, gridX * localRangeX);
-  sycl::range<3> localRange(1, 1, localRangeX);
-  sycl::nd_range<3> parallelWorkSize(globalRange, localRange);
-  auto cgf = [&](sycl::handler& cgh) {
-    for (uint32_t i = 0; i < numParams; ++i) {
-      setKernelArg(cgh, static_cast<int>(i), argTypes[i], &argStorage[i]);
-    }
-
-    if (bindLocal) {
-      using share_mem_t = sycl::local_accessor<int8_t, 1>;
-      share_mem_t localBuffer = share_mem_t(sharedMemBytes, cgh);
-      cgh.set_arg(static_cast<int>(numParams), localBuffer);
-      cgh.parallel_for(parallelWorkSize, loadedKernel->kernel);
-    } else {
-      cgh.parallel_for(parallelWorkSize, loadedKernel->kernel);
-    }
-  };
-  if (loadedKernel->eventlessSubmit) {
-    sycl::ext::oneapi::experimental::submit(*queuePtr, cgf);
-    return;
-  }
-  queuePtr->submit(cgf);
 }
 
 void launchKernel(
@@ -539,13 +300,12 @@ void launchKernel(
     const char* argTypes,
     const uint64_t* argStorage,
     sycl::queue* queuePtr) {
-  const uint32_t kernelNumArgs = loadedKernel->numArgs;
   const uint32_t numParams = static_cast<uint32_t>(std::strlen(argTypes));
-  const bool bindLocal = sharedMemBytes > 0 && kernelNumArgs == numParams + 1;
+  const auto bindLocal = bindLocalArg(*loadedKernel, numParams, sharedMemBytes);
   TORCH_CHECK(
-      kernelNumArgs == numParams + (bindLocal ? 1 : 0),
+      bindLocal.has_value(),
       "Kernel argument count mismatch: kernel expects ",
-      kernelNumArgs,
+      loadedKernel->numArgs,
       " arguments, launcher has ",
       numParams,
       " scalar/pointer arguments");
@@ -558,9 +318,9 @@ void launchKernel(
       sharedMemBytes,
       argTypes,
       numParams,
-      argStorage,
+      [argStorage](uint32_t i) { return &argStorage[i]; },
       queuePtr,
-      bindLocal);
+      *bindLocal);
 }
 
 /* Load the kernel into memory (called during torch.compile), and
@@ -900,8 +660,9 @@ PyObject* FastXpuLauncher_new(
     return nullptr;
   }
   const uint32_t numParams = static_cast<uint32_t>(numTotalArgs);
-  const bool bindLocal = shared > 0 && kernel->numArgs == numParams + 1;
-  if (kernel->numArgs != numParams + (bindLocal ? 1 : 0)) {
+  const auto bindLocal =
+      bindLocalArg(*kernel, numParams, static_cast<uint32_t>(shared));
+  if (!bindLocal) {
     PyErr_Format(
         PyExc_ValueError,
         "Kernel argument count mismatch: kernel expects %u arguments, launcher "
@@ -922,7 +683,7 @@ PyObject* FastXpuLauncher_new(
   self->sharedMemBytes = static_cast<uint32_t>(shared);
   self->numKernelArgs = numKernelArgs;
   self->numTotalArgs = numTotalArgs;
-  self->bindLocal = bindLocal;
+  self->bindLocal = *bindLocal;
   std::memcpy(self->argTypes, argTypes, numKernelArgs);
   // Scratch slots are pointer type; inductor codegen always passes None for
   // them, so each launch binds them as the null pointer.
@@ -1012,7 +773,7 @@ PyObject* fast_launcher_vectorcall(
       self->sharedMemBytes,
       self->argTypes,
       static_cast<uint32_t>(self->numTotalArgs),
-      argStorage.data(),
+      [&argStorage](uint32_t i) { return &argStorage[i]; },
       queuePtr,
       self->bindLocal);
   Py_RETURN_NONE;
