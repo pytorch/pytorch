@@ -31,11 +31,17 @@ namespace torch::autograd {
 // PyNode points back to its THPFunction via pyobj_slot(), managed by the
 // kHasPyObject machinery (same pattern as TensorImpl ↔ THPVariable).
 struct PyNode : public Node {
-  PyObject* to_py_args(const variable_list& inputs, at::OptionalDeviceGuard* device_guard);
-  variable_list to_variable_list(const PyObject* r, const std::vector<bool>& is_variable_input);
+  PyObject* to_py_args(
+      const variable_list& inputs,
+      at::OptionalDeviceGuard* device_guard);
+  variable_list to_variable_list(
+      const PyObject* r,
+      const std::vector<bool>& is_variable_input);
 
   variable_list apply(variable_list&& inputs) override;
-  variable_list apply_with_saved_impl(const variable_list& inputs, const SwapSavedVariables& saved);
+  variable_list apply_with_saved_impl(
+      const variable_list& inputs,
+      const SwapSavedVariables& saved);
 
   void release_variables() override;
   std::string name() const override;
@@ -44,7 +50,9 @@ struct PyNode : public Node {
   bool is_aot_backward() const override;
 
   void compiled_args(CompiledNodeArgs& args) const override;
-  variable_list apply_with_saved(const variable_list& inputs, SwapSavedVariables& saved) override;
+  variable_list apply_with_saved(
+      const variable_list& inputs,
+      SwapSavedVariables& saved) override;
 
   // Returns the THPFunction Python object for this node.
   PyObject* pyobj() const noexcept {
