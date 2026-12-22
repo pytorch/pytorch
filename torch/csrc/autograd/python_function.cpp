@@ -143,6 +143,11 @@ static Variable error_on_double_backward(
               "as an output of forward. If the tensor does not depend on the "
               "inputs, call .detach() on it in backward.",
           edge_list(custom_fn.next_edges())));
+  // detach() drops the forward grad
+  const auto& fw_grad = intermediate._fw_grad(/* level */ 0);
+  if (fw_grad.defined()) {
+    alias._set_fw_grad(fw_grad, /* level */ 0, /* is_inplace_op */ false);
+  }
   return alias;
 }
 

@@ -10738,6 +10738,25 @@ Done""",
         self.assertTrue(gradcheck(Fn.apply, x))
         self.assertTrue(gradgradcheck(Fn.apply, x))
 
+    def test_custom_function_saved_constant_forward_over_reverse(self):
+        class Mul(Function):
+            @staticmethod
+            def forward(ctx, x):
+                ctx.save_for_backward(w)
+                return x * w
+
+            @staticmethod
+            def backward(ctx, grad_output):
+                (w,) = ctx.saved_tensors
+                return grad_output * w
+
+        x = torch.randn(3, requires_grad=True)
+        tangent = torch.randn(3)
+        with fwAD.dual_level():
+            w = fwAD.make_dual(torch.randn(3), tangent)
+            (gx,) = torch.autograd.grad(Mul.apply(x).sum(), x, create_graph=True)
+            self.assertEqual(fwAD.unpack_dual(gx).tangent, tangent)
+
     def test_custom_function_save_for_forward(self):
         class Func(torch.autograd.Function):
             @staticmethod
