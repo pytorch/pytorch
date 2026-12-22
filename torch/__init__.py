@@ -1868,7 +1868,7 @@ def use_deterministic_algorithms(
         * :func:`torch.Tensor.scatter_reduce` when ``reduce='sum'`` or ``reduce='mean'`` and called on CUDA tensor
         * :class:`torch.nn.MaxPool3d` and :func:`torch.nn.functional.max_pool3d`
           with ``return_indices=True`` when attempting to differentiate a CUDA or XPU tensor
-        * :func:`torch.nn.functional.interpolate` with ``mode='bilinear'`` and ``antialias=False``
+        * :func:`torch.nn.functional.interpolate` with ``mode='bilinear'``
           when attempting to differentiate a CUDA tensor
         * :class:`torch.nn.Embedding` when attempting to differentiate a CUDA tensor
         * :func:`torch.Tensor.scatter_reduce` when called on MPS tensor

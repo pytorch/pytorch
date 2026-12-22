@@ -1607,6 +1607,36 @@ class TestTorchDeviceType(TestCase):
             grad_output.cpu(), output_size, input_size, False)
         self.assertEqual(first, expected)
 
+    @onlyCUDA
+    @dtypes(torch.float32, torch.float64, torch.float16, torch.bfloat16)
+    @parametrize("align_corners", [False, True])
+    @parametrize("kwargs", [
+        {"size": (3, 4)},
+        {"size": (1, 13)},  # zero height scale with align_corners=True
+        {"scale_factor": (1.7, 0.75)},
+    ])
+    def test_deterministic_interpolate_bilinear_aa(self, device, dtype, align_corners, kwargs):
+        x = torch.randn(2, 3, 7, 8, device=device, dtype=dtype).requires_grad_()
+
+        def interpolate(t):
+            return torch.nn.functional.interpolate(
+                t, mode="bilinear", antialias=True, align_corners=align_corners, **kwargs)
+
+        with DeterministicGuard(True):
+            y = interpolate(x)
+            grad_output = torch.randn_like(y, memory_format=torch.channels_last)
+            (first,) = torch.autograd.grad(y, x, grad_output, retain_graph=True)
+            (second,) = torch.autograd.grad(y, x, grad_output)
+        self.assertEqual(first, second, atol=0, rtol=0)
+
+        # CPU antialiased interpolation does not support all reduced dtypes.
+        ref_dtype = torch.float64 if dtype == torch.float64 else torch.float32
+        ref = x.detach().to(device="cpu", dtype=ref_dtype).requires_grad_()
+        (expected,) = torch.autograd.grad(interpolate(ref), ref, grad_output.to(ref))
+        tol = {torch.float16: 5e-3, torch.bfloat16: 4e-2,
+               torch.float32: 1e-5, torch.float64: 1e-12}[dtype]
+        self.assertEqual(first.cpu(), expected.to(dtype), atol=tol, rtol=tol)
+
     def test_no_nondeterministic_alert_interpolate_trilinear(self, device):
         input = torch.randn(1, 2, 4, 4, 4, device=device, requires_grad=True)
 
