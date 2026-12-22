@@ -577,12 +577,13 @@ class ConfigModule(ModuleType):
             if config.hide:
                 raise AttributeError(f"{self.__name__}.{name} does not exist")
 
-            # Issue deprecation warning on read (once per config)
-            self._warn_if_deprecated(name, config)
+            # Reads are hot, and few configs are deprecated or an alias.
+            if config.deprecated:
+                # Issue deprecation warning on read (once per config)
+                self._warn_if_deprecated(name, config)
 
-            alias_val = self._get_alias_val(config)
-            if alias_val is not _UNSET_SENTINEL:
-                return alias_val
+            if config.alias is not None:
+                return self._get_alias_val(config)
 
             if config.env_value_force is not _UNSET_SENTINEL:
                 return config.env_value_force
