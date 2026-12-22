@@ -715,6 +715,26 @@ class TestUnbackedSymints(InductorTestCase):
 
     @skipGPUIf(not HAS_GPU, "torch.compile for gpu requires triton")
     @dynamo_config.patch({"capture_scalar_outputs": True})
+    @parametrize("stride_symbol_in_shape", [True, False])
+    def test_saved_cat_input_unbacked_stride(self, device, stride_symbol_in_shape):
+        def fn(x, w, lengths):
+            n, m = lengths.tolist()
+            y = x[..., :n].sum(0)
+            pad = y.new_ones(4, 1 if stride_symbol_in_shape else m)
+            z = torch.cat([y, pad], dim=-1)
+            return z.sum() + (y * w[:, :n]).sum()
+
+        x = torch.randn(3, 4, 12, device=device, requires_grad=True)
+        w = torch.randn(4, 12, device=device, requires_grad=True)
+        compiled_fn = torch.compile(fn, fullgraph=True)
+        for lengths in ([5, 7], [8, 3]):
+            lengths = torch.tensor(lengths, device=device)
+            expected = torch.autograd.grad(fn(x, w, lengths), (x, w))
+            actual = torch.autograd.grad(compiled_fn(x, w, lengths), (x, w))
+            self.assertEqual(actual, expected)
+
+    @skipGPUIf(not HAS_GPU, "torch.compile for gpu requires triton")
+    @dynamo_config.patch({"capture_scalar_outputs": True})
     def test_grouped_mm_backward_unbacked_stride(self, device):
         def fn(a, b, n):
             u0 = n.item()

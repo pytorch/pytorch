@@ -1830,6 +1830,18 @@ class GraphLowering(torch.fx.Interpreter):
             )
         for r, fx_node in zip(result, fx_node_args):
             r = _realize_efficient_zerotensor_output(r, fx_node)
+            # The backward assumes fake strides for unbacked outputs; copy if they differ.
+            if (
+                isinstance(r, ir.IRNode)
+                and r.has_tensor_output()
+                and free_unbacked_symbols(r.get_stride())
+            ):
+                # pyrefly: ignore [missing-attribute]
+                fake_strides = fx_node.meta["val"].stride()
+                if not ir.unbacked_strides_equal(
+                    fake_strides, r.get_stride(), r.get_size()
+                ):
+                    r = ir.ExternKernel.require_exact_strides(r, fake_strides)
             if not isinstance(r, (ir.TensorBox, ir.BaseView)):
                 result_correct_strides.append(r)
             elif isinstance(r.get_output_spec(), ir.CommBufferLayout):
