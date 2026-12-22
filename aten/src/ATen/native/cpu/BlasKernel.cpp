@@ -2,6 +2,7 @@
 #include <ATen/Dispatch.h>
 #include <ATen/Parallel.h>
 #include <ATen/TensorIterator.h>
+#include <ATen/cpu/vec/functional.h>
 #include <ATen/native/CPUBlas.h>
 #include <ATen/native/cpu/zmath.h>
 #include <ATen/native/cpu/ReducedPrecisionFloatGemvFastPathKernel.h>
@@ -411,6 +412,206 @@ gemm_transa_(
   });
 }
 
+// Prefetch into L2: the columns of a sit a leading dimension apart
+#if defined(__GNUC__) || defined(__clang__)
+#define XF16_PREFETCH(ptr) __builtin_prefetch(ptr, 0, 2)
+#elif defined(_MSC_VER) && (defined(_M_X64) || defined(_M_IX86))
+#define XF16_PREFETCH(ptr) _mm_prefetch(reinterpret_cast<const char*>(ptr), _MM_HINT_T1)
+#else
+#define XF16_PREFETCH(ptr) (void)(ptr)
+#endif
+
+// Output columns per pass of gemm_notransa_: 8 with the 32 vector registers of AVX512, 4 with the
+// 16 of AVX2, so that a tile's 2 * kPassCols fp32 accumulators stay in registers
+constexpr int kPassCols = at::vec::Vectorized<float>::size() >= 16 ? 8 : 4;
+
+template <typename out_t>
+C10_ALWAYS_INLINE std::tuple<at::vec::Vectorized<float>, at::vec::Vectorized<float>> load_c_fp32(const out_t* c, int64_t cnt) {
+  using fVec = at::vec::Vectorized<float>;
+  if constexpr (std::is_same_v<out_t, float>) {
+    const int64_t cnt1 = std::max<int64_t>(0, cnt - fVec::size());
+    return {fVec::loadu(c, std::min<int64_t>(cnt, fVec::size())), fVec::loadu(c + fVec::size(), cnt1)};
+  } else {
+    return at::vec::convert_to_float<out_t>(at::vec::Vectorized<out_t>::loadu(c, cnt));
+  }
+}
+
+template <typename out_t>
+C10_ALWAYS_INLINE void store_c_fp32(at::vec::Vectorized<float> v0, at::vec::Vectorized<float> v1, out_t* c, int64_t cnt) {
+  using fVec = at::vec::Vectorized<float>;
+  if constexpr (std::is_same_v<out_t, float>) {
+    v0.store(c, std::min<int64_t>(cnt, fVec::size()));
+    if (cnt > fVec::size()) {
+      v1.store(c + fVec::size(), cnt - fVec::size());
+    }
+  } else {
+    at::vec::convert_from_float<out_t>(v0, v1).store(c, cnt);
+  }
+}
+
+// One register tile of gemm_notransa_: kN vector pairs of rows times kN columns over the k range [l0, l1),
+// with the fp32 accumulators in registers and parked in acc_mem between k blocks. b32 holds this pass's b
+// block as fp32, kPassCols per l, and the result goes to c[i * ci + j * cj].
+template <typename scalar_t, typename out_t, int kN>
+C10_NOINLINE void gemm_notransa_tile(
+    int64_t rows, int64_t l0, int64_t l1, int64_t k,
+    float alpha,
+    const scalar_t* a, int64_t lda,
+    const float* b32,
+    float beta,
+    out_t* c, int64_t ci, int64_t cj,
+    float* acc_mem) {
+  using fVec = at::vec::Vectorized<float>;
+  using bVec = at::vec::Vectorized<scalar_t>;
+  static_assert(bVec::size() == 2 * fVec::size());
+  constexpr int kP = kPassCols / kN;
+  constexpr int kAcc = 2 * kP * kN;
+  constexpr int64_t kPrefetchColumns = 32 / kP;  // 32 lines in flight per tile
+  fVec acc[kAcc];
+  if (l0 == 0) {
+    c10::ForcedUnroll<kAcc>{}([&](auto idx) C10_ALWAYS_INLINE_ATTRIBUTE { acc[idx] = fVec(0.f); });
+  } else {
+    c10::ForcedUnroll<kAcc>{}([&](auto idx) C10_ALWAYS_INLINE_ATTRIBUTE { acc[idx] = fVec::loadu(acc_mem + idx * fVec::size()); });
+  }
+  // The k loop is instantiated separately for full and partial tiles: a load path that branches
+  // on the row count inside the loop makes the compiler keep acc in memory
+  auto sweep = [&](auto full) C10_ALWAYS_INLINE_ATTRIBUTE {
+    for (const auto l : c10::irange(l0, l1)) {
+      const scalar_t* a_l = a + l * lda;
+      const float* b_l = b32 + (l - l0) * kPassCols;
+      c10::ForcedUnroll<kP>{}([&](auto p) C10_ALWAYS_INLINE_ATTRIBUTE {
+        XF16_PREFETCH(a_l + kPrefetchColumns * lda + p * bVec::size());
+        fVec a0, a1;
+        if constexpr (decltype(full)::value) {
+          at::vec::load_to_float<scalar_t>(a_l + p * bVec::size(), a0, a1);
+        } else {
+          const int64_t cnt = rows - p * bVec::size();
+          if (cnt <= 0) {
+            return;
+          }
+          auto [x0, x1] = at::vec::convert_to_float<scalar_t>(bVec::loadu(a_l + p * bVec::size(), std::min<int64_t>(cnt, bVec::size())));
+          a0 = x0;
+          a1 = x1;
+        }
+        c10::ForcedUnroll<kN>{}([&](auto j) C10_ALWAYS_INLINE_ATTRIBUTE {
+          const fVec b_lj(b_l[j]);
+          acc[(p * kN + j) * 2] = at::vec::fmadd(a0, b_lj, acc[(p * kN + j) * 2]);
+          acc[(p * kN + j) * 2 + 1] = at::vec::fmadd(a1, b_lj, acc[(p * kN + j) * 2 + 1]);
+        });
+      });
+    }
+  };
+  if (rows >= kP * bVec::size()) {
+    sweep(std::true_type{});
+  } else {
+    sweep(std::false_type{});
+  }
+  if (l1 < k) {
+    c10::ForcedUnroll<kAcc>{}([&](auto idx) C10_ALWAYS_INLINE_ATTRIBUTE { acc[idx].store(acc_mem + idx * fVec::size()); });
+    return;
+  }
+  c10::ForcedUnroll<kP>{}([&](auto p) C10_ALWAYS_INLINE_ATTRIBUTE {
+    const int64_t cnt = std::min<int64_t>(bVec::size(), rows - p * bVec::size());
+    if (cnt <= 0) {
+      return;
+    }
+    c10::ForcedUnroll<kN>{}([&](auto j) C10_ALWAYS_INLINE_ATTRIBUTE {
+      fVec v0 = acc[(p * kN + j) * 2] * fVec(alpha);
+      fVec v1 = acc[(p * kN + j) * 2 + 1] * fVec(alpha);
+      out_t* c_pj = c + p * bVec::size() * ci + j * cj;
+      if (ci == 1) {
+        if (beta != 0.f) {
+          auto [c0, c1] = load_c_fp32(c_pj, cnt);
+          v0 = at::vec::fmadd(c0, fVec(beta), v0);
+          v1 = at::vec::fmadd(c1, fVec(beta), v1);
+        }
+        store_c_fp32(v0, v1, c_pj, cnt);
+        return;
+      }
+      alignas(64) float tmp[bVec::size()];
+      v0.store(tmp);
+      v1.store(tmp + fVec::size());
+      for (const auto i : c10::irange(cnt)) {
+        c_pj[i * ci] = beta == 0.f ? tmp[i] : beta * c_pj[i * ci] + tmp[i];
+      }
+    });
+  });
+}
+#undef XF16_PREFETCH
+
+// Kernel for column-major (i.e. k-strided) a, which the dot kernel of gemm_transa_ cannot read.
+// Each column of a is streamed once per pass of kPassCols output columns into register accumulators.
+// This beats repacking a for the dot kernel at most sizes: the repack is expensive for small n,
+// and the dot kernel's per-output reduction dominates for small k.
+template <typename scalar_t, typename opmath_t, typename out_t>
+void gemm_notransa_(
+    TransposeType transb,
+    int64_t m, int64_t n, int64_t k,
+    opmath_t alpha,
+    const scalar_t* a, int64_t lda,
+    const scalar_t* b, int64_t ldb,
+    opmath_t beta,
+    out_t* c, int64_t ldc, bool c_transposed) {
+  constexpr int64_t kVec = at::vec::Vectorized<scalar_t>::size();
+  constexpr int64_t kAccFloats = 2 * kPassCols * at::vec::Vectorized<float>::size();  // per task
+  constexpr int64_t kColumnBlock = 128;
+  const int64_t ci = c_transposed ? ldc : 1;
+  const int64_t cj = c_transposed ? 1 : ldc;
+  const int64_t bs_l = transb == TransposeType::NoTranspose ? 1 : ldb;
+  const int64_t bs_j = transb == TransposeType::NoTranspose ? ldb : 1;
+  // A task is one pass of kPassCols columns over one row tile; fewer columns than a pass get
+  // proportionally more rows per tile. Task numbers run over the tiles of one column pass so
+  // that a thread converts the b block to fp32 and reuses it across its tiles.
+  const int64_t tile_rows = kVec * (kPassCols / std::min<int64_t>(n, kPassCols));
+  const int64_t tiles = divup(m, tile_rows);
+  const int64_t tasks = divup(n, kPassCols) * tiles;
+  const int64_t grain = std::max<int64_t>(1, at::internal::GRAIN_SIZE / (kPassCols * kVec * std::max<int64_t>(1, k)));
+  parallel_for(0, tasks, grain, [&](int64_t begin, int64_t end) {
+    // k goes in blocks with the tasks inside: the b block stays in L1 across the tiles and the accumulators
+    // of a task are parked in acc_mem between blocks
+    const int64_t acc_floats = k > kColumnBlock ? (end - begin) * kAccFloats : 0;
+    at::DataPtr buf = c10::GetCPUAllocator()->allocate((acc_floats + kColumnBlock * kPassCols) * sizeof(float));
+    float* acc_mem = static_cast<float*>(buf.get());
+    float* b32 = acc_mem + acc_floats;
+    for (int64_t l0 = 0; l0 < k; l0 += kColumnBlock) {
+      const int64_t l1 = std::min(k, l0 + kColumnBlock);
+      int64_t b32_pass = -1;
+      for (const auto task : c10::irange(begin, end)) {
+        const int64_t pass = task / tiles;
+        const int64_t j0 = pass * kPassCols;
+        const int64_t cols = std::min<int64_t>(n - j0, kPassCols);
+        if (pass != b32_pass) {
+          b32_pass = pass;
+          for (const auto l : c10::irange(l0, l1)) {
+            for (const auto j : c10::irange(cols)) {
+              b32[(l - l0) * kPassCols + j] = b[l * bs_l + (j0 + j) * bs_j];
+            }
+          }
+        }
+        const int64_t i0 = task % tiles * tile_rows;
+        const int64_t rows = std::min(tile_rows, m - i0);
+        float* acc = acc_mem + (task - begin) * kAccFloats;
+        auto tile = [&](auto kn) {
+          if constexpr (decltype(kn)::value <= kPassCols) {
+            gemm_notransa_tile<scalar_t, out_t, decltype(kn)::value>(
+                rows, l0, l1, k, alpha, a + i0, lda, b32, beta, c + i0 * ci + j0 * cj, ci, cj, acc);
+          }
+        };
+        switch (cols) {
+          case 1: tile(std::integral_constant<int, 1>{}); break;
+          case 2: tile(std::integral_constant<int, 2>{}); break;
+          case 3: tile(std::integral_constant<int, 3>{}); break;
+          case 4: tile(std::integral_constant<int, 4>{}); break;
+          case 5: tile(std::integral_constant<int, 5>{}); break;
+          case 6: tile(std::integral_constant<int, 6>{}); break;
+          case 7: tile(std::integral_constant<int, 7>{}); break;
+          default: tile(std::integral_constant<int, 8>{}); break;
+        }
+      }
+    }
+  });
+}
+
 // lay out a column-major (rows x k, leading dimension ld) operand so that gemm_transa_ can read
 template <typename scalar_t>
 at::DataPtr pack_k_contiguous(int64_t rows, int64_t k, const scalar_t* src, int64_t ld) {
@@ -451,16 +652,33 @@ void gemm_core_(
       }
     }
 #endif
-    // gemm_transa_ is the vectorized, parallel kernel for these types. Repack the operands
-    // it cannot read directly and use it for every layout. Leave tiny problems to naive loop.
+    // gemm_transa_ reads k-contiguous operands with the dot kernel; gemm_notransa_ streams a
+    // k-strided one, for a directly and for b with the problem transposed. Leave tiny problems
+    // to the naive loops.
     if (m * n * k > 16 * 16 * 16) {
+      // Stream the k-strided operand when its row count is a multiple of the vector width or
+      // at least twice it, otherwise it is cheaper to repack for the dot kernel due to the cost
+      // of lone partial tile
+      constexpr int64_t kVec = at::vec::Vectorized<scalar_t>::size();
+      auto streamable = [](int64_t rows) { return rows >= kVec && (rows % kVec == 0 || rows >= 2 * kVec); };
+      const int64_t rows_a = transa == TransposeType::NoTranspose ? m : 0;
+      const int64_t rows_b = transb != TransposeType::NoTranspose ? n : 0;
+      const bool stream_a = streamable(rows_a);
+      const bool stream_b = streamable(rows_b);
+      if (stream_a && (!stream_b || rows_a >= rows_b)) {
+        return gemm_notransa_(transb, m, n, k, alpha, a, lda, b, ldb, beta, c, ldc, false);
+      }
+      if (stream_b) {
+        const auto a_as_b = transa == TransposeType::NoTranspose ? TransposeType::Transpose : TransposeType::NoTranspose;
+        return gemm_notransa_(a_as_b, n, m, k, alpha, b, ldb, a, lda, beta, c, ldc, true);
+      }
       at::DataPtr a_packed, b_packed;
-      if (transa == TransposeType::NoTranspose) {
+      if (rows_a > 0) {
         a_packed = pack_k_contiguous(m, k, a, lda);
         a = static_cast<const scalar_t*>(a_packed.get());
         lda = k;
       }
-      if (transb != TransposeType::NoTranspose) {
+      if (rows_b > 0) {
         b_packed = pack_k_contiguous(n, k, b, ldb);
         b = static_cast<const scalar_t*>(b_packed.get());
         ldb = k;

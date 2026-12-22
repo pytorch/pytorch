@@ -9625,7 +9625,9 @@ scipy_lobpcg  | {eq_err_scipy:10.2e}  | {eq_err_general_scipy:10.2e}  | {iters2:
     @dtypes(torch.bfloat16, torch.half)
     def test_addmm_reduced_precision_without_mkldnn(self, device, dtype):
         # With oneDNN unavailable (ISA gate or disabled), bf16/fp16 gemm runs on the ATen
-        # kernels in cpu/BlasKernel.cpp, which repack operands for every transpose layout.
+        # kernels in cpu/BlasKernel.cpp: a dot kernel when both operands are k-contiguous,
+        # otherwise a kernel that streams the k-strided operand (or repacks it when it has
+        # fewer rows than a vector).
         def make(rows, cols, transpose):
             if transpose:
                 return make_tensor((cols, rows), dtype=dtype, device=device, low=-1, high=1).t()
@@ -9633,6 +9635,7 @@ scipy_lobpcg  | {eq_err_scipy:10.2e}  | {eq_err_general_scipy:10.2e}  | {iters2:
 
         tol = 1e-2 if dtype == torch.bfloat16 else 2e-3
         shapes = [(1, 65, 33), (7, 65, 33), (64, 33, 300), (129, 65, 33), (200, 1, 33), (129, 130, 1)]
+        shapes += [(3, 300, 50), (300, 3, 50), (16, 280, 70), (280, 16, 70), (150, 200, 64), (70, 40, 300)]
         scalings = ((1, 0), (0.5, 2))
         with torch.backends.mkldnn.flags(enabled=False):
             for (m, n, k), ta, tb, (alpha, beta) in product(shapes, (False, True), (False, True), scalings):
