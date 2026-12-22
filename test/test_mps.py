@@ -11496,36 +11496,47 @@ class TestPad(TestCaseMPS):
         x = torch.randn((2, 3) + (4,) * dim, device="mps").to(memory_format=fmt)
         padding = (1, 2) * dim
         y = pad(x, padding)
-        grad = backward(y.contiguous(), x, padding)
+        grad_output = torch.randint(0, 5, y.shape, device="mps").float()
+        grad = backward(grad_output, x, padding)
+        self.assertEqual(y.cpu(), pad(x.cpu(), padding))
+        self.assertEqual(grad.cpu(), backward(grad_output.cpu(), x.cpu(), padding))
         self.assertTrue(y.is_contiguous(memory_format=fmt))
         self.assertEqual(grad.stride(), x.stride())
 
         with FakeTensorMode() as fake_mode:
             fake_x = fake_mode.from_tensor(x)
             fake_y = pad(fake_x, padding)
-            fake_grad = backward(fake_y.contiguous(), fake_x, padding)
+            fake_grad = backward(fake_mode.from_tensor(grad_output), fake_x, padding)
         self.assertEqual(fake_y.stride(), y.stride())
         self.assertEqual(fake_grad.stride(), grad.stride())
 
     @parametrize("mode", ["reflection", "replication"])
-    def test_pad_decomposition_strides(self, mode):
+    @parametrize("dim", [2, 3])
+    def test_pad_decomposition_strides(self, mode, dim):
         from torch._decomp import decomposition_table
 
-        pad = getattr(torch.ops.aten, f"{mode}_pad2d").default
-        backward = getattr(torch.ops.aten, f"{mode}_pad2d_backward").default
-        for batch, fmt in [(2, torch.channels_last), (0, torch.contiguous_format)]:
-            x = torch.randn(batch, 3, 3, 4, device="mps").to(memory_format=fmt)
-            # Crop both spatial dimensions to a singleton.
-            padding = (0, -3, 0, -2)
+        pad = getattr(torch.ops.aten, f"{mode}_pad{dim}d").default
+        backward = getattr(torch.ops.aten, f"{mode}_pad{dim}d_backward").default
+        fmt = torch.channels_last if dim == 2 else torch.channels_last_3d
+        spatial = (4,) * dim
+        transposed = torch.randn((3, 2) + spatial, device="mps").transpose(0, 1)
+        channels_last = torch.randn((2, 3) + spatial, device="mps").to(memory_format=fmt)
+        empty = torch.empty((0, 3) + spatial, device="mps")
+        for x, padding in [
+            (transposed, (1, 1) * dim),
+            # Crop every spatial dimension to a singleton.
+            (channels_last, (0, -3) * dim),
+            (empty, (0, -3) * dim),
+        ]:
             y = pad(x, padding)
             decomposed = decomposition_table[pad](x, padding)
-            self.assertEqual(decomposed.stride(), y.stride())
+            torch.testing.assert_close(decomposed, y, check_stride=True)
             if mode == "reflection":
                 grad = backward(y, x, padding)
                 decomposed_grad = decomposition_table[backward](y, x, padding)
-                self.assertEqual(decomposed_grad.stride(), grad.stride())
+                torch.testing.assert_close(decomposed_grad, grad, check_stride=True)
 
-    def test_reflection_pad2d_channels_last_out(self):
+    def test_reflection_pad2d_non_contig_out(self):
         x = torch.randn(2, 3, 4, 5, device="mps").contiguous(memory_format=torch.channels_last)
         out = torch.empty(2, 3, 6, 14, device="mps")[..., ::2]
         strides = out.stride()
