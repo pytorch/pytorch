@@ -1,7 +1,7 @@
 # Owner(s): ["module: inductor"]
 """
 Tests for the FlexibleLayout freezing discipline: strides of an unfrozen
-FlexibleLayout are provisional (freezing may reorder or pad them), so they
+FlexibleLayout can still change (freezing may reorder or pad them), so they
 must be frozen before being persisted anywhere. See #192575.
 """
 
@@ -62,7 +62,7 @@ class TestLayoutFreezing(TestCase):
         buf = self._flexible_buffer()
         layout = buf.get_layout()
         with inductor_config.patch("test_configs.strict_flexible_layout_strides", True):
-            with ir.allow_layout_analysis():
+            with ir.allow_accessing_flexible_strides():
                 self.assertEqual(list(layout.stride), [128, 1])
                 # compositional: evaluate a region against hypothetical strides
                 with patch.object(layout, "_stride", [1, 8]):
