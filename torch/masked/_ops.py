@@ -1479,7 +1479,7 @@ elements, have ``nan`` values.
     if mask_input.layout == torch.strided:
         output = torch.nanmedian(mask_input, dim_, keepdim).values
         if is_float:
-            return output
+            return output.to(dtype=dtype)
         elif not is_float and not torch.isnan(output).any():
             return output.to(dtype=dtype)
         else:
