@@ -26,6 +26,7 @@ from torch.testing._internal.common_utils import (
     TestCase,
 )
 from torch.utils._sympy.functions import (
+    CeilDiv,
     CeilToInt,
     FloorDiv,
     FloorToInt,
@@ -1238,6 +1239,13 @@ class TestSympyFunctions(TestCase):
             with self.subTest(rounding=rounding):
                 self.assertIs(rounding(integer_symbol), integer_symbol)
 
+    def test_ceil_div_piecewise(self):
+        s = sympy.Symbol("s", integer=True, positive=True)
+        base = sympy.Piecewise((s, s < 10), (s + 1, True))
+        expr = CeilDiv(base, 16)
+        for n in (7, 9, 10, 16, 31, 40):
+            self.assertEqual(expr.subs(s, n), math.ceil(base.subs(s, n) / 16))
+
     def test_trunc_to_int_preserves_integer_composite_canonicalization(self):
         integer_symbol = sympy.Symbol("integer_symbol", integer=True)
         addition = integer_symbol + 1
@@ -1356,6 +1364,47 @@ class TestSympyFunctions(TestCase):
             self.assertEqual(ModularIndexing(s**2 * x + s * x, s, s + 1), 0)
             base = (s + 1) ** 2 * (x + 1) + (s + 1) * (x + 1)
             self.assertEqual(ModularIndexing(base, s + 1, s + 2), 0)
+
+    def test_gcd_cancellation_padding_avoids_simplify(self):
+        s, b = sympy.symbols("s b", integer=True, positive=True)
+
+        sympy.core.cache.clear_cache()
+        with mock.patch.object(sympy, "simplify", side_effect=AssertionError):
+            size = FloorDiv(s, 4)
+            padded_sizes = []
+            for _ in range(4):
+                padded = size + PythonMod(7 - PythonMod(size, 7), 7)
+                padded_sizes.append(padded)
+                size = FloorDiv(padded + 1, 2)
+
+            first, last = padded_sizes[0], padded_sizes[-1]
+            numel = b * last**2
+            self.assertEqual(FloorDiv(96 * numel, 96 * first).args, (numel, first))
+            self.assertEqual(ModularIndexing(96 * numel, 96 * first, 7).args, (numel, first, 7))
+
+    def test_floordiv_gcd_cancellation(self):
+        x, y, z = sympy.symbols("x y z", integer=True, positive=True)
+        self.assertEqual(FloorDiv(6 * x * y + 3 * x, 9 * x), FloorDiv(2 * y + 1, 3))
+        self.assertEqual(FloorDiv(12 * x * y * z, 8 * y * z), FloorDiv(3 * x, 2))
+        self.assertEqual(FloorDiv(x * (y + 1), y + 1), x)
+        self.assertEqual(FloorDiv(2 * x * (y + 1), 2 * y + 2), x)
+        self.assertEqual(FloorDiv(x * (2 * y + 2), 2 * y + 2), x)
+        self.assertEqual(FloorDiv(4 * x * (y + 1) * (z + 1), 2 * (y + 1) * (z + 1)), 2 * x)
+        self.assertEqual(FloorDiv(x * (y + 1) + z * (y + 1), y + 1), x + z)
+        self.assertEqual(FloorDiv(x * y + x + y + 1, x + 1), y + 1)
+        self.assertEqual(FloorDiv(x**2 + 2 * x + 1, x + 1), x + 1)
+        self.assertEqual(FloorDiv(2 * x * (y + 1), x * (y + 1)), 2)
+        self.assertEqual(FloorDiv(4 * x * (y + 1), 2 * x * (y + 1)), 2)
+        self.assertEqual(FloorDiv(4, x * (2 * y + 2) + 4), FloorDiv(2, x * y + x + 2))
+
+    def test_modular_indexing_gcd_cancellation(self):
+        x, y, z = sympy.symbols("x y z", integer=True, positive=True)
+        self.assertEqual(ModularIndexing(2 * z * (x + 1) * (y + 1), 2 * z, 7).args, ((x + 1) * (y + 1), 1, 7))
+        self.assertEqual(ModularIndexing(4 * x * (y + 1), 2 * y + 2, 5).args, (2 * x, 1, 5))
+        self.assertEqual(ModularIndexing(x * (2 * y + 2), 2 * y + 2, 5).args, (x, 1, 5))
+        self.assertEqual(ModularIndexing(x * y + x + y + 1, x + 1, 7).args, (y + 1, 1, 7))
+        self.assertEqual(ModularIndexing(2 * x * (y + 1), x * (y + 1), 7), 2)
+        self.assertEqual(ModularIndexing(x * (2 * y + 2), 4, 8).args, (x * (y + 1), 2, 8))
 
     def test_modular_indexing_does_not_strip_unproven_nonnegative_term(self):
         q0 = sympy.Symbol("q0", integer=True, nonnegative=True)

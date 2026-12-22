@@ -137,6 +137,8 @@ user_lowerings: dict[torch._ops.OpOverload, Callable[..., Any]] = {}
 # Use maybe_layout_constraints to access this dict, we lazily register tag-based layout constraints
 _maybe_layout_constraints: dict[torch._ops.OpOverload, Callable[..., Any] | None] = {}
 fallbacks = OrderedSet[torch._ops.OpOverload]()
+# Lowerings that receive the FX graph's SymInts as-is instead of sympy.Expr.
+symint_lowerings = OrderedSet[torch._ops.OpOverload]()
 aten = torch.ops.aten
 tr_c10d = torch.ops.tr_c10d
 prims = torch.ops.prims
@@ -538,6 +540,42 @@ def _register_foreach_lowering(
     return wrapped
 
 
+def _sym_to_expr(a: Any) -> Any:
+    return a.node.expr if isinstance(a, SymTypes) else a
+
+
+def _contains_symtype(a: Any) -> bool:
+    if isinstance(a, SymTypes):
+        return True
+    if isinstance(a, (list, tuple)):
+        return any(map(_contains_symtype, a))
+    if isinstance(a, dict):
+        return any(map(_contains_symtype, a.values()))
+    return False
+
+
+# TODO: temporary; remove once env holds SymInts.
+def fetch_symint_args_kwargs(
+    env: dict[torch.fx.Node, Any], n: torch.fx.Node
+) -> tuple[tuple[Any, ...], dict[str, Any]]:
+    """
+    Like Interpreter.fetch_args_kwargs_from_env, but passes the SymInts recorded
+    in meta["val"], since env holds symbolic scalars as sympy.Expr.
+    """
+
+    def fetch(a: torch.fx.Node) -> Any:
+        val = a.meta.get("val")
+        if isinstance(val, SymTypes):
+            return val
+        val = env[a]
+        if isinstance(val, sympy.Basic) and not val.is_number:
+            msg = f"{n.target} needs a SymType meta['val'] on input {a}, got {val}"
+            raise AssertionError(msg)
+        return val
+
+    return torch.fx.node.map_arg((n.args, n.kwargs), fetch)  # type: ignore[return-value]
+
+
 def _register_lowering(
     aten_fn,
     decomp_fn: Callable[..., Any],
@@ -545,6 +583,7 @@ def _register_lowering(
     type_promotion_kind: ELEMENTWISE_TYPE_PROMOTION_KIND | None,
     convert_input_to_bool: bool,
     lowering_dict: dict[Callable[..., Any] | str, Callable[..., Any]],
+    symint_args: bool = False,
 ):
     """
     Add a lowering to lowerings dict
@@ -555,12 +594,17 @@ def _register_lowering(
         broadcast: True to apply broadcasting to tensor inputs
         type_promotion_kind: kind of type promotion applied to tensor inputs, `None` means no type promotion
         convert_input_to_bool: some logical ops require inputs are converted to bool
+        symint_args: decomp_fn receives the SymInts from the FX graph, and its
+            symbolic results are returned as sympy. Only takes effect when
+            lowering_dict is the global lowerings dict.
     """
 
     @functools.wraps(decomp_fn)
     def wrapped(*args, **kwargs):
         args: list[Any] = list(args)
         kwargs: dict[str, Any] = dict(kwargs)
+        if not symint_args and _contains_symtype((args, kwargs)):
+            args, kwargs = pytree.tree_map(_sym_to_expr, (args, kwargs))
         unpacked = False
         # TODO maybe we need to use pytrees here
         if len(args) == 1 and isinstance(args[0], (list, tuple)):
@@ -582,6 +626,8 @@ def _register_lowering(
             args = [args]
 
         out = decomp_fn(*args, **kwargs)
+        if symint_args:
+            out = pytree.tree_map(_sym_to_expr, out)
         validate_ir(out)
 
         return out
@@ -589,6 +635,11 @@ def _register_lowering(
     aten_fn = get_overloads(aten_fn)
 
     lowering_dict.update(dict.fromkeys(aten_fn, wrapped))
+    if lowering_dict is lowerings:
+        if symint_args:
+            symint_lowerings.update(aten_fn)
+        else:
+            symint_lowerings.difference_update(aten_fn)
     return wrapped
 
 
@@ -599,6 +650,7 @@ def register_lowering(
     | None = ELEMENTWISE_TYPE_PROMOTION_KIND.DEFAULT,
     convert_input_to_bool=False,
     lowering_dict=lowerings,
+    symint_args=False,
 ) -> Callable[[Callable[_P, _T]], Callable[_P, _T]]:
     """
     Shim to support decorator syntax.
@@ -610,6 +662,7 @@ def register_lowering(
         type_promotion_kind=type_promotion_kind,
         convert_input_to_bool=convert_input_to_bool,
         lowering_dict=lowering_dict,
+        symint_args=symint_args,
     )
 
 
@@ -9133,19 +9186,16 @@ register_lowering(aten.sub.Scalar, type_promotion_kind=None)(
 @register_lowering(aten.addcmul, broadcast=True)
 def addcmul(self, tensor1, tensor2, *, value=1):
     """
-    Computes self + value * tensor1 * tensor2 using FMA for better precision.
+    Computes self + value * tensor1 * tensor2 using FMA to match eager rounding.
 
-    Matches eager CUDA kernel order: self + value * (tensor1 * tensor2)
-    This is computed as: fma(value, tensor1 * tensor2, self)
+    Uses a single FMA for value=1 (CPU/CUDA/XPU) and value=-1 (CPU/CUDA), and
+    fma(value, tensor1 * tensor2, self) otherwise for supported floating-point
+    dtypes (half/bfloat16/float32/float64 on CPU; all floating-point on CUDA/XPU).
+    Integer types fall back to regular arithmetic.
 
-    Note: FMA is used for floating-point types on CUDA and ROCm (via tl.fma). For
-    integer types we fall back to regular arithmetic since FMA doesn't support integers.
-
-    For floating-point types, we use mul_rn (round-to-nearest multiplication)
-    to force rounding of the product before the FMA. This prevents Triton's
-    compiler from fusing the multiplication with the FMA, matching eager's
-    rounding behavior. On ROCm, mul_rn falls back to regular multiplication since
-    libdevice.mul_rn is not available; the FMA itself (tl.fma) is still used.
+    For general values, mul_rn forces rounding of tensor1 * tensor2 before the
+    FMA on Triton/CUDA (falling back to regular multiply on ROCm and C++, which
+    compiles with -ffp-contract=off).
     """
     dtype = get_promoted_dtype(
         self,
@@ -9159,19 +9209,17 @@ def addcmul(self, tensor1, tensor2, *, value=1):
     t2_loader = tensor2.make_loader()
 
     device = self.get_device()
-    use_fma = (
-        dtype.is_floating_point
-        and device is not None
-        and device.type in ["cuda", "xpu"]
-    )
+    use_fma = inductor_prims.addcmul_uses_fma(device, dtype)
+    use_single_fma = inductor_prims.addcmul_uses_single_fma(device, dtype, value)
 
     def inner_fn(idx):
         self_val = self_loader(idx)
         t1_val = t1_loader(idx)
         t2_val = t2_loader(idx)
 
-        if value == 1 and use_fma:
-            return ops.fma(t1_val, t2_val, self_val)
+        if use_single_fma:
+            t1_arg = ops.neg(t1_val) if value == -1 else t1_val
+            return ops.fma(t1_arg, t2_val, self_val)
 
         # Match eager order: self + value * (tensor1 * tensor2)
         # Compute tensor1 * tensor2 first
@@ -9709,31 +9757,9 @@ def sym_numel(a):
     return a.get_numel()
 
 
-def _unwrap_symbolic_magic_arg(x):
-    if isinstance(x, SymTypes):
-        return x.node.expr
-    if isinstance(x, (int, float, bool)):
-        return sympy.sympify(x)
-    return x
-
-
-for method, func in magic_methods.items():
-
-    @register_lowering(method_to_operator(method))
-    def wrapped(*args, _func=func, **kwargs):
-        node = V.graph.current_node
-        meta_val = node.meta.get("val") if node is not None else None
-        if isinstance(meta_val, SymTypes):
-            return meta_val.node.expr
-        if any(
-            isinstance(x, (SymTypes, sympy.Basic))
-            for x in itertools.chain(args, kwargs.values())
-        ):
-            return _func(
-                *(_unwrap_symbolic_magic_arg(x) for x in args),
-                **{k: _unwrap_symbolic_magic_arg(v) for k, v in kwargs.items()},
-            )
-        return _func(*args, **kwargs)
+for method in magic_methods:
+    op = method_to_operator(method)
+    register_lowering(op, symint_args=True)(op)
 
 
 @register_lowering(torch.sym_sum)
