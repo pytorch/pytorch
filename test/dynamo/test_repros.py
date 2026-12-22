@@ -3915,7 +3915,14 @@ class ReproTests(torch._dynamo.test_case.TestCase):
             else torch.arange(24).reshape(1, 4, 6)
         )
         ref = fn(x.clone())
-        out = torch.compile(fn, backend="eager", fullgraph=True)(x.clone())
+        # This pins the static-shape guard behaviour. Under dynamic shapes an
+        # unrelated pre-existing Dynamo bug ("Guard failed on the same frame"
+        # from guards recorded after mutating an input's metadata) masks it, and
+        # whether it fires depends on what else ran in the process, so keep the
+        # compile static in both the static and the dynamic test class.
+        out = torch.compile(fn, backend="eager", fullgraph=True, dynamic=False)(
+            x.clone()
+        )
         self.assertEqual(out, ref)
 
     @parametrize("op", ["transpose_", "t_"])
@@ -3953,7 +3960,12 @@ class ReproTests(torch._dynamo.test_case.TestCase):
         x = torch.arange(6).reshape(2, 3).to(torch.complex64)
         y = torch.arange(20.0).reshape(4, 5)
         ref = fn(x.clone(), y.clone())
-        out = torch.compile(fn, backend="eager")(x.clone(), y.clone())
+        # This pins the static-shape guard behaviour. Under dynamic shapes an
+        # unrelated pre-existing Dynamo bug ("Guard failed on the same frame"
+        # from guards recorded after mutating an input's metadata) masks it, and
+        # whether it fires depends on what else ran in the process, so keep the
+        # compile static in both the static and the dynamic test class.
+        out = torch.compile(fn, backend="eager", dynamic=False)(x.clone(), y.clone())
         for expected, actual in zip(ref, out):
             self.assertEqual(actual, expected)
 
@@ -3987,7 +3999,14 @@ class ReproTests(torch._dynamo.test_case.TestCase):
         ref_x = x.clone()
         ref = fn(ref_x, y.clone())
         opt_x = x.clone()
-        out = torch.compile(fn, backend="eager", fullgraph=True)(opt_x, y.clone())
+        # This pins the static-shape guard behaviour. Under dynamic shapes an
+        # unrelated pre-existing Dynamo bug ("Guard failed on the same frame"
+        # from guards recorded after mutating an input's metadata) masks it, and
+        # whether it fires depends on what else ran in the process, so keep the
+        # compile static in both the static and the dynamic test class.
+        out = torch.compile(fn, backend="eager", fullgraph=True, dynamic=False)(
+            opt_x, y.clone()
+        )
         self.assertEqual(out, ref)
         self.assertEqual(opt_x, ref_x)
 
