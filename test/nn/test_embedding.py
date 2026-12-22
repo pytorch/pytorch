@@ -20,6 +20,7 @@ from torch.testing._internal.common_device_type import (
     skipMeta,
     skipXPUIf,
     TEST_WITH_ROCM,
+    xfailOn,
 )
 from torch.testing._internal.common_nn import NNTestCase
 from torch.testing._internal.common_utils import (
@@ -2061,6 +2062,7 @@ class TestEmbeddingNNDeviceType(NNTestCase):
             self.assertEqual(emb.weight.grad, torch.zeros_like(emb.weight))
 
     @onlyAccelerator
+    @xfailOn("xpu", msg="https://github.com/intel/torch-xpu-ops/issues/6807")
     @dtypes(torch.float, torch.bfloat16, torch.half)
     def test_embedding_backward_deterministic_correctly_rounded(self, device, dtype):
         # In deterministic mode each gradient is the exact sum of its rows,

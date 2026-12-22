@@ -5088,10 +5088,8 @@ class TestTorchDeviceType(TestCase):
             input.scatter_(0, index, src, reduce=operation)
             self.assertEqual(input, result)
 
-    # https://github.com/intel/torch-xpu-ops/issues/5376
-    @decorateIf(unittest.expectedFailure,
-                lambda params: torch.device(params["device"]).type == "xpu"
-                and (params["dtype"].is_complex or params["dtype"] == torch.bool))
+    @xfailOn("xpu", msg="https://github.com/intel/torch-xpu-ops/issues/5376",
+             condition=lambda params: params["dtype"] == torch.bool)
     @dtypes(*floating_and_complex_types())
     @dtypesIfCPU(*all_types_and_complex_and(torch.half, torch.bool, torch.bfloat16))
     @dtypesIfCUDA(*all_types_and_complex_and(torch.half, torch.bool, torch.bfloat16))

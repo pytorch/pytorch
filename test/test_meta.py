@@ -1620,7 +1620,7 @@ class TestMeta(_TestMetaBase):
 
 
 @unMarkDynamoStrictTest
-class TestMetaDeviceType(_TestMetaBase):
+class TestMetaCudaRef(_TestMetaBase):
     # Tests whose reference stride/output comes from the accelerator kernel.
     hw_classification = HardwareClassification.ACCELERATOR
 
@@ -1747,7 +1747,7 @@ class TestMetaCore(TestCase):
     # Device-agnostic meta tests. Tests here may use the CPU eager kernel as the
     # reference; CPU is treated as the baseline device, not a hardware-specific
     # accelerator, so a CPU reference does not couple these tests to hardware.
-    # Accelerator-referenced tests live in TestMetaDeviceType instead.
+    # Accelerator-referenced tests live in TestMetaCudaRef instead.
     hw_classification = HardwareClassification.GENERIC
 
     def test_empty_quantized(self):
@@ -3178,7 +3178,7 @@ class TestMetaKernelRegistrations(TestCase):
 
 
 instantiate_device_type_tests(TestMeta, globals(), allow_xpu=True)
-instantiate_device_type_tests(TestMetaDeviceType, globals(), except_for=("cpu",), allow_xpu=True)
+instantiate_device_type_tests(TestMetaCudaRef, globals(), except_for=("cpu",), allow_xpu=True)
 
 
 def print_op_str_if_not_supported(op_str):
