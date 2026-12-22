@@ -9722,6 +9722,11 @@ class Scheduler:
             if device is None or not is_gpu(device.type):
                 return False
             numel = sympy_product(node.group[1])
+            # Same dynamic-shape rule as ConcatKernel's foreach copies.
+            if numel.free_symbols and (
+                device.type == "mtia" or not config.combo_kernel_foreach_dynamic_shapes
+            ):
+                return False
             return V.graph.sizevars.optimization_hint(numel) <= _CONCAT_SLICE_MAX_NUMEL
 
         # Pool across concats: many cats each contribute one small writer

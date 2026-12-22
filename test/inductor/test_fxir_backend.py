@@ -571,9 +571,10 @@ class FxirTestCase(InductorTestCase):
 
         args = [torch.randn(length, device=self.device)]
 
-        # Since this test generates random numbers, check metadata only.
+        # Since this test generates random numbers, check metadata only. The two
+        # randn slice writers are horizontally fused.
         (gm,) = self._compile_and_check(
-            foo, args, expected_num_triton_kernels=3, metadata_only=True
+            foo, args, expected_num_triton_kernels=2, metadata_only=True
         )
 
         # Check for as_strided. We map ReinterpretView to this.
