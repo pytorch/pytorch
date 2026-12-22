@@ -1535,8 +1535,7 @@ def _extract_fwd_bwd_modules(
                         f"i={i}, no_vc_check_start_idx={no_vc_check_start_idx}, len(saved_values)={len(saved_values)}"
                     )
 
-        # Now, we re-generate the fwd/bwd graphs.
-        # NB: This might increase compilation time, but I doubt it matters
+        # Now, we re-generate the fwd graph, and the bwd graph if its inputs changed.
         # Convention for saved acts is (tensors_with_vc_check, tensors_no_vc_check, opaque_objects, symints, opaque_nodes)
         fwd_graph = _extract_graph_with_inputs_outputs(
             joint_module.graph,

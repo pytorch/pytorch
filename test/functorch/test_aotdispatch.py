@@ -8670,7 +8670,7 @@ class TestPartitioning(AOTTestCase):
             self.assertIn("def forward(", payload)
 
     @unittest.skipIf(not USE_NETWORKX, "networkx not available")
-    def test_partitioned_modules_are_not_compiled(self):
+    def test_partitioned_modules_are_lazy(self):
         modules = []
 
         def partition_fn(joint_module, joint_inputs, **kwargs):
