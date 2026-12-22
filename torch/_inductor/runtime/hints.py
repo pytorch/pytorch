@@ -14,6 +14,7 @@ from torch.utils._triton import has_triton_package
 # launches with (written by _KernelConfigs in codegen/wrapper.py, read by
 # cached_autotune).
 KERNEL_CONFIGS_NAME = "KERNEL_CONFIGS"
+REDUCTION_ORDER_NAME = "REDUCTION_ORDER"
 
 
 # The following maximums only apply to runtime autotuning, when using FixedTritonConfig one may see larger values
@@ -366,6 +367,8 @@ class InductorMeta(typing.TypedDict, total=False):
     coordinate_descent_tuning: bool
     coordinate_descent_search_radius: int
     coordinate_descent_check_all_directions: bool
+    # Config-derived: reductions read the module's REDUCTION_ORDER global.
+    per_kernel_reduction_order: bool
 
     # Per-kernel metadata (inductor_meta_per_kernel)
     no_x_dim: bool
@@ -393,6 +396,8 @@ class InductorMeta(typing.TypedDict, total=False):
     strict_reduction_rblock: int
     kernel_num_gb: float
     kernel_flop: int
+    # Per-kernel codegen flag (emitted when per_kernel_reduction_order is on).
+    has_welford: bool
 
     # Kernel identity / launch (codegen_kernel literal)
     grid_type: str
@@ -425,6 +430,9 @@ class InductorMeta(typing.TypedDict, total=False):
     declared_constexpr_names: list[str]
     config_args: typing.Any
     use_fast_triton_launcher: bool
+    # Set by CachingAutotunerPlugin.prepare_reduction_autotune to request
+    # INNER_TREE ordering, enable_fp_fusion=False, and a salted configs_hash.
+    reduction_order_strict: bool
 
 
 class HalideInputSpec(typing.NamedTuple):
