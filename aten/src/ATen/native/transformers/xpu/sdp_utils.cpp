@@ -75,6 +75,28 @@ bool check_nested_dropout_xpu(sdp_params const& params, bool debug) {
   return false;
 }
 
+inline bool check_nested_flash_hardware_support(
+    sdp_params const& params,
+    bool debug) {
+  constexpr auto supported_architectures =
+      std::to_array<sycl::ext::oneapi::experimental::architecture>({
+          sycl::ext::oneapi::experimental::architecture::intel_gpu_bmg_g21,
+          sycl::ext::oneapi::experimental::architecture::intel_gpu_bmg_g31});
+  auto* device_prop = at::xpu::getCurrentDeviceProperties();
+  if (std::find(
+          supported_architectures.begin(),
+          supported_architectures.end(),
+          device_prop->architecture) == supported_architectures.end()) {
+    if (debug) {
+      TORCH_WARN(
+          "XPU nested flash attention fallback requires a BMG G21/G31 device. "
+          "Supported architectures are: intel_gpu_bmg_g21, intel_gpu_bmg_g31.");
+    }
+    return false;
+  }
+  return true;
+}
+
 inline bool check_flash_attention_datatype(
     sdp_params const& params,
     bool debug) {
@@ -230,11 +252,14 @@ bool can_use_flash_attention(sdp_params const& params, bool debug) {
 
   if (has_for_nested_inputs(params)) {
     // The XPU nested flash fallback materializes the operands and runs the
-    // dense kernel once per constituent, forward-only. Hardware support is
-    // already checked by check_flash_attention_hardware_support above (PVC and
-    // BMG).
+    // dense SYCL-TLA kernel once per constituent, forward-only. Gate nested
+    // flash to BMG to match PLATFORM_SUPPORTS_FLASH_ATTENTION_XPU: PVC AOT
+    // builds with IGC 2.11 miscompile SYCL-TLA flash kernels (producing NaNs
+    // and mismatches in test_native_mha and nested SDPA on PVC CI). Nested
+    // mem-efficient attention remains enabled on all XPU architectures.
     constexpr auto nested_constraints =
         std::to_array<bool (*)(sdp_params const&, bool)>({
+            check_nested_flash_hardware_support,
             check_nested_causal_xpu,
             check_nested_dropout_xpu,
             check_requires_grad_and_nested,

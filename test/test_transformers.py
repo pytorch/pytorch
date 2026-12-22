@@ -37,7 +37,6 @@ from torch.testing._internal.common_device_type import (
 import torch.utils.cpp_extension
 from torch.testing._internal.common_nn import NNTestCase
 from torch.testing._internal.common_utils import (
-    IS_WINDOWS,
     TEST_WITH_ROCM,
     isRocmArchAnyOf,
     MI350_ARCH,
@@ -84,7 +83,6 @@ from torch.testing._internal.common_cuda import (
     tf32_enabled,
 )
 from torch.testing._internal.common_xpu import PLATFORM_SUPPORTS_FLASH_ATTENTION_XPU
-from torch.xpu._utils import get_xpu_codename, XPUCodename
 
 SdpaShape = namedtuple('Sdpa_Shape', ['batch', 'num_heads', 'seq_len', 'head_dim'])
 Tolerances = namedtuple('Tolerances', ['atol', 'rtol'])
@@ -7617,10 +7615,10 @@ class TestSDPAXpuOnly(NNTestCase):
         q = make_tensor(size).transpose(1, 2)
         k = make_tensor(size).transpose(1, 2)
         v = make_tensor(size).transpose(1, 2)
-        # Nested flash shares check_flash_attention_hardware_support (PVC and
-        # BMG on non-Windows builds).
-        flash_xpu = not IS_WINDOWS and get_xpu_codename() in (XPUCodename.PVC, XPUCodename.BMG)
-        if dropout == 0.0 and not is_causal and flash_xpu:
+        # The nested flash fallback is BMG-only
+        # (check_nested_flash_hardware_support), matching
+        # PLATFORM_SUPPORTS_FLASH_ATTENTION_XPU.
+        if dropout == 0.0 and not is_causal and PLATFORM_SUPPORTS_FLASH_ATTENTION_XPU:
             expected = SDPBackend.FLASH_ATTENTION
         else:
             expected = SDPBackend.MATH
@@ -7634,8 +7632,8 @@ class TestSDPAXpuOnly(NNTestCase):
     @parametrize("dtype", [torch.float16, torch.bfloat16])
     def test_nested_fused_sdpa_vs_math_xpu(self, device, dtype: torch.dtype):
         # Exercises the XPU nested mem-efficient fallback on every XPU device
-        # and the nested flash fallback on PVC and BMG (including ragged
-        # lengths and head broadcasting) so PVC CI covers both paths directly.
+        # (including PVC CI) and the nested flash fallback on BMG, covering
+        # ragged lengths and head broadcasting.
         q = torch.nested.nested_tensor(
             [torch.randn(s, 1, 64, device=device, dtype=dtype) for s in (1, 17, 64)]
         ).transpose(1, 2)
@@ -7656,7 +7654,7 @@ class TestSDPAXpuOnly(NNTestCase):
             refs.append(ref)
 
         backends = [SDPBackend.EFFICIENT_ATTENTION]
-        if not IS_WINDOWS and get_xpu_codename() in (XPUCodename.PVC, XPUCodename.BMG):
+        if PLATFORM_SUPPORTS_FLASH_ATTENTION_XPU:
             backends.append(SDPBackend.FLASH_ATTENTION)
         atol, rtol = (1e-2, 1e-2) if dtype == torch.float16 else (2e-2, 2e-2)
         for backend in backends:
@@ -7676,13 +7674,14 @@ class TestSDPAXpuOnly(NNTestCase):
         k = make_tensor(size).transpose(1, 2)
         v = make_tensor(size).transpose(1, 2)
         # Assert the rejection warning as well as the error so the test shows
-        # which gate fired: on PVC/BMG the causal/dropout gate itself, on
-        # non-flash XPU architectures the flash hardware/availability gate.
+        # which gate fired: on BMG the causal/dropout gate itself, on PVC and
+        # other XPU architectures the nested flash hardware gate (or the PVC
+        # dropout / flash availability gate).
         with sdpa_kernel(backends=[SDPBackend.FLASH_ATTENTION]):
-            with self.assertWarnsRegex(UserWarning, r"dropout|flash attention"):
+            with self.assertWarnsRegex(UserWarning, r"dropout|BMG G21/G31|flash attention"):
                 with self.assertRaisesRegex(RuntimeError, "No available kernel"):
                     F.scaled_dot_product_attention(q, k, v, attn_mask=None, dropout_p=0.7, is_causal=False)
-            with self.assertWarnsRegex(UserWarning, r"is_causal|flash attention"):
+            with self.assertWarnsRegex(UserWarning, r"is_causal|BMG G21/G31|flash attention"):
                 with self.assertRaisesRegex(RuntimeError, "No available kernel"):
                     F.scaled_dot_product_attention(q, k, v, attn_mask=None, dropout_p=0.0, is_causal=True)
         with sdpa_kernel(backends=[SDPBackend.EFFICIENT_ATTENTION]):
