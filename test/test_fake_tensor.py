@@ -29,11 +29,16 @@ import torch.testing._internal.optests as optests
 import torch.utils._pytree as pytree
 from torch import distributed as dist
 from torch._C._functorch import _add_batch_dim, get_unwrapped, is_batchedtensor
+from torch._decomp import get_decompositions
 from torch._dispatch.python import enable_python_dispatcher
 from torch._dynamo.source import LocalSource
 from torch._dynamo.testing import make_test_cls_with_patches, rand_strided
 from torch._guards import tracing, TracingContext
 from torch._higher_order_ops.scan import scan
+from torch._prims_common import (
+    is_channels_last_contiguous_or_false,
+    is_contiguous_or_false,
+)
 from torch._subclasses.fake_tensor import (
     _CacheKeyState,
     _check_for_subclass_arg,
@@ -134,6 +139,32 @@ XPU_SLOW_CONV2D_SKIP = "XPU lacks aten::_slow_conv2d_forward for mixed cpu/xpu c
 def expectedFailurePropagateRealTensors(fn):
     fn._expected_failure_propagate_real_tensors = True
     return fn
+
+
+# Inputs for the batch norm layout tests. The stride of a size-1 dimension is
+# arbitrary, and such a tensor can be contiguous in more than one format.
+BATCH_NORM_INPUTS = {
+    "contiguous": lambda: torch.randn(2, 3, 4, 5),
+    "channels_last": lambda: torch.randn(2, 3, 4, 5).to(
+        memory_format=torch.channels_last
+    ),
+    "channels_last_3d": lambda: torch.randn(2, 3, 4, 5, 6).to(
+        memory_format=torch.channels_last_3d
+    ),
+    "transposed_3d": lambda: torch.randn(2, 3, 4).transpose(1, 2),
+    "permuted_4d": lambda: torch.randn(5, 4, 3, 2).permute(3, 2, 0, 1),
+    "sliced": lambda: torch.randn(2, 3, 4, 10)[..., ::2],
+    "size1_stride": lambda: torch.randn(2, 4).as_strided((2, 1, 4), (4, 999, 1)),
+    "size1_batch": lambda: torch.randn(1, 3, 4, 5).to(
+        memory_format=torch.channels_last
+    ),
+    "size1_channel": lambda: torch.randn(2, 1, 4, 5).to(
+        memory_format=torch.channels_last
+    ),
+    "size1_spatial": lambda: torch.randn(2, 3, 1, 1).to(
+        memory_format=torch.channels_last
+    ),
+}
 
 
 class _TestFakeTensorHelpers:
@@ -1113,6 +1144,160 @@ class TestFakeTensor(_TestFakeTensorHelpers, TestCase):
             fake_out = model.forward(x, w, b)
         eager_out = model.forward(x, w, b)
         self.assertEqual(fake_out.stride(), eager_out.stride())
+
+    @parametrize("layout", list(BATCH_NORM_INPUTS))
+    @parametrize("training,stats", [(True, True), (True, False), (False, True)])
+    def test_batch_norm_cpu_strides(self, layout, training, stats):
+        # The CPU kernel chooses the memory format of its output, see
+        # https://github.com/pytorch/pytorch/issues/192668
+        x = BATCH_NORM_INPUTS[layout]()
+        c = x.size(1)
+        weight, bias = torch.ones(c), torch.zeros(c)
+        if stats:
+            op = aten.native_batch_norm.default
+            args = (x, weight, bias, torch.zeros(c), torch.ones(c), training, 0.1, 1e-5)
+        else:
+            op = aten._native_batch_norm_legit.no_stats
+            args = (x, weight, bias, training, 0.1, 1e-5)
+        eager = op(*args)[0]
+        with FakeTensorMode(allow_non_fake_inputs=True):
+            fake = op(*args)[0]
+        self.assertEqual(fake.stride(), eager.stride())
+
+    def test_batch_norm_cpu_strides_noncontiguous_weight(self):
+        # Such a weight takes the kernel off its contiguous path, which changes
+        # the format it picks for an input that is contiguous in both formats.
+        x = torch.randn(2, 2, 1, 1).to(memory_format=torch.channels_last)
+        weight = torch.ones(4)[::2]
+        args = (x, weight, None, torch.zeros(2), torch.ones(2), True, 0.1, 1e-5)
+        eager = aten.native_batch_norm.default(*args)[0]
+        with FakeTensorMode(allow_non_fake_inputs=True):
+            fake = aten.native_batch_norm.default(*args)[0]
+        self.assertEqual(fake.stride(), eager.stride())
+
+    @parametrize("layout", list(BATCH_NORM_INPUTS))
+    @parametrize("train", [False, True])
+    @parametrize("grad_like_input", [False, True])
+    def test_batch_norm_backward_cpu_strides(self, layout, train, grad_like_input):
+        # The kernel's contiguous path needs grad_out and the input to have the
+        # same format. randn_like keeps the dimension order of the input, but is
+        # always dense.
+        x = BATCH_NORM_INPUTS[layout]()
+        grad_out = torch.randn_like(x) if grad_like_input else torch.randn(x.shape)
+        c = x.size(1)
+        args = (grad_out, x, torch.ones(c), torch.zeros(c), torch.ones(c))
+        args += (torch.zeros(c), torch.ones(c), train, 1e-5, [True, True, True])
+        eager = aten.native_batch_norm_backward.default(*args)[0]
+        with FakeTensorMode(allow_non_fake_inputs=True):
+            fake = aten.native_batch_norm_backward.default(*args)[0]
+        self.assertEqual(fake.stride(), eager.stride())
+
+    @parametrize(
+        "layout,num_copies",
+        [
+            ("contiguous", 0),
+            ("channels_last", 0),
+            ("channels_last_3d", 0),
+            ("transposed_3d", 1),
+            ("permuted_4d", 1),
+        ],
+    )
+    @parametrize("tracing_mode", ["fake", "symbolic"])
+    @parametrize("backward", [False, True])
+    def test_batch_norm_cpu_decomp_copies(
+        self, layout, num_copies, tracing_mode, backward
+    ):
+        # The decompositions copy only when the strides have to change.
+        forward_op = aten._native_batch_norm_legit.no_stats
+        backward_op = aten.native_batch_norm_backward.default
+
+        def fn(x, stat):
+            if backward:
+                weight_and_stats = (stat, stat, stat, stat, stat)
+                return backward_op(
+                    x, x, *weight_and_stats, True, 1e-5, [True, False, False]
+                )[0]
+            return forward_op(x, stat, stat, True, 0.1, 1e-5)[0]
+
+        x = BATCH_NORM_INPUTS[layout]()
+        gm = make_fx(
+            fn,
+            decomposition_table=get_decompositions([forward_op, backward_op]),
+            tracing_mode=tracing_mode,
+        )(x, torch.ones(x.size(1)))
+        targets = [n.target for n in gm.graph.nodes]
+        self.assertNotIn(forward_op, targets)
+        self.assertNotIn(backward_op, targets)
+        copy_ops = (
+            aten._to_copy.default,
+            aten.clone.default,
+            aten.contiguous.default,
+            aten.copy.default,
+            aten.copy_.default,
+        )
+        copies = [t for t in targets if t in copy_ops]
+        self.assertEqual(len(copies), num_copies, msg=gm.code)
+
+    @parametrize(
+        "make_input",
+        [
+            subtest(
+                lambda n: torch.empty(n, 3, 4, 6, memory_format=torch.channels_last),
+                name="channels_last",
+            ),
+            subtest(
+                lambda n: torch.empty(n, 3, 4, 6, memory_format=torch.channels_last)[
+                    ..., ::2
+                ],
+                name="channels_last_sliced",
+            ),
+            subtest(lambda n: torch.empty(n, 4, 3).transpose(1, 2), name="transposed"),
+        ],
+    )
+    @parametrize("contiguous_weight", [False, True])
+    @parametrize("backward", [False, True])
+    def test_batch_norm_cpu_format_unbacked(
+        self, make_input, contiguous_weight, backward
+    ):
+        # An unbacked size must not turn a channels-last output into a contiguous one.
+        def formats(n):
+            x = make_input(n)
+            stat = torch.ones(3)
+            weight = stat if contiguous_weight else torch.ones(6)[::2]
+            if backward:
+                args = (torch.empty_like(x), x, weight, stat, stat, stat, stat)
+                out = aten.native_batch_norm_backward.default(
+                    *args, True, 1e-5, [True, False, False]
+                )[0]
+            else:
+                args = (x, weight, None, stat, stat, True, 0.1, 1e-5)
+                out = aten.native_batch_norm.default(*args)[0]
+            channels_last = is_channels_last_contiguous_or_false(out)
+            return is_contiguous_or_false(out), channels_last
+
+        with FakeTensorMode(shape_env=ShapeEnv()):
+            fake = formats(torch.ones(4).nonzero().shape[0])
+        self.assertEqual(fake, formats(4))
+
+    @parametrize("spatial_dim", [2, 3])
+    @parametrize("backward", [False, True])
+    def test_batch_norm_cpu_unbacked_no_guard(self, spatial_dim, backward):
+        # The format that suggest_memory_format picks for these shapes depends on the
+        # unbacked size, and asking for it raises GuardOnDataDependentSymNode.
+        with FakeTensorMode(shape_env=ShapeEnv()):
+            shape = [2, 1, 1, 1]
+            shape[spatial_dim] = torch.ones(3).nonzero().shape[0] + 1
+            x = torch.empty(shape, memory_format=torch.channels_last)
+            stat = torch.ones(1)
+            if backward:
+                args = (torch.empty(shape), x, stat, stat, stat, stat, stat)
+                out = aten.native_batch_norm_backward.default(
+                    *args, True, 1e-5, [True, False, False]
+                )[0]
+            else:
+                args = (x, stat, None, stat, stat, True, 0.1, 1e-5)
+                out = aten.native_batch_norm.default(*args)[0]
+        self.assertEqual(out.dim(), 4)
 
     def test_private_convolution_symint(self):
         shape_env = ShapeEnv()
