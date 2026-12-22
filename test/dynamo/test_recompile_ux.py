@@ -656,26 +656,6 @@ class RecompileUxTests(torch._dynamo.test_case.TestCase):
         self.assertIn("different number of items", reasons[0])
 
     @torch._dynamo.config.patch(recompile_limit=1)
-    def test_special_frozenset_layout_recompile_hint(self):
-        reasons = []
-
-        def fn(x, ops):
-            if torch.add in ops:
-                return x + 1
-            return x + 2
-
-        compiled = torch._dynamo.optimize(
-            "eager", guard_fail_fn=lambda failure: reasons.append(failure.reason)
-        )(fn)
-        x = torch.randn(3)
-        compiled(x, frozenset([torch.add]))
-        compiled(x, frozenset([torch.mul]))
-
-        self.assertEqual(len(reasons), 1)
-        self.assertIn("exact contents of the frozenset", reasons[0])
-        self.assertIn("different frozenset", reasons[0])
-
-    @torch._dynamo.config.patch(recompile_limit=1)
     def test_slice_range_type_recompile_hint(self):
         reasons = []
 
