@@ -37,7 +37,14 @@ from torch._inductor.compile_fx import compile_fx, compile_fx_inner
 from torch._inductor.cpp_builder import CppTorchDeviceOptions
 from torch._inductor.exc import InductorError
 from torch._inductor.graph import GraphLowering
+from torch._inductor.pattern_matcher import (
+    CallFunction,
+    KeywordArg,
+    PatternMatcherPass,
+    register_graph_pattern,
+)
 from torch._inductor.utils import fresh_cache, timed
+from torch._inductor.virtualized import V
 from torch._prims_common import is_float_dtype
 from torch.autograd.functional import vjp
 from torch.fx.experimental.proxy_tensor import make_fx
@@ -6264,6 +6271,38 @@ class CPUReproTests(TestCase):
                 actual = torch.compile(fn, backend="inductor", fullgraph=True)(x, c)
                 self.assertEqual(actual[0], expected[0])
                 self.assertEqual(actual[1], expected[1])
+
+    @config.patch(emulate_precision_casts=True)
+    def test_emulate_precision_casts_replace_by_example(self):
+        # Ops inserted by the pattern matcher have to round like the same ops
+        # written inline, i.e. they must keep low_precision_pointwise_barrier.
+        def replacement(x, y):
+            return x * y + y
+
+        patterns = PatternMatcherPass()
+
+        @register_graph_pattern(
+            CallFunction(torch.ops.aten.mul.Tensor, KeywordArg("x"), KeywordArg("y")),
+            pass_dict=patterns,
+        )
+        def mul_to_mul_add(match, x, y):
+            with V.fake_mode:
+                match.replace_by_example(replacement, [x, y])
+
+        def custom_pass(graph):
+            self.assertEqual(patterns.apply(graph), 1)
+
+        generator = torch.Generator().manual_seed(0)
+        for dtype in (torch.bfloat16, torch.float16):
+            x = torch.randn(1024, generator=generator).to(dtype)
+            y = torch.randn(1024, generator=generator).to(dtype)
+            for simdlen in simd_lengths_to_test():
+                with config.patch(
+                    {"cpp.simdlen": simdlen, "post_grad_custom_post_pass": custom_pass}
+                ):
+                    torch._dynamo.reset()
+                    actual = torch.compile(lambda x, y: x * y, fullgraph=True)(x, y)
+                    self.assertEqual(actual, replacement(x, y), atol=0, rtol=0)
 
     @config.patch(emulate_precision_casts=True)
     def test_emulate_precision_casts_explicit_fp16_cast_mul_overflow(self):

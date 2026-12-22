@@ -1591,11 +1591,12 @@ class ReplacementPatternEntry(PatternEntry):
                     )
                     _merge_custom_context(result.meta, custom_context)
                     # This function copy-pastes the replacement graph into
-                    # the graph. If the replacement graph had any eager_input_vals,
-                    # we propagate those over (val/tensor_meta are handled by
-                    # _transfer_meta above).
-                    if "eager_input_vals" in node.meta:
-                        result.meta["eager_input_vals"] = node.meta["eager_input_vals"]
+                    # the graph. If the replacement graph had any eager_input_vals
+                    # or low_precision_pointwise_barrier, we propagate those over
+                    # (val/tensor_meta are handled by _transfer_meta above).
+                    for key in ("eager_input_vals", "low_precision_pointwise_barrier"):
+                        if key in node.meta:
+                            result.meta[key] = node.meta[key]
                     return result
                 if node.op == "get_attr":
                     # If the replacement graph contains a HOP, the subgraphs of the HOP are "get_attr" nodes.
