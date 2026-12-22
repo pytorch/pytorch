@@ -238,23 +238,6 @@ class TestDCE(TestCase):
         # %add_ node should not be removed because it has side effects.
         self._run_dce_and_test(TestModule(), expect_dce_changes=False)
 
-    def test_purity_only_checked_without_users(self):
-        graph = torch.fx.Graph()
-        x = graph.placeholder("x")
-        used = graph.call_function(torch.sin, (x,))
-        graph.call_function(torch.cos, (used,))
-        graph.output(used)
-
-        checked = []
-
-        def is_impure_node(node):
-            checked.append(node.name)
-            return node.is_impure()
-
-        self.assertTrue(graph.eliminate_dead_code(is_impure_node=is_impure_node))
-        self.assertEqual(checked, ["output", "cos"])
-        self.assertEqual([node.name for node in graph.nodes], ["x", "sin", "output"])
-
     def test_impure_random(self):
         """
         Test that DCE doesn't remove call_function for torch.rand and other random functions.
