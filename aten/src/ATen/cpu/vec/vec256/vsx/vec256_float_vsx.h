@@ -461,13 +461,13 @@ class Vectorized<float> {
   }
 
   DEFINE_MEMBER_OP(operator==, float, vec_cmpeq)
-  DEFINE_MEMBER_OP(operator!=, float, vec_cmpne)
+  DEFINE_MEMBER_OP(operator!=, float, vec_cmpne_fp)
   DEFINE_MEMBER_OP(operator<, float, vec_cmplt)
   DEFINE_MEMBER_OP(operator<=, float, vec_cmple)
   DEFINE_MEMBER_OP(operator>, float, vec_cmpgt)
   DEFINE_MEMBER_OP(operator>=, float, vec_cmpge)
   DEFINE_MEMBER_OP_AND_ONE(eq, float, vec_cmpeq)
-  DEFINE_MEMBER_OP_AND_ONE(ne, float, vec_cmpne)
+  DEFINE_MEMBER_OP_AND_ONE(ne, float, vec_cmpne_fp)
   DEFINE_MEMBER_OP_AND_ONE(lt, float, vec_cmplt)
   DEFINE_MEMBER_OP_AND_ONE(le, float, vec_cmple)
   DEFINE_MEMBER_OP_AND_ONE(gt, float, vec_cmpgt)

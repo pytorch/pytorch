@@ -181,12 +181,22 @@ vec_max_nan<vfloat64>(const vfloat64& a, const vfloat64& b) {
   return ret;
 }
 
+// Clang compares the bit patterns in vec_cmpne() for vector double, and for
+// vector float when POWER9 vector instructions are enabled, so NaN != NaN is
+// false there. vec_cmpeq() is a floating-point comparison with every compiler.
+C10_ALWAYS_INLINE vbool32 vec_cmpne_fp(const vfloat32& a, const vfloat32& b) {
+  return vec_not(vec_cmpeq(a, b));
+}
+C10_ALWAYS_INLINE vbool64 vec_cmpne_fp(const vfloat64& a, const vfloat64& b) {
+  return vec_not(vec_cmpeq(a, b));
+}
+
 // Vectorizes min/max function which returns nan if any side is nan
 #define C10_VSX_VEC_NAN_PROPAG(name, type, btype, func)       \
   C10_ALWAYS_INLINE type name(const type& a, const type& b) { \
     type tmp = func(a, b);                                    \
-    btype nan_a = vec_cmpne(a, a);                            \
-    btype nan_b = vec_cmpne(b, b);                            \
+    btype nan_a = vec_cmpne_fp(a, a);                         \
+    btype nan_b = vec_cmpne_fp(b, b);                         \
     tmp = vec_sel(tmp, a, nan_a);                             \
     return vec_sel(tmp, b, nan_b);                            \
   }
