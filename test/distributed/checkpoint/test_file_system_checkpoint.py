@@ -248,9 +248,14 @@ class TestDistributedStateDictSaveLoadWithSharedTensor(_CheckpointContinuousTest
 class TestDistributedReshardOnLoad(_CheckpointContinuousTest):
     hw_classification = HardwareClassification.ACCELERATOR
 
-    def get_file_path(self) -> str:
+    def get_file_path(self, device_type: str) -> str:
         paths = [tempfile.mkdtemp()] if dist.get_rank() == 0 else [None]
-        dist.broadcast_object_list(paths)
+        device = (
+            None
+            if dist.get_backend() == dist.Backend.GLOO
+            else torch.device(device_type)
+        )
+        dist.broadcast_object_list(paths, device=device)
         return paths[0]
 
     def load_tensor(self, tensor: ShardedTensor, device_type: str) -> torch.Tensor:
@@ -265,7 +270,7 @@ class TestDistributedReshardOnLoad(_CheckpointContinuousTest):
     @skip_if_lt_x_gpu(2)
     def test_load_with_different_shard_plan(self, device) -> None:
         device_type = torch.device(device).type
-        path = self.get_file_path()
+        path = self.get_file_path(device_type)
 
         # We hardcode the assumption of how many shards are around
         self.assertEqual(self.world_size, dist.get_world_size())
@@ -383,7 +388,7 @@ class TestDistributedReshardOnLoad(_CheckpointContinuousTest):
     @skip_if_lt_x_gpu(2)
     def test_load_rowwise_to_colwise(self, device) -> None:
         device_type = torch.device(device).type
-        path = self.get_file_path()
+        path = self.get_file_path(device_type)
         self.assertEqual(self.world_size, dist.get_world_size())
 
         # pyre-fixme [28]: Unexpected keyword argument `dim` to call `dist._sharding_spec.api.ChunkShardingSpec.__init__`.
@@ -437,7 +442,7 @@ class TestDistributedReshardOnLoad(_CheckpointContinuousTest):
 
     @skip_if_lt_x_gpu(2)
     def test_save_load_bytes(self, device) -> None:
-        path = self.get_file_path()
+        path = self.get_file_path(torch.device(device).type)
 
         state_dict_to_save = {"bytes0": [1], "bytes1": "string"}
 
@@ -455,7 +460,7 @@ class TestDistributedReshardOnLoad(_CheckpointContinuousTest):
     @skip_if_lt_x_gpu(2)
     def test_switch_between_sharded_tensor_to_tensor(self, device) -> None:
         device_type = torch.device(device).type
-        path = self.get_file_path()
+        path = self.get_file_path(device_type)
         tensor_size = 32
 
         specs = [
