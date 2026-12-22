@@ -19,10 +19,12 @@ from torch.fx.experimental.symbolic_shapes import DimDynamic, ShapeEnv
 from torch.testing._internal.common_cuda import BF16X9_SUPPORTED
 from torch.testing._internal.common_device_type import instantiate_device_type_tests
 from torch.testing._internal.common_utils import (
+    decorateIf,
+    HardwareClassification,
     parametrize,
     recover_orig_fp32_precision,
 )
-from torch.testing._internal.inductor_utils import GPU_TYPE, HAS_GPU
+from torch.testing._internal.inductor_utils import HAS_TRITON
 
 
 # Pin the good-shape autotune to a single B2B candidate: select_algorithm
@@ -39,17 +41,17 @@ _B2B_GOOD_SHAPE_PIN = {
 
 
 class B2BGEMMTest(TestCase):
-    device = GPU_TYPE
+    hw_classification = HardwareClassification.ACCELERATOR
 
-    def _b2b_good_shape_case(self, f, f_32, M, N, O, P, entrance, extra=None):
+    def _b2b_good_shape_case(self, device, f, f_32, M, N, O, P, entrance, extra=None):
         """Compile f on (M, N, O, P) and assert the b2b choice is selected."""
         torch._dynamo.reset()
         counters.clear()
         with torch._inductor.config.patch(**(extra or {})):
             f_opt = torch.compile(f)
-            A = torch.randn((M, N), device=GPU_TYPE, dtype=torch.float16)
-            B = torch.randn((N, O), device=GPU_TYPE, dtype=torch.float16)
-            C = torch.randn((O, P), device=GPU_TYPE, dtype=torch.float16)
+            A = torch.randn((M, N), device=device, dtype=torch.float16)
+            B = torch.randn((N, O), device=device, dtype=torch.float16)
+            C = torch.randn((O, P), device=device, dtype=torch.float16)
             res, codes = run_and_get_code(f_opt, A, B, C)
         self.assertEqual(f_32(A, B, C), res, atol=0.1, rtol=0.01)
         self.assertGreater(counters["inductor"]["b2b_gemm"], 0)
@@ -59,7 +61,7 @@ class B2BGEMMTest(TestCase):
         b2b_gemm_pass=True,
         **{"test_configs.autotune_choice_name_regex": r"^triton_b2b_gemm_left_"},
     )
-    def test_b2b_gemm_left_assoc_good_shape(self):
+    def test_b2b_gemm_left_assoc_good_shape(self, device):
         """
         left_assoc means the pattern is (subgraph(A @ B) @ C)
         good_shape means the sizes are good for b2b_gemm
@@ -99,6 +101,7 @@ class B2BGEMMTest(TestCase):
         ):
             with self.subTest(shape=(M, N, O, P)):
                 self._b2b_good_shape_case(
+                    device,
                     f,
                     f_32,
                     M,
@@ -109,35 +112,11 @@ class B2BGEMMTest(TestCase):
                     extra=None if idx == 0 else pin,
                 )
 
-    @unittest.skipUnless(
-        BF16X9_SUPPORTED, "requires CUDA 12.9+ and compute capability 10.0 or 10.3"
-    )
-    @recover_orig_fp32_precision
-    @torch._inductor.config.patch(b2b_gemm_pass=True)
-    def test_bfx9_rejects_mixed_dtype_b2b_gemm(self):
-        def fn(a, b, c):
-            return torch.mm(torch.mm(a, b).float(), c)
-
-        a = torch.randn((256, 32), device=self.device, dtype=torch.float16)
-        b = torch.randn((32, 256), device=self.device, dtype=torch.float16)
-        c = torch.randn((256, 32), device=self.device, dtype=torch.float32)
-        for precision, should_fuse in (("ieee", True), ("bfx9", False)):
-            with self.subTest(fp32_precision=precision):
-                torch.backends.cuda.matmul.fp32_precision = precision
-                torch._dynamo.reset()
-                counters.clear()
-                actual = torch.compile(fn)(a, b, c)
-                if should_fuse:
-                    self.assertGreater(counters["inductor"]["b2b_gemm"], 0)
-                else:
-                    self.assertEqual(actual, fn(a, b, c))
-                    self.assertEqual(counters["inductor"]["b2b_gemm"], 0)
-
     @torch._inductor.config.patch(
         b2b_gemm_pass=True,
         **{"test_configs.autotune_choice_name_regex": r"^triton_b2b_gemm_right_"},
     )
-    def test_b2b_gemm_right_assoc_good_shape(self):
+    def test_b2b_gemm_right_assoc_good_shape(self, device):
         """
         right_assoc means the pattern is (A @ subgraph(B @ C))
         good_shape means the sizes are good for b2b_gemm
@@ -166,6 +145,7 @@ class B2BGEMMTest(TestCase):
         ):
             with self.subTest(shape=(M, N, O, P)):
                 self._b2b_good_shape_case(
+                    device,
                     f,
                     f_32,
                     M,
@@ -178,7 +158,7 @@ class B2BGEMMTest(TestCase):
 
     @torch._dynamo.config.patch(recompile_limit=32)
     @torch._inductor.config.patch(b2b_gemm_pass=True)
-    def test_b2b_gemm_trivial_left_assoc_good_shape(self):
+    def test_b2b_gemm_trivial_left_assoc_good_shape(self, device):
         """
         trivial_left_assoc means the pattern is ((A @ B) @ C)
         good_shape means the sizes are good for b2b_gemm
@@ -194,16 +174,16 @@ class B2BGEMMTest(TestCase):
             return f(m1, m2, m3).to(torch.float16)
 
         f_opt = torch.compile(f)
-        A = torch.randn((256, 32), device=GPU_TYPE, dtype=torch.float16)
-        B = torch.randn((32, 256), device=GPU_TYPE, dtype=torch.float16)
-        C = torch.randn((256, 32), device=GPU_TYPE, dtype=torch.float16)
+        A = torch.randn((256, 32), device=device, dtype=torch.float16)
+        B = torch.randn((32, 256), device=device, dtype=torch.float16)
+        C = torch.randn((256, 32), device=device, dtype=torch.float16)
         res = f_opt(A, B, C)
         self.assertTrue(torch.allclose(f_32(A, B, C), res, atol=0.1, rtol=0.01))
         self.assertGreater(counters["inductor"]["b2b_gemm"], 0)
 
     @torch._dynamo.config.patch(recompile_limit=32)
     @torch._inductor.config.patch(b2b_gemm_pass=True)
-    def test_b2b_gemm_trivial_right_assoc_good_shape(self):
+    def test_b2b_gemm_trivial_right_assoc_good_shape(self, device):
         """
         trivial_right_assoc means the pattern is (A @ (B @ C))
         good_shape means the sizes are good for b2b_gemm
@@ -219,16 +199,16 @@ class B2BGEMMTest(TestCase):
             return f(m1, m2, m3).to(torch.float16)
 
         f_opt = torch.compile(f)
-        A = torch.randn((32, 256), device=GPU_TYPE, dtype=torch.float16)
-        B = torch.randn((256, 32), device=GPU_TYPE, dtype=torch.float16)
-        C = torch.randn((32, 256), device=GPU_TYPE, dtype=torch.float16)
+        A = torch.randn((32, 256), device=device, dtype=torch.float16)
+        B = torch.randn((256, 32), device=device, dtype=torch.float16)
+        C = torch.randn((32, 256), device=device, dtype=torch.float16)
         res = f_opt(A, B, C)
         self.assertTrue(torch.allclose(f_32(A, B, C), res, atol=0.1, rtol=0.01))
         self.assertGreater(counters["inductor"]["b2b_gemm"], 0)
 
     @torch._dynamo.config.patch(recompile_limit=32)
     @torch._inductor.config.patch(b2b_gemm_pass=True)
-    def test_b2b_gemm_bad_pattern_good_shape(self):
+    def test_b2b_gemm_bad_pattern_good_shape(self, device):
         """
         bad_pattern means the code does not contain the supported patterns
         """
@@ -239,9 +219,9 @@ class B2BGEMMTest(TestCase):
             return torch.mm(mm1, mm2)
 
         f_opt = torch.compile(f)
-        A = torch.randn((256, 32), device=GPU_TYPE, dtype=torch.float16)
-        B = torch.randn((32, 256), device=GPU_TYPE, dtype=torch.float16)
-        C = torch.randn((256, 32), device=GPU_TYPE, dtype=torch.float16)
+        A = torch.randn((256, 32), device=device, dtype=torch.float16)
+        B = torch.randn((32, 256), device=device, dtype=torch.float16)
+        C = torch.randn((256, 32), device=device, dtype=torch.float16)
         res, codes = run_and_get_code(f_opt, A, B, C)
         code = "\n".join(codes)
         self.assertTrue(torch.allclose(f(A, B, C), res, atol=0.1, rtol=0.01))
@@ -249,7 +229,7 @@ class B2BGEMMTest(TestCase):
         self.assertTrue("B2B_GEMM_RIGHT_TRITON_ENTRANCE" not in code)
 
     @torch._inductor.config.patch(b2b_gemm_pass=True)
-    def test_b2b_gemm_good_pattern_bad_shape(self):
+    def test_b2b_gemm_good_pattern_bad_shape(self, device):
         """
         bad_shape means the sizes are not good for b2b_gemm
         """
@@ -268,9 +248,9 @@ class B2BGEMMTest(TestCase):
                 torch._dynamo.reset()
                 counters.clear()
                 f_opt = torch.compile(f)
-                A = torch.randn((M, N), device=GPU_TYPE, dtype=torch.float16)
-                B = torch.randn((N, O), device=GPU_TYPE, dtype=torch.float16)
-                C = torch.randn((O, P), device=GPU_TYPE, dtype=torch.float16)
+                A = torch.randn((M, N), device=device, dtype=torch.float16)
+                B = torch.randn((N, O), device=device, dtype=torch.float16)
+                C = torch.randn((O, P), device=device, dtype=torch.float16)
                 res, codes = run_and_get_code(f_opt, A, B, C)
                 code = "\n".join(codes)
                 self.assertEqual(f(A, B, C), res, atol=0.1, rtol=0.01)
@@ -288,7 +268,7 @@ class B2BGEMMTest(TestCase):
             **_B2B_GOOD_SHAPE_PIN,
         },
     )
-    def test_b2b_gemm_good_shape_dynamic_shapes(self):
+    def test_b2b_gemm_good_shape_dynamic_shapes(self, device):
         """Backed SymInts must not crash or specialize the compiled graph."""
 
         for is_left_assoc in (True, False):
@@ -319,9 +299,9 @@ class B2BGEMMTest(TestCase):
                     )
                 )
                 for i, (M, N, O, P) in enumerate(shapes):
-                    A = torch.randn((M, N), device=GPU_TYPE, dtype=torch.float16)
-                    B = torch.randn((N, O), device=GPU_TYPE, dtype=torch.float16)
-                    C = torch.randn((O, P), device=GPU_TYPE, dtype=torch.float16)
+                    A = torch.randn((M, N), device=device, dtype=torch.float16)
+                    B = torch.randn((N, O), device=device, dtype=torch.float16)
+                    C = torch.randn((O, P), device=device, dtype=torch.float16)
                     if i == 0:
                         actual, codes = run_and_get_code(f_opt, A, B, C)
                         entrance = "LEFT" if is_left_assoc else "RIGHT"
@@ -337,15 +317,15 @@ class B2BGEMMTest(TestCase):
 
     @torch._dynamo.config.patch(capture_dynamic_output_shape_ops=True)
     @torch._inductor.config.patch(b2b_gemm_pass=True)
-    def test_b2b_gemm_unbacked_symbol_skips(self):
+    def test_b2b_gemm_unbacked_symbol_skips(self, device):
         def f(a, b, c, mask):
             selected = a[mask.nonzero().squeeze(1)]
             return torch.mm(torch.mm(selected, b), c)
 
-        A = torch.randn((128, 32), device=GPU_TYPE)
-        B = torch.randn((32, 128), device=GPU_TYPE)
-        C = torch.randn((128, 16), device=GPU_TYPE)
-        mask = torch.arange(128, device=GPU_TYPE) % 2 == 0
+        A = torch.randn((128, 32), device=device)
+        B = torch.randn((32, 128), device=device)
+        C = torch.randn((128, 16), device=device)
+        mask = torch.arange(128, device=device) % 2 == 0
 
         actual = torch.compile(f, dynamic=True, fullgraph=True)(A, B, C, mask)
         self.assertEqual(actual, f(A, B, C, mask))
@@ -353,7 +333,7 @@ class B2BGEMMTest(TestCase):
 
     @unittest.skipIf(os.environ.get("DO_PERF_TEST") != "1", "Perf test not enabled")
     @torch._dynamo.config.patch(recompile_limit=32)
-    def test_plain_b2b_gemm_performance(self):
+    def test_plain_b2b_gemm_performance(self, device):
         """compare torch.compile(f, b2b_gemm = off) with torch.compile(f, b2b_gemm = on)"""
 
         def run_with_b2b_gemm_off(
@@ -387,9 +367,9 @@ class B2BGEMMTest(TestCase):
             print(f"M = {M}".ljust(10), end="")
             for N in Ns:
                 O, P = M, N
-                A = torch.randn((M, N), device=GPU_TYPE, dtype=torch.float16)
-                B = torch.randn((N, O), device=GPU_TYPE, dtype=torch.float16)
-                C = torch.randn((O, P), device=GPU_TYPE, dtype=torch.float16)
+                A = torch.randn((M, N), device=device, dtype=torch.float16)
+                B = torch.randn((N, O), device=device, dtype=torch.float16)
+                C = torch.randn((O, P), device=device, dtype=torch.float16)
                 speedup = run_with_b2b_gemm_off(A, B, C) / run_with_b2b_gemm_on(A, B, C)
                 print(f"{round(speedup, 3)}".ljust(10), end="")
                 speedups.append(speedup)
@@ -406,7 +386,7 @@ class B2BGEMMTest(TestCase):
 
     @unittest.skipIf(os.environ.get("DO_PERF_TEST") != "1", "Perf test not enabled")
     @torch._dynamo.config.patch(recompile_limit=32)
-    def test_gelu_b2b_gemm_performance(self):
+    def test_gelu_b2b_gemm_performance(self, device):
         """compare torch.compile(f, b2b_gemm = off) with torch.compile(f, b2b_gemm = on)"""
 
         def run_with_b2b_gemm_off(
@@ -442,9 +422,9 @@ class B2BGEMMTest(TestCase):
             print(f"M = {M}".ljust(10), end="")
             for N in Ns:
                 O, P = M, N
-                A = torch.randn((M, N), device=GPU_TYPE, dtype=torch.float16)
-                B = torch.randn((N, O), device=GPU_TYPE, dtype=torch.float16)
-                C = torch.randn((O, P), device=GPU_TYPE, dtype=torch.float16)
+                A = torch.randn((M, N), device=device, dtype=torch.float16)
+                B = torch.randn((N, O), device=device, dtype=torch.float16)
+                C = torch.randn((O, P), device=device, dtype=torch.float16)
                 speedup = run_with_b2b_gemm_off(A, B, C) / run_with_b2b_gemm_on(A, B, C)
                 print(f"{round(speedup, 3)}".ljust(10), end="")
                 speedups.append(speedup)
@@ -461,7 +441,7 @@ class B2BGEMMTest(TestCase):
 
     @unittest.skipIf(os.environ.get("DO_PERF_TEST") != "1", "Perf test not enabled")
     @torch._dynamo.config.patch(recompile_limit=32)
-    def test_gelu_mlp_b2b_gemm_performance(self):
+    def test_gelu_mlp_b2b_gemm_performance(self, device):
         """compare torch.compile(f, b2b_gemm = off) with torch.compile(f, b2b_gemm = on)"""
 
         def run_with_b2b_gemm_off(
@@ -497,9 +477,9 @@ class B2BGEMMTest(TestCase):
             print(f"M = {M}".ljust(10), end="")
             for N in Ns:
                 O, P = N, N
-                A = torch.randn((M, N), device=GPU_TYPE, dtype=torch.float16)
-                B = torch.randn((N, O), device=GPU_TYPE, dtype=torch.float16)
-                C = torch.randn((O, P), device=GPU_TYPE, dtype=torch.float16)
+                A = torch.randn((M, N), device=device, dtype=torch.float16)
+                B = torch.randn((N, O), device=device, dtype=torch.float16)
+                C = torch.randn((O, P), device=device, dtype=torch.float16)
                 speedup = run_with_b2b_gemm_off(A, B, C) / run_with_b2b_gemm_on(A, B, C)
                 print(f"{round(speedup, 3)}".ljust(10), end="")
                 speedups.append(speedup)
@@ -552,30 +532,8 @@ class B2BGEMMTest(TestCase):
                 (flags["ALLOW_TF32_INNER"], flags["ALLOW_TF32_OUTER"]), expected
             )
 
-    @parametrize("left_assoc", (False, True))
-    @parametrize(
-        "device_type,cuda_tf32,xpu_tf32,shape,expected_left,expected_right",
-        (
-            ("xpu", False, True, (256, 32, 256, 32), (True, True), (True, True)),
-            ("xpu", True, False, (256, 32, 256, 32), (False, False), (False, False)),
-            ("cuda", False, True, (16, 512, 512, 512), (False, False), (False, False)),
-            ("cuda", True, False, (16, 512, 512, 32), (True, False), (False, False)),
-            ("cuda", True, False, (16, 32, 512, 512), (False, True), (True, False)),
-            ("cuda", True, False, (16, 512, 32, 512), (False, False), (False, True)),
-            ("cuda", True, False, (16, 512, 512, 512), (True, True), (True, True)),
-            ("cuda", True, False, (15, 512, 512, 512), (False, False), (True, False)),
-        ),
-    )
-    @recover_orig_fp32_precision
-    def test_b2b_gemm_tf32_policy(
-        self,
-        left_assoc,
-        device_type,
-        cuda_tf32,
-        xpu_tf32,
-        shape,
-        expected_left,
-        expected_right,
+    def b2b_gemm_tf32_policy(
+        self, device_type, left_assoc, cuda_tf32, shape, expected_left, expected_right
     ):
         torch.backends.cuda.matmul.fp32_precision = "tf32" if cuda_tf32 else "ieee"
         expected = expected_left if left_assoc else expected_right
@@ -583,7 +541,7 @@ class B2BGEMMTest(TestCase):
             patch("torch.cuda.is_tf32_supported", return_value=True),
             patch(
                 "torch._dynamo.device_interface.XpuInterface.allow_tf32",
-                return_value=xpu_tf32,
+                return_value=(not cuda_tf32),
             ) as xpu_flag,
         ):
             self.check_tf32_policy(
@@ -596,7 +554,44 @@ class B2BGEMMTest(TestCase):
 
     @parametrize("left_assoc", (False, True))
     @recover_orig_fp32_precision
-    def test_b2b_gemm_tf32_policy_symbolic(self, left_assoc):
+    def test_b2b_gemm_tf32_policy(self, device, left_assoc):
+        device_type = torch.device(device).type
+        if device_type == "cuda":
+            for cuda_tf32, shape, expected_left, expected_right in (
+                (False, (16, 512, 512, 512), (False, False), (False, False)),
+                (True, (16, 512, 512, 32), (True, False), (False, False)),
+                (True, (16, 32, 512, 512), (False, True), (True, False)),
+                (True, (16, 512, 32, 512), (False, False), (False, True)),
+                (True, (16, 512, 512, 512), (True, True), (True, True)),
+                (True, (15, 512, 512, 512), (False, False), (True, False)),
+            ):
+                self.b2b_gemm_tf32_policy(
+                    device_type,
+                    left_assoc,
+                    cuda_tf32,
+                    shape,
+                    expected_left,
+                    expected_right,
+                )
+        elif device_type == "xpu":
+            for cuda_tf32, shape, expected_left, expected_right in (
+                (False, (256, 32, 256, 32), (True, True), (True, True)),
+                (True, (256, 32, 256, 32), (False, False), (False, False)),
+            ):
+                self.b2b_gemm_tf32_policy(
+                    device_type,
+                    left_assoc,
+                    cuda_tf32,
+                    shape,
+                    expected_left,
+                    expected_right,
+                )
+        else:
+            pass
+
+    @parametrize("left_assoc", (False, True))
+    @recover_orig_fp32_precision
+    def test_b2b_gemm_tf32_policy_symbolic(self, device, left_assoc):
         shape_env = ShapeEnv()
         m = shape_env.create_symbol(
             16, source=ConstantSource("dimension"), dynamic_dim=DimDynamic.DYNAMIC
@@ -607,13 +602,13 @@ class B2BGEMMTest(TestCase):
         expected = (False, False) if left_assoc else (True, False)
         with patch("torch.cuda.is_tf32_supported", return_value=True):
             self.check_tf32_policy(
-                left_assoc, "cuda", (m, 512, 512, 512), sizevars, expected
+                left_assoc, device, (m, 512, 512, 512), sizevars, expected
             )
         self.assertEqual(shape_env.guards, [])
 
     @parametrize("left_assoc", (False, True))
     @recover_orig_fp32_precision
-    def test_b2b_gemm_tf32_policy_without_tf32_support(self, left_assoc):
+    def test_b2b_gemm_tf32_policy_without_tf32_support(self, device, left_assoc):
         torch.backends.cuda.matmul.fp32_precision = "tf32"
         with (
             patch("torch.cuda.is_available", return_value=True),
@@ -621,7 +616,7 @@ class B2BGEMMTest(TestCase):
         ):
             self.check_tf32_policy(
                 left_assoc,
-                "cuda",
+                device,
                 (16, 512, 512, 512),
                 SizeVarAllocator(),
                 (False, False),
@@ -687,6 +682,11 @@ class B2BGEMMTest(TestCase):
         self.assertIn("ALLOW_TF32_OUTER : tl.constexpr = False", code)
         self.assertEqual(actual, expected, atol=1e-3, rtol=1e-5, exact_dtype=True)
 
+    @decorateIf(
+        unittest.skip("TF32 is not supported"),
+        lambda params: params["allow_tf32"]
+        and not torch.get_device_module(params["device"]).is_tf32_supported(),
+    )
     @parametrize("left_assoc", (False, True))
     @parametrize(
         "inner_dtype,outer_dtype,allow_tf32",
@@ -706,9 +706,6 @@ class B2BGEMMTest(TestCase):
     def test_b2b_gemm_precision(
         self, device, left_assoc, inner_dtype, outer_dtype, allow_tf32
     ):
-        if allow_tf32 and not torch.cuda.is_tf32_supported():
-            self.skipTest("TF32 is not supported")
-
         def fn(a, b, c):
             if left_assoc:
                 return (a @ b).to(c.dtype) @ c
@@ -742,7 +739,7 @@ class B2BGEMMTest(TestCase):
         assoc = "left" if left_assoc else "right"
         code = "\n".join(codes)
         self.assertIn(f"B2B_GEMM_{assoc.upper()}_TRITON_ENTRANCE", code)
-        tf32_supported = GPU_TYPE != "cuda" or torch.cuda.is_tf32_supported()
+        tf32_supported = "cuda" not in device or torch.cuda.is_tf32_supported()
         for role, dtype in (("INNER", inner_dtype), ("OUTER", outer_dtype)):
             tf32 = dtype != torch.float32 and tf32_supported
             self.assertIn(f"ALLOW_TF32_{role} : tl.constexpr = {tf32}", code)
@@ -790,9 +787,38 @@ class B2BGEMMTest(TestCase):
             self.assertEqual(compiled(a, b, c), expected, atol=0.1, rtol=0.01)
 
 
-instantiate_device_type_tests(B2BGEMMTest, globals(), only_for=GPU_TYPE, allow_xpu=True)
+class B2BGEMMTestCuda(TestCase):
+    hw_classification = HardwareClassification.CUDA
+
+    @unittest.skipUnless(
+        BF16X9_SUPPORTED, "requires CUDA 12.9+ and compute capability 10.0 or 10.3"
+    )
+    @recover_orig_fp32_precision
+    @torch._inductor.config.patch(b2b_gemm_pass=True)
+    def test_bfx9_rejects_mixed_dtype_b2b_gemm(self, device):
+        def fn(a, b, c):
+            return torch.mm(torch.mm(a, b).float(), c)
+
+        a = torch.randn((256, 32), device=device, dtype=torch.float16)
+        b = torch.randn((32, 256), device=device, dtype=torch.float16)
+        c = torch.randn((256, 32), device=device, dtype=torch.float32)
+        for precision, should_fuse in (("ieee", True), ("bfx9", False)):
+            with self.subTest(fp32_precision=precision):
+                torch.backends.cuda.matmul.fp32_precision = precision
+                torch._dynamo.reset()
+                counters.clear()
+                actual = torch.compile(fn)(a, b, c)
+                if should_fuse:
+                    self.assertGreater(counters["inductor"]["b2b_gemm"], 0)
+                else:
+                    self.assertEqual(actual, fn(a, b, c))
+                    self.assertEqual(counters["inductor"]["b2b_gemm"], 0)
+
+
+instantiate_device_type_tests(B2BGEMMTest, globals(), allow_xpu=True, except_for="cpu")
+instantiate_device_type_tests(B2BGEMMTestCuda, globals(), only_for="cuda")
 
 
 if __name__ == "__main__":
-    if HAS_GPU:
+    if HAS_TRITON:
         run_tests()
