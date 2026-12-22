@@ -33,6 +33,7 @@ from torch.testing._internal.common_device_type import (
     onlyOn,
     skipCUDAIf,
     skipXPUIf,
+    xfailOn,
 )
 import torch.utils.cpp_extension
 from torch.testing._internal.common_nn import NNTestCase
@@ -56,10 +57,10 @@ from torch.testing._internal.common_utils import (
     NOTEST_CPU,
     TEST_WITH_TORCHDYNAMO,
     TEST_XPU,
+    skipIfXpu,
     xfailIfNoAcceleratorTriton,
     xfailIf,
     setSdpaBackendsToDefaultFinally,
-    skipIfXpu,
     skipIfMPS,
     HardwareClassification,
 )
@@ -354,7 +355,7 @@ PLATFORM_SPECIFIC_SDPA = get_platform_specific_sdpa()
 # Indicate the Efficient attention backend can support:
 # 1. sequence longher than 512
 # 2. head dimsion larger than 64
-MEM_EFF_CAPABILITY_MATCHES_SM80 = SM80OrLater or TEST_WITH_ROCM
+MEM_EFF_CAPABILITY_MATCHES_SM80 = SM80OrLater or TEST_WITH_ROCM or TEST_XPU
 
 def rand_sdpa_tensor(shape: SdpaShape, device: str, dtype: torch.dtype, type: str,
                      requires_grad: bool = False, packed: bool = False) -> torch.Tensor:
@@ -1632,6 +1633,7 @@ class TestTransformersAccelerator(NNTestCase):
 
 
     @unittest.skipIf(TEST_WITH_CROSSREF, 'Fastpath not available with crossref')
+    @skipIfXpu(msg="https://github.com/intel/torch-xpu-ops/issues/3136")
     @torch.no_grad()
     def test_disable_fastpath(self, device):
         def _test_te_fastpath_called(model, args, kwargs=None, return_value=None, is_called=True):
@@ -1776,7 +1778,7 @@ class TestSDPAFailureModes(NNTestCase):
                                    lambda: torch.nn.functional.scaled_dot_product_attention(q, k, v))
 
     @onlyAccelerator
-    @skipIfXpu(msg="torch-xpu-ops/issues/4915")
+    @skipIfXpu(msg="https://github.com/intel/torch-xpu-ops/issues/5329")
     @unittest.skipIf(not PLATFORM_SUPPORTS_FUSED_ATTENTION, "Does not support fused scaled dot product attention")
     @parametrize(
         "kernel",
@@ -1967,7 +1969,7 @@ class TestSDPAFailureModes(NNTestCase):
         "kernel",
         PLATFORM_SPECIFIC_SDPA,
     )
-    @skipIfXpu(msg="https://github.com/intel/torch-xpu-ops/issues/3128")
+    @skipXPUIf(True, "https://github.com/intel/torch-xpu-ops/issues/3128")
     def test_invalid_fused_inputs_invalid_dtype(self, device, kernel: SDPBackend):
         with sdpa_kernel(backends=[kernel]):
             # Invalid dtype for both Flash Attention and Mem Efficient Attention
@@ -2296,7 +2298,7 @@ class TestSDPAFailureModes(NNTestCase):
     @onlyAccelerator
     @skipXPUIf(not PLATFORM_SUPPORTS_FLASH_ATTENTION_XPU, "XPU Flash Attention is not supported")
     @unittest.skipIf(not PLATFORM_SUPPORTS_FLASH_ATTENTION, "Fused SDPA was not built for this system")
-    @skipIfXpu(msg="https://github.com/intel/torch-xpu-ops/issues/3126")
+    @skipXPUIf(True, "https://github.com/intel/torch-xpu-ops/issues/3126")
     def test_nested_fails_on_padding_head_dim(self, device):
         dtype = torch.bfloat16
         seq_len_list = [2, 4, 5, 6, 7]
@@ -2368,7 +2370,7 @@ class TestSDPAFailureModes(NNTestCase):
     @onlyAccelerator
     @skipXPUIf(not PLATFORM_SUPPORTS_FLASH_ATTENTION_XPU, "XPU Flash Attention is not supported")
     @unittest.skipIf(not PLATFORM_SUPPORTS_FLASH_ATTENTION, "Fused SDPA was not built for this system")
-    @skipIfXpu(msg="https://github.com/intel/torch-xpu-ops/issues/3126")
+    @skipXPUIf(True, "https://github.com/intel/torch-xpu-ops/issues/3126")
     def test_fused_kernels_nested_broadcasting_requires_grad_failure(self, device):
         rand_nested_tensor = partial(rand_sdpa_tensor, type="nested", device=device, dtype=torch.float16, requires_grad=True)
         batch, num_heads, head_dim, head_dim_v = 32, 16, 64, 64
@@ -4016,7 +4018,7 @@ class TestSDPAAccelerator(NNTestCase):
         S_converted = F.pad(S_converted, (0, seqlen_k_og - seqlen_k_rounded))
         return S_converted[:, :, :seqlen_q, :seqlen_k]
 
-    @onlyCUDA
+    @onlyAccelerator
     @parametrize("lengths", [(4, 4), (143, 127), (143, 579), (256, 256), (2048, 2048)])
     @parametrize("causal", [False, True])
     @parametrize("window_size", [(-1, -1), (2, 1)])
@@ -4064,7 +4066,7 @@ class TestSDPAAccelerator(NNTestCase):
         self.assertEqual(actual.contiguous(), math_ref.contiguous().to(dtype), atol=1e-3, rtol=1e-2)
 
     @tf32_off()
-    @skipIfXpu(msg="torch-xpu-ops/issues/4813")
+    @skipIfXpu(msg="https://github.com/intel/torch-xpu-ops/issues/4813")
     @unittest.skipIf(not PLATFORM_SUPPORTS_MEM_EFF_ATTENTION, "Memory efficient attention is not supported on this system")
     @setSdpaBackendsToDefaultFinally
     @parametrize("enable_gqa", [False, True])
@@ -4102,7 +4104,7 @@ class TestSDPAAccelerator(NNTestCase):
             self.assertEqual(actual_grad, expected_grad, atol=1e-4, rtol=1e-4)
 
     @tf32_off()
-    @skipIfXpu(msg="torch-xpu-ops/issues/4813")
+    @skipIfXpu(msg="https://github.com/intel/torch-xpu-ops/issues/4813")
     @unittest.skipIf(not PLATFORM_SUPPORTS_MEM_EFF_ATTENTION, "Memory efficient attention is not supported on this system")
     @setSdpaBackendsToDefaultFinally
     @parametrize("dtype", [torch.float32, torch.float16])
@@ -4189,7 +4191,7 @@ class TestSDPAAccelerator(NNTestCase):
                 rtol=grad_tolerance,
             )
 
-    @skipIfXpu(msg="torch-xpu-ops/issues/4813")
+    @skipIfXpu(msg="https://github.com/intel/torch-xpu-ops/issues/4813")
     @unittest.skipIf(not PLATFORM_SUPPORTS_MEM_EFF_ATTENTION, "Memory efficient attention is not supported on this system")
     @setSdpaBackendsToDefaultFinally
     def test_mem_efficient_attention_gqa_dropout(self, device):
@@ -4270,7 +4272,9 @@ class TestSDPAAccelerator(NNTestCase):
 
     @tf32_off()
     @skipIfRocm
-    @skipIfXpu(msg="aten::_efficient_attention_forward not supported on XPU")
+    @skipIfXpu(
+        msg="https://github.com/intel/torch-xpu-ops/issues/5809: NotImplementedError 'aten::_efficient_attention_forward'"
+    )
     @unittest.skipIf(not PLATFORM_SUPPORTS_MEM_EFF_ATTENTION, "Memory efficient attention is not supported on this system")
     @parametrize("num_query_heads,num_kv_heads,q_len,kv_len,head_dim,value_dim", [
         (6, 2, 17, 4096, 64, 40),
@@ -4347,7 +4351,7 @@ class TestSDPAAccelerator(NNTestCase):
         for actual_grad, expected_grad in zip(actual_grads, expected_grads):
             self.assertEqual(actual_grad, expected_grad, atol=5e-4, rtol=4e-4)
 
-    @skipIfXpu(msg="torch-xpu-ops/issues/4813")
+    @skipIfXpu(msg="https://github.com/intel/torch-xpu-ops/issues/4813")
     @unittest.skipIf(
         not PLATFORM_SUPPORTS_MEM_EFF_ATTENTION,
         "Memory efficient attention is not supported on this system",
@@ -4424,7 +4428,10 @@ class TestSDPAAccelerator(NNTestCase):
         )
 
     @tf32_off()
-    @skipIfXpu(msg="NotImplementedError 'aten::_efficient_attention_forward'")
+    @skipIfXpu(
+        msg="https://github.com/intel/torch-xpu-ops/issues/5809: NotImplementedError "
+        "'aten::_efficient_attention_forward'"
+    )
     @unittest.skipIf(
         not PLATFORM_SUPPORTS_MEM_EFF_ATTENTION,
         "Memory efficient attention is not supported on this system",
@@ -4491,7 +4498,10 @@ class TestSDPAAccelerator(NNTestCase):
         for actual_grad, expected_grad in zip(actual_grads, expected_grads):
             self.assertEqual(actual_grad, expected_grad, atol=5e-4, rtol=5e-4)
 
-    @skipIfXpu(msg="NotImplementedError 'aten::_efficient_attention_forward'")
+    @skipIfXpu(
+        msg="https://github.com/intel/torch-xpu-ops/issues/5809: NotImplementedError "
+        "'aten::_efficient_attention_forward'"
+    )
     @unittest.skipIf(
         not PLATFORM_SUPPORTS_MEM_EFF_ATTENTION,
         "Memory efficient attention is not supported on this system",
@@ -4633,7 +4643,10 @@ class TestSDPAAccelerator(NNTestCase):
         for actual_grad, expected_grad in zip(actual_grads, expected_grads):
             self.assertEqual(actual_grad, expected_grad, atol=1e-5, rtol=1e-5)
 
-    @skipIfXpu(msg="NotImplementedError 'aten::_efficient_attention_backward'")
+    @skipIfXpu(
+        msg="https://github.com/intel/torch-xpu-ops/issues/5809: NotImplementedError "
+        "'aten::_efficient_attention_backward'"
+    )
     @unittest.skipIf(
         not PLATFORM_SUPPORTS_MEM_EFF_ATTENTION,
         "Memory efficient attention is not supported on this system",
@@ -4676,7 +4689,10 @@ class TestSDPAAccelerator(NNTestCase):
                 shared_storage_dqdkdv=True,
             )
 
-    @skipIfXpu(msg="NotImplementedError 'aten::_efficient_attention_forward'")
+    @skipIfXpu(
+        msg="https://github.com/intel/torch-xpu-ops/issues/5809: NotImplementedError "
+        "'aten::_efficient_attention_forward'"
+    )
     @unittest.skipIf(not PLATFORM_SUPPORTS_MEM_EFF_ATTENTION, "Memory efficient attention is not supported on this system")
     def test_mem_efficient_attention_zero_heads(self, device):
         """Zero-head low-level attention should return empty outputs and gradients."""
@@ -4728,7 +4744,7 @@ class TestSDPAAccelerator(NNTestCase):
             self.assertEqual(grad.numel(), 0)
 
     @skipXPUIf(not PLATFORM_SUPPORTS_FLASH_ATTENTION_XPU, "XPU Flash Attention is not supported")
-    @skipIfXpu(msg="torch-xpu-ops/issues/4813")
+    @skipIfXpu(msg="https://github.com/intel/torch-xpu-ops/issues/4813")
     @parametrize(
         "fused_kernel",
         [SDPBackend.FLASH_ATTENTION, ] if TEST_XPU else [SDPBackend.FLASH_ATTENTION, SDPBackend.CUDNN_ATTENTION],
@@ -5570,7 +5586,7 @@ with sdpa_kernel([SDPBackend.CUDNN_ATTENTION]):
         self.assertEqual(actual, expected)
         self.assertEqual(actual_grad, expected_grad)
 
-    @skipIfXpu(msg="torch-xpu-ops/issues/4813")
+    @skipIfXpu(msg="https://github.com/intel/torch-xpu-ops/issues/4813")
     @unittest.skipIf(not PLATFORM_SUPPORTS_MEM_EFF_ATTENTION, "Fused SDPA was not built for this system")
     @setSdpaBackendsToDefaultFinally
     def test_mem_efficient_attention_vmap_gqa_backward(self, device):
@@ -5724,6 +5740,7 @@ with sdpa_kernel([SDPBackend.CUDNN_ATTENTION]):
 
     @unittest.skipIf(not PLATFORM_SUPPORTS_MEM_EFF_ATTENTION, "Fused SDPA was not built for this system")
     @unittest.skipIf(not PLATFORM_SUPPORTS_BF16 or TEST_XPU, "bfloat16 requires SM80 or later")
+    @xfailOn("xpu", msg="https://github.com/intel/torch-xpu-ops/issues/6327")
     def test_mem_eff_attention_dropout_rng_offset_no_wraparound(self, device):
         # num_queries * num_keys == 2^32, which wraps a 32-bit offset so that head 1
         # replays head 0's mask. Inputs are identical per head, so a shared mask shows
@@ -5739,6 +5756,7 @@ with sdpa_kernel([SDPBackend.CUDNN_ATTENTION]):
 
     @unittest.skipIf(not PLATFORM_SUPPORTS_MEM_EFF_ATTENTION, "Fused SDPA was not built for this system")
     @unittest.skipIf(not PLATFORM_SUPPORTS_BF16 or TEST_XPU, "bfloat16 requires SM80 or later")
+    @xfailOn("xpu", msg="https://github.com/intel/torch-xpu-ops/issues/6327")
     def test_mem_eff_attention_dropout_single_query_tail(self, device):
         # The tail remap makes rows heads while the RNG offset still treats them as
         # queries, so head h's tail row would replay head 1's row h - 1. kv_len == 1
@@ -5787,7 +5805,7 @@ with sdpa_kernel([SDPBackend.CUDNN_ATTENTION]):
         ):
             self.assertEqual(actual, expected)
 
-    @skipIfXpu(msg="Not target, torch-xpu-ops/issues/4117")
+    @skipIfXpu(msg="https://github.com/intel/torch-xpu-ops/issues/4117")
     @skipXPUIf(not PLATFORM_SUPPORTS_FLASH_ATTENTION_XPU, "XPU Flash Attention is not supported")
     @unittest.skipIf(not PLATFORM_SUPPORTS_FLASH_ATTENTION, "Fused SDPA was not built for this system")
     def test_singelton_head_dim_stride_ne_1(self, device):
@@ -6051,7 +6069,7 @@ with sdpa_kernel([SDPBackend.CUDNN_ATTENTION]):
         lambda p: p["type"] == "nested",
     )
     @unittest.skipIf(not PLATFORM_SUPPORTS_FUSED_ATTENTION, "Platform does not support fused SDPA")
-    @skipIfXpu(msg="XPU backend choice / NestedTensorXPU dispatch not aligned; tracked in torch-xpu-ops")
+    @skipIfXpu(msg="https://github.com/intel/torch-xpu-ops/issues/6003")
     @parametrize("type", ["dense", "nested"])
     def test_fused_sdp_choice(self, device, type: str):
         batch_size, seq_len, num_heads, head_dim = 2, 128, 8, 64
@@ -6101,7 +6119,7 @@ with sdpa_kernel([SDPBackend.CUDNN_ATTENTION]):
             raise AssertionError("expected EFFICIENT_ATTENTION backend")
 
     @unittest.skipIf(not PLATFORM_SUPPORTS_MEM_EFF_ATTENTION, "Platform does not support fused SDPA")
-    @skipIfXpu(msg="XPU backend selection priority differs; tracked in torch-xpu-ops")
+    @skipIfXpu(msg="https://github.com/intel/torch-xpu-ops/issues/5329")
     @parametrize("warn_only", [True, False])
     def test_sdp_choice_with_determinism(self, device, warn_only):
         batch_size, seq_len, num_heads, head_dim = 1, 64, 8, 64
@@ -6160,13 +6178,9 @@ with sdpa_kernel([SDPBackend.CUDNN_ATTENTION]):
     @unittest.skipIf(not PLATFORM_SUPPORTS_FUSED_ATTENTION, "Fused SDPA was not built for this system")
     @parametrize("fused_kernel", PLATFORM_SPECIFIC_SDPA)
     @parametrize("warn_only", [True, False])
-    @decorateIf(
-        unittest.skip('XPU determinism warning behavior differs; tracked in torch-xpu-ops'),
-        lambda p: torch.device(p['device']).type == 'xpu' and (not (p['fused_kernel'] == SDPBackend.EFFICIENT_ATTENTION and (not p['warn_only']))),
-    )
     def test_fused_backwards_throws_determinism_warning(self, device, warn_only, fused_kernel):
         if torch.device(device).type == "xpu" and not (fused_kernel == SDPBackend.EFFICIENT_ATTENTION and not warn_only):
-            self.skipTest("XPU determinism warning behavior differs; tracked in torch-xpu-ops")
+            self.skipTest("XPU determinism warning behavior differs; tracked in torch-xpu-ops/issues/3129")
         batch_size, seq_len, num_heads, head_dim = 1, 64, 8, 64
         shape = SdpaShape(batch_size, num_heads, seq_len, head_dim)
         make_tensor = partial(rand_sdpa_tensor, type="dense", device=device, dtype=torch.float16, packed=False, requires_grad=True)
@@ -6897,7 +6911,8 @@ with sdpa_kernel([SDPBackend.CUDNN_ATTENTION]):
         self.assertFalse(torch.isinf(out).any().item())
         _check_equal(golden, lp_ref, out, 4.0, "out")
 
-    @onlyCUDA
+    @onlyAccelerator
+    @xfailOn("xpu", msg="https://github.com/intel/torch-xpu-ops/issues/6322")
     @parametrize("gold_dtype", [torch.float32, torch.float64])
     @parametrize("masked", [False, True])
     def test_check_out_and_grad_batched_dispatch(self, device, gold_dtype, masked):
@@ -7262,7 +7277,10 @@ with sdpa_kernel([SDPBackend.CUDNN_ATTENTION]):
                 fudge_factors=fudge_factors
             )
 
-    @skipIfXpu(msg="NotImplementedError 'aten::_efficient_attention_backward'")
+    @skipIfXpu(
+        msg="https://github.com/intel/torch-xpu-ops/issues/5809: NotImplementedError "
+        "'aten::_efficient_attention_backward'"
+    )
     @unittest.skipIf(not PLATFORM_SUPPORTS_MEM_EFF_ATTENTION, "Does not support mem efficient attention")
     def test_mem_eff_backward_outside_capture_after_graph_replay(self, device):
         # A forward captured in a CUDA graph returns its dropout seed/offset on
@@ -7300,7 +7318,7 @@ with sdpa_kernel([SDPBackend.CUDNN_ATTENTION]):
     @unittest.skipIf(not PLATFORM_SUPPORTS_FUSED_ATTENTION, "Fused SDPA was not built for this system")
     @parametrize("fused_kernel", [SDPBackend.FLASH_ATTENTION, SDPBackend.EFFICIENT_ATTENTION] if
                  PLATFORM_SUPPORTS_FLASH_ATTENTION else [SDPBackend.EFFICIENT_ATTENTION])
-    @skipIfXpu(msg="XPU SDPA dispatch rejects seq_len_1 nested inputs as non-contiguous; tracked in torch-xpu-ops")
+    @skipIfXpu(msg="https://github.com/intel/torch-xpu-ops/issues/3133")
     def test_fused_kernels_seq_len_1_inputs(self, device, fused_kernel):
         rand_nested_tensor = partial(rand_sdpa_tensor, type="nested", device=device, dtype=torch.float16)
         batch, num_heads, head_dim = 32, 16, 64
@@ -7342,7 +7360,11 @@ with sdpa_kernel([SDPBackend.CUDNN_ATTENTION]):
     @parametrize("expand_q_num_heads", [True, False])
     @parametrize("expand_k_num_heads", [True, False])
     @parametrize("expand_v_num_heads", [True, False])
-    @skipIfXpu(msg="XPU SDPA dispatch lacks nested broadcasting kernels; tracked in torch-xpu-ops")
+    @skipIfXpu(
+        msg="https://github.com/intel/torch-xpu-ops/issues/5896 and "
+        "https://github.com/intel/torch-xpu-ops/issues/4813: XPU SDPA requires contiguous nested "
+        "tensors, so it has no nested broadcasting kernels"
+    )
     def test_fused_kernels_nested_broadcasting(
         self,
         device,
@@ -7424,7 +7446,11 @@ with sdpa_kernel([SDPBackend.CUDNN_ATTENTION]):
 
     @skipIfCppFakeTensor("no nested tensor support")
     @unittest.skipIf(not PLATFORM_SUPPORTS_MEM_EFF_ATTENTION, "Fused SDPA was not built for this system")
-    @skipIfXpu(msg="XPU SDPA dispatch lacks nested broadcasting kernels; tracked in torch-xpu-ops")
+    @skipIfXpu(
+        msg="https://github.com/intel/torch-xpu-ops/issues/5896 and "
+        "https://github.com/intel/torch-xpu-ops/issues/4813: XPU SDPA requires contiguous nested "
+        "tensors, so it has no nested broadcasting kernels"
+    )
     def test_fused_kernels_nested_broadcasting_query_dense(self, device):
         rand_nested_tensor = partial(rand_sdpa_tensor, type="nested", device=device, dtype=torch.float32)
         batch, num_heads, head_dim, head_dim_v = 32, 16, 64, 96
@@ -7469,7 +7495,12 @@ with sdpa_kernel([SDPBackend.CUDNN_ATTENTION]):
     @parametrize("dtype", [torch.float16])
     @parametrize("scale", [None, "l1"])
     @parametrize("is_causal", [True, False])
-    @skipIfXpu(msg="Hardcoded CUDA padding-mask path on dropout>0 and CUDA-only flash NestedTensor; ported separately in torch-xpu-ops")
+    @skipIfXpu(
+        msg="https://github.com/intel/torch-xpu-ops/issues/2853 and "
+        "https://github.com/intel/torch-xpu-ops/issues/4813: "
+        "aten::_scaled_dot_product_flash_attention has no XPU kernel, and the NestedTensor SDPA path "
+        "reports No available kernel"
+    )
     def test_flash_attention_vs_math_ref_grads_nestedtensor(self, device, batch_size: int, max_seq_len_q: int, max_seq_len_kv: int,
                                                             head_dim: int, dropout_p: float, dtype: torch.dtype,
                                                             scale: str, is_causal: bool):
