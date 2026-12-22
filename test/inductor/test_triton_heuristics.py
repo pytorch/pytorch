@@ -46,6 +46,7 @@ except ImportError:
 from torch._inductor import config
 from torch._inductor.heuristics.triton_codegen.reduction import (
     _match_target_block_product,
+    ReductionHeuristic,
     ROCmReductionHeuristic,
     XPUReductionHeuristic,
 )
@@ -1373,6 +1374,407 @@ class TestTritonHeuristics(TestCase):
         self.assertNotIn((4, 8), config_values(13, 2, 1, max_autotune=False))
         self.assertNotIn((8, 4), config_values(2, 2, 2, max_autotune=False))
         self.assertNotIn((4, 8), config_values(14, 3, 4))
+
+    def test_persistent_reduction_deterministic_config_selection(self):
+        # Regression test for https://github.com/pytorch/pytorch/issues/207862:
+        # Under deterministic mode, non-INNER persistent reductions on non-HIP
+        # devices order XBLOCK before num_warps so clamped num_warps buckets
+        # neither collapse to XBLOCK=1 nor select suboptimal narrow tiles.
+        cuda_dev = self._fake_cuda_device_properties()
+        cuda_triton_meta = {"device": cuda_dev}
+
+        # Behavioral invariant: across non-INNER hints, rnumel values, and
+        # max_autotune settings, CUDA persistent reductions select the
+        # second-largest distinct XBLOCK (never XBLOCK=1 when >=2 XBLOCK>1
+        # candidates exist) and clean up the temporary persistent_reduction key.
+        for det_key in ("deterministic", "are_deterministic_algorithms_enabled"):
+            for hint in (
+                ReductionHint.DEFAULT,
+                ReductionHint.OUTER,
+                ReductionHint.OUTER_TINY,
+            ):
+                for max_autotune in (False, True):
+                    for rnumel in (1, 2, 4, 8, 16, 32, 64, 128, 256, 512, 1024):
+                        with self.subTest(
+                            det_key=det_key,
+                            hint=hint,
+                            max_autotune=max_autotune,
+                            rnumel=rnumel,
+                        ):
+                            size_hints = {"x": 4194304, "r0_": rnumel}
+                            base_meta = {
+                                "num_load": 1,
+                                "num_store": 1,
+                                "num_reduction": 1,
+                                "max_autotune": max_autotune,
+                                "has_loadstore_with_contiguous_rdim": True,
+                                det_key: True,
+                            }
+                            raw_configs = _persistent_reduction_configs(
+                                size_hints=size_hints,
+                                reduction_hint=hint,
+                                inductor_meta=dict(base_meta),
+                                triton_meta=cuda_triton_meta,
+                            )
+                            meta = dict(base_meta)
+                            filtered = triton_heuristics.persistent_reduction(
+                                size_hints=size_hints,
+                                reduction_hint=hint,
+                                triton_meta=cuda_triton_meta,
+                                inductor_meta=meta,
+                                return_configs=True,
+                            )
+                            self.assertEqual(len(filtered), 1)
+                            self.assertNotIn("persistent_reduction", meta)
+                            distinct_x = sorted(
+                                {c.kwargs["XBLOCK"] for c in raw_configs}
+                            )
+                            expected_x = (
+                                distinct_x[-2]
+                                if len(distinct_x) >= 2
+                                else distinct_x[0]
+                            )
+                            self.assertEqual(filtered[0].kwargs["XBLOCK"], expected_x)
+                            if sum(1 for x in distinct_x if x > 1) >= 2:
+                                self.assertGreater(filtered[0].kwargs["XBLOCK"], 1)
+
+        # Spot-check key CUDA DEFAULT shapes from #207862 (r=8/32/128 improve;
+        # {1, 8} two-element list at r=256 keeps second-largest XBLOCK=1).
+        for rnumel, expected_xblock, expected_warps in [
+            (8, 32, 2),
+            (32, 32, 8),
+            (128, 8, 8),
+            (256, 1, 2),
+        ]:
+            with self.subTest(spot_check="cuda_default", rnumel=rnumel):
+                configs = triton_heuristics.persistent_reduction(
+                    size_hints={"x": 4194304, "r0_": rnumel},
+                    reduction_hint=ReductionHint.DEFAULT,
+                    triton_meta=cuda_triton_meta,
+                    inductor_meta={
+                        "num_load": 1,
+                        "num_store": 1,
+                        "num_reduction": 1,
+                        "has_loadstore_with_contiguous_rdim": True,
+                        "deterministic": True,
+                    },
+                    return_configs=True,
+                )
+                self.assertEqual(len(configs), 1)
+                self.assertEqual(configs[0].kwargs["XBLOCK"], expected_xblock)
+                self.assertEqual(configs[0].num_warps, expected_warps)
+
+        # INNER persistent reductions keep the existing num_warps-first order.
+        for rnumel in (32, 128, 256):
+            with self.subTest(hint="INNER", rnumel=rnumel):
+                size_hints = {"x": 4194304, "r0_": rnumel}
+                base_meta = {
+                    "reduction_hint": ReductionHint.INNER,
+                    "num_load": 1,
+                    "num_store": 1,
+                    "num_reduction": 1,
+                    "has_loadstore_with_contiguous_rdim": True,
+                    "deterministic": True,
+                }
+                raw = _persistent_reduction_configs(
+                    size_hints=size_hints,
+                    reduction_hint=ReductionHint.INNER,
+                    inductor_meta=dict(base_meta),
+                    triton_meta=cuda_triton_meta,
+                )
+                filtered = triton_heuristics.persistent_reduction(
+                    size_hints=size_hints,
+                    reduction_hint=ReductionHint.INNER,
+                    triton_meta=cuda_triton_meta,
+                    inductor_meta=dict(base_meta),
+                    return_configs=True,
+                )
+                baseline = triton_heuristics.filter_reduction_configs_for_determinism(
+                    {**base_meta, "persistent_reduction": False},
+                    raw,
+                    device_props=cuda_dev,
+                )
+                self.assertEqual(filtered[0].kwargs, baseline[0].kwargs)
+                self.assertEqual(filtered[0].num_warps, baseline[0].num_warps)
+
+        # ROCm/HIP persistent reductions keep the existing num_warps-first order
+        # across DEFAULT and INNER many-load shapes.
+        rocm_dev = self._fake_rocm_device_properties()
+        rocm_triton_meta = {"device": rocm_dev}
+        rocm_heuristic = ROCmReductionHeuristic()
+        for hint, num_load, rnumels in [
+            (ReductionHint.DEFAULT, 1, (1, 4, 8, 16, 32, 64, 128, 256, 512, 1024)),
+            (ReductionHint.INNER, 8, (256, 512)),
+        ]:
+            for rnumel in rnumels:
+                with self.subTest(
+                    backend="rocm", hint=hint, num_load=num_load, rnumel=rnumel
+                ):
+                    base_meta = {
+                        "reduction_hint": hint,
+                        "num_load": num_load,
+                        "has_loadstore_with_contiguous_rdim": True,
+                        "deterministic": True,
+                    }
+                    raw = rocm_heuristic.get_persistent_configs(
+                        size_hints={"x": 4194304, "r0_": rnumel},
+                        reduction_hint=hint,
+                        inductor_meta=base_meta,
+                        triton_meta=rocm_triton_meta,
+                    )
+                    filtered = (
+                        triton_heuristics.filter_reduction_configs_for_determinism(
+                            {**base_meta, "persistent_reduction": True},
+                            raw,
+                            device_props=rocm_dev,
+                        )
+                    )
+                    baseline = (
+                        triton_heuristics.filter_reduction_configs_for_determinism(
+                            {**base_meta, "persistent_reduction": False},
+                            raw,
+                            device_props=rocm_dev,
+                        )
+                    )
+                    self.assertEqual(len(filtered), 1)
+                    self.assertEqual(filtered[0].kwargs, baseline[0].kwargs)
+                    self.assertEqual(filtered[0].num_warps, baseline[0].num_warps)
+
+        # Persistent cooperative_reduction with RSPLIT avoids XBLOCK=1 on CUDA
+        # while keeping num_warps-first on ROCm.
+        cuda_coop_dev = cuda_dev._replace(multi_processor_count=256)
+        cuda_coop_meta = {
+            "reduction_hint": ReductionHint.DEFAULT,
+            "persistent_reduction": True,
+            "has_loadstore_with_contiguous_rdim": True,
+            "deterministic": True,
+        }
+        cuda_coop_raw = ReductionHeuristic().get_cooperative_configs(
+            size_hints={"x": 64, "r0_": 128},
+            reduction_hint=ReductionHint.DEFAULT,
+            inductor_meta=cuda_coop_meta,
+            triton_meta={"device": cuda_coop_dev},
+        )
+        cuda_coop_picked = triton_heuristics.filter_reduction_configs_for_determinism(
+            cuda_coop_meta, cuda_coop_raw, device_props=cuda_coop_dev
+        )
+        self.assertEqual(len(cuda_coop_picked), 1)
+        self.assertEqual(cuda_coop_picked[0].kwargs["RSPLIT"], 4)
+        self.assertEqual(cuda_coop_picked[0].kwargs["XBLOCK"], 8)
+        self.assertEqual(cuda_coop_picked[0].num_warps, 2)
+
+        rocm_coop_dev = rocm_dev._replace(multi_processor_count=108)
+        rocm_coop_meta = dict(cuda_coop_meta)
+        rocm_coop_raw = rocm_heuristic.get_cooperative_configs(
+            size_hints={"x": 16, "r0_": 512},
+            reduction_hint=ReductionHint.DEFAULT,
+            inductor_meta=rocm_coop_meta,
+            triton_meta={"device": rocm_coop_dev},
+        )
+        rocm_coop_picked = triton_heuristics.filter_reduction_configs_for_determinism(
+            rocm_coop_meta, rocm_coop_raw, device_props=rocm_coop_dev
+        )
+        rocm_coop_baseline = triton_heuristics.filter_reduction_configs_for_determinism(
+            {**rocm_coop_meta, "persistent_reduction": False},
+            rocm_coop_raw,
+            device_props=rocm_coop_dev,
+        )
+        self.assertEqual(rocm_coop_picked[0].kwargs, rocm_coop_baseline[0].kwargs)
+        self.assertEqual(rocm_coop_picked[0].num_warps, rocm_coop_baseline[0].num_warps)
+
+    @skipIfRocm
+    def test_blackwell_huge_x_inner_deterministic_selection(self):
+        # Blackwell huge_x_inner (ReductionHint.INNER) preserves intentional (1, 1).
+        bw_dev = self._fake_cuda_device_properties()._replace(major=10, cc=100)
+        configs = triton_heuristics.persistent_reduction(
+            size_hints={"x": 1048576, "r0_": 128},
+            reduction_hint=ReductionHint.INNER,
+            triton_meta={"device": bw_dev},
+            inductor_meta={
+                "max_autotune": True,
+                "num_load": 18,
+                "num_store": 22,
+                "num_reduction": 11,
+                "has_loadstore_with_contiguous_rdim": True,
+                "deterministic": True,
+            },
+            return_configs=True,
+        )
+        self.assertEqual(len(configs), 1)
+        self.assertEqual(configs[0].kwargs["XBLOCK"], 1)
+        self.assertEqual(configs[0].num_warps, 1)
+
+    def test_filter_reduction_configs_for_determinism_tie_breaking(self):
+        cuda_dev = self._fake_cuda_device_properties()
+        rocm_dev = self._fake_rocm_device_properties()
+        xpu_dev = cuda_dev._replace(type="xpu")
+
+        persistent_meta = {
+            "deterministic": True,
+            "persistent_reduction": True,
+            "reduction_hint": ReductionHint.DEFAULT,
+            "has_loadstore_with_contiguous_rdim": True,
+        }
+
+        # Candidate lists where XBLOCK-first and num_warps-first disagree:
+        # - r32_like: num_warps-first collapses to (1, 2); XBLOCK-first picks (32, 8).
+        # - r8_like:  num_warps-first picks (8, 2);        XBLOCK-first picks (32, 2).
+        # - tied_x:   XBLOCK-first picks X=8, then 2nd-largest num_warps=2 -> (8, 2).
+        r32_like = [
+            triton.Config({"XBLOCK": 1}, num_warps=2),
+            triton.Config({"XBLOCK": 8}, num_warps=2),
+            triton.Config({"XBLOCK": 32}, num_warps=8),
+            triton.Config({"XBLOCK": 128}, num_warps=8),
+        ]
+        r8_like = [
+            triton.Config({"XBLOCK": 1}, num_warps=2),
+            triton.Config({"XBLOCK": 8}, num_warps=2),
+            triton.Config({"XBLOCK": 32}, num_warps=2),
+            triton.Config({"XBLOCK": 128}, num_warps=8),
+        ]
+        tied_x_cfgs = [
+            triton.Config({"XBLOCK": 1}, num_warps=2),
+            triton.Config({"XBLOCK": 8}, num_warps=2),
+            triton.Config({"XBLOCK": 8}, num_warps=8),
+            triton.Config({"XBLOCK": 32}, num_warps=8),
+        ]
+
+        # Non-INNER persistent reductions on non-HIP devices (CUDA, XPU) order
+        # XBLOCK before num_warps.
+        for dev in (cuda_dev, xpu_dev):
+            for cfgs, exp_x, exp_w in [
+                (r32_like, 32, 8),
+                (r8_like, 32, 2),
+                (tied_x_cfgs, 8, 2),
+            ]:
+                (picked,) = triton_heuristics.filter_reduction_configs_for_determinism(
+                    persistent_meta, cfgs, device_props=dev
+                )
+                self.assertEqual(
+                    (picked.kwargs["XBLOCK"], picked.num_warps), (exp_x, exp_w)
+                )
+
+        # Two-element {1, k} list keeps second-largest XBLOCK=1.
+        two_elem = [
+            triton.Config({"XBLOCK": 1}, num_warps=2),
+            triton.Config({"XBLOCK": 8}, num_warps=8),
+        ]
+        (picked_two,) = triton_heuristics.filter_reduction_configs_for_determinism(
+            persistent_meta, two_elem, device_props=cuda_dev
+        )
+        self.assertEqual((picked_two.kwargs["XBLOCK"], picked_two.num_warps), (1, 2))
+
+        # INNER hint keeps num_warps before XBLOCK.
+        inner_meta = {**persistent_meta, "reduction_hint": ReductionHint.INNER}
+        for cfgs, exp_x, exp_w in [
+            (r32_like, 1, 2),
+            (r8_like, 8, 2),
+            (
+                [
+                    triton.Config({"XBLOCK": 1}, num_warps=2),
+                    triton.Config({"XBLOCK": 8}, num_warps=2),
+                    triton.Config({"XBLOCK": 32}, num_warps=2),
+                    triton.Config({"XBLOCK": 1}, num_warps=1),
+                ],
+                1,
+                1,
+            ),
+        ]:
+            (picked_inner,) = (
+                triton_heuristics.filter_reduction_configs_for_determinism(
+                    inner_meta, cfgs, device_props=cuda_dev
+                )
+            )
+            self.assertEqual(
+                (picked_inner.kwargs["XBLOCK"], picked_inner.num_warps), (exp_x, exp_w)
+            )
+
+        # Non-persistent reductions keep num_warps before XBLOCK even if
+        # configs omit R0_BLOCK (persistence must be explicit via inductor_meta).
+        for non_persistent_meta in (
+            {
+                "deterministic": True,
+                "reduction_hint": ReductionHint.DEFAULT,
+                "has_loadstore_with_contiguous_rdim": True,
+            },
+            {**persistent_meta, "persistent_reduction": False},
+        ):
+            (p_r32,) = triton_heuristics.filter_reduction_configs_for_determinism(
+                non_persistent_meta, r32_like, device_props=cuda_dev
+            )
+            (p_r8,) = triton_heuristics.filter_reduction_configs_for_determinism(
+                non_persistent_meta, r8_like, device_props=cuda_dev
+            )
+            self.assertEqual((p_r32.kwargs["XBLOCK"], p_r32.num_warps), (1, 2))
+            self.assertEqual((p_r8.kwargs["XBLOCK"], p_r8.num_warps), (8, 2))
+
+        # HIP/ROCm keeps num_warps before XBLOCK across all HIP detection paths:
+        # device_props.type == "hip", inductor_meta["is_hip"], and torch.version.hip.
+        for label, meta, dev, hip_patch in [
+            ("device_props_hip", persistent_meta, rocm_dev, None),
+            ("inductor_meta_is_hip", {**persistent_meta, "is_hip": True}, None, None),
+            (
+                "inductor_meta_is_hip_with_props",
+                {**persistent_meta, "is_hip": True},
+                cuda_dev,
+                None,
+            ),
+            ("torch_version_hip", persistent_meta, None, "6.0.0"),
+        ]:
+            with self.subTest(hip_case=label):
+                ctx = (
+                    patch.object(torch.version, "hip", hip_patch)
+                    if hip_patch is not None
+                    else contextlib.nullcontext()
+                )
+                with ctx:
+                    (p_r32,) = (
+                        triton_heuristics.filter_reduction_configs_for_determinism(
+                            meta, r32_like, device_props=dev
+                        )
+                    )
+                    (p_r8,) = (
+                        triton_heuristics.filter_reduction_configs_for_determinism(
+                            meta, r8_like, device_props=dev
+                        )
+                    )
+                    self.assertEqual((p_r32.kwargs["XBLOCK"], p_r32.num_warps), (1, 2))
+                    self.assertEqual((p_r8.kwargs["XBLOCK"], p_r8.num_warps), (8, 2))
+
+        # Non-persistent configs with R0_BLOCK keep R0_BLOCK -> num_warps -> XBLOCK,
+        # and non-contiguous rdim still filters out XBLOCK=1 before tie-breaking.
+        non_persistent_cfgs = [
+            triton.Config({"XBLOCK": 64, "R0_BLOCK": 4}, num_warps=8),
+            triton.Config({"XBLOCK": 1, "R0_BLOCK": 64}, num_warps=2),
+            triton.Config({"XBLOCK": 8, "R0_BLOCK": 64}, num_warps=2),
+            triton.Config({"XBLOCK": 32, "R0_BLOCK": 64}, num_warps=8),
+            triton.Config({"XBLOCK": 64, "R0_BLOCK": 128}, num_warps=8),
+        ]
+        non_persistent_meta = {
+            "deterministic": True,
+            "reduction_hint": ReductionHint.DEFAULT,
+            "has_loadstore_with_contiguous_rdim": True,
+        }
+        (picked_non_persistent,) = (
+            triton_heuristics.filter_reduction_configs_for_determinism(
+                non_persistent_meta, non_persistent_cfgs, device_props=cuda_dev
+            )
+        )
+        self.assertEqual(picked_non_persistent.kwargs["R0_BLOCK"], 64)
+        self.assertEqual(picked_non_persistent.num_warps, 2)
+        self.assertEqual(picked_non_persistent.kwargs["XBLOCK"], 1)
+
+        non_contig_meta = {
+            **non_persistent_meta,
+            "has_loadstore_with_contiguous_rdim": False,
+        }
+        (picked_non_contig,) = (
+            triton_heuristics.filter_reduction_configs_for_determinism(
+                non_contig_meta, non_persistent_cfgs, device_props=cuda_dev
+            )
+        )
+        self.assertEqual(picked_non_contig.kwargs["R0_BLOCK"], 64)
+        self.assertEqual(picked_non_contig.kwargs["XBLOCK"], 8)
 
     def test_cached_autotune_enforces_reduction_min_block(self):
         def triton_fn(XBLOCK: tl.constexpr, R0_BLOCK: tl.constexpr):
@@ -4214,6 +4616,185 @@ class TestWarpSizeUnification(TestCase):
             size_hints, 128, num_warps=1, min_elem_per_thread=4, warp_size=64
         )
         self.assertEqual(cfg64.kwargs["XBLOCK"], 2 * cfg32.kwargs["XBLOCK"])
+
+
+@instantiate_parametrized_tests
+class TestCompileWithSmallerRblock(TestCase):
+    """When every config of a looped reduction runs out of a resource, such as
+    tensor descriptor tiles staged in shared memory, the kernel is recompiled
+    with its largest reduction block that can still shrink halved."""
+
+    @staticmethod
+    def _autotuner(
+        inductor_meta=None,
+        heuristic_type=HeuristicType.REDUCTION,
+        max_rnumel=512,
+        compile_error_above=None,
+        launch_error=None,
+    ):
+        # A compiled config launches once its reduction blocks cover at most
+        # max_rnumel elements and otherwise runs out of a resource; compiling
+        # needs the kernel's function and raises OutOfResources while R0_BLOCK
+        # exceeds compile_error_above. A launcher is represented by its config.
+        from torch._inductor.runtime.coordinate_descent_tuner import CoordescTuner
+        from torch._inductor.runtime.triton_compat import OutOfResources
+
+        class FakeResult:
+            def __init__(self, cfg):
+                self.config = cfg
+
+            def make_launcher(self):
+                if launch_error is not None:
+                    raise launch_error
+                rblocks = [v for k, v in self.config.kwargs.items() if k[0] == "R"]
+                if math.prod(rblocks) > max_rnumel:
+                    raise torch.cuda.OutOfMemoryError("out of resource")
+                return self.config
+
+        def precompile(cfg):
+            if autotuner.fn.fn is None:
+                raise AssertionError("the kernel was not reloaded")
+            if compile_error_above and cfg.kwargs["R0_BLOCK"] > compile_error_above:
+                raise OutOfResources(1, 0, "shared memory")
+            return FakeResult(cfg)
+
+        inductor_meta = inductor_meta or {}
+        autotuner = object.__new__(CachingAutotuner)
+        autotuner.heuristic_type = heuristic_type
+        autotuner.inductor_meta = inductor_meta
+        autotuner.deterministic_mode = inductor_meta.get("deterministic", False)
+        autotuner.coordesc_tuner = CoordescTuner(inductor_meta=inductor_meta)
+        autotuner.fn = types.SimpleNamespace(fn=object())
+        autotuner.compile_results = []
+        autotuner._precompile_config = MagicMock(side_effect=precompile)
+        return autotuner
+
+    @staticmethod
+    def _config(**rblocks):
+        return triton.Config(
+            {"XBLOCK": 32, **(rblocks or {"R0_BLOCK": 1024})}, num_warps=8, num_stages=1
+        )
+
+    @staticmethod
+    def _compiled_rblocks(autotuner):
+        return [
+            call.args[0].kwargs["R0_BLOCK"]
+            for call in autotuner._precompile_config.call_args_list
+        ]
+
+    @parametrize("max_rnumel,compiled", [(512, [512]), (128, [512, 256, 128])])
+    def test_halves_rblock_until_launch_succeeds(self, max_rnumel, compiled):
+        autotuner = self._autotuner(max_rnumel=max_rnumel)
+        config = self._config()
+        launcher = autotuner.compile_with_smaller_rblock(config)
+        self.assertEqual(launcher.kwargs, {"XBLOCK": 32, "R0_BLOCK": max_rnumel})
+        self.assertEqual(launcher.num_warps, 8)
+        self.assertEqual(self._compiled_rblocks(autotuner), compiled)
+        self.assertEqual([r.config for r in autotuner.compile_results], [launcher])
+        self.assertEqual(config.kwargs["R0_BLOCK"], 1024)
+
+    @parametrize(
+        "inductor_meta,compiled",
+        [
+            (
+                {"uses_tma": True, "tma_min_block_sizes": {"R0_BLOCK": 256}},
+                [512, 256],
+            ),
+            ({"min_rblock": 512}, [512]),
+        ],
+    )
+    def test_stops_at_minimum_rblock(self, inductor_meta, compiled):
+        autotuner = self._autotuner(inductor_meta, max_rnumel=128)
+        self.assertIsNone(autotuner.compile_with_smaller_rblock(self._config()))
+        self.assertEqual(self._compiled_rblocks(autotuner), compiled)
+
+    @parametrize(
+        "inductor_meta,rblocks,expected",
+        [
+            ({}, {"R0_BLOCK": 1024, "R1_BLOCK": 64}, {"R0_BLOCK": 512, "R1_BLOCK": 64}),
+            ({}, {"R0_BLOCK": 64, "R1_BLOCK": 1024}, {"R0_BLOCK": 64, "R1_BLOCK": 512}),
+            # R0_BLOCK is at its minimum, so R1_BLOCK is halved instead.
+            (
+                {"uses_tma": True, "tma_min_block_sizes": {"R0_BLOCK": 256}},
+                {"R0_BLOCK": 256, "R1_BLOCK": 64},
+                {"R0_BLOCK": 256, "R1_BLOCK": 32},
+            ),
+        ],
+    )
+    def test_halves_largest_rblock_that_can_shrink(
+        self, inductor_meta, rblocks, expected
+    ):
+        max_rnumel = math.prod(expected.values())
+        autotuner = self._autotuner(inductor_meta, max_rnumel=max_rnumel)
+        launcher = autotuner.compile_with_smaller_rblock(self._config(**rblocks))
+        self.assertEqual(launcher.kwargs, {"XBLOCK": 32, **expected})
+
+    def test_compile_out_of_resources_keeps_halving(self):
+        autotuner = self._autotuner(max_rnumel=256, compile_error_above=256)
+        launcher = autotuner.compile_with_smaller_rblock(self._config())
+        self.assertEqual(launcher.kwargs["R0_BLOCK"], 256)
+        self.assertEqual(self._compiled_rblocks(autotuner), [512, 256])
+
+    def test_other_launch_error_stops_retry(self):
+        from torch._inductor.runtime.triton_compat import PTXASError
+
+        autotuner = self._autotuner(launch_error=PTXASError("ptxas failed"))
+        self.assertIsNone(autotuner.compile_with_smaller_rblock(self._config()))
+        self.assertEqual(self._compiled_rblocks(autotuner), [512])
+
+    @parametrize(
+        "heuristic_type,inductor_meta",
+        [
+            (HeuristicType.PERSISTENT_REDUCTION, {}),
+            (HeuristicType.REDUCTION, {"strict_reduction_rblock": 1024}),
+            (HeuristicType.REDUCTION, {"deterministic": True}),
+        ],
+    )
+    def test_skipped_when_rblock_is_fixed(self, heuristic_type, inductor_meta):
+        autotuner = self._autotuner(inductor_meta, heuristic_type)
+        self.assertIsNone(autotuner.compile_with_smaller_rblock(self._config()))
+        autotuner._precompile_config.assert_not_called()
+
+    def test_reloads_kernel_compiled_in_worker(self):
+        # A worker process drops the kernel's function before handing it back.
+        autotuner = self._autotuner()
+        reloaded = types.SimpleNamespace(fn=types.SimpleNamespace(fn=object()))
+        autotuner.fn = types.SimpleNamespace(fn=None)
+        autotuner._reload_kernel = lambda: reloaded
+        self.assertIsNotNone(autotuner.compile_with_smaller_rblock(self._config()))
+        self.assertIs(autotuner.fn, reloaded.fn)
+
+    def test_skipped_for_frozen_kernel(self):
+        # Precompile serving freezes kernels without a way to reload them.
+        autotuner = self._autotuner()
+        autotuner.fn = types.SimpleNamespace(fn=None)
+        autotuner._reload_kernel = None
+        self.assertIsNone(autotuner.compile_with_smaller_rblock(self._config()))
+        autotuner._precompile_config.assert_not_called()
+
+    def test_skipped_when_compilation_is_forbidden(self):
+        autotuner = self._autotuner()
+        with torch.compiler.precompile.no_compilation():
+            self.assertIsNone(autotuner.compile_with_smaller_rblock(self._config()))
+        autotuner._precompile_config.assert_not_called()
+
+    def test_make_launchers_retries_with_smaller_rblock(self):
+        # No config launches and there is no pipelining to disable, so
+        # _make_launchers falls back to halving the reduction block.
+        autotuner = self._autotuner(max_rnumel=512)
+        config = self._config()
+        autotuner.compile_results = [autotuner._precompile_config.side_effect(config)]
+        autotuner.launchers = []
+        autotuner.device_props = types.SimpleNamespace(type="cuda", index=0)
+        autotuner.get_device_interface = MagicMock()
+        with patch(
+            "torch._dynamo.device_interface.DeviceGuard",
+            return_value=contextlib.nullcontext(),
+        ):
+            autotuner._make_launchers()
+        (launcher,) = autotuner.launchers
+        self.assertEqual(launcher.kwargs["R0_BLOCK"], 512)
+        self.assertEqual([r.config for r in autotuner.compile_results], [launcher])
 
 
 class TestMakeLaunchersMemory(TestCase):
