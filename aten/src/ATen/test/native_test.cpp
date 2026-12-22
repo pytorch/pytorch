@@ -5,6 +5,7 @@
 #include <ATen/SavedTensorHooks.h>
 #include <ATen/SparseCsrTensorImpl.h>
 #include <ATen/SparseTensorImpl.h>
+#include <ATen/TensorIterator.h>
 #include <ATen/ThreadLocalState.h>
 #include <ATen/native/Pool.h>
 #ifndef AT_PER_OPERATOR_HEADERS
@@ -494,6 +495,25 @@ TEST(TestNative, AsStridedPreservesFakeTensorMetadata) {
   auto handle = result_impl->fake_tensor_mode();
   ASSERT_NE(handle, nullptr);
   EXPECT_EQ(handle, mode);
+}
+
+TEST(TestNative, TensorIteratorOnMetaViewWithCpuKey) {
+  auto mode = make_cpp_fake_mode(
+      /*allow_meta=*/true, /*allow_unsafe_data_ptr_access=*/false);
+  auto input = at::empty({6}, at::device(at::kMeta));
+  at::init_cpp_fake(input.unsafeGetTensorImpl(), c10::Device(c10::kCPU), mode);
+
+  c10::impl::InKernelInvocationGuard in_kernel;
+  auto view = at::native::as_strided_tensorimpl(input, {2, 3}, {3, 1}, 0);
+  ASSERT_TRUE(view.is_meta());
+  ASSERT_TRUE(view.key_set().has(c10::DispatchKey::CPU));
+  ASSERT_FALSE(view.is_fake());
+
+  // Reuse the marked storage as the output so a mutable data access throws.
+  auto unary = at::TensorIterator::unary_op(view, view);
+  auto binary = at::TensorIterator::binary_op(view, view, view);
+  EXPECT_EQ(unary.numel(), 6);
+  EXPECT_EQ(binary.numel(), 6);
 }
 
 TEST(TestNative, InitCppFake) {
