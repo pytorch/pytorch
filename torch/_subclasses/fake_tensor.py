@@ -138,6 +138,14 @@ _FAKE_TENSOR_CONSTRUCTOR_IGNORED_STATE_ATTRS = frozenset(
 )
 
 
+# What SymNumberMemoDescriptor stores for all memos of a tensor when they are None.
+_EMPTY_MEMO_STATE = {
+    f"_{memo}_memo{suffix}": None
+    for memo in ("nonzero", "item", "unique", "unique_consecutive", "nested_int")
+    for suffix in ("", "_vc", "_epoch")
+}
+
+
 # Check if device type supports device index
 @functools.cache
 def _is_indexed_device_type(device_type: str) -> bool:
@@ -2229,11 +2237,8 @@ class FakeTensor(Tensor, metaclass=_FakeTensorMeta):
         if is_python_fake_tensor(real_tensor):
             raise AssertionError("real_tensor must not be a FakeTensor")
         self.real_tensor = real_tensor
-        self.nonzero_memo = None
-        self.item_memo = None
-        self.unique_memo = None
-        self.unique_consecutive_memo = None
-        self.nested_int_memo = None
+        # The same as setting every memo to None, but much cheaper.
+        self.__dict__.update(_EMPTY_MEMO_STATE)
 
         if _is_param:
             self._is_param = _is_param
