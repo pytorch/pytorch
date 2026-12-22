@@ -60,6 +60,7 @@ from torch.utils._sympy.functions import (
     PythonMod,
     RoundDecimal,
     RoundToInt,
+    Where,
 )
 from torch.utils._sympy.numbers import int_oo
 from torch.utils._sympy.value_ranges import ValueRanges
@@ -391,6 +392,13 @@ class TestIndexingSimplification(InductorTestCase):
         self.assertIsNotNone(result)
         result2 = stride_at_vec_range(index, i, 16)
         self.assertIsNotNone(result2)
+
+    def test_stride_at_with_nested_relational(self):
+        # https://github.com/pytorch/pytorch/issues/209573
+        i = sympy.Symbol("i", integer=True, nonnegative=True)
+        s0 = sympy.Symbol("s0", integer=True, positive=True)
+        index = Where(ModularIndexing(i + Where(i < s0, 1, 0), 1, s0) < 1, i + s0, i)
+        self.assertFalse(stride_at_vec_range(index, i, 16).is_number)
 
     def test_simplify_index_in_vec_range_skips_full_simplify(self):
         """Regression test for https://github.com/pytorch/pytorch/issues/133734"""

@@ -1077,6 +1077,7 @@ def _type_of(key: torch.dtype | None) -> str:
         # TODO: remove when support is added in triton
         # https://github.com/triton-lang/triton/issues/6054
         "float8_e8m0fnu": "u8",
+        "float8_e5m3fnu": "u8",
         "float4_e2m1fn_x2": "u8",
         "float16": "fp16",
         "bfloat16": "bf16",
@@ -3185,11 +3186,9 @@ def _xpu_descriptor_operands_compatible(matrices: Sequence[IRNode]) -> bool:
     return not aot_mode and sizevars.guard_or_false(condition)
 
 
-def use_triton_xpu_template(*matrices: IRNode, layout: Layout) -> bool:
-    """Whether the XPU mm templates may take this BF16/FP16 mm.
-    Gated to Xe2 or later by the device-ID table in torch.xpu._utils (currently
-    BMG only, where the configs were tuned); other devices keep the default templates."""
-    if not matrices or not config.triton.enable_xpu_mm_templates:
+def _use_xpu_descriptor_template_for_layout(layout: Layout) -> bool:
+    """Config, device, dtype and arch gate shared by the XPU descriptor templates."""
+    if not config.triton.enable_xpu_mm_templates:
         return False
     if layout.device.type != "xpu" or layout.dtype not in (
         torch.bfloat16,
@@ -3199,9 +3198,46 @@ def use_triton_xpu_template(*matrices: IRNode, layout: Layout) -> bool:
     from torch.utils._triton import has_triton_stable_tma_api
     from torch.xpu._utils import get_xpu_arch, XPUArch
 
-    if not has_triton_stable_tma_api() or get_xpu_arch(layout.device) < XPUArch.Xe2:
+    arch = get_xpu_arch(layout.device)
+    return has_triton_stable_tma_api() and arch >= XPUArch.Xe2
+
+
+def use_triton_xpu_template(*matrices: IRNode, layout: Layout) -> bool:
+    """Whether the XPU mm templates may take this BF16/FP16 mm.
+    Gated to Xe2 or later by the device-ID table in torch.xpu._utils (currently
+    BMG only, where the configs were tuned); other devices keep the default templates."""
+    if not matrices or not _use_xpu_descriptor_template_for_layout(layout):
         return False
     return _xpu_descriptor_operands_compatible(matrices)
+
+
+def xpu_descriptor_store_compatible(layout: Layout) -> bool:
+    """Whether the XPU mm templates can write this 2D output through a tensor
+    descriptor (unit inner stride, 16-byte aligned row stride and offset).
+
+    Operand admission does not imply this: with a column-major mat2 nothing
+    constrains N, so the output row pitch can be unaligned.
+    """
+    from .virtualized import V
+
+    sizevars = V.graph.sizevars
+    aot_mode = V.graph.aot_mode
+    strides = layout.stride
+    if len(strides) != 2 or sizevars.replace_backed_symbols_with_hints(strides[1]) != 1:
+        return False
+    itemsize = layout.dtype.itemsize
+    conditions = [sympy.Eq(strides[1], 1)]
+    for nbytes in (strides[0] * itemsize, layout.offset * itemsize):
+        if not _bytes_aligned(sizevars.replace_backed_symbols_with_hints(nbytes)):
+            return False
+        conditions.append(sympy.Eq(Mod(nbytes, TMA_ALIGNMENT), 0))
+    if not _descriptor_shapes_fit_in_int32([layout.size], add_guards=not aot_mode):
+        return False
+    condition = sympy.And(*conditions)
+    if sizevars.statically_known_true(condition):
+        return True
+    # AOTI does not check Inductor's guards at runtime.
+    return not aot_mode and sizevars.guard_or_false(condition)
 
 
 def use_triton_tma_template(
@@ -3804,6 +3840,7 @@ def use_cpp_gemm_template(
     from .codegen.cpp_micro_gemm import create_micro_gemm
     from .codegen.cpp_utils import get_gemm_template_output_and_compute_dtype
     from .kernel.mm_common import mm_args
+    from .virtualized import V
 
     if not _use_template_for_cpu(layout) or not _use_autotune_backend("CPP"):
         return False
@@ -3852,6 +3889,9 @@ def use_cpp_gemm_template(
         and is_last_dim_stride1(mat1)  # TODO(jgong5): support transposed input
         and isinstance(mat2, ir.StorageBox)
         and (mat2.is_module_buffer() or not require_constant_mat2)
+        # Runtime constant folding computes these at model load; packing one
+        # here would bake in its compile-time value.
+        and mat2.get_name() not in V.graph.folded_constants
     )
 
 
@@ -4769,23 +4809,6 @@ def is_gpu(device: str | None) -> bool:
     return device in GPU_TYPES
 
 
-def triton_fp_fusion_enabled() -> bool:
-    """Whether Triton may contract multiply-adds in Inductor's kernels into FMAs.
-
-    Which multiply-adds Triton contracts can depend on the block size and
-    num_warps, so by default deterministic mode turns it off: otherwise the
-    result depends on the config autotuning picks. Setting
-    ``config.triton.enable_fp_fusion`` explicitly overrides that default.
-    """
-    from torch._inductor import config
-
-    if config.emulate_precision_casts:
-        return False
-    if config.triton.enable_fp_fusion is not None:
-        return config.triton.enable_fp_fusion
-    return not (config.deterministic_mode_enabled() or config.batch_invariant)
-
-
 def is_rocm() -> bool:
     """Check if we're running on ROCm/HIP platform."""
     return torch.version.hip is not None
@@ -5279,6 +5302,7 @@ _triton_type_mapping = {
     # TODO: remove when support is added in triton
     # https://github.com/triton-lang/triton/issues/6054
     "tl.float8_e8m0fnu": "tl.uint8",
+    "tl.float8_e5m3fnu": "tl.uint8",
     "tl.float4_e2m1fn_x2": "tl.uint8",
 }
 _torch_triton_mapping = {v: k for k, v in _triton_type_mapping.items()}
