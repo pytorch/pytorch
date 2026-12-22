@@ -291,8 +291,8 @@ def get_saved_tensors(
 
     Returns:
         list[SavedTensorInfo]: one entry per saved tensor slot, in a deterministic order
-        that starts at the outputs. Slots that hold nothing are skipped, either because
-        ``None`` was saved or because backward already freed them.
+        that starts at the outputs. Slots that hold nothing are skipped: ``None`` was
+        saved or returned by the ``pack_hook``, or backward already freed them.
 
     .. note::
         Entries are slots, not allocations: several of them can share a storage, and
@@ -313,6 +313,10 @@ def get_saved_tensors(
     .. note::
         The returned list keeps the tensors alive. Delete it before calling backward if
         they should be freed as usual.
+
+    .. warning::
+        Do not call this while another thread runs backward on the same graph. Backward
+        can free a slot while this function reads it, which can crash the process.
 
     Example::
 

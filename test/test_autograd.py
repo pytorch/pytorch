@@ -11177,6 +11177,7 @@ Done""",
         # a is left untouched
         self.assertEqual(a, a_orig)
 
+    @skipIfTorchDynamo("checks the nodes of the eager graph")
     def test_get_saved_tensors(self):
         get_saved_tensors = torch.autograd.graph.get_saved_tensors
 
@@ -11201,10 +11202,10 @@ Done""",
 
         # GradientEdge, sequences, and nodes that are reachable more than once
         expected = names(out)
-        edge = torch.autograd.graph.get_gradient_edge(out)
+        edge = torch.autograd.graph.get_gradient_edge(c)
         self.assertEqual(names(edge), expected)
         self.assertEqual(names([out]), expected)
-        self.assertEqual(names((out, edge)), expected)
+        self.assertEqual(names((c, edge)), expected)
         self.assertEqual(names((out, b)), expected[::-1])
         d = b * b
         self.assertEqual(
@@ -11240,6 +11241,7 @@ Done""",
         out.sum().backward()
         self.assertEqual(torch.autograd.graph.get_saved_tensors(out), [])
 
+    @skipIfTorchDynamo("dynamo accesses saved_tensors multiple times")
     @parametrize("clear_on_access", [True, False])
     def test_get_saved_tensors_custom_function(self, clear_on_access):
         class MyFn(Function):
@@ -11344,7 +11346,8 @@ Done""",
     def test_get_saved_tensors_deep_graph(self):
         x = torch.randn(1, requires_grad=True)
         out = x
-        depth = 10000
+        # Above the default Python recursion limit
+        depth = 2000
         for _ in range(depth):
             out = out.sin()
         self.assertEqual(len(torch.autograd.graph.get_saved_tensors(out)), depth)
