@@ -145,6 +145,7 @@ from .exception import ExceptionVariable
 from .hashable import HashableTracker
 from .lists import DequeVariable, ListVariable, TupleVariable
 from .object_protocol import (
+    _pynumber_index,
     _resolve_descriptor_get,
     generic_is_true,
     guard_mro_absent,
@@ -154,7 +155,6 @@ from .object_protocol import (
     mro_lookup,
     pydict_check,
     pynumber_as_ssize_t,
-    pynumber_index,
     raise_if_immutable_type,
     repr_guard,
     type_disallows_instantiation,
@@ -3776,7 +3776,7 @@ class UserDefinedObjectVariable(UserDefinedVariable):
         if isinstance(res, variables.SymNodeVariable):
             return res
 
-        res = pynumber_index(tx, res)
+        res = _pynumber_index(tx, res)
         if res.as_python_constant() < 0:
             raise_observed_exception(
                 ValueError,
