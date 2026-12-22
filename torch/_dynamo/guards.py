@@ -816,10 +816,22 @@ def match_on_id_for_tensor(guard: Guard) -> bool:
     if guard.is_specialized_nn_module():
         return True
 
-    # Only a tensor that is itself a dict key needs an identity guard (dict
-    # keys are looked up by identity). Attributes of such a key, e.g. its
-    # .grad, are not part of the lookup and may be new objects on every call.
-    return isinstance(source, ConstDictKeySource)
+    # Tensors that take part in a dict key lookup (the key itself, or a member
+    # of a tuple, dataclass or tensor subclass key) are looked up by identity,
+    # so they need an identity guard. The .grad of a tensor key is not part of
+    # the lookup and is a new tensor on every training step.
+    if not source.is_dict_key():
+        return False
+    current: Source = source
+    while isinstance(current, ChainedSource) and not isinstance(
+        current, ConstDictKeySource
+    ):
+        if isinstance(current, GradSource) or (
+            isinstance(current, AttrSource) and current.member == "grad"
+        ):
+            return False
+        current = current.base
+    return True
 
 
 # The ready to eval generated code (possibly multiple parts) for a guard, plus
