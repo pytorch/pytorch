@@ -35,8 +35,9 @@ struct C10_API PyObjectSlot {
   }
 
   // Helper methods for incref/decref/try_incref of the stored PyObject.
-  // Used by intrusive_ptr_target subclasses (TensorImpl, StorageImpl, Node)
-  // to implement their virtual pyobject refcount overrides.
+  // Used by intrusive_ptr_target subclasses (TensorImpl, StorageImpl,
+  // GeneratorImpl, Node) to implement their virtual pyobject refcount
+  // overrides.
   void incref() const noexcept {
     // Because intrusive_ptr incref uses relaxed memory order, we need to
     // do an acquire fence to ensure that the kHasPyObject bit was
@@ -54,7 +55,7 @@ struct C10_API PyObjectSlot {
 
   bool try_incref() const noexcept {
     PyInterpreter* interp = c10::impl::getGlobalPyInterpreter();
-    if (C10_UNLIKELY(!interp)) {
+    if (!interp) [[unlikely]] {
       return false;
     }
     return (*interp)->try_incref(*this);

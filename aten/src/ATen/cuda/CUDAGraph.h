@@ -6,9 +6,9 @@
 #include <c10/cuda/CUDAGraphsC10Utils.h>
 #include <c10/cuda/CUDAGuard.h>
 #include <c10/cuda/CUDAStream.h>
-#include <c10/util/flat_hash_map.h>
 
 #include <limits>
+#include <mutex>
 #include <optional>
 #include <stack>
 #include <vector>
@@ -23,6 +23,7 @@ typedef unsigned long long cudaGraphConditionalHandle;
 namespace at {
 
 struct Generator;
+struct CUDAGeneratorCaptureState;
 struct CUDAGeneratorImpl;
 struct CUDAGeneratorState;
 
@@ -31,6 +32,30 @@ namespace cuda {
 // Standalone way to get a unique mempool id usable as a pool=... argument
 // to CUDAGraph::capture_begin
 TORCH_CUDA_CPP_API MempoolId_t graph_pool_handle();
+
+#if !defined(USE_ROCM)
+inline constexpr uint32_t kGraphFillBlockSize = 128;
+
+// Graph fill kernel resolved via cudaGetFuncBySymbol in `device`'s primary
+// context.
+TORCH_CUDA_CPP_API cudaFunction_t get_graph_fill_kernel(c10::DeviceIndex device);
+
+inline constexpr uint32_t kGraphMemcpyBlockSize = 256;
+inline constexpr uint32_t kGraphMemcpyBulkShift = 15; // 32 KiB per bulk block
+
+// Intra-device D2D graph memcpy kernels resolved via cudaGetFuncBySymbol in
+// `device`'s primary context.
+struct TORCH_CUDA_CPP_API CUDAGraphMemcpyKernels {
+  cudaFunction_t small_1b = nullptr;
+  cudaFunction_t small_4b = nullptr;
+  cudaFunction_t small_16b = nullptr;
+  cudaFunction_t aligned_128b = nullptr;
+  cudaFunction_t misaligned_128b = nullptr;
+};
+
+TORCH_CUDA_CPP_API CUDAGraphMemcpyKernels
+get_graph_memcpy_kernels(c10::DeviceIndex device);
+#endif // !defined(USE_ROCM)
 
 // Returns true if any CUDAGraph capture is currently active in this process.
 // Used by ProcessGroupNCCL's ROCm watchdog workaround to avoid calling
@@ -48,6 +73,7 @@ TORCH_CUDA_CPP_API CUDAGraph* get_graph_from_capture_id(CaptureId_t capture_id);
 
 struct TORCH_CUDA_CPP_API CUDAGraph {
   CUDAGraph(bool keep_graph=false);
+  CUDAGraph(bool keep_graph, int64_t num_rng_states);
   ~CUDAGraph();
 
   // Copy and move constructors and assignments are disabled. These
@@ -89,6 +115,8 @@ struct TORCH_CUDA_CPP_API CUDAGraph {
     return has_graph_exec_;
   }
   void replay();
+  std::vector<at::Tensor> get_rng_state_buffers() const;
+  // Native callers must wait for pending replays before reset or destruction.
   void reset();
   MempoolId_t pool();
   std::vector<MempoolId_t> pools();
@@ -96,6 +124,9 @@ struct TORCH_CUDA_CPP_API CUDAGraph {
   void enable_debug_mode();
   cudaGraph_t raw_cuda_graph();
   cudaGraphExec_t raw_cuda_graph_exec();
+  // Adopt an exec instantiated from raw_cuda_graph(). The caller owns the
+  // replaced exec; reset/destruction owns the installed exec. Null clears it.
+  void set_raw_cuda_graph_exec(cudaGraphExec_t graph_exec);
 
   static CUDAGraph* get_currently_capturing_graph();
   void begin_capture_to_if_node(const Tensor& scalar_cuda_pred_tensor);
@@ -108,6 +139,12 @@ struct TORCH_CUDA_CPP_API CUDAGraph {
       const Tensor& scalar_cuda_pred_tensor);
 
  private:
+  friend struct at::CUDAGeneratorState;
+
+  at::CUDAGeneratorCaptureState* get_generator_capture_state(
+      CaptureId_t capture_id,
+      at::CUDAGeneratorState& state);
+
   template <typename StreamType>
   std::function<bool(StreamType)> create_allocate_filter() const;
   std::function<bool(cudaStream_t)> create_child_allocate_filter();
@@ -117,6 +154,7 @@ struct TORCH_CUDA_CPP_API CUDAGraph {
   void begin_capture_to_conditional_node(
       const Tensor& scalar_cuda_pred_tensor,
       cudaGraphConditionalNodeType conditional_type);
+  void route_pool_to_innermost_capture();
 #endif // !defined(USE_ROCM) && defined(CUDA_VERSION) && CUDA_VERSION >= 12040
 
  protected:
@@ -164,14 +202,23 @@ struct TORCH_CUDA_CPP_API CUDAGraph {
   // know you'll replay those graphs in the same order you captured them.
   MempoolId_t mempool_id_;
   std::vector<MempoolId_t> retained_mempool_ids_;
+  // Host pools retained by retain_pool(), released on reset.
+  std::vector<MempoolId_t> retained_host_mempool_ids_;
 
   // Stream on which capture began
   at::cuda::CUDAStream capture_stream_;
 
-  // multiple generator states and their wholegraph_increments in this graph
-  // that are managed by the CUDA Graph
-  ska::flat_hash_map<c10::intrusive_ptr<at::CUDAGeneratorState>, uint64_t>
-      captured_generator_states_;
+  struct CapturedGeneratorState {
+    c10::intrusive_ptr<at::CUDAGeneratorCaptureState> capture_state;
+    c10::intrusive_ptr<at::CUDAGeneratorState> generator_state;
+    CaptureId_t capture_id{0};
+    uint64_t wholegraph_increment{0};
+  };
+
+  // Assigned entries form a prefix; capture_end discards the unused tail.
+  std::vector<CapturedGeneratorState> captured_generator_states_;
+  std::mutex captured_generator_states_mutex_;
+  int64_t num_rng_states_;
 
   // Device where capture occurred. Right now, for simplicity, we require all ops
   // in a capture to run on the same device, but this is a limitation of CUDAGraph,

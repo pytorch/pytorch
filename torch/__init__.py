@@ -9,6 +9,7 @@ on an NVIDIA GPU with compute capability >= 3.0.
 """
 
 import builtins
+import contextlib
 import ctypes
 import functools
 import glob
@@ -23,12 +24,19 @@ import threading
 import typing
 import typing_extensions
 import warnings
-from collections.abc import Callable as _Callable, Sequence as _Sequence
+from collections.abc import (
+    Callable as _Callable,
+    Iterator as _Iterator,
+    Sequence as _Sequence,
+)
 from types import ModuleType as _ModuleType
 from typing import (
     Any as _Any,
     get_origin as _get_origin,
+    LiteralString as _LiteralString,
+    Never as _Never,
     overload as _overload,
+    Self as _Self,
     TYPE_CHECKING,
     TypeAlias as _TypeAlias,
     TypeGuard as _TypeGuard,
@@ -36,10 +44,7 @@ from typing import (
 )
 from typing_extensions import (
     deprecated as _deprecated,
-    LiteralString as _LiteralString,
-    Never as _Never,
     ParamSpec as _ParamSpec,
-    Self as _Self,
     TypeIs as _TypeIs,
 )
 
@@ -118,6 +123,7 @@ __all__ = [
     "chunk",
     "compile",
     "cond",
+    "deterministic_policy",
     "enable_grad",
     "export",
     "get_default_device",
@@ -209,6 +215,40 @@ if sys.platform == "win32":
             sysconfig.get_config_var("userbase"), "Library", "bin"
         )
         py_root_bin_path = os.path.join(sys.exec_prefix, "bin")
+        cudnn_dll_path = th_dll_path
+        if cuda_version:
+            try:
+                # CUDA Pathfinder locates and loads the CUDA runtime DLLs installed
+                # by NVIDIA's PyPI packages on Windows.
+                from cuda.pathfinder import load_nvidia_dynamic_lib
+
+                for lib in (
+                    "cudart",
+                    "nvJitLink",
+                    "nvrtc",
+                    "cublas",
+                    "cublasLt",
+                    "cufft",
+                    "curand",
+                    "cusolver",
+                    "cusparse",
+                    "cupti",
+                    "cudnn",
+                ):
+                    try:
+                        loaded = load_nvidia_dynamic_lib(lib)
+                        if lib == "cudnn" and loaded.abs_path:
+                            cudnn_dll_path = os.path.dirname(loaded.abs_path)
+                    except Exception:
+                        warnings.warn(
+                            f"cuda-pathfinder is unable to find {lib} lib in the current python environment or sys PATH variable",
+                            stacklevel=2,
+                        )
+            except Exception:
+                warnings.warn(
+                    "cuda-pathfinder is not installed or is unable to find DLLs; falling back to CUDA DLLs from the torch package.",
+                    stacklevel=2,
+                )
 
         # When users create a virtualenv that inherits the base environment,
         # we will need to add the corresponding library directory into
@@ -262,12 +302,7 @@ if sys.platform == "win32":
         )
 
         kernel32 = ctypes.WinDLL("kernel32.dll", use_last_error=True)
-        with_load_library_flags = hasattr(kernel32, "AddDllDirectory")
         prev_error_mode = kernel32.SetErrorMode(0x0001)
-
-        kernel32.LoadLibraryW.restype = ctypes.c_void_p
-        if with_load_library_flags:
-            kernel32.LoadLibraryExW.restype = ctypes.c_void_p
 
         for dll_path in dll_paths:
             os.add_dll_directory(dll_path)
@@ -287,32 +322,35 @@ if sys.platform == "win32":
                 ).strip()
             )
 
-        dlls = glob.glob(os.path.join(th_dll_path, "*.dll"))
-        path_patched = False
-        for dll in dlls:
-            is_loaded = False
-            if with_load_library_flags:
-                res = kernel32.LoadLibraryExW(dll, None, 0x00001100)
-                last_error = ctypes.get_last_error()
-                if res is None and last_error != 126:
-                    err = ctypes.WinError(last_error)
-                    err.strerror += (
-                        f' Error loading "{dll}" or one of its dependencies.'
-                    )
-                    raise err
-                elif res is not None:
-                    is_loaded = True
-            if not is_loaded:
-                if not path_patched:
-                    os.environ["PATH"] = ";".join(dll_paths + [os.environ["PATH"]])
-                    path_patched = True
-                res = kernel32.LoadLibraryW(dll)
-                if res is None:
-                    err = ctypes.WinError(ctypes.get_last_error())
-                    err.strerror += (
-                        f' Error loading "{dll}" or one of its dependencies.'
-                    )
-                    raise err
+        # cudnn64_9.dll loads its sub-libraries (cudnn_graph64_9.dll, ...) by bare
+        # name on first use, which searches PATH. Preload them from the directory
+        # cudnn64_9.dll comes from (cuda-pathfinder's, else torch\lib) so a missing
+        # or different cuDNN on PATH is never used.
+        kernel32.LoadLibraryExW.restype = ctypes.c_void_p
+        for dll in glob.glob(os.path.join(cudnn_dll_path, "cudnn*.dll")):
+            if kernel32.LoadLibraryExW(dll, None, 0x00001100) is None:
+                err = ctypes.WinError(ctypes.get_last_error()).strerror
+                warnings.warn(f'Failed to preload "{dll}": {err}', stacklevel=2)
+
+        # The XPU runtime DLLs (SYCL, Unified Runtime, oneMKL) are installed in
+        # <prefix>\Library\bin and resolve some of their dependencies, such as
+        # libmmd.dll and mkl_core.3.dll, through the standard search order, which
+        # includes PATH but not os.add_dll_directory. Conda activation puts that
+        # directory on PATH; a venv does not, so add it here.
+        from torch.version import xpu as xpu_version
+
+        if xpu_version:
+            path_entries = os.environ.get("PATH", "").split(os.pathsep)
+            on_path = {os.path.normcase(os.path.normpath(p)) for p in path_entries if p}
+            xpu_dll_paths = [
+                p
+                for p in (py_dll_path, base_py_dll_path)
+                if p
+                and os.path.exists(p)
+                and os.path.normcase(os.path.normpath(p)) not in on_path
+            ]
+            if xpu_dll_paths:
+                os.environ["PATH"] = os.pathsep.join([*xpu_dll_paths, *path_entries])
 
         kernel32.SetErrorMode(prev_error_mode)
 
@@ -406,28 +444,15 @@ def _load_global_deps() -> None:
     # Determine the file extension based on the platform
     lib_ext = ".dylib" if platform.system() == "Darwin" else ".so"
     lib_name = f"libtorch_global_deps{lib_ext}"
-    here = os.path.abspath(__file__)
-    global_deps_lib_path = os.path.join(os.path.dirname(here), "lib", lib_name)
-
-    # In scikit-build-core editable installs with redirect mode, native libs are
-    # installed to the dist package location rather than relative to __file__.
+    # get_file_path follows the compiled extension, which under a redirect-mode
+    # editable install lives beside the installed distribution, not __file__.
+    global_deps_lib_path = get_file_path("torch", "lib", lib_name)
     if not os.path.exists(global_deps_lib_path):
-        try:
-            from importlib.metadata import distribution
-
-            installed = distribution("torch").locate_file(
-                os.path.join("torch", "lib", lib_name)
-            )
-            # The importlib metadata SimplePath protocol was missing the exists
-            # method in older versions; however, the actual Path implementation
-            # has it and newer versions of importlib metadata have added it to
-            # the protocol, making the following ignore unnecessary from
-            # importlib_metadata 7.0.1 and Python 3.13 onwards.
-            # pyrefly: ignore[missing-attribute]
-            if installed.exists():
-                global_deps_lib_path = str(installed)
-        except Exception:
-            pass
+        # Handing a missing path to CDLL would surface as an unrelated dlopen
+        # failure through the CUDA-dependency retry below.
+        raise OSError(
+            f"{global_deps_lib_path} is missing; torch is not fully installed"
+        )
 
     try:
         ctypes.CDLL(global_deps_lib_path, mode=ctypes.RTLD_GLOBAL)
@@ -841,8 +866,28 @@ class SymInt(
 
     # Magic methods installed by torch.fx.experimental.sym_node
 
-    def __round__(self, ndigits: builtins.int | None = None) -> "SymInt":
-        return self
+    def __round__(self, ndigits: "IntLikeType | None" = None) -> "SymInt":
+        # Match int.__round__: ndigits None or non-negative is the identity,
+        # a negative ndigits rounds to a multiple of 10 ** -ndigits, half to
+        # even (round(25, -1) == 20, round(35, -1) == 40).
+        if ndigits is None:
+            return self
+        if not isinstance(ndigits, (builtins.int, SymInt)):
+            raise TypeError(
+                f"'{type(ndigits).__name__}' object cannot be interpreted as an integer"
+            )
+        # The sign of ndigits selects the code path, so a symbolic ndigits is
+        # specialized here (a guard, or a data-dependent error if unbacked)
+        # rather than traced symbolically.
+        ndigits = builtins.int(ndigits)
+        if ndigits >= 0:
+            return self
+        m = 10 ** (-ndigits)
+        q, r = self // m, self % m
+        # Round up iff 2 * r > m, or 2 * r == m and q is odd. As m is even,
+        # both cases collapse to 2 * r + q % 2 > m, which the floor division
+        # below evaluates to 0 or 1 without introducing a guard.
+        return (q + (2 * r + q % 2) // (m + 1)) * m
 
     def __truediv__(self, other: object) -> "SymFloat":
         if isinstance(other, (builtins.float, SymFloat)):
@@ -1780,6 +1825,10 @@ def use_deterministic_algorithms(
     .. note:: :func:`torch.set_deterministic_debug_mode` offers an alternative
         interface for this feature.
 
+    .. note:: This sets the process-wide default. Inside a
+        :func:`torch.deterministic_policy` scope, the scope's setting stays in
+        effect for that thread until the scope exits.
+
     The following normally-nondeterministic operations will act
     deterministically when ``mode=True``:
 
@@ -1792,7 +1841,15 @@ def use_deterministic_algorithms(
         * :class:`torch.nn.ReplicationPad1d` when attempting to differentiate a CUDA tensor
         * :class:`torch.nn.ReplicationPad2d` when attempting to differentiate a CUDA tensor
         * :class:`torch.nn.ReplicationPad3d` when attempting to differentiate a CUDA tensor
-        * :func:`torch.bmm` when called on sparse-dense CUDA tensors
+        * :func:`torch.bmm` when called on sparse-dense CUDA tensors, except for a sparse
+          CSR tensor on ROCm
+        * :func:`torch.mm`, :func:`torch.addmm`, :func:`torch.sparse.mm` and
+          :func:`torch.sparse.addmm` when called on sparse-dense CUDA tensors with a
+          sparse COO, CSR or CSC operand, except on ROCm
+        * :func:`torch.mv` when called on a sparse COO, CSR or CSC CUDA tensor and
+          :func:`torch.addmv` when called on a sparse CSR or CSC CUDA tensor, except on ROCm
+        * :func:`torch.baddbmm` when called on a sparse CSR CUDA tensor, except on ROCm
+        * :func:`torch.hspmm` when called on a CUDA tensor, except on ROCm
         * :func:`torch.cumsum` when called on a CUDA tensor when dtype is floating point or complex
         * :func:`torch.Tensor.__getitem__` when attempting to differentiate a CPU tensor
           and the index is a list of tensors
@@ -1809,12 +1866,26 @@ def use_deterministic_algorithms(
         * :func:`torch.Tensor.index_copy` when called on a CPU or CUDA tensor
         * :func:`torch.Tensor.scatter` when `src` type is Tensor and called on CUDA tensor
         * :func:`torch.Tensor.scatter_reduce` when ``reduce='sum'`` or ``reduce='mean'`` and called on CUDA tensor
-        * :class:`torch.nn.MaxPool3d` when attempting to differentiate a CUDA tensor
+        * :class:`torch.nn.MaxPool3d` and :func:`torch.nn.functional.max_pool3d`
+          with ``return_indices=True`` when attempting to differentiate a CUDA or XPU tensor
+        * :func:`torch.nn.functional.interpolate` with ``mode='bilinear'`` and ``antialias=False``
+          when attempting to differentiate a CUDA tensor
         * :class:`torch.nn.Embedding` when attempting to differentiate a CUDA tensor
+        * :func:`torch.Tensor.scatter_reduce` when called on MPS tensor
+        * :func:`torch.Tensor.index_reduce` with ``reduce='prod'\'mean'``
+          when called on an MPS tensor with floating or complex dtype
+        * :func:`torch.nn.functional.grid_sample` when attempting to differentiate an MPS tensor
+        * :func:`torch.nn.MaxPool3d`, :func:`torch.nn.AdaptiveMaxPool2d`, and :func:`torch.nn.AvgPool3d`
+          when attempting to differentiate an MPS tensor
+        * :func:`torch.nn.functional.interpolate` when attempting to differentiate an MPS tensor
+          in some cases
+        * :class:`torch.nn.CTCLoss` when attempting to differentiate a CUDA tensor
 
     The following normally-nondeterministic operations will throw a
     :class:`RuntimeError` when ``mode=True``:
 
+        * :class:`torch.nn.MaxPool3d` and :func:`torch.nn.functional.max_pool3d`
+          with ``return_indices=False`` when attempting to differentiate a CUDA or XPU tensor
         * :class:`torch.nn.AvgPool3d` when attempting to differentiate a CUDA tensor
         * :class:`torch.nn.AdaptiveAvgPool2d` when attempting to differentiate a CUDA tensor
         * :class:`torch.nn.AdaptiveAvgPool3d` when attempting to differentiate a CUDA tensor
@@ -1828,7 +1899,6 @@ def use_deterministic_algorithms(
           and one of the following modes is used:
 
           - ``linear``
-          - ``bilinear``
           - ``bicubic``
           - ``trilinear``
 
@@ -1836,7 +1906,6 @@ def use_deterministic_algorithms(
         * :class:`torch.nn.ReflectionPad2d` when attempting to differentiate a CUDA tensor
         * :class:`torch.nn.ReflectionPad3d` when attempting to differentiate a CUDA tensor
         * :class:`torch.nn.NLLLoss` when called on a CUDA tensor
-        * :class:`torch.nn.CTCLoss` when attempting to differentiate a CUDA tensor
         * :class:`torch.nn.EmbeddingBag` when attempting to differentiate a CUDA tensor when
           ``mode='max'``
         * :func:`torch.Tensor.put_` when ``accumulate=False``
@@ -1844,21 +1913,17 @@ def use_deterministic_algorithms(
         * :func:`torch.histc` when called on a CUDA tensor
         * :func:`torch.bincount` when called on a CUDA tensor and ``weights``
           tensor is given
-        * :func:`torch.median` with indices output when called on a CUDA tensor
         * :func:`torch.nn.functional.grid_sample` when attempting to differentiate a CUDA tensor
-        * :func:`torch.Tensor.scatter_reduce` when called on CUDA or MPS tensor
+        * :func:`torch.Tensor.scatter_reduce` when called on a CUDA tensor
+        * :func:`torch.mm`, :func:`torch.addmm`, :func:`torch.sparse.mm`, :func:`torch.sparse.addmm`,
+          :func:`torch.mv`, :func:`torch.addmv`, :func:`torch.baddbmm` and :func:`torch.hspmm`
+          when called on sparse-dense tensors on ROCm, with the sparse layouts listed above, and
+          :func:`torch.bmm` when called on a sparse CSR tensor on ROCm
         * :func:`torch.Tensor.index_put` with ``accumulate=True`` when called on
           an MPS tensor with floating or complex dtype
-        * :func:`torch.Tensor.index_reduce` with ``reduce='prod'\'mean'``
-          when called on an MPS tensor with floating or complex dtype
         * :func:`torch.kthvalue` when called on an MPS tensor
         * :class:`torch.nn.Embedding` when attempting to differentiate an MPS tensor
         * :class:`torch.nn.EmbeddingBag` when attempting to differentiate an MPS tensor
-        * :func:`torch.nn.functional.grid_sample` when attempting to differentiate an MPS tensor
-        * :func:`torch.nn.MaxPool2d`, :func:`torch.nn.MaxPool3d`, and :func:`torch.nn.AvgPool3d`
-          when attempting to differentiate an MPS tensor
-        * :func:`torch.nn.functional.interpolate` when attempting to differentiate an MPS tensor
-          in some cases
         * :func:`torch.Tensor.resize_` when called with a quantized tensor
 
     In addition, several operations fill uninitialized memory when this setting
@@ -1870,9 +1935,11 @@ def use_deterministic_algorithms(
     nondeterministic operations.
 
 
-    When this setting is turned on, the Inductor deterministic mode is also tuned on
-    automatically. In deterministic mode, Inductor would avoid doing on device benchmarking
-    that affect numerics. This includes:
+    When deterministic algorithms are enabled for the current thread, Inductor uses
+    its deterministic mode even if ``torch._inductor.config.deterministic`` is False.
+    This function does not modify that flag: an independent Inductor opt-in remains
+    in effect when deterministic algorithms are disabled. In deterministic mode,
+    Inductor avoids on-device benchmarking that can affect numerics. This includes:
 
       - don't pad matmul input shapes. Without enabling deterministic mode, Inductor would do
         benchmarking to check if padding matmul shape is beneficial.
@@ -1918,25 +1985,107 @@ def use_deterministic_algorithms(
         ...
         RuntimeError: avg_pool3d_backward_cuda does not have a deterministic implementation...
     """
-    import torch._inductor.config as inductor_config
-
-    inductor_config.deterministic = mode
     _C._set_deterministic_algorithms(mode, warn_only=warn_only)
 
 
 def are_deterministic_algorithms_enabled() -> builtins.bool:
-    r"""Returns True if the global deterministic flag is turned on. Refer to
-    :func:`torch.use_deterministic_algorithms` documentation for more details.
+    r"""Returns True if deterministic algorithms are enabled for the current
+    OS thread, using its override if present or the process-wide default
+    otherwise. Refer to :func:`torch.deterministic_policy` and
+    :func:`torch.use_deterministic_algorithms` for more details.
     """
     return _C._get_deterministic_algorithms()
 
 
 def is_deterministic_algorithms_warn_only_enabled() -> builtins.bool:
-    r"""Returns True if the global deterministic flag is set to warn only.
-    Refer to :func:`torch.use_deterministic_algorithms` documentation for more
-    details.
+    r"""Returns True if deterministic algorithms are set to warn only for the
+    current thread. Refer to :func:`torch.are_deterministic_algorithms_enabled`
+    and :func:`torch.use_deterministic_algorithms` for more details.
     """
     return _C._get_deterministic_algorithms_warn_only()
+
+
+def _parse_deterministic_debug_mode(
+    debug_mode: builtins.int | str,
+) -> tuple[builtins.bool, builtins.bool]:
+    # Returns (mode, warn_only) for a torch.set_deterministic_debug_mode value.
+    # NOTE: builtins.int is used here because int in this scope resolves
+    # to torch.int
+    if not isinstance(debug_mode, (builtins.int, str)):
+        raise TypeError(f"debug_mode must be str or int, but got {type(debug_mode)}")
+    settings = {
+        "default": (False, False),
+        "warn": (True, True),
+        "error": (True, False),
+        0: (False, False),
+        1: (True, True),
+        2: (True, False),
+    }
+    if debug_mode not in settings:
+        if isinstance(debug_mode, str):
+            raise RuntimeError(
+                "invalid value of debug_mode, expected one of `default`, "
+                f"`warn`, `error`, but got {debug_mode}"
+            )
+        raise RuntimeError(
+            f"invalid value of debug_mode, expected 0, 1, or 2, but got {debug_mode}"
+        )
+    return settings[debug_mode]
+
+
+@contextlib.contextmanager
+def _deterministic_algorithms_override(
+    setting: tuple[builtins.bool, builtins.bool] | None,
+) -> _Iterator[None]:
+    # Sets this thread's (mode, warn_only) override, or clears it for None,
+    # and restores the previous override on exit.
+    prev = _C._get_deterministic_algorithms_override()
+    _C._set_deterministic_algorithms_override(setting)
+    try:
+        yield
+    finally:
+        _C._set_deterministic_algorithms_override(prev)
+
+
+def deterministic_policy(
+    debug_mode: builtins.int | str,
+) -> contextlib.AbstractContextManager[None]:
+    r"""Context manager that overrides the deterministic debug mode for the
+    current OS thread until the scope exits. Calls to
+    :func:`torch.use_deterministic_algorithms` change the process-wide default
+    without changing an active override. For temporary changes, use a nested
+    scope rather than saving :func:`torch.are_deterministic_algorithms_enabled` and
+    restoring it with the process-wide setter: the getter returns the effective
+    thread setting, not necessarily the process default.
+
+    In eager autograd, a backward op uses the stricter of its forward override
+    and the backward caller's effective mode: ``"error"`` takes precedence over
+    ``"warn"``, which takes precedence over ``"default"``. Ops recorded without
+    an override and leaf gradient accumulation (including post-accumulate-grad
+    hooks) use the caller's mode alone.
+
+    A backward graph compiled with deterministic algorithms disabled cannot run
+    with them enabled, even in warn-only mode. Compiled Autograd does not apply
+    per-node forward overrides.
+
+    ``at::launch`` tasks inherit the launching thread's override. New Python
+    threads and ``at::parallel_for`` workers do not inherit overrides.
+
+    Compiled functions guard on the resolved policy.
+
+    Args:
+        debug_mode(str or int): ``"default"``/0, ``"warn"``/1 or ``"error"``/2,
+            as in :func:`torch.set_deterministic_debug_mode`.
+
+    Example::
+
+        >>> # xdoctest: +SKIP
+        >>> with torch.deterministic_policy("error"):
+        ...     y = model(x)
+    """
+    return _deterministic_algorithms_override(
+        _parse_deterministic_debug_mode(debug_mode)
+    )
 
 
 def set_deterministic_debug_mode(debug_mode: builtins.int | str) -> None:
@@ -1953,34 +2102,8 @@ def set_deterministic_debug_mode(debug_mode: builtins.int | str) -> None:
             nondeterministic operations.
     """
 
-    # NOTE: builtins.int is used here because int in this scope resolves
-    # to torch.int
-    if not isinstance(debug_mode, (builtins.int, str)):
-        raise TypeError(f"debug_mode must be str or int, but got {type(debug_mode)}")
-
-    if isinstance(debug_mode, str):
-        if debug_mode == "default":
-            debug_mode = 0
-        elif debug_mode == "warn":
-            debug_mode = 1
-        elif debug_mode == "error":
-            debug_mode = 2
-        else:
-            raise RuntimeError(
-                "invalid value of debug_mode, expected one of `default`, "
-                f"`warn`, `error`, but got {debug_mode}"
-            )
-
-    if debug_mode == 0:
-        _C._set_deterministic_algorithms(False)
-    elif debug_mode == 1:
-        _C._set_deterministic_algorithms(True, warn_only=True)
-    elif debug_mode == 2:
-        _C._set_deterministic_algorithms(True)
-    else:
-        raise RuntimeError(
-            f"invalid value of debug_mode, expected 0, 1, or 2, but got {debug_mode}"
-        )
+    mode, warn_only = _parse_deterministic_debug_mode(debug_mode)
+    use_deterministic_algorithms(mode, warn_only=warn_only)
 
 
 def get_deterministic_debug_mode() -> builtins.int:
@@ -2168,8 +2291,8 @@ def _check(
 
 
 @_deprecated(
-    "_check_is_size will be removed in a future PyTorch release along with guard_size_oblivious. \
-    Use _check(i >= 0) instead.",
+    "_check_is_size will be removed in a future PyTorch release. "
+    "Use _check(i >= 0) instead.",
     category=FutureWarning,
 )
 def _check_is_size(
@@ -2178,34 +2301,14 @@ def _check_is_size(
     *,
     max: "IntLikeType | None" = None,
 ) -> None:
-    """Checks that a given integer is a valid size (i.e., is non-negative).
-    You should use this over ``_check(i >= 0)`` because it can prevent
-    ``GuardOnDataDependentSymNode`` exceptions by opting yourself into alternate
-    semantics for ``guard_size_oblivious`` tests that treat values 0 and 1
-    equivalently to all other values.
+    """Checks that an integer is non-negative, with an optional upper bound.
 
-    When max is not None, this specifies an upper bound equivalent to
-    ``_check(i <= max)``.  This bound is also subject to alternate semantics:
-    in ``guard_size_oblivious`` tests, we assume that a constant max bound is
-    treated equivalently to all other values.  Symbolic max bounds are not yet
-    supported.
-
-    NB: Do NOT use this in contexts where a -1 size would be valid (indicating
-    to infer the size from context, or if you should wrap-around or truncate).
-    Only use this if the only valid value is an honest to goodness size.
+    Equivalent to ``_check(i >= 0)`` and, when ``max`` is given,
+    ``_check(i <= max)``; prefer those in new code.
     """
-    # This is responsible for the expect_true
     _check(i >= 0, message)
-    from torch.fx.experimental.symbolic_shapes import _advise_is_size
-
-    _advise_is_size(i)  # type: ignore[arg-type]
-
     if max is not None:
         _check(i <= max, message)
-
-        from torch.fx.experimental.symbolic_shapes import _advise_is_bounded
-
-        _advise_is_bounded(i, max)  # type: ignore[arg-type]
 
 
 def _check_index(
@@ -2692,9 +2795,7 @@ del _LegacyStorage
 # needs to be before the submodule imports to avoid circular dependencies
 def _assert(condition: object, message: object) -> None:
     r"""A wrapper around Python's assert which is symbolically traceable."""
-    if type(condition) is not torch.Tensor and overrides.has_torch_function(
-        (condition,)
-    ):
+    if overrides.has_torch_function((condition,)):
         return overrides.handle_torch_function(
             _assert, (condition,), condition, message
         )
@@ -2988,18 +3089,12 @@ class _TorchCompileAOTInductorWrapper(_TorchCompileInductorWrapper):
         *,
         config_patches: dict[str, _Any] | None = None,
     ) -> _Any:
-        from contextlib import nullcontext
-        from unittest import mock
-
         from torch._guards import detect_fake_mode
         from torch._inductor.virtualized import V
+        from torch._subclasses.fake_tensor import allow_non_fake_inputs_temporarily
 
         fake_mode = detect_fake_mode(inputs_)
-        ctx = (
-            mock.patch.object(fake_mode, "allow_non_fake_inputs", True)
-            if fake_mode
-            else nullcontext()
-        )
+        ctx = allow_non_fake_inputs_temporarily(fake_mode)
         with (
             V.set_aot_compilation(True),
             ctx,
@@ -3329,11 +3424,6 @@ def compile(
             backend = _TorchCompileAOTInductorWrapper(mode, options, dynamic, name)
         else:
             backend = _TorchCompileInductorWrapper(mode, options, dynamic, name)
-        # Start the one-time source hashing for Inductor's cache keys now, so
-        # it overlaps with whatever runs before the first compile.
-        from torch._inductor.codecache import prefetch_cache_keys
-
-        prefetch_cache_keys()
     else:
         backend = _TorchCompileWrapper(backend, mode, options, dynamic, name)
 
