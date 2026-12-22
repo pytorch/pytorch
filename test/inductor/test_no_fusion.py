@@ -69,13 +69,7 @@ class NoFusionTests(TestCase):
         self.assertEqual(out, fn(*args))
 
     @skipCPUIf(True, "Triton GEMM templates are GPU-only")
-    # Without benchmark_template_fusion the epilogue is fused unconditionally
-    # instead of only when the fused kernel benchmarks faster.
-    @config.patch(
-        max_autotune=True,
-        max_autotune_gemm_backends="TRITON",
-        benchmark_template_fusion=False,
-    )
+    @config.patch(max_autotune=True, max_autotune_gemm_backends="TRITON")
     def test_template_epilogue_not_fused(self, device):
         if not is_big_gpu():
             self.skipTest("Triton GEMM templates need a big GPU")
@@ -95,11 +89,14 @@ class NoFusionTests(TestCase):
                 _, codes = run_and_get_code(torch.compile(fn), *args)
             return sum(code.count("@triton.jit") for code in codes)
 
-        fused = num_kernels()
+        # Fuse the epilogue without a benchmark comparison, so the baseline
+        # doesn't depend on which kernel benchmarks faster.
+        with config.patch(benchmark_template_fusion=False):
+            fused = num_kernels()
         with config.patch(no_fusion=True):
             unfused = num_kernels()
         # The template kernel computes the bias add and the relu as its
-        # epilogue by default; with no_fusion they are separate kernels.
+        # epilogue without no_fusion; with no_fusion they are separate kernels.
         self.assertEqual(fused, 1)
         self.assertEqual(unfused, 3)
 
