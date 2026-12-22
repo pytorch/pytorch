@@ -78,7 +78,7 @@ jobs:
 
       # ciflow/docker publishes the ROCm builder to ECR only. Copy that tag to
       # public ghcr.io/pytorch/ci-image so it can be pulled with no registry login.
-      - name: Login to GHCR (ciflow/docker, ROCm-only)
+      - name: Login to GHCR (ciflow/docker tag push, ROCm-only)
         if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/ciflow/docker/') && startsWith(matrix.tag, 'rocm')
         uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3.7.0
         with:
@@ -90,7 +90,7 @@ jobs:
       # ECR: pytorch/manylinux2_28-builder:rocm10.1-<sha>
       # vs
       # GHCR: pytorch/ci-image:manylinux2_28-builder-rocm10.1-<sha>
-      - name: Mirror ROCm builder to GHCR ci-image
+      - name: Mirror ROCm builder to GHCR (ciflow/docker tag push, ROCm-only)
         if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/ciflow/docker/') && startsWith(matrix.tag, 'rocm')
         env:
           NAME: ${{ matrix.name }}
