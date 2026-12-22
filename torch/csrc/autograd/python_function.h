@@ -31,17 +31,11 @@ namespace torch::autograd {
 // PyNode points back to its THPFunction via pyobj_slot(), managed by the
 // kHasPyObject machinery (same pattern as TensorImpl ↔ THPVariable).
 struct PyNode : public Node {
-  PyObject* to_py_args(
-      const variable_list& inputs,
-      at::OptionalDeviceGuard* device_guard);
-  variable_list to_variable_list(
-      const PyObject* r,
-      const std::vector<bool>& is_variable_input);
+  PyObject* to_py_args(const variable_list& inputs, at::OptionalDeviceGuard* device_guard);
+  variable_list to_variable_list(const PyObject* r, const std::vector<bool>& is_variable_input);
 
   variable_list apply(variable_list&& inputs) override;
-  variable_list apply_with_saved_impl(
-      const variable_list& inputs,
-      const SwapSavedVariables& saved);
+  variable_list apply_with_saved_impl(const variable_list& inputs, const SwapSavedVariables& saved);
 
   void release_variables() override;
   std::string name() const override;
@@ -50,9 +44,7 @@ struct PyNode : public Node {
   bool is_aot_backward() const override;
 
   void compiled_args(CompiledNodeArgs& args) const override;
-  variable_list apply_with_saved(
-      const variable_list& inputs,
-      SwapSavedVariables& saved) override;
+  variable_list apply_with_saved(const variable_list& inputs, SwapSavedVariables& saved) override;
 
   // Returns the THPFunction Python object for this node.
   PyObject* pyobj() const noexcept {
@@ -130,6 +122,9 @@ struct THPFunction {
   std::vector<torch::autograd::VariableInfo> output_info;
   std::vector<torch::autograd::VariableInfo> input_info;
   std::vector<torch::autograd::SavedVariable> saved_variables;
+  // For each saved variable, true if it is neither an input nor an output of
+  // forward. See Note [Double backward through saved intermediates]
+  std::vector<bool> is_saved_intermediate;
   // For each input, true if the input is a THPVariable
   std::vector<bool> is_variable_input;
   char has_freed_buffers;

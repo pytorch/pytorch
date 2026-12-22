@@ -10680,6 +10680,61 @@ Done""",
                 with self.assertRaisesRegex(RuntimeError, error_regex):
                     gradcheck(MyFn.apply, (a, c), check_forward_ad=True)
 
+    def test_custom_function_double_backward_through_saved_intermediate(self):
+        class Square(Function):
+            @staticmethod
+            def forward(ctx, x):
+                ctx.save_for_backward(2 * x)
+                return x**2
+
+            @staticmethod
+            def backward(ctx, grad_output):
+                (two_x,) = ctx.saved_tensors
+                self.assertEqual(two_x.requires_grad, torch.is_grad_enabled())
+                return grad_output * two_x
+
+        x = torch.randn(3, dtype=torch.double, requires_grad=True)
+        v = torch.randn(3, dtype=torch.double, requires_grad=True)
+
+        # A single backward is not affected.
+        (gx,) = torch.autograd.grad(Square.apply(x), x, v)
+        self.assertEqual(gx, 2 * x * v)
+
+        # The derivative with respect to the grad_output is correct, the one
+        # with respect to the input would miss a term.
+        (gx,) = torch.autograd.grad(Square.apply(x), x, v, create_graph=True)
+        self.assertEqual(gx, 2 * x * v)
+        (gv,) = torch.autograd.grad(gx.sum(), v, retain_graph=True)
+        self.assertEqual(gv, 2 * x)
+        msg = "SquareBackward: cannot differentiate through backward"
+        with self.assertRaisesRegex(RuntimeError, msg):
+            torch.autograd.grad(gx.sum(), x, retain_graph=True)
+        with self.assertRaisesRegex(RuntimeError, msg):
+            gx.sum().backward()
+
+    def test_custom_function_double_backward_saved_intermediate_allowed(self):
+        class Fn(Function):
+            @staticmethod
+            def forward(ctx, x):
+                y = x.exp()
+                scale = torch.full_like(x, 3)
+                mask = x > 0
+                unused = x.sin()
+                ctx.save_for_backward(x, y, scale, None, mask, unused)
+                return y * mask * scale
+
+            @staticmethod
+            def backward(ctx, grad_output):
+                x, _, scale, none, mask, _ = ctx.saved_tensors
+                self.assertIsNone(none)
+                self.assertFalse(mask.requires_grad)
+                # scale does not depend on the input
+                return grad_output * x.exp() * mask * scale.detach()
+
+        x = torch.tensor([1.0, -1.0, 2.0], dtype=torch.double, requires_grad=True)
+        self.assertTrue(gradcheck(Fn.apply, x))
+        self.assertTrue(gradgradcheck(Fn.apply, x))
+
     def test_custom_function_save_for_forward(self):
         class Func(torch.autograd.Function):
             @staticmethod

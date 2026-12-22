@@ -120,7 +120,8 @@ the autograd engine.
   {class}`torch.autograd.graph.saved_tensors_hooks`.
 
   If tensors that are neither inputs nor outputs are saved for backward your
-  {class}`~Function` may not support double backward (see step 3).
+  {class}`~Function` does not support double backward through them: an attempt to do
+  so raises an error (see step 3).
 - {meth}`~torch.autograd.function.FunctionCtx.mark_dirty` must be used to
   mark any input that is modified inplace by the forward function.
 - {meth}`~torch.autograd.function.FunctionCtx.mark_non_differentiable` must

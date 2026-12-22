@@ -137,13 +137,16 @@ class FunctionCtx:
         See :ref:`extending-autograd` for more details.
 
         Note that if intermediary tensors, tensors that are neither inputs
-        nor outputs of :func:`forward`, are saved for backward, your custom Function
-        may not support double backward.
+        nor outputs of :func:`forward`, are saved for backward, autograd does not
+        know how they depend on the inputs. Double backward through such a tensor
+        raises an error.
         Custom Functions that do not support double backward should decorate their
         :func:`backward` method with ``@once_differentiable`` so that performing
         double backward raises an error. If you'd like to support double backward,
         you can either recompute intermediaries based on the inputs during backward
-        or return the intermediaries as the outputs of the custom Function. See the
+        or return the intermediaries as the outputs of the custom Function. If an
+        intermediary does not depend on the inputs, call ``.detach()`` on it in
+        :func:`backward`. See the
         `double backward tutorial <https://pytorch.org/tutorials/intermediate/custom_function_double_backward_tutorial.html>`_
         for more details.
 
