@@ -10973,6 +10973,24 @@ print(json.dumps(result))
         self.assertEqual(result["unlimited_then_counted"], [0, 0])
         self.assertEqual(result["oom"], "out of memory", proc.stderr)
 
+    def test_alloc_conf_env_set_after_cuda_init(self):
+        # The allocator reads the alloc conf env vars at CUDA init, so setting
+        # them later has no effect.
+        script = """
+import os
+import torch
+
+torch.cuda.init()
+os.environ["PYTORCH_CUDA_ALLOC_CONF"] = "max_split_size_mb:64"
+x = torch.empty(1, device="cuda")
+print(torch.cuda.memory_stats()["max_split_size"])
+"""
+        env = {k: v for k, v in os.environ.items() if not k.endswith("_ALLOC_CONF")}
+        cmd = [sys.executable, "-c", script]
+        proc = subprocess.run(cmd, env=env, capture_output=True, text=True)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertEqual(proc.stdout.strip().splitlines()[-1], "-1")
+
     @unittest.skipIf(TEST_CUDAMALLOCASYNC, "temporarily disabled")
     @unittest.skipIf(
         IS_JETSON, "oom reporting has issues on jetson igx due to partial nvml support"

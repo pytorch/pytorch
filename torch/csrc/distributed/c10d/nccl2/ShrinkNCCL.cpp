@@ -87,50 +87,31 @@ c10::intrusive_ptr<::c10d::Backend> ProcessGroupNCCL::shrink(
 #endif
 
   c10::cuda::CUDAGuard guard(device_);
-  ncclComm_t parent_comm = nullptr;
-  {
-    std::lock_guard<std::mutex> lock(memory_registration_mutex_);
-    parent_comm = nccl_comm_;
-  }
-  TORCH_CHECK(parent_comm != nullptr, "NCCL communicator is not initialized");
-  auto childSlot = std::make_shared<ncclComm_t>(nullptr);
+  ncclComm_t childComm = nullptr;
   auto shrinkStatus = nccl_api_->commShrink(
-      parent_comm,
+      nccl_comm_,
       excluded.data(),
       static_cast<int>(excluded.size()),
-      childSlot.get(),
+      &childComm,
       &config,
       shrink_flags);
-  bool parentAbortAttempted = false;
-  auto abortParent = [&]() -> bool {
-    parentAbortAttempted = true;
-    return abortCommAndDetachMemory(
-        childOptions->timeout,
-        "Failed to abort parent NCCL communicator",
-        /*ignoreErrors=*/true);
-  };
   try {
     waitForNcclChildComm(
         *nccl_api_,
-        parent_comm,
-        childSlot,
+        nccl_comm_,
+        &childComm,
         shrinkStatus,
         true,
         childOptions->timeout,
-        "NCCL commShrink failed",
-        abortParent);
+        "NCCL commShrink failed");
   } catch (...) {
     comm_state_ = CommState::ERROR;
-    // If waitForNcclChildComm did not invoke abortParent (e.g. synchronous
-    // commShrink failure), retire and abandon the parent cleanly.
-    if (!parentAbortAttempted) {
-      if (ncclComm_t oldComm = abandonNcclComm()) {
-        retireComm(oldComm);
-      }
-    }
+    // The failed call may have aborted the parent; drop its symmetric-memory
+    // registration while nccl_comm_ still names it.
+    retireComm();
+    nccl_comm_ = nullptr;
     throw;
   }
-  ncclComm_t childComm = *childSlot;
 
   auto excludedBeforeRank = static_cast<int>(std::ranges::count_if(
       excluded, [this](int rank) { return rank < getRank(); }));

@@ -324,6 +324,7 @@ class TestPythonRegistration(TestCase):
         after = torch._C._dispatch_tls_local_exclude_set().raw_repr()
         self.assertEqual(before, after)
 
+    @skipIfTorchDynamo("relies on del destroying the guard right away")
     def test_auto_dispatch_below_autograd_restores_tls(self) -> None:
         def exclude_set():
             return torch._C._dispatch_tls_local_exclude_set().raw_repr()

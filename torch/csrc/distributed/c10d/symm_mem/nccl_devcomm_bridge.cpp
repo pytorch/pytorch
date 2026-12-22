@@ -25,16 +25,13 @@ namespace {
 const bool kNcclCommRegistrationHooksInstalled = [] {
   ::c10d::setNCCLCommRegistrationHooks(
       {// on_register
-       [](const std::string& group_name,
-          void* comm,
-          c10::Device device,
-          bool nonblocking) {
+       [](const std::string& group_name, void* comm, c10::Device device) {
          NCCLDevCommManager::get(device).register_comm(
-             group_name, reinterpret_cast<ncclComm_t>(comm), nonblocking);
+             group_name, reinterpret_cast<ncclComm_t>(comm));
        },
        // on_unregister
        [](const std::string& group_name, void* comm, c10::Device device) {
-         return NCCLDevCommManager::get(device).unregister_comm(
+         NCCLDevCommManager::get(device).unregister_comm(
              group_name, reinterpret_cast<ncclComm_t>(comm));
        }});
   return true;
