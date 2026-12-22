@@ -8453,7 +8453,7 @@ def get_constant_value(x: ir.IRNode) -> ir.Constant | None:
     handler = torch._inductor.ops_handler.ExtractConstantsHandler(x.get_device())
     with (
         V.set_ops_handler(handler),
-        ir.allow_layout_analysis(),
+        ir.allow_accessing_flexible_strides(),
     ):
         out = x.inner_fn(*x.inner_fn_args())
 
