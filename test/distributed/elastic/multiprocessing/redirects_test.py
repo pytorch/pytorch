@@ -9,6 +9,7 @@
 import contextlib
 import ctypes
 import io
+import logging
 import os
 import shutil
 import sys
@@ -69,6 +70,23 @@ class RedirectsTest(TestCase):
 
         with open(stdout_log) as f:
             self.assertCountEqual(f.readlines(), ["python\n", "native\n"])
+
+    def test_redirect_retained_stderr_handler(self):
+        outer_log = os.path.join(self.test_dir, "outer.log")
+        inner_log = os.path.join(self.test_dir, "inner.log")
+        with redirect_stderr(outer_log), contextlib.redirect_stderr(io.StringIO()):
+            with redirect_stderr(inner_log):
+                handler = logging.StreamHandler()
+                self.addCleanup(handler.close)
+                handler.handle(logging.makeLogRecord({"msg": "inside"}))
+            self.assertFalse(handler.stream.closed)
+            self.assertEqual(handler.stream.fileno(), 2)
+            handler.handle(logging.makeLogRecord({"msg": "after"}))
+
+        with open(inner_log) as f:
+            self.assertEqual(f.read(), "inside\n")
+        with open(outer_log) as f:
+            self.assertEqual(f.read(), "after\n")
 
     def test_redirect_stdout(self):
         stdout_log = os.path.join(self.test_dir, "stdout.log")

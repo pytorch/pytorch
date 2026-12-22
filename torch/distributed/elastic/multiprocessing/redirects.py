@@ -222,21 +222,25 @@ else:
 
         with (
             os.fdopen(os.dup(std_fd), "wb") as orig_std,
-            open(
-                to_file,
-                mode="w",
-                encoding=getattr(python_std, "encoding", None),
-                errors=getattr(python_std, "errors", None),
-                buffering=1,
-            ) as dst,
+            open(to_file, "wb") as dst,
         ):
-            active_stream = dst if should_replace_stream else python_std
             libc.fflush(c_std)
             python_std.flush()
             os.dup2(dst.fileno(), std_fd)
             try:
+                active_stream = python_std
                 if should_replace_stream:
-                    setattr(sys, std, dst)
+                    # Logging handlers can retain the stream and faulthandler
+                    # retains its fd. Both must follow std_fd after restoration.
+                    active_stream = os.fdopen(
+                        std_fd,
+                        "w",
+                        closefd=False,
+                        buffering=1,
+                        encoding=getattr(python_std, "encoding", None) or "utf-8",
+                        errors=getattr(python_std, "errors", None) or "replace",
+                    )
+                    setattr(sys, std, active_stream)
                 try:
                     yield
                 finally:
