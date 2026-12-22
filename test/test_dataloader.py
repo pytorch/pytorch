@@ -44,6 +44,7 @@ from torch.testing._internal.common_utils import (
     skipIfCppFakeTensor,
     skipIfNoDill,
     skipIfRocm,
+    skipIfTorchDynamo,
     skipIfXpu,
     slowTest,
     TEST_NUMPY,
@@ -2977,6 +2978,7 @@ except RuntimeError as e:
         self.assertEqual(converted, [0, 1])
 
     @unittest.skipIf(not TEST_NUMPY, "numpy unavailable")
+    @skipIfTorchDynamo("Dynamo/FX cannot proxy bytes arguments in np.array")
     def test_default_convert_numpy_bytes(self):
         import numpy as np
 
