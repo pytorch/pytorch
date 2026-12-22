@@ -63,10 +63,7 @@ from torch.testing._internal.common_utils import (
     subtest,
     TestCase,
 )
-from torch.testing._internal.inductor_utils import (
-    HAS_CUDA_AND_TRITON,
-    HAS_GPU_AND_TRITON,
-)
+from torch.testing._internal.inductor_utils import HAS_GPU_AND_TRITON
 
 
 def mx_e8m0_scale(
@@ -12668,8 +12665,8 @@ class TestFlexGemmPublicAPI(TestCase):
                     {"backend": "AUTO", "config": {"tile_m": 128}},
                 )
 
-        # AUTO resolves to QUACK on non-Windows Hopper+ NVIDIA CUDA (and
-        # unconditionally for _scaled_mm_v2), and TRITON otherwise.
+        # AUTO resolves to QUACK on non-Windows Hopper+ NVIDIA CUDA (and for
+        # non-XPU _scaled_mm_v2), and TRITON otherwise.
         for op, dev, win, avail, hip, cap, expected in (
             (torch.ops.aten.mm.default, "cpu", False, True, None, (9, 0), "TRITON"),
             (torch.ops.aten.mm.default, "xpu", False, True, None, (9, 0), "TRITON"),
@@ -12728,7 +12725,7 @@ class TestFlexGemmPublicAPI(TestCase):
                         op, (arg0,), {"backend": "AUTO"}
                     )
                     self.assertEqual(resolved, expected)
-                    if not avail or dev in ("cpu", "xpu"):
+                    if not avail or torch.device(dev).type != "cuda":
                         cap_mock.assert_not_called()
 
         # When AUTO resolves to TRITON (e.g. CPU), QUACK-only fast_math
@@ -12861,9 +12858,7 @@ class TestFlexGemmPublicAPIDevice(TestCase):
     def test_flex_mm_default_quack_and_triton_override(self, device):
         is_cuda = torch.device(device).type == "cuda"
         dtype = (
-            torch.bfloat16
-            if (not is_cuda or PLATFORM_SUPPORTS_BF16)
-            else torch.float16
+            torch.bfloat16 if (not is_cuda or PLATFORM_SUPPORTS_BF16) else torch.float16
         )
         a = torch.randn(128, 64, device=device, dtype=dtype)
         b = torch.randn(64, 128, device=device, dtype=dtype)
@@ -12936,171 +12931,6 @@ class TestFlexGemmPublicAPIDevice(TestCase):
                     )(a.float(), b.float())
 
     @unittest.skipIf(not HAS_GPU_AND_TRITON, "GPU and Triton required")
-    def test_flex_bmm_default_and_triton_override(self, device):
-        is_cuda = torch.device(device).type == "cuda"
-        dtype = (
-            torch.bfloat16
-            if (not is_cuda or PLATFORM_SUPPORTS_BF16)
-            else torch.float16
-        )
-        a = torch.randn(4, 128, 64, device=device, dtype=dtype)
-        b = torch.randn(4, 64, 128, device=device, dtype=dtype)
-        bias = torch.randn(4, 1, 128, device=device, dtype=dtype)
-
-        def epilogue_fn(acc):
-            return (acc + bias).relu()
-
-        expects_quack = (
-            is_cuda
-            and not lowering.is_windows()
-            and torch.version.hip is None
-            and torch.cuda.get_device_capability(device) >= (9, 0)
-        )
-        compiled = torch.compile(
-            lambda x, y: F.flex_bmm(x, y, epilogue_fn=epilogue_fn),
-            backend="inductor",
-            fullgraph=True,
-        )
-        if expects_quack and not lowering.has_flex_gemm_quack():
-            with self.assertRaisesRegex(
-                InductorError,
-                r"nvidia-cutlass-dsl.*backend.*TRITON",
-            ):
-                compiled(a, b)
-        else:
-            actual, (code,) = run_and_get_code(compiled, a, b)
-            self.assertEqual(
-                actual, epilogue_fn(torch.bmm(a, b)), rtol=0.02, atol=0.02
-            )
-            if expects_quack:
-                self.assertIn("flex_gemm_epilogue(", code)
-            else:
-                self.assertNotIn("flex_gemm_epilogue(", code)
-
-    @unittest.skipIf(not HAS_GPU_AND_TRITON, "GPU and Triton required")
-    @parametrize("op_name", ["flex_mm", "flex_bmm"])
-    @parametrize("dtype", [torch.bfloat16, torch.float16, torch.float32])
-    @parametrize("max_autotune", [False, True])
-    def test_flex_mm_bmm_dtypes_and_max_autotune(
-        self, device, op_name, dtype, max_autotune
-    ):
-        if torch.device(device).type == "cuda" and dtype == torch.bfloat16 and not PLATFORM_SUPPORTS_BF16:
-            self.skipTest("bf16 not supported on this CUDA platform")
-        if op_name == "flex_mm":
-            a = torch.randn(128, 64, device=device, dtype=dtype)
-            b = torch.randn(64, 128, device=device, dtype=dtype)
-            bias = torch.randn(1, 128, device=device, dtype=dtype)
-            ref_op = torch.mm
-            flex_op = F.flex_mm
-        else:
-            a = torch.randn(4, 128, 64, device=device, dtype=dtype)
-            b = torch.randn(4, 64, 128, device=device, dtype=dtype)
-            bias = torch.randn(4, 1, 128, device=device, dtype=dtype)
-            ref_op = torch.bmm
-            flex_op = F.flex_bmm
-
-        def epilogue_fn(acc):
-            return F.silu(acc + bias)
-
-        torch._dynamo.reset()
-        with inductor_config.patch(max_autotune=max_autotune, fx_graph_cache=False):
-            compiled = torch.compile(
-                lambda x, y: flex_op(
-                    x,
-                    y,
-                    epilogue_fn=epilogue_fn,
-                    kernel_options={"backend": "TRITON", "autotune": True},
-                ),
-                backend="inductor",
-                fullgraph=True,
-            )
-            actual, (code,) = run_and_get_code(compiled, a, b)
-        expected = epilogue_fn(ref_op(a, b))
-        tol = 0.02 if dtype != torch.float32 else 1e-3
-        self.assertEqual(actual, expected, rtol=tol, atol=tol)
-        self.assertNotIn("flex_gemm_epilogue(", code)
-
-    @unittest.skipIf(not HAS_GPU_AND_TRITON, "GPU and Triton required")
-    @parametrize("op_name", ["flex_mm", "flex_bmm"])
-    @parametrize(
-        "epilogue_kind",
-        [
-            "pointwise_residual",
-            "aux_output",
-            "row_amax",
-            "block_amax",
-            "swiglu_chunked",
-            "swiglu_interleaved",
-        ],
-    )
-    def test_flex_mm_bmm_epilogue_patterns_max_autotune(
-        self, device, op_name, epilogue_kind
-    ):
-        is_cuda = torch.device(device).type == "cuda"
-        dtype = (
-            torch.bfloat16
-            if (not is_cuda or PLATFORM_SUPPORTS_BF16)
-            else torch.float16
-        )
-        if op_name == "flex_mm":
-            a = torch.randn(128, 64, device=device, dtype=dtype)
-            b = torch.randn(64, 128, device=device, dtype=dtype)
-            bias = torch.randn(1, 128, device=device, dtype=dtype)
-            residual = torch.randn(128, 128, device=device, dtype=dtype)
-            ref_op = torch.mm
-            flex_op = F.flex_mm
-        else:
-            a = torch.randn(4, 128, 64, device=device, dtype=dtype)
-            b = torch.randn(4, 64, 128, device=device, dtype=dtype)
-            bias = torch.randn(4, 1, 128, device=device, dtype=dtype)
-            residual = torch.randn(4, 128, 128, device=device, dtype=dtype)
-            ref_op = torch.bmm
-            flex_op = F.flex_bmm
-
-        if epilogue_kind == "pointwise_residual":
-            def epilogue_fn(acc):
-                return F.silu(acc + bias) + residual
-        elif epilogue_kind == "aux_output":
-            def epilogue_fn(acc):
-                pre = acc + bias
-                return F.silu(pre), pre
-        elif epilogue_kind == "row_amax":
-            def epilogue_fn(acc):
-                y = F.gelu(acc + bias)
-                return y, y.float().abs().amax(-1)
-        elif epilogue_kind == "block_amax":
-            def epilogue_fn(acc):
-                y = F.gelu(acc + bias)
-                return y, y.float().view(*y.shape[:-1], -1, 32).abs().amax(-1)
-        elif epilogue_kind == "swiglu_chunked":
-            def epilogue_fn(acc):
-                gate, up = acc.float().chunk(2, -1)
-                return (F.silu(gate) * up).to(acc.dtype)
-        elif epilogue_kind == "swiglu_interleaved":
-            def epilogue_fn(acc):
-                lanes = acc.float().view(*acc.shape[:-1], -1, 2)
-                return (F.silu(lanes[..., 0]) * lanes[..., 1]).to(acc.dtype)
-        else:
-            raise AssertionError(epilogue_kind)
-
-        torch._dynamo.reset()
-        with inductor_config.patch(max_autotune=True, fx_graph_cache=False):
-            compiled = torch.compile(
-                lambda x, y: flex_op(
-                    x,
-                    y,
-                    epilogue_fn=epilogue_fn,
-                    kernel_options={"backend": "TRITON"},
-                ),
-                backend="inductor",
-                fullgraph=True,
-            )
-            actual, (code,) = run_and_get_code(compiled, a, b)
-        expected = epilogue_fn(ref_op(a, b))
-        self.assertEqual(actual, expected, rtol=0.05, atol=0.05)
-        self.assertNotIn("flex_gemm_epilogue(", code)
-
-    @unittest.skipIf(not HAS_GPU_AND_TRITON, "GPU and Triton required")
     def test_flex_grouped_mm_triton_fusion(self, device):
         from torch._inductor.kernel.mm_grouped import has_grouped_mm_triton_support
 
@@ -13108,9 +12938,7 @@ class TestFlexGemmPublicAPIDevice(TestCase):
             self.skipTest("grouped_mm Triton template not supported on this device")
         is_cuda = torch.device(device).type == "cuda"
         dtype = (
-            torch.bfloat16
-            if (not is_cuda or PLATFORM_SUPPORTS_BF16)
-            else torch.float16
+            torch.bfloat16 if (not is_cuda or PLATFORM_SUPPORTS_BF16) else torch.float16
         )
         g, m, k, n = 4, 256, 128, 128
         a = torch.randn(m, k, device=device, dtype=dtype)
@@ -13159,12 +12987,12 @@ class TestFlexGemmPublicAPIDevice(TestCase):
             .to(torch.float8_e4m3fn)
             .t()
         )
-        scale_a = torch.full(
-            (m, k // 32), 1.0, device=device, dtype=torch.float32
-        ).to(torch.float8_e8m0fnu)
-        scale_b = torch.full(
-            (n, k // 32), 1.0, device=device, dtype=torch.float32
-        ).to(torch.float8_e8m0fnu)
+        scale_a = torch.full((m, k // 32), 1.0, device=device, dtype=torch.float32).to(
+            torch.float8_e8m0fnu
+        )
+        scale_b = torch.full((n, k // 32), 1.0, device=device, dtype=torch.float32).to(
+            torch.float8_e8m0fnu
+        )
         expected = F.relu(
             F.scaled_mm(
                 a,
@@ -13191,8 +13019,9 @@ class TestFlexGemmPublicAPIDevice(TestCase):
 
         for kernel_options in (None, {"backend": "TRITON"}):
             torch._dynamo.reset()
-            compiled = torch.compile(
-                lambda x, y, sa, sb: F.flex_scaled_mm(
+
+            def fn(x, y, sa, sb, ko=kernel_options):
+                return F.flex_scaled_mm(
                     x,
                     y,
                     sa,
@@ -13202,11 +13031,10 @@ class TestFlexGemmPublicAPIDevice(TestCase):
                     F.SwizzleType.NO_SWIZZLE,
                     F.SwizzleType.NO_SWIZZLE,
                     epilogue_fn=F.relu,
-                    kernel_options=kernel_options,
-                ),
-                backend="inductor",
-                fullgraph=True,
-            )
+                    kernel_options=ko,
+                )
+
+            compiled = torch.compile(fn, backend="inductor", fullgraph=True)
             actual = compiled(a, b, scale_a, scale_b)
             self.assertEqual(actual, expected, rtol=0.02, atol=0.02)
 

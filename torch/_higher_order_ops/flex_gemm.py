@@ -458,7 +458,8 @@ def validate_scaled_mm(
     ):
         if is_xpu:
             raise NotImplementedError(
-                "FlexGEMM scaled-mm on XPU requires NO_SWIZZLE (or omitted) scales"
+                "FlexGEMM scaled-mm on XPU requires NO_SWIZZLE (or omitted) scales "
+                "matching the recipe scale count"
             )
         raise NotImplementedError(
             "FlexGEMM scaled-mm requires one SWIZZLE_32_4_4 block scale per operand "
