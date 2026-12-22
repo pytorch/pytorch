@@ -1260,10 +1260,10 @@ t2.start()
         device_module.set_device(devices[0])
         g = _get_graph_by_device(devices[0])
         with device_module.device(devices[1]):
-            # Capture on an explicit stream of this device. The default capture stream
-            # is a process-wide singleton that may already belong to device 0, which
-            # would move the capture (and so capture_dev_) off this device and leave
-            # the assert below testing nothing.
+            # Capture on an explicit stream of this device. On XPU the default capture
+            # stream is a process-wide singleton that may already belong to device 0,
+            # which would move the capture (and so capture_dev_) off this device and
+            # leave the assert below testing nothing.
             s = device_module.Stream()
             a = torch.full((8,), 1, device=devices[1])
             b = a + 1  # warm up before capture
