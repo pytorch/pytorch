@@ -6469,6 +6469,47 @@ class GraphModule(torch.nn.Module):
         self.assertEqual(compile_states, [(0, True, 0, False), (0, False, 0, False)])
         self.assertEqual(runtime_states, [True, False, True])
 
+    def test_functionalize_backend_fake_tensor_prop(self):
+        from torch._subclasses.fake_tensor import FakeTensorMode
+        from torch.fx.passes.fake_tensor_prop import FakeTensorProp
+
+        def fn(x):
+            return x.cos() + 1
+
+        def backend(gm, inputs):
+            FakeTensorProp(gm, mode=FakeTensorMode()).propagate(*inputs)
+            self.assertEqual(torch._C._functorch.get_dynamic_layer_stack_depth(), 0)
+            return gm.forward
+
+        x = torch.randn(4)
+        compiled = torch.compile(fn, backend=backend, fullgraph=True, dynamic=False)
+        self.assertEqual(torch.func.functionalize(compiled)(x), fn(x))
+
+    def test_functionalize_backend_graph_buffer(self):
+        from torch._subclasses.fake_tensor import FakeTensorMode
+
+        converted = []
+
+        def backend(gm, inputs):
+            mode = FakeTensorMode()
+            for buf in gm.buffers():
+                fake = mode.from_tensor(buf)
+                converted.append(torch._is_functional_tensor(fake))
+            return gm.forward
+
+        def outer(x):
+            torch._dynamo.mark_static_address(x, guard=True)
+
+            def fn(y):
+                return x.cos() + y
+
+            compiled = torch.compile(fn, backend=backend, fullgraph=True, dynamic=False)
+            return compiled(x.sin())
+
+        x = torch.randn(4)
+        self.assertEqual(torch.func.functionalize(outer)(x), x.cos() + x.sin())
+        self.assertEqual(converted, [True])
+
     def test_backend_can_enter_its_own_functionalize(self):
         constants = []
 
@@ -6517,7 +6558,11 @@ class GraphModule(torch.nn.Module):
         def compile_input(x):
             def backend(y):
                 # This transform reuses level 1 while x belongs to level 2.
-                fake = FakeTensorMode().from_tensor(x)
+                with suspend_functorch_for_backend([x, y]):
+                    fake = FakeTensorMode().from_tensor(x)
+                    local = FakeTensorMode().from_tensor(y)
+                    self.assertEqual(maybe_get_level(local), 1)
+                fake = FakeTensorMode().from_tensor(fake)
                 self.assertEqual(maybe_get_level(fake), maybe_get_level(x))
                 self.assertEqual(maybe_get_level(get_unwrapped(fake)), 1)
                 return y.cos()
