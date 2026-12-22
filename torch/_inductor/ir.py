@@ -931,8 +931,8 @@ class IRNode:
             return None
 
     def get_stride_hint(self) -> Sequence[_IntLike]:
-        """get_stride(), but tolerates an unfrozen FlexibleLayout; see
-        Layout.stride_hint for when this is appropriate."""
+        """get_stride(), but allowed on an unfrozen FlexibleLayout; for heuristics
+        only. See Note [FlexibleLayout strides]."""
         return self.get_stride()
 
     def maybe_get_stride_hint(self) -> Sequence[_IntLike] | None:
@@ -1234,7 +1234,7 @@ class Loops(IRNode):
         opcounter = OpCounterCSE(V.MockHandler())
         with (
             V.set_ops_handler(opcounter),
-            allow_layout_analysis(),
+            allow_accessing_flexible_strides(),
         ):
             self.inner_fn(*self.inner_fn_args())
             return opcounter.getvalue()
@@ -1252,7 +1252,7 @@ class Loops(IRNode):
         with (
             collect_compute_nodes(sink),
             V.set_ops_handler(V.MockHandler()),
-            allow_layout_analysis(),
+            allow_accessing_flexible_strides(),
         ):
             self.inner_fn(*self.inner_fn_args())
         return sink
@@ -1302,7 +1302,7 @@ class Loops(IRNode):
         return handler.usages
 
     def get_reads(self) -> OrderedSet[Dep]:
-        with allow_layout_analysis():
+        with allow_accessing_flexible_strides():
             if self.get_reduction_type():
                 return extract_read_writes(
                     self.make_loader(),
@@ -1774,7 +1774,7 @@ class Reduction(Loops):
                 and isinstance(input_node, TensorBox)
                 and all(V.graph.sizevars.statically_known_equals(r, 1) for r in ranges)
             ):
-                with allow_layout_analysis():
+                with allow_accessing_flexible_strides():
                     (
                         new_ranges,
                         new_reduction_ranges,
@@ -2196,7 +2196,7 @@ class Reduction(Loops):
         if split == -1:
             if input_node is None:
                 raise AssertionError("Expected input_node is not None")
-            with allow_layout_analysis():
+            with allow_accessing_flexible_strides():
                 new_ranges, new_reduction_ranges = extract_input_node_reduction_ranges(
                     input_node
                 )
@@ -2487,7 +2487,7 @@ class Reduction(Loops):
             for fn in inner_fns:
                 fn(index, reindex(reduction_index))
 
-        with allow_layout_analysis():
+        with allow_accessing_flexible_strides():
             rw = dependencies.extract_read_writes(flat, ranges, [numel])
         var_ranges = rw.var_ranges or {}
         simplify = V.graph.sizevars.simplify_with_ranges
@@ -4196,7 +4196,7 @@ class BaseView(IRNode):
         return self.data.get_read_names()
 
     def get_reads(self) -> OrderedSet[Dep]:
-        with allow_layout_analysis():
+        with allow_accessing_flexible_strides():
             return extract_read_writes(
                 self.make_loader(),
                 self.get_size(),
@@ -4700,7 +4700,7 @@ class View(GenericView):
         if is_storage_and_layout(x):
             return "view_copy"
         loader = x.make_loader()
-        with allow_layout_analysis():
+        with allow_accessing_flexible_strides():
             rw = dependencies.extract_read_writes(
                 lambda index: loader(reindex(index)), new_size
             )
@@ -4781,7 +4781,7 @@ class View(GenericView):
         """
         node = V.graph.current_node
         fuses = node is not None and len(node.users) > 1
-        with allow_layout_analysis():
+        with allow_accessing_flexible_strides():
             rw = dependencies.extract_read_writes(x.make_loader(), x.get_size())
         var_ranges = rw.var_ranges or {}
         sizevars = V.graph.sizevars
@@ -5400,11 +5400,8 @@ class Layout(OutputSpec):
 
     def stride_hint(self) -> Sequence[Expr]:
         """
-        Like .stride, but tolerates an unfrozen FlexibleLayout, whose strides
-        are provisional and may change when the layout is frozen (stride
-        reordering, comprehensive padding). Only use this for heuristics and
-        predicates whose answer is allowed to go stale; never persist the
-        result. To persist strides, freeze first (as_storage_and_layout).
+        Like .stride, but allowed on an unfrozen FlexibleLayout; for heuristics
+        only. See Note [FlexibleLayout strides].
         """
         return self.stride
 
@@ -5699,6 +5696,15 @@ class FixedLayout(Layout):
         return _fixed_indexer(self.size, self.stride, self.offset)
 
 
+# Note [FlexibleLayout strides]
+# A FlexibleLayout's strides can still change until it is frozen: freezing may
+# reorder them (decide_layout, require_stride_order) or pad them (comprehensive
+# padding). Code whose result outlives freezing (a view, a kernel argument, a
+# decision that is never rechecked) must freeze first, e.g. via
+# as_storage_and_layout(x). Heuristics that tolerate a stale value use
+# stride_hint() / get_stride_hint(); code that only analyzes a loop body runs
+# under allow_accessing_flexible_strides(). Strict mode
+# (config.test_configs.strict_flexible_layout_strides) raises on any other read.
 class FlexibleLayout(Layout):
     """
     A Tensor layout that we are allowed to change
@@ -5706,8 +5712,8 @@ class FlexibleLayout(Layout):
     Assumption: layout change should NOT add or remove free symbols
     """
 
-    # Permit indexing and reading provisional strides without freezing or
-    # erroring; only set within analysis extents (see allow_layout_analysis).
+    # Permit indexing and stride reads without freezing or erroring; only set
+    # inside allow_accessing_flexible_strides().
     allow_indexing = False
 
     def stride_hint(self) -> Sequence[Expr]:
@@ -5827,10 +5833,9 @@ class FlexibleLayout(Layout):
             and len(self._stride) > 0
         ):
             raise AssertionError(
-                "Reading strides of an unfrozen FlexibleLayout. These strides "
-                "are provisional and may change when the layout is frozen "
-                "(stride reordering, comprehensive padding); persisting them "
-                "causes silent wrong results. Freeze first via "
+                "Reading strides of an unfrozen FlexibleLayout. They can still "
+                "change when the layout is frozen (reordering, padding); "
+                "persisting them causes silent wrong results. Freeze first via "
                 "as_storage_and_layout(x), or use stride_hint() in heuristics "
                 "that tolerate stale values. (Strict mode: "
                 "config.test_configs.strict_flexible_layout_strides.)"
@@ -5950,13 +5955,12 @@ class FlexibleLayout(Layout):
 
 
 @contextlib.contextmanager
-def allow_layout_analysis() -> Iterator[None]:
+def allow_accessing_flexible_strides() -> Iterator[None]:
     """
-    Context for analysis extents (op counting, dep extraction, constant
-    evaluation) that trace loop bodies without persisting anything: permits
-    indexing and provisional stride reads on FlexibleLayouts, without
-    freezing them. Plain save/restore rather than patch.object: this wraps
-    hot paths such as get_reads.
+    Allow indexing and stride reads on unfrozen FlexibleLayouts without fixing
+    the layout. The caller is responsible for ensuring that the accesses do not
+    affect correctness (such as for op counting), or that the surrounding code
+    handles the layout's subsequent changes. See Note [FlexibleLayout strides].
     """
     prior = FlexibleLayout.allow_indexing
     FlexibleLayout.allow_indexing = True
@@ -6138,7 +6142,7 @@ class MutationLayoutSHOULDREMOVE(Layout):
         name = dst.get_name()
         if name not in node.get_read_names():
             return True
-        with allow_layout_analysis():
+        with allow_accessing_flexible_strides():
             loader, indexer = node.make_loader(), dst.make_indexer()
 
             def body(index: Sequence[Expr]) -> None:
@@ -6574,7 +6578,7 @@ class ComputedBuffer(OperationBuffer):
                 index_exprs=OrderedSet(),
             )
 
-        with allow_layout_analysis():
+        with allow_accessing_flexible_strides():
             if self.data.get_reduction_type():
                 return extract_read_writes(
                     self.get_store_function(),
