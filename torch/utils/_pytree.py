@@ -28,7 +28,7 @@ import threading
 import types
 import warnings
 from collections import defaultdict, deque, namedtuple, OrderedDict
-from collections.abc import Callable, Hashable, Iterable, Mapping, Sequence
+from collections.abc import Callable, Hashable, Iterable, Iterator, Mapping, Sequence
 from enum import Enum
 from typing import (
     Any,
@@ -1650,9 +1650,39 @@ def tree_map(
         ``func(x, *xs)`` where ``x`` is the value at the corresponding leaf in ``tree`` and ``xs``
         is the tuple of values at corresponding nodes in ``rests``.
     """
+    if not rests:
+        # The result has the structure of `tree`, so skip building a TreeSpec.
+        leaves: list[Any] = []
+        structure = _flatten_structure(tree, is_leaf, leaves)
+        return _rebuild_structure(structure, iter([func(leaf) for leaf in leaves]))
     leaves, treespec = tree_flatten(tree, is_leaf=is_leaf)
     flat_args = [leaves] + [treespec.flatten_up_to(r) for r in rests]
     return treespec.unflatten(map(func, *flat_args))
+
+
+# How to rebuild a node from its children, or None for a leaf.
+_Structure: TypeAlias = tuple[UnflattenFn, Context, list["_Structure"]] | None
+
+
+def _flatten_structure(
+    tree: PyTree,
+    is_leaf: Callable[[PyTree], bool] | None,
+    leaves: list[Any],
+) -> _Structure:
+    if tree_is_leaf(tree, is_leaf=is_leaf):
+        leaves.append(tree)
+        return None
+    node_def = SUPPORTED_NODES[_get_node_type(tree)]
+    children, context = node_def.flatten_fn(tree)
+    structures = [_flatten_structure(child, is_leaf, leaves) for child in children]
+    return node_def.unflatten_fn, context, structures
+
+
+def _rebuild_structure(structure: _Structure, leaves: Iterator[Any]) -> PyTree:
+    if structure is None:
+        return next(leaves)
+    unflatten_fn, context, structures = structure
+    return unflatten_fn([_rebuild_structure(s, leaves) for s in structures], context)
 
 
 def tree_map_(
