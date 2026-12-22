@@ -635,6 +635,22 @@ static void initXpuMethodBindings(PyObject* module) {
         return std::make_tuple(
             stream.id(), stream.device_index(), stream.device_type());
       });
+  // Like cuLaunchHostFunc: when an in-order queue reaches it, fn(arg) runs on
+  // a host thread, and later work on the queue waits until fn returns. fn must
+  // not call SYCL functions; fn and arg must stay valid until it has run.
+  m.def(
+      "_xpu_launchHostFunc",
+      [](uintptr_t queue_ptr, uintptr_t fn, uintptr_t arg) {
+        TORCH_CHECK(queue_ptr && fn, "_xpu_launchHostFunc: null queue or fn");
+        // NOLINTNEXTLINE(performance-no-int-to-ptr)
+        auto& queue = *reinterpret_cast<sycl::queue*>(queue_ptr);
+        // NOLINTNEXTLINE(performance-no-int-to-ptr)
+        auto callback = reinterpret_cast<void (*)(void*)>(fn);
+        // NOLINTNEXTLINE(performance-no-int-to-ptr)
+        auto data = reinterpret_cast<void*>(arg);
+        sycl::ext::oneapi::experimental::host_task(
+            queue, [=]() { callback(data); });
+      });
   m.def(
       "_xpu_canDeviceAccessPeer",
       [](c10::DeviceIndex device, c10::DeviceIndex peer) {
