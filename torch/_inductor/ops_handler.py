@@ -1048,7 +1048,7 @@ class KernelFormatterHandler(DefaultHandler):
 
     @staticmethod
     def ir_to_string(ir_fn, index, rindex=None) -> str:
-        from .ir import allow_layout_analysis
+        from .ir import allow_accessing_flexible_strides
         from .virtualized import V
 
         args = [index, rindex] if rindex is not None else [index]
@@ -1069,7 +1069,7 @@ class KernelFormatterHandler(DefaultHandler):
 
         with (
             V.set_ops_handler(formatter),
-            allow_layout_analysis(),
+            allow_accessing_flexible_strides(),
         ):
             result = ir_fn(*args)
             return formatter.getvalue(result)
