@@ -212,9 +212,14 @@ class _CudaStreamOrdering:
         with self._lock:
             if self._closed:
                 return
-            torch.cuda.synchronize(self._stream.device)
-            _closed_captures.extend(
-                item[3] for item in self._retained if item[0] is None
-            )
+            captures = [
+                callback for event, _, _, callback in self._retained if event is None
+            ]
+            if captures:
+                # A graph may replay on a stream other than the capture stream.
+                torch.cuda.synchronize(self._stream.device)
+                _closed_captures.extend(captures)
+            else:
+                self._stream.synchronize()
             self._retained.clear()
             self._closed = True
