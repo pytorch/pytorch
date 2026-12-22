@@ -352,7 +352,7 @@ def average(
         result = mean(a, axis)
         wsum = torch.as_tensor(a.numel() / result.numel(), dtype=result.dtype)
     else:
-        if not a.dtype.is_floating_point:
+        if not (a.dtype.is_floating_point or a.dtype.is_complex):
             a = a.double()
 
         # axis & weights
