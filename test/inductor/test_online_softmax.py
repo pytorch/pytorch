@@ -591,7 +591,7 @@ class TestOnlineSoftmax(TestCase):
         self.assertEqual(ref[0], act[0], equal_nan=True)
         self.assertTrue(act[1][:2].isnan().all())
 
-    def test_persistent_softmax_frexp_getitem_propagates_nan(self):
+    def test_persistent_softmax_frexp_getitem_propagates_nan(self, device):
         """Multi-output ops unpacked via getitem (frexp) must not keep fmax2."""
 
         def f(x):
@@ -599,7 +599,7 @@ class TestOnlineSoftmax(TestCase):
             mantissa, _ = torch.frexp(xmax)
             return mantissa, xsum
 
-        x = torch.randn(4, 1024, device=GPU_TYPE, dtype=torch.float32)
+        x = torch.randn(4, 1024, device=device, dtype=torch.float32)
         x[0, 17] = float("nan")
 
         ref = f(x)
