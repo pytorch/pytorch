@@ -402,9 +402,21 @@ def comm_buffer_reuse_key(node: BufferLike) -> CommBufferReuseKey:
     )
 
 
+def _has_conj_or_neg(node: Any) -> bool:
+    if isinstance(node, ir.IRNode):
+        return any(ir._get_layout_conj_neg(node))
+    ir_node = getattr(node, "node", None)
+    if isinstance(ir_node, ir.IRNode):
+        return any(ir._get_layout_conj_neg(ir_node))
+    return False
+
+
 def can_match_buffer_size(input_buf: BufferLike, output_buf: BufferLike):
     # Return True if input_buf can be re-inplaced for output_buf.
     # This differs from `buffer_reuse_key` for general buffer reuse.
+    if _has_conj_or_neg(input_buf) or _has_conj_or_neg(output_buf):
+        return False
+
     if input_buf.get_device_or_error() != output_buf.get_device_or_error():
         return False
 
@@ -2021,7 +2033,11 @@ class AllocateLine(MemoryPlanningLine):
         if self.comm_buffer:
             # Comm buffers use separate pool (comm-comm reuse only)
             key = comm_buffer_reuse_key(self.node)
-            if config.allow_buffer_reuse and state.comm_buffer_contains(key):
+            if (
+                config.allow_buffer_reuse
+                and not _has_conj_or_neg(self.node)
+                and state.comm_buffer_contains(key)
+            ):
                 free_line = state.comm_buffer_pop(key)
                 free_line.is_reused = True
                 return ReuseLine(
@@ -2032,7 +2048,11 @@ class AllocateLine(MemoryPlanningLine):
         # Regular buffer reuse
         # Stream is part of the key, so cross-stream reuse is naturally prevented.
         key = buffer_reuse_key(self.node)
-        if config.allow_buffer_reuse and key in state:
+        if (
+            config.allow_buffer_reuse
+            and not _has_conj_or_neg(self.node)
+            and key in state
+        ):
             free_line = state.pop(key)
             if not self.wrapper.borrows(self.node) and self.wrapper.borrows(
                 free_line.node
@@ -2154,6 +2174,11 @@ class FreeIfNotReusedLine(MemoryPlanningLine):
             # Emit the free but keep the storage out of the reuse pool: freeing
             # only drops inductor's own reference, so a tensor retained behind
             # inductor's back (stashed away by an effectful op) survives.
+            return self
+        if _has_conj_or_neg(self.node):
+            # Inductor kernels write raw storage assuming is_conj=False and
+            # is_neg=False, so buffers carrying lazy view bits must never enter
+            # the reuse pool (emit the free instead).
             return self
         if config.allow_buffer_reuse:
             if self.comm_buffer:
@@ -6616,6 +6641,10 @@ class PythonWrapperCodegen(CodeGen):
         self.writeline(ProfilerMarkerLine(marker))
 
     def make_buffer_reuse(self, old: BufferLike, new: BufferLike, delete_old: bool):
+        if _has_conj_or_neg(old) or _has_conj_or_neg(new):
+            raise AssertionError(
+                f"cannot reuse buffer carrying lazy conj/neg bits: {old} -> {new}"
+            )
         if old.get_dtype() != new.get_dtype():
             raise AssertionError(
                 f"expected matching dtypes, got {old.get_dtype()} and {new.get_dtype()}"
@@ -6741,6 +6770,10 @@ class PythonWrapperCodegen(CodeGen):
         )
 
     def can_reuse(self, input_buffer, output_buffer=None):
+        if _has_conj_or_neg(input_buffer) or (
+            output_buffer is not None and _has_conj_or_neg(output_buffer)
+        ):
+            return False
         return self.can_free(input_buffer) and (
             input_buffer.get_name() not in V.graph.never_reuse_but_free_buffers
         )
