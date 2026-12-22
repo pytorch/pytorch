@@ -726,6 +726,8 @@ PyTorchStreamWriter::PyTorchStreamWriter(
 
 template <typename Path>
 void PyTorchStreamWriter::setup(const Path& path) {
+  // Use the string representation for archive records and diagnostics,
+  // but retain the native path for filesystem operations.
   const auto& file_name = detail::filenameString(path);
   if (!writer_func_) {
     archive_name_ = basename(file_name);

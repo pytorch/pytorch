@@ -1290,6 +1290,8 @@ void initJITBindings(PyObject* module) {
 
   py::class_<PyTorchStreamWriter>(m, "PyTorchFileWriter")
 #ifdef _WIN32
+      // Register py::str before std::string, which also accepts Python str
+      // but converts it to UTF-8 rather than a native Windows path.
       .def(
           py::init([](const py::str& name, bool crc, uint64_t alignment) {
             return std::make_unique<PyTorchStreamWriter>(

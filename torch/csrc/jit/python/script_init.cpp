@@ -90,6 +90,8 @@ namespace {
 
 // A Python str is Unicode. Bytes must keep the narrow filename semantics
 // even when they also happen to be valid UTF-8.
+// A generic callback lets overload resolution select the native API
+// without introducing a variant or passing Python types into native code.
 template <typename F>
 auto withFilename(py::handle name, F&& fn) {
 #ifdef _WIN32
