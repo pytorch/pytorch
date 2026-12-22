@@ -23,9 +23,12 @@ from torch._functorch._aot_autograd.autograd_cache import AOTAutogradCache
 from torch._inductor import config, metrics
 from torch._inductor.choices import InductorChoices
 from torch._inductor.codegen.wrapper import PythonWrapperCodegen
+from torch._inductor.graph import GraphLowering
+from torch._inductor.lowering import lowerings
 from torch._inductor.test_case import TestCase
 from torch._inductor.utils import run_and_get_code
 from torch._inductor.virtualized import V
+from torch.fx.experimental.sym_node import magic_methods, method_to_operator
 from torch.testing import FileCheck
 from torch.testing._internal.common_cuda import IS_SM89
 from torch.testing._internal.common_device_type import (
@@ -590,6 +593,80 @@ def _lowered_int32_limit():
         SIMDKernelFeatures, "int32_index_conditions", lowered
     ):
         yield
+
+
+def _new_ones_after_check(cond):
+    # dynamo evaluates comparisons on backed sizes; unbacked ones reach inductor.
+    def fn(x, t):
+        u = t.item()
+        torch._check(cond(u))
+        return x.new_ones(u)
+
+    return fn
+
+
+def _new_ones_from_float(f):
+    return lambda x, t: x.new_ones(math.floor(f(x.shape[0]) * 10) % 5 + 1)
+
+
+_MAGIC_METHOD_CASES = {
+    "add": lambda x, t: x.new_ones(x.shape[0] + 1),
+    "sub": lambda x, t: x.new_ones(x.shape[0] - 1),
+    "mul": lambda x, t: x.new_ones(x.shape[0] * 2),
+    "mod": lambda x, t: x.new_ones(x.shape[0] % 3 + 1),
+    "int_floordiv": lambda x, t: x.new_ones(x.shape[0] // 2),
+    "float_truediv": lambda x, t: x.new_ones(math.floor(x.shape[0] / 2)),
+    "pow_by_natural": lambda x, t: x.new_ones(x.shape[0] ** 2),
+    "lshift": lambda x, t: x.new_ones(x.shape[0] << 1),
+    "rshift": lambda x, t: x.new_ones(x.shape[0] >> 1),
+    "bitwise_and": lambda x, t: x.new_ones((x.shape[0] & 3) + 1),
+    "bitwise_or": lambda x, t: x.new_ones(x.shape[0] | 3),
+    "bitwise_xor": lambda x, t: x.new_ones((x.shape[0] ^ 3) + 1),
+    "neg": lambda x, t: x.new_ones(10 + (-x.shape[0])),
+    "abs": lambda x, t: x.new_ones(abs(x.shape[0] - 10)),
+    "floor": lambda x, t: x.new_ones(math.floor(x.shape[0] / 3)),
+    "ceil": lambda x, t: x.new_ones(math.ceil(x.shape[0] / 3)),
+    "trunc": lambda x, t: x.new_ones(math.trunc(x.shape[0] / 3)),
+    "round": lambda x, t: x.new_ones(round(x.shape[0] / 3)),
+    "sym_min": lambda x, t: x.new_ones(torch.sym_min(x.shape[0], 3)),
+    "sym_max": lambda x, t: x.new_ones(torch.sym_max(x.shape[0], 3)),
+    "sym_float": _new_ones_from_float(torch.sym_float),
+    "sym_sqrt": _new_ones_from_float(math.sqrt),
+    "sym_cos": _new_ones_from_float(math.cos),
+    "sym_tan": _new_ones_from_float(math.tan),
+    "sym_sinh": _new_ones_from_float(math.sinh),
+    "sym_cosh": _new_ones_from_float(math.cosh),
+    "sym_tanh": _new_ones_from_float(math.tanh),
+    "sym_atan": _new_ones_from_float(math.atan),
+    "sym_log2": _new_ones_from_float(math.log2),
+    "sym_asin": _new_ones_from_float(lambda n: math.asin(n / 100)),
+    "sym_acos": _new_ones_from_float(lambda n: math.acos(n / 100)),
+    "eq": _new_ones_after_check(lambda u: (u == 9) | (u == 8)),
+    "ne": _new_ones_after_check(lambda u: u != 3),
+    "gt": _new_ones_after_check(lambda u: u > 3),
+    "ge": _new_ones_after_check(lambda u: u >= 3),
+    "lt": _new_ones_after_check(lambda u: u < 30),
+    "le": _new_ones_after_check(lambda u: u <= 30),
+    "sym_not": _new_ones_after_check(lambda u: torch.sym_not(u < 3)),
+    "sym_ite": lambda x, t: x.new_ones(torch.sym_ite(t.item() > 3, 4, 5)),
+}
+
+
+def _symbolic_operands_backed(x, t):
+    n, m = x.shape
+    return x + (n // m + n % m) + (100 // n + 100 % n) + (10 - n) * (2 * n)
+
+
+def _symbolic_operands_unbacked(x, t):
+    u = t.item()
+    v = t.item() * 3
+    return x + (x.shape[0] // u + x.shape[0] % u) + (v // u + v % u)
+
+
+def _symbolic_operands_negative(x, t):
+    u = t.item()
+    n = x.shape[0]
+    return x + ((-u) // 3 + u % -4 + u // -5 + (-n) // 3 + n % -4 + abs(u - n))
 
 
 class TestInductorDynamic(DynamicShapesTestCase):
@@ -2193,6 +2270,110 @@ else:
             with self.subTest(fn=fn.__name__):
                 cfn = self.compile_fn(fn, fullgraph=True)
                 self.assertEqual(fn(x), cfn(x))
+
+    @torch._dynamo.config.patch(capture_scalar_outputs=True)
+    @config.patch(fx_graph_cache=False)
+    @parametrize("method", list(_MAGIC_METHOD_CASES))
+    def test_magic_method_lowering_receives_symints(self, device, method):
+        op = method_to_operator(method)
+        lowering = lowerings[op]
+        calls = []
+
+        def recording_lowering(*args, **kwargs):
+            calls.append(args)
+            return lowering(*args, **kwargs)
+
+        fn = _MAGIC_METHOD_CASES[method]
+        x = torch.randn(7, 5, device=device)
+        t = torch.tensor(9, device=device)
+        cfn = torch.compile(fn, dynamic=True, fullgraph=True)
+        with unittest.mock.patch.dict(lowerings, {op: recording_lowering}):
+            self.assertEqual(cfn(x, t), fn(x, t))
+        sym_types = (torch.SymInt, torch.SymFloat, torch.SymBool)
+        self.assertTrue(any(isinstance(a, sym_types) for args in calls for a in args))
+
+    @torch._dynamo.config.patch(capture_scalar_outputs=True)
+    @config.patch(fx_graph_cache=False)
+    def test_magic_method_lowerings_add_no_guards(self, device):
+        def backed(x):
+            n, m = x.shape
+            return (
+                x.new_ones((n % 3) + (n // 3) + (n << 1) + (n >> 1)),
+                x.new_ones(torch.sym_min(n, 3) + torch.sym_max(m, 3)),
+                x.view(n * m) + (n * 2 - m),
+            )
+
+        def unbacked(x, t):
+            u = t.item()
+            return x.new_ones(u // 2 + u % 3), x.sum() + u * x.shape[0]
+
+        magic_ops = {method_to_operator(m) for m in magic_methods}
+        lowered = []
+        run = GraphLowering.run
+
+        def recording_run(self, *args):
+            shape_env = self._shape_env
+            guards = len(shape_env.guards)
+            asserts = sum(map(len, shape_env.deferred_runtime_asserts.values()))
+            out = run(self, *args)
+            lowered.append(
+                (
+                    sum(n.target in magic_ops for n in self.graph.nodes),
+                    shape_env.guards[guards:],
+                    sum(map(len, shape_env.deferred_runtime_asserts.values()))
+                    - asserts,
+                )
+            )
+            return out
+
+        x = torch.randn(7, 5, device=device)
+        t = torch.tensor(9, device=device)
+        for fn, args in ((backed, (x,)), (unbacked, (x, t))):
+            with self.subTest(fn=fn.__name__):
+                torch._dynamo.reset()
+                lowered.clear()
+                cfn = torch.compile(fn, dynamic=True, fullgraph=True)
+                with unittest.mock.patch.object(GraphLowering, "run", recording_run):
+                    self.assertEqual(fn(*args), cfn(*args))
+                (num_magic_ops, new_guards, new_asserts) = lowered[0]
+                self.assertGreater(num_magic_ops, 0)
+                self.assertEqual(new_guards, [])
+                self.assertEqual(new_asserts, 0)
+
+    @torch._dynamo.config.patch(capture_scalar_outputs=True)
+    @parametrize(
+        "fn",
+        [
+            _symbolic_operands_backed,
+            _symbolic_operands_unbacked,
+            _symbolic_operands_negative,
+        ],
+        name_fn=lambda fn: fn.__name__.removeprefix("_symbolic_operands_"),
+    )
+    def test_magic_method_lowerings_symbolic_operands(self, device, fn):
+        cfn = torch.compile(fn, dynamic=True, fullgraph=True)
+        for n, t in ((7, 9), (8, -7), (9, 4), (5, -3)):
+            x = torch.randn(n, 3, device=device)
+            t = torch.tensor(t, device=device)
+            self.assertEqual(cfn(x, t), fn(x, t))
+
+    @torch._dynamo.config.patch(capture_scalar_outputs=True)
+    @config.patch(fx_graph_cache=False)
+    def test_magic_method_lowering_without_meta_val(self, device):
+        def drop_add_vals(graph):
+            for node in graph.find_nodes(op="call_function", target=operator.add):
+                node.meta.pop("val", None)
+
+        def fn(x, t):
+            u = t.item() + 1
+            return x * (u == 10)
+
+        x = torch.ones(4, device=device)
+        t = torch.tensor(9, device=device)
+        cfn = torch.compile(fn, dynamic=True, fullgraph=True)
+        with config.patch(post_grad_custom_post_pass=drop_add_vals):
+            with self.assertRaisesRegex(Exception, r"needs a SymType meta\['val'\]"):
+                cfn(x, t)
 
     @onlyCPU
     def test_arithmetic_constant_folding(self, device):

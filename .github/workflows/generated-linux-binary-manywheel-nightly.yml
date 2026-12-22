@@ -2372,3 +2372,23 @@ jobs:
       R2_ACCOUNT_ID: ${{ secrets.R2_ACCOUNT_ID }}
       R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
       R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+
+  update-index:
+    # Same gate as the real uploads in _binary-upload.yml: other events dry-run them.
+    if: ${{ github.repository_owner == 'pytorch' && github.event_name == 'push' && (github.ref == 'refs/heads/nightly' || startsWith(github.ref, 'refs/tags/v')) }}
+    needs: [manywheel-cpu-upload, manywheel-cuda-cu132-upload, manywheel-cuda-cu134-upload, manywheel-cuda-cu135-upload, manywheel-rocm-upload, manywheel-xpu-upload]
+    permissions:
+      id-token: write
+      contents: read
+    uses: pytorch/test-infra/.github/workflows/update-s3-html.yml@main
+
+  validate:
+    needs: update-index
+    permissions:
+      id-token: write
+      contents: read
+    uses: pytorch/test-infra/.github/workflows/validate-binaries.yml@main
+    with:
+      os: linux
+      channel: ${{ startsWith(github.ref, 'refs/tags/v') && 'test' || 'nightly' }}
+      torchonly: true
