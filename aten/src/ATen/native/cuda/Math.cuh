@@ -247,12 +247,11 @@ const auto digamma_string = jiterator_stringify(
         return NAN;
       }
 
-      // Extracts the fractional part of x as r, since tan(pi * r) is more numerically
-      // accurate than tan(pi * x). While these operations are mathematically equivalent
-      // since both x and r are in radians and tan() has a periodicity of pi, in practice
-      // the computation of pi * x is a source of error (when |x| > 1).
-      T q, r;
-      r = modf(x, &q);
+      // tan(pi * x) has period 1 in x, so use the signed distance r to the nearest
+      // integer, which is exact and lies in [-0.5, 0.5]. A fractional part in (-1, 0)
+      // would put pi * r next to -pi just above a negative integer, where rounding
+      // pi * r in the working precision dominates tan(pi * r).
+      const T r = x - rint(x);
       result = - PI / tan(PI * r);
       x = 1 - x;
     }
@@ -3099,12 +3098,11 @@ static inline C10_HOST_DEVICE scalar_t calc_digamma(scalar_t in) {
       // If the argument is a negative integer, NaN is returned
       return static_cast<scalar_t>(NAN);
     }
-    // Extracts the fractional part of x as r, since tan(pi * r) is more numerically
-    // accurate than tan(pi * x). While these operations are mathematically equivalent
-    // since both x and r are in radians and tan() has a periodicity of pi, in practice
-    // the computation of pi * x is a source of error (when |x| > 1).
-    accscalar_t q, r;
-    r = ::modf(x, &q);
+    // tan(pi * x) has period 1 in x, so use the signed distance r to the nearest
+    // integer, which is exact and lies in [-0.5, 0.5]. A fractional part in (-1, 0)
+    // would put pi * r next to -pi just above a negative integer, where rounding
+    // pi * r in the working precision dominates tan(pi * r).
+    const accscalar_t r = x - ::rint(x);
     result = - PI / ::tan(PI * r);
     x = 1 - x;
   }

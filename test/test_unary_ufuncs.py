@@ -22,6 +22,7 @@ from torch.testing._internal.common_device_type import (
     instantiate_device_type_tests,
     largeTensorTest,
     onlyAccelerator,
+    onlyCUDA,
     ops,
     precisionOverride,
 )
@@ -691,6 +692,18 @@ class TestUnaryUfuncs(TestCase):
             device=device,
         )
         self.compare_with_numpy(torch.digamma, scipy.special.digamma, tensor)
+
+    @onlyCUDA
+    @dtypes(torch.float)
+    def test_digamma_near_negative_integers(self, device, dtype):
+        # The reflection term -pi / tan(pi * r) is ill-conditioned next to a pole, so
+        # check float32 values a few ULPs away from negative integers on both sides.
+        poles = -torch.tensor([1, 2, 5, 10, 100, 1000], dtype=torch.int32)
+        bits = poles.to(dtype).view(torch.int32).unsqueeze(1)
+        steps = torch.tensor([1, 2, 3, 10, 100], dtype=torch.int32)
+        x = (bits + torch.cat([-steps, steps])).view(dtype)
+        expected = torch.digamma(x.double()).to(dtype)
+        self.assertEqual(torch.digamma(x.to(device)), expected, rtol=2e-6, atol=0)
 
     @dtypes(*floating_types_and(torch.half))
     def test_frexp(self, device, dtype):
