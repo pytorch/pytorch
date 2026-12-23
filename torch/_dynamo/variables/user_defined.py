@@ -160,6 +160,7 @@ from .object_protocol import (
     raise_if_immutable_type,
     repr_guard,
     type_disallows_instantiation,
+    type_has_instance_dict,
     type_implements_nb_slot,
     type_implements_sq_inplace_concat,
 )
@@ -4136,7 +4137,7 @@ class UserDefinedObjectVariable(UserDefinedVariable):
         if not self._dict_is_c_descriptor():
             return None
         # threading.local has tp_dictoffset == 0 but a per-thread dict.
-        if self.value_type.__dictoffset__ == 0 and not isinstance(
+        if not type_has_instance_dict(self.value_type) and not isinstance(
             self.value, threading.local
         ):
             raise_attribute_error(
@@ -4149,7 +4150,7 @@ class UserDefinedObjectVariable(UserDefinedVariable):
     ) -> VariableTracker | None:
         if not self._dict_is_c_descriptor():
             return None
-        if self.value_type.__dictoffset__ == 0:
+        if not type_has_instance_dict(self.value_type):
             raise_attribute_error(
                 tx, f"'{self.python_type_name()}' object has no __dict__"
             )

@@ -207,11 +207,24 @@ def type_implements_mp_slot(obj_type: type, slot: int) -> bool:
 
 
 # Flag Include/object.h
+Py_TPFLAGS_MANAGED_DICT = 1 << 4
 Py_TPFLAGS_SEQUENCE = 1 << 5
 Py_TPFLAGS_MAPPING = 1 << 6
 Py_TPFLAGS_DISALLOW_INSTANTIATION = 1 << 7
 Py_TPFLAGS_IMMUTABLETYPE = 1 << 8
 Py_TPFLAGS_HEAPTYPE = 1 << 9
+
+
+def type_has_instance_dict(obj_type: type) -> bool:
+    """Whether _PyObject_GetDictPtr finds a __dict__ slot on instances. The
+    flag alone is not enough: Exception subclasses, functions and modules keep
+    their __dict__ at tp_dictoffset.
+
+    https://github.com/python/cpython/blob/v3.13.0/Objects/object.c#L1417-L1433
+    """
+    if obj_type.__flags__ & Py_TPFLAGS_MANAGED_DICT:
+        return True
+    return obj_type.__dictoffset__ != 0
 
 
 def type_is_immutable(obj_type: type, /) -> bool:
@@ -2869,7 +2882,7 @@ def object_generic_getattr(
 
         py_type = obj.python_type()
         if (
-            py_type.__dictoffset__ != 0
+            type_has_instance_dict(py_type)
             or py_type.__getattribute__ not in _safe_c_slots()
             or mro_lookup(py_type, "__getattr__") is not NO_SUCH_SUBOBJ
         ):
@@ -3116,7 +3129,7 @@ def object_generic_setattr_str(
         if result is not None:
             return result
 
-    has_dict = py_type.__dictoffset__ != 0 or isinstance(
+    has_dict = type_has_instance_dict(py_type) or isinstance(
         getattr(obj, "value", None), threading.local
     )
 
