@@ -101,8 +101,9 @@ class TestSpinLintCommand(TestCase):
     def test_python_only_lint_skips_native_setup(self, name):
         runner = CliRunner()
         with (
-            chdir(PYTORCH_ROOT),
             tempfile.TemporaryDirectory() as tmp,
+            chdir(tmp),
+            mock.patch.object(cmds, "TYPE_STUBS", []),
             mock.patch.object(
                 cmds,
                 "LINTRUNNER_CACHE_INFO",
@@ -112,6 +113,11 @@ class TestSpinLintCommand(TestCase):
             mock.patch.object(cmds.spin.util, "run") as run,
             mock.patch.object(cmds.subprocess, "run") as init,
         ):
+            Path(".lintrunner.toml").write_text(
+                '[[linter]]\ncode = "RUFF"\n'
+                '[[linter]]\ncode = "CLANGFORMAT"\ninit_command = ["setup"]\n',
+                encoding="utf-8",
+            )
             run.return_value.returncode = 0
             result = runner.invoke(getattr(cmds, name), ["--", "--take", "RUFF"])
             self.assertEqual(result.exit_code, 0, result.output)
