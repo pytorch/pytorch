@@ -4093,6 +4093,31 @@ def forward(self, x : _torch_Tensor_) -> _torch_Tensor_:
         x.append(b)
         self.assertEqual(len(graph.nodes), 3)
 
+    def test_find_nodes_after_setattr(self):
+        g = Graph()
+        x = g.placeholder("x")
+        a, b, c = (g.call_function(torch.relu, (x,)) for _ in range(3))
+        find = functools.partial(g.find_nodes, op="call_function")
+
+        a.meta = {"k": 1}
+        b.tag = "new"
+        self.assertEqual(find(target=torch.relu), [a, b, c])
+        self.assertEqual(find(target=torch.relu, sort=False), [b, c, a])
+        b.tag = "changed"
+        self.assertEqual(find(target=torch.relu, sort=False), [c, a, b])
+
+        b.target = torch.neg
+        self.assertEqual(find(target=torch.relu), [a, c])
+        self.assertEqual(find(target=torch.neg), [b])
+        c.op, c.target = "call_method", "relu"
+        self.assertEqual(find(target=torch.relu), [a])
+        self.assertEqual(g.find_nodes(op="call_method", target="relu"), [c])
+
+        g.erase_node(a)
+        a.meta = {}
+        self.assertEqual(find(target=torch.relu), [])
+        g.lint()
+
     def test_erase_node_error(self):
         st = SimpleTest()
         traced = symbolic_trace(st)
