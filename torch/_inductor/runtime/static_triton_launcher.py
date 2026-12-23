@@ -8,10 +8,9 @@ from collections.abc import Callable, Mapping
 from functools import cached_property
 from typing import Any
 
-from torch.utils._triton import get_triton_version, has_fbtriton
-
 import torch
 from torch.cuda.graphs import register_graph_capture_end_hook
+from torch.utils._triton import get_triton_version, has_fbtriton
 
 from ..utils import is_rocm
 from .triton_compat import (
