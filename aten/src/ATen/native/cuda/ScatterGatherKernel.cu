@@ -2,6 +2,7 @@
 #include <ATen/native/TensorAdvancedIndexing.h>
 #include <ATen/core/Tensor.h>
 #include <ATen/Dispatch.h>
+#include <ATen/Dispatch_v2.h>
 #include <ATen/OpMathType.h>
 #include <ATen/ceil_div.h>
 #include <ATen/MemoryOverlap.h>
@@ -16,6 +17,9 @@
 #include <ATen/cuda/Atomic.cuh>
 #include <ATen/cuda/CUDAContext.h>
 #include <ATen/cuda/detail/ROCmArch.h>
+
+#include <algorithm>
+#include <array>
 
 namespace at::native {
 
@@ -729,9 +733,8 @@ void scatter_add_cuda_kernel(const Tensor& self, int64_t dim, const Tensor& inde
 
 namespace {
 
-// Lightweight slice layout passed by value to avoid TensorIterator::build()
-// host overhead (~5-10 us) on small eager MoE/topk scatters; 2D last-dim uses
-// a dedicated division-free kernel below.
+// Slice layout, passed to the N-D kernel by value. It avoids the host cost of a
+// TensorIterator. 2D last-dim uses a dedicated division-free kernel below.
 struct ScatterSliceMeta {
   static constexpr int MAX_DIMS = 12;
   int64_t slice_sizes[MAX_DIMS];
@@ -865,6 +868,60 @@ __global__ void scatter_deterministic_slice_nd_kernel(
   }
 }
 
+// The dtypes of the kernels above. index_put_ handles the others.
+#define SCATTER_SLICE_ADD_TYPES \
+  AT_EXPAND(AT_FLOATING_TYPES), AT_EXPAND(AT_COMPLEX_TYPES), kHalf, kBFloat16
+#define SCATTER_SLICE_COPY_TYPES \
+  AT_EXPAND(AT_ALL_TYPES_AND_COMPLEX), kHalf, kBFloat16, kBool
+
+// scatter_meta_impl already checked that self, index and src have the same number
+// of dims, and that self and src have the same dtype.
+bool can_use_deterministic_slice_scatter(
+    const Tensor& self,
+    int64_t dim,
+    const Tensor& index,
+    const Tensor& src,
+    bool accumulate) {
+  constexpr std::array add_types = {SCATTER_SLICE_ADD_TYPES};
+  constexpr std::array copy_types = {SCATTER_SLICE_COPY_TYPES};
+  const auto st = self.scalar_type();
+  const auto has_kernel = [st](const auto& types) {
+    return std::find(types.begin(), types.end(), st) != types.end();
+  };
+  if (!(accumulate ? has_kernel(add_types) : has_kernel(copy_types)) ||
+      index.scalar_type() != kLong) {
+    return false;
+  }
+
+  if (self.dim() < 2 || self.dim() > ScatterSliceMeta::MAX_DIMS) {
+    return false;
+  }
+
+  // Per-op K caps independent of slice count so path selection is
+  // batch-invariant for every layout. Half/BFloat16 adds sum duplicates in fp32
+  // (O(K^2)): K <= 16.
+  int64_t max_k = 256;
+  if (accumulate) {
+    max_k = at::isReducedFloatingType(st) ? 16 : 128;
+  }
+  if (index.size(dim) > max_k) {
+    return false;
+  }
+
+  if (at::has_internal_overlap(self) != MemOverlap::No) {
+    return false;
+  }
+
+  // Check storage aliasing first so non-overlapping broadcast or sliced
+  // src/index tensors (where get_overlap_status returns TooHard) still take
+  // the slice-parallel fast path.
+  const auto may_overlap = [&self](const Tensor& t) {
+    return self.is_alias_of(t) &&
+        at::get_overlap_status(self, t) != MemOverlapStatus::No;
+  };
+  return !may_overlap(src) && !may_overlap(index);
+}
+
 template <bool Accumulate>
 void launch_scatter_deterministic_slice(
     const Tensor& self,
@@ -905,14 +962,16 @@ void launch_scatter_deterministic_slice(
     meta.num_slice_dims = sd;
   }
 
-  auto launch = [&](auto dummy_type) {
-    using scalar_t = decltype(dummy_type);
+  auto launch = [&](auto elem) {
+    using elem_t = decltype(elem);
+    auto* self_data = static_cast<elem_t*>(self.mutable_data_ptr());
+    const auto* src_data = static_cast<const elem_t*>(src.const_data_ptr());
     if (fast_2d_lastdim) {
-      scatter_deterministic_2d_lastdim_kernel<scalar_t, Accumulate>
+      scatter_deterministic_2d_lastdim_kernel<elem_t, Accumulate>
           <<<grid, BLOCK, 0, stream>>>(
-              self.mutable_data_ptr<scalar_t>(),
+              self_data,
               index.const_data_ptr<int64_t>(),
-              src.const_data_ptr<scalar_t>(),
+              src_data,
               num_slices,
               self.size(1),
               index_dim_size,
@@ -920,45 +979,47 @@ void launch_scatter_deterministic_slice(
               index.stride(0),
               src.stride(0));
     } else {
-      scatter_deterministic_slice_nd_kernel<scalar_t, Accumulate>
+      scatter_deterministic_slice_nd_kernel<elem_t, Accumulate>
           <<<grid, BLOCK, 0, stream>>>(
-              self.mutable_data_ptr<scalar_t>(),
+              self_data,
               index.const_data_ptr<int64_t>(),
-              src.const_data_ptr<scalar_t>(),
+              src_data,
               num_slices,
               meta);
     }
   };
 
-  // Must match the supported_dtype check in
-  // TensorAdvancedIndexing.cpp:can_use_deterministic_slice_scatter.
   if constexpr (Accumulate) {
-    AT_DISPATCH_FLOATING_AND_COMPLEX_TYPES_AND2(
-        at::ScalarType::Half,
-        at::ScalarType::BFloat16,
+    AT_DISPATCH_V2(
         self.scalar_type(),
         "scatter_add_deterministic_slice_cuda",
-        [&] { launch(scalar_t{}); });
+        AT_WRAP([&] { launch(scalar_t{}); }),
+        AT_EXPAND(SCATTER_SLICE_ADD_TYPES));
   } else {
-    AT_DISPATCH_ALL_TYPES_AND_COMPLEX_AND3(
-        at::ScalarType::Half,
-        at::ScalarType::BFloat16,
-        at::ScalarType::Bool,
+    // A copy only needs the element size.
+    AT_DISPATCH_V2(
         self.scalar_type(),
         "scatter_src_deterministic_slice_cuda",
-        [&] { launch(scalar_t{}); });
+        AT_WRAP([&] { launch(OpaqueType<sizeof(scalar_t)>{}); }),
+        AT_EXPAND(SCATTER_SLICE_COPY_TYPES));
   }
   C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
 
+#undef SCATTER_SLICE_ADD_TYPES
+#undef SCATTER_SLICE_COPY_TYPES
+
 } // namespace
 
-void scatter_deterministic_slice_cuda_kernel(
+bool try_scatter_deterministic_cuda_kernel(
     const Tensor& self,
     int64_t dim,
     const Tensor& index,
     const Tensor& src,
     bool accumulate) {
+  if (!can_use_deterministic_slice_scatter(self, dim, index, src, accumulate)) {
+    return false;
+  }
   if (accumulate) {
     launch_scatter_deterministic_slice</*Accumulate=*/true>(
         self, dim, index, src);
@@ -966,6 +1027,7 @@ void scatter_deterministic_slice_cuda_kernel(
     launch_scatter_deterministic_slice</*Accumulate=*/false>(
         self, dim, index, src);
   }
+  return true;
 }
 
 void scatter_reduce_cuda_kernel(const Tensor& self, const int64_t dim, const Tensor& index,
@@ -1038,8 +1100,6 @@ REGISTER_DISPATCH(scatter_add_stub, &scatter_add_cuda_kernel)
 REGISTER_DISPATCH(scatter_reduce_stub, &scatter_reduce_cuda_kernel)
 REGISTER_DISPATCH(scatter_scalar_reduce_stub, &scatter_scalar_reduce_cuda_kernel)
 REGISTER_DISPATCH(scatter_reduce_two_stub, &scatter_reduce_two_cuda_kernel)
-REGISTER_DISPATCH(
-    scatter_deterministic_slice_stub,
-    &scatter_deterministic_slice_cuda_kernel)
+REGISTER_DISPATCH(try_scatter_deterministic_stub, &try_scatter_deterministic_cuda_kernel)
 
 } // namespace at::native

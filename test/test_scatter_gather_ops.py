@@ -936,7 +936,6 @@ class TestScatterGatherDevice(TestCase):
             self.assertEqual(res, ref)
 
 
-
 def _row_sized_gather_rows(device, row_bytes):
     # A row count above both gfx1250 row-sized gather launch thresholds: 4 rows
     # and 6144 16-byte vectors per multiprocessor.
@@ -947,18 +946,12 @@ def _row_sized_gather_rows(device, row_bytes):
 class TestScatterGatherCUDA(TestCase):
     hw_classification = HardwareClassification.CUDA
 
-    @toleranceOverride({
-        torch.float64: tol(atol=1e-12, rtol=1e-12),
-        torch.float32: tol(atol=1e-5, rtol=1e-5),
-        torch.complex64: tol(atol=1e-5, rtol=1e-5),
-        torch.float16: tol(atol=2e-2, rtol=2e-2),
-        torch.bfloat16: tol(atol=2e-2, rtol=2e-2),
-    })
     @dtypes(torch.bfloat16, torch.float16, torch.float32, torch.float64, torch.complex64)
     def test_scatter_deterministic_slice_parallel_cuda_bitwise_duplicates(self, device, dtype):
         # On CUDA's slice-parallel path, duplicates of an index add in opmath
         # (fp32 for Half/BFloat16) and round once in CPU's order: bitwise equal to CPU.
-        # K = 17 Half/BFloat16 adds fall back to _scatter_via_index_put, which also sums in fp32.
+        # K = 17 Half/BFloat16 adds fall back to index_put_. It sums in fp32 too, but in another
+        # order: it matches CPU here only because every partial sum of 1.0 + n * 0.003 is exact.
         with DeterministicGuard(True):
             for k in (16, 17):
                 out_dup = torch.ones(4, 16, device=device, dtype=dtype)
@@ -1008,7 +1001,7 @@ class TestScatterGatherCUDA(TestCase):
                     )
 
             # Out-of-place scatter_add with src == self (mut_out is a fresh copy)
-            idx_same = torch.randint(0, 128, (512, 128), device=device)
+            idx_same = torch.randint(0, 128, (512, 16), device=device)
             self.assertEqual(
                 out.scatter_add(-1, idx_same, out).cpu(),
                 out.cpu().scatter_add(-1, idx_same.cpu(), out.cpu()),
@@ -1038,12 +1031,12 @@ class TestScatterGatherCUDA(TestCase):
             out3_src_ref.scatter_(1, idx3.cpu(), src3.cpu())
             self.assertEqual(out3_src.cpu(), out3_src_ref, atol=0, rtol=0)
 
-    @dtypes(torch.int64, torch.bool)
-    def test_scatter_deterministic_slice_parallel_int_and_bool(self, device, dtype):
+    @dtypes(torch.bool, torch.int16, torch.int64, torch.complex128)
+    def test_scatter_deterministic_slice_parallel_copy(self, device, dtype):
         with DeterministicGuard(True):
             out = torch.zeros(16, 32, device=device, dtype=dtype)
             idx = torch.randint(0, 32, (16, 4), device=device)
-            src = torch.ones(16, 4, device=device, dtype=dtype)
+            src = make_tensor((16, 4), device=device, dtype=dtype)
             self.assertEqual(
                 out.scatter(-1, idx, src).cpu(),
                 out.cpu().scatter(-1, idx.cpu(), src.cpu()),
@@ -1081,14 +1074,13 @@ class TestScatterGatherCUDA(TestCase):
                 out_1d.cpu().scatter_add(0, idx_1d.cpu(), src_1d.cpu()),
             )
 
-            # TooHard aliasing: non-dense src aliases dense out; must fall back safely.
+            # TooHard aliasing: a non-dense src aliases a dense out; must fall back safely.
+            # Reads rows 0-3 and writes rows 4-7, so the result does not depend on their order.
             buf = make_tensor((2, 8, 16), device=device, dtype=dtype, low=-2, high=2)
-            idx_alias = torch.randint(0, 8, (2, 4, 8), device=device)
-            ref_out = buf[:, :, :8].cpu().clone()
-            ref_src = buf[:, :4, ::2].cpu().clone()
-            ref_out.scatter_add_(1, idx_alias.cpu(), ref_src)
-            buf[:, :, :8].scatter_add_(1, idx_alias, buf[:, :4, ::2])
-            self.assertEqual(buf[:, :, :8].cpu(), ref_out)
+            idx_alias = torch.randint(4, 8, (2, 4, 8), device=device)
+            expected = buf.cpu().scatter_add(1, idx_alias.cpu(), buf[:, :4, ::2].cpu())
+            buf.scatter_add_(1, idx_alias, buf[:, :4, ::2])
+            self.assertEqual(buf.cpu(), expected)
 
             # Sequence-first [K, B, D] at K = 128 (N-D slice kernel): bitwise batch invariance
             # between B = 64 (2048 slices) and B = 256 (8192 slices).
@@ -1147,6 +1139,15 @@ class TestScatterGatherCUDA(TestCase):
             src17 = make_tensor((64, 17), device=device, dtype=torch.bfloat16)
             names = run_and_capture(lambda: out_bf16.scatter_add(-1, idx17, src17))
             self.assertFalse(any("scatter_deterministic_2d_lastdim_kernel" in n for n in names))
+
+            # A src that may alias out falls back; a copy of the same src does not.
+            buf = make_tensor((2, 8, 16), device=device, dtype=torch.float32)
+            idx_alias = torch.randint(4, 8, (2, 4, 8), device=device)
+            names = run_and_capture(lambda: buf.scatter_add_(1, idx_alias, buf[:, :4, ::2]))
+            self.assertFalse(any("scatter_deterministic" in n for n in names))
+            src_copied = buf[:, :4, ::2].clone()
+            names = run_and_capture(lambda: buf.scatter_add_(1, idx_alias, src_copied))
+            self.assertTrue(any("scatter_deterministic_slice_nd_kernel" in n for n in names))
 
     @dtypes(torch.bfloat16, torch.float32)
     @parametrize("row_elems", [1536, 3072, 8192, 16400])
