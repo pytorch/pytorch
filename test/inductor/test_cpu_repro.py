@@ -2096,6 +2096,31 @@ class CPUReproTests(TestCase):
         expected = torch.index_add(x, 0, index, y)
         self.assertEqual(actual, expected)
 
+    @parametrize("op", ("index_add_", "index_put_accumulate"))
+    def test_randperm_sliced_index_add_dynamic_issue_210796(self, op):
+        from torch._dynamo.utils import counters
+
+        def fn(x):
+            index = torch.randperm(x.size(0))[: x.size(0) - 1]
+            if op == "index_add_":
+                x.index_add_(0, index, x[index] * 2)
+            else:
+                x.index_put_((index,), x[index] * 2, accumulate=True)
+            return index
+
+        x = torch.rand(16, 8)
+        x_ref = x.clone()
+
+        counters.clear()
+        cfn = torch.compile(fn, backend="inductor", fullgraph=True, dynamic=True)
+        index, code = run_and_get_cpp_code(cfn, x)
+        # One rewrite for x[index], one for the index_add.
+        self.assertEqual(counters["inductor"]["pattern_matcher_count"], 2)
+        # The index_add rewrite stores instead of accumulating atomically.
+        self.assertNotIn("atomic_add", code)
+        expected = x_ref.index_add(0, index, x_ref[index] * 2)
+        self.assertEqual(x, expected)
+
     def test_ModularIndexing_range_issue_103133(self):
         def fn(q, k):
             einsum = torch.einsum("bcxd,bcyd->bcxy", (q, k))
