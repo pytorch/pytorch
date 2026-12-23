@@ -18,13 +18,11 @@ def pointwise(x):
     return x + 1
 
 
-def has_guards(manager):
-    return manager.get_leaf_guards() or any(
-        has_guards(child) for child in manager.get_child_managers()
-    )
+def make_spec():
+    return ShapesSpec({"x": TensorSpec([4, ShapeVar("F", min=64, max=69)])})
 
 
-def warm_latency(iterations, repeats, *, guardless):
+def warm_latency(iterations, repeats, *, guardless, spec=None):
     torch._dynamo.reset()
     options = (
         {"guard_filter_fn": torch.compiler.skip_all_guards_unsafe}
@@ -32,7 +30,7 @@ def warm_latency(iterations, repeats, *, guardless):
         else None
     )
     compiled = torch.compile(
-        pointwise, backend="eager", fullgraph=True, options=options
+        pointwise, backend="eager", fullgraph=True, options=options, dynamic_shapes=spec
     )
     x = torch.ones(4, 68)
     for _ in range(100):
@@ -40,7 +38,12 @@ def warm_latency(iterations, repeats, *, guardless):
 
     (entry,) = _debug_get_cache_entry_list(pointwise)
     root = entry.guard_manager.root
-    guarded = bool(has_guards(root) or root.get_epilogue_lambda_guards())
+    # Match RootGuardManager::has_no_guards(), including accessor-only roots.
+    guarded = bool(
+        root.get_leaf_guards()
+        or root.get_accessors()
+        or root.get_epilogue_lambda_guards()
+    )
     if guarded == guardless:
         raise RuntimeError("The warm entry did not have the requested guard state")
     samples = timeit.repeat(lambda: compiled(x), number=iterations, repeat=repeats)
@@ -49,9 +52,6 @@ def warm_latency(iterations, repeats, *, guardless):
 
 def compile_count(wrappers, *, fresh_specs):
     torch._dynamo.reset()
-
-    def make_spec():
-        return ShapesSpec({"x": TensorSpec([4, ShapeVar("F", min=64, max=69)])})
 
     graphs = 0
 
@@ -86,6 +86,10 @@ def main():
         label = "guardless" if guardless else "guarded"
         latency = warm_latency(args.iterations, args.repeats, guardless=guardless)
         print(f"warm no-spec {label}: {latency:.3f} us/call")
+    latency = warm_latency(
+        args.iterations, args.repeats, guardless=False, spec=make_spec()
+    )
+    print(f"warm shared spec guarded: {latency:.3f} us/call")
     for fresh_specs in (False, True):
         label = "fresh equivalent specs" if fresh_specs else "one shared spec"
         count = compile_count(args.wrappers, fresh_specs=fresh_specs)

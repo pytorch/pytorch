@@ -3,6 +3,7 @@
 import gc
 import itertools
 import weakref
+from unittest.mock import patch
 
 import torch
 import torch._dynamo
@@ -592,6 +593,35 @@ class TestShapeVarCompile(TestCase):
         torch._dynamo.reset()
         gc.collect()
         self.assertIsNone(ref())
+
+    @torch._dynamo.config.patch(caching_precompile=True)
+    def test_shapes_spec_bypasses_compile_package(self):
+        from torch._dynamo.package import CompilePackage, DynamoCache
+
+        def fn(x):
+            return x + 1
+
+        spec = ShapesSpec({"x": TensorSpec([4, ShapeVar("F", min=64, max=69)])})
+        x = torch.ones(4, 68)
+        # Package lookup can happen while torch.compile creates the wrapper.
+        with (
+            patch.object(DynamoCache, "load", return_value=None) as load,
+            patch.object(CompilePackage, "add_guarded_code") as add_code,
+            patch.object(DynamoCache, "record_package") as record,
+        ):
+            scoped = torch.compile(
+                fn, backend="eager", fullgraph=True, dynamic_shapes=spec
+            )
+            self.assertEqual(scoped(x), fn(x))
+            load.assert_not_called()
+            add_code.assert_not_called()
+            record.assert_not_called()
+
+            plain = torch.compile(fn, backend="eager", fullgraph=True)
+            load.assert_called_once_with(fn)
+            self.assertEqual(plain(x), fn(x))
+            add_code.assert_called_once()
+            record.assert_called_once()
 
     def test_frame_cache_shapes_spec_skips_unkeyed_precompile(self):
         def fn(x):
