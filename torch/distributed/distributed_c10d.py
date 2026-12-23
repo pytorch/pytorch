@@ -1184,6 +1184,7 @@ _pg_group_ranks: dict[ProcessGroup | _NonGroupMember, dict[int, int]] = {}
 # For a pg, it is a map from ProcessGroup to BackendConfig
 _pg_backend_config: dict[ProcessGroup, str] = {}
 _group_count = 0
+_local_sync_group_counts: dict[tuple[int, ...], int] = {}
 _tags_to_pg: dict[str, list[ProcessGroup]] = {}
 _pg_to_tag: dict[ProcessGroup, str] = {}
 _backend: str | None = None
@@ -1278,6 +1279,11 @@ class _World:
         """Use to compute the name of ProcessGroups when using global synchronization."""
         global _group_count
         _group_count = value
+
+    @property
+    def _local_sync_group_counts(self) -> dict[tuple[int, ...], int]:
+        global _local_sync_group_counts
+        return _local_sync_group_counts
 
     @property
     def tags_to_pg(self) -> dict[str, list[ProcessGroup]]:
@@ -3074,6 +3080,7 @@ def destroy_process_group(
         #
         # We only reset this when WORLD is being destroyed because if this
         # process group is in good state, we aren't dealing with failures.
+        _world._local_sync_group_counts.clear()
         _world.group_count = 0
     else:
         _release_nvshmem_team_pool(_world.pg_names[pg])
@@ -3184,6 +3191,7 @@ def _abort_process_group(
         #
         # We only reset this when WORLD is being destroyed because if this
         # process group is in good state, we aren't dealing with failures.
+        _world._local_sync_group_counts.clear()
         _world.group_count = 0
     else:
         pg.abort()
@@ -3532,76 +3540,97 @@ def _coalescing_manager(
        with `ReduceOp.PRODUCT`.
     """
     group = group or _get_default_group()
+    created = group not in _world.pg_coalesce_state
     op_list = _world.pg_coalesce_state.setdefault(group, [])
     if op_list:
         raise ValueError(
             "ProcessGroup has non-empty op list at the start of coalescing"
         )
-    if device:
-        group._start_coalescing(device)
     cm = _CoalescingManager()
-    yield cm
+    backend_started = False
+    try:
+        if device:
+            group._start_coalescing(device)
+            backend_started = True
+        yield cm
+    except BaseException:
+        # Discard the captured ops: issuing a partial coalesced batch would
+        # corrupt the collective sequence, and leaving the entry behind would
+        # poison the fast paths of later collectives on this group. End the
+        # backend coalescing so the group stays usable for error handling.
+        # Only pop the entry if this call created it; a nested manager on the
+        # same group must not discard the outer manager's entry.
+        # Note this fires (rather than discards) any old-style send/recv ops
+        # the backend already queued; there is no backend-level discard.
+        if created:
+            _world.pg_coalesce_state.pop(group, None)
+        if backend_started and device is not None:
+            group._end_coalescing(device)
+        raise
 
     work = None
-    op_list = _world.pg_coalesce_state.pop(group)
-    if op_list:
-        # Collectives supporting "Fast Path" coalescing are captured.
-        # See implementation in corresponding collective APIs.
-        # Currently supported:
-        # - coalesced `all_reduce`
-        # - coalesced `all_gather_single`
-        # - coalesced `reduce_scatter_single`
-        op0 = op_list[0].op
-        if any(op.op is not op0 for op in op_list):
-            raise RuntimeError(
-                "Coalescing manager requires all collectives to be the same type, "
-                f"but got mixed types: {set(op.op.__name__ for op in op_list)}"  # noqa: C401
-            )
-        config = op_list[0].config
-        if any(op.config != config for op in op_list):
-            if device:
-                group._end_coalescing(device)
-            raise RuntimeError(
-                "Coalescing manager requires all collectives to use the same config"
-            )
+    op_list = _world.pg_coalesce_state.pop(group, None)
+    try:
+        if op_list:
+            # Collectives supporting "Fast Path" coalescing are captured.
+            # See implementation in corresponding collective APIs.
+            # Currently supported:
+            # - coalesced `all_reduce`
+            # - coalesced `all_gather_single`
+            # - coalesced `reduce_scatter_single`
+            op0 = op_list[0].op
+            if any(op.op is not op0 for op in op_list):
+                raise RuntimeError(
+                    "Coalescing manager requires all collectives to be the same type, "
+                    f"but got mixed types: {set(op.op.__name__ for op in op_list)}"  # noqa: C401
+                )
+            config = op_list[0].config
+            if any(op.config != config for op in op_list):
+                raise RuntimeError(
+                    "Coalescing manager requires all collectives to use the same config"
+                )
 
-        if op0 is all_reduce:
-            tensors = [op.tensor for op in op_list]
-            all_reduce_opts = AllreduceCoalescedOptions()
-            all_reduce_opts.reduceOp = not_none(op_list[0].redop)
-            all_reduce_opts.asyncOp = async_ops
-            all_reduce_opts.config = config
-            work = group.allreduce_coalesced(tensors, all_reduce_opts)
-        elif op0 is all_gather_single:
-            inputs = []
-            outputs = []
-            for op in op_list:
-                inputs.append(op.tensor)
-                outputs.append(not_none(op.dst_tensor))
-            all_gather_opts = AllgatherOptions()
-            all_gather_opts.asyncOp = async_ops
-            all_gather_opts.config = config
-            work = group.all_gather_single_coalesced(outputs, inputs, all_gather_opts)
-        elif op0 is reduce_scatter_single:
-            inputs = []
-            outputs = []
-            for op in op_list:
-                inputs.append(op.tensor)
-                outputs.append(not_none(op.dst_tensor))
-            reduce_opts = ReduceScatterOptions()
-            reduce_opts.reduceOp = not_none(op_list[0].redop)
-            reduce_opts.asyncOp = async_ops
-            reduce_opts.config = config
-            work = group.reduce_scatter_single_coalesced(outputs, inputs, reduce_opts)
-        else:
-            raise AssertionError(
-                f"Coalescing manager does not support fast-path coalescing of {op0}, "
-                f"yet {op0} is still recorded in op list. This is an internal error of c10d."
-            )
-
-    if device:
-        # Old style of letting each coll inside the context manager to call into C++ counterpart via python binding
-        work = group._end_coalescing(device)
+            if op0 is all_reduce:
+                tensors = [op.tensor for op in op_list]
+                all_reduce_opts = AllreduceCoalescedOptions()
+                all_reduce_opts.reduceOp = not_none(op_list[0].redop)
+                all_reduce_opts.asyncOp = async_ops
+                all_reduce_opts.config = config
+                work = group.allreduce_coalesced(tensors, all_reduce_opts)
+            elif op0 is all_gather_single:
+                inputs = []
+                outputs = []
+                for op in op_list:
+                    inputs.append(op.tensor)
+                    outputs.append(not_none(op.dst_tensor))
+                all_gather_opts = AllgatherOptions()
+                all_gather_opts.asyncOp = async_ops
+                all_gather_opts.config = config
+                work = group.all_gather_single_coalesced(
+                    outputs, inputs, all_gather_opts
+                )
+            elif op0 is reduce_scatter_single:
+                inputs = []
+                outputs = []
+                for op in op_list:
+                    inputs.append(op.tensor)
+                    outputs.append(not_none(op.dst_tensor))
+                reduce_opts = ReduceScatterOptions()
+                reduce_opts.reduceOp = not_none(op_list[0].redop)
+                reduce_opts.asyncOp = async_ops
+                reduce_opts.config = config
+                work = group.reduce_scatter_single_coalesced(
+                    outputs, inputs, reduce_opts
+                )
+            else:
+                raise AssertionError(
+                    f"Coalescing manager does not support fast-path coalescing of {op0}, "
+                    f"yet {op0} is still recorded in op list. This is an internal error of c10d."
+                )
+    finally:
+        if device:
+            # Old style of letting each coll inside the context manager to call into C++ counterpart via python binding
+            work = group._end_coalescing(device)
 
     if async_ops:
         cm.append(work)
@@ -6650,7 +6679,9 @@ def _hash_ranks_to_str(ranks: Sequence[int]) -> str:
     # it diverges across ranks after an earlier asymmetric-membership new_group()
     # (non-member ranks register fewer PGs). _world.group_count is incremented by
     # _process_group_name() on every rank that reaches it (before the member
-    # check), so it stays consistent and monotonic across ranks.
+    # check), so it agrees across ranks that make the same group-creation calls.
+    # Local-synchronization new_group() is made by members only and does not
+    # advance it; see _local_sync_group_name().
     unique_str = "_".join([rank_join, str(_world.group_count)])
     return hashlib.sha1(bytes(unique_str, "utf-8"), usedforsecurity=False).hexdigest()
 
@@ -6684,6 +6715,20 @@ def _process_group_name(ranks: Sequence[int], use_hashed_name: bool) -> GroupNam
     # hashed path consuming counter values is harmless for the non-hashed names.
     _world.group_count += 1
     return pg_name
+
+
+def _local_sync_group_name(ranks: Sequence[int]) -> GroupName:
+    # Only the ranks in `ranks` create this group, so advancing group_count here
+    # would desync it from the other ranks. Every member counts the earlier
+    # groups over `ranks` alike, which tells repeated groups apart. The "local"
+    # field keeps these names apart from the _hash_ranks_to_str() names.
+    key = tuple(ranks)
+    count = _world._local_sync_group_counts.get(key, 0)
+    _world._local_sync_group_counts[key] = count + 1
+    rank_join: str = "_".join(map(str, ranks))
+    unique_str = "_".join([rank_join, "local", str(count)])
+    name = hashlib.sha1(bytes(unique_str, "utf-8"), usedforsecurity=False)
+    return GroupName(name.hexdigest())
 
 
 def _get_backend_from_str(backend: str | None = None) -> str:
@@ -7151,7 +7196,10 @@ def _new_group_with_tag(
         group_world_size = global_world_size
         group_rank = global_rank
 
-    group_name = _process_group_name(ranks, use_hashed_name=use_local_synchronization)
+    if use_local_synchronization:
+        group_name = _local_sync_group_name(ranks)
+    else:
+        group_name = _process_group_name(ranks, use_hashed_name=False)
 
     # If the default PG implements new_group, delegate to it. This allows
     # custom Python PG subclasses to handle subgroup creation in a single

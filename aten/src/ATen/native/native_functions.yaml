@@ -1974,10 +1974,14 @@
   structured_delegate: cumprod.out
   device_check: NoCheck   # TensorIterator
   variants: function, method
+  dispatch:
+    Meta: cumprod_meta
 
 - func: cumprod_(Tensor(a!) self, int dim, *, ScalarType? dtype=None) -> Tensor(a!)
   structured_delegate: cumprod.out
   variants: method
+  dispatch:
+    Meta: cumprod__meta
 
 - func: cumprod.out(Tensor self, int dim, *, ScalarType? dtype=None, Tensor(a!) out) -> Tensor(a!)
   structured: True
@@ -1995,11 +1999,15 @@
   structured_delegate: cumsum.out
   device_check: NoCheck   # TensorIterator
   variants: function, method
+  dispatch:
+    Meta: cumsum_meta
   tags: core
 
 - func: cumsum_(Tensor(a!) self, int dim, *, ScalarType? dtype=None) -> Tensor(a!)
   structured_delegate: cumsum.out
   variants: method
+  dispatch:
+    Meta: cumsum__meta
 
 - func: cumsum.out(Tensor self, int dim, *, ScalarType? dtype=None, Tensor(a!) out) -> Tensor(a!)
   structured: True
@@ -6654,6 +6662,12 @@
     CUDA: _philox_randint_cuda_
   autogen: _philox_randint, _philox_randint.out
 
+- func: _philox_dropout(Tensor self, Tensor key, float p) -> Tensor
+  variants: function
+  dispatch:
+    CPU: _philox_dropout_cpu
+    CUDA: _philox_dropout_cuda
+
 - func: _dirichlet_grad(Tensor x, Tensor alpha, Tensor total) -> Tensor
   dispatch:
     CPU: _dirichlet_grad_cpu
@@ -7146,13 +7160,13 @@
     XPU: _scaled_mm_out_xpu
   tags: needs_exact_strides
 
-- func: _quantize_tensor(Tensor input, *, int[] dim, int scaling_type, ScalarType qdata_dtype, int scaling_algorithm, int swizzle_type, bool scaling_type_use_square_block_size=False) -> Tensor[]
+- func: _quantize_tensor(Tensor input, *, int[] dim, int scaling_type, ScalarType qdata_dtype, int scaling_algorithm, int swizzle_type, bool scaling_type_use_square_block_size=False, Tensor[]? precalculated_scale=None) -> Tensor[]
   variants: function
   dispatch:
     CUDA: _quantize_tensor_cuda
   tags: needs_exact_strides
 
-- func: _quantize_tensor_dual(Tensor input, *, int[] dim, int scaling_type, ScalarType qdata_dtype, int scaling_algorithm, int swizzle_type, bool scaling_type_use_square_block_size=False) -> Tensor[]
+- func: _quantize_tensor_dual(Tensor input, *, int[] dim, int scaling_type, ScalarType qdata_dtype, int scaling_algorithm, int swizzle_type, bool scaling_type_use_square_block_size=False, Tensor[]? precalculated_scale=None, Tensor[]? precalculated_scale_reverse=None) -> Tensor[]
   variants: function
   dispatch:
     CUDA: _quantize_tensor_dual_cuda
@@ -7919,6 +7933,17 @@
   device_check: NoCheck
   device_guard: False
 
+# Converts to a narrower floating-point dtype with an explicit IEEE 754
+# rounding direction; backs Tensor.to(..., round=...).
+- func: _to_dtype_rounded(Tensor self, ScalarType dtype, str round, *, MemoryFormat? memory_format=None) -> Tensor
+  dispatch:
+    CompositeExplicitAutograd: _to_dtype_rounded
+
+# memory_format only affects how the functional variant allocates its output.
+- func: _to_dtype_rounded.out(Tensor self, ScalarType dtype, str round, *, MemoryFormat? memory_format=None, Tensor(a!) out) -> Tensor(a!)
+  dispatch:
+    CPU, CUDA, Meta: _to_dtype_rounded_out
+
 - func: meshgrid(Tensor[] tensors) -> Tensor[]
 
 # TODO: Two weeks after this lands, combine these two overloads,
@@ -8574,7 +8599,7 @@
   structured_inherits: TensorIteratorBase
   variants: function
   dispatch:
-    CPU, CUDA, MPS, XPU: bitwise_xor_out
+    CPU, CUDA, MPS, MTIA, XPU: bitwise_xor_out
   tags: pointwise
 
 - func: bitwise_xor.Scalar_out(Tensor self, Scalar other, *, Tensor(a!) out) -> Tensor(a!)
@@ -14902,6 +14927,12 @@
   dispatch:
     CPU: _test_optional_floatlist
   autogen: _test_optional_floatlist.out
+
+# Note: this function is only for testing.
+- func: _test_optional_tensorlist(Tensor values, Tensor[]? addends=None) -> Tensor
+  python_module: nn
+  dispatch:
+    CPU: _test_optional_tensorlist
 
 # Note: this function is only for testing.
 - func: _test_string_default(Tensor dummy, str a="\"'\\", str b='"\'\\') -> Tensor

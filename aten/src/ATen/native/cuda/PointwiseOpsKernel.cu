@@ -187,9 +187,9 @@ void addcdiv_cuda_kernel(TensorIteratorBase& iter, const Scalar& value) {
   }
 }
 
-// The norms below are 1/numel (2/numel for mse) for the mean reduction, which
-// is subnormal in half above 2^14 elements, so reduced floating types compute
-// in opmath.
+// For the mean reduction the norm is 1/numel (2/numel for mse), which is
+// subnormal in half above 2^14 (2^15) elements and loses precision when rounded
+// to bf16, so reduced floating types compute in opmath and round once.
 void smooth_l1_backward_cuda_kernel(TensorIterator& iter, const Scalar& norm, double beta) {
   AT_DISPATCH_ALL_TYPES_AND2(kHalf, kBFloat16, iter.dtype(), "smooth_l1_backward_cuda", [&iter, &norm, beta] {
       using opmath_t = at::opmath_type<scalar_t>;
