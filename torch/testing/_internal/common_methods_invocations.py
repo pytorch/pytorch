@@ -9283,8 +9283,8 @@ def sample_inputs_ctc_loss(op_info, device, dtype, requires_grad, **kwargs):
 
 
 def error_inputs_ctc_loss(op_info, device, **kwargs):
-    # out-of-range target values are only validated on CPU; on CUDA they
-    # trip a device-side assert instead of raising
+    # out-of-range target values are only validated on CPU; the CUDA kernel
+    # does not check them
     if torch.device(device).type != 'cpu':
         return
     make = partial(make_tensor, device=device, dtype=torch.float32)
@@ -9302,9 +9302,9 @@ def error_inputs_ctc_loss(op_info, device, **kwargs):
                                                         lengths([5, 5]), lengths([4, 4]))),
                      error_regex=r"range \[0, 6\), but got value 7 for batch 1")
     # transposed 2D targets: validation follows the kernel's stride math
-    yield ErrorInput(SampleInput(make((5, 2, 6)), args=(labels([[1, 2], [3, 7], [4, 5]]).t(),
+    yield ErrorInput(SampleInput(make((5, 2, 6)), args=(labels([[1, 2], [3, 4], [7, 5]]).t(),
                                                         lengths([5, 5]), lengths([3, 2]))),
-                     error_regex=r"range \[0, 6\), but got value 7 for batch 1")
+                     error_regex=r"range \[0, 6\), but got value 7 for batch 0")
     # concatenated targets: nonzero per-batch offset
     yield ErrorInput(SampleInput(make((5, 2, 6)), args=(labels([1, 2, 3, 4, 9]), lengths([5, 5]), lengths([3, 2])),
                                  kwargs=dict(reduction="sum")),
