@@ -203,6 +203,7 @@ class TestForeachDevice(TestCase):
             if op.method_variant is not None:
                 wrapped_op(
                     (sample.input, *sample.args),
+                    **sample.kwargs,
                     device=device,
                     expect_fastpath=True,
                     zero_size=True,
@@ -212,6 +213,7 @@ class TestForeachDevice(TestCase):
                 with InplaceForeachVersionBumpCheck(self, sample.input):
                     inplace_op(
                         (sample.input, *sample.args),
+                        **sample.kwargs,
                         device=device,
                         expect_fastpath=True,
                         zero_size=True,
@@ -909,6 +911,17 @@ class TestForeachDevice(TestCase):
             scalar_self_arg=False,
         )
 
+    @dtypes(*floating_types_and(torch.half, torch.bfloat16))
+    def test_foreach_clamp_signed_zero(self, device, dtype):
+        base = torch.tensor([-0.0, 0.0, -1.0, 1.0], device=device, dtype=dtype)
+        for bounds in ((0.0, 0.5), (0.0, None), (None, 0.0)):
+            expected = base.clamp(*bounds)
+            (actual,) = torch.foreach.clamp([base], min=bounds[0], max=bounds[1])
+            self.assertEqual(actual.signbit(), expected.signbit())
+            mut = [base.clone()]
+            torch.foreach.clamp_(mut, min=bounds[0], max=bounds[1])
+            self.assertEqual(mut[0].signbit(), expected.signbit())
+
     # note: Below three tests (postfixed with `_tensors_on_different_devices`)
     # checks whether foreach works with lists of tensors on different devices
     # but tensors of the same index are on the same device, e.g., ['cuda', 'cpu'].
@@ -1353,17 +1366,17 @@ class TestForeachDevice(TestCase):
         )
         sample.input[0].requires_grad_(True)
         with self.assertRaisesRegex(RuntimeError, "a leaf Variable that requires grad"):
-            inplace_op(sample.input, *sample.args)
+            inplace_op(sample.input, *sample.args, **sample.kwargs)
         sample.input[1].requires_grad_(True)
         with self.assertRaisesRegex(RuntimeError, "a leaf Variable that requires grad"):
-            inplace_op(sample.input, *sample.args)
+            inplace_op(sample.input, *sample.args, **sample.kwargs)
 
         _tensors = [
             t.detach().clone().requires_grad_(i == 0)
             for i, t in enumerate(sample.input)
         ]
         tensors = [t.clone() for t in _tensors]
-        inplace_op(tensors, *sample.args)
+        inplace_op(tensors, *sample.args, **sample.kwargs)
         self.assertIsNotNone(tensors[0].grad_fn)
         self.assertIsNone(tensors[1].grad_fn)
 
@@ -1679,6 +1692,69 @@ class TestForeachDevice(TestCase):
             atol=0,
             rtol=0,
         )
+
+    @skipXPU
+    @dtypes(*floating_types())
+    def test_addcmul_neg_one_fma_parity(self, device, dtype):
+        # value=-1 should use fma(-tensor1, tensor2, input), just as
+        # value=1 uses fma(tensor1, tensor2, input), rather than rounding
+        # tensor1 * tensor2 first.
+        inputs = [make_tensor((8192,), dtype=dtype, device=device)]
+        tensor1s = [make_tensor((8192,), dtype=dtype, device=device)]
+        tensor2s = [make_tensor((8192,), dtype=dtype, device=device)]
+        expected = [
+            torch.addcmul(inp, -t1, t2, value=1.0)
+            for inp, t1, t2 in zip(inputs, tensor1s, tensor2s)
+        ]
+
+        self.assertEqual(
+            [
+                torch.addcmul(inp, t1, t2, value=-1.0)
+                for inp, t1, t2 in zip(inputs, tensor1s, tensor2s)
+            ],
+            expected,
+            atol=0,
+            rtol=0,
+        )
+        self.assertEqual(
+            torch.foreach.addcmul(inputs, tensor1s, tensor2s, value=-1.0),
+            expected,
+            atol=0,
+            rtol=0,
+        )
+
+    @onlyAccelerator
+    @skipXPU
+    @dtypes(*floating_types_and(torch.half, torch.bfloat16))
+    def test_addcmul_cpu_cuda_parity(self, device, dtype):
+        # CPU and CUDA should round addcmul the same way for every value,
+        # not just for the single-FMA cases.
+        inputs = make_tensor((8192,), dtype=dtype, device="cpu")
+        tensor1 = make_tensor((8192,), dtype=dtype, device="cpu")
+        tensor2 = make_tensor((8192,), dtype=dtype, device="cpu")
+        # Transpose only one operand so TensorIterator cannot coalesce all
+        # three into a contiguous loop and must exercise the CPU scalar lambda.
+        cases = [
+            (inputs, tensor1, tensor2),
+            (
+                inputs.reshape(128, 64),
+                tensor1.reshape(64, 128).t(),
+                tensor2.reshape(128, 64),
+            ),
+        ]
+        for inputs, tensor1, tensor2 in cases:
+            for value in (1.0, -1.0, 2.5, 0.37):
+                self.assertEqual(
+                    torch.addcmul(inputs, tensor1, tensor2, value=value),
+                    torch.addcmul(
+                        inputs.to(device),
+                        tensor1.to(device),
+                        tensor2.to(device),
+                        value=value,
+                    ).cpu(),
+                    atol=0,
+                    rtol=0,
+                )
 
     @onlyAccelerator
     def test_0dim_tensor_overload_exception(self, device):
@@ -2005,11 +2081,11 @@ class TestForeachDevice(TestCase):
                 # Call `clone` to avoid inplace modifications likewise
                 # `torch.testing._internal.common_utils.TestGradients._get_safe_inplace`
                 def inplace_func(*tensorlist):
-                    kwargs = (
-                        {"alpha": sample.kwargs["alpha"]}
-                        if "alpha" in sample.kwargs
-                        else {}
-                    )
+                    kwargs = {
+                        k: v
+                        for k, v in sample.kwargs.items()
+                        if k in ("alpha", "min", "max")
+                    }
                     op.inplace_variant(
                         tuple(t.clone() for t in tensorlist), *sample.args, **kwargs
                     )
@@ -2019,11 +2095,11 @@ class TestForeachDevice(TestCase):
             else:
 
                 def outplace_func(*tensorlist):
-                    kwargs = (
-                        {"alpha": sample.kwargs["alpha"]}
-                        if "alpha" in sample.kwargs
-                        else {}
-                    )
+                    kwargs = {
+                        k: v
+                        for k, v in sample.kwargs.items()
+                        if k in ("alpha", "min", "max")
+                    }
                     return op.method_variant(tensorlist, *sample.args, **kwargs)
 
                 func = outplace_func
@@ -2065,11 +2141,11 @@ class TestForeachDevice(TestCase):
 
                 _inputs = [t.detach().clone().requires_grad_() for t in sample.input]
                 inputs = [t.clone() for t in _inputs]
-                kwargs = (
-                    {"alpha": sample.kwargs["alpha"]}
-                    if "alpha" in sample.kwargs
-                    else {}
-                )
+                kwargs = {
+                    k: v
+                    for k, v in sample.kwargs.items()
+                    if k in ("alpha", "min", "max")
+                }
                 op.inplace_variant(inputs, *sample.args, **kwargs)
 
                 self.assertEqual(len({t.grad_fn for t in inputs}), len(inputs))
@@ -2586,6 +2662,10 @@ class TestForeachPublicAPI(TestCase):
                 r"pow\(\) got some positional-only arguments passed as keyword arguments: 'input, exponent'",
             ):
                 torch.foreach.pow(input=inputs, exponent=2)
+            with self.assertRaisesRegex(TypeError, "positional argument"):
+                torch.foreach.clamp(inputs, -0.5, 1.0)
+            with self.assertRaisesRegex(TypeError, "positional argument"):
+                torch.foreach.clamp_(inputs, -0.5, 1.0)
 
         self.assertEqual(seen, [])
 
