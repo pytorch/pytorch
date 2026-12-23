@@ -602,5 +602,31 @@ def test_transform_sign(transform: Transform):
         raise AssertionError("Transform sign test failed")
 
 
+
+@pytest.mark.parametrize(
+    "scale_shape,x_shape,event_dim",
+    [
+        ((), (3,), 1),
+        ((), (2, 3), 1),
+        ((), (2, 3), 2),
+        ((1,), (2, 3), 1),
+        ((3,), (2, 3), 2),
+        ((2, 1), (2, 3), 1),
+    ],
+)
+def test_affine_log_abs_det_jacobian_broadcast_scale(scale_shape, x_shape, event_dim):
+    scale = torch.full(scale_shape, 2.0)
+    x = torch.randn(x_shape)
+    transform = AffineTransform(loc=0.0, scale=scale, event_dim=event_dim)
+    expanded = AffineTransform(
+        loc=0.0, scale=scale.expand(x_shape).clone(), event_dim=event_dim
+    )
+    y = transform(x)
+    actual = transform.log_abs_det_jacobian(x, y)
+    expected = expanded.log_abs_det_jacobian(x, y)
+    assert actual.shape == expected.shape
+    assert torch.allclose(actual, expected)
+
+
 if __name__ == "__main__":
     run_tests()
