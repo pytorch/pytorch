@@ -1376,6 +1376,56 @@ except RuntimeError as e:
 class TestRocmDlinkArgs(common.TestCase):
     hw_classification = HardwareClassification.GENERIC
 
+    def test_hip_compile_rule_records_header_dependencies(self):
+        def write_ninja(cuda_cflags, env=None):
+            with tempfile.TemporaryDirectory() as root:
+                path = os.path.join(root, "build.ninja")
+                with (
+                    mock.patch.object(torch.utils.cpp_extension, "IS_HIP_EXTENSION", True),
+                    mock.patch.object(torch.utils.cpp_extension, "IS_WINDOWS", False),
+                    mock.patch.object(
+                        torch.utils.cpp_extension, "get_cxx_compiler", return_value="g++"
+                    ),
+                    mock.patch.object(
+                        torch.utils.cpp_extension, "_get_hipcc_path", return_value="hipcc"
+                    ),
+                    mock.patch.dict(os.environ, env or {}),
+                ):
+                    torch.utils.cpp_extension._write_ninja_file(
+                        path,
+                        [],
+                        [],
+                        cuda_cflags,
+                        [],
+                        [],
+                        [],
+                        [],
+                        [],
+                        [os.path.join(root, "kernel.hip")],
+                        [os.path.join(root, "kernel.o")],
+                        [],
+                        None,
+                        True,
+                        False,
+                    )
+                with open(path) as build_file:
+                    return build_file.read()
+
+        content = write_ninja([])
+        self.assertIn("  depfile = $out.d\n  deps = gcc\n", content)
+        self.assertIn(
+            "command = $nvcc -MD -MF $out.d $cuda_cflags -c $in -o $out $cuda_post_cflags",
+            content,
+        )
+        # A caller-supplied dependency flag must not be duplicated or redirected.
+        content = write_ninja(["-MF", "custom.d"])
+        self.assertNotIn("depfile = $out.d", content)
+        # The existing opt-out still disables dependency generation.
+        content = write_ninja(
+            [], {"TORCH_EXTENSION_SKIP_NVCC_GEN_DEPENDENCIES": "1"}
+        )
+        self.assertNotIn("depfile = $out.d", content)
+
     def test_dlink_link_flags(self):
         device_opts = ["-O2", "-Xarch_device", "-O0", "--offload-compress"]
         device_opts += ["--offload-arch=gfx942"]
