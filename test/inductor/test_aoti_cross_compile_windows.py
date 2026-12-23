@@ -14,7 +14,9 @@ import torch._inductor.config
 from torch._environment import is_fbcode
 from torch._inductor.cpp_builder import _ensure_mingw_cudart_import_lib
 from torch._inductor.test_case import TestCase
-from torch.testing._internal.inductor_utils import GPU_TYPE, HAS_GPU, requires_gpu
+from torch.testing._internal.common_device_type import instantiate_device_type_tests
+from torch.testing._internal.common_utils import HardwareClassification
+from torch.testing._internal.inductor_utils import HAS_TRITON, requires_triton
 
 
 @dataclass
@@ -34,7 +36,7 @@ class WindowsCrossCompilationTestFramework:
     """
     Framework for testing cross-compilation from Linux to Windows.
 
-    Provides reusable logic for creating compile and load test methods.
+    Provides reusable logic for calling compile and load test methods.
     """
 
     _base_path: Path | None = None
@@ -72,165 +74,98 @@ class WindowsCrossCompilationTestFramework:
         return str(cls._win_torch_libs_path)
 
     @classmethod
-    def create_compile_test(cls, config: ModelTestConfig):
-        """Create a compile test method for a model configuration."""
+    def call_compile_test(cls, obj: TestCase, device: str, config: ModelTestConfig):
+        """Call a compile test method for a model configuration."""
 
-        def compile_test(self):
-            if platform.system() == "Windows":
-                raise unittest.SkipTest(
-                    "This test should run on Linux for cross-compilation"
-                )
+        if "cuda" in device:
+            obj.assertTrue("WINDOWS_CUDA_HOME" in os.environ)
 
-            if is_fbcode():
-                raise unittest.SkipTest("requires x86_64-w64-mingw32-gcc")
+        with torch.no_grad():
+            # Windows cross-compilation is only used for GPU.
+            # AOTI for CPU should be able to work as native compilation on Windows.
+            model = config.model_class().to(device=device)
+            example_inputs = config.example_inputs
 
-            self.assertTrue("WINDOWS_CUDA_HOME" in os.environ)
+            # Inputs should already be on gpu but ensure they are
+            example_inputs = tuple(inp.to(device) for inp in example_inputs)
 
-            with torch.no_grad():
-                # Windows cross-compilation is only used for GPU.
-                # AOTI for CPU should be able to work as native compilation on Windows.
-                device = GPU_TYPE
-                model = config.model_class().to(device=device)
-                example_inputs = config.example_inputs
+            # Export the model
+            exported = torch.export.export(
+                model, example_inputs, dynamic_shapes=config.dynamic_shapes
+            )
 
-                # Inputs should already be on GPU_TYPE but ensure they are
-                example_inputs = tuple(inp.to(device) for inp in example_inputs)
+            # Prepare inductor configs
+            inductor_configs = {
+                "aot_inductor.cross_target_platform": "windows",
+                "aot_inductor.precompile_headers": False,
+                "aot_inductor.package_constants_on_disk_format": "binary_blob",
+                "aot_inductor.package_constants_in_so": False,
+                "aot_inductor.aoti_shim_library_path": cls.get_win_torch_libs_path(),
+            }
+            if config.inductor_configs:
+                inductor_configs.update(config.inductor_configs)
 
-                # Export the model
-                exported = torch.export.export(
-                    model, example_inputs, dynamic_shapes=config.dynamic_shapes
-                )
+            # Compile and package directly to the expected location
+            package_path = cls.get_package_path(config.name)
+            torch._inductor.aoti_compile_and_package(
+                exported,
+                package_path=package_path,
+                inductor_configs=inductor_configs,
+            )
 
-                # Prepare inductor configs
-                inductor_configs = {
-                    "aot_inductor.cross_target_platform": "windows",
-                    "aot_inductor.precompile_headers": False,
-                    "aot_inductor.package_constants_on_disk_format": "binary_blob",
-                    "aot_inductor.package_constants_in_so": False,
-                    "aot_inductor.aoti_shim_library_path": cls.get_win_torch_libs_path(),
-                }
-                if config.inductor_configs:
-                    inductor_configs.update(config.inductor_configs)
-
-                # Compile and package directly to the expected location
-                package_path = cls.get_package_path(config.name)
-                torch._inductor.aoti_compile_and_package(
-                    exported,
-                    package_path=package_path,
-                    inductor_configs=inductor_configs,
-                )
-
-                self.assertTrue(
-                    os.path.exists(package_path),
-                    lambda msg: f"{msg}\nPackage file should exist at {package_path}",
-                )
-
-        return compile_test
+            obj.assertTrue(
+                os.path.exists(package_path),
+                lambda msg: f"{msg}\nPackage file should exist at {package_path}",
+            )
 
     @classmethod
-    def create_load_test(cls, config: ModelTestConfig):
-        """Create a load test method for a model configuration."""
+    def call_load_test(cls, device: str, config: ModelTestConfig):
+        """Call a load test method for a model configuration."""
 
-        def load_test(self):
-            if platform.system() != "Windows":
-                raise unittest.SkipTest("This test should run on Windows")
+        package_path = cls.get_package_path(config.name)
+        if not os.path.exists(package_path):
+            raise unittest.SkipTest(
+                f"Package file not found at {package_path}. "
+                f"Run test_{config.name}_compile first."
+            )
 
-            if is_fbcode():
-                raise unittest.SkipTest("requires x86_64-w64-mingw32-gcc")
+        with torch.no_grad():
+            # Windows cross-compilation is only used for GPU.
+            # AOTI for CPU should be able to work as native compilation on Windows.
 
-            if not HAS_GPU:
-                raise unittest.SkipTest("Test requires GPU")
+            # Create original model for comparison
+            original_model = config.model_class().to(device=device)
+            example_inputs = config.example_inputs
 
-            package_path = cls.get_package_path(config.name)
-            if not os.path.exists(package_path):
-                raise unittest.SkipTest(
-                    f"Package file not found at {package_path}. "
-                    f"Run test_{config.name}_compile first."
-                )
+            # Inputs should already be on gpu but ensure they are
+            example_inputs = tuple(inp.to(device) for inp in example_inputs)
 
-            with torch.no_grad():
-                # Windows cross-compilation is only used for GPU.
-                # AOTI for CPU should be able to work as native compilation on Windows.
-                device = GPU_TYPE
+            # Load the compiled package
+            loaded_model = torch._inductor.aoti_load_package(package_path)
 
-                # Create original model for comparison
-                original_model = config.model_class().to(device=device)
-                example_inputs = config.example_inputs
+            # Test with the same inputs
+            original_output = original_model(*example_inputs)
+            loaded_output = loaded_model(*example_inputs)
 
-                # Inputs should already be on GPU_TYPE but ensure they are
-                example_inputs = tuple(inp.to(device) for inp in example_inputs)
-
-                # Load the compiled package
-                loaded_model = torch._inductor.aoti_load_package(package_path)
-
-                # Test with the same inputs
-                original_output = original_model(*example_inputs)
-                loaded_output = loaded_model(*example_inputs)
-
-                # Compare outputs
-                torch.testing.assert_close(
-                    original_output, loaded_output, rtol=config.rtol, atol=config.atol
-                )
-
-        return load_test
+            # Compare outputs
+            torch.testing.assert_close(
+                original_output, loaded_output, rtol=config.rtol, atol=config.atol
+            )
 
 
-def auto_generate_tests(test_class):
-    """
-    Class decorator to automatically generate compile/load test methods
-    from _define_* methods that return ModelTestConfig.
-    """
-    # Find all _define_* methods that return ModelTestConfig
-    define_methods = {}
-    for name in dir(test_class):
-        if name.startswith("_define_") and callable(getattr(test_class, name)):
-            method = getattr(test_class, name)
-            # Try to call the method to see if it returns ModelTestConfig
-            try:
-                # Create a temporary instance to call the method
-                temp_instance = test_class.__new__(test_class)
-                result = method(temp_instance)
-                if isinstance(result, ModelTestConfig):
-                    define_methods[name] = result
-            except Exception:
-                # If method fails, skip it
-                pass
-
-    # Generate compile/load methods for each discovered definition
-    for define_name, config in define_methods.items():
-        model_name = define_name[8:]  # Remove '_define_' prefix
-
-        # Create compile test method
-        compile_method_name = f"test_{model_name}_compile"
-        compile_method = WindowsCrossCompilationTestFramework.create_compile_test(
-            config
-        )
-        compile_method.__name__ = compile_method_name
-        compile_method.__doc__ = f"Step 1: Cross-compile {model_name} model on Linux"
-        compile_method = requires_gpu()(compile_method)
-        setattr(test_class, compile_method_name, compile_method)
-
-        # Create load test method
-        load_method_name = f"test_{model_name}_load"
-        load_method = WindowsCrossCompilationTestFramework.create_load_test(config)
-        load_method.__name__ = load_method_name
-        load_method.__doc__ = f"Step 2: Load and test {model_name} model on Windows"
-        load_method = requires_gpu()(load_method)
-        setattr(test_class, load_method_name, load_method)
-
-    return test_class
-
-
-@auto_generate_tests
+@unittest.skipIf(is_fbcode(), "requires x86_64-w64-mingw32-gcc")
+@requires_triton()
 class TestAOTInductorWindowsCrossCompilation(TestCase):
     """
     Test class for AOT Inductor Windows cross-compilation.
 
-    Define test methods that return ModelTestConfig, and the decorator
-    will auto-generate compile/load test methods.
+    Define test methods that return ModelTestConfig, and the test object
+    will call compile/load test methods.
     """
 
-    def _define_simple(self):
+    hw_classification = HardwareClassification.ACCELERATOR
+
+    def _define_simple(self, device):
         """Define the Simple model and its test configuration."""
 
         class Simple(torch.nn.Module):
@@ -251,11 +186,11 @@ class TestAOTInductorWindowsCrossCompilation(TestCase):
         return ModelTestConfig(
             name="simple",
             model_class=Simple,
-            example_inputs=(torch.randn(8, 10, device=GPU_TYPE),),
+            example_inputs=(torch.randn(8, 10, device=device),),
             dynamic_shapes={"x": {0: torch.export.Dim("batch", min=1, max=1024)}},
         )
 
-    def _define_simple_cnn(self):
+    def _define_simple_cnn(self, device):
         """Define the SimpleCNN model and its test configuration."""
 
         class SimpleCNN(torch.nn.Module):
@@ -277,13 +212,13 @@ class TestAOTInductorWindowsCrossCompilation(TestCase):
         return ModelTestConfig(
             name="simple_cnn",
             model_class=SimpleCNN,
-            example_inputs=(torch.randn(2, 3, 32, 32, device=GPU_TYPE),),
+            example_inputs=(torch.randn(2, 3, 32, 32, device=device),),
             dynamic_shapes={"x": {0: torch.export.Dim("batch", min=1, max=16)}},
             rtol=1e-3,
             atol=1e-3,
         )
 
-    def _define_transformer(self):
+    def _define_transformer(self, device):
         """Define the SimpleTransformer model and its test configuration."""
 
         class SimpleTransformer(torch.nn.Module):
@@ -314,15 +249,71 @@ class TestAOTInductorWindowsCrossCompilation(TestCase):
         return ModelTestConfig(
             name="transformer",
             model_class=SimpleTransformer,
-            example_inputs=(torch.randn(4, 16, 128, device=GPU_TYPE),),
+            example_inputs=(torch.randn(4, 16, 128, device=device),),
             dynamic_shapes={"x": {0: torch.export.Dim("batch", min=1, max=32)}},
             rtol=1e-3,
             atol=1e-3,
         )
 
+    @unittest.skipIf(
+        platform.system() == "Windows",
+        "This test should run on Linux for cross-compilation",
+    )
+    def test_simple_compile(self, device):
+        WindowsCrossCompilationTestFramework.call_compile_test(
+            self, device, self._define_simple(device)
+        )
+
+    @unittest.skipIf(
+        platform.system() != "Windows",
+        "This test should run on Windows",
+    )
+    def test_simple_load(self, device):
+        WindowsCrossCompilationTestFramework.call_load_test(
+            device, self._define_simple(device)
+        )
+
+    @unittest.skipIf(
+        platform.system() == "Windows",
+        "This test should run on Linux for cross-compilation",
+    )
+    def test_simple_cnn_compile(self, device):
+        WindowsCrossCompilationTestFramework.call_compile_test(
+            self, device, self._define_simple_cnn(device)
+        )
+
+    @unittest.skipIf(
+        platform.system() != "Windows",
+        "This test should run on Windows",
+    )
+    def test_simple_cnn_load(self, device):
+        WindowsCrossCompilationTestFramework.call_load_test(
+            device, self._define_simple_cnn(device)
+        )
+
+    @unittest.skipIf(
+        platform.system() == "Windows",
+        "This test should run on Linux for cross-compilation",
+    )
+    def test_transformer_compile(self, device):
+        WindowsCrossCompilationTestFramework.call_compile_test(
+            self, device, self._define_transformer(device)
+        )
+
+    @unittest.skipIf(
+        platform.system() != "Windows",
+        "This test should run on Windows",
+    )
+    def test_transformer_load(self, device):
+        WindowsCrossCompilationTestFramework.call_load_test(
+            device, self._define_transformer(device)
+        )
+
 
 class TestEnsureMingwCudartImportLib(TestCase):
     """Unit tests for _ensure_mingw_cudart_import_lib."""
+
+    hw_classification = HardwareClassification.CUDA
 
     def setUp(self):
         super().setUp()
@@ -452,6 +443,10 @@ class TestEnsureMingwCudartImportLib(TestCase):
         self.assertIn(dll_path, gendef_cmd)
 
 
+instantiate_device_type_tests(
+    TestAOTInductorWindowsCrossCompilation, globals(), allow_xpu=True, except_for="cpu"
+)
+
 if __name__ == "__main__":
     import sys
 
@@ -508,5 +503,5 @@ if __name__ == "__main__":
     # Update sys.argv to remove our custom arguments
     sys.argv = filtered_argv
 
-    if HAS_GPU:
+    if HAS_TRITON:
         run_tests(needs="filelock")

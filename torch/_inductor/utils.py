@@ -3970,7 +3970,7 @@ def run_and_get_kernels(
 
     def load(key: str, *load_args: Any, **load_kwargs: Any) -> Any:
         if kernel_sources := load_kwargs.get("kernel_sources"):
-            module_level[key] = [src.strip() for _, src in kernel_sources.values()]
+            module_level[key] = [entry[1].strip() for entry in kernel_sources.values()]
         return orig_load(key, *load_args, **load_kwargs)
 
     with mock.patch.object(PyCodeCache, "load_by_key_path", load):
