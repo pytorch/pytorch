@@ -615,6 +615,23 @@ class HuggingfaceRunner(BenchmarkRunner):
             "decode_length": decode.shape[1] if decode is not None else 0,
         }
 
+    def _request_lengths(self, benchmark_cls):
+        return (
+            self.args.prompt_length or benchmark_cls.INPUT_LENGTH,
+            self.args.decode_length or benchmark_cls.DECODE_LENGTH,
+        )
+
+    def get_requested_metadata(self, model_name):
+        mode = self.args.hf_inference_mode
+        if mode == "generate":
+            return {}
+        prompt, decode = self._request_lengths(HF_LLM_MODELS[model_name])
+        return {
+            "phase": mode,
+            "prompt_length": prompt,
+            "decode_length": decode if mode == "decode" else 0,
+        }
+
     def deepcopy_model(self, model):
         if self.args.tp_size == 1:
             return super().deepcopy_model(model)
@@ -666,8 +683,7 @@ class HuggingfaceRunner(BenchmarkRunner):
             benchmark_cls = HF_LLM_MODELS[model_name]
             mode = self.args.hf_inference_mode
             if mode != "generate":
-                prompt_length = self.args.prompt_length or benchmark_cls.INPUT_LENGTH
-                decode_length = self.args.decode_length or benchmark_cls.DECODE_LENGTH
+                prompt_length, decode_length = self._request_lengths(benchmark_cls)
                 if self.args.prompt_length is not None:
                     config = self._download_config(model_name).get_text_config(
                         decoder=True

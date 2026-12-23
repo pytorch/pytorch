@@ -10,6 +10,7 @@ import itertools
 import json
 import os
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -1211,6 +1212,41 @@ class TestHuggingFaceTensorParallelOptions(HuggingFaceLLMPhaseTestCase):
         with self.assertRaisesRegex(ValueError, message):
             runner.validate_args(self._tp_args(extra))
 
+    @parametrize(
+        "flag", ("multiprocess", "warm-start-latency", "compare-backed-unbacked")
+    )
+    def test_main_rejects_other_launch_modes(self, flag):
+        runner = self.huggingface.HuggingfaceRunner()
+        args = [
+            "--performance",
+            "--inference",
+            "--backend=eager",
+            "-dcpu",
+            "--tp-size=2",
+            "--float32",
+            "--disable-cudagraphs",
+            "--hf-inference-mode=decode",
+            "--only=Qwen/Qwen3-0.6B",
+            f"--{flag}",
+        ]
+        launched = AssertionError("launched before validation")
+        with contextlib.ExitStack() as stack:
+            stack.enter_context(
+                mock.patch.object(common, "is_torchrun_worker", return_value=False)
+            )
+            for target, name in (
+                (common, "process_entry"),
+                (common, "run_tp_worker_group"),
+                (common, "_run_compare_backed_unbacked"),
+                (common.mp, "spawn"),
+                (subprocess, "check_call"),
+            ):
+                stack.enter_context(
+                    mock.patch.object(target, name, side_effect=launched)
+                )
+            with self.assertRaisesRegex(ValueError, f"does not support --{flag}"):
+                common.main(runner, args=args)
+
     def test_tp_requires_prefill_or_decode(self):
         runner = self.huggingface.HuggingfaceRunner()
         with self.assertRaisesRegex(ValueError, "requires --hf-inference-mode"):
@@ -1331,6 +1367,150 @@ class TestHuggingFaceTensorParallelOptions(HuggingFaceLLMPhaseTestCase):
         ):
             llm.load_tensor_parallel_model("Qwen/Qwen3.5-0.8B", torch.bfloat16, 4)
         load.assert_not_called()
+
+    @parametrize("mode", ("prefill", "decode"))
+    def test_driver_uses_per_model_defaults(self, mode):
+        runner = self.huggingface.HuggingfaceRunner()
+        runner.args = self._tp_args(mode=mode)
+        benchmark = types.SimpleNamespace(INPUT_LENGTH=5, DECODE_LENGTH=7)
+        with mock.patch.dict(self.huggingface.HF_LLM_MODELS, {"tiny": benchmark}):
+            metadata = runner.get_requested_metadata("tiny")
+        self.assertEqual(metadata["prompt_length"], 5)
+        self.assertEqual(metadata["decode_length"], 7 if mode == "decode" else 0)
+
+    @parametrize(
+        "tp_size, accuracy, filename",
+        [
+            (1, True, "inductor_prefill.csv"),
+            (1, False, "inductor_prefill.csv"),
+            (2, True, "accuracy_inductor_prefill_tp2.csv"),
+            (2, False, "inductor_prefill_tp2.csv"),
+        ],
+    )
+    def test_inductor_phase_report_names(self, tp_size, accuracy, filename):
+        runner = self.huggingface.HuggingfaceRunner()
+        args = common.parse_args(
+            [
+                "--accuracy" if accuracy else "--performance",
+                "--inductor",
+                "--inference",
+                "--float32",
+                "--disable-cudagraphs",
+                "--hf-inference-mode=prefill",
+                f"--tp-size={tp_size}",
+                "-dcuda",
+            ]
+        )
+        with (
+            tempfile.TemporaryDirectory() as tmp,
+            torch._dynamo.config.patch(base_dir=tmp),
+            torch._inductor.config.patch(fallback_random=True),
+            mock.patch.dict(vars(common)),
+            mock.patch.object(torch.cuda, "device_count", return_value=2),
+            mock.patch.object(common, "setup_determinism"),
+            mock.patch.object(runner, "iter_model_names", return_value=[]),
+            mock.patch.object(common, "print_summary"),
+        ):
+            runner.validate_args(args)
+            common.run(runner, args)
+            self.assertEqual(Path(common.output_filename), Path(tmp) / filename)
+
+    @parametrize("accuracy", (False, True))
+    @parametrize("disable_output", (False, True))
+    def test_driver_launches_one_worker_group_per_model(self, accuracy, disable_output):
+        runner = self.huggingface.HuggingfaceRunner()
+        names = {"Qwen/Qwen3-0.6B": 8, "Qwen/Qwen3.5-0.8B": 8}
+        args = self._tp_args("--prompt-length=7", "--no-skip")
+        args.disable_output = disable_output
+        if accuracy:
+            args.performance, args.accuracy = False, True
+        runner.validate_args(args)
+        torchrun_env = ("RANK", "LOCAL_RANK", "WORLD_SIZE", "TORCHELASTIC_RUN_ID")
+        env = {
+            key: value for key, value in os.environ.items() if key not in torchrun_env
+        }
+        calls = 0
+
+        def launch_worker(cmd, *unused):
+            nonlocal calls
+            calls += 1
+            if calls == 1:
+                raise subprocess.TimeoutExpired("torchrun", 1)
+            name = cmd[-1].removeprefix("--only=")
+            headers, fields = common.tensor_parallel_identity(args)
+            if accuracy:
+                headers += ["accuracy"]
+                fields += ["pass"]
+            else:
+                headers += ["speedup", "abs_latency"]
+                fields += [1.0, 1.0]
+            common.write_outputs(
+                common.output_filename,
+                ["dev", "name", "batch_size", *headers],
+                ["cpu", name, 1, *fields],
+            )
+
+        with (
+            tempfile.TemporaryDirectory() as tmp,
+            torch._dynamo.config.patch(base_dir=tmp),
+            # Accuracy runs set fallback_random globally.
+            torch._inductor.config.patch(fallback_random=True),
+            mock.patch.dict(vars(common)),
+            mock.patch.dict(os.environ, env, clear=True),
+            mock.patch.dict(
+                self.huggingface.BATCH_SIZE_KNOWN_MODELS, names, clear=True
+            ),
+            mock.patch.object(
+                common, "run_tp_worker_group", side_effect=launch_worker
+            ) as launch,
+            mock.patch.object(
+                self.huggingface.AutoConfig,
+                "from_pretrained",
+                return_value=_tiny_causal_lm("Qwen3").config,
+            ),
+            mock.patch.object(subprocess, "check_call") as check_call,
+            mock.patch.object(common, "setup_determinism"),
+        ):
+            args.output = os.path.join(tmp, "results.csv")
+            reports = common.tensor_parallel_output_files(args.output, args.performance)
+            for path in reports:
+                path.write_text("stale results\n")
+            with (
+                mock.patch.object(common, "print_summary") as summary,
+                self.assertRaises(SystemExit) as raised,
+            ):
+                common.run(runner, args)
+            self.assertEqual(raised.exception.code, 1)
+            if disable_output:
+                self.assertEqual(launch.call_count, 2)
+                summary.assert_not_called()
+                for path in reports:
+                    self.assertEqual(path.read_text(), "stale results\n")
+                return
+            with open(args.output) as f:
+                rows = list(csv.DictReader(f))
+            with open(os.path.join(tmp, "results.json")) as f:
+                records = [json.loads(line) for line in f]
+            self.assertEqual(
+                {record["model"]["name"] for record in records}, set(names)
+            )
+        check_call.assert_not_called()
+        launched = [call.args[0][-1] for call in launch.call_args_list]
+        self.assertEqual(launched, [f"--only={name}" for name in sorted(names)])
+        for call in launch.call_args_list:
+            self.assertEqual(call.args[1], 2)
+        row, success = rows
+        self.assertEqual(row["name"], "Qwen/Qwen3-0.6B")
+        self.assertEqual(success["name"], "Qwen/Qwen3.5-0.8B")
+        self.assertEqual([row["phase"], row["tp_size"]], ["decode", "2"])
+        self.assertEqual([row["prompt_length"], row["decode_length"]], ["7", "128"])
+        self.assertEqual(row["batch_size"], "0")
+        if accuracy:
+            self.assertEqual(row["accuracy"], "timeout")
+            self.assertEqual(success["accuracy"], "pass")
+        else:
+            self.assertEqual(float(row["speedup"]), 0)
+            self.assertEqual(float(success["speedup"]), 1)
 
 
 def _cache_tensors(model):
@@ -1992,6 +2172,219 @@ class TestHuggingFaceTensorParallel(TensorParallelTestCase):
 
 @skipIfTorchDynamo("checks benchmark result files")
 class TestTensorParallelResults(TestCase):
+    @parametrize("performance", (True, False))
+    def test_reject_non_csv_tp_output(self, performance):
+        with self.assertRaisesRegex(ValueError, "expected a .csv"):
+            common.tensor_parallel_output_files("results.json", performance)
+
+    def test_interrupt_during_worker_startup(self):
+        for sig in (signal.SIGINT, signal.SIGTERM):
+            self.addCleanup(signal.signal, sig, signal.signal(sig, signal.SIG_DFL))
+        previous = {
+            sig: signal.getsignal(sig) for sig in (signal.SIGINT, signal.SIGTERM)
+        }
+        proc = mock.Mock()
+
+        def start(*args, **kwargs):
+            self.assertTrue(kwargs["start_new_session"])
+            self.assertEqual(kwargs["env"], {"RANK": "1"})
+            handler = signal.getsignal(signal.SIGTERM)
+            self.assertTrue(callable(handler))
+            self.assertIsNot(handler, previous[signal.SIGTERM])
+            handler(signal.SIGTERM, None)
+            return proc
+
+        def wait(timeout=None):
+            if timeout is not None:
+                # A second interrupt must not prevent escalation or reaping.
+                handler = signal.getsignal(signal.SIGINT)
+                self.assertTrue(callable(handler))
+                self.assertIsNot(handler, previous[signal.SIGINT])
+                handler(signal.SIGINT, None)
+                raise subprocess.TimeoutExpired("torchrun", timeout)
+
+        proc.wait.side_effect = wait
+        with (
+            mock.patch.object(subprocess, "Popen", side_effect=start),
+            self.assertRaises(SystemExit) as caught,
+        ):
+            common.run_tp_worker_group(
+                ["test.py"], 2, 5, {"PET_REDIRECTS": "3", "RANK": "1"}
+            )
+        self.assertEqual(caught.exception.code, 128 + signal.SIGTERM)
+        proc.terminate.assert_called_once_with()
+        proc.kill.assert_called_once_with()
+        proc.wait.assert_has_calls([mock.call(timeout=95), mock.call()])
+        for sig, handler in previous.items():
+            self.assertIs(signal.getsignal(sig), handler)
+
+    def test_interrupt_during_timeout_cleanup(self):
+        previous = signal.signal(signal.SIGTERM, signal.SIG_DFL)
+        self.addCleanup(signal.signal, signal.SIGTERM, previous)
+        proc = mock.Mock()
+
+        def wait(timeout):
+            if timeout == 5:
+                raise subprocess.TimeoutExpired("torchrun", timeout)
+            handler = signal.getsignal(signal.SIGTERM)
+            self.assertTrue(callable(handler))
+            handler(signal.SIGTERM, None)
+            return -signal.SIGTERM
+
+        proc.wait.side_effect = wait
+        with (
+            mock.patch.object(subprocess, "Popen", return_value=proc),
+            self.assertRaises(SystemExit) as caught,
+        ):
+            common.run_tp_worker_group(["test.py"], 4, 5, {})
+        self.assertEqual(caught.exception.code, 128 + signal.SIGTERM)
+        proc.terminate.assert_called_once_with()
+        proc.wait.assert_has_calls([mock.call(timeout=5), mock.call(timeout=155)])
+
+    @parametrize("error", (KeyboardInterrupt, SystemExit))
+    def test_interrupted_worker_restores_reports(self, error):
+        args = common.parse_args(["--performance", "--inference", "--tp-size=2"])
+        with (
+            tempfile.TemporaryDirectory() as tmp,
+            mock.patch.object(common, "output_filename", os.path.join(tmp, "run.csv")),
+            mock.patch.object(common, "disable_output", False),
+        ):
+            reports = common.tensor_parallel_output_files(common.output_filename, True)
+            for path in reports:
+                path.write_text(f"earlier {path.name}\n")
+
+            def interrupt(*unused):
+                for path in reports:
+                    path.write_text("partial result")
+                raise error
+
+            with (
+                mock.patch.object(common, "run_tp_worker_group", side_effect=interrupt),
+                self.assertRaises(error),
+            ):
+                common.run_model_subprocess("model", [], args, {}, "huggingface")
+            for path in reports:
+                self.assertEqual(path.read_text(), f"earlier {path.name}\n")
+
+    def test_single_worker_timeout(self):
+        args = common.parse_args(
+            ["--performance", "--inference", "--timeout=10", "--diff-branch=other"]
+        )
+        with (
+            mock.patch.object(
+                subprocess,
+                "check_call",
+                side_effect=subprocess.TimeoutExpired("run", 20),
+            ) as launch,
+            mock.patch.object(common, "write_csv_when_exception") as failure,
+            mock.patch.object(common, "output_signpost") as signpost,
+        ):
+            script_args = ["benchmark.py", "--only=model"]
+            self.assertFalse(
+                common.run_model_subprocess("model", script_args, args, {}, "test")
+            )
+        launch.assert_called_once_with(
+            [sys.executable, *script_args], timeout=20, env={}
+        )
+        failure.assert_called_once_with(args, "model", "timeout")
+        signpost.assert_called_once_with(
+            {"name": "model"}, args, "test", error="timeout"
+        )
+
+    @parametrize("metric", ("speedup", "abs_latency"))
+    @parametrize("value", (0, -1, "invalid", "", float("nan"), float("inf")))
+    def test_successful_worker_with_invalid_performance(self, metric, value):
+        args = common.parse_args(
+            ["--performance", "--inference", "--tp-size=2", "-dcpu"]
+        )
+
+        def worker(*unused):
+            values = {"speedup": 1, "abs_latency": 2, metric: value}
+            common.output_csv(
+                common.output_filename,
+                ["name", "speedup", "abs_latency"],
+                ["model", values["speedup"], values["abs_latency"]],
+            )
+
+        with (
+            tempfile.TemporaryDirectory() as tmp,
+            mock.patch.object(
+                common, "output_filename", os.path.join(tmp, "results.csv")
+            ),
+            mock.patch.object(common, "disable_output", False),
+            mock.patch.object(common, "run_tp_worker_group", side_effect=worker),
+            mock.patch.object(common, "output_signpost") as signpost,
+        ):
+            succeeded = common.run_model_subprocess(
+                "model", [], args, {}, "huggingface"
+            )
+            self.assertFalse(succeeded)
+            with open(common.output_filename) as f:
+                (row,) = csv.DictReader(f)
+        self.assertEqual(row["name"], "model")
+        self.assertEqual(float(row["speedup"]), 0.0)
+        self.assertEqual(float(row["abs_latency"]), 0.0)
+        self.assertEqual(signpost.call_args.kwargs["error"], "performance_failed")
+
+    @parametrize("tp", (False, True))
+    @parametrize("accuracy", (False, True))
+    @parametrize("failure_first", (False, True))
+    def test_tagged_failure_preserves_columns(self, tp, accuracy, failure_first):
+        tp_flags = ["--tp-size=2", "--hf-inference-mode=prefill", "--prompt-length=7"]
+        args = common.parse_args(
+            [
+                "--accuracy" if accuracy else "--performance",
+                "--tag=experiment",
+                "--inference",
+                *(tp_flags if tp else []),
+                "-dcpu",
+            ]
+        )
+        metrics = ["accuracy"] if accuracy else ["speedup", "abs_latency"]
+        values = ["pass"] if accuracy else [1.0, 2.0]
+        requested = {"phase": "prefill", "prompt_length": 7, "decode_length": 0}
+        with (
+            tempfile.TemporaryDirectory() as tmp,
+            mock.patch.object(
+                common, "output_filename", os.path.join(tmp, "results.csv")
+            ),
+            mock.patch.object(common, "disable_output", False),
+            mock.patch.object(
+                common, "current_settings", collections.ChainMap(requested, vars(args))
+            ),
+        ):
+            headers, fields = common.tensor_parallel_identity(args)
+
+            def failure():
+                common.write_csv_when_exception(args, "failed", "timeout")
+
+            if failure_first:
+                failure()
+            common.write_outputs(
+                common.output_filename,
+                ["dev", "name", "batch_size", "tag", *headers, *metrics],
+                ["cpu", "passed", 1, "experiment", *fields, *values],
+            )
+            if not failure_first:
+                failure()
+            with open(common.output_filename) as f:
+                rows = {row["name"]: row for row in csv.DictReader(f)}
+        for row in rows.values():
+            self.assertEqual(row["tag"], "experiment")
+            if tp:
+                self.assertEqual(row["phase"], "prefill")
+                self.assertEqual(row["tp_size"], "2")
+                self.assertEqual(row["prompt_length"], "7")
+                self.assertEqual(row["decode_length"], "0")
+            else:
+                self.assertNotIn("phase", row)
+        if accuracy:
+            self.assertEqual(rows["failed"]["accuracy"], "timeout")
+            self.assertEqual(rows["passed"]["accuracy"], "pass")
+        else:
+            self.assertEqual(float(rows["failed"]["speedup"]), 0.0)
+            self.assertEqual(float(rows["passed"]["speedup"]), 1.0)
+
     @parametrize("mode", ("prefill", "decode"))
     @parametrize("tp_size", (1, 2))
     def test_json_result_identity_and_metrics(self, mode, tp_size):
@@ -2062,6 +2455,131 @@ class TestTensorParallelResults(TestCase):
             if isinstance(value, str):
                 expected = {"extra_info": expected}
             self.assertEqual(metric, {"name": metric["name"], **expected})
+
+    @parametrize(
+        "case",
+        (
+            "pass",
+            "crash",
+            "timeout",
+            "missing",
+            "reported_failure",
+            "late_crash",
+            "duplicate",
+            "wrong_model",
+            "malformed",
+        ),
+    )
+    @parametrize("accuracy", (False, True))
+    def test_worker_result_accounting(self, case, accuracy):
+        args = common.parse_args(
+            [
+                "--accuracy" if accuracy else "--performance",
+                "--inference",
+                "--float32",
+                "--hf-inference-mode=prefill",
+                "--tp-size=2",
+                "--backend=eager",
+                "-dcpu",
+            ]
+        )
+
+        # As the driver records from HuggingfaceRunner.get_requested_metadata().
+        requested = {"phase": "prefill", "prompt_length": 1000, "decode_length": 0}
+
+        def worker(*unused):
+            headers, fields = common.tensor_parallel_identity(args)
+            if accuracy:
+                headers += ["accuracy"]
+                fields += ["fail_accuracy" if case == "reported_failure" else "pass"]
+                if case == "malformed":
+                    fields[-1] = ""
+            else:
+                headers += ["speedup", "abs_latency"]
+                fields += [0.0, 0.0] if case == "reported_failure" else [1.0, 2.0]
+                if case == "malformed":
+                    fields[-1] = "invalid"
+            if case not in ("crash", "timeout", "missing"):
+                name = "other" if case == "wrong_model" else "model"
+                for _ in range(2 if case == "duplicate" else 1):
+                    common.write_outputs(
+                        common.output_filename,
+                        ["dev", "name", "batch_size", *headers],
+                        ["cpu", name, 1, *fields],
+                    )
+            if case == "late_crash" and not accuracy:
+                common.write_outputs(
+                    common.output_filename[:-4] + "_compilation_metrics.csv",
+                    ["name", "compile_time"],
+                    ["model", 3.0],
+                )
+            if case in ("crash", "late_crash"):
+                raise subprocess.CalledProcessError(3, "torchrun")
+            if case == "timeout":
+                raise subprocess.TimeoutExpired("torchrun", 1)
+
+        with (
+            tempfile.TemporaryDirectory() as tmp,
+            mock.patch.object(
+                common, "output_filename", os.path.join(tmp, "results.csv")
+            ),
+            mock.patch.object(common, "disable_output", False),
+            mock.patch.object(common, "current_name", ""),
+            mock.patch.object(
+                common, "current_settings", collections.ChainMap(requested, vars(args))
+            ),
+            mock.patch.object(common, "output_signpost") as signpost,
+            mock.patch.object(common, "run_tp_worker_group", side_effect=worker),
+        ):
+            common.write_csv_when_exception(args, "earlier", "timeout")
+            expected = case == "pass" or (accuracy and case == "reported_failure")
+            succeeded = common.run_model_subprocess(
+                "model", [], args, {}, "huggingface"
+            )
+            self.assertEqual(succeeded, expected)
+            if expected:
+                signpost.assert_not_called()
+            else:
+                status = {
+                    "crash": "worker_failed",
+                    "late_crash": "worker_failed",
+                    "timeout": "timeout",
+                    "missing": "missing_result",
+                    "duplicate": "invalid_results",
+                    "wrong_model": "invalid_results",
+                    "malformed": "invalid_results"
+                    if accuracy
+                    else "performance_failed",
+                    "reported_failure": "performance_failed",
+                }[case]
+                self.assertEqual(signpost.call_args.kwargs["error"], status)
+            with open(common.output_filename) as f:
+                rows = list(csv.DictReader(f))
+            self.assertEqual([row["name"] for row in rows], ["earlier", "model"])
+            self.assertEqual(list(Path(tmp).glob("*_compilation_metrics.*")), [])
+            if not expected:
+                self.assertEqual(rows[-1]["batch_size"], "0")
+                if accuracy:
+                    self.assertEqual(rows[-1]["accuracy"], status)
+                else:
+                    self.assertEqual(float(rows[-1]["speedup"]), 0.0)
+                    self.assertEqual(float(rows[-1]["abs_latency"]), 0.0)
+            with open(os.path.join(tmp, "results.json")) as f:
+                records = [json.loads(line) for line in f]
+            self.assertEqual(len(records), 2 if accuracy else 4)
+            rows_by_name = {row["name"]: row for row in rows}
+            self.assertEqual(
+                {record["model"]["name"] for record in records}, set(rows_by_name)
+            )
+            for record in records:
+                row = rows_by_name[record["model"]["name"]]
+                info = record["benchmark"]["extra_info"]
+                self.assertEqual(info["device"], "cpu")
+                self.assertEqual(info["phase"], "prefill")
+                self.assertEqual(info["tp_size"], 2)
+                self.assertEqual(info["world_size"], 2)
+                self.assertEqual(info["only"], row["name"])
+                self.assertEqual(info["batch_size"], int(row["batch_size"]))
 
 
 instantiate_parametrized_tests(BenchmarkRunnerTests)
