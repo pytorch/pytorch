@@ -20,7 +20,7 @@ from collections.abc import Callable, Generator, Iterable, Iterator, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass
 from typing import Any, Literal, NamedTuple, TYPE_CHECKING
-from typing_extensions import TypeVarTuple, Unpack
+from typing_extensions import TypeVarTuple
 
 import torch
 import torch.utils._pytree as pytree
@@ -473,7 +473,7 @@ class CodeGen:
         else:
             return f"return {repr_fn(output_args)}"
 
-    def process_inputs(self, *args: Unpack[_InputArgs]) -> tuple[Unpack[_InputArgs]]:
+    def process_inputs(self, *args: *_InputArgs) -> tuple[*_InputArgs]:
         """
         Transforms the inputs so that the graph can take them as arguments, as
         non-default codegen may result in the inputs to the function being
@@ -661,11 +661,17 @@ class CodeGen:
             else:
                 return blue(repr(arg))
 
+        def _format_kwarg(name: str, value: Argument) -> str:
+            value_repr = _get_repr(value)
+            if name.isidentifier() and not keyword.iskeyword(name):
+                return f"{name} = {value_repr}"
+            return f"**{{{name!r}: {value_repr}}}"
+
         def _format_args(
             args: tuple[Argument, ...], kwargs: dict[str, Argument]
         ) -> str:
             res = [_get_repr(a) for a in args]
-            res.extend([f"{k} = {_get_repr(v)}" for k, v in kwargs.items()])
+            res.extend(_format_kwarg(k, v) for k, v in kwargs.items())
             return ", ".join(res)
 
         # Run through reverse nodes and record the first instance of a use
@@ -985,7 +991,7 @@ class CodeGen:
                     call_args = [_get_repr(arg) for arg in node.args]
                     for i, name in boxed_arg_names.items():
                         call_args[i] = name
-                    call_args.extend(f"{k} = {_get_repr(v)}" for k, v in kwargs)
+                    call_args.extend(_format_kwarg(k, v) for k, v in kwargs)
                     formatted_args_str = ", ".join(call_args)
                 else:
                     formatted_args_str = _format_args(node.args, node.kwargs)
@@ -1066,10 +1072,10 @@ class CodeGen:
         if record_func:
             body.append("_rf.__exit__(None, None, None)\n")
 
-        if len(body) == 0:
+        if all(_counter_regexp.match(line) for line in body):
             # If the Graph has no non-placeholder nodes, no lines for the body
-            # have been emitted. To continue to have valid Python code, emit a
-            # single pass statement
+            # have been emitted (placeholders only leave a counter comment). To
+            # continue to have valid Python code, emit a single pass statement
             body.append("pass\n")
 
         if len(wrapped_fns) > 0:
@@ -1633,7 +1639,9 @@ class Graph:
         # TODO: Generalize this invariant to all FX node args once the broader
         # FX argument contract no longer permits raw symbolic leaves.
         if op in ("call_function", "call_method", "call_module") and (args or kwargs):
-            for val in pytree.tree_iter((args, kwargs)):
+            # Most arguments are Nodes, which need no pytree walk.
+            others = [a for a in (*args, *kwargs.values()) if not isinstance(a, Node)]
+            for val in pytree.tree_iter(others) if others else ():
                 if isinstance(val, (torch.SymInt, torch.SymFloat, torch.SymBool)):
                     warnings.warn(
                         f"Raw {type(val).__name__} value ({val}) passed as argument to "

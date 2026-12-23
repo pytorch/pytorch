@@ -12,11 +12,18 @@ from torch._inductor.package import load_package
 from torch.export import Dim
 from torch.export.experimental import _ExportPackage
 from torch.export.pt2_archive._package import _load_aoti
-from torch.testing._internal.common_utils import run_tests, TestCase
+from torch.testing._internal.common_utils import (
+    HardwareClassification,
+    instantiate_parametrized_tests,
+    run_tests,
+    TestCase,
+)
 
 
 @unittest.skipIf(not is_dynamo_supported(), "dynamo isn't supported")
 class TestPackage(TestCase):
+    hw_classification = HardwareClassification.GENERIC
+
     def test_basic(self):
         def fn(x: torch.Tensor) -> torch.Tensor:
             return x + 1
@@ -98,6 +105,8 @@ class TestPackage(TestCase):
 
 
 class TestAOTIPackageStreamAffinity(TestCase):
+    hw_classification = HardwareClassification.GENERIC
+
     def test_aoti_load_package_forwards_stream_affinity_options(self):
         compiled_model = object()
         with mock.patch(
@@ -147,6 +156,8 @@ class TestAOTIPackageStreamAffinity(TestCase):
 
 
 class TestAOTIPackageDeviceValidation(TestCase):
+    hw_classification = HardwareClassification.GENERIC
+
     def test_aoti_load_uses_cpp_device_validation_before_device_info(self):
         class FakeAOTIModelPackageLoader:
             @staticmethod
@@ -197,9 +208,10 @@ class TestAOTIPackageDeviceValidation(TestCase):
                 load_package("model.pt2")
 
     @unittest.skipIf(
-        torch.cuda.is_available(), "requires CUDA to be unavailable in this process"
+        torch.get_device_module("cuda").is_available(),
+        "Requires CUDA to be unavailable in this process.",
     )
-    def test_cpp_aoti_package_loader_validates_cuda_availability(self):
+    def test_cpp_aoti_package_loader_validates_accelerator_availability(self):
         with tempfile.TemporaryDirectory() as tmp:
             model_dir = Path(tmp) / "data" / "aotinductor" / "model"
             model_dir.mkdir(parents=True)
@@ -214,6 +226,9 @@ class TestAOTIPackageDeviceValidation(TestCase):
                 "Cannot load AOTInductor package.*(CUDA|ROCm) is not available",
             ):
                 torch._C._aoti.AOTIModelPackageLoader(str(tmp), "model", False, 1, -1)
+
+
+instantiate_parametrized_tests(TestAOTIPackageDeviceValidation)
 
 
 if __name__ == "__main__":

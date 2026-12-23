@@ -1,6 +1,7 @@
 # mypy: allow-untyped-defs
 import dataclasses
 import inspect
+import re
 import sys
 from collections.abc import Callable, Iterable, Iterator
 from typing import Any, Literal, overload
@@ -45,6 +46,40 @@ def get_source(stacklevel: int) -> str:
     frame = inspect.getframeinfo(sys._getframe(stacklevel))
     source = f"{frame.filename}:{frame.lineno}"
     return source
+
+
+def caller_module() -> str:
+    """The module whose body is running, the one whose import makes the current
+    registration, or "__main__" if none is."""
+    frame = sys._getframe(1)
+    while frame is not None and frame.f_code.co_name != "<module>":
+        frame = frame.f_back
+    return frame.f_globals.get("__name__", "__main__") if frame else "__main__"
+
+
+# By (op, dispatch key), with "" for the op's definition: the caller_module() of a
+# torch.library.define or impl call that made its own Library, and that Library's
+# site, which the dispatcher records instead of the caller's.
+REGISTRATION_CALLERS: dict[tuple[str, str], tuple[str, str]] = {}
+
+
+def kernel_callers(qualname: str) -> dict[str, str]:
+    """By dispatch key, the caller_module() of the register_kernel or
+    torch.library.impl call that made the active kernel of ``qualname``, for the
+    keys where that registration is still the active one."""
+    from torch._library.custom_ops import OPDEFS
+
+    opdef = OPDEFS.get(qualname)
+    pattern = r"^(\w+)(?:\[alias\])?: registered at (.+:\d+) ::"
+    callers = {}
+    for key, site in re.findall(pattern, _C._dispatch_dump(qualname), re.MULTILINE):
+        if opdef is not None and site == opdef._lib._site:
+            # The custom_op's own kernel runs the latest register_kernel function.
+            if key in opdef._backend_fn_callers:
+                callers[key] = opdef._backend_fn_callers[key]
+        elif (entry := REGISTRATION_CALLERS.get((qualname, key))) and entry[1] == site:
+            callers[key] = entry[0]
+    return callers
 
 
 def parse_namespace(qualname: str) -> tuple[str, str]:
@@ -362,10 +397,6 @@ def handle_dispatch_mode(curr_mode, op_overload, *args, **kwargs):
     return curr_mode.__torch_dispatch__(op_overload, overload_types, args, kwargs)
 
 
-def has_kwarg_only_args(schema: _C.FunctionSchema):
-    return any(a.kwarg_only for a in schema.arguments)
-
-
 def has_kwarg_only_tensors(schema: _C.FunctionSchema):
     for a in schema.arguments:
         if not (is_tensor_like_type(a.type) or is_tensorlist_like_type(a.type)):
@@ -424,18 +455,7 @@ def check_aliasing_constraint(name, prev, result, get_module=lambda: "???"):
     for tensor in iter_tensors(tuple_result, {}):
         key = tensor.untyped_storage()._cdata
         if tensor.untyped_storage()._cdata in storages:
-            raise RuntimeError(
-                f"{name} (with implementation in {get_module()}): "
-                f"The output of this custom operator (1) must not "
-                f"also be an input to this custom operator and "
-                f"(2) may not alias any inputs to this custom operator "
-                f"or other returns. "
-                f"The most common way to trigger this error is if "
-                f"we have y = custom_op(x) and y and x are the same Tensor. "
-                f"Please instead return a clone of the offending output "
-                f"tensor(s) (e.g. return x.clone()) or refactor the custom "
-                f"operator to not return y."
-            )
+            raise _aliasing_constraint_error(name, get_module)
         storages.add(key)
 
 
@@ -446,22 +466,23 @@ def _c_check_aliasing_constraint(name, args, kwargs, result, get_module=lambda: 
     Only List container is supported.
     Tensors in Lists with not only Tensors are checked.
     """
-    tuple_result = result
-    if not isinstance(result, tuple):
-        tuple_result = (result,)
-    if _C._any_output_is_alias_to_input_or_output(args, kwargs, tuple_result):
-        raise RuntimeError(
-            f"{name} (with implementation in {get_module()}): "
-            f"The output of this custom operator (1) must not "
-            f"also be an input to this custom operator and "
-            f"(2) may not alias any inputs to this custom operator "
-            f"or other returns. "
-            f"The most common way to trigger this error is if "
-            f"we have y = custom_op(x) and y and x are the same Tensor. "
-            f"Please instead return a clone of the offending output "
-            f"tensor(s) (e.g. return x.clone()) or refactor the custom "
-            f"operator to not return y."
-        )
+    if _C._any_output_is_alias_to_input_or_output(args, kwargs, result):
+        raise _aliasing_constraint_error(name, get_module)
+
+
+def _aliasing_constraint_error(name, get_module) -> RuntimeError:
+    return RuntimeError(
+        f"{name} (with implementation in {get_module()}): "
+        f"The output of this custom operator (1) must not "
+        f"also be an input to this custom operator and "
+        f"(2) may not alias any inputs to this custom operator "
+        f"or other returns. "
+        f"The most common way to trigger this error is if "
+        f"we have y = custom_op(x) and y and x are the same Tensor. "
+        f"Please instead return a clone of the offending output "
+        f"tensor(s) (e.g. return x.clone()) or refactor the custom "
+        f"operator to not return y."
+    )
 
 
 class MutationChecker:
@@ -643,9 +664,18 @@ def is_impure(
     Returns:
         bool: True if the callable has side effects, False otherwise
     """
-    # Import here to avoid circular dependencies
-    from torch._higher_order_ops.effects import _get_effect
-    from torch.fx.node import _side_effectful_functions
+    # Not imported at the top to avoid circular dependencies, nor here because
+    # this runs for every node of every graph.
+    _get_effect = torch._higher_order_ops.effects._get_effect
+    _side_effectful_functions = torch.fx.node._side_effectful_functions
+
+    if isinstance(op, OpOverload):
+        return (
+            op._schema.is_mutable
+            or op in _side_effectful_functions
+            or _get_effect(op) is not None
+            or (impure_random and getattr(op, "_nondeterministic_seeded", False))
+        )
 
     if isinstance(op, torch._ops.OpOverloadPacket):
         if op in _side_effectful_functions:
@@ -655,17 +685,6 @@ def is_impure(
             return is_impure(
                 default, args=args, kwargs=kwargs, impure_random=impure_random
             )
-
-    if isinstance(op, torch._ops.OpOverload):
-        schema = getattr(op, "_schema", None)
-        if schema is not None and schema.is_mutable:
-            return True
-
-        if op in _side_effectful_functions:
-            return True
-
-        if _get_effect(op) is not None:
-            return True
 
     if isinstance(op, torch._ops.HigherOrderOperator):
         if op in (
