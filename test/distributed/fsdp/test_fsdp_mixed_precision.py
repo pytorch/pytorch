@@ -241,11 +241,6 @@ class LinearMixedPrecision(nn.Module):
 class _FSDPAcceleratorTest:
     @classmethod
     def setUpClass(cls):
-        accelerator = torch.accelerator.current_accelerator()
-        if torch.device(cls.device_type) != accelerator:
-            raise unittest.SkipTest(
-                f"FSDP workers use {accelerator}, not {cls.device_type}"
-            )
         if torch.accelerator.device_count() < cls.world_size:
             raise unittest.SkipTest(f"Requires {cls.world_size} accelerators")
         super().setUpClass()
