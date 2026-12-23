@@ -109,7 +109,6 @@ class TextGenerationBenchmark(Benchmark):
             model = AutoModelForCausalLM.from_pretrained(
                 model_name, device_map=device, **kwargs
             )
-        model.eval()
 
         model.generation_config.do_sample = False
         model.generation_config.use_cache = True
@@ -129,6 +128,7 @@ class TextGenerationBenchmark(Benchmark):
                 prompt_length=prompt_length,
                 cache_capacity=cache_capacity,
             )
+        model.eval()
 
         input_ids = torch.randint(
             low=0,
@@ -217,7 +217,9 @@ class TextGenerationCacheModel(torch.nn.Module):
         copy = TextGenerationCacheModel(
             self.model, self.batch_size, self.prompt_length, self.cache_capacity
         )
-        return copy.train(self.training)
+        # train() would also change the shared model and its submodules.
+        copy.training = self.training
+        return copy
 
     def prepare_for_prefill(self, input_ids):
         from transformers import StaticCache
