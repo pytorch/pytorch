@@ -64,9 +64,12 @@ group with peer access. Other calls use the normal operator implementations.
 
 In addition to BF16, the two scaled fused operators support TP4/TP8
 with contiguous 2D E4M3FN activations, one column-major E4M3FN weight,
-contiguous FP32 scales `[rows, 1]` and `[1, columns]`, and explicit BF16
-output. Use dimension zero, no bias or result scale, and no fast accumulation.
-All-gather requires sharded activation scales and global output width 12288,
+contiguous FP32 scales, and explicit BF16 output. Each operand independently
+accepts a tensor-wise scalar or a row-wise scale (`[rows, 1]` for activations,
+`[1, columns]` for weights). For all-gather, use the same activation scalar
+on every rank for compatibility with the stock path, or shard row scales
+like the activation. Use dimension zero, no bias or result scale, and no fast
+accumulation. All-gather requires global output width 12288,
 32768 or 90112. Reduce-scatter requires sum without reshaping and scales
 each local product before reduction. Only complete supported tile shapes
 are eligible. The kernels use MXFP8 matrix instructions with unit exponents
@@ -77,7 +80,7 @@ Explicit scaled fused calls can use FlyDSL in eager mode and under
 `torch.compile`. With Inductor's `_micro_pipeline_tp` enabled, functional
 collectives and scaled matmuls can also lower to these operators. If the
 graph gathers activation scales separately, the fused all-gather receives
-replicated scales and uses the stock implementation. The reduce-scatter
+replicated row scales and uses the stock implementation. The reduce-scatter
 can still use FlyDSL. A fused operator in generated code alone does not
 identify the backend.
 

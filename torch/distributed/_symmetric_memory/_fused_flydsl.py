@@ -4,7 +4,7 @@
 Opt-in: the ops' wrappers (__init__.py) call all_gather_matmul / matmul_reduce_scatter only with
 TORCH_SYMM_MEM_ENABLE_FLYDSL_ASYNC_TP set, and only for calls ag_supported() / rs_supported() admit (bf16, the
 gather / scatter dim first in memory, "sum", the kernels' tile multiples, TP 2/4/8); anything else takes the
-wrapper's next branch. The scaled ops admit row-wise E4M3FN on TP4/8 with BF16 output.
+wrapper's next branch. The scaled ops admit row-wise and tensor-wise E4M3FN on TP4/8 with BF16 output.
 This module imports only torch: FlyDSL, triton and the kernels (_fused_flydsl_kernels.py,
 built on torch's vendored FlyDSL GEMM) are imported on the first admitted call.
 
@@ -288,7 +288,9 @@ def _scaled_meta(a, b, sa, sb, world, *, ag):
     (rows, k), n = a.shape, b.size(1)
     if not (0 < rows <= 262144 and 256 <= k <= 10240 and k % 256 == 0):
         return False
-    if sa.shape != (rows, 1) or sb.shape != (1, n):
+    if sa.shape != (rows, 1) and sa.numel() != 1:
+        return False
+    if sb.shape != (1, n) and sb.numel() != 1:
         return False
     if not all(
         s.dtype == torch.float32 and s.device == a.device and s.is_contiguous()
@@ -335,6 +337,15 @@ def scaled_supported(a, b, sa, sb, group_name, *, ag):
     return _scaled_meta(a, b, sa, sb, group.size(), ag=ag) and _scaled_capable(
         group, a.device
     )
+
+
+def _scales(a, b, sa, sb):
+    # Both kernels consume dense scales. AG stages only this rank's rows.
+    if sa.numel() == 1:
+        sa = sa.reshape(1, 1).expand(a.size(0), 1).contiguous()
+    if sb.numel() == 1:
+        sb = sb.reshape(1, 1).expand(1, b.size(1)).contiguous()
+    return _aligned(sa), _aligned(sb)
 
 
 def _scratch_scales(out, fp8):
@@ -471,7 +482,7 @@ class _AGState:
         self.shard, self.nch = self.shard_b // 4, lm // CHUNK_ROWS
         # Both sections are already 16-byte aligned (whole 256-row chunks).
         self.half = self.shard + (lm if fp8 else 0)
-        what = f"fused_all_gather_matmul M {m} K {k} N {n} B transposed {b_t} tile {tile} rowwise {fp8} KC {kc}"
+        what = f"fused_all_gather_matmul M {m} K {k} N {n} B transposed {b_t} tile {tile} fp8 {fp8} KC {kc}"
         check_group_agrees("fused_all_gather_matmul", group, what)
         self.buf = symm_mem.empty(
             2 * self.half, dtype=torch.int32, device=torch.device("cuda")
@@ -645,7 +656,7 @@ class _RSState:
         # nb = G * C steps (step t = g * C + c), rpb = tile columns per column slab.
         self.nb, self.rpb = fit[0][0] * fit[0][1], npn // fit[0][1]
         fp8 = b.dtype == torch.float8_e4m3fn
-        what = f"fused_matmul_reduce_scatter M {m} K {k} N {n} B transposed {b_t} rowwise {fp8} R {r}"
+        what = f"fused_matmul_reduce_scatter M {m} K {k} N {n} B transposed {b_t} fp8 {fp8} R {r}"
         check_group_agrees("fused_matmul_reduce_scatter", group, what)
         self.buf = symm_mem.empty(
             m * n + self.nb * 32 * 2,

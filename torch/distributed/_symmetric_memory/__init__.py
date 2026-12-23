@@ -1540,7 +1540,7 @@ def _fused_all_gather_scaled_matmul(
                     Bs[0].size(1),
                     True,
                     c10d._resolve_process_group(group_name),
-                    (fly._aligned(A_scale), fly._aligned(B_scales[0])),
+                    fly._scales(A_shard, Bs[0], A_scale, B_scales[0]),
                 )
                 return gathered, [out]
         A, res = _fused_all_gather_matmul_impl(
@@ -1811,7 +1811,7 @@ def _fused_scaled_matmul_reduce_scatter(
                     B.size(1),
                     True,
                     c10d._resolve_process_group(group_name),
-                    (fly._aligned(A_scale), fly._aligned(B_scale)),
+                    fly._scales(A, B, A_scale, B_scale),
                 )
         return _fused_scaled_matmul_reduce_scatter_impl(
             mm_out_op=_scaled_mm_v2_out,
