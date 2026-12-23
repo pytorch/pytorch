@@ -410,6 +410,36 @@ def _concat_chunked_outputs(
     return flat_output
 
 
+@contextlib.contextmanager
+def _chunk_rng_states() -> Generator[list[tuple[torch.Generator, Tensor]], None, None]:
+    # Random draws can target devices absent from the inputs (e.g. closures).
+    states: list[tuple[torch.Generator, Tensor]] = []
+    accelerator = torch.accelerator.current_accelerator()
+    if accelerator is None or accelerator.type not in ("cuda", "xpu"):
+        yield states
+        return
+
+    module = torch.get_device_module(accelerator)
+
+    # A different thread may perform lazy initialization. Register under
+    # the same lock, but never hold it while executing the mapped function.
+    if module.is_initialized() or hasattr(module._tls, "is_initializing"):
+        states.extend((gen, gen.get_state()) for gen in module.default_generators)
+        yield states
+        return
+
+    with module._initialization_lock:
+        if module.is_initialized():
+            states.extend((gen, gen.get_state()) for gen in module.default_generators)
+        else:
+            module._pending_rng_states[id(states)] = states
+    try:
+        yield states
+    finally:
+        with module._initialization_lock:
+            module._pending_rng_states.pop(id(states), None)
+
+
 # Applies vmap on chunked_input and returns concatenated output over the chunks.
 def _chunked_vmap(
     func: Callable[_P, Tensor | tuple[Tensor, ...]],
@@ -422,37 +452,43 @@ def _chunked_vmap(
 ) -> Any:
     chunks_output: list[Any] = []
     rs = torch.get_rng_state() if randomness == "same" else None
-    for flat_args_tuple in chunks_flat_args:
-        flat_args = list(flat_args_tuple)
-        batch_size = _validate_and_get_batch_size(flat_in_dims, flat_args)
+    with (
+        _chunk_rng_states() if rs is not None else contextlib.nullcontext(())
+    ) as states:
+        for flat_args_tuple in chunks_flat_args:
+            flat_args = list(flat_args_tuple)
+            batch_size = _validate_and_get_batch_size(flat_in_dims, flat_args)
 
-        # The way we compute split the input in `_get_chunked_inputs`,
-        # we may get a tensor with `0` batch-size. We skip any computation
-        # in that case.
-        # Eg.
-        # >>> chunk_size = 1
-        # >>> batch_size = 6
-        # >>> t = torch.zeros(batch_size, 1)
-        # >>> t.tensor_split([1, 2, 3, 4, 5, 6])
-        # (tensor([[0.]]), tensor([[0.]]), tensor([[0.]]), tensor([[0.]]),
-        #  tensor([[0.]]), tensor([[0.]]), tensor([], size=(0, 1)))
-        if batch_size == 0:
-            continue
+            # The way we compute split the input in `_get_chunked_inputs`,
+            # we may get a tensor with `0` batch-size. We skip any computation
+            # in that case.
+            # Eg.
+            # >>> chunk_size = 1
+            # >>> batch_size = 6
+            # >>> t = torch.zeros(batch_size, 1)
+            # >>> t.tensor_split([1, 2, 3, 4, 5, 6])
+            # (tensor([[0.]]), tensor([[0.]]), tensor([[0.]]), tensor([[0.]]),
+            #  tensor([[0.]]), tensor([[0.]]), tensor([], size=(0, 1)))
+            if batch_size == 0:
+                continue
 
-        if rs is not None:
-            torch.set_rng_state(rs)
-        chunks_output.append(
-            _flat_vmap(
-                func,
-                batch_size,
-                flat_in_dims,
-                flat_args,
-                args_spec,
-                out_dims,
-                randomness,
-                **kwargs,
+            if rs is not None:
+                torch.set_rng_state(rs)
+                if chunks_output:
+                    for generator, state in states:
+                        generator.set_state(state)
+            chunks_output.append(
+                _flat_vmap(
+                    func,
+                    batch_size,
+                    flat_in_dims,
+                    flat_args,
+                    args_spec,
+                    out_dims,
+                    randomness,
+                    **kwargs,
+                )
             )
-        )
 
     flat_output_chunks, arg_spec = _flatten_chunks_output(chunks_output)
 
