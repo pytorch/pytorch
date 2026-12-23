@@ -580,9 +580,10 @@ class GraphLowering(torch.fx.Interpreter):
         # Buffers that share memory through a realized alias (e.g. the output of a
         # fallback view kernel such as aten.view.dtype), in both directions: the
         # aliased buffer maps to its aliases and each alias to the buffer it
-        # aliases. Built incrementally by buffers_sharing_memory from the tail of
-        # self.buffers, which relies on self.buffers only being appended to while
-        # lowering.
+        # aliases. Built incrementally by buffers_sharing_memory, while lowering
+        # and then for the scheduler, from the tail of self.buffers: buffers are
+        # only appended to it, and an alias that a buffer gets after it was
+        # indexed is not seen.
         self._buffer_aliases: defaultdict[str, list[str]] = defaultdict(list)
         self._buffer_aliases_indexed_upto: int = 0
         self.name_to_op: dict[str, ir.Operation] = {}

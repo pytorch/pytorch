@@ -9322,8 +9322,9 @@ for dtype in (torch.int32, torch.int64):
             return x
 
         def copy_after_index_put(x):
-            # The view is taken after a first mutation has renamed x.
-            x.index_put_((torch.arange(x.size(0), device=x.device),), x * 2.0)
+            # The view is taken after a first mutation has renamed x. The factor
+            # changes the low halves too, which times 2.0 would leave alone.
+            x.index_put_((torch.arange(x.size(0), device=x.device),), x * 3.0)
             x.copy_(halves(x).flip(0))
             return x
 
@@ -9339,9 +9340,7 @@ for dtype in (torch.int32, torch.int64):
         ):
             with self.subTest(fn=fn.__name__):
                 self.common(fn, (torch.randn(8, 4, 16),), check_lowp=False)
-                self.assertEqual(
-                    torch._inductor.metrics.generated_kernel_count, kernels
-                )
+                assertGeneratedKernelCountEqual(self, kernels)
 
     def test_gather_scatter(self):
         def fn(node_feat, edge_index):

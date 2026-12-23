@@ -7584,7 +7584,10 @@ class Scheduler:
                             # buffer alive until after this mutation completes. Clones have
                             # independent storage, so we only need an ordering dependency
                             # (is_fake=True) that won't extend their buffer lifetime.
-                            is_alias = out_buf.get_name() in sharing
+                            is_alias = (
+                                alt_name in out_buf.get_aliases()
+                                or out_buf.get_name() in sharing
+                            )
                             node.add_fake_dep(
                                 WeakDep(
                                     other_name,
@@ -12323,16 +12326,16 @@ class Scheduler:
         if isinstance(node1, ForeachKernelSchedulerNode):
             relevant_reading_nodes = node1.snodes
         num_concurrent_reads = 0
-        sharing = V.graph.buffers_sharing_memory(real_name)
+        # Without the buffer itself, which comes first.
+        aliases = V.graph.buffers_sharing_memory(real_name)[1:]
         for reading_node in relevant_reading_nodes:
             # The output of a fallback view op (aten.view.dtype, say) is the same
             # memory too, but its index may count other elements.
-            read_names = [
-                self.mutation_real_name.get(read.name, read.name)
+            if aliases and any(
+                self.mutation_real_name.get(read.name, read.name) in aliases
                 for read in reading_node.read_writes.reads
                 if not isinstance(read, WeakDep)
-            ]
-            if any(name != real_name and name in sharing for name in read_names):
+            ):
                 return False
             # A read of an earlier mutation of the same buffer (the output of an
             # index_put_ into it, say) reads the same memory under another name.

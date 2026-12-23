@@ -2100,7 +2100,7 @@ def forward(self, arg0_1: "f32[2][1]cpu"):
                 torch.ops.mylib_dtype_view.inc(v)
                 x.copy_(v[:, ::2].flip(0).float())
 
-            expected = torch.arange(128.0).reshape(8, 16)
+            expected = torch.randn(8, 16)
             actual = expected.clone()
             f(expected)
             torch.compile(f, backend="inductor", fullgraph=True)(actual)
