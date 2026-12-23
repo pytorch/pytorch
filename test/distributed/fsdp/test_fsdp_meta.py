@@ -2,7 +2,6 @@
 
 import itertools
 import sys
-import unittest
 from functools import partial
 
 import torch
@@ -142,16 +141,6 @@ def _init_with_torchdistX(module: nn.Module):
 
 class TestFSDPWithMetaDevice(FSDPTestContinuous):
     hw_classification = HardwareClassification.ACCELERATOR
-
-    @classmethod
-    def setUpClass(cls):
-        accelerator = torch.accelerator.current_accelerator()
-        if torch.device(cls.device_type) != accelerator:
-            raise unittest.SkipTest(
-                f"FSDP workers use the current accelerator ({accelerator}), "
-                f"but this test targets {cls.device_type}"
-            )
-        super().setUpClass()
 
     @property
     def world_size(self):
@@ -476,7 +465,9 @@ class TestFSDPWithMetaDevice(FSDPTestContinuous):
         )
 
 
-instantiate_device_type_tests(TestFSDPWithMetaDevice, globals(), allow_xpu=True)
+instantiate_device_type_tests(
+    TestFSDPWithMetaDevice, globals(), except_for=("cpu",), allow_xpu=True
+)
 
 if __name__ == "__main__":
     run_tests()
