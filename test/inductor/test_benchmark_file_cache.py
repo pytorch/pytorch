@@ -4,16 +4,31 @@ import base64
 import errno
 import json
 import os
+import pickle
 import tempfile
 import unittest
+from contextlib import nullcontext
 from pathlib import Path
-from unittest.mock import patch
+from types import SimpleNamespace
+from unittest.mock import Mock, patch
 
 import torch
 from torch._inductor import config
+from torch._inductor.codecache import PyCodeCache
+from torch._inductor.codegen import triton
 from torch._inductor.runtime import benchmark_file_cache as bundle
-from torch._inductor.runtime.autotune_cache import AutotuneCache, AutotuneCacheArtifact
+from torch._inductor.runtime.autotune_cache import (
+    AssertionFallbackCacheArtifact,
+    AutotuneCache,
+    AutotuneCacheArtifact,
+)
 from torch._inductor.runtime.cache_dir_utils import temporary_cache_dir
+from torch._inductor.runtime.triton_compat import Config, HAS_TRITON
+from torch._inductor.runtime.triton_heuristics import (
+    CachingAutotuner,
+    NoTritonLaunchersError,
+)
+from torch._inductor.virtualized import V
 from torch.compiler._cache import CacheArtifactManager
 from torch.testing._internal.common_utils import (
     HardwareClassification,
@@ -27,6 +42,7 @@ from torch.utils._appending_byte_serializer import (
     BytesReader,
     BytesWriter,
 )
+from torch.utils._ordered_set import OrderedSet
 
 
 PERF = "ab/c" + "b" * 51 + ".kernel_perf"
@@ -337,6 +353,25 @@ class BenchmarkFileCacheTest(TestCase):
         self.assertEqual(bundle.load_performance(str(path), 1), (2.0,))
         self.assertEqual(installed, [])
 
+    def test_import_during_read_checks_policy(self):
+        path = self.root / PERF
+        bundle.atomic_write(path.with_suffix(".py"), SOURCE)
+        artifact = bundle.timing_artifact(path, PERF, b"1", performance_policy="other")
+        bundle.atomic_write(self.root / bundle._MARKER, b"{}")
+        read = Path.read_bytes
+
+        def import_before_read(file):
+            if file == path:
+                artifact.populate_cache()
+            return read(file)
+
+        with (
+            temporary_cache_dir(str(self.root)),
+            patch.object(Path, "read_bytes", import_before_read),
+        ):
+            self.assertIsNone(bundle.load_performance(str(path), 1))
+            self.assertTrue(path.exists())
+
     def test_corrupt_manifest_requires_fresh_local_measurement(self):
         path = self.root / PERF
         bundle.atomic_write(path, b"1")
@@ -495,6 +530,66 @@ class BenchmarkFileCacheTest(TestCase):
         self.assertIsNone(bundle.load_performance(str(path), 2))
         self.assertEqual(bundle.read_events(destination), events)
 
+    def test_policy_bound_timing_requires_matching_consumer(self):
+        self.seed()
+        data, _ = bundle.make_bundle(
+            self.root / "source", COMPATIBILITY, performance_policy="producer"
+        )
+        destination = self.root / "consumer"
+        bundle.restore_bundle(data, destination, COMPATIBILITY)
+        path = destination / PERF
+        bundle.atomic_write(path.with_suffix(".py"), SOURCE)
+        self.assertIsNone(bundle.load_performance(str(path), 2))
+        bundle.begin_recording(destination, {}, performance_policy="producer")
+        self.assertEqual(bundle.load_performance(str(path), 2), (0.01, 0.002))
+        bundle.atomic_write(path, b"0.05 0.01")
+        self.assertIsNone(bundle.load_performance(str(path), 2))
+        path.with_suffix(".py").unlink()
+        _, rejected = bundle.make_bundle(destination, COMPATIBILITY)
+        self.assertIn(PERF, rejected)
+
+    def replace_timing_after_read(self, path):
+        read = Path.read_bytes
+
+        def replace(file):
+            data = read(file)
+            if file == path:
+                bundle.atomic_write(path, b"0.05 0.01")
+                bundle.record_write(str(path))
+            return data
+
+        return patch.object(Path, "read_bytes", replace)
+
+    def test_worker_replacement_during_export_keeps_original_policy(self):
+        destination = self.restore(self.seed())
+        path = destination / PERF
+        bundle.atomic_write(path.with_suffix(".py"), SOURCE)
+        with self.replace_timing_after_read(path):
+            data = self.export(destination, policy="different")
+        entry = bundle.validate_bundle(data, COMPATIBILITY)[PERF]
+        self.assertEqual(entry["payload"], b"0.01 0.002")
+        self.assertNotIn("benchmark_policy", entry)
+
+    def test_worker_replacement_does_not_reclassify_incompatible_bytes(self):
+        destination = self.restore(self.seed())
+        path = destination / PERF
+        bundle.atomic_write(path.with_suffix(".py"), SOURCE)
+        bundle.begin_recording(destination, {}, performance_policy="different")
+        with self.replace_timing_after_read(path):
+            self.assertIsNone(bundle.load_performance(str(path), 2))
+        self.assertEqual(bundle.load_performance(str(path), 2), (0.05, 0.01))
+
+    def test_worker_replacement_exports_current_timing_and_policy(self):
+        destination = self.restore(self.seed())
+        path = destination / PERF
+        bundle.atomic_write(path, b"0.05 0.01")
+        bundle.atomic_write(path.with_suffix(".py"), b"new source")
+        data = self.export(destination, policy="worker")
+        entry = bundle.validate_bundle(data, COMPATIBILITY)[PERF]
+        self.assertEqual(entry["payload"], b"0.05 0.01")
+        self.assertEqual(entry["module_sha256"], bundle.digest(b"new source"))
+        self.assertEqual(entry["benchmark_policy"], "worker")
+
     @unittest.skipIf(IS_WINDOWS, "creating symlinks may require elevated privileges")
     def test_restore_refuses_symlink_destination(self):
         data = self.seed()
@@ -565,6 +660,65 @@ class BenchmarkFileCacheTest(TestCase):
             with self.assertRaisesRegex(ValueError, "nesting is too deep"):
                 bundle.validate_bundle(b"{}", COMPATIBILITY)
 
+    def test_feature_policy_round_trips_through_portable_config(self):
+        key = "triton.benchmark_cache_features"
+        with bundle.scoped_features(frozenset({bundle.ASSERTION_FALLBACKS})):
+            saved = config.save_config_portable()
+            self.assertEqual(saved[key], (bundle.ASSERTION_FALLBACKS,))
+        self.assertFalse(bundle.feature_enabled(bundle.ASSERTION_FALLBACKS))
+        with config.patch({key: saved[key]}):
+            self.assertTrue(bundle.feature_enabled(bundle.ASSERTION_FALLBACKS))
+            self.assertFalse(bundle.feature_enabled(bundle.SPILL_REJECTIONS))
+        with self.assertRaisesRegex(ValueError, "invalid benchmark cache features"):
+            bundle.scoped_features(frozenset({"unknown"}))
+
+    def test_assertion_module_has_separate_identity_at_same_source_path(self):
+        path = self.root / "kernel.py"
+        path.write_text("kernel = object()\n")
+        stock = PyCodeCache.load_by_key_path("stock", str(path))
+        enabled = PyCodeCache.load_by_key_path(
+            "stock", str(path), module_key_suffix=bundle.ASSERTION_FALLBACKS
+        )
+        self.assertEqual(stock.__file__, enabled.__file__)
+        self.assertNotEqual(stock.__name__, enabled.__name__)
+        self.assertIs(PyCodeCache.load_by_key_path("stock", str(path)), stock)
+        self.assertIs(
+            PyCodeCache.load_by_key_path(
+                "stock", str(path), module_key_suffix=bundle.ASSERTION_FALLBACKS
+            ),
+            enabled,
+        )
+
+    def test_recording_preserves_provenance_from_all_restores(self):
+        first_policy = "first-policy"
+        current_policy = "current-policy"
+        second_perf = "ab/c" + "d" * 51 + ".kernel_perf"
+        destination = self.root / "restored"
+        for relative, policy in ((PERF, first_policy), (second_perf, current_policy)):
+            source = self.root / policy / relative
+            bundle.atomic_write(source, b"0.01 0.002")
+            bundle.atomic_write(source.with_suffix(".py"), SOURCE)
+            data = self.export(self.root / policy, policy=policy)
+            self.assertEqual(bundle.restore_bundle(data, destination, COMPATIBILITY), 1)
+            bundle.atomic_write((destination / relative).with_suffix(".py"), SOURCE)
+
+        entries = bundle.validate_bundle(data, COMPATIBILITY)
+        bundle.begin_recording(destination, entries, performance_policy=current_policy)
+        self.assertIsNone(bundle.load_performance(str(destination / PERF), 2))
+        self.assertEqual(
+            bundle.read_events(destination)[-1]["reason"],
+            "performance benchmark policy mismatch",
+        )
+        self.assertEqual(
+            bundle.load_performance(str(destination / second_perf), 2), (0.01, 0.002)
+        )
+        self.assertTrue(bundle.read_events(destination)[-1]["imported"])
+
+        data = self.export(destination, policy=current_policy)
+        entries = bundle.validate_bundle(data, COMPATIBILITY)
+        self.assertEqual(entries[PERF]["benchmark_policy"], first_policy)
+        self.assertEqual(entries[second_perf]["benchmark_policy"], current_policy)
+
     def test_reexport_skips_timing_with_missing_manifest_digest(self):
         self.seed()
         source = self.root / "source"
@@ -574,6 +728,30 @@ class BenchmarkFileCacheTest(TestCase):
         entries = bundle.validate_bundle(data, COMPATIBILITY)
         self.assertNotIn(PERF, entries)
         self.assertEqual(entries[WINNER]["payload"], WINNER_DATA)
+
+    def test_reexport_preserves_missing_imported_performance_policy(self):
+        destination = self.restore(self.seed())
+        policy = "current-policy"
+        data = self.export(destination, policy=policy)
+        entries = bundle.validate_bundle(data, COMPATIBILITY)
+        self.assertNotIn("benchmark_policy", entries[PERF])
+
+        replay = self.root / "replay"
+        bundle.restore_bundle(data, replay, COMPATIBILITY)
+        bundle.begin_recording(replay, entries, performance_policy=policy)
+        path = replay / PERF
+        bundle.atomic_write(path.with_suffix(".py"), SOURCE)
+        self.assertIsNone(bundle.load_performance(str(path), 2))
+        self.assertEqual(
+            bundle.read_events(replay)[-1]["reason"],
+            "performance benchmark policy mismatch",
+        )
+
+        bundle.atomic_write(path, b"0.01 0.002")
+        bundle.record_write(str(path))
+        data = self.export(replay, policy=policy)
+        entries = bundle.validate_bundle(data, COMPATIBILITY)
+        self.assertEqual(entries[PERF]["benchmark_policy"], policy)
 
     def test_unrecorded_performance_uses_stock_parsing(self):
         path = self.root / PERF
@@ -587,6 +765,26 @@ class BenchmarkFileCacheTest(TestCase):
         self.assertIsNone(bundle.load_performance(str(path), 1, bypass=True))
         bundle.record_write(str(path))
         self.assertEqual(bundle.read_events(self.root), [])
+
+    def test_recording_reuses_marker_and_reads_performance_once_per_lookup(self):
+        destination = self.restore(self.seed())
+        path = destination / PERF
+        bundle.atomic_write(path.with_suffix(".py"), SOURCE)
+        with patch.object(
+            Path, "read_bytes", autospec=True, side_effect=Path.read_bytes
+        ) as read_bytes:
+            for _ in range(2):
+                self.assertEqual(bundle.load_performance(str(path), 2), (0.01, 0.002))
+        reads = [args[0] for args, _ in read_bytes.call_args_list]
+        self.assertEqual(reads.count(destination / ".benchmark_file_cache.json"), 1)
+        self.assertEqual(reads.count(path), 2)
+        self.assertTrue(bundle.read_events(destination)[-1]["imported"])
+
+        bundle.begin_recording(destination, {}, performance_policy="different-policy")
+        self.assertIsNone(bundle.load_performance(str(path), 2))
+        bundle.begin_recording(destination, {})
+        self.assertEqual(bundle.load_performance(str(path), 2), (0.01, 0.002))
+        self.assertTrue(bundle.read_events(destination)[-1]["imported"])
 
     def test_negative_fused_timing_can_be_reused_locally_and_imported(self):
         path = self.root / PERF
@@ -672,6 +870,239 @@ class BenchmarkFileCacheTest(TestCase):
         self.assertEqual(
             bundle.read_events(destination)[-1]["outcome"], "winner_rejected"
         )
+
+    def test_failed_assertion_launcher_retries_all_configs(self):
+        first, second = object(), object()
+        autotuner = object.__new__(CachingAutotuner)
+        autotuner._plugins = []
+        autotuner.fn = Mock()
+        autotuner.inductor_meta = {"asserts_need_real_inputs": True}
+        autotuner.configs = [first, second]
+        autotuner.compile_results = []
+        autotuner.launchers = []
+        autotuner.benchmark_failure_reasons = {}
+        autotuner.autotune_cache = Mock()
+        autotuner.autotune_cache.read_assertion_fallback.return_value = True
+        autotuner.enable_assertion_fallback_cache()
+        with (
+            patch.object(autotuner, "_precompile_config", side_effect=lambda c: c),
+            patch.object(
+                autotuner,
+                "_make_launchers",
+                side_effect=[NoTritonLaunchersError("failed to load"), None],
+            ) as launch,
+            patch.object(autotuner, "_dynamic_scale_rblock"),
+        ):
+            autotuner._precompile_locked(None)
+        self.assertEqual(launch.call_count, 2)
+        self.assertEqual(autotuner.compile_results, [first, second])
+
+    @unittest.skipUnless(HAS_TRITON, "requires the Triton Python package")
+    def test_assertion_fallback_reaches_precompile_without_pinning_stock_winner(self):
+        first = Config({"XBLOCK": 128}, num_warps=4, num_stages=1)
+        second = Config({"XBLOCK": 256}, num_warps=4, num_stages=1)
+        first.extra_options = {"waves_per_eu": 2}
+        second.extra_options = {"waves_per_eu": 3}
+        cache, ordinary_path = self.autotune_cache(self.root)
+        cache.save_assertion_fallback(first)
+        self.assertFalse(ordinary_path.exists())
+        data, rejected = bundle.make_bundle(self.root, COMPATIBILITY)
+        self.assertEqual(rejected, {})
+        stream = base64.b64decode(json.loads(data)["artifacts"])
+        artifacts = CacheArtifactManager.deserialize(stream)
+        self.assertEqual(list(artifacts), [AssertionFallbackCacheArtifact.type()])
+        restored, _ = self.autotune_cache(self.restore(data))
+        self.assertIsNone(restored.read_best({}, [first, second]))
+        self.assertFalse(restored.read_assertion_fallback(second))
+
+        autotuner = object.__new__(CachingAutotuner)
+        autotuner.inductor_meta = {"asserts_need_real_inputs": True}
+        autotuner.configs = [first, second]
+        autotuner.compile_results = []
+        autotuner.launchers = []
+        autotuner.autotune_cache = restored
+        with patch.object(autotuner, "_precompile_config") as compile_config:
+            autotuner.enable_assertion_fallback_cache()
+            autotuner._precompile_worker()
+        compile_config.assert_called_once_with(first)
+        self.assertEqual(autotuner._assertion_retry_configs, [first, second])
+        autotuner.compile_results = []
+        unpickled = pickle.loads(pickle.dumps(autotuner))
+        self.assertEqual(
+            unpickled._assertion_first_config.extra_options, {"waves_per_eu": 2}
+        )
+        self.assertEqual(
+            unpickled._assertion_retry_configs[1].extra_options, {"waves_per_eu": 3}
+        )
+        restored.configs_hash = "reordered"
+        self.assertFalse(restored.read_assertion_fallback(first))
+
+
+class FusionBenchmarkRejectionTest(TestCase):
+    hw_classification = HardwareClassification.GENERIC
+
+    def setUp(self):
+        super().setUp()
+        self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.path = self.root / PERF
+        bundle.atomic_write(self.path.with_suffix(".py"), SOURCE)
+        self.device = torch.device("cpu", 0)
+        self.scheduler = triton.TritonScheduling(None)
+        self.module = SimpleNamespace(
+            __file__=str(self.path.with_suffix(".py")),
+            get_args=Mock(return_value=()),
+            call=Mock(),
+            triton_=SimpleNamespace(
+                clone_args=Mock(return_value=((), {})),
+                launchers=[SimpleNamespace(n_spills=0)],
+                mutated_arg_names=[],
+            ),
+        )
+        graph = Mock(
+            device_type="cpu",
+            get_current_device_or_throw=lambda: self.device,
+            removed_buffers=OrderedSet(),
+            inplaced_to_remove=OrderedSet(),
+        )
+        self.enterContext(V.set_graph_handler(graph))
+        self.enterContext(
+            patch.object(
+                triton,
+                "get_interface_for_device",
+                return_value=SimpleNamespace(device=lambda _: nullcontext()),
+            )
+        )
+        self.benchmark = self.enterContext(
+            patch.object(triton.benchmarker, "benchmark", return_value=1.25)
+        )
+        self.enterContext(bundle.scoped_features(frozenset({bundle.SPILL_REJECTIONS})))
+
+    def test_combo_benchmarks_only_missing_partition(self):
+        source = self.root / "producer" / PERF
+        bundle.atomic_write(source, b"1.5 0.25")
+        bundle.atomic_write(source.with_suffix(".py"), SOURCE)
+        data, rejected = bundle.make_bundle(self.root / "producer", COMPATIBILITY)
+        self.assertEqual(rejected, {})
+        bundle.restore_bundle(data, self.root, COMPATIBILITY)
+        missing = self.path.with_name("c" + "e" * 51 + ".py")
+        bundle.atomic_write(missing, b"second partition")
+        first = SimpleNamespace(__file__=self.module.__file__)
+        self.module.__file__ = str(missing)
+        partitions = [
+            ("first", None, [Mock(), Mock()]),
+            ("second", None, [Mock(), Mock()]),
+        ]
+        for _, _, group in partitions:
+            for node in group:
+                node.get_nodes.return_value = [node]
+        self.benchmark.side_effect = [2.0, 0.5]
+        with (
+            patch.object(
+                self.scheduler, "generate_combo_kernel_code", return_value=partitions
+            ),
+            patch.object(PyCodeCache, "load", side_effect=[first, self.module]),
+            patch("torch.accelerator.empty_cache"),
+        ):
+            result = self.scheduler.benchmark_combo_kernel([], {})
+        self.assertEqual(result, (3.5, 0.75, [first.__file__, str(missing)]))
+        self.module.get_args.assert_called_once()
+        self.assertEqual(self.benchmark.call_count, 2)
+
+    def test_spill_rejection_takes_precedence_over_old_timing(self):
+        bundle.atomic_write(self.path, b"1.25")
+        self.module.triton_.launchers[0].n_spills = 17
+        for bypass in (True, False):
+            ms, _ = self.scheduler.benchmark_codegened_module(
+                self.module, skip_perf_cache=bypass
+            )
+            self.assertEqual(ms, float("inf"))
+        self.module.call.assert_called_once()
+
+    def test_spill_rejection_default_uses_stock_perf_file(self):
+        bundle.begin_recording(self.root, {})
+        self.module.triton_.launchers[0].n_spills = 17
+        with bundle.scoped_features(frozenset()):
+            for _ in range(2):
+                ms, _ = self.scheduler.benchmark_codegened_module(self.module)
+                self.assertEqual(ms, float("inf"))
+        self.assertEqual(self.path.read_text(), "inf")
+        self.module.call.assert_called_once()
+        self.benchmark.assert_not_called()
+
+    def test_spill_rejection_skips_repeat_warmup_but_allows_bypass(self):
+        bundle.begin_recording(self.root, {})
+        self.module.triton_.launchers[0].n_spills = 17
+
+        for _ in range(2):
+            ms, _ = self.scheduler.benchmark_codegened_module(self.module)
+            self.assertEqual(ms, float("inf"))
+        self.module.get_args.assert_called_once()
+        self.module.call.assert_called_once()
+        self.assertFalse(self.path.exists())
+        self.benchmark.assert_not_called()
+
+        self.scheduler.benchmark_codegened_module(self.module, skip_perf_cache=True)
+        self.assertEqual(self.module.call.call_count, 2)
+        outcomes = [
+            (event["outcome"], event["reason"])
+            for event in bundle.read_events(self.root)
+            if event["reason"] == "spill_limit"
+        ]
+        self.assertEqual(
+            outcomes,
+            [
+                ("performance_benchmark_rejected", "spill_limit"),
+                ("performance_rejection_reused", "spill_limit"),
+                ("performance_benchmark_rejected", "spill_limit"),
+            ],
+        )
+
+    def test_spill_rejection_is_scoped_to_launcher_device_threshold_and_lowering(self):
+        self.module.triton_.launchers[0].n_spills = 17
+        self.scheduler.benchmark_codegened_module(self.module)
+        self.scheduler.benchmark_codegened_module(self.module, n_spills_threshold=10)
+        self.assertEqual(self.module.call.call_count, 2)
+        self.device = torch.device("cpu", 1)
+        self.scheduler.benchmark_codegened_module(self.module)
+        self.assertEqual(self.module.call.call_count, 3)
+        triton.TritonScheduling(None).benchmark_codegened_module(self.module)
+        self.assertEqual(self.module.call.call_count, 4)
+
+        self.module.triton_.launchers = [SimpleNamespace(n_spills=0)]
+        ms, _ = self.scheduler.benchmark_codegened_module(self.module)
+        self.assertEqual(ms, 1.25)
+        self.assertEqual(self.module.call.call_count, 5)
+
+    def test_warmup_error_retries(self):
+        bundle.begin_recording(self.root, {})
+        self.module.call.side_effect = [RuntimeError("transient launch failure"), None]
+        ms, _ = self.scheduler.benchmark_codegened_module(self.module)
+        self.assertEqual(ms, float("inf"))
+        self.assertFalse(self.path.exists())
+        self.assertEqual(bundle.read_events(self.root)[-1]["reason"], "warmup_failed")
+        ms, _ = self.scheduler.benchmark_codegened_module(self.module)
+        self.assertEqual(ms, 1.25)
+        self.assertEqual(self.module.call.call_count, 2)
+        self.benchmark.assert_called_once()
+
+    def test_nonfinite_timings_retry_and_finite_timing_hits(self):
+        bundle.atomic_write(self.path, b"inf")
+        self.benchmark.side_effect = [float("nan"), float("inf"), 1.25]
+        ms, _ = self.scheduler.benchmark_codegened_module(self.module)
+        self.assertEqual(ms, float("inf"))
+        self.assertEqual(self.path.read_text(), "inf")
+        bundle.begin_recording(self.root, {})
+        ms, _ = self.scheduler.benchmark_codegened_module(self.module)
+        self.assertEqual(ms, float("inf"))
+        self.assertEqual(
+            bundle.read_events(self.root)[-1]["reason"], "nonfinite_timing"
+        )
+        for _ in range(2):
+            ms, _ = self.scheduler.benchmark_codegened_module(self.module)
+            self.assertEqual(ms, 1.25)
+        self.assertEqual(self.module.call.call_count, 3)
+        self.assertEqual(self.benchmark.call_count, 3)
+        self.assertEqual(self.path.read_text(), "1.25")
 
 
 if __name__ == "__main__":

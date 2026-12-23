@@ -33,11 +33,14 @@ from torch.compiler._cache import (
 from torch.utils._filelock import FileLock
 from torch.utils._ordered_set import OrderedSet
 
+from .. import config
 from .cache_dir_utils import cache_dir
 
 
 if TYPE_CHECKING:
     from collections.abc import Iterator
+
+    from torch.utils._config_module import ContextDecorator
 
 
 log: logging.Logger = logging.getLogger(__name__)
@@ -48,6 +51,24 @@ SCHEMA = 2
 _PATH = re.compile(r"[a-z0-9]{2}/[a-z0-9]{32,128}\.(best_config|kernel_perf)")
 _MARKER = ".benchmark_file_cache.json"
 _RECORDING = ".benchmark_recording"
+SPILL_REJECTIONS = "spill_rejections"
+ASSERTION_FALLBACKS = "assertion_fallbacks"
+_FEATURES = frozenset((SPILL_REJECTIONS, ASSERTION_FALLBACKS))
+
+
+def scoped_features(features: frozenset[str]) -> ContextDecorator:
+    if not isinstance(features, frozenset) or not features <= _FEATURES:
+        raise ValueError(f"invalid benchmark cache features: {features!r}")
+    return config.patch({"triton.benchmark_cache_features": tuple(sorted(features))})
+
+
+def feature_enabled(name: str) -> bool:
+    features = config.triton.benchmark_cache_features
+    if not isinstance(features, (tuple, list)) or any(
+        not isinstance(feature, str) or feature not in _FEATURES for feature in features
+    ):
+        raise ValueError(f"invalid benchmark cache features: {features!r}")
+    return name in features
 
 
 def encode(value: Any) -> bytes:
@@ -172,7 +193,7 @@ def validate_payload(path: str, data: bytes) -> type[CacheArtifact]:
         _parse_performance(data, portable=True)
         return KernelPerformanceCacheArtifact
 
-    from .autotune_cache import AutotuneCacheArtifact
+    from .autotune_cache import AssertionFallbackCacheArtifact, AutotuneCacheArtifact
 
     winner = _decode(data)
     if not isinstance(winner, dict) or not isinstance(winner.get("configs_hash"), str):
@@ -187,6 +208,8 @@ def validate_payload(path: str, data: bytes) -> type[CacheArtifact]:
         _finite(winner)
     except RecursionError as error:
         raise ValueError("benchmark JSON nesting is too deep") from error
+    if winner.get("assertion_first_config") is True:
+        return AssertionFallbackCacheArtifact
     return AutotuneCacheArtifact
 
 
@@ -600,6 +623,15 @@ def record_remote_winner(path: str, winner: Any, accepted: bool) -> None:
 
 def record_winner(path: str, accepted: bool, reason: str) -> None:
     _record(path, "winner_accepted" if accepted else "winner_rejected", reason)
+
+
+def record_performance_rejection(
+    path: str, reason: str, *, reused: bool = False
+) -> None:
+    outcome = (
+        "performance_rejection_reused" if reused else "performance_benchmark_rejected"
+    )
+    _record(path, outcome, reason)
 
 
 def record_write(path: str) -> None:

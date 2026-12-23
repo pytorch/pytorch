@@ -58,7 +58,12 @@ from ..remote_cache import (
     RemoteCache,
     RemoteCacheJsonSerde,
 )
-from .benchmark_file_cache import record_remote_winner, record_winner, record_write
+from .benchmark_file_cache import (
+    digest,
+    record_remote_winner,
+    record_winner,
+    record_write,
+)
 from .hints import InductorMeta, KERNEL_CONFIGS_NAME
 from .triton_compat import Config, HAS_WARP_SPEC
 
@@ -122,6 +127,16 @@ class AutotuneCacheArtifact(CacheArtifact):
                 f"Expected bytes after encoding, got {type(content_bytes)}"
             )
         return content_bytes
+
+
+@CacheArtifactFactory.register
+class AssertionFallbackCacheArtifact(AutotuneCacheArtifact):
+    """An untimed assertion fallback lives under its own local cache key."""
+
+    @override
+    @staticmethod
+    def type() -> str:
+        return "autotune_assertion_fallback"
 
 
 @dataclasses.dataclass
@@ -353,6 +368,64 @@ class AutotuneCache:
             else:
                 log.warning("Warning, failed to recreate remote cache after pickling")
                 self.remote_cache = None
+
+    @staticmethod
+    def _assertion_fallback_key(key: str) -> str:
+        filename = os.path.basename(key)
+        identity = digest(f"assertion_first_config:{filename}".encode())
+        return os.path.join(os.path.dirname(key), f"{identity}.best_config")
+
+    def _assertion_fallback_record(self, config: Config) -> JsonDataTy:
+        data = _serialize_best_config(config, self.configs_hash, 0, False, None)
+        data.pop("time_taken_ms")
+        data.pop("triton_cache_hash")
+        data["assertion_first_config"] = True
+        return data
+
+    def read_assertion_fallback(self, first_config: Config) -> bool:
+        if self.local_cache is None:
+            return False
+        cache, key = self.local_cache
+        key = self._assertion_fallback_key(key)
+        try:
+            saved = cache.get(key)
+        except (OSError, ValueError):
+            record_winner(key, False, "assertion_fallback_unreadable")
+            return False
+        accepted = self._assertion_fallback_record(first_config) == saved
+        if accepted:
+            self._record_assertion_fallback(key, saved)
+        record_winner(
+            key,
+            accepted,
+            (
+                "assertion_fallback_candidate"
+                if saved is not None
+                else "assertion_fallback_missing"
+            ),
+        )
+        return accepted
+
+    def _record_assertion_fallback(self, key: str, data: JsonDataTy) -> None:
+        CacheArtifactRecorder(
+            AssertionFallbackCacheArtifact.type(),
+            self._artifact_key_from_local_cache_key(key),
+        ).record(data)
+
+    def save_assertion_fallback(self, config: Config) -> None:
+        if self.local_cache is not None:
+            cache, key = self.local_cache
+            key = self._assertion_fallback_key(key)
+            data = self._assertion_fallback_record(config)
+            try:
+                cache.put(key, data)
+            except OSError:
+                log.warning(
+                    "Unable to save assertion fallback at %s", key, exc_info=True
+                )
+                return
+            self._record_assertion_fallback(key, data)
+            record_write(key)
 
     # Save the config in the caches
     def save(

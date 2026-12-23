@@ -364,6 +364,7 @@ class CacheArtifactManager:
         )
         from torch._inductor.codecache import InductorCacheArtifact  # noqa: F401
         from torch._inductor.runtime.autotune_cache import (  # noqa: F401
+            AssertionFallbackCacheArtifact,
             AutotuneCacheArtifact,
         )
         from torch._inductor.runtime.benchmark_file_cache import (  # noqa: F401

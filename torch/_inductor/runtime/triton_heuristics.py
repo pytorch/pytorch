@@ -821,6 +821,10 @@ class CachingAutotuner(KernelInterface):
     # Rebuilds the kernel from source once fn.fn was dropped for pickling. None
     # when the kernel cannot be rebuilt, as when torch.compiler.precompile froze it.
     _reload_kernel: Callable[[], CachingAutotuner] | None = None
+    autotune_cache: AutotuneCache | None = None
+    _use_assertion_fallback_cache = False
+    _assertion_first_config: Config | None = None
+    _assertion_retry_configs: list[Config] | None = None
     # The state set after __init__ that falling back keeps, rather than taking the
     # unpinned instance's: the held lock, and the launch a lazy precompile from run()
     # is part of.
@@ -1150,16 +1154,56 @@ class CachingAutotuner(KernelInterface):
                 return
         try:
             self._precompile_worker()
-            if key is not None and self.is_statically_launchable():
+            if (
+                key is not None
+                and not self._assertion_retry_configs
+                and self.is_statically_launchable()
+            ):
                 TritonBundler.put_static_autotuner(key, self)
             self._make_launchers()
         except _PINNED_CONFIG_ERRORS as e:
-            if self.fallback is None:
+            if self._assertion_retry_configs:
+                self._ensure_kernel_loaded()
+                self.release_benchmark_artifacts()
+                self.configs = self._assertion_retry_configs
+                self._assertion_retry_configs = []
+            elif self.fallback is not None:
+                self._fall_back_to_tuning(e)
+            else:
                 raise
-            self._fall_back_to_tuning(e)
             self._precompile_locked(key)
             return
-        self._dynamic_scale_rblock()
+        if not self._assertion_retry_configs:
+            self._dynamic_scale_rblock()
+
+    def enable_assertion_fallback_cache(self) -> None:
+        self._use_assertion_fallback_cache = bool(
+            self.inductor_meta.get("asserts_need_real_inputs")
+        )
+        if (
+            self._use_assertion_fallback_cache
+            and self.configs
+            and len(self.configs) > 1
+        ):
+            self._assertion_first_config = self.configs[0]
+
+    def _assertion_fallback_cache(self) -> AutotuneCache | None:
+        return self.autotune_cache if self._use_assertion_fallback_cache else None
+
+    def _try_compile_assertion_fallback(self, configs: list[Config]) -> bool:
+        if len(configs) < 2 or self._assertion_retry_configs is not None:
+            return False
+        cache = self._assertion_fallback_cache()
+        first_config = configs[0]
+        if cache is None or not cache.read_assertion_fallback(first_config):
+            return False
+        try:
+            self.compile_results = [self._precompile_config(first_config)]
+        except _PINNED_CONFIG_ERRORS:
+            return False
+        self._assertion_retry_configs = configs
+        self.configs = None
+        return True
 
     def _fall_back_to_tuning(self, e: Exception) -> None:
         # The pinned config fit the GPU it was tuned on; this one may be smaller, which
@@ -1213,6 +1257,10 @@ class CachingAutotuner(KernelInterface):
                 self.configs, self.autotune_cache_info = read_autotune_cache(
                     self.first_launch_autotune_cache, self.configs, self.inductor_meta
                 )
+        if self._use_assertion_fallback_cache and self._try_compile_assertion_fallback(
+            self.configs
+        ):
+            return
 
         compile_results = []
         exc_msg = ""
@@ -1533,7 +1581,9 @@ class CachingAutotuner(KernelInterface):
                 if len(launchers) == 0:
                     result = self.compile_results[-1]
                     config = result.config
-                    out_of_resources = isinstance(exc, _OUT_OF_RESOURCES_ERRORS)
+                    out_of_resources = not self._assertion_retry_configs and isinstance(
+                        exc, _OUT_OF_RESOURCES_ERRORS
+                    )
                     if (
                         out_of_resources
                         and (
@@ -1685,8 +1735,11 @@ class CachingAutotuner(KernelInterface):
     )
 
     def _attr_carrying_configs(self) -> dict[str, list[Config]]:
+        first = self._assertion_first_config
         return {
             "configs": list(getattr(self, "configs", None) or ()),
+            "_assertion_first_config": [] if first is None else [first],
+            "_assertion_retry_configs": self._assertion_retry_configs or [],
             "compile_results": [
                 result.config for result in getattr(self, "compile_results", ())
             ],
@@ -2667,12 +2720,22 @@ class CachingAutotuner(KernelInterface):
         """
         if not self.launchers:
             self.precompile()
-        had_choices = self.has_tuning_choices()
+        had_choices = self.has_tuning_choices() or bool(self._assertion_retry_configs)
         launcher = self.launchers[0]
         self._keep_launcher(launcher)
         TritonBundler.put_winner(launcher.cache_hash)
         if launcher.store_cubin:
             self._save_kernel_binary(stream, launcher)
+        if (
+            had_choices
+            and not self._assertion_retry_configs
+            and (cache := self._assertion_fallback_cache()) is not None
+            and (self.autotune_cache_info or {}).get("autotune_cache_state") == "miss"
+            and self._assertion_first_config is not None
+            and triton_config_to_hashable(launcher.config)
+            == triton_config_to_hashable(self._assertion_first_config)
+        ):
+            cache.save_assertion_fallback(launcher.config)
         return had_choices
 
     def has_tuning_choices(self):
@@ -4676,6 +4739,7 @@ def _cached_autotune(
                 # removed above, so a cache made from the tuner's configs then would
                 # not find the entry.
                 tuner.first_launch_autotune_cache = autotune_cache
+        tuner.autotune_cache = autotune_cache
         return tuner
 
     return decorator
