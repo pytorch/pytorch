@@ -5,7 +5,9 @@ import torch
 import math
 from torch.ao.quantization import (
     FakeQuantize,
+    MinMaxObserver,
     MovingAverageMinMaxObserver,
+    PerChannelMinMaxObserver,
     default_observer,
     default_fixed_qparams_range_0to1_fake_quant,
 )
@@ -998,6 +1000,29 @@ class TestFakeQuantizeOps(TestCase):
 
     def test_numerical_consistency_per_channel(self):
         self._test_numerical_consistency('per_channel')
+
+    def test_learnable_fake_quant_grad_scaling_empty_input(self):
+        # use_grad_scaling divides by X.numel(), so an empty input used to
+        # raise ZeroDivisionError. It should behave like use_grad_scaling=False.
+        configs = [
+            (MinMaxObserver, {}),
+            (PerChannelMinMaxObserver,
+             {"channel_len": 3, "ch_axis": 1, "qscheme": torch.per_channel_affine}),
+        ]
+        for observer, kwargs in configs:
+            results = []
+            for use_grad_scaling in (True, False):
+                fq = _LearnableFakeQuantize(
+                    observer, quant_min=0, quant_max=255,
+                    use_grad_scaling=use_grad_scaling, **kwargs)
+                fq.enable_param_learning()
+                X = torch.randn(0, 3, requires_grad=True)
+                Y = fq(X)
+                Y.sum().backward()
+                self.assertEqual(Y.shape, X.shape)
+                self.assertEqual(X.grad.shape, X.shape)
+                results.append((fq.scale.grad.clone(), fq.zero_point.grad.clone()))
+            self.assertEqual(results[0], results[1])
 
     def _test_numerical_consistency(self, test_type):
         r"""Comparing numerical consistency between quantize/dequantize op and the fake quantize op across devices and dtypes
