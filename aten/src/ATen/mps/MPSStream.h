@@ -170,6 +170,7 @@ class TORCH_API MPSStream {
   };
   std::mutex _commandBufferErrorMutex;
   std::optional<CommandBufferError> _commandBufferError;
+  MTLComputeCommandEncoder_t _profilingEncoder = nil;
 
   // use synchronize() to access any of these commit functions outside MPSStream
   void commit();

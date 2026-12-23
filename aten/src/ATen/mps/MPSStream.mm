@@ -134,9 +134,12 @@ id<MTLComputeCommandEncoder> MPSStream::commandEncoder() {
   markWorkEncoded();
 
   if (C10_UNLIKELY(MetalKernelNames::current)) {
-    auto profiler = [[MPSProfilingEncoder new] autorelease];
-    profiler.encoder = _commandEncoder;
-    return (id<MTLComputeCommandEncoder>)profiler;
+    if (!_profilingEncoder) {
+      auto profiler = [MPSProfilingEncoder new];
+      profiler.encoder = _commandEncoder;
+      _profilingEncoder = (id<MTLComputeCommandEncoder>)profiler;
+    }
+    return _profilingEncoder;
   }
   return _commandEncoder;
 }
@@ -228,6 +231,8 @@ void MPSStream::commitAndContinue() {
 void MPSStream::endKernelCoalescing() {
   if (_commandEncoder) {
     [_commandEncoder endEncoding];
+    [_profilingEncoder release];
+    _profilingEncoder = nil;
     [_commandEncoder release];
     _commandEncoder = nil;
   }

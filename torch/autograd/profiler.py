@@ -802,7 +802,7 @@ class profile:
                     if cuda_time > 0:
                         fe.append_kernel(fe.name, fe.device_index, cuda_time)
                         fe.is_legacy = True
-                elif mps_built:
+                if mps_built:
                     for name in kineto_event.metal_kernels():
                         fe.append_kernel(name, 0, None)
             all_function_events.append(fe)

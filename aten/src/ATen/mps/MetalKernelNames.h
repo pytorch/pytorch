@@ -13,7 +13,13 @@ struct MetalKernelNames {
   MetalKernelNames* previous = std::exchange(current, this);
 
   ~MetalKernelNames() {
-    current = previous;
+    // Overlapping profiler scopes can close out of order.
+    for (auto** link = &current; *link; link = &(*link)->previous) {
+      if (*link == this) {
+        *link = previous;
+        break;
+      }
+    }
   }
 };
 
