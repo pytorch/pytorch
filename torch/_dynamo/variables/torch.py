@@ -140,6 +140,7 @@ from .torch_function import (
     TensorWithTFOverrideVariable,
     TorchFunctionModeStackVariable,
 )
+from .torch_schema import detect_generator_reconstruction_tensor_mutations
 
 
 try:
@@ -592,6 +593,16 @@ class TorchCtxManagerClassVariable(BaseTorchVariable):
             else:
                 return GradModeVariable.create(tx, False)
         elif self.value is torch.cuda.use_mem_pool:
+            no_grow = kwargs.pop("no_grow", None)
+            if no_grow is not None and not (
+                no_grow.is_python_constant() and no_grow.as_python_constant() is False
+            ):
+                unimplemented(
+                    gb_type="torch.cuda.use_mem_pool with no_grow",
+                    context=f"no_grow={no_grow}",
+                    explanation="Dynamo doesn't support torch.cuda.use_mem_pool(no_grow=True).",
+                    hints=["Enter the context outside the compiled region."],
+                )
             unexpected_kwargs = [k for k in kwargs if k not in ("pool", "device")]
             if unexpected_kwargs:
                 raise_type_error(
@@ -3347,6 +3358,8 @@ class TorchInGraphFunctionVariable(BaseTorchVariable):
             )
             install_guard(current_device_source.make_guard(GuardBuilder.EQUALS_MATCH))
             arg = args[0].as_python_constant()
+            device_module = torch.get_device_module(device_type)
+            prior_device = device_module.current_device()
             prev = fn(arg)
             tx.output.create_node(
                 "call_function",
@@ -3354,8 +3367,9 @@ class TorchInGraphFunctionVariable(BaseTorchVariable):
                 (arg,),
                 {},
             )
-            device_module = torch.get_device_module(device_type)
-            tx.output.add_cleanup_hook(lambda: device_module.set_device(prev))
+            tx.output.add_cleanup_hook(
+                lambda: device_module._maybe_exchange_device(prior_device)
+            )
             return VariableTracker.build(tx, prev)
 
         @register(torch.cuda._exchange_device)
@@ -4117,7 +4131,7 @@ For now, dynamo will explicitly graph break when it encounters user code with th
             if tx.fake_mode and tx.fake_mode.shape_env:
                 ctx = tx.fake_mode.shape_env.ignore_fresh_unbacked_symbols
 
-        with ctx():
+        with ctx(), detect_generator_reconstruction_tensor_mutations(tx, args, kwargs):
             tensor_variable = wrap_fx_proxy(
                 tx=tx,
                 proxy=tx.output.create_proxy(

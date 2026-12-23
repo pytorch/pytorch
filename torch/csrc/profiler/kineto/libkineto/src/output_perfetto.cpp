@@ -88,6 +88,7 @@
 #include "protos/kineto_track_event.pbzero.h"
 #endif
 
+#include "ActivityBuffers.h"
 #include "Config.h"
 #include "EnvMetadata.h"
 #include "MetadataFieldCatalog.h"
@@ -352,7 +353,7 @@ constexpr uint32_t kClockId = perfetto::protos::pbzero::BUILTIN_CLOCK_REALTIME;
 void setGpuTrackDescriptor(
     perfetto::protos::pbzero::TrackDescriptor* descriptor,
     std::optional<int32_t> gpuId = std::nullopt,
-    std::optional<uint64_t> hwQueueIid = std::nullopt,
+    std::optional<uint64_t> hwQueueId = std::nullopt,
     std::optional<uint64_t> logicalQueueId = std::nullopt,
     std::optional<uint32_t> gpuDomainId = std::nullopt) {
   auto* gpu =
@@ -362,8 +363,8 @@ void setGpuTrackDescriptor(
   if (gpuId) {
     gpu->set_gpu_id(*gpuId);
   }
-  if (hwQueueIid) {
-    gpu->set_hw_queue_iid(*hwQueueIid);
+  if (hwQueueId) {
+    gpu->set_hw_queue_id(*hwQueueId);
   }
   if (logicalQueueId) {
     gpu->set_logical_queue_id(*logicalQueueId);
@@ -650,12 +651,14 @@ bool writeAll(int fd, const char* data, size_t size) {
     ssize_t written = ::write(fd, data + offset, size - offset);
 #endif
     if (written < 0) {
-      if (errno == EINTR) {
+      const int savedErrno = errno;
+      if (savedErrno == EINTR) {
         continue;
       }
       LOG(ERROR) << "PerfettoTraceLogger: failed writing trace to fd: "
                  // @lint-ignore CLANGTIDY facebook-hte-BadCall-strerror
-                 << std::strerror(errno);
+                 << std::strerror(savedErrno);
+      errno = savedErrno;
       return false;
     }
     if (written == 0) {
@@ -1943,7 +1946,7 @@ struct KernelLaunchInfo {
   // reports no queue id. Both the display name and the key the queue interns
   // under.
   std::optional<std::string> hwQueueName;
-  // ROCm global hardware queue handle (kineto "hsa_queue"). Drives the
+  // Process-local ROCm queue ID (kineto "hsa_queue"). Drives the
   // `hw_queue_iid`; also left in `remaining` for the dynamic fallback.
   std::optional<uint64_t> hsaQueue;
   // CUDA context id (kineto "context") — distinct from the per-process
@@ -2177,6 +2180,7 @@ bool emitGpuHwQueueSpecIfNew(
     perfetto::protos::pbzero::InternedData& interned,
     KinetoIncrementalState& state,
     uint64_t hwQueueIid,
+    std::optional<uint64_t> hwQueueId,
     const std::string& name) {
   if (!state.gpuHwQueueInterned.insert(hwQueueIid).second) {
     return false;
@@ -2185,6 +2189,9 @@ bool emitGpuHwQueueSpecIfNew(
       InternedGpuRenderStageSpecification_RenderStageCategory;
   auto* spec = interned.add_gpu_specifications();
   spec->set_iid(hwQueueIid);
+  if (hwQueueId) {
+    spec->set_hw_queue_id(*hwQueueId);
+  }
   spec->set_name(name);
   spec->set_category(Cat::COMPUTE);
   return true;
@@ -2234,6 +2241,28 @@ PerfettoTraceLogger::PerfettoTraceLogger(
   profilerTrackUuid_ = nextUuid_++;
 }
 
+PerfettoTraceLogger::PerfettoTraceLogger(
+    const std::string& traceFileName,
+    bool packet_compression_enabled,
+    size_t drain_every_n_events)
+    : PerfettoTraceLogger(packet_compression_enabled, drain_every_n_events) {
+  traceFileName_ = traceFileName;
+  if (traceFileName_.empty()) {
+    outputWriteFailed_ = true;
+    writeError_ = std::make_error_code(std::errc::invalid_argument);
+    LOG(ERROR) << "PerfettoTraceLogger: empty trace output filename";
+  }
+}
+
+PerfettoTraceLogger::PerfettoTraceLogger(
+    const char* traceFileName,
+    bool packet_compression_enabled,
+    size_t drain_every_n_events)
+    : PerfettoTraceLogger(
+          traceFileName ? std::string(traceFileName) : std::string(),
+          packet_compression_enabled,
+          drain_every_n_events) {}
+
 uint64_t PerfettoTraceLogger::encodeRankEventId(uint64_t correlationId) const {
   if (correlationId == kNoCorrelationId) {
     return kNoCorrelationId;
@@ -2250,15 +2279,19 @@ bool PerfettoTraceLogger::initializeOutputStream(const std::string& filename) {
   writer_.reset();
   openedOutputFileName_.clear();
   outputWriteFailed_ = false;
+  writeError_.clear();
   finalized_ = false;
 
+  errno = 0;
   outputFd_ = openOutputFd(filename.c_str());
   if (outputFd_ < 0) {
     outputWriteFailed_ = true;
+    const int err = errno != 0 ? errno : EIO;
+    writeError_ = std::error_code(err, std::generic_category());
     LOG(ERROR) << "PerfettoTraceLogger: failed to open output file "
                << filename
                // @lint-ignore CLANGTIDY facebook-hte-BadCall-strerror
-               << ": " << std::strerror(errno);
+               << ": " << std::strerror(err);
     return false;
   }
   outputFileName_ = filename;
@@ -2270,11 +2303,14 @@ bool PerfettoTraceLogger::initializeOutputStream(const std::string& filename) {
 
   const std::vector<uint8_t> preamble =
       buildTracePreamble(writer->machineId, &writer->realtimeSampleNs);
+  errno = 0;
   if (!writeAll(
           outputFd_,
           reinterpret_cast<const char*>(preamble.data()),
           preamble.size())) {
     outputWriteFailed_ = true;
+    writeError_ =
+        std::error_code(errno != 0 ? errno : EIO, std::generic_category());
     closeOutputFd(outputFd_);
     outputFd_ = -1;
     std::error_code ec;
@@ -2306,7 +2342,7 @@ std::string PerfettoTraceLogger::finalizeOutputFile(
   // Derive the final .pftrace filename from the JSON trace filename.
   setOutputFileName(jsonTraceFileName);
   std::string finalFileName = getOutputFileName();
-  finalizeTrace();
+  flushAndCloseOutput();
   openedOutputFileName_.clear();
   if (outputWriteFailed_ || tempFileName.empty()) {
     if (!tempFileName.empty()) {
@@ -2333,17 +2369,23 @@ std::string PerfettoTraceLogger::finalizeOutputFile(
 }
 
 PerfettoTraceLogger::~PerfettoTraceLogger() {
-  // Destructors must not let exceptions escape — finalizeTrace touches
-  // the perfetto SDK which can throw on internal errors.
+  // Destructors must not let exceptions escape — flushing touches the
+  // perfetto writer which can throw on internal errors.
   try {
-    finalizeTrace();
+    flushAndCloseOutput();
   } catch (const std::exception& e) {
-    LOG(ERROR) << "PerfettoTraceLogger::~PerfettoTraceLogger: finalizeTrace "
-                  "threw: "
+    LOG(ERROR) << "PerfettoTraceLogger::~PerfettoTraceLogger: flush threw: "
                << e.what();
   } catch (...) {
-    LOG(ERROR) << "PerfettoTraceLogger::~PerfettoTraceLogger: finalizeTrace "
-                  "threw unknown exception";
+    LOG(ERROR) << "PerfettoTraceLogger::~PerfettoTraceLogger: flush threw "
+                  "unknown exception";
+  }
+  // If destroyed after `handleTraceStart` without finalizing, remove the
+  // unfinished `.tmp` file so it is not left orphaned on disk.
+  if (!traceFileName_.empty() && !openedOutputFileName_.empty()) {
+    std::error_code removeEc;
+    std::filesystem::remove(openedOutputFileName_, removeEc);
+    openedOutputFileName_.clear();
   }
 }
 
@@ -2880,6 +2922,12 @@ bool isHostApiActivityType(libkineto::ActivityType t) {
 void PerfettoTraceLogger::handleTraceStart(
     const std::unordered_map<std::string, std::string>& metadata,
     const std::string& deviceProperties) {
+  if (!traceFileName_.empty() && outputFd_ < 0 && !writeError_) {
+    if (!initializeOutputStream(traceFileName_ + ".tmp")) {
+      return;
+    }
+  }
+
   // Resolve the distributed identity from the trace's `distributedInfo`
   // metadata. This is the earliest point the metadata is available; it gates
   // the rank-specific event behavior (event-id tagging, process `rank`
@@ -3225,7 +3273,9 @@ void PerfettoTraceLogger::handleTraceStart(
 // that `GenericActivityProfiler` drives directly gets them in `finalizeTrace`,
 // after the activities, so there a host thread track has no name and device
 // work finds no resource.
-void PerfettoTraceLogger::handleDeviceInfo(const libkineto::DeviceInfo& info) {
+void PerfettoTraceLogger::handleDeviceInfo(
+    const libkineto::DeviceInfo& info,
+    int64_t /*time*/) {
   if (info.id == static_cast<int64_t>(libkineto::processId())) {
     hostProcessName_ = info.name;
   } else {
@@ -3241,7 +3291,8 @@ void PerfettoTraceLogger::handleDeviceInfo(const libkineto::DeviceInfo& info) {
 }
 
 void PerfettoTraceLogger::handleResourceInfo(
-    const libkineto::ResourceInfo& info) {
+    const libkineto::ResourceInfo& info,
+    int64_t /*time*/) {
   if (info.deviceId == static_cast<int64_t>(libkineto::processId())) {
     auto& thread = hostThreads_[info.id];
     thread.name = info.name;
@@ -3650,7 +3701,8 @@ PerfettoTraceLogger::GenericGpuHardwareTracks PerfettoTraceLogger::
         int64_t rootDeviceId,
         int64_t queueDeviceId,
         uint64_t hwQueueIid,
-        const HwQueueKey& hwQueueKey) {
+        const HwQueueKey& hwQueueKey,
+        std::string_view queueName) {
   auto& byQueue = genericGpuHardwareTracksByQueue_[queueDeviceId];
   if (auto cached = byQueue.find(hwQueueIid); cached != byQueue.end()) {
     return cached->second;
@@ -3669,23 +3721,30 @@ PerfettoTraceLogger::GenericGpuHardwareTracks PerfettoTraceLogger::
     tracks.channelsUuid = channelsIt->second;
   }
 
-  // hw_queue_iid is scoped to the producer's trusted packet sequence and is
-  // allocated in first-seen order. Include it in the source descriptor UUID
-  // identity so the same semantic queue recorded by two sessions can bind to
-  // different sequence-local IIDs without reserving one UUID inconsistently.
-  // Equivalent sources still merge visually through normal sibling merging.
-  const std::string descriptorKey = makeGenericGpuQueueKey(
-                                        static_cast<uint8_t>(hwQueueKey.kind),
-                                        hwQueueKey.deviceId,
-                                        hwQueueKey.id) +
-      "_iid_" + std::to_string(hwQueueIid);
-  auto [queueIt, queueInserted] =
-      genericGpuHwQueueUuidByKey_.try_emplace(descriptorKey, 0);
-  if (queueInserted) {
-    queueIt->second =
-        getOrCreateGenericGpuTrackUuid("hardware_queue_" + descriptorKey);
+  const std::string descriptorKey = queueName.empty()
+      ? makeGenericGpuQueueKey(
+            static_cast<uint8_t>(hwQueueKey.kind),
+            hwQueueKey.deviceId,
+            hwQueueKey.id)
+      : fmt::format("named_{}_{}", queueDeviceId, queueName);
+  tracks.queueUuid =
+      getOrCreateGenericGpuTrackUuid("hardware_queue_" + descriptorKey);
+
+  // Preserve GPU-scoped CUPTI channel IDs. Keep derived IDs above the
+  // 32-bit channel range and independent of sequence-local interning order.
+  constexpr uint64_t kDerivedId = uint64_t{1} << 63;
+  if (!queueName.empty()) {
+    tracks.hwQueueId = fnv1a64(descriptorKey) | kDerivedId;
+  } else if (hwQueueKey.kind == HwQueueKey::Kind::Channel) {
+    tracks.hwQueueId = hwQueueKey.id;
+  } else {
+    // HSA queue IDs and stream fallbacks are process-local. The key already
+    // includes the kind, device and raw ID. For HSA it deliberately excludes
+    // the HIP stream: multiple streams may share one queue.
+    const auto hash =
+        fnv1a64(fmt::format("{}_{}", processUuid_, descriptorKey));
+    tracks.hwQueueId = hash | kDerivedId;
   }
-  tracks.queueUuid = queueIt->second;
   byQueue.emplace(hwQueueIid, tracks);
   return tracks;
 }
@@ -4138,7 +4197,7 @@ void PerfettoTraceLogger::emitGpuRenderStage(
   //   1. `hwQueueIidOverride` (fixed lane, e.g. fallback GPU_USER_ANNOTATION)
   //   2. `launchInfo.hwQueueName` (producer-supplied queue name, e.g. MTIA)
   //   3. `launchInfo.channel` (CUPTI HW `channelID`)
-  //   4. `launchInfo.hsaQueue` (ROCm global `hsa_queue` handle)
+  //   4. `launchInfo.hsaQueue` (process-local ROCm `hsa_queue` ID)
   //   5. registered subdevice resource name (cached on `ResourceEntry`)
   //   6. stream id fallback
   HwQueueKey hwQueueKey{};
@@ -4159,9 +4218,11 @@ void PerfettoTraceLogger::emitGpuRenderStage(
   const bool hasSubdeviceResourceName =
       subdeviceResource != nullptr && !subdeviceResource->name.empty();
   uint64_t hwQueueIid{};
+  std::string_view queueName;
   if (hwQueueIidOverride) {
     hwQueueIid = *hwQueueIidOverride;
   } else if (hasLaunchHwQueueName) {
+    queueName = *launchInfo.hwQueueName;
     if (hasSubdeviceResourceName &&
         subdeviceResource->name == *launchInfo.hwQueueName) {
       if (subdeviceResource->hwQueueIid == 0) {
@@ -4175,6 +4236,7 @@ void PerfettoTraceLogger::emitGpuRenderStage(
     }
   } else if (
       hasSubdeviceResourceName && !launchInfo.channel && !launchInfo.hsaQueue) {
+    queueName = subdeviceResource->name;
     if (subdeviceResource->hwQueueIid == 0) {
       subdeviceResource->hwQueueIid = getOrCreateHwQueueIid(
           std::to_string(rawDeviceId) + ":" + subdeviceResource->name);
@@ -4197,8 +4259,7 @@ void PerfettoTraceLogger::emitGpuRenderStage(
         cachedQueueName = std::string(isHip ? "Queue #" : "Channel #") +
             std::to_string(*launchInfo.channel);
       } else if (launchInfo.hsaQueue) {
-        // The raw HSA queue handle is a large pointer-like value; remap it to a
-        // small per-device ordinal for display.
+        // Display a small per-device ordinal rather than the raw HSA queue ID.
         const uint64_t displayIndex =
             getOrCreateHsaQueueDisplayIndex(deviceId, *launchInfo.hsaQueue);
         cachedQueueName = "Queue #" + std::to_string(displayIndex);
@@ -4216,7 +4277,10 @@ void PerfettoTraceLogger::emitGpuRenderStage(
   const std::optional<GenericGpuHardwareTracks> hardwareTracks =
       hasConcreteGpu && !hwQueueIidOverride
       ? std::make_optional(getOrCreateGenericGpuHardwareTracks(
-            deviceId, rawDeviceId, hwQueueIid, hwQueueKey))
+            deviceId, rawDeviceId, hwQueueIid, hwQueueKey, queueName))
+      : std::nullopt;
+  const std::optional<uint64_t> hwQueueId = hardwareTracks
+      ? std::make_optional(hardwareTracks->hwQueueId)
       : std::nullopt;
   const std::string_view customLogicalApiName =
       customRenderStageLogicalApiName(activity.type());
@@ -4258,7 +4322,7 @@ void PerfettoTraceLogger::emitGpuRenderStage(
                 descriptor->set_sibling_order_rank(
                     static_cast<int32_t>(subdeviceResource->sortIndex));
               }
-              setGpuTrackDescriptor(descriptor, std::nullopt, hwQueueIid);
+              setGpuTrackDescriptor(descriptor, std::nullopt, hwQueueId);
             });
       } else {
         emitPhysicalGpuRootDescriptor(ctx, deviceId);
@@ -4279,7 +4343,7 @@ void PerfettoTraceLogger::emitGpuRenderStage(
             [&](perfetto::protos::pbzero::TrackDescriptor* descriptor) {
               descriptor->set_parent_uuid(hardwareTracks->channelsUuid);
               descriptor->set_name(resolveQueueName());
-              setGpuTrackDescriptor(descriptor, std::nullopt, hwQueueIid);
+              setGpuTrackDescriptor(descriptor, std::nullopt, hwQueueId);
             });
       }
     }
@@ -4357,7 +4421,7 @@ void PerfettoTraceLogger::emitGpuRenderStage(
       emitGpuStaticInternedData(*interned, *state, api);
       if (needHwQueueSpec) {
         emitGpuHwQueueSpecIfNew(
-            *interned, *state, hwQueueIid, resolveQueueName());
+            *interned, *state, hwQueueIid, hwQueueId, resolveQueueName());
       }
       if (nameItem.isNew) {
         writeInternedEventName(*interned, nameItem.iid, name);
@@ -4947,7 +5011,6 @@ void PerfettoTraceLogger::drainToFile() {
     drainedCount_ = enqueuedCount_;
     return;
   }
-
 #if KINETO_HAS_PERFETTO_ZSTD
   if (packet_compression_enabled_) {
     const size_t bound = ZSTD_compressBound(rawBatch.size());
@@ -4963,11 +5026,16 @@ void PerfettoTraceLogger::drainToFile() {
       wrapper->add_packet()->set_zstd_compressed_packets(
           compressed.data(), compressedSize);
       const std::vector<uint8_t> framed = wrapper.SerializeAsArray();
+      errno = 0;
       if (!writeAll(
               outputFd_,
               reinterpret_cast<const char*>(framed.data()),
               framed.size())) {
         outputWriteFailed_ = true;
+        if (!writeError_) {
+          writeError_ = std::error_code(
+              errno != 0 ? errno : EIO, std::generic_category());
+        }
         return;
       }
       drainedCount_ = enqueuedCount_;
@@ -4981,17 +5049,40 @@ void PerfettoTraceLogger::drainToFile() {
   (void)packet_compression_enabled_;
 #endif
 
+  errno = 0;
   if (!writeAll(
           outputFd_,
           reinterpret_cast<const char*>(rawBatch.data()),
           rawBatch.size())) {
     outputWriteFailed_ = true;
+    if (!writeError_) {
+      writeError_ =
+          std::error_code(errno != 0 ? errno : EIO, std::generic_category());
+    }
     return;
   }
   drainedCount_ = enqueuedCount_;
 }
 
-void PerfettoTraceLogger::finalizeTrace() {
+void PerfettoTraceLogger::handleGenericActivity(
+    const libkineto::GenericTraceActivity& activity) {
+  handleActivity(activity);
+}
+
+void PerfettoTraceLogger::finalizeMemoryTrace(
+    const std::string& /*fileName*/,
+    const Config& /*config*/) {
+  LOG(INFO) << "finalizeMemoryTrace not implemented for PerfettoTraceLogger";
+}
+
+void PerfettoTraceLogger::finalizeTrace(
+    const Config& /*config*/,
+    std::unique_ptr<ActivityBuffers> /*buffers*/,
+    int64_t /*endTime*/) {
+  finalizeTrace();
+}
+
+void PerfettoTraceLogger::flushAndCloseOutput() {
   if (finalized_) {
     return;
   }
@@ -5011,18 +5102,53 @@ void PerfettoTraceLogger::finalizeTrace() {
     writer_.reset();
   }
   if (outputFd_ >= 0) {
+    errno = 0;
     if (closeOutputFd(outputFd_) != 0) {
       outputWriteFailed_ = true;
+      if (!writeError_) {
+        writeError_ =
+            std::error_code(errno != 0 ? errno : EIO, std::generic_category());
+      }
     }
     outputFd_ = -1;
     if (outputWriteFailed_) {
+      if (!writeError_) {
+        writeError_ = std::error_code(EIO, std::generic_category());
+      }
       LOG(ERROR) << "PerfettoTraceLogger: failed writing Perfetto trace to "
                  << outputFileName_;
-    } else {
+    } else if (traceFileName_.empty()) {
       LOG(INFO) << "PerfettoTraceLogger: wrote Perfetto trace to "
                 << outputFileName_;
     }
   }
+}
+
+void PerfettoTraceLogger::finalizeTrace() {
+  flushAndCloseOutput();
+  if (traceFileName_.empty() || openedOutputFileName_.empty()) {
+    return;
+  }
+  const std::string tempFileName = std::move(openedOutputFileName_);
+  openedOutputFileName_.clear();
+  if (writeError_ || outputWriteFailed_) {
+    std::error_code removeEc;
+    std::filesystem::remove(tempFileName, removeEc);
+    return;
+  }
+  std::error_code renameEc;
+  std::filesystem::rename(tempFileName, traceFileName_, renameEc);
+  if (renameEc) {
+    writeError_ = renameEc;
+    std::error_code removeEc;
+    std::filesystem::remove(tempFileName, removeEc);
+    LOG(ERROR) << "PerfettoTraceLogger: failed to rename " << tempFileName
+               << " to " << traceFileName_ << ": " << renameEc.message();
+    return;
+  }
+  outputFileName_ = traceFileName_;
+  LOG(INFO) << "PerfettoTraceLogger: wrote Perfetto trace to "
+            << traceFileName_;
 }
 
 } // namespace KINETO_NAMESPACE

@@ -580,15 +580,18 @@ class OpSchema:
         return mesh
 
     def is_inplace_op(self) -> bool:
-        # simple analysis of function schema to determine
-        # if this is an inplace variant, it might not
-        # be entirely correct, but it's good enough for now.
-        return self.op._schema.name[-1] == "_"
+        # Inplace ops end in "_" and have a writable first positional argument.
+        schema = self.op._schema
+        if not schema.name.endswith("_"):
+            return False
+        arguments = schema.arguments
+        return bool(arguments) and not arguments[0].kwarg_only and arguments[0].is_write
 
     def is_out_variant_op(self) -> bool:
-        # simple analysis of function schema to determine
-        # if this is an out variant.
-        return any(argument.is_out for argument in self.op._schema.arguments)
+        # Inplace takes precedence over writable keyword-only arguments.
+        return not self.is_inplace_op() and any(
+            argument.is_out for argument in self.op._schema.arguments
+        )
 
     def is_view_op(self) -> bool:
         return self.op._schema._is_view_op()

@@ -57,7 +57,7 @@ from typing_extensions import deprecated
 
 
 if TYPE_CHECKING:
-    from collections.abc import Iterable, Iterator
+    from collections.abc import Iterable, Iterator, Sequence
     from pathlib import Path
 
 import torch
@@ -428,21 +428,29 @@ def _get_root_nodes(graph: Any) -> list[Any]:
     return list(roots[:num_roots])
 
 
-def _get_dependent_nodes(node: Any) -> list[Any]:
-    """Return the direct dependents of a graph node."""
-    _, _, num_dependents = _check_cuda_bindings(
-        _cuda_runtime.cudaGraphNodeGetDependentNodes(  # pyrefly: ignore[missing-attribute]
-            node
-        )
-    )
-    if num_dependents == 0:
-        return []
-    dependents, _edge_data, num_dependents = _check_cuda_bindings(
-        _cuda_runtime.cudaGraphNodeGetDependentNodes(  # pyrefly: ignore[missing-attribute]
-            node, pNumDependentNodes=num_dependents
-        )
-    )
-    return list(dependents[:num_dependents])
+_DEPENDENT_NODE_PROBE = 4
+
+
+def _get_dependent_nodes(node: Any) -> tuple[list[Any], list[Any]]:
+    """Return ``(dependents, edge_data)`` for the direct dependents of a graph node.
+
+    Queries via the driver API (``cuGraphNodeGetDependentNodes``) so returned
+    ``CUgraphEdgeData`` entries can be passed directly to driver graph-rewrite
+    APIs as well as read for ``from_port`` / ``to_port`` / ``type``. Probes with
+    a small fixed buffer first so low-fanout nodes complete in a single call.
+    """
+    drv: Any = _cuda_driver
+    get_deps = drv.cuGraphNodeGetDependentNodes
+    deps, edges, deg = _check_cuda_bindings(get_deps(node, _DEPENDENT_NODE_PROBE))
+    if deg == _DEPENDENT_NODE_PROBE:
+        _, _, deg = _check_cuda_bindings(get_deps(node, 0))
+        if deg > _DEPENDENT_NODE_PROBE:
+            deps, edges, deg = _check_cuda_bindings(get_deps(node, deg))
+    if deg == 0:
+        return [], []
+    del deps[deg:]
+    del edges[deg:]
+    return deps, edges
 
 
 def _get_node_type(node: Any) -> Any:
@@ -482,7 +490,7 @@ def _collect_descendants(
     while stack:
         node = stack.pop()
         old_dependents = existing_direct_dependents.get(int(node), set())
-        for dependent in _get_dependent_nodes(node):
+        for dependent in _get_dependent_nodes(node)[0]:
             dependent_key = int(dependent)
             if dependent_key in old_dependents or dependent_key in seen:
                 continue
@@ -553,25 +561,50 @@ def annotation_for(tools_id: int) -> dict[str, Any] | None:
         return None if graph is None else graph.annotations.get(tools_id & 0xFFFFFFFF)
 
 
-def transfer_node_annotation(old_tools_id: int, new_tools_id: int) -> None:
-    """Move what is recorded for one capture-graph node to another node of the same
-    graph. Used when a capture-end hook replaces a node (``rewrite_small_memsets`` in
-    ``torch.cuda.graphs``) so a ``mark_kernels`` annotation follows the work. Pending
-    scope ids are rewritten too, for captures that resolve after the pass. Not a public
-    API."""
+def transfer_node_annotations(
+    old_tools_id: int, new_tools_ids: Sequence[int], *, keep_old: bool = False
+) -> None:
+    """Copy or move what is recorded for one capture-graph node to one or more
+    replacement nodes of the same graph. Used when a capture-end hook replaces
+    or splits a node (``rewrite_small_memsets`` and ``rewrite_d2d_memcpys`` in
+    ``torch.cuda.graphs``) so a ``mark_kernels`` annotation follows the work.
+    When ``keep_old`` is True (e.g. a mixed ``MEMCPY_BATCH`` node shrunk in
+    place), the original node keeps its annotation too. Not a public API."""
+    if not new_tools_ids:
+        return
     with _REGISTRY_LOCK:
         for _annotation, tools_ids in _pending_scopes:
-            for i, tools_id in enumerate(tools_ids):
-                if tools_id == old_tools_id:
-                    tools_ids[i] = new_tools_id
+            if old_tools_id in tools_ids:
+                updated: list[int] = []
+                for tools_id in tools_ids:
+                    if tools_id == old_tools_id:
+                        if keep_old:
+                            updated.append(old_tools_id)
+                        updated.extend(new_tools_ids)
+                    else:
+                        updated.append(tools_id)
+                tools_ids[:] = updated
         graph = _GRAPH_ANNOTATIONS.get(old_tools_id >> 32)
         if graph is None:
             return
-        old_node, new_node = old_tools_id & 0xFFFFFFFF, new_tools_id & 0xFFFFFFFF
+        old_node = old_tools_id & 0xFFFFFFFF
+        new_nodes = [tid & 0xFFFFFFFF for tid in new_tools_ids]
         if old_node in graph.annotations:
-            graph.annotations[new_node] = graph.annotations.pop(old_node)
+            ann = (
+                graph.annotations[old_node]
+                if keep_old
+                else graph.annotations.pop(old_node)
+            )
+            for new_node in new_nodes:
+                graph.annotations[new_node] = dict(ann)
         if old_node in graph.py_stacks:
-            graph.py_stacks[new_node] = graph.py_stacks.pop(old_node)
+            stack = (
+                graph.py_stacks[old_node] if keep_old else graph.py_stacks.pop(old_node)
+            )
+            for new_node in new_nodes:
+                graph.py_stacks[new_node] = stack
+        if not keep_old:
+            graph.sourceless_nodes.discard(old_node)
 
 
 # Node types we annotate (kernels, memcpys, memcpy batches, memsets, batch mem ops, event
@@ -740,7 +773,8 @@ def _begin_kernel_scope() -> _KernelScope | None:
 
     entry_root_keys: set[int] | None = None
     entry_direct_dependents = {
-        int(node): {int(dep) for dep in _get_dependent_nodes(node)} for node in frontier
+        int(node): {int(dep) for dep in _get_dependent_nodes(node)[0]}
+        for node in frontier
     }
     if not frontier:
         entry_root_keys = {int(node) for node in _get_root_nodes(graph)}

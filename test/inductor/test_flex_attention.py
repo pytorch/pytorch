@@ -7,6 +7,7 @@ import json
 import math
 import os
 import random
+import re
 import string
 import tempfile
 import types
@@ -2431,6 +2432,91 @@ class TestFlexAttention(InductorTestCase):
             )
 
     @supported_platform
+    @common_utils.parametrize("mask_H", [1, H])
+    @common_utils.parametrize(
+        "layout",
+        [
+            "head_stride_one",
+            "transposed_bh",
+            "padded_outer",
+            "strided_last",
+            "mismatched_full",
+        ],
+    )
+    def test_block_mask_non_contiguous_strides(self, device, mask_H, layout):
+        # No captured tensors: on MPS run_test evaluates this mask_mod on CPU.
+        def mask_mod(b, h, q_idx, kv_idx):
+            offset = b * 100
+            return (q_idx >= offset) == (kv_idx >= offset)
+
+        def pad(t, dim):
+            # Interleave 999999 sentinels along dim to catch bad offset math.
+            shape = list(t.shape)
+            shape[dim] *= 2
+            buf = torch.full(shape, 999999, dtype=t.dtype, device=t.device)
+            idx = [slice(None)] * t.dim()
+            idx[dim] = slice(None, None, 2)
+            buf[tuple(idx)] = t
+            return buf[tuple(idx)]
+
+        def restride(t, kind):
+            if kind == "head_stride_one":
+                return t.movedim(1, -1).contiguous().movedim(-1, 1)
+            if kind == "transposed_bh":
+                return t.transpose(0, 1).contiguous().transpose(0, 1)
+            if kind == "padded_outer":
+                return pad(t, -2)
+            if kind == "strided_last":
+                return pad(t, -1)
+            return t
+
+        bm = create_block_mask(mask_mod, B, mask_H, S, S, device=device)
+        kv_kind = "padded_outer" if layout == "mismatched_full" else layout
+        full_kind = "transposed_bh" if layout == "mismatched_full" else layout
+        bm = BlockMask(
+            bm.seq_lengths,
+            restride(bm.kv_num_blocks, kv_kind),
+            restride(bm.kv_indices, kv_kind),
+            restride(bm.full_kv_num_blocks, full_kind),
+            restride(bm.full_kv_indices, full_kind),
+            restride(bm.q_num_blocks, kv_kind),
+            restride(bm.q_indices, kv_kind),
+            restride(bm.full_q_num_blocks, full_kind),
+            restride(bm.full_q_indices, full_kind),
+            bm.BLOCK_SIZE,
+            mask_mod,
+        )
+        self.run_test(_identity, torch.float16, device, block_mask=bm)
+
+    @supported_platform
+    @skip_on_cpu
+    @common_utils.parametrize("mask_H", [None, 4])
+    @expected_not_implemented_on_mps  # checks gradients; backward NIE on MPS
+    def test_block_mask_from_conv_input(self, device, mask_H):
+        conv = nn.Conv2d(64, 128, 3, padding=1, device=device)
+        x = torch.randn(2, 64, 1, 512, device=device)
+        x[1, ..., 200:] = 0
+
+        def f(x, q, k, v):
+            valid = x[:, 0, 0] != 0
+
+            def mask_mod(b, h, q_idx, kv_idx):
+                return valid[b, kv_idx] & (kv_idx <= q_idx + h * 64)
+
+            bm = create_block_mask(mask_mod, 2, mask_H, 512, 512, device=device)
+            return flex_attention(q, k, v, block_mask=bm) + conv(x).mean()
+
+        H_q = mask_H or 1
+        qkv_ref = torch.randn(3, 2, H_q, 512, 64, device=device, requires_grad=True)
+        qkv_cmp = qkv_ref.detach().clone().requires_grad_(True)
+        ref = f(x, *qkv_ref)
+        ref.sum().backward()
+        out = torch.compile(f)(x, *qkv_cmp)
+        out.sum().backward()
+        self.assertEqual(out, ref, atol=1e-2, rtol=1e-2)
+        self.assertEqual(qkv_cmp.grad, qkv_ref.grad, atol=2e-2, rtol=2e-2)
+
+    @supported_platform
     def test_doc_mask_sparse(self, device):
         document_id = torch.zeros(S, dtype=torch.int, device=device)
         for i in range(0, S, 256):
@@ -4126,6 +4212,32 @@ def forward(self, arg0_1, arg1_1, arg2_1, arg3_1, arg4_1):
         eager_out2 = run(q2, k2, v2)
         compiled_out2 = compiled_run(q2, k2, v2)
         torch.testing.assert_close(eager_out2, compiled_out2, atol=1e-3, rtol=1e-3)
+
+    @supported_platform
+    @skip_on_cpu
+    @expected_not_implemented_on_mps  # no sym_min/sym_max/rshift in Metal codegen
+    def test_mask_mod_handles_symint_magic_methods(self, device):
+        def run(q, k, v):
+            ql, kl, frame = q.size(-2), k.size(-2), 32
+
+            def mask_mod(b, h, q_idx, kv_idx):
+                limit = torch.sym_min(ql, kl) // frame * frame
+                lo = torch.sym_max(ql - kl, 0) >> 1
+                return (q_idx < limit) & (kv_idx >= lo)
+
+            block_mask = create_block_mask(
+                mask_mod, B=q.size(0), H=q.size(1), Q_LEN=ql, KV_LEN=kl, device=device
+            )
+            return flex_attention(q, k, v, block_mask=block_mask)
+
+        compiled_run = torch.compile(run, fullgraph=True, dynamic=True)
+        for ql, kl in ((192, 128), (160, 96)):
+            q = torch.randn(1, 2, ql, 32, device=device, dtype=torch.float16)
+            k = torch.randn(1, 2, kl, 32, device=device, dtype=torch.float16)
+            v = torch.randn(1, 2, kl, 32, device=device, dtype=torch.float16)
+            torch.testing.assert_close(
+                run(q, k, v), compiled_run(q, k, v), atol=1e-3, rtol=1e-3
+            )
 
     @supported_platform
     @skip_on_cpu
@@ -8065,6 +8177,28 @@ class GraphModule(torch.nn.Module):
             compiled_out = torch.compile(model)(x)
 
         torch.testing.assert_close(compiled_out, eager_out, rtol=1e-4, atol=1e-4)
+
+    @supported_platform
+    @skip_on_cuda
+    @skip_on_xpu
+    @skip_on_mps
+    def test_cpu_score_mod_captured_sizevar(self, device):
+        q = torch.randn(1, 1, 1, 16, device=device)
+        k = torch.randn(1, 1, 64, 16, device=device)
+        v = torch.randn(1, 1, 64, 16, device=device)
+        bias = torch.randn(7, device=device)
+        torch._dynamo.mark_dynamic(bias, 0)
+
+        def f(q, k, v, bias):
+            def score_mod(score, b, h, q_idx, kv_idx):
+                return score + bias[kv_idx % bias.shape[0]]
+
+            return flex_attention(q, k, v, score_mod=score_mod)
+
+        out, code = run_and_get_code(torch.compile(f), q, k, v, bias)
+        self.assertEqual(out, f(q, k, v, bias))
+        FileCheck().check("cur_kvSplitSize").run(code[0])
+        self.assertIsNone(re.search(r"cur_(q|kv)SplitSize\w", code[0]))
 
     @supported_platform
     @skip_on_cuda
