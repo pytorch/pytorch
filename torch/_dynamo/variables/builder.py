@@ -229,7 +229,7 @@ from .base import (
     VariableTracker,
     VariableTrackerMeta,
 )
-from .builtin import BuiltinVariable, FloatBuiltinVariable
+from .builtin import BuiltinVariable, FloatBuiltinVariable, FrozenDictBuiltinVariable
 from .constant import ConstantVariable, FakeIdVariable, FakeValueKind
 from .ctx_manager import (
     AutocastModeVariable,
@@ -1573,6 +1573,12 @@ class VariableBuilder:
         elif isinstance(value, functools.partial):
             func_src = AttrSource(self.get_source(), "func")
             func_obj = VariableBuilder(self.tx, func_src)(value.func)
+            if (
+                type(value) is not functools.partial
+                and type(func_obj) is FrozenDictBuiltinVariable
+            ):
+                # Inlining the constructor would bypass an overridden __call__.
+                FrozenDictVariable.unsupported("partial subclass wrapping frozendict")
 
             args = []
             args_source = AttrSource(self.get_source(), "args")

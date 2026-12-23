@@ -925,6 +925,20 @@ class GetItemSource(ChainedSource):
 
 
 @dataclass_with_cached_hash(frozen=True)
+class DictKeysSource(ChainedSource):
+    @property
+    def _name_template(self) -> str:
+        return "list(dict.keys({0}))"
+
+    def reconstruct(self, codegen: "PyCodegen") -> None:
+        codegen.add_push_null(
+            lambda: codegen.load_import_from(utils.__name__, "dict_key_list")
+        )
+        codegen(self.base)
+        codegen.extend_output(create_call_function(1, False))
+
+
+@dataclass_with_cached_hash(frozen=True)
 class ConstDictKeySource(ChainedSource):
     index: int
 

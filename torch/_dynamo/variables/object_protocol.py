@@ -456,6 +456,14 @@ def pydict_checkexact(obj: VariableTracker) -> TypeIs["ConstDictVariable"]:
     return obj.python_type() is dict
 
 
+def pyodict_check(obj: VariableTracker) -> TypeIs["variables.OrderedDictVariable"]:
+    return issubclass(obj.python_type(), collections.OrderedDict)
+
+
+def pyodict_checkexact(obj: VariableTracker) -> TypeIs["variables.OrderedDictVariable"]:
+    return obj.python_type() is collections.OrderedDict
+
+
 def pyanyset_check(obj: VariableTracker) -> TypeIs["BaseSetVariable"]:
     return issubclass(obj.python_type(), (set, frozenset))
 

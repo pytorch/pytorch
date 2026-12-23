@@ -1385,6 +1385,17 @@ class DictTests(torch._dynamo.test_case.TestCase):
         if isinstance(expected, defaultdict):
             self.assertIs(actual.default_factory, expected.default_factory)
 
+    def test_dict_subclass_fromkeys_not_implemented(self):
+        class Mapping(dict):
+            def __new__(cls):
+                return NotImplemented
+
+        def fn(x):
+            return x + (Mapping.fromkeys(()) is NotImplemented)
+
+        x = torch.ones(1)
+        self.assertEqual(torch.compile(fn, backend="eager", fullgraph=True)(x), fn(x))
+
     def test_dict_subclass_fromkeys_setitem_raises(self):
         class ErrorDict(dict):
             def __setitem__(self, key, value):
