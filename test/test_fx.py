@@ -6879,12 +6879,12 @@ class TestProxy(JitTestCase):
     hw_classification = HardwareClassification.GENERIC
 
     def test_round_tracing(self):
-        def f(x):
-            return round(x), round(x, ndigits=0), round(x, 2)
+        def f(x, n):
+            return round(x), round(x, ndigits=0), round(x, n)
 
         traced = symbolic_trace(f)
-        result = traced(1.625)
-        self.assertEqual(result, f(1.625))
+        result = traced(1.625, 2)
+        self.assertEqual(result, f(1.625, 2))
         self.assertIsInstance(result[0], int)
         self.assertIsInstance(result[1], float)
 

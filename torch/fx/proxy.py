@@ -705,7 +705,7 @@ class Proxy:
     def __abs__(self) -> "Proxy":
         return self.tracer.create_proxy("call_function", operator.abs, (self,), {})
 
-    def __round__(self, ndigits: int | None = None) -> "Proxy":
+    def __round__(self, ndigits: Any = None) -> "Proxy":
         args = (self,) if ndigits is None else (self, ndigits)
         return self.tracer.create_proxy("call_function", round, args, {})
 
