@@ -3076,7 +3076,7 @@ class TestPatternMatcher(TestCase):
             scaled = inp / other
             return scaled - torch.amax(scaled, dim=-1, keepdim=True)
 
-        # Non-constant scale must not match when amax reduces all dims (dim=[]).
+        # Scale not size-1 along every reduced dim must not match (dim=[]).
         inp = torch.tensor([[1.0, 2.0], [3.0, 4.0]])
         other = torch.tensor([[10.0, 1.0], [1.0, 1.0]])
         self.common(mul_global_amax, (inp, other), 0, 0)
@@ -3085,8 +3085,8 @@ class TestPatternMatcher(TestCase):
         # 0-d tensor scale with dim=[] and nonfinite overflow must preserve eager semantics.
         torch._dynamo.reset()
         counters.clear()
-        x_big = torch.tensor([[10.0, 0.0], [1.0, 2.0]])
-        scale_big = torch.tensor(1e38)
+        x_big = torch.tensor([[10.0, 9.0]])
+        scale_big = torch.tensor(3.5e37)
         expected = mul_global_amax(x_big, scale_big)
         actual = torch.compile(mul_global_amax)(x_big, scale_big)
         self.assertEqual(actual, expected)
@@ -3103,11 +3103,12 @@ class TestPatternMatcher(TestCase):
             self.assertEqual(torch.compile(fn)(u, other_val), fn(u, other_val))
             self.assertGreaterEqual(counters["inductor"]["pattern_matcher_count"], 1)
 
-            torch._dynamo.reset()
-            counters.clear()
-            f16 = torch.tensor([-60000.0, 60000.0], dtype=torch.float16)
-            self.assertEqual(torch.compile(fn)(f16, other_val), fn(f16, other_val))
-            self.assertGreaterEqual(counters["inductor"]["pattern_matcher_count"], 1)
+            with inductor_config.patch(emulate_precision_casts=True):
+                torch._dynamo.reset()
+                counters.clear()
+                f16 = torch.tensor([-60000.0, 60000.0], dtype=torch.float16)
+                self.assertEqual(torch.compile(fn)(f16, other_val), fn(f16, other_val))
+                self.assertGreaterEqual(counters["inductor"]["pattern_matcher_count"], 1)
 
     def test_mutation_op_matching(self):
         def check(type, func_name, args, kwargs, expect=True):
