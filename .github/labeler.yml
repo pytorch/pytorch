@@ -3,10 +3,12 @@
 - torch/csrc/dynamo/**
 - benchmarks/dynamo/**
 - test/dynamo/**
+- test/higher_order_ops/test_hop_opinfo.py
 
 "module: inductor":
 - torch/_inductor/**
 - test/inductor/**
+- test/higher_order_ops/test_hop_opinfo.py
 
 "ciflow/inductor":
 - torch/_decomp/**
@@ -40,6 +42,7 @@
 - test/cpp/aoti_inference/**
 - test/inductor/**
 - test/dynamo/**
+- test/higher_order_ops/test_hop_opinfo.py
 
 "module: cpu":
 - aten/src/ATen/cpu/**
@@ -53,11 +56,8 @@
 - test/test_mkldnn.py
 
 "module: mkldnn":
-- third_party/ideep
-- caffe2/ideep/**
-- caffe2/python/ideep/**
+- third_party/oneDNN
 - cmake/Modules/FindMKLDNN.cmake
-- third_party/mkl-dnn.BUILD
 - torch/csrc/jit/codegen/onednn/**
 - test/test_jit_llga_fuser.py
 - test/test_mkldnn.py

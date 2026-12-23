@@ -12,7 +12,6 @@ import subprocess
 import sys
 import tempfile
 import unittest
-from copy import deepcopy
 from importlib.machinery import SourceFileLoader
 from pathlib import Path
 from string import Template
@@ -28,17 +27,10 @@ from torch._dynamo.device_interface import get_interface_for_device
 from torch._dynamo.testing import normalize_gm
 from torch._dynamo.utils import counters
 from torch._inductor import config as inductor_config
-from torch._inductor.cpp_builder import is_msvc_cl
 from torch._inductor.test_case import run_tests, TestCase
 from torch.nn.attention.flex_attention import flex_attention
 from torch.nn.parallel import DistributedDataParallel as DDP
 from torch.overrides import BaseTorchFunctionMode
-from torch.testing._internal.common_device_type import (
-    instantiate_device_type_tests,
-    ops,
-    skipOps,
-    xfail,
-)
 from torch.testing._internal.common_utils import (
     instantiate_parametrized_tests,
     IS_S390X,
@@ -47,11 +39,9 @@ from torch.testing._internal.common_utils import (
     parametrize,
     scoped_load_inline,
     skipIfCppFakeTensor,
-    skipIfWindows,
     skipIfXpu,
     TEST_WITH_ROCM,
 )
-from torch.testing._internal.hop_db import hop_db
 from torch.testing._internal.inductor_utils import (
     GPU_TYPE,
     HAS_CPU,
@@ -267,15 +257,8 @@ main()
 
     def gen_cache_miss_log_prefix(self):
         if IS_WINDOWS:
-            if is_msvc_cl():
-                return "Cache miss due to new autograd node: struct "
-            else:
-                self.fail(
-                    "Compilers other than msvc have not yet been verified on Windows."
-                )
-                return ""
-        else:
-            return "Cache miss due to new autograd node: "
+            return "Cache miss due to new autograd node: struct "
+        return "Cache miss due to new autograd node: "
 
     def test_reset(self):
         compiled_autograd.compiled_autograd_enabled = True
@@ -3722,7 +3705,6 @@ TORCH_LIBRARY(test_cudagraphs_cpu_scalar_used_in_cpp_custom_op, m) {
             raise AssertionError
         self.assertEqual(len(matches1), len(patterns1))
 
-    @skipIfWindows(msg="node name demangling inconsistent on windows")
     def test_verbose_logs_dynamic_shapes(self):
         logs, ctx = logs_to_string(
             torch._dynamo.compiled_autograd.__name__, "compiled_autograd_verbose"
@@ -3908,13 +3890,13 @@ class CompiledAutograd0(torch.nn.Module):
         getitem_36 = call_backward[0]
         getitem_37 = call_backward[1];  call_backward = None
         validate_outputs_2 = torch__dynamo_compiled_autograd_ops_validate_outputs([getitem_36, getitem_37], [((None, None, device(type='cpu'), 6, 0, None), [unwrap_maybe_dynamic_int_16, unwrap_maybe_dynamic_int_17], False, 6), ((None, None, device(type='cpu'), 6, 0, None), [unwrap_maybe_dynamic_int_18, unwrap_maybe_dynamic_int_19], False, 6)]);  getitem_36 = getitem_37 = unwrap_maybe_dynamic_int_16 = unwrap_maybe_dynamic_int_17 = unwrap_maybe_dynamic_int_18 = unwrap_maybe_dynamic_int_19 = None
-        getitem_39 = validate_outputs_2[0]
+        getitem_38 = validate_outputs_2[0]
 
-        call_accumulate_grad_1 = torch__dynamo_external_utils_call_accumulate_grad(getitem_4, None, getitem_39, False);  getitem_4 = getitem_39 = call_accumulate_grad_1 = None
+        call_accumulate_grad_1 = torch__dynamo_external_utils_call_accumulate_grad(getitem_4, None, getitem_38, False);  getitem_4 = getitem_38 = call_accumulate_grad_1 = None
 
-        getitem_40 = validate_outputs_2[1];  validate_outputs_2 = None
+        getitem_39 = validate_outputs_2[1];  validate_outputs_2 = None
 
-        call_accumulate_grad = torch__dynamo_external_utils_call_accumulate_grad(getitem_3, None, getitem_40, False);  getitem_3 = getitem_40 = call_accumulate_grad = None
+        call_accumulate_grad = torch__dynamo_external_utils_call_accumulate_grad(getitem_3, None, getitem_39, False);  getitem_3 = getitem_39 = call_accumulate_grad = None
 
         _exec_final_callbacks_stub = torch__dynamo_external_utils__exec_final_callbacks_stub();  _exec_final_callbacks_stub = None
         return []
@@ -4270,7 +4252,6 @@ class CompiledAutograd1(torch.nn.Module):
             fn, compiler_fn=make_compiler_fn(gm_hook=check)
         )
 
-    @skipIfWindows(msg="temp dir not compatible")
     def test_disk_offloading(self):
         with tempfile.TemporaryDirectory() as d:
 
@@ -4353,7 +4334,6 @@ class CompiledAutograd1(torch.nn.Module):
                 compiler_fn=make_compiler_fn(fullgraph=False, gm_hook=check),
             )
 
-    @skipIfWindows(msg="node name demangling inconsistent on windows")
     def test_backward_hook_relative_ordering_partial(self):
         # test backward hooks for cases that CA matches eager
 
@@ -5841,75 +5821,6 @@ if torch.distributed.is_available() and HAS_GPU_AND_TRITON:
         test_dtensor.TestDTensorCompile
     )
 
-xfail_hops = {"local_map_hop"}
-hop_test_hops_in_bwd_failures = {
-    xfail("register_hook", "simple"),
-}
-
-
-class TestCompiledAutogradOpInfo(TestCase):
-    def setUp(self) -> None:
-        super().setUp()
-        reset()
-
-    def tearDown(self) -> None:
-        super().tearDown()
-        reset()
-
-    @ops(
-        list(filter(lambda op: op.name not in xfail_hops, hop_db)),
-        allowed_dtypes=(torch.float,),
-    )
-    @skipOps(hop_test_hops_in_bwd_failures)
-    def test_hops_in_bwd(self, device, dtype, op):
-        def create_bwd_fn_closure(op_args, op_kwargs):
-            op_out_ref = []
-
-            class Foo(torch.autograd.Function):
-                @staticmethod
-                def forward(ctx, x):
-                    return x
-
-                @staticmethod
-                def backward(ctx, grad):
-                    out = op.op(*op_args, **op_kwargs)
-                    op_out_ref.append(out)
-                    return grad
-
-            def fn(x):
-                return Foo.apply(x).sum()
-
-            return fn, op_out_ref
-
-        # Note: requires_grad=False because aot dispatch is already covered elsewhere
-        for inp in op.sample_inputs(device, dtype, requires_grad=False):
-            input = inp.input if isinstance(inp.input, tuple) else (inp.input,)
-            eager_args = (*input, *inp.args)
-            eager_kwargs = inp.kwargs
-            compiled_args = deepcopy(eager_args)
-            compiled_kwargs = deepcopy(eager_kwargs)
-
-            # 1. Run eager
-            torch.manual_seed(123)
-            dummy = torch.randn(2, 2, dtype=dtype, device=device, requires_grad=True)
-            fn, op_out_ref = create_bwd_fn_closure(eager_args, eager_kwargs)
-            fn(dummy).backward()
-            self.assertEqual(len(op_out_ref), 1)
-            expected = op_out_ref[0]
-
-            # 2. Run under CA
-            torch.manual_seed(123)
-            dummy = torch.randn(2, 2, dtype=dtype, device=device, requires_grad=True)
-            fn, op_out_ref = create_bwd_fn_closure(compiled_args, compiled_kwargs)
-            with compiled_autograd._enable(make_compiler_fn(backend="aot_eager")):
-                fn(dummy).backward()
-            self.assertEqual(len(op_out_ref), 1)
-            actual = op_out_ref[0]
-
-            self.assertEqual(expected, actual)
-
-
-instantiate_device_type_tests(TestCompiledAutogradOpInfo, globals(), allow_xpu=True)
 instantiate_parametrized_tests(TestCompiledAutograd)
 
 if __name__ == "__main__":

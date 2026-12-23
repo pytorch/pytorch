@@ -9,12 +9,18 @@
 #pragma once
 
 #include <memory>
+#include <stdexcept>
 #include <string>
 #include <vector>
 
 namespace libkineto {
 
 struct ITraceActivity;
+
+enum class TraceFormat {
+  ChromeJson,
+  Perfetto,
+};
 
 class ActivityTraceInterface {
  public:
@@ -23,6 +29,16 @@ class ActivityTraceInterface {
     return nullptr;
   }
   virtual void save([[maybe_unused]] const std::string& path) {}
+  virtual void save(const std::string& path, TraceFormat format) {
+    if (format == TraceFormat::ChromeJson) {
+      save(path);
+      return;
+    }
+    /* @allow-raw-throw: public header cannot include src/ThrowUtil.h. */
+    throw std::invalid_argument(
+        "Unsupported TraceFormat: this ActivityTraceInterface implementation "
+        "only supports ChromeJson");
+  }
 };
 
 } // namespace libkineto

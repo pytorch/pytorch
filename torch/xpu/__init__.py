@@ -1,10 +1,11 @@
 # mypy: allow-untyped-defs
 r"""
-This package introduces support for the XPU backend, specifically tailored for
-Intel GPU optimization.
+This package adds support for the XPU backend, enabling PyTorch to run on Intel GPUs.
 
-This package is lazily initialized, so you can always import it, and use
+It is lazily initialized, so you can always import it and use
 :func:`is_available()` to determine if your system supports XPU.
+
+:ref:`xpu-guide` has more details about working with XPU.
 """
 
 from __future__ import annotations
@@ -549,7 +550,8 @@ def get_device_properties(
     - ``has_subgroup_2d_block_io`` (bool): whether 2D block I/O for efficient matrix multiplication is supported.
     - ``is_integrated_gpu`` (bool): whether the device is an integrated GPU (iGPU).
     - ``total_memory`` (int): device global memory in bytes.
-    - ``gpu_subslice_count`` (int): number of subslice.
+    - ``gpu_subslice_count`` (int): number of subslices. Deprecated, use ``xe_core_count`` instead.
+    - ``xe_core_count`` (int): number of Xe cores (formerly known as subslices).
     - ``architecture`` (int): device architecture identifier (experimental).
     - ``type`` (str): device type, e.g. 'cpu', 'gpu', accelerator', 'host', 'unknown'.
     - ``uuid`` (Any): device UUID (Universal Unique ID), 16 bytes.
@@ -1277,7 +1279,10 @@ def utilization(device: Device = None) -> float:
 
     stats_start = pyzes.zes_engine_stats_t()
     rc = pyzes.zesEngineGetActivity(engine_handle, byref(stats_start))
-    if rc == pyzes.ZE_RESULT_ERROR_NOT_AVAILABLE:
+    if (
+        rc == pyzes.ZE_RESULT_ERROR_NOT_AVAILABLE
+        or rc == pyzes.ZE_RESULT_ERROR_INSUFFICIENT_PERMISSIONS
+    ):
         raise RuntimeError(
             "GPU utilization querying is not available. Try running with elevated privileges (e.g. sudo)."
         )
@@ -1432,7 +1437,10 @@ def device_memory_used(device: Device = None) -> int:
 
     mem_state = pyzes.zes_mem_state_t()
     rc = pyzes.zesMemoryGetState(memory_handle, byref(mem_state))
-    if rc == pyzes.ZE_RESULT_ERROR_NOT_AVAILABLE:
+    if (
+        rc == pyzes.ZE_RESULT_ERROR_NOT_AVAILABLE
+        or rc == pyzes.ZE_RESULT_ERROR_INSUFFICIENT_PERMISSIONS
+    ):
         raise RuntimeError(
             "GPU memory usage querying is not available. Try running with elevated privileges (e.g. sudo)."
         )
@@ -1452,6 +1460,8 @@ def device_memory_used(device: Device = None) -> int:
 
 # import here to avoid circular import
 from .memory import (
+    caching_allocator_alloc,
+    caching_allocator_delete,
     change_current_allocator,
     empty_cache,
     get_per_process_memory_fraction,
@@ -1491,6 +1501,8 @@ __all__ = [
     "StreamContext",
     "XPUPluggableAllocator",
     "XPUGraph",
+    "caching_allocator_alloc",
+    "caching_allocator_delete",
     "can_device_access_peer",
     "change_current_allocator",
     "clock_rate",
