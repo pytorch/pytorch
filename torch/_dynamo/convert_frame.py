@@ -516,7 +516,17 @@ class ConvertFrameAssert:
                 if self._recompile_limit is not None
                 else contextlib.nullcontext()
             )
-            with compile_ctx, recompile_ctx:
+            # A ShapesSpec describes the arguments of the compiled function and
+            # is checked in its first frame. Resume frames after a graph break
+            # have other inputs; matching them to the spec by local name gave
+            # unguarded specialized graphs and unbound assumptions (#210723).
+            spec_ctx = (
+                config.patch(_dynamic_shapes_spec=None)
+                if config._dynamic_shapes_spec is not None
+                and code.co_name.startswith(TORCH_DYNAMO_RESUME_IN_PREFIX)
+                else contextlib.nullcontext()
+            )
+            with compile_ctx, recompile_ctx, spec_ctx:
                 result = _compile(
                     frame.f_code,
                     frame.f_globals,
