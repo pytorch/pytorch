@@ -1,5 +1,6 @@
 # Owner(s): ["module: inductor"]
 import base64
+import collections
 import copy
 import functools
 import hashlib
@@ -3221,6 +3222,109 @@ class TestFxGraphCache(TestCase):
         self.assertEqual(
             counters["inductor"]["fxgraph_cache_hit"], 0 if inlinable else 1
         )
+
+    @config.patch({"fx_graph_cache": True, "fx_graph_remote_cache": False})
+    @functorch_config.patch(enable_autograd_cache=False)
+    def test_fx_graph_cache_prehook_reordered_unused_dict_entry(self):
+        from torch.fx.experimental.symbolic_shapes import ShapeEnv
+
+        # Keep parameter and key names ("model_inputs", "unused", "input") so
+        # both dimension sources hash to the same initial symbolic ID.
+        self.assertEqual(
+            ShapeEnv()._generate_unique_id("L['model_inputs']['unused'].size()[0]"),
+            ShapeEnv()._generate_unique_id("L['model_inputs']['input'].size()[0]"),
+        )
+
+        def pick(module, args):
+            return (args[0]["input"],)
+
+        layer = torch.nn.Sigmoid()
+        layer.register_forward_pre_hook(pick)
+
+        def model(model_inputs):
+            return layer(model_inputs)
+
+        unused = torch.arange(11.0)
+
+        def run(reorder: bool) -> torch.Tensor:
+            x = torch.arange(13.0, requires_grad=True)
+            d = (
+                {"input": x, "unused": unused}
+                if reorder
+                else {"unused": unused, "input": x}
+            )
+            fn = torch.compile(model, backend="inductor", fullgraph=True, dynamic=True)
+            fn(d).sum().backward()
+            return x.grad
+
+        ref_x = torch.arange(13.0, requires_grad=True)
+        model({"unused": unused, "input": ref_x}).sum().backward()
+
+        grad_a1 = run(reorder=False)
+        self.assertEqual(grad_a1, ref_x.grad)
+        self.assertEqual(counters["inductor"]["fxgraph_cache_hit"], 0)
+        self.assertEqual(counters["inductor"]["fxgraph_cache_miss"], 2)
+
+        self.reset()
+        counters.clear()
+        grad_a2 = run(reorder=False)
+        self.assertEqual(grad_a2, ref_x.grad)
+        self.assertEqual(counters["inductor"]["fxgraph_cache_hit"], 2)
+        self.assertEqual(counters["inductor"]["fxgraph_cache_miss"], 0)
+
+        self.reset()
+        counters.clear()
+        grad_b = run(reorder=True)
+        self.assertEqual(grad_b, ref_x.grad)
+        self.assertEqual(counters["inductor"]["fxgraph_cache_hit"], 2)
+        self.assertEqual(counters["inductor"]["fxgraph_cache_miss"], 0)
+
+    @config.patch({"fx_graph_cache": True, "fx_graph_remote_cache": False})
+    @functorch_config.patch(enable_autograd_cache=False)
+    def test_fx_graph_cache_chainmap_reordered_unused_dict_entry(self):
+        from torch.fx.experimental.symbolic_shapes import ShapeEnv
+
+        # Keep parameter and key names ("model_inputs", "unused", "input") so
+        # both dimension sources hash to the same initial symbolic ID.
+        self.assertEqual(
+            ShapeEnv()._generate_unique_id("L['model_inputs']['unused'].size()[0]"),
+            ShapeEnv()._generate_unique_id("L['model_inputs']['input'].size()[0]"),
+        )
+        layer = torch.nn.Sigmoid()
+
+        def model(model_inputs):
+            cm = collections.ChainMap(model_inputs)
+            if cm:
+                return layer(cm["input"])
+            return torch.zeros(1)
+
+        unused = torch.arange(11.0)
+
+        def run(reorder: bool) -> torch.Tensor:
+            x = torch.arange(13.0, requires_grad=True)
+            d = (
+                {"input": x, "unused": unused}
+                if reorder
+                else {"unused": unused, "input": x}
+            )
+            fn = torch.compile(model, backend="inductor", fullgraph=True, dynamic=True)
+            fn(d).sum().backward()
+            return x.grad
+
+        ref_x = torch.arange(13.0, requires_grad=True)
+        model({"unused": unused, "input": ref_x}).sum().backward()
+
+        grad_a = run(reorder=False)
+        self.assertEqual(grad_a, ref_x.grad)
+        self.assertEqual(counters["inductor"]["fxgraph_cache_hit"], 0)
+        self.assertEqual(counters["inductor"]["fxgraph_cache_miss"], 2)
+
+        self.reset()
+        counters.clear()
+        grad_b = run(reorder=True)
+        self.assertEqual(grad_b, ref_x.grad)
+        self.assertEqual(counters["inductor"]["fxgraph_cache_hit"], 2)
+        self.assertEqual(counters["inductor"]["fxgraph_cache_miss"], 0)
 
 
 @instantiate_parametrized_tests

@@ -1684,8 +1684,6 @@ class UserDefinedClassVariable(UserDefinedVariable):
         from .tensor import CurrentDeviceVariable
         from .torch_function import can_dispatch_torch_function, dispatch_torch_function
 
-        constant_args = check_constant_args(args, kwargs)
-
         if isinstance(self.value, type) and type_disallows_instantiation(self.value):
             raise_type_error(tx, f"cannot create '{self.value.__name__}' instances")
 
@@ -1725,7 +1723,7 @@ class UserDefinedClassVariable(UserDefinedVariable):
                 # device.__new__, which Dynamo skips.
                 return CurrentDeviceVariable.create(device_arg.value)
 
-        if self.can_constant_fold_through() and constant_args:
+        if self.can_constant_fold_through() and check_constant_args(args, kwargs):
             # Constant-folded constructors can consume mapping insertion order.
             for arg in [*args, *kwargs.values()]:
                 if isinstance(arg, variables.ConstDictVariable):
@@ -2286,7 +2284,7 @@ class UserDefinedClassVariable(UserDefinedVariable):
                 seed = None
             random_object = random.Random(seed)
             return SourcelessUserDefinedObjectBuilder.create(tx, random_object)
-        elif self.value is typing.TypeVar and constant_args:
+        elif self.value is typing.TypeVar and check_constant_args(args, kwargs):
             try:
                 type_var = self.value(
                     *[x.as_python_constant() for x in args],
