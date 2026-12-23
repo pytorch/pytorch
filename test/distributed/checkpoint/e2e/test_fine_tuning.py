@@ -89,13 +89,6 @@ class TestFineTuning(DTensorTestBase):
     # Avoid creating streams on every CUDA device before each worker binds to its rank.
     _do_cuda_non_default_stream = False
 
-    def setUp(self) -> None:
-        # DTensor workers bind ranks on the process's current accelerator.
-        worker_device_type = super().device_type
-        if self.device_type != worker_device_type:
-            self.skipTest(f"DTensor workers use {worker_device_type}")
-        super().setUp()
-
     @property
     def world_size(self) -> int:
         return min(4, torch.accelerator.device_count())
