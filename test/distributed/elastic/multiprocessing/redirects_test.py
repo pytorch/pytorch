@@ -85,6 +85,30 @@ class RedirectsTest(TestCase):
         with open(stdout_log) as f:
             self.assertEqual(f.read(), "native\npython")
 
+    def test_redirect_preserves_standard_stream(self):
+        stdout_log = os.path.join(self.test_dir, "stdout.log")
+        with (
+            os.fdopen(1, "w", closefd=False) as stdout,
+            contextlib.redirect_stdout(stdout),
+        ):
+            with redirect_stdout(stdout_log):
+                self.assertIs(sys.stdout, stdout)
+                print("buffered", end="")
+            self.assertIs(sys.stdout, stdout)
+
+        with open(stdout_log) as f:
+            self.assertEqual(f.read(), "buffered")
+
+    def test_redirect_missing_python_stream(self):
+        stdout_log = os.path.join(self.test_dir, "stdout.log")
+        with contextlib.redirect_stdout(None):
+            with redirect_stdout(stdout_log):
+                print("temporary")
+            self.assertIsNone(sys.stdout)
+
+        with open(stdout_log) as f:
+            self.assertEqual(f.read(), "temporary\n")
+
     def test_redirect_restores_non_inheritable_stdout(self):
         stdout_log = os.path.join(self.test_dir, "stdout.log")
         was_inheritable = os.get_inheritable(1)
@@ -111,7 +135,8 @@ class RedirectsTest(TestCase):
     @parametrize("close_stdout", [False, True])
     def test_redirect_closed_stderr(self, close_stdout):
         stderr_log = os.path.join(self.test_dir, "stderr.log")
-        # With stdout closed too, open() reuses fd 1 instead of fd 2.
+        unrelated_log = os.path.join(self.test_dir, "unrelated.log")
+        # With stdout closed too, open() can reuse fd 1 instead of fd 2.
         with contextlib.ExitStack() as stack:
             capture = stack.enter_context(contextlib.redirect_stderr(io.StringIO()))
             closed_fds = (2, 1) if close_stdout else (2,)
@@ -127,11 +152,22 @@ class RedirectsTest(TestCase):
             with redirect_stderr(stderr_log):
                 if close_stdout:
                     self._assert_fd_closed(1)
+                handler = logging.StreamHandler()
+                stack.callback(handler.close)
+                retained_fd = sys.stderr.fileno()
                 print("python", file=sys.stderr)
                 os.system("echo child >&2")
             self.assertIs(sys.stderr, capture)
-            for fd in closed_fds:
-                self._assert_fd_closed(fd)
+            if close_stdout:
+                self._assert_fd_closed(1)
+
+            # Neither a retained handler nor a cached fd may write to a new file.
+            with open(unrelated_log, "w+b") as unrelated:
+                handler.handle(logging.makeLogRecord({"msg": "after"}))
+                os.write(retained_fd, b"after\n")
+                self.assertEqual(os.fstat(unrelated.fileno()).st_size, 0)
+            self.assertTrue(os.path.samestat(os.fstat(2), os.stat(os.devnull)))
+            self.assertFalse(os.get_inheritable(2))
 
         with open(stderr_log) as f:
             self.assertCountEqual(f.readlines(), ["python\n", "child\n"])

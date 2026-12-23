@@ -180,32 +180,37 @@ else:
 
     @contextmanager
     def _redirect_fd(std_fd: int, to_file: str):
-        """Redirect a standard file descriptor and restore it on exit."""
+        """Redirect a standard descriptor, preserving its inheritance flag."""
         with ExitStack() as stack:
-            with open(to_file, "wb") as destination:
-                if destination.fileno() == std_fd:
-                    # open() reused the closed standard descriptor, so closing
-                    # the destination restores the original state.
-                    os.set_inheritable(std_fd, True)
-                    yield
-                    return
+            try:
+                saved_fd = os.dup(std_fd)
+            except OSError as exc:
+                if exc.errno != errno.EBADF:
+                    raise
+                # Reserve std_fd so cached writes cannot reach a new file.
+                restore_fd = partial(_redirect_to_devnull, std_fd)
+            else:
+                stack.callback(os.close, saved_fd)
+                restore_fd = partial(
+                    os.dup2, saved_fd, std_fd, inheritable=os.get_inheritable(std_fd)
+                )
 
+            # Opening the destination can itself allocate std_fd.
+            flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC
+            destination_fd = os.open(to_file, flags, 0o666)
+            if destination_fd == std_fd:
+                os.set_inheritable(std_fd, True)
+            else:
                 try:
-                    saved_fd = os.dup(std_fd)
-                except OSError as exc:
-                    if exc.errno != errno.EBADF:
-                        raise
-                    # open() reused a lower fd. Close std_fd again on exit.
-                    os.dup2(destination.fileno(), std_fd)
-                    stack.callback(os.close, std_fd)
-                else:
-                    stack.callback(os.close, saved_fd)
-                    was_inheritable = os.get_inheritable(std_fd)
-                    os.dup2(destination.fileno(), std_fd)
-                    stack.callback(
-                        os.dup2, saved_fd, std_fd, inheritable=was_inheritable
-                    )
+                    os.dup2(destination_fd, std_fd)
+                finally:
+                    os.close(destination_fd)
+            stack.callback(restore_fd)
             yield
+
+    def _redirect_to_devnull(std_fd: int) -> None:
+        with open(os.devnull, "wb") as sink:
+            os.dup2(sink.fileno(), std_fd, inheritable=False)
 
     @contextmanager
     def redirect(std: str, to_file: str):
@@ -213,12 +218,14 @@ else:
 
         Set ``std`` to ``"stdout"`` (fd 1) or ``"stderr"`` (fd 2). Redirecting
         the descriptor also captures C stdio and child process output.
-        If the Python stream uses a different descriptor or has none, replace
-        it temporarily. Existing references to that stream keep writing to
-        their original destination.
+        If the Python stream is missing, has no descriptor, or uses a
+        different descriptor, temporarily install a stream on the standard
+        descriptor. Existing references to a separate Python stream keep
+        writing to their original destination.
 
-        On exit, restore the Python stream and the descriptor. If the
-        descriptor was closed on entry, close it again.
+        On exit, restore the original Python stream and descriptor. If the
+        descriptor was closed on entry, leave it pointing to /dev/null so
+        retained handlers cannot write into a file that reuses its number.
 
         The destination directory must exist. Any existing file is overwritten.
 
@@ -252,7 +259,8 @@ else:
             should_replace_stream = True
 
         libc.fflush(c_stream)
-        original_stream.flush()
+        if original_stream is not None:
+            original_stream.flush()
         with _redirect_fd(std_fd, to_file):
             active_stream = original_stream
             if should_replace_stream:
