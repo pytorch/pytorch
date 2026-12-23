@@ -63,6 +63,7 @@ __all__ = [
 
 _R = TypeVar("_R")
 _P = ParamSpec("_P")
+_DEPENDENT_NODE_PROBE = 4
 
 
 def _is_mem_pool(pool: object) -> TypeGuard[MemPool]:
@@ -1956,21 +1957,26 @@ class CUDAGraph(_CUDAGraph):
                 }
             )
 
-        _, _, _, num_edges = _check_cuda_bindings(
-            _cuda_runtime.cudaGraphGetEdges(raw, numEdges=0)
-        )
+        # Query outgoing edges per node rather than calling cudaGraphGetEdges:
+        # cuGraphGetEdges_v2 scales O(N^2) inside libcuda.so on large graphs.
         edge_infos: list[dict] = []
-        if num_edges > 0:
-            from_nodes, to_nodes, edge_data, num_edges = _check_cuda_bindings(
-                _cuda_runtime.cudaGraphGetEdges(raw, numEdges=num_edges)
+        get_deps = _cuda_runtime.cudaGraphNodeGetDependentNodes
+        for src, node in enumerate(nodes):
+            dependents, edge_data, deg = _check_cuda_bindings(
+                get_deps(node, _DEPENDENT_NODE_PROBE)
             )
-            for i in range(num_edges):
-                src = handle_to_idx.get(int(from_nodes[i]))
-                dst = handle_to_idx.get(int(to_nodes[i]))
-                if src is not None and dst is not None:
+            if deg == _DEPENDENT_NODE_PROBE:
+                _, _, deg = _check_cuda_bindings(get_deps(node, 0))
+                if deg > _DEPENDENT_NODE_PROBE:
+                    dependents, edge_data, deg = _check_cuda_bindings(
+                        get_deps(node, deg)
+                    )
+            for j in range(deg):
+                dst = handle_to_idx.get(int(dependents[j]))
+                if dst is not None:
                     node_infos[src]["dependents"].append(dst)
                     node_infos[dst]["dependencies"].append(src)
-                    annotation = edge_data[i]
+                    annotation = edge_data[j]
                     edge_infos.append(
                         {
                             "from": src,
