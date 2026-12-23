@@ -39,6 +39,7 @@ from ..source import (
     GetItemSource,
     GlobalWeakRefSource,
     GradSource,
+    is_constant_source,
 )
 from ..utils import GLOBAL_KEY_PREFIX, unpack_iterable
 from .base import GetSet, Method, readonly_setter, VariableTracker
@@ -288,14 +289,15 @@ class OptimizerVariable(UserDefinedObjectVariable):
         # Realize the state dict when initialization looks complete: we just
         # initialized the only group, or every parameter with a gradient has
         # nonempty state. Otherwise, a later _init_group may still add entries,
-        # so guard the dict's type without snapshotting its contents yet.
+        # so guard the dict's type and leave realization to a later group or
+        # the first traced read if state stays empty.
         if len(self.value.param_groups) == 1 or all(
             p.grad is None or self.value.state.get(p)
             for group in self.value.param_groups
             for p in group["params"]
         ):
             VariableTracker.build(tx, self.value.state, state_source).realize()
-        else:
+        elif not is_constant_source(state_source):
             install_guard(state_source.make_guard(GuardBuilder.TYPE_MATCH))
         tx.output.guard_on_key_order.add(state_source)
 
@@ -368,7 +370,9 @@ class OptimizerVariable(UserDefinedObjectVariable):
                 state_source, ConstDictKeySource(state_source, idx)
             )
             tx.output.guard_on_key_order.add(p_state_source)
-            if not value:
+            if not value and not is_constant_source(p_state_source):
+                # The guard captures the final length, not necessarily zero:
+                # a later _init_group may populate this entry.
                 install_guard(p_state_source.make_guard(GuardBuilder.SEQUENCE_LENGTH))
             for inner_idx, v in enumerate(value.values()):
                 if (
