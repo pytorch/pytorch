@@ -10,7 +10,7 @@ from pathlib import Path
 from types import ModuleType
 from typing import Any, TYPE_CHECKING
 
-from torch._utils_internal import log_triton_builds
+from torch._utils_internal import get_file_path, log_triton_builds
 
 from ..utils import apply_subprocess_env, clear_caches
 
@@ -44,7 +44,7 @@ def _reload_python_module(
 def _set_triton_ptxas_path() -> None:
     if os.environ.get("TRITON_PTXAS_PATH") is not None:
         return
-    ptxas = Path(__file__).absolute().parents[2] / "bin" / "ptxas"
+    ptxas = Path(get_file_path("torch")) / "bin" / "ptxas"
     if not ptxas.exists():
         return
     if ptxas.is_file() and os.access(ptxas, os.X_OK):
@@ -53,18 +53,22 @@ def _set_triton_ptxas_path() -> None:
         warnings.warn(f"{ptxas} exists but is not an executable")
 
 
-def _set_triton_libdevice_path() -> None:
+def _set_triton_libdevice_path(use_pytorch_libdevice: bool | None = None) -> None:
     """
     Use the CUDA toolkit's libdevice instead of Triton's bundled version.
     This ensures Triton's libdevice calls match CUDA eager numerics for bitwise
-    precision.  Gated by config.eager_numerics.use_pytorch_libdevice and by
-    config.emulate_precision_casts, which also requests eager-like numerics.
+    precision.  Gated by use_pytorch_libdevice, which defaults to
+    config.eager_numerics.use_pytorch_libdevice or config.emulate_precision_casts
+    (which also requests eager-like numerics).
     """
     from torch._inductor import config
 
-    if not (
-        config.eager_numerics.use_pytorch_libdevice or config.emulate_precision_casts
-    ):
+    if use_pytorch_libdevice is None:
+        use_pytorch_libdevice = (
+            config.eager_numerics.use_pytorch_libdevice
+            or config.emulate_precision_casts
+        )
+    if not use_pytorch_libdevice:
         return
 
     _set_triton_libdevice_path_impl()

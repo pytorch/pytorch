@@ -14,6 +14,7 @@ from torch.utils._triton import has_triton_package
 # launches with (written by _KernelConfigs in codegen/wrapper.py, read by
 # cached_autotune).
 KERNEL_CONFIGS_NAME = "KERNEL_CONFIGS"
+REDUCTION_ORDER_NAME = "REDUCTION_ORDER"
 
 
 # The following maximums only apply to runtime autotuning, when using FixedTritonConfig one may see larger values
@@ -21,7 +22,7 @@ KERNEL_CONFIGS_NAME = "KERNEL_CONFIGS"
 TRITON_MAX_BLOCK = {
     "X": 8192 if torch.version.hip else 4096,
     "Y": 1024,
-    "Z": 1024,
+    "Z0_": 1024,
     "R0_": 4096 * 16,  # * 16 is multi-kernel only
     "R1_": 2048 * 16,  # * 16 is multi-kernel only
     "R2_": 2048 * 16,  # * 16 is multi-kernel only
@@ -33,7 +34,7 @@ TRITON_DOT_MIN_BLOCK = 16
 TRITON_DEFAULT_BLOCK_SIZES = {
     "XBLOCK": 128,
     "YBLOCK": 1,
-    "ZBLOCK": 1,
+    "Z0_BLOCK": 1,
     "R0_BLOCK": 1,
 }
 TRITON_DEFAULT_RSPLIT = 1
@@ -92,7 +93,7 @@ def native_matmul_block_numel(
     return (
         kwargs.get("XBLOCK", 1)
         * kwargs.get("YBLOCK", 1)
-        * kwargs.get("ZBLOCK", 1)
+        * kwargs.get("Z0_BLOCK", 1)
         * (kwargs.get("R0_BLOCK", 1) if r0_block is None else r0_block)
     )
 
@@ -234,6 +235,7 @@ class DeviceProperties(typing.NamedTuple):
     max_threads_per_multi_processor: int | None = None
     max_threads_per_block: int | None = None
     warp_size: int | None = None
+    xcc_count: int | None = None
 
     @property
     def warp_size_or_default(self) -> int:
@@ -269,6 +271,7 @@ class DeviceProperties(typing.NamedTuple):
             ),
             max_threads_per_block=getattr(props, "max_threads_per_block", 1024),
             warp_size=getattr(props, "warp_size", None),
+            xcc_count=getattr(props, "xcc_count", None),
         )
 
 
@@ -339,9 +342,12 @@ class InductorMeta(typing.TypedDict, total=False):
     force_disable_caches: bool
     dynamic_scale_rblock: bool
     incremental_autotune: bool
+    incremental_autotune_reduction: bool
     incremental_autotune_max_dispatches: int
     max_autotune: bool
     max_autotune_pointwise: bool
+    max_autotune_reduction: bool
+    max_autotune_foreach: bool
     min_split_scan_rblock: int
     spill_threshold: int
     store_cubin: bool
@@ -352,6 +358,7 @@ class InductorMeta(typing.TypedDict, total=False):
     dynamic_disable_pipelining: bool
     are_deterministic_algorithms_enabled: bool
     is_hip: bool | None
+    sm100_outer_reduction_r0_block_8: bool
     is_fbcode: bool
     profile_bandwidth: bool
     profile_bandwidth_regex: str
@@ -360,6 +367,8 @@ class InductorMeta(typing.TypedDict, total=False):
     coordinate_descent_tuning: bool
     coordinate_descent_search_radius: int
     coordinate_descent_check_all_directions: bool
+    # Config-derived: reductions read the module's REDUCTION_ORDER global.
+    per_kernel_reduction_order: bool
 
     # Per-kernel metadata (inductor_meta_per_kernel)
     no_x_dim: bool
@@ -369,10 +378,13 @@ class InductorMeta(typing.TypedDict, total=False):
     num_reduction: int
     autotune_hints: typing.Any
     RSPLIT_SIZE: int
+    mix_order_row_groups: int
     has_loadstore_with_contiguous_rdim: bool
     tma_min_block_sizes: dict[str, int]
     uses_tma: bool
     uses_device_tma: bool
+    tma_variant: bool
+    asserts_need_real_inputs: bool
     host_tma_descriptor_args: dict[str, dict[str, typing.Any]]
     tiling_scores: typing.Any
     min_xblock: int
@@ -384,12 +396,28 @@ class InductorMeta(typing.TypedDict, total=False):
     strict_reduction_rblock: int
     kernel_num_gb: float
     kernel_flop: int
+    # Per-kernel codegen flag (emitted when per_kernel_reduction_order is on).
+    has_welford: bool
 
     # Kernel identity / launch (codegen_kernel literal)
     grid_type: str
+    # Number of pointwise axes, excluding reductions, used by GridND.
+    rank: int
     kernel_name: str
     mutated_arg_names: typing.Any
     optimize_mem: bool
+    # Triton kwargs from InductorChoices.extra_kernel_configs, read by the
+    # runtime heuristics.
+    extra_autotune_configs: list[dict[str, int]]
+    # Leave out the heuristics' device-specific extra autotuning configs. Set by
+    # the combo kernel no-bench check, which fuses a sub-kernel only if its
+    # heuristic returns at most 2 configs.
+    skip_extra_autotune_configs: bool
+    # Compile the kernel on its first launch, not with the graph's other kernels
+    # (Kernel.compile_on_first_launch), with these settings from the compile that
+    # generated it.
+    compile_on_first_launch: bool
+    first_launch_config: dict[str, bool]
 
     # Injected at runtime (CachingAutotuner, reduction heuristics, combo kernels)
     warp_size: int | None
@@ -404,8 +432,12 @@ class InductorMeta(typing.TypedDict, total=False):
     extra_launcher_args: typing.Any
     fixed_grid: typing.Any
     precomputed_grids: typing.Any
+    declared_constexpr_names: list[str]
     config_args: typing.Any
     use_fast_triton_launcher: bool
+    # Set by CachingAutotunerPlugin.prepare_reduction_autotune to request
+    # INNER_TREE ordering, enable_fp_fusion=False, and a salted configs_hash.
+    reduction_order_strict: bool
 
 
 class HalideInputSpec(typing.NamedTuple):

@@ -6,6 +6,7 @@ import math
 import pickle
 import sys
 from collections.abc import Callable
+from unittest import mock
 
 import sympy
 
@@ -25,7 +26,10 @@ from torch.testing._internal.common_utils import (
     TestCase,
 )
 from torch.utils._sympy.functions import (
+    CeilDiv,
+    CeilToInt,
     FloorDiv,
+    FloorToInt,
     Identity,
     IntTrueDiv,
     Max as TorchSymMax,
@@ -35,14 +39,18 @@ from torch.utils._sympy.functions import (
     ModularIndexing,
     OpaqueUnaryFn_cos,
     PythonMod,
+    RoundToInt,
     RShift,
     BitwiseFn_bitwise_and,
     simple_floordiv_gcd,
+    ToFloat,
+    TruncToInt,
 )
 from torch.utils._sympy.interp import sympy_interp
 from torch.utils._sympy.numbers import int_oo, IntInfinity, NegativeIntInfinity
 from torch.utils._sympy.printers import CppPrinter
 from torch.utils._sympy.reference import (
+    OptimizedPythonReferenceAnalysis,
     PythonReferenceAnalysis,
     ReferenceAnalysis,
     TensorReferenceAnalysis,
@@ -168,6 +176,8 @@ def generate_range(vals):
 
 
 class TestNumbers(TestCase):
+    hw_classification = HardwareClassification.GENERIC
+
     def test_int_infinity(self):
         self.assertIsInstance(int_oo, IntInfinity)
         self.assertIsInstance(-int_oo, NegativeIntInfinity)
@@ -252,6 +262,8 @@ class TestNumbers(TestCase):
 
 
 class TestCppPrinter(TestCase):
+    hw_classification = HardwareClassification.GENERIC
+
     def test_min_max_preserve_float_expressions(self):
         s0 = sympy.Symbol("s0")
         expr = TorchSymMin(
@@ -284,6 +296,8 @@ class TestCppPrinter(TestCase):
 
 
 class TestValueRanges(TestCase):
+    hw_classification = HardwareClassification.GENERIC
+
     @parametrize("fn", UNARY_OPS)
     @parametrize("dtype", ("int", "float"))
     def test_unary_ref(self, fn, dtype):
@@ -595,6 +609,38 @@ class TestValueRanges(TestCase):
                 r = ValueRangeAnalysis.python_mod(ValueRanges(x, x), y_range)
                 self.assertIn(result, r, lambda msg: f"{msg}\nx={x}, y={y}, result={result}, range={r}")
 
+        # Test with float divisors
+        # result is in range [0, y] for y > 0 and [y, 0] for y < 0
+        r = ValueRangeAnalysis.python_mod(ValueRanges(0.0, 100.0), ValueRanges(0.5, 0.5))
+        self.assertEqual(r, ValueRanges(0.0, 0.5))
+        r = ValueRangeAnalysis.python_mod(ValueRanges(-100.0, 100.0), ValueRanges(-0.5, -0.5))
+        self.assertEqual(r, ValueRanges(-0.5, 0.0))
+        r = ValueRangeAnalysis.python_mod(ValueRanges(-100.0, 100.0), ValueRanges(-2.5, 0.25))
+        self.assertEqual(r, ValueRanges(-2.5, 0.25))
+        for x in [*range(-20, 21), -1e-20, 1e-20]:
+            for y in [0.25, 0.5, 1.5, -0.25, -0.5, -1.5]:
+                result = float(x) % y
+                r = ValueRangeAnalysis.python_mod(ValueRanges(float(x), float(x)), ValueRanges(y, y))
+                self.assertIn(result, r)
+
+        # unknown integer check
+        r = ValueRangeAnalysis.python_mod(ValueRanges.unknown(), ValueRanges(3, 3))
+        self.assertEqual(r, ValueRanges(0, 2))
+        self.assertTrue(r.is_int)
+
+        r = ValueRangeAnalysis.python_mod(ValueRanges(0, 10), ValueRanges.unknown())
+        self.assertEqual(r, ValueRanges.unknown())
+
+    def test_truncdiv(self):
+        V = ValueRanges
+        self.assertEqual(ValueRangeAnalysis.truncdiv(V(2, int_oo), V(1, int_oo)), V(0, int_oo))
+        self.assertEqual(ValueRangeAnalysis.truncdiv(V(-int_oo, -2), V(1, int_oo)), V(-int_oo, 0))
+        self.assertEqual(ValueRangeAnalysis.truncdiv(V(2, int_oo), V(-int_oo, -1)), V(-int_oo, 0))
+        self.assertEqual(ValueRangeAnalysis.truncdiv(V(-int_oo, int_oo), V(1, int_oo)), V(-int_oo, int_oo))
+        self.assertEqual(ValueRangeAnalysis.truncdiv(V(5, 9), V(0, int_oo)), V(0, int_oo))
+        self.assertEqual(ValueRangeAnalysis.truncdiv(V(-7, -7), V(2, 2)), V(-3, -3))
+        self.assertEqual(ValueRangeAnalysis.truncdiv(V(-5, -2), V(3, 3)), V(-1, 0))
+
     def test_bound_sympy_mod_subtraction(self):
         s0 = sympy.Symbol("s0", integer=True)
         s1 = sympy.Symbol("s1", integer=True)
@@ -772,6 +818,21 @@ class TestSympyInterp(TestCase):
         gm = fx.symbolic_trace(trace_f)
         self.assertEqual(gm(7, 2), 3.5)
 
+    def test_python_interp_trunc_to_int_on_graph_appending_proxy(self):
+        x = sympy.Symbol("x", integer=True)
+        expr = TruncToInt(sympy.Float(0.6) * ToFloat(x))
+        for analysis in (PythonReferenceAnalysis, OptimizedPythonReferenceAnalysis):
+            with self.subTest(analysis=analysis.__name__):
+                graph = fx.Graph()
+                tracer = fx.proxy.GraphAppendingTracer(graph)
+                px = fx.Proxy(graph.placeholder("x"), tracer)
+                graph.output(sympy_interp(analysis, {x: px}, expr).node)
+                gm = fx.GraphModule(torch.nn.Module(), graph)
+
+                self.assertEqual((gm(10), gm(11), gm(-11)), (6, 6, -6))
+                self.assertIsInstance(gm(11), int)
+
+
 class TestSympyInterpDevice(TestCase):
     hw_classification = HardwareClassification.ACCELERATOR
 
@@ -881,6 +942,8 @@ def parametrize_relational_types(*types):
 
 
 class TestSympySolve(TestCase):
+    hw_classification = HardwareClassification.GENERIC
+
     def _create_integer_symbols(self) -> list[sympy.Symbol]:
         return sympy.symbols("a b c", integer=True)
 
@@ -976,11 +1039,15 @@ class TestSympySolve(TestCase):
     @parametrize_relational_types(sympy.Eq, sympy.Ne)
     def test_multiplication_division(self, op):
         a, b, c = self._create_integer_symbols()
+        pos = sympy.Symbol("pos", integer=True, positive=True)
 
         cases = [
             (op(a * b, 1), 1 / b),
             (op(a * 5, b - 5), (b - 5) / 5),
-            (op(a * b, c), c / b),
+            (op(a * pos, c), c / pos),
+            # 'b' may be zero, and then the relation doesn't depend on 'a'.
+            (op(a * b, c), None),
+            (op(a * b + b, 0), None),
         ]
 
         self._test_cases(cases, a, op)
@@ -990,6 +1057,7 @@ class TestSympySolve(TestCase):
         a, b, _ = self._create_integer_symbols()
         intneg = sympy.Symbol("neg", integer=True, negative=True)
         intpos = sympy.Symbol("pos", integer=True, positive=True)
+        intnonneg = sympy.Symbol("nonneg", integer=True, nonnegative=True)
 
         cases = [
             # Divide/multiply both sides by positive number.
@@ -1001,6 +1069,8 @@ class TestSympySolve(TestCase):
             (op(a * b, 1), None),
             (op(a / b, 1), None),
             (op(a * b * intpos, 1), None),
+            # 'nonneg' may be zero, and then the relation doesn't depend on 'a'.
+            (op(a * intnonneg, 1), None),
         ]
 
         mirror_cases = [
@@ -1015,6 +1085,27 @@ class TestSympySolve(TestCase):
 
         self._test_cases(cases, a, op)
         self._test_cases(mirror_cases, a, mirror_op)
+
+    @parametrize_relational_types()
+    def test_multiplication_division_with_bounds(self, op):
+        a, b, c = self._create_integer_symbols()
+
+        def bounds(expr):
+            return bound_sympy(expr, {b: ValueRanges(1, 5)})
+
+        cases = [
+            # 'b' is positive by its range.
+            (op(a * b, c), c / b),
+            # 'b - 1' may be zero.
+            (op(a * (b - 1), c), None),
+        ]
+        mirror_cases = [
+            # '-b' is negative by its range.
+            (op(a * -b, c), -c / b),
+        ]
+
+        self._test_cases(cases, a, op, bounds=bounds)
+        self._test_cases(mirror_cases, a, mirror_rel_op(op), bounds=bounds)
 
     @parametrize_relational_types()
     def test_floordiv(self, op):
@@ -1143,6 +1234,88 @@ class TestSympySolve(TestCase):
 
 
 class TestSympyFunctions(TestCase):
+    hw_classification = HardwareClassification.GENERIC
+
+    def test_rounding_to_int_safely_canonicalizes_pytorch_integer_functions(self):
+        x, y = sympy.symbols("x y")
+        integer_exprs = (
+            CeilToInt(x),
+            FloorDiv(x, y),
+            FloorToInt(x),
+            TruncToInt(x),
+        )
+
+        for outer in (CeilToInt, FloorToInt, TruncToInt):
+            for inner in integer_exprs:
+                with self.subTest(outer=outer, inner=inner):
+                    self.assertIs(outer(inner), inner)
+
+        integer_symbol = sympy.Symbol("integer_symbol", integer=True)
+        for rounding in (CeilToInt, FloorToInt, TruncToInt):
+            with self.subTest(rounding=rounding):
+                self.assertIs(rounding(integer_symbol), integer_symbol)
+
+    def test_ceil_div_piecewise(self):
+        s = sympy.Symbol("s", integer=True, positive=True)
+        base = sympy.Piecewise((s, s < 10), (s + 1, True))
+        expr = CeilDiv(base, 16)
+        for n in (7, 9, 10, 16, 31, 40):
+            self.assertEqual(expr.subs(s, n), math.ceil(base.subs(s, n) / 16))
+
+    def test_trunc_to_int_preserves_integer_composite_canonicalization(self):
+        integer_symbol = sympy.Symbol("integer_symbol", integer=True)
+        addition = integer_symbol + 1
+        multiplication = 2 * integer_symbol
+
+        self.assertIs(TruncToInt(addition), addition)
+        self.assertIs(TruncToInt(multiplication), multiplication)
+
+    @parametrize("modulo", (Mod, PythonMod))
+    @parametrize("rounding", (CeilToInt, FloorToInt, TruncToInt))
+    def test_rounding_to_int_canonicalizes_integer_modulo(self, modulo, rounding):
+        integer_symbol = sympy.Symbol("integer_symbol", integer=True)
+        expr = modulo(integer_symbol, sympy.Integer(3))
+
+        self.assertIs(expr.func, modulo)
+        self.assertIs(rounding(expr), expr)
+
+    @parametrize("modulo", (Mod, PythonMod))
+    @parametrize("rounding", (CeilToInt, FloorToInt))
+    def test_rounding_to_int_does_not_canonicalize_float_modulo(
+        self, modulo, rounding
+    ):
+        s0 = sympy.Symbol("s0", integer=True, positive=True)
+        value = sympy.Float("0.7") * ToFloat(s0)
+        expr = modulo(value, sympy.Float(2.0))
+
+        self.assertIs(expr.func, modulo)
+        self.assertIs(rounding(expr).func, rounding)
+
+    def test_rounding_to_int_does_not_canonicalise_expressions_with_incorrect_assumptions(
+        self,
+    ):
+        s14 = sympy.Symbol("s14", integer=True, positive=True)
+        s37 = sympy.Symbol("s37", integer=True, positive=True)
+        s46 = sympy.Symbol("s46", integer=True, positive=True)
+        incorrectly_assumed_integer = sympy.Mul(
+            sympy.Rational(1, 22),
+            24 * s37 + 672,
+            FloorDiv(s14 * s46, 2016),
+        )
+
+        self.assertEqual(
+            incorrectly_assumed_integer.subs({s14: 2016, s37: 1, s46: 1}),
+            sympy.Rational(348, 11),
+        )
+        if incorrectly_assumed_integer.is_integer is not True:
+            self.skipTest("SymPy does not infer this expression to be integer-valued")
+
+        for rounding in (CeilToInt, FloorToInt):
+            with self.subTest(rounding=rounding):
+                result = rounding(incorrectly_assumed_integer)
+                self.assertIs(result.func, rounding)
+                self.assertEqual(result.args, (incorrectly_assumed_integer,))
+
     def test_shift_edges(self):
         x = sympy.Symbol("x", integer=True)
         self.assertEqual(LShift(x, 0), x)
@@ -1174,6 +1347,81 @@ class TestSympyFunctions(TestCase):
         self.assertIsInstance(TorchSymMin(128 * x, 512 * x), TorchSymMin)
         self.assertIsInstance(TorchSymMax(128 * x, 512 * x), TorchSymMax)
 
+    def test_gcd_cancellation_avoids_simplify(self):
+        # https://github.com/pytorch/pytorch/issues/206153: sympy.simplify
+        # recurses into the arguments of every nested function, so dividing out
+        # the gcd with it was exponential in the nesting depth of sizes like this.
+        s = sympy.Symbol("s", integer=True, positive=True)
+        x = sympy.Symbol("x", integer=True, nonnegative=True)
+        size = s
+        for _ in range(3):
+            size = 4 * CeilToInt(IntTrueDiv(size - 1, 2) + 1.0) - 1
+
+        def fail_simplify(expr):
+            raise AssertionError(f"unexpected sympy.simplify({expr})")
+
+        sympy.core.cache.clear_cache()
+        with mock.patch.object(sympy, "simplify", fail_simplify):
+            self.assertEqual(FloorDiv(4 * x * size, 8 * size), FloorDiv(x, 2))
+            self.assertEqual(
+                ModularIndexing(4 * x * size, 8 * size, 16), ModularIndexing(x, 2, 16)
+            )
+            # Polynomial gcd from sympy.gcd that does not divide term by term.
+            self.assertEqual(FloorDiv(s * x + x, 2 * s + 2), FloorDiv(x, 2))
+            self.assertEqual(
+                ModularIndexing(s * x + x, 2 * s + 2, 16), ModularIndexing(x, 2, 16)
+            )
+            # Factored products stay factored.
+            factored = x * (s + 1)
+            self.assertEqual(FloorDiv(2 * factored, 4).args, (factored, 2))
+            self.assertEqual(ModularIndexing(2 * factored, 4, 16).args, (factored, 2, 16))
+            # Common factors are pulled out of a sum, so the period check still
+            # sees that x*(s + 1) and (s + 2)*(x + 1) are multiples of the modulus.
+            self.assertEqual(ModularIndexing(s**2 * x + s * x, s, s + 1), 0)
+            base = (s + 1) ** 2 * (x + 1) + (s + 1) * (x + 1)
+            self.assertEqual(ModularIndexing(base, s + 1, s + 2), 0)
+
+    def test_gcd_cancellation_padding_avoids_simplify(self):
+        s, b = sympy.symbols("s b", integer=True, positive=True)
+
+        sympy.core.cache.clear_cache()
+        with mock.patch.object(sympy, "simplify", side_effect=AssertionError):
+            size = FloorDiv(s, 4)
+            padded_sizes = []
+            for _ in range(4):
+                padded = size + PythonMod(7 - PythonMod(size, 7), 7)
+                padded_sizes.append(padded)
+                size = FloorDiv(padded + 1, 2)
+
+            first, last = padded_sizes[0], padded_sizes[-1]
+            numel = b * last**2
+            self.assertEqual(FloorDiv(96 * numel, 96 * first).args, (numel, first))
+            self.assertEqual(ModularIndexing(96 * numel, 96 * first, 7).args, (numel, first, 7))
+
+    def test_floordiv_gcd_cancellation(self):
+        x, y, z = sympy.symbols("x y z", integer=True, positive=True)
+        self.assertEqual(FloorDiv(6 * x * y + 3 * x, 9 * x), FloorDiv(2 * y + 1, 3))
+        self.assertEqual(FloorDiv(12 * x * y * z, 8 * y * z), FloorDiv(3 * x, 2))
+        self.assertEqual(FloorDiv(x * (y + 1), y + 1), x)
+        self.assertEqual(FloorDiv(2 * x * (y + 1), 2 * y + 2), x)
+        self.assertEqual(FloorDiv(x * (2 * y + 2), 2 * y + 2), x)
+        self.assertEqual(FloorDiv(4 * x * (y + 1) * (z + 1), 2 * (y + 1) * (z + 1)), 2 * x)
+        self.assertEqual(FloorDiv(x * (y + 1) + z * (y + 1), y + 1), x + z)
+        self.assertEqual(FloorDiv(x * y + x + y + 1, x + 1), y + 1)
+        self.assertEqual(FloorDiv(x**2 + 2 * x + 1, x + 1), x + 1)
+        self.assertEqual(FloorDiv(2 * x * (y + 1), x * (y + 1)), 2)
+        self.assertEqual(FloorDiv(4 * x * (y + 1), 2 * x * (y + 1)), 2)
+        self.assertEqual(FloorDiv(4, x * (2 * y + 2) + 4), FloorDiv(2, x * y + x + 2))
+
+    def test_modular_indexing_gcd_cancellation(self):
+        x, y, z = sympy.symbols("x y z", integer=True, positive=True)
+        self.assertEqual(ModularIndexing(2 * z * (x + 1) * (y + 1), 2 * z, 7).args, ((x + 1) * (y + 1), 1, 7))
+        self.assertEqual(ModularIndexing(4 * x * (y + 1), 2 * y + 2, 5).args, (2 * x, 1, 5))
+        self.assertEqual(ModularIndexing(x * (2 * y + 2), 2 * y + 2, 5).args, (x, 1, 5))
+        self.assertEqual(ModularIndexing(x * y + x + y + 1, x + 1, 7).args, (y + 1, 1, 7))
+        self.assertEqual(ModularIndexing(2 * x * (y + 1), x * (y + 1), 7), 2)
+        self.assertEqual(ModularIndexing(x * (2 * y + 2), 4, 8).args, (x * (y + 1), 2, 8))
+
     def test_modular_indexing_does_not_strip_unproven_nonnegative_term(self):
         q0 = sympy.Symbol("q0", integer=True, nonnegative=True)
         n = sympy.Symbol("n", integer=True, positive=True)
@@ -1188,8 +1436,47 @@ class TestSympyFunctions(TestCase):
                 self.assertEqual(actual, expected)
                 self.assertTrue(0 <= actual < nv * nv)
 
+    def test_modular_indexing_trunc_to_int_float_zero(self):
+        # https://github.com/pytorch/pytorch/issues/203979
+        from torch.utils._sympy.functions import ToFloat, TruncToInt
+
+        c0 = sympy.Symbol("c0", integer=True, nonnegative=True)
+        s = sympy.Symbol("s", integer=True, positive=True)
+        r = TruncToInt(ToFloat(s))
+        expr = ModularIndexing(Identity(c0), r + 1, r)
+
+        const_part = expr.subs({c0: 0, s: 0})
+        self.assertFalse(const_part.atoms(sympy.Float))
+        for sv in range(1, 5):
+            for c0v in range(20):
+                actual = int(expr.subs({s: sv, c0: c0v}).expand(identity=True))
+                self.assertEqual(actual, (c0v // (sv + 1)) % sv)
+
+        self.assertIs(TruncToInt(sympy.Float(0.0)), sympy.S.Zero)
+        self.assertEqual(TruncToInt(sympy.Integer(2**60 + 1)), 2**60 + 1)
+
+    def test_rounding_to_int_large_rational(self):
+        n = 2**58
+        below = sympy.Rational(sys.maxsize - 1, 32)
+        above = sympy.Rational(sys.maxsize + 3, 32)
+        half = sympy.Rational(2**55 + 3, 2)
+        cases = [
+            (FloorToInt, below, n - 1),
+            (FloorToInt, -above, -n - 1),
+            (CeilToInt, above, n + 1),
+            (CeilToInt, -below, -n + 1),
+            (TruncToInt, below, n - 1),
+            (TruncToInt, -below, -n + 1),
+            (RoundToInt, half, 2**54 + 2),
+            (RoundToInt, -half, -(2**54) - 2),
+        ]
+        for fn, arg, expected in cases:
+            self.assertEqual(fn(arg), expected, msg=f"{fn.__name__}({arg})")
+
 
 class TestSingletonInt(TestCase):
+    hw_classification = HardwareClassification.GENERIC
+
     def test_basic(self):
         j1 = SingletonInt(1, coeff=1)
         j1_copy = SingletonInt(1, coeff=1)
@@ -1273,6 +1560,8 @@ class TestSingletonInt(TestCase):
         self.assertEqual(j1.free_symbols, set())
 
 class TestIdentity(TestCase):
+    hw_classification = HardwareClassification.GENERIC
+
     def test_expand_identity(self):
         """
         Test removing an identity via expansion.
@@ -1286,12 +1575,12 @@ class TestIdentity(TestCase):
 
     def test_cast_identity_int(self):
         num = 1
-        expr = Identity(num)
+        expr = Identity(num, evaluate=False)
         self.assertEqual(num, int(expr))
 
     def test_cast_identity_float(self):
         num = 1.1
-        expr = Identity(num)
+        expr = Identity(num, evaluate=False)
         self.assertEqual(num, float(expr))
 
     def test_cast_identity_illegal(self):
@@ -1305,14 +1594,18 @@ class TestIdentity(TestCase):
         self.assertRaises(TypeError, float, tup_I)
 
 class TestTypedExpr(TestCase):
+    hw_classification = HardwareClassification.GENERIC
+
     def test_typed_expr(self):
-        I = Identity(1)
+        I = Identity(1, evaluate=False)
         typed_I = TypedExpr(I, torch.int32)
         self.assertEqual(typed_I.expr, 1)
 
 
 class TestCCodePrinting(TestCase):
     """Test _ccode methods on sympy function classes."""
+
+    hw_classification = HardwareClassification.GENERIC
 
     def test_floor_to_int_ccode(self):
         from torch.utils._sympy.functions import FloorToInt
@@ -1364,6 +1657,7 @@ instantiate_parametrized_tests(TestValueRanges)
 instantiate_parametrized_tests(TestSympyInterp)
 instantiate_device_type_tests(TestSympyInterpDevice, globals(), allow_xpu=True)
 instantiate_parametrized_tests(TestSympySolve)
+instantiate_parametrized_tests(TestSympyFunctions)
 
 
 if __name__ == "__main__":

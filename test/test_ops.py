@@ -36,6 +36,7 @@ from torch.testing._internal.common_device_type import (
     onlyNativeDeviceTypesAnd,
     OpDTypes,
     ops,
+    preserves_device_selection,
     skip,
     skipCUDAIfNotRocm,
     skipMeta,
@@ -62,6 +63,7 @@ from torch.testing._internal.common_methods_invocations import (
 )
 from torch.testing._internal.common_utils import (
     clone_input_helper,
+    decorateIf,
     first_sample,
     HardwareClassification,
     IS_CI,
@@ -142,7 +144,6 @@ _ops_and_refs_with_no_numpy_ref = [op for op in ops_and_refs if op.ref is None]
 aten = torch.ops.aten
 
 meta_consistency_out_dtype_mismatch_xfails = {
-    xfail("bucketize"),
     xfail("cross"),
     xfail("cummax"),
     xfail("cummin"),
@@ -490,6 +491,43 @@ class TestCommon(TestCase):
         actual = torch.expm1(x.to(device)).cpu().double()
         self.assertEqual(actual, expected, atol=0, rtol=3e-7)
 
+    @dtypes(torch.float32, torch.float16, torch.bfloat16)
+    @parametrize("scalar", [1e39, -1e39, 3.4028235e38])
+    def test_binary_op_with_scalar_out_of_float_range(self, device, dtype, scalar):
+        # Like CPU, a double scalar out of float range becomes inf (or the largest float) instead of raising
+        if scalar == 3.4028235e38 and dtype != torch.float32:
+            self.skipTest("CPU makes this scalar inf in half/bfloat16, CUDA does not")
+        cpu_x = torch.tensor(
+            [
+                [0.0, 1.0, -2.5, 3.4028234663852886e38],
+                [math.inf, -math.inf, math.nan, -1.0],
+            ]
+        ).to(dtype)
+        dev_x = cpu_x.to(device)
+        cpu_s = torch.tensor(scalar, dtype=torch.float64)
+        for op in [torch.add, torch.sub, torch.lt, torch.eq]:
+            self.assertEqual(op(dev_x, scalar), op(cpu_x, scalar))
+            self.assertEqual(op(cpu_s, dev_x), op(cpu_s, cpu_x))
+            self.assertEqual(op(dev_x.t(), scalar), op(cpu_x.t(), scalar))
+            self.assertEqual(op(dev_x[0, :1], scalar), op(cpu_x[0, :1], scalar))
+
+    @parametrize("scalar", [complex(1e39, 0), complex(0, -1e39)])
+    def test_binary_op_with_complex_scalar_out_of_float_range(self, device, scalar):
+        cpu_z = torch.tensor(
+            [
+                [0.0, 1.0, -2.5, 3.4028234663852886e38],
+                [math.inf, -math.inf, math.nan, -1.0],
+            ]
+        ).to(torch.complex64)
+        dev_z = cpu_z.to(device)
+        cpu_s = torch.tensor(scalar, dtype=torch.complex128)
+        for op in [torch.mul, torch.eq]:
+            self.assertEqual(op(dev_z, scalar), op(cpu_z, scalar))
+            self.assertEqual(op(cpu_s, dev_z), op(cpu_s, cpu_z))
+            # On MPS the .t() and one-element cases skip the scalar fast path and read getMPSScalar
+            self.assertEqual(op(dev_z.t(), scalar), op(cpu_z.t(), scalar))
+            self.assertEqual(op(dev_z[0, :1], scalar), op(cpu_z[0, :1], scalar))
+
     @dtypes(torch.float32)
     @parametrize("op", ["elu", "celu", "selu"])
     def test_elu_small(self, device, dtype, op):
@@ -753,6 +791,13 @@ class TestCommon(TestCase):
     @onlyNativeDeviceTypesAnd(["hpu"])
     @ops(python_ref_db)
     @skipIfTorchInductor("Takes too long for inductor")
+    @decorateIf(
+        unittest.skip(
+            "Skipped _refs.div.floor_rounding with bfloat16Divide by 0: _refs produces NaN, torch produces +/-inf"
+        ),
+        lambda p: p["op"].full_name == "_refs.div.floor_rounding"
+        and p["dtype"] == torch.bfloat16,
+    )
     def test_python_ref_torch_fallback(self, device, dtype, op):
         # In this test, refs call into the torch namespace (after the initial invocation)
         # For example, a ref with torch.foo in it will call torch.foo instead of refs.foo
@@ -766,7 +811,6 @@ class TestCommon(TestCase):
 
     @onlyAccelerator
     @skipIfMPS
-    @skipXPU
     @ops(python_ref_db)
     @parametrize("executor", ["aten"])
     @skipIfTorchInductor("Takes too long for inductor")
@@ -937,6 +981,14 @@ class TestCommon(TestCase):
     # Cases test here:
     #   - out= with the correct dtype and device, but the wrong shape
     @ops(ops_and_refs, dtypes=OpDTypes.none)
+    @decorateIf(
+        unittest.skip("Skipped! Op has not supported dtypes on this device."),
+        lambda p: not p["op"].supported_dtypes(torch.device(p["device"]).type),
+    )
+    @decorateIf(
+        unittest.skip("flaky"),
+        lambda p: TEST_WITH_TORCHDYNAMO and p["op"].name == "_refs.clamp",
+    )
     def test_out_warning(self, device, op):
         if TEST_WITH_TORCHDYNAMO and op.name == "_refs.clamp":
             self.skipTest("flaky")
@@ -1075,7 +1127,14 @@ class TestCommon(TestCase):
     # Case 3 and 4 are slightly different when the op is a factory function:
     #   - if device, dtype are NOT passed, any combination of dtype/device should be OK for out
     #   - if device, dtype are passed, device and dtype should match
-    @skipXPU
+    @skipOps(
+        {
+            # Skipping cholesky_inverse and ormqr on XPU due global xfail in common_methods_invocations
+            # while when executed on XPU, CPU fallback makes it pass unexpectedly.
+            skip("cholesky_inverse", device_type="xpu"),
+            skip("ormqr", device_type="xpu"),
+        }
+    )
     @ops(ops_and_refs, dtypes=OpDTypes.any_one)
     def test_out(self, device, dtype, op):
         # Prefers running in float32 but has a fallback for the first listed supported dtype
@@ -2016,7 +2075,11 @@ class TestCompositeCompliance(TestCase):
             skip("topk", variant_name="cutedsl_optimized_deterministic"),
         }
     )
-    @ops(op_db, allowed_dtypes=(torch.float,))
+    @ops([op for op in op_db if op.supports_forward_ad], allowed_dtypes=(torch.float,))
+    @decorateIf(
+        unittest.skip("Does not support autograd"),
+        lambda p: torch.float not in p["op"].supported_backward_dtypes(p["device"]),
+    )
     def test_forward_ad(self, device, dtype, op):
         if torch.float not in op.supported_backward_dtypes(device):
             raise unittest.SkipTest("Does not support autograd")
@@ -2451,7 +2514,10 @@ class TestMathBits(TestCase):
 
                         self.assertEqual(tensor.grad, cloned1_tensor.grad)
 
-    @ops(ops_and_refs, allowed_dtypes=(torch.cfloat,))
+    @ops(
+        [op for op in ops_and_refs if op.test_conjugated_samples],
+        allowed_dtypes=(torch.cfloat,),
+    )
     def test_conj_view(self, device, dtype, op):
         if not op.test_conjugated_samples:
             self.skipTest("Operation doesn't support conjugated inputs.")
@@ -2473,7 +2539,9 @@ class TestMathBits(TestCase):
             torch.is_complex,
         )
 
-    @ops(ops_and_refs, allowed_dtypes=(torch.double,))
+    @ops(
+        [op for op in ops_and_refs if op.test_neg_view], allowed_dtypes=(torch.double,)
+    )
     def test_neg_view(self, device, dtype, op):
         if not op.test_neg_view:
             self.skipTest("Operation not tested with tensors with negative bit.")
@@ -2492,7 +2560,10 @@ class TestMathBits(TestCase):
             lambda x: True,
         )
 
-    @ops(ops_and_refs, allowed_dtypes=(torch.cdouble,))
+    @ops(
+        [op for op in ops_and_refs if op.test_neg_view and op.test_conjugated_samples],
+        allowed_dtypes=(torch.cdouble,),
+    )
     def test_neg_conj_view(self, device, dtype, op):
         if not op.test_neg_view:
             self.skipTest("Operation not tested with tensors with negative bit.")
@@ -2773,7 +2844,9 @@ class TestRefsOpsInfo(TestCase):
         "_refs.native_layer_norm",
     }
 
-    @parametrize("op", ref_ops_names)
+    @parametrize(
+        "op", tuple(itertools.filterfalse(skip_ref_ops.__contains__, ref_ops_names))
+    )
     def test_refs_are_in_python_ref_db(self, op):
         inplace = op[-1] == "_"
         if op in self.skip_ref_ops:
@@ -2959,10 +3032,20 @@ fake_backward_mps_xfails = {
 }
 
 
+fake_op_db = [
+    op
+    for op in op_db
+    if op.full_name not in fake_skips
+    and "sparse" not in op.full_name
+    and "jiterator" not in op.full_name
+]
+
+
 @unMarkDynamoStrictTest
 class TestFakeTensor(TestCase):
     hw_classification = HardwareClassification.ACCELERATOR
 
+    @preserves_device_selection
     def setUp(self):
         super().setUp()
         # Turn on FakeTensor caching and cross-checking for these tests:
@@ -3062,9 +3145,11 @@ class TestFakeTensor(TestCase):
                     )
 
                 except torch._subclasses.fake_tensor.UnsupportedFakeTensorException:
-                    pass
+                    if torch._dynamo.config.use_cpp_fake_tensor:
+                        raise
                 except torch._subclasses.fake_tensor.UnsupportedOperatorException:
-                    pass
+                    if torch._dynamo.config.use_cpp_fake_tensor:
+                        raise
                 except torch._subclasses.fake_tensor.DynamicOutputShapeException:
                     self.assertTrue(
                         name in dynamic_output_op_tests
@@ -3090,7 +3175,7 @@ class TestFakeTensor(TestCase):
             xfail("linalg.ldl_solve", device_type="mps"),
         }
     )
-    @ops(op_db, dtypes=OpDTypes.any_one)
+    @ops(fake_op_db, dtypes=OpDTypes.any_one)
     def test_pointwise_ops(self, device, dtype, op):
         name = op.name
         if op.variant_test_name:
@@ -3151,7 +3236,7 @@ class TestFakeTensor(TestCase):
         }
         | fake_mps_xfails
     )
-    @ops(op_db, dtypes=OpDTypes.any_one)
+    @ops(fake_op_db, dtypes=OpDTypes.any_one)
     def test_fake(self, device, dtype, op):
         self._test_fake_helper(device, dtype, op, contextlib.nullcontext)
 
@@ -3163,7 +3248,12 @@ class TestFakeTensor(TestCase):
         }
         | fake_mps_xfails
     )
-    @ops(op_db, dtypes=OpDTypes.any_one)
+    @ops(fake_op_db, dtypes=OpDTypes.any_one)
+    @decorateIf(
+        unittest.skip("Skip failing test"),
+        lambda p: p["op"].name
+        in fake_autocast_device_skips[torch.device(p["device"]).type],
+    )
     def test_fake_autocast(self, device, dtype, op):
         device_type = torch.device(device).type
         if op.name in fake_autocast_device_skips[device_type]:
@@ -3241,8 +3331,16 @@ class TestForwardADWithScalars(TestCase):
     hw_classification = HardwareClassification.ACCELERATOR
 
     @ops(
-        [op for op in op_db if op.name in ["mul", "add", "div"]],
+        [
+            op
+            for op in op_db
+            if op.name in ["mul", "add", "div"] and op.supports_forward_ad
+        ],
         allowed_dtypes=(torch.float32,),
+    )
+    @decorateIf(
+        unittest.skip("Does not support autograd"),
+        lambda p: torch.float not in p["op"].supported_backward_dtypes(p["device"]),
     )
     def test_0d_tensor_with_python_scalar(self, device, dtype, op):
         """Test that forward AD preserves dtype when combining 0D tensors with Python scalars."""
