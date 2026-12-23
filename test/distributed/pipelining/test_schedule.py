@@ -2254,7 +2254,9 @@ class TestSchedulePlan(TestCase):
         with self.assertRaisesRegex(ValueError, "Schedule is not progressing"):
             _simulate_comms_compute(cyclic_waits, lambda stage: stage, num_stages=2)
         with self.assertRaisesRegex(
-            ValueError, "Pipeline dependency cycle blocks rank 0, action 3"
+            ValueError,
+            r"Pipeline dependency cycle blocks rank 0, action 3 \(0RECV_B0\)\. "
+            "Check the wait and receive order in the compute_comms schedule",
         ):
             _add_wait_send_budget(
                 cyclic_waits, stage_to_rank=lambda stage: stage, max_outstanding_sends=1
@@ -2511,6 +2513,17 @@ class TestSchedulePlan(TestCase):
                 _add_wait_send(actions),
                 stage_to_rank=lambda stage: stage,
                 max_outstanding_sends=1,
+            )
+
+    def test_send_budget_rejects_receive_on_wrong_rank(self):
+        actions = {
+            0: [_Action(0, SEND_F, 0), _Action(0, WAIT_SEND_F, 0)],
+            1: [],
+            2: [_Action(1, RECV_F, 0)],
+        }
+        with self.assertRaisesRegex(ValueError, "0SEND_F0 has no matching receive"):
+            _add_wait_send_budget(
+                actions, stage_to_rank=lambda stage: stage, max_outstanding_sends=1
             )
 
     def test_send_budget_rejects_unsatisfied_limit(self):

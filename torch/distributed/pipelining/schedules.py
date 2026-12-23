@@ -2021,7 +2021,40 @@ def _merge_bw(
     return merged_actions
 
 
+_PeerKey = tuple[int | None, _ComputationType, int, int | None]
+
+
+def _send_destination(action: _Action) -> tuple[int, _ComputationType]:
+    if action.computation_type == SEND_F:
+        return action.stage_index + 1, RECV_F
+    return action.stage_index - 1, RECV_B
+
+
+def _send_edges(
+    sends: list[tuple[tuple[int, int], _Action]],
+    targets: dict[_PeerKey, tuple[int, int]],
+    *,
+    stage_to_rank: Callable[[int], int] | None = None,
+) -> dict[tuple[int, int], tuple[int, int]]:
+    """Match sends to peer nodes by receive type, stage and microbatch.
+
+    The budget pass requires a posted receive on the expected rank. Early
+    release needs the consumer of that receive and can skip missing consumers.
+    """
+    edges = {}
+    for node, send in sends:
+        stage, recv = _send_destination(send)
+        peer = stage_to_rank(stage) if stage_to_rank is not None else None
+        target = targets.get((peer, recv, stage, send.microbatch_index))
+        if stage_to_rank is not None and target is None:
+            raise ValueError(f"Pipeline send {send} has no matching receive")
+        if target is not None:
+            edges[node] = target
+    return edges
+
+
 def _topological_order(
+    comm_actions: dict[int, list[_Action]],
     successors: Mapping[tuple[int, int], Collection[tuple[int, int]]],
 ) -> list[tuple[int, int]]:
     """Order (rank, action index) pairs by their execution dependencies."""
@@ -2041,7 +2074,9 @@ def _topological_order(
     if len(ordered) != len(successors):
         rank, index = next(node for node, degree in in_degree.items() if degree)
         raise ValueError(
-            f"Pipeline dependency cycle blocks rank {rank}, action {index}"
+            f"Pipeline dependency cycle blocks rank {rank}, action {index} "
+            f"({comm_actions[rank][index]}). Check the wait and receive order "
+            "in the compute_comms schedule."
         )
     return ordered
 
@@ -2063,7 +2098,7 @@ def _backward_send_wait_positions(
     successors: dict[tuple[int, int], list[tuple[int, int]]] = {
         node: [] for node in nodes
     }
-    consumers = {}
+    consumers: dict[_PeerKey, tuple[int, int]] = {}
     sends = []
     for rank, actions in comm_actions.items():
         for i, action in enumerate(actions):
@@ -2072,30 +2107,20 @@ def _backward_send_wait_positions(
                 successors[node].append((rank, i + 1))
             for part in action.sub_actions or (action,):
                 if part.computation_type in (F, B, I):
-                    direction = SEND_F if part.computation_type == F else SEND_B
-                    consumers[(direction, part.stage_index, part.microbatch_index)] = (
-                        node
-                    )
+                    direction = RECV_F if part.computation_type == F else RECV_B
+                    consumers[
+                        (None, direction, part.stage_index, part.microbatch_index)
+                    ] = node
             if action.computation_type in (SEND_F, SEND_B):
                 sends.append((node, action))
 
-    send_consumers = {}
-    for node, action in sends:
-        offset = 1 if action.computation_type == SEND_F else -1
-        consumer = consumers.get(
-            (
-                action.computation_type,
-                action.stage_index + offset,
-                action.microbatch_index,
-            )
-        )
-        if consumer is not None:
-            successors[node].append(consumer)
-            send_consumers[node] = consumer
+    send_consumers = _send_edges(sends, consumers)
+    for node, consumer in send_consumers.items():
+        successors[node].append(consumer)
 
     reverse_order = [
         (node, send_consumers.get(node))
-        for node in reversed(_topological_order(successors))
+        for node in reversed(_topological_order(comm_actions, successors))
     ]
     waits: dict[tuple[int, int], list[_Action]] = defaultdict(list)
     # Only the sender's column is needed for each wait. Compute one column
@@ -2260,7 +2285,6 @@ def _add_wait_send_budget(
     """
     _validate_send_waits(comm_actions)
     ranks = sorted(comm_actions)
-    send_types = {SEND_F: (1, RECV_F), SEND_B: (-1, RECV_B)}
     wait_types = {WAIT_SEND_F: SEND_F, WAIT_SEND_B: SEND_B}
     node_actions: dict[tuple[int, int], _Action] = {}
     rank_nodes: dict[int, list[tuple[int, int]]] = {}
@@ -2275,19 +2299,11 @@ def _add_wait_send_budget(
             rank_nodes[rank].append(node)
             node_actions[node] = action
 
-    send_nodes: dict[_SendKey, tuple[int, int]] = {}
-    recv_nodes: dict[tuple[int, _ComputationType, int, int], tuple[int, int]] = {}
+    sends = []
+    recv_nodes: dict[_PeerKey, tuple[int, int]] = {}
     for node, action in node_actions.items():
-        if action.microbatch_index is None:
-            continue
-        if action.computation_type in send_types:
-            send_nodes[
-                (
-                    action.computation_type,
-                    action.stage_index,
-                    action.microbatch_index,
-                )
-            ] = node
+        if action.computation_type in (SEND_F, SEND_B):
+            sends.append((node, action))
         elif action.computation_type in (RECV_F, RECV_B):
             recv_nodes[
                 (
@@ -2298,19 +2314,14 @@ def _add_wait_send_budget(
                 )
             ] = node
 
+    send_edges = _send_edges(sends, recv_nodes, stage_to_rank=stage_to_rank)
     matching_recv: dict[_SendKey, tuple[int, int]] = {}
-    for send_key in send_nodes:
-        send_type, stage_index, microbatch_index = send_key
-        stage_offset, recv_type = send_types[send_type]
-        peer_stage = stage_index + stage_offset
-        peer_rank = stage_to_rank(peer_stage)
-        recv_key = (peer_rank, recv_type, peer_stage, microbatch_index)
-        if recv_key not in recv_nodes:
-            raise ValueError(
-                f"Pipeline send {_Action(stage_index, send_type, microbatch_index)} "
-                "has no matching receive"
-            )
-        matching_recv[send_key] = recv_nodes[recv_key]
+    for node, send in sends:
+        if send.microbatch_index is None:
+            raise AssertionError(f"Send action {send} has no microbatch index")
+        matching_recv[
+            (send.computation_type, send.stage_index, send.microbatch_index)
+        ] = send_edges[node]
 
     wait_before: dict[_SendKey, tuple[int, int] | None] = {}
     for rank in ranks:
@@ -2345,8 +2356,8 @@ def _add_wait_send_budget(
     for rank in ranks:
         for source, target in zip(rank_nodes[rank], rank_nodes[rank][1:]):
             add_edge(source, target)
-    for send_key, send_node in send_nodes.items():
-        add_edge(send_node, matching_recv[send_key])
+    for send_node, recv_node in send_edges.items():
+        add_edge(send_node, recv_node)
     for send_key, before_node in wait_before.items():
         if before_node is not None:
             add_edge(matching_recv[send_key], before_node)
@@ -2354,18 +2365,25 @@ def _add_wait_send_budget(
     # Rank-local actions are totally ordered. Each clock records the latest
     # action on every rank that must precede this node, including itself.
     rank_columns = {rank: i for i, rank in enumerate(ranks)}
-    clocks = {node: [-1] * len(ranks) for node in node_actions}
+    clocks: dict[tuple[int, int], list[int]] = {}
 
     def update_clock(source: tuple[int, int], target: tuple[int, int]) -> bool:
-        previous = clocks[target]
-        updated = [max(a, b) for a, b in zip(previous, clocks[source])]
-        if updated == previous:
-            return False
-        clocks[target] = updated
-        return True
+        incoming = clocks[source]
+        if target not in clocks:
+            clocks[target] = incoming.copy()
+            return True
+        clock = clocks[target]
+        changed = False
+        for column, value in enumerate(incoming):
+            if value > clock[column]:
+                clock[column] = value
+                changed = True
+        return changed
 
-    for node in _topological_order(edges):
+    for node in _topological_order(comm_actions, edges):
         rank, index = node
+        if node not in clocks:
+            clocks[node] = [-1] * len(ranks)
         clocks[node][rank_columns[rank]] = index
         for successor in edges[node]:
             update_clock(node, successor)
@@ -2409,7 +2427,7 @@ def _add_wait_send_budget(
     for rank in ranks:
         pending_sends: dict[_SendKey, _Action] = {}
         for action_index, action in enumerate(comm_actions[rank]):
-            if action.computation_type in send_types:
+            if action.computation_type in (SEND_F, SEND_B):
                 before_node = (rank, action_index)
                 while len(pending_sends) >= max_outstanding_sends:
                     non_stalling = []
@@ -2648,10 +2666,8 @@ def _defer_recv_ops(
             return stage_to_rank(action.stage_index + 1)
 
     def _send_peer_rank(action: _Action) -> int:
-        if action.computation_type == SEND_F:
-            return stage_to_rank(action.stage_index + 1)
-        else:
-            return stage_to_rank(action.stage_index - 1)
+        stage, _ = _send_destination(action)
+        return stage_to_rank(stage)
 
     result: dict[int, list[_Action]] = {}
     for rank, action_list in actions.items():
