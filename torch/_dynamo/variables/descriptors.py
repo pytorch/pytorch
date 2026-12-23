@@ -1191,6 +1191,19 @@ class MemberDescriptorVariable(DescriptorVariable):
             result = entry.getter(obj, tx)
             if result is not None:
                 return result
+        # PyMember_GetOne formats the type with tp_name, and with %T since 3.13.
+        if sys.version_info >= (3, 13):
+            cls_name = obj.python_qualified_name()
+        else:
+            cls_name = obj.python_type_name()
+        missing_msg = f"'{cls_name}' object has no attribute '{attr_name}'"
+        # A slot written or deleted during tracing is only in side effects.
+        se = tx.output.side_effects
+        if se.has_pending_mutation_of_attr(obj, attr_name):
+            pending = se.load_attr(obj, attr_name, deleted_ok=True)
+            if isinstance(pending, variables.DeletedVariable):
+                raise_observed_exception(AttributeError, tx, args=[missing_msg])
+            return pending
         obj_value = obj.get_real_python_backed_value()
         if obj_value is NO_SUCH_SUBOBJ:
             raise _UnhandledDescriptorError(
@@ -1200,13 +1213,7 @@ class MemberDescriptorVariable(DescriptorVariable):
         try:
             resolved = self.descriptor.__get__(obj_value, type(obj_value))
         except (AttributeError, TypeError):
-            raise_observed_exception(
-                AttributeError,
-                tx,
-                args=[
-                    f"'{type(obj_value).__name__}' object has no attribute '{attr_name}'"
-                ],
-            )
+            raise_observed_exception(AttributeError, tx, args=[missing_msg])
         result_source = obj.source and AttrSource(obj.source, attr_name)
         return VariableTracker.build(tx, resolved, result_source)
 
@@ -1234,12 +1241,45 @@ class MemberDescriptorVariable(DescriptorVariable):
                 explanation=f"Dynamo does not model deleting the C struct member '{name}'.",
                 hints=[*graph_break_hints.SUPPORTABLE],
             )
+        if value is None and not self._slot_is_set(tx, obj, name):
+            # PyMember_SetOne: deleting an empty Py_T_OBJECT_EX slot.
+            raise_observed_exception(AttributeError, tx, args=[name])
         # No model for this member. STORE_ATTR itself applies the descriptor, so
         # replay via store_attr on the target (mirrors the __slots__ path in
         # UserDefinedObjectVariable).
         stored = variables.DeletedVariable() if value is None else value
         store_attr_mutation(tx, obj, name, stored)
         return ConstantVariable.create(None)
+
+    def _slot_is_set(
+        self, tx: "InstructionTranslatorBase", obj: VariableTracker, name: str
+    ) -> bool:
+        se = tx.output.side_effects
+        if se.has_pending_mutation_of_attr(obj, name):
+            pending = se.load_attr(obj, name, deleted_ok=True)
+            return not isinstance(pending, variables.DeletedVariable)
+        obj_value = obj.get_real_python_backed_value()
+        if obj_value is NO_SUCH_SUBOBJ:
+            return True
+        cls = type(obj_value)
+        if obj.source and (
+            mro_lookup(cls, "__getattr__") is not NO_SUCH_SUBOBJ
+            or cls.__getattribute__ is not object.__getattribute__
+        ):
+            # The answer would rest on the input's slot state, but HASATTR can
+            # be answered by __getattr__/__getattribute__ for an empty slot, so
+            # it cannot guard it; record the deletion as before.
+            return True
+        try:
+            self.descriptor.__get__(obj_value, cls)
+            is_set = True
+        except AttributeError:
+            is_set = False
+        if obj.source:
+            # HASATTR here reads the slot itself, so it guards the answer.
+            hasattr_guard = functools.partial(GuardBuilder.HASATTR, attr=name)
+            install_guard(obj.source.make_guard(hasattr_guard))
+        return is_set
 
 
 class GetSetDescriptorVariable(DescriptorVariable):

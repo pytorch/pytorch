@@ -26,6 +26,10 @@ class CuptiActivityProfiler : public GenericActivityProfiler {
   ~CuptiActivityProfiler() override = default;
 
  protected:
+  // Holds CUPTI for the trace. Returns false only if CUPTI was still
+  // finalizing or resubscribing on another thread after the wait limit of
+  // CuptiActivityApi::acquire(). Returns true if CUPTI is held, and also if
+  // CUPTI is missing or this is a forked child, where nothing is held.
   bool acquireGpuTracing() override;
   void releaseGpuTracing() override;
   void setMaxGpuBufferSize(int64_t size) override;
