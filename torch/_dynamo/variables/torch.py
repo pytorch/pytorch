@@ -413,19 +413,14 @@ def _inplace_view_op_targets_input(tx, tensor_var) -> bool:
     return False
 
 
-def _shape_result_rank(op, args, kwargs):
-    """Rank a shape-setting inplace op installs on ``self``, or None.
-
-    ``None`` also covers the ``inplace_view`` ops that keep (``transpose_``,
-    ``t_``, ``swapaxes_``, ``swapdims_``, ``detach_``) or lower (``squeeze_``)
-    the operand's rank.
-    """
+def _shape_setter_raises_rank(op, args, kwargs, input_rank) -> bool:
+    """Check the rank-increase fallback for a shape-setting inplace op."""
     name = op.name()
     if name in ("aten::set_", "aten::set_.source_Storage"):
         # set_() and set_(storage) install a one-dimensional size. The no-arg
         # overload is named ``aten::set_`` (``default`` is dropped from the
         # printed name).
-        return 1
+        return input_rank < 1
     if name == "aten::set_.source_Tensor":
         index, key = 1, "source"
     elif name == "aten::resize_as_":
@@ -438,82 +433,115 @@ def _shape_result_rank(op, args, kwargs):
     ):
         index, key = 3, "size"
     else:
-        return None
+        return False
     arg = args[index] if len(args) > index else kwargs.get(key)
     if arg is None:
-        return None
+        return False
     # A size list is a ListVariable/TupleVariable with a static length; a
-    # source/template tensor is a TensorVariable with an ndim.
+    # source/template tensor is a TensorVariable with a live fake ndim.
     items = getattr(arg, "items", None)
     if items is not None:
-        return len(items)
-    return getattr(arg, "ndim", None)
+        return len(items) > input_rank
+    rank = getattr(arg, "ndim", None)
+    if rank is None or rank <= input_rank:
+        return False
+
+    from .tensor import TensorVariable
+
+    # A previous native inplace op can shrink the template without updating
+    # its tracker. Confirm proposed breaks without introducing new ones that
+    # could lose an earlier sourced-view mutation on resumption.
+    if key in ("source", "the_template") and isinstance(arg, TensorVariable):
+        fake = arg.as_proxy().node.meta.get("example_value")
+        if is_fake_tensor(fake):
+            return fake.ndim > input_rank
+    return True
 
 
-def _inplace_view_raises_rank(op, tensor_var, args, kwargs) -> bool:
+def _inplace_view_raises_rank(op, input_rank, args, kwargs) -> bool:
     """Whether an inplace view op would raise its operand's rank.
 
     Guard creation indexes the input's original shape, so a rank increase is
     the case that fails with ``IndexError``; rank-preserving or shrinking
-    views are safe to trace.
+    views are safe to trace. ``input_rank`` is the live (possibly snapshot)
+    rank, not the tensor variable's cached rank.
     """
-    if tensor_var.ndim is None:
+    if input_rank is None:
         return True
     if op.name() == "aten::unsqueeze_":
         return True
-    rank = _shape_result_rank(op, args, kwargs)
-    return rank is not None and rank > tensor_var.ndim
+    return _shape_setter_raises_rank(op, args, kwargs, input_rank)
 
 
-def _inplace_view_op_on_input(tx, op, tensor_var, args, kwargs, *, via_ops_api) -> None:
-    """Graph-break when an inplace view op is applied to a graph input.
+def _inplace_view_op_on_input(
+    tx, op, tensor_var, args, kwargs, *, via_ops_api
+) -> tuple[torch.Tensor, int] | None:
+    """Check input mutations and return the fake and rank to sync after tracing.
 
-    A traced inplace view mutates the graph input's fake tensor, and guard
-    creation later indexes the input's original rank and raises IndexError.
-    Shared by the tensor-method descriptor path (``torch.Tensor.unsqueeze_(x,
-    0)``) and the ``torch.ops`` path (``torch.ops.aten.unsqueeze_(x, 0)``).
-    The descriptor path keeps the source-based ``#198103`` break for every
-    tagged op; the ops path only breaks when the op raises the input's rank,
-    which is the case that actually breaks guard creation.
+    Tensor method descriptors keep the source-based #198103 break for every
+    tagged op. Native ATen views can trace within the input rank, except for
+    unsqueeze_. Breaking unnecessarily can lose a prior sourced-view mutation
+    when the frame resumes.
     """
     from .tensor import TensorVariable
 
     if not isinstance(tensor_var, TensorVariable):
-        return
-    if via_ops_api:
-        if not _inplace_view_op_targets_input(tx, tensor_var):
-            return
-    elif tensor_var.graph_input_source(tx) is None:
-        return
+        return None
 
     if isinstance(op, torch._ops.OpOverload):
         if torch.Tag.inplace_view not in op.tags:
-            return
+            return None
     elif isinstance(op, torch._ops.OpOverloadPacket):
         if not op.__name__.endswith("_"):
-            return
+            return None
+    else:
+        return None
+
+    if via_ops_api:
+        if not _inplace_view_op_targets_input(tx, tensor_var):
+            return None
+    elif tensor_var.graph_input_source(tx) is None:
+        return None
+
+    if isinstance(op, torch._ops.OpOverloadPacket):
         overloads = op.overloads()
         tagged = [
             torch.Tag.inplace_view in getattr(op, overload_name).tags
             for overload_name in overloads
         ]
         if not any(tagged):
-            return
+            return None
         from .._pt2_compliant_ops import resolve_op_overload
 
         proxy_args, proxy_kwargs = proxy_args_kwargs(args, kwargs)
         op = resolve_op_overload(tx.output, op, proxy_args, proxy_kwargs)
         if torch.Tag.inplace_view not in op.tags:
             # A custom packet whose selected overload is data-only must trace.
-            return
-    else:
-        return
+            return None
 
-    if via_ops_api and not _inplace_view_raises_rank(op, tensor_var, args, kwargs):
-        # Only a rank-raising inplace view breaks guard creation. Tracing
-        # same-rank or shrinking views also keeps a later graph break from
-        # reloading an earlier sourced-view mutation with its original shape.
-        return
+    if via_ops_api:
+        fake = tensor_var.as_proxy().node.meta["example_value"]
+        snapshots = tx.output.input_view_metadata
+        squeezed = id(fake) in tx.output.squeezed_inputs
+        # A later shape setter can restore the entry rank without exceeding it.
+        input_rank = snapshots[id(fake)].dim() if squeezed else tensor_var.ndim
+        if not _inplace_view_raises_rank(op, input_rank, args, kwargs):
+            if (
+                op.namespace != "aten"
+                or tensor_var.python_type() is not torch.Tensor
+                or fake.layout is not torch.strided
+                or fake.is_nested
+            ):
+                return None
+            from torch.fx.experimental.recording import FakeTensorMeta
+
+            # A preceding transpose_ or as_strided_ can already have moved
+            # dimensions or changed the offset by the time we see squeeze_.
+            if id(fake) not in snapshots:
+                snapshots[id(fake)] = FakeTensorMeta.from_fake(fake)
+            if squeezed or op.overloadpacket is torch.ops.aten.squeeze_:
+                return fake, fake.ndim
+            return None
 
     unimplemented(
         gb_type="Inplace op on input tensor",
@@ -529,6 +557,29 @@ def _inplace_view_op_on_input(tx, op, tensor_var, args, kwargs, *, via_ops_api) 
             "call outside `torch.compile`.",
         ],
     )
+
+
+def _sync_squeezed_input(
+    tx: "InstructionTranslatorBase", fake: torch.Tensor, old_rank: int
+) -> None:
+    from itertools import chain
+
+    from .tensor import TensorVariable
+
+    if fake.ndim >= old_rank and id(fake) not in tx.output.squeezed_inputs:
+        return
+    # Only guard construction should see the snapshot. Other users of the
+    # input and its same-object aliases need the live fake.
+    tx.output.squeezed_inputs.add(id(fake))
+    for var in chain(
+        tx.output.input_source_to_var.values(),
+        *(tracer.tracked_proxyable_vt for tracer in tx.output.tracers),
+    ):
+        if (
+            type(var) is TensorVariable
+            and var.proxy.node.meta.get("example_value") is fake
+        ):
+            var.synchronize_attributes(tx)
 
 
 @functools.cache
@@ -4142,13 +4193,14 @@ class TorchInGraphFunctionVariable(BaseTorchVariable):
         # graph input's fake tensor shape, and guard creation later raises
         # IndexError while indexing the size list of the input with its
         # original rank.
+        squeeze_input = None
         if isinstance(self.value, (torch._ops.OpOverload, torch._ops.OpOverloadPacket)):
             # OpOverload/OpOverloadPacket.__call__ is (self, /, *args, **kwargs),
             # so a keyword form like `torch.ops.aten.unsqueeze_.default(self=x, dim=0)`
             # arrives with empty args.
             tensor_var = args[0] if args else kwargs.get("self")
             if tensor_var is not None:
-                _inplace_view_op_on_input(
+                squeeze_input = _inplace_view_op_on_input(
                     tx, self.value, tensor_var, args, kwargs, via_ops_api=True
                 )
 
@@ -4287,6 +4339,9 @@ For now, dynamo will explicitly graph break when it encounters user code with th
                 ),
             )
 
+        if squeeze_input is not None:
+            _sync_squeezed_input(tx, *squeeze_input)
+
         # Handle e.g., `torch.ones(10, requires_grad=True)`
         if (
             tensor_variable.is_tensor()
@@ -4396,6 +4451,14 @@ For now, dynamo will explicitly graph break when it encounters user code with th
                             *graph_break_hints.SUPPORTABLE,
                         ],
                     )
+
+        if type(tensor_variable) is variables.TensorVariable and (
+            fn_ is torch.ops.aten.unsqueeze_
+            or fn_ is torch.ops.aten.unsqueeze_.default
+            or fn_ is torch.ops.aten.transpose_
+            or fn_ is torch.ops.aten.transpose_.default
+        ):
+            tensor_variable.record_complex_view_mutation(tx)
 
         return tensor_variable
 

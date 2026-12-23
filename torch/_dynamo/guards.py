@@ -48,6 +48,7 @@ from weakref import ReferenceType
 import torch
 import torch.overrides
 import torch.utils._device
+from torch._C._autograd import _get_creation_meta, CreationMeta
 from torch._C._dynamo.eval_frame import _invalidate_cache_entry, code_framelocals_names
 from torch._C._dynamo.guards import (
     check_obj_id,
@@ -373,6 +374,14 @@ def _cow_tensor_matches(value: object, expected: object) -> bool:
     return actual is not _COW_TENSOR_UNSUPPORTED and actual == expected
 
 
+def _has_default_view_creation(tensor: torch.Tensor) -> bool:
+    return not torch.Tensor._is_view(tensor) or _get_creation_meta(tensor) == CreationMeta.DEFAULT
+
+
+def _view_creation_matches(value: object, expected: bool) -> bool:
+    return type(value) is torch.Tensor and _has_default_view_creation(value) == expected
+
+
 def _has_tangent(value: object) -> bool:
     """Whether `value`, or a functorch layer under it, holds a forward-AD tangent.
 
@@ -489,6 +498,7 @@ def _get_closure_vars() -> dict[str, object]:
             "___get_current_stream": get_current_stream,
             "___cow_tensor_matches": _cow_tensor_matches,
             "___has_no_tangent": _has_no_tangent,
+            "___view_creation_matches": _view_creation_matches,
             "__math_isnan": math.isnan,
             "__numpy_isnan": None if np is None else np.isnan,
             "inf": float("inf"),
@@ -2094,6 +2104,22 @@ class GuardBuilder(GuardBuilderBase):
         )
 
     @register_guard_check_spec(
+        get_metadata_fn=lambda guard, value: _guard_create_fn_keyword(guard, "expected"),
+        eval_fn=_view_creation_matches,
+    )
+    def VIEW_CREATION_MATCH(self, guard: Guard, expected: bool) -> None:
+        code = f"___view_creation_matches({self.arg_ref(guard)}, {expected!r})"
+        if code in self.already_added_code_parts:
+            return
+        self._set_guard_export_info(guard, [code])
+        self.get_guard_manager(guard).add_lambda_guard(  # noqa: LAMBDA_GUARD
+            functools.partial(_view_creation_matches, expected=expected),
+            get_verbose_code_parts(code, guard),
+            guard.user_stack,
+        )
+        self.already_added_code_parts.add(code)
+
+    @register_guard_check_spec(
         get_metadata_fn=lambda guard, value: None,
         eval_fn=lambda value, metadata: _has_no_tangent(value),
     )
@@ -3181,7 +3207,7 @@ class GuardBuilder(GuardBuilderBase):
 
     @skip_guard_check_spec
     def SHAPE_ENV(self, guard: Guard) -> None:
-        from torch._dynamo.output_graph import OutputGraphCommon
+        from torch._dynamo.output_graph import OutputGraph, OutputGraphCommon
 
         if guard.name != "":
             raise AssertionError(f"Expected empty guard name, got {guard.name!r}")
@@ -3208,6 +3234,11 @@ class GuardBuilder(GuardBuilderBase):
                 raise AssertionError("output_graph.shape_env must not be None")
             fs = output_graph.shape_env.tracked_fakes or []
             input_contexts = [a.symbolic_context for a in fs]
+            placeholders = [a.fake for a in fs]
+            if isinstance(output_graph, OutputGraph) and output_graph.squeezed_inputs:
+                for i, fake in enumerate(placeholders):
+                    if id(fake) in output_graph.squeezed_inputs:
+                        placeholders[i] = output_graph.input_view_metadata[id(fake)]
 
             def get_sources(t_id: int, dim: int) -> list[Source]:
                 # Looks up base sources mapped to a tensor id and uses them to create
@@ -3254,7 +3285,7 @@ class GuardBuilder(GuardBuilderBase):
             def _get_code_parts(langs: tuple[str, ...]) -> list[_ShapeGuardsHelper]:
                 # pyrefly: ignore [missing-attribute]
                 return output_graph.shape_env.produce_guards_verbose(
-                    [a.fake for a in fs],  # type: ignore[misc]
+                    placeholders,
                     [a.source for a in fs],
                     input_contexts=input_contexts,  # type: ignore[arg-type]
                     equalities_inputs=equalities_inputs,

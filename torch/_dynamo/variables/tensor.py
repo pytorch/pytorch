@@ -34,6 +34,7 @@ import torch._numpy as tnp
 import torch.fx
 import torch.random
 from torch import sym_float, sym_int
+from torch._C._autograd import _get_creation_meta, CreationMeta
 from torch._custom_class_base import CustomClassBase
 from torch._dynamo import compiled_autograd
 from torch._guards import ReconstructionStatus
@@ -55,6 +56,7 @@ from torch.fx.experimental.symbolic_shapes import (
 from torch.utils._python_dispatch import is_traceable_wrapper_subclass
 
 from .. import config, graph_break_hints, variables
+from .._recompile_reasons import strip_local_scope
 from .._trace_wrapped_higher_order_op import trace_wrapped
 from ..exc import (
     format_user_stack,
@@ -69,8 +71,8 @@ from ..exc import (
     UserErrorType,
 )
 from ..external_utils import call_hook_from_backward_state
-from ..guards import GuardBuilder, install_guard
-from ..source import AttrSource, TensorProperty, TensorPropertySource
+from ..guards import _has_default_view_creation, GuardBuilder, install_guard
+from ..source import AttrSource, NumpyTensorSource, TensorProperty, TensorPropertySource
 from ..utils import (
     cmp_name_to_op_mapping,
     fqn,
@@ -416,8 +418,10 @@ class TensorVariable(VariableTracker):
         return ReconstructionStatus.UNKNOWN
 
     def reconstruct_pycode(self, codegen) -> str:
-        if id(self.proxy) in codegen.graph_outputs:
-            return f"__graph_out[{codegen.graph_outputs[id(self.proxy)].index}]"
+        view = self.mutated_view_output(codegen.tx)
+        proxy_id = id(self.proxy if view is None else view.proxy)
+        if proxy_id in codegen.graph_outputs:
+            return f"__graph_out[{codegen.graph_outputs[proxy_id].index}]"
         elif self.source:
             return self.source.reconstruct_pycode(codegen)
         else:
@@ -500,6 +504,96 @@ class TensorVariable(VariableTracker):
         """Get the current version of self's fake tensor, or None if unavailable."""
         self_fake = self.proxy.node.meta.get("example_value")
         return self_fake._version if self_fake is not None else None
+
+    def _complex_view_input(self) -> "tuple[Source, torch.Tensor] | None":
+        source = self.source
+        if (
+            type(self) is not TensorVariable
+            or self.python_type() is not torch.Tensor
+            or not isinstance(source, AttrSource)
+            or source.member not in ("real", "imag")
+        ):
+            return None
+
+        node = self.proxy.node
+        if node.target is not getattr or len(node.args) != 2:
+            return None
+        base, name = node.args
+        if (
+            not isinstance(base, torch.fx.Node)
+            or base.op != "placeholder"
+            or type(name) is not str
+            or name != source.member
+        ):
+            return None
+        arg = base.meta.get("grapharg")
+        if (
+            arg is None
+            or not arg.is_tensor
+            or arg.pass_arg_as_tensor
+            or isinstance(arg.source, NumpyTensorSource)
+            or arg.source != source.base
+            or not source.base.subguards_allowed()
+            or type(arg.example) is not torch.Tensor
+        ):
+            return None
+
+        input_fake = arg.fake_tensor
+        view_fake = node.meta.get("example_value")
+        if (
+            not is_fake_tensor(input_fake)
+            or not input_fake.is_complex()
+            or view_fake is input_fake
+            or not is_fake_tensor(view_fake)
+            or not view_fake._is_view()
+        ):
+            return None
+        return arg.source, arg.example
+
+    def record_complex_view_mutation(self, tx: "InstructionTranslatorBase") -> None:
+        if tx.export or torch.compiler.is_exporting() or not tx.output.is_root_tracer():
+            return
+        fake = self.proxy.node.meta.get("example_value")
+        if not is_fake_tensor(fake) or not fake._is_view():
+            return
+        for view in tx.output.root_tracer.tracked_proxyable_vt:
+            if (
+                type(view) is not TensorVariable
+                or view.proxy.node.meta.get("example_value") is not fake
+            ):
+                continue
+            base = view._complex_view_input()
+            if base is None:
+                continue
+            source, tensor = base
+            # A new view inherits its input's creation restrictions. Guard both
+            # outcomes, including traces that reload a non-default view.
+            default = _has_default_view_creation(tensor)
+            install_guard(
+                source.make_guard(
+                    functools.partial(GuardBuilder.VIEW_CREATION_MATCH, expected=default)
+                ),
+                recompile_hint=(
+                    f"The view creation mode of {strip_local_scope(source.name)} changed. "
+                    "Create input views under the same autograd mode to avoid recompilation."
+                ),
+            )
+            # The getter itself may have run under no_grad inside the graph.
+            if default and _get_creation_meta(fake) == CreationMeta.DEFAULT:
+                tx.output.mutated_view_outputs[id(fake)] = view
+            return
+
+    def mutated_view_output(
+        self, tx: "InstructionTranslatorBase"
+    ) -> "TensorVariable | None":
+        outputs = tx.output.mutated_view_outputs
+        if (
+            outputs
+            and type(self) is TensorVariable
+            and self.python_type() is torch.Tensor
+        ):
+            return outputs.get(id(self.proxy.node.meta.get("example_value")))
+        return None
 
     def graph_input_source(self, tx: "InstructionTranslatorBase") -> "Source | None":
         """Source of the graph input this tensor is (possibly a source-less alias like x.contiguous()), else None."""
@@ -1035,7 +1129,11 @@ class TensorVariable(VariableTracker):
                 # A source-less alias may share the input's fake tensor yet be another
                 # tensor in eager (e.g. after as_subclass): rebuild the call on it.
                 src = None if self.source is None else AttrSource(self.source, name)
-                method = variables.GetAttrVariable(self, name) if src is None else None
+                method = (
+                    variables.GetAttrVariable(self, name)
+                    if src is None or self._complex_view_input() is not None
+                    else None
+                )
                 return variables.misc.DelayGraphBreakVariable(
                     source=src,
                     callable_var=method,

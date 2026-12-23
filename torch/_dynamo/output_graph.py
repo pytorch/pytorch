@@ -218,6 +218,7 @@ if TYPE_CHECKING:
     from torch._dynamo.variables.functions import LocalGeneratorObjectVariable
     from torch._inductor import _CudagraphAnnotation
     from torch.multiprocessing.reductions import StorageWeakRef
+    from torch.fx.experimental.recording import FakeTensorMeta
 
 log = logging.getLogger(__name__)
 graph_tabular_log = torch._logging.getArtifactLogger(__name__, "graph")
@@ -806,6 +807,7 @@ class OutputGraph(OutputGraphCommon):
         # Map from graph input's `Source` to its `VariableTracker` to
         # de-duplicate graph inputs by source and reuse the tracker
         self.input_source_to_var: dict[Source, VariableTracker] = {}
+        self.mutated_view_outputs: dict[int, variables.TensorVariable] = {}
         # List of TensorVariables that are leaf tensors created in-graph
         # (e.g., nn.Parameter via tracable_create_parameter). These need to be
         # tracked separately from input_source_to_var for backward() auto-detection.
@@ -856,6 +858,9 @@ class OutputGraph(OutputGraphCommon):
         # GraphArgs that got pruned, and things like Tensor attributes which
         # aren't explicit graph inputs.  Used by shape guard
         self.tracked_fakes: list[TrackedFake] = []
+        # Key by fake identity because distinct views can share storage.
+        self.input_view_metadata: dict[int, FakeTensorMeta] = {}
+        self.squeezed_inputs: set[int] = set()
 
         shape_env = ShapeEnv(
             # Reference Cycle!
@@ -4323,6 +4328,7 @@ class OutputGraph(OutputGraphCommon):
         self.dynamo_flat_name_to_original_fqn.clear()
         self.tracing_context.clear()
         self.input_source_to_var.clear()
+        self.mutated_view_outputs.clear()
         self.leaf_var_creation_order.clear()
         self.unspec_variable_map.clear()
         self.backward_state.clear()
