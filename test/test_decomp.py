@@ -1731,6 +1731,28 @@ class DecompOneOffTests(TestCase):
         res = torch._decomp.decompositions.elu_backward(grad_out, 1.0, 1, 1, True, out)
         self.assertEqual(ref, res)
 
+    def test_pad_decomp_rejects_wrong_padding_size(self, device):
+        x = torch.randn(2, 3, 4, 5, 6, device=device)
+        for mode in ("reflection", "replication"):
+            for dim in (1, 2, 3):
+                op = getattr(torch.ops.aten, f"{mode}_pad{dim}d").default
+                decomp = decomposition_table[op]
+                for ndim in (dim + 1, dim + 2):
+                    inp = x[(0,) * (x.dim() - ndim)]
+                    padding = [1] * (2 * dim)
+                    self.assertEqual(decomp(inp, padding), op(inp, padding))
+                    for wrong in (1, 2, 3):
+                        if wrong == dim:
+                            continue
+                        msg = (
+                            f"padding size is expected to be {2 * dim}, "
+                            f"but got: {2 * wrong}"
+                        )
+                        with self.assertRaisesRegex(RuntimeError, msg):
+                            op(inp, [1] * (2 * wrong))
+                        with self.assertRaisesRegex(RuntimeError, msg):
+                            decomp(inp, [1] * (2 * wrong))
+
     @onlyNativeDeviceTypes
     @skipIfCrossRef
     def test_threshold_backward_dtype(self, device):
