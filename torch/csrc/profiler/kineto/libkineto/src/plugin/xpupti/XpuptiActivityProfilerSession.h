@@ -97,13 +97,13 @@ class XpuptiActivityProfilerSession
   void handleCorrelationActivity(
       const pti_view_record_external_correlation* correlation);
 
-  // Host time span of an xccl:* collective annotation, and the CPU op its
-  // device work links to: the enclosing record_param_comms, else itself.
+  // A collective call on the host: its record_param_comms, which device work
+  // links to, and the user annotation inside it that names the collective.
   struct CollectiveWindow {
     int64_t start{0};
     int64_t end{0};
+    const ITraceActivity* paramComms{nullptr};
     const ITraceActivity* annotation{nullptr};
-    const ITraceActivity* linked{nullptr};
   };
 
   // oneCCL can queue a collective's device work from its own worker thread,
@@ -172,6 +172,8 @@ class XpuptiActivityProfilerSession
   std::unordered_map<int64_t, const ITraceActivity*> correlatedPtiActivities_;
   // Sorted by start time.
   std::vector<CollectiveWindow> collectiveWindows_;
+  // Latest end among collectiveWindows_[0..i].
+  std::vector<int64_t> collectiveEndsMax_;
   std::unordered_set<int64_t> cpuThreads_;
   std::map<
       std::tuple<int32_t, int32_t, int64_t>,

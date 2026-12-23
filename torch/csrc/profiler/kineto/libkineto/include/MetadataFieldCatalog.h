@@ -10,6 +10,7 @@
 
 #include <cstdint>
 #include <string>
+#include <string_view>
 #include <vector>
 
 #include "TypedMetadata.h"
@@ -46,6 +47,8 @@ inline constexpr MetadataField<std::vector<std::string>> kConcreteInputs{
 } // namespace libkineto::GenericMetadataFields
 
 namespace libkineto::CollectiveMetadataFields {
+// Name of the CPU op that carries a collective's metadata.
+inline constexpr std::string_view kParamCommsCallName{"record_param_comms"};
 inline constexpr MetadataField<std::string> kCollectiveName{"Collective name"};
 inline constexpr MetadataField<std::string> kDtype{"dtype"};
 inline constexpr MetadataField<int64_t> kInMsgNelems{"In msg nelems"};

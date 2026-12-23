@@ -19,6 +19,7 @@
 #include <system_error>
 #include "Config.h"
 #include "EnvMetadata.h"
+#include "MetadataFieldCatalog.h"
 #include "ThreadUtil.h"
 #include "TraceSpan.h"
 
@@ -32,8 +33,8 @@ constexpr char kFlowStart = 's';
 constexpr char kFlowEnd = 'f';
 
 // CPU op name that is used to store collectives metadata
-// TODO: share the same string across c10d, profiler and libkineto
-constexpr std::string_view kParamCommsCallName = "record_param_comms";
+// TODO: share the same string with c10d and the profiler
+using libkineto::CollectiveMetadataFields::kParamCommsCallName;
 // Collective function metadata populated from CPU op to GPU kernel
 constexpr std::string_view kCollectiveName = "Collective name";
 constexpr std::string_view kDtype = "dtype";

@@ -206,6 +206,11 @@ void GenericActivityProfiler::processTraceInternal(ActivityLogger& logger) {
 
   std::vector<const ITraceActivity*> cpuActivities;
   if (!sessions_.empty()) {
+    size_t count = 0;
+    for (const auto& cpu_trace : traceBuffers_->cpu) {
+      count += cpu_trace->activities.size();
+    }
+    cpuActivities.reserve(count);
     for (const auto& cpu_trace : traceBuffers_->cpu) {
       for (const auto& act : cpu_trace->activities) {
         cpuActivities.push_back(act.get());

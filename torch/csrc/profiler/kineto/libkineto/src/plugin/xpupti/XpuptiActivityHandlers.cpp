@@ -258,12 +258,14 @@ void XpuptiActivityProfilerSession::handleRuntimeKernelMemcpyMemsetActivities(
 
   [[maybe_unused]] const CollectiveWindow* collective = nullptr;
   if constexpr (!handleRuntimeActivities) {
-    if (trace_activity->linked == nullptr) {
+    // oneCCL workers call Level Zero directly, so their work has no SYCL queue.
+    if (trace_activity->linked == nullptr &&
+        activity->_sycl_queue_id == PTI_INVALID_QUEUE_ID) {
       collective = collectiveQueuedAt(
           activity->_thread_id,
           static_cast<int64_t>(activity->_append_timestamp));
       if (collective != nullptr) {
-        trace_activity->linked = collective->linked;
+        trace_activity->linked = collective->paramComms;
         trace_activity->addMetadata(XpuFields::kLinkedByCollectiveWindow, true);
       }
     }
