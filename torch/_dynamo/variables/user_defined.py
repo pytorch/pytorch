@@ -1669,8 +1669,6 @@ class UserDefinedClassVariable(UserDefinedVariable):
         from .builder import SourcelessBuilder, SourcelessUserDefinedObjectBuilder
         from .ctx_manager import get_device_context_manager
 
-        constant_args = check_constant_args(args, kwargs)
-
         if isinstance(self.value, type) and type_disallows_instantiation(self.value):
             raise_type_error(tx, f"cannot create '{self.value.__name__}' instances")
 
@@ -1682,7 +1680,7 @@ class UserDefinedClassVariable(UserDefinedVariable):
             if device is not None:
                 return device
 
-        if self.can_constant_fold_through() and constant_args:
+        if self.can_constant_fold_through() and check_constant_args(args, kwargs):
             return constant_fold_constructor(self, tx, args, kwargs)
         elif self.value is torch.nn.CrossEntropyLoss:
             return self._call_cross_entropy_loss(tx, args, kwargs)
@@ -1769,7 +1767,7 @@ class UserDefinedClassVariable(UserDefinedVariable):
                 seed = None
             random_object = random.Random(seed)
             return SourcelessUserDefinedObjectBuilder.create(tx, random_object)
-        elif self.value is typing.TypeVar and constant_args:
+        elif self.value is typing.TypeVar and check_constant_args(args, kwargs):
             return construct_typevar(self, tx, args, kwargs)
         elif self.value is types.MappingProxyType and len(args) == 1 and not kwargs:
             # mappingproxy_new: a read-only view of any mapping, so changes to
