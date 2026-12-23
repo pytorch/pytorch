@@ -5446,6 +5446,30 @@ def _unsafe_index_put_(self, indices, values, accumulate=False):
     )
 
 
+def _aliases_buffer(x, name: str | None) -> bool:
+    """True if x is, or reads, a buffer whose NonOwningLayout aliases buffer ``name``.
+
+    ConcatKernel.realize_into gives an input of a cat a NonOwningLayout into the cat's
+    buffer. Such a buffer keeps its own name, so ``name`` does not appear in the read
+    names of a value computed from it.
+    """
+    if name is None:
+        return False
+    names = OrderedSet(x.get_read_names())
+    if (own := ir.try_get_name(x)) is not None:
+        names.add(own)
+    for n in names:
+        buf = V.graph.try_get_buffer(n)
+        if not isinstance(buf, ir.Buffer):
+            continue
+        layout = buf.get_layout()
+        if isinstance(layout, ir.NonOwningLayout) and (
+            ir.try_get_name(layout.view) == name
+        ):
+            return True
+    return False
+
+
 def index_put_impl_(self, indices, values, accumulate, check, may_realize=False):
     if may_realize:
 
@@ -5463,7 +5487,9 @@ def index_put_impl_(self, indices, values, accumulate, check, may_realize=False)
                 )
             return False
 
-        if ir.try_get_name(self) in values.get_read_names() and not all(
+        self_name = ir.try_get_name(self)
+        aliases_self = _aliases_buffer(values, self_name)
+        if (self_name in values.get_read_names() or aliases_self) and not all(
             indice_slice_from_randperm(indice) for indice in indices
         ):
             # Fix issue: https://github.com/pytorch/pytorch/issues/138908
@@ -5471,6 +5497,11 @@ def index_put_impl_(self, indices, values, accumulate, check, may_realize=False)
             # contain duplicate values, potentially causing incorrect results since
             # the load of `values` might contain modified value from the store of `self`.
             # To address this, store values in a temporary buffer in such cases.
+            if aliases_self:
+                # values already has a buffer, placed inside self by
+                # ConcatKernel.realize_into (NonOwningLayout), so realize() would
+                # not copy it: https://github.com/pytorch/pytorch/issues/210724
+                values = clone(values)
             values.realize()
 
     # Dispatch to masked fill for single boolean index with single value

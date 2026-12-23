@@ -1965,6 +1965,30 @@ class CPUReproTests(TestCase):
             torch.compile(fn)(x_clone, y_clone)
             self.assertEqual(y, y_clone, atol=1e-3, rtol=1e-3)
 
+    def test_index_put_into_cat_of_values(self):
+        # https://github.com/pytorch/pytorch/issues/210724
+        # ConcatKernel places p inside the cat buffer, which is then the
+        # destination of the index_put, so the values must be copied first
+        ops = {
+            "index_add": lambda out, i, v: out.index_add(0, i, v),
+            "index_copy": lambda out, i, v: out.index_copy(0, i, v),
+            "index_put": lambda out, i, v: out.index_put((i,), v),
+            "index_put_acc": lambda out, i, v: out.index_put((i,), v, accumulate=True),
+        }
+        x = torch.randint(-2, 3, (16, 8)).float()
+        index = torch.randperm(16)
+        for name, op in ops.items():
+            for sliced in (False, True):
+
+                def fn(x, i, op=op, sliced=sliced):
+                    p = -x
+                    return op(torch.cat([p, p[:1] * 0]), i, p[1:] if sliced else p)
+
+                i = index[:15] if sliced else index
+                with self.subTest(op=name, sliced=sliced):
+                    torch._dynamo.reset()
+                    self.assertEqual(torch.compile(fn)(x, i), fn(x, i))
+
     def test_index_put2(self):
         # https://github.com/pytorch/pytorch/issues/138908
         def fn(y, index0, index1):
