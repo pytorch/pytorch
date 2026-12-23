@@ -314,7 +314,10 @@ def set_proxy_slot(
         ):
             tracer.tensor_tracker[obj] = proxy
         track_fake_tensor_for_export(obj)
-    elif isinstance(obj, (_AnyScriptObject)) or is_custom_class_obj(obj):
+    # Most other objects are symbolic, and looking up a custom class is slow.
+    elif not isinstance(obj, py_sym_types) and (
+        isinstance(obj, _AnyScriptObject) or is_custom_class_obj(obj)
+    ):
         if not isinstance(proxy, Proxy):
             raise AssertionError(f"Expected Proxy, got {type(proxy)}")
         # ScriptObject (actual C++ torchbind) uses _WeakHashRef-keyed tracker
@@ -484,15 +487,15 @@ def get_proxy_slot(
     tracker: Any
     if isinstance(obj, Tensor):
         tracker = tracer.tensor_tracker
+    elif isinstance(obj, py_sym_types):
+        tracker = tracer.symnode_tracker
     elif isinstance(obj, _AnyScriptObject) or is_custom_class_obj(obj):
         if isinstance(obj, torch.ScriptObject):
             tracker = tracer.script_object_tracker
         else:
             tracker = tracer.opaque_tracker
     else:
-        if not isinstance(obj, py_sym_types):
-            raise AssertionError(f"Expected py_sym_types, got {type(obj)}")
-        tracker = tracer.symnode_tracker
+        raise AssertionError(f"Expected py_sym_types, got {type(obj)}")
 
     # pyrefly: ignore [index-error]
     # pyrefly: ignore [no-matching-overload, bad-argument-type]
