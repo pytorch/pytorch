@@ -1,5 +1,6 @@
 # Owner(s): ["module: dynamo"]
 import gc
+import unittest
 import weakref
 from collections import deque
 from unittest.mock import patch
@@ -280,6 +281,16 @@ class RecompileTests(torch._dynamo.test_case.TestCase):
         )
         self.assertIn("dict.keys", reason)
         self.assertIn("TypeError", reason)
+
+    @unittest.skipUnless(torch._has_frozendict, "requires builtins.frozendict")
+    def test_aliasing_guard_failure_with_unavailable_frozendict_source(self):
+        def fn(a, b, data):
+            return a + b if data is None else a + b + data["x"]
+
+        reason = self._check_aliasing_guard_failure_with_unavailable_source(
+            fn, torch._frozendict(x=torch.randn(4))
+        )
+        self.assertIn("frozendict_items", reason)
 
     def test_aliasing_guard_recompile_reason_with_unavailable_sources(self):
         class MissingAttr:

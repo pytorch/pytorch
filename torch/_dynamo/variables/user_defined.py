@@ -1853,6 +1853,8 @@ class UserDefinedClassVariable(UserDefinedVariable):
             else:
                 callback = variables.ConstantVariable.create(None)
             return variables.WeakRefVariable.create(args[0], callback)
+        elif torch._has_frozendict and issubclass(self.value, torch._frozendict):
+            variables.FrozenDictVariable.unsupported("frozendict subclass constructor")
         elif self.value is functools.partial:
             if not args:
                 unimplemented(
@@ -1866,6 +1868,10 @@ class UserDefinedClassVariable(UserDefinedVariable):
                 )
             # The first arg, a callable (the ctor below will assert on types)
             fn = args[0]
+            if isinstance(fn, variables.FrozenDictBuiltinVariable):
+                variables.FrozenDictVariable.unsupported(
+                    "functools.partial(frozendict)"
+                )
             rest_args = args[1:]
             if isinstance(fn, variables.functions.FunctoolsPartialVariable):
                 inner_func, inner_args, inner_keywords = fn.native_fields or (
@@ -5776,6 +5782,8 @@ class DefaultDictVariable(ConstDictVariable):
         if not isinstance(self_, DefaultDictVariable):
             raise AssertionError(f"Expected DefaultDictVariable, got {type(self_)}")
 
+        if isinstance(other_, variables.FrozenDictVariable):
+            other_.unsupported("defaultdict union with frozendict")
         if not pydict_check(other_):
             return variables.ConstantVariable.create(NotImplemented)
 

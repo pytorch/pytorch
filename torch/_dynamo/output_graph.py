@@ -766,6 +766,9 @@ class OutputGraph(OutputGraphCommon):
     """
 
     reconstruction_guards: frozenset[Guard] = frozenset()
+    has_partial_keywords: bool = False
+    frozendict_members: set[Source | VariableTracker] | None = None
+    unguarded_tensor_aliases: set[Source] | None = None
 
     side_effects: SideEffects
 
