@@ -1956,7 +1956,9 @@ class TestBlackwellTMALoadFusion(TestCase):
             ),
             tol=1e-5 if "mean" in op else 0,
             lo=1,
-            **{"triton.template_reduction_epilogue": True},
+            # torchTLX's reduction epilogue would take center from the native
+            # template under test; facebookexperimental/triton#5725 fixes that.
+            **{"triton.template_reduction_epilogue": True, "triton.tlx_mode": None},
         )
         # The reductions fuse; nodes reading their finished results run after.
         after = op in ("mean", "mean_and_sqmean", "center")
@@ -4019,14 +4021,19 @@ class TestBlackwellBMMTemplate(TestCase):
         not has_datacenter_blackwell_tma_device(),
         "Need Blackwell with device-side TMA support in Triton",
     )
-    def test_tuned_bmm_blackwell_bmm_template_rejects_unaligned_offset(self):
+    @parametrize("offset", (1, 8))
+    def test_tuned_bmm_blackwell_bmm_template_rejects_unaligned_offset(
+        self, offset: int
+    ):
         """A slice whose storage offset isn't 16-byte aligned can't be a TMA
-        base; offering the template would fault with a misaligned address."""
-        a = torch.randn(4, 256, 136, device=GPU_TYPE, dtype=torch.bfloat16)
-        b = torch.randn(4, 128, 128, device=GPU_TYPE, dtype=torch.bfloat16)
+        base; offering the template would fault with a misaligned address. An
+        aligned slice is offered."""
+        # Small integers keep the bmm and the sum exact.
+        a = torch.randint(-1, 2, (4, 256, 136), device=GPU_TYPE).bfloat16()
+        b = torch.randint(-1, 2, (4, 128, 128), device=GPU_TYPE).bfloat16()
 
         def fn(a, b):
-            return torch.bmm(a[..., 1:129], b).float().sum(-1)
+            return torch.bmm(a[..., offset : offset + 128], b).float().sum(-1)
 
         offered, spy = self._offered_bmm_choices()
         with (
@@ -4043,8 +4050,45 @@ class TestBlackwellBMMTemplate(TestCase):
             actual = torch.compile(fn)(a, b)
 
         self.assertTrue(offered)
-        self.assertFalse(any("blackwell_bmm" in c.name for c in offered))
-        torch.testing.assert_close(actual, fn(a, b), atol=1e-2, rtol=1e-2)
+        self.assertEqual(any("blackwell_bmm" in c.name for c in offered), offset == 8)
+        self.assertEqual(actual, fn(a, b), atol=0, rtol=0)
+
+    @unittest.skipIf(
+        not has_datacenter_blackwell_tma_device(),
+        "Need Blackwell with device-side TMA support in Triton",
+    )
+    @parametrize("lead", (1, 8))
+    def test_tuned_bmm_blackwell_bmm_template_cat_aliased_operand(self, lead: int):
+        """An operand computed straight into a cat output keeps its offset in
+        the cat's view: at 2 bytes the template would fault with a misaligned
+        address, so it is offered only at a 16-byte offset."""
+        # Small integers keep the bmm and the sum exact.
+        x = torch.randint(-1, 2, (4, 256, 128), device=GPU_TYPE).bfloat16()
+        w1 = torch.randint(-1, 2, (4, 256, lead), device=GPU_TYPE).bfloat16()
+        w2 = torch.randint(-1, 2, (4, 256, 16 - lead), device=GPU_TYPE).bfloat16()
+        b = torch.randint(-1, 2, (4, 128, 128), device=GPU_TYPE).bfloat16()
+
+        def fn(x, w1, w2, b):
+            y = x * 2
+            return torch.cat([w1, y, w2], dim=2), torch.bmm(y, b).float().sum(-1)
+
+        offered, spy = self._offered_bmm_choices()
+        with (
+            spy,
+            config.patch(
+                {
+                    "max_autotune": True,
+                    "max_autotune_gemm_backends": "ATEN,TRITON",
+                    "triton.enable_persistent_tma_matmul": True,
+                    "compile_threads": 1,
+                }
+            ),
+        ):
+            actual = torch.compile(fn)(x, w1, w2, b)
+
+        self.assertTrue(offered)
+        self.assertEqual(any("blackwell_bmm" in c.name for c in offered), lead == 8)
+        self.assertEqual(actual, fn(x, w1, w2, b), atol=0, rtol=0)
 
 
 if __name__ == "__main__":

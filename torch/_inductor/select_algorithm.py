@@ -4388,6 +4388,7 @@ class TritonTemplate(KernelTemplate):
             ),
             hint_override=hint_override,
             output_tile=result.output_tile,
+            epilogue_tma=tma_store or tma_load_for_template_epilogue,
         )
 
 
@@ -4534,6 +4535,7 @@ class TritonTemplateCaller(ir.TritonTemplateCallerBase):
         store_output_fusion_allowed_inputs: OrderedSet[str] | None = None,
         hint_override: int | None = None,
         output_tile: tuple[int, int, int] | None = None,
+        epilogue_tma: bool = False,
     ) -> None:
         super().__init__(name, input_nodes, layout, description)
         self.make_kernel_render = make_kernel_render
@@ -4562,6 +4564,8 @@ class TritonTemplateCaller(ir.TritonTemplateCallerBase):
         )
         self.hint_override = hint_override
         self.output_tile = output_tile
+        # Whether the epilogue can use TMA, so with_epilogue_tma_plan matters.
+        self.epilogue_tma = epilogue_tma
 
         self.n_regs = None
 

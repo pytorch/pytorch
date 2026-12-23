@@ -397,7 +397,7 @@ def tuned_bmm(mat1, mat2, out_dtype=None, *, layout=None):
         if (
             out_dtype is None
             and use_triton_template(layout, check_max_autotune=True)
-            and use_triton_blackwell_bmm_template(mat1, mat2, layout)
+            and use_triton_blackwell_bmm_template(mat1, mat2, output_layout=layout)
         ):
             templates_to_use.append(blackwell_ws_persistent_tma_bmm_template)
 
@@ -550,7 +550,7 @@ def tuned_baddbmm(inp, mat1, mat2, *, alpha=1, beta=1, layout=None):
             )
         if use_triton_template(
             layout, check_max_autotune=True
-        ) and use_triton_blackwell_bmm_template(mat1, mat2, layout):
+        ) and use_triton_blackwell_bmm_template(mat1, mat2, output_layout=layout):
             templates_to_use.append(blackwell_ws_persistent_tma_bmm_template)
 
     # Single unified call for all templates
