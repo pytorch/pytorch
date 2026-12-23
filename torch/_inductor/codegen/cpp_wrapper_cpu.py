@@ -1782,9 +1782,40 @@ class CppWrapperCpu(PythonWrapperCodegen):
                 f"AOTI_TORCH_ERROR_CODE_CHECK(aoti_torch_item_{dtype_str}({tensor}, &{scalar}));"
             )
 
+    @staticmethod
+    def output_aliases_constant(output: str, output_buffer: ir.IRNode) -> bool:
+        # NOTE(return_constant): When an output is or aliases a model constant,
+        # we must return a clone rather than releasing the handle, because
+        # constants are owned by the model container (or an external owner),
+        # shared across model instances and reused across runs, so ownership
+        # cannot pass to the caller.
+        #
+        # IR views of a constant already resolve to its name, but fallback view
+        # ops (e.g. under fallback_by_default) alias their input without an IR
+        # view in between. Unlike borrow_escaping_buffers, this only follows
+        # direct alias edges (get_inputs_that_alias_output) so constants passed
+        # to non-aliasing subgraphs are not needlessly cloned.
+        if output in V.graph.constants:
+            return True
+        name = output_buffer.maybe_get_name()
+        if not name:
+            return False
+        seen: OrderedSet[str] = OrderedSet()
+        pending = [name]
+        while pending:
+            cur = pending.pop()
+            if cur in seen:
+                continue
+            seen.add(cur)
+            if cur in V.graph.constants:
+                return True
+            buf = V.graph.try_get_buffer(cur)
+            if isinstance(buf, ir.Buffer):
+                pending.extend(buf.get_inputs_that_alias_output())
+        return False
+
     def generate_return(self, output_refs: list[str]):
         self._end_call_site_record()
-        cst_names = V.graph.constants.keys()
         output2idx: dict[str, int] = {}
 
         # If any output ref represents an rvalue tensor, materialize it to an lvalue
@@ -1799,17 +1830,8 @@ class CppWrapperCpu(PythonWrapperCodegen):
             if output == "nullptr":
                 continue
 
-            is_constant_buffer = output in cst_names
             output_buffer = V.graph.graph_outputs[idx]
-            if isinstance(output_buffer, ir.BaseView):
-                output_storage = output_buffer.unwrap_view()
-                if not isinstance(output_storage, (ir.BaseView, ir.MutableBox)):
-                    raise AssertionError(
-                        f"expected output_storage to be BaseView or MutableBox, "
-                        f"got {type(output_storage)}"
-                    )
-                if isinstance(output_storage.data, ir.ConstantBuffer):
-                    is_constant_buffer = True
+            is_constant_buffer = self.output_aliases_constant(output, output_buffer)
 
             if isinstance(output_buffer, ir.ShapeAsConstantBuffer):
                 # Need to wrap scalar into tensor as the main function returns a vector of tensors
