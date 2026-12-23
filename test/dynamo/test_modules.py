@@ -4182,6 +4182,38 @@ class OptimizedModuleTest(torch._dynamo.test_case.TestCase):
         # This would error before fixing guard orering on nn.Modules (https://github.com/pytorch/pytorch/issues/170429)
         _ = runner_func(model, input_tensor)
 
+    @parametrize("unused_first", [True, False])
+    def test_forward_pre_hook_keeps_unused_dict_values_lazy(self, unused_first):
+        def pick_input(module, args):
+            return (args[0]["input"],)
+
+        layer = torch.nn.Sigmoid()
+        layer.register_forward_pre_hook(pick_input)
+        sources = set()
+
+        def backend(gm, example_inputs):
+            shape_env = torch._guards.TracingContext.get().fake_mode.shape_env
+            for group in shape_env.var_to_sources.values():
+                sources.update(source.name for source in group)
+            return gm.forward
+
+        @torch.compile(backend=backend, dynamic=True, fullgraph=True)
+        def model(model_inputs):
+            return layer(model_inputs)
+
+        # Inspecting _call_impl.inner must not allocate a symbol for the
+        # unused tensor, even when it is the first entry in the closure's dict.
+        x = torch.arange(13.0)
+        unused = torch.arange(11.0)
+        inputs = (
+            {"unused": unused, "input": x}
+            if unused_first
+            else {"input": x, "unused": unused}
+        )
+        self.assertEqual(model(inputs), x.sigmoid())
+        self.assertIn("L['model_inputs']['input'].size()[0]", sources)
+        self.assertNotIn("L['model_inputs']['unused'].size()[0]", sources)
+
     @patch.object(torch._dynamo.config, "guard_nn_modules", True)
     def test_prepend_forward_pre_hook_after_hook_with_closure(self):
         class SimpleModel(torch.nn.Module):

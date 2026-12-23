@@ -4106,6 +4106,16 @@ def check_verbose(
                 "inbuilt nn.Module.forward allowed - module has hooks",
             )
 
+    # Rebuilding a nested function can realize unused closure contents and
+    # allocate shape symbols just to check an inlining rule. A freshly created
+    # function cannot match a rule registered by identity, so use its code.
+    if (
+        is_inlined_call
+        and isinstance(obj, NestedUserFunctionVariable)
+        and obj.has_closure()
+    ):
+        obj = obj.get_code()
+
     if isinstance(
         obj,
         (
