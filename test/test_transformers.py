@@ -30,7 +30,6 @@ from torch.testing._internal.common_device_type import (
     largeTensorTest,
     onlyAccelerator,
     onlyCUDA,
-    onlyOn,
     skipCUDAIf,
     skipXPUIf,
 )
@@ -2952,7 +2951,7 @@ class TestSDPAGeneric(NNTestCase):
         # Should not crash during export with unbacked symbolic mask batch dim
         torch.export.export(model, args=(x,))
 
-    @onlyOn(("cpu", "cuda", "xpu"))
+    @skipIfMPS
     def test_sdpa_export_repeat_interleave_unbacked_head_dim(self, device):
         device_type = torch.device(device).type
 
@@ -3041,7 +3040,7 @@ class TestSDPAGeneric(NNTestCase):
                 SDPBackend.FLASH_ATTENTION,
                 SDPBackend.EFFICIENT_ATTENTION,
             ],
-        }[device_type]
+        }.get(device_type, PLATFORM_SPECIFIC_SDPA)
         with sdpa_kernel(fused_backends, set_priority=True):
             with self.assertRaisesRegex(RuntimeError, "No available kernel"):
                 torch.export.export(
@@ -3051,7 +3050,7 @@ class TestSDPAGeneric(NNTestCase):
                     strict=False,
                 )
 
-    @onlyOn(("cpu", "cuda", "xpu"))
+    @skipIfMPS
     def test_sdpa_export_repeat_interleave_unbacked_num_heads(self, device):
         device_type = torch.device(device).type
 
@@ -3151,7 +3150,7 @@ class TestSDPAGeneric(NNTestCase):
                 SDPBackend.FLASH_ATTENTION,
                 SDPBackend.EFFICIENT_ATTENTION,
             ],
-        }[device_type]
+        }.get(device_type, PLATFORM_SPECIFIC_SDPA)
         for enable_gqa in (False, True):
             with self.subTest(enable_gqa=enable_gqa):
                 fused_only_model = Model(enable_gqa=enable_gqa).eval().to(
@@ -3164,71 +3163,6 @@ class TestSDPAGeneric(NNTestCase):
                             args=(query, key, value),
                             strict=False,
                         )
-
-    @onlyOn(("cuda", "xpu"))
-    @skipCUDAIf(
-        not PLATFORM_SUPPORTS_FLASH_ATTENTION,
-        "CUDA Flash Attention is not supported",
-    )
-    @skipXPUIf(
-        not PLATFORM_SUPPORTS_FLASH_ATTENTION_XPU,
-        "XPU Flash Attention is not supported",
-    )
-    def test_sdpa_export_repeat_interleave_unbacked_causal_seq_len(self, device):
-        class Model(nn.Module):
-            def prepare_qkv(self, query, key, value):
-                query_seq_len = torch.tensor(query.size(2), device=query.device)
-                key_seq_len = torch.tensor(key.size(2), device=key.device)
-                value_seq_len = torch.tensor(value.size(2), device=value.device)
-                key = key.repeat_interleave(
-                    query_seq_len // key_seq_len, dim=2
-                )
-                value = value.repeat_interleave(
-                    query_seq_len // value_seq_len, dim=2
-                )
-                # Let the selector prove that the unbacked sequence lengths
-                # are nonzero before it reaches the causal equality check.
-                torch._check(key.size(2) > 0)
-                torch._check(value.size(2) > 0)
-                return query, key, value
-
-            def forward(self, query, key, value):
-                query, key, value = self.prepare_qkv(query, key, value)
-                return F.scaled_dot_product_attention(
-                    query, key, value, dropout_p=0.0, is_causal=True
-                )
-
-        model = Model().eval().to(device=device, dtype=torch.bfloat16)
-        query = torch.randn(1, 2, 4, 8, device=device, dtype=torch.bfloat16)
-        key = torch.randn(1, 2, 2, 8, device=device, dtype=torch.bfloat16)
-        value = torch.randn(1, 2, 2, 8, device=device, dtype=torch.bfloat16)
-
-        with sdpa_kernel(
-            [SDPBackend.FLASH_ATTENTION, SDPBackend.MATH], set_priority=True
-        ):
-            ep = torch.export.export(
-                model,
-                args=(query, key, value),
-                # Match the issue's non-strict FakeTensor export path.
-                strict=False,
-            )
-
-        with sdpa_kernel(backends=[SDPBackend.MATH]):
-            self.assertEqual(
-                ep.module()(query, key, value),
-                model(query, key, value),
-            )
-
-        with sdpa_kernel(SDPBackend.FLASH_ATTENTION):
-            with self.assertWarnsRegex(
-                UserWarning, "does not support the is_causal flag"
-            ):
-                with self.assertRaisesRegex(RuntimeError, "No available kernel"):
-                    torch.export.export(
-                        model,
-                        args=(query, key, value),
-                        strict=False,
-                    )
 
 
 class TestSDPACPU(NNTestCase):
@@ -7572,6 +7506,72 @@ with sdpa_kernel([SDPBackend.CUDNN_ATTENTION]):
                 'grad_value': 2.0 * dropout_fudge_factor,
             }
         )
+
+    @onlyAccelerator
+    @skipCUDAIf(
+        not PLATFORM_SUPPORTS_FLASH_ATTENTION,
+        "CUDA Flash Attention is not supported",
+    )
+    @skipXPUIf(
+        not PLATFORM_SUPPORTS_FLASH_ATTENTION_XPU,
+        "XPU Flash Attention is not supported",
+    )
+    def test_sdpa_export_repeat_interleave_unbacked_causal_seq_len(self, device):
+        class Model(nn.Module):
+            def prepare_qkv(self, query, key, value):
+                query_seq_len = torch.tensor(query.size(2), device=query.device)
+                key_seq_len = torch.tensor(key.size(2), device=key.device)
+                value_seq_len = torch.tensor(value.size(2), device=value.device)
+                key = key.repeat_interleave(
+                    query_seq_len // key_seq_len, dim=2
+                )
+                value = value.repeat_interleave(
+                    query_seq_len // value_seq_len, dim=2
+                )
+                # Let the selector prove that the unbacked sequence lengths
+                # are nonzero before it reaches the causal equality check.
+                torch._check(key.size(2) > 0)
+                torch._check(value.size(2) > 0)
+                return query, key, value
+
+            def forward(self, query, key, value):
+                query, key, value = self.prepare_qkv(query, key, value)
+                return F.scaled_dot_product_attention(
+                    query, key, value, dropout_p=0.0, is_causal=True
+                )
+
+        model = Model().eval().to(device=device, dtype=torch.bfloat16)
+        query = torch.randn(1, 2, 4, 8, device=device, dtype=torch.bfloat16)
+        key = torch.randn(1, 2, 2, 8, device=device, dtype=torch.bfloat16)
+        value = torch.randn(1, 2, 2, 8, device=device, dtype=torch.bfloat16)
+
+        with sdpa_kernel(
+            [SDPBackend.FLASH_ATTENTION, SDPBackend.MATH], set_priority=True
+        ):
+            ep = torch.export.export(
+                model,
+                args=(query, key, value),
+                # Match the issue's non-strict FakeTensor export path.
+                strict=False,
+            )
+
+        with sdpa_kernel(backends=[SDPBackend.MATH]):
+            self.assertEqual(
+                ep.module()(query, key, value),
+                model(query, key, value),
+            )
+
+        with sdpa_kernel(SDPBackend.FLASH_ATTENTION):
+            with self.assertWarnsRegex(
+                UserWarning, "does not support the is_causal flag"
+            ):
+                with self.assertRaisesRegex(RuntimeError, "No available kernel"):
+                    torch.export.export(
+                        model,
+                        args=(query, key, value),
+                        strict=False,
+                    )
+
 
 class TestSDPAXpuOnly(NNTestCase):
     """ Used to test XPU only functionality of scaled_dot_product_attention
