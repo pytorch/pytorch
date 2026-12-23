@@ -123,17 +123,15 @@ def early_config_prune(g, m, dtsize, configs, named_args):
 triton_grouped_mm_template = TritonTemplate(
     name="grouped_mm",
     grid=persistent_grouped_mm_grid,
-    source=load_kernel_template(
-        "triton_mm_grouped", helpers=["helper_assign_maybe_constexpr"]
-    ),
+    source=load_kernel_template("helper_assign_maybe_constexpr")
+    + load_kernel_template("triton_mm_grouped"),
 )
 
 triton_scaled_grouped_mm_template = TritonTemplate(
     name="scaled_grouped_mm",
     grid=persistent_grouped_mm_grid,
-    source=load_kernel_template(
-        "triton_mm_grouped", helpers=["helper_assign_maybe_constexpr"]
-    ),
+    source=load_kernel_template("helper_assign_maybe_constexpr")
+    + load_kernel_template("triton_mm_grouped"),
 )
 
 cutedsl_grouped_mm_template = CuteDSLTemplate(
