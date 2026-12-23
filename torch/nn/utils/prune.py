@@ -385,8 +385,9 @@ class PruningContainer(BasePruningMethod):
                 # convert negative indexing
                 if dim < 0:
                     dim = n_dims + dim
-                # if dim is still negative after subtracting it from n_dims
-                if dim < 0:
+                # if dim is still negative after subtracting it from n_dims,
+                # or is past the last dimension
+                if dim < 0 or dim >= n_dims:
                     raise IndexError(
                         f"Index is out of bounds for tensor with dimensions {n_dims}"
                     )
