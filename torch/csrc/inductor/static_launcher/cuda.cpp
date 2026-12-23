@@ -9,6 +9,7 @@
 #include <cstdint>
 
 #include <c10/util/irange.h>
+#include <torch/csrc/utils/disable_torch_function.h>
 #include <torch/csrc/utils/python_numbers.h>
 #include <cstring>
 #include <filesystem>
@@ -76,21 +77,29 @@ CUdeviceptr getPointer(PyObject* obj) {
     // valid nullptr
     return data_ptr;
   }
-  auto ptr = THPObjectPtr{PyObject_GetAttrString(obj, "data_ptr")};
-  TORCH_CHECK(
-      ptr != nullptr,
-      "Pointer argument must be either uint64 or have data_ptr method")
-  auto empty_tuple = THPObjectPtr{PyTuple_New(0)};
-  auto ret = THPObjectPtr{PyObject_Call(ptr, empty_tuple, nullptr)};
-  TORCH_CHECK(
-      THPUtils_checkLong(ret),
-      "data_ptr method of Pointer object must return 64-bit int");
+  if (THPVariable_CheckExact(obj) && !torch::has_torch_function(obj)) {
+    data_ptr =
+        reinterpret_cast<CUdeviceptr>(THPVariable_Unpack(obj).data_ptr());
+  } else {
+    auto ptr = THPObjectPtr{
+        PyObject_GetAttr(obj, THPVariable_interned_strings.data_ptr)};
+    TORCH_CHECK(
+        ptr != nullptr,
+        "Pointer argument must be either uint64 or have data_ptr method")
+    auto empty_tuple = THPObjectPtr{PyTuple_New(0)};
+    TORCH_CHECK_PYTHON(empty_tuple);
+    auto ret = THPObjectPtr{PyObject_Call(ptr, empty_tuple, nullptr)};
+    TORCH_CHECK_PYTHON(ret);
+    TORCH_CHECK(
+        THPUtils_checkLong(ret),
+        "data_ptr method of Pointer object must return 64-bit int");
 
 #if defined(USE_ROCM)
-  data_ptr = reinterpret_cast<hipDeviceptr_t>(THPUtils_unpackUInt64(ret));
+    data_ptr = reinterpret_cast<hipDeviceptr_t>(THPUtils_unpackUInt64(ret));
 #else
-  data_ptr = THPUtils_unpackUInt64(ret);
+    data_ptr = THPUtils_unpackUInt64(ret);
 #endif
+  }
 
   if (!data_ptr)
     return data_ptr;
@@ -782,7 +791,7 @@ inline CUdeviceptr getPointerFast(PyObject* obj) {
   // (or Parameter). Use CheckExact — a single Py_TYPE pointer comparison —
   // instead of THPVariable_Check which also calls PyObject_IsInstance.
   if (THPVariable_CheckExact(obj)) [[likely]] {
-    auto tensor = THPVariable_Unpack(obj);
+    const auto& tensor = THPVariable_Unpack(obj);
     TORCH_CHECK(
         tensor.defined(),
         "_FastCudaLauncher: received undefined tensor argument");
@@ -790,7 +799,8 @@ inline CUdeviceptr getPointerFast(PyObject* obj) {
   }
   // Slow fallback for non-tensor objects with a data_ptr() method
   // (e.g. tensor-like wrappers / proxy objects).
-  PyObject* data_ptr_method = PyObject_GetAttrString(obj, "data_ptr");
+  PyObject* data_ptr_method =
+      PyObject_GetAttr(obj, THPVariable_interned_strings.data_ptr);
   TORCH_CHECK(
       data_ptr_method,
       "_FastCudaLauncher: expected tensor or object with data_ptr() method");
@@ -813,11 +823,18 @@ inline CUdeviceptr getPointerFast(PyObject* obj) {
 // Per-call:  only grid, stream, and kernel args are passed.
 // Skips:     cuCtxGetCurrent, cuPointerGetAttribute, PyArg_ParseTuple for
 //            kernel metadata.
+//
+// A kernel that is loaded once per device (compile-on-one-rank) passes
+// `fallback`. The launcher then binds the context that is current when it is
+// built, checks it on every launch, and forwards the call to `fallback` under
+// any other context, where the pre-bound CUfunction is not valid.
 // ---------------------------------------------------------------------------
 struct FastCudaLauncherObject {
   PyObject_HEAD
   vectorcallfunc vectorcall;
   CUfunction func;
+  CUcontext boundCtx; // only checked when fallback is set
+  PyObject* fallback; // owned, may be nullptr
   uint32_t numWarps;
   uint32_t sharedMemBytes;
   bool launchPdl;
@@ -826,6 +843,14 @@ struct FastCudaLauncherObject {
   // NOLINTNEXTLINE(cppcoreguidelines-avoid-c-arrays,modernize-avoid-c-arrays)
   char argTypes[MAX_ARGS + 1]; // null-terminated
 };
+
+bool getCurrentContext(CUcontext* ctx) {
+#if defined(USE_ROCM)
+  return hipCtxGetCurrent(ctx) == hipSuccess;
+#else
+  return nvrtc().cuCtxGetCurrent(ctx) == CUDA_SUCCESS;
+#endif
+}
 
 static PyObject* fast_launcher_vectorcall(
     PyObject* callable,
@@ -838,25 +863,44 @@ static PyObject* FastCudaLauncher_new(
     PyObject* args,
     PyObject* kwds) {
   HANDLE_TH_ERRORS
-  auto* self =
-      reinterpret_cast<FastCudaLauncherObject*>(type->tp_alloc(type, 0));
-  if (!self)
+  // Owns the object until it is returned, also when a call below throws.
+  THPObjectPtr owner{type->tp_alloc(type, 0)};
+  if (!owner)
     return nullptr;
+  auto* self = reinterpret_cast<FastCudaLauncherObject*>(owner.get());
 
   uint64_t func_ptr = 0;
   int numWarps = 0, shared = 0, nScratch = 0, launchPdl = 0;
   const char* argTypes = nullptr;
-  if (!PyArg_ParseTuple(
+  PyObject* fallback = nullptr;
+  // NOLINTNEXTLINE(cppcoreguidelines-avoid-c-arrays,modernize-avoid-c-arrays)
+  static const char* kwlist[] = {"", "", "", "", "", "", "fallback", nullptr};
+  if (!PyArg_ParseTupleAndKeywords(
           args,
-          "Kiisi|p",
+          kwds,
+          "Kiisi|p$O",
+          // NOLINTNEXTLINE(cppcoreguidelines-pro-type-const-cast)
+          const_cast<char**>(kwlist),
           &func_ptr,
           &numWarps,
           &shared,
           &argTypes,
           &nScratch,
-          &launchPdl)) {
-    Py_DECREF(self);
+          &launchPdl,
+          &fallback)) {
     return nullptr;
+  }
+
+  if (fallback != nullptr && !Py_IsNone(fallback)) {
+    CUcontext ctx = nullptr;
+    if (!PyCallable_Check(fallback) || !getCurrentContext(&ctx) || !ctx) {
+      PyErr_SetString(
+          PyExc_ValueError,
+          "_FastCudaLauncher: fallback needs a callable and a current context");
+      return nullptr;
+    }
+    self->boundCtx = ctx;
+    self->fallback = Py_NewRef(fallback);
   }
 
   self->func = reinterpret_cast<CUfunction>(func_ptr); // NOLINT
@@ -868,7 +912,6 @@ static PyObject* FastCudaLauncher_new(
   // A negative count would index argTypes and the per-launch arrays out of
   // bounds.
   if (nScratch < 0) {
-    Py_DECREF(self);
     PyErr_Format(
         PyExc_ValueError,
         "_FastCudaLauncher: the scratch argument count must be non-negative, "
@@ -877,7 +920,6 @@ static PyObject* FastCudaLauncher_new(
     return nullptr;
   }
   if (nKernel > MAX_ARGS || nScratch > MAX_ARGS - nKernel) {
-    Py_DECREF(self);
     PyErr_Format(
         PyExc_ValueError,
         "_FastCudaLauncher: too many arguments (%d kernel + %d scratch > %d)",
@@ -900,11 +942,21 @@ static PyObject* FastCudaLauncher_new(
   // Set vectorcall function pointer.
   self->vectorcall = fast_launcher_vectorcall;
 
-  return reinterpret_cast<PyObject*>(self);
+  return owner.release();
   END_HANDLE_TH_ERRORS
 }
 
+static int FastCudaLauncher_traverse(
+    PyObject* self,
+    visitproc visit,
+    void* arg) {
+  Py_VISIT(reinterpret_cast<FastCudaLauncherObject*>(self)->fallback);
+  return 0;
+}
+
 static void FastCudaLauncher_dealloc(PyObject* self) {
+  PyObject_GC_UnTrack(self);
+  Py_XDECREF(reinterpret_cast<FastCudaLauncherObject*>(self)->fallback);
   Py_TYPE(self)->tp_free(self);
 }
 
@@ -920,6 +972,15 @@ static PyObject* fast_launcher_vectorcall(
       kwnames == nullptr,
       "_FastCudaLauncher: keyword arguments are not supported");
   auto* self = reinterpret_cast<FastCudaLauncherObject*>(callable);
+  if (self->fallback != nullptr) {
+    CUcontext ctx = nullptr;
+    TORCH_CHECK(
+        getCurrentContext(&ctx),
+        "_FastCudaLauncher: failed to get the current context");
+    if (ctx != self->boundCtx) [[unlikely]] {
+      return PyObject_Vectorcall(self->fallback, args, nargsf, nullptr);
+    }
+  }
   Py_ssize_t nargs = PyVectorcall_NARGS(nargsf);
 
   // We expect at least 4 fixed args (grid_x, grid_y, grid_z, stream)
@@ -1063,9 +1124,9 @@ PyTypeObject FastCudaLauncherType = {
     nullptr, // tp_getattro
     nullptr, // tp_setattro
     nullptr, // tp_as_buffer
-    Py_TPFLAGS_DEFAULT | Py_TPFLAGS_HAVE_VECTORCALL,
+    Py_TPFLAGS_DEFAULT | Py_TPFLAGS_HAVE_VECTORCALL | Py_TPFLAGS_HAVE_GC,
     "Pre-bound fast launcher for triton CUDA kernels (vectorcall)", // tp_doc
-    nullptr, // tp_traverse
+    FastCudaLauncher_traverse, // tp_traverse
     nullptr, // tp_clear
     nullptr, // tp_richcompare
     0, // tp_weaklistoffset
