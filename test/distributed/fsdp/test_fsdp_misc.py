@@ -189,15 +189,6 @@ class _CurrentAcceleratorMixin:
     def _rank_device(self, device):
         return torch.device(torch.device(device).type, self.rank)
 
-    @classmethod
-    def setUpClass(cls):
-        accelerator = torch.accelerator.current_accelerator()
-        if torch.device(cls.device_type) != accelerator:
-            raise unittest.SkipTest(
-                f"FSDP workers use {accelerator}, but this test targets {cls.device_type}"
-            )
-        super().setUpClass()
-
 
 class TestFSDPMiscMultiProcess(_CurrentAcceleratorMixin, FSDPTestContinuous):
     hw_classification = HardwareClassification.ACCELERATOR
