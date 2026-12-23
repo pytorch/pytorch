@@ -5,7 +5,6 @@ import logging
 import re
 from collections.abc import Callable, Iterable, Sequence
 from typing import Any, Self, TypeVar
-from unittest.mock import patch
 
 import sympy
 
@@ -511,6 +510,15 @@ class IndexExprDep:
     var_names: tuple[sympy.Symbol, ...]
     size: tuple[sympy.Expr, ...]
 
+    def get_free_symbol_uses(
+        self, unbacked_only: bool = False
+    ) -> OrderedSet[sympy.Symbol]:
+        return (
+            get_free_symbols(self.index, unbacked_only)
+            | get_free_symbols(self.size, unbacked_only)
+            | get_free_symbols(self.var_names, unbacked_only)
+        )
+
 
 @dataclasses.dataclass
 class ReadWrites:
@@ -588,7 +596,7 @@ class ReadWrites:
     ) -> OrderedSet[sympy.Symbol]:
         result: OrderedSet[sympy.Symbol] = OrderedSet()
 
-        for dep in self.reads_and_writes():
+        for dep in itertools.chain(self.reads_and_writes(), self.index_exprs):
             result |= dep.get_free_symbol_uses(unbacked_only)
         return result
 
@@ -918,8 +926,10 @@ class FreeSymbolsOpsHandler(DefaultHandler):
         self, name: str, args: tuple[object, ...], kwargs: dict[str, object]
     ) -> Any:
         for a in itertools.chain(args, kwargs.values()):
-            if isinstance(a, (sympy.Expr, sympy.logic.boolalg.Boolean)):
-                self.symbols |= self.get_symbols(a)
+            # Some ops take symbols inside tuple args, e.g. bucketize's boundaries.
+            for leaf in a if isinstance(a, tuple) else (a,):
+                if isinstance(leaf, (sympy.Expr, sympy.logic.boolalg.Boolean)):
+                    self.symbols |= self.get_symbols(leaf)
 
     def indirect_indexing(
         self,
@@ -978,16 +988,13 @@ def extract_free_symbols(
     rindex: Sequence[sympy.Expr] | None = None,
     unbacked_only: bool = True,
 ) -> OrderedSet[sympy.Symbol]:
-    from .ir import FlexibleLayout
+    from .ir import allow_accessing_flexible_strides
 
     args = [index, rindex] if rindex is not None else [index]
     handler = FreeSymbolsOpsHandler(unbacked_only)
     # NB: I cargo culted the allow_indexing patch here, I don't understand why
     # people do this all over
-    with (
-        V.set_ops_handler(handler),
-        patch.object(FlexibleLayout, "allow_indexing", True),
-    ):
+    with V.set_ops_handler(handler), allow_accessing_flexible_strides():
         fn(*args)
     return handler.symbols
 
