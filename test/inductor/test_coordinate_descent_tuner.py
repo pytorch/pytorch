@@ -600,10 +600,13 @@ class TestCoordinateDescentTuner(TestCase):
             )
 
     @unittest.skipIf(getattr(triton, "knobs", None) is None, "needs triton.knobs")
-    def test_coordesc_compiles_candidates_in_workers(self):
+    @parametrize("force_disable_caches", [False, True])
+    def test_coordesc_compiles_candidates_in_workers(self, force_disable_caches):
         """With a ready compile pool, the workers compile the coordesc candidates and
         this process loads each one from Triton's disk cache. The winner is the
-        serial one, and a candidate that fails to compile is skipped in both runs."""
+        serial one, and a candidate that fails to compile is skipped in both runs.
+        force_disable_caches compiles the kernel in a temporary cache dir, which is no
+        longer the cache dir when coordesc runs."""
 
         def f(x):
             return x.sum(dim=-1)
@@ -660,7 +663,9 @@ class TestCoordinateDescentTuner(TestCase):
             counters.clear()
             torch._dynamo.reset()
             with config.patch(
-                compile_threads=compile_threads, compile_worker_mode="process"
+                compile_threads=compile_threads,
+                compile_worker_mode="process",
+                force_disable_caches=force_disable_caches,
             ):
                 if compile_threads > 1:
                     # Start the workers first: each job must carry fresh_cache's dirs.

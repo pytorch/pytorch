@@ -2988,13 +2988,29 @@ class CachingAutotuner(KernelInterface):
         kernel_path = self.fn.fn.__code__.co_filename
         compile_ahead: Callable[[list[Config]], None] | None = None
         compile_ahead_batch_size = None
-        if (
-            self.inductor_meta.get("coordinate_descent_compile_ahead")
-            and kernel_path == self.filename
-            and not is_compilation_forbidden()
-            and not AsyncCompile.should_use_thread_workers()
-            and AsyncCompile.is_process_pool_ready()
-        ):
+        # Compare the paths under one cache dir: force_disable_caches compiles the kernel
+        # in a temporary one, and _ensure_kernel_loaded reloads it from the usual one.
+        #     self.filename:  <cache dir>/tmp1234/ab/<key>.py
+        #     kernel_path:    <cache dir>/ab/<key>.py
+        in_own_module = self.filename is not None and (
+            relocate_to_cache_dir(kernel_path) == relocate_to_cache_dir(self.filename)
+        )
+
+        skip_reason = None
+        if not self.inductor_meta.get("coordinate_descent_compile_ahead"):
+            skip_reason = "coordinate_descent_compile_ahead is off"
+        elif not in_own_module:
+            skip_reason = f"{kernel_path} is not the kernel's module {self.filename}"
+        elif is_compilation_forbidden():
+            skip_reason = "compilation is forbidden"
+        elif AsyncCompile.should_use_thread_workers():
+            skip_reason = "the compile workers are threads"
+        elif not AsyncCompile.is_process_pool_ready():
+            skip_reason = "the compile worker pool is not ready"
+
+        if skip_reason is not None:
+            log.debug("Coordesc compiles in this process: %s", skip_reason)
+        else:
             # After the pool breaks, the rest of this tuning compiles in this process.
             workers_usable = True
 
