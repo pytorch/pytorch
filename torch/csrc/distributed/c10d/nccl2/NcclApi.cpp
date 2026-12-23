@@ -637,7 +637,7 @@ ncclResult_t DefaultNcclApi::memFree(void* buff) {
 }
 
 ncclResult_t DefaultNcclApi::setEncryptionPsk(const char* psk) {
-#if NCCL_VERSION_CODE >= NCCL_VERSION(2, 32, 3) && !defined(USE_ROCM)
+#if NCCL_VERSION_CODE >= NCCL_VERSION(2, 32, 3)
   ncclEncryptionConfig_t config = NCCL_ENCRYPTION_CONFIG_INITIALIZER;
   if (psk != nullptr) {
     config.mode = NCCL_ENCRYPTION_MODE_PSK;

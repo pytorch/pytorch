@@ -38,6 +38,7 @@ import json
 import os
 import posixpath
 import re
+import shlex
 import shutil
 import subprocess
 import sys
@@ -1452,7 +1453,14 @@ class TestTheReviewJobsTrustedSurfaceIsPinned(unittest.TestCase):
         """
         text = STAGE2.read_text()
         offenders = []
-        for job in ("prepare", "announce", "review", "publish", "withdraw"):
+        for job in (
+            "prepare",
+            "announce",
+            "review",
+            "review_sandbox",
+            "publish",
+            "withdraw",
+        ):
             lines = job_block(text, job).splitlines()
             starts = [
                 i for i, ln in enumerate(lines) if re.match(r"^      -(\s|$)", ln)
@@ -1502,9 +1510,9 @@ class TestTheReviewJobsTrustedSurfaceIsPinned(unittest.TestCase):
         jobs = re.findall(rf"(?m)^  (\S.*?):{HEADER_TAIL}", after)
         self.assertEqual(
             jobs,
-            ["prepare", "announce", "review", "publish", "withdraw"],
+            ["prepare", "announce", "review", "review_sandbox", "publish", "withdraw"],
             f"Stage 2's jobs are {jobs}. Every role, environment and "
-            "checkout assertion in this file names one of these five; a sixth "
+            "checkout assertion in this file names one of these six; a seventh "
             "is covered by none of them.",
         )
 
@@ -1636,6 +1644,8 @@ class TestTheReviewJobsTrustedSurfaceIsPinned(unittest.TestCase):
             "scripts/pr_review/fetch_pr_comments.py",
             # Decides which changes a re-review treats as the author's.
             "scripts/pr_review/interdiff.py",
+            # Builds the sandbox stages' arguments (`review_sandbox`).
+            "scripts/pr_review/sandbox_args.py",
         }
         # THE EXACT SET, both ways. A file MISSING means a change there moves
         # the review's behaviour without moving the hash that identifies it; an
@@ -1942,7 +1952,8 @@ class TestCredentialDuration(unittest.TestCase):
 
     `prepare` and `publish` take the 900s STS minimum. The review job takes
     3600s, the role's ceiling, because its model step may run for 55 minutes; its
-    role grants Bedrock and S3 writes under `pr_review_traces/`. Omitting the
+    role grants Bedrock and S3 writes under `pr_review_traces/`. `review_sandbox`
+    assumes none (TestReviewRoleSeparationIsPinned). Omitting the
     line does not fail anything — it silently defaults the credential to an
     hour — so every value is pinned.
     """
@@ -3017,11 +3028,21 @@ class TestTheFindingsPathIsPinned(unittest.TestCase):
     def test_every_env_var_that_names_it_is_present_and_agrees(self):
         # Presence asserted FIRST. Iterating matches alone made DELETING a
         # binding pass vacuously.
-        for var in ("FINDINGS_FILE",):
-            values = env_values(self.review, var)
-            self.assertTrue(values, f"{var} is no longer set in the review job")
-            for value in values:
-                self.assertEqual(value, self.EXPECTED, f"{var} drifted to {value!r}")
+        # review_sandbox writes and sanitizes the file in its own steps.
+        text = strip_comments(STAGE2.read_text())
+        for job in ("review", "review_sandbox"):
+            block = job_block(text, job)
+            for step in (
+                "Write stage B's result to the findings file",
+                "Sanitize the verdict",
+            ):
+                env = mapping_items(indented_block(named_step(block, step), "env"))
+                self.assertEqual(env.get("FINDINGS_FILE"), self.EXPECTED, (job, step))
+            for var in ("FINDINGS_FILE",):
+                for value in env_values(block, var):
+                    self.assertEqual(
+                        value, self.EXPECTED, f"{job}: {var} drifted to {value!r}"
+                    )
 
     def test_no_model_step_is_granted_the_file(self):
         # Stage B returns its result through `--json-schema`; a trusted step
@@ -3067,10 +3088,20 @@ class TestNoWorkflowSetsAnUnmodelledEnvironmentName(unittest.TestCase):
             "GH_TOKEN",
             "HARNESS",
             "HARNESS_VERSION",
+            # review_sandbox's stage B result: the action's file, and whether
+            # it read one.
+            "HAS_STRUCTURED_OUTPUT",
+            "OUTPUTS_DIR",
             "HEAD_SHA",
             "HEAD_TREE_SHA",
             # Stage A's appended system prompt, read by base-action.
             "INPUT_APPEND_SYSTEM_PROMPT",
+            # review_sandbox's stage texts, read by sandbox_args.py.
+            "A_APPEND_SYSTEM_PROMPT",
+            "A_CLAUDE_ARGS",
+            "B_CLAUDE_ARGS",
+            # The canary share, read by prepare's routing step.
+            "PERCENT",
             "IS_FORK",
             "MAX_CHANGED_FILES",
             "MAX_DIFF_BYTES",
@@ -3365,6 +3396,9 @@ class TestEveryStageTwoJobChecksOutWhatItsRoleAllows(unittest.TestCase):
         ("prepare", None): "${{ github.sha }}",
         ("review", "trusted"): "${{ github.sha }}",
         ("review", "pr"): "${{ needs.prepare.outputs.head_sha }}",
+        # Its PR objects are fetched with git into a worktree-less repository;
+        # see TestTheSandboxReviewIsTheHostedOne.
+        ("review_sandbox", "trusted"): "${{ github.sha }}",
         ("announce", None): "${{ github.sha }}",
         ("publish", None): "${{ github.sha }}",
         ("withdraw", None): "${{ github.sha }}",
@@ -3373,7 +3407,14 @@ class TestEveryStageTwoJobChecksOutWhatItsRoleAllows(unittest.TestCase):
     def test_no_job_checks_out_pull_request_code_it_is_not_allowed_to(self):
         text = STAGE2.read_text()
         seen = {}
-        for job in ("prepare", "announce", "review", "publish", "withdraw"):
+        for job in (
+            "prepare",
+            "announce",
+            "review",
+            "review_sandbox",
+            "publish",
+            "withdraw",
+        ):
             for step in steps_using(job_block(text, job), "actions/checkout"):
                 inputs = mapping_items(with_block(step))
                 key = (job, inputs.get("path"))
@@ -3445,7 +3486,14 @@ class TestEveryStageTwoJobChecksOutWhatItsRoleAllows(unittest.TestCase):
         self.assertEqual(
             {
                 job: mapping_items(indented_block(job_block(text, job), "permissions:"))
-                for job in ("prepare", "announce", "review", "publish", "withdraw")
+                for job in (
+                    "prepare",
+                    "announce",
+                    "review",
+                    "review_sandbox",
+                    "publish",
+                    "withdraw",
+                )
             },
             {
                 "prepare": {
@@ -3456,6 +3504,7 @@ class TestEveryStageTwoJobChecksOutWhatItsRoleAllows(unittest.TestCase):
                 },
                 "announce": {"contents": "read", "pull-requests": "write"},
                 "review": {"contents": "read", "id-token": "write"},
+                "review_sandbox": {"contents": "read", "id-token": "write"},
                 "publish": {
                     "contents": "read",
                     "id-token": "write",
@@ -3671,9 +3720,12 @@ class TestReviewRoleSeparationIsPinned(unittest.TestCase):
     EXPECTED_ROLE = "arn:aws:iam::308535385114:role/gha_workflow_claude_untrusted"
     SHARED_ROLE = "arn:aws:iam::308535385114:role/gha_workflow_claude_code"
 
+    # `review_sandbox` configures none: test_the_sandbox_job_configures_no_aws_role.
+    JOBS = ("review",)
+
     def setUp(self):
         self.text = STAGE2.read_text()
-        self.review = strip_comments(job_block(self.text, "review"))
+        self.jobs = {j: strip_comments(job_block(self.text, j)) for j in self.JOBS}
         # EVERY definition, not `re.search`'s first. The first match is always
         # the workflow-level one, so a job-level `env: REVIEW_ROLE: <other>`
         # inside `review` — which is the binding that would actually apply —
@@ -3686,8 +3738,6 @@ class TestReviewRoleSeparationIsPinned(unittest.TestCase):
             "innermost wins and the tests below read only one.",
         )
         self.review_role = roles[0]
-        envs = env_values(self.review, "environment")
-        self.review_env = envs[0] if len(envs) == 1 else None
 
     def test_review_role_is_the_untrusted_role(self):
         self.assertEqual(
@@ -3699,23 +3749,46 @@ class TestReviewRoleSeparationIsPinned(unittest.TestCase):
         )
 
     def test_review_job_declares_the_untrusted_environment(self):
-        self.assertEqual(
-            self.review_env,
-            self.EXPECTED_ENV,
-            "the review job must declare `environment: claude-untrusted` — that "
-            "declaration is the only thing that mints the OIDC `sub` the "
-            "untrusted role's trust policy accepts",
-        )
+        for job, block in self.jobs.items():
+            with self.subTest(job=job):
+                self.assertEqual(
+                    env_values(block, "environment"),
+                    [self.EXPECTED_ENV],
+                    f"{job} must declare `environment: claude-untrusted` — that "
+                    "declaration is the only thing that mints the OIDC `sub` the "
+                    "untrusted role's trust policy accepts",
+                )
 
     def test_review_job_never_names_the_publisher_environment(self):
         """`environment: bedrock` here would hand the untrusted job the publisher's sub."""
-        self.assertIsNone(
-            re.search(r"^\s*environment:\s*bedrock\s*$", self.review, re.M),
-            "the review job declares the publisher's environment",
-        )
+        for job, block in self.jobs.items():
+            with self.subTest(job=job):
+                self.assertIsNone(
+                    re.search(r"^\s*environment:\s*bedrock\s*$", block, re.M),
+                    f"{job} declares the publisher's environment",
+                )
 
     def test_review_job_never_names_the_shared_role(self):
-        self.assertNotIn(self.SHARED_ROLE, self.review)
+        for job, block in self.jobs.items():
+            with self.subTest(job=job):
+                self.assertNotIn(self.SHARED_ROLE, block)
+
+    def test_the_sandbox_job_configures_no_aws_role(self):
+        """No environment and no AWS credential configured in the job.
+
+        Its OIDC token is only its identity for the dispatcher. The S3 writes
+        that once needed the review role are gone with it.
+        """
+        block = strip_comments(job_block(self.text, "review_sandbox"))
+        self.assertEqual(env_values(block, "environment"), [])
+        self.assertEqual(
+            steps_using(block, "aws-actions/configure-aws-credentials"), []
+        )
+        for name in ("REVIEW_ROLE", "PUBLISHER_ROLE", "secrets."):
+            with self.subTest(name=name):
+                self.assertNotIn(name, block)
+        # No AWS CLI call; `~/.aws` in a prompt's deny list is not one.
+        self.assertIsNone(re.search(r"(?<![~./\w-])aws\s", block))
 
     def test_review_job_assumes_review_role_indirectly(self):
         # THE VALUE, AND THE ACTION'S INPUT. `role-to-assume: ${{
@@ -3730,15 +3803,17 @@ class TestReviewRoleSeparationIsPinned(unittest.TestCase):
         # `REVIEW_ROLE` to be defined exactly once in the whole file, so a
         # step-level `env: REVIEW_ROLE: ${{ env.PUBLISHER_ROLE }}` beneath this
         # very input cannot redirect it.
-        steps = steps_using(self.review, "aws-actions/configure-aws-credentials")
-        self.assertEqual(len(steps), 1, f"review job role assumptions: {len(steps)}")
-        seen = mapping_items(with_block(steps[0])).get("role-to-assume")
-        self.assertEqual(
-            seen,
-            "${{ env.REVIEW_ROLE }}",
-            f"the review job assumes {seen!r}, not the untrusted role; that is "
-            "PutObject on pr_review_verdicts/ for the job running PR code.",
-        )
+        for job, block in self.jobs.items():
+            with self.subTest(job=job):
+                steps = steps_using(block, "aws-actions/configure-aws-credentials")
+                self.assertEqual(len(steps), 1, f"{job} role assumptions: {len(steps)}")
+                seen = mapping_items(with_block(steps[0])).get("role-to-assume")
+                self.assertEqual(
+                    seen,
+                    "${{ env.REVIEW_ROLE }}",
+                    f"{job} assumes {seen!r}, not the untrusted role; that is "
+                    "PutObject on pr_review_verdicts/ for a job handling PR code.",
+                )
 
 
 class TestStage1CollapseGroupIsJobLevel(unittest.TestCase):
@@ -5214,7 +5289,7 @@ class TestTheReviewInputsAreKept(unittest.TestCase):
                 ),
             }
             proc, _ = run_step(
-                STAGE2.read_text(),
+                job_block(STAGE2.read_text(), "review"),
                 self.NAME,
                 td,
                 {
@@ -5333,7 +5408,7 @@ class TestTheReviewInputsAreKept(unittest.TestCase):
                 "git mv old.py moved.py; chmod +x run.sh; git add -A; git commit -qm head"
             )
             proc, out = run_step(
-                STAGE2.read_text(),
+                job_block(STAGE2.read_text(), "review"),
                 "Build the diff and apply the size gate",
                 f"{td}/pr",
                 {
@@ -5459,7 +5534,7 @@ class TestAnnounceHoldsOnlyTheToken(unittest.TestCase):
 
     def test_publish_waits_for_it_and_always_puts_the_review_back(self):
         publish = strip_comments(job_block(STAGE2.read_text(), "publish"))
-        self.assertIn("needs: [prepare, announce, review]", publish)
+        self.assertIn("needs: [prepare, announce, review, review_sandbox]", publish)
         step = publish.split("- name: Put back the previous review", 1)[1]
         self.assertIn("if: always()", step.split("run:", 1)[0])
         self.assertIn("post_review.py --restore-pending", step)
@@ -6365,7 +6440,14 @@ class TestStage2CannotBeTriggeredByALookalikeWorkflow(unittest.TestCase):
         )
         for job in jobs:
             with self.subTest(job=job):
-                refuse_execution_outside_steps(self, text, job)
+                # The one job container and its `shell: bash` default, each
+                # held to its exact block by TestTheSandboxReviewIsTheHostedOne.
+                keys = tuple(
+                    k
+                    for k in FORBIDDEN_JOB_KEYS
+                    if job != "review_sandbox" or k not in ("container", "defaults")
+                )
+                refuse_execution_outside_steps(self, text, job, keys)
 
     def test_the_path_is_re_derived_in_shell_before_anything_else_runs(self):
         step = self._rederive_step()
@@ -6641,7 +6723,7 @@ class TestTheSizeGateShortCircuitsBeforeTheRunner(unittest.TestCase):
 
     def test_both_downstream_jobs_stand_down_when_prepare_says_too_large(self):
         """`publish` too: it is `always()`, so skipping `review` is not enough."""
-        for job in ("review", "publish"):
+        for job in ("review", "review_sandbox", "publish"):
             # `job_if`, not `block.split("runs-on:")[0]`. YAML mappings are
             # unordered, so moving an unchanged `runs-on:` above `if:` emptied
             # that region and red the test — the identical defect already found
@@ -6988,7 +7070,7 @@ printf '%s' '{json.dumps({"items": [], "previous_review_sha": previous})}' > pr-
         calls.write_text("")
         log = f'#!/bin/bash\necho "$(basename "$0") $*" >> {calls}\n'
         return run_step(
-            self.text,
+            job_block(self.text, "review"),
             "Build the interdiff since the last review",
             td,
             {
@@ -7484,7 +7566,7 @@ def stage_a_system_prompt() -> str:
     escapes are \\n, which JSON decodes the same way YAML does."""
     values = re.findall(
         r'(?m)^\s*INPUT_APPEND_SYSTEM_PROMPT:\s*(".*")\s*$',
-        model_step(STAGE2.read_text(), "a"),
+        model_step(job_block(STAGE2.read_text(), "review"), "a"),
     )
     assert len(values) == 1, "premise changed: INPUT_APPEND_SYSTEM_PROMPT"
     return json.loads(values[0])
@@ -7662,6 +7744,667 @@ class TestStageAFanOut(unittest.TestCase):
             f"(you may Glob {trusted_root} to find them)",
             security,
         )
+
+
+def sandbox_paths(text: str) -> str:
+    """`review`'s paths as the sandbox task pod has them: the PR checkout at
+    /workspace/repo, the trusted checkout at /home/sandbox/trusted and each
+    input file at /workspace/inputs/<name>."""
+    text = text.replace("${{ github.workspace }}/pr", "/workspace/repo")
+    text = text.replace("${{ github.workspace }}/trusted", "/home/sandbox/trusted")
+    return re.sub(
+        r"/tmp/(pr-[A-Za-z0-9._*-]+|stage-a-review\.md)", r"/workspace/inputs/\1", text
+    )
+
+
+def own_keys(lines: list[str]) -> list[str]:
+    """The keys of a mapping at its own indent; block-scalar bodies are deeper."""
+    body = [ln for ln in lines if ln.strip() and not ln.lstrip().startswith("#")]
+    own = min(len(ln) - len(ln.lstrip()) for ln in body)
+    return [
+        re.match(r"\s*([\w.-]+):", ln).group(1)
+        for ln in body
+        if len(ln) - len(ln.lstrip()) == own
+    ]
+
+
+def named_step(job: str, name: str) -> str:
+    """The step named `name`, from its `- name:` line up to the next step."""
+    hits = list(re.finditer(rf"(?m)^      - name: {re.escape(name)}[ \t]*\n", job))
+    assert len(hits) == 1, f"{name!r} names {len(hits)} steps"
+    rest = job[hits[0].start() :]
+    nxt = re.search(r"(?m)^      - ", rest[1:])
+    return (rest[: nxt.start() + 1] if nxt else rest).rstrip()
+
+
+def step_if(job: str, name: str) -> str:
+    """The plain `if:` of the step named `name`."""
+    m = re.search(r"(?m)^        if:[ \t]*(.*)$", named_step(job, name))
+    assert m, f"{name!r} has no if"
+    return m.group(1).strip()
+
+
+def literal_block(text: str, key: str) -> str:
+    """The one `key: |` block in `text`, dedented, blank lines intact."""
+    lines = text.splitlines()
+    starts = [
+        n
+        for n, ln in enumerate(lines)
+        if re.match(rf"^\s*{re.escape(key)}:\s*\|\s*$", ln)
+    ]
+    assert len(starts) == 1, f"premise changed: {len(starts)} `{key}: |` blocks"
+    indent = len(lines[starts[0]]) - len(lines[starts[0]].lstrip())
+    body = []
+    for ln in lines[starts[0] + 1 :]:
+        if ln.strip() and len(ln) - len(ln.lstrip()) <= indent:
+            break
+        body.append(ln)
+    return textwrap.dedent("\n".join(body)).strip("\n")
+
+
+def gha_value(expr: str, ctx: dict):
+    """A GitHub expression of `a == 'x'`, `a != 'x'`, quoted literals, bare
+    context names, `&&`, `||` and parentheses, with GitHub's value semantics:
+    `&&` and `||` return an operand, and only '' / false / null are falsy.
+    Anything else asserts."""
+    tokens = _lex_expr(expr)
+    pos = 0
+
+    def peek():
+        return tokens[pos] if pos < len(tokens) else None
+
+    def take():
+        nonlocal pos
+        pos += 1
+        return tokens[pos - 1]
+
+    def primary():
+        tok = take()
+        if tok == "(":
+            v = alternative()
+            assert take() == ")", expr
+            return v
+        if tok.startswith("'"):
+            return tok[1:-1].replace("''", "'")
+        assert re.fullmatch(r"[A-Za-z_][\w.-]*", tok), f"unmodelled token {tok!r}"
+        return ctx[tok]
+
+    def comparison():
+        left = primary()
+        if peek() in ("==", "!="):
+            op, right = take(), primary()
+            return (left == right) == (op == "==")
+        return left
+
+    def conjunction():
+        v = comparison()
+        while peek() == "&&":
+            take()
+            right = comparison()
+            v = right if v not in ("", False, None) else v
+        return v
+
+    def alternative():
+        v = conjunction()
+        while peek() == "||":
+            take()
+            right = conjunction()
+            v = v if v not in ("", False, None) else right
+        return v
+
+    value = alternative()
+    assert pos == len(tokens), f"unread tokens in {expr!r}"
+    return value
+
+
+def atom_value(atom: str, ctx: dict) -> bool:
+    """One `parse_bool_expr` atom: `name op 'literal'`."""
+    m = re.fullmatch(r"([\w.]+) (==|!=) '([^']*)'", atom)
+    assert m, f"unmodelled atom {atom!r}"
+    return (ctx.get(m.group(1), "") == m.group(3)) == (m.group(2) == "==")
+
+
+def eval_atoms(node, ctx: dict) -> bool:
+    if node[0] == "atom":
+        return atom_value(node[1], ctx)
+    if node[0] == "not":
+        return not eval_atoms(node[1], ctx)
+    left, right = eval_atoms(node[1], ctx), eval_atoms(node[2], ctx)
+    return (left and right) if node[0] == "and" else (left or right)
+
+
+class TestTheSandboxReviewIsTheHostedOne(unittest.TestCase):
+    """`review_sandbox` runs `review`'s two stages in the OSDC agent sandbox for
+    the PRs the canary routes to it. Its stage texts are `review`'s with the task
+    pod's paths, so a review differs only in where it ran. Exactly one of the two
+    runs for a PR, and `publish` reads its verdict and result and names it."""
+
+    ACTION = "pytorch/ci-infra/osdc/modules/agent-sandbox/action"
+    # `review`'s flags the dispatcher refuses: the manifest sets the model, the
+    # harness passes `--setting-sources user` (so the PR's .mcp.json is not
+    # read), and `--strict-mcp-config` only with an MCP config of its own.
+    DROPPED = (
+        "--model ${{ env.REVIEW_MODEL }}",
+        "--setting-sources user",
+        "--strict-mcp-config",
+    )
+    # DENIED_FLAGS["claude-code"] in pytorch/ci-infra
+    # osdc/modules/agent-sandbox/dispatcher/harness.py at 97e9ea77: the
+    # dispatcher refuses a stage carrying any of them with HTTP 403.
+    DISPATCHER_DENIED = frozenset(
+        {
+            "--dangerously-skip-permissions",
+            "--allow-dangerously-skip-permissions",
+            "--settings",
+            "--setting-sources",
+            "--mcp-config",
+            "--strict-mcp-config",
+            "--plugin-dir",
+            "--plugin-url",
+            "--remote-control",
+            "--agents",
+            "--agent",
+            "--model",
+            "--fallback-model",
+            "-p",
+            "--print",
+            "--output-format",
+            "--input-format",
+            "--system-prompt",
+        }
+    )
+    # Each hosted stage's env, all of which the sandbox harness covers: the
+    # sub-agent variables it sets, the system prompt it takes as a flag, and
+    # what base-action alone needs (Node, the bubblewrap-less scrub).
+    HOSTED_ENV = {
+        "a": {
+            "CLAUDE_CODE_SUBAGENT_MODEL",
+            "CLAUDE_CODE_SUBAGENT_MODEL_FORCE",
+            "CLAUDE_CODE_DISABLE_BACKGROUND_TASKS",
+            "CLAUDE_CODE_SUBPROCESS_ENV_SCRUB",
+            "NODE_VERSION",
+            "INPUT_APPEND_SYSTEM_PROMPT",
+        },
+        "claude": {"CLAUDE_CODE_SUBPROCESS_ENV_SCRUB", "NODE_VERSION"},
+    }
+    INPUT_FILES = {
+        "a": [
+            "/tmp/pr-diff.txt",
+            "/tmp/pr-files.txt",
+            "/tmp/pr-comments.json",
+            "/tmp/pr-interdiff.txt",
+        ],
+        "claude": ["/tmp/stage-a-review.md", "/tmp/pr-diff.txt", "/tmp/pr-files.txt"],
+    }
+    EXPECTED_STEPS = [
+        "Tools the steps use",
+        "Trusted checkout (scripts)",
+        "Build the diff and apply the size gate",
+        "Build the interdiff since the last review",
+        "Write the PR conversation",
+        "Build the stages' harness arguments",
+        '"Stage A: pr-review (sandbox)"',
+        '"Stage A: keep its execution file"',
+        '"Stage A: extract the review"',
+        '"Stage B: turn the review into the findings file (sandbox)"',
+        "Write stage B's result to the findings file",
+        "Sanitize the verdict",
+        "Extract usage metrics",
+        "Upload the sanitized verdict",
+    ]
+
+    def setUp(self):
+        self.text = STAGE2.read_text()
+        # Texts are read from the RAW jobs: `strip_comments` drops a block
+        # scalar's `#…` line, such as stage B's `#${{ … }}`, which is content.
+        self.hosted = job_block(self.text, "review")
+        self.review = strip_comments(self.hosted)
+        self.raw = job_block(self.text, "review_sandbox")
+        self.job = strip_comments(self.raw)
+        self.sargs = model_step(self.raw, "sargs")
+
+    def hosted_args(self, sid: str) -> str:
+        args = literal_block(model_step(self.hosted, sid), "claude_args").splitlines()
+        for flag in self.DROPPED:
+            self.assertIn(
+                flag, args, f"stage {sid} no longer passes {flag}; revisit DROPPED"
+            )
+            args.remove(flag)
+        return "\n".join(args)
+
+    def system_prompt(self, step: str, key: str) -> str:
+        values = re.findall(rf'(?m)^\s*{key}:\s*(".*")\s*$', step)
+        self.assertEqual(len(values), 1, f"premise changed: {key}")
+        return json.loads(values[0])
+
+    def sandbox_texts(self) -> dict:
+        return {
+            "A system prompt": self.system_prompt(self.sargs, "A_APPEND_SYSTEM_PROMPT"),
+            "A args": literal_block(self.sargs, "A_CLAUDE_ARGS"),
+            "B args": literal_block(self.sargs, "B_CLAUDE_ARGS"),
+            "A task": literal_block(model_step(self.raw, "a"), "task"),
+            "B task": literal_block(model_step(self.raw, "claude"), "task"),
+        }
+
+    def test_the_steps_are_pinned(self):
+        self.assertEqual(
+            re.findall(r"(?m)^      - name: (.+)$", self.job), self.EXPECTED_STEPS
+        )
+
+    def test_each_stage_text_is_the_hosted_one_with_the_pods_paths(self):
+        sandbox = self.sandbox_texts()
+        hosted = {
+            "A system prompt": stage_a_system_prompt(),
+            "A args": self.hosted_args("a"),
+            "B args": self.hosted_args("claude"),
+            "A task": literal_block(model_step(self.hosted, "a"), "prompt"),
+            "B task": literal_block(model_step(self.hosted, "claude"), "prompt"),
+        }
+        for what, text in hosted.items():
+            with self.subTest(what=what):
+                self.assertEqual(sandbox[what], sandbox_paths(text))
+
+    def test_no_runner_path_or_runner_expression_reaches_the_pod(self):
+        allowed = {"${{ needs.prepare.outputs.pr_number }}", "${{ github.repository }}"}
+        for what, text in self.sandbox_texts().items():
+            with self.subTest(what=what):
+                for bad in (
+                    "github.workspace",
+                    "runner.temp",
+                    "/tmp/",
+                    "env.REVIEW_MODEL",
+                ):
+                    self.assertNotIn(bad, text)
+                exprs = set(re.findall(r"\$\{\{.*?\}\}", text))
+                # The harness arguments are an env value; only the tasks are `with:` inputs.
+                self.assertLessEqual(exprs, allowed if "task" in what else set())
+
+    def test_the_hosted_stages_set_nothing_the_sandbox_does_not_cover(self):
+        for sid, keys in self.HOSTED_ENV.items():
+            step = model_step(self.review, sid)
+            with self.subTest(stage=sid):
+                self.assertEqual(set(own_keys(indented_block(step, "env"))), keys)
+                self.assertEqual(
+                    sorted(own_keys(with_block(step))),
+                    ["claude_args", "prompt", "use_bedrock"],
+                )
+        step = model_step(self.review, "a")
+        self.assertEqual(env_values(step, "CLAUDE_CODE_SUBAGENT_MODEL_FORCE"), ["1"])
+        self.assertEqual(
+            env_values(step, "CLAUDE_CODE_DISABLE_BACKGROUND_TASKS"), ["1"]
+        )
+
+    def test_the_real_arguments_split_back_and_fit_the_dispatchers_limits(self):
+        import sandbox_args
+
+        texts = self.sandbox_texts()
+        env = {
+            "A_APPEND_SYSTEM_PROMPT": texts["A system prompt"],
+            "A_CLAUDE_ARGS": texts["A args"] + "\n",
+            "B_CLAUDE_ARGS": texts["B args"] + "\n",
+        }
+        with tempfile.TemporaryDirectory() as td:
+            env["GITHUB_OUTPUT"] = f"{td}/out"
+            Path(env["GITHUB_OUTPUT"]).write_text("")
+            with contextlib.redirect_stdout(io.StringIO()):
+                self.assertEqual(sandbox_args.main(env), 0)
+            written = Path(env["GITHUB_OUTPUT"]).read_text()
+        for stage, prompt in (("a", texts["A system prompt"]), ("b", "")):
+            with self.subTest(stage=stage):
+                m = re.search(rf"(?ms)^{stage}<<(EOF_\w+)\n(.*?)\n\1$", written)
+                self.assertIsNotNone(m)
+                args = shlex.split(re.sub(r"\\\r?\n", "", m.group(2)))
+                key = stage.upper()
+                self.assertEqual(
+                    args, sandbox_args.stage_args(env[f"{key}_CLAUDE_ARGS"], prompt)
+                )
+                # check_args' count and size limits and its denied flags, not its
+                # path checks.
+                self.assertLessEqual(len(args), 64)
+                self.assertLessEqual(sum(len(a.encode()) for a in args), 16 * 1024)
+                denied = [
+                    a for a in args if a.partition("=")[0] in self.DISPATCHER_DENIED
+                ]
+                self.assertEqual(denied, [])
+
+    def test_stage_a_extraction_fails_clearly_without_its_transcript(self):
+        """The action only warns when the dispatcher drops an output past the
+        manifest's cap, so stage A can succeed with no execution.json."""
+        run = model_step(self.job, "arev")
+        self.assertRegex(
+            run,
+            r"if \[ ! -f /tmp/stage-a-execution\.json \]; then\n"
+            r'\s*echo "::error::stage A returned no execution\.json[^"]*"\n'
+            r"\s*exit 1\n\s*fi\n\s*jq ",
+        )
+
+    def test_the_job_runs_nothing_but_its_steps_and_the_runner_container(self):
+        self.assertEqual(
+            [ln.strip() for ln in indented_block(self.job, "container")],
+            [
+                "image: ghcr.io/actions/actions-runner:2.339.1@sha256:"
+                "c42d2486c3e48af611257202bf1616cceaa916d5b56d5a1c84a5a138d206e84f"
+            ],
+        )
+        # The steps use bash; a container job's default is sh.
+        self.assertEqual(
+            [ln.strip() for ln in indented_block(self.job, "defaults")],
+            ["run:", "shell: bash"],
+        )
+        self.assertNotRegex(self.job, r"(?m)^\s+shell:(?! bash$)")
+        keys = own_keys(self.job.splitlines()[1:])
+        self.assertEqual(
+            sorted(keys),
+            sorted(
+                [
+                    "needs",
+                    "if",
+                    "runs-on",
+                    "container",
+                    "defaults",
+                    "timeout-minutes",
+                    "concurrency",
+                    "permissions",
+                    "steps",
+                ]
+            ),
+        )
+
+    def test_the_stages_are_the_pinned_action_with_this_reviews_inputs(self):
+        steps = steps_using(self.job, self.ACTION)
+        self.assertEqual(len(steps), 2)
+        shas = {step_uses(s).split("@", 1)[1] for s in steps}
+        self.assertEqual(len(shas), 1, "both stages run one pin of the action")
+        self.assertRegex(shas.pop(), r"^[0-9a-f]{40}$")
+        for sid, output in (("a", "a"), ("claude", "b")):
+            step = model_step(self.job, sid)
+            with self.subTest(stage=sid):
+                self.assertTrue(step_uses(step).startswith(self.ACTION + "@"))
+                inputs = with_block(step)
+                self.assertEqual(
+                    sorted(own_keys(inputs)),
+                    ["harness-args", "input-files", "manifest", "ref", "repo", "task"],
+                )
+                own = len(inputs[0]) - len(inputs[0].lstrip())
+                scalars = mapping_items(
+                    [
+                        ln
+                        for ln in inputs
+                        if len(ln) - len(ln.lstrip()) == own
+                        and not re.match(r"\s*(task|input-files):", ln)
+                    ]
+                )
+                self.assertEqual(
+                    scalars,
+                    {
+                        "manifest": "pytorch-pr-review",
+                        "repo": "${{ github.repository }}",
+                        "ref": "${{ needs.prepare.outputs.head_sha }}",
+                        "harness-args": f"${{{{ steps.sargs.outputs.{output} }}}}",
+                    },
+                )
+                self.assertEqual(
+                    literal_block(step, "input-files").splitlines(),
+                    self.INPUT_FILES[sid],
+                )
+
+    def test_the_job_holds_no_model_credential(self):
+        """The job configures no model credential: no secret, no AWS step (see
+        TestReviewRoleSeparationIsPinned.test_the_sandbox_job_configures_no_aws_role)."""
+        self.assertNotIn("secrets.", self.job)
+        self.assertNotIn("use_bedrock", self.job)
+        self.assertNotIn("anthropics/", self.job)
+        self.assertEqual(len(steps_using(self.job, "actions/checkout")), 1)
+        self.assertEqual(
+            steps_using(self.job, "aws-actions/configure-aws-credentials"), []
+        )
+
+    def test_the_verdict_leaves_the_job_as_it_leaves_review(self):
+        """The upload step is `review`'s, and the findings file holds the same
+        JSON, so `publish` reads either job's artifact alike."""
+        name = "Upload the sanitized verdict"
+        self.assertEqual(named_step(self.job, name), named_step(self.review, name))
+        self.assertEqual(step_if(self.job, name), "always()")
+        write = "Write stage B's result to the findings file"
+        self.assertEqual(step_if(self.job, write), step_if(self.review, write))
+
+    def test_the_findings_file_is_copied_not_passed_through_the_environment(self):
+        """Stage B's JSON reaches the findings file as the action's file: an
+        environment variable over 128 KiB fails the step (E2BIG)."""
+        step = named_step(self.job, "Write stage B's result to the findings file")
+        self.assertEqual(
+            mapping_items(indented_block(step, "env")),
+            {
+                "FINDINGS_FILE": TestTheFindingsPathIsPinned.EXPECTED,
+                "OUTPUTS_DIR": "${{ steps.claude.outputs.outputs-dir }}",
+                "HAS_STRUCTURED_OUTPUT": (
+                    "${{ steps.claude.outputs.structured_output != '' }}"
+                ),
+            },
+        )
+        big = json.dumps({"verdict": "x", "summary": "s" * 200_000})
+        for has, written in (("true", big), ("false", big), ("false", None)):
+            with (
+                self.subTest(has=has, written=written is not None),
+                tempfile.TemporaryDirectory() as td,
+            ):
+                outputs = Path(td) / "outputs"
+                outputs.mkdir()
+                if written is not None:
+                    (outputs / "structured_output.json").write_text(written)
+                findings = Path(td) / "findings.json"
+                proc, _ = run_step(
+                    self.raw,
+                    "Write stage B's result to the findings file",
+                    td,
+                    {
+                        "FINDINGS_FILE": str(findings),
+                        "OUTPUTS_DIR": str(outputs),
+                        "HAS_STRUCTURED_OUTPUT": has,
+                    },
+                    {},
+                )
+                self.assertEqual(proc.returncode, 0, proc.stderr)
+                if has == "true":
+                    self.assertEqual(findings.read_text(), big)
+                else:
+                    # The action left `structured_output` unset: no JSON, or
+                    # JSON it refused. Either way there is nothing to read.
+                    self.assertFalse(findings.exists())
+                    self.assertIn("no structured output", proc.stdout)
+
+    def test_the_diff_step_builds_the_inputs_and_checks_out_nothing(self):
+        with tempfile.TemporaryDirectory() as td:
+            sealed = {
+                "HOME": td,
+                "GIT_CONFIG_NOSYSTEM": "1",
+                "GIT_CONFIG_GLOBAL": os.devnull,
+            }
+
+            def sh(script):
+                return subprocess.run(
+                    ["bash", "-ec", script],
+                    cwd=td,
+                    env={"PATH": "/usr/bin:/bin", **sealed},
+                    check=True,
+                    capture_output=True,
+                    text=True,
+                ).stdout.strip()
+
+            base = sh(
+                "git init -q src; cd src; git config user.email t@t; git config user.name t\n"
+                "git config uploadpack.allowAnySHA1InWant true\n"
+                "seq 20 > a.py; git add -A; git commit -qm base; git rev-parse HEAD"
+            )
+            head = sh(
+                "cd src; echo 21 >> a.py; echo new > 'b c.py'; git add -A; git commit -qm head\n"
+                "git rev-parse HEAD"
+            )
+            work = Path(td) / "work"
+            work.mkdir()
+            proc, out = run_step(
+                self.raw,
+                "Build the diff and apply the size gate",
+                str(work),
+                {
+                    "HEAD_SHA": head,
+                    "MERGE_BASE_SHA": base,
+                    "REPO": "o/r",
+                    "MAX_CHANGED_FILES": "100",
+                    "MAX_DIFF_BYTES": "9999",
+                    **sealed,
+                },
+                {},
+                rewrite=lambda body: body.replace("/tmp/", f"{td}/").replace(
+                    '"https://github.com/${REPO}"', f'"file://{td}/src"'
+                ),
+            )
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            outputs = sole_outputs(self, out.read_text())
+            self.assertEqual(outputs["too_large"], "false")
+            self.assertEqual(
+                outputs["head_tree_sha"], sh("git -C src rev-parse 'HEAD^{tree}'")
+            )
+            self.assertEqual(Path(f"{td}/pr-files.txt").read_text(), "a.py\nb c.py\n")
+            self.assertEqual(
+                Path(f"{td}/pr-diff.txt").read_text(),
+                sh(f"git -C src diff {base} {head}") + "\n",
+            )
+            self.assertEqual(
+                os.listdir(work / "pr"), [".git"], "the PR is objects only"
+            )
+
+    def route(self, percent, pr="12345"):
+        with tempfile.TemporaryDirectory() as td:
+            # Unset, the variable's expression is ''.
+            env = {"PR_NUMBER": pr, "PERCENT": "" if percent is None else percent}
+            proc, out = run_step(
+                strip_comments(job_block(self.text, "prepare")),
+                "Choose the review's runner",
+                td,
+                env,
+                {},
+            )
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            return sole_outputs(self, out.read_text())[
+                "route"
+            ], proc.stdout + proc.stderr
+
+    @staticmethod
+    def bucket(pr: str) -> int:
+        return (
+            int(hashlib.sha256(f"pr-review-sandbox:{pr}".encode()).hexdigest()[:8], 16)
+            % 100
+        )
+
+    def test_the_route_reads_only_a_whole_percentage(self):
+        prs = [str(n) for n in range(100000, 100040)]
+        for percent, expect in ((None, "hosted"), ("0", "hosted"), ("100", "sandbox")):
+            for pr in prs[:5]:
+                with self.subTest(percent=percent, pr=pr):
+                    route, log = self.route(percent, pr)
+                    self.assertEqual(route, expect)
+                    self.assertNotIn("::warning::", log)
+        for bad in ("abc", "-5", "101", "1000", "0x10", "5%", " 5"):
+            with self.subTest(percent=bad):
+                route, log = self.route(bad, prs[0])
+                self.assertEqual(route, "hosted")
+                self.assertIn("::warning::", log)
+        # A leading zero is decimal, not octal (bash would refuse `08`).
+        self.assertTrue(
+            any(self.bucket(p) < 8 for p in prs),
+            "premise: a PR in the sample routes at 8%",
+        )
+        for p in prs:
+            with self.subTest(percent="08", pr=p):
+                self.assertEqual(
+                    self.route("08", p)[0],
+                    "sandbox" if self.bucket(p) < 8 else "hosted",
+                )
+
+    def test_the_route_is_a_stable_hash_bucket(self):
+        for p in [str(n) for n in range(1, 30)] + ["170000", "171234"]:
+            with self.subTest(pr=p):
+                self.assertEqual(
+                    self.route("37", p)[0],
+                    "sandbox" if self.bucket(p) < 37 else "hosted",
+                )
+        prs = [str(n) for n in range(150000, 160000)]
+        at10 = {p for p in prs if self.bucket(p) < 10}
+        at20 = {p for p in prs if self.bucket(p) < 20}
+        self.assertLess(abs(len(at10) / len(prs) - 0.10), 0.01)
+        self.assertLessEqual(
+            at10, at20, "raising the percentage keeps every routed PR routed"
+        )
+
+    def test_exactly_one_review_job_runs_per_pr(self):
+        """The route alone picks the job: no fallback, so within a run only one
+        of the two writes the verdict artifact."""
+        review = job_block(self.text, "review")
+        self.assertRegex(review, r"(?m)^    needs: prepare$")
+        parsed = {
+            "review": parse_bool_expr(job_if(review)),
+            "review_sandbox": parse_bool_expr(job_if(self.raw)),
+        }
+        for route, fresh, too_large in itertools.product(
+            ("hosted", "sandbox", ""), ("true", "false"), ("true", "false")
+        ):
+            ctx = {
+                "needs.prepare.outputs.fresh": fresh,
+                "needs.prepare.outputs.too_large": too_large,
+                "needs.prepare.outputs.route": route,
+            }
+            with self.subTest(route=route, fresh=fresh, too_large=too_large):
+                reviewed = fresh == "true" and too_large == "false"
+                self.assertEqual(
+                    eval_atoms(parsed["review"], ctx), reviewed and route != "sandbox"
+                )
+                self.assertEqual(
+                    eval_atoms(parsed["review_sandbox"], ctx),
+                    reviewed and route == "sandbox",
+                )
+
+    def test_both_jobs_share_the_hosted_concurrency_and_artifact(self):
+        conc = [ln.strip() for ln in indented_block(self.review, "concurrency")]
+        self.assertEqual(
+            conc,
+            [
+                "group: hardened-pr-review-run-${{ github.repository }}-${{ needs.prepare.outputs.pr_number }}",
+                "cancel-in-progress: true",
+            ],
+        )
+        self.assertEqual(
+            [ln.strip() for ln in indented_block(self.job, "concurrency")], conc
+        )
+        self.assertNotIn("overwrite:", self.review)
+
+    def test_publish_names_the_runner_that_produced_the_verdict(self):
+        publish = job_block(self.text, "publish")
+
+        def expr(name):
+            (value,) = env_values(publish, name)
+            m = re.fullmatch(r"\$\{\{(.*)\}\}", value.strip())
+            self.assertIsNotNone(m, f"{name} is not one expression")
+            return m.group(1)
+
+        rows = [
+            ("hosted", "success", "skipped", "success", "gha-interim"),
+            ("hosted", "failure", "skipped", "failure", "gha-interim"),
+            ("hosted", "cancelled", "skipped", "cancelled", "gha-interim"),
+            ("", "success", "skipped", "success", "gha-interim"),
+            ("sandbox", "skipped", "success", "success", "sandbox"),
+            ("sandbox", "skipped", "failure", "failure", "sandbox"),
+            ("sandbox", "skipped", "cancelled", "cancelled", "sandbox"),
+        ]
+        for route, review, sandbox, result, harness in rows:
+            ctx = {
+                "needs.prepare.outputs.route": route,
+                "needs.review.result": review,
+                "needs.review_sandbox.result": sandbox,
+            }
+            with self.subTest(route=route, review=review, review_sandbox=sandbox):
+                self.assertEqual(gha_value(expr("REVIEW_RESULT"), ctx), result)
+                self.assertEqual(gha_value(expr("HARNESS"), ctx), harness)
 
 
 if __name__ == "__main__":

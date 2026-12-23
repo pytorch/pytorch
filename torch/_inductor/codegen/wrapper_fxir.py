@@ -1305,14 +1305,13 @@ class FxConverter:
 
         def add_constants_to_call_args(
             call_args: Sequence[Any], cfg: Config
-        ) -> tuple[Any, ...]:
+        ) -> dict[str, Any]:
             """
-            Add constant kwargs to the launcher's arg list.
+            Name the launcher's args and add the constant kwargs.
             """
             # Name the args after the launcher's signature, which leaves out
             # constexprs on newer Triton versions.
             # Exclude constants and config kwargs, as those are tracked separately.
-            new_call_args = []
             constants = triton_meta["constants"]
             call_kwargs = {
                 key: val
@@ -1321,16 +1320,14 @@ class FxConverter:
                 if key not in constants and key not in cfg.kwargs
             }
 
-            # Add constants stored as Triton metadata, in signature order.
+            # Add constants stored as Triton metadata.
             call_kwargs |= constants
-            new_call_args = [
-                call_kwargs[key]
-                for key in signature
+            return {
+                key: val
+                for key, val in call_kwargs.items()
                 # pyrefly: ignore [missing-attribute]
                 if key not in cfg.kwargs
-            ]
-
-            return tuple(new_call_args)
+            }
 
         kernel_config = tuner.compile_results[0].config
         extra_options = getattr(kernel_config, "extra_options", None)
@@ -1338,8 +1335,8 @@ class FxConverter:
         # Inductor's extra launcher args at the end, so read it before the
         # constants are added back.
         call_args, grid = tuner._interpret_args_grid(call_args, kernel_config)
-        call_args = add_constants_to_call_args(call_args, kernel_config)
-        call_kwargs = dict(zip(signature, call_args))
+        named_args = add_constants_to_call_args(call_args, kernel_config)
+        call_kwargs = {key: named_args[key] for key in signature if key in named_args}
         # pyrefly: ignore [missing-attribute]
         if any(kwarg in kernel_config.kwargs for kwarg in call_kwargs):
             raise AssertionError(f"kwargs overlap config: {call_kwargs}")
@@ -1349,9 +1346,9 @@ class FxConverter:
         # Replace sympy.floor with FloorDiv, to make the expression traceable.
         grid = [replace_floor_div(x) if isinstance(x, sympy.Expr) else x for x in grid]
         wrapper_grid = [tuple(self._generate_sym_nodes(grid))]
-        call_kwargs = {
-            name: self._generate_sym_node(val) for name, val in call_kwargs.items()
-        }
+        call_kwargs = pytree.tree_map_only(
+            sympy.Expr, self._generate_sym_node, call_kwargs
+        )
         backend_options = triton_meta.get("backend_options", {})
         if backend_options:
             # FXIR executes Triton kernels through the HOP, not the already
