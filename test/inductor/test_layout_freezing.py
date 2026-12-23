@@ -189,6 +189,7 @@ class TestLayoutFreezing(TestCase):
                 self.assertIsInstance(buf.get_layout(), ir.FixedLayout)
 
 
+@instantiate_parametrized_tests
 @unittest.skipIf(not torch.cuda.is_available(), "requires CUDA")
 class TestLayoutFreezingCUDA(TestCase):
     hw_classification = HardwareClassification.CUDA
@@ -244,6 +245,41 @@ class TestLayoutFreezingCUDA(TestCase):
             actual = torch.compile(fn)(x)
         # bf16 outputs of magnitude ~100 (ulp 0.5); compiled and eager round differently
         self.assertEqual(actual, fn(x), atol=2.0, rtol=2e-2)
+
+    @unittest.skipIf(not SM90OrLater, "requires TMA")
+    @parametrize("op", ["mm", "grouped_mm"])
+    def test_directly_selected_template_freezes_transposed_operand(self, op):
+        # x.t() * 2 starts out row-major but its fill order is column-major. The
+        # template bakes in the row-major orientation, so selecting it without a
+        # MultiTemplateBuffer has to freeze the operand to match.
+        M, K, N = 1024, 1024, 1024
+        x = torch.randn(K, M, device="cuda", dtype=torch.bfloat16)
+        if op == "mm":
+            w = torch.randn(K, N, device="cuda", dtype=torch.bfloat16)
+            name_regex = ".*tma.*"
+
+            def fn(x, w):
+                return (x.t() * 2) @ w
+
+        else:
+            w = torch.randn(4, K, N, device="cuda", dtype=torch.bfloat16)
+            offs = torch.tensor([256, 512, 768, 1024], device="cuda", dtype=torch.int32)
+            name_regex = None
+
+            def fn(x, w):
+                return torch._grouped_mm(x.t() * 2, w, offs=offs)
+
+        with inductor_config.patch(
+            {
+                "max_autotune": True,
+                "max_autotune_gemm_backends": "ATEN,TRITON",
+                "benchmark_template_fusion": op != "mm",
+                "triton.enable_persistent_tma_matmul": op == "mm",
+                "test_configs.autotune_choice_name_regex": name_regex,
+            }
+        ):
+            actual = torch.compile(fn)(x, w)
+        self.assertEqual(actual, fn(x, w), atol=2.0, rtol=2e-2)
 
     def test_custom_op_autotune_input_gen_fn_flexible_input(self):
         from torch._inductor.kernel.custom_op import (
@@ -332,11 +368,15 @@ class TestLayoutFreezingDevice(TestCase):
 
     @onlyAccelerator
     @torch._dynamo.config.patch(capture_scalar_outputs=True)
-    def test_unbacked_select_of_padded_buffer(self, device):
-        # select with an unbacked index persists the input's strides/offset
-        # into DynamicSelectStorageOffset; the layout must be frozen first.
+    @parametrize("known_nonnegative", [False, True])
+    def test_unbacked_select_of_padded_buffer(self, device, known_nonnegative):
+        # select with an unbacked index persists the input's strides/offset into
+        # DynamicSelectStorageOffset, or into the as_strided view if the index is
+        # known to be nonnegative; the layout must be frozen first.
         def fn(x, idx_t):
             idx = idx_t.item()
+            if known_nonnegative:
+                torch._check(idx >= 0)
             y = torch.sin(x)
             return y.select(0, idx) + 1
 

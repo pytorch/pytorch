@@ -6930,8 +6930,7 @@ not ___dict_contains('cccccccc', G['sys'].modules)""",
         self.assertEqual(fn(x), opt_fn(x))
 
     def test_delete_deref_read_after_delete(self):
-        # Reading a cell after `del` raises NameError in eager; Dynamo must match
-        # (reads of a deleted cell graph break and fall back to eager).
+        # Reading a deleted cell through a closure raises NameError, as in eager.
         def fn(x):
             y = x + 1
 
@@ -6939,14 +6938,34 @@ not ___dict_contains('cccccccc', G['sys'].modules)""",
                 return y
 
             del y
-            return g()
+            out = []
+            for read in (lambda: y, g):
+                try:
+                    read()
+                except NameError as e:
+                    out.append((type(e).__name__, str(e)))
+            return x + 1, out
 
-        opt_fn = torch.compile(fn, backend="eager")
+        opt_fn = torch.compile(fn, backend="eager", fullgraph=True)
         x = torch.randn(4)
-        with self.assertRaises(NameError):
-            fn(x)
-        with self.assertRaises(NameError):
-            opt_fn(x)
+        self.assertEqual(fn(x), opt_fn(x))
+
+    def test_delete_deref_read_in_owning_frame(self):
+        def fn(x):
+            y = x + 1
+
+            def g():
+                return y
+
+            del y
+            try:
+                return y
+            except UnboundLocalError as e:
+                return x - 1, str(e)
+
+        opt_fn = torch.compile(fn, backend="eager", fullgraph=True)
+        x = torch.randn(4)
+        self.assertEqual(fn(x), opt_fn(x))
 
     def test_delete_deref_symint(self):
         def fn(x):
@@ -7259,6 +7278,25 @@ not ___dict_contains('cccccccc', G['sys'].modules)""",
         res = opt_fn(x)
         self.assertTrue(same(ref, res))
 
+    @torch._dynamo.config.patch(use_lazy_graph_module=True)
+    def test_captured_graph_not_compiled_until_run(self):
+        generated = []
+
+        def backend(gm, example_inputs):
+            generated.append(exec_with_source.call_count)
+            return gm
+
+        x = torch.randn(4)
+        with mock.patch.object(
+            torch.fx.graph_module,
+            "_exec_with_source",
+            side_effect=torch.fx.graph_module._exec_with_source,
+        ) as exec_with_source:
+            result = torch.compile(lambda x: x.sin() + 1, backend=backend)(x)
+        self.assertEqual(generated, [0])
+        self.assertGreater(exec_with_source.call_count, 0)
+        self.assertEqual(result, x.sin() + 1)
+
     def test_typing_typevar(self):
         def fn(x):
             def sumt(y: torch.Tensor) -> torch.Tensor:
@@ -7299,6 +7337,29 @@ not ___dict_contains('cccccccc', G['sys'].modules)""",
         self.assertTrue(B.__covariant__)
         self.assertEqual(C.__constraints__, (int, str))
         self.assertIs(alias.__parameters__[0], T)
+
+    def test_typing_subscript_error_is_catchable(self):
+        def fn(x):
+            out = []
+            cases = ((typing.List, (int, str)), (typing.Union[int, T], (int, str)))
+            for alias, args in cases:
+                try:
+                    alias[args]
+                except TypeError as e:
+                    out.append(str(e))
+            return x + 1, out
+
+        x = torch.ones(3)
+        self.assertEqual(torch.compile(fn, backend="eager", fullgraph=True)(x), fn(x))
+
+    def test_typing_union_keeps_operand_order(self):
+        def fn(x):
+            alias = typing.List[int]
+            unions = (int | T, T | int, None | alias, alias | None)
+            return x + 1, [[str(arg) for arg in u.__args__] for u in unions]
+
+        x = torch.ones(3)
+        self.assertEqual(torch.compile(fn, backend="eager", fullgraph=True)(x), fn(x))
 
     def test_typing_union_and_optional(self):
         def fn(x):
@@ -11071,6 +11132,28 @@ not ___dict_contains('cccccccc', G['sys'].modules)""",
             torch._dynamo.reset()
             opt_fn = torch.compile(fn, backend="eager", fullgraph=True)
             self.assertEqual(opt_fn(x, o), fn(x, o), msg=fn.__name__)
+
+    def test_issubclass_abcmeta_propagates_subclasses_error(self):
+        # ABCMeta.__subclasscheck__ propagates any exception raised by a
+        # user __subclasses__, not just TypeError.
+        class CustomError(Exception):
+            pass
+
+        def raise_exc():
+            raise CustomError("from __subclasses__")
+
+        class S(metaclass=abc.ABCMeta):
+            __subclasses__ = raise_exc
+
+        def fn(x):
+            try:
+                issubclass(int, S)
+            except CustomError as e:
+                return x + 1, str(e)
+            return x - 1, None
+
+        x = torch.ones(3)
+        self.assertEqual(torch.compile(fn, backend="eager", fullgraph=True)(x), fn(x))
 
     def test_isinstance_protocol_on_nn_module(self):
         @typing.runtime_checkable
@@ -17093,14 +17176,7 @@ def ___make_guard_fn():
         def udo_fn_1(a, b):
             return a * rando + b * rando
 
-        seen = []
-
-        def udo_fn_2(a, b):
-            seen.append(a)
-            seen.append(b)
-            return a * len(seen)
-
-        for udo_fn in [udo_fn_0, udo_fn_1, udo_fn_2]:
+        for udo_fn in [udo_fn_0, udo_fn_1]:
             counters.clear()
             torch._dynamo.reset()
 
@@ -17119,6 +17195,142 @@ def ___make_guard_fn():
 
             self.assertEqual(list(eager), list(compiled))
             self.assertEqual(len(counters["graph_break"]), 0)
+
+    def test_itertools_accumulate_tensors_user_defined_mutation(self):
+        def udo_fn(a, b):
+            a.sin_()
+            return a + b
+
+        def fn(a, b, c, d, x):
+            l = [a, b, c, d, x]
+            return itertools.accumulate(l, udo_fn)
+
+        t_list = [torch.tensor([i]) for i in range(4)]
+        x = torch.tensor([[1, 2], [3, 4]])
+        compiled_fn = torch.compile(fn, backend="eager", fullgraph=True)
+
+        with self.assertRaisesRegex(
+            Unsupported,
+            "Cannot reconstruct a generator with variable mutations",
+        ):
+            compiled_fn(*t_list, x)
+
+    def test_itertools_accumulate_user_defined_generator_mutation(self):
+        seen = []
+
+        def gen(a):
+            yield a
+            seen.append(a)
+            yield a + 1
+
+        def udo_fn(a, b):
+            return gen(a + b)
+
+        def fn(a, b):
+            l = [a, b]
+            return itertools.accumulate(l, udo_fn)
+
+        compiled_fn = torch.compile(fn, backend="eager", fullgraph=True)
+
+        with self.assertRaisesRegex(
+            Unsupported,
+            "Cannot reconstruct a generator with variable mutations",
+        ):
+            list(compiled_fn(torch.tensor([1]), torch.tensor([2])))
+
+    def test_itertools_accumulate_user_defined_input_mutation(self):
+        def fn(a, b, seen):
+            def udo_fn(x, y):
+                seen.append(x)
+                return x + y
+
+            return itertools.accumulate([a, b], udo_fn)
+
+        compiled_fn = torch.compile(fn, backend="eager", fullgraph=True)
+
+        with self.assertRaisesRegex(
+            Unsupported,
+            "Cannot reconstruct a generator with variable mutations",
+        ):
+            compiled_fn(torch.tensor([1]), torch.tensor([2]), [])
+
+    def test_itertools_accumulate_user_defined_closure_mutation(self):
+        seen = []
+
+        def udo_fn(a, b):
+            seen.append(a)
+            return a + b
+
+        def fn(a, b):
+            return itertools.accumulate([a, b], udo_fn)
+
+        compiled_fn = torch.compile(fn, backend="eager", fullgraph=True)
+
+        with self.assertRaisesRegex(
+            Unsupported,
+            "Cannot reconstruct a generator with variable mutations",
+        ):
+            compiled_fn(torch.tensor([1]), torch.tensor([2]))
+        self.assertEqual(seen, [])
+
+    def test_itertools_accumulate_assume_constant_result_mutation(self):
+        seen = []
+
+        @torch._dynamo.assume_constant_result
+        def get_seen():
+            return seen
+
+        def udo_fn(a, b):
+            get_seen().append(a)
+            return a + b
+
+        def fn(a, b):
+            return itertools.accumulate([a, b], udo_fn)
+
+        with self.assertRaisesRegex(
+            Unsupported,
+            "Cannot reconstruct a generator with variable mutations",
+        ):
+            torch.compile(fn, backend="eager", fullgraph=True)(
+                torch.tensor([1]), torch.tensor([2])
+            )
+        self.assertEqual(seen, [])
+
+    def test_itertools_accumulate_user_defined_local_mutation(self):
+        def fn(a, b):
+            seen = []
+
+            def udo_fn(x, y):
+                seen.append(x)
+                return x + y * len(seen)
+
+            return itertools.accumulate([a, b], udo_fn)
+
+        eager = fn(torch.tensor([1]), torch.tensor([2]))
+        compiled_fn = torch.compile(fn, backend="eager", fullgraph=True)
+        compiled = compiled_fn(torch.tensor([1]), torch.tensor([2]))
+        self.assertEqual(list(eager), list(compiled))
+
+    def test_itertools_accumulate_user_defined_escaping_local_mutation(self):
+        def fn(a, b):
+            seen = []
+
+            def udo_fn(x, y):
+                seen.append(x)
+                return x + y
+
+            return itertools.accumulate([a, b], udo_fn), seen
+
+        eager, seen = fn(torch.tensor([1]), torch.tensor([2]))
+        self.assertEqual(seen, [])
+        self.assertEqual(len(list(eager)), 2)
+
+        compiled_fn = torch.compile(fn, backend="eager", fullgraph=True)
+        with self.assertRaisesRegex(
+            Unsupported,
+            "Cannot reconstruct a generator with variable mutations",
+        ):
+            compiled_fn(torch.tensor([1]), torch.tensor([2]))
 
     def test_pure_python_accumulate(self):
         def accumulate(iterable, func=lambda x, y: x + y):
@@ -21594,6 +21806,56 @@ def forward(self, L_x_ : torch.Tensor):
         ret1 = fn()
         ret2 = compilefn()
         self.assertEqual(ret1, ret2)
+
+    def test_constant_subclass_construction_converts_like_base(self):
+        class MyStr(str):
+            pass
+
+        class MyInt(int):
+            pass
+
+        class MyFloat(float):
+            pass
+
+        class MyComplex(complex):
+            pass
+
+        class NewInt(int):
+            def __new__(cls, *args, **kwargs):
+                return super().__new__(cls, *args, **kwargs)
+
+        class WithStr:
+            def __str__(self):
+                return "abc"
+
+        class WithIndex:
+            def __index__(self):
+                return 7
+
+        class WithFloat:
+            def __float__(self):
+                return 2.5
+
+        def fn(x):
+            values = [
+                MyStr(b"abc", encoding="utf-8"),
+                MyStr(WithStr()),
+                MyInt("10", base=2),
+                MyInt(WithIndex()),
+                MyFloat(WithFloat()),
+                MyComplex("1+2j"),
+                int.__new__(MyInt, "10", base=2),
+                int.__new__(MyInt, WithIndex()),
+                NewInt("10", base=2),
+            ]
+            try:
+                MyInt("abc")
+            except ValueError as e:
+                values.append(str(e))
+            return x + 1, [(v, type(v)) for v in values]
+
+        x = torch.ones(3)
+        self.assertEqual(torch.compile(fn, backend="eager", fullgraph=True)(x), fn(x))
 
     def test_constant_subclass_guard_recompiles(self):
         class MyInt(int):
