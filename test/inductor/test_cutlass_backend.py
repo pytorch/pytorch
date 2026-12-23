@@ -2234,6 +2234,32 @@ class TestCutlassBackend(TestCase):
         expected_count = num_matmuls + num_matmuls * 2
         self.assertEqual(render_call_count, expected_count)
 
+    @unittest.skipIf(not SM90OrLater, "need sm_90")
+    @mock.patch.dict(os.environ, {"PATH": _get_path_without_sccache()})
+    def test_bmm_padded_operands(self):
+        # Padding widens the batch stride past M * K. The second bmm has the same
+        # shapes but is a graph output, which is not padded, so it must not reuse
+        # the code generated for the first one.
+        from torch._inductor.utils import run_and_get_code
+
+        def fn(a, b):
+            padded = torch.bmm(a.cos(), b.sin()).relu().sum(-1)
+            return padded, torch.bmm(a.sin(), b.cos())
+
+        a, b = torch.randn(2, 4, 104, 104, device=GPU_TYPE, dtype=torch.bfloat16)
+        with config.patch(
+            {
+                "max_autotune": True,
+                "max_autotune_gemm_backends": "CUTLASS",
+                "cutlass.cutlass_max_profiling_configs": 1,
+                "comprehensive_padding": True,
+                "padding_stride_threshold": 0,
+            }
+        ):
+            actual, codes = run_and_get_code(torch.compile(fn), a, b)
+        self.assertIn("async_compile.cuda", "\n".join(codes))
+        self.assertEqual(actual, fn(a, b), atol=1.0, rtol=2e-2)
+
     @skipXPUIf(not PLATFORM_SUPPORTS_SYCL_TLA, "")
     @skipCUDAIf(not SM90OrLater, "need sm_90")
     @xfailIfSM120OrLater
