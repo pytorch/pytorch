@@ -3,6 +3,7 @@ import operator
 import unittest
 import weakref
 from functools import cache
+from unittest import mock
 
 import torch
 import torch._dynamo
@@ -384,6 +385,70 @@ class RecompileUxTests(torch._dynamo.test_case.TestCase):
             reasons[0],
         )
         self.assertIn("Even empty views can have different offsets", reasons[0])
+
+    @parametrize("lookup", ["hasattr", "getattr_default"])
+    def test_tensor_missing_attr_hasattr_recompile_hint(self, lookup):
+        reasons = []
+
+        def fn(x):
+            if lookup == "hasattr":
+                found = hasattr(x, "foo")
+            else:
+                found = getattr(x, "foo", None) is not None
+            if found:
+                return x + 1
+            return x - 1
+
+        compiled = torch._dynamo.optimize(
+            "eager", guard_fail_fn=lambda failure: reasons.append(failure.reason)
+        )(fn)
+        x = torch.ones(2)
+        self.assertEqual(compiled(x), fn(x))
+        y = torch.ones(2)
+        y.foo = 1
+        self.assertEqual(compiled(y), fn(y))
+        self.assertEqual(len(reasons), 1)
+        self.assertIn("not hasattr(x, 'foo')", reasons[0])
+        self.assertIn(
+            "(HINT: Dynamo checked whether tensor 'x' has attribute 'foo' (hasattr() or getattr() with a default) and found none. It guards that 'x' still lacks 'foo' because the compiled code depends on that result, so setting 'foo' on that tensor, or passing a tensor that has it, recompiles.)",  # noqa: B950
+            reasons[0],
+        )
+
+    @parametrize("lookup", ["hasattr", "getattr_default"])
+    def test_autograd_function_missing_attr_hasattr_recompile_hint(self, lookup):
+        reasons = []
+
+        class Double(torch.autograd.Function):
+            @staticmethod
+            def forward(ctx, x):
+                return x * 2
+
+            @staticmethod
+            def backward(ctx, grad):
+                return grad * 2
+
+        def fn(x, fn_cls):
+            if lookup == "hasattr":
+                found = hasattr(fn_cls, "scale")
+            else:
+                found = getattr(fn_cls, "scale", None) is not None
+            if found:
+                return fn_cls.apply(x) + 1
+            return fn_cls.apply(x)
+
+        compiled = torch._dynamo.optimize(
+            "eager", guard_fail_fn=lambda failure: reasons.append(failure.reason)
+        )(fn)
+        x = torch.ones(2)
+        self.assertEqual(compiled(x, Double), fn(x, Double))
+        with mock.patch.object(Double, "scale", 3, create=True):
+            self.assertEqual(compiled(x, Double), fn(x, Double))
+        self.assertEqual(len(reasons), 1)
+        self.assertIn("not hasattr(fn_cls, 'scale')", reasons[0])
+        self.assertIn(
+            f"(HINT: Dynamo checked whether autograd.Function {__name__}.RecompileUxTests.test_autograd_function_missing_attr_hasattr_recompile_hint.<locals>.Double has attribute 'scale' (hasattr() or getattr() with a default) and found none. It guards that the class still lacks 'scale' because the compiled code depends on that result, so adding 'scale' to that class or one of its bases, or passing a class that has it, recompiles.)",  # noqa: B950
+            reasons[0],
+        )
 
     @torch._dynamo.config.patch(recompile_limit=1)
     def test_recompile_child_run_only(self):

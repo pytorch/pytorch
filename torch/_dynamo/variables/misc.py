@@ -851,12 +851,27 @@ class AutogradFunctionVariable(VariableTracker):
     ) -> "ConstantVariable":
         if self.fn_cls_source is None:
             return super().call_obj_hasattr(tx, name)
+        result = hasattr(self.fn_cls, name)
+        # A present attribute is guarded by a C++ getattr accessor whose
+        # failure message cannot carry a hint, so only hint the absent case.
+        hint = None
+        if not result:
+            cls_name = f"{self.fn_cls.__module__}.{self.fn_cls.__qualname__}"
+            hint = (
+                f"Dynamo checked whether autograd.Function {cls_name} has "
+                f"attribute {name!r} (hasattr() or getattr() with a default) "
+                f"and found none. It guards that the class still lacks {name!r} "
+                "because the compiled code depends on that result, so adding "
+                f"{name!r} to that class or one of its bases, or passing a class "
+                "that has it, recompiles."
+            )
         install_guard(
             self.fn_cls_source.make_guard(
                 functools.partial(GuardBuilder.HASATTR, attr=name)
-            )
+            ),
+            recompile_hint=hint,
         )
-        return variables.ConstantVariable.create(hasattr(self.fn_cls, name))
+        return variables.ConstantVariable.create(result)
 
     def _resolve_kwargs(
         self,
