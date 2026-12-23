@@ -2789,6 +2789,16 @@ class triton:
         os.environ.get("TORCHINDUCTOR_SCALAR_ACCUMULATORS", "1") == "1"
     )
 
+    # Opt-in: alternate reduction loop traversal order across consecutive
+    # eligible looped `codegen_body()` passes in a fused Triton kernel so a
+    # reversed pass starts at the end of the reduction dimension left warm in
+    # cache. Disabled under deterministic and batch-invariant modes. Changes
+    # floating-point reduction accumulation order on reversed passes, so outputs
+    # may differ within floating-point tolerance from forward-only codegen.
+    alternate_reduction_loop_order: bool = (
+        os.environ.get("TORCHINDUCTOR_ALTERNATE_REDUCTION_LOOP_ORDER", "0") == "1"
+    )
+
     # Generate code using the tl.make_block_ptr() API for loads/stores. Block
     # pointers were removed from the Triton frontend in triton-lang/triton#10833,
     # so this flag is honored only where the installed Triton still provides the
