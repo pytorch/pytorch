@@ -60,6 +60,13 @@ def has_tensor_in_frame(frame: DynamoFrameType) -> bool:
             return seen_ids[obj_id]
         seen_ids[obj_id] = False
 
+        if torch._has_frozendict and issubclass(type(obj), torch._frozendict):
+            # Probing an arbitrary member with isinstance can run its __class__ hook.
+            return type(obj) is torch._frozendict and any(
+                issubclass(type(v), torch.Tensor)
+                or (type(v) is torch._frozendict and has_tensor(v))
+                for v in obj.values()
+            )
         if isinstance(obj, (torch.Tensor, torch.nn.Module)) or (
             istype(obj, type) and issubclass(obj, torch.nn.Module)
         ):
