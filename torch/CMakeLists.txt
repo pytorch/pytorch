@@ -397,6 +397,13 @@ if(CMAKE_COMPILER_IS_GNUCXX)
     PROPERTIES COMPILE_OPTIONS -Wno-cast-function-type)
 endif()
 
+# eval_frame.c uses C11 <stdatomic.h>, which MSVC gates behind this flag.
+if(MSVC)
+  set_source_files_properties(
+    ${TORCH_SRC_DIR}/csrc/dynamo/eval_frame.c
+    PROPERTIES COMPILE_OPTIONS /experimental:c11atomics)
+endif()
+
 # Preserve CUDA_GENCODE flags
 if(USE_CUDA)
   torch_cuda_get_nvcc_gencode_flag(_ARCH_FLAGS)

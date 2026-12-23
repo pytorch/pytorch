@@ -51,6 +51,11 @@ reorder_iterative_extra_comm_comp_overlap: float = 0.5
 # when overlap_comp >= (1 + extra_overlap_ratio) * comm_time
 # Allows to configure more aggressive sink waits
 sink_iterative_extra_comm_comp_overlap: float = 0.5
+# Reduce-scatter waits keep sinking when the estimate says their collective is
+# already covered, until the peak-memory budget, a data dependency or a collective
+# stops them. Their result is only read late (e.g. by a replica all-reduce copy-in),
+# and a late peer rank then overlaps compute instead of blocking at the wait.
+sink_iterative_reduce_scatter_ignore_exposure: bool = False
 
 # Allow reorder iterative pass to increase peak memory
 # up to peak_memory_before_pass * (1 + budget)
