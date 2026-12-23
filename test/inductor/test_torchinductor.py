@@ -23051,6 +23051,58 @@ if RUN_CPU:
 
         test_addcmul_fma_bitwise_equal._expected_failure_halide = True
 
+        @torch._inductor.config.patch(fx_graph_cache=False)
+        def test_concat_saved_activation_grad(self):
+            def fn(x, w1, b1, w2, b2, w3):
+                v1 = F.linear(x, w1, b1)
+                v0 = F.relu(F.linear(v1, w2, b2))
+                cat = torch.cat([v0, v1], dim=-1)
+                return F.linear(cat, w3).sum()
+
+            shapes = [(1, 9), (1, 9), (1,), (1, 1), (1,), (12, 2)]
+            for donated in (True, False):
+                with (
+                    self.subTest(donated_buffer=donated),
+                    functorch_config.patch({"donated_buffer": donated}),
+                ):
+                    torch._dynamo.reset()
+                    torch.manual_seed(0)
+                    inputs = [torch.randn(s) for s in shapes]
+                    eager_inputs = [t.clone().requires_grad_(True) for t in inputs]
+                    compiled_inputs = [t.clone().requires_grad_(True) for t in inputs]
+                    eager_out = fn(*eager_inputs)
+                    compiled_out = torch.compile(fn)(*compiled_inputs)
+                    eager_out.backward()
+                    compiled_out.backward()
+                    self.assertEqual(compiled_out, eager_out)
+                    for expected, actual in zip(eager_inputs, compiled_inputs):
+                        self.assertEqual(actual.grad, expected.grad)
+
+        @torch._inductor.config.patch(fx_graph_cache=False)
+        def test_concat_output_does_not_alias_input(self):
+            def fn(x, w1, b1, w2, b2):
+                v1 = F.linear(x, w1, b1)
+                v0 = F.relu(F.linear(v1, w2, b2))
+                cat = torch.cat([v0, v1], dim=-1)
+                return cat, v0, v1.squeeze(0)
+
+            torch.manual_seed(0)
+            shapes = [(1, 9), (1, 9), (1,), (1, 1), (1,)]
+            inputs = [torch.randn(s) for s in shapes]
+            with torch.no_grad():
+                eager_cat, eager_v0, eager_view = fn(*inputs)
+                cat, v0, view = torch.compile(fn)(*[t.clone() for t in inputs])
+            self.assertEqual(cat, eager_cat)
+            self.assertEqual(v0, eager_v0)
+            self.assertEqual(view, eager_view)
+            cat_ptr = cat.untyped_storage().data_ptr()
+            self.assertNotEqual(cat_ptr, v0.untyped_storage().data_ptr())
+            self.assertNotEqual(cat_ptr, view.untyped_storage().data_ptr())
+            cat_before = cat.clone()
+            v0.zero_()
+            view.zero_()
+            self.assertEqual(cat, cat_before)
+
     copy_tests(CommonTemplate, CpuTests, "cpu")
 
 if RUN_GPU or HAS_MPS:
