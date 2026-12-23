@@ -9296,6 +9296,10 @@ for dtype, tol in {tols}.items():
         env = {**os.environ, "PYTORCH_ALLOC_CONF": "backend:native,mps_large_alloc_threshold_mb:64"}
         cmd = [sys.executable, "-c", "import torch; print(torch.ones(1, device='mps').item())"]
         self.assertEqual(subprocess.check_output(cmd, env=env, text=True).strip(), "1.0")
+        # Nor the shared allocator config, which parses the env var at first use
+        code = "import torch; print(torch.accelerator.get_allocator_settings()['mps_large_alloc_threshold_mb'])"
+        cmd = [sys.executable, "-c", code]
+        self.assertEqual(subprocess.check_output(cmd, env=env, text=True).strip(), "64")
 
     def test_host_alias_storage(self):
         n = 1024
