@@ -258,6 +258,7 @@ class BaseSetVariable(VariableTracker):
         # matching CPython's hash-at-insert behavior.
         from .dicts import ConstDictVariable
 
+        variables.FrozenDictVariable.check_set_operand(other)
         if isinstance(other, ConstDictVariable):
             name = strip_local_scope(other.source.name) if other.source else "dict"
             other.install_dict_order_guard(
@@ -283,6 +284,7 @@ class BaseSetVariable(VariableTracker):
         # protocol.
         from .dicts import ConstDictVariable
 
+        variables.FrozenDictVariable.check_set_operand(other)
         if isinstance(other, ConstDictVariable):
             name = strip_local_scope(other.source.name) if other.source else "dict"
             other.install_dict_order_guard(

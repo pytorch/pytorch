@@ -767,6 +767,18 @@ class DictTests(torch._dynamo.test_case.TestCase):
         for mapping in ({key: 1}, {"other": 1}, {key: 2}):
             self.assertEqual(compiled(x, mapping, key), fn(x, mapping, key))
 
+    def test_cyclic_list_key(self):
+        def fn(x, key):
+            try:
+                return x + (key in {})
+            except TypeError:
+                return x + 1
+
+        key = []
+        key.append(key)
+        x = torch.ones(1)
+        self.assertEqual(torch.compile(fn, backend="eager")(x, key), x + 1)
+
     @parametrize("mapping_type", [dict, OrderedDict, defaultdict])
     @parametrize("operation", ["contains", "get", "pop", "setitem", "delitem"])
     @parametrize(
@@ -1372,6 +1384,17 @@ class DictTests(torch._dynamo.test_case.TestCase):
         self.assertEqual(vars(actual), vars(expected))
         if isinstance(expected, defaultdict):
             self.assertIs(actual.default_factory, expected.default_factory)
+
+    def test_dict_subclass_fromkeys_not_implemented(self):
+        class Mapping(dict):
+            def __new__(cls):
+                return NotImplemented
+
+        def fn(x):
+            return x + (Mapping.fromkeys(()) is NotImplemented)
+
+        x = torch.ones(1)
+        self.assertEqual(torch.compile(fn, backend="eager", fullgraph=True)(x), fn(x))
 
     def test_dict_subclass_fromkeys_setitem_raises(self):
         class ErrorDict(dict):
