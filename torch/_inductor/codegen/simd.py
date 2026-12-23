@@ -3387,6 +3387,93 @@ def _int64_kernel_hint_overrides(
     return None
 
 
+def _has_distinct_fp8_output_layouts(
+    scheduler: scheduler.Scheduler | None,
+    node1: scheduler.BaseSchedulerNode,
+    node2: scheduler.BaseSchedulerNode,
+) -> bool:
+    """Return whether horizontally fusing these pointwise nodes would make one
+    kernel store FP8 values into multiple output layouts.
+
+    On pre-sm90 CUDA, Triton bundles ptxas releases older than 13.0.88 which
+    miscompile kernels that store a packed FP8 conversion to both a row-major
+    and a transposed output (triton-lang/triton#13052, #13287). Keep those
+    branches in separate kernels there.
+    """
+    if scheduler is None:
+        return False
+    for node in (node1, node2):
+        if (
+            node.is_reduction()
+            or node.is_template()
+            or node.is_extern()
+            or node.is_foreach()
+        ):
+            return False
+
+    fp8_dtypes = (torch.float8_e4m3fn, torch.float8_e5m2)
+
+    def fp8_output_layouts(
+        node: scheduler.BaseSchedulerNode,
+    ) -> list[tuple[Any, ...]]:
+        layouts = []
+        for dep in node.read_writes.writes:
+            name = getattr(dep, "name", None)
+            if name is None:
+                continue
+            try:
+                layout = scheduler.get_buffer_layout(name)
+            except Exception:
+                continue
+            if getattr(layout, "dtype", None) in fp8_dtypes:
+                numel = 1
+                for dim in layout.size:
+                    numel *= dim
+                layouts.append(
+                    (layout.dtype, tuple(layout.size), tuple(layout.stride), numel)
+                )
+        return layouts
+
+    layouts1 = fp8_output_layouts(node1)
+    layouts2 = fp8_output_layouts(node2)
+    if not layouts1 or not layouts2:
+        return False
+    if not (node1.is_gpu() and node2.is_gpu()):
+        return False
+    device = node1.get_device()
+    if device is None or device.type != "cuda" or torch.version.hip is not None:
+        return False
+    try:
+        major, minor = torch.cuda.get_device_capability(device)
+    except Exception:
+        return False
+    if major * 10 + minor >= 90:
+        return False
+
+    def read_deps(node: scheduler.BaseSchedulerNode) -> set[tuple[str, str]]:
+        deps = set()
+        for dep in node.read_writes.reads:
+            try:
+                index = dep.index
+            except Exception:
+                continue
+            deps.add((dep.name, str(index)))
+        return deps
+
+    reads1 = read_deps(node1)
+    reads2 = read_deps(node2)
+    if not (reads1 & reads2):
+        return False
+
+    for dtype1, size1, stride1, numel1 in layouts1:
+        for dtype2, size2, stride2, numel2 in layouts2:
+            if dtype1 != dtype2 or numel1 != numel2:
+                continue
+            if (size1, stride1) != (size2, stride2):
+                return True
+    return False
+
+
 class SIMDScheduling(BaseScheduling):
     """
     Single Instruction Multiple Data parent class used for fusion across
@@ -3762,7 +3849,16 @@ class SIMDScheduling(BaseScheduling):
         return self.can_fuse_horizontal(node2, node1)
 
     can_fuse_vertical = can_fuse
-    can_fuse_horizontal = can_fuse
+
+    def can_fuse_horizontal(self, node1, node2):
+        if not self.can_fuse(node1, node2):
+            return False
+        if _has_distinct_fp8_output_layouts(self.scheduler, node1, node2):
+            WhyNoFuse(node1, node2)(
+                "fp8 pointwise outputs with distinct layouts on pre-sm90 CUDA"
+            )
+            return False
+        return True
 
     @staticmethod
     def _is_sub_parent_shaped(
