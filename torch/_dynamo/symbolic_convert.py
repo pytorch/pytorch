@@ -73,7 +73,6 @@ from . import (
     variables,
 )
 from ._exception_stack import ExceptionStack, pygen_fetch_stopiteration_value, Segment
-from ._function_pickler import FunctionPicklerBase
 from ._source_range_format import get_instruction_source_311
 from .bytecode_analysis import (
     get_indexof,
@@ -145,6 +144,7 @@ from .source import (
     get_global_source_name,
     GlobalSource,
     GlobalWeakRefSource,
+    ImportModuleSource,
     LocalCellSource,
     LocalSource,
     SkipGuardSource,
@@ -6456,6 +6456,8 @@ class InliningInstructionTranslator(InstructionTranslatorBase):
         if not isinstance(cls_var, UserDefinedClassVariable):
             return None
         cls = cls_var.value
+        if type(cls) is not type:
+            return None
         new_fn = getattr(cls, "__new__", None)
         if (
             type(new_fn) is not types.FunctionType
@@ -6466,25 +6468,36 @@ class InliningInstructionTranslator(InstructionTranslatorBase):
         mod_name = getattr(cls, "__module__", None)
         qualname = getattr(cls, "__qualname__", None)
         if (
-            not isinstance(mod_name, str)
+            type(mod_name) is not str
             or "torch_package" in mod_name
-            or not isinstance(qualname, str)
-            or not FunctionPicklerBase._fqn_resolves(cls)
+            or type(qualname) is not str
+            or "<locals>" in qualname.split(".")
         ):
             return None
         mod = sys.modules.get(mod_name)
-        # install() imports the module by name and raises if it cannot, so
-        # skip one the import system did not load (no __spec__), such as a
-        # types.ModuleType registered in sys.modules by hand. A script's
-        # __main__ has no __spec__ but always imports; a loading process whose
-        # __main__ lacks the class leaves the key unbound and misses.
-        if not isinstance(mod, types.ModuleType) or (
-            mod_name != "__main__" and getattr(mod, "__spec__", None) is None
+        # A loading process imports the module by name, so skip one the import
+        # system did not load (no __spec__), such as a types.ModuleType
+        # registered in sys.modules by hand. A script's __main__ has no
+        # __spec__ but always imports; a loading process whose __main__ lacks
+        # the class leaves the key unbound and misses.
+        if type(mod) is not types.ModuleType or (
+            mod_name != "__main__" and vars(mod).get("__spec__") is None
         ):
             return None
-        src: Source = self.import_source(mod_name, mod)
+        # Walk the namespaces directly: getattr could run a module __getattr__.
+        obj: object = mod
+        for attr in qualname.split("."):
+            owner = type(obj)
+            if owner is not types.ModuleType and owner is not type:
+                return None
+            descriptor = owner.__dict__.get(attr, object.__dict__.get(attr))
+            if inspect.isdatadescriptor(descriptor):
+                return None
+            obj = vars(obj).get(attr)
+        if obj is not cls:
+            return None
         return self.output.get_chained_attr_source(
-            src, f"{qualname}.__new__.__globals__"
+            ImportModuleSource(mod_name), f"{qualname}.__new__.__globals__"
         )
 
     def get_globals_source_and_value(

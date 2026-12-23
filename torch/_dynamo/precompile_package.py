@@ -90,14 +90,14 @@ def default_guard_filter_fn(guard_entries: Sequence[GuardFilterEntry]) -> list[b
     enum, or a top-level global of its ``__module__`` whose class is neither
     nested nor local and whose reduction (its ``copyreg.dispatch_table``
     entry, else ``__reduce_ex__``) names that global, such as
-    ``typing.List``. A ``<locals>`` class, a module missing from
-    ``sys.modules``, a ``functools.wraps`` wrapper, a NamedTuple class nested
-    in a class (the guard-state pickler rebuilds it as a fresh class) and a
-    singleton stored as a class attribute are still dropped, and so is a class
-    whose metaclass is nested or local. An object defined in
-    ``__main__`` is kept like any other and resolves against the loading
-    process's ``__main__``: a serving script that does not define it fails the
-    load with an ``AttributeError`` rather than serving without the guard.
+    ``typing.List``. The filter drops ``<locals>`` classes, modules missing from
+    ``sys.modules``, ``functools.wraps`` wrappers, singletons stored as class
+    attributes, and classes with a nested or local metaclass. CLASS_MATCH on a
+    class with a generated namedtuple constructor can also recover its identity
+    from a canonical qualified name, including a nested class or a class in
+    ``__main__``. For objects pickled by reference from ``__main__``, unpickling
+    requires the serving script to define the object and raises
+    ``AttributeError`` when the name is missing.
     A CLOSURE_MATCH on a plain function is kept when
     ``is_portable_function_guard`` finds that an importable module owns the
     function's globals: the save rewrites it into a FUNCTION_CODE_MATCH, which
@@ -134,9 +134,11 @@ def default_guard_filter_fn(guard_entries: Sequence[GuardFilterEntry]) -> list[b
     accepted-by-type branch holds under
     ``torch._dynamo.config.caching_precompile``: its wrapper around every guard
     filter trips over the same artifact and drops, with a warning, any guard
-    of type ID_MATCH, CLOSURE_MATCH, WEAKREF_ALIVE or DICT_VERSION or deriving
-    ID_MATCH or DICT_VERSION, except for direct TYPE_MATCH and BUILTIN_MATCH
-    guards. The serializer accepts those two by their own type; in particular,
+    of type ID_MATCH, WEAKREF_ALIVE or DICT_VERSION or deriving ID_MATCH or
+    DICT_VERSION. It keeps direct TYPE_MATCH, BUILTIN_MATCH, CLOSURE_MATCH and
+    CLASS_MATCH on classes with generated namedtuple constructors when the
+    caller's filter keeps them.
+    The serializer accepts the first two by their own type. In particular,
     BUILTIN_MATCH normally derives ID_MATCH but still has a serializable guard.
 
     Passing this filter does not mean the artifact serializes: the pre-check

@@ -62,6 +62,7 @@ from ..exc import (
 )
 from ..graph_bytecode_inputs import get_external_object_by_index
 from ..guards import (
+    _needs_namedtuple_class_guard,
     GuardBuilder,
     install_guard,
     install_not_in_instance_dict_guard,
@@ -517,6 +518,16 @@ class UserDefinedClassVariable(UserDefinedVariable):
             )
         return super().tp_setattro_impl(tx, name, value)
 
+    def get_id(self, tx: "InstructionTranslatorBase") -> int | None:
+        result = super().get_id(tx)
+        if (
+            result is not None
+            and tx.output.package is not None
+            and _needs_namedtuple_class_guard(self.value)
+        ):
+            tx.output.bypass_package("id() on a namedtuple class is process-local")
+        return result
+
     def get_id_guard_type(self) -> Callable[..., Any] | None:
         if self.source:
             return GuardBuilder.CLASS_MATCH
@@ -526,7 +537,14 @@ class UserDefinedClassVariable(UserDefinedVariable):
         if self.source:
             try:
                 install_guard(self.source.make_guard(GuardBuilder.CLASS_MATCH))
-                return hash(self.value), False
+                result = hash(self.value)
+                if tx.output.package is not None and _needs_namedtuple_class_guard(
+                    self.value
+                ):
+                    tx.output.bypass_package(
+                        "hash() on a namedtuple class is process-local"
+                    )
+                return result, False
             except NotImplementedError:
                 pass
         return hash(self.value), True

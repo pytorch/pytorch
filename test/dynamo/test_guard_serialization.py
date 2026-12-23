@@ -4351,16 +4351,17 @@ class TestGuardSerialization(TestGuardSerializationBase):
         self.assertEqual(_CountsReduces.calls, 0)
 
     def test_class_match_on_a_named_tuple_nested_in_a_class(self):
-        def fn(x):
-            if isinstance(x, _TupleOwner.Point):
-                return x
-            return x + 1
+        def fn(cls, x):
+            if cls is _TupleOwner.Point:
+                return x + 1
+            return x + 2
 
-        # The guard-state pickler rebuilds a nested NamedTuple as a fresh class.
-        with self.assertRaisesRegex(
-            PackageError, "CLASS_MATCH guard cannot be serialized."
-        ):
-            self._test_serialization("CLASS_MATCH", fn, torch.randn(3))
+        cls = _TupleOwner.Point
+        x = torch.randn(3)
+        ref, loaded = self._test_serialization("CLASS_MATCH", fn, cls, x)
+        self._test_check_fn(ref, loaded, {"cls": cls, "x": x}, True)
+        other = collections.namedtuple("Point", cls._fields)
+        self._test_check_fn(ref, loaded, {"cls": other, "x": x}, False)
 
     def test_guarded_user_object_prunes_unguarded_attributes(self):
         def fn(x, holder):

@@ -998,11 +998,22 @@ class CompilePackage:
         python_module: str,
         target_code: types.CodeType,
         guarded_code: _GuardedCodeCacheEntry,
+        *,
+        skip_missing_guard_modules: bool = False,
     ) -> None:
         from torch._C._dynamo.eval_frame import _load_precompile_entry
 
+        from .guards import _NamedTupleGuardClassUnavailable
+
         with dynamo_timed("precompile_load_guards"):
-            guards_state = load_guards_state(guarded_code.guards_state)
+            try:
+                guards_state = load_guards_state(guarded_code.guards_state)
+            except _NamedTupleGuardClassUnavailable:
+                return
+            except ModuleNotFoundError:
+                if not skip_missing_guard_modules:
+                    raise
+                return
         runtime_global_scope = sys.modules[python_module].__dict__
         output_graph = guards_state.output_graph
         if builtin_dict_name := output_graph.name_of_builtins_dict_key_in_fglobals:
@@ -1031,7 +1042,12 @@ class CompilePackage:
         self._installation.release()
         _reset_precompile_entries(self._innermost_fn.__code__)
 
-    def install(self, backends: dict[_BackendId, Any]) -> None:
+    def install(
+        self,
+        backends: dict[_BackendId, Any],
+        *,
+        skip_missing_guard_modules: bool = False,
+    ) -> None:
         """
         Sync the package states to the compiled function. This includes the following actions:
           1. Clean up the previously installed states.
@@ -1040,13 +1056,20 @@ class CompilePackage:
         """
         self.uninstall()
         for code, entry in self._codes.items():
-            self._install_entry(code, entry, backends)
+            self._install_entry(
+                code,
+                entry,
+                backends,
+                skip_missing_guard_modules=skip_missing_guard_modules,
+            )
 
     def _install_entry(
         self,
         code: types.CodeType,
         entry: _DynamoCodeCacheEntry,
         backends: dict[_BackendId, Any],
+        *,
+        skip_missing_guard_modules: bool = False,
     ) -> None:
         """
         Install one code object's entry, inside a compile frame context of its
@@ -1082,7 +1105,11 @@ class CompilePackage:
 
             for guarded_code in entry.guarded_codes:
                 self._install_guarded_code(
-                    module, entry.python_module, target_code, guarded_code
+                    module,
+                    entry.python_module,
+                    target_code,
+                    guarded_code,
+                    skip_missing_guard_modules=skip_missing_guard_modules,
                 )
 
     def cache_entry(self) -> _DynamoCacheEntry:

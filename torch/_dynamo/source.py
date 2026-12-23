@@ -20,6 +20,7 @@ the code needed to recreate values.
 import dataclasses
 import enum
 import functools
+import importlib
 from collections.abc import Callable
 from typing import Any, TYPE_CHECKING
 
@@ -1256,6 +1257,39 @@ class ImportSource(Source):
                 codegen.create_import_name(self.module_name),
             ]
         )
+
+    @property
+    def guard_source(self) -> GuardSource:
+        return GuardSource.GLOBAL
+
+
+@dataclass_with_cached_hash(frozen=True)
+class ImportModuleSource(Source):
+    """Imports a (possibly dotted) module when resolved. For sources that
+    install() evaluates, which need no alias bound in the traced globals."""
+
+    module_name: str
+
+    @functools.cached_property
+    def _name_template(self) -> str:
+        return f"importlib.import_module({self.module_name!r})"
+
+    def get_value(
+        self,
+        globals: dict[str, Any],
+        locals: dict[str, Any],
+        cache: dict[Source, Any],
+        *,
+        on_error: Callable[[Source, Any, Exception], None] | None = None,
+    ) -> Any:
+        if self not in cache:
+            try:
+                cache[self] = importlib.import_module(self.module_name)
+            except Exception as error:
+                if on_error is not None:
+                    on_error(self, None, error)
+                raise
+        return cache[self]
 
     @property
     def guard_source(self) -> GuardSource:

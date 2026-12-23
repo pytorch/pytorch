@@ -1717,8 +1717,8 @@ print(eval(f"bbmod.{name}.{path}") is code)
         self, fn, record_cls, extra_args
     ):
         # NamedTuple classes reached via a local argument, attribute, or closure
-        # record an import-rooted source to cls.__new__.__globals__ so install()
-        # seeds both the __import_* alias and ___unnamed_scope_* key.
+        # record an ImportModuleSource-rooted source to cls.__new__.__globals__,
+        # so install() imports the module and seeds the ___unnamed_scope_* key.
         ctx = DiskDynamoStore()
         x = torch.randn(4)
         fn, names = self._save_unnamed_scope_package(ctx, fn, *extra_args, x)

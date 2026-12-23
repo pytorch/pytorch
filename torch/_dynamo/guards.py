@@ -235,6 +235,8 @@ from .utils import (
     get_torch_function_mode_stack_at,
     InvalidOrderedDict,
     istype,
+    iter_mro_static_attrs,
+    iter_mro_static_dicts,
     key_is_id,
     key_to_id,
     list_reverseiterator_backing_list,
@@ -319,7 +321,7 @@ def _namedtuple_new_globals_name(value: types.FunctionType) -> str | None:
     if type(g) is not dict or len(g) != 3:
         return None
     name = g.get("__name__")
-    if not isinstance(name, str) or not name.startswith("namedtuple_"):
+    if type(name) is not str or not name.startswith("namedtuple_"):
         return None
     builtins_dict = g.get("__builtins__")
     if (
@@ -2790,8 +2792,31 @@ class GuardBuilder(GuardBuilderBase):
         get_metadata_fn=lambda guard, value: value,
         eval_fn=lambda value, metadata: value is metadata,
     )
-    def CLASS_MATCH(self, guard: Guard) -> None:
+    def CLASS_MATCH(
+        self, guard: Guard, *, expected_class_key: tuple[str, str] | None = None
+    ) -> None:
         """Equals ID_MATCH on classes - better readability than directly calling ID_MATCH"""
+        if expected_class_key is not None:
+            module, qualname = expected_class_key
+            expected_class = _resolve_namedtuple_identity(module, qualname)
+            if expected_class is None:
+                code = f"Cannot restore class identity for {module}.{qualname}"
+                self.guard_manager.root.add_false_match_guard(
+                    get_verbose_code_parts(code, guard), guard.user_stack
+                )
+            else:
+                class_ref = weakref.ref(expected_class)
+
+                def check_class(value: object) -> bool:
+                    return value is not None and value is class_ref()
+
+                code = f"{self.arg_ref(guard)} is {module}.{qualname}"
+                self._set_guard_export_info(guard, [code])
+                self.get_guard_manager(guard).add_lambda_guard(  # noqa: LAMBDA_GUARD
+                    check_class, get_verbose_code_parts(code, guard), guard.user_stack
+                )
+            return
+
         val = self.get(guard)
         if not inspect.isclass(val):
             raise AssertionError(
@@ -3920,6 +3945,10 @@ class GuardsState:
     local_state: Any | None = None
 
 
+class _NamedTupleGuardClassUnavailable(exc.PackageError):
+    pass
+
+
 class GuardsStatePickler(FunctionPicklerBase):
     def __init__(
         self,
@@ -4176,6 +4205,23 @@ class GuardsStatePickler(FunctionPicklerBase):
         # pyrefly: ignore [bad-return]
         return collections.namedtuple(name, fields)
 
+    @staticmethod
+    def _apply_named_tuple_defaults(
+        rebuilt: type[NamedTuple], defaults: tuple[Any, ...]
+    ) -> None:
+        cast(types.FunctionType, rebuilt.__new__).__defaults__ = defaults
+
+    @staticmethod
+    def _unpickle_named_tuple_reference(module: str, qualname: str) -> type:
+        try:
+            importlib.import_module(module)
+        except ModuleNotFoundError as error:
+            raise _NamedTupleGuardClassUnavailable(f"{module}.{qualname}") from error
+        cls = _resolve_namedtuple_identity(module, qualname)
+        if cls is None:
+            raise _NamedTupleGuardClassUnavailable(f"{module}.{qualname}")
+        return cls
+
     # Note [Reconstructing a function a guard is rooted at]
     #
     # A function whose qualname does not resolve back to it cannot be pickled by
@@ -4308,6 +4354,14 @@ class GuardsStatePickler(FunctionPicklerBase):
             self._pruned_cells[id(cell)] = pruned
         return pruned
 
+    def _pruned_function_defaults(
+        self, obj: types.FunctionType
+    ) -> tuple[Any, ...] | None:
+        defaults = obj.__defaults__
+        if defaults is None or self._keep_container_verbatim(defaults):
+            return defaults
+        return tuple(self._prune(v, "unguarded function default") for v in defaults)
+
     def _reduce_function_by_value(self, obj: types.FunctionType) -> tuple[Any, ...]:
         """Pickle a function by value, pruned to what some guard reads.
 
@@ -4318,10 +4372,7 @@ class GuardsStatePickler(FunctionPicklerBase):
             snapshot = self._globals_snapshot(obj.__globals__)
         # A container (__defaults__/__kwdefaults__/__dict__/__annotations__) is
         # carried whole or pruned per value; see _keep_container_verbatim.
-        defaults = obj.__defaults__
-        if defaults is not None and not self._keep_container_verbatim(defaults):
-            reason = "unguarded function default"
-            defaults = tuple(self._prune(v, reason) for v in defaults)
+        defaults = self._pruned_function_defaults(obj)
 
         kwdefaults = obj.__kwdefaults__
         if kwdefaults is not None and not self._keep_container_verbatim(kwdefaults):
@@ -4623,8 +4674,32 @@ class GuardsStatePickler(FunctionPicklerBase):
                 )
             return obj._torch_unpickler, (obj._torch_handler_name,)
 
+        elif (
+            _needs_namedtuple_class_guard(obj)
+            and (key := _namedtuple_identity_key(obj))
+            and key[0] != "__main__"
+            and type(obj.__name__) is str
+            and key[1] == obj.__name__
+        ):
+            return type(self)._unpickle_named_tuple_reference, key
+
         elif _is_nested_named_tuple_type(obj):
-            return type(self)._unpickle_named_tuple_type, (obj.__name__, obj._fields)
+            new = inspect.getattr_static(obj, "__new__", None)
+            if type(new) is staticmethod:
+                new = new.__func__
+            defaults = None
+            if type(new) is types.FunctionType:
+                defaults = self._pruned_function_defaults(new)
+            # Defaults travel as state so the setter applies them after the
+            # class is rebuilt; a None state skips the setter.
+            return (
+                type(self)._unpickle_named_tuple_type,
+                (obj.__name__, obj._fields),
+                defaults,
+                None,
+                None,
+                type(self)._apply_named_tuple_defaults,
+            )
 
         elif isinstance(obj, (torch.SymInt, torch.SymFloat, torch.SymBool)):
             # Unconditional on purpose. A bystander in a PRUNABLE position (a
@@ -4908,6 +4983,77 @@ def _is_nested_named_tuple_type(obj: object) -> bool:
     return not FunctionPicklerBase._fqn_resolves(obj)
 
 
+def _needs_namedtuple_class_guard(value: object) -> bool:
+    if not issubclass(type(value), type) or not issubclass(cast(type, value), tuple):
+        return False
+    cls = cast(type, value)
+    if type(next(iter_mro_static_attrs(cls, "_fields"), None)) is tuple:
+        return True
+    new = next(iter_mro_static_attrs(cls, "__new__"), None)
+    if type(new) is staticmethod:
+        new = new.__func__
+    return (
+        type(new) is types.FunctionType
+        and _namedtuple_new_globals_name(new) is not None
+    )
+
+
+def _resolve_namedtuple_identity(module: str, qualname: str) -> type | None:
+    value: object = sys.modules.get(module)
+    for name in qualname.split("."):
+        owner_type = type(value)
+        if name == "<locals>":
+            return None
+        if owner_type is types.ModuleType:
+            value = vars(value).get(name)
+            continue
+        if not issubclass(owner_type, type) or (
+            next(iter_mro_static_attrs(owner_type, "__getattribute__"), None)
+            is not type.__getattribute__
+        ):
+            return None
+        # A metaclass data descriptor can shadow the raw class attribute.
+        for descriptor in iter_mro_static_attrs(owner_type, name):
+            descriptor_type = type(descriptor)
+            if any(
+                magic in namespace
+                for _, namespace in iter_mro_static_dicts(descriptor_type)
+                for magic in ("__set__", "__delete__")
+            ):
+                return None
+            break
+        value = next(iter_mro_static_attrs(cast(type, value), name), None)
+        if any("__get__" in ns for _, ns in iter_mro_static_dicts(type(value))):
+            return None
+    # A path rebound to a different class must not collapse two captured ids.
+    if (
+        type(value) is type
+        and issubclass(value, tuple)
+        and type(value.__module__) is str
+        and value.__module__ == module
+        and type(value.__qualname__) is str
+        and value.__qualname__ == qualname
+    ):
+        return value
+    return None
+
+
+def _namedtuple_identity_key(value: object) -> tuple[str, str] | None:
+    if type(value) is not type:
+        return None
+    module, qualname = value.__module__, value.__qualname__
+    if type(module) is not str or type(qualname) is not str:
+        return None
+    owner = sys.modules.get(module)
+    if type(owner) is not types.ModuleType or (
+        module != "__main__" and vars(owner).get("__spec__") is None
+    ):
+        return None
+    if _resolve_namedtuple_identity(module, qualname) is value:
+        return module, qualname
+    return None
+
+
 def _is_registered_custom_op_def(value: object) -> bool:
     return isinstance(value, CustomOpDef) and OPDEFS.get(value._qualname) is value
 
@@ -4981,9 +5127,7 @@ def _pickles_as_its_own_global(value: object) -> bool:
 def is_portable_identity_guard(
     guard_type: str, derived_guard_types: Sequence[str], value: object
 ) -> bool:
-    """An identity guard on an object pickled by reference survives
-    serialization: the load rebuilds it against the loading process's object.
-    """
+    """Whether load can rebuild the guard against a canonical object."""
     return (
         guard_type in _PORTABLE_IDENTITY_GUARD_TYPES
         and all(
@@ -4991,7 +5135,11 @@ def is_portable_identity_guard(
             or d not in CheckFunctionManager.UNSUPPORTED_SERIALIZATION_GUARD_TYPES
             for d in derived_guard_types
         )
-        and _resolves_by_reference(value)
+        and (
+            _namedtuple_identity_key(value) is not None
+            if guard_type == "CLASS_MATCH" and _needs_namedtuple_class_guard(value)
+            else _resolves_by_reference(value)
+        )
     )
 
 
@@ -5213,6 +5361,12 @@ class CheckFunctionManager:
                         ret.append(False)
                     elif g.guard_type == "CLOSURE_MATCH":
                         # Saving rewrites this guard or bypasses packaging.
+                        ret.append(True)
+                    elif (
+                        g.guard_type == "CLASS_MATCH"
+                        and _needs_namedtuple_class_guard(g.value)
+                    ):
+                        # Equal constructor code does not imply equal class identity.
                         ret.append(True)
                     elif g.guard_type not in (
                         "TYPE_MATCH",
@@ -5511,7 +5665,18 @@ class CheckFunctionManager:
 
             return x
 
-        def portable_create_fn(x: Callable[..., None]) -> Callable[..., None]:
+        def portable_create_fn(guard: Guard) -> Callable[..., None]:
+            x = guard.create_fn
+            if x is GuardBuilder.CLASS_MATCH:
+                value = _guard_value(builder, guard)
+                if _needs_namedtuple_class_guard(value):
+                    key = _namedtuple_identity_key(value)
+                    if key is None:
+                        raise exc.PackageError(
+                            "CLASS_MATCH guard cannot be serialized."
+                        )
+                    # Only the identity leaf is rebound. Other guards read the snapshot.
+                    return functools.partial(x, expected_class_key=key)
             if x is GuardBuilder.AUTOGRAD_SAVED_TENSORS_HOOKS:
                 fingerprint = builder.saved_tensors_hooks_fingerprint
                 if fingerprint is _LIVE_SAVED_TENSORS_HOOKS:
@@ -5548,7 +5713,7 @@ class CheckFunctionManager:
                         guard,
                         obj_weakref=None,
                         guarded_class_weakref=None,
-                        create_fn=portable_create_fn(guard.create_fn),
+                        create_fn=portable_create_fn(guard),
                     )
                     for guard in sorted_guards
                 )
