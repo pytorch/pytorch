@@ -1,8 +1,26 @@
-# mypy: allow-untyped-defs
 """
 Joint-graph pass to recompute LayerNorm/RMSNorm normalized activations (x_hat)
-in backward from the norm output instead of saving the norm input, when the
-output is already live in backward and the input is not otherwise saved.
+in backward from the norm output via ``(y - bias) * inv_w`` (guarded 1D
+reciprocal) instead of saving the norm input, when the output is already
+consumed by a backward op (not merely returned as a forward graph output), the
+input is not otherwise saved, and ``config.numerics == "default"``.
+
+Limitations (opt-in only; see ``config.norm_backward_save_output``):
+- For affine norms (``weight is not None``), zero or subnormal weights set
+  ``inv_w = 0`` so rebuilt ``x_hat_j = 0``. ``d_weight_j`` becomes 0 (a
+  zero-init norm gain never trains, unlike eager), and ``d_input_j`` is wrong
+  (LayerNorm drops ``-rstd * x_hat_j * mean(g * w * x_hat)``; RMSNorm zeroes
+  ``d_input_j``). Wrong finite gradients propagate upstream into ``dx``,
+  upstream weights (e.g. ``dw1``), and residual streams; the reciprocal guard
+  only prevents NaN/inf.
+- Even for normal-range weights, catastrophic cancellation occurs when
+  ``|w_j * x_hat_j| << eps * |bias_j|``.
+- Downcast saved outputs (e.g., bf16/fp16 under autocast) amplify rounding
+  error by ``1 / |w|`` (~2^-8 |y|/|w| worst-case, ~2^-9 RMS for bf16;
+  ~2^-11 |y|/|w| for fp16) and grow with ``|bias| / |w|``.
+- Bias-only LayerNorm (``weight is None``) avoids division by weight (still
+  subject to bias cancellation and downcast rounding).
+- Nodes marked ``must_recompute`` (activation checkpointing) are skipped.
 
 See https://github.com/pytorch/pytorch/issues/136733
 """
@@ -16,32 +34,22 @@ from typing import Any, Literal
 import torch
 from torch._dynamo.utils import counters
 from torch.fx.experimental.symbolic_shapes import statically_known_true, sym_eq
+from torch._functorch.partitioners import (
+    _has_tag_is_backward,
+    _has_tag_is_forward,
+    must_recompute,
+)
 from torch.utils._ordered_set import OrderedSet
 
+from .. import config
+from ..pattern_matcher import _transfer_meta
+from ..virtualized import NullHandler, V
+from .fusion_regions import is_view_node
 from .joint_graph import _is_lossless_fp_widening_cast
 
 
 aten = torch.ops.aten
 prims = torch.ops.prims
-
-_VIEW_OPS: frozenset[Any] = frozenset(
-    {
-        aten.alias.default,
-        aten.expand.default,
-        aten.permute.default,
-        aten.reshape.default,
-        aten.select.int,
-        aten.slice.Tensor,
-        aten.squeeze.default,
-        aten.squeeze.dim,
-        aten.squeeze.dims,
-        aten.t.default,
-        aten.transpose.int,
-        aten.unsqueeze.default,
-        aten.view.default,
-        aten._unsafe_view.default,
-    }
-)
 
 
 @dataclass
@@ -70,12 +78,22 @@ def _is_fp_tensor_node(node: Any) -> bool:
     )
 
 
-def _is_fwd(node: torch.fx.Node) -> bool:
-    return node.meta.get("partitioner_tag") == "is_forward"
+def _is_view_op_node(node: torch.fx.Node) -> bool:
+    return node.op == "call_function" and (
+        is_view_node(node) or node.target is aten._unsafe_view.default
+    )
 
 
-def _is_bwd(node: torch.fx.Node) -> bool:
-    return node.meta.get("partitioner_tag") == "is_backward"
+def _is_view_or_view_getitem(node: torch.fx.Node) -> bool:
+    if _is_view_op_node(node):
+        return True
+    return (
+        node.op == "call_function"
+        and node.target is operator.getitem
+        and len(node.args) == 2
+        and isinstance(node.args[0], torch.fx.Node)
+        and _is_view_op_node(node.args[0])
+    )
 
 
 def _unwrap_alias(node: torch.fx.Node) -> torch.fx.Node:
@@ -129,10 +147,13 @@ def _get_storage_root(node: torch.fx.Node) -> torch.fx.Node:
     seen: set[torch.fx.Node] = set()
     while (
         cur not in seen
-        and cur.op == "call_function"
-        and cur.target in _VIEW_OPS
+        and _is_view_or_view_getitem(cur)
         and cur.args
         and isinstance(cur.args[0], torch.fx.Node)
+        and (
+            cur.target is operator.getitem
+            or isinstance(cur.args[0].meta.get("val"), torch.Tensor)
+        )
     ):
         seen.add(cur)
         cur = cur.args[0]
@@ -182,7 +203,7 @@ def _match_binary_arg(
 ) -> tuple[torch.fx.Node, torch.fx.Node] | None:
     if node.op != "call_function" or node.target is not target:
         return None
-    if require_fwd and not _is_fwd(node):
+    if require_fwd and not _has_tag_is_forward(node):
         return None
     if len(node.args) != 2 or node.kwargs:
         return None
@@ -199,7 +220,7 @@ def _is_scalar_eps_add(node: torch.fx.Node, var_node: torch.fx.Node) -> bool:
         return False
     if node.target not in (aten.add.Tensor, aten.add.Scalar):
         return False
-    if not _is_fwd(node) or len(node.args) != 2:
+    if not _has_tag_is_forward(node) or len(node.args) != 2:
         return False
     a, b = node.args
     if a is var_node and isinstance(b, (int, float)):
@@ -262,9 +283,11 @@ def _is_node_live_in_backward(
     walk_casts: bool,
 ) -> bool:
     """
-    Return True if `node` (outside `excluded_nodes`) is returned as a graph
-    output or consumed by a backward-tagged op (directly or via zero-cost views,
-    and optionally lossless casts/clones).
+    Return True if `node` (outside `excluded_nodes`) is consumed by a
+    backward-tagged op (directly or via zero-cost views, and optionally
+    lossless casts/clones). Forward graph-output users are intentionally NOT
+    counted so a user-visible output is never newly saved for backward (which
+    would fail version-counter checks on out-of-graph in-place mutation).
     """
     stack = [node]
     visited: set[torch.fx.Node] = set()
@@ -276,11 +299,9 @@ def _is_node_live_in_backward(
         for user in cur.users:
             if user in excluded_nodes:
                 continue
-            if user.op == "output":
+            if _has_tag_is_backward(user):
                 return True
-            if _is_bwd(user):
-                return True
-            if user.op == "call_function" and user.target in _VIEW_OPS:
+            if _is_view_or_view_getitem(user):
                 stack.append(user)
             elif walk_casts and user.op == "call_function":
                 if user.target is aten.clone.default:
@@ -321,7 +342,7 @@ def _pick_saved_y_out(
         if (
             user.op == "call_function"
             and user.target is prims.convert_element_type.default
-            and _is_fwd(user)
+            and _has_tag_is_forward(user)
             and len(user.args) == 2
             and _is_fp_tensor_node(user)
         ):
@@ -341,8 +362,8 @@ def _collect_dead_x_bwd_cast_chain(
     bwd_nodes: OrderedSet[torch.fx.Node],
 ) -> None:
     """
-    Record cast/clone/alias wrappers strictly between `start` and `stop` that
-    only feed backward nodes already in `bwd_nodes`.
+    Record cast/clone/alias wrappers from `start` (inclusive) toward `stop`
+    (exclusive) that only feed backward nodes already in `bwd_nodes`.
     """
     cur = start
     while cur is not stop and cur.op == "call_function":
@@ -352,7 +373,7 @@ def _collect_dead_x_bwd_cast_chain(
             prims.convert_element_type.default,
         ):
             break
-        if _is_fwd(cur):
+        if _has_tag_is_forward(cur):
             break
         if not all(u in bwd_nodes for u in cur.users):
             break
@@ -366,7 +387,7 @@ def _match_layer_norm(var_mean_node: torch.fx.Node) -> _NormBackwardMatch | None
     if (
         var_mean_node.op != "call_function"
         or var_mean_node.target is not aten.var_mean.correction
-        or not _is_fwd(var_mean_node)
+        or not _has_tag_is_forward(var_mean_node)
     ):
         return None
     if len(var_mean_node.args) != 2:
@@ -408,7 +429,7 @@ def _match_layer_norm(var_mean_node: torch.fx.Node) -> _NormBackwardMatch | None
     rstd = next(iter(add_eps.users))
     if rstd.op != "call_function" or rstd.target is not aten.rsqrt.default:
         return None
-    if not _is_fwd(rstd):
+    if not _has_tag_is_forward(rstd):
         return None
 
     sub_fwd: torch.fx.Node | None = None
@@ -416,7 +437,7 @@ def _match_layer_norm(var_mean_node: torch.fx.Node) -> _NormBackwardMatch | None
         if (
             u.op == "call_function"
             and u.target is aten.sub.Tensor
-            and _is_fwd(u)
+            and _has_tag_is_forward(u)
             and len(u.args) == 2
             and u.args[0] is x_fwd_cast
             and u.args[1] is mean_node
@@ -454,7 +475,7 @@ def _match_layer_norm(var_mean_node: torch.fx.Node) -> _NormBackwardMatch | None
         if not (
             u.op == "call_function"
             and u.target is aten.sub.Tensor
-            and _is_bwd(u)
+            and _has_tag_is_backward(u)
             and len(u.args) == 2
             and _unwrap_alias(u.args[1]) is mean_node
             and isinstance(u.args[0], torch.fx.Node)
@@ -462,7 +483,7 @@ def _match_layer_norm(var_mean_node: torch.fx.Node) -> _NormBackwardMatch | None
         ):
             continue
         for mu in u.users:
-            if not _is_bwd(mu):
+            if not _has_tag_is_backward(mu):
                 continue
             bm = _match_binary_arg(mu, aten.mul.Tensor, u, require_fwd=False)
             if bm is None or _unwrap_alias(bm[1]) is not rstd:
@@ -486,6 +507,8 @@ def _match_layer_norm(var_mean_node: torch.fx.Node) -> _NormBackwardMatch | None
     if y_out is None:
         return None
     fwd_nodes.add(y_out)
+    if any(must_recompute(n) for n in fwd_nodes):
+        return None
 
     return _NormBackwardMatch(
         kind="layer_norm",
@@ -506,7 +529,7 @@ def _match_rms_norm(pow_node: torch.fx.Node) -> _NormBackwardMatch | None:
     if (
         pow_node.op != "call_function"
         or pow_node.target is not aten.pow.Tensor_Scalar
-        or not _is_fwd(pow_node)
+        or not _has_tag_is_forward(pow_node)
         or len(pow_node.args) != 2
         or pow_node.args[1] != 2
     ):
@@ -523,7 +546,7 @@ def _match_rms_norm(pow_node: torch.fx.Node) -> _NormBackwardMatch | None:
     if (
         mean_sq.op != "call_function"
         or mean_sq.target is not aten.mean.dim
-        or not _is_fwd(mean_sq)
+        or not _has_tag_is_forward(mean_sq)
         or len(mean_sq.args) < 3
         or mean_sq.args[0] is not pow_node
         or mean_sq.args[2] is not True
@@ -540,12 +563,12 @@ def _match_rms_norm(pow_node: torch.fx.Node) -> _NormBackwardMatch | None:
     rstd = next(iter(add_eps.users))
     if rstd.op != "call_function" or rstd.target is not aten.rsqrt.default:
         return None
-    if not _is_fwd(rstd):
+    if not _has_tag_is_forward(rstd):
         return None
 
     x_hat_fwd: torch.fx.Node | None = None
     for u in rstd.users:
-        if not _is_fwd(u):
+        if not _has_tag_is_forward(u):
             continue
         mm = _match_binary_arg(u, aten.mul.Tensor, rstd, require_fwd=True)
         if mm is not None and mm[1] is x_fwd_cast:
@@ -585,7 +608,7 @@ def _match_rms_norm(pow_node: torch.fx.Node) -> _NormBackwardMatch | None:
 
     for ra in rstd_aliases:
         for u in ra.users:
-            if not _is_bwd(u):
+            if not _has_tag_is_backward(u):
                 continue
             bm = _match_binary_arg(u, aten.mul.Tensor, ra, require_fwd=False)
             if bm is None:
@@ -611,6 +634,8 @@ def _match_rms_norm(pow_node: torch.fx.Node) -> _NormBackwardMatch | None:
     if y_out is None:
         return None
     fwd_nodes.add(y_out)
+    if any(must_recompute(n) for n in fwd_nodes):
+        return None
 
     return _NormBackwardMatch(
         kind="rms_norm",
@@ -627,37 +652,27 @@ def _match_rms_norm(pow_node: torch.fx.Node) -> _NormBackwardMatch | None:
     )
 
 
-def _get_fake_mode(match: _NormBackwardMatch):
-    for node in (match.y_out, match.x_raw, match.x_hat_bwd_nodes[0]):
-        val = node.meta.get("val")
-        if isinstance(val, torch.Tensor) and hasattr(val, "fake_mode"):
-            return val.fake_mode
-    return None
-
-
 def _emit_bwd(
     graph: torch.fx.Graph,
     target: Any,
     args: tuple[Any, ...],
     kwargs: dict[str, Any] | None,
     fake_mode: Any,
-    stack_trace: Any,
+    anchor: torch.fx.Node,
 ) -> torch.fx.Node:
     kw = kwargs or {}
     node = graph.call_function(target, args, kw)
+    val_args = tuple(a.meta["val"] if isinstance(a, torch.fx.Node) else a for a in args)
+    val_kwargs = {
+        k: v.meta["val"] if isinstance(v, torch.fx.Node) else v for k, v in kw.items()
+    }
+    with fake_mode:
+        node.meta["val"] = target(*val_args, **val_kwargs)
+    # Populate val before _transfer_meta so anchor's val is not copied over.
+    _transfer_meta(node.meta, anchor, "norm_saved_activation_passes")
+    if "seq_nr" in anchor.meta:
+        node.meta["seq_nr"] = anchor.meta["seq_nr"]
     node.meta["partitioner_tag"] = "is_backward"
-    if stack_trace:
-        node.meta["stack_trace"] = stack_trace
-    if fake_mode is not None:
-        val_args = tuple(
-            a.meta["val"] if isinstance(a, torch.fx.Node) else a for a in args
-        )
-        val_kwargs = {
-            k: v.meta["val"] if isinstance(v, torch.fx.Node) else v
-            for k, v in kw.items()
-        }
-        with fake_mode:
-            node.meta["val"] = target(*val_args, **val_kwargs)
     return node
 
 
@@ -673,10 +688,11 @@ def _rewrite_match(
     if not _is_node_live_in_backward(match.y_out, excluded, walk_casts=False):
         return False
 
-    fake_mode = _get_fake_mode(match)
+    fake_mode = V.fake_mode
+    if isinstance(fake_mode, NullHandler):
+        return False
     comp_dtype = match.comp_dtype
     insert_anchor = match.x_hat_bwd_nodes[0]
-    stack_trace = insert_anchor.meta.get("stack_trace")
 
     with graph.inserting_before(insert_anchor):
         y_node = match.y_out
@@ -687,7 +703,7 @@ def _rewrite_match(
                 (y_node, comp_dtype),
                 None,
                 fake_mode,
-                stack_trace,
+                insert_anchor,
             )
 
         if match.bias_raw is not None:
@@ -699,7 +715,7 @@ def _rewrite_match(
                     (b_node, comp_dtype),
                     None,
                     fake_mode,
-                    stack_trace,
+                    insert_anchor,
                 )
             num_node = _emit_bwd(
                 graph,
@@ -707,7 +723,7 @@ def _rewrite_match(
                 (y_node, b_node),
                 None,
                 fake_mode,
-                stack_trace,
+                insert_anchor,
             )
         else:
             num_node = y_node
@@ -721,24 +737,25 @@ def _rewrite_match(
                     (w_node, comp_dtype),
                     None,
                     fake_mode,
-                    stack_trace,
+                    insert_anchor,
                 )
             device = w_node.meta["val"].device
-            # Compute safe 1D reciprocal on weight (avoids 0/0 NaNs and
-            # subnormal reciprocal overflow to inf).
-            # Note: x_hat (and thus d_weight/d_input) for zero/subnormal
-            # channels cannot be recovered from the output; guarding avoids
-            # NaN/inf propagation to other channels.
+            # Guarded 1D reciprocal on weight avoids 0/0 NaNs and subnormal
+            # reciprocal overflow to inf. It does NOT preserve correctness for
+            # zero/subnormal channels: inv_w = 0 yields x_hat_j = 0, so
+            # d_weight_j becomes 0 (zero-init gains never train) and wrong
+            # finite d_input_j propagates upstream into dx, upstream weights,
+            # and residual streams.
             abs_w = _emit_bwd(
-                graph, aten.abs.default, (w_node,), None, fake_mode, stack_trace
+                graph, aten.abs.default, (w_node,), None, fake_mode, insert_anchor
             )
-            ne_zero = _emit_bwd(
+            w_is_normal = _emit_bwd(
                 graph,
                 aten.ge.Scalar,
                 (abs_w, torch.finfo(comp_dtype).tiny),
                 None,
                 fake_mode,
-                stack_trace,
+                insert_anchor,
             )
             ones_scalar = _emit_bwd(
                 graph,
@@ -746,7 +763,7 @@ def _rewrite_match(
                 ((), 1.0),
                 {"dtype": comp_dtype, "device": device},
                 fake_mode,
-                stack_trace,
+                insert_anchor,
             )
             zeros_scalar = _emit_bwd(
                 graph,
@@ -754,26 +771,31 @@ def _rewrite_match(
                 ((), 0.0),
                 {"dtype": comp_dtype, "device": device},
                 fake_mode,
-                stack_trace,
+                insert_anchor,
             )
             safe_w = _emit_bwd(
                 graph,
                 aten.where.self,
-                (ne_zero, w_node, ones_scalar),
+                (w_is_normal, w_node, ones_scalar),
                 None,
                 fake_mode,
-                stack_trace,
+                insert_anchor,
             )
             raw_inv_w = _emit_bwd(
-                graph, aten.reciprocal.default, (safe_w,), None, fake_mode, stack_trace
+                graph,
+                aten.reciprocal.default,
+                (safe_w,),
+                None,
+                fake_mode,
+                insert_anchor,
             )
             inv_w = _emit_bwd(
                 graph,
                 aten.where.self,
-                (ne_zero, raw_inv_w, zeros_scalar),
+                (w_is_normal, raw_inv_w, zeros_scalar),
                 None,
                 fake_mode,
-                stack_trace,
+                insert_anchor,
             )
             x_hat_from_y = _emit_bwd(
                 graph,
@@ -781,7 +803,7 @@ def _rewrite_match(
                 (num_node, inv_w),
                 None,
                 fake_mode,
-                stack_trace,
+                insert_anchor,
             )
         else:
             x_hat_from_y = num_node
@@ -806,14 +828,16 @@ def _rewrite_match(
 def norm_saved_activation_passes(graph: torch.fx.Graph) -> int:
     """
     Rewrite backward x_hat recomputation for LayerNorm and RMSNorm to use the
-    norm output when the output is already live in backward and the input is
-    not otherwise saved.
+    norm output when the output is already consumed in backward and the input
+    is not otherwise saved.
     """
+    if config.numerics != "default":
+        return 0
     matches: list[_NormBackwardMatch] = []
     # Reverse topological order ensures downstream rewrites drop their backward
     # use of an upstream norm's output before we decide on the upstream norm.
     for node in reversed(list(graph.nodes)):
-        if node.op != "call_function" or not _is_fwd(node):
+        if node.op != "call_function" or not _has_tag_is_forward(node):
             continue
         match: _NormBackwardMatch | None = None
         if node.target is aten.var_mean.correction:
