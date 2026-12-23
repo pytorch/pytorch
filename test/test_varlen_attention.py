@@ -2803,6 +2803,82 @@ class TestVarlenAttentionCuDNN(_VarlenVsSdpaMixin, NNTestCase):
                 SDPBackend.CUDNN_ATTENTION.value,
             )
 
+    def _mock_cudnn(self, version=92500):
+        return patch.multiple(
+            varlen_attention,
+            _should_use_cudnn=lambda _: True,
+            _cudnn_version=lambda _: version,
+        )
+
+    @parametrize("version,limit", [(92400, 65535), (92500, 4096)])
+    def test_cudnn_short_query_sequence_limit(self, device, version, limit):
+        q, k, v, _ = _make_causal_varlen_inputs(device, requires_grad=True)
+        cudnn, flash = SDPBackend.CUDNN_ATTENTION, SDPBackend.FLASH_ATTENTION
+
+        def select(count):
+            cu = torch.empty(count + 1, device=device, dtype=torch.int32)
+            return varlen_attention._select_backend(q, k, v, cu, cu, 128, [-1, -1])
+
+        with self._mock_cudnn(version), sdpa_kernel([cudnn, flash]):
+            self.assertEqual(select(limit), cudnn.value)
+            self.assertEqual(select(limit + 1), flash.value)
+            with torch.no_grad():
+                self.assertEqual(select(65535), cudnn.value)
+
+    @skipIfRocm
+    @unittest.skipIf(
+        not PLATFORM_SUPPORTS_FLASH_ATTENTION, "Flash Attention not supported"
+    )
+    def test_varlen_export_dynamic_sequence_count(self, device):
+        _check_cudnn_varlen_supported(device)
+
+        class Model(nn.Module):
+            def forward(self, q, cu):
+                return varlen_attn(q, q, q, cu, cu, 256, 256)
+
+        # Pack 17 full sequences or one full sequence and 4096 singletons.
+        q = torch.randn(
+            4352, 2, 64, device=device, dtype=torch.bfloat16, requires_grad=True
+        )
+        offsets = torch.arange(q.size(0) + 1, device=device, dtype=torch.int32)
+        few = offsets[::256].contiguous()
+        many = torch.cat((offsets[:1], offsets[256:]))
+        dim = torch.export.Dim("offsets", min=2, max=8193)
+        with self._mock_cudnn():
+            exported = torch.export.export(
+                Model(), (q, few), dynamic_shapes=({}, {0: dim})
+            ).module()
+
+        aten = torch.ops.aten
+        with (
+            patch.object(
+                aten, "_cudnn_attention_forward", wraps=aten._cudnn_attention_forward
+            ) as fwd,
+            patch.object(
+                aten, "_cudnn_attention_backward", wraps=aten._cudnn_attention_backward
+            ) as bwd,
+        ):
+            exported(q, few).sum().backward()
+            self.assertEqual((fwd.call_count, bwd.call_count), (1, 1))
+            exported(q, many).sum().backward()
+            self.assertEqual((fwd.call_count, bwd.call_count), (1, 1))
+
+    @torch._dynamo.config.patch(capture_dynamic_output_shape_ops=True)
+    def test_cudnn_varlen_unbacked_sequence_count(self, device):
+        def select(q, mask):
+            cu = mask.nonzero().squeeze(1).int()
+            backend = varlen_attention._select_backend(q, q, q, cu, cu, 256, [-1, -1])
+            return cu, backend
+
+        q, _, _, _ = _make_causal_varlen_inputs(device)
+        indices = torch.arange(4098, device=device)
+        with self._mock_cudnn(), sdpa_kernel(SDPBackend.CUDNN_ATTENTION):
+            compiled = torch.compile(select, fullgraph=True, backend="eager")
+            _, backend = compiled(q, indices <= 4096)
+            self.assertEqual(backend, SDPBackend.CUDNN_ATTENTION.value)
+            with self.assertRaisesRegex(RuntimeError, "at most 4096 sequences"):
+                compiled(q, indices <= 4097)
+
     def test_cudnn_backend_constraint_errors(self, device):
         """Name the cuDNN constraints that rejected a forced cuDNN selection."""
         # Backend selection happens before dispatch, so this needs no cuDNN.
