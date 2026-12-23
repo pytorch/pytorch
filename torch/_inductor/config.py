@@ -3947,7 +3947,7 @@ class test_configs:
 
     # Raise on reads of an unfrozen FlexibleLayout's strides; see
     # Note [FlexibleLayout strides] in ir.py. Off in production; on in inductor tests
-    # (torch/_inductor/test_case.py).
+    # and CI.
     strict_flexible_layout_strides = (
         os.environ.get("TORCHINDUCTOR_STRICT_FLEXIBLE_LAYOUT_STRIDES", "0") == "1"
     )
