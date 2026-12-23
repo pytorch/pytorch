@@ -97,9 +97,9 @@ void XpuptiActivityProfilerSession::processTrace(ActivityLogger& logger) {
 
 // errors_ holds a line per record, so it is summarized once per trace. The
 // profiler collects during warmup on purpose, so records from warmup are only a
-// debug note. Records of the profiled steps that fell outside the window are a
-// warning, and an error when they took the last device work. The other errors
-// are routine.
+// debug note, and so are records from after the window ended. Records of the
+// profiled steps that fell outside the window are a warning, and an error when
+// they took the last device work. The other errors are routine.
 void XpuptiActivityProfilerSession::reportErrors() {
   auto& counts = report_.counts;
   // Device work belongs where it was launched, wherever its device time
@@ -113,16 +113,19 @@ void XpuptiActivityProfilerSession::reportErrors() {
     }
     for (const auto& act : traceBuffer_.activities) {
       if (isLaunch(act->type()) && dropped.contains(act->correlationId())) {
-        launches[act->correlationId()] = false;
+        launches[act->correlationId()] = Phase::ProfiledSteps;
       }
     }
     for (const auto& work : report_.droppedDeviceWork) {
       const auto launch = launches.find(work.correlationId);
       const bool launched = launch != launches.end();
-      const bool warmup = launched ? launch->second : work.startedBeforeWindow;
-      report_.unlaunchedWarmup += warmup && !launched;
-      (warmup ? counts.warmup : counts.misplaced)
-          .add(work.start, work.end, true);
+      // Without a launch, a device start after the window proves nothing: the
+      // work may have been launched inside it and run late.
+      const auto phase = launched    ? launch->second
+          : work.startedBeforeWindow ? Phase::Warmup
+                                     : Phase::ProfiledSteps;
+      report_.unlaunchedWarmup += phase == Phase::Warmup && !launched;
+      counts.of(phase).add(work.start, work.end, true);
     }
   }
   const auto describe = [&counts](const DroppedRecords& dropped) {
@@ -138,16 +141,19 @@ void XpuptiActivityProfilerSession::reportErrors() {
       "the profiling window [{}, {}] ns",
       captureWindowStartTime_,
       captureWindowEndTime_);
+  const auto span = [&window](const DroppedRecords& dropped) {
+    return fmt::format(
+        "their times span [{}, {}] ns, against {}.",
+        dropped.start,
+        dropped.end,
+        window);
+  };
   const auto& warmup = counts.warmup;
   const auto& misplaced = counts.misplaced;
-  const auto deviceWorkLeft =
-      counts.deviceWork - warmup.deviceWork - misplaced.deviceWork;
+  const auto& afterWindow = counts.afterWindow;
+  const auto deviceWorkLeft = counts.deviceWork - warmup.deviceWork -
+      misplaced.deviceWork - afterWindow.deviceWork;
   if (warmup.records > 0) {
-    const auto span = fmt::format(
-        "their times span [{}, {}] ns, against {}.",
-        warmup.start,
-        warmup.end,
-        window);
     // Without launch records, a device clock behind the host's looks like
     // warmup too; when that leaves no device work, it must not be silent.
     if (report_.unlaunchedWarmup > 0 && deviceWorkLeft == 0 &&
@@ -155,7 +161,7 @@ void XpuptiActivityProfilerSession::reportErrors() {
       LOG(WARNING) << describe(warmup)
                    << " started before the profiling window and were dropped "
                       "as warmup; "
-                   << span << " No launch record confirms that "
+                   << span(warmup) << " No launch record confirms that "
                    << report_.unlaunchedWarmup
                    << " of them came from warmup, and the trace has no XPU "
                       "kernels, memory copies or fills. If the profiled steps "
@@ -163,8 +169,13 @@ void XpuptiActivityProfilerSession::reportErrors() {
                       "disagree.";
     } else {
       VLOG(0) << describe(warmup) << " came from warmup and were dropped; "
-              << span;
+              << span(warmup);
     }
+  }
+  if (afterWindow.records > 0) {
+    VLOG(0) << describe(afterWindow)
+            << " came after the profiled steps and were dropped; "
+            << span(afterWindow);
   }
   if (misplaced.records > 0) {
     const auto summary = fmt::format(
@@ -177,12 +188,18 @@ void XpuptiActivityProfilerSession::reportErrors() {
         misplaced.start,
         misplaced.end);
     if (misplaced.deviceWork > 0 && deviceWorkLeft == 0) {
+      std::string elsewhere;
+      if (warmup.deviceWork > 0) {
+        elsewhere +=
+            fmt::format("; {} more came from warmup", warmup.deviceWork);
+      }
+      if (afterWindow.deviceWork > 0) {
+        elsewhere += fmt::format(
+            "; {} more came after the profiled steps", afterWindow.deviceWork);
+      }
       LOG(ERROR) << summary
                  << " The trace has no XPU kernels, memory copies or fills"
-                 << (warmup.deviceWork > 0
-                         ? fmt::format(
-                               "; {} more came from warmup.", warmup.deviceWork)
-                         : std::string("."));
+                 << elsewhere << ".";
     } else {
       LOG(WARNING) << summary;
     }

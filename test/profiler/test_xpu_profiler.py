@@ -188,14 +188,19 @@ class XpuProfilerTest(TestCase):
         self.assertEqual(reports, [])
 
         # With VLOG on, the debug note shows that the warmup records were seen.
-        with tempfile.NamedTemporaryFile("w", suffix=".conf") as config:
-            config.write("VERBOSE_LOG_LEVEL=0\n")
-            config.flush()
-            reports = run(
-                "wait-for-config", KINETO_LOG_LEVEL="0", KINETO_CONFIG=config.name
-            )
-        self.assertEqual(len(reports), 1, reports)
-        self.assertIn("came from warmup", reports[0])
+        # Closed before the child starts: on Windows an open temporary file
+        # cannot be opened again.
+        with tempfile.TemporaryDirectory() as tmp:
+            config = os.path.join(tmp, "kineto.conf")
+            with open(config, "w") as f:
+                f.write("VERBOSE_LOG_LEVEL=0\n")
+            reports = run("wait-for-config", KINETO_LOG_LEVEL="0", KINETO_CONFIG=config)
+        warmup = [line for line in reports if "came from warmup" in line]
+        self.assertEqual(len(warmup), 1, reports)
+        # Records from after the window ended are a debug note too.
+        for line in reports:
+            if line not in warmup:
+                self.assertIn("came after the profiled steps", line, reports)
 
     @unittest.skipIf(not TEST_XPU, "test requires XPU")
     def test_profiler_overhead(self):

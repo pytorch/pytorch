@@ -95,16 +95,28 @@ inline bool XpuptiActivityProfilerSession::outOfRange(
     counts.records++;
     counts.deviceWork += deviceWork;
     if (outOfRange) {
-      const bool beforeWindow = act->timestamp() < captureWindowStartTime_;
-      const auto end = act->timestamp() + act->duration();
+      const auto start = act->timestamp();
+      const auto end = start + act->duration();
+      const bool beforeWindow = start < captureWindowStartTime_;
       if (deviceWork) {
         report_.droppedDeviceWork.push_back(
-            {act->correlationId(), act->timestamp(), end, beforeWindow});
+            {act->correlationId(), start, end, beforeWindow});
       } else {
-        (beforeWindow ? counts.warmup : counts.misplaced)
-            .add(act->timestamp(), end, false);
+        // Host records share the window's clock, so one that starts after the
+        // window was recorded after the profiled steps: the window ends before
+        // the plugin stops collecting.
+        const auto phase = beforeWindow     ? Phase::Warmup
+            : start > captureWindowEndTime_ ? Phase::AfterWindow
+                                            : Phase::ProfiledSteps;
+        counts.of(phase).add(start, end, false);
         if (isLaunch(act->type())) {
-          report_.droppedLaunches.emplace(act->correlationId(), beforeWindow);
+          // The runtime and the Level Zero record of one launch can fall on
+          // either side of the window's start; ProfiledSteps wins.
+          const auto [launch, inserted] =
+              report_.droppedLaunches.emplace(act->correlationId(), phase);
+          if (!inserted) {
+            launch->second = std::min(launch->second, phase);
+          }
         }
       }
     }

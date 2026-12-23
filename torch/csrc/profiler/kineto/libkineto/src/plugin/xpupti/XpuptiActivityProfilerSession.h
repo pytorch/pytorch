@@ -181,14 +181,31 @@ class XpuptiActivityProfilerSession
       end = std::max(end, recordEnd);
     }
   };
+  // Where a record outside the profiling window came from. Ordered by weight:
+  // of two records of one launch, the lower phase wins.
+  enum class Phase : uint8_t { ProfiledSteps, Warmup, AfterWindow };
   // Trace records checked against the profiling window (PTI's own overhead
-  // records not included), and those outside it: recorded during warmup, or
-  // belonging to the profiled steps yet outside the window.
+  // records not included), and those outside it: recorded during warmup,
+  // belonging to the profiled steps yet outside the window, or recorded after
+  // the window ended, before the plugin stopped collecting.
   struct WindowCounts {
     int64_t records = 0;
     int64_t deviceWork = 0;
     DroppedRecords warmup;
     DroppedRecords misplaced;
+    DroppedRecords afterWindow;
+
+    DroppedRecords& of(Phase phase) {
+      switch (phase) {
+        case Phase::Warmup:
+          return warmup;
+        case Phase::AfterWindow:
+          return afterWindow;
+        case Phase::ProfiledSteps:
+          break;
+      }
+      return misplaced;
+    }
   };
   // Dropped device work is sorted by its launch, which may come later in the
   // trace, so it waits for reportErrors().
@@ -202,9 +219,9 @@ class XpuptiActivityProfilerSession
   struct TraceReport {
     WindowCounts counts;
     std::vector<DroppedDeviceWork> droppedDeviceWork;
-    // Launch records outside the window: correlation id -> started before it.
-    // The launches kept inside it are in traceBuffer_.
-    std::unordered_map<int64_t, bool> droppedLaunches;
+    // Launch records outside the window, by correlation id. The launches kept
+    // inside it are in traceBuffer_.
+    std::unordered_map<int64_t, Phase> droppedLaunches;
     // Device work counted as warmup only by its device time: no launch record
     // says where it was launched.
     int64_t unlaunchedWarmup = 0;
