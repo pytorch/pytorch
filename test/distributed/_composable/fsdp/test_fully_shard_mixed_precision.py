@@ -34,7 +34,6 @@ from torch.testing._internal.common_fsdp import (
     DISTRIBUTED_BACKEND,
     FSDPTestContinuous,
     FSDPTestMultiThread,
-    get_devtype,
     MLP,
     patch_reduce_scatter,
     reduce_scatter_with_assert,
@@ -43,8 +42,6 @@ from torch.testing._internal.common_utils import (
     HardwareClassification,
     run_tests,
     skipIfRocmVersionLessThan,
-    TEST_CUDA,
-    TEST_XPU,
     TestCase,
 )
 from torch.testing._internal.distributed._tensor.common_dtensor import (
@@ -165,10 +162,11 @@ class KDAStyleTransformer(Transformer):
 class TestFullyShardMixedPrecisionTraining(FSDPTestContinuous):
     hw_classification = HardwareClassification.ACCELERATOR
 
-    world_size = min(4, torch.get_device_module(get_devtype()).device_count())
+    world_size = min(4, torch.accelerator.device_count())
 
     def _init_models_and_optims(
         self,
+        device: str,
         reshard_after_forward: bool | int,
         param_dtype: torch.dtype | None,
         reduce_dtype: torch.dtype | None,
@@ -176,7 +174,7 @@ class TestFullyShardMixedPrecisionTraining(FSDPTestContinuous):
     ):
         torch.manual_seed(42)
         model = nn.Sequential(*[MLP(16, torch.device("cpu")) for _ in range(3)])
-        ref_model = copy.deepcopy(model).to(self.device_type)
+        ref_model = copy.deepcopy(model).to(device)
         ref_optim = torch.optim.Adam(ref_model.parameters(), lr=1e-2)
 
         def _shard_placement_fn(param: nn.Parameter) -> Shard | None:
@@ -222,11 +220,13 @@ class TestFullyShardMixedPrecisionTraining(FSDPTestContinuous):
     @unittest.skipIf(DISTRIBUTED_BACKEND != "nccl", "Requires NCCL backend")
     @requires_nccl_version((2, 10), "Need NCCL 2.10+ for bf16 collectives")
     def test_compute_dtype(self, device):
+        device = torch.device(device).type
         use_shard_placement_fn_vals = (
             self._get_use_shard_placement_fn_vals_for_bf16_reduce()
         )
         self.run_subtests(
             {
+                "device": [device],
                 "param_dtype": [torch.bfloat16, torch.float16],
                 "reshard_after_forward": [False, True],
                 "use_shard_placement_fn": use_shard_placement_fn_vals,
@@ -235,15 +235,17 @@ class TestFullyShardMixedPrecisionTraining(FSDPTestContinuous):
         )
         # Cover reshard_after_forward=2 once instead of crossing it with every
         # dtype/placement combo, avoiding excessive post-forward mesh creation.
-        self._test_compute_dtype(torch.bfloat16, 2, False)
+        self._test_compute_dtype(device, torch.bfloat16, 2, False)
 
     def _test_compute_dtype(
         self,
+        device: str,
         param_dtype: torch.dtype,
         reshard_after_forward: bool | int,
         use_shard_placement_fn: bool,
     ):
         ref_model, ref_optim, model, optim = self._init_models_and_optims(
+            device,
             reshard_after_forward,
             param_dtype=param_dtype,
             reduce_dtype=None,
@@ -256,7 +258,7 @@ class TestFullyShardMixedPrecisionTraining(FSDPTestContinuous):
         orig_reduce_scatter = dist.reduce_scatter_single
 
         def assert_fn(output: torch.Tensor):
-            self.assertEqual(output.dtype, orig_dtype)
+            self.assertIs(output.dtype, orig_dtype)
 
         reduce_scatter = functools.partial(
             reduce_scatter_with_assert, self, orig_reduce_scatter, assert_fn
@@ -266,7 +268,7 @@ class TestFullyShardMixedPrecisionTraining(FSDPTestContinuous):
         )
 
         torch.manual_seed(42 + self.rank + 1)
-        inp = torch.randn((4, 16), device=self.device_type, dtype=param_dtype)
+        inp = torch.randn((4, 16), device=device, dtype=param_dtype)
         copy_in_dtypes = []
         for iter_idx in range(4):
             optim.zero_grad(set_to_none=(iter_idx % 2 == 0))
@@ -316,35 +318,40 @@ class TestFullyShardMixedPrecisionTraining(FSDPTestContinuous):
     @unittest.skipIf(DISTRIBUTED_BACKEND != "nccl", "Requires NCCL backend")
     @requires_nccl_version((2, 10), "Need NCCL 2.10+ for bf16 collectives")
     def test_reduce_dtype(self, device):
+        device = torch.device(device).type
         self.run_subtests(
             {
+                "device": [device],
                 "reshard_after_forward": [False, True],
                 "use_shard_placement_fn": [False, True],
                 "native_copy": [False, True],
             },
             self._test_reduce_dtype_fp32_reduce,
         )
-        self._test_reduce_dtype_fp32_reduce(2, False, False)
+        self._test_reduce_dtype_fp32_reduce(device, 2, False, False)
         use_shard_placement_fn_vals = (
             self._get_use_shard_placement_fn_vals_for_bf16_reduce()
         )
         self.run_subtests(
             {
+                "device": [device],
                 "reshard_after_forward": [False, True],
                 "use_shard_placement_fn": use_shard_placement_fn_vals,
             },
             self._test_reduce_dtype_bf16_reduce,
         )
-        self._test_reduce_dtype_bf16_reduce(2, False)
+        self._test_reduce_dtype_bf16_reduce(device, 2, False)
 
     def _test_reduce_dtype_fp32_reduce(
         self,
+        device: str,
         reshard_after_forward: bool | int,
         use_shard_placement_fn: bool,
         native_copy: bool,
     ):
         param_dtype, reduce_dtype = torch.bfloat16, torch.float32
         ref_model, ref_optim, model, optim = self._init_models_and_optims(
+            device,
             reshard_after_forward,
             param_dtype=param_dtype,
             reduce_dtype=reduce_dtype,
@@ -357,13 +364,13 @@ class TestFullyShardMixedPrecisionTraining(FSDPTestContinuous):
         orig_reduce_scatter = dist.reduce_scatter_single
 
         def assert_fn(output: torch.Tensor):
-            self.assertEqual(output.dtype, reduce_dtype)
+            self.assertIs(output.dtype, reduce_dtype)
 
         reduce_scatter = functools.partial(
             reduce_scatter_with_assert, self, orig_reduce_scatter, assert_fn
         )
         torch.manual_seed(42 + self.rank + 1)
-        inp = torch.randn((4, 16), device=self.device_type, dtype=param_dtype)
+        inp = torch.randn((4, 16), device=device, dtype=param_dtype)
         for iter_idx in range(4):
             optim.zero_grad(set_to_none=(iter_idx % 2 == 0))
             fsdp_loss = model(inp).sum()
@@ -396,8 +403,9 @@ class TestFullyShardMixedPrecisionTraining(FSDPTestContinuous):
     @unittest.skipIf(DISTRIBUTED_BACKEND != "nccl", "Requires NCCL backend")
     @requires_nccl_version((2, 10), "Need NCCL 2.10+ for bf16 collectives")
     def test_per_param_mixed_precision(self, device):
+        device = torch.device(device).type
         torch.manual_seed(42)
-        model = KDAStyleTransformer().to(self.device_type)
+        model = KDAStyleTransformer().to(device)
         ref_model = copy.deepcopy(model)
         ref_compute_model = copy.deepcopy(model)
         reduce_dtype = torch.float32
@@ -440,9 +448,9 @@ class TestFullyShardMixedPrecisionTraining(FSDPTestContinuous):
         reduce_scatter = functools.partial(
             reduce_scatter_with_assert, self, orig_reduce_scatter, record_dtype
         )
-        tokens = (torch.arange(16, device=self.device_type) + self.rank).remainder(16)
+        tokens = (torch.arange(16, device=device) + self.rank).remainder(16)
         tokens = tokens.view(2, 8)
-        residual = torch.randn(2, 8, 16, device=self.device_type)
+        residual = torch.randn(2, 8, 16, device=device)
         ref_residual = residual.to(torch.bfloat16)
 
         output = model(tokens, residual)
@@ -481,6 +489,8 @@ class TestFullyShardMixedPrecisionTraining(FSDPTestContinuous):
     @skipIfRocmVersionLessThan((7, 0))
     @skip_if_lt_x_gpu(2)
     def test_reduce_dtype_after_frozen_first_forward(self, device):
+        device = torch.device(device).type
+
         class Model(nn.Module):
             def __init__(self):
                 super().__init__()
@@ -496,11 +506,11 @@ class TestFullyShardMixedPrecisionTraining(FSDPTestContinuous):
             param_dtype=torch.bfloat16,
             reduce_dtype=torch.float32,
         )
-        model = Model().to(self.device_type)
+        model = Model().to(device)
         fully_shard(model, mp_policy=mp_policy)
         model.requires_grad_(False)
 
-        inp = torch.randn((4, 16), device=self.device_type)
+        inp = torch.randn((4, 16), device=device)
         with torch.no_grad():
             model(inp)
 
@@ -513,7 +523,7 @@ class TestFullyShardMixedPrecisionTraining(FSDPTestContinuous):
         orig_reduce_scatter = dist.reduce_scatter_single
 
         def assert_fn(output: torch.Tensor):
-            self.assertEqual(output.dtype, torch.float32)
+            self.assertIs(output.dtype, torch.float32)
 
         reduce_scatter = functools.partial(
             reduce_scatter_with_assert, self, orig_reduce_scatter, assert_fn
@@ -531,10 +541,14 @@ class TestFullyShardMixedPrecisionTraining(FSDPTestContinuous):
                 self.assertEqual(param.grad.dtype, torch.float32)
 
     def _test_reduce_dtype_bf16_reduce(
-        self, reshard_after_forward: bool | int, use_shard_placement_fn: bool
+        self,
+        device: str,
+        reshard_after_forward: bool | int,
+        use_shard_placement_fn: bool,
     ):
         param_dtype, reduce_dtype = torch.float32, torch.bfloat16
         ref_model, ref_optim, model, optim = self._init_models_and_optims(
+            device,
             reshard_after_forward,
             param_dtype=param_dtype,
             reduce_dtype=reduce_dtype,
@@ -544,13 +558,13 @@ class TestFullyShardMixedPrecisionTraining(FSDPTestContinuous):
         orig_reduce_scatter = dist.reduce_scatter_single
 
         def assert_fn(output: torch.Tensor):
-            self.assertEqual(output.dtype, reduce_dtype)
+            self.assertIs(output.dtype, reduce_dtype)
 
         reduce_scatter = functools.partial(
             reduce_scatter_with_assert, self, orig_reduce_scatter, assert_fn
         )
         torch.manual_seed(42 + self.rank + 1)
-        inp = torch.randn((4, 16), device=self.device_type, dtype=param_dtype)
+        inp = torch.randn((4, 16), device=device, dtype=param_dtype)
         for iter_idx in range(4):
             optim.zero_grad(set_to_none=(iter_idx % 2 == 0))
             fsdp_loss = model(inp).sum()
@@ -584,8 +598,10 @@ class TestFullyShardMixedPrecisionTraining(FSDPTestContinuous):
         bf16 compute and fp32 reduction accumulates the unsharded gradients in
         fp32, with either the default or an explicit reduction dtype.
         """
+        device = torch.device(device).type
         self.run_subtests(
             {
+                "device": [device],
                 "reshard_after_forward": [True, False],
                 "reduce_dtype": [None, torch.float32],
             },
@@ -593,7 +609,7 @@ class TestFullyShardMixedPrecisionTraining(FSDPTestContinuous):
         )
 
     def _test_grad_acc_with_reduce_dtype(
-        self, reshard_after_forward: bool, reduce_dtype: torch.dtype | None
+        self, device: str, reshard_after_forward: bool, reduce_dtype: torch.dtype | None
     ):
         torch.manual_seed(42)
         param_dtype = torch.bfloat16
@@ -604,7 +620,7 @@ class TestFullyShardMixedPrecisionTraining(FSDPTestContinuous):
         # To emulate the mixed precision implementation where forward/backward
         # compute use bf16 and optimizer uses fp32, we maintain both an fp32
         # and a bf16 copy of the reference model
-        ref_model = copy.deepcopy(model).to(self.device_type)
+        ref_model = copy.deepcopy(model).to(device)
         ref_model_compute = copy.deepcopy(ref_model).to(param_dtype)
         ref_optim = torch.optim.Adam(ref_model.parameters(), lr=1e-2)
         for mlp in model:
@@ -618,13 +634,12 @@ class TestFullyShardMixedPrecisionTraining(FSDPTestContinuous):
         orig_reduce_scatter = dist.reduce_scatter_single
 
         def assert_fn(output: torch.Tensor):
-            self.assertEqual(output.dtype, torch.float32)
+            self.assertIs(output.dtype, torch.float32)
 
         reduce_scatter = functools.partial(
             reduce_scatter_with_assert, self, orig_reduce_scatter, assert_fn
         )
         torch.manual_seed(42 + self.rank + 1)
-        device = self.device_type
         # Train on the same input to avoid loss explosion
         num_microbatches = 4
         inp = torch.randn((2 * num_microbatches, 16), device=device, dtype=param_dtype)
@@ -689,7 +704,7 @@ class TestFullyShardMixedPrecisionTraining(FSDPTestContinuous):
 
     @skip_if_lt_x_gpu(2)
     def test_grad_dtype_deferred_upcast_keeps_fp32_grad(self, device):
-        device = self.device_type
+        device = torch.device(device).type
 
         class Model(nn.Module):
             def __init__(self):
@@ -710,7 +725,7 @@ class TestFullyShardMixedPrecisionTraining(FSDPTestContinuous):
 
     @skip_if_lt_x_gpu(2)
     def test_grad_dtype_accumulation_skips_upcast(self, device):
-        device = self.device_type
+        device = torch.device(device).type
 
         class Model(nn.Module):
             def __init__(self):
@@ -730,7 +745,7 @@ class TestFullyShardMixedPrecisionTraining(FSDPTestContinuous):
         # 256 + 1 is 256 in bf16
         for value, sync in ((256.0, False), (1.0, False), (-256.0, True)):
             model.set_requires_gradient_sync(sync)
-            inp = torch.full((8,), value, device=self.device_type)
+            inp = torch.full((8,), value, device=device)
             model(inp).backward()
             self.assertEqual(unsharded_weight.grad_dtype, torch.float32)
         # Only the gradient that starts accumulation is cast; AccumulateGrad
@@ -740,12 +755,11 @@ class TestFullyShardMixedPrecisionTraining(FSDPTestContinuous):
 
     @skip_if_lt_x_gpu(2)
     def test_grad_dtype_upcasts_before_tp_all_reduce(self, device):
+        device = torch.device(device).type
         mesh = init_device_mesh(
-            self.device_type, (self.world_size // 2, 2), mesh_dim_names=("dp", "tp")
+            device, (self.world_size // 2, 2), mesh_dim_names=("dp", "tp")
         )
         tp_mesh = mesh["tp"]
-
-        device = self.device_type
 
         class Model(nn.Module):
             def __init__(self):
@@ -768,17 +782,18 @@ class TestFullyShardMixedPrecisionTraining(FSDPTestContinuous):
         )
         # The weight's gradient is Partial over TP, and 256 + 1 is 256 in bf16
         value = 256.0 if tp_mesh.get_local_rank() == 0 else 1.0
-        local_inp = torch.full((1, 8), value, device=self.device_type, dtype=torch.bfloat16)
+        local_inp = torch.full((1, 8), value, device=device, dtype=torch.bfloat16)
         model(DTensor.from_local(local_inp, tp_mesh, [Shard(0)])).backward()
         self.assertEqual(
-            model.weight.grad.full_tensor(), torch.full((8,), 257.0, device=self.device_type)
+            model.weight.grad.full_tensor(), torch.full((8,), 257.0, device=device)
         )
 
     @skip_if_lt_x_gpu(2)
     def test_grad_dtype_restored_after_deferred_upcast(self, device):
-        model = nn.Linear(8, 8, bias=False, device=self.device_type)
+        device = torch.device(device).type
+        model = nn.Linear(8, 8, bias=False, device=device)
         fully_shard(model, mp_policy=MixedPrecisionPolicy(param_dtype=torch.bfloat16))
-        inp = torch.ones(2, 8, device=self.device_type)
+        inp = torch.ones(2, 8, device=device)
         # The output hooks run after pre-forward defers the upcast
         out = model(inp)
         out.register_hook(lambda grad: model.set_requires_gradient_sync(False))
@@ -802,7 +817,8 @@ class TestFullyShardMixedPrecisionTraining(FSDPTestContinuous):
 
     @skip_if_lt_x_gpu(2)
     def test_grad_dtype_chosen_in_forward(self, device):
-        model = nn.Linear(8, 8, bias=False, device=self.device_type)
+        device = torch.device(device).type
+        model = nn.Linear(8, 8, bias=False, device=device)
         fully_shard(model, mp_policy=MixedPrecisionPolicy(param_dtype=torch.bfloat16))
         model.unshard()
         weight = model.weight
@@ -810,7 +826,7 @@ class TestFullyShardMixedPrecisionTraining(FSDPTestContinuous):
         fwd_dtypes, bwd_dtypes = [], []
         model.register_forward_hook(lambda *_: fwd_dtypes.append(weight.grad_dtype))
         weight.register_hook(lambda _: bwd_dtypes.append(weight.grad_dtype))
-        inp = torch.ones(2, 8, device=self.device_type)
+        inp = torch.ones(2, 8, device=device)
         # The backward keeps its forward's choice even if gradient sync changes
         # in between, so a compiled backward can use the forward's grad_dtype
         for forward_sync, backward_sync in ((True, True), (False, True), (True, False)):
@@ -827,10 +843,11 @@ class TestFullyShardMixedPrecisionTraining(FSDPTestContinuous):
 
     @skip_if_lt_x_gpu(2)
     def test_grad_dtype_outside_forward_and_backward(self, device):
-        model = nn.Linear(8, 8, bias=False, device=self.device_type)
+        device = torch.device(device).type
+        model = nn.Linear(8, 8, bias=False, device=device)
         fully_shard(model, mp_policy=MixedPrecisionPolicy(param_dtype=torch.bfloat16))
         with torch.no_grad():
-            model(torch.ones(1, 8, device=self.device_type))
+            model(torch.ones(1, 8, device=device))
         # Gradients computed from the unsharded weight without its module's
         # forward get autograd's upcast, so they accumulate in fp32
         model.unshard()
@@ -838,13 +855,15 @@ class TestFullyShardMixedPrecisionTraining(FSDPTestContinuous):
         self.assertEqual(weight.grad_dtype, torch.float32)
         # 256 + 1 is 256 in bf16
         for value in (256.0, 1.0):
-            inp = torch.full((1, 8), value, device=self.device_type, dtype=torch.bfloat16)
+            inp = torch.full((1, 8), value, device=device, dtype=torch.bfloat16)
             (inp @ weight.t()).sum().backward()
-        self.assertEqual(weight.grad, torch.full((8, 8), 257.0, device=self.device_type))
+        self.assertEqual(weight.grad, torch.full((8, 8), 257.0, device=device))
         model.reshard()
 
     @skip_if_lt_x_gpu(2)
     def test_grad_dtype_zero_bubble_weight_passes(self, device):
+        device = torch.device(device).type
+
         class Block(nn.Module):
             def __init__(self):
                 super().__init__()
@@ -854,7 +873,7 @@ class TestFullyShardMixedPrecisionTraining(FSDPTestContinuous):
                 return x + self.lin(x)
 
         torch.manual_seed(42)
-        model = nn.Sequential(Block(), Block()).to(self.device_type)
+        model = nn.Sequential(Block(), Block()).to(device)
         ref_model = copy.deepcopy(model).bfloat16()
         mp_policy = MixedPrecisionPolicy(param_dtype=torch.bfloat16)
         for block in model:
@@ -863,7 +882,7 @@ class TestFullyShardMixedPrecisionTraining(FSDPTestContinuous):
         model.set_manual_backward_finalization(True)
         # Microbatches of very different magnitudes only sum exactly in fp32
         inps = [
-            (torch.randn(4, 8, device=self.device_type) * 10.0**i).requires_grad_()
+            (torch.randn(4, 8, device=device) * 10.0**i).requires_grad_()
             for i in range(4)
         ]
         outs = [model(inp) for inp in inps]
@@ -879,7 +898,7 @@ class TestFullyShardMixedPrecisionTraining(FSDPTestContinuous):
         for groups in param_groups:
             stage_backward_weight(model.parameters(), groups)
             self.assertEqual(model[0].lin.weight.grad.dtype, torch.float32)
-        ref_grad = torch.zeros(8, 8, device=self.device_type)
+        ref_grad = torch.zeros(8, 8, device=device)
         for inp in inps:
             ref_model.zero_grad()
             ref_model(inp.detach().bfloat16()).float().pow(2).sum().backward()
@@ -891,7 +910,7 @@ class TestFullyShardMixedPrecisionTraining(FSDPTestContinuous):
 
     @skip_if_lt_x_gpu(2)
     def test_grad_dtype_fixed_for_all_gather_extensions(self, device):
-        device = self.device_type
+        device = torch.device(device).type
 
         class Model(nn.Module):
             def __init__(self):
@@ -913,15 +932,16 @@ class TestFullyShardMixedPrecisionTraining(FSDPTestContinuous):
         # 256 + 1 is 256 in bf16
         for value, sync in ((256.0, False), (1.0, False), (-256.0, True)):
             model.set_requires_gradient_sync(sync)
-            model(torch.full((8,), value, device=self.device_type)).backward()
+            model(torch.full((8,), value, device=device)).backward()
         # Not deferred, so autograd upcasts every gradient
         self.assertEqual(fwd_dtypes, [torch.float32] * 3)
         self.assertEqual(grad_dtypes, [torch.float32] * 3)
         grad = model.weight.grad.full_tensor()
-        self.assertEqual(grad, torch.ones(8, device=self.device_type))
+        self.assertEqual(grad, torch.ones(8, device=device))
 
     @skip_if_lt_x_gpu(2)
     def test_grad_dtype_seen_by_all_gather_extension_compute(self, device):
+        device = torch.device(device).type
         seen = []
 
         class GradDtypeMul(torch.autograd.Function):
@@ -939,8 +959,6 @@ class TestFullyShardMixedPrecisionTraining(FSDPTestContinuous):
                 (inp,) = ctx.saved_tensors
                 return None, (grad_out.float() * inp.float()).to(ctx.grad_dtype)
 
-        device = self.device_type
-
         class Model(nn.Module):
             def __init__(self):
                 super().__init__()
@@ -954,7 +972,7 @@ class TestFullyShardMixedPrecisionTraining(FSDPTestContinuous):
         add_all_gather_extension(model.weight)
         # (1 + 2^-7)^2 is not representable in bf16
         value = 1 + 2**-7
-        inp = torch.full((8,), value, device=self.device_type)
+        inp = torch.full((8,), value, device=device)
         out = model(inp)
         out.backward(torch.full_like(out, value))
         self.assertEqual(seen, [torch.float32])
@@ -963,7 +981,7 @@ class TestFullyShardMixedPrecisionTraining(FSDPTestContinuous):
 
     @skip_if_lt_x_gpu(2)
     def test_grad_pending_all_reduce_buffer(self, device):
-        device = self.device_type
+        device = torch.device(device).type
 
         class Model(nn.Module):
             def __init__(self):
@@ -1068,6 +1086,8 @@ class TestFullyShardMixedPrecisionTraining(FSDPTestContinuous):
 
     @skip_if_lt_x_gpu(2)
     def test_grad_dtype_unused_last_microbatch(self, device):
+        device = torch.device(device).type
+
         class Model(nn.Module):
             def __init__(self):
                 super().__init__()
@@ -1080,7 +1100,7 @@ class TestFullyShardMixedPrecisionTraining(FSDPTestContinuous):
                     out = out + self.second(inp)
                 return out
 
-        model = Model().to(self.device_type)
+        model = Model().to(device)
         for param in model.parameters():
             param.grad_dtype = torch.bfloat16
         mp_policy = MixedPrecisionPolicy(
@@ -1088,7 +1108,7 @@ class TestFullyShardMixedPrecisionTraining(FSDPTestContinuous):
         )
         for module in (model.first, model.second, model):
             fully_shard(module, mp_policy=mp_policy)
-        inp = torch.arange(16, device=self.device_type, dtype=torch.bfloat16).reshape(2, 8)
+        inp = torch.arange(16, device=device, dtype=torch.bfloat16).reshape(2, 8)
         inp = inp / 16 + self.rank / 8
         model.set_requires_gradient_sync(False)
         model(inp, True).sum().backward()
@@ -1119,12 +1139,13 @@ class TestFullyShardMixedPrecisionTraining(FSDPTestContinuous):
 
     @skip_if_lt_x_gpu(2)
     def test_grad_dtype_zero_grad_after_forward(self, device):
-        model = nn.Linear(8, 8, device=self.device_type, dtype=torch.bfloat16)
+        device = torch.device(device).type
+        model = nn.Linear(8, 8, device=device, dtype=torch.bfloat16)
         for param in model.parameters():
             param.grad_dtype = torch.float32
         fully_shard(model, mp_policy=MixedPrecisionPolicy(reduce_dtype=torch.float32))
         model.set_requires_gradient_sync(False)
-        inp = torch.arange(16, device=self.device_type, dtype=torch.bfloat16).reshape(2, 8)
+        inp = torch.arange(16, device=device, dtype=torch.bfloat16).reshape(2, 8)
         inp = inp / 16 + self.rank / 8
         for _ in range(2):
             model(inp).sum().backward()
@@ -1135,7 +1156,7 @@ class TestFullyShardMixedPrecisionTraining(FSDPTestContinuous):
         loss.backward()
         expected_grads = (
             inp.float().sum(dim=0).expand(8, -1),
-            torch.full((8,), 2.0, device=self.device_type),
+            torch.full((8,), 2.0, device=device),
         )
         for param in model.parameters():
             self.assertIsNone(param.grad)
@@ -1147,6 +1168,8 @@ class TestFullyShardMixedPrecisionTraining(FSDPTestContinuous):
 
     @skip_if_lt_x_gpu(2)
     def test_grad_dtype_unused_parameters(self, device):
+        device = torch.device(device).type
+
         class Model(nn.Module):
             def __init__(self):
                 super().__init__()
@@ -1156,16 +1179,14 @@ class TestFullyShardMixedPrecisionTraining(FSDPTestContinuous):
             def forward(self, inp, use_first):
                 return self.first(inp) if use_first else self.second(inp)
 
-        model = Model().to(self.device_type, torch.bfloat16)
+        model = Model().to(device, torch.bfloat16)
         for linear in (model.first, model.second):
             linear.weight.grad_dtype = torch.float32
         fully_shard(model)
         model.set_reduce_scatter_unused_params(True)
         # Only rank 0 uses the first module, so every rank reduces both
         # computed and zero gradients
-        inp = torch.full(
-            (1, 1), self.rank + 1, device=self.device_type, dtype=torch.bfloat16
-        )
+        inp = torch.full((1, 1), self.rank + 1, device=device, dtype=torch.bfloat16)
         copy_in_dtypes = []
         with (
             patch.object(
@@ -1196,12 +1217,13 @@ class TestFullyShardMixedPrecisionTraining(FSDPTestContinuous):
 
     @skip_if_lt_x_gpu(2)
     def test_grad_dtype_mixed_group_frees_reduce_output(self, device):
+        device = torch.device(device).type
         for fp32_param_name in ("bias", "weight"):
-            model = nn.Linear(16, 16, device=self.device_type, dtype=torch.bfloat16)
+            model = nn.Linear(16, 16, device=device, dtype=torch.bfloat16)
             getattr(model, fp32_param_name).grad_dtype = torch.float32
             fully_shard(model)
             model(
-                torch.ones(2, 16, device=self.device_type, dtype=torch.bfloat16)
+                torch.ones(2, 16, device=device, dtype=torch.bfloat16)
             ).sum().backward()
             for param in model.parameters():
                 actual = param.grad.full_tensor()
@@ -1221,6 +1243,7 @@ class TestFullyShardMixedPrecisionTraining(FSDPTestContinuous):
     def test_native_copy_in_mixed_grad_dtypes(self, device):
         # Mixes the Linear's deferred bf16 Shard(1) gradient with the fp32
         # norm's. The default copy-in reorders the former; the native one doesn't.
+        device = torch.device(device).type
         copy_ins: list[tuple[list[torch.dtype], list[int] | None]] = []
 
         class RecordCopyIns(TorchDispatchMode):
@@ -1240,13 +1263,13 @@ class TestFullyShardMixedPrecisionTraining(FSDPTestContinuous):
             param_dtype_override_fn=lambda p: torch.float32 if p.ndim == 1 else None,
         )
         torch.manual_seed(42 + self.rank)
-        inp = torch.randn(4, 16, device=self.device_type)
+        inp = torch.randn(4, 16, device=device)
         models = []
         for input_fn in (None, reduce_scatter_input_fn_with_native_copy):
             torch.manual_seed(42)
             model = nn.Sequential(
-                nn.Linear(16, 16, bias=False, device=self.device_type),
-                nn.RMSNorm(16, device=self.device_type),
+                nn.Linear(16, 16, bias=False, device=device),
+                nn.RMSNorm(16, device=device),
             )
             fully_shard(model, mp_policy=mp_policy, shard_placement_fn=placement_fn)
             model.set_reduce_scatter_input_fn(input_fn)
@@ -1267,8 +1290,10 @@ class TestFullyShardMixedPrecisionTraining(FSDPTestContinuous):
         structured (dataclass, nested dataclass, NamedTuple) activations
         between FSDP-wrapped modules, with and without mixed precision.
         """
+        device = torch.device(device).type
         self.run_subtests(
             {
+                "device": [device],
                 "container_type": ["nested_dataclass"],
                 "mp_config": [
                     (None, None),  # fp32
@@ -1280,6 +1305,7 @@ class TestFullyShardMixedPrecisionTraining(FSDPTestContinuous):
         )
         self.run_subtests(
             {
+                "device": [device],
                 "container_type": ["dataclass", "namedtuple"],
                 "mp_config": [(torch.bfloat16, torch.float32)],
             },
@@ -1288,6 +1314,7 @@ class TestFullyShardMixedPrecisionTraining(FSDPTestContinuous):
 
     def _test_structured_input_output(
         self,
+        device: str,
         container_type: str,
         mp_config: tuple[torch.dtype | None, torch.dtype | None],
     ):
@@ -1374,7 +1401,7 @@ class TestFullyShardMixedPrecisionTraining(FSDPTestContinuous):
             ContainerModule(container_type, dim),
             FromContainer(container_type),
         )
-        ref_model = copy.deepcopy(model).to(self.device_type)
+        ref_model = copy.deepcopy(model).to(device)
 
         mp_policy = MixedPrecisionPolicy(
             param_dtype=param_dtype, reduce_dtype=reduce_dtype
@@ -1391,7 +1418,7 @@ class TestFullyShardMixedPrecisionTraining(FSDPTestContinuous):
 
         torch.manual_seed(1)  # same on all ranks
         for iter_idx in range(3):
-            global_inp = torch.rand((global_batch_size, dim), device=self.device_type)
+            global_inp = torch.rand((global_batch_size, dim), device=device)
             local_inp = global_inp[
                 self.rank * local_batch_size : (self.rank + 1) * local_batch_size
             ].detach()
@@ -1442,9 +1469,10 @@ class TestFullyShardMixedPrecisionTraining(FSDPTestContinuous):
     @skip_if_lt_x_gpu(2)
     @requires_nccl_version((2, 10), "Need NCCL 2.10+ for bf16 collectives")
     def test_no_warmup_jvp_reshard_after_forward_false(self, device):
+        device = torch.device(device).type
         dtype = torch.bfloat16
         mesh = init_device_mesh(
-            self.device_type,
+            device,
             (self.world_size,),
             mesh_dim_names=("fsdp",),
         )
@@ -1466,9 +1494,9 @@ class TestFullyShardMixedPrecisionTraining(FSDPTestContinuous):
                 reshard_after_forward=False,
             )
 
-        gen = torch.Generator(self.device_type)
+        gen = torch.Generator(device)
         for idx, module in enumerate((enc, dec)):
-            module.to_empty(device=self.device_type)
+            module.to_empty(device=device)
             with torch.no_grad():
                 module.weight.normal_(
                     std=module.in_features**-0.5,
@@ -1477,20 +1505,20 @@ class TestFullyShardMixedPrecisionTraining(FSDPTestContinuous):
 
         x = torch.randn(
             (128,),
-            device=self.device_type,
+            device=device,
             dtype=dtype,
             generator=gen.manual_seed(0),
         )
         primal = torch.randn(
             (320,),
-            device=self.device_type,
+            device=device,
             dtype=dtype,
             generator=gen.manual_seed(1),
             requires_grad=True,
         )
         tangent = torch.randn(
             (320,),
-            device=self.device_type,
+            device=device,
             dtype=dtype,
             generator=gen.manual_seed(2),
         )
@@ -1513,9 +1541,9 @@ class TestFullyShardMixedPrecisionCasts(FSDPTestMultiThread):
     def world_size(self) -> int:
         return 2
 
-    @skip_if_lt_x_gpu(1)
     def test_float16_on_one_submodule(self, device):
-        x = torch.zeros(2, 100, device=self.device_type)
+        device = torch.device(device).type
+        x = torch.zeros(2, 100, device=device)
 
         # Subtest 1: use fp16 on the second child submodule -- does not require
         # any additional casting logic
@@ -1523,7 +1551,7 @@ class TestFullyShardMixedPrecisionCasts(FSDPTestMultiThread):
         model = SaveForwardInputsModel(
             forward_inputs,
             cast_forward_inputs=False,
-        ).to(self.device_type)
+        ).to(device)
         fully_shard(model.c2, mp_policy=MixedPrecisionPolicy(param_dtype=torch.float16))
         fully_shard(model)
         model(x).sum().backward()
@@ -1536,7 +1564,7 @@ class TestFullyShardMixedPrecisionCasts(FSDPTestMultiThread):
         forward_inputs: dict[nn.Module, torch.Tensor] = {}
         model = SaveForwardInputsModel(
             forward_inputs=forward_inputs, cast_forward_inputs=True
-        ).to(self.device_type)
+        ).to(device)
         fully_shard(
             model.c2,
             mp_policy=MixedPrecisionPolicy(
@@ -1554,7 +1582,7 @@ class TestFullyShardMixedPrecisionCasts(FSDPTestMultiThread):
         forward_inputs: dict[nn.Module, torch.Tensor] = {}
         model = SaveForwardInputsModel(
             forward_inputs=forward_inputs, cast_forward_inputs=False
-        ).to(self.device_type)
+        ).to(device)
         fully_shard(
             model.c1,
             mp_policy=MixedPrecisionPolicy(
@@ -1567,14 +1595,16 @@ class TestFullyShardMixedPrecisionCasts(FSDPTestMultiThread):
         self.assertEqual(forward_inputs[model.c1].dtype, torch.float16)
         self.assertEqual(forward_inputs[model.c2].dtype, torch.float32)
 
-    @skip_if_lt_x_gpu(1)
     def test_submodules_with_external_inputs(self, device):
+        device = torch.device(device).type
         self.run_subtests(
-            {"enable_submodule_cast": [False, True]},
+            {"device": [device], "enable_submodule_cast": [False, True]},
             self._test_submodules_with_external_inputs,
         )
 
-    def _test_submodules_with_external_inputs(self, enable_submodule_cast: bool):
+    def _test_submodules_with_external_inputs(
+        self, device: str, enable_submodule_cast: bool
+    ):
         class ToyModule(nn.Module):
             def __init__(self, forward_inputs: dict[str, torch.Tensor]) -> None:
                 super().__init__()
@@ -1585,8 +1615,6 @@ class TestFullyShardMixedPrecisionCasts(FSDPTestMultiThread):
                 self.forward_inputs["l2_input_x"] = x
                 self.forward_inputs["l2_input_y"] = y
                 return self.l(x)
-
-        device = self.device_type
 
         class ToyModel(nn.Module):
             def __init__(self, forward_inputs: dict[str, torch.Tensor]) -> None:
@@ -1603,8 +1631,8 @@ class TestFullyShardMixedPrecisionCasts(FSDPTestMultiThread):
                 return self.l2(self.l1(x), y)
 
         forward_inputs: dict[str, torch.Tensor] = {}
-        model = ToyModel(forward_inputs).to(self.device_type)
-        x = torch.zeros(2, 100, device=self.device_type, dtype=torch.float32)
+        model = ToyModel(forward_inputs).to(device)
+        x = torch.zeros(2, 100, device=device, dtype=torch.float32)
         fully_shard(
             model.l2,
             mp_policy=MixedPrecisionPolicy(
@@ -1623,21 +1651,23 @@ class TestFullyShardMixedPrecisionCasts(FSDPTestMultiThread):
             torch.float16 if enable_submodule_cast else torch.float32,
         )
 
-    @skip_if_lt_x_gpu(1)
     @requires_nccl_version((2, 10), "Need NCCL 2.10+ for bf16 collectives")
     def test_checkpoint_recompute_casts_forward_inputs(self, device):
+        device = torch.device(device).type
         self._test_checkpoint_recompute_casts(
+            device,
             recompute_cast="input",
         )
 
-    @skip_if_lt_x_gpu(1)
     @requires_nccl_version((2, 10), "Need NCCL 2.10+ for bf16 collectives")
     def test_checkpoint_recompute_casts_outputs(self, device):
+        device = torch.device(device).type
         self._test_checkpoint_recompute_casts(
+            device,
             recompute_cast="output",
         )
 
-    def _test_checkpoint_recompute_casts(self, recompute_cast: str):
+    def _test_checkpoint_recompute_casts(self, device: str, recompute_cast: str):
         class RecordingLinear(nn.Linear):
             def __init__(self) -> None:
                 super().__init__(1, 1)
@@ -1687,11 +1717,11 @@ class TestFullyShardMixedPrecisionCasts(FSDPTestMultiThread):
             raise AssertionError(f"Unknown recompute_cast: {recompute_cast}")
 
         torch.manual_seed(42)
-        model = Model(checkpoint_input_dtype).to(self.device_type)
+        model = Model(checkpoint_input_dtype).to(device)
         fully_shard(model.linear1, mp_policy=mp_policy)
         fully_shard(model, mp_policy=mp_policy)
 
-        inp = torch.randn(8, 1, device=self.device_type)
+        inp = torch.randn(8, 1, device=device)
         model(inp).backward()
         if recompute_cast == "input":
             self.assertEqual(
@@ -1704,19 +1734,19 @@ class TestFullyShardMixedPrecisionCasts(FSDPTestMultiThread):
                 [torch.float32, torch.float32],
             )
 
-    @skip_if_lt_x_gpu(1)
     @unittest.skipIf(DISTRIBUTED_BACKEND != "nccl", "Requires NCCL backend")
     @requires_nccl_version((2, 10), "Need NCCL 2.10+ for bf16 collectives")
     def test_norm_modules_bf16(self, device):
+        device = torch.device(device).type
         mp_policy = MixedPrecisionPolicy(param_dtype=torch.bfloat16)
-        self._test_norm_modules(mp_policy)
+        self._test_norm_modules(device, mp_policy)
 
-    @skip_if_lt_x_gpu(1)
     def test_norm_modules_fp16(self, device):
+        device = torch.device(device).type
         mp_policy = MixedPrecisionPolicy(param_dtype=torch.float16)
-        self._test_norm_modules(mp_policy)
+        self._test_norm_modules(device, mp_policy)
 
-    def _test_norm_modules(self, mp_policy: MixedPrecisionPolicy):
+    def _test_norm_modules(self, device: str, mp_policy: MixedPrecisionPolicy):
         def inner(model: nn.Module, x: torch.Tensor):
             # Run forward and backward to check for no type mismatch errors
             z = model(x)
@@ -1742,7 +1772,7 @@ class TestFullyShardMixedPrecisionCasts(FSDPTestMultiThread):
         model = nn.Sequential(nn.Conv2d(1, 5, 3), nn.BatchNorm2d(5), nn.Conv2d(5, 4, 3))
         for module in (model[0], model[1], model[2], model):
             fully_shard(module, mp_policy=mp_policy)
-        if TEST_CUDA or TEST_XPU:
+        if device in ("cuda", "xpu"):
             with self.assertRaisesRegex(
                 RuntimeError,
                 "Expected running_mean to have type",
@@ -1768,14 +1798,14 @@ class TestFullyShardMixedPrecisionCasts(FSDPTestMultiThread):
             fully_shard(module, mp_policy=mp_policy)
         inner(model, torch.randn((3, 1, 9, 9)))
 
-    @skip_if_lt_x_gpu(1)
     def test_clamp_reduce_dtype(self, device):
         # Initialize the model directly in bf16
+        device = torch.device(device).type
         init_dtype = torch.bfloat16
         model = nn.Sequential(
             nn.Linear(32, 32, dtype=init_dtype),
             nn.Linear(32, 32, dtype=init_dtype),
-        ).to(self.device_type)
+        ).to(device)
         mp_policy = MixedPrecisionPolicy(
             param_dtype=torch.bfloat16, reduce_dtype=torch.bfloat16
         )
@@ -1790,25 +1820,26 @@ class TestFullyShardMixedPrecisionCasts(FSDPTestMultiThread):
         model.to(torch.float32)
         orig_reduce_scatter = dist.reduce_scatter_single
 
+        # Autograd workers may not have the test thread's tolerance settings.
         def assert_fn(output: torch.Tensor):
-            self.assertEqual(output.dtype, torch.bfloat16)
+            self.assertIs(output.dtype, torch.bfloat16)
 
         reduce_scatter = functools.partial(
             reduce_scatter_with_assert, self, orig_reduce_scatter, assert_fn
         )
         with patch_reduce_scatter(reduce_scatter):
-            inp = torch.randn((4, 32), device=self.device_type)
+            inp = torch.randn((4, 32), device=device)
             loss = model(inp).sum()
             loss.backward()
 
-    @skip_if_lt_x_gpu(1)
     def test_reduce_scatter_unused_params_rejects_grad_dtype_none(self, device):
-        model = nn.Linear(2, 2, device=self.device_type)
+        device = torch.device(device).type
+        model = nn.Linear(2, 2, device=device)
         model.weight.grad_dtype = None
         model.weight.requires_grad_(False)
         fully_shard(model)
         model.set_reduce_scatter_unused_params(True)
-        inp = torch.ones(1, 2, device=self.device_type)
+        inp = torch.ones(1, 2, device=device)
         # Frozen parameters never need zero gradients
         model(inp).sum().backward()
         self.assertIsNone(model.weight.grad)
