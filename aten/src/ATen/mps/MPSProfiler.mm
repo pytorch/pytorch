@@ -371,7 +371,10 @@ void MPSProfiler::endProfileKernel(const void* handle, MPSStream* stream, SyncTy
     [stream->commandBuffer() addCompletedHandler:^(id<MTLCommandBuffer> cb) {
       gpuTime->set_value((cb.GPUEndTime - cb.GPUStartTime) * 1e6);
     }];
-    stream->synchronize(SyncType::COMMIT);
+    syncType = SyncType::COMMIT;
+    if (!isOperationProfilingEnabled()) {
+      stream->synchronize(syncType);
+    }
   }
   // only do profiling if operation execution profiling or logging are enabled
   if (!isOperationProfilingEnabled()) {
