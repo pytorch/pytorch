@@ -94,7 +94,7 @@ jobs:
 
   test:
     needs: wait-for-ghcr
-    if: ${{ always() && (needs.wait-for-ghcr.result == 'success' || needs.wait-for-ghcr.result == 'skipped') }}
+    if: ${{ !cancelled() && (needs.wait-for-ghcr.result == 'success' || needs.wait-for-ghcr.result == 'skipped') }}
     runs-on: ${{ inputs.runs_on }}
     timeout-minutes: ${{ inputs.timeout-minutes }}
     container:
