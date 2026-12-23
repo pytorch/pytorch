@@ -45,6 +45,11 @@ PyObject* eval_frame_callback_get(void);
 void eval_frame_callback_set(PyObject* obj);
 PyObject* dynamo_set_eval_frame(PyObject* callback, PyObject* module);
 
+// Between these calls, this thread doesn't need the eval frame hook. It is
+// removed if no other thread needs it either.
+void dynamo_suspend_eval_frame(void);
+void dynamo_resume_eval_frame(void);
+
 int64_t get_current_isolate_recompiles_id(void);
 
 const char* get_frame_name(THP_EVAL_API_FRAME_OBJECT* frame);

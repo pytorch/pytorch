@@ -107,6 +107,7 @@ from torch.testing._internal.common_utils import (
     recover_orig_fp32_precision,
     set_default_dtype,
     skipIfCppFakeTensor,
+    skipIfFreeThreaded,
     skipIfHpu,
     skipIfNNModuleInlined,
     skipIfWindows,
@@ -9984,6 +9985,75 @@ not ___dict_contains('cccccccc', G['sys'].modules)""",
                 f_opt(x)
 
         _do_test(g)
+
+    @skipIfFreeThreaded("the hook stays installed without the GIL")
+    def test_no_eval_frame_hook_while_compiling(self):
+        # In its own process, because a compile that raises leaves the hook installed.
+        script = """
+import ctypes, threading, torch
+
+api = ctypes.pythonapi
+api.PyInterpreterState_Get.restype = ctypes.c_void_p
+get_hook = api._PyInterpreterState_GetEvalFrameFunc
+get_hook.restype, get_hook.argtypes = ctypes.c_void_p, [ctypes.c_void_p]
+
+def hook():
+    return get_hook(api.PyInterpreterState_Get())
+
+def check(actual, expected):
+    if actual != expected:
+        raise AssertionError(f"expected {expected}, got {actual}")
+
+default = hook()
+x = torch.ones(3)
+while_compiling, other_calls = [], []
+
+def count_calls(gm, example_inputs):
+    def run(*args):
+        other_calls.append(None)
+        return gm(*args)
+    return run
+
+@torch.compile(backend=count_calls)
+def other(x):
+    return x.cos()
+
+def backend(gm, example_inputs):
+    while_compiling.append(hook())
+    # Another thread still runs its compiled code.
+    thread = threading.Thread(target=other, args=(x,))
+    thread.start()
+    thread.join()
+    while_compiling.append(hook())
+    return gm
+
+@torch.compile(backend=backend)
+def fn(x):
+    x = x.sin()
+    torch._dynamo.graph_break()
+    return x + 1
+
+other(x)
+check(torch.equal(fn(x), x.sin() + 1), True)
+# The hook was back in time to compile the rest of fn after the graph break.
+check(while_compiling, [default] * 4)
+check(len(other_calls), 3)
+check(hook(), default)
+
+def fail(gm, example_inputs):
+    raise RuntimeError("backend failed")
+
+try:
+    torch.compile(lambda x: x.tan(), backend=fail)(x)
+except Exception as e:
+    check("backend failed" in str(e), True)
+else:
+    raise AssertionError("expected an error")
+other(torch.ones(4, 4))
+check(len(other_calls), 4)
+"""
+        result = subprocess.run([sys.executable, "-c", script], capture_output=True)
+        self.assertEqual(result.returncode, 0, result.stderr.decode())
 
     def test_backend_match_guard_multi_threads(self):
         x = torch.randn([3, 4])
