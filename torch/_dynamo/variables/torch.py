@@ -442,19 +442,19 @@ def _shape_setter_raises_rank(op, args, kwargs, input_rank) -> bool:
     items = getattr(arg, "items", None)
     if items is not None:
         return len(items) > input_rank
-    rank = getattr(arg, "ndim", None)
-    if rank is None or rank <= input_rank:
-        return False
-
     from .tensor import TensorVariable
 
-    # A previous native inplace op can shrink the template without updating
-    # its tracker. Confirm proposed breaks without introducing new ones that
-    # could lose an earlier sourced-view mutation on resumption.
+    # A previous native inplace op can change the template's rank without
+    # updating its tracker. Read the live fake rank before the cached ndim so
+    # a growing template still takes the fallback instead of falling through
+    # to guard creation.
     if key in ("source", "the_template") and isinstance(arg, TensorVariable):
         fake = arg.as_proxy().node.meta.get("example_value")
         if is_fake_tensor(fake):
             return fake.ndim > input_rank
+    rank = getattr(arg, "ndim", None)
+    if rank is None or rank <= input_rank:
+        return False
     return True
 
 
@@ -468,19 +468,18 @@ def _inplace_view_raises_rank(op, input_rank, args, kwargs) -> bool:
     """
     if input_rank is None:
         return True
-    if op.name() == "aten::unsqueeze_":
-        return True
     return _shape_setter_raises_rank(op, args, kwargs, input_rank)
 
 
 def _inplace_view_op_on_input(
     tx, op, tensor_var, args, kwargs, *, via_ops_api
-) -> tuple[torch.Tensor, int] | None:
-    """Check input mutations and return the fake and rank to sync after tracing.
+) -> torch.Tensor | None:
+    """Check input mutations and return the fake to sync after tracing.
 
     Tensor method descriptors keep the source-based #198103 break for every
-    tagged op. Native ATen views can trace within the input rank, except for
-    unsqueeze_. Breaking unnecessarily can lose a prior sourced-view mutation
+    tagged op. Native ATen views can trace, snapshotting the entry metadata so
+    guard construction uses the original ranks; rank-raising shape setters
+    still break. Breaking unnecessarily can lose a prior sourced-view mutation
     when the frame resumes.
     """
     from .tensor import TensorVariable
@@ -522,9 +521,9 @@ def _inplace_view_op_on_input(
     if via_ops_api:
         fake = tensor_var.as_proxy().node.meta["example_value"]
         snapshots = tx.output.input_view_metadata
-        squeezed = id(fake) in tx.output.squeezed_inputs
+        snapshotted = id(fake) in tx.output.input_view_snapshot_ids
         # A later shape setter can restore the entry rank without exceeding it.
-        input_rank = snapshots[id(fake)].dim() if squeezed else tensor_var.ndim
+        input_rank = snapshots[id(fake)].dim() if snapshotted else tensor_var.ndim
         if not _inplace_view_raises_rank(op, input_rank, args, kwargs):
             if (
                 op.namespace != "aten"
@@ -539,9 +538,7 @@ def _inplace_view_op_on_input(
             # dimensions or changed the offset by the time we see squeeze_.
             if id(fake) not in snapshots:
                 snapshots[id(fake)] = FakeTensorMeta.from_fake(fake)
-            if squeezed or op.overloadpacket is torch.ops.aten.squeeze_:
-                return fake, fake.ndim
-            return None
+            return fake
 
     unimplemented(
         gb_type="Inplace op on input tensor",
@@ -559,18 +556,16 @@ def _inplace_view_op_on_input(
     )
 
 
-def _sync_squeezed_input(
-    tx: "InstructionTranslatorBase", fake: torch.Tensor, old_rank: int
+def _sync_input_view_metadata(
+    tx: "InstructionTranslatorBase", fake: torch.Tensor
 ) -> None:
     from itertools import chain
 
     from .tensor import TensorVariable
 
-    if fake.ndim >= old_rank and id(fake) not in tx.output.squeezed_inputs:
-        return
     # Only guard construction should see the snapshot. Other users of the
     # input and its same-object aliases need the live fake.
-    tx.output.squeezed_inputs.add(id(fake))
+    tx.output.input_view_snapshot_ids.add(id(fake))
     for var in chain(
         tx.output.input_source_to_var.values(),
         *(tracer.tracked_proxyable_vt for tracer in tx.output.tracers),
@@ -4193,14 +4188,14 @@ class TorchInGraphFunctionVariable(BaseTorchVariable):
         # graph input's fake tensor shape, and guard creation later raises
         # IndexError while indexing the size list of the input with its
         # original rank.
-        squeeze_input = None
+        inplace_view_input = None
         if isinstance(self.value, (torch._ops.OpOverload, torch._ops.OpOverloadPacket)):
             # OpOverload/OpOverloadPacket.__call__ is (self, /, *args, **kwargs),
             # so a keyword form like `torch.ops.aten.unsqueeze_.default(self=x, dim=0)`
             # arrives with empty args.
             tensor_var = args[0] if args else kwargs.get("self")
             if tensor_var is not None:
-                squeeze_input = _inplace_view_op_on_input(
+                inplace_view_input = _inplace_view_op_on_input(
                     tx, self.value, tensor_var, args, kwargs, via_ops_api=True
                 )
 
@@ -4339,8 +4334,8 @@ For now, dynamo will explicitly graph break when it encounters user code with th
                 ),
             )
 
-        if squeeze_input is not None:
-            _sync_squeezed_input(tx, *squeeze_input)
+        if inplace_view_input is not None:
+            _sync_input_view_metadata(tx, inplace_view_input)
 
         # Handle e.g., `torch.ones(10, requires_grad=True)`
         if (

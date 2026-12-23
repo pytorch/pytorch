@@ -375,7 +375,10 @@ def _cow_tensor_matches(value: object, expected: object) -> bool:
 
 
 def _has_default_view_creation(tensor: torch.Tensor) -> bool:
-    return not torch.Tensor._is_view(tensor) or _get_creation_meta(tensor) == CreationMeta.DEFAULT
+    return (
+        not torch.Tensor._is_view(tensor)
+        or _get_creation_meta(tensor) == CreationMeta.DEFAULT
+    )
 
 
 def _view_creation_matches(value: object, expected: bool) -> bool:
@@ -2104,7 +2107,9 @@ class GuardBuilder(GuardBuilderBase):
         )
 
     @register_guard_check_spec(
-        get_metadata_fn=lambda guard, value: _guard_create_fn_keyword(guard, "expected"),
+        get_metadata_fn=lambda guard, value: _guard_create_fn_keyword(
+            guard, "expected"
+        ),
         eval_fn=_view_creation_matches,
     )
     def VIEW_CREATION_MATCH(self, guard: Guard, expected: bool) -> None:
@@ -3235,9 +3240,12 @@ class GuardBuilder(GuardBuilderBase):
             fs = output_graph.shape_env.tracked_fakes or []
             input_contexts = [a.symbolic_context for a in fs]
             placeholders = [a.fake for a in fs]
-            if isinstance(output_graph, OutputGraph) and output_graph.squeezed_inputs:
+            if (
+                isinstance(output_graph, OutputGraph)
+                and output_graph.input_view_snapshot_ids
+            ):
                 for i, fake in enumerate(placeholders):
-                    if id(fake) in output_graph.squeezed_inputs:
+                    if id(fake) in output_graph.input_view_snapshot_ids:
                         placeholders[i] = output_graph.input_view_metadata[id(fake)]
 
             def get_sources(t_id: int, dim: int) -> list[Source]:

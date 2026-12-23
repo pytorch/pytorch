@@ -571,7 +571,9 @@ class TensorVariable(VariableTracker):
             default = _has_default_view_creation(tensor)
             install_guard(
                 source.make_guard(
-                    functools.partial(GuardBuilder.VIEW_CREATION_MATCH, expected=default)
+                    functools.partial(
+                        GuardBuilder.VIEW_CREATION_MATCH, expected=default
+                    )
                 ),
                 recompile_hint=(
                     f"The view creation mode of {strip_local_scope(source.name)} changed. "

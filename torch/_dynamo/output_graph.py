@@ -860,7 +860,9 @@ class OutputGraph(OutputGraphCommon):
         self.tracked_fakes: list[TrackedFake] = []
         # Key by fake identity because distinct views can share storage.
         self.input_view_metadata: dict[int, FakeTensorMeta] = {}
-        self.squeezed_inputs: set[int] = set()
+        # Ids of graph inputs whose metadata was snapshotted for guard
+        # construction after a traced inplace view.
+        self.input_view_snapshot_ids: set[int] = set()
 
         shape_env = ShapeEnv(
             # Reference Cycle!
