@@ -483,6 +483,7 @@ class MultiKernelCall:
                 # Currently the kernel type must be a CachingAutotuner
                 device=kernel.device_props.type,
                 rep=40,
+                **kernel.cudagraph_benchmarking_kwargs(),
             )
             for index, kernel in enumerate(self.kernels)
         ]
