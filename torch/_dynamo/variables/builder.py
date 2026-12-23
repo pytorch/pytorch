@@ -141,6 +141,7 @@ from ..source import (
     DictSubclassGetItemSource,
     DynamicScalarSource,
     FloatTensorSource,
+    FrozenDictItemsSource,
     FunctoolsPartialStateSource,
     GetItemSource,
     GlobalSource,
@@ -181,6 +182,7 @@ from ..utils import (
     dict_keys,
     enumerate_items_with_dict_position,
     find_bound_builtin_method_descriptor,
+    frozendict_items,
     get_fake_value,
     get_locals_to_steal,
     get_static_address_type,
@@ -251,6 +253,7 @@ from .descriptors import (
 from .dicts import (
     ConstDictVariable,
     DictKeysVariable,
+    FrozenDictVariable,
     MappingProxyVariable,
     OrderedDictVariable,
 )
@@ -274,6 +277,7 @@ from .functions import (
     UserFunctionVariable,
     WrapperUserFunctionVariable,
 )
+from .hashable import HashableTracker
 from .higher_order_ops import (
     BaseHOPVariable,
     LocalMapWrappedHigherOrderVariable,
@@ -1014,6 +1018,24 @@ class VariableBuilder:
             return None
 
         if self.source != result.source:
+            members = self.tx.output.frozendict_members
+            frozen_alias = type(result) is FrozenDictVariable or (
+                members and (self.source in members or result.source in members)
+            )
+            if frozen_alias and result.source is not None:
+                # A lazy item can resolve to an earlier, unguarded local/global alias.
+                FrozenDictVariable.check_tensor_alias(self.tx, result)
+                # Later aliases refer to the original tracker, not the lazy item.
+                if members is not None and self.source in members:
+                    members.add(result.source)
+                # Constant results have no runtime guard manager. Pin only the live side.
+                if is_constant_source(self.source):
+                    if not is_constant_source(result.source):
+                        install_guard(result.source.make_guard(GuardBuilder.ID_MATCH))
+                    return result
+                if is_constant_source(result.source):
+                    self.install_guards(GuardBuilder.ID_MATCH)
+                    return result
             dup_guard = make_dupe_guard(self.source, result.source)
             if dup_guard is not None:
                 self.install_guards(dup_guard)
@@ -1025,18 +1047,29 @@ class VariableBuilder:
                     and (
                         is_from_attr_proxy_source(result.source)
                         or isinstance(result.source, MappingProxyMappingSource)
+                        or frozen_alias
                     )
                 )
             ):
                 if result.source is None:
                     raise AssertionError("Tracked alias must have a source")
                 # make_dupe_guard cannot relate local and global sources. Reusing
-                # the tracker still requires both sources to resolve to the same
-                # object (a base module, or the mapping behind a mappingproxy), so
-                # pin each source to its compile-time object.
+                # the tracker (e.g. for a frozendict item's identity shortcut)
+                # requires both sources to resolve to the same object.
                 install_guard(
                     self.source.make_guard(GuardBuilder.ID_MATCH),
                     result.source.make_guard(GuardBuilder.ID_MATCH),
+                )
+            elif (
+                torch._has_frozendict
+                and isinstance(result, TensorVariable)
+                and result.source
+            ):
+                # A later frozendict construction can observe this mixed-scope alias.
+                if self.tx.output.unguarded_tensor_aliases is None:
+                    self.tx.output.unguarded_tensor_aliases = set()
+                self.tx.output.unguarded_tensor_aliases.update(
+                    (self.source, result.source)
                 )
 
         if (
@@ -1117,6 +1150,9 @@ class VariableBuilder:
             (types.MappingProxyType, cls.wrap_mapping_proxy),
         ]
 
+        if torch._has_frozendict:
+            entries.append((torch._frozendict, cls.wrap_frozendict))
+
         if trace_numpy and np:
             # pyrefly: ignore [bad-argument-type]
             entries.append((np.ndarray, cls.wrap_numpy_ndarray))
@@ -1173,6 +1209,27 @@ class VariableBuilder:
             source=self.source,
             mutation_type=AttributeMutationExisting(),
         )
+
+    def wrap_frozendict(self, value: Any) -> VariableTracker:
+        self.install_guards(GuardBuilder.TYPE_MATCH)
+        snapshot = FrozenDictItemsSource(self.source)
+        constant = is_constant_source(self.source)
+        if not constant:
+            install_guard(snapshot.make_guard(GuardBuilder.SEQUENCE_LENGTH))
+        items = {}
+        for i, (key, item) in enumerate(frozendict_items(value)):
+            if type(key) is not str and type(key) is not int:
+                FrozenDictVariable.unsupported("frozendict input key")
+            pair = ListGetItemSource(snapshot, i)
+            key_source = GetItemSource(pair, 0)
+            if not constant:
+                install_guard(key_source.make_guard(GuardBuilder.EQUALS_MATCH))
+            key_vt = ConstantVariable.create(key, source=key_source)
+            items[HashableTracker(key_vt)] = LazyVariableTracker.create(
+                item, GetItemSource(pair, 1), tx=self.tx
+            )
+        result = FrozenDictVariable(self.tx, items, source=self.source)
+        return self.tx.output.side_effects.track_mutable(value, result)
 
     def wrap_mapping_proxy(self, value: Any) -> VariableTracker:
         self.install_guards(GuardBuilder.TYPE_MATCH)
@@ -1287,6 +1344,8 @@ class VariableBuilder:
         if type_dispatch is not None:
             return type_dispatch(self, value)
 
+        if torch._has_frozendict and issubclass(type(value), torch._frozendict):
+            FrozenDictVariable.unsupported("frozendict subclass")
         # Handle exact id() match
         id_dispatch = self._id_dispatch().get(id(value))
         if id_dispatch is not None:
@@ -2604,6 +2663,8 @@ class VariableBuilder:
                 dict_source = MappingProxyMappingSource(self.source)
                 owner = gc.get_referents(value)[0]
                 dict_vt = VariableBuilder(self.tx, dict_source)(owner)
+                if isinstance(dict_vt, FrozenDictVariable):
+                    FrozenDictVariable.unsupported("input frozendict keys view")
                 if not isinstance(dict_vt, ConstDictVariable):
                     raise AssertionError(f"Expected a dict, got {dict_vt}")
                 # Same key guards as ConstDictVariable.dict_keys installs.
@@ -5702,6 +5763,8 @@ class SourcelessBuilder:
         if fast_handler:
             return fast_handler(tx, value)
 
+        if torch._has_frozendict and issubclass(value_type, torch._frozendict):
+            FrozenDictVariable.unsupported("sourceless frozendict")
         if isinstance(value, VariableTracker):
             # This is always valid to call, and useful for recursive calls.
             return value

@@ -654,7 +654,14 @@ class TypeVariable(VariableTracker):
         try:
             attr = getattr(fn, name)
         except AttributeError as e:
-            raise_observed_exception(AttributeError, tx, args=list(e.args))
+            raise_observed_exception(
+                AttributeError,
+                tx,
+                args=list(e.args),
+                kwargs={"name": ConstantVariable.create(e.name), "obj": self}
+                if e.obj is fn
+                else None,
+            )
         if is_torch_class(fn):
             # Torch types keep their trace-rule path through GetAttrVariable.
             return variables.GetAttrVariable(
@@ -3512,6 +3519,34 @@ class DictBuiltinVariable(TypeVariable):
         )
 
 
+class FrozenDictBuiltinVariable(TypeVariable):
+    if torch._has_frozendict:
+        _fn = torch._frozendict
+
+    def call_function(
+        self,
+        tx: "InstructionTranslatorBase",
+        args: list[VariableTracker],
+        kwargs: dict[str, VariableTracker],
+    ) -> VariableTracker:
+        variables.FrozenDictVariable.unsupported("construction")
+
+    tp_methods = {
+        "fromkeys": Method(
+            lambda *_: variables.FrozenDictVariable.unsupported("fromkeys")
+        )
+    }
+
+    def tp_new_impl(
+        self,
+        tx: "InstructionTranslatorBase",
+        args: list[VariableTracker],
+        kwargs: dict[str, VariableTracker],
+    ) -> VariableTracker:
+        # Unlike frozendict(d), an explicit __new__ allocates a fresh object.
+        variables.FrozenDictVariable.unsupported("frozendict.__new__")
+
+
 class IterBuiltinVariable(BuiltinVariable):
     """Variable tracker for the `iter` builtin."""
 
@@ -3762,8 +3797,15 @@ class ListBuiltinVariable(TypeVariable):
                     install_guard(
                         obj.source.make_guard(GuardBuilder.MAPPING_KEYS_CHECK)
                     )
+                # The ordered items snapshot already guards a frozendict's length.
                 elif (
-                    not isinstance(obj, variables.UnspecializedNNModuleVariable)
+                    not isinstance(
+                        obj,
+                        (
+                            variables.UnspecializedNNModuleVariable,
+                            variables.FrozenDictVariable,
+                        ),
+                    )
                     # len() raises on 0-d tensors.
                     and not (isinstance(obj, TensorVariable) and obj.ndim == 0)
                     and (

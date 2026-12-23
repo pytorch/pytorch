@@ -1,11 +1,15 @@
 # Owner(s): ["module: dynamo"]
 
+from unittest import mock
+
 import torch
 import torch._dynamo
 import torch._dynamo.test_case
 import torch.nn as nn
 from torch._dynamo.source import (
     AttrSource,
+    FrozenDictItemsSource,
+    GetItemSource,
     GlobalSource,
     is_from_local_source,
     LocalSource,
@@ -19,6 +23,22 @@ class CausalLMOutputWithPast:
 
 class SourceTests(torch._dynamo.test_case.TestCase):
     hw_classification = HardwareClassification.GENERIC
+
+    def test_frozendict_items_source(self):
+        mapping, key, value = object(), object(), torch.randn(2)
+        source = FrozenDictItemsSource(LocalSource("mapping"))
+        globals = {"L": {"mapping": mapping}}
+        cache = {}
+        # Exercise source resolution on Python versions without frozendict.
+        with mock.patch(
+            "torch._dynamo.source.utils.frozendict_items",
+            return_value=[(key, None), ("second", value)],
+        ) as snapshot:
+            first = GetItemSource(source, 0)
+            second = GetItemSource(source, 1)
+            self.assertIs(GetItemSource(first, 0).get_value(globals, {}, cache), key)
+            self.assertIs(GetItemSource(second, 1).get_value(globals, {}, cache), value)
+            snapshot.assert_called_once_with(mapping)
 
     def test_is_local(self):
         x_src = LocalSource("x")
