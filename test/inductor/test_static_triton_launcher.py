@@ -1396,6 +1396,47 @@ def kernel_many_args(out_tensor, {decl}):
         launcher.run(1, 1, 1, stream, buf1, *kernel_args)
         self.assertEqual(buf0, buf1)
 
+    @skipXPUIf(True, "Tests CUDA graph capture")
+    def test_finalize_during_cuda_graph_capture_defers_unload(self, device):
+        """
+        Finalizing static kernels while a CUDA graph is being captured must not
+        unload their modules then: cuModuleUnload fails during capture and
+        invalidates it. The modules are unloaded once the capture ends.
+        """
+
+        @triton.jit
+        def add_value(ptr, VALUE: tl.constexpr):
+            tl.store(ptr, tl.load(ptr) + VALUE)
+
+        buf = torch.zeros(1, device=device)
+        launchers = [
+            self._make_launcher(add_value[(1,)](buf, VALUE=value), device)
+            for value in (1, 2)
+        ]
+        modules = [launcher.module for launcher in launchers]
+        real_unload = launchers[0].C_impl._unload_kernel
+        unloaded = []
+
+        def unload(mod):
+            unloaded.append(mod)
+            real_unload(mod)
+
+        for launcher in launchers:
+            launcher.C_impl = SimpleNamespace(_unload_kernel=unload)
+        del launcher
+
+        x = torch.zeros(8, device=device)
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph, capture_error_mode="thread_local"):
+            launchers.clear()
+            unloaded_during_capture = list(unloaded)
+            y = x + 1
+        graph.replay()
+
+        self.assertEqual(y, x + 1)
+        self.assertEqual(unloaded_during_capture, [])
+        self.assertEqual(sorted(unloaded), sorted(modules))
+
 
 class TestStaticTritonLauncherCudaOversized(StaticLauncherTestMixin, TestCase):
     """Oversized shared-memory handling is a CUDA-family feature:
@@ -1682,46 +1723,6 @@ class _StaticTritonCompileResultMixin:
             {"use_static_triton_launcher": True, "strict_static_triton_launcher": True}
         )
         self.enterContext(config_patch)
-
-    @skipIfXpu(msg="Tests CUDA graph capture")
-    def test_finalize_during_cuda_graph_capture_defers_unload(self):
-        """
-        Finalizing static kernels while a CUDA graph is being captured must not
-        unload their modules then: cuModuleUnload fails during capture and
-        invalidates it. The modules are unloaded once the capture ends.
-        """
-
-        @triton.jit
-        def add_value(ptr, VALUE: tl.constexpr):
-            tl.store(ptr, tl.load(ptr) + VALUE)
-
-        buf = torch.zeros(1, device=GPU_TYPE)
-        launchers = [
-            self._make_launcher(add_value[(1,)](buf, VALUE=value)) for value in (1, 2)
-        ]
-        modules = [launcher.module for launcher in launchers]
-        real_unload = launchers[0].C_impl._unload_kernel
-        unloaded = []
-
-        def unload(mod):
-            unloaded.append(mod)
-            real_unload(mod)
-
-        for launcher in launchers:
-            launcher.C_impl = SimpleNamespace(_unload_kernel=unload)
-        del launcher
-
-        x = torch.zeros(8, device=GPU_TYPE)
-        graph = torch.cuda.CUDAGraph()
-        with torch.cuda.graph(graph, capture_error_mode="thread_local"):
-            launchers.clear()
-            unloaded_during_capture = list(unloaded)
-            y = x + 1
-        graph.replay()
-
-        self.assertEqual(y, x + 1)
-        self.assertEqual(unloaded_during_capture, [])
-        self.assertEqual(sorted(unloaded), sorted(modules))
 
 
 class TestStaticTritonCompileResult(_StaticTritonCompileResultMixin, TestCase):
