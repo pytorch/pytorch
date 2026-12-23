@@ -112,12 +112,15 @@ def remove_no_ops(
     ones: OrderedSet[torch.fx.Node],
 ):
     """
-    Removes operations that are essentially no-ops e.g. (+ 0, - 0, * 1, / 1)
+    Removes operations that are essentially no-ops e.g. (+ 0, - 0, * 1, / 1).
+    Ops are kept when removing them would create a user-visible input-output
+    or output-output alias (see "Altering Aliasing" in fx_passes/README.md).
     """
-    from .post_grad import _aliased_by_writing_op
+    from .post_grad import _aliased_by_writing_op, _UserVisibleAliasTracker
 
     with torch.utils._python_dispatch._disable_current_modes():
         graph = gm.graph
+        alias_tracker = _UserVisibleAliasTracker(graph)
         mutated_storages = get_mutated_storages(gm)
 
         def fake_tensors_eq(t1, t2, fields=("shape", "dtype", "device")):
@@ -167,7 +170,20 @@ def remove_no_ops(
             if is_mutated(replacement):
                 return
 
-            if not fake_tensors_eq(node.meta["val"], replacement.meta["val"]):
+            is_direct_replacement = fake_tensors_eq(
+                node.meta["val"], replacement.meta["val"]
+            )
+            node_storage = None
+            src_storage = None
+            if is_direct_replacement:
+                # Don't introduce new aliasing between user-visible inputs and
+                # outputs (or between outputs).
+                # See fx_passes/README.md ("Altering Aliasing").
+                node_storage = alias_tracker.storage_of(node)
+                src_storage = alias_tracker.storage_of(replacement)
+                if alias_tracker.creates_user_visible_alias(node_storage, src_storage):
+                    return
+            else:
                 if fake_tensors_eq(
                     node.meta["val"],
                     replacement.meta["val"],
@@ -187,6 +203,8 @@ def remove_no_ops(
             node.replace_all_uses_with(replacement)
             replacement.meta.update(node.meta)
             graph.erase_node(node)
+            if is_direct_replacement:
+                alias_tracker.record_replacement(node_storage, src_storage)
 
         for node in graph.find_nodes(op="call_function", target=aten.add.Tensor):
             if len(node.args) == 2:
