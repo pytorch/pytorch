@@ -306,6 +306,67 @@ class TpGetattroTests(torch._dynamo.test_case.TestCase):
         result = torch.compile(fn, backend="eager")(MyObj())
         self.assertEqual(result, 123)
 
+    def test_udov_getattr_fallback_after_descriptor_attribute_error(self):
+        class RaisingDescriptor:
+            def __get__(self, obj, objtype=None):
+                raise AttributeError("descriptor")
+
+        class MyObj:
+            desc = RaisingDescriptor()
+
+            @property
+            def prop(self):
+                raise AttributeError("property")
+
+            def __getattr__(self, name):
+                return "fallback_" + name
+
+        class Outer:
+            @property
+            def prop(self):
+                raise AttributeError("property")
+
+            def __getattr__(self, name):
+                raise AttributeError("outer " + name)
+
+        class Mod(torch.nn.Module):
+            @property
+            def prop(self):
+                raise AttributeError("property")
+
+        cases = {
+            "property": lambda: MyObj().prop,
+            "descriptor": lambda: MyObj().desc,
+            "getattr": lambda: getattr(MyObj(), "prop", None),
+            "hasattr": lambda: hasattr(MyObj(), "prop"),
+            "getattr_raises": lambda: Outer().prop,
+            "nn_module": lambda: Mod().prop,
+        }
+        for name, case in cases.items():
+
+            def fn(x, case=case):
+                try:
+                    return case()
+                except AttributeError as e:
+                    return str(e)
+
+            with self.subTest(name):
+                opt = torch.compile(fn, backend="eager", fullgraph=True)
+                self.assertEqual(opt(torch.zeros(1)), fn(None))
+
+        # An input object takes the guarded __getattr__ fallback path; a second
+        # instance must reuse the graph.
+        cnt = torch._dynamo.testing.CompileCounter()
+
+        def read_attrs(x, o):
+            return x + 1, o.prop, o.desc
+
+        opt = torch.compile(read_attrs, backend=cnt, fullgraph=True)
+        for obj in (MyObj(), MyObj()):
+            _, prop, desc = opt(torch.zeros(1), obj)
+            self.assertEqual((prop, desc), ("fallback_prop", "fallback_desc"))
+        self.assertEqual(cnt.frame_count, 1)
+
     def test_udov_non_function_getattr_graph_breaks(self):
         """Non-function __getattr__ (callable instance) triggers a graph break."""
 
@@ -2403,10 +2464,7 @@ class TpGetattroTests(torch._dynamo.test_case.TestCase):
 
         self.assertEqual(torch.compile(fn, backend="eager", fullgraph=True)(), fn())
 
-    @unittest.expectedFailure
     def test_member_descriptor_get_explicit(self):
-        # The slot write performed by __init__ is not visible to
-        # MemberDescriptorVariable.tp_descr_get_impl, so the read raises.
         class MyClass:
             __slots__ = ("x",)
 
@@ -2417,6 +2475,29 @@ class TpGetattroTests(torch._dynamo.test_case.TestCase):
             return MyClass.__dict__["x"].__get__(MyClass(), MyClass)
 
         self.assertEqual(torch.compile(fn, backend="eager", fullgraph=True)(), fn())
+
+    def test_member_descriptor_get_sees_pending_writes(self):
+        class MyClass:
+            __slots__ = ("x",)
+
+        descr = MyClass.__dict__["x"]
+
+        def fn(t, obj):
+            out = [descr.__get__(obj, MyClass)]
+            obj.x = t + 1
+            out.append(descr.__get__(obj, MyClass))
+            del obj.x
+            try:
+                descr.__get__(obj, MyClass)
+            except AttributeError as e:
+                out.append(str(e))
+            return out
+
+        eager_obj, compiled_obj = MyClass(), MyClass()
+        eager_obj.x = compiled_obj.x = 1
+        opt = torch.compile(fn, backend="eager", fullgraph=True)
+        self.assertEqual(opt(torch.ones(1), compiled_obj), fn(torch.ones(1), eager_obj))
+        self.assertFalse(hasattr(compiled_obj, "x"))
 
     def test_getset_descriptor_set_explicit(self):
         # __cause__ is a getset modeled in tp_getset (ExceptionVariable), so
@@ -2709,6 +2790,50 @@ class TpGetattroTests(torch._dynamo.test_case.TestCase):
         expected = fn(x)
         actual = compiled_fn(x)
         self.assertEqual(actual, expected)
+
+    def test_class_property_on_user_class(self):
+        # A __class__ defined in the class body is found by _PyType_Lookup
+        # before object's getset, as proxy and mock classes rely on.
+        class Target:
+            pass
+
+        class Proxy:
+            def __init__(self, cls):
+                self.cls = cls
+
+            @property
+            def __class__(self):
+                return self.cls
+
+            @property
+            def prop(self):
+                return type(self).__name__
+
+            @classmethod
+            def owner(cls):
+                return cls
+
+        def fn(x, p):
+            local = Proxy(Target)
+            return (
+                x + 1,
+                p.__class__,
+                local.__class__,
+                object.__getattribute__(p, "__class__"),
+                type(p),
+                p.prop,
+                p.owner(),
+            )
+
+        cnt = torch._dynamo.testing.CompileCounter()
+        opt_fn = torch.compile(fn, backend=cnt, fullgraph=True)
+        x = torch.ones(1)
+        # A descriptor's owner is type(p), not p.__class__, and a proxy
+        # claiming int is still built from its real type.
+        for p in (Proxy(Target), Proxy(int), Proxy(Target)):
+            self.assertEqual(opt_fn(x, p), fn(x, p))
+        # p.__class__ is guarded per proxied class; Proxy(Target) reuses the first entry.
+        self.assertEqual(cnt.frame_count, 2)
 
 
 instantiate_parametrized_tests(TpGetattroTests)

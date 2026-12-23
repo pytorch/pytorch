@@ -338,6 +338,8 @@ def _addcmul(
         return (
             cute.math.fma(t1, t2, x)
             if value == x.__class__(1)
+            else cute.math.fma(-t1, t2, x)
+            if value == x.__class__(-1)
             else cute.math.fma(value, t1 * t2, x)
         )
     return x + value * (t1 * t2)

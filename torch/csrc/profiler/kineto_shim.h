@@ -96,6 +96,7 @@ struct ActivityTraceWrapper {
   ActivityTraceWrapper() = default;
   explicit operator bool() const;
   void save(const std::string& path);
+  void savePerfetto(const std::string& path);
 
   const std::unique_ptr<interface_trace_t>& get() {
     return trace_;
@@ -121,6 +122,7 @@ using ProfilerExtensionMap = std::unordered_map<std::string, std::string>;
 // can initialize a device driver; for CUDA it calls cudaGetDeviceCount, as
 // libkineto does anyway when a trace stops.
 TORCH_API ActivitySet supportedDeviceActivities();
+TORCH_API bool isKinetoPerfettoAvailable();
 
 // The first call in a process registers libkineto, with device support if
 // supportedDeviceActivities is not empty. A caller that needs libkineto without
