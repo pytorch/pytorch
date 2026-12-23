@@ -14,7 +14,7 @@ from torch.testing._internal.common_device_type import (
     instantiate_device_type_tests,
     onlyAccelerator,
 )
-from torch.testing._internal.common_distributed import skip_if_lt_x_gpu
+from torch.testing._internal.common_distributed import requires_gloo, skip_if_lt_x_gpu
 from torch.testing._internal.common_utils import (
     HardwareClassification,
     run_tests,
@@ -27,7 +27,7 @@ from torch.testing._internal.common_utils import (
 # Fails on Python-3.9, see https://github.com/pytorch/pytorch/issues/51619
 
 
-def _backend_and_device(device, rank=None):
+def _backend_and_device(device, rank):
     device = torch.device(device)
     # Keep the original Gloo coverage wherever it supports the tensor type.
     backend = c10d.Backend.GLOO
@@ -40,7 +40,7 @@ def _backend_and_device(device, rank=None):
     ):
         raise unittest.SkipTest(f"No distributed backend available for {device.type}")
 
-    if rank is not None and device.type != "cpu":
+    if device.type != "cpu":
         torch.accelerator.set_device_index(rank)
         device = torch.device(device.type, rank)
     return backend, device
@@ -62,10 +62,12 @@ class DistributedDataParallelSingleProcessTest(TestCase):
         except OSError:
             pass
 
-    def _test_base(self, backend, net, inp, check_allclose=True):
+    def _test_base(self, net, inp, check_allclose=True):
+        if inp[0].device.type not in c10d.Backend.backend_capability[c10d.Backend.GLOO]:
+            self.skipTest(f"Gloo does not support {inp[0].device.type}")
         store = c10d.FileStore(self.file.name, self.world_size)
         c10d.init_process_group(
-            backend=backend, store=store, rank=self.rank, world_size=self.world_size
+            backend="gloo", store=store, rank=self.rank, world_size=self.world_size
         )
         self.addCleanup(c10d.destroy_process_group)
         process_group = c10d.distributed_c10d._get_default_group()
@@ -98,15 +100,13 @@ class DistributedDataParallelSingleProcessTest(TestCase):
             for i, j in zip(ddp.parameters(), net.parameters()):
                 self.assertTrue(i.allclose(j))
 
+    @requires_gloo()
     def test_linear(self, device):
-        backend, device = _backend_and_device(device)
-        self._test_base(
-            backend, nn.Linear(2, 2).to(device), [torch.randn(30, 2).to(device)]
-        )
+        self._test_base(nn.Linear(2, 2).to(device), [torch.randn(30, 2).to(device)])
 
+    @requires_gloo()
     @onlyAccelerator
     def test_rnn(self, device):
-        backend, device = _backend_and_device(device)
         # This test is inspired by the bug reported in
         # https://github.com/pytorch/pytorch/issues/36268
         BATCH_SIZE = 12  # Divisible by 2, 3, 4
@@ -144,7 +144,7 @@ class DistributedDataParallelSingleProcessTest(TestCase):
 
         # Not checking result allclose as the parameter inconsistency exist
         # prior to this change. See #37079
-        self._test_base(backend, net, inp, check_allclose=False)
+        self._test_base(net, inp, check_allclose=False)
 
 
 instantiate_device_type_tests(DistributedDataParallelSingleProcessTest, globals())
@@ -163,8 +163,8 @@ if not TEST_WITH_DEV_DBG_ASAN:
             not _torch_dist_nn_available, "torch.distributed.nn is not available"
         )
         def test_broadcast(self, device):
-            backend, device = _backend_and_device(device, self.rank)
-            self._test_broadcast(device, backend)
+            backend, _ = _backend_and_device(device, self.rank)
+            self._test_broadcast(backend)
 
         @skip_if_lt_x_gpu(2)
         @onlyAccelerator
@@ -172,8 +172,8 @@ if not TEST_WITH_DEV_DBG_ASAN:
             not _torch_dist_nn_available, "torch.distributed.nn is not available"
         )
         def test_reduce(self, device):
-            backend, device = _backend_and_device(device, self.rank)
-            self._test_reduce(device, backend)
+            backend, _ = _backend_and_device(device, self.rank)
+            self._test_reduce(backend)
 
         @skip_if_lt_x_gpu(2)
         @onlyAccelerator
@@ -181,8 +181,8 @@ if not TEST_WITH_DEV_DBG_ASAN:
             not _torch_dist_nn_available, "torch.distributed.nn is not available"
         )
         def test_allreduce(self, device):
-            backend, device = _backend_and_device(device, self.rank)
-            self._test_allreduce(device, backend)
+            backend, _ = _backend_and_device(device, self.rank)
+            self._test_allreduce(backend)
 
         @skip_if_lt_x_gpu(2)
         @onlyAccelerator
@@ -190,8 +190,8 @@ if not TEST_WITH_DEV_DBG_ASAN:
             not _torch_dist_nn_available, "torch.distributed.nn is not available"
         )
         def test_all_gather(self, device):
-            backend, device = _backend_and_device(device, self.rank)
-            self._test_all_gather(device, backend)
+            backend, _ = _backend_and_device(device, self.rank)
+            self._test_all_gather(backend)
 
         @skip_if_lt_x_gpu(2)
         @onlyAccelerator
@@ -199,8 +199,8 @@ if not TEST_WITH_DEV_DBG_ASAN:
             not _torch_dist_nn_available, "torch.distributed.nn is not available"
         )
         def test_all_to_all(self, device):
-            backend, device = _backend_and_device(device, self.rank)
-            self._test_all_to_all(device, backend)
+            backend, _ = _backend_and_device(device, self.rank)
+            self._test_all_to_all(backend)
 
         @skip_if_lt_x_gpu(2)
         @onlyAccelerator
@@ -208,8 +208,8 @@ if not TEST_WITH_DEV_DBG_ASAN:
             not _torch_dist_nn_available, "torch.distributed.nn is not available"
         )
         def test_all_to_all_single(self, device):
-            backend, device = _backend_and_device(device, self.rank)
-            self._test_all_to_all_single(device, backend)
+            backend, _ = _backend_and_device(device, self.rank)
+            self._test_all_to_all_single(backend)
 
         @skip_if_lt_x_gpu(2)
         @onlyAccelerator
@@ -277,15 +277,11 @@ if not TEST_WITH_DEV_DBG_ASAN:
             if self.rank == 0:
                 self.assertEqual(x0.grad, torch.zeros(5, 5, device=device))
 
+        @skip_if_lt_x_gpu(2)
         @skip_but_pass_in_sandcastle_if(
             not _torch_dist_nn_available, "torch.distributed.nn is not available"
         )
         def test_broadcast_subgroup_with_nonzero_global_src(self, device):
-            if (
-                torch.device(device).type != "cpu"
-                and torch.accelerator.device_count() < self.world_size
-            ):
-                self.skipTest("This test requires one accelerator per rank")
             backend, device = _backend_and_device(device, self.rank)
             self._test_broadcast_subgroup_with_nonzero_global_src(device, backend)
 
