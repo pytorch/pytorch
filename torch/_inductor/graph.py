@@ -1268,6 +1268,16 @@ class GraphLowering(torch.fx.Interpreter):
         """
         When a buffer is mutated we need to make sure all the reads to
         the old version are realized before the mutation happens.
+
+        Note [mark_buffer_mutated ordering]:
+        mark_buffer_mutated must run BEFORE the mutating op is registered in
+        V.graph.operations (via V.graph.register_operation, e.g. inside
+        ExternKernelAlloc.__init__ or TemplateBuffer.__init__). Realizing a
+        pending reader appends its op to V.graph.operations; if the mutating op
+        was already registered, those readers end up scheduled after the
+        mutation and read the mutated buffer. MutationOutput.__init__ calls
+        mark_buffer_mutated and asserts it does not append new ops once its
+        mutating_node is already registered.
         """
         if not isinstance(name, str):
             raise AssertionError(f"Expected str, got {type(name)}")

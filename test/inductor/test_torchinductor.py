@@ -12202,6 +12202,97 @@ def forward(self, arg0_1: "Sym(s77)", arg1_1: "Sym(s27)", arg2_1: "Sym(s53)", ar
             self.assertEqual(ref, res)
             self.assertEqual(ref_x, opt_x)
 
+    @parametrize(
+        "kind",
+        (
+            "custom_op",
+            "shallow_copy_data",
+            "set_source_tensor",
+            "cond",
+            "while_loop",
+        ),
+    )
+    def test_mutating_ops_realize_prior_readers(self, kind):
+        # Regression test for gh-210721: unrealized readers of a mutated buffer
+        # must be realized before the mutating op is registered in the graph.
+        x = torch.arange(4.0, device=self.device)
+        y = torch.zeros(4, device=self.device)
+
+        if kind == "custom_op":
+
+            @torch.library.custom_op(
+                "_test_inductor_210721::double_", mutates_args={"x"}
+            )
+            def double_(x: torch.Tensor) -> None:
+                x.mul_(2)
+
+            @double_.register_fake
+            def _(x):
+                return None
+
+            def fn(x, y):
+                y.copy_(x + 1)
+                double_(x)
+                return x, y
+
+            self.common(fn, (x, y), check_lowp=False)
+        elif kind == "shallow_copy_data":
+
+            def fn(x):
+                x.add_(1)
+                out = x + 1
+                x.data = x.flip(0)
+                return out, x
+
+            self.common(fn, (x,), check_lowp=False)
+        elif kind == "set_source_tensor":
+
+            def fn(x):
+                x.add_(1)
+                out = x + 1
+                torch.ops.aten.set_.source_Tensor(x, x.flip(0))
+                return out, x
+
+            self.common(fn, (x,), check_lowp=False)
+        elif kind == "cond":
+
+            def fn(pred, x, y):
+                y.copy_(x + 1)
+
+                def true_fn(a):
+                    a.mul_(2)
+                    return a + 0
+
+                def false_fn(a):
+                    a.mul_(3)
+                    return a + 0
+
+                torch.cond(pred, true_fn, false_fn, (x,))
+                return x, y
+
+            pred = torch.tensor(True, device=self.device)
+            with torch.no_grad():
+                self.common(fn, (pred, x, y), check_lowp=False)
+        else:
+
+            def fn(x, y):
+                y.copy_(x + 1)
+
+                def cond_fn(i):
+                    return i < 2
+
+                def body_fn(i):
+                    x.mul_(2)
+                    return (i + 1,)
+
+                torch._higher_order_ops.while_loop(
+                    cond_fn, body_fn, (torch.tensor(0, device=self.device),)
+                )
+                return x, y
+
+            with torch.no_grad():
+                self.common(fn, (x, y), check_lowp=False)
+
     def test_input_mutation2(self):
         def fn(a):
             b = a + 1
