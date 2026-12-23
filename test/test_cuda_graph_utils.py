@@ -1756,6 +1756,150 @@ class TestGetGraphData(TestCase):
             for dep_idx in node["dependents"]:
                 self.assertIn(node["index"], nodes[dep_idx]["dependencies"])
 
+    def test_edges_empty_fanout_and_edge_data(self):
+        from cuda.bindings import driver, runtime
+
+        from torch.cuda._graph_annotations import _get_graph_nodes
+        from torch.cuda.graphs import _DEPENDENT_NODE_PROBE
+
+        # Empty graph (0 nodes, 0 edges).
+        empty = torch.cuda.CUDAGraph(keep_graph=True)
+        with self.assertWarnsRegex(UserWarning, "empty"):
+            with torch.cuda.graph(empty, capture_error_mode="relaxed"):
+                pass
+        empty.instantiate()
+        empty_data = empty.get_graph_data()
+        self.assertEqual(empty_data["nodes"], [])
+        self.assertEqual(empty_data["edges"], [])
+
+        # Cover out-degree 0, < probe, == probe, > probe, with non-default edge data
+        # on both the == probe (count-only query) and > probe (refetch) paths.
+        g = torch.cuda.CUDAGraph(keep_graph=True)
+        x = torch.zeros([2000], device="cuda")
+        with torch.cuda.graph(g, capture_error_mode="relaxed"):
+            x.add_(1)
+            x.mul_(2)
+        raw = g.raw_cuda_graph()
+        kernel_nodes = [
+            n
+            for n in _get_graph_nodes(raw)
+            if _get_node_type(n) == driver.CUgraphNodeType.CU_GRAPH_NODE_TYPE_KERNEL
+        ]
+        self.assertEqual(len(kernel_nodes), 2)
+        # Identify head (1 existing dependent) and tail (0) without relying on node order.
+        k_exact, k_large = sorted(
+            kernel_nodes,
+            key=lambda n: _check_cuda_bindings(
+                runtime.cudaGraphNodeGetDependentNodes(n, 0)
+            )[2],
+            reverse=True,
+        )
+
+        n_targets = _DEPENDENT_NODE_PROBE + 3
+        fan_small = _check_cuda_bindings(runtime.cudaGraphAddEmptyNode(raw, None, 0))
+        isolated = _check_cuda_bindings(runtime.cudaGraphAddEmptyNode(raw, None, 0))
+        targets = [
+            _check_cuda_bindings(runtime.cudaGraphAddEmptyNode(raw, None, 0))
+            for _ in range(n_targets)
+        ]
+
+        default_edge = runtime.cudaGraphEdgeData()
+        launch_edge = runtime.cudaGraphEdgeData()
+        launch_edge.from_port = runtime.cudaGraphKernelNodePortLaunchCompletion
+
+        # k_exact reaches out-degree == _DEPENDENT_NODE_PROBE (1 existing + probe - 1 added).
+        exact_extra = _DEPENDENT_NODE_PROBE - 1
+        exact_edges = [launch_edge] + [default_edge] * (exact_extra - 1)
+        # k_large reaches out-degree == n_targets > _DEPENDENT_NODE_PROBE, with
+        # launch_edge placed past the probe boundary as well as at index 0.
+        large_edges = [
+            launch_edge if i in (0, _DEPENDENT_NODE_PROBE) else default_edge
+            for i in range(n_targets)
+        ]
+        _check_cuda_bindings(
+            runtime.cudaGraphAddDependencies(
+                raw,
+                [fan_small] + [k_exact] * exact_extra + [k_large] * n_targets,
+                [targets[0]] + targets[:exact_extra] + targets,
+                [default_edge] + exact_edges + large_edges,
+                1 + exact_extra + n_targets,
+            )
+        )
+        g.instantiate()
+        data = g.get_graph_data()
+
+        # Map handles to data["nodes"] indices via tools node_id (order-independent).
+        node_id_to_idx = {n["node_id"]: n["index"] for n in data["nodes"]}
+        handle_to_idx = {
+            int(h): node_id_to_idx[
+                _check_cuda_bindings(runtime.cudaGraphNodeGetToolsId(h)) & 0xFFFFFFFF
+            ]
+            for h in _get_graph_nodes(raw)
+        }
+        _, _, _, n_edges = _check_cuda_bindings(
+            runtime.cudaGraphGetEdges(raw, numEdges=0)
+        )
+        srcs, dsts, eds, _ = _check_cuda_bindings(
+            runtime.cudaGraphGetEdges(raw, numEdges=n_edges)
+        )
+        expected_edges = {
+            (
+                handle_to_idx[int(srcs[i])],
+                handle_to_idx[int(dsts[i])],
+                int(eds[i].from_port),
+                int(eds[i].to_port),
+                int(eds[i].type),
+            )
+            for i in range(n_edges)
+        }
+        actual_edges = {
+            (e["from"], e["to"], e["from_port"], e["to_port"], e["type"])
+            for e in data["edges"]
+        }
+        self.assertEqual(len(data["edges"]), n_edges)
+        self.assertEqual(actual_edges, expected_edges)
+        launch_port = int(runtime.cudaGraphKernelNodePortLaunchCompletion)
+        self.assertIn(
+            (
+                handle_to_idx[int(k_exact)],
+                handle_to_idx[int(targets[0])],
+                launch_port,
+                0,
+                0,
+            ),
+            actual_edges,
+        )
+        self.assertIn(
+            (
+                handle_to_idx[int(k_large)],
+                handle_to_idx[int(targets[_DEPENDENT_NODE_PROBE])],
+                launch_port,
+                0,
+                0,
+            ),
+            actual_edges,
+        )
+        self.assertEqual(
+            len(data["nodes"][handle_to_idx[int(fan_small)]]["dependents"]), 1
+        )
+        self.assertEqual(
+            len(data["nodes"][handle_to_idx[int(k_exact)]]["dependents"]),
+            _DEPENDENT_NODE_PROBE,
+        )
+        self.assertEqual(
+            len(data["nodes"][handle_to_idx[int(k_large)]]["dependents"]),
+            n_targets,
+        )
+        self.assertEqual(data["nodes"][handle_to_idx[int(isolated)]]["dependents"], [])
+        self.assertEqual(
+            set(data["nodes"][handle_to_idx[int(targets[0])]]["dependencies"]),
+            {
+                handle_to_idx[int(fan_small)],
+                handle_to_idx[int(k_exact)],
+                handle_to_idx[int(k_large)],
+            },
+        )
+
     def test_cached_across_instantiate_hooks(self):
         # Within one instantiate(), every post-instantiate hook that calls
         # get_graph_data() shares a single query (same object); the cache is
