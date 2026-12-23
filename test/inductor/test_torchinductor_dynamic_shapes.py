@@ -1643,13 +1643,16 @@ else:
                 return False
             return should_use_persistent_reduction(self)
 
-        def fn(x, w):
+        def fn(x, w, z):
             y = torch.mm(x, w)  # dead after the reduction kernel, which reuses it
             # Enough ops that the looped version stores y, or a value partway
             # through its chain, rather than recomputing it all from the input.
+            # Reduce independent z so y does not feed a reduction (#210212),
+            # while reading y in two outputs so it stays an intermediate.
             for _ in range(40):
                 y = (y * 1.01 + 0.1).sin()
-            return y - y.amax(-1, keepdim=True), y.sum(-1)
+            r = z.amax(-1, keepdim=True)
+            return y - r, y + r, z.sum(-1)
 
         def kernel_source(code, name):
             start = code.index(f"def {name}(")
@@ -1658,10 +1661,12 @@ else:
 
         w = torch.randn(32, 512, device=device)
         x = torch.randn(64, 32, device=device)
+        z = torch.randn(64, 512, device=device)
         torch._dynamo.mark_dynamic(x, 0)
+        torch._dynamo.mark_dynamic(z, 0)
         codes = {}
         for flag in (True, False):
-            compiled = torch.compile(lambda x, w: fn(x, w))
+            compiled = torch.compile(lambda x, w, z: fn(x, w, z))
             with (
                 config.patch(dual_index_dtype_kernels=flag),
                 _lowered_int32_limit(),
@@ -1676,11 +1681,15 @@ else:
                     staticmethod(recording_check),
                 ),
             ):
-                _, (codes[flag], *_) = run_and_get_code(compiled, x, w)
+                _, (codes[flag], *_) = run_and_get_code(compiled, x, w, z)
                 if flag:
                     # Large and small inputs in both orders.
                     for rows in [256, 3, 256, 3]:
-                        args = (torch.randn(rows, 32, device=device), w)
+                        args = (
+                            torch.randn(rows, 32, device=device),
+                            w,
+                            torch.randn(rows, 512, device=device),
+                        )
                         self._assert_dual_launch(compiled, fn, args, rows * 512)
 
         self.assertFalse(rebuilt)
@@ -1695,30 +1704,32 @@ else:
             self.assertExpectedInline(
                 block,
                 """\
+buf5 = empty_strided_cuda((s68, ), (1, ), torch.float32)
 buf1 = buf0; del buf0  # reuse
-buf4 = empty_strided_cuda((s77, ), (1, ), torch.float32)
-buf3 = empty_strided_cuda((s77, 512), (512, 1), torch.float32)
-if 512*s77 <= 65536:
+buf3 = empty_strided_cuda((s68, 512), (512, 1), torch.float32)
+buf4 = empty_strided_cuda((s68, 512), (512, 1), torch.float32)
+if 512*s68 <= 65536:
     raw_stream0 = get_raw_stream(0)
-    triton_per_fused_add_amax_mul_sin_sub_sum_i32_0.run(buf1, buf4, buf3, s77, 512, stream=raw_stream0)
+    triton_per_fused_add_amax_mul_sin_sub_sum_i32_0.run(buf1, arg3_1, buf5, buf3, buf4, s68, 512, stream=raw_stream0)
 else:
     raw_stream0 = get_raw_stream(0)
-    triton_red_fused_add_amax_mul_sin_sub_sum_i64_1.run(buf1, buf4, buf3, s77, 512, stream=raw_stream0)
+    triton_red_fused_add_amax_mul_sin_sub_sum_i64_1.run(buf1, arg3_1, buf5, buf3, buf4, s68, 512, stream=raw_stream0)
 """,
             )
         else:
             self.assertExpectedInline(
                 block,
                 """\
+buf5 = empty_strided_cuda((s68, ), (1, ), torch.float32)
 buf1 = buf0; del buf0  # reuse
-buf4 = empty_strided_cuda((s77, ), (1, ), torch.float32)
-buf3 = empty_strided_cuda((s77, 512), (512, 1), torch.float32)
-if 512*s77 <= 65536:
+buf3 = empty_strided_cuda((s68, 512), (512, 1), torch.float32)
+buf4 = empty_strided_cuda((s68, 512), (512, 1), torch.float32)
+if 512*s68 <= 65536:
     raw_stream0 = get_raw_stream(0)
-    triton_red_fused_add_amax_mul_sin_sub_sum_i32_0.run(buf1, buf4, buf3, s77, 512, stream=raw_stream0)
+    triton_red_fused_add_amax_mul_sin_sub_sum_i32_0.run(buf1, arg3_1, buf5, buf3, buf4, s68, 512, stream=raw_stream0)
 else:
     raw_stream0 = get_raw_stream(0)
-    triton_per_fused_add_amax_mul_sin_sub_sum_i64_1.run(buf1, buf4, buf3, s77, 512, stream=raw_stream0)
+    triton_per_fused_add_amax_mul_sin_sub_sum_i64_1.run(buf1, arg3_1, buf5, buf3, buf4, s68, 512, stream=raw_stream0)
 """,
             )
 

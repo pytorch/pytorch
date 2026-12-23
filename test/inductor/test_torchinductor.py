@@ -24895,6 +24895,96 @@ if RUN_GPU:
             ).check("tl.store(in_out_ptr1").run(code)
             self.assertNotIn("tl.store(in_out_ptr0", code)
 
+        def test_no_inplace_reuse_when_output_feeds_reduction(self):
+            """Skip in-place buffer reuse when a stored output feeds a fused reduction.
+
+            Regression test for https://github.com/pytorch/pytorch/issues/210212.
+            """
+
+            def fn_pointwise(x, w, g, r):
+                mm = x @ w
+                return mm * g + r
+
+            def fn_with_reduction(x, w, g, r):
+                mm = x @ w
+                h = mm * g + r
+                ss = (h.float() ** 2).sum(0)
+                return h, ss
+
+            def fn_with_inner_reduction(x, w, g, r):
+                mm = x @ w
+                h = mm * g + r
+                ss = (h.float() ** 2).sum(-1)
+                return h, ss
+
+            def fn_rmsnorm(x, w):
+                mm = x @ w
+                h = mm
+                for _ in range(20):
+                    h = (h * 1.01 + 0.1).sin()
+                ss = (h**2).mean(-1, keepdim=True)
+                return (h * torch.rsqrt(ss + 1e-6)).to(torch.float16)
+
+            def fn_ancestor_bridge(x, w, g, r):
+                mm = x @ w
+                a = mm * g
+                for _ in range(20):
+                    a = (a * 1.01 + 0.1).sin()
+                s = (a.float() ** 2).sum(0)
+                h = mm + a + r
+                return h, s
+
+            inps = [
+                torch.randn(1024, 32, device=GPU_TYPE),
+                torch.randn(32, 64, device=GPU_TYPE),
+                torch.randn(1024, 64, device=GPU_TYPE),
+                torch.randn(1024, 64, device=GPU_TYPE),
+            ]
+            pw_code = run_and_get_triton_code(torch.compile(fn_pointwise), *inps)
+            self.assertIn("in_out_ptr", pw_code)
+
+            # Inner reduction and multi-loop RMSNorm fuse under default config.
+            inner_opt = torch.compile(fn_with_inner_reduction)
+            inner_code = run_and_get_triton_code(inner_opt, *inps)
+            self.assertEqual(inner_code.count("def triton_"), 1)
+            self.assertNotIn("in_out_ptr", inner_code)
+            self.assertEqual(
+                inner_opt(*inps), fn_with_inner_reduction(*inps), atol=1e-3, rtol=1e-3
+            )
+
+            rms_opt = torch.compile(fn_rmsnorm)
+            rms_code = run_and_get_triton_code(rms_opt, inps[0], inps[1])
+            self.assertEqual(rms_code.count("def triton_"), 1)
+            self.assertNotIn("in_out_ptr", rms_code)
+            self.assertEqual(
+                rms_opt(inps[0], inps[1]),
+                fn_rmsnorm(inps[0], inps[1]),
+                atol=1e-2,
+                rtol=1e-2,
+            )
+
+            # Disable split_reductions so outer sum(0) always fuses with h / a
+            # regardless of GPU SM count.
+            with config.patch(inplace_buffers=True, split_reductions=False):
+                red_opt = torch.compile(fn_with_reduction)
+                red_code = run_and_get_triton_code(red_opt, *inps)
+                self.assertEqual(red_code.count("def triton_"), 1)
+                self.assertNotIn("in_out_ptr", red_code)
+                self.assertEqual(
+                    red_opt(*inps), fn_with_reduction(*inps), atol=1e-3, rtol=1e-3
+                )
+
+                bridge_opt = torch.compile(fn_ancestor_bridge)
+                bridge_code = run_and_get_triton_code(bridge_opt, *inps)
+                self.assertEqual(bridge_code.count("def triton_"), 1)
+                self.assertNotIn("in_out_ptr", bridge_code)
+                self.assertEqual(
+                    bridge_opt(*inps),
+                    fn_ancestor_bridge(*inps),
+                    atol=1e-3,
+                    rtol=1e-3,
+                )
+
         @torch._functorch.config.patch("donated_buffer", True)
         # The inplace updating does not happen after we fused the
         # layernorm backward.
