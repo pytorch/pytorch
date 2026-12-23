@@ -67,6 +67,7 @@ from .codegen.simd import DerivedIterationRangesRoot
 from .codegen.simd_kernel_features import SIMDKernelFeatures
 from .codegen.subgraph import SubgraphChoiceCaller, SubgraphCompileError
 from .codegen.triton import (
+    reduction_order_module_default,
     texpr,
     TMACompatibilityChecker,
     TritonKernel,
@@ -648,6 +649,7 @@ class TritonTemplateKernel(TritonKernel):
             features=SIMDKernelFeatures([], numel),
             hint_override=hint_override,
         )
+        self._has_reduction_epilogue = False
         if tma_tiled:
             # By default `construct_range_trees` will return the range_trees in the order
             # ["z0_", "y", "x", "r0_", "r1_", "r2_"] using runtime.tiling's
@@ -1219,6 +1221,8 @@ class TritonTemplateKernel(TritonKernel):
             arg_defs, *_ = self.args.python_argdefs()
             code = IndentedBuffer()
             code.splice(self.gen_common_triton_imports())
+            if self._has_reduction_epilogue:
+                reduction_order_module_default(code)
             code.splice(self.jit_lines())
             code.writeline(
                 f"def {self.kernel_name}({', '.join(x.full_name() for x in arg_defs)}):"
@@ -2513,6 +2517,7 @@ class TritonTemplateKernel(TritonKernel):
         persistent reduction over the output tile: x spans the tile's rows and
         r0_ its columns, so loads of the output buffer resolve to the
         in-register tile."""
+        self._has_reduction_epilogue = True
         numels = dict(zip(("x", "r0_"), self.output_node.get_size()))
         origin, (rows, cols, _) = self.output_tiles[subgraph_idx]
         with patch.object(self, "persistent_reduction", True):
@@ -4899,6 +4904,14 @@ class AlgorithmSelectorCache(PersistentCache):
             choices = preprocessing_fn(choices)
 
         choices = [choice for choice in choices if choice.is_layout_compatible()]
+        if not any(isinstance(choice, ExternKernelCaller) for choice in choices):
+            # With no extern fallback, a later freeze that disagrees with a
+            # snapshot (e.g. finalize() padding an input) would leave no valid
+            # choice, so commit still-flexible inputs to the snapshot now.
+            for choice in choices:
+                if choice.is_layout_compatible():
+                    choice.freeze_inputs_to_snapshot()
+            choices = [choice for choice in choices if choice.is_layout_compatible()]
 
         # Apply benchmark_with_cudagraphs to all choices
         if benchmark_with_cudagraphs:
