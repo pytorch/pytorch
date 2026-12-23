@@ -3236,9 +3236,11 @@ else:
     @config.patch(fx_graph_cache=False)
     def test_sym_sum_lowering_adds_no_guards(self, device):
         lowering = lowerings[torch.sym_sum]
+        calls = []
         new_guards = []
 
         def recording_lowering(args):
+            calls.append(args)
             guards = V.graph.sizevars.shape_env.guards
             num_guards = len(guards)
             out = lowering(args)
@@ -3253,16 +3255,16 @@ else:
         cfn = torch.compile(fn, dynamic=True, fullgraph=True)
         with unittest.mock.patch.dict(lowerings, {torch.sym_sum: recording_lowering}):
             self.assertEqual(cfn(x, y), fn(x, y))
+        self.assertEqual(len(calls), 1)
         self.assertEqual(new_guards, [])
 
-    @config.patch(fx_graph_cache=False)
     @torch._dynamo.config.patch(error_on_recompile=True)
     def test_sym_sum_does_not_recompile(self, device):
         def fn(x, y):
             return torch.sym_sum([x.shape[0], y.shape[0], 3])
 
         cfn = torch.compile(fn, dynamic=True, fullgraph=True)
-        for m, n in ((4, 5), (7, 2)):
+        for m, n in ((4, 5), (6, 2)):
             x = torch.randn(m, device=device)
             y = torch.randn(n, device=device)
             self.assertEqual(cfn(x, y), fn(x, y))
