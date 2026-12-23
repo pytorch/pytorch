@@ -24,6 +24,8 @@
 #include "include/ThreadUtil.h"
 #include "include/TraceSpan.h"
 #include "src/ActivityTrace.h"
+#include "src/Logger.h"
+#include "src/LoggerCollector.h"
 #include "src/output_json.h"
 #include "test/TestUtils.h"
 
@@ -323,7 +325,21 @@ TEST(OutputJsonTest, RenameFailureReportsWriteError) {
 
   TestableChromeTraceLogger logger(destination.string());
   logger.handleTraceStart({}, "");
+#if !USE_GOOGLE_LOG
+  LoggerCollector collector;
+  Logger::addLoggerObserver(&collector);
+#endif
   logger.finalizeTrace(/*endTime=*/300);
+#if !USE_GOOGLE_LOG
+  Logger::removeLoggerObserver(&collector);
+  const auto messages = collector.extractCollectorMetadata();
+  const auto info = messages.find(LoggerOutputType::INFO);
+  if (info != messages.end()) {
+    for (const auto& message : info->second) {
+      EXPECT_EQ(message.find("Chrome Trace written to"), std::string::npos);
+    }
+  }
+#endif
   const auto error = logger.writeError();
 
   std::error_code ignored;
