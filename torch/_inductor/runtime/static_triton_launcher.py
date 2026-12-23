@@ -35,7 +35,7 @@ def _register_unload_after_capture_hook() -> None:
 def _unload_pending_modules() -> None:
     if not _pending_module_unloads:
         return
-    if torch.cuda.is_current_stream_capturing():
+    if torch.cuda.is_available() and torch.cuda.is_current_stream_capturing():
         _register_unload_after_capture_hook()
         return
     while _pending_module_unloads:
