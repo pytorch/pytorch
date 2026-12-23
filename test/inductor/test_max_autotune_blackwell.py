@@ -1361,6 +1361,14 @@ class TestBlackwellTMALoadFusion(TestCase):
                         "triton.enable_persistent_tma_matmul": True,
                         "test_configs.autotune_choice_name_regex": "blackwell_ws_persistent_tma",
                         "benchmark_template_fusion": True,
+                        # TODO(T305160831): remove this pin once TorchTLX falls
+                        # back to classic codegen for callers without
+                        # row-partials support. Without it, TLX's
+                        # reduction-epilogue plan vetoes fusion of these pinned
+                        # native-template choices (RowPartialsUnsupported, a
+                        # CantSplit) and this test fails in fbcode while passing
+                        # in OSS, where upstream Triton ships no TorchTLX.
+                        "triton.tlx_mode": None,
                         **patches,
                     }
                 ),
@@ -3234,6 +3242,46 @@ class TestBlackwellAutoWSConfigs(TestCase):
         self.assertTrue(configs[0]["WARP_SPECIALIZE"])
         self.assertEqual(configs[0]["FLATTEN"], not global_meta_ws)
 
+    @parametrize("tma_store", (False, True))
+    def test_narrow_epilogue_tma_box_pruned(self, tma_store):
+        # An epilogue box of BLOCK_N // EPILOGUE_SUBTILE = 32 // 4 columns is
+        # 16 bytes for the bf16 output but 8 bytes for a fused fp8 store, below
+        # TMA's 16-byte minimum.
+        mat1, mat2 = mock.Mock(), mock.Mock()
+        mat1.get_dtype.return_value = torch.bfloat16
+        mat2.get_dtype.return_value = torch.bfloat16
+        kernel_inputs = MMKernelInputs([mat1, mat2], mat1_idx=0, mat2_idx=1)
+        base = {
+            "A_ROW_MAJOR": True,
+            "BLOCK_M": 256,
+            "BLOCK_N": 32,
+            "BLOCK_K": 64,
+            "num_stages": 4,
+            "num_warps": 8,
+            "WARP_SPECIALIZE": True,
+            "FLATTEN": False,
+            "USE_META_WS": False,
+            "tma_store": tma_store,
+        }
+        with (
+            mock.patch.dict(BaseHeuristicSingleton._instances, clear=True),
+            mock.patch.object(
+                TMATemplateConfigMixin,
+                "_get_template_configs_impl",
+                return_value=iter([{**base, "EPILOGUE_SUBTILE": s} for s in (1, 2, 4)]),
+            ),
+            mock.patch.object(
+                CUDABlackwellPersistentTMATemplateConfigHeuristic,
+                "_allow_tf32",
+                return_value=False,
+            ),
+        ):
+            heuristic = CUDABlackwellPersistentTMATemplateConfigHeuristic()
+            configs = list(heuristic._get_template_configs_impl(kernel_inputs, "mm"))
+        self.assertEqual(
+            [c["EPILOGUE_SUBTILE"] for c in configs], [1, 2] if tma_store else [1, 2, 4]
+        )
+
 
 @instantiate_parametrized_tests
 class TestBlackwellBMMTemplate(TestCase):
@@ -3990,11 +4038,15 @@ class TestBlackwellBMMTemplate(TestCase):
         not has_datacenter_blackwell_tma_device(),
         "Need Blackwell with device-side TMA support in Triton",
     )
-    def test_tuned_bmm_blackwell_bmm_template_rejects_symbolic_stride(self):
+    @parametrize("dynamic", (False, True))
+    def test_tuned_bmm_blackwell_bmm_template_rejects_symbolic_stride(
+        self, dynamic: bool
+    ):
         a = torch.randn(4, 256, 384, device=GPU_TYPE, dtype=torch.bfloat16)
         b = torch.randn(4, 128, 128, device=GPU_TYPE, dtype=torch.bfloat16)
         # Static sizes, symbolic batch stride: a slice of a dynamic last dim.
-        torch._dynamo.mark_dynamic(a, 2)
+        if dynamic:
+            torch._dynamo.mark_dynamic(a, 2)
 
         def fn(a, b):
             return torch.bmm(a[:, :, :128], b)
@@ -4014,7 +4066,7 @@ class TestBlackwellBMMTemplate(TestCase):
             actual = torch.compile(fn)(a, b)
 
         self.assertTrue(offered)
-        self.assertFalse(any("blackwell_bmm" in c.name for c in offered))
+        self.assertEqual(any("blackwell_bmm" in c.name for c in offered), not dynamic)
         torch.testing.assert_close(actual, fn(a, b), atol=1e-2, rtol=1e-2)
 
     @unittest.skipIf(
@@ -4022,9 +4074,7 @@ class TestBlackwellBMMTemplate(TestCase):
         "Need Blackwell with device-side TMA support in Triton",
     )
     @parametrize("offset", (1, 8))
-    def test_tuned_bmm_blackwell_bmm_template_rejects_unaligned_offset(
-        self, offset: int
-    ):
+    def test_tuned_bmm_blackwell_bmm_template_unaligned_offset_gate(self, offset: int):
         """A slice whose storage offset isn't 16-byte aligned can't be a TMA
         base; offering the template would fault with a misaligned address. An
         aligned slice is offered."""
@@ -4043,6 +4093,8 @@ class TestBlackwellBMMTemplate(TestCase):
                     "max_autotune": True,
                     "max_autotune_gemm_backends": "ATEN,TRITON",
                     "triton.enable_persistent_tma_matmul": True,
+                    "triton.template_reduction_epilogue": True,
+                    "benchmark_template_fusion": True,
                     "compile_threads": 1,
                 }
             ),
@@ -4057,11 +4109,16 @@ class TestBlackwellBMMTemplate(TestCase):
         not has_datacenter_blackwell_tma_device(),
         "Need Blackwell with device-side TMA support in Triton",
     )
+    @parametrize("order", ("cat_first", "bmm_first"))
     @parametrize("lead", (1, 8))
-    def test_tuned_bmm_blackwell_bmm_template_cat_aliased_operand(self, lead: int):
-        """An operand computed straight into a cat output keeps its offset in
-        the cat's view: at 2 bytes the template would fault with a misaligned
-        address, so it is offered only at a 16-byte offset."""
+    def test_tuned_bmm_blackwell_bmm_template_cat_aliased_operand(
+        self, lead: int, order: str
+    ):
+        """An operand also written into a cat output at a 2-byte offset would
+        fault the template with a misaligned address. Lowered after the cat, the
+        operand sits in the cat's view and the template is offered only at a
+        16-byte offset; lowered before it, the cat copies the operand instead of
+        aliasing it under the template."""
         # Small integers keep the bmm and the sum exact.
         x = torch.randint(-1, 2, (4, 256, 128), device=GPU_TYPE).bfloat16()
         w1 = torch.randint(-1, 2, (4, 256, lead), device=GPU_TYPE).bfloat16()
@@ -4070,8 +4127,13 @@ class TestBlackwellBMMTemplate(TestCase):
 
         def fn(x, w1, w2, b):
             y = x * 2
-            return torch.cat([w1, y, w2], dim=2), torch.bmm(y, b).float().sum(-1)
+            if order == "cat_first":
+                return torch.cat([w1, y, w2], dim=2), torch.bmm(y, b).float().sum(-1)
+            # The cat reads the bmm's result, so it is lowered after the bmm.
+            z = torch.bmm(y, b).float().sum(-1)
+            return torch.cat([w1, y, w2 * z[..., None].bfloat16()], dim=2), z
 
+        offered_expected = order == "bmm_first" or lead == 8
         offered, spy = self._offered_bmm_choices()
         with (
             spy,
@@ -4080,14 +4142,22 @@ class TestBlackwellBMMTemplate(TestCase):
                     "max_autotune": True,
                     "max_autotune_gemm_backends": "ATEN,TRITON",
                     "triton.enable_persistent_tma_matmul": True,
+                    "triton.template_reduction_epilogue": True,
+                    "benchmark_template_fusion": True,
                     "compile_threads": 1,
+                    # Run the template whenever it is offered.
+                    "test_configs.autotune_choice_name_regex": (
+                        "blackwell_bmm" if offered_expected else None
+                    ),
                 }
             ),
         ):
             actual = torch.compile(fn)(x, w1, w2, b)
 
         self.assertTrue(offered)
-        self.assertEqual(any("blackwell_bmm" in c.name for c in offered), lead == 8)
+        self.assertEqual(
+            any("blackwell_bmm" in c.name for c in offered), offered_expected
+        )
         self.assertEqual(actual, fn(x, w1, w2, b), atol=0, rtol=0)
 
 

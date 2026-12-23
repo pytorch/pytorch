@@ -17,10 +17,11 @@ variable tracking system.
 import collections
 import operator
 import sys
-from typing import Any, Optional, TYPE_CHECKING
+from typing import Any, NoReturn, Optional, TYPE_CHECKING
 
 import torch
 import torch.fx
+from torch._guards import ReconstructionStatus
 from torch._subclasses.fake_tensor import maybe_get_fake_constant
 from torch.utils._pytree import SequenceKey
 
@@ -74,6 +75,7 @@ from .base import (
 from .constant import ConstantVariable
 from .iter import IteratorVariable
 from .object_protocol import (
+    _pynumber_index,
     generic_getiter,
     generic_richcompare_bool,
     maybe_get_python_type,
@@ -196,6 +198,11 @@ class BaseListVariable(VariableTracker):
     def as_proxy(self) -> Any:
         return self.python_type()(self._as_proxy())
 
+    def _seq_type_name(self) -> str:
+        # list_subscript and tuplesubscript name the C type, not a subclass
+        # (torch.Size()[5] says "tuple index out of range").
+        return "tuple" if pytuple_check(self) else "list"
+
     def getitem_const(
         self, tx: "InstructionTranslatorBase", arg: VariableTracker
     ) -> VariableTracker:
@@ -204,9 +211,8 @@ class BaseListVariable(VariableTracker):
             try:
                 return self.items[index]
             except IndexError:
-                raise_observed_exception(
-                    IndexError, tx, args=["list index out of range"]
-                )
+                msg = f"{self._seq_type_name()} index out of range"
+                raise_observed_exception(IndexError, tx, args=[msg])
         elif pyslice_check(arg):
             index = arg.as_index_slice(tx)
             if index.step == 0:
@@ -351,15 +357,12 @@ class BaseListVariable(VariableTracker):
         # tuple_item: https://github.com/python/cpython/blob/62a6e898e01/Objects/tupleobject.c#L421-L430
         # CPython's sq_item takes Py_ssize_t (already int from generic_getitem's
         # nb_index_impl).  Unlike mp_subscript, sq_item never handles slices.
+        # No negative index here: PySequence_GetItem adds the length first.
         index = key.as_python_constant()
-        try:
-            return self.items[index]
-        except IndexError:
-            raise_observed_exception(
-                IndexError,
-                tx,
-                args=[f"{self.python_type_name()} index out of range"],
-            )
+        if not 0 <= index < len(self.items):
+            msg = f"{self._seq_type_name()} index out of range"
+            raise_observed_exception(IndexError, tx, args=[msg])
+        return self.items[index]
 
     def sq_repeat_impl(
         self,
@@ -601,7 +604,7 @@ class BaseListVariable(VariableTracker):
         check_positional(tx, "insert", len(args), 2, 2)
         idx, value = args
         # The Py_ssize_t clinic converter: __index__, then the ssize_t range check.
-        const_idx = pylong_as_ssize_t(tx, pynumber_index(tx, idx))
+        const_idx = pylong_as_ssize_t(tx, _pynumber_index(tx, idx))
         tx.output.side_effects.mutation(self)
         self.items.insert(const_idx, value)
         return ConstantVariable.create(None)
@@ -621,7 +624,7 @@ class BaseListVariable(VariableTracker):
         # https://github.com/python/cpython/blob/v3.13.0/Objects/clinic/listobject.c.h#L163-L174
         idx = -1
         if args:
-            idx = pylong_as_ssize_t(tx, pynumber_index(tx, args[0]))
+            idx = pylong_as_ssize_t(tx, _pynumber_index(tx, args[0]))
 
         if len(self.items) == 0:
             raise_observed_exception(IndexError, tx, args=["pop from empty list"])
@@ -953,7 +956,12 @@ class RangeVariable(BaseListVariable):  # noqa: RVT001
             i = pynumber_index(tx, arg)
             return self.apply_index(tx, i.as_python_constant())
         elif pyslice_check(arg):
-            return self.apply_slice(arg.as_index_slice(tx))
+            index = arg.as_index_slice(tx)
+            if index.step == 0:
+                raise_observed_exception(
+                    ValueError, tx, args=["slice step cannot be zero"]
+                )
+            return self.apply_slice(index)
         raise_type_error(
             tx,
             f"range indices must be integers or slices, not {arg.python_type_name()}",
@@ -977,6 +985,13 @@ class RangeVariable(BaseListVariable):  # noqa: RVT001
 
     def mp_length_impl(self, tx: "InstructionTranslatorBase") -> VariableTracker:
         return self.sq_length_impl(tx)
+
+    def can_reconstruct(
+        self, codegen: "PyCodegen", *, visiting: set[int]
+    ) -> ReconstructionStatus:
+        if type(self) is not RangeVariable or "range" in codegen.tx.f_globals:
+            return ReconstructionStatus.UNKNOWN
+        return codegen.can_reconstruct_values(self.items, visiting=visiting)
 
     def reconstruct(self, codegen: "PyCodegen") -> None:
         codegen.add_push_null(lambda: codegen.load_import_from("builtins", "range"))
@@ -1162,7 +1177,8 @@ class RangeVariable(BaseListVariable):  # noqa: RVT001
 
     def tp_hash_impl(self, tx: "InstructionTranslatorBase") -> tuple[int, bool]:
         # CPython range_hash: https://github.com/python/cpython/blob/e76aa128fe/Objects/rangeobject.c#L572
-        return hash(self.as_python_constant()), False
+        # Symbolic bounds are specialized, as SymNodeVariable.tp_hash_impl does.
+        return hash(self._specialize_bounds().as_python_constant()), False
 
 
 class ListVariable(BaseListVariable):  # noqa: RVT001
@@ -1219,6 +1235,13 @@ class ListVariable(BaseListVariable):  # noqa: RVT001
         return tx.output.side_effects.track_new_user_defined_object(
             self, args[0], [], tx=tx
         )
+
+    def can_reconstruct(
+        self, codegen: "PyCodegen", *, visiting: set[int]
+    ) -> ReconstructionStatus:
+        if type(self) is not ListVariable:
+            return super().can_reconstruct(codegen, visiting=visiting)
+        return codegen.can_reconstruct_values(self.items, visiting=visiting)
 
     def reconstruct(self, codegen: "PyCodegen") -> None:
         # Only a sourceless object needs the empty-then-fill placeholder. Once
@@ -1327,7 +1350,7 @@ class ListVariable(BaseListVariable):  # noqa: RVT001
             return super().mp_ass_subscript_impl(tx, key, value)
         # value=None signals delete (CPython NULL sentinel).
         if pyindex_check(key.python_type()):
-            i = key.nb_index_impl(tx).as_python_constant()
+            i = pynumber_as_ssize_t(tx, key, IndexError).as_python_constant()
             if i < 0:
                 i += len(self.items)
             # Explicit unbound dispatch
@@ -1483,7 +1506,7 @@ class DequeVariable(BaseListVariable):  # noqa: RVT001
         # does that itself with _PyArg_CheckPositional.
         check_positional(tx, "rotate", len(args), 0, 1)
         n_vt = args[0] if args else ConstantVariable.create(1)
-        n = n_vt.nb_index_impl(tx).as_python_constant()
+        n = pylong_as_ssize_t(tx, _pynumber_index(tx, n_vt))
         length = len(self.items)
         if length > 1:
             tx.output.side_effects.mutation(self)
@@ -1720,6 +1743,15 @@ class DequeVariable(BaseListVariable):  # noqa: RVT001
     def is_python_constant(self) -> bool:
         return super().is_python_constant() and self.maxlen.is_python_constant()
 
+    def can_reconstruct(
+        self, codegen: "PyCodegen", *, visiting: set[int]
+    ) -> ReconstructionStatus:
+        if type(self) is not DequeVariable:
+            return ReconstructionStatus.UNKNOWN
+        return codegen.can_reconstruct_values(
+            [self.maxlen, *self.items], visiting=visiting
+        )
+
     def reconstruct(self, codegen: "PyCodegen") -> None:
         # To deal with self-referential sets
         codegen.add_push_null(lambda: codegen.load_import_from("collections", "deque"))
@@ -1852,7 +1884,7 @@ class DequeVariable(BaseListVariable):  # noqa: RVT001
         no_keywords(tx, "deque.insert", kwargs)
         check_positional(tx, "insert", len(args), 2, 2)
         # The index converts before the maxlen check, so a bad index wins.
-        idx = pylong_as_ssize_t(tx, pynumber_index(tx, args[0]))
+        idx = pylong_as_ssize_t(tx, _pynumber_index(tx, args[0]))
         maxlen = self.maxlen.as_python_constant()
         if maxlen is not None and len(self.items) == maxlen:
             raise_observed_exception(
@@ -2052,6 +2084,13 @@ class TupleVariable(BaseListVariable):  # noqa: RVT001
             self, args[0], args[1:], tx=tx
         )
 
+    def can_reconstruct(
+        self, codegen: "PyCodegen", *, visiting: set[int]
+    ) -> ReconstructionStatus:
+        if type(self) is not TupleVariable:
+            return super().can_reconstruct(codegen, visiting=visiting)
+        return codegen.can_reconstruct_values(self.items, visiting=visiting)
+
     def reconstruct(self, codegen: "PyCodegen") -> None:
         codegen.foreach(self.items)
         codegen.append_output(create_build_tuple(len(self.items)))
@@ -2077,9 +2116,11 @@ class TupleVariable(BaseListVariable):  # noqa: RVT001
                 f"can only concatenate tuple (not '{other.python_type_name()}') to tuple",
             )
 
-        return TupleVariable(
-            self.items + unpack_iterable(tx, other), mutation_type=ValueMutationNew()
-        )
+        right = unpack_iterable(tx, other)
+        if not right and pytuple_checkexact(self):
+            return self
+
+        return TupleVariable(self.items + right, mutation_type=ValueMutationNew())
 
     def tp_hash_impl(self, tx: "InstructionTranslatorBase") -> tuple[int, bool]:
         # CPython tuplehash: https://github.com/python/cpython/blob/e76aa128fe/Objects/tupleobject.c#L321
@@ -2187,7 +2228,7 @@ class ByteArrayVariable(VariableTracker):
         if pyindex_check(maybe_get_python_type(key)):
             index: Any = pynumber_as_ssize_t(tx, key).as_python_constant()
             if value is not None:
-                value = pynumber_index(tx, value)
+                value = _pynumber_index(tx, value)
         elif pyslice_check(key):
             index = key.as_index_slice(tx)
         else:
@@ -2633,6 +2674,34 @@ class ByteArrayVariable(VariableTracker):
             raise_observed_exception(type(e), tx, args=list(e.args))
         return ConstantVariable.create(result)
 
+    def _bytearray_inplace_method(
+        self,
+        tx: "InstructionTranslatorBase",
+        name: str,
+        *args: Any,
+    ) -> VariableTracker:
+        # Shared by append, remove, clear and reverse. Takes unwrapped Python
+        # values, not VariableTrackers.
+        new_data = bytearray(self.data)
+        try:
+            getattr(new_data, name)(*args)
+        except ValueError as e:
+            raise_observed_exception(ValueError, tx, args=list(e.args))
+        tx.output.side_effects.mutation(self)
+        # New buffer: do not mutate a sourced live object during tracing.
+        self.data = new_data
+        return ConstantVariable.create(None)
+
+    def _existing_bytearray_method(self, name: str, source_name: str) -> NoReturn:
+        unimplemented(
+            gb_type="bytearray method on an existing bytearray",
+            context=f"bytearray.{name}(): {source_name}",
+            explanation="Dynamo leaves reverse() and copy() on bytearrays with a "
+            "source to eager: the buffer may be shared with a tensor "
+            "(torch.frombuffer), so the bytes seen during tracing can be stale.",
+            hints=[*graph_break_hints.SUPPORTABLE],
+        )
+
     def _bytearray_byte_method(
         self,
         tx: "InstructionTranslatorBase",
@@ -2641,21 +2710,13 @@ class ByteArrayVariable(VariableTracker):
         kwargs: dict[str, VariableTracker],
     ) -> VariableTracker | None:
         # Shared by bytearray.append/remove: both take one byte through
-        # PyNumber_Index and raise ValueError for a bad or missing byte.
+        # _PyNumber_Index and raise ValueError for a bad or missing byte.
         if not self.is_mutable():
             return None
-        item = pynumber_index(tx, args[0])
+        item = _pynumber_index(tx, args[0])
         if not item.is_python_constant():
             return None
-        new_data = bytearray(self.data)
-        try:
-            getattr(new_data, name)(item.as_python_constant())
-        except ValueError as e:
-            raise_observed_exception(ValueError, tx, args=list(e.args))
-        tx.output.side_effects.mutation(self)
-        # New buffer: do not mutate a sourced live object during tracing.
-        self.data = new_data
-        return ConstantVariable.create(None)
+        return self._bytearray_inplace_method(tx, name, item.as_python_constant())
 
     def bytearray_append(
         self,
@@ -2697,7 +2758,7 @@ class ByteArrayVariable(VariableTracker):
             # One item at a time, like CPython: a bad byte must leave the rest
             # of the iterator unread, and __index__ may grow the iterable.
             while (item := pyiter_next_or_none(tx, iterator)) is not None:
-                item = pynumber_index(tx, item)
+                item = _pynumber_index(tx, item)
                 if not item.is_python_constant():
                     return None
                 value = item.as_python_constant()
@@ -2729,8 +2790,8 @@ class ByteArrayVariable(VariableTracker):
         if not self.is_mutable():
             return None
         check_positional(tx, "insert", len(args), 2, 2)
-        index = pylong_as_ssize_t(tx, pynumber_index(tx, args[0]))
-        item = pynumber_index(tx, args[1])
+        index = pylong_as_ssize_t(tx, _pynumber_index(tx, args[0]))
+        item = _pynumber_index(tx, args[1])
         if not item.is_python_constant():
             return None
         new_data = bytearray(self.data)
@@ -2755,7 +2816,7 @@ class ByteArrayVariable(VariableTracker):
         check_positional(tx, "pop", len(args), 0, 1)
         index = -1
         if args:
-            index = pylong_as_ssize_t(tx, pynumber_index(tx, args[0]))
+            index = pylong_as_ssize_t(tx, _pynumber_index(tx, args[0]))
         new_data = bytearray(self.data)
         try:
             result = new_data.pop(index)
@@ -2789,10 +2850,42 @@ class ByteArrayVariable(VariableTracker):
         # Unbound subclass call: see bytearray_remove.
         if not isinstance(self, ByteArrayVariable) or not self.is_mutable():
             return None
-        tx.output.side_effects.mutation(self)
-        # New buffer: do not mutate a sourced live object during tracing.
-        self.data = bytearray()
-        return ConstantVariable.create(None)
+        return self._bytearray_inplace_method(tx, "clear")
+
+    def bytearray_reverse(
+        self,
+        tx: "InstructionTranslatorBase",
+        args: list[VariableTracker],
+        kwargs: dict[str, VariableTracker],
+    ) -> VariableTracker | None:
+        # bytearray_reverse_impl: https://github.com/python/cpython/blob/v3.13.0/Objects/bytearrayobject.c
+        # Unbound subclass call: see bytearray_remove.
+        if not isinstance(self, ByteArrayVariable) or not self.is_mutable():
+            return None
+        # Reversing keeps the size, so it is legal while the buffer is shared
+        # (torch.frombuffer, memoryview). Like item stores, leave an existing
+        # bytearray to eager so that the graph does not read stale bytes.
+        if self.source is not None:
+            self._existing_bytearray_method("reverse", self.source.name)
+        return self._bytearray_inplace_method(tx, "reverse")
+
+    def bytearray_copy(
+        self,
+        tx: "InstructionTranslatorBase",
+        args: list[VariableTracker],
+        kwargs: dict[str, VariableTracker],
+    ) -> VariableTracker | None:
+        # bytearray_copy_impl: https://github.com/python/cpython/blob/v3.13.0/Objects/bytearrayobject.c
+        # Unbound subclass call: see bytearray_remove.
+        if not isinstance(self, ByteArrayVariable):
+            return None
+        # A graph op can write an existing bytearray through a shared buffer
+        # (torch.frombuffer), so copying its trace-time bytes may return stale
+        # data. Leave an existing bytearray to eager, as reverse does.
+        if self.source is not None:
+            self._existing_bytearray_method("copy", self.source.name)
+        # METH_NOARGS: Method.__call__ enforces arity, as for list_copy.
+        return VariableTracker.build(tx, bytearray(self.data))
 
     def bytearray_join(
         self,
@@ -3081,6 +3174,8 @@ class ByteArrayVariable(VariableTracker):
         "pop": Method(bytearray_pop),
         "remove": Method(bytearray_remove),
         "clear": Method(bytearray_clear),
+        "reverse": Method(bytearray_reverse),
+        "copy": Method(bytearray_copy),
         "join": Method(bytearray_join),
         "upper": Method(bytearray_upper),
         "lower": Method(bytearray_lower),
@@ -3108,6 +3203,13 @@ class ByteArrayVariable(VariableTracker):
         "istitle": Method(bytearray_istitle),
         "isupper": Method(bytearray_isupper),
     }
+
+    def can_reconstruct(
+        self, codegen: "PyCodegen", *, visiting: set[int]
+    ) -> ReconstructionStatus:
+        if type(self) is ByteArrayVariable and type(self.data) is bytearray:
+            return ReconstructionStatus.PROVEN
+        return ReconstructionStatus.UNKNOWN
 
     def reconstruct(self, codegen: "PyCodegen") -> None:
         codegen.add_push_null(lambda: codegen.load_import_from("builtins", "bytearray"))
@@ -3226,6 +3328,13 @@ class SizeVariable(TupleVariable):  # noqa: RVT001
         )
         return proxy
 
+    def can_reconstruct(
+        self, codegen: "PyCodegen", *, visiting: set[int]
+    ) -> ReconstructionStatus:
+        if type(self) is not SizeVariable:
+            return ReconstructionStatus.UNKNOWN
+        return codegen.can_reconstruct_values(self.items, visiting=visiting)
+
     def reconstruct(self, codegen: "PyCodegen") -> None:
         codegen.add_push_null(lambda: codegen.load_import_from("torch", "Size"))
         codegen.foreach(self.items)
@@ -3299,7 +3408,7 @@ class SizeVariable(TupleVariable):  # noqa: RVT001
                         f"tuple indices must be integers or slices, not {key.python_type_name()}"
                     ],
                 )
-            key = key.nb_index_impl(tx)
+            key = pynumber_as_ssize_t(tx, key, IndexError)
         return self.get_item_dyn(tx, key)
 
     def get_item_dyn(
@@ -3332,7 +3441,11 @@ class SizeVariable(TupleVariable):  # noqa: RVT001
                 raise AssertionError(
                     f"index must be int or SymInt, got {type(index).__name__}"
                 )
-            return self.items[index]
+            try:
+                return self.items[index]
+            except IndexError:
+                msg = "tuple index out of range"
+                raise_observed_exception(IndexError, tx, args=[msg])
 
     def sq_concat_impl(
         self, tx: "InstructionTranslatorBase", other: VariableTracker
@@ -3452,11 +3565,12 @@ class SliceVariable(VariableTracker):  # noqa: RVT001
                 members.append(None)
                 continue
             if not pyindex_check(maybe_get_python_type(member)):
-                raise_type_error(
-                    tx,
-                    "slice indices must be integers or None or have an __index__ method",
-                )
-            members.append(pynumber_index(tx, member).as_python_constant())
+                if sys.version_info >= (3, 15):
+                    msg = "slice indices must be integers or have an __index__ method"
+                else:
+                    msg = "slice indices must be integers or None or have an __index__ method"
+                raise_type_error(tx, msg)
+            members.append(_pynumber_index(tx, member).as_python_constant())
         return slice(*members)
 
     def is_hashable(self) -> bool:
@@ -3492,6 +3606,13 @@ class SliceVariable(VariableTracker):  # noqa: RVT001
         other_tuple = TupleVariable(list(other.items))
         return generic_richcompare(tx, self_tuple, other_tuple, op)
 
+    def can_reconstruct(
+        self, codegen: "PyCodegen", *, visiting: set[int]
+    ) -> ReconstructionStatus:
+        if type(self) is not SliceVariable:
+            return ReconstructionStatus.UNKNOWN
+        return codegen.can_reconstruct_values(self.items, visiting=visiting)
+
     def reconstruct(self, codegen: "PyCodegen") -> None:
         codegen.foreach(self.items)
         codegen.append_output(create_instruction("BUILD_SLICE", arg=len(self.items)))
@@ -3510,14 +3631,14 @@ class SliceVariable(VariableTracker):  # noqa: RVT001
         args: list[VariableTracker],
         kwargs: dict[str, VariableTracker],
     ) -> VariableTracker:
-        length_var = args[0].nb_index_impl(tx)
+        length_var = pynumber_index(tx, args[0])
         length = length_var.as_python_constant()
         items: list[int | None] = []
         for item in self.items:
             if item.is_constant_none():
                 items.append(None)
             else:
-                idx_var = item.nb_index_impl(tx)
+                idx_var = pynumber_index(tx, item)
                 items.append(idx_var.as_python_constant())
 
         try:
