@@ -218,7 +218,7 @@ case "$tag" in
   pytorch-linux-jammy-xpu-n-1-py3)
     ANACONDA_PYTHON_VERSION=3.11
     GCC_VERSION=11
-    OMIX_VERSION=0.4.1
+    OMIX_VERSION=0.5.0
     XPU_DRIVER_TYPE=LTS
     TRITON=yes
     ;;
