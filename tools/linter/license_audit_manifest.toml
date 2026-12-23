@@ -55,6 +55,9 @@ excluded = [
   'third_party/tensorpipe/third_party/libuv/LICENSE-docs',
   'third_party/tensorpipe/third_party/pybind11/LICENSE',
   'third_party/tensorpipe/third_party/pybind11/tools/clang/LICENSE.TXT',
+  # zstd is dual-licensed; we use it under BSD (LICENSE), not GPLv2 (COPYING)
+  'third_party/zstd/COPYING',
+  'third_party/zstd/build/LICENSE',
 ]
 
 # build_installed: not in git or pyproject license-files; CMake installs them
@@ -127,6 +130,7 @@ paths = [
   'third_party/protobuf/LICENSE',
   'third_party/pybind11/LICENSE',
   'third_party/tensorpipe/LICENSE.txt',
+  'third_party/zstd/LICENSE',
   'torch/csrc/profiler/kineto/LICENSE',
 ]
 
