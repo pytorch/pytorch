@@ -106,10 +106,8 @@ class XpuptiActivityProfilerSession
     const ITraceActivity* annotation{nullptr};
   };
 
-  // oneCCL can queue a collective's device work from its own worker thread,
-  // which has no correlation ids pushed. Such work is attributed to the only
-  // collective running when it was queued, or to none. Work queued after its
-  // collective's call returned is attributed to the next one it falls in.
+  // oneCCL worker work goes to the only collective running when it was queued;
+  // work queued after its collective's call returned may land in the next one.
   const CollectiveWindow* collectiveQueuedAt(
       int64_t threadId,
       int64_t queuedTime) const;

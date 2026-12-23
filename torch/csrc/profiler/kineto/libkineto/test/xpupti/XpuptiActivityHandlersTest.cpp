@@ -873,6 +873,19 @@ TEST_F(XpuptiActivityHandlersTest, WorkerQueuedCopyLinksToRunningCollective) {
   EXPECT_EQ(deviceAnnotation.duration(), 50);
 }
 
+// After its annotation ends, at the very end of record_param_comms.
+TEST_F(XpuptiActivityHandlersTest, WorkerCopyQueuedAtCollectiveEndLinks) {
+  auto collective =
+      addCollective("xccl:broadcast", 10, kCallingThread, 100, 500);
+  auto copy = makeWorkerCopy(500);
+  mockApi_.records.push_back(&copy._view_kind);
+
+  auto traceBuffer = processAndGetTrace();
+  ASSERT_EQ(traceBuffer->activities.size(), 1);
+  EXPECT_EQ(
+      traceBuffer->activities[0]->linkedActivity(), collective.paramComms);
+}
+
 // Some process groups name the annotation after the bare collective.
 TEST_F(XpuptiActivityHandlersTest, WorkerQueuedCopyLinksToBareNamedCollective) {
   auto [paramComms, annotation] =
