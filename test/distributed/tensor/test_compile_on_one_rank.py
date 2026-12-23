@@ -299,7 +299,8 @@ class TestCompileOnOneRank(DTensorTestBase):
         def f(x, w, mesh, group):
             # The trace reads the first group from the mesh inside the graph.
             y = funcol.all_reduce(x @ w, "sum", (mesh, 0))
-            return funcol.all_reduce(y, "sum", group).sin().sum()
+            # x differs by rank, so a backward over the wrong group changes the gradient.
+            return (funcol.all_reduce(y, "sum", group) * x).sin().sum()
 
         torch.manual_seed(self.rank)
         x = torch.randn(4, 4, device=self.device_type)
@@ -331,6 +332,30 @@ class TestCompileOnOneRank(DTensorTestBase):
         for group in (pair, dist.distributed_c10d._get_default_group()):
             self.assertEqual(opt(x, group), f(x, group))
         self.assertEqual(cnt.frame_count, 2)
+
+    @with_comms
+    @compiler_config.patch(compile_on_one_rank=True)
+    def test_group_of_another_backend_recompiles(self):
+        from torch._dynamo.testing import CompileCounterWithBackend
+
+        backend = f"{self.device_type}:{self.backend_str(self.device_type)}"
+        # The same ranks three times: the default group, a group created from a
+        # device:backend config, and one whose backend does not communicate.
+        groups = (
+            dist.distributed_c10d._get_default_group(),
+            dist.new_group(backend=backend),
+            dist.new_group(backend="fake"),
+        )
+
+        def f(x, group):
+            return funcol.all_reduce(x, "sum", group)
+
+        cnt = CompileCounterWithBackend("aot_eager")
+        opt = torch.compile(f, backend=cnt, fullgraph=True)
+        x = torch.full((1,), 10.0**self.rank, device=self.device_type)
+        for group in groups:
+            self.assertEqual(opt(x, group), f(x, group))
+        self.assertEqual(cnt.frame_count, len(groups))
 
     @with_comms
     @compiler_config.patch(compile_on_one_rank=True)
