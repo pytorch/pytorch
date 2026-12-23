@@ -215,6 +215,14 @@ class TestSpinCli(TestCase):
         cmd = [sys.executable, "-m", "spin", *args]
         return subprocess.run(cmd, cwd=PYTORCH_ROOT, capture_output=True, text=True)
 
+    @unittest.skipUnless(sys.platform == "win32", "Windows extended-length paths")
+    def test_pyfmt_windows_path(self):
+        p = self.run_spin("quicklint", "--", "--take", "PYFMT", ".spin/cmds.py")
+        output = p.stdout + p.stderr
+        self.assertEqual(p.returncode, 0, output)
+        # PYFMT reports skipped files as advice, which does not fail lintrunner.
+        self.assertNotIn("FileSkipSetting", output)
+
     def test_registered_commands_are_listed(self):
         p = self.run_spin("--help")
         self.assertEqual(p.returncode, 0, p.stderr)
