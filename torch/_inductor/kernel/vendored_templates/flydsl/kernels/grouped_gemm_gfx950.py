@@ -1,6 +1,9 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2024-2026, Advanced Micro Devices, Inc. All rights reserved.
 
+import hashlib
+import inspect
+import sys
 from dataclasses import dataclass
 from typing import Any
 
@@ -11,6 +14,7 @@ from flydsl.expr import const_expr, range_constexpr, rocdl
 from .gemm_gfx950 import (
     __barrier,
     __waitcnt,
+    _KERNEL_SOURCE_KEY as _GEMM_KERNEL_SOURCE_KEY,
     _operand_fragment_dtype,
     BlockSwizzle,
     buffer_load_lds_inline,
@@ -851,6 +855,16 @@ def gemm_hti_gfx950_grouped_kernel(
     _for_each_grouped_tile(rs.offs_buf, group_count, n, param, compute_tile)
 
 
+# See gemm_gfx950._KERNEL_SOURCE_KEY. FlyDSL's scan reaches neither grouped
+# kernel from the launcher below, because it rewrites the conditional
+# expression that picks the kernel into lambdas, which the scan skips. Hash
+# this file and gemm_gfx950.py. The grouped kernels also read two gfx950
+# hardware constants from grouped_gemm_gfx950_config.py; those are not hashed.
+_KERNEL_SOURCE_KEY = hashlib.sha256(
+    (_GEMM_KERNEL_SOURCE_KEY + inspect.getsource(sys.modules[__name__])).encode()
+).hexdigest()
+
+
 @flyc.jit
 def launch_gemm_gfx950_grouped(
     out: fx.Tensor,
@@ -864,6 +878,7 @@ def launch_gemm_gfx950_grouped(
     param: GemmGfx950Param,
     stream: fx.Stream = fx.Stream(None),
 ):
+    _ = _KERNEL_SOURCE_KEY  # in the JIT cache key, see above
     tiled_mma = make_gemm_tiled_mma(param)
     kernel_impl = (
         gemm_hti_gfx950_grouped_kernel

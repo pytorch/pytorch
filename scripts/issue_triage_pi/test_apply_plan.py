@@ -20,6 +20,7 @@ from labels import (
     DISTRIBUTED_MODULES,
     load_templates,
     load_valid_labels,
+    NO_TRIAGE_REVIEW_MODULES,
     SUB_QUEUES,
     TRIAGE_SKILL,
 )
@@ -119,6 +120,8 @@ class PlanEffectsTest(unittest.TestCase):
         for labels in (
             ["module: mps", "module: performance", "module: memory format"],
             ["oncall: pt2", "module: aotdispatch"],
+            ["oncall: export"],
+            ["oncall: pt2", "oncall: export", "module: aotinductor"],
         ):
             with self.subTest(labels=labels):
                 result = effects("label", labels)
@@ -153,33 +156,125 @@ class PlanEffectsTest(unittest.TestCase):
             result.add_labels, ["module: nn", "triage review", "bot-triaged"]
         )
 
-    def test_existing_oncall_label_wins_over_plan(self):
-        result = effects("label", ["module: nn"], existing={"oncall: pt2"})
-        self.assertFalse(result.mutates)
+    def test_existing_non_pt2_oncall_label_wins_over_plan(self):
+        for existing in (
+            {"oncall: jit"},
+            {"oncall: cpu inductor"},
+            {"oncall: pt2", "oncall: cpu inductor"},
+            {"oncall: export", "oncall: cpu inductor"},
+        ):
+            with self.subTest(existing=existing):
+                result = effects("label", ["module: nn"], existing=existing)
+                self.assertFalse(result.mutates)
 
-    def test_skip_requires_an_existing_oncall(self):
-        self.assertFalse(
-            effects("skip_already_routed", existing={"oncall: pt2"}).mutates
-        )
-        skipped = effects("skip_already_routed")
-        self.assertEqual(skipped.add_labels, ["triage review", "bot-triaged"])
-        self.assertFalse(skipped.close)
-        self.assertEqual(skipped.comment, "")
+    def test_existing_pt2_or_export_label_is_triaged_not_skipped(self):
+        for existing, decision, labels, expected in (
+            (
+                {"oncall: pt2"},
+                "label",
+                ["module: inductor"],
+                ["module: inductor", "triaged", "bot-triaged"],
+            ),
+            (
+                {"oncall: pt2"},
+                "label",
+                ["oncall: pt2", "module: inductor"],
+                ["module: inductor", "triaged", "bot-triaged"],
+            ),
+            (
+                {"oncall: export"},
+                "label",
+                ["module: aotinductor"],
+                ["module: aotinductor", "triaged", "bot-triaged"],
+            ),
+            (
+                {"oncall: pt2", "oncall: export"},
+                "label",
+                ["module: dynamic shapes"],
+                ["module: dynamic shapes", "triaged", "bot-triaged"],
+            ),
+            (
+                {"oncall: pt2"},
+                "triage_review",
+                ["module: dynamo"],
+                ["module: dynamo", "triage review", "bot-triaged"],
+            ),
+            (
+                {"oncall: export"},
+                "triage_review",
+                ["module: aotinductor"],
+                ["module: aotinductor", "triage review", "bot-triaged"],
+            ),
+            (
+                {"oncall: pt2"},
+                "redirect_oncall",
+                ["oncall: cpu inductor"],
+                ["oncall: cpu inductor", "bot-triaged"],
+            ),
+            (
+                {"oncall: pt2"},
+                "label",
+                ["oncall: distributed infra", "module: inductor"],
+                [
+                    "oncall: distributed infra",
+                    "module: inductor",
+                    "oncall: distributed",
+                    "triaged",
+                    "bot-triaged",
+                ],
+            ),
+        ):
+            with self.subTest(existing=existing, decision=decision, labels=labels):
+                result = effects(decision, labels, existing=existing)
+                self.assertEqual(result.add_labels, expected)
+
+    def test_skip_requires_a_non_pt2_existing_oncall(self):
+        for existing in (
+            {"oncall: jit"},
+            {"oncall: pt2", "oncall: cpu inductor"},
+            {"oncall: export", "oncall: jit"},
+        ):
+            with self.subTest(existing=existing):
+                self.assertFalse(
+                    effects("skip_already_routed", existing=existing).mutates
+                )
+        for existing in (
+            set(),
+            {"oncall: pt2"},
+            {"oncall: export"},
+            {"oncall: pt2", "oncall: export"},
+        ):
+            with self.subTest(existing=existing):
+                skipped = effects("skip_already_routed", existing=existing)
+                self.assertEqual(skipped.add_labels, ["triage review", "bot-triaged"])
+                self.assertFalse(skipped.close)
+                self.assertEqual(skipped.comment, "")
 
     def test_unjustified_skip_reports_review(self):
-        with tempfile.TemporaryDirectory() as temp:
-            plan = Path(temp) / "plan.json"
-            plan.write_text(json.dumps({"decision": "skip_already_routed"}))
+        for existing in (
+            [],
+            [{"name": "oncall: pt2"}],
+            [{"name": "oncall: export"}],
+            [{"name": "oncall: pt2"}, {"name": "oncall: export"}],
+        ):
             with (
-                patch("sys.argv", ["apply_plan", "pytorch/ciforge", "123", str(plan)]),
-                patch(
-                    "apply_plan.fetch_issue",
-                    return_value=({"labels": [], "state": "open"}, []),
-                ),
-                patch("apply_plan.publish") as publish,
+                self.subTest(existing=existing),
+                tempfile.TemporaryDirectory() as temp,
             ):
-                self.assertEqual(main(), 0)
-            self.assertIn("→ review", publish.call_args.args[0])
+                plan = Path(temp) / "plan.json"
+                plan.write_text(json.dumps({"decision": "skip_already_routed"}))
+                with (
+                    patch(
+                        "sys.argv", ["apply_plan", "pytorch/ciforge", "123", str(plan)]
+                    ),
+                    patch(
+                        "apply_plan.fetch_issue",
+                        return_value=({"labels": existing, "state": "open"}, []),
+                    ),
+                    patch("apply_plan.publish") as publish,
+                ):
+                    self.assertEqual(main(), 0)
+                self.assertIn("→ review", publish.call_args.args[0])
 
     def test_distributed_route_adds_parent_queue_and_completes(self):
         for labels in (
@@ -378,10 +473,202 @@ class PlanEffectsTest(unittest.TestCase):
         self.assertEqual(result.add_labels, ["bot-triaged"])
         self.assertIn("dropped unknown templates ['anything goes']", result.notes)
 
+    def test_no_triage_review_modules_never_get_triage_review(self):
+        for module in sorted(NO_TRIAGE_REVIEW_MODULES):
+            for decision, labels, existing in [
+                ("label", [module, "triage review"], []),
+                ("triage_review", [module], []),
+                ("triage_review", ["triage review"], [module]),
+                ("label", [module, "high priority"], []),
+            ]:
+                with self.subTest(
+                    module=module, decision=decision, labels=labels, existing=existing
+                ):
+                    result = effects(decision, labels, existing=existing)
+                    self.assertNotIn("triage review", result.add_labels)
+                    self.assertIn("triaged", result.add_labels)
+
+    def test_no_triage_review_module_keeps_human_review_and_trusted_fallbacks(
+        self,
+    ):
+        existing_review = effects(
+            "triage_review", ["module: onnx"], existing=["triage review"]
+        )
+        self.assertNotIn("triaged", existing_review.add_labels)
+        self.assertIn("module: onnx", existing_review.add_labels)
+
+        transfer = effects(
+            "transfer",
+            ["module: onnx"],
+            existing=["module: onnx"],
+            transfer_repo="pytorch/vision",
+        )
+        self.assertIn("triage review", transfer.add_labels)
+        self.assertNotIn("triaged", transfer.add_labels)
+
+        incomplete_dist = effects(
+            "label", ["module: sparse", "oncall: distributed parallelisms"]
+        )
+        self.assertIn("triage review", incomplete_dist.add_labels)
+        self.assertNotIn("triaged", incomplete_dist.add_labels)
+
+        vetoed_close = effects(
+            "close_expected_behavior",
+            [],
+            existing=["module: sparse", "high priority"],
+        )
+        self.assertFalse(vetoed_close.close)
+        self.assertIn("triage review", vetoed_close.add_labels)
+        self.assertNotIn("triaged", vetoed_close.add_labels)
+
+        bad_redirect = effects(
+            "redirect_oncall", ["oncall: nonexistent"], existing=["module: sparse"]
+        )
+        self.assertIn("triage review", bad_redirect.add_labels)
+        self.assertNotIn("triaged", bad_redirect.add_labels)
+
+        incomplete_dist_review = effects(
+            "triage_review", ["module: sparse", "oncall: distributed parallelisms"]
+        )
+        self.assertIn("triage review", incomplete_dist_review.add_labels)
+        self.assertNotIn("triaged", incomplete_dist_review.add_labels)
+
+        two_sub_queues = effects(
+            "triage_review",
+            [
+                "module: sparse",
+                "oncall: distributed infra",
+                "oncall: distributed checkpointing",
+            ],
+        )
+        self.assertIn("triage review", two_sub_queues.add_labels)
+        self.assertNotIn("triaged", two_sub_queues.add_labels)
+
+        unknown_only = effects(
+            "label", ["module: made up"], existing=["module: sparse"]
+        )
+        self.assertIn("triage review", unknown_only.add_labels)
+        self.assertNotIn("triaged", unknown_only.add_labels)
+
+        empty_labels = effects("label", [], existing=["module: sparse"])
+        self.assertIn("triage review", empty_labels.add_labels)
+        self.assertNotIn("triaged", empty_labels.add_labels)
+
+        other_forbidden = effects("label", ["module: sparse", "sev1"])
+        self.assertIn("triage review", other_forbidden.add_labels)
+        self.assertNotIn("triaged", other_forbidden.add_labels)
+
+        case_hp = effects("label", ["module: sparse", "High Priority"])
+        self.assertNotIn("triage review", case_hp.add_labels)
+        self.assertIn("triaged", case_hp.add_labels)
+
+        repro_req = effects("request_reproduction", ["module: sparse", "triage review"])
+        self.assertTrue(repro_req.redact_body)
+        self.assertNotIn("triage review", repro_req.add_labels)
+        self.assertNotIn("triaged", repro_req.add_labels)
+        self.assertIn("module: sparse", repro_req.add_labels)
+
+        info_req = effects("request_info", ["module: onnx", "triage review"])
+        self.assertEqual(info_req.comment, TEMPLATES["request_more_info"]["comment"])
+        self.assertNotIn("triage review", info_req.add_labels)
+        self.assertNotIn("triaged", info_req.add_labels)
+
+        bad_dup = plan_effects(
+            {
+                "decision": "label",
+                "labels": ["module: sparse"],
+                "templates": [],
+                "reasoning": "",
+                "possible_duplicate": {"issue": 999999, "reason": "same crash"},
+            },
+            set(),
+            VALID,
+            TEMPLATES,
+            [],
+            repo="pytorch/pytorch",
+            issue=123,
+            source={
+                "number": 123,
+                "state": "open",
+                "html_url": "https://github.com/pytorch/pytorch/issues/123",
+            },
+        )
+        self.assertIn("triage review", bad_dup.add_labels)
+        self.assertNotIn("triaged", bad_dup.add_labels)
+
+        uncertain_umbrella = plan_effects(
+            {
+                "decision": "label",
+                "labels": ["module: sparse"],
+                "templates": [],
+                "reasoning": "",
+                "umbrella": {
+                    "issue": 195547,
+                    "match": "uncertain",
+                },
+            },
+            set(),
+            VALID,
+            TEMPLATES,
+            [],
+            repo="pytorch/pytorch",
+            issue=123,
+            source={
+                "number": 123,
+                "state": "open",
+                "html_url": "https://github.com/pytorch/pytorch/issues/123",
+            },
+            umbrella_target={
+                "id": 1,
+                "number": 195547,
+                "state": "open",
+                "title": "t",
+                "html_url": "https://github.com/pytorch/pytorch/issues/195547",
+            },
+        )
+        self.assertIn("triage review", uncertain_umbrella.add_labels)
+        self.assertNotIn("triaged", uncertain_umbrella.add_labels)
+
+        review_umbrella = plan_effects(
+            {
+                "decision": "triage_review",
+                "labels": ["module: sparse"],
+                "templates": [],
+                "reasoning": "",
+                "umbrella": {
+                    "issue": 195547,
+                    "match": "covered",
+                },
+            },
+            set(),
+            VALID,
+            TEMPLATES,
+            [],
+            repo="pytorch/pytorch",
+            issue=123,
+            source={
+                "number": 123,
+                "state": "open",
+                "html_url": "https://github.com/pytorch/pytorch/issues/123",
+            },
+            umbrella_target={
+                "id": 1,
+                "number": 195547,
+                "state": "open",
+                "title": "t",
+                "html_url": "https://github.com/pytorch/pytorch/issues/195547",
+            },
+        )
+        self.assertFalse(review_umbrella.close)
+        self.assertEqual(review_umbrella.umbrella_action, "link")
+
 
 class PlanSchemaTest(unittest.TestCase):
     def test_distributed_routing_labels_exist_in_the_catalog(self):
         self.assertLessEqual(SUB_QUEUES | DISTRIBUTED_MODULES, VALID)
+
+    def test_no_triage_review_modules_exist_in_the_catalog(self):
+        self.assertLessEqual(NO_TRIAGE_REVIEW_MODULES, VALID)
 
     # The model can only submit what the schema allows, so a template or
     # decision renamed on one side silently disables that path.
@@ -412,6 +699,13 @@ class LabelsBeforeTriageTest(unittest.TestCase):
             {"event": "renamed", "actor": {"login": "author"}},
             self.event("labeled", "module: inductor", actor="github-actions[bot]"),
             self.event("labeled", "module: dynamo"),
+        ]
+        self.assertEqual(labels_before_triage(events), {"oncall: pt2"})
+
+    def test_stops_at_the_triage_app(self):
+        events = [
+            self.event("labeled", "oncall: pt2"),
+            self.event("labeled", "module: inductor", "pytorch-triage-apply[bot]"),
         ]
         self.assertEqual(labels_before_triage(events), {"oncall: pt2"})
 
