@@ -6,6 +6,13 @@
 
 set(CMAKE_CXX_STANDARD 20)
 
+# The tests include SYCL headers, which need the real __cplusplus value.
+# kineto_base and kineto_api set /Zc:__cplusplus privately, so it is not
+# inherited here.
+if(MSVC)
+  add_compile_options(/Zc:__cplusplus)
+endif()
+
 set(LINK_LIBRARIES
   gtest_main
   kineto_base
