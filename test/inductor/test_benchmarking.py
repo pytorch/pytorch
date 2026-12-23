@@ -29,7 +29,12 @@ from torch.testing._internal.common_utils import (
     instantiate_parametrized_tests,
     parametrize,
 )
-from torch.testing._internal.inductor_utils import GPU_TYPE, HAS_CPU, HAS_GPU
+from torch.testing._internal.inductor_utils import (
+    GPU_TYPE,
+    HAS_CPU,
+    HAS_GPU,
+    IS_BIG_GPU,
+)
 
 
 ALL_BENCHMARKER_CLASSES = (
@@ -1387,6 +1392,7 @@ class TestNearTieRebenchmark(TestCase):
 @unittest.skipIf(
     not torch.cuda.is_available() or torch.version.hip is not None, "requires CUDA"
 )
+@unittest.skipIf(not IS_BIG_GPU, "max-autotune templates need enough SMs")
 @instantiate_parametrized_tests
 class TestNearTieRebenchmarkReal(TestCase):
     @parametrize("subproc", (False, True))
