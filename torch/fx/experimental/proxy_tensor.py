@@ -3761,16 +3761,19 @@ def get_innermost_proxy_mode() -> ProxyTorchDispatchMode | None:
     return get_proxy_mode()
 
 
+# Looked up once, because every operation on a SymInt gets the proxy mode.
+_PROXY_KEY = torch._C._TorchDispatchModeKey.PROXY
+_pre_dispatch_modes = torch._ops.mode_stack_state_for_pre_dispatch()
+
+
 def get_proxy_mode() -> ProxyTorchDispatchMode | None:
     """
     Current the currently active proxy tracing mode, or None if
     we are not currently tracing.  This includes pre-dispatch proxy
     tracing.
     """
-    pre_dispatch_mode = torch._ops._get_dispatch_mode_pre_dispatch(
-        torch._C._TorchDispatchModeKey.PROXY
-    )
-    mode = torch._C._get_dispatch_mode(torch._C._TorchDispatchModeKey.PROXY)
+    pre_dispatch_mode = _pre_dispatch_modes.get(0)
+    mode = torch._C._get_dispatch_mode(_PROXY_KEY)
     if not (pre_dispatch_mode is None or mode is None):
         raise AssertionError(f"pre_dispatch_mode={pre_dispatch_mode}, mode={mode}")
     return typing.cast("ProxyTorchDispatchMode | None", pre_dispatch_mode or mode)
