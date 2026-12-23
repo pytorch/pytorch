@@ -1463,6 +1463,14 @@ def dataclass_with_cached_hash(
     return wrap(cls)
 
 
+class ReconstructionStatus(enum.Enum):
+    """Outcome of a conservative reconstruction check."""
+
+    PROVEN = enum.auto()
+    IMPOSSIBLE = enum.auto()
+    UNKNOWN = enum.auto()
+
+
 # Subclasses can be found in torch/_dynamo/source.py
 # TODO(voz): Consider a toplevel torch/_source.py
 @dataclass_with_cached_hash(frozen=True)
@@ -1475,6 +1483,12 @@ class Source:
 
     def reconstruct(self, codegen: PyCodegen) -> None:
         raise NotImplementedError
+
+    def can_reconstruct(
+        self, codegen: PyCodegen, *, visiting: set[int]
+    ) -> ReconstructionStatus:
+        """Classify reconstruction without realizing values or emitting code."""
+        return ReconstructionStatus.UNKNOWN
 
     def reconstruct_pycode(self, codegen: PyCodegen) -> str:
         """
