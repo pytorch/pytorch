@@ -2924,7 +2924,7 @@ def _load_strides(inp: TensorBox, size: Sequence[sympy.Expr]) -> list[list[int]]
 
     with (
         V.set_ops_handler(RecordLoadStrides()),
-        patch.object(ir.FlexibleLayout, "allow_indexing", True),
+        ir.allow_accessing_flexible_strides(),
     ):
         inp.make_loader()(*loader_args)
     return strides
