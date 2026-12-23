@@ -48,7 +48,9 @@ def _make_mock_launcher(
         "cubin": b"\x00",
         "ptx": "mock_ptx",
         "hsaco": b"\x00",
-        "amdgcn": "mock_amdgcn",
+        # A listing whose kernel reserves no static LDS, so HIP launches keep
+        # shared_mem as dynamic LDS.
+        "amdgcn": ".amdhsa_group_segment_fixed_size 0\n",
         "spv": b"\x00",
         "zebin": b"\x00",
     }
