@@ -7,7 +7,7 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any, Literal, TYPE_CHECKING
 
-from sympy import Expr, symbols
+from sympy import Expr, Integer, symbols
 
 import torch._inductor.config as config
 from torch import dtype as torch_dtype
@@ -552,7 +552,8 @@ class CUTLASSTemplateKernel(CUTLASSKernel):
             return str(default_value)
 
         batch_stride = node.get_stride()[0]
-        if V.graph.sizevars.statically_known_leq(batch_stride, 1):
+        # A static stride may be wider than size1 * size2 when the operand is padded.
+        if isinstance(batch_stride, (int, Integer)):
             return str(batch_stride)
 
         return "{}*{}".format(

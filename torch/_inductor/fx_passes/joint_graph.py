@@ -15,7 +15,13 @@ from torch._dynamo.utils import counters
 from torch._higher_order_ops.flex_gemm import _PRESERVE_FLEX_GEMM_GEMM_OP
 from torch._inductor.constant_folding import ConstantFolder
 from torch._inductor.fx_passes.dedupe_symint_uses import _SymHashingDict
-from torch._inductor.fx_utils import rank_agnostic_device, rank_agnostic_passes
+from torch._inductor.fx_utils import (
+    get_mutated_input_nodes,
+    get_mutated_storages,
+    get_node_storage,
+    rank_agnostic_device,
+    rank_agnostic_passes,
+)
 from torch._inductor.utils import _device_is_available, get_gpu_type, GPU_TYPES
 from torch.fx.experimental.symbolic_shapes import (
     guard_or_false,
@@ -112,6 +118,7 @@ def remove_no_ops(
 
     with torch.utils._python_dispatch._disable_current_modes():
         graph = gm.graph
+        mutated_storages = get_mutated_storages(gm)
 
         def fake_tensors_eq(t1, t2, fields=("shape", "dtype", "device")):
             if any(not isinstance(t, torch.Tensor) for t in (t1, t2)):
@@ -129,16 +136,12 @@ def remove_no_ops(
             return True
 
         def is_mutated(n):
-            """Check if a node is mutated by any in-place operation."""
-            for user in n.users:
-                if user.op != "call_function" or not hasattr(user.target, "_schema"):
-                    continue
-                for i, arg in enumerate(user.args):
-                    if arg is n:
-                        schema_arg = user.target._schema.arguments[i]
-                        if schema_arg.alias_info and schema_arg.alias_info.is_write:
-                            return True
-            return False
+            """Check if an in-place op writes n, directly or through an alias of
+            its storage (e.g. a write to the base of a view)."""
+            storage = get_node_storage(n)
+            if storage is None:
+                return any(n in get_mutated_input_nodes(user) for user in n.users)
+            return storage in mutated_storages
 
         def isScalarValue(arg):
             return isinstance(arg, (int, float))
@@ -156,7 +159,9 @@ def remove_no_ops(
                     return
 
             # https://github.com/pytorch/pytorch/issues/174187
-            # Don't replace if the replacement value is mutated in-place.
+            # Don't replace if the replacement value is mutated in-place, even
+            # through another view of its storage, like the input-mutation
+            # copy_ that AOT emits for `y = buf.view(-1) * 1; buf.copy_(z)`.
             # The original node acts as an implicit copy; removing it would
             # cause users to observe the post-mutation value instead.
             if is_mutated(replacement):
