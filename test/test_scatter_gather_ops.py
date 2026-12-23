@@ -1047,8 +1047,8 @@ class TestScatterGatherCUDA(TestCase):
     @toleranceOverride({torch.float32: tol(atol=1e-4, rtol=1e-4)})
     @dtypes(torch.float32)
     def test_scatter_and_scatter_add_deterministic_fallbacks(self, device, dtype):
-        # Fallbacks: int32 index, K above the cap, 1D tensors, TooHard alias,
-        # and [K, B, D] dim=0 batch invariance at the fp32 add cap (K=128).
+        # Fallbacks: int32 index, K above the cap, 1D tensors, TooHard alias.
+        # On the slice kernel: [K, B, D] dim=0 batch invariance at the fp32 add cap (K=128).
         with DeterministicGuard(True):
             out = make_tensor((512, 128), device=device, dtype=dtype, low=-2, high=2)
             idx = torch.randint(0, 128, (512, 8), device=device)
@@ -1074,8 +1074,8 @@ class TestScatterGatherCUDA(TestCase):
                 out_1d.cpu().scatter_add(0, idx_1d.cpu(), src_1d.cpu()),
             )
 
-            # TooHard aliasing: a non-dense src aliases a dense out; must fall back safely.
-            # Reads rows 0-3 and writes rows 4-7, so the result does not depend on their order.
+            # TooHard aliasing: a non-dense src aliases a dense out. Reads rows 0-3 and writes
+            # rows 4-7, so the result is well defined. The dispatch test checks the fallback.
             buf = make_tensor((2, 8, 16), device=device, dtype=dtype, low=-2, high=2)
             idx_alias = torch.randint(4, 8, (2, 4, 8), device=device)
             expected = buf.cpu().scatter_add(1, idx_alias.cpu(), buf[:, :4, ::2].cpu())

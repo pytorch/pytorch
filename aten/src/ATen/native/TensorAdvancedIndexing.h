@@ -65,7 +65,8 @@ using scatter_reduce_two_fn = void (*)(
     const Tensor& src,
     const ReductionType& reduce);
 // Scatters in a fixed order. Returns false, without writing, if the device has
-// no kernel for these inputs.
+// no kernel for these inputs. Callers guarantee what scatter_meta_impl checks
+// (same dtype for self and src, same number of dims) and a non-empty index.
 using try_scatter_deterministic_fn = bool (*)(
     const Tensor& self,
     int64_t dim,

@@ -874,8 +874,7 @@ __global__ void scatter_deterministic_slice_nd_kernel(
 #define SCATTER_SLICE_COPY_TYPES \
   AT_EXPAND(AT_ALL_TYPES_AND_COMPLEX), kHalf, kBFloat16, kBool
 
-// scatter_meta_impl already checked that self, index and src have the same number
-// of dims, and that self and src have the same dtype.
+// Does not repeat the checks that try_scatter_deterministic_fn asks of its callers.
 bool can_use_deterministic_slice_scatter(
     const Tensor& self,
     int64_t dim,
