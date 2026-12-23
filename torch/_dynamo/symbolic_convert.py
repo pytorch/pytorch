@@ -240,7 +240,7 @@ from .variables.object_protocol import (
     pysequence_contains,
     type_is_immutable,
 )
-from .variables.sets import SetVariable
+from .variables.sets import BaseSetVariable, SetVariable
 from .variables.streams import SymbolicStreamState
 from .variables.tensor import (
     _contains_graph_intermediate,
@@ -912,8 +912,17 @@ def generic_jump(
             self.jump(inst)
             return
 
-        if value.is_python_constant():
-            if truth_fn(value.as_python_constant()):
+        # Container truthiness depends only on length/nb_bool, never on element
+        # values; probing is_python_constant() would traverse and realize lazy
+        # elements in insertion order (e.g. `list(maps) or [{}]` in ChainMap).
+        realized = value.realize()
+        if (
+            not isinstance(
+                realized, (BaseListVariable, ConstDictVariable, BaseSetVariable)
+            )
+            and realized.is_python_constant()
+        ):
+            if truth_fn(realized.as_python_constant()):
                 if push:
                     self.push(value)
                 self.jump(inst)

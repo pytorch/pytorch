@@ -31,7 +31,11 @@ __all__ = [
 _T = TypeVar("_T")
 
 
-@substitute_in_graph(builtins.all, can_constant_fold_through=True)
+# Disable constant folding: check_constant_args() traverses containers in
+# insertion order and realizes lazy values (e.g. `any(self.maps)` in
+# ChainMap.__bool__), whereas tracing the loop only checks element truthiness
+# and short-circuits.
+@substitute_in_graph(builtins.all, can_constant_fold_through=False)
 def all(iterable: Iterable[object], /) -> bool:
     for elem in iterable:
         if not elem:
@@ -39,7 +43,7 @@ def all(iterable: Iterable[object], /) -> bool:
     return True
 
 
-@substitute_in_graph(builtins.any, can_constant_fold_through=True)
+@substitute_in_graph(builtins.any, can_constant_fold_through=False)
 def any(iterable: Iterable[object], /) -> bool:
     for elem in iterable:
         if elem:

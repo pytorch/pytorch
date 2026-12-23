@@ -303,7 +303,12 @@ class ConstDictVariable(VariableTracker):  # noqa: RVT001
             self._checking_python_constant = False
 
     def as_python_constant(self) -> dict[Any, Any]:
-        # Keys may still be lazy, and an empty input is constant: guard before materializing.
+        result = {
+            k.vt.as_python_constant(): v.as_python_constant()
+            for k, v in self.items.items()
+        }
+        # Keys may still be lazy, and an empty input is constant: guard after
+        # materialization succeeds so failed probes don't leak DICT_KEYS_MATCH.
         self.install_dict_keys_match_guard(
             recompile_hint=(
                 "This guard was installed by internal Dynamo tracing. Please "
@@ -313,10 +318,7 @@ class ConstDictVariable(VariableTracker):  # noqa: RVT001
                 "omitted from the constant or reconstructed dictionary."
             )
         )
-        return {
-            k.vt.as_python_constant(): v.as_python_constant()
-            for k, v in self.items.items()
-        }
+        return result
 
     def tp_repr_impl(self, tx: "InstructionTranslatorBase") -> VariableTracker:
         # https://github.com/python/cpython/blob/v3.13.3/Objects/dictobject.c#L3033-L3110

@@ -552,6 +552,76 @@ class TraceRuleTests(torch._dynamo.test_case.TestCase):
             w.__name__
         self.assertEqual(lookup_inner(w, name=None, reasons=o), SkipFunctionVariable)
 
+    def test_check_verbose_does_not_reconstruct_nested_closure(self):
+        from unittest import mock
+
+        from torch._dynamo.trace_rules import check_verbose
+        from torch._dynamo.variables import (
+            ConstantVariable,
+            LocalGeneratorFunctionVariable,
+            NestedUserFunctionVariable,
+            UserMethodVariable,
+        )
+
+        def outer(x):
+            def inner():
+                return x
+
+            return inner
+
+        fn = outer(1)
+        nested = NestedUserFunctionVariable(
+            ConstantVariable.create(fn.__qualname__),
+            ConstantVariable.create(fn.__code__),
+            fn.__globals__,
+            defaults=None,
+            kwdefaults=None,
+            closure=None,
+        )
+        gen = LocalGeneratorFunctionVariable.create(nested)
+        method = UserMethodVariable(nested, ConstantVariable.create(None))
+
+        with mock.patch.object(
+            NestedUserFunctionVariable,
+            "get_function",
+            side_effect=AssertionError("check_verbose must not reconstruct closures"),
+        ):
+            for vt in (nested, gen, method):
+                self.assertFalse(check_verbose(vt, is_inlined_call=True).skipped)
+
+            # Nested functions in skipped files must still be skipped without
+            # reconstructing their closures.
+            mod, mod_fn = create_dummy_module_and_function()
+            skipped_nested = NestedUserFunctionVariable(
+                ConstantVariable.create(mod_fn.__qualname__),
+                ConstantVariable.create(mod_fn.__code__),
+                mod_fn.__globals__,
+                defaults=None,
+                kwdefaults=None,
+                closure=None,
+            )
+            skip_gen = LocalGeneratorFunctionVariable.create(
+                SkipFunctionVariable(mod_fn)
+            )
+            skip_dirs_backup = torch._dynamo.trace_rules.SKIP_DIRS.copy()
+            skip_dirs_re_backup = torch._dynamo.trace_rules.SKIP_DIRS_RE
+            try:
+                torch._dynamo.trace_rules.add(mod.__name__)
+                self.assertTrue(
+                    check_verbose(skipped_nested, is_inlined_call=True).skipped
+                )
+                # LocalGeneratorFunctionVariable wrapping a SkipFunctionVariable
+                # (which has no get_function) must not raise AttributeError.
+                with mock.patch.object(
+                    skip_gen, "get_code", return_value=mod_fn.__code__
+                ):
+                    self.assertTrue(
+                        check_verbose(skip_gen, is_inlined_call=True).skipped
+                    )
+            finally:
+                torch._dynamo.trace_rules.SKIP_DIRS = skip_dirs_backup
+                torch._dynamo.trace_rules.SKIP_DIRS_RE = skip_dirs_re_backup
+
 
 class TraceRuleTestsDevice(torch._dynamo.test_case.TestCase):
     hw_classification = HardwareClassification.ACCELERATOR

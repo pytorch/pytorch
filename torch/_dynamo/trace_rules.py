@@ -60,6 +60,7 @@ from .utils import (
     unwrap_if_wrapper,
 )
 from .variables import (
+    BaseUserFunctionVariable,
     BoolBuiltinVariable,
     BuiltinVariable,
     ByteArrayBuiltinVariable,
@@ -4072,6 +4073,34 @@ def is_weakref_finalize_registry_code(code: types.CodeType | None) -> bool:
     )
 
 
+def _get_function_for_trace_rule(
+    obj: BaseUserFunctionVariable | LocalGeneratorObjectVariable,
+) -> object | None:
+    """Return the pre-existing Python function for trace-rule lookup, if any.
+
+    NestedUserFunctionVariable is created during tracing and has no pre-existing
+    function object; calling get_function() would synthesize one by converting
+    closure cells via as_python_constant(), prematurely realizing lazy variables
+    and installing spurious guards while never matching identity-based rules.
+    """
+    fn_vt: BaseUserFunctionVariable | LocalGeneratorObjectVariable = obj
+    while isinstance(fn_vt, UserMethodVariable):
+        fn_vt = fn_vt.im_func
+    if isinstance(
+        fn_vt,
+        (
+            NestedUserFunctionVariable,
+            LocalGeneratorFunctionVariable,
+            LocalGeneratorObjectVariable,
+        ),
+    ):
+        return None
+    try:
+        return fn_vt.get_function()
+    except NotImplementedError:
+        return None
+
+
 def check_verbose(
     obj: object, is_inlined_call: bool = False, frame: Any | None = None
 ) -> SkipResult:
@@ -4116,10 +4145,7 @@ def check_verbose(
             LocalGeneratorObjectVariable,
         ),
     ):
-        try:
-            py_obj = obj.get_function()
-        except NotImplementedError:
-            py_obj = None
+        py_obj = _get_function_for_trace_rule(obj)
         fi = FunctionInfo(py_obj, obj.get_name(), obj.get_filename(), obj.get_code())
     elif isinstance(obj, types.CodeType):
         fi = FunctionInfo(None, obj.co_name, obj.co_filename, obj)

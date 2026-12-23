@@ -630,8 +630,18 @@ def generic_is_true(
     Resolution order: constants → nb_bool → mp_length/sq_length → truthy.
     """
     from .constant import ConstantVariable
+    from .dicts import ConstDictVariable
+    from .lists import BaseListVariable
+    from .sets import BaseSetVariable
 
-    if obj.is_python_constant():
+    obj = obj.realize()
+    # Container truthiness depends only on length/nb_bool, never on element
+    # values; probing is_python_constant() would traverse and realize lazy
+    # elements in insertion order.
+    if (
+        not isinstance(obj, (BaseListVariable, ConstDictVariable, BaseSetVariable))
+        and obj.is_python_constant()
+    ):
         try:
             return ConstantVariable.create(bool(obj.as_python_constant()))
         except Exception as e:
