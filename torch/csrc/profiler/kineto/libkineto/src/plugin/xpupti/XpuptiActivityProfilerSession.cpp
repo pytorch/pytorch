@@ -21,6 +21,8 @@
 #include <iterator>
 #include <ostream>
 #include <ranges>
+#include <string_view>
+#include <utility>
 
 #include <fmt/format.h>
 #include <pti/pti_version.h>
@@ -98,6 +100,74 @@ void XpuptiActivityProfilerSession::processTrace(
   captureWindowEndTime_ = captureWindowEndTime;
   cpuActivity_ = get_linked_activity;
   processTrace(logger);
+  // They point into CPU activities that are valid only during processTrace().
+  collectiveWindows_.clear();
+  cpuThreads_.clear();
+}
+
+void XpuptiActivityProfilerSession::setCpuActivities(
+    const std::vector<const ITraceActivity*>& activities) {
+  constexpr std::string_view kCollectivePrefix = "xccl:";
+  constexpr std::string_view kParamCommsCallName = "record_param_comms";
+
+  collectiveWindows_.clear();
+  cpuThreads_.clear();
+  std::vector<const ITraceActivity*> paramComms;
+  for (const auto* act : activities) {
+    cpuThreads_.insert(act->resourceId());
+    if (act->type() == ActivityType::USER_ANNOTATION &&
+        act->name().starts_with(kCollectivePrefix)) {
+      collectiveWindows_.push_back(
+          {.start = act->timestamp(),
+           .end = act->timestamp() + act->duration(),
+           .annotation = act,
+           .linked = act});
+    } else if (act->name() == kParamCommsCallName) {
+      paramComms.push_back(act);
+    }
+  }
+
+  auto threadAndStart = [](const ITraceActivity* act) {
+    return std::pair{act->resourceId(), act->timestamp()};
+  };
+  std::ranges::sort(paramComms, {}, threadAndStart);
+  for (auto& window : collectiveWindows_) {
+    const int64_t thread = window.annotation->resourceId();
+    auto it = std::ranges::upper_bound(
+        paramComms, std::pair{thread, window.start}, {}, threadAndStart);
+    if (it == paramComms.begin()) {
+      continue;
+    }
+    const auto* op = *std::prev(it);
+    if (op->resourceId() == thread &&
+        op->timestamp() + op->duration() >= window.end) {
+      window.linked = op;
+    }
+  }
+  std::ranges::sort(collectiveWindows_, {}, &CollectiveWindow::start);
+}
+
+const XpuptiActivityProfilerSession::CollectiveWindow*
+XpuptiActivityProfilerSession::collectiveQueuedAt(
+    int64_t threadId,
+    int64_t queuedTime) const {
+  // Work queued from a thread with CPU ops belongs to that thread's ops.
+  if (cpuThreads_.contains(threadId)) {
+    return nullptr;
+  }
+  const CollectiveWindow* match = nullptr;
+  for (const auto& window : collectiveWindows_) {
+    if (window.start > queuedTime) {
+      break;
+    }
+    if (queuedTime <= window.end) {
+      if (match != nullptr) {
+        return nullptr;
+      }
+      match = &window;
+    }
+  }
+  return match;
 }
 
 std::unique_ptr<libkineto::CpuTraceBuffer> XpuptiActivityProfilerSession::

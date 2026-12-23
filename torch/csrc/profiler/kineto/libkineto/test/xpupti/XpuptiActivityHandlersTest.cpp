@@ -17,6 +17,7 @@
 #include <gtest/gtest.h>
 
 #include <cstddef>
+#include <deque>
 #include <optional>
 
 namespace KN = KINETO_NAMESPACE;
@@ -110,6 +111,25 @@ class XpuptiActivityHandlersTest : public ::testing::Test {
       ActivityType::CONCURRENT_KERNEL,
       ActivityType::GPU_MEMCPY,
       ActivityType::GPU_MEMSET};
+  // CPU ops of the trace; a deque keeps the addresses the session links to.
+  TraceSpan cpuSpan_{0, 1000, "cpu"};
+  std::deque<GenericTraceActivity> cpuOps_;
+
+  const GenericTraceActivity& addCpuOp(
+      ActivityType type,
+      const std::string& name,
+      int32_t id,
+      int32_t thread,
+      int64_t start,
+      int64_t end) {
+    auto& op = cpuOps_.emplace_back(cpuSpan_, type, name);
+    op.id = id;
+    op.resource = thread;
+    op.threadId = thread;
+    op.startTime = start;
+    op.endTime = end;
+    return op;
+  }
 
   // Processes all records in mockApi_ through the handler pipeline and returns
   // the session, so both the trace buffer and the lane (ResourceInfo) state it
@@ -119,9 +139,21 @@ class XpuptiActivityHandlersTest : public ::testing::Test {
       int64_t windowEnd = 1000) {
     auto session = std::make_unique<KN::XpuptiActivityProfilerSession>(
         mockApi_, "__test_profiler__", config_, activityTypes_);
+    std::vector<const ITraceActivity*> cpuActivities;
+    for (const auto& op : cpuOps_) {
+      cpuActivities.push_back(&op);
+    }
+    session->setCpuActivities(cpuActivities);
     session->processTrace(
         logger_,
-        [](int64_t) -> const ITraceActivity* { return nullptr; },
+        [this](int64_t id) -> const ITraceActivity* {
+          for (const auto& op : cpuOps_) {
+            if (op.correlationId() == id) {
+              return &op;
+            }
+          }
+          return nullptr;
+        },
         windowStart,
         windowEnd);
     return session;
@@ -759,4 +791,176 @@ TEST_F(XpuptiActivityHandlersTest, MixedCommunicationAndSynchronization) {
   EXPECT_EQ(sync_activity.deviceId(), -1);
   EXPECT_EQ(sync_activity.type(), ActivityType::XPU_SYNC);
   EXPECT_EQ(sync_activity.getMetadataValue("Type"), "GPU_BARRIER_EXECUTION");
+}
+
+// --- Device work queued by a oneCCL worker thread ---
+
+namespace {
+
+constexpr int32_t kCallingThread = 100;
+constexpr uint32_t kWorkerThread = 7;
+
+// A copy oneCCL queued from its worker thread, which has no correlation ids.
+KN::pti_view_record_memcpy_t makeWorkerCopy(uint64_t queuedAt) {
+  KN::pti_view_record_memcpy_t record{};
+  record._view_kind._view_kind = PTI_VIEW_DEVICE_GPU_MEM_COPY;
+  record._name = "zeCommandListAppendMemoryCopy(D2M)";
+  record._append_timestamp = queuedAt;
+  record._start_timestamp = 600;
+  record._end_timestamp = 650;
+  record._thread_id = kWorkerThread;
+  record._correlation_id = 61;
+  record._sycl_queue_id = 3;
+  record._bytes = 8;
+  record._memcpy_type = PTI_VIEW_MEMCPY_TYPE_D2M;
+  record._mem_src = PTI_VIEW_MEMORY_TYPE_DEVICE;
+  record._mem_dst = PTI_VIEW_MEMORY_TYPE_MEMORY;
+  return record;
+}
+
+} // namespace
+
+TEST_F(XpuptiActivityHandlersTest, WorkerQueuedCopyLinksToRunningCollective) {
+  const auto& paramComms = addCpuOp(
+      ActivityType::CPU_OP, "record_param_comms", 10, kCallingThread, 100, 500);
+  const auto& collective = addCpuOp(
+      ActivityType::USER_ANNOTATION,
+      "xccl:broadcast",
+      11,
+      kCallingThread,
+      110,
+      490);
+  auto copy = makeWorkerCopy(200);
+  mockApi_.records.push_back(&copy._view_kind);
+  activityTypes_.insert(ActivityType::GPU_USER_ANNOTATION);
+
+  auto traceBuffer = processAndGetTrace();
+  ASSERT_EQ(traceBuffer->activities.size(), 2);
+
+  auto& activity = *traceBuffer->activities[0];
+  EXPECT_EQ(activity.type(), ActivityType::GPU_MEMCPY);
+  EXPECT_EQ(activity.linkedActivity(), &paramComms);
+  EXPECT_EQ(
+      activity.getMetadataValue(XpuMetadataFields::kLinkedByCollectiveWindow),
+      std::optional<bool>{true});
+
+  // The collective now shows on the device timeline.
+  auto& annotation = *traceBuffer->activities[1];
+  EXPECT_EQ(annotation.type(), ActivityType::GPU_USER_ANNOTATION);
+  EXPECT_EQ(annotation.name(), "xccl:broadcast");
+  EXPECT_EQ(annotation.correlationId(), 11);
+  EXPECT_EQ(annotation.linkedActivity(), &collective);
+  EXPECT_EQ(annotation.timestamp(), 600);
+  EXPECT_EQ(annotation.duration(), 50);
+}
+
+TEST_F(XpuptiActivityHandlersTest, WorkerQueuedCopyLinksToBareCollective) {
+  const auto& collective = addCpuOp(
+      ActivityType::USER_ANNOTATION,
+      "xccl:all_reduce",
+      11,
+      kCallingThread,
+      110,
+      490);
+  auto copy = makeWorkerCopy(200);
+  mockApi_.records.push_back(&copy._view_kind);
+
+  auto traceBuffer = processAndGetTrace();
+  ASSERT_EQ(traceBuffer->activities.size(), 1);
+  EXPECT_EQ(traceBuffer->activities[0]->linkedActivity(), &collective);
+}
+
+TEST_F(
+    XpuptiActivityHandlersTest,
+    WorkerQueuedCopyInTwoCollectivesStaysUnlinked) {
+  addCpuOp(
+      ActivityType::USER_ANNOTATION,
+      "xccl:broadcast",
+      11,
+      kCallingThread,
+      110,
+      490);
+  addCpuOp(
+      ActivityType::USER_ANNOTATION,
+      "xccl:all_reduce",
+      21,
+      kCallingThread + 1,
+      150,
+      300);
+  auto copy = makeWorkerCopy(200);
+  mockApi_.records.push_back(&copy._view_kind);
+  activityTypes_.insert(ActivityType::GPU_USER_ANNOTATION);
+
+  auto traceBuffer = processAndGetTrace();
+  ASSERT_EQ(traceBuffer->activities.size(), 1);
+  auto& activity = *traceBuffer->activities[0];
+  EXPECT_EQ(activity.linkedActivity(), nullptr);
+  EXPECT_EQ(
+      activity.getMetadataValue(XpuMetadataFields::kLinkedByCollectiveWindow),
+      std::nullopt);
+}
+
+TEST_F(
+    XpuptiActivityHandlersTest,
+    WorkerCopyQueuedOutsideCollectivesStaysUnlinked) {
+  addCpuOp(
+      ActivityType::USER_ANNOTATION,
+      "xccl:broadcast",
+      11,
+      kCallingThread,
+      110,
+      490);
+  auto copy = makeWorkerCopy(500);
+  mockApi_.records.push_back(&copy._view_kind);
+
+  auto traceBuffer = processAndGetTrace();
+  ASSERT_EQ(traceBuffer->activities.size(), 1);
+  EXPECT_EQ(traceBuffer->activities[0]->linkedActivity(), nullptr);
+}
+
+// An uncorrelated copy from a thread with CPU ops is not oneCCL worker work.
+TEST_F(XpuptiActivityHandlersTest, CopyFromCpuThreadIsNotLinkedToCollective) {
+  addCpuOp(
+      ActivityType::USER_ANNOTATION,
+      "xccl:broadcast",
+      11,
+      kCallingThread,
+      110,
+      490);
+  addCpuOp(ActivityType::CPU_OP, "aten::copy_", 12, kWorkerThread, 0, 50);
+  auto copy = makeWorkerCopy(200);
+  mockApi_.records.push_back(&copy._view_kind);
+
+  auto traceBuffer = processAndGetTrace();
+  ASSERT_EQ(traceBuffer->activities.size(), 1);
+  EXPECT_EQ(traceBuffer->activities[0]->linkedActivity(), nullptr);
+}
+
+TEST_F(XpuptiActivityHandlersTest, CorrelatedCopyKeepsItsCpuOp) {
+  addCpuOp(
+      ActivityType::USER_ANNOTATION,
+      "xccl:broadcast",
+      11,
+      kCallingThread,
+      110,
+      490);
+  const auto& copyOp =
+      addCpuOp(ActivityType::CPU_OP, "aten::copy_", 12, kCallingThread, 0, 50);
+
+  pti_view_record_external_correlation correlation{};
+  correlation._view_kind._view_kind = PTI_VIEW_EXTERNAL_CORRELATION;
+  correlation._correlation_id = 61;
+  correlation._external_id = 12;
+  correlation._external_kind = PTI_VIEW_EXTERNAL_KIND_CUSTOM_0;
+  auto copy = makeWorkerCopy(200);
+  mockApi_.records.push_back(&correlation._view_kind);
+  mockApi_.records.push_back(&copy._view_kind);
+
+  auto traceBuffer = processAndGetTrace();
+  ASSERT_EQ(traceBuffer->activities.size(), 1);
+  auto& activity = *traceBuffer->activities[0];
+  EXPECT_EQ(activity.linkedActivity(), &copyOp);
+  EXPECT_EQ(
+      activity.getMetadataValue(XpuMetadataFields::kLinkedByCollectiveWindow),
+      std::nullopt);
 }
