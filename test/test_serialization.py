@@ -4640,6 +4640,21 @@ class TestSerialization(TestCase, SerializationMixin):
                 else:
                     os.environ[env_var] = old_value
 
+    def test_serialization_id_is_deterministic(self):
+        def serialization_id(names):
+            writer = torch._C.PyTorchFileWriter(io.BytesIO())
+            for name in names:
+                writer.write_record(name, b"data", 4)
+            writer.write_end_of_file()
+            return writer.serialization_id()
+
+        names = [f"data/{i}" for i in range(20)]
+        actual = serialization_id(names)
+        self.assertEqual(serialization_id(names[::-1]), actual)
+        # The first 20 digits are the hash of the record names, which must be
+        # the same on all platforms.
+        self.assertEqual(actual[:20], "09380520576035097547")
+
     @unittest.skipIf(IS_FBCODE, "miniz version differs between fbcode and oss")
     @parametrize("compute_crc32", (True, False))
     @parametrize("filename", (True, False))
