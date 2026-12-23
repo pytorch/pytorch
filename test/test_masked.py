@@ -447,6 +447,24 @@ class TestMaskedGeneric(TestCase):
         self.assertEqual(dense, expected)
 
 
+    @parametrize("dtype", [torch.complex64, torch.complex128])
+    def test_norm_neg_inf_complex(self, dtype):
+        input = torch.tensor(
+            [[3 + 4j, 1 - 1j, 0.5j], [2j, -5 + 0j, 1 + 1j]], dtype=dtype
+        )
+        mask = torch.tensor([[True, False, True], [True, True, False]])
+        ord = float("-inf")
+
+        result = torch.masked.norm(input, ord, mask=mask)
+        expected = torch.linalg.vector_norm(input[mask], ord)
+        self.assertEqual(result, expected)
+
+        result = torch.masked.norm(input, ord, dim=1, mask=mask)
+        expected = torch.stack(
+            [torch.linalg.vector_norm(row[m], ord) for row, m in zip(input, mask)]
+        )
+        self.assertEqual(result, expected)
+
 instantiate_device_type_tests(TestMasked, globals(), except_for='meta', allow_xpu=True)
 instantiate_parametrized_tests(TestMaskedGeneric)
 
