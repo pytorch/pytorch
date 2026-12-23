@@ -409,22 +409,18 @@ LINEAR_REDUCTION_OP_MAP = {
     aten.any.default: "sum",
     aten.any.dim: "sum",
     aten.any.dims: "sum",
-    aten.any.out: "sum",
     aten.sum.default: "sum",
     aten.sum.dim_IntList: "sum",
     prims.sum.default: "sum",
     # These are only valid when there is no padding
     aten.prod.default: "product",
     aten.prod.dim_int: "product",
-    aten.prod.int_out: "product",
     prims.prod.default: "product",
     aten.max.default: "max",
     aten.min.default: "min",
     aten.amax.default: "max",
-    aten.amax.out: "max",
     prims.amax.default: "max",
     aten.amin.default: "min",
-    aten.amin.out: "min",
     prims.amin.default: "min",
     aten.nansum.default: "sum",
 }
@@ -445,13 +441,11 @@ NON_LINEAR_BOOL_REDUCTION_OPS = [
     aten.any.default,
     aten.any.dim,
     aten.any.dims,
-    aten.any.out,
 ]
 
 MEAN_REDUCTION_OPS = [
     aten.mean.default,
     aten.mean.dim,
-    aten.mean.out,
 ]
 
 ARGMAX_ARGMIN_OPS = {
