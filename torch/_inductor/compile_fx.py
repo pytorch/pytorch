@@ -956,6 +956,29 @@ def maybe_disable_graph_partition(
         return contextlib.nullcontext()
 
 
+def maybe_disable_const_graph_autotune() -> AbstractContextManager[None, None]:
+    """
+    The constant-folding graph runs once at model load to pre-transform
+    weights, so running the slow max-autotune passes and combo-kernel
+    benchmarking for it spends compile time on kernels whose runtime does
+    not recur. Unless `aot_inductor.autotune_const_graph` opts in, compile
+    the constant graph with only default autotuning.
+    """
+    if config.aot_inductor.autotune_const_graph:
+        return contextlib.nullcontext()
+    return config.patch(
+        {
+            "max_autotune": False,
+            "max_autotune_pointwise": False,
+            "max_autotune_reduction": False,
+            "max_autotune_foreach": False,
+            "max_autotune_gemm": False,
+            "benchmark_combo_kernel": False,
+            "combo_kernels_autotune": 0,
+        }
+    )
+
+
 def fake_tensor_prop(
     gm: GraphModule,
     example_inputs: Sequence[InputType],
@@ -1823,6 +1846,7 @@ class _InProcessFxCompile(FxCompile):
                     with (
                         V.set_graph_handler(const_graph),
                         V.set_extern_kernel_nodes(extern_kernel_nodes),
+                        maybe_disable_const_graph_autotune(),
                     ):
                         if not cpp_wrapper:
                             raise AssertionError("AOT mode only supports C++ wrapper")
@@ -3020,15 +3044,13 @@ def compile_fx_forward(
     model_outputs = None
     user_visible_output_idxs: list[int] = []
     context = torch._guards.TracingContext.try_get()
-    fw_metadata = (
-        context.fw_metadata if context is not None and not is_inference else None
-    )
+    fw_metadata = context.fw_metadata if context is not None else None
     if config.keep_output_stride or clone_live_user_outputs:
         model_outputs = pytree.arg_tree_leaves(*model_outputs_node.args)
         num_model_outputs = len(model_outputs)
 
         # See Note [User Outputs in the inductor graph]
-        if fw_metadata is not None:
+        if fw_metadata is not None and not is_inference:
             original_output_start_index = fw_metadata.num_mutated_inp_runtime_indices
         else:
             original_output_start_index = 0
@@ -3079,6 +3101,7 @@ def compile_fx_forward(
         )
         alias_of_output = OutputType.alias_of_intermediate_base_is_user_output
         alias_types = (
+            OutputType.alias_of_input,
             OutputType.alias_of_intermediate,
             OutputType.alias_of_intermediate_save_as_output,
             alias_of_output,
