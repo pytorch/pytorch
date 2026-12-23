@@ -9032,9 +9032,10 @@ class Scheduler:
                                 # pyrefly: ignore [bad-argument-type]
                                 device,
                             )
-                            if not is_nvgemm_choice and consumer_fusion:
-                                # pyrefly: ignore [missing-attribute]
-                                ms_fused += deferred_epilogue_ms(multi_node.output_tile)
+                            if consumer_fusion and isinstance(
+                                choice, TritonTemplateCallerBase
+                            ):
+                                ms_fused += deferred_epilogue_ms(choice.output_tile)
                             new_timings[choice] = ms_fused
                             if ms_fused < min_ms_fused:
                                 min_ms_fused = ms_fused
