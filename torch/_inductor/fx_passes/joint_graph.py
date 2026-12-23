@@ -349,6 +349,10 @@ class UniformValueConstantFolder(ConstantFolder):
     """
     Runs constant folding and replaces tensors that have a uniform value
     with a tensor constructor call: aten.full([shape], value, ...)
+
+    A one-element tensor stands in for each uniform value while the graph runs. It
+    must be 0-d exactly when the real value is: type promotion ranks 0-d tensors
+    below the others, so a stand-in of the wrong rank can fold to a wrong value.
     """
 
     def __init__(self, gm, skip_constructors=False) -> None:
@@ -450,8 +454,8 @@ class UniformValueConstantFolder(ConstantFolder):
         # deduce value for full-like nodes
         # 1. for constructors, substitute value is a tensor of size [1], or 0-d
         #    if the constructor makes a 0-d tensor
-        # 2. for view ops/indexing, substitute value is the same as the input,
-        #    0-d if the result is
+        # 2. for view ops/indexing, substitute value is the value of the input,
+        #    reshaped to 0-d or [1] to match the rank of the result
         # 3. for pointwise ops, run node to get the substitute value
         # 4. deal with some special ops
         # otherwise, stop deduce value and return unknown value
@@ -506,11 +510,8 @@ class UniformValueConstantFolder(ConstantFolder):
             if not isinstance(node.args[0], torch.fx.Node):
                 raise AssertionError(f"expected fx.Node, got {type(node.args[0])}")
             out = self.env[node.args[0]]
-            # Type promotion ranks 0-d tensors below the others, so the pointwise
-            # ops that use this value need to see whether the result is 0-d.
-            result = node.meta.get("val")
-            if isinstance(out, torch.Tensor) and isinstance(result, torch.Tensor):
-                out = out.reshape([1] if result.dim() else [])
+            if isinstance(out, torch.Tensor):
+                out = out.reshape([1] if node.meta["val"].dim() else [])
             return out
 
         # we don't want to return unknown value for symints so that we can

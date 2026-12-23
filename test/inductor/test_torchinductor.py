@@ -9044,6 +9044,38 @@ for dtype in (torch.int32, torch.int64):
                 msg=lambda msg: f"{msg}\nunexpected fold decision for dtype={dtype}",
             )
 
+    def test_uniform_value_zero_dim(self):
+        # The value that c + int8 folds to depends on whether c is 0-d.
+        import torch.fx as fx
+        from torch._inductor.fx_passes.joint_graph import UniformValueConstantFolder
+
+        aten = torch.ops.aten
+        for size, view, arg in (
+            ([1], aten.squeeze.dim, 0),
+            ([], aten.expand.default, [4]),
+        ):
+            with self.subTest(view=str(view)):
+                graph = fx.Graph()
+
+                def call(target, *args, **kwargs):
+                    node = graph.call_function(target, args, kwargs)
+                    vals = fx.map_arg(args, lambda n: n.meta["val"])
+                    node.meta["val"] = target(*vals, **kwargs)
+                    return node
+
+                c = call(view, call(aten.full.default, size, 300), arg)
+                ones = call(aten.full.default, [4], 1, dtype=torch.int8)
+                add = call(aten.add.Tensor, c, ones)
+                graph.output(add)
+
+                folder = UniformValueConstantFolder(
+                    fx.GraphModule(torch.nn.Module(), graph)
+                )
+                folder.run()
+                self.assertEqual(
+                    folder.node_replacements[add], add.meta["val"][0].item()
+                )
+
     def test_uniform_value_type_promotion(self):
         # A 0-d tensor doesn't raise the dtype of a tensor with dimensions of the
         # same category, so the folder has to know which values are 0-d.
