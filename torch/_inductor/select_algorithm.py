@@ -2731,10 +2731,11 @@ class TritonTemplateKernel(TritonKernel):
         produced = OrderedSet([template.get_name()]).union(
             *(n.get_buffer_names() for n in nodes)
         )
-        # A removed template output stores nothing, unless a column pass reloads
-        # it after invalidating the CSE cache, which keeps it.
+        # A removed template output stores nothing, unless a column pass (also
+        # a bmm's per-batch one) reloads it after invalidating the CSE cache.
         columns = any(
-            n.is_reduction() and template_reduction_axis(n, template, produced) == 1
+            n.is_reduction()
+            and template_reduction_axis(n, template, produced) in (1, BATCH_COLUMN_AXIS)
             for n in nodes
         )
         template_stored = columns or not scheduler.can_buffer_be_removed_through_fusion(
@@ -2921,7 +2922,10 @@ class TritonTemplateKernel(TritonKernel):
                         # Nodes over rows only can't be generated in the
                         # output's (M * N) space, but the tile pass handles them
                         # when it isn't looped over subtiles.
-                        rows = (self.output_node.get_size()[0], sympy.S.One)
+                        rows = (
+                            template_output_matrix(self.output_node)[0],
+                            sympy.S.One,
+                        )
                         first_red = next(
                             j
                             for j, n in enumerate(nodes)
@@ -2947,9 +2951,11 @@ class TritonTemplateKernel(TritonKernel):
                             matrices, i, matrices_in_tile
                         )
                         self.cse.invalidate(OrderedSet(self.cse.store_cache.values()))
-                        for node in matrix_readers:
-                            # pyrefly: ignore [missing-attribute]
-                            node.codegen(self.split_and_set_ranges(node.get_ranges()))
+                        for node in nodes[:first_red]:
+                            if node in matrix_readers:
+                                node.codegen(
+                                    self.split_and_set_ranges(node.get_ranges())
+                                )
                     row_loads = {}
                     if first_red < len(nodes):
                         # Values the nodes before it computed from the stored
@@ -3069,6 +3075,8 @@ class TritonTemplateKernel(TritonKernel):
                 f"{acc} = tl.zeros(({', '.join(val_shape)}), tl.float32)"
             )
 
+            # Sums only, by design: the accumulator starts at zero and the
+            # wrapper adds up the partials.
             def reduction(dtype, src_dtype, reduction_type, value, acc=acc):
                 if reduction_type != "sum":
                     raise AssertionError(reduction_type)
@@ -4745,6 +4753,7 @@ class TritonTemplate(KernelTemplate):
             ),
             hint_override=hint_override,
             output_tile=result.output_tile,
+            epilogue_tma=tma_store or tma_load_for_template_epilogue,
         )
 
 
@@ -4891,6 +4900,7 @@ class TritonTemplateCaller(ir.TritonTemplateCallerBase):
         store_output_fusion_allowed_inputs: OrderedSet[str] | None = None,
         hint_override: int | None = None,
         output_tile: tuple[int, int, int] | None = None,
+        epilogue_tma: bool = False,
     ) -> None:
         super().__init__(name, input_nodes, layout, description)
         self.make_kernel_render = make_kernel_render
@@ -4919,6 +4929,8 @@ class TritonTemplateCaller(ir.TritonTemplateCallerBase):
         )
         self.hint_override = hint_override
         self.output_tile = output_tile
+        # Whether the epilogue can use TMA, so with_epilogue_tma_plan matters.
+        self.epilogue_tma = epilogue_tma
 
         self.n_regs = None
 

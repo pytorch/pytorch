@@ -8954,7 +8954,7 @@ class Scheduler:
                     _order_reduction_epilogue_candidates(
                         choice_timings_iter,
                         multi_node.get_size()[-1],
-                        lambda c: choice_supports_fusion(c),
+                        choice_supports_fusion,
                     )
                 )
 
@@ -9031,17 +9031,18 @@ class Scheduler:
                 """The faster of choice's all-TMA and no-TMA extra-output variants, with
                 its fused time (choice and inf if both fail)."""
                 best: tuple[ir.ChoiceCaller, float] = (choice, float("inf"))
+                template = multi_node
+                if not isinstance(template, ir.MultiTemplateBuffer) or device is None:
+                    raise AssertionError("expected a multi-template on a device")
                 for plan in ("plain", "all"):
                     variant = choice.with_epilogue_tma_plan(plan)
                     try:
-                        # pyrefly: ignore [missing-attribute]
-                        with multi_node.swap_as_triton_caller(variant):
+                        with template.swap_as_triton_caller(variant):
                             future, mod = self.compile_kernel(
                                 node_list_fused, hint_override=variant.hint_override
                             )
                             if future is not None:
                                 future.result()
-                            # pyrefly: ignore [bad-argument-type]
                             ms, _ = self.benchmark_codegened_module(mod, device)
                     except Exception as e:
                         fusion_log.debug(
@@ -9149,13 +9150,15 @@ class Scheduler:
                                     choice,
                                     torch._inductor.select_algorithm.TritonTemplateCaller,
                                 )
+                                and choice.epilogue_tma
                             ):
                                 # Keeping only the extra outputs that fit on TMA can
                                 # spill registers where all or none of them doesn't.
                                 choice, ms_fused = benchmark_epilogue_tma_plans(choice)
-                            if not is_nvgemm_choice and consumer_fusion:
-                                # pyrefly: ignore [missing-attribute]
-                                ms_fused += deferred_epilogue_ms(multi_node.output_tile)
+                            if consumer_fusion and isinstance(
+                                choice, TritonTemplateCallerBase
+                            ):
+                                ms_fused += deferred_epilogue_ms(choice.output_tile)
                             new_timings[choice] = ms_fused
                             if ms_fused < min_ms_fused:
                                 min_ms_fused = ms_fused

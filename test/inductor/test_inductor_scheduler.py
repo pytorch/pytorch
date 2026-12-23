@@ -2225,6 +2225,7 @@ class TestScheduler(TestCase):
                 prologue_cache={},
                 block_ptr_id=iter([1]),
                 index_dtype=index_dtype,
+                index_to_str=lambda sizes: str(list(sizes)),
             )
             graph = Mock(sizevars=SizeVarAllocator())
             graph.get_buffer.return_value.get_layout.return_value = layout
