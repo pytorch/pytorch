@@ -800,7 +800,7 @@ class TestDecomp(TestCase):
             )
             return torch.randn_like(result), x, indices
 
-        graph = make_fx(fn, tracing_mode="symbolic")(*inputs((2, 4, 15, 16)))
+        graph = make_fx(fn, tracing_mode="symbolic")(*inputs((2, 4, 15, 18)))
         args = inputs((3, 4, 17, 19))
         self.assertEqual(graph(*args), fn(*args), exact_stride=True)
 
