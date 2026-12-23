@@ -12,7 +12,7 @@ from torch._inductor import config as inductor_config, ir
 from torch._inductor.codegen.wrapper import PythonWrapperCodegen
 from torch._inductor.sizevars import SizeVarAllocator
 from torch._inductor.test_case import TestCase as InductorTestCase
-from torch._inductor.utils import IndentedBuffer
+from torch._inductor.utils import IndentedBuffer, run_and_get_code
 from torch._inductor.virtualized import V
 from torch.testing import make_tensor
 from torch.testing._internal.common_cuda import PLATFORM_SUPPORTS_FLASH_ATTENTION
@@ -1617,6 +1617,93 @@ class TestUnbackedSymints(InductorTestCase):
         actual = torch.compile(fn, fullgraph=True)(*example_inputs)
         expected = fn(*example_inputs)
         torch.testing.assert_close(actual, expected)
+
+    @dynamo_config.patch({"capture_dynamic_output_shape_ops": True})
+    @inductor_config.patch(
+        {"max_complex_pointwise_cat_inputs": 1, "max_pointwise_cat_inputs": 1}
+    )
+    @parametrize("reverse", [False, True])
+    def test_cat_input_used_by_unbacked_def(self, device, reverse):
+        # y is realized before nonzero defines u0 from it. Aliasing y into the
+        # cat buffer, whose size uses u0, would make y depend on nonzero.
+        def fn(x):
+            y = x.sum(dim=1)
+            c = torch.nonzero(y > 0).squeeze(1).to(torch.float32)
+            return torch.cat([y, c] if reverse else [c, y], dim=0)
+
+        x = torch.randn(8, 64, device=device)
+        self.assertEqual(torch.compile(fn, fullgraph=True)(x), fn(x))
+
+    @inductor_config.patch(
+        {"max_complex_pointwise_cat_inputs": 1, "max_pointwise_cat_inputs": 1}
+    )
+    @parametrize("reverse", [False, True])
+    def test_cat_input_used_by_cond_unbacked_def(self, device, reverse):
+        def fn(x, m):
+            y = x * 2
+            c = torch.cond(m.sum() > 0, lambda r: torch.relu(r), lambda r: -r, (y,))
+            return torch.cat([y, c] if reverse else [c, y], dim=0)
+
+        x = torch.randn(8, 4, device=device)
+        m = torch.rand(8, device=device) < 0.5
+        expected = fn(x, m)
+        torch._dynamo.decorators.mark_unbacked(x, 0)
+        torch._dynamo.decorators.mark_unbacked(m, 0)
+        self.assertEqual(torch.compile(fn, fullgraph=True)(x, m), expected)
+
+    @dynamo_config.patch({"capture_dynamic_output_shape_ops": True})
+    @inductor_config.patch(
+        {"max_complex_pointwise_cat_inputs": 1, "max_pointwise_cat_inputs": 1}
+    )
+    def test_cat_unbacked_offset_cancels_in_size(self, device):
+        # The cat size 8 + 16 does not use u0, but y's offset in it does.
+        def fn(x, z):
+            y = x.sum(dim=1)
+            c = torch.nonzero(y > 0).squeeze(1).to(torch.float32)
+            torch._check(c.size(0) <= z.size(0))
+            return torch.cat([c, y, z[c.size(0) :] * 2], dim=0)
+
+        x = torch.randn(8, 64, device=device)
+        z = torch.randn(16, device=device)
+        self.assertEqual(torch.compile(fn, fullgraph=True)(x, z), fn(x, z))
+
+    @dynamo_config.patch({"capture_dynamic_output_shape_ops": True})
+    @inductor_config.patch(
+        {"max_complex_pointwise_cat_inputs": 1, "max_pointwise_cat_inputs": 1}
+    )
+    def test_cat_alias_cycle_across_two_cats(self, device):
+        # Neither cat alone has a definer that reads its own input, but
+        # aliasing both would make a depend on nz(b) and b depend on nz(a).
+        def nz(t):
+            return torch.nonzero(t > 0).squeeze(1).float()
+
+        def fn(x, w):
+            a = x.sum(1)
+            c1 = nz(a)
+            b = w.sum(1)
+            c0 = nz(b)
+            return torch.cat([c0, a]), torch.cat([c1, b])
+
+        x = torch.randn(8, 64, device=device)
+        w = torch.randn(8, 64, device=device)
+        self.assertEqual(torch.compile(fn, fullgraph=True)(x, w), fn(x, w))
+
+    @dynamo_config.patch({"capture_dynamic_output_shape_ops": True})
+    @inductor_config.patch(
+        {"max_complex_pointwise_cat_inputs": 1, "max_pointwise_cat_inputs": 1}
+    )
+    def test_cat_inputs_after_unbacked_def_alias(self, device):
+        # Inputs computed after u0 is defined are still written directly
+        # into the cat buffer, so it is the only allocation.
+        def fn(m, z):
+            c = torch.nonzero(m).squeeze(1).to(torch.float32)
+            return torch.cat([c + 1, z * 2], dim=0)
+
+        m = torch.rand(8, device=device) < 0.5
+        z = torch.randn(16, device=device)
+        actual, (code,) = run_and_get_code(torch.compile(fn, fullgraph=True), m, z)
+        self.assertEqual(actual, fn(m, z))
+        self.assertEqual(code.count(" = empty_strided_"), 1)
 
     @parametrize("dynamic", ["unbacked", "backed"])
     def test_reshape_indexer_dynamic_size(self, device, dynamic):

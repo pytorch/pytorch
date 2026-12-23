@@ -6013,7 +6013,11 @@ class NonOwningLayout(Layout):
         input_buffer = box.data
         if not isinstance(input_buffer, Buffer):
             raise AssertionError(type(box))
-        return input_buffer.layout.get_free_symbol_uses(unbacked_only)
+        # The view's offset can use a symbol that cancels out of the aliased
+        # buffer's size, e.g. a cat of sizes u and N - u.
+        return input_buffer.layout.get_free_symbol_uses(
+            unbacked_only
+        ) | self.view.get_layout().get_free_symbol_uses(unbacked_only)
 
 
 class CommBufferType(Enum):
@@ -8083,6 +8087,11 @@ class ConcatKernel(NopKernel):
         nodes = V.graph.current_node.all_input_nodes
         mutated = V.graph.mutated_storages
         allow_alias = not any(get_node_storage(n) in mutated for n in nodes)
+        unbacked_def_order = (
+            cls._unbacked_def_order()
+            if any(free_unbacked_symbols(x.get_size()) for x in inputs)
+            else None
+        )
         op_names = []
         for i, inp in enumerate(inputs):
             if not isinstance(inp, (BaseView, MutableBox)):
@@ -8093,6 +8102,7 @@ class ConcatKernel(NopKernel):
                     kernel, dim, offsets_start[i], offsets_end[i], clamp=False
                 ),
                 allow_alias=allow_alias,
+                unbacked_def_order=unbacked_def_order,
             )
             if not isinstance(input_buffer, Buffer):
                 raise AssertionError(type(input_buffer))
@@ -8171,8 +8181,37 @@ class ConcatKernel(NopKernel):
     ) -> OrderedSet[sympy.Symbol]:
         return NopKernel.get_free_symbol_uses(self, unbacked_only)
 
+    @staticmethod
+    def _unbacked_def_order() -> tuple[dict[str, int], dict[sympy.Symbol, int]]:
+        """
+        Positions in V.graph.operations of each operation and of each unbacked
+        symbol's canonical (first) definer, ignoring symbols that come from
+        graph inputs, as in Scheduler.compute_dependencies.
+        """
+        input_symbols: OrderedSet[sympy.Symbol] = OrderedSet()
+        for val in V.graph.graph_inputs.values():
+            if isinstance(val, sympy.Expr):
+                input_symbols |= val.free_symbols
+            elif isinstance(val, TensorBox):
+                input_symbols |= get_free_symbols(val.get_size(), unbacked_only=False)
+        op_index: dict[str, int] = {}
+        def_index: dict[sympy.Symbol, int] = {}
+        for i, op in enumerate(V.graph.operations):
+            op_index[op.get_operation_name()] = i
+            for s in op.get_unbacked_symbol_defs():
+                if s not in input_symbols:
+                    def_index.setdefault(s, i)
+        return op_index, def_index
+
     @classmethod
-    def realize_into(cls, src: IRNode, dst: IRNode, allow_alias: bool = True) -> IRNode:
+    def realize_into(
+        cls,
+        src: IRNode,
+        dst: IRNode,
+        allow_alias: bool = True,
+        unbacked_def_order: tuple[dict[str, int], dict[sympy.Symbol, int]]
+        | None = None,
+    ) -> IRNode:
         # Attempt to turn this into a ReinterpretView rather than assert.
         # This has concessions around layout, as as_storage_and_layout
         # can cause us to go from flexible to fixed layout.
@@ -8184,7 +8223,7 @@ class ConcatKernel(NopKernel):
             raise AssertionError(type(dst))
         if isinstance(src, TensorBox):
             # unwrap a TensorBox
-            return cls.realize_into(src.data, dst, allow_alias)
+            return cls.realize_into(src.data, dst, allow_alias, unbacked_def_order)
 
         if isinstance(src, StorageBox) and allow_alias:
             src.realize()
@@ -8192,9 +8231,25 @@ class ConcatKernel(NopKernel):
             if not hasattr(src.data, "layout"):
                 raise AssertionError('Expected hasattr(src.data, "layout")')
             if cls.can_realize_into_without_copy(src, dst):
-                # pyrefly: ignore [missing-attribute]
-                src.data.layout = NonOwningLayout(dst)
-                return src.data
+                layout = NonOwningLayout(dst)
+                # Aliasing makes src use the unbacked symbols of the concat
+                # layout, so the scheduler makes src depend on their definers.
+                # A definer at or after src can then form a cycle, either
+                # directly (it reads src, like nonzero(src > 0)) or through
+                # another concat's aliasing, which this concat cannot see.
+                # Copy conservatively in that case.
+                defined_late = False
+                if unbacked_def_order is not None:
+                    op_index, def_index = unbacked_def_order
+                    src_index = op_index.get(src.data.get_operation_name())
+                    defined_late = src_index is not None and any(
+                        def_index.get(s, -1) >= src_index
+                        for s in layout.get_free_symbol_uses(unbacked_only=True)
+                    )
+                if not defined_late:
+                    # pyrefly: ignore [missing-attribute]
+                    src.data.layout = layout
+                    return src.data
         # introduce a copy
         pw = Pointwise.create(
             device=src.get_device(),
