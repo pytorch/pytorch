@@ -11,7 +11,7 @@ from typing import Any, NamedTuple
 
 import torch
 from torch._C import _SDPBackend as SDPBackend
-from torch.fx.experimental.symbolic_shapes import statically_known_true
+from torch.fx.experimental.symbolic_shapes import has_static_value, statically_known_true
 
 from . import _is_sdp_priority_order_active
 from ._registry import current_flash_attention_impl
@@ -237,9 +237,22 @@ def _select_backend(
             within_limit = num_offsets <= limit + 1
             if statically_known_true(within_limit):
                 return backend
-            if flash_enabled:
-                # Keep the backend symbolic across the limit in a single exported graph.
-                return torch.sym_ite(within_limit, backend, _FLASH_ATTENTION_BACKEND)
+            # Empty inputs return before cuDNN launches the capped kernels.
+            eligible = (
+                within_limit
+                | (query.numel() == 0)
+                | (key.numel() == 0)
+                | (value.numel() == 0)
+            )
+            known = has_static_value(eligible)
+            if known:
+                if eligible:
+                    return backend
+                if flash_enabled:
+                    return _FLASH_ATTENTION_BACKEND
+            elif flash_enabled:
+                # Only a symbolic predicate gives Dynamo a SymInt result.
+                return torch.sym_ite(eligible, backend, _FLASH_ATTENTION_BACKEND)
 
             if limit == _CUDNN_REMAP_MAX_BATCH:
                 message = (
@@ -248,10 +261,10 @@ def _select_backend(
                 )
             else:
                 message = f"cuDNN supports at most {limit} sequences for max_q <= 128"
-            if statically_known_true(num_offsets > limit + 1):
+            if known:
                 cudnn_reasons.append(f"{message}, got {num_offsets - 1}")
             else:
-                torch._check(within_limit, message)
+                torch._check(eligible, message)
                 return backend
     if cudnn_enabled:
         constraints = "\n  - ".join(cudnn_reasons)

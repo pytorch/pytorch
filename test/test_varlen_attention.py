@@ -2650,8 +2650,9 @@ class TestVarlenAttentionCuDNN(_VarlenVsSdpaMixin, NNTestCase):
         self.assertEqual(lse.shape, torch.Size([num_heads, 0]))
 
     @skipIfRocm
+    @parametrize("num_seqs", [1, 4097])
     @_skip_cudnn_varlen_unsupported
-    def test_cudnn_varlen_empty_kv(self, device):
+    def test_cudnn_varlen_empty_kv(self, device, num_seqs):
         """Empty KV returns constant outputs and zero gradients."""
         _check_cudnn_varlen_supported(device)
         num_heads, head_dim = 2, 64
@@ -2662,8 +2663,9 @@ class TestVarlenAttentionCuDNN(_VarlenVsSdpaMixin, NNTestCase):
             0, num_heads, head_dim, device=device, dtype=torch.bfloat16
         ).requires_grad_()
         v = torch.randn_like(k, requires_grad=True)
-        cu_seq_q = torch.tensor([0, 256], device=device, dtype=torch.int32)
-        cu_seq_k = torch.tensor([0, 0], device=device, dtype=torch.int32)
+        cu_seq_q = torch.full((num_seqs + 1,), 256, device=device, dtype=torch.int32)
+        cu_seq_q[0] = 0
+        cu_seq_k = torch.zeros_like(cu_seq_q)
 
         with sdpa_kernel(SDPBackend.CUDNN_ATTENTION):
             out, lse = varlen_attn(
@@ -2829,7 +2831,8 @@ class TestVarlenAttentionCuDNN(_VarlenVsSdpaMixin, NNTestCase):
     @unittest.skipIf(
         not PLATFORM_SUPPORTS_FLASH_ATTENTION, "Flash Attention not supported"
     )
-    def test_varlen_export_dynamic_sequence_count(self, device):
+    @parametrize("mode", ["export", "static", "dynamic"])
+    def test_varlen_sequence_count_dispatch(self, device, mode):
         _check_cudnn_varlen_supported(device)
 
         class Model(nn.Module):
@@ -2843,14 +2846,10 @@ class TestVarlenAttentionCuDNN(_VarlenVsSdpaMixin, NNTestCase):
         offsets = torch.arange(q.size(0) + 1, device=device, dtype=torch.int32)
         few = offsets[::256].contiguous()
         many = torch.cat((offsets[:1], offsets[256:]))
-        dim = torch.export.Dim("offsets", min=2, max=8193)
-        with self._mock_cudnn():
-            exported = torch.export.export(
-                Model(), (q, few), dynamic_shapes=({}, {0: dim})
-            ).module()
-
         aten = torch.ops.aten
         with (
+            self._mock_cudnn(),
+            sdpa_kernel([SDPBackend.CUDNN_ATTENTION, SDPBackend.FLASH_ATTENTION]),
             patch.object(
                 aten, "_cudnn_attention_forward", wraps=aten._cudnn_attention_forward
             ) as fwd,
@@ -2858,9 +2857,18 @@ class TestVarlenAttentionCuDNN(_VarlenVsSdpaMixin, NNTestCase):
                 aten, "_cudnn_attention_backward", wraps=aten._cudnn_attention_backward
             ) as bwd,
         ):
-            exported(q, few).sum().backward()
-            self.assertEqual((fwd.call_count, bwd.call_count), (1, 1))
-            exported(q, many).sum().backward()
+            if mode == "export":
+                dim = torch.export.Dim("offsets", min=2, max=8193)
+                run = torch.export.export(
+                    Model(), (q, few), dynamic_shapes=({}, {0: dim})
+                ).module()
+            else:
+                run = torch.compile(
+                    Model(), fullgraph=True, backend="eager", dynamic=mode == "dynamic"
+                )
+            run(q, many).sum().backward()
+            self.assertEqual((fwd.call_count, bwd.call_count), (0, 0))
+            run(q, few).sum().backward()
             self.assertEqual((fwd.call_count, bwd.call_count), (1, 1))
 
     @torch._dynamo.config.patch(capture_dynamic_output_shape_ops=True)
