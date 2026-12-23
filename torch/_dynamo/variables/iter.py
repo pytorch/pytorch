@@ -39,7 +39,13 @@ from ..utils import raise_args_mismatch, tracked_repr, unpack_iterable
 from .base import Method, ValueMutationNew, VariableTracker
 from .constant import ConstantVariable
 from .hashable import HashableTracker
-from .object_protocol import generic_getiter, pyiter_next, pyiter_next_or_none
+from .object_protocol import (
+    generic_getiter,
+    pyiter_next,
+    pyiter_next_or_none,
+    pylong_as_ssize_t,
+    pynumber_index,
+)
 
 
 # chain.from_iterable is a method descriptor that creates a new object on each
@@ -195,10 +201,13 @@ class ItertoolsVariable(VariableTracker):
                         msg = f"'{kw}' is an invalid keyword argument for product()"
                     raise_type_error(tx, msg)
 
+            r = 1
             if "repeat" in kwargs:
-                r = kwargs["repeat"].as_python_constant()
-            else:
-                r = 1
+                # The Py_ssize_t converter, then product's own sign check.
+                r = pylong_as_ssize_t(tx, pynumber_index(tx, kwargs["repeat"]))
+                if r < 0:
+                    msg = "repeat argument cannot be negative"
+                    raise_observed_exception(ValueError, tx, args=[msg])
             seqs: list[list[VariableTracker]] = (
                 [] if r == 0 else [unpack_iterable(tx, arg) for arg in args]
             )
