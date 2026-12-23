@@ -1,10 +1,14 @@
 import functools
 import inspect
 import os
+import re
+import struct
+from collections import OrderedDict
+from collections.abc import Mapping
 from functools import cached_property
 from typing import Any
 
-from torch.utils._triton import get_triton_version
+from torch.utils._triton import get_triton_version, has_fbtriton
 
 from ..utils import is_rocm
 from .triton_compat import (
@@ -20,6 +24,74 @@ def _max_tmem_columns(arch: int | str | None) -> int:
     # Mirrors CompiledKernel._init_handles; Triton 3.8 added sm_107's 576 columns:
     # https://github.com/triton-lang/triton/commit/ab592f012f37f2c2ffc9ceda6c5b49b3c37c9036
     return 576 if arch == 107 and get_triton_version() >= (3, 8) else 512
+
+
+def _uses_static_amd_lds() -> bool:
+    # AMD LDS is allocated statically since Triton 3.10:
+    # https://github.com/triton-lang/triton/pull/12715 (fbTriton 3.9 backports it).
+    # Necessary but not sufficient: hip_kernel_uses_static_lds also checks the kernel.
+    min_static_lds_version = (3, 9) if has_fbtriton() else (3, 10)
+    return get_triton_version() >= min_static_lds_version
+
+
+_AMDHSA_STATIC_LDS = re.compile(r"\.amdhsa_group_segment_fixed_size\s+(\d+)")
+_SHT_SYMTAB, _SHT_DYNSYM = 2, 11
+_SHN_UNDEF = 0
+_ELF64_SHDR = struct.Struct("<IIQQQQIIQQ")
+_ELF64_SYM = struct.Struct("<IBBHQQ")
+
+
+def _hsaco_static_lds(hsaco: bytes) -> int | None:
+    """`group_segment_fixed_size` (the first word) of the kernel descriptor
+    (`<kernel>.kd`) in an ELF64 HIP code object, or None if it cannot be read.
+    Triton code objects hold a single kernel, so the first `.kd` symbol is it."""
+    try:
+        if hsaco[:5] != b"\x7fELF\x02":
+            return None
+        (shoff,) = struct.unpack_from("<Q", hsaco, 0x28)  # e_shoff
+        shentsize, shnum = struct.unpack_from("<HH", hsaco, 0x3A)
+        sections = [
+            _ELF64_SHDR.unpack_from(hsaco, shoff + i * shentsize) for i in range(shnum)
+        ]
+        for _, sh_type, _, _, offset, size, link, _, _, entsize in sections:
+            if sh_type not in (_SHT_SYMTAB, _SHT_DYNSYM) or not entsize:
+                continue
+            strtab = sections[link][4]
+            for sym in range(offset, offset + size, entsize):
+                name, _, _, shndx, value, _ = _ELF64_SYM.unpack_from(hsaco, sym)
+                start = strtab + name
+                symbol = hsaco[start : hsaco.index(b"\0", start)]
+                if shndx == _SHN_UNDEF or not symbol.endswith(b".kd"):
+                    continue
+                addr, sec_offset, sec_size = sections[shndx][3:6]
+                if not addr <= value <= addr + sec_size - 4:
+                    return None
+                return struct.unpack_from("<I", hsaco, sec_offset + value - addr)[0]
+    except (struct.error, IndexError, ValueError, OverflowError):
+        return None
+    return None
+
+
+def hip_kernel_uses_static_lds(asm: Mapping[str, Any], shared: int) -> bool:
+    """Whether a HIP kernel already reserves its `shared` bytes as static LDS, so
+    its launches must request no dynamic shared memory. False for non-HIP asm.
+
+    The Triton version gate must pass first, but it is not enough: a build can
+    report a gated version without carrying triton-lang/triton#12715, and its
+    kernels address all of `shared` as dynamic LDS. Past the gate the kernel's
+    descriptor decides, read from the AMDGCN listing or else from the code object
+    (there is no listing with TRITON_STORE_BINARY_ONLY=1); if neither can be read,
+    the gate's answer stands.
+    """
+    hsaco = asm.get("hsaco")
+    if not isinstance(hsaco, bytes) or shared == 0 or not _uses_static_amd_lds():
+        return False
+    amdgcn = asm.get("amdgcn")
+    match = _AMDHSA_STATIC_LDS.search(amdgcn) if isinstance(amdgcn, str) else None
+    static_lds = int(match.group(1)) if match else _hsaco_static_lds(hsaco)
+    if static_lds is None:
+        return True
+    return static_lds >= shared
 
 
 @functools.lru_cache(None)
@@ -52,6 +124,11 @@ def _triton_allocator_var():
     return _allocator
 
 
+# Encoded descriptors kept per descriptor position, so a dynamic size that
+# alternates between a few values does not re-encode on every launch.
+_HOST_TMA_CACHE_ENTRIES = 4
+
+
 def make_host_tma_expander():
     """Bind the TMA arg helpers once, so the launcher does not resolve them per call.
 
@@ -59,10 +136,13 @@ def make_host_tma_expander():
     ([CUtensorMap, *shape, *strides]) for one descriptor and caches them per
     descriptor position.
 
-    On a cache hit (same base address) it returns the previously-encoded
-    CUtensorMap, skipping both the TensorDescriptor construction/validation and
-    cuTensorMapEncodeTiled. The descriptor only encodes addressing (not buffer
-    contents), so reuse is safe whenever the address/shape/strides match.
+    On a cache hit (same base address, shape and strides, among the last
+    _HOST_TMA_CACHE_ENTRIES seen at that position) it returns the
+    previously-encoded CUtensorMap, skipping both the TensorDescriptor
+    construction/validation and cuTensorMapEncodeTiled. The descriptor only
+    encodes addressing (not buffer contents), so reuse is safe whenever the
+    address/shape/strides match; shape and strides can change between launches
+    when they are dynamic sizes read at launch.
 
     `tensor` must already be TMA-aligned; the launcher calls _host_tma_aligned
     and keeps the (possibly cloned) result alive across the launch, since the
@@ -74,15 +154,17 @@ def make_host_tma_expander():
     def expand_host_tma_descriptor(
         cache, pos, tensor, cacheable, shape, strides, block, meta
     ):
-        data_ptr = tensor.data_ptr()
-        if cacheable:
-            cached = cache.get(pos)
-            if cached is not None and cached[0] == data_ptr:
-                return cached[1]
+        key = (tensor.data_ptr(), tuple(shape), tuple(strides))
+        entries = cache.setdefault(pos, OrderedDict()) if cacheable else None
+        if entries is not None and key in entries:
+            entries.move_to_end(key)
+            return entries[key]
         desc = TensorDescriptor(tensor, shape, strides, block)
         expanded = tuple(make_tensordesc_arg(desc, meta))
-        if cacheable:
-            cache[pos] = (data_ptr, expanded)
+        if entries is not None:
+            entries[key] = expanded
+            if len(entries) > _HOST_TMA_CACHE_ENTRIES:
+                entries.popitem(last=False)
         return expanded
 
     return expand_host_tma_descriptor
@@ -120,6 +202,10 @@ class StaticallyLaunchedTritonKernel:
         raise NotImplementedError
 
     supports_global_scratch = False
+    # When set, `shared` is allocated statically in the kernel binary, so launches
+    # request no dynamic shared memory. `shared` still holds the full allocation,
+    # which load_kernel checks against the device limit.
+    uses_static_lds = False
 
     @staticmethod
     def supports_launch_pdl(target: Any) -> bool:
@@ -528,7 +614,7 @@ class StaticallyLaunchedTritonKernel:
             grid_y,
             grid_z,
             self.num_warps,
-            self.shared,
+            0 if self.uses_static_lds else self.shared,
             arg_tys,
             args,
             stream,
@@ -571,6 +657,8 @@ class StaticallyLaunchedCudaKernel(StaticallyLaunchedTritonKernel):
                 "Expected either 'hsaco' (ROCm) or 'cubin' (CUDA) in kernel.asm"
             )
         super().__init__(kernel)
+        # pyrefly: ignore [missing-attribute]
+        self.uses_static_lds = hip_kernel_uses_static_lds(kernel.asm, self.shared)
 
     def load_kernel(self, device: int) -> None:
         # Match Triton's load-time check so _make_launchers can retry num_stages=1.

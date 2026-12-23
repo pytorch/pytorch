@@ -11,6 +11,10 @@
 #include <thread>
 #include <vector>
 
+namespace c10::xpu {
+C10_DEFINE_REGISTRY(FreeXPUMemoryCallbacksRegistry, FreeMemoryCallback)
+} // namespace c10::xpu
+
 namespace c10::xpu::XPUCachingAllocator {
 
 using namespace c10::CachingAllocator;
@@ -205,6 +209,11 @@ struct ExpandableSegment {
       handles_.resize(end, std::nullopt);
     }
 
+#if SYCL_COMPILER_VERSION >= 20260200
+    const bool ipc_supported = xpu::get_raw_device(device_).has(
+        sycl::aspect::ext_oneapi_ipc_physical_memory);
+#endif
+
     // Allocate and map physical memory for each segment.
     for (const auto i : c10::irange(begin, end)) {
       TORCH_INTERNAL_ASSERT(!handles_.at(i));
@@ -217,7 +226,7 @@ struct ExpandableSegment {
                 segment_size_
 #if SYCL_COMPILER_VERSION >= 20260200
                 ,
-                syclex::properties{syclex::enable_ipc{true}}
+                syclex::properties{syclex::enable_ipc{ipc_supported}}
 #endif
                 )});
         auto& mem = handle->handle;
@@ -274,6 +283,10 @@ struct ExpandableSegment {
   SegmentRange share(SegmentRange range, std::ostream& ss) {
 #if SYCL_COMPILER_VERSION >= 20260200
     namespace syclex = sycl::ext::oneapi::experimental;
+    TORCH_CHECK(
+        xpu::get_raw_device(device_).has(
+            sycl::aspect::ext_oneapi_ipc_physical_memory),
+        "Expandable segment IPC sharing is not supported on this device.");
     auto begin = segmentLeft(range.ptr);
     auto end = segmentRight(range.ptr + range.size);
     TORCH_INTERNAL_ASSERT(begin < end);
@@ -320,6 +333,10 @@ struct ExpandableSegment {
       std::istream& ss) {
 #if SYCL_COMPILER_VERSION >= 20260200
     namespace syclex = sycl::ext::oneapi::experimental;
+    TORCH_CHECK(
+        xpu::get_raw_device(device).has(
+            sycl::aspect::ext_oneapi_ipc_physical_memory),
+        "Expandable segment IPC sharing is not supported on this device.");
     ShareHeader header{};
     ss.read(reinterpret_cast<char*>(&header), sizeof(ShareHeader));
     TORCH_CHECK(
@@ -901,7 +918,7 @@ class DeviceCachingAllocator {
   }
 
   BlockPool& get_pool(size_t size, sycl::queue* queue) {
-    if (C10_UNLIKELY(!allocation_scopes_.empty())) {
+    if (!allocation_scopes_.empty()) [[unlikely]] {
       // Search allocation_scopes_ in LIFO order so the innermost scope wins.
       for (auto& entry : std::views::reverse(allocation_scopes_)) {
         // lookup for mempool id matching current capture graph
@@ -1120,6 +1137,12 @@ class DeviceCachingAllocator {
     p.block = *it;
     pool.blocks.erase(it);
     return true;
+  }
+
+  void trigger_free_memory_callbacks() {
+    for (const auto& name : FreeXPUMemoryCallbacksRegistry()->Keys()) {
+      FreeXPUMemoryCallbacksRegistry()->Create(name)->Execute();
+    }
   }
 
   bool alloc_block(
@@ -1566,7 +1589,7 @@ class DeviceCachingAllocator {
   // Returns true iff the calling thread's current stream is actively recording
   // into a XPU graph.
   bool is_capture_context() const {
-    if (C10_LIKELY(num_active_captures_ == 0)) {
+    if (num_active_captures_ == 0) [[likely]] {
       return false;
     }
     return xpu::getCurrentXPUStream(device_index).is_capturing();
@@ -1587,7 +1610,7 @@ class DeviceCachingAllocator {
   // handle deferred event which is not used by xpugraph
   void insert_events_deferred_until_no_capture(
       const std::shared_ptr<GatheredContext>& context) {
-    if (C10_UNLIKELY(!deferred_blocks.empty())) {
+    if (!deferred_blocks.empty()) [[unlikely]] {
       for (auto* block : deferred_blocks) {
         TORCH_INTERNAL_ASSERT(!block->stream_uses.empty());
         // Strip stream uses added during capture;
@@ -1764,8 +1787,8 @@ class DeviceCachingAllocator {
     // Outside mutex to avoid deadlocks.
     auto context = maybeGatherContext(RecordContext::STATE);
 
-    std::scoped_lock<std::recursive_mutex> lock(mutex);
-    if (C10_LIKELY(!is_capture_context())) {
+    std::unique_lock<std::recursive_mutex> lock(mutex);
+    if (!is_capture_context()) [[likely]] {
       process_events(context);
     }
     size_t size = round_size(orig_size);
@@ -1776,6 +1799,17 @@ class DeviceCachingAllocator {
 
     // First, try to get a block from the existing pool.
     bool block_found = get_free_block(params);
+    if (!block_found) {
+      // Callbacks may free blocks, which acquires the GIL and other devices'
+      // mutexes, so they must run unlocked.
+      lock.unlock();
+      trigger_free_memory_callbacks();
+      lock.lock();
+      // The pool may have changed while unlocked.
+      params.pool = &get_pool(size, &queue);
+      params.stat_types = get_stat_types_for_pool(*params.pool);
+      block_found = get_free_block(params);
+    }
     // Can't reuse an existing block, try to get a new one.
     if (!block_found) {
       block_found = alloc_block(params, false, context) ||
@@ -1811,6 +1845,7 @@ class DeviceCachingAllocator {
           params.device(),
           params.pool->owner_MempoolId(),
           std::move(context));
+      stats.num_ooms += 1;
 
       c10::reportOutOfMemoryToProfiler(
           static_cast<int64_t>(size),
@@ -1869,7 +1904,7 @@ class DeviceCachingAllocator {
         context ? context : block->context_when_allocated);
 
     if (!block->stream_uses.empty()) {
-      if (C10_UNLIKELY(is_capture_context())) {
+      if (is_capture_context()) [[unlikely]] {
         deferred_blocks.insert(block);
       } else {
         insert_events(block);
@@ -1892,7 +1927,7 @@ class DeviceCachingAllocator {
       return;
     }
     const bool inserted = block->stream_uses.insert(stream).second;
-    if (C10_UNLIKELY(is_capture_context())) {
+    if (is_capture_context()) [[unlikely]] {
       if (inserted) {
         block_to_xpugraph_stream_uses[block].insert(stream);
       }
@@ -1928,6 +1963,7 @@ class DeviceCachingAllocator {
       stats.requested_bytes[statType].reset_accumulated();
     }
     stats.num_alloc_retries = 0;
+    stats.num_ooms = 0;
   }
 
   void resetPeakStats() {
@@ -2276,7 +2312,7 @@ class DeviceCachingAllocator {
     return it->second->use_count;
   }
 
-  ShareableHandle shareIpcHandle(Block* block) {
+  ShareableHandle getShareIpcHandle(Block* block) {
     std::lock_guard<std::recursive_mutex> lock(mutex);
 #ifdef _WIN32
     TORCH_CHECK(false, "IPC sharing is not supported on Windows.");
@@ -2536,7 +2572,7 @@ class NativeCachingAllocator : public XPUAllocator {
     add_allocated_block(block);
     *devPtr = block->ptr;
     const c10::impl::PyInterpreter* interp = c10::impl::GPUTrace::get_trace();
-    if (C10_UNLIKELY(interp)) {
+    if (interp) [[unlikely]] {
       (*interp)->trace_gpu_memory_allocation(
           c10::kXPU, reinterpret_cast<uintptr_t>(*devPtr));
     }
@@ -2550,7 +2586,7 @@ class NativeCachingAllocator : public XPUAllocator {
     TORCH_CHECK(block, "invalid device pointer: ", ptr);
     device_allocators[block->device]->free(block);
     const c10::impl::PyInterpreter* interp = c10::impl::GPUTrace::get_trace();
-    if (C10_UNLIKELY(interp)) {
+    if (interp) [[unlikely]] {
       (*interp)->trace_gpu_memory_deallocation(
           c10::kXPU, reinterpret_cast<uintptr_t>(block->ptr));
     }
@@ -2599,13 +2635,19 @@ class NativeCachingAllocator : public XPUAllocator {
     return r;
   }
 
-  void* raw_alloc_with_stream(size_t size, XPUStream stream) {
+  void* raw_alloc_with_stream(size_t size, sycl::queue* queue) override {
     if (size == 0) {
       return nullptr;
     }
+    TORCH_CHECK(queue, "Expected a non-null sycl::queue pointer.");
     auto device = c10::xpu::current_device();
+    TORCH_CHECK(
+        c10::xpu::get_raw_device(device) == queue->get_device(),
+        "The SYCL queue doesn't belong to the current device ",
+        static_cast<int16_t>(device),
+        ".");
     void* r = nullptr;
-    malloc(&r, device, size, stream);
+    malloc(&r, device, size, *queue);
     return r;
   }
 
@@ -2748,13 +2790,13 @@ class NativeCachingAllocator : public XPUAllocator {
     }
   }
 
-  ShareableHandle shareIpcHandle(void* ptr) {
+  ShareableHandle getShareIpcHandle(void* ptr) override {
     Block* block = get_allocated_block(ptr);
     TORCH_CHECK(block, "invalid device pointer: ", ptr);
-    return device_allocators[block->device]->shareIpcHandle(block);
+    return device_allocators[block->device]->getShareIpcHandle(block);
   }
 
-  std::shared_ptr<void> getIpcDevPtr(std::string handle) {
+  std::shared_ptr<void> getIpcDevPtr(std::string handle) override {
     c10::DeviceIndex curr_device = c10::xpu::current_device();
     IpcCacheKey key{curr_device, handle};
     std::lock_guard<std::mutex> lock(ipc_mutex);
@@ -2895,14 +2937,6 @@ void attachAllocatorTraceTracker(AllocatorTraceTracker tracker) {
 
 SnapshotInfo snapshot(MempoolId_t mempool_id) {
   return native_allocator.snapshot(mempool_id);
-}
-
-ShareableHandle shareIpcHandle(void* ptr) {
-  return native_allocator.shareIpcHandle(ptr);
-}
-
-std::shared_ptr<void> getIpcDevPtr(std::string handle) {
-  return native_allocator.getIpcDevPtr(std::move(handle));
 }
 
 void createOrIncrefPool(

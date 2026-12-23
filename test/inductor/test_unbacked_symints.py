@@ -7,7 +7,7 @@ import sympy
 
 import torch
 from torch._dynamo import config as dynamo_config
-from torch._dynamo.exc import InternalTorchDynamoError
+from torch._dynamo.exc import InternalTorchDynamoError, Unsupported
 from torch._inductor import config as inductor_config, ir
 from torch._inductor.codegen.wrapper import PythonWrapperCodegen
 from torch._inductor.sizevars import SizeVarAllocator
@@ -15,22 +15,36 @@ from torch._inductor.test_case import TestCase as InductorTestCase
 from torch._inductor.utils import IndentedBuffer
 from torch._inductor.virtualized import V
 from torch.testing import make_tensor
-from torch.testing._internal.common_cuda import SM80OrLater
 from torch.testing._internal.common_device_type import (
+    Capability,
     instantiate_device_type_tests,
+    onlyAccelerator,
+    preserves_device_selection,
+    requires_capabilities,
     skipCPUIf,
-    skipCUDAIf,
-    skipGPUIf,
+    skipIf,
 )
-from torch.testing._internal.common_utils import parametrize, skipIfXpu
-from torch.testing._internal.inductor_utils import HAS_GPU
+from torch.testing._internal.common_utils import (
+    HardwareClassification,
+    instantiate_parametrized_tests,
+    parametrize,
+    skipIfXpu,
+)
 from torch.utils._ordered_set import OrderedSet
 from torch.utils._sympy.functions import FloorDiv, ModularIndexing
 from torch.utils._sympy.printers import PythonPrinter
+from torch.utils._triton import has_triton
 
 
 class TestUnbackedSymints(InductorTestCase):
-    @skipGPUIf(not HAS_GPU, "requires gpu and triton")
+    hw_classification = HardwareClassification.ACCELERATOR
+
+    setUp = preserves_device_selection(InductorTestCase.setUp)
+    setUpClass = classmethod(
+        preserves_device_selection(InductorTestCase.setUpClass.__func__)
+    )
+
+    @skipIf(not has_triton(), "requires triton", device_type=("cuda", "xpu"))
     @dynamo_config.patch({"capture_dynamic_output_shape_ops": True})
     def test_expand(self, device):
         def fn(x, y):
@@ -51,7 +65,26 @@ class TestUnbackedSymints(InductorTestCase):
 
         torch.testing.assert_close(actual, expected)
 
-    @skipGPUIf(not HAS_GPU, "requires gpu and triton")
+    @skipIf(not has_triton(), "requires triton", device_type=("cuda", "xpu"))
+    @dynamo_config.patch({"capture_dynamic_output_shape_ops": True})
+    def test_var_mean_empty_reduction(self, device):
+        # The mean of zero elements is nan, whichever Welford codegen path runs.
+        def fn(mask, y):
+            x = torch.nonzero(mask).float().flatten() * y[:, None]
+            return (
+                *torch.var_mean(x, 1),
+                *torch.std_mean(x, 1, correction=0, keepdim=True),
+                *torch.var_mean(x),
+            )
+
+        y = torch.randn(4, device=device)
+        compiled = torch.compile(fn, fullgraph=True)
+        for numel in (0, 3):
+            mask = torch.zeros(16, device=device, dtype=torch.bool)
+            mask[:numel] = True
+            torch.testing.assert_close(compiled(mask, y), fn(mask, y), equal_nan=True)
+
+    @skipIf(not has_triton(), "requires triton", device_type=("cuda", "xpu"))
     @dynamo_config.patch({"capture_dynamic_output_shape_ops": True})
     def test_expand_ok_with_runtime_assert(self, device):
         def fn(x):
@@ -62,7 +95,7 @@ class TestUnbackedSymints(InductorTestCase):
         x = make_tensor(32, 4, device=device, dtype=torch.float32, exclude_zero=True)
         torch.compile(fn, fullgraph=True)(x)
 
-    @skipGPUIf(not HAS_GPU, "requires gpu and triton")
+    @skipIf(not has_triton(), "requires triton", device_type=("cuda", "xpu"))
     @dynamo_config.patch({"capture_dynamic_output_shape_ops": True})
     def test_broadcast_tensors(self, device):
         def fn(x):
@@ -91,39 +124,7 @@ class TestUnbackedSymints(InductorTestCase):
         expected = fn(x)
         torch.testing.assert_close(actual, expected)
 
-    def test_remove_no_ops_unbacked_shape_dde(self, device):
-        # Regression: fake_tensors_eq in remove_no_ops used `shape1 != shape2`,
-        # which raises GuardOnDataDependentSymNode when the tuples contain
-        # two different unbacked SymInts (u0 vs u1).
-        from torch._inductor.fx_passes.joint_graph import remove_no_ops
-        from torch._subclasses.fake_tensor import FakeTensorMode
-        from torch.fx.experimental.symbolic_shapes import ShapeEnv
-
-        shape_env = ShapeEnv()
-        with FakeTensorMode(shape_env=shape_env):
-            u0 = shape_env.create_unbacked_symint()
-            u1 = shape_env.create_unbacked_symint()
-            ones_val = torch.empty((u0, 128), device=device)
-            x_val = torch.empty((u1, 128), device=device)
-
-        graph = torch.fx.Graph()
-        ones_node = graph.placeholder("ones")
-        x_node = graph.placeholder("x")
-        ones_node.meta["val"] = ones_val
-        x_node.meta["val"] = x_val
-        mul = graph.call_function(torch.ops.aten.mul.Tensor, (ones_node, x_node))
-        mul.meta["val"] = ones_val
-        graph.output(mul)
-        gm = torch.fx.GraphModule(torch.nn.Module(), graph)
-
-        # Must not raise. Shapes are not provably equal, so mul must stay.
-        remove_no_ops(gm, OrderedSet(), OrderedSet([ones_node]))
-        self.assertEqual(
-            sum(1 for n in gm.graph.nodes if n.target is torch.ops.aten.mul.Tensor),
-            1,
-        )
-
-    @skipGPUIf(not HAS_GPU, "requires gpu and triton")
+    @skipIf(not has_triton(), "requires triton", device_type=("cuda", "xpu"))
     @dynamo_config.patch({"capture_dynamic_output_shape_ops": True})
     def test_autotuning(self, device):
         def fn(x, y):
@@ -147,7 +148,7 @@ class TestUnbackedSymints(InductorTestCase):
 
         torch.testing.assert_close(actual, expected)
 
-    @skipGPUIf(not HAS_GPU, "requires gpu and triton")
+    @skipIf(not has_triton(), "requires triton", device_type=("cuda", "xpu"))
     @dynamo_config.patch({"capture_scalar_outputs": True})
     def test_split_with_sizes(self, device):
         def fn(x, y):
@@ -163,7 +164,7 @@ class TestUnbackedSymints(InductorTestCase):
 
         torch.testing.assert_close(actual, expected)
 
-    @skipGPUIf(not HAS_GPU, "requires gpu and triton")
+    @skipIf(not has_triton(), "requires triton", device_type=("cuda", "xpu"))
     @dynamo_config.patch({"capture_dynamic_output_shape_ops": True})
     def test_view_of_slice(self, device):
         # Tests View.create(slice, size_with_unbacked_symint)
@@ -181,12 +182,10 @@ class TestUnbackedSymints(InductorTestCase):
         expected = fn(*example_inputs)
         torch.testing.assert_close(actual, expected)
 
-    @skipGPUIf(not HAS_GPU, "requires gpu and triton")
+    @onlyAccelerator
+    @skipIf(not has_triton(), "requires triton")
     @dynamo_config.patch({"capture_scalar_outputs": True})
     def test_triton_kernel_grid(self, device):
-        if device == "cpu":
-            raise unittest.SkipTest("Triton kernel requires GPU")
-
         from torch.testing._internal.triton_utils import add_kernel
 
         def fn(x):
@@ -203,7 +202,7 @@ class TestUnbackedSymints(InductorTestCase):
         expected = fn(*example_inputs)
         torch.testing.assert_close(actual, expected)
 
-    @skipGPUIf(not HAS_GPU, "requires gpu and triton")
+    @skipIf(not has_triton(), "requires triton", device_type=("cuda", "xpu"))
     @dynamo_config.patch({"capture_dynamic_output_shape_ops": True})
     def test_nonzero_in_inference_mode(self, device):
         def fn(x):
@@ -217,7 +216,7 @@ class TestUnbackedSymints(InductorTestCase):
 
         torch.testing.assert_close(actual, expected)
 
-    @skipGPUIf(not HAS_GPU, "requires gpu and triton")
+    @skipIf(not has_triton(), "requires triton", device_type=("cuda", "xpu"))
     @inductor_config.patch({"max_autotune": True})
     @dynamo_config.patch({"capture_scalar_outputs": True})
     def test_equivalent_backed_unbacked(self, device):
@@ -251,7 +250,7 @@ class TestUnbackedSymints(InductorTestCase):
         torch.testing.assert_close(actual, expected)
 
     @skipCPUIf(True, "precision not good enough on CPU")
-    @skipGPUIf(not HAS_GPU, "requires gpu and triton")
+    @skipIf(not has_triton(), "requires triton", device_type=("cuda", "xpu"))
     @dynamo_config.patch({"capture_scalar_outputs": True})
     def test_vertical_pointwise_reduction_fusion(self, device):
         # reset in case we run both cpu and cuda tests
@@ -280,7 +279,7 @@ class TestUnbackedSymints(InductorTestCase):
         torch.testing.assert_close(actual, expected)
         self.assertEqual(torch._inductor.metrics.generated_kernel_count, 1)
 
-    @skipGPUIf(not HAS_GPU, "requires gpu and triton")
+    @skipIf(not has_triton(), "requires triton", device_type=("cuda", "xpu"))
     @dynamo_config.patch({"capture_scalar_outputs": True})
     @parametrize(
         "torch_fn", [torch.mm, torch.bmm, torch.addmm], name_fn=lambda fn: fn.__name__
@@ -318,7 +317,7 @@ class TestUnbackedSymints(InductorTestCase):
         expected = fn(*example_inputs)
         torch.testing.assert_close(actual, expected)
 
-    @skipGPUIf(not HAS_GPU, "requires gpu and triton")
+    @skipIf(not has_triton(), "requires triton", device_type=("cuda", "xpu"))
     @torch._dynamo.config.patch(capture_scalar_outputs=True)
     def test_unbacked_range_tree_divisor(self, device):
         def fn(x, num):
@@ -335,7 +334,7 @@ class TestUnbackedSymints(InductorTestCase):
         expected = fn(*example_inputs)
         torch.testing.assert_close(actual, expected)
 
-    @skipGPUIf(not HAS_GPU, "requires gpu and triton")
+    @skipIf(not has_triton(), "requires triton", device_type=("cuda", "xpu"))
     @dynamo_config.patch({"capture_scalar_outputs": True})
     def test_unbacked_masked_scatter(self, device):
         def fn(value, mask):
@@ -346,6 +345,30 @@ class TestUnbackedSymints(InductorTestCase):
         value = make_tensor(10, 10, dtype=torch.float32, device=device)
         mask = make_tensor(10, 10, dtype=torch.bool, device=device)
         example_inputs = (value, mask)
+
+        actual = torch.compile(fn, fullgraph=True)(*example_inputs)
+        expected = fn(*example_inputs)
+        torch.testing.assert_close(actual, expected)
+
+    @skipIf(not has_triton(), "requires triton", device_type=("cuda", "xpu"))
+    @dynamo_config.patch({"capture_scalar_outputs": True})
+    @parametrize("op", ("index_copy", "sort", "cummax"))
+    def test_unbacked_symint_in_kernel_args(self, device, op):
+        # u0 from .item() is only used inside the kernel, so nothing else keeps
+        # it alive; it must still be defined when the kernel runs.
+        def fn(x, t):
+            u0 = t.item()
+            if op == "index_copy":
+                slots = (torch.arange(2, device=device) + 3) % u0
+                return x.clone().index_copy_(1, slots, torch.ones(4, 2, device=device))
+            if op == "sort":
+                return torch.sort(x + u0).indices
+            return torch.cummax(x + u0, dim=-1).indices
+
+        example_inputs = (
+            torch.randn(4, 16, device=device),
+            torch.tensor(5, device=device),
+        )
 
         actual = torch.compile(fn, fullgraph=True)(*example_inputs)
         expected = fn(*example_inputs)
@@ -369,7 +392,7 @@ class TestUnbackedSymints(InductorTestCase):
         expected = fn(*example_inputs)
         torch.testing.assert_close(actual, expected)
 
-    @skipGPUIf(not HAS_GPU, "requires gpu and triton")
+    @skipIf(not has_triton(), "requires triton", device_type=("cuda", "xpu"))
     @dynamo_config.patch(
         {"capture_scalar_outputs": True, "capture_dynamic_output_shape_ops": True}
     )
@@ -386,7 +409,7 @@ class TestUnbackedSymints(InductorTestCase):
         expected = fn(*example_inputs)
         torch.testing.assert_close(actual, expected)
 
-    @skipGPUIf(not HAS_GPU, "requires gpu and triton")
+    @skipIf(not has_triton(), "requires triton", device_type=("cuda", "xpu"))
     @dynamo_config.patch({"capture_scalar_outputs": True})
     @parametrize("dynamic", [False, True, None])
     def test_unbacked_slice_on_subclass(self, device, dynamic):
@@ -475,7 +498,7 @@ class TestUnbackedSymints(InductorTestCase):
         expected = fn(*example_inputs)
         torch.testing.assert_close(actual.t, expected.t)
 
-    @skipGPUIf(not HAS_GPU, "requires gpu and triton")
+    @skipIf(not has_triton(), "requires triton", device_type=("cuda", "xpu"))
     @dynamo_config.patch(capture_dynamic_output_shape_ops=True)
     def test_issue_143498(self, device):
         class Model(torch.nn.Module):
@@ -531,7 +554,7 @@ class TestUnbackedSymints(InductorTestCase):
         model = Model()
         self.assertEqual(torch.compile(model)(*example_inputs), model(*example_inputs))
 
-    @skipGPUIf(not HAS_GPU, "torch.compile for gpu requires triton")
+    @skipIf(not has_triton(), "requires triton", device_type=("cuda", "xpu"))
     @torch._dynamo.config.patch(capture_scalar_outputs=True)
     def test_einsum(self, device):
         def fn(q, k, vector, scalar):
@@ -558,7 +581,7 @@ class TestUnbackedSymints(InductorTestCase):
         expected = fn(*example_inputs)
         torch.testing.assert_close(actual, expected)
 
-    @skipGPUIf(not HAS_GPU, "requires gpu and triton")
+    @skipIf(not has_triton(), "requires triton", device_type=("cuda", "xpu"))
     @dynamo_config.patch({"capture_dynamic_output_shape_ops": True})
     def test_softmax(self, device):
         def fn(x):
@@ -574,15 +597,11 @@ class TestUnbackedSymints(InductorTestCase):
         expected = fn(*example_inputs)
         torch.testing.assert_close(actual, expected)
 
-    @skipGPUIf(not HAS_GPU, "requires gpu and triton")
-    @skipCUDAIf(not SM80OrLater, "Requires sm80 or later.")
+    @onlyAccelerator
+    @skipIf(not has_triton(), "requires triton", device_type=("cuda", "xpu"))
+    @requires_capabilities(Capability.attention.flash_attention)
     @dynamo_config.patch({"capture_dynamic_output_shape_ops": True})
     def test_sdpfa(self, device):
-        if device == "cpu":
-            raise unittest.SkipTest(
-                "scaled_dot_product_flash_attention has no CPU backend"
-            )
-
         def fn(x):
             B, H, d_h = 2, 4, 8
             nz = torch.nonzero(x)
@@ -600,13 +619,11 @@ class TestUnbackedSymints(InductorTestCase):
         x = torch.tensor([1.0, 0.0, 1.0, 0.0], device=device)
         torch.compile(fn, fullgraph=True)(x)
 
-    @skipGPUIf(not HAS_GPU, "requires gpu and triton")
-    @skipCUDAIf(not SM80OrLater, "Requires sm80 or later.")
+    @onlyAccelerator
+    @skipIf(not has_triton(), "requires triton", device_type=("cuda", "xpu"))
+    @requires_capabilities(Capability.attention.flash_attention)
     @dynamo_config.patch({"capture_dynamic_output_shape_ops": True})
     def test_sdfpa_unbacked_strides(self, device):
-        if device == "cpu":
-            raise unittest.SkipTest("scaled_dot_product_attention has no CPU backend")
-
         def fn(x, y):
             B, H, d_h = 2, 4, 16
             nz = torch.nonzero(x)
@@ -629,7 +646,7 @@ class TestUnbackedSymints(InductorTestCase):
         y = torch.tensor([1.0, 0.0], device=device)
         torch.compile(fn, fullgraph=True)(x, y)
 
-    @skipGPUIf(not HAS_GPU, "torch.compile for gpu requires triton")
+    @skipIf(not has_triton(), "requires triton", device_type=("cuda", "xpu"))
     @dynamo_config.patch({"capture_dynamic_output_shape_ops": True})
     def test_unbacked_linear_layer_norm_input(self, device):
         class MyModel(torch.nn.Module):
@@ -660,7 +677,43 @@ class TestUnbackedSymints(InductorTestCase):
         expected = model(*inputs)
         torch.testing.assert_close(actual, expected)
 
-    @skipGPUIf(not HAS_GPU, "torch.compile for gpu requires triton")
+    @skipIf(not has_triton(), "requires triton", device_type=("cuda", "xpu"))
+    @dynamo_config.patch({"capture_scalar_outputs": True})
+    def test_mm_backward_unbacked_stride(self, device):
+        def fn(x, y, n):
+            u0 = n.item()
+            return torch.mm(x.expand(4, u0).contiguous(), y.expand(u0, u0).contiguous())
+
+        x = torch.randn(4, 1, device=device, requires_grad=True)
+        y = torch.randn(1, 1, device=device, requires_grad=True)
+        n = torch.tensor(16, device=device)
+
+        expected = torch.autograd.grad(fn(x, y, n).sum(), (x, y))
+        compiled_fn = torch.compile(fn, fullgraph=True)
+        actual = torch.autograd.grad(compiled_fn(x, y, n).sum(), (x, y))
+        self.assertEqual(actual, expected)
+
+    @skipIf(not has_triton(), "requires triton", device_type=("cuda", "xpu"))
+    @dynamo_config.patch({"capture_scalar_outputs": True})
+    def test_grouped_mm_backward_unbacked_stride(self, device):
+        def fn(a, b, n):
+            u0 = n.item()
+            torch._check(u0 >= 16)
+            mat1 = a.expand(2, 16, u0).contiguous()[..., :16].transpose(-2, -1)
+            mat2 = b.expand(2, 16, u0).contiguous()[..., :16].transpose(-2, -1)
+            return torch._grouped_mm(mat1, mat2)
+
+        a = torch.randn(2, 16, 1, device=device, requires_grad=True)
+        b = torch.randn(2, 16, 1, device=device, requires_grad=True)
+        n = torch.tensor(32, device=device)
+        grad = torch.randn(2, 16, 16, device=device)
+
+        expected = torch.autograd.grad(fn(a, b, n), (a, b), grad)
+        compiled_fn = torch.compile(fn, fullgraph=True)
+        actual = torch.autograd.grad(compiled_fn(a, b, n), (a, b), grad)
+        self.assertEqual(actual, expected)
+
+    @skipIf(not has_triton(), "requires triton", device_type=("cuda", "xpu"))
     @dynamo_config.patch({"capture_scalar_outputs": True})
     def test_to_int_with_unbacked_size(self, device):
         def fn(x):
@@ -677,14 +730,12 @@ class TestUnbackedSymints(InductorTestCase):
         expected = fn(*example_inputs)
         torch.testing.assert_close(actual, expected)
 
-    @skipGPUIf(not HAS_GPU, "requires gpu and triton")
+    @onlyAccelerator
+    @skipIf(not has_triton(), "requires triton", device_type=("cuda", "xpu"))
     @dynamo_config.patch({"capture_dynamic_output_shape_ops": True})
     @inductor_config.patch({"combo_kernels": True, "benchmark_combo_kernel": True})
     def test_combo_kernel_size_hint_failure(self, device):
         # A size hint failure is "TypeError: Cannot convert symbols to int"
-        if device == "cpu":
-            raise unittest.SkipTest("Combo kernels must be for GPU.")
-
         def fn(x):
             nz = torch.nonzero(x)
             u0 = nz.size(0)
@@ -704,7 +755,7 @@ class TestUnbackedSymints(InductorTestCase):
         expected = fn(*example_inputs)
         torch.testing.assert_close(actual, expected)
 
-    @skipGPUIf(not HAS_GPU, "requires gpu and triton")
+    @skipIf(not has_triton(), "requires triton", device_type=("cuda", "xpu"))
     @dynamo_config.patch({"capture_dynamic_output_shape_ops": True})
     @inductor_config.patch({"benchmark_kernel": True})
     def test_triton_kernel_with_unbacked_symint_fallback(self, device):
@@ -729,7 +780,7 @@ class TestUnbackedSymints(InductorTestCase):
     @skipIfXpu(
         msg="Invalid SPIR-V module,https://github.com/intel/torch-xpu-ops/issues/2329"
     )
-    @skipGPUIf(not HAS_GPU, "requires gpu and triton")
+    @skipIf(not has_triton(), "requires triton", device_type=("cuda", "xpu"))
     @inductor_config.patch({"max_autotune": True})
     @dynamo_config.patch({"capture_scalar_outputs": True})
     def test_autotune_with_unbacked_stride(self, device):
@@ -751,7 +802,7 @@ class TestUnbackedSymints(InductorTestCase):
         expected = fn(*example_inputs)
         torch.testing.assert_close(actual, expected)
 
-    @skipGPUIf(not HAS_GPU, "requires gpu and triton")
+    @skipIf(not has_triton(), "requires triton", device_type=("cuda", "xpu"))
     @dynamo_config.patch({"capture_dynamic_output_shape_ops": True})
     def test_fmod_with_out_arg(self, device):
         def fn(x):
@@ -764,7 +815,7 @@ class TestUnbackedSymints(InductorTestCase):
         torch.testing.assert_close(actual, expected)
 
     @skipCPUIf(True, "Triton codegen bug only affects GPU")
-    @skipGPUIf(not HAS_GPU, "requires gpu and triton")
+    @skipIf(not has_triton(), "requires triton", device_type=("cuda", "xpu"))
     @dynamo_config.patch({"capture_scalar_outputs": True})
     def test_triton_pow_type_mismatch(self, device):
         """
@@ -794,7 +845,7 @@ class TestUnbackedSymints(InductorTestCase):
         torch.testing.assert_close(actual, expected)
 
     @skipCPUIf(True, "Triton codegen bug only affects GPU")
-    @skipGPUIf(not HAS_GPU, "requires gpu and triton")
+    @skipIf(not has_triton(), "requires triton", device_type=("cuda", "xpu"))
     @dynamo_config.patch({"capture_scalar_outputs": True})
     def test_triton_trunc_large_float_scalar_tensor(self, device):
         import math
@@ -811,7 +862,7 @@ class TestUnbackedSymints(InductorTestCase):
         torch.testing.assert_close(actual, expected)
 
     @skipCPUIf(True, "Triton codegen bug only affects GPU")
-    @skipGPUIf(not HAS_GPU, "requires gpu and triton")
+    @skipIf(not has_triton(), "requires triton", device_type=("cuda", "xpu"))
     @dynamo_config.patch({"capture_scalar_outputs": True})
     def test_triton_trunc_float_scalar_tensor_preserves_positive_zero(self, device):
         import math
@@ -829,7 +880,7 @@ class TestUnbackedSymints(InductorTestCase):
         self.assertEqual(actual, expected)
 
     @skipCPUIf(True, "Triton codegen bug only affects GPU")
-    @skipGPUIf(not HAS_GPU, "requires gpu and triton")
+    @skipIf(not has_triton(), "requires triton", device_type=("cuda", "xpu"))
     @dynamo_config.patch({"capture_scalar_outputs": True})
     def test_triton_pow_symbolic_int_exponent(self, device):
         """
@@ -866,7 +917,7 @@ class TestUnbackedSymints(InductorTestCase):
         torch.testing.assert_close(actual, expected)
 
     @skipCPUIf(True, "Triton codegen bug only affects GPU")
-    @skipGPUIf(not HAS_GPU, "requires gpu and triton")
+    @skipIf(not has_triton(), "requires triton", device_type=("cuda", "xpu"))
     @dynamo_config.patch({"capture_scalar_outputs": True})
     def test_triton_pow_symbolic_negative_int_exponent(self, device):
         def fn(x, exponent_src):
@@ -881,7 +932,7 @@ class TestUnbackedSymints(InductorTestCase):
         expected = fn(*example_inputs)
         torch.testing.assert_close(actual, expected)
 
-    @skipGPUIf(not HAS_GPU, "requires gpu and triton")
+    @skipIf(not has_triton(), "requires triton", device_type=("cuda", "xpu"))
     @dynamo_config.patch({"capture_scalar_outputs": True})
     def test_slice_unbacked_bindings_with_later_constraint(self, device):
         # Regression test for https://github.com/pytorch/pytorch/issues/166460
@@ -913,7 +964,7 @@ class TestUnbackedSymints(InductorTestCase):
 
     @skipIfXpu(msg="standalone_compile coverage is CUDA-only")
     @skipCPUIf(True, "requires gpu and triton")
-    @skipGPUIf(not HAS_GPU, "requires gpu and triton")
+    @skipIf(not has_triton(), "requires triton", device_type=("cuda", "xpu"))
     def test_standalone_compile_reuses_fallback_unbacked_binding(self, device):
         from torch._inductor import standalone_compile
         from torch._subclasses.fake_tensor import is_fake_tensor, maybe_get_fake_mode
@@ -967,6 +1018,26 @@ class TestUnbackedSymints(InductorTestCase):
             actual = compiled_fn(tensor_span)
             expected = fn(tensor_span)
             torch.testing.assert_close(actual, expected)
+
+    @dynamo_config.patch({"capture_scalar_outputs": True})
+    def test_slice_of_slice_with_unbacked_start(self, device):
+        # `rest[b - a:]` has start `b - a`, known to be >= 0 from the checks but
+        # not known to be <= rest's size, so slice resolves it to
+        # Min(b - a, rest's size). SliceView used to ask whether that Min is
+        # negative with a hard guard, which raised a data-dependent error.
+        def fn(x, n):
+            a, b, c = n.tolist()
+            torch._check(a >= 0)
+            torch._check(b >= a)
+            torch._check(c >= 0)
+            rest = x[a : a + c]
+            return rest[b - a :] * 2
+
+        x = torch.randn(64, 8, device=device)
+        compiled_fn = torch.compile(fn, fullgraph=True)
+        for counts in ([10, 20, 30], [0, 0, 64], [5, 60, 10], [3, 3, 0]):
+            n = torch.tensor(counts, device=device)
+            torch.testing.assert_close(compiled_fn(x, n), fn(x, n))
 
     @dynamo_config.patch({"capture_scalar_outputs": True})
     def test_slice_scatter_dynamic_end_invalid_src_size(self, device):
@@ -1044,34 +1115,6 @@ class TestUnbackedSymints(InductorTestCase):
         result = compiled_fn(tx, ty)
         self.assertEqual(result, 30)
 
-    def test_override_optimization_hint_concrete_int_noop(self, device):
-        """Test that override_optimization_hint on a plain int is a no-op."""
-        torch._dynamo.override_optimization_hint(42, 100)
-
-    def test_override_optimization_hint_rejects_wrong_type(self, device):
-        """Test that override_optimization_hint raises TypeError on non-int/non-SymInt."""
-        with self.assertRaisesRegex(TypeError, "expects a torch.SymInt or int"):
-            torch._dynamo.override_optimization_hint(3.14, 100)
-        with self.assertRaisesRegex(TypeError, "expects a torch.SymInt or int"):
-            torch._dynamo.override_optimization_hint("hello", 100)
-
-    def test_override_optimization_hint_rejects_non_int_val(self, device):
-        """Test that override_optimization_hint rejects non-int val."""
-        with self.assertRaisesRegex(TypeError, "val to be an int"):
-            torch._dynamo.override_optimization_hint(42, 3.14)
-        with self.assertRaisesRegex(TypeError, "val to be an int"):
-            torch._dynamo.override_optimization_hint(42, "hello")
-
-    def test_override_optimization_hint_rejects_derived_expression(self, device):
-        """Test that override_optimization_hint rejects derived expressions like u0 + 1."""
-        from torch.fx.experimental.symbolic_shapes import ShapeEnv
-
-        shape_env = ShapeEnv()
-        u = shape_env.create_unbacked_symint()
-        v = u + 1  # derived expression: u0 + 1
-        with self.assertRaisesRegex(ValueError, "single unbacked symbol"):
-            torch._dynamo.override_optimization_hint(v, 42)
-
     def test_override_optimization_hint_rejects_backed_symbol(self, device):
         """Test that override_optimization_hint rejects backed (non-unbacked) symbols."""
 
@@ -1136,269 +1179,7 @@ class TestUnbackedSymints(InductorTestCase):
         result = compiled_fn(t)
         self.assertEqual(result, 8)
 
-    def test_stride_order_uses_unbacked_optimization_hint(self, device):
-        from torch.fx.experimental.symbolic_shapes import ShapeEnv
-
-        shape_env = ShapeEnv()
-        seq = shape_env.create_unbacked_symint()
-        torch._dynamo.override_optimization_hint(seq, 16)
-
-        stride_order = ir.get_stride_order(
-            [256 * sympy.Max(1, seq.node.expr // 2), 256, 1],
-            shape_env,
-        )
-        self.assertEqual(stride_order, [2, 1, 0])
-
-    def test_stride_ordered_uses_symbolic_divisibility(self, device):
-        from torch.fx.experimental.symbolic_shapes import ShapeEnv
-
-        shape_env = ShapeEnv()
-        seq = shape_env.create_unbacked_symint().node.expr
-        sizevars = SizeVarAllocator(shape_env)
-        graph = mock.Mock(sizevars=sizevars)
-
-        layout = ir.FixedLayout(
-            torch.device(device),
-            torch.float32,
-            size=[seq, 8, 16],
-            stride=[256 * seq, 256, 1],
-        )
-        with V.set_graph_handler(graph):
-            with mock.patch.object(
-                sizevars,
-                "optimization_hint",
-                side_effect=AssertionError("unexpected optimization hint"),
-            ):
-                self.assertTrue(layout.is_stride_ordered([2, 1, 0]))
-
-    def test_stride_ordered_rejects_unproved_unbacked_layout(self, device):
-        from torch.fx.experimental.symbolic_shapes import ShapeEnv
-
-        shape_env = ShapeEnv()
-        seq = shape_env.create_unbacked_symint().node.expr
-        sizevars = SizeVarAllocator(shape_env)
-        graph = mock.Mock(sizevars=sizevars)
-
-        layout = ir.FixedLayout(
-            torch.device(device),
-            torch.float32,
-            size=[seq, 2],
-            stride=[seq, 2],
-        )
-        with V.set_graph_handler(graph):
-            with mock.patch.object(
-                sizevars,
-                "optimization_hint",
-                side_effect=AssertionError("unexpected optimization hint"),
-            ):
-                self.assertFalse(layout.is_stride_ordered([1, 0]))
-
-    def test_python_wrapper_binds_symbol_from_compound_input_expr(self, device):
-        if device != "cpu":
-            self.skipTest("wrapper codegen unit test only needs one device")
-
-        from torch._inductor.codegen.cpp_wrapper_cpu import CppWrapperCpu
-        from torch.fx.experimental.symbolic_shapes import ShapeEnv
-
-        s0 = sympy.Symbol("s0", integer=True)
-        s1 = sympy.Symbol("s1", integer=True)
-        s2 = sympy.Symbol("s2", integer=True)
-        shape_env = ShapeEnv()
-        u0 = shape_env.create_unbacked_symint().node.expr
-        shape_env.replacements[s0] = s2
-        sizevars = SizeVarAllocator(shape_env)
-        graph_inputs = {}
-        graph = mock.Mock(
-            sizevars=sizevars,
-            graph_inputs=graph_inputs,
-            graph_input_names=list(graph_inputs),
-            symbolic_input_sources={},
-        )
-
-        value = ir.TensorBox.create(
-            ir.InputBuffer(
-                name="arg0_1",
-                layout=ir.FixedLayout(
-                    torch.device(device),
-                    torch.float32,
-                    size=[s0 + 1, 2 * s1, u0 + 1],
-                    stride=[2 * s1, 1, 1],
-                ),
-            )
-        )
-        graph_inputs["arg0_1"] = value
-        graph.graph_input_names = list(graph_inputs)
-
-        wrapper = PythonWrapperCodegen.__new__(PythonWrapperCodegen)
-        wrapper.prefix = IndentedBuffer()
-
-        with V.set_graph_handler(graph):
-            wrapper.codegen_inputs()
-
-        code = wrapper.prefix.getvalue()
-        self.assertIn("arg0_1_size = arg0_1.size()", code)
-        self.assertIn("arg0_1_size_0 = arg0_1_size[0]", code)
-        self.assertIn("arg0_1_size_1 = arg0_1_size[1]", code)
-        self.assertRegex(code, r"s0 = .*arg0_1_size_0")
-        self.assertIn("s2 = s0", code)
-        self.assertIn("s1 = arg0_1_size_1 // 2", code)
-        self.assertRegex(code, r"u0 = .*arg0_1_size_2")
-
-        cpp_wrapper = CppWrapperCpu.__new__(CppWrapperCpu)
-        cpp_wrapper.prefix = IndentedBuffer()
-        cpp_wrapper.unbacked_symbol_decls = OrderedSet()
-        with V.set_graph_handler(graph):
-            cpp_wrapper.codegen_inputs()
-
-        cpp_code = cpp_wrapper.prefix.getvalue()
-        self.assertIn("auto arg0_1_size = arg0_1.sizes();", cpp_code)
-        self.assertIn("int64_t arg0_1_size_0 = arg0_1_size[0];", cpp_code)
-        self.assertRegex(cpp_code, r"int64_t s0 = .*arg0_1_size_0")
-        self.assertIn("int64_t s2 = s0;", cpp_code)
-        self.assertIn("int64_t s1 = c10::div_floor_integer", cpp_code)
-        self.assertIn("arg0_1_size_1", cpp_code)
-        self.assertRegex(cpp_code, r"int64_t u0 = .*arg0_1_size_2")
-        self.assertIn(str(u0), cpp_wrapper.unbacked_symbol_decls)
-        cpp_wrapper.declare = "auto "
-        self.assertEqual(str(u0), cpp_wrapper.codegen_unbacked_symbol_decl(u0))
-
-        from torch.utils._sympy.functions import FloorDiv
-
-        s3 = sympy.Symbol("s3", integer=True)
-        graph_inputs = {
-            "arg0_1": ir.TensorBox.create(
-                ir.InputBuffer(
-                    name="arg0_1",
-                    layout=ir.FixedLayout(
-                        torch.device(device),
-                        torch.float32,
-                        size=[FloorDiv(s3, 2)],
-                        stride=[1],
-                    ),
-                )
-            ),
-            "arg1_1": ir.TensorBox.create(
-                ir.InputBuffer(
-                    name="arg1_1",
-                    layout=ir.FixedLayout(
-                        torch.device(device),
-                        torch.float32,
-                        size=[s3],
-                        stride=[1],
-                    ),
-                )
-            ),
-        }
-        graph = mock.Mock(
-            sizevars=SizeVarAllocator(ShapeEnv()),
-            graph_inputs=graph_inputs,
-            graph_input_names=list(graph_inputs),
-            symbolic_input_sources={},
-        )
-
-        wrapper = PythonWrapperCodegen.__new__(PythonWrapperCodegen)
-        wrapper.prefix = IndentedBuffer()
-        with V.set_graph_handler(graph):
-            wrapper.codegen_inputs()
-        code = wrapper.prefix.getvalue()
-        self.assertNotIn("arg0_1_size_0 = arg0_1_size[0]", code)
-        self.assertIn("s3 = arg1_1_size[0]", code)
-
-        cpp_wrapper = CppWrapperCpu.__new__(CppWrapperCpu)
-        cpp_wrapper.prefix = IndentedBuffer()
-        cpp_wrapper.unbacked_symbol_decls = OrderedSet()
-        with V.set_graph_handler(graph):
-            cpp_wrapper.codegen_inputs()
-        cpp_code = cpp_wrapper.prefix.getvalue()
-        self.assertNotIn("int64_t arg0_1_size_0 = arg0_1_size[0];", cpp_code)
-        self.assertIn("int64_t s3 = arg1_1_size[0];", cpp_code)
-
-        s4 = sympy.Symbol("s4", integer=True)
-        s5 = sympy.Symbol("s5", integer=True)
-        graph_inputs = {
-            "arg0_1": ir.TensorBox.create(
-                ir.InputBuffer(
-                    name="arg0_1",
-                    layout=ir.FixedLayout(
-                        torch.device(device),
-                        torch.float32,
-                        size=[s4 + s5, s4],
-                        stride=[1, 1],
-                    ),
-                )
-            ),
-        }
-        graph = mock.Mock(
-            sizevars=SizeVarAllocator(ShapeEnv()),
-            graph_inputs=graph_inputs,
-            graph_input_names=list(graph_inputs),
-            symbolic_input_sources={},
-        )
-
-        wrapper = PythonWrapperCodegen.__new__(PythonWrapperCodegen)
-        wrapper.prefix = IndentedBuffer()
-        with V.set_graph_handler(graph):
-            wrapper.codegen_inputs()
-        code = wrapper.prefix.getvalue()
-        self.assertIn("s4 = arg0_1_size[1]", code)
-        self.assertRegex(code, r"s5 = .*arg0_1_size_0")
-
-        cpp_wrapper = CppWrapperCpu.__new__(CppWrapperCpu)
-        cpp_wrapper.prefix = IndentedBuffer()
-        cpp_wrapper.unbacked_symbol_decls = OrderedSet()
-        with V.set_graph_handler(graph):
-            cpp_wrapper.codegen_inputs()
-        cpp_code = cpp_wrapper.prefix.getvalue()
-        self.assertIn("int64_t s4 = arg0_1_size[1];", cpp_code)
-        self.assertRegex(cpp_code, r"int64_t s5 = .*arg0_1_size_0")
-
-    def test_stride_ordered_handles_reciprocal_in_divisibility_check(self, device):
-        from torch.fx.experimental.symbolic_shapes import ShapeEnv
-
-        shape_env = ShapeEnv()
-        seq = shape_env.create_unbacked_symint().node.expr
-        shape_env.constrain_symbol_range(seq, 4, 1024)
-        half = FloorDiv(seq, 2)
-        reduced = FloorDiv(half**2, half)
-        left = 16 * reduced - 30
-        right = 16 * (64 * half * reduced - 120 * half - 120 * reduced + 225)
-        sizevars = SizeVarAllocator(shape_env)
-        graph = mock.Mock(sizevars=sizevars)
-
-        layout = ir.FixedLayout(
-            torch.device(device),
-            torch.float32,
-            size=[seq, 2],
-            stride=[left, right],
-        )
-        with V.set_graph_handler(graph):
-            with mock.patch.object(
-                sizevars,
-                "optimization_hint",
-                side_effect=AssertionError("unexpected optimization hint"),
-            ):
-                self.assertTrue(layout.is_stride_ordered([0, 1]))
-
-        fallback_sizevars = mock.Mock()
-        fallback_sizevars.guard_or_false.return_value = False
-        fallback_sizevars.statically_known_multiple_of.return_value = False
-        graph = mock.Mock(sizevars=fallback_sizevars)
-        with V.set_graph_handler(graph):
-            self.assertFalse(ir.Layout._stride_expr_ge_or_false(left, right))
-
-        fallback_sizevars.statically_known_multiple_of.assert_called_once_with(
-            left, right
-        )
-        guard = fallback_sizevars.guard_or_false.call_args.args[0]
-        negative_powers = [
-            power
-            for power in guard.atoms(sympy.Pow)
-            if power.args[1].is_negative is True
-        ]
-        self.assertEqual(negative_powers, [])
-        self.assertIn("%", PythonPrinter().doprint(guard))
-
-    @skipGPUIf(not HAS_GPU, "requires gpu and triton")
+    @skipIf(not has_triton(), "requires triton", device_type=("cuda", "xpu"))
     @dynamo_config.patch({"capture_dynamic_output_shape_ops": True})
     @inductor_config.patch(
         {"max_complex_pointwise_cat_inputs": 1, "max_pointwise_cat_inputs": 1}
@@ -1458,6 +1239,7 @@ class TestUnbackedSymints(InductorTestCase):
             torch._dynamo.decorators.mark_unbacked(x, 0)
             self.assertEqual(compiled(x), fn(x))
 
+    @dynamo_config.patch(error_on_recompile=True)
     def test_reshape_indexer_unbacked_total_size_fixes_value(self, device):
         # Reshape [4*u0, 32, 4096] -> [128, 4096]
         def fn(x):
@@ -1471,7 +1253,7 @@ class TestUnbackedSymints(InductorTestCase):
 
         bad = torch.randn(2, 32, 4608, device=device)
         torch._dynamo.decorators.mark_unbacked(bad, 0)
-        with self.assertRaisesRegex(RuntimeError, r"Eq\(u0, 1\)"):
+        with self.assertRaisesRegex(RuntimeError, r"u0 <= 1"):
             compiled(bad)
 
     def test_reshape_indexer_fallback(self, device):
@@ -1482,7 +1264,470 @@ class TestUnbackedSymints(InductorTestCase):
         x = torch.randn(6, 5, device=device)
         self.assertEqual(torch.compile(fn, fullgraph=True)(x), fn(x))
 
-    def test_dynamic_reshape_indexer_unbacked(self, device):
+    @skipIf(not has_triton(), "requires triton", device_type=("cuda", "xpu"))
+    @parametrize("concat_targets", [False, True])
+    @parametrize("reduction", ["none", "sum", "mean"])
+    def test_ctc_loss_tensor_lengths(self, device, concat_targets, reduction):
+        def fn(log_probs, targets, input_lengths, target_lengths):
+            return torch.ctc_loss(
+                log_probs,
+                targets,
+                input_lengths,
+                target_lengths,
+                reduction={"none": 0, "mean": 1, "sum": 2}[reduction],
+                zero_infinity=True,
+            )
+
+        T, N, C, S = 50, 4, 20, 10
+        log_probs = torch.randn(T, N, C, device=device).log_softmax(-1)
+        input_lengths = torch.randint(T // 2, T + 1, (N,), device=device)
+        input_lengths[-1] = 0
+
+        cfn = torch.compile(fn, fullgraph=True)
+
+        for max_len in (1, S // 2, S):
+            target_lengths = torch.randint(1, max_len + 1, (N,), device=device)
+            target_lengths[0] = max_len
+
+            target_shape = (int(target_lengths.sum()),) if concat_targets else (N, S)
+            targets = torch.randint(1, C, target_shape, device=device)
+            # TODO: drop once _use_cudnn_ctc_loss.Tensor and
+            # _use_miopen_ctc_loss.Tensor have fake impls; without them, any
+            # dynamic input size makes ctc_loss unsupported under fake tensors
+            if self.device_type == "cuda":
+                torch._dynamo.mark_static(targets)
+
+            args = (targets, input_lengths, target_lengths)
+
+            lp = log_probs.clone().requires_grad_()
+            lp_ref = log_probs.clone().requires_grad_()
+
+            actual = cfn(lp, *args)
+            expected = fn(lp_ref, *args)
+
+            self.assertEqual(actual, expected)
+
+            actual.sum().backward()
+            expected.sum().backward()
+
+            self.assertEqual(lp.grad, lp_ref.grad)
+
+    @skipIf(not has_triton(), "requires triton", device_type=("cuda", "xpu"))
+    @dynamo_config.patch({"capture_dynamic_output_shape_ops": True})
+    @parametrize("reduction", ["sum", "mean"])
+    def test_ctc_loss_cpu_lengths(self, device, reduction):
+        if self.device_type == "cpu":
+            raise unittest.SkipTest("needs lengths on a different device")
+
+        def fn(log_probs, targets, input_lengths, target_lengths):
+            loss = torch.nn.functional.ctc_loss(
+                log_probs, targets, input_lengths, target_lengths, reduction=reduction
+            )
+            return loss + 1
+
+        T, N, C, S = 50, 4, 20, 10
+        args = (
+            torch.randn(T, N, C, device=device).log_softmax(-1),
+            torch.randint(1, C, (N, S), device=device),
+            torch.full((N,), T),
+            torch.randint(1, S + 1, (N,)),
+        )
+        actual = torch.compile(fn)(*args)
+        self.assertEqual(actual, fn(*args))
+
+        torch._dynamo.reset()
+        with self.assertRaisesRegex(Unsupported, "must be on log_probs.device"):
+            torch.compile(fn, fullgraph=True)(*args)
+
+
+@instantiate_parametrized_tests
+class TestUnbackedSymintsGeneric(InductorTestCase):
+    hw_classification = HardwareClassification.GENERIC
+
+    def test_remove_no_ops_unbacked_shape_dde(self):
+        # Regression: fake_tensors_eq in remove_no_ops used `shape1 != shape2`,
+        # which raises GuardOnDataDependentSymNode when the tuples contain
+        # two different unbacked SymInts (u0 vs u1).
+        from torch._inductor.fx_passes.joint_graph import remove_no_ops
+        from torch._subclasses.fake_tensor import FakeTensorMode
+        from torch.fx.experimental.symbolic_shapes import ShapeEnv
+
+        shape_env = ShapeEnv()
+        with FakeTensorMode(shape_env=shape_env):
+            u0 = shape_env.create_unbacked_symint()
+            u1 = shape_env.create_unbacked_symint()
+            ones_val = torch.empty((u0, 128), device="cpu")
+            x_val = torch.empty((u1, 128), device="cpu")
+
+        graph = torch.fx.Graph()
+        ones_node = graph.placeholder("ones")
+        x_node = graph.placeholder("x")
+        ones_node.meta["val"] = ones_val
+        x_node.meta["val"] = x_val
+        mul = graph.call_function(torch.ops.aten.mul.Tensor, (ones_node, x_node))
+        mul.meta["val"] = ones_val
+        graph.output(mul)
+        gm = torch.fx.GraphModule(torch.nn.Module(), graph)
+
+        # Must not raise. Shapes are not provably equal, so mul must stay.
+        remove_no_ops(gm, OrderedSet(), OrderedSet([ones_node]))
+        self.assertEqual(
+            sum(1 for n in gm.graph.nodes if n.target is torch.ops.aten.mul.Tensor),
+            1,
+        )
+
+    def test_stride_ordered_uses_symbolic_divisibility(self):
+        from torch.fx.experimental.symbolic_shapes import ShapeEnv
+
+        shape_env = ShapeEnv()
+        seq = shape_env.create_unbacked_symint().node.expr
+        sizevars = SizeVarAllocator(shape_env)
+        graph = mock.Mock(sizevars=sizevars)
+
+        layout = ir.FixedLayout(
+            torch.device("cpu"),
+            torch.float32,
+            size=[seq, 8, 16],
+            stride=[256 * seq, 256, 1],
+        )
+        with V.set_graph_handler(graph):
+            with mock.patch.object(
+                sizevars,
+                "optimization_hint",
+                side_effect=AssertionError("unexpected optimization hint"),
+            ):
+                self.assertTrue(layout.is_stride_ordered([2, 1, 0]))
+        self.assertEqual(shape_env.guards, [])
+        self.assertEqual(shape_env.deferred_runtime_asserts, {})
+
+    @parametrize("dimension_multiplier", (False, True))
+    def test_stride_ordered_zero_capable_multiplier_needs_layout_context(
+        self, dimension_multiplier
+    ):
+        from torch.fx.experimental.symbolic_shapes import ShapeEnv
+
+        shape_env = ShapeEnv()
+        seq = shape_env.create_unbacked_symint().node.expr
+        sizevars = SizeVarAllocator(shape_env)
+        layout = ir.FixedLayout(
+            torch.device("cpu"),
+            torch.float32,
+            size=[seq if dimension_multiplier else 2, 8, 16],
+            stride=[256 * seq, 256, 1],
+        )
+        with (
+            V.set_graph_handler(mock.Mock(sizevars=sizevars)),
+            mock.patch.object(
+                sizevars,
+                "optimization_hint",
+                side_effect=AssertionError("unexpected optimization hint"),
+            ),
+        ):
+            self.assertEqual(layout.is_stride_ordered([2, 1, 0]), dimension_multiplier)
+            self.assertFalse(ir.Layout._stride_expr_ge_or_false(256 * seq, 256))
+        self.assertEqual(shape_env.guards, [])
+        self.assertEqual(shape_env.deferred_runtime_asserts, {})
+
+    @parametrize("dimension_multiplier", (False, True))
+    def test_stride_ordered_derived_multiple_uses_layout_context(
+        self, dimension_multiplier
+    ):
+        from torch.fx.experimental.symbolic_shapes import ShapeEnv
+
+        shape_env = ShapeEnv()
+        start = shape_env.create_unbacked_symint().node.expr
+        count = shape_env.create_unbacked_symint().node.expr
+        shape_env.constrain_symbol_range(start, 2, 2046)
+        shape_env.constrain_symbol_range(count, 0, 2046)
+        inner = 2048 - start
+        outer = sympy.expand(count * inner)
+        sizevars = SizeVarAllocator(shape_env)
+        layout = ir.FixedLayout(
+            torch.device("cpu"),
+            torch.float32,
+            size=[count if dimension_multiplier else 2, 2],
+            stride=[outer, inner],
+        )
+        with (
+            V.set_graph_handler(mock.Mock(sizevars=sizevars)),
+            mock.patch.object(
+                sizevars,
+                "optimization_hint",
+                side_effect=AssertionError("unexpected optimization hint"),
+            ),
+        ):
+            self.assertEqual(layout.is_stride_ordered([1, 0]), dimension_multiplier)
+            self.assertFalse(ir.Layout._stride_expr_ge_or_false(outer, inner))
+        self.assertEqual(shape_env.guards, [])
+        self.assertEqual(shape_env.deferred_runtime_asserts, {})
+
+    def test_stride_ordered_rejects_unproved_unbacked_layout(self):
+        from torch.fx.experimental.symbolic_shapes import ShapeEnv
+
+        shape_env = ShapeEnv()
+        seq = shape_env.create_unbacked_symint().node.expr
+        sizevars = SizeVarAllocator(shape_env)
+        graph = mock.Mock(sizevars=sizevars)
+
+        layout = ir.FixedLayout(
+            torch.device("cpu"),
+            torch.float32,
+            size=[seq, 2],
+            stride=[seq, 2],
+        )
+        with V.set_graph_handler(graph):
+            with mock.patch.object(
+                sizevars,
+                "optimization_hint",
+                side_effect=AssertionError("unexpected optimization hint"),
+            ):
+                self.assertFalse(layout.is_stride_ordered([1, 0]))
+
+    def test_stride_ordered_handles_reciprocal_in_divisibility_check(self):
+        from torch.fx.experimental.symbolic_shapes import ShapeEnv
+
+        shape_env = ShapeEnv()
+        seq = shape_env.create_unbacked_symint().node.expr
+        shape_env.constrain_symbol_range(seq, 4, 1024)
+        half = FloorDiv(seq, 2)
+        reduced = FloorDiv(half**2, half)
+        left = 16 * reduced - 30
+        right = 16 * (64 * half * reduced - 120 * half - 120 * reduced + 225)
+        sizevars = SizeVarAllocator(shape_env)
+        graph = mock.Mock(sizevars=sizevars)
+
+        layout = ir.FixedLayout(
+            torch.device("cpu"),
+            torch.float32,
+            size=[seq, 2],
+            stride=[left, right],
+        )
+        with V.set_graph_handler(graph):
+            with mock.patch.object(
+                sizevars,
+                "optimization_hint",
+                side_effect=AssertionError("unexpected optimization hint"),
+            ):
+                self.assertTrue(layout.is_stride_ordered([0, 1]))
+
+        fallback_sizevars = mock.Mock()
+        fallback_sizevars.guard_or_false.return_value = False
+        fallback_sizevars.statically_known_multiple_of.return_value = False
+        fallback_sizevars.statically_known_gt.return_value = True
+        graph = mock.Mock(sizevars=fallback_sizevars)
+        with V.set_graph_handler(graph):
+            self.assertFalse(ir.Layout._stride_expr_ge_or_false(left, right))
+
+        fallback_sizevars.statically_known_multiple_of.assert_called_once_with(
+            left, right
+        )
+        guard = fallback_sizevars.guard_or_false.call_args.args[0]
+        negative_powers = [
+            power
+            for power in guard.atoms(sympy.Pow)
+            if power.args[1].is_negative is True
+        ]
+        self.assertEqual(negative_powers, [])
+        self.assertIn("%", PythonPrinter().doprint(guard))
+
+    def test_python_wrapper_binds_symbol_from_compound_input_expr(self):
+        from torch._inductor.codegen.cpp_wrapper_cpu import CppWrapperCpu
+        from torch.fx.experimental.symbolic_shapes import ShapeEnv
+
+        s0 = sympy.Symbol("s0", integer=True)
+        s1 = sympy.Symbol("s1", integer=True)
+        s2 = sympy.Symbol("s2", integer=True)
+        shape_env = ShapeEnv()
+        u0 = shape_env.create_unbacked_symint().node.expr
+        shape_env.replacements[s0] = s2
+        sizevars = SizeVarAllocator(shape_env)
+        graph_inputs = {}
+        graph = mock.Mock(
+            sizevars=sizevars,
+            graph_inputs=graph_inputs,
+            graph_input_names=list(graph_inputs),
+            symbolic_input_sources={},
+        )
+
+        value = ir.TensorBox.create(
+            ir.InputBuffer(
+                name="arg0_1",
+                layout=ir.FixedLayout(
+                    torch.device("cpu"),
+                    torch.float32,
+                    size=[s0 + 1, 2 * s1, u0 + 1],
+                    stride=[2 * s1, 1, 1],
+                ),
+            )
+        )
+        graph_inputs["arg0_1"] = value
+        graph.graph_input_names = list(graph_inputs)
+
+        wrapper = PythonWrapperCodegen.__new__(PythonWrapperCodegen)
+        wrapper.prefix = IndentedBuffer()
+
+        with V.set_graph_handler(graph):
+            wrapper.codegen_inputs()
+
+        code = wrapper.prefix.getvalue()
+        self.assertIn("arg0_1_size = arg0_1.size()", code)
+        self.assertIn("arg0_1_size_0 = arg0_1_size[0]", code)
+        self.assertIn("arg0_1_size_1 = arg0_1_size[1]", code)
+        self.assertRegex(code, r"s0 = .*arg0_1_size_0")
+        self.assertIn("s2 = s0", code)
+        self.assertIn("s1 = arg0_1_size_1 // 2", code)
+        self.assertRegex(code, r"u0 = .*arg0_1_size_2")
+
+        cpp_wrapper = CppWrapperCpu.__new__(CppWrapperCpu)
+        cpp_wrapper.prefix = IndentedBuffer()
+        cpp_wrapper.unbacked_symbol_decls = OrderedSet()
+        with V.set_graph_handler(graph):
+            cpp_wrapper.codegen_inputs()
+
+        cpp_code = cpp_wrapper.prefix.getvalue()
+        self.assertIn("auto arg0_1_size = arg0_1.sizes();", cpp_code)
+        self.assertIn("int64_t arg0_1_size_0 = arg0_1_size[0];", cpp_code)
+        self.assertRegex(cpp_code, r"int64_t s0 = .*arg0_1_size_0")
+        self.assertIn("int64_t s2 = s0;", cpp_code)
+        self.assertIn("int64_t s1 = c10::div_floor_integer", cpp_code)
+        self.assertIn("arg0_1_size_1", cpp_code)
+        self.assertRegex(cpp_code, r"int64_t u0 = .*arg0_1_size_2")
+        self.assertIn(str(u0), cpp_wrapper.unbacked_symbol_decls)
+        cpp_wrapper.declare = "auto "
+        self.assertEqual(str(u0), cpp_wrapper.codegen_unbacked_symbol_decl(u0))
+
+        from torch.utils._sympy.functions import FloorDiv
+
+        s3 = sympy.Symbol("s3", integer=True)
+        graph_inputs = {
+            "arg0_1": ir.TensorBox.create(
+                ir.InputBuffer(
+                    name="arg0_1",
+                    layout=ir.FixedLayout(
+                        torch.device("cpu"),
+                        torch.float32,
+                        size=[FloorDiv(s3, 2)],
+                        stride=[1],
+                    ),
+                )
+            ),
+            "arg1_1": ir.TensorBox.create(
+                ir.InputBuffer(
+                    name="arg1_1",
+                    layout=ir.FixedLayout(
+                        torch.device("cpu"),
+                        torch.float32,
+                        size=[s3],
+                        stride=[1],
+                    ),
+                )
+            ),
+        }
+        graph = mock.Mock(
+            sizevars=SizeVarAllocator(ShapeEnv()),
+            graph_inputs=graph_inputs,
+            graph_input_names=list(graph_inputs),
+            symbolic_input_sources={},
+        )
+
+        wrapper = PythonWrapperCodegen.__new__(PythonWrapperCodegen)
+        wrapper.prefix = IndentedBuffer()
+        with V.set_graph_handler(graph):
+            wrapper.codegen_inputs()
+        code = wrapper.prefix.getvalue()
+        self.assertNotIn("arg0_1_size_0 = arg0_1_size[0]", code)
+        self.assertIn("s3 = arg1_1_size[0]", code)
+
+        cpp_wrapper = CppWrapperCpu.__new__(CppWrapperCpu)
+        cpp_wrapper.prefix = IndentedBuffer()
+        cpp_wrapper.unbacked_symbol_decls = OrderedSet()
+        with V.set_graph_handler(graph):
+            cpp_wrapper.codegen_inputs()
+        cpp_code = cpp_wrapper.prefix.getvalue()
+        self.assertNotIn("int64_t arg0_1_size_0 = arg0_1_size[0];", cpp_code)
+        self.assertIn("int64_t s3 = arg1_1_size[0];", cpp_code)
+
+        s4 = sympy.Symbol("s4", integer=True)
+        s5 = sympy.Symbol("s5", integer=True)
+        graph_inputs = {
+            "arg0_1": ir.TensorBox.create(
+                ir.InputBuffer(
+                    name="arg0_1",
+                    layout=ir.FixedLayout(
+                        torch.device("cpu"),
+                        torch.float32,
+                        size=[s4 + s5, s4],
+                        stride=[1, 1],
+                    ),
+                )
+            ),
+        }
+        graph = mock.Mock(
+            sizevars=SizeVarAllocator(ShapeEnv()),
+            graph_inputs=graph_inputs,
+            graph_input_names=list(graph_inputs),
+            symbolic_input_sources={},
+        )
+
+        wrapper = PythonWrapperCodegen.__new__(PythonWrapperCodegen)
+        wrapper.prefix = IndentedBuffer()
+        with V.set_graph_handler(graph):
+            wrapper.codegen_inputs()
+        code = wrapper.prefix.getvalue()
+        self.assertIn("s4 = arg0_1_size[1]", code)
+        self.assertRegex(code, r"s5 = .*arg0_1_size_0")
+
+        cpp_wrapper = CppWrapperCpu.__new__(CppWrapperCpu)
+        cpp_wrapper.prefix = IndentedBuffer()
+        cpp_wrapper.unbacked_symbol_decls = OrderedSet()
+        with V.set_graph_handler(graph):
+            cpp_wrapper.codegen_inputs()
+        cpp_code = cpp_wrapper.prefix.getvalue()
+        self.assertIn("int64_t s4 = arg0_1_size[1];", cpp_code)
+        self.assertRegex(cpp_code, r"int64_t s5 = .*arg0_1_size_0")
+
+    def test_override_optimization_hint_concrete_int_noop(self):
+        """Test that override_optimization_hint on a plain int is a no-op."""
+        torch._dynamo.override_optimization_hint(42, 100)
+
+    def test_override_optimization_hint_rejects_wrong_type(self):
+        """Test that override_optimization_hint raises TypeError on non-int/non-SymInt."""
+        with self.assertRaisesRegex(TypeError, "expects a torch.SymInt or int"):
+            torch._dynamo.override_optimization_hint(3.14, 100)
+        with self.assertRaisesRegex(TypeError, "expects a torch.SymInt or int"):
+            torch._dynamo.override_optimization_hint("hello", 100)
+
+    def test_override_optimization_hint_rejects_non_int_val(self):
+        """Test that override_optimization_hint rejects non-int val."""
+        with self.assertRaisesRegex(TypeError, "val to be an int"):
+            torch._dynamo.override_optimization_hint(42, 3.14)
+        with self.assertRaisesRegex(TypeError, "val to be an int"):
+            torch._dynamo.override_optimization_hint(42, "hello")
+
+    def test_override_optimization_hint_rejects_derived_expression(self):
+        """Test that override_optimization_hint rejects derived expressions like u0 + 1."""
+        from torch.fx.experimental.symbolic_shapes import ShapeEnv
+
+        shape_env = ShapeEnv()
+        u = shape_env.create_unbacked_symint()
+        v = u + 1  # derived expression: u0 + 1
+        with self.assertRaisesRegex(ValueError, "single unbacked symbol"):
+            torch._dynamo.override_optimization_hint(v, 42)
+
+    def test_stride_order_uses_unbacked_optimization_hint(self):
+        from torch.fx.experimental.symbolic_shapes import ShapeEnv
+
+        shape_env = ShapeEnv()
+        seq = shape_env.create_unbacked_symint()
+        torch._dynamo.override_optimization_hint(seq, 16)
+
+        stride_order = ir.get_stride_order(
+            [256 * sympy.Max(1, seq.node.expr // 2), 256, 1],
+            shape_env,
+        )
+        self.assertEqual(stride_order, [2, 1, 0])
+
+    def test_dynamic_reshape_indexer_unbacked(self):
         from torch.fx.experimental.symbolic_shapes import ShapeEnv
 
         def reindex(old_size_fn, new_size_fn):
