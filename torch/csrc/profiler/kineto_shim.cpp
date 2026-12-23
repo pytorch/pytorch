@@ -518,15 +518,14 @@ void prepareTrace(
   // activity leaves device tracers alone, since another tool may own them.
   // Any device activity allows it, not only CUDA or XPU: child profilers for
   // the other devices are expected to honor the key too, and libkineto emits
-  // its default device rows only when it may trace a GPU. The key goes first
-  // because libkineto stops parsing at the first malformed line, and a custom
-  // config can contain one.
+  // its default device rows only when it may trace a GPU. The custom config
+  // goes last because libkineto stops parsing at the first malformed line,
+  // and a multi-line custom config contains one.
   const std::string deviceTracingConfig = has_device_activity
       ? "DEVICE_TRACING_ENABLED=true\n"
       : "DEVICE_TRACING_ENABLED=false\n";
-  const std::string configStr = deviceTracingConfig +
-      appendCustomConfig(traceIdStr, config.custom_profiler_config) +
-      extraConfig;
+  const std::string configStr = deviceTracingConfig + extraConfig +
+      appendCustomConfig(traceIdStr, config.custom_profiler_config);
 
   libkineto::api().activityProfiler().prepareTrace(k_activities, configStr);
 #endif // USE_KINETO
