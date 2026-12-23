@@ -50,6 +50,7 @@ from torch.utils._sympy.interp import sympy_interp
 from torch.utils._sympy.numbers import int_oo, IntInfinity, NegativeIntInfinity
 from torch.utils._sympy.printers import CppPrinter
 from torch.utils._sympy.reference import (
+    OptimizedPythonReferenceAnalysis,
     PythonReferenceAnalysis,
     ReferenceAnalysis,
     TensorReferenceAnalysis,
@@ -816,6 +817,21 @@ class TestSympyInterp(TestCase):
 
         gm = fx.symbolic_trace(trace_f)
         self.assertEqual(gm(7, 2), 3.5)
+
+    def test_python_interp_trunc_to_int_on_graph_appending_proxy(self):
+        x = sympy.Symbol("x", integer=True)
+        expr = TruncToInt(sympy.Float(0.6) * ToFloat(x))
+        for analysis in (PythonReferenceAnalysis, OptimizedPythonReferenceAnalysis):
+            with self.subTest(analysis=analysis.__name__):
+                graph = fx.Graph()
+                tracer = fx.proxy.GraphAppendingTracer(graph)
+                px = fx.Proxy(graph.placeholder("x"), tracer)
+                graph.output(sympy_interp(analysis, {x: px}, expr).node)
+                gm = fx.GraphModule(torch.nn.Module(), graph)
+
+                self.assertEqual((gm(10), gm(11), gm(-11)), (6, 6, -6))
+                self.assertIsInstance(gm(11), int)
+
 
 class TestSympyInterpDevice(TestCase):
     hw_classification = HardwareClassification.ACCELERATOR

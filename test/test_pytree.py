@@ -662,6 +662,16 @@ class TestGenericPytree(TestCase):
         self.assertEqual(pytree.tree_map_only(int, lambda x: x + 2, [0, "a"]), [2, "a"])
 
     @parametrize_pytree_module
+    def test_tree_map_only_types(self, pytree):
+        tree = {"a": (1, 2.0), "b": [GlobalPoint("x", 3)]}
+        expected = {"a": (2, 3.0), "b": [GlobalPoint("x", 4)]}
+        for types in ((int, float), int | float):
+            self.assertEqual(
+                pytree.tree_map_only(types, lambda x: x + 1, tree), expected
+            )
+        self.assertEqual(pytree.tree_map_only(int, lambda x: x + 1, 1), 2)
+
+    @parametrize_pytree_module
     def test_tree_map_only_predicate_fn(self, pytree):
         self.assertEqual(
             pytree.tree_map_only(lambda x: x == 0, lambda x: x + 2, [0, 1]), [2, 1]
@@ -1593,6 +1603,24 @@ if cxx_pytree.tree_leaves(foo) != [foo]:
         )
         from_one_tree = python_pytree.tree_map(lambda a: a + 2, tree1)
         self.assertEqual(from_two_trees, from_one_tree)
+
+    def test_tree_is_leaf_node_types(self):
+        class PlainTuple(tuple):
+            __slots__ = ()
+
+        class PlainDict(dict):
+            pass
+
+        nodes = ((), [], {}, OrderedDict(), GlobalPoint(1, 2), torch.Size([1]))
+        for node in nodes:
+            self.assertFalse(python_pytree.tree_is_leaf(node))
+            self.assertTrue(
+                python_pytree.tree_is_leaf(node, is_leaf=lambda x: x is node)
+            )
+        leaves = (None, 1, "a", torch.ones(1), PlainTuple((1,)), PlainDict(a=1), tuple)
+        for leaf in leaves:
+            self.assertTrue(python_pytree.tree_is_leaf(leaf))
+            self.assertEqual(python_pytree.tree_leaves(leaf), [leaf])
 
     def test_tree_flatten_with_path_is_leaf(self):
         leaf_dict = {"foo": [(3)]}
