@@ -527,6 +527,7 @@ class AsyncCompile:
         source_code: str,
         device_str: str = "cuda",
         optional: bool = False,
+        compile_on_first_launch: bool = False,
     ):
         """
         Async_compile.triton is more complicated than the other backends because
@@ -550,7 +551,19 @@ class AsyncCompile:
           and pickled to us via `CachingAutotuner.save_cache_hook`.
 
         An optional kernel that fails to compile comes back as its exception, which MultiKernelCall drops.
+
+        A compile_on_first_launch kernel comes back built but not compiled: its first
+        launch compiles it (CachingAutotuner.run). Its source must say so too
+        (`'compile_on_first_launch': True` in inductor_meta, which
+        Kernel.compile_on_first_launch writes), so that AsyncCompile.wait and
+        CachingAutotuner.precompile treat it as such. It cannot be optional: an optional
+        kernel's compile failure is returned here for MultiKernelCall to drop, and
+        nothing drops one that happens at a launch.
         """
+        if optional and compile_on_first_launch:
+            raise AssertionError(
+                f"{kernel_name}: an optional kernel cannot be compiled on its first launch"
+            )
         load_kernel = functools.partial(
             _load_triton_kernel_from_source, kernel_name, source_code
         )
@@ -634,6 +647,16 @@ class AsyncCompile:
                 return future
             else:
                 return future.result()
+
+        if compile_on_first_launch:
+            kernel = load_kernel()
+            if not kernel.inductor_meta.get("compile_on_first_launch", False):
+                raise AssertionError(
+                    f"{kernel_name}: compile_on_first_launch=True, but its inductor_meta "
+                    "does not have 'compile_on_first_launch': True"
+                )
+            kernel.set_compile_info(compile_id, is_backward)
+            return kernel
 
         # Cache miss
         if optional and is_compilation_forbidden():
@@ -1214,6 +1237,9 @@ class AsyncCompile:
             if isinstance(value, CachingAutotuner)
             and not value.compile_results
             and not value.launchers
+            # Except the int64 version of a dual kernel: it is compiled by its first
+            # launch, once a size passes int32 (Kernel.compile_on_first_launch).
+            and not value.inductor_meta.get("compile_on_first_launch", False)
         }
         if not pending:
             return
