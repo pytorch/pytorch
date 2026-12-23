@@ -53,9 +53,10 @@ class TestFullyShardWithDistributedStateDict(FSDPTestContinuous):
         self.run_subtests(
             {"mlp_dim": [2, 3, 4, 5]},
             self._test_1d_fsdp_get_model_state_dict,
+            device=device,
         )
 
-    def _test_1d_fsdp_get_model_state_dict(self, mlp_dim: int):
+    def _test_1d_fsdp_get_model_state_dict(self, device, mlp_dim: int):
         """
         Test model.state_dict() and distributed_state_dict parity.
         """
@@ -76,7 +77,7 @@ class TestFullyShardWithDistributedStateDict(FSDPTestContinuous):
         for module in model2:
             fully_shard(module, reshard_after_forward=False)
         fully_shard(model2, reshard_after_forward=False)
-        inp = torch.randn((2, mlp_dim), device=self.device_type)
+        inp = torch.randn((2, mlp_dim), device=torch.device(device).type)
         model2(inp)  # parameters are not resharded after this forward
         # Check that state dict hooks reshard
         osd_2 = model2.state_dict()
@@ -89,7 +90,7 @@ class TestFullyShardWithDistributedStateDict(FSDPTestContinuous):
         Test full_state_dict and cpu_offload works for FSDP2 state_dict.
         """
         orig_model = self._get_base_model()
-        fsdp_model = copy.deepcopy(orig_model)
+        fsdp_model = copy.deepcopy(orig_model).to(torch.device(device).type)
         for module in fsdp_model:
             fully_shard(module)
         fully_shard(fsdp_model)
@@ -123,18 +124,22 @@ class TestFullyShardWithDistributedStateDict(FSDPTestContinuous):
                 ]
             },
             self._test_save_with_fsdp1_and_load_with_fsdp2,
+            device=device,
         )
 
     @skip_if_lt_x_gpu(2)
     @with_temp_dir
-    def _test_save_with_fsdp1_and_load_with_fsdp2(self, state_dict_type: StateDictType):
+    def _test_save_with_fsdp1_and_load_with_fsdp2(
+        self, device, state_dict_type: StateDictType
+    ):
         """
         Test that we can save a model with FSDP1 and load it with FSDP2.
         """
 
+        device_type = torch.device(device).type
         # Save state dict with model wrapped with FSDP1
         fsdp1_model = FSDP(
-            self._get_base_model().to(self.device_type),
+            self._get_base_model().to(device_type),
             use_orig_params=True,
             auto_wrap_policy=always_wrap_policy,
         )
@@ -207,17 +212,18 @@ class TestFullyShardWithDistributedStateDict(FSDPTestContinuous):
             base_model = nn.Sequential(MLP(mlp_dim), MLP(mlp_dim), MLP(mlp_dim))
             return base_model
 
+        device_type = torch.device(device).type
         # init device mesh
         dp_size = 2
         global_mesh = init_device_mesh(
-            self.device_type,
+            device_type,
             (dp_size, self.world_size // dp_size),
             mesh_dim_names=("dp", "tp"),
         )
         dp_mesh, tp_mesh = global_mesh["dp"], global_mesh["tp"]
 
         # Save state dict with original model
-        base_model = _get_base_model().to(self.device_type)
+        base_model = _get_base_model().to(device_type)
         base_optim = torch.optim.AdamW(base_model.parameters(), lr=0.1)
 
         # Save state dict with model wrapped with FSDP1
@@ -341,20 +347,21 @@ class TestFullyShardWithDistributedStateDict(FSDPTestContinuous):
             "2.out_proj": RowwiseParallel(),
         }
 
+        device_type = torch.device(device).type
         # init device mesh
         dp_size = 2
         global_mesh_1d = init_device_mesh(
-            self.device_type, (self.world_size,), mesh_dim_names=("tp",)
+            device_type, (self.world_size,), mesh_dim_names=("tp",)
         )
         global_mesh_2d = init_device_mesh(
-            self.device_type,
+            device_type,
             (dp_size, self.world_size // dp_size),
             mesh_dim_names=("dp", "tp"),
         )
         dp_mesh, tp_mesh = global_mesh_2d["dp"], global_mesh_2d["tp"]
 
         # Save state dict with original model
-        base_model = _get_base_model().to(self.device_type)
+        base_model = _get_base_model().to(device_type)
         base_optim = torch.optim.AdamW(base_model.parameters(), lr=0.1)
 
         # Save state dict with TP model
@@ -454,12 +461,13 @@ class TestFullyShardWithDistributedStateDict(FSDPTestContinuous):
         self.run_subtests(
             {"allow_implicit_replication": [True, False]},
             self._test_save_with_fsdp2_tp_and_load_with_tp,
+            device=device,
         )
 
     @skip_if_lt_x_gpu(4)
     @with_temp_dir
     def _test_save_with_fsdp2_tp_and_load_with_tp(
-        self, allow_implicit_replication: bool
+        self, device, allow_implicit_replication: bool
     ):
         """
         Test that we can save a model with FSDP2 + TP on 2d mesh and load it with TP.
@@ -497,13 +505,14 @@ class TestFullyShardWithDistributedStateDict(FSDPTestContinuous):
             tp_parallelize_plan.pop("0.out_proj")
 
         with cm:
+            device_type = torch.device(device).type
             # init device mesh
             dp_size = 2
             global_mesh_1d = init_device_mesh(
-                self.device_type, (self.world_size,), mesh_dim_names=("tp",)
+                device_type, (self.world_size,), mesh_dim_names=("tp",)
             )
             global_mesh_2d = init_device_mesh(
-                self.device_type,
+                device_type,
                 (dp_size, self.world_size // dp_size),
                 mesh_dim_names=("dp", "tp"),
             )
@@ -511,7 +520,7 @@ class TestFullyShardWithDistributedStateDict(FSDPTestContinuous):
 
             for save_full_state_dict in [True, False]:
                 # Save state dict with original model
-                base_model = _get_base_model(mlp_dim).to(self.device_type)
+                base_model = _get_base_model(mlp_dim).to(device_type)
                 base_optim = torch.optim.AdamW(base_model.parameters(), lr=0.1)
 
                 # Save state dict with FSDP2 + TP model
