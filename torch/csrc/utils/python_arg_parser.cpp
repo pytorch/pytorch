@@ -255,7 +255,7 @@ static py::object maybe_get_registered_torch_dispatch_rule(
   return result;
 }
 
-static bool is_dtensor(PyObject* obj) {
+bool is_dtensor(PyObject* obj) {
 #ifdef USE_DISTRIBUTED
   const py::handle dtensor = get_dtensor_class();
   if ((PyObject*)Py_TYPE(obj) == dtensor.ptr()) {
@@ -1129,7 +1129,8 @@ auto FunctionParameter::_check(
     case ParameterType::GENERATOR:
       return THPGenerator_Check(obj);
     case ParameterType::BOOL:
-      return PyBool_Check(obj);
+      // This will induce a guard
+      return PyBool_Check(obj) || torch::is_symbool(py::handle(obj));
     case ParameterType::STORAGE:
       return isStorage(obj);
     case ParameterType::PYOBJECT:

@@ -659,7 +659,8 @@ jobs:
         'configs': rocm_configs,
         'if': owner_if,
         'needs': '[get-label-type' ~ (', get-docker-tag' if pin_docker_image else '') ~ ', manywheel-build]',
-        'image_suffix': ''}) %}
+        'image_suffix': docker_image_suffix,
+        'image_registry_host': docker_registry_host}) %}
 {%- endif %}
 {%- if rocm_preview_configs %}
   {%- set _ = rocm_test_lanes.append({
@@ -668,7 +669,8 @@ jobs:
         'configs': rocm_preview_configs,
         'if': preview_test_if,
         'needs': '[get-label-type, get-preview-docker-tag, manywheel-build-rocm-preview]',
-        'image_suffix': preview_docker_image_suffix}) %}
+        'image_suffix': preview_docker_image_suffix,
+        'image_registry_host': preview_docker_registry_host}) %}
 {%- endif %}
 {%- for lane in rocm_test_lanes %}
 
@@ -700,9 +702,8 @@ jobs:
       GPU_ARCH_VERSION: ${{ matrix.gpu_arch_version }}
       GPU_ARCH_TYPE: ${{ matrix.gpu_arch_type }}
       DOCKER_IMAGE: ${{ matrix.docker_image }}
-      # ROCm test runners have no ECR pull credentials, so ROCm stays on the
-      # Docker Hub image (excluded from the content-addressed ECR path).
       DOCKER_IMAGE_TAG_PREFIX: ${{ matrix.docker_image_tag_prefix }}!{{ lane['image_suffix'] }}
+      DOCKER_IMAGE_REGISTRY_HOST: "!{{ lane['image_registry_host'] }}"
       DESIRED_PYTHON: ${{ matrix.desired_python }}
       build_name: ${{ matrix.build_name }}
 {%- endfor %}
@@ -976,3 +977,12 @@ jobs:
       R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
 {%- endif %}
 {%- endfor %}
+
+{#- Nightly and RC: refresh the indexes and validate once every wheel is uploaded.
+    The rocm preview lane is not waited on: it never runs on tags, and on nightly
+    only when its image is available, so a skipped run would skip the refresh. -#}
+{%- if branches == "nightly" and build_configs and build_configs[0]['package_type'] != 'libtorch' and "s390x" not in build_environment %}
+  {%- set index_upload_jobs = upload_jobs | rejectattr('name', 'equalto', 'manywheel-rocm-preview-upload') | map(attribute='name') | list %}
+
+  !{{ common.update_index_and_validate(index_upload_jobs, "linux-aarch64" if "aarch64" in build_environment else "linux") }}
+{%- endif %}

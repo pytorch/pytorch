@@ -74,6 +74,18 @@ bool is_nvshmem_available() {
   return is_available == 1;
 }
 
+ShmemOps shmem_ops() {
+  return {
+      static_cast<ShmemSignalOp>(NVSHMEM_SIGNAL_SET),
+      static_cast<ShmemSignalOp>(NVSHMEM_SIGNAL_ADD),
+      static_cast<ShmemCompareOp>(NVSHMEM_CMP_EQ),
+      static_cast<ShmemCompareOp>(NVSHMEM_CMP_NE),
+      static_cast<ShmemCompareOp>(NVSHMEM_CMP_GT),
+      static_cast<ShmemCompareOp>(NVSHMEM_CMP_GE),
+      static_cast<ShmemCompareOp>(NVSHMEM_CMP_LT),
+      static_cast<ShmemCompareOp>(NVSHMEM_CMP_LE)};
+}
+
 // Initializes the device state in CUmodule so that it’s able to perform NVSHMEM
 // operations.
 void nvshmemx_cumodule_init(uintptr_t module) {
@@ -308,7 +320,6 @@ __global__ void allToAllV(void *send_data, void *recv_data, int64_t* out_splits_
   auto output_splits = out_splits_offsets;
   auto source_offsets = out_splits_offsets + npes;
   int bid = blockIdx.x;
-  int tid = threadIdx.x;
   int blocks_per_peer = max(gridDim.x / npes, 1);
 
   // Calculate the output offsets
@@ -321,14 +332,16 @@ __global__ void allToAllV(void *send_data, void *recv_data, int64_t* out_splits_
   for (int i = bid / blocks_per_peer; i < npes; i += gridDim.x / blocks_per_peer) {
     int peer = (mype + i) % npes;
     auto peer_global = nvshmem_team_translate_pe(team, peer, NVSHMEM_TEAM_WORLD);
-    // Total amount from `peer`
-    auto peer_size = output_splits[peer] * stride;
-    // Amount to get from `peer` in this block
-    auto block_size = peer_size / blocks_per_peer;
-    // Being lazy here, we should handle the residual if the division is not exact
-    CUDA_KERNEL_ASSERT(block_size * blocks_per_peer == peer_size);
-    // This block's offset in the data from `peer`
-    auto block_offset = block_size * (bid % blocks_per_peer);
+    // Partition whole rows, giving one extra row to the first remainder blocks.
+    auto rows_per_block = output_splits[peer] / blocks_per_peer;
+    auto remainder = output_splits[peer] % blocks_per_peer;
+    int64_t peer_block = bid % blocks_per_peer;
+    auto start_row = rows_per_block * peer_block + min(peer_block, remainder);
+    auto block_size = (rows_per_block + (peer_block < remainder)) * stride;
+    if (block_size == 0) {
+      continue;
+    }
+    auto block_offset = start_row * stride;
     auto source_offset = source_offsets[peer] * stride + block_offset;
     auto write_offset = peer_offsets[peer] * stride + block_offset;
     nvshmemx_getmem_nbi_block(
@@ -337,13 +350,24 @@ __global__ void allToAllV(void *send_data, void *recv_data, int64_t* out_splits_
       block_size,
       peer_global);
   }
-  // Write out the output offsets (to the scratchpad line)
-  if (bid == 0 && tid < npes) {
-    source_offsets[tid] = peer_offsets[tid];
-  }
   // Make sure getmem_nbi calls finish
   nvshmem_quiet();
 #endif
+}
+
+// Keep source offsets intact until every block of allToAllV has finished.
+__global__ void writeOutputOffsets(int64_t* out_splits_offsets, int world_size) {
+  auto output_splits = out_splits_offsets;
+  auto output_offsets = out_splits_offsets + world_size;
+  int tid = threadIdx.x;
+
+  __shared__ int64_t peer_offsets[THREADS_PER_BLOCK];
+  prefixSum(peer_offsets, output_splits, world_size);
+  __syncthreads();
+
+  if (tid < world_size) {
+    output_offsets[tid] = peer_offsets[tid];
+  }
 }
 
 static int get_a2a_nblocks(size_t size, int world_size, bool intra_node) {
@@ -432,6 +456,10 @@ void all_to_all_vdev(
       args1,
       0,
       stream);
+
+  writeOutputOffsets<<<dim3(1), dim3(THREADS_PER_BLOCK), 0, stream>>>(
+      out_splits_offsets_ptr, world_size);
+  C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
 
 // Start of `all_to_all_vdev_2d`

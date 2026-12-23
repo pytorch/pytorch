@@ -31,6 +31,7 @@
 
 #include <climits>
 #include <iostream>
+#include <limits>
 
 namespace c10 {
 
@@ -485,6 +486,11 @@ using c10::operator+=;
 using c10::operator-=;
 using c10::operator*=;
 using c10::operator/=;
+
+namespace detail {
+using c10::detail::fp8e4m3fn_from_fp32_value;
+using c10::detail::fp8e4m3fn_to_fp32_value;
+} // namespace detail
 HIDDEN_NAMESPACE_END(torch, headeronly)
 
 namespace std {
@@ -499,7 +505,7 @@ class numeric_limits<c10::Float8_e4m3fn> {
   static constexpr bool has_infinity = false;
   static constexpr bool has_quiet_NaN = true;
   static constexpr bool has_signaling_NaN = false;
-  static constexpr auto has_denorm = true;
+  static constexpr auto has_denorm = std::denorm_present;
   static constexpr auto has_denorm_loss = true;
   static constexpr auto round_style = numeric_limits<float>::round_style;
   static constexpr bool is_iec559 = false;

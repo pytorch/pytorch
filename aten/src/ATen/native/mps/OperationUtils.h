@@ -57,6 +57,7 @@ struct MPSScalar {
     c10::complex<at::Half> ch;
     at::BFloat16 bf16;
     c10::Float8_e4m3fn f8;
+    c10::Float8_e8m0fnu f8e8m0;
   } value{};
 };
 
@@ -70,8 +71,10 @@ MPSDataType getMPSScalarType(ScalarType scalar_type);
 static inline MPSDataType getMPSScalarType(const TensorBase& t) {
   return getMPSScalarType(t.scalar_type());
 }
+// Value of a Scalar argument such as alpha; raises if it does not fit `type`, like CPU
 MPSScalar getMPSScalar(const Scalar& scalar, ScalarType type);
-// Value of a 0-dim CPU tensor as passed to a kernel, with 64-bit floats narrowed to 32-bit ones
+// Value of a 0-dim CPU tensor operand, with 64-bit floats narrowed to 32-bit ones unchecked (out of range values
+// round to inf or the largest float), like CPU casting an operand to the common dtype
 MPSScalar getMPSScalar(const TensorBase& cpu_scalar);
 std::string getMPSTypeString(ScalarType scalar_type, bool short_name = false);
 static inline std::string getMPSTypeString(const TensorBase& t, bool short_name = false) {
@@ -177,7 +180,9 @@ MPSGraphTensor* mpsGraphScalarPlaceHolder(MPSGraph* mpsGraph, const Scalar& scal
 
 std::string get_mem_format_string(c10::MemoryFormat memory_format);
 
-using MPSCacheKey = uint64_t;
+// Keyed on the full descriptor string, not a hash of it: two distinct ops can no
+// longer land on the same slot and silently get each other's cached graph/kernel.
+using MPSCacheKey = std::string;
 
 struct MPSCachedKernel {
   MPSCachedKernel(NSObject* object) : _object([object retain]) {}
@@ -283,16 +288,13 @@ struct MPSKernelCache {
 
   MPSCachedKernel* CreateCachedKernel(const std::string& key, CreateCachedKernelBlock createCacheBlock) {
     __block MPSCachedKernel* cachedKernel = nil;
-    MPSCacheKey hash = std::hash<std::string>{}(key);
     dispatch_sync_with_rethrow(serialQueue_, ^() {
-      auto it = cache_.find(hash);
+      auto it = cache_.find(key);
       if (it != cache_.end()) {
-        auto& entry = it->second;
-        TORCH_INTERNAL_ASSERT_DEBUG_ONLY(key == entry.key_, "Key collision in the MPS cached kernel!\n");
-        cachedKernel = entry.cachedKernel_;
+        cachedKernel = it->second.cachedKernel_;
       } else {
         cachedKernel = createCacheBlock();
-        cache_.try_emplace(hash, key, cachedKernel);
+        cache_.try_emplace(key, key, cachedKernel);
       }
     });
     return cachedKernel;
@@ -305,13 +307,10 @@ struct MPSKernelCache {
   MPSCachedKernel* LookUp(const std::string& key) const {
     __block MPSCachedKernel* cachedKernel = nil;
 
-    MPSCacheKey hash = std::hash<std::string>{}(key);
     dispatch_sync_with_rethrow(serialQueue_, ^() {
-      auto it = cache_.find(hash);
+      auto it = cache_.find(key);
       if (it != cache_.end()) {
-        auto& entry = it->second;
-        TORCH_INTERNAL_ASSERT_DEBUG_ONLY(key == entry.key_, "Key collision in the MPS cached kernel!\n");
-        cachedKernel = entry.cachedKernel_;
+        cachedKernel = it->second.cachedKernel_;
       }
     });
     return cachedKernel;
@@ -380,18 +379,14 @@ struct MPSGraphCache {
   MPSCachedGraph* CreateCachedGraph(const std::string& key, CreateCachedGraphBlock createCacheBlock) {
     __block MPSCachedGraph* cachedGraph = nil;
 
-    MPSCacheKey hash = std::hash<std::string>{}(key);
-
     dispatch_sync_with_rethrow(serialQueue_, ^() {
       // verify the cached entry doesn't already exist
-      auto it = cache_.find(hash);
+      auto it = cache_.find(key);
       if (it != cache_.end()) {
-        auto& entry = it->second;
-        TORCH_INTERNAL_ASSERT_DEBUG_ONLY(key == entry.key_, "Key collision in the MPS cached graph!\n");
-        cachedGraph = entry.cachedGraph_;
+        cachedGraph = it->second.cachedGraph_;
       } else {
         cachedGraph = createCacheBlock();
-        auto inserted = cache_.try_emplace(hash, key, cachedGraph).first;
+        auto inserted = cache_.try_emplace(key, key, cachedGraph).first;
         profileCachedGraph(inserted->second);
       }
     });
@@ -406,13 +401,10 @@ struct MPSGraphCache {
   MPSCachedGraph* LookUp(const std::string& key) const {
     __block MPSCachedGraph* cachedGraph = nullptr;
 
-    MPSCacheKey hash = std::hash<std::string>{}(key);
-
     dispatch_sync_with_rethrow(serialQueue_, ^() {
-      auto it = cache_.find(hash);
+      auto it = cache_.find(key);
       if (it != cache_.end()) {
         auto& entry = it->second;
-        TORCH_INTERNAL_ASSERT_DEBUG_ONLY(key == entry.key_, "Key collision in the MPS cached graph!\n");
         cachedGraph = entry.cachedGraph_;
         profileCachedGraph(entry);
       }
@@ -626,6 +618,21 @@ static inline void mtl_dispatch1DJob(id<MTLComputeCommandEncoder> encoder,
   auto size = MTLSizeMake(length, 1, 1);
   auto threadGroupSize = MTLSizeMake(std::clamp(length, 1UL, maxThreadsPerGroup), 1, 1);
   [encoder dispatchThreads:size threadsPerThreadgroup:threadGroupSize];
+}
+
+// thread_position_in_grid is 32-bit, so a 1D job over more threads takes several dispatches of at most max_chunk
+// threads. set_offset gets each chunk's first thread index before the chunk is dispatched, to pass it to the kernel
+// (which adds it to its thread index) or to rebind the buffers there
+template <typename SetOffsetFn>
+static inline void mtl_dispatch1DJobChunked(id<MTLComputeCommandEncoder> encoder,
+                                            id<MTLComputePipelineState> cplState,
+                                            int64_t length,
+                                            SetOffsetFn set_offset,
+                                            int64_t max_chunk = std::numeric_limits<uint32_t>::max()) {
+  for (int64_t offset = 0; offset < length; offset += max_chunk) {
+    set_offset(offset);
+    mtl_dispatch1DJob(encoder, cplState, std::min(max_chunk, length - offset));
+  }
 }
 
 // Dispatch a 2D grid (x = inner, y = outer). The kernel receives `uint2

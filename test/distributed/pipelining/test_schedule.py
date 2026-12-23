@@ -28,6 +28,7 @@ from torch.distributed.pipelining._p2p import (
     _directed_edge_split_rounds,
     _physical_edge_matchings,
     _PP_EDGE_GROUP_CACHE,
+    _PP_EDGE_GROUPS,
     _preconnect_shared_p2p_edges,
     _stage_rank_assignment,
 )
@@ -447,44 +448,6 @@ class P2PInitializationTest(TestCase):
             self.assertEqual(set(groups), {(0, 1), (1, 0)})
             self.assertNotIn(parent, _PP_EDGE_GROUP_CACHE)
         finally:
-            torch.distributed.destroy_process_group()
-
-    def test_edge_groups_delegate_split_policy_to_torchcomms(self):
-        store = FakeStore()
-        torch.distributed.init_process_group(
-            backend="fake", rank=0, world_size=2, store=store
-        )
-        parent = torch.distributed.distributed_c10d._get_default_group()
-        try:
-            with (
-                patch.object(torch.distributed, "get_backend", return_value="gloo"),
-                patch.object(
-                    torch.distributed,
-                    "get_backend_config",
-                    return_value="gloo",
-                ),
-                patch.object(
-                    torch.distributed.distributed_c10d,
-                    "_use_torchcomms_enabled",
-                    return_value=True,
-                ),
-                patch.object(
-                    torch.distributed.ProcessGroup,
-                    "_get_backend",
-                    side_effect=AssertionError("native backend must not be read"),
-                ),
-                patch.object(
-                    torch.distributed, "split_group", return_value=parent
-                ) as split_group,
-            ):
-                _build_p2p_edge_groups(parent, {0: 0, 1: 1}, torch.device("cpu"))
-
-            self.assertEqual(split_group.call_count, 2)
-            for call in split_group.call_args_list:
-                self.assertIsNone(call.kwargs["backend"])
-                self.assertIsNone(call.kwargs["timeout"])
-        finally:
-            _PP_EDGE_GROUP_CACHE.pop(parent, None)
             torch.distributed.destroy_process_group()
 
 
@@ -4061,8 +4024,7 @@ instantiate_parametrized_tests(TestScheduleLowering)
 
 
 class TestBatchP2P(TestCase):
-    """Tests that _batch_p2p dispatches homogeneous ops individually to avoid
-    head-of-line blocking, while still batching mixed ops for deadlock avoidance."""
+    """Dispatch on shared process groups and directed pipeline edges."""
 
     hw_classification = HardwareClassification.GENERIC
 
@@ -4122,6 +4084,30 @@ class TestBatchP2P(TestCase):
                 p.tensor, group=p.group, tag=p.tag, group_src=p.group_peer
             )
 
+    @parametrize("num_ops", [1, 2])
+    @parametrize("op_name", ["isend", "irecv"])
+    @patch("torch.distributed.pipelining.schedules.dist.batch_isend_irecv")
+    @patch("torch.distributed.pipelining.schedules.dist.irecv")
+    @patch("torch.distributed.pipelining.schedules.dist.isend")
+    def test_same_peer_homogeneous_ops(
+        self, mock_isend, mock_irecv, mock_batch, op_name, num_ops
+    ):
+        op = mock_isend if op_name == "isend" else mock_irecv
+        group = MagicMock()
+        ops = [self._make_p2p_op(op, group_peer=1, group=group) for _ in range(num_ops)]
+
+        _batch_p2p(ops)
+        mock_batch.assert_not_called()
+        self.assertEqual(op.call_count, num_ops)
+
+        op.reset_mock()
+        _PP_EDGE_GROUPS.add(group)
+        self.addCleanup(_PP_EDGE_GROUPS.discard, group)
+        mock_batch.return_value = [MagicMock()]
+        self.assertEqual(_batch_p2p(ops), mock_batch.return_value)
+        mock_batch.assert_called_once_with(ops)
+        op.assert_not_called()
+
     @patch("torch.distributed.pipelining.schedules.dist.batch_isend_irecv")
     @patch("torch.distributed.pipelining.schedules.dist.irecv")
     @patch("torch.distributed.pipelining.schedules.dist.isend")
@@ -4167,6 +4153,9 @@ class TestBatchP2P(TestCase):
         mock_isend.assert_not_called()
         mock_irecv.assert_not_called()
         self.assertEqual(len(result), 4)
+
+
+instantiate_parametrized_tests(TestBatchP2P)
 
 
 if __name__ == "__main__":

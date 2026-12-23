@@ -7,6 +7,8 @@ import inspect
 import operator
 from typing import Any, TYPE_CHECKING
 
+from torch._guards import ReconstructionStatus
+
 from .. import config
 from ..utils import is_function_or_wrapper
 from .base import SourceLocation, VariableTracker, VariableTrackerMeta
@@ -16,6 +18,7 @@ if TYPE_CHECKING:
     from collections.abc import Callable
     from typing import Self
 
+    from ..codegen import PyCodegen
     from ..symbolic_convert import InstructionTranslatorBase
     from .tensor import SymNodeVariable
 
@@ -189,6 +192,17 @@ class LazyVariableTracker(VariableTracker, metaclass=VariableTrackerMeta):
             if self._cache.vt is None:
                 raise AssertionError("LazyCache.realize() did not set vt")
         return self._cache.vt
+
+    def can_reconstruct(
+        self, codegen: PyCodegen, *, visiting: set[int]
+    ) -> ReconstructionStatus:
+        value = self._cache.vt
+        if (
+            type(self) in (LazyVariableTracker, LazyConstantVariable)
+            and value is not None
+        ):
+            return codegen.can_reconstruct(value, allow_cache=False, visiting=visiting)
+        return ReconstructionStatus.UNKNOWN
 
     def lazy_isinstance(self, cls: type) -> bool:
         """Check isinstance after realizing, used by ImplicitRealizingVariableTrackerMeta"""
