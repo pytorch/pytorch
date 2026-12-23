@@ -160,6 +160,19 @@ void XpuptiActivityProfilerSession::enumDeviceUUIDs() {
 }
 
 std::string XpuptiActivityProfilerSession::getDeviceProperties() {
+  // Only device records name a device, so a session that traces none, as with
+  // an empty XPU activity filter, describes no devices.
+  constexpr ActivityType kDeviceRecordTypes[]{
+      ActivityType::CONCURRENT_KERNEL,
+      ActivityType::GPU_MEMCPY,
+      ActivityType::GPU_MEMSET,
+      ActivityType::XPU_SCOPE_PROFILER,
+  };
+  if (std::ranges::none_of(kDeviceRecordTypes, [this](ActivityType type) {
+        return tracedTypes_.contains(type);
+      })) {
+    return {};
+  }
   return getXpuDeviceProperties(torchDeviceUuids_);
 }
 

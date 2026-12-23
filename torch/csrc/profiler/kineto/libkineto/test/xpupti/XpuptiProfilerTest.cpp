@@ -369,6 +369,20 @@ TEST(XpuptiProfilerTest, PeerToPeerMemcpy) {
   EXPECT_NE(*fromDevice, *toDevice);
 }
 
+TEST(XpuptiProfilerTest, DevicePropertiesOnlyWithDeviceRecords) {
+  KN::XPUActivityProfiler profiler;
+  auto pHostOnly =
+      profiler.configure({KN::ActivityType::XPU_RUNTIME}, KN::Config{});
+  ASSERT_NE(pHostOnly, nullptr);
+  EXPECT_EQ(pHostOnly->getDeviceProperties(), "");
+  pHostOnly.reset();
+
+  auto pKernels =
+      profiler.configure({KN::ActivityType::CONCURRENT_KERNEL}, KN::Config{});
+  ASSERT_NE(pKernels, nullptr);
+  EXPECT_EQ(pKernels->getDeviceProperties(), KN::getXpuDeviceProperties({}));
+}
+
 TEST(XpuptiProfilerTest, DeviceTracingDisabledReturnsNoSession) {
   KN::XPUActivityProfiler profiler;
   KN::Config cfg;
