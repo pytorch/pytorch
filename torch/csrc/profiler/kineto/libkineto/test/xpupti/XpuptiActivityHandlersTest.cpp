@@ -16,8 +16,11 @@
 
 #include <gtest/gtest.h>
 
+#include <algorithm>
 #include <cstddef>
 #include <optional>
+#include <utility>
+#include <vector>
 
 namespace KN = KINETO_NAMESPACE;
 using namespace libkineto;
@@ -656,8 +659,46 @@ TEST_F(XpuptiActivityHandlersTest, MemcpyAndMemsetRecordsAreFlowDestinations) {
   EXPECT_FALSE(memset_activity.flowStart());
 }
 
+namespace {
+
+// Never constructed: only exposes the device UUIDs sessions map records to.
+struct SessionDeviceUUIDs : KN::XpuptiActivityProfilerSession {
+  using KN::XpuptiActivityProfilerSession::deviceUUIDs_;
+};
+
+// Sets the device UUIDs that sessions map records to, and restores the
+// previous ones on destruction.
+class ScopedDeviceUUIDs {
+ public:
+  explicit ScopedDeviceUUIDs(std::vector<KN::DeviceUUIDsT> uuids)
+      : saved_(
+            std::exchange(SessionDeviceUUIDs::deviceUUIDs_, std::move(uuids))) {
+  }
+  ~ScopedDeviceUUIDs() {
+    SessionDeviceUUIDs::deviceUUIDs_ = std::move(saved_);
+  }
+
+ private:
+  std::vector<KN::DeviceUUIDsT> saved_;
+};
+
+template <typename Record>
+void setExecutingDevice(Record& record, const KN::DeviceUUIDsT& uuid) {
+  if constexpr (KN::kHasPeerCopyV3Record) {
+    std::ranges::copy(uuid, record._device_uuid);
+  }
+}
+
+} // namespace
+
 TEST_F(XpuptiActivityHandlersTest, PeerToPeerMemcpyIsGpuMemcpy) {
   constexpr uint32_t kCorrelationId = 53;
+  // A pull: device 2 copies from device 1, so the copy runs on its
+  // destination.
+  const KN::DeviceUUIDsT uuid0{0x10};
+  const KN::DeviceUUIDsT uuid1{0x11};
+  const KN::DeviceUUIDsT uuid2{0x12};
+  const ScopedDeviceUUIDs devices({uuid0, uuid1, uuid2});
 
   KN::pti_view_record_memcpy_p2p_t p2p_record{};
   p2p_record._view_kind._view_kind = PTI_VIEW_DEVICE_GPU_MEM_COPY_P2P;
@@ -672,6 +713,9 @@ TEST_F(XpuptiActivityHandlersTest, PeerToPeerMemcpyIsGpuMemcpy) {
   p2p_record._memcpy_type = PTI_VIEW_MEMCPY_TYPE_D2D;
   p2p_record._mem_src = PTI_VIEW_MEMORY_TYPE_DEVICE;
   p2p_record._mem_dst = PTI_VIEW_MEMORY_TYPE_DEVICE;
+  std::ranges::copy(uuid1, p2p_record._src_uuid);
+  std::ranges::copy(uuid2, p2p_record._dst_uuid);
+  setExecutingDevice(p2p_record, uuid2);
 
   mockApi_.records.push_back(&p2p_record._view_kind);
 
@@ -687,19 +731,21 @@ TEST_F(XpuptiActivityHandlersTest, PeerToPeerMemcpyIsGpuMemcpy) {
   EXPECT_EQ(
       activity.getMetadataValue(XpuMetadataFields::kBytes),
       std::optional<uint64_t>{4096});
-  EXPECT_TRUE(
-      activity.getMetadataValue(XpuMetadataFields::kFromDevice).has_value());
-  EXPECT_TRUE(
-      activity.getMetadataValue(XpuMetadataFields::kToDevice).has_value());
+  EXPECT_EQ(
+      activity.getMetadataValue(XpuMetadataFields::kFromDevice),
+      std::optional<int64_t>{1});
+  EXPECT_EQ(
+      activity.getMetadataValue(XpuMetadataFields::kToDevice),
+      std::optional<int64_t>{2});
   // inDevice, from the v3 record, only where the PTI in use reports it.
+  // Without it, the copy stays on its source device.
   const auto inDevice = activity.getMetadataValue(XpuMetadataFields::kInDevice);
-  if (KN::reportsCopyExecutingDevice()) {
-    EXPECT_EQ(inDevice, std::optional<int64_t>{activity.deviceId()});
+  if (KN::XpuptiActivityProfilerSession::reportsCopyExecutingDevice()) {
+    EXPECT_EQ(inDevice, std::optional<int64_t>{2});
+    EXPECT_EQ(activity.deviceId(), 2);
   } else {
     EXPECT_FALSE(inDevice.has_value());
-    EXPECT_EQ(
-        activity.getMetadataValue(XpuMetadataFields::kFromDevice),
-        std::optional<int64_t>{activity.deviceId()});
+    EXPECT_EQ(activity.deviceId(), 1);
   }
 }
 

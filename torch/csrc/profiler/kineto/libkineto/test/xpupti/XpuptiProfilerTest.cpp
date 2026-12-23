@@ -374,7 +374,7 @@ void expectPeerToPeerMemcpy(bool pull) {
   ASSERT_TRUE(fromDevice.has_value());
   ASSERT_TRUE(toDevice.has_value());
   EXPECT_NE(*fromDevice, *toDevice);
-  if (KN::reportsCopyExecutingDevice()) {
+  if (KN::XpuptiActivityProfilerSession::reportsCopyExecutingDevice()) {
     EXPECT_EQ(inDevice, pull ? toDevice : fromDevice);
     EXPECT_EQ(std::optional<int64_t>{activity.deviceId()}, inDevice);
   } else {

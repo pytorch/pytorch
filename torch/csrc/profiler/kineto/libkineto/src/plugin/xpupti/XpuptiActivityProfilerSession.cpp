@@ -170,7 +170,7 @@ void XpuptiActivityProfilerSession::enumDeviceUUIDs() {
   }
 }
 
-bool reportsCopyExecutingDevice() {
+bool XpuptiActivityProfilerSession::reportsCopyExecutingDevice() {
   if constexpr (kHasPeerCopyV3Record) {
     static const bool reports = [] {
       const pti_version version = ptiVersion();

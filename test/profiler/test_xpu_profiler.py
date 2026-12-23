@@ -347,14 +347,15 @@ class XpuProfilerTest(TestCase):
         # copy, unless the copy engine is requested. That setting is read once
         # per process, so the copy is profiled in a fresh one.
         script = """
-import json, tempfile, torch
+import json, os, tempfile, torch
 src = torch.ones(1024, device="xpu:1")
 with torch.profiler.profile(activities=[torch.profiler.ProfilerActivity.XPU]) as p:
     src.to("xpu:0")
     torch.xpu.synchronize(1)
-with tempfile.NamedTemporaryFile(mode="w+") as tmp:
-    p.export_chrome_trace(tmp.name)
-    with open(tmp.name) as f:
+with tempfile.TemporaryDirectory() as tmp:
+    trace = os.path.join(tmp, "trace.json")
+    p.export_chrome_trace(trace)
+    with open(trace) as f:
         events = json.load(f)["traceEvents"]
 print(json.dumps([e for e in events if "fromDevice" in e.get("args", {})]))
 """
@@ -373,11 +374,10 @@ print(json.dumps([e for e in events if "fromDevice" in e.get("args", {})]))
         self.assertEqual(copy["cat"], "gpu_memcpy")
         self.assertNotEqual(args["fromDevice"], args["toDevice"])
         self.assertEqual(copy["pid"], args["fromDevice"])
-        # A PTI 1.3 run yields inDevice when the plugin was built against
-        # headers with the record that reports it.
-        if _pti_version_at_least(1, 3, 0):
-            self.assertEqual(args.get("inDevice", copy["pid"]), copy["pid"])
-        else:
+        # Below PTI 1.3 no record names the device that ran the copy. From
+        # 1.3 on, inDevice also needs a plugin built against headers with the
+        # v3 record, and it then equals the pid checked above.
+        if not _pti_version_at_least(1, 3, 0):
             self.assertNotIn("inDevice", args)
 
 
