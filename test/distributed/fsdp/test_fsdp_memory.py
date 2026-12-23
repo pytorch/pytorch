@@ -116,12 +116,6 @@ class TestFSDPMemory(FSDPTest):
             raise unittest.SkipTest(
                 "Memory will be different for CUDA and HPU, skipping"
             )
-        accelerator = torch.accelerator.current_accelerator()
-        if torch.device(cls.device_type) != accelerator:
-            raise unittest.SkipTest(
-                f"FSDP workers use the current accelerator ({accelerator}), "
-                f"but this test targets {cls.device_type}"
-            )
         super().setUpClass()
 
     @property
@@ -252,6 +246,8 @@ class TestFSDPMemory(FSDPTest):
         )
 
 
-instantiate_device_type_tests(TestFSDPMemory, globals(), allow_xpu=True)
+instantiate_device_type_tests(
+    TestFSDPMemory, globals(), except_for=("cpu",), allow_xpu=True
+)
 if __name__ == "__main__":
     run_tests()
