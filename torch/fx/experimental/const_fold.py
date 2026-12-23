@@ -244,8 +244,9 @@ def split_const_subgraphs(
                 # pyrefly: ignore [not-callable]
                 and (submodule := module.get_submodule(node.target))
                 and isinstance(submodule, torch.fx.GraphModule)
+                and _subgraph_has_impure_ops(submodule)
             ):
-                return _subgraph_has_impure_ops(submodule)
+                return True
         return False
 
     def _subgraph_has_skipped_node(
