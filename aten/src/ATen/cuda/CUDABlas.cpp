@@ -2482,6 +2482,9 @@ static void int8_gemm_rocblas(
   CUDABLAS_NONNEGINT_CHECK(int8_gemm, m);
   CUDABLAS_NONNEGINT_CHECK(int8_gemm, n);
   CUDABLAS_NONNEGINT_CHECK(int8_gemm, k);
+  detail::cublasAdjustLdLevel3(
+      transpose_mat1 ? 't' : 'n', transpose_mat2 ? 't' : 'n', m, n, k,
+      &mat1_ld, &mat2_ld, &result_ld);
   CUDABLAS_POSINT_CHECK(int8_gemm, mat1_ld);
   CUDABLAS_POSINT_CHECK(int8_gemm, mat2_ld);
   CUDABLAS_POSINT_CHECK(int8_gemm, result_ld);
@@ -2523,8 +2526,7 @@ void int8_gemm(
     int64_t result_ld) {
 
 #ifdef USE_ROCM
-  if (!at::detail::getCUDAHooks().isGPUArch(
-          at::detail::getCUDAHooks().getHipblasltSupportedArchs())) {
+  if (at::globalContext().blasPreferredBackend() == BlasBackend::Cublas) {
     int8_gemm_rocblas(
         transpose_mat1, transpose_mat2, m, n, k,
         mat1_ptr, mat1_ld, mat2_ptr, mat2_ld, result_ptr, result_ld);
