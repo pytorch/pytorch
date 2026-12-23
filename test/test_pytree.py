@@ -20,6 +20,7 @@ from typing import Any, NamedTuple
 
 import torch
 import torch.utils._pytree as python_pytree
+from torch._dynamo.testing import CompileCounter
 from torch.fx.immutable_collections import immutable_dict, immutable_list
 from torch.return_types import all_return_types
 from torch.testing._internal.common_utils import (
@@ -1925,6 +1926,20 @@ parametrize_matching_dict_type = parametrize(
 @unittest.skipIf(not torch._has_frozendict, "requires builtins.frozendict")
 @instantiate_parametrized_tests
 class TestFrozenDictPytree(TestCase):
+    @parametrize_pytree_module
+    def test_compiled_roundtrip(self, pytree):
+        def fn(tree):
+            leaves, spec = pytree.tree_flatten(tree)
+            return pytree.tree_unflatten([x + 1 for x in leaves], spec)
+
+        counter = CompileCounter()
+        compiled = torch.compile(fn, backend=counter, fullgraph=True)
+        for x in (torch.ones(1), torch.zeros(1)):
+            result = compiled(builtins.frozendict(b=x, a=x + 1))
+            self.assertIs(type(result), builtins.frozendict)
+            self.assertEqual(list(result.items()), [("b", x + 1), ("a", x + 2)])
+        self.assertEqual(counter.frame_count, 1)
+
     @parametrize_pytree_module
     @parametrize("items", [[], [("b", [1, 2]), (3, (None, 4))]])
     def test_roundtrip(self, pytree, items):

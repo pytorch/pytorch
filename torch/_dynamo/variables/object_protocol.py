@@ -2314,6 +2314,11 @@ def generic_richcompare_bool(
         v, w = v.realize(), w.realize()
         if v is not w and (v.is_tensor() or w.is_tensor()):
             variables.FrozenDictVariable.unsupported("frozendict tensor comparison")
+        # A reflected __eq__ can itself return a tensor.
+        if isinstance(v, variables.UserDefinedVariable) or isinstance(
+            w, variables.UserDefinedVariable
+        ):
+            variables.FrozenDictVariable.unsupported("user-defined value comparison")
     identity = vt_identity_compare(v, w)
     if identity is not None and identity.as_python_constant():
         return ConstantVariable.create(op == "__eq__")

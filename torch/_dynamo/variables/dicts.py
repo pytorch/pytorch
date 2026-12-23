@@ -1112,6 +1112,14 @@ class ConstDictVariable(VariableTracker):  # noqa: RVT001
                 )
             )
         check_positional(tx, "update", len(args), 0, 1)
+        if args and isinstance(args[0], (DictItemsVariable, MappingProxyVariable)):
+            # These expose the same immutable entries. Keep the destination key
+            # identity checks shared with a direct update from the frozen mapping.
+            owner = args[0].dv_dict
+            while isinstance(owner, MappingProxyVariable):
+                owner = owner.dv_dict
+            if isinstance(owner, FrozenDictVariable):
+                args = [owner]
         if args and isinstance(args[0], FrozenDictVariable):
             FrozenDictVariable.unsupported("dict.update")
         if args or kwargs:
@@ -1730,6 +1738,10 @@ class FrozenDictVariable(VariableTracker):
     if torch._has_frozendict:
         _cpython_type = torch._frozendict
 
+    keys_iterator_cls = DictKeysIterator
+    values_iterator_cls = DictValuesIterator
+    items_iterator_cls = DictItemsIterator
+
     def __init__(
         self,
         tx: "InstructionTranslatorBase",
@@ -1971,9 +1983,9 @@ class FrozenDictVariable(VariableTracker):
         "__getitem__": Method.from_slot(mp_subscript_impl),
         "copy": Method(lambda self, *_: self),
         "get": Method(get),
-        "keys": Method(lambda self, *_: self.unsupported("keys")),
-        "values": Method(lambda self, *_: self.unsupported("values")),
-        "items": Method(lambda self, *_: self.unsupported("items")),
+        "keys": Method(lambda self, *_: DictKeysVariable.create(self)),
+        "values": Method(lambda self, *_: DictValuesVariable.create(self)),
+        "items": Method(lambda self, *_: DictItemsVariable.create(self)),
         "__reversed__": Method(lambda self, *_: self.unsupported("__reversed__")),
     }
 
@@ -2164,18 +2176,22 @@ class BaseDictViewVariable(VariableTracker):
 
     kv: str | None = None
 
-    def __init__(self, dv_dict: ConstDictVariable, **kwargs: Any) -> None:
+    def __init__(
+        self, dv_dict: ConstDictVariable | FrozenDictVariable, **kwargs: Any
+    ) -> None:
         super().__init__(**kwargs)
         if self.kv not in ("keys", "values", "items"):
             raise AssertionError(
                 f"Expected kv to be 'keys', 'values', or 'items', got {self.kv!r}"
             )
-        if not isinstance(dv_dict, ConstDictVariable):
-            raise AssertionError(f"Expected ConstDictVariable, got {type(dv_dict)}")
+        if not isinstance(dv_dict, (ConstDictVariable, FrozenDictVariable)):
+            raise AssertionError(f"Expected dictionary, got {type(dv_dict)}")
         self.dv_dict = dv_dict
 
     @classmethod
-    def create(cls, dv_dict: ConstDictVariable) -> "BaseDictViewVariable":
+    def create(
+        cls, dv_dict: ConstDictVariable | FrozenDictVariable
+    ) -> "BaseDictViewVariable":
         return cls(dv_dict)
 
     @property
@@ -2230,7 +2246,11 @@ class BaseDictViewVariable(VariableTracker):
         raise NotImplementedError
 
     def tp_iter_impl(self, tx: "InstructionTranslatorBase") -> VariableTracker:
-        if self.dv_dict.source and not is_constant_source(self.dv_dict.source):
+        if (
+            isinstance(self.dv_dict, ConstDictVariable)
+            and self.dv_dict.source
+            and not is_constant_source(self.dv_dict.source)
+        ):
             tx.output.guard_on_key_order.add(self.dv_dict.source)
         return self.view_iterator_cls().create(self.dv_dict.items)
 
@@ -2242,6 +2262,8 @@ class BaseDictViewVariable(VariableTracker):
     ) -> VariableTracker:
         # dict_keys/values/items __reversed__: reverse insertion order.
         # Not a C-level slot, so it lives in tp_methods rather than call_method.
+        if isinstance(self.dv_dict, FrozenDictVariable):
+            FrozenDictVariable.unsupported("reversed frozendict view")
         if self.dv_dict.source and not is_constant_source(self.dv_dict.source):
             tx.output.guard_on_key_order.add(self.dv_dict.source)
         return variables.ListIteratorVariable(
@@ -2403,6 +2425,8 @@ class DictKeysVariable(DictViewSetSlots, BaseDictViewVariable):
         # so a dict subclass's __contains__ never runs -- call the base slot
         # rather than dispatching on dv_dict's type.
         # ref: https://github.com/python/cpython/blob/v3.13.0/Objects/dictobject.c#L5998-L6005
+        if isinstance(self.dv_dict, FrozenDictVariable):
+            return self.dv_dict.sq_contains_impl(tx, item)
         return ConstDictVariable.sq_contains_impl(self.dv_dict, tx, item)
 
     tp_methods = {
@@ -2476,6 +2500,11 @@ class DictItemsVariable(DictViewSetSlots, BaseDictViewVariable):
         if not isinstance(item, variables.TupleVariable) or len(item.items) != 2:
             return ConstantVariable.create(False)
         key, val = item.items
+        if isinstance(self.dv_dict, FrozenDictVariable):
+            stored = self.dv_dict._lookup(key)
+            if stored is None:
+                return ConstantVariable.create(False)
+            return generic_richcompare_bool(tx, stored, val, "__eq__")
         key_ht = self.dv_dict._lookup_key(
             tx,
             key,
