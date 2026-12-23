@@ -105,7 +105,7 @@ jobs:
 
       # [see note: pytorch repo ref]
       - name: Checkout PyTorch
-        uses: pytorch/pytorch/.github/actions/checkout-pytorch@main
+        uses: pytorch/test-infra/.github/actions/checkout-pytorch@main
         with:
           no-sudo: true
 
@@ -131,7 +131,6 @@ jobs:
         id: filter
         uses: ./.github/actions/filter-test-configs
         with:
-          cpp-faketensor: "true"
           github-token: ${{ secrets.GITHUB_TOKEN }}
           test-matrix: ${{ inputs.test-matrix }}
           job-name: ${{ steps.get-job-id.outputs.job-name }}

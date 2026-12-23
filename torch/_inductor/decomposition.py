@@ -4,7 +4,7 @@ import logging
 import math
 import operator
 import sys
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from typing import Any, cast, TypeAlias, TypeVar
 from typing_extensions import ParamSpec
 
@@ -28,18 +28,25 @@ from torch._decomp.decompositions import (
 from torch._decomp.decompositions_for_rng import extra_random_decomps
 from torch._dynamo.utils import counters
 from torch._environment import is_fbcode
+from torch._functorch import config as functorch_config
 from torch._higher_order_ops.out_dtype import out_dtype
-from torch._inductor.utils import pad_listlike
+from torch._inductor.utils import pad_listlike, round_scalar_to_dtype
 from torch._prims_common import (
+    DimsType,
     elementwise_dtypes,
     ELEMENTWISE_TYPE_PROMOTION_KIND,
     make_contiguous_strides_for,
+    NumberType,
     suggest_memory_format,
     type_to_dtype,
 )
-from torch._refs import native_layer_norm as decomp_native_layer_norm
+from torch._refs import (
+    native_layer_norm as decomp_native_layer_norm,
+    roll as decomp_roll,
+)
 from torch.fx.experimental.symbolic_shapes import (
     guard_or_false,
+    optimization_hint,
     statically_known_true,
     sym_eq,
 )
@@ -51,6 +58,7 @@ from .utils import (
     needs_fallback_due_to_atomic_add_limitations,
     use_scatter_fallback,
 )
+from .virtualized import V
 
 
 _T = TypeVar("_T")
@@ -67,7 +75,6 @@ quantized_decomposed = torch.ops.quantized_decomposed
 
 inductor_decompositions = get_decompositions(
     [
-        aten._adaptive_avg_pool2d_backward,
         aten.adaptive_max_pool2d,
         aten.adaptive_max_pool3d.out,
         aten.index_select,
@@ -150,6 +157,7 @@ decomps_to_exclude: list[torch._ops.OpOverload | torch._ops.OpOverloadPacket] = 
     aten.lerp,
     aten.lerp_,
     aten.special_log_ndtr,  # inductor re-registers with copysign wrapper (#187336)
+    aten.roll.default,  # inductor re-registers to roll with two slices where the backend avoids modular indexing
 ]
 
 remove_decompositions(decompositions, decomps_to_exclude)
@@ -251,6 +259,33 @@ def adaptive_max_pool3d(input, output_size):
         indices, make_contiguous_strides_for(indices.shape)
     )
     return values, indices
+
+
+@register_decomposition([aten.roll.default])
+def roll(a: torch.Tensor, shifts: DimsType, dims: DimsType = ()) -> torch.Tensor:
+    if V.choices.use_modular_indexing(
+        a.device,
+        # no graph (and so no sizevars) yet: pass the hint instead of an expr
+        numel=optimization_hint(a.numel(), fallback=config.unbacked_symint_fallback),
+        kind="roll",
+    ):
+        return decomp_roll(a, shifts, dims)
+    if not isinstance(shifts, Sequence):
+        shifts = (shifts,)
+    if not isinstance(dims, Sequence):
+        dims = (dims,)
+    if len(shifts) != 1 or len(dims) != 1 or a.numel() == 0:
+        # the reference checks the arguments, flattens for dims=() and rolls
+        # one dim at a time, which comes back here
+        return decomp_roll(a, shifts, dims)
+    # The reference gathers one dim with (iota + shift) % size, which becomes
+    # ModularIndexing. Rolling via two slices keeps the loads affine.
+    dim = utils.canonicalize_dim(a.ndim, dims[0])
+    size = a.shape[dim]
+    start = (size - shifts[0]) % size
+    if guard_or_false(start == 0):
+        return a.clone()
+    return torch.cat([a.narrow(dim, start, size - start), a.narrow(dim, 0, start)], dim)
 
 
 @register_decomposition([aten.special_log_ndtr])
@@ -378,6 +413,11 @@ def _embedding_dense_backward(
     # TODO: check if XE4 still need this fallback
     # check torch.xpu.get_device_properties(grad_output.device).architecture
     if grad_output.is_xpu:
+        return NotImplemented
+    # In deterministic mode the decomposition lowers to a sort-based index_put
+    # that sums in a different order than the eager kernel, so compiled results
+    # would differ from eager.
+    if grad_output.is_cuda and torch.are_deterministic_algorithms_enabled():
         return NotImplemented
     # We can write a util function to update decomp table if we have more ops to fallback.
     return decomp_embedding_dense_backward(
@@ -605,6 +645,9 @@ def addmm(
     # to the tuned_addmm lowering.
     if out_dtype is not None:
         return NotImplemented
+    # The pointwise rewrites form the matrix product before applying alpha.
+    if statically_known_true(alpha == 0):
+        return NotImplemented
 
     def add_input(out: torch.Tensor) -> torch.Tensor:
         # Unconditional: `if alpha != 1` would guard on an unbacked alpha.
@@ -781,13 +824,19 @@ def angle(x: torch.Tensor) -> torch.Tensor:
 def add(
     x: torch.Tensor,
     y: torch.Tensor,
-    *,
     alpha: torch.types.Number | None = None,
 ) -> torch.Tensor:
     # Require both x and y to be complex tensors.
     x_is_complex_tensor = torch.is_tensor(x) and x.is_complex()
     y_is_complex_tensor = torch.is_tensor(y) and y.is_complex()
     if not x_is_complex_tensor or not y_is_complex_tensor:
+        return NotImplemented
+
+    # The view(real dtype) below assumes interleaved complex storage. Forward and
+    # inference graphs are later retraced with ComplexTensor, which keeps the real
+    # and imaginary parts as separate tensors, so keep aten.add for it to decompose.
+    # Post-grad handles complex adds left in the partitioned backward graph.
+    if functorch_config.enable_complex_wrapper:
         return NotImplemented
 
     def _requires_fallback(tensor: torch.Tensor) -> bool:
@@ -1186,19 +1235,17 @@ def grid_sampler_2d(
 def _foreach_lerp_scalar(
     start_tensors: list[torch.Tensor],
     end_tensors: list[torch.Tensor],
-    weight: torch.types.Number,
+    weight: NumberType,
 ) -> list[torch.Tensor]:
     def opmath_dtype(t: torch.Tensor) -> torch.dtype:
         if t.dtype in (torch.float16, torch.bfloat16):
             return torch.float32
         return t.dtype
 
-    def cast_weight(dtype: torch.dtype) -> float | complex:
-        if isinstance(weight, complex) and not dtype.is_complex:
-            if weight.imag != 0:
-                return torch.tensor(weight, dtype=dtype).item()
-            return torch.tensor(weight.real, dtype=dtype).item()
-        return torch.tensor(weight, dtype=dtype).item()
+    def cast_weight(dtype: torch.dtype) -> NumberType:
+        if isinstance(weight, complex) and not dtype.is_complex and weight.imag == 0:
+            return round_scalar_to_dtype(weight.real, dtype)
+        return round_scalar_to_dtype(weight, dtype)
 
     def use_high_formula(dtype: torch.dtype) -> bool:
         casted_weight = cast_weight(dtype)
