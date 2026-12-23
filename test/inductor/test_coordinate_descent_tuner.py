@@ -693,9 +693,12 @@ class TestCoordinateDescentTuner(TestCase):
         self.assertEqual(worker_winners, serial_winners)
         self.assertEqual(serial_precompiled, 0)
         self.assertGreater(worker_precompiled, 0)
-        # Each compile here during coordesc found the binary a worker built.
-        self.assertTrue(cache_hits)
-        self.assertTrue(all(cache_hits), cache_hits)
+        # Each candidate's compile here found the binary a worker built. The search may
+        # first compile its starting config, if autotuning did not time it yet. That one
+        # misses under force_disable_caches: its binary is in the temporary cache dir.
+        candidate_hits = cache_hits[1:] if force_disable_caches else cache_hits
+        self.assertTrue(candidate_hits)
+        self.assertTrue(all(candidate_hits), cache_hits)
 
     def test_value_too_large(self):
         # Simulate a reduction

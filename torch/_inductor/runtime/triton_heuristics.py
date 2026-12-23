@@ -2981,25 +2981,23 @@ class CachingAutotuner(KernelInterface):
         from torch._inductor.async_compile import AsyncCompile, get_compile_threads
         from torch.compiler._no_compile import is_compilation_forbidden
 
-        # Compile the candidates in the subprocess workers, which load the kernel's own
-        # module (self.filename). Their binary matches ours only if this def is in that
-        # file: Triton's cache key has the def's line, and a wrapper run as a script
-        # defines its own copy of the kernel. Otherwise coordesc compiles in this process.
+        # Compile the candidates in the subprocess workers, which load kernel_path. Their
+        # binary matches ours only if that file is the kernel's own module: Triton's cache
+        # key has the def's line, and a wrapper run as a script defines its own copy of
+        # the kernel. Otherwise coordesc compiles in this process.
         kernel_path = self.fn.fn.__code__.co_filename
         compile_ahead: Callable[[list[Config]], None] | None = None
         compile_ahead_batch_size = None
+        skip_reason = None
+        if not self.inductor_meta.get("coordinate_descent_compile_ahead"):
+            skip_reason = "coordinate_descent_compile_ahead is off"
         # Compare the paths under one cache dir: force_disable_caches compiles the kernel
         # in a temporary one, and _ensure_kernel_loaded reloads it from the usual one.
         #     self.filename:  <cache dir>/tmp1234/ab/<key>.py
         #     kernel_path:    <cache dir>/ab/<key>.py
-        in_own_module = self.filename is not None and (
-            relocate_to_cache_dir(kernel_path) == relocate_to_cache_dir(self.filename)
-        )
-
-        skip_reason = None
-        if not self.inductor_meta.get("coordinate_descent_compile_ahead"):
-            skip_reason = "coordinate_descent_compile_ahead is off"
-        elif not in_own_module:
+        elif self.filename is None or (
+            relocate_to_cache_dir(kernel_path) != relocate_to_cache_dir(self.filename)
+        ):
             skip_reason = f"{kernel_path} is not the kernel's module {self.filename}"
         elif is_compilation_forbidden():
             skip_reason = "compilation is forbidden"
