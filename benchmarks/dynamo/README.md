@@ -197,9 +197,11 @@ Compare against `ci_expected_accuracy/inductor_huggingface_tp_prefill.csv` or
 `ci_expected_accuracy/inductor_huggingface_tp_decode.csv` for the corresponding
 phase at TP degree 2. Single-device baselines measure a different workload.
 
-The driver shuts down torchrun on timeout, SIGINT, or SIGTERM. SIGKILL prevents
-cleanup. Set `--timeout` below any outer job deadline and allow at least 60
-seconds for shutdown before forcibly stopping the driver.
+The driver stops torchrun on timeout or interruption (SIGINT, SIGTERM,
+SIGHUP or SIGQUIT). It preserves signals the parent explicitly ignored.
+SIGKILL prevents cleanup. For each model, budget `--timeout` plus up to
+`30 * (tp_size + 1) + 5` seconds for shutdown (95 seconds for two ranks).
+This gives torchrun time to stop the group and reap each surviving rank.
 
 The script can also run as a torchrun worker directly, which
 requires `--only` and `WORLD_SIZE == N` on one node:
@@ -231,7 +233,9 @@ columns. JSON records those fields in `benchmark.extra_info`. Both formats
 report the maximum peak memory across ranks in `eager_peak_mem` and
 `dynamo_peak_mem`. Each `*_peak_mem_per_rank` value is a semicolon-separated
 string in rank order, stored in `metric.extra_info.benchmark_values` in JSON.
-Default output names get a `_<phase>_tp<N>` suffix. Profiler traces and
+Default output names get a `_<phase>_tp<N>` suffix. With `--inductor`,
+accuracy results use an `accuracy_` prefix to separate them from performance
+results. Use distinct `.csv` paths when overriding `--output`. Profiler traces and
 memory snapshots get per-rank names.
 Accuracy runs agree on comparison outcomes across ranks. Exceptions during
 loading or execution, including the FP64 reference, terminate the worker
@@ -251,11 +255,11 @@ unsupported. Inductor TP requires CUDA/NCCL. With a CPU-only PyTorch build,
 `--backend=aot_eager`. Select a model with `--only` or pass `--no-skip`
 for a CPU sweep. The default CPU skip list excludes all TP models.
 
-The multi-GPU `inductor_distributed` unit job runs the CUDA TP and worker
-launch tests. The periodic `inductor_huggingface_tp` job checks accuracy.
-A separate `inductor_huggingface_tp_perf` job measures
-performance, so accuracy or test failures do not hide successful performance
-results. Each phase must have one row per expected model and at least one
+The multi-GPU `inductor_distributed` job runs CUDA TP tests and end-to-end
+Hugging Face launches. The CPU `inductor_benchmark_runner` job covers
+timeouts, signals and worker failures. The periodic `inductor_huggingface_tp`
+job checks accuracy and `inductor_huggingface_tp_perf` measures performance.
+Each performance phase must have one row per expected model and at least one
 finite positive speedup. A failed model can have a zero speedup.
 Both use `--tp-size=2` and full-graph compilation on multi-GPU A10G runners.
 Accuracy checks require exactly one result matching the baseline for each

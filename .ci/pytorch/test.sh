@@ -989,8 +989,6 @@ test_einops() {
 
 
 test_inductor_distributed() {
-  # TP needs two GPUs. The regular benchmark runner has only one.
-  python test/run_test.py -i dynamo/test_benchmark_runner -k "TensorParallelCUDA or HuggingFaceTensorParallelLaunch" --verbose
   # Smuggle a few multi-gpu tests here so that we don't have to request another large node
   echo "Testing dynamo/test_streams multi_gpu"
   python test/run_test.py -i dynamo/test_streams -k "test_cuda_current_stream_other_device or test_cuda_current_stream_queries_distinct_objects" --verbose
@@ -1027,6 +1025,8 @@ test_inductor_distributed() {
   # this runs on both single-gpu and multi-gpu instance. It should be smart about skipping tests that aren't supported
   # with if required # gpus aren't available
   python test/run_test.py --include distributed/test_dynamo_distributed distributed/test_inductor_collectives distributed/test_aten_comm_compute_reordering distributed/test_compute_comm_reordering --verbose
+  # TP needs two GPUs. The regular benchmark runner has only one.
+  python test/run_test.py -i dynamo/test_benchmark_runner -k "TensorParallelCUDA or HuggingFaceTensorParallelLaunch" --verbose
   assert_git_not_dirty
 }
 
@@ -1758,7 +1758,8 @@ test_huggingface_tp_benchmark() {
   for phase in prefill decode; do
     local tp_args=(
       --ci --inference --bfloat16 --inductor --disable-cudagraphs --device cuda --nopython
-      --tp-size="$tp_size" --batch-size=1 --hf-inference-mode="$phase"
+      # Leave time for six sequential groups and their shutdown within the job.
+      --timeout=1200 --tp-size="$tp_size" --batch-size=1 --hf-inference-mode="$phase"
     )
     local expected="benchmarks/dynamo/ci_expected_accuracy/${suite}_${phase}.csv"
     if [[ "$mode" == "performance" ]]; then
@@ -1768,21 +1769,8 @@ test_huggingface_tp_benchmark() {
       rm -f "$csv"
       python benchmarks/dynamo/huggingface.py --performance "${tp_args[@]}" \
         --output "$csv" || echo "Checking failed TP run for missing results"
-      python - "$csv" "$expected" <<'PYTHON' || validation_status=$?
-import csv
-import math
-import sys
-
-with open(sys.argv[1], newline="") as file:
-    rows = list(csv.DictReader(file))
-with open(sys.argv[2], newline="") as file:
-    expected = sorted(row["name"] for row in csv.DictReader(file))
-actual = sorted(row["name"] for row in rows)
-if not expected or actual != expected:
-    raise SystemExit(f"Incomplete TP performance results: {actual}, expected {expected}")
-if not any(0 < float(row["speedup"]) < math.inf for row in rows):
-    raise SystemExit("No successful TP performance results")
-PYTHON
+      python benchmarks/dynamo/check_perf_csv.py --file "$csv" \
+        --require-complete "$expected" || validation_status=$?
       continue
     fi
     python benchmarks/dynamo/huggingface.py --accuracy --timing --explain \

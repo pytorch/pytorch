@@ -94,7 +94,7 @@ def check_accuracy(
             raise ValueError("Expected results must contain at least one model")
         for source, data in (("actual", actual_csv), ("expected", expected_csv)):
             if data["name"].isna().any() or data["name"].eq("").any():
-                raise ValueError("Every result must have a model name")
+                raise ValueError(f"Every {source} result must have a model name")
             duplicates = data.loc[data["name"].duplicated(), "name"]
             if not duplicates.empty:
                 raise ValueError(

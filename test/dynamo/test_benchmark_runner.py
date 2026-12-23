@@ -567,6 +567,15 @@ class HuggingFaceLLMPhaseTestCase(TestCase):
 
 
 class TestHuggingFaceLLMPhases(HuggingFaceLLMPhaseTestCase):
+    def test_copy_preserves_shared_module_modes(self):
+        model = self._make_model("Llama", "cpu")
+        model.model.lm_head.train()
+        copied = model.copy_sharing_weights()
+        self.assertIs(copied.model, model.model)
+        self.assertFalse(copied.training)
+        self.assertFalse(model.model.training)
+        self.assertTrue(model.model.lm_head.training)
+
     def test_cli_modes_match_phases(self):
         self.assertEqual(
             set(common.HF_INFERENCE_MODES),
@@ -1395,11 +1404,50 @@ class TestHuggingFaceTensorParallelOptions(HuggingFaceLLMPhaseTestCase):
         self.assertEqual(metadata["prompt_length"], 5)
         self.assertEqual(metadata["decode_length"], 7 if mode == "decode" else 0)
 
+    @parametrize(
+        "tp_size, accuracy, filename",
+        [
+            (1, True, "inductor_prefill.csv"),
+            (1, False, "inductor_prefill.csv"),
+            (2, True, "accuracy_inductor_prefill_tp2.csv"),
+            (2, False, "inductor_prefill_tp2.csv"),
+        ],
+    )
+    def test_inductor_phase_report_names(self, tp_size, accuracy, filename):
+        runner = self.huggingface.HuggingfaceRunner()
+        args = common.parse_args(
+            [
+                "--accuracy" if accuracy else "--performance",
+                "--inductor",
+                "--inference",
+                "--float32",
+                "--disable-cudagraphs",
+                "--hf-inference-mode=prefill",
+                f"--tp-size={tp_size}",
+                "-dcuda",
+            ]
+        )
+        with (
+            tempfile.TemporaryDirectory() as tmp,
+            torch._dynamo.config.patch(base_dir=tmp),
+            torch._inductor.config.patch(fallback_random=True),
+            mock.patch.dict(vars(common)),
+            mock.patch.object(torch.cuda, "device_count", return_value=2),
+            mock.patch.object(common, "setup_determinism"),
+            mock.patch.object(runner, "iter_model_names", return_value=[]),
+            mock.patch.object(common, "print_summary"),
+        ):
+            runner.validate_args(args)
+            common.run(runner, args)
+            self.assertEqual(Path(common.output_filename), Path(tmp) / filename)
+
     @parametrize("accuracy", (False, True))
-    def test_driver_launches_one_worker_group_per_model(self, accuracy):
+    @parametrize("disable_output", (False, True))
+    def test_driver_launches_one_worker_group_per_model(self, accuracy, disable_output):
         runner = self.huggingface.HuggingfaceRunner()
         names = {"Qwen/Qwen3-0.6B": 8, "Qwen/Qwen3.5-0.8B": 8}
         args = self._tp_args("--prompt-length=7", "--no-skip")
+        args.disable_output = disable_output
         if accuracy:
             args.performance, args.accuracy = False, True
         runner.validate_args(args)
@@ -1450,11 +1498,21 @@ class TestHuggingFaceTensorParallelOptions(HuggingFaceLLMPhaseTestCase):
             mock.patch.object(common, "setup_determinism"),
         ):
             args.output = os.path.join(tmp, "results.csv")
-            with open(os.path.join(tmp, "results.json"), "w") as f:
-                f.write("stale results\n")
-            with self.assertRaises(SystemExit) as raised:
+            reports = common.tensor_parallel_output_files(args.output, args.performance)
+            for path in reports:
+                path.write_text("stale results\n")
+            with (
+                mock.patch.object(common, "print_summary") as summary,
+                self.assertRaises(SystemExit) as raised,
+            ):
                 common.run(runner, args)
             self.assertEqual(raised.exception.code, 1)
+            if disable_output:
+                self.assertEqual(launch.call_count, 2)
+                summary.assert_not_called()
+                for path in reports:
+                    self.assertEqual(path.read_text(), "stale results\n")
+                return
             with open(args.output) as f:
                 rows = list(csv.DictReader(f))
             with open(os.path.join(tmp, "results.json")) as f:
@@ -1803,28 +1861,38 @@ def _tp_device():
     return None
 
 
-@skipIfTorchDynamo("drives the benchmark harness, which calls set_stance")
-@requires_distributed
-@launches_processes
-class TestTensorParallelHarness(MultiProcessTestCase):
+class TensorParallelTestCase(MultiProcessTestCase):
     @property
     def world_size(self):
         return 2
 
-    def setUp(self):
-        if not torch.distributed.is_gloo_available():
-            raise unittest.SkipTest("requires Gloo")
-        super().setUp()
-        self._spawn_processes()
-
-    def _init_gloo(self):
+    def _init_process_group(self, device):
+        device = torch.device(device).type
+        # Hugging Face picks each rank's shard device from LOCAL_RANK.
+        os.environ["LOCAL_RANK"] = str(self.rank)
+        if device == "cuda":
+            torch.cuda.set_device(self.rank)
         store = torch.distributed.FileStore(self.file_name, self.world_size)
         torch.distributed.init_process_group(
-            "gloo", rank=self.rank, world_size=self.world_size, store=store
+            "nccl" if device == "cuda" else "gloo",
+            rank=self.rank,
+            world_size=self.world_size,
+            store=store,
         )
+        return device
+
+
+@skipIfTorchDynamo("drives the benchmark harness, which calls set_stance")
+@requires_gloo
+@launches_processes
+class TestTensorParallelHarness(TensorParallelTestCase):
+    def setUp(self):
+        super().setUp()
+        self.addCleanup(Path(self.file_name).unlink, missing_ok=True)
+        self._spawn_processes()
 
     def test_timed_takes_slowest_rank_per_request(self):
-        self._init_gloo()
+        self._init_process_group("cpu")
         durations = iter([[1.0, 5.0], [4.0, 2.0]][self.rank])
         clock = [0.0]
 
@@ -1857,7 +1925,7 @@ class TestTensorParallelHarness(MultiProcessTestCase):
         (("pass", "fail_accuracy"), ("fail_accuracy", "eager_two_runs_differ")),
     )
     def test_agree_on_status_takes_first_failure_in_rank_order(self, statuses):
-        self._init_gloo()
+        self._init_process_group("cpu")
         runner = common.BenchmarkRunner()
         runner.args = common.parse_args(["--performance", "--inference", "--tp-size=2"])
         self.assertEqual(runner.agree_on_status(statuses[self.rank]), "fail_accuracy")
@@ -1878,40 +1946,26 @@ TP_QWEN3_5_CONFIG = {"linear_num_key_heads": 2, "linear_num_value_heads": 4}
 @skipIfTorchDynamo("drives the benchmark harness, which calls set_stance")
 @requires_distributed
 @launches_processes
-class TestHuggingFaceTensorParallel(MultiProcessTestCase):
-    @property
-    def world_size(self):
-        return 2
-
+class TestHuggingFaceTensorParallel(TensorParallelTestCase):
     def setUp(self):
+        super().setUp()
+        self.addCleanup(Path(self.file_name).unlink, missing_ok=True)
         _require_transformers()
         if _tp_device() != self.device_type:
             raise unittest.SkipTest(
-                "requires CPU with Gloo or two CUDA devices with NCCL"
+                "requires Gloo without an accelerator or two CUDA devices with NCCL"
             )
         if "backend_inductor" in self._testMethodName and self.device_type != "cuda":
             raise unittest.SkipTest("Inductor TP requires CUDA/NCCL")
-        super().setUp()
+        # The parent removes the checkpoint after both workers exit, even if
+        # one fails partway through loading and cannot join another collective.
+        self.addCleanup(
+            shutil.rmtree, f"{self.file_name}_checkpoint", ignore_errors=True
+        )
         self._spawn_processes()
 
-    def _init_process_group(self, device):
-        device = torch.device(device).type
-        # Hugging Face picks each rank's shard device from LOCAL_RANK.
-        os.environ["LOCAL_RANK"] = str(self.rank)
-        if device == "cuda":
-            torch.cuda.set_device(self.rank)
-        store = torch.distributed.FileStore(self.file_name, self.world_size)
-        torch.distributed.init_process_group(
-            "nccl" if device == "cuda" else "gloo",
-            rank=self.rank,
-            world_size=self.world_size,
-            store=store,
-        )
-        return device
-
-    @contextlib.contextmanager
     def _checkpoint(self, model_type):
-        path = f"{self.file_name}_{model_type}"
+        path = f"{self.file_name}_checkpoint"
         if self.rank == 0:
             torch.manual_seed(0)
             overrides = dict(TP_CONFIG)
@@ -1919,12 +1973,7 @@ class TestHuggingFaceTensorParallel(MultiProcessTestCase):
                 overrides.update(TP_QWEN3_5_CONFIG)
             _tiny_causal_lm(model_type, **overrides).save_pretrained(path)
         torch.distributed.barrier()
-        try:
-            yield path
-        finally:
-            torch.distributed.barrier()
-            if self.rank == 0:
-                shutil.rmtree(path)
+        return path
 
     def _load(self, path, device, mode, *, batch_size=2):
         from benchmarks.dynamo import huggingface_llm_models as llm
@@ -2010,18 +2059,18 @@ class TestHuggingFaceTensorParallel(MultiProcessTestCase):
 
         device = self._init_process_group(device)
         tolerance = {"atol": 1e-5, "rtol": 1e-4}
-        with self._checkpoint(model_type) as path:
-            # Rank-dependent seeds: the loader must broadcast rank 0's request.
-            torch.manual_seed(self.rank)
-            model, inputs = self._load(path, device, "decode")
-            for tensor in inputs.values():
-                self.assertEqual(*self._gather(tensor))
-            reference_model = AutoModelForCausalLM.from_pretrained(
-                path, dtype=torch.float32
-            )
-            reference = TextGenerationCacheModel(
-                reference_model.to(device).eval(), 2, 4, model.cache_capacity
-            )
+        path = self._checkpoint(model_type)
+        # Rank-dependent seeds: the loader must broadcast rank 0's request.
+        torch.manual_seed(self.rank)
+        model, inputs = self._load(path, device, "decode")
+        for tensor in inputs.values():
+            self.assertEqual(*self._gather(tensor))
+        reference_model = AutoModelForCausalLM.from_pretrained(
+            path, dtype=torch.float32
+        )
+        reference = TextGenerationCacheModel(
+            reference_model.to(device).eval(), 2, 4, model.cache_capacity
+        )
         self._check_sharding(model, reference)
 
         prompt = {"input_ids": inputs["input_ids"]}
@@ -2055,7 +2104,10 @@ class TestHuggingFaceTensorParallel(MultiProcessTestCase):
             counter = CompileCounterWithBackend(backend)
             eager_length = int(model.cache.get_seq_length())
             eager_cache = [(k.clone(), v.clone()) for k, v in _cache_tensors(model)]
+            self.assertFalse(model.training)
             compiled = model.copy_sharing_weights()
+            self.assertFalse(compiled.training)
+            self.assertFalse(model.model.training)
             compiled.forward = torch.compile(
                 compiled.forward, backend=counter, fullgraph=True
             )
@@ -2079,9 +2131,9 @@ class TestHuggingFaceTensorParallel(MultiProcessTestCase):
 
     def test_tp_broadcast_padded_decode_ids(self, device):
         device = self._init_process_group(device)
-        with self._checkpoint("Llama") as path:
-            torch.manual_seed(self.rank)
-            _, inputs = self._load(path, device, "decode", batch_size=3)
+        path = self._checkpoint("Llama")
+        torch.manual_seed(self.rank)
+        _, inputs = self._load(path, device, "decode", batch_size=3)
         tokens = inputs["decode_ids"]
         self.assertEqual(tokens.shape, (3, 3))
         self.assertEqual(tokens.stride(), (1, 4))
@@ -2104,8 +2156,8 @@ class TestHuggingFaceTensorParallel(MultiProcessTestCase):
         )
         runner.hf_llm = True
         runner.model_iter_fn = runner.forward_pass
-        with self._checkpoint("Llama") as path:
-            model, inputs = self._load(path, device, "prefill")
+        path = self._checkpoint("Llama")
+        model, inputs = self._load(path, device, "prefill")
         weight = model.model.model.layers[0].self_attn.q_proj.weight
         original_weight = weight.detach().clone()
 
@@ -2146,20 +2198,35 @@ class TestHuggingFaceTensorParallel(MultiProcessTestCase):
 
 @skipIfTorchDynamo("checks benchmark result files")
 class TestTensorParallelResults(TestCase):
+    @parametrize("performance", (True, False))
+    def test_reject_non_csv_tp_output(self, performance):
+        with self.assertRaisesRegex(ValueError, "expected a .csv"):
+            common.tensor_parallel_output_files("results.json", performance)
+
     def test_interrupt_during_worker_startup(self):
+        for sig in (signal.SIGINT, signal.SIGTERM):
+            self.addCleanup(signal.signal, sig, signal.signal(sig, signal.SIG_DFL))
         previous = {
             sig: signal.getsignal(sig) for sig in (signal.SIGINT, signal.SIGTERM)
         }
         proc = mock.Mock()
 
         def start(*args, **kwargs):
-            signal.getsignal(signal.SIGTERM)(signal.SIGTERM, None)
+            self.assertTrue(kwargs["start_new_session"])
+            self.assertEqual(kwargs["env"], {"RANK": "1"})
+            handler = signal.getsignal(signal.SIGTERM)
+            self.assertTrue(callable(handler))
+            self.assertIsNot(handler, previous[signal.SIGTERM])
+            handler(signal.SIGTERM, None)
             return proc
 
         def wait(timeout=None):
             if timeout is not None:
                 # A second interrupt must not prevent escalation or reaping.
-                signal.getsignal(signal.SIGINT)(signal.SIGINT, None)
+                handler = signal.getsignal(signal.SIGINT)
+                self.assertTrue(callable(handler))
+                self.assertIsNot(handler, previous[signal.SIGINT])
+                handler(signal.SIGINT, None)
                 raise subprocess.TimeoutExpired("torchrun", timeout)
 
         proc.wait.side_effect = wait
@@ -2167,13 +2234,63 @@ class TestTensorParallelResults(TestCase):
             mock.patch.object(subprocess, "Popen", side_effect=start),
             self.assertRaises(SystemExit) as caught,
         ):
-            common.run_tp_worker_group(["test.py"], 2, 5, {})
+            common.run_tp_worker_group(
+                ["test.py"], 2, 5, {"PET_REDIRECTS": "3", "RANK": "1"}
+            )
         self.assertEqual(caught.exception.code, 128 + signal.SIGTERM)
         proc.terminate.assert_called_once_with()
         proc.kill.assert_called_once_with()
-        proc.wait.assert_has_calls([mock.call(timeout=60), mock.call()])
+        proc.wait.assert_has_calls([mock.call(timeout=95), mock.call()])
         for sig, handler in previous.items():
             self.assertIs(signal.getsignal(sig), handler)
+
+    def test_interrupt_during_timeout_cleanup(self):
+        previous = signal.signal(signal.SIGTERM, signal.SIG_DFL)
+        self.addCleanup(signal.signal, signal.SIGTERM, previous)
+        proc = mock.Mock()
+
+        def wait(timeout):
+            if timeout == 5:
+                raise subprocess.TimeoutExpired("torchrun", timeout)
+            handler = signal.getsignal(signal.SIGTERM)
+            self.assertTrue(callable(handler))
+            handler(signal.SIGTERM, None)
+            return -signal.SIGTERM
+
+        proc.wait.side_effect = wait
+        with (
+            mock.patch.object(subprocess, "Popen", return_value=proc),
+            self.assertRaises(SystemExit) as caught,
+        ):
+            common.run_tp_worker_group(["test.py"], 4, 5, {})
+        self.assertEqual(caught.exception.code, 128 + signal.SIGTERM)
+        proc.terminate.assert_called_once_with()
+        proc.wait.assert_has_calls([mock.call(timeout=5), mock.call(timeout=155)])
+
+    @parametrize("error", (KeyboardInterrupt, SystemExit))
+    def test_interrupted_worker_restores_reports(self, error):
+        args = common.parse_args(["--performance", "--inference", "--tp-size=2"])
+        with (
+            tempfile.TemporaryDirectory() as tmp,
+            mock.patch.object(common, "output_filename", os.path.join(tmp, "run.csv")),
+            mock.patch.object(common, "disable_output", False),
+        ):
+            reports = common.tensor_parallel_output_files(common.output_filename, True)
+            for path in reports:
+                path.write_text(f"earlier {path.name}\n")
+
+            def interrupt(*unused):
+                for path in reports:
+                    path.write_text("partial result")
+                raise error
+
+            with (
+                mock.patch.object(common, "run_tp_worker_group", side_effect=interrupt),
+                self.assertRaises(error),
+            ):
+                common.run_model_subprocess("model", [], args, {}, "huggingface")
+            for path in reports:
+                self.assertEqual(path.read_text(), f"earlier {path.name}\n")
 
     def test_single_worker_timeout(self):
         args = common.parse_args(
@@ -2556,6 +2673,46 @@ class TestTensorParallelResults(TestCase):
                 self.assertEqual(info["only"], row["name"])
                 self.assertEqual(info["batch_size"], int(row["batch_size"]))
 
+    @parametrize("source", ("actual", "expected"))
+    def test_accuracy_rejects_missing_names(self, source):
+        import pandas as pd
+
+        from benchmarks.dynamo.check_accuracy import check_accuracy
+
+        actual = pd.DataFrame({"name": ["model"], "accuracy": ["pass"]})
+        expected = actual.copy()
+        data = actual if source == "actual" else expected
+        data.loc[0, "name"] = ""
+        with self.assertRaisesRegex(ValueError, f"Every {source} result"):
+            check_accuracy(actual, expected, "expected.csv", require_complete=True)
+
+    def test_performance_requires_complete_model_set(self):
+        import pandas as pd
+
+        from benchmarks.dynamo.check_perf_csv import check_complete_results
+
+        expected = pd.DataFrame({"name": ["first", "second"]})
+        actual = pd.DataFrame({"name": ["second", "first"], "speedup": [0.0, 1.2]})
+        check_complete_results(actual, expected)
+        for names in ([], ["first"], ["first", "first"], ["first", "extra"]):
+            with (
+                self.subTest(names=names),
+                self.assertRaisesRegex(ValueError, "Incomplete"),
+            ):
+                check_complete_results(pd.DataFrame({"name": names}), expected)
+        for speedup in (0, -1, float("nan"), float("inf")):
+            with (
+                self.subTest(speedup=speedup),
+                self.assertRaisesRegex(ValueError, "No successful"),
+            ):
+                check_complete_results(actual.assign(speedup=speedup), expected)
+        for names in ([], ["first", "first"], ["first", ""], ["first", None]):
+            with (
+                self.subTest(names=names),
+                self.assertRaisesRegex(ValueError, "unique"),
+            ):
+                check_complete_results(actual, pd.DataFrame({"name": names}))
+
     @parametrize("case", ("complete", "missing", "duplicate", "unexpected", "empty"))
     def test_accuracy_requires_complete_model_set(self, case):
         import pandas as pd
@@ -2604,6 +2761,17 @@ class TestTensorParallelResults(TestCase):
             )
 
 
+# Bind the same repository namespace as the parent in generated scripts.
+BENCHMARK_IMPORTS = f"""
+import sys
+import types
+
+benchmarks = types.ModuleType("benchmarks")
+benchmarks.__path__ = [{str(REPO_ROOT / "benchmarks")!r}]
+sys.modules["benchmarks"] = benchmarks
+"""
+
+
 @contextlib.contextmanager
 def _worker_directory():
     with tempfile.TemporaryDirectory() as tmp:
@@ -2627,7 +2795,7 @@ class TestTensorParallelLaunch(TestCase):
     def _write_script(self, tmp, source):
         path = os.path.join(tmp, "worker.py")
         with open(path, "w") as f:
-            f.write(textwrap.dedent(source))
+            f.write(BENCHMARK_IMPORTS + textwrap.dedent(source))
         return path
 
     def _wait_for_workers(self, tmp, driver):
@@ -2691,13 +2859,14 @@ class TestTensorParallelLaunch(TestCase):
             for pid in pids:
                 self._wait_until_dead(pid)
 
-    @parametrize("signum", (signal.SIGINT, signal.SIGTERM))
-    def test_driver_interrupt_stops_workers(self, signum):
+    @parametrize("name", ("SIGINT", "SIGTERM", "SIGHUP", "SIGQUIT"))
+    def test_driver_interrupt_stops_workers(self, name):
+        signum = signal.Signals[name]
         with _worker_directory() as tmp, tempfile.TemporaryFile() as log:
             script = self._write_script(
                 tmp,
                 f"""
-                import os, sys, time, types
+                import os, time
 
                 if len(sys.argv) > 1:
                     rank = os.environ["LOCAL_RANK"]
@@ -2705,20 +2874,19 @@ class TestTensorParallelLaunch(TestCase):
                         f.write(str(os.getpid()))
                     time.sleep(600)
                 else:
-                    benchmarks = types.ModuleType("benchmarks")
-                    benchmarks.__path__ = [{str(REPO_ROOT / "benchmarks")!r}]
-                    sys.modules["benchmarks"] = benchmarks
                     from benchmarks.dynamo import common
 
                     import signal
-                    previous = signal.getsignal(signal.SIGTERM)
+                    signum = signal.{name}
+                    signal.signal(signum, signal.SIG_DFL)
+                    previous = signal.getsignal(signum)
                     try:
                         common.run_tp_worker_group(
                             [__file__, "worker"], 2, 300, os.environ.copy()
                         )
                     except (KeyboardInterrupt, SystemExit):
-                        if signal.getsignal(signal.SIGTERM) != previous:
-                            raise RuntimeError("SIGTERM handler was not restored")
+                        if signal.getsignal(signum) != previous:
+                            raise RuntimeError("signal handler was not restored")
                         print("DRIVER_INTERRUPTED", flush=True)
                 """,
             )
@@ -2735,7 +2903,7 @@ class TestTensorParallelLaunch(TestCase):
                     os.killpg(driver.pid, signal.SIGINT)
                 else:
                     driver.send_signal(signum)
-                driver.wait(timeout=90)
+                driver.wait(timeout=105)
                 log.seek(0)
                 output = log.read()
                 self.assertEqual(driver.returncode, 0, output.decode())
@@ -2792,13 +2960,10 @@ class TestTensorParallelLaunch(TestCase):
             script = self._write_script(
                 tmp,
                 f"""
-                import os, sys, time, types
+                import os, time
                 from unittest import mock
                 import torch
 
-                benchmarks = types.ModuleType("benchmarks")
-                benchmarks.__path__ = [{str(REPO_ROOT / "benchmarks")!r}]
-                sys.modules["benchmarks"] = benchmarks
                 from benchmarks.dynamo import common
 
                 stage = {stage!r}
@@ -2874,32 +3039,38 @@ class TestTensorParallelLaunch(TestCase):
                         side_effect=lambda: time.sleep(600),
                     ),
                 ):
-                    common.tensor_parallel_entry(Runner(), None, args)
+                    try:
+                        common.tensor_parallel_entry(Runner(), None, args)
+                    except BaseException:
+                        # A plain uncaught exception would also fail torchrun.
+                        if rank == 1:
+                            with open(os.path.join({tmp!r}, "escaped"), "w") as f:
+                                f.write(stage)
+                        raise
                 """,
             )
             with self.assertRaisesRegex(subprocess.CalledProcessError, "exit status"):
                 common.run_tp_worker_group([script], 2, 300, os.environ.copy())
             with open(os.path.join(tmp, "failure_stage")) as f:
                 self.assertEqual(f.read(), stage)
+            self.assertFalse((Path(tmp) / "escaped").exists())
             for rank in range(2):
                 with open(os.path.join(tmp, f"pid{rank}")) as f:
                     self._wait_until_dead(int(f.read()))
 
 
-# Runs huggingface.py with tiny checkpoints standing in for the registered models.
-TP_BENCHMARK_SCRIPT = """
+# Exercise driver accounting with one tiny Qwen3 checkpoint for both names.
+# test_tp_matches_unsharded_reference covers the distinct architectures.
+TP_BENCHMARK_SCRIPT = (
+    BENCHMARK_IMPORTS
+    + """
 import os
 from pathlib import Path
-
-if "LOCAL_RANK" in os.environ:
-    Path(__file__).with_name("pid" + os.environ["LOCAL_RANK"]).write_text(str(os.getpid()))
-import sys
-import types
 from unittest import mock
 
-benchmarks = types.ModuleType("benchmarks")
-benchmarks.__path__ = [os.path.join(os.environ["TP_TEST_REPO_ROOT"], "benchmarks")]
-sys.modules["benchmarks"] = benchmarks
+if "LOCAL_RANK" in os.environ:
+    pid = str(os.getpid())
+    Path(__file__).with_name("pid" + pid).write_text(pid)
 
 import transformers
 
@@ -2929,6 +3100,7 @@ with (
 ):
     huggingface.huggingface_main()
 """
+)
 
 
 @skipIfTorchDynamo("launches benchmark processes")
@@ -2942,7 +3114,7 @@ class TestHuggingFaceTensorParallelLaunch(TestCase):
         self.device = _tp_device()
         if self.device is None:
             raise unittest.SkipTest(
-                "requires CPU with Gloo or two CUDA devices with NCCL"
+                "requires Gloo without an accelerator or two CUDA devices with NCCL"
             )
 
     def _run_benchmark(self, tmp, *args):
@@ -2957,7 +3129,7 @@ class TestHuggingFaceTensorParallelLaunch(TestCase):
             for key, value in os.environ.items()
             if key not in ("RANK", "LOCAL_RANK", "WORLD_SIZE", "TORCHELASTIC_RUN_ID")
         }
-        env.update(TP_TEST_REPO_ROOT=str(REPO_ROOT), TP_TEST_CHECKPOINT=checkpoint)
+        env["TP_TEST_CHECKPOINT"] = checkpoint
         output = os.path.join(tmp, "results.csv")
         with subprocess.Popen(
             [
@@ -2973,8 +3145,8 @@ class TestHuggingFaceTensorParallelLaunch(TestCase):
                 "--batch-size=2",
                 "--prompt-length=5",
                 f"--output={output}",
-                # Below the outer timeout, so the driver stops its torchrun group.
-                "--timeout=600",
+                # Two sequential groups can each take 300s plus 95s to stop.
+                "--timeout=300",
                 *args,
             ],
             env=env,
@@ -2985,12 +3157,14 @@ class TestHuggingFaceTensorParallelLaunch(TestCase):
             try:
                 self.assertEqual(driver.wait(timeout=900), 0)
             finally:
-                # The driver and torchrun share a group. Rank processes have
-                # separate sessions and are reaped by _worker_directory.
-                try:
-                    os.killpg(driver.pid, signal.SIGKILL)
-                except ProcessLookupError:
-                    pass
+                if driver.poll() is None:
+                    # The driver forwards termination to its separate torchrun session.
+                    driver.terminate()
+                    try:
+                        driver.wait(timeout=105)
+                    except subprocess.TimeoutExpired:
+                        driver.kill()
+                        driver.wait()
         with open(output) as f:
             return list(csv.DictReader(f))
 
