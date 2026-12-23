@@ -352,6 +352,13 @@ class CustomOpDef:
         self._disabled_kernel: set = set()
         self._used_triton_kernels: list[Any] = list()
         OPDEFS[self._qualname] = self
+        # Rebind any live CustomOpDefs previously created for this qualname so
+        # callers still holding them use the new OpOverload instead of one
+        # whose OperatorDef was destroyed by get_library_allowing_overwrite.
+        all_opdefs = _ALL_OPDEFS.setdefault(self._qualname, weakref.WeakSet())
+        for old in list(all_opdefs):
+            old._opoverload = self._opoverload
+        all_opdefs.add(self)
 
     @property
     def _qualname(self) -> str:
@@ -1206,6 +1213,7 @@ def increment_version(val: Any) -> None:
 
 OPDEF_TO_LIB: dict[str, "torch.library.Library"] = {}
 OPDEFS: weakref.WeakValueDictionary = weakref.WeakValueDictionary()
+_ALL_OPDEFS: dict[str, weakref.WeakSet["CustomOpDef"]] = {}
 
 
 def get_library_allowing_overwrite(

@@ -466,6 +466,10 @@ class TORCH_API OperatorHandle {
     return operatorDef_->op.hasSchema();
   }
 
+  uint64_t schemaGeneration() const {
+    return operatorDef_->op.schemaGeneration();
+  }
+
   const FunctionSchema& schema() const {
     return operatorDef_->op.schema();
   }

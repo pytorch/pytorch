@@ -2687,6 +2687,178 @@ TORCH_LIBRARY(_test_pyobject_dispatch_cpp_fallback_torch_function, m) {
         with RedispatchMode():
             self.assertEqual(op(x), torch.full((2,), 3.0))
 
+    @skipIfTorchDynamo("PyObject dispatch test is eager-only")
+    def test_pyobject_dispatch_custom_op_schema_overwrite(self):
+        x = torch.ones(2)
+
+        # Growing arity: calling the superseded CustomOpDef must not read out
+        # of bounds against the wider live schema / DispatchKeyExtractor.
+        @torch.library.custom_op(
+            f"{self.test_ns}::pyobject_dispatch_overwrite_grow",
+            mutates_args=(),
+        )
+        def op_old(a: Tensor, flag: bool = True) -> Tensor:
+            return a + 1
+
+        @torch.library.custom_op(
+            f"{self.test_ns}::pyobject_dispatch_overwrite_grow",
+            mutates_args=(),
+        )
+        def op_new(a: Tensor, flag: bool = True, scale: float = 2.0) -> Tensor:
+            return a * scale
+
+        self.assertEqual(op_old(x), x * 2.0)
+        self.assertEqual(op_old(x, scale=3.0), x * 3.0)
+        self.assertEqual(op_new(x), x * 2.0)
+
+        # Shrinking arity: calling the superseded CustomOpDef must still
+        # extract dispatch keys from argument 0 rather than a shifted slot.
+        @torch.library.custom_op(
+            f"{self.test_ns}::pyobject_dispatch_overwrite_shrink",
+            mutates_args=(),
+        )
+        def op_wide(a: Tensor, flag: bool = True, scale: float = 2.0) -> Tensor:
+            return a * scale
+
+        @torch.library.custom_op(
+            f"{self.test_ns}::pyobject_dispatch_overwrite_shrink",
+            mutates_args=(),
+        )
+        def op_narrow(a: Tensor, flag: bool = True) -> Tensor:
+            return a + 1
+
+        @op_narrow.register_kernel("cpu")
+        def _(a, flag=True):
+            return a * 10
+
+        self.assertEqual(op_wide(x), x * 10)
+        self.assertEqual(op_narrow(x), x * 10)
+
+        # Same arity, different argument and return types: the stale wrapper
+        # must validate against the live schema instead of its cached one.
+        @torch.library.custom_op(
+            f"{self.test_ns}::pyobject_dispatch_overwrite_same_arity",
+            mutates_args=(),
+        )
+        def op_int(a: Tensor, n: int = 1) -> Tensor:
+            return a + n
+
+        @torch.library.custom_op(
+            f"{self.test_ns}::pyobject_dispatch_overwrite_same_arity",
+            mutates_args=(),
+        )
+        def op_str(a: Tensor, s: str = "hi") -> tuple[Tensor, int]:
+            return a + 1, len(s)
+
+        self.assertEqual(op_int(x), (x + 1, 2))
+        self.assertEqual(op_int(x, "abc"), (x + 1, 3))
+        with self.assertRaisesRegex(RuntimeError, "Expected a value of type 'str'"):
+            op_int(x, 123)
+
+        # Multiple overwrites, even if intermediate CustomOpDefs are GC'd.
+        @torch.library.custom_op(
+            f"{self.test_ns}::pyobject_dispatch_overwrite_chain",
+            mutates_args=(),
+        )
+        def chain_1(a: Tensor) -> Tensor:
+            return a + 1
+
+        @torch.library.custom_op(
+            f"{self.test_ns}::pyobject_dispatch_overwrite_chain",
+            mutates_args=(),
+        )
+        def chain_2(a: Tensor, n: int = 2) -> Tensor:
+            return a + n
+
+        del chain_2
+        gc.collect()
+
+        @torch.library.custom_op(
+            f"{self.test_ns}::pyobject_dispatch_overwrite_chain",
+            mutates_args=(),
+        )
+        def chain_3(a: Tensor, n: int = 2, scale: float = 3.0) -> Tensor:
+            return (a + n) * scale
+
+        self.assertEqual(chain_1(x), (x + 2) * 3.0)
+        self.assertEqual(chain_1(x, scale=4.0), (x + 2) * 4.0)
+        self.assertIs(chain_1._opoverload, chain_3._opoverload)
+
+    @skipIfTorchDynamo("PyObject dispatch test is eager-only")
+    @skipIfCrossRef
+    def test_pyobject_dispatch_library_schema_change(self):
+        x = torch.ones(2)
+        keyset = torch._C.DispatchKeySet(torch._C.DispatchKey.CPU)
+
+        # Keep a separate Library holding an impl so OperatorDef stays alive
+        # across lib1._destroy(); otherwise Dispatcher::cleanup() frees it and
+        # any existing OperatorHandle becomes dangling.
+        impl_lib = self.lib()
+        impl_lib.impl("pyobject_dispatch_lib_schema_change", lambda x: x + 1, "CPU")
+
+        lib1 = torch.library.Library(self.test_ns, "FRAGMENT")  # noqa: SCOPED_LIBRARY
+        lib1.define("pyobject_dispatch_lib_schema_change(Tensor x) -> Tensor")
+        op = self.ns().pyobject_dispatch_lib_schema_change.default
+        op._enable_pyobj_dispatch(True)
+        redispatch = op._pyobj_dispatcher.redispatch
+        redispatch_below = op._pyobj_dispatcher.redispatch_below_autograd
+        self.assertEqual(op(x), x + 1)
+
+        # Deregistering the schema without re-registering must fall back to C++
+        # dispatch and raise rather than using stale schema_info.
+        lib1._destroy()
+        with self.assertRaisesRegex(RuntimeError, "doesn't have a schema registered"):
+            op(x)
+        with self.assertRaisesRegex(RuntimeError, "doesn't have a schema registered"):
+            redispatch(keyset, x)
+        with self.assertRaisesRegex(RuntimeError, "doesn't have a schema registered"):
+            redispatch_below(keyset, x)
+
+        # Re-registering with a wider schema must work through the old
+        # OpOverload and its previously created redispatch callables.
+        lib2 = self.lib()
+        lib2.define(
+            "pyobject_dispatch_lib_schema_change(Tensor x, int n=3) -> Tensor[]"
+        )
+        lib2.impl(
+            "pyobject_dispatch_lib_schema_change",
+            lambda x, n=3: (x + n,),
+            "CPU",
+        )
+        self.assertEqual(op(x), [x + 3])
+        self.assertIsInstance(op(x), list)
+        self.assertEqual(op(x, 5), [x + 5])
+        self.assertEqual(redispatch(keyset, x), [x + 3])
+        self.assertIsInstance(redispatch(keyset, x), list)
+        self.assertEqual(redispatch_below(keyset, x, 5), [x + 5])
+
+        # Shrinking arity through a stale OpOverload must also fall back rather
+        # than extracting dispatch keys from a shifted argument slot.
+        shrink_impl = self.lib()
+        shrink_impl.impl(
+            "pyobject_dispatch_lib_schema_shrink",
+            lambda x, *args: x + 1,
+            "CompositeExplicitAutograd",
+        )
+        shrink_impl.impl(
+            "pyobject_dispatch_lib_schema_shrink",
+            lambda x, *args: x * 10,
+            "CPU",
+        )
+        lib_wide = torch.library.Library(self.test_ns, "FRAGMENT")  # noqa: SCOPED_LIBRARY
+        lib_wide.define(
+            "pyobject_dispatch_lib_schema_shrink(Tensor x, bool flag=True, float scale=2.0) -> Tensor"
+        )
+        op_wide = self.ns().pyobject_dispatch_lib_schema_shrink.default
+        op_wide._enable_pyobj_dispatch(True)
+        self.assertEqual(op_wide(x), x * 10)
+        lib_wide._destroy()
+        lib_narrow = self.lib()
+        lib_narrow.define(
+            "pyobject_dispatch_lib_schema_shrink(Tensor x, bool flag=True) -> Tensor"
+        )
+        self.assertEqual(op_wide(x), x * 10)
+
     def test_functionalize_error(self):
         with torch.library._scoped_library(self.test_ns, "FRAGMENT") as lib:
             lib.define("foo(Tensor(a!) x) -> Tensor(a!)")
