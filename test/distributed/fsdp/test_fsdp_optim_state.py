@@ -332,11 +332,6 @@ class TestFSDPOptimState(FSDPTestContinuous):
 
     @classmethod
     def setUpClass(cls):
-        accelerator = torch.accelerator.current_accelerator()
-        if torch.device(cls.device_type) != accelerator:
-            raise unittest.SkipTest(
-                f"FSDP workers use {accelerator}, not {cls.device_type}"
-            )
         if torch.accelerator.device_count() < 2:
             raise unittest.SkipTest("Requires at least two accelerators")
         super().setUpClass()
