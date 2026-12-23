@@ -29,6 +29,18 @@ def coalesced_co_lines(code):
 
 
 class BytecodeTests(torch._dynamo.test_case.TestCase):
+    def test_instruction_compares_by_identity(self):
+        a, b = (
+            bytecode_transformation.create_instruction("LOAD_CONST", argval=1)
+            for _ in range(2)
+        )
+        self.assertEqual(a, a)
+        self.assertNotEqual(a, b)
+        index = {a: 0, b: 1}
+        a.argval = 2
+        self.assertEqual((index[a], index[b]), (0, 1))
+        self.assertEqual([a, b].index(b), 1)
+
     def test_get_const_index_uses_identity(self):
         first = []
         equal_but_distinct = []

@@ -67,7 +67,8 @@ class InstructionExnTabEntry:
         )
 
 
-@dataclasses.dataclass(slots=True)
+# eq=False keeps the default __eq__ and __hash__, which compare by identity.
+@dataclasses.dataclass(slots=True, eq=False)
 class Instruction:
     """A mutable version of dis.Instruction"""
 
@@ -84,12 +85,6 @@ class Instruction:
     target: Optional["Instruction"] = None
     exn_tab_entry: InstructionExnTabEntry | None = None
     argrepr: str | None = None
-
-    def __hash__(self) -> int:
-        return id(self)
-
-    def __eq__(self, other: object) -> bool:
-        return id(self) == id(other)
 
     def short_inst_repr(self) -> str:
         return f"Instruction(opname={self.opname}, offset={self.offset})"
