@@ -179,18 +179,7 @@ _skip_unsupported_config = decorateIf(
 )
 
 
-class _FSDPStateDictTestMixin:
-    @classmethod
-    def setUpClass(cls):
-        accelerator = torch.accelerator.current_accelerator()
-        if torch.device(cls.device_type) != accelerator:
-            raise unittest.SkipTest(
-                f"FSDP workers use {accelerator}, not {cls.device_type}"
-            )
-        super().setUpClass()
-
-
-class TestFSDPStateDict(_FSDPStateDictTestMixin, FSDPTestContinuous):
+class TestFSDPStateDict(FSDPTestContinuous):
     hw_classification = HardwareClassification.ACCELERATOR
     _do_cuda_non_default_stream = False
 
@@ -1361,7 +1350,7 @@ class TestFSDPStateDict(_FSDPStateDictTestMixin, FSDPTestContinuous):
         dist.barrier()
 
 
-class TestFSDPStateDict4GPUs(_FSDPStateDictTestMixin, FSDPTest):
+class TestFSDPStateDict4GPUs(FSDPTest):
     hw_classification = HardwareClassification.ACCELERATOR
     _do_cuda_non_default_stream = False
 
