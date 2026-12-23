@@ -3,6 +3,8 @@
 
 import json
 import os
+import subprocess
+import sys
 import tempfile
 import unittest
 import uuid
@@ -331,6 +333,21 @@ class XpuProfilerTest(TestCase):
             for i in range(torch.xpu.device_count())
         ]
         self.assertEqual(extensions["XPUPTI_TORCH_DEVICE_UUIDS"].split(","), expected)
+
+    @unittest.skipIf(not TEST_XPU, "test requires XPU")
+    def test_profiler_start_leaves_torch_xpu_uninitialized(self):
+        """Lazy init sets up the caching allocator, after which it can no
+        longer be swapped, so starting the profiler must not trigger it."""
+        script = """\
+import torch
+from torch.profiler import profile, ProfilerActivity
+
+with profile(activities=[ProfilerActivity.CPU, ProfilerActivity.XPU]):
+    print("initialized:", torch.xpu.is_initialized())
+"""
+        # A fresh process: the other tests have initialized torch.xpu here.
+        output = subprocess.check_output([sys.executable, "-c", script], text=True)
+        self.assertIn("initialized: False", output.splitlines())
 
     @unittest.skipIf(not TEST_XPU, "test requires XPU")
     def test_trace_device_properties_follow_torch_xpu_indices(self):
