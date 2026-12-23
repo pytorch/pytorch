@@ -58,6 +58,7 @@ from ..remote_cache import (
     RemoteCache,
     RemoteCacheJsonSerde,
 )
+from .benchmark_file_cache import record_remote_winner, record_winner, record_write
 from .hints import InductorMeta, KERNEL_CONFIGS_NAME
 from .triton_compat import Config, HAS_WARP_SPEC
 
@@ -186,7 +187,7 @@ class AutotuneCache:
             recorder.record(data)
 
     # Read the best config options from the most local cache and return it.
-    def _read(self) -> dict[str, JsonDataTy] | None:
+    def _read(self) -> tuple[dict[str, JsonDataTy], str | None] | None:
         if local_cache := self.local_cache:
             cache, key = local_cache
             AutotuneCacheBundler.sync()
@@ -203,7 +204,7 @@ class AutotuneCache:
                 AutotuneCacheBundler.put(key, best_config)
                 self._record_artifact(best_config)
                 if best_config:
-                    return best_config
+                    return best_config, key
 
         if remote_cache := self.remote_cache:
             cache, key = remote_cache
@@ -219,7 +220,7 @@ class AutotuneCache:
                 return None
             if best_config and isinstance(best_config, dict):
                 self._record_artifact(best_config)
-                return best_config
+                return best_config, None
 
         return None
 
@@ -228,10 +229,24 @@ class AutotuneCache:
     def read_best(
         self, inductor_meta: _InductorMetaTy, configs: list[Config]
     ) -> Config | None:
-        if best := self._read():
-            return _load_cached_autotuning(
+        if cached := self._read():
+            best, path = cached
+            result = _load_cached_autotuning(
                 dict(best), self.configs_hash, configs, inductor_meta
             )
+            if path is not None:
+                record_winner(path, result is not None, "stock_candidate_admission")
+            elif self.local_cache:
+                record_remote_winner(self.local_cache[1], best, result is not None)
+            elif (recorder := getattr(self, "artifact_recorder", None)) and (
+                root := os.environ.get("TORCHINDUCTOR_CACHE_DIR")
+            ):
+                record_remote_winner(
+                    os.path.join(root, recorder.key), best, result is not None
+                )
+            return result
+        if self.local_cache is not None:
+            record_winner(self.local_cache[1], False, "missing")
         return None
 
     # Set up local filesystem caching information
@@ -360,6 +375,7 @@ class AutotuneCache:
             cache, key = local_cache
             # pyrefly: ignore [bad-argument-type]
             cache.put(key, data)
+            record_write(key)
             # pyrefly: ignore [bad-argument-type]
             AutotuneCacheBundler.put(key, data)
 
