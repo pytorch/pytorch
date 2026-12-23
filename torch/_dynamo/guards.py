@@ -32,6 +32,7 @@ import io
 import itertools
 import logging
 import math
+import operator
 import pickle
 import sys
 import textwrap
@@ -165,9 +166,14 @@ from torch.utils.weak import TensorWeakRef
 from . import config, convert_frame, exc
 from .eval_frame import set_guard_error_hook
 from .source import (
+    _can_replay_key,
     _contains_nan,
+    _is_immutable_key,
+    _KEY_ENTRY_FIELDS,
     _key_nans,
     _key_needs_binding,
+    _KeyField,
+    _track_key_fields,
     AttrProxySource,
     AttrSource,
     CallFunctionNoArgsSource,
@@ -342,6 +348,37 @@ class KeyConstructor(NamedTuple):
     args: tuple[object, ...]
 
 
+@dataclasses.dataclass
+class _KeyLookups:
+    base: type
+    hashes: set[int] | None = dataclasses.field(default_factory=set)
+    fields: list[_KeyField] = dataclasses.field(default_factory=list)
+    dynamic: list[object] = dataclasses.field(default_factory=list)
+
+    def capture(self, key: object) -> None:
+        if self.hashes is not None:
+            self.hashes.add(hash(key))
+        if not _track_key_fields(key, self.fields):
+            self.dynamic.append(key)
+
+
+def _fields_match(fields: list[_KeyField]) -> bool:
+    for entry, cls, field, expected in fields:
+        if type(entry) is not cls or getattr(entry, field) is not expected:
+            return False
+    return True
+
+
+def _materialize_key(probe: object, resolve: Callable[[object], Any]) -> Any:
+    if type(probe) is tuple:
+        return tuple(_materialize_key(item, resolve) for item in probe)
+    if isinstance(probe, KeyConstructor):
+        return probe.constructor(
+            *(_materialize_key(item, resolve) for item in probe.args)
+        )
+    return resolve(probe)
+
+
 class NativeMethodMetadata(NamedTuple):
     # Pickled by reference, so it is the loading process's class.
     receiver: type
@@ -488,6 +525,7 @@ def _get_closure_vars() -> dict[str, object]:
             "___key_to_id": key_to_id,
             "___dict_version": dict_version,
             "___dict_contains": lambda a, b: dict.__contains__(b, a),
+            "___can_replay_key": _can_replay_key,
             "___ordered_dict_order": _ordered_dict_order,
             "___tuple_iterator_len": tuple_iterator_len,
             "___normalize_count_iter": normalize_count_iter,
@@ -505,6 +543,9 @@ def _get_closure_vars() -> dict[str, object]:
             "__math_isnan": math.isnan,
             "__numpy_isnan": None if np is None else np.isnan,
             "inf": float("inf"),
+            "MappingKey": pytree.MappingKey,
+            "SequenceKey": pytree.SequenceKey,
+            "GetAttrKey": pytree.GetAttrKey,
             "__load_module": importlib.import_module,
             "utils_device": torch.utils._device,
             "device": torch.device,
@@ -855,14 +896,6 @@ def _native_subscript_matches(
 ) -> bool:
     slot, absent_key = metadata
     cls = slot.__objclass__
-    if (cls is tuple or cls is collections.deque) and absent_key is None:
-        # A subclass may have acquired an override after we chose native indexing.
-        if type(type(value)) is not type:
-            return False
-        for base in type(value).__mro__:
-            if "__getitem__" in base.__dict__:
-                return base.__dict__["__getitem__"] is slot
-        return False
     if (
         type(value) is not cls
         or get_type_dict_no_user_code(cls).get("__getitem__") is not slot
@@ -912,9 +945,7 @@ class GuardBuilder(GuardBuilderBase):
     def __init__(
         self,
         f_code: types.CodeType,
-        id_ref: Callable[[object, str], int],
         source_ref: Callable[[Source], str],
-        lookup_weakrefs: Callable[[object], weakref.ref[object] | None],
         local_scope: dict[str, object],
         global_scope: dict[str, object],
         guard_manager: GuardManagerWrapper,
@@ -925,9 +956,7 @@ class GuardBuilder(GuardBuilderBase):
         | None = None,
     ) -> None:
         self.f_code = f_code
-        self.id_ref = id_ref
         self.source_ref = source_ref
-        self.lookup_weakrefs = lookup_weakrefs
         self.scope: dict[str, dict[str, object]] = {"L": local_scope, "G": global_scope}
         self.src_get_value_cache: dict[Source, object] = {}
         # An EMPTY dict is a scope, not the absence of one: falling back on a
@@ -985,22 +1014,38 @@ class GuardBuilder(GuardBuilderBase):
             dict_obj = self.get(source)
             self.key_order_guarded_dict_ids.add(id(dict_obj))
 
-        # Keep track of weak references of objects with ID_MATCH guard. This
-        # info is stored alongside optimized_code and guard_manager and is used to
-        # limit the number of cache entries with same ID_MATCH'd object.
-        self.id_matched_objs: dict[str, ReferenceType[object]] = {}
-
         # Save the guard managers to avoid repeatedly traversing sources.
         self._cached_guard_managers: dict[str, GuardManager] = {}
         self._cached_duplicate_input_guards: set[tuple[str, str]] = set()
         self.epilogue_checks: dict[str, str] = {}
-        self.nan_keys: dict[int, tuple[str, float | complex]] = {}
+        self.nan_keys: dict[int, tuple[Guard, str, float | complex]] = {}
         self.guarded_keys: list[collections.abc.Iterable[object]] = []
+        self.replayable_containers: dict[Source, _KeyLookups | None] = {}
         self.guard_literals: dict[str, object] = {}
+        self.nonportable_key: str | None = None
         self.guard_nn_modules = config.guard_nn_modules and justknobs_check(
             "pytorch/compiler:guard_nn_modules"
         )
         self.already_added_code_parts: OrderedSet[str] = OrderedSet()
+
+    def id_ref(self, obj: object, obj_str: str) -> int:
+        obj_id = id(obj)
+        refs = self.guard_manager.invalidation_refs
+        if obj_id not in refs:
+            # An immortal guarded type must not keep the cache entry alive.
+            manager_ref = weakref.ref(self.guard_manager)
+            is_finalizing = sys.is_finalizing
+
+            def invalidate(_: ReferenceType[object]) -> None:
+                if not is_finalizing() and (manager := manager_ref()) is not None:
+                    reason = f"Cache line invalidated because {obj_str} got deallocated"
+                    _invalidate_cache_entry(manager, DeletedGuardManagerWrapper(reason))
+
+            try:
+                refs[obj_id] = weakref.ref(obj, invalidate)
+            except TypeError:
+                pass  # Some objects, e.g. bool, cannot be weakly referenced.
+        return obj_id
 
     def guard_on_dict_keys_and_ignore_order(
         self, example_value: dict[Any, Any], guard: Guard
@@ -1929,7 +1974,9 @@ class GuardBuilder(GuardBuilderBase):
             val, get_verbose_code_parts(code, guard), guard.user_stack
         )
 
-    def _bind_key(self, name: str, value: object) -> str:
+    def _bind_key(self, name: str, value: object, source: str) -> str:
+        if self.save_guards and self.nonportable_key is None and _contains_nan(value):
+            self.nonportable_key = source
         self.guard_literals[name] = value
         return name
 
@@ -1937,7 +1984,7 @@ class GuardBuilder(GuardBuilderBase):
         current = source
         while isinstance(current, ChainedSource):
             if isinstance(current, DictGetItemSource) and current.key_name:
-                self._bind_key(current.key_name, current.index)
+                self._bind_key(current.key_name, current.index, current.name)
             current = current.base
         return self.arg_ref(source.name)
 
@@ -1949,13 +1996,19 @@ class GuardBuilder(GuardBuilderBase):
     def NAN_KEY_ALIAS(self, guard: Guard, *, group: int, key: float | complex) -> None:
         source = guard.originating_source
         ref = (
-            self._bind_key(f"___nan_{group}", key)
+            self._bind_key(f"___nan_{group}", key, "NAN_KEY_ALIAS")
             if isinstance(source, GlobalStateSource)
             else self._source_ref(source)
         )
-        other, _ = self.nan_keys.setdefault(group, (ref, key))
-        if other != ref:
+        first, other, _ = self.nan_keys.setdefault(group, (guard, ref, key))
+        if other == ref:
+            return
+        if isinstance(source, GlobalStateSource) or isinstance(
+            first.originating_source, GlobalStateSource
+        ):
             self._add_epilogue_check(f"{ref} is {other}", guard)
+        else:
+            self.DUPLICATE_INPUT(guard, first.originating_source)
 
     def _guard_nan_aliases(self) -> None:
         # Copies and mutations use the original keys captured by container guards.
@@ -1964,49 +2017,227 @@ class GuardBuilder(GuardBuilderBase):
             n for keys in self.guarded_keys for key in keys for n in _key_nans(key)
         )
         if pinned:
-            for group, (ref, n) in self.nan_keys.items():
+            for group, (guard, ref, n) in self.nan_keys.items():
                 if n in pinned:
-                    target = self._bind_key(f"___nan_{group}", n)
+                    target = self._bind_key(f"___nan_{group}", n, ref)
                     code = f"{ref} is {target}"
                 else:
-                    target = self._bind_key("___pinned_nans", pinned)
+                    target = self._bind_key("___pinned_nans", pinned, ref)
                     code = f"{ref} not in {target}"
-                self.epilogue_checks[code] = code
+                self._add_epilogue_check(code, guard)
         if len(self.nan_keys) > 1:
-            keys = ", ".join(ref for ref, _ in self.nan_keys.values())
-            code = f"len({{{keys}}}) == {len(self.nan_keys)}"
-            self.epilogue_checks[code] = code
+            first, _, _ = next(iter(self.nan_keys.values()))
+            keys = ", ".join(ref for _, ref, _ in self.nan_keys.values())
+            self._add_epilogue_check(f"len({{{keys}}}) == {len(self.nan_keys)}", first)
+
+    @functools.cached_property
+    def _probe_sources(self) -> set[Source]:
+        graph = self.check_fn_manager.output_graph
+        if graph is None:
+            return set()
+        return {
+            part
+            for guard in graph.guards
+            if guard.inner_create_fn() is GuardBuilder.COMPOSITE_KEY_CONTAINS
+            for part in pytree.tree_iter(_guard_create_fn_keyword(guard, "probe"))
+            if isinstance(part, Source)
+        }
+
+    def _guard_key_fields(self, guard: Guard, key: object) -> None:
+        fields: list[_KeyField] = []
+        _track_key_fields(key, fields)
+        for entry, cls, field, value in fields:
+            name = f"___entry_{len(self.guard_literals)}"
+            self._bind_key(name, entry, guard.name)
+            self._bind_key(f"{name}_field", value, guard.name)
+            self._add_epilogue_check(
+                f"type({name}) is {cls.__name__} and {name}.{field} is {name}_field",
+                guard,
+            )
+
+    def _guard_literal_keys(self, guard: Guard, value: Any) -> _KeyLookups | None:
+        """Guard the container and any keys used by native lookups."""
+        cls = type(value)
+        base = next(t for t in (dict, set, frozenset) if issubclass(cls, t))
+        keys = dict.keys if base is dict else base.__iter__
+        # A dict version covers storage, but PyTree fields can change in place.
+        versions_without_fields: set[int] = set()
+        versions_with_fields: dict[int, list[_KeyField]] = {}
+
+        if not all(map(_can_replay_key, keys(value))):
+            for key in keys(value):
+                self._guard_key_fields(guard, key)
+            if base is dict:
+                self.DICT_VERSION(guard)
+            return None
+
+        lookups = _KeyLookups(base)
+        snapshot: tuple[Any, list[_KeyField]] | None = None
+
+        def check_keys(container: Any) -> bool:
+            nonlocal snapshot
+            if type(container) is not cls or not _fields_match(lookups.fields):
+                return False
+            if lookups.dynamic and not all(map(_can_replay_key, lookups.dynamic)):
+                return False
+            version = None
+            if base is dict:
+                if not dict.__len__(container):
+                    return True
+                version = dict_version(container)
+                if version in versions_without_fields:
+                    return True
+                cached = versions_with_fields.get(version)
+                if cached is not None:
+                    if _fields_match(cached):
+                        return True
+                    versions_with_fields.pop(version, None)
+            elif snapshot is not None:
+                items, expected = snapshot
+                if container is items or (
+                    base.__len__(container) == len(items)
+                    and all(map(operator.is_, keys(container), items))
+                ):
+                    if _fields_match(expected):
+                        return True
+                return all(map(_can_replay_key, keys(container)))
+
+            fields: list[_KeyField] = []
+            checked: list[_KeyField] = []
+            remaining = iter(keys(container))
+            for key in remaining:
+                if not _track_key_fields(key, checked):
+                    # Inherited hash and comparison methods can change on the class.
+                    return _can_replay_key(key) and all(map(_can_replay_key, remaining))
+                if checked:
+                    # PyTree entries compare fields only on a hash collision.
+                    # A NaN in the probe can have a new hash on each call.
+                    if lookups.hashes is None or hash(key) in lookups.hashes:
+                        fields.extend(checked)
+                    checked.clear()
+
+            # Version numbers cost less to cache than references to live keys.
+            if version is not None and not fields:
+                if len(versions_without_fields) >= 128:
+                    versions_without_fields.pop()
+                versions_without_fields.add(version)
+                return True
+
+            if version is not None:
+                versions_with_fields[version] = fields
+                if len(versions_with_fields) > 8:
+                    versions_with_fields.pop(next(iter(versions_with_fields)), None)
+            else:
+                snapshot = (
+                    container if cls is frozenset else tuple(keys(container)),
+                    fields,
+                )
+            return True
+
+        manager = self.get_guard_manager(guard)
+        ref = self._source_ref(guard.originating_source)
+        code = f"___check_literal_keys({ref})"
+        verbose = get_verbose_code_parts(code, guard)
+        if isinstance(manager, DictGuardManager):
+            # Positional accessors don't look up keys or support leaf guards.
+            self.add_python_lambda_leaf_guard_to_root(
+                [code],
+                verbose,
+                _get_closure_vars()
+                | self.guard_literals
+                | {"___check_literal_keys": check_keys},
+            )
+        else:
+            manager.add_lambda_guard(check_keys, verbose, guard.user_stack)  # noqa: LAMBDA_GUARD
+        return lookups
 
     @disable_subgraph_reuse
-    def NAN_KEY_CONTAINS(
-        self, guard: Guard, /, *, probe: object, present: bool, container_type: type
+    def COMPOSITE_KEY_CONTAINS(
+        self,
+        guard: Guard,
+        /,
+        *,
+        probe: object,
+        present: bool,
+        access: DictGetItemSource | None,
     ) -> None:
+        """Replay a probe of literals, sources, tuples and nested KeyConstructors."""
+
         def render(value: object) -> str:
             if type(value) is tuple:
                 return "(" + "".join(f"{render(x)}," for x in value) + ")"
             if isinstance(value, KeyConstructor):
-                cls = value.constructor
-                if issubclass(cls, tuple) and cls is not torch.Size:
-                    return f"tuple.__new__({render(cls)}, {render(value.args)})"
-                name = cls.__name__
-                if cls.__module__ != "builtins":
-                    name = f"{cls.__module__}.{name}"
+                name = value.constructor.__name__
                 return f"{name}({', '.join(map(render, value.args))})"
             if isinstance(value, Source):
-                if self.save_guards:
-                    self.check_fn_manager._record_additional_source(value)
-                return self._source_ref(value)
-            if _key_needs_binding(value):
-                return self._bind_key(f"___literal_{len(self.guard_literals)}", value)
-            return repr(value)
+                ref = self._source_ref(value)
+                value = self.get(value)
+            elif _is_immutable_key(value) and not _key_needs_binding(value):
+                return repr(value)
+            else:
+                ref = self._bind_key(
+                    f"___literal_{len(self.guard_literals)}", value, guard.name
+                )
+            if not _is_immutable_key(value):
+                self._add_epilogue_check(f"___can_replay_key({ref})", guard)
+            return ref
 
-        ref = self._source_ref(guard.originating_source)
+        def resolve(part: object) -> Any:
+            if isinstance(part, Source):
+                if self.save_guards:
+                    self.check_fn_manager._record_additional_source(part)
+                return self.get(part)
+            return part
+
+        source = guard.originating_source
+        value = self.get(guard)
+        key = _materialize_key(probe, resolve)
+        if source not in self.replayable_containers:
+            self.replayable_containers[source] = self._guard_literal_keys(guard, value)
+        lookups = self.replayable_containers[source]
+        if lookups is None:
+            # Replaying a lookup can call user equality twice. Specialize
+            # the NaNs in the probe even when the initial lookup missed.
+            self._guard_key_fields(guard, key)
+            self.guarded_keys.append((key,))
+            return
+        base = lookups.base
+        fixed = not _contains_nan(key)
+        if fixed:
+            lookups.capture(key)
+        elif access is None:
+            lookups.hashes = None
+        if access is not None:
+            # Use one accessor even when the selected value is unused.
+            self._source_ref(access)
+            self.get_guard_manager_from_source(access)
+            # PyTree fields can change while the accessor still finds its original key.
+            lookups.capture(access.index)
+            if not fixed and not _is_immutable_key(access.index):
+                self._add_epilogue_check(
+                    f"{render(probe)} == {render(access.index)}", guard
+                )
+            return
+
+        # Positional dict guards check key safety only in the epilogue.
+        if (
+            fixed
+            and type(value) is base
+            and not isinstance(self.get_guard_manager(guard), DictGuardManager)
+        ):
+            if base is dict:
+                guard_fn = self.DICT_CONTAINS if present else self.DICT_NOT_CONTAINS
+            else:
+                guard_fn = self.SET_CONTAINS if present else self.SET_NOT_CONTAINS
+            guard_fn(guard, key)
+            return
+        ref = self._source_ref(source)
         key = render(probe)
-        if type(self.get(guard)) is container_type:
+        if type(value) is base:
             op = "in" if present else "not in"
             code = f"{key} {op} {ref}"
         else:
-            code = f"{container_type.__name__}.__contains__({ref}, {key}) is {present}"
+            code = f"{base.__name__}.__contains__({ref}, {key}) is {present}"
         self._add_epilogue_check(code, guard)
         self._set_guard_export_info(guard, [code])
 
@@ -2254,6 +2485,12 @@ class GuardBuilder(GuardBuilderBase):
         ref = self.arg_ref(guard)
         val = self.get(guard)
         id_val = self.id_ref(val, guard.name)
+        if (
+            type(guard.originating_source) is NonSerializableSetGetItemSource
+            and id_val not in self.guard_manager.invalidation_refs
+        ):
+            # Slotted keys have no weak reference to invalidate a recycled address.
+            self._bind_key(f"___key_{len(self.guard_literals)}", val, guard.name)
         type_repr = _safe_type_repr(val if inspect.isclass(val) else type(val))
         code = f"___check_obj_id({ref}, {id_val}), type={type_repr}"
         self._set_guard_export_info(guard, [code], provided_func_name="ID_MATCH")
@@ -2271,9 +2508,9 @@ class GuardBuilder(GuardBuilderBase):
             # Increase the scope of ID_MATCH'd objects.
             if isinstance(val, torch.nn.Module):
                 local_name = guard.originating_source.local_name
-                weak_id = self.lookup_weakrefs(val)
-                if weak_id is not None:
-                    self.id_matched_objs[local_name] = weak_id
+                if id_val in self.guard_manager.invalidation_refs:
+                    # Cache size checks compare plain weakrefs by identity.
+                    self.guard_manager.id_matched_objs[local_name] = weakref.ref(val)
 
     @register_guard_check_spec(
         get_metadata_fn=lambda guard, value: None,
@@ -2635,10 +2872,30 @@ class GuardBuilder(GuardBuilderBase):
             val = deepcopy(val)
 
         verbose_code_parts = get_verbose_code_parts(code, guard)
+        is_entry = type(type(val)) is type and type(val) in _KEY_ENTRY_FIELDS
         if type(val) is set or type(val) is frozenset:
             self.guarded_keys.append(val)
-        elif type(val) is pytree.MappingKey:
+        elif is_entry:
             self.guarded_keys.append((val,))
+        if type(val) is frozenset or is_entry:
+            source = guard.originating_source
+            while (
+                isinstance(source, ChainedSource) and source not in self._probe_sources
+            ):
+                source = source.base
+            if source in self._probe_sources and _can_replay_key(val):
+                # EQUALS_MATCH skips identical objects. Otherwise a replacement
+                # can run a user-defined comparison before the lookup guard.
+                def comparable(other: Any) -> bool:
+                    return other is val or (
+                        _can_replay_key(val) and _can_replay_key(other)
+                    )
+
+                self.get_guard_manager(guard).add_lambda_guard(  # noqa: LAMBDA_GUARD
+                    comparable,
+                    get_verbose_code_parts(f"___can_replay_key({ref})", guard),
+                    guard.user_stack,
+                )
         if type(val) is frozenset and _contains_nan(val) and not recompile_hint:
             recompile_hint = "NaNs in a frozenset only match the same NaN objects."
         if recompile_hint:
@@ -5132,11 +5389,6 @@ def pickle_guards_state(
     return buf.getvalue()
 
 
-# NB: Naively, you'd expect this to only be a function that produces
-# the callable that constitutes the guard.  However, there is some
-# delicate handling for invalidating this check function when the
-# locals/globals get invalidated, so there's some extra state
-# we have to hold in this manager class.
 class CheckFunctionManager:
     def __init__(
         self,
@@ -5153,7 +5405,6 @@ class CheckFunctionManager:
         guard_build_local_state: Any | None = None,
     ) -> None:
         guards = output_graph.guards if output_graph else None
-        self._weakrefs: dict[int, ReferenceType[object]] = {}
 
         existing_diff_guard_sources = (
             update_diff_guard_managers_for_existing_cache_entries(cache_entries or [])
@@ -5190,8 +5441,14 @@ class CheckFunctionManager:
                 for keep, g in zip(_guard_filter_fn(guards), guards):
                     if not keep:
                         ret.append(False)
-                    elif g.guard_type == "ID_MATCH" and _contains_nan(g.value):
-                        # A lookup can select different values for two distinct NaNs.
+                    elif g.guard_type == "COMPOSITE_KEY_CONTAINS" or (
+                        g.guard_type == "ID_MATCH"
+                        and (
+                            type(g.orig_guard.originating_source)
+                            is NonSerializableSetGetItemSource
+                            or _contains_nan(g.value)
+                        )
+                    ):
                         # Keep the guard at runtime and bypass nonportable packages.
                         ret.append(True)
                     elif g.guard_type == "CLOSURE_MATCH":
@@ -5284,18 +5541,7 @@ class CheckFunctionManager:
             self.guard_manager = guard_manager
             self.compile_check_fn(builder, sorted_guards, guard_fail_fn)
 
-        # Keep track of weak references of objects with ID_MATCH guard. This
-        # info is stored alongside optimized_code and guard_manager and is used to
-        # limit the number of cache entries with same ID_MATCH'd object.
-        # TODO(anijain2305) - Currently this information is stored as an attr on
-        # the guard_manager itself to avoid changing CacheEntry data structure in
-        # eval_frame.c. In future, we should probably replace guard_manager with a
-        # queryable data structure such that this information is already present
-        # in some form.
-        self.guard_manager.id_matched_objs = builder.id_matched_objs
-
         guards_log.debug("%s", self.guard_manager)
-        self.guard_manager.id_matched_objs = builder.id_matched_objs
 
         # Check that the guard returns True. False means that we will always
         # recompile.
@@ -5374,15 +5620,6 @@ class CheckFunctionManager:
             "dynamo_cpp_guards_str",
             payload_fn=lambda: f"{self.guard_manager}\nGuard latency = {latency:.2f} us",
         )
-        # NB - We have to very careful of cleaning up here. Because of the
-        # invalidate function, we can create a weakref finalizer that keeps
-        # `self` alive for very long. Sometimes by mistake, we can run
-        # invalidate for a type/object (check id_ref method) that Python can
-        # leak by design, preventing us from calling the finalizer. In that
-        # case, the `self` will be alive even though the cache entry will be
-        # deleted (check invalidate method), which can cause a memory leak,
-        # e.g., not setting output_graph = None can keep hold of nn_modules.
-        self._weakrefs.clear()
         self.output_graph = None
 
     # serialize_guards still accepts an ID_MATCH, FUNCTION_MATCH, CLASS_MATCH or
@@ -5410,8 +5647,11 @@ class CheckFunctionManager:
         sorted_guards: list[Guard],
         output_graph: OutputGraphCommon,
     ) -> bytes:
-        if any(_contains_nan(key) for key in builder.guard_literals.values()):
-            raise exc.PackageError("Cannot serialize a guard on a constant NaN key.")
+        if builder.nonportable_key is not None:
+            raise exc.PackageError(
+                f"Cannot serialize the guard on {builder.nonportable_key}: "
+                "pickling a constant NaN or an input key loses its NaN identity."
+            )
 
         # We check whether our list of guards are serializable here
         for guard in sorted_guards:
@@ -5592,9 +5832,7 @@ class CheckFunctionManager:
 
         builder = GuardBuilder(
             f_code,
-            self.id_ref,
             source_ref,
-            self.lookup_weakrefs,
             output_graph.local_scope,
             output_graph.global_scope,
             guard_manager,
@@ -5878,39 +6116,6 @@ class CheckFunctionManager:
         self.guard_manager.no_tensor_aliasing_sources = (
             builder.no_tensor_aliasing_sources
         )
-
-    def invalidate(self, obj_str: str) -> None:
-        # Some tests reveal that CheckFunctionManager has no attribute
-        # guard_manager, but this case should not be of any concern.
-        # This case doesn't seem easy to repro.
-        if hasattr(self, "guard_manager") and not isinstance(
-            self.guard_manager, DeletedGuardManagerWrapper
-        ):
-            reason = f"Cache line invalidated because {obj_str} got deallocated"
-            deleted_guard_manager = DeletedGuardManagerWrapper(reason)
-            if _invalidate_cache_entry(self.guard_manager, deleted_guard_manager):
-                self.guard_manager = deleted_guard_manager
-
-    def id_ref(self, obj: object, obj_str: str) -> int:
-        """add a weakref, return the id"""
-        try:
-            if id(obj) not in self._weakrefs:
-                # We will clear the _weakrefs dict at the end of __init__
-                # function, which will delete the callbacks as well. Therefore,
-                # we are using a finalizer which is kept alive.
-                self._weakrefs[id(obj)] = weakref.ref(obj)
-                weakref.finalize(
-                    obj, functools.partial(self.invalidate, obj_str=obj_str)
-                )
-        except TypeError:
-            pass  # cannot weakref bool object
-        return id(obj)
-
-    def lookup_weakrefs(self, obj: object) -> weakref.ref[object] | None:
-        """Lookup the _weakrefs created in id_ref function for ID_MATCH'd objects"""
-        if id(obj) in self._weakrefs:
-            return self._weakrefs[id(obj)]
-        return None
 
 
 # this will only be used if cpp guards are disabled

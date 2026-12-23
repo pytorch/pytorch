@@ -62,6 +62,7 @@ from ..source import (
 from ..utils import (
     get_type_mro_no_user_code,
     has_custom_metaclass_accessor,
+    is_nan_literal,
     iter_mro_static_attrs,
     iter_mro_static_dicts,
     specialize_symnode,
@@ -109,6 +110,13 @@ def vt_identity_compare(
     right_known = right_val is not NO_SUCH_SUBOBJ
 
     if left_known and right_known:
+        if is_nan_literal(left_val) and is_nan_literal(right_val):
+            from ..symbolic_convert import InstructionTranslator
+
+            for item in (left, right):
+                value = item.unwrap()
+                if ConstantVariable.is_constant_vt(value) and value.source:
+                    value.guard_nan_identity(InstructionTranslator.current_tx())
         return (
             ConstantVariable.create(True)
             if left_val is right_val
@@ -1059,8 +1067,8 @@ def pynumber_float(
     # Fast path: if the value is already a float constant, return it directly.
     # Mirrors PyFloat_CheckExact fast path at the top of PyNumber_Float
     # (abstract.c:1641-1643).
-    if obj.is_python_constant() and isinstance(obj.as_python_constant(), float):
-        return ConstantVariable.create(float(obj.as_python_constant()))
+    if obj.is_python_constant() and type(obj.as_python_constant()) is float:
+        return obj
 
     if obj.tp_as_number.nb_float is not None:
         res = obj.nb_float_impl(tx)

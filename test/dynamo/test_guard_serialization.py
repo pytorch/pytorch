@@ -5474,7 +5474,11 @@ class TestGuardSerialization(TestGuardSerializationBase):
             with torch.autograd.graph.saved_tensors_hooks(*hooks()):
                 self._test_check_fn(ref, loaded, {"x": x}, False)
 
-    @parametrize("index", [1, torch.utils._pytree.MappingKey("item")])
+    @parametrize(
+        "index",
+        [1, torch.utils._pytree.MappingKey("item")],
+        name_fn=lambda i: type(i).__name__,
+    )
     def test_shape_env_tuple_dict_key(self, index):
         key = (0, index)
 
@@ -5494,10 +5498,11 @@ class TestGuardSerialization(TestGuardSerializationBase):
         n = float("nan")
         d = {(n,): None}
         ref, loaded = self._test_serialization(
-            "NAN_KEY_CONTAINS", fn, torch.ones(1), d, n
+            "COMPOSITE_KEY_CONTAINS", fn, torch.ones(1), d, n
         )
-        self._test_check_fn(ref, loaded, {"d": d, "n": n}, True)
-        self._test_check_fn(ref, loaded, {"d": d, "n": float("nan")}, False)
+        other = float("nan")
+        self._test_check_fn(ref, loaded, {"d": {(other,): None}, "n": other}, True)
+        self._test_check_fn(ref, loaded, {"d": d, "n": other}, False)
 
     def test_nan_key_alias(self):
         def fn(x, a, b):
@@ -5505,8 +5510,9 @@ class TestGuardSerialization(TestGuardSerializationBase):
 
         n = float("nan")
         ref, loaded = self._test_serialization("NAN_KEY_ALIAS", fn, torch.ones(1), n, n)
-        self._test_check_fn(ref, loaded, {"a": n, "b": n}, True)
-        self._test_check_fn(ref, loaded, {"a": n, "b": float("nan")}, False)
+        other = float("nan")
+        self._test_check_fn(ref, loaded, {"a": other, "b": other}, True)
+        self._test_check_fn(ref, loaded, {"a": n, "b": other}, False)
 
     def test_nan_key_constant_is_not_portable(self):
         n = float("nan")
@@ -5520,7 +5526,7 @@ class TestGuardSerialization(TestGuardSerializationBase):
 
         with self.assertRaisesRegex(torch._dynamo.exc.PackageError, "constant NaN"):
             self._test_serialization(
-                "NAN_KEY_CONTAINS",
+                "COMPOSITE_KEY_CONTAINS",
                 fn,
                 torch.ones(1),
                 {frozenset([n]): None},

@@ -3,6 +3,7 @@
 
 import collections
 import enum
+import gc
 import inspect
 import itertools
 import operator
@@ -3480,24 +3481,217 @@ class DictTests(torch._dynamo.test_case.TestCase):
         opt_fn = torch.compile(fn, backend="eager", fullgraph=True)
         self.assertEqual(fn(x), opt_fn(x))
 
-    def _check_nan_lookup(self, fn, cases, *, frames=2, dynamic=None):
+    def _check_key_lookup(self, fn, cases, *, frames=2, dynamic=None):
         counter = torch._dynamo.testing.CompileCounter()
         compiled = torch.compile(fn, backend=counter, fullgraph=True, dynamic=dynamic)
         for args in cases:
             self.assertEqual(compiled(*args), fn(*args))
         self.assertEqual(counter.frame_count, frames)
 
-    @parametrize("constructor", [dict, set, frozenset])
+    @parametrize(
+        "constructor", [dict, set, frozenset], name_fn=lambda cls: cls.__name__
+    )
     def test_nan_in_constructed_lookup(self, constructor):
-        def fn(x, container, item):
-            return x + ((item,) in container)
+        def fn(x, container, left, right):
+            return x + ((left,) in container) + 2 * ((right,) in container)
 
-        item = float("nan")
-        container = constructor({(item,): None})
+        a, b, c = float("nan"), float("nan"), float("nan")
+        container = constructor({(a,): None})
         x = torch.ones(1)
-        self._check_nan_lookup(
-            fn, [(x, container, n) for n in (item, float("nan"), float("nan"), item)]
+        # The two misses can share a graph even if they use the same NaN.
+        self._check_key_lookup(
+            fn, [(x, container, u, v) for u, v in ((a, b), (b, c), (b, b), (a, c))]
         )
+
+    @parametrize(
+        "number,fold",
+        [
+            subtest((float, float), name="float"),
+            subtest((float, lambda n: n.real), name="real"),
+            subtest((float, lambda n: +n), name="positive"),
+            subtest((float, lambda n: n.__pos__()), name="positive_slot"),
+            subtest((float, lambda n: n.conjugate()), name="conjugate"),
+            subtest((complex, complex), name="complex"),
+            subtest((float, lambda n: frozenset().union([n])), name="union"),
+        ],
+    )
+    def test_nan_in_folded_key(self, number, fold):
+        def fn(x, d, n):
+            return x + ((fold(n),) in d)
+
+        a, b = number("nan"), number("nan")
+        d = {(fold(a),): None}
+        self._check_key_lookup(fn, [(torch.ones(1), d, n) for n in (a, b, a)])
+
+    def test_nan_intersection_key(self):
+        def fn(x, d, n):
+            ((key, value),) = frozenset([(n, True)]).intersection([(n, 1)])
+            return x + ((key, type(value) is int) in d)
+
+        a, b = float("nan"), float("nan")
+        d = {(a, True): None}
+        self._check_key_lookup(fn, [(torch.ones(1), d, n) for n in (a, b, a)])
+
+    @parametrize("base", [dict, set, frozenset], name_fn=lambda cls: cls.__name__)
+    def test_nan_lookup_with_custom_equality(self, base):
+        calls = torch.zeros(())
+
+        class Key(int):
+            __hash__ = int.__hash__
+
+            def __eq__(self, other):
+                calls.add_(1)
+                return int.__eq__(self, other)
+
+        def fn(x, d, n):
+            return x + ((n, (1,)) in d)
+
+        counter = torch._dynamo.testing.CompileCounter()
+        compiled = torch.compile(fn, backend=counter, fullgraph=True)
+        x = torch.ones(1)
+        a, b = float("nan"), float("nan")
+        # torch.Size preserves int subclasses, including their comparisons.
+        key = (a, torch.Size([Key(1)]))
+        if base is dict:
+            d = {}
+            self.assertEqual(compiled(x, d, a), x)
+            d.update({key: None})
+        else:
+            self.assertEqual(compiled(x, base([(a, (1,))]), a), x + 1)
+            d = base([key])
+        for n in (b, a, b, a):
+            self.assertEqual(compiled(x, d, n), x + (n is a))
+        self.assertEqual(calls.item(), 2)
+        self.assertEqual(counter.frame_count, 3)
+
+    @parametrize("base", [dict, set, frozenset], name_fn=lambda cls: cls.__name__)
+    def test_stored_pytree_key(self, base):
+        from dataclasses import dataclass
+
+        from torch.utils._pytree import MappingKey
+
+        class Key:
+            def __hash__(self):
+                return 123
+
+            def __eq__(self, other):
+                return self is other
+
+            @property
+            def __class__(self):
+                raise AssertionError("Lookup inspected an unrelated key")
+
+        @dataclass(frozen=True)
+        class Entry:
+            tensor: torch.Tensor
+            key: Key
+
+        def fn(x, items, probe):
+            return x + (probe in items)
+
+        field = Entry(torch.ones(2), Key())
+        items = base({frozenset([MappingKey(field)]): None})
+        probe = frozenset([MappingKey(field)])
+        other = base({"other": None})
+        x = torch.ones(1)
+        self._check_key_lookup(
+            fn, [(x, items, probe), (x, items, "other"), (x, other, "other")], frames=3
+        )
+
+    def test_nan_lookup_replacement_skips_iteration(self):
+        calls = torch.zeros(())
+
+        class Container:
+            def __contains__(self, item):
+                return False
+
+            def __iter__(self):
+                calls.add_(1)
+                return iter(())
+
+        def fn(x, container, n):
+            return x + ((n,) in container)
+
+        x, n = torch.ones(1), float("nan")
+        self._check_key_lookup(fn, [(x, {(n,)}, n), (x, Container(), n)])
+        self.assertEqual(calls.item(), 0)
+
+    @parametrize("target", ["stored", "probe"])
+    @parametrize("method", ["get", "set", "frozenset", "mixed", "plain"])
+    def test_lookup_after_pytree_key_change(self, target, method):
+        from torch.utils._pytree import MappingKey
+
+        def fn(x, items, n, probe):
+            if method == "plain":
+                return x + items.get((probe,), 0)
+            if method == "get":
+                return x + items.get((n, probe), 0)
+            return x + ((n, probe) in items)
+
+        n = float("nan")
+        stored, probe = MappingKey(-1), MappingKey(-1)
+        entry = stored if target == "stored" else probe
+        if method == "plain":
+            items = {(stored,): 1}
+        elif method == "get":
+            items = {(n, stored): 1}
+        elif method == "set":
+            Pair = namedtuple("Pair", "number entry")
+            items = {Pair(n, stored)}
+        elif method == "mixed":
+            items = frozenset([(n, stored), range(2)])
+        else:
+            items = frozenset([(n, stored)])
+        args = torch.ones(1), items, n, probe
+        counter = torch._dynamo.testing.CompileCounter()
+        compiled = torch.compile(fn, backend=counter, fullgraph=True)
+        # -1 and -2 have the same hash, so only the equality result changes.
+        for value in (-1, -2, -1):
+            object.__setattr__(entry, "key", value)
+            self.assertEqual(compiled(*args), fn(*args))
+        self.assertEqual(counter.frame_count, 2)
+
+    def test_nan_lookup_skips_custom_probe_equality(self):
+        from torch.utils._pytree import MappingKey
+
+        calls = []
+
+        class Key(int):
+            __hash__ = int.__hash__
+
+            def __eq__(self, other):
+                calls.append(other)
+                return False
+
+        def fn(x, d, n, probe):
+            return x + ((n, probe) in d)
+
+        x, n = torch.ones(1), float("nan")
+        d = {(n, frozenset([MappingKey(1)])): None}
+        compiled = torch.compile(fn, backend="eager", fullgraph=True)
+        self.assertEqual(compiled(x, d, n, frozenset([MappingKey(1)])), x + 1)
+        with (
+            torch.compiler.set_stance("fail_on_recompile"),
+            self.assertRaisesRegex(RuntimeError, "Detected recompile"),
+        ):
+            compiled(x, d, n, frozenset([MappingKey(Key(1))]))
+        self.assertEqual(calls, [])
+
+    @parametrize("backend", ["eager", "aot_eager"])
+    def test_nan_lookup_releases_key_on_reset(self, backend):
+        from torch.utils._pytree import MappingKey
+
+        def fn(x, d, n):
+            return x + ((MappingKey(n),) in d)
+
+        field = frozenset([1])
+        ref = weakref.ref(field)
+        compiled = torch.compile(fn, backend=backend, fullgraph=True)
+        compiled(torch.ones(1), {(MappingKey(field),): None}, float("nan"))
+        del field
+        torch.compiler.reset()
+        gc.collect()
+        self.assertIsNone(ref())
 
     def test_nan_in_nested_frozenset_lookup(self):
         def fn(x, d, a, b):
@@ -3506,7 +3700,7 @@ class DictTests(torch._dynamo.test_case.TestCase):
 
         a, b = complex("nan"), complex("nan")
         d = {(frozenset([(a,)]), torch.Size([3])): None}
-        self._check_nan_lookup(
+        self._check_key_lookup(
             fn,
             [
                 (torch.ones(size), d, a, probe)
@@ -3526,7 +3720,7 @@ class DictTests(torch._dynamo.test_case.TestCase):
 
         x = torch.ones(1)
         a = float("nan")
-        self._check_nan_lookup(fn, [(x, a, b) for b in (float("nan"), a, float("nan"))])
+        self._check_key_lookup(fn, [(x, a, b) for b in (float("nan"), a, float("nan"))])
 
     def test_nan_lookup_with_aliased_dict_values(self):
         a, b = float("nan"), float("nan")
@@ -3537,7 +3731,7 @@ class DictTests(torch._dynamo.test_case.TestCase):
 
         d = {frozenset([a]): None}
         x = torch.ones(1)
-        self._check_nan_lookup(fn, [(x, d, {a: a, b: n}) for n in (a, b, a)])
+        self._check_key_lookup(fn, [(x, d, {a: a, b: n}) for n in (a, b, a)])
 
     def test_nan_lookup_with_constant_input(self):
         a, b = float("nan"), float("nan")
@@ -3551,7 +3745,33 @@ class DictTests(torch._dynamo.test_case.TestCase):
 
         d = {frozenset([a]): None}
         x = torch.ones(1)
-        self._check_nan_lookup(fn, [(x, d, n) for n in (a, b, a)])
+        self._check_key_lookup(fn, [(x, d, n) for n in (a, b, a)])
+
+    @parametrize("slot", ["__hash__", "__eq__"])
+    @parametrize("nested", [False, True])
+    def test_namedtuple_key_override(self, slot, nested):
+        from torch.utils._pytree import MappingKey
+
+        Pair = namedtuple("Pair", "n")
+
+        def fn(x, d, key):
+            if nested:
+                return x + d.get(key, 0)
+            return x + (Pair(key) in d)
+
+        if nested:
+            n = 1
+            args = torch.ones(1), {MappingKey((n,)): 1}, MappingKey(Pair(n))
+        else:
+            n = float("nan")
+            args = torch.ones(1), {(n,): None}, n
+        compiled = torch.compile(fn, backend="eager", fullgraph=True)
+        self.assertEqual(compiled(*args), fn(*args))
+        if slot == "__hash__":
+            Pair.__hash__ = lambda self: 0 if hash((n,)) else 1
+        else:
+            Pair.__eq__ = lambda self, other: False
+        self.assertEqual(compiled(*args), fn(*args))
 
     def test_nan_lookup_with_multiple_keys(self):
         def fn(x, d, n):
@@ -3560,11 +3780,11 @@ class DictTests(torch._dynamo.test_case.TestCase):
         a, b = float("nan"), float("nan")
         d = {(a, 0): None, (b, 1): None}
         x = torch.ones(1)
-        self._check_nan_lookup(
+        self._check_key_lookup(
             fn, [(x, d, n) for n in (a, b, float("nan"), a)], frames=3
         )
 
-    @parametrize("base", [dict, set, frozenset])
+    @parametrize("base", [dict, set, frozenset], name_fn=lambda cls: cls.__name__)
     def test_nan_lookup_with_overridden_contains(self, base):
         class Container(base):
             def __contains__(self, key):
@@ -3575,7 +3795,7 @@ class DictTests(torch._dynamo.test_case.TestCase):
 
         a, b = float("nan"), float("nan")
         x = torch.ones(1)
-        self._check_nan_lookup(
+        self._check_key_lookup(
             fn,
             [
                 (x, Container({(key,): None}), probe)
@@ -3605,14 +3825,15 @@ class DictTests(torch._dynamo.test_case.TestCase):
         if method == "missing":
             d = WithMissing(d)
         x = torch.ones(1)
-        self._check_nan_lookup(
+        self._check_key_lookup(
             fn, [(x, d, n) for n in (a, b, float("nan"), float("nan"), a)], frames=3
         )
 
-    @parametrize("constructor", [tuple, frozenset])
-    def test_nan_key_writeback(self, constructor):
+    @parametrize("constructor", [tuple, frozenset], name_fn=lambda cls: cls.__name__)
+    @parametrize("method", ["setdefault", "pop"])
+    def test_nan_key_writeback(self, constructor, method):
         def fn(x, d, n):
-            return x + d.setdefault(constructor([n]), -1)
+            return x + getattr(d, method)(constructor([n]), -1)
 
         counter = torch._dynamo.testing.CompileCounter()
         compiled = torch.compile(fn, backend=counter, fullgraph=True)
@@ -3620,9 +3841,9 @@ class DictTests(torch._dynamo.test_case.TestCase):
         for n in (a, b, float("nan"), float("nan")):
             d = {constructor([a]): 2, constructor([b]): 3}
             x = torch.ones(1)
-            expected = fn(x, d.copy(), n)
-            self.assertEqual(compiled(x, d, n), expected)
-            self.assertIn(constructor([n]), d)
+            expected = d.copy()
+            self.assertEqual(compiled(x, d, n), fn(x, expected, n))
+            self.assertEqual(d, expected)
         self.assertEqual(counter.frame_count, 3)
 
     def test_nan_lookup_unused_value(self):
@@ -3635,7 +3856,8 @@ class DictTests(torch._dynamo.test_case.TestCase):
 
         n = float("nan")
         x = torch.ones(1)
-        self._check_nan_lookup(fn, [(x, d, n) for d in ({(n,): 1}, {}, {(n,): 2})])
+        cases = ({(n,): 1}, {(float("nan"),): 1}, {(n,): 2})
+        self._check_key_lookup(fn, [(x, d, n) for d in cases])
 
     @torch._dynamo.config.patch(caching_precompile=True)
     def test_nan_lookup_precompile(self):
@@ -3645,7 +3867,11 @@ class DictTests(torch._dynamo.test_case.TestCase):
         a, b = float("nan"), float("nan")
         d = {(a, 8): 2, (b, 8): 3}
         x = torch.ones(3)
-        self._check_nan_lookup(fn, [(x, d, (n, 8)) for n in (a, b, a)], dynamic=True)
+        with self.assertLogs("torch._dynamo.output_graph", level="WARNING") as logs:
+            self._check_key_lookup(
+                fn, [(x, d, (n, 8)) for n in (a, b, a)], dynamic=True
+            )
+        self.assertIn("loses its NaN identity", " ".join(logs.output))
 
     def test_nan_lookup_dynamic_values(self):
         def fn(x, d, a, b):
@@ -3653,7 +3879,7 @@ class DictTests(torch._dynamo.test_case.TestCase):
 
         a, b = float("nan"), float("nan")
         x = torch.ones(3)
-        self._check_nan_lookup(
+        self._check_key_lookup(
             fn,
             [
                 (x, {(left,): 2.0, (right,): 3.0}, a, b)
@@ -3663,6 +3889,22 @@ class DictTests(torch._dynamo.test_case.TestCase):
             dynamic=True,
         )
 
+    def test_nan_lookup_rebuilt_mapping_key(self):
+        from torch.utils._pytree import MappingKey
+
+        def fn(x, d, key):
+            return x + d.get(key, 0) + 2 * d.get((key,), 0)
+
+        class Real(float):
+            pass
+
+        a, b, miss = float("nan"), float("nan"), Real("nan")
+        d = {MappingKey((a,)): 1, (MappingKey((b,)),): 2}
+        x = torch.ones(1)
+        self._check_key_lookup(
+            fn, [(x, d, MappingKey((n,))) for n in (a, b, miss, a, b)], frames=3
+        )
+
     def test_nan_lookup_from_mapping_key(self):
         from torch.utils._pytree import MappingKey
 
@@ -3670,16 +3912,16 @@ class DictTests(torch._dynamo.test_case.TestCase):
         Field = namedtuple("Field", "value")
 
         def fn(x, d, values):
-            return x + (Field(MappingKey(values[index])) in d)
+            return x + (Field(MappingKey((values[index],))) in d)
 
         item = float("nan")
-        d = {Field(MappingKey(item)): 1}
+        d = {Field(MappingKey((item,))): 1}
         x = torch.ones(1)
-        self._check_nan_lookup(
+        self._check_key_lookup(
             fn, [(x, d, {index: n}) for n in (item, float("nan"), item)]
         )
 
-    @parametrize("constructor", [tuple, frozenset])
+    @parametrize("constructor", [tuple, frozenset], name_fn=lambda cls: cls.__name__)
     def test_nan_lookup_rebuilt_key(self, constructor):
         @torch.compiler.nested_compile_region
         def lookup(x, d, key):
@@ -3691,7 +3933,7 @@ class DictTests(torch._dynamo.test_case.TestCase):
         a, b = float("nan"), float("nan")
         d = {constructor([a]): 1}
         x = torch.ones(1)
-        self._check_nan_lookup(
+        self._check_key_lookup(
             fn, [(x, d, constructor([a]), constructor([n])) for n in (b, a, b)]
         )
 
@@ -3706,7 +3948,7 @@ class DictTests(torch._dynamo.test_case.TestCase):
         a, b = float("nan"), float("nan")
         left, right = {(a,): None}, {(b,): None}
         x = torch.ones(3)
-        self._check_nan_lookup(fn, [(left, right, n, x) for n in (a, float("nan"), a)])
+        self._check_key_lookup(fn, [(left, right, n, x) for n in (a, float("nan"), a)])
 
     def test_frozenset_as_dict_key(self):
         def fn(x):

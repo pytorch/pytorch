@@ -102,7 +102,9 @@ class HashableTracker:
 
     _MISSING = object()
 
-    def __init__(self, vt: VariableTracker) -> None:
+    def __init__(
+        self, vt: VariableTracker, *, hash_as: VariableTracker | None = None
+    ) -> None:
         # We specialize SymNodes
         vt = specialize_symnode(vt)
 
@@ -128,7 +130,9 @@ class HashableTracker:
         tx = InstructionTranslator.current_tx()
         # is_fake marks an identity-based hash (e.g. id(fake_tensor)); such VTs
         # have no python-constant value, so their key equality is identity.
-        self._hash, self._hash_is_identity = generic_hash_impl(tx, vt)
+        self._hash, self._hash_is_identity = generic_hash_impl(
+            tx, vt if hash_as is None else hash_as
+        )
         self.vt = vt
 
     @classmethod

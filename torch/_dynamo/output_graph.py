@@ -917,6 +917,8 @@ class OutputGraph(OutputGraphCommon):
         # instance that lives for the whole frame. Closed in compile_subgraph.
         self.local_generators: list[LocalGeneratorObjectVariable] = []
         self.nan_key_guards: dict[float | complex, Callable[..., None]] = {}
+        self.replayable_key_sources: set[Source] = set()
+        self.dict_key_ids: dict[Source, int] = {}
         # Cached variable trackers. This makes symbolic analysis of LOAD_GLOBAL
         # and LOAD_ATTR for same python objects free.
         self.variable_tracker_cache: dict[Source, VariableTracker] = {}

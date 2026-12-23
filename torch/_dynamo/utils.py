@@ -1266,6 +1266,10 @@ def istype(obj: object, allowed_types: Any) -> bool:
     return type(obj) is allowed_types
 
 
+def is_nan_literal(value: object) -> bool:
+    return (type(value) is float or type(value) is complex) and value != value
+
+
 def constant_bits(value: Any, /) -> bytes | None:
     if type(value) is float:
         return struct.pack(">d", value)
@@ -2621,9 +2625,10 @@ class CleanupHook:
     token: object = dataclasses.field(compare=False, repr=False)
 
     def __call__(self, *args: Any) -> None:
-        # Make sure we're not shutting down
-        if CleanupManager is not None:
-            CleanupManager.count -= 1
+        # Code objects can outlive the module globals during shutdown.
+        if CleanupManager is None or _cleanup_owners is None:
+            return
+        CleanupManager.count -= 1
         # Hooks fire when the owning code object is collected, which can happen
         # after something else has taken over this name -- CompilePackage.install()
         # rebinds one a pre-reset compile still owns, and an aot_compile load claims

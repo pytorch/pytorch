@@ -1026,7 +1026,8 @@ class DequeSubclass(collections.deque):
 class SubclassSideEffectTests(torch._dynamo.test_case.TestCase):
     hw_classification = HardwareClassification.GENERIC
 
-    @parametrize("cls", [tuple, collections.deque])
+    @parametrize("cls", [tuple, collections.deque], name_fn=lambda cls: cls.__name__)
+    @torch.compiler.config.patch(dynamic_sources="L['seq'][0]")
     def test_unpack_subclass_after_getitem_change(self, cls):
         class Sequence(cls):
             pass
@@ -1035,13 +1036,16 @@ class SubclassSideEffectTests(torch._dynamo.test_case.TestCase):
             (item,) = seq
             return item + item.shape[0]
 
-        compiled = torch.compile(fn, backend="eager", fullgraph=True, dynamic=True)
+        counter = torch._dynamo.testing.CompileCounter()
+        compiled = torch.compile(fn, backend=counter, fullgraph=True, dynamic=False)
         seq = Sequence([torch.ones(3)])
         self.assertEqual(compiled(seq), fn(seq))
         Sequence.__getitem__ = lambda self, index: torch.ones(11)
+        seq = Sequence([torch.ones(4)])
         self.assertEqual(compiled(seq), fn(seq))
+        self.assertEqual(counter.frame_count, 1)
 
-    @parametrize("cls", [tuple, collections.deque])
+    @parametrize("cls", [tuple, collections.deque], name_fn=lambda cls: cls.__name__)
     def test_unpack_subclass_with_overridden_getitem(self, cls):
         class Sequence(cls):
             def __getitem__(self, index):

@@ -22,10 +22,10 @@ import collections
 import dataclasses
 import enum
 import functools
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterable, Iterator
 from typing import Any, ClassVar, TYPE_CHECKING
 
-from torch import device as device_type, dtype, Size
+from torch import device as device_type, dtype, layout, memory_format, Size
 from torch._guards import (
     ChainedSource,
     dataclass_with_cached_hash,
@@ -34,7 +34,7 @@ from torch._guards import (
     ReconstructionStatus,
     Source,
 )
-from torch.utils._pytree import MappingKey
+from torch.utils._pytree import GetAttrKey, MappingKey, SequenceKey
 
 from . import utils
 from .bytecode_transformation import (
@@ -997,34 +997,110 @@ class NonSerializableSetGetItemSource(ChainedSource):
         return False
 
 
+_KEY_ENTRY_FIELDS: dict[type, str] = {
+    MappingKey: "key",
+    SequenceKey: "idx",
+    GetAttrKey: "name",
+}
+_KEY_LEAF_TYPES = utils.common_constant_types.difference(_KEY_ENTRY_FIELDS)
+
+
+def _key_parts(value: Any, *, tuple_subclasses: bool = False) -> Iterable[Any] | None:
+    cls = type(value)
+    if cls is tuple or cls is frozenset or cls is Size:
+        return value
+    if tuple_subclasses and issubclass(cls, tuple):
+        return tuple.__iter__(value)
+    if type(cls) is type and cls in _KEY_ENTRY_FIELDS:
+        return (getattr(value, _KEY_ENTRY_FIELDS[cls]),)
+    return None
+
+
+_KeyField = tuple[object, type, str, object]
+
+
+def _track_key_fields(key: Any, fields: list[_KeyField]) -> bool:
+    """Collect PyTree fields and report whether their identities suffice for reuse."""
+    cls = type(key)
+    if cls is tuple or cls is frozenset or cls is Size:
+        parts = key
+        stable = True
+    elif type(cls) is type and cls in _KEY_LEAF_TYPES:
+        return True
+    elif type(cls) is type and (field := _KEY_ENTRY_FIELDS.get(cls)) is not None:
+        value = getattr(key, field)
+        fields.append((key, cls, field, value))
+        return _track_key_fields(value, fields)
+    elif issubclass(cls, tuple):
+        parts = tuple.__iter__(key)
+        stable = False
+    else:
+        return False
+    for part in parts:
+        if not _track_key_fields(part, fields):
+            stable = False
+    return stable
+
+
+def _is_immutable_key(key: Any) -> bool:
+    cls = type(key)
+    if cls is tuple or cls is frozenset or cls is Size:
+        return all(map(_is_immutable_key, key))
+    return type(cls) is type and cls in _KEY_LEAF_TYPES
+
+
+def _can_replay_key(key: Any) -> bool:
+    """A guard must not repeat a user-defined hash or comparison."""
+    cls = type(key)
+    if type(cls) is type and cls in _KEY_LEAF_TYPES:
+        return True
+    parts = _key_parts(key)
+    if parts is not None:
+        return all(map(_can_replay_key, parts))
+    if issubclass(cls, tuple):
+        return _inherits_key_methods(cls, tuple) and all(
+            map(_can_replay_key, tuple.__iter__(key))
+        )
+    return _inherits_key_methods(cls, object)
+
+
+def _inherits_key_methods(cls: type, base: type) -> bool:
+    return (
+        type(cls) is type
+        and next(utils.iter_mro_static_attrs(cls, "__hash__"), None) is base.__hash__
+        and next(utils.iter_mro_static_attrs(cls, "__eq__"), None) is base.__eq__
+    )
+
+
 def _key_needs_binding(key: Any) -> bool:
     """Only inline dictionary keys whose repr is a valid guard expression."""
-    if type(key) in (tuple, frozenset):
-        return any(_key_needs_binding(item) for item in key)
-    if type(key) in (float, complex):
+    cls = type(key)
+    if cls is str or cls is int:
+        return False
+    if cls is float:
+        return utils.is_nan_literal(key)
+    if cls is complex:
         return not cmath.isfinite(key)
-    return type(key) not in (
-        str,
-        int,
+    if (parts := _key_parts(key)) is not None:
+        return any(map(_key_needs_binding, parts))
+    return cls not in (
         bool,
         bytes,
         type(None),
+        type(Ellipsis),
         device_type,
         dtype,
-        Size,
+        layout,
+        memory_format,
     )
 
 
 def _key_nans(value: Any) -> Iterator[float | complex]:
-    cls = type(value)
-    if cls is MappingKey:
-        yield from _key_nans(value.key)
-    elif cls is frozenset or issubclass(cls, tuple):
-        items = value if cls is frozenset else tuple.__iter__(value)
-        for item in items:
-            yield from _key_nans(item)
-    elif (type(value) is float or type(value) is complex) and value != value:
+    if utils.is_nan_literal(value):
         yield value
+    elif (parts := _key_parts(value, tuple_subclasses=True)) is not None:
+        for item in parts:
+            yield from _key_nans(item)
 
 
 def _contains_nan(value: Any) -> bool:
@@ -1035,7 +1111,7 @@ def _contains_nan(value: Any) -> bool:
 class DictGetItemSource(ChainedSource):
     index: object
     # Bind keys whose repr cannot reconstruct a lookup (e.g. distinct NaNs).
-    key_name: str | None = None
+    key_name: str | None = dataclasses.field(default=None, compare=False)
 
     def __post_init__(self) -> None:
         from .variables import ConstantVariable

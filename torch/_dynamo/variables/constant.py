@@ -12,7 +12,7 @@ import enum
 import functools
 import operator
 import types
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from typing import Any, cast, Literal, overload, TYPE_CHECKING
 from typing_extensions import TypeIs
 
@@ -22,7 +22,13 @@ from torch._guards import ReconstructionStatus
 
 from .. import graph_break_hints, variables
 from ..exc import raise_observed_exception, raise_type_error, unimplemented
-from ..utils import common_constant_types, is_safe_constant, np, unpack_iterable
+from ..utils import (
+    common_constant_types,
+    is_nan_literal,
+    is_safe_constant,
+    np,
+    unpack_iterable,
+)
 from .base import (
     GetSet,
     maybe_get_python_type,
@@ -62,8 +68,9 @@ def _constant_method(
         except Exception as e:
             raise_observed_exception(type(e), tx, args=list(e.args))
         # str.split and friends return a fresh list the caller may mutate.
-        mutation_type = ValueMutationNew() if isinstance(res, list) else None
-        return ConstantVariable.create(res, mutation_type=mutation_type)
+        if isinstance(res, list):
+            return ConstantVariable.create(res, mutation_type=ValueMutationNew())
+        return ConstantVariable.create_folded(res, (self,))
 
     return handler
 
@@ -74,7 +81,7 @@ def _constant_getter(
     def getter(
         self: ConstantVariable, tx: InstructionTranslatorBase
     ) -> VariableTracker:
-        return ConstantVariable.create(descriptor.__get__(self.value))
+        return ConstantVariable.create_folded(descriptor.__get__(self.value), (self,))
 
     return getter
 
@@ -118,6 +125,17 @@ class ConstantVariable(VariableTracker):
         UserDefinedConstantVariable."""
         return type(vt) in _CONSTANT_VT_CLASSES
 
+    @staticmethod
+    def create_folded(value: Any, args: Sequence[VariableTracker]) -> VariableTracker:
+        # A fold such as +n or n.real can return the input NaN itself. Its
+        # source still determines whether a dictionary lookup will succeed.
+        if is_nan_literal(value):
+            for arg in args:
+                var = arg.realize()
+                if ConstantVariable.is_constant_vt(var) and var.value is value:
+                    return var
+        return ConstantVariable.create(value)
+
     # Builders for the per-type subclasses' slot impls. Each subclass declares
     # only the slots its type defines, each running that type's own C slot on
     # the constant values. A slot reached through a base type's descriptor, e.g.
@@ -130,7 +148,7 @@ class ConstantVariable(VariableTracker):
             res = slot(*(a.as_python_constant() for a in args))
         except Exception as e:
             raise_observed_exception(type(e), tx, args=list(e.args))
-        return ConstantVariable.create(res)
+        return ConstantVariable.create_folded(res, args)
 
     @staticmethod
     def _unary_slot(slot: Any) -> SlotImpl:
@@ -360,31 +378,30 @@ class ConstantVariable(VariableTracker):
             return all(ConstantVariable.is_literal(x, cache) for x in obj)  # type: ignore[attr-defined]
         return ConstantVariable.is_base_literal(obj)
 
+    def guard_nan_identity(self, tx: InstructionTranslatorBase) -> None:
+        from ..guards import GuardBuilder, install_guard
+
+        if not self.source:
+            return
+        # Different NaNs can hash differently without ever being compared.
+        # Keep a stable group number because pickle copies NaNs by value.
+        groups = tx.output.nan_key_guards
+        if self.value not in groups:
+            groups[self.value] = functools.partial(
+                GuardBuilder.NAN_KEY_ALIAS, group=len(groups), key=self.value
+            )
+        source = GlobalStateSource() if is_constant_source(self.source) else self.source
+        tx.output.current_tracer.traced_sources.add(source)
+        install_guard(source.make_guard(groups[self.value]))
+
     def tp_hash_impl(self, tx: InstructionTranslatorBase) -> tuple[int, bool]:
         """Dynamo tracing rule for long_hash, float_hash, unicode_hash, etc."""
         from torch.fx.experimental.proxy_tensor import _coor_enabled
 
         from .user_defined import _CONSTANT_BASE_TYPES
 
-        if (
-            (type(self.value) is float or type(self.value) is complex)
-            and self.value != self.value
-            and self.source
-        ):
-            from ..guards import GuardBuilder, install_guard
-
-            # Different NaNs can hash differently without ever being compared.
-            # Keep a stable group number because pickle copies NaNs by value.
-            groups = tx.output.nan_key_guards
-            if self.value not in groups:
-                groups[self.value] = functools.partial(
-                    GuardBuilder.NAN_KEY_ALIAS, group=len(groups), key=self.value
-                )
-            source = (
-                GlobalStateSource() if is_constant_source(self.source) else self.source
-            )
-            tx.output.current_tracer.traced_sources.add(source)
-            install_guard(source.make_guard(groups[self.value]))
+        if is_nan_literal(self.value):
+            self.guard_nan_identity(tx)
 
         if isinstance(self.value, torch.device) and _coor_enabled():
             # Drop the index so an explicit cuda:N lands in the same bucket as a

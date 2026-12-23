@@ -74,6 +74,7 @@ from ..utils import (
     dict_methods,
     extract_fake_example_value,
     has_torch_function,
+    is_nan_literal,
     is_safe_constant,
     is_torch_class,
     istype,
@@ -1183,7 +1184,7 @@ class BuiltinVariable(TypeVariable):
                     ],
                     _HandlerCallback,
                 ]
-            ] = [((ConstantVariable, ConstantVariable), compare_by_value)]
+            ] = []
 
             if op in _OPERATOR_TO_DUNDER:
                 # For constants, speedup the comparison instead of going
@@ -1234,8 +1235,6 @@ class BuiltinVariable(TypeVariable):
 
                 result.append(((VariableTracker, VariableTracker), handler))
                 return result
-
-            result = [((ConstantVariable, ConstantVariable), compare_by_value)]
 
             if op in supported_const_comparison_ops.values() and op.__name__.startswith(
                 "is_"
@@ -1311,6 +1310,8 @@ class BuiltinVariable(TypeVariable):
                         tx, is_same if op.__name__ == "is_" else not is_same
                     )
 
+                # User-defined constants also match the never-None handlers.
+                result.insert(0, ((ConstantVariable, ConstantVariable), handle_is))
                 result.append(((VariableTracker, VariableTracker), handle_is))  # type: ignore[arg-type]
 
             return result
@@ -3802,6 +3803,8 @@ def constant_fold(
         )
     except Exception as e:
         raise_observed_exception(type(e), tx, args=list(e.args))
+    if is_nan_literal(res):
+        return ConstantVariable.create_folded(res, (*args, *kwargs.values()))
     return VariableTracker.build(tx, res)
 
 

@@ -95,6 +95,14 @@ class ExportTests(torch._dynamo.test_case.TestCase):
         dynamo_result = out_graph()
         self.assertTrue(torch._dynamo.utils.same(real_result, dynamo_result))
 
+    def test_return_nan_input(self):
+        def fn(x, n):
+            return x * n, {"value": n}
+
+        args = (torch.ones(2), float("nan"))
+        graph, _ = torch._dynamo.export(fn)(*args)
+        self.assertEqual(graph(*args), fn(*args), equal_nan=True)
+
     def test_no_tensor_computation_fail(self):
         with self.assertRaisesRegex(
             AssertionError,
