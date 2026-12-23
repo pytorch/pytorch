@@ -480,9 +480,7 @@ void onFunctionExitImpl(
       at::RecordFunction::currentThreadId();
 #ifdef USE_MPS
   if (auto& kernels = kineto_ctx_ptr->metal_kernels_) {
-    kineto_ctx_ptr->event_->basic_fields_.metal_kernels_ =
-        std::move(kernels->names);
-    kernels.reset();
+    kineto_ctx_ptr->event_->basic_fields_.metal_kernels_ = kernels->close();
   }
 #endif
   if (fn.isNcclMeta()) {

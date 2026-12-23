@@ -126,7 +126,10 @@ class EventList(list):
                     and len(self[idx].cpu_parent.cpu_children) == 1
                 ):
                     self[idx].cpu_parent.cpu_children = self[idx].cpu_children
-                    self[idx].cpu_parent.kernels = self[idx].kernels  # lift kernels up
+                    # lift kernels up, keeping the launch names the parent recorded itself
+                    parent = self[idx].cpu_parent
+                    launches = [k for k in parent.kernels if k.duration is None]
+                    parent.kernels = launches + self[idx].kernels
                     for ch in self[idx].cpu_children:
                         ch.cpu_parent = self[idx].cpu_parent
                     to_delete.add(idx)

@@ -81,8 +81,9 @@ class TORCH_API MPSStream {
   // NOTE: After encoding work onto the command buffer, call `markWorkEncoded`.
   MPSCommandBuffer_t commandBuffer();
   // Must be called from a block running on queue(), and the returned encoder
-  // is only valid for the rest of that block.
-  MTLComputeCommandEncoder_t commandEncoder();
+  // is only valid for the rest of that block. Pass recordKernelNames=false when
+  // handing the encoder to an MPS framework kernel, which rejects the proxy.
+  MTLComputeCommandEncoder_t commandEncoder(bool recordKernelNames = true);
   void endKernelCoalescing();
   void synchronize(SyncType syncType);
   // Commits once enough kernels are encoded, so that the GPU runs them while the host keeps encoding

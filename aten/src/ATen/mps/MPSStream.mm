@@ -42,8 +42,8 @@
   [_encoder setComputePipelineState:pipeline];
 }
 - (void)recordDispatch {
-  if (auto* op = at::mps::MetalKernelNames::current; op && !_kernel.empty()) {
-    op->names.push_back(_kernel);
+  if (!_kernel.empty()) {
+    at::mps::MetalKernelNames::record(_kernel);
   }
 }
 - (void)dispatchThreads:(MTLSize)grid threadsPerThreadgroup:(MTLSize)group {
@@ -126,14 +126,14 @@ id<MTLDevice> MPSStream::device() const {
   return [_commandQueue device];
 }
 
-id<MTLComputeCommandEncoder> MPSStream::commandEncoder() {
+id<MTLComputeCommandEncoder> MPSStream::commandEncoder(bool recordKernelNames) {
   if (!_commandEncoder) {
     _commandEncoder = [commandBuffer() computeCommandEncoder].retain;
   }
   ++_kernelsSinceCommit;
   markWorkEncoded();
 
-  if (C10_UNLIKELY(MetalKernelNames::current)) {
+  if (C10_UNLIKELY(recordKernelNames && MetalKernelNames::active())) {
     if (!_profilingEncoder) {
       auto profiler = [MPSProfilingEncoder new];
       profiler.encoder = _commandEncoder;
