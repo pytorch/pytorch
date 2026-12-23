@@ -21,6 +21,10 @@
 ```
 
 ```{eval-rst}
+.. autofunction:: is_managed
+```
+
+```{eval-rst}
 .. autofunction:: tuning_enable
 ```
 

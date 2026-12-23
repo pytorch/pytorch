@@ -1,10 +1,11 @@
 # mypy: allow-untyped-defs
 r"""
-This package introduces support for the XPU backend, specifically tailored for
-Intel GPU optimization.
+This package adds support for the XPU backend, enabling PyTorch to run on Intel GPUs.
 
-This package is lazily initialized, so you can always import it, and use
+It is lazily initialized, so you can always import it and use
 :func:`is_available()` to determine if your system supports XPU.
+
+:ref:`xpu-guide` has more details about working with XPU.
 """
 
 from __future__ import annotations
@@ -549,7 +550,8 @@ def get_device_properties(
     - ``has_subgroup_2d_block_io`` (bool): whether 2D block I/O for efficient matrix multiplication is supported.
     - ``is_integrated_gpu`` (bool): whether the device is an integrated GPU (iGPU).
     - ``total_memory`` (int): device global memory in bytes.
-    - ``gpu_subslice_count`` (int): number of subslice.
+    - ``gpu_subslice_count`` (int): number of subslices. Deprecated, use ``xe_core_count`` instead.
+    - ``xe_core_count`` (int): number of Xe cores (formerly known as subslices).
     - ``architecture`` (int): device architecture identifier (experimental).
     - ``type`` (str): device type, e.g. 'cpu', 'gpu', accelerator', 'host', 'unknown'.
     - ``uuid`` (Any): device UUID (Universal Unique ID), 16 bytes.
@@ -852,6 +854,18 @@ def _zes_check(rc: int, msg: str) -> None:
         raise RuntimeError(f"{msg} (rc={rc})")
 
 
+def _zes_matches_subdevice(props: Any, subdevice_id: int | None) -> bool:
+    r"""Return whether the handle's subdevice matches ``subdevice_id`` (``None`` means the root device).
+
+    Note [telemetry handle selection]:
+    For tiled dGPUs, match the handle whose ``subdeviceId`` equals ``subdevice_id``.
+    For non-tiled devices, match the root-level (non-subdevice) handle.
+    """
+    if subdevice_id is None:
+        return not props.onSubdevice
+    return bool(props.onSubdevice) and props.subdeviceId == subdevice_id
+
+
 def _get_zes_device_info(device: Device = None) -> _ZesDeviceInfo:
     r"""Return the cached Level Zero Sysman device info for the specified device.
 
@@ -902,9 +916,7 @@ def _get_zes_temperature_handle(device: Device = None) -> c_void_p:
     device_handle = info.device_handle
     subdevice_id = info.subdevice_id
 
-    # Note [telemetry handle selection]:
-    # For tiled dGPUs, pick the handle whose subdeviceId matches.
-    # For non-tiled devices, pick the root-level (non-subdevice) handle.
+    # See Note [telemetry handle selection]
     temp_count = c_uint32(0)
     # TODO: zesDeviceEnumTemperatureSensors does not return ZE_RESULT_ERROR_INSUFFICIENT_PERMISSIONS on privilege errors on Xe2+.
     rc = pyzes.zesDeviceEnumTemperatureSensors(device_handle, byref(temp_count), None)
@@ -934,14 +946,9 @@ def _get_zes_temperature_handle(device: Device = None) -> c_void_p:
         )
         if temp_props.type != pyzes.ZES_TEMP_SENSORS_GPU:
             continue
-        if subdevice_id is not None:
-            if temp_props.onSubdevice and temp_props.subdeviceId == subdevice_id:
-                temperature_handle = temp_handle
-                break
-        else:
-            if not temp_props.onSubdevice:
-                temperature_handle = temp_handle
-                break
+        if _zes_matches_subdevice(temp_props, subdevice_id):
+            temperature_handle = temp_handle
+            break
 
     if temperature_handle is None:
         raise RuntimeError("No Level Zero Sysman GPU temperature handle found.")
@@ -1029,14 +1036,9 @@ def _get_zes_frequency_handle(device: Device = None) -> c_void_p:
         )
         if freq_props.type != pyzes.ZES_FREQ_DOMAIN_GPU:
             continue
-        if subdevice_id is not None:
-            if freq_props.onSubdevice and freq_props.subdeviceId == subdevice_id:
-                frequency_handle = freq_handle
-                break
-        else:
-            if not freq_props.onSubdevice:
-                frequency_handle = freq_handle
-                break
+        if _zes_matches_subdevice(freq_props, subdevice_id):
+            frequency_handle = freq_handle
+            break
 
     if frequency_handle is None:
         raise RuntimeError("No Level Zero Sysman GPU frequency handle found.")
@@ -1121,16 +1123,10 @@ def _get_zes_power_handle(device: Device = None) -> c_void_p:
             pyzes.ZES_POWER_DOMAIN_PACKAGE,
         ):
             continue
-        if subdevice_id is not None:
-            if pwr_props.onSubdevice and pwr_props.subdeviceId == subdevice_id:
-                power_handle = pwr_handle
-                if ext_pwr_props.domain == pyzes.ZES_POWER_DOMAIN_CARD:
-                    break
-        else:
-            if not pwr_props.onSubdevice:
-                power_handle = pwr_handle
-                if ext_pwr_props.domain == pyzes.ZES_POWER_DOMAIN_CARD:
-                    break
+        if _zes_matches_subdevice(pwr_props, subdevice_id):
+            power_handle = pwr_handle
+            if ext_pwr_props.domain == pyzes.ZES_POWER_DOMAIN_CARD:
+                break
 
     if power_handle is None:
         raise RuntimeError("No Level Zero Sysman GPU power handle found.")
@@ -1189,10 +1185,15 @@ def power_draw(device: Device = None) -> float:
 
 
 def _get_zes_engine_handle(device: Device = None) -> c_void_p:
-    r"""Return the Level Zero Sysman GPU engine group handle for the specified device.
+    r"""Return the Level Zero Sysman compute engine group handle for the specified device.
+
+    Prefers ``ZES_ENGINE_GROUP_COMPUTE_ALL`` if available, and falls back to
+    ``ZES_ENGINE_GROUP_COMPUTE_SINGLE``. The i915 driver only exposes
+    ``ZES_ENGINE_GROUP_COMPUTE_SINGLE`` (whereas the xe driver exposes both),
+    and GPUs using i915 only have a single CCS engine.
 
     The result is cached in ``_ZesDeviceInfo.engine_handle`` so that
-    repeated calls skip group enumeration.  ``_cached_zes_device_infos``
+    repeated calls skip group enumeration. ``_cached_zes_device_infos``
     is lazily populated on the first call.
 
     Args:
@@ -1238,15 +1239,14 @@ def _get_zes_engine_handle(device: Device = None) -> c_void_p:
             pyzes.zesEngineGetProperties(eng_handle, byref(eng_props)),
             "Can't get Level Zero Sysman engine properties.",
         )
-        if eng_props.type != pyzes.ZES_ENGINE_GROUP_ALL:
+        if eng_props.type not in (
+            pyzes.ZES_ENGINE_GROUP_COMPUTE_ALL,
+            pyzes.ZES_ENGINE_GROUP_COMPUTE_SINGLE,
+        ):
             continue
-        if subdevice_id is not None:
-            if eng_props.onSubdevice and eng_props.subdeviceId == subdevice_id:
-                engine_handle = eng_handle
-                break
-        else:
-            if not eng_props.onSubdevice:
-                engine_handle = eng_handle
+        if _zes_matches_subdevice(eng_props, subdevice_id):
+            engine_handle = eng_handle
+            if eng_props.type == pyzes.ZES_ENGINE_GROUP_COMPUTE_ALL:
                 break
 
     if engine_handle is None:
@@ -1256,7 +1256,7 @@ def _get_zes_engine_handle(device: Device = None) -> c_void_p:
 
 
 def utilization(device: Device = None) -> float:
-    r"""Return the GPU engine utilization as a percentage.
+    r"""Return the GPU compute engine utilization as a percentage.
 
     The value is computed by dividing the active-time delta by the time delta
     between two engine-activity reads separated by a 100ms sampling interval.
@@ -1277,7 +1277,10 @@ def utilization(device: Device = None) -> float:
 
     stats_start = pyzes.zes_engine_stats_t()
     rc = pyzes.zesEngineGetActivity(engine_handle, byref(stats_start))
-    if rc == pyzes.ZE_RESULT_ERROR_NOT_AVAILABLE:
+    if (
+        rc == pyzes.ZE_RESULT_ERROR_NOT_AVAILABLE
+        or rc == pyzes.ZE_RESULT_ERROR_INSUFFICIENT_PERMISSIONS
+    ):
         raise RuntimeError(
             "GPU utilization querying is not available. Try running with elevated privileges (e.g. sudo)."
         )
@@ -1347,14 +1350,9 @@ def _zes_get_memory_handle(device: Device = None) -> c_void_p:
         )
         if mem_props.location != pyzes.ZES_MEM_LOC_DEVICE:
             continue
-        if subdevice_id is not None:
-            if mem_props.onSubdevice and mem_props.subdeviceId == subdevice_id:
-                memory_handle = mem_handle
-                break
-        else:
-            if not mem_props.onSubdevice:
-                memory_handle = mem_handle
-                break
+        if _zes_matches_subdevice(mem_props, subdevice_id):
+            memory_handle = mem_handle
+            break
 
     if memory_handle is None:
         raise RuntimeError("No Level Zero Sysman GPU memory handle found.")
@@ -1432,7 +1430,10 @@ def device_memory_used(device: Device = None) -> int:
 
     mem_state = pyzes.zes_mem_state_t()
     rc = pyzes.zesMemoryGetState(memory_handle, byref(mem_state))
-    if rc == pyzes.ZE_RESULT_ERROR_NOT_AVAILABLE:
+    if (
+        rc == pyzes.ZE_RESULT_ERROR_NOT_AVAILABLE
+        or rc == pyzes.ZE_RESULT_ERROR_INSUFFICIENT_PERMISSIONS
+    ):
         raise RuntimeError(
             "GPU memory usage querying is not available. Try running with elevated privileges (e.g. sudo)."
         )
@@ -1452,6 +1453,8 @@ def device_memory_used(device: Device = None) -> int:
 
 # import here to avoid circular import
 from .memory import (
+    caching_allocator_alloc,
+    caching_allocator_delete,
     change_current_allocator,
     empty_cache,
     get_per_process_memory_fraction,
@@ -1491,6 +1494,8 @@ __all__ = [
     "StreamContext",
     "XPUPluggableAllocator",
     "XPUGraph",
+    "caching_allocator_alloc",
+    "caching_allocator_delete",
     "can_device_access_peer",
     "change_current_allocator",
     "clock_rate",

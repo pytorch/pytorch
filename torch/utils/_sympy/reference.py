@@ -290,6 +290,10 @@ class PythonReferenceAnalysis(ReferenceAnalysis):
         return torch.sym_max(a, b)
 
     @staticmethod
+    def trunc_to_int(x, dtype):
+        return torch.sym_int(x)
+
+    @staticmethod
     def floor_to_int(x, dtype):
         return math.floor(x)
 
@@ -382,7 +386,7 @@ class OptimizedPythonReferenceAnalysis(PythonReferenceAnalysis):
     def trunc_to_int(x, dtype):
         if isinstance(x, (int, float)):
             return math.trunc(x)
-        return x
+        return torch.sym_int(x)
 
 
 def _to_dtype(x: torch.Tensor, dtype: torch.dtype) -> torch.Tensor:

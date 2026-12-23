@@ -17,6 +17,7 @@
 
 #include <cstdint>
 #include <string>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -99,6 +100,18 @@ struct PftraceRenderExtra {
   bool skip_zero;
 };
 
+// offset indexes the concatenated render-stage rows.
+struct PftraceRenderEnumExtra {
+  std::string key;
+  size_t offset = 0;
+  const int64_t* vals = nullptr;
+  size_t count = 0;
+  // Dense table for small nonnegative enum values (empty = unmapped);
+  // out-of-range or empty-string mappings fall back to sparse_names.
+  std::vector<std::string> dense_names;
+  std::unordered_map<int64_t, std::string> sparse_names;
+};
+
 // A constant string extra_data (name=key, value=value) emitted on every
 // GpuRenderStageEvent. For trace-wide string args the viewer's GPU Compute
 // panel reads off the slice (arch / process_id / process_name) -- extra_data
@@ -166,6 +179,10 @@ struct PftraceRenderStages {
   const uint64_t* event_wait_ids;
   std::vector<PftraceComputeArg> launch_args; // -> ComputeKernelLaunch.args
   std::vector<PftraceRenderExtra> extra; // -> GpuRenderStageEvent.extra_data
+  std::vector<PftraceRenderEnumExtra> enum_extra;
+  // Contiguous memcpy rows with recorded bytes; count == 0 disables bandwidth.
+  size_t memcpy_offset = 0;
+  size_t memcpy_count = 0;
   std::vector<PftraceConstExtra> const_extra; // trace-wide string extra_data
   std::vector<PftraceComputeName> compute_kernels; // -> InternedData field 1000
   std::vector<PftraceComputeName>

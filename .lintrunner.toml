@@ -6,7 +6,6 @@ exclude_patterns = [
     'build_test_custom_build/**',
     'build/**',
     'caffe2/**',
-    'docs/caffe2/**',
     'docs/cpp/src/**',
     'docs/src/**',
     'fb/**',
@@ -25,8 +24,6 @@ exclude_patterns = [
     'test/test_torchfuzz_repros.py',
     # CPython tests
     'test/cpython/**',
-    # Tests from the NumPy test suite
-    'test/torch_np/numpy_test/**/*.py',
     'third_party/**',
     'torch/include/**',
     'torch/lib/**',
@@ -92,11 +89,11 @@ include_patterns = [
     'test/cpp/**/*.cpp',
 ]
 exclude_patterns = [
-    'aten/src/ATen/native/vulkan/api/vk_mem_alloc.h',
     'aten/src/ATen/native/mps/kernels/Quantized.metal',
     'c10/util/strong_type.h',
     '**/fb/**',
     'torch/csrc/inductor/aoti_torch/generated/**',
+    'torch/csrc/profiler/kineto/libkineto/protos/generated/**',
     'torch/csrc/jit/serialization/mobile_bytecode_generated.h',
     'torch/csrc/utils/pythoncapi_compat.h',
     'aten/src/ATen/dlpack.h',
@@ -225,6 +222,7 @@ exclude_patterns = [
     'c10/test/**/*.cpp',
     'third_party/**/*',
     'torch/csrc/profiler/kineto/benchmarks/**',
+    'torch/csrc/profiler/kineto/libkineto/protos/generated/**',
     'torch/csrc/profiler/kineto/libkineto/test/**',
     # Need ROCm/XPU SDK headers, which the lint image doesn't have
     'torch/csrc/profiler/kineto/libkineto/src/Roc*',
@@ -284,6 +282,69 @@ exclude_patterns = [
     'torch/headeronly/util/overflows.h',
     'torch/headeronly/native/cpu/zmath.h',
     'torch/headeronly/native/Math.h',
+    # TODO: Re-enable clang-tidy after addressing inherited vector lint
+    # findings and the SLEEF include paths for IBM Z and VSX.
+    # Include entry points also surface diagnostics in the shared headers.
+    'torch/headeronly/cpu/vec/functional.h',
+    'torch/headeronly/cpu/vec/functional_base.h',
+    'torch/headeronly/cpu/vec/functional_bfloat16.h',
+    'torch/headeronly/cpu/vec/sve/sve_helper.h',
+    'torch/headeronly/cpu/vec/sve/vec_bfloat16.h',
+    'torch/headeronly/cpu/vec/sve/vec_common_sve.h',
+    'torch/headeronly/cpu/vec/sve/vec_double.h',
+    'torch/headeronly/cpu/vec/sve/vec_float.h',
+    'torch/headeronly/cpu/vec/sve/vec_int.h',
+    'torch/headeronly/cpu/vec/vec.h',
+    'torch/headeronly/cpu/vec/vec128/vec128_bfloat16_neon.h',
+    'torch/headeronly/cpu/vec/vec128/vec128_cast_neon.h',
+    'torch/headeronly/cpu/vec/vec128/vec128_convert.h',
+    'torch/headeronly/cpu/vec/vec128/vec128_double_neon.h',
+    'torch/headeronly/cpu/vec/vec128/vec128_float_neon.h',
+    'torch/headeronly/cpu/vec/vec128/vec128_half_neon.h',
+    'torch/headeronly/cpu/vec/vec128/vec128_int_aarch64.h',
+    'torch/headeronly/cpu/vec/vec128/vec128_reduced_precision_common_neon.h',
+    'torch/headeronly/cpu/vec/vec128/vec128_uint_aarch64.h',
+    'torch/headeronly/cpu/vec/vec128/zarch/vec128_zarch.h',
+    'torch/headeronly/cpu/vec/vec256/vec256.h',
+    'torch/headeronly/cpu/vec/vec256/vec256_16bit_float.h',
+    'torch/headeronly/cpu/vec/vec256/vec256_bfloat16.h',
+    'torch/headeronly/cpu/vec/vec256/vec256_complex_double.h',
+    'torch/headeronly/cpu/vec/vec256/vec256_complex_float.h',
+    'torch/headeronly/cpu/vec/vec256/vec256_convert.h',
+    'torch/headeronly/cpu/vec/vec256/vec256_double.h',
+    'torch/headeronly/cpu/vec/vec256/vec256_float.h',
+    'torch/headeronly/cpu/vec/vec256/vec256_half.h',
+    'torch/headeronly/cpu/vec/vec256/vec256_int.h',
+    'torch/headeronly/cpu/vec/vec256/vec256_mask.h',
+    'torch/headeronly/cpu/vec/vec256/vec256_types.h',
+    'torch/headeronly/cpu/vec/vec256/vsx/vec256_bfloat16_vsx.h',
+    'torch/headeronly/cpu/vec/vec256/vsx/vec256_common_vsx.h',
+    'torch/headeronly/cpu/vec/vec256/vsx/vec256_complex_double_vsx.h',
+    'torch/headeronly/cpu/vec/vec256/vsx/vec256_complex_float_vsx.h',
+    'torch/headeronly/cpu/vec/vec256/vsx/vec256_double_vsx.h',
+    'torch/headeronly/cpu/vec/vec256/vsx/vec256_float_vsx.h',
+    'torch/headeronly/cpu/vec/vec256/vsx/vec256_int16_vsx.h',
+    'torch/headeronly/cpu/vec/vec256/vsx/vec256_int32_vsx.h',
+    'torch/headeronly/cpu/vec/vec256/vsx/vec256_int64_vsx.h',
+    'torch/headeronly/cpu/vec/vec256/vsx/vec256_mask_vsx.h',
+    'torch/headeronly/cpu/vec/vec256/vsx/vec256_qint32_vsx.h',
+    'torch/headeronly/cpu/vec/vec256/vsx/vec256_qint8_vsx.h',
+    'torch/headeronly/cpu/vec/vec256/vsx/vec256_quint8_vsx.h',
+    'torch/headeronly/cpu/vec/vec256/vsx/vsx_helpers.h',
+    'torch/headeronly/cpu/vec/vec512/vec512.h',
+    'torch/headeronly/cpu/vec/vec512/vec512_bfloat16.h',
+    'torch/headeronly/cpu/vec/vec512/vec512_complex_double.h',
+    'torch/headeronly/cpu/vec/vec512/vec512_complex_float.h',
+    'torch/headeronly/cpu/vec/vec512/vec512_convert.h',
+    'torch/headeronly/cpu/vec/vec512/vec512_double.h',
+    'torch/headeronly/cpu/vec/vec512/vec512_float.h',
+    'torch/headeronly/cpu/vec/vec512/vec512_float8.h',
+    'torch/headeronly/cpu/vec/vec512/vec512_int.h',
+    'torch/headeronly/cpu/vec/vec512/vec512_mask.h',
+    'torch/headeronly/cpu/vec/vec_base.h',
+    'torch/headeronly/cpu/vec/vec_convert.h',
+    'torch/headeronly/cpu/vec/vec_mask.h',
+    'torch/headeronly/cpu/vec/vec_n.h',
 ]
 init_command = [
     'python3',
@@ -313,6 +374,7 @@ include_patterns = [
     'c10/util/BFloat16.h',
     'c10/util/BFloat16-inl.h',
     'c10/util/BFloat16-math.h',
+    'c10/util/FloatRounding.h',
     'c10/util/Half.h',
     'c10/util/Half-inl.h',
     'c10/util/TypeSafeSignMath.h',
@@ -329,6 +391,7 @@ include_patterns = [
     'torch/headeronly/macros/Macros.h',
     'torch/headeronly/util/BFloat16.h',
     'torch/headeronly/util/BFloat16-math.h',
+    'torch/headeronly/util/FloatRounding.h',
     'torch/headeronly/util/Half.h',
     'torch/headeronly/util/TypeSafeSignMath.h',
     'torch/headeronly/util/bit_cast.h',
@@ -365,7 +428,6 @@ include_patterns = ['**/*.py', '**/*.pyi']
 exclude_patterns = [
     'fb/**',
     '**/fb/**',
-    'test/test_jit.py',
 ]
 command = [
     'python3',
@@ -469,7 +531,6 @@ exclude_patterns=[
     '.claude/skills',
     '.agents/skills',
     '**/fb/**',
-    'tools/clang_format_hash/**',
     'test/cpp/jit/upgrader_models/*.ptl',
     'test/cpp/jit/upgrader_models/*.ptl.ff',
     'test/cpython/**',
@@ -494,7 +555,6 @@ exclude_patterns = [
     '**/*.diff',
     '**/*.patch',
     'third_party/**',
-    'aten/src/ATen/native/vulkan/api/vk_mem_alloc.h',
     'fb/**',
     '**/fb/**',
     'test/cpp/jit/upgrader_models/*.ptl',
@@ -526,7 +586,6 @@ exclude_patterns = [
     '**/.gitmodules',
     'fb/**',
     '**/fb/**',
-    'aten/src/ATen/native/vulkan/api/vk_mem_alloc.h',
     'test/cpp/jit/upgrader_models/*.ptl',
     'test/cpp/jit/upgrader_models/*.ptl.ff',
     '.lintrunner.toml',
@@ -643,7 +702,6 @@ include_patterns = [
 ]
 exclude_patterns = [
     'aten/src/ATen/native/quantized/cpu/qnnpack/**',
-    'aten/src/ATen/native/vulkan/api/vk_mem_alloc.h',
     'aten/src/ATen/native/vulkan/glsl/**',
     '**/fb/**',
     'torch/csrc/jit/serialization/mobile_bytecode_generated.h',
@@ -731,6 +789,30 @@ command = [
 ]
 
 [[linter]]
+code = 'LAMBDA_GUARD'
+include_patterns = ['torch/**/*.py']
+exclude_patterns = [
+    '**/fb/**',
+    'torch/testing/**',
+]
+command = [
+    'python3',
+    'tools/linter/adapters/grep_linter.py',
+    '--pattern=\b(add_lambda_guard|add_lambda_guard_no_args|add_epilogue_lambda_guard|LAMBDA_GUARD)\(',
+    '--line-allowlist-pattern=noqa: LAMBDA_GUARD',
+    '--linter-name=LAMBDA_GUARD',
+    '--error-name=new lambda guard',
+    """--error-description=\
+        Lambda guards call into Python on every guard evaluation, which is \
+        far slower than a C++ leaf guard. Add a C++ leaf guard in \
+        torch/csrc/dynamo/guards.cpp instead. If a lambda guard is truly \
+        unavoidable, add a `# noqa: LAMBDA_GUARD` comment to the line.\
+    """,
+    '--',
+    '@{{PATHSFILE}}'
+]
+
+[[linter]]
 code = 'ISINSTANCE_FAKE_TENSOR'
 include_patterns = ['torch/**/*.py']
 exclude_patterns = [
@@ -745,11 +827,12 @@ command = [
     '--linter-name=ISINSTANCE_FAKE_TENSOR',
     '--error-name=isinstance(x, FakeTensor)',
     """--error-description=\
-        Do not use isinstance(x, FakeTensor) because it only matches \
-        Python FakeTensors and misses C++ FakeTensors. \
-        Use is_fake_tensor(x) for a leaf fake check. \
-        If you must match only a Python FakeTensor instance, keep isinstance \
-        and add a `# noqa: ISINSTANCE_FAKE_TENSOR` comment to the line.\
+        Do not use isinstance(x, FakeTensor). It matches C++ FakeTensors \
+        only through a slower compatibility shim that will be removed. \
+        Use is_fake_tensor(x) for a leaf fake check, or \
+        is_python_fake_tensor(x) to match only a Python FakeTensor. \
+        Where isinstance is required, as in code Dynamo traces, add a \
+        `# noqa: ISINSTANCE_FAKE_TENSOR` comment to the line.\
     """,
     '--',
     '@{{PATHSFILE}}'
@@ -992,7 +1075,6 @@ exclude_patterns = [
     'aten/src/ATen/ATenConfig.cmake.in',
     'cmake/TorchConfig.cmake.in',
     'cmake/TorchConfigVersion.cmake.in',
-    'cmake/cmake_uninstall.cmake.i',
     'fb/**',
     '**/fb/**',
 ]
@@ -1086,8 +1168,8 @@ command = [
 [[linter]]
 code = 'CODEOWNERS_GENERATED'
 include_patterns = [
-    'CODEOWNERS',
     'OWNERSHIP.yaml',
+    'scripts/codeowners/CODEOWNERS',
     '.github/label_to_label.yml',
     'tools/linter/adapters/pytorch_labels.json',
     'scripts/codeowners/generate_codeowners.py',
@@ -1144,7 +1226,6 @@ exclude_patterns = [
     'test/distributed/elastic/multiprocessing/tail_log_test.py',
     'test/distributed/elastic/rendezvous/api_test.py',
     'test/distributed/elastic/rendezvous/c10d_rendezvous_backend_test.py',
-    'test/distributed/elastic/rendezvous/dynamic_rendezvous_test.py',
     'test/distributed/elastic/rendezvous/etcd_rendezvous_backend_test.py',
     'test/distributed/elastic/rendezvous/etcd_rendezvous_test.py',
     'test/distributed/elastic/rendezvous/etcd_server_test.py',
@@ -1159,7 +1240,6 @@ exclude_patterns = [
     'test/distributed/launcher/bin/test_script_is_torchelastic_launched.py',
     'test/distributed/launcher/bin/test_script_local_rank.py',
     'test/distributed/launcher/launch_test.py',
-    'test/distributed/launcher/run_test.py',
     'test/distributed/optim/test_apply_optimizer_in_backward.py',
     'test/distributed/optim/test_named_optimizer.py',
     'test/distributed/test_c10d_spawn.py',
@@ -1171,9 +1251,6 @@ exclude_patterns = [
     'test/lazy/test_meta_kernel.py',
     'test/nn/test_init.py',
     'test/onnx/model_defs/op_test.py',
-    'test/onnx/test_models_quantized_onnxruntime.py',
-    'test/onnx/test_onnxscript_no_runtime.py',
-    'test/onnx_caffe2/test_caffe2_common.py',
     'test/optim/test_lrscheduler.py',
     'test/optim/test_optim.py',
     'test/optim/test_swa_utils.py',
@@ -1411,7 +1488,6 @@ exclude_patterns = [
     'test/quantization/core/experimental/test_quantized_tensor.py',
     'test/quantization/core/experimental/test_quantizer.py',
     'test/quantization/core/test_backend_config.py',
-    'test/quantization/core/test_docs.py',
     'test/quantization/core/test_quantized_functional.py',
     'test/quantization/core/test_quantized_module.py',
     'test/quantization/core/test_quantized_op.py',
@@ -1438,17 +1514,6 @@ exclude_patterns = [
     'test/test_fx_reinplace_pass.py',
     'test/test_import_stats.py',
     'test/test_itt.py',
-    'test/test_jit.py',
-    'test/test_jit_autocast.py',
-    'test/test_jit_cuda_fuser.py',
-    'test/test_jit_disabled.py',
-    'test/test_jit_fuser.py',
-    'test/test_jit_fuser_legacy.py',
-    'test/test_jit_legacy.py',
-    'test/test_jit_llga_fuser.py',
-    'test/test_jit_profiling.py',
-    'test/test_jit_simple.py',
-    'test/test_jit_string.py',
     'test/test_jiterator.py',
     'test/test_kernel_launch_checks.py',
     'test/test_linalg.py',
@@ -1457,17 +1522,13 @@ exclude_patterns = [
     'test/test_matmul_cuda.py',
     'test/test_scaled_matmul_cuda.py',
     'test/test_meta.py',
-    'test/test_metal.py',
     'test/test_mkl_verbose.py',
     'test/test_mkldnn.py',
-    'test/test_mkldnn_fusion.py',
     'test/test_mkldnn_verbose.py',
-    'test/test_model_dump.py',
     'test/test_modules.py',
     'test/test_monitor.py',
     'test/test_mps.py',
     'test/test_multiprocessing_spawn.py',
-    'test/test_namedtensor.py',
     'test/test_namedtuple_return_api.py',
     'test/test_native_functions.py',
     'test/test_native_mha.py',
@@ -1489,22 +1550,17 @@ exclude_patterns = [
     'test/test_sparse_semi_structured.py',
     'test/test_spectral_ops.py',
     'test/test_stateless.py',
-    'test/test_static_runtime.py',
     'test/test_subclass.py',
     'test/test_sympy_utils.py',
     'test/test_tensor_creation_ops.py',
     'test/test_tensorboard.py',
-    'test/test_tensorexpr.py',
-    'test/test_tensorexpr_pybind.py',
     'test/test_testing.py',
     'test/test_torch.py',
     'test/test_transformers.py',
     'test/test_type_promotion.py',
     'test/test_unary_ufuncs.py',
-    'test/test_vulkan.py',
     'torch/_awaits/__init__.py',
     'torch/_export/__init__.py',
-    'torch/_export/constraints.py',
     'torch/_export/db/__init__.py',
     'torch/_export/db/case.py',
     'torch/_export/db/examples/__init__.py',
@@ -1545,7 +1601,6 @@ exclude_patterns = [
     'torch/testing/_internal/autograd_function_db.py',
     'torch/testing/_internal/check_kernel_launches.py',
     'torch/testing/_internal/codegen/__init__.py',
-    'torch/testing/_internal/codegen/random_topo_test.py',
     'torch/testing/_internal/common_cuda.py',
     'torch/testing/_internal/common_methods_invocations.py',
     'torch/testing/_internal/common_modules.py',
@@ -1570,7 +1625,6 @@ exclude_patterns = [
     'torch/testing/_internal/logging_utils.py',
     'torch/testing/_internal/optests/__init__.py',
     'torch/testing/_internal/optests/aot_autograd.py',
-    'torch/testing/_internal/optests/compile_check.py',
     'torch/testing/_internal/optests/fake_tensor.py',
     'torch/testing/_internal/optests/make_fx.py',
     'torch/testing/_internal/quantization_torch_package_models.py',
@@ -1627,7 +1681,6 @@ exclude_patterns = [
     'torch/utils/model_zoo.py',
     'torch/utils/show_pickle.py',
     'torch/utils/tensorboard/__init__.py',
-    'torch/utils/tensorboard/_caffe2_graph.py',
     'torch/utils/tensorboard/_convert_np.py',
     'torch/utils/tensorboard/_embedding.py',
     'torch/utils/tensorboard/_onnx_graph.py',
@@ -1788,7 +1841,6 @@ include_patterns = [
 exclude_patterns = [
     'test/cpython/**',
     'test/test_torchfuzz_repros.py',
-    'test/torch_np/numpy_test/**',
     'third_party/**',
     'fb/**',
     '**/fb/**',
@@ -2142,7 +2194,6 @@ exclude_patterns = [
     'aten/src/ATen/ATenConfig.cmake.in',
     'cmake/TorchConfig.cmake.in',
     'cmake/TorchConfigVersion.cmake.in',
-    'cmake/cmake_uninstall.cmake.i',
     'third_party/**',
     'fb/**',
     '**/fb/**',
