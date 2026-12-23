@@ -19766,6 +19766,7 @@ if __name__ == '__main__':
             self.assertEqual(dw.dtype, torch.float32, msg)
             self.assertEqual(dx.cpu().double(), dx_ref, msg, atol=1e-2, rtol=1e-2)
             self.assertEqual(dw.cpu().double(), dw_ref, msg, atol=1e-3, rtol=1e-3)
+
     @skipCUDAIf(not TEST_WITH_ROCM, "Only ROCm splits large vectorized layer_norm launches")
     @largeTensorTest("24GB")
     def test_layer_norm_large_m_vectorized(self, device):
