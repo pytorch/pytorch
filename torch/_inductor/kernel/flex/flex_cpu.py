@@ -109,7 +109,7 @@ def lower_cpu(
     # [Note] Handle the case where the split sizes are not statically known.
     # The value of cur_qSplitSize and cur_kvSplitSize are decided during runtime.
     # We use symbols to represent them during the compilation here.
-    # They'll be replaced by the string "cur_qSplitSize" and "cur_kvSplitSize" in
+    # They're bound to the C++ variables "cur_qSplitSize" and "cur_kvSplitSize" in
     # the modification function of the CppFlexAttentionTemplate class.
     cur_qSplitSize = V.graph.sizevars.shape_env.create_unbacked_symint().node.expr
     cur_kvSplitSize = V.graph.sizevars.shape_env.create_unbacked_symint().node.expr
@@ -261,6 +261,12 @@ def lower_cpu(
             full_q_indices,
         ]
     )
+
+    kv_num_blocks = contiguous_last_dim(kv_num_blocks)
+    kv_indices = contiguous_last_dim(kv_indices)
+    if full_kv_num_blocks is not None:
+        full_kv_num_blocks = contiguous_last_dim(full_kv_num_blocks)
+        full_kv_indices = contiguous_last_dim(full_kv_indices)
 
     query, key, value = _realize_duplicate_buffer_inputs([query, key, value])
     if query.get_dtype() not in [torch.float, torch.bfloat16, torch.float16]:
