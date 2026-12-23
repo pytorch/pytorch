@@ -42,7 +42,7 @@ class TestFullyShardMemory(FSDPTestContinuous):
 
     @property
     def world_size(self) -> int:
-        return min(2, torch.get_device_module(self.device_type).device_count())
+        return min(2, torch.accelerator.device_count())
 
     @skip_if_lt_x_gpu(2)
     @unittest.skipIf(TEST_HPU, " 'empty_cache' is not supported on hpu")
@@ -53,11 +53,14 @@ class TestFullyShardMemory(FSDPTestContinuous):
                 "use_cpu_offload": [True, False],
                 "run_optim_in_backward": [True, False],
             },
-            self._test_fully_shard_training_memory,
+            functools.partial(
+                self._test_fully_shard_training_memory, torch.device(device).type
+            ),
         )
 
     def _test_fully_shard_training_memory(
         self,
+        device_type: str,
         reshard_after_forward: bool,
         use_cpu_offload: bool,
         run_optim_in_backward: bool,
@@ -80,12 +83,12 @@ class TestFullyShardMemory(FSDPTestContinuous):
             )
         torch.manual_seed(42)
         gc.collect()
-        torch.get_device_module(self.device_type).empty_cache()
-        torch.get_device_module(self.device_type).reset_peak_memory_stats()
+        torch.get_device_module(device_type).empty_cache()
+        torch.get_device_module(device_type).reset_peak_memory_stats()
         # Pre-run a linear forward (gemm and bias) and backward (gemm) to
         # allocate the cuBLAS workspaces before measuring the memory usage
         # since the workspace size can differ between hardwares
-        lin = torch.nn.Linear(768, 768, device=self.device_type)
+        lin = torch.nn.Linear(768, 768, device=device_type)
         # NOTE: before https://github.com/pytorch/pytorch/pull/163955,
         # the input shape was (1, 768), so that the forward gemm used
         # cublaslt, and the backward used cublas.
@@ -100,10 +103,10 @@ class TestFullyShardMemory(FSDPTestContinuous):
         # after PR: no Lt in addmm when either mat1 or mat2 have nrows/ncols <= 1,
         # since the input preparation can swap matrices based on output
         # row-/col-majorness.
-        inp = torch.randn(2, 768, device=self.device_type)
+        inp = torch.randn(2, 768, device=device_type)
         lin(inp).sum().backward()
-        torch.get_device_module(self.device_type).empty_cache()
-        base_mem_mb = self._get_peak_active_memory_mb()
+        torch.get_device_module(device_type).empty_cache()
+        base_mem_mb = self._get_peak_active_memory_mb(device_type)
         vocab_size = 32
         model_args = ModelArgs(
             vocab_size=vocab_size, n_layers=3, dim=768, n_heads=12, weight_tying=False
@@ -137,8 +140,8 @@ class TestFullyShardMemory(FSDPTestContinuous):
             optim = torch.optim.Adam(model.parameters(), lr=1e-2, foreach=False)
 
         # Init: Each module is moved to GPU before sharding parameters
-        peak_mem_mb = self._get_peak_active_memory_mb()
-        curr_mem_mb = self._get_curr_active_memory_mb()
+        peak_mem_mb = self._get_peak_active_memory_mb(device_type)
+        curr_mem_mb = self._get_curr_active_memory_mb(device_type)
         # Allow for some buffer for the peak memory since original parameters
         # are not freed until a `fully_shard` call returns
         buffer_mb = 4
@@ -151,11 +154,11 @@ class TestFullyShardMemory(FSDPTestContinuous):
         self.assertLessEqual(curr_mem_mb - base_mem_mb, init_mem_mb)
 
         # Use a small input to minimize activation memory usage
-        inp = torch.randint(0, vocab_size, (1, 4), device=self.device_type)
+        inp = torch.randint(0, vocab_size, (1, 4), device=device_type)
 
         # Forward:
         loss = model(inp)
-        mem_mb = self._get_peak_active_memory_mb()
+        mem_mb = self._get_peak_active_memory_mb(device_type)
         # Allow for some buffer for fragmentation/activations (where this
         # number is kept much smaller than the actual memory usage, which is on
         # the order of 100-200+ MB)
@@ -184,7 +187,7 @@ class TestFullyShardMemory(FSDPTestContinuous):
 
         # Backward:
         loss.sum().backward()
-        mem_mb = self._get_peak_active_memory_mb()
+        mem_mb = self._get_peak_active_memory_mb(device_type)
         if reshard_after_forward:
             # 2x max unsharded block parameters (all-gather + copy-out), 2x max
             # unsharded block gradients (gradients, reduce-scatter input),
@@ -214,12 +217,12 @@ class TestFullyShardMemory(FSDPTestContinuous):
             ) * 4 / 1e6 + buffer_mb
         self.assertLessEqual(mem_mb - base_mem_mb, expected_mem_mb)
         del loss
-        torch.get_device_module(self.device_type).reset_peak_memory_stats()
+        torch.get_device_module(device_type).reset_peak_memory_stats()
 
         # Optimizer step: unsharded parameters/gradients freed
         if not run_optim_in_backward:
             optim.step()
-        mem_mb = self._get_peak_active_memory_mb()
+        mem_mb = self._get_peak_active_memory_mb(device_type)
         expected_mem_mb = buffer_mb
         if not use_cpu_offload:
             # 1x sharded parameters, 2x sharded optimizer states
@@ -233,9 +236,9 @@ class TestFullyShardMemory(FSDPTestContinuous):
         if not run_optim_in_backward:
             optim.zero_grad()
         torch.get_device_module(
-            self.device_type
+            device_type
         ).reset_peak_memory_stats()  # reset after freeing
-        mem_mb = self._get_peak_active_memory_mb()
+        mem_mb = self._get_peak_active_memory_mb(device_type)
         expected_mem_mb = 0
         if not use_cpu_offload:
             # 1x sharded parameters
@@ -253,6 +256,7 @@ class TestFullyShardMemory(FSDPTestContinuous):
         catches leaks like the one introduced in #173415.
         """
         torch.manual_seed(42)
+        device_type = torch.device(device).type
         gc.disable()
         try:
             vocab_size = 512
@@ -271,7 +275,7 @@ class TestFullyShardMemory(FSDPTestContinuous):
                     fully_shard(module)
             fully_shard(model)
             optim = torch.optim.Adam(model.parameters(), lr=1e-2, foreach=False)
-            inp = torch.randint(0, vocab_size, (2, 16), device=self.device_type)
+            inp = torch.randint(0, vocab_size, (2, 16), device=device_type)
 
             # Warm-up step to stabilize memory (cuBLAS workspaces, etc.)
             loss = model(inp)
@@ -279,8 +283,8 @@ class TestFullyShardMemory(FSDPTestContinuous):
             optim.step()
             optim.zero_grad()
             gc.collect()  # one-time collection after warm-up
-            torch.get_device_module(self.device_type).synchronize()
-            mem_after_warmup = self._get_curr_active_memory_mb()
+            torch.get_device_module(device_type).synchronize()
+            mem_after_warmup = self._get_curr_active_memory_mb(device_type)
 
             num_steps = 4
             for _ in range(num_steps):
@@ -289,8 +293,8 @@ class TestFullyShardMemory(FSDPTestContinuous):
                 optim.step()
                 optim.zero_grad()
 
-            torch.get_device_module(self.device_type).synchronize()
-            mem_after_steps = self._get_curr_active_memory_mb()
+            torch.get_device_module(device_type).synchronize()
+            mem_after_steps = self._get_curr_active_memory_mb(device_type)
             # Allow a small buffer (2 MB) for non-determinism, but no
             # per-step growth should occur.
             self.assertLessEqual(
@@ -305,14 +309,15 @@ class TestFullyShardMemory(FSDPTestContinuous):
 
     @skip_if_lt_x_gpu(2)
     def test_fully_shard_del_memory(self, device):
-        base_mem_mb = self._get_peak_active_memory_mb()
+        device_type = torch.device(device).type
+        base_mem_mb = self._get_peak_active_memory_mb(device_type)
         vocab_size = 32
         model_args = ModelArgs(
             vocab_size=vocab_size, n_layers=3, dim=768, n_heads=12, weight_tying=False
         )
         model = Transformer(model_args)
         # Initializing the model on CPU should not change the GPU memory usage
-        post_model_init_mem_mb = self._get_peak_active_memory_mb()
+        post_model_init_mem_mb = self._get_peak_active_memory_mb(device_type)
         self.assertEqual(base_mem_mb, post_model_init_mem_mb)
 
         for module in model.modules():
@@ -322,7 +327,7 @@ class TestFullyShardMemory(FSDPTestContinuous):
         unsharded_numel = sum(p.numel() for p in model.parameters())
         sharded_numel = unsharded_numel // self.world_size
         buffer_mb = 4
-        mem_mb = self._get_curr_active_memory_mb()
+        mem_mb = self._get_curr_active_memory_mb(device_type)
         expected_mb = sharded_numel * 4 / 1e6 + buffer_mb
         self.assertLessEqual(mem_mb - base_mem_mb, expected_mb)
 
@@ -330,14 +335,15 @@ class TestFullyShardMemory(FSDPTestContinuous):
         del model
         # Manually call garbage collection since there are ref cycles in FSDP
         gc.collect()
-        mem_mb = self._get_curr_active_memory_mb()
+        mem_mb = self._get_curr_active_memory_mb(device_type)
         self.assertEqual(mem_mb, base_mem_mb)
 
     @skip_if_lt_x_gpu(2)
     def test_unsharded_grads_freed_after_copy_in(self, device):
         from torch.distributed.fsdp._fully_shard import _fsdp_collectives
 
-        model = nn.Sequential(nn.Linear(16, 16), nn.Linear(16, 32)).to(self.device_type)
+        device_type = torch.device(device).type
+        model = nn.Sequential(nn.Linear(16, 16), nn.Linear(16, 32)).to(device_type)
         fully_shard(model)
         copy_in = _fsdp_collectives.foreach_reduce_scatter_copy_in
         cast_and_view = _fsdp_collectives._cast_and_view_sharded_grads
@@ -362,21 +368,57 @@ class TestFullyShardMemory(FSDPTestContinuous):
                 counting_cast_and_view,
             ),
         ):
-            model(torch.randn(4, 16, device=self.device_type)).sum().backward()
+            model(torch.randn(4, 16, device=device_type)).sum().backward()
         # Clearing foreach_reduce's list after the copy-in must free the
         # unsharded gradients before the reduce allocates its outputs
         self.assertEqual(num_alive_grads, [0])
 
+    def _get_peak_active_memory_mb(self, device_type: str) -> int:
+        mem_stats = torch.get_device_module(device_type).memory_stats()
+        # HPU uses different memory stat keys.
+        if not TEST_HPU:
+            return round(mem_stats["active_bytes.all.peak"] / 1e6)
+        return round(mem_stats["MaxInUse"] / 1e6)
+
+    def _get_curr_active_memory_mb(self, device_type: str) -> int:
+        mem_stats = torch.get_device_module(device_type).memory_stats()
+        # HPU uses different memory stat keys.
+        if not TEST_HPU:
+            return round(mem_stats["active_bytes.all.current"] / 1e6)
+        return round(mem_stats["InUse"] / 1e6)
+
+    def _register_optim_in_backward(
+        self, model: torch.nn.Module, **optim_kwargs
+    ) -> None:
+        param_to_optim = {}
+        for param in model.parameters():
+            param_to_optim[param] = torch.optim.AdamW([param], **optim_kwargs)
+
+        def optim_hook(param: torch.nn.Parameter) -> None:
+            param_to_optim[param].step()
+            param_to_optim[param].zero_grad()
+
+        for param in model.parameters():
+            param.register_post_accumulate_grad_hook(optim_hook)
+
+
+@unittest.skipIf(not TEST_CUDA, "Requires CUDA")
+class TestFullyShardMemoryCUDA(FSDPTestContinuous):
+    hw_classification = HardwareClassification.CUDA
+
+    @property
+    def world_size(self) -> int:
+        return min(2, torch.cuda.device_count())
+
     @skip_if_lt_x_gpu(2)
-    @unittest.skipIf(not TEST_CUDA, "Uses the CUDA memory snapshot")
-    def test_sharded_grads_on_current_stream(self, device):
+    def test_sharded_grads_on_current_stream(self):
         meshes = {
-            "fsdp": init_device_mesh(self.device_type, (2,)),
+            "fsdp": init_device_mesh("cuda", (2,)),
             "hsdp_1x2": init_device_mesh(
-                self.device_type, (1, 2), mesh_dim_names=("replicate", "shard")
+                "cuda", (1, 2), mesh_dim_names=("replicate", "shard")
             ),
             "hsdp_2x1": init_device_mesh(
-                self.device_type, (2, 1), mesh_dim_names=("replicate", "shard")
+                "cuda", (2, 1), mesh_dim_names=("replicate", "shard")
             ),
         }
         # bf16 reduction casts into fp32 gradients; fp32 gradients view the
@@ -415,7 +457,7 @@ class TestFullyShardMemory(FSDPTestContinuous):
             )
         else:
             model = nn.Sequential(nn.Linear(15, 16), nn.Linear(16, 32))
-        model.to(self.device_type)
+        model.to("cuda")
         mp_policy = MixedPrecisionPolicy(
             param_dtype=torch.bfloat16, reduce_dtype=reduce_dtype
         )
@@ -442,7 +484,7 @@ class TestFullyShardMemory(FSDPTestContinuous):
         # output instead, so the second backward creates the gradients.
         for requires_all_reduce in (not partial_reduce, True):
             model.set_requires_all_reduce(requires_all_reduce)
-            model(torch.randn(4, 15, device=self.device_type)).sum().backward()
+            model(torch.randn(4, 15, device="cuda")).sum().backward()
             if not requires_all_reduce:
                 # No state holds the partial reduce output, so it stays off
                 # the current stream
@@ -508,7 +550,7 @@ class TestFullyShardMemory(FSDPTestContinuous):
         }
         handle = model[0].weight.register_post_accumulate_grad_hook(lambda _: None)
         model.set_manual_backward_finalization(True)
-        model(torch.randn(4, 15, device=self.device_type)).sum().backward()
+        model(torch.randn(4, 15, device="cuda")).sum().backward()
         state_ctx = model._get_fsdp_state()._state_ctx
         held_ptrs = {grad.untyped_storage().data_ptr() for grad in state_ctx.held_grads}
         self.assertEqual(held_ptrs, grad_ptrs)
@@ -516,38 +558,9 @@ class TestFullyShardMemory(FSDPTestContinuous):
         self.assertEqual(state_ctx.held_grads, [])
         handle.remove()
 
-    def _get_peak_active_memory_mb(self) -> int:
-        mem_stats = torch.get_device_module(self.device_type).memory_stats()
-        # HPU uses different memory stat keys.
-        if not TEST_HPU:
-            return round(mem_stats["active_bytes.all.peak"] / 1e6)
-        return round(mem_stats["MaxInUse"] / 1e6)
-
-    def _get_curr_active_memory_mb(self) -> int:
-        mem_stats = torch.get_device_module(self.device_type).memory_stats()
-        # HPU uses different memory stat keys.
-        if not TEST_HPU:
-            return round(mem_stats["active_bytes.all.current"] / 1e6)
-        return round(mem_stats["InUse"] / 1e6)
-
-    def _register_optim_in_backward(
-        self, model: torch.nn.Module, **optim_kwargs
-    ) -> None:
-        param_to_optim = {}
-        for param in model.parameters():
-            param_to_optim[param] = torch.optim.AdamW([param], **optim_kwargs)
-
-        def optim_hook(param: torch.nn.Parameter) -> None:
-            param_to_optim[param].step()
-            param_to_optim[param].zero_grad()
-
-        for param in model.parameters():
-            param.register_post_accumulate_grad_hook(optim_hook)
-
     # This test is CUDA-specific because it relies on torch.cuda._sleep.
     @skip_if_lt_x_gpu(2)
-    @unittest.skipIf(not TEST_CUDA, "Uses torch.cuda._sleep")
-    def test_grad_freed_by_hook_with_reduce_buffers_in_current_stream(self, device):
+    def test_grad_freed_by_hook_with_reduce_buffers_in_current_stream(self):
         """Post-accumulate-grad hooks free gradients while a slow reduce-scatter
         still has to use them. With free_own_grad, each hook frees its own
         gradient, which a backward without hooks allocated. With
@@ -557,9 +570,9 @@ class TestFullyShardMemory(FSDPTestContinuous):
         frees the gradients of a group. The current stream must not reuse that
         memory before the reduction and the hook finish."""
         meshes = {
-            "fsdp": init_device_mesh(self.device_type, (2,)),
+            "fsdp": init_device_mesh("cuda", (2,)),
             "hsdp_1x2": init_device_mesh(
-                self.device_type, (1, 2), mesh_dim_names=("replicate", "shard")
+                "cuda", (1, 2), mesh_dim_names=("replicate", "shard")
             ),
         }
         self.run_subtests(
@@ -653,7 +666,7 @@ class TestFullyShardMemory(FSDPTestContinuous):
                 scale = Scale()
                 modules.append(scale)
                 ignored_params.add(scale.weight)
-            model = nn.Sequential(*modules, layers[2]).to(self.device_type)
+            model = nn.Sequential(*modules, layers[2]).to("cuda")
             for layer in layers:
                 fully_shard(layer, mesh=mesh)
             fully_shard(model, mesh=mesh, ignored_params=ignored_params)
@@ -661,7 +674,7 @@ class TestFullyShardMemory(FSDPTestContinuous):
             for module in (*layers, model):
                 module.set_custom_reduce_scatter(SlowReduceScatter())
             torch.manual_seed(1 + self.rank)
-            inputs = [torch.randn(32, dim, device=self.device_type) for _ in range(2)]
+            inputs = [torch.randn(32, dim, device="cuda") for _ in range(2)]
             tensors: dict[str, torch.Tensor] = {}
             if hook_kind == "free_own_grad":
                 # The first backward has no hooks, so it allocates the
@@ -722,8 +735,7 @@ class TestFullyShardMemory(FSDPTestContinuous):
 
     # This test is CUDA-specific because it relies on torch.cuda._sleep.
     @skip_if_lt_x_gpu(2)
-    @unittest.skipIf(not TEST_CUDA, "Uses torch.cuda._sleep")
-    def test_hook_exception_with_reduce_buffers_in_current_stream(self, device):
+    def test_hook_exception_with_reduce_buffers_in_current_stream(self):
         """An all-reduce hook or a post-accumulate-grad hook queues a slow
         write to a current-stream buffer on its stream and raises. The buffer
         is the reduce output, or a gradient that a backward without hooks
@@ -740,15 +752,15 @@ class TestFullyShardMemory(FSDPTestContinuous):
         gc.collect()
         torch.cuda.empty_cache()
         model = nn.Sequential(*(nn.Linear(dim, dim) for _ in range(2)))
-        model.to(self.device_type)
+        model.to("cuda")
         for layer in model:
             fully_shard(layer)
         fully_shard(model)
         model.set_reduce_buffers_in_current_stream(True)
-        inp = torch.randn(32, dim, device=self.device_type)
+        inp = torch.randn(32, dim, device="cuda")
         # Load the kernels below now: loading a kernel module on first use can
         # synchronize the device and hide the race
-        torch.full((1,), 777.0, device=self.device_type).add_(1)
+        torch.full((1,), 777.0, device="cuda").add_(1)
         # (data_ptr, nbytes) of the buffer that the hook writes
         storages: list[tuple[int, int]] = []
 
@@ -781,15 +793,14 @@ class TestFullyShardMemory(FSDPTestContinuous):
             for t in overwrites
         ):
             self.assertLess(len(overwrites) * nbytes, free_bytes)
-            overwrites.append(torch.full((nbytes // 4,), 777.0, device=self.device_type))
+            overwrites.append(torch.full((nbytes // 4,), 777.0, device="cuda"))
         torch.cuda.synchronize()
         for tensor in overwrites:
             self.assertEqual(tensor, torch.full_like(tensor, 777.0))
 
     # This test is CUDA-specific because it relies on torch.cuda._sleep.
     @skip_if_lt_x_gpu(2)
-    @unittest.skipIf(not TEST_CUDA, "Uses torch.cuda._sleep")
-    def test_slow_reduction_with_reduce_buffers_in_current_stream(self, device):
+    def test_slow_reduction_with_reduce_buffers_in_current_stream(self):
         """The reduce-scatters and the accumulations into the gradients are
         slow, and the current stream fills new allocations while they run. The
         buffers that the option allocates on the current stream must stay held
@@ -813,10 +824,10 @@ class TestFullyShardMemory(FSDPTestContinuous):
         is_async = case == "async_wait_side_stream"
         if is_async:
             mesh = init_device_mesh(
-                self.device_type, (1, 2), mesh_dim_names=("replicate", "shard")
+                "cuda", (1, 2), mesh_dim_names=("replicate", "shard")
             )
         else:
-            mesh = init_device_mesh(self.device_type, (2,))
+            mesh = init_device_mesh("cuda", (2,))
         num_microbatches = 1 if is_async else 4
         mp_policy = MixedPrecisionPolicy(
             param_dtype=torch.bfloat16, reduce_dtype=torch.bfloat16
@@ -827,7 +838,7 @@ class TestFullyShardMemory(FSDPTestContinuous):
             # Sizes of one group's gradient buffers and their halves
             for numel in (dim * dim, dim * (dim + 1)):
                 for fill_numel in (numel, numel // 2, numel // 4):
-                    fills.append(torch.full((fill_numel,), 777.0, device=self.device_type))
+                    fills.append(torch.full((fill_numel,), 777.0, device="cuda"))
 
         class Fill(torch.autograd.Function):
             # Stands in for the next layer's backward
@@ -864,7 +875,7 @@ class TestFullyShardMemory(FSDPTestContinuous):
             )
             model = nn.Sequential(
                 layers[0], FillModule(), layers[1], FillModule(), layers[2]
-            ).to(self.device_type)
+            ).to("cuda")
             for module in (*layers, model):
                 fully_shard(module, mesh=mesh, mp_policy=mp_policy)
                 module.set_custom_reduce_scatter(SlowReduceScatter())
@@ -873,8 +884,7 @@ class TestFullyShardMemory(FSDPTestContinuous):
             optim = torch.optim.SGD(model.parameters(), lr=0.1, foreach=True)
             torch.manual_seed(1 + self.rank)
             inputs = [
-                torch.randn(256, dim, device=self.device_type)
-                for _ in range(num_microbatches)
+                torch.randn(256, dim, device="cuda") for _ in range(num_microbatches)
             ]
             tensors: dict[str, torch.Tensor] = {}
             for step in range(3):
@@ -912,6 +922,7 @@ class TestFullyShardMemory(FSDPTestContinuous):
             self.assertEqual(actual[name], tensor, msg=f"{name} differs")
 
 
+@unittest.skipIf(not TEST_CUDA, "Requires CUDA")
 class TestFullyShardHSDPSyncCorrectness(FSDPTestContinuous):
     """Sync-correctness guards for HSDP+AR buffer lifetime.
 
@@ -926,12 +937,11 @@ class TestFullyShardHSDPSyncCorrectness(FSDPTestContinuous):
 
     @property
     def world_size(self) -> int:
-        return min(4, torch.get_device_module(self.device_type).device_count())
+        return min(4, torch.cuda.device_count())
 
     # This test is CUDA-specific because it relies on torch.cuda._sleep.
     @skip_if_lt_x_gpu(4)
-    @unittest.skipIf(not TEST_CUDA, "HSDP sync correctness test is CUDA-only")
-    def test_ar_buffer_lifetime_mixed_dtype(self, device):
+    def test_ar_buffer_lifetime_mixed_dtype(self):
         """Regression guard for PR #140044 (`[FSDP2] Fix CUDA sync for bf16
         HSDP AR, fp32 params`).
 
@@ -961,7 +971,7 @@ class TestFullyShardHSDPSyncCorrectness(FSDPTestContinuous):
         `agent_space/fsdp2_early_release_ar_buffer.md` and PR #180900.
         """
         mesh = init_device_mesh(
-            self.device_type,
+            "cuda",
             (2, 2),
             mesh_dim_names=("dp_replicate", "dp_shard"),
         )
@@ -987,14 +997,14 @@ class TestFullyShardHSDPSyncCorrectness(FSDPTestContinuous):
             nn.Linear(dim, dim, bias=False),
             nn.ReLU(),
             nn.Linear(dim, dim, bias=False),
-        ).to(self.device_type, dtype=torch.float32)
+        ).to("cuda", dtype=torch.float32)
         for layer in model:
             if isinstance(layer, nn.Linear):
                 fully_shard(layer, mesh=mesh, mp_policy=mp)
         fully_shard(model, mesh=mesh, mp_policy=mp)
 
         torch.manual_seed(42)
-        inp = torch.randn(4, dim, device=self.device_type, dtype=torch.float32)
+        inp = torch.randn(4, dim, device="cuda", dtype=torch.float32)
 
         def run_one(slow_ar: bool):
             for p in model.parameters():
@@ -1004,9 +1014,7 @@ class TestFullyShardHSDPSyncCorrectness(FSDPTestContinuous):
             orig_all_reduce = dist.all_reduce
 
             def slow_all_reduce(*args, **kwargs):
-                torch.get_device_module(self.device_type)._sleep(
-                    int(50 * get_cycles_per_ms())
-                )
+                torch.cuda._sleep(int(50 * get_cycles_per_ms()))
                 return orig_all_reduce(*args, **kwargs)
 
             if use_custom_all_reduce:
@@ -1075,8 +1083,7 @@ class TestFullyShardHSDPSyncCorrectness(FSDPTestContinuous):
                 )
 
     @skip_if_lt_x_gpu(2)
-    @unittest.skipIf(not TEST_CUDA, "HSDP sync correctness test is CUDA-only")
-    def test_partial_repack_after_slow_all_reduce(self, device):
+    def test_partial_repack_after_slow_all_reduce(self):
         # No input requires grad, so both post-backwards run in the final
         # callback. layer's finalize_backward releases its fp32 all-reduce
         # buffer (its bf16 sharded grads are casts), then aux repacks its
@@ -1102,9 +1109,9 @@ class TestFullyShardHSDPSyncCorrectness(FSDPTestContinuous):
                 output = self.aux(inp, use_second=use_layer)
                 return output + self.layer(inp) if use_layer else output
 
-        model = Model().to(self.device_type, torch.bfloat16)
+        model = Model().to("cuda", torch.bfloat16)
         mesh = init_device_mesh(
-            self.device_type,
+            "cuda",
             (2, self.world_size // 2),
             mesh_dim_names=("replicate", "shard"),
         )
@@ -1122,7 +1129,7 @@ class TestFullyShardHSDPSyncCorrectness(FSDPTestContinuous):
         with mock.patch.object(dist, "all_reduce", slow_all_reduce):
             for use_layer, value in ((False, 2.0), (True, 3.0)):
                 model.set_requires_all_reduce(use_layer)
-                inp = torch.full((1, 32), value, device=self.device_type).bfloat16()
+                inp = torch.full((1, 32), value, device="cuda").bfloat16()
                 model(inp, use_layer).sum().backward()
         for module, expected in ((model.layer, (3, 3)), (model.aux, (5, 3))):
             for param, value in zip(module.parameters(), expected):
@@ -1130,17 +1137,17 @@ class TestFullyShardHSDPSyncCorrectness(FSDPTestContinuous):
                 self.assertEqual(actual, torch.full_like(actual, value))
 
 
+@unittest.skipIf(not TEST_CUDA, "Requires CUDA")
 class TestFullyShardAllReduceHookSyncCorrectness(FSDPTestContinuous):
     hw_classification = HardwareClassification.CUDA
 
     @property
     def world_size(self) -> int:
-        return min(2, torch.get_device_module(self.device_type).device_count())
+        return min(2, torch.cuda.device_count())
 
     # This test is CUDA-specific because it relies on torch.cuda._sleep.
     @skip_if_lt_x_gpu(2)
-    @unittest.skipIf(not TEST_CUDA, "all-reduce hook sync test is CUDA-only")
-    def test_all_reduce_hook_buffer_lifetime_mixed_dtype(self, device):
+    def test_all_reduce_hook_buffer_lifetime_mixed_dtype(self):
         # Without native HSDP, the all-reduce hook and the cast to orig_dtype
         # read the RS output on the hook stream. If nothing holds it past the
         # cast, the next RS (for the first linear) can reuse its block before
@@ -1151,7 +1158,7 @@ class TestFullyShardAllReduceHookSyncCorrectness(FSDPTestContinuous):
             nn.Linear(dim, dim, bias=False),
             nn.ReLU(),
             nn.Linear(dim, dim, bias=False),
-        ).to(self.device_type)
+        ).to("cuda")
         # bf16 reduce with fp32 params, so the cast drops the last RS output ref
         mp = MixedPrecisionPolicy(
             param_dtype=torch.bfloat16, reduce_dtype=torch.bfloat16
@@ -1161,7 +1168,7 @@ class TestFullyShardAllReduceHookSyncCorrectness(FSDPTestContinuous):
             fully_shard(linear, mp_policy=mp)
         fully_shard(model, mp_policy=mp)
         torch.manual_seed(42 + self.rank)
-        inp = torch.randn(4, dim, device=self.device_type)
+        inp = torch.randn(4, dim, device="cuda")
 
         model(inp).sum().backward()
         ref_grads = [param.grad.to_local().clone() for param in model.parameters()]
@@ -1170,7 +1177,7 @@ class TestFullyShardAllReduceHookSyncCorrectness(FSDPTestContinuous):
         sleep_cycles = int(50 * get_cycles_per_ms())
 
         def slow_hook(output: torch.Tensor) -> None:
-            torch.get_device_module(self.device_type)._sleep(sleep_cycles)
+            torch.cuda._sleep(sleep_cycles)
 
         for linear in linears:
             linear.set_all_reduce_hook(slow_hook)
@@ -1184,17 +1191,6 @@ instantiate_device_type_tests(
     globals(),
     except_for=["cpu"],
     allow_xpu=True,
-)
-instantiate_device_type_tests(
-    TestFullyShardHSDPSyncCorrectness,
-    globals(),
-    only_for=["cuda"],
-)
-
-instantiate_device_type_tests(
-    TestFullyShardAllReduceHookSyncCorrectness,
-    globals(),
-    only_for=["cuda"],
 )
 
 
