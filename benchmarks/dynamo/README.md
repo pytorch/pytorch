@@ -196,9 +196,11 @@ with `check_accuracy.py`, supply an expected CSV for the same phase and TP size.
 There is no checked-in TP baseline. The checker matches only model names, so a
 single-device CSV would silently compare different workloads.
 
-The driver shuts down torchrun on timeout, SIGINT, or SIGTERM. SIGKILL prevents
-cleanup. Set `--timeout` below any outer job deadline and allow at least 60
-seconds for shutdown before forcibly stopping the driver.
+The driver stops torchrun on timeout or interruption (SIGINT, SIGTERM,
+SIGHUP or SIGQUIT). It preserves signals the parent explicitly ignored.
+SIGKILL prevents cleanup. For each model, budget `--timeout` plus up to
+`30 * (tp_size + 1) + 5` seconds for shutdown (95 seconds for two ranks).
+This gives torchrun time to stop the group and reap each surviving rank.
 
 The script can also run as a torchrun worker directly, which
 requires `--only` and `WORLD_SIZE == N` on one node:
@@ -230,7 +232,9 @@ columns. JSON records those fields in `benchmark.extra_info`. Both formats
 report the maximum peak memory across ranks in `eager_peak_mem` and
 `dynamo_peak_mem`. Each `*_peak_mem_per_rank` value is a semicolon-separated
 string in rank order, stored in `metric.extra_info.benchmark_values` in JSON.
-Default output names get a `_<phase>_tp<N>` suffix. Profiler traces and
+Default output names get a `_<phase>_tp<N>` suffix. With `--inductor`,
+accuracy results use an `accuracy_` prefix to separate them from performance
+results. Use distinct `.csv` paths when overriding `--output`. Profiler traces and
 memory snapshots get per-rank names.
 Accuracy runs agree on comparison outcomes across ranks. Exceptions during
 loading or execution, including the FP64 reference, terminate the worker

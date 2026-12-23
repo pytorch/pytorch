@@ -347,6 +347,14 @@ def set_current_metadata(args, *, model_metadata=None):
     current_settings = collections.ChainMap(model_metadata or {}, vars(args))
 
 
+def compilation_metrics_filename(filename):
+    if filename.find(".csv") <= 0:
+        raise AssertionError(
+            f"expected output_filename to be a .csv, but got {filename}"
+        )
+    return filename[:-4] + "_compilation_metrics.csv"
+
+
 def write_outputs(filename, headers, row, upload_to_benchmark_db: bool = True):
     """
     Write both CSV and JSON outputs using the original CSV output interface
@@ -1099,12 +1107,8 @@ def latency_experiment_summary(suite_name, args, model, timings, **kwargs):
         row,
     )
     c_headers, c_data = torch._dynamo.utils.compile_times(repr="csv", aggregate=True)
-    if output_filename.find(".csv") <= 0:
-        raise AssertionError(
-            f"expected output_filename to be a .csv, but got {output_filename}"
-        )
     write_outputs(
-        output_filename[:-4] + "_compilation_metrics.csv",
+        compilation_metrics_filename(output_filename),
         first_headers + c_headers,
         first_fields + c_data,
     )
@@ -1330,12 +1334,8 @@ def speedup_experiment(args, model_iter_fn, model, example_inputs, **kwargs):
         row,
     )
     c_headers, c_data = torch._dynamo.utils.compile_times(repr="csv", aggregate=True)
-    if output_filename.find(".csv") <= 0:
-        raise AssertionError(
-            f"expected output_filename to be a .csv, but got {output_filename}"
-        )
     write_outputs(
-        output_filename[:-4] + "_compilation_metrics.csv",
+        compilation_metrics_filename(output_filename),
         first_headers + c_headers,
         first_fields + c_data,
     )
@@ -4299,11 +4299,11 @@ def run_tp_worker_group(script_args, tp_size, timeout, env, *, shutdown_timeout=
 
     def on_signal(signum, frame):
         nonlocal pending
-        if stopping or pending is not None:
+        if pending is not None:
             return
-        # Do not interrupt Popen before we have a handle to the child.
+        # Defer interrupts during startup and while reaping a timed-out group.
         pending = signum
-        if proc is not None:
+        if proc is not None and not stopping:
             interrupt(signum)
 
     cmd = [
@@ -4319,19 +4319,14 @@ def run_tp_worker_group(script_args, tp_size, timeout, env, *, shutdown_timeout=
         f"--nproc-per-node={tp_size}",
         *script_args,
     ]
-    # torchrun reads boolean defaults from PET_* even when the driver
-    # requires a script and one distinct local rank per worker.
-    env = env.copy()
-    for key in (
-        "PET_MODULE",
-        "PET_NO_PYTHON",
-        "PET_RUN_PATH",
-        "PET_VIRTUAL_LOCAL_RANK",
-    ):
-        env.pop(key, None)
+    # Do not inherit torchrun option defaults from a parent launcher.
+    env = {key: value for key, value in env.items() if not key.startswith("PET_")}
     with contextlib.ExitStack() as handlers:
         if threading.current_thread() is threading.main_thread():
-            for sig in (signal.SIGTERM, signal.SIGINT):
+            for name in ("SIGTERM", "SIGINT", "SIGHUP", "SIGQUIT"):
+                sig = getattr(signal, name, None)
+                if sig is None or signal.getsignal(sig) == signal.SIG_IGN:
+                    continue
                 previous = signal.signal(sig, on_signal)
                 handlers.callback(signal.signal, sig, previous)
         try:
@@ -4341,25 +4336,31 @@ def run_tp_worker_group(script_args, tp_size, timeout, env, *, shutdown_timeout=
             if pending is not None:
                 interrupt(pending)
             returncode = proc.wait(timeout=timeout)
-        except BaseException:
+        except BaseException as exc:
             # Let torchrun stop workers in their own sessions before escalating.
             stopping = True
             if proc is not None:
                 proc.terminate()
                 try:
-                    proc.wait(timeout=2 * shutdown_timeout)
+                    # torchrun allows one grace period for the group, then
+                    # one per surviving rank after SIGKILL. Allow it to exit too.
+                    proc.wait(timeout=(tp_size + 1) * shutdown_timeout + 5)
                 except subprocess.TimeoutExpired:
                     proc.kill()
                     proc.wait()
+            if pending is not None and isinstance(exc, subprocess.TimeoutExpired):
+                interrupt(pending)
             raise
     if returncode:
         raise subprocess.CalledProcessError(returncode, cmd)
 
 
 def tensor_parallel_output_files(filename, performance):
+    if Path(filename).suffix != ".csv":
+        raise ValueError(f"expected a .csv output file, got {filename}")
     paths = [Path(filename)]
     if performance:
-        paths.append(Path(filename[:-4] + "_compilation_metrics.csv"))
+        paths.append(Path(compilation_metrics_filename(filename)))
     return [p for path in paths for p in (path, path.with_suffix(".json"))]
 
 
@@ -4367,6 +4368,15 @@ def run_model_subprocess(name, script_args, args, env, suite):
     """Run one benchmark subprocess or worker group and report its failures."""
     is_tp = args.tp_size > 1
     check_output = is_tp and output_filename is not None and not disable_output
+
+    previous = {}
+
+    def restore_reports():
+        for path, content in previous.items():
+            if content is None:
+                path.unlink(missing_ok=True)
+            else:
+                path.write_bytes(content)
 
     if check_output:
         # output_csv can rewrite earlier rows when the header changes.
@@ -4394,6 +4404,9 @@ def run_model_subprocess(name, script_args, args, env, suite):
     except subprocess.CalledProcessError as exc:
         log.error("Benchmark for %s exited with code %s", name, exc.returncode)
         status = "worker_failed"
+    except BaseException:
+        restore_reports()
+        raise
 
     # A non-TP worker reports its own execution failures. A TP worker may
     # have exited immediately to avoid hanging peers in a collective.
@@ -4423,11 +4436,7 @@ def run_model_subprocess(name, script_args, args, env, suite):
         if status is not None:
             # A worker can report a pass and then crash. Never publish that
             # pass or let malformed output become a future accuracy baseline.
-            for path, content in previous.items():
-                if content is None:
-                    path.unlink(missing_ok=True)
-                else:
-                    path.write_bytes(content)
+            restore_reports()
             needs_failure_row = True
 
     if needs_failure_row:
@@ -4977,11 +4986,10 @@ def run(runner, args, original_dir=None):
         optimize_ctx
     optimize_ctx = contextlib.nullcontext()
 
-    if args.disable_output:
-        disable_output = True
-    if args.tp_size > 1 and getattr(args, "rank", 0) != 0:
-        # Rank 0 writes for the TP group; its rows already reduce over all ranks.
-        disable_output = True
+    # Only rank 0 writes the TP group's reduced results.
+    disable_output = args.disable_output or (
+        args.tp_size > 1 and getattr(args, "rank", 0) != 0
+    )
 
     if args.overhead:
         optimize_ctx = torch._dynamo.optimize(dummy_fx_compile, nopython=args.nopython)
@@ -5000,6 +5008,8 @@ def run(runner, args, original_dir=None):
         )
         experiment = speedup_experiment
         output_filename = "inductor.csv"
+        if args.tp_size > 1 and args.accuracy:
+            output_filename = "accuracy_inductor.csv"
     elif args.export:
         optimize_ctx = export
         experiment = speedup_experiment
@@ -5408,7 +5418,12 @@ def run(runner, args, original_dir=None):
     else:
         metrics.purge_old_log_files()
         is_tp = args.tp_size > 1
-        if output_filename and not args.retain_output and not args.only:
+        if (
+            output_filename
+            and not disable_output
+            and not args.retain_output
+            and not args.only
+        ):
             output_files = [output_filename]
             if is_tp:
                 output_files = tensor_parallel_output_files(
@@ -5441,7 +5456,8 @@ def run(runner, args, original_dir=None):
                 name, script_args, args, env, runner.suite_name
             ):
                 failed = True
-        print_summary(output_filename, print_dataframe=args.print_dataframe_summary)
+        if not disable_output:
+            print_summary(output_filename, print_dataframe=args.print_dataframe_summary)
         if is_tp and failed:
             raise SystemExit(1)
 
