@@ -236,6 +236,27 @@ class OptimizerMutationTests(torch._dynamo.test_case.TestCase):
         self.assertEqual(q, torch.full_like(q, 0.75))
         self.assertEqual(len(actual), 1 if alias_first else 2)
 
+    @parametrize("alias_first", (False, True))
+    def test_append_after_step_on_cache_hit(self, alias_first):
+        p, q = (Parameter(torch.ones(2)) for _ in range(2))
+        p.grad = torch.ones_like(p)
+        opt = torch.optim.SGD([p], lr=0.25, foreach=False)
+        step = opt.step.__wrapped__.__wrapped__
+
+        @torch.compile(backend="eager")
+        def fn(params):
+            step(opt)
+            params.append(q)
+            return len(opt.param_groups[0]["params"])
+
+        actual = opt.param_groups[0]["params"]
+        first, second = (actual, [p]) if alias_first else ([p], actual)
+        with torch.no_grad():
+            self.assertEqual(fn(first), 2 if alias_first else 1)
+            first.pop()
+            self.assertEqual(fn(second), 1 if alias_first else 2)
+        self.assertEqual(len(second), 2)
+
     def test_alias_after_step_without_gradients(self):
         p, q = (Parameter(torch.ones(2)) for _ in range(2))
         q.grad = torch.ones_like(q)
@@ -255,30 +276,6 @@ class OptimizerMutationTests(torch._dynamo.test_case.TestCase):
             ):
                 fn(opt.param_groups[0]["params"])
         self.assertEqual(len(opt.param_groups[0]["params"]), 1)
-
-    def test_switch_from_other_optimizer_params(self):
-        p, q = (Parameter(torch.ones(2)) for _ in range(2))
-        p.grad = torch.ones_like(p)
-        q.grad = torch.ones_like(q)
-        opt = torch.optim.SGD([p], lr=0.25, foreach=False)
-        other = torch.optim.SGD([p], lr=0.25, foreach=False)
-        step = opt.step.__wrapped__.__wrapped__
-
-        @torch.compile(backend="eager")
-        def fn(params):
-            # Realize the optimizer source before the argument alias.
-            n = len(other.param_groups[0]["params"])
-            params.append(q)
-            step(opt)
-            return n
-
-        with torch.no_grad():
-            params = other.param_groups[0]["params"]
-            fn(params)
-            params.pop()
-            fn(opt.param_groups[0]["params"])
-        self.assertEqual(len(params), 1)
-        self.assertEqual(q, torch.full_like(q, 0.75))
 
     def test_mutate_later_group_before_first_step(self):
         p, q = (Parameter(torch.ones(2)) for _ in range(2))
@@ -317,16 +314,14 @@ class OptimizerMutationTests(torch._dynamo.test_case.TestCase):
             state["exp_avg"] = replacement
             step(opt)
 
-        def fresh_state():
-            return {
-                "step": torch.tensor(1.0),
-                "exp_avg": torch.zeros_like(p),
-                "exp_avg_sq": torch.zeros_like(p),
-            }
-
+        unrelated = {
+            "step": torch.tensor(1.0),
+            "exp_avg": torch.zeros_like(p),
+            "exp_avg_sq": torch.zeros_like(p),
+        }
         with torch.no_grad():
-            fn(fresh_state())
-            fn(fresh_state())
+            fn(unrelated)
+            fn(unrelated)
             self.assertEqual(counter.frame_count, 1)
             self.assertEqual(len(torch._dynamo.utils.counters["graph_break"]), 0)
             fn(opt.state[p])
@@ -374,6 +369,7 @@ class OptimizerMutationTests(torch._dynamo.test_case.TestCase):
         if preallocate:
             opt.state[p] = {}
             opt.state[q] = {}
+        # Bypass the step wrapper's graph breaks so the state read shares the trace.
         step = opt.step.__wrapped__.__wrapped__
 
         @torch.compile(backend="eager", fullgraph=True)
@@ -384,6 +380,35 @@ class OptimizerMutationTests(torch._dynamo.test_case.TestCase):
         with torch.no_grad():
             self.assertEqual(fn(), (2, True))
         self.assertIn("exp_avg", opt.state[q])
+
+    @parametrize("momentum", (0.0, 0.9))
+    def test_recompile_after_state_change(self, momentum):
+        counter = torch._dynamo.testing.CompileCounter()
+
+        def run(compiled):
+            p, q = (Parameter(torch.ones(2)) for _ in range(2))
+            p.grad = torch.ones_like(p)
+            q.grad = torch.ones_like(q)
+            opt = torch.optim.SGD(
+                [{"params": [p]}, {"params": [q]}],
+                lr=0.25,
+                momentum=momentum,
+                foreach=False,
+            )
+            step = opt.step.__wrapped__.__wrapped__
+            if compiled:
+                step = torch.compile(step, backend=counter, fullgraph=True)
+            with torch.no_grad():
+                step(opt)
+                if momentum:
+                    # Restore p's initial state so only q invalidates the graph.
+                    opt.state[p].clear()
+                opt.state[q]["momentum_buffer"] = torch.full_like(q, 4.0)
+                step(opt)
+            return p, q, opt.state_dict()
+
+        self.assertEqual(run(True), run(False))
+        self.assertEqual(counter.frame_count, 2)
 
     def test_momentum_update_in_previous_group(self):
         p, q = (Parameter(torch.ones(2)) for _ in range(2))

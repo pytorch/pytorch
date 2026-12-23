@@ -20,7 +20,6 @@ The module integrates with Dynamo's broader tracing system while providing
 optimizer-specific optimizations and safety guarantees.
 """
 
-import functools
 import logging
 import weakref
 from collections.abc import Iterable
@@ -40,7 +39,7 @@ from ..source import (
     GetItemSource,
     GlobalWeakRefSource,
     GradSource,
-    is_from_optimizer_source,
+    is_constant_source,
 )
 from ..utils import GLOBAL_KEY_PREFIX, unpack_iterable
 from .base import GetSet, Method, readonly_setter, VariableTracker
@@ -188,60 +187,34 @@ class OptimizerVariable(UserDefinedObjectVariable):
     def _guard_against_mutation_aliases(self, side_effects: "SideEffects") -> None:
         from .base import ValueMutationExisting
 
-        # Even a read-only dict input can alias a state entry on replay and
-        # observe a traced write (e.g. SGD's momentum buffer). Key membership
-        # guards need not constrain the input's original length.
-        state_written = any(
-            entry in side_effects and side_effects.is_modified(side_effects[entry])
-            for entry in self.value.state.values()
-        )
-        inputs: dict[type, dict[int, Source]] = {}
-        for obj_id, var in side_effects.id_to_variable.items():
+        # A write through one input may be observed via another on a cache
+        # hit. A dict write (e.g. SGD momentum) cannot alias a parameter list.
+        containers = [
+            var
+            for var in side_effects.id_to_variable.values()
+            if isinstance(var.mutation_type, ValueMutationExisting)
+            and isinstance(var, (ListVariable, ConstDictVariable))
+        ]
+        written = {
+            var.python_type() for var in containers if side_effects.is_modified(var)
+        }
+        for var in containers:
             if (
-                isinstance(var.mutation_type, ValueMutationExisting)
-                and isinstance(var, (ListVariable, ConstDictVariable))
-                and var.source is not None
-                and (
-                    var.mutation_type.is_modified
-                    or (state_written and isinstance(var, ConstDictVariable))
-                )
+                var.source is not None
+                and var.python_type() in written
+                and not is_constant_source(var.source)
             ):
-                inputs.setdefault(var.python_type(), {})[obj_id] = var.source
-        if not inputs or self.source is None:
-            return
+                install_guard(var.source.make_guard(GuardBuilder.ID_MATCH))
 
-        excluded: dict[type, set[int]] = {}
-
-        def guard_container(obj: object, source: Source) -> None:
-            if type(obj) in inputs:
-                install_guard(source.make_guard(GuardBuilder.ID_MATCH))
-                excluded.setdefault(type(obj), set()).add(id(obj))
-
-        groups = AttrSource(self.source, "param_groups")
-        guard_container(self.value.param_groups, groups)
-        for i, group in enumerate(self.value.param_groups):
-            source = GetItemSource(groups, i)
-            guard_container(group, source)
-            guard_container(group["params"], DictGetItemSource(source, "params"))
-        state = AttrSource(self.source, "state")
-        guard_container(self.value.state, state)
-        if any(issubclass(t, dict) for t in inputs):
-            for i, entry in enumerate(self.value.state.values()):
-                guard_container(
-                    entry, DictGetItemSource(state, ConstDictKeySource(state, i))
-                )
-
-        for typ, ids in excluded.items():
-            check = functools.partial(
-                GuardBuilder.OBJECT_ID_NOT_IN, excluded_ids=frozenset(ids)
-            )
-            for obj_id, source in inputs[typ].items():
-                # Pin optimizer-owned containers with a native guard. Only
-                # unrelated inputs need to accept fresh non-aliasing objects.
-                if obj_id in ids or is_from_optimizer_source(source):
-                    install_guard(source.make_guard(GuardBuilder.ID_MATCH))
-                else:
-                    install_guard(source.make_guard(check))
+        # Eager initialization can add state entries without creating trackers.
+        if self.source is not None and any(issubclass(t, dict) for t in written):
+            state = AttrSource(self.source, "state")
+            if is_constant_source(state):
+                return
+            install_guard(state.make_guard(GuardBuilder.ID_MATCH))
+            for i in range(len(self.value.state)):
+                entry = DictGetItemSource(state, ConstDictKeySource(state, i))
+                install_guard(entry.make_guard(GuardBuilder.ID_MATCH))
 
     def graph_break_if_pending_mutation(
         self, tx: "InstructionTranslatorBase", args: tuple[Any, ...]
@@ -251,8 +224,7 @@ class OptimizerVariable(UserDefinedObjectVariable):
         side_effects = tx.output.side_effects
 
         def modified(obj: object) -> bool:
-            var = side_effects.id_to_variable.get(id(obj))
-            return var is not None and side_effects.is_modified(var)
+            return obj in side_effects and side_effects.is_modified(side_effects[obj])
 
         # A graph input can write through a detached alias, and some foreach
         # ops do not bump fake versions. Treat prior uses of tensor options
@@ -273,38 +245,40 @@ class OptimizerVariable(UserDefinedObjectVariable):
                         return True
             return False
 
-        # Check every group before the first eager call can allocate state.
-        # Later calls must not mistake a previous group's momentum update
-        # for a pending write to the group currently being initialized.
         groups = self.value.param_groups
         state = self.value.state
-        current = [arg for arg in args if isinstance(arg, dict) and "params" in arg]
-        state_groups = (
-            current if self._tracked_state_in_eager_init and current else groups
-        )
-        state_observed = state in side_effects and not self._tracked_state_in_eager_init
+
+        # Check all groups before allocating any state. On later calls, don't
+        # mistake another group's momentum update for a write to this group.
+        state_groups = groups
+        if self._tracked_state_in_eager_init:
+            state_groups = [
+                arg for arg in args if isinstance(arg, dict) and "params" in arg
+            ] or groups
+
+        def unsafe_state(group: dict[str, Any]) -> bool:
+            needs_init = False
+            for p in group["params"]:
+                entry = state.get(p)
+                if entry is not None and modified(entry):
+                    return True
+                if p.grad is not None and not entry:
+                    if entry is not None and entry in side_effects:
+                        return True
+                    needs_init = True
+
+            # Don't populate a dictionary Dynamo has already read, or initialize
+            # from a tensor option whose update hasn't run yet.
+            return needs_init and (
+                (not self._tracked_state_in_eager_init and state in side_effects)
+                or any(used_tensor_option(v) for v in group.values())
+            )
+
         if (
             modified(groups)
             or modified(state)
             or any(modified(group) or modified(group["params"]) for group in groups)
-            or any(
-                p in state
-                and (
-                    modified(state[p])
-                    or (
-                        p.grad is not None and not state[p] and state[p] in side_effects
-                    )
-                )
-                for group in state_groups
-                for p in group["params"]
-            )
-            or any(
-                (state_observed or any(used_tensor_option(v) for v in group.values()))
-                and any(
-                    p.grad is not None and not state.get(p) for p in group["params"]
-                )
-                for group in state_groups
-            )
+            or any(unsafe_state(group) for group in state_groups)
         ):
             unimplemented(
                 gb_type="optimizer: pending mutation on parameter groups or state",
@@ -421,15 +395,18 @@ class OptimizerVariable(UserDefinedObjectVariable):
         state_source = self.source and AttrSource(self.source, "state")
         if state_source is None:
             raise AssertionError("state_source must not be None")
-        # A later _init_group may still populate the state or its empty
-        # entries. Guard the dict without snapshotting incomplete contents.
+        # Realize the state dict when initialization looks complete: we just
+        # initialized the only group, or every parameter with a gradient has
+        # nonempty state. Otherwise, a later _init_group may still add entries,
+        # so guard the dict's type and leave realization to a later group or
+        # the first traced read if state stays empty.
         if len(self.value.param_groups) == 1 or all(
             p.grad is None or self.value.state.get(p)
             for group in self.value.param_groups
             for p in group["params"]
         ):
             VariableTracker.build(tx, self.value.state, state_source).realize()
-        else:
+        elif not is_constant_source(state_source):
             install_guard(state_source.make_guard(GuardBuilder.TYPE_MATCH))
         tx.output.guard_on_key_order.add(state_source)
 
@@ -502,7 +479,9 @@ class OptimizerVariable(UserDefinedObjectVariable):
                 state_source, ConstDictKeySource(state_source, idx)
             )
             tx.output.guard_on_key_order.add(p_state_source)
-            if not value:
+            if not value and not is_constant_source(p_state_source):
+                # The guard captures the final length, not necessarily zero:
+                # a later _init_group may populate this entry.
                 install_guard(p_state_source.make_guard(GuardBuilder.SEQUENCE_LENGTH))
             for inner_idx, v in enumerate(value.values()):
                 if (
