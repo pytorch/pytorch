@@ -3281,6 +3281,24 @@ def ensure_nv_universal_gemm_available() -> bool:
         return False
 
 
+@functools.lru_cache(maxsize=1)
+def ensure_quack_cutedsl_available() -> bool:
+    """Check if vendored QuACK's CuTeDSL dependencies are importable; cache the result.
+
+    Vendored QuACK requires ``cutlass`` with ``cutlass.experimental`` and
+    ``tvm_ffi``. Call ``ensure_quack_cutedsl_available.cache_clear()`` after
+    installing them in the same interpreter to retry.
+    """
+    try:
+        return (
+            importlib.util.find_spec("cutlass") is not None
+            and importlib.util.find_spec("tvm_ffi") is not None
+            and importlib.util.find_spec("cutlass.experimental") is not None
+        )
+    except (ImportError, ValueError):
+        return False
+
+
 def _ensure_fp4_dtype_registered():
     """Ensure cutlass.operators maps torch.float4_e2m1fn_x2 -> cutlass.Float4E2M1FN.
 

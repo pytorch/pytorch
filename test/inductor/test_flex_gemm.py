@@ -33,7 +33,7 @@ from torch._inductor.heuristics.template.flex_gemm import (
 )
 from torch._inductor.kernel.flex_gemm import lowering
 from torch._inductor.ops_handler import ReductionType
-from torch._inductor.utils import run_and_get_code
+from torch._inductor.utils import ensure_quack_cutedsl_available, run_and_get_code
 from torch._subclasses.fake_tensor import is_fake, maybe_get_fake_mode
 from torch.testing import FileCheck
 from torch.testing._internal.common_cuda import (
@@ -166,24 +166,32 @@ class TestFlexGemmRuntimeImport(TestCase):
         self.assertNotIn("torch._vendor.quack", sys.modules)
 
     def test_quack_support_probe_requires_cutlass(self):
-        with mock.patch.object(lowering.importlib.util, "find_spec", return_value=None):
-            self.assertFalse(lowering.has_flex_gemm_quack())
-        with mock.patch.object(
-            lowering.importlib.util,
-            "find_spec",
-            side_effect=lambda name: SimpleNamespace() if name == "cutlass" else None,
-        ):
-            self.assertFalse(lowering.has_flex_gemm_quack())
-        with mock.patch.object(lowering, "_version_is_ok", return_value=True):
-            with mock.patch.object(
-                lowering.importlib.util, "find_spec", return_value=SimpleNamespace()
-            ):
-                self.assertTrue(lowering.has_flex_gemm_quack())
-        with mock.patch.object(lowering, "_version_is_ok", return_value=False):
-            with mock.patch.object(
-                lowering.importlib.util, "find_spec", return_value=SimpleNamespace()
-            ):
-                self.assertFalse(lowering.has_flex_gemm_quack())
+        self.addCleanup(ensure_quack_cutedsl_available.cache_clear)
+
+        def _probe(find_spec):
+            ensure_quack_cutedsl_available.cache_clear()
+            with mock.patch.object(importlib.util, "find_spec", side_effect=find_spec):
+                return lowering.has_flex_gemm_quack()
+
+        self.assertFalse(_probe(lambda _name: None))
+        self.assertFalse(
+            _probe(lambda name: SimpleNamespace() if name == "cutlass" else None)
+        )
+        self.assertFalse(
+            _probe(
+                lambda name: (
+                    SimpleNamespace() if name in ("cutlass", "tvm_ffi") else None
+                )
+            )
+        )
+
+        def _experimental_import_error(name):
+            if name == "cutlass.experimental":
+                raise ImportError("broken cutlass")
+            return SimpleNamespace()
+
+        self.assertFalse(_probe(_experimental_import_error))
+        self.assertTrue(_probe(lambda _name: SimpleNamespace()))
 
 
 @instantiate_parametrized_tests
@@ -284,15 +292,11 @@ class TestFlexGemmOutputLayout(TestCase):
 
 def _skip_unless_quack_deps(test, block_copy=False):
     # Skip on the production probe itself so a test runs exactly where the
-    # QUACK backend runs. test_quack_support_probe_requires_cutlass pins the
-    # probe's find_spec logic with the version gate mocked; the gate itself
-    # is covered with mocked metadata in TestCuteDSLVersionGate, so a
-    # real-gate failure on a host with both packages present still skips here.
-    # Copy utils additionally need cutlass.utils.block_copy, which older
-    # releases (e.g. fbcode's default) do not provide.
+    # QUACK backend runs. Copy utils additionally need cutlass.utils.block_copy,
+    # which older releases (e.g. fbcode's default) do not provide.
     if not lowering.has_flex_gemm_quack():
         test.skipTest(
-            "vendored QuACK needs tvm_ffi and nvidia-cutlass-dsl 4.7.1, 4.8.0 or 4.8.1"
+            "vendored QuACK needs tvm_ffi and nvidia-cutlass-dsl providing cutlass.experimental"
         )
     if block_copy:
         if not hasattr(importlib.import_module("cutlass.utils"), "block_copy"):

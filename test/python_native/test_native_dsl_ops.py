@@ -1092,6 +1092,8 @@ class TestTritonVersionGate(TestCase):
 class TestCuteDSLVersionGate(TestCase):
     """The known-good-set gate: cutedsl_utils._version_is_ok()."""
 
+    _TEST_REQUIRED_VERSIONS = {Version("1.2.0"), Version("1.3.0")}
+
     def setUp(self):
         super().setUp()
         for verdict in (
@@ -1101,6 +1103,11 @@ class TestCuteDSLVersionGate(TestCase):
         ):
             verdict.cache_clear()
             self.addCleanup(verdict.cache_clear)
+        required_patcher = patch.object(
+            cutedsl_utils, "_CUTEDSL_REQUIRED_VERSIONS", self._TEST_REQUIRED_VERSIONS
+        )
+        required_patcher.start()
+        self.addCleanup(required_patcher.stop)
 
     @contextlib.contextmanager
     def _installed_cutedsl(self, version, *, unavailable_reason=None):
@@ -1123,17 +1130,13 @@ class TestCuteDSLVersionGate(TestCase):
     @parametrize(
         "version, supported",
         [
-            ("4.6.2", False),
-            ("4.6.3", False),
-            ("4.7.0", False),
-            ("4.7.0rc1", False),
-            ("4.7.1", True),
-            ("4.7.2", False),
-            ("4.8.0", True),
-            ("4.8.1", True),
-            ("4.8.1rc1", False),
-            ("4.8.2", False),
-            ("4.9.0", False),
+            ("1.1.9", False),
+            ("1.2.0rc1", False),
+            ("1.2.0", True),
+            ("1.2.1", False),
+            ("1.3.0", True),
+            ("1.3.1", False),
+            ("1.4.0", False),
         ],
     )
     def test_known_good_versions_pass_the_gate(self, version, supported):
@@ -1150,13 +1153,13 @@ class TestCuteDSLVersionGate(TestCase):
             with patch.object(
                 cutedsl_utils,
                 "_check_runtime_available",
-                return_value=(True, Version("4.6.2")),
+                return_value=(True, Version("1.1.9")),
             ):
                 self.assertFalse(cutedsl_utils._version_is_ok())
             with patch.object(
                 cutedsl_utils,
                 "_check_runtime_available",
-                return_value=(True, Version("4.8.0")),
+                return_value=(True, Version("1.3.0")),
             ):
                 self.assertFalse(cutedsl_utils._version_is_ok())
                 cutedsl_utils._version_is_ok.cache_clear()
@@ -1170,19 +1173,15 @@ class TestCuteDSLVersionGate(TestCase):
             None, unavailable_reason="missing nvidia_cutlass_dsl"
         ):
             self.assertFalse(cutedsl_utils._version_is_ok())
-        with self._installed_cutedsl(Version("4.8.0")):
+        with self._installed_cutedsl(Version("1.3.0")):
             self.assertFalse(cutedsl_utils._version_is_ok())
             cutedsl_utils._check_runtime_available.cache_clear()
             cutedsl_utils._version_is_ok.cache_clear()
             self.assertTrue(cutedsl_utils._version_is_ok())
 
     def test_unreadable_version_fails_the_gate(self):
-        # No probe: a version-less install fails closed instead of falling
-        # back to a cutlass.experimental import check.
-        with (
-            self._installed_cutedsl(None),
-            patch("importlib.util.find_spec", side_effect=AssertionError),
-        ):
+        # A version-less install fails closed when metadata cannot be read.
+        with self._installed_cutedsl(None):
             self.assertFalse(cutedsl_utils._version_is_ok())
 
     def test_version_skip_opens_the_known_good_set(self):
@@ -1193,16 +1192,10 @@ class TestCuteDSLVersionGate(TestCase):
             patch.object(
                 cutedsl_utils,
                 "_check_runtime_available",
-                return_value=(True, Version("4.6.2")),
+                return_value=(True, Version("1.1.9")),
             ),
         ):
             self.assertTrue(cutedsl_utils._version_is_ok())
-
-    def test_required_versions_set_is_exact(self):
-        self.assertEqual(
-            cutedsl_utils._CUTEDSL_REQUIRED_VERSIONS,
-            {Version("4.7.1"), Version("4.8.0"), Version("4.8.1")},
-        )
 
 
 instantiate_parametrized_tests(TestNativeDSLOps)

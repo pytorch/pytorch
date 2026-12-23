@@ -29,7 +29,6 @@ from torch._inductor.custom_graph_pass import (
 )
 from torch._inductor.virtualized import ops  # noqa: F401
 from torch._logging import trace_structured
-from torch._native.cutedsl_utils import _version_is_ok
 from torch._prims_common import (
     canonicalize_dim,
     is_boolean_dtype,
@@ -84,7 +83,7 @@ from ..pattern_matcher import (
 from ..utils import (
     _use_autotune_backend,
     decode_device,
-    ensure_cute_available,
+    ensure_quack_cutedsl_available,
     FOLDED_SCALED_MM_OUTPUT_SCALE,
     get_all_devices,
     get_gpu_type,
@@ -271,8 +270,6 @@ def _is_quack_symmetric_mm(match: Match) -> bool:
         and torch.version.hip is None
         and not config.cpp_wrapper
         and not config.fx_wrapper
-        and ensure_cute_available()
-        and _version_is_ok()
         and x.dtype == torch.bfloat16
         and statically_known_true(
             sym_eq(x.stride(), make_contiguous_strides_for(x.shape))
@@ -282,6 +279,7 @@ def _is_quack_symmetric_mm(match: Match) -> bool:
         and statically_known_true(x.shape[-2] % _QUACK_SYMMETRIC_ALIGNMENT == 0)
         and statically_known_true(x.shape[-1] % _QUACK_SYMMETRIC_ALIGNMENT == 0)
         and torch.cuda.get_device_capability(x.device)[0] == 10
+        and ensure_quack_cutedsl_available()
     )
 
 

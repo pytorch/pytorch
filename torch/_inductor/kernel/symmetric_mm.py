@@ -7,17 +7,14 @@ from ..select_algorithm import ExternKernelChoice, realize_inputs
 
 
 def _quack_symmetric_mm(x: Tensor, *, out: Tensor) -> None:
-    from torch._native.cutedsl_utils import _version_is_ok
-
-    from ..utils import ensure_cute_available
+    from ..utils import ensure_quack_cutedsl_available
 
     if (
         torch.version.hip is not None
-        or not ensure_cute_available()
-        or not _version_is_ok()
         or torch.cuda.get_device_capability(x.device)[0] != 10
         or not x.is_contiguous()
         or x.data_ptr() % 16
+        or not ensure_quack_cutedsl_available()
     ):
         torch.matmul(x, x.mT, out=out)
         return

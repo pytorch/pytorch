@@ -10,7 +10,6 @@ from __future__ import annotations
 
 import dataclasses
 import functools
-import importlib.util
 import logging
 from typing import Any, cast, Literal, TYPE_CHECKING
 
@@ -28,7 +27,6 @@ from torch._higher_order_ops.flex_gemm import (
 )
 from torch._inductor import config
 from torch._logging import warning_once
-from torch._native.cutedsl_utils import _CUTEDSL_REQUIRED_VERSIONS, _version_is_ok
 from torch.fx.operator_schemas import normalize_function
 from torch.utils._ordered_set import OrderedSet
 
@@ -47,7 +45,13 @@ from ...lowering import (
     register_lowering,
     view,
 )
-from ...utils import _IntLike, ceildiv, is_bf16x9_matmul, is_windows
+from ...utils import (
+    _IntLike,
+    ceildiv,
+    ensure_quack_cutedsl_available,
+    is_bf16x9_matmul,
+    is_windows,
+)
 from ..gemm_epilogue_utils import statically_known_equal, statically_known_shape_equal
 from .constraints import (
     aux_output_shape_error,
@@ -128,12 +132,8 @@ def check_quack_fp32_operand(gemm_arg: TensorBox) -> None:
 
 
 def has_flex_gemm_quack() -> bool:
-    """Whether the vendored QuACK backend can import its CuTeDSL dependencies at a known-good version."""
-    return (
-        importlib.util.find_spec("cutlass") is not None
-        and importlib.util.find_spec("tvm_ffi") is not None
-        and _version_is_ok()
-    )
+    """Whether the vendored QuACK backend can import its CuTeDSL dependencies."""
+    return ensure_quack_cutedsl_available()
 
 
 # QuACK epilogue captures, aux outputs and local reductions are validated for
@@ -941,18 +941,10 @@ def lower_quack_flex_gemm(gemm_op, subgraph, args, gemm_kwargs, kernel_options):
             f"FlexGEMM QUACK backend is not supported on Windows{triton_hint}."
         )
     if not has_flex_gemm_quack():
-        versions = [str(version) for version in sorted(_CUTEDSL_REQUIRED_VERSIONS)]
-        supported = (
-            f"{', '.join(versions[:-1])} or {versions[-1]}"
-            if len(versions) > 1
-            else ", ".join(versions)
-        )
         raise NotImplementedError(
-            f"FlexGEMM QUACK backend requires `nvidia-cutlass-dsl` {supported} "
-            "and `apache-tvm-ffi` (install `nvidia-cutlass-dsl` and "
-            "`apache-tvm-ffi`; if the installed version is outside that set, "
-            "set TORCH_NATIVE_SKIP_VERSION_CHECK=1 before importing torch to "
-            f"override the version check){triton_hint}."
+            "FlexGEMM QUACK backend requires CuTeDSL "
+            "(install `nvidia-cutlass-dsl` providing `cutlass.experimental` "
+            f"and `apache-tvm-ffi`){triton_hint}."
         )
     check_quack_fp32_operand(gemm_args[mat1_index])
     if config_constraints:

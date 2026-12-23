@@ -6,8 +6,7 @@ from unittest import mock
 
 import torch
 from torch._inductor import config
-from torch._inductor.utils import run_and_get_code
-from torch._native.cutedsl_utils import _version_is_ok
+from torch._inductor.utils import ensure_quack_cutedsl_available, run_and_get_code
 from torch.testing import FileCheck
 from torch.testing._internal.common_device_type import instantiate_device_type_tests
 from torch.testing._internal.common_utils import (
@@ -19,6 +18,12 @@ from torch.testing._internal.common_utils import (
 
 
 class SymmetricMMTest(TestCase):
+    def _skip_unless_quack_deps(self):
+        if not ensure_quack_cutedsl_available():
+            self.skipTest(
+                "vendored QuACK needs tvm_ffi and nvidia-cutlass-dsl providing cutlass.experimental"
+            )
+
     def _check_symmetric_compile(self, fn, *args, uses_quack):
         torch._dynamo.reset()
         compiled = torch.compile(fn, fullgraph=True)
@@ -45,10 +50,7 @@ class SymmetricMMTest(TestCase):
     def test_quack_symmetric_mm(self, device, shape):
         if torch.cuda.get_device_capability(device)[0] != 10:
             self.skipTest("requires SM100")
-        if not _version_is_ok():
-            self.skipTest(
-                "vendored QuACK needs nvidia-cutlass-dsl 4.7.1, 4.8.0 or 4.8.1"
-            )
+        self._skip_unless_quack_deps()
 
         def fn(x):
             return torch.bmm(x, x.mT) if x.ndim == 3 else x @ x.T
@@ -73,10 +75,7 @@ class SymmetricMMTest(TestCase):
     def test_quack_symmetric_mm_fallback(self, device, case):
         if torch.cuda.get_device_capability(device)[0] != 10:
             self.skipTest("requires SM100")
-        if not _version_is_ok():
-            self.skipTest(
-                "vendored QuACK needs nvidia-cutlass-dsl 4.7.1, 4.8.0 or 4.8.1"
-            )
+        self._skip_unless_quack_deps()
 
         def fn(x):
             return x @ x.T
@@ -113,7 +112,7 @@ class SymmetricMMTest(TestCase):
 
     @parametrize(
         "case",
-        ["no_cute", "architecture", "hip", "cpp_wrapper", "fx_wrapper", "version"],
+        ["no_cute", "architecture", "hip", "cpp_wrapper", "fx_wrapper"],
     )
     def test_quack_symmetric_mm_environment_fallback(self, device, case):
         from torch._inductor.fx_passes.post_grad import _is_quack_symmetric_mm
@@ -141,11 +140,11 @@ class SymmetricMMTest(TestCase):
         stub_cache.cache_dir_override = _vendored_kernel_ran
         with (
             mock.patch(
-                "torch._inductor.fx_passes.post_grad.ensure_cute_available",
+                "torch._inductor.fx_passes.post_grad.ensure_quack_cutedsl_available",
                 return_value=case != "no_cute",
             ),
             mock.patch(
-                "torch._inductor.utils.ensure_cute_available",
+                "torch._inductor.utils.ensure_quack_cutedsl_available",
                 return_value=case != "no_cute",
             ),
             mock.patch.object(
@@ -154,16 +153,6 @@ class SymmetricMMTest(TestCase):
                 return_value=(11, 0) if case == "architecture" else (10, 0),
             ),
             mock.patch.object(torch.version, "hip", "6.3" if case == "hip" else None),
-            # Pin the version gate: checked before the capability, it would pass
-            # the architecture case vacuously on a host outside the known-good set.
-            mock.patch(
-                "torch._inductor.fx_passes.post_grad._version_is_ok",
-                return_value=case != "version",
-            ),
-            mock.patch(
-                "torch._native.cutedsl_utils._version_is_ok",
-                return_value=case != "version",
-            ),
             mock.patch.dict(
                 sys.modules,
                 {
@@ -180,7 +169,7 @@ class SymmetricMMTest(TestCase):
             ),
         ):
             self.assertFalse(_is_quack_symmetric_mm(match))
-            if case in ("no_cute", "architecture", "hip", "version"):
+            if case in ("no_cute", "architecture", "hip"):
                 self.assertEqual(quack_symmetric_mm(x), x @ x.T)
 
     @skipIfNoCuteDSL
@@ -188,10 +177,7 @@ class SymmetricMMTest(TestCase):
     def test_quack_symmetric_mm_realizes_input(self, device, case):
         if torch.cuda.get_device_capability(device)[0] != 10:
             self.skipTest("requires SM100")
-        if not _version_is_ok():
-            self.skipTest(
-                "vendored QuACK needs nvidia-cutlass-dsl 4.7.1, 4.8.0 or 4.8.1"
-            )
+        self._skip_unless_quack_deps()
 
         if case == "unaligned_pointer":
 
@@ -216,10 +202,7 @@ class SymmetricMMTest(TestCase):
     def test_quack_grouped_symmetric_mm(self, device):
         if torch.cuda.get_device_capability(device)[0] not in (10, 11):
             self.skipTest("requires SM100 or SM110")
-        if not _version_is_ok():
-            self.skipTest(
-                "vendored QuACK needs nvidia-cutlass-dsl 4.7.1, 4.8.0 or 4.8.1"
-            )
+        self._skip_unless_quack_deps()
 
         from torch._vendor.quack.gemm_interface import gemm_symmetric_out
 

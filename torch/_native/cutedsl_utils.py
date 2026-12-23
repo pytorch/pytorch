@@ -26,8 +26,7 @@ log = logging.getLogger(__name__)
 
 _CUTEDSL_DSL_NAME = "cutedsl"
 # Vendored QuACK imports cutlass.experimental, new in 4.7.
-# The _quantize_tensor messages and quantize_tensor / FlexGemmKernelOptions
-# docstrings quote this set. Version.from_part needs packaging >26.
+# Version.from_part needs packaging >26.
 _CUTEDSL_REQUIRED_VERSIONS: set[Version] = {
     Version("4.7.1"),
     Version("4.8.0"),
