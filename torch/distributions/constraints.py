@@ -606,6 +606,9 @@ class _Square(Constraint):
     event_dim = 2
 
     def check(self, value):
+        if value.dim() < 2:
+            # A tensor with fewer than 2 dims can't be a square matrix.
+            return torch.tensor(False, device=value.device)
         return torch.full(
             size=value.shape[:-2],
             fill_value=(value.shape[-2] == value.shape[-1]),

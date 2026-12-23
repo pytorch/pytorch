@@ -54,6 +54,12 @@ EXAMPLES = [
         True,
         [[[4.0, 2], [2.0, 4]], [[3.0, -1], [-1.0, 3]]],
     ),
+    (constraints.square, True, [[1.0, 2], [3.0, 4]]),
+    (constraints.square, False, [[1.0, 2, 3], [4.0, 5, 6]]),
+    (constraints.square, False, 1.0),
+    (constraints.square, False, [1.0, 2.0]),
+    (constraints.symmetric, False, 1.0),
+    (constraints.symmetric, False, [1.0, 2.0]),
 ]
 
 CONSTRAINTS = [
