@@ -10005,6 +10005,22 @@ for dtype in (torch.int32, torch.int64):
             check_lowp=False,  # accuracy issues with relatively large matmuls
         )
 
+    def test_cat_extern_kernel_unaligned_out(self):
+        # x @ w + t becomes addmm, which faults in cuBLAS when out= is a concat
+        # slice with an odd row stride for bfloat16
+        def fn(x, w, t, y):
+            return torch.cat((torch.mm(x, w) + t, y), 1)
+
+        self.common(
+            fn,
+            (
+                torch.randn(3, 8, dtype=torch.bfloat16),
+                torch.randn(8, 2, dtype=torch.bfloat16),
+                torch.randn(3, 2, dtype=torch.bfloat16),
+                torch.randn(3, 3, dtype=torch.bfloat16),
+            ),
+        )
+
     @skip_if_gpu_halide
     # Constant folding was explicitly turned off due to issue #108388
     # Turn it back on for test
@@ -22975,6 +22991,37 @@ if RUN_CPU:
 
             _, code_vec = run_and_get_cpp_code(opt_f, x_vec)
             FileCheck().check_not(".abs()").run(code_vec)
+
+        @config.patch(max_autotune=False, max_autotune_gemm=False)
+        def test_cat_extern_kernel_out_alias(self):
+            # An extern kernel writes straight into the concat storage only when its
+            # slice starts and strides by 16-byte aligned elements (4 for fp32)
+            if config.cpp_wrapper:
+                raise unittest.SkipTest("checks the Python wrapper code")
+
+            def fn(x, w, y):
+                mm = torch.mm(x, w)
+                return torch.cat((y, mm) if mm_last else (mm, y), 1)
+
+            # (y_width, mm last, mm written straight into the concat storage)
+            for y_width, mm_last, expected in (
+                (2, False, True),
+                (3, False, False),
+                (6, True, False),
+            ):
+                with self.subTest(y_width=y_width, mm_last=mm_last):
+                    args = (
+                        torch.randn(3, 8),
+                        torch.randn(8, 2),
+                        torch.randn(3, y_width),
+                    )
+                    _, (code,) = run_and_get_code(torch.compile(fn), *args)
+                    mm_out = re.search(r"extern_kernels\.mm\(.*out=(\w+)", code)
+                    assert mm_out is not None, code
+                    aliases = re.findall(
+                        r"^\s*(\w+) = reinterpret_tensor\(.*# alias", code, re.M
+                    )
+                    self.assertEqual(mm_out.group(1) in aliases, expected)
 
     copy_tests(CommonTemplate, CpuTests, "cpu")
 

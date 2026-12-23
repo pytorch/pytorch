@@ -8043,6 +8043,22 @@ class ConcatKernel(NopKernel):
                 for s1, s2 in zip(src.get_stride(), dst.get_stride())
             )
 
+        if dst is not None and isinstance(src.data, ExternKernelOut):
+            # The kernel writes dst through out=. Its start and row strides must stay
+            # GPU-aligned: cuBLAS faults on a GEMM output with an odd row stride for bf16.
+            layout = dst.get_layout()
+            sizevars = V.graph.sizevars
+            multiple_of = sizevars.statically_known_multiple_of
+            alignment = GPU_ALIGN_BYTES // get_dtype_size(layout.dtype)
+            start_aligned = multiple_of(layout.offset, alignment)
+            strides_aligned = all(
+                sizevars.statically_known_lt(size, 2)
+                or sizevars.statically_known_equals(stride, 1)
+                or multiple_of(stride, alignment)
+                for size, stride in zip(layout.size, layout.stride)
+            )
+            return start_aligned and strides_aligned
+
         return (
             hasattr(src.data, "layout")
             and isinstance(src.data.layout, FlexibleLayout)
