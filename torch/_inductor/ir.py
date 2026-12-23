@@ -10078,8 +10078,12 @@ class ResizeStorageBytes(MutatingFirstArgExternKernel):
 
 class SetSourceTensorKernel(ExternKernelAlloc):
     def __init__(self, self_tensor: IRNode, storage_tensor: IRNode) -> None:
+        self_tensor.realize()
         storage_tensor = self.realize_input(storage_tensor)
         storage_tensor.freeze_layout()
+        # Realize prior readers before super().__init__ registers this mutating op.
+        V.graph.mark_buffer_mutated(self_tensor.get_name())
+        V.graph.mark_buffer_mutated(storage_tensor.get_name())
         super().__init__(
             storage_tensor.get_layout(),
             [self_tensor, storage_tensor],
@@ -10103,8 +10107,12 @@ class SetSourceTensorKernel(ExternKernelAlloc):
 
 class ShallowCopyDataKernel(ExternKernelAlloc):
     def __init__(self, self_tensor: IRNode, storage_tensor: IRNode) -> None:
+        self_tensor.realize()
         storage_tensor = self.realize_input(storage_tensor)
         storage_tensor.freeze_layout()
+        # Realize prior readers before super().__init__ registers this mutating op.
+        V.graph.mark_buffer_mutated(self_tensor.get_name())
+        V.graph.mark_buffer_mutated(storage_tensor.get_name())
         super().__init__(
             storage_tensor.get_layout(),
             [self_tensor, storage_tensor],
@@ -10520,22 +10528,135 @@ class FallbackKernel(ExternKernelAlloc):
         *,
         unbacked_bindings: dict[sympy.Symbol, pytree.KeyPath] | None = None,
     ) -> None:
-        super().__init__(
-            layout,
-            tuple(tensor_args),
-            tuple(nontensor_args),
-            op_overload=kernel,
-        )
-
-        self.use_runtime_dispatch = False
-        self.unbacked_bindings = unbacked_bindings or {}
-
         if not isinstance(
             kernel, (torch._ops.OpOverload, torch._ops.HigherOrderOperator)
         ):
             raise AssertionError(
                 f"Fails to create FallbackKernel for {kernel}: {type(kernel)} not supported"
             )
+
+        unwrapped_inputs = cast(
+            Sequence[IRNode], self.unwrap_storage(tuple(tensor_args))
+        )
+        nontensor_tuple = tuple(nontensor_args)
+        mutates_first_arg = False
+        alias_names: list[str] = []
+        mutated_nodes: list[IRNode] = []
+
+        if (
+            isinstance(kernel, torch._ops.OpOverload)
+            and "_c10d_functional" not in kernel.name()
+        ):
+            schema = kernel._schema
+
+            # NOTE: [FallbackKernel supported operators]
+            # We only support three types of operators:
+            # - functional ops
+            # - view ops
+            # - inplace aten ops
+            # - mutating ops that are auto-functionalizable. That is,
+            # the operator may mutate any number of inputs, but its outputs
+            # may not alias any of the inputs.
+            #
+            # The unsupported cases usually do not show up here (because
+            # AOTAutograd functionalized them away); the only way for an in-place
+            # op to show up here is if a lowering or pass introduced it.
+            if torch._library.utils.mutates_and_returns_first_arg(kernel):
+                mutates_first_arg = True
+                # Realize prior readers before super().__init__ registers this op.
+                V.graph.mark_buffer_mutated(tensor_args[0].get_name())
+            else:
+
+                def has_functionalize_impl(op: torch._ops.OpOverload) -> bool:
+                    return torch._C._dispatch_has_kernel_for_dispatch_key(
+                        op.name(), torch._C.DispatchKey.Functionalize
+                    ) or (
+                        hasattr(op, "py_kernels")
+                        and torch._C.DispatchKey.Functionalize in op.py_kernels
+                    )
+
+                if (
+                    schema.is_mutable
+                    and not can_auto_functionalize(kernel)
+                    and not has_functionalize_impl(kernel)
+                ):
+                    raise NotImplementedError(
+                        f"NYI: Can't generate FallbackKernel for {kernel}"
+                    )
+
+                unflattened_args, unflattened_kwargs = unflatten_args(
+                    unwrapped_inputs, nontensor_tuple
+                )
+
+                def handle_aliasing_and_mutation(
+                    info: torch._C.Argument, arg: Any
+                ) -> None:
+                    # Assertions to make sure we didn't mismatch args
+                    if isinstance(info.type, torch.ListType):
+                        if not isinstance(arg, (list, tuple)):
+                            raise AssertionError(type(arg))
+                    if library_utils.is_tensor_like_type(info.type):
+                        # PyTorch also accepts None and scalar types for args marked as "Tensor".
+                        # We're not going to check all of them here.
+                        if isinstance(arg, (tuple, list)):
+                            raise AssertionError(
+                                "Expected not isinstance(arg, (tuple, list))"
+                            )
+
+                    if arg is None:
+                        return
+                    if info.alias_info is None:
+                        return
+
+                    def add_alias(t: IRNode) -> None:
+                        alias_names.append(t.get_name())
+                        if info.alias_info is None:
+                            raise AssertionError("Expected info.alias_info is not None")
+                        if info.alias_info.is_write:
+                            mutated_nodes.append(t)
+
+                    def add_alias_if_graph_buffer(t: Any) -> None:
+                        if t is None:
+                            return
+                        if isinstance(t, (Number, Expr, *SymTypes)):
+                            # The dispatcher accepts Python scalars for some Tensor
+                            # schema arguments by boxing them into temporary scalar tensors.
+                            # Those temporaries cannot alias or mutate graph buffers.
+                            return
+                        if not isinstance(t, IRNode):
+                            raise AssertionError(type(t))
+                        add_alias(t)
+
+                    if library_utils.is_tensorlist_like_type(info.type):
+                        if arg is not None:
+                            for optional_tensor_arg in arg:
+                                add_alias_if_graph_buffer(optional_tensor_arg)
+                    else:
+                        if not library_utils.is_tensor_like_type(info.type):
+                            raise AssertionError(
+                                "Expected library_utils.is_tensor_like_type(info.type)"
+                            )
+
+                        add_alias_if_graph_buffer(arg)
+
+                for info, arg in torch._library.utils.zip_schema(
+                    schema, unflattened_args, unflattened_kwargs
+                ):
+                    handle_aliasing_and_mutation(info, arg)
+
+                # Realize prior readers before super().__init__ registers this op.
+                for t in mutated_nodes:
+                    V.graph.mark_buffer_mutated(t.get_name())
+
+        super().__init__(
+            layout,
+            unwrapped_inputs,
+            nontensor_tuple,
+            op_overload=kernel,
+        )
+
+        self.use_runtime_dispatch = False
+        self.unbacked_bindings = unbacked_bindings or {}
         self.op_overload = kernel
         self.unflatten_args = unflatten_args
         self.kwargs = {} if kwargs is None else kwargs
@@ -10544,7 +10665,7 @@ class FallbackKernel(ExternKernelAlloc):
         V.graph.warn_fallback(self.python_kernel_name)
 
         # args that are aliased
-        self.alias_names: list[str] = []
+        self.alias_names: list[str] = alias_names
 
         if isinstance(self.op_overload, torch._ops.HigherOrderOperator):
             # We assume here that HOPs with FallbackKernel are functional.
@@ -10559,21 +10680,7 @@ class FallbackKernel(ExternKernelAlloc):
             # is handled properly by _CollectiveKernel.
             return
 
-        schema = self.op_overload._schema
-
-        # NOTE: [FallbackKernel supported operators]
-        # We only support three types of operators:
-        # - functional ops
-        # - view ops
-        # - inplace aten ops
-        # - mutating ops that are auto-functionalizable. That is,
-        # the operator may mutate any number of inputs, but its outputs
-        # may not alias any of the inputs.
-        #
-        # The unsupported cases usually do not show up here (because
-        # AOTAutograd functionalized them away); the only way for an in-place
-        # op to show up here is if a lowering or pass introduced it.
-        if torch._library.utils.mutates_and_returns_first_arg(self.op_overload):
+        if mutates_first_arg:
             # The returned tensor aliases arg0; it is not a rename of it.
             # Track the write separately via a MutationOutput.
             arg = tensor_args[0]
@@ -10586,76 +10693,10 @@ class FallbackKernel(ExternKernelAlloc):
             self.alias_names.extend((arg.get_name(), mutation_output.get_name()))
             return
 
-        def has_functionalize_impl(op: torch._ops.OpOverload) -> bool:
-            return torch._C._dispatch_has_kernel_for_dispatch_key(
-                op.name(), torch._C.DispatchKey.Functionalize
-            ) or (
-                hasattr(op, "py_kernels")
-                and torch._C.DispatchKey.Functionalize in op.py_kernels
+        for t in mutated_nodes:
+            self.mutation_outputs.append(
+                MutationOutput(NoneLayout(device=t.get_device()), t, self)
             )
-
-        if (
-            schema.is_mutable
-            and not can_auto_functionalize(self.op_overload)
-            and not has_functionalize_impl(self.op_overload)
-        ):
-            raise NotImplementedError(
-                f"NYI: Can't generate FallbackKernel for {self.op_overload}"
-            )
-
-        args, kwargs = self.unflatten_args(self.inputs, self.constant_args)
-
-        def handle_aliasing_and_mutation(info: torch._C.Argument, arg: Any) -> None:
-            # Assertions to make sure we didn't mismatch args
-            if isinstance(info.type, torch.ListType):
-                if not isinstance(arg, (list, tuple)):
-                    raise AssertionError(type(arg))
-            if library_utils.is_tensor_like_type(info.type):
-                # PyTorch also accepts None and scalar types for args marked as "Tensor".
-                # We're not going to check all of them here.
-                if isinstance(arg, (tuple, list)):
-                    raise AssertionError("Expected not isinstance(arg, (tuple, list))")
-
-            if arg is None:
-                return
-            if info.alias_info is None:
-                return
-
-            def add_alias(t: IRNode) -> None:
-                self.alias_names.append(t.get_name())
-                if info.alias_info is None:
-                    raise AssertionError("Expected info.alias_info is not None")
-                if info.alias_info.is_write:
-                    self.mutation_outputs.append(
-                        MutationOutput(NoneLayout(device=t.get_device()), t, self)
-                    )
-
-            def add_alias_if_graph_buffer(t: Any) -> None:
-                if t is None:
-                    return
-                if isinstance(t, (Number, Expr, *SymTypes)):
-                    # The dispatcher accepts Python scalars for some Tensor
-                    # schema arguments by boxing them into temporary scalar tensors.
-                    # Those temporaries cannot alias or mutate graph buffers.
-                    return
-                if not isinstance(t, IRNode):
-                    raise AssertionError(type(t))
-                add_alias(t)
-
-            if library_utils.is_tensorlist_like_type(info.type):
-                if arg is not None:
-                    for optional_tensor_arg in arg:
-                        add_alias_if_graph_buffer(optional_tensor_arg)
-            else:
-                if not library_utils.is_tensor_like_type(info.type):
-                    raise AssertionError(
-                        "Expected library_utils.is_tensor_like_type(info.type)"
-                    )
-
-                add_alias_if_graph_buffer(arg)
-
-        for info, arg in torch._library.utils.zip_schema(schema, args, kwargs):
-            handle_aliasing_and_mutation(info, arg)
 
     def get_read_writes(self) -> dependencies.ReadWrites:
         read_writes = super().get_read_writes()

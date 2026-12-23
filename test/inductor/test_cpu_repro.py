@@ -8309,6 +8309,43 @@ class CPUReproTests(TestCase):
                 self.common(fn, (a,))
             self.common(fn_bitwise_bool, (a, b))
 
+    def test_mutating_fallback_and_storage_kernels_realize_prior_readers(self):
+        # Regression test for gh-210721
+        @torch.library.custom_op("_test_inductor_210721::double_", mutates_args={"x"})
+        def double_(x: torch.Tensor) -> None:
+            x.mul_(2)
+
+        @double_.register_fake
+        def _(x):
+            return None
+
+        def fn_custom_op(x, y):
+            y.copy_(x + 1)
+            double_(x)
+            return x, y
+
+        def fn_shallow_copy_data(x, y):
+            x.add_(1)
+            y.copy_(x)
+            x.data = x.flip(0)
+            return x, y
+
+        def fn_set_source_tensor(x, y):
+            x.add_(1)
+            y.copy_(x)
+            x.set_(x.flip(0))
+            return x, y
+
+        for fn in (fn_custom_op, fn_shallow_copy_data, fn_set_source_tensor):
+            x_ref, y_ref = torch.arange(4.0), torch.zeros(4)
+            want_x, want_y = fn(x_ref, y_ref)
+
+            torch._dynamo.reset()
+            x_opt, y_opt = torch.arange(4.0), torch.zeros(4)
+            got_x, got_y = torch.compile(fn, backend="inductor")(x_opt, y_opt)
+            self.assertEqual(got_x, want_x)
+            self.assertEqual(got_y, want_y)
+
 
 if __name__ == "__main__":
     from torch._inductor.test_case import run_tests
