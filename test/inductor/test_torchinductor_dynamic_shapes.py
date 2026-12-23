@@ -3209,6 +3209,64 @@ else:
             t = torch.tensor(t, device=device)
             self.assertEqual(cfn(x, t), fn(x, t))
 
+    @config.patch(fx_graph_cache=False)
+    def test_sym_sum_lowering_receives_symints(self, device):
+        lowering = lowerings[torch.sym_sum]
+        calls = []
+        results = []
+
+        def recording_lowering(args):
+            calls.append(args)
+            results.append(lowering(args))
+            return results[-1]
+
+        def fn(x, y):
+            return x.new_ones(torch.sym_sum([x.shape[0], y.shape[0], 3])) * 2
+
+        x = torch.randn(4, device=device)
+        y = torch.randn(5, device=device)
+        cfn = torch.compile(fn, dynamic=True, fullgraph=True)
+        with unittest.mock.patch.dict(lowerings, {torch.sym_sum: recording_lowering}):
+            self.assertEqual(cfn(x, y), fn(x, y))
+        self.assertEqual(len(calls), 1)
+        self.assertEqual([type(a) for a in calls[0]], [torch.SymInt, torch.SymInt, int])
+        self.assertIsInstance(results[0], sympy.Add)
+        self.assertEqual(len(results[0].free_symbols), 2)
+
+    @config.patch(fx_graph_cache=False)
+    def test_sym_sum_lowering_adds_no_guards(self, device):
+        lowering = lowerings[torch.sym_sum]
+        new_guards = []
+
+        def recording_lowering(args):
+            guards = V.graph.sizevars.shape_env.guards
+            num_guards = len(guards)
+            out = lowering(args)
+            new_guards.extend(guards[num_guards:])
+            return out
+
+        def fn(x, y):
+            return x.new_ones(torch.sym_sum([x.shape[0], y.shape[0], 3])) * 2
+
+        x = torch.randn(4, device=device)
+        y = torch.randn(5, device=device)
+        cfn = torch.compile(fn, dynamic=True, fullgraph=True)
+        with unittest.mock.patch.dict(lowerings, {torch.sym_sum: recording_lowering}):
+            self.assertEqual(cfn(x, y), fn(x, y))
+        self.assertEqual(new_guards, [])
+
+    @config.patch(fx_graph_cache=False)
+    @torch._dynamo.config.patch(error_on_recompile=True)
+    def test_sym_sum_does_not_recompile(self, device):
+        def fn(x, y):
+            return x.new_ones(torch.sym_sum([x.shape[0], y.shape[0], 3])) * 2
+
+        cfn = torch.compile(fn, dynamic=True, fullgraph=True)
+        for m, n in ((4, 5), (7, 2)):
+            x = torch.randn(m, device=device)
+            y = torch.randn(n, device=device)
+            self.assertEqual(cfn(x, y), fn(x, y))
+
     @torch._dynamo.config.patch(capture_scalar_outputs=True)
     @config.patch(fx_graph_cache=False)
     def test_magic_method_lowering_without_meta_val(self, device):
