@@ -1173,6 +1173,58 @@ class FxirTestCase(InductorTestCase):
         )
         self.assertEqual(triton_node.kwargs["grid"], [(8, 1, 1)])
 
+    def test_custom_triton_constexpr_between_args(self):
+        """
+        Test a user kernel with constexprs between its regular args.
+        """
+
+        @triton.autotune(configs=[triton.Config({"BLOCK_SIZE": 16})], key=["n"])
+        @triton.jit
+        def scale_kernel(
+            in_ptr,
+            out_ptr,
+            n,
+            HAS_LIMIT: tl.constexpr,
+            limit,
+            BLOCK_SIZE: tl.constexpr,
+            bias_ptr,
+            scale,
+        ):
+            offsets = tl.program_id(0) * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
+            mask = offsets < n
+            x = tl.load(in_ptr + offsets, mask=mask)
+            if HAS_LIMIT:
+                x = tl.where(offsets < limit, x, 0.0)
+            if bias_ptr is not None:
+                x += tl.load(bias_ptr + offsets, mask=mask)
+            tl.store(out_ptr + offsets, x * scale, mask=mask)
+
+        def scale(x: torch.Tensor) -> torch.Tensor:
+            output = torch.empty_like(x)
+            n = output.numel()
+
+            def grid(meta):
+                return (triton.cdiv(n, meta["BLOCK_SIZE"]),)
+
+            scale_kernel[grid](x, output, n, True, 24, bias_ptr=None, scale=0.5)
+            return output
+
+        args = [torch.randn(32, device=self.device)]
+        (gm,) = self._compile_and_check(scale, args)
+
+        # Check the launch grid and the args that follow a constexpr.
+        (triton_node,) = gm.graph.find_nodes(
+            op="call_function", target=triton_kernel_wrapper_mutation
+        )
+        self.assertEqual(triton_node.kwargs["grid"][0], (2, 1, 1))
+        kwargs = triton_node.kwargs["kwargs"] | kernel_side_table.get_constant_args(
+            triton_node.kwargs["constant_args_idx"]
+        )
+        self.assertEqual(kwargs["n"], 32)
+        self.assertEqual(kwargs["limit"], 24)
+        self.assertIsNone(kwargs["bias_ptr"])
+        self.assertEqual(kwargs["scale"], 0.5)
+
     def test_output_slice_view(self):
         """
         Test when the output is a view of the input.
