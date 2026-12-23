@@ -4430,6 +4430,7 @@ class TestImports(TestCase):
                            "torch.ao.pruning._experimental.",  # depends on pytorch_lightning, not user-facing
                            "torch.onnx._internal",  # depends on onnx-script
                            "torch._inductor.runtime.triton_helpers",  # depends on triton
+                           "torch._library.triton_store",  # depends on triton
                            "torch._native.flydsl.intrinsics",  # depends on flydsl
                            "torch._native.cutedsl",  # depends on cutlass
                            "torch._native.ops.reductions.traits",  # depends on cutlass
