@@ -3082,26 +3082,32 @@ class TestPatternMatcher(TestCase):
         self.common(mul_global_amax, (inp, other), 0, 0)
         self.common(div_global_amax, (inp, other), 0, 0)
 
-        # Constant scale with dim=[] and nonfinite overflow must preserve eager semantics.
+        # 0-d tensor scale with dim=[] and nonfinite overflow must preserve eager semantics.
         torch._dynamo.reset()
+        counters.clear()
         x_big = torch.tensor([[10.0, 0.0], [1.0, 2.0]])
         scale_big = torch.tensor(1e38)
         expected = mul_global_amax(x_big, scale_big)
         actual = torch.compile(mul_global_amax)(x_big, scale_big)
         self.assertEqual(actual, expected)
+        self.assertGreaterEqual(counters["inductor"]["pattern_matcher_count"], 1)
 
         # Type promotion: inp must be promoted to scaled.dtype before inp - amax(inp).
         for fn, other_val in (
-            (mul_dim_amax, torch.tensor(0.5, dtype=torch.float32)),
-            (div_dim_amax, torch.tensor(2.0, dtype=torch.float32)),
+            (mul_dim_amax, torch.tensor([0.5], dtype=torch.float32)),
+            (div_dim_amax, torch.tensor([2.0], dtype=torch.float32)),
         ):
             torch._dynamo.reset()
+            counters.clear()
             u = torch.tensor([1, 2], dtype=torch.uint8)
             self.assertEqual(torch.compile(fn)(u, other_val), fn(u, other_val))
+            self.assertGreaterEqual(counters["inductor"]["pattern_matcher_count"], 1)
 
             torch._dynamo.reset()
+            counters.clear()
             f16 = torch.tensor([-60000.0, 60000.0], dtype=torch.float16)
             self.assertEqual(torch.compile(fn)(f16, other_val), fn(f16, other_val))
+            self.assertGreaterEqual(counters["inductor"]["pattern_matcher_count"], 1)
 
     def test_mutation_op_matching(self):
         def check(type, func_name, args, kwargs, expect=True):
