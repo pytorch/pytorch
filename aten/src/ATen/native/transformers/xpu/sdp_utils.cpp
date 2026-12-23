@@ -43,11 +43,57 @@ bool check_flash_attention_hardware_support(
           device_architecture) == supported_architectures.end()) {
     if (debug) {
       TORCH_WARN(
-          "XPU device architecture does not support flash attention. Supported architectures are: intel_gpu_pvc, intel_gpu_pvc_vg, intel_gpu_bmg_g21, intel_gpu_bmg_g31.");
+          "XPU device architecture does not support flash attention. Supported "
+          "architectures are: intel_gpu_pvc, intel_gpu_pvc_vg, intel_gpu_bmg_g21, "
+          "intel_gpu_bmg_g31.");
     }
     return false;
   }
 
+  return true;
+}
+
+bool check_nested_causal_xpu(sdp_params const& params, bool debug) {
+  if (!params.is_causal) {
+    return true;
+  }
+  if (debug) {
+    TORCH_WARN(
+        "XPU nested attention fallback does not support the is_causal flag.");
+  }
+  return false;
+}
+
+bool check_nested_dropout_xpu(sdp_params const& params, bool debug) {
+  if (params.dropout == 0.0) {
+    return true;
+  }
+  if (debug) {
+    TORCH_WARN(
+        "XPU nested attention fallback does not support non-zero dropout.");
+  }
+  return false;
+}
+
+inline bool check_nested_flash_hardware_support(
+    sdp_params const& params,
+    bool debug) {
+  constexpr auto supported_architectures =
+      std::to_array<sycl::ext::oneapi::experimental::architecture>({
+          sycl::ext::oneapi::experimental::architecture::intel_gpu_bmg_g21,
+          sycl::ext::oneapi::experimental::architecture::intel_gpu_bmg_g31});
+  auto* device_prop = at::xpu::getCurrentDeviceProperties();
+  if (std::find(
+          supported_architectures.begin(),
+          supported_architectures.end(),
+          device_prop->architecture) == supported_architectures.end()) {
+    if (debug) {
+      TORCH_WARN(
+          "XPU nested flash attention fallback requires a BMG G21/G31 device. "
+          "Supported architectures are: intel_gpu_bmg_g21, intel_gpu_bmg_g31.");
+    }
+    return false;
+  }
   return true;
 }
 
@@ -171,23 +217,68 @@ inline bool check_flash_attention_deterministic(
 }
 
 bool can_use_flash_attention(sdp_params const& params, bool debug) {
-  constexpr auto constraints =
+  // Constraints shared by dense and nested inputs. The head-dim bounds also
+  // cover the nested fallback, which runs the dense kernel once per
+  // constituent.
+  constexpr auto general_constraints =
       std::to_array<bool (*)(sdp_params const&, bool)>({
           is_flash_attention_available,
           check_flash_attention_hardware_support,
           check_for_attn_mask,
           check_flash_attention_dropout,
-          check_nested_tensor,
           check_tensor_shapes,
-          check_batch_size_and_num_heads_dense<true /*supports GQA*/>,
-          check_nonzero_sequence_lengths_dense,
-          check_last_dim_stride_equals_1_dense<true /*ignore_singleton_dim*/>,
           check_flash_causal_non_square_seqlens,
           check_flash_attention_datatype,
           check_flash_attention_head_dim_size,
           check_flash_attention_layout,
           check_flash_attention_deterministic});
-  for (auto& constraint : constraints) {
+  for (auto& constraint : general_constraints) {
+    if (!constraint(params, debug)) {
+      return false;
+    }
+  }
+
+  // The nested branch below only covers strided nested tensors; the dense
+  // checks below only cover dense tensors. Anything else - a jagged nested
+  // tensor, for instance - stays on the math backend, as it did before the
+  // nested registrations existed. CUDA routes jagged inputs to its varlen
+  // flash kernel; the XPU nested fallback has no varlen support.
+  if (!has_only_dense_inputs(params) && !has_for_nested_inputs(params)) {
+    if (debug) {
+      TORCH_WARN("XPU flash attention requires dense or strided nested inputs.");
+    }
+    return false;
+  }
+
+  if (has_for_nested_inputs(params)) {
+    // The XPU nested flash fallback materializes the operands and runs the
+    // dense SYCL-TLA kernel once per constituent, forward-only. Gate nested
+    // flash to BMG to match PLATFORM_SUPPORTS_FLASH_ATTENTION_XPU: PVC AOT
+    // builds with IGC 2.11 miscompile SYCL-TLA flash kernels (producing NaNs
+    // and mismatches in test_native_mha and nested SDPA on PVC CI). Nested
+    // mem-efficient attention remains enabled on all XPU architectures.
+    constexpr auto nested_constraints =
+        std::to_array<bool (*)(sdp_params const&, bool)>({
+            check_nested_flash_hardware_support,
+            check_nested_causal_xpu,
+            check_nested_dropout_xpu,
+            check_requires_grad_and_nested,
+            check_batch_size_nested,
+            check_for_seq_len_0_nested_tensor});
+    for (auto& constraint : nested_constraints) {
+      if (!constraint(params, debug)) {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  constexpr auto dense_constraints =
+      std::to_array<bool (*)(sdp_params const&, bool)>({
+          check_batch_size_and_num_heads_dense<true /*supports GQA*/>,
+          check_nonzero_sequence_lengths_dense,
+          check_last_dim_stride_equals_1_dense<true /*ignore_singleton_dim*/>});
+  for (auto& constraint : dense_constraints) {
     if (!constraint(params, debug)) {
       return false;
     }
