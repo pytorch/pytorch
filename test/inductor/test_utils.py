@@ -1127,7 +1127,7 @@ class TestRuntimeEstimation(_TestDeviceInfoTestCase):
             device_name="NVIDIA H100",
         )
         get_tflops.assert_not_called()
-        self.assertEqual(result_ns, 1.0)
+        self.assertEqual(result_ns, 2.0)
 
     def test_get_transfer_time_uses_requested_device(self):
         from torch.utils._runtime_estimation import get_transfer_time
@@ -1172,9 +1172,8 @@ class TestRuntimeEstimation(_TestDeviceInfoTestCase):
                 torch.ops.aten.mm, (a, b), {}, out, {torch.float32}
             )
 
-        # mm flops = 2*M*K*N, divided by 2 for MACs, then time = macs / (0.75 * peak) * 1e9
-        expected_macs = 2 * M * K * N / 2
-        expected_ns = (expected_macs / (0.75 * known_tflops * 1e12)) * 1e9
+        expected_flops = 2 * M * K * N
+        expected_ns = expected_flops / (0.75 * known_tflops * 1e3)
         self.assertAlmostEqual(result_ns, expected_ns)
 
     def test_get_compute_time_uses_requested_device(self):

@@ -29,6 +29,10 @@ import torch._dynamo.config
 import torch._utils_internal
 import torch.compiler.config
 import torch.distributed as dist
+from torch._dynamo.resume_execution import (
+    ContinueExecutionCache,
+    TORCH_DYNAMO_RESUME_IN_PREFIX,
+)
 from torch._dynamo.utils import (
     CompileEventLogger,
     dynamo_timed,
@@ -114,15 +118,15 @@ LOCK_TIMEOUT = 10
 
 @functools.cache
 def _hash_containing_file(filepath: str) -> str:
-    # if the file does not exist we consider filepath to be the hash.
-    if not os.path.exists(filepath):
+    # Generated code can have an arbitrary filename.
+    if not os.path.isfile(filepath):
         return filepath
 
-    with open(filepath, "rb") as file:
-        content = file.read()
-        crc32_value = zlib.crc32(content)
-        hash = format(crc32_value & 0xFFFFFFFF, "08x")
-        return hash
+    try:
+        with open(filepath, "rb") as file:
+            return format(zlib.crc32(file.read()), "08x")
+    except OSError:
+        return filepath
 
 
 def _get_closure_content(content: types.CellType) -> object:
@@ -137,6 +141,24 @@ def _get_cell_hash_content(content: types.CellType) -> object:
         return _get_closure_content(content.cell_contents)
     except ValueError:
         return None
+
+
+def _nested_resume_name(
+    code: types.CodeType,
+    resume_offset: int,
+    nested_code_objs: tuple[types.CodeType, ...],
+) -> str:
+    # Different breaks under one call can reuse the same __nested_frame_values
+    # slot. Identify the whole stack by offsets in the original functions.
+    sites = [f"nested:{code.co_name}@{resume_offset}"]
+    for nested in reversed(nested_code_objs):
+        inner = ContinueExecutionCache.generated_code_metadata[nested]
+        original = inner.code
+        file_hash = _hash_containing_file(original.co_filename)
+        sites.append(
+            f"{file_hash}:{original.co_firstlineno}:{original.co_name}@{inner.resume_offset}"
+        )
+    return "/".join(sites)
 
 
 @dataclasses.dataclass(frozen=True)
@@ -179,10 +201,20 @@ class CodeId:
         if closure:
             closure_hash = hash(tuple(_get_cell_hash_content(c) for c in closure))
 
+        name = code.co_name
+        if (
+            type(name) is str
+            and name.startswith(TORCH_DYNAMO_RESUME_IN_PREFIX)
+            and code.co_consts
+            and type(key := code.co_consts[-1]) is str
+            and key.startswith(f"nested:{name}@")
+        ):
+            name = key
+
         return CodeId(
             code.co_filename,
             code.co_firstlineno,
-            code.co_name,
+            name,
             _hash_containing_file(code.co_filename),
             closure_hash,
         )
@@ -971,6 +1003,25 @@ def get_code_state() -> defaultdict[CodeId, CodeState]:
     return _CODE_STATE
 
 
+@dataclasses.dataclass
+class _CodeStateWrite:
+    """Share work across destinations for one put, never across compilations."""
+
+    state: defaultdict[CodeId, CodeState]
+
+    @functools.cached_property
+    def pickled(self) -> bytes:
+        return pickle.dumps(self.state)
+
+    @functools.cached_property
+    def encoded(self) -> str:
+        return base64.b64encode(self.pickled).decode("ascii")
+
+    @functools.cached_property
+    def rendered(self) -> str:
+        return render_code_state(self.state)
+
+
 def put_code_state() -> None:
     if _CODE_STATE is None:
         log.info("put_code_state: never initialized, will not write")
@@ -985,12 +1036,13 @@ def put_code_state() -> None:
         log.info("put_code_state: no cache key, skipping")
         return
 
-    put_local_code_state(cache_key)
-    put_remote_code_state(cache_key)
+    write = _CodeStateWrite(_CODE_STATE)
+    put_local_code_state(cache_key, write=write)
+    put_remote_code_state(cache_key, write=write)
     if (sticky_write := torch.compiler.config.pgo_extra_write_key) is not None:
         extra_write_key = get_extra_cache_key(sticky_write)
         if extra_write_key is not None:
-            put_remote_code_state(extra_write_key)
+            put_remote_code_state(extra_write_key, write=write)
 
 
 def write_local_impl(cache_key: str, pickled_code: bytes) -> tuple[str, int] | None:
@@ -1018,15 +1070,10 @@ def write_local_impl(cache_key: str, pickled_code: bytes) -> tuple[str, int] | N
     return path, size
 
 
-def put_local_code_state(cache_key: str) -> None:
+def put_local_code_state(cache_key: str, *, write: _CodeStateWrite) -> None:
     with dynamo_timed(name := "pgo.put_local_code_state", log_pt2_compile_event=True):
         CompileEventLogger.pt2_compile(name, cache_key=cache_key)
-        if _CODE_STATE is None:
-            raise AssertionError(
-                "_CODE_STATE must be initialized before writing local code state"
-            )
-
-        pickled_code = pickle.dumps(_CODE_STATE)
+        pickled_code = write.pickled
 
         CacheArtifactRecorder(PGOCacheArtifact.type(), cache_key).record(pickled_code)
 
@@ -1037,15 +1084,15 @@ def put_local_code_state(cache_key: str) -> None:
         path, size = meta
 
         CompileEventLogger.pt2_compile(name, cache_size_bytes=size)
-        log.info("put_code_state: wrote local %s, %d entries", path, len(_CODE_STATE))
+        log.info("put_code_state: wrote local %s, %d entries", path, len(write.state))
         trace_structured_artifact(
-            "put_local_code_state",
-            "string",
-            lambda: render_code_state(_CODE_STATE),
+            "put_local_code_state", "string", lambda: write.rendered
         )
 
 
-def put_remote_code_state(cache_key: str, extra_code_state: bool = False) -> None:
+def put_remote_code_state(
+    cache_key: str, extra_code_state: bool = False, *, write: _CodeStateWrite
+) -> None:
     event_name = (
         "put_remote_code_state"
         if not extra_code_state
@@ -1057,32 +1104,20 @@ def put_remote_code_state(cache_key: str, extra_code_state: bool = False) -> Non
         dynamo_compile_column_us="pgo_put_remote_code_state_time_us",
     ):
         CompileEventLogger.pt2_compile(name, cache_key=cache_key)
-        if _CODE_STATE is None:
-            raise AssertionError(
-                "_CODE_STATE must be initialized before writing remote code state"
-            )
-
         remote_cache = get_remote_cache()
 
         if remote_cache is None:
             log.info("%s: remote cache disabled", event_name)
             return
 
-        content = pickle.dumps(_CODE_STATE)
-        CompileEventLogger.pt2_compile(name, cache_size_bytes=len(content))
-        cache_data: JsonDataTy = {
-            "data": base64.b64encode(content).decode("ascii"),
-        }
+        CompileEventLogger.pt2_compile(name, cache_size_bytes=len(write.pickled))
+        cache_data: JsonDataTy = {"data": write.encoded}
         remote_cache.put(cache_key, cache_data)
         log.info(
-            "%s: wrote remote %s, %d entries", event_name, cache_key, len(_CODE_STATE)
+            "%s: wrote remote %s, %d entries", event_name, cache_key, len(write.state)
         )
         # TODO: don't log this multiple times
-        trace_structured_artifact(
-            event_name,
-            "string",
-            lambda: render_code_state(_CODE_STATE),
-        )
+        trace_structured_artifact(event_name, "string", lambda: write.rendered)
 
 
 # NB: this does NOT reset the cached code state on disk
