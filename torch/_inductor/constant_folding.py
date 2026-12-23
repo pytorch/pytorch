@@ -7,6 +7,7 @@ import torch
 import torch.utils._pytree as pytree
 from torch._higher_order_ops.user_kernel_hop import is_user_kernel_functional_hop
 from torch._inductor.freezing_utils import maybe_set_is_frozen_param
+from torch._inductor.fx_utils import get_mutated_storages, get_node_storage
 from torch.fx.graph_module import _get_attr
 from torch.utils._ordered_set import OrderedSet
 
@@ -82,6 +83,12 @@ def is_const_source(
 
 
 class ConstantFolder(torch.fx.Interpreter):
+    """
+    Interprets gm to find the values that depend only on constants and records the
+    nodes to fold in node_replacements. A value whose storage the graph writes in
+    place is unknown, and so is everything computed from it.
+    """
+
     def __init__(
         self,
         gm: torch.fx.GraphModule,
@@ -101,6 +108,7 @@ class ConstantFolder(torch.fx.Interpreter):
         self.lifted_constant_names = lifted_constant_names
         self.deferred_value = object()
         self.skip_folding_node_fn = skip_folding_node_fn
+        self.mutated_storages = get_mutated_storages(gm)
 
     def _support_dynamic_shape(self) -> bool:
         # ConstantFolder not support dynamic shape now
@@ -204,6 +212,9 @@ class ConstantFolder(torch.fx.Interpreter):
             pytree.tree_map_only_(torch.fx.Node, set_env, node.args)
             return super().run_node(node)
 
+        if self._aliases_mutated_storage(node):
+            return self.unknown_value
+
         args, kwargs = self.fetch_args_kwargs_from_env(node)
         flattened_inputs = pytree.arg_tree_leaves(*args, **kwargs)
 
@@ -296,6 +307,12 @@ class ConstantFolder(torch.fx.Interpreter):
 
         return out
 
+    def _aliases_mutated_storage(self, node: torch.fx.Node) -> bool:
+        # The graph writes this storage in place, directly or through a view, so
+        # its value changes at run time and must not be folded.
+        storage = get_node_storage(node)
+        return storage is not None and storage in self.mutated_storages
+
     def insertable_tensor_check(self, tensor: torch.Tensor) -> bool:
         return True
 
@@ -310,10 +327,11 @@ class ConstantFolder(torch.fx.Interpreter):
     def insert_placerholder_values(self, env: dict[torch.fx.Node, Any]) -> None:
         for n in self.module.graph.find_nodes(op="placeholder"):  # type: ignore[operator, union-attr]
             env[n] = self.unknown_value  # type: ignore[assignment]
-        if self.lifted_constant_names is None:
+        names = self.lifted_constant_names
+        if names is None:
             return
         for n in self.module.graph.nodes:  # type: ignore[union-attr]
-            if n.name in (self.lifted_constant_names or ()):
+            if n.name in names and not self._aliases_mutated_storage(n):
                 env[n] = self.deferred_value
 
 

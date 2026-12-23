@@ -7,15 +7,13 @@ mkdir -p "$PYTORCH_FINAL_PACKAGE_DIR"
 
 if [[ "$OS" != "windows-arm64" ]]; then
     export CUDA_VERSION="${DESIRED_CUDA/cu/}"
-    export USE_SCCACHE=1
-    export SCCACHE_BUCKET=ossci-compiler-cache
-    export SCCACHE_IGNORE_SERVER_IO_ERROR=1
+    # Release wheels are compiled without a compiler cache.
+    export USE_SCCACHE=0
     export VC_YEAR=2022
 fi
 
 if [[ "$DESIRED_CUDA" == 'xpu' ]]; then
     export VC_YEAR=2022
-    export USE_SCCACHE=0
     export XPU_VERSION=2026.2
 fi
 
