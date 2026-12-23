@@ -23,6 +23,7 @@ _WORLD_ATTRS = (
     "pg_to_tag",
     "tags_to_pg",
     "pg_coalesce_state",
+    "_local_sync_group_counts",
 )
 
 
@@ -102,6 +103,19 @@ class TestGroupNameHashSalt(_WorldStateTestCase):
         c10d._world.group_count = 0
         first = c10d._process_group_name([2, 3], use_hashed_name=True)
         second = c10d._process_group_name([2, 3], use_hashed_name=True)
+        self.assertNotEqual(first, second)
+
+    def test_local_sync_group_name_keeps_group_count(self):
+        # Only member ranks create a local-synchronization group, so advancing
+        # group_count would desync the names of later groups every rank creates.
+        c10d._world.group_count = 10
+        c10d._local_sync_group_name([0, 1])
+        self.assertEqual(c10d._world.group_count, 10)
+
+    def test_repeated_local_sync_same_ranks_get_distinct_names(self):
+        c10d._world._local_sync_group_counts.clear()
+        first = c10d._local_sync_group_name([2, 3])
+        second = c10d._local_sync_group_name([2, 3])
         self.assertNotEqual(first, second)
 
 

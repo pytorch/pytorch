@@ -1971,6 +1971,7 @@ torch.distributed.optim <distributed/optim>
 torch.distributed.pipelining <distributed/pipelining>
 torch.distributed._symmetric_memory <distributed/symmetric_memory>
 torch.distributed._transport <distributed/transport>
+torch.distributed._ibverbs <distributed/ibverbs>
 torch.distributed.checkpoint <distributed/checkpoint>
 distributed/ddp_comm_hooks
 distributed/rpc

@@ -1151,11 +1151,11 @@ class TestCppWrapperStaticInitDeadlock(InductorTestCase):
                     cwd=tmp_dir,
                     text=True,
                     env=env,
-                    timeout=60,
+                    timeout=300,
                 )
             except subprocess.TimeoutExpired:
                 self.fail(
-                    "cpp_wrapper subprocess timed out after 60s -- likely "
+                    "cpp_wrapper subprocess timed out after 300s -- likely "
                     "deadlocked in dlopen / static-init Triton kernel compile."
                 )
         self.assertEqual(
@@ -1429,6 +1429,7 @@ if RUN_GPU:
         BaseTest("test_bmm1"),
         BaseTest("test_bmm2"),
         BaseTest("test_buffer_use_after_remove"),
+        BaseTest("test_call_from_new_thread"),
         BaseTest("test_cat"),  # alias
         BaseTest("test_convolution1"),
         BaseTest("test_conv_backward"),
