@@ -213,6 +213,7 @@ test_failures = {
         ("cpu",)
     ),
     "test_upsample_nearest2d_backward_dynamic_shapes": TestFailure(("cpu",)),
+    "test_var_mean_empty_dynamic_shapes": TestFailure(("cpu",)),
     "test_views3_dynamic_shapes": TestFailure(("cpu",)),
     "test_views4_dynamic_shapes": TestFailure(("cpu",)),
     "test_zeros_dynamic_shapes": TestFailure(("cpu",)),
@@ -311,7 +312,7 @@ test_failures = {
     ),
     "test_like_rands_dynamic_shapes": TestFailure(("cpu", "cuda", "xpu")),
     "test_like_rands_sliced_dynamic_shapes": TestFailure(("cpu", "cuda", "xpu")),
-    "test_linspace2_dynamic_shapes": TestFailure(("cpu", "cuda", "xpu")),
+    "test_linspace2_dynamic_shapes": TestFailure(("cpu",)),
     "test_linspace3_dynamic_shapes": TestFailure(("cpu", "cuda", "xpu")),
     "test_linspace4_dynamic_shapes": TestFailure(("cpu", "cuda", "xpu")),
     "test_logcumsumexp_dynamic_shapes": TestFailure(("cpu",)),
