@@ -182,34 +182,30 @@ else:
     @contextmanager
     def _redirect_fd(std_fd: int, to_file: str):
         """Redirect stdout or stderr and restore its file descriptor on exit."""
-        with contextlib.ExitStack() as cleanup:
+        with contextlib.ExitStack() as rollback, contextlib.ExitStack() as cleanup:
             try:
                 was_inheritable = os.get_inheritable(std_fd)
             except OSError as exc:
                 if exc.errno != errno.EBADF:
                     raise
                 # Open /dev/null now in case the worker runs out of descriptors.
-                was_inheritable = None
+                was_inheritable = False
                 devnull_fd = os.open(os.devnull, os.O_WRONLY)
                 if devnull_fd != std_fd:
                     try:
                         os.dup2(devnull_fd, std_fd, inheritable=False)
                     finally:
                         os.close(devnull_fd)
+                # If setup fails, leave the descriptor closed as we found it.
+                rollback.callback(os.close, std_fd)
 
-            try:
-                # Save a copy above fd 2 so nested redirects can use stdout and stderr.
-                saved_fd = _fcntl.fcntl(std_fd, _fcntl.F_DUPFD_CLOEXEC, 3)
-                cleanup.callback(os.close, saved_fd)
-                with open(to_file, "w+b") as log_file:
-                    os.dup2(log_file.fileno(), std_fd)
-            except BaseException:
-                if was_inheritable is None:
-                    os.close(std_fd)
-                raise
-            cleanup.callback(
-                os.dup2, saved_fd, std_fd, inheritable=bool(was_inheritable)
-            )
+            # Save a copy above fd 2 so nested redirects can use stdout and stderr.
+            saved_fd = _fcntl.fcntl(std_fd, _fcntl.F_DUPFD_CLOEXEC, 3)
+            cleanup.callback(os.close, saved_fd)
+            cleanup.callback(os.dup2, saved_fd, std_fd, inheritable=was_inheritable)
+            with open(to_file, "w+b") as log_file:
+                os.dup2(log_file.fileno(), std_fd)
+            rollback.pop_all()
             yield
 
     @contextmanager
@@ -282,10 +278,10 @@ else:
                 try:
                     active_stream.flush()
                 except OSError:
-                    if should_replace_stream:
-                        # A later close could write buffered text to the wrong file.
-                        with contextlib.suppress(OSError):
-                            active_stream.close()
+                    # Discard buffered text before restoring the original destination.
+                    with contextlib.suppress(OSError), open(os.devnull, "wb") as sink:
+                        os.dup2(sink.fileno(), std_fd)
+                        active_stream.flush()
                     raise
 
 

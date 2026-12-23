@@ -15,6 +15,7 @@ import os
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 from torch.distributed.elastic.multiprocessing.redirects import (
     redirect,
@@ -84,29 +85,47 @@ class RedirectsTest(TestCase):
 
         self._assert_log_contents(stdout_log, "native\npython")
 
-    def test_redirect_rejects_fifo(self):
-        fifo_path = os.path.join(self.test_dir, "fifo")
-        os.mkfifo(fifo_path)
-        # Without a reader, opening the pipe for writing could hang the test.
-        reader_fd = os.open(fifo_path, os.O_RDONLY | os.O_NONBLOCK)
-        self.addCleanup(os.close, reader_fd)
-        os.close(1)
-        with self.assertRaises(io.UnsupportedOperation), redirect_stdout(fifo_path):
-            pass
-        self._assert_fd_closed(1)
+    def test_redirect_open_failure_leaves_stdout_closed(self):
+        missing_log = os.path.join(self.test_dir, "missing", "stdout.log")
+        with contextlib.redirect_stdout(io.StringIO()):
+            os.close(1)
+            with self.assertRaisesRegex(FileNotFoundError, "missing"):
+                with redirect_stdout(missing_log):
+                    pass
+            self._assert_fd_closed(1)
 
-    def test_redirect_failed_flush(self):
+    def test_redirect_interrupted_during_setup(self):
+        stdout_log = os.path.join(self.test_dir, "stdout.log")
+        original_stdout_stat = os.fstat(1)
+        with (
+            open(stdout_log, "w+b") as log_file,
+            mock.patch("builtins.open") as open_log,
+        ):
+            open_log.return_value.__enter__.return_value = log_file
+            open_log.return_value.__exit__.side_effect = KeyboardInterrupt("Ctrl-C")
+            with self.assertRaisesRegex(KeyboardInterrupt, "Ctrl-C"):
+                with redirect_stdout(stdout_log):
+                    self.fail("Redirect setup should have been interrupted")
+        self.assertTrue(os.path.samestat(original_stdout_stat, os.fstat(1)))
+
+    @parametrize("use_std_fd", [True, False])
+    def test_redirect_failed_flush(self, use_std_fd):
         outer_log = os.path.join(self.test_dir, "outer.log")
-        with redirect_stdout(outer_log), contextlib.redirect_stdout(io.StringIO()):
+        with (
+            redirect_stdout(outer_log),
+            os.fdopen(1, "w", closefd=False) if use_std_fd else io.StringIO() as stdout,
+            contextlib.redirect_stdout(stdout),
+        ):
             with self.assertRaises(OSError) as error:
                 with redirect_stdout("/dev/full"):
                     inner_stdout = sys.stdout
                     print("inner only", end="")
             self.assertEqual(error.exception.errno, errno.ENOSPC)
-            # Closing the inner stream must not send its text to the outer log.
-            inner_stdout.close()
+            # A later flush must not send the failed write to the outer log.
+            inner_stdout.write("after\n")
+            inner_stdout.flush()
 
-        self._assert_log_contents(outer_log, "")
+        self._assert_log_contents(outer_log, "after\n")
 
     def test_redirect_preserves_standard_stream(self):
         stdout_log = os.path.join(self.test_dir, "stdout.log")
