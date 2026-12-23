@@ -1,7 +1,6 @@
 //  Copyright © 2022 Apple Inc.
 
 #include <ATen/mps/MPSProfiler.h>
-#include <ATen/record_function.h>
 #include <c10/util/Exception.h>
 #include <c10/util/env.h>
 #include <fmt/format.h>
@@ -304,9 +303,6 @@ uint64_t MPSProfiler::beginProfileKernel(const void* handle,
                                          const std::string& strKey,
                                          bool isGraph,
                                          MPSStream* stream) {
-  if (!isGraph && hasCallbacksForScope(RecordScope::FUNCTION)) {
-    RECORD_FUNCTION([(id)handle label].UTF8String ?: strKey.c_str(), {});
-  }
   // only do profiling if operation execution profiling or logging are enabled
   if (!isOperationProfilingEnabled()) {
     return 0;
@@ -338,7 +334,7 @@ uint64_t MPSProfiler::beginProfileKernel(const void* handle,
     std::string profilerStrKey = OperationInfo::buildKernelString(kernelName, tensors, includeBufferId);
     return beginProfileKernel(handle, profilerStrKey, false, stream);
   }
-  return beginProfileKernel(handle, kernelName, false, stream);
+  return 0;
 }
 
 uint64_t MPSProfiler::beginProfileKernel(const void* handle, const std::string& kernelName, const TensorList& tensors) {

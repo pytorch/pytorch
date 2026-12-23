@@ -3,6 +3,7 @@
 #include <ATen/mps/MPSAllocatorInterface.h>
 #include <ATen/mps/MPSProfiler.h>
 #include <ATen/mps/MPSStream.h>
+#include <ATen/mps/MetalKernelNames.h>
 #include <c10/metal/error.h>
 #include <c10/util/CallOnce.h>
 #include <c10/util/irange.h>
@@ -21,6 +22,37 @@
 - (void)commitAndContinue {
   _willCommitAndContinue();
   [super commitAndContinue];
+}
+@end
+
+// Forward all bindings to the stream's encoder. A pipeline can be dispatched
+// multiple times, or selected without ever being dispatched.
+@interface MPSProfilingEncoder : NSObject
+@property(nonatomic, assign) id<MTLComputeCommandEncoder> encoder;
+@end
+
+@implementation MPSProfilingEncoder {
+  std::string _kernel;
+}
+- (id)forwardingTargetForSelector:(SEL)selector {
+  return _encoder;
+}
+- (void)setComputePipelineState:(id<MTLComputePipelineState>)pipeline {
+  _kernel = pipeline.label.UTF8String ?: "";
+  [_encoder setComputePipelineState:pipeline];
+}
+- (void)recordDispatch {
+  if (auto* op = at::mps::MetalKernelNames::current; op && !_kernel.empty()) {
+    op->names.push_back(_kernel);
+  }
+}
+- (void)dispatchThreads:(MTLSize)grid threadsPerThreadgroup:(MTLSize)group {
+  [_encoder dispatchThreads:grid threadsPerThreadgroup:group];
+  [self recordDispatch];
+}
+- (void)dispatchThreadgroups:(MTLSize)grid threadsPerThreadgroup:(MTLSize)group {
+  [_encoder dispatchThreadgroups:grid threadsPerThreadgroup:group];
+  [self recordDispatch];
 }
 @end
 
@@ -101,6 +133,11 @@ id<MTLComputeCommandEncoder> MPSStream::commandEncoder() {
   ++_kernelsSinceCommit;
   markWorkEncoded();
 
+  if (C10_UNLIKELY(MetalKernelNames::current)) {
+    auto profiler = [[MPSProfilingEncoder new] autorelease];
+    profiler.encoder = _commandEncoder;
+    return (id<MTLComputeCommandEncoder>)profiler;
+  }
   return _commandEncoder;
 }
 

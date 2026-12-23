@@ -8,6 +8,9 @@
 #include <variant>
 
 #include <ATen/Context.h>
+#ifdef __APPLE__
+#include <ATen/mps/MetalKernelNames.h>
+#endif
 #include <c10/core/Device.h>
 #include <c10/core/TensorImpl.h>
 #include <c10/macros/Macros.h>
@@ -133,6 +136,9 @@ struct TorchOpBasicFields {
 
   // Set in the exit callback.
   uint64_t end_tid_{0};
+#ifdef __APPLE__
+  std::vector<std::string> metal_kernels_;
+#endif
 };
 
 using jit_stack_t = std::vector<std::string>;
@@ -484,6 +490,9 @@ struct KinetoObserverContext : public at::ObserverContext {
   // path pops it to keep the backend's per-thread correlation stack balanced,
   // except global exits after the exit hook, since Kineto may be destroyed.
   bool pushed_correlation_id_{false};
+#ifdef __APPLE__
+  std::optional<at::mps::MetalKernelNames> metal_kernels_;
+#endif
 };
 
 constexpr int IO_ENCODER_DEFAULT_BLOCK_SIZE = 1024;

@@ -308,6 +308,7 @@ PyObject* THPAutograd_initExtension(PyObject* _unused, PyObject* unused) {
       .def("is_async", [](const KinetoEvent& e) { return e.isAsync(); })
       .def("cuda_elapsed_us", &KinetoEvent::cudaElapsedUs)
       .def("privateuse1_elapsed_us", &KinetoEvent::privateuse1ElapsedUs)
+      .def("metal_kernels", &KinetoEvent::metalKernels)
       .def(
           "is_user_annotation",
           [](const KinetoEvent& e) {

@@ -321,7 +321,9 @@ class EventList(list):
                         else f'" node_id:{evt.node_id}, thread_id:{evt.thread} "',
                     )
                 )
-                for _ in evt.kernels:
+                for kernel in evt.kernels:
+                    if kernel.duration is None:
+                        continue
                     # 's' and 'f' draw Flow arrows from
                     # the CPU launch to the GPU kernel
                     f.write(
@@ -689,6 +691,7 @@ class FunctionEvent(FormattedTimesMixin):
         thread (int): Thread ID where the operation started.
         fwd_thread (int): Thread ID of the corresponding forward operation.
         kernels (List[Kernel]): List of device kernels launched by this operation.
+            Duration is in microseconds or ``None`` when only the launch name is known.
         count (int): Number of times this event was called (usually 1).
         cpu_children (List[FunctionEvent]): Direct CPU child operations.
         cpu_parent (FunctionEvent): Direct CPU parent operation.
@@ -935,14 +938,11 @@ class FunctionEvent(FormattedTimesMixin):
         if self.is_async or not self.use_device:
             return 0
         if self.device_type == DeviceType.CPU:
+            total = sum(k.duration for k in self.kernels if k.duration is not None)
             if not self.is_legacy:
                 # account for the kernels in the children ops
-                return sum(kinfo.duration for kinfo in self.kernels) + sum(
-                    ch.device_time_total for ch in self.cpu_children
-                )
-            else:
-                # each legacy cpu events has a single (fake) kernel
-                return sum(kinfo.duration for kinfo in self.kernels)
+                total += sum(ch.device_time_total for ch in self.cpu_children)
+            return total
         else:
             if self.device_type not in [
                 DeviceType.CUDA,

@@ -420,6 +420,11 @@ std::unique_ptr<KinetoObserverContext> ThreadLocalSubqueue::begin_op(
 
   auto out = std::make_unique<KinetoObserverContext>(event);
   out->pushed_correlation_id_ = pushed_correlation_id;
+#ifdef USE_MPS
+  if (fn.scope() == at::RecordScope::FUNCTION && !fn.isAsync()) {
+    out->metal_kernels_.emplace();
+  }
+#endif
   if (fn.isNcclMeta()) {
     torch::profiler::impl::SaveNcclMetaConfig nccl_meta_config{
         true, true, true, false};
