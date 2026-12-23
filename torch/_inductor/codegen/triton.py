@@ -44,6 +44,7 @@ from torch.utils._triton import (
     get_triton_version,
     has_triton_cpu_backend,
     has_triton_package,
+    has_triton_reduction_ordering,
     has_triton_stable_tma_api,
 )
 
@@ -72,6 +73,7 @@ from ..runtime.hints import (
     DeviceProperties,
     get_warp_size,
     native_matmul_persistent_rblock,
+    REDUCTION_ORDER_NAME,
     ReductionHint,
     TileHint,
     TRITON_MAX_BLOCK,
@@ -150,6 +152,7 @@ from .common import (
     WorkspaceZeroMode,
 )
 from .simd import (
+    _INDEX_DTYPE,
     apply_grid_split_kernel_kwargs,
     constant_repr,
     DerivedIterationRangesRoot,
@@ -210,6 +213,59 @@ def get_triton_reduction_function(reduction_type):
         return f"{module}.{reduction_type}2{strict}"
     else:
         return f"{module}.{reduction_type}"
+
+
+# With triton.per_kernel_reduction_order, reductions read the kernel module's
+# REDUCTION_ORDER (default None, inheriting Triton's default), which a plugin
+# may set per kernel when the heuristic decorator runs.
+REDUCTION_ORDER = REDUCTION_ORDER_NAME
+_ORDERED_COMBINE = {
+    "triton_helpers.max2": "triton_helpers.maximum",
+    "triton_helpers.min2": "triton_helpers.minimum",
+    "triton_helpers.max2_strict": "triton_helpers._maximum_reduce",
+    "triton_helpers.min2_strict": "triton_helpers._minimum_reduce",
+    "triton_helpers.fmax2": "triton_helpers.fmaximum",
+    "triton_helpers.prod": "triton_helpers._prod_accumulate",
+    "triton_helpers.any": "triton_helpers._any_combine",
+    "triton_helpers.max_with_index": "triton_helpers.maximum_with_index",
+    "triton_helpers.min_with_index": "triton_helpers.minimum_with_index",
+    "triton_helpers.welford": "triton_helpers.welford_combine",
+}
+_ORDERED_TWINS = (
+    "triton_helpers.max_with_first_index",
+    "triton_helpers.min_with_first_index",
+)
+
+
+def per_kernel_reduction_order() -> bool:
+    return config.triton.per_kernel_reduction_order and has_triton_reduction_ordering()
+
+
+def reduction_order_module_default(code: IndentedBuffer) -> None:
+    if per_kernel_reduction_order():
+        code.writeline(f"{REDUCTION_ORDER} = tl.constexpr(None)")
+
+
+def reduction_order_twin() -> tuple[str, str]:
+    if per_kernel_reduction_order():
+        return "_ordered", f", {REDUCTION_ORDER}"
+    return "", ""
+
+
+def ordered_reduction_call(fn: str, args: Sequence[object], dim: object) -> str:
+    """Emit a reduction using the module's REDUCTION_ORDER when enabled."""
+    plain = ", ".join(str(a) for a in (*args, dim))
+    if not per_kernel_reduction_order():
+        return f"{fn}({plain})"
+    order = f"reduction_ordering={REDUCTION_ORDER}"
+    if fn == "tl.sum":
+        return f"{fn}({plain}, {order})"
+    if combine := _ORDERED_COMBINE.get(fn):
+        value = str(args[0]) if len(args) == 1 else f"({', '.join(map(str, args))})"
+        return f"tl.reduce({value}, {dim}, {combine}, {order})"
+    if fn in _ORDERED_TWINS:
+        return f"{fn}_ordered({plain}, {REDUCTION_ORDER})"
+    return f"{fn}({plain})"
 
 
 def is_sympy_integer_like(expr: object):
@@ -1089,7 +1145,8 @@ class TritonPrinter(PythonPrinter):  # noqa: docstring_linter
             raise AssertionError(f"expected 1 arg, got {len(expr.args)}")
         # pyrefly: ignore [missing-attribute]
         value = self._print(expr.args[0])
-        return f"triton_helpers.rounding_to_int({value}, {V.kernel.index_dtype}, '{rounding}')"
+        index_dtype = V.kernel.index_dtype_or_placeholder
+        return f"triton_helpers.rounding_to_int({value}, {index_dtype}, '{rounding}')"
 
     def _print_TruncToInt(self, expr: sympy.Expr) -> str:
         return self._print_rounding_to_int(expr, "trunc")
@@ -1319,7 +1376,7 @@ class TritonPrinter(PythonPrinter):  # noqa: docstring_linter
             raise AssertionError(f"expected 1 arg, got {len(expr.args)}")
         return (
             # pyrefly: ignore [missing-attribute]
-            f"libdevice.llrint({self._print(expr.args[0])}).to({V.kernel.index_dtype})"
+            f"libdevice.llrint({self._print(expr.args[0])}).to({V.kernel.index_dtype_or_placeholder})"
         )
 
     def _print_RoundDecimal(self, expr: sympy.Expr) -> str:
@@ -2800,11 +2857,23 @@ class TritonKernelOverrides(TritonOverrides):
         # We only respect non-int32/int64 dtypes and otherwise use the current
         # kernel indexing dtype. Value-producing uses that need to preserve an
         # explicit int dtype are rewritten to value_expr.
-        index_dtype = V.kernel.get_index_dtype_as_torch_dtype()
+        index_dtype = V.kernel._access_underlying_dtype_unsafe()
         if dtype in (torch.int32, torch.int64):
             cast_dtype = index_dtype
         else:
             cast_dtype = dtype
+        derived = (
+            dtype in (torch.int32, torch.int64)
+            and V.kernel.write_index_dtype_as_placeholder
+        )
+        if derived:
+            # Each version's source writes its own index dtype here.
+            cast = f"({indexing.index_str}).to({_INDEX_DTYPE})"
+            # An index also used as an explicit int32 value (value_expr) is then two
+            # variables, where the kernel generated without dual_index_dtype_kernels
+            # has one: the int32 version has one redundant cast, which Triton removes.
+        else:
+            cast = cls.to_dtype(f"({indexing.index_str})", cast_dtype)
         # to_dtype(..., use_compute_types=True) emits the Triton compute type
         # for cast_dtype, so the CSE metadata must be derived from that same
         # dtype.  For example, float16 requests emit tl.float32 when compute
@@ -2812,10 +2881,11 @@ class TritonKernelOverrides(TritonOverrides):
         output_dtype = upcast_compute_type(cast_dtype)
         var = V.kernel.cse.generate(
             V.kernel.compute,
-            cls.to_dtype(f"({indexing.index_str})", cast_dtype),
+            cast,
             dtype=output_dtype,
             bounds=get_bounds_index_expr(expr),
             shape=shape,
+            index_dtype_derived=derived,
         )
 
         var.mask_vars = indexing.mask_vars
@@ -2828,19 +2898,16 @@ class TritonKernelOverrides(TritonOverrides):
 
     @classmethod
     def value_expr(cls, expr, dtype):
-        """
-        Like :meth:`index_expr`, but honors ``dtype`` by setting the kernel
-        index dtype before emitting, with floating-point compute promotion.
-        """
+        """Emit an expression at its requested dtype instead of the kernel dtype."""
         dtype = upcast_compute_type(dtype)
-        real_index_dtype = V.kernel._index_dtype
-        V.kernel._index_dtype = (
-            dtype if dtype in (torch.int32, torch.int64) else torch.int64
-        )
-        try:
+        expr_index_dtype = dtype if dtype in (torch.int32, torch.int64) else torch.int64
+        with V.kernel._use_index_dtype_for_value_expr(
+            expr_index_dtype
+        ) as real_index_dtype:
             var = cls.index_expr(expr, dtype)
-        finally:
-            V.kernel._index_dtype = real_index_dtype
+        # In a body generated with placeholders, real_index_dtype is int32, so this may
+        # write a cast the int64 version would leave out, or leave one out that it
+        # would write; either cast is to the dtype the value already has.
         source_dtype = var.dtype
         if real_index_dtype != dtype or var.dtype != dtype:
             converted = V.kernel.cse.generate(
@@ -2864,6 +2931,17 @@ class TritonKernelOverrides(TritonOverrides):
             # Preserve a symbolic index through int64-to-int32 narrowing only
             # when the cast is statically lossless.
             var.index_expr = None
+        if (
+            V.kernel.write_index_dtype_as_placeholder
+            and config.triton.mask_aware_index_simplification
+            and dtype == torch.int32
+            and not _index_expr_fits_in_int32(expr)
+        ):
+            # In the int64 version this narrowing is from int64 and keeps no symbolic
+            # index (above), so the body is not reused.
+            V.kernel.mark_body_not_reusable(
+                "an index narrowed to int32 under mask_aware_index_simplification"
+            )
         return var
 
     @staticmethod
@@ -4055,6 +4133,7 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
             self.init_cooperative_reduction_mask()
 
         self.has_load_with_contiguous_rdim = False
+        self.has_welford_reduction = False
         # We track the store name since a store can be canceled later
         self.stores_with_contiguous_rdim: list[str] = []
         # Set on HIP when this kernel may access a graph input that as_strided
@@ -5681,7 +5760,7 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
             self.body,
             f"tl.arange(0, {runs}){self.indexing_size_str(ndim - 1)}"
             f"{self.index_dtype_suffix()}",
-            dtype=self.get_index_dtype_as_torch_dtype(),
+            dtype=self.get_index_dtype_and_disable_body_reuse(),
             shape=("1",) * (ndim - 1) + (str(runs),),
         )
         index = index.xreplace({run_id: sympy_index_symbol(str(run_index))})
@@ -6742,13 +6821,14 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
                     result = f"{value}[:,:,None]"  # (Y,X) to (Y,X,R=1)
                     shape = [*value.shape, 1]
             else:
-                reduction_ordering = (
-                    ", reduction_ordering=tl.constexpr(tl.ReductionOrdering.INNER_TREE)"
+                call = (
+                    f"{triton_reduction_fn}({value}, {dim}, reduction_ordering="
+                    "tl.constexpr(tl.ReductionOrdering.INNER_TREE))"
                     if strict_reduction
-                    else ""
+                    else ordered_reduction_call(triton_reduction_fn, [value], dim)
                 )
                 result, shape = self.reduction_resize_and_shape(  # type: ignore[assignment]
-                    f"{triton_reduction_fn}({value}, {dim}{reduction_ordering})",
+                    call,
                     value.shape,
                 )
 
@@ -6782,13 +6862,16 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
                 index,
                 cast(torch.dtype, index.dtype)
                 if isinstance(index, CSEVariable)
-                else V.kernel.get_index_dtype_as_torch_dtype(),
+                else V.kernel.get_index_dtype_and_disable_body_reuse(),
+            )
+            call = ordered_reduction_call(
+                f"triton_helpers.{helper}", [value, index], dim
             )
             if result_kind == "value_and_index":
                 result_value, result_index = result_var
                 buffer.splice(
                     f"""\
-                    {result_value}, {result_index} = triton_helpers.{helper}({value}, {index}, {dim})
+                    {result_value}, {result_index} = {call}
                     {result_value} = {self.reduction_resize(f"{result_value}")}
                     {result_index} = {self.reduction_resize(f"{result_index}")}
                     """
@@ -6796,14 +6879,14 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
             elif result_kind == "value":
                 buffer.splice(
                     f"""\
-                    {result_var}_val, {result_var}_idx = triton_helpers.{helper}({value}, {index}, {dim})
+                    {result_var}_val, {result_var}_idx = {call}
                     {result_var} = {self.reduction_resize(f"{result_var}_val")}
                     """
                 )
             else:
                 buffer.splice(
                     f"""\
-                    {result_var}_val, {result_var}_idx = triton_helpers.{helper}({value}, {index}, {dim})
+                    {result_var}_val, {result_var}_idx = {call}
                     {result_var} = {self.reduction_resize(f"{result_var}_idx")}
                     """
                 )
@@ -6841,7 +6924,7 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
         acc_type = triton_acc_type(src_dtype)
         torch_acc_type = upcast_acc_dtype(src_dtype)
         index_dtype = (
-            self.get_index_dtype_as_torch_dtype()
+            self.get_index_dtype_and_disable_body_reuse()
             if reduction_type in arg_reduction_types
             else None
         )
@@ -6961,6 +7044,7 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
                     whole_tile=True,
                 )
             elif reduction_type == "welford_reduce":
+                self.has_welford_reduction = True
                 if self.cooperative_reduction:
                     # cooperative reductions require full welford for correctness
                     result_var = self.welford_reduce(
@@ -6972,6 +7056,7 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
                     # taking two reductions doesn't increase memory usage.
                     result_var = self.welford_reduce_fallback(dtype, value)
             elif reduction_type == "welford_combine":
+                self.has_welford_reduction = True
                 if not isinstance(masked_value, Sequence):
                     raise AssertionError(f"expected Sequence, got {type(masked_value)}")
                 (mean, m2, weight) = masked_value
@@ -7107,11 +7192,14 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
                 if scalar_argreduce:
                     helper = argreduce_helper(True)
                     block_index = f"tl.broadcast_to({where_cond(index_var, index_max)}, {self.dense_size_str()})"
+                    block_call = ordered_reduction_call(
+                        f"triton_helpers.{helper}",
+                        [where_cond(value, default), block_index],
+                        dim,
+                    )
                     self.compute.splice(
                         f"""\
-                    {accumulator}_block, {accumulator_index}_block = triton_helpers.{helper}(
-                        {where_cond(value, default)}, {block_index}, {dim}
-                    )
+                    {accumulator}_block, {accumulator_index}_block = {block_call}
                     {accumulator}, {accumulator_index} = triton_helpers.{root_op}imum_with_index(
                         {accumulator}, {accumulator_index}, {accumulator}_block, {accumulator_index}_block
                     )
@@ -7151,6 +7239,7 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
                         argreduce_result_kind(),
                     )
             elif is_welford_reduction(reduction_type):
+                self.has_welford_reduction = True
                 result_var = self.welford_reduce(
                     result_var, reduction_type, value, where_cond, acc_type, dtype
                 )
@@ -7165,11 +7254,12 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
                 self.body.writeline(
                     f"{accumulator_sum} = tl.full({scalar_size_str}, 0.0, {acc_type})"
                 )
+                twin, order = reduction_order_twin()
                 self.compute.splice(
                     f"""
-                    {accumulator_max}, {accumulator_sum} = triton_helpers.online_softmax_reduce_scalar_combine(
+                    {accumulator_max}, {accumulator_sum} = triton_helpers.online_softmax_reduce_scalar_combine{twin}(
                         {accumulator_max}, {accumulator_sum}, {value}, {cond or True}, {dim},
-                        {config.use_fast_math}, {config.strict_signed_zero}
+                        {config.use_fast_math}, {config.strict_signed_zero}{order}
                     )
                     """
                 )
@@ -7325,7 +7415,7 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
                 peer_val = self.codegen_cooperative_reduction_peer_combine(
                     block_value_name, src_dtype, default
                 )
-                index_dtype = self.get_index_dtype_as_torch_dtype()
+                index_dtype = self.get_index_dtype_and_disable_body_reuse()
                 peer_idx_input = f"{result_prefix}_bidx"
                 self.post_loop_combine.writeline(f"{peer_idx_input} = {block_index}")
                 peer_idx = self.codegen_cooperative_reduction_peer_combine(
@@ -7440,11 +7530,12 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
         accumulator_max = self.reduction_collapse_dims(buffer, accumulator_max, dtype)
         accumulator_sum = self.reduction_collapse_dims(buffer, accumulator_sum, dtype)
         result_max, result_sum = [str(self.cse.newvar(dtype=dtype)) for _ in range(2)]
+        twin, order = reduction_order_twin()
         buffer.splice(
             f"""
-            {result_max}, {result_sum} = triton_helpers.online_softmax_reduce(
+            {result_max}, {result_sum} = triton_helpers.online_softmax_reduce{twin}(
                 {accumulator_max}, {accumulator_sum}, {dim},
-                {config.use_fast_math}, {config.strict_signed_zero})
+                {config.use_fast_math}, {config.strict_signed_zero}{order})
             {result_max} = {self.reduction_resize(f"{result_max}")}
             {result_sum} = {self.reduction_resize(f"{result_sum}")}
             """
@@ -7460,7 +7551,9 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
             self.reduction_collapse_dims(buffer, value, dtype)
             for value in (mean, m2, weight)
         )
-        welford = f"triton_helpers.welford({mean}, {m2}, {weight}, {dim})"
+        welford = ordered_reduction_call(
+            "triton_helpers.welford", [mean, m2, weight], dim
+        )
 
         def reduced_shape(shape):
             return tuple(shape[0:dim] + shape[dim + 1 :])
@@ -7580,11 +7673,12 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
     ):
         accumulator_max = self.reduction_collapse_dims(buffer, peer_max, dtype)
         accumulator_sum = self.reduction_collapse_dims(buffer, peer_sum, dtype)
+        twin, order = reduction_order_twin()
         buffer.splice(
             f"""
-            {result_max}, {result_sum} = triton_helpers.online_softmax_reduce(
+            {result_max}, {result_sum} = triton_helpers.online_softmax_reduce{twin}(
                 {accumulator_max}, {accumulator_sum}, {dim},
-                {config.use_fast_math}, {config.strict_signed_zero})
+                {config.use_fast_math}, {config.strict_signed_zero}{order})
             {result_max} = {self.reduction_resize(f"{result_max}")}
             {result_sum} = {self.reduction_resize(f"{result_sum}")}
             """
@@ -7724,7 +7818,7 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
         reduce_fn = get_triton_reduction_function(reduction_type)
         return self.cse.generate(
             self.compute,
-            f"{reduce_fn}({value}, {axis})",
+            ordered_reduction_call(reduce_fn, [value], axis),
             dtype=dtype,
             shape=shape,
         )
@@ -8280,7 +8374,7 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
                     )
                     newval = self.cse.generate(
                         self.body,
-                        f"{triton_reduction_function}({var}, 0)",
+                        ordered_reduction_call(triton_reduction_function, [var], 0),
                         dtype=var.dtype,
                         shape=("R0_BLOCK",),
                     )
@@ -8755,6 +8849,9 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
                 config.incremental_autotune_max_dispatches
             )
 
+        if per_kernel_reduction_order():
+            inductor_meta["per_kernel_reduction_order"] = True
+
         if config.write_are_deterministic_algorithms_enabled:
             inductor_meta["are_deterministic_algorithms_enabled"] = (
                 torch.are_deterministic_algorithms_enabled()
@@ -8818,6 +8915,8 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
                 self.has_load_with_contiguous_rdim
                 or self.has_store_with_contiguous_rdim
             )
+        if self.has_welford_reduction and per_kernel_reduction_order():
+            out["has_welford"] = True
         if self.tma_min_block_sizes:
             out["tma_min_block_sizes"] = self.tma_min_block_sizes
         if self.uses_tma:
@@ -9020,6 +9119,8 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
 
         if name is None:
             code.splice(self.gen_common_triton_imports())
+            if self.inside_reduction:
+                reduction_order_module_default(code)
             device_type = V.graph.get_current_device_or_throw().type
             if driver_setup := self.gen_driver_setup(device_type):
                 code.splice(driver_setup)
@@ -9112,7 +9213,10 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
             add_constexpr_arg("NUM_STAGES")
 
         triton_meta_signature = signature_to_meta(
-            signature, size_dtype=self.index_dtype, argdefs=argdefs
+            signature,
+            # Each version gets its own signature, also when it reuses the body.
+            size_dtype=self.dtype_to_str(self._access_underlying_dtype_unsafe()),
+            argdefs=argdefs,
         )
         triton_meta: TritonMeta = cast(
             TritonMeta,
@@ -9146,6 +9250,19 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
             **self.inductor_meta_per_kernel(),
             **self.inductor_meta_common(),
         }
+        if self.compile_on_first_launch:
+            inductor_meta["compile_on_first_launch"] = True
+            # Its first launch compiles it after torch.compile's options= have stopped
+            # applying, so record the settings that compile reads from the config, as
+            # they are now: those AsyncCompile.triton passes to a compile worker, and
+            # whether to use the CUDA toolkit's libdevice.
+            inductor_meta["first_launch_config"] = {
+                "use_static_triton_launcher": config.use_static_triton_launcher,
+                "use_pytorch_libdevice": (
+                    config.eager_numerics.use_pytorch_libdevice
+                    or config.emulate_precision_casts
+                ),
+            }
 
         # Triton compiler includes equal_to_1 args into constants even
         # when they are not constexpr. otherwise there may be a segfault
@@ -9268,7 +9385,7 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
                 )
             )
 
-        return code.getvalue()
+        return self.render_index_dtype(code.getvalue())
 
     @staticmethod
     def _get_persistent_RBLOCK(rnumel):
@@ -9465,7 +9582,7 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
 
     def index_dtype_suffix(self) -> str:
         """Return the suffix that casts an int32 tl.arange to the index dtype."""
-        return f".to({self.index_dtype})" if self.index_dtype != "tl.int32" else ""
+        return self.index_dtype_cast_or_placeholder()
 
     def iteration_ranges_ranges_code(self, entry: IterationRangesRoot) -> str:
         if entry.tensor_dim is None:
@@ -9491,7 +9608,7 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
     def iteration_ranges_scalar_code(
         self, entry: IterationRangesRoot, value: str
     ) -> str:
-        index_dtype = self.index_dtype
+        index_dtype = self.index_dtype_or_placeholder
         ndim = self.triton_tensor_ndim()
         size = [1] * ndim
         return f"tl.full({size}, {value}, {index_dtype})"
@@ -9503,9 +9620,9 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
             for prefix in z_prefixes[:-1]:
                 blocks = f"tl.cdiv({prefix}numel, {prefix.upper()}BLOCK)"
                 if prefix == entry.prefix:
-                    return f"({pid} % {blocks}).to({self.index_dtype})"
+                    return f"({pid} % {blocks}).to({self.index_dtype_or_placeholder})"
                 pid = f"({pid} // {blocks})"
-            return f"{pid}.to({self.index_dtype})"
+            return f"{pid}.to({self.index_dtype_or_placeholder})"
         if entry.grid_dim is None:
             raise AssertionError("entry.grid_dim must not be None")
         key = f"tl.program_id({entry.grid_dim})"
@@ -9525,9 +9642,7 @@ class TritonKernel(SIMDKernel[TritonCSEVariable]):
             key = f"tl.program_id({reversed_pid_map[entry.grid_dim]})"
 
         pid = entry.pid_cache.get(key, key)
-        if self.index_dtype != "tl.int32":
-            return f"{pid}.to({self.index_dtype})"
-        return pid
+        return f"{pid}{self.index_dtype_cast_or_placeholder()}"
 
     def needs_yz_grid_overflow(self, entry: IterationRangesRoot) -> bool:
         # Combo kernels use flattened dispatch where y_pid_offset is computed
@@ -10103,8 +10218,10 @@ class TritonScheduling(SIMDScheduling):
             and kernel.optional
         )
         if (
-            optional or not wrapper.defines_triton_kernels_as_code()
-        ) and async_compile.use_process_pool():
+            not kernel.compile_on_first_launch
+            and (optional or not wrapper.defines_triton_kernels_as_code())
+            and async_compile.use_process_pool()
+        ):
             # The process pool is warm, we can shell out to workers right away. This
             # allows us to save the result in async_compile.CompiledTritonKernels,
             # so that the second time we call async_compile.triton, we do no work.
@@ -10126,6 +10243,8 @@ class TritonScheduling(SIMDScheduling):
         origins, detailed_origins = get_kernel_metadata(node_schedule, wrapper)
         metadata_comment += "\n" + origins + "\n" + detailed_origins
         emit_kwargs: dict[str, Any] = {"optional": True} if optional else {}
+        if kernel.compile_on_first_launch:
+            emit_kwargs["compile_on_first_launch"] = True
         wrapper.emit_triton_kernel_definition(
             kernel_name,
             subs_name,
