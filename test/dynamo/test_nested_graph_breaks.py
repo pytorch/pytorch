@@ -203,6 +203,27 @@ class NestedGraphBreakTests(torch._dynamo.test_case.TestCase):
         self.assertEqual(len(attempts), count)
 
     @torch._dynamo.config.patch(trace_autograd_ops=False)
+    def test_backward_after_nested_break_does_not_restart(self):
+        def features(x):
+            return x.sin() if x.sum() > 0 else x.cos()
+
+        def train(x):
+            features(x).square().sum().backward()
+            return x.grad + 1
+
+        attempts = []
+
+        def backend(gm, inputs):
+            attempts.append(torch._guards.CompileContext.get().attempt)
+            return gm.forward
+
+        compiled = torch.compile(train, backend=backend)
+        x = torch.ones(3, requires_grad=True)
+        self.assertEqual(compiled(x), train(torch.ones_like(x, requires_grad=True)))
+        # The branch, the resumed forward and the code after backward each trace once.
+        self.assertEqual(attempts, [0, 0, 0])
+
+    @torch._dynamo.config.patch(trace_autograd_ops=False)
     def test_requires_grad_restart_before_backward(self):
         def helper(x):
             leaf = x.sin().cos().requires_grad_()
