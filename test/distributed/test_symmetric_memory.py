@@ -2759,7 +2759,7 @@ class FlyDSLAsyncTPTest(MultiProcContinuousTest):
             full, (up,) = torch.ops.symm_mem.fused_all_gather_scaled_matmul(
                 a[:lm],
                 [b],
-                sa[:lm],
+                sa[:lm] if sa.numel() != 1 else sa,
                 [sb],
                 0,
                 group,
@@ -2769,13 +2769,16 @@ class FlyDSLAsyncTPTest(MultiProcContinuousTest):
                 [False],
             )
             down = torch.ops.symm_mem.fused_scaled_matmul_reduce_scatter(
-                a, b[:, :1024], sa, sb[:, :1024], "sum", 0, 0, group,
+                a, b[:, :1024], sa, sb[:, :1024] if sb.numel() != 1 else sb,
+                "sum", 0, 0, group,
                 [m, 1024], out_dtype=torch.bfloat16,
             )
             return full, up, down
 
         def check(result, sa, sb):
             full, up, down = result
+            sa = sa.expand(m, 1).contiguous()
+            sb = sb.expand(1, n).contiguous()
             data = torch.empty_like(a, dtype=torch.uint8)
             scales = torch.empty_like(sa)
             dist.all_gather_into_tensor(data, a[:lm].view(torch.uint8))
@@ -2840,6 +2843,27 @@ class FlyDSLAsyncTPTest(MultiProcContinuousTest):
             self.assertEqual((ag.call_count, rs.call_count), (1, 1))
         check(first, sa, sb)
         check(run(sa * 2, sb * 2), sa * 2, sb * 2)
+        scalar_a = torch.tensor(0.25, device=device_type)
+        scalar_b = sb[:, :1].clone()
+        for scale_a, scale_b in ((sa, scalar_b), (scalar_a, sb), (scalar_a, scalar_b)):
+            with (
+                mock.patch.object(
+                    symm_mem, "_fused_all_gather_matmul_impl", side_effect=AssertionError
+                ),
+                mock.patch.object(
+                    symm_mem,
+                    "_fused_scaled_matmul_reduce_scatter_impl",
+                    side_effect=AssertionError,
+                ),
+            ):
+                check(run(scale_a, scale_b), scale_a, scale_b)
+        scalar_graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(scalar_graph):
+            scalar_result = run(scalar_a, scalar_b)
+        scalar_a.mul_(2)
+        scalar_b.mul_(0.25)
+        scalar_graph.replay()
+        check(scalar_result, scalar_a, scalar_b)
         # Only one rank needs alignment copies. This must not change dispatch.
         stream = torch.cuda.Stream()
         stream.wait_stream(torch.cuda.current_stream())
@@ -3104,13 +3128,14 @@ class FlyDSLAsyncTPPredicateTest(TestCase):
                     a, b = meta(m, k, dtype=fp8), meta(n, k, dtype=fp8).t()
                     sa, sb = meta(m, 1), meta(1, n)
                     self.assertTrue(ok(a, b, sa, sb, tp, ag=ag))
+                    self.assertTrue(ok(a, b, meta(1), meta(1), tp, ag=ag))
                     for args in (
                         (a, b, sa, sb, 2),
                         (a, b.contiguous(), sa, sb, tp),
                         (a, b, meta(m * tp, 1), sb, tp),
                         (a, b, sa, sb[:, :-1], tp),
                         (a, b, sa.half(), sb, tp),
-                        (a, b, meta(1), meta(1), tp),
+                        (a, b, meta(2), meta(1), tp),
                         (a.bfloat16(), b, sa, sb, tp),
                     ):
                         self.assertFalse(ok(*args, ag=ag))
