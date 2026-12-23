@@ -1156,6 +1156,29 @@ graph():
     return (getitem, tq)""",
         )
 
+    def test_custom_op_def_with_fake_script_object(self):
+        # Calling the CustomOpDef must handle a FakeScriptObject argument as
+        # calling its TorchBindOpOverload does.
+        foo_type = "__torch__.torch.classes._TorchScriptTesting._Foo"
+
+        @torch.library.custom_op(
+            "_test_torchbind::takes_foo",
+            mutates_args=(),
+            schema=f"({foo_type} foo, Tensor x) -> Tensor",
+        )
+        def takes_foo(foo, x):
+            return foo.add_tensor(x)
+
+        takes_foo.register_fake(lambda foo, x: foo.add_tensor(x))
+        foo = torch.classes._TorchScriptTesting._Foo(10, 20)
+        self.assertEqual(takes_foo(foo, torch.ones(2)), torch.full((2,), 30.0))
+        with FakeTensorMode() as fake_mode:
+            fake_foo = torch._library.fake_class_registry.maybe_to_fake_obj(
+                fake_mode, foo
+            )
+            for fn in (takes_foo, takes_foo._opoverload):
+                self.assertEqual(fn(fake_foo, torch.ones(2)).shape, (2,))
+
     def test_deepcopy(self):
         tq = torch.classes._TorchScriptTesting._TensorQueue(
             torch.empty(
