@@ -15,6 +15,12 @@ It is not called for cooperative reductions, combo kernels, fixed-config
 kernels or native matmul. Configs that cannot launch on the kernel's size hints
 are dropped.
 
+The configs are added to the ones Inductor generates. If one of the configs
+that can launch has replace set (as the configs of a rule with "replace" do),
+they are used instead of the generated ones, and the kernel fails to compile if
+none of them compiles (e.g. for lack of registers or shared memory).
+Deterministic mode ignores them either way.
+
 The fields of KernelDescriptor and KernelConfig are BC surface. Adding a field
 is not a break; changing or removing one bumps KERNEL_CONFIG_API_VERSION.
 Subclasses overriding extra_kernel_configs must set kernel_config_api_version
@@ -86,6 +92,12 @@ class KernelConfig:
     block: Mapping[str, int]
     num_warps: int
     num_stages: int = 1
+    # ROCm only: Triton's waves_per_eu occupancy hint, as set by Inductor's own
+    # ROCm heuristics (0 leaves it to the compiler). Ignored on other devices.
+    waves_per_eu: int | None = None
+    # Autotune over the extra configs alone, without the generated ones, if
+    # this config can launch on the kernel's size hints.
+    replace: bool = False
 
     def __post_init__(self) -> None:
         for prefix, size in self.block.items():
@@ -103,6 +115,10 @@ class KernelConfig:
             )
         if self.num_stages < 1:
             raise ValueError(f"num_stages must be >= 1, got {self.num_stages}")
+        if self.waves_per_eu is not None and self.waves_per_eu < 0:
+            raise ValueError(f"waves_per_eu must be >= 0, got {self.waves_per_eu}")
+        if not isinstance(self.replace, bool):
+            raise TypeError(f"replace must be a bool, got {self.replace!r}")
 
 
 @dataclasses.dataclass(frozen=True)
@@ -114,7 +130,9 @@ class KernelConfigRule:
     configs: tuple[KernelConfig, ...]
     hint: ReductionHint | TileHint | None = None
     ndim: int | None = None
-    device_cc: tuple[int, ...] | None = None
+    # DeviceProperties.cc values: the compute capability on CUDA (e.g. 103), the
+    # architecture name on ROCm (e.g. "gfx950").
+    device_cc: tuple[int | str, ...] | None = None
 
     def matches(self, kernel: KernelDescriptor) -> bool:
         return (
@@ -147,10 +165,15 @@ def kernel_config_rules(spec: Mapping[str, Any]) -> tuple[KernelConfigRule, ...]
                  "configs": [{"block": {"x": 1, "r0_": 4096}, "num_warps": 16}]},
                 {"kind": "POINTWISE", "hint": "SQUARE", "ndim": 2,
                  "configs": [{"block": {"x": 32, "y": 16}, "num_warps": 16}]},
+                {"kind": "REDUCTION", "device_cc": ["gfx942", "gfx950"],
+                 "replace": True,
+                 "configs": [{"block": {"x": 1, "r0_": 2048}, "num_warps": 8,
+                              "waves_per_eu": 2}]},
             ],
         }
 
-    Rules written for another KERNEL_CONFIG_API_VERSION are ignored with a warning.
+    The configs of a rule with "replace" set KernelConfig.replace. Rules written
+    for another KERNEL_CONFIG_API_VERSION are ignored with a warning.
     """
     if not spec:
         return ()
@@ -161,30 +184,54 @@ def kernel_config_rules(spec: Mapping[str, Any]) -> tuple[KernelConfigRule, ...]
     if (version := spec.get("version")) != KERNEL_CONFIG_API_VERSION:
         version_mismatch(f"config.triton.extra_kernel_configs has version {version}")
         return ()
-    rule_fields = OrderedSet(["kind", "hint", "ndim", "device_cc", "configs"])
+    rule_fields = OrderedSet(
+        ["kind", "hint", "ndim", "device_cc", "replace", "configs"]
+    )
+    config_fields = OrderedSet(["block", "num_warps", "num_stages", "waves_per_eu"])
     rules = []
     for entry in spec["rules"]:
         unknown = OrderedSet(entry) - rule_fields
         if unknown:
             raise ValueError(f"unknown kernel config rule fields {sorted(unknown)}")
+        configs = []
+        for c in entry["configs"]:
+            unknown = OrderedSet(c) - config_fields
+            if unknown:
+                raise ValueError(f"unknown kernel config fields {sorted(unknown)}")
+            configs.append(
+                KernelConfig(
+                    block=dict(c["block"]),
+                    num_warps=c["num_warps"],
+                    num_stages=c.get("num_stages", 1),
+                    waves_per_eu=c.get("waves_per_eu"),
+                    replace=entry.get("replace", False),
+                )
+            )
         kind = KernelKind[entry["kind"]]
         hint: ReductionHint | TileHint | None = None
         if (hint_name := entry.get("hint")) is not None:
             hint_enum = TileHint if kind == KernelKind.POINTWISE else ReductionHint
             hint = hint_enum[hint_name]
         device_cc = entry.get("device_cc")
+        if device_cc is not None and not (
+            isinstance(device_cc, (list, tuple))
+            and all(
+                (isinstance(cc, int) and not isinstance(cc, bool))
+                or (isinstance(cc, str) and not cc.isdigit())
+                for cc in device_cc
+            )
+        ):
+            raise TypeError(
+                "device_cc must be a list of DeviceProperties.cc values, e.g. [103] "
+                f'on CUDA or ["gfx950"] on ROCm, got {device_cc!r}'
+            )
         rules.append(
             KernelConfigRule(
                 kind=kind,
                 hint=hint,
                 ndim=entry.get("ndim"),
                 device_cc=tuple(device_cc) if device_cc is not None else None,
-                configs=tuple(
-                    KernelConfig(
-                        dict(c["block"]), c["num_warps"], c.get("num_stages", 1)
-                    )
-                    for c in entry["configs"]
-                ),
+                configs=tuple(configs),
             )
         )
     return tuple(rules)
