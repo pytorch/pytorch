@@ -846,7 +846,7 @@ class TestSplitCatFxPasses(TestCase):
 
         def split_squeeze_stack_callmethod(x):
             items = list(torch.split(x, 1, dim=1))
-            split_items = [torch.squeeze(s, 1) for s in items]
+            split_items = [s.squeeze(1) for s in items]
             return torch.stack(split_items, 1)
 
         def other_users(x):
