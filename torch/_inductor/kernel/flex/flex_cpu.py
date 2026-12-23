@@ -109,7 +109,7 @@ def lower_cpu(
     # [Note] Handle the case where the split sizes are not statically known.
     # The value of cur_qSplitSize and cur_kvSplitSize are decided during runtime.
     # We use symbols to represent them during the compilation here.
-    # They'll be replaced by the string "cur_qSplitSize" and "cur_kvSplitSize" in
+    # They're bound to the C++ variables "cur_qSplitSize" and "cur_kvSplitSize" in
     # the modification function of the CppFlexAttentionTemplate class.
     cur_qSplitSize = V.graph.sizevars.shape_env.create_unbacked_symint().node.expr
     cur_kvSplitSize = V.graph.sizevars.shape_env.create_unbacked_symint().node.expr

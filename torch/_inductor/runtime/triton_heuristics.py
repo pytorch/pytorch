@@ -69,6 +69,7 @@ from .hints import (
     is_valid_mix_order_reduction_config,
     KERNEL_CONFIGS_NAME,
     native_matmul_block_numel,
+    REDUCTION_ORDER_NAME,
     ReductionHint,
     TileHint,
     TRITON_MAX_BLOCK,
@@ -94,6 +95,7 @@ from .runtime_utils import (
     validate_triton_config,
 )
 from .static_triton_launcher import (
+    hip_kernel_uses_static_lds,
     is_registered_static_launch_device,
     statically_launched_kernel_by_device,
     StaticallyLaunchedCudaKernel,
@@ -498,6 +500,39 @@ def _could_dynamic_scale_rblock(
     )
 
 
+def read_autotune_cache(
+    autotune_cache: AutotuneCache,
+    configs: list[Config],
+    inductor_meta: InductorMeta,
+    skip_read: bool = False,
+) -> tuple[list[Config], dict[str, Any]]:
+    """Read the best config for configs from autotune_cache. Returns the configs to
+    compile, which a hit narrows to the cached best one, and the cache state for
+    CachingAutotuner.autotune_cache_info."""
+    autotune_cache_info: dict[str, Any] = {}
+    best_config = None
+    if not skip_read:
+        best_config = autotune_cache.read_best(inductor_meta, configs)
+    if best_config:
+        configs = [best_config]
+        autotune_cache_info["best_config"] = triton_config_to_hashable(best_config)
+        autotune_cache_info["autotune_cache_state"] = "hit"
+        if getattr(best_config, "found_by_coordesc", False):
+            autotune_cache_info["found_by_coordesc"] = True
+    else:
+        autotune_cache_info["autotune_cache_state"] = "miss"
+        autotune_cache_info["num_configs"] = len(configs)
+        if inductor_meta.get("coordinate_descent_tuning"):
+            autotune_cache_info["coordesc_tuning"] = True
+            if len(configs) == 1:
+                # This is the config that coordinate descent tuning started at, which
+                # is not the same as the final config chosen (i.e. only_config, best_config)
+                autotune_cache_info["coordesc_tuning_start_config"] = (
+                    triton_config_to_hashable(configs[0])
+                )
+    return configs, autotune_cache_info
+
+
 def check_autotune_cache(
     configs: list[Config],
     filename: str | None,
@@ -518,39 +553,24 @@ def check_autotune_cache(
             len(configs) > 1
             or inductor_meta.get("coordinate_descent_tuning")
             or dynamic_scale_rblock_eligible
+            or _strict_reduction_order(inductor_meta)
         )
         and os.environ.get("TRITON_INTERPRET", "0") != "1"
     ):
         configs_hash = hash_configs(configs)
+        if _strict_reduction_order(inductor_meta):
+            configs_hash = hashlib.sha256(
+                f"{configs_hash}:strict_reduction_order".encode()
+            ).hexdigest()
 
         from torch._inductor.compile_worker import watchdog
 
         watchdog.report_phase(watchdog.Phase.QUERYING_CACHE)
         autotune_cache = AutotuneCache.create(inductor_meta, filename, configs_hash)
         if autotune_cache:
-            best_config = None
-            if not skip_read:
-                best_config = autotune_cache.read_best(inductor_meta, configs)
-            if best_config:
-                configs = [best_config]
-                autotune_cache_info["best_config"] = triton_config_to_hashable(
-                    best_config
-                )
-                autotune_cache_info["autotune_cache_state"] = "hit"
-                if getattr(best_config, "found_by_coordesc", False):
-                    autotune_cache_info["found_by_coordesc"] = True
-
-            else:
-                autotune_cache_info["autotune_cache_state"] = "miss"
-                autotune_cache_info["num_configs"] = len(configs)
-                if inductor_meta.get("coordinate_descent_tuning"):
-                    autotune_cache_info["coordesc_tuning"] = True
-                    if len(configs) == 1:
-                        # This is the config that coordinate descent tuning started at, which
-                        # is not the same as the final config chosen (i.e. only_config, best_config)
-                        autotune_cache_info["coordesc_tuning_start_config"] = (
-                            triton_config_to_hashable(configs[0])
-                        )
+            configs, autotune_cache_info = read_autotune_cache(
+                autotune_cache, configs, inductor_meta, skip_read=skip_read
+            )
     else:
         if len(configs) == 1:
             autotune_cache_info["autotune_cache_state"] = "only 1 config"
@@ -689,6 +709,41 @@ class CachingAutotunerPlugin:
         """
         return False
 
+    @classmethod
+    def prepare_reduction_autotune(
+        cls,
+        fn: Any,
+        *,
+        size_hints: dict[str, int],
+        configs: list[Config],
+        inductor_meta: InductorMeta,
+        triton_meta: TritonMeta,
+        heuristic_type: HeuristicType,
+    ) -> tuple[list[Config], InductorMeta]:
+        """Optional decorator-time hook invoked by ``cached_autotune`` via
+        ``incremental_autotune_plugin()`` whenever ``per_kernel_reduction_order``
+        is on (skipped for ``RSPLIT_SIZE`` mix-order, ``combo_grid_meta`` combo,
+        ``size_hints=None``, and pinned ``KERNEL_CONFIGS`` kernels).
+
+        Contract:
+        - Must be deterministic (re-runs on parent reload and FX cache reload).
+        - Must not mutate the caller's ``configs`` list or ``inductor_meta`` dict
+          in place; return ``(new_configs, new_inductor_meta)`` (keeping
+          ``RSPLIT`` in ``Config.kwargs`` on cooperative reductions). Plugins
+          may set ``reduction_order_strict``, ``dynamic_scale_rblock``, and
+          plugin-private keys; all other declared ``InductorMeta`` keys retain
+          their input values and cannot be injected if absent.
+        - Returned configs are re-filtered through TMA, determinism, and dedup,
+          validated against ``strict_reduction_rblock`` (which raises
+          ``AssertionError`` on mismatch), and (unless ``native_matmul`` is set)
+          adjusted in place for block minimums.
+        - Returning ``reduction_order_strict=True`` in ``new_inductor_meta``
+          causes core to set the kernel module's ``REDUCTION_ORDER*`` global to
+          ``tl.constexpr(tl.ReductionOrdering.INNER_TREE)``, disable
+          ``enable_fp_fusion``, and salt ``configs_hash``.
+        """
+        return configs, inductor_meta
+
 
 def get_caching_autotuner_plugins(
     autotuner: CachingAutotuner,
@@ -798,6 +853,9 @@ class CachingAutotuner(KernelInterface):
         self.deterministic_mode = self.inductor_meta.get("deterministic", False)
 
         self.save_cache_hook = save_cache_hook
+        # For a kernel compiled on its first launch, the autotune cache that launch
+        # reads; see _cached_autotune.
+        self.first_launch_autotune_cache: AutotuneCache | None = None
         self.mutated_arg_names = mutated_arg_names
         self.reset_to_zero_arg_names = (
             [] if reset_to_zero_arg_names is None else reset_to_zero_arg_names
@@ -807,6 +865,8 @@ class CachingAutotuner(KernelInterface):
             size_hints, fn, self.inductor_meta, heuristic_type
         )
         self.configs = [cached_config] if cached_config else configs
+        # config.autotune_lookup_table takes precedence over the autotune cache.
+        self.configs_from_lookup_table = cached_config is not None
 
         self.heuristic_type = heuristic_type
         self.custom_kernel = custom_kernel
@@ -1008,13 +1068,50 @@ class CachingAutotuner(KernelInterface):
                 self._precompile_worker()
             return
         with self.lock:
-            # Helper function for reloading a kernel generated in a worker
-            # in the parent class. Normally we don't need to reload the kernel
-            # in the parent process, but in certain cases (coordesc tuning, dynamic_scale_rblock),
-            # we need to actually run compilation on the parent process
-            if reload_kernel is not None:
-                self._reload_kernel = reload_kernel
-            self._precompile_locked(static_triton_bundle_key)
+            if self.inductor_meta.get("compile_on_first_launch", False) and (
+                self.launchers
+            ):
+                # Another thread's first launch compiled it while this one waited.
+                return
+            first_launch_compile = (
+                self.inductor_meta.get("compile_on_first_launch", False)
+                and not self.compile_results
+            )
+            if first_launch_compile:
+                # Checked before the compile is timed, so that a forbidden launch
+                # records no compile.
+                from torch.compiler._no_compile import check_compilation_allowed
+
+                check_compilation_allowed(
+                    "Triton kernel compilation",
+                    f"{self.inductor_meta.get('kernel_name')} is the int64 version of a "
+                    "dual_index_dtype_kernels kernel, which this graph compiles on its "
+                    "first launch, once a size passes int32. To run it without compiling, "
+                    "set torch._inductor.config.dual_index_dtype_kernels=False together "
+                    "with avoid_32bit_indexing_guards=True, which builds one 64-bit "
+                    "kernel with no guard on the sizes.",
+                )
+            with (
+                dynamo_timed(
+                    "CachingAutotuner.compile_on_first_launch",
+                    log_pt2_compile_event=True,
+                    metadata={"kernel_name": self.inductor_meta.get("kernel_name")},
+                    dynamo_compile_column_us="triton_compile_time_us",
+                    compile_id=self.compile_id,
+                    is_backward=self.is_backward,
+                    log_waitcounter=True,
+                    waitcounter_name_override="compile_triton",
+                )
+                if first_launch_compile
+                else contextlib.nullcontext()
+            ):
+                # Helper function for reloading a kernel generated in a worker
+                # in the parent class. Normally we don't need to reload the kernel
+                # in the parent process, but in certain cases (coordesc tuning, dynamic_scale_rblock),
+                # we need to actually run compilation on the parent process
+                if reload_kernel is not None:
+                    self._reload_kernel = reload_kernel
+                self._precompile_locked(static_triton_bundle_key)
 
     def _precompile_locked(self, key: str | None) -> None:
         # Plugin opt-out: ``pre_compile`` returning anything other
@@ -1064,6 +1161,32 @@ class CachingAutotuner(KernelInterface):
             raise AssertionError("launchers already populated before precompile")
         if not self.configs:
             raise NoTritonConfigsError("No triton configs are available")
+        if self.inductor_meta.get("compile_on_first_launch", False):
+            # The int64 version of a dual kernel compiles here, in this process, on
+            # its first launch, not in a compile worker: point Triton at the ptxas and
+            # libdevice the workers use. These are process-wide settings. The ptxas
+            # path is always the same. libdevice is set to the CUDA toolkit's when the
+            # compile that generated this kernel used it, and then stays set for later
+            # compiles in this process, as after any compile that sets it. precompile
+            # has checked that compiling is allowed, so a forbidden launch changes
+            # nothing.
+            from .compile_tasks import (
+                _set_triton_libdevice_path,
+                _set_triton_ptxas_path,
+            )
+
+            _set_triton_ptxas_path()
+            _set_triton_libdevice_path(
+                self.inductor_meta.get("first_launch_config", {}).get(
+                    "use_pytorch_libdevice"
+                )
+            )
+            # The autotune cache was not read when the kernel was built; see
+            # _cached_autotune.
+            if self.first_launch_autotune_cache is not None:
+                self.configs, self.autotune_cache_info = read_autotune_cache(
+                    self.first_launch_autotune_cache, self.configs, self.inductor_meta
+                )
 
         compile_results = []
         exc_msg = ""
@@ -1751,6 +1874,8 @@ class CachingAutotuner(KernelInterface):
 
         if self.device_props.type == "xpu" and XPU_KERNEL_FORMAT == "zebin":
             options["generate_native_code"] = True
+        if _strict_reduction_order(self.inductor_meta):
+            options["enable_fp_fusion"] = False
 
         return options
 
@@ -2208,6 +2333,10 @@ class CachingAutotuner(KernelInterface):
         autotuning_inputs_log.debug("=" * 60)
 
     def benchmark_all_configs(self, *args, **kwargs):
+        if not self.launchers:
+            # The int64 version of a dual kernel is built without compiling, and its
+            # configs are benchmarked through its launchers.
+            self.precompile()
         with (
             dynamo_timed(
                 "CachingAutotuner.benchmark_all_configs",
@@ -2689,15 +2818,11 @@ class CachingAutotuner(KernelInterface):
             )
             asm = binary.asm.get(asm_type, None)
 
-        # AMD LDS is allocated statically since Triton 3.10:
-        # https://github.com/triton-lang/triton/pull/12715
-        # params["shared_mem"] is passed to loadKernel/launchKernel as
-        # dynamic shared memory, so a static-LDS kernel would ask for its
-        # LDS twice. Match StaticallyLaunchedTritonKernel.
-        if (
-            self.device_props.type == "hip"
-            and "hsaco" in binary.asm
-            and get_triton_version() >= (3, 10)
+        # params["shared_mem"] is passed to loadKernel/launchKernel as dynamic
+        # shared memory, so a static-LDS kernel would ask for its LDS twice.
+        # Same rule as StaticallyLaunchedCudaKernel.
+        if self.device_props.type == "hip" and hip_kernel_uses_static_lds(
+            binary.asm, params["shared_mem"]
         ):
             params["shared_mem"] = 0
 
@@ -3534,7 +3659,11 @@ class StaticTritonCompileResult(CompileResult[_T]):
         None sends the caller to TritonCompileResult instead; the bypass reason is
         logged, and strict_static_triton_launcher turns it into an error.
         """
-        if not torch._inductor.config.use_static_triton_launcher:
+        use_static_triton_launcher = inductor_meta.get("first_launch_config", {}).get(
+            "use_static_triton_launcher",
+            torch._inductor.config.use_static_triton_launcher,
+        )
+        if not use_static_triton_launcher:
             return None
 
         def check_can_launch() -> _KernelType:
@@ -4250,6 +4379,25 @@ def cached_autotune(
         table = getattr(fn.fn, "__globals__", {}).get(KERNEL_CONFIGS_NAME)
         pinned = table.get(name) if isinstance(table, dict) and pinnable else None
         if pinned is None:
+            if (
+                size_hints is not None
+                and inductor_meta.get("per_kernel_reduction_order")
+                and heuristic_type
+                in (HeuristicType.REDUCTION, HeuristicType.PERSISTENT_REDUCTION)
+                and not inductor_meta.get("RSPLIT_SIZE")
+                and not inductor_meta.get("combo_grid_meta")
+                and (plugin := incremental_autotune_plugin()) is not None
+            ):
+                cfgs, meta = _apply_reduction_autotune_hook(
+                    plugin,
+                    fn,
+                    size_hints=size_hints,
+                    configs=configs,
+                    inductor_meta=inductor_meta,
+                    triton_meta=triton_meta,
+                    heuristic_type=heuristic_type,
+                )
+                return unpinned(configs=cfgs, inductor_meta=meta)(fn)
             return unpinned()(fn)
         config = config_from_dict(pinned)
         meta = {k: v for k, v in inductor_meta.items() if k not in _RETUNING_META}
@@ -4309,7 +4457,11 @@ def _cached_autotune(
         filename,
         inductor_meta,
         dynamic_scale_rblock_eligible=dynamic_scale_rblock_eligible,
-        skip_read=skip_cache_read,
+        # A kernel compiled on its first launch reads the cache then, in
+        # _precompile_worker: most never launch, and reading it here would read it
+        # in this process, one kernel at a time, whenever the module loads.
+        skip_read=skip_cache_read
+        or inductor_meta.get("compile_on_first_launch", False),
     )
     mutated_arg_names = cast("list[str]", inductor_meta.pop("mutated_arg_names", ()))
     optimize_mem = inductor_meta.pop("optimize_mem", True)
@@ -4340,7 +4492,7 @@ def _cached_autotune(
                     tconfig.kwargs.pop("XBLOCK")
 
         if inductor_meta.get("profile_bandwidth"):
-            return debug_autotuner_cls(
+            tuner = debug_autotuner_cls(
                 fn,
                 triton_meta=triton_meta,
                 inductor_meta=inductor_meta,
@@ -4359,21 +4511,30 @@ def _cached_autotune(
                 filename=filename,
                 with_bandwidth_info=True,
             )
-        return caching_autotuner_cls(
-            fn,
-            triton_meta=triton_meta,
-            inductor_meta=inductor_meta,
-            configs=configs,
-            save_cache_hook=autotune_cache and autotune_cache.save,
-            mutated_arg_names=mutated_arg_names,
-            reset_to_zero_arg_names=reset_to_zero_arg_names,
-            optimize_mem=optimize_mem,
-            heuristic_type=heuristic_type,
-            size_hints=size_hints,
-            custom_kernel=custom_kernel,
-            filename=filename,
-            autotune_cache_info=autotune_cache_info,
-        )
+        else:
+            tuner = caching_autotuner_cls(
+                fn,
+                triton_meta=triton_meta,
+                inductor_meta=inductor_meta,
+                configs=configs,
+                save_cache_hook=autotune_cache and autotune_cache.save,
+                mutated_arg_names=mutated_arg_names,
+                reset_to_zero_arg_names=reset_to_zero_arg_names,
+                optimize_mem=optimize_mem,
+                heuristic_type=heuristic_type,
+                size_hints=size_hints,
+                custom_kernel=custom_kernel,
+                filename=filename,
+                autotune_cache_info=autotune_cache_info,
+            )
+        if inductor_meta.get("compile_on_first_launch", False):
+            if not tuner.configs_from_lookup_table:
+                # The first launch reads the cache that the tuning result is saved
+                # to. Its key comes from the configs as they were before XBLOCK was
+                # removed above, so a cache made from the tuner's configs then would
+                # not find the entry.
+                tuner.first_launch_autotune_cache = autotune_cache
+        return tuner
 
     return decorator
 
@@ -5601,7 +5762,10 @@ def _reduction_configs(
 
 
 def filter_reduction_configs_for_determinism(
-    inductor_meta: InductorMeta, configs: list[Config]
+    inductor_meta: InductorMeta,
+    configs: list[Config],
+    *,
+    device_props: DeviceProperties | None = None,
 ) -> list[Config]:
     """
     Filter configs for reduction so the numerics can be deterministic.
@@ -5610,8 +5774,11 @@ def filter_reduction_configs_for_determinism(
     - skip reduction configs with too small RBLOCK
     - skip reduction configs with XBLOCK==1 if we are confident it will not perform well
     - if there is a tie, pick the config with second largest RBLOCK
-    - if there is still a tie, pick the config with second largest num_warps
-    - if there is still a tie, pick the config with second largest XBLOCK
+    - for non-INNER persistent reductions on non-HIP devices, break remaining
+      ties by second largest XBLOCK, then second largest num_warps (see
+      Note [Persistent reduction determinism tie-breaking])
+    - otherwise, break remaining ties by second largest num_warps, then second
+      largest XBLOCK
     """
     configs = unique_configs(configs)
     if len(configs) == 0:
@@ -5670,25 +5837,41 @@ def filter_reduction_configs_for_determinism(
             configs = [*filter(lambda x: accessor(x) == second_max_val, configs)]
         return configs
 
+    # Note [Persistent reduction determinism tie-breaking]
+    # Persistent reductions fix the reduction block at codegen time (no
+    # R0_BLOCK), and for non-INNER hints num_warps is derived from
+    # XBLOCK * rnumel and clamped (e.g. to [2, 8] on CUDA). Breaking ties on
+    # num_warps before XBLOCK therefore ranks a coarsened XBLOCK, which can
+    # collapse to XBLOCK=1 (e.g. CUDA DEFAULT at rnumel=32 or 128) or pick
+    # suboptimal narrow tiles (e.g. XBLOCK=8 vs 32 at rnumel=8). Order XBLOCK
+    # before num_warps directly for non-INNER persistent reductions.
+    # HIP/ROCm keeps the existing num_warps-first order until ROCm
+    # persistent-reduction picks are benchmarked.
+    is_hip = (
+        device_props.type == "hip" or bool(inductor_meta.get("is_hip"))
+        if device_props is not None
+        else bool(inductor_meta.get("is_hip") or torch.version.hip)
+    )
+    use_xblock_before_num_warps = (
+        bool(inductor_meta.get("persistent_reduction"))
+        and inductor_meta.get("reduction_hint") != ReductionHint.INNER
+        and not is_hip
+    )
+
     def _pick_config():
         nonlocal configs
-        if len(configs) == 0:
-            raise AssertionError("No configs available for selection")
         if len(configs) == 1:
             return configs[0]
 
-        # break tie by R0_BLOCK
-        configs = _pick_second_largest(_r0_block)
-        if len(configs) == 1:
-            return configs[0]
-
-        # break tie by num_warps
-        configs = _pick_second_largest(_num_warps)
-        if len(configs) == 1:
-            return configs[0]
-
-        # break tie by XBLOCK
-        configs = _pick_second_largest(_xblock)
+        tie_break_order = (
+            (_r0_block, _xblock, _num_warps)
+            if use_xblock_before_num_warps
+            else (_r0_block, _num_warps, _xblock)
+        )
+        for accessor in tie_break_order:
+            configs = _pick_second_largest(accessor)
+            if len(configs) == 1:
+                return configs[0]
 
         # there is still a tie, pick the first one
         return configs[0]
@@ -5701,6 +5884,158 @@ def filter_reduction_configs_for_determinism(
             log.debug("%s", c)
             log.debug("")
     return configs
+
+
+def _strict_reduction_order(inductor_meta) -> bool:
+    """True when a plugin requested strict reduction ordering
+    (``INNER_TREE``, ``enable_fp_fusion=False``, salted ``configs_hash``)."""
+    return bool(inductor_meta.get("reduction_order_strict"))
+
+
+def _sync_strict_reduction_order_global(fn: Any, strict: bool) -> None:
+    """Sync the kernel module's ``REDUCTION_ORDER`` (or renamed
+    ``REDUCTION_ORDER_<kernel>``) global with ``strict``."""
+    raw = getattr(fn, "fn", None)
+    g = getattr(fn, "__globals__", None)
+    if g is None and raw is not None:
+        g = getattr(raw, "__globals__", None)
+    if g is None:
+        if strict:
+            raise AssertionError(
+                f"reduction_order_strict=True requires {REDUCTION_ORDER_NAME} in module globals"
+            )
+        return
+    name = getattr(fn, "__name__", "") or getattr(raw, "__name__", "")
+    renamed = f"{REDUCTION_ORDER_NAME}_{name}" if name else ""
+    if renamed and renamed in g:
+        order_name = renamed
+    elif REDUCTION_ORDER_NAME in g:
+        order_name = REDUCTION_ORDER_NAME
+    else:
+        if strict:
+            raise AssertionError(
+                f"reduction_order_strict=True requires {REDUCTION_ORDER_NAME} "
+                f"in {name or 'kernel'} module globals"
+            )
+        return
+    if strict:
+        import triton.language as tl
+
+        g[order_name] = tl.constexpr(tl.ReductionOrdering.INNER_TREE)
+    else:
+        cur = g.get(order_name)
+        val = getattr(cur, "value", cur)
+        if val is not None:
+            raise AssertionError(
+                f"{order_name} was set to {val!r} without reduction_order_strict=True"
+            )
+
+
+def _filter_reduction_configs(
+    configs: list[Config],
+    *,
+    inductor_meta: InductorMeta,
+    heuristic_type: HeuristicType,
+    apply_rsplit: bool = False,
+    size_hints: dict[str, int] | None = None,
+    triton_meta: TritonMeta | None = None,
+) -> list[Config]:
+    """Enforce in-tree reduction config invariants (TMA, optional RSPLIT_SIZE,
+    determinism, and strict_reduction_rblock)."""
+    filter_meta: InductorMeta = (
+        cast(InductorMeta, {**inductor_meta, "persistent_reduction": True})
+        if heuristic_type == HeuristicType.PERSISTENT_REDUCTION
+        else inductor_meta
+    )
+    configs = _maybe_filter_configs_for_tma_restrictions(filter_meta, configs)
+
+    if apply_rsplit and filter_meta.get("RSPLIT_SIZE"):
+        if triton_meta is None:
+            raise ValueError("triton_meta is required when apply_rsplit=True")
+        from torch._inductor.heuristics.registry import get_codegen_heuristic
+
+        reduction_heuristic = get_codegen_heuristic(
+            "reduction", triton_meta["device"].type
+        )
+        configs = reduction_heuristic.apply_rsplit_size(
+            configs,
+            size_hints=size_hints,
+            inductor_meta=filter_meta,
+        )
+
+    device_props = triton_meta["device"] if triton_meta is not None else None
+    configs = filter_reduction_configs_for_determinism(
+        filter_meta, configs, device_props=device_props
+    )
+    if heuristic_type == HeuristicType.REDUCTION:
+        strict_rblock = inductor_meta.get("strict_reduction_rblock")
+        if strict_rblock is not None and any(
+            triton_config.kwargs.get("R0_BLOCK", strict_rblock) != strict_rblock
+            for triton_config in configs
+        ):
+            raise AssertionError("strict reduction requires its planned R0_BLOCK")
+    return configs
+
+
+_DECLARED_INDUCTOR_META_KEYS: frozenset[str] = frozenset(InductorMeta.__annotations__)
+_HOOK_WRITABLE_INDUCTOR_META_KEYS: frozenset[str] = frozenset(
+    ("reduction_order_strict", "dynamic_scale_rblock")
+)
+
+
+def _apply_reduction_autotune_hook(
+    plugin: type[CachingAutotunerPlugin],
+    fn: Any,
+    *,
+    size_hints: dict[str, int],
+    configs: list[Config],
+    inductor_meta: InductorMeta,
+    triton_meta: TritonMeta,
+    heuristic_type: HeuristicType,
+) -> tuple[list[Config], InductorMeta]:
+    """Run ``plugin.prepare_reduction_autotune``, sync the module's
+    ``REDUCTION_ORDER`` global with ``reduction_order_strict``, and re-enforce
+    in-tree reduction invariants on the returned configs."""
+    result = plugin.prepare_reduction_autotune(
+        fn,
+        size_hints=size_hints,
+        configs=configs,
+        inductor_meta=inductor_meta,
+        triton_meta=triton_meta,
+        heuristic_type=heuristic_type,
+    )
+    if not isinstance(result, tuple) or len(result) != 2:
+        raise TypeError(
+            "prepare_reduction_autotune must return a (configs, inductor_meta) 2-tuple"
+        )
+    cfgs, meta = result
+    # Preserve every input InductorMeta key and block plugins from injecting
+    # unauthorized declared InductorMeta keys (e.g. RSPLIT_SIZE, combo_grid_meta),
+    # allowing only reduction_order_strict, dynamic_scale_rblock, and private keys.
+    merged_raw: dict[str, Any] = {
+        **{
+            k: v
+            for k, v in meta.items()
+            if k not in _DECLARED_INDUCTOR_META_KEYS
+            or k in _HOOK_WRITABLE_INDUCTOR_META_KEYS
+        },
+        **{
+            k: v
+            for k, v in inductor_meta.items()
+            if k not in _HOOK_WRITABLE_INDUCTOR_META_KEYS or k not in meta
+        },
+    }
+    merged_meta = cast(InductorMeta, merged_raw)
+    _sync_strict_reduction_order_global(fn, _strict_reduction_order(merged_meta))
+    cfgs = _filter_reduction_configs(
+        cfgs,
+        inductor_meta=merged_meta,
+        heuristic_type=heuristic_type,
+        triton_meta=triton_meta,
+    )
+    if not triton_meta.get("native_matmul"):
+        cfgs = _enforce_reduction_config_block_minimums(cfgs, size_hints, merged_meta)
+    return unique_configs(cfgs), merged_meta
 
 
 def reduction(
@@ -5752,14 +6087,12 @@ def reduction(
         num_dynamic=num_dynamic,
     )
 
-    configs = _maybe_filter_configs_for_tma_restrictions(inductor_meta, configs)
-    configs = filter_reduction_configs_for_determinism(inductor_meta, configs)
-    strict_rblock = inductor_meta.get("strict_reduction_rblock")
-    if strict_rblock is not None and any(
-        triton_config.kwargs.get("R0_BLOCK", strict_rblock) != strict_rblock
-        for triton_config in configs
-    ):
-        raise AssertionError("strict reduction requires its planned R0_BLOCK")
+    configs = _filter_reduction_configs(
+        configs,
+        inductor_meta=inductor_meta,
+        heuristic_type=HeuristicType.REDUCTION,
+        triton_meta=triton_meta,
+    )
 
     if return_configs:
         return configs
@@ -5798,7 +6131,9 @@ def cooperative_reduction(
     # TODO(jansel): add more configs in max_autotune
 
     configs = _maybe_filter_configs_for_tma_restrictions(inductor_meta, configs)
-    configs = filter_reduction_configs_for_determinism(inductor_meta, configs)
+    configs = filter_reduction_configs_for_determinism(
+        inductor_meta, configs, device_props=triton_meta["device"]
+    )
     return cached_autotune(
         size_hints,
         configs=configs,
@@ -5865,27 +6200,14 @@ def persistent_reduction(
     )
     configs = _add_extra_autotune_configs(configs, size_hints, inductor_meta)
 
-    # This key is not added to the inductor meta as its clear from the heuristic
-    # choice that it is persistent. Add it and remove it below so that persistent
-    # configs can be filtered appropriately by _maybe_filter_configs_for_tma_restrictions
-    persistent_reduction_key = "persistent_reduction"
-    inductor_meta[persistent_reduction_key] = True
-    configs = _maybe_filter_configs_for_tma_restrictions(inductor_meta, configs)
-    inductor_meta.pop(persistent_reduction_key)
-
-    if inductor_meta.get("RSPLIT_SIZE"):
-        from torch._inductor.heuristics.registry import get_codegen_heuristic
-
-        reduction_heuristic = get_codegen_heuristic(
-            "reduction", triton_meta["device"].type
-        )
-        configs = reduction_heuristic.apply_rsplit_size(
-            configs,
-            size_hints=size_hints,
-            inductor_meta=inductor_meta,
-        )
-
-    configs = filter_reduction_configs_for_determinism(inductor_meta, configs)
+    configs = _filter_reduction_configs(
+        configs,
+        inductor_meta=inductor_meta,
+        heuristic_type=HeuristicType.PERSISTENT_REDUCTION,
+        apply_rsplit=True,
+        size_hints=size_hints,
+        triton_meta=triton_meta,
+    )
 
     if return_configs:
         return configs
@@ -5928,7 +6250,9 @@ def split_scan(
     )
 
     configs = _maybe_filter_configs_for_tma_restrictions(inductor_meta, configs)
-    configs = filter_reduction_configs_for_determinism(inductor_meta, configs)
+    configs = filter_reduction_configs_for_determinism(
+        inductor_meta, configs, device_props=triton_meta["device"]
+    )
     return cached_autotune(
         size_hints,
         configs=configs,

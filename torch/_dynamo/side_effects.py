@@ -92,6 +92,12 @@ if TYPE_CHECKING:
 side_effects_log = torch._logging.getArtifactLogger(__name__, "side_effects")
 
 
+class GeneratorReconstructionMode(enum.Enum):
+    OFF = enum.auto()
+    STRICT = enum.auto()
+    TENSOR_ONLY = enum.auto()
+
+
 # Templates for replaying the contents of a user-defined container subclass;
 # see _codegen_manual_container_update. They call the builtin base class
 # methods directly so that the subclass's overrides do not run.
@@ -421,11 +427,60 @@ class SideEffects:
 
     def is_reconstructing_generator(self) -> bool:
         output_graph = self.output_graph_weakref()
-
-        return bool(
-            output_graph
-            and output_graph.current_tx.output.current_tracer.is_reconstructing_generator
+        return (
+            output_graph is not None
+            and output_graph.generator_reconstruction_mode
+            is not GeneratorReconstructionMode.OFF
         )
+
+    def is_reconstructing_generator_tensor_only(self) -> bool:
+        output_graph = self.output_graph_weakref()
+        return (
+            output_graph is not None
+            and output_graph.generator_reconstruction_mode
+            is GeneratorReconstructionMode.TENSOR_ONLY
+        )
+
+    def _was_exposed_during_generator_reconstruction(
+        self, item: VariableTracker
+    ) -> bool:
+        output_graph = self.output_graph_weakref()
+        if not output_graph:
+            return False
+
+        target = item.unwrap()
+        found = False
+
+        def visit(vt: VariableTracker) -> None:
+            nonlocal found
+            if vt is target:
+                found = True
+
+        tx = output_graph.current_tx
+        while tx is not None and not found:
+            if tx.generated_items is not None:
+                VariableTracker.visit(
+                    visit,
+                    tx.generated_items,
+                    side_effects=self,
+                )
+            if tx.generator_reconstruction_return_value is not None:
+                VariableTracker.visit(
+                    visit,
+                    tx.generator_reconstruction_return_value,
+                    side_effects=self,
+                )
+            tx = tx.parent
+        return found
+
+    def _should_graph_break_for_generator_reconstruction_mutation(
+        self, item: VariableTracker
+    ) -> bool:
+        if self.is_reconstructing_generator_tensor_only() and item.is_tensor():
+            return True
+        if isinstance(item.mutation_type, ValueMutationNew):
+            return self._was_exposed_during_generator_reconstruction(item)
+        return True
 
     def _maybe_record_side_effect(self, item: VariableTracker) -> None:
         """Record the first externally-visible side effect on the current tracer."""
@@ -447,15 +502,10 @@ class SideEffects:
         # These are benign.
         if isinstance(item, AutogradFunctionContextVariable):
             return True
-        if self.should_allow_externally_visible_side_effects_in_subtracer():
-            self._maybe_record_side_effect(item)
-            return True
-        if self.should_allow_side_effects_in_hop():
-            self._maybe_record_side_effect(item)
-            return True
-        if self.is_reconstructing_generator():
-            # This is missing the case where one mutates a tensor. See
-            # test_generator.py::test_reconstruct_generator_tensor_mutation
+        if (
+            self.is_reconstructing_generator()
+            and self._should_graph_break_for_generator_reconstruction_mutation(item)
+        ):
             unimplemented(
                 gb_type="Generator reconstruction with mutations",
                 context=f"mutating object: {item}",
@@ -467,6 +517,12 @@ class SideEffects:
                     *graph_break_hints.FUNDAMENTAL,
                 ],
             )
+        if self.should_allow_externally_visible_side_effects_in_subtracer():
+            self._maybe_record_side_effect(item)
+            return True
+        if self.should_allow_side_effects_in_hop():
+            self._maybe_record_side_effect(item)
+            return True
         if item.mutation_type is None:
             raise AssertionError(
                 f"mutation_type is None for {item} in check_allowed_side_effect"
@@ -509,6 +565,15 @@ class SideEffects:
             raise AssertionError(
                 f"Expected attribute mutation for {item} in store_attr"
             )
+        # Replay pushes a non-literal name (setattr keeps a str subclass as the
+        # __dict__ key) from the VT tracking it.
+        if (
+            not variables.ConstantVariable.is_literal(name)
+            and id(name) not in self.id_to_variable
+        ):
+            from .variables.dicts import unimplemented_non_literal_dict_key
+
+            unimplemented_non_literal_dict_key(name)
         # For constant attribute mutations on outer-scope objects, defer
         # the side-effect check and validate after tracing that the
         # mutation was nullified (value restored to original).
@@ -625,6 +690,14 @@ class SideEffects:
                 f"Expected VariableTracker, got {type(value)} in store_cell"
             )
         self.store_attr(cellvar, "cell_contents", value)
+
+    def is_deleted_cell(self, cellvar: VariableTracker) -> bool:
+        # DELETE_DEREF emptied the cell during this trace. A cell that was
+        # already empty is not reported: nothing guards it staying empty.
+        if not self.has_pending_mutation_of_attr(cellvar, "cell_contents"):
+            return False
+        contents = self.store_attr_mutations[cellvar]["cell_contents"]
+        return isinstance(contents, variables.DeletedVariable)
 
     def load_cell(self, cellvar: VariableTracker) -> VariableTracker:
         if not isinstance(cellvar, variables.CellVariable):
@@ -995,6 +1068,14 @@ class SideEffects:
             ):
                 self.track_object_existing(other_item, other_variable)
 
+    def attr_name_vt(self, name: str) -> VariableTracker:
+        """The VT replay pushes for an attribute name: the literal, or for a
+        str subclass name (which setattr keeps as the __dict__ key) the VT
+        tracking it, which store_attr checked exists."""
+        if variables.ConstantVariable.is_literal(name):
+            return variables.ConstantVariable.create(name)
+        return self.id_to_variable[id(name)]
+
     def prune_dead_object_new(self, tx: "InstructionTranslatorBase") -> None:
         # Avoid VT cycles from e.g., recursive function.
         visited: set[VariableTracker] = set()
@@ -1011,10 +1092,12 @@ class SideEffects:
             # to be another one. The new value is in store_attr_mutations.
             # Also recurse through the new value to detect alive AttributeMutationNew.
             if var in self.store_attr_mutations:
-                VariableTracker.visit(
-                    visit,  # noqa: F821
-                    self.store_attr_mutations[var],
-                )
+                attrs = self.store_attr_mutations[var]
+                VariableTracker.visit(visit, attrs)  # noqa: F821
+                # Keep the VT of a non-literal name alive for replay.
+                for name in attrs:
+                    if not variables.ConstantVariable.is_literal(name):
+                        visit(self.id_to_variable[id(name)])  # noqa: F821
 
         def is_live(var: VariableTracker) -> bool:
             if isinstance(var.mutation_type, AttributeMutationNew):
@@ -1277,7 +1360,7 @@ class SideEffects:
                         cg.load_import_from("builtins", "object")
                         cg.load_method("__setattr__")
                         cg(var.source)
-                        cg(variables.ConstantVariable.create(name))
+                        cg(self.attr_name_vt(name))
                         cg(value)
                         cg.extend_output(
                             [*create_call_method(3), create_instruction("POP_TOP")]
@@ -1852,6 +1935,7 @@ def _codegen_attribute_mutation(ctx: SideEffectReplayContext) -> None:
     side_effect_occurred = False
     for name, value in reversed(side_effects.store_attr_mutations.get(var, {}).items()):
         mutation_kind = side_effects.get_attr_mutation_kind(var, name)
+        name_vt = side_effects.attr_name_vt(name)
         if isinstance(var, variables.NewGlobalVariable):
             if not isinstance(var.source, GlobalSource):  # type: ignore[attr-defined]
                 raise AssertionError(
@@ -1904,7 +1988,7 @@ def _codegen_attribute_mutation(ctx: SideEffectReplayContext) -> None:
                         )
                     )
                     cg(var.source)  # type: ignore[attr-defined]
-                    cg(variables.ConstantVariable.create(name))
+                    cg(name_vt)
                     ctx.suffixes.append(
                         [
                             *create_call_function(2, False),
@@ -1922,7 +2006,7 @@ def _codegen_attribute_mutation(ctx: SideEffectReplayContext) -> None:
                 cg.load_import_from("builtins", "type")
                 cg.load_method("__delattr__")
                 cg(var)
-                cg(variables.ConstantVariable.create(name))
+                cg(name_vt)
                 ctx.suffixes.append(
                     [*create_call_method(2), create_instruction("POP_TOP")]
                 )
@@ -1950,7 +2034,7 @@ def _codegen_attribute_mutation(ctx: SideEffectReplayContext) -> None:
                 )
             )
             cg(var.source)  # type: ignore[attr-defined]
-            cg(variables.ConstantVariable.create(name))
+            cg(name_vt)
             cg(value)
             ctx.suffixes.append(
                 [
@@ -1968,7 +2052,7 @@ def _codegen_attribute_mutation(ctx: SideEffectReplayContext) -> None:
             cg.load_import_from("builtins", "object")
             cg.load_method("__setattr__")
             cg(var.source)  # type: ignore[attr-defined]
-            cg(variables.ConstantVariable.create(name))
+            cg(name_vt)
             cg(value)
             ctx.suffixes.append([*create_call_method(3), create_instruction("POP_TOP")])
             side_effect_occurred = True
@@ -1979,7 +2063,7 @@ def _codegen_attribute_mutation(ctx: SideEffectReplayContext) -> None:
             cg.load_import_from("builtins", "type")
             cg.load_method("__setattr__")
             cg(var)
-            cg(variables.ConstantVariable.create(name))
+            cg(name_vt)
             cg(value)
             ctx.suffixes.append([*create_call_method(3), create_instruction("POP_TOP")])
             side_effect_occurred = True
@@ -2105,10 +2189,13 @@ def allow_externally_visible_side_effects_in_subtracer(
 @contextlib.contextmanager
 def disallow_side_effects_in_generator(
     tx: "InstructionTranslatorBase",
+    *,
+    mode: GeneratorReconstructionMode = GeneratorReconstructionMode.STRICT,
 ) -> Generator[None, None, None]:
-    orig_val = tx.output.current_tracer.is_reconstructing_generator
+    output = tx.output
+    orig_mode = output.generator_reconstruction_mode
     try:
-        tx.output.current_tracer.is_reconstructing_generator = True
+        output.generator_reconstruction_mode = mode
         yield
     finally:
-        tx.output.current_tracer.is_reconstructing_generator = orig_val
+        output.generator_reconstruction_mode = orig_mode

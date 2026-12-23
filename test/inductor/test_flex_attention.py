@@ -7,6 +7,7 @@ import json
 import math
 import os
 import random
+import re
 import string
 import tempfile
 import types
@@ -4214,6 +4215,32 @@ def forward(self, arg0_1, arg1_1, arg2_1, arg3_1, arg4_1):
 
     @supported_platform
     @skip_on_cpu
+    @expected_not_implemented_on_mps  # no sym_min/sym_max/rshift in Metal codegen
+    def test_mask_mod_handles_symint_magic_methods(self, device):
+        def run(q, k, v):
+            ql, kl, frame = q.size(-2), k.size(-2), 32
+
+            def mask_mod(b, h, q_idx, kv_idx):
+                limit = torch.sym_min(ql, kl) // frame * frame
+                lo = torch.sym_max(ql - kl, 0) >> 1
+                return (q_idx < limit) & (kv_idx >= lo)
+
+            block_mask = create_block_mask(
+                mask_mod, B=q.size(0), H=q.size(1), Q_LEN=ql, KV_LEN=kl, device=device
+            )
+            return flex_attention(q, k, v, block_mask=block_mask)
+
+        compiled_run = torch.compile(run, fullgraph=True, dynamic=True)
+        for ql, kl in ((192, 128), (160, 96)):
+            q = torch.randn(1, 2, ql, 32, device=device, dtype=torch.float16)
+            k = torch.randn(1, 2, kl, 32, device=device, dtype=torch.float16)
+            v = torch.randn(1, 2, kl, 32, device=device, dtype=torch.float16)
+            torch.testing.assert_close(
+                run(q, k, v), compiled_run(q, k, v), atol=1e-3, rtol=1e-3
+            )
+
+    @supported_platform
+    @skip_on_cpu
     def test_mask_mod_handles_derived_symint_closure(self, device):
         dtype = torch.float16
 
@@ -8150,6 +8177,28 @@ class GraphModule(torch.nn.Module):
             compiled_out = torch.compile(model)(x)
 
         torch.testing.assert_close(compiled_out, eager_out, rtol=1e-4, atol=1e-4)
+
+    @supported_platform
+    @skip_on_cuda
+    @skip_on_xpu
+    @skip_on_mps
+    def test_cpu_score_mod_captured_sizevar(self, device):
+        q = torch.randn(1, 1, 1, 16, device=device)
+        k = torch.randn(1, 1, 64, 16, device=device)
+        v = torch.randn(1, 1, 64, 16, device=device)
+        bias = torch.randn(7, device=device)
+        torch._dynamo.mark_dynamic(bias, 0)
+
+        def f(q, k, v, bias):
+            def score_mod(score, b, h, q_idx, kv_idx):
+                return score + bias[kv_idx % bias.shape[0]]
+
+            return flex_attention(q, k, v, score_mod=score_mod)
+
+        out, code = run_and_get_code(torch.compile(f), q, k, v, bias)
+        self.assertEqual(out, f(q, k, v, bias))
+        FileCheck().check("cur_kvSplitSize").run(code[0])
+        self.assertIsNone(re.search(r"cur_(q|kv)SplitSize\w", code[0]))
 
     @supported_platform
     @skip_on_cuda
