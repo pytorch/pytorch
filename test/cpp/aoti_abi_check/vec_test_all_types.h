@@ -1546,8 +1546,10 @@ TestingCase<T> createLGammaTestCase() {
   }
 #endif
   return builder
-      .addDomain(CheckWithinDomains<UVT>{{{(UVT)-100, (UVT)0}}, true, tolerance})
-      .addDomain(CheckWithinDomains<UVT>{{{(UVT)0, (UVT)1000}}, true, tolerance})
+      .addDomain(
+          CheckWithinDomains<UVT>{{{(UVT)-100, (UVT)0}}, true, tolerance})
+      .addDomain(
+          CheckWithinDomains<UVT>{{{(UVT)0, (UVT)1000}}, true, tolerance})
       .addDomain(
           CheckWithinDomains<UVT>{{{(UVT)1000, maxCorrect}}, true, tolerance})
       .setTestSeed(TestSeed());
