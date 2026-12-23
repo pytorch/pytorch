@@ -36,6 +36,7 @@ from torch.cuda._utils import (
 from torch.distributed._functional_collectives import (
     all_gather_single,
     all_gather_tensor,
+    reduce_scatter_single,
     reduce_scatter_tensor,
 )
 from torch.distributed._symmetric_memory import (
@@ -2709,6 +2710,158 @@ class FlyDSLAsyncTPTest(MultiProcContinuousTest):
         A, B = self._fly_rs_inputs("col")
         self._fly_check_rs(A, B, 0, self._fly_rs(A, B, 0))
 
+    @skip_if_lt_x_gpu(4)
+    @skip_if_no_flydsl
+    @mock.patch.dict(os.environ, {_FLY_ENV: "1"})
+    def test_fused_flydsl_rowwise(self) -> None:
+        self._check_flydsl_rowwise(use_compile=False)
+
+    @skip_if_lt_x_gpu(4)
+    @skip_if_no_flydsl
+    def test_fused_flydsl_rowwise_agreement(self) -> None:
+        self._init_flydsl()
+        group = dist.new_group()
+        device = torch.device("cuda", self.rank)
+        try:
+            with (
+                mock.patch.object(_fused_flydsl, "_available", return_value=self.rank != 0),
+                self.assertRaisesRegex(RuntimeError, "different states"),
+            ):
+                _fused_flydsl._scaled_capable(group, device)
+            with mock.patch.object(_fused_flydsl, "_available", return_value=False):
+                self.assertFalse(_fused_flydsl._scaled_capable(group, device))
+        finally:
+            dist.destroy_process_group(group)
+
+    @skip_if_lt_x_gpu(4)
+    @skip_if_no_flydsl
+    @mock.patch.dict(os.environ, {_FLY_ENV: "1"})
+    @torch._inductor.config.patch(_micro_pipeline_tp=True)
+    @fresh_cache()
+    def test_fused_flydsl_rowwise_compile(self) -> None:
+        self._check_flydsl_rowwise(use_compile=True)
+
+    def _check_flydsl_rowwise(self, *, use_compile: bool) -> None:
+        self._init_flydsl()
+        tp = self.world_size
+        group = dist.group.WORLD.group_name
+        m, k, n = 8192, 256, 12288 // tp
+        lm = m // tp
+        rows = torch.arange(m, device=device_type)
+        cols = torch.arange(n, device=device_type)
+        dtype = torch.float8_e4m3fn
+        a = ((rows + self.rank) % 3 - 1)[:, None].expand(m, k).contiguous().to(dtype)
+        b = (cols % 3 - 1)[:, None].expand(n, k).contiguous().to(dtype).t()
+        sa = ((rows // 128 % 4 + self.rank + 1).float() / 16)[:, None]
+        sb = ((cols // 128 % 3 + self.rank + 1).float() / 16)[None, :]
+
+        def run(sa, sb):
+            full, (up,) = torch.ops.symm_mem.fused_all_gather_scaled_matmul(
+                a[:lm],
+                [b],
+                sa[:lm],
+                [sb],
+                0,
+                group,
+                [None],
+                [None],
+                [torch.bfloat16],
+                [False],
+            )
+            down = torch.ops.symm_mem.fused_scaled_matmul_reduce_scatter(
+                a, b[:, :1024], sa, sb[:, :1024], "sum", 0, 0, group,
+                [m, 1024], out_dtype=torch.bfloat16,
+            )
+            return full, up, down
+
+        def check(result, sa, sb):
+            full, up, down = result
+            data = torch.empty_like(a, dtype=torch.uint8)
+            scales = torch.empty_like(sa)
+            dist.all_gather_into_tensor(data, a[:lm].view(torch.uint8))
+            dist.all_gather_into_tensor(scales, sa[:lm])
+            self.assertEqual(full.view(torch.uint8), data)
+            expected = torch._scaled_mm(
+                data.view(dtype), b, scales, sb, out_dtype=torch.bfloat16
+            )
+            self.assertEqual(up, expected, exact_stride=True)
+            partial = torch._scaled_mm(
+                a, b[:, :1024], sa, sb[:, :1024], out_dtype=torch.bfloat16
+            )
+            reduced = torch.empty_like(down)
+            dist.reduce_scatter_tensor(reduced, partial)
+            torch.testing.assert_close(down, reduced, rtol=0.02, atol=0)
+
+        if use_compile:
+
+            def functional(sa, sb):
+                full = all_gather_single(a[:lm], 0, group)
+                scales = all_gather_single(sa[:lm], 0, group)
+                up = torch._scaled_mm(full, b, scales, sb, out_dtype=torch.bfloat16)
+                partial = torch._scaled_mm(
+                    a, b[:, :1024], sa, sb[:, :1024], out_dtype=torch.bfloat16
+                )
+                return full, up, reduce_scatter_single(partial, "sum", 0, group)
+
+            for fn, fly_ag in ((run, True), (functional, False)):
+                compiled = torch.compile(fn, fullgraph=True)
+                with (
+                    mock.patch.object(
+                        _fused_flydsl, "_ag_2d", wraps=_fused_flydsl._ag_2d
+                    ) as ag,
+                    mock.patch.object(
+                        _fused_flydsl, "_rs_2d", wraps=_fused_flydsl._rs_2d
+                    ) as rs,
+                    mock.patch.object(
+                        symm_mem,
+                        "_fused_all_gather_matmul_impl",
+                        wraps=symm_mem._fused_all_gather_matmul_impl,
+                    ) as stock_ag,
+                ):
+                    code = run_and_get_triton_code(compiled, sa, sb)
+                self.assertIn("fused_all_gather_scaled_matmul", code)
+                self.assertIn("fused_scaled_matmul_reduce_scatter", code)
+                # A separate scale gather gives the fused op replicated scales.
+                self.assertEqual(ag.call_count, int(fly_ag))
+                self.assertEqual(stock_ag.call_count, int(not fly_ag))
+                self.assertEqual(rs.call_count, 1)
+                check(compiled(sa * 2, sb * 2), sa * 2, sb * 2)
+            return
+
+        with (
+            mock.patch.object(
+                _fused_flydsl, "_ag_2d", wraps=_fused_flydsl._ag_2d
+            ) as ag,
+            mock.patch.object(
+                _fused_flydsl, "_rs_2d", wraps=_fused_flydsl._rs_2d
+            ) as rs,
+        ):
+            first = run(sa, sb)
+            self.assertEqual((ag.call_count, rs.call_count), (1, 1))
+        check(first, sa, sb)
+        check(run(sa * 2, sb * 2), sa * 2, sb * 2)
+        # Only one rank needs alignment copies. This must not change dispatch.
+        stream = torch.cuda.Stream()
+        stream.wait_stream(torch.cuda.current_stream())
+        with torch.cuda.stream(stream):
+            offset = int(self.rank == 0)
+            sa2 = torch.empty(m + offset, device=device_type)[offset:, None]
+            sb2 = torch.empty(n + offset, device=device_type)[None, offset:]
+            result = run(sa2.copy_(sa), sb2.copy_(sb))
+        torch.cuda.current_stream().wait_stream(stream)
+        check(result, sa, sb)
+        check(first, sa, sb)
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            captured = run(sa, sb)
+        for i in range(3):
+            sa.add_(0.125)
+            sb.mul_(0.5)
+            if i == 2:
+                a.copy_(a.float().neg_())
+            graph.replay()
+            check(captured, sa, sb)
+
     @skip_if_lt_x_gpu(2)
     @skip_if_no_flydsl
     @mock.patch.dict(os.environ, {_FLY_ENV: "1"})
@@ -2864,7 +3017,7 @@ class FlyDSLAsyncTPTest(MultiProcContinuousTest):
                     ag, mm = self._fly_ag(A_shard, [B], 0, True)
                 self._fly_check_ag(A_shard, [B], 0, ag, mm, True)
                 self.assertEqual(picked, [tile])
-                # ("ag", K, N, TP, B column-major, rows per rank, group, device, tile)
+                # ("ag", K, N, TP, B column-major, rows per rank, group, device, tile, dtype)
                 key = (
                     "ag",
                     k,
@@ -2875,6 +3028,7 @@ class FlyDSLAsyncTPTest(MultiProcContinuousTest):
                     dist.group.WORLD.group_name,
                     A_shard.device.index,
                     tile,
+                    A_shard.dtype,
                 )
                 st = _fused_flydsl._states[key]
                 self.assertEqual(st.prm.block_m, int(tile.split("x")[0]), tile)
@@ -2934,6 +3088,89 @@ class FlyDSLAsyncTPTest(MultiProcContinuousTest):
 
 class FlyDSLAsyncTPPredicateTest(TestCase):
     """_fused_flydsl's predicates at every TP on meta tensors (no GPU, no FlyDSL), and its host-side helpers."""
+
+    def test_rowwise_predicate(self) -> None:
+        def meta(*shape, dtype=torch.float32):
+            return torch.empty(*shape, dtype=dtype, device="meta")
+
+        ok = _fused_flydsl._scaled_meta
+        fp8 = torch.float8_e4m3fn
+        for tp in (4, 8):
+            for ag, widths in ((True, (12288, 32768, 90112)), (False, (8192,))):
+                for width in widths:
+                    m = 262144 // tp if ag else 262144
+                    n = width // tp if ag else width
+                    k = 8192 if ag else 40960 // tp
+                    a, b = meta(m, k, dtype=fp8), meta(n, k, dtype=fp8).t()
+                    sa, sb = meta(m, 1), meta(1, n)
+                    self.assertTrue(ok(a, b, sa, sb, tp, ag=ag))
+                    for args in (
+                        (a, b, sa, sb, 2),
+                        (a, b.contiguous(), sa, sb, tp),
+                        (a, b, meta(m * tp, 1), sb, tp),
+                        (a, b, sa, sb[:, :-1], tp),
+                        (a, b, sa.half(), sb, tp),
+                        (a, b, meta(1), meta(1), tp),
+                        (a.bfloat16(), b, sa, sb, tp),
+                    ):
+                        self.assertFalse(ok(*args, ag=ag))
+
+    def test_rowwise_fallback(self) -> None:
+        t = torch.empty(2, 2)
+        ag = dict(
+            gather_dim=0,
+            group_name="g",
+            biases=[None],
+            result_scales=[None],
+            out_dtypes=[torch.bfloat16],
+            use_fast_accum=[False],
+        )
+        rs = dict(
+            reduce_op="sum",
+            orig_scatter_dim=0,
+            scatter_dim_after_maybe_reshape=0,
+            group_name="g",
+            output_shape=[2, 2],
+            out_dtype=torch.bfloat16,
+        )
+        with (
+            mock.patch.object(symm_mem, "_flydsl_async_tp_enabled", return_value=True),
+            mock.patch.object(_fused_flydsl, "scaled_supported") as gate,
+            mock.patch.object(
+                symm_mem, "_fused_all_gather_matmul_impl", return_value=(t, [t])
+            ) as stock_ag,
+            mock.patch.object(
+                symm_mem, "_fused_scaled_matmul_reduce_scatter_impl", return_value=t
+            ) as stock_rs,
+        ):
+            for change in (
+                dict(gather_dim=1),
+                dict(biases=[t]),
+                dict(result_scales=[t]),
+                dict(out_dtypes=[None]),
+                dict(use_fast_accum=[True]),
+            ):
+                symm_mem._fused_all_gather_scaled_matmul(
+                    t, [t], t, [t], **(ag | change)
+                )
+            with self.assertRaisesRegex(ValueError, "biases"):
+                symm_mem._fused_all_gather_scaled_matmul(t, [t, t], t, [t, t], **ag)
+            for change in (
+                dict(reduce_op="avg"),
+                dict(orig_scatter_dim=1),
+                dict(bias=t),
+                dict(result_scale=t),
+                dict(out_dtype=None),
+                dict(output_shape=[1, 2, 2]),
+                dict(scatter_dim_after_maybe_reshape=1),
+                dict(use_fast_accum=True),
+            ):
+                symm_mem._fused_scaled_matmul_reduce_scatter(
+                    t, t, t, t, **(rs | change)
+                )
+            gate.assert_not_called()
+            self.assertEqual(stock_ag.call_count, 5)
+            self.assertEqual(stock_rs.call_count, 8)
 
     def test_fused_flydsl_off_without_env(self) -> None:
         """Off without TORCH_SYMM_MEM_ENABLE_FLYDSL_ASYNC_TP or with TORCH_DISABLE_NATIVE_JIT=1, the predicates aside."""

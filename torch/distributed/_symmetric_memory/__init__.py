@@ -1519,6 +1519,30 @@ def _fused_all_gather_scaled_matmul(
         )
 
     with torch.profiler.record_function("fused_all_gather_scaled_matmul"):
+        if (
+            _flydsl_async_tp_enabled()
+            and gather_dim == 0
+            and len(Bs) == len(B_scales) == 1
+            and biases[0] is None
+            and result_scales[0] is None
+            and out_dtypes[0] == torch.bfloat16
+            and not use_fast_accum[0]
+        ):
+            from torch.distributed._symmetric_memory import _fused_flydsl as fly
+
+            if fly.scaled_supported(
+                A_shard, Bs[0], A_scale, B_scales[0], group_name, ag=True
+            ):
+                gathered, out = fly._ag_2d(
+                    fly._aligned(A_shard),
+                    fly._aligned(Bs[0]),
+                    A_shard.size(1),
+                    Bs[0].size(1),
+                    True,
+                    c10d._resolve_process_group(group_name),
+                    (fly._aligned(A_scale), fly._aligned(B_scales[0])),
+                )
+                return gathered, [out]
         A, res = _fused_all_gather_matmul_impl(
             _scaled_mm_v2_out,
             A_shard,
@@ -1766,6 +1790,29 @@ def _fused_scaled_matmul_reduce_scatter(
             use_fast_accum,
         )
     with torch.profiler.record_function("fused_scaled_matmul_reduce_scatter"):
+        if (
+            _flydsl_async_tp_enabled()
+            and reduce_op == "sum"
+            and orig_scatter_dim == scatter_dim_after_maybe_reshape == 0
+            and bias is None
+            and result_scale is None
+            and out_dtype == torch.bfloat16
+            and not use_fast_accum
+            and A.dim() == B.dim() == 2
+            and output_shape == [A.size(0), B.size(1)]
+        ):
+            from torch.distributed._symmetric_memory import _fused_flydsl as fly
+
+            if fly.scaled_supported(A, B, A_scale, B_scale, group_name, ag=False):
+                return fly._rs_2d(
+                    fly._aligned(A),
+                    fly._aligned(B),
+                    A.size(1),
+                    B.size(1),
+                    True,
+                    c10d._resolve_process_group(group_name),
+                    (fly._aligned(A_scale), fly._aligned(B_scale)),
+                )
         return _fused_scaled_matmul_reduce_scatter_impl(
             mm_out_op=_scaled_mm_v2_out,
             A=A,
