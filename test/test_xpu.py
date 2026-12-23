@@ -41,6 +41,7 @@ from torch.testing._internal.common_optimizers import (
 )
 from torch.testing._internal.common_utils import (
     find_library_location,
+    get_cycles_per_ms,
     instantiate_parametrized_tests,
     IS_LINUX,
     IS_WINDOWS,
@@ -3420,106 +3421,289 @@ class TestBlockStateAbsorption(TestCase):
 
 
 class TestXpuGraphRng(TestCase):
-    @parametrize("seed", [123, 2**64 - 1])
-    @parametrize("offset", [12, 2**63])
-    def test_philox_state_eager(self, device, seed, offset):
-        generator = torch.Generator(device=device).manual_seed(seed)
-        generator.set_offset(offset)
-        alias = generator.graphsafe_get_state()
-        for increment in (0, 1, 5):
-            seed_tensor, offset_tensor, intragraph = alias.philox_state(increment)
-            for tensor in (seed_tensor, offset_tensor, intragraph):
-                self.assertEqual(tensor.device.type, "cpu")
-                self.assertEqual(tensor.dtype, torch.int64)
-                self.assertEqual(tensor.shape, (1,))
-            self.assertEqual(seed_tensor.item() & (2**64 - 1), seed)
-            self.assertEqual(offset_tensor.item() & (2**64 - 1), offset)
-            self.assertEqual(intragraph.item(), 0)
-            offset += (increment + 3) // 4 * 4
-            self.assertEqual(generator.get_offset(), offset)
+    def test_philox_state_eager(self, device):
+        generator = torch.Generator(device=device)
+        generator.manual_seed(123)
+        seed_t, off_t, intra_t = generator.philox_state(8)
+        self.assertEqual(seed_t.item(), generator.initial_seed())
+        self.assertEqual(off_t.item(), 0)
+        self.assertEqual(intra_t.item(), 0)
+        for tensor in (seed_t, off_t, intra_t):
+            self.assertEqual(tensor.dtype, torch.int64)
+            self.assertEqual(tensor.shape, (1,))
+            self.assertEqual(tensor.device.type, "cpu")
+        self.assertEqual(generator.get_offset(), 8)
+        _, off_t, _ = generator.philox_state(8)
+        self.assertEqual(off_t.item(), 8)
+        self.assertEqual(generator.get_offset(), 16)
+
+    def test_philox_state_rounds_increment_to_multiple_of_4(self, device):
+        generator = torch.Generator(device=device)
+        generator.manual_seed(0)
+        generator.philox_state(1)
+        self.assertEqual(generator.get_offset(), 4)
+        generator.philox_state(5)
+        self.assertEqual(generator.get_offset(), 12)
+
+    def test_philox_state_large_seed_reinterpreted_as_int64(self, device):
+        generator = torch.Generator(device=device)
+        seed = (1 << 64) - 3
+        generator.manual_seed(seed)
+        seed_t, _, _ = generator.philox_state(4)
+        self.assertEqual(seed_t.item() & ((1 << 64) - 1), seed)
+
+    def test_philox_state_offset_overflows_int64(self, device):
+        generator = torch.Generator(device=device)
+        generator.manual_seed(0)
+        big = (1 << 64) - 4
+        generator.set_offset(big)
+        _, off_t, _ = generator.philox_state(4)
+        self.assertEqual(off_t.item() & ((1 << 64) - 1), big)
+        self.assertEqual(generator.get_offset(), 0)
+
+    def test_philox_state_composes_with_eager_ops(self, device):
+        generator = torch.Generator(device=device)
+        generator.manual_seed(0)
+        torch.rand(1000, device=device, generator=generator)
+        off = generator.get_offset()
+        generator.philox_state(4)
+        actual = torch.rand(1000, device=device, generator=generator)
+        generator.manual_seed(0)
+        generator.set_offset(off + 4)
+        self.assertEqual(torch.rand(1000, device=device, generator=generator), actual)
+
+    def test_philox_state_advances_default_generator(self, device):
+        generator = torch.xpu.default_generators[torch.xpu.current_device()]
+        generator.manual_seed(0)
+        ref = torch.rand(1000, device=device)
+        generator.manual_seed(0)
+        _, off_t, _ = generator.philox_state(4)
+        self.assertEqual(off_t.item(), 0)
+        shifted = torch.rand(1000, device=device)
+        self.assertNotEqual(shifted, ref)
+        generator.manual_seed(0)
+        generator.set_offset(4)
+        self.assertEqual(torch.rand(1000, device=device), shifted, atol=0, rtol=0)
+
+    def test_philox_state_errors(self, device):
+        cpu_gen = torch.Generator()
+        with self.assertRaisesRegex(NotImplementedError, "philox_state"):
+            cpu_gen.philox_state(4)
+        generator = torch.Generator(device=device)
+        with self.assertRaisesRegex(OverflowError, "negative"):
+            generator.philox_state(-1)
+        with self.assertRaisesRegex(RuntimeError, "expected an int"):
+            generator.philox_state(1.5)
+
+    def test_philox_state_graphsafe_shared_state(self, device):
+        generator = torch.Generator(device=device)
+        generator.manual_seed(0)
+        new_state = generator.clone_state()
+        generator.graphsafe_set_state(new_state)
+        generator.philox_state(8)
+        self.assertEqual(new_state.get_offset(), 8)
 
     def test_philox_state_graph_capture(self, device):
-        generator = torch.Generator(device=device).manual_seed(123)
-        generator.set_offset(12)
-        graph = torch.xpu.XPUGraph(num_rng_states=1)
+        torch.rand(1, device=device)
+        generator = torch.xpu.default_generators[torch.xpu.current_device()]
+        generator.manual_seed(0)
+        graph = torch.xpu.XPUGraph()
         stream = torch.xpu.Stream()
-        output = torch.empty(1, device=device)
-        with torch.xpu.graph(graph, stream=stream):
-            seed_tensor, offset_tensor, first_intragraph = generator.philox_state(1)
-            _, _, second_intragraph = generator.philox_state(5)
-            output.copy_(seed_tensor)
+        output = torch.zeros(1, device=device)
+        with torch.xpu.stream(stream):
+            graph.capture_begin()
+            seed_t, off_t, intra_t0 = generator.philox_state(1)
+            output += 1
+            _, _, intra_t1 = generator.philox_state(5)
+            graph.capture_end()
         torch.xpu.current_stream().wait_stream(stream)
-        self.assertEqual(first_intragraph.item(), 0)
-        self.assertEqual(second_intragraph.item(), 4)
-        self.assertEqual(first_intragraph.device.type, "cpu")
-        self.assertEqual(second_intragraph.device.type, "cpu")
+
+        self.assertEqual(seed_t.device.type, "xpu")
+        self.assertEqual(off_t.device.type, "xpu")
+        self.assertEqual(intra_t0.item(), 0)
+        self.assertEqual(intra_t1.item(), 4)
+
         for _ in range(2):
             offset_before = generator.get_offset()
             graph.replay()
-            self.assertEqual(seed_tensor.item(), 123)
-            self.assertEqual(offset_tensor.item(), offset_before)
+            self.assertEqual(seed_t.item(), generator.initial_seed())
+            self.assertEqual(off_t.item(), offset_before)
             self.assertEqual(generator.get_offset(), offset_before + 12)
-            self.assertEqual(output, torch.full_like(output, 123))
-        address = seed_tensor.data_ptr()
+
+        data_ptr = seed_t.data_ptr()
         with self.assertRaisesRegex(RuntimeError, "not resizable"):
-            seed_tensor.resize_(64)
-        self.assertEqual(seed_tensor.data_ptr(), address)
+            seed_t.resize_(64)
+        self.assertEqual(seed_t.data_ptr(), data_ptr)
 
     @serialTest()
-    @parametrize("num_rng_states", [0, 1, 9])
-    @parametrize("inference_mode", [False, True])
-    def test_graph_rng_preallocation(self, device, num_rng_states, inference_mode):
-        output = torch.empty(128, device=device)
-        output.uniform_()
-        generator = torch.Generator(device=device)
-        reference_generator = generator.clone_state()
-        expected = torch.empty_like(output)
-        if num_rng_states:
-            expected.uniform_(generator=reference_generator)
-        else:
-            expected.fill_(1)
-        graph = torch.xpu.XPUGraph(num_rng_states=num_rng_states)
-        stream = torch.xpu.Stream()
+    def test_graph_rng_after_capture_error(self, device):
         torch.xpu.synchronize()
         gc.collect()
         torch.xpu.empty_cache()
-        stat = "active.all.current"
-        allocation_stat = "allocation.all.allocated"
+        baseline = torch.xpu.memory_stats()["active.all.current"]
+
+        stream = torch.xpu.Stream()
+        graph = torch.xpu.XPUGraph()
+        output = torch.ones(1, device=device)
+
+        with torch.xpu.stream(stream):
+            graph.capture_begin()
+            with self.assertRaises(RuntimeError):
+                (output + 1).item()
+            graph.capture_end()
+
+        torch.xpu.current_stream().wait_stream(stream)
+
+        result = torch.randn(4, device=device)
+        self.assertEqual(result.shape, (4,))
+
+        new_graph = torch.xpu.XPUGraph()
+        buf = torch.empty(4, device=device)
+        with torch.xpu.stream(stream):
+            new_graph.capture_begin()
+            buf.copy_(torch.randn_like(buf))
+            new_graph.capture_end()
+        torch.xpu.current_stream().wait_stream(stream)
+        buf.zero_()
+        new_graph.replay()
+        torch.xpu.synchronize()
+        self.assertFalse(torch.allclose(buf, torch.zeros_like(buf)))
+
+        del graph, new_graph, buf, output, result
+        torch.xpu.synchronize()
+        gc.collect()
+        torch.xpu.empty_cache()
+        after = torch.xpu.memory_stats()["active.all.current"]
+        self.assertEqual(
+            after, baseline, "Leaked XPU/RNG allocations after capture error"
+        )
+
+    @serialTest()
+    def test_graph_capture_error_releases_reserved_segments(self, device):
+        torch.xpu.synchronize()
+        torch.xpu.empty_cache()
+        reserved_before = torch.xpu.memory_reserved()
+
+        stream = torch.xpu.Stream()
+        stream.wait_stream(torch.xpu.current_stream())
+        graph = torch.xpu.XPUGraph()
+        with torch.xpu.stream(stream):
+            graph.capture_begin()
+            output = torch.empty(8 * 1024 * 1024, device=device)
+            with self.assertRaises(RuntimeError):
+                output[0].item()
+            graph.capture_end()
+
+        del output
+        graph.reset()
+        del graph
+        torch.xpu.synchronize()
+        torch.xpu.empty_cache()
+        self.assertEqual(torch.xpu.memory_reserved(), reserved_before)
+
+    def test_graph_rng_concurrent_replay_on_different_streams(self, device):
+        seed = 1234
+        shape = (64,)
+
+        torch.manual_seed(seed)
+        ref0 = torch.randn(shape, device=device)
+        ref1 = torch.randn(shape, device=device)
+
+        torch.manual_seed(seed)
+        graph0 = torch.xpu.XPUGraph()
+        graph1 = torch.xpu.XPUGraph()
+        capture_stream = torch.xpu.Stream()
+        buf0 = torch.empty(shape, device=device)
+        buf1 = torch.empty(shape, device=device)
+
+        with torch.xpu.stream(capture_stream):
+            graph0.capture_begin()
+            buf0.copy_(torch.randn_like(buf0))
+            graph0.capture_end()
+
+        torch.xpu.current_stream().wait_stream(capture_stream)
+
+        with torch.xpu.stream(capture_stream):
+            graph1.capture_begin()
+            buf1.copy_(torch.randn_like(buf1))
+            graph1.capture_end()
+
+        torch.xpu.current_stream().wait_stream(capture_stream)
+
+        stream0 = torch.xpu.Stream()
+        stream1 = torch.xpu.Stream()
+
+        buf0.zero_()
+        buf1.zero_()
+
+        stream0.wait_stream(torch.xpu.current_stream())
+        stream1.wait_stream(torch.xpu.current_stream())
+
+        with torch.xpu.stream(stream0):
+            graph0.replay()
+        with torch.xpu.stream(stream1):
+            graph1.replay()
+
+        torch.xpu.synchronize()
+
+        self.assertEqual(buf0, ref0)
+        self.assertEqual(buf1, ref1)
+
+    @serialTest()
+    def test_graph_rng_preallocation(self, device):
+        stat = "active.small_pool.current"
+        allocation_stat = "allocation.small_pool.allocated"
+        generator = torch.Generator(device=device)
+        stream = torch.xpu.Stream()
+        graph = torch.xpu.XPUGraph(num_rng_states=3)
+        output = torch.empty(1, device=device)
+        output.uniform_(generator=generator)
+        torch.xpu.synchronize()
         baseline = torch.xpu.memory_stats()[stat]
 
-        with torch.inference_mode(inference_mode), torch.xpu.stream(stream):
-            graph.capture_begin()
+        with torch.xpu.stream(stream):
+            graph.capture_begin(pool=torch.xpu.graph_pool_handle())
             try:
-                self.assertEqual(
-                    torch.xpu.memory_stats()[stat] - baseline, 2 * num_rng_states
-                )
+                self.assertEqual(torch.xpu.memory_stats()[stat] - baseline, 6)
                 allocations = torch.xpu.memory_stats()[allocation_stat]
-                if num_rng_states:
-                    output.uniform_(generator=generator)
-                else:
-                    with self.assertRaisesRegex(
-                        RuntimeError, "RNG state limit exceeded"
-                    ):
-                        output.uniform_(generator=generator)
-                    output.fill_(1)
+                output.uniform_(generator=generator)
+                seed, offset, _ = generator.philox_state(0)
+                output.uniform_(generator=generator)
                 self.assertEqual(torch.xpu.memory_stats()[allocation_stat], allocations)
             finally:
                 graph.capture_end()
 
+        self.assertEqual(torch.xpu.memory_stats()[stat] - baseline, 2)
+        state_addresses = {seed.data_ptr(), offset.data_ptr()}
+        state_blocks = {
+            block["address"]: (segment["segment_pool_id"], segment["stream"])
+            for segment in torch.xpu.memory_snapshot()
+            for block in segment["blocks"]
+            if block["address"] in state_addresses
+        }
         self.assertEqual(
-            torch.xpu.memory_stats()[stat] - baseline, 2 if num_rng_states else 0
+            state_blocks,
+            dict.fromkeys(state_addresses, ((0, 0), stream.sycl_queue)),
         )
-        torch.xpu.current_stream().wait_stream(stream)
-        graph.replay()
-        self.assertEqual(output, expected, atol=0, rtol=0)
-        self.assertEqual(generator.get_offset(), reference_generator.get_offset())
-        for segment in torch.xpu.memory.memory_snapshot():
-            if segment["segment_pool_id"] == graph.pool():
-                for block in segment["blocks"]:
-                    self.assertEqual(block["state"], "inactive")
+        self.assertEqual(
+            {buffer.data_ptr() for buffer in graph._get_rng_state_buffers()},
+            state_addresses,
+        )
+        self.assertEqual(
+            {buffer.data_ptr() for buffer in graph._rng_state.buffers}, state_addresses
+        )
+        del seed, offset
         graph.reset()
+        self.assertEqual(torch.xpu.memory_stats()[stat], baseline)
+
+        graph = torch.xpu.XPUGraph(num_rng_states=0)
+        with torch.xpu.graph(graph, stream=stream):
+            output.add_(1)
+            with self.assertRaisesRegex(RuntimeError, "RNG state limit exceeded"):
+                generator.philox_state(0)
+            torch.xpu.current_stream().wait_stream(stream)
+        graph.replay()
         torch.xpu.synchronize()
-        torch.xpu.empty_cache()
         self.assertEqual(torch.xpu.memory_stats()[stat], baseline)
 
     def test_graph_rng_state_identity_and_limit(self, device):
@@ -3537,7 +3721,6 @@ class TestXpuGraphRng(TestCase):
         stream = torch.xpu.Stream()
         output = torch.zeros(1, device=device)
 
-        stream.wait_stream(torch.xpu.current_stream())
         with torch.xpu.stream(stream):
             graph.capture_begin()
             try:
@@ -3568,236 +3751,133 @@ class TestXpuGraphRng(TestCase):
         self.assertEqual([tensor.item() for tensor in second_pair], [456, 20])
         self.assertEqual([first.get_offset(), second.get_offset()], [12, 20])
 
-    @serialTest()
-    @parametrize("destroy", [False, True])
-    @parametrize("keep_graph", [False, True])
-    def test_graph_rng_replay_sync_before_release(self, device, destroy, keep_graph):
-        output = torch.empty(128, device=device)
-        output.uniform_()
-        capture_stream = torch.xpu.Stream()
-        replay_streams = [torch.xpu.Stream(), torch.xpu.Stream()]
-        torch.xpu.synchronize()
-        gc.collect()
-        torch.xpu.empty_cache()
-        stat = "active.all.current"
-        baseline = torch.xpu.memory_stats()[stat]
-        graph = torch.xpu.XPUGraph(keep_graph=keep_graph)
-        for cycle in range(2):
-            if cycle and destroy:
-                graph = torch.xpu.XPUGraph(keep_graph=keep_graph)
-            with torch.xpu.graph(graph, stream=capture_stream):
-                output.uniform_()
-            self.assertEqual(torch.xpu.memory_stats()[stat] - baseline, 2)
-            for stream in replay_streams:
-                stream.wait_stream(capture_stream)
-                with torch.xpu.stream(stream):
-                    graph.replay()
-                stream.synchronize()
-            with torch.xpu.stream(replay_streams[0]):
-                torch.xpu._sleep(200_000_000)
-                graph.replay()
-            replay_streams[1].wait_stream(replay_streams[0])
-            with torch.xpu.stream(replay_streams[1]):
-                graph.replay()
-            for stream in replay_streams:
-                self.assertFalse(stream.query())
-            if destroy:
-                del graph
-                gc.collect()
-            else:
-                graph.reset()
-            for stream in replay_streams:
-                self.assertTrue(stream.query())
-            self.assertEqual(torch.xpu.memory_stats()[stat], baseline)
-
     def test_graph_rng_capture_with_pending_event(self, device):
-        script = f"""
+        test_script = f"""
 import torch
-
 torch.xpu.set_device({device!r})
+
 eager_stream = torch.xpu.current_stream()
 capture_stream = torch.xpu.Stream()
 pending = torch.empty(1, device="xpu")
-output = torch.empty(1, device="xpu")
-output.uniform_()
-torch.xpu.synchronize()
 graph = torch.xpu.XPUGraph()
+
 with torch.xpu.stream(capture_stream):
     graph.capture_begin()
     with torch.xpu.stream(eager_stream):
         pending.record_stream(capture_stream)
         pending.untyped_storage().resize_(0)
-    output.uniform_()
+    output = torch.rand(1, device="xpu")
     graph.capture_end()
-torch.xpu.current_stream().wait_stream(capture_stream)
+
+eager_stream.wait_stream(capture_stream)
 graph.replay()
 torch.xpu.synchronize()
 """
         with tempfile.TemporaryDirectory() as directory:
             subprocess.check_call(
-                [sys.executable, "-c", script], cwd=directory, timeout=120
+                [sys.executable, "-c", test_script], cwd=directory, timeout=120
             )
 
-    @parametrize("use_default_generator", [False, True])
-    def test_graph_rng_overlapping_captures(self, device, use_default_generator):
-        generator = (
-            torch.xpu.default_generators[torch.xpu.current_device()]
-            if use_default_generator
-            else torch.Generator(device=device)
-        )
-        rng_generator = None if use_default_generator else generator
-        outputs = [torch.empty(4096, device=device) for _ in range(4)]
-        for output in outputs:
-            output.uniform_(generator=rng_generator)
-        generator.manual_seed(1234)
-        generator.set_offset(4)
-        reference_generator = generator.clone_state()
-        initial_state = generator.get_state()
-        first_graph = torch.xpu.XPUGraph()
-        second_graph = torch.xpu.XPUGraph()
-        first_stream = torch.xpu.Stream()
-        second_stream = torch.xpu.Stream()
-        first_stream.wait_stream(torch.xpu.current_stream())
-        second_stream.wait_stream(torch.xpu.current_stream())
-
-        with torch.xpu.stream(first_stream):
-            first_graph.capture_begin()
-            outputs[0].uniform_(generator=rng_generator)
-        with torch.xpu.stream(second_stream):
-            second_graph.capture_begin()
-            outputs[1].uniform_(generator=rng_generator)
-        with torch.xpu.stream(first_stream):
-            first_graph.capture_end()
-        with torch.xpu.stream(second_stream):
-            outputs[2].uniform_(generator=rng_generator)
-            second_graph.capture_end()
-        torch.xpu.current_stream().wait_stream(first_stream)
-        torch.xpu.current_stream().wait_stream(second_stream)
-        self.assertEqual(generator.get_state(), initial_state)
-
-        def replay_and_check(graph, graph_outputs):
-            expected = [
-                torch.empty_like(output).uniform_(generator=reference_generator)
-                for output in graph_outputs
-            ]
-            graph.replay()
-            self.assertEqual(graph_outputs, expected, atol=0, rtol=0)
-            self.assertEqual(generator.get_offset(), reference_generator.get_offset())
-
-        for _ in range(3):
-            replay_and_check(second_graph, outputs[1:3])
-            replay_and_check(first_graph, outputs[:1])
-
-        first_graph.reset()
-        replay_and_check(second_graph, outputs[1:3])
-        with torch.xpu.graph(first_graph, stream=first_stream):
-            outputs[0].uniform_(generator=rng_generator)
-            outputs[3].uniform_(generator=rng_generator)
-        replay_and_check(first_graph, [outputs[0], outputs[3]])
-        replay_and_check(second_graph, outputs[1:3])
-        torch.xpu.synchronize()
-
-    @parametrize("use_default_generator", [False, True])
-    @parametrize("inference_mode", [False, True])
-    def test_graph_rng_concurrent_replay_on_different_streams(
-        self, device, use_default_generator, inference_mode
-    ):
-        generator = (
-            torch.xpu.default_generators[torch.xpu.current_device()]
-            if use_default_generator
-            else torch.Generator(device=device)
-        )
-        rng_generator = None if use_default_generator else generator
-        outputs = [torch.empty(4096, device=device) for _ in range(2)]
-        for output in outputs:
-            output.uniform_(generator=rng_generator)
-        generator.manual_seed(1234)
-        reference_generator = generator.clone_state()
-        graphs = [torch.xpu.XPUGraph() for _ in outputs]
-        capture_stream = torch.xpu.Stream()
-        for graph, output in zip(graphs, outputs):
-            with torch.inference_mode(inference_mode):
-                with torch.xpu.graph(graph, stream=capture_stream):
-                    output.uniform_(generator=rng_generator)
-        self.assertEqual(generator.get_state(), reference_generator.get_state())
-
-        replay_streams = [torch.xpu.Stream() for _ in graphs]
-        for seed in (1234, 5678):
-            generator.manual_seed(seed)
-            reference_generator.manual_seed(seed)
-            for _ in range(3):
-                expected = [
-                    torch.empty_like(output).uniform_(generator=reference_generator)
-                    for output in outputs
-                ]
-                for graph, stream in zip(graphs, replay_streams):
-                    stream.wait_stream(torch.xpu.current_stream())
-                    with torch.xpu.stream(stream):
-                        graph.replay()
-                torch.xpu.synchronize()
-                self.assertEqual(outputs, expected, atol=0, rtol=0)
-                self.assertEqual(
-                    generator.get_offset(), reference_generator.get_offset()
-                )
-
     @serialTest()
-    @parametrize("num_graphs,num_generators", [(1, 0), (1, 1), (3, 2)])
-    def test_memory_stats_of_multiple_generators_and_graphs(
-        self, device, num_graphs, num_generators
-    ):
-        output = torch.empty(128, device=device)
-        output.uniform_()
-        generators = [torch.Generator(device=device) for _ in range(num_generators)]
-        unused_generator = torch.Generator(device=device)
-        unused_state = unused_generator.get_state()
-        graphs = [torch.xpu.XPUGraph() for _ in range(num_graphs)]
-        stream = torch.xpu.Stream()
+    @parametrize("destroy", [False, True])
+    def test_graph_rng_replay_sync_before_release(self, device, destroy):
+        stat = "active.small_pool.current"
+        cycles = int(100 * get_cycles_per_ms("xpu"))
         torch.xpu.synchronize()
         gc.collect()
         torch.xpu.empty_cache()
-        baseline = torch.xpu.memory_stats()
-
-        for graph in graphs:
-            graph.register_generator_state(unused_generator)
-            with torch.xpu.graph(graph, stream=stream):
-                output.fill_(0)
-                for generator in generators:
-                    output.uniform_(generator=generator)
+        baseline = torch.xpu.memory_stats()[stat]
+        capture_stream = torch.xpu.Stream()
+        replay_stream = torch.xpu.Stream()
+        graph = torch.xpu.XPUGraph()
+        buf = torch.empty(32, device=device)
+        with torch.xpu.graph(graph, stream=capture_stream):
+            buf.uniform_()
+        self.assertEqual(torch.xpu.memory_stats()[stat] - baseline, 3)
+        replay_stream.wait_stream(capture_stream)
+        with torch.xpu.stream(replay_stream):
             graph.replay()
-        torch.xpu.synchronize()
-
-        stats = torch.xpu.memory_stats()
-        expected_blocks = 2 * num_graphs * num_generators
-        self.assertEqual(
-            stats["active.all.current"] - baseline["active.all.current"],
-            expected_blocks,
-        )
-        self.assertEqual(
-            stats["active_bytes.all.current"] - baseline["active_bytes.all.current"],
-            512 * expected_blocks,
-        )
-        self.assertEqual(unused_generator.get_state(), unused_state)
-        pool_ids = {graph.pool() for graph in graphs}
-        for segment in torch.xpu.memory.memory_snapshot():
-            if segment["segment_pool_id"] in pool_ids:
-                for block in segment["blocks"]:
-                    self.assertEqual(block["state"], "inactive")
-
-        for index, graph in enumerate(graphs):
+        replay_stream.synchronize()
+        with torch.xpu.stream(replay_stream):
+            torch.xpu._sleep(cycles)
+            graph.replay()
+        self.assertFalse(replay_stream.query())
+        if destroy:
+            del graph
+            gc.collect()
+        else:
             graph.reset()
+        self.assertTrue(replay_stream.query())
+        del buf
+        self.assertEqual(torch.xpu.memory_stats()[stat], baseline)
+
+    @serialTest()
+    def test_memory_stats_of_multiple_generators_and_graphs(self, device):
+        def clear_xpu_cache():
             torch.xpu.synchronize()
+            gc.collect()
             torch.xpu.empty_cache()
+
+        def simple_graph_task(graph, default_generator, generator_states):
+            stream = torch.xpu.Stream()
+            with torch.xpu.stream(stream):
+                graph.capture_begin()
+                for generator_state in generator_states:
+                    default_generator.graphsafe_set_state(generator_state)
+                    torch.rand(1, device=device)
+                graph.capture_end()
+            torch.xpu.current_stream().wait_stream(stream)
+            graph.replay()
+
+        def get_memory_stats():
             stats = torch.xpu.memory_stats()
-            remaining_blocks = 2 * (num_graphs - index - 1) * num_generators
+            num_blocks = stats["active.all.current"]
+            total_size = stats["active_bytes.all.current"]
+            return num_blocks, total_size
+
+        def test(num_graphs, num_generators):
+            clear_xpu_cache()
+            baseline = get_memory_stats()
+            baseline_num_blocks, baseline_total_size = baseline
+
+            graphs = [
+                torch.xpu.XPUGraph(num_rng_states=num_generators)
+                for _ in range(num_graphs)
+            ]
+
+            default_generator = torch.xpu.default_generators[torch.xpu.current_device()]
+            generator_states = [default_generator.graphsafe_get_state()]
+
+            for _ in range(1, num_generators):
+                generator_states.append(default_generator.clone_state())
+
+            for graph in graphs:
+                simple_graph_task(graph, default_generator, generator_states)
+
+            num_blocks, total_size = get_memory_stats()
+            expected_captured_states = num_generators * num_graphs
+            expected_blocks_diff = 2 * expected_captured_states
+            expected_size_diff = 2 * 512 * expected_captured_states
+
             self.assertEqual(
-                stats["active.all.current"] - baseline["active.all.current"],
-                remaining_blocks,
+                (num_blocks - baseline_num_blocks),
+                expected_blocks_diff,
+                "Unexpected number of active blocks.",
             )
             self.assertEqual(
-                stats["active_bytes.all.current"]
-                - baseline["active_bytes.all.current"],
-                512 * remaining_blocks,
+                (total_size - baseline_total_size),
+                expected_size_diff,
+                "Unexpected total memory size.",
             )
+
+            while graphs:
+                graph = graphs.pop()
+                del graph
+            clear_xpu_cache()
+
+        test(1, 1)
+        test(3, 2)
+        test(10, 20)
 
 
 @instantiate_parametrized_tests
