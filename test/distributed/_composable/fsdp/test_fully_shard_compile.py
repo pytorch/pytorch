@@ -24,7 +24,11 @@ from torch.distributed.tensor.parallel import parallelize_module, RowwiseParalle
 from torch.testing._internal.common_device_type import instantiate_device_type_tests
 from torch.testing._internal.common_distributed import skip_if_lt_x_gpu
 from torch.testing._internal.common_fsdp import FSDPTestContinuous, MLP
-from torch.testing._internal.common_utils import HardwareClassification, run_tests, TestCase
+from torch.testing._internal.common_utils import (
+    HardwareClassification,
+    run_tests,
+    TestCase,
+)
 from torch.testing._internal.inductor_utils import HAS_GPU
 
 
@@ -47,12 +51,13 @@ class TestFullyShardCompileCompute(FSDPTestContinuous):
 
     @property
     def world_size(self) -> int:
-        return min(4, torch.get_device_module(self.device_type).device_count())
+        return min(4, torch.accelerator.device_count())
 
     @unittest.skipIf(not HAS_GPU, "Inductor+gpu needs triton and recent GPU arch")
     @skip_if_lt_x_gpu(2)
     def test_disable_compiling_hooks(self, device):
         """Verify that dynamo never traces into FSDP hooks in forward or backward."""
+        device_type = torch.device(device).type
         torch._dynamo.reset()
         trace_rules_check_count = 0
         HOOKS_FILE_NAME = "torch/distributed/fsdp/_fully_shard/_fsdp_state.py"
@@ -70,11 +75,11 @@ class TestFullyShardCompileCompute(FSDPTestContinuous):
         torch.distributed.barrier()
         torch._dynamo.trace_rules.check = patched_trace_rules_check
         try:
-            model = MLP(4).to(self.device_type)
+            model = MLP(4).to(device_type)
             fully_shard(model)
             # aot_eager exercises Dynamo + AOTAutograd tracing without Triton codegen
             model.compile(backend="aot_eager")
-            out = model(torch.randn((4, 4), device=self.device_type))
+            out = model(torch.randn((4, 4), device=device_type))
             out.sum().backward()
             torch.distributed.barrier()
         finally:
@@ -95,13 +100,14 @@ class TestFullyShardCompileCompute(FSDPTestContinuous):
         _root_post_backward_final_callback runs outside the compiled autograd
         scope as a queued engine callback.
         """
+        device_type = torch.device(device).type
         torch._dynamo.reset()
         counters.clear()
-        model = MLP(4).to(self.device_type)
+        model = MLP(4).to(device_type)
         ref_model = copy.deepcopy(model)
         fully_shard(model)
         fully_shard(ref_model)
-        inp = torch.randn((4, 4), device=self.device_type)
+        inp = torch.randn((4, 4), device=device_type)
 
         # Eager reference
         ref_out = ref_model(inp)
@@ -138,8 +144,9 @@ class TestFullyShardCompileCompute(FSDPTestContinuous):
         # param._local_tensor as a narrow view of an N-D padded tensor, while
         # grad._local_tensor is a view of a 1-D flat gradient buffer. Dynamo
         # must not reuse param's symbolic context for the grad.
+        device_type = torch.device(device).type
         torch._dynamo.reset()
-        mesh = init_device_mesh(self.device_type, (self.world_size,))
+        mesh = init_device_mesh(device_type, (self.world_size,))
         mp_policy = MixedPrecisionPolicy(
             param_dtype=torch.bfloat16, reduce_dtype=torch.float32
         )
@@ -147,13 +154,13 @@ class TestFullyShardCompileCompute(FSDPTestContinuous):
         with torch.device("meta"):
             model = nn.Conv2d(3, 47, 3, padding=1)
         fully_shard(model, mesh=mesh, mp_policy=mp_policy, reshard_after_forward=False)
-        model.to_empty(device=self.device_type)
+        model.to_empty(device=device_type)
         with torch.no_grad():
             for p in model.parameters():
                 p.uniform_(-0.01, 0.01)
 
         opt = torch.optim.Adam(model.parameters(), lr=1e-3)
-        x = torch.randn(4, 3, 8, 8, device=self.device_type, dtype=torch.bfloat16)
+        x = torch.randn(4, 3, 8, 8, device=device_type, dtype=torch.bfloat16)
 
         # Eager warmup
         model(x).sum().backward()
@@ -167,13 +174,14 @@ class TestFullyShardCompileCompute(FSDPTestContinuous):
     @unittest.skipIf(not HAS_GPU, "Inductor+gpu needs triton and recent GPU arch")
     @skip_if_lt_x_gpu(4)
     def test_tp_mixed_precision_dtensor_spec_dtype(self, device):
+        device_type = torch.device(device).type
         torch._dynamo.reset()
         if self.world_size % 2 != 0:
             self.skipTest(f"Expects even world size but got {self.world_size}")
 
         dim, tp_size = 16, 2
         mesh = init_device_mesh(
-            self.device_type,
+            device_type,
             (self.world_size // tp_size, tp_size),
             mesh_dim_names=("dp", "tp"),
         )
@@ -187,7 +195,7 @@ class TestFullyShardCompileCompute(FSDPTestContinuous):
         class RowwiseLinear(torch.nn.Module):
             def __init__(self, dim: int):
                 super().__init__()
-                self.proj = nn.Linear(dim, dim, bias=False, device=self.device_type)
+                self.proj = nn.Linear(dim, dim, bias=False, device=device_type)
 
             def forward(self, x):
                 return self.proj(x).clone()
@@ -215,7 +223,7 @@ class TestFullyShardCompileCompute(FSDPTestContinuous):
             x = torch.randn(
                 2,
                 dim // tp_size,
-                device=self.device_type,
+                device=device_type,
                 dtype=torch.bfloat16,
             )
             y = model(x)
@@ -230,17 +238,17 @@ class TestFullyShardCompileCompute(FSDPTestContinuous):
     @unittest.skipIf(not HAS_GPU, "Inductor+gpu needs triton and recent GPU arch")
     @skip_if_lt_x_gpu(2)
     def test_dynamo_recompiles_on_fsdp_layers(self, device):
-        m = Mod(self.device_type)
+        device_type = torch.device(device).type
+        m = Mod(device_type)
         for name, child in m.encoder.named_children():
             if isinstance(child, torch.nn.Linear):
                 new_child = torch.compile(child)
                 setattr(m.encoder, name, new_child)
         m = FSDP(m, sharding_strategy=ShardingStrategy.FULL_SHARD, use_orig_params=True)
-        inp = torch.randn(32, 784, device=self.device_type)
+        inp = torch.randn(32, 784, device=device_type)
         m(inp)
 
 
-@unittest.skipIf(not HAS_GPU, "Inductor+gpu needs triton and recent GPU arch")
 class TestFullyShardCompileSingleProcess(TestCase):
     hw_classification = HardwareClassification.ACCELERATOR
 
@@ -266,7 +274,7 @@ class TestFullyShardCompileSingleProcess(TestCase):
                 else:
                     return x
 
-        inp = torch.zeros(1)
+        inp = torch.zeros(1, device=device)
         self.assertEqual(param_group._training_state, TrainingState.IDLE)
 
         eager_out = f(inp)
@@ -301,10 +309,15 @@ class TestFullyShardCompileSingleProcess(TestCase):
 
 
 instantiate_device_type_tests(
-    TestFullyShardCompileCompute, globals(), except_for=["cpu"], allow_xpu=True
+    TestFullyShardCompileCompute,
+    globals(),
+    except_for=["cpu"],
+    allow_xpu=True,
 )
 instantiate_device_type_tests(
-    TestFullyShardCompileSingleProcess, globals(), allow_xpu=True
+    TestFullyShardCompileSingleProcess,
+    globals(),
+    allow_xpu=True,
 )
 
 
