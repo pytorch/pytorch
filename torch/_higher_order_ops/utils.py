@@ -685,9 +685,7 @@ def unique_graph_id(proxy_mode, prefix):
     return unique_graph_name_with_root(proxy_mode.tracer.root, prefix)
 
 
-def unique_graph_name_with_root(
-    root: torch.nn.Module, prefix: str
-) -> tuple[int, str]:
+def unique_graph_name_with_root(root: torch.nn.Module, prefix: str) -> tuple[int, str]:
     """Returns a free index and name, not necessarily the smallest if there are gaps.
 
     The name is not reserved: register it on root before asking for another one.
