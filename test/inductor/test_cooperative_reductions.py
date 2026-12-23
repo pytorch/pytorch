@@ -407,7 +407,7 @@ class TestFixedConfigs(TestCase):
             return torch.softmax(x + 1, dim=-1) + x
 
         xnumel = 8
-        if cooperative:
+        if cooperative and torch.version.hip:
             self._skip_if_too_few_sms(cfg, xnumel)
         args = [torch.randn(xnumel, 8000, device=GPU_TYPE)]
         self._check(fn, args, persistent=persistent, cooperative=cooperative, cfg=cfg)
