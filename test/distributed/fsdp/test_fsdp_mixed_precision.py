@@ -4,7 +4,6 @@ import contextlib
 import itertools
 import os
 import sys
-import unittest
 from functools import partial
 from itertools import product
 from typing import Any
@@ -238,15 +237,7 @@ class LinearMixedPrecision(nn.Module):
         return (self.lin(inp), cls, fsdp, mp_config, full_precision_param_dtype)
 
 
-class _FSDPAcceleratorTest:
-    @classmethod
-    def setUpClass(cls):
-        if torch.accelerator.device_count() < cls.world_size:
-            raise unittest.SkipTest(f"Requires {cls.world_size} accelerators")
-        super().setUpClass()
-
-
-class TestFSDPMixedPrecision(_FSDPAcceleratorTest, FSDPTestContinuous):
+class TestFSDPMixedPrecision(FSDPTestContinuous):
     def _supports_bf16(self, device):
         # Preserve the NCCL version requirement for the mixed buffer/reduce config.
         if dist.get_default_backend_for_device(device) == dist.Backend.NCCL:
@@ -1209,7 +1200,7 @@ class ModelWithIgnoredModule(nn.Module):
         return self.l2(self.ignored(self.l1(x)))
 
 
-class TestFSDPMixedPrecisionIgnoredModules(_FSDPAcceleratorTest, FSDPTest):
+class TestFSDPMixedPrecisionIgnoredModules(FSDPTest):
     hw_classification = HardwareClassification.ACCELERATOR
     _do_cuda_non_default_stream = False
     world_size = 1
@@ -1231,7 +1222,7 @@ class TestFSDPMixedPrecisionIgnoredModules(_FSDPAcceleratorTest, FSDPTest):
             model(x).sum().backward()
 
 
-class TestFSDPDifferentSubmodulePrecision(_FSDPAcceleratorTest, FSDPTestContinuous):
+class TestFSDPDifferentSubmodulePrecision(FSDPTestContinuous):
     hw_classification = HardwareClassification.ACCELERATOR
     _do_cuda_non_default_stream = False
     world_size = 2
@@ -1393,7 +1384,7 @@ class TestFSDPDifferentSubmodulePrecision(_FSDPAcceleratorTest, FSDPTestContinuo
         self.assertEqual(forward_inputs["l2_input_y"].dtype, torch.float32)
 
 
-class TestFSDPTrainEval(_FSDPAcceleratorTest, FSDPTest):
+class TestFSDPTrainEval(FSDPTest):
     hw_classification = HardwareClassification.ACCELERATOR
     _do_cuda_non_default_stream = False
     world_size = 2
