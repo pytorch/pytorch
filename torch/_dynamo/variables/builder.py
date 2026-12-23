@@ -132,10 +132,6 @@ from ..pgo import (
 )
 from ..side_effects import SideEffects
 from ..source import (
-    _can_replay_key,
-    _contains_nan,
-    _inherits_key_methods,
-    _key_needs_binding,
     AttrProxySource,
     AttrSource,
     CallMethodItemSource,
@@ -179,7 +175,11 @@ from ..source import (
     UnwrapCollectiveTensorSource,
 )
 from ..utils import (
+    _can_replay_key,
+    _contains_nan,
     _extract_tensor_dict,
+    _inherits_key_methods,
+    _key_needs_binding,
     build_checkpoint_variable,
     build_invoke_subgraph_variable,
     bytecode_tracing_timed,
@@ -4822,11 +4822,13 @@ def _shape_source_name(source: Source) -> str:
     def normalize(s: Source) -> Source:
         if isinstance(s, (TupleGetItemSource, DequeGetItemSource)):
             return GetItemSource(s.base, s.index)
+        if isinstance(s, DictGetItemSource) and s.key_name:
+            return DictGetItemSource(s.base, s.index)
         return s
 
     current = source
     while isinstance(current, ChainedSource):
-        if isinstance(current, (TupleGetItemSource, DequeGetItemSource)):
+        if normalize(current) is not current:
             return source.clone(normalize).name
         current = current.base
     return source.name

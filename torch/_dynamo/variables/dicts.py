@@ -53,11 +53,6 @@ from ..guards import (
     strip_local_scope,
 )
 from ..source import (
-    _can_replay_key,
-    _contains_nan,
-    _inherits_key_methods,
-    _is_immutable_key,
-    _KEY_ENTRY_FIELDS,
     AttrSource,
     ConstDictKeySource,
     DictGetItemSource,
@@ -66,7 +61,12 @@ from ..source import (
     TypeDictSource,
 )
 from ..utils import (
+    _can_replay_key,
+    _contains_nan,
+    _inherits_key_methods,
+    _is_immutable_key,
     _item_debug_repr,
+    _KEY_ENTRY_FIELDS,
     check_positional,
     cmp_name_to_op_mapping,
     dict_items,
@@ -198,11 +198,12 @@ def _guard_composite_lookup(
         if is_constant_source(key.source):
             return False
         value = _get_literal_key(key)
-        if (
-            value is NO_SUCH_SUBOBJ
-            or not _can_replay_key(value)
-            or (_is_immutable_key(value) and not _contains_nan(value))
-        ):
+        if value is NO_SUCH_SUBOBJ:
+            return False
+        if _is_immutable_key(value):
+            if not _contains_nan(value):
+                return False
+        elif not _can_replay_key(value):
             return False
         probe = key.source
     else:
@@ -279,15 +280,18 @@ def _lookup_probe(
             supported = False
             return NO_SUCH_SUBOBJ
         value = _get_literal_key(vt)
-        if value is NO_SUCH_SUBOBJ or not _can_replay_key(value):
+        if value is NO_SUCH_SUBOBJ:
             supported = False
             return value
+        mutable = not _is_immutable_key(value)
+        if mutable:
+            if not _can_replay_key(value):
+                supported = False
+                return value
+            has_entry = True
         has_nan = _contains_nan(value)
         if has_nan:
             nan_inputs.append(vt)
-        mutable = not _is_immutable_key(value)
-        if mutable:
-            has_entry = True
         if (
             not literal
             and (has_nan or mutable)

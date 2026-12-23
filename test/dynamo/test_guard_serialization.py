@@ -5514,7 +5514,8 @@ class TestGuardSerialization(TestGuardSerializationBase):
         self._test_check_fn(ref, loaded, {"a": other, "b": other}, True)
         self._test_check_fn(ref, loaded, {"a": n, "b": other}, False)
 
-    def test_nan_key_constant_is_not_portable(self):
+    @parametrize("guard", ["COMPOSITE_KEY_CONTAINS", "NAN_KEY_ALIAS"])
+    def test_nan_key_constant_is_not_portable(self, guard):
         n = float("nan")
 
         @torch._dynamo.assume_constant_result
@@ -5524,9 +5525,10 @@ class TestGuardSerialization(TestGuardSerializationBase):
         def fn(x, d, a):
             return x + (frozenset({constant(), a}) in d)
 
-        with self.assertRaisesRegex(torch._dynamo.exc.PackageError, "constant NaN"):
+        name = "constant" if guard == "NAN_KEY_ALIAS" else r"L\['d'\]"
+        with self.assertRaisesRegex(PackageError, f"{name}.*constant NaN"):
             self._test_serialization(
-                "COMPOSITE_KEY_CONTAINS",
+                guard,
                 fn,
                 torch.ones(1),
                 {frozenset([n]): None},

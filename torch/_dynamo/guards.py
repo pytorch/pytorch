@@ -166,14 +166,6 @@ from torch.utils.weak import TensorWeakRef
 from . import config, convert_frame, exc
 from .eval_frame import set_guard_error_hook
 from .source import (
-    _can_replay_key,
-    _contains_nan,
-    _is_immutable_key,
-    _KEY_ENTRY_FIELDS,
-    _key_nans,
-    _key_needs_binding,
-    _KeyField,
-    _track_key_fields,
     AttrProxySource,
     AttrSource,
     CallFunctionNoArgsSource,
@@ -236,6 +228,14 @@ from .types import (  # noqa: F401
     GuardFn,
 )
 from .utils import (
+    _can_replay_key,
+    _contains_nan,
+    _is_immutable_key,
+    _KEY_ENTRY_FIELDS,
+    _key_nans,
+    _key_needs_binding,
+    _KeyField,
+    _track_key_fields,
     builtin_dict_keys,
     bytecode_tracing_timed,
     common_constant_types,
@@ -1981,23 +1981,34 @@ class GuardBuilder(GuardBuilderBase):
         return name
 
     def _source_ref(self, source: Source) -> str:
-        current = source
-        while isinstance(current, ChainedSource):
-            if isinstance(current, DictGetItemSource) and current.key_name:
-                self._bind_key(current.key_name, current.index, current.name)
-            current = current.base
-        return self.arg_ref(source.name)
+        if not isinstance(source, ChainedSource):
+            return self.arg_ref(source.name)
+        base = self._source_ref(source.base)
+        if isinstance(source, DictSubclassGetItemSource) and isinstance(
+            source.index, ConstDictKeySource
+        ):
+            return f"list(dict.values({base}))[{source.index.index}]"
+        if isinstance(source, DictGetItemSource) and source.key_name:
+            self._bind_key(source.key_name, source.index, source.base.name)
+        return source._name_template.format(base)
 
     def _add_epilogue_check(self, code: str, guard: Guard) -> None:
         if code not in self.epilogue_checks:
             self.epilogue_checks[code] = get_verbose_code_parts(code, guard)[0]
 
     @disable_subgraph_reuse
-    def NAN_KEY_ALIAS(self, guard: Guard, *, group: int, key: float | complex) -> None:
+    def NAN_KEY_ALIAS(
+        self,
+        guard: Guard,
+        *,
+        group: int,
+        key: float | complex,
+        constant_name: str | None = None,
+    ) -> None:
         source = guard.originating_source
         ref = (
-            self._bind_key(f"___nan_{group}", key, "NAN_KEY_ALIAS")
-            if isinstance(source, GlobalStateSource)
+            self._bind_key(f"___nan_{group}", key, constant_name)
+            if constant_name is not None
             else self._source_ref(source)
         )
         first, other, _ = self.nan_keys.setdefault(group, (guard, ref, key))
@@ -2019,10 +2030,10 @@ class GuardBuilder(GuardBuilderBase):
         if pinned:
             for group, (guard, ref, n) in self.nan_keys.items():
                 if n in pinned:
-                    target = self._bind_key(f"___nan_{group}", n, ref)
+                    target = self._bind_key(f"___nan_{group}", n, guard.name)
                     code = f"{ref} is {target}"
                 else:
-                    target = self._bind_key("___pinned_nans", pinned, ref)
+                    target = self._bind_key("___pinned_nans", pinned, guard.name)
                     code = f"{ref} not in {target}"
                 self._add_epilogue_check(code, guard)
         if len(self.nan_keys) > 1:

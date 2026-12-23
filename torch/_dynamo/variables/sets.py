@@ -27,8 +27,9 @@ from .. import variables
 from ..bytecode_transformation import create_call_function, create_instruction
 from ..exc import ObservedException, raise_observed_exception, raise_type_error
 from ..guards import GuardBuilder, install_guard, strip_local_scope
-from ..source import _contains_nan, is_constant_source, is_from_local_source
+from ..source import is_constant_source, is_from_local_source
 from ..utils import (
+    _contains_nan,
     _item_debug_repr,
     check_positional,
     cmp_name_to_op_mapping,

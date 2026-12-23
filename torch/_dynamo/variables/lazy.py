@@ -10,7 +10,7 @@ from typing import Any, TYPE_CHECKING
 from torch._guards import ReconstructionStatus
 
 from .. import config
-from ..utils import is_function_or_wrapper
+from ..utils import _can_replay_key, is_function_or_wrapper
 from .base import SourceLocation, VariableTracker, VariableTrackerMeta
 
 
@@ -357,11 +357,7 @@ class LazyVariableTracker(VariableTracker, metaclass=VariableTrackerMeta):
 
     def is_opaque_stored_key(self) -> bool:
         # A stored PyTree key was already hashed. Trace its comparison only on a collision.
-        from ..source import (
-            _can_replay_key,
-            ConstDictKeySource,
-            NonSerializableSetGetItemSource,
-        )
+        from ..source import ConstDictKeySource, NonSerializableSetGetItemSource
         from .constant import ConstantVariable
 
         if (

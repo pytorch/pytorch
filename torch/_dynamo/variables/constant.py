@@ -390,9 +390,13 @@ class ConstantVariable(VariableTracker):
             groups[self.value] = functools.partial(
                 GuardBuilder.NAN_KEY_ALIAS, group=len(groups), key=self.value
             )
-        source = GlobalStateSource() if is_constant_source(self.source) else self.source
+        source = self.source
+        create_fn = groups[self.value]
+        if is_constant_source(source):
+            create_fn = functools.partial(create_fn, constant_name=source.name)
+            source = GlobalStateSource()
         tx.output.current_tracer.traced_sources.add(source)
-        install_guard(source.make_guard(groups[self.value]))
+        install_guard(source.make_guard(create_fn))
 
     def tp_hash_impl(self, tx: InstructionTranslatorBase) -> tuple[int, bool]:
         """Dynamo tracing rule for long_hash, float_hash, unicode_hash, etc."""

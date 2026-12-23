@@ -3689,6 +3689,8 @@ class DictTests(torch._dynamo.test_case.TestCase):
         compiled = torch.compile(fn, backend=backend, fullgraph=True)
         compiled(torch.ones(1), {(MappingKey(field),): None}, float("nan"))
         del field
+        gc.collect()
+        self.assertIsNotNone(ref())
         torch.compiler.reset()
         gc.collect()
         self.assertIsNone(ref())
@@ -3748,30 +3750,31 @@ class DictTests(torch._dynamo.test_case.TestCase):
         self._check_key_lookup(fn, [(x, d, n) for n in (a, b, a)])
 
     @parametrize("slot", ["__hash__", "__eq__"])
-    @parametrize("nested", [False, True])
-    def test_namedtuple_key_override(self, slot, nested):
+    @parametrize("kind", ["nan", "plain", "pytree"])
+    def test_namedtuple_key_override(self, slot, kind):
         from torch.utils._pytree import MappingKey
 
         Pair = namedtuple("Pair", "n")
 
         def fn(x, d, key):
-            if nested:
-                return x + d.get(key, 0)
-            return x + (Pair(key) in d)
+            if kind == "nan":
+                return x + (Pair(key) in d)
+            return x + d.get(Pair(key) if kind == "plain" else key, 0)
 
-        if nested:
-            n = 1
+        n = float("nan") if kind == "nan" else 1
+        if kind == "pytree":
             args = torch.ones(1), {MappingKey((n,)): 1}, MappingKey(Pair(n))
         else:
-            n = float("nan")
-            args = torch.ones(1), {(n,): None}, n
-        compiled = torch.compile(fn, backend="eager", fullgraph=True)
+            args = torch.ones(1), {(n,): 1}, n
+        counter = torch._dynamo.testing.CompileCounter()
+        compiled = torch.compile(fn, backend=counter, fullgraph=True)
         self.assertEqual(compiled(*args), fn(*args))
         if slot == "__hash__":
             Pair.__hash__ = lambda self: 0 if hash((n,)) else 1
         else:
             Pair.__eq__ = lambda self, other: False
         self.assertEqual(compiled(*args), fn(*args))
+        self.assertEqual(counter.frame_count, 2)
 
     def test_nan_lookup_with_multiple_keys(self):
         def fn(x, d, n):
@@ -3872,6 +3875,21 @@ class DictTests(torch._dynamo.test_case.TestCase):
                 fn, [(x, d, (n, 8)) for n in (a, b, a)], dynamic=True
             )
         self.assertIn("loses its NaN identity", " ".join(logs.output))
+
+    @torch.compiler.config.patch(
+        dynamic_sources=r"dict\.__getitem__.*\[NotImplemented\]"
+    )
+    def test_dict_key_dynamic_source(self):
+        def fn(d):
+            x = d["x"][NotImplemented]
+            return x + x.shape[0]
+
+        self._check_key_lookup(
+            fn,
+            [(SimpleDict(x={NotImplemented: torch.ones(n, 2)}),) for n in (3, 5)],
+            frames=1,
+            dynamic=False,
+        )
 
     def test_nan_lookup_dynamic_values(self):
         def fn(x, d, a, b):
