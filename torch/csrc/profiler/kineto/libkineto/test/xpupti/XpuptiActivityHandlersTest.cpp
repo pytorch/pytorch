@@ -848,7 +848,8 @@ KN::pti_view_record_memcpy_t makeWorkerCopy(uint64_t queuedAt) {
 TEST_F(XpuptiActivityHandlersTest, WorkerQueuedCopyLinksToRunningCollective) {
   auto [paramComms, annotation] =
       addCollective("xccl:broadcast", 10, kCallingThread, 100, 500);
-  auto copy = makeWorkerCopy(200);
+  // Inside record_param_comms, before its annotation starts.
+  auto copy = makeWorkerCopy(105);
   mockApi_.records.push_back(&copy._view_kind);
   activityTypes_.insert(ActivityType::GPU_USER_ANNOTATION);
 
@@ -884,6 +885,28 @@ TEST_F(XpuptiActivityHandlersTest, WorkerQueuedCopyLinksToBareNamedCollective) {
   ASSERT_EQ(traceBuffer->activities.size(), 2);
   EXPECT_EQ(traceBuffer->activities[0]->linkedActivity(), paramComms);
   EXPECT_EQ(traceBuffer->activities[1]->linkedActivity(), annotation);
+}
+
+// Two annotations start together: the outer one names the collective.
+TEST_F(XpuptiActivityHandlersTest, OutermostAnnotationNamesCollective) {
+  addCpuOp(
+      ActivityType::CPU_OP, "record_param_comms", 10, kCallingThread, 100, 500);
+  addCpuOp(
+      ActivityType::USER_ANNOTATION, "inner", 11, kCallingThread, 110, 200);
+  addCpuOp(
+      ActivityType::USER_ANNOTATION,
+      "xccl:broadcast",
+      12,
+      kCallingThread,
+      110,
+      490);
+  auto copy = makeWorkerCopy(300);
+  mockApi_.records.push_back(&copy._view_kind);
+  activityTypes_.insert(ActivityType::GPU_USER_ANNOTATION);
+
+  auto traceBuffer = processAndGetTrace();
+  ASSERT_EQ(traceBuffer->activities.size(), 2);
+  EXPECT_EQ(traceBuffer->activities[1]->name(), "xccl:broadcast");
 }
 
 // The window must not reach back only to the nearest earlier collective.
