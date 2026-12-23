@@ -88,9 +88,6 @@ def _get_gluon_template_kernel_class():
             def _constexpr(self):
                 return "gl.constexpr"
 
-            def _index_dtype_expr(self, dtype: str):
-                return _gluon_index_dtype(dtype)
-
             def jit_lines(self):
                 import textwrap
 
@@ -107,12 +104,6 @@ from triton.experimental.gluon import language as gl
 
             def size(self, name: str | None, index: int):
                 return self._size_expr(name, index)
-
-            def stride(self, name, index=None):
-                return self._stride_expr(name, index)
-
-            def output_stride(self, index):
-                return self._output_stride_expr(index)
 
             def _find_tma_store_targets(self, epilogue_nodes):
                 scheduler = V.graph.scheduler
@@ -145,6 +136,7 @@ from triton.experimental.gluon import language as gl
                         and sizevars.statically_known_equals(buf.get_stride()[-1], 1)
                         and itemsize <= output.get_dtype().itemsize
                         and aligned
+                        and sizevars.statically_known_equals(buf.get_layout().offset, 0)
                         and can_use_tma(output_layout=buf.get_layout())
                     ):
                         targets.append(name)
@@ -167,24 +159,14 @@ from triton.experimental.gluon import language as gl
                 return lambda: _TL_CREATION_OPS.sub(r"gl.\1(", hook())
 
             def _add_layout_kwargs(self, kwargs):
-                import torch
-
-                input_nodes = getattr(self, "input_nodes", [])
-                if input_nodes:
-                    input_torch_dtype = input_nodes[0].get_dtype()
-                else:
-                    input_torch_dtype = torch.bfloat16
-                output_torch_dtype = self.output_node.get_dtype()  # type: ignore[attr-defined]
-
-                kwargs["INPUT_DTYPE"] = _gluon_dtype(input_torch_dtype)
-                kwargs["OUTPUT_DTYPE"] = _gluon_dtype(output_torch_dtype)
-                kwargs["INDEX_DTYPE_EXPR"] = _gluon_index_dtype(self.index_dtype)
-
                 from torch._inductor import config
 
-                kwargs["ENABLE_PROTON_PROFILING"] = config.gluon_enable_proton_profiling
-
-                return kwargs
+                return kwargs | {
+                    "INPUT_DTYPE": _gluon_dtype(self.input_nodes[0].get_dtype()),
+                    "OUTPUT_DTYPE": _gluon_dtype(self.output_node.get_dtype()),  # type: ignore[attr-defined]
+                    "INDEX_DTYPE_EXPR": _gluon_index_dtype(self.index_dtype),
+                    "ENABLE_PROTON_PROFILING": config.gluon_enable_proton_profiling,
+                }
 
             def _epilogue_fusion_kwargs(self, use_tma_store):
                 epilogue_nodes_by_subgraph = getattr(
@@ -277,10 +259,8 @@ def _get_gluon_triton_template_class():
 
 class GluonTemplate(KernelTemplate):
     """
-    Template for Gluon kernels.
-
-    Uses TritonTemplate infrastructure, but GluonTemplateKernel
-    compiles via Gluon's ASTSource and extended IR builder.
+    Template for Gluon kernels, rendered and autotuned through the TritonTemplate
+    machinery. CachingAutotuner compiles them with GluonASTSource.
     """
 
     all_templates: dict[str, "GluonTemplate"] = {}
@@ -295,8 +275,9 @@ class GluonTemplate(KernelTemplate):
         super().__init__(name, hash=hashlib.sha256(source.encode("utf-8")).hexdigest())
         self.grid = grid
         self.source = source
-        self.template = GluonTemplate._template_from_string(source)
-        assert name not in self.all_templates, f"duplicate template name: {name}"  # noqa: S101
+        existing = self.all_templates.get(name)
+        if existing is not None and existing.src_hash != self.src_hash:
+            raise AssertionError(f"duplicate template name: {name}")
         GluonTemplate.all_templates[name] = self
         self.debug = debug
 
@@ -309,11 +290,6 @@ class GluonTemplate(KernelTemplate):
         )
         # Override the kernel_type for this specific instance
         self._triton_template.kernel_type = _get_gluon_template_kernel_class()
-
-    @staticmethod
-    @functools.lru_cache(None)  # type: ignore[misc]
-    def _template_from_string(source: str) -> Any:  # pyre-fixme[40]
-        return KernelTemplate._template_from_string(source)
 
     @property
     def uid(self) -> str:
@@ -341,36 +317,7 @@ class GluonTemplate(KernelTemplate):
             return e
 
     def generate(self, **kwargs: Any) -> ChoiceCaller | None:  # type: ignore[override]
-        """
-        Generate a Gluon kernel choice.
-
-        Uses TritonTemplate infrastructure, but GluonTemplateKernel
-        compiles via Gluon's ASTSource and extended IR builder.
-        """
-        from ...select_algorithm import identity
-
-        input_nodes = kwargs.get("input_nodes", ())
-
-        # Arguments TritonTemplate.generate takes positionally.
-        layout = kwargs.pop("layout")
-        num_stages = kwargs.pop("num_stages", 1)
-        num_warps = kwargs.pop("num_warps", 4)
-
-        # Passed positionally below.
-        kwargs.pop("input_nodes", None)
-
-        # Fusion is disabled; GluonTemplateKernel overrides compilation
-        # to use Gluon's compiler.
-        result = self._triton_template.generate(
-            input_nodes=input_nodes,
-            layout=layout,
-            num_stages=num_stages,
-            num_warps=num_warps,
-            epilogue_fn=identity,
-            subgraphs=None,
-            workspace_arg=None,
-            **kwargs,
-        )
+        result = self._triton_template.generate(**kwargs)
         if result is not None:
             result.log_info["backend"] = "Gluon"
         return result
