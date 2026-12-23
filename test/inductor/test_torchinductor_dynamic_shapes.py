@@ -3221,7 +3221,7 @@ else:
             return results[-1]
 
         def fn(x, y):
-            return x.new_ones(torch.sym_sum([x.shape[0], y.shape[0], 3])) * 2
+            return torch.sym_sum([x.shape[0], y.shape[0], 3])
 
         x = torch.randn(4, device=device)
         y = torch.randn(5, device=device)
@@ -3246,7 +3246,7 @@ else:
             return out
 
         def fn(x, y):
-            return x.new_ones(torch.sym_sum([x.shape[0], y.shape[0], 3])) * 2
+            return torch.sym_sum([x.shape[0], y.shape[0], 3])
 
         x = torch.randn(4, device=device)
         y = torch.randn(5, device=device)
@@ -3259,7 +3259,7 @@ else:
     @torch._dynamo.config.patch(error_on_recompile=True)
     def test_sym_sum_does_not_recompile(self, device):
         def fn(x, y):
-            return x.new_ones(torch.sym_sum([x.shape[0], y.shape[0], 3])) * 2
+            return torch.sym_sum([x.shape[0], y.shape[0], 3])
 
         cfn = torch.compile(fn, dynamic=True, fullgraph=True)
         for m, n in ((4, 5), (7, 2)):
