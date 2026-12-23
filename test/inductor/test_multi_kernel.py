@@ -162,6 +162,25 @@ class MultiKernelTestGeneric(TestCase):
             call_with_cd(False).cache_file_path(),
         )
 
+    def test_template_benchmark_grid_uses_hint_override(self):
+        from torch._dynamo.source import ConstantSource
+        from torch._inductor.select_algorithm import TritonTemplateKernel
+        from torch._inductor.sizevars import SizeVarAllocator
+        from torch._inductor.virtualized import V
+        from torch.fx.experimental.symbolic_shapes import ShapeEnv
+
+        shape_env = ShapeEnv()
+        m = shape_env.create_symbol(4096, ConstantSource("m"))
+        kernel = SimpleNamespace(
+            grid_fn=lambda m, n, meta: (m, n, 1),
+            call_sizes=[m, 4096],
+            meta={},
+            hint_override=64,
+        )
+        with V.set_graph_handler(SimpleNamespace(sizevars=SizeVarAllocator(shape_env))):
+            grid = TritonTemplateKernel.kernel_benchmark_extra_args(kernel)
+        self.assertEqual(grid, ["64", "4096", "1"])
+
     def test_failed_subkernels_remap_args_and_skip_single_survivor_benchmark(self):
         # A failed optional sub-kernel comes back as its exception, as one missing under no_compilation() does.
         counters.clear()
