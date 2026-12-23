@@ -717,6 +717,8 @@ class profile:
         frontend_function_events = []
         device_corr_map: dict[int, list[FunctionEvent]] = {}
         max_evt_id = 0
+        if not self.use_device and any(e.device_time_us() for e in result_events):
+            self.use_device = "mps"
         for kineto_event in result_events:
             if _check_timeout():
                 break
@@ -801,6 +803,9 @@ class profile:
                     if cuda_time > 0:
                         fe.append_kernel(fe.name, fe.device_index, cuda_time)
                         fe.is_legacy = True
+                elif self.use_device == "mps" and (us := kineto_event.device_time_us()):
+                    fe.append_kernel(fe.name, 0, us)
+                    fe.is_legacy = True
             all_function_events.append(fe)
             corr_id = kineto_event.linked_correlation_id()
             if corr_id > 0:

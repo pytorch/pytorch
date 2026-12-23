@@ -382,6 +382,7 @@ std::unique_ptr<KinetoObserverContext> ThreadLocalSubqueue::begin_op(
           fn.isAsync(),
           fn.handle(),
           fn.debugHandle(),
+          fn.deviceTimeUs(),
           fn.name(),
           overload_name});
   if (config_.report_input_shapes) {

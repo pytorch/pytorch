@@ -309,6 +309,10 @@ PyObject* THPAutograd_initExtension(PyObject* _unused, PyObject* unused) {
       .def("cuda_elapsed_us", &KinetoEvent::cudaElapsedUs)
       .def("privateuse1_elapsed_us", &KinetoEvent::privateuse1ElapsedUs)
       .def(
+          "device_time_us",
+          &KinetoEvent::deviceTimeUs,
+          py::call_guard<py::gil_scoped_release>())
+      .def(
           "is_user_annotation",
           [](const KinetoEvent& e) {
             return e.activityType() ==

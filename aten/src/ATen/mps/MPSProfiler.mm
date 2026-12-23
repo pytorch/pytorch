@@ -304,9 +304,6 @@ uint64_t MPSProfiler::beginProfileKernel(const void* handle,
                                          const std::string& strKey,
                                          bool isGraph,
                                          MPSStream* stream) {
-  if (!isGraph && hasCallbacksForScope(RecordScope::METAL_KERNEL)) {
-    RECORD_FUNCTION_WITH_SCOPE(RecordScope::METAL_KERNEL, [(id)handle label].UTF8String ?: strKey.c_str(), {});
-  }
   // only do profiling if operation execution profiling or logging are enabled
   if (!isOperationProfilingEnabled()) {
     return 0;
@@ -338,7 +335,7 @@ uint64_t MPSProfiler::beginProfileKernel(const void* handle,
     std::string profilerStrKey = OperationInfo::buildKernelString(kernelName, tensors, includeBufferId);
     return beginProfileKernel(handle, profilerStrKey, false, stream);
   }
-  return beginProfileKernel(handle, kernelName, false, stream);
+  return 0;
 }
 
 uint64_t MPSProfiler::beginProfileKernel(const void* handle, const std::string& kernelName, const TensorList& tensors) {
@@ -366,6 +363,16 @@ void MPSProfiler::beginProfileGPUInterval(const void* handle) {
 }
 
 void MPSProfiler::endProfileKernel(const void* handle, MPSStream* stream, SyncType syncType) {
+  if (hasCallbacksForScope(RecordScope::METAL_KERNEL) && ![(id)handle isKindOfClass:[MPSGraph class]]) {
+    auto gpuTime = std::make_shared<std::promise<double>>();
+    RecordFunction guard(RecordScope::METAL_KERNEL);
+    guard.setDeviceTimeUs(gpuTime->get_future());
+    guard.before(([(id)handle label] ?: NSStringFromClass([(id)handle class])).UTF8String);
+    [stream->commandBuffer() addCompletedHandler:^(id<MTLCommandBuffer> cb) {
+      gpuTime->set_value((cb.GPUEndTime - cb.GPUStartTime) * 1e6);
+    }];
+    stream->synchronize(SyncType::COMMIT);
+  }
   // only do profiling if operation execution profiling or logging are enabled
   if (!isOperationProfilingEnabled()) {
     return;

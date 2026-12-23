@@ -153,7 +153,7 @@ struct Pass {
 
 // Encodes n-point transforms of the batch (packed: real pairs) with the kernels whose offsets are of type index_t
 template <typename index_t>
-void launch_as(id<MTLComputeCommandEncoder> enc, const Batch& b, int64_t n, bool inv, bool packed, const Pass& x) {
+void launch_as(const Batch& b, int64_t n, bool inv, bool packed, const Pass& x) {
   TORCH_CHECK_NOT_IMPLEMENTED(b.dims.size() <= c10::metal::max_ndim, "MPS FFT: too many batch dims: ", b.dims.size());
   const auto radix = x.global ? radices(x.global, kFFTGlobalRadices) : radices(n);
   const auto to_u32 = [](int64_t v) { return c10::checked_convert<uint32_t>(v, "uint32_t"); };
@@ -259,6 +259,7 @@ void launch_as(id<MTLComputeCommandEncoder> enc, const Batch& b, int64_t n, bool
   const auto pso = lib.getPipelineStateForFunc(name);
   TORCH_INTERNAL_ASSERT(B * J <= static_cast<int64_t>([pso maxTotalThreadsPerThreadgroup]));
   getMPSProfiler().beginProfileKernel(pso, "fft", {b.in, b.out}, getCurrentMPSStream());
+  auto enc = getCurrentMPSStream()->commandEncoder();
   [enc setComputePipelineState:pso];
   mtl_setArgs(enc, b.in, b.out, x.cl, x.cs, x.tt, x.tw, params);
   [enc setThreadgroupMemoryLength:static_cast<NSUInteger>(smem) atIndex:0];
@@ -266,8 +267,8 @@ void launch_as(id<MTLComputeCommandEncoder> enc, const Batch& b, int64_t n, bool
   getMPSProfiler().endProfileKernel(pso, getCurrentMPSStream());
 }
 
-void launch(id<MTLComputeCommandEncoder> enc, const Batch& b, int64_t n, bool inv, bool packed, const Pass& x) {
-  return b.wide ? launch_as<int64_t>(enc, b, n, inv, packed, x) : launch_as<int32_t>(enc, b, n, inv, packed, x);
+void launch(const Batch& b, int64_t n, bool inv, bool packed, const Pass& x) {
+  return b.wide ? launch_as<int64_t>(b, n, inv, packed, x) : launch_as<int32_t>(b, n, inv, packed, x);
 }
 
 // Encodes the launches of `encode` on the stream; tables and temps are made first, as ATen ops wait on its queue
@@ -276,7 +277,7 @@ void run(F encode) {
   auto stream = getCurrentMPSStream();
   dispatch_sync_with_rethrow(stream->queue(), ^() {
     @autoreleasepool {
-      encode(stream->commandEncoder());
+      encode();
     }
   });
 }
@@ -304,7 +305,7 @@ void fft_batch(const Batch& b, int64_t n, bool inv, const Pass& x) {
   if (fits_one_pass(b, pass_n, x.cs.has_value())) {
     Pass p = x;
     p.tw = table(Table::W, n);
-    run([&](auto enc) { launch(enc, b, pass_n, inv, pass_n < n, p); });
+    run([&] { launch(b, pass_n, inv, pass_n < n, p); });
     return;
   }
 
@@ -318,7 +319,7 @@ void fft_batch(const Batch& b, int64_t n, bool inv, const Pass& x) {
     const Tensor temps[] = {tmp[0], tmp[1]};
     const auto tt = table(Table::W2, m);
     const auto tw1 = table(Table::W, m), tw2 = real ? table(Table::W, 2 * m) : tw1;
-    run([&](auto enc) {
+    run([&] {
       int64_t ns = 1;
       for (size_t s = 0; s < gplan.size(); s++) {
         const bool first = s == 0;
@@ -335,7 +336,7 @@ void fft_batch(const Batch& b, int64_t n, bool inv, const Pass& x) {
         const Tensor& tw = first && real ? tw2 : tw1;
         const Pass pass{
             .n_out = last ? n_out : m, .global = gplan[s], .ns = ns, .scale = last ? x.scale : 1, .tt = tt, .tw = tw};
-        launch(enc, bp, m, inv, first && real, pass);
+        launch(bp, m, inv, first && real, pass);
         ns *= gplan[s];
       }
     });
@@ -403,14 +404,14 @@ void fft_batch(const Batch& b, int64_t n, bool inv, const Pass& x) {
                      .tw = tw2,
                      .mirror_out = r2c,
                      .i0_dim1 = inner};
-    run([&](auto enc) {
-      launch(enc, b1, r2c ? n1 / 2 : n1, inv, r2c, load);
-      launch(enc, b2, c2r ? n2 / 2 : n2, inv, c2r, store);
+    run([&] {
+      launch(b1, r2c ? n1 / 2 : n1, inv, r2c, load);
+      launch(b2, c2r ? n2 / 2 : n2, inv, c2r, store);
     });
     return;
   }
 
-  run([&](auto enc) { launch(enc, b1, n1, inv, false, load); });
+  run([&] { launch(b1, n1, inv, false, load); });
   fft_batch(b2, n2, inv, {.scale = x.scale});
 }
 
