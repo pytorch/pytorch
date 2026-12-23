@@ -72,6 +72,7 @@ from torch.testing._internal.common_utils import (
     parametrize,
     run_tests,
     skipIfTorchInductor,
+    TEST_CUDA,
     TEST_CUDA_GRAPH,
     TEST_XPU,
     wrapSwapTensorsTest,
@@ -86,11 +87,6 @@ from torch.testing._internal.distributed._tensor.common_dtensor import (
 
 c10d_ops = torch.ops.c10d
 funcol = torch.ops.c10d_functional
-
-from torch.testing._internal.common_fsdp import get_devtype
-
-
-device_type = torch.device(get_devtype())
 
 
 class _PersistentInputReduceScatter(ReduceScatter):
@@ -125,8 +121,8 @@ class _PersistentInputReduceScatter(ReduceScatter):
         async_op: bool = False,
     ):
         device_sleep(
-            device_type.type,
-            int(50 * get_cycles_per_ms(device_type.type)),
+            input_tensor.device.type,
+            int(50 * get_cycles_per_ms(input_tensor.device.type)),
         )
         return dist.reduce_scatter_tensor(
             output_tensor,
@@ -137,8 +133,8 @@ class _PersistentInputReduceScatter(ReduceScatter):
         )
 
 
-def _get_device_ids(rank: int) -> list[int] | None:
-    return None if device_type.type == "cpu" else [rank]
+def _get_device_ids(device_type: str, rank: int) -> list[int] | None:
+    return None if device_type == "cpu" else [rank]
 
 
 class ChunkedHeadModel(nn.Module):
@@ -163,14 +159,15 @@ class ChunkedHeadModel(nn.Module):
 
 
 class TestFullyShardForwardInputs(FSDPTestMultiThread):
-    hw_classification = HardwareClassification.GENERIC
+    hw_classification = HardwareClassification.ACCELERATOR
 
     @property
     def world_size(self) -> int:
         return 2
 
-    def test_root_move_forward_input_to_device(self):
-        device = torch.device(device_type.type, 0)
+    def test_root_move_forward_input_to_device(self, device):
+        device_type = torch.device(device).type
+        device = torch.device(device_type, 0)
 
         class ParamlessModule(nn.Module):
             def forward(self, x: torch.Tensor, ys: tuple[torch.Tensor, ...]):
@@ -197,8 +194,9 @@ class TestFullyShardForwardInputs(FSDPTestMultiThread):
         self.assertEqual(ys[1].device, torch.device("cpu"))
         model(x, ys)
 
-    def test_root_no_forward_inputs(self):
-        device = torch.device(device_type.type, 0)
+    def test_root_no_forward_inputs(self, device):
+        device_type = torch.device(device).type
+        device = torch.device(device_type, 0)
 
         class ParameterOnlyModule(nn.Module):
             def __init__(self):
@@ -216,15 +214,16 @@ class TestFullyShardForwardInputs(FSDPTestMultiThread):
 
 
 class TestFullyShardRegisteredParams(FSDPTestMultiThread):
-    hw_classification = HardwareClassification.GENERIC
+    hw_classification = HardwareClassification.ACCELERATOR
 
     @property
     def world_size(self) -> int:
         return 4
 
-    def test_param_registration_after_forward(self):
+    def test_param_registration_after_forward(self, device):
         """Tests the parameter registration after forward."""
-        device = torch.device(device_type.type, 0)
+        device_type = torch.device(device).type
+        device = torch.device(device_type, 0)
         # Single FSDP group
         for reshard_after_forward in (True, False, 2, None):
             torch.manual_seed(42)
@@ -235,7 +234,7 @@ class TestFullyShardRegisteredParams(FSDPTestMultiThread):
                 dist.broadcast(param, src=0)
             ref_model = copy.deepcopy(model)
             fully_shard(model, reshard_after_forward=reshard_after_forward)  # root only
-            inp = torch.randn((2, 3), device=device_type.type)
+            inp = torch.randn((2, 3), device=device_type)
             self._assert_dtensor_params(model.parameters())
             self._assert_same_params(model.parameters(), ref_model.parameters())
             model(inp)
@@ -283,9 +282,10 @@ class TestFullyShardRegisteredParams(FSDPTestMultiThread):
             self._assert_same_params(model.parameters(), ref_model.parameters())
 
     @skip_if_lt_x_gpu(4, allow_cpu=True)
-    def test_keep_unsharded_storage_with_post_forward_reshard(self):
+    def test_keep_unsharded_storage_with_post_forward_reshard(self, device):
         """Tests storage retention when resharding to a smaller mesh."""
-        device = torch.device(device_type.type, 0)
+        device_type = torch.device(device).type
+        device = torch.device(device_type, 0)
         model = nn.Linear(8, 8, device=device)
         fully_shard(model, reshard_after_forward=2)
         model.set_keep_unsharded_storage(True)
@@ -312,14 +312,15 @@ class TestFullyShardRegisteredParams(FSDPTestMultiThread):
             data_ptrs,
         )
 
-    def test_param_registration_after_backward(self):
+    def test_param_registration_after_backward(self, device):
         """Tests the parameter registration after backward."""
-        device = torch.device(device_type.type, 0)
+        device_type = torch.device(device).type
+        device = torch.device(device_type, 0)
         # Single FSDP group
         for reshard_after_forward in (True, False, 2):
             model = MLP(8, device)
             fully_shard(model, reshard_after_forward=reshard_after_forward)  # root only
-            inp = torch.randn((2, 8), device=device_type.type)
+            inp = torch.randn((2, 8), device=device_type)
             self._assert_dtensor_params(model.parameters())
             model(inp).sum().backward()
             self._assert_dtensor_params(model.parameters())
@@ -334,21 +335,22 @@ class TestFullyShardRegisteredParams(FSDPTestMultiThread):
             model(inp).sum().backward()
             self._assert_dtensor_params(model.parameters())
 
-    def test_modules_to_run_forward_empty_for_single_module(self):
+    def test_modules_to_run_forward_empty_for_single_module(self, device):
         # ``_force_complete_incomplete_states`` guards on
         # ``_modules_to_run_forward`` being non-empty. Single-module
         # ``fully_shard(m)`` registers the raw pre/post hooks instead of
         # the group wrapper (see ``FSDPState.init``), so the set must
         # remain empty for its lifetime — otherwise force-complete would
         # spuriously fire on ungrouped states.
-        device = torch.device(device_type.type, 0)
+        device_type = torch.device(device).type
+        device = torch.device(device_type, 0)
         model = MLP(8, device)
         fully_shard(model.in_proj)
         fully_shard(model.out_proj)
         fully_shard(model)
         for submod in (model, model.in_proj, model.out_proj):
             self.assertEqual(submod._get_fsdp_state()._modules_to_run_forward, set())
-        inp = torch.randn((2, 8), device=device_type.type)
+        inp = torch.randn((2, 8), device=device_type)
         model(inp).sum().backward()
         for submod in (model, model.in_proj, model.out_proj):
             self.assertEqual(submod._get_fsdp_state()._modules_to_run_forward, set())
@@ -380,17 +382,18 @@ class TestFullyShardRegisteredParams(FSDPTestMultiThread):
 
 
 class TestFullyShardCastAfterInit(FSDPTestMultiThread):
-    hw_classification = HardwareClassification.GENERIC
+    hw_classification = HardwareClassification.ACCELERATOR
 
     @property
     def world_size(self) -> int:
         return 2
 
     @wrapSwapTensorsTest(True)
-    def test_to_float64_after_init(self):
+    def test_to_float64_after_init(self, device):
         """Tests that the user can cast the module to float64 after init."""
         # NOTE: Test fp64 instead of a lower precision dtype like bf16 for
         # better numerics. The important part is changing the dtype.
+        device_type = torch.device(device).type
         torch.manual_seed(42)
         mlp_dim, device, dtype = 4, device_type, torch.float64
         model = MLP(mlp_dim, device=device)
@@ -409,7 +412,7 @@ class TestFullyShardCastAfterInit(FSDPTestMultiThread):
         optim = torch.optim.Adam(model.parameters(), lr=1e-2, foreach=True)
         check_sharded_parity(self, ref_model, model)
         torch.manual_seed(42 + self.rank + 1)
-        inp = torch.randn((2, mlp_dim), device=device_type.type, dtype=dtype)
+        inp = torch.randn((2, mlp_dim), device=device_type, dtype=dtype)
         for iter_idx in range(10):
             losses: list[torch.Tensor] = []
             for _model in (ref_model, model):
@@ -428,13 +431,16 @@ class TestFullyShardCastAfterInit(FSDPTestMultiThread):
                 _optim.step()
                 _optim.zero_grad(set_to_none=(iter_idx % 2 == 0))
 
-    def test_conversion_preserves_grad_dtype_policy(self):
+    def test_conversion_preserves_grad_dtype_policy(self, device):
+        device_type = torch.device(device).type
         self.run_subtests(
             {"grad_dtype": [torch.float32, None]},
-            self._test_conversion_preserves_grad_dtype_policy,
+            functools.partial(
+                self._test_conversion_preserves_grad_dtype_policy, device_type
+            ),
         )
 
-    def _test_conversion_preserves_grad_dtype_policy(self, grad_dtype):
+    def _test_conversion_preserves_grad_dtype_policy(self, device_type, grad_dtype):
         model = nn.Sequential(*[nn.Linear(4, 4, bias=False) for _ in range(2)])
         model.to(device_type)
         for param in model.parameters():
@@ -460,7 +466,8 @@ class TestFullyShardCastAfterInit(FSDPTestMultiThread):
         for param in model.parameters():
             self.assertEqual(param.grad.dtype, torch.float32)
 
-    def test_grad_dtype_set_after_fully_shard(self):
+    def test_grad_dtype_set_after_fully_shard(self, device):
+        device_type = torch.device(device).type
         model = nn.Linear(4, 4, bias=False, device=device_type, dtype=torch.bfloat16)
         fully_shard(model)
         # load_state_dict(assign=True) registers a parameter without
@@ -485,6 +492,7 @@ class _FullyShard1DTrainingCoreBase:
     @with_tf32_off
     def _test_train_parity_multi_group(
         self,
+        device_type: str,
         reshard_after_forward: bool | int,
         offload_policy: OffloadPolicy,
         test_device_type: str,
@@ -509,12 +517,12 @@ class _FullyShard1DTrainingCoreBase:
             return
         # pin_memory requires an accelerator, skip on CPU
         if (
-            self.device_type == "cpu"
+            device_type == "cpu"
             and isinstance(offload_policy, CPUOffloadPolicy)
             and offload_policy.pin_memory
         ):
             return
-        if test_device_type not in ("cuda", "hpu", "xpu", "cpu"):
+        if test_device_type not in (device_type, "cpu"):
             raise AssertionError(f"Unexpected device type: {test_device_type}")
         torch.manual_seed(42)
         vocab_size = 1024
@@ -527,10 +535,10 @@ class _FullyShard1DTrainingCoreBase:
         )
         model = Transformer(model_args)
         ref_model = copy.deepcopy(model)
-        if test_device_type == self.device_type:
+        if test_device_type == device_type:
             replicate(
-                ref_model.to(self.device_type),
-                device_ids=_get_device_ids(self.rank),
+                ref_model.to(device_type),
+                device_ids=_get_device_ids(device_type, self.rank),
             )
         else:
             gloo_pg = dist.new_group(backend="gloo")
@@ -557,15 +565,11 @@ class _FullyShard1DTrainingCoreBase:
         orig_reduce_scatter = dist.reduce_scatter_single
 
         def delayed_all_gather(*args, **kwargs):
-            device_sleep(
-                self.device_type, int(delay_in_ms * get_cycles_per_ms(self.device_type))
-            )
+            device_sleep(device_type, int(delay_in_ms * get_cycles_per_ms(device_type)))
             return orig_all_gather(*args, **kwargs)
 
         def delayed_reduce_scatter(*args, **kwargs):
-            device_sleep(
-                self.device_type, int(delay_in_ms * get_cycles_per_ms(self.device_type))
-            )
+            device_sleep(device_type, int(delay_in_ms * get_cycles_per_ms(device_type)))
             return orig_reduce_scatter(*args, **kwargs)
 
         torch.manual_seed(42 + self.rank + 1)
@@ -581,7 +585,7 @@ class _FullyShard1DTrainingCoreBase:
         )
         with patch_all_gather_ctx, patch_reduce_scatter_ctx:
             for iter_idx in range(4):
-                inp = torch.randint(0, vocab_size, (3, 64), device=self.device_type)
+                inp = torch.randint(0, vocab_size, (3, 64), device=device_type)
                 losses: list[torch.Tensor] = []
                 for _model, _optim in ((ref_model, ref_optim), (model, optim)):
                     _optim.zero_grad(set_to_none=(iter_idx % 2 == 0))
@@ -589,13 +593,13 @@ class _FullyShard1DTrainingCoreBase:
                     if _model is model and delay_after_forward:
                         device_sleep(
                             test_device_type,
-                            int(delay_in_ms * get_cycles_per_ms(self.device_type)),
+                            int(delay_in_ms * get_cycles_per_ms(device_type)),
                         )
                     losses[-1].backward()
                     if _model is model and delay_before_optim:
                         device_sleep(
                             test_device_type,
-                            int(delay_in_ms * get_cycles_per_ms(self.device_type)),
+                            int(delay_in_ms * get_cycles_per_ms(device_type)),
                         )
                     _optim.step()
                 self.assertEqual(losses[0], losses[1])
@@ -607,10 +611,6 @@ class TestFullyShard1DTrainingCoreReshardToInt(_FullyShard1DTrainingCoreBase, FS
     # reshard_after_forward=2 builds new post-forward meshes per fully_shard call
     # across all subtests and compile modes, so keep this test in fresh processes.
     @skip_if_lt_x_gpu(2)
-    @unittest.skipIf(
-        not hasattr(torch.get_device_module(device_type), "_sleep"),
-        "Sleep is not supported on this device",
-    )
     @compiled_fsdp_test(compile_compute_on_module=Transformer)
     def test_train_parity_multi_group(self, device):
         """
@@ -618,10 +618,13 @@ class TestFullyShard1DTrainingCoreReshardToInt(_FullyShard1DTrainingCoreBase, FS
         communication (for communication and computation overlap plus memory
         reduction).
         """
+        device_type = torch.device(device).type
+        if not hasattr(torch.get_device_module(device_type), "_sleep"):
+            self.skipTest("Sleep is not supported on this device")
         self.run_subtests(
             {
                 "reshard_after_forward": [True, False],
-                "test_device_type": [self.device_type],
+                "test_device_type": [device_type],
                 "offload_policy": [OffloadPolicy()],
                 "delay_after_forward": [False, True],
                 "delay_before_all_gather": [False, True],
@@ -629,16 +632,17 @@ class TestFullyShard1DTrainingCoreReshardToInt(_FullyShard1DTrainingCoreBase, FS
                 "delay_before_optim": [False, True],
                 "unshard_async_op": [False],
             },
-            self._test_train_parity_multi_group,
+            functools.partial(self._test_train_parity_multi_group, device_type),
         )
         # Run one representative reshard_after_forward=2 config (eager only)
         # instead of crossing it with every delay/compile combo, which creates
         # dozens of post-forward meshes and can OOM NVLS multicast on H100.
         if fully_shard == torch.distributed.fsdp.fully_shard:
             self._test_train_parity_multi_group(
+                device_type,
                 reshard_after_forward=2,
                 offload_policy=OffloadPolicy(),
-                test_device_type=self.device_type,
+                test_device_type=device_type,
                 delay_after_forward=True,
                 delay_before_all_gather=True,
                 delay_before_reduce_scatter=True,
@@ -656,6 +660,7 @@ class TestFullyShard1DTrainingCore(_FullyShard1DTrainingCoreBase, FSDPTestContin
         Tests train parity with DDP for a single FSDP group when sharding
         parameters on dim-0.
         """
+        device_type = torch.device(device).type
         self.run_subtests(
             {
                 "lin_shapes": [
@@ -669,7 +674,7 @@ class TestFullyShard1DTrainingCore(_FullyShard1DTrainingCoreBase, FSDPTestContin
                     reduce_scatter_input_fn_with_native_copy,
                 ],
             },
-            self._test_train_parity_single_group,
+            functools.partial(self._test_train_parity_single_group, device_type),
         )
 
     @skip_if_lt_x_gpu(2, allow_cpu=True)
@@ -678,6 +683,7 @@ class TestFullyShard1DTrainingCore(_FullyShard1DTrainingCoreBase, FSDPTestContin
         Tests train parity with DDP for a single FSDP group when sharding
         parameters on their largest dim.
         """
+        device_type = torch.device(device).type
         self.run_subtests(
             {
                 # The (8, 17) and (1, 17) weights shard dim 1 unevenly, leaving
@@ -691,7 +697,7 @@ class TestFullyShard1DTrainingCore(_FullyShard1DTrainingCoreBase, FSDPTestContin
                 # False tests Shard(1)-only weights; True adds Shard(0) biases.
                 "bias": [False, True],
             },
-            self._test_train_parity_single_group,
+            functools.partial(self._test_train_parity_single_group, device_type),
         )
         # The native reduce-scatter copy-in needs even nonzero-dim sharding
         self.run_subtests(
@@ -701,11 +707,12 @@ class TestFullyShard1DTrainingCore(_FullyShard1DTrainingCoreBase, FSDPTestContin
                 "bias": [False, True],
                 "reduce_scatter_input_fn": [reduce_scatter_input_fn_with_native_copy],
             },
-            self._test_train_parity_single_group,
+            functools.partial(self._test_train_parity_single_group, device_type),
         )
 
     def _test_train_parity_single_group(
         self,
+        device_type: str,
         lin_shapes: list[tuple[int, int]],
         use_shard_placement_fn: bool,
         bias: bool = True,
@@ -717,8 +724,8 @@ class TestFullyShard1DTrainingCore(_FullyShard1DTrainingCoreBase, FSDPTestContin
             nn.ReLU(),
             nn.Linear(*lin_shapes[1], bias=bias),
         )
-        ref_model = copy.deepcopy(model).to(self.device_type)
-        replicate(ref_model, device_ids=_get_device_ids(self.rank))
+        ref_model = copy.deepcopy(model).to(device_type)
+        replicate(ref_model, device_ids=_get_device_ids(device_type, self.rank))
         ref_optim = torch.optim.Adam(ref_model.parameters(), lr=1e-2)
 
         def _shard_placement_fn(param: nn.Parameter) -> Shard | None:
@@ -729,7 +736,7 @@ class TestFullyShard1DTrainingCore(_FullyShard1DTrainingCoreBase, FSDPTestContin
         model.set_reduce_scatter_input_fn(reduce_scatter_input_fn)
         optim = torch.optim.Adam(model.parameters(), lr=1e-2)
         torch.manual_seed(42 + self.rank + 1)
-        inp = (torch.randn((4, lin_shapes[0][0]), device=self.device_type),)
+        inp = (torch.randn((4, lin_shapes[0][0]), device=device_type),)
         for iter_idx in range(10):
             outputs: list[torch.Tensor] = []
             for _model, _optim in ((ref_model, ref_optim), (model, optim)):
@@ -742,15 +749,14 @@ class TestFullyShard1DTrainingCore(_FullyShard1DTrainingCoreBase, FSDPTestContin
 
     @skipIfTorchInductor(msg="https://github.com/pytorch/pytorch/issues/148901")
     @skip_if_lt_x_gpu(2, allow_cpu=True)
-    @unittest.skipIf(
-        not hasattr(torch.get_device_module(device_type), "_sleep"),
-        "Sleep is not supported on this device",
-    )
     def test_train_parity_multi_group_cpu_offload_eager(self, device):
         """
         Tests train parity against DDP when using multiple parameter groups for
         communication and CPU offloading.
         """
+        device_type = torch.device(device).type
+        if not hasattr(torch.get_device_module(device_type), "_sleep"):
+            self.skipTest("Sleep is not supported on this device")
         self.run_subtests(
             {
                 "reshard_after_forward": [True],  # save CI time
@@ -758,31 +764,30 @@ class TestFullyShard1DTrainingCore(_FullyShard1DTrainingCoreBase, FSDPTestContin
                     CPUOffloadPolicy(pin_memory=True),
                     CPUOffloadPolicy(pin_memory=False),
                 ],
-                "test_device_type": [self.device_type],
+                "test_device_type": [device_type],
                 "delay_after_forward": [False, True],
                 "delay_before_all_gather": [False, True],
                 "delay_before_reduce_scatter": [False, True],
                 "delay_before_optim": [False, True],
                 "unshard_async_op": [False],
             },
-            self._test_train_parity_multi_group,
+            functools.partial(self._test_train_parity_multi_group, device_type),
         )
 
     @skip_if_lt_x_gpu(2, allow_cpu=True)
-    @unittest.skipIf(
-        not hasattr(torch.get_device_module(device_type), "_sleep"),
-        "Sleep is not supported on this device",
-    )
     @compiled_fsdp_test(compile_compute_on_module=Transformer)
     def test_train_parity_multi_group_unshard_async_op(self, device):
         """
         Tests train parity against DDP when using multiple parameter groups for
         communication and setting ``unshard_async_op=True``.
         """
+        device_type = torch.device(device).type
+        if not hasattr(torch.get_device_module(device_type), "_sleep"):
+            self.skipTest("Sleep is not supported on this device")
         self.run_subtests(
             {
                 "reshard_after_forward": [True],
-                "test_device_type": [self.device_type],
+                "test_device_type": [device_type],
                 "offload_policy": [OffloadPolicy()],
                 "delay_after_forward": [False, True],
                 "delay_before_all_gather": [False, True],
@@ -790,24 +795,23 @@ class TestFullyShard1DTrainingCore(_FullyShard1DTrainingCoreBase, FSDPTestContin
                 "delay_before_optim": [False, True],
                 "unshard_async_op": [True],
             },
-            self._test_train_parity_multi_group,
+            functools.partial(self._test_train_parity_multi_group, device_type),
         )
 
     @skip_if_lt_x_gpu(2)
-    @unittest.skipIf(
-        not hasattr(torch.get_device_module(device_type), "_sleep"),
-        "Sleep is not supported on this device",
-    )
     @compiled_fsdp_test(compile_compute_on_module=Transformer)
     def test_train_parity_multi_group_reduce_buffers_in_current_stream(self, device):
         """
         Tests train parity against DDP when using multiple parameter groups for
         communication and allocating the reduce buffers on the current stream.
         """
+        device_type = torch.device(device).type
+        if not hasattr(torch.get_device_module(device_type), "_sleep"):
+            self.skipTest("Sleep is not supported on this device")
         self.run_subtests(
             {
                 "reshard_after_forward": [True],
-                "test_device_type": [self.device_type],
+                "test_device_type": [device_type],
                 "offload_policy": [OffloadPolicy()],
                 "delay_after_forward": [False, True],
                 "delay_before_all_gather": [False, True],
@@ -816,30 +820,29 @@ class TestFullyShard1DTrainingCore(_FullyShard1DTrainingCoreBase, FSDPTestContin
                 "unshard_async_op": [False],
                 "reduce_buffers_in_current_stream": [True],
             },
-            self._test_train_parity_multi_group,
+            functools.partial(self._test_train_parity_multi_group, device_type),
         )
 
     @skip_if_lt_x_gpu(2, allow_cpu=True)
-    @unittest.skipIf(
-        not hasattr(torch.get_device_module(device_type), "_sleep"),
-        "Sleep is not supported on this device",
-    )
     def test_non_root_forward_backward(self, device):
         """
         Tests running forward/backward through the root and then through a
         non-root. The non-root needs to synchronize streams/queue the callback.
         """
+        device_type = torch.device(device).type
+        if not hasattr(torch.get_device_module(device_type), "_sleep"):
+            self.skipTest("Sleep is not supported on this device")
         torch.manual_seed(42)
         lin_dim = 32
         model = nn.Sequential(*[MLP(lin_dim, torch.device("cpu")) for _ in range(3)])
-        ref_model = copy.deepcopy(model).to(self.device_type)
+        ref_model = copy.deepcopy(model).to(device_type)
         ref_optim = torch.optim.Adam(ref_model.parameters(), lr=1e-2)
         for mlp in model:
             fully_shard(mlp)
         fully_shard(model)
         optim = torch.optim.Adam(model.parameters(), lr=1e-2, foreach=True)
         torch.manual_seed(42 + self.rank)
-        inp = torch.randn((8, lin_dim), device=self.device_type)
+        inp = torch.randn((8, lin_dim), device=device_type)
 
         ref_root_loss = ref_model(inp).sum()
         ref_root_loss.backward()
@@ -858,7 +861,7 @@ class TestFullyShard1DTrainingCore(_FullyShard1DTrainingCoreBase, FSDPTestContin
 
         root_loss = model(inp).sum()
         root_loss.backward()
-        device_sleep(self.device_type, int(100 * get_cycles_per_ms(self.device_type)))
+        device_sleep(device_type, int(100 * get_cycles_per_ms(device_type)))
         optim.step()
         optim.zero_grad()
         nonroot_loss = model[0](inp).sum()
@@ -875,12 +878,15 @@ class TestFullyShard1DTrainingCore(_FullyShard1DTrainingCoreBase, FSDPTestContin
         Tests parity with DDP when running a module that participates multiple
         times in forward.
         """
+        device_type = torch.device(device).type
         self.run_subtests(
             {"reshard_after_forward": [True, False, 2]},
-            self._test_multi_forward_module,
+            functools.partial(self._test_multi_forward_module, device_type),
         )
 
-    def _test_multi_forward_module(self, reshard_after_forward: bool | int):
+    def _test_multi_forward_module(
+        self, device_type: str, reshard_after_forward: bool | int
+    ):
         class MultiForwardModule(nn.Module):
             def __init__(self, device: torch.device):
                 super().__init__()
@@ -893,11 +899,11 @@ class TestFullyShard1DTrainingCore(_FullyShard1DTrainingCoreBase, FSDPTestContin
                 return self.outer(i + j)
 
         torch.manual_seed(42)
-        model = MultiForwardModule(device=self.device_type)
+        model = MultiForwardModule(device=device_type)
         ref_model = copy.deepcopy(model)
         replicate(
             ref_model,
-            device_ids=_get_device_ids(self.rank),
+            device_ids=_get_device_ids(device_type, self.rank),
         )
         ref_optim = torch.optim.Adam(ref_model.parameters(), lr=1e-2)
         fully_shard(model.inner)
@@ -905,7 +911,7 @@ class TestFullyShard1DTrainingCore(_FullyShard1DTrainingCoreBase, FSDPTestContin
         optim = torch.optim.Adam(model.parameters(), lr=1e-2)
 
         torch.manual_seed(42 + self.rank)
-        inp = torch.randn((32, 4), device=self.device_type)
+        inp = torch.randn((32, 4), device=device_type)
         for iter_idx in range(10):
             losses: list[torch.Tensor] = []
             for _model, _optim in ((ref_model, ref_optim), (model, optim)):
@@ -917,10 +923,11 @@ class TestFullyShard1DTrainingCore(_FullyShard1DTrainingCoreBase, FSDPTestContin
 
     @skip_if_lt_x_gpu(2, allow_cpu=True)
     def test_explicit_prefetching(self, device):
+        device_type = torch.device(device).type
         torch.manual_seed(42)
         model_args = ModelArgs(n_layers=8, dropout_p=0.0)
         model = Transformer(model_args)
-        ref_model = replicate(copy.deepcopy(model).to(self.device_type))
+        ref_model = replicate(copy.deepcopy(model).to(device_type))
         ref_optim = torch.optim.AdamW(ref_model.parameters(), lr=1e-2)
         for layer in itertools.chain(model.layers, [model]):
             fully_shard(layer)
@@ -943,7 +950,7 @@ class TestFullyShard1DTrainingCore(_FullyShard1DTrainingCoreBase, FSDPTestContin
             layer.set_modules_to_backward_prefetch(layers_to_prefetch)
 
         torch.manual_seed(42 + self.rank)
-        inp = torch.randint(0, model_args.vocab_size, (2, 8), device=self.device_type)
+        inp = torch.randint(0, model_args.vocab_size, (2, 8), device=device_type)
         for _ in range(10):
             losses: list[torch.Tensor] = []
             for _model, _optim in ((ref_model, ref_optim), (model, optim)):
@@ -954,15 +961,14 @@ class TestFullyShard1DTrainingCore(_FullyShard1DTrainingCoreBase, FSDPTestContin
             self.assertEqual(losses[0], losses[1])
 
     @skip_if_lt_x_gpu(2)
-    @unittest.skipIf(
-        not hasattr(torch.get_device_module(device_type), "_sleep"),
-        "Sleep is not supported on this device",
-    )
     def test_post_optim_event(self, device):
+        device_type = torch.device(device).type
+        if not hasattr(torch.get_device_module(device_type), "_sleep"):
+            self.skipTest("Sleep is not supported on this device")
         torch.manual_seed(42)
         model_args = ModelArgs(dropout_p=0.0)
         model = Transformer(model_args)
-        ref_model = replicate(copy.deepcopy(model).to(self.device_type))
+        ref_model = replicate(copy.deepcopy(model).to(device_type))
         ref_optim = torch.optim.AdamW(ref_model.parameters(), lr=1e-2)
         for layer in itertools.chain(model.layers, [model]):
             fully_shard(layer)
@@ -972,14 +978,14 @@ class TestFullyShard1DTrainingCore(_FullyShard1DTrainingCoreBase, FSDPTestContin
             fsdp_module: FSDPModule, opt: torch.optim.Optimizer, args, kwargs
         ) -> None:
             post_optim_event = (
-                torch.get_device_module(self.device_type).current_stream().record_event()
+                torch.get_device_module(device_type).current_stream().record_event()
             )
             fsdp_module.set_post_optim_event(post_optim_event)
 
         optim.register_step_post_hook(functools.partial(step_post_hook, model))
 
         torch.manual_seed(42 + self.rank)
-        inp = torch.randint(0, model_args.vocab_size, (2, 8), device=self.device_type)
+        inp = torch.randint(0, model_args.vocab_size, (2, 8), device=device_type)
         # Track all losses and check for equality at the end to avoid a CPU
         # sync point after each iteration
         ref_losses: list[torch.Tensor] = []
@@ -996,18 +1002,17 @@ class TestFullyShard1DTrainingCore(_FullyShard1DTrainingCoreBase, FSDPTestContin
             optim.step()
             # Sleep after the optimizer step to allow CPU to run ahead into the
             # next iteration's forward, exercising the post-optim stream sync
-            device_sleep(
-                self.device_type, int(25 * get_cycles_per_ms(self.device_type))
-            )
+            device_sleep(device_type, int(25 * get_cycles_per_ms(device_type)))
         for ref_loss, loss in zip(ref_losses, losses):
             self.assertEqual(ref_loss, loss)
 
     @skip_if_lt_x_gpu(2, allow_cpu=True)
     def test_train_parity_shard_placement_fn_shard_largest_dim(self, device):
+        device_type = torch.device(device).type
         torch.manual_seed(42)
         model_args = ModelArgs(n_layers=3, dropout_p=0.0)
         model = Transformer(model_args)
-        ref_model = copy.deepcopy(model).to(self.device_type)
+        ref_model = copy.deepcopy(model).to(device_type)
         ref_optim = torch.optim.AdamW(ref_model.parameters(), lr=1e-2)
 
         def shard_placement_fn(param: nn.Parameter) -> Shard | None:
@@ -1023,7 +1028,7 @@ class TestFullyShard1DTrainingCore(_FullyShard1DTrainingCoreBase, FSDPTestContin
             self.assertEqual(full_param, ref_param)
 
         torch.manual_seed(42 + self.rank)
-        inp = torch.randint(0, model_args.vocab_size, (2, 16), device=self.device_type)
+        inp = torch.randint(0, model_args.vocab_size, (2, 16), device=device_type)
         for _ in range(5):
             ref_loss = ref_model(inp).sum()
             loss = model(inp).sum()
@@ -1074,17 +1079,21 @@ class TestFullyShard1DTrainingCompose(FSDPTestContinuous):
         Tests train parity against DDP when composing with activation
         checkpointing.
         """
+        device_type = torch.device(device).type
         self.run_subtests(
             {
                 "reshard_after_forward": [True, False],
                 "checkpoint_impl": ["composable", "utils", "wrapper"],
                 "module_grouping": ["block", "mem_eff", "mem_eff_weight_tied"],
             },
-            self._test_train_parity_with_activation_checkpointing,
+            functools.partial(
+                self._test_train_parity_with_activation_checkpointing, device_type
+            ),
         )
 
     def _test_train_parity_with_activation_checkpointing(
         self,
+        device_type: str,
         reshard_after_forward: bool | int,
         checkpoint_impl: str,
         module_grouping: str,
@@ -1104,7 +1113,7 @@ class TestFullyShard1DTrainingCompose(FSDPTestContinuous):
             return
         torch.manual_seed(42)
         vocab_size = 1024
-        with torch.device(self.device_type):
+        with torch.device(device_type):
             model_args = ModelArgs(
                 n_layers=3,
                 n_heads=4,
@@ -1120,7 +1129,7 @@ class TestFullyShard1DTrainingCompose(FSDPTestContinuous):
             model = Transformer(model_args)
         ref_model = replicate(
             copy.deepcopy(model),
-            device_ids=_get_device_ids(self.rank),
+            device_ids=_get_device_ids(device_type, self.rank),
         )
         ref_optim = torch.optim.Adam(ref_model.parameters(), lr=1e-2)
 
@@ -1164,7 +1173,7 @@ class TestFullyShard1DTrainingCompose(FSDPTestContinuous):
         torch.manual_seed(42 + self.rank)
         # Reuse the same input across iterations to avoid loss explosion from
         # trying to learn from random inputs
-        inp = torch.randint(0, vocab_size, (3, 64), device=self.device_type)
+        inp = torch.randint(0, vocab_size, (3, 64), device=device_type)
         check_sharded_parity(
             self, ref_model, model, prefixes_to_ignore=prefixes_to_ignore
         )
@@ -1194,6 +1203,7 @@ class TestFullyShard1DTrainingCompose(FSDPTestContinuous):
         per-chunk. Validates ``_force_complete_incomplete_states`` +
         ``mp_policy`` casts across resharding / weight-tying / AC axes.
         """
+        device_type = torch.device(device).type
         self.run_subtests(
             {
                 "reshard_after_forward": [True, False],
@@ -1201,19 +1211,23 @@ class TestFullyShard1DTrainingCompose(FSDPTestContinuous):
                 "mp_policy_mode": ["none", "bf16_everywhere", "bf16_inner_only"],
                 "ac": [False],
             },
-            self._test_partial_group_forward_then_standalone,
+            functools.partial(
+                self._test_partial_group_forward_then_standalone, device_type
+            ),
         )
         # Targeted coverage for axes dropped above; combined with the main
         # sweep these preserve AC + partial-forward and reshard-to-smaller-
         # mesh + partial-forward interactions without paying the full
         # cartesian product.
         self._test_partial_group_forward_then_standalone(
+            device_type,
             reshard_after_forward=True,
             weight_tying=False,
             mp_policy_mode="none",
             ac=True,
         )
         self._test_partial_group_forward_then_standalone(
+            device_type,
             reshard_after_forward=1,
             weight_tying=False,
             mp_policy_mode="none",
@@ -1223,11 +1237,12 @@ class TestFullyShard1DTrainingCompose(FSDPTestContinuous):
     @skip_if_lt_x_gpu(2, allow_cpu=True)
     def test_partial_group_releases_deferred_all_gather_after_backward(self, device):
         """Root backward releases state retained by a partial forward."""
+        device_type = torch.device(device).type
         dim, vocab_size = 32, 128
-        model = ChunkedHeadModel(dim, vocab_size, tie=False).to(self.device_type)
+        model = ChunkedHeadModel(dim, vocab_size, tie=False).to(device_type)
         fully_shard([model.norm, model.head])
         fully_shard(model)
-        tokens = torch.randint(0, vocab_size, (2, 16), device=self.device_type)
+        tokens = torch.randint(0, vocab_size, (2, 16), device=device_type)
 
         hidden = model(tokens, skip_head=True)
         chunk = hidden.detach().requires_grad_()
@@ -1245,6 +1260,7 @@ class TestFullyShard1DTrainingCompose(FSDPTestContinuous):
 
     def _test_partial_group_forward_then_standalone(
         self,
+        device_type: str,
         reshard_after_forward: bool | int,
         weight_tying: bool,
         mp_policy_mode: str,
@@ -1304,7 +1320,7 @@ class TestFullyShard1DTrainingCompose(FSDPTestContinuous):
 
         def _new_model() -> nn.Module:
             torch.manual_seed(42)
-            m = ChunkedHeadModel(dim, vocab_size, weight_tying).to(self.device_type)
+            m = ChunkedHeadModel(dim, vocab_size, weight_tying).to(device_type)
             with torch.no_grad():
                 for p in m.parameters():
                     dist.broadcast(p, src=0)
@@ -1330,7 +1346,7 @@ class TestFullyShard1DTrainingCompose(FSDPTestContinuous):
             return torch.optim.Adam(m.parameters(), lr=1e-2)
 
         torch.manual_seed(42)
-        tokens = torch.randint(0, vocab_size, (2, 16), device=self.device_type)
+        tokens = torch.randint(0, vocab_size, (2, 16), device=device_type)
 
         # Reference: plain model (no FSDP, no mp_policy).
         ref_model = _new_model()
@@ -1405,6 +1421,7 @@ class TestFullyShard1DTrainingCompose(FSDPTestContinuous):
         ``fully_shard([a, b])``. Trigger: fp32 intermediate between ``a``
         and ``b`` would raise a dtype mismatch without the cast on ``b``.
         """
+        device_type = torch.device(device).type
         dim = 32
 
         class Model(nn.Module):
@@ -1422,14 +1439,14 @@ class TestFullyShard1DTrainingCompose(FSDPTestContinuous):
             param_dtype=torch.bfloat16, cast_forward_inputs=True
         )
         torch.manual_seed(42)
-        model = Model().to(self.device_type)
+        model = Model().to(device_type)
         with torch.no_grad():
             for p in model.parameters():
                 dist.broadcast(p, src=0)
         fully_shard([model.a, model.b], mp_policy=mp_policy)
         fully_shard(model, mp_policy=mp_policy)
 
-        x = torch.randn(2, dim, device=self.device_type, dtype=torch.float32)
+        x = torch.randn(2, dim, device=device_type, dtype=torch.float32)
         out = model(x)
         self.assertEqual(out.dtype, torch.bfloat16)
         out.sum().backward()
@@ -1441,20 +1458,23 @@ class TestFullyShard1DTrainingCompose(FSDPTestContinuous):
         """Chunked-loss + grad accumulation via set_requires_gradient_sync /
         set_is_last_backward: grouped [norm, head] and ungrouped variants
         produce identical accumulated grads."""
+        device_type = torch.device(device).type
         self.run_subtests(
             {"reshard_after_forward": [True, False]},
-            self._test_partial_group_forward_grad_accum_chunked,
+            functools.partial(
+                self._test_partial_group_forward_grad_accum_chunked, device_type
+            ),
         )
 
     def _test_partial_group_forward_grad_accum_chunked(
-        self, reshard_after_forward: bool
+        self, device_type, reshard_after_forward: bool
     ) -> None:
         dim, vocab_size, n_chunks, n_microbatches = 32, 128, 2, 3
         kwargs = {"reshard_after_forward": reshard_after_forward}
 
         def _setup(grouped: bool) -> nn.Module:
             torch.manual_seed(42)
-            m = ChunkedHeadModel(dim, vocab_size, tie=False).to(self.device_type)
+            m = ChunkedHeadModel(dim, vocab_size, tie=False).to(device_type)
             with torch.no_grad():
                 for p in m.parameters():
                     dist.broadcast(p, src=0)
@@ -1470,7 +1490,7 @@ class TestFullyShard1DTrainingCompose(FSDPTestContinuous):
 
         ref_model, model = _setup(grouped=False), _setup(grouped=True)
         tokens_list = [
-            torch.randint(0, vocab_size, (2, 16), device=self.device_type)
+            torch.randint(0, vocab_size, (2, 16), device=device_type)
             for _ in range(n_microbatches)
         ]
         for m in (ref_model, model):
@@ -1507,20 +1527,21 @@ class TestFullyShard1DTrainingCompose(FSDPTestContinuous):
         # stays unsharded through main forward + chunks).
         # initial_reshard=True: force-complete reshards in model post-forward,
         # then the toggle kicks in for the loop.
+        device_type = torch.device(device).type
         self.run_subtests(
             {
                 "weight_tying": [False, True],
                 "initial_reshard": [False, True],
             },
-            self._test_partial_group_reshard_toggle,
+            functools.partial(self._test_partial_group_reshard_toggle, device_type),
         )
 
     def _test_partial_group_reshard_toggle(
-        self, weight_tying: bool, initial_reshard: bool
+        self, device_type, weight_tying: bool, initial_reshard: bool
     ) -> None:
         dim, vocab_size, n_chunks = 32, 128, 4
         torch.manual_seed(42)
-        model = ChunkedHeadModel(dim, vocab_size, weight_tying).to(self.device_type)
+        model = ChunkedHeadModel(dim, vocab_size, weight_tying).to(device_type)
         with torch.no_grad():
             for p in model.parameters():
                 dist.broadcast(p, src=0)
@@ -1536,7 +1557,7 @@ class TestFullyShard1DTrainingCompose(FSDPTestContinuous):
             fully_shard([model.norm, model.head], reshard_after_forward=initial_reshard)
         fully_shard(model)
         optim = torch.optim.Adam(model.parameters(), lr=1e-2)
-        tokens = torch.randint(0, vocab_size, (2, 16), device=self.device_type)
+        tokens = torch.randint(0, vocab_size, (2, 16), device=device_type)
         param_group = model.head._get_fsdp_state()._fsdp_param_group
         self.assertIsNotNone(param_group)
 
@@ -1574,6 +1595,7 @@ class TestFullyShard1DTrainingCompose(FSDPTestContinuous):
         """``reset_iter_state`` recovers after a mid-partial-forward exception
         (the case this PR's state-machine cleanup was designed for): the next
         forward-backward completes cleanly."""
+        device_type = torch.device(device).type
         dim, vocab_size = 32, 128
 
         class _Raiser(nn.Module):
@@ -1588,14 +1610,14 @@ class TestFullyShard1DTrainingCompose(FSDPTestContinuous):
                 return self.wrapped(x)
 
         torch.manual_seed(42)
-        model = ChunkedHeadModel(dim, vocab_size, tie=False).to(self.device_type)
+        model = ChunkedHeadModel(dim, vocab_size, tie=False).to(device_type)
         model.body = _Raiser(model.body)
         with torch.no_grad():
             for p in model.parameters():
                 dist.broadcast(p, src=0)
         fully_shard([model.norm, model.head])
         fully_shard(model)
-        tokens = torch.randint(0, vocab_size, (2, 16), device=self.device_type)
+        tokens = torch.randint(0, vocab_size, (2, 16), device=device_type)
 
         model.body.armed = True
         with self.assertRaises(RuntimeError):
@@ -1621,22 +1643,26 @@ class TestFullyShard1DTrainingCompose(FSDPTestContinuous):
         when using nested FSDP with activation checkpointing.
         This pattern is common in DPO training.
         """
+        device_type = torch.device(device).type
         self.run_subtests(
             {
                 "reshard_after_forward": [True, False],
                 "checkpoint_impl": ["composable", "utils"],
             },
-            self._test_double_forward_with_nested_fsdp_and_checkpoint,
+            functools.partial(
+                self._test_double_forward_with_nested_fsdp_and_checkpoint, device_type
+            ),
         )
 
     def _test_double_forward_with_nested_fsdp_and_checkpoint(
         self,
+        device_type: str,
         reshard_after_forward: bool,
         checkpoint_impl: str,
     ):
         torch.manual_seed(42)
         vocab_size = 1024
-        with torch.device(self.device_type):
+        with torch.device(device_type):
             model_args = ModelArgs(
                 n_layers=3,
                 n_heads=4,
@@ -1659,8 +1685,8 @@ class TestFullyShard1DTrainingCompose(FSDPTestContinuous):
         fully_shard(model, reshard_after_forward=reshard_after_forward)
 
         torch.manual_seed(42 + self.rank)
-        inp1 = torch.randint(0, vocab_size, (2, 32), device=self.device_type)
-        inp2 = torch.randint(0, vocab_size, (2, 32), device=self.device_type)
+        inp1 = torch.randint(0, vocab_size, (2, 32), device=device_type)
+        inp2 = torch.randint(0, vocab_size, (2, 32), device=device_type)
 
         # DPO pattern
         out1 = model(inp1)
@@ -1683,18 +1709,19 @@ class TestFullyShard1DTrainingCompose(FSDPTestContinuous):
         sees ``entering_forward_pass=True`` and registers normally; without
         that reset, backward would hang on a missing reduce-scatter.
         """
+        device_type = torch.device(device).type
         dim, vocab_size = 32, 128
 
         torch.manual_seed(42)
-        model = ChunkedHeadModel(dim, vocab_size, tie=False).to(self.device_type)
+        model = ChunkedHeadModel(dim, vocab_size, tie=False).to(device_type)
         with torch.no_grad():
             for p in model.parameters():
                 dist.broadcast(p, src=0)
         fully_shard([model.norm, model.head])
         fully_shard(model)
 
-        tokens1 = torch.randint(0, vocab_size, (2, 16), device=self.device_type)
-        tokens2 = torch.randint(0, vocab_size, (2, 16), device=self.device_type)
+        tokens1 = torch.randint(0, vocab_size, (2, 16), device=device_type)
+        tokens2 = torch.randint(0, vocab_size, (2, 16), device=device_type)
 
         h1 = model(tokens1, skip_head=True)
         h2 = model(tokens2, skip_head=True)
@@ -1721,39 +1748,42 @@ class TestFullyShard1DTrainingCompose(FSDPTestContinuous):
             "head.weight.grad should be None (head unused in partial forward)",
         )
 
-    def _build_copy_in_stream_model(self) -> nn.Module:
+    def _build_copy_in_stream_model(self, device_type) -> nn.Module:
         torch.manual_seed(42)
-        model = nn.Sequential(MLP(8, self.device_type), MLP(8, self.device_type))
+        model = nn.Sequential(MLP(8, device_type), MLP(8, device_type))
         for mlp in model:
             fully_shard(mlp)
         fully_shard(model)
         return model
 
-    def _record_copy_in_streams(self, model: nn.Module) -> list[torch.Stream]:
+    def _record_copy_in_streams(
+        self, device_type: str, model: nn.Module
+    ) -> list[torch.Stream]:
         from torch.distributed.fsdp._fully_shard import _fsdp_collectives
 
         streams: list[torch.Stream] = []
         orig = _fsdp_collectives._get_param_all_gather_inputs
 
         def recording(*args, **kwargs):
-            streams.append(torch.get_device_module(self.device_type).current_stream())
+            streams.append(torch.get_device_module(device_type).current_stream())
             return orig(*args, **kwargs)
 
         with mock.patch.object(
             _fsdp_collectives, "_get_param_all_gather_inputs", recording
         ):
-            model(torch.randn((2, 8), device=self.device_type)).sum().backward()
+            model(torch.randn((2, 8), device=device_type)).sum().backward()
         self.assertGreater(len(streams), 0)
         return streams
 
     @skip_if_lt_x_gpu(2)
     def test_get_all_gather_copy_in_stream(self, device):
-        model = self._build_copy_in_stream_model()
+        device_type = torch.device(device).type
+        model = self._build_copy_in_stream_model(device_type)
         for module in (model, model[0]):
             with self.assertRaisesRegex(RuntimeError, "lazy initialization"):
                 module.get_all_gather_copy_in_stream()
 
-        copy_in_streams = self._record_copy_in_streams(model)
+        copy_in_streams = self._record_copy_in_streams(device_type, model)
         stream = model.get_all_gather_copy_in_stream()
         # Shared by every FSDP module under the root
         self.assertEqual(model[0].get_all_gather_copy_in_stream(), stream)
@@ -1762,15 +1792,18 @@ class TestFullyShard1DTrainingCompose(FSDPTestContinuous):
 
     @skip_if_lt_x_gpu(2)
     def test_get_all_gather_copy_in_stream_unshard_in_current_stream(self, device):
-        model = self._build_copy_in_stream_model()
+        device_type = torch.device(device).type
+        model = self._build_copy_in_stream_model(device_type)
         model.set_unshard_in_current_stream(True)
-        copy_in_streams = self._record_copy_in_streams(model)
+        copy_in_streams = self._record_copy_in_streams(device_type, model)
         stream = model.get_all_gather_copy_in_stream()
         self.assertTrue(all(s != stream for s in copy_in_streams))
 
     @skip_if_lt_x_gpu(2, allow_cpu=True)
     def test_register_fsdp_forward_method(self, device):
         """Based on https://github.com/pytorch/pytorch/issues/109385"""
+
+        device_type = torch.device(device).type
 
         class VisionTransformer(nn.Module):
             def __init__(self) -> None:
@@ -1795,14 +1828,14 @@ class TestFullyShard1DTrainingCompose(FSDPTestContinuous):
 
         torch.manual_seed(42)
         model = Model()
-        ref_model = copy.deepcopy(model).to(self.device_type)
+        ref_model = copy.deepcopy(model).to(device_type)
         fully_shard(model.vit)
         fully_shard(model.projector)
         fully_shard(model)
         register_fsdp_forward_method(model.vit, "forward_features")
 
         torch.manual_seed(42 + self.rank + 1)
-        inp = torch.randn(4, 3, 224, 224, device=self.device_type)
+        inp = torch.randn(4, 3, 224, 224, device=device_type)
         ref_loss = ref_model(inp).sum()
         loss = model(inp).sum()
         self.assertEqual(ref_loss, loss)
@@ -1814,13 +1847,14 @@ class TestFullyShard1DTrainingCompose(FSDPTestContinuous):
 
     @skip_if_lt_x_gpu(2, allow_cpu=True)
     def test_share_comm_context(self, device):
+        device_type = torch.device(device).type
         torch.manual_seed(42)
         n_layers = 3
         lin_dim = 16
         model = nn.Sequential(
             *[MLP(lin_dim, torch.device("cpu")) for _ in range(n_layers)]
         )
-        ref_model = copy.deepcopy(model).to(self.device_type)
+        ref_model = copy.deepcopy(model).to(device_type)
         for layer in model:
             fully_shard(layer)
             layer._get_fsdp_state()._lazy_init()
@@ -1828,7 +1862,7 @@ class TestFullyShard1DTrainingCompose(FSDPTestContinuous):
         shared_comm_ctx = model[0]._get_fsdp_state()._comm_ctx
 
         torch.manual_seed(42 + self.rank + 1)
-        inp = torch.randn(4, 3, lin_dim, device=self.device_type)
+        inp = torch.randn(4, 3, lin_dim, device=device_type)
         ref_loss = ref_model(inp).sum()
 
         all_gather_streams = set()
@@ -1930,23 +1964,25 @@ class TestFullyShard1DTrainingCompose(FSDPTestContinuous):
         check_sharded_parity(self, ref_model, model)
 
     def test_inference(self, device):
+        device_type = torch.device(device).type
         torch.manual_seed(42)
-        model = nn.Linear(8, 4, bias=False, device=self.device_type)
+        model = nn.Linear(8, 4, bias=False, device=device_type)
         ref_model = copy.deepcopy(model)
         fully_shard(model, shard_placement_fn=lambda _: Shard(1))
         with torch.inference_mode():
-            inp = torch.ones((2, 8), device=self.device_type)
+            inp = torch.ones((2, 8), device=device_type)
             self.assertEqual(model(inp), ref_model(inp))
 
 
 class TestFullyShardShardPlacementFnMultiThread(FSDPTestMultiThread):
-    hw_classification = HardwareClassification.GENERIC
+    hw_classification = HardwareClassification.ACCELERATOR
 
     @property
     def world_size(self) -> int:
         return 4
 
-    def test_shard_placement_fn_contiguous_params_grads(self):
+    def test_shard_placement_fn_contiguous_params_grads(self, device):
+        device_type = torch.device(device).type
         dim = 4
         model = MLP(dim=dim)
 
@@ -1970,7 +2006,7 @@ class TestFullyShardShardPlacementFnMultiThread(FSDPTestMultiThread):
             self.assertTrue(param.is_contiguous())
             self.assertTrue(param.to_local().is_contiguous())
 
-        inp = torch.randn((2, dim), device=device_type.type)
+        inp = torch.randn((2, dim), device=device_type)
         model(inp).sum().backward()
 
         for param in model.parameters():
@@ -1979,10 +2015,11 @@ class TestFullyShardShardPlacementFnMultiThread(FSDPTestMultiThread):
             self.assertTrue(param.grad.is_contiguous())
             self.assertTrue(param.grad.to_local().is_contiguous())
 
-    def test_uneven_shard_dim1_bf16_all_gather(self):
+    def test_uneven_shard_dim1_bf16_all_gather(self, device):
         # The columns of the (9, 13) weight split 4, 4, 4, 1 and those of the
         # (4, 9) weight 3, 3, 3, 0: full shards take the bf16 foreach-copy fast
         # path into the all-gather, while the others are padded first
+        device_type = torch.device(device).type
         torch.manual_seed(42)
         model = nn.Sequential(
             nn.Linear(13, 9, bias=False), nn.Linear(9, 4, bias=False)
@@ -1995,25 +2032,26 @@ class TestFullyShardShardPlacementFnMultiThread(FSDPTestMultiThread):
             shard_placement_fn=lambda param: Shard(1),
             mp_policy=MixedPrecisionPolicy(param_dtype=torch.bfloat16),
         )
-        inp = torch.randn((2, 13), device=device_type.type)
+        inp = torch.randn((2, 13), device=device_type)
         self.assertEqual(model(inp), ref_model(inp.to(torch.bfloat16)))
 
-    def test_train_parity_uneven_shard_dim1(self):
+    def test_train_parity_uneven_shard_dim1(self, device):
+        device_type = torch.device(device).type
         meshes = [
-            init_device_mesh(device_type.type, (self.world_size,)),
+            init_device_mesh(device_type, (self.world_size,)),
             init_device_mesh(
-                device_type.type,
+                device_type,
                 (2, self.world_size // 2),
                 mesh_dim_names=("dp_replicate", "dp_shard"),
             ),
         ]
         self.run_subtests(
             {"mesh": meshes, "reshard_after_forward": [True, False, 2]},
-            self._test_train_parity_uneven_shard_dim1,
+            functools.partial(self._test_train_parity_uneven_shard_dim1, device_type),
         )
 
     def _test_train_parity_uneven_shard_dim1(
-        self, mesh: DeviceMesh, reshard_after_forward: bool | int
+        self, device_type, mesh: DeviceMesh, reshard_after_forward: bool | int
     ):
         class FeedForward(nn.Module):
             # Stacked gate and up projections, sharded on F like w2. Scaled like
@@ -2058,7 +2096,7 @@ class TestFullyShardShardPlacementFnMultiThread(FSDPTestMultiThread):
             for microbatch_idx in range(num_microbatches):
                 # HSDP accumulates reduce-scatter outputs until the all-reduce
                 model.set_requires_all_reduce(microbatch_idx == num_microbatches - 1)
-                inp = torch.randn((4, 8), device=device_type.type)
+                inp = torch.randn((4, 8), device=device_type)
                 ref_loss = ref_model(inp).sum()
                 loss = model(inp).sum()
                 self.assertEqual(loss, ref_loss)
@@ -2077,19 +2115,20 @@ class TestFullyShardShardPlacementFnMultiThread(FSDPTestMultiThread):
             ref_optim.zero_grad()
             optim.zero_grad()
 
-    def test_uneven_shard_dim1_load_state_dict_assign(self):
+    def test_uneven_shard_dim1_load_state_dict_assign(self, device):
         # distribute_tensor leaves rank 3's empty (4, 0) shard of a (4, 5) weight
         # with the strides of the tensor it views, so FSDP gives it the
         # contiguous strides of its gradient, as fused optimizers require
+        device_type = torch.device(device).type
         model = nn.Linear(5, 4, bias=False, device=device_type)
         fully_shard(model, shard_placement_fn=lambda param: Shard(1))
-        weight = torch.randn((4, 5), device=device_type.type)
+        weight = torch.randn((4, 5), device=device_type)
         dist.broadcast(weight, src=0)
         sharded_weight = distribute_tensor(
             weight, model.weight.device_mesh, model.weight.placements
         )
         model.load_state_dict({"weight": sharded_weight}, assign=True)
-        model(torch.randn((2, 5), device=device_type.type)).sum().backward()
+        model(torch.randn((2, 5), device=device_type)).sum().backward()
         self.assertEqual(
             model.weight.to_local().stride(), model.weight.grad.to_local().stride()
         )
@@ -2108,26 +2147,28 @@ class TestFullyShardGradientAccumulation(FSDPTestContinuous):
 
     @skip_if_lt_x_gpu(2, allow_cpu=True)
     def test_train_parity_with_shared_params(self, device):
+        device_type = torch.device(device).type
         self.run_subtests(
             {
                 "reshard_after_forward": [False, True],
                 "use_activation_checkpointing": [False, True],
             },
-            self._test_train_shared_params,
+            functools.partial(self._test_train_shared_params, device_type),
         )
 
     def _test_train_shared_params(
         self,
+        device_type: str,
         reshard_after_forward: bool,
         use_activation_checkpointing: bool,
     ):
         torch.manual_seed(42)
         model_args = ModelArgs(n_layers=3, dropout_p=0.0, weight_tying=True)
         model = Transformer(model_args)
-        ref_model = copy.deepcopy(model).to(self.device_type)
+        ref_model = copy.deepcopy(model).to(device_type)
         replicate(
             ref_model,
-            device_ids=_get_device_ids(self.rank),
+            device_ids=_get_device_ids(device_type, self.rank),
         )
         ref_optim = torch.optim.Adam(ref_model.parameters(), lr=1e-2)
         for module in model.modules():
@@ -2140,9 +2181,7 @@ class TestFullyShardGradientAccumulation(FSDPTestContinuous):
 
         torch.manual_seed(42 + self.rank + 1)
         for iter_idx in range(10):
-            inp = torch.randint(
-                0, model_args.vocab_size, (2, 16), device=self.device_type
-            )
+            inp = torch.randint(0, model_args.vocab_size, (2, 16), device=device_type)
             losses: list[torch.Tensor] = []
             for _model, _optim in ((ref_model, ref_optim), (model, optim)):
                 _optim.zero_grad(set_to_none=(iter_idx % 2 == 0))
@@ -2157,13 +2196,15 @@ class TestFullyShardGradientAccumulation(FSDPTestContinuous):
         Test that FSDP2 correctly handles tied weights with uneven sharding
         when tied modules are placed in the same FSDP group.
         """
+        device_type = torch.device(device).type
         self.run_subtests(
             {"reshard_after_forward": [True, False]},
-            self._test_train_shared_params_uneven_shard,
+            functools.partial(self._test_train_shared_params_uneven_shard, device_type),
         )
 
     def _test_train_shared_params_uneven_shard(
         self,
+        device_type: str,
         reshard_after_forward: bool,
     ):
         hidden_size = 16
@@ -2197,7 +2238,7 @@ class TestFullyShardGradientAccumulation(FSDPTestContinuous):
 
         torch.manual_seed(42 + self.rank)
         for _ in range(10):
-            ids = torch.randint(0, vocab_size, (2, 8), device=self.device_type)
+            ids = torch.randint(0, vocab_size, (2, 8), device=device_type)
             logits = model(ids)
             loss = nn.functional.cross_entropy(
                 logits.view(-1, vocab_size).float(), ids.view(-1)
@@ -2223,6 +2264,7 @@ class TestFullyShardGradientAccumulation(FSDPTestContinuous):
         Test that applying fully_shard to modules with shared parameters
         in separate calls raises an error at lazy init (first forward).
         """
+        device_type = torch.device(device).type
         hidden_size = 16
         vocab_size = 17
 
@@ -2240,7 +2282,7 @@ class TestFullyShardGradientAccumulation(FSDPTestContinuous):
         fully_shard(model.tok_embeddings)
         fully_shard(model.output)
         fully_shard(model)
-        ids = torch.randint(0, vocab_size, (2, 8), device=self.device_type)
+        ids = torch.randint(0, vocab_size, (2, 8), device=device_type)
         with self.assertRaisesRegex(ValueError, "already managed by another"):
             model(ids)
 
@@ -2250,6 +2292,7 @@ class TestFullyShardGradientAccumulation(FSDPTestContinuous):
         Test that layer-by-layer materialize+shard+GC does not trigger a
         false-positive duplicate parameter error from id() reuse.
         """
+        device_type = torch.device(device).type
         dim = 16
         n_blocks = 8
 
@@ -2272,29 +2315,30 @@ class TestFullyShardGradientAccumulation(FSDPTestContinuous):
                     x = block(x)
                 return x
 
-        model = LayerByLayerModel().to(self.device_type)
+        model = LayerByLayerModel().to(device_type)
         for _ in range(n_blocks):
-            block = SimpleBlock().to(self.device_type)
+            block = SimpleBlock().to(device_type)
             model.blocks.append(block)
             fully_shard(block)
             gc.collect()
 
         fully_shard(model)
 
-        x = torch.randn(2, 4, dim, device=self.device_type)
+        x = torch.randn(2, 4, dim, device=device_type)
         out = model(x)
         out.sum().backward()
 
     @skip_if_lt_x_gpu(2, allow_cpu=True)
     def test_train_parity_hsdp(self, device):
+        device_type = torch.device(device).type
         shard_size = 2 if self.world_size > 2 else 1
         replicate_size = self.world_size // shard_size
         global_mesh = init_device_mesh(
-            self.device_type,
+            device_type,
             (replicate_size, shard_size),
             mesh_dim_names=("dp_replicate", "dp_shard"),
         )
-        primary_offload = CPUOffloadPolicy(pin_memory=(self.device_type != "cpu"))
+        primary_offload = CPUOffloadPolicy(pin_memory=(device_type != "cpu"))
         self.run_subtests(
             {
                 "reshard_after_forward": [False, True],
@@ -2303,9 +2347,9 @@ class TestFullyShardGradientAccumulation(FSDPTestContinuous):
                 "sync_gradients_at_last_batch": [True, False],
                 "offload_policy": [primary_offload],
             },
-            functools.partial(self._test_train_parity_hsdp, global_mesh),
+            functools.partial(self._test_train_parity_hsdp, device_type, global_mesh),
         )
-        if self.device_type != "cpu":
+        if device_type != "cpu":
             self.run_subtests(
                 {
                     "reshard_after_forward": [True],
@@ -2314,7 +2358,9 @@ class TestFullyShardGradientAccumulation(FSDPTestContinuous):
                     "sync_gradients_at_last_batch": [True, False],
                     "offload_policy": [CPUOffloadPolicy(pin_memory=False)],
                 },
-                functools.partial(self._test_train_parity_hsdp, global_mesh),
+                functools.partial(
+                    self._test_train_parity_hsdp, device_type, global_mesh
+                ),
             )
             self.run_subtests(
                 {
@@ -2325,11 +2371,14 @@ class TestFullyShardGradientAccumulation(FSDPTestContinuous):
                     "offload_policy": [OffloadPolicy()],
                     "reduce_buffers_in_current_stream": [True],
                 },
-                functools.partial(self._test_train_parity_hsdp, global_mesh),
+                functools.partial(
+                    self._test_train_parity_hsdp, device_type, global_mesh
+                ),
             )
 
     def _test_train_parity_hsdp(
         self,
+        device_type: str,
         global_mesh: DeviceMesh,
         reshard_after_forward: bool,
         use_activation_checkpointing: bool,
@@ -2340,7 +2389,7 @@ class TestFullyShardGradientAccumulation(FSDPTestContinuous):
     ):
         # pin_memory requires an accelerator, skip on CPU
         if (
-            self.device_type == "cpu"
+            device_type == "cpu"
             and isinstance(offload_policy, CPUOffloadPolicy)
             and offload_policy.pin_memory
         ):
@@ -2352,10 +2401,10 @@ class TestFullyShardGradientAccumulation(FSDPTestContinuous):
             MLP(mlp_dim),
             MLP(mlp_dim, dim_multiplier=3),
         )
-        ref_model = copy.deepcopy(model).to(self.device_type)
+        ref_model = copy.deepcopy(model).to(device_type)
         replicate(
             ref_model,
-            device_ids=_get_device_ids(self.rank),
+            device_ids=_get_device_ids(device_type, self.rank),
         )
         ref_optim = torch.optim.Adam(ref_model.parameters(), lr=1e-2)
         for mlp in model:
@@ -2377,7 +2426,7 @@ class TestFullyShardGradientAccumulation(FSDPTestContinuous):
         optim = torch.optim.Adam(model.parameters(), lr=1e-2)
         check_sharded_parity(self, ref_model, model)
         torch.manual_seed(42 + self.rank + 1)
-        device = self.device_type
+        device = device_type
         num_microbatches = 3
         for iter_idx in range(3):
             for microbatch_idx in range(num_microbatches):
@@ -2398,18 +2447,19 @@ class TestFullyShardGradientAccumulation(FSDPTestContinuous):
 
     @skip_if_lt_x_gpu(2, allow_cpu=True)
     def test_manual_backward_finalization(self, device):
+        device_type = torch.device(device).type
         torch.manual_seed(42)
         model = nn.Sequential(
             nn.Linear(8, 8, bias=False),
             nn.Linear(8, 8, bias=False),
-        ).to(self.device_type)
+        ).to(device_type)
         ref_model = copy.deepcopy(model)
         fully_shard(model[0], reshard_after_forward=False)
         fully_shard(model[1], reshard_after_forward=False)
         fully_shard(model, reshard_after_forward=False)
 
         torch.manual_seed(42 + self.rank)
-        inputs = [torch.randn(4, 8, device=self.device_type) for _ in range(3)]
+        inputs = [torch.randn(4, 8, device=device_type) for _ in range(3)]
         model.set_manual_backward_finalization(True)
         model.set_reshard_after_backward(False)
         # Defer all gradient reduction until finalization.
@@ -2464,14 +2514,15 @@ class TestFullyShardGradientAccumulation(FSDPTestContinuous):
 
     @skip_if_lt_x_gpu(2, allow_cpu=True)
     def test_manual_backward_finalization_respects_gradient_sync(self, device):
+        device_type = torch.device(device).type
         torch.manual_seed(42)
-        model = nn.Linear(8, 8, bias=False).to(self.device_type)
+        model = nn.Linear(8, 8, bias=False).to(device_type)
         ref_model = copy.deepcopy(model)
         fully_shard(model, reshard_after_forward=False)
         model.set_manual_backward_finalization(True)
 
         torch.manual_seed(42 + self.rank)
-        inputs = [torch.randn(4, 8, device=self.device_type) for _ in range(2)]
+        inputs = [torch.randn(4, 8, device=device_type) for _ in range(2)]
         with CommDebugMode() as comm_mode:
             model.set_requires_gradient_sync(False)
             model(inputs[0]).sum().backward()
@@ -2490,20 +2541,22 @@ class TestFullyShardGradientAccumulation(FSDPTestContinuous):
 
     @skip_if_lt_x_gpu(2, allow_cpu=True)
     def test_manual_backward_finalization_requires_root(self, device):
+        device_type = torch.device(device).type
         model = nn.Sequential(
             nn.Linear(8, 8, bias=False),
             nn.Linear(8, 8, bias=False),
-        ).to(self.device_type)
+        ).to(device_type)
         fully_shard(model[0])
         fully_shard(model[1])
         fully_shard(model)
         model[0].set_manual_backward_finalization(True)
         with self.assertRaisesRegex(RuntimeError, "must be called on the root"):
-            model(torch.randn(4, 8, device=self.device_type))
+            model(torch.randn(4, 8, device=device_type))
 
     @skip_if_lt_x_gpu(2, allow_cpu=True)
     def test_manual_backward_finalization_call_order(self, device):
-        model = nn.Linear(8, 8, bias=False).to(self.device_type)
+        device_type = torch.device(device).type
+        model = nn.Linear(8, 8, bias=False).to(device_type)
         fully_shard(model, reshard_after_forward=False)
         model.set_manual_backward_finalization(True)
         errors = []
@@ -2516,7 +2569,7 @@ class TestFullyShardGradientAccumulation(FSDPTestContinuous):
                 errors.append(str(error))
             return grad
 
-        output = model(torch.randn(4, 8, device=self.device_type))
+        output = model(torch.randn(4, 8, device=device_type))
         output.register_hook(finalize_in_backward)
         output.sum().backward()
         self.assertEqual(len(errors), 1)
@@ -2526,11 +2579,12 @@ class TestFullyShardGradientAccumulation(FSDPTestContinuous):
 
     @skip_if_lt_x_gpu(2, allow_cpu=True)
     def test_manual_backward_finalization_async_validation_recovery(self, device):
+        device_type = torch.device(device).type
         model = fully_shard(
-            nn.Linear(8, 8, bias=False).to(self.device_type),
+            nn.Linear(8, 8, bias=False).to(device_type),
             reshard_after_forward=False,
         )
-        input_tensor = torch.randn(4, 8, device=self.device_type)
+        input_tensor = torch.randn(4, 8, device=device_type)
         model(input_tensor).sum().backward()
 
         with self.assertRaisesRegex(RuntimeError, "requires manual"):
@@ -2560,7 +2614,8 @@ class TestFullyShardGradientAccumulation(FSDPTestContinuous):
     @skip_if_lt_x_gpu(2, allow_cpu=True)
     @parametrize("initial_mode", [False, True])
     def test_manual_backward_finalization_mode_is_fixed(self, device, initial_mode):
-        model = nn.Linear(8, 8, bias=False).to(self.device_type)
+        device_type = torch.device(device).type
+        model = nn.Linear(8, 8, bias=False).to(device_type)
         fully_shard(model, reshard_after_forward=False)
         model.set_manual_backward_finalization(initial_mode)
         errors = []
@@ -2572,7 +2627,7 @@ class TestFullyShardGradientAccumulation(FSDPTestContinuous):
                 errors.append(str(error))
             return grad
 
-        loss = model(torch.randn(4, 8, device=self.device_type)).sum()
+        loss = model(torch.randn(4, 8, device=device_type)).sum()
         loss.register_hook(change_mode)
         loss.backward()
         self.assertEqual(len(errors), 1)
@@ -2588,9 +2643,10 @@ class TestFullyShardGradientAccumulation(FSDPTestContinuous):
 
     @skip_if_lt_x_gpu(2, allow_cpu=True)
     def test_manual_backward_finalization_partial_group(self, device):
+        device_type = torch.device(device).type
         dim, vocab_size, num_chunks = 32, 128, 2
         torch.manual_seed(42)
-        model = ChunkedHeadModel(dim, vocab_size, tie=False).to(self.device_type)
+        model = ChunkedHeadModel(dim, vocab_size, tie=False).to(device_type)
         ref_model = copy.deepcopy(model)
         fully_shard(model.embed, reshard_after_forward=False)
         fully_shard(model.body, reshard_after_forward=False)
@@ -2598,7 +2654,7 @@ class TestFullyShardGradientAccumulation(FSDPTestContinuous):
         fully_shard(model, reshard_after_forward=False)
 
         torch.manual_seed(42 + self.rank)
-        tokens = torch.randint(0, vocab_size, (2, 16), device=self.device_type)
+        tokens = torch.randint(0, vocab_size, (2, 16), device=device_type)
         model.set_manual_backward_finalization(True)
         model.set_requires_gradient_sync(False)
         model.set_reshard_after_backward(False)
@@ -2624,18 +2680,19 @@ class TestFullyShardGradientAccumulation(FSDPTestContinuous):
 
     @skip_if_lt_x_gpu(2, allow_cpu=True)
     def test_manual_backward_finalization_with_reshard_after_backward(self, device):
+        device_type = torch.device(device).type
         torch.manual_seed(42)
         model = nn.Sequential(
             nn.Linear(8, 8, bias=False),
             nn.Linear(8, 8, bias=False),
-        ).to(self.device_type)
+        ).to(device_type)
         ref_model = copy.deepcopy(model)
         fully_shard(model[0])
         fully_shard(model[1])
         fully_shard(model)
 
         torch.manual_seed(42 + self.rank)
-        inputs = [torch.randn(4, 8, device=self.device_type) for _ in range(2)]
+        inputs = [torch.randn(4, 8, device=device_type) for _ in range(2)]
         model.set_manual_backward_finalization(True)
         model.set_requires_gradient_sync(False)
         for input_tensor in inputs:
@@ -2656,6 +2713,7 @@ class TestFullyShardGradientAccumulation(FSDPTestContinuous):
 
     @skip_if_lt_x_gpu(2)
     def test_manual_backward_finalization_mixed_precision_accumulation(self, device):
+        device_type = torch.device(device).type
         mp_policy = MixedPrecisionPolicy(
             param_dtype=torch.bfloat16,
             reduce_dtype=torch.float32,
@@ -2664,7 +2722,7 @@ class TestFullyShardGradientAccumulation(FSDPTestContinuous):
         model = nn.Sequential(
             nn.Linear(8, 8, bias=False),
             nn.Linear(8, 8, bias=False),
-        ).to(self.device_type)
+        ).to(device_type)
         ref_model = copy.deepcopy(model)
         for target_model in (model, ref_model):
             fully_shard(
@@ -2684,7 +2742,7 @@ class TestFullyShardGradientAccumulation(FSDPTestContinuous):
             )
 
         torch.manual_seed(42 + self.rank)
-        inputs = [torch.randn(4, 8, device=self.device_type) for _ in range(3)]
+        inputs = [torch.randn(4, 8, device=device_type) for _ in range(3)]
         model.set_manual_backward_finalization(True)
         model.set_requires_gradient_sync(False)
         for input_tensor in inputs:
@@ -2712,7 +2770,8 @@ class TestFullyShardGradientAccumulation(FSDPTestContinuous):
 
     @skip_if_lt_x_gpu(2, allow_cpu=True)
     def test_manual_backward_finalization_async_before_first_forward(self, device):
-        model = fully_shard(nn.Linear(8, 8, bias=False).to(self.device_type))
+        device_type = torch.device(device).type
+        model = fully_shard(nn.Linear(8, 8, bias=False).to(device_type))
 
         handle = model.finalize_backward(async_op=True)
         self.assertIsInstance(handle, GradientReductionHandle)
@@ -2721,18 +2780,19 @@ class TestFullyShardGradientAccumulation(FSDPTestContinuous):
 
     @skip_if_lt_x_gpu(2, allow_cpu=True)
     def test_manual_backward_finalization_async(self, device):
+        device_type = torch.device(device).type
         torch.manual_seed(42)
         model = nn.Sequential(
             nn.Linear(8, 8, bias=False),
             nn.Linear(8, 8, bias=False),
-        ).to(self.device_type)
+        ).to(device_type)
         ref_model = copy.deepcopy(model)
         fully_shard(model[0], reshard_after_forward=False)
         fully_shard(model[1], reshard_after_forward=False)
         fully_shard(model, reshard_after_forward=False)
 
         torch.manual_seed(42 + self.rank)
-        inputs = [torch.randn(4, 8, device=self.device_type) for _ in range(3)]
+        inputs = [torch.randn(4, 8, device=device_type) for _ in range(3)]
         model.set_manual_backward_finalization(True)
         model.set_reshard_after_backward(False)
         model.set_requires_gradient_sync(False)
@@ -2766,60 +2826,18 @@ class TestFullyShardGradientAccumulation(FSDPTestContinuous):
             self.assertIsNotNone(param.grad)
             self.assertEqual(ref_param.grad, param.grad.full_tensor())
 
-    @skip_if_lt_x_gpu(2)
-    @unittest.skipIf(device_type.type != "cuda", "CUDA stream test requires CUDA")
-    def test_manual_backward_finalization_async_cross_stream(self, device):
-        model = nn.Sequential(
-            nn.Linear(8, 8, bias=False),
-            nn.Linear(8, 8, bias=False),
-        ).to(self.device_type)
-        fully_shard(model[0], reshard_after_forward=False)
-        fully_shard(model[1], reshard_after_forward=False)
-        fully_shard(model, reshard_after_forward=False)
-
-        model.set_manual_backward_finalization(True)
-        device_module = torch.get_device_module(self.device_type)
-        current_stream = device_module.current_stream()
-        backward_stream = device_module.Stream()
-        backward_stream.wait_stream(current_stream)
-        with device_module.stream(backward_stream):
-            model(torch.randn(4, 8, device=self.device_type)).sum().backward()
-
-        state = model._get_fsdp_state()
-        self.assertGreater(len(state._comm_ctx.reduce_scatter_states), 0)
-        self.assertTrue(
-            all(
-                reduction.allocation_stream == backward_stream
-                for reduction in state._comm_ctx.reduce_scatter_states
-            )
-        )
-        finalize_stream = device_module.Stream()
-        finalize_stream.wait_stream(backward_stream)
-        with device_module.stream(finalize_stream):
-            handle = model.finalize_backward(async_op=True)
-
-        wait_stream = device_module.Stream()
-        with device_module.stream(wait_stream):
-            handle.wait()
-            grad_norm = torch.linalg.vector_norm(
-                torch.stack(
-                    [param.grad.to_local().norm() for param in model.parameters()]
-                )
-            )
-        wait_stream.synchronize()
-        self.assertTrue(torch.isfinite(grad_norm))
-
     @skip_if_lt_x_gpu(2, allow_cpu=True)
     def test_manual_backward_finalization_invalidates_handle_on_reset(self, device):
+        device_type = torch.device(device).type
         model = fully_shard(
-            nn.Linear(8, 8, bias=False).to(self.device_type),
+            nn.Linear(8, 8, bias=False).to(device_type),
             reshard_after_forward=False,
         )
         model.set_manual_backward_finalization(True)
 
         def start_reduction():
             model.set_requires_gradient_sync(False)
-            model(torch.randn(4, 8, device=self.device_type)).sum().backward()
+            model(torch.randn(4, 8, device=device_type)).sum().backward()
             model.set_requires_gradient_sync(True)
             return model.finalize_backward(async_op=True)
 
@@ -2839,9 +2857,10 @@ class TestFullyShardGradientAccumulation(FSDPTestContinuous):
 
     @skip_if_lt_x_gpu(2, allow_cpu=True)
     def test_manual_backward_finalization_rejects_shared_context_overlap(self, device):
+        device_type = torch.device(device).type
         models = [
             fully_shard(
-                nn.Linear(8, 8, bias=False).to(self.device_type),
+                nn.Linear(8, 8, bias=False).to(device_type),
                 reshard_after_forward=False,
             )
             for _ in range(2)
@@ -2852,7 +2871,7 @@ class TestFullyShardGradientAccumulation(FSDPTestContinuous):
         share_comm_ctx(models)
 
         models[0].set_requires_gradient_sync(False)
-        models[0](torch.randn(4, 8, device=self.device_type)).sum().backward()
+        models[0](torch.randn(4, 8, device=device_type)).sum().backward()
         models[0].set_requires_gradient_sync(True)
         handle = models[0].finalize_backward(async_op=True)
 
@@ -2866,19 +2885,23 @@ class TestFullyShardGradientAccumulation(FSDPTestContinuous):
 
     @skip_if_lt_x_gpu(2)
     def test_manual_backward_finalization_persistent_reduce_scatter_input(self, device):
+        device_type = torch.device(device).type
         self.run_subtests(
             {"async_op": [False, True]},
-            self._test_manual_backward_finalization_persistent_reduce_scatter_input,
+            functools.partial(
+                self._test_manual_backward_finalization_persistent_reduce_scatter_input,
+                device_type,
+            ),
         )
 
     def _test_manual_backward_finalization_persistent_reduce_scatter_input(
-        self, async_op: bool
+        self, device_type, async_op: bool
     ) -> None:
         torch.manual_seed(42)
         model = nn.Sequential(
             nn.Linear(8, 8, bias=False),
             nn.Linear(8, 8, bias=False),
-        ).to(self.device_type)
+        ).to(device_type)
         ref_model = copy.deepcopy(model)
         fully_shard(model[0], reshard_after_forward=False)
         fully_shard(model[1], reshard_after_forward=False)
@@ -2890,7 +2913,7 @@ class TestFullyShardGradientAccumulation(FSDPTestContinuous):
         model.set_manual_backward_finalization(True)
         model.set_requires_gradient_sync(False)
         torch.manual_seed(42 + self.rank)
-        inputs = [torch.randn(4, 8, device=self.device_type) for _ in range(2)]
+        inputs = [torch.randn(4, 8, device=device_type) for _ in range(2)]
         for input_tensor in inputs:
             model(input_tensor).sum().backward()
         model.set_requires_gradient_sync(True)
@@ -2909,67 +2932,19 @@ class TestFullyShardGradientAccumulation(FSDPTestContinuous):
             self.assertIsInstance(param, DTensor)
             self.assertEqual(ref_param.grad, param.grad.full_tensor())
 
-    @skip_if_lt_x_gpu(2)
-    @unittest.skipIf(device_type.type != "cuda", "CUDA stream test requires CUDA")
-    def test_manual_backward_finalization_recycles_across_streams(self, device):
-        torch.manual_seed(42)
-        model = nn.Sequential(
-            nn.Linear(8, 8, bias=False),
-            nn.Linear(8, 8, bias=False),
-        ).to(self.device_type)
-        ref_model = copy.deepcopy(model)
-        fully_shard(model[0], reshard_after_forward=False)
-        fully_shard(model[1], reshard_after_forward=False)
-        fully_shard(model, reshard_after_forward=False)
-        comm = _PersistentInputReduceScatter()
-        model[0].set_custom_reduce_scatter(comm)
-        model[1].set_custom_reduce_scatter(comm)
-        model.set_manual_backward_finalization(True)
-        model.set_reshard_after_backward(False)
-        model[0].set_requires_gradient_sync(False)
-
-        input_tensor = torch.randn(4, 8, device=self.device_type)
-        device_module = torch.get_device_module(self.device_type)
-        backward_stream = device_module.Stream()
-        backward_stream.wait_stream(device_module.current_stream())
-        with device_module.stream(backward_stream):
-            model(input_tensor).sum().backward()
-
-        state = model._get_fsdp_state()
-        self.assertEqual(len(state._comm_ctx.reduce_scatter_states), 1)
-        self.assertEqual(
-            state._comm_ctx.reduce_scatter_states[0].allocation_stream,
-            backward_stream,
-        )
-        model[0].set_requires_gradient_sync(True)
-        model.set_reshard_after_backward(True)
-        finalize_stream = device_module.Stream()
-        finalize_stream.wait_stream(backward_stream)
-        with device_module.stream(finalize_stream):
-            handle = model.finalize_backward(async_op=True)
-
-        with device_module.stream(device_module.Stream()):
-            handle.wait()
-        device_module.synchronize()
-
-        ref_model(input_tensor).sum().backward()
-        for ref_param, param in zip(ref_model.parameters(), model.parameters()):
-            dist.all_reduce(ref_param.grad, op=dist.ReduceOp.AVG)
-            self.assertIsInstance(param, DTensor)
-            self.assertEqual(ref_param.grad, param.grad.full_tensor())
-
     @skip_if_lt_x_gpu(4, allow_cpu=True)
     def test_manual_backward_finalization_rejects_partial_all_reduce(self, device):
+        device_type = torch.device(device).type
         mesh = init_device_mesh(
-            self.device_type,
+            device_type,
             (2, 2),
             mesh_dim_names=("dp_replicate", "dp_shard"),
         )
-        model = nn.Linear(8, 8, bias=False).to(self.device_type)
+        model = nn.Linear(8, 8, bias=False).to(device_type)
         fully_shard(model, mesh=mesh)
         model.set_manual_backward_finalization(True)
         model.set_requires_all_reduce(False)
-        input_tensor = torch.randn(4, 8, device=self.device_type, requires_grad=True)
+        input_tensor = torch.randn(4, 8, device=device_type, requires_grad=True)
         model(input_tensor).sum().backward()
         with self.assertRaisesRegex(
             RuntimeError,
@@ -2980,7 +2955,7 @@ class TestFullyShardGradientAccumulation(FSDPTestContinuous):
 
         model.set_manual_backward_finalization(True)
         model.set_requires_gradient_sync(False)
-        model(torch.randn(4, 8, device=self.device_type)).sum().backward()
+        model(torch.randn(4, 8, device=device_type)).sum().backward()
         model.set_requires_gradient_sync(True)
         model.set_requires_all_reduce(False)
         with self.assertRaisesRegex(
@@ -2996,14 +2971,13 @@ class TestFullyShardGradientAccumulation(FSDPTestContinuous):
         Tests gradient accumulation with/without gradient reduction and
         with/without resharding after backward.
         """
-        meshes = [
-            init_device_mesh(self.device_type, (self.world_size,))
-        ]  # always test FSDP
+        device_type = torch.device(device).type
+        meshes = [init_device_mesh(device_type, (self.world_size,))]  # always test FSDP
         if self.world_size == 4:  # test HSDP too if enough GPUs
             shard_size, replicate_size = 2, 2
             meshes.append(
                 init_device_mesh(
-                    self.device_type,
+                    device_type,
                     (replicate_size, shard_size),
                     mesh_dim_names=("dp_replicate", "dp_shard"),
                 )
@@ -3025,7 +2999,7 @@ class TestFullyShardGradientAccumulation(FSDPTestContinuous):
                 # microbatch until the last microbatch
                 "reduce_scatter_only": [False, True],
             },
-            self._test_gradient_accumulation,
+            functools.partial(self._test_gradient_accumulation, device_type),
         )
         # On the (2, 2) HSDP mesh, shard_mesh_size == 2 so reshard_after_forward=2
         # is equivalent to True (already covered above). Run the integer path on
@@ -3039,11 +3013,12 @@ class TestFullyShardGradientAccumulation(FSDPTestContinuous):
                 "offload_policy": [OffloadPolicy()],
                 "reduce_scatter_only": [False],
             },
-            self._test_gradient_accumulation,
+            functools.partial(self._test_gradient_accumulation, device_type),
         )
 
     def _test_gradient_accumulation(
         self,
+        device_type: str,
         mesh: DeviceMesh,
         reshard_after_forward: bool | int,
         mode: str,
@@ -3065,7 +3040,7 @@ class TestFullyShardGradientAccumulation(FSDPTestContinuous):
             return  # skip since not common or applicable
         # pin_memory requires an accelerator, skip on CPU
         if (
-            self.device_type == "cpu"
+            device_type == "cpu"
             and isinstance(offload_policy, CPUOffloadPolicy)
             and offload_policy.pin_memory
         ):
@@ -3078,7 +3053,7 @@ class TestFullyShardGradientAccumulation(FSDPTestContinuous):
         modules = [nn.Linear(lin_dim, lin_dim)]
         modules.extend(MLP(lin_dim) for _ in range(num_mlps))
         model = nn.Sequential(*modules)
-        ref_model = copy.deepcopy(model).to(self.device_type)
+        ref_model = copy.deepcopy(model).to(device_type)
         fully_shard_fn = functools.partial(
             fully_shard,
             mesh=mesh,
@@ -3121,7 +3096,7 @@ class TestFullyShardGradientAccumulation(FSDPTestContinuous):
             for microbatch_idx in range(num_microbatches):
                 is_last_microbatch = microbatch_idx == num_microbatches - 1
                 set_backward_flags(model, is_last_microbatch)
-                inp = torch.randn(batch_size, lin_dim, device=self.device_type)
+                inp = torch.randn(batch_size, lin_dim, device=device_type)
                 losses: list[torch.Tensor] = []
                 for _model in (ref_model, model):
                     with CommDebugMode() as comm_mode:
@@ -3194,21 +3169,22 @@ class TestFullyShardGradientAccumulation(FSDPTestContinuous):
 
     @skip_if_lt_x_gpu(2, allow_cpu=True)
     def test_1f1b_microbatching(self, device):
+        device_type = torch.device(device).type
         self.run_subtests(
             {
                 "use_explicit_unshard": [False, True],
                 "reshard_after_backward": [False, True],
             },
-            self._test_1f1b_microbatching,
+            functools.partial(self._test_1f1b_microbatching, device_type),
         )
 
     def _test_1f1b_microbatching(
-        self, use_explicit_unshard: bool, reshard_after_backward: bool
+        self, device_type, use_explicit_unshard: bool, reshard_after_backward: bool
     ):
         torch.manual_seed(42)
         model_args = ModelArgs(dropout_p=0.0)
         model = Transformer(model_args)
-        ref_model = copy.deepcopy(model).to(self.device_type)
+        ref_model = copy.deepcopy(model).to(device_type)
         ref_optim = torch.optim.AdamW(ref_model.parameters(), lr=1e-2)
         for module in model.modules():
             if isinstance(module, TransformerBlock):
@@ -3224,7 +3200,7 @@ class TestFullyShardGradientAccumulation(FSDPTestContinuous):
                 0,
                 model_args.vocab_size,
                 (local_batch_size, 16),
-                device=self.device_type,
+                device=device_type,
             )
             for _ in range(num_microbatches)
         ]
@@ -3272,12 +3248,12 @@ class TestFullyShardNDTraining(FSDPTest):
             return min_world_size
         return min(min_world_size, torch.get_device_module(device_type).device_count())
 
-    def init_global_mesh(self) -> DeviceMesh:
+    def init_global_mesh(self, device_type) -> DeviceMesh:
         # Prefer to test with >=8 GPUs, but for 2 GPUs, use 2-way TP
         dp_size = 2 if self.world_size > 2 else 1
         pp_size = 2 if self.world_size > 4 else 1
         return init_device_mesh(
-            self.device_type,
+            device_type,
             (pp_size, dp_size, self.world_size // (dp_size * pp_size)),
             mesh_dim_names=("pp", "dp", "tp"),
         )
@@ -3285,7 +3261,8 @@ class TestFullyShardNDTraining(FSDPTest):
     @skip_if_lt_x_gpu(4, allow_cpu=True)
     @skip_if_rocm_ver_lessthan_multiprocess((10, 1))
     def test_2d_mlp_with_nd_mesh(self, device):
-        global_mesh = self.init_global_mesh()
+        device_type = torch.device(device).type
+        global_mesh = self.init_global_mesh(device_type)
         self.run_subtests(
             {
                 "reshard_after_forward": [False, True],
@@ -3293,11 +3270,12 @@ class TestFullyShardNDTraining(FSDPTest):
                 "mlp_dim": [3, 5, 16, 17],
                 "foreach": [False],
             },
-            functools.partial(self._test_2d_mlp_with_nd_mesh, global_mesh),
+            functools.partial(self._test_2d_mlp_with_nd_mesh, device_type, global_mesh),
         )
 
     def _test_2d_mlp_with_nd_mesh(
         self,
+        device_type: str,
         global_mesh: DeviceMesh,
         reshard_after_forward: bool,
         use_activation_checkpointing: bool,
@@ -3313,10 +3291,10 @@ class TestFullyShardNDTraining(FSDPTest):
 
         torch.manual_seed(42)
         model = MLPStack(mlp_dim)
-        ref_model = copy.deepcopy(model).to(self.device_type)
+        ref_model = copy.deepcopy(model).to(device_type)
         replicate(
             ref_model,
-            device_ids=_get_device_ids(self.rank),
+            device_ids=_get_device_ids(device_type, self.rank),
             process_group=dp_pg,
         )
         ref_optim = torch.optim.Adam(ref_model.parameters(), lr=1e-2, foreach=foreach)
@@ -3329,7 +3307,7 @@ class TestFullyShardNDTraining(FSDPTest):
         optim = torch.optim.Adam(model.parameters(), lr=1e-2, foreach=foreach)
 
         torch.manual_seed(42 + dp_pg.rank() + 1)
-        device = self.device_type
+        device = device_type
         for iter_idx in range(4):
             inp = torch.randn((8, mlp_dim), device=device)
             losses: list[torch.Tensor] = []
@@ -3354,6 +3332,7 @@ class TestFullyShardNDTraining(FSDPTest):
         # processes exit, and the meshes depend only on tp_degree and
         # dp_replicate, so build them once rather than once per subtest, and
         # give each configuration its own test (and so its own processes).
+        device_type = torch.device(device).type
         self._parallel_meshes = {}
         self.run_subtests(
             {
@@ -3361,10 +3340,10 @@ class TestFullyShardNDTraining(FSDPTest):
                 "dp_replicate": [dp_replicate],
                 "reshard_non_layer_modules": [False, True, 2],
             },
-            self._test_shard_placement_fn_tp_ep,
+            functools.partial(self._test_shard_placement_fn_tp_ep, device_type),
         )
 
-    def _init_parallel_meshes(self, tp_degree, dp_replicate, ep_degree):
+    def _init_parallel_meshes(self, device_type, tp_degree, dp_replicate, ep_degree):
         """Build the TP, DP, EP, and EFSDP meshes and mesh infos.
 
         Returns (tp_mesh, dp_mesh, ep_mesh, efsdp_mesh, dp_mesh_info,
@@ -3379,7 +3358,7 @@ class TestFullyShardNDTraining(FSDPTest):
         # Build tp_mesh and dp_mesh
         if dp_replicate > 1 and tp_degree > 1:
             world_mesh = init_device_mesh(
-                self.device_type,
+                device_type,
                 (dp_replicate, dp_shard_size, tp_degree),
                 mesh_dim_names=("dp_replicate", "dp_shard", "tp"),
             )
@@ -3387,14 +3366,14 @@ class TestFullyShardNDTraining(FSDPTest):
             dp_mesh = world_mesh["dp_replicate", "dp_shard"]
         elif dp_replicate > 1:
             dp_mesh = init_device_mesh(
-                self.device_type,
+                device_type,
                 (dp_replicate, dp_shard_size),
                 mesh_dim_names=("dp_replicate", "dp_shard"),
             )
             tp_mesh = None
         elif tp_degree > 1:
             world_mesh = init_device_mesh(
-                self.device_type,
+                device_type,
                 (dp_size, tp_degree),
                 mesh_dim_names=("dp", "tp"),
             )
@@ -3402,7 +3381,7 @@ class TestFullyShardNDTraining(FSDPTest):
             dp_mesh = world_mesh["dp"]
         else:
             world_mesh = init_device_mesh(
-                self.device_type,
+                device_type,
                 (self.world_size,),
                 mesh_dim_names=("world",),
             )
@@ -3445,12 +3424,12 @@ class TestFullyShardNDTraining(FSDPTest):
         )
 
     def _test_shard_placement_fn_tp_ep(
-        self, tp_degree, dp_replicate, reshard_non_layer_modules
+        self, device_type, tp_degree, dp_replicate, reshard_non_layer_modules
     ):
         ep_degree = 2
         key = (tp_degree, dp_replicate, ep_degree)
         if key not in self._parallel_meshes:
-            self._parallel_meshes[key] = self._init_parallel_meshes(*key)
+            self._parallel_meshes[key] = self._init_parallel_meshes(device_type, *key)
         result = self._parallel_meshes[key]
         if result is None:
             return
@@ -3481,7 +3460,7 @@ class TestFullyShardNDTraining(FSDPTest):
         )
         torch.manual_seed(42)
         model = Transformer(model_args)
-        ref_model = copy.deepcopy(model).to(self.device_type)
+        ref_model = copy.deepcopy(model).to(device_type)
         Transformer.parallelize(
             model, tp_mesh=tp_mesh, use_seq_parallel=False, ep_mesh=ep_mesh
         )
@@ -3538,7 +3517,7 @@ class TestFullyShardNDTraining(FSDPTest):
             0,
             model_args.vocab_size,
             (2, model_args.max_seq_len),
-            device=self.device_type,
+            device=device_type,
         )
         dp_replicate_group = (
             dp_mesh["dp_replicate"].get_group() if dp_replicate > 1 else None
@@ -3584,16 +3563,17 @@ class TestFullyShardHSDP3DTraining(FSDPTest):
             return min_world_size
         return min(min_world_size, torch.get_device_module(device_type).device_count())
 
-    def init_global_mesh(self) -> DeviceMesh:
+    def init_global_mesh(self, device_type) -> DeviceMesh:
         return init_device_mesh(
-            self.device_type,
+            device_type,
             (2, 2, 2),
             mesh_dim_names=("dp_replicate", "dp_shard", "tp"),
         )
 
     @skip_if_lt_x_gpu(8, allow_cpu=True)
     def test_3d_mlp_with_nd_mesh(self, device):
-        global_mesh = self.init_global_mesh()
+        device_type = torch.device(device).type
+        global_mesh = self.init_global_mesh(device_type)
         self.run_subtests(
             {
                 "reshard_after_forward": [False, True],
@@ -3601,11 +3581,12 @@ class TestFullyShardHSDP3DTraining(FSDPTest):
                 "mlp_dim": [3, 5, 16, 17],
                 "foreach": [False],
             },
-            functools.partial(self._test_3d_mlp_with_nd_mesh, global_mesh),
+            functools.partial(self._test_3d_mlp_with_nd_mesh, device_type, global_mesh),
         )
 
     def _test_3d_mlp_with_nd_mesh(
         self,
+        device_type: str,
         global_mesh: DeviceMesh,
         reshard_after_forward: bool,
         use_activation_checkpointing: bool,
@@ -3617,10 +3598,10 @@ class TestFullyShardHSDP3DTraining(FSDPTest):
 
         torch.manual_seed(42)
         model = MLPStack(mlp_dim)
-        ref_model = copy.deepcopy(model).to(self.device_type)
+        ref_model = copy.deepcopy(model).to(device_type)
         replicate(
             ref_model,
-            device_ids=_get_device_ids(self.rank),
+            device_ids=_get_device_ids(device_type, self.rank),
             process_group=dp_pg,
         )
         ref_optim = torch.optim.Adam(ref_model.parameters(), lr=1e-2, foreach=foreach)
@@ -3639,7 +3620,7 @@ class TestFullyShardHSDP3DTraining(FSDPTest):
         optim = torch.optim.Adam(model.parameters(), lr=1e-2, foreach=foreach)
 
         torch.manual_seed(42 + dp_pg.rank() + 1)
-        device = self.device_type
+        device = device_type
         for iter_idx in range(4):
             inp = torch.randn((8, mlp_dim), device=device)
             losses: list[torch.Tensor] = []
@@ -3660,17 +3641,18 @@ class TestFullyShardHSDP3DTraining(FSDPTest):
 
 
 class TestFullyShardWorldSize1(FSDPTestMultiThread):
-    hw_classification = HardwareClassification.GENERIC
+    hw_classification = HardwareClassification.ACCELERATOR
 
     @property
     def world_size(self) -> int:
         return 1
 
-    def test_train_parity_single_worldsize1(self):
+    def test_train_parity_single_worldsize1(self, device):
         """
         Tests train parity with DDP for a single FSDP group
         when sharding parameters on dim-0.
         """
+        device_type = torch.device(device).type
         self.run_subtests(
             {
                 "lin_shapes": [
@@ -3680,18 +3662,21 @@ class TestFullyShardWorldSize1(FSDPTestMultiThread):
                 ],
                 "use_shard_placement_fn": [False],
             },
-            self._test_train_parity_single_group,
+            functools.partial(self._test_train_parity_single_group, device_type),
         )
 
     def _test_train_parity_single_group(
-        self, lin_shapes: list[tuple[int, int]], use_shard_placement_fn: bool
+        self,
+        device_type: str,
+        lin_shapes: list[tuple[int, int]],
+        use_shard_placement_fn: bool,
     ):
         torch.manual_seed(42)
         model = nn.Sequential(
             nn.Linear(*lin_shapes[0]), nn.ReLU(), nn.Linear(*lin_shapes[1])
         )
         ref_model = copy.deepcopy(model).to(device_type)
-        replicate(ref_model, device_ids=_get_device_ids(self.rank))
+        replicate(ref_model, device_ids=_get_device_ids(device_type, self.rank))
         ref_optim = torch.optim.Adam(ref_model.parameters(), lr=1e-2)
 
         def _shard_placement_fn(param: nn.Parameter) -> Shard | None:
@@ -3701,7 +3686,7 @@ class TestFullyShardWorldSize1(FSDPTestMultiThread):
         fully_shard(model, shard_placement_fn=shard_placement_fn)
         optim = torch.optim.Adam(model.parameters(), lr=1e-2)
         torch.manual_seed(42 + self.rank + 1)
-        inp = (torch.randn((4, lin_shapes[0][0]), device=device_type.type),)
+        inp = (torch.randn((4, lin_shapes[0][0]), device=device_type),)
 
         for iter_idx in range(10):
             losses: list[torch.Tensor] = []
@@ -3723,8 +3708,108 @@ class TestFullyShardWorldSize1(FSDPTestMultiThread):
             self.assertEqual(losses[0], losses[1])
 
 
+class TestFullyShardGradientAccumulationCudaStreams(FSDPTestContinuous):
+    hw_classification = HardwareClassification.CUDA
+
+    @property
+    def world_size(self) -> int:
+        return min(4, torch.cuda.device_count())
+
+    @skip_if_lt_x_gpu(2)
+    @unittest.skipIf(not TEST_CUDA, "CUDA stream test requires CUDA")
+    def test_manual_backward_finalization_async_cross_stream(self):
+        model = nn.Sequential(
+            nn.Linear(8, 8, bias=False),
+            nn.Linear(8, 8, bias=False),
+        ).to("cuda")
+        fully_shard(model[0], reshard_after_forward=False)
+        fully_shard(model[1], reshard_after_forward=False)
+        fully_shard(model, reshard_after_forward=False)
+
+        model.set_manual_backward_finalization(True)
+        device_module = torch.get_device_module("cuda")
+        current_stream = device_module.current_stream()
+        backward_stream = device_module.Stream()
+        backward_stream.wait_stream(current_stream)
+        with device_module.stream(backward_stream):
+            model(torch.randn(4, 8, device="cuda")).sum().backward()
+
+        state = model._get_fsdp_state()
+        self.assertGreater(len(state._comm_ctx.reduce_scatter_states), 0)
+        self.assertTrue(
+            all(
+                reduction.allocation_stream == backward_stream
+                for reduction in state._comm_ctx.reduce_scatter_states
+            )
+        )
+        finalize_stream = device_module.Stream()
+        finalize_stream.wait_stream(backward_stream)
+        with device_module.stream(finalize_stream):
+            handle = model.finalize_backward(async_op=True)
+
+        wait_stream = device_module.Stream()
+        with device_module.stream(wait_stream):
+            handle.wait()
+            grad_norm = torch.linalg.vector_norm(
+                torch.stack(
+                    [param.grad.to_local().norm() for param in model.parameters()]
+                )
+            )
+        wait_stream.synchronize()
+        self.assertTrue(torch.isfinite(grad_norm))
+
+    @skip_if_lt_x_gpu(2)
+    @unittest.skipIf(not TEST_CUDA, "CUDA stream test requires CUDA")
+    def test_manual_backward_finalization_recycles_across_streams(self):
+        torch.manual_seed(42)
+        model = nn.Sequential(
+            nn.Linear(8, 8, bias=False),
+            nn.Linear(8, 8, bias=False),
+        ).to("cuda")
+        ref_model = copy.deepcopy(model)
+        fully_shard(model[0], reshard_after_forward=False)
+        fully_shard(model[1], reshard_after_forward=False)
+        fully_shard(model, reshard_after_forward=False)
+        comm = _PersistentInputReduceScatter()
+        model[0].set_custom_reduce_scatter(comm)
+        model[1].set_custom_reduce_scatter(comm)
+        model.set_manual_backward_finalization(True)
+        model.set_reshard_after_backward(False)
+        model[0].set_requires_gradient_sync(False)
+
+        input_tensor = torch.randn(4, 8, device="cuda")
+        device_module = torch.get_device_module("cuda")
+        backward_stream = device_module.Stream()
+        backward_stream.wait_stream(device_module.current_stream())
+        with device_module.stream(backward_stream):
+            model(input_tensor).sum().backward()
+
+        state = model._get_fsdp_state()
+        self.assertEqual(len(state._comm_ctx.reduce_scatter_states), 1)
+        self.assertEqual(
+            state._comm_ctx.reduce_scatter_states[0].allocation_stream,
+            backward_stream,
+        )
+        model[0].set_requires_gradient_sync(True)
+        model.set_reshard_after_backward(True)
+        finalize_stream = device_module.Stream()
+        finalize_stream.wait_stream(backward_stream)
+        with device_module.stream(finalize_stream):
+            handle = model.finalize_backward(async_op=True)
+
+        with device_module.stream(device_module.Stream()):
+            handle.wait()
+        device_module.synchronize()
+
+        ref_model(input_tensor).sum().backward()
+        for ref_param, param in zip(ref_model.parameters(), model.parameters()):
+            dist.all_reduce(ref_param.grad, op=dist.ReduceOp.AVG)
+            self.assertIsInstance(param, DTensor)
+            self.assertEqual(ref_param.grad, param.grad.full_tensor())
+
+
 class TestFullyShardCudaGraph(FSDPTestContinuous):
-    hw_classification = HardwareClassification.ACCELERATOR
+    hw_classification = HardwareClassification.CUDA
 
     @property
     def world_size(self) -> int:
@@ -3734,10 +3819,9 @@ class TestFullyShardCudaGraph(FSDPTestContinuous):
     @unittest.skipIf(
         not TEST_CUDA_GRAPH, "CUDA >= 11.0 or ROCM >= 5.3 required for graphs"
     )
-    def test_two_layer_fully_shard_cudagraph(self, device):
-        if self.device_type == "cuda":
-            torch.cuda.set_device(self.rank)
-        device = torch.device(self.device_type, self.rank)
+    def test_two_layer_fully_shard_cudagraph(self):
+        torch.cuda.set_device(self.rank)
+        device = torch.device("cuda", self.rank)
         torch.manual_seed(42)
         model = nn.Sequential(
             nn.Linear(8, 8, bias=False),
@@ -3793,8 +3877,8 @@ class TestFullyShardCudaGraph(FSDPTestContinuous):
     @unittest.skipIf(
         not TEST_CUDA_GRAPH, "CUDA >= 11.0 or ROCM >= 5.3 required for graphs"
     )
-    @unittest.skipIf(device_type.type != "cuda", "CUDA graph test requires CUDA")
-    def test_manual_backward_finalization_cudagraph(self, device):
+    @unittest.skipIf(not TEST_CUDA, "CUDA graph test requires CUDA")
+    def test_manual_backward_finalization_cudagraph(self):
         self.run_subtests(
             {"async_op": [False, True]},
             self._test_manual_backward_finalization_cudagraph,
@@ -3804,8 +3888,8 @@ class TestFullyShardCudaGraph(FSDPTestContinuous):
     @unittest.skipIf(
         not TEST_CUDA_GRAPH, "CUDA >= 11.0 or ROCM >= 5.3 required for graphs"
     )
-    @unittest.skipIf(device_type.type != "cuda", "CUDA graph test requires CUDA")
-    def test_pending_backward_prefetch_cleanup_cudagraph(self, device):
+    @unittest.skipIf(not TEST_CUDA, "CUDA graph test requires CUDA")
+    def test_pending_backward_prefetch_cleanup_cudagraph(self):
         torch.cuda.set_device(self.rank)
         device = torch.device("cuda", self.rank)
         fake_pg = dist.new_group(backend="fake")
@@ -3909,24 +3993,61 @@ class TestFullyShardCudaGraph(FSDPTestContinuous):
 
 
 instantiate_device_type_tests(
-    TestFullyShard1DTrainingCoreReshardToInt, globals(), except_for=["cpu"], allow_xpu=True
+    TestFullyShardForwardInputs,
+    globals(),
+    allow_xpu=True,
 )
 instantiate_device_type_tests(
-    TestFullyShard1DTrainingCore, globals(), except_for=["cpu"], allow_xpu=True
+    TestFullyShardRegisteredParams,
+    globals(),
+    allow_xpu=True,
 )
 instantiate_device_type_tests(
-    TestFullyShard1DTrainingCompose, globals(), except_for=["cpu"], allow_xpu=True
+    TestFullyShardCastAfterInit,
+    globals(),
+    allow_xpu=True,
 )
 instantiate_device_type_tests(
-    TestFullyShardGradientAccumulation, globals(), except_for=["cpu"], allow_xpu=True
+    TestFullyShard1DTrainingCoreReshardToInt,
+    globals(),
+    except_for=["cpu"],
+    allow_xpu=True,
 )
 instantiate_device_type_tests(
-    TestFullyShardNDTraining, globals(), except_for=["cpu"], allow_xpu=True
+    TestFullyShard1DTrainingCore,
+    globals(),
+    allow_xpu=True,
 )
 instantiate_device_type_tests(
-    TestFullyShardHSDP3DTraining, globals(), except_for=["cpu"], allow_xpu=True
+    TestFullyShard1DTrainingCompose,
+    globals(),
+    allow_xpu=True,
 )
-instantiate_device_type_tests(TestFullyShardCudaGraph, globals(), only_for=["cuda"])
+instantiate_device_type_tests(
+    TestFullyShardShardPlacementFnMultiThread,
+    globals(),
+    allow_xpu=True,
+)
+instantiate_device_type_tests(
+    TestFullyShardGradientAccumulation,
+    globals(),
+    allow_xpu=True,
+)
+instantiate_device_type_tests(
+    TestFullyShardNDTraining,
+    globals(),
+    allow_xpu=True,
+)
+instantiate_device_type_tests(
+    TestFullyShardHSDP3DTraining,
+    globals(),
+    allow_xpu=True,
+)
+instantiate_device_type_tests(
+    TestFullyShardWorldSize1,
+    globals(),
+    allow_xpu=True,
+)
 
 if __name__ == "__main__":
     run_tests()
