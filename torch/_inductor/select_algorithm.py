@@ -2697,10 +2697,11 @@ class TritonTemplateKernel(TritonKernel):
         produced = OrderedSet([template.get_name()]).union(
             *(n.get_buffer_names() for n in nodes)
         )
-        # A removed template output stores nothing, unless a column pass reloads
-        # it after invalidating the CSE cache, which keeps it.
+        # A removed template output stores nothing, unless a column pass (also
+        # a bmm's per-batch one) reloads it after invalidating the CSE cache.
         columns = any(
-            n.is_reduction() and template_reduction_axis(n, template, produced) == 1
+            n.is_reduction()
+            and template_reduction_axis(n, template, produced) in (1, BATCH_COLUMN_AXIS)
             for n in nodes
         )
         template_stored = columns or not scheduler.can_buffer_be_removed_through_fusion(
@@ -2877,7 +2878,10 @@ class TritonTemplateKernel(TritonKernel):
                         # Nodes over rows only can't be generated in the
                         # output's (M * N) space, but the tile pass handles them
                         # when it isn't looped over subtiles.
-                        rows = (self.output_node.get_size()[0], sympy.S.One)
+                        rows = (
+                            template_output_matrix(self.output_node)[0],
+                            sympy.S.One,
+                        )
                         first_red = next(
                             j
                             for j, n in enumerate(nodes)
@@ -4509,6 +4513,7 @@ class TritonTemplate(KernelTemplate):
             ),
             hint_override=hint_override,
             output_tile=result.output_tile,
+            epilogue_tma=tma_store or tma_load_for_template_epilogue,
         )
 
 
@@ -4655,6 +4660,7 @@ class TritonTemplateCaller(ir.TritonTemplateCallerBase):
         store_output_fusion_allowed_inputs: OrderedSet[str] | None = None,
         hint_override: int | None = None,
         output_tile: tuple[int, int, int] | None = None,
+        epilogue_tma: bool = False,
     ) -> None:
         super().__init__(name, input_nodes, layout, description)
         self.make_kernel_render = make_kernel_render
@@ -4683,6 +4689,8 @@ class TritonTemplateCaller(ir.TritonTemplateCallerBase):
         )
         self.hint_override = hint_override
         self.output_tile = output_tile
+        # Whether the epilogue can use TMA, so with_epilogue_tma_plan matters.
+        self.epilogue_tma = epilogue_tma
 
         self.n_regs = None
 

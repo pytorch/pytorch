@@ -1956,7 +1956,9 @@ class TestBlackwellTMALoadFusion(TestCase):
             ),
             tol=1e-5 if "mean" in op else 0,
             lo=1,
-            **{"triton.template_reduction_epilogue": True},
+            # torchTLX's reduction epilogue would take center from the native
+            # template under test; facebookexperimental/triton#5725 fixes that.
+            **{"triton.template_reduction_epilogue": True, "triton.tlx_mode": None},
         )
         # The reductions fuse; nodes reading their finished results run after.
         after = op in ("mean", "mean_and_sqmean", "center")
@@ -3005,6 +3007,7 @@ class TestBlackwellBMMReductionEpilogue(TestCase):
             BlackwellBMMConfig(128, 128, 64, 3, 8),
             extra_input=True,
         )
+        self.assertTrue(any(k.startswith("triton_tem") for k in kernels), kernels)
         self.assertTrue(
             any(k.startswith(("triton_red", "triton_per")) for k in kernels), kernels
         )
@@ -4248,14 +4251,19 @@ class TestBlackwellBMMTemplate(TestCase):
         not has_datacenter_blackwell_tma_device(),
         "Need Blackwell with device-side TMA support in Triton",
     )
-    def test_tuned_bmm_blackwell_bmm_template_rejects_unaligned_offset(self):
+    @parametrize("offset", (1, 8))
+    def test_tuned_bmm_blackwell_bmm_template_rejects_unaligned_offset(
+        self, offset: int
+    ):
         """A slice whose storage offset isn't 16-byte aligned can't be a TMA
-        base; offering the template would fault with a misaligned address."""
-        a = torch.randn(4, 256, 136, device=GPU_TYPE, dtype=torch.bfloat16)
-        b = torch.randn(4, 128, 128, device=GPU_TYPE, dtype=torch.bfloat16)
+        base; offering the template would fault with a misaligned address. An
+        aligned slice is offered."""
+        # Small integers keep the bmm and the sum exact.
+        a = torch.randint(-1, 2, (4, 256, 136), device=GPU_TYPE).bfloat16()
+        b = torch.randint(-1, 2, (4, 128, 128), device=GPU_TYPE).bfloat16()
 
         def fn(a, b):
-            return torch.bmm(a[..., 1:129], b).float().sum(-1)
+            return torch.bmm(a[..., offset : offset + 128], b).float().sum(-1)
 
         offered, spy = self._offered_bmm_choices()
         with (
@@ -4272,8 +4280,45 @@ class TestBlackwellBMMTemplate(TestCase):
             actual = torch.compile(fn)(a, b)
 
         self.assertTrue(offered)
-        self.assertFalse(any("blackwell_bmm" in c.name for c in offered))
-        torch.testing.assert_close(actual, fn(a, b), atol=1e-2, rtol=1e-2)
+        self.assertEqual(any("blackwell_bmm" in c.name for c in offered), offset == 8)
+        self.assertEqual(actual, fn(a, b), atol=0, rtol=0)
+
+    @unittest.skipIf(
+        not has_datacenter_blackwell_tma_device(),
+        "Need Blackwell with device-side TMA support in Triton",
+    )
+    @parametrize("lead", (1, 8))
+    def test_tuned_bmm_blackwell_bmm_template_cat_aliased_operand(self, lead: int):
+        """An operand computed straight into a cat output keeps its offset in
+        the cat's view: at 2 bytes the template would fault with a misaligned
+        address, so it is offered only at a 16-byte offset."""
+        # Small integers keep the bmm and the sum exact.
+        x = torch.randint(-1, 2, (4, 256, 128), device=GPU_TYPE).bfloat16()
+        w1 = torch.randint(-1, 2, (4, 256, lead), device=GPU_TYPE).bfloat16()
+        w2 = torch.randint(-1, 2, (4, 256, 16 - lead), device=GPU_TYPE).bfloat16()
+        b = torch.randint(-1, 2, (4, 128, 128), device=GPU_TYPE).bfloat16()
+
+        def fn(x, w1, w2, b):
+            y = x * 2
+            return torch.cat([w1, y, w2], dim=2), torch.bmm(y, b).float().sum(-1)
+
+        offered, spy = self._offered_bmm_choices()
+        with (
+            spy,
+            config.patch(
+                {
+                    "max_autotune": True,
+                    "max_autotune_gemm_backends": "ATEN,TRITON",
+                    "triton.enable_persistent_tma_matmul": True,
+                    "compile_threads": 1,
+                }
+            ),
+        ):
+            actual = torch.compile(fn)(x, w1, w2, b)
+
+        self.assertTrue(offered)
+        self.assertEqual(any("blackwell_bmm" in c.name for c in offered), lead == 8)
+        self.assertEqual(actual, fn(x, w1, w2, b), atol=0, rtol=0)
 
     def test_bmm_output_feeds_reduction(self):
         """tuned_bmm/tuned_baddbmm offer the Blackwell WS BMM template only for a
@@ -4282,6 +4327,10 @@ class TestBlackwellBMMTemplate(TestCase):
         from torch.fx.experimental.proxy_tensor import make_fx
 
         a, b = torch.randn(2, 8, 16), torch.randn(2, 16, 8)
+        fusable = {
+            "triton.template_reduction_epilogue": True,
+            "benchmark_template_fusion": True,
+        }
 
         def rms_norm(a, b):
             c = torch.bmm(a, b).float()
@@ -4293,44 +4342,42 @@ class TestBlackwellBMMTemplate(TestCase):
             "next_bmm": (lambda a, b: torch.bmm(torch.bmm(a, b), a), False),
             "row_sum": (lambda a, b: torch.bmm(a, b).float().sum(-1), True),
             "rms_norm": (rms_norm, True),
-            "softmax": (lambda a, b: torch.softmax(torch.bmm(a, b), -1), True),
-            # Attention: matmul decomposes to _unsafe_view(bmm(...)), then softmax.
-            "attention": (
-                lambda a, b: torch.softmax(
-                    torch.matmul(a.view(2, 1, 8, 16), b.view(2, 1, 16, 8)), -1
-                ),
-                True,
-            ),
+            # The template epilogue can't host an arg reduction.
+            "argmax": (lambda a, b: torch.bmm(a, b).argmax(-1), False),
         }
         for name, (fn, expected) in cases.items():
             gm = make_fx(fn)(a, b)
             node = next(
                 n for n in gm.graph.nodes if n.target is torch.ops.aten.bmm.default
             )
-            with config.patch({"triton.template_reduction_epilogue": True}):
+            with config.patch(fusable):
                 self.assertEqual(_output_feeds_reduction(node), expected, name)
-            # Without reduction epilogues the template has nothing to fuse.
-            with config.patch({"triton.template_reduction_epilogue": False}):
-                self.assertFalse(_output_feeds_reduction(node), name)
+            # Reduction epilogues fuse only with both flags on.
+            for flag in fusable:
+                with config.patch({**fusable, flag: False}):
+                    self.assertFalse(_output_feeds_reduction(node), (name, flag))
         # Outside an FX lowering the template is offered.
-        self.assertTrue(_output_feeds_reduction(None))
+        with config.patch(fusable):
+            self.assertTrue(_output_feeds_reduction(None))
 
     @unittest.skipIf(
         not has_datacenter_blackwell_tma_device(),
         "Need Blackwell with device-side TMA support in Triton",
     )
+    @parametrize("op", ("bmm", "baddbmm"))
     @parametrize("reduce", (False, True))
     def test_tuned_bmm_offers_blackwell_bmm_template_before_reduction(
-        self, reduce: bool
+        self, reduce: bool, op: str
     ):
         """The Blackwell WS BMM template is autotuned only for a bmm whose output
         feeds a reduction; alone it doesn't win and costs compile time."""
         # Small integers keep the bmm and the sum exact.
         a = torch.randint(-1, 2, (4, 256, 128), device=GPU_TYPE).bfloat16()
         b = torch.randint(-1, 2, (4, 128, 128), device=GPU_TYPE).bfloat16()
+        bias = torch.randint(-1, 2, (4, 256, 128), device=GPU_TYPE).bfloat16()
 
-        def fn(a, b):
-            c = torch.bmm(a, b)
+        def fn(a, b, bias):
+            c = torch.bmm(a, b) if op == "bmm" else torch.baddbmm(bias, a, b)
             return c.float().sum(-1) if reduce else c
 
         offered, spy = self._offered_bmm_choices()
@@ -4341,15 +4388,17 @@ class TestBlackwellBMMTemplate(TestCase):
                     "max_autotune": True,
                     "max_autotune_gemm_backends": "ATEN,TRITON",
                     "triton.enable_persistent_tma_matmul": True,
+                    "triton.template_reduction_epilogue": True,
+                    "benchmark_template_fusion": True,
                     "compile_threads": 1,
                 }
             ),
         ):
-            actual = torch.compile(fn)(a, b)
+            actual = torch.compile(fn)(a, b, bias)
 
         self.assertTrue(offered)
         self.assertEqual(any("blackwell_bmm" in c.name for c in offered), reduce)
-        self.assertEqual(actual, fn(a, b), atol=0, rtol=0)
+        self.assertEqual(actual, fn(a, b, bias), atol=0, rtol=0)
 
 
 if __name__ == "__main__":
