@@ -23,6 +23,7 @@
 #include <ostream>
 #include <ranges>
 #include <string_view>
+#include <tuple>
 #include <utility>
 
 #include <fmt/format.h>
@@ -127,10 +128,14 @@ void XpuptiActivityProfilerSession::setCpuActivities(
 
   // The annotation is "xccl:<op>" or "<op>", depending on the process group;
   // a record_param_comms without one (e.g. a wait) is not a collective call.
+  // The outermost enclosed annotation names it: the earliest, then longest.
   auto threadAndStart = [](const ITraceActivity* act) {
     return std::pair{act->resourceId(), act->timestamp()};
   };
-  std::ranges::sort(annotations, {}, threadAndStart);
+  std::ranges::sort(annotations, [](const auto* a, const auto* b) {
+    return std::tuple{a->resourceId(), a->timestamp(), b->duration()} <
+        std::tuple{b->resourceId(), b->timestamp(), a->duration()};
+  });
   for (const auto* op : paramComms) {
     const int64_t thread = op->resourceId();
     const int64_t end = op->timestamp() + op->duration();

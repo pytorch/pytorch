@@ -385,7 +385,8 @@ void XpuptiActivityProfilerSession::handleRuntimeKernelMemcpyMemsetActivities(
 
   // GPU_USER_ANNOTATION activities are synthetic spans that bracket all
   // GPU work (kernels/memcpies) on a given (device, stream) pair that was
-  // enqueued while a user correlation ID was active.  We only do this for
+  // enqueued while a user correlation ID was active, or that was attributed
+  // to a collective by its window.  We only do this for
   // actual GPU activities (handleRuntimeActivities == false); CPU-side
   // runtime events are skipped because they carry no device/resource info.
   // For each (device, stream, user_external_id) key we either expand the
