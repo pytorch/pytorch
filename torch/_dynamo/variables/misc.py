@@ -96,6 +96,7 @@ from .object_protocol import (
     guard_mro_absent,
     mro_attr_source,
     mro_lookup,
+    object_generic_getattr,
     python_constant_repr_impl,
     vt_identity_compare,
 )
@@ -490,7 +491,7 @@ class SuperVariable(VariableTracker):
             # to the shared implementation so that __dict__, __class__,
             # polyfilled C descriptors, etc. are all handled consistently.
             if isinstance(self.objvar, UserDefinedObjectVariable):
-                return self.objvar.generic_getattr(tx, attr_name)
+                return object_generic_getattr(tx, self.objvar, attr_name)
 
             attr_value = None
             try:
