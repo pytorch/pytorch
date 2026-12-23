@@ -893,7 +893,11 @@ std::pair<id<MTLComputePipelineState>, id<MTLFunction>> MetalShaderLibrary::getL
   NSError* error = nil;
   id<MTLFunction> func = [lib newFunctionWithName:[NSString stringWithUTF8String:fname.c_str()]];
   TORCH_CHECK(func, "Failed to create function state object for: ", fname);
-  auto cpl = [[lib device] newComputePipelineStateWithFunction:func error:&error];
+  auto desc = [MTLComputePipelineDescriptor new];
+  desc.computeFunction = func;
+  desc.label = func.name;
+  auto cpl = [[lib device] newComputePipelineStateWithDescriptor:desc options:0 reflection:nullptr error:&error];
+  [desc release];
   TORCH_CHECK(cpl, "Failed to created pipeline state object, error: ", [[error description] UTF8String]);
 
   std::lock_guard guard(cache_mutex);
