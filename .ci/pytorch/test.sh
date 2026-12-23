@@ -416,6 +416,7 @@ if [[ "$BUILD_ENVIRONMENT" == *asan* ]]; then
     fi
 fi
 
+
 if [[ "$BUILD_ENVIRONMENT" == *-tsan* ]]; then
     # Switch to TSan-instrumented CPython so that all subsequent python
     # invocations (including the pre-test sanity checks below) use an
@@ -560,6 +561,15 @@ PY
 }
 
 test_python_shard() {
+  # DO NOT MERGE: every ASAN shard runs all test_linalg pieces (#210964);
+  # odd shards deselect the test whose scipy reference overflows in OpenBLAS.
+  if [[ "$BUILD_ENVIRONMENT" == *asan* ]]; then
+    if (( SHARD_NUMBER % 2 == 1 )); then
+      export PYTEST_ADDOPTS="-k 'not test_triangular_solve_batched_broadcasting'"
+    fi
+    set -- 1
+    local NUM_TEST_SHARDS=1
+  fi
   if [[ -z "$NUM_TEST_SHARDS" ]]; then
     echo "NUM_TEST_SHARDS must be defined to run a Python test shard"
     exit 1
