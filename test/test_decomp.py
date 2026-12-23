@@ -1731,6 +1731,20 @@ class DecompOneOffTests(TestCase):
         res = torch._decomp.decompositions.elu_backward(grad_out, 1.0, 1, 1, True, out)
         self.assertEqual(ref, res)
 
+    def test_native_dropout_decomp_rejects_integer_input(self, device):
+        op = torch.ops.aten.native_dropout.default
+        decomp = decomposition_table[op]
+        msg = "can't be cast to the desired output type"
+        for dtype in (torch.int64, torch.int32, torch.uint8, torch.bool):
+            x = torch.ones(4, 3, dtype=dtype, device=device)
+            for p in (0.5, 1.0):
+                with self.assertRaisesRegex(RuntimeError, msg):
+                    op(x, p, True)
+                with self.assertRaisesRegex(RuntimeError, msg):
+                    decomp(x, p, True)
+            # In eval mode, integer inputs are passed through unchanged.
+            self.assertEqual(decomp(x, 0.5, False), op(x, 0.5, False))
+
     @onlyNativeDeviceTypes
     @skipIfCrossRef
     def test_threshold_backward_dtype(self, device):
