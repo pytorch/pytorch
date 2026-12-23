@@ -134,6 +134,51 @@ dnnl::memory::dims get_onednn_strides(const at::Tensor& tensor) {
   return strides;
 }
 
+static void fix_size_one_dim_strides(
+    const at::Tensor& t,
+    const dnnl::memory::dims& dims,
+    dnnl::memory::dims& strides) {
+  const auto ndim = dims.size();
+  if (ndim == 0 || t.numel() == 0) {
+    return;
+  }
+  const bool is_contiguous = t.is_contiguous(at::MemoryFormat::Contiguous);
+  bool is_channels_last =
+      (ndim == 4 && t.is_contiguous(at::MemoryFormat::ChannelsLast)) ||
+      (ndim == 5 && t.is_contiguous(at::MemoryFormat::ChannelsLast3d));
+  if (!is_contiguous && !is_channels_last) {
+    return;
+  }
+  if (is_contiguous && is_channels_last) {
+    bool is_exact_channels_last = (strides[1] == 1);
+    int64_t expected_stride = dims[1];
+    for (size_t d = ndim; d-- > 2 && is_exact_channels_last;) {
+      is_exact_channels_last = (strides[d] == expected_stride);
+      expected_stride *= dims[d];
+    }
+    is_channels_last =
+        is_exact_channels_last && (strides[0] == expected_stride);
+  }
+  int64_t expected_stride = 1;
+  if (is_channels_last) {
+    if (dims[1] == 1) {
+      strides[1] = 1;
+    } else {
+      expected_stride = dims[1];
+    }
+  }
+  for (size_t d = ndim; d-- > 0;) {
+    if (is_channels_last && d == 1) {
+      continue;
+    }
+    if (dims[d] == 1) {
+      strides[d] = expected_stride;
+    } else {
+      expected_stride *= dims[d];
+    }
+  }
+}
+
 dnnl::memory::desc get_onednn_md(
     const at::Tensor& tensor,
     std::optional<int> packed_dim) {
@@ -187,6 +232,8 @@ dnnl::memory::desc get_onednn_md(
       }
     }
   }
+
+  fix_size_one_dim_strides(t, dims, strides);
 
   return {dims, get_onednn_dtype_include_double(t), strides};
 }
