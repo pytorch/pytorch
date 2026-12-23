@@ -14499,6 +14499,26 @@ class TestAutogradDeviceType(TestCase):
             with self.assertRaisesRegex(RuntimeError, expected_msg):
                 torch.autograd.grad(out, inputs)
 
+    @parametrize(
+        "vec1_dtype,vec2_dtype",
+        [
+            (torch.double, torch.cdouble),
+            (torch.cdouble, torch.double),
+            (torch.float, torch.double),
+        ],
+    )
+    def test_addr_mixed_dtype_backward(self, device, vec1_dtype, vec2_dtype):
+        x = torch.randn(2, 3, dtype=torch.double, device=device, requires_grad=True)
+        v1 = torch.randn(2, dtype=vec1_dtype, device=device, requires_grad=True)
+        v2 = torch.randn(3, dtype=vec2_dtype, device=device, requires_grad=True)
+        out = torch.addr(x, v1, v2, alpha=2, beta=-3)
+        expected = -3 * x + 2 * v1[:, None] * v2
+        grad = torch.randn_like(out)
+        self.assertEqual(
+            torch.autograd.grad(out, (x, v1, v2), grad),
+            torch.autograd.grad(expected, (x, v1, v2), grad),
+        )
+
     def test_pow_real_negative_base_complex_exponent(self, device):
         # OpInfo doesn't naturally support input of mixed types, hence this test here.
         base = -torch.ones(2, device=device, dtype=torch.double)
