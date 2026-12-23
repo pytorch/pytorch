@@ -6,13 +6,13 @@ import torch
 from torch.fx.experimental.proxy_tensor import make_fx
 from torch.fx.graph_module import GraphModule
 from torch.fx.passes.dialect.common.cse_pass import CSEPass
+from torch.testing._internal.common_device_type import instantiate_device_type_tests
 from torch.testing._internal.common_utils import (
+    HardwareClassification,
     parametrize,
     raise_on_run_directly,
     TestCase,
-    HardwareClassification,
 )
-from torch.testing._internal.common_device_type import instantiate_device_type_tests
 
 
 def FactoryFunctionCall(x, device):
@@ -86,9 +86,7 @@ def name_fn(common_pass, f):
 class TestCommonPass(TestCase):
     hw_classification = HardwareClassification.ACCELERATOR
 
-    @parametrize(
-        "common_pass,f", list(itertools.product(Passes, Test_Cases)), name_fn
-    )
+    @parametrize("common_pass,f", list(itertools.product(Passes, Test_Cases)), name_fn)
     def test_correctness(self, device, common_pass, f):
         inp = torch.randn(10, device=device)
 
@@ -131,8 +129,7 @@ class TestCommonPass(TestCase):
 
         self.assertEqual(result, expected)
 
-instantiate_device_type_tests(
-    TestCommonPass, globals(), allow_xpu=True
-)
+
+instantiate_device_type_tests(TestCommonPass, globals(), allow_xpu=True)
 if __name__ == "__main__":
     raise_on_run_directly("test/test_fx.py")
