@@ -585,9 +585,13 @@ struct ToImpl<ScalarType> {
       [[maybe_unused]] uint64_t extension_build_version,
       [[maybe_unused]] bool is_internal) {
     int32_t shim_scalartype = torch::stable::detail::to<int32_t>(val);
-    // Cache the loaded runtime's dtype codes, not any tensor's dtype. They
-    // need not match the ScalarType values in the extension's headers.
-    static const std::array dtypes = {
+    // Cache the runtime's dtype representation for the 20 types that existed
+    // since the beginning. Why not all of them? We're defensively avoiding some
+    // niche edge cases where multiple versioned headers can be in one .so
+    // (e.g., the newer .so could statically link an older compiled .a). These
+    // representations need not match the ScalarType values in the extension's
+    // headers.
+    static const std::array common_dtypes = {
         std::pair{aoti_torch_dtype_uint8(), ScalarType::Byte},
         std::pair{aoti_torch_dtype_int8(), ScalarType::Char},
         std::pair{aoti_torch_dtype_int16(), ScalarType::Short},
@@ -610,16 +614,20 @@ struct ToImpl<ScalarType> {
         std::pair{aoti_torch_dtype_uint16(), ScalarType::UInt16},
         std::pair{aoti_torch_dtype_uint32(), ScalarType::UInt32},
         std::pair{aoti_torch_dtype_uint64(), ScalarType::UInt64},
-#if TORCH_FEATURE_VERSION >= TORCH_VERSION_2_11_0
-        std::pair{torch_dtype_float8_e8m0fnu(), ScalarType::Float8_e8m0fnu},
-        std::pair{torch_dtype_float4_e2m1fn_x2(), ScalarType::Float4_e2m1fn_x2},
-#endif // TORCH_FEATURE_VERSION >= TORCH_VERSION_2_11_0
     };
-    for (const auto& [runtime_code, dtype] : dtypes) {
+    for (const auto& [runtime_code, dtype] : common_dtypes) {
       if (shim_scalartype == runtime_code) {
         return dtype;
       }
     }
+#if TORCH_FEATURE_VERSION >= TORCH_VERSION_2_11_0
+    if (shim_scalartype == torch_dtype_float8_e8m0fnu()) {
+      return ScalarType::Float8_e8m0fnu;
+    }
+    if (shim_scalartype == torch_dtype_float4_e2m1fn_x2()) {
+      return ScalarType::Float4_e2m1fn_x2;
+    }
+#endif // TORCH_FEATURE_VERSION >= TORCH_VERSION_2_11_0
     STD_TORCH_CHECK(
         false,
         "Not yet supported ScalarType ",
