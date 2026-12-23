@@ -206,6 +206,7 @@ class SideEffects:
             ],
         ]
         | None = None,
+        mutated_sources: OrderedSet[Source] | None = None,
     ) -> None:
         super().__init__()
         self.output_graph_weakref = weakref.ref(output_graph)
@@ -237,7 +238,9 @@ class SideEffects:
         self.ignore_mutation_on_these_variables: set[VariableTracker] = set()
         # Sources mutated during tracing: AttrSource for attribute
         # mutations, var.source for value mutations (list/dict/etc).
-        self.mutated_sources: OrderedSet[Source] = OrderedSet()
+        self.mutated_sources: OrderedSet[Source] = (
+            mutated_sources if mutated_sources is not None else OrderedSet()
+        )
 
         # Deferred side-effect checking for nullified attribute mutations.
         # Maps (vt_id, attr_name) → (original_value, current_value).
@@ -402,6 +405,7 @@ class SideEffects:
             keepalive=list(self.keepalive),
             save_for_backward=self.save_for_backward,
             tensor_hooks=self.tensor_hooks,
+            mutated_sources=OrderedSet(self.mutated_sources),
         )
         return result
 
@@ -673,6 +677,21 @@ class SideEffects:
         if output_graph:
             output_graph.current_tracer.traced_sources.add(source)
 
+    def _maybe_record_sourceless_mutable_read(self, vt: VariableTracker) -> None:
+        vt = vt.unwrap()
+        if (
+            vt.source is None
+            and vt.mutation_type is not None
+            and not is_side_effect_safe(vt.mutation_type)
+        ):
+            output_graph = self.output_graph_weakref()
+            if output_graph:
+                tracer = output_graph.current_tracer
+                scope = vt.mutation_type.scope
+                cur_min = tracer.min_sourceless_mutable_read_scope
+                if cur_min is None or scope < cur_min:
+                    tracer.min_sourceless_mutable_read_scope = scope
+
     def store_cell(self, cellvar: VariableTracker, value: VariableTracker) -> None:
         if cellvar.is_immutable():
             unimplemented(
@@ -705,13 +724,26 @@ class SideEffects:
                 f"Expected CellVariable, got {type(cellvar)} in load_cell"
             )
         if self.has_pending_mutation_of_attr(cellvar, "cell_contents"):
-            return self.load_attr(cellvar, "cell_contents", check=False)
+            self._maybe_record_sourceless_mutable_read(cellvar)
+            val = self.load_attr(cellvar, "cell_contents", check=False)
+            self._maybe_record_sourceless_mutable_read(val)
+            return val
         # A cell read is recorded even when served from the pre-existing
         # contents, so that a later `nonlocal x; x = ...` invalidates reuse.
-        cell_source = getattr(cellvar, "source", None)
+        cell_source = cellvar.source
         if cell_source is not None:
             self._record_traced_source(AttrSource(cell_source, "cell_contents"))
         if cellvar.pre_existing_contents:
+            # Also record the dereferenced contents' source: cell_source is a
+            # LocalCellSource (or closure slot) whose AttrSource does not match
+            # the contents VT's own source (e.g. LocalSource or CellContentsSource)
+            # that SideEffects.mutation() records when a captured container is
+            # mutated in place.
+            contents = cellvar.pre_existing_contents.unwrap()
+            if contents.source is not None:
+                self._record_traced_source(contents.source)
+            else:
+                self._maybe_record_sourceless_mutable_read(contents)
             return cellvar.pre_existing_contents
         unimplemented(
             gb_type="Read uninitialized cell",

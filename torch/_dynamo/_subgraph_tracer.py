@@ -27,6 +27,7 @@ from ._subgraph_aliasing import (
     find_input_mutation,
 )
 from ._symbol_binding import LazyProxy, lift_basic_symbols, track_produced_symints
+from .current_scope_id import current_scope_id
 from .source import GetItemSource, is_from_local_source
 from .utils import bytecode_tracing_timed, get_unique_name_wrt, set_example_value
 
@@ -128,6 +129,12 @@ class SubgraphTracer(fx.Tracer):
         # this subtracer's trace. Used by invoke_subgraph reuse to collect
         # guards and detect mutations on captured variables.
         self.traced_sources: OrderedSet[Source] = OrderedSet()
+        # Scope ID active when this tracer was entered (1 for root, >= 2 for subtracers).
+        self.scope_id: int = current_scope_id()
+        # Minimum creation scope among sourceless mutable objects read during
+        # this subtracer's trace. Strictly less than scope_id means an outer
+        # scope capture with no Source to intersect against mutated_sources.
+        self.min_sourceless_mutable_read_scope: int | None = None
 
         self.debug_level: int = parent.debug_level + 1 if parent is not None else 0
 
