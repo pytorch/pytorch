@@ -51,7 +51,6 @@ from torch.testing._internal.common_utils import (
     set_default_dtype,
     gradcheck,
     make_tensor,
-    NOTEST_CPU,
     TEST_WITH_TORCHDYNAMO,
     TEST_XPU,
     requires_cuda,
@@ -891,7 +890,12 @@ class TestTransformersAccelerator(NNTestCase):
             ) for pair in input_mask_pairs
         ]
 
-        maybe_autocast = torch.autocast("cuda", dtype=torch.float16) if use_autocast else contextlib.nullcontext()
+        device_type = torch.device(device).type
+        maybe_autocast = (
+            torch.autocast(device_type, dtype=torch.float16)
+            if use_autocast and device_type != "cpu"
+            else contextlib.nullcontext()
+        )
         with maybe_autocast:
             if (
                 torch._dynamo.config.use_cpp_fake_tensor
@@ -4012,7 +4016,7 @@ class TestSDPAAccelerator(NNTestCase):
         attn_mask_expanded = attn_mask.detach().clone().requires_grad_()
 
         with sdpa_kernel(backends=[SDPBackend.EFFICIENT_ATTENTION]):
-            torch.cuda.manual_seed(1234)
+            torch.manual_seed(1234)
             actual = scaled_dot_product_attention(
                 query,
                 key,
@@ -4022,7 +4026,7 @@ class TestSDPAAccelerator(NNTestCase):
                 scale=0.37,
                 enable_gqa=True,
             )
-            torch.cuda.manual_seed(1234)
+            torch.manual_seed(1234)
             expected = scaled_dot_product_attention(
                 query_expanded,
                 key_expanded,
@@ -5479,14 +5483,16 @@ class TestSDPAAccelerator(NNTestCase):
             out.backward(upstream_grad)
         for x in (query, key, value):
             x.grad = None
-        g = torch.xpu.XPUGraph() if TEST_XPU else torch.cuda.CUDAGraph()
+        device_module = torch.get_device_module(torch.device(device).type)
+        graph_cls = getattr(device_module, "XPUGraph", None) or device_module.CUDAGraph
+        g = graph_cls()
         # Create real output
-        with (torch.xpu.graph(g) if TEST_XPU else torch.cuda.graph(g)):
+        with device_module.graph(g):
             torch.rand_like(query, device=query.device)  # test non-zero intragraph offset
             # Create real output
             output_tuple = fused_op(query, key, value, **kwargs)
-            if not all(not isinstance(o, torch.Tensor) or o.is_cuda or o.is_xpu for o in output_tuple):
-                raise AssertionError("expected all tensor outputs to be on cuda or xpu")
+            if not all(not isinstance(o, torch.Tensor) or o.device.type == torch.device(device).type for o in output_tuple):
+                raise AssertionError("expected all tensor outputs to be on the test device")
         g.replay()
         out_first = output_tuple[0].clone()
         g.replay()
@@ -5522,8 +5528,8 @@ class TestSDPAAccelerator(NNTestCase):
                     query, key, value, dropout_p=dropout_p, is_causal=is_causal,
                     dropout_mask=dropout_mask)[0]
 
-        g1 = torch.xpu.XPUGraph() if TEST_XPU else torch.cuda.CUDAGraph()
-        with (torch.xpu.graph(g1) if TEST_XPU else torch.cuda.graph(g1)):
+        g1 = graph_cls()
+        with device_module.graph(g1):
             grads = torch.autograd.grad(out, (query, key, value), upstream_grad)
         g1.replay()
         if fused_kernel != SDPBackend.CUDNN_ATTENTION or dropout_p == 0.0:
@@ -5774,12 +5780,12 @@ class TestSDPAAccelerator(NNTestCase):
             query_padding_mask = torch.arange(max_seq_len_q).unsqueeze(0).expand(
                 batch_size, max_seq_len_q
             ) < seq_lens_q.unsqueeze(-1)
-            query_padding_mask = query_padding_mask.to("cuda")
+            query_padding_mask = query_padding_mask.to(device)
 
             key_padding_mask = torch.arange(max_seq_len_kv).unsqueeze(0).expand(
                 batch_size, max_seq_len_kv
             ) < seq_lens_kv.unsqueeze(-1)
-            key_padding_mask = key_padding_mask.to("cuda")
+            key_padding_mask = key_padding_mask.to(device)
 
             softmax_mask = self.convert_flash_attn_S_to_softmax(
                 dbug_mask, max_seq_len_q, max_seq_len_kv, query_padding_mask, key_padding_mask, causal=is_causal)
@@ -8405,21 +8411,12 @@ class TestAttnBias(NNTestCase):
         with self.assertRaisesRegex(ValueError, "CausalBias should not be used with causal=True"):
             scaled_dot_product_attention(query, key, value, attn_mask=attn_bias, is_causal=True, dropout_p=0.0)
 
-if NOTEST_CPU:
-    device_types = ("cuda", "mps", "mtia")
-else:
-    device_types = ("cpu", "cuda", "mps", "mtia")
-
-if TEST_XPU:
-    device_types += ("xpu", )
-
-
-instantiate_device_type_tests(TestTransformersAccelerator, globals(), only_for=device_types, allow_xpu=True)
-instantiate_device_type_tests(TestSDPAFailureModes, globals(), only_for=device_types, allow_mps=True, allow_xpu=True)
-instantiate_device_type_tests(TestSDPAGeneric, globals(), only_for=device_types, allow_mps=True, allow_xpu=True)
-instantiate_device_type_tests(TestSDPAAccelerator, globals(), only_for=("cuda", "xpu"), allow_xpu=True)
+instantiate_device_type_tests(TestTransformersAccelerator, globals(), allow_xpu=True)
+instantiate_device_type_tests(TestSDPAFailureModes, globals(), allow_mps=True, allow_xpu=True)
+instantiate_device_type_tests(TestSDPAGeneric, globals(), allow_mps=True, allow_xpu=True)
+instantiate_device_type_tests(TestSDPAAccelerator, globals(), except_for=("cpu",), allow_xpu=True)
 instantiate_device_type_tests(TestSDPACPU, globals(), only_for=("cpu"))
-instantiate_device_type_tests(TestAttnBias, globals(), only_for=device_types, allow_xpu=True)
+instantiate_device_type_tests(TestAttnBias, globals(), allow_xpu=True)
 instantiate_device_type_tests(TestSDPAXpuOnly, globals(), only_for="xpu", allow_xpu=True)
 
 if __name__ == '__main__':
