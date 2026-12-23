@@ -63,7 +63,6 @@ __all__ = [
 
 _R = TypeVar("_R")
 _P = ParamSpec("_P")
-_DEPENDENT_NODE_PROBE = 4
 
 
 def _is_mem_pool(pool: object) -> TypeGuard[MemPool]:
@@ -245,16 +244,17 @@ def _replace_node_with_kernels(
     ``node`` is kept in parallel with the chain and annotations are copied rather
     than moved. Returns the added kernel nodes.
     """
-    from torch.cuda._graph_annotations import transfer_node_annotations
+    from torch.cuda._graph_annotations import (
+        _get_dependent_nodes,
+        transfer_node_annotations,
+    )
 
     drv: Any = _cuda_driver
     rt: Any = _cuda_runtime
     _, _, nd = _check_cuda_bindings(drv.cuGraphNodeGetDependencies(node, 0))
     deps, dep_edges, _ = _check_cuda_bindings(drv.cuGraphNodeGetDependencies(node, nd))
-    _, _, no = _check_cuda_bindings(drv.cuGraphNodeGetDependentNodes(node, 0))
-    outs, out_edges, _ = _check_cuda_bindings(
-        drv.cuGraphNodeGetDependentNodes(node, no)
-    )
+    outs, out_edges = _get_dependent_nodes(node)
+    no = len(outs)
     old_tools_id = (
         _check_cuda_bindings(rt.cudaGraphNodeGetToolsId(node))
         if carry_annotations
@@ -1822,6 +1822,7 @@ class CUDAGraph(_CUDAGraph):
         if self._instantiate_graph_data is not None:
             return self._instantiate_graph_data
         from torch.cuda._graph_annotations import (
+            _get_dependent_nodes,
             _get_graph_nodes,
             _get_node_type,
             _is_tools_id_unavailable,
@@ -1960,23 +1961,13 @@ class CUDAGraph(_CUDAGraph):
         # Query outgoing edges per node rather than calling cudaGraphGetEdges:
         # cuGraphGetEdges_v2 scales O(N^2) inside libcuda.so on large graphs.
         edge_infos: list[dict] = []
-        get_deps = _cuda_runtime.cudaGraphNodeGetDependentNodes
         for src, node in enumerate(nodes):
-            dependents, edge_data, deg = _check_cuda_bindings(
-                get_deps(node, _DEPENDENT_NODE_PROBE)
-            )
-            if deg == _DEPENDENT_NODE_PROBE:
-                _, _, deg = _check_cuda_bindings(get_deps(node, 0))
-                if deg > _DEPENDENT_NODE_PROBE:
-                    dependents, edge_data, deg = _check_cuda_bindings(
-                        get_deps(node, deg)
-                    )
-            for j in range(deg):
-                dst = handle_to_idx.get(int(dependents[j]))
+            dependents, edge_data = _get_dependent_nodes(node)
+            for dep, annotation in zip(dependents, edge_data):
+                dst = handle_to_idx.get(int(dep))
                 if dst is not None:
                     node_infos[src]["dependents"].append(dst)
                     node_infos[dst]["dependencies"].append(src)
-                    annotation = edge_data[j]
                     edge_infos.append(
                         {
                             "from": src,
