@@ -177,21 +177,21 @@ class GroupIterator:
         g = (self.g + 1) if self.has_started else 0
 {%- if M_IS_VARYING %}
         m_start_offset = self.m_start_offset + (self.m_size if self.has_started else 0)
-        m_size = gl.load(self.offs_ptr + g) - m_start_offset
+        m_size = gl.load(self.offs_ptr + g, mask=g < self.G, other=0) - m_start_offset
 {%- else %}
         m_start_offset = self.m_start_offset
         m_size = self.m_size
 {%- endif %}
 {%- if N_IS_VARYING %}
         n_start_offset = self.n_start_offset + (self.n_size if self.has_started else 0)
-        n_size = gl.load(self.offs_ptr + g) - n_start_offset
+        n_size = gl.load(self.offs_ptr + g, mask=g < self.G, other=0) - n_start_offset
 {%- else %}
         n_start_offset = self.n_start_offset
         n_size = self.n_size
 {%- endif %}
 {%- if K_IS_VARYING %}
         k_start_offset = self.k_start_offset + (self.k_size if self.has_started else 0)
-        k_size = gl.load(self.offs_ptr + g) - k_start_offset
+        k_size = gl.load(self.offs_ptr + g, mask=g < self.G, other=0) - k_start_offset
 {%- else %}
         k_start_offset = self.k_start_offset
         k_size = self.k_size
@@ -668,11 +668,9 @@ def store_partition(pargs: PartitionArgs{% if HAS_EPILOGUE_FUSION %}, {{gen_argd
                     acc = acc_tmem.load()
                 else:
                     acc = acc_tmem.slice(s * EPILOGUE_N, EPILOGUE_N).load()
-{%- if K_IS_VARYING %}
-                # An empty group gets no MMA, so its accumulator was
+                # With an empty K no MMA runs, so the accumulator was
                 # never written.
                 acc = gl.where(group_iter.k_size > 0, acc, 0.0)
-{%- endif %}
 {%- if not HAS_EPILOGUE_FUSION %}
 
                 c = acc.to(pargs.output_dtype)

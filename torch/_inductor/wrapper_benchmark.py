@@ -68,7 +68,7 @@ def get_triton_kernel(mod: ModuleType):  # type: ignore[no-untyped-def]
     cand_list = [
         v
         for k, v in mod.__dict__.items()
-        if k.startswith("triton_") and isinstance(v, CachingAutotuner)
+        if k.startswith(("triton_", "gluon_")) and isinstance(v, CachingAutotuner)
     ]
     if len(cand_list) != 1:
         raise AssertionError(
