@@ -15,9 +15,14 @@ from torch._dynamo.utils import counters
 from torch._higher_order_ops.flex_gemm import _PRESERVE_FLEX_GEMM_GEMM_OP
 from torch._inductor.constant_folding import ConstantFolder
 from torch._inductor.fx_passes.dedupe_symint_uses import _SymHashingDict
-from torch._inductor.fx_utils import get_node_storage
-from torch._inductor.utils import get_gpu_type
-from torch._library.utils import zip_schema
+from torch._inductor.fx_utils import (
+    get_mutated_input_nodes,
+    get_mutated_storages,
+    get_node_storage,
+    rank_agnostic_device,
+    rank_agnostic_passes,
+)
+from torch._inductor.utils import _device_is_available, get_gpu_type, GPU_TYPES
 from torch.fx.experimental.symbolic_shapes import (
     guard_or_false,
     guard_or_true,
@@ -88,9 +93,17 @@ def lazy_init(input_device: torch.device | None = None):
     from .misc_patterns import _misc_patterns_init
     from .pad_mm import _pad_mm_init
 
-    _pad_mm_init(input_device)
-    _sfdp_init(input_device)
-    _misc_patterns_init(input_device)
+    if input_device:
+        device = str(input_device)
+    elif any(_device_is_available(gpu) for gpu in GPU_TYPES):
+        # get_gpu_type() falls back to "cuda" when no GPU is available.
+        device = get_gpu_type()
+    else:
+        device = "cpu"
+
+    _pad_mm_init(device)
+    _sfdp_init(device)
+    _misc_patterns_init(device)
 
 
 def remove_no_ops(
@@ -101,8 +114,11 @@ def remove_no_ops(
     """
     Removes operations that are essentially no-ops e.g. (+ 0, - 0, * 1, / 1)
     """
+    from .post_grad import _aliased_by_writing_op
+
     with torch.utils._python_dispatch._disable_current_modes():
         graph = gm.graph
+        mutated_storages = get_mutated_storages(gm)
 
         def fake_tensors_eq(t1, t2, fields=("shape", "dtype", "device")):
             if any(not isinstance(t, torch.Tensor) for t in (t1, t2)):
@@ -120,16 +136,12 @@ def remove_no_ops(
             return True
 
         def is_mutated(n):
-            """Check if a node is mutated by any in-place operation."""
-            for user in n.users:
-                if user.op != "call_function" or not hasattr(user.target, "_schema"):
-                    continue
-                for i, arg in enumerate(user.args):
-                    if arg is n:
-                        schema_arg = user.target._schema.arguments[i]
-                        if schema_arg.alias_info and schema_arg.alias_info.is_write:
-                            return True
-            return False
+            """Check if an in-place op writes n, directly or through an alias of
+            its storage (e.g. a write to the base of a view)."""
+            storage = get_node_storage(n)
+            if storage is None:
+                return any(n in get_mutated_input_nodes(user) for user in n.users)
+            return storage in mutated_storages
 
         def isScalarValue(arg):
             return isinstance(arg, (int, float))
@@ -147,7 +159,9 @@ def remove_no_ops(
                     return
 
             # https://github.com/pytorch/pytorch/issues/174187
-            # Don't replace if the replacement value is mutated in-place.
+            # Don't replace if the replacement value is mutated in-place, even
+            # through another view of its storage, like the input-mutation
+            # copy_ that AOT emits for `y = buf.view(-1) * 1; buf.copy_(z)`.
             # The original node acts as an implicit copy; removing it would
             # cause users to observe the post-mutation value instead.
             if is_mutated(replacement):
@@ -166,6 +180,9 @@ def remove_no_ops(
                         )
                 else:
                     return
+
+            if _aliased_by_writing_op(node, [replacement]):
+                return
 
             node.replace_all_uses_with(replacement)
             replacement.meta.update(node.meta)
@@ -320,7 +337,6 @@ class UniformValueConstantFolder(ConstantFolder):
         super().__init__(gm, skip_constructors)
         self.node_storages_ptrs: dict[torch.fx.Node, int] = {}
         self.constant_data_ptrs: dict[torch.fx.Node, StorageWeakRef] = {}
-        self.mutated_storages = self._collect_mutated_storages()
         # we may constant fold a tensor which in the graph has a sym size
         # see: [constant folding refining of symints]
         self.node_replacements_shapes: dict[torch.fx.Node, list[int]] = {}
@@ -394,41 +410,6 @@ class UniformValueConstantFolder(ConstantFolder):
             )
             self.add_node_replacement(op, t)
 
-    def _collect_mutated_storages(self) -> OrderedSet[int]:
-        mutated_storages: OrderedSet[int] = OrderedSet()
-
-        def add_mutated_storage(arg: torch.fx.Node) -> None:
-            storage = get_node_storage(arg)
-            if storage is not None:
-                mutated_storages.add(storage)
-
-        graph = typing.cast(torch.fx.Graph, self.module.graph)
-        for op, target in graph._find_nodes_lookup_table.table:
-            if (
-                op != "call_function"
-                or not isinstance(target, torch._ops.OpOverload)
-                or not target._schema.is_mutable
-            ):
-                continue
-
-            for node in graph.find_nodes(op=op, target=target, sort=False):
-                for schema_arg, arg in zip_schema(
-                    target._schema, node.args, node.kwargs
-                ):
-                    if (
-                        schema_arg.alias_info is None
-                        or not schema_arg.alias_info.is_write
-                    ):
-                        continue
-
-                    pytree.tree_map_only(torch.fx.Node, add_mutated_storage, arg)
-
-        return mutated_storages
-
-    def _aliases_mutated_storage(self, node: torch.fx.Node) -> bool:
-        storage = get_node_storage(node)
-        return storage is not None and storage in self.mutated_storages
-
     def _support_dynamic_shape(self):
         return True
 
@@ -455,11 +436,6 @@ class UniformValueConstantFolder(ConstantFolder):
         # 4. deal with some special ops
         # otherwise, stop deduce value and return unknown value
 
-        # Values read from a mutated storage must remain runtime reads. Folding
-        # them would make later calls reuse the compile-time value.
-        if self._aliases_mutated_storage(node):
-            return self.unknown_value
-
         # TODO: cat, more indexing
         # TODO - do on cpu to avoid syncs
 
@@ -472,8 +448,11 @@ class UniformValueConstantFolder(ConstantFolder):
             if isinstance(out, torch.Tensor) and out.numel() == 1:
                 return out
 
-        # handle device_put op
-        if node.target == prims.device_put.default:
+        # handle device_put, and current_device since it feeds constructors' device
+        if node.target in (
+            prims.device_put.default,
+            torch.ops.coor.current_device.default,
+        ):
             return super(ConstantFolder, self).run_node(node)
 
         # constructors ops
@@ -487,7 +466,7 @@ class UniformValueConstantFolder(ConstantFolder):
             # Don't specialize symbolic value.
             if not isinstance(value, (torch.SymInt, torch.SymFloat, torch.SymBool)):
                 new_args = [[1], value]
-                return aten.full.default(*new_args, **node.kwargs)
+                return aten.full.default(*new_args, **kwargs)
 
         # handle before view ops because this changes value
         if node.target is aten.view.dtype:
@@ -696,7 +675,7 @@ def constant_fold_uniform_value(gm: torch.fx.GraphModule):
                     kwargs={
                         "dtype": fake_tensor.dtype,
                         "layout": torch.strided,
-                        "device": fake_tensor.device,
+                        "device": rank_agnostic_device(graph, fake_tensor.device),
                         "pin_memory": node.kwargs.get("pin_memory", False),
                     },
                 )
@@ -797,6 +776,7 @@ def canonicalize_aten_ir_passes(gm: torch.fx.GraphModule):
     canonicalize_quant_mapping(gm)
 
 
+@rank_agnostic_passes()
 def joint_graph_passes(
     graph: torch.fx.GraphModule,
     input_device: torch.device | None = None,
@@ -909,7 +889,8 @@ def fix_iota_device(match: Match, length, start, step, dtype, device, requires_g
 
     if len(user_devices) == 1 and "val" in node.meta:
         (user_device,) = user_devices
-        if device.type != user_device.type:
+        # Under compile-on-one-rank, device may be a current_device() node.
+        if node.meta["val"].device.type != user_device.type:
             repl = match.graph.call_function(
                 torch.ops.prims.iota.default,
                 (length,),
@@ -917,7 +898,7 @@ def fix_iota_device(match: Match, length, start, step, dtype, device, requires_g
                     "start": start,
                     "step": step,
                     "dtype": dtype,
-                    "device": user_device,
+                    "device": rank_agnostic_device(match.graph, user_device),
                     "requires_grad": requires_grad,
                 },
             )
@@ -956,6 +937,11 @@ def pointless_convert(match: Match, arg, dtype1: torch.dtype, dtype2: torch.dtyp
         if config.emulate_precision_casts and not _is_lossless_fp_widening_cast(
             arg_val.dtype, dtype1
         ):
+            return
+        # Like eager, float64 -> float32 -> float16 rounds twice, unlike float64
+        # -> float16 (also for bfloat16).
+        low = (torch.float16, torch.bfloat16)
+        if arg_val.dtype == torch.float64 and dtype1 == torch.float32 and dtype2 in low:
             return
         repl = graph.call_function(
             torch.ops.prims.convert_element_type.default, (arg, dtype2)
@@ -1141,6 +1127,28 @@ def _preserve_scaled_softmax_nonfinite_semantics(scaled, stable, dim, keepdim):
     return torch.where(finite_scaled, stable, original)
 
 
+def _scaled_softmax_needs_nonfinite_guard(inp, other, dtype, is_div):
+    # If other is constant scale and cannot grow |inp| (|other| <= 1 for mul,
+    # >= 1 for div), the stable form reproduces every nan/inf of the original
+    # expression and nonfinite guard is not needed
+    if not isinstance(other, (int, float)):
+        return True
+    val = inp.meta.get("val")
+    if not isinstance(val, torch.Tensor):
+        return True
+    # float8/float4 do not support type promotion and some lack finfo
+    dst = val.dtype if dtype is None else dtype
+    allowed = (torch.float16, torch.bfloat16, torch.float32, torch.float64)
+    if val.dtype not in allowed or dst not in allowed:
+        return True
+    if not _is_lossless_fp_widening_cast(val.dtype, dst):
+        return True
+    finfo = torch.finfo(val.dtype)
+    if is_div:
+        return not (1 <= abs(other) <= finfo.max)
+    return not (finfo.tiny <= abs(other) <= 1)
+
+
 def _other_is_broadcasted_in_dim(match):
     # Check that the scaling factor is constant across the reduction dim,
     # so scaling doesn't change which index corresponds to the maximum value
@@ -1179,6 +1187,8 @@ def _other_is_broadcasted_in_dim(match):
 
 
 def mul_softmax_pattern(match: Match, *, inp, other, dim, keepdim, dtype=None):
+    needs_guard = _scaled_softmax_needs_nonfinite_guard(inp, other, dtype, False)
+
     def repl(inp, other):
         scaled = inp * other
         if dtype is not None:
@@ -1196,6 +1206,8 @@ def mul_softmax_pattern(match: Match, *, inp, other, dim, keepdim, dtype=None):
         max_ = torch.amax(inp, dim=dim, keepdim=keepdim)
 
         stable = (inp - max_) * (sign * other)
+        if not needs_guard:
+            return stable
         return _preserve_scaled_softmax_nonfinite_semantics(
             scaled, stable, dim, keepdim
         )
@@ -1214,6 +1226,8 @@ for reverse, to_dtype in itertools.product((False, True), repeat=2):
 
 
 def div_softmax_pattern(match: Match, *, inp, other, dim, keepdim, dtype=None):
+    needs_guard = _scaled_softmax_needs_nonfinite_guard(inp, other, dtype, True)
+
     def repl(inp, other):
         scaled = inp / other
         if dtype is not None:
@@ -1231,6 +1245,8 @@ def div_softmax_pattern(match: Match, *, inp, other, dim, keepdim, dtype=None):
         max_ = torch.amax(inp, dim=dim, keepdim=keepdim)
 
         stable = (inp - max_) / (sign * other)
+        if not needs_guard:
+            return stable
         return _preserve_scaled_softmax_nonfinite_semantics(
             scaled, stable, dim, keepdim
         )

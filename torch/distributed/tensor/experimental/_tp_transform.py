@@ -5,7 +5,7 @@ from collections.abc import Sequence
 from typing import Any, cast
 
 import torch
-from torch._subclasses.fake_tensor import FakeTensor
+from torch._subclasses.fake_tensor import is_fake_tensor
 from torch.distributed.tensor import DeviceMesh, distribute_tensor, DTensor
 from torch.distributed.tensor._dtensor_spec import DTensorSpec, TensorMeta
 from torch.distributed.tensor._op_schema import (
@@ -220,6 +220,7 @@ def _mark_sharding(
                     input_specs=_get_input_node_specs(node, placement_strategies),
                 )
                 node.meta["sharding"] = placement_strategies[node]
+                node.meta["sharding_input_nodes"] = list(node.all_input_nodes)
             else:
                 op_schema = _get_op_schema(node, placement_strategies)
 
@@ -241,16 +242,35 @@ def _mark_sharding(
                     output_sharding = DTensor._op_dispatcher.sharding_propagator.propagate_op_sharding(  # type: ignore[assignment]
                         op_schema,
                     )
+                redistribute_schema = cast(
+                    OutputSharding, output_sharding
+                ).redistribute_schema
+                if redistribute_schema is not None:
+                    input_specs = redistribute_schema.args_spec
+                    # args_spec has one spec per tensor arg occurrence, in
+                    # order (flattening list args when the op needs pytree),
+                    # so a node passed twice (e.g. cat([a, a])) has two
+                    # entries.
+                    input_nodes = [
+                        a for a in pytree.tree_leaves(node.args) if isinstance(a, Node)
+                    ]
+                    if len(input_nodes) != len(input_specs):
+                        input_nodes = [a for a in node.args if isinstance(a, Node)]
+                    if len(input_nodes) != len(input_specs):
+                        raise AssertionError(
+                            f"{node}: {len(input_specs)} input specs for "
+                            f"{len(input_nodes)} tensor args"
+                        )
+                else:
+                    input_specs = _get_input_node_specs(node, placement_strategies)
+                    input_nodes = list(node.all_input_nodes)
                 placement_strategies[node] = OpSpec(
                     # pyrefly: ignore [bad-argument-type]
                     output_specs=_get_output_spec_from_output_sharding(output_sharding),
-                    # pyrefly: ignore [missing-attribute]
-                    input_specs=output_sharding.redistribute_schema.args_spec
-                    # pyrefly: ignore [missing-attribute]
-                    if output_sharding.redistribute_schema is not None
-                    else _get_input_node_specs(node, placement_strategies),
+                    input_specs=input_specs,
                 )
                 node.meta["sharding"] = placement_strategies[node]
+                node.meta["sharding_input_nodes"] = input_nodes
         elif node.op == "output":
             node.meta["sharding"] = None
         else:
@@ -345,7 +365,7 @@ def _generate_default_output_sharding(
         kwargs_schema=op_schema.kwargs_schema,
     )
 
-    def create_output_spec(tensor: FakeTensor) -> DTensorSpec:
+    def create_output_spec(tensor: torch.Tensor) -> DTensorSpec:
         return DTensorSpec(
             mesh=mesh,
             placements=(Replicate(),),
@@ -358,7 +378,7 @@ def _generate_default_output_sharding(
 
     return OutputSharding(
         output_spec=pytree.tree_map_only(
-            FakeTensor, create_output_spec, node.meta["val"]
+            is_fake_tensor, create_output_spec, node.meta["val"]
         ),
         redistribute_schema=new_op_schema,
         needs_redistribute=True,
@@ -381,14 +401,27 @@ def _partitioner(gm: torch.fx.GraphModule) -> torch.fx.GraphModule:
             out_spec = node_sharding.output_spec
             # check if there's misaligned sharding, insert reshard if there is
             expected_input_specs = node_sharding.input_specs
-            for idx, input_arg in enumerate(node.all_input_nodes):
-                input_arg_sharding = input_arg.meta["sharding"]
-                input_arg_spec = input_arg_sharding.output_spec
-                desired_spec = (
-                    out_spec
-                    if expected_input_specs is None
-                    else expected_input_specs[idx]
+            # Map each input node to the spec its uses expect; input_specs is
+            # aligned with node.meta["sharding_input_nodes"], which can list a
+            # node more than once.
+            desired_specs: dict[Node, DTensorSpec] = {}
+            if expected_input_specs is None:
+                desired_specs = dict.fromkeys(
+                    node.all_input_nodes, cast(DTensorSpec, out_spec)
                 )
+            else:
+                for input_arg, spec in zip(
+                    node.meta["sharding_input_nodes"],
+                    expected_input_specs,
+                    strict=True,
+                ):
+                    if desired_specs.setdefault(input_arg, spec) != spec:
+                        raise NotImplementedError(
+                            f"{node}: input {input_arg} is used with different "
+                            f"shardings ({desired_specs[input_arg]} and {spec})"
+                        )
+            for input_arg, desired_spec in desired_specs.items():
+                input_arg_spec = input_arg.meta["sharding"].output_spec
                 if input_arg_spec != desired_spec:
                     _insert_reshard_gm(
                         gm, node, input_arg, input_arg_spec, desired_spec
@@ -503,6 +536,7 @@ def _clean_up_graph_metadata(gm: torch.fx.GraphModule) -> None:
     for node in gm.graph.nodes:
         if "sharding" in node.meta:
             del node.meta["sharding"]
+        node.meta.pop("sharding_input_nodes", None)
         if "val" in node.meta and isinstance(node.meta["val"], torch.Tensor):
             local_tensor_meta = _extract_tensor_metadata(node.meta["val"])
             node.meta["tensor_meta"] = local_tensor_meta
@@ -530,13 +564,26 @@ def _get_op_schema(node: Node, placement_strategies: dict[Node, OpSpec]) -> OpSc
     """
     Util function to construct the operator schema of a node.
     """
+    op = cast(torch._ops.OpOverload, node.target)
     args_schema_list = pytree.tree_map_only(
         Node, lambda arg: placement_strategies[arg].output_specs, node.args
     )
+    # Use the op's registered RuntimeSchemaInfo, as DTensor dispatch does:
+    # needs_pytree lets propagation see the specs of tensors inside list args
+    # (e.g. cat, index.Tensor), and static_argnum / static_kwargkey put the
+    # non-tensor args into the sharding cache key (otherwise permute(w, [1, 0])
+    # and permute(w, [0, 1]) share one cached output sharding).
+    sharding_propagator = DTensor._op_dispatcher.sharding_propagator
+    schema_info = sharding_propagator.op_to_schema_info.get(op)
+    if schema_info is None:
+        schema_info = sharding_propagator.op_to_schema_info_for_single_dim_strategy.get(
+            op
+        )
     op_schema = OpSchema(
-        op=cast(torch._ops.OpOverload, node.target),
+        op=op,
         args_schema=tuple(args_schema_list),
         kwargs_schema=cast(dict[str, object], node.kwargs),
+        schema_info=schema_info,
     )
     return op_schema
 

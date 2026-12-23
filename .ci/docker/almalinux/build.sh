@@ -21,7 +21,7 @@ CUDA_VERSION=""
 ROCM_VERSION=""
 EXTRA_BUILD_ARGS=""
 if [[ "${DOCKER_TAG_PREFIX}" == cuda* ]]; then
-    # extract cuda version from image name and tag.  e.g. manylinux2_28-builder:cuda12.8 returns 12.8
+    # extract cuda version from image name and tag.  e.g. manylinux2_28-builder:cuda13.2 returns 13.2
     CUDA_VERSION=$(echo "${DOCKER_TAG_PREFIX}" | awk -F'cuda' '{print $2}')
     EXTRA_BUILD_ARGS="--build-arg CUDA_VERSION=${CUDA_VERSION}"
 elif [[ "${DOCKER_TAG_PREFIX}" == rocm* ]]; then

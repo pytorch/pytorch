@@ -243,6 +243,8 @@ def reduction_combine(
             mean, m2, weight = reduction_project(reduction_type, next_value)
         return f"welford_combine({var}, {{{mean}, {m2}, {weight}}})"
     if reduction_type in ("argmin", "argmax"):
+        if isinstance(index, sympy.Expr):
+            index = cexpr_index(index)
         if (
             hasattr(next_value, "dtype")
             and next_value.dtype == torch.bool
@@ -647,7 +649,7 @@ def arith_promoted(op, a, b):
 
 
 class CppOverrides(OpOverrides):
-    """Map element-wise ops to C++"""
+    """Map element-wise ops to scalar C++ expressions (CppVecOverrides is the vectorized version)"""
 
     @staticmethod
     def add(a, b):
@@ -739,6 +741,17 @@ class CppOverrides(OpOverrides):
         return f"c10::bit_cast<{DTYPE_TO_CPP[dtype]}>({x})"
 
     @staticmethod
+    def to_dtype_rounded(x, dtype, src_dtype, rounding):
+        mode = "".join(word.capitalize() for word in rounding.split("_"))
+        # convert_with_rounding takes float or double; narrower sources widen to
+        # float exactly.
+        wide = "double" if src_dtype == torch.float64 else "float"
+        return (
+            f"c10::convert_with_rounding<{DTYPE_TO_CPP[dtype]}>("
+            f"static_cast<{wide}>({x}), c10::FloatRoundingMode::{mode})"
+        )
+
+    @staticmethod
     # pyrefly: ignore [bad-override]
     def abs(x):
         if isinstance(x, CppCSEVariable) and x.dtype in (
@@ -797,11 +810,15 @@ class CppOverrides(OpOverrides):
     @staticmethod
     # pyrefly: ignore [bad-override]
     def sqrt(x):
+        if config.cpp.sqrt_without_errno:
+            return f"sqrt_without_errno({x})"
         return f"std::sqrt({x})"
 
     @staticmethod
     # pyrefly: ignore [bad-override]
     def rsqrt(x):
+        if config.cpp.sqrt_without_errno:
+            return f"1 / sqrt_without_errno({x})"
         return f"1 / std::sqrt({x})"
 
     @staticmethod
@@ -1194,6 +1211,12 @@ class CppOverrides(OpOverrides):
 CppOverrides._initialize_pointwise_overrides("cpp")
 
 
+def _vec_exp_method(x: CppCSEVariable) -> str:
+    """The Vectorized method that computes exp of x: exp_u20 for float with
+    cpp.vec_exp_u20, else exp."""
+    return "exp_u20" if config.cpp.vec_exp_u20 and x.dtype == torch.float else "exp"
+
+
 class CppVecOverrides(CppOverrides):
     """Map element-wise ops to aten vectorization C++"""
 
@@ -1333,7 +1356,7 @@ class CppVecOverrides(CppOverrides):
 
     @staticmethod
     def exp(x):
-        return f"{x}.exp()"
+        return f"{x}.{_vec_exp_method(x)}()"
 
     @staticmethod
     def exp2(x):
@@ -1672,10 +1695,10 @@ class CppVecOverrides(CppOverrides):
                 f"unrecognized config cpp.inject_relu_bug_TESTING_ONLY = {bug!r}"
             )
 
-    # TODO: this seems to be dead
     @staticmethod
     def sigmoid(x):
-        return f"decltype({x})(1)/(decltype({x})(1) + {x}.neg().exp())"
+        exp = _vec_exp_method(x)
+        return f"decltype({x})(1)/(decltype({x})(1) + {x}.neg().{exp}())"
 
     @staticmethod
     def neg(x):
@@ -2025,6 +2048,9 @@ class CppVecOverrides(CppOverrides):
                 if (scalar_func.__name__ == "to_dtype_bitcast")
                 else octype
             )
+            if scalar_func.__name__ == "to_dtype_rounded":
+                octype = DTYPE_TO_CPP[args[1]]
+                n_vec = kernel._get_num_vectors(args[1])
             with code.indent():
                 for argidx, arg in enumerate(args):
                     if isinstance(arg, CppCSEVariable):
@@ -2952,6 +2978,12 @@ class CppVecKernel(CppKernel):
                 load_mask_str = f"{self._get_mask_type(torch.float)}::from({load_mask})"
             else:
                 load_mask_str = f"{self._get_mask_cast(load_mask, torch.float)}"
+            if self.tail_size:
+                # Lanes past the tail may lie outside the buffer: keep them masked off.
+                mask_t = self._get_mask_type(torch.float)
+                zero = f"{mask_t}::from(0)"
+                tail = cexpr_index(self.tail_size)
+                load_mask_str = f"{mask_t}::set({zero}, {load_mask_str}, {tail})"
         loadbuf = f"{var} + {cexpr_index(index)}" if index != 0 else var
         if dtype == torch.bool:
             # TODO: should we consider load mask here?
@@ -3475,6 +3507,8 @@ class CppVecKernel(CppKernel):
                 vec_dtype = torch.float if is_bool else dtype
                 vec = f"at::vec::Vectorized<{DTYPE_TO_CPP[vec_dtype]}>"
                 vec_reduce_all_func = f"at::vec::vec_reduce_all<{DTYPE_TO_CPP[vec_dtype]}, {self._get_num_vectors(vec_dtype)}>"
+                if config.cpp.simd_horizontal_reduction:
+                    vec_reduce_all_func = f"simd_vec_reduce_all<{DTYPE_TO_CPP[vec_dtype]}, {self._get_num_vectors(vec_dtype)}>"
                 result_vec = f"{acc_vec}"
                 if use_acc_helper:
                     if reduction_type != "sum":
@@ -3525,7 +3559,7 @@ class CppVecKernel(CppKernel):
             # Vertical reduction
             if out_dtype != dtype:
                 converted_value = (
-                    f"{DTYPE_TO_CPP[out_dtype].replace('::', '_')}_{value}"
+                    f"{DTYPE_TO_CPP[out_dtype].replace('::', '_')}_{value}_{var}"
                 )
                 if out_dtype == torch.bool:
                     convert = f"{value}.template cast<bool,{self._get_num_vectors(torch.bool)}>()"
@@ -3742,7 +3776,7 @@ class CppVecKernel(CppKernel):
                             "expected horizontal_reduction is not None"
                         )
                     t_extra = f", {str(horizontal_reduction).lower()}"
-                    arg_extra = f", {self._adjust_argreduce_index(index)}"
+                    arg_extra = f", {cexpr_index(self._adjust_argreduce_index(index))}"
             if self.tail_size:
                 return (
                     f"{reduction_type}_combine_vec<{cdtype}, {n_src}, {n_idx}{t_extra}>"
@@ -4438,7 +4472,7 @@ class CppKernelProxy(CppKernel):
                     "value_expr",
                 ]:
                     return node.args[-1]  # type: ignore[return-value]
-                elif node.target == "to_dtype_bitcast":
+                elif node.target in ["to_dtype_bitcast", "to_dtype_rounded"]:
                     return node.args[2]  # type: ignore[return-value]
                 else:
                     return None
@@ -4471,9 +4505,10 @@ class CppKernelProxy(CppKernel):
 
             sub_graph_nodes = list(sub_graph.nodes)
             to_lowp_fp_legalized_nodes = []
+            widened_targets = ("load", "index_expr", "value_expr", "to_dtype_rounded")
             for _node in sub_graph_nodes:
                 if (
-                    _node.target in ["load", "index_expr", "value_expr"]
+                    _node.target in widened_targets
                     and (dt := get_output_dtype(_node)) in DTYPE_LOWP_FP
                 ):
                     # No need to promote to float if all users are ops that accepts lowp fp input

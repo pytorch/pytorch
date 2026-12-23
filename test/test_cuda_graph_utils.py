@@ -2,6 +2,7 @@
 
 """Tests for CUDA graph utilities: kernel annotations and graph introspection."""
 
+import sys
 import unittest
 import unittest.mock
 
@@ -221,6 +222,199 @@ class TestMarkKernels(TestCase):
                 lambda msg: f"{msg}\nmemset toolsId {hex(tools_id)} was not annotated",
             )
             self.assertEqual(annotations[tools_id], [{"name": "reduction"}])
+
+    def test_graph_rewrite_small_memsets_keeps_annotations(self):
+        """``rewrite_small_memsets`` replaces small memset nodes with fill kernels; a
+        ``mark_kernels`` annotation recorded on the memset follows the replacement node."""
+        from cuda.bindings import driver, runtime as cuda_runtime
+
+        from torch.cuda._graph_annotations import _get_graph_nodes
+
+        # Skip only where the hook is documented not to exist.
+        if torch.version.hip is not None or not torch.cuda._utils._HAS_CUDA_BINDINGS:
+            self.skipTest("rewrite_small_memsets needs a CUDA build with cuda-bindings")
+        from torch.cuda._utils import _ensure_cuda_version
+
+        try:
+            _ensure_cuda_version(13020, "")
+        except RuntimeError:
+            self.skipTest(
+                "rewrite_small_memsets needs a CUDA 13.2+ driver and cuda-bindings 13.2+"
+            )
+        hook = torch.cuda.graphs.rewrite_small_memsets()
+        memset_type = driver.CUgraphNodeType.CU_GRAPH_NODE_TYPE_MEMSET
+        bufs = [torch.ones(152, device="cuda") for _ in range(3)]  # 608 B each
+        graph = torch.cuda.CUDAGraph(keep_graph=True)
+        graph.register_capture_end_hook(hook)
+        with torch.cuda.graph(graph, enable_annotations=True):
+            with mark_kernels("zero"):
+                for b in bufs:
+                    b.zero_()
+
+        nodes = _get_graph_nodes(graph.raw_cuda_graph())
+        self.assertEqual(len(nodes), len(bufs))
+        annotations = get_kernel_annotations()
+        for node in nodes:
+            self.assertNotEqual(_get_node_type(node), memset_type)
+            tools_id = _check_cuda_bindings(cuda_runtime.cudaGraphNodeGetToolsId(node))
+            self.assertIn(tools_id, annotations)
+            self.assertEqual(annotations[tools_id], [{"name": "zero"}])
+
+    def _require_d2d_memcpy_rewrite_hook(self):
+        if (
+            torch.version.hip is not None
+            or sys.platform == "win32"
+            or not torch.cuda._utils._HAS_CUDA_BINDINGS
+        ):
+            self.skipTest(
+                "rewrite_d2d_memcpys needs a Linux CUDA build with cuda-bindings"
+            )
+        from cuda.bindings import driver
+
+        from torch.cuda._utils import _ensure_cuda_version
+
+        try:
+            _ensure_cuda_version(13020, "")
+        except RuntimeError:
+            self.skipTest(
+                "rewrite_d2d_memcpys needs a CUDA 13.2+ driver and cuda-bindings 13.2+"
+            )
+        err, supported = driver.cuDeviceGetAttribute(
+            driver.CUdevice_attribute.CU_DEVICE_ATTRIBUTE_DMA_BUF_SUPPORTED, 0
+        )
+        if err != driver.CUresult.CUDA_SUCCESS or not supported:
+            self.skipTest("rewrite_d2d_memcpys needs DMA-BUF support")
+        return torch.cuda.graphs.rewrite_d2d_memcpys()
+
+    def test_graph_rewrite_d2d_memcpys_keeps_annotations(self):
+        """``rewrite_d2d_memcpys`` transfers ``mark_kernels`` annotations to the
+        replacement kernel node and clears the old node from ``sourceless_nodes``."""
+        hook = self._require_d2d_memcpy_rewrite_hook()
+        from cuda.bindings import driver, runtime as cuda_runtime
+
+        from torch.cuda import _graph_annotations
+        from torch.cuda._graph_annotations import _get_graph_nodes
+
+        memcpy_type = driver.CUgraphNodeType.CU_GRAPH_NODE_TYPE_MEMCPY
+        srcs = [torch.ones(1024, dtype=torch.uint8, device="cuda") for _ in range(3)]
+        dsts = [torch.zeros(1024, dtype=torch.uint8, device="cuda") for _ in range(3)]
+        graph = torch.cuda.CUDAGraph(keep_graph=True)
+        graph.register_capture_end_hook(hook)
+        ann_cfg = {"key_by": "source"} if source_node_ids_available() else None
+        with (
+            torch.cuda.graph(graph, enable_annotations=True, annotation_config=ann_cfg),
+            mark_kernels("copy"),
+        ):
+            for dst, src in zip(dsts, srcs):
+                dst.copy_(src)
+
+        nodes = _get_graph_nodes(graph.raw_cuda_graph())
+        self.assertEqual(len(nodes), len(dsts))
+        annotations = get_kernel_annotations()
+        for node in nodes:
+            self.assertNotEqual(_get_node_type(node), memcpy_type)
+            tools_id = _check_cuda_bindings(cuda_runtime.cudaGraphNodeGetToolsId(node))
+            self.assertIn(tools_id, annotations)
+            self.assertEqual(annotations[tools_id], [{"name": "copy"}])
+        if source_node_ids_available():
+            rec = _graph_annotations._GRAPH_ANNOTATIONS.get(graph._capture_graph_id)
+            self.assertIsNotNone(rec)
+            self.assertEqual(rec.sourceless_nodes, set())
+
+    def test_graph_rewrite_d2d_memcpys_batch_keeps_annotations(self):
+        hook = self._require_d2d_memcpy_rewrite_hook()
+        from cuda.bindings import driver, runtime as cuda_runtime
+
+        from torch.cuda import _graph_annotations
+        from torch.cuda._graph_annotations import _get_graph_nodes
+
+        if _check_cuda_bindings(driver.cuDriverGetVersion()) < 13050 or not hasattr(
+            driver.CUgraphNodeType, "CU_GRAPH_NODE_TYPE_MEMCPY_BATCH"
+        ):
+            self.skipTest(
+                "MEMCPY_BATCH rewrite requires CUDA 13.5+ driver and cuda-bindings >= 13.5"
+            )
+
+        batch_type = driver.CUgraphNodeType.CU_GRAPH_NODE_TYPE_MEMCPY_BATCH
+        overlap_flag = int(
+            driver.CUmemcpyFlags.CU_MEMCPY_FLAG_PREFER_OVERLAP_WITH_COMPUTE
+        )
+
+        def make_attr(flags=0):
+            a = driver.CUmemcpyAttributes()
+            a.srcAccessOrder = (
+                driver.CUmemcpySrcAccessOrder.CU_MEMCPY_SRC_ACCESS_ORDER_STREAM
+            )
+            a.flags = flags
+            return a
+
+        s = torch.cuda.Stream()
+        srcs = [torch.ones(1024, dtype=torch.uint8, device="cuda") for _ in range(3)]
+        dsts = [torch.zeros(1024, dtype=torch.uint8, device="cuda") for _ in range(3)]
+        ann_cfg = {"key_by": "source"} if source_node_ids_available() else None
+
+        # Full batch rewrite (1 MEMCPY_BATCH -> 3 chained kernel nodes).
+        g_full = torch.cuda.CUDAGraph(keep_graph=True)
+        g_full.register_capture_end_hook(hook)
+        with (
+            torch.cuda.graph(
+                g_full, stream=s, enable_annotations=True, annotation_config=ann_cfg
+            ),
+            mark_kernels("batch_copy"),
+        ):
+            _check_cuda_bindings(
+                driver.cuMemcpyBatchAsync(
+                    [driver.CUdeviceptr(d.data_ptr()) for d in dsts],
+                    [driver.CUdeviceptr(x.data_ptr()) for x in srcs],
+                    [1024, 1024, 1024],
+                    3,
+                    [make_attr(0)],
+                    [0],
+                    1,
+                    s.cuda_stream,
+                )
+            )
+        nodes = _get_graph_nodes(g_full.raw_cuda_graph())
+        self.assertEqual(len(nodes), 3)
+        annotations = get_kernel_annotations()
+        for nd in nodes:
+            self.assertNotEqual(_get_node_type(nd), batch_type)
+            tid = _check_cuda_bindings(cuda_runtime.cudaGraphNodeGetToolsId(nd))
+            self.assertEqual(annotations.get(tid), [{"name": "batch_copy"}])
+        if source_node_ids_available():
+            rec = _graph_annotations._GRAPH_ANNOTATIONS.get(g_full._capture_graph_id)
+            self.assertIsNotNone(rec)
+            self.assertEqual(rec.sourceless_nodes, set())
+
+        # Mixed batch rewrite (2 local flags=0 + 1 PreferOverlapWithCompute):
+        # annotation copies to the 2 new kernels AND stays on the shrunk batch node.
+        g_mix = torch.cuda.CUDAGraph(keep_graph=True)
+        g_mix.register_capture_end_hook(hook)
+        with (
+            torch.cuda.graph(
+                g_mix, stream=s, enable_annotations=True, annotation_config=ann_cfg
+            ),
+            mark_kernels("mixed_batch"),
+        ):
+            _check_cuda_bindings(
+                driver.cuMemcpyBatchAsync(
+                    [driver.CUdeviceptr(d.data_ptr()) for d in dsts],
+                    [driver.CUdeviceptr(x.data_ptr()) for x in srcs],
+                    [1024, 1024, 1024],
+                    3,
+                    [make_attr(0), make_attr(overlap_flag)],
+                    [0, 2],
+                    2,
+                    s.cuda_stream,
+                )
+            )
+        mix_nodes = _get_graph_nodes(g_mix.raw_cuda_graph())
+        self.assertEqual(len(mix_nodes), 3)
+        self.assertEqual(sum(_get_node_type(nd) == batch_type for nd in mix_nodes), 1)
+        annotations = get_kernel_annotations()
+        for nd in mix_nodes:
+            tid = _check_cuda_bindings(cuda_runtime.cudaGraphNodeGetToolsId(nd))
+            self.assertEqual(annotations.get(tid), [{"name": "mixed_batch"}])
 
     @unittest.skipIf(
         not source_node_ids_available(),

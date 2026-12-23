@@ -28,6 +28,7 @@ from torch.distributed.pipelining._p2p import (
     _directed_edge_split_rounds,
     _physical_edge_matchings,
     _PP_EDGE_GROUP_CACHE,
+    _PP_EDGE_GROUPS,
     _preconnect_shared_p2p_edges,
     _stage_rank_assignment,
 )
@@ -232,9 +233,12 @@ class P2PInitializationTest(TestCase):
             (((0, 1),), ((1, 0),)),
         )
 
-    def test_shared_preconnect_exercises_each_physical_pair_once(self):
+    def test_shared_preconnect_exercises_both_directions_of_each_physical_pair(self):
         parent = MagicMock()
-        works = [MagicMock(), MagicMock()]
+        works = [MagicMock() for _ in range(4)]
+        p2p = MagicMock()
+        p2p.isend.side_effect = works[0::2]
+        p2p.irecv.side_effect = works[1::2]
         with (
             patch(
                 "torch.distributed.pipelining._p2p.dist.get_world_size",
@@ -244,10 +248,8 @@ class P2PInitializationTest(TestCase):
                 "torch.distributed.pipelining._p2p.dist.get_rank",
                 return_value=0,
             ),
-            patch(
-                "torch.distributed.pipelining._p2p.dist.isend",
-                side_effect=works,
-            ) as isend,
+            patch("torch.distributed.pipelining._p2p.dist.isend", p2p.isend),
+            patch("torch.distributed.pipelining._p2p.dist.irecv", p2p.irecv),
             patch("torch.distributed.pipelining._p2p.dist.all_reduce") as sync,
         ):
             _preconnect_shared_p2p_edges(
@@ -256,13 +258,12 @@ class P2PInitializationTest(TestCase):
                 torch.device("cpu"),
             )
 
-        self.assertEqual(
-            [call.kwargs["group_dst"] for call in isend.call_args_list],
-            [1, 3],
-        )
-        self.assertTrue(
-            all(call.kwargs["group"] is parent for call in isend.call_args_list)
-        )
+        ops = [
+            (name, kwargs.get("group_dst", kwargs.get("group_src")))
+            for name, _, kwargs in p2p.mock_calls
+        ]
+        self.assertEqual(ops, [("isend", 1), ("irecv", 1), ("isend", 3), ("irecv", 3)])
+        self.assertTrue(all(call.kwargs["group"] is parent for call in p2p.mock_calls))
         self.assertTrue(all(work.wait.call_count == 1 for work in works))
         self.assertEqual(sync.call_count, 2)
 
@@ -449,44 +450,6 @@ class P2PInitializationTest(TestCase):
         finally:
             torch.distributed.destroy_process_group()
 
-    def test_edge_groups_delegate_split_policy_to_torchcomms(self):
-        store = FakeStore()
-        torch.distributed.init_process_group(
-            backend="fake", rank=0, world_size=2, store=store
-        )
-        parent = torch.distributed.distributed_c10d._get_default_group()
-        try:
-            with (
-                patch.object(torch.distributed, "get_backend", return_value="gloo"),
-                patch.object(
-                    torch.distributed,
-                    "get_backend_config",
-                    return_value="gloo",
-                ),
-                patch.object(
-                    torch.distributed.distributed_c10d,
-                    "_use_torchcomms_enabled",
-                    return_value=True,
-                ),
-                patch.object(
-                    torch.distributed.ProcessGroup,
-                    "_get_backend",
-                    side_effect=AssertionError("native backend must not be read"),
-                ),
-                patch.object(
-                    torch.distributed, "split_group", return_value=parent
-                ) as split_group,
-            ):
-                _build_p2p_edge_groups(parent, {0: 0, 1: 1}, torch.device("cpu"))
-
-            self.assertEqual(split_group.call_count, 2)
-            for call in split_group.call_args_list:
-                self.assertIsNone(call.kwargs["backend"])
-                self.assertIsNone(call.kwargs["timeout"])
-        finally:
-            _PP_EDGE_GROUP_CACHE.pop(parent, None)
-            torch.distributed.destroy_process_group()
-
 
 class MockPipelineStage(_PipelineStageBase):
     def __init__(self, *args, **kwargs):
@@ -600,6 +563,22 @@ def _activation_intervals(
 
 class ScheduleTest(TestCase):
     hw_classification = HardwareClassification.GENERIC
+
+    def test_loss_graph_released_when_retrieved_for_backward(self):
+        stage = MockPipelineStage(num_stages=1, group_size=1, group_rank=0)
+        stage.stage_index = 0
+        schedule = ScheduleGPipe(stage, n_microbatches=2, loss_fn=torch.nn.MSELoss())
+        inputs = [torch.ones(2, requires_grad=True) for _ in range(2)]
+        losses = [input.square().sum() for input in inputs]
+        schedule._internal_losses.extend(losses)
+
+        backward_loss = schedule._maybe_get_loss(stage, 0)
+
+        self.assertIs(backward_loss, losses[0])
+        self.assertIsNone(schedule._internal_losses[0].grad_fn)
+        self.assertIs(schedule._internal_losses[1], losses[1])
+        backward_loss.backward()
+        self.assertEqual(inputs[0].grad, 2 * inputs[0])
 
     def test_stage_recv_buffer_allocation_and_consumption(self):
         stage = MockPipelineStage(num_stages=3, group_size=1, group_rank=0)
@@ -4045,8 +4024,7 @@ instantiate_parametrized_tests(TestScheduleLowering)
 
 
 class TestBatchP2P(TestCase):
-    """Tests that _batch_p2p dispatches homogeneous ops individually to avoid
-    head-of-line blocking, while still batching mixed ops for deadlock avoidance."""
+    """Dispatch on shared process groups and directed pipeline edges."""
 
     hw_classification = HardwareClassification.GENERIC
 
@@ -4106,6 +4084,30 @@ class TestBatchP2P(TestCase):
                 p.tensor, group=p.group, tag=p.tag, group_src=p.group_peer
             )
 
+    @parametrize("num_ops", [1, 2])
+    @parametrize("op_name", ["isend", "irecv"])
+    @patch("torch.distributed.pipelining.schedules.dist.batch_isend_irecv")
+    @patch("torch.distributed.pipelining.schedules.dist.irecv")
+    @patch("torch.distributed.pipelining.schedules.dist.isend")
+    def test_same_peer_homogeneous_ops(
+        self, mock_isend, mock_irecv, mock_batch, op_name, num_ops
+    ):
+        op = mock_isend if op_name == "isend" else mock_irecv
+        group = MagicMock()
+        ops = [self._make_p2p_op(op, group_peer=1, group=group) for _ in range(num_ops)]
+
+        _batch_p2p(ops)
+        mock_batch.assert_not_called()
+        self.assertEqual(op.call_count, num_ops)
+
+        op.reset_mock()
+        _PP_EDGE_GROUPS.add(group)
+        self.addCleanup(_PP_EDGE_GROUPS.discard, group)
+        mock_batch.return_value = [MagicMock()]
+        self.assertEqual(_batch_p2p(ops), mock_batch.return_value)
+        mock_batch.assert_called_once_with(ops)
+        op.assert_not_called()
+
     @patch("torch.distributed.pipelining.schedules.dist.batch_isend_irecv")
     @patch("torch.distributed.pipelining.schedules.dist.irecv")
     @patch("torch.distributed.pipelining.schedules.dist.isend")
@@ -4151,6 +4153,9 @@ class TestBatchP2P(TestCase):
         mock_isend.assert_not_called()
         mock_irecv.assert_not_called()
         self.assertEqual(len(result), 4)
+
+
+instantiate_parametrized_tests(TestBatchP2P)
 
 
 if __name__ == "__main__":

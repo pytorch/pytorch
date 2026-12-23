@@ -5,6 +5,7 @@
 
 #include <c10/util/Exception.h>
 #include <c10/util/FileSystem.h>
+#include <c10/util/irange.h>
 #include <torch/csrc/inductor/aoti_torch/generated_enum_converters.h>
 #include <torch/csrc/inductor/aoti_torch/oss_proxy_executor.h>
 #include <torch/csrc/jit/serialization/pickle.h>
@@ -23,6 +24,23 @@ bool has_key(
 using torch::aot_inductor::convertSerializedLayout;
 using torch::aot_inductor::convertSerializedMemoryFormat;
 using torch::aot_inductor::convertSerializedScalarType;
+
+// Every call copies the prefilled stack, so a prefilled list is shared and
+// cannot be upcast to the List<Scalar> (List<optional<Scalar>>) a Scalar[]
+// (Scalar?[]) argument expects; build it with that element type up front.
+template <typename T>
+c10::List<T> scalar_list_from_serialized(
+    const std::string& serialized_arg_type,
+    const nlohmann::json& serialized_arg_val) {
+  c10::List<T> scalars;
+  scalars.reserve(serialized_arg_val.size());
+  for (const auto& value : serialized_arg_val) {
+    scalars.push_back(
+        serialized_arg_type == "as_bools" ? c10::Scalar(value.get<bool>())
+                                          : c10::Scalar(value.get<double>()));
+  }
+  return scalars;
+}
 
 } // namespace
 
@@ -289,16 +307,38 @@ void OSSProxyExecutor::prefill_stack_with_static_arguments(
         if (serialized_arg_type == "as_ints") {
           dynamic_args.emplace_back(
               index, DynamicArgType::ListIntType, serialized_arg_val.size());
-        } else if (serialized_arg_type == "as_floats") {
-          stack.at(index) = serialized_arg_val.get<std::vector<double>>();
-        } else if (serialized_arg_type == "as_bools") {
-          stack.at(index) = serialized_arg_val.get<std::vector<bool>>();
+        } else if (
+            serialized_arg_type == "as_floats" ||
+            serialized_arg_type == "as_bools") {
+          stack.at(index) = scalar_list_from_serialized<c10::Scalar>(
+              serialized_arg_type, serialized_arg_val);
         } else {
           TORCH_CHECK(
               false,
               "Expected extern kernel ",
               op_kernel->target_,
               " to have a List[Scalar] input for argument ",
+              index,
+              " but got ",
+              serialized_arg_type);
+        }
+      } else if (schema_arg_type->isSubtypeOf(at::ListType::create(
+                     at::OptionalType::create(at::NumberType::get())))) {
+        if (serialized_arg_type == "as_ints") {
+          dynamic_args.emplace_back(
+              index, DynamicArgType::ListIntType, serialized_arg_val.size());
+        } else if (
+            serialized_arg_type == "as_floats" ||
+            serialized_arg_type == "as_bools") {
+          stack.at(index) =
+              scalar_list_from_serialized<std::optional<c10::Scalar>>(
+                  serialized_arg_type, serialized_arg_val);
+        } else {
+          TORCH_CHECK(
+              false,
+              "Expected extern kernel ",
+              op_kernel->target_,
+              " to have a List[Optional[Scalar]] input for argument ",
               index,
               " but got ",
               serialized_arg_type);
@@ -441,7 +481,7 @@ void OSSProxyExecutor::get_input_info_from_serialized(
     // Doing a linear lookup in the schema to find the index
     // of a static argument. Should be fine performance wise
     // because we usually only have small amount of arguments.
-    for (size_t index = 0; index < schema_args.size(); index++) {
+    for (const auto index : c10::irange(schema_args.size())) {
       auto& schema_arg = schema_args[index];
       if (schema_arg.name() == name) {
         prefill_stack_with_static_arguments(
@@ -789,7 +829,7 @@ void OSSProxyExecutor::call_function(
       case DynamicArgType::ListTensorType: {
         std::vector<at::Tensor> tensor_list;
         tensor_list.reserve(length);
-        for (int j = 0; j < length; j++) {
+        for ([[maybe_unused]] const auto _ : c10::irange(length)) {
           at::Tensor* tensor =
               tensor_handle_to_tensor_pointer(flatten_tensor_args[tensor_id++]);
           tensor_list.push_back(*tensor);
@@ -820,7 +860,7 @@ void OSSProxyExecutor::call_function(
       case DynamicArgType::ListIntType: {
         std::vector<int64_t> vals;
         vals.reserve(length);
-        for (int j = 0; j < length; j++) {
+        for ([[maybe_unused]] const auto _ : c10::irange(length)) {
           vals.push_back(flatten_int_args[int_id++]);
         }
         stack[arg_index] = std::move(vals);

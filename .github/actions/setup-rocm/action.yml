@@ -30,17 +30,19 @@ runs:
         cat /etc/apt/sources.list.d/rocm.list || true
         cat /opt/rocm/.info/version || true
         whoami
-
-    - name: Runner health check amdgpu info
-      if: always()
-      shell: bash
-      run: |
-        dpkg -l | grep -E "  amdgpu"
+        # free(1) reports the node's memory. On a pod, the cgroup values are the pod's limit.
+        free -m || true
+        grep -H . /sys/fs/cgroup/memory.{current,max} /sys/fs/cgroup/memory/memory.{usage,limit}_in_bytes 2>/dev/null || true
+        ls -l /dev/kfd /dev/dri || true
 
     - name: Runner health check amd-smi
       if: always()
       shell: bash
       run: |
+        # Diagnostics run first, so their output survives if the health lines below fail.
+        # Callers may set MATRIX_RUNNER in the step env so the script can compare the visible
+        # render devices with the count in the runner label; without it that check is skipped.
+        bash "${{ github.action_path }}/../../scripts/amd/rocm_gpu_partition.sh" || true
         amd-smi monitor -ptumv
         amd-smi list
 
@@ -63,7 +65,7 @@ runs:
         fi
 
     - name: Runner diskspace health check
-      uses: pytorch/pytorch/.github/actions/diskspace-cleanup@main
+      uses: pytorch/pytorch/.github/actions/diskspace-cleanup@09152a17f7e72f081290ead5251fddf44fa11b43
       if: always()
 
     - name: Runner health check disconnect on failure
@@ -115,7 +117,7 @@ runs:
         echo "GPU_FLAG=--device=/dev/mem --device=/dev/kfd $DEVICE_FLAG --group-add video --group-add $render_gid --group-add daemon --group-add bin --cap-add=SYS_PTRACE --security-opt seccomp=unconfined" >> "${GITHUB_ENV}"
 
     - name: Login to ECR
-      uses: pytorch/pytorch/.github/actions/ecr-login@main
+      uses: pytorch/pytorch/.github/actions/ecr-login@09152a17f7e72f081290ead5251fddf44fa11b43
 
     - name: Preserve github env variables for use in docker
       shell: bash

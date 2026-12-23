@@ -49,6 +49,7 @@ from torch.distributed.pipelining.schedules import (
     _wait_batch_p2p,
     FORWARD,
     OVERLAP_F_B,
+    PipelineScheduleMulti,
     UNSHARD,
 )
 from torch.distributed.pipelining.stage import _PipelineStageBase
@@ -398,7 +399,7 @@ class ScheduleTest(MultiProcContinuousTest):
     world_size = 4
 
     @classmethod
-    def backend_str(cls) -> str:
+    def backend_str(cls, device) -> str:
         # Testing with NCCL backend
         return backend
 
@@ -1708,7 +1709,7 @@ class CustomSchedulesTest(MultiProcContinuousTest):
     world_size = 2
 
     @classmethod
-    def backend_str(cls) -> str:
+    def backend_str(cls, device) -> str:
         # Testing with NCCL backend
         return backend
 
@@ -1947,7 +1948,7 @@ class PerEdgeScheduleTest(MultiProcContinuousTest):
     world_size = 4
 
     @classmethod
-    def backend_str(cls) -> str:
+    def backend_str(cls, device) -> str:
         return backend
 
     @classmethod
@@ -1957,8 +1958,11 @@ class PerEdgeScheduleTest(MultiProcContinuousTest):
             raise AssertionError("Expected rdvz_file to not be None")
         os.environ["LOCAL_RANK"] = str(rank)
         store = dist.FileStore(rdvz_file, world_size)
+        device = cls.device_type
+        if isinstance(device, property):
+            device = device.fget(cls)
         dist.init_process_group(
-            backend=cls.backend_str(),
+            backend=cls.backend_str(device),
             world_size=world_size,
             rank=rank,
             store=store,
@@ -2019,6 +2023,44 @@ class PerEdgeScheduleTest(MultiProcContinuousTest):
             torch.testing.assert_close(sum(losses), ref_loss)
         check_gradients(config, stage_module, ref_mod)
         return stage
+
+    @requires_nccl()
+    @skip_if_lt_x_gpu(4)
+    def test_per_edge_two_tensor_graph_replay(self):
+        class TwoOutputs(torch.nn.Module):
+            def forward(self, x, y):
+                return x + 1, y - 1
+
+        with (
+            torch.cuda.device(self.device),
+            dist_config.patch(pipeline_per_edge_p2p=True),
+        ):
+            stage = PipelineStage(TwoOutputs(), self.rank, self.world_size, self.device)
+            schedule = _ScheduleForwardOnly(stage, n_microbatches=1)
+            x = torch.zeros(8, 16, device=self.device)
+            y = torch.zeros_like(x)
+            args = (x, y) if stage.is_first else ()
+            schedule.step(*args)  # Initialize metadata and preconnect the edges.
+
+            graph = torch.cuda.CUDAGraph()
+            with (
+                mock.patch.object(
+                    dist, "batch_isend_irecv", wraps=dist.batch_isend_irecv
+                ) as batch,
+                torch.cuda.graph(graph),
+            ):
+                out = schedule.step(*args)
+            self.assertTrue(batch.called)
+            for call in batch.call_args_list:
+                self.assertEqual(len(call.args[0]), 2)
+            for value in (1, 2):
+                x.fill_(value)
+                y.fill_(-value)
+                graph.replay()
+                if stage.is_last:
+                    self.assertEqual(out[0], x + self.world_size)
+                    self.assertEqual(out[1], y - self.world_size)
+            graph.reset()
 
     @requires_accelerator_dist_backend(["nccl", "xccl"])
     @skip_but_pass_in_sandcastle_if(
@@ -2224,17 +2266,13 @@ class PerEdgeScheduleTest(MultiProcContinuousTest):
 instantiate_parametrized_tests(PerEdgeScheduleTest)
 
 
-class NCCLLazyP2PInitializationTest(MultiProcContinuousTest):
-    """Exercise shared-parent P2P initialization on lazy NCCL channels."""
-
-    world_size = 4
-
+class _NCCLLazyP2PTest(MultiProcContinuousTest):
     @classmethod
-    def backend_str(cls) -> str:
+    def backend_str(cls, device) -> str:
         return "nccl-lazy"
 
-    @classmethod
-    def device_type(cls) -> str:
+    @property
+    def device_type(self) -> str:
         return "cuda"
 
     @property
@@ -2244,6 +2282,57 @@ class NCCLLazyP2PInitializationTest(MultiProcContinuousTest):
     @property
     def config(self) -> PipelineTestConfig:
         return PipelineTestConfig(self.world_size, self.device, self.rank)
+
+
+class NCCLLazyP2PDispatchTest(_NCCLLazyP2PTest):
+    # Splitting a lazy group creates NCCL2 children. Use the parent directly.
+    world_size = 3
+
+    @requires_nccl()
+    @skip_but_pass_in_sandcastle_if(
+        not dist.is_backend_available("nccl-lazy"),
+        "nccl-lazy backend is unavailable",
+    )
+    @skip_but_pass_in_sandcastle_if(
+        not TEST_MULTIACCELERATOR,
+        "nccl-lazy pipeline test requires multiple GPUs",
+    )
+    @skip_if_lt_x_gpu(3)
+    def test_shared_group_receives_from_two_peers(self):
+        mod, ref_mod, x, target, loss_fn = setup_models_and_data(self.config)
+        ref_out, _ = run_reference_model(ref_mod, x, target, loss_fn)
+        module = mod.get_submodule(f"layers.{self.rank}")
+        with dist_config.patch(pipeline_per_edge_p2p=False):
+            stage = PipelineStage(module, self.rank, self.world_size, self.device)
+        schedule = PipelineScheduleMulti(
+            [stage], n_microbatches=2, loss_fn=loss_fn, scale_grads=False
+        )
+
+        # In column 3 rank 1 receives activation 1 and gradient 0 together.
+        # Each sender sees only rank 1. All three must use raw pair channels.
+        rows = [
+            "0F0,   ,   ,0F1,   ,0B0,   ,   ,   ,0B1",
+            "   ,1F0,   ,   ,1B0,1F1,   ,   ,1B1,   ",
+            "   ,   ,2F0,2B0,   ,   ,2F1,2B1,   ,   ",
+        ]
+        schedule.pipeline_order = {
+            rank: [_Action.from_str(s) for s in row.split(",")]
+            for rank, row in enumerate(rows)
+        }
+        schedule._validate_and_set_stage_mapping(schedule.pipeline_order)
+        if stage.is_first:
+            schedule.step(x)
+        elif stage.is_last:
+            self.assertEqual(schedule.step(target=target), ref_out)
+        else:
+            schedule.step()
+        check_gradients(self.config, module, ref_mod)
+
+
+class NCCLLazyP2PInitializationTest(_NCCLLazyP2PTest):
+    """Exercise shared-parent P2P initialization on lazy NCCL channels."""
+
+    world_size = 4
 
     @requires_nccl()
     @skip_but_pass_in_sandcastle_if(
