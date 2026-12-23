@@ -114,6 +114,11 @@ def zeros_and_scatter_lowering(shape: list[int], indices, values):
         raise AssertionError(f"Expected TensorBox, got {type(grad)}")
     grad.realize()
     x_size = grad.get_size()
+    # The scatter template emits indexing into grad from its strides; freeze them
+    # unpadded now so they are final (and padding can't force an output copy).
+    grad.data.data.freeze_layout_with_exact_strides(  # type: ignore[attr-defined]
+        FlexibleLayout.contiguous_strides(x_size)
+    )
     values = to_dtype(values, grad.get_dtype())
     device = grad.get_device()
     if device is None:
@@ -448,11 +453,14 @@ def create_num_blocks_fake_generator(sparse_indices):
 
 
 def contiguous_last_dim(x):
-    """Ensure that realized IR node has a contiguous stride in the last dimension."""
-    strides = x.maybe_get_stride()
+    """Realize x with a final layout whose last dimension is contiguous."""
+    x = realize_inputs(x)
+    strides = x.get_stride_hint()
     if strides and strides[-1] != 1:
-        contiguous_stride_order = list(reversed(range(len(x.get_size()))))
-        return ExternKernel.require_stride_order(x, contiguous_stride_order)
+        # not require_stride_order: an expanded or strided last dim can be in order
+        return ExternKernel.require_contiguous_strides(x)
+    # freeze in the current order: decide_layout could still move the last dim
+    x.freeze_layout()
     return x
 
 
