@@ -50,6 +50,7 @@ from torch.utils._quantize_tensor_validation import (
     _get_quant_format,
     _quantize_tensor_dual_validate_inputs,
     _quantize_tensor_validate_inputs,
+    _validate_precalculated_scales,
 )
 
 
@@ -816,6 +817,14 @@ def meta_philox_uniform_tensor_(self, key, low, high):
 def meta_philox_normal_tensor_(self, key, mean, std):
     _check_philox_distribution_args("_philox_normal_", self, key, mean=mean, std=std)
     return self
+
+
+@register_meta(aten._philox_dropout.default)
+def meta_philox_dropout(self, key, p):
+    result = torch.empty_like(self)
+    _check_philox_distribution_args("_philox_dropout", result, key)
+    torch._check(0 <= p <= 1, lambda: f"_philox_dropout: p must be in [0, 1], got {p}")
+    return result
 
 
 @register_meta([aten._fft_c2r.default, aten._fft_c2r.out])
@@ -7723,6 +7732,7 @@ def meta_quantize_tensor(
     scaling_algorithm: int,
     swizzle_type: int,
     scaling_type_use_square_block_size: bool = False,
+    precalculated_scale: list[torch.Tensor] | None = None,
 ) -> list[torch.Tensor]:
     from torch._native.ops.quantize_tensor.blockscaled_tma.blockscaled_tma_layout import (
         _get_quant_block_size,
@@ -7743,6 +7753,8 @@ def meta_quantize_tensor(
     axes = _quantize_tensor_validate_inputs(
         quant_format, input, dim, swizzle_type, scaling_type_use_square_block_size
     )
+    _validate_precalculated_scales(quant_format, input, axes, precalculated_scale)
+
     return infer_blockscaled_tma_outputs(
         input,
         axes,
@@ -7763,6 +7775,8 @@ def meta_quantize_tensor_dual(
     scaling_algorithm: int,
     swizzle_type: int,
     scaling_type_use_square_block_size: bool = False,
+    precalculated_scale: list[torch.Tensor] | None = None,
+    precalculated_scale_reverse: list[torch.Tensor] | None = None,
 ) -> list[torch.Tensor]:
     from torch._native.ops.quantize_tensor.blockscaled_tma.blockscaled_tma_layout import (
         _get_quant_block_size,
@@ -7782,6 +7796,21 @@ def meta_quantize_tensor_dual(
     axes = _quantize_tensor_dual_validate_inputs(
         quant_format, input, dim, swizzle_type, scaling_type_use_square_block_size
     )
+    _validate_precalculated_scales(
+        quant_format,
+        input,
+        axes,
+        precalculated_scale,
+        name="precalculated_scale for the first output",
+    )
+    _validate_precalculated_scales(
+        quant_format,
+        input,
+        axes,
+        precalculated_scale_reverse,
+        name="precalculated_scale for the reverse output",
+    )
+
     return infer_blockscaled_tma_outputs(
         input,
         axes,

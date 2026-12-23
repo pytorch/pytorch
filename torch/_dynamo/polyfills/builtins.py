@@ -49,11 +49,8 @@ def any(iterable: Iterable[object], /) -> bool:
 
 @substitute_in_graph(builtins.enumerate, is_embedded_type=True)  # type: ignore[arg-type]
 def enumerate(iterable: Iterable[_T], start: int = 0) -> Iterable[tuple[int, _T]]:
-    if not isinstance(start, int):
-        raise TypeError(
-            f"{type(start).__name__!r} object cannot be interpreted as an integer"
-        )
-
+    if type(start) is not int:
+        start = operator.index(start)
     it = iter(iterable)
 
     def _enumerate(start: int) -> Iterator[tuple[int, _T]]:

@@ -21,7 +21,7 @@ from c10d_backend_common import (
 )
 
 from torch.testing._internal.common_distributed import MultiProcContinuousTest
-from torch.testing._internal.common_utils import run_tests
+from torch.testing._internal.common_utils import get_cycles_per_ms, run_tests
 
 
 ASYNC_OPS = (False, True)
@@ -774,7 +774,9 @@ class AbstractCollectivesTest(CollectivesTestMixin, C10dBackendTestContinuous):
                 f"{self.backend_name} host-block test requires an accelerator"
             )
         stream = torch.accelerator.current_stream()
-        torch.get_device_module(self.device_type)._sleep(1_000_000_000)
+        torch.get_device_module(self.device_type)._sleep(
+            int(1000 * get_cycles_per_ms(self.device_type))
+        )
         self.assertFalse(
             stream.query(), "precondition: enqueued work should leave stream busy"
         )

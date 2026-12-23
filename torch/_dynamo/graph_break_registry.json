@@ -3724,6 +3724,18 @@
       ]
     }
   ],
+  "GB8797": [
+    {
+      "Gb_type": "Custom op accessed a data pointer with a Tensor subclass input",
+      "Context": "{node.target}",
+      "Explanation": "A custom op accessed a data pointer while one of its inputs is a Tensor subclass wrapping FakeTensors. Either the subclass's `__torch_dispatch__` passed the op through, so the op's own implementation ran on fake data instead of its registered fake implementation, or the fake implementation itself accessed a data pointer. Tensor subclasses are desugared into plain tensors only in the compiled graph, not while Dynamo traces the op.",
+      "Hints": [
+        "Register a rule for this op and subclass with `torch.library.register_torch_dispatch` that unwraps the subclass, so the fake implementation runs. The rule also runs in eager mode. Rewrap outputs if needed.",
+        "Alternatively, make the subclass's `__torch_dispatch__` unwrap its inputs for this op.",
+        "If the fake implementation accesses a data pointer, remove that access: fake implementations must not read data."
+      ]
+    }
+  ],
   "GB0195": [
     {
       "Gb_type": "issubclass() with non-constant arguments",
@@ -3916,6 +3928,16 @@
       "Hints": [
         "Make sure your arguments are types.",
         "Your code may result in an error when running in eager. Please double check that your code doesn't contain a similar error when actually running eager/uncompiled. You can do this by removing the `torch.compile` call, or by using `torch.compiler.set_stance(\"force_eager\")`. "
+      ]
+    }
+  ],
+  "GB6883": [
+    {
+      "Gb_type": "torch.cuda.use_mem_pool with no_grow",
+      "Context": "no_grow={no_grow}",
+      "Explanation": "Dynamo doesn't support torch.cuda.use_mem_pool(no_grow=True).",
+      "Hints": [
+        "Enter the context outside the compiled region."
       ]
     }
   ],
@@ -7302,6 +7324,16 @@
       "Gb_type": "Attribute mutation on an untracked user-defined object",
       "Context": "object={self}, name={name_str}, value={value}",
       "Explanation": "Dynamo cannot safely apply this attribute mutation because the object is not tracked for mutation.",
+      "Hints": [
+        "It may be possible to write Dynamo tracing rules for this code. Please report an issue to PyTorch if you encounter this graph break often and it is causing performance issues."
+      ]
+    }
+  ],
+  "GB4683": [
+    {
+      "Gb_type": "Native mapping subscription after slot mutation",
+      "Context": "type={mapping_type.__qualname__}",
+      "Explanation": "The native mapping's __getitem__ changed earlier in the trace.",
       "Hints": [
         "It may be possible to write Dynamo tracing rules for this code. Please report an issue to PyTorch if you encounter this graph break often and it is causing performance issues."
       ]

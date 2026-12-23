@@ -1,4 +1,5 @@
 # Owner(s): ["module: inductor"]
+import ast
 import contextlib
 import functools
 import re
@@ -200,8 +201,28 @@ class TestAlgorithmSelectorChoiceTypes(TestCase):
                 inputs_key, "cuda", False
             )
 
-        self.assertEqual(len({eager, automatic, required, differently_unrolled}), 4)
-        self.assertEqual(cpu, eager)
+        with config.patch(
+            max_autotune=True,
+            autotune_cudagraph_benchmarking=False,
+            benchmark_pre_start_sleep_us=0,
+        ):
+            eager_no_sleep = select_algorithm.create_benchmark_cache_key(
+                inputs_key, "cuda", False
+            )
+        with config.patch(
+            max_autotune=True,
+            autotune_cudagraph_benchmarking=False,
+            max_autotune_near_tie_rebenchmark_reps=1,
+        ):
+            fewer_reps = select_algorithm.create_benchmark_cache_key(
+                inputs_key, "cuda", False
+            )
+
+        policies = {eager, automatic, required, differently_unrolled, fewer_reps}
+        self.assertEqual(len(policies), 5)
+        # The pre-start sleep only applies on NVIDIA GPUs.
+        self.assertEqual(cpu, eager_no_sleep)
+        self.assertEqual(cpu == eager, torch.version.hip is not None)
 
     # cudagraph benchmarking policy is CUDA-only (autotune_process.py)
     @xfailIf(TEST_XPU)
@@ -1092,6 +1113,16 @@ class TestBenchmarkChoiceFailures(TestCase):
                 failure = self._pool_failure(job)
                 self.assertIs(type(failure.__cause__), RuntimeError)
                 timings, bad, good = self._benchmark(failure)
+                self.assertEqual(timings, {bad: float("inf"), good: 1.0})
+
+    @requires_triton()
+    def test_triton_compilation_error_drops_choice(self):
+        from triton.compiler.errors import CompilationError
+
+        error = CompilationError(None, ast.AST(), "Descriptor block shape too small")
+        for exc in (error, self._pool_failure(functools.partial(_raise, error))):
+            with self.subTest(type(exc).__name__):
+                timings, bad, good = self._benchmark(exc)
                 self.assertEqual(timings, {bad: float("inf"), good: 1.0})
 
     def test_worker_fatal_failure_and_broken_pool_reraise(self):

@@ -16,13 +16,16 @@ class XPUDeviceOpOverrides(DeviceOpOverrides):
         return f"from torch._C import _xpu_getCurrentRawStream as {name}"
 
     def set_device(self, device_idx: DeviceIdx) -> str:
-        return f"torch.xpu.set_device({device_idx})"
+        return f"torch._C._xpu_setDevice({device_idx})"
 
     def synchronize(self) -> str:
         return "torch.xpu.synchronize()"
 
     def device_guard(self, device_idx: DeviceIdx) -> str:
         return f"torch.xpu._DeviceGuard({device_idx})"
+
+    def device_exchange_functions(self) -> tuple[str, str] | None:
+        return ("torch._C._xpu_exchangeDevice", "torch._C._xpu_maybeExchangeDevice")
 
     def current_device_idx_expr(self) -> str:
         return "torch.xpu.current_device()"

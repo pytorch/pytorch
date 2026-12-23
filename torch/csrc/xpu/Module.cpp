@@ -188,8 +188,10 @@ static PyObject* THXPModule_xpuSynchronize(PyObject* self, PyObject* arg) {
 }
 
 static PyObject* THXPModule_emptyCache(PyObject* self, PyObject* noargs) {
-  HANDLE_TH_ERRORS
-  c10::xpu::XPUCachingAllocator::emptyCache();
+  HANDLE_TH_ERRORS {
+    pybind11::gil_scoped_release no_gil;
+    c10::xpu::XPUCachingAllocator::emptyCache();
+  }
   END_HANDLE_TH_ERRORS
   Py_RETURN_NONE;
 }

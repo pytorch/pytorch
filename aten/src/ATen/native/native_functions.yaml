@@ -6654,6 +6654,12 @@
     CUDA: _philox_randint_cuda_
   autogen: _philox_randint, _philox_randint.out
 
+- func: _philox_dropout(Tensor self, Tensor key, float p) -> Tensor
+  variants: function
+  dispatch:
+    CPU: _philox_dropout_cpu
+    CUDA: _philox_dropout_cuda
+
 - func: _dirichlet_grad(Tensor x, Tensor alpha, Tensor total) -> Tensor
   dispatch:
     CPU: _dirichlet_grad_cpu
@@ -7146,13 +7152,13 @@
     XPU: _scaled_mm_out_xpu
   tags: needs_exact_strides
 
-- func: _quantize_tensor(Tensor input, *, int[] dim, int scaling_type, ScalarType qdata_dtype, int scaling_algorithm, int swizzle_type, bool scaling_type_use_square_block_size=False) -> Tensor[]
+- func: _quantize_tensor(Tensor input, *, int[] dim, int scaling_type, ScalarType qdata_dtype, int scaling_algorithm, int swizzle_type, bool scaling_type_use_square_block_size=False, Tensor[]? precalculated_scale=None) -> Tensor[]
   variants: function
   dispatch:
     CUDA: _quantize_tensor_cuda
   tags: needs_exact_strides
 
-- func: _quantize_tensor_dual(Tensor input, *, int[] dim, int scaling_type, ScalarType qdata_dtype, int scaling_algorithm, int swizzle_type, bool scaling_type_use_square_block_size=False) -> Tensor[]
+- func: _quantize_tensor_dual(Tensor input, *, int[] dim, int scaling_type, ScalarType qdata_dtype, int scaling_algorithm, int swizzle_type, bool scaling_type_use_square_block_size=False, Tensor[]? precalculated_scale=None, Tensor[]? precalculated_scale_reverse=None) -> Tensor[]
   variants: function
   dispatch:
     CUDA: _quantize_tensor_dual_cuda
@@ -14913,6 +14919,12 @@
   dispatch:
     CPU: _test_optional_floatlist
   autogen: _test_optional_floatlist.out
+
+# Note: this function is only for testing.
+- func: _test_optional_tensorlist(Tensor values, Tensor[]? addends=None) -> Tensor
+  python_module: nn
+  dispatch:
+    CPU: _test_optional_tensorlist
 
 # Note: this function is only for testing.
 - func: _test_string_default(Tensor dummy, str a="\"'\\", str b='"\'\\') -> Tensor

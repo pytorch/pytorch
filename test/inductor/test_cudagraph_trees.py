@@ -1938,25 +1938,30 @@ if HAS_CUDA_AND_TRITON or HAS_XPU_AND_TRITON:
         @torch._inductor.config.patch(
             {"fx_graph_cache": True, "fx_graph_remote_cache": False}
         )
+        @parametrize("aliased", (False, True))
         @parametrize("graph_partition", (False, True))
-        def test_input_mutated_in_backward(self, device, graph_partition):
-            # The backward writes to buf, which the forward reads. The compiled
-            # forward returns a static copy of buf, so the write has to go to
-            # the caller's buf instead, also on an AOTAutogradCache hit.
+        def test_input_mutated_in_backward(self, device, graph_partition, aliased):
+            # The backward writes to buf, which the forward reads (when aliased,
+            # through the synthetic base of buf and y). The compiled forward
+            # returns a static copy of that input, so the write has to go to the
+            # caller's buf instead, also on an AOTAutogradCache hit.
             class Fn(torch.autograd.Function):
                 @staticmethod
-                def forward(ctx, x, buf):
+                def forward(ctx, x, buf, y):
                     ctx.save_for_backward(buf)
-                    return x * 2 + buf.sum()
+                    return x * 2 + buf.sum() + y.sum()
 
                 @staticmethod
                 def backward(ctx, grad):
                     (buf,) = ctx.saved_tensors
                     buf.add_(1)
-                    return grad * 2, None
+                    return grad * 2, None, None
 
-            def f(x, buf):
-                return Fn.apply(x, buf)
+            def f(x, buf, y):
+                return Fn.apply(x, buf, y)
+
+            def other_input(buf):
+                return buf.view(-1) if aliased else torch.ones(4, device=device)
 
             counters.clear()
             AOTAutogradCache.clear()
@@ -1971,7 +1976,8 @@ if HAS_CUDA_AND_TRITON or HAS_XPU_AND_TRITON:
                             torch.ones(4, device=device, requires_grad=True)
                             for _ in range(2)
                         )
-                        out, opt_out = f(x, buf), opt_f(opt_x, opt_buf)
+                        out = f(x, buf, other_input(buf))
+                        opt_out = opt_f(opt_x, opt_buf, other_input(opt_buf))
                         out.sum().backward()
                         opt_out.sum().backward()
                         self.assertEqual(out, opt_out)
@@ -7903,6 +7909,32 @@ if HAS_CUDA_AND_TRITON or HAS_XPU_AND_TRITON:
             opt_fn(-x.shape[0], x)
 
             self.assertEqual(x[0], -1)
+
+        @torch._inductor.config.patch("graph_partition", True)
+        def test_graph_partition_symint_in_scatter_index(self, device):
+            # index_copy_ lowers to a Scatter that computes the write position
+            # (`% size`) in its output_indexer. Once size is a dynamic int, the
+            # cudagraph partition launching the scatter kernel must receive it
+            # as an input.
+            def fn(keys, new, offset, size):
+                # clone so there is no input mutation, which would skip cudagraphs
+                keys = keys.clone()
+                slots = (torch.arange(new.shape[-2], device=device) + offset) % size
+                keys.index_copy_(2, slots, new)
+                return keys
+
+            opt_fn = torch.compile(fn)
+            offset = torch.tensor(3, device=device)
+            # The second size recompiles with size as a dynamic int input; later
+            # sizes reuse that graph and revisit a previously recorded size.
+            for size in (8, 12, 16, 12):
+                keys = torch.zeros(1, 2, size, 4, device=device)
+                new = torch.randn(1, 2, 1, 4, device=device)
+                expect = fn(keys, new, offset, size)
+                for _ in range(3):
+                    actual = opt_fn(keys, new, offset, size)
+                self.assertEqual(expect, actual)
+            self.assertEqual(counters["inductor"]["cudagraph_skips"], 0)
 
         @torch._inductor.config.patch("graph_partition", True)
         def test_graph_partition_unbacked_symint(self, device):
