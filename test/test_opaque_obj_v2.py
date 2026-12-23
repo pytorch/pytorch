@@ -58,7 +58,6 @@ from torch.testing._internal.common_device_type import (
     instantiate_device_type_tests,
     onlyAccelerator,
     preserves_device_selection,
-    skipXPUIf,
 )
 from torch.testing._internal.common_utils import (
     expectedIfCppFakeTensor,
@@ -3794,15 +3793,8 @@ def forward(self, p_linear_weight, p_linear_bias, obj_lifted_custom_0, x):
 
     @unittest.skipIf(not dist.is_available(), "requires distributed")
     def test_fake_script_object_process_group_pybind(self):
-        """FakeScriptObject wrapping ProcessGroup must be unwrapped in the
-        pybind toIValue before casting to c10::intrusive_ptr<ProcessGroup>.
-
-        During Dynamo tracing with CooR, mesh_get_process_group returns a
-        FakeScriptObject-wrapped ProcessGroup. When that flows into a C++
-        custom op, toIValue needs to unwrap real_obj before the pybind
-        cast. This test exercises that path by calling
-        mesh_get_process_group (which returns a wrapped PG during tracing)
-        and passing it to another op that consumes the ProcessGroup."""
+        """pybind hands an op the FakeScriptObject of a ProcessGroup as is, so
+        a C++ kernel that runs on one has to unwrap it."""
         from torch.distributed.device_mesh import (
             _register_distributed_opaque_types,
             DeviceMesh,
@@ -3827,6 +3819,10 @@ def forward(self, p_linear_weight, p_linear_bias, obj_lifted_custom_0, x):
             result = compiled_f(mesh, x)
             expected = f(mesh, x)
             self.assertEqual(result, expected)
+
+            fake_pg = maybe_to_fake_obj(FakeTensorMode(), mesh.get_group())
+            reduced = torch.ops._c10d_functional.all_reduce(x, "sum", fake_pg)
+            self.assertEqual(torch.ops._c10d_functional.wait_tensor(reduced), x)
         finally:
             dist.destroy_process_group()
             if already_initialized:
@@ -4462,7 +4458,6 @@ class TestOpaqueGeneratorDevice(TestCase):
     setUpClass = classmethod(preserves_device_selection(TestCase.setUpClass.__func__))
 
     @onlyAccelerator
-    @skipXPUIf(True, "https://github.com/intel/torch-xpu-ops/issues/5200")
     def test_make_fx_with_generator(self, device):
         """make_fx should trace through Generator inputs as opaque values."""
         from torch._prims.rng_prims import graphsafe_run_with_rng_state
@@ -4522,6 +4517,26 @@ class TestOpaqueGeneratorDevice(TestCase):
         gen3 = torch.get_device_module(device_type).default_generators[0].clone_state()
         actual = gm0(q, k, v, gen3)
         self.assertEqual(actual, expected)
+
+    @onlyAccelerator
+    def test_graphsafe_rng_restores_generator_on_error(self, device):
+        from torch._prims.rng_prims import graphsafe_run_with_rng_state
+
+        device_type = torch.device(device).type
+        x = torch.ones(16, device=device, dtype=torch.int64)
+        gen = torch.get_device_module(device_type).default_generators[0]
+        self.addCleanup(gen.graphsafe_set_state, gen.graphsafe_get_state())
+        rng_state = gen.clone_state()
+        rng_state_offset = rng_state.get_offset()
+
+        with self.assertRaisesRegex(NotImplementedError, "not implemented for 'Long'"):
+            graphsafe_run_with_rng_state(
+                torch.ops.aten.rand_like.default, x, rng_state=rng_state
+            )
+
+        # Only the default generator's own state may advance after the failed call.
+        torch.rand(16, device=device)
+        self.assertEqual(rng_state.get_offset(), rng_state_offset)
 
     @onlyAccelerator
     def test_make_fx_randn_with_generator(self, device):
