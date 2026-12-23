@@ -17,19 +17,26 @@ from torch.autograd import Function
 from torch.distributed import group, ReduceOp
 
 
-def _not_supported_under_compile(name, *, suggestion=None):
+def _not_supported_under_compile(name, *, suggestion=None, note=None):
     msg = (
         f"torch.distributed.nn.functional.{name} is not supported under torch.compile."
     )
     if suggestion:
         msg += f" Use {suggestion} instead."
+    if note:
+        msg += f" Note: {note}"
     raise RuntimeError(msg)
 
 
-def _deprecated(name, suggestion):
-    warnings.warn(
+def _deprecated(name, suggestion, *, note=None):
+    msg = (
         f"torch.distributed.nn.functional.{name} is deprecated, "
-        f"use {suggestion} instead.",
+        f"use {suggestion} instead."
+    )
+    if note:
+        msg += f" Note: {note}"
+    warnings.warn(
+        msg,
         category=FutureWarning,
         stacklevel=3,
     )
@@ -73,12 +80,21 @@ def gather(tensor, dst=0, group=group.WORLD):
     Returns:
         tuple[Tensor]: List of appropriately-sized tensors with the gathered data.
     """
+    note = (
+        "dst is a group-local rank, group is required, and the output is a single "
+        "tensor concatenated along dim 0."
+    )
     if torch.compiler.is_compiling():
         _not_supported_under_compile(
             "gather",
-            suggestion="torch.distributed.functional_collectives.all_gather_single",
+            suggestion="torch.distributed.functional_collectives.gather_single",
+            note=note,
         )
-    _deprecated("gather", "torch.distributed.functional_collectives.all_gather_single")
+    _deprecated(
+        "gather",
+        "torch.distributed.functional_collectives.gather_single",
+        note=note,
+    )
     return _Gather.apply(dst, group, tensor)
 
 
@@ -99,12 +115,21 @@ def scatter(tensors, src=0, group=group.WORLD):
         Tensor: Output tensor from the scatter operation.
 
     """
+    note = (
+        "src is a group-local rank, group is required, and every rank passes a "
+        "same-shape tensor split along dim 0."
+    )
     if torch.compiler.is_compiling():
         _not_supported_under_compile(
             "scatter",
-            suggestion="torch.distributed.functional_collectives.all_to_all_single",
+            suggestion="torch.distributed.functional_collectives.scatter_single",
+            note=note,
         )
-    _deprecated("scatter", "torch.distributed.functional_collectives.all_to_all_single")
+    _deprecated(
+        "scatter",
+        "torch.distributed.functional_collectives.scatter_single",
+        note=note,
+    )
     return _Scatter.apply(src, group, *tensors)
 
 
@@ -131,11 +156,21 @@ def reduce(tensor, dst, op=ReduceOp.SUM, group=group.WORLD):
         Tensor: Output of the collective.
 
     """
+    note = (
+        "dst is a group-local rank, op is renamed to reduceOp, reduceOp and group "
+        "are required, and non-dst ranks return zeros."
+    )
     if torch.compiler.is_compiling():
         _not_supported_under_compile(
-            "reduce", suggestion="torch.distributed.functional_collectives.all_reduce"
+            "reduce",
+            suggestion="torch.distributed.functional_collectives.reduce",
+            note=note,
         )
-    _deprecated("reduce", "torch.distributed.functional_collectives.all_reduce")
+    _deprecated(
+        "reduce",
+        "torch.distributed.functional_collectives.reduce",
+        note=note,
+    )
     return _Reduce.apply(dst, op, group, tensor)
 
 

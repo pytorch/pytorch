@@ -41,9 +41,10 @@ from torch.testing._internal.common_utils import (
     skipIfTorchDynamo,
 )
 from torch.testing._internal.common_device_type import (
+    _has_sufficient_memory,
     expectedFailureMeta, instantiate_device_type_tests, deviceCountAtLeast,
     largeTensorTest, precisionOverride, dtypes, skipCPUIf, skipCUDAIf, skipXPU, dtypesIfCUDA,
-    dtypesIfCPU, skipMeta, onlyAccelerator, expectedFailureXLA, onlyCPU
+    dtypesIfCPU, skipMeta, onlyAccelerator, expectedFailureXLA
 )
 from torch.testing._internal.common_dtype import (
     all_types_and_complex, all_types_and_complex_and, all_types_and, floating_and_complex_types, complex_types,
@@ -112,52 +113,6 @@ def _float_to_int_conversion_helper(test_case, vals, device, dtype, refs=None):
 class TestTensorCreation(TestCase):
     hw_classification = HardwareClassification.ACCELERATOR
     exact_dtype = True
-
-    @onlyCPU
-    @dtypes(torch.uint8, torch.uint16, torch.uint32)
-    def test_unsigned_scalar_ingestion_wrapping(self, device, dtype):
-        maximum = torch.iinfo(dtype).max
-        for value, wrapped in ((-1, maximum), (-maximum, 1), (0, 0), (maximum, maximum)):
-            expected = torch.tensor([wrapped], dtype=dtype, device=device)
-            self.assertEqual(torch.tensor([value], dtype=dtype, device=device), expected)
-            assigned = torch.zeros(1, dtype=dtype, device=device)
-            assigned[0] = value
-            self.assertEqual(assigned, expected)
-            self.assertEqual(torch.full((1,), value, dtype=dtype, device=device), expected)
-
-    @onlyCPU
-    @dtypes(torch.uint8, torch.uint16, torch.uint32)
-    @parametrize("negative", [False, True])
-    def test_unsigned_scalar_ingestion_overflow(self, device, dtype, negative):
-        value = torch.iinfo(dtype).max + 1
-        if negative:
-            value = -value
-        with self.assertRaisesRegex(RuntimeError, "overflow"):
-            torch.tensor([value], dtype=dtype, device=device)
-        assigned = torch.zeros(1, dtype=dtype, device=device)
-        with self.assertRaisesRegex(RuntimeError, "overflow"):
-            assigned[0] = value
-        with self.assertRaisesRegex(RuntimeError, "overflow"):
-            torch.full((1,), value, dtype=dtype, device=device)
-
-    @onlyCPU
-    def test_uint64_scalar_assignment_rejects_negative(self, device):
-        assigned = torch.zeros(1, dtype=torch.uint64, device=device)
-        with self.assertRaisesRegex(OverflowError, "negative.*unsigned"):
-            assigned[0] = -1
-        self.assertEqual(assigned, torch.zeros_like(assigned))
-
-    @onlyCPU
-    def test_uint64_scalar_full_preserves_wrapping(self, device):
-        expected = torch.tensor(
-            [torch.iinfo(torch.uint64).max], dtype=torch.uint64, device=device)
-        self.assertEqual(
-            torch.full((1,), -1, dtype=torch.uint64, device=device), expected)
-
-    @onlyCPU
-    def test_uint64_scalar_constructor_rejects_negative(self, device):
-        with self.assertRaisesRegex(OverflowError, "negative.*unsigned"):
-            torch.tensor([-1], dtype=torch.uint64, device=device)
 
     @dtypes(torch.float)
     def test_diag_embed(self, device, dtype):
@@ -1246,6 +1201,34 @@ class TestTensorCreation(TestCase):
         ref = torch.cat([x1.cpu(), x2.cpu()], dim=-1)
         self.assertEqual(res, ref)
 
+    @dtypes(torch.bfloat16, torch.float, torch.int8, torch.float64)
+    def test_cat_last_dim_strided_rows(self, device, dtype):
+        # Last-dim concatenation of inputs read as rows of contiguous elements:
+        # slices, a contiguous + slice mix, 8 inputs (the most one launch
+        # takes), and layouts that fall back to the existing kernels
+        # (all contiguous, more than 8 inputs, misaligned, narrow, rows that do
+        # not collapse to one stride, stepped, transposed).
+        x = make_tensor((3, 5, 7, 64), device=device, dtype=dtype)
+        cases = [
+            (x[..., :48], x[..., 48:]),
+            (x[..., 16:], x[..., :16], x[..., 8:24]),
+            (x[..., :48].contiguous(), x[..., 48:]),
+            (x[1:3, ..., :32], x[1:3, ..., 32:]),
+            (x[..., :32].contiguous(), x[..., 32:].contiguous()),
+            (x[:, 1:4, :, :32], x[:, 1:4, :, 32:]),
+            (x[1, :, :, 8:24], x[1, :, :, 40:56]),
+            tuple(x[..., 8 * i : 8 * (i + 1)] for i in range(8)),
+            tuple(x[..., 4 * i : 4 * (i + 1)] for i in range(10)),
+            (x[..., 1:17], x[..., 17:33]),
+            (x[..., :3], x[..., 3:7]),
+            (x[:, ::2, :, :32], x[:, ::2, :, 32:]),
+            (x.transpose(1, 2)[..., :32], x.transpose(1, 2)[..., 32:]),
+        ]
+        for inputs in cases:
+            res = torch.cat(inputs, dim=-1)
+            ref = torch.cat([t.cpu() for t in inputs], dim=-1)
+            self.assertEqual(res, ref, atol=0, rtol=0)
+
     @dtypes(torch.float)
     def test_cat_multi_batch(self, device, dtype):
         xs = [torch.randn(16, 16, device=device, dtype=dtype) for _ in range(130)]
@@ -1260,6 +1243,143 @@ class TestTensorCreation(TestCase):
         res = torch.cat(xs, dim=0)
         ref = torch.cat(xs_cpu, dim=0)
         self.assertEqual(res, ref)
+
+    @onlyAccelerator
+    @dtypes(torch.bfloat16, torch.float, torch.uint8)
+    def test_cat_contig_aligned_slices(self, device, dtype):
+        # Contiguous cats whose slices are or are not multiples of 16 bytes,
+        # e.g. appending a step to a [N, L, D] cache along dim 1.
+        for n, d, dim in product((1, 33, 1000), (8, 15, 64, 1536), (0, 1, 2)):
+            shapes = [[n, 2, d] for _ in range(3)]
+            for shape, length in zip(shapes, (2, 1, 3)):
+                shape[dim] *= length
+            xs = [make_tensor(shape, dtype=dtype, device=device) for shape in shapes]
+            res = torch.cat(xs, dim=dim)
+            ref = torch.cat([x.cpu() for x in xs], dim=dim)
+            self.assertEqual(res, ref, atol=0, rtol=0, msg=f"{n=} {d=} {dim=}")
+        # One input that starts off a 16-byte boundary.
+        aligned = make_tensor((64, 2, 64), dtype=dtype, device=device)
+        offset = make_tensor((64 * 2 * 64 + 1,), dtype=dtype, device=device)[1:].view(64, 2, 64)
+        ref = torch.cat([aligned.cpu(), offset.cpu()], dim=1)
+        self.assertEqual(torch.cat([aligned, offset], dim=1), ref, atol=0, rtol=0)
+
+    @onlyAccelerator
+    @dtypes(torch.bfloat16, torch.float, torch.uint8, torch.long)
+    def test_cat_unaligned_slices(self, device, dtype):
+        # Contiguous cats whose slices are not multiples of 16 bytes or whose
+        # inputs or output start off a 16-byte boundary, so each output row
+        # starts at a different offset within 16 bytes.
+        def check(xs, dim, out=None):
+            ref = torch.cat([x.cpu() for x in xs], dim=dim)
+            res = torch.cat(xs, dim=dim, out=out)
+            self.assertEqual(res, ref, atol=0, rtol=0, msg=f"{[x.shape for x in xs]} {dim=}")
+
+        def offset_by(shape, elems):
+            flat = make_tensor((math.prod(shape) + elems,), dtype=dtype, device=device)
+            return flat[elems:].view(shape)
+
+        # Row lengths from production cats: [N, 6432] + [N, 1] and
+        # [N, 80, 52] + [N, 5, 52], with N scaled down.
+        cases = [
+            ([[67, 6432], [67, 1]], 1),
+            ([[67, 1], [67, 6432]], 1),
+            ([[67, 80, 52], [67, 5, 52]], 1),
+            ([[67, 6431], [67, 2], [67, 17]], 1),
+            ([[5, 3, 7], [5, 3, 9], [5, 3, 1]], 2),
+            ([[3, 7, 5], [3, 1, 5]], 1),
+            ([[7, 33], [1, 33], [9, 33]], 0),
+            ([[1, 1], [1, 15]], 1),
+            ([[129, 1], [129, 1], [129, 1]], 1),
+        ]
+        for shapes, dim in cases:
+            check([make_tensor(s, dtype=dtype, device=device) for s in shapes], dim)
+            # Every input starts 1 element off its allocation.
+            check([offset_by(s, 1) for s in shapes], dim)
+            # Output starts 1 element off its allocation.
+            out_shape = list(shapes[0])
+            out_shape[dim] = sum(s[dim] for s in shapes)
+            xs = [make_tensor(s, dtype=dtype, device=device) for s in shapes]
+            check(xs, dim, out=offset_by(out_shape, 1))
+        # Aligned slices with one misaligned input pointer.
+        check([make_tensor((67, 64, 52), dtype=dtype, device=device), offset_by((67, 64, 52), 1)], 1)
+        # A strided input: a column slice next to a contiguous input.
+        strided = make_tensor((67, 6440), dtype=dtype, device=device)[:, :6432]
+        check([strided, make_tensor((67, 1), dtype=dtype, device=device)], 1)
+
+    @onlyAccelerator
+    @dtypes(torch.bfloat16, torch.float, torch.uint8)
+    def test_cat_input_extent(self, device, dtype):
+        # Inputs whose first or last byte is off a 16-byte boundary: views at the
+        # very start and end of an exactly sized storage, and DLPack-wrapped
+        # views, whose storage is the view. The caching allocator pads blocks,
+        # so a read past an input would not change the output; these cases
+        # check that the per-element fallback at the ends of an input copies
+        # the right elements.
+        def check(xs, dim):
+            ref = torch.cat([x.cpu() for x in xs], dim=dim)
+            res = torch.cat(xs, dim=dim)
+            self.assertEqual(res, ref, atol=0, rtol=0, msg=f"{[x.shape for x in xs]} {dim=}")
+
+        # Short rows take the existing kernels; rows of 1 KB and more the
+        # alignment-tolerant one on gfx1250.
+        for rows, cols in [(1, 7), (3, 7), (5, 33), (1, 2049), (3, 1031), (67, 6431)]:
+            n = rows * cols
+            storage = make_tensor((2 * n + 1,), dtype=dtype, device=device)
+            head = storage[:n].view(rows, cols)
+            tail = storage[n + 1 :].view(rows, cols)
+            check([head, tail], 1)
+            check([tail, head], 0)
+            wrapped = torch.from_dlpack(storage[1 : n + 1]).view(rows, cols)
+            self.assertEqual(wrapped.untyped_storage().nbytes(), n * wrapped.element_size())
+            check([wrapped, make_tensor((rows, 1), dtype=dtype, device=device)], 1)
+            # Strided rows whose last row ends at the end of the storage.
+            padded = make_tensor((rows * (cols + 3),), dtype=dtype, device=device)
+            strided_tail = padded.view(rows, cols + 3)[:, 3:]
+            check([strided_tail, strided_tail], 1)
+
+    @onlyAccelerator
+    @dtypes(torch.bfloat16, torch.float, torch.uint8, torch.long)
+    def test_cat_strided_rows(self, device, dtype):
+        # Non-contiguous cats: inputs whose rows are contiguous (slices along the
+        # cat dim, column slices, broadcast outer dims) next to contiguous inputs
+        # and inputs whose rows are not contiguous.
+        def check(xs, dim):
+            ref = torch.cat([x.cpu() for x in xs], dim=dim)
+            res = torch.cat(xs, dim=dim)
+            self.assertEqual(res, ref, atol=0, rtol=0, msg=f"{[(x.shape, x.stride()) for x in xs]} {dim=}")
+
+        def t(*shape):
+            return make_tensor(shape, dtype=dtype, device=device)
+
+        # Slice along the cat dim, then every other element along it (rows not
+        # contiguous), then a transposed input, each next to a contiguous input.
+        check([t(9, 20, 16)[:, :5], t(9, 64, 16)], 1)
+        check([t(9, 20, 16)[:, ::2], t(9, 64, 16)], 1)
+        check([t(9, 16, 4).transpose(1, 2), t(9, 64, 16)], 1)
+        # Column slices, one starting off a 16-byte boundary.
+        check([t(33, 40)[:, :7], t(33, 14)[:, 1:], t(33, 1)], 1)
+        check([t(33, 4000)[:, :2007], t(33, 1400)[:, 1:], t(33, 1)], 1)
+        # Broadcast outer dim (stride 0).
+        check([t(1, 3, 7).expand(5, 3, 7), t(5, 2, 7)], 1)
+        # Slices along an inner dim: the outer dims collapse to one stride, then
+        # they do not.
+        check([t(4, 5, 30)[..., :9], t(4, 5, 3)], 2)
+        check([t(4, 5, 3000)[..., :900], t(4, 5, 300)], 2)
+        check([t(4, 10, 6)[:, :5, :3], t(4, 5, 2)], 2)
+        # Along dim 0 a column slice is not row-contiguous.
+        check([t(6, 40)[:, :17], t(3, 17)], 0)
+        # An empty input.
+        check([t(9, 20, 16)[:, :5], t(9, 0, 16), t(9, 3, 16)], 1)
+        # More inputs than one strided batch holds, with one transposed input.
+        xs = [t(3, 9)[:, : k % 5 + 1] if k % 2 else t(3, k % 5 + 1) for k in range(70)]
+        check(xs + [t(4, 3).t()], 1)
+        # Enough row-contiguous elements per CU next to a transposed input that
+        # the batch is split between two kernels, in one batch and across two.
+        cus = torch.cuda.get_device_properties(device).multi_processor_count if self.device_type == "cuda" else 1
+        rows = 65536 * cus // (640 * 256) + 1
+        check([t(rows, 256, 4).transpose(1, 2), t(rows, 640, 256)], 1)
+        rows = 65536 * cus // (63 * 10000) + 1
+        check([t(16, rows).t()] + [t(rows, 10050)[:, : 10000 + k] for k in range(69)], 1)
 
     @dtypes(torch.float)
     @largeTensorTest("16GB")
@@ -1315,53 +1435,6 @@ class TestTensorCreation(TestCase):
                 self.assertEqual(res_out.select(dim, 0), x, atol=0, rtol=0)
                 self.assertEqual(res_out.select(dim, 1), y, atol=0, rtol=0)
                 self.assertEqual(res_out.select(dim, 2), z, atol=0, rtol=0)
-
-    # [1, 1] column views of a [1, N] row have strides [N, 1] and count as
-    # contiguous, so _stack uses the native serial kernel on CPU. The inputs and
-    # the output sit inside larger buffers, so a wrong copy length stays in
-    # bounds and shows up as wrong values.
-    @onlyCPU
-    @dtypes(torch.float, torch.double)
-    def test__stack_size_one_dim_strided_inputs(self, device, dtype):
-        width = 566
-        base = torch.arange(4 * width, device=device, dtype=dtype).view(4, width)
-        a = base[0:1, width - 1:width]
-        b = base[2:3, 7:8]
-        self.assertTrue(a.is_contiguous())
-        self.assertEqual(a.stride(), b.stride())
-
-        buffer = torch.full((4 * width,), -1, device=device, dtype=dtype)
-        out = buffer[:2].view(2, 1, 1)
-        torch._stack((a, b), 0, out=out)
-
-        self.assertEqual(out, torch.stack((a, b), 0), atol=0, rtol=0)
-        self.assertEqual(buffer[2:], torch.full_like(buffer[2:], -1), atol=0, rtol=0)
-
-    # A size-1 stack dim may carry any stride and still be contiguous.
-    @onlyCPU
-    @dtypes(torch.float, torch.double)
-    def test__stack_out_size_one_dim_strided(self, device, dtype):
-        a = torch.full((1, 1), 3, device=device, dtype=dtype)
-        out = torch.zeros(1000, device=device, dtype=dtype).as_strided((1, 1, 1), (999, 1, 1))
-        self.assertTrue(out.is_contiguous())
-
-        torch._stack((a,), 0, out=out)
-
-        self.assertEqual(out, torch.stack((a,), 0), atol=0, rtol=0)
-
-    # The serial stack kernel ignores strides, so it can only use contiguous tensors.
-    @onlyCPU
-    @dtypes(torch.float, torch.double)
-    def test__stack_noncontiguous(self, device, dtype):
-        x = torch.arange(12, device=device, dtype=dtype).view(4, 3)
-        transposed = x.t()
-        expanded = x[:1].expand(4, 3)
-        for inputs in ((transposed,), (transposed, transposed), (expanded,)):
-            self.assertEqual(torch._stack(inputs, 0), torch.stack(inputs, 0), atol=0, rtol=0)
-
-        out = torch.empty(1, 3, 4, device=device, dtype=dtype).transpose(1, 2)
-        torch._stack((x,), 0, out=out)
-        self.assertEqual(out, torch.stack((x,), 0), atol=0, rtol=0)
 
     def test_repeat_interleave(self, device):
         x = torch.tensor([0, 1, 2, 3], device=device)
@@ -2545,9 +2618,14 @@ class TestTensorCreation(TestCase):
         # values wrap mod 2**32. N = 2**32 + 3 is used so that the expected
         # tail [0, 1, 2] differs from unwritten (zero) memory.
         for bigint in (2 ** 32 + 3, 2 ** 33 + 1):
-            torch.accelerator.empty_cache()
-            free, _ = torch.accelerator.get_memory_info(device)
-            if free < bigint * 4 + (3 << 30):
+            required_memory = bigint * 4 + (3 << 30)
+            if self.device_type == 'cuda':
+                has_memory = _has_sufficient_memory(device, required_memory)
+            else:
+                torch.accelerator.empty_cache()
+                free, _ = torch.accelerator.get_memory_info(device)
+                has_memory = free >= required_memory
+            if not has_memory:
                 continue
             t = torch.arange(bigint, dtype=torch.int32, device=device)
             self.assertEqual(t.numel(), bigint)
@@ -3076,6 +3154,55 @@ class TestTensorCreation(TestCase):
         self.assertNotEqual(torch.tensor(n, device=device), n_astensor)
 
 
+class TestTensorCreationCpuOnly(TestCase):
+    hw_classification = HardwareClassification.CPU
+    exact_dtype = True
+
+    # [1, 1] column views of a [1, N] row have strides [N, 1] and count as
+    # contiguous, so _stack uses the native serial kernel on CPU. The inputs and
+    # the output sit inside larger buffers, so a wrong copy length stays in
+    # bounds and shows up as wrong values.
+    @dtypes(torch.float, torch.double)
+    def test__stack_size_one_dim_strided_inputs(self, device, dtype):
+        width = 566
+        base = torch.arange(4 * width, device=device, dtype=dtype).view(4, width)
+        a = base[0:1, width - 1:width]
+        b = base[2:3, 7:8]
+        self.assertTrue(a.is_contiguous())
+        self.assertEqual(a.stride(), b.stride())
+
+        buffer = torch.full((4 * width,), -1, device=device, dtype=dtype)
+        out = buffer[:2].view(2, 1, 1)
+        torch._stack((a, b), 0, out=out)
+
+        self.assertEqual(out, torch.stack((a, b), 0), atol=0, rtol=0)
+        self.assertEqual(buffer[2:], torch.full_like(buffer[2:], -1), atol=0, rtol=0)
+
+    # A size-1 stack dim may carry any stride and still be contiguous.
+    @dtypes(torch.float, torch.double)
+    def test__stack_out_size_one_dim_strided(self, device, dtype):
+        a = torch.full((1, 1), 3, device=device, dtype=dtype)
+        out = torch.zeros(1000, device=device, dtype=dtype).as_strided((1, 1, 1), (999, 1, 1))
+        self.assertTrue(out.is_contiguous())
+
+        torch._stack((a,), 0, out=out)
+
+        self.assertEqual(out, torch.stack((a,), 0), atol=0, rtol=0)
+
+    # The serial stack kernel ignores strides, so it can only use contiguous tensors.
+    @dtypes(torch.float, torch.double)
+    def test__stack_noncontiguous(self, device, dtype):
+        x = torch.arange(12, device=device, dtype=dtype).view(4, 3)
+        transposed = x.t()
+        expanded = x[:1].expand(4, 3)
+        for inputs in ((transposed,), (transposed, transposed), (expanded,)):
+            self.assertEqual(torch._stack(inputs, 0), torch.stack(inputs, 0), atol=0, rtol=0)
+
+        out = torch.empty(1, 3, 4, device=device, dtype=dtype).transpose(1, 2)
+        torch._stack((x,), 0, out=out)
+        self.assertEqual(out, torch.stack((x,), 0), atol=0, rtol=0)
+
+
 @instantiate_parametrized_tests
 class TestTensorCreationGeneric(TestCase):
     hw_classification = HardwareClassification.GENERIC
@@ -3383,6 +3510,47 @@ class TestTensorCreationGeneric(TestCase):
         n_astensor[0][1] = 250.8
         self.assertNotEqual(torch.tensor(n, dtype=torch.float64), n_astensor)
 
+    @parametrize("dtype", [torch.uint8, torch.uint16, torch.uint32])
+    def test_unsigned_scalar_ingestion_wrapping(self, dtype):
+        maximum = torch.iinfo(dtype).max
+        for value, wrapped in ((-1, maximum), (-maximum, 1), (0, 0), (maximum, maximum)):
+            expected = torch.tensor([wrapped], dtype=dtype)
+            self.assertEqual(torch.tensor([value], dtype=dtype), expected)
+            assigned = torch.zeros(1, dtype=dtype)
+            assigned[0] = value
+            self.assertEqual(assigned, expected)
+            self.assertEqual(torch.full((1,), value, dtype=dtype), expected)
+
+    @parametrize("dtype", [torch.uint8, torch.uint16, torch.uint32])
+    @parametrize("negative", [False, True])
+    def test_unsigned_scalar_ingestion_overflow(self, dtype, negative):
+        value = torch.iinfo(dtype).max + 1
+        if negative:
+            value = -value
+        with self.assertRaisesRegex(RuntimeError, "overflow"):
+            torch.tensor([value], dtype=dtype)
+        assigned = torch.zeros(1, dtype=dtype)
+        with self.assertRaisesRegex(RuntimeError, "overflow"):
+            assigned[0] = value
+        with self.assertRaisesRegex(RuntimeError, "overflow"):
+            torch.full((1,), value, dtype=dtype)
+
+    def test_uint64_scalar_assignment_rejects_negative(self):
+        assigned = torch.zeros(1, dtype=torch.uint64)
+        with self.assertRaisesRegex(OverflowError, "negative.*unsigned"):
+            assigned[0] = -1
+        self.assertEqual(assigned, torch.zeros_like(assigned))
+
+    def test_uint64_scalar_full_preserves_wrapping(self):
+        expected = torch.tensor(
+            [torch.iinfo(torch.uint64).max], dtype=torch.uint64)
+        self.assertEqual(
+            torch.full((1,), -1, dtype=torch.uint64), expected)
+
+    def test_uint64_scalar_constructor_rejects_negative(self):
+        with self.assertRaisesRegex(OverflowError, "negative.*unsigned"):
+            torch.tensor([-1], dtype=torch.uint64)
+
 class TestTensorCreationCudaOnly(TestCase):
     hw_classification = HardwareClassification.CUDA
     exact_dtype = True
@@ -3464,6 +3632,93 @@ class TestTensorCreationCudaOnly(TestCase):
             x = torch.zeros((5, 5))
             self.assertIs(torch.float64, x.dtype)
             self.assertTrue(x.is_cuda)
+
+    @dtypes(torch.bool, torch.uint8, torch.float8_e4m3fn, torch.bfloat16, torch.float, torch.long,
+            torch.complex64, torch.complex128)
+    def test_cat_edge_cases(self, device, dtype):
+        # Gate and tail edges of the contiguous and strided cat kernels, compared
+        # bit-exactly with CPU on integer views of the same bytes (random bytes,
+        # so non-canonical bools and NaN payloads count).
+        itemsize = torch.empty(0, dtype=dtype).element_size()
+        int_type = {1: torch.uint8, 2: torch.int16, 4: torch.int32, 8: torch.int64}
+
+        def as_int(x):
+            return torch.view_as_real(x).view(torch.int64) if itemsize == 16 else x.view(int_type[itemsize])
+
+        def t(*shape, off=0):
+            raw = torch.randint(0, 256, ((math.prod(shape) + off) * itemsize,), dtype=torch.uint8, device=device)
+            return raw.view(dtype)[off:].view(shape)
+
+        def check(xs, dim, out=None):
+            res = torch.cat(xs, dim=dim, out=out)
+            ref = torch.cat([as_int(x).cpu() for x in xs], dim=dim)
+            self.assertEqual(as_int(res).cpu(), ref, atol=0, rtol=0, msg=f"{[(x.shape, x.stride()) for x in xs]} {dim=}")
+
+        v = 16 // itemsize
+        # Rows of 2 KB, long enough for the alignment-tolerant kernel on gfx1250.
+        wide = 2048 // itemsize
+        # Slices of 16 bytes and +-1 element, along dims 0-2 and in 4-D.
+        for w in sorted({v, max(v - 1, 1), v + 1, 2 * v + 1}):
+            check([t(5, 2, w), t(5, 1, w)], 1)
+            check([t(5, 3, w), t(5, 3, w + 1)], 2)
+            check([t(7, w), t(3, w)], 0)
+        for d in range(4):
+            shape = [2, 3, 4, 2 * v]
+            shape[d] += 1
+            check([t(2, 3, 4, 2 * v), t(*shape)], d)
+        # Base pointers 1 element and 8 bytes off 16 bytes, per input and output.
+        for off in sorted({1, max(8 // itemsize, 1)}):
+            check([t(37, 3, 4 * v, off=off), t(37, 3, 4 * v)], 1)
+            check([t(37, 3, 4 * v), t(37, 3, 4 * v)], 1, out=t(37, 6, 4 * v, off=off))
+            check([t(37, wide + 1, off=off), t(37, wide)], 1)
+            check([t(37, wide + 1), t(37, wide)], 1, out=t(37, 2 * wide + 1, off=off))
+        # Rows of 1 to 2 * v + 1 elements, so partial chunks at both row ends.
+        for w in range(1, 2 * v + 2):
+            check([t(33, w), t(33, 1)], 1)
+            check([t(33, w), t(33, wide + w)], 1)
+        # Size-1 dims with an arbitrary stride, a single row, single elements.
+        odd = t(24).as_strided((3, 1, 8), (8, 999, 1))
+        check([odd, t(3, 1, 5)], 2)
+        check([odd, t(3, 20, 8)[:, :2]], 1)
+        check([t(1, v), t(1, v + 3)], 1)
+        check([t(1), t(1)], 0)
+        # Empty inputs, and more inputs than one contiguous (128) or strided (64)
+        # batch holds.
+        check([t(5, 2, 7), t(5, 0, 7), t(5, 1, 7)], 1)
+        check([t(3, k % 5 + 1) for k in range(129)], 1)
+        check([t(3, 9)[:, : k % 5 + 1] if k % 2 else t(3, k % 5 + 1) for k in range(130)] + [t(4, 3).t()], 1)
+        # Strided inputs: expanded inner dim, 4-D slice, misaligned slice.
+        check([t(5, 1).expand(5, 7), t(5, 3)], 1)
+        check([t(2, 3, 9, v + 1)[:, :, :4], t(2, 3, 2, v + 1)], 2)
+        check([t(9, 20, v + 1, off=1)[:, :5], t(9, 3, v + 1, off=1)], 1)
+        check([t(9, 20, wide + 1, off=1)[:, :5], t(9, 3, wide + 1, off=1)], 1)
+        # Channels-last inputs and a non-contiguous out= take the existing paths.
+        cl = [t(2, v, 3, 5).contiguous(memory_format=torch.channels_last),
+              t(2, 1, 3, 5).contiguous(memory_format=torch.channels_last)]
+        check(cl, 1)
+        check([t(8, v), t(8, 1)], 1, out=t(v + 1, 8).t())
+        # An output whose pointer is not a multiple of the element size, which
+        # only external memory can give (__cuda_array_interface__ does not check
+        # alignment), takes the existing kernels and writes no byte past its end.
+        # The wide input is last, so that a chunk-based copy would end the output
+        # with a partial chunk of element stores that overshoot its last byte.
+        # ROCm only: AMD GPUs allow unaligned element stores, while CUDA faults on
+        # them in any kernel.
+        if torch.version.hip and itemsize in (2, 4):
+            rows, cols = 33, 2 * wide + 1
+            buf = torch.zeros((rows * cols + 2) * itemsize, dtype=torch.uint8, device=device)
+
+            class External:
+                __cuda_array_interface__ = {
+                    "data": (buf.data_ptr() + 1, False),
+                    "shape": (rows, cols),
+                    "typestr": {2: "<i2", 4: "<i4"}[itemsize],
+                    "version": 2,
+                }
+
+            check([t(rows, 1), t(rows, cols - 1)], 1, out=torch.as_tensor(External(), device=device).view(dtype))
+            outside = torch.cat([buf[:1], buf[1 + rows * cols * itemsize :]]).cpu()
+            self.assertEqual(outside, torch.zeros_like(outside), atol=0, rtol=0)
 # Class for testing random tensor creation ops, like torch.randint
 class TestRandomTensorCreation(TestCase):
     hw_classification = HardwareClassification.ACCELERATOR
@@ -4796,6 +5051,7 @@ class TestAsArrayCpuOnly(_TestAsArrayBase):
 
 
 instantiate_device_type_tests(TestTensorCreation, globals(), allow_xpu=True)
+instantiate_device_type_tests(TestTensorCreationCpuOnly, globals(), only_for="cpu")
 instantiate_device_type_tests(TestTensorCreationCudaOnly, globals(), only_for="cuda")
 instantiate_device_type_tests(TestRandomTensorCreation, globals(), allow_xpu=True)
 instantiate_device_type_tests(TestRandomTensorCreationCpuOnly, globals(), only_for="cpu")

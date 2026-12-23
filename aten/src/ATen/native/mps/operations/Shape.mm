@@ -179,6 +179,10 @@ TORCH_IMPL_FUNC(cat_out_mps)
   for (const Tensor& t : materialized_inputs) {
     check_shell_dtype_cast(t.scalar_type(), out.scalar_type());
   }
+  if (hasNonPowerOfTwoElementSize(out.scalar_type())) {
+    cat_as_bytes(materialized_inputs, dimension, out);
+    return;
+  }
   // The int32 cat kernel needs each tensor's linear offset to fit in int32.
   bool has_large_tensor = isTooLargeForMPSGraph(out, /*useMPSStridedAPI=*/true, /*checkLinearOffset=*/true) ||
       std::any_of(materialized_inputs.begin(), materialized_inputs.end(), [](auto& t) {

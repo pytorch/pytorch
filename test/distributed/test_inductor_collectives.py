@@ -60,7 +60,7 @@ from torch.distributed.distributed_c10d import GroupMember
 from torch.distributed.tensor.placement_types import Shard
 from torch.fx.experimental.proxy_tensor import make_fx
 from torch.fx.experimental.symbolic_shapes import ShapeEnv
-from torch.testing._internal.common_cuda import SM80OrLater
+from torch.testing._internal.common_cuda import PLATFORM_SUPPORTS_BF16
 from torch.testing._internal.common_distributed import (
     _dynamo_dist_per_rank_init,
     DynamoDistributedMultiProcTestCase,
@@ -2687,7 +2687,7 @@ class TestCollectivesInductor(DynamoDistributedSingleProcTestCase):
     @unittest.skipIf(
         not HAS_GPU, "Inductor+accelerator needs triton and recent accelerator arch"
     )
-    @unittest.skipIf(not SM80OrLater, "bfloat16")
+    @unittest.skipIf(not PLATFORM_SUPPORTS_BF16 or TEST_XPU, "bfloat16")
     @parametrize("bucket_mode", ["default", "custom_ops"])
     def test_all_gather_bucket(self, bucket_mode):
         def func(x, w, ag_0, ag_1, ag_2, ag_3, *, tag, ranks, group_size):
@@ -2812,7 +2812,7 @@ class TestCollectivesInductor(DynamoDistributedSingleProcTestCase):
     @unittest.skipIf(
         not HAS_GPU, "Inductor+accelerator needs triton and recent accelerator arch"
     )
-    @unittest.skipIf(not SM80OrLater, "bfloat16")
+    @unittest.skipIf(not PLATFORM_SUPPORTS_BF16 or TEST_XPU, "bfloat16")
     def test_all_gather_bucket_path(self):
         def func(x, w, ag_0, ag_1, *, tag, ranks, group_size):
             # do some unrelated matmuls
@@ -2867,7 +2867,7 @@ class TestCollectivesInductor(DynamoDistributedSingleProcTestCase):
     @unittest.skipIf(
         not HAS_GPU, "Inductor+accelerator needs triton and recent accelerator arch"
     )
-    @unittest.skipIf(not SM80OrLater, "bfloat16")
+    @unittest.skipIf(not PLATFORM_SUPPORTS_BF16 or TEST_XPU, "bfloat16")
     @parametrize("bucket_mode", ["default", "custom_ops"])
     def test_reduce_scatter_bucket(self, bucket_mode):
         def func(x, w, rs_0, rs_1, tag, ranks, group_size):
@@ -2982,7 +2982,7 @@ class TestCollectivesInductor(DynamoDistributedSingleProcTestCase):
     @unittest.skipIf(
         not HAS_GPU, "Inductor+accelerator needs triton and recent accelerator arch"
     )
-    @unittest.skipIf(not SM80OrLater, "bfloat16")
+    @unittest.skipIf(not PLATFORM_SUPPORTS_BF16 or TEST_XPU, "bfloat16")
     @parametrize(
         "bucket_mode", ["all"]
     )  # "all" is just a placeholder, there is only one bucketmode
@@ -3042,7 +3042,7 @@ class TestCollectivesInductor(DynamoDistributedSingleProcTestCase):
     @unittest.skipIf(
         not HAS_GPU, "Inductor+accelerator needs triton and recent accelerator arch"
     )
-    @unittest.skipIf(not SM80OrLater, "bfloat16")
+    @unittest.skipIf(not PLATFORM_SUPPORTS_BF16 or TEST_XPU, "bfloat16")
     @parametrize("bucket_mode", ["custom_ops_multidtype"])
     def test_all_gather_bucket_multidtype(self, bucket_mode):
         def func(x, w, ag_0, ag_1, *, tag, ranks, group_size):
@@ -3109,7 +3109,7 @@ class TestCollectivesInductor(DynamoDistributedSingleProcTestCase):
     @unittest.skipIf(
         not HAS_GPU, "Inductor+accelerator needs triton and recent accelerator arch"
     )
-    @unittest.skipIf(not SM80OrLater, "bfloat16")
+    @unittest.skipIf(not PLATFORM_SUPPORTS_BF16 or TEST_XPU, "bfloat16")
     @parametrize("bucket_mode", ["default", "custom_ops"])
     def test_reorder_peak_memory_bucketed(self, bucket_mode):
         """
@@ -4260,7 +4260,7 @@ class TestSyncDecisionCrossRanks(MultiProcessTestCase):
     @unittest.skipIf(
         not HAS_GPU, "Inductor+accelerator needs triton and recent accelerator arch"
     )
-    @unittest.skipIf(not SM80OrLater, "bfloat16")
+    @unittest.skipIf(not PLATFORM_SUPPORTS_BF16 or TEST_XPU, "bfloat16")
     def test_schedule_overlap_benchmark(self):
         store = c10d.FileStore(self.file_name, self.world_size)
         torch.accelerator.set_device_index(self.rank)
@@ -4878,6 +4878,7 @@ def _build_graph_with_duplicate_rs(
     return torch.fx.GraphModule(torch.nn.Module(), graph)
 
 
+@unittest.skipIf(not hasattr(c10d, "HashStore"), "HashStore is not available")
 class TestDedupReduceScatter(torch._dynamo.test_case.TestCase):
     def setUp(self):
         super().setUp()

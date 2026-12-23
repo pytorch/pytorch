@@ -550,7 +550,7 @@ class RocmActivityProfilerTest : public ::testing::Test {
  protected:
   void SetUp() override {
     profiler_ = std::make_unique<RocmActivityProfiler>(
-        rocActivities_, /*cpu only*/ false);
+        rocActivities_, /*hasDeviceToTrace=*/true);
     cfg_ = std::make_unique<Config>();
     cfg_->validate(std::chrono::system_clock::now());
     loggerFactory.addProtocol("file", [](const std::string& url) {
@@ -609,7 +609,7 @@ TEST_F(RocmActivityProfilerTest, SyncTrace) {
   SET_LOG_VERBOSITY_LEVEL(2, log_modules);
 
   // Start and stop profiling
-  RocmActivityProfiler profiler(rocActivities_, /*cpu only*/ false);
+  RocmActivityProfiler profiler(rocActivities_, /*hasDeviceToTrace=*/true);
   int64_t start_time_ns =
       libkineto::timeSinceEpoch(std::chrono::system_clock::now());
   int64_t duration_ns = 300;
@@ -695,7 +695,7 @@ TEST_F(RocmActivityProfilerTest, SyncTrace) {
 }
 
 TEST_F(RocmActivityProfilerTest, GpuTypedMetadataMatchesLegacyStreamMetadata) {
-  RocmActivityProfiler profiler(rocActivities_, /*cpu only*/ false);
+  RocmActivityProfiler profiler(rocActivities_, /*hasDeviceToTrace=*/true);
   int64_t start_time_ns =
       libkineto::timeSinceEpoch(std::chrono::system_clock::now());
   int64_t duration_ns = 300;
@@ -735,7 +735,7 @@ TEST_F(RocmActivityProfilerTest, GpuTypedMetadataMatchesLegacyStreamMetadata) {
 TEST_F(
     RocmActivityProfilerTest,
     HtoDMemcpyUsesRuntimeStreamWhenAsyncQueueIsZero) {
-  RocmActivityProfiler profiler(rocActivities_, /*cpu only*/ false);
+  RocmActivityProfiler profiler(rocActivities_, /*hasDeviceToTrace=*/true);
   int64_t start_time_ns =
       libkineto::timeSinceEpoch(std::chrono::system_clock::now());
   int64_t duration_ns = 300;
@@ -798,7 +798,7 @@ TEST_F(
 }
 
 TEST_F(RocmActivityProfilerTest, HtoDMemcpyPrefersRuntimeStreamOverAsyncQueue) {
-  RocmActivityProfiler profiler(rocActivities_, /*cpu only*/ false);
+  RocmActivityProfiler profiler(rocActivities_, /*hasDeviceToTrace=*/true);
   int64_t start_time_ns =
       libkineto::timeSinceEpoch(std::chrono::system_clock::now());
   int64_t duration_ns = 300;
@@ -848,7 +848,7 @@ TEST_F(RocmActivityProfilerTest, HtoDMemcpyPrefersRuntimeStreamOverAsyncQueue) {
 TEST_F(
     RocmActivityProfilerTest,
     HtoDMemcpyJoinsRuntimeStreamDespiteQueueAmbiguity) {
-  RocmActivityProfiler profiler(rocActivities_, /*cpu only*/ false);
+  RocmActivityProfiler profiler(rocActivities_, /*hasDeviceToTrace=*/true);
   int64_t start_time_ns =
       libkineto::timeSinceEpoch(std::chrono::system_clock::now());
   int64_t duration_ns = 300;
@@ -898,7 +898,7 @@ TEST_F(
 // full profiler pipeline (processTrace -> handleRocprofActivity) and checks
 // the exported type, bytes and stream.
 TEST_F(RocmActivityProfilerTest, RuntimeMemsetIsExportedAsGpuMemset) {
-  RocmActivityProfiler profiler(rocActivities_, /*cpu only*/ false);
+  RocmActivityProfiler profiler(rocActivities_, /*hasDeviceToTrace=*/true);
   int64_t start_time_ns =
       libkineto::timeSinceEpoch(std::chrono::system_clock::now());
   int64_t duration_ns = 300;
@@ -963,7 +963,7 @@ TEST_F(RocmActivityProfilerTest, GpuNCCLCollectiveTest) {
   SET_LOG_VERBOSITY_LEVEL(2, log_modules);
 
   // Start and stop profiling
-  RocmActivityProfiler profiler(rocActivities_, /*cpu only*/ false);
+  RocmActivityProfiler profiler(rocActivities_, /*hasDeviceToTrace=*/true);
   int64_t start_time_ns =
       libkineto::timeSinceEpoch(std::chrono::system_clock::now());
   int64_t duration_ns = 300;
@@ -1123,7 +1123,7 @@ TEST_F(RocmActivityProfilerTest, GpuUserAnnotationTest) {
   SET_LOG_VERBOSITY_LEVEL(2, log_modules);
 
   // Start and stop profiling
-  RocmActivityProfiler profiler(rocActivities_, /*cpu only*/ false);
+  RocmActivityProfiler profiler(rocActivities_, /*hasDeviceToTrace=*/true);
   int64_t start_time_ns =
       libkineto::timeSinceEpoch(std::chrono::system_clock::now());
   int64_t duration_ns = 300;
@@ -1215,7 +1215,7 @@ TEST_F(RocmActivityProfilerTest, SubActivityProfilers) {
 
   // Add a child profiler and check that it works
   MockRocActivities activities;
-  RocmActivityProfiler profiler(activities, /*cpu only*/ true);
+  RocmActivityProfiler profiler(activities, /*hasDeviceToTrace=*/false);
   profiler.addChildActivityProfiler(std::move(mock_activity_profiler));
 
   profiler.configure(*cfg_, start_time);
@@ -1250,7 +1250,7 @@ TEST_F(RocmActivityProfilerTest, JsonGPUIDSortTest) {
   SET_LOG_VERBOSITY_LEVEL(2, log_modules);
 
   // Start and stop profiling
-  RocmActivityProfiler profiler(rocActivities_, /*cpu only*/ false);
+  RocmActivityProfiler profiler(rocActivities_, /*hasDeviceToTrace=*/true);
   int64_t start_time_ns =
       libkineto::timeSinceEpoch(std::chrono::system_clock::now());
   int64_t duration_ns = 500;
