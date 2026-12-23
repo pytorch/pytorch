@@ -68,6 +68,14 @@ class TestPerOverloadAPI(TestCase):
 
         self.assertRaises(RuntimeError, lambda: add_tensoroverload(a, a, out=b))
 
+    def test_opoverload_hash_is_identity(self):
+        add, sub = torch.ops.aten.add.Tensor, torch.ops.aten.sub.Tensor
+        self.assertIs(copy.deepcopy(add), add)
+        self.assertEqual(hash(add), object.__hash__(add))
+        self.assertNotEqual(add, sub)
+        self.assertNotEqual(add, torch.ops.aten.add.Scalar)
+        self.assertEqual({add: 1, sub: 2}[torch.ops.aten.add.Tensor], 1)
+
     def test_copy_higher_order_operator(self):
         cond = torch.ops.higher_order.cond
         self.assertIs(copy.copy(cond), cond)

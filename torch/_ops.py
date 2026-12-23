@@ -1012,9 +1012,6 @@ class OpOverload(OperatorBase, Generic[_P, _T]):
             return pyobj_dispatcher.redispatch(keyset, *args, **kwargs)
         return self._handle.redispatch_boxed(keyset, *args, **kwargs)  # type: ignore[return-value]
 
-    def __hash__(self):
-        return hash(self._cpp_dispatch_handle)
-
     # `my_namespace.my_op_name.overload_name`
     def __str__(self):
         return "{}.{}.{}".format(*self._schema.name.split("::"), self._overloadname)
