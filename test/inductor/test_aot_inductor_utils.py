@@ -291,15 +291,18 @@ class AOTIRunnerUtil:
             inductor_configs=inductor_configs,
             dynamic_shapes=dynamic_shapes,
         )
-        if os.environ.get("AOTI_TEST_USE_ABICOMPAT_DSO") == "1":
-            return AOTIRunnerUtil._run_abicompat_package(
-                package_path, list_example_inputs
-            )
-
-        optimized = torch._inductor.aoti_load_package(package_path)
+        stack_allocation = (inductor_configs or {}).get(
+            "aot_inductor.allow_stack_allocation",
+            config.aot_inductor.allow_stack_allocation,
+        )
+        optimized = AOTIRunnerUtil.load_package(package_path)
         list_output_tensors = []
         for example_inputs in list_example_inputs:
-            list_output_tensors.append(optimized(*example_inputs))
+            outputs = optimized(*example_inputs)
+            if stack_allocation:
+                # The next call overwrites stack-allocated outputs in place.
+                outputs = pytree.tree_map_only(torch.Tensor, torch.clone, outputs)
+            list_output_tensors.append(outputs)
         return list_output_tensors
 
 

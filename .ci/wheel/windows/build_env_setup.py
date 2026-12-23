@@ -9,8 +9,8 @@ here would die with this process.
 
 Environment variables expected:
     GPU_ARCH_TYPE      - cpu, cuda, xpu (read from DESIRED_CUDA fallback)
-    DESIRED_CUDA       - cpu, cu126, cu128, ..., xpu
-    CUDA_VERSION       - 126, 128, 129, 130, 132, 134, 135 (CUDA builds only)
+    DESIRED_CUDA       - cpu, cu132, cu134, ..., xpu
+    CUDA_VERSION       - 129, 130, 132, 134, 135 (CUDA builds only)
     VSDEVCMD_ARGS      - extra args for vcvarsall.bat (optional)
     VC_YEAR            - 2022 (or 2019)
 """
@@ -65,8 +65,6 @@ CUDA_BUILD_ENV_STATIC: dict[str, str] = {
 # sm_50/60/70, so the list cannot be left empty (CMake's defaults still
 # include compute_50 which nvcc 13 rejects).
 TORCH_CUDA_ARCH_LIST_TABLE: dict[str, str] = {
-    "126": "5.0;6.0;6.1;7.0;7.5;8.0;8.6;9.0",
-    "128": "7.5;8.0;8.6;9.0;10.0;12.0",
     "129": "7.5;8.0;8.6;9.0;10.0;12.0",
     "130": "7.5;8.0;8.6;9.0;10.0;12.0",
     "132": "7.5;8.0;8.6;9.0;10.0;12.0",

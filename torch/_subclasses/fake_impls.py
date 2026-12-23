@@ -2652,8 +2652,8 @@ def make_fast_binary_impl(
             with mode:
                 return slow_ref(*args, **kwargs)
 
-        # Native dispatch already tries the binary fast path. Its Python
-        # fallback should not repeat the same shape and layout checks.
+        # In native mode the C++ dispatcher decides which binary ops to
+        # fast-path. Its Python fallback goes straight to the reference.
         if isinstance(mode, CppFakeTensorMode):
             return slow("native fast path fallback")
 
@@ -2841,12 +2841,19 @@ def get_fast_op_impls() -> dict[OpOverload, Callable[..., Any]]:
             type_promotion_kind=ELEMENTWISE_TYPE_PROMOTION_KIND.INT_TO_FLOAT,
         )
     )
-    register_fast_op_impl(torch.ops.aten.ne.Tensor)(
-        make_fast_binary_impl(
-            torch._refs.ne,
-            type_promotion_kind=ELEMENTWISE_TYPE_PROMOTION_KIND.ALWAYS_BOOL,
+    # Keep le.Tensor and eq.Tensor on the C++ meta path so device conflicts
+    # still go through _resolve_device_conflict instead of the Python refs.
+    for op, ref in (
+        (torch.ops.aten.ne.Tensor, torch._refs.ne),
+        (torch.ops.aten.lt.Tensor, torch._refs.lt),
+        (torch.ops.aten.gt.Tensor, torch._refs.gt),
+        (torch.ops.aten.ge.Tensor, torch._refs.ge),
+    ):
+        register_fast_op_impl(op)(
+            make_fast_binary_impl(
+                ref, type_promotion_kind=ELEMENTWISE_TYPE_PROMOTION_KIND.ALWAYS_BOOL
+            )
         )
-    )
     register_fast_op_impl(torch.ops.aten.detach.default)(fast_detach)
     register_fast_op_impl(torch.ops.aten.alias.default)(fast_alias)
     return FAST_OP_IMPLEMENTATIONS
