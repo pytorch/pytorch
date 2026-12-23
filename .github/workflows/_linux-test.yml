@@ -403,6 +403,25 @@ jobs:
           use-gha: ${{ inputs.use-gha }}
           s3-bucket: ${{ inputs.s3-bucket }}
 
+      - name: Collect backtraces from coredumps (if any)
+        if: always() && steps.test.conclusion
+        continue-on-error: true
+        shell: bash
+        run: |
+          find . -type f \( -name core -o -name 'core.[0-9]*' \) -print0 |
+            xargs -0 -r -I{} gdb -batch -ex bt "$(command -v python)" {}
+
+      - name: Store core dumps on GitHub
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        if: failure()
+        with:
+          name: coredumps-${{ github.job }}-${{ matrix.config }}-${{ matrix.shard }}-${{ matrix.num_shards }}-${{ matrix.runner }}_${{ steps.setup-linux.outputs.job-id }}
+          retention-days: 14
+          if-no-files-found: ignore
+          path: |
+            ./**/core
+            ./**/core.[0-9]*
+
       - name: Authenticate to refresh the HF cache in S3
         if: always() && steps.test.conclusion && env.TRANSFORMERS_OFFLINE == '0'
         continue-on-error: true
