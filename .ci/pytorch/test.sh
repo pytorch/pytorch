@@ -1026,7 +1026,7 @@ test_inductor_distributed() {
   # with if required # gpus aren't available
   python test/run_test.py --include distributed/test_dynamo_distributed distributed/test_inductor_collectives distributed/test_aten_comm_compute_reordering distributed/test_compute_comm_reordering --verbose
   # TP needs two GPUs. The regular benchmark runner has only one.
-  python test/run_test.py -i dynamo/test_benchmark_runner -k "TensorParallelCUDA" --verbose
+  python test/run_test.py -i dynamo/test_benchmark_runner -k "TensorParallelCUDA or HuggingFaceTensorParallelLaunch" --verbose
   assert_git_not_dirty
 }
 
