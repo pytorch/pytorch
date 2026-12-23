@@ -258,7 +258,7 @@ class PreserveGlobalState {
 };
 
 // Compiling is mostly Python code, none of which gets compiled itself. The eval
-// frame hook makes every call in it about twice as expensive, so remove it.
+// frame hook only makes the calls in it more expensive, so remove it.
 class SuspendEvalFrame {
  public:
   SuspendEvalFrame() {
