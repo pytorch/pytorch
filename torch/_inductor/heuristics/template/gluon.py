@@ -45,12 +45,10 @@ def compute_stage_variants_gluon(
     fits. Returns at most max_configs pairs.
 
     uses_c_smem must match the kernel: the C staging buffer only
-    exists on the TMA store path, so budgeting for it when C is 2D
+    exists on the TMA store path, so budgeting for it otherwise
     reserves memory the kernel never uses and caps NUM_LOAD_BUFFERS.
     """
-    import torch
-
-    dtype_bytes = torch.tensor([], dtype=dtype).element_size()
+    dtype_bytes = dtype.itemsize
     smem_limit = 227 * 1024  # hardware limit
 
     a_bytes_per_stage = BLOCK_M * BLOCK_K * dtype_bytes
@@ -119,9 +117,7 @@ def get_grouped_mm_configs(
     k_is_varying: bool = False,
 ) -> list[GluonGroupedMMConfig]:
     """
-    Returns the configuration set for the Gluon Grouped MM kernel,
-    sized to match the CuTeDSL grouped-gemm heuristic's config counts
-    (torch/_inductor/heuristics/template/cutedsl.py).
+    Returns the configuration set for the Gluon Grouped MM kernel.
 
     Args:
         dtype_AB: Data type for A and B matrices
@@ -209,9 +205,10 @@ def prune_grouped_mm_configs(
     num_sms: int,
 ) -> list[GluonGroupedMMConfig]:
     # Average per-group extents; the ragged dimension is split across G.
-    m_g = M / G if a_is_2d and not b_is_2d else M
-    n_g = N / G if b_is_2d and not a_is_2d else N
-    k_g = K / G if a_is_2d and b_is_2d else K
+    groups = max(G, 1)
+    m_g = M / groups if a_is_2d and not b_is_2d else M
+    n_g = N / groups if b_is_2d and not a_is_2d else N
+    k_g = K / groups if a_is_2d and b_is_2d else K
 
     # Padded tiles up to 128 still win on tiny extents, so they are never pruned.
     min_m = max(min(c.BLOCK_M for c in configs), 128)

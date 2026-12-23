@@ -26,6 +26,7 @@ from ..select_algorithm import (
 )
 from ..utils import (
     _descriptor_shape_fits_in_int32,
+    _descriptor_shapes_fit_in_int32,
     _tma_descriptor_max_offset_fits_in_int32,
     can_use_tma,
     flydsl_device_properties,
@@ -185,26 +186,23 @@ def gluon_grouped_mm_configs(dtype_AB, g, m, n, k, a_is_2d, b_is_2d):
 gluon_grouped_mm_template = GluonTemplate(
     name="gluon_grouped_mm",
     grid=persistent_gluon_grouped_mm_grid,
-    source=load_kernel_template(
-        "gluon_mm_grouped", helpers=["helper_assign_maybe_constexpr"]
-    ),
+    source=load_kernel_template("helper_assign_maybe_constexpr")
+    + load_kernel_template("gluon_mm_grouped"),
 )
 
 
 triton_grouped_mm_template = TritonTemplate(
     name="grouped_mm",
     grid=persistent_grouped_mm_grid,
-    source=load_kernel_template(
-        "triton_mm_grouped", helpers=["helper_assign_maybe_constexpr"]
-    ),
+    source=load_kernel_template("helper_assign_maybe_constexpr")
+    + load_kernel_template("triton_mm_grouped"),
 )
 
 triton_scaled_grouped_mm_template = TritonTemplate(
     name="scaled_grouped_mm",
     grid=persistent_grouped_mm_grid,
-    source=load_kernel_template(
-        "triton_mm_grouped", helpers=["helper_assign_maybe_constexpr"]
-    ),
+    source=load_kernel_template("helper_assign_maybe_constexpr")
+    + load_kernel_template("triton_mm_grouped"),
 )
 
 cutedsl_grouped_mm_template = CuteDSLTemplate(
@@ -504,6 +502,9 @@ def can_use_gluon_kernel(
     bias: TensorBox | None,
     scale_result: TensorBox | None,
 ) -> bool:
+    if bias is not None or scale_result is not None:
+        return False
+
     if not torch.cuda.is_available() or torch.version.hip:
         return False
 
@@ -518,9 +519,6 @@ def can_use_gluon_kernel(
     try:
         from triton.experimental import gluon  # noqa: F401
     except ImportError:
-        return False
-
-    if bias is not None or scale_result is not None:
         return False
 
     # FIXME: Reconsider rejecting dynamic shapes here, as CuTeDSL does.
@@ -541,9 +539,9 @@ def can_use_gluon_kernel(
         return False
 
     # Gluon descriptor shapes are int32, and it has no pointer-load fallback.
-    return _descriptor_shape_fits_in_int32(
-        mat_a.get_size(), add_guards=True
-    ) and _descriptor_shape_fits_in_int32(mat_b.get_size(), add_guards=True)
+    return _descriptor_shapes_fit_in_int32(
+        [mat_a.get_size(), mat_b.get_size()], add_guards=True
+    )
 
 
 def create_offsets(offs_box, m1_is_2d, m2_is_2d, m, n, k, alignment):
@@ -690,9 +688,9 @@ def _tuned_grouped_mm_common(
     use_gluon = (
         is_nonzero
         and gluon_mode is not None
+        and not scaled
         and use_triton_template(layout)
         and can_use_gluon_kernel(mat_a, mat_b, offs, bias, scale_result)
-        and not scaled
     )
 
     if (
@@ -803,15 +801,16 @@ def _tuned_grouped_mm_common(
             "B_IS_K_MAJOR": b_is_k_major,
         }
         can_use_tma_store = can_use_tma(output_layout=layout)
+        # Lazy compile launches without a cluster.
+        lazy_cpp_wrapper = (
+            V.graph.cpp_wrapper
+            and inductor_config.triton.autotune_at_compile_time is False
+        )
         for config in gluon_grouped_mm_configs(
             mat_a.get_dtype(), g, m, n, k, a_is_2d, b_is_2d
         ):
             if config.kwargs["USE_TMA_STORE"] and not can_use_tma_store:
                 continue
-            lazy_cpp_wrapper = (
-                V.graph.cpp_wrapper
-                and inductor_config.triton.autotune_at_compile_time is False
-            )
             if config.num_ctas > 1 and lazy_cpp_wrapper:
                 continue
             gluon_grouped_mm_template.maybe_append_choice(
