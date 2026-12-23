@@ -2745,7 +2745,7 @@ class FlyDSLAsyncTPTest(MultiProcContinuousTest):
         self._init_flydsl()
         tp = self.world_size
         group = dist.group.WORLD.group_name
-        m, k, n = 8192, 256, 12288 // tp
+        m, k, n = 8192, 256, 1280
         lm = m // tp
         rows = torch.arange(m, device=device_type)
         cols = torch.arange(n, device=device_type)
@@ -3144,6 +3144,40 @@ class FlyDSLAsyncTPPredicateTest(TestCase):
                         (a.bfloat16(), b, sa, sb, tp),
                     ):
                         self.assertFalse(ok(*args, ag=ag))
+
+    def test_fp8_ag_local_width(self) -> None:
+        fp8 = torch.float8_e4m3fn
+        with torch.device("meta"):
+            scalar = torch.empty(())
+            for tp in (4, 8):
+                rows = 32768 // tp
+                sa = torch.empty(rows, 1)
+                # Local N, independent of TP. Check both sides of each cap.
+                for k, n, row, tensor, mixed in (
+                    (8192, 7168, True, True, True),
+                    (8192, 7296, False, False, False),
+                    (8192, 16384, True, True, True),
+                    (8192, 16640, True, False, True),
+                    (8192, 24576, True, False, True),
+                    (8192, 24832, False, False, False),
+                    (2048, 12288, True, True, True),
+                    (2048, 12544, True, False, True),
+                    (2048, 16384, True, False, True),
+                    (2048, 16640, False, False, True),
+                ):
+                    a = torch.empty(rows, k, dtype=fp8)
+                    b = torch.empty(n, k, dtype=fp8).t()
+                    sb = torch.empty(1, n)
+                    for x, y, expected in (
+                        (sa, sb, row),
+                        (scalar, scalar, tensor),
+                        (sa, scalar, mixed),
+                        (scalar, sb, mixed),
+                    ):
+                        self.assertEqual(
+                            _fused_flydsl._scaled_meta(a, b, x, y, tp, ag=True),
+                            expected,
+                        )
 
     def test_rowwise_fallback(self) -> None:
         t = torch.empty(2, 2)
