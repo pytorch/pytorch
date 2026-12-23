@@ -1639,7 +1639,9 @@ class Graph:
         # TODO: Generalize this invariant to all FX node args once the broader
         # FX argument contract no longer permits raw symbolic leaves.
         if op in ("call_function", "call_method", "call_module") and (args or kwargs):
-            for val in pytree.tree_iter((args, kwargs)):
+            # Most arguments are Nodes, which need no pytree walk.
+            others = [a for a in (*args, *kwargs.values()) if not isinstance(a, Node)]
+            for val in pytree.tree_iter(others) if others else ():
                 if isinstance(val, (torch.SymInt, torch.SymFloat, torch.SymBool)):
                     warnings.warn(
                         f"Raw {type(val).__name__} value ({val}) passed as argument to "
