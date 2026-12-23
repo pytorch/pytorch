@@ -959,6 +959,9 @@ python_ref_db: list[OpInfo] = [
                 dtypes=(torch.float16,),
                 device_type="xpu",
             ),
+            # AssertionError: Reference result was farther from the precise
+            # computation than the torch result was.
+            # See https://github.com/intel/torch-xpu-ops/issues/5271 for more details.
             DecorateInfo(
                 unittest.expectedFailure,
                 "TestCommon",
