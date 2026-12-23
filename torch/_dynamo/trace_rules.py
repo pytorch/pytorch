@@ -4106,12 +4106,15 @@ def check_verbose(
                 "inbuilt nn.Module.forward allowed - module has hooks",
             )
 
-    if isinstance(
+    if isinstance(obj, NestedUserFunctionVariable):
+        # Created during tracing, so no rule keys on the function object, and
+        # rebuilding it would realize and guard on its closure cells and defaults.
+        fi = FunctionInfo(None, obj.get_name(), obj.get_filename(), obj.get_code())
+    elif isinstance(
         obj,
         (
             UserFunctionVariable,
             UserMethodVariable,
-            NestedUserFunctionVariable,
             LocalGeneratorFunctionVariable,
             LocalGeneratorObjectVariable,
         ),
