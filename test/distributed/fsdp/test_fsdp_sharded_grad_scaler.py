@@ -284,11 +284,6 @@ class TestShardGradScalerDevice(TestCase):
 
     @onlyAccelerator
     def test_update_growth_and_backoff(self, device):
-        if (
-            torch.device(torch.device(device).type)
-            != torch.accelerator.current_accelerator()
-        ):
-            self.skipTest("Default scaler device follows the current accelerator")
         pg = DummyProcessGroup(0, 1)
         # Omit device to exercise the fused update on the inferred accelerator.
         scaler = ShardedGradScaler(
@@ -339,16 +334,6 @@ class TestShardGradScalerDevice(TestCase):
 
 class TestShardedGradScalerParityWithDDP(FSDPTestContinuous):
     hw_classification = HardwareClassification.ACCELERATOR
-
-    @classmethod
-    def setUpClass(cls):
-        accelerator = torch.accelerator.current_accelerator()
-        if torch.device(cls.device_type) != accelerator:
-            raise unittest.SkipTest(
-                f"FSDP workers use the current accelerator ({accelerator}), "
-                f"but this test targets {cls.device_type}"
-            )
-        super().setUpClass()
 
     def _get_init_modes_for_test(self, cpu_offload):
         modes = [DEVICEInitMode.DEVICE_AFTER, DEVICEInitMode.DEVICE_BEFORE]
