@@ -12341,11 +12341,34 @@ class Scheduler:
 
     @staticmethod
     def _same_index_with_prefix_size(read: MemoryDep, write: MemoryDep) -> bool:
-        return (
-            read.index == write.index
-            and len(read.size) >= len(write.size)
-            and read.size[: len(write.size)] == write.size
-        )
+        if len(read.size) < len(write.size):
+            return False
+        read_size = read.size[: len(write.size)]
+        if read.index == write.index and read_size == write.size:
+            return True
+        # Equal sizes and strides can be written differently, e.g. 4*(s0//4) and
+        # s0 when s0 is known to be divisible by 4. Only size symbols allow this.
+        loop_vars = OrderedSet(read.var_names)
+        if read.var_names != write.var_names or not (
+            read.index.free_symbols | write.index.free_symbols
+        ).difference(loop_vars):
+            return False
+        sizevars = V.graph.sizevars
+        if not sizevars.statically_known_list_equals(read_size, write.size):
+            return False
+        # Compare stride by stride: ShapeEnv knows nothing about loop variables,
+        # so it cannot relate e.g. d0*Max(1, s0//4) and d0*(s0//4) as a whole.
+        read_index, write_index = sympy.expand(read.index), sympy.expand(write.index)
+        for var in read.var_names:
+            read_stride, write_stride = read_index.coeff(var), write_index.coeff(var)
+            if (read_stride.free_symbols | write_stride.free_symbols) & loop_vars:
+                return False
+            if not sizevars.statically_known_equals(read_stride, write_stride):
+                return False
+            read_index -= read_stride * var
+            write_index -= write_stride * var
+        # What is left is the offset and any nonlinear use of the loop variables.
+        return sizevars.statically_known_equals(read_index, write_index)
 
     # StarDep doesn't match MemoryDep, and indirect indexing is not fusible.
     def fusable_read_and_write(self, read: Dep, write: MemoryDep) -> bool:

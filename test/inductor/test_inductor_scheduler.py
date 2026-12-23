@@ -82,7 +82,7 @@ from torch.testing._internal.common_utils import (
 )
 from torch.testing._internal.inductor_utils import GPU_TYPE, HAS_GPU, IS_BIG_GPU
 from torch.utils._ordered_set import OrderedSet
-from torch.utils._sympy.functions import FloorDiv
+from torch.utils._sympy.functions import FloorDiv, Mod
 from torch.utils._sympy.symbol import make_symbol, SymT
 from torch.utils._sympy.value_ranges import ValueRanges
 
@@ -2494,6 +2494,36 @@ class TestScheduler(TestCase):
         with self.assertRaisesRegex(AssertionError, "did not preserve group width"):
             handler.to_dtype(group, torch.float16)
         resolver.materialize_group_width.assert_not_called()
+
+    def test_fusable_read_and_write_uses_shape_facts(self):
+        d0, d1 = sympy.symbols("d0 d1", integer=True, nonnegative=True)
+        shape_env = ShapeEnv()
+        s0, s1 = (
+            shape_env.create_symbol(64, LocalSource(name), DimDynamic.DYNAMIC, None)
+            for name in ("size0", "size1")
+        )
+        scheduler = Scheduler.__new__(Scheduler)
+
+        def dep(stride, size, index=d1):
+            return MemoryDep("buf", stride * d0 + index, (d0, d1), (16, size))
+
+        write = dep(s0, s0)
+        read = dep(4 * FloorDiv(s0, 4), 4 * FloorDiv(s0, 4))
+        with V.set_graph_handler(Mock(sizevars=SizeVarAllocator(shape_env))):
+            # Unknown divisibility, even though it holds for the example size.
+            self.assertFalse(scheduler.fusable_read_and_write(read, write))
+
+            shape_env.evaluate_expr(sympy.Eq(Mod(s0, 4), 0))
+            self.assertTrue(scheduler.fusable_read_and_write(read, write))
+
+            for other in (
+                dep(s1, s0),  # stride
+                dep(s0, s1),  # size
+                dep(s0, s0, d1 + 1),  # offset
+                dep(s0, s0, FloorDiv(d1, 2)),  # nonlinear
+                MemoryDep("buf", d0 + s0 * d1, (d0, d1), (16, s0)),  # transposed
+            ):
+                self.assertFalse(scheduler.fusable_read_and_write(other, write))
 
     @parametrize("loop_ordering", [False, True])
     def test_fusable_read_and_write_requires_exact_index_match(self, loop_ordering):

@@ -3712,7 +3712,13 @@ class SIMDScheduling(BaseScheduling):
                     f"got {rnumel1} and {rnumel2}"
                 )
             ordinary_fusion = False
-            if numel1 == numel2 * rnumel2:
+            # Dynamic shapes can write equal extents differently, e.g. C and
+            # 8*(C//8) when C is known to be divisible by 8.
+            if numel1 == numel2 * rnumel2 or (
+                not node1.is_template()
+                and not node2.is_template()
+                and V.graph.sizevars.statically_known_equals(numel1, numel2 * rnumel2)
+            ):
                 ordinary_fusion = all(
                     SIMDKernel.is_compatible((numel2, rnumel2), n.get_ranges())
                     for n in node1.get_nodes()
@@ -3927,8 +3933,16 @@ class SIMDScheduling(BaseScheduling):
 
         def fits_in_main_body(n):
             _, (node_numel, node_rnumel) = n.group
-            return (node_numel == numel and node_rnumel == rnumel) or (
+            if (node_numel == numel and node_rnumel == rnumel) or (
                 node_numel == numel * rnumel and node_rnumel == 1
+            ):
+                return True
+            # can_fuse also accepts provably equal extents that are written
+            # differently. A node over just numel belongs outside the reduction.
+            return (
+                node_rnumel == 1
+                and node_numel != numel
+                and V.graph.sizevars.statically_known_equals(node_numel, numel * rnumel)
             )
 
         def fits_outside_reduction(n):

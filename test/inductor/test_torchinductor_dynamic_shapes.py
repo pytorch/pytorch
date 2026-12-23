@@ -3809,6 +3809,78 @@ else:
 instantiate_device_type_tests(TestInductorDynamic, globals(), allow_xpu=True)
 _copy_collection_device("TestInductorDynamic")
 
+
+class TestDivisibleExtentFusion(TestCase):
+    """Extents related by a divisibility fact fuse as they do for static shapes."""
+
+    hw_classification = HardwareClassification.ACCELERATOR
+
+    def _check(self, fn, inputs, dynamic_dims):
+        def run(dynamic):
+            torch._dynamo.reset()
+            args = [x.detach().clone().requires_grad_() for x in inputs]
+            if dynamic:
+                for arg, dims in zip(args, dynamic_dims, strict=True):
+                    torch._dynamo.mark_dynamic(arg, dims)
+            metrics.reset()
+            actual = torch.compile(fn, fullgraph=True)(*args)
+            expected = fn(*inputs)
+            self.assertEqual(actual, expected, atol=1e-4, rtol=1e-4)
+            grads = torch.autograd.grad([x.sum() for x in actual], args)
+            expected_grads = torch.autograd.grad([x.sum() for x in expected], inputs)
+            self.assertEqual(grads, expected_grads, atol=1e-3, rtol=1e-3)
+            # The static backward compiles lazily, so count after running it.
+            return metrics.generated_kernel_count
+
+        with config.patch(force_disable_caches=True):
+            self.assertEqual(run(dynamic=True), run(dynamic=False))
+
+    @onlyAccelerator
+    @parametrize("norm", ["softmax", "layer_norm", "rms_norm"])
+    def test_split_heads_after_norm(self, device, norm):
+        if _triton_unavailable(self.device_type):
+            self.skipTest("Triton not available")
+
+        def fn(x):
+            B, T, C = x.shape
+            if norm == "softmax":
+                y = x.softmax(-1)
+            elif norm == "layer_norm":
+                y = torch.nn.functional.layer_norm(x, (C,))
+            else:
+                y = x * torch.rsqrt(x.pow(2).mean(-1, keepdim=True) + 1e-6)
+            return (y.view(B, T, 8, C // 8) * 2,)
+
+        x = torch.randn(2, 32, 128, device=device, requires_grad=True)
+        self._check(fn, [x], [(0, 1, 2)])
+
+    @onlyAccelerator
+    def test_grouped_projection(self, device):
+        # https://github.com/pytorch/pytorch/issues/181108
+        if _triton_unavailable(self.device_type):
+            self.skipTest("Triton not available")
+
+        def fn(x, v):
+            B, T, Hq, D = x.shape
+            Hkv = v.shape[2]
+            torch._check(v.shape[3] == D)
+            torch._check(Hq % Hkv == 0)
+            v = torch.nn.functional.normalize(v, dim=-1, eps=1e-6).unsqueeze(3)
+            y = x.view(B, T, Hkv, Hq // Hkv, D)
+            coeff = (y * v).sum(-1, keepdim=True)
+            cos = coeff.squeeze(-1).abs()
+            frac = cos / y.norm(dim=-1).clamp(min=1e-6)
+            return (y - coeff * v).view_as(x), cos, frac
+
+        x = torch.randn(1, 64, 32, 64, device=device, requires_grad=True)
+        v = torch.randn(1, 64, 4, 64, device=device, requires_grad=True)
+        self._check(fn, [x, v], [(2, 3), (3,)])
+
+
+instantiate_device_type_tests(
+    TestDivisibleExtentFusion, globals(), allow_mps=True, allow_xpu=True
+)
+
 if __name__ == "__main__":
     from torch._inductor.test_case import run_tests
 
