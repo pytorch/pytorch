@@ -8,6 +8,7 @@
 
 #pragma once
 
+#include <algorithm>
 #include <array>
 #include <set>
 #include <string>
@@ -67,28 +68,24 @@ enum class ActivityType {
 // Return an array of all activity types except COUNT
 constexpr int activityTypeCount = (int)ActivityType::ENUM_COUNT;
 
-// Optional types that are on by default. PTI links XPU kernels to CPU ops only
-// through XPU_RUNTIME/XPU_DRIVER records; XPU_SYNC matches CUDA_SYNC. Unlike
-// CUPTI's, XPU_DRIVER records the Level Zero call behind every SYCL call.
+// Optional types that are on by default.
 inline constexpr std::array<ActivityType, 3> kDefaultOptionalActivityTypes{
     ActivityType::XPU_RUNTIME,
     ActivityType::XPU_DRIVER,
     ActivityType::XPU_SYNC};
 static_assert(
     [] {
-      for (size_t i = 0; i < kDefaultOptionalActivityTypes.size(); ++i) {
-        const auto type = kDefaultOptionalActivityTypes[i];
-        if (type < ActivityType::OPTIONAL_ACTIVITY_TYPE_START ||
-            type >= ActivityType::ENUM_COUNT) {
-          return false;
-        }
-        for (size_t j = 0; j < i; ++j) {
-          if (kDefaultOptionalActivityTypes[j] == type) {
-            return false;
-          }
-        }
-      }
-      return true;
+      // Sort a copy to keep the original order.
+      auto sorted = kDefaultOptionalActivityTypes;
+      std::sort(sorted.begin(), sorted.end());
+      const bool distinct =
+          std::adjacent_find(sorted.begin(), sorted.end()) == sorted.end();
+      const bool in_optional_range =
+          std::all_of(sorted.begin(), sorted.end(), [](ActivityType t) {
+            return t >= ActivityType::OPTIONAL_ACTIVITY_TYPE_START &&
+                t < ActivityType::ENUM_COUNT;
+          });
+      return distinct && in_optional_range;
     }(),
     "kDefaultOptionalActivityTypes must list distinct optional activity types");
 constexpr int defaultActivityTypeCount =
