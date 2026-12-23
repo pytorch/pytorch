@@ -2,6 +2,7 @@
 #include <ATen/AccumulateType.h>
 #include <ATen/Context.h>
 #include <ATen/Dispatch.h>
+#include <ATen/OpMathType.h>
 #include <ATen/native/cuda/Loops.cuh>
 #include <ATen/native/cuda/JitLoops.cuh>
 #include <ATen/native/cuda/DeviceAddCmulCdiv.cuh>
@@ -188,32 +189,36 @@ void addcdiv_cuda_kernel(TensorIteratorBase& iter, const Scalar& value) {
 
 void smooth_l1_backward_cuda_kernel(TensorIterator& iter, const Scalar& norm, double beta) {
   AT_DISPATCH_ALL_TYPES_AND2(kHalf, kBFloat16, iter.dtype(), "smooth_l1_backward_cuda", [&iter, &norm, beta] {
-      auto norm_val = norm.to<scalar_t>();
-      scalar_t beta_val(beta);
+      using opmath_t = at::opmath_type<scalar_t>;
+      auto norm_val = norm.to<opmath_t>();
+      opmath_t beta_val(beta);
       gpu_kernel(iter, [norm_val, beta_val]GPU_LAMBDA(scalar_t input, scalar_t target, scalar_t grad_output) -> scalar_t {
-        const auto x = input - target;
+        const auto x = static_cast<opmath_t>(input) - static_cast<opmath_t>(target);
+        const auto g = static_cast<opmath_t>(grad_output);
         if (x < -beta_val)
-          return -norm_val * grad_output;
+          return -norm_val * g;
         else if (x > beta_val)
-          return norm_val * grad_output;
+          return norm_val * g;
         else
-          return norm_val * x * grad_output / beta_val;
+          return norm_val * x * g / beta_val;
     });
   });
 }
 
 void huber_backward_cuda_kernel(TensorIterator& iter, const Scalar& norm, double delta) {
   AT_DISPATCH_FLOATING_TYPES_AND2(kBFloat16, kHalf, iter.dtype(), "huber_backward_cuda", [&iter, &norm, delta] {
-    auto norm_val = norm.to<scalar_t>();
-    scalar_t delta_val(delta);
+    using opmath_t = at::opmath_type<scalar_t>;
+    auto norm_val = norm.to<opmath_t>();
+    opmath_t delta_val(delta);
     gpu_kernel(iter, [norm_val, delta_val]GPU_LAMBDA(scalar_t input, scalar_t target, scalar_t grad_output) -> scalar_t {
-      const auto x = input - target;
+      const auto x = static_cast<opmath_t>(input) - static_cast<opmath_t>(target);
+      const auto g = static_cast<opmath_t>(grad_output);
       if (x < -delta_val) {
-        return -norm_val * grad_output * delta_val;
+        return -norm_val * g * delta_val;
       } else if (x > delta_val) {
-        return norm_val * grad_output * delta_val;
+        return norm_val * g * delta_val;
       } else {
-        return norm_val * x * grad_output;
+        return norm_val * x * g;
       }
     });
   });
@@ -221,9 +226,10 @@ void huber_backward_cuda_kernel(TensorIterator& iter, const Scalar& norm, double
 
 void mse_backward_cuda_kernel(TensorIterator& iter, const Scalar& value) {
   AT_DISPATCH_FLOATING_TYPES_AND2(at::ScalarType::Half, at::ScalarType::BFloat16, iter.dtype(), "mse_backward_cuda", [&]() {
-    auto alpha = value.to<scalar_t>();
+    using opmath_t = at::opmath_type<scalar_t>;
+    auto alpha = value.to<opmath_t>();
     gpu_kernel(iter, [alpha]GPU_LAMBDA(scalar_t a, scalar_t b, scalar_t c) -> scalar_t {
-      return alpha * (a - b) * c;
+      return alpha * (static_cast<opmath_t>(a) - static_cast<opmath_t>(b)) * static_cast<opmath_t>(c);
     });
   });
 }
