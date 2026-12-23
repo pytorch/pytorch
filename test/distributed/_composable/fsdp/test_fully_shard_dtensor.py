@@ -25,7 +25,11 @@ from torch.testing._internal.common_fsdp import (
     FSDPTestMultiThread,
     MLP,
 )
-from torch.testing._internal.common_utils import HardwareClassification, run_tests, TestCase
+from torch.testing._internal.common_utils import (
+    HardwareClassification,
+    run_tests,
+    TestCase,
+)
 
 
 def _tp_partition_fn(name, module, device_mesh):
@@ -66,13 +70,13 @@ class TestFullyShardDTensor(FSDPTestContinuous):
         return 0
 
     def _run_train_parity(
-        self, model, ref_model, dp_pg, mesh=None, num_iters=3, mlp_dim=16
+        self, model, ref_model, dp_pg, device_type, mesh=None, num_iters=3, mlp_dim=16
     ):
         optim = torch.optim.Adam(model.parameters(), lr=1e-2, foreach=False)
         ref_optim = torch.optim.Adam(ref_model.parameters(), lr=1e-2, foreach=False)
         torch.manual_seed(42 + dp_pg.rank() + 1)
         for i in range(num_iters):
-            inp = torch.randn((2, mlp_dim), device=self.device_type)
+            inp = torch.randn((2, mlp_dim), device=device_type)
             ref_optim.zero_grad(set_to_none=(i % 2 == 0))
             ref_loss = ref_model(inp).sum()
             ref_loss.backward()
@@ -103,10 +107,9 @@ class TestFullyShardDTensor(FSDPTestContinuous):
     @skip_if_lt_x_gpu(2)
     def test_dtensor_train_parity(self, device):
         """Train parity for FSDP/HSDP/DDP with DTensors on SPMD meshes."""
+        device_type = torch.device(device).type
         ws = self.world_size
-        world_mesh = init_device_mesh(
-            self.device_type, (ws,), mesh_dim_names=("world",)
-        )
+        world_mesh = init_device_mesh(device_type, (ws,), mesh_dim_names=("world",))
         mesh_1d = world_mesh._unflatten(0, (ws,), ("dp",))
         # (mesh, dp_dims, use_tp, reshard, dp_pg_source, use_rep_fsdp)
         cases = [
@@ -214,7 +217,7 @@ class TestFullyShardDTensor(FSDPTestContinuous):
                 dp_dims=dp_dims, use_tp=use_tp, reshard=reshard, use_rep=use_rep
             ):
                 torch.manual_seed(42)
-                model = MLP(mlp_dim, device=self.device_type)
+                model = MLP(mlp_dim, device=device_type)
                 ref_model = copy.deepcopy(model)
 
                 partition_fn = _tp_partition_fn if use_tp else None
@@ -241,23 +244,24 @@ class TestFullyShardDTensor(FSDPTestContinuous):
 
                 replicate(
                     ref_model,
-                    device_ids=[self.rank] if self.device_type != "cpu" else None,
+                    device_ids=[self.rank] if device_type != "cpu" else None,
                     process_group=dp_pg,
                 )
 
                 self._run_train_parity(
-                    model, ref_model, dp_pg, mesh=mesh, mlp_dim=mlp_dim
+                    model, ref_model, dp_pg, device_type, mesh=mesh, mlp_dim=mlp_dim
                 )
             dist.barrier()
 
     @skip_if_lt_x_gpu(2)
     def test_sharded_param_correctness_1d(self, device):
         """Verify sharded param mesh and placements for FSDP on 1D mesh."""
+        device_type = torch.device(device).type
         mesh = init_device_mesh(
-            self.device_type, (self.world_size,), mesh_dim_names=("fsdp",)
+            device_type, (self.world_size,), mesh_dim_names=("fsdp",)
         )
 
-        model = MLP(16, device=self.device_type)
+        model = MLP(16, device=device_type)
         distribute_module(model, mesh)
         fully_shard(
             model,
@@ -274,16 +278,17 @@ class TestFullyShardDTensor(FSDPTestContinuous):
     @skip_if_lt_x_gpu(4)
     def test_fsdp_tp_dtensor_sharded_params(self, device):
         """Verify sharded param mesh and placements for FSDP+TP on 2D mesh."""
+        device_type = torch.device(device).type
         dp_size = 2
         tp_size = self.world_size // dp_size
         mesh = init_device_mesh(
-            self.device_type,
+            device_type,
             (dp_size, tp_size),
             mesh_dim_names=("fsdp", "tp"),
         )
 
         mlp_dim = 16
-        model = MLP(mlp_dim, device=self.device_type)
+        model = MLP(mlp_dim, device=device_type)
 
         def partition_fn(name, module, device_mesh):
             if not isinstance(module, nn.Linear):
@@ -340,11 +345,13 @@ class TestFullyShardDTensor(FSDPTestContinuous):
 
     @skip_if_lt_x_gpu(4)
     def test_reduce_scatter_unused_dtensor_param(self, device):
+        device_type = torch.device(device).type
+
         class TwoExpertParams(nn.Module):
-            def __init__(self, ep_mesh, device) -> None:
+            def __init__(self, ep_mesh) -> None:
                 super().__init__()
-                used = torch.randn(8, 4, device=device)
-                unused = torch.randn(8, 4, device=device)
+                used = torch.randn(8, 4, device=device_type)
+                unused = torch.randn(8, 4, device=device_type)
                 self.register_parameter(
                     "used",
                     nn.Parameter(distribute_tensor(used, ep_mesh, [Shard(0)])),
@@ -358,17 +365,17 @@ class TestFullyShardDTensor(FSDPTestContinuous):
                 return self.used.to_local().float().sum() + (x.float().sum() * 0)
 
         mesh = init_device_mesh(
-            self.device_type,
+            device_type,
             (self.world_size // 2, 2),
             mesh_dim_names=("dp", "ep"),
         )
-        model = TwoExpertParams(mesh["ep"], self.device_type)
+        model = TwoExpertParams(mesh["ep"])
         fully_shard(model, mesh=mesh["dp"], reshard_after_forward=True)
         model.set_reduce_scatter_unused_params(True)
 
-        loss = model(torch.ones(1, device=self.device_type))
+        loss = model(torch.ones(1, device=device_type))
         loss.backward()
-        torch.get_device_module(self.device_type).synchronize()
+        torch.get_device_module(device_type).synchronize()
 
         unused_grad = model.unused.grad
         self.assertIsNotNone(unused_grad)
@@ -400,13 +407,13 @@ class TestFullyShardDTensorValidation(FSDPTestMultiThread):
         super().perThreadTearDown()
         _clear_sharding_prop_cache()
 
-    @skip_if_lt_x_gpu(1)
     def test_validation_non_replicate_dp_placement(self, device):
         """Error when a param has non-Replicate placement on the DP shard dim."""
+        device_type = torch.device(device).type
         mesh = init_device_mesh(
-            self.device_type, (self.world_size,), mesh_dim_names=("fsdp",)
+            device_type, (self.world_size,), mesh_dim_names=("fsdp",)
         )
-        model = nn.Linear(16, 32, device=self.device_type)
+        model = nn.Linear(16, 32, device=device_type)
         # Distribute weight with Shard(0) on the FSDP dim
         model.weight = nn.Parameter(
             distribute_tensor(model.weight.data, mesh, [Shard(0)]),
@@ -423,13 +430,13 @@ class TestFullyShardDTensorValidation(FSDPTestMultiThread):
                 dp_mesh_dims=DataParallelMeshDims(shard="fsdp"),
             )
 
-    @skip_if_lt_x_gpu(1)
     def test_validation_invalid_dim_names(self, device):
         """Error when dp_mesh_dims references nonexistent mesh dim names."""
+        device_type = torch.device(device).type
         mesh = init_device_mesh(
-            self.device_type, (self.world_size,), mesh_dim_names=("fsdp",)
+            device_type, (self.world_size,), mesh_dim_names=("fsdp",)
         )
-        model = MLP(16, device=self.device_type)
+        model = MLP(16, device=device_type)
         distribute_module(model, mesh)
         with self.assertRaisesRegex(ValueError, "not found in mesh.mesh_dim_names"):
             fully_shard(
@@ -438,16 +445,16 @@ class TestFullyShardDTensorValidation(FSDPTestMultiThread):
                 dp_mesh_dims=DataParallelMeshDims(shard="nonexistent"),
             )
 
-    @skip_if_lt_x_gpu(1)
     def test_validation_mesh_mismatch(self, device):
         """Error when param DTensor mesh differs from the mesh passed to fully_shard."""
+        device_type = torch.device(device).type
         mesh1 = init_device_mesh(
-            self.device_type, (self.world_size,), mesh_dim_names=("fsdp",)
+            device_type, (self.world_size,), mesh_dim_names=("fsdp",)
         )
         mesh2 = init_device_mesh(
-            self.device_type, (self.world_size,), mesh_dim_names=("fsdp",)
+            device_type, (self.world_size,), mesh_dim_names=("fsdp",)
         )
-        model = nn.Linear(16, 32, device=self.device_type)
+        model = nn.Linear(16, 32, device=device_type)
         # Distribute params on mesh1 but pass mesh2 to fully_shard
         model.weight = nn.Parameter(
             distribute_tensor(model.weight.data, mesh1, [Replicate()]),
@@ -464,13 +471,13 @@ class TestFullyShardDTensorValidation(FSDPTestMultiThread):
                 dp_mesh_dims=DataParallelMeshDims(shard="fsdp"),
             )
 
-    @skip_if_lt_x_gpu(1)
     def test_validation_spmd_mesh_non_dtensor_params(self, device):
         """Error when dp_mesh_dims is provided but params are not DTensors."""
+        device_type = torch.device(device).type
         mesh = init_device_mesh(
-            self.device_type, (self.world_size,), mesh_dim_names=("fsdp",)
+            device_type, (self.world_size,), mesh_dim_names=("fsdp",)
         )
-        model = MLP(16, device=self.device_type)
+        model = MLP(16, device=device_type)
         # Do NOT call distribute_module -- params are plain tensors
         with self.assertRaisesRegex(ValueError, "must be DTensors"):
             fully_shard(
@@ -479,13 +486,13 @@ class TestFullyShardDTensorValidation(FSDPTestMultiThread):
                 dp_mesh_dims=DataParallelMeshDims(shard="fsdp"),
             )
 
-    @skip_if_lt_x_gpu(1)
     def test_validation_reshard_after_forward_int_spmd(self, device):
         """Error when reshard_after_forward is int with SPMD mesh."""
+        device_type = torch.device(device).type
         mesh = init_device_mesh(
-            self.device_type, (self.world_size,), mesh_dim_names=("fsdp",)
+            device_type, (self.world_size,), mesh_dim_names=("fsdp",)
         )
-        model = MLP(16, device=self.device_type)
+        model = MLP(16, device=device_type)
         distribute_module(model, mesh)
         with self.assertRaisesRegex(
             NotImplementedError, "reshard_after_forward as int"
