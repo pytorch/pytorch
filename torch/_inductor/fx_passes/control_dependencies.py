@@ -14,9 +14,10 @@ from typing import cast
 import torch.fx as fx
 import torch.utils._pytree as pytree
 from torch._C import DispatchKey
-from torch._higher_order_ops.utils import register_fake
+from torch._higher_order_ops.utils import reenter_make_fx, register_fake
 from torch._ops import HigherOrderOperator
 from torch.fx._lazy_graph_module import _LazyGraphModule
+from torch.fx.experimental.proxy_tensor import ProxyTorchDispatchMode, track_tensor_tree
 from torch.utils._ordered_set import OrderedSet
 
 
@@ -92,6 +93,39 @@ def control_deps_eager(additional_deps, subgraph, *args, **kwargs):
 @control_deps.py_impl(DispatchKey.Autograd)
 def control_deps_autograd(additional_deps, subgraph, *args, **kwargs):
     return subgraph(*args, **kwargs)
+
+
+# Needed when a graph containing control_deps is re-traced, e.g. when scan/map is
+# decomposed to while_loop. The subgraph holds an already post-grad op, so it is
+# traced without decompositions.
+@control_deps.py_impl(ProxyTorchDispatchMode)
+def control_deps_proxy_mode(proxy_mode, additional_deps, subgraph, *args, **kwargs):
+    # A dep without a proxy (e.g. a void op's None output) would be emitted as a
+    # literal and silently lose its ordering edge.
+    for dep in pytree.tree_leaves(additional_deps):
+        if not isinstance(proxy_mode.tracer.unwrap_proxy(dep), fx.Proxy):
+            raise NotImplementedError(
+                "control_deps with non-tensor dependencies cannot be re-traced"
+            )
+
+    traced_graph = reenter_make_fx(subgraph, subgraph_decomp_table={})(*args)
+    qualname = proxy_mode.tracer.get_fresh_qualname("subgraph")
+    proxy_mode.tracer.root.register_module(qualname, traced_graph)
+
+    node_args = (additional_deps, traced_graph, *args)
+    proxy_args = pytree.tree_map(proxy_mode.tracer.unwrap_proxy, node_args)
+    proxy_kwargs = pytree.tree_map(proxy_mode.tracer.unwrap_proxy, kwargs)
+    out_proxy = proxy_mode.tracer.create_proxy(
+        "call_function", control_deps, proxy_args, proxy_kwargs
+    )
+
+    out = control_deps(additional_deps, subgraph, *args, **kwargs)
+    return track_tensor_tree(
+        out,
+        out_proxy,
+        constant=None,
+        tracer=proxy_mode.tracer,  # type: ignore[arg-type]
+    )
 
 
 def get_subgraph_name(gm: fx.GraphModule, name):
