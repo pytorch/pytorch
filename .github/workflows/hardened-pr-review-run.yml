@@ -1582,7 +1582,7 @@ jobs:
         if: steps.sargs.outcome == 'success'
         env:
           # The action's default endpoint.
-          HEALTHZ: http://sandbox-agent.ai-sandbox.svc.cluster.local:8080/healthz
+          HEALTHZ: http://sandbox-agent.ai-sandbox.svc.cluster.local:8080/healthz  # @lint-ignore
         run: |
           set -euo pipefail
           for attempt in 1 2 3 4 5 6 7 8 9 10; do

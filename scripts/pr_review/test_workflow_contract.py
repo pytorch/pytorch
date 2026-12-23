@@ -8584,7 +8584,9 @@ class TestTheSandboxReviewIsTheHostedOne(unittest.TestCase):
         )
         self.assertEqual(
             env_values(named_step(self.job, check), "HEALTHZ"),
-            ["http://sandbox-agent.ai-sandbox.svc.cluster.local:8080/healthz"],
+            [
+                "http://sandbox-agent.ai-sandbox.svc.cluster.local:8080/healthz"  # @lint-ignore
+            ],
         )
         ok = '{"status":"ok","in_flight":3,"capacity":20}'
         full = '{"status":"ok","in_flight":20,"capacity":20}'
@@ -8610,7 +8612,7 @@ class TestTheSandboxReviewIsTheHostedOne(unittest.TestCase):
                     self.raw,
                     check,
                     td,
-                    {"HEALTHZ": "http://dispatcher/healthz"},
+                    {"HEALTHZ": "http://dispatcher/healthz"},  # @lint-ignore
                     {
                         "curl": '#!/bin/bash\necho "$@" >> calls\n'
                         'f="reply$(($(wc -l < calls) - 1))"\n'
@@ -8622,7 +8624,7 @@ class TestTheSandboxReviewIsTheHostedOne(unittest.TestCase):
                 self.assertEqual(proc.returncode == 0, passes, proc.stderr)
                 calls = (Path(td) / "calls").read_text().splitlines()
                 self.assertEqual(len(calls), tries)
-                self.assertIn("http://dispatcher/healthz", calls[0])
+                self.assertIn("http://dispatcher/healthz", calls[0])  # @lint-ignore
 
     def test_only_proof_that_no_model_ran_starts_the_fallback(self):
         name = "Say whether the sandbox never started the review"
