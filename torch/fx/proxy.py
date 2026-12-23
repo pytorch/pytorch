@@ -5,6 +5,7 @@ import enum
 import inspect
 import logging
 import operator
+import sys
 import traceback
 import types
 from collections import OrderedDict
@@ -709,7 +710,7 @@ class Proxy:
         args = (self,) if ndigits is None else (self, ndigits)
         return self.tracer.create_proxy("call_function", round, args, {})
 
-    # During tracing, math's module attributes may be temporary autowrap wrappers.
+    # Use the original math functions: temporary autowrap targets break pickling.
     def __floor__(self) -> "Proxy":
         return self.tracer.create_proxy("call_function", _floor, (self,), {})
 
@@ -718,6 +719,14 @@ class Proxy:
 
     def __trunc__(self) -> "Proxy":
         return self.tracer.create_proxy("call_function", _trunc, (self,), {})
+
+    if sys.version_info < (3, 14):
+        # Prevent int() from falling back to __trunc__ and emitting a node.
+        def __int__(self) -> Never:
+            raise TypeError(
+                "int() cannot convert an FX Proxy to an integer. "
+                "To trace this call, use torch.fx.wrap('int') at module scope."
+            )
 
     def __bool__(self) -> bool:
         if self.tracer.trace_asserts:

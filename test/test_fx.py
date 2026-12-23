@@ -2688,6 +2688,15 @@ assert torch.equal(gm(torch.ones(2)), torch.full((2,), 4.0))
         self.assertIsInstance(result[0], int)
         self.assertIsInstance(result[1], float)
 
+    def test_int_does_not_trace_trunc(self):
+        graph = Graph()
+        x = Proxy(graph.placeholder("x"))
+        with warnings.catch_warnings():
+            warnings.simplefilter("error", DeprecationWarning)
+            with self.assertRaisesRegex(TypeError, "int.*Proxy"):
+                int(x)
+        self.assertEqual(len(graph.nodes), 1)
+
     def test_floor_ceil_trunc_tracing(self):
         def f(x):
             n = x.shape[0] / 3
