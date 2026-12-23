@@ -4116,10 +4116,19 @@ def check_verbose(
             LocalGeneratorObjectVariable,
         ),
     ):
-        try:
-            py_obj = obj.get_function()
-        except NotImplementedError:
+        if isinstance(obj, NestedUserFunctionVariable) or (
+            isinstance(obj, UserMethodVariable)
+            and isinstance(obj.im_func, NestedUserFunctionVariable)
+        ):
+            # Nested functions synthesize a fresh FunctionType from their
+            # closure/defaults, which cannot match identity-keyed rules in
+            # lookup_inner and would prematurely realize lazy closure cells.
             py_obj = None
+        else:
+            try:
+                py_obj = obj.get_function()
+            except NotImplementedError:
+                py_obj = None
         fi = FunctionInfo(py_obj, obj.get_name(), obj.get_filename(), obj.get_code())
     elif isinstance(obj, types.CodeType):
         fi = FunctionInfo(None, obj.co_name, obj.co_filename, obj)

@@ -552,6 +552,93 @@ class TraceRuleTests(torch._dynamo.test_case.TestCase):
             w.__name__
         self.assertEqual(lookup_inner(w, name=None, reasons=o), SkipFunctionVariable)
 
+    def test_forward_pre_hook_dict_order_no_extra_symbol(self):
+        # Regression test for https://github.com/pytorch/pytorch/issues/210897
+        # Checking trace rules on Module._call_impl.inner must not realize
+        # unused lazy tensors captured in its closure.
+        def pick(module, args):
+            return (args[0]["input"],)
+
+        def trace_sym(order):
+            torch._dynamo.reset()
+            layer = torch.nn.Sigmoid()
+            layer.register_forward_pre_hook(pick)
+
+            def model(model_inputs):
+                return layer(model_inputs)
+
+            captured = {}
+
+            def backend(gm, example_inputs):
+                placeholder = next(n for n in gm.graph.nodes if n.op == "placeholder")
+                sym = placeholder.meta["example_value"].shape[0]
+                self.assertIsInstance(sym, torch.SymInt)
+                captured["sym"] = str(sym)
+                captured["var_to_val"] = {
+                    str(k): int(v)
+                    for k, v in sym.node.shape_env.backed_var_to_val.items()
+                }
+                return gm
+
+            x = torch.arange(13.0)
+            unused = torch.arange(11.0)
+            d = (
+                {"unused": unused, "input": x}
+                if order == "A"
+                else {"input": x, "unused": unused}
+            )
+            fn = torch.compile(model, backend=backend, fullgraph=True, dynamic=True)
+            out = fn(d)
+            self.assertEqual(out, torch.sigmoid(x))
+            return captured
+
+        res_a = trace_sym("A")
+        res_b = trace_sym("B")
+        self.assertEqual(res_a["sym"], res_b["sym"])
+        self.assertEqual(res_a["var_to_val"], {res_a["sym"]: 13})
+        self.assertEqual(res_b["var_to_val"], {res_b["sym"]: 13})
+
+    def test_nested_function_trace_rule_no_closure_realization(self):
+        def trace_sym(order):
+            torch._dynamo.reset()
+
+            def model(model_inputs):
+                def inner():
+                    return model_inputs["input"] + 1
+
+                return inner()
+
+            captured = {}
+
+            def backend(gm, example_inputs):
+                placeholder = next(n for n in gm.graph.nodes if n.op == "placeholder")
+                sym = placeholder.meta["example_value"].shape[0]
+                self.assertIsInstance(sym, torch.SymInt)
+                captured["sym"] = str(sym)
+                captured["var_to_val"] = {
+                    str(k): int(v)
+                    for k, v in sym.node.shape_env.backed_var_to_val.items()
+                }
+                return gm
+
+            x = torch.arange(13.0)
+            unused = torch.arange(11.0)
+            d = (
+                {"unused": unused, "input": x}
+                if order == "A"
+                else {"input": x, "unused": unused}
+            )
+            fn = torch.compile(model, backend=backend, fullgraph=True, dynamic=True)
+            out = fn(d)
+            self.assertEqual(out, x + 1)
+            return captured
+
+        res_a = trace_sym("A")
+        res_b = trace_sym("B")
+        self.assertEqual(res_a["sym"], res_b["sym"])
+        self.assertEqual(res_a["var_to_val"], {res_a["sym"]: 13})
+        self.assertEqual(res_b["var_to_val"], {res_b["sym"]: 13})
+
 
 class TraceRuleTestsDevice(torch._dynamo.test_case.TestCase):
     hw_classification = HardwareClassification.ACCELERATOR
