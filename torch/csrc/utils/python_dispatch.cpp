@@ -1687,16 +1687,11 @@ static PyObject* pyobject_dispatch_vectorcall(
     PyObject* kwnames) {
   HANDLE_TH_ERRORS
   auto* self = reinterpret_cast<PyObjectDispatchFunc*>(callable);
-  Py_ssize_t nargs = PyVectorcall_NARGS(nargsf);
-  if (self->handle->schemaGeneration() != self->schema_generation)
-      [[unlikely]] {
-    return PyObject_Vectorcall(
-        self->cpp_dispatch_fn, args, static_cast<size_t>(nargs), kwnames);
-  }
   // For the whole call, as the C++ Dispatcher's Python entry point does; a
   // redispatch keeps it, as redispatch_boxed does.
   torch::jit::ToIValueAllowNumbersAsTensors numbers_as_tensors(
       self->schema_info->allow_numbers_as_tensors);
+  Py_ssize_t nargs = PyVectorcall_NARGS(nargsf);
   // A __torch_function__ handler set the one-hop flag to skip
   // __torch_function__ for this call (torch.overrides); the C++ entry point
   // consumes it.
@@ -1705,8 +1700,16 @@ static PyObject* pyobject_dispatch_vectorcall(
         self->cpp_dispatch_fn, args, static_cast<size_t>(nargs), kwnames);
   }
   Py_ssize_t nkwargs = kwnames == nullptr ? 0 : PyTuple_GET_SIZE(kwnames);
-  if (pyobject_dispatch_has_torch_function(args, nargs, nkwargs, 0))
+  const bool has_tf =
+      pyobject_dispatch_has_torch_function(args, nargs, nkwargs, 0);
+  // Check after pyobject_dispatch_has_torch_function because __torch_function__
+  // attribute lookup can run arbitrary Python and mutate the op's schema.
+  if (self->handle->schemaGeneration() != self->schema_generation)
       [[unlikely]] {
+    return PyObject_Vectorcall(
+        self->cpp_dispatch_fn, args, static_cast<size_t>(nargs), kwnames);
+  }
+  if (has_tf) [[unlikely]] {
     if (auto result = pyobject_dispatch_handle_torch_function(
             self, args, nargs, kwnames)) {
       return result.release().ptr();
@@ -1808,9 +1811,11 @@ static PyObject* pyobject_redispatch_vectorcall(
   if (skip_torch_function) [[unlikely]] {
     key_set = key_set.remove(c10::DispatchKey::Python);
   }
-  if (self->handle->schemaGeneration() != self->schema_generation ||
-      (!skip_torch_function &&
-       pyobject_dispatch_has_torch_function(args, nargs, nkwargs, 1)))
+  // Check schemaGeneration() after pyobject_dispatch_has_torch_function so a
+  // re-entrant schema change during __torch_function__ lookup still falls back.
+  if ((!skip_torch_function &&
+       pyobject_dispatch_has_torch_function(args, nargs, nkwargs, 1)) ||
+      self->handle->schemaGeneration() != self->schema_generation)
       [[unlikely]] {
     return pyobject_dispatch_call_redispatch_cpp(
         self->cpp_redispatch_fn, key_set, args, nargs, nkwargs, kwnames, 1);
