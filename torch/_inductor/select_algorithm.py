@@ -1033,9 +1033,6 @@ class TritonTemplateKernel(TritonKernel):
     def _constexpr(self):
         return "tl.constexpr"
 
-    def _index_dtype_expr(self, dtype: str):
-        return dtype
-
     def jit_lines(self):
         """Render decorators and metadata for the generated Triton template."""
         if self.use_jit:
@@ -1163,13 +1160,7 @@ class TritonTemplateKernel(TritonKernel):
         """Get the output buffer variable name for use in templates."""
         if self.output_node is None:
             raise ValueError("No output node available")
-        buf_name = self.output_node.get_name()
-        if buf_name not in self.args.output_buffers:
-            self.args.output(buf_name)
-        output = self.args.output_buffers.get(buf_name, None)
-        if output is None:
-            raise ValueError(f"Output buffer '{buf_name}' not found in args")
-        return output
+        return self.args.output(self.output_node.get_name())
 
     def _output_stride_expr(self, index):
         if self.output_node is None:
@@ -3315,10 +3306,10 @@ class TritonTemplate(KernelTemplate):
         grid: Any,
         source: str,
         debug=False,
-        kernel_name_prefix: str = "triton_",
         cache_codegen_enabled_for_template=False,
         prologue_loads_all_named_inputs=False,
         always_freeze_layout: bool = False,
+        kernel_name_prefix: str = "triton_",
     ) -> None:
         super().__init__(name, hash=hashlib.sha256(source.encode("utf-8")).hexdigest())
         self.grid = grid
@@ -3523,6 +3514,8 @@ class TritonTemplate(KernelTemplate):
                         f"num_warps={num_warps}",
                     ]
                 )
+                if num_ctas != 1:
+                    extra_parts.append(f"num_ctas={num_ctas}")
                 if HAS_WARP_SPEC:
                     extra_parts.extend(
                         [
@@ -4084,7 +4077,6 @@ class TritonTemplateCaller(ir.TritonTemplateCallerBase):
         )
         self.hint_override = hint_override
         self.output_tile = output_tile
-        self.supports_epilogue_fusion = True
 
         self.n_regs = None
 
@@ -4134,8 +4126,6 @@ class TritonTemplateCaller(ir.TritonTemplateCallerBase):
             ),
             output_tile=self.output_tile,
         )
-        if not self.supports_epilogue_fusion:
-            buffer.allow_epilogue_fusion = False
         # Pass KTC annotation to the buffer for encoding
         if "ktc" in self.annotations:
             buffer.annotations["ktc"] = self.annotations["ktc"]
