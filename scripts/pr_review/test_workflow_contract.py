@@ -3094,6 +3094,11 @@ class TestNoWorkflowSetsAnUnmodelledEnvironmentName(unittest.TestCase):
             # it read one.
             "HAS_STRUCTURED_OUTPUT",
             "OUTPUTS_DIR",
+            # review_sandbox's dispatcher check, and its reading of a stage A
+            # that never started.
+            "HEALTHZ",
+            "A_OUTCOME",
+            "RESULT_FILE",
             "HEAD_SHA",
             "HEAD_TREE_SHA",
             # Stage A's appended system prompt, read by base-action.
@@ -7955,8 +7960,9 @@ def eval_atoms(node, ctx: dict) -> bool:
 class TestTheSandboxReviewIsTheHostedOne(unittest.TestCase):
     """`review_sandbox` runs `review`'s two stages in the OSDC agent sandbox for
     the PRs the canary routes to it. Its stage texts are `review`'s with the task
-    pod's paths, so a review differs only in where it ran. Exactly one of the two
-    runs for a PR, and `publish` reads its verdict and result and names it."""
+    pod's paths, so a review differs only in where it ran. `review` also takes a
+    PR whose sandbox review never started. Exactly one of the two writes a PR's
+    verdict, and `publish` reads that job's verdict and result and names it."""
 
     ACTION = "pytorch/ci-infra/osdc/modules/agent-sandbox/action"
     # `review`'s flags the dispatcher refuses: the manifest sets the model, the
@@ -8022,6 +8028,7 @@ class TestTheSandboxReviewIsTheHostedOne(unittest.TestCase):
         "Build the interdiff since the last review",
         "Write the PR conversation",
         "Build the stages' harness arguments",
+        "Check the dispatcher is up and has room",
         '"Stage A: pr-review (sandbox)"',
         '"Stage A: keep its execution file"',
         '"Stage A: extract the review"',
@@ -8029,6 +8036,7 @@ class TestTheSandboxReviewIsTheHostedOne(unittest.TestCase):
         "Write stage B's result to the findings file",
         "Sanitize the verdict",
         "Extract usage metrics",
+        "Say whether the sandbox never started the review",
         "Upload the sanitized verdict",
     ]
 
@@ -8178,6 +8186,7 @@ class TestTheSandboxReviewIsTheHostedOne(unittest.TestCase):
                 [
                     "needs",
                     "if",
+                    "outputs",
                     "runs-on",
                     "container",
                     "defaults",
@@ -8239,11 +8248,19 @@ class TestTheSandboxReviewIsTheHostedOne(unittest.TestCase):
         )
 
     def test_the_verdict_leaves_the_job_as_it_leaves_review(self):
-        """The upload step is `review`'s, and the findings file holds the same
-        JSON, so `publish` reads either job's artifact alike."""
+        """The upload step is `review`'s but for the fallback's condition, and the
+        findings file holds the same JSON, so `publish` reads either job's
+        artifact alike."""
         name = "Upload the sanitized verdict"
-        self.assertEqual(named_step(self.job, name), named_step(self.review, name))
-        self.assertEqual(step_if(self.job, name), "always()")
+        self.assertEqual(step_if(self.review, name), "always()")
+        self.assertEqual(
+            step_if(self.job, name),
+            "always() && steps.never.outputs.never_started != 'true'",
+        )
+        self.assertEqual(
+            named_step(self.job, name).replace(step_if(self.job, name), "always()"),
+            named_step(self.review, name),
+        )
         write = "Write stage B's result to the findings file"
         self.assertEqual(step_if(self.job, write), step_if(self.review, write))
 
@@ -8500,31 +8517,188 @@ class TestTheSandboxReviewIsTheHostedOne(unittest.TestCase):
             at10, at20, "raising the percentage keeps every routed PR routed"
         )
 
-    def test_exactly_one_review_job_runs_per_pr(self):
-        """The route alone picks the job: no fallback, so within a run only one
-        of the two writes the verdict artifact."""
+    def test_exactly_one_review_job_writes_the_verdict(self):
+        """`review` runs for a sandbox PR only when `review_sandbox` failed and
+        said it never started, which is when that job uploads nothing."""
         review = job_block(self.text, "review")
-        self.assertRegex(review, r"(?m)^    needs: prepare$")
-        parsed = {
-            "review": parse_bool_expr(job_if(review)),
-            "review_sandbox": parse_bool_expr(job_if(self.raw)),
-        }
-        for route, fresh, too_large in itertools.product(
-            ("hosted", "sandbox", ""), ("true", "false"), ("true", "false")
+        self.assertRegex(review, r"(?m)^    needs: \[prepare, review_sandbox\]$")
+        self.assertEqual(
+            mapping_items(indented_block(self.job, "outputs")),
+            {"never_started": "${{ steps.never.outputs.never_started }}"},
+        )
+        # `eval_atoms` models only comparisons.
+        gate = job_if(review)
+        self.assertEqual(gate.count("!cancelled()"), 1)
+        parsed = parse_bool_expr(gate.replace("!cancelled()", "run.cancelled == 'no'"))
+        sandbox_gate = parse_bool_expr(job_if(self.raw))
+        for (
+            cancelled,
+            prepared,
+            route,
+            fresh,
+            too_large,
+            ended,
+            never,
+        ) in itertools.product(
+            ("yes", "no"),
+            ("success", "failure", "cancelled", "skipped"),
+            ("hosted", "sandbox", ""),
+            ("true", "false", ""),
+            ("true", "false", ""),
+            ("success", "failure", "cancelled"),
+            ("true", "false", ""),
         ):
             ctx = {
+                "needs.prepare.result": prepared,
                 "needs.prepare.outputs.fresh": fresh,
                 "needs.prepare.outputs.too_large": too_large,
                 "needs.prepare.outputs.route": route,
             }
-            with self.subTest(route=route, fresh=fresh, too_large=too_large):
-                reviewed = fresh == "true" and too_large == "false"
+            # No status function in its `if`, so GitHub adds success().
+            sandbox_runs = prepared == "success" and eval_atoms(sandbox_gate, ctx)
+            ctx |= {
+                "run.cancelled": cancelled,
+                "needs.review_sandbox.result": ended if sandbox_runs else "skipped",
+                "needs.review_sandbox.outputs.never_started": (
+                    never if sandbox_runs else ""
+                ),
+            }
+            reviewed = prepared == "success" and fresh == "true" and too_large != "true"
+            fell_back = ended == "failure" and never == "true"
+            with self.subTest(cancelled=cancelled, ended=ended, **ctx):
+                self.assertEqual(sandbox_runs, reviewed and route == "sandbox")
                 self.assertEqual(
-                    eval_atoms(parsed["review"], ctx), reviewed and route != "sandbox"
+                    eval_atoms(parsed, ctx),
+                    cancelled == "no"
+                    and reviewed
+                    and (route != "sandbox" or fell_back),
                 )
+
+    def test_the_dispatcher_check_runs_before_stage_a(self):
+        """Stage A has no status function in its `if`, so a failed check skips it."""
+        check = "Check the dispatcher is up and has room"
+        self.assertEqual(step_if(self.job, check), "steps.sargs.outcome == 'success'")
+        self.assertEqual(
+            step_if(self.job, '"Stage A: pr-review (sandbox)"'),
+            "steps.sargs.outcome == 'success'",
+        )
+        self.assertEqual(
+            env_values(named_step(self.job, check), "HEALTHZ"),
+            ["http://sandbox-agent.ai-sandbox.svc.cluster.local:8080/healthz"],
+        )
+        ok = '{"status":"ok","in_flight":3,"capacity":20}'
+        full = '{"status":"ok","in_flight":20,"capacity":20}'
+        # Each reply in turn, the last one repeating; None is a failed request.
+        for replies, passes, tries in (
+            ([ok], True, 1),
+            ([full, None, ok], True, 3),
+            ([full], False, 10),
+            ([None], False, 10),
+            (["<html>proxy</html>"], False, 10),
+            (["{}"], False, 10),
+            ([ok.replace('"ok"', '"draining"')], False, 10),
+        ):
+            with (
+                self.subTest(replies=replies),
+                tempfile.TemporaryDirectory() as td,
+            ):
+                for n in range(10):
+                    reply = replies[min(n, len(replies) - 1)]
+                    if reply is not None:
+                        (Path(td) / f"reply{n}").write_text(reply)
+                proc, _ = run_step(
+                    self.raw,
+                    check,
+                    td,
+                    {"HEALTHZ": "http://dispatcher/healthz"},
+                    {
+                        "curl": '#!/bin/bash\necho "$@" >> calls\n'
+                        'f="reply$(($(wc -l < calls) - 1))"\n'
+                        '[ -f "$f" ] || exit 7\ncat "$f"\n',
+                        "sleep": "#!/bin/bash\n",
+                    },
+                    rewrite=lambda body: body.replace("/tmp/", f"{td}/"),
+                )
+                self.assertEqual(proc.returncode == 0, passes, proc.stderr)
+                calls = (Path(td) / "calls").read_text().splitlines()
+                self.assertEqual(len(calls), tries)
+                self.assertIn("http://dispatcher/healthz", calls[0])
+
+    def test_only_proof_that_no_model_ran_starts_the_fallback(self):
+        name = "Say whether the sandbox never started the review"
+        self.assertEqual(step_if(self.job, name), "failure()")
+        self.assertEqual(
+            # By the id the job output and the upload's `if` read.
+            mapping_items(indented_block(model_step(self.job, "never"), "env")),
+            {
+                "A_OUTCOME": "${{ steps.a.outcome }}",
+                "RESULT_FILE": "${{ steps.a.outputs.result-file }}",
+            },
+        )
+
+        def dispatch(message):
+            return json.dumps({"errors": {"dispatch": message}})
+
+        claims = "/apis/extensions.agents.x-k8s.io/v1beta1/namespaces/ai/sandboxclaims"
+        none = dispatch("no sandbox became ready within 300s")
+        for outcome, result, never in (
+            ("skipped", None, "true"),
+            ("failure", none, "true"),
+            ("failure", dispatch("sandbox failed: WarmPoolNotFound: x"), "true"),
+            ("failure", dispatch(f"POST {claims} -> 403: exceeded quota"), "true"),
+            ("failure", dispatch(f"GET {claims}/x -> 500: "), "true"),
+            # The Kubernetes calls' socket errors; every later call wraps its own.
+            (
+                "failure",
+                dispatch("<urlopen error [Errno 111] Connection refused>"),
+                "true",
+            ),
+            ("failure", dispatch("[Errno 104] Connection reset by peer"), "true"),
+            (
+                "failure",
+                dispatch("Remote end closed connection without response"),
+                "true",
+            ),
+            ("failure", dispatch("The read operation timed out"), "true"),
+            (
+                "failure",
+                dispatch("sandboxd files: PUT inputs/pr-diff.txt: TimeoutError: x"),
+                "true",
+            ),
+            # The task may have run.
+            ("failure", dispatch("task did not finish within 2100s"), "false"),
+            ("failure", dispatch("task exited 1"), "false"),
+            ("failure", dispatch("sandboxd at 10.0.0.1: connection reset"), "false"),
+            ("failure", dispatch("x: no sandbox became ready within 300s"), "false"),
+            ("failure", dispatch(None), "false"),
+            # The task's own errors are not the dispatcher's.
+            (
+                "failure",
+                json.dumps({"errors": {}, "result": json.loads(none)}),
+                "false",
+            ),
+            ("failure", '{"errors": null}', "false"),
+            ("failure", "not json", "false"),
+            # The client writes no outputs on a refusal or a lost connection.
+            ("failure", None, "false"),
+            # Stage B, or a step after it, failed.
+            ("success", none, "false"),
+            ("cancelled", none, "false"),
+        ):
+            with (
+                self.subTest(outcome=outcome, result=result),
+                tempfile.TemporaryDirectory() as td,
+            ):
+                path = ""
+                if result is not None:
+                    path = f"{td}/result.json"
+                    Path(path).write_text(result)
+                proc, out = run_step(
+                    self.raw, name, td, {"A_OUTCOME": outcome, "RESULT_FILE": path}, {}
+                )
+                self.assertEqual(proc.returncode, 0, proc.stderr)
                 self.assertEqual(
-                    eval_atoms(parsed["review_sandbox"], ctx),
-                    reviewed and route == "sandbox",
+                    sole_outputs(self, out.read_text()), {"never_started": never}
                 )
 
     def test_both_jobs_share_the_hosted_concurrency_and_artifact(self):
@@ -8551,21 +8725,28 @@ class TestTheSandboxReviewIsTheHostedOne(unittest.TestCase):
             return m.group(1)
 
         rows = [
-            ("hosted", "success", "skipped", "success", "gha-interim"),
-            ("hosted", "failure", "skipped", "failure", "gha-interim"),
-            ("hosted", "cancelled", "skipped", "cancelled", "gha-interim"),
-            ("", "success", "skipped", "success", "gha-interim"),
-            ("sandbox", "skipped", "success", "success", "sandbox"),
-            ("sandbox", "skipped", "failure", "failure", "sandbox"),
-            ("sandbox", "skipped", "cancelled", "cancelled", "sandbox"),
+            ("hosted", "success", "skipped", "", "success", "gha-interim"),
+            ("hosted", "failure", "skipped", "", "failure", "gha-interim"),
+            ("hosted", "cancelled", "skipped", "", "cancelled", "gha-interim"),
+            ("", "success", "skipped", "", "success", "gha-interim"),
+            ("sandbox", "skipped", "success", "", "success", "sandbox"),
+            ("sandbox", "skipped", "failure", "false", "failure", "sandbox"),
+            ("sandbox", "skipped", "failure", "", "failure", "sandbox"),
+            ("sandbox", "skipped", "cancelled", "", "cancelled", "sandbox"),
+            ("sandbox", "success", "failure", "true", "success", "gha-interim"),
+            ("sandbox", "failure", "failure", "true", "failure", "gha-interim"),
+            ("sandbox", "cancelled", "failure", "true", "cancelled", "gha-interim"),
         ]
-        for route, review, sandbox, result, harness in rows:
+        for route, review, sandbox, never, result, harness in rows:
             ctx = {
                 "needs.prepare.outputs.route": route,
                 "needs.review.result": review,
                 "needs.review_sandbox.result": sandbox,
+                "needs.review_sandbox.outputs.never_started": never,
             }
-            with self.subTest(route=route, review=review, review_sandbox=sandbox):
+            with self.subTest(
+                route=route, review=review, review_sandbox=sandbox, never=never
+            ):
                 self.assertEqual(gha_value(expr("REVIEW_RESULT"), ctx), result)
                 self.assertEqual(gha_value(expr("HARNESS"), ctx), harness)
 
