@@ -147,3 +147,14 @@ inline py::object PyObject_FastGetAttrString(PyObject* obj, const char* name) {
   return py::reinterpret_steal<py::object>(res);
 #endif
 }
+
+// Same as PyObject_FastGetAttrString, for a name that is already a str. Pass
+// an interned name on hot paths: the type attribute cache keys on the name
+// object's identity.
+inline py::object PyObject_FastGetAttr(PyObject* obj, PyObject* name) {
+  PyObject* res = nullptr;
+  if (PyObject_GetOptionalAttr(obj, name, &res) == -1) {
+    PyErr_Clear();
+  }
+  return py::reinterpret_steal<py::object>(res);
+}
