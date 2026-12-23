@@ -1506,6 +1506,43 @@ class TestTestingOverrides(TestCase):
         for func, signature in expected.items():
             self.assertEqual(str(inspect.signature(overrides[func])), signature)
 
+    def test_reduction_signatures_accept_real_calls(self):
+        # See https://github.com/pytorch/pytorch/issues/81323
+        overrides = get_testing_overrides()
+        x = torch.ones(2, 3)
+        dim_keepdim = [((), {"dim": 0}), ((0, True), {}), ((), {"dim": 0, "keepdim": True})]
+        dtype = [((), {"dim": 0, "dtype": torch.float64})]
+        correction = [((), {"correction": 0}), ((), {"unbiased": False})]
+        cases = {
+            "sum": dim_keepdim + dtype,
+            "nansum": dim_keepdim + dtype,
+            "prod": dim_keepdim + dtype,
+            "mean": dim_keepdim + dtype,
+            "all": dim_keepdim,
+            "count_nonzero": [((), {"dim": 0})],
+            "argmax": dim_keepdim,
+            "argmin": dim_keepdim,
+            "amax": dim_keepdim,
+            "amin": dim_keepdim,
+            "max": dim_keepdim,
+            "min": dim_keepdim,
+            "median": dim_keepdim,
+            "nanmedian": dim_keepdim,
+            "std": dim_keepdim + correction,
+            "var": dim_keepdim + correction,
+            "std_mean": dim_keepdim + correction,
+            "var_mean": dim_keepdim + correction,
+        }
+        for name, calls in cases.items():
+            funcs = [getattr(torch, name)]
+            if hasattr(torch.Tensor, name):
+                funcs.append(getattr(torch.Tensor, name))
+            for func in funcs:
+                for args, kwargs in calls:
+                    with self.subTest(func=func, args=args, kwargs=kwargs):
+                        func(x, *args, **kwargs)  # the real function accepts it
+                        inspect.signature(overrides[func]).bind(x, *args, **kwargs)
+
 class TestDisabledUserWarnings(TestCase):
     hw_classification = HardwareClassification.GENERIC
 
