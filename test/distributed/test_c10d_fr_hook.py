@@ -469,6 +469,9 @@ class AbstractFlightRecorderHookTest:
         pg = self._init_pg()
         self._fr_hook(pg)
         sub = dist.new_group([last])
+        # Gloo's connecting side returns from init before its peer has finished
+        # the handshake; a non-member exiting now would fail the peer's connect.
+        dist.barrier()
         if self.rank != last:
             return
         hook = self._fr_hook(sub)
