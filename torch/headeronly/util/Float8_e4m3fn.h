@@ -486,6 +486,11 @@ using c10::operator+=;
 using c10::operator-=;
 using c10::operator*=;
 using c10::operator/=;
+
+namespace detail {
+using c10::detail::fp8e4m3fn_from_fp32_value;
+using c10::detail::fp8e4m3fn_to_fp32_value;
+} // namespace detail
 HIDDEN_NAMESPACE_END(torch, headeronly)
 
 namespace std {
