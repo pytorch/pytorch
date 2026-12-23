@@ -4,7 +4,8 @@
 Opt-in: the ops' wrappers (__init__.py) call all_gather_matmul / matmul_reduce_scatter only with
 TORCH_SYMM_MEM_ENABLE_FLYDSL_ASYNC_TP set, and only for calls ag_supported() / rs_supported() admit (bf16, the
 gather / scatter dim first in memory, "sum", the kernels' tile multiples, TP 2/4/8); anything else takes the
-wrapper's next branch. This module imports only torch: FlyDSL, triton and the kernels (_fused_flydsl_kernels.py,
+wrapper's next branch. The scaled ops admit row-wise E4M3FN on TP4/8 with BF16 output.
+This module imports only torch: FlyDSL, triton and the kernels (_fused_flydsl_kernels.py,
 built on torch's vendored FlyDSL GEMM) are imported on the first admitted call.
 
 Every rank of a group must make the same call (shapes, A and B layouts, env vars, the FlyDSL and triton installs): the
@@ -49,6 +50,7 @@ from __future__ import annotations
 import collections
 import functools
 import os
+import weakref
 
 import torch
 import torch.distributed.distributed_c10d as c10d
@@ -150,12 +152,12 @@ def _b_transposed(B):
     return None
 
 
-def _operands_ok(a, B):
-    """bf16, 2D, on one device, K matching, N > 0 (a is _flat's view, so 2D and contiguous). Pointers are not read:
+def _operands_ok(a, B, dtype=torch.bfloat16):
+    """2D, on one device, K matching, N > 0 (a is _flat's view, so 2D and contiguous). Pointers are not read:
     they can differ between ranks (the ops align their operands instead, see _aligned())."""
     return (
-        a.dtype == torch.bfloat16
-        and B.dtype == torch.bfloat16
+        a.dtype == dtype
+        and B.dtype == dtype
         and B.device == a.device
         and B.dim() == 2
         and B.shape[0] == a.shape[1]
@@ -163,10 +165,10 @@ def _operands_ok(a, B):
     )
 
 
-def _fits(rows, cols):
+def _fits(rows, cols, itemsize=2):
     from torch._native import flydsl_utils as fu
 
-    return fu._fits_int32_buffer_span(rows, cols, 2)
+    return fu._fits_int32_buffer_span(rows, cols, itemsize)
 
 
 def _aligned(t):
@@ -174,14 +176,14 @@ def _aligned(t):
     return t if t.data_ptr() % 16 == 0 else t.clone(memory_format=torch.preserve_format)
 
 
-def _ag_fits(lm, k, n, world):
+def _ag_fits(lm, k, n, world, itemsize=2):
     """Whether the kernel takes a [lm, K] shard per rank times a [K, N] B."""
     # Tile rows: the XCD-interleaved order needs whole groups of 32 and tiles in 8s.
     tm = lm * world // 256
     if lm % 256 or n % 256 or k % 128 or tm % 32 or tm * (n // 256) % 8:
         return False
     # The gathered A and C are addressed per tile; B's buffer offsets and _stage3's offsets into the shard are 32-bit.
-    return _fits(k, n) and _fits(lm, k)
+    return _fits(k, n, itemsize) and _fits(lm, k, itemsize)
 
 
 def _ag_tile(lm, n, world):
@@ -254,23 +256,95 @@ def _rs_meta(A, B, reduce_op, scatter_dim, world):
         return None
     b_t = _b_transposed(B)
     (m, k), n = a.shape, B.shape[1]
+    if b_t is None or A.shape[scatter_dim] % world or not _rs_fits(m, k, n, world):
+        return None
+    return k, n, b_t
+
+
+def _rs_fits(m, k, n, world, itemsize=2):
     br = RS_UNIT_ROWS[world]
     # Tiles per unit of a chunk: the XCD-interleaved order takes them in groups of 8 g.
     g = br // 256 * (n // 256)
-    # The flattened rows split into the ranks' chunks only where the scatter dim does.
-    if b_t is None or A.shape[scatter_dim] % world or (m // world) % br:
-        return None
-    if n % 256 or k % 128 or (m // 256) * (n // 256) % (8 * g):
-        return None
+    if m % (world * br) or n % 256 or k % 128 or (m // 256) * (n // 256) % (8 * g):
+        return False
     # A and the staging are addressed per tile. B's buffer offsets (one descriptor over K x N) are 32-bit, and so is the
     # reducers' element offset into a chunk (rs_boff, M / TP x N elements) at every TP; at TP 8 a chunk is also read
     # through one buffer descriptor, 4 GiB at most.
-    if not (_fits(k, n) and _fits(m // world, n)):
-        return None
+    if not (_fits(k, n, itemsize) and _fits(m // world, n)):
+        return False
     # TP 8: N % 1024, the shapes the kernel is validated on; others stay on the stock path.
-    if world == 8 and world * g % 32:
-        return None
-    return k, n, b_t
+    return world != 8 or world * g % 32 == 0
+
+
+def _scaled_meta(a, b, sa, sb, world, *, ag):
+    if (
+        world not in (4, 8)
+        or a.dim() != 2
+        or not a.is_contiguous()
+        or not _operands_ok(a, b, torch.float8_e4m3fn)
+        or not _b_transposed(b)
+    ):
+        return False
+    (rows, k), n = a.shape, b.size(1)
+    if not (0 < rows <= 262144 and 256 <= k <= 10240 and k % 256 == 0):
+        return False
+    if sa.shape != (rows, 1) or sb.shape != (1, n):
+        return False
+    if not all(
+        s.dtype == torch.float32 and s.device == a.device and s.is_contiguous()
+        for s in (sa, sb)
+    ):
+        return False
+    if ag:
+        return (
+            rows * world <= 262144
+            and n * world in (12288, 32768, 90112)
+            and _ag_fits(rows, k, n, world, 1)
+        )
+    return n <= 8192 and _rs_fits(rows, k, n, world, 1)
+
+
+_scaled_devices: weakref.WeakKeyDictionary = weakref.WeakKeyDictionary()
+
+
+def _scaled_capable(group, device):
+    import torch.distributed._symmetric_memory as sm
+
+    devices = _scaled_devices.setdefault(group, {})
+    if device in devices:
+        return devices[device]
+    with torch.cuda.device(device):
+        if torch.cuda.is_current_stream_capturing():
+            raise RuntimeError("Warm up FlyDSL scaled AsyncTP eagerly before capture")
+        backend = sm.get_backend(device)
+        available = _available(device.index)
+        # Even a rank missing FlyDSL must participate before taking the stock path.
+        check_group_agrees(
+            "scaled AsyncTP", group, f"backend {backend} FlyDSL {available}"
+        )
+        if backend == "NVSHMEM" and group is not c10d.group.WORLD:
+            raise RuntimeError("rocSHMEM scaled AsyncTP requires the WORLD group")
+        devices[device] = available
+        return available
+
+
+def scaled_supported(a, b, sa, sb, group_name, *, ag):
+    if a.device.type != "cuda":
+        return False
+    group = c10d._resolve_process_group(group_name)
+    return _scaled_meta(a, b, sa, sb, group.size(), ag=ag) and _scaled_capable(
+        group, a.device
+    )
+
+
+def _scratch_scales(out, fp8):
+    if not fp8:
+        return out, out
+    m, n = out.shape
+    return (
+        torch.ones(m, 1, device=out.device, dtype=torch.float32),
+        torch.ones(1, n, device=out.device, dtype=torch.float32),
+    )
 
 
 def rs_supported(
@@ -391,14 +465,16 @@ class _AGState:
         self.rank, self.world, self.group = rank, world, group
         self.ms, self.bar_ms = wait_ms(), barrier_ms(group)
         lm = m // world
-        self.shard, self.nch = lm * k // 2, lm // CHUNK_ROWS
-        self.shard_b, self.ch_b = lm * k * 2, CHUNK_ROWS * k * 2
-        what = (
-            f"fused_all_gather_matmul M {m} K {k} N {n} B transposed {b_t} tile {tile}"
-        )
+        fp8 = b.dtype == torch.float8_e4m3fn
+        self.shard_b = lm * k * b.element_size()
+        self.ch_b = CHUNK_ROWS * k * b.element_size()
+        self.shard, self.nch = self.shard_b // 4, lm // CHUNK_ROWS
+        # Both sections are already 16-byte aligned (whole 256-row chunks).
+        self.half = self.shard + (lm if fp8 else 0)
+        what = f"fused_all_gather_matmul M {m} K {k} N {n} B transposed {b_t} tile {tile} rowwise {fp8} KC {kc}"
         check_group_agrees("fused_all_gather_matmul", group, what)
         self.buf = symm_mem.empty(
-            2 * self.shard, dtype=torch.int32, device=torch.device("cuda")
+            2 * self.half, dtype=torch.int32, device=torch.device("cuda")
         )
         self.hdl = _rendezvous(self.buf, group.group_name)
         self.flags = torch.zeros(
@@ -407,18 +483,20 @@ class _AGState:
         self.ep = _control_block(self.ms)
         self.sink = torch.zeros(1, dtype=torch.int32, device="cuda")
         self.mult = kc // (world - 1)
-        self.prm = K.gemm_param(m, n, k, b_t, _group_m(lm // bm), bm)
+        self.prm = K.gemm_param(m, n, k, b_t, _group_m(lm // bm), bm, fp8=fp8)
         self.stream = None
         # Compiling also runs the kernel once: with kc 0 (no copy blocks) on flags far past any target.
         never = torch.full_like(self.flags, 1 << 30)
-        a0 = torch.empty(m, k, dtype=torch.bfloat16, device="cuda")
+        a0 = torch.empty(m, k, dtype=b.dtype, device="cuda")
         c = torch.empty(m, n, dtype=torch.bfloat16, device="cuda")
         s = torch.cuda.current_stream().cuda_stream
+        scratch = _scratch_scales(c, fp8)
         self.gemm = flyc.compile(
             K.agmm_gfx950,
             K.arg(c),
             K.arg(a0),
             K.arg(b),
+            *map(K.arg, scratch),
             never.data_ptr(),
             self.ep.data_ptr(),
             self.mult,
@@ -437,22 +515,33 @@ class _AGState:
         torch.cuda.synchronize()
         check_group_agrees("fused_all_gather_matmul", group, what + " built")
 
-    def __call__(self, a_shard, b):
+    def __call__(self, a_shard, b, scales):
         # Every wait target is a multiple of the epoch, so advance it last: only the launch itself can raise after it.
         K = self.K
-        gat = torch.empty(self.m, self.k, dtype=torch.bfloat16, device="cuda")
+        gat = torch.empty(self.m, self.k, dtype=b.dtype, device="cuda")
         c = torch.empty(self.m, self.n, dtype=torch.bfloat16, device="cuda")
-        src = a_shard.view(torch.int32)
-        own = gat.view(torch.int32).view(-1)[self.rank * self.shard :]
-        K._stage3[(-(-self.shard // STAGE_BLOCK),)](
-            src,
-            self.buf,
-            own,
-            self.ep,
-            self.shard,
-            BUFS=2,
-            BLOCK=STAGE_BLOCK,
-        )
+
+        def stage(src, dst, offset):
+            words = src.view(torch.int32).reshape(-1)
+            count = words.numel()
+            own = dst.view(torch.int32).view(-1)[self.rank * count :]
+            K._stage3[(-(-count // STAGE_BLOCK),)](
+                words,
+                self.buf[offset:],
+                own,
+                self.ep,
+                count,
+                self.half,
+                BUFS=2,
+                BLOCK=STAGE_BLOCK,
+            )
+
+        stage(a_shard, gat, 0)
+        if scales is not None:
+            sa, sb = scales
+            full_scale = sa.new_empty((self.m, 1))
+            stage(sa, full_scale, self.shard)
+            scales = full_scale, sb
         K._flush[(FLUSH_PROGRAMS,)](self.sink, num_warps=1)
         self.hdl.barrier(channel=0, timeout_ms=self.bar_ms)
         K._bump[(1,)](self.ep, num_warps=1)
@@ -460,6 +549,7 @@ class _AGState:
             c,
             gat,
             b,
+            *(scales or (c, c)),
             self.flags.data_ptr(),
             self.ep.data_ptr(),
             self.mult,
@@ -478,11 +568,11 @@ class _AGState:
         return gat, c
 
 
-def _ag_2d(a, b, k, n, b_t, group):
+def _ag_2d(a, b, k, n, b_t, group, scales=None):
     """The gathered A [M, K] and A @ b [M, N] for a contiguous, aligned 2D shard a."""
     world, lm = group.size(), a.shape[0]
     tile = _ag_tile(lm, n, world)
-    skey = ("ag", k, n, world, b_t, lm, group.group_name, a.device.index, tile)
+    skey = ("ag", k, n, world, b_t, lm, group.group_name, a.device.index, tile, a.dtype)
     with torch.cuda.device(a.device):
         st = _states.get(skey)
         # A group destroyed and re-created under the same name: the state's handles belong to the old one.
@@ -495,7 +585,7 @@ def _ag_2d(a, b, k, n, b_t, group):
             kc = KC.get((k, n, world), KC_DEFAULT[world])
             st = _states[skey] = _AGState(lm * world, k, n, b_t, kc, group, b, tile)
         _order_streams(st)
-        gat, c = st(a, b)
+        gat, c = st(a, b, scales)
     return gat, c
 
 
@@ -554,7 +644,8 @@ class _RSState:
         ]
         # nb = G * C steps (step t = g * C + c), rpb = tile columns per column slab.
         self.nb, self.rpb = fit[0][0] * fit[0][1], npn // fit[0][1]
-        what = f"fused_matmul_reduce_scatter M {m} K {k} N {n} B transposed {b_t}"
+        fp8 = b.dtype == torch.float8_e4m3fn
+        what = f"fused_matmul_reduce_scatter M {m} K {k} N {n} B transposed {b_t} rowwise {fp8} R {r}"
         check_group_agrees("fused_matmul_reduce_scatter", group, what)
         self.buf = symm_mem.empty(
             m * n + self.nb * 32 * 2,
@@ -567,7 +658,7 @@ class _RSState:
         self.cnt.zero_()  # peers add only after this call's barrier, which this rank reaches after the zeroing
         self.cnt_off = m * n * 2
         self.ep = _control_block(self.ms)
-        self.prm = K.gemm_param(m, n, k, b_t)
+        self.prm = K.gemm_param(m, n, k, b_t, fp8=fp8)
         self.stream = None
         # Compiling also runs the kernel once with no reducers and every peer entry on this rank's own staging, counter
         # offset 0: counter adds land on staging words every call rewrites.
@@ -575,11 +666,13 @@ class _RSState:
             (world,), self.stage.data_ptr(), dtype=torch.int64, device="cuda"
         )
         s = torch.cuda.current_stream().cuda_stream
+        scratch = _scratch_scales(self.stage, fp8)
         self.gemm = flyc.compile(
             K.rsmm_gfx950,
             K.arg(self.stage),
             K.arg(a0),
             K.arg(b),
+            *map(K.arg, scratch),
             table.data_ptr(),
             0,
             self.ep.data_ptr(),
@@ -596,7 +689,7 @@ class _RSState:
         torch.cuda.synchronize()
         check_group_agrees("fused_matmul_reduce_scatter", group, what + " built")
 
-    def __call__(self, a, b):
+    def __call__(self, a, b, scales):
         # Every wait target is a multiple of the epoch, so advance it last: only the launch itself can raise after it.
         out = torch.empty(self.lm, self.n, dtype=torch.bfloat16, device="cuda")
         self.hdl.barrier(channel=0, timeout_ms=self.bar_ms)
@@ -605,6 +698,7 @@ class _RSState:
             self.stage,
             a,
             b,
+            *(scales or (self.stage, self.stage)),
             self.hdl.buffer_ptrs_dev,
             self.cnt_off,
             self.ep.data_ptr(),
@@ -621,11 +715,21 @@ class _RSState:
         return out
 
 
-def _rs_2d(a, b, k, n, b_t, group):
+def _rs_2d(a, b, k, n, b_t, group, scales=None):
     """This rank's chunk [M / TP, N] of the sum over ranks of a @ b, for a contiguous, aligned 2D a."""
     world, m = group.size(), a.shape[0]
     g, c, r = _rs_config(k, n, world)
-    skey = ("rs", k, n, world, b_t, m // world, group.group_name, a.device.index)
+    skey = (
+        "rs",
+        k,
+        n,
+        world,
+        b_t,
+        m // world,
+        group.group_name,
+        a.device.index,
+        a.dtype,
+    )
     with torch.cuda.device(a.device):
         st = _states.get(skey)
         # A group destroyed and re-created under the same name: the state's handles belong to the old one.
@@ -639,7 +743,7 @@ def _rs_2d(a, b, k, n, b_t, group):
             st = _RSState(m, k, n, b_t, r, (g, c), group, a, b)
             _states[skey] = st
         _order_streams(st)
-        out = st(a, b)
+        out = st(a, b, scales)
     return out
 
 

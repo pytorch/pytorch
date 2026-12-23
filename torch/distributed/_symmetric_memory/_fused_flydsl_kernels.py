@@ -5,7 +5,7 @@
 triton kernels the calls launch before them.
 
 Both launch fused_hti_kernel: the half-tile-interleaved kernel of torch's vendored FlyDSL GEMM (gemm_hti_gfx950_kernel
-in torch/_inductor/kernel/vendored_templates/flydsl/kernels/gemm_gfx950.py) for bf16, with each op's tile order, waits
+in torch/_inductor/kernel/vendored_templates/flydsl/kernels/gemm_gfx950.py) for BF16 or row-wise FP8, with tile order, waits
 and transfers added; rs_world, a compile-time constant, picks the op (0: the all-gather).
 
 A and C are addressed from each workgroup's own tile (_rebased): the stock kernel's descriptors at the tensors' bases
@@ -37,6 +37,7 @@ from torch._inductor.kernel.vendored_templates.flydsl.kernels.gemm_gfx950 import
     AsyncLoadOperand,
     BlockSwizzle,
     GEMM_DTYPE_BF16,
+    GEMM_DTYPE_MXFP8,
     GemmGfx950Param,
     GFX950_WAVE_SIZE,
     infer_has_k_tail,
@@ -45,7 +46,9 @@ from torch._inductor.kernel.vendored_templates.flydsl.kernels.gemm_gfx950 import
     make_gemm_gfx950_kernel_name,
     make_gemm_param_and_validate,
     make_gemm_tiled_mma,
+    mxfp_gemm,
 )
+from torch.distributed._symmetric_memory._fused_flydsl import CHUNK_ROWS
 
 
 _COPY_UNROLL = 4  # AG copy blocks: 16-byte loads in flight per thread
@@ -180,7 +183,7 @@ def fused_hti_kernel(
     out: fx.Tensor,
     a: fx.Tensor,
     b: fx.Tensor,
-    bias: fx.Tensor,
+    scales,
     m: fx.Int32,
     n: fx.Int32,
     k: fx.Int32,
@@ -191,7 +194,7 @@ def fused_hti_kernel(
     param: GemmGfx950Param,
     rs_world: fx.Constexpr[int],
 ):
-    """out = a @ b (bias unused) in the op's tile order. rs_world 0: the all-gather, comm = (arg_flags, arg_ep,
+    """out = a @ b with optional row/column scaling. rs_world 0: the all-gather, comm = (arg_flags, arg_ep,
     i32_mult, flag_stride, rank, world, nsub, arg_ptrs, arg_gat, kc, shard_b, ch_b); else the reduce-scatter at TP
     rs_world, comm = (arg_ptrs, arg_cnt_off, arg_ep, arg_out, rank, nred, nb, rpb, lm): nb steps (row groups x column
     slabs) of rpb tile columns per slab, and nred reducer blocks."""
@@ -212,6 +215,9 @@ def fused_hti_kernel(
         ) = comm
     else:
         arg_ptrs, arg_cnt_off, arg_ep, arg_out, rank, nred, nb, rpb, lm = comm
+    fp8 = param.in_data_bits == 8
+    if const_expr(fp8):
+        scale_a, scale_b = scales
     operand_fragment_dtype = _operand_fragment_dtype(param)
     cshuffle_dtype = fx.BFloat16
     block_m = param.block_m
@@ -249,9 +255,12 @@ def fused_hti_kernel(
             cs = kc // (world - 1)
             cp = (rank + 1 + cq) % world
             ce = _flag_load(arg_ep)
+            half_bytes = shard_b
+            if const_expr(fp8):
+                half_bytes = shard_b + fx.Int64(nsub) * fx.Int64(CHUNK_ROWS * 4)
             csrc = (
                 _load_i64(arg_ptrs + fx.Int64(cp) * fx.Int64(8))
-                + fx.Int64(ce & 1) * shard_b
+                + fx.Int64(ce & 1) * half_bytes
             )
             cdst = arg_gat + fx.Int64(cp) * shard_b
             llvm.FenceOp(llvm.AtomicOrdering.acquire, syncscope="")
@@ -272,6 +281,14 @@ def fused_hti_kernel(
                     for cu in range_constexpr(_COPY_UNROLL):
                         _store16(cdst + cbase + coff + fx.Int64(cu * vec_bytes), cv[cu])
                     coff = coff + fx.Int64(cs) * fx.Int64(stripe)
+                if const_expr(fp8):
+                    # A flagged chunk spans one or two tile rows.
+                    sv = tid * cs + ci
+                    if sv < CHUNK_ROWS // 4:
+                        soff = fx.Int64(cj * CHUNK_ROWS * 4 + sv * 16)
+                        sdst = fx.Int64(fx.ptrtoint(fx.get_iter(scale_a)))
+                        sdst = sdst + fx.Int64(cp * nsub * CHUNK_ROWS * 4)
+                        _store16(sdst + soff, _load_v4(csrc + shard_b + soff))
                 llvm.FenceOp(llvm.AtomicOrdering.release, syncscope="workgroup")
                 # vmcnt(0): every wave's stores of the stripe are done before thread 0 releases the chunk.
                 __barrier(0)
@@ -497,7 +514,6 @@ def fused_hti_kernel(
 
     a_buf = fx.rocdl.make_buffer_tensor(_rebased(a, block_m_offset, 0), max_size=True)
     b_buf = fx.rocdl.make_buffer_tensor(b, max_size=True)
-    out_buf = fx.rocdl.make_buffer_tensor(out, max_size=False)
     out_tile = fx.rocdl.make_buffer_tensor(
         _rebased(out, block_m_offset, block_n_offset), max_size=True
     )
@@ -565,8 +581,8 @@ def fused_hti_kernel(
         async_load_half(part, k_tile, stage, False)
 
     def make_c_fragment(m_part, n_part):
-        gC = fx.flat_divide(out_buf, (half_block_m, half_block_n))[
-            None, None, bid_m * 2 + m_part, bid_n * 2 + n_part
+        gC = fx.flat_divide(out_tile, (half_block_m, half_block_n))[
+            None, None, m_part, n_part
         ]
         frag_C = thr_mma.make_fragment_C(gC)
         frag_C.fill(0.0)
@@ -629,13 +645,33 @@ def fused_hti_kernel(
                 traversal_order=fx.GemmTraversalOrder.KNM,
             )
 
-        for block_k_iter in range_constexpr(block_k // param.mma_k):
-            if const_expr(has_k_tail):
-                global_k_iter = k_tile * block_k + block_k_iter * param.mma_k
-                if global_k_iter < k:
+        if const_expr(fp8):
+            # E8M0 exponent 127 is unity. Apply the FP32 row/column scales
+            # once in the epilogue, not per K block.
+            ones = [fx.Int32(127)] * (half_block_m // param.mma_m)
+            mxfp_gemm(
+                frag_C,
+                frag_A[None, None, 0],
+                frag_B[None, None, 0],
+                ones,
+                ones,
+                tid,
+                0,
+                0,
+                0,
+                half_block_m,
+                half_block_n,
+                param,
+                scales_are_fragments=True,
+            )
+        else:
+            for block_k_iter in range_constexpr(block_k // param.mma_k):
+                if const_expr(has_k_tail):
+                    global_k_iter = k_tile * block_k + block_k_iter * param.mma_k
+                    if global_k_iter < k:
+                        mma_k_chunk(block_k_iter)
+                else:
                     mma_k_chunk(block_k_iter)
-            else:
-                mma_k_chunk(block_k_iter)
         rocdl.sched_barrier(0)
 
     cshuffle_s2r_atom = fx.make_copy_atom(fx.UniversalCopy128b(), cshuffle_dtype)
@@ -720,7 +756,20 @@ def fused_hti_kernel(
 
         frag_C_out = fx.make_fragment_like(frag_C, cshuffle_dtype)
         for i in range_constexpr(fx.size(frag_C.shape).unpack()):
-            frag_C_out[i] = frag_C[i].to(cshuffle_dtype)
+            value = frag_C[i]
+            if const_expr(fp8):
+                row = (
+                    block_m_offset
+                    + m_part * half_block_m
+                    + fx.get_scalar(thr_mma_cRow[i])
+                )
+                col = (
+                    block_n_offset
+                    + n_part * half_block_n
+                    + fx.get_scalar(thr_mma_cCol[i])
+                )
+                value = (value * scale_a[row, 0]) * scale_b[0, col]
+            frag_C_out[i] = value.to(cshuffle_dtype)
 
         fx.gpu.barrier()
         for i in range_constexpr(fx.size(frag_C_out.shape).unpack()):
@@ -857,7 +906,7 @@ def fused_hti_kernel(
             )
 
 
-def _launch(out, a, b, comm, param, stream, rs_world, name):
+def _launch(out, a, b, scale_a, scale_b, comm, param, stream, rs_world, name):
     m = fx.Int32(fx.get_scalar(a.shape[0]))
     n = fx.Int32(fx.get_scalar(b.shape[1]))
     k = fx.Int32(fx.get_scalar(a.shape[1]))
@@ -883,7 +932,7 @@ def _launch(out, a, b, comm, param, stream, rs_world, name):
         out,
         a,
         b,
-        out,
+        (scale_a, scale_b) if const_expr(param.in_data_bits == 8) else out,
         m,
         n,
         k,
@@ -905,6 +954,8 @@ def agmm_gfx950(
     out: fx.Tensor,
     a: fx.Tensor,
     b: fx.Tensor,
+    scale_a: fx.Tensor,
+    scale_b: fx.Tensor,
     arg_flags: fx.Int64,
     arg_ep: fx.Int64,
     i32_mult: fx.Int32,
@@ -937,7 +988,7 @@ def agmm_gfx950(
         shard_b,
         ch_b,
     )
-    _launch(out, a, b, comm, param, stream, 0, "agmm_")
+    _launch(out, a, b, scale_a, scale_b, comm, param, stream, 0, "agmm_")
 
 
 @flyc.jit
@@ -945,6 +996,8 @@ def rsmm_gfx950(
     stage: fx.Tensor,
     a: fx.Tensor,
     b: fx.Tensor,
+    scale_a: fx.Tensor,
+    scale_b: fx.Tensor,
     arg_ptrs: fx.Int64,
     arg_cnt_off: fx.Int64,
     arg_ep: fx.Int64,
@@ -962,7 +1015,9 @@ def rsmm_gfx950(
     only sum this rank's chunk of every source's stage into arg_out [lm, N]."""
     _ = _KERNEL_SOURCE_KEY  # in the JIT cache key (see agmm_gfx950)
     comm = (arg_ptrs, arg_cnt_off, arg_ep, arg_out, rank, nred, nb, rpb, lm)
-    _launch(stage, a, b, comm, param, stream, world, f"rsmm_w{world}_")
+    _launch(
+        stage, a, b, scale_a, scale_b, comm, param, stream, world, f"rsmm_w{world}_"
+    )
 
 
 # fused_hti_kernel's tile config. The half-tile-interleaved kernel needs block_n = 64 * n_waves and a block_m that is a
@@ -983,20 +1038,24 @@ def arg(t):
     return flyc.from_torch_tensor(t).mark_layout_dynamic()
 
 
-def gemm_param(m, n, k, b_t, group_m=CFG["group_m"], tile_m=CFG["tile_m"]):
+def gemm_param(m, n, k, b_t, group_m=CFG["group_m"], tile_m=CFG["tile_m"], *, fp8=False):
+    if fp8 and (not b_t or k % 256 or m % 256 or n % 256):
+        raise ValueError("row-wise FP8 needs full HTI tile pairs and column-major B")
+    tile_k = 128 if fp8 else CFG["tile_k"]
     prm = make_gemm_param_and_validate(
         m,
         n,
         k,
         {
-            "dtype_id": GEMM_DTYPE_BF16,
             **CFG,
             "tile_m": tile_m,
+            "dtype_id": GEMM_DTYPE_MXFP8 if fp8 else GEMM_DTYPE_BF16,
+            "tile_k": tile_k,
             "group_m": group_m,
             "a_is_transposed": False,
             "b_is_transposed": b_t,
             "has_bias": False,
-            "has_k_tail": infer_has_k_tail(k, CFG["tile_k"], CFG["stages"], True),
+            "has_k_tail": infer_has_k_tail(k, tile_k, CFG["stages"], True),
         },
     )
     if prm is None:
@@ -1010,12 +1069,12 @@ def _bump(ep):
 
 
 @triton.jit
-def _stage3(src, mine, own, ep, n, BUFS: tl.constexpr, BLOCK: tl.constexpr):
+def _stage3(src, mine, own, ep, n, half, BUFS: tl.constexpr, BLOCK: tl.constexpr):
     offs = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
     mask = offs < n
     v = tl.load(src + offs, mask=mask)
     # This call's epoch is ep + 1 (_bump runs after the barrier); & keeps the half in range once the int32 epoch wraps.
-    tl.store(mine + ((tl.load(ep) + 1) & (BUFS - 1)) * n + offs, v, mask=mask)
+    tl.store(mine + ((tl.load(ep) + 1) & (BUFS - 1)) * half + offs, v, mask=mask)
     tl.store(own + offs, v, mask=mask)
 
 
