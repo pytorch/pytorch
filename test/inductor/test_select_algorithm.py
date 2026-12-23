@@ -1022,7 +1022,7 @@ class TestSelectAlgorithm(TestCase):
             output_tensor_meta=None,
         )
         caller = select_algorithm.TritonTemplateCaller(
-            None, None, None, None, "extra", bmreq
+            None, [], None, None, "extra", bmreq
         )
         caller_str = str(caller)
         self.assertEqual(caller_str, f"TritonTemplateCaller({module_path}, extra)")
