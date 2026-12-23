@@ -1432,6 +1432,9 @@ class TestScheduler(TestCase):
             order([(extern, 0.9), (narrow, 1.0), (wide, 1.1)], triton_only),
             ["wide", "extern", "narrow"],
         )
+        # Of two spanning choices within the tie, the faster goes first.
+        timings = [(narrow, 1.0), (wide, 1.05), (wide_slow, 1.1)]
+        self.assertEqual(order(timings), ["wide", "narrow", "wide_slow"])
         # Another backend's fastest host keeps its place.
         timings = [(extern, 0.9), (narrow, 1.0), (wide, 1.1)]
         self.assertEqual(order(timings), ["extern", "narrow", "wide"])
