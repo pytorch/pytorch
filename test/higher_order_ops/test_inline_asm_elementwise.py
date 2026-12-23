@@ -977,6 +977,35 @@ instantiate_device_type_tests(
 )
 
 
+class TestInlineAsmElementwiseCompiled(TestCase):
+    """Compiled-only: the eager path needs the jiterator, which XPU lacks."""
+
+    @parametrize("clobber", [False, True])
+    @xfailIfNoAcceleratorTriton
+    def test_add_f32_compile(self, device, clobber):
+        # The vISA execution size (32) must match Triton's threads_per_warp.
+        asm_str = "add (M1_NM, 32) $0(0,0)<1> $1(0,0)<1;1,0> $2(0,0)<1;1,0>"
+        constraints = "=rw,rw,rw,~{memory}" if clobber else "=rw,rw,rw"
+
+        def fn(x, y):
+            return inline_asm_elementwise(
+                x, y, asm_str=asm_str, constraints=constraints, dtype=torch.float32
+            )
+
+        x = torch.randn(100, device=device)
+        y = torch.randn(100, device=device)
+        result, (code,) = run_and_get_kernels(torch.compile(fn, fullgraph=True), x, y)
+
+        # Compare with a reference op: a wrong execution size corrupts lanes silently.
+        self.assertEqual(result, x + y, atol=0, rtol=0)
+        self.assertIn(asm_str, code)
+
+
+instantiate_device_type_tests(
+    TestInlineAsmElementwiseCompiled, globals(), only_for=("xpu",), allow_xpu=True
+)
+
+
 def combine_inputs_asm(outputs):
     """Make every input word contribute to one of the assembly outputs."""
     if torch.version.hip:
