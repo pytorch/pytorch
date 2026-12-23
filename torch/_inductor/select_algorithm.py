@@ -1061,7 +1061,7 @@ class TritonTemplateKernel(TritonKernel):
         if kpack is not None:
             triton_meta["kpack"] = kpack
 
-        # Forwarded CUDA options (ctas_per_cga, tlx) carry dynamic string keys
+        # Forwarded CUDA options (ctas_per_cga, maxnreg, tlx) carry dynamic string keys
         # outside the TritonMeta schema.
         triton_meta_extra = cast(dict[str, Any], triton_meta)
         for k in forwarded_cuda_compile_options():
@@ -1108,7 +1108,7 @@ class TritonTemplateKernel(TritonKernel):
             num_buffers_warp_spec={self.num_buffers_warp_spec},
         """
 
-        # Forwarded CUDA options (ctas_per_cga, tlx) carry dynamic string keys
+        # Forwarded CUDA options (ctas_per_cga, maxnreg, tlx) carry dynamic string keys
         # outside the TritonMeta schema.
         triton_meta_extra = cast(dict[str, Any], self.triton_meta)
         for k in forwarded_cuda_compile_options():
