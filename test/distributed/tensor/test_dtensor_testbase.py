@@ -1,14 +1,22 @@
 # Copyright (c) Meta Platforms, Inc. and affiliates
 # Owner(s): ["oncall: distributed"]
 
+import os
+import subprocess
+import sys
+import tempfile
+import textwrap
 from unittest.mock import patch
 
 import numpy as np
 
 import torch
 from torch.distributed.device_mesh import DeviceMesh, init_device_mesh
-from torch.testing._internal.common_distributed import MultiProcContinuousTest
-from torch.testing._internal.common_utils import run_tests, TestCase
+from torch.testing._internal.common_distributed import (
+    MultiProcContinuousTest,
+    skip_if_lt_x_gpu,
+)
+from torch.testing._internal.common_utils import requires_multigpu, run_tests, TestCase
 from torch.testing._internal.distributed._tensor import common_dtensor
 from torch.testing._internal.distributed._tensor.common_dtensor import (
     DTensorContinuousTestBase,
@@ -34,7 +42,8 @@ class DTensorContinuousTestBaseTest(TestCase):
                     expected = "cpu" if count < Fixture.world_size else "cuda"
                     self.assertEqual(Fixture().device_type, expected)
                     self.assertEqual(
-                        Fixture.backend_str(), "gloo" if expected == "cpu" else "nccl"
+                        Fixture.backend_str(Fixture().device_type),
+                        "gloo" if expected == "cpu" else "nccl",
                     )
 
     def test_cpu_fallback_backend(self):
@@ -42,7 +51,8 @@ class DTensorContinuousTestBaseTest(TestCase):
             world_size = 4
 
         with patch.object(common_dtensor, "DEVICE_COUNT", 1, create=True):
-            self.assertEqual(FallbackTest.backend_str(), "gloo")
+            device = FallbackTest().device_type
+            self.assertEqual(FallbackTest.backend_str(device), "gloo")
 
     def test_cpu_fallback_does_not_bind_accelerator(self):
         class FallbackTest(DTensorContinuousTestBase):
@@ -66,8 +76,8 @@ class DTensorTestBaseUtilCPUTest(DTensorTestBase):
     working as expected on CPU, regardless of the presence of CUDA devices.
     """
 
-    @property
-    def backend(self):
+    @classmethod
+    def backend_str(cls, device) -> str:
         return "gloo"
 
     @property
@@ -94,6 +104,73 @@ class DTensorTestBaseUtilCPUTest(DTensorTestBase):
     def test_dtensor_testbase_destroy_pg(self):
         # This tests destroy_pg() correctly finishes.
         device_mesh = self.build_device_mesh()  # noqa: F841
+
+
+class DTensorTestBaseWithCommsTest(TestCase):
+    """
+    A failing rank under with_comms must fail the run promptly, not hang
+    peers in a collective until the distributed test timeout. The failing
+    test must also keep its error message in the output. A second test in
+    the same run must still execute and pass after the first one fails, and
+    a skipped test must still be reported as skipped.
+    """
+
+    @requires_multigpu
+    @skip_if_lt_x_gpu(2)
+    def test_with_comms_rank0_failure_fails_fast(self):
+        script = textwrap.dedent(
+            """
+            import unittest
+
+            import torch.distributed as dist
+            from torch.testing._internal.common_utils import run_tests
+            from torch.testing._internal.distributed._tensor.common_dtensor import (
+                DTensorTestBase,
+                with_comms,
+            )
+
+            class _TestFailFast(DTensorTestBase):
+                @property
+                def world_size(self) -> int:
+                    return 2
+
+                @with_comms
+                def test_1_rank0_fails(self) -> None:
+                    if self.rank == 0:
+                        raise AssertionError("rank 0 failed")
+                    dist.barrier()
+
+                @with_comms
+                def test_2_runs_after_failure(self) -> None:
+                    dist.barrier()
+
+                @with_comms
+                def test_3_skipped(self) -> None:
+                    raise unittest.SkipTest("skipped on purpose")
+
+            if __name__ == "__main__":
+                run_tests()
+            """
+        )
+        env = os.environ.copy()
+        env["DISTRIBUTED_TESTS_DEFAULT_TIMEOUT"] = "60"
+        with tempfile.NamedTemporaryFile("w", suffix=".py") as f:
+            f.write(script)
+            f.flush()
+            proc = subprocess.run(
+                [sys.executable, f.name],
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=120,
+                check=False,
+            )
+        output = proc.stdout + proc.stderr
+        self.assertNotEqual(proc.returncode, 0)
+        self.assertIn("AssertionError: rank 0 failed", output)
+        self.assertNotIn("terminated or timed out", output)
+        self.assertIn("Ran 3 tests", output)
+        self.assertIn("FAILED (errors=1, skipped=1)", output)
 
 
 if __name__ == "__main__":

@@ -18,12 +18,7 @@ import torch._prims as prims
 import torch.utils._pytree as pytree
 from torch._prims.context import TorchRefsMode
 from torch._prims_common.wrappers import _maybe_remove_out_wrapper
-from torch._subclasses.fake_tensor import (
-    CppFakeTensorMode,
-    FakeTensor,
-    FakeTensorMode,
-    is_fake_tensor,
-)
+from torch._subclasses.fake_tensor import FakeTensor, FakeTensorMode, is_fake_tensor
 from torch._subclasses.fake_utils import outputs_alias_inputs
 from torch.fx.experimental.symbolic_shapes import (
     constrain_range,
@@ -69,7 +64,6 @@ from torch.testing._internal.common_methods_invocations import (
 from torch.testing._internal.common_utils import (
     clone_input_helper,
     decorateIf,
-    fake_tensor_modes,
     first_sample,
     HardwareClassification,
     IS_CI,
@@ -150,7 +144,6 @@ _ops_and_refs_with_no_numpy_ref = [op for op in ops_and_refs if op.ref is None]
 aten = torch.ops.aten
 
 meta_consistency_out_dtype_mismatch_xfails = {
-    xfail("bucketize"),
     xfail("cross"),
     xfail("cummax"),
     xfail("cummin"),
@@ -498,6 +491,43 @@ class TestCommon(TestCase):
         actual = torch.expm1(x.to(device)).cpu().double()
         self.assertEqual(actual, expected, atol=0, rtol=3e-7)
 
+    @dtypes(torch.float32, torch.float16, torch.bfloat16)
+    @parametrize("scalar", [1e39, -1e39, 3.4028235e38])
+    def test_binary_op_with_scalar_out_of_float_range(self, device, dtype, scalar):
+        # Like CPU, a double scalar out of float range becomes inf (or the largest float) instead of raising
+        if scalar == 3.4028235e38 and dtype != torch.float32:
+            self.skipTest("CPU makes this scalar inf in half/bfloat16, CUDA does not")
+        cpu_x = torch.tensor(
+            [
+                [0.0, 1.0, -2.5, 3.4028234663852886e38],
+                [math.inf, -math.inf, math.nan, -1.0],
+            ]
+        ).to(dtype)
+        dev_x = cpu_x.to(device)
+        cpu_s = torch.tensor(scalar, dtype=torch.float64)
+        for op in [torch.add, torch.sub, torch.lt, torch.eq]:
+            self.assertEqual(op(dev_x, scalar), op(cpu_x, scalar))
+            self.assertEqual(op(cpu_s, dev_x), op(cpu_s, cpu_x))
+            self.assertEqual(op(dev_x.t(), scalar), op(cpu_x.t(), scalar))
+            self.assertEqual(op(dev_x[0, :1], scalar), op(cpu_x[0, :1], scalar))
+
+    @parametrize("scalar", [complex(1e39, 0), complex(0, -1e39)])
+    def test_binary_op_with_complex_scalar_out_of_float_range(self, device, scalar):
+        cpu_z = torch.tensor(
+            [
+                [0.0, 1.0, -2.5, 3.4028234663852886e38],
+                [math.inf, -math.inf, math.nan, -1.0],
+            ]
+        ).to(torch.complex64)
+        dev_z = cpu_z.to(device)
+        cpu_s = torch.tensor(scalar, dtype=torch.complex128)
+        for op in [torch.mul, torch.eq]:
+            self.assertEqual(op(dev_z, scalar), op(cpu_z, scalar))
+            self.assertEqual(op(cpu_s, dev_z), op(cpu_s, cpu_z))
+            # On MPS the .t() and one-element cases skip the scalar fast path and read getMPSScalar
+            self.assertEqual(op(dev_z.t(), scalar), op(cpu_z.t(), scalar))
+            self.assertEqual(op(dev_z[0, :1], scalar), op(cpu_z[0, :1], scalar))
+
     @dtypes(torch.float32)
     @parametrize("op", ["elu", "celu", "selu"])
     def test_elu_small(self, device, dtype, op):
@@ -781,7 +811,6 @@ class TestCommon(TestCase):
 
     @onlyAccelerator
     @skipIfMPS
-    @skipXPU
     @ops(python_ref_db)
     @parametrize("executor", ["aten"])
     @skipIfTorchInductor("Takes too long for inductor")
@@ -3010,29 +3039,6 @@ fake_op_db = [
     and "sparse" not in op.full_name
     and "jiterator" not in op.full_name
 ]
-# CPU OpInfos whose samples are supported by the initial C++ fake fallback.
-cpp_fake_ops = {
-    "abs",
-    "acos",
-    "add",
-    "ceil",
-    "clone",
-    "cos",
-    "exp",
-    "floor",
-    "isinf",
-    "log",
-    "mean",
-    "mul",
-    "neg",
-    "nn.functional.silu",
-    "sin",
-    "sqrt",
-    "sub",
-    "t",
-    "transpose",
-    "view_as_real",
-}
 
 
 @unMarkDynamoStrictTest
@@ -3055,12 +3061,7 @@ class TestFakeTensor(TestCase):
         cache_crosscheck.start()
         self.addCleanup(cache_crosscheck.stop)
 
-    def _test_fake_helper(self, device, dtype, op, context, mode_cls):
-        if mode_cls is CppFakeTensorMode:
-            if TEST_WITH_TORCHDYNAMO:
-                self.skipTest("Dynamo does not support C++ fakes as inputs yet")
-            if torch.device(device).type != "cpu" or op.name not in cpp_fake_ops:
-                self.skipTest("not yet covered by the C++ fake fallback tests")
+    def _test_fake_helper(self, device, dtype, op, context):
         name = op.name
         if op.variant_test_name:
             name += "." + op.variant_test_name
@@ -3069,7 +3070,7 @@ class TestFakeTensor(TestCase):
 
         samples = op.sample_inputs(device, dtype, requires_grad=False)
         for sample in samples:
-            mode = mode_cls()
+            mode = FakeTensorMode()
 
             from torch.fx.experimental.symbolic_shapes import ShapeEnv
 
@@ -3077,7 +3078,7 @@ class TestFakeTensor(TestCase):
                 allow_dynamic_output_shape_ops=True
             )
 
-            allow_dynamic_output_shape_mode = mode_cls(
+            allow_dynamic_output_shape_mode = FakeTensorMode(
                 shape_env=allow_dynamic_output_shape_shape_env
             )
 
@@ -3144,10 +3145,10 @@ class TestFakeTensor(TestCase):
                     )
 
                 except torch._subclasses.fake_tensor.UnsupportedFakeTensorException:
-                    if mode_cls is CppFakeTensorMode:
+                    if torch._dynamo.config.use_cpp_fake_tensor:
                         raise
                 except torch._subclasses.fake_tensor.UnsupportedOperatorException:
-                    if mode_cls is CppFakeTensorMode:
+                    if torch._dynamo.config.use_cpp_fake_tensor:
                         raise
                 except torch._subclasses.fake_tensor.DynamicOutputShapeException:
                     self.assertTrue(
@@ -3236,9 +3237,8 @@ class TestFakeTensor(TestCase):
         | fake_mps_xfails
     )
     @ops(fake_op_db, dtypes=OpDTypes.any_one)
-    @fake_tensor_modes
-    def test_fake(self, device, dtype, op, mode_cls):
-        self._test_fake_helper(device, dtype, op, contextlib.nullcontext, mode_cls)
+    def test_fake(self, device, dtype, op):
+        self._test_fake_helper(device, dtype, op, contextlib.nullcontext)
 
     @skipOps(
         {
@@ -3254,8 +3254,7 @@ class TestFakeTensor(TestCase):
         lambda p: p["op"].name
         in fake_autocast_device_skips[torch.device(p["device"]).type],
     )
-    @fake_tensor_modes
-    def test_fake_autocast(self, device, dtype, op, mode_cls):
+    def test_fake_autocast(self, device, dtype, op):
         device_type = torch.device(device).type
         if op.name in fake_autocast_device_skips[device_type]:
             self.skipTest("Skip failing test")
@@ -3263,7 +3262,7 @@ class TestFakeTensor(TestCase):
         def context_fn():
             return torch.amp.autocast(device_type)
 
-        self._test_fake_helper(device, dtype, op, context_fn, mode_cls)
+        self._test_fake_helper(device, dtype, op, context_fn)
 
     def _test_fake_crossref_helper(self, device, dtype, op, context):
         samples = op.sample_inputs(device, dtype, requires_grad=True)
