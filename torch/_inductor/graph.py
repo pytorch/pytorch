@@ -60,6 +60,7 @@ from torch.fx.experimental.symbolic_shapes import (
 )
 from torch.fx.node import Node
 from torch.fx.passes.reinplace import _is_view_op
+from torch.utils import _pytree as pytree
 from torch.utils._mode_utils import no_dispatch
 from torch.utils._ordered_set import OrderedSet
 from torch.utils._sympy.numbers import int_oo
@@ -101,17 +102,20 @@ from .ir import (
     TorchBindObject,
 )
 from .lowering import (
+    _sym_to_expr,
     constrain_to_fake_tensors,
     constrain_to_fx_strides,
     FALLBACK_ALLOW_LIST,
     fallback_handler,
     fallback_node_due_to_unsupported_type,
+    fetch_symint_args_kwargs,
     lowerings,
     make_fallback,
     maybe_layout_constraints,
     mutate_to,
     needs_realized_inputs,
     require_contiguous,
+    symint_lowerings,
     tag_to_layout_constraint,
     unsupported_output_tensor,
     user_lowerings,
@@ -663,6 +667,10 @@ class GraphLowering(torch.fx.Interpreter):
         # Layout constraints for Triton template buffers.
         # Maps buffer name -> expected FixedLayout (computed speculatively without freezing)
         self.buffer_layout_constraints: dict[str, ir.FixedLayout] = {}
+        # Extern autotune winners awaiting the TunableOp ladder. Per graph, not
+        # global: a subgraph's _update_scheduler would otherwise drain its
+        # parent's winners before the parent's finalize() had decided layouts.
+        self.pending_tunableop_ladder: list[Any] = []
 
         self.low_precision_codegen_ops: OrderedSet[str] = OrderedSet()
         # more aggressive prologue fusion
@@ -1632,8 +1640,14 @@ class GraphLowering(torch.fx.Interpreter):
                     # User-registered lowering takes priority, with recursion guard
                     V.active_user_lowering_ops.add(target)
                     try:
+                        if target in symint_lowerings:
+                            user_args, user_kwargs = pytree.tree_map(
+                                _sym_to_expr, (args, kwargs)
+                            )
+                        else:
+                            user_args, user_kwargs = args, kwargs
                         # pyrefly: ignore[bad-index]
-                        out = user_lowerings[target](*args, **kwargs)
+                        out = user_lowerings[target](*user_args, **user_kwargs)
                     finally:
                         V.active_user_lowering_ops.discard(target)
 
@@ -2050,6 +2064,13 @@ class GraphLowering(torch.fx.Interpreter):
             if isinstance(ir_value, ir.TensorBox):
                 ir_value.realize()
 
+    def fetch_args_kwargs_from_env(
+        self, n: torch.fx.Node
+    ) -> tuple[tuple[Any, ...], dict[str, Any]]:
+        if n.target in symint_lowerings:
+            return fetch_symint_args_kwargs(self.env, n)
+        return super().fetch_args_kwargs_from_env(n)
+
     def run_node(self, n: torch.fx.Node) -> object:
         """Lower and execute a single FX node into Inductor IR."""
 
@@ -2394,6 +2415,18 @@ class GraphLowering(torch.fx.Interpreter):
                     # Use inner fn as a rough proxy. Good enough.
                     if curr.has_large_inner_fn(threshold=100):
                         result.realize()
+
+            # With fusion disabled, give every op its own buffer instead of
+            # inlining it into its consumers. Views and inputs are not
+            # Pointwise/Reduction in a StorageBox, so they are left alone.
+            if (
+                config.no_fusion
+                and is_call_function
+                and isinstance(result, TensorBox)
+                and isinstance(result.data, StorageBox)
+                and isinstance(result.data.data, (Pointwise, Reduction))
+            ):
+                result.realize()
 
         assign_origin_node(result, n)
         self.register_users_of(result)
@@ -2885,6 +2918,7 @@ class GraphLowering(torch.fx.Interpreter):
                         raise RuntimeError(
                             "When autotune_at_compile_time is False, AOTInductor generates "
                             "both JIT code and AOT code. The JIT code failed to run."
+                            "\n" + str(exc)
                         ) from exc
 
                 # Prepend config header with kernel compile results
@@ -3143,9 +3177,13 @@ class GraphLowering(torch.fx.Interpreter):
         fusion decisions).
         """
         from .scheduler import Scheduler
+        from .tunableop import run_queued_pretunes
 
         with config.patch("triton.store_cubin", False):
             self.scheduler = Scheduler(self.operations)
+        # Past finalize() and past the scheduler's own extern winners, so the
+        # queued ones now read decided layouts.
+        run_queued_pretunes(self)
 
     def codegen(self) -> tuple[ValueWithLineMap, ValueWithLineMap]:
         with dynamo_timed("GraphLowering.codegen", log_pt2_compile_event=True):

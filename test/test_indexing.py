@@ -2553,7 +2553,7 @@ class TestIndexingDevice(TestCase):
         if device_type == "cuda":
             sm = dp.multi_processor_count
         elif device_type == "xpu":
-            sm = dp.gpu_subslice_count
+            sm = dp.xe_core_count
         else:
             raise RuntimeError(f"Unsupported device type {device_type}")
 

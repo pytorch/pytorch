@@ -263,6 +263,9 @@ class FSDPParam:
             self.offload_to_cpu and cast(CPUOffloadPolicy, offload_policy).pin_memory
         )
         self.grad_offload_event: torch.Event | None = None
+        # Whether reduce_buffers_in_current_stream allocated the sharded
+        # gradient on the current stream
+        self.sharded_grad_on_current_stream = False
         self._init_sharded_param(param, device, shard_placement_fn, mesh_info)
         if self.post_forward_mesh_info:
             self._init_sharded_post_forward_param_metadata(param)

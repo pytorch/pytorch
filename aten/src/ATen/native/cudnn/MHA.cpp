@@ -2232,6 +2232,17 @@ void run_cudnn_SDP_bprop(
   TORCH_CHECK(!workspace_size || workspace_ptr.get());
   auto err = mha_graph.execute(handle, variant_pack, workspace_ptr.get());
   check_cudnn_sdpa_execution(std::move(err));
+
+  // cuDNN before 9.29 can return NaN dQ for fully masked rows on SM100/103
+  // with head dimensions of 256. Keep the correction on device and leave
+  // gradients of rows that attend to at least one key intact. See #206817.
+  if (attn_bias.has_value() && s_kv >= 128 && d_qk == 256 && d_v == 256 &&
+      dprops->major == 10 && (dprops->minor == 0 || dprops->minor == 3) &&
+      at::detail::getCUDAHooks().versionRuntimeCuDNN() < 92900) {
+    const auto fully_masked = attn_bias->amax({-1}, /*keepdim=*/true)
+                                  .eq(-std::numeric_limits<double>::infinity());
+    dQ.masked_fill_(fully_masked, 0);
+  }
 }
 
 void run_cudnn_SDP_bprop_nestedtensor(

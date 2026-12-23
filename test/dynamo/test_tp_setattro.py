@@ -3,6 +3,8 @@
 __setattr__/__delattr__ slots."""
 
 import collections
+import ctypes
+import enum
 import functools
 import sys
 import unittest
@@ -112,6 +114,18 @@ class _WithMeta(metaclass=_Meta):
 
 
 _Point = collections.namedtuple("_Point", ["a", "b"])
+
+
+class _Color(enum.Enum):
+    RED = 1
+
+
+class _StrSubclass(str):
+    __slots__ = ()
+
+
+class _Bag:
+    pass
 
 
 def _slot_target(a, b=1, *, c=2):
@@ -703,16 +717,19 @@ class TpSetattroTests(TestCase):
 
         self._check(fn, torch.ones(3), _slot_target)
 
-    @unittest.expectedFailure
     def test_immutable_type_setattr(self):
-        # object_generic_setattr_str has no immutable-type check; eager raises
-        # "cannot set 'x' attribute of immutable type 'int'".
         def fn(x):
+            msgs = []
+            for cls in (int, object, type(None), collections.OrderedDict):
+                try:
+                    cls.x = 1
+                except TypeError as e:
+                    msgs.append(str(e))
             try:
-                int.x = 1
+                del int.real
             except TypeError as e:
-                return type(e).__name__
-            return "no error"
+                msgs.append(str(e))
+            return msgs
 
         self._check(fn, torch.ones(3))
 
@@ -742,25 +759,113 @@ class TpSetattroTests(TestCase):
 
         self._check(fn, torch.ones(3))
 
-    @unittest.expectedFailure
     def test_delete_unset_slot(self):
-        # MemberDescriptorVariable.tp_descr_set_impl stores DeletedVariable
-        # without checking that the slot holds a value.
-        def fn(x):
-            obj = _SlottedUnset()
+        def fn(x, obj):
+            out = []
+            for o in (_SlottedUnset(), obj):
+                try:
+                    del o.a
+                except AttributeError as e:
+                    out.append(repr(e))
+            return out
+
+        self._check(fn, torch.ones(3), _SlottedUnset())
+
+    def test_delete_slot_guards_input_state(self):
+        def fn(x, obj):
             try:
                 del obj.a
-            except AttributeError as e:
-                return type(e).__name__
-            return "no error"
+            except AttributeError:
+                return x - 1
+            return x + 1
 
-        self._check(fn, torch.ones(3))
+        cnt = CompileCounter()
+        opt = torch.compile(fn, backend=cnt, fullgraph=True)
+        unset, filled = _SlottedUnset(), _SlottedUnset()
+        filled.a = 1
+        self.assertEqual(opt(torch.zeros(1), unset), torch.full((1,), -1.0))
+        self.assertEqual(opt(torch.zeros(1), filled), torch.ones(1))
+        self.assertFalse(hasattr(filled, "a"))
+        self.assertEqual(cnt.frame_count, 2)
 
-    @unittest.expectedFailure
+    def test_delete_slot_with_getattr_input(self):
+        # __getattr__ can answer hasattr for an empty slot, so no HASATTR guard
+        # is installed and __getattr__ is not called while tracing.
+        calls = []
+
+        class G:
+            __slots__ = ("a",)
+
+            def __getattr__(self, name):
+                calls.append(name)
+                raise AttributeError(name)
+
+        def fn(x, obj):
+            del obj.a
+            return x + 1
+
+        obj = G()
+        obj.a = 1
+        torch.compile(fn, backend="eager", fullgraph=True)(torch.ones(1), obj)
+        self.assertNotIn("a", calls)
+        with self.assertRaises(AttributeError):
+            object.__getattribute__(obj, "a")
+
+    def test_delete_attribute_twice(self):
+        def fn(x, obj):
+            out = []
+            plain, slotted = _Plain(x), _SlottedUnset()
+            plain.a = slotted.a = x
+            for o in (plain, slotted, obj):
+                for _ in range(2):
+                    try:
+                        del o.a
+                        out.append("deleted")
+                    except AttributeError as e:
+                        out.append(repr(e))
+            return out
+
+        eager_obj, compiled_obj = _Plain(1), _Plain(1)
+        eager_obj.a = compiled_obj.a = 1
+        opt = torch.compile(fn, backend="eager", fullgraph=True)
+        self.assertEqual(opt(torch.ones(3), compiled_obj), fn(torch.ones(3), eager_obj))
+        self.assertFalse(hasattr(compiled_obj, "a"))
+
+    def test_super_delattr_uses_generic_delete(self):
+        log = []
+
+        class D:
+            def __delattr__(self, name):
+                log.append(name)
+                super().__delattr__(name)
+
+            @property
+            def p(self):
+                return 1
+
+            @p.deleter
+            def p(self):
+                log.append("deleter")
+
+        def fn(x, obj):
+            out = []
+            for name in ("a", "a", "missing", "p"):
+                try:
+                    delattr(obj, name)
+                    out.append("deleted")
+                except AttributeError as e:
+                    out.append(repr(e))
+            return out
+
+        eager_obj, compiled_obj = D(), D()
+        eager_obj.a = compiled_obj.a = 1
+        expected = fn(torch.ones(3), eager_obj), list(log)
+        log.clear()
+        opt = torch.compile(fn, backend="eager", fullgraph=True)
+        self.assertEqual((opt(torch.ones(3), compiled_obj), log), expected)
+        self.assertFalse(hasattr(compiled_obj, "a"))
+
     def test_module_delete_missing_attribute(self):
-        # nn.Module.__delattr__ ends in super().__delattr__, which still takes
-        # the legacy object.__delattr__ branch in SuperVariable with no
-        # existence check.
         def fn(x, mod):
             try:
                 del mod.zzz
@@ -794,10 +899,7 @@ class TpSetattroTests(TestCase):
         self.assertEqual(obj.x, 500)
         self.assertEqual(cnt.frame_count, 2)
 
-    @unittest.expectedFailure
     def test_metaclass_setattr(self):
-        # UserDefinedClassVariable.tp_setattro_impl goes straight to
-        # object_generic_setattr and never consults type(cls).__setattr__.
         def fn(x):
             _WithMeta.attr = 1
             return _WithMeta.attr, x + 1
@@ -806,6 +908,80 @@ class TpSetattroTests(TestCase):
             self._check(fn, torch.ones(3))
         finally:
             type.__delattr__(_WithMeta, "attr")
+
+    def test_metaclass_setattr_delattr_hooks(self):
+        log = []
+
+        class Meta(type):
+            def __setattr__(cls, name, value):
+                if name == "frozen":
+                    raise AttributeError("cannot reassign frozen")
+                log.append(("set", name))
+                super().__setattr__(name, value)
+
+            def __delattr__(cls, name):
+                if name == "frozen":
+                    raise AttributeError("cannot delete frozen")
+                log.append(("del", name))
+                super().__delattr__(name)
+
+        class C(metaclass=Meta):
+            frozen = 1
+            a = 1
+
+        def fn(x):
+            errors = []
+            try:
+                C.frozen = 2
+            except AttributeError as e:
+                errors.append(str(e))
+            try:
+                del C.frozen
+            except AttributeError as e:
+                errors.append(str(e))
+            try:
+                _Color.RED = 2
+            except AttributeError as e:
+                errors.append(str(e))
+            C.b = 2
+            C.a = 3
+            del C.a
+            # Added and deleted inside the region: nothing to replay.
+            C.tmp = 4
+            del C.tmp
+            _Color.tmp = 5
+            del _Color.tmp
+            return x + 1, errors
+
+        _, errors = torch.compile(fn, backend="eager", fullgraph=True)(torch.ones(3))
+        self.assertEqual(
+            errors,
+            [
+                "cannot reassign frozen",
+                "cannot delete frozen",
+                "cannot reassign member 'RED'",
+            ],
+        )
+        # Each hook runs once, during tracing; the replay must not rerun it.
+        expected_log = [("set", "b"), ("set", "a"), ("del", "a")]
+        self.assertEqual(log, expected_log + [("set", "tmp"), ("del", "tmp")])
+        self.assertEqual((C.frozen, C.b, hasattr(C, "a")), (1, 2, False))
+        self.assertFalse(hasattr(C, "tmp") or hasattr(_Color, "tmp"))
+        self.assertEqual(_Color.RED.value, 1)
+
+    def test_c_metaclass_setattr_replays(self):
+        # PyCStructType implements tp_setattro in C, so the write is stored
+        # generically and the hook runs when it is replayed.
+        class S(ctypes.Structure):
+            _fields_ = [("a", ctypes.c_int)]
+
+        def fn(x):
+            S.tag = 3
+            return x + S.tag
+
+        result = torch.compile(fn, backend="eager", fullgraph=True)(torch.ones(1))
+        self.assertEqual(result, torch.full((1,), 4.0))
+        self.assertEqual(S.tag, 3)
 
     @unittest.expectedFailure
     def test_tensor_delete_missing_attribute(self):
@@ -930,6 +1106,41 @@ class TpSetattroTests(TestCase):
             return "no error", x + 1
 
         self._check(fn, torch.ones(3))
+
+    def test_str_subclass_attribute_name(self):
+        # setattr keeps a str subclass name as the instance dict key, both for
+        # a name from outside the graph and for one created in it.
+        outer = _StrSubclass("a")
+
+        def fn(x, obj):
+            setattr(obj, outer, 1)
+            setattr(obj, _StrSubclass("b"), 2)
+            obj.a = 3
+            keys = list(obj.__dict__)
+            return x + 1, obj.a, obj.b, keys, [type(k) for k in keys]
+
+        eager_obj, compiled_obj = _Bag(), _Bag()
+        compiled = torch.compile(fn, backend="eager", fullgraph=True)
+        self.assertEqual(
+            compiled(torch.ones(1), compiled_obj), fn(torch.ones(1), eager_obj)
+        )
+        self.assertEqual(
+            [type(k) for k in compiled_obj.__dict__],
+            [type(k) for k in eager_obj.__dict__],
+        )
+
+        def fn_delete(x, obj):
+            delattr(obj, _StrSubclass("a"))
+            return x + 1, list(obj.__dict__)
+
+        eager_obj, compiled_obj = _Bag(), _Bag()
+        for obj in (eager_obj, compiled_obj):
+            obj.a, obj.b = 1, 2
+        compiled = torch.compile(fn_delete, backend="eager", fullgraph=True)
+        self.assertEqual(
+            compiled(torch.ones(1), compiled_obj), fn_delete(torch.ones(1), eager_obj)
+        )
+        self.assertEqual(compiled_obj.__dict__, eager_obj.__dict__)
 
 
 instantiate_parametrized_tests(TpSetattroTests)

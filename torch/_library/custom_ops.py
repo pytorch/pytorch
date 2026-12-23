@@ -2,11 +2,13 @@
 import collections
 import inspect
 import logging
+import operator
+import threading
 import warnings
 import weakref
 from collections.abc import Callable, Iterable, Sequence
 from contextlib import contextmanager
-from typing import Any, overload, TypeAlias, Union
+from typing import Any, overload, TYPE_CHECKING, TypeAlias, Union
 
 import torch
 from torch import _C, _ops, Tensor
@@ -93,8 +95,9 @@ def custom_op(
             To avoid name collisions, please use your project name as the namespace;
             e.g. all custom ops in pytorch/fbgemm use "fbgemm" as the namespace.
         mutates_args (Iterable[str] or "unknown"): The names of args that the function mutates.
-            This MUST be accurate, otherwise, the behavior is undefined. If "unknown",
-            it pessimistically assumes that all inputs to the operator are being mutated.
+            This MUST be accurate, otherwise, the behavior is undefined. When the schema
+            is inferred, "unknown" assumes that all Tensor inputs are mutated. With an
+            explicit schema, pass the names of the mutated arguments.
         device_types (str | None | Sequence[str]): The device type(s) the function
             is valid for. If no device type is provided, then the function
             is used as the default implementation for all device types.
@@ -244,10 +247,18 @@ def custom_op(
                 tags=normalized_tags,
             )
         else:
+            if isinstance(mutates_args, str) and mutates_args == "unknown":
+                raise ValueError(
+                    '`mutates_args="unknown"` cannot be used with an explicit schema. '
+                    "Pass the names of the mutated arguments in `mutates_args` instead."
+                )
             schema_str = _resolve_opaque_type_names_in_schema(schema)
 
         namespace, opname = name.split("::")
-        result = CustomOpDef(namespace, opname, schema_str, fn, normalized_tags)
+        opdef_cls = CustomOpDef
+        if _ops._has_script_object_arg(_C.parse_schema(opname + schema_str)):
+            opdef_cls = _TorchBindCustomOpDef
+        result = opdef_cls(namespace, opname, schema_str, fn, normalized_tags)
         if schema is not None:
             # Check that schema's alias annotations match those of `mutates_args`.
             expected = set()
@@ -275,6 +286,15 @@ def custom_op(
     return inner(fn)
 
 
+_CUSTOM_OP_DEF_SIGNATURE = inspect.Signature(
+    [
+        inspect.Parameter("args", inspect.Parameter.VAR_POSITIONAL),
+        inspect.Parameter("kwargs", inspect.Parameter.VAR_KEYWORD),
+    ]
+)
+_CUSTOM_OP_DEF_CALL = property(operator.attrgetter("_opoverload._op"))
+
+
 class CustomOpDef:
     """CustomOpDef is a wrapper around a function that turns it into a custom op.
 
@@ -300,8 +320,20 @@ class CustomOpDef:
         self._tags = _normalize_tags(tags)
 
         self._init_fn = fn
+        # Without PyObject dispatch, _opoverload._op is a pybind11 builtin with
+        # no __text_signature__, so inspect.signature(op) raises ValueError.
+        # Keep this on the instance so inspect.signature(CustomOpDef) still
+        # reflects __init__.
+        self.__signature__ = _CUSTOM_OP_DEF_SIGNATURE
+        # Runs instead of a kernel disabled with set_kernel_enabled. The lambda
+        # keeps _disable_dynamo from unwrapping fn or setting attributes on it.
+        self._init_fn_without_dynamo: Callable[..., object] = torch._disable_dynamo(
+            lambda *args, **kwargs: fn(*args, **kwargs)
+        )
 
         self._backend_fns: dict[str | None, Callable] = {}
+        # Keeps a stub from replacing itself after register_kernel replaced it.
+        self._backend_fns_lock = threading.Lock()
         # The utils.caller_module() of each register_kernel call, by dispatch key,
         # as the dispatcher records only this file.
         self._backend_fn_callers: dict[str, str] = {}
@@ -401,40 +433,59 @@ class CustomOpDef:
     def _make_backend_fn(
         self, device_type: str | None, fn: Callable[..., object]
     ) -> Callable[..., object]:
-        """Wraps fn to choose between the default implementation or the
-        device-specific one, depending on whether device_type's kernel is
-        disabled."""
+        """Makes a stand-in for fn in _backend_fns. Its first call replaces it
+        with fn wrapped to disable Dynamo. Building that wrapper needs
+        torch._dynamo, which can't be imported while torch is being imported,
+        and some custom ops are defined then.
+        """
 
-        @torch._disable_dynamo
-        def wrapped_fn(*args, **kwargs):
-            if device_type in self._disabled_kernel:
-                return self._init_fn(*args, **kwargs)
-            else:
-                return fn(*args, **kwargs)
+        def stub(*args: object, **kwargs: object) -> object:
+            from torch._dynamo.eval_frame import _disabled_wrapper
 
-        return wrapped_fn
+            wrapper = _disabled_wrapper(fn, wrapping=False, explicit_signature=True)
+            with self._backend_fns_lock:
+                if self._backend_fns.get(device_type) is stub:
+                    self._backend_fns[device_type] = wrapper
+            return wrapper(*args, **kwargs)
+
+        return stub
 
     def _make_backend_impl(self, device_type: str | None) -> Callable[..., object]:
         """Makes the dispatcher kernel for device_type, which runs the function
         registered for it and checks the result against the schema."""
 
-        def backend_impl(*args, **kwargs):
-            result = self._backend_fns[device_type](*args, **kwargs)
-
-            def get_module():
+        def get_module():
+            if device_type in self._disabled_kernel:
+                fn = self._init_fn
+            else:
                 fn = self._backend_fns[device_type]
-                return inspect.getmodule(fn)
+            fn = getattr(fn, "_torchdynamo_orig_callable", fn)
+            return inspect.getmodule(fn) or getattr(fn, "__qualname__", fn)
 
-            schema = self._opoverload._schema
-            if self._is_inplace:
+        is_inplace = self._is_inplace
+        is_out = self._is_out
+        out_kwarg_names = self._out_kwarg_names
+        schema = self._opoverload._schema
+        check_aliasing = not (is_inplace or is_out or schema._is_view_op())
+        any_output_is_alias = _C._any_output_is_alias_to_input_or_output
+
+        def backend_impl(*args, **kwargs):
+            if device_type in self._disabled_kernel:
+                result = self._init_fn_without_dynamo(*args, **kwargs)
+            else:
+                result = self._backend_fns[device_type](*args, **kwargs)
+
+            if check_aliasing:
+                if any_output_is_alias(args, kwargs, result):
+                    raise utils._aliasing_constraint_error(self._name, get_module)
+            elif is_inplace:
                 if result is not args[0]:
                     raise RuntimeError(
                         f"{self._name} (with implementation in {get_module()}): "
                         "An operator tagged with torch.Tag.inplace must "
                         "return its first argument."
                     )
-            elif self._is_out:
-                out_kwarg_names = self._out_kwarg_names
+            elif is_out:
                 if len(out_kwarg_names) == 1:
                     returns_out_args = result is kwargs[out_kwarg_names[0]]
                 else:
@@ -452,14 +503,6 @@ class CustomOpDef:
                         "An operator tagged with torch.Tag.out must "
                         "return its mutable keyword-only arguments."
                     )
-            elif not schema._is_view_op():
-                utils._c_check_aliasing_constraint(
-                    self._name,
-                    args,
-                    kwargs,
-                    result,
-                    get_module,
-                )
             return result
 
         return backend_impl
@@ -518,7 +561,9 @@ class CustomOpDef:
                     backend_impl = self._make_backend_impl(device_type)
                     self._lib.impl(self._name, backend_impl, key)
 
-                self._backend_fns[device_type] = self._make_backend_fn(device_type, fn)
+                backend_fn = self._make_backend_fn(device_type, fn)
+                with self._backend_fns_lock:
+                    self._backend_fns[device_type] = backend_fn
                 self._backend_fn_callers[key] = utils.caller_module()
             return fn
 
@@ -816,29 +861,39 @@ class CustomOpDef:
 
     def _register_autograd_dispatcher_impl(self) -> None:
         autograd_impl = autograd.make_autograd_impl(self._opoverload, self)
-        self._lib.impl(self._name, autograd_impl, "Autograd", with_keyset=True)
+        # When no input needs grad, autograd_impl only redispatches below
+        # Autograd (redispatch_no_grad), which the dispatcher can do itself.
+        # See Note [Skipping custom_op's Autograd kernel].
+        self._lib._impl_with_options(
+            self._name,
+            autograd_impl,
+            "Autograd",
+            with_keyset=True,
+            skip_if_no_grad=True,
+        )
 
     def _register_adinplaceorview_dispatcher_impl(self) -> None:
         schema = self._opoverload._schema
         if not (schema._is_view_op() or schema.is_mutable):
             return
 
+        if not schema._is_view_op():
+            # Bumps the version of each mutated argument, then redispatches
+            # past ADInplaceOrView, in C++.
+            self._lib.m.register_mutation_version_bump(self._name)  # type: ignore[union-attr]
+            return
+
         self._lib.m.register_ad_inplace_or_view_fallback(self._name)  # type: ignore[union-attr]
 
         if schema.is_mutable:
-            self._register_mutation_version_bump(schema)
+            self._register_view_mutation_version_bump(schema)
 
-    def _register_mutation_version_bump(self, schema: _C.FunctionSchema) -> None:
+    def _register_view_mutation_version_bump(self, schema: _C.FunctionSchema) -> None:
+        # For a mutable view op; see _register_adinplaceorview_dispatcher_impl.
         mutated_idxs, mutated_keys = utils.mutated_args_kwargs(schema)
-
-        is_view = schema._is_view_op()
-        if is_view:
-            original_kernel = torch._C._dispatch_get_computed_kernel_for_dispatch_key(
-                f"{self._lib.ns}::{self._name}", "ADInplaceOrView"
-            )
-        else:
-            op = self._opoverload
-            after_ADInplaceOrView_keyset = _C._after_ADInplaceOrView_keyset
+        original_kernel = torch._C._dispatch_get_computed_kernel_for_dispatch_key(
+            f"{self._lib.ns}::{self._name}", "ADInplaceOrView"
+        )
 
         def adinplaceorview_impl(keyset, *args, **kwargs):
             # The dispatcher normalizes non-keyword-only arguments into args.
@@ -849,12 +904,8 @@ class CustomOpDef:
             for key in mutated_keys:
                 if key in kwargs:
                     increment_version(kwargs[key])
-            if is_view:
-                # View ops need the C++ fallback for aliasing tracking
-                return original_kernel.call_boxed(keyset, *args, **kwargs)
-            # Non-view mutable ops: increment_version is sufficient,
-            # redispatch directly past ADInplaceOrView to the backend.
-            return op.redispatch(keyset & after_ADInplaceOrView_keyset, *args, **kwargs)
+            # View ops need the C++ fallback for aliasing tracking
+            return original_kernel.call_boxed(keyset, *args, **kwargs)
 
         with warnings.catch_warnings():
             warnings.filterwarnings(
@@ -874,8 +925,24 @@ class CustomOpDef:
         Switch on the device argument to select the correct backend to dispatch to.
         """
 
+        device_arg = self._opoverload._schema.arguments[device_arg_index]
+        device_arg_name = device_arg.name
+        default_value = device_arg.default_value
+        default_device_type = default_value.type if default_value is not None else None
+
         def backend_select(keyset, *args, **kwargs):
-            device = args[device_arg_index].type
+            if device_arg_index < len(args):
+                device = args[device_arg_index].type
+            elif device_arg_name in kwargs:
+                device = kwargs[device_arg_name].type
+            elif default_device_type is not None:
+                # The dispatcher drops trailing arguments equal to their
+                # default, so an omitted or default device is not passed.
+                device = default_device_type
+            else:
+                raise RuntimeError(
+                    f"{self._name} requires a `{device_arg_name}` argument."
+                )
             if device not in self._backend_fns:
                 raise RuntimeError(
                     f"{self._name} does not have a kernel registered for {device}. "
@@ -890,8 +957,18 @@ class CustomOpDef:
 
         self._lib.impl(self._name, backend_select, "BackendSelect", with_keyset=True)
 
-    def __call__(self, *args, **kwargs):
-        return self._opoverload(*args, **kwargs)
+    if TYPE_CHECKING:
+
+        def __call__(self, *args: Any, **kwargs: Any) -> Any: ...
+
+    else:
+        # Python looks up __call__ on the type. With a C getter, calling a
+        # CustomOpDef calls the OpOverload's _op (the PyObject dispatch fast
+        # path) with the caller's arguments, without a Python frame.
+        # OpOverload.__call__ only calls _op; TorchBindOpOverload's doesn't (see
+        # _TorchBindCustomOpDef). Dynamo traces the call as a call to the
+        # OpOverload (see UserDefinedObjectVariable.call_function).
+        __call__ = _CUSTOM_OP_DEF_CALL
 
     def register_vmap(
         self,
@@ -1063,6 +1140,14 @@ class CustomOpDef:
             self._lib.impl(self._name, kernel, autocast_key, with_keyset=True)
 
         return kernel
+
+
+class _TorchBindCustomOpDef(CustomOpDef):
+    # An op with a torchbind object argument has a TorchBindOpOverload, whose
+    # __call__ dispatches FakeScriptObject arguments in Python; the C++
+    # Dispatcher can't take them.
+    def __call__(self, *args: Any, **kwargs: Any) -> Any:
+        return self._opoverload(*args, **kwargs)
 
 
 # TODO: Merge this function with torch.amp.autocast_mode._cast, and refactor it

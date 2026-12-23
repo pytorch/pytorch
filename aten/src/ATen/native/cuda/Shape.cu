@@ -16,6 +16,7 @@
 #include <array>
 #include <limits>
 #include <optional>
+#include <string_view>
 
 #ifndef AT_PER_OPERATOR_HEADERS
 #include <ATen/Functions.h>
@@ -34,6 +35,9 @@ constexpr int CAT_ARRAY_BATCH_SIZE = 128;
 constexpr int CAT_ARRAY_MAX_INPUT_DIMS = 4;
 constexpr int ALIGNED_VEC_LOAD_BYTES_16 = 16;
 constexpr int ALIGNED_VEC_LOAD_BYTES_8 = 8;
+#ifdef USE_ROCM
+constexpr int CAT_CONTIG_UNROLL = 4;
+#endif
 
 namespace {
 
@@ -41,6 +45,18 @@ inline bool is_aligned_vec4(const void* ptr) {
   auto iptr = reinterpret_cast<uintptr_t>(ptr);
   return !(iptr % alignof(int4));
 }
+
+#ifdef USE_ROCM
+inline bool useCatContigUnroll() {
+  // Unrolling slows down large int8 and bf16 copies on gfx90a by up to 1.6x,
+  // and slows down some copies on RDNA by up to 1.45x (measured on gfx1100 and gfx1201).
+  // Match gfx120 rather than gfx12 so gfx1250 keeps the unroll.
+  const std::string_view arch(
+      at::cuda::getCurrentDeviceProperties()->gcnArchName);
+  return !arch.starts_with("gfx90a") && !arch.starts_with("gfx10") &&
+      !arch.starts_with("gfx11") && !arch.starts_with("gfx120");
+}
+#endif
 
 inline bool getCatGrid(ptrdiff_t nTensors, dim3& grid) {
   const int numSM = at::cuda::getCurrentDeviceProperties()->multiProcessorCount;
@@ -81,9 +97,18 @@ inline std::tuple<dim3, dim3> getCatGridRocm(unsigned int max_elements_per_tenso
 template<typename T, int aligned_vec_load_bytes>
 inline std::tuple<dim3, dim3> getCatGridContig(unsigned int max_elements_per_tensor,
   ptrdiff_t nTensors) {
+#ifdef USE_ROCM
+  // More than 512 threads per CU congests the CU-to-L2 crossbar when the
+  // output row pitch is a power of two (gfx90a), and is no faster on gfx942/gfx950.
+  // gfx1250 needs about 2048 threads per CU to reach full memory bandwidth.
+  constexpr unsigned int threads_per_block = 256;
+  const unsigned int max_tb_per_sm =
+      at::cuda::detail::is_gfx1250(c10::cuda::current_device()) ? 8 : 2;
+#else
   constexpr unsigned int threads_per_block = 128;
-  constexpr unsigned int min_aligned_vec_per_thread = 1;
   constexpr unsigned int max_tb_per_sm = 32;
+#endif
+  constexpr unsigned int min_aligned_vec_per_thread = 1;
 
   unsigned int elements_per_thread = aligned_vec_load_bytes / sizeof(T) *
     min_aligned_vec_per_thread;
@@ -203,7 +228,7 @@ __global__ void CatArrayBatchedCopy(
     }
 }
 
-template <typename T, typename IndexType, int Dims, int batch_size, int stride_size>
+template <typename T, typename IndexType, int Dims, int batch_size, int stride_size, int unroll = 1>
 __global__ void CatArrayBatchedCopy_contig(
     T* output,
     CatArrInputTensorMetadata<T, IndexType, batch_size, stride_size> inputs,
@@ -223,6 +248,25 @@ __global__ void CatArrayBatchedCopy_contig(
 
     IndexType stride = gridDim.x * blockDim.x;
 
+    // Issue all loads of a group before its stores so each thread keeps
+    // several memory requests in flight.
+    if constexpr (unroll > 1) {
+      while (tid + (unroll - 1) * stride < nElements) {
+        T vals[unroll];
+        #pragma unroll
+        for (int u = 0; u < unroll; ++u) {
+          vals[u] = data[tid + u * stride];
+        }
+        #pragma unroll
+        for (int u = 0; u < unroll; ++u) {
+          IndexType elementOffset = CatArrIndexToOffset<IndexType, Dims>::compute(
+                        os.tensorSize, os.tensorStride, dimSize, concatDim, tid + u * stride);
+          output[dataOffset + elementOffset] = vals[u];
+        }
+        tid += unroll * stride;
+      }
+    }
+
     while( tid < nElements){
       IndexType elementOffset = CatArrIndexToOffset<IndexType, Dims>::compute(
                     os.tensorSize, os.tensorStride, dimSize, concatDim, tid);
@@ -239,9 +283,6 @@ __global__ void CatArrayBatchedCopy_vectorized(
     TensorSizeStride<IndexType, CAT_ARRAY_MAX_INPUT_DIMS> os,
     const int concatDim,
     IndexType trailingSize) {
-// On ROCm only gfx1250 launches this kernel (vectorizedCatAllowed in
-// parallel_cat), so other ROCm targets compile a stub.
-#if !defined(USE_ROCM) || defined(__gfx1250__) || defined(__gfx1250_strict__) || defined(__SPIRV__)
     IndexType tid = blockIdx.x * blockDim.x + threadIdx.x;
     IndexType nElements = inputs.nElements[blockIdx.y] / elems_per_vec;
 
@@ -261,9 +302,6 @@ __global__ void CatArrayBatchedCopy_vectorized(
       at::native::memory::st_vec<alignment>(output + dataOffset + elementOffset, vec);
       tid += stride;
     }
-#else
-  CUDA_KERNEL_ASSERT_MSG(false, "Fatal! CatArrayBatchedCopy_vectorized is gfx1250-only on ROCm");
-#endif
 }
 
 
@@ -673,16 +711,12 @@ void parallel_cat(const Tensor &out, const MaterializedITensorListRef& inputs, i
   constexpr bool isContig = stride_size == 1;
   constexpr int alignment = 16;
 #ifdef USE_ROCM
-  // CatArrayBatchedCopy_contig is faster on most ROCm GPUs (#118685), but on
-  // gfx1250 (wave32) its narrow scalar accesses are limited by the memory
-  // instruction rate, so gfx1250 takes the same 16-byte vectorized path as CUDA.
-  // Also gates CatArrayBatchedCopy_unaligned_vectorized, so it must not pass a
+  // Gates CatArrayBatchedCopy_unaligned_vectorized, so it must not pass a
   // device outside that kernel's device gate (__gfx1250__, __gfx1250_strict__
   // or __SPIRV__), whose stub asserts.
-  const bool vectorizedCatAllowed = at::cuda::detail::is_gfx1250(out.device().index());
+  const bool unalignedVectorizedCatAllowed = at::cuda::detail::is_gfx1250(out.device().index());
 #else
   bool isAligned = true;
-  constexpr bool vectorizedCatAllowed = true;
 #endif
 
   // Next, let's initialize the size, stride arrays for the output Tensor.
@@ -724,7 +758,7 @@ void parallel_cat(const Tensor &out, const MaterializedITensorListRef& inputs, i
   // for catting in 0th dimension it doesn't matter
   // CatArrayBatchedCopy_vectorized also needs every input 16-byte aligned with
   // a slice that is a multiple of 16 bytes; both are checked per input below.
-  bool isInOutAligned = vectorizedCatAllowed && isContig && at::native::memory::get_alignment(data) >= alignment &&
+  bool isInOutAligned = isContig && at::native::memory::get_alignment(data) >= alignment &&
                         memory_format == c10::MemoryFormat::Contiguous && (dimension == 0 ||
                         outputParam.tensorStride[dimension - 1] * sizeof(scalar_t) % alignment == 0);
   unsigned int max_elements_per_tensor = 0;
@@ -791,13 +825,13 @@ void parallel_cat(const Tensor &out, const MaterializedITensorListRef& inputs, i
       continue;
 
 #ifdef USE_ROCM
-    // On gfx1250 (vectorizedCatAllowed), contiguous cats of 1-, 2- or 4-byte
+    // On gfx1250 (unalignedVectorizedCatAllowed), contiguous cats of 1-, 2- or 4-byte
     // elements that miss the 16-byte vectorized gate above take the
     // alignment-tolerant 16-byte kernel instead of CatArrayBatchedCopy_contig if
     // their rows are long enough. With 8-byte elements it is slower than
     // CatArrayBatchedCopy_contig at every row length.
     if constexpr (isContig && sizeof(scalar_t) <= 4) {
-      if (vectorizedCatAllowed && !isInOutAligned &&
+      if (unalignedVectorizedCatAllowed && !isInOutAligned &&
           can_use_unaligned_vectorized_cat(catMetaData, out, dimension, batchCounter, memory_format)) {
         launch_unaligned_vectorized_cat_kernel(
             reinterpret_cast<char*>(data), catMetaData, out, dimension, batchCounter, max_elements_per_tensor,
@@ -813,7 +847,7 @@ void parallel_cat(const Tensor &out, const MaterializedITensorListRef& inputs, i
     // CatArrayBatchedCopy below copies the other inputs and skips these, whose
     // nElements become 0.
     if constexpr (!isContig && sizeof(scalar_t) <= 4) {
-      if (vectorizedCatAllowed) {
+      if (unalignedVectorizedCatAllowed) {
         std::array<int64_t, batch_size> rowStrides{};
         unsigned int rowMaxElements = 0;
         int64_t rowElements = 0;
@@ -933,7 +967,7 @@ void parallel_cat(const Tensor &out, const MaterializedITensorListRef& inputs, i
       }
     }
     // Template Declarations for dim = 1, 2, 3, 4
-    // #ifdef can't nest in a macro body, so ROCm (vectorized on gfx1250, else
+    // #ifdef can't nest in a macro body, so ROCm (vectorized, else
     // contig or generic) and CUDA (the full aligned/vectorized chain) get
     // separate definitions.
 #ifdef USE_ROCM
@@ -944,6 +978,10 @@ void parallel_cat(const Tensor &out, const MaterializedITensorListRef& inputs, i
         CatArrayBatchedCopy_vectorized<scalar_t, unsigned int, DIMS, batch_size, stride_size, alignment, elems_per_vec><<<\
         catGrid, applyBlock, 0, stream.stream()>>>(\
           reinterpret_cast<char*>(data), catMetaData, kernelOutputParam, cat_dim, trailingSize);\
+      } else if (useCatContigUnroll()) {\
+        CatArrayBatchedCopy_contig<scalar_t, unsigned int, DIMS, batch_size, stride_size, CAT_CONTIG_UNROLL><<<\
+            catGrid, applyBlock, 0, stream.stream()>>>(\
+                data, catMetaData, outputParam, cat_dim, outputParam.tensorStride[cat_dim]);\
       } else {\
         CatArrayBatchedCopy_contig<scalar_t, unsigned int, DIMS, batch_size, stride_size><<<\
             catGrid, applyBlock, 0, stream.stream()>>>(\
