@@ -160,7 +160,7 @@ def load_tensor_parallel_model(model_name, dtype, tp_size):
     num_kv_heads = getattr(text_config, "num_key_value_heads", None) or num_heads
     if num_heads % tp_size or num_kv_heads % tp_size:
         raise ValueError(
-            f"tp_size={tp_size} must divide {model_name}'s {num_heads} attention "
+            f"--tp-size={tp_size} must divide {model_name}'s {num_heads} attention "
             f"heads and {num_kv_heads} KV heads"
         )
     with torch.device("meta"):
@@ -393,3 +393,12 @@ INFERENCE_PHASES = {
         steps_input="decode_ids",
     ),
 }
+
+
+TP_MODELS = frozenset(
+    {
+        "meta-llama/Llama-3.2-1B",
+        "Qwen/Qwen3-0.6B",
+        "Qwen/Qwen3.5-0.8B",
+    }
+)
