@@ -2633,6 +2633,7 @@ class PythonWrapperCodegen(CodeGen):
         self._pending_input_asserts: dict[
             str, tuple[Sequence[Expr], Sequence[Expr]]
         ] = {}
+        self._recorded_input_streams: OrderedSet[tuple[str, int]] = OrderedSet()
         self._pending_alignment_copies: OrderedSet[str] = OrderedSet()
         # Inputs read on more than one stream get a copy_if_misaligned per
         # consuming stream (each cloning a preserved copy of the original), so
@@ -3434,6 +3435,19 @@ class PythonWrapperCodegen(CodeGen):
             self.imports.writeline(
                 "from torch._C._dynamo.guards import copy_if_misaligned"
             )
+
+    def codegen_record_input_stream(self, name: str, stream: int) -> None:
+        # CUDA Graph Trees copies inputs into the capture stream's pool. Prevent
+        # reuse after the wrapper drops its last reference while a side stream
+        # still reads the input, including through copy_if_misaligned.
+        if (name, stream) in self._recorded_input_streams:
+            return
+        self._recorded_input_streams.add((name, stream))
+        src = f"{name}_orig" if name in self._alignment_orig_saved else name
+        self.writeline(
+            "if torch.cuda.is_current_stream_capturing(): "
+            f"{src}.record_stream({get_stream_name(stream)})"
+        )
 
     def codegen_deferred_alignment_copies(
         self, input_names: Iterable[str], stream: int = 0

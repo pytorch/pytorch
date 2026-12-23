@@ -14025,6 +14025,18 @@ class Scheduler:
                         if fqn:
                             V.graph.fx_extern_fqns.add(fqn)
 
+        capture_inputs = {}
+        if (
+            self._has_multi_stream_nodes()
+            and config.triton.cudagraphs
+            and not (V.graph.cpp_wrapper or V.graph.fx_wrapper)
+        ):
+            capture_inputs = {
+                name: buf.get_device()
+                for name, buf in V.graph.wrapper_code.get_graph_inputs().items()
+                if isinstance(buf, ir.IRNode)
+            }
+
         for node in nodes:
             stream_key = (node.get_device(), self.get_node_stream(node))
             self.previous_nodes = previous_nodes_by_stream.get(stream_key)
@@ -14108,6 +14120,20 @@ class Scheduler:
             # current_device is set), since stream variables are declared there.
             if self._has_multi_stream_nodes() and self.current_device is not None:
                 self.generate_stream_ctx_switching(node)
+
+            if (
+                capture_inputs
+                and self.current_stream_idx
+                and device is not None
+                and device.type == "cuda"
+                and not isinstance(node, NopKernelSchedulerNode)
+            ):
+                for name in _real_dep_names(node.read_writes.reads):
+                    name = self.mutation_real_name.get(name, name)
+                    if capture_inputs.get(name) == device:
+                        V.graph.wrapper_code.codegen_record_input_stream(
+                            name, self.current_stream_idx
+                        )
 
             # Emit deferred alignment copies for inputs first used by this
             # node, on this node's stream.  This runs *after* mempool and
