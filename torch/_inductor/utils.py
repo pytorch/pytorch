@@ -2635,7 +2635,7 @@ def can_use_tma(
         if layout is None:
             return True
         sizes = layout.size
-        strides = layout.stride
+        strides = layout.stride_hint()
         dtype = layout.dtype
 
         # Verify the output is 16-byte aligned
@@ -2646,7 +2646,7 @@ def can_use_tma(
 
     def _is_tma_compatible_matrix(m: IRNode) -> bool:
         sizes = m.get_size()
-        strides = m.get_stride()
+        strides = m.get_stride_hint()
         dtype = m.get_dtype()
 
         # Base pointer 16-byte aligned
@@ -3129,9 +3129,16 @@ def _tma_descriptor_max_offset_fits_in_int32(
     # Unlike _descriptor_shape_fits_in_int32, catches overflow in the
     # descriptor's max addressable offset even when every per-dim size
     # fits.
+    from .ir import fixed_layout_snapshot, FlexibleLayout
+
     int32_max = torch.iinfo(torch.int32).max
+    # padding is applied when a flexible layout is frozen, so check padded strides
+    if isinstance(mat.maybe_get_layout(), FlexibleLayout):
+        strides = fixed_layout_snapshot(mat).stride
+    else:
+        strides = mat.get_stride_hint()
     max_offset = sum(
-        (size - 1) * stride for size, stride in zip(mat.get_size(), mat.get_stride())
+        (size - 1) * stride for size, stride in zip(mat.get_size(), strides)
     )
     if isinstance(max_offset, (int, sympy.Integer)):
         return max_offset <= int32_max

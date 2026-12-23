@@ -4024,6 +4024,8 @@ class TritonTemplateCaller(ir.TritonTemplateCallerBase):
         )
         self.hint_override = hint_override
         self.output_tile = output_tile
+        # the rendered code bakes in strides and orientation from these layouts
+        self.snapshot_input_layouts()
 
         self.n_regs = None
 
@@ -4062,6 +4064,7 @@ class TritonTemplateCaller(ir.TritonTemplateCallerBase):
         )
 
     def output_node(self):
+        self.freeze_inputs_to_snapshot()
         buffer = ir.TritonTemplateBuffer(
             layout=self.layout,
             inputs=self.input_nodes,
@@ -7226,7 +7229,7 @@ class SymbolicGridFn:
 def _autotune_metadata(input_nodes):
     """Helper function to extract autotune metadata from input nodes."""
     return {
-        "autotune_strides": ", ".join([str(n.get_stride()) for n in input_nodes]),
+        "autotune_strides": ", ".join([str(n.get_stride_hint()) for n in input_nodes]),
         "autotune_dtypes": ", ".join([str(n.get_dtype()) for n in input_nodes]),
         "autotune_shape": ", ".join(
             ["x".join(map(str, n.get_size())) for n in input_nodes]
@@ -7236,7 +7239,7 @@ def _autotune_metadata(input_nodes):
         # argument, and extracting those out there directly
         "autotune_strides_hinted": ", ".join(
             [
-                str(V.graph.sizevars.optimization_hints(n.get_stride()))
+                str(V.graph.sizevars.optimization_hints(n.get_stride_hint()))
                 for n in input_nodes
             ]
         ),
