@@ -17,6 +17,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <future>
 #include <map>
 #include <optional>
 #include <variant>
@@ -305,6 +306,13 @@ struct MockCuptiActivityBuffer {
 class CallbackCuptiActivityApi : public CuptiActivityApi {
  public:
   using CuptiActivityApi::canRejectBuffer_;
+  using State = CuptiActivityApi::LifecycleState;
+
+  // Puts a fresh object in TeardownPending without any CUPTI call.
+  void armTeardownForTest() {
+    ASSERT_TRUE(tryTransition(lifecycleState(), State::InUse));
+    ASSERT_TRUE(tryTransition(State::InUse, State::TeardownPending));
+  }
 
   std::pair<uint8_t*, size_t> requestBuffer(
       uint8_t* buffer = nullptr,
@@ -451,6 +459,108 @@ TEST(CuptiActivityApiTest, ClearsCompletedBuffers) {
   EXPECT_EQ(cupti.activityBuffers(), nullptr);
 }
 
+// The start of the next trace takes back a teardown that no CUDA API exit has
+// claimed yet, so that exit can no longer finalize CUPTI inside the trace.
+TEST(CuptiActivityApiTest, AcquireCancelsPendingTeardown) {
+  CallbackCuptiActivityApi cupti;
+  cupti.armTeardownForTest();
+  EXPECT_TRUE(cupti.acquire(Config().cuptiAcquireWait()));
+
+  EXPECT_EQ(cupti.lifecycleState(), CallbackCuptiActivityApi::State::InUse);
+  EXPECT_FALSE(cupti.tryBeginFinalize());
+}
+
+// toggleCollectionDynamic() reaches enableCuptiActivities() with no profiler
+// lock. It must not cancel a teardown or claim CUPTI for a trace that ended.
+TEST(CuptiActivityApiTest, EnableDoesNotCancelPendingTeardown) {
+  CallbackCuptiActivityApi cupti;
+  cupti.enableCuptiActivities({});
+
+  EXPECT_EQ(cupti.lifecycleState(), CallbackCuptiActivityApi::State::Idle);
+
+  cupti.armTeardownForTest();
+  cupti.enableCuptiActivities({});
+
+  EXPECT_EQ(
+      cupti.lifecycleState(), CallbackCuptiActivityApi::State::TeardownPending);
+  EXPECT_TRUE(cupti.tryBeginFinalize());
+
+  cupti.finishFinalize();
+}
+
+// Several threads can exit a CUDA API while a teardown is armed. Only the
+// first may finalize.
+TEST(CuptiActivityApiTest, FinalizeIsClaimedOnce) {
+  CallbackCuptiActivityApi cupti;
+  cupti.armTeardownForTest();
+
+  EXPECT_TRUE(cupti.tryBeginFinalize());
+  EXPECT_FALSE(cupti.tryBeginFinalize());
+
+  cupti.finishFinalize();
+
+  EXPECT_FALSE(cupti.tryBeginFinalize());
+}
+
+// A new trace that finds cuptiFinalize running in another thread's callback
+// waits for it, and wakes up when it is done.
+TEST(CuptiActivityApiTest, AcquireWaitsForRunningFinalize) {
+  // Long enough that giving up cannot stand in for a wakeup.
+  constexpr std::chrono::seconds kWaitLimit{60};
+  CallbackCuptiActivityApi cupti;
+  cupti.armTeardownForTest();
+
+  ASSERT_TRUE(cupti.tryBeginFinalize());
+
+  auto acquirer =
+      std::async(std::launch::async, [&] { return cupti.acquire(kWaitLimit); });
+
+  ASSERT_TRUE(
+      cupti.waitForStateWaitCountForTesting(1, std::chrono::seconds(10)));
+
+  // The acquirer now sleeps on a state that only this thread changes.
+  EXPECT_EQ(
+      acquirer.wait_for(std::chrono::seconds(0)), std::future_status::timeout);
+  EXPECT_EQ(
+      cupti.lifecycleState(), CallbackCuptiActivityApi::State::Finalizing);
+
+  cupti.finishFinalize();
+
+  // The limit only stops a hang: a woken acquirer returns at once.
+  ASSERT_EQ(
+      acquirer.wait_for(std::chrono::seconds(10)), std::future_status::ready)
+      << "acquire() did not wake up";
+  EXPECT_TRUE(acquirer.get());
+  EXPECT_EQ(cupti.lifecycleState(), CallbackCuptiActivityApi::State::InUse);
+}
+
+// A cuptiFinalize that does not finish must not hang the application: the
+// start of the next trace gives up, leaves the state alone, and a later trace
+// can still get CUPTI.
+TEST(CuptiActivityApiTest, AcquireGivesUpWhenFinalizeDoesNotFinish) {
+  CallbackCuptiActivityApi cupti;
+  cupti.armTeardownForTest();
+  ASSERT_TRUE(cupti.tryBeginFinalize());
+
+  auto acquirer = std::async(std::launch::async, [&] {
+    return cupti.acquire(std::chrono::milliseconds(0));
+  });
+  ASSERT_EQ(
+      acquirer.wait_for(std::chrono::seconds(10)), std::future_status::ready)
+      << "acquire() did not give up";
+  EXPECT_FALSE(acquirer.get());
+  EXPECT_EQ(
+      cupti.lifecycleState(), CallbackCuptiActivityApi::State::Finalizing);
+  // A trace that did not acquire must not release either.
+  cupti.release();
+  EXPECT_EQ(
+      cupti.lifecycleState(), CallbackCuptiActivityApi::State::Finalizing);
+
+  cupti.finishFinalize();
+  EXPECT_TRUE(cupti.acquire(Config().cuptiAcquireWait()));
+  EXPECT_EQ(cupti.lifecycleState(), CallbackCuptiActivityApi::State::InUse);
+}
+
 // Common setup / teardown and helper functions
 class CuptiActivityProfilerTest : public ::testing::Test {
  protected:
@@ -460,8 +570,8 @@ class CuptiActivityProfilerTest : public ::testing::Test {
   };
 
   void SetUp() override {
-    profiler_ =
-        std::make_unique<EventProfiler>(cuptiActivities_, /*cpu only*/ false);
+    profiler_ = std::make_unique<EventProfiler>(
+        cuptiActivities_, /*hasDeviceToTrace=*/true);
     cfg_ = std::make_unique<Config>();
     cfg_->validate(std::chrono::system_clock::now());
     loggerFactory.addProtocol("file", [](const std::string& url) {
@@ -504,7 +614,7 @@ TEST_F(CuptiActivityProfilerTest, SyncTrace) {
   SET_LOG_VERBOSITY_LEVEL(2, log_modules);
 
   // Start and stop profiling
-  CuptiActivityProfiler profiler(cuptiActivities_, /*cpu only*/ false);
+  CuptiActivityProfiler profiler(cuptiActivities_, /*hasDeviceToTrace=*/true);
   int64_t start_time_ns =
       libkineto::timeSinceEpoch(std::chrono::system_clock::now());
   int64_t duration_ns = 300;
@@ -717,7 +827,7 @@ TEST_F(CuptiActivityProfilerTest, SyncEventCorrIdOutOfOrder) {
   std::vector<std::string> log_modules({"CuptiActivityProfiler.cpp"});
   SET_LOG_VERBOSITY_LEVEL(2, log_modules);
 
-  EventProfiler profiler(cuptiActivities_, /*cpu only*/ false);
+  EventProfiler profiler(cuptiActivities_, /*hasDeviceToTrace=*/true);
   int64_t start_time_ns =
       libkineto::timeSinceEpoch(std::chrono::system_clock::now());
   int64_t duration_ns = 300;
@@ -852,7 +962,7 @@ TEST_F(CuptiActivityProfilerTest, GpuNCCLCollectiveTest) {
   SET_LOG_VERBOSITY_LEVEL(2, log_modules);
 
   // Start and stop profiling
-  CuptiActivityProfiler profiler(cuptiActivities_, /*cpu only*/ false);
+  CuptiActivityProfiler profiler(cuptiActivities_, /*hasDeviceToTrace=*/true);
   int64_t start_time_ns =
       libkineto::timeSinceEpoch(std::chrono::system_clock::now());
   int64_t duration_ns = 300;
@@ -995,11 +1105,15 @@ TEST_F(CuptiActivityProfilerTest, GpuNCCLCollectiveTest) {
   // Convert the JSON object to a string and check
   // if the substring exists
   std::string jsonString = jsonData.dump();
-  EXPECT_EQ(3, countSubstrings(jsonString, "65664"));
+  // Match numeric values together with their key: the bare digits can also
+  // appear inside the relative timestamps.
+  auto field = [](const char* key, const char* value) {
+    return fmt::format("\"{}\":{}", key, value);
+  };
   EXPECT_EQ(3, countSubstrings(jsonString, kInMsgNelems));
-  EXPECT_EQ(3, countSubstrings(jsonString, "65664"));
+  EXPECT_EQ(3, countSubstrings(jsonString, field(kInMsgNelems, "65664")));
   EXPECT_EQ(3, countSubstrings(jsonString, kOutMsgNelems));
-  EXPECT_EQ(3, countSubstrings(jsonString, "131328"));
+  EXPECT_EQ(3, countSubstrings(jsonString, field(kOutMsgNelems, "131328")));
   EXPECT_EQ(3, countSubstrings(jsonString, kInSplit));
   EXPECT_EQ(3, countSubstrings(jsonString, expectedInSplitStr));
   EXPECT_EQ(3, countSubstrings(jsonString, kOutSplit));
@@ -1007,15 +1121,16 @@ TEST_F(CuptiActivityProfilerTest, GpuNCCLCollectiveTest) {
   EXPECT_EQ(3, countSubstrings(jsonString, kCollectiveName));
   EXPECT_EQ(3, countSubstrings(jsonString, "_allgather_base"));
   EXPECT_EQ(3, countSubstrings(jsonString, kProcessGroupName));
-  EXPECT_EQ(3, countSubstrings(jsonString, "12341234"));
+  EXPECT_EQ(
+      3, countSubstrings(jsonString, field(kProcessGroupName, "\"12341234\"")));
   EXPECT_EQ(3, countSubstrings(jsonString, kProcessGroupDesc));
   EXPECT_EQ(3, countSubstrings(jsonString, "test_purpose"));
   EXPECT_EQ(3, countSubstrings(jsonString, kGroupRanks));
   EXPECT_EQ(3, countSubstrings(jsonString, expectedGroupRanksStr));
   EXPECT_EQ(3, countSubstrings(jsonString, kSeqNum));
-  EXPECT_EQ(3, countSubstrings(jsonString, "4242424242"));
+  EXPECT_EQ(3, countSubstrings(jsonString, field(kSeqNum, "4242424242")));
   EXPECT_EQ(3, countSubstrings(jsonString, kCommsId));
-  EXPECT_EQ(3, countSubstrings(jsonString, "12345678"));
+  EXPECT_EQ(3, countSubstrings(jsonString, field(kCommsId, "12345678")));
 #endif
 }
 
@@ -1025,7 +1140,7 @@ TEST_F(CuptiActivityProfilerTest, GpuUserAnnotationTest) {
   SET_LOG_VERBOSITY_LEVEL(2, log_modules);
 
   // Start and stop profiling
-  CuptiActivityProfiler profiler(cuptiActivities_, /*cpu only*/ false);
+  CuptiActivityProfiler profiler(cuptiActivities_, /*hasDeviceToTrace=*/true);
   int64_t start_time_ns =
       libkineto::timeSinceEpoch(std::chrono::system_clock::now());
   int64_t duration_ns = 300;
@@ -1116,7 +1231,7 @@ TEST_F(CuptiActivityProfilerTest, SubActivityProfilers) {
       std::make_unique<MockActivityProfiler>(test_activities);
 
   MockCuptiActivities activities;
-  CuptiActivityProfiler profiler(activities, /*cpu only*/ true);
+  CuptiActivityProfiler profiler(activities, /*hasDeviceToTrace=*/false);
   profiler.addChildActivityProfiler(std::move(mock_activity_profiler));
 
   profiler.configure(*cfg_, start_time);
@@ -1151,7 +1266,7 @@ TEST_F(CuptiActivityProfilerTest, JsonGPUIDSortTest) {
   SET_LOG_VERBOSITY_LEVEL(2, log_modules);
 
   // Start and stop profiling
-  CuptiActivityProfiler profiler(cuptiActivities_, /*cpu only*/ false);
+  CuptiActivityProfiler profiler(cuptiActivities_, /*hasDeviceToTrace=*/true);
   int64_t start_time_ns =
       libkineto::timeSinceEpoch(std::chrono::system_clock::now());
   int64_t duration_ns = 500;
@@ -1235,7 +1350,7 @@ TEST_F(CuptiActivityProfilerTest, StreamWaitEventFutureCorrelation) {
   std::vector<std::string> log_modules({"CuptiActivityProfiler.cpp"});
   SET_LOG_VERBOSITY_LEVEL(2, log_modules);
 
-  CuptiActivityProfiler profiler(cuptiActivities_, /*cpu only*/ false);
+  CuptiActivityProfiler profiler(cuptiActivities_, /*hasDeviceToTrace=*/true);
   int64_t start_time_ns =
       libkineto::timeSinceEpoch(std::chrono::system_clock::now());
   int64_t duration_ns = 500;
@@ -1304,7 +1419,7 @@ TEST_F(CuptiActivityProfilerTest, WaitEventMapClearedOnReset) {
 
   // Session 1: record eventId=42 with corrId=100, then reset.
   {
-    CuptiActivityProfiler profiler(cuptiActivities_, /*cpu only*/ false);
+    CuptiActivityProfiler profiler(cuptiActivities_, /*hasDeviceToTrace=*/true);
     profiler.configure(*cfg_, start_time);
     profiler.startTrace(start_time);
     profiler.stopTrace(timePointFromNs(start_time_ns + duration_ns));
@@ -1330,7 +1445,8 @@ TEST_F(CuptiActivityProfilerTest, WaitEventMapClearedOnReset) {
 
   // Session 2: no cudaEventRecord for eventId=42, but a wait references it.
   {
-    CuptiActivityProfiler profiler2(cuptiActivities_, /*cpu only*/ false);
+    CuptiActivityProfiler profiler2(
+        cuptiActivities_, /*hasDeviceToTrace=*/true);
     int64_t start_time_ns2 = start_time_ns + 10000;
     auto start_time2 = timePointFromNs(start_time_ns2);
 
