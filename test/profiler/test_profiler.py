@@ -5239,6 +5239,51 @@ class TestProfilerTraceCompression(TestCase):
         not torch._C._autograd._kineto_perfetto_available(),
         "Kineto built without native Perfetto trace support",
     )
+    def test_export_perfetto_trace_packet_compression(self):
+        zstd = try_import("pyzstd") or try_import("zstandard")
+        if zstd is None:
+            self.skipTest("requires zstandard or pyzstd")
+
+        name = b"perfetto_packet_compression"
+        with profile(activities=[ProfilerActivity.CPU]) as prof:
+            with record_function(name.decode()):
+                torch.ones(8) + 1
+        with tempfile.TemporaryDirectory() as tmpdir:
+            path = os.path.join(tmpdir, "trace.pftrace")
+            prof.export_perfetto_trace(path)
+            with open(path, "rb") as f:
+                data = f.read()
+
+        def read_varint(buf, pos):
+            value = shift = 0
+            while True:
+                byte = buf[pos]
+                pos += 1
+                value |= (byte & 0x7F) << shift
+                if byte < 0x80:
+                    return value, pos
+                shift += 7
+
+        # A Trace is a list of length-delimited packets. A compressed batch is a
+        # packet holding only zstd_compressed_packets (field 133, tag aa 08).
+        packets = b""
+        pos = 0
+        while pos < len(data):
+            tag, pos = read_varint(data, pos)
+            self.assertEqual(tag, 0x0A)
+            size, pos = read_varint(data, pos)
+            packet = data[pos : pos + size]
+            pos += size
+            if packet.startswith(b"\xaa\x08"):
+                _, start = read_varint(packet, 2)
+                packets += zstd.decompress(packet[start:])
+        self.assertNotIn(name, data)
+        self.assertIn(name, packets)
+
+    @unittest.skipIf(
+        not torch._C._autograd._kineto_perfetto_available(),
+        "Kineto built without native Perfetto trace support",
+    )
     @parametrize("suffix", [".pftrace", ".pftrace.gz"])
     def test_export_perfetto_trace_missing_dir(self, suffix):
         with profile(activities=[ProfilerActivity.CPU]) as prof:

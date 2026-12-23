@@ -29,6 +29,8 @@ option(KINETO_BUILD_TESTS "Build kineto unit tests" ON)
 option(KINETO_BUILD_BENCHMARKS "Build kineto benchmarks" OFF)
 option(KINETO_ENABLE_CUPTI_PM_SAMPLING "Build CUPTI PM sampling support" OFF)
 option(KINETO_ENABLE_PERFETTO "Build Perfetto .pftrace logger support" ON)
+option(KINETO_USE_SYSTEM_ZSTD
+  "Use system-provided zstd for the Perfetto .pftrace logger" OFF)
 
 # When Kineto is embedded in a larger project, that project's test runner
 # usually discovers C++ test binaries in the install tree rather than the
@@ -219,12 +221,9 @@ if(KINETO_ENABLE_CUPTI_PM_SAMPLING)
   list(APPEND KINETO_DEFINITIONS "HAS_CUPTI_PM_SAMPLING")
 endif()
 if(KINETO_ENABLE_PERFETTO)
-  # OSS CMake builds do not link libzstd; define KINETO_DISABLE_ZSTD so a
-  # system <zstd.h> on the host does not introduce unresolved ZSTD_* calls.
   list(APPEND KINETO_DEFINITIONS
     "KINETO_HAS_PERFETTO"
-    "KINETO_PERFETTO_AMALGAMATED"
-    "KINETO_DISABLE_ZSTD")
+    "KINETO_PERFETTO_AMALGAMATED")
 endif()
 set(KINETO_COMPILE_OPTIONS)
 if(MSVC)
@@ -304,6 +303,46 @@ if(KINETO_ENABLE_PERFETTO)
     add_subdirectory("${PERFETTO_SOURCE_DIR}" "${LIBKINETO_BINARY_DIR}/perfetto")
     message(STATUS "Kineto: PERFETTO_SOURCE_DIR = ${PERFETTO_SOURCE_DIR}")
   endif()
+
+  # PerfettoTraceLogger compresses packet batches with zstd.
+  if(KINETO_USE_SYSTEM_ZSTD)
+    find_path(ZSTD_INCLUDE_DIR zstd.h REQUIRED)
+    find_library(ZSTD_LIBRARY NAMES zstd zstd_static REQUIRED)
+    message(STATUS "Kineto: ZSTD_LIBRARY = ${ZSTD_LIBRARY}")
+  else()
+    if(NOT ZSTD_SOURCE_DIR)
+      set(ZSTD_SOURCE_DIR "${PYTORCH_THIRDPARTY_DIR}/zstd"
+        CACHE STRING "zstd source directory from submodules")
+    endif()
+    message(STATUS "Kineto: ZSTD_SOURCE_DIR = ${ZSTD_SOURCE_DIR}")
+    # Only the compressor is needed. Building it as an object library keeps it
+    # inside libkineto, so there is no extra archive to install or export.
+    # Do not trim it with ZSTD_EXCLUDE_*_BLOCK_COMPRESSOR: applications that
+    # link libkineto.a can resolve their own ZSTD_* calls to this copy, and
+    # would silently lose compression at higher levels.
+    file(GLOB KINETO_ZSTD_SRCS
+      "${ZSTD_SOURCE_DIR}/lib/common/*.c"
+      "${ZSTD_SOURCE_DIR}/lib/compress/*.c")
+    if(NOT KINETO_ZSTD_SRCS)
+      message(FATAL_ERROR
+        "zstd sources not found at ${ZSTD_SOURCE_DIR}. Run "
+        "`git submodule update --init third_party/zstd`, set ZSTD_SOURCE_DIR, "
+        "or set KINETO_USE_SYSTEM_ZSTD=ON.")
+    endif()
+    set(ZSTD_INCLUDE_DIR "${ZSTD_SOURCE_DIR}/lib")
+    add_library(kineto_zstd OBJECT ${KINETO_ZSTD_SRCS})
+    set_target_properties(kineto_zstd PROPERTIES
+      C_VISIBILITY_PRESET hidden
+      POSITION_INDEPENDENT_CODE ON)
+    # zstd marks its API as default-visibility. Clear that so the symbols are
+    # not exported from libtorch_cpu, where they could clash with other copies.
+    # ZSTD_TRACE=0 drops zstd's weak references to external tracing hooks.
+    target_compile_definitions(kineto_zstd PRIVATE
+      ZSTDLIB_VISIBLE=
+      ZSTDERRORLIB_VISIBLE=
+      ZSTD_TRACE=0)
+    target_compile_options(kineto_zstd PRIVATE $<IF:$<C_COMPILER_ID:MSVC>,/w,-w>)
+  endif()
 endif()
 
 message(STATUS " DYNOLOG_INCLUDE_DIR = ${DYNOLOG_INCLUDE_DIR}")
@@ -323,6 +362,13 @@ if(KINETO_ENABLE_PERFETTO)
       $<BUILD_INTERFACE:perfetto_sdk>)
   target_link_libraries(kineto_base PRIVATE
       $<BUILD_INTERFACE:nlohmann_json::nlohmann_json>)
+  target_include_directories(kineto_base SYSTEM PRIVATE "${ZSTD_INCLUDE_DIR}")
+  # Unit tests link kineto_base directly, so it has to carry zstd as well.
+  if(TARGET kineto_zstd)
+    target_link_libraries(kineto_base INTERFACE $<TARGET_OBJECTS:kineto_zstd>)
+  else()
+    target_link_libraries(kineto_base INTERFACE "${ZSTD_LIBRARY}")
+  endif()
 endif()
 
 target_include_directories(kineto_api PUBLIC
@@ -395,6 +441,11 @@ if(KINETO_ENABLE_PERFETTO)
   target_link_libraries(kineto PRIVATE
       perfetto_sdk
       $<BUILD_INTERFACE:nlohmann_json::nlohmann_json>)
+  if(TARGET kineto_zstd)
+    target_sources(kineto PRIVATE $<TARGET_OBJECTS:kineto_zstd>)
+  else()
+    target_link_libraries(kineto PRIVATE "${ZSTD_LIBRARY}")
+  endif()
 endif()
 target_compile_definitions(kineto PUBLIC "${KINETO_DEFINITIONS}")
 
