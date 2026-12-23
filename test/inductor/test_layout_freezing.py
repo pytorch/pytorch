@@ -112,26 +112,28 @@ class TestLayoutFreezing(TestCase):
     def test_flex_cpu_layout_requirement_does_not_copy(self, layout):
         from torch._inductor.kernel.flex.common import contiguous_last_dim
 
-        buf = self._flexible_buffer((8, 16))
+        flexible_layout = self._flexible_buffer((8, 16)).get_layout()
+        buf = ir.InputBuffer(name="input", layout=flexible_layout)
         if layout == "padded":
             buf.get_layout().stride = [32, 1]
         if layout != "flexible":
             buf.freeze_layout()
         x = ir.TensorBox.create(buf)
         with V.set_graph_handler(Mock(sizevars=SizeVarAllocator())):
-            self.assertIs(contiguous_last_dim(x), x)
+            self.assertIs(contiguous_last_dim(x), x.data)
         self.assertIsInstance(buf.get_layout(), ir.FixedLayout)
         self.assertEqual(x.get_stride(), [32, 1] if layout == "padded" else [16, 1])
 
     def test_flex_cpu_preserves_outer_stride_order(self):
         from torch._inductor.kernel.flex.common import contiguous_last_dim
 
-        buf = self._flexible_buffer((2, 3, 4, 16))
+        flexible_layout = self._flexible_buffer((2, 3, 4, 16)).get_layout()
+        buf = ir.InputBuffer(name="input", layout=flexible_layout)
         strides = [192, 16, 48, 1]
         buf.get_layout().stride = strides
         x = ir.TensorBox.create(buf)
         with V.set_graph_handler(Mock(sizevars=SizeVarAllocator())):
-            self.assertIs(contiguous_last_dim(x), x)
+            self.assertIs(contiguous_last_dim(x), x.data)
         self.assertIsInstance(buf.get_layout(), ir.FixedLayout)
         self.assertEqual(x.get_stride(), strides)
 
@@ -236,25 +238,71 @@ class TestLayoutFreezingCPU(TestCase):
 
     @unittest.skipIf(not IS_FLEX_ATTENTION_CPU_PLATFORM_SUPPORTED, "Requires AVX2")
     @parametrize("input_index", [0, 1, 2])
-    def test_flex_attention_computed_transpose(self, input_index):
+    @parametrize("computed", [False, True])
+    @parametrize("view", ["expand", "slice"])
+    def test_flex_attention_ordered_noncontiguous_last_dim(
+        self, input_index, computed, view
+    ):
+        # The strides are in contiguous order and another dim has stride 1, but the
+        # last dim is not contiguous.
+        from torch.nn.attention.flex_attention import flex_attention
+
+        def make_view(x):
+            if computed and view == "expand":
+                x = x.sin()
+            if view == "expand":
+                return x.expand(2, 1, 32, 16)
+            return x.permute(0, 3, 1, 2)[..., ::2]
+
+        def fn(x, *args):
+            return flex_attention(
+                *args[:input_index], make_view(x), *args[input_index:]
+            )
+
+        x = torch.randn((2, 1, 32, 1) if view == "expand" else (2, 32, 32, 1))
+        args = [torch.randn(2, 1, 32, 16) for _ in range(2)]
+        inputs = [*args[:input_index], make_view(x), *args[input_index:]]
+        expected = torch.nn.functional.scaled_dot_product_attention(*inputs)
+        if computed:
+            actual = torch.compile(fn, fullgraph=True)(x, *args)
+        else:
+            actual = torch.compile(flex_attention, fullgraph=True)(*inputs)
+        self.assertEqual(actual, expected)
+
+    @unittest.skipIf(not IS_FLEX_ATTENTION_CPU_PLATFORM_SUPPORTED, "Requires AVX2")
+    @parametrize("input_index", [0, 1, 2])
+    @parametrize("view", ["none", "unsqueeze", "slice", "expand", "reshape", "scatter"])
+    def test_flex_attention_computed_transpose(self, input_index, view):
         from torch.nn.attention.flex_attention import flex_attention
 
         device = "cpu"
+        x_shape, view_fn = {
+            "none": ((1, 2, 16, 32), lambda t: t),
+            "unsqueeze": ((2, 16, 32), lambda t: t[None]),
+            "slice": ((1, 2, 24, 32), lambda t: t[..., :16]),
+            "expand": ((1, 1, 16, 32), lambda t: t.expand(1, 2, 32, 16)),
+            "reshape": ((2, 1, 16, 32), lambda t: t.reshape(1, 2, 32, 16)),
+            "scatter": (
+                (1, 2, 16, 32),
+                lambda t: t.scatter(2, torch.full((1, 2, 1, 16), 4), 2.0),
+            ),
+        }[view]
 
         def fn(x, q, k, v):
             args = [q, k, v]
-            args[input_index] = x.sin().transpose(-1, -2)
+            args[input_index] = view_fn(x.sin().transpose(-1, -2))
             return flex_attention(*args)
 
-        x = torch.randn(1, 2, 16, 32, device=device)
+        x = torch.randn(x_shape, device=device)
         q, k, v = [torch.randn(1, 2, 32, 16, device=device) for _ in range(3)]
         args = [q, k, v]
-        args[input_index] = x.sin().transpose(-1, -2)
+        args[input_index] = view_fn(x.sin().transpose(-1, -2))
         expected = torch.nn.functional.scaled_dot_product_attention(*args)
         actual = torch.compile(fn, fullgraph=True)(x, q, k, v)
         self.assertEqual(actual, expected)
 
 
+@instantiate_parametrized_tests
 @unittest.skipIf(not torch.cuda.is_available(), "requires CUDA")
 class TestLayoutFreezingCUDA(TestCase):
     hw_classification = HardwareClassification.CUDA
@@ -310,6 +358,41 @@ class TestLayoutFreezingCUDA(TestCase):
             actual = torch.compile(fn)(x)
         # bf16 outputs of magnitude ~100 (ulp 0.5); compiled and eager round differently
         self.assertEqual(actual, fn(x), atol=2.0, rtol=2e-2)
+
+    @unittest.skipIf(not SM90OrLater, "requires TMA")
+    @parametrize("op", ["mm", "grouped_mm"])
+    def test_directly_selected_template_freezes_transposed_operand(self, op):
+        # x.t() * 2 starts out row-major but its fill order is column-major. The
+        # template bakes in the row-major orientation, so selecting it without a
+        # MultiTemplateBuffer has to freeze the operand to match.
+        M, K, N = 1024, 1024, 1024
+        x = torch.randn(K, M, device="cuda", dtype=torch.bfloat16)
+        if op == "mm":
+            w = torch.randn(K, N, device="cuda", dtype=torch.bfloat16)
+            name_regex = ".*tma.*"
+
+            def fn(x, w):
+                return (x.t() * 2) @ w
+
+        else:
+            w = torch.randn(4, K, N, device="cuda", dtype=torch.bfloat16)
+            offs = torch.tensor([256, 512, 768, 1024], device="cuda", dtype=torch.int32)
+            name_regex = None
+
+            def fn(x, w):
+                return torch._grouped_mm(x.t() * 2, w, offs=offs)
+
+        with inductor_config.patch(
+            {
+                "max_autotune": True,
+                "max_autotune_gemm_backends": "ATEN,TRITON",
+                "benchmark_template_fusion": op != "mm",
+                "triton.enable_persistent_tma_matmul": op == "mm",
+                "test_configs.autotune_choice_name_regex": name_regex,
+            }
+        ):
+            actual = torch.compile(fn)(x, w)
+        self.assertEqual(actual, fn(x, w), atol=2.0, rtol=2e-2)
 
     def test_custom_op_autotune_input_gen_fn_flexible_input(self):
         from torch._inductor.kernel.custom_op import (
@@ -398,11 +481,15 @@ class TestLayoutFreezingDevice(TestCase):
 
     @onlyAccelerator
     @torch._dynamo.config.patch(capture_scalar_outputs=True)
-    def test_unbacked_select_of_padded_buffer(self, device):
-        # select with an unbacked index persists the input's strides/offset
-        # into DynamicSelectStorageOffset; the layout must be frozen first.
+    @parametrize("known_nonnegative", [False, True])
+    def test_unbacked_select_of_padded_buffer(self, device, known_nonnegative):
+        # select with an unbacked index persists the input's strides/offset into
+        # DynamicSelectStorageOffset, or into the as_strided view if the index is
+        # known to be nonnegative; the layout must be frozen first.
         def fn(x, idx_t):
             idx = idx_t.item()
+            if known_nonnegative:
+                torch._check(idx >= 0)
             y = torch.sin(x)
             return y.select(0, idx) + 1
 

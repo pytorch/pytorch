@@ -6,6 +6,8 @@ from typing import cast, NamedTuple, TypeAlias
 import torch
 
 from .blockscaled_tma_plan import (
+    _MX_BLOCK_SIZE,
+    _NVFP4_BLOCK_SIZE,
     _QUANT_ORIENTATION_DIM_K,
     _QUANT_ORIENTATION_DIM_KM,
     _QUANT_ORIENTATION_DIM_M,
@@ -25,13 +27,21 @@ _CUDA_GRID_X_MAX = 2**31 - 1
 _CUDA_GRID_Y_MAX = 2**16 - 1
 _CUDA_GRID_Z_MAX = 2**16 - 1
 _CUDA_TMA_MAX_DIM = 2**32
+_TMA_ALIGNMENT_BYTES = 16
+_PACK_FACTOR = {
+    torch.float4_e2m1fn_x2: 2,
+    torch.float8_e4m3fn: 1,
+}
+_DIM_M_K_ALIGNMENT = 16
 
 
 def _get_quant_block_size(scaling_type: int) -> tuple[int, int]:
     from torch.nn.functional import ScalingType
 
     if scaling_type == ScalingType.BlockWise1x32.value:
-        return (1, 32)
+        return _MX_BLOCK_SIZE
+    if scaling_type == ScalingType.BlockWise1x16.value:
+        return _NVFP4_BLOCK_SIZE
     raise ValueError(f"unsupported quantization scaling type: {scaling_type}")
 
 
@@ -57,6 +67,7 @@ class _BlockscaledTmaSpec(NamedTuple):
     is_scale_swizzled: bool
     quant_block_size: tuple[int, int]
     qdata_dtype: torch.dtype
+    scale_dtype: torch.dtype
     s_num_row_blk_k: int | None
     s_num_col_blk_k: int | None
     s_num_row_blk_m: int | None
@@ -68,7 +79,7 @@ class _BlockscaledTmaSpec(NamedTuple):
 
     @property
     def pack_factor(self) -> int:
-        return 2 if self.qdata_dtype == torch.float4_e2m1fn_x2 else 1
+        return _PACK_FACTOR[self.qdata_dtype]
 
 
 def normalize_quantize_dim(dim: object, ndim: int) -> _SingleQuantDim:
@@ -133,7 +144,7 @@ def _validate_blockscaled_tma_input(
 ) -> None:
     r"""Validate caller-visible input metadata before materializing the tensor."""
 
-    if quant_block_size != (1, 32):
+    if quant_block_size not in (_MX_BLOCK_SIZE, _NVFP4_BLOCK_SIZE):
         raise NotImplementedError(
             f"unsupported quantization block size: {quant_block_size}"
         )
@@ -243,7 +254,7 @@ def _plan_matrix_input(
         is_scale_swizzled (bool): Whether swizzled scale storage is requested.
         dual (bool): Whether to quantize both matrix axes.
         quant_block_size (tuple[int, int]): Base quantization block dimensions.
-          Currently only ``(1, 32)`` is supported.
+          Supported values are ``(1, 32)`` for MXFP and ``(1, 16)`` for NVFP4.
     """
 
     ndim = input.ndim
@@ -308,8 +319,7 @@ def _plan_matrix_input(
         # Dual square quantization supports both physical orientations.
         and (is_scale_swizzled or physical_dim_k)
         and (dual or not is_square_scaling or physical_dim_k)
-        # Dim-m kernel currently requires K % 16 == 0
-        and (physical_dim_k or input.shape[fast_axis] % 16 == 0)
+        and (physical_dim_k or input.shape[fast_axis] % _DIM_M_K_ALIGNMENT == 0)
     )
     if use_tma_view:
         # No-copy fast path, TMA tiles the two matrix axes; batch axes between
@@ -450,6 +460,11 @@ def _build_blockscaled_tma_spec(
     if qdata_dtype == torch.float4_e2m1fn_x2 and is_square_scaling:
         raise ValueError("MXFP4 does not support square scaling")
 
+    is_nvfp4 = quant_block_size == _NVFP4_BLOCK_SIZE
+    if is_nvfp4 and qdata_dtype != torch.float4_e2m1fn_x2:
+        raise ValueError("NVFP4 requires float4_e2m1fn_x2 and 1x16 blocks")
+    if not is_nvfp4 and quant_block_size != _MX_BLOCK_SIZE:
+        raise ValueError("MXFP requires 1x32 blocks")
     is_batched = len(layout.shape) == 4
     dim_k = (1, 3) if is_batched else (-2, -1)
     do_dim_k = dual or layout.dim == dim_k
@@ -457,6 +472,24 @@ def _build_blockscaled_tma_spec(
     M, K = (layout.shape[1], layout.shape[3]) if is_batched else layout.shape
     B_product = layout.shape[0] * layout.shape[2] if is_batched else 1
 
+    if is_nvfp4:
+        slow_axis, fast_axis = layout.matrix_axes
+        # The compact output packs two FP4 values per byte. TMA needs aligned row strides.
+        packed_store_alignment = _TMA_ALIGNMENT_BYTES * _PACK_FACTOR[qdata_dtype]
+        if do_dim_k and K % packed_store_alignment != 0:
+            raise ValueError(
+                f"NVFP4 requires input dimension {fast_axis} to be divisible by "
+                f"{packed_store_alignment}; got {K}"
+            )
+        if do_dim_m and (
+            M % packed_store_alignment != 0 or K % _DIM_M_K_ALIGNMENT != 0
+        ):
+            raise ValueError(
+                f"NVFP4 requires input dimension {slow_axis} to be divisible by "
+                f"{packed_store_alignment} and dimension {fast_axis} to be divisible by "
+                f"{_DIM_M_K_ALIGNMENT} when quantizing "
+                f"along dimension {slow_axis}; got {M} and {K}, respectively"
+            )
     s_num_row_blk_k = s_num_col_blk_k = None
     if do_dim_k:
         s_num_row_blk_k = _layout_ceil_div(M, 128)
@@ -486,6 +519,7 @@ def _build_blockscaled_tma_spec(
         is_scale_swizzled=is_scale_swizzled,
         quant_block_size=quant_block_size,
         qdata_dtype=qdata_dtype,
+        scale_dtype=torch.float8_e4m3fn if is_nvfp4 else torch.float8_e8m0fnu,
         s_num_row_blk_k=s_num_row_blk_k,
         s_num_col_blk_k=s_num_col_blk_k,
         s_num_row_blk_m=s_num_row_blk_m,
@@ -539,7 +573,7 @@ def infer_blockscaled_tma_outputs(
             else (spec.M, spec.K // spec.quant_block_size[1])
         )
         scale_k = torch.empty(
-            (*batch, *scale_shape), device=input.device, dtype=torch.float8_e8m0fnu
+            (*batch, *scale_shape), device=input.device, dtype=spec.scale_dtype
         )
         result_k = (qdata_k, scale_k)
     if spec.do_dim_m:
@@ -553,7 +587,7 @@ def infer_blockscaled_tma_outputs(
         scale_m = torch.empty(
             (*batch, 1, spec.s_num_row_blk_m * spec.s_num_col_blk_m * 512),
             device=input.device,
-            dtype=torch.float8_e8m0fnu,
+            dtype=spec.scale_dtype,
         ).transpose(-2, -1)
         result_m = (qdata_m, scale_m)
     if dual:

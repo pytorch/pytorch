@@ -15,6 +15,7 @@ from .graphs import Graph
 from .memory import (
     empty_cache,
     empty_host_cache,
+    get_allocator_settings,
     get_memory_info,
     ipc_collect,
     max_memory_allocated,
@@ -24,6 +25,7 @@ from .memory import (
     memory_stats,
     reset_accumulated_memory_stats,
     reset_peak_memory_stats,
+    set_allocator_settings,
 )
 
 
@@ -38,6 +40,7 @@ __all__ = [
     "device_index",
     "empty_cache",
     "empty_host_cache",
+    "get_allocator_settings",
     "get_memory_info",
     "ipc_collect",
     "is_available",
@@ -48,6 +51,7 @@ __all__ = [
     "memory_stats",
     "reset_accumulated_memory_stats",
     "reset_peak_memory_stats",
+    "set_allocator_settings",
     "set_device_idx",  # deprecated
     "set_device_index",
     "set_stream",
