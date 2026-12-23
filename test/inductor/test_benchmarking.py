@@ -1,6 +1,7 @@
 # Owner(s): ["module: inductor"]
 
 import contextlib
+import functools
 import os
 import sys
 import threading
@@ -753,7 +754,93 @@ class TestBenchmarker(TestCase):
             + ["call", "call", *replay, "exit"],
         )
 
-    def test_autotune_cudagraph_benchmarking_requires_max_autotune(self):
+    @parametrize("vetted", (True, False))
+    def test_cudagraph_benchmarking_in_deterministic_mode(self, vetted):
+        # A vetted benchmark stays vetted when it times graph replays; an
+        # unvetted one is still banned in deterministic mode.
+        from torch._inductor.runtime import benchmarking as _bench
+
+        class FakeDeviceInterface:
+            def synchronize(self):
+                pass
+
+        class FakeEvent:
+            def record(self):
+                pass
+
+            def elapsed_time(self, other):
+                return 1.0
+
+        class FakeStream:
+            def wait_stream(self, stream):
+                pass
+
+            def synchronize(self):
+                pass
+
+        replays = []
+
+        class FakeCUDAGraph:
+            def replay(self):
+                replays.append(1)
+
+        class FakeBuffer:
+            def zero_(self):
+                pass
+
+        class FakeInductorBenchmarker(InductorBenchmarker):
+            def get_device_cache_size(self, device_type=None):
+                return 4
+
+            def get_event_pairs(self, iters, device_type=None):
+                return [(FakeEvent(), FakeEvent()) for _ in range(iters)]
+
+        with (
+            patch.object(
+                _bench, "get_interface_for_device", return_value=FakeDeviceInterface()
+            ),
+            patch.object(_bench.torch, "empty", return_value=FakeBuffer()),
+            patch.object(_bench, "_rocm_mall_size", return_value=0),
+            patch.object(_bench, "_rocm_read_flush", return_value=lambda: None),
+            patch.object(_bench.inductor_config, "deterministic", True),
+            patch("torch.cuda.synchronize"),
+            patch("torch.cuda.Stream", FakeStream),
+            patch("torch.cuda.current_stream", return_value=FakeStream()),
+            patch("torch.cuda.stream", return_value=contextlib.nullcontext()),
+            patch("torch.cuda.CUDAGraph", FakeCUDAGraph),
+            patch("torch.cuda.graph", return_value=contextlib.nullcontext()),
+        ):
+            benchmark = functools.partial(
+                FakeInductorBenchmarker().benchmark_gpu,
+                lambda: None,
+                estimation_iters=1,
+                memory_warmup_iters=1,
+                benchmark_iters=1,
+                device_type="cuda",
+                cudagraph_benchmarking=True,
+            )
+            if not vetted:
+                with self.assertRaisesRegex(RuntimeError, "deterministic mode"):
+                    benchmark()
+                return
+            with self.assertNoLogs(_bench.logger, "WARNING"):
+                self.assertEqual(benchmark(is_vetted_benchmarking=True), 1.0)
+        self.assertGreater(len(replays), 0)
+
+    # (global flag, per-call cudagraph_benchmarking, capture fails) -> graph path
+    @parametrize(
+        "global_flag,per_call,capture_fails,expect_graph",
+        [
+            (True, None, False, True),  # global flag, max_autotune off
+            (False, None, False, False),
+            (False, True, False, True),  # a kernel compiled with the option
+            (True, False, False, False),  # a kernel compiled without it
+            (True, None, True, False),  # capture failure falls back to eager
+        ],
+    )
+    def test_autotune_cudagraph_benchmarking_policy(
+        self, global_flag, per_call, capture_fails, expect_graph
+    ):
         from torch._inductor.runtime import benchmarking as _bench
 
         class FakeBuffer:
@@ -774,10 +861,12 @@ class TestBenchmarker(TestCase):
         class FakeInductorBenchmarker(InductorBenchmarker):
             def __init__(self):
                 super().__init__()
-                self.cuda_graph_benchmark_calls = 0
+                self.cuda_graph_benchmark_kwargs = []
 
             def benchmark_gpu_with_cuda_graph(self, _callable, **kwargs):
-                self.cuda_graph_benchmark_calls += 1
+                self.cuda_graph_benchmark_kwargs.append(kwargs)
+                if capture_fails:
+                    raise RuntimeError("capture failed")
                 return 7.0
 
             def get_device_cache_size(self, device_type=None):
@@ -786,42 +875,51 @@ class TestBenchmarker(TestCase):
             def get_event_pairs(self, iters, device_type=None):
                 return [(FakeEvent(), FakeEvent()) for _ in range(iters)]
 
-        def run_benchmark(max_autotune):
-            benchmarker = FakeInductorBenchmarker()
-            callable_calls = []
-            with (
-                patch.object(
-                    _bench,
-                    "get_interface_for_device",
-                    return_value=FakeDeviceInterface(),
-                ),
-                patch.object(_bench.torch, "empty", return_value=FakeBuffer()),
-                patch.object(_bench, "_rocm_mall_size", return_value=0),
-                patch.object(_bench, "_rocm_read_flush", return_value=lambda: None),
-                patch.object(
-                    _bench.inductor_config, "autotune_cudagraph_benchmarking", True
-                ),
-                patch.object(_bench.inductor_config, "max_autotune", max_autotune),
-            ):
-                result = benchmarker.benchmark_gpu(
-                    lambda: callable_calls.append("call"),
-                    estimation_iters=1,
-                    memory_warmup_iters=1,
-                    benchmark_iters=1,
-                    is_vetted_benchmarking=True,
-                    device_type="cuda",
-                )
-            return result, benchmarker.cuda_graph_benchmark_calls, callable_calls
+        benchmarker = FakeInductorBenchmarker()
+        callable_calls = []
+        per_call_kwargs = (
+            {}
+            if per_call is None
+            else {"cudagraph_benchmarking": per_call, "cudagraph_unroll": 3}
+        )
+        with (
+            patch.object(
+                _bench, "get_interface_for_device", return_value=FakeDeviceInterface()
+            ),
+            patch.object(_bench.torch, "empty", return_value=FakeBuffer()),
+            patch.object(_bench, "_rocm_mall_size", return_value=0),
+            patch.object(_bench, "_rocm_read_flush", return_value=lambda: None),
+            patch.object(
+                _bench.inductor_config, "autotune_cudagraph_benchmarking", global_flag
+            ),
+            patch.object(_bench.inductor_config, "max_autotune", False),
+            self.assertLogs(_bench.logger, "WARNING")
+            if capture_fails
+            else contextlib.nullcontext() as logs,
+        ):
+            result = benchmarker.benchmark_gpu(
+                lambda: callable_calls.append("call"),
+                estimation_iters=1,
+                memory_warmup_iters=1,
+                benchmark_iters=1,
+                is_vetted_benchmarking=True,
+                device_type="cuda",
+                **per_call_kwargs,
+            )
 
-        result, cuda_graph_calls, callable_calls = run_benchmark(max_autotune=False)
-        self.assertEqual(result, 1.0)
-        self.assertEqual(cuda_graph_calls, 0)
-        self.assertEqual(callable_calls, ["call", "call", "call"])
-
-        result, cuda_graph_calls, callable_calls = run_benchmark(max_autotune=True)
-        self.assertEqual(result, 7.0)
-        self.assertEqual(cuda_graph_calls, 1)
-        self.assertEqual(callable_calls, [])
+        if expect_graph:
+            self.assertEqual(result, 7.0)
+            self.assertEqual(callable_calls, [])
+            (kwargs,) = benchmarker.cuda_graph_benchmark_kwargs
+            self.assertEqual(kwargs["cudagraph_unroll"], 3 if per_call else None)
+        else:
+            self.assertEqual(result, 1.0)
+            self.assertEqual(callable_calls, ["call", "call", "call"])
+            self.assertEqual(
+                len(benchmarker.cuda_graph_benchmark_kwargs), int(capture_fails)
+            )
+        if capture_fails:
+            self.assertIn("falling back to eager benchmarking", logs.output[0])
 
     @unittest.skipIf(not HAS_GPU, "requires GPU")
     @unittest.skipIf(not torch.autograd.kineto_available(), "Kineto is required")

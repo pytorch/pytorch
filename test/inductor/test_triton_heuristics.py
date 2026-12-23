@@ -2329,6 +2329,53 @@ class TestTritonHeuristics(TestCase):
         self.assertEqual(picked_non_contig.kwargs["R0_BLOCK"], 64)
         self.assertEqual(picked_non_contig.kwargs["XBLOCK"], 8)
 
+    @skipUnless(GPU_TYPE == "cuda", "CUDA graph benchmarking")
+    @skipUnless(
+        type(triton_heuristics.benchmarker).__name__ == "InductorBenchmarker",
+        "graph benchmarking is implemented by InductorBenchmarker",
+    )
+    @config.patch(
+        max_autotune=False,
+        max_autotune_pointwise=False,
+        autotune_cudagraph_benchmarking=False,
+    )
+    def test_runtime_autotune_honors_compile_scoped_cudagraph_benchmarking(self):
+        # A per-call torch.compile option, not the global config, turns on graph
+        # replay timing for the runtime autotuning of that call's kernels.
+        def fn(x):
+            return (x / x.sum(dim=-1, keepdim=True)).amax(dim=-1)
+
+        x = torch.rand(4096, 256, device=GPU_TYPE)
+        benchmarker = triton_heuristics.benchmarker
+        for iters, expected_unroll in ((None, None), (3, 3), (0, 1)):
+            options = (
+                {}
+                if iters is None
+                else {
+                    "autotune_cudagraph_benchmarking": True,
+                    "autotune_cudagraph_benchmarking_iters": iters,
+                }
+            )
+            with self.subTest(options=options), fresh_cache():
+                torch._dynamo.reset()
+                with patch.object(
+                    benchmarker,
+                    "benchmark_gpu_with_cuda_graph",
+                    wraps=benchmarker.benchmark_gpu_with_cuda_graph,
+                ) as graph_bench:
+                    result = torch.compile(fn, options=options)(x)
+                self.assertEqual(result, fn(x))
+                if expected_unroll is None:
+                    graph_bench.assert_not_called()
+                else:
+                    # Every candidate config of the multi-config reduction; an
+                    # invalid count is clamped like the other consumers.
+                    self.assertGreaterEqual(graph_bench.call_count, 2)
+                    for call in graph_bench.call_args_list:
+                        self.assertEqual(
+                            call.kwargs["cudagraph_unroll"], expected_unroll
+                        )
+
     def test_cached_autotune_enforces_reduction_min_block(self):
         def triton_fn(XBLOCK: tl.constexpr, R0_BLOCK: tl.constexpr):
             pass
