@@ -67,6 +67,38 @@ class PgoTest(torch._dynamo.test_case.TestCase):
         f(torch.randn(2, 6))
         self.assertEqual(cnts.frame_count, 1)
 
+    def test_nested_resume_sites(self):
+        from torch._dynamo.comptime import comptime
+
+        @torch.compiler.disable
+        def opaque(value):
+            return value
+
+        def inner(x):
+            # These results occupy the same stack slot at different breaks.
+            scale = opaque(2.0)
+            y = opaque(x * scale)
+            comptime.assert_static(y.size(1))
+            return y.sin()
+
+        cnt = CompileCounter()
+
+        @torch.compile(backend=cnt)
+        def f(x):
+            return inner(x + 1) + 2
+
+        f(torch.randn(2, 3))
+        f(torch.randn(4, 3))
+
+        # Each resume should still remember that the batch size changed.
+        self.reset()
+        cnt.clear()
+        f(torch.randn(5, 3))
+        frame_count = cnt.frame_count
+        self.assertGreater(frame_count, 0)
+        f(torch.randn(6, 3))
+        self.assertEqual(cnt.frame_count, frame_count)
+
     @torch._dynamo.config.patch(
         force_parameter_static_shapes=False,
         force_nn_module_property_static_shapes=False,

@@ -29,6 +29,10 @@ import torch._dynamo.config
 import torch._utils_internal
 import torch.compiler.config
 import torch.distributed as dist
+from torch._dynamo.resume_execution import (
+    ContinueExecutionCache,
+    TORCH_DYNAMO_RESUME_IN_PREFIX,
+)
 from torch._dynamo.utils import (
     CompileEventLogger,
     dynamo_timed,
@@ -114,15 +118,15 @@ LOCK_TIMEOUT = 10
 
 @functools.cache
 def _hash_containing_file(filepath: str) -> str:
-    # if the file does not exist we consider filepath to be the hash.
-    if not os.path.exists(filepath):
+    # Generated code can have an arbitrary filename.
+    if not os.path.isfile(filepath):
         return filepath
 
-    with open(filepath, "rb") as file:
-        content = file.read()
-        crc32_value = zlib.crc32(content)
-        hash = format(crc32_value & 0xFFFFFFFF, "08x")
-        return hash
+    try:
+        with open(filepath, "rb") as file:
+            return format(zlib.crc32(file.read()), "08x")
+    except OSError:
+        return filepath
 
 
 def _get_closure_content(content: types.CellType) -> object:
@@ -137,6 +141,24 @@ def _get_cell_hash_content(content: types.CellType) -> object:
         return _get_closure_content(content.cell_contents)
     except ValueError:
         return None
+
+
+def _nested_resume_name(
+    code: types.CodeType,
+    resume_offset: int,
+    nested_code_objs: tuple[types.CodeType, ...],
+) -> str:
+    # Different breaks under one call can reuse the same __nested_frame_values
+    # slot. Identify the whole stack by offsets in the original functions.
+    sites = [f"nested:{code.co_name}@{resume_offset}"]
+    for nested in reversed(nested_code_objs):
+        inner = ContinueExecutionCache.generated_code_metadata[nested]
+        original = inner.code
+        file_hash = _hash_containing_file(original.co_filename)
+        sites.append(
+            f"{file_hash}:{original.co_firstlineno}:{original.co_name}@{inner.resume_offset}"
+        )
+    return "/".join(sites)
 
 
 @dataclasses.dataclass(frozen=True)
@@ -179,10 +201,20 @@ class CodeId:
         if closure:
             closure_hash = hash(tuple(_get_cell_hash_content(c) for c in closure))
 
+        name = code.co_name
+        if (
+            type(name) is str
+            and name.startswith(TORCH_DYNAMO_RESUME_IN_PREFIX)
+            and code.co_consts
+            and type(key := code.co_consts[-1]) is str
+            and key.startswith(f"nested:{name}@")
+        ):
+            name = key
+
         return CodeId(
             code.co_filename,
             code.co_firstlineno,
-            code.co_name,
+            name,
             _hash_containing_file(code.co_filename),
             closure_hash,
         )
