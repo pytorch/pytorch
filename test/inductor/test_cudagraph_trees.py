@@ -7937,6 +7937,33 @@ if HAS_CUDA_AND_TRITON or HAS_XPU_AND_TRITON:
             self.assertEqual(counters["inductor"]["cudagraph_skips"], 0)
 
         @torch._inductor.config.patch("graph_partition", True)
+        @parametrize("op", ("sort", "cummax", "bucketize"))
+        def test_graph_partition_symint_in_kernel_args(self, device, op):
+            # k is only used inside the kernel: as the length of the slice that
+            # is indexed and then sorted/scanned, or of bucketize's boundaries.
+            # The cudagraph partition launching the kernel must still receive it.
+            base = torch.sort(torch.randn(32, device=device)).values
+
+            def fn(x, idx, k):
+                if op == "bucketize":
+                    return torch.bucketize(x, base[:k])
+                vals = base[:k][idx]
+                if op == "sort":
+                    return torch.sort(vals, stable=True).indices
+                return torch.cummax(vals, dim=-1).indices
+
+            opt_fn = torch.compile(fn)
+            x = torch.randn(4, 16, device=device)
+            idx = torch.randint(0, 4, (4, 16), device=device)
+            # The second k recompiles with k as a dynamic int input.
+            for k in (4, 6, 5):
+                expect = fn(x, idx, k)
+                for _ in range(3):
+                    actual = opt_fn(x, idx, k)
+                self.assertEqual(expect, actual)
+            self.assertEqual(counters["inductor"]["cudagraph_skips"], 0)
+
+        @torch._inductor.config.patch("graph_partition", True)
         def test_graph_partition_unbacked_symint(self, device):
             def f(x, y):
                 x1 = x + 1

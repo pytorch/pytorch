@@ -2102,23 +2102,35 @@ assume_32bit_indexing: bool = False
 # no guard: one variant that serves every size, at the cost of 64-bit index math.
 avoid_32bit_indexing_guards: bool = False
 
-# When the sizes of a kernel cannot be proven to fit in int32, compile it with both
+# When the sizes of a kernel cannot be proven to fit in int32, generate it with both
 # 32-bit and 64-bit indexing and have the wrapper launch the 32-bit kernel whenever every
-# size fits, instead of guarding on the sizes. Costs a second compile of each covered
-# kernel (of every variant, with triton.multi_kernel). The 64-bit kernel is generated
-# with hints past int32 (codegen/simd.py _int64_kernel_hint_overrides): its size_hints,
-# from which its autotuning configs are generated, and the other hint-based choices
-# made while generating it. Choices made before that keep the example's hints, e.g.
+# size fits, instead of guarding on the sizes. Costs a second codegen of each covered
+# kernel (of every variant, with triton.multi_kernel); Triton compiles the 64-bit kernel
+# only on its first launch, when a size first passes int32, or with the graph in a
+# compile with torch._functorch.config.bundled_autograd_cache, which saves it into an
+# artifact; see Kernel.compile_on_first_launch. The 64-bit
+# kernel is generated with hints past int32, see codegen/simd.py
+# _int64_kernel_hint_overrides: its size_hints, from which its autotuning configs are
+# generated, and the other hint-based choices made while generating it. Choices made
+# before that keep the example's hints, e.g.
 # Reduction.num_splits at lowering and the memory-coalescing analysis that ranks
 # tilings. If the example inputs already exceed int32, only the 64-bit kernel is built,
 # as without this flag. Unbacked sizes, which have no hint to guard on, already get one
-# 64-bit kernel with no guard; for them, this adds the second compile to get 32-bit
+# 64-bit kernel with no guard; for them, this adds the second codegen to get 32-bit
 # speed when the sizes fit.
 # So far covers Triton pointwise and reduction kernels from the main SIMD codegen path.
 # Takes precedence over avoid_32bit_indexing_guards for the kernels it covers;
 # assume_32bit_indexing takes precedence over it. Not applied with the cpp or FX
 # wrapper or triton.autotune_at_compile_time.
 dual_index_dtype_kernels: bool = False
+
+# With dual_index_dtype_kernels, generate a kernel's body once, with placeholders for
+# the index dtype, and make its int32 and int64 versions as copies of that kernel,
+# instead of generating the body twice from the nodes. This covers most kernels, not
+# all: when the body depends on the index dtype in another way, the int64 version is
+# generated from the nodes. See
+# Note [Shared body for the int32 and int64 versions] in codegen/simd.py.
+dual_index_dtype_shared_body: bool = True
 
 # For the user-written Triton kernels compiled with the model, ignore the unsupported
 # arguments passed to the @triton.autotune in the user's code; this is unsafe, as
@@ -2459,6 +2471,11 @@ class triton:
     Config specific to codegen/triton.py
     """
 
+    # Emit reductions reading the kernel module's REDUCTION_ORDER global
+    # (default None, inheriting Triton's default) so a plugin can pick per kernel.
+    per_kernel_reduction_order: bool = (
+        os.environ.get("TORCHINDUCTOR_PER_KERNEL_REDUCTION_ORDER", "0") == "1"
+    )
     # torchTLX enablement. None (off) means TLX is never considered (standard
     # Inductor behavior); "allow" lets TLX compete via autotuning; "force"
     # uses only TLX templates plus forced epilogue fusion. Also a no-op
@@ -3927,6 +3944,13 @@ class lookup_table:
 
 class test_configs:
     force_extern_kernel_in_multi_template: bool = False
+
+    # Raise on reads of an unfrozen FlexibleLayout's strides; see
+    # Note [FlexibleLayout strides] in ir.py. Off in production; inductor tests opt in
+    # via torch/_inductor/test_case.py.
+    strict_flexible_layout_strides = (
+        os.environ.get("TORCHINDUCTOR_STRICT_FLEXIBLE_LAYOUT_STRIDES", "0") == "1"
+    )
 
     # Force custom op autotuning choice selection:
     # - None: normal autotuning (default)

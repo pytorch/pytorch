@@ -88,10 +88,17 @@ from .base import (
 from .constant import ConstantVariable
 from .functions import (
     NestedUserFunctionVariable,
+    unimplemented_undecidable_method_receiver,
     UserFunctionVariable,
     UserMethodVariable,
 )
-from .object_protocol import mro_attr_source, python_constant_repr_impl
+from .object_protocol import (
+    guard_mro_absent,
+    mro_attr_source,
+    mro_lookup,
+    python_constant_repr_impl,
+    vt_identity_compare,
+)
 from .user_defined import (
     call_random_fn,
     is_standard_delattr,
@@ -223,16 +230,27 @@ class SuperVariable(VariableTracker):
         # pyrefly: ignore [unbound-name]
         for index in range(start_index, len(search_mro)):
             # Don't call getattr, just check the __dict__ of the class
-            if resolved_getattr := search_mro[index].__dict__.get(name, NO_SUCH_SUBOBJ):
-                if resolved_getattr is not NO_SUCH_SUBOBJ:
-                    # Equivalent of something like type(L['self']).__mro__[1].attr_name
-                    if type_to_use_source:
-                        source = AttrSource(
-                            GetItemSource(TypeMROSource(type_to_use_source), index),
-                            name,
-                        )
-                    return resolved_getattr, source
+            resolved_getattr = search_mro[index].__dict__.get(name, NO_SUCH_SUBOBJ)
+            if resolved_getattr is not NO_SUCH_SUBOBJ:
+                # Equivalent of something like type(L['self']).__mro__[1].attr_name
+                if type_to_use_source:
+                    source = AttrSource(
+                        GetItemSource(TypeMROSource(type_to_use_source), index),
+                        name,
+                    )
+                return resolved_getattr, source
 
+        if mro_lookup(super, name) is NO_SUCH_SUBOBJ:
+            # super_getattro falls back to PyObject_GenericGetAttr on the super
+            # object, which has no such attribute either.
+            if type_to_use_source:
+                stop = len(search_mro)
+                guard_mro_absent(
+                    tx, type_to_use, type_to_use_source, name, stop, start_index
+                )
+            msg = f"'super' object has no attribute '{name}'"
+            kwargs = {"name": variables.ConstantVariable.create(name)}
+            raise_observed_exception(AttributeError, tx, args=[msg], kwargs=kwargs)
         unimplemented(
             gb_type="Unable to resolve super getattr",
             context="",
@@ -1763,6 +1781,9 @@ class CallMethodVariable(VariableTracker):  # noqa: RVT001
     def as_python_constant(self) -> Any:
         return getattr(self.obj.as_python_constant(), self.method_name)
 
+    # The receiver itself, not the constant copy as_python_constant would give.
+    tp_getset = {"__self__": GetSet(lambda s, _: s.obj, readonly_setter)}
+
     def tp_hash_impl(self, tx: "InstructionTranslatorBase") -> tuple[int, bool]:
         try:
             return hash(self.as_python_constant()), False
@@ -1796,6 +1817,29 @@ class CallMethodVariable(VariableTracker):  # noqa: RVT001
 
     def tp_repr_impl(self, tx: "InstructionTranslatorBase") -> VariableTracker:
         return python_constant_repr_impl(self, tx)
+
+    def tp_richcompare_impl(
+        self, tx: "InstructionTranslatorBase", other: VariableTracker, op: str
+    ) -> VariableTracker:
+        # meth_richcompare / method_richcompare: only == and != against another
+        # bound method; equal iff the names resolve to the same function on
+        # their types and the receivers are the same object.
+        if op not in ("__eq__", "__ne__") or not isinstance(other, CallMethodVariable):
+            return variables.ConstantVariable.create(NotImplemented)
+        fn = mro_lookup(self.obj.python_type(), self.method_name)
+        other_fn = mro_lookup(other.obj.python_type(), other.method_name)
+        if fn is NO_SUCH_SUBOBJ or other_fn is NO_SUCH_SUBOBJ:
+            # A receiver whose python_type() does not hold the method, e.g.
+            # AutogradFunctionVariable.apply: fall back to the name.
+            equal = self.method_name == other.method_name
+        else:
+            equal = fn is other_fn
+        if equal:
+            same_self = vt_identity_compare(self.obj, other.obj)
+            if same_self is None:
+                unimplemented_undecidable_method_receiver(self, other, op)
+            equal = same_self.as_python_constant()
+        return variables.ConstantVariable.create(equal if op == "__eq__" else not equal)
 
 
 class PythonModuleVariable(VariableTracker):
@@ -1870,7 +1914,11 @@ class TypingVariable(VariableTracker):
                 explanation=f"Cannot subscript typing construct {self.value} with a non-constant key.",
                 hints=[*graph_break_hints.SUPPORTABLE],
             )
-        new_typing = cast(Any, self.value)[key.as_python_constant()]
+        try:
+            new_typing = cast(Any, self.value)[key.as_python_constant()]
+        except Exception as e:
+            # e.g. a TypeError for the wrong number of type arguments.
+            raise_observed_exception(type(e), tx, args=list(e.args))
         return VariableTracker.build(tx, new_typing)
 
     def tp_richcompare_impl(
@@ -1913,8 +1961,11 @@ class TypingVariable(VariableTracker):
         if not other.is_python_constant():
             return VariableTracker.build(tx, NotImplemented)
         other_val = other.as_python_constant()
-        # pyrefly: ignore[bad-argument-count]
-        result = type(self.value).__or__(self.value, other_val)
+        # A reflected `other | self` runs self's __ror__, which keeps `other` first.
+        method = getattr(type(self.value), "__ror__" if reverse else "__or__", None)
+        if method is None:
+            return VariableTracker.build(tx, NotImplemented)
+        result = method(self.value, other_val)
         if result is NotImplemented:
             return VariableTracker.build(tx, NotImplemented)
         return VariableTracker.build(tx, result)

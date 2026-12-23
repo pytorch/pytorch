@@ -880,12 +880,7 @@ class CustomOpDef:
         if not schema._is_view_op():
             # Bumps the version of each mutated argument, then redispatches
             # past ADInplaceOrView, in C++.
-            mutated_args = [
-                i
-                for i, a in enumerate(schema.arguments)
-                if a.alias_info is not None and a.alias_info.is_write
-            ]
-            self._lib.m.register_mutation_version_bump(self._name, mutated_args)  # type: ignore[union-attr]
+            self._lib.m.register_mutation_version_bump(self._name)  # type: ignore[union-attr]
             return
 
         self._lib.m.register_ad_inplace_or_view_fallback(self._name)  # type: ignore[union-attr]

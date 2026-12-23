@@ -1385,6 +1385,11 @@ class TestSqAssItem(torch._dynamo.test_case.TestCase):
             lst[::0] = [10, 20]
 
     @make_dynamo_test
+    def test_error_range_slice_step_zero(self):
+        with self.assertRaisesRegex(ValueError, "slice step cannot be zero"):
+            range(5)[::0]
+
+    @make_dynamo_test
     def test_error_extended_slice_size_mismatch(self):
         lst = [1, 2, 3, 4, 5]
         with self.assertRaisesRegex(
