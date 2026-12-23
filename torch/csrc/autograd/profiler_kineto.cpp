@@ -478,11 +478,6 @@ void onFunctionExitImpl(
   }
   kineto_ctx_ptr->event_->basic_fields_.end_tid_ =
       at::RecordFunction::currentThreadId();
-#ifdef USE_MPS
-  if (auto& kernels = kineto_ctx_ptr->metal_kernels_) {
-    kineto_ctx_ptr->event_->basic_fields_.metal_kernels_ = kernels->close();
-  }
-#endif
   if (fn.isNcclMeta()) {
     auto& metadata = *kineto_ctx_ptr->event_->collective_meta_;
     torch::profiler::impl::SaveNcclMetaConfig nccl_meta_config{
@@ -1364,13 +1359,6 @@ TYPED_ATTR(TorchOp, fwdThreadId, e.sequence_number_ >= 0 ? e.forward_tid_ : 0)
 TYPED_ATTR(TorchOp, scope, static_cast<uint8_t>(e.scope_))
 TYPED_ATTR(TorchOp, hasModuleHierarchy, !e.jit_modules_.empty())
 TYPED_ATTR(TorchOp, isAsync, e.is_async_)
-#ifdef USE_MPS
-TYPED_ATTR(TorchOp, metalKernels, e.metal_kernels_)
-#else
-std::vector<std::string> KinetoEvent::metalKernels() const {
-  return {};
-}
-#endif
 
 extra_meta_t KinetoEvent::extraMeta() const {
   extra_meta_t out;

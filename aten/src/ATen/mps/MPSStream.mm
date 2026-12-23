@@ -3,7 +3,6 @@
 #include <ATen/mps/MPSAllocatorInterface.h>
 #include <ATen/mps/MPSProfiler.h>
 #include <ATen/mps/MPSStream.h>
-#include <ATen/mps/MetalKernelNames.h>
 #include <c10/metal/error.h>
 #include <c10/util/CallOnce.h>
 #include <c10/util/irange.h>
@@ -22,37 +21,6 @@
 - (void)commitAndContinue {
   _willCommitAndContinue();
   [super commitAndContinue];
-}
-@end
-
-// Forward all bindings to the stream's encoder. A pipeline can be dispatched
-// multiple times, or selected without ever being dispatched.
-@interface MPSProfilingEncoder : NSObject
-@property(nonatomic, assign) id<MTLComputeCommandEncoder> encoder;
-@end
-
-@implementation MPSProfilingEncoder {
-  std::string _kernel;
-}
-- (id)forwardingTargetForSelector:(SEL)selector {
-  return _encoder;
-}
-- (void)setComputePipelineState:(id<MTLComputePipelineState>)pipeline {
-  _kernel = pipeline.label.UTF8String ?: "";
-  [_encoder setComputePipelineState:pipeline];
-}
-- (void)recordDispatch {
-  if (!_kernel.empty()) {
-    at::mps::MetalKernelNames::record(_kernel);
-  }
-}
-- (void)dispatchThreads:(MTLSize)grid threadsPerThreadgroup:(MTLSize)group {
-  [_encoder dispatchThreads:grid threadsPerThreadgroup:group];
-  [self recordDispatch];
-}
-- (void)dispatchThreadgroups:(MTLSize)grid threadsPerThreadgroup:(MTLSize)group {
-  [_encoder dispatchThreadgroups:grid threadsPerThreadgroup:group];
-  [self recordDispatch];
 }
 @end
 
@@ -126,21 +94,13 @@ id<MTLDevice> MPSStream::device() const {
   return [_commandQueue device];
 }
 
-id<MTLComputeCommandEncoder> MPSStream::commandEncoder(bool recordKernelNames) {
+id<MTLComputeCommandEncoder> MPSStream::commandEncoder() {
   if (!_commandEncoder) {
     _commandEncoder = [commandBuffer() computeCommandEncoder].retain;
   }
   ++_kernelsSinceCommit;
   markWorkEncoded();
 
-  if (C10_UNLIKELY(recordKernelNames && MetalKernelNames::active())) {
-    if (!_profilingEncoder) {
-      auto profiler = [MPSProfilingEncoder new];
-      profiler.encoder = _commandEncoder;
-      _profilingEncoder = (id<MTLComputeCommandEncoder>)profiler;
-    }
-    return _profilingEncoder;
-  }
   return _commandEncoder;
 }
 
@@ -231,8 +191,6 @@ void MPSStream::commitAndContinue() {
 void MPSStream::endKernelCoalescing() {
   if (_commandEncoder) {
     [_commandEncoder endEncoding];
-    [_profilingEncoder release];
-    _profilingEncoder = nil;
     [_commandEncoder release];
     _commandEncoder = nil;
   }

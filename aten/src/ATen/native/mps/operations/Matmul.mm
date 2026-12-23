@@ -1103,7 +1103,7 @@ static Tensor& tiled_bmm_out_mps_impl(const Tensor& batch1, const Tensor& batch2
   dispatch_sync_with_rethrow(mpsStream->queue(), ^() {
     @autoreleasepool {
       mpsStream->endKernelCoalescing();
-      id<MTLComputeCommandEncoder> computeEncoder = mpsStream->commandEncoder(/*recordKernelNames=*/false);
+      id<MTLComputeCommandEncoder> computeEncoder = mpsStream->commandEncoder();
 
       uint64_t originalBatchSize = batch1.sizes().size() > 2 ? batch1.size(0) : 1;
       uint64_t aRows = batch1.size(-2);

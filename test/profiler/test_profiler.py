@@ -3590,7 +3590,7 @@ children = [child for scope in cpu_scopes for child in scope.cpu_children]
 benchmark_device_us = 0
 while children:
     event = children.pop()
-    benchmark_device_us += sum(k.duration for k in event.kernels if k.duration is not None)
+    benchmark_device_us += sum(k.duration for k in event.kernels)
     children.extend(event.cpu_children)
 with open(sys.argv[1], "w") as f:
     json.dump([len(cpu_scopes), raw_device_us, benchmark_device_us], f)

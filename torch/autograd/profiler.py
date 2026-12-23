@@ -716,7 +716,6 @@ class profile:
         # whose correlation id is 0
         frontend_function_events = []
         device_corr_map: dict[int, list[FunctionEvent]] = {}
-        mps_built = torch.backends.mps.is_built()
         max_evt_id = 0
         for kineto_event in result_events:
             if _check_timeout():
@@ -802,9 +801,6 @@ class profile:
                     if cuda_time > 0:
                         fe.append_kernel(fe.name, fe.device_index, cuda_time)
                         fe.is_legacy = True
-                if mps_built:
-                    for name in kineto_event.metal_kernels():
-                        fe.append_kernel(name, 0, None)
             all_function_events.append(fe)
             corr_id = kineto_event.linked_correlation_id()
             if corr_id > 0:

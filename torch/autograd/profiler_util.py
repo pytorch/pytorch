@@ -126,10 +126,7 @@ class EventList(list):
                     and len(self[idx].cpu_parent.cpu_children) == 1
                 ):
                     self[idx].cpu_parent.cpu_children = self[idx].cpu_children
-                    # lift kernels up, keeping the launch names the parent recorded itself
-                    parent = self[idx].cpu_parent
-                    launches = [k for k in parent.kernels if k.duration is None]
-                    parent.kernels = launches + self[idx].kernels
+                    self[idx].cpu_parent.kernels = self[idx].kernels  # lift kernels up
                     for ch in self[idx].cpu_children:
                         ch.cpu_parent = self[idx].cpu_parent
                     to_delete.add(idx)
@@ -324,9 +321,7 @@ class EventList(list):
                         else f'" node_id:{evt.node_id}, thread_id:{evt.thread} "',
                     )
                 )
-                for kernel in evt.kernels:
-                    if kernel.duration is None:
-                        continue
+                for _ in evt.kernels:
                     # 's' and 'f' draw Flow arrows from
                     # the CPU launch to the GPU kernel
                     f.write(
@@ -694,7 +689,6 @@ class FunctionEvent(FormattedTimesMixin):
         thread (int): Thread ID where the operation started.
         fwd_thread (int): Thread ID of the corresponding forward operation.
         kernels (List[Kernel]): List of device kernels launched by this operation.
-            Duration is in microseconds or ``None`` when only the launch name is known.
         count (int): Number of times this event was called (usually 1).
         cpu_children (List[FunctionEvent]): Direct CPU child operations.
         cpu_parent (FunctionEvent): Direct CPU parent operation.
@@ -941,11 +935,14 @@ class FunctionEvent(FormattedTimesMixin):
         if self.is_async or not self.use_device:
             return 0
         if self.device_type == DeviceType.CPU:
-            total = sum(k.duration for k in self.kernels if k.duration is not None)
             if not self.is_legacy:
                 # account for the kernels in the children ops
-                total += sum(ch.device_time_total for ch in self.cpu_children)
-            return total
+                return sum(kinfo.duration for kinfo in self.kernels) + sum(
+                    ch.device_time_total for ch in self.cpu_children
+                )
+            else:
+                # each legacy cpu events has a single (fake) kernel
+                return sum(kinfo.duration for kinfo in self.kernels)
         else:
             if self.device_type not in [
                 DeviceType.CUDA,

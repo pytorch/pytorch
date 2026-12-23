@@ -43,6 +43,8 @@ enum class C10_API_ENUM RecordScope : uint8_t {
   // Scopes for static runtime, a specialized TorchScript interpreter
   STATIC_RUNTIME_OP,
   STATIC_RUNTIME_MODEL,
+  // Metal kernel dispatched by an op
+  METAL_KERNEL,
   NUM_SCOPES, // must be the last in the list
 };
 

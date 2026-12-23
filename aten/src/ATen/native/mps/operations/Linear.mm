@@ -46,7 +46,7 @@ static void _mps_linear_nograph(const Tensor& input, const Tensor& weight, const
     @autoreleasepool {
       mpsStream->endKernelCoalescing();
 
-      auto computeEncoder = mpsStream->commandEncoder(/*recordKernelNames=*/false);
+      auto computeEncoder = mpsStream->commandEncoder();
       auto commandBuffer = mpsStream->commandBuffer();
 
       const auto mpsDataType = getMPSDataType(weight.scalar_type());
