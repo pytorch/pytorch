@@ -890,7 +890,12 @@ class TestTransformersAccelerator(NNTestCase):
             ) for pair in input_mask_pairs
         ]
 
-        maybe_autocast = torch.autocast(torch.device(device).type, dtype=torch.float16) if use_autocast else contextlib.nullcontext()
+        device_type = torch.device(device).type
+        maybe_autocast = (
+            torch.autocast(device_type, dtype=torch.float16)
+            if use_autocast and device_type != "cpu"
+            else contextlib.nullcontext()
+        )
         with maybe_autocast:
             if (
                 torch._dynamo.config.use_cpp_fake_tensor
