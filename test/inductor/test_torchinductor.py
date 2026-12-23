@@ -10351,6 +10351,21 @@ def forward(self, arg0_1: "Sym(s77)", arg1_1: "Sym(s27)", arg2_1: "Sym(s53)", ar
             ignore_empty_lines=True,
         )
 
+    def test_index_empty_dim_with_unbacked_index(self):
+        # https://github.com/pytorch/pytorch/issues/210879
+        def fn(x, counts):
+            return torch.repeat_interleave(x, counts, dim=0)
+
+        with torch._dynamo.config.patch(
+            capture_dynamic_output_shape_ops=True, capture_scalar_outputs=True
+        ):
+            for n in (0, 3):
+                with self.subTest(n=n):
+                    torch._dynamo.reset()
+                    self.common(
+                        fn, (torch.ones(n, 3), torch.ones(n, dtype=torch.int64) * 2)
+                    )
+
     def test_cat_of_loops_and_extern_kernel(self):
         class M(torch.nn.Module):
             def __init__(

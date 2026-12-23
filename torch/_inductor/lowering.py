@@ -5340,7 +5340,14 @@ def index_impl_helper(x, indices, check, wrap_neg=True):
     x_size = x.get_size()
 
     indexed_size = [x_size[i] for i in range(len(indices)) if indices[i] is not None]
-    if check and 0 in indexed_size and 0 not in tensor_size:
+    # Indexing a size-0 dim is only an error if the index is known to be non-empty.
+    # The index size may be unbacked (e.g. from repeat_interleave or nonzero) and
+    # still be 0 at runtime: https://github.com/pytorch/pytorch/issues/210879
+    if (
+        check
+        and 0 in indexed_size
+        and all(V.graph.sizevars.statically_known_gt(s, 0) for s in tensor_size)
+    ):
         raise IndexError("index is out of bounds for dimension with size 0")
 
     indexed_size = [x_size[i] for i in range(len(indices))]
