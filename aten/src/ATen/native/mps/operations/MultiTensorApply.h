@@ -2,20 +2,11 @@
 #include <ATen/core/Tensor.h>
 #include <ATen/mps/MPSProfiler.h>
 #include <ATen/native/mps/OperationUtils.h>
+#include <ATen/native/mps/kernels/MultiTensorApply.h>
 
 static_assert(sizeof(bool) == 1);
 
 namespace at::native::mps {
-
-static constexpr int64_t kChunkSize = 65536;
-static constexpr int64_t kmaxThreadGroups = 32;
-static constexpr int64_t kmaxTensors = 32;
-
-struct MetadataArguments { // the size of this struct must be less than 4 kilobytes
-  uint64_t numels[kmaxTensors];
-  uint64_t threadgroup_to_tensor[kmaxThreadGroups];
-  uint64_t threadgroup_to_chunk[kmaxThreadGroups];
-};
 
 struct FusedAdamEncodingFunctor {
   void operator()(id<MTLComputeCommandEncoder>& computeEncoder,
@@ -225,7 +216,7 @@ static void multi_tensor_apply_for_fused_optimizer(const std::string& kernel_nam
         tensor_loc++;
 
         const auto numel = tensor_lists[0][tensor_index].numel();
-        const auto chunks = numel / kChunkSize + (numel % kChunkSize != 0);
+        const auto chunks = numel / kMultiTensorChunkSize + (numel % kMultiTensorChunkSize != 0);
         TORCH_CHECK(chunks > -1);
 
         for (const auto& chunk : c10::irange(chunks)) {
@@ -336,7 +327,7 @@ void multi_tensor_apply(const std::string& kernel_name,
         tensor_loc++;
 
         const auto numel = tensor_lists[0][t].numel();
-        const auto chunks = numel / kChunkSize + ((numel % kChunkSize) ? 1 : 0);
+        const auto chunks = numel / kMultiTensorChunkSize + ((numel % kMultiTensorChunkSize) ? 1 : 0);
 
         // process tensor in chunks based on max chunk size
         for (uint chunk = 0; chunk < chunks; chunk++) {
