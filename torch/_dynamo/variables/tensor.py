@@ -101,6 +101,7 @@ from .constant import ConstantVariable
 from .lists import ListIteratorVariable, SizeVariable
 from .object_protocol import python_constant_repr_impl
 from .script_object import CustomClassObjectVariable
+from .torch_schema import torch_op_mutates_first_arg
 from .user_defined import UserDefinedClassVariable, UserDefinedObjectVariable
 
 
@@ -152,6 +153,8 @@ supported_comparison_ops = {
     **supported_tensor_comparison_ops,
     **supported_const_comparison_ops,
 }
+
+
 supported_tensor_comparison_op_values = dict.fromkeys(
     supported_tensor_comparison_ops.values()
 )
@@ -532,6 +535,8 @@ class TensorVariable(VariableTracker):
             and version_after is not None
             and version_after > version_before
         ):
+            if tx.output.side_effects.is_reconstructing_generator():
+                tx.output.side_effects.check_allowed_side_effect(self)
             self.synchronize_attributes(tx)
             tx.output.check_input_mutation_on_current_stream(tx)
 
@@ -1269,6 +1274,12 @@ class TensorVariable(VariableTracker):
             return dispatch_torch_function(
                 tx, func_var, tuple([self] + list(args)), kwargs
             )
+
+        if (
+            tx.output.side_effects.is_reconstructing_generator()
+            and torch_op_mutates_first_arg(name)
+        ):
+            tx.output.side_effects.check_allowed_side_effect(self)
 
         # Declarative named-method dispatch (tp_methods). Mirrors CPython's
         # tp_methods table: arity (derived from CPython's ml_flags) is checked
@@ -2872,6 +2883,9 @@ class TensorVariable(VariableTracker):
                         "the mutation out of `torch.compile` region",
                     ],
                 )
+
+        if tx.output.side_effects.is_reconstructing_generator():
+            tx.output.side_effects.check_allowed_side_effect(self)
 
         # Remove the old reference in tracked fakes - if we don't do this,
         # .data value size/shape differences cause tracked fakes to produce
