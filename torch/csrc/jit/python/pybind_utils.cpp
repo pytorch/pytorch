@@ -933,6 +933,8 @@ py::object invokeOperatorFromPython(
   END_HANDLE_TH_ERRORS_PYBIND
 }
 
+// PyObject dispatch's fast path collects overloaded arguments the same way
+// (pyobject_dispatch_handle_torch_function in python_dispatch.cpp).
 std::optional<py::object> _maybe_handle_torch_function(
     const std::string& ns,
     const std::string& method_name,

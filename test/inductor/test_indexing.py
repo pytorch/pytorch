@@ -286,13 +286,13 @@ class TestIndexingSimplification(InductorTestCase):
                 features=SIMDKernelFeatures([], xnumel, rnumel),
                 override_persistent_reduction=False,
                 override_cooperative_reduction=False,
+                override_index_dtype=torch.int64,
             )
 
             with V.set_kernel_handler(kernel):
                 x_index = kernel.range_trees[0].full_range().symbol()
                 self.assertTrue(_index_expr_fits_in_int32(x_index))
                 self.assertFalse(_index_expr_fits_in_int32(x_index + 2**31))
-                kernel._index_dtype = torch.int64
                 with config.patch({"triton.mask_aware_index_simplification": True}):
                     narrowed = TritonKernelOverrides.value_expr(x_index, torch.int32)
                     out_of_range = TritonKernelOverrides.value_expr(
@@ -318,7 +318,8 @@ class TestIndexingSimplification(InductorTestCase):
 
         native, native_kernels = compile_kernels(False)
         actual, kernels = compile_kernels(True)
-        self.assertEqual(native, actual, atol=0, rtol=0)
+        # Different reduction configs per compile can change the summation order.
+        self.assertEqual(native, actual)
         self.assertEqual(fn(x), actual, atol=1e-2, rtol=1e-4)
         native_split = next(kernel for kernel in native_kernels if "ks0*x0" in kernel)
         narrowed_split = next(kernel for kernel in kernels if "ks0*x0" in kernel)
