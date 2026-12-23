@@ -17,10 +17,8 @@ from torch._higher_order_ops.scan import _fake_scan, scan
 from torch._higher_order_ops.switch import switch
 from torch._inductor.custom_graph_pass import CustomGraphPass
 from torch._inductor.test_case import TestCase
-from torch.testing._internal.common_device_type import instantiate_device_type_tests
 from torch.testing._internal.common_utils import (
     decorateIf,
-    HardwareClassification,
     instantiate_parametrized_tests,
     parametrize,
 )
@@ -2897,45 +2895,6 @@ instantiate_parametrized_tests(AssociativeScanTests)
 instantiate_parametrized_tests(ScanTests)
 instantiate_parametrized_tests(MapTests)
 instantiate_parametrized_tests(SwitchTests)
-
-
-class ControlDepsRandomOrderingTests(TestCase):
-    hw_classification = HardwareClassification.ACCELERATOR
-
-    @torch._inductor.config.patch(fallback_random=True)
-    def test_scan_fallback_random_control_deps(self, device):
-        def combine(carry, x):
-            out = torch.tanh(carry + x + torch.randn_like(x) + 2 * torch.randn_like(x))
-            return out, out.clone()
-
-        def fn(init, xs):
-            return scan(combine, init, xs)
-
-        init = torch.randn(2, 4, device=device)
-        xs = torch.randn(5, 2, 4, device=device)
-        compiled = torch.compile(fn, fullgraph=True)
-        torch.manual_seed(42)
-        expected = fn(init, xs)
-        torch.manual_seed(42)
-        self.assertEqual(compiled(init, xs), expected)
-
-    @torch._inductor.config.patch(fallback_random=True)
-    def test_map_fallback_random_control_deps(self, device):
-        def body(x):
-            return torch.tanh(x + torch.randn_like(x) + 2 * torch.randn_like(x))
-
-        def fn(xs):
-            return torch._higher_order_ops.map(body, xs)
-
-        xs = torch.randn(5, 2, 4, device=device)
-        compiled = torch.compile(fn, fullgraph=True)
-        torch.manual_seed(42)
-        expected = fn(xs)
-        torch.manual_seed(42)
-        self.assertEqual(compiled(xs), expected)
-
-
-instantiate_device_type_tests(ControlDepsRandomOrderingTests, globals())
 
 
 # CondTests cases that fail under the cpp wrapper: both declare an unbacked SymInt

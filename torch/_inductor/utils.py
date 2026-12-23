@@ -1576,7 +1576,7 @@ def get_kernel_metadata(
                 if layout is None:
                     return ""
                 shape_annotation = f"{stringify_shape(layout.size)}"
-                stride_annotation = f"{stringify_shape(layout.stride)}"
+                stride_annotation = f"{stringify_shape(layout.stride_hint())}"
                 # Under compile-on-one-rank, render the bare device type so this kernel
                 # provenance comment is byte-identical across ranks.
                 from torch.fx.experimental.proxy_tensor import _coor_enabled
@@ -3963,7 +3963,7 @@ def run_and_get_kernels(
 
     def load(key: str, *load_args: Any, **load_kwargs: Any) -> Any:
         if kernel_sources := load_kwargs.get("kernel_sources"):
-            module_level[key] = [src.strip() for _, src in kernel_sources.values()]
+            module_level[key] = [entry[1].strip() for entry in kernel_sources.values()]
         return orig_load(key, *load_args, **load_kwargs)
 
     with mock.patch.object(PyCodeCache, "load_by_key_path", load):
@@ -4452,7 +4452,7 @@ def is_dynamic(*args: object) -> bool:
             t, (ir.TensorBox, ir.StorageBox, ir.BaseView, ir.ComputedBuffer, ir.Buffer)
         ):
             if has_free_symbols(t.maybe_get_size() or ()) or has_free_symbols(
-                t.maybe_get_stride() or ()
+                t.maybe_get_stride_hint() or ()
             ):
                 return True
         elif not isinstance(t, ir.IRNode):

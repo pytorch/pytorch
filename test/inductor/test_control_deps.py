@@ -4,10 +4,14 @@ import contextlib
 from unittest.mock import patch
 
 import torch
+from torch._higher_order_ops.map import map as hop_map
+from torch._higher_order_ops.scan import scan
 from torch._inductor import config
 from torch._inductor.test_case import run_tests, TestCase as InductorTestCase
 from torch._inductor.utils import run_and_get_code
 from torch.testing import FileCheck
+from torch.testing._internal.common_device_type import instantiate_device_type_tests
+from torch.testing._internal.common_utils import parametrize
 from torch.testing._internal.inductor_utils import (
     GPU_TYPE,
     HAS_GPU_AND_TRITON,
@@ -37,334 +41,6 @@ def _scoped_add_one_lib(name):
 
 
 class TestControlDeps(InductorTestCase):
-    def test_control_deps_survives_retrace_with_autograd_key(self):
-        from torch._inductor.fx_passes.control_dependencies import (
-            control_deps,
-            preserve_node_ordering,
-        )
-        from torch.fx.experimental.proxy_tensor import make_fx
-        from torch.utils._ordered_set import OrderedSet
-
-        def f(x):
-            y = x + 1
-            torch.ops.aten._foreach_zero_.default([y])
-            return y
-
-        gm = make_fx(f)(torch.randn(4))
-        void_node = gm.graph.find_nodes(
-            op="call_function", target=torch.ops.aten._foreach_zero_.default
-        )[0]
-        add_node = gm.graph.find_nodes(
-            op="call_function", target=torch.ops.aten.add.Tensor
-        )[0]
-        preserve_node_ordering(gm.graph, {void_node: OrderedSet([add_node])})
-        gm.recompile()
-
-        retraced = make_fx(gm)(torch.randn(4))
-        cd_nodes = retraced.graph.find_nodes(op="call_function", target=control_deps)
-        self.assertEqual(len(cd_nodes), 1)
-        (dep,) = cd_nodes[0].args[0]
-        self.assertEqual(dep.target, torch.ops.aten.add.Tensor)
-        self.assertEqual(retraced(torch.randn(4)), torch.zeros(4))
-        x = torch.tensor([1.0, 2.0, 3.0, 4.0])
-        compiled = torch._inductor.compile(gm, [x])
-        self.assertEqual(compiled(x), torch.zeros(4))
-
-    def test_control_deps_eager_autograd(self):
-        from torch._inductor.fx_passes.control_dependencies import control_deps
-
-        x = torch.randn(4, requires_grad=True)
-        out = control_deps((x,), lambda t: t * 2, x)
-        self.assertTrue(out.requires_grad)
-        out.sum().backward()
-        self.assertEqual(x.grad, torch.full((4,), 2.0))
-
-    def test_control_deps_eager_functionalization(self):
-        from torch._inductor.fx_passes.control_dependencies import control_deps
-        from torch._subclasses.functional_tensor import (
-            FunctionalTensor,
-            FunctionalTensorMode,
-        )
-
-        x = torch.randn(4)
-        x0 = x.clone()
-        with FunctionalTensorMode():
-            functional_x = FunctionalTensor.to_functional(x)
-            out = control_deps(
-                (functional_x,), lambda t: t.add_(1), functional_x
-            ).from_functional()
-            updated_x = functional_x.from_functional()
-        self.assertEqual(out, x0 + 1)
-        self.assertEqual(updated_x, x0 + 1)
-        self.assertEqual(x, x0)
-
-    def test_control_deps_functionalization_preserves_alias(self):
-        from torch._inductor.fx_passes.control_dependencies import control_deps
-        from torch._subclasses.functional_tensor import (
-            FunctionalTensor,
-            FunctionalTensorMode,
-        )
-
-        x = torch.tensor([1.0])
-        with FunctionalTensorMode():
-            functional_x = FunctionalTensor.to_functional(x)
-            out = control_deps((functional_x,), lambda t: t, functional_x)
-            out.add_(1)
-            updated_x = functional_x.from_functional()
-            updated_out = out.from_functional()
-        self.assertEqual(updated_x, torch.tensor([2.0]))
-        self.assertEqual(updated_out, torch.tensor([2.0]))
-
-    def test_control_deps_proxy_dynamic_kwargs(self):
-        from torch._inductor.fx_passes.control_dependencies import control_deps
-        from torch.fx.experimental.proxy_tensor import make_fx
-
-        def sub(a, *, b):
-            return a + b
-
-        x = torch.randn(4)
-        y = torch.randn(4)
-        gm = make_fx(lambda a, b: control_deps((a,), sub, a, b=b))(x, y)
-        self.assertEqual(
-            len(gm.graph.find_nodes(op="call_function", target=control_deps)), 1
-        )
-        self.assertEqual(gm(x, y * 2), x + y * 2)
-
-    def test_control_deps_proxy_single_execution(self):
-        from torch._inductor.fx_passes.control_dependencies import control_deps
-        from torch.fx.experimental.proxy_tensor import make_fx
-
-        x = torch.zeros(4)
-        gm = make_fx(lambda t: control_deps((t,), lambda t: t.add_(1), t))(x)
-        self.assertEqual(
-            len(gm.graph.find_nodes(op="call_function", target=control_deps)), 1
-        )
-        self.assertEqual(x, torch.ones(4))
-
-    def test_control_deps_survives_user_mode_over_proxy(self):
-        from torch._inductor.fx_passes.control_dependencies import control_deps
-        from torch.fx.experimental.proxy_tensor import make_fx
-        from torch.utils._python_dispatch import TorchDispatchMode
-
-        class UserMode(TorchDispatchMode):
-            supports_higher_order_operators = True
-
-            def __torch_dispatch__(self, func, types, args=(), kwargs=None):
-                return func(*args, **(kwargs or {}))
-
-        x = torch.randn(4)
-        with UserMode():
-            gm = make_fx(lambda a: control_deps((a,), lambda t: t + 1, a))(x)
-        self.assertEqual(
-            len(gm.graph.find_nodes(op="call_function", target=control_deps)), 1
-        )
-        self.assertEqual(gm(x), x + 1)
-
-    def test_control_deps_traces_autograd_saved_tensors(self):
-        from torch._inductor.fx_passes.control_dependencies import control_deps
-        from torch.fx.experimental.proxy_tensor import make_fx
-
-        def f(x):
-            y = control_deps((x,), lambda t: (t + 1) * (t + 2), x)
-            return torch.autograd.grad(y.sum(), x)[0]
-
-        gm = make_fx(f)(torch.tensor([1.0, 2.0], requires_grad=True))
-        self.assertEqual(
-            gm(torch.tensor([3.0, 4.0], requires_grad=True)),
-            torch.tensor([9.0, 11.0]),
-        )
-
-    def test_control_deps_dispatch_modes(self):
-        from collections import defaultdict
-
-        from torch._inductor.fx_passes.control_dependencies import control_deps
-        from torch._subclasses.fake_utils import CrossRefFakeMode
-        from torch.utils._debug_mode import DebugMode
-        from torch.utils.checkpoint import _CachingTorchDispatchMode, CheckpointPolicy
-        from torch.utils.flop_counter import FlopCounterMode
-
-        def policy_fn(_ctx, _op, *args, **kwargs):
-            return CheckpointPolicy.PREFER_RECOMPUTE
-
-        x = torch.ones(2, 2)
-        weight = torch.ones(2, 2)
-        with _CachingTorchDispatchMode(policy_fn, defaultdict(dict)):
-            self.assertEqual(control_deps((x,), lambda t: t + 1, x), x + 1)
-        with CrossRefFakeMode():
-            self.assertEqual(control_deps((x,), lambda t: t + 1, x), x + 1)
-        with FlopCounterMode(display=False) as counter:
-            out = control_deps((x,), lambda t: t @ weight, x)
-        self.assertEqual(out, x @ weight)
-        self.assertGreater(counter.get_total_flops(), 0)
-        with DebugMode() as mode:
-            out = control_deps((x,), lambda t: t @ weight, x)
-        self.assertEqual(out, x @ weight)
-        self.assertIn(
-            torch.ops.aten.matmul.default,
-            [call.op for call in mode.operators if hasattr(call, "op")],
-        )
-
-    def test_control_deps_proxy_nested_args(self):
-        from operator import getitem
-
-        from torch._inductor.fx_passes.control_dependencies import control_deps
-        from torch.fx import traceback as fx_traceback
-        from torch.fx.experimental.proxy_tensor import make_fx
-
-        graph = torch.fx.Graph()
-        xs = graph.placeholder("xs")
-        other = graph.placeholder("other")
-        left = graph.call_function(getitem, (xs, 0))
-        right = graph.call_function(getitem, (xs, 1))
-        total = graph.call_function(torch.ops.aten.add.Tensor, (left, right))
-        graph.output(graph.call_function(torch.ops.aten.add.Tensor, (total, other)))
-        sub_gm = torch.fx.GraphModule(torch.nn.Module(), graph)
-
-        x = torch.ones(2)
-        y = torch.full((2,), 3.0)
-        with fx_traceback.preserve_node_meta():
-            gm = make_fx(lambda a, b: control_deps((a,), sub_gm, [a, a], b))(x, y)
-        self.assertEqual(
-            len(gm.graph.find_nodes(op="call_function", target=control_deps)), 1
-        )
-        self.assertEqual(gm(x, y), torch.full((2,), 5.0))
-
-        inner_gm = torch.fx.symbolic_trace(lambda t: t + 1)
-        gm = make_fx(lambda a: control_deps((a,), lambda t, m: m(t), a, inner_gm))(x)
-        self.assertEqual(
-            len(gm.graph.find_nodes(op="call_function", target=control_deps)), 1
-        )
-        self.assertEqual(gm(x), x + 1)
-
-    def test_control_deps_proxy_normalizes_additional_deps(self):
-        from torch._inductor.fx_passes.control_dependencies import control_deps
-        from torch.fx.experimental.proxy_tensor import make_fx
-
-        gm = make_fx(lambda a: control_deps([a], lambda t: t + 1, a))(torch.randn(4))
-        (node,) = gm.graph.find_nodes(op="call_function", target=control_deps)
-        self.assertIsInstance(node.args[0], tuple)
-
-    def test_control_deps_compile_functional_over_proxy(self):
-        from torch._inductor.fx_passes.control_dependencies import (
-            preserve_node_ordering,
-        )
-        from torch.fx.experimental.proxy_tensor import make_fx
-        from torch.utils._ordered_set import OrderedSet
-
-        def f(x):
-            y = x + 1
-            return y * 2
-
-        mul_op = torch.ops.aten.mul.Tensor
-        add_op = torch.ops.aten.add.Tensor
-        gm = make_fx(f)(torch.randn(4))
-        mul = gm.graph.find_nodes(op="call_function", target=mul_op)[0]
-        add = gm.graph.find_nodes(op="call_function", target=add_op)[0]
-        preserve_node_ordering(gm.graph, {mul: OrderedSet([add])})
-        gm.recompile()
-        x = torch.randn(4)
-        expected = gm(x)
-        compiled = torch._inductor.compile(gm, [x])
-        self.assertEqual(compiled(x), expected)
-
-    def test_control_deps_respects_no_dispatch(self):
-        from torch._inductor.fx_passes.control_dependencies import control_deps
-        from torch.fx.experimental.proxy_tensor import make_fx
-
-        def f(x):
-            y = x + 1
-            with torch._C._DisableTorchDispatch():
-                return control_deps((y,), lambda t: t + 1, y)
-
-        gm = make_fx(f)(torch.randn(4))
-        self.assertEqual(
-            len(gm.graph.find_nodes(op="call_function", target=control_deps)), 0
-        )
-
-    def test_control_deps_retrace_preserves_fallback_meta(self):
-        from torch._inductor.fx_passes.control_dependencies import (
-            control_deps,
-            preserve_node_ordering,
-        )
-        from torch._subclasses.functional_tensor import PythonFunctionalizeAPI
-        from torch.fx import traceback as fx_traceback
-        from torch.fx.experimental.proxy_tensor import make_fx
-        from torch.utils._ordered_set import OrderedSet
-
-        def f(x):
-            y = x + 1
-            return torch.neg(y)
-
-        neg_op = torch.ops.aten.neg.default
-        add_op = torch.ops.aten.add.Tensor
-        gm = make_fx(f)(torch.randn(4))
-        neg = gm.graph.find_nodes(op="call_function", target=neg_op)[0]
-        add = gm.graph.find_nodes(op="call_function", target=add_op)[0]
-        neg.meta["custom"] = {"fallback_to_eager": True}
-        neg.meta["stack_trace"] = "test_stack"
-        preserve_node_ordering(gm.graph, {neg: OrderedSet([add])})
-        gm.recompile()
-        with fx_traceback.preserve_node_meta():
-            retraced = make_fx(gm)(torch.randn(4))
-        cd_node = retraced.graph.find_nodes(op="call_function", target=control_deps)[0]
-        sub = getattr(retraced, cd_node.args[1].target)
-        neg2 = sub.graph.find_nodes(op="call_function", target=neg_op)[0]
-        self.assertEqual(neg2.meta.get("custom"), {"fallback_to_eager": True})
-        self.assertEqual(neg2.meta.get("stack_trace"), "test_stack")
-        with fx_traceback.preserve_node_meta():
-            functional_gm = make_fx(PythonFunctionalizeAPI().functionalize(retraced))(
-                torch.randn(4)
-            )
-        cd_node = functional_gm.graph.find_nodes(
-            op="call_function", target=control_deps
-        )[0]
-        retraced_sub_gm = getattr(functional_gm, cd_node.args[1].target)
-        neg2 = retraced_sub_gm.graph.find_nodes(
-            op="call_function", target=torch.ops.aten.neg.default
-        )[0]
-        self.assertEqual(neg2.meta.get("custom"), {"fallback_to_eager": True})
-        self.assertEqual(neg2.meta.get("stack_trace"), "test_stack")
-
-    def test_control_deps_graphmodule_kwargs_dynamic(self):
-        from torch._inductor.fx_passes.control_dependencies import control_deps
-        from torch.fx import traceback as fx_traceback
-        from torch.fx.experimental.proxy_tensor import make_fx
-
-        def sub(a, b):
-            return a + b
-
-        sub_gm = torch.fx.symbolic_trace(sub)
-        x = torch.randn(4)
-        y = torch.randn(4)
-        with fx_traceback.preserve_node_meta():
-            gm = make_fx(lambda a, b: control_deps((a,), sub_gm, a, b=b))(x, y)
-        self.assertEqual(
-            len(gm.graph.find_nodes(op="call_function", target=control_deps)), 1
-        )
-        self.assertEqual(gm(x, y * 2), x + y * 2)
-
-    def test_control_deps_graphmodule_kwargs_order(self):
-        from torch._inductor.fx_passes.control_dependencies import control_deps
-        from torch.fx import traceback as fx_traceback
-        from torch.fx.experimental.proxy_tensor import make_fx
-
-        def sub(a, b, c):
-            return a + 2 * b + 3 * c
-
-        sub_gm = torch.fx.symbolic_trace(sub)
-        x = torch.full((4,), 1.0)
-        y = torch.full((4,), 2.0)
-        z = torch.full((4,), 3.0)
-        with fx_traceback.preserve_node_meta():
-            gm = make_fx(lambda a, b, c: control_deps((a,), sub_gm, a, c=c, b=b))(
-                x, y, z
-            )
-        self.assertEqual(
-            len(gm.graph.find_nodes(op="call_function", target=control_deps)), 1
-        )
-        self.assertEqual(gm(x, y, z), torch.full((4,), 14.0))
-        self.assertEqual(gm(2 * x, y, z), torch.full((4,), 15.0))
-
     def test_control_deps_wraps_fallback_op(self):
         def fn(x):
             dependency = x + 1
@@ -1314,6 +990,67 @@ class TestControlDeps(InductorTestCase):
             result = torch.compile(fn, mode="reduce-overhead")(x, w)
         torch.accelerator.synchronize()
         torch.testing.assert_close(result, expected)
+
+    @requires_gpu()
+    def test_control_deps_in_scan_with_overlap_scheduling(self):
+        import torch.distributed as dist
+        from torch.distributed._functional_collectives import all_reduce, wait_tensor
+        from torch.testing._internal.distributed.fake_pg import FakeStore
+
+        def fn(x, w):
+            xs = torch.stack([x, x + 0.5, x + 1.0], dim=0)
+
+            def combine(carry, item):
+                a = wait_tensor(all_reduce(carry + item, "sum", dist.group.WORLD))
+                out = torch.tanh(a @ w) * 0.25
+                return out, out.clone()
+
+            final, ys = scan(combine, torch.zeros_like(x), xs)
+            return final.sum() + ys.sum()
+
+        dist.init_process_group("fake", store=FakeStore(), rank=0, world_size=2)
+        self.addCleanup(dist.destroy_process_group)
+        x = torch.randn(8, 8, device=GPU_TYPE)
+        w = torch.randn(8, 8, device=GPU_TYPE)
+        with config.patch(
+            {
+                "aten_distributed_optimizations.enable_overlap_scheduling": True,
+                "aten_distributed_optimizations.insert_overlap_deps": True,
+            }
+        ):
+            self.assertEqual(torch.compile(fn, fullgraph=True)(x, w), fn(x, w))
+
+
+class TestControlDepsRetrace(InductorTestCase):
+    @config.patch(fallback_random=True)
+    @parametrize("hop", ["scan", "map"])
+    def test_control_deps_in_scan_map_subgraph(self, device, hop):
+        def body(item):
+            r1 = torch.randn_like(item)
+            r2 = torch.randn_like(item)
+            return torch.tanh(item) * 0.25 + r1 - r2
+
+        def fn_scan(x):
+            def combine(carry, item):
+                out = body(carry + item)
+                return out, out.clone()
+
+            final, ys = scan(combine, torch.zeros_like(x), torch.stack([x, x + 0.5]))
+            return final.sum() + ys.sum()
+
+        def fn_map(x):
+            return hop_map(body, x)[0].sum()
+
+        fn = fn_scan if hop == "scan" else fn_map
+        x = torch.randn(8, 8, device=device)
+        compiled = torch.compile(fn, fullgraph=True)
+        torch.manual_seed(42)
+        expected = fn(x)
+        torch.manual_seed(42)
+        self.assertEqual(compiled(x), expected)
+
+
+instantiate_device_type_tests(TestControlDepsRetrace, globals())
 
 
 if __name__ == "__main__":

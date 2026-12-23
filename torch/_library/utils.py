@@ -664,9 +664,18 @@ def is_impure(
     Returns:
         bool: True if the callable has side effects, False otherwise
     """
-    # Import here to avoid circular dependencies
-    from torch._higher_order_ops.effects import _get_effect
-    from torch.fx.node import _side_effectful_functions
+    # Not imported at the top to avoid circular dependencies, nor here because
+    # this runs for every node of every graph.
+    _get_effect = torch._higher_order_ops.effects._get_effect
+    _side_effectful_functions = torch.fx.node._side_effectful_functions
+
+    if isinstance(op, OpOverload):
+        return (
+            op._schema.is_mutable
+            or op in _side_effectful_functions
+            or _get_effect(op) is not None
+            or (impure_random and getattr(op, "_nondeterministic_seeded", False))
+        )
 
     if isinstance(op, torch._ops.OpOverloadPacket):
         if op in _side_effectful_functions:
@@ -676,17 +685,6 @@ def is_impure(
             return is_impure(
                 default, args=args, kwargs=kwargs, impure_random=impure_random
             )
-
-    if isinstance(op, torch._ops.OpOverload):
-        schema = getattr(op, "_schema", None)
-        if schema is not None and schema.is_mutable:
-            return True
-
-        if op in _side_effectful_functions:
-            return True
-
-        if _get_effect(op) is not None:
-            return True
 
     if isinstance(op, torch._ops.HigherOrderOperator):
         if op in (

@@ -491,6 +491,43 @@ class TestCommon(TestCase):
         actual = torch.expm1(x.to(device)).cpu().double()
         self.assertEqual(actual, expected, atol=0, rtol=3e-7)
 
+    @dtypes(torch.float32, torch.float16, torch.bfloat16)
+    @parametrize("scalar", [1e39, -1e39, 3.4028235e38])
+    def test_binary_op_with_scalar_out_of_float_range(self, device, dtype, scalar):
+        # Like CPU, a double scalar out of float range becomes inf (or the largest float) instead of raising
+        if scalar == 3.4028235e38 and dtype != torch.float32:
+            self.skipTest("CPU makes this scalar inf in half/bfloat16, CUDA does not")
+        cpu_x = torch.tensor(
+            [
+                [0.0, 1.0, -2.5, 3.4028234663852886e38],
+                [math.inf, -math.inf, math.nan, -1.0],
+            ]
+        ).to(dtype)
+        dev_x = cpu_x.to(device)
+        cpu_s = torch.tensor(scalar, dtype=torch.float64)
+        for op in [torch.add, torch.sub, torch.lt, torch.eq]:
+            self.assertEqual(op(dev_x, scalar), op(cpu_x, scalar))
+            self.assertEqual(op(cpu_s, dev_x), op(cpu_s, cpu_x))
+            self.assertEqual(op(dev_x.t(), scalar), op(cpu_x.t(), scalar))
+            self.assertEqual(op(dev_x[0, :1], scalar), op(cpu_x[0, :1], scalar))
+
+    @parametrize("scalar", [complex(1e39, 0), complex(0, -1e39)])
+    def test_binary_op_with_complex_scalar_out_of_float_range(self, device, scalar):
+        cpu_z = torch.tensor(
+            [
+                [0.0, 1.0, -2.5, 3.4028234663852886e38],
+                [math.inf, -math.inf, math.nan, -1.0],
+            ]
+        ).to(torch.complex64)
+        dev_z = cpu_z.to(device)
+        cpu_s = torch.tensor(scalar, dtype=torch.complex128)
+        for op in [torch.mul, torch.eq]:
+            self.assertEqual(op(dev_z, scalar), op(cpu_z, scalar))
+            self.assertEqual(op(cpu_s, dev_z), op(cpu_s, cpu_z))
+            # On MPS the .t() and one-element cases skip the scalar fast path and read getMPSScalar
+            self.assertEqual(op(dev_z.t(), scalar), op(cpu_z.t(), scalar))
+            self.assertEqual(op(dev_z[0, :1], scalar), op(cpu_z[0, :1], scalar))
+
     @dtypes(torch.float32)
     @parametrize("op", ["elu", "celu", "selu"])
     def test_elu_small(self, device, dtype, op):
