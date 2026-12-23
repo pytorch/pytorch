@@ -233,15 +233,14 @@ _BMM_DOT_DECOMPOSE_DTYPES = (
 
 
 # Reductions a template epilogue can host, as they appear in the post-grad graph
-# (softmax, layer norm and logsumexp are decomposed by then).
+# (softmax, layer norm and logsumexp are decomposed by then; max/min over a dim
+# lower to arg reductions, which can't fuse).
 _EPILOGUE_REDUCTIONS = OrderedSet(
     [
         aten.sum,
         aten.mean,
         aten.amax,
         aten.amin,
-        aten.max,
-        aten.min,
         aten.var,
         aten.var_mean,
         aten.std,

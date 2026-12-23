@@ -1,6 +1,7 @@
 # Owner(s): ["module: dynamo"]
 """Tests for tp_richcompare_impl: unified comparison protocol in Dynamo."""
 
+import collections
 import operator
 
 import torch
@@ -379,6 +380,56 @@ class TpRichcompareTests(torch._dynamo.test_case.TestCase):
         a = MyObj()
         self._assert_all_cmp_equals(a, a, error_ops=self._ORDERING_OPS)
         self._assert_all_cmp_equals(a, MyObj(), error_ops=self._ORDERING_OPS)
+
+    def test_rich_compare_bool_truthiness(self):
+        """Containers test an element __eq__ result with PyObject_IsTrue."""
+
+        class Falsy:
+            def __bool__(self):
+                return False
+
+        class BoolRaises:
+            def __bool__(self):
+                raise KeyError("bool")
+
+        class Eq:
+            def __init__(self, result):
+                self.result = result
+
+            def __eq__(self, other):
+                return self.result
+
+            __hash__ = None
+
+        cases = {
+            "list_in": lambda: Eq([1]) in [1],
+            "int_in": lambda: Eq(2) in [1],
+            "one_in": lambda: Eq(1) in [1],
+            "int_items_in": lambda: (1, Eq(2)) in {1: 1}.items(),
+            "tuple_in": lambda: Eq([1]) in (1,),
+            "deque_in": lambda: Eq([1]) in collections.deque([1]),
+            "falsy_in": lambda: Eq(Falsy()) in [1, 2],
+            "items_in": lambda: (1, Eq([1])) in {1: 1}.items(),
+            "falsy_items_in": lambda: (1, Eq(Falsy())) in {1: 1}.items(),
+            "list_eq": lambda: [Eq(Falsy())] == [1],
+            "list_count": lambda: [1, 2].count(Eq([1])),
+            "raises_in": lambda: Eq(BoolRaises()) in [1],
+        }
+        for name, case in cases.items():
+
+            def fn(x, case=case):
+                try:
+                    return case()
+                except KeyError:
+                    return "KeyError"
+
+            with self.subTest(name):
+                expected = fn(None)
+                torch._dynamo.reset()
+                opt = torch.compile(fn, backend="eager", fullgraph=True)
+                actual = opt(torch.zeros(1))
+                self.assertIs(type(actual), type(expected))
+                self.assertEqual(actual, expected)
 
     # =====================================================================
     # Function / module comparison (identity-based)
@@ -2089,6 +2140,65 @@ class TpRichcompareTests(torch._dynamo.test_case.TestCase):
         a, b = r.random, r.random
         self.assertIsNot(a, b)
         self._assert_all_cmp_equals(a, b, error_ops=self._ORDERING_OPS)
+
+    def test_int_subclass_eq_sees_traced_attributes(self):
+        # int subclass instances are ConstantVariables; their __eq__/__lt__
+        # must be traced, not run on the real objects, which lack the
+        # attribute writes made in the graph.
+        class C(int):
+            def __new__(cls, foo):
+                self = int.__new__(cls)
+                self.foo = foo
+                return self
+
+            def __eq__(self, other):
+                return self.foo == other.foo
+
+            def __lt__(self, other):
+                return self.foo < other.foo
+
+            __hash__ = int.__hash__
+
+        def fn(t, a):
+            b = C(2)
+            a.foo = 2
+            return t + 1, a == b, b == a, a < b, C(1) < b, a != C(3)
+
+        def fn_inputs(t, a, b):
+            a.foo = 2
+            return t + 1, a == b, a < b
+
+        # Fresh inputs per run, so the compiled run starts from foo=1.
+        opt_fn = torch.compile(fn, backend="eager", fullgraph=True)
+        self.assertEqual(opt_fn(torch.ones(1), C(1)), fn(torch.ones(1), C(1)))
+        opt_fn_inputs = torch.compile(fn_inputs, backend="eager", fullgraph=True)
+        self.assertEqual(
+            opt_fn_inputs(torch.ones(1), C(1), C(2)),
+            fn_inputs(torch.ones(1), C(1), C(2)),
+        )
+
+    def test_int_subclass_eq_from_unrelated_class(self):
+        # bpo-37619: a slot wrapper taken from another class raises TypeError.
+        class A(int):
+            __eq__ = str.__eq__
+
+        def fn(t, a):
+            try:
+                a == a  # noqa: B015
+            except TypeError as e:
+                return t + 1, str(e)
+            return t + 1, None
+
+        self._assert_fn_matches_eager(fn, torch.ones(1), A())
+
+    def test_torch_version_compare_with_non_version(self):
+        # TorchVersion falls back to str comparison for a string that is not
+        # a version.
+        def fn(t):
+            v = torch.__version__
+            return t + 1, v == "parrot", v != "N/A", v >= "2.1"
+
+        self._assert_fn_matches_eager(fn, torch.ones(1))
 
 
 # =====================================================================

@@ -75,12 +75,15 @@ struct LoadedKernel {
 };
 
 syclDevicePtr_t callDataPtrMethod(PyObject* obj) {
-  auto ptr = THPObjectPtr{PyObject_GetAttrString(obj, "data_ptr")};
+  auto ptr = THPObjectPtr{
+      PyObject_GetAttr(obj, THPVariable_interned_strings.data_ptr)};
   TORCH_CHECK(
       ptr != nullptr,
       "Pointer argument must be either uint64 or have data_ptr method")
   auto empty_tuple = THPObjectPtr{PyTuple_New(0)};
+  TORCH_CHECK_PYTHON(empty_tuple);
   auto ret = THPObjectPtr{PyObject_Call(ptr, empty_tuple, nullptr)};
+  TORCH_CHECK_PYTHON(ret);
   TORCH_CHECK(
       THPUtils_checkLong(ret),
       "data_ptr method of Pointer object must return 64-bit int");

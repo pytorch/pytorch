@@ -607,7 +607,12 @@ try:
             #
             # Although there's also "QF_NIRA" (mixed integer-real arithmetic),
             # "QF_NRA" seems to work better on 'dynamo/test_dynamic_shapes.py'.
-            solver = z3.SolverFor("QF_NRA")
+            # Eliminate equalities before nonlinear search, for example by
+            # substituting dimensions defined in terms of other symbols.
+            # Retry the original goal if qfnra cannot decide after substitution.
+            solver = z3.OrElse(
+                z3.Then("solve-eqs", "qfnra", "fail-if-undecided"), "qfnra"
+            ).solver()
             # Set a timeout for finding a solution.
             solver.set(timeout=translation_validation_timeout())
 
