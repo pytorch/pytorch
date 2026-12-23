@@ -9297,6 +9297,52 @@ for dtype in (torch.int32, torch.int64):
 
         self.common(f, (torch.randn(20, 1024),))
 
+    def test_inplace_write_reads_target_through_dtype_view(self):
+        # x.view(torch.int16) is a fallback kernel, whose output is the memory
+        # of x under another name. A write to x whose value reads that name at
+        # another position needs the value in a buffer of its own first.
+        def halves(x):
+            return x.view(torch.int16)[..., ::2].to(torch.float32) + 1.0
+
+        def add(x):
+            x.add_(halves(x).transpose(0, 1).reshape(x.shape))
+            return x
+
+        def foreach_add(x):
+            torch._foreach_add_([x], [halves(x).transpose(0, 1).reshape(x.shape)])
+            return x
+
+        def copy_flipped(x):
+            x.copy_(halves(x).flip(0))
+            return x
+
+        def index_put(x):
+            idx = torch.arange(x.size(0) - 1, -1, -1, device=x.device)
+            x.index_put_((idx,), halves(x))
+            return x
+
+        def copy_after_index_put(x):
+            # The view is taken after a first mutation has renamed x.
+            x.index_put_((torch.arange(x.size(0), device=x.device),), x * 2.0)
+            x.copy_(halves(x).flip(0))
+            return x
+
+        # On a GPU tensors this small come out right even when one kernel reads
+        # and writes x, so count the kernels too: one computes the value, one
+        # writes it.
+        for fn, kernels in (
+            (add, 2),
+            (foreach_add, 2),
+            (copy_flipped, 2),
+            (index_put, 2),
+            (copy_after_index_put, 3),
+        ):
+            with self.subTest(fn=fn.__name__):
+                self.common(fn, (torch.randn(8, 4, 16),), check_lowp=False)
+                self.assertEqual(
+                    torch._inductor.metrics.generated_kernel_count, kernels
+                )
+
     def test_gather_scatter(self):
         def fn(node_feat, edge_index):
             src_node_feat = node_feat[edge_index[0]]

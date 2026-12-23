@@ -5463,7 +5463,9 @@ def index_put_impl_(self, indices, values, accumulate, check, may_realize=False)
                 )
             return False
 
-        if ir.try_get_name(self) in values.get_read_names() and not all(
+        name = ir.try_get_name(self)
+        sharing = V.graph.buffers_sharing_memory(name) if name is not None else ()
+        if any(read in sharing for read in values.get_read_names()) and not all(
             indice_slice_from_randperm(indice) for indice in indices
         ):
             # Fix issue: https://github.com/pytorch/pytorch/issues/138908

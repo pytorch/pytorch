@@ -6143,7 +6143,13 @@ class MutationLayoutSHOULDREMOVE(Layout):
         of the same buffer.
         """
         name = dst.get_name()
-        if name not in node.get_read_names():
+        read_names = node.get_read_names()
+        # The output of a fallback view op (aten.view.dtype, say) is the memory
+        # of dst under another name, and its index may count other elements.
+        sharing = V.graph.buffers_sharing_memory(name)
+        if any(read != name and read in sharing for read in read_names):
+            return False
+        if name not in read_names:
             return True
         with allow_accessing_flexible_strides():
             loader, indexer = node.make_loader(), dst.make_indexer()

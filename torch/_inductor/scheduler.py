@@ -7540,8 +7540,8 @@ class Scheduler:
                     raise AssertionError(
                         f"expected at most one mutation, got {len(buf.get_mutations())}"
                     )
-                for alt_name in buf.get_mutations():
-                    alt_name = rename(alt_name)
+                for real_name in buf.get_mutations():
+                    alt_name = rename(real_name)
                     is_ordering_only = buf.is_ordering_only()
                     if is_ordering_only:
                         add_user(alt_name, node, is_weak=True)
@@ -7552,8 +7552,22 @@ class Scheduler:
                     # this node must run after the prior writer
                     add_user(alt_name, node)
                     node.add_fake_dep(StarDep(alt_name, mode=node_mode))
-                    for user in name_to_users[alt_name].items:
-                        if user.get_name() == node.get_name():
+                    # Readers and writers through a view of the buffer (the
+                    # output of a fallback aten.view.dtype, say) are listed under
+                    # the names of the view: its own and that of its last mutation.
+                    names = OrderedSet([alt_name])
+                    sharing = V.graph.buffers_sharing_memory(real_name)
+                    if len(sharing) > 1:
+                        names.update(
+                            n for name in sharing for n in (name, rename(name))
+                        )
+                    users = {
+                        user.get_name(): user
+                        for name in names
+                        for user in name_to_users[name].items
+                    }
+                    for user_name, user in users.items():
+                        if user_name == node.get_name():
                             continue
 
                         if not isinstance(user.node, BaseSchedulerNode):
@@ -7570,7 +7584,7 @@ class Scheduler:
                             # buffer alive until after this mutation completes. Clones have
                             # independent storage, so we only need an ordering dependency
                             # (is_fake=True) that won't extend their buffer lifetime.
-                            is_alias = alt_name in out_buf.get_aliases()
+                            is_alias = out_buf.get_name() in sharing
                             node.add_fake_dep(
                                 WeakDep(
                                     other_name,
@@ -12309,7 +12323,17 @@ class Scheduler:
         if isinstance(node1, ForeachKernelSchedulerNode):
             relevant_reading_nodes = node1.snodes
         num_concurrent_reads = 0
+        sharing = V.graph.buffers_sharing_memory(real_name)
         for reading_node in relevant_reading_nodes:
+            # The output of a fallback view op (aten.view.dtype, say) is the same
+            # memory too, but its index may count other elements.
+            read_names = [
+                self.mutation_real_name.get(read.name, read.name)
+                for read in reading_node.read_writes.reads
+                if not isinstance(read, WeakDep)
+            ]
+            if any(name != real_name and name in sharing for name in read_names):
+                return False
             # A read of an earlier mutation of the same buffer (the output of an
             # index_put_ into it, say) reads the same memory under another name.
             relevant_reads = [

@@ -2080,6 +2080,32 @@ def forward(self, arg0_1: "f32[2][1]cpu"):
             name_to_users = eval(graph_inductor)
             self.assertNotEqual(name_to_users["buf1"], name_to_users["buf5"])
 
+    def test_inplace_write_after_op_writes_dtype_view(self):
+        # The op writes the memory of x under the name of its dtype view, so the
+        # copy into x has to wait for it and for what reads the view after it.
+        with torch.library._scoped_library("mylib_dtype_view", "FRAGMENT") as lib:
+            lib.define(
+                "inc(Tensor(a!) x) -> ()",
+                tags=torch.Tag.pt2_compliant_tag,
+            )
+
+            @torch.library.impl("mylib_dtype_view::inc", "cpu", lib=lib)
+            def inc(x):
+                x.add_(1)
+
+            lib.impl("inc", lambda x: None, "Meta")
+
+            def f(x):
+                v = x.view(torch.int16)
+                torch.ops.mylib_dtype_view.inc(v)
+                x.copy_(v[:, ::2].flip(0).float())
+
+            expected = torch.arange(128.0).reshape(8, 16)
+            actual = expected.clone()
+            f(expected)
+            torch.compile(f, backend="inductor", fullgraph=True)(actual)
+            self.assertEqual(actual, expected)
+
     @torch._inductor.config.patch(enable_auto_functionalized_v2=True)
     def test_dtype_view_clone_elimination(self):
         """
