@@ -297,6 +297,14 @@ class FlexKernelOptions(TypedDict, total=False):
     error for long sequences. Both modes use fixed-order, non-atomic accumulation
     and return gradients in the input dtype. This option does not affect forward."""
 
+    # CUDA-specific options
+
+    maxnreg: NotRequired[int]
+    """Maximum registers per thread for the Triton kernels. Without a cap, ptxas
+    may pick a much lower register count to raise occupancy and spill heavily.
+    Applies to both forward and backward unless prefixed with ``fwd_`` or ``bwd_``.
+    Ignored by backends that have no such option."""
+
     # ROCm-specific options
 
     kpack: NotRequired[int]
