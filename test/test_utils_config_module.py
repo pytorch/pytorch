@@ -1029,17 +1029,42 @@ class TestConfigImplications(TestCase):
             "level = Config(default=0, implies={1: {'verbose': True}})\n"
             "flag = False\nverbose = False"
         )
-        with self.assertRaisesRegex(TypeError, "implication source enabled"):
+        with self.assertRaisesRegex(
+            TypeError, "implication source enabled: expected bool"
+        ):
             cfg.enabled = 1
         self.assertIs(cfg.enabled, False)
         with self.assertRaisesRegex(TypeError, "implication source level"):
             with cfg.patch(enabled=True, level=True):
                 pass
         self.assertIs(cfg.enabled, False)
+        self.assertIs(type(cfg.level), int)
         self.assertEqual(cfg.level, 0)
         with cfg.patch(enabled=True, level=1):
             self.assertTrue(cfg.flag)
             self.assertTrue(cfg.verbose)
+
+    def test_literal_source_rejects_invalid_override(self):
+        with self.assertRaisesRegex(TypeError, "implication source mode"):
+            implied_config.mode = "bogus"
+        self.assertEqual(implied_config.mode, "default")
+        with self.assertRaisesRegex(TypeError, "implication source mode"):
+            implied_config.load_config({"unrelated": 2, "mode": "bogus"})
+        self.assertEqual(implied_config.unrelated, 1)
+        self.assertEqual(implied_config.mode, "default")
+        self.assertFalse(implied_config.enabled)
+
+    def test_literal_source_preserves_unrecognized_default(self):
+        cfg = self._make_config(
+            "mode: Literal['default', 'strict'] = Config(\n"
+            "    default='', implies={'strict': {'enabled': True}})\n"
+            "enabled = False"
+        )
+        self.assertEqual(cfg.mode, "")
+        self.assertFalse(cfg.enabled)
+        with cfg.patch(mode="strict"):
+            self.assertTrue(cfg.enabled)
+        self.assertEqual(cfg.mode, "")
 
     def test_source_subclass_is_rejected(self):
         class Mode(str):

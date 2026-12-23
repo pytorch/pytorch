@@ -91,6 +91,8 @@ class _Config(Generic[T]):
         implies: Maps source values to forced values for other settings in this
             module, using dotted names for nested targets. Sources and targets
             must have bool, int, str, None, or corresponding Literal/union types.
+            Assignments, ``patch``, and ``load_config`` require source values to
+            match the declared type exactly (e.g. 1 cannot stand in for True).
             Aliases, cycles, and conflicting active implications are rejected.
             Assignments update stored values without overriding active implications.
             Use ``config.patch`` for temporary changes that restore stored values.
@@ -444,14 +446,17 @@ def _matches_implication_type(value: object, value_type: Any) -> bool:
     return type(value) is value_type
 
 
-def _validate_implication_source(name: str, value: object, value_type: Any) -> None:
+def _validate_implication_source(
+    name: str, value: object, value_type: Any = None
+) -> None:
     if type(value) not in (bool, int, str, type(None)):
         raise TypeError(
             f"implication source {name} requires a plain bool, int, str, or None; got {type(value).__name__}"
         )
-    if not _matches_implication_type(value, value_type):
+    if value_type is not None and not _matches_implication_type(value, value_type):
+        expected = value_type.__name__ if isinstance(value_type, type) else value_type
         raise TypeError(
-            f"implication source {name} expected {value_type}, got {value!r}"
+            f"invalid value {value!r} for implication source {name}: expected {expected}"
         )
 
 
@@ -475,14 +480,13 @@ def _install_implications(
     for source, entry in config.items():
         if not entry.implies:
             continue
-        source_type = resolve_type(source)
-        _validate_implication_source(source, entry.default, source_type)
+        _validate_implication_source(source, entry.default)
         for value in (entry.env_value_default, entry.env_value_force):
             if value is not _UNSET_SENTINEL:
-                _validate_implication_source(source, value, source_type)
+                _validate_implication_source(source, value)
         edges[source] = set()
         for condition, targets in entry.implies.items():
-            if not _matches_implication_type(condition, source_type):
+            if not _matches_implication_type(condition, resolve_type(source)):
                 raise TypeError(
                     f"invalid implication condition {condition!r} for {source}: expected {entry.value_type}"
                 )
