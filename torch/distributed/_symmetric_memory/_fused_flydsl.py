@@ -57,7 +57,7 @@ import torch.distributed.distributed_c10d as c10d
 
 
 WORLDS = (2, 4, 8)
-# Above this N per rank the stock path is faster (its copy hides behind its own matmul).
+# BF16: above this N per rank the stock path hides its copy behind the matmul.
 AG_MAX_N = 20480
 TIMEOUT_ENV = "TORCH_SYMM_MEM_FLYDSL_TIMEOUT_MS"
 CHUNK_ROWS = 256  # rows per flagged chunk of the gathered A: one tile row of 256x256, two of 128x256
@@ -276,6 +276,17 @@ def _rs_fits(m, k, n, world, itemsize=2):
     return world != 8 or world * g % 32 == 0
 
 
+def _fp8_ag_max_n(k, sa, sb):
+    # Measured on gfx950 at TP4/8. Stock wins sooner for small K and when
+    # both scales are scalar (no scale gather). N is local to this rank.
+    scalar_a, scalar_b = sa.numel() == 1, sb.numel() == 1
+    if scalar_a and scalar_b:
+        return min(16384, 6 * k)
+    # Stock _scaled_mm has no mixed-scale recipe. Keep the full dense-scale
+    # width range for mixed calls rather than dispatching them to an invalid op.
+    return 24576 if scalar_a != scalar_b else min(24576, 8 * k)
+
+
 def _scaled_meta(a, b, sa, sb, world, *, ag):
     if (
         world not in (4, 8)
@@ -298,14 +309,10 @@ def _scaled_meta(a, b, sa, sb, world, *, ag):
     ):
         return False
     if ag:
-        # Stock can skip scale communication for tensor-wise FP8 and wins
-        # above the draft's width limit. Mixed scales still need the fused path.
-        if n > AG_MAX_N and sa.numel() == sb.numel() == 1:
-            return False
         return (
             rows * world <= 262144
-            and n * world in (12288, 32768, 90112)
             and _ag_fits(rows, k, n, world, 1)
+            and n <= _fp8_ag_max_n(k, sa, sb)
         )
     return n <= 8192 and _rs_fits(rows, k, n, world, 1)
 
