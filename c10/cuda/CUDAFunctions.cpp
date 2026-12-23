@@ -314,10 +314,8 @@ DeviceIndex ExchangeDevice(DeviceIndex to_device) {
   return cur_device;
 }
 
-// Return the runtime's current device. If to_device is already current, return
-// without changing the deferred index. Otherwise, call cudaSetDevice if
-// to_device has a primary context, or save to_device as the deferred index if
-// it does not. Calling cudaSetDevice here leaves any deferred index unchanged.
+// Return the runtime's current device. Clear the deferred index if to_device
+// is already current or has a primary context. Otherwise, defer the switch.
 DeviceIndex MaybeExchangeDevice(DeviceIndex to_device) {
   int tmp_cur_device = -1;
   C10_CUDA_CHECK(cudaGetDevice(&tmp_cur_device));
@@ -328,10 +326,11 @@ DeviceIndex MaybeExchangeDevice(DeviceIndex to_device) {
       tmp_cur_device);
   auto cur_device = static_cast<DeviceIndex>(tmp_cur_device);
   if (to_device == tmp_cur_device) {
+    deferredDeviceIndex = -1;
     return cur_device;
   }
   if (hasPrimaryContext(to_device)) {
-    C10_CUDA_CHECK(cudaSetDevice(to_device));
+    C10_CUDA_CHECK(c10::cuda::SetDevice(to_device));
   } else {
     deferredDeviceIndex = to_device;
   }
