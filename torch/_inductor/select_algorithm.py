@@ -4637,10 +4637,12 @@ def create_benchmark_cache_key(
         and (config.max_autotune or config.max_autotune_gemm)
         else 0
     )
-    return (
-        f"{cache_key}:pre_start_sleep_us={sleep_us}"
-        f":near_tie_reps={config.max_autotune_near_tie_rebenchmark_reps}"
+    reps = (
+        config.max_autotune_near_tie_rebenchmark_reps
+        if config.max_autotune_extern_gemm_preference > 1.0
+        else 0
     )
+    return f"{cache_key}:pre_start_sleep_us={sleep_us}:near_tie_reps={reps}"
 
 
 def create_precompile_key(

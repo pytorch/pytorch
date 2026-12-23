@@ -718,9 +718,9 @@ autotune_cudagraph_benchmarking_iters: int = int(
 # start event on NVIDIA GPUs whenever max_autotune(_gemm) is set at benchmark time
 # (including Triton configs autotuned at first run), so host launch latency isn't
 # timed as kernel time. Timed runs stretch it to the estimated runtime, keeping long
-# kernels under the power cap. 0 disables.
+# kernels under the power cap. Off (0) by default since it adds compile time; 100 works.
 benchmark_pre_start_sleep_us: float = float(
-    os.environ.get("TORCHINDUCTOR_BENCHMARK_PRE_START_SLEEP_US", "100")
+    os.environ.get("TORCHINDUCTOR_BENCHMARK_PRE_START_SLEEP_US", "0")
 )
 
 

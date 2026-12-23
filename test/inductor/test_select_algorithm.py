@@ -175,6 +175,7 @@ class TestAlgorithmSelectorChoiceTypes(TestCase):
         inputs_key = "inputs"
         with config.patch(
             max_autotune=True,
+            benchmark_pre_start_sleep_us=100,
             autotune_cudagraph_benchmarking=False,
         ):
             eager = select_algorithm.create_benchmark_cache_key(
@@ -182,6 +183,7 @@ class TestAlgorithmSelectorChoiceTypes(TestCase):
             )
         with config.patch(
             max_autotune=True,
+            benchmark_pre_start_sleep_us=100,
             autotune_cudagraph_benchmarking=True,
             autotune_cudagraph_benchmarking_iters=4,
         ):
@@ -194,6 +196,7 @@ class TestAlgorithmSelectorChoiceTypes(TestCase):
             cpu = select_algorithm.create_benchmark_cache_key(inputs_key, "cpu", False)
         with config.patch(
             max_autotune=True,
+            benchmark_pre_start_sleep_us=100,
             autotune_cudagraph_benchmarking=True,
             autotune_cudagraph_benchmarking_iters=8,
         ):
@@ -209,17 +212,27 @@ class TestAlgorithmSelectorChoiceTypes(TestCase):
             eager_no_sleep = select_algorithm.create_benchmark_cache_key(
                 inputs_key, "cuda", False
             )
-        with config.patch(
-            max_autotune=True,
-            autotune_cudagraph_benchmarking=False,
-            max_autotune_near_tie_rebenchmark_reps=1,
-        ):
-            fewer_reps = select_algorithm.create_benchmark_cache_key(
-                inputs_key, "cuda", False
-            )
+        # the reps key only while a preference turns re-benchmarking on
+        reps_keys = {}
+        for preference in (1.0, 1.05):
+            for reps in (1, 3):
+                with config.patch(
+                    max_autotune=True,
+                    autotune_cudagraph_benchmarking=False,
+                    max_autotune_extern_gemm_preference=preference,
+                    max_autotune_near_tie_rebenchmark_reps=reps,
+                ):
+                    reps_keys[preference, reps] = (
+                        select_algorithm.create_benchmark_cache_key(
+                            inputs_key, "cuda", False
+                        )
+                    )
+        self.assertEqual(reps_keys[1.0, 1], reps_keys[1.0, 3])
+        self.assertNotEqual(reps_keys[1.05, 1], reps_keys[1.05, 3])
+        self.assertNotEqual(reps_keys[1.0, 3], reps_keys[1.05, 3])
 
-        policies = {eager, automatic, required, differently_unrolled, fewer_reps}
-        self.assertEqual(len(policies), 5)
+        policies = {eager, automatic, required, differently_unrolled}
+        self.assertEqual(len(policies), 4)
         # The pre-start sleep only applies on NVIDIA GPUs.
         self.assertEqual(cpu, eager_no_sleep)
         self.assertEqual(cpu == eager, torch.version.hip is not None)

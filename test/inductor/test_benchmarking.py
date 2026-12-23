@@ -1246,6 +1246,12 @@ class TestBenchmarkPreStartSleep(TestCase):
         # estimation samples ran unstretched, so they don't set the result
         self.assertEqual(result, 2.5)
 
+    def test_very_long_kernels_keep_as_many_timed_samples(self):
+        events, result = self._trace(50.0, estimate_ms=10.0, bench_ms=10.5)
+        # 25 ms budget fits one stretched run; keep estimation_iters (3) instead
+        self.assertEqual(len(self._iterations(events)[3:]), 3)
+        self.assertEqual(result, 10.5)
+
     def test_zero_disables_sleep(self):
         events, result = self._trace(0.0, estimate_ms=2.0, bench_ms=2.5)
         self.assertNotIn("sleep", [e if isinstance(e, str) else e[0] for e in events])

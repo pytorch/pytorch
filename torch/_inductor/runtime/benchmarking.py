@@ -1031,6 +1031,9 @@ class InductorBenchmarker(TritonBenchmarker):  # noqa: docstring_linter
                 ),
                 1,
             )
+        # stretched runs drop the estimation samples, so keep at least as many
+        if benchmark_sleep_ms > estimation_sleep_ms:
+            benchmark_iters = max(benchmark_iters, estimation_iters)
 
         # do the memory warmup
         for _ in range(memory_warmup_iters):
