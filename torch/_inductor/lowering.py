@@ -14,7 +14,6 @@ from collections import Counter, defaultdict
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from typing import Any, cast, Literal, TYPE_CHECKING, TypeGuard, TypeVar
 from typing_extensions import ParamSpec
-from unittest.mock import patch
 
 import sympy
 
@@ -1928,6 +1927,14 @@ def slice_(x, dim=0, start=0, end=sys.maxsize, step=1, clamp=True):
                 "Unexpected storage_offset unbacked binding when both "
                 "start and end indices are resolved"
             )
+
+        if clamp:
+            # _compute_slice_index above already put start and end in [0, size], so
+            # the only clamping left is end >= start (an empty slice such as x[5:3]).
+            # SliceView.create's own clamping would also ask "start < 0?" with a hard
+            # guard, which raises for an unbacked start it cannot decide.
+            end = _clamp_slice_end_to_start(end, start)
+            clamp = False
 
         return TensorBox(
             ir.SliceView.create(x.data, dim, start, end, step, clamp=clamp)
@@ -8507,7 +8514,7 @@ def get_constant_value(x: ir.IRNode) -> ir.Constant | None:
     handler = torch._inductor.ops_handler.ExtractConstantsHandler(x.get_device())
     with (
         V.set_ops_handler(handler),
-        patch.object(ir.FlexibleLayout, "allow_indexing", True),
+        ir.allow_accessing_flexible_strides(),
     ):
         out = x.inner_fn(*x.inner_fn_args())
 
