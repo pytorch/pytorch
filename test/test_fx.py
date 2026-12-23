@@ -2678,6 +2678,25 @@ assert torch.equal(gm(torch.ones(2)), torch.full((2,), 4.0))
         self.assertIs(sqrt, _sqrt)
         self.assertIs(math.sqrt, _sqrt)
 
+    def test_round_tracing(self):
+        def f(x, n):
+            return round(x), round(x, ndigits=0), round(x, n)
+
+        traced = symbolic_trace(f)
+        result = traced(1.625, 2)
+        self.assertEqual(result, f(1.625, 2))
+        self.assertIsInstance(result[0], int)
+        self.assertIsInstance(result[1], float)
+
+    def test_floor_ceil_tracing(self):
+        def f(x):
+            n = x.shape[0] / 3
+            return math.floor(n), math.ceil(n)
+
+        traced = symbolic_trace(f)
+        self.assertEqual(traced(torch.empty(5)), (1, 2))
+        self.assertEqual(traced(torch.empty(7)), (2, 3))
+
     def test_torch_custom_ops(self):
         class M(torch.nn.Module):
             def forward(self, a):
@@ -6873,29 +6892,6 @@ class TestFXAPIBackwardCompatibility(JitTestCase):
         self.assertTrue(hasattr(reload_gm, "foo"))
         self.assertTrue(hasattr(reload_gm, "dummy_buffer"))
         self.assertTrue(hasattr(reload_gm, "dummy_parameter"))
-
-
-class TestProxy(JitTestCase):
-    hw_classification = HardwareClassification.GENERIC
-
-    def test_round_tracing(self):
-        def f(x, n):
-            return round(x), round(x, ndigits=0), round(x, n)
-
-        traced = symbolic_trace(f)
-        result = traced(1.625, 2)
-        self.assertEqual(result, f(1.625, 2))
-        self.assertIsInstance(result[0], int)
-        self.assertIsInstance(result[1], float)
-
-    def test_floor_ceil_tracing(self):
-        def f(x):
-            n = x.shape[0] / 3
-            return math.floor(n), math.ceil(n)
-
-        traced = symbolic_trace(f)
-        self.assertEqual(traced(torch.empty(5)), (1, 2))
-        self.assertEqual(traced(torch.empty(7)), (2, 3))
 
 
 # This is failing on Python 3.12 : https://github.com/pytorch/pytorch/issues/119454
