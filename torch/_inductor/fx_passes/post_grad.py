@@ -17,6 +17,7 @@ from torch import fx
 from torch._decomp import register_decomposition
 from torch._decomp.decompositions import _normalize_start_end
 from torch._dynamo.utils import counters, detect_fake_mode
+from torch._functorch import config as functorch_config
 from torch._higher_order_ops.flex_gemm import _PRESERVE_FLEX_GEMM_GEMM_OP
 from torch._higher_order_ops.user_kernel_hop import (
     is_user_kernel_functional_hop,
@@ -104,6 +105,7 @@ from .reduced_atomic_contention import partitioned_scatter_optimization_pass
 from .reinplace import reinplace_inplaceable_ops
 from .slice_scatter_chunking import slice_scatter_chunking_pass
 from .split_cat import POST_GRAD_PATTERNS
+from .strided_mm_to_bmm import patterns as strided_mm_to_bmm_patterns
 
 
 if TYPE_CHECKING:
@@ -127,6 +129,45 @@ pass_patterns = [
     PatternMatcherPass(),
     PatternMatcherPass(),
 ]
+
+
+def decompose_complex_add(graph: fx.Graph) -> None:
+    from .joint_graph import remove_no_ops
+
+    def add(a, b, alpha):
+        return a + b if alpha is None else torch.add(a, b, alpha=alpha)
+
+    def trace_add(fn, args):
+        gm = fwd_only(fn, args)
+        # The usual joint-graph pass removes the scalar adds used to resolve conjugation.
+        remove_no_ops(gm, OrderedSet(), OrderedSet())
+        gm.recompile()
+        return gm
+
+    # Forward graphs have already been retraced with ComplexTensor. Any complex
+    # adds left here, such as gradient accumulation, use interleaved storage.
+    pattern = CallFunctionVarArgs(aten.add.Tensor, users=MULTIPLE)
+    for node in graph.find_nodes(op="call_function", target=aten.add.Tensor):
+        valid, args, _ = get_fake_args_kwargs(node)
+        if not valid or len(args) != 2:
+            continue
+        x, y = args
+        if not (
+            isinstance(x, torch.Tensor)
+            and isinstance(y, torch.Tensor)
+            and x.is_complex()
+            and x.dtype == y.dtype
+            and x.device == y.device
+            and not x.is_neg()
+            and not y.is_neg()
+        ):
+            continue
+        match = pattern.match(node)
+        if isinstance(match, Match):
+            with functorch_config.patch(enable_complex_wrapper=False):
+                match.replace_by_example(
+                    add, [*node.args, node.kwargs.get("alpha")], trace_fn=trace_add
+                )
 
 
 # Note [CPU flash attention accumulation order]
@@ -409,6 +450,11 @@ def post_grad_passes(gm: torch.fx.GraphModule, is_inference: bool):
 
     fake_tensor_updater = FakeTensorUpdater(gm)
 
+    if functorch_config.enable_complex_wrapper:
+        GraphTransformObserver(gm, "decompose_complex_add").apply_graph_pass(
+            decompose_complex_add
+        )
+
     for post_grad_custom_pre_pass in get_custom_graph_passes(
         config.post_grad_custom_pre_pass
     ):
@@ -514,6 +560,12 @@ def post_grad_passes(gm: torch.fx.GraphModule, is_inference: bool):
             )
         GraphTransformObserver(gm, "post_grad_custom_post_pass").apply_graph_pass(
             post_grad_custom_post_pass
+        )
+
+    # after user passes, which then see the GEMMs as traced; FakeTensorUpdater below re-aliases its views
+    if config.pattern_matcher:
+        GraphTransformObserver(gm, "strided_mm_to_bmm").apply_graph_pass(
+            strided_mm_to_bmm_patterns.apply
         )
 
     if config.fallback_random:
@@ -1754,9 +1806,10 @@ def true_noop(*args, **kwargs):
 
 def _collect_output_storage(
     graph: torch.fx.Graph,
+    key: Callable[[torch.fx.Node], int | None] = get_node_storage,
 ) -> OrderedSet[int | None]:
     return OrderedSet(
-        get_node_storage(output)
+        key(output)
         for output in pytree.tree_leaves(graph.output_node().args[0])
         if isinstance(output, torch.fx.Node)
     )
@@ -1786,6 +1839,50 @@ def _storage_users(node: torch.fx.Node) -> Iterator[torch.fx.Node]:
 
 def _storage_key(node: torch.fx.Node) -> int | None:
     return get_node_storage(_storage_base(node))
+
+
+class _UserVisibleAliasTracker:
+    """Tracks user-visible input/output storages across no-op replacements.
+
+    Uses ``_storage_key`` (walking view chains) so views whose ``meta["val"]``
+    still names a storage erased by an earlier pass resolve to their live
+    storage, and tracks in-pass replacements so later checks stay consistent
+    even when ``replace_all_uses_with`` / ``meta.update`` leaves stale metadata.
+    """
+
+    def __init__(self, graph: torch.fx.Graph) -> None:
+        self.input_storages: OrderedSet[int | None] = OrderedSet(
+            _storage_key(n) for n in graph.find_nodes(op="placeholder")
+        )
+        self.output_storages: OrderedSet[int | None] = _collect_output_storage(
+            graph, _storage_key
+        )
+        self._replaced: dict[int | None, int | None] = {}
+
+    def resolve(self, storage: int | None) -> int | None:
+        while storage in self._replaced:
+            storage = self._replaced[storage]
+        return storage
+
+    def storage_of(self, node: torch.fx.Node) -> int | None:
+        return self.resolve(_storage_key(node))
+
+    def creates_user_visible_alias(
+        self, node_storage: int | None, src_storage: int | None
+    ) -> bool:
+        if node_storage is not None and node_storage == src_storage:
+            return False
+        return node_storage in self.output_storages and (
+            src_storage in self.input_storages or src_storage in self.output_storages
+        )
+
+    def record_replacement(
+        self, node_storage: int | None, src_storage: int | None
+    ) -> None:
+        if node_storage is not None and node_storage != src_storage:
+            self._replaced[node_storage] = src_storage
+        if node_storage in self.output_storages:
+            self.output_storages.add(src_storage)
 
 
 def _storage_base(node: torch.fx.Node) -> torch.fx.Node:
@@ -1936,20 +2033,14 @@ def remove_noop_ops(graph: torch.fx.Graph):
     """
     Removes both operations that are essentially aten.clone and operations that are essentially aten.alias from the graph.
     """
-    inputs = OrderedSet[torch.fx.Node]()
-    input_storages = OrderedSet[int | None]()
-    output_storages = OrderedSet[int | None]()
+    inputs = OrderedSet[torch.fx.Node](graph.find_nodes(op="placeholder"))
     partitioner_tags = [node.meta.get("partitioner_tag") for node in graph.nodes]
     is_joint_graph = "is_forward" in partitioner_tags and (
         "is_backward" in partitioner_tags or "must_be_in_backward" in partitioner_tags
     )
 
-    for node in graph.find_nodes(op="placeholder"):
-        inputs.add(node)
-        input_storages.add(get_node_storage(node))
-
     output_node = graph.output_node()
-    output_storages = _collect_output_storage(graph)
+    alias_tracker = _UserVisibleAliasTracker(graph)
 
     # Storages mutated in this graph. At this point the graph is functional except for
     # the input mutations AOT emits (copy_, plus set_ / resize_storage_bytes_ for FSDP).
@@ -1965,20 +2056,10 @@ def remove_noop_ops(graph: torch.fx.Graph):
         torch.ops.inductor.resize_storage_bytes_.default,
     )
     mutated_storages = OrderedSet(
-        get_node_storage(n.args[0])
+        _storage_key(n.args[0])
         for target in mutation_targets
         for n in graph.find_nodes(op="call_function", target=target)
     )
-
-    # replace_all_uses_with does not update users' meta["val"], so a view of an
-    # erased copy still reports the copy's storage. Map each erased copy's
-    # storage to the storage that replaced it and compare resolved storages.
-    replaced_storages: dict[int | None, int | None] = {}
-
-    def resolve(storage: int | None) -> int | None:
-        while storage in replaced_storages:
-            storage = replaced_storages[storage]
-        return storage
 
     for node in graph.nodes:
         if node.target in noop_registry:
@@ -2011,14 +2092,10 @@ def remove_noop_ops(graph: torch.fx.Graph):
             # Don't introduce new aliasing between inputs and outputs.
             # See fx_passes/README.md for a discussion of why this is
             # necessary.
-            node_storage = resolve(get_node_storage(node))
-            src_storage = resolve(get_node_storage(src))
-            node_is_view = node_storage == src_storage
-            if (
-                not node_is_view
-                and node_storage in output_storages
-                and (src_storage in input_storages or src_storage in output_storages)
-            ):
+            node_storage = alias_tracker.storage_of(node)
+            src_storage = alias_tracker.storage_of(src)
+            node_is_view = node_storage is not None and node_storage == src_storage
+            if alias_tracker.creates_user_visible_alias(node_storage, src_storage):
                 continue
 
             # Even if input and outputs are expected to alias,
@@ -2032,7 +2109,8 @@ def remove_noop_ops(graph: torch.fx.Graph):
 
             # Keep a real copy of a storage that is mutated in this graph.
             if not node_is_view and any(
-                resolve(storage) == src_storage for storage in mutated_storages
+                alias_tracker.resolve(storage) == src_storage
+                for storage in mutated_storages
             ):
                 continue
 
@@ -2055,12 +2133,7 @@ def remove_noop_ops(graph: torch.fx.Graph):
             ):
                 node.replace_all_uses_with(src)
                 graph.erase_node(node)
-                if not node_is_view and node_storage is not None:
-                    replaced_storages[node_storage] = src_storage
-                # src now backs an output, so a later copy of src into another
-                # output must stay a copy or both outputs become one tensor.
-                if node_storage in output_storages:
-                    output_storages.add(src_storage)
+                alias_tracker.record_replacement(node_storage, src_storage)
 
 
 # We can potentially generalize to arbitrary view ops by validating
@@ -2754,6 +2827,9 @@ def should_prefer_unfused_addmm(match):
     # tuned_addmm drops the ignored input when beta == 0.
     if match.kwargs.get("beta", 1) == 0:
         return False
+    # Unfusing would propagate matrix NaNs that alpha == 0 ignores.
+    if match.kwargs.get("alpha", 1) == 0:
+        return False
 
     output = match.output_node()
     if not _is_bias_like_addmm_input(inp, output):
@@ -2769,6 +2845,9 @@ def should_prefer_unfused_baddbmm(match):
         return False
     # tuned_baddbmm drops the ignored input when beta == 0.
     if match.kwargs.get("beta", 1) == 0:
+        return False
+    # Unfusing would propagate matrix NaNs that alpha == 0 ignores.
+    if match.kwargs.get("alpha", 1) == 0:
         return False
 
     output = match.output_node()

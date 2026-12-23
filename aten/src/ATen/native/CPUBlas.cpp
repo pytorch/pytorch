@@ -52,20 +52,20 @@ extern "C" void zaxpy_(int *n, void *a, const void *x, int *incx, void *y, int *
 #endif  // USE_FBGEMM
 
 #if AT_MKLDNN_ENABLED()
-#include <ideep.hpp>
+#include <ATen/native/mkldnn/detail/Version.h>
 // Add uKernel API versioning to be compatible with different oneDNN versions
 // oneDNN 3.6.x updates the ukernel APIs of brgemm and brgemm_pack_B
 // brgemm_pack_B is changed to transform and the setting of brgemm beta is changed to set_add_C
-#if (IDEEP_VERSION_MAJOR == 3 && IDEEP_VERSION_MINOR == 5)
+#if DNNL_PREREQ(3, 5, 0) && !DNNL_PREREQ(3, 6, 0)
 #define ONEDNN_UKERNEL_1
-#elif ((IDEEP_VERSION_MAJOR == 3 && IDEEP_VERSION_MINOR >= 6) || (IDEEP_VERSION_MAJOR > 3))
+#elif DNNL_PREREQ(3, 6, 0)
 #define ONEDNN_UKERNEL_2
 #endif
 #if ((defined(ONEDNN_UKERNEL_1) || defined(ONEDNN_UKERNEL_2)) && (defined(__x86_64__) || (defined(_M_X64) && !defined(_M_ARM64EC))))
 #define ONEDNN_UKERNEL_ENABLED
 #endif
 
-#if IDEEP_PREREQ(3, 9, 0, 0)
+#if DNNL_PREREQ(3, 9, 0)
 #define ONEDNN_FP8_UKERNEL_AVAILABLE
 #endif
 
@@ -582,7 +582,7 @@ void gemm(
 }
 
 template <typename scalar_t>
-static void gemm_batched_mkl_impl(
+[[maybe_unused]] static void gemm_batched_mkl_impl(
       TransposeType transa, TransposeType transb,
       int64_t batch_size, int64_t m, int64_t n, int64_t k,
       scalar_t alpha,
@@ -1183,7 +1183,7 @@ struct Brgemm : public KernelCache <BrgemmKey, GemmHelper> {
     }
     static bool fp16_support = dnnl::get_effective_cpu_isa() >= dnnl::cpu_isa::avx512_core_fp16;
     static bool fp32_support = dnnl::get_effective_cpu_isa() >= dnnl::cpu_isa::avx2;
-    static bool bf16_support = dnnl::get_effective_cpu_isa() >= dnnl::cpu_isa::avx512_core;
+    static bool bf16_support = dnnl::get_effective_cpu_isa() >= dnnl::cpu_isa::avx512_core_bf16;
     static bool u8_support = dnnl::get_effective_cpu_isa() >= dnnl::cpu_isa::avx512_core_amx;
     static bool s8_support = dnnl::get_effective_cpu_isa() >= dnnl::cpu_isa::avx512_core_vnni;
 #ifdef ONEDNN_FP8_UKERNEL_AVAILABLE
@@ -1318,7 +1318,7 @@ void brgemm(
 #endif
   // fallback path
   TORCH_CHECK(!is_vnni,
-    "BFloat16 Brgemm VNNI format is only supported on X64 when oneDNN ukernel is enabled and `amx` is supported");
+    "BFloat16 Brgemm VNNI format is only supported on X64 when oneDNN ukernel is enabled and `avx512_bf16` is supported");
   auto beta = add_C ? 1 : 0;
   gemm(
     at::native::TransposeType::NoTranspose,
@@ -1507,6 +1507,14 @@ void pack(
 bool could_pack(ScalarType dt_in) {
 #if defined(ONEDNN_UKERNEL_ENABLED)
   return Pack::could_pack(dt_in);
+#else
+  return false;
+#endif
+}
+
+bool can_use_brgemm(ScalarType dt_in) {
+#if defined(ONEDNN_UKERNEL_ENABLED)
+  return dt_in == ScalarType::BFloat16 && Brgemm::device_check(dt_in);
 #else
   return false;
 #endif

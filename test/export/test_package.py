@@ -13,10 +13,8 @@ from torch.export import Dim
 from torch.export.experimental import _ExportPackage
 from torch.export.pt2_archive._package import _load_aoti
 from torch.testing._internal.common_utils import (
-    decorateIf,
     HardwareClassification,
     instantiate_parametrized_tests,
-    parametrize,
     run_tests,
     TestCase,
 )
@@ -209,29 +207,23 @@ class TestAOTIPackageDeviceValidation(TestCase):
             ):
                 load_package("model.pt2")
 
-    @parametrize("device_type", ["cuda", "xpu"])
-    @decorateIf(
-        unittest.skip("https://github.com/intel/torch-xpu-ops/issues/5156"),
-        lambda params: params["device_type"] == "xpu",
+    @unittest.skipIf(
+        torch.get_device_module("cuda").is_available(),
+        "Requires CUDA to be unavailable in this process.",
     )
-    def test_cpp_aoti_package_loader_validates_accelerator_availability(
-        self, device_type
-    ):
-        if torch.get_device_module(device_type).is_available():
-            self.skipTest(f"Requires {device_type} to be unavailable in this process.")
+    def test_cpp_aoti_package_loader_validates_accelerator_availability(self):
         with tempfile.TemporaryDirectory() as tmp:
             model_dir = Path(tmp) / "data" / "aotinductor" / "model"
             model_dir.mkdir(parents=True)
             extension = ".pyd" if sys.platform == "win32" else ".so"
             (model_dir / f"model{extension}").touch()
             (model_dir / "model_metadata.json").write_text(
-                json.dumps({"AOTI_DEVICE_KEY": device_type}), encoding="utf-8"
+                json.dumps({"AOTI_DEVICE_KEY": "cuda"}), encoding="utf-8"
             )
 
             with self.assertRaisesRegex(
                 RuntimeError,
-                "Cannot load AOTInductor package"
-                f".*({device_type.upper()}|ROCm) is not available",
+                "Cannot load AOTInductor package.*(CUDA|ROCm) is not available",
             ):
                 torch._C._aoti.AOTIModelPackageLoader(str(tmp), "model", False, 1, -1)
 

@@ -39,7 +39,13 @@ from typing import Generic, ParamSpec, TYPE_CHECKING, TypeVar
 
 import torch
 
-from ._capture_patches import _capture_config, _check_capture_options
+from ._capture_patches import (
+    _capture_config,
+    _check_capture_options,
+    _graph_capture_available,
+    _inductor_setting,
+    _tunes_at_replay,
+)
 from ._capture_summary import (
     _check_complete,
     _check_no_risky_drops,
@@ -59,7 +65,7 @@ from .package import CompilePackage
 
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Iterator, Sequence
+    from collections.abc import Callable, Iterator, Mapping, Sequence
     from typing import Any
 
     from torch.compiler._precompile_types import PrecompileSummary
@@ -274,9 +280,12 @@ class _CapturePackage(CompilePackage):
             yield
 
     def add_guarded_code(
-        self, guards_state: bytes, dynamo_code: types.CodeType
+        self,
+        guards_state: bytes,
+        dynamo_code: types.CodeType,
+        compile_on_one_rank: bool = False,
     ) -> None:
-        super().add_guarded_code(guards_state, dynamo_code)
+        super().add_guarded_code(guards_state, dynamo_code, compile_on_one_rank)
         self._keep_compile_ops()
 
     def record_eager_fallback(self, code: types.CodeType) -> None:
@@ -370,8 +379,16 @@ class _CapturedBackends:
 
     def collect(self) -> dict[str, BackendCacheArtifact[Any]]:
         """The compiled subgraphs this capture produced, keyed by backend id."""
+        from torch._dynamo.eval_frame import innermost_fn
         from torch._dynamo.output_graph import noop_graph_call
         from torch._dynamo.precompile_context import EagerCacheArtifact
+        from torch._functorch._aot_autograd.aot_autograd_result import (
+            BundledAOTAutogradCacheArtifact,
+        )
+        from torch._functorch.aot_autograd import (
+            _backend_id_of_returned as aot_backend_ids,
+        )
+        from torch._inductor.output_code import CompiledFxGraph
 
         self.take()
         entry = self._package.cache_entry()
@@ -392,14 +409,49 @@ class _CapturedBackends:
             else:
                 collected[str(backend_id)] = artifact
         if missing:
+            hint = "Check TORCH_LOGS=+aot for the bypass reason."
+            if self._backend_name not in ("inductor", "eager"):
+                hint += (
+                    " A custom backend has to compile through AOTAutograd, with "
+                    "compilers that return an OutputCode that pickles. A "
+                    "registered backend is given by its name."
+                )
             raise PackageError(
                 f"precompile captured {len(entry.backend_ids)} backend graph(s) but "
                 f"{len(missing)} of them recorded no serializable artifact: "
-                f"{missing}. The {self._backend_name!r} backend reaches the artifact "
-                f"through the AOTAutograd cache (bundled_autograd_cache); a graph "
-                f"that cache bypassed cannot be served. Check TORCH_LOGS=+aot for "
-                f"the bypass reason."
+                f"{missing}. A graph reaches the artifact through the AOTAutograd "
+                "cache (bundled_autograd_cache); one that cache bypassed, or that "
+                f"was compiled without it, cannot be served. {hint}"
             )
+        if self._backend_name != "inductor":
+            for backend_id in entry.backend_ids:
+                artifact = collected[str(backend_id)]
+                if not isinstance(artifact, BundledAOTAutogradCacheArtifact):
+                    continue
+                returned = self._package.cached_backends.get(backend_id)
+                # The artifact holds what AOTAutograd returned alone, not a
+                # wrapper a backend put around it.
+                inner = None if returned is None else innermost_fn(returned)
+                if (
+                    not isinstance(inner, types.FunctionType)
+                    or aot_backend_ids.get(inner) != backend_id
+                ):
+                    raise PackageError(
+                        f"the {self._backend_name!r} backend compiled graph "
+                        f"{backend_id} through AOTAutograd but returned another "
+                        "callable, which the artifact would leave out. Return "
+                        "the callable the AOTAutograd backend returns."
+                    )
+                compiled = (artifact.content.compiled_fw, artifact.content.compiled_bw)
+                if any(isinstance(c.result, CompiledFxGraph) for c in compiled if c):
+                    # Freezing and loading Inductor's kernels is set up from the
+                    # capture's backend, before anything compiles.
+                    raise PackageError(
+                        f"the {self._backend_name!r} backend compiled graph "
+                        f"{backend_id} with Inductor, which precompile saves only "
+                        "for backend='inductor'. Capture with backend='inductor', "
+                        "and give Inductor's settings as mode= or options=."
+                    )
         return collected
 
 
@@ -413,7 +465,7 @@ class PrecompileSession(Generic[_P, _R]):
     Enter it to get the callable to exercise, call that with real inputs inside
     the block, and :meth:`snapshot_artifact` renders everything captured so far as
     a ``(python_code, cache)`` pair. The calls run under ``_capture_config``, so
-    every backend graph reaches the artifact as a bundled AOTAutograd entry, and
+    every AOTAutograd graph reaches the artifact as a bundled cache entry, and
     under the package's guard filter, which this session wraps to record what it
     kept and dropped for the :class:`PrecompileSummary`.
 
@@ -429,7 +481,7 @@ class PrecompileSession(Generic[_P, _R]):
         self,
         fn: Callable[_P, _R],
         *,
-        backend: str | torch._TorchCompileInductorWrapper = "inductor",
+        backend: str | Callable[..., Any] = "inductor",
         guard_filter_fn: Callable[[Sequence[GuardFilterEntry]], Sequence[bool]]
         | None = None,
         recompile_limit: int = 256,
@@ -437,11 +489,60 @@ class PrecompileSession(Generic[_P, _R]):
     ) -> None:
         self._fn = fn
         self._backend = backend
-        self._backend_name = (
-            backend if isinstance(backend, str) else backend.compiler_name
-        )
-        if not isinstance(backend, str):
+        # The options of a capture given mode= or options=.
+        self._options: dict[str, Any] | None = None
+        if isinstance(backend, str):
+            self._backend_name = backend
+        elif isinstance(backend, torch._TorchCompileInductorWrapper):
+            self._backend_name = backend.compiler_name
+            self._options = backend.config
             _check_capture_options(backend.config)
+        else:
+            # Qualified, so a callable is never taken for a registered backend.
+            named = backend if hasattr(backend, "__qualname__") else type(backend)
+            self._backend_name = f"{named.__module__}.{named.__qualname__}"
+        # What every captured call holds torch._inductor.config to, read here (the
+        # options over the ambient config). cudagraph_trees decides whether a graph
+        # can compile for CUDA graphs and, at load, how it is wrapped, so one value
+        # holds for the whole capture and is recorded.
+        self._inductor_pins: dict[str, bool] = {}
+        # The capture's CUDA graph settings, resolved here like the pins: the
+        # artifact records them beside its options, for a serve-time compile.
+        self._cudagraph_options: dict[str, bool] = {}
+        self.tunes_at_replay = False
+        if self._backend_name == "inductor":
+            options: Mapping[str, object] = self._options or {}
+            # Decided once, from incremental_autotune as the compiles see it. An
+            # ambient value is held too, so every kernel gets the plugin (or
+            # not) that the decision assumed.
+            self.tunes_at_replay = _tunes_at_replay(options)
+            if "incremental_autotune" not in options:
+                incremental = _inductor_setting(options, "incremental_autotune")
+                self._inductor_pins["incremental_autotune"] = bool(incremental)
+            trees = _inductor_setting(options, "triton.cudagraph_trees")
+            self._inductor_pins["triton.cudagraph_trees"] = bool(trees)
+            # Dynamo reads triton.cudagraphs too: under it a Python float argument
+            # is specialized rather than passed as a CPU scalar tensor. A
+            # partitioned graph copies that scalar to the device outside its CUDA
+            # graph, but it keeps an unpartitioned graph out of CUDA graphs, so
+            # only an unpartitioned CUDA graph capture is traced under the flag
+            # (mode and options reach Inductor alone, as under torch.compile),
+            # and stays unpartitioned. A process that can run no CUDA graph has
+            # nothing to specialize the floats for.
+            cudagraphs = _inductor_setting(options, "triton.cudagraphs")
+            unpartitioned = not _inductor_setting(options, "graph_partition")
+            if cudagraphs and unpartitioned and _graph_capture_available():
+                self._inductor_pins["triton.cudagraphs"] = True
+                self._inductor_pins["graph_partition"] = False
+            elif "triton.cudagraphs" not in options:
+                # Read from the ambient config, so held like cudagraph_trees (an
+                # option reaches every compile by itself): the captured calls
+                # compile with the setting the artifact records.
+                self._inductor_pins["triton.cudagraphs"] = bool(cudagraphs)
+            self._cudagraph_options = {
+                "triton.cudagraphs": bool(cudagraphs),
+                "triton.cudagraph_trees": bool(trees),
+            }
         self._recompile_limit = recompile_limit
         self._dynamic = dynamic
         self._custom_guard_filter = guard_filter_fn is not None
@@ -516,9 +617,15 @@ class PrecompileSession(Generic[_P, _R]):
         limit = max(
             self._recompile_limit, torch._dynamo.config.accumulated_recompile_limit
         )
+        lowers_kernels = self._backend_name == "inductor"
         try:
             with (
-                _capture_config(lowers_kernels=self._backend_name == "inductor"),
+                _capture_config(
+                    lowers_kernels=lowers_kernels,
+                    inductor_pins=self._inductor_pins,
+                    tunes_at_replay=self.tunes_at_replay,
+                    custom_backend=self._backend_name not in ("inductor", "eager"),
+                ),
                 torch._dynamo.config.patch(accumulated_recompile_limit=limit),
             ):
                 return self._compiled(*args, **kwargs)
@@ -626,7 +733,9 @@ class PrecompileSession(Generic[_P, _R]):
         op_devices = self._package.op_devices(backends)
         entry = self._served_entry()[0]
         sections = self._custom_op_sections(entry, op_devices)
-        options = None if isinstance(self._backend, str) else self._backend.config
+        options = self._options
+        if self._cudagraph_options:
+            options = {**self._cudagraph_options, **(options or {})}
         return _build_multigraph_artifact(
             entry,
             backends,
@@ -636,8 +745,41 @@ class PrecompileSession(Generic[_P, _R]):
             custom_op_modules=sections.modules,
             custom_ops=sections.ops,
             custom_op_keys=sections.keys,
+            cudagraph_config=self._cudagraph_config(backends),
             inductor_options=options,
         )
+
+    def _cudagraph_config(
+        self, backends: dict[str, BackendCacheArtifact[Any]]
+    ) -> dict[str, dict[str, bool]]:
+        """Per Inductor backend, the config load post-compiles it under.
+
+        CUDA graphs are on if one of the backend's graphs compiled with them asked
+        for. Such a graph then runs as one, or is reported as skipped again if it
+        cannot, and a graph that did not ask is not counted as skipped. Each
+        record also holds the cudagraph_trees the capture's compiles were held to.
+        """
+        from torch._functorch._aot_autograd.aot_autograd_result import (
+            BundledAOTAutogradCacheArtifact,
+        )
+        from torch._inductor.output_code import CompiledFxGraph
+
+        config: dict[str, dict[str, bool]] = {}
+        for backend_id, artifact in backends.items():
+            if not isinstance(artifact, BundledAOTAutogradCacheArtifact):
+                continue
+            compiled = (artifact.content.compiled_fw, artifact.content.compiled_bw)
+            graphs = [c.result for c in compiled if c is not None]
+            flags = [
+                g.cudagraphs_requested for g in graphs if isinstance(g, CompiledFxGraph)
+            ]
+            if flags:
+                trees = self._inductor_pins["triton.cudagraph_trees"]
+                config[backend_id] = {
+                    "triton.cudagraphs": any(flags),
+                    "triton.cudagraph_trees": trees,
+                }
+        return config
 
     def _custom_op_sections(
         self,
@@ -687,7 +829,7 @@ class PrecompileSession(Generic[_P, _R]):
 def precompile_capture(
     fn: Callable[_P, _R],
     *,
-    backend: str | torch._TorchCompileInductorWrapper = "inductor",
+    backend: str | Callable[..., Any] = "inductor",
     guard_filter_fn: Callable[[Sequence[GuardFilterEntry]], Sequence[bool]]
     | None = None,
     recompile_limit: int = 256,
