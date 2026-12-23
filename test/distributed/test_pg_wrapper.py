@@ -487,7 +487,7 @@ if not TEST_WITH_DEV_DBG_ASAN:
                 pg, use_accel=True, device=device
             )
 
-        @requires_nccl()
+        @requires_accelerator_dist_backend(["nccl", "xccl"])
         @skip_if_lt_x_gpu(2)
         @with_dist_debug_levels(levels=["DETAIL"])
         @patch(
