@@ -704,6 +704,10 @@ class Proxy:
     def __abs__(self) -> "Proxy":
         return self.tracer.create_proxy("call_function", operator.abs, (self,), {})
 
+    def __round__(self, ndigits: int | None = None) -> "Proxy":
+        args = (self,) if ndigits is None else (self, ndigits)
+        return self.tracer.create_proxy("call_function", round, args, {})
+
     def __bool__(self) -> bool:
         if self.tracer.trace_asserts:
             # check if this boolean is used in an assertion, bytecode pattern for assertions

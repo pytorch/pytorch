@@ -6875,6 +6875,20 @@ class TestFXAPIBackwardCompatibility(JitTestCase):
         self.assertTrue(hasattr(reload_gm, "dummy_parameter"))
 
 
+class TestProxy(JitTestCase):
+    hw_classification = HardwareClassification.GENERIC
+
+    def test_round_tracing(self):
+        def f(x):
+            return round(x), round(x, ndigits=0), round(x, 2)
+
+        traced = symbolic_trace(f)
+        result = traced(1.625)
+        self.assertEqual(result, f(1.625))
+        self.assertIsInstance(result[0], int)
+        self.assertIsInstance(result[1], float)
+
+
 # This is failing on Python 3.12 : https://github.com/pytorch/pytorch/issues/119454
 @unittest.skipIf(sys.version_info >= (3, 12), "Failing on python 3.12+")
 class TestFunctionalTracing(JitTestCase):
