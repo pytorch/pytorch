@@ -604,7 +604,10 @@ class MultiKernelTest(TestCase):
         expect = f(x)
         with config.patch("triton.multi_kernel", force_multi_kernel):
             actual = torch.compile(f)(x)
-        self.assertEqual(expect, actual)
+        # The decoupled look-back in split scan sums block prefixes in a
+        # timing-dependent order, so fp32 results over 3.7M elements can
+        # differ from eager by a few ulps more than the default rtol.
+        self.assertEqual(expect, actual, atol=1e-5, rtol=1e-5)
 
     def test_sort_disables_multi_kernel(self, device, force_multi_kernel=1):
         """
