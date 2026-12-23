@@ -151,20 +151,35 @@ class TestTritonHeuristics(TestCase):
         cfg.extra_options = extra_options
         return cfg
 
-    def test_hip_cooperative_launch_options(self):
+    @parametrize("device_type", ["cuda", "hip"])
+    def test_cooperative_launch_options(self, device_type):
         autotuner = object.__new__(CachingAutotuner)
-        autotuner.device_props = types.SimpleNamespace(type="hip")
+        autotuner.device_props = types.SimpleNamespace(type=device_type)
         autotuner.inductor_meta = {}
         meta = {
             "num_warps": 4,
             "num_stages": 1,
             "debug": False,
             "launch_cooperative_grid": True,
+            "launch_pdl": True,
         }
         cfg = self._config_with_extra_options({})
         options = autotuner._create_compile_options(cfg, meta)
         self.assertTrue(options["launch_cooperative_grid"])
-        self.assertNotIn("launch_pdl", options)
+        if device_type == "cuda":
+            self.assertTrue(options["launch_pdl"])
+        else:
+            self.assertNotIn("launch_pdl", options)
+
+    @skipUnless(HAS_GPU_AND_TRITON and GPU_TYPE == "cuda", "requires CUDA or HIP")
+    def test_cooperative_launch_metadata(self):
+        args = self._get_cos_kernel_caching_autotuner_args()
+        args["triton_meta"]["launch_cooperative_grid"] = True
+        autotuner = CachingAutotuner(**args)
+        autotuner.precompile(warm_cache_only=True)
+        self.assertTrue(autotuner.compile_results)
+        for result in autotuner.compile_results:
+            self.assertTrue(result.kernel.metadata.launch_cooperative_grid)
 
     def test_extra_options_distinguish_configs(self):
         from torch._inductor.runtime.autotune_cache import _load_cached_autotuning

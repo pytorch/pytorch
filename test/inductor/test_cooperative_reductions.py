@@ -16,6 +16,7 @@ from torch._inductor.utils import run_and_get_code
 from torch.testing import assert_close
 from torch.testing._internal.common_utils import (
     instantiate_parametrized_tests,
+    isRocmArchAnyOf,
     parametrize,
     skipIfXpu,
 )
@@ -311,13 +312,14 @@ class CooperativeReductionTests(TestCase):
                 x = x + torch.softmax(x, 1)
             return x
 
-        # Multi-kernel benchmarks both variants. On small ROCm devices the
-        # larger kernel can exceed cooperative launch capacity (gfx1150).
-        rnumel = 100000
-        if torch.version.hip and config.triton.multi_kernel:
-            sm_count = DeviceProperties.create(torch.device(GPU_TYPE)).multi_processor_count
-            rnumel = min(rnumel, 2048 * sm_count)
-        args = [torch.randn(4, rnumel, device=GPU_TYPE)]
+        if config.triton.multi_kernel and isRocmArchAnyOf(("gfx1150",)):
+            # See https://github.com/pytorch/pytorch/pull/210920#discussion_r5033039749
+            # An expected failure would leave HIP error 720 for the next test.
+            self.skipTest(
+                "A multi-kernel candidate exceeds cooperative launch capacity on gfx1150"
+            )
+
+        args = [torch.randn(4, 100000, device=GPU_TYPE)]
         source_code = self.run_and_check(fn, args)
         if "async_compile.multi_kernel" in source_code:
             return
@@ -400,6 +402,9 @@ class TestFixedConfigs(TestCase):
             (False, True, {"XBLOCK": 2, "R0_BLOCK": 128, "RSPLIT": 17}),
             (True, True, {"XBLOCK": 1, "RSPLIT": 17}),
             (True, True, {"XBLOCK": 2, "RSPLIT": 17}),
+            # Exercise cooperative launches even on an eight-SM device.
+            (False, True, {"XBLOCK": 2, "R0_BLOCK": 128, "RSPLIT": 2}),
+            (True, True, {"XBLOCK": 2, "RSPLIT": 2}),
         ],
     )
     def test_fixed_configs(self, persistent, cooperative, cfg):
@@ -408,7 +413,14 @@ class TestFixedConfigs(TestCase):
 
         xnumel = 8
         if cooperative and torch.version.hip:
-            self._skip_if_too_few_sms(cfg, xnumel)
+            # Keep each forced RSPLIT and fit as many rows as possible under
+            # the conservative one-block-per-SM budget on HIP. These light
+            # kernels can run multiple blocks per SM on CUDA (see #202242).
+            props = DeviceProperties.create(torch.device(GPU_TYPE))
+            row_blocks = props.multi_processor_count // cfg["RSPLIT"]
+            if row_blocks == 0:
+                self.skipTest("Insufficient SMs for one cooperative reduction on HIP")
+            xnumel = min(xnumel, row_blocks * cfg["XBLOCK"])
         args = [torch.randn(xnumel, 8000, device=GPU_TYPE)]
         self._check(fn, args, persistent=persistent, cooperative=cooperative, cfg=cfg)
 
