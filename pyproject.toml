@@ -169,6 +169,8 @@ include = [
     "!third_party/cudnn_frontend/.claude/**",
     "!third_party/flash-attention/AGENTS.md",
     "!third_party/flatbuffers/tests/ts/bazel_repository_test_dir/.npmrc",
+    "!third_party/zstd/tests/cli-tests/bin/unzstd",
+    "!third_party/zstd/tests/cli-tests/bin/zstdcat",
 ]
 exclude = [
     "**/.github/**",
@@ -190,6 +192,8 @@ exclude = [
     "third_party/cudnn_frontend/.claude/**",
     "third_party/flash-attention/AGENTS.md",
     "third_party/flatbuffers/tests/ts/bazel_repository_test_dir/.npmrc",
+    "third_party/zstd/tests/cli-tests/bin/unzstd",
+    "third_party/zstd/tests/cli-tests/bin/zstdcat",
 ]
 
 [tool.scikit-build.sdist.force-include]
