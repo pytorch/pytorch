@@ -525,6 +525,10 @@ class _HostScalarExtractor(DefaultHandler):
             self.has_expensive_fp64 = True
             return ir.HostScalarExpr(name, args, torch.float64)
 
+        # neg and abs of an fp32 value held as fp64 are exact.
+        if name in ("neg", "abs") and len(args) == 1 and args[0].dtype == torch.float32:
+            return ir.HostScalarExpr(name, args, torch.float32)
+
         if name in _HOST_SCALAR_UNARY_CHEAP_FP64_OPS:
             if len(args) != 1 or args[0].dtype != torch.float64:
                 raise _UnsupportedHostScalar
@@ -1801,6 +1805,10 @@ def where(cond, a, b):
         args[1], args[2], type_promotion_kind=ELEMENTWISE_TYPE_PROMOTION_KIND.DEFAULT
     )
     indices = [i for i, x in enumerate(args) if isinstance(x, TensorBox)]
+    # Before the broadcast, which hides that a CPU scalar is 0-D.
+    device = _get_pointwise_device([args[i] for i in indices])
+    for i in indices:
+        args[i] = maybe_copy_cpu_scalar(args[i], device)
     for i, x in zip(indices, broadcast_tensors(*[args[i] for i in indices])):
         args[i] = x
     for i in range(len(args)):

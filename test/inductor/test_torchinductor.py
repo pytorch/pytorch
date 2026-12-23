@@ -21267,7 +21267,9 @@ def forward(self, arg0_1: "Sym(s77)", arg1_1: "Sym(s27)", arg2_1: "Sym(s53)", ar
 
     @skip_if_cpu
     @requires_gpu_and_triton
-    @parametrize("case", ["pow", "div", "floor_divide", "int_step", "float32_item"])
+    @parametrize(
+        "case", ["pow", "div", "floor_divide", "int_step", "float32_item", "fp32_abs"]
+    )
     @parametrize("dtype", [torch.float32, torch.bfloat16])
     @torch._dynamo.config.patch(
         specialize_float=False,
@@ -21300,6 +21302,11 @@ def forward(self, arg0_1: "Sym(s77)", arg1_1: "Sym(s27)", arg2_1: "Sym(s53)", ar
             "float32_item": (
                 lambda t, step: t * ((1.0 - 0.999 ** step.item()) ** -0.5),
                 (torch.tensor(3.0), torch.tensor(4.0)),
+                "libdevice.pow",
+            ),
+            "fp32_abs": (
+                lambda t, s: torch.where((-(s**-0.5)).float().abs() == 1.0, t, t * 2),
+                (fp64(1.0), fp64(4.0)),
                 "libdevice.pow",
             ),
         }[case]
