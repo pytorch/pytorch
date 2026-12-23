@@ -126,9 +126,8 @@ void XpuptiActivityProfilerSession::setCpuActivities(
     }
   }
 
-  // The annotation is "xccl:<op>" or "<op>", depending on the process group;
-  // a record_param_comms without one (e.g. a wait) is not a collective call.
-  // The outermost enclosed annotation names it: the earliest, then longest.
+  // A record_param_comms enclosing an "xccl:<op>" or "<op>" annotation is a
+  // collective; its outermost annotation (earliest, then longest) names it.
   auto threadAndStart = [](const ITraceActivity* act) {
     return std::pair{act->resourceId(), act->timestamp()};
   };
