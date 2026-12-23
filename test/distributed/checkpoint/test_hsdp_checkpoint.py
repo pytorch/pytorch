@@ -77,9 +77,7 @@ class TestHSDPCheckpoint(DTensorContinuousTestBase):
 
     @classmethod
     def backend_str(cls, device):
-        device_type = cls.device_type
-        if device_type == "cpu":
-            return "gloo"
+        device_type = torch.device(device).type
         curr_backend = dist.get_default_backend_for_device(device_type)
         return f"cpu:gloo,{device_type}:{curr_backend}"
 
