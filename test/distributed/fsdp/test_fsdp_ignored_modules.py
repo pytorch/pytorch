@@ -3,7 +3,6 @@
 import functools
 import math
 import sys
-import unittest
 
 import torch
 import torch.distributed.fsdp._traversal_utils as traversal_utils
@@ -96,16 +95,6 @@ class ModelWithIgnoredModules(Model):
 
 class TestFSDPIgnoredModules(FSDPTestContinuous):
     hw_classification = HardwareClassification.ACCELERATOR
-
-    @classmethod
-    def setUpClass(cls):
-        accelerator = torch.accelerator.current_accelerator()
-        if torch.device(cls.device_type) != accelerator:
-            raise unittest.SkipTest(
-                f"FSDP workers use the current accelerator ({accelerator}), "
-                f"but this test targets {cls.device_type}"
-            )
-        super().setUpClass()
 
     @property
     def world_size(self):
