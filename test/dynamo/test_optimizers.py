@@ -204,6 +204,7 @@ class OptimizerMutationTests(torch._dynamo.test_case.TestCase):
         if preallocate:
             opt.state[p] = {}
             opt.state[q] = {}
+        # Bypass the step wrapper's graph breaks so the state read shares the trace.
         step = opt.step.__wrapped__.__wrapped__
 
         @torch.compile(backend="eager", fullgraph=True)
@@ -214,6 +215,35 @@ class OptimizerMutationTests(torch._dynamo.test_case.TestCase):
         with torch.no_grad():
             self.assertEqual(fn(), (2, True))
         self.assertIn("exp_avg", opt.state[q])
+
+    @parametrize("momentum", (0.0, 0.9))
+    def test_recompile_after_state_change(self, momentum):
+        counter = torch._dynamo.testing.CompileCounter()
+
+        def run(compiled):
+            p, q = (Parameter(torch.ones(2)) for _ in range(2))
+            p.grad = torch.ones_like(p)
+            q.grad = torch.ones_like(q)
+            opt = torch.optim.SGD(
+                [{"params": [p]}, {"params": [q]}],
+                lr=0.25,
+                momentum=momentum,
+                foreach=False,
+            )
+            step = opt.step.__wrapped__.__wrapped__
+            if compiled:
+                step = torch.compile(step, backend=counter, fullgraph=True)
+            with torch.no_grad():
+                step(opt)
+                if momentum:
+                    # Restore p's initial state so only q invalidates the graph.
+                    opt.state[p].clear()
+                opt.state[q]["momentum_buffer"] = torch.full_like(q, 4.0)
+                step(opt)
+            return p, q, opt.state_dict()
+
+        self.assertEqual(run(True), run(False))
+        self.assertEqual(counter.frame_count, 2)
 
 
 if __name__ == "__main__":
