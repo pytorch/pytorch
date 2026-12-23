@@ -415,7 +415,7 @@ class TestCommon(TestCase):
             cpu_results = cpu_sample.output_process_fn_grad(cpu_results)
 
             atol = None if torch.xpu.is_available() else 0
-            rtol = None if torch.xpu.is_available() else 0
+ atol, rtol = 0, 0
             if dtype.is_floating_point or dtype.is_complex:
                 atol, rtol = 1e-3, 1e-3
             self.assertEqual(device_results, cpu_results, atol=atol, rtol=rtol)
