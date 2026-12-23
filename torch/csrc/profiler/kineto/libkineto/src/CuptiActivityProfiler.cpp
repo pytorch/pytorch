@@ -111,11 +111,12 @@ bool CuptiActivityProfiler::acquireGpuTracing() {
       recordGpuVersions(cuptiVersion);
     }
   });
-  return true;
+  // enableGpuTracing() handles a missing CUPTI.
+  return !cuptiAvailable_ || cupti_.acquire(config().cuptiAcquireWait());
 }
 
 void CuptiActivityProfiler::releaseGpuTracing() {
-  cupti_.teardownContext();
+  cupti_.release();
 }
 
 void CuptiActivityProfiler::enableGpuTracing() {
