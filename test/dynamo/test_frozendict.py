@@ -712,6 +712,25 @@ class FrozenDictTests(torch._dynamo.test_case.TestCase):
         self.assert_fallback(lambda x, d: x + len(d), x, mapping)
         self.assertEqual(key.calls, 0)
 
+        def compare(d, k):
+            return d["a"] + 1, d.__eq__(k)
+
+        counter = CompileCounter()
+        result = torch.compile(compare, backend=counter)(frozendict(a=x), keys)
+        self.assertEqual(result, (x + 1, NotImplemented))
+        self.assertEqual(key.calls, 0)
+        self.assertEqual(counter.frame_count, 0)
+
+        def order(d, k):
+            try:
+                return d["a"] + 1, d < k
+            except TypeError:
+                return d["a"] + 2
+
+        result = torch.compile(order, backend="eager")(frozendict(a=x), keys)
+        self.assertEqual(result, x + 2)
+        self.assertEqual(key.calls, 0)
+
         for arg in (keys, [keys]):
             self.assert_fallback(lambda x, k: x + len(frozendict.fromkeys(k)), x, arg)
             self.assertEqual(key.calls, 0)
@@ -728,6 +747,75 @@ class FrozenDictTests(torch._dynamo.test_case.TestCase):
             d = frozendict(a=a, b=a if shared else [])
             self.assertEqual(compiled(x, d), x + int(shared))
             self.assertEqual(a, [2])
+
+    def test_equality(self):
+        def fn(x, d, other):
+            comparisons = d.__eq__(other), other.__eq__(d), d != other
+            return x + 1, comparisons, d.__eq__(None) is NotImplemented
+
+        compiled = torch.compile(fn, backend="eager", fullgraph=True)
+        x = torch.randn(2)
+        d = frozendict(a=x, b=2)
+        for other in ({"b": 2, "a": x}, {"b": 3, "a": x}, frozendict(a=x, c=2), d):
+            self.assertEqual(compiled(x, d, other), fn(x, d, other))
+
+        nan = float("nan")
+        d = frozendict(a=nan)
+        for value in (nan, float("nan")):
+            other = {"a": value}
+            self.assertEqual(compiled(x, d, other), fn(x, d, other))
+
+        with self.assertRaisesRegex(RuntimeError, "must match the size") as error:
+            torch.compile(fn, backend="eager")(x, frozendict(a=x), {"a": torch.ones(3)})
+        self.assertIs(type(error.exception), RuntimeError)
+
+    def test_hash_and_repr(self):
+        def fn(x, d):
+            nested = frozendict(child=d)
+            return x + 1, hash(nested), repr(nested), d.__hash__(), d.__repr__()
+
+        compiled = torch.compile(fn, backend="eager", fullgraph=True)
+        x = torch.ones(1)
+        for items in ({}, {"a": 2, 1: "b"}, {1: "b", "a": 2}, {1: "b", "a": 3}):
+            d = frozendict(items)
+            self.assertEqual(compiled(x, d), fn(x, d))
+
+    def test_hash_shared_children(self):
+        def fn(x):
+            d = frozendict(v=1)
+            for _ in range(3):
+                d = frozendict(a=d, b=d)
+            return x + 1, hash(d)
+
+        x = torch.ones(1)
+        tracker = torch._dynamo.variables.FrozenDictVariable
+        with unittest.mock.patch.object(
+            tracker,
+            "_literal_snapshot",
+            autospec=True,
+            side_effect=tracker._literal_snapshot,
+        ) as snapshot:
+            result = torch.compile(fn, backend="eager", fullgraph=True)(x)
+        self.assertEqual(result, fn(x))
+        self.assertLessEqual(snapshot.call_count, 4)
+
+    def test_repr_signed_zero(self):
+        def fn(x, d):
+            return x + 1, repr(d)
+
+        compiled = torch.compile(fn, backend="eager")
+        x = torch.ones(1)
+        for value in (1.0, -0.0, 0.0):
+            d = frozendict(v=value)
+            self.assertEqual(compiled(x, d), fn(x, d))
+
+    def test_hash_aot_unsupported(self):
+        @torch.compile(backend="eager", fullgraph=True)
+        def fn(x):
+            return x + hash(frozendict(a=1)) % 17
+
+        with self.assertRaisesRegex(torch._dynamo.exc.Unsupported, "frozendict hash"):
+            fn.aot_compile(((torch.ones(1),), {}))
 
     @parametrize(
         "op",
