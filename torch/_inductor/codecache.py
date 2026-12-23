@@ -116,6 +116,7 @@ from torch._inductor.freezing_utils import has_frozen_params, is_frozen_param
 from torch._inductor.runtime.compile_tasks import _reload_python_module
 from torch._inductor.runtime.runtime_utils import cache_dir, default_cache_dir
 from torch._inductor.utils import (
+    _rocm_version_at_least,
     ALIGN_BYTES,
     clear_on_fresh_cache,
     determine_aoti_mmap_flags,
@@ -5283,11 +5284,12 @@ class PyCodeCache:
         attrs: dict[str, Any] | None = None,
         *,
         set_sys_modules: bool | None = None,
-        kernel_sources: dict[str, tuple[str, str]] | None = None,
+        kernel_sources: dict[str, tuple[str, str, bool]] | None = None,
     ) -> ModuleType:
-        """kernel_sources maps each module-level Triton kernel def to the (name, source)
-        AsyncCompile compiles it from, so the module binds the kernels the worker pool
-        built (see compiled_kernels_for_load)."""
+        """kernel_sources maps each module-level Triton kernel def to the (name, source,
+        compile_on_first_launch) AsyncCompile builds it from, so the module binds the
+        kernels AsyncCompile.triton returns, which the worker pool compiled (see
+        compiled_kernels_for_load)."""
         if linemap is None:
             linemap = []
 
@@ -5376,26 +5378,34 @@ def _load_with_compiled_kernels(
     key: str,
     path: str,
     set_sys_modules: bool,
-    kernel_sources: dict[str, tuple[str, str]],
+    kernel_sources: dict[str, tuple[str, str, bool]],
 ) -> ModuleType:
     from torch._inductor.async_compile import AsyncCompile
     from torch._inductor.runtime.triton_heuristics import compiled_kernels_for_load
 
     async_compile = AsyncCompile()
 
-    def compile_kernel(subs_name: str, source: str) -> Any:
+    # An entry saved before compile_on_first_launch was added has only two fields,
+    # and its kernel compiles here, as it did then.
+    def compile_kernel(
+        subs_name: str, source: str, compile_on_first_launch: bool = False
+    ) -> Any:
         # Compiling serially loads the kernel's own module in this process, and its
         # decorator must build the kernel rather than ask for it again.
         token = compiled_kernels_for_load.set(None)
         try:
+            if compile_on_first_launch:
+                return async_compile.triton(
+                    subs_name, source, compile_on_first_launch=True
+                )
             return async_compile.triton(subs_name, source)
         finally:
             compiled_kernels_for_load.reset(token)
 
     token = compiled_kernels_for_load.set(
         {
-            name: functools.partial(compile_kernel, subs_name, source)
-            for name, (subs_name, source) in kernel_sources.items()
+            name: functools.partial(compile_kernel, *entry)
+            for name, entry in kernel_sources.items()
         }
     )
     try:
@@ -5469,6 +5479,12 @@ class DLLWrapper:
                 return
         except Exception:
             # import machinery may already be torn down
+            return
+        # Before ROCm 10.3, rocprofiler-sdk keeps a pointer to the last HIP fat
+        # binary it saw and rereads it on every later code object load, so
+        # unloading a HIP library leaves it dangling and the next load can
+        # segfault (ROCm/rocm-systems#13668).
+        if torch.version.hip and not _rocm_version_at_least(10, 3):
             return
         if is_linux():
             syms = CDLL(None)
