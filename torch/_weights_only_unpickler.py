@@ -314,6 +314,23 @@ def get_globals_in_pkl(file) -> set[str]:
             raise UnpicklingError(f"Unsupported operand {key[0]}")
 
 
+def _validate_sparse_result(result):
+    if not isinstance(result, torch.Tensor) or result.layout not in (
+        torch.sparse_coo,
+        torch.sparse_csr,
+        torch.sparse_csc,
+        torch.sparse_bsr,
+        torch.sparse_bsc,
+    ):
+        return
+
+    # A later reducer can consume the tensor before unpickling finishes.
+    pending = _get_sparse_tensors_to_validate()
+    if not pending or pending[-1] is not result:
+        pending.append(result)
+    torch._utils._validate_loaded_sparse_tensors(weights_only=True)
+
+
 class Unpickler:
     def __init__(self, file, *, encoding: str = "bytes"):
         self.encoding = encoding
@@ -397,8 +414,7 @@ class Unpickler:
                         pending_newobjs.add(result)
                     else:
                         result = cls.__new__(cls, *args)
-                    if cls in torch._tensor_classes and "sparse" in cls.__module__:
-                        _get_sparse_tensors_to_validate().append(result)
+                    _validate_sparse_result(result)
                     self.append(result)
                 else:
                     raise UnpicklingError(
@@ -419,8 +435,7 @@ class Unpickler:
                         error_msg += f" which belongs to {func.__self__}"
                     raise UnpicklingError(error_msg)
                 result = func(*args)
-                if func in torch._tensor_classes and "sparse" in func.__module__:
-                    _get_sparse_tensors_to_validate().append(result)
+                _validate_sparse_result(result)
                 self.stack[-1] = result
             elif key[0] == BUILD[0]:
                 state = self.stack.pop()
