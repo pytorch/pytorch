@@ -17,6 +17,11 @@ import torch
 import torch.utils._pytree as pytree
 from torch import SymInt, Tensor
 from torch._custom_class_base import CustomClassBase
+from torch._prims_common import (
+    compute_elementwise_output_strides,
+    is_non_overlapping_and_dense_or_false,
+    suggest_memory_format,
+)
 from torch._subclasses.fake_tensor import is_fake, is_fake_tensor
 from torch.fx.experimental._backward_state import BackwardState
 from torch.utils._python_dispatch import is_traceable_wrapper_subclass
@@ -127,6 +132,9 @@ class OutputAliasInfo:
     # Suppress the backward edge for an input or intermediate view created under no_grad
     # during an otherwise grad-enabled trace.
     replay_under_no_grad: bool = False
+    # Drop a view introduced by functionalization before autograd wraps this
+    # output, preserving the version counter of any saved tensors.
+    detach_in_forward: bool = False
 
 
 class MutationType(Enum):
@@ -203,7 +211,7 @@ def _has_internal_overlap(t: torch.Tensor) -> bool:
 
 @dataclass
 class MemoryFormatMeta:
-    # For static shapes we assume tangents have the same strideness as outputs
+    # For static shapes we guess the output's strides; see Note [Tangents memory format].
     size: Sequence[int] | None = None
     stride: Sequence[int] | None = None
 
@@ -240,13 +248,17 @@ class MemoryFormatMeta:
 
         if use_memory_format:
             return MemoryFormatMeta(
-                # pyrefly: ignore [unbound-name]
-                memory_format=torch._prims_common.suggest_memory_format(t),
+                memory_format=suggest_memory_format(t),
             )
+
+        stride = t.stride()
+        if not is_non_overlapping_and_dense_or_false(t):
+            # See Note [Tangents memory format].
+            stride = compute_elementwise_output_strides(t)
 
         return MemoryFormatMeta(
             size=t.size(),
-            stride=t.stride(),
+            stride=stride,
         )
 
 
@@ -688,6 +700,9 @@ class ViewAndMutationMeta:
         # of output_info that corresponds to an alias (either of an input or intermediate)
         self.aliased_out_indices = aliased_out_indices
         self.unsafe_view_out_indices = unsafe_view_out_indices
+        self.detach_in_forward_indices = [
+            i for i, m in enumerate(self.output_info) if m.detach_in_forward
+        ]
         self.num_outputs = len(self.output_info)
         self.num_outputs_non_aliased = len(
             [

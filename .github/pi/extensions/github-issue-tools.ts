@@ -25,7 +25,7 @@ const MAX_BODY = 20_000;
 const MAX_COMMENT = 4_000;
 const MAX_COMMENTS = 50;
 
-const TRIAGE_BOT = "github-actions[bot]";
+const TRIAGE_BOTS = new Set(["github-actions[bot]", "pytorch-triage-apply[bot]"]);
 const repo = process.env.TRIAGE_REPO ?? "";
 const replayIssue = Number(process.env.TRIAGE_REPLAY_ISSUE ?? 0);
 
@@ -58,7 +58,7 @@ async function preTriage(issue: number, signal?: AbortSignal): Promise<PreTriage
   const labels = new Set<string>();
   for (const event of pages.flat()) {
     if (event.event !== "labeled" && event.event !== "unlabeled") continue;
-    if (event.actor?.login === TRIAGE_BOT) return { labels: [...labels], cutoff: event.created_at };
+    if (TRIAGE_BOTS.has(event.actor?.login)) return { labels: [...labels], cutoff: event.created_at };
     if (event.event === "labeled") labels.add(event.label.name);
     else labels.delete(event.label.name);
   }
@@ -105,7 +105,7 @@ export default function (pi: ExtensionAPI) {
         // The triage bot sometimes comments before its first label event.
         const { cutoff } = await preTriage(issue_number, signal);
         comments = comments.filter(
-          (comment) => comment.user?.login !== TRIAGE_BOT && (!cutoff || comment.created_at < cutoff),
+          (comment) => !TRIAGE_BOTS.has(comment.user?.login) && (!cutoff || comment.created_at < cutoff),
         );
       }
       return text(

@@ -131,6 +131,25 @@ class NonzeroWorkspaceNotSupportedError(Exception):
     pass
 
 
+# Markers of an error raised by the device runtime or driver: torch's runtime
+# and driver checks ("CUDA error: ... Search for `cudaErrorIllegalInstruction'",
+# "CUDA driver error: ... CUDA_ERROR_ILLEGAL_INSTRUCTION") and Triton's launcher
+# ("Triton Error [CUDA]: ..."), plus their HIP forms.
+_DEVICE_ERROR_MARKERS = (
+    "cudaError",
+    "CUDA error",
+    "CUDA driver error",
+    "CUDA_ERROR_",
+    "Triton Error [",
+    "hipError",
+    "HIP error",
+)
+
+
+def _is_device_error(error_msg: str) -> bool:
+    return any(marker in error_msg for marker in _DEVICE_ERROR_MARKERS)
+
+
 def _cache_env_for_subprocess() -> dict[str, str | None]:
     env_vars = [
         "TORCHINDUCTOR_CACHE_DIR",
@@ -551,18 +570,23 @@ class TuningProcessPool(TuningPoolBase):
             # Set to INF so this choice will be ignored
             return float("inf")
         except Exception as process_exception:
+            error_msg = str(process_exception)
+            first_line = (error_msg.strip().splitlines() or [""])[0][:300]
             warnings.warn(
-                f"Failed to benchmark choice '{choice}'. It will be ignored. "
+                f"Failed to benchmark choice '{choice}' "
+                f"({type(process_exception).__name__}: {first_line}). It will be ignored. "
                 "Please debug the root cause in case the choice can bring perf gains."
             )
-            # Sticky CUDA errors corrupt the context, making it unrecoverable.
-            # The process must be restarted to restore CUDA functionality.
-            error_msg = str(process_exception)
-            if (
-                "cudaErrorLaunchFailure" in error_msg
-                or "cudaErrorIllegalAddress" in error_msg
-            ):
-                process.restart()
+            # A device error can leave a sticky error in the subprocess's context
+            # (illegal address, illegal instruction, misaligned address, launch
+            # failure, ...). Every later benchmark in that context then fails, so
+            # restart the subprocess to restore device functionality.
+            if _is_device_error(error_msg):
+                try:
+                    process.restart()
+                except Exception:
+                    # put() starts a new subprocess once this one is gone.
+                    process.kill()
             # Set to INF so this choice will be ignored
             return float("inf")
         finally:
@@ -1165,8 +1189,9 @@ class TritonBenchmarkRequest(BenchmarkRequest):
         matrix_instr_nonkdim: int = 0,  # only used for hip to choose the shape of mfma instruction.
         waves_per_eu: int = 0,  # only used for hip to schedule waves per execution unit
         kpack: int = 0,  # ROCm specific gemm parameter
-        workspace_size: int | None = None,  # size of workspace buffer in bytes
-        workspace_zero_fill: bool = False,  # whether to zero-fill workspace
+        workspace_specs: Sequence[
+            tuple[int, bool]
+        ] = (),  # (size_bytes, zero_fill) per workspace
     ) -> None:
         super().__init__(kernel_name, input_tensor_meta, output_tensor_meta, extra_args)
         self.module_path = module_path
@@ -1178,8 +1203,7 @@ class TritonBenchmarkRequest(BenchmarkRequest):
         self.matrix_instr_nonkdim = matrix_instr_nonkdim
         self.waves_per_eu = waves_per_eu
         self.kpack = kpack
-        self.workspace_size = workspace_size
-        self.workspace_zero_fill = workspace_zero_fill
+        self.workspace_specs: tuple[tuple[int, bool], ...] = tuple(workspace_specs)
         self._benchmark_module: Any | None = None
 
     @override
@@ -1201,21 +1225,22 @@ class TritonBenchmarkRequest(BenchmarkRequest):
         run_method = getattr(mod, self.kernel_name).run
         extra_args = list(self.extra_args)
 
-        # Recreate workspace tensor if needed (for TMA templates)
-        # The workspace tensor couldn't be pickled, so we recreate it here
-        # It should be inserted before the grid values (last 3 elements)
-        if self.workspace_size is not None:
+        # Recreate workspace tensors if needed (e.g. for TMA / split-K templates)
+        # Workspace tensors couldn't be pickled, so we recreate them here.
+        # They are inserted before the grid values (last 3 elements).
+        if self.workspace_specs:
             from torch._inductor.select_algorithm import WORKSPACE_ARG_PLACEHOLDER
 
-            workspace_tensor = torch.empty(
-                (self.workspace_size,),
-                dtype=torch.uint8,
-                device=out.device,
-            )
-            if self.workspace_zero_fill:
-                workspace_tensor.zero_()
-            workspace_index = extra_args.index(WORKSPACE_ARG_PLACEHOLDER)
-            extra_args[workspace_index] = workspace_tensor
+            for ws_size, ws_zero_fill in self.workspace_specs:
+                workspace_tensor = torch.empty(
+                    (ws_size,),
+                    dtype=torch.uint8,
+                    device=out.device,
+                )
+                if ws_zero_fill:
+                    workspace_tensor.zero_()
+                workspace_index = extra_args.index(WORKSPACE_ARG_PLACEHOLDER)
+                extra_args[workspace_index] = workspace_tensor
 
         run_method.__self__.with_bandwidth_info = False
 
@@ -2034,9 +2059,16 @@ class AutotuneProcessPool:
 
 
 def use_pipelined_autotuning() -> bool:
+    from torch._inductor import tunableop
+
     return (
         config.pipeline_max_autotune_gemm
         and not AutotuneProcessPool._shutdown_for_inactivity
+        # The pipelined path benchmarks the bmreq directly, so the routing in
+        # ExternKernelCaller.benchmark never runs: nothing is tuned and aten is
+        # ranked on an untuned timing. Routing into this pool instead is out --
+        # TunableOp's flags are process-global and the pool is shared.
+        and not tunableop.is_enabled()
     )
 
 

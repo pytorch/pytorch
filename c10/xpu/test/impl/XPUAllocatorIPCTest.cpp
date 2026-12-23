@@ -37,11 +37,11 @@ TEST_P(XPUAllocatorIPCTest, ShareAndGetRoundTrip) {
   auto buf = allocator->allocate(_4mb);
   void* ptr = buf.get();
 
-  auto sh = c10::xpu::XPUCachingAllocator::shareIpcHandle(ptr);
+  auto sh = c10::getDeviceAllocator(c10::kXPU)->getShareIpcHandle(ptr);
   EXPECT_EQ(sh.offset, 0);
   EXPECT_FALSE(sh.handle.empty());
 
-  auto devptr = c10::xpu::XPUCachingAllocator::getIpcDevPtr(sh.handle);
+  auto devptr = c10::getDeviceAllocator(c10::kXPU)->getIpcDevPtr(sh.handle);
   ASSERT_NE(devptr, nullptr);
 }
 
@@ -58,11 +58,12 @@ TEST_P(XPUAllocatorIPCTest, ShareOffsetSubAllocation) {
   const auto _5mb = 5 * 1024 * 1024;
   auto sub_buf = allocator->allocate(_5mb);
 
-  auto sh = c10::xpu::XPUCachingAllocator::shareIpcHandle(sub_buf.get());
+  auto sh =
+      c10::getDeviceAllocator(c10::kXPU)->getShareIpcHandle(sub_buf.get());
   EXPECT_GT(sh.offset, 0);
   EXPECT_FALSE(sh.handle.empty());
 
-  auto devptr = c10::xpu::XPUCachingAllocator::getIpcDevPtr(sh.handle);
+  auto devptr = c10::getDeviceAllocator(c10::kXPU)->getIpcDevPtr(sh.handle);
   ASSERT_NE(devptr, nullptr);
 }
 
@@ -71,10 +72,10 @@ TEST_P(XPUAllocatorIPCTest, GetIpcDevPtrCacheHit) {
   const auto _4mb = 4 * 1024 * 1024;
   auto buf = allocator->allocate(_4mb);
 
-  auto sh = c10::xpu::XPUCachingAllocator::shareIpcHandle(buf.get());
+  auto sh = c10::getDeviceAllocator(c10::kXPU)->getShareIpcHandle(buf.get());
 
-  auto sp1 = c10::xpu::XPUCachingAllocator::getIpcDevPtr(sh.handle);
-  auto sp2 = c10::xpu::XPUCachingAllocator::getIpcDevPtr(sh.handle);
+  auto sp1 = c10::getDeviceAllocator(c10::kXPU)->getIpcDevPtr(sh.handle);
+  auto sp2 = c10::getDeviceAllocator(c10::kXPU)->getIpcDevPtr(sh.handle);
 
   // Both calls must return shared_ptrs sharing the same control block.
   EXPECT_EQ(sp1.get(), sp2.get());
@@ -86,15 +87,15 @@ TEST_P(XPUAllocatorIPCTest, GetIpcDevPtrCacheEviction) {
   const auto _4mb = 4 * 1024 * 1024;
   auto buf = allocator->allocate(_4mb);
 
-  auto sh = c10::xpu::XPUCachingAllocator::shareIpcHandle(buf.get());
+  auto sh = c10::getDeviceAllocator(c10::kXPU)->getShareIpcHandle(buf.get());
 
   {
-    auto sp = c10::xpu::XPUCachingAllocator::getIpcDevPtr(sh.handle);
+    auto sp = c10::getDeviceAllocator(c10::kXPU)->getIpcDevPtr(sh.handle);
     EXPECT_EQ(sp.use_count(), 1);
   }
   // sp is gone; the deleter erased the cache entry. A fresh call re-opens the
   // IPC mapping with a new control block.
-  auto sp2 = c10::xpu::XPUCachingAllocator::getIpcDevPtr(sh.handle);
+  auto sp2 = c10::getDeviceAllocator(c10::kXPU)->getIpcDevPtr(sh.handle);
   ASSERT_NE(sp2, nullptr);
   EXPECT_EQ(sp2.use_count(), 1);
 }
@@ -110,8 +111,9 @@ TEST_P(XPUAllocatorIPCTest, SameProcessRoundTrip) {
   std::vector<int> hostData(numel);
   initHostData(hostData.data(), numel);
 
-  auto sh = c10::xpu::XPUCachingAllocator::shareIpcHandle(dev_ptr);
-  auto dev_ptr_ipc = c10::xpu::XPUCachingAllocator::getIpcDevPtr(sh.handle);
+  auto sh = c10::getDeviceAllocator(c10::kXPU)->getShareIpcHandle(dev_ptr);
+  auto dev_ptr_ipc =
+      c10::getDeviceAllocator(c10::kXPU)->getIpcDevPtr(sh.handle);
   void* ipc_addr = static_cast<char*>(dev_ptr_ipc.get()) + sh.offset;
 
   c10::xpu::getCurrentXPUStream()
@@ -142,8 +144,9 @@ TEST_P(XPUAllocatorIPCTest, SameProcessRoundTripMultiSegment) {
   std::vector<int> hostData(numel);
   initHostData(hostData.data(), numel);
 
-  auto sh = c10::xpu::XPUCachingAllocator::shareIpcHandle(dev_ptr);
-  auto dev_ptr_ipc = c10::xpu::XPUCachingAllocator::getIpcDevPtr(sh.handle);
+  auto sh = c10::getDeviceAllocator(c10::kXPU)->getShareIpcHandle(dev_ptr);
+  auto dev_ptr_ipc =
+      c10::getDeviceAllocator(c10::kXPU)->getIpcDevPtr(sh.handle);
   void* ipc_addr = static_cast<char*>(dev_ptr_ipc.get()) + sh.offset;
 
   c10::xpu::getCurrentXPUStream()
