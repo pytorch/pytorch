@@ -1114,7 +1114,15 @@ def break_graph_if_unsupported(
                     )
                 return handle_graph_break(self, inst, speculation.reason)
             records = _records_graph_break_ops(self)
-            stack: list[VariableTracker] = self.stack[:] if records else []
+            eager_backward = (
+                inst.arg == 0
+                and inst.opname == "CALL"
+                and self.parent is None
+                and self._is_eager_backward_call()
+            )
+            stack: list[VariableTracker] = (
+                self.stack[:] if records or eager_backward else []
+            )
             try:
                 return inner_fn(self, inst)
             except (Unsupported, UserError) as excp:
@@ -1183,6 +1191,12 @@ def break_graph_if_unsupported(
                 )
             finally:
                 self.current_instruction_push = prev_push
+            if eager_backward:
+                # TensorVariable.method_backward raises before mutating any VTs.
+                # Restoring the CALL operands suffices to resume without a restart.
+                self.stack[:] = stack
+                self.current_instruction_push = push
+                return handle_graph_break(self, inst, speculation.reason)
             speculation.fail_and_restart_analysis(self)
 
         def handle_graph_break(
@@ -4680,6 +4694,23 @@ class InstructionTranslatorBase(
 
     def PUSH_NULL(self, inst: Instruction) -> None:
         self.push(NullVariable())
+
+    def _is_eager_backward_call(self) -> bool:
+        # CALL 0 may still pass an implicit argument. Only accept a bound
+        # method on a plain tensor with no possible __torch_function__ dispatch.
+        fn, null = self.stack[-2], self.stack[-1]
+        if sys.version_info < (3, 13):
+            fn, null = null, fn
+        return (
+            type(fn) is variables.GetAttrVariable
+            and type(fn.name) is str
+            and fn.name == "backward"
+            and type(null) is NullVariable
+            and type(fn.obj) is TensorVariable
+            and fn.obj.class_type is torch.Tensor
+            and not self.symbolic_torch_function_state.in_torch_function_mode()
+            and not config.trace_autograd_ops
+        )
 
     def _call(self, inst: Instruction, call_kw: bool = False) -> None:
         # see https://docs.python.org/3.11/library/dis.html#opcode-CALL
