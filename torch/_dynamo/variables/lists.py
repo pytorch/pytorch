@@ -480,6 +480,9 @@ class BaseListVariable(VariableTracker):
             items = [item.as_python_constant() for item in self.items]
             const_args = [arg.as_python_constant() for arg in args]
             const_kwargs = {k: v.as_python_constant() for k, v in kwargs.items()}
+            variables.FrozenDictVariable.guard_nan_search(
+                tx, self, args[0], const_args[0]
+            )
             try:
                 return VariableTracker.build(
                     tx, items.index(*const_args, **const_kwargs)

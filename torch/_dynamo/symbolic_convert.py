@@ -4416,17 +4416,38 @@ class InstructionTranslatorBase(
             )
         if not obj.is_mutable():
             raise AssertionError("expected obj.is_mutable() to be true")
+        # Earlier ** expansions may have discarded the original key sources.
+        if torch._has_frozendict and (inst.opname == "DICT_MERGE" or obj.items):
+            mapping = v
+            while isinstance(mapping, variables.MappingProxyVariable):
+                mapping = mapping.dv_dict
+            if isinstance(mapping, variables.FrozenDictVariable):
+                variables.FrozenDictVariable.unsupported("expanding frozendict entries")
         if inst.opname == "DICT_MERGE":
             v = v.realize()
-            if isinstance(v, ConstDictVariable):
-                # Match CALL_FUNCTION_EX's callable/NULL stack layout.
-                offset = 3 if sys.version_info >= (3, 13) else 2
-                callee = fn = self.stack[-inst.arg - offset].realize()
-                positional = self.stack[-inst.arg - 1].realize()
-                nargs = 0
-                while isinstance(fn, FunctoolsPartialVariable):
+            # Match CALL_FUNCTION_EX's callable/NULL stack layout.
+            offset = 3 if sys.version_info >= (3, 13) else 2
+            callee = fn = self.stack[-inst.arg - offset].realize()
+            nargs = 0
+            # Resolve wrappers before expansion can overwrite a duplicate keyword.
+            while True:
+                if isinstance(fn, FunctoolsPartialVariable):
                     nargs += len(fn.args)
                     fn = fn.func.realize()
+                elif (
+                    torch._has_frozendict
+                    and isinstance(fn, variables.MethodWrapperVariable)
+                    and fn.descriptor.__name__ == "__call__"
+                ):
+                    fn = fn.obj.realize()
+                else:
+                    break
+            if isinstance(fn, variables.FrozenDictBuiltinVariable):
+                variables.FrozenDictVariable.unsupported(
+                    "expanded constructor keywords"
+                )
+            if isinstance(v, ConstDictVariable):
+                positional = self.stack[-inst.arg - 1].realize()
                 observes_order = True
                 if isinstance(fn, BaseUserFunctionVariable) and istype(
                     positional, (ListVariable, TupleVariable)
