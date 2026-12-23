@@ -124,6 +124,11 @@
 #     is not supported, use `grad_input_mask[i]` instead.
 #     NOTE: `wrap_opt_if` could be used to prevent saving redundant variables
 #     with multi-output backward formulas.
+#     This also applies to saved outputs. For example, cholesky_solve uses
+#     wrap_opt_if(result, grad_input_mask[1]) because only the factor gradient
+#     needs the solution. For an output guard, the formula must list all
+#     differentiable inputs in signature order so that the mask indices match
+#     the gradient edges. Otherwise the output is saved unconditionally.
 #     See https://github.com/pytorch/pytorch/issues/97575 for more details
 #     on the issue.
 #
