@@ -23,7 +23,6 @@ from torch.testing._internal.common_distributed import (
 )
 from torch.testing._internal.common_fsdp import (
     FSDPTestContinuous,
-    get_devtype,
     patch_all_gather,
     patch_reduce_scatter,
 )
@@ -43,11 +42,13 @@ from torch.testing._internal.distributed._tensor.common_dtensor import (
 )
 
 
-device = torch.device(get_devtype())
-device_module = torch.get_device_module(device)
+def _current_device(device: str) -> torch.device:
+    # Use the current device for this rank, ignoring the injected primary index.
+    return torch.device(torch.device(device).type)
 
 
-def _time_fn(fn: Callable):
+def _time_fn(device: torch.device, fn: Callable):
+    device_module = torch.get_device_module(device)
     start_event = device_module.Event(enable_timing=True)
     end_event = device_module.Event(enable_timing=True)
     dist.barrier()
@@ -78,7 +79,7 @@ class TestFullyShardOverlap(FSDPTestContinuous):
 
     @property
     def world_size(self) -> int:
-        return min(2, torch.get_device_module(self.device_type).device_count())
+        return min(2, torch.accelerator.device_count())
 
     # ROCm 10.1 removed the high-priority HW queues, leaving 4. Once earlier tests
     # in this class have created streams in the same FSDPTestContinuous worker,
@@ -86,13 +87,11 @@ class TestFullyShardOverlap(FSDPTestContinuous):
     # The test passes when run alone or with GPU_MAX_HW_QUEUES=8.
     @skipIfRocmVersionAtLeast((10, 1))
     @skip_if_lt_x_gpu(2)
-    @unittest.skipIf(
-        not hasattr(torch.get_device_module(device), "_sleep"),
-        "Sleep is not supported on this device",
-    )
     @xfailIf(TEST_XPU)  # https://github.com/intel/torch-xpu-ops/issues/4463
     def test_fully_shard_training_overlap(self, device):
-        device = torch.device(self.device_type)
+        device = _current_device(device)
+        if not hasattr(torch.get_device_module(device), "_sleep"):
+            self.skipTest("Sleep is not supported on this device")
         torch.manual_seed(42)
 
         # Use non-trivial comm. time but still shorter than compute time
@@ -148,8 +147,8 @@ class TestFullyShardOverlap(FSDPTestContinuous):
             with patch_all_gather(delayed_all_gather):
                 model(inp)
 
-        ref_fwd_time = _time_fn(ref_fwd)
-        fwd_time = _time_fn(fwd)
+        ref_fwd_time = _time_fn(device, ref_fwd)
+        fwd_time = _time_fn(device, fwd)
         # Forward: only 1st all-gather is exposed
         # NOTE: Do not enforce the expected forward time due to flakiness in CI
         # expected_fwd_time = comm_sleep_ms + num_linears * compute_sleep_ms + buffer_ms
@@ -190,8 +189,8 @@ class TestFullyShardOverlap(FSDPTestContinuous):
                 loss = model(inp).sum()
                 loss.backward()
 
-        ref_fwd_bwd_time = _time_fn(ref_fwd_bwd)
-        fwd_bwd_time = _time_fn(fwd_bwd)
+        ref_fwd_bwd_time = _time_fn(device, ref_fwd_bwd)
+        fwd_bwd_time = _time_fn(device, fwd_bwd)
         # Backward: only 1st all-gather and last reduce-scatter are exposed;
         # double the backward compute since computing two gradients per layer
         # NOTE: Do not enforce the expected forward-backward time due to
@@ -215,7 +214,7 @@ class TestFullyShardOverlap(FSDPTestContinuous):
 
         fsdp_bwd: RS on its own communicator (the opt-in), enabling overlap.
         """
-        device = torch.device(self.device_type)
+        device = _current_device(device)
         torch.manual_seed(42)
 
         # No timing is asserted below, so keep layers small to exercise both
@@ -266,7 +265,7 @@ class TestFullyShardOverlap(FSDPTestContinuous):
                 optim.step()
             optim.zero_grad()
 
-        _time_fn(ref_bwd)
+        _time_fn(device, ref_bwd)
 
         # Restore separate PGs for fsdp_bwd
         for pg, saved_pg in zip(fsdp_param_groups, saved_rs_pgs):
@@ -282,14 +281,16 @@ class TestFullyShardOverlap(FSDPTestContinuous):
         # Exercise both shared-PG and separate-RS-PG backward paths. We do not
         # assert timing here since real collective overlap is hardware/backend
         # sensitive.
-        _time_fn(fsdp_bwd)
+        _time_fn(device, fsdp_bwd)
 
     @skip_if_lt_x_gpu(2)
     def test_set_separate_reduce_scatter_group(self, device):
         """Reduce-scatter shares the shard PG by default; enabling gives it a
         dedicated PG (one communicator shared across same-rank-set meshes), and
         disabling resets to the shared PG."""
-        model = nn.Sequential(nn.Linear(8, 8), nn.Linear(8, 8))
+        model = nn.Sequential(nn.Linear(8, 8), nn.Linear(8, 8)).to(
+            _current_device(device)
+        )
         for lin in model:
             fully_shard(lin)
         fully_shard(model)
@@ -331,12 +332,10 @@ class TestFullyShardOverlap(FSDPTestContinuous):
 
     @unittest.skipIf(IS_LINUX, "https://github.com/pytorch/pytorch/issues/131081")
     @skip_if_lt_x_gpu(2)
-    @unittest.skipIf(
-        not hasattr(torch.get_device_module(device), "_sleep"),
-        "Sleep is not supported on this device",
-    )
     def test_fully_shard_post_optim_event_overlap(self, device):
-        device = torch.device(self.device_type)
+        device = _current_device(device)
+        if not hasattr(torch.get_device_module(device), "_sleep"):
+            self.skipTest("Sleep is not supported on this device")
         torch.manual_seed(42)
 
         # Use non-trivial comm. time but still shorter than compute time
@@ -375,8 +374,12 @@ class TestFullyShardOverlap(FSDPTestContinuous):
 
         run_train_steps(1, False)  # warmup CUDA and allocator
         num_iters = 5
-        baseline_time = _time_fn(functools.partial(run_train_steps, num_iters, False))
-        test_time = _time_fn(functools.partial(run_train_steps, num_iters, True))
+        baseline_time = _time_fn(
+            device, functools.partial(run_train_steps, num_iters, False)
+        )
+        test_time = _time_fn(
+            device, functools.partial(run_train_steps, num_iters, True)
+        )
 
         buffer_ms = 4  # CPU delays and copies
         # Baseline: FSDP all-gather is exposed since the FSDP module waits for
@@ -405,13 +408,17 @@ class Matmul(torch.autograd.Function):
     def forward(ctx, input: torch.Tensor, weight: torch.Tensor, sleep_ms: int):
         ctx.save_for_backward(input, weight)
         ctx.sleep_ms = sleep_ms
-        device_module._sleep(int(sleep_ms * get_cycles_per_ms(device.type)))
+        torch.get_device_module(input.device)._sleep(
+            int(sleep_ms * get_cycles_per_ms(input.device.type))
+        )
         return input @ weight
 
     @staticmethod
     def backward(ctx, grad_output: torch.Tensor):
         (input, weight) = ctx.saved_tensors
-        device_module._sleep(int(2 * ctx.sleep_ms * get_cycles_per_ms(device.type)))
+        torch.get_device_module(input.device)._sleep(
+            int(2 * ctx.sleep_ms * get_cycles_per_ms(input.device.type))
+        )
         grad_input = grad_output @ weight.T
         grad_weight = input.T @ grad_output
         return grad_input, grad_weight, None
@@ -432,11 +439,11 @@ class TestFullyShardPerParamMeshOverlap(FSDPTestContinuous):
 
     @property
     def world_size(self) -> int:
-        return min(4, torch.get_device_module(self.device_type).device_count())
+        return min(4, torch.accelerator.device_count())
 
     @staticmethod
     @contextlib.contextmanager
-    def _delayed_foreach_reduce(sleep_ms: int):
+    def _delayed_foreach_reduce(device: torch.device, sleep_ms: int):
         """Inject a CUDA sleep after each reduce-scatter / all-reduce.
 
         Each process group gets its own delay stream so that delays for
@@ -453,6 +460,7 @@ class TestFullyShardPerParamMeshOverlap(FSDPTestContinuous):
         """
         import torch.distributed.fsdp._fully_shard._fsdp_param_group as _pg_mod
 
+        device_module = torch.get_device_module(device)
         orig = _pg_mod.foreach_reduce
         # One delay stream per process group so that sleeps for different
         # groups (e.g. dp vs efsdp reduce-scatter) execute in parallel,
@@ -500,13 +508,9 @@ class TestFullyShardPerParamMeshOverlap(FSDPTestContinuous):
     @skipIfRocmVersionAtLeast((10, 1))
     @skip_if_rocm_arch_multiprocess(MI200_ARCH)
     @skip_if_lt_x_gpu(4)
-    @unittest.skipIf(
-        not hasattr(torch.get_device_module(device), "_sleep"),
-        "Sleep is not supported on this device",
-    )
     @xfailIf(TEST_XPU)  # https://github.com/intel/torch-xpu-ops/issues/4463
     def test_fully_shard_per_param_mesh_training_overlap(self, device):
-        self._test_per_param_mesh_overlap(simulate_no_grad_input=False)
+        self._test_per_param_mesh_overlap(device, simulate_no_grad_input=False)
 
     # Hangs on MI200: RCCL deadlocks when three communicators make
     # progress concurrently (https://github.com/ROCm/rccl/issues/2191).
@@ -515,15 +519,11 @@ class TestFullyShardPerParamMeshOverlap(FSDPTestContinuous):
     @skipIfRocmVersionAtLeast((10, 1))
     @skip_if_rocm_arch_multiprocess(MI200_ARCH)
     @skip_if_lt_x_gpu(4)
-    @unittest.skipIf(
-        not hasattr(torch.get_device_module(device), "_sleep"),
-        "Sleep is not supported on this device",
-    )
     @xfailIf(TEST_XPU)  # https://github.com/intel/torch-xpu-ops/issues/4463
     def test_fully_shard_per_param_mesh_no_grad_input_overlap(self, device):
-        self._test_per_param_mesh_overlap(simulate_no_grad_input=True)
+        self._test_per_param_mesh_overlap(device, simulate_no_grad_input=True)
 
-    def _test_per_param_mesh_overlap(self, simulate_no_grad_input: bool):
+    def _test_per_param_mesh_overlap(self, device, simulate_no_grad_input: bool):
         """Verify per-param-group reduce-scatter state avoids cross-group
         serialization in per-param-mesh FSDP with expert parallelism.
 
@@ -535,7 +535,9 @@ class TestFullyShardPerParamMeshOverlap(FSDPTestContinuous):
 
         from torch.distributed._composable.replicate_with_fsdp import replicate
 
-        device = torch.device(self.device_type)
+        device = _current_device(device)
+        if not hasattr(torch.get_device_module(device), "_sleep"):
+            self.skipTest("Sleep is not supported on this device")
         ep_degree = 2
         efsdp_size = self.world_size // ep_degree
         comm_sleep_ms = 25
@@ -622,8 +624,8 @@ class TestFullyShardPerParamMeshOverlap(FSDPTestContinuous):
         for _ in range(2):
             rep_fwd_bwd()
             rep_model.zero_grad(set_to_none=True)
-        with self._delayed_foreach_reduce(comm_sleep_ms):
-            rep_time = _time_fn(rep_fwd_bwd)
+        with self._delayed_foreach_reduce(device, comm_sleep_ms):
+            rep_time = _time_fn(device, rep_fwd_bwd)
         rep_model.zero_grad(set_to_none=True)
         del rep_model
         # --- FSDP + EP ---
@@ -652,8 +654,8 @@ class TestFullyShardPerParamMeshOverlap(FSDPTestContinuous):
         for _ in range(2):
             fsdp_fwd_bwd()
             fsdp_model.zero_grad(set_to_none=True)
-        with self._delayed_foreach_reduce(comm_sleep_ms):
-            fsdp_time = _time_fn(fsdp_fwd_bwd)
+        with self._delayed_foreach_reduce(device, comm_sleep_ms):
+            fsdp_time = _time_fn(device, fsdp_fwd_bwd)
         fsdp_model.zero_grad(set_to_none=True)
         # replicate: 1 all-reduce/block → ~N+2 serialized waits.
         # FSDP: 2 reduce-scatters/block (dp + efsdp).
@@ -670,10 +672,16 @@ class TestFullyShardPerParamMeshOverlap(FSDPTestContinuous):
 
 
 instantiate_device_type_tests(
-    TestFullyShardOverlap, globals(), except_for=["cpu"], allow_xpu=True
+    TestFullyShardOverlap,
+    globals(),
+    except_for=["cpu"],
+    allow_xpu=True,
 )
 instantiate_device_type_tests(
-    TestFullyShardPerParamMeshOverlap, globals(), except_for=["cpu"], allow_xpu=True
+    TestFullyShardPerParamMeshOverlap,
+    globals(),
+    except_for=["cpu"],
+    allow_xpu=True,
 )
 
 
