@@ -784,6 +784,8 @@ class _KinetoProfile:
         Paths ending in ``.gz`` use gzip compression; paths ending in ``.zst``
         use zstd compression and require the optional ``zstandard`` or ``pyzstd``
         package. Other paths are written directly by Kineto's Perfetto logger.
+        In all cases, Kineto also compresses the packets inside the trace with
+        zstd, so reading it requires Perfetto v58 or newer.
 
         When the experimental Cuspy backend is enabled, ``path`` must include
         ``.pftrace`` in its filename, ``.zst`` is not supported (raises
