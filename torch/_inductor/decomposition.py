@@ -28,6 +28,7 @@ from torch._decomp.decompositions import (
 from torch._decomp.decompositions_for_rng import extra_random_decomps
 from torch._dynamo.utils import counters
 from torch._environment import is_fbcode
+from torch._functorch import config as functorch_config
 from torch._higher_order_ops.out_dtype import out_dtype
 from torch._inductor.utils import pad_listlike, round_scalar_to_dtype
 from torch._prims_common import (
@@ -831,6 +832,13 @@ def add(
     if not x_is_complex_tensor or not y_is_complex_tensor:
         return NotImplemented
 
+    # The view(real dtype) below assumes interleaved complex storage. Forward and
+    # inference graphs are later retraced with ComplexTensor, which keeps the real
+    # and imaginary parts as separate tensors, so keep aten.add for it to decompose.
+    # Post-grad handles complex adds left in the partitioned backward graph.
+    if functorch_config.enable_complex_wrapper:
+        return NotImplemented
+
     def _requires_fallback(tensor: torch.Tensor) -> bool:
         if tensor.ndim == 0:
             return False
@@ -1312,14 +1320,15 @@ def _foreach_lerp_scalarlist(
     )
 
 
+# TODO: widen the `decompositions` parameters of the aot_autograd APIs, AOTConfig,
+# and compile_fx, which are still typed dict[OpOverload, Callable[..., Any]] | None
+# and so reject these tables (dict is invariant in its key).
 @functools.cache
-def fast_random_decomps() -> dict[Any, Callable[..., Any]]:
+def fast_random_decomps() -> dict[torch._ops.OperatorBase, Callable[..., Any]]:
     return {**decompositions, **extra_random_decomps}
 
 
-# TODO(aakhundov): replace this (and the above) Any by more
-# specific type and fix all the cascading mypy errors
-def select_decomp_table() -> dict[Any, Callable[..., Any]]:
+def select_decomp_table() -> dict[torch._ops.OperatorBase, Callable[..., Any]]:
     """decomps can change based on config"""
     if config.fallback_random:
         return decompositions

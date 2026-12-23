@@ -398,15 +398,18 @@ g2.replay()
 Graphs that share a memory pool **must always be replayed in the exact same order they were captured and never concurrently**; otherwise, one graph's replay may silently overwrite memory still needed by another. Even when replayed sequentially, call {meth}`~torch.Tensor.clone` on any output tensor you need to preserve before replaying another graph in the same pool. The same ordering requirement applies when passing a tuple of callables to {func}`~torch.xpu.make_graphed_callables`, which shares a private pool across them automatically.
 ```
 
+(xpu-dlpack)=
+
 ## DLPack (zero-copy interoperability)
 
 PyTorch XPU supports zero-copy tensor exchange with other frameworks and C++/SYCL libraries via [DLPack](https://dmlc.github.io/dlpack/latest/) using the `kDLOneAPI` device type.
 
 When producing or consuming XPU DLPack tensors, note these XPU-specific requirements:
 
-* **Device index**: The DLPack `device_id` must match the PyTorch XPU device index (e.g., `0`, `1`, `2`, `3`), which equals `ext_oneapi_index_within_platform()` on the corresponding `sycl::device` (accessible via `c10::xpu::get_raw_device(i)`).
+* **Device index**: The DLPack `device_id` must match the PyTorch XPU device index (e.g., `0`, `1`, `2`, `3`), which equals the value returned by the SYCL extension [`ext_oneapi_index_within_platform()`](https://github.com/intel/llvm/blob/01ce96c913fdba06ed7c37c82ff040942c366da8/sycl/doc/extensions/supported/sycl_ext_oneapi_platform_device_index.asciidoc#new-member-function-in-the-device-class) on the corresponding `sycl::device` (`c10::xpu::get_raw_device(i)`).
 * **SYCL context**: The underlying USM pointer (`DLTensor::data`) must be allocated within PyTorch's XPU SYCL context (`c10::xpu::get_device_context()`, which is the SYCL platform default context `platform.khr_get_default_context()`). Pointers allocated in a separate SYCL context cannot be used by PyTorch XPU operations.
-* **Synchronization**: PyTorch does not perform automatic stream synchronization for `kDLOneAPI` on DLPack import or export (`stream` is currently ignored for XPU). Producers must ensure writes to the buffer complete before handing off the DLPack tensor, consumers must handle synchronization explicitly, and custom deleters must synchronize before freeing device memory to avoid use-after-free.
+* **`__dlpack__` `stream`**: Because the [Python array API specification](https://data-apis.org/array-api/latest/API_specification/generated/array_api.array.__dlpack__.html) leaves the `__dlpack__` `stream` type unspecified for `kDLOneAPI`, PyTorch represents it as the integer address of an in-order `sycl::queue` (`sycl::queue*`, matching `torch.xpu.Stream.sycl_queue` and {func}`torch.xpu.get_stream_from_external`). As a consumer ({func}`~torch.utils.dlpack.from_dlpack`), PyTorch passes the current XPU stream as this integer handle; producers expecting a different type will reject it. As a producer, `Tensor.__dlpack__` accepts an integer `sycl::queue*` address, `-1`, or `None` for `stream` on XPU, and raises an error for any other invalid integer.
+* **Synchronization**: When a valid `stream` is provided, PyTorch automatically synchronizes streams during `kDLOneAPI` DLPack exchange so the buffer is ready before the consumer accesses it. When `stream` is `None` or `-1`, no synchronization is performed; producers must ensure writes complete before handoff, and consumers must synchronize explicitly. Custom `deleter` callbacks in `DLManagedTensor` or `DLManagedTensorVersioned` must ensure the device memory is no longer in use before freeing it to avoid use-after-free.
 
 The following example uses {func}`torch.utils.cpp_extension.load_inline` (with `with_sycl=True`) to allocate an XPU USM buffer in `c10::xpu::get_device_context()`, wrap it as a `kDLOneAPI` `DLManagedTensorVersioned` capsule, and import it zero-copy into PyTorch via {func}`torch.utils.dlpack.from_dlpack`:
 

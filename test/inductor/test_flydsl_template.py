@@ -820,6 +820,24 @@ class TestFlyDSLTemplate(TestCase):
         self.assertEqual(compile_calls, 1)
         compiled.assert_called_once_with("second")
 
+    @unittest.skipUnless(flydsl_utils.runtime_available(), "FlyDSL unavailable")
+    def test_launcher_cache_keys_cover_kernel_sources(self):
+        # FlyDSL 0.3.4.1 keys its disk cache on a launcher's source and the
+        # globals it reads, and its scan misses __barrier behind the grouped
+        # launcher's lambdas, so the launchers read a hash of the kernel files.
+        from torch._inductor.kernel.vendored_templates.flydsl.kernels import (
+            gemm_gfx950 as gemm,
+            grouped_gemm_gfx950 as grouped,
+        )
+
+        for launcher in (
+            gemm.gemm_gfx950,
+            gemm.gemm_mxfp_gfx950,
+            grouped.launch_gemm_gfx950_grouped,
+        ):
+            with self.subTest(launcher=launcher.func.__name__):
+                self.assertIn("_KERNEL_SOURCE_KEY", launcher.func.__code__.co_names)
+
     @parametrize("raises", (False, True))
     def test_precompile_flydsl_restores_environment(self, raises):
         from torch._inductor.runtime.flydsl_cache import precompile_flydsl
@@ -3022,6 +3040,74 @@ class TestFlyDSLMXFPDevice(TestCase):
 
 
 instantiate_device_type_tests(TestFlyDSLMXFPDevice, globals(), only_for="cuda")
+
+
+@unittest.skipIf(
+    not torch.version.hip or not flydsl_utils.runtime_available(),
+    "requires ROCm and FlyDSL",
+)
+class TestFlyDSLFullTileDevice(TestCase):
+    def setUp(self):
+        super().setUp()
+        if torch.cuda.get_device_properties().gcnArchName.split(":")[0] != "gfx950":
+            self.skipTest("requires gfx950")
+        torch.manual_seed(2026)
+
+    @largeTensorTest("1GB", device="cuda")
+    @parametrize("dtype", (torch.bfloat16, torch.float16))
+    def test_full_tile_refill_waits_for_lds_reads(self, device, dtype):
+        import flydsl.compiler as flyc
+        import flydsl.expr as fx
+
+        from torch._inductor.kernel.vendored_templates.flydsl.kernels.gemm_gfx950 import (
+            GEMM_DTYPE_BF16,
+            GEMM_DTYPE_FP16,
+            gemm_gfx950,
+            make_gemm_gfx950_param,
+        )
+
+        # The main loop refills the LDS stage that the previous iteration read.
+        # This small tile puts many workgroups on each CU, so an LDS read still
+        # queued at the barrier can return the refilled data (K tile kt + 2
+        # instead of kt) unless the barrier waits for LDS reads.
+        # Inputs in {-1, 0, 1} keep every output exact.
+        m = n = 4096
+        k = 1024
+        param = make_gemm_gfx950_param(
+            dtype_id=GEMM_DTYPE_BF16 if dtype == torch.bfloat16 else GEMM_DTYPE_FP16,
+            tile_m=64,
+            tile_n=64,
+            tile_k=64,
+            stages=2,
+            m_waves=2,
+            n_waves=2,
+            group_m=0,
+            use_half_tile_interleaved=False,
+            a_is_transposed=False,
+            b_is_transposed=True,
+        )
+        a = torch.randint(-1, 2, (m, k), device=device).to(dtype)
+        b = torch.randint(-1, 2, (n, k), device=device).to(dtype).t()
+        expected = (a.double() @ b.double()).to(dtype)
+        out = torch.empty(m, n, device=device, dtype=dtype)
+        args = [flyc.from_torch_tensor(t).mark_layout_dynamic() for t in (out, a, b)]
+        args.extend((param, fx.Stream(torch.cuda.current_stream(device).cuda_stream)))
+        launch = flyc.compile(gemm_gfx950, *args)
+        bad_launches = torch.zeros((), dtype=torch.int64, device=device)
+        launches = 500
+        for _ in range(launches):
+            out.fill_(float("nan"))
+            launch(*args)
+            bad_launches += (out != expected).any()
+        bad_launches = bad_launches.item()
+        self.assertEqual(
+            bad_launches,
+            0,
+            msg=f"{bad_launches} of {launches} launches are not exact",
+        )
+
+
+instantiate_device_type_tests(TestFlyDSLFullTileDevice, globals(), only_for="cuda")
 
 if __name__ == "__main__":
     from torch._inductor.test_case import run_tests

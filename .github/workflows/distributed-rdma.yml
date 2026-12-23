@@ -49,7 +49,7 @@ jobs:
       cuda-arch-list: '10.0'
       test-matrix: |
         { include: [
-          { config: "distributed_rdma", shard: 1, num_shards: 1, runner: "nv-l-arm64grace-16-850-gb300-4" },
+          { config: "distributed_rdma", shard: 1, num_shards: 1, runner: "nv-l-arm64grace-64-850-gb300-4" },
         ]}
       python-version: "3.12"
       compiler: gcc13

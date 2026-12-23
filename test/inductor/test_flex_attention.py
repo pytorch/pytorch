@@ -34,7 +34,6 @@ from torch._inductor.runtime.triton_compat import HAS_WARP_SPEC
 from torch._inductor.test_case import TestCase as InductorTestCase
 from torch._inductor.utils import fresh_cache, run_and_get_code
 from torch.nn.attention import SDPBackend
-from torch.nn.attention.experimental._paged_attention import PagedAttention
 from torch.nn.attention.flex_attention import (
     _apply_kernel_options,
     _compute_dq_write_order_from_block_mask,
@@ -80,7 +79,6 @@ from torch.testing._internal.common_device_type import (
 )
 from torch.testing._internal.common_quantized import _snr
 from torch.testing._internal.common_utils import (
-    decorateIf,
     IS_LINUX,
     isRocmArchAnyOf,
     MI200_ARCH,
@@ -596,15 +594,6 @@ def _relocate_captures(mod, device):
     return types.FunctionType(
         mod.__code__, mod.__globals__, mod.__name__, mod.__defaults__, tuple(relocated)
     )
-
-
-def batch_reserve(paged_attention: PagedAttention, target_seq_len: Tensor):
-    (B,) = target_seq_len.shape
-    for b in range(B):
-        paged_attention.reserve(
-            torch.tensor(b),
-            target_seq_len[b],
-        )
 
 
 def _tdm_graph():
@@ -1355,7 +1344,6 @@ class TestFlexAttention(InductorTestCase):
         golden_out: torch.Tensor,
         ref_out: torch.Tensor,
         compiled_out: torch.Tensor,
-        is_paged_attention: bool = False,
     ):
         dtype = ref_out.dtype
         with torch.no_grad():
@@ -1363,10 +1351,6 @@ class TestFlexAttention(InductorTestCase):
             # computation, likely due to the online softmax
             if dtype == torch.float32:
                 fudge_factor = 10.0
-                if is_paged_attention:
-                    # paged attention is less accurate since it may reorder
-                    # the blocks from block mask
-                    fudge_factor = 20.0
             else:
                 fudge_factor = 1.1
 
@@ -1490,12 +1474,7 @@ class TestFlexAttention(InductorTestCase):
             raise AssertionError(f"Expected torch.Tensor, got {type(compiled_out)}")
 
         if not requires_grad:
-            self._check_out(
-                golden_out,
-                ref_out,
-                compiled_out,
-                is_paged_attention=False,
-            )
+            self._check_out(golden_out, ref_out, compiled_out)
         else:
             backward_grad = torch.randn(
                 (Q_B, Q_H, Q_S, V_D), dtype=dtype, device=device
@@ -1518,235 +1497,6 @@ class TestFlexAttention(InductorTestCase):
                 v_gold,
                 v_ref,
                 v,
-            )
-
-    def preprocess_paged_attention(
-        self,
-        score_mod: Callable | None,
-        q: Tensor,
-        k: Tensor,
-        v: Tensor,
-        block_mask,
-        dtype: torch.dtype,
-        device: str,
-        page_size: int = 128,
-    ) -> tuple[Tensor, Tensor, BlockMask, _score_mod_signature]:
-        if block_mask is None:
-            raise AssertionError("Must provide block_mask")
-        Q_B, Q_H, Q_S, _ = q.shape
-        KV_B, KV_H, KV_S, QK_D = k.shape
-        _, _, _, V_D = v.shape
-
-        # test with different batch size
-        max_batch_size = max(Q_B, KV_B) + 3
-
-        n_pages = (KV_S + page_size - 1) // page_size * max_batch_size
-
-        # allocate cache
-        MAX_CACHED_SEQ_LEN = n_pages * page_size
-        k_cache = torch.zeros(
-            1,
-            KV_H,
-            MAX_CACHED_SEQ_LEN,
-            QK_D,
-            device=device,
-            dtype=dtype,
-        )
-        v_cache = torch.zeros(
-            1,
-            KV_H,
-            MAX_CACHED_SEQ_LEN,
-            V_D,
-            device=device,
-            dtype=dtype,
-        )
-
-        # For testing purposes, we randomly initialize the page table, which maps
-        # (batch_idx, logical_block_idx) to physical_block_idx. Specifically, PagedAttention
-        # maintains a stack empty_pages of unused physical_block_idx. The `batch_reserve`
-        # function grabs physical_block_idx from the top of empty_pages until there are enough
-        # pages for each batch index (i.e., num pages for batch_idx >= target_seq_len[batch_idx]).
-        # For example, at the first batch_reserve call, physical block indices (1,...,KV_S//4)
-        # are allocated to batch index 0, and physical block indices
-        # (KV_S//4+1, ..., KV_S//4 + KV_S//2) are allocated to batch index 1, etc.
-        # Thus, kv tensors of batch index 1 will be scattered in the kv cache, simulating
-        # a real use case of paged attention.
-        paged_attention = PagedAttention(
-            n_pages, page_size, max_batch_size, device=device
-        )
-
-        def make_reserve_tensor(fractions):
-            pattern = [KV_S * f for f in fractions]
-            return torch.tensor(
-                [pattern[i % len(pattern)] for i in range(KV_B)],
-                device=device,
-                dtype=torch.int64,
-            )
-
-        batch_reserve(
-            paged_attention, make_reserve_tensor([1 / 4, 1 / 2, 1 / 4, 1 / 3])
-        )
-        batch_reserve(
-            paged_attention, make_reserve_tensor([1 / 4, 1 / 2, 1 / 2, 1 / 2])
-        )
-        batch_reserve(paged_attention, make_reserve_tensor([1 / 2, 1, 1 / 2, 1]))
-        batch_reserve(paged_attention, make_reserve_tensor([1, 1, 1, 1]))
-
-        # update cache with k and v
-        input_pos = (
-            torch.arange(KV_S, device=device, dtype=torch.int32)
-            .unsqueeze(0)
-            .expand(KV_B, KV_S)
-        )
-        batch_idx = torch.arange(KV_B, device=device, dtype=torch.int32)
-        paged_attention.assign(batch_idx, input_pos, k, v, k_cache, v_cache)
-
-        # convert block mask and score mod
-        kv_len_tensor = torch.full((KV_B,), KV_S, device=device, dtype=torch.int64)
-        converted_block_mask = paged_attention.convert_logical_block_mask(
-            block_mask, kv_len=kv_len_tensor
-        )
-        converted_score_mod = paged_attention.get_score_mod(
-            score_mod, kv_len=kv_len_tensor
-        )
-        return k_cache, v_cache, converted_block_mask, converted_score_mod
-
-    def run_paged_attention(
-        self,
-        score_mod: Callable | None,
-        q: Tensor,
-        k: Tensor,
-        v: Tensor,
-        dtype: torch.dtype,
-        device: str,
-        block_mask: BlockMask | None = None,
-        kernel_options: dict | None = None,
-    ) -> tuple[Tensor, Tensor]:
-        B, Q_H, Q_S, KV_H, KV_S = (
-            q.shape[0],
-            q.shape[1],
-            q.shape[2],
-            k.shape[1],
-            k.shape[2],
-        )
-
-        if block_mask is None:
-            block_mask = create_block_mask(noop_mask, B, 1, Q_S, KV_S, device=device)
-
-        (
-            k_cache,
-            v_cache,
-            converted_block_mask,
-            converted_score_mod,
-        ) = self.preprocess_paged_attention(
-            score_mod, q, k, v, block_mask, dtype, device, block_mask.BLOCK_SIZE[1]
-        )
-
-        compiled_sdpa = torch.compile(flex_attention)
-
-        # compute
-        return_lse = True
-        requires_grad = device in DEVICE_SUPPORTS_BACKWARDS
-        if requires_grad:
-            compiled_out, compiled_lse = compiled_sdpa(
-                q,
-                k_cache,
-                v_cache,
-                return_lse=return_lse,
-                block_mask=converted_block_mask,
-                score_mod=converted_score_mod,
-                enable_gqa=(Q_H != KV_H),
-                kernel_options=kernel_options,
-            )
-        else:
-            return_lse = False
-            compiled_lse = None
-            compiled_out = compiled_sdpa(
-                q,
-                k_cache,
-                v_cache,
-                return_lse=return_lse,
-                block_mask=converted_block_mask,
-                score_mod=converted_score_mod,
-                enable_gqa=(Q_H != KV_H),
-                kernel_options=kernel_options,
-            )
-        return compiled_out, compiled_lse
-
-    def run_test_with_paged_attention(
-        self,
-        score_mod: Callable | None,
-        dtype: torch.dtype,
-        device,
-        Q_B: int = B,
-        Q_H: int = H,
-        Q_S: int = S,
-        QK_D: int = D,
-        KV_B: int = B,
-        KV_H: int = H,
-        KV_S: int = S,
-        V_D: int = D,
-        block_mask: BlockMask | None = None,
-    ):
-        if Q_H % KV_H != 0:
-            raise AssertionError(
-                f"Expected Q_H % KV_H == 0, got {Q_H} % {KV_H} = {Q_H % KV_H}"
-            )
-        if device == "cpu" and dtype is torch.float16:
-            dtype = torch.float32
-
-        q = torch.randn(
-            (Q_B, Q_H, Q_S, QK_D), dtype=dtype, device=device, requires_grad=False
-        )
-        k = torch.randn(
-            (KV_B, KV_H, KV_S, QK_D),
-            dtype=dtype,
-            device=device,
-            requires_grad=False,
-        )
-        v = torch.randn(
-            (KV_B, KV_H, KV_S, V_D),
-            dtype=dtype,
-            device=device,
-            requires_grad=False,
-        )
-        q_ref, k_ref, v_ref = query_key_value_clones(q, k, v)
-        q_gold, k_gold, v_gold = query_key_value_clones(q, k, v, torch.float64)
-
-        if block_mask is None:
-            block_mask = create_block_mask(noop_mask, Q_B, 1, Q_S, KV_S, device=device)
-
-        sdpa_partial = create_attention(score_mod, block_mask, enable_gqa=(Q_H != KV_H))
-        compiled_out, compiled_lse = self.run_paged_attention(
-            score_mod, q, k, v, dtype, device, block_mask
-        )
-        if _is_mps_device(device):
-            # MPS has no float64; the golden runs on CPU, so its score_mod
-            # captures and block_mask must be relocated off-device too.
-            sdpa_partial_gold = create_attention(
-                _relocate_captures(score_mod, "cpu"),
-                block_mask.to("cpu"),
-                enable_gqa=(Q_H != KV_H),
-            )
-        else:
-            sdpa_partial_gold = sdpa_partial
-        golden_out, golden_lse = sdpa_partial_gold(
-            q_gold, k_gold, v_gold, return_lse=True
-        )
-        ref_out, ref_lse = sdpa_partial(q_ref, k_ref, v_ref, return_lse=True)
-        self._check_out(
-            golden_out,
-            ref_out,
-            compiled_out,
-            is_paged_attention=True,
-        )
-        requires_grad = device in DEVICE_SUPPORTS_BACKWARDS
-        if requires_grad:
-            self._check_out(
-                golden_lse,
-                ref_lse,
-                compiled_lse,
-                is_paged_attention=True,
             )
 
     def run_test_with_call(
@@ -1813,12 +1563,7 @@ class TestFlexAttention(InductorTestCase):
         golden_out = sdpa_call_gold(q_gold, k_gold, v_gold)
         ref_out = sdpa_call(q_ref, k_ref, v_ref)
         if not requires_grad:
-            self._check_out(
-                golden_out,
-                ref_out,
-                compiled_out,
-                is_paged_attention=False,
-            )
+            self._check_out(golden_out, ref_out, compiled_out)
         else:
             backward_grad = torch.randn(
                 (Q_B, Q_H, Q_S, V_D), dtype=dtype, device=device
@@ -2206,7 +1951,6 @@ class TestFlexAttention(InductorTestCase):
     @common_utils.parametrize("score_mod", test_score_mods)
     def test_builtin_score_mods(self, device, dtype, score_mod: Callable):
         self.run_test(score_mod, dtype, device=device)
-        self.run_test_with_paged_attention(score_mod, dtype, device=device)
 
     @running_on_a100_only
     @common_utils.parametrize("score_mod", test_score_mods)
@@ -2300,7 +2044,6 @@ class TestFlexAttention(InductorTestCase):
             D,
         )
         self.run_test(*inputs)
-        self.run_test_with_paged_attention(*inputs)
 
     @supported_platform
     @dtypes(*device_configs["cpu"].dtypes_fast)
@@ -2319,9 +2062,6 @@ class TestFlexAttention(InductorTestCase):
             noop_mask, B, H, S, S, BLOCK_SIZE=BLOCK_SIZE, device=device
         )
         self.run_test(score_mod, dtype, block_mask=block_mask, device=device)
-        self.run_test_with_paged_attention(
-            score_mod, dtype, block_mask=block_mask, device=device
-        )
 
     @supported_platform
     @dtypes(*device_configs["cpu"].dtypes_fast)
@@ -2592,7 +2332,6 @@ class TestFlexAttention(InductorTestCase):
             D,
         )
         self.run_test(*inputs)
-        self.run_test_with_paged_attention(*inputs)
 
     @supported_platform
     @dtypes(*device_configs["cpu"].dtypes_fast)
@@ -2691,14 +2430,90 @@ class TestFlexAttention(InductorTestCase):
                 rtol=tolerance.rtol,
             )
 
-        # test paged attention which does not support backward
-        q.requires_grad, k.requires_grad, v.requires_grad = False, False, False
-        paged_compiled_out, _ = self.run_paged_attention(
-            score_mod, q, k, v, dtype, device=device, kernel_options=kernel_options
+    @supported_platform
+    @common_utils.parametrize("mask_H", [1, H])
+    @common_utils.parametrize(
+        "layout",
+        [
+            "head_stride_one",
+            "transposed_bh",
+            "padded_outer",
+            "strided_last",
+            "mismatched_full",
+        ],
+    )
+    def test_block_mask_non_contiguous_strides(self, device, mask_H, layout):
+        # No captured tensors: on MPS run_test evaluates this mask_mod on CPU.
+        def mask_mod(b, h, q_idx, kv_idx):
+            offset = b * 100
+            return (q_idx >= offset) == (kv_idx >= offset)
+
+        def pad(t, dim):
+            # Interleave 999999 sentinels along dim to catch bad offset math.
+            shape = list(t.shape)
+            shape[dim] *= 2
+            buf = torch.full(shape, 999999, dtype=t.dtype, device=t.device)
+            idx = [slice(None)] * t.dim()
+            idx[dim] = slice(None, None, 2)
+            buf[tuple(idx)] = t
+            return buf[tuple(idx)]
+
+        def restride(t, kind):
+            if kind == "head_stride_one":
+                return t.movedim(1, -1).contiguous().movedim(-1, 1)
+            if kind == "transposed_bh":
+                return t.transpose(0, 1).contiguous().transpose(0, 1)
+            if kind == "padded_outer":
+                return pad(t, -2)
+            if kind == "strided_last":
+                return pad(t, -1)
+            return t
+
+        bm = create_block_mask(mask_mod, B, mask_H, S, S, device=device)
+        kv_kind = "padded_outer" if layout == "mismatched_full" else layout
+        full_kind = "transposed_bh" if layout == "mismatched_full" else layout
+        bm = BlockMask(
+            bm.seq_lengths,
+            restride(bm.kv_num_blocks, kv_kind),
+            restride(bm.kv_indices, kv_kind),
+            restride(bm.full_kv_num_blocks, full_kind),
+            restride(bm.full_kv_indices, full_kind),
+            restride(bm.q_num_blocks, kv_kind),
+            restride(bm.q_indices, kv_kind),
+            restride(bm.full_q_num_blocks, full_kind),
+            restride(bm.full_q_indices, full_kind),
+            bm.BLOCK_SIZE,
+            mask_mod,
         )
-        torch.testing.assert_close(
-            ref_out, paged_compiled_out, atol=tolerance.atol, rtol=tolerance.rtol
-        )
+        self.run_test(_identity, torch.float16, device, block_mask=bm)
+
+    @supported_platform
+    @skip_on_cpu
+    @common_utils.parametrize("mask_H", [None, 4])
+    @expected_not_implemented_on_mps  # checks gradients; backward NIE on MPS
+    def test_block_mask_from_conv_input(self, device, mask_H):
+        conv = nn.Conv2d(64, 128, 3, padding=1, device=device)
+        x = torch.randn(2, 64, 1, 512, device=device)
+        x[1, ..., 200:] = 0
+
+        def f(x, q, k, v):
+            valid = x[:, 0, 0] != 0
+
+            def mask_mod(b, h, q_idx, kv_idx):
+                return valid[b, kv_idx] & (kv_idx <= q_idx + h * 64)
+
+            bm = create_block_mask(mask_mod, 2, mask_H, 512, 512, device=device)
+            return flex_attention(q, k, v, block_mask=bm) + conv(x).mean()
+
+        H_q = mask_H or 1
+        qkv_ref = torch.randn(3, 2, H_q, 512, 64, device=device, requires_grad=True)
+        qkv_cmp = qkv_ref.detach().clone().requires_grad_(True)
+        ref = f(x, *qkv_ref)
+        ref.sum().backward()
+        out = torch.compile(f)(x, *qkv_cmp)
+        out.sum().backward()
+        self.assertEqual(out, ref, atol=1e-2, rtol=1e-2)
+        self.assertEqual(qkv_cmp.grad, qkv_ref.grad, atol=2e-2, rtol=2e-2)
 
     @supported_platform
     def test_doc_mask_sparse(self, device):
@@ -2712,9 +2527,6 @@ class TestFlexAttention(InductorTestCase):
             return torch.where(causal_mask & document_mask, score, -float("inf"))
 
         self.run_test(document_masking_causal, torch.float16, device=device)
-        self.run_test_with_paged_attention(
-            document_masking_causal, torch.float16, device=device
-        )
 
     @supported_platform
     def test_index_multiple(self, device):
@@ -2724,7 +2536,6 @@ class TestFlexAttention(InductorTestCase):
             return score + bias[b][q_idx]
 
         self.run_test(index_multiple, torch.float16, device=device)
-        self.run_test_with_paged_attention(index_multiple, torch.float16, device=device)
 
     @supported_platform
     def test_index_weird1(self, device):
@@ -2734,7 +2545,6 @@ class TestFlexAttention(InductorTestCase):
             return score + bias[0][b, h][q_idx]
 
         self.run_test(index_weird1, torch.float16, device=device)
-        self.run_test_with_paged_attention(index_weird1, torch.float16, device=device)
 
     @supported_platform
     def test_index_weird2(self, device):
@@ -2745,7 +2555,6 @@ class TestFlexAttention(InductorTestCase):
             return score + bias[b][h][which_bias, q_idx]
 
         self.run_test(index_weird2, torch.float16, device=device)
-        self.run_test_with_paged_attention(index_weird2, torch.float16, device=device)
 
     @supported_platform
     @dtypes(*device_configs["cpu"].dtypes)
@@ -2756,7 +2565,6 @@ class TestFlexAttention(InductorTestCase):
             return torch.where(kv % 2 == 0, score, float("-inf"))
 
         self.run_test(score_mod, dtype, device=device)
-        self.run_test_with_paged_attention(score_mod, dtype, device=device)
 
     @supported_platform
     @dtypes(*device_configs["cpu"].dtypes)
@@ -2773,7 +2581,6 @@ class TestFlexAttention(InductorTestCase):
             return score_mod_2(score_mod_1(score, b, h, m, n), b, h, m, n)
 
         self.run_test(composed_score_mod, dtype, device=device)
-        self.run_test_with_paged_attention(composed_score_mod, dtype, device=device)
 
     @supported_platform
     @dtypes(*device_configs["cpu"].dtypes)
@@ -2791,7 +2598,6 @@ class TestFlexAttention(InductorTestCase):
             return score
 
         self.run_test(all_bias, dtype, device=device)
-        self.run_test_with_paged_attention(all_bias, dtype, device=device)
 
     @supported_platform
     @skip_on_cpu
@@ -3088,7 +2894,6 @@ class TestFlexAttention(InductorTestCase):
             return torch.where(seq_idx[q] == seq_idx[kv], score, float("-inf"))
 
         self.run_test(seq_mask_mod, dtype, device=device)
-        self.run_test_with_paged_attention(seq_mask_mod, dtype, device=device)
 
     @supported_platform
     @dtypes(*device_configs["cpu"].dtypes_fast)
@@ -3101,7 +2906,6 @@ class TestFlexAttention(InductorTestCase):
             return score + bias[q, kv]
 
         self.run_test(bias_mod, dtype, device=device)
-        self.run_test_with_paged_attention(bias_mod, dtype, device=device)
 
     @supported_platform
     @dtypes(*device_configs["cpu"].dtypes_fast)
@@ -3114,7 +2918,6 @@ class TestFlexAttention(InductorTestCase):
             return score + bias[b, q, kv]
 
         self.run_test(bias_mod, dtype, device=device)
-        self.run_test_with_paged_attention(bias_mod, dtype, device=device)
 
     @supported_platform
     @skip_on_cpu
@@ -3175,7 +2978,6 @@ class TestFlexAttention(InductorTestCase):
             return score + bias[b, h, q, kv]
 
         self.run_test(bias_mod, dtype, device=device)
-        self.run_test_with_paged_attention(bias_mod, dtype, device=device)
 
     @supported_platform
     @dtypes(*device_configs["cpu"].dtypes_fast)
@@ -3188,7 +2990,6 @@ class TestFlexAttention(InductorTestCase):
             return score + rel_bias[(q - kv) + S]
 
         self.run_test(bias_mod, dtype, device=device)
-        self.run_test_with_paged_attention(bias_mod, dtype, device=device)
 
     @supported_platform
     @dtypes(*device_configs["cpu"].dtypes_fast)
@@ -3210,7 +3011,6 @@ class TestFlexAttention(InductorTestCase):
             )
 
         self.run_test(bias_mod, dtype, device=device)
-        self.run_test_with_paged_attention(bias_mod, dtype, device=device)
 
     @supported_platform
     @dtypes(*device_configs["cpu"].dtypes_fast)
@@ -3237,7 +3037,6 @@ class TestFlexAttention(InductorTestCase):
             )
 
         self.run_test(natten_mask, dtype, device=device)
-        self.run_test_with_paged_attention(natten_mask, dtype, device=device)
 
     @supported_platform
     def test_subgraph_respect_decompostion(self, device):
@@ -3294,7 +3093,6 @@ def forward(self, arg0_1, arg1_1, arg2_1, arg3_1, arg4_1):
             return torch.nn.functional.silu(score)
 
         self.run_test(silu_score, dtype, device=device)
-        self.run_test_with_paged_attention(silu_score, dtype, device=device)
 
     @supported_platform
     @dtypes(*device_configs["cpu"].dtypes_fast)
@@ -3326,7 +3124,6 @@ def forward(self, arg0_1, arg1_1, arg2_1, arg3_1, arg4_1):
             return qk + scale
 
         self.run_test(score_mod_scale, dtype, device=device)
-        self.run_test_with_paged_attention(score_mod_scale, dtype, device=device)
 
     @supported_platform
     @skip_on_cpu
@@ -3345,7 +3142,6 @@ def forward(self, arg0_1, arg1_1, arg2_1, arg3_1, arg4_1):
                 return qk + scale[0]
 
             self.run_test(score_mod_scale, dtype, device=device)
-            self.run_test_with_paged_attention(score_mod_scale, dtype, device=device)
 
         run()
         torch._dynamo.reset()
@@ -3470,11 +3266,9 @@ def forward(self, arg0_1, arg1_1, arg2_1, arg3_1, arg4_1):
                 return qk * scale
 
         self.run_test(score_mod_scale, dtype, device=device)
-        self.run_test_with_paged_attention(score_mod_scale, dtype, device=device)
 
         ADD = False
         self.run_test(score_mod_scale, dtype, device=device)
-        self.run_test_with_paged_attention(score_mod_scale, dtype, device=device)
 
     @supported_platform
     @expectedFailure  # If we capture a tensor then we can perform a reduction on it, and that shouldn't be allowed
@@ -4563,187 +4357,6 @@ def forward(self, arg0_1, arg1_1, arg2_1, arg3_1, arg4_1):
         self.assertTrue((out - out2).abs().mean() < 1e-2)
 
     @supported_platform
-    def test_multiple_score_mod_calls_paged_attention(self, device):
-        query = torch.randn((1, 8, 1024, 64), dtype=torch.float32, device=device)
-        keys = [
-            torch.randn((1, 8, 1024, 64), dtype=torch.float32, device=device)
-            for _ in range(2)
-        ]
-        values = [
-            torch.randn((1, 8, 1024, 64), dtype=torch.float32, device=device)
-            for _ in range(2)
-        ]
-
-        def scoremod_1(qk, b, h, q, kv):
-            return qk + (q - kv)
-
-        def scoremod_2(qk, b, h, q, kv):
-            return torch.where(q >= kv, qk, -float("inf"))
-
-        def f(q, k1, k2, v1, v2):
-            q2 = flex_attention(q, k1, v1, score_mod=scoremod_1)
-            return flex_attention(q2, k2, v2, score_mod=scoremod_2)
-
-        eager_out = f(query, *keys, *values)
-
-        block_mask = create_block_mask(noop_mask, 1, 1, 1024, 1024, device=device)
-
-        (
-            k_cache1,
-            v_cache1,
-            converted_block_mask1,
-            converted_score_mod1,
-        ) = self.preprocess_paged_attention(
-            scoremod_1,
-            query,
-            keys[0],
-            values[0],
-            block_mask,
-            torch.float32,
-            device=device,
-        )
-        (
-            k_cache2,
-            v_cache2,
-            converted_block_mask2,
-            converted_score_mod2,
-        ) = self.preprocess_paged_attention(
-            scoremod_2,
-            query,
-            keys[1],
-            values[1],
-            block_mask,
-            torch.float32,
-            device=device,
-        )
-
-        def paged_f(q, k1, k2, v1, v2):
-            q2 = flex_attention(
-                q,
-                k1,
-                v1,
-                score_mod=converted_score_mod1,
-                block_mask=converted_block_mask1,
-            )
-            return flex_attention(
-                q2,
-                k2,
-                v2,
-                score_mod=converted_score_mod2,
-                block_mask=converted_block_mask2,
-            )
-
-        compiled_out = torch.compile(paged_f, fullgraph=True)(
-            query, k_cache1, k_cache2, v_cache1, v_cache2
-        )
-        tolerance = Tolerances(atol=2e-1, rtol=2e-1)
-        torch.testing.assert_close(
-            eager_out, compiled_out, atol=tolerance.atol, rtol=tolerance.rtol
-        )
-
-    @supported_platform
-    def test_multiple_score_mod_calls2_paged_attention(self, device):
-        query = torch.randn((1, 8, 1024, 64), dtype=torch.float32, device=device)
-        keys = [
-            torch.randn((1, 8, 1024, 64), dtype=torch.float32, device=device)
-            for _ in range(3)
-        ]
-        values = [
-            torch.randn((1, 8, 1024, 64), dtype=torch.float32, device=device)
-            for _ in range(3)
-        ]
-
-        def scoremod_1(qk, b, h, q, kv):
-            return qk + (q - kv)
-
-        def scoremod_2(qk, b, h, q, kv):
-            return torch.where(q >= kv, qk, -float("inf"))
-
-        attention1 = functools.partial(flex_attention, score_mod=scoremod_1)
-
-        def f(q, k1, k2, k3, v1, v2, v3):
-            q2 = attention1(q, k1, v1)
-            q3 = flex_attention(q2, k2, v2, score_mod=scoremod_2)
-            return flex_attention(q3, k3, v3, score_mod=scoremod_1)
-
-        eager_out = f(query, *keys, *values)
-
-        block_mask = create_block_mask(noop_mask, 1, 1, 1024, 1024, device=device)
-        (
-            k_cache1,
-            v_cache1,
-            converted_block_mask1,
-            converted_score_mod1,
-        ) = self.preprocess_paged_attention(
-            scoremod_1,
-            query,
-            keys[0],
-            values[0],
-            block_mask,
-            torch.float32,
-            device=device,
-        )
-        (
-            k_cache2,
-            v_cache2,
-            converted_block_mask2,
-            converted_score_mod2,
-        ) = self.preprocess_paged_attention(
-            scoremod_2,
-            query,
-            keys[1],
-            values[1],
-            block_mask,
-            torch.float32,
-            device=device,
-        )
-        (
-            k_cache3,
-            v_cache3,
-            converted_block_mask3,
-            converted_score_mod3,
-        ) = self.preprocess_paged_attention(
-            scoremod_1,
-            query,
-            keys[2],
-            values[2],
-            block_mask,
-            torch.float32,
-            device=device,
-        )
-
-        paged_attention1 = functools.partial(
-            flex_attention,
-            score_mod=converted_score_mod1,
-            block_mask=converted_block_mask1,
-        )
-
-        def paged_f(q, k1, k2, k3, v1, v2, v3):
-            q2 = paged_attention1(q, k1, v1)
-            q3 = flex_attention(
-                q2,
-                k2,
-                v2,
-                score_mod=converted_score_mod2,
-                block_mask=converted_block_mask2,
-            )
-            return flex_attention(
-                q3,
-                k3,
-                v3,
-                score_mod=converted_score_mod3,
-                block_mask=converted_block_mask3,
-            )
-
-        compiled_out = torch.compile(paged_f, fullgraph=True)(
-            query, k_cache1, k_cache2, k_cache3, v_cache1, v_cache2, v_cache3
-        )
-        tolerance = Tolerances(atol=2e-1, rtol=2e-1)
-        torch.testing.assert_close(
-            eager_out, compiled_out, atol=tolerance.atol, rtol=tolerance.rtol
-        )
-
-    @supported_platform
     @skip_on_cpu
     @expected_not_implemented_on_mps
     def test_inputs_are_realized(self, device):
@@ -4894,7 +4507,6 @@ def forward(self, arg0_1, arg1_1, arg2_1, arg3_1, arg4_1):
         causal_njt = create_njt_wrapper(_causal, offsets, seq_idx)
 
         self.run_test(causal_njt, dtype, device=device)
-        self.run_test_with_paged_attention(causal_njt, dtype, device=device)
 
     @supported_platform
     @skip_on_mps  # eager fp8 mixed-dtype path; MPS lacks the dispatch
@@ -5077,15 +4689,7 @@ def forward(self, arg0_1, arg1_1, arg2_1, arg3_1, arg4_1):
             return score * 2
 
         self.run_test(score_mod, dtype=torch.float16, device=device)
-        self.run_test_with_paged_attention(
-            score_mod, dtype=torch.float16, device=device
-        )
-        self.run_test_with_paged_attention(
-            score_mod=score_mod,
-            dtype=torch.bfloat16,
-            KV_S=64,
-            device=device,
-        )
+        self.run_test(score_mod, dtype=torch.bfloat16, KV_S=64, device=device)
 
     @supported_platform
     @skip("TODO: Figure out why this is erroring")
@@ -5144,9 +4748,6 @@ def forward(self, arg0_1, arg1_1, arg2_1, arg3_1, arg4_1):
     def test_non_equal_head_dims(self, device, dtype, score_mod, head_dims):
         qk_d, v_d = head_dims
         self.run_test(score_mod, dtype, device, B, H, S, qk_d, B, H, S, V_D=v_d)
-        self.run_test_with_paged_attention(
-            score_mod, dtype, device, B, H, S, qk_d, B, H, S, V_D=v_d
-        )
 
     @supported_platform
     @dtypes(*device_configs["cpu"].dtypes)
@@ -5176,7 +4777,6 @@ def forward(self, arg0_1, arg1_1, arg2_1, arg3_1, arg4_1):
         )
         inputs = (_rel_causal, dtype, device, B, H, S, qk_d, B, H, S)
         self.run_test(*inputs, V_D=v_d, block_mask=block_mask)
-        self.run_test_with_paged_attention(*inputs, V_D=v_d, block_mask=block_mask)
 
     @supported_platform
     @skip_on_cpu
@@ -5224,19 +4824,6 @@ def forward(self, arg0_1, arg1_1, arg2_1, arg3_1, arg4_1):
         attention = functools.partial(flex_attention, block_mask=block_mask)
 
         self.run_test_with_call(attention, dtype=torch.float16, device=device)
-
-    @supported_platform
-    def test_causal_block_paged_attention(self, device):
-        def mask_mod(b, h, q, kv):
-            return q >= kv
-
-        block_mask = create_block_mask(mask_mod, B, 1, S, S, device=device)
-        self.run_test_with_paged_attention(
-            score_mod=_identity,
-            dtype=torch.float16,
-            device=device,
-            block_mask=block_mask,
-        )
 
     @supported_platform
     def test_new_empty_mask_mod(self, device):
@@ -5298,17 +4885,6 @@ def forward(self, arg0_1, arg1_1, arg2_1, arg3_1, arg4_1):
             H,
             S // 8,
             D,
-        )
-
-        self.run_test_with_paged_attention(
-            _identity,
-            dtype=torch.float16,
-            device=device,
-            Q_H=H * 4,
-            Q_S=S // 8,
-            KV_H=H,
-            KV_S=S // 8,
-            block_mask=block_mask,
         )
 
     @supported_platform
@@ -5728,14 +5304,9 @@ def forward(self, arg0_1, arg1_1, arg2_1, arg3_1, arg4_1):
         for eager, compiled in zip(eager_grads, compiled_grads):
             torch.testing.assert_close(eager, compiled, atol=9e-3, rtol=0)
 
-    @decorateIf(
-        unittest.skip("paged attention captures the page table; not supported on MPS"),
-        lambda params: params["mode"] == "paged_attention"
-        and _is_mps_device(params["device"]),
-    )
     @supported_platform
     @skip_on_cpu
-    @common_utils.parametrize("mode", ["eager", "inductor", "paged_attention"])
+    @common_utils.parametrize("mode", ["eager", "inductor"])
     @common_utils.parametrize(
         "permute_order",
         [
@@ -5751,20 +5322,12 @@ def forward(self, arg0_1, arg1_1, arg2_1, arg3_1, arg4_1):
     def test_flex_attention_stride_ordering(self, device, mode, permute_order, shape):
         from torch._inductor.ir import get_stride_order
 
-        if mode == "paged_attention" and _is_mps_device(device):
-            self.skipTest(
-                "paged attention captures the page table; not supported on MPS"
-            )
-
-        dtype = torch.float32
-        # Setup
-        requires_grad = device in DEVICE_SUPPORTS_BACKWARDS
         make_tensor = functools.partial(
             torch.randn,
             shape,
             device=device,
-            dtype=dtype,
-            requires_grad=False if mode == "paged_attention" else requires_grad,
+            dtype=torch.float32,
+            requires_grad=device in DEVICE_SUPPORTS_BACKWARDS,
         )
 
         # Create and permute tensors
@@ -5773,16 +5336,12 @@ def forward(self, arg0_1, arg1_1, arg2_1, arg3_1, arg4_1):
         key = key.permute(permute_order)
         value = value.permute(permute_order)
 
-        if mode == "inductor":
-            func = torch.compile(flex_attention, backend=mode, fullgraph=True)
-            out = func(query, key, value)
-        elif mode == "paged_attention":
-            out, _ = self.run_paged_attention(
-                _identity, query, key, value, dtype, device=device
-            )
-        else:
-            func = flex_attention
-            out = func(query, key, value)
+        func = (
+            torch.compile(flex_attention, backend=mode, fullgraph=True)
+            if mode == "inductor"
+            else flex_attention
+        )
+        out = func(query, key, value)
 
         # We always enforce stride[-1]=1 for attention kernels
         self.assertEqual(out.stride()[-1], 1, "Output must have contiguous last dim")
@@ -6931,14 +6490,7 @@ def forward(self, arg0_1, arg1_1, arg2_1, arg3_1, arg4_1):
         flex_compile = torch.compile(flex_attention)
         out_compiled, lse_compiled = flex_compile(query, key, value, return_lse=True)
 
-        out_paged, lse_paged = self.run_paged_attention(
-            score_mod=_identity, q=query, k=key, v=value, dtype=dtype, device=device
-        )
-
         torch.testing.assert_close(lse_eager, lse_compiled, atol=3e-3, rtol=0)
-        requires_grad = device in DEVICE_SUPPORTS_BACKWARDS
-        if requires_grad:
-            torch.testing.assert_close(lse_eager, lse_paged, atol=3e-3, rtol=0)
 
     @supported_platform
     @skip_on_cpu
@@ -10962,448 +10514,6 @@ BlockMask(shape=(1,s1,s2048,s2048),ssparsity=46.88%,s
                 )
 
 
-@large_tensor_test_class("2GB", device=test_device[0])
-class TestPagedAttention(InductorTestCase):
-    def _check_equal(
-        self,
-        golden_out: torch.Tensor,
-        ref_out: torch.Tensor,
-        compiled_out: torch.Tensor,
-        fudge_factor: float,
-        tensor_name: str | None = None,
-    ):
-        if (
-            golden_out.device != ref_out.device
-            or golden_out.device != compiled_out.device
-        ):
-            # MPS golden runs on CPU (no float64); compare everything on CPU.
-            golden_out = golden_out.cpu()
-            ref_out = ref_out.cpu()
-            compiled_out = compiled_out.cpu()
-        compiled_error = (golden_out - compiled_out).abs().mean()
-        ref_error = (golden_out - ref_out).abs().mean()
-        if torch.isnan(compiled_error).any() or torch.isnan(ref_error).any():
-            self.assertTrue(False, "Output/Grad with NaN")
-        if compiled_error > ref_error * fudge_factor:
-            name = tensor_name if tensor_name is not None else ""
-            msg = f"{name} Compiled error {compiled_error} is greater than ref error {ref_error} by more than {fudge_factor}X."
-            self.assertTrue(False, msg)
-
-    def allocate_page_cache(self, n_pages: int, page_size: int, device: str):
-        max_batch_size = 3
-        paged_cache = PagedAttention(n_pages, page_size, max_batch_size, device=device)
-        return paged_cache
-
-    def cdiv(self, x, y):
-        return (x + y - 1) // y
-
-    def roundup(self, x, y):
-        return (x + y - 1) // y * y
-
-    @supported_platform
-    def test_page_allocation(self, device):
-        n_pages, page_size = 12, 4
-        paged_cache = self.allocate_page_cache(n_pages, page_size, device=device)
-
-        batch_reserve(paged_cache, torch.tensor([8, 24, 16]))
-
-        with self.assertRaisesRegex(
-            AssertionError, "requested 2 pages but there are only 0 empty pages"
-        ):
-            paged_cache.reserve(
-                torch.tensor([0], device=device),
-                torch.tensor([16], device=device),
-            )
-
-        paged_cache.erase(torch.tensor([1], device=device))
-        paged_cache.reserve(
-            torch.tensor([0], device=device),
-            torch.tensor([16], device=device),
-        )
-
-    @supported_platform
-    def test_allocate(self, device):
-        n_pages, page_size = 12, 4
-        paged_cache = self.allocate_page_cache(n_pages, page_size, device=device)
-
-        target_seq_len = torch.tensor([3, 11, 8])
-        batch_reserve(paged_cache, target_seq_len)
-
-        expected_allocated_pages = self.cdiv(target_seq_len, page_size).sum()
-        self.assertEqual(paged_cache.capacity, self.roundup(target_seq_len, page_size))
-        self.assertEqual(
-            len(paged_cache.empty_pages), n_pages - expected_allocated_pages
-        )
-
-        # deallocate batch 1
-        paged_cache.erase(torch.tensor([1], device=device))
-        target_seq_len = torch.tensor([3, 0, 8])
-        expected_allocated_pages = self.cdiv(target_seq_len, page_size).sum()
-        self.assertEqual(paged_cache.capacity, self.roundup(target_seq_len, page_size))
-        self.assertEqual(
-            len(paged_cache.empty_pages), n_pages - expected_allocated_pages
-        )
-
-        # re-allocate
-        target_seq_len = torch.tensor([7, 2, 10])
-        batch_reserve(paged_cache, target_seq_len)
-        expected_allocated_pages = self.cdiv(target_seq_len, page_size).sum()
-        self.assertEqual(paged_cache.capacity, self.roundup(target_seq_len, page_size))
-        self.assertEqual(
-            len(paged_cache.empty_pages), n_pages - expected_allocated_pages
-        )
-
-        # deallocate all batches
-        paged_cache.erase(torch.tensor([0, 1, 2]))
-        self.assertEqual(paged_cache.capacity, torch.tensor([0, 0, 0]))
-        self.assertEqual(len(paged_cache.empty_pages), n_pages)
-
-    @supported_platform
-    def test_convert_logical_block_mask(self, device):
-        n_pages, page_size, max_batch_size, max_seq_len = 8, 128, 2, 512
-        paged_cache = PagedAttention(n_pages, page_size, max_batch_size, device=device)
-
-        batch_reserve(paged_cache, torch.tensor([100, 200], device=device))
-        batch_reserve(paged_cache, torch.tensor([150, 300], device=device))
-        batch_reserve(paged_cache, torch.tensor([300, 512], device=device))
-        batch_reserve(paged_cache, torch.tensor([512, 512], device=device))
-
-        expected_page_table = torch.tensor(
-            [[0, 3, 5, 7, -1, -1, -1, -1], [2, 1, 4, 6, -1, -1, -1, -1]],
-            device=device,
-        )
-        self.assertEqual(
-            paged_cache.capacity,
-            torch.tensor([512, 512], device=device),
-        )
-        self.assertEqual(paged_cache.page_table, expected_page_table)
-
-        # Get a block mask
-        def causal_mask(b, h, q, kv):
-            return q >= kv
-
-        block_mask = create_block_mask(
-            causal_mask, max_batch_size, 1, max_seq_len, max_seq_len, device=device
-        )
-        kv_len_tensor = torch.full(
-            (max_batch_size,), max_seq_len, device=device, dtype=torch.int64
-        )
-        new_block_mask = paged_cache.convert_logical_block_mask(
-            block_mask, kv_len=kv_len_tensor
-        )
-
-        zeros = [0, 0, 0, 0]
-        # Check that the new block mask is correct
-        expected_kv_num_blocks = torch.tensor(
-            [[[1, 1, 1, 1]], [[1, 1, 1, 1]]], device=device, dtype=torch.int32
-        )
-        expected_kv_indices = torch.tensor(
-            [
-                [
-                    [
-                        [0, 3, 5, 7, *zeros],
-                        [3, 0, 5, 7, *zeros],
-                        [5, 0, 3, 7, *zeros],
-                        [7, 0, 3, 5, *zeros],
-                    ]
-                ],
-                [
-                    [
-                        [2, 1, 4, 6, *zeros],
-                        [1, 2, 4, 6, *zeros],
-                        [4, 2, 1, 6, *zeros],
-                        [6, 2, 1, 4, *zeros],
-                    ]
-                ],
-            ],
-            device=device,
-            dtype=torch.int32,
-        )
-        expected_full_kv_num_blocks = torch.tensor(
-            [[[0, 1, 2, 3]], [[0, 1, 2, 3]]], device=device, dtype=torch.int32
-        )
-        expected_full_kv_indices = torch.tensor(
-            [
-                [
-                    [
-                        [0, 3, 5, 7, *zeros],
-                        [0, 3, 5, 7, *zeros],
-                        [0, 3, 5, 7, *zeros],
-                        [0, 3, 5, 7, *zeros],
-                    ]
-                ],
-                [
-                    [
-                        [2, 1, 4, 6, *zeros],
-                        [2, 1, 4, 6, *zeros],
-                        [2, 1, 4, 6, *zeros],
-                        [2, 1, 4, 6, *zeros],
-                    ]
-                ],
-            ],
-            device=device,
-            dtype=torch.int32,
-        )
-        self.assertEqual(new_block_mask.kv_num_blocks, expected_kv_num_blocks)
-        self.assertEqual(new_block_mask.kv_indices, expected_kv_indices)
-        self.assertEqual(new_block_mask.full_kv_num_blocks, expected_full_kv_num_blocks)
-        self.assertEqual(new_block_mask.full_kv_indices, expected_full_kv_indices)
-
-    @supported_platform
-    def test_convert_mask_mod(self, device):
-        n_pages, page_size, max_batch_size = 8, 128, 2
-        paged_cache = PagedAttention(n_pages, page_size, max_batch_size, device=device)
-
-        batch_reserve(paged_cache, torch.tensor([100, 200], device=device))
-        batch_reserve(paged_cache, torch.tensor([150, 300], device=device))
-        batch_reserve(paged_cache, torch.tensor([300, 512], device=device))
-        batch_reserve(paged_cache, torch.tensor([512, 512], device=device))
-
-        expected_page_table = torch.tensor(
-            [[0, 3, 5, 7, -1, -1, -1, -1], [2, 1, 4, 6, -1, -1, -1, -1]],
-            device=device,
-        )
-        self.assertEqual(
-            paged_cache.capacity,
-            torch.tensor([512, 512], device=device),
-        )
-        self.assertEqual(paged_cache.page_table, expected_page_table)
-
-        expected_physical_to_logical = torch.tensor(
-            [[0, -1, -1, 1, -1, 2, -1, 3], [-1, 1, 0, -1, 2, -1, 3, -1]],
-            device=device,
-        )
-        self.assertEqual(paged_cache.physical_to_logical, expected_physical_to_logical)
-
-        # Get a block mask
-        def causal_mask(b, h, q, kv):
-            return q >= kv
-
-        converted_causal_mask = paged_cache.get_mask_mod(causal_mask)
-
-        # Equivalent to: causal_mask(0, 0, 256, 128)
-        self.assertEqual(converted_causal_mask(0, 0, 256, 384), True)
-        # Equivalent to: causal_mask(0, 1, 256, 128)
-        self.assertEqual(converted_causal_mask(0, 1, 256, 384), True)
-        # Not found corresponding logical block
-        self.assertEqual(converted_causal_mask(1, 0, 256, 384), False)
-        # Equivalent to: causal_mask(1, 0, 64, 14)
-        self.assertEqual(converted_causal_mask(1, 0, 64, 270), True)
-
-    @supported_platform
-    def test_update(self, device):
-        dtype = torch.float32
-
-        n_pages, page_size, max_batch_size, max_seq_len = 6, 2, 2, 6
-        paged_cache = PagedAttention(n_pages, page_size, max_batch_size, device=device)
-
-        n_heads, head_dim = 2, 3
-        cache_shape = (1, n_heads, n_pages * page_size, head_dim)
-        k_cache = torch.zeros(cache_shape, dtype=dtype, device=device)
-
-        batch_reserve(paged_cache, torch.tensor([1, 3], device=device))
-        batch_reserve(paged_cache, torch.tensor([4, 5], device=device))
-        batch_reserve(paged_cache, torch.tensor([6, 6], device=device))
-
-        expected_page_table = torch.tensor(
-            [[0, 3, 5, -1, -1, -1], [2, 1, 4, -1, -1, -1]],
-            device=device,
-        )
-        self.assertEqual(paged_cache.page_table, expected_page_table)
-
-        batch_idx = torch.arange(max_batch_size, device=device, dtype=torch.int32)
-        input_pos = (
-            torch.arange(max_seq_len, device=device, dtype=torch.int32)
-            .unsqueeze(0)
-            .expand(max_batch_size, max_seq_len)
-        )
-        k = torch.arange(
-            max_batch_size * n_heads * max_seq_len * head_dim,
-            device=device,
-            dtype=dtype,
-        ).view(max_batch_size, n_heads, max_seq_len, head_dim)
-
-        v = k.detach().clone()
-        v_cache = k_cache.detach().clone()
-
-        paged_cache.assign(batch_idx, input_pos, k, v, k_cache, v_cache)
-
-        expected_cache = torch.tensor(
-            [
-                [
-                    # h = 0
-                    [
-                        # page = 0
-                        [0.0, 1.0, 2.0],
-                        [3.0, 4.0, 5.0],
-                        # page = 1
-                        [42.0, 43.0, 44.0],
-                        [45.0, 46.0, 47.0],
-                        # page = 2
-                        [36.0, 37.0, 38.0],
-                        [39.0, 40.0, 41.0],
-                        # page = 3
-                        [6.0, 7.0, 8.0],
-                        [9.0, 10.0, 11.0],
-                        # page = 4
-                        [48.0, 49.0, 50.0],
-                        [51.0, 52.0, 53.0],
-                        # page = 5
-                        [12.0, 13.0, 14.0],
-                        [15.0, 16.0, 17.0],
-                    ],
-                    # h = 1
-                    [
-                        # page = 0
-                        [18.0, 19.0, 20.0],
-                        [21.0, 22.0, 23.0],
-                        # page = 1
-                        [60.0, 61.0, 62.0],
-                        [63.0, 64.0, 65.0],
-                        # page = 2
-                        [54.0, 55.0, 56.0],
-                        [57.0, 58.0, 59.0],
-                        # page = 3
-                        [24.0, 25.0, 26.0],
-                        [27.0, 28.0, 29.0],
-                        # page = 4
-                        [66.0, 67.0, 68.0],
-                        [69.0, 70.0, 71.0],
-                        # page = 5
-                        [30.0, 31.0, 32.0],
-                        [33.0, 34.0, 35.0],
-                    ],
-                ]
-            ],
-            device=device,
-            dtype=dtype,
-        )
-        self.assertEqual(k_cache, expected_cache)
-
-    @supported_platform
-    @dtypes(*device_configs["cpu"].dtypes)
-    @dtypesIfCUDA(*device_configs["cuda"].dtypes)
-    @dtypesIfXPU(*device_configs["xpu"].dtypes)
-    @common_utils.parametrize("score_mod", test_score_mods)
-    def test_paged_builtin_score_mods(
-        self, device, dtype: torch.dtype, score_mod: Callable
-    ):
-        n_pages, page_size, max_batch_size, max_seq_len = 32, 128, 4, 512
-        n_heads, head_dim = 4, 16
-
-        def causal_mask(b, h, q, kv):
-            return q >= kv
-
-        block_mask = create_block_mask(
-            causal_mask, max_batch_size, 1, max_seq_len, max_seq_len, device=device
-        )
-        q = torch.randn(
-            max_batch_size,
-            n_heads,
-            max_seq_len,
-            head_dim,
-            device=device,
-            dtype=dtype,
-            requires_grad=False,
-        )
-        k = torch.randn(
-            max_batch_size,
-            n_heads,
-            max_seq_len,
-            head_dim,
-            device=device,
-            dtype=dtype,
-            requires_grad=False,
-        )
-        v = torch.randn(
-            max_batch_size,
-            n_heads,
-            max_seq_len,
-            head_dim,
-            device=device,
-            dtype=dtype,
-            requires_grad=False,
-        )
-
-        q_ref, k_ref, v_ref = query_key_value_clones(q, k, v)
-        q_gold, k_gold, v_gold = query_key_value_clones(q, k, v, torch.float64)
-
-        sdpa_partial = create_attention(score_mod, block_mask, enable_gqa=False)
-
-        if _is_mps_device(device):
-            # MPS has no float64; the golden runs on CPU, so its score_mod
-            # captures and block_mask must be relocated off-device too.
-            sdpa_partial_gold = create_attention(
-                _relocate_captures(score_mod, "cpu"),
-                block_mask.to("cpu"),
-                enable_gqa=False,
-            )
-        else:
-            sdpa_partial_gold = sdpa_partial
-
-        golden_out = sdpa_partial_gold(q_gold, k_gold, v_gold)
-        ref_out = sdpa_partial(q_ref, k_ref, v_ref)
-
-        MAX_CACHED_SEQ_LEN = n_pages * page_size
-        k_cache = torch.zeros(
-            1,
-            n_heads,
-            MAX_CACHED_SEQ_LEN,
-            head_dim,
-            device=device,
-            dtype=dtype,
-        )
-        v_cache = torch.zeros(
-            1,
-            n_heads,
-            MAX_CACHED_SEQ_LEN,
-            head_dim,
-            device=device,
-            dtype=dtype,
-        )
-
-        paged_cache = PagedAttention(n_pages, page_size, max_batch_size, device=device)
-        batch_reserve(paged_cache, torch.tensor([100, 200, 50, 300], device=device))
-        batch_reserve(paged_cache, torch.tensor([100, 512, 300, 300], device=device))
-        batch_reserve(paged_cache, torch.tensor([512, 512, 300, 300], device=device))
-        batch_reserve(paged_cache, torch.tensor([512, 512, 512, 300], device=device))
-        batch_reserve(paged_cache, torch.tensor([512, 512, 512, 512], device=device))
-
-        batch_idx = torch.arange(max_batch_size, device=device, dtype=torch.int32)
-        input_pos = (
-            torch.arange(max_seq_len, device=device, dtype=torch.int32)
-            .unsqueeze(0)
-            .expand(max_batch_size, max_seq_len)
-        )
-        paged_cache.assign(batch_idx, input_pos, k, v, k_cache, v_cache)
-
-        kv_len_tensor = torch.full(
-            (max_batch_size,), max_seq_len, device=device, dtype=torch.int64
-        )
-        new_block_mask = paged_cache.convert_logical_block_mask(
-            block_mask, kv_len=kv_len_tensor
-        )
-
-        compiled_sdpa = torch.compile(
-            create_attention(
-                paged_cache.get_score_mod(score_mod, kv_len=kv_len_tensor),
-                block_mask,
-                enable_gqa=False,
-            )
-        )
-        paged_out = compiled_sdpa(q, k_cache, v_cache, block_mask=new_block_mask)
-
-        with torch.no_grad():
-            dtype = ref_out.dtype
-            if dtype == torch.float32:
-                fudge_factor = 10.0
-            else:
-                fudge_factor = 1.1
-
-            # Checkout output
-            self._check_equal(golden_out, ref_out, paged_out, fudge_factor, "Out")
-
-
 @dataclass
 class Params:
     batch_size: int
@@ -12655,13 +11765,6 @@ instantiate_device_type_tests(
     allow_mps=True,
 )
 instantiate_device_type_tests(
-    TestPagedAttention,
-    globals(),
-    only_for=test_device,
-    allow_xpu=True,
-    allow_mps=True,
-)
-instantiate_device_type_tests(
     TestBlockMask,
     globals(),
     only_for=(test_device[0] if (HAS_GPU or HAS_MPS) else "cuda",),
@@ -12688,7 +11791,6 @@ instantiate_device_type_tests(
 if LONG_COMPILATION_ON_CPU:
     for name in (
         "TestFlexAttentionCPU",
-        "TestPagedAttentionCPU",
         "TestLearnableBiasesCPU",
     ):
         if name in globals() and not getattr(

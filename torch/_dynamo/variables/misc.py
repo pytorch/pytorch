@@ -38,7 +38,7 @@ import torch._C
 import torch._numpy as tnp
 import torch.utils._pytree as pytree
 from torch._dynamo.variables.lists import TupleVariable
-from torch._guards import Source
+from torch._guards import ReconstructionStatus, Source
 
 from .. import config, graph_break_hints, trace_rules, variables
 from ..bytecode_transformation import (
@@ -94,6 +94,7 @@ from .functions import (
 from .object_protocol import mro_attr_source, python_constant_repr_impl
 from .user_defined import (
     call_random_fn,
+    is_standard_delattr,
     is_standard_setattr,
     RandomCallOnSource,
     UserDefinedObjectVariable,
@@ -416,6 +417,21 @@ class SuperVariable(VariableTracker):
 
             no_keywords(tx, "wrapper __setattr__", kwargs)
             return object_generic_setattr(tx, self.objvar, *args)
+        elif is_standard_delattr(inner_fn) and isinstance(
+            self.objvar, UserDefinedObjectVariable
+        ):
+            from .object_protocol import object_generic_setattr
+
+            no_keywords(tx, "wrapper __delattr__", kwargs)
+            return object_generic_setattr(tx, self.objvar, args[0], None)
+        elif isinstance(self.objvar, variables.UserDefinedClassVariable) and (
+            inner_fn == type.__setattr__.__get__(self.objvar.value)
+            or inner_fn == type.__delattr__.__get__(self.objvar.value)
+        ):
+            # super().__setattr__ from a metaclass __setattr__: type_setattro.
+            no_keywords(tx, f"wrapper {name}", kwargs)
+            value = args[1] if name == "__setattr__" else None
+            return self.objvar.type_setattro(tx, args[0], value)
         elif inner_fn is object.__delattr__:
             attr = args[0]
             try:
@@ -1656,6 +1672,21 @@ class GetAttrVariable(VariableTracker):  # noqa: RVT001
             raise NotImplementedError
         return inspect.getattr_static(step2, name)
 
+    def can_reconstruct(
+        self, codegen: "PyCodegen", *, visiting: set[int]
+    ) -> ReconstructionStatus:
+        if (
+            type(self) is not GetAttrVariable
+            or type(self.obj) is not variables.TensorVariable
+        ):
+            return ReconstructionStatus.UNKNOWN
+        if (
+            codegen.graph_output_var is None
+            and not codegen.reconstruction_graph_outputs
+        ):
+            return ReconstructionStatus.UNKNOWN
+        return codegen.can_reconstruct(self.obj, visiting=visiting)
+
     def reconstruct(self, codegen: "PyCodegen") -> None:
         codegen(self.obj)
         codegen.extend_output(codegen.create_load_attrs(self.name))
@@ -2182,6 +2213,13 @@ class NullVariable(VariableTracker):  # noqa: RVT001
 
     def __repr__(self) -> str:
         return "NullVariable"
+
+    def can_reconstruct(
+        self, codegen: "PyCodegen", *, visiting: set[int]
+    ) -> ReconstructionStatus:
+        if type(self) is not NullVariable:
+            return super().can_reconstruct(codegen, visiting=visiting)
+        return ReconstructionStatus.PROVEN
 
     def reconstruct(self, codegen: "PyCodegen") -> None:
         codegen.append_output(create_instruction("PUSH_NULL"))
