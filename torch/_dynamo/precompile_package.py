@@ -138,10 +138,10 @@ def default_guard_filter_fn(guard_entries: Sequence[GuardFilterEntry]) -> list[b
     guards. The serializer accepts those two by their own type; in particular,
     BUILTIN_MATCH normally derives ID_MATCH but still has a serializable guard.
 
-    Passing this filter does not mean the artifact serializes: the pre-check
-    also refuses a kept TYPE_MATCH on a local-scope type, which cannot be
-    pickled by name. The filter keeps such a guard on purpose, so serialization
-    fails loudly; dropping the TYPE_MATCH on an ``nn.Module`` of a local class
+    Serialization also refuses a TYPE_MATCH on a local type and a DICT_KEY_MATCH or
+    DICT_KEYS_MATCH on a key whose identity cannot survive loading.
+    The filter keeps these guards so serialization fails loudly.
+    Dropping the TYPE_MATCH on an ``nn.Module`` of a local class
     would ship an artifact that serves a module of any class whose guarded
     attributes match
     (``test_default_guard_filter_keeps_local_type_guards_for_a_loud_refusal``).

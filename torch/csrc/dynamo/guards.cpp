@@ -3004,6 +3004,9 @@ class DICT_KEY_MATCH : public LeafGuard {
   // key and dummy slots have hash -1. Checked on 3.11 through 3.15 beta,
   // including free-threaded builds from 3.13.
   static const setentry* next(PyObject* set, Py_ssize_t& pos) {
+#if IS_PYTHON_3_16_PLUS
+    TORCH_CHECK(false, "Python 3.16+ frozenset key guards are not supported");
+#else
     const auto* storage = reinterpret_cast<const PySetObject*>(set);
     while (pos <= storage->mask) {
       const auto& entry = storage->table[pos++];
@@ -3012,6 +3015,7 @@ class DICT_KEY_MATCH : public LeafGuard {
       }
     }
     return nullptr;
+#endif
   }
 
   py::object _key;

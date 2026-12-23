@@ -880,35 +880,6 @@ class _SavedDictKeys(NamedTuple):
     set_items: dict[Source, object]
 
 
-def _is_nonportable_key_member(item: _KeySnapshot) -> bool:
-    cls = item.cls
-    if cls is type:
-        return _rebuilds_named_tuple_type(item.obj)
-    if type(cls) is type and issubclass(cls, tuple) and _rebuilds_named_tuple_type(cls):
-        return True
-    if next(iter_mro_static_attrs(cls, "__eq__")) is not object.__eq__:
-        return False
-    # Pickle and GuardsStatePickler restore these by owner and name.
-    if issubclass(
-        cls,
-        (
-            types.MethodDescriptorType,
-            types.ClassMethodDescriptorType,
-            types.WrapperDescriptorType,
-            torch._ops.OpOverload,
-        ),
-    ):
-        return False
-    # Reference resolution uses isinstance, which can read __class__.
-    getter = next(iter_mro_static_attrs(cls, "__getattribute__"))
-    return (
-        type(getter) is not types.WrapperDescriptorType
-        or next(iter_mro_static_attrs(cls, "__class__"))
-        is not object.__dict__["__class__"]
-        or not _resolves_by_reference(item.obj)
-    )
-
-
 def _dict_key_metadata(key: Any, *, nested: bool = False) -> object:
     """Capture key structure for subgraph reuse without calling user equality."""
     cls = type(key)
@@ -991,6 +962,7 @@ class GuardBuilder(GuardBuilderBase):
         self.lookup_weakrefs = lookup_weakrefs
         self.scope: dict[str, dict[str, object]] = {"L": local_scope, "G": global_scope}
         self.src_get_value_cache: dict[Source, object] = {}
+        self.key_members: dict[int, tuple[object, Guard]] = {}
         self.frozenset_key_orders: dict[Source, tuple[object, list[_KeySnapshot]]] = {}
         if saved := check_fn_manager.saved_dict_keys:
             self.frozenset_key_orders = saved.orders
@@ -1143,16 +1115,13 @@ class GuardBuilder(GuardBuilderBase):
                 self._snapshot_key(item, guard, snapshots, orders)
             if cls is tuple or cls is torch.Size or cls is frozenset:
                 return
-        elif cls is float or cls is complex:
-            if self.save_guards and key != key:
-                guard._unserializable = cls
-            return
         elif type(cls) is type and cls in common_constant_types:
+            if self.save_guards and (cls is float or cls is complex) and key != key:
+                self.key_members[id(key)] = key, guard
             return
-        member = _KeySnapshot(key, cls)
-        snapshots.append(member)
-        if self.save_guards and _is_nonportable_key_member(member):
-            guard._unserializable = cls
+        snapshots.append(_KeySnapshot(key, cls))
+        if self.save_guards:
+            self.key_members[id(key)] = key, guard
 
     def _guard_dict_key(
         self,
@@ -3946,6 +3915,32 @@ class GuardsState:
     dict_keys: _SavedDictKeys | None = None
 
 
+def _is_nonportable_key_member(item: object, key_names: dict[int, str]) -> bool:
+    cls = type(item)
+    if issubclass(cls, type):
+        return _unresolved_nested_type(cast(type, item))
+    if type(cls) is type and issubclass(cls, tuple) and _rebuilds_named_tuple_type(cls):
+        return True
+    if next(iter_mro_static_attrs(cls, "__eq__")) is not object.__eq__:
+        return False
+    # Pickle and GuardsStatePickler restore these by owner and name.
+    if issubclass(
+        cls,
+        (
+            types.MethodDescriptorType,
+            types.ClassMethodDescriptorType,
+            types.WrapperDescriptorType,
+            torch._ops.OpOverload,
+        ),
+    ):
+        return False
+    try:
+        return not _resolves_by_reference(item, key_names=key_names)
+    except Exception:
+        # User-defined attribute access can refuse the identity check.
+        return True
+
+
 class GuardsStatePickler(FunctionPicklerBase):
     def __init__(
         self,
@@ -3957,6 +3952,7 @@ class GuardsStatePickler(FunctionPicklerBase):
         **kwargs: Any,
     ) -> None:
         super().__init__(*args, **kwargs)
+        self.key_names: dict[int, str] = {}
         self.guard_tree_values = guard_tree_values
         # The plain tuples an EQUALS_MATCH reads whole, by id; see the Note
         # above _keep. Required, because omitting it would carry no plain
@@ -4454,6 +4450,10 @@ class GuardsStatePickler(FunctionPicklerBase):
     ) -> tuple[Callable[..., Any], tuple[Any, ...]] | Any:
         import sympy
 
+        # A key's reducer has already run when checking its identity.
+        if (name := self.key_names.get(id(obj))) is not None:
+            return name
+
         if id(obj) in self.empty_values:
             return type(obj).__new__, (type(obj),)
 
@@ -4921,13 +4921,25 @@ _PORTABLE_IDENTITY_GUARD_TYPES = frozenset(
 )
 
 
+def _unresolved_nested_type(cls: type) -> bool:
+    try:
+        # Pickle can search loaded modules when __module__ is absent.
+        return (
+            "." in getattr(cls, "__qualname__", "")
+            and getattr(cls, "__module__", None) is not None
+            and not FunctionPicklerBase._fqn_resolves(cls)
+        )
+    except Exception:
+        # The owner may reject access to the nested class.
+        return True
+
+
 def _rebuilds_named_tuple_type(obj: object) -> bool:
     return (
         inspect.isclass(obj)
         and issubclass(obj, tuple)
         and hasattr(obj, "_fields")
-        and obj.__qualname__ != obj.__name__
-        and not FunctionPicklerBase._fqn_resolves(obj)
+        and _unresolved_nested_type(obj)
     )
 
 
@@ -4935,7 +4947,9 @@ def _is_registered_custom_op_def(value: object) -> bool:
     return isinstance(value, CustomOpDef) and OPDEFS.get(value._qualname) is value
 
 
-def _resolves_by_reference(value: object) -> bool:
+def _resolves_by_reference(
+    value: object, *, key_names: dict[int, str] | None = None
+) -> bool:
     """Whether unpickling ``value`` in another process yields that process's
     canonical object, so an identity guard rebuilt at load checks the right id.
     """
@@ -4959,24 +4973,20 @@ def _resolves_by_reference(value: object) -> bool:
         return False
     if isinstance(value, (type, types.FunctionType, types.BuiltinFunctionType)):
         return FunctionPicklerBase._fqn_resolves(value)  # type: ignore[arg-type]
-    return _is_registered_custom_op_def(value) or _pickles_as_its_own_global(value)
+    return _is_registered_custom_op_def(value) or _pickles_as_its_own_global(
+        value, key_names
+    )
 
 
-def _pickles_as_its_own_global(value: object) -> bool:
-    """Whether ``value``, one of its ``__module__``'s globals, is saved by
-    pickle's default lookup (``copyreg.dispatch_table``, then ``__reduce_ex__``)
-    as a reference to the module global that is ``value`` itself, as for
-    ``typing.List``, which reduces to ``"List"``. Any other value is refused
-    without running its reduction. User objects can raise anywhere in here,
-    which just means no."""
+def _pickles_as_its_own_global(value: object, key_names: dict[int, str] | None) -> bool:
+    """Whether the object's pickle reduction names a global that resolves to it."""
     if isinstance(value, (torch.Tensor, torch.nn.Module)):
         return False
     try:
         cls = type(value)
         if cls.__qualname__ != cls.__name__:
-            # GuardsStatePickler.reducer_override, which pickle tries first,
-            # refuses an instance of a nested or local class unless it is a
-            # tuple; this refuses those tuples too, which only drops a guard.
+            # GuardsStatePickler refuses instances of nested and local classes
+            # except tuples. Be conservative about those tuples too.
             return False
         reduce = copyreg.dispatch_table.get(cls)
         if (
@@ -4987,16 +4997,22 @@ def _pickles_as_its_own_global(value: object) -> bool:
             return False
         module_name = getattr(value, "__module__", None)
         module = sys.modules.get(module_name) if isinstance(module_name, str) else None
-        # The reduction is user code, possibly O(size), and this runs per guard:
-        # only reduce a value that is one of its module's own globals. list()
-        # snapshots the dict, which another thread may grow mid-scan.
-        if module is None or not any(v is value for v in list(vars(module).values())):
+        # Only probe module globals when filtering guards. Dictionary keys
+        # are serialized in full, including qualified names like Owner.TOKEN.
+        if module is None or (
+            key_names is None
+            and not any(v is value for v in list(vars(module).values()))
+        ):
             return False
         name = reduce(value) if reduce else value.__reduce_ex__(_GUARDS_PROTOCOL)
-        return (
-            isinstance(name, str)
-            and FunctionPicklerBase._lookup(module_name, name) is value
-        )
+        if (
+            not isinstance(name, str)
+            or FunctionPicklerBase._lookup(module_name, name) is not value
+        ):
+            return False
+        if key_names is not None:
+            key_names[id(value)] = name
+        return True
     except Exception:
         return False
 
@@ -5140,6 +5156,21 @@ def pickle_guards_state(
             buf,
             protocol=_GUARDS_PROTOCOL,
         )
+        # Probe each identity once, even when several keys share a member.
+        for item, guard in builder.key_members.values():
+            cls = type(item)
+            if cls is float or cls is complex:
+                member = "NaN"
+            elif _is_nonportable_key_member(item, pickler.key_names):
+                member = _safe_type_repr(
+                    cast(type, item) if issubclass(cls, type) else cls
+                )
+            else:
+                continue
+            raise exc.PackageError(
+                f"Cannot preserve the identity of a {member} key member "
+                f"in {guard.name} after loading. Use a string or a module-level class instead."
+            )
 
         if all(
             torch.compiler.keep_portable_guards_unsafe(
@@ -5455,17 +5486,6 @@ class CheckFunctionManager:
             if guard_type in ("TYPE_MATCH", "BUILTIN_MATCH"):
                 if guard._unserializable is not None:
                     raise_local_type_error(guard._unserializable)
-            elif guard_type in ("DICT_KEY_MATCH", "DICT_KEYS_MATCH"):
-                if (cls := guard._unserializable) is not None:
-                    member = (
-                        "NaN"
-                        if cls is float or cls is complex
-                        else _safe_type_repr(cls)
-                    )
-                    raise exc.PackageError(
-                        f"Cannot preserve the identity of a {member} key member "
-                        f"in {guard.name} after loading."
-                    )
             elif guard_type in _PORTABLE_IDENTITY_GUARD_TYPES and (
                 is_portable_identity_guard(
                     guard_type, derived_guard_types, _guard_value(builder, guard)

@@ -386,7 +386,17 @@ def _custom_halve(x: torch.Tensor) -> torch.Tensor:
 _custom_halve.register_fake(torch.empty_like)
 
 
+class _KeyToken:
+    calls = 0
+
+    def __reduce__(self):
+        self.calls += 1
+        return "_TupleOwner.token"
+
+
 class _TupleOwner:
+    token = _KeyToken()
+
     class Point(NamedTuple):
         x: int
 
@@ -2163,7 +2173,7 @@ class TestGuardsStatePickler(torch._inductor.test_case.TestCase):
             guard_on_key_order=set(),
         )
         builder = types.SimpleNamespace(
-            guard_tree_values={id(x): x}, value_guarded_containers={}
+            guard_tree_values={id(x): x}, value_guarded_containers={}, key_members={}
         )
         out = load_guards_state(
             pickle_guards_state(types.SimpleNamespace(output_graph=graph), builder)
@@ -2248,6 +2258,7 @@ class TestGuardsStatePickler(torch._inductor.test_case.TestCase):
                 id(fn.__defaults__): fn.__defaults__,
             },
             value_guarded_containers={id(fn.__defaults__): fn.__defaults__},
+            key_members={},
         )
         out = load_guards_state(
             pickle_guards_state(types.SimpleNamespace(output_graph=graph), builder)
@@ -2280,6 +2291,7 @@ class TestGuardsStatePickler(torch._inductor.test_case.TestCase):
                 id(fn.__defaults__): fn.__defaults__,
             },
             value_guarded_containers={id(fn.__defaults__): fn.__defaults__},
+            key_members={},
         )
         out = load_guards_state(
             pickle_guards_state(types.SimpleNamespace(output_graph=graph), builder)
@@ -2364,7 +2376,7 @@ class TestGuardsStatePickler(torch._inductor.test_case.TestCase):
             guard_on_key_order=set(),
         )
         builder = types.SimpleNamespace(
-            guard_tree_values={id(t): t}, value_guarded_containers={}
+            guard_tree_values={id(t): t}, value_guarded_containers={}, key_members={}
         )
         state = types.SimpleNamespace(output_graph=graph)
         out = load_guards_state(pickle_guards_state(state, builder)).output_graph
@@ -2409,7 +2421,9 @@ class TestGuardsStatePickler(torch._inductor.test_case.TestCase):
                     guard_on_key_order=set(),
                 )
                 builder = types.SimpleNamespace(
-                    guard_tree_values={id(obj): obj}, value_guarded_containers={}
+                    guard_tree_values={id(obj): obj},
+                    value_guarded_containers={},
+                    key_members={},
                 )
                 with self.assertRaisesRegex(
                     PackageError,
@@ -4357,6 +4371,10 @@ class TestGuardSerialization(TestGuardSerializationBase):
         x = torch.randn(3)
         ref, loaded = self._test_serialization("CLASS_MATCH", fn, x)
         self._test_check_fn(ref, loaded, {"x": x}, True)
+        with mock.patch.object(
+            _TupleOwner, "Point", collections.namedtuple("Point", "x")
+        ):
+            self._test_check_fn(ref, loaded, {"x": x}, False)
 
     def test_guarded_user_object_prunes_unguarded_attributes(self):
         def fn(x, holder):
@@ -5103,23 +5121,27 @@ class TestGuardSerialization(TestGuardSerializationBase):
             return {"start": None, (int, _Mode.FAST, frozenset(items)): torch.ones(1)}
 
         # Rebuilding a frozenset from its iteration order can reverse it.
-        first, second = [-3, 5], [5, -3]
+        first, second = [-3, 5.0], [5.0, -3]
         self.assertNotEqual(tuple(frozenset(first)), tuple(frozenset(second)))
         ref, loaded = self._test_serialization(guard, fn, mapping(first))
         self._test_check_fn(ref, loaded, {"d": mapping(first)}, True)
         self._test_check_fn(ref, loaded, {"d": mapping(second)}, False)
-        self._test_check_fn(ref, loaded, {"d": mapping([-3, 5.0])}, False)
+        self._test_check_fn(ref, loaded, {"d": mapping([-3, 5])}, False)
 
     def test_dict_key_restored_by_reference(self):
         def fn(d):
             return next(iter(d.values())) + 1
 
         def mapping(point):
-            key = pytree.MappingKey((point, dict.get, type(None)))
+            key = pytree.MappingKey(
+                (point, (_TupleOwner.token,) * 2, dict.get, type(None), type({}.keys()))
+            )
             return {key: torch.ones(1)}
 
         d = mapping(_TupleOwner.Point(1))
+        calls = _TupleOwner.token.calls
         ref, loaded = self._test_serialization("DICT_KEYS_MATCH", fn, d)
+        self.assertEqual(_TupleOwner.token.calls, calls + 1)
         self._test_check_fn(ref, loaded, {"d": d}, True)
         self._test_check_fn(ref, loaded, {"d": mapping((1,))}, False)
 
@@ -5140,8 +5162,8 @@ class TestGuardSerialization(TestGuardSerializationBase):
         self._test_check_fn(ref, loaded, {"d": mapping(first)}, True)
         self._test_check_fn(ref, loaded, {"d": mapping(first[::-1])}, False)
 
-    @parametrize("is_nan", [False, True])
-    def test_frozenset_dict_key_with_identity_member(self, is_nan):
+    @parametrize("kind", ["nan", "class", "instance"])
+    def test_dict_key_with_identity_member(self, kind):
         class Marker:
             @property
             def __class__(self):
@@ -5150,9 +5172,9 @@ class TestGuardSerialization(TestGuardSerializationBase):
         def fn(d):
             return next(iter(d.values())) + 1
 
-        member = float("nan") if is_nan else Marker()
+        member = {"nan": float("nan"), "class": Marker, "instance": Marker()}[kind]
         d = {pytree.MappingKey((member, frozenset([1, 2]))): torch.ones(1)}
-        pattern = "NaN" if is_nan else r"identity.*Marker.*L\['d'\]"
+        pattern = "NaN" if kind == "nan" else r"identity.*Marker.*L\['d'\]"
         with self.assertRaisesRegex(PackageError, pattern):
             self._test_serialization("DICT_KEYS_MATCH", fn, d)
 

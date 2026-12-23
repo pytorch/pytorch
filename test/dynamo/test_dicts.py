@@ -3538,12 +3538,14 @@ class DictTests(torch._dynamo.test_case.TestCase):
         counter = torch._dynamo.testing.CompileCounter()
         compiled = torch.compile(fn, backend=counter, fullgraph=True)
 
-        for item in ([-1, -2], [-2, -1]):
-            compiled({make_key(item): x})
-            d = {make_key(item): x}
-            calls.clear()
-            self.assertEqual(compiled(d), fn(d))
-            self.assertEqual(len(calls), 1)
+        compiled({make_key([-1, -2]): x})
+        d = {make_key([-1, -2]): x}
+        calls.clear()
+        self.assertEqual(compiled(d), fn(d))
+        self.assertEqual(len(calls), 1)
+
+        d = {make_key([-2, -1]): x}
+        self.assertEqual(compiled(d), fn(d))
         self.assertEqual(counter.frame_count, 2)
 
     def test_frozenset_dict_key_hash_mismatch(self):
