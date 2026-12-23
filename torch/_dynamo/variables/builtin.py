@@ -654,7 +654,14 @@ class TypeVariable(VariableTracker):
         try:
             attr = getattr(fn, name)
         except AttributeError as e:
-            raise_observed_exception(AttributeError, tx, args=list(e.args))
+            raise_observed_exception(
+                AttributeError,
+                tx,
+                args=list(e.args),
+                kwargs={"name": ConstantVariable.create(e.name), "obj": self}
+                if e.obj is fn
+                else None,
+            )
         if is_torch_class(fn):
             # Torch types keep their trace-rule path through GetAttrVariable.
             return variables.GetAttrVariable(
@@ -1235,11 +1242,31 @@ class BuiltinVariable(TypeVariable):
                 result.append(((VariableTracker, VariableTracker), handler))
                 return result
 
-            result = [((ConstantVariable, ConstantVariable), compare_by_value)]
-
             if op in supported_const_comparison_ops.values() and op.__name__.startswith(
                 "is_"
             ):
+
+                def compare_identity(
+                    tx: "InstructionTranslatorBase",
+                    a: VariableTracker,
+                    b: VariableTracker,
+                ) -> VariableTracker | None:
+                    # Equality guards on frozen keys and values do not imply identity.
+                    members = tx.output.frozendict_members
+                    if (
+                        members
+                        and a is not b
+                        and ((a.source or a) in members or (b.source or b) in members)
+                        and a.python_type() is b.python_type()
+                        and a.python_type() in (int, str, float, bytes, complex)
+                    ):
+                        variables.FrozenDictVariable.unsupported("scalar identity")
+                    if isinstance(a, SymNodeVariable) or isinstance(b, SymNodeVariable):
+                        return None
+                    return compare_by_value(tx, a, b)
+
+                scalars = (ConstantVariable, SymNodeVariable)
+                result = [((scalars, scalars), compare_identity)]
                 # Tensor is None, List is not None, etc
                 none_result = op(object(), None)
 
@@ -3512,6 +3539,34 @@ class DictBuiltinVariable(TypeVariable):
         )
 
 
+class FrozenDictBuiltinVariable(TypeVariable):
+    if torch._has_frozendict:
+        _fn = torch._frozendict
+
+    def call_function(
+        self,
+        tx: "InstructionTranslatorBase",
+        args: list[VariableTracker],
+        kwargs: dict[str, VariableTracker],
+    ) -> VariableTracker:
+        variables.FrozenDictVariable.unsupported("construction")
+
+    tp_methods = {
+        "fromkeys": Method(
+            lambda *_: variables.FrozenDictVariable.unsupported("fromkeys")
+        )
+    }
+
+    def tp_new_impl(
+        self,
+        tx: "InstructionTranslatorBase",
+        args: list[VariableTracker],
+        kwargs: dict[str, VariableTracker],
+    ) -> VariableTracker:
+        # Unlike frozendict(d), an explicit __new__ allocates a fresh object.
+        variables.FrozenDictVariable.unsupported("frozendict.__new__")
+
+
 class IterBuiltinVariable(BuiltinVariable):
     """Variable tracker for the `iter` builtin."""
 
@@ -3762,8 +3817,15 @@ class ListBuiltinVariable(TypeVariable):
                     install_guard(
                         obj.source.make_guard(GuardBuilder.MAPPING_KEYS_CHECK)
                     )
+                # The ordered items snapshot already guards a frozendict's length.
                 elif (
-                    not isinstance(obj, variables.UnspecializedNNModuleVariable)
+                    not isinstance(
+                        obj,
+                        (
+                            variables.UnspecializedNNModuleVariable,
+                            variables.FrozenDictVariable,
+                        ),
+                    )
                     # len() raises on 0-d tensors.
                     and not (isinstance(obj, TensorVariable) and obj.ndim == 0)
                     and (
@@ -4193,6 +4255,7 @@ class FrozenSetBuiltinVariable(TypeVariable):
         if len(args) == 0:
             return variables.FrozensetVariable(set(), mutation_type=ValueMutationNew())
 
+        variables.FrozenDictVariable.check_set_operand(args[0])
         if istype(args[0], variables.FrozensetVariable):
             # CPython: frozenset(existing_frozenset) returns the same object.
             return args[0]

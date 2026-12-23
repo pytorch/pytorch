@@ -767,6 +767,18 @@ class DictTests(torch._dynamo.test_case.TestCase):
         for mapping in ({key: 1}, {"other": 1}, {key: 2}):
             self.assertEqual(compiled(x, mapping, key), fn(x, mapping, key))
 
+    def test_cyclic_list_key(self):
+        def fn(x, key):
+            try:
+                return x + (key in {})
+            except TypeError:
+                return x + 1
+
+        key = []
+        key.append(key)
+        x = torch.ones(1)
+        self.assertEqual(torch.compile(fn, backend="eager")(x, key), x + 1)
+
     @parametrize("mapping_type", [dict, OrderedDict, defaultdict])
     @parametrize("operation", ["contains", "get", "pop", "setitem", "delitem"])
     @parametrize(

@@ -5522,6 +5522,12 @@ def forward(self, x : _torch_Tensor_) -> _torch_Tensor_:
         for f, inp in tests:
             verify_pytree(f, inp)
 
+    @unittest.skipIf(not torch._has_frozendict, "requires builtins.frozendict")
+    def test_pytree_frozendict_key_order(self):
+        spec = pytree.tree_structure(builtins.frozendict(b=[1, 2], a=3))
+        tree = builtins.frozendict(a=6, b=[4, 5])
+        self.assertEqual(fx_pytree.tree_flatten_spec(tree, spec), [4, 5, 6])
+
     def test_pytree_concrete(self):
         def f(b, a):
             if b:
