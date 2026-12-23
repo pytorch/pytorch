@@ -37,6 +37,7 @@ from torch._inductor.utils import IndentedBuffer
 from torch._inductor.virtualized import V
 from torch.testing import FileCheck
 from torch.testing._internal.common_cuda import SM90OrLater, TEST_CUDA
+from torch.testing._internal.common_device_type import instantiate_device_type_tests
 from torch.testing._internal.common_utils import (
     instantiate_parametrized_tests,
     skipIfXpu,
@@ -378,6 +379,37 @@ finally:
         expected = fn(x)
         torch.accelerator.synchronize()
         torch.testing.assert_close(result, expected)
+
+
+@xfailIfNoAcceleratorTriton
+class TestStreamAlignment(InductorTestCase):
+    def test_backward_alignment_ignores_weak_deps(self, device):
+        side = device_module.Stream()
+
+        def fn(x, w):
+            ready = device_module.Event()
+            ready.record()
+            with device_module.stream(side):
+                side.wait_event(ready)
+                b = (x @ w).relu()
+                done = device_module.Event()
+                done.record()
+            a = torch.sin(x @ w)
+            device_module.current_stream().wait_event(done)
+            return (a + b).sum()
+
+        # Backward waits can refer to an input after its last real reader.
+        x = torch.randn(16, 32, device=device, requires_grad=True)
+        w = torch.randn(32, 32, device=device, requires_grad=True)
+        expected = torch.autograd.grad(fn(x, w), (x, w))
+        compiled = torch.compile(fn, fullgraph=True)
+        actual = torch.autograd.grad(compiled(x, w), (x, w))
+        self.assertEqual(actual, expected)
+
+
+instantiate_device_type_tests(
+    TestStreamAlignment, globals(), only_for=GPU_TYPE, allow_xpu=True
+)
 
 
 @unittest.skipIf(not TEST_GPU, "requires GPU")
