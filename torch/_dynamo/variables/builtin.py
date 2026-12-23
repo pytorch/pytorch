@@ -1242,11 +1242,31 @@ class BuiltinVariable(TypeVariable):
                 result.append(((VariableTracker, VariableTracker), handler))
                 return result
 
-            result = [((ConstantVariable, ConstantVariable), compare_by_value)]
-
             if op in supported_const_comparison_ops.values() and op.__name__.startswith(
                 "is_"
             ):
+
+                def compare_identity(
+                    tx: "InstructionTranslatorBase",
+                    a: VariableTracker,
+                    b: VariableTracker,
+                ) -> VariableTracker | None:
+                    # Equality guards on frozen keys and values do not imply identity.
+                    members = tx.output.frozendict_members
+                    if (
+                        members
+                        and a is not b
+                        and ((a.source or a) in members or (b.source or b) in members)
+                        and a.python_type() is b.python_type()
+                        and a.python_type() in (int, str, float, bytes, complex)
+                    ):
+                        variables.FrozenDictVariable.unsupported("scalar identity")
+                    if isinstance(a, SymNodeVariable) or isinstance(b, SymNodeVariable):
+                        return None
+                    return compare_by_value(tx, a, b)
+
+                scalars = (ConstantVariable, SymNodeVariable)
+                result = [((scalars, scalars), compare_identity)]
                 # Tensor is None, List is not None, etc
                 none_result = op(object(), None)
 
@@ -4235,6 +4255,7 @@ class FrozenSetBuiltinVariable(TypeVariable):
         if len(args) == 0:
             return variables.FrozensetVariable(set(), mutation_type=ValueMutationNew())
 
+        variables.FrozenDictVariable.check_set_operand(args[0])
         if istype(args[0], variables.FrozensetVariable):
             # CPython: frozenset(existing_frozenset) returns the same object.
             return args[0]

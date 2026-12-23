@@ -30,6 +30,7 @@ import importlib.util
 import inspect
 import itertools
 import logging
+import operator
 import os
 import re
 import sys
@@ -4386,6 +4387,10 @@ class PolyfilledFunctionVariable(VariableTracker):
         if self.can_constant_fold_through() and check_constant_args(args, kwargs):
             const_args = [x.as_python_constant() for x in args]
             const_kwargs = {k: v.as_python_constant() for k, v in kwargs.items()}
+            if self.fn is operator.countOf and len(args) == 2:
+                variables.FrozenDictVariable.guard_nan_search(
+                    tx, args[0], args[1], const_args[1]
+                )
             try:
                 # use the original function which is faster than the polyfill
                 result = self.fn(*const_args, **const_kwargs)

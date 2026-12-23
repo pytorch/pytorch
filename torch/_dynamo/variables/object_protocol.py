@@ -2297,6 +2297,10 @@ def generic_richcompare_bool(
         raise AssertionError(f"generic_richcompare_bool only supports eq/ne, got {op}")
     members = tx.output.frozendict_members
     if members and ((v.source or v) in members or (w.source or w) in members):
+        from .dicts import _guard_nan_key
+
+        _guard_nan_key(v)
+        _guard_nan_key(w)
         # Resolve aliases before the identity shortcut. Python requires a scalar
         # truth value here, even when the original tensor came from a mapping.
         v, w = v.realize(), w.realize()

@@ -9,6 +9,7 @@ from torch.testing._internal.common_utils import (
     HardwareClassification,
     instantiate_parametrized_tests,
     parametrize,
+    subtest,
 )
 
 
@@ -67,7 +68,7 @@ class FrozenDictTests(torch._dynamo.test_case.TestCase):
     def test_snapshot_guards(self):
         def fn(d):
             value = d.__getitem__("x") + d.__len__()
-            return d, value, d.get("b"), d.__contains__("b")
+            return d, value, d.get("b"), d.__contains__("b"), list(d.__iter__())
 
         counter = CompileCounter()
         compiled = torch.compile(fn, backend=counter, fullgraph=True)
@@ -114,6 +115,22 @@ class FrozenDictTests(torch._dynamo.test_case.TestCase):
         self.assertEqual(result, fn(d))
         self.assertEqual(counter.frame_count, 0)
 
+    def test_key_identity(self):
+        def fn(d):
+            return d[123456] + 1, next(iter(d)), tuple(d), d
+
+        counter = CompileCounter()
+        compiled = torch.compile(fn, backend=counter, fullgraph=True)
+        for _ in range(2):
+            key = int("123456")
+            x = torch.ones(1)
+            result, first, keys, d = compiled(frozendict({key: x}))
+            self.assertEqual(result, x + 1)
+            self.assertIs(keys[0], key)
+            self.assertIs(first, key)
+            self.assertIs(next(iter(d)), key)
+        self.assertEqual(counter.frame_count, 1)
+
     @parametrize("on_type", [False, True])
     def test_update_missing(self, on_type):
         @torch.compile(backend="eager", fullgraph=True)
@@ -141,6 +158,119 @@ class FrozenDictTests(torch._dynamo.test_case.TestCase):
         for x in (_frozen_tensor, torch.zeros(1)):
             d = frozendict(a=x)
             self.assertEqual(compiled(x, d), fn(x, d))
+
+    def test_update_retained_key_identity(self):
+        def fn(dst, src, probe):
+            dst.update(zip(src, [src[123456]]))
+            first = next(iter(dst))
+            return dst[123456] + (first is probe), first
+
+        src = frozendict({123456: torch.ones(1)})
+        compiled = torch.compile(fn, backend="eager")
+        for shared in (False, True):
+            key = int("123456")
+            probe = key if shared else int("123456")
+            dst = {key: 0}
+            value, first = compiled(dst, src, probe)
+            self.assertEqual(value, src[key] + shared)
+            self.assertIs(first, key)
+            self.assertIs(next(iter(dst)), key)
+            self.assertIs(dst[key], src[key])
+
+    @parametrize(
+        "entries",
+        [
+            subtest(lambda d: {next(iter(d)): d[123456]}, name="literal"),
+            subtest(lambda d: dict(zip(d, [d[123456]])), name="zip"),
+        ],
+    )
+    def test_update_materialized_keys(self, entries):
+        def fn(dst, src):
+            dst.update(entries(src))
+            return dst[123456] + 1, next(iter(dst))
+
+        src = frozendict({123456: torch.ones(1)})
+        compiled = torch.compile(fn, backend="eager")
+        for _ in range(2):
+            key = int("123456")
+            dst = {key: 0}
+            value, first = compiled(dst, src)
+            self.assertEqual(value, src[key] + 1)
+            self.assertIs(first, key)
+            self.assertIs(next(iter(dst)), key)
+            self.assertIs(dst[key], src[key])
+
+    @parametrize("wrapped", [False, True])
+    def test_nan_lookup_miss_then_hit(self, wrapped):
+        def fn(x, d, key):
+            if wrapped:
+                return x + {(key,): 5}.get((d["a"],), 0)
+            return x + {key: 5}.get(d["a"], 0)
+
+        x, d = torch.ones(1), frozendict(a=float("nan"))
+        compiled = torch.compile(fn, backend="eager", fullgraph=True)
+        for key in (float("nan"), d["a"]):
+            self.assertEqual(compiled(x, d, key), fn(x, d, key))
+
+    @parametrize("in_slice", [False, True])
+    def test_nan_member_hash(self, in_slice):
+        def fn(x, d):
+            value = d["a"]
+            return x + 1, hash(slice(value) if in_slice else value)
+
+        compiled = torch.compile(fn, backend="eager", fullgraph=True)
+        x = torch.ones(1)
+        for value in (float("nan"), float("nan")):
+            d = frozendict(a=value)
+            self.assertEqual(compiled(x, d), fn(x, d))
+
+    @parametrize(
+        "check",
+        [
+            subtest(lambda d, v: (d["a"],) == (v,), name="tuple_eq"),
+            subtest(lambda d, v: v in [d["a"]], name="contains"),
+            subtest(lambda d, v: [d["a"], v].index(v), name="index"),
+            subtest(lambda d, v: [d["a"]].count(v), name="count"),
+            subtest(lambda d, v: [v] in [[d["a"]]], name="nested_contains"),
+            subtest(lambda d, v: [[d["a"]], [v]].index([v]), name="nested_index"),
+            subtest(lambda d, v: [[d["a"]]].count([v]), name="nested_count"),
+        ],
+    )
+    def test_nan_identity(self, check):
+        def fn(x, d, value):
+            return x + check(d, value)
+
+        counter = CompileCounter()
+        compiled = torch.compile(fn, backend=counter, fullgraph=True)
+        a, b = float("nan"), float("nan")
+        x = torch.ones(1)
+        for stored, probe in ((a, a), (a, b), (b, a), (b, b)):
+            d = frozendict(a=stored)
+            self.assertEqual(compiled(x, d, probe), fn(x, d, probe))
+        self.assertEqual(counter.frame_count, 4)
+
+    @parametrize("compare_key", [False, True])
+    def test_scalar_identity(self, compare_key):
+        def fn(x, d, other):
+            if compare_key:
+                return x + (next(iter(d)) is other)
+            return x + (d[other] is not other)
+
+        compiled = torch.compile(fn, backend="eager")
+        for shared in (False, True):
+            key = "".join(["equal", "key"])
+            other = key if shared else "".join(["equal", "key"])
+            args = (torch.ones(1), frozendict({key: key}), other)
+            self.assertEqual(compiled(*args), fn(*args))
+
+    def test_dynamic_scalar_identity(self):
+        def fn(x, d, value):
+            return x + (d["a"] is value)
+
+        compiled = torch.compile(fn, backend="eager", dynamic=True)
+        for value in (123456, 1.5):
+            args = torch.ones(1), frozendict(a=value), value
+            self.assertEqual(compiled(*args), fn(*args))
 
     def test_custom_key_not_rehashed(self):
         class Key:
@@ -174,6 +304,9 @@ class FrozenDictTests(torch._dynamo.test_case.TestCase):
         [
             hash,
             repr,
+            set,
+            frozenset,
+            subtest(lambda d: tuple(reversed(d)), name="reversed"),
         ],
         name_fn=lambda op: op.__name__,
     )
