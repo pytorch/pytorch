@@ -273,6 +273,7 @@ import dataclasses
 import errno
 import functools
 import hashlib
+import importlib
 import inspect
 import io
 import logging
@@ -2656,8 +2657,23 @@ _SERVING_NOTES = {
 }
 
 
+def _unpickle_python_module(name: str) -> types.ModuleType:
+    return importlib.import_module(name)
+
+
+class _PrecompilePickler(pickle.Pickler):
+    """Pickler for artifact payloads with importable modules as dependencies."""
+
+    def reducer_override(self, obj: object) -> Any:
+        if isinstance(obj, types.ModuleType):
+            return _unpickle_python_module, (obj.__name__,)
+        return NotImplemented
+
+
 def _b64(payload: object) -> str:
-    return base64.b64encode(pickle.dumps(payload)).decode("ascii")
+    buf = io.BytesIO()
+    _PrecompilePickler(buf).dump(payload)
+    return base64.b64encode(buf.getvalue()).decode("ascii")
 
 
 def _multigraph_frames(entry: Any) -> list[dict[str, Any]]:
