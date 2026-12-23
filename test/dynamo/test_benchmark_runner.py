@@ -61,6 +61,12 @@ requires_distributed = unittest.skipIf(
 )
 
 
+requires_gloo = unittest.skipUnless(
+    torch.distributed.is_available() and torch.distributed.is_gloo_available(),
+    "requires Gloo",
+)
+
+
 def _require_transformers():
     # Dedicated jobs must fail on a missing or mismatched dependency.
     unavailable = AssertionError if BENCHMARK_CI else unittest.SkipTest
@@ -556,6 +562,15 @@ class HuggingFaceLLMPhaseTestCase(TestCase):
 
 
 class TestHuggingFaceLLMPhases(HuggingFaceLLMPhaseTestCase):
+    def test_copy_preserves_shared_module_modes(self):
+        model = self._make_model("Llama", "cpu")
+        model.model.lm_head.train()
+        copied = model.copy_sharing_weights()
+        self.assertIs(copied.model, model.model)
+        self.assertFalse(copied.training)
+        self.assertFalse(model.model.training)
+        self.assertTrue(model.model.lm_head.training)
+
     def test_cli_modes_match_phases(self):
         self.assertEqual(
             set(common.HF_INFERENCE_MODES),
@@ -1640,28 +1655,38 @@ def _tp_device():
     return None
 
 
-@skipIfTorchDynamo("drives the benchmark harness, which calls set_stance")
-@requires_distributed
-@launches_processes
-class TestTensorParallelHarness(MultiProcessTestCase):
+class TensorParallelTestCase(MultiProcessTestCase):
     @property
     def world_size(self):
         return 2
 
-    def setUp(self):
-        if not torch.distributed.is_gloo_available():
-            raise unittest.SkipTest("requires Gloo")
-        super().setUp()
-        self._spawn_processes()
-
-    def _init_gloo(self):
+    def _init_process_group(self, device):
+        device = torch.device(device).type
+        # Hugging Face picks each rank's shard device from LOCAL_RANK.
+        os.environ["LOCAL_RANK"] = str(self.rank)
+        if device == "cuda":
+            torch.cuda.set_device(self.rank)
         store = torch.distributed.FileStore(self.file_name, self.world_size)
         torch.distributed.init_process_group(
-            "gloo", rank=self.rank, world_size=self.world_size, store=store
+            "nccl" if device == "cuda" else "gloo",
+            rank=self.rank,
+            world_size=self.world_size,
+            store=store,
         )
+        return device
+
+
+@skipIfTorchDynamo("drives the benchmark harness, which calls set_stance")
+@requires_gloo
+@launches_processes
+class TestTensorParallelHarness(TensorParallelTestCase):
+    def setUp(self):
+        super().setUp()
+        self.addCleanup(Path(self.file_name).unlink, missing_ok=True)
+        self._spawn_processes()
 
     def test_timed_takes_slowest_rank_per_request(self):
-        self._init_gloo()
+        self._init_process_group("cpu")
         durations = iter([[1.0, 5.0], [4.0, 2.0]][self.rank])
         clock = [0.0]
 
@@ -1694,7 +1719,7 @@ class TestTensorParallelHarness(MultiProcessTestCase):
         (("pass", "fail_accuracy"), ("fail_accuracy", "eager_two_runs_differ")),
     )
     def test_agree_on_status_takes_first_failure_in_rank_order(self, statuses):
-        self._init_gloo()
+        self._init_process_group("cpu")
         runner = common.BenchmarkRunner()
         runner.args = common.parse_args(["--performance", "--inference", "--tp-size=2"])
         self.assertEqual(runner.agree_on_status(statuses[self.rank]), "fail_accuracy")
@@ -1715,40 +1740,26 @@ TP_QWEN3_5_CONFIG = {"linear_num_key_heads": 2, "linear_num_value_heads": 4}
 @skipIfTorchDynamo("drives the benchmark harness, which calls set_stance")
 @requires_distributed
 @launches_processes
-class TestHuggingFaceTensorParallel(MultiProcessTestCase):
-    @property
-    def world_size(self):
-        return 2
-
+class TestHuggingFaceTensorParallel(TensorParallelTestCase):
     def setUp(self):
+        super().setUp()
+        self.addCleanup(Path(self.file_name).unlink, missing_ok=True)
         _require_transformers()
         if _tp_device() != self.device_type:
             raise unittest.SkipTest(
-                "requires CPU with Gloo or two CUDA devices with NCCL"
+                "requires Gloo without an accelerator or two CUDA devices with NCCL"
             )
         if "backend_inductor" in self._testMethodName and self.device_type != "cuda":
             raise unittest.SkipTest("Inductor TP requires CUDA/NCCL")
-        super().setUp()
+        # The parent removes the checkpoint after both workers exit, even if
+        # one fails partway through loading and cannot join another collective.
+        self.addCleanup(
+            shutil.rmtree, f"{self.file_name}_checkpoint", ignore_errors=True
+        )
         self._spawn_processes()
 
-    def _init_process_group(self, device):
-        device = torch.device(device).type
-        # Hugging Face picks each rank's shard device from LOCAL_RANK.
-        os.environ["LOCAL_RANK"] = str(self.rank)
-        if device == "cuda":
-            torch.cuda.set_device(self.rank)
-        store = torch.distributed.FileStore(self.file_name, self.world_size)
-        torch.distributed.init_process_group(
-            "nccl" if device == "cuda" else "gloo",
-            rank=self.rank,
-            world_size=self.world_size,
-            store=store,
-        )
-        return device
-
-    @contextlib.contextmanager
     def _checkpoint(self, model_type):
-        path = f"{self.file_name}_{model_type}"
+        path = f"{self.file_name}_checkpoint"
         if self.rank == 0:
             torch.manual_seed(0)
             overrides = dict(TP_CONFIG)
@@ -1756,12 +1767,7 @@ class TestHuggingFaceTensorParallel(MultiProcessTestCase):
                 overrides.update(TP_QWEN3_5_CONFIG)
             _tiny_causal_lm(model_type, **overrides).save_pretrained(path)
         torch.distributed.barrier()
-        try:
-            yield path
-        finally:
-            torch.distributed.barrier()
-            if self.rank == 0:
-                shutil.rmtree(path)
+        return path
 
     def _load(self, path, device, mode, *, batch_size=2):
         from benchmarks.dynamo import huggingface_llm_models as llm
@@ -1847,18 +1853,18 @@ class TestHuggingFaceTensorParallel(MultiProcessTestCase):
 
         device = self._init_process_group(device)
         tolerance = {"atol": 1e-5, "rtol": 1e-4}
-        with self._checkpoint(model_type) as path:
-            # Rank-dependent seeds: the loader must broadcast rank 0's request.
-            torch.manual_seed(self.rank)
-            model, inputs = self._load(path, device, "decode")
-            for tensor in inputs.values():
-                self.assertEqual(*self._gather(tensor))
-            reference_model = AutoModelForCausalLM.from_pretrained(
-                path, dtype=torch.float32
-            )
-            reference = TextGenerationCacheModel(
-                reference_model.to(device).eval(), 2, 4, model.cache_capacity
-            )
+        path = self._checkpoint(model_type)
+        # Rank-dependent seeds: the loader must broadcast rank 0's request.
+        torch.manual_seed(self.rank)
+        model, inputs = self._load(path, device, "decode")
+        for tensor in inputs.values():
+            self.assertEqual(*self._gather(tensor))
+        reference_model = AutoModelForCausalLM.from_pretrained(
+            path, dtype=torch.float32
+        )
+        reference = TextGenerationCacheModel(
+            reference_model.to(device).eval(), 2, 4, model.cache_capacity
+        )
         self._check_sharding(model, reference)
 
         prompt = {"input_ids": inputs["input_ids"]}
@@ -1892,7 +1898,10 @@ class TestHuggingFaceTensorParallel(MultiProcessTestCase):
             counter = CompileCounterWithBackend(backend)
             eager_length = int(model.cache.get_seq_length())
             eager_cache = [(k.clone(), v.clone()) for k, v in _cache_tensors(model)]
+            self.assertFalse(model.training)
             compiled = model.copy_sharing_weights()
+            self.assertFalse(compiled.training)
+            self.assertFalse(model.model.training)
             compiled.forward = torch.compile(
                 compiled.forward, backend=counter, fullgraph=True
             )
@@ -1916,9 +1925,9 @@ class TestHuggingFaceTensorParallel(MultiProcessTestCase):
 
     def test_tp_broadcast_padded_decode_ids(self, device):
         device = self._init_process_group(device)
-        with self._checkpoint("Llama") as path:
-            torch.manual_seed(self.rank)
-            _, inputs = self._load(path, device, "decode", batch_size=3)
+        path = self._checkpoint("Llama")
+        torch.manual_seed(self.rank)
+        _, inputs = self._load(path, device, "decode", batch_size=3)
         tokens = inputs["decode_ids"]
         self.assertEqual(tokens.shape, (3, 3))
         self.assertEqual(tokens.stride(), (1, 4))
@@ -1941,8 +1950,8 @@ class TestHuggingFaceTensorParallel(MultiProcessTestCase):
         )
         runner.hf_llm = True
         runner.model_iter_fn = runner.forward_pass
-        with self._checkpoint("Llama") as path:
-            model, inputs = self._load(path, device, "prefill")
+        path = self._checkpoint("Llama")
+        model, inputs = self._load(path, device, "prefill")
         weight = model.model.model.layers[0].self_attn.q_proj.weight
         original_weight = weight.detach().clone()
 
