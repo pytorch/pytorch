@@ -1046,6 +1046,26 @@ class TestUnbackedSymints(InductorTestCase):
             torch.testing.assert_close(actual, expected)
 
     @dynamo_config.patch({"capture_scalar_outputs": True})
+    def test_slice_of_slice_with_unbacked_start(self, device):
+        # `rest[b - a:]` has start `b - a`, known to be >= 0 from the checks but
+        # not known to be <= rest's size, so slice resolves it to
+        # Min(b - a, rest's size). SliceView used to ask whether that Min is
+        # negative with a hard guard, which raised a data-dependent error.
+        def fn(x, n):
+            a, b, c = n.tolist()
+            torch._check(a >= 0)
+            torch._check(b >= a)
+            torch._check(c >= 0)
+            rest = x[a : a + c]
+            return rest[b - a :] * 2
+
+        x = torch.randn(64, 8, device=device)
+        compiled_fn = torch.compile(fn, fullgraph=True)
+        for counts in ([10, 20, 30], [0, 0, 64], [5, 60, 10], [3, 3, 0]):
+            n = torch.tensor(counts, device=device)
+            torch.testing.assert_close(compiled_fn(x, n), fn(x, n))
+
+    @dynamo_config.patch({"capture_scalar_outputs": True})
     def test_slice_scatter_dynamic_end_invalid_src_size(self, device):
         def fn(x, src, end):
             return torch.ops.aten.slice_scatter.default(x, src, 0, 0, end.item(), 1)
