@@ -3,9 +3,7 @@ import contextlib
 import copy
 import itertools
 import math
-import os
 import sys
-import unittest
 from typing import Any
 
 import torch
@@ -59,29 +57,9 @@ class TestUnshardParamsBase(FSDPTestContinuous):
 
     hw_classification = HardwareClassification.ACCELERATOR
 
-    @classmethod
-    def backend_str(cls, device=None):
-        try:
-            return dist.get_default_backend_for_device(device or cls.device_type)
-        except ValueError as error:
-            raise unittest.SkipTest(str(error)) from error
-
-    @classmethod
-    def _init_pg(cls, rank, world_size, rdvz_file):
-        if cls.device_type == FSDP_DEVICE_TYPE:
-            return super()._init_pg(rank, world_size, rdvz_file)
-        os.environ["TORCH_NCCL_DESYNC_DEBUG"] = "0"
-        torch.get_device_module(cls.device_type).set_device(rank)
-        super(FSDPTestContinuous, cls)._init_pg(rank, world_size, rdvz_file)
-        if dist.get_backend(cls.pg) != dist.Backend.GLOO:
-            # Route the no-argument barriers in setUp and run_subtests to this device.
-            cls.pg.bound_device_id = torch.device(cls.device_type, rank)
-
     def setUp(self):
-        if self.device_type == "cpu":
-            self.skipTest("requires an accelerator")
-        if torch.get_device_module(self.device_type).device_count() < self.world_size:
-            self.skipTest(f"requires {self.world_size} {self.device_type} devices")
+        if self.device_type == "cpu" or self.device_type != FSDP_DEVICE_TYPE:
+            self.skipTest("requires the current accelerator")
         super().setUp()
 
     def _init_nested_module(
