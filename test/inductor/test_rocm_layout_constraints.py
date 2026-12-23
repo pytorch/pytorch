@@ -12,7 +12,11 @@ from torch._inductor.codegen.rocm.ck_tile_universal_gemm_template import (
 from torch._inductor.codegen.rocm.ck_universal_gemm_template import CKGemmTemplate
 from torch._inductor.codegen.rocm.rocm_benchmark_request import ROCmBenchmarkRequest
 from torch._inductor.codegen.rocm.rocm_kernel import ROCmTemplateCaller
-from torch._inductor.select_algorithm import AlgorithmSelectorCache, NoValidChoicesError
+from torch._inductor.select_algorithm import (
+    AlgorithmSelectorCache,
+    ExternKernelCaller,
+    NoValidChoicesError,
+)
 from torch._inductor.sizevars import SizeVarAllocator
 from torch._inductor.virtualized import V
 from torch.testing._internal.common_utils import (
@@ -124,7 +128,8 @@ class TestROCmLayoutConstraints(TestCase):
 
     def test_layout_change_during_autotuning_rejects_choice(self):
         choice, x = self.make_choice()
-        fallback = Mock(spec=ir.ChoiceCaller)
+        # without an extern choice, inputs are frozen before autotuning
+        fallback = Mock(spec=ExternKernelCaller)
         fallback.is_layout_compatible.return_value = True
 
         def autotune(*args, **kwargs):
