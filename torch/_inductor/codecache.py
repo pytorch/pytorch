@@ -28,6 +28,8 @@ import warnings
 from bisect import bisect_right
 from collections.abc import Mapping, Set as AbstractSet
 from concurrent.futures import TimeoutError as FuturesTimeoutError, wait as futures_wait
+from contextlib import contextmanager
+from contextvars import ContextVar
 from copy import copy
 from ctypes import c_void_p, CDLL, cdll
 from datetime import timedelta
@@ -49,6 +51,7 @@ from typing import (
     Literal,
     NoReturn,
     NotRequired,
+    Protocol,
     Self,
     TYPE_CHECKING,
     TypeVar,
@@ -483,6 +486,39 @@ class LocalCache(CacheBase):
         self.update_local_cache(cache)
 
 
+class ProfilingCacheObserver(Protocol):
+    """Observe local benchmark cache activity in the current context."""
+
+    def catalog(
+        self,
+        key: tuple[str, str, str],
+        hashes: list[str],
+        timings: Mapping[str, float],
+    ) -> None: ...
+
+    def refresh(self, key: tuple[str, str, str], hashes: list[str]) -> None: ...
+
+    def padding_lookup(self, kind: str, key: str, value: object) -> None: ...
+
+    def padding_write(self, key: str) -> None: ...
+
+
+profiling_cache_observer: ContextVar[ProfilingCacheObserver | None] = ContextVar(
+    "profiling_cache_observer", default=None
+)
+
+
+@contextmanager
+def observe_profiling_cache(
+    observer: ProfilingCacheObserver,
+) -> Generator[None, None, None]:
+    token = profiling_cache_observer.set(observer)
+    try:
+        yield
+    finally:
+        profiling_cache_observer.reset(token)
+
+
 class PersistentCache(CacheBase):
     def lookup(
         self,
@@ -496,10 +532,10 @@ class PersistentCache(CacheBase):
         Check to see if we have benchmarked the given choice callers. For each
         choice caller:
 
-            1. Check local_cache[op][inputs][choice][precision], return benchmark if cached.
+            1. Check local_cache[op][inputs][precision][choice], return benchmark if cached.
             2. If benchmark is not None:
                 a. `max_autotune_gemm=True`: benchmark the choice, update
-                    local_cache[op][inputs][choice], and return the benchmark.
+                    local_cache[op][inputs][precision][choice], and return the benchmark.
                 b. `max_autotune_gemm=False`: don't benchmark the choice, return nothing.
         """
         precision = fp32_matmul_precision_key()
@@ -524,7 +560,15 @@ class PersistentCache(CacheBase):
             return hit
 
         local_cache = self.get_local_cache() if config.autotune_local_cache else {}
-        if (not check_cache(local_cache)) and (benchmark is not None):
+        hit = check_cache(local_cache)
+        observer = profiling_cache_observer.get()
+        if observer is not None and benchmark is not None and choices:
+            observer.catalog(
+                (op, cache_key, precision),
+                [choice.hash_key() for choice in choices],
+                local_cache.get(op, {}).get(cache_key, {}).get(precision, {}),
+            )
+        if not hit and benchmark is not None:
             # re-benchmark everything to try to get consistent numbers from the same machine
             timings = benchmark(choices)
             if not all(choice in timings for choice in choices):
@@ -538,6 +582,11 @@ class PersistentCache(CacheBase):
                 local_cache[op][cache_key][precision][choice.hash_key()] = timing
 
             self.update_local_cache(local_cache)
+            if observer is not None:
+                observer.refresh(
+                    (op, cache_key, precision),
+                    [choice.hash_key() for choice in timings],
+                )
 
         return timings
 
