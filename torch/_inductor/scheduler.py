@@ -7549,6 +7549,12 @@ class Scheduler:
                             WeakDep(alt_name, mutating_buf=buf.get_name(), is_fake=True)
                         )
                         continue
+                    # Ordering barriers also rename buffers. Only real writes
+                    # should mark the original graph input as mutated.
+                    real_name = self.mutation_real_name.get(alt_name, alt_name)
+                    if real_name in V.graph.graph_inputs:
+                        V.graph.mutated_inputs.add(real_name)
+
                     # this node must run after the prior writer
                     add_user(alt_name, node)
                     node.add_fake_dep(StarDep(alt_name, mode=node_mode))
@@ -7624,13 +7630,10 @@ class Scheduler:
                             )
                             add_user(buf_name, OutputNode(StarDep(buf_name)))
 
-        # make sure input mutation isn't dead-code-eliminated
+        # Keep the full rename chain live, including ordering barriers.
+        # In AOTI, module parameters and buffers are not lifted as graph inputs.
         for name in self.mutation_renames:
-            if name in V.graph.graph_inputs:
-                add_user(name, OutputNode(StarDep(name)))
-                V.graph.mutated_inputs.add(name)
-            elif name in V.graph.constants:
-                # In AOTI, module parameters and buffers are not lifted as graph inputs
+            if name in V.graph.graph_inputs or name in V.graph.constants:
                 add_user(name, OutputNode(StarDep(name)))
 
         inp_names = {

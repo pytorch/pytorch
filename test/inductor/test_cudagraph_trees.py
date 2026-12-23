@@ -4510,6 +4510,29 @@ if HAS_CUDA_AND_TRITON or HAS_XPU_AND_TRITON:
 
                 foo(m, inp)
 
+        @onlyCUDA
+        def test_wait_event_does_not_mutate_inputs(self, device):
+            side = torch.cuda.Stream()
+
+            def fn(x, w1, w2):
+                a = x @ w1
+                ready = torch.cuda.Event()
+                ready.record()
+                with torch.cuda.stream(side):
+                    side.wait_event(ready)
+                    b = x @ w2
+                    done = torch.cuda.Event()
+                    done.record()
+                torch.cuda.current_stream().wait_event(done)
+                return a, b
+
+            compiled = torch.compile(fn, mode="reduce-overhead", fullgraph=True)
+            x, w1, w2 = (torch.randn(32, 32, device=device) for _ in range(3))
+            self.run_twc(compiled, x, w1, w2)
+            x = x + 1
+            actual = self.replay_next_generation(compiled, x, w1, w2)
+            self.assertEqual(actual, fn(x, w1, w2))
+
         def test_single_stream_use(self, device):
             @torch.compile()
             def foo(x):
