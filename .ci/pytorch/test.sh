@@ -742,7 +742,8 @@ test_python_smoke_b200() {
 }
 
 test_distributed_rdma() {
-  # Single-node, multi-NIC RDMA tests for torch.distributed._transport (NIXL, Mooncake).
+  # Single-node, multi-NIC RDMA tests for torch.distributed._ibverbs and
+  # torch.distributed._transport (NIXL, Mooncake).
   # Wheels are per CUDA major; follow the built torch so a CUDA bump fails loudly.
   local cuda_major gpu_count
   cuda_major=$(cd test && python -c "import torch; print(torch.version.cuda.split('.')[0])")
@@ -774,7 +775,7 @@ test_distributed_rdma() {
   TORCH_TEST_RDMA_DEVICES=$(IFS=,; echo "${rdma_devices[*]}")
   export TORCH_TEST_RDMA_DEVICES
 
-  # CUDA jobs exclude GENERIC test classes, which include the Mooncake tests.
+  # CUDA jobs exclude GENERIC test classes, which include the Mooncake and ibverbs tests.
   local run_test=(env PYTORCH_TEST_EXCLUDE_HW_CLASSIFICATION= python test/run_test.py)
 
   # Default UCX picks shared memory/cuda_ipc for same-host peers; UCX_TLS=rc forces RDMA.
@@ -788,6 +789,19 @@ test_distributed_rdma() {
   # MC_FORCE_HCA=1 fails instead of silently falling back to NVLink without an HCA.
   time env RUN_MOONCAKE_INTEGRATION=1 MC_FORCE_HCA=1 "${run_test[@]}" \
     --include distributed/test_transport_mooncake --verbose --upload-artifacts-while-running
+
+  # Fail loudly if runtime ibverbs/mlx5 deps are missing instead of skipping tests.
+  (cd test && python -c "
+from torch.cuda._utils import _HAS_CUDA_BINDINGS
+from torch.distributed import _ibverbs as ibverbs
+from torch.distributed._ibverbs import mlx5
+assert _HAS_CUDA_BINDINGS, 'cuda.bindings is not available'
+assert ibverbs.is_available(), ibverbs.unavailable_reason()
+assert ibverbs.has_dmabuf(), 'libibverbs lacks ibv_reg_dmabuf_mr'
+assert mlx5.is_available(), mlx5.unavailable_reason()
+")
+  time "${run_test[@]}" \
+    --include distributed/ibverbs/test_ibverbs --verbose --upload-artifacts-while-running
 
   assert_git_not_dirty
 }
@@ -2639,17 +2653,15 @@ test_vec_all_types() {
   cpu_capability=$(cd test && env -u ATEN_CPU_CAPABILITY python -c "import torch; print(torch.backends.cpu.get_cpu_capability().replace(' ', ''))")
   pushd build/bin
   vec_all_tests=$(find . -maxdepth 1 -executable -name 'vec_test_all_types_*')
-  # Unlike most tests, deliberately run every binary and report their failures
-  # at the end, so that one CI run shows the failures of all capabilities (few
-  # contributors can run them all locally), and fail if none ran, so that these
-  # tests can't silently stop running.
+  # Run every compatible binary and report failures together. Require at least
+  # one header-only binary so the qint tests alone cannot satisfy this check.
   ran=0
   failed=""
   for vec_all_exec in $vec_all_tests
   do
     # Only run the capabilities that dispatch can pick on this CPU: the others
     # would hit illegal instructions, or for SVE, assume another vector length.
-    capability=${vec_all_exec#./vec_test_all_types_}
+    capability=${vec_all_exec##*_}
     if [[ "$capability" != DEFAULT && "$capability" != "$cpu_capability" &&
           ! ( "$capability" == AVX2 && "$cpu_capability" == AVX512 ) ]]; then
       echo "Skipping $vec_all_exec: PyTorch uses $cpu_capability"
@@ -2661,11 +2673,13 @@ test_vec_all_types() {
     if ! LD_LIBRARY_PATH="${TORCH_LIB_DIR}:${LD_LIBRARY_PATH:-}" $vec_all_exec --gtest_output=xml:../../test/test-reports/vec_test_all_types_"$capability"/"$vec_all_exec".xml; then
       failed="$failed $vec_all_exec"
     fi
-    ran=$((ran + 1))
+    if [[ "$vec_all_exec" == "./vec_test_all_types_$capability" ]]; then
+      ran=$((ran + 1))
+    fi
   done
   popd
   if [[ "$ran" == 0 ]]; then
-    echo "No vec_test_all_types binary ran"
+    echo "No header-only vec_test_all_types binary ran"
     return 1
   fi
   if [[ -n "$failed" ]]; then
