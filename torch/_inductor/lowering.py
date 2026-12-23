@@ -2152,7 +2152,7 @@ def pointwise_cat(inputs, dim=0):
         # Trace every input on inputs[0]'s size, as inner_fn reads them, so sizes
         # spelled differently (s // 2 and (s + 1) // 2) still give equal reads.
         ranges = inputs[0].get_size()
-        with patch.object(ir.FlexibleLayout, "allow_indexing", True):
+        with ir.allow_accessing_flexible_strides():
             first_reads = extract_read_writes(inputs_loaders[0], ranges).reads
 
             # Only direct loads: a StarDep has no index, and a gather's index is
