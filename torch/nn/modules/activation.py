@@ -1771,11 +1771,16 @@ class Softmin(Module):
 def _validate_softmax_dim(dim: int | None) -> int | None:
     if dim is None:
         return None
-    if isinstance(dim, bool) or (
-        isinstance(dim, Tensor) and (dim.dtype == torch.bool or dim.ndim != 0)
+    if (
+        isinstance(dim, bool)
+        or (isinstance(dim, Tensor) and (dim.dtype == torch.bool or dim.ndim != 0))
+        or (type(dim).__name__ in ("bool", "bool_") and type(dim).__module__ == "numpy")
     ):
         raise TypeError(f"dim must be an int or None, got {type(dim)}")
-    return operator.index(dim)
+    try:
+        return operator.index(dim)
+    except TypeError as exc:
+        raise TypeError(f"dim must be an int or None, got {type(dim)}") from exc
 
 
 class Softmax(Module):
