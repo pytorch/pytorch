@@ -1,5 +1,7 @@
 # Owner(s): ["module: fx"]
 
+from unittest.mock import patch
+
 import torch
 from torch._functorch.aot_autograd import aot_export_module
 from torch.export import default_decompositions
@@ -59,17 +61,19 @@ class TestFXNodeSource(TestCase):
         )
 
     def test_graph_uid_is_not_reused(self):
-        # Each graph is freed before the next is created, so id() can repeat.
-        uids = set()
-        for _ in range(100):
-            graph = torch.fx.Graph()
-            x, y = graph.placeholder("x"), graph.placeholder("y")
-            self.assertEqual(NodeSource(x).graph_uid, NodeSource(y).graph_uid)
-            uids.add(NodeSource(x).graph_uid)
-        self.assertEqual(len(uids), 100)
+        x = torch.fx.Graph().placeholder("x")
+        y = torch.fx.Graph().placeholder("y")
+        # Give both graphs the same id(), as when one is allocated at the address
+        # of another that was freed.
+        with patch.object(torch.fx.traceback, "id", lambda graph: 0, create=True):
+            source_x, source_y = NodeSource(x), NodeSource(y)
+        self.assertEqual(source_x.graph_id, source_y.graph_id)
+        self.assertNotEqual(source_x.graph_uid, source_y.graph_uid)
+        same_graph = NodeSource(x.graph.placeholder("z"))
+        self.assertEqual(source_x.graph_uid, same_graph.graph_uid)
 
         # Records serialized before graph_uid existed match no graph.
-        old_format = NodeSource(x).to_dict().copy()
+        old_format = source_x.to_dict().copy()
         del old_format["graph_uid"]
         self.assertEqual(NodeSource._from_dict(old_format).graph_uid, -1)
 
@@ -126,7 +130,7 @@ class TestFXNodeSource(TestCase):
                 "pass_name": "test_pass",
                 "action": CREATE_STR,
                 "graph_id": graph_id,
-                "graph_uid": node_source.graph_uid,
+                "graph_uid": torch.fx.traceback._graph_uid(node.graph),
                 "from_node": [dummy_source_dict],
             },
         )

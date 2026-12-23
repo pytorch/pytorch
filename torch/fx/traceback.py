@@ -90,16 +90,20 @@ class NodeSourceAction(Enum):
 
 # id(graph) is reused once a graph is freed, so a NodeSource that outlives its
 # graph can be mistaken for one from a later graph at the same address.
-# graph_uid is never reused. It starts at a random value because NodeSources are
-# serialized with exported programs and read back in other processes.
+# graph_uid is never reused within a process. It starts at a random value because
+# NodeSources are serialized with exported programs and read back elsewhere: that
+# keeps separately started processes apart, though not a fork from its parent.
 _graph_uids: WeakKeyDictionary[Graph, int] = WeakKeyDictionary()
 _next_graph_uid = itertools.count(secrets.randbits(48))
+_graph_uid_lock = threading.Lock()
 
 
 def _graph_uid(graph: Graph) -> int:
     uid = _graph_uids.get(graph)
     if uid is None:
-        uid = _graph_uids.setdefault(graph, next(_next_graph_uid))
+        # next() on a shared itertools.count is not guaranteed atomic without the GIL.
+        with _graph_uid_lock:
+            uid = _graph_uids.setdefault(graph, next(_next_graph_uid))
     return uid
 
 

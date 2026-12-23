@@ -1780,7 +1780,7 @@ class _InProcessFxCompile(FxCompile):
                     )
                     torch._inductor.debug._inductor_post_to_pre_grad_nodes = (
                         create_mapping_pre_post_grad_nodes(
-                            torch._inductor.debug._pre_grad_graph_id,
+                            torch._inductor.debug._pre_grad_graph_uid,
                             provenance_tracking_json,
                         )
                     )
@@ -3238,7 +3238,8 @@ def run_pre_grad_passes(
         payload_fn=lambda: model_.print_readable(
             print_output=False, include_stride=True, include_device=True
         )
-        + f"\n\n # graph id: {id(model_.graph)}",
+        + f"\n\n # graph id: {id(model_.graph)}"
+        + f"\n # graph uid: {torch.fx.traceback._graph_uid(model_.graph)}",
     )
     pre_grad_graphs_log.debug(
         "%s",
@@ -3251,7 +3252,7 @@ def run_pre_grad_passes(
         ),
     )
     graph_uid = torch.fx.traceback._graph_uid(model_.graph)
-    torch._inductor.debug._pre_grad_graph_id = graph_uid
+    torch._inductor.debug._pre_grad_graph_uid = graph_uid
 
     if config.effective_provenance_tracking_level() == 1:
         for node in model_.graph.nodes:
@@ -3270,7 +3271,8 @@ def run_pre_grad_passes(
         payload_fn=lambda: model_.print_readable(
             print_output=False, include_stride=True, include_device=True
         )
-        + f"\n\n # graph id: {id(model_.graph)}",
+        + f"\n\n # graph id: {id(model_.graph)}"
+        + f"\n # graph uid: {torch.fx.traceback._graph_uid(model_.graph)}",
     )
     return model_
 
