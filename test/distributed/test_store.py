@@ -676,6 +676,18 @@ class TCPStoreTest(TestCase, StoreTestBase):
         with self.assertRaisesRegex(DistStoreError, "barrier timeout"):
             store.barrier("test_barrier_fail", 2, timedelta(milliseconds=1))
 
+    def test_barrier_does_not_use_user_keys(self):
+        store = self._create_store()
+        # A numeric user value must not count as barrier arrivals.
+        store.set("barrier_user_key", "100")
+        with self.assertRaisesRegex(DistStoreError, "barrier timeout"):
+            store.barrier("barrier_user_key", 2, timedelta(milliseconds=100))
+        self.assertEqual(store.get("barrier_user_key"), b"100")
+        # A non-numeric user value must not break the store connection.
+        store.set("barrier_text_key", "abc")
+        store.barrier("barrier_text_key", 1)
+        self.assertEqual(store.get("barrier_text_key"), b"abc")
+
     def test_barrier_multi_worker(self):
         server_store = self._create_store()
         world_size = 4

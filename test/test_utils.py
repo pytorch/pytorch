@@ -47,6 +47,7 @@ from torch.utils._traceback import (
     CapturedTraceback,
     format_traceback_short,
     report_compile_source_on_error,
+    shorten_filename,
 )
 from torch.utils.checkpoint import (
     _infer_device_type,
@@ -670,8 +671,10 @@ test_dir = os.path.abspath(os.path.dirname(str(__file__)))
 
 from torch.utils.collect_env import (
     _decode_output,
+    get_intel_gpu_driver_version,
     get_intel_gpu_onboard,
     get_pretty_env_info,
+    get_windows_version,
     run,
 )
 
@@ -694,6 +697,19 @@ class TestCollectEnv(TestCase):
 
     def test_decode_output_replaces_undecodable_bytes(self):
         self.assertEqual(_decode_output(b"\x81\xff name", "cp936"), "�� name")
+
+    def test_get_windows_version_when_powershell_fails(self):
+        run_lambda = mock.Mock(return_value=(1, "", "PowerShell failed"))
+        self.assertIsNone(get_windows_version(run_lambda))
+
+    def test_get_windows_version_when_powershell_output_is_empty(self):
+        run_lambda = mock.Mock(return_value=(0, "", ""))
+        self.assertIsNone(get_windows_version(run_lambda))
+
+    def test_get_intel_gpu_driver_version_when_powershell_fails(self):
+        run_lambda = mock.Mock(return_value=(1, "", "PowerShell failed"))
+        with mock.patch("torch.utils.collect_env.get_platform", return_value="win32"):
+            self.assertEqual(get_intel_gpu_driver_version(run_lambda), "")
 
     # Issue 203948: powershell.exe can write UTF-8 while the OEM code page is a
     # multi-byte one, which used to raise UnicodeDecodeError.
@@ -1510,6 +1526,16 @@ def f(x):
                 out["f"](1)
         except RuntimeError as e:
             self.assertIn("HEYA", "".join(traceback.format_tb(e.__traceback__)))
+
+    def test_shorten_filename(self):
+        root = os.path.dirname(torch.__file__)
+        for _ in range(2):  # the second time is served from the cache
+            for name in ("nn/functional.py", "_dynamo/guards.py"):
+                self.assertEqual(shorten_filename(os.path.join(root, name)), name)
+            self.assertEqual(shorten_filename("/a/b/c.py", base="/a/b"), "c.py")
+            self.assertEqual(shorten_filename("/a/b/c.py", base="/a"), "b/c.py")
+            # Relative and absolute paths have no common path.
+            self.assertEqual(shorten_filename("<string>"), "<string>")
 
     def test_format_traceback_short(self):
         try:
