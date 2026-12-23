@@ -9,6 +9,7 @@ import enum
 import logging
 import traceback
 import types
+from collections.abc import Iterator
 from dataclasses import dataclass
 from typing import Any, cast, NamedTuple, TYPE_CHECKING, TypeGuard
 
@@ -23,7 +24,7 @@ from torch._dynamo._guard_check_specs import (
 )
 from torch._dynamo.exc import unimplemented
 from torch._dynamo.guards import GUARD_VALUE_DISPATCH
-from torch._dynamo.source import SyntheticLocalSource
+from torch._dynamo.source import AttrSource, SyntheticLocalSource
 from torch._dynamo.utils import _make_inlined, constants_identical, unpack_iterable
 from torch._dynamo.variables.base import VariableTracker
 from torch._dynamo.variables.constant import ConstantVariable
@@ -436,8 +437,10 @@ def has_mutated_vars(
     """Check if any source accessed by the subgraph has been mutated.
 
     SideEffects.mutated_sources records the exact AttrSource for every
-    store_attr call. A simple set intersection with traced_sources tells
-    us whether any source the subgraph read was later written to.
+    store_attr/store_cell write, GlobalSource for store_global writes, and
+    var.source for in-place value mutations (list/dict/set/etc). A simple
+    set intersection with traced_sources tells us whether any source the
+    subgraph read was mutated before or between calls.
     """
     overlap = tx.output.side_effects.mutated_sources & traced_sources
     if overlap:
@@ -447,6 +450,44 @@ def has_mutated_vars(
         )
         return True
     return False
+
+
+def _iter_aliased_sources(
+    tx: "InstructionTranslatorBase",
+    remapped_sources: list[Source],
+    resolve_globals: dict[str, Any],
+    resolve_locals: dict[str, Any],
+    resolve_cache: dict[Source, Any],
+) -> Iterator[tuple[Source, Source]]:
+    """Yield ``(src, canonical_src)`` pairs where ``src`` aliases a tracked object.
+
+    When two distinct source paths (e.g. ``layers[0].cfg`` and ``layers[1].cfg``)
+    point to the same Python object, SideEffects tracks it under whichever source
+    was seen first and records mutations under that canonical source.
+    """
+    id_to_variable = tx.output.side_effects.id_to_variable
+    if not id_to_variable:
+        return
+    for src in remapped_sources:
+        if isinstance(src, AttrSource):
+            try:
+                base_val = src.base.get_value(
+                    resolve_globals, resolve_locals, resolve_cache
+                )
+            except Exception:
+                continue
+            tracked_base = id_to_variable.get(id(base_val))
+            if tracked_base is not None and tracked_base.source is not None:
+                canonical = AttrSource(tracked_base.source, src.member)
+                if canonical != src:
+                    yield src, canonical
+        try:
+            val = src.get_value(resolve_globals, resolve_locals, resolve_cache)
+        except Exception:
+            continue
+        tracked = id_to_variable.get(id(val))
+        if tracked is not None and tracked.source is not None and tracked.source != src:
+            yield src, tracked.source
 
 
 def is_reuse_eligible(
@@ -462,10 +503,13 @@ def is_reuse_eligible(
     It is possible that a subgraph is morally reusable but does not fall
     into the limited support that Dynamo has today. Current limitations:
       - The subgraph must not have side effects.
-      - No sourceful variable accessed by the subgraph may have been
-        mutated, because guards are snapshotted on source values at trace
-        time — if the underlying object changed since then, the cached
-        guards would silently evaluate against stale values.
+      - The subgraph must not read an outer-scope sourceless mutable capture
+        (such as a local closure cell/container created outside the subgraph),
+        which has no Source to intersect against ``mutated_sources``.
+      - No sourceful variable accessed by (or passed as an argument to) the
+        subgraph may have been mutated, because guards are snapshotted on
+        source values at trace time — if the underlying object changed since
+        then, the cached guards would silently evaluate against stale values.
       - Output must be a single tensor, or a tuple/list of plain tensors.
       - All flattened inputs must be one of: tensor, symnode, constant
         (including enum members), or a sourceful user-defined object
@@ -488,8 +532,19 @@ def is_reuse_eligible(
             )
             return False
 
-        if traced_sources and has_mutated_vars(tx, traced_sources):
+        if tracing_info.has_sourceless_mutable_read:
+            hc_log.debug(
+                "subgraph_reuse: not eligible -- subgraph reads a sourceless mutable capture",
+            )
             return False
+
+        if tx.output.side_effects.mutated_sources:
+            all_sources: OrderedSet[Source] = (
+                OrderedSet(traced_sources) if traced_sources else OrderedSet()
+            )
+            all_sources.update(s for s in fingerprint.arg_sources if s is not None)
+            if all_sources and has_mutated_vars(tx, all_sources):
+                return False
 
     if isinstance(body_r, TensorVariable):
         pass
@@ -587,7 +642,7 @@ def build_reuse_condition(
 
     # Collect all guards for sources accessed during the subgraph trace
     # and for the flattened arg sources.
-    all_sources = set(traced_sources)
+    all_sources = OrderedSet(traced_sources)
     all_sources.update(s for s in fingerprint.arg_sources if s is not None)
     all_relevant_guards: set[Guard] = set()
     for source in all_sources:
@@ -629,7 +684,7 @@ def build_reuse_condition(
         input_checks=input_checks,
         guards=guard_tuples,
         treespec=fingerprint.treespec,
-        traced_sources=traced_sources,
+        traced_sources=all_sources,
     )
 
 
@@ -798,25 +853,51 @@ def is_reusable(
 
     # Check for mutations on remapped traced_sources.
     if source_replacement:
-        remapped = OrderedSet(s.clone(replacement_fn) for s in condition.traced_sources)
+        remapped: OrderedSet[Source] = OrderedSet()
+        changed_remapped: list[Source] = []
+        for s in condition.traced_sources:
+            new_s = s.clone(replacement_fn)
+            remapped.add(new_s)
+            if new_s != s:
+                changed_remapped.append(new_s)
     else:
         remapped = condition.traced_sources
+        changed_remapped = []
     if has_mutated_vars(tx, remapped):
         return False
 
     # If no sources changed, all guards were already checked during the
     # original trace and will trivially pass again.
     if not source_replacement:
+        if tx.output.current_tracer.parent is not None:
+            tx.output.current_tracer.traced_sources.update(remapped)
         return True
 
     # Shared resolution context so source.get_value memoizes intermediate
-    # results (e.g. common base sources) across all guards in this check.
+    # results (e.g. common base sources) across alias checks and guards.
     resolve_globals: dict[str, Any] = {
         "G": tx.output.root_tx.f_globals,
         "L": tx.output.root_tx.f_locals,
     }
     resolve_locals: dict[str, Any] = {}
     resolve_cache: dict[Source, Any] = {}
+
+    aliased_sources: list[tuple[Source, Source]] | None = None
+    if tx.output.side_effects.mutated_sources:
+        aliased_sources = list(
+            _iter_aliased_sources(
+                tx, changed_remapped, resolve_globals, resolve_locals, resolve_cache
+            )
+        )
+        mutated_sources = tx.output.side_effects.mutated_sources
+        for src, canonical in aliased_sources:
+            if canonical in mutated_sources:
+                hc_log.debug(
+                    "subgraph_reuse: aliased mutated source detected -- %s -> %s",
+                    src,
+                    canonical,
+                )
+                return False
 
     for source, handler, expected, guard in condition.guards:
         new_source = source.clone(replacement_fn)
@@ -863,6 +944,17 @@ def is_reusable(
             )
             return False
 
+    if tx.output.current_tracer.parent is not None:
+        traced = tx.output.current_tracer.traced_sources
+        traced.update(remapped)
+        if aliased_sources is None:
+            aliased_sources = list(
+                _iter_aliased_sources(
+                    tx, changed_remapped, resolve_globals, resolve_locals, resolve_cache
+                )
+            )
+        for _, canonical in aliased_sources:
+            traced.add(canonical)
     return True
 
 

@@ -10,6 +10,7 @@ from typing import Any, TYPE_CHECKING
 from torch._guards import ReconstructionStatus
 
 from .. import config
+from ..current_scope_id import current_scope_id
 from ..utils import is_function_or_wrapper
 from .base import SourceLocation, VariableTracker, VariableTrackerMeta
 
@@ -170,6 +171,16 @@ class LazyVariableTracker(VariableTracker, metaclass=VariableTrackerMeta):
             cache = tx.output.variable_tracker_cache
             cached = cache.get(source)
             if cached is not None:
+                if tx.output.current_tracer.parent is not None and not isinstance(
+                    cached, LazyVariableTracker
+                ):
+                    # Concrete cache hits bypass both VariableBuilder and
+                    # LazyVariableTracker.realize(); record sources so
+                    # invoke_subgraph reuse still sees mutations/guards.
+                    traced_sources = tx.output.current_tracer.traced_sources
+                    traced_sources.add(source)
+                    if cached.source is not None:
+                        traced_sources.add(cached.source)
                 return cached
             vt = LazyVariableTracker(LazyCache(value, source), source=source)
             cache[source] = vt
@@ -191,6 +202,22 @@ class LazyVariableTracker(VariableTracker, metaclass=VariableTrackerMeta):
             self._cache.realize()
             if self._cache.vt is None:
                 raise AssertionError("LazyCache.realize() did not set vt")
+        elif current_scope_id() > 1 and (
+            self.source is not None or self._cache.vt.source is not None
+        ):
+            # Already realized in an earlier/outer tracer, so VariableBuilder
+            # will not run again. Record the source(s) on the active subtracer
+            # so invoke_subgraph reuse still sees guards and mutations on this
+            # variable (e.g. a nested dict/list mutated before or between calls).
+            from ..symbolic_convert import InstructionTranslator
+
+            tx = InstructionTranslator.try_current_tx()
+            if tx is not None and tx.output.current_tracer.parent is not None:
+                traced_sources = tx.output.current_tracer.traced_sources
+                if self.source is not None:
+                    traced_sources.add(self.source)
+                if self._cache.vt.source is not None:
+                    traced_sources.add(self._cache.vt.source)
         return self._cache.vt
 
     def can_reconstruct(

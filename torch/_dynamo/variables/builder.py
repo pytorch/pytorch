@@ -960,6 +960,8 @@ class VariableBuilder:
     def __call__(self, value: object) -> VariableTracker:
         self.tx.output.current_tracer.traced_sources.add(self.source)
         if (result := self._reuse_tracked_variable(value)) is not None:
+            if result.source is not None:
+                self.tx.output.current_tracer.traced_sources.add(result.source)
             return result
 
         cached_vt = self.tx.output.variable_tracker_cache.get(self.source)
@@ -970,6 +972,8 @@ class VariableBuilder:
             if self.allow_lazy_constant or not isinstance(
                 cached_vt, LazyVariableTracker
             ):
+                if (cached_source := cached_vt.unwrap().source) is not None:
+                    self.tx.output.current_tracer.traced_sources.add(cached_source)
                 return cached_vt
 
         vt = self._wrap(value)

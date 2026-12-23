@@ -5637,6 +5637,611 @@ class GraphModule(torch.nn.Module):
         # second call should reuse the first trace.
         self.assertEqual(count(), 1)
 
+    def _assert_reuse_count(
+        self, fn, args, expected_count, *, reset_fn=None, backend="aot_eager"
+    ):
+        torch._dynamo.reset()
+        if reset_fn is not None:
+            reset_fn()
+        ref = fn(*args)
+        if reset_fn is not None:
+            reset_fn()
+        with self._count_speculate_calls() as count:
+            res = torch.compile(fn, backend=backend, fullgraph=True)(*args)
+        self.assertEqual(res, ref)
+        self.assertEqual(count(), expected_count)
+
+    def test_subgraph_reuse_mutated_captured_dict_and_list(self):
+        """Captured dict/list entries mutated before or between calls must retrace."""
+        cfg = {"mult": 1.0, "other": 5.0}
+        arr = [1.0, 5.0]
+
+        @nested_compile_region
+        def block_dict(x):
+            return x * cfg["mult"]
+
+        @nested_compile_region
+        def block_list(x):
+            return x * arr[0]
+
+        def fn_dict(x):
+            cfg["mult"] = 2.0
+            a = block_dict(x)
+            cfg["mult"] = 100.0
+            b = block_dict(x)
+            return a, b
+
+        def fn_list(x):
+            arr[0] = 2.0
+            a = block_list(x)
+            arr[0] = 100.0
+            b = block_list(x)
+            return a, b
+
+        def fn_dict_after_first(x):
+            _ = cfg["other"]
+            a = block_dict(x)
+            cfg["mult"] = 100.0
+            b = block_dict(x)
+            return a, b
+
+        def fn_list_after_first(x):
+            _ = arr[1]
+            a = block_list(x)
+            arr[0] = 100.0
+            b = block_list(x)
+            return a, b
+
+        x = torch.ones(4)
+        reset_d = lambda: cfg.__setitem__("mult", 1.0)
+        reset_l = lambda: arr.__setitem__(0, 1.0)
+        for backend in ("eager", "aot_eager", "inductor"):
+            with self.subTest(backend=backend):
+                self._assert_reuse_count(
+                    fn_dict, (x,), 2, reset_fn=reset_d, backend=backend
+                )
+                self._assert_reuse_count(
+                    fn_list, (x,), 2, reset_fn=reset_l, backend=backend
+                )
+        self._assert_reuse_count(fn_dict_after_first, (x,), 2, reset_fn=reset_d)
+        self._assert_reuse_count(fn_list_after_first, (x,), 2, reset_fn=reset_l)
+
+    def test_subgraph_reuse_mutated_global_and_module_containers(self):
+        """Module globals and nn.Module dict/list attrs must retrace on mutation."""
+        global _reuse_test_global
+
+        @nested_compile_region
+        def block_global_dict(x):
+            return x * _reuse_test_global["mult"]
+
+        @nested_compile_region
+        def block_global_list(x):
+            return x * _reuse_test_global[0]
+
+        def fn_global_dict_a(x):
+            _reuse_test_global["mult"] = 2.0
+            a = block_global_dict(x)
+            _reuse_test_global["mult"] = 100.0
+            b = block_global_dict(x)
+            return a, b
+
+        def fn_global_dict_b(x):
+            _ = _reuse_test_global["other"]
+            a = block_global_dict(x)
+            _reuse_test_global["mult"] = 100.0
+            b = block_global_dict(x)
+            return a, b
+
+        def fn_global_list_a(x):
+            _reuse_test_global[0] = 2.0
+            a = block_global_list(x)
+            _reuse_test_global[0] = 100.0
+            b = block_global_list(x)
+            return a, b
+
+        def fn_global_list_b(x):
+            _ = _reuse_test_global[1]
+            a = block_global_list(x)
+            _reuse_test_global[0] = 100.0
+            b = block_global_list(x)
+            return a, b
+
+        class Mod(torch.nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.cfg = {"mult": 1.0, "other": 5.0}
+                self.arr = [1.0, 5.0]
+
+            @nested_compile_region
+            def block_dict(self, x):
+                return x * self.cfg["mult"]
+
+            @nested_compile_region
+            def block_list(self, x):
+                return x * self.arr[0]
+
+            def run_dict_a(self, x):
+                self.cfg["mult"] = 2.0
+                a = self.block_dict(x)
+                self.cfg["mult"] = 100.0
+                b = self.block_dict(x)
+                return a, b
+
+            def run_dict_b(self, x):
+                _ = self.cfg["other"]
+                a = self.block_dict(x)
+                self.cfg["mult"] = 100.0
+                b = self.block_dict(x)
+                return a, b
+
+            def run_list_a(self, x):
+                self.arr[0] = 2.0
+                a = self.block_list(x)
+                self.arr[0] = 100.0
+                b = self.block_list(x)
+                return a, b
+
+            def run_list_b(self, x):
+                _ = self.arr[1]
+                a = self.block_list(x)
+                self.arr[0] = 100.0
+                b = self.block_list(x)
+                return a, b
+
+        x = torch.ones(4)
+        try:
+            _reuse_test_global = {"mult": 1.0, "other": 5.0}
+            reset_gd = lambda: _reuse_test_global.__setitem__("mult", 1.0)
+            self._assert_reuse_count(fn_global_dict_a, (x,), 2, reset_fn=reset_gd)
+            self._assert_reuse_count(fn_global_dict_b, (x,), 2, reset_fn=reset_gd)
+
+            _reuse_test_global = [1.0, 5.0]
+            reset_gl = lambda: _reuse_test_global.__setitem__(0, 1.0)
+            self._assert_reuse_count(fn_global_list_a, (x,), 2, reset_fn=reset_gl)
+            self._assert_reuse_count(fn_global_list_b, (x,), 2, reset_fn=reset_gl)
+        finally:
+            _reuse_test_global = None
+
+        mod = Mod()
+        reset_md = lambda: mod.cfg.__setitem__("mult", 1.0)
+        reset_ml = lambda: mod.arr.__setitem__(0, 1.0)
+        self._assert_reuse_count(mod.run_dict_a, (x,), 2, reset_fn=reset_md)
+        self._assert_reuse_count(mod.run_dict_b, (x,), 2, reset_fn=reset_md)
+        self._assert_reuse_count(mod.run_list_a, (x,), 2, reset_fn=reset_ml)
+        self._assert_reuse_count(mod.run_list_b, (x,), 2, reset_fn=reset_ml)
+
+    def test_subgraph_reuse_mutated_nested_and_aliased_containers(self):
+        """Nested containers, dict.get, list ops, aliases, and dict subclasses."""
+        cfg = {"inner": {"mult": 1.0}}
+        arr = [[1.0]]
+        tup = ({"mult": 1.0},)
+        get_cfg = {}
+        stack = [1.0]
+
+        @nested_compile_region
+        def block_nested_dict(x):
+            return x * cfg["inner"]["mult"]
+
+        @nested_compile_region
+        def block_nested_list(x):
+            return x * arr[0][0]
+
+        @nested_compile_region
+        def block_tuple_dict(x):
+            return x * tup[0]["mult"]
+
+        @nested_compile_region
+        def block_get(x):
+            return x * get_cfg.get("mult", 1.0)
+
+        @nested_compile_region
+        def block_stack(x):
+            return x * stack[-1]
+
+        def make_aliased_pair():
+            shared = {"mult": 1.0}
+
+            @nested_compile_region
+            def block_shared(x):
+                return x * shared["mult"]
+
+            def mutate_shared(v):
+                shared["mult"] = v
+
+            return shared, block_shared, mutate_shared
+
+        shared, block_shared, mutate_shared = make_aliased_pair()
+
+        class MyDict(dict):
+            pass
+
+        @nested_compile_region
+        def block_mydict(x, d):
+            return x * d["mult"]
+
+        def fn_mutate_inner(x):
+            cfg["inner"]["mult"] = 2.0
+            a = block_nested_dict(x)
+            cfg["inner"]["mult"] = 100.0
+            return a, block_nested_dict(x)
+
+        def fn_replace_inner(x):
+            a = block_nested_dict(x)
+            cfg["inner"] = {"mult": 100.0}
+            return a, block_nested_dict(x)
+
+        def fn_nested_list(x):
+            arr[0][0] = 2.0
+            a = block_nested_list(x)
+            arr[0][0] = 100.0
+            return a, block_nested_list(x)
+
+        def fn_tuple_dict(x):
+            tup[0]["mult"] = 2.0
+            a = block_tuple_dict(x)
+            tup[0]["mult"] = 100.0
+            return a, block_tuple_dict(x)
+
+        def fn_get(x):
+            a = block_get(x)
+            get_cfg["mult"] = 100.0
+            return a, block_get(x)
+
+        def fn_append_pop(x):
+            a = block_stack(x)
+            stack.append(100.0)
+            b = block_stack(x)
+            stack.pop()
+            return a, b, block_stack(x)
+
+        def fn_closure_helper(x):
+            mutate_shared(2.0)
+            a = block_shared(x)
+            mutate_shared(100.0)
+            return a, block_shared(x)
+
+        def fn_arg_alias(x, alias):
+            alias["mult"] = 2.0
+            a = block_shared(x)
+            alias["mult"] = 100.0
+            return a, block_shared(x)
+
+        def fn_mydict_a(x, d):
+            d["mult"] = 2.0
+            a = block_mydict(x, d)
+            d["mult"] = 100.0
+            return a, block_mydict(x, d)
+
+        def fn_mydict_b(x, d):
+            a = block_mydict(x, d)
+            d["mult"] = 100.0
+            return a, block_mydict(x, d)
+
+        x = torch.ones(4)
+        md = MyDict(mult=1.0)
+        for fn, args, expected, reset_fn in (
+            (fn_mutate_inner, (x,), 2, lambda: cfg.__setitem__("inner", {"mult": 1.0})),
+            (
+                fn_replace_inner,
+                (x,),
+                2,
+                lambda: cfg.__setitem__("inner", {"mult": 1.0}),
+            ),
+            (fn_nested_list, (x,), 2, lambda: arr.__setitem__(0, [1.0])),
+            (fn_tuple_dict, (x,), 2, lambda: tup[0].__setitem__("mult", 1.0)),
+            (fn_get, (x,), 2, get_cfg.clear),
+            (fn_append_pop, (x,), 3, lambda: stack.__setitem__(slice(None), [1.0])),
+            (fn_closure_helper, (x,), 2, lambda: shared.__setitem__("mult", 1.0)),
+            (fn_arg_alias, (x, shared), 2, lambda: shared.__setitem__("mult", 1.0)),
+            (fn_mydict_a, (x, md), 2, lambda: md.__setitem__("mult", 1.0)),
+            (fn_mydict_b, (x, md), 2, lambda: md.__setitem__("mult", 1.0)),
+        ):
+            with self.subTest(fn=fn.__name__):
+                self._assert_reuse_count(fn, args, expected, reset_fn=reset_fn)
+
+    def test_subgraph_reuse_shared_container_across_modules(self):
+        """Mutating a container shared across layers must not reuse stale traces."""
+
+        class DictLayer(torch.nn.Module):
+            def __init__(self, cfg):
+                super().__init__()
+                self.cfg = cfg
+
+            @nested_compile_region
+            def forward(self, x):
+                return x * self.cfg["mult"]
+
+        class NestedDictLayer(torch.nn.Module):
+            def __init__(self, cfg):
+                super().__init__()
+                self.cfg = cfg
+
+            @nested_compile_region
+            def forward(self, x):
+                return x * self.cfg["inner"]["mult"]
+
+        class CfgObj:
+            def __init__(self, mult):
+                self.mult = mult
+
+        class AttrLayer(torch.nn.Module):
+            def __init__(self, cfg):
+                super().__init__()
+                self.cfg = cfg
+
+            @nested_compile_region
+            def forward(self, x):
+                return x * self.cfg.mult
+
+        shared_dict = {"mult": 1.0}
+        dict_model = torch.nn.Sequential(DictLayer(shared_dict), DictLayer(shared_dict))
+
+        shared_nested = {"inner": {"mult": 1.0}}
+        nested_model = torch.nn.Sequential(
+            NestedDictLayer(shared_nested), NestedDictLayer(shared_nested)
+        )
+
+        shared_obj = CfgObj(1.0)
+        attr_model = torch.nn.Sequential(AttrLayer(shared_obj), AttrLayer(shared_obj))
+
+        def fn_shared_dict_mutated(x):
+            a = dict_model[0](x)
+            dict_model[1].cfg["mult"] = 100.0
+            return a, dict_model[1](x)
+
+        def fn_shared_dict_unmutated(x):
+            return dict_model[0](x), dict_model[1](x)
+
+        def fn_shared_nested_mutated(x):
+            a = nested_model[0](x)
+            nested_model[1].cfg["inner"]["mult"] = 100.0
+            return a, nested_model[1](x)
+
+        def fn_shared_attr_mutated(x):
+            a = attr_model[0](x)
+            attr_model[1].cfg.mult = 100.0
+            return a, attr_model[1](x)
+
+        x = torch.ones(4)
+        self._assert_reuse_count(
+            fn_shared_dict_mutated,
+            (x,),
+            2,
+            reset_fn=lambda: shared_dict.__setitem__("mult", 1.0),
+        )
+        self._assert_reuse_count(
+            fn_shared_dict_unmutated,
+            (x,),
+            1,
+            reset_fn=lambda: shared_dict.__setitem__("mult", 1.0),
+        )
+        self._assert_reuse_count(
+            fn_shared_nested_mutated,
+            (x,),
+            2,
+            reset_fn=lambda: shared_nested["inner"].__setitem__("mult", 1.0),
+        )
+        self._assert_reuse_count(
+            fn_shared_attr_mutated,
+            (x,),
+            2,
+            reset_fn=lambda: setattr(shared_obj, "mult", 1.0),
+        )
+
+        # Nested region calling a cached parameterized inner region on a shared dict
+        shared_nested_outer = {"mult": 1.0}
+        l0, l1 = DictLayer(shared_nested_outer), DictLayer(shared_nested_outer)
+
+        @nested_compile_region
+        def outer_shared(x):
+            return l1(x) + 1.0
+
+        def fn_nested_shared(x):
+            c0 = l0(x)
+            a = outer_shared(x)
+            l0.cfg["mult"] = 100.0
+            return c0, a, outer_shared(x)
+
+        self._assert_reuse_count(
+            fn_nested_shared,
+            (x,),
+            4,
+            reset_fn=lambda: shared_nested_outer.__setitem__("mult", 1.0),
+        )
+
+    def test_subgraph_reuse_mutated_container_across_cond(self):
+        """SideEffects.clone() inside torch.cond must preserve mutated_sources."""
+        cfg = {"mult": 1.0}
+
+        @nested_compile_region
+        def block(x):
+            return x * cfg["mult"]
+
+        def fn_mutate_then_cond(x, pred):
+            a = block(x)
+            cfg["mult"] = 100.0
+            y = torch.cond(pred, lambda t: t + 1.0, lambda t: t - 1.0, [x])
+            return a, block(y)
+
+        def fn_cond_then_calls(x, pred):
+            cfg["mult"] = 2.0
+            y = torch.cond(pred, lambda t: t + 1.0, lambda t: t - 1.0, [x])
+            a = block(y)
+            cfg["mult"] = 100.0
+            return a, block(y)
+
+        x = torch.ones(4)
+        pred = torch.tensor(True)
+        reset_cfg = lambda: cfg.__setitem__("mult", 1.0)
+        self._assert_reuse_count(fn_mutate_then_cond, (x, pred), 2, reset_fn=reset_cfg)
+        self._assert_reuse_count(fn_cond_then_calls, (x, pred), 2, reset_fn=reset_cfg)
+
+    def test_subgraph_reuse_local_mutated_dict_and_list(self):
+        """Freshly created local dicts/lists mutated between calls must retrace."""
+        outer = {}
+
+        @nested_compile_region
+        def block_dict_arg(x, cfg):
+            return x * cfg["mult"]
+
+        @nested_compile_region
+        def block_list_arg(x, arr):
+            return x * arr[0]
+
+        @nested_compile_region
+        def block_outer_cfg(x):
+            return x * outer["cfg"]["mult"]
+
+        # Regression guards: sourceless dict/list args are already rejected by
+        # InputTag, while the closure cases below exercise outer-scope tracking.
+        def fn_dict_arg(x):
+            cfg = {"mult": 2.0}
+            a = block_dict_arg(x, cfg)
+            cfg["mult"] = 100.0
+            return a, block_dict_arg(x, cfg)
+
+        def fn_list_arg(x):
+            arr = [2.0]
+            a = block_list_arg(x, arr)
+            arr[0] = 100.0
+            return a, block_list_arg(x, arr)
+
+        def fn_stored_local_dict(x):
+            cfg = {"mult": 2.0}
+            outer["cfg"] = cfg
+            a = block_outer_cfg(x)
+            cfg["mult"] = 100.0
+            return a, block_outer_cfg(x)
+
+        def fn_local_class_closure_dict(x):
+            cfg = {"mult": 2.0}
+
+            class M:
+                @staticmethod
+                @nested_compile_region
+                def block(t):
+                    return t * cfg["mult"]
+
+            a = M.block(x)
+            cfg["mult"] = 100.0
+            return a, M.block(x)
+
+        def fn_local_class_closure_nested_cond(x, pred):
+            cfg = {"mult": 2}
+
+            class M:
+                @staticmethod
+                @nested_compile_region
+                def block(t, p):
+                    return torch.cond(
+                        p,
+                        lambda u: u * cfg["mult"],
+                        lambda u: u.clone(),
+                        [t],
+                    )
+
+            a = M.block(x, pred)
+            cfg["mult"] = 100
+            return a, M.block(x, pred)
+
+        x = torch.ones(4)
+        pred = torch.tensor(True)
+        for fn in (fn_dict_arg, fn_list_arg, fn_stored_local_dict):
+            with self.subTest(fn=fn.__name__):
+                self._assert_reuse_count(fn, (x,), 2, reset_fn=outer.clear)
+        with torch._dynamo.config.patch(enable_trace_load_build_class=True):
+            with self.subTest(fn=fn_local_class_closure_dict.__name__):
+                self._assert_reuse_count(fn_local_class_closure_dict, (x,), 2)
+            with self.subTest(fn=fn_local_class_closure_nested_cond.__name__):
+                self._assert_reuse_count(
+                    fn_local_class_closure_nested_cond, (x, pred), 2
+                )
+
+    def test_subgraph_reuse_nested_region_mutated_container(self):
+        """Nested regions must propagate traced sources to outer regions."""
+        cfg = {"mult": 1.0}
+
+        @nested_compile_region
+        def inner(x):
+            return x * cfg["mult"]
+
+        @nested_compile_region
+        def outer(x):
+            return inner(x) + 1.0
+
+        def fn_nested_trace(x):
+            a = outer(x)
+            cfg["mult"] = 100.0
+            return a, outer(x)
+
+        def fn_nested_cache_hit(x):
+            c0 = inner(x)
+            a = outer(x)
+            cfg["mult"] = 100.0
+            return c0, a, outer(x)
+
+        def fn_nested_unmutated(x):
+            return outer(x), outer(x)
+
+        x = torch.ones(4)
+        reset_cfg = lambda: cfg.__setitem__("mult", 1.0)
+        self._assert_reuse_count(fn_nested_trace, (x,), 4, reset_fn=reset_cfg)
+        self._assert_reuse_count(fn_nested_cache_hit, (x,), 4, reset_fn=reset_cfg)
+        self._assert_reuse_count(fn_nested_unmutated, (x,), 2, reset_fn=reset_cfg)
+
+    def test_subgraph_reuse_unmutated_captured_dict_and_list(self):
+        """Unmutated captured dicts/lists and module attrs must still reuse."""
+        cfg = {"mult": 2.0, "inner": {"bias": 3.0}}
+        arr = [4.0]
+        unrelated = {"other": 1.0}
+
+        @nested_compile_region
+        def block(x):
+            return x * cfg["mult"] + cfg["inner"]["bias"] + arr[0]
+
+        def fn(x):
+            a = block(x)
+            unrelated["other"] = 99.0
+            return a, block(x)
+
+        class StaticMod(torch.nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.cfg = {"mult": 2.0}
+
+            @nested_compile_region
+            def block(self, x):
+                return x * self.cfg["mult"]
+
+            def forward(self, x):
+                _ = self.cfg["mult"]
+                return self.block(x), self.block(x)
+
+        class CondBlockMod(torch.nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.scale = 2.0
+
+            @nested_compile_region
+            def block(self, x, pred):
+                bias = x.mean()
+                return torch.cond(
+                    pred,
+                    lambda t: t * self.scale + bias,
+                    lambda t: t - bias,
+                    [x],
+                )
+
+            def forward(self, x, pred):
+                return self.block(x, pred), self.block(x + 1.0, pred)
+
+        x = torch.ones(4)
+        self._assert_reuse_count(
+            fn, (x,), 1, reset_fn=lambda: unrelated.__setitem__("other", 1.0)
+        )
+        self._assert_reuse_count(StaticMod(), (x,), 1)
+        self._assert_reuse_count(CondBlockMod(), (x, torch.tensor(True)), 1)
+
 
 @skipIfTorchDynamo("Not a torch._dynamo test")
 @parameterized_class(

@@ -119,7 +119,7 @@ from .bytecode_transformation import (
 )
 from .code_context import code_context
 from .codegen import PyCodegen
-from .current_scope_id import enter_new_scope
+from .current_scope_id import current_scope_id, enter_new_scope
 from .device_interface import get_interface_for_device
 from .exc import (
     BackendCompilerFailed,
@@ -1755,6 +1755,7 @@ class OutputGraph(OutputGraphCommon):
         description: str | None = None,
     ) -> Generator["SubgraphTracer", None, None]:
         new_scope_ctx = enter_new_scope()
+        tracer: SubgraphTracer | None = None
         try:
             if prior_tracer:
                 # Lineage MUST stay preserved
@@ -1774,10 +1775,22 @@ class OutputGraph(OutputGraphCommon):
                     description=description,
                 )
             )
+            tracer.scope_id = current_scope_id()
             self.tracers.append(tracer)
             yield tracer
         finally:
             new_scope_ctx.__exit__(None, None, None)
+            if (
+                tracer is not None
+                and tracer.parent is not None
+                and tracer.parent.parent is not None
+            ):
+                tracer.parent.traced_sources.update(tracer.traced_sources)
+                child_min = tracer.min_sourceless_mutable_read_scope
+                if child_min is not None and child_min < tracer.parent.scope_id:
+                    parent_min = tracer.parent.min_sourceless_mutable_read_scope
+                    if parent_min is None or child_min < parent_min:
+                        tracer.parent.min_sourceless_mutable_read_scope = child_min
             self.tracers.pop()
 
     @property
@@ -4565,6 +4578,12 @@ class SubgraphTracer(fx.Tracer):
         # this subtracer's trace. Used by invoke_subgraph reuse to collect
         # guards and detect mutations on captured variables.
         self.traced_sources: OrderedSet[Source] = OrderedSet()
+        # Scope ID active when this tracer was entered (1 for root, >= 2 for subtracers).
+        self.scope_id: int = current_scope_id()
+        # Minimum creation scope among sourceless mutable objects read during
+        # this subtracer's trace. Strictly less than scope_id means an outer
+        # scope capture with no Source to intersect against mutated_sources.
+        self.min_sourceless_mutable_read_scope: int | None = None
 
         self.debug_level: int = parent.debug_level + 1 if parent is not None else 0
 
