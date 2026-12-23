@@ -15,6 +15,7 @@ from torch._dynamo.utils import counters
 from torch._inductor import test_operators
 from torch._inductor.cpu_vec_isa import VecAMX
 from torch._inductor.test_case import run_tests, TestCase
+from torch._inductor.utils import run_and_get_code
 from torch.testing._internal.common_device_type import (
     dtypes,
     instantiate_device_type_tests,
@@ -1795,6 +1796,55 @@ class TestSelectAlgorithm(BaseTestSelectAlgorithm):
             vec_amx = VecAMX()
             self._check_amx_counter(vec_amx)
 
+    @unittest.skipIf(IS_WINDOWS or IS_MACOS or IS_ARM64, "requires Linux x86 AVX2")
+    @inductor_config.patch(
+        freezing=True,
+        max_autotune=True,
+        max_autotune_gemm_backends="CPP",
+        **{"cpp.simdlen": 256, "cpp.weight_prepack": True},
+    )
+    def test_int8_woq_avx2_prefetch_address(self):
+        if not torch.cpu._is_avx2_supported():
+            self.skipTest("requires AVX2")
+        if not isinstance(
+            torch._inductor.cpu_vec_isa.pick_vec_isa(),
+            torch._inductor.cpu_vec_isa.VecAVX2,
+        ):
+            self.skipTest("requires usable AVX2 code generation")
+
+        class Linear(torch.nn.Module):
+            def __init__(self):
+                super().__init__()
+                rng = torch.Generator().manual_seed(2026)
+                self.register_buffer(
+                    "weight",
+                    torch.randint(
+                        -127, 128, (3072, 1024), dtype=torch.int8, generator=rng
+                    ),
+                )
+                self.register_buffer("scale", torch.full((3072,), 0.015625).bfloat16())
+
+            def forward(self, x):
+                return torch.mm(x, self.weight.t().to(x.dtype)) * self.scale
+
+        model = Linear().eval()
+        x = torch.randn(8, 1024, generator=torch.Generator().manual_seed(2027))
+        x = x.bfloat16()
+        counters.clear()
+        with torch.inference_mode():
+            expected = x.double() @ model.weight.double().t() * model.scale.double()
+            actual, code = run_and_get_code(torch.compile(model, fullgraph=True), x)
+
+        source = "\n".join(code)
+        self.assertGreater(counters["inductor"]["cpp_templated_kernel_counter"], 0)
+        self.assertEqual(counters["inductor"]["cpp_micro_gemm_amx_counter"], 0)
+        self.assertRegex(
+            source, r"_mm_prefetch\s*\(\s*reinterpret_cast<const char\s*\*>\s*\(\s*B\b"
+        )
+        self.assertRegex(source, r"convert_to_int32\s*<\s*int8_t\s*>")
+        self.assertNotIn("extern_kernels._weight_int8pack_mm", source)
+        self.assertEqual(actual, expected.bfloat16(), atol=0.025, rtol=0.016)
+
     @inductor_config.patch({"freezing": True, "cpp.enable_concat_linear": True})
     @patches
     @torch.no_grad
@@ -3288,6 +3338,59 @@ class TestSelectAlgorithm(BaseTestSelectAlgorithm):
 
         if not torch.version.hip:
             self.assertEqual(counters["inductor"]["select_algorithm_autotune"], 1)
+
+    @skipIfNoONEDNN
+    @unittest.skipIf(not TEST_MKL, "Test requires MKL")
+    @unittest.skipIf(not torch._C._has_mkldnn, "MKLDNN is not enabled")
+    @unittest.skipIf(IS_WINDOWS, "Not supported on Windows")
+    @inductor_config.patch({"freezing": True})
+    @patches
+    @torch.no_grad
+    def test_qlinear_sum_with_computed_transposed_accum(self):
+        # y.t() * 2 starts out row-major but its fill order is column-major. The
+        # GEMM template's result is a view of this operand, so the operand must be
+        # frozen before the view captures its strides.
+        class QLinearSumModule(torch.nn.Module):
+            def __init__(self, N, K):
+                super().__init__()
+                # small enough to not overflow without VNNI support
+                self.qw = torch.randint(-64, 63, (N, K), dtype=torch.int8)
+                self.qw_packed = torch.ops.onednn.qlinear_prepack(self.qw, None)
+                self.w_scales = torch.full((N,), 0.05)
+                self.w_zps = torch.zeros(N, dtype=torch.int32)
+
+            def forward(self, qx, y):
+                return torch.ops.onednn.qlinear_pointwise.binary(
+                    qx,
+                    0.02,  # x_scale
+                    3,  # x_zp
+                    self.qw_packed,
+                    self.w_scales,
+                    self.w_zps,
+                    y.t() * 2,
+                    None,  # bias
+                    1.0,  # output_scale
+                    0,  # output_zp
+                    torch.float32,  # output_dtype
+                    1.0,  # other_scale
+                    0,  # other_zp
+                    "sum",  # binary_post_op
+                    1.0,  # binary_alpha
+                    "none",  # unary_post_op
+                    [],  # unary_post_op_args
+                    "",  # unary_post_op_algo
+                )
+
+        batch_size, in_features, out_features = 40, 128, 48
+        qx = torch.randint(0, 127, (batch_size, in_features), dtype=torch.uint8)
+        y = torch.randn(out_features, batch_size)
+        mod = QLinearSumModule(out_features, in_features).eval()
+        # eager does not support a non-contiguous accum here, so compute it directly
+        expected = (qx.float() - 3) * 0.02 @ (mod.qw.float() * 0.05).t() + y.t() * 2
+        counters.clear()
+        with verify(torch.float32) as (atol, rtol):
+            self.assertEqual(torch.compile(mod)(qx, y), expected, atol=atol, rtol=rtol)
+        self.assertEqual(counters["inductor"]["select_algorithm_autotune"], 1)
 
     @skipIfNoONEDNN
     @unittest.skipIf(not TEST_MKL, "Test requires MKL")

@@ -27,6 +27,7 @@ from ...ir import (
     CUTLASSTemplateBuffer,
     FixedLayout,
     FlexibleLayout,
+    freeze_storage_layout,
     IRNode,
     Layout,
     ReinterpretView,
@@ -464,6 +465,10 @@ class CUTLASSGemmTemplate(CUTLASSTemplate, ABC):
         ):
             raise AssertionError("input nodes have incompatible layouts")
 
+        # The generated code bakes in strides and is cached by this key, so freeze
+        # first: rendering would freeze the inputs, but a cache hit skips it.
+        for node in self.input_nodes:
+            freeze_storage_layout(node)
         self.cache_key: str = create_inputs_key(self.input_nodes)
 
     @staticmethod

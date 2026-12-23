@@ -23,8 +23,6 @@ else:
 
 
 from ...ir import (
-    BaseView,
-    Buffer,
     ComputedBuffer,
     ExternKernel,
     FixedLayout,
@@ -33,7 +31,6 @@ from ...ir import (
     InputBuffer,
     IRNode,
     MutationLayoutSHOULDREMOVE,
-    NonOwningLayout,
     Scatter,
     StorageBox,
     Subgraph,
@@ -456,50 +453,15 @@ def create_num_blocks_fake_generator(sparse_indices):
 
 
 def contiguous_last_dim(x):
-    """Ensure that realized IR node has a contiguous stride in the last dimension."""
-    if isinstance(x, TensorBox) and isinstance(x.data, StorageBox):
-        if not isinstance(x.data.data, Buffer):
-            x.data.realize()
-        buf = x.data.data
-        if (
-            isinstance(buf, Buffer)
-            and isinstance(buf.layout, FlexibleLayout)
-            and len(buf.get_size()) > 0
-        ):
-            # freeze in the fill order decide_layout would pick, with the last dim
-            # moved innermost if it isn't already
-            order = buf.get_fill_order() if isinstance(buf, ComputedBuffer) else None
-            order = list(order or get_fill_order(buf.layout.stride_hint()))
-            last = len(order) - 1
-            buf.freeze_layout_with_fill_order([last] + [d for d in order if d != last])
-            return x
-    elif isinstance(x, TensorBox) and isinstance(x.data, BaseView):
-        base = x.data.unwrap_view()
-        if isinstance(base, StorageBox) and not isinstance(base.data, Buffer):
-            base.realize()
-        hint = x.maybe_get_stride_hint()
-        if (
-            isinstance(base, StorageBox)
-            and isinstance(base.data, ComputedBuffer)
-            and hint
-            and hint[-1] == 1
-        ):
-            # freeze in the provisional order, as realizing the view for the
-            # template would; otherwise the tail below may still reorder the base
-            base.data.freeze_layout()
-            strides = x.maybe_get_stride()
-            if strides and strides[-1] == 1:
-                return x
-    strides = x.maybe_get_stride_hint()
-    if strides is None:
-        # views without strides (expand, reshape, ...) are realized by the template
-        return x
-    if strides and strides[-1] == 1:
-        if isinstance(x.maybe_get_layout(), (FixedLayout, NonOwningLayout)):
-            return x
-        return ExternKernel.require_exact_strides(x, strides, allow_padding=True)
-    contiguous_stride_order = list(reversed(range(len(x.get_size()))))
-    return ExternKernel.require_stride_order(x, contiguous_stride_order)
+    """Realize x with a final layout whose last dimension is contiguous."""
+    x = realize_inputs(x)
+    strides = x.get_stride_hint()
+    if strides and strides[-1] != 1:
+        # not require_stride_order: an expanded or strided last dim can be in order
+        return ExternKernel.require_contiguous_strides(x)
+    # freeze in the current order: decide_layout could still move the last dim
+    x.freeze_layout()
+    return x
 
 
 def set_head_dim_values(
