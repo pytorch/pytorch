@@ -1,6 +1,6 @@
 # Build System requirements
-# 1.1.1 is the lower bound; see pyproject.toml for the rationale.
-scikit-build-core>=1.1.1
+# Keep the lower bound in sync with pyproject.toml.
+scikit-build-core>=1.2
 setuptools>=77.0.0,<82  # 77.0 is the first release with PEP 639 license-files support
 spin
 cmake>=3.27
