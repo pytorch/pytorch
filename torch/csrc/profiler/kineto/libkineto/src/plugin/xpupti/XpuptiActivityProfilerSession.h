@@ -25,6 +25,7 @@
 #include <string>
 #include <tuple>
 #include <unordered_map>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -77,6 +78,8 @@ class XpuptiActivityProfilerSession
   std::vector<libkineto::ResourceInfo> getResourceInfos() override;
   std::unique_ptr<libkineto::CpuTraceBuffer> getTraceBuffer() override;
   std::unordered_map<std::string, std::string> getMetadata() override;
+  void setCpuActivities(
+      const std::vector<const ITraceActivity*>& activities) override;
 
   void pushCorrelationId(uint64_t id) override;
   void popCorrelationId() override;
@@ -93,6 +96,22 @@ class XpuptiActivityProfilerSession
       const std::unordered_map<int64_t, int64_t>& correlationMap);
   void handleCorrelationActivity(
       const pti_view_record_external_correlation* correlation);
+
+  // Host time span of an xccl:* collective annotation, and the CPU op its
+  // device work links to: the enclosing record_param_comms, else itself.
+  struct CollectiveWindow {
+    int64_t start{0};
+    int64_t end{0};
+    const ITraceActivity* annotation{nullptr};
+    const ITraceActivity* linked{nullptr};
+  };
+
+  // oneCCL can queue a collective's device work from its own worker thread,
+  // which has no correlation ids pushed. Such work is attributed to the only
+  // collective running when it was queued, or to none.
+  const CollectiveWindow* collectiveQueuedAt(
+      int64_t threadId,
+      int64_t queuedTime) const;
 
   using pti_view_record_api_t = pti_view_record_api;
 
@@ -151,6 +170,9 @@ class XpuptiActivityProfilerSession
   std::unordered_map<int64_t, int64_t> cpuCorrelationMap_;
   std::unordered_map<int64_t, int64_t> userCorrelationMap_;
   std::unordered_map<int64_t, const ITraceActivity*> correlatedPtiActivities_;
+  // Sorted by start time.
+  std::vector<CollectiveWindow> collectiveWindows_;
+  std::unordered_set<int64_t> cpuThreads_;
   std::map<
       std::tuple<int32_t, int32_t, int64_t>,
       libkineto::GenericTraceActivity*>
