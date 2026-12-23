@@ -67,6 +67,7 @@ from ..kernel_configs import (
 )
 from ..ops_handler import DefaultHandler
 from ..runtime import triton_heuristics
+from ..runtime.benchmark_file_cache import load_performance, record_write
 from ..runtime.benchmarking import benchmarker
 from ..runtime.hints import (
     AutotuneHint,
@@ -10357,13 +10358,7 @@ class TritonScheduling(SIMDScheduling):
             def store_cache():
                 path = cache_file_path()
                 write_atomic(path, str(ms))
-
-            def load_cache():
-                path = cache_file_path()
-                if os.path.exists(path):
-                    with open(path) as fd:
-                        return float(fd.read())
-                return None
+                record_write(path)
 
             node_names = (
                 node_names if node_names is not None else OrderedSet(["unknown"])
@@ -10373,10 +10368,9 @@ class TritonScheduling(SIMDScheduling):
                 node_names,
                 mod.__file__,
             )
-            if not skip_perf_cache:
-                ms = load_cache()
-                if ms is not None:
-                    return ms, mod.__file__
+            timing = load_performance(cache_file_path(), 1, bypass=skip_perf_cache)
+            if timing is not None:
+                return timing[0], mod.__file__
 
             args = mod.get_args()
             call = mod.call
@@ -10616,14 +10610,13 @@ class TritonScheduling(SIMDScheduling):
 
         def load_cache():
             path = cache_file_path()
-            if os.path.exists(path):
-                with open(path) as fd:
-                    return tuple(float(e) for e in fd.read().split())
-            return (None, None)
+            result = load_performance(path, 2)
+            return result if result is not None else (None, None)
 
         def store_cache():
             path = cache_file_path()
             write_atomic(path, str(ms) + " " + str(ms_clone))
+            record_write(path)
 
         total_ms, file_list = 0, []
         total_clone_ms: float = 0.0
