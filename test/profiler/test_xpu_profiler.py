@@ -269,6 +269,34 @@ class XpuProfilerTest(TestCase):
             self.assertEqual(event.device_type, DeviceType.XPU)
 
     @unittest.skipIf(not TEST_XPU, "test requires XPU")
+    def test_profiler_xpu_filter_excludes_driver(self):
+        # A bare ProfilerActivity.CPU must not add back the XPU_DRIVER records
+        # that the XPU dict leaves out.
+        a = torch.rand([8, 16], device="xpu")
+        b = torch.rand([16, 32], device="xpu")
+        with torch.profiler.profile(
+            activities=[
+                torch.profiler.ProfilerActivity.CPU,
+                {
+                    torch.profiler.ProfilerActivity.XPU: [
+                        "CONCURRENT_KERNEL",
+                        "XPU_RUNTIME",
+                    ]
+                },
+            ],
+        ) as p:
+            torch.matmul(a, b)
+            torch.xpu.synchronize()
+
+        categories = self.complete_event_categories(self.trace_events(p))
+        if Verbose:
+            print(f"{categories = }")
+
+        self.assertIn("kernel", categories)
+        self.assertIn("xpu_runtime", categories)
+        self.assertNotIn("xpu_driver", categories)
+
+    @unittest.skipIf(not TEST_XPU, "test requires XPU")
     def test_ac2g_flows_end_on_device(self):
         # ac2g = Async CPU-to-GPU: every CPU->GPU flow arrow starts at a host
         # launch and must end at the device op, so no flow may both start and

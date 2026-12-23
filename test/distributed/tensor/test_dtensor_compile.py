@@ -4,7 +4,12 @@
 import contextlib
 import copy
 import functools
+import importlib
+import os
+import sys
+import tempfile
 import unittest
+import uuid
 from contextlib import ExitStack
 from unittest.mock import patch
 
@@ -562,6 +567,80 @@ class TestDTensorCompile(torch._dynamo.test_case.TestCase):
             artifact = compiled.aot_compile(((index, rope_cache), {}))
 
         self.assertIsNotNone(artifact)
+
+    def _replicated_arange(self, n):
+        mesh = DeviceMesh(self.device_type, torch.arange(self.world_size))
+        local = torch.arange(float(n), device=self.device_type)
+        return DTensor.from_local(local, mesh, [Replicate()], run_check=False)
+
+    def test_aot_compile_dtensor_dynamic_dim(self):
+        # https://github.com/pytorch/pytorch/issues/209298: a traced DTensor's
+        # shape is symbolic under mark_dynamic, and the flatten ctx AOTAutograd
+        # saves with the graph used to hold it.
+        from torch._dynamo.aot_compile import AOTCompiledFunction
+
+        def double(x):
+            return x * 2
+
+        x4, x7 = self._replicated_arange(4), self._replicated_arange(7)
+        torch._dynamo.mark_dynamic(x4, 0, min=2, max=12)
+        with torch.inference_mode():
+            compiled = torch.compile(double, backend="aot_eager", fullgraph=True)
+            compiled = compiled.aot_compile(((x4,), {}))
+            data = AOTCompiledFunction.serialize(compiled).serialized_data
+            loaded = AOTCompiledFunction.deserialize(data)
+            for x in (x4, x7):
+                out = loaded(x)
+                self.assertEqual(out.placements, x.placements)
+                self.assertEqual(out.to_local(), x.to_local() * 2)
+
+    @parametrize("backend", ["aot_eager", "custom"])
+    def test_precompile_dtensor_dynamic_dim(self, backend):
+        from torch._dynamo.backends.debugging import AOTEagerOutputCode
+        from torch.fx.graph import _BoxedCodeGen
+
+        compiled_graphs = []
+
+        def compiler(gm, example_inputs):
+            compiled_graphs.append(gm)
+            gm.graph.set_codegen(_BoxedCodeGen())
+            gm.recompile()
+            code = AOTEagerOutputCode(gm=gm)
+            code._boxed_call = True
+            return code
+
+        custom = backend == "custom"
+        if custom:
+            backend = aot_autograd(fw_compiler=compiler)
+        # A captured function has to live in an importable module.
+        tmp = self.enterContext(tempfile.TemporaryDirectory())
+        name = f"precompile_dtensor_{uuid.uuid4().hex}"
+        with open(os.path.join(tmp, name + ".py"), "w") as f:
+            f.write("def double(x):\n    return x * 2\n")
+        sys.path.insert(0, tmp)
+        self.addCleanup(sys.path.remove, tmp)
+        double = importlib.import_module(name).double
+        self.addCleanup(sys.modules.pop, name, None)
+        paths = {
+            "artifact_path": os.path.join(tmp, "m.py"),
+            "cache_path": os.path.join(tmp, "m.cache"),
+        }
+
+        x4, x7 = self._replicated_arange(4), self._replicated_arange(7)
+        torch._dynamo.mark_dynamic(x4, 0, min=2, max=12)
+        with torch.inference_mode():
+            with torch.compiler.precompile.capture(
+                double, backend=backend, **paths
+            ) as cap:
+                cap(x4)
+            self.assertEqual(len(compiled_graphs), int(custom))
+            loaded = torch.compiler.precompile.load(*paths.values())
+            for x in (x4, x7):
+                out = loaded(x)
+                self.assertEqual(out.placements, x.placements)
+                self.assertEqual(out.to_local(), x.to_local() * 2)
+        # The compiler ran at capture only.
+        self.assertEqual(len(compiled_graphs), int(custom))
 
     @unittest.skipIf(
         IS_LINUX or TEST_WITH_SLOW or TEST_XPU,
@@ -2796,8 +2875,6 @@ class outer_fn(torch.nn.Module):
                     props,
                 )
                 mod.__class__ = cls
-                import sys
-
                 sys.modules[cls.__module__].__dict__[cls.__name__] = cls
 
             model.to_empty(device=device)

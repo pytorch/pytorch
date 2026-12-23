@@ -810,7 +810,7 @@ class _DynamoCapture(Capture[_P, _R]):
                 self._session.snapshot_artifact, **self._gates
             )
             blob = torch.load(io.BytesIO(cache), weights_only=True)
-            if blob["backend"] != "eager" and blob["artifact"] is None:
+            if blob["backend"] == "inductor" and blob["artifact"] is None:
                 raise RuntimeError(
                     "precompile.capture requires the cache artifact of a compiled "
                     "capture, and this capture saved none"
@@ -832,7 +832,8 @@ class _DynamoCapture(Capture[_P, _R]):
                 ) from e
 
         try:
-            freeze_runtime_cache(snapshot, write)
+            tunes_at_replay = self._session.tunes_at_replay
+            freeze_runtime_cache(snapshot, write, tunes_at_replay=tunes_at_replay)
         except PrecompileError:
             raise
         except Exception as e:
@@ -1941,10 +1942,15 @@ def _parse_artifact_metadata(python_code: str) -> dict[str, object]:
     # Artifacts predating the installed serving mode carry no SERVING_MODE, and
     # they were all standalone.
     found.setdefault("SERVING_MODE", "standalone")
-    if found["BACKEND"] not in ("inductor", "eager"):
+    # Only a DynamoTracer capture takes a custom backend.
+    if tracer != "dynamo" and found["BACKEND"] not in ("inductor", "eager"):
         raise PrecompileError(
             f"python_code names an unknown backend {found['BACKEND']!r}; a "
-            "torch.compiler.precompile artifact is 'inductor' or 'eager'."
+            "torch.compiler.precompile make_fx artifact is 'inductor' or 'eager'."
+        )
+    if not isinstance(found["BACKEND"], str):
+        raise PrecompileError(
+            f"python_code BACKEND must be a str, got {found['BACKEND']!r}."
         )
     return found
 
@@ -2896,8 +2902,9 @@ def _build_multigraph_python_source(
     if mode == "installed":
         # load(allow_serve_time_compiles=True) flips this to True before exec.
         buf.writeline("_ALLOW_SERVE_TIME_COMPILES = False")
-        # What a serve-time compile is configured with: the capture's options, or
-        # None when they have no literal form (a custom pass), which load() refuses.
+        # What a serve-time compile is configured with: the capture's options and
+        # CUDA graph settings, or None when the options have no literal form (a
+        # custom pass), which load() refuses.
         options = dict(inductor_options or {})
         try:
             recordable = ast.literal_eval(repr(options)) == options
@@ -3072,7 +3079,7 @@ def _build_multigraph_artifact(
         inductor_options,
     )
     inductor_bundle = None
-    if backend != "eager":
+    if backend == "inductor":
         from torch.compiler._cache import CacheArtifactManager
 
         saved = CacheArtifactManager.serialize()
@@ -3244,7 +3251,9 @@ class PrecompiledModule(PrecompiledRunnable):
         ``_module_positions``, ``_out_spec``, ...) stay at their defaults; inspect the
         artifact via python_code.
         """
-        obj = cls(None, backend=backend)  # type: ignore[arg-type]
+        obj = cls(None)  # type: ignore[arg-type]
+        # __init__ takes the make_fx backends; a Dynamo artifact may name another.
+        obj._backend = backend
         obj._loaded_forward = forward
         obj.installed = installed
         return obj
@@ -3888,6 +3897,17 @@ def _runnable_from_pair(
             "serve-time compile could not use them. Load it without the flag, or "
             "recapture with literal options."
         )
+    if allow_serve_time_compiles:
+        from torch._dynamo.backends.registry import list_backends
+
+        if backend not in list_backends(exclude_tags=None):
+            raise PrecompileError(
+                f"allow_serve_time_compiles=True: this artifact's backend {backend!r} "
+                "is not registered in this process, so a serve-time compile has "
+                "nothing to compile with. Capture with a registered backend "
+                "name and register that backend (torch._dynamo.register_backend) "
+                "before load(), or load without the flag."
+            )
     if meta.get("_ALLOW_SERVE_TIME_COMPILES", False) is not False:
         raise PrecompileError(
             "this artifact sets _ALLOW_SERVE_TIME_COMPILES to something other than "
@@ -3962,7 +3982,7 @@ def capture(
     artifact_path: str | os.PathLike[str],
     cache_path: str | os.PathLike[str],
     tracer: MakeFxTracer | DynamoTracer = DynamoTracer(),
-    backend: str = "inductor",
+    backend: str | Callable[..., Any] = "inductor",
     mode: str | None = None,
     options: dict[str, Any] | None = None,
 ) -> Capture[_P, _R]:
@@ -4064,6 +4084,26 @@ def capture(
     ``.grad`` like eager); serve the artifact under the grad mode it was
     captured in.
 
+    A :class:`DynamoTracer` capture also takes the other backends
+    :func:`torch.compile` does: a registered name such as ``"aot_eager"``, or a
+    backend callable. The artifact carries what the backend compiled, so the
+    backend has to compile through AOTAutograd, with compilers that return an
+    ``OutputCode`` (``aot_autograd(fw_compiler=...)``): its graphs are saved
+    through the AOTAutograd cache.
+    A backend that returns any other callable (a wrapper around the AOTAutograd
+    one included), or whose compilers return Inductor's compiled graph without
+    the backend being ``"inductor"``, raises
+    :class:`~torch.compiler.PrecompileError` when the capture saves; an
+    AOTAutograd compiler that returns something other than an ``OutputCode``
+    fails its compile, with Dynamo's ``BackendCompilerFailed``. Whatever the
+    saved graph unpickles has to be importable where the artifact is loaded.
+    The Inductor lowering and compile-time kernel tuning described below apply
+    to ``"inductor"`` only.
+    A backend given by name is recorded under that name and a callable under
+    its qualified name, or its type's when it has none, so
+    ``load(..., allow_serve_time_compiles=True)`` takes only a capture given a
+    registered name, registered in the loading process too.
+
     An ``"inductor"`` capture tunes every kernel while its graph lowers, since
     the artifact replays each kernel with one frozen config: Inductor's
     kernels, forward included, are tuned on synthetic inputs at the size
@@ -4110,8 +4150,24 @@ def capture(
     on its first calls. ``triton.cudagraph_trees`` is read when ``capture()``
     is called (``mode`` and ``options`` over ``torch._inductor.config``), holds
     for every captured call and is the one the loaded graphs are wrapped by.
+    ``triton.cudagraphs`` is read then too, and a value taken from
+    ``torch._inductor.config`` likewise holds for every captured call.
     :func:`load` lists the CUDA graph settings that stay the loading
     process's.
+
+    Dynamo traces the captured calls under ``torch._inductor.config``, as
+    under :func:`torch.compile`, whose ``mode`` and ``options`` reach only
+    Inductor. So when they turn CUDA graphs on with ``graph_partition`` on, a
+    Python float argument that changes between calls becomes one dynamic
+    input, which the partitioned graph copies to the device outside its CUDA
+    graph. With ``graph_partition`` off that CPU scalar would keep the graph
+    out of CUDA graphs, so in a process that can run CUDA graphs (one with an
+    available accelerator that Inductor captures graphs on) such a capture's
+    calls are traced under ``triton.cudagraphs``: Dynamo then specializes
+    every Python float argument, and each distinct value is its own captured
+    variant, as it is whenever that flag is on in ``torch._inductor.config``.
+    To keep such a value one input there, pass it as a tensor on the device or
+    turn ``graph_partition`` on.
 
     As under :func:`torch.compile`, a graph's outputs are overwritten by its
     next replay, so clone what you keep across calls or call
@@ -4176,6 +4232,11 @@ def capture(
         dynamic = tracer.dynamic if isinstance(tracer, DynamoTracer) else None
         inductor = torch._TorchCompileInductorWrapper(mode, options, dynamic)
     if isinstance(tracer, MakeFxTracer):
+        if not isinstance(backend, str):
+            raise ValueError(
+                "a MakeFxTracer capture's backend must be 'inductor' or 'eager', "
+                f"got {backend!r}."
+            )
         inductor_options = inductor.config if inductor is not None else {}
         return _MakeFxCapture(
             fn,
@@ -4185,14 +4246,18 @@ def capture(
             decompositions=tracer.decompositions,
             inductor_options=inductor_options,
         )
-    # The make_fx front-end validates backend when it builds its PrecompiledModule;
-    # the Dynamo front-end builds no PrecompiledModule, so it is checked here.
-    if backend not in ("inductor", "eager"):
-        raise ValueError(
-            f"precompile backend must be 'inductor' or 'eager', got {backend!r}."
-        )
+    from torch._dynamo.backends.registry import lookup_backend
     from torch._dynamo.exc import PackageError
     from torch._dynamo.precompile_package import precompile_capture
+
+    # The make_fx front-end validates backend when it builds its PrecompiledModule;
+    # the Dynamo front-end builds no PrecompiledModule, so it is checked here, as
+    # torch.compile checks it: an unregistered name raises InvalidBackend.
+    if not callable(lookup_backend(backend)):
+        raise TypeError(
+            "precompile backend must be a registered backend name or a callable, "
+            f"got {type(backend).__name__}."
+        )
 
     try:
         session = precompile_capture(
@@ -4295,13 +4360,12 @@ def load(
     (``cudagraph_policy``, which can decline to wrap a graph,
     ``triton.cudagraph_capture_sizes``, the rerecord limits,
     ``triton.cudagraph_or_error``, the warmup and sync knobs, ...) are the
-    loading process's, as for a :func:`torch.compile` cache hit. So is a
-    serve-time compile (``allow_serve_time_compiles``, below), which takes the
-    capture's ``mode`` or ``options`` and otherwise the loading process's
-    config. Loading does not apply :func:`torch.compile`'s CUPTI workaround
-    for CUDA graphs (a serve-time compile whose ``mode`` or ``options`` turn
-    them on does): when profiling repeatedly on CUDA older than 12.6, set
-    ``DISABLE_CUPTI_LAZY_REINIT=1`` and ``TEARDOWN_CUPTI=0`` yourself.
+    loading process's, as for a :func:`torch.compile` cache hit. Loading does
+    not apply :func:`torch.compile`'s CUPTI workaround for CUDA graphs
+    (``allow_serve_time_compiles``, below, does when the capture's
+    ``triton.cudagraphs`` was on): when profiling repeatedly on CUDA older
+    than 12.6, set ``DISABLE_CUPTI_LAZY_REINIT=1`` and ``TEARDOWN_CUPTI=0``
+    yourself.
 
     Frozen C++ kernels are keyed by their build command with the PyTorch install
     taken out, so they serve a host that installed the same PyTorch build
@@ -4318,9 +4382,19 @@ def load(
     refusal: a call no captured variant covers compiles with the artifact's
     backend and the capture's ``mode`` or ``options`` (recorded in the
     artifact's ``INDUCTOR_OPTIONS``), as ``torch.compile`` would, under the
-    process-wide stance like any other compile. An artifact whose options are
-    not all Python literals (such as a custom pass) refuses the flag. The
-    captured variants are still served first and do not count toward
+    process-wide stance like any other compile. ``INDUCTOR_OPTIONS`` also
+    holds ``triton.cudagraphs`` and ``triton.cudagraph_trees`` as the capture
+    resolved them when ``capture()`` was called (its options over
+    ``torch._inductor.config``), so a miss is lowered under the capture's two
+    settings, on or off, wherever it took them from and whatever the loading
+    process's own say. Dynamo traces the miss under the loading process's
+    config, though, and a ``graph_partition`` the capture's options did not
+    set is the loading process's too. So where a miss is lowered with CUDA
+    graphs and unpartitioned, turn ``triton.cudagraphs`` on in the loading
+    process as well, or a Python float argument becomes a CPU scalar input
+    that keeps the serve-time graph out of CUDA graphs. An artifact whose
+    options are not all Python literals (such as a custom pass) refuses the
+    flag. The captured variants are still served first and do not count toward
     ``torch._dynamo.config.recompile_limit``, so each frame gets
     that many serve-time compiles on top of them; a missed call past the limit
     runs eagerly instead of compiling.
@@ -4329,9 +4403,11 @@ def load(
     they drop identity guards (``ID_MATCH``, ``CLOSURE_MATCH``, ...) exactly as
     any other compile in that process does.
     The flag does not lift the ``compiled_autograd`` refusal above. A standalone
-    artifact has no compiler behind it, and an installed artifact captured
-    before the flag existed cannot honor it, so passing the flag for either
-    raises ``PrecompileError``.
+    artifact has no compiler behind it, an installed artifact captured before
+    the flag existed cannot honor it, and neither can one whose backend is not
+    registered in this process (any capture given a backend callable rather
+    than a registered name), so passing the flag for any of them raises
+    ``PrecompileError``.
 
     Before its graphs load, the artifact imports the modules in its
     ``CUSTOM_OP_MODULES`` (the ones registering the custom ops its graphs call)

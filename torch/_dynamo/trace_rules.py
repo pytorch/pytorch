@@ -199,6 +199,7 @@ manual_torch_name_rule_map: dict[
     "torch._utils.is_compiling": TorchInGraphFunctionVariable,
     "torch._utils._chunk_or_narrow_cat": UserFunctionVariable,
     "torch._utils._maybe_view_chunk_cat": UserFunctionVariable,
+    "torch.utils._quantize_tensor_validation._split_precalculated_scales": UserFunctionVariable,
     "torch.fx._symbolic_trace.is_fx_tracing": TorchInGraphFunctionVariable,
     "torch.fx._symbolic_trace.is_fx_symbolic_tracing": TorchInGraphFunctionVariable,
     "torch.mps.is_available": TorchInGraphFunctionVariable,
@@ -286,6 +287,7 @@ manual_torch_name_rule_map: dict[
     "torch.Tensor#__init__": SkipFunctionVariable,
     "torch.Tensor#split": TorchInGraphFunctionVariable,
     "torch.cuda.set_device": SkipFunctionVariable,
+    "torch.xpu.set_device": SkipFunctionVariable,
     # Deprecated wrapper; warnings.warn inside it graph-breaks, which would run the
     # wrapped set_device_index eagerly without reaching the compile_on_one_rank check.
     "torch.accelerator.set_device_idx": SkipFunctionVariable,
@@ -581,6 +583,7 @@ torch_c_binding_in_graph_functions = dict.fromkeys(
         "torch._C._accelerator_getDeviceIndex",
         "torch._C._accelerator_getStream",
         "torch._C._accelerator_getAllocatorSettings",
+        "torch._C._accelerator_ipcCollect",
         "torch._C._accelerator_setAllocatorSettings",
         "torch._C._accelerator_setStream",
         "torch._C._accelerator_synchronizeDevice",
@@ -1191,6 +1194,7 @@ torch_c_binding_in_graph_functions = dict.fromkeys(
         "torch._C._nn._test_optional_filled_intlist",
         "torch._C._nn._test_optional_floatlist",
         "torch._C._nn._test_optional_intlist",
+        "torch._C._nn._test_optional_tensorlist",
         "torch._C._nn._test_string_default",
         "torch._C._nn._test_warn_in_autograd",
         "torch._C._nn._upsample_bicubic2d_aa",
@@ -1500,35 +1504,41 @@ torch_c_binding_in_graph_functions = dict.fromkeys(
         "torch._C._will_engine_execute_node",
         "torch._C._wrap_tensor_impl",
         "torch._C._xpu_beginAllocateCurrentThreadToPool",
+        "torch._C._xpu_canDeviceAccessPeer",
+        "torch._C._xpu_changeCurrentAllocator",
         "torch._C._xpu_checkPoolLiveAllocations",
+        "torch._C._xpu_customAllocator",
         "torch._C._xpu_emptyCache",
         "torch._C._xpu_endAllocateToPool",
-        "torch._C._xpu_free_and_remove_deleter",
         "torch._C._xpu_exchangeDevice",
+        "torch._C._xpu_free_and_remove_deleter",
+        "torch._C._xpu_getAllocator",
         "torch._C._xpu_getArchFlags",
+        "torch._C._xpu_getCheckpointState",
         "torch._C._xpu_getCurrentStream",
         "torch._C._xpu_getCurrentRawStream",
-        "torch._C._xpu_getCheckpointState",
         "torch._C._xpu_getDeviceCount",
         "torch._C._xpu_getDevice",
         "torch._C._xpu_getMemoryInfo",
         "torch._C._xpu_getStreamFromExternal",
         "torch._C._xpu_graph_pool_handle",
         "torch._C._xpu_has_standard_deleter",
+        "torch._C._xpu_isCurrentStreamCapturing",
         "torch._C._xpu_isHistoryEnabled",
         "torch._C._xpu_isInBadFork",
         "torch._C._xpu_init",
-        "torch._C._xpu_memorySnapshot",
         "torch._C._xpu_maybeExchangeDevice",
+        "torch._C._xpu_memorySnapshot",
         "torch._C._xpu_memoryStats",
         "torch._C._xpu_recordMemoryHistory",
         "torch._C._xpu_releasePool",
         "torch._C._xpu_resetAccumulatedMemoryStats",
         "torch._C._xpu_resetPeakMemoryStats",
         "torch._C._xpu_setCheckpointPoolState",
+        "torch._C._xpu_setMemoryFraction",
         "torch._C._xpu_setStream",
+        "torch._C._xpu_sleep",
         "torch._C._xpu_synchronize",
-        "torch._C._xpu_xpuCachingAllocator_raw_delete",
         "torch._C.autocast_decrement_nesting",
         "torch._C.autocast_increment_nesting",
         "torch._C.clear_autocast_cache",
@@ -1833,6 +1843,7 @@ torch_c_binding_in_graph_functions = dict.fromkeys(
         "torch._test_functorch_fallback",
         "torch._test_serialization_subcmul",
         "torch._to_cpu",
+        "torch._to_dtype_rounded",
         "torch._to_functional_tensor",
         "torch._to_sparse_semi_structured",
         "torch._transform_bias_rescale_qkv",
@@ -3072,18 +3083,33 @@ torch_non_c_binding_in_graph_functions = dict.fromkeys(
         "torch.tensordot",
         "torch.unique_consecutive",
         "torch.use_deterministic_algorithms",
+        "torch.xpu._device_count_zes",
+        "torch.xpu._enum_zes_device_infos",
         "torch.xpu._get_device",
         "torch.xpu._get_generator",
+        "torch.xpu._get_pyzes_version",
         "torch.xpu._get_rng_state_offset",
+        "torch.xpu._get_zes_device_info",
+        "torch.xpu._get_zes_engine_handle",
+        "torch.xpu._get_zes_frequency_handle",
+        "torch.xpu._get_zes_power_handle",
+        "torch.xpu._get_zes_temperature_handle",
+        "torch.xpu._import_pyzes",
         "torch.xpu._is_compiled",
         "torch.xpu._lazy_call",
         "torch.xpu._lazy_init",
+        "torch.xpu._raw_device_count_zes",
         "torch.xpu._set_rng_state_offset",
         "torch.xpu._set_stream_by_id",
+        "torch.xpu._sleep",
         "torch.xpu._utils._get_device_index",
+        "torch.xpu._zes_check",
+        "torch.xpu._zes_get_memory_handle",
+        "torch.xpu.can_device_access_peer",
         "torch.xpu.current_device",
         "torch.xpu.current_stream",
         "torch.xpu.device_count",
+        "torch.xpu.device_memory_used",
         "torch.xpu.get_arch_list",
         "torch.xpu.get_device_capability",
         "torch.xpu.get_device_name",
@@ -3091,12 +3117,19 @@ torch_non_c_binding_in_graph_functions = dict.fromkeys(
         "torch.xpu.get_gencode_flags",
         "torch.xpu.get_stream_from_external",
         "torch.xpu.graphs.graph_pool_handle",
+        "torch.xpu.graphs.is_current_stream_capturing",
+        "torch.xpu.graphs.make_graphed_callables",
         "torch.xpu.init",
         "torch.xpu.is_available",
         "torch.xpu.is_bf16_supported",
         "torch.xpu.is_initialized",
+        "torch.xpu.memory._dump_snapshot",
+        "torch.xpu.memory._get_current_allocator",
         "torch.xpu.memory._record_memory_history",
+        "torch.xpu.memory._snapshot",
+        "torch.xpu.memory.change_current_allocator",
         "torch.xpu.memory.empty_cache",
+        "torch.xpu.memory.list_gpu_processes",
         "torch.xpu.memory.max_memory_allocated",
         "torch.xpu.memory.max_memory_reserved",
         "torch.xpu.memory.mem_get_info",
@@ -3107,6 +3140,7 @@ torch_non_c_binding_in_graph_functions = dict.fromkeys(
         "torch.xpu.memory.memory_stats",
         "torch.xpu.memory.reset_accumulated_memory_stats",
         "torch.xpu.memory.reset_peak_memory_stats",
+        "torch.xpu.memory.set_per_process_memory_fraction",
         "torch.xpu.random.initial_seed",
         "torch.xpu.random.seed_all",
         "torch.xpu.random.seed",
@@ -3475,13 +3509,6 @@ BUILTIN_SKIPLIST = (
     linecache,
 )
 
-# Builtin modules that should be skipped at the top-level (PEP 523 frame
-# evaluation) but inlined when called from code dynamo is already tracing.
-# For example, copy.deepcopy should be inlined when the user calls it inside
-# a compiled function, but copy module frames should be skipped when they
-# appear as top-level frames (e.g. called internally by autograd).
-BUILTIN_INLINE_WHEN_CALLED: set[str] = set()
-
 # third party libraries skiplist is defined by str, because users may not use these libraries.
 # we should use lazy import & skip in the future.
 THIRDPARTY_SKIPLIST = (
@@ -3817,8 +3844,14 @@ SKIP_DIRS = [
 ]
 SKIP_DIRS.extend(map(_as_posix_path, filter(None, map(_module_dir, BUILTIN_SKIPLIST))))
 
-BUILTIN_INLINE_WHEN_CALLED.update(
-    filter(None, (_module_dir(copy), _as_posix_path(_config_module.__file__)))
+# Builtin modules that should be skipped at the top-level (PEP 523 frame
+# evaluation) but inlined when called from code dynamo is already tracing.
+# For example, copy.deepcopy should be inlined when the user calls it inside
+# a compiled function, but copy module frames should be skipped when they
+# appear as top-level frames (e.g. called internally by autograd).
+# Preserve the previous set iteration order for custom filename matchers.
+BUILTIN_INLINE_WHEN_CALLED: tuple[str, ...] = tuple(
+    set(filter(None, (_module_dir(copy), _as_posix_path(_config_module.__file__))))
 )
 
 SKIP_DIRS_RE = re.compile(r"match nothing^")
@@ -3909,9 +3942,7 @@ def check_file(filename: str | None, is_inlined_call: bool = False) -> SkipResul
             return SkipResult(False, f"file matches LEGACY_MOD_INLINELIST ({d})")
     if is_inlined_call and is_torch_inline_allowed(filename):
         return SkipResult(False, f"file matches MOD_INLINELIST ({filename})")
-    if is_inlined_call and any(
-        filename.startswith(d) for d in BUILTIN_INLINE_WHEN_CALLED
-    ):
+    if is_inlined_call and filename.startswith(BUILTIN_INLINE_WHEN_CALLED):
         return SkipResult(
             False, f"file matches BUILTIN_INLINE_WHEN_CALLED ({filename})"
         )
@@ -4174,6 +4205,11 @@ def is_torch_inline_allowed(filename: str) -> bool:
 
 
 @functools.cache
+def _is_builtin_inline_when_called(filename: str, prefixes: tuple[str, ...]) -> bool:
+    return normalize_path_separator(filename).startswith(prefixes)
+
+
+@functools.cache
 def get_ngb_suppress_module_paths() -> set[str]:
     torch_dir = _module_dir(torch)
     if torch_dir is None:
@@ -4392,6 +4428,7 @@ def clear_lru_cache() -> None:
     torch._dynamo.trace_rules.get_tensor_method.cache_clear()
     torch._dynamo.trace_rules.get_legacy_mod_inlinelist.cache_clear()
     torch._dynamo.trace_rules.get_mod_inlinelist.cache_clear()
+    torch._dynamo.trace_rules._is_builtin_inline_when_called.cache_clear()
     torch._dynamo.trace_rules.get_ngb_suppress_module_paths.cache_clear()
     torch._dynamo.trace_rules.is_ngb_suppressed_module.cache_clear()
     torch._dynamo.trace_rules.dynamo_dir.cache_clear()
