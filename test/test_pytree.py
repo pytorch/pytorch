@@ -1,7 +1,9 @@
 # Owner(s): ["module: pytree"]
 
+import builtins
 import copy
 import enum
+import functools
 import inspect
 import os
 import pickle
@@ -88,6 +90,7 @@ class TestEnum(enum.Enum):
     A = auto()
 
 
+@instantiate_parametrized_tests
 class TestGenericPytree(TestCase):
     def test_aligned_public_apis(self):
         public_apis = python_pytree.__all__
@@ -889,6 +892,7 @@ class TestGenericPytree(TestCase):
             self.assertEqual(treespec, reconstructed)
 
 
+@instantiate_parametrized_tests
 class TestPythonPytree(TestCase):
     def test_leafspec_copy_pickle_no_deprecation_warning(self):
         # LeafSpec is @deprecated, so reconstructing it via copy/pickle used to
@@ -1750,6 +1754,7 @@ if cxx_pytree.tree_leaves(foo) != [foo]:
             self.assertEqual(python_pytree.key_get(tree, kp), val)
 
 
+@instantiate_parametrized_tests
 class TestCxxPytree(TestCase):
     def setUp(self):
         super().setUp()
@@ -1853,6 +1858,7 @@ class TestCxxPytree(TestCase):
             deque([GlobalDummyType(1, None)], maxlen=2),
             GlobalPoint(GlobalDummyType(1, None), 2),
             GlobalDummyType([GlobalDummyType(1, None)], {"a": GlobalDummyType(2, 3)}),
+            getattr(builtins, "frozendict", dict)(b=[1, 2], a=GlobalDummyType(3, None)),
         ],
     )
     def test_nested_custom_spec_polyfill(self, tree):
@@ -1868,6 +1874,9 @@ class TestCxxPytree(TestCase):
             tree, none_is_leaf=True, namespace="torch"
         )
         self.assertEqual(polyfill_leaves, leaves)
+        result = polyfill_spec.unflatten(leaves)
+        self.assertIs(type(result), type(tree))
+        self.assertEqual(result, tree)
         self.assertEqual(repr(polyfill_spec), expected_repr)
         self.assertEqual(polyfill_spec.flatten_up_to(tree), leaves)
 
@@ -1902,9 +1911,82 @@ class TestCxxPytree(TestCase):
         self.assertEqual(roundtrip_spec, spec)
 
 
-instantiate_parametrized_tests(TestGenericPytree)
-instantiate_parametrized_tests(TestPythonPytree)
-instantiate_parametrized_tests(TestCxxPytree)
+parametrize_matching_dict_type = parametrize(
+    "match_type",
+    [
+        dict,
+        OrderedDict,
+        functools.partial(defaultdict, None),
+        getattr(builtins, "frozendict", dict),
+    ],
+)
+
+
+@unittest.skipIf(not torch._has_frozendict, "requires builtins.frozendict")
+@instantiate_parametrized_tests
+class TestFrozenDictPytree(TestCase):
+    @parametrize_pytree_module
+    @parametrize("items", [[], [("b", [1, 2]), (3, (None, 4))]])
+    def test_roundtrip(self, pytree, items):
+        tree = builtins.frozendict(items)
+        leaves, spec = pytree.tree_flatten(tree)
+        self.assertFalse(spec.is_leaf())
+        self.assertEqual(spec.type, builtins.frozendict)
+        result = pytree.tree_unflatten(leaves, spec)
+        self.assertIs(type(result), builtins.frozendict)
+        self.assertEqual(list(result.items()), items)
+        self.assertEqual(hash(spec), hash(pytree.tree_structure(result)))
+        self.assertEqual(pytree.treespec_loads(pytree.treespec_dumps(spec)), spec)
+
+    @parametrize_pytree_module
+    def test_tree_map(self, pytree):
+        tree = builtins.frozendict(b=[1, 2], a=3)
+        result = pytree.tree_map(lambda x: x + 1, tree)
+        self.assertIs(type(result), builtins.frozendict)
+        self.assertEqual(list(result.items()), [("b", [2, 3]), ("a", 4)])
+
+    @parametrize_pytree_module
+    @parametrize_matching_dict_type
+    def test_flatten_up_to(self, pytree, match_type):
+        spec = pytree.tree_structure(builtins.frozendict(b=[1, 2], a=3))
+        self.assertEqual(spec.flatten_up_to(match_type(b=[4, 5], a=6)), [4, 5, 6])
+        self.assertEqual(spec.flatten_up_to(match_type(a=6, b=[4, 5])), [4, 5, 6])
+        with self.assertRaisesRegex(ValueError, "[Kk]eys? mismatch"):
+            spec.flatten_up_to(match_type(a=6, c=[4, 5]))
+
+    def test_key_paths(self):
+        tree = builtins.frozendict(b=[1, 2], a=3)
+        paths = python_pytree.tree_leaves_with_path(tree)
+        self.assertEqual(
+            [python_pytree.keystr(path) for path, _ in paths],
+            ["['b'][0]", "['b'][1]", "['a']"],
+        )
+        self.assertEqual(
+            [python_pytree.key_get(tree, path) for path, _ in paths], [1, 2, 3]
+        )
+
+    @parametrize_pytree_module
+    def test_tensor_leaves(self, pytree):
+        value = torch.randn(2)
+        tree = builtins.frozendict({("a", 1): value, None: value})
+        leaves, spec = pytree.tree_flatten(tree)
+        self.assertEqual(len(leaves), 2)
+        self.assertIs(leaves[0], value)
+        self.assertIs(leaves[1], value)
+        result = pytree.tree_unflatten(leaves, spec)
+        self.assertIs(result[("a", 1)], value)
+        self.assertIs(result[None], value)
+        self.assertEqual(list(result), [("a", 1), None])
+
+    @parametrize_pytree_module
+    def test_subclass_is_leaf(self, pytree):
+        class FrozenMapping(builtins.frozendict):
+            pass
+
+        tree = FrozenMapping(a=1)
+        leaves, spec = pytree.tree_flatten(tree)
+        self.assertTrue(spec.is_leaf())
+        self.assertIs(leaves[0], tree)
 
 
 if __name__ == "__main__":
