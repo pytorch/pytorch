@@ -44,19 +44,33 @@ from collections.abc import Generator, Sized
 from dataclasses import dataclass
 from enum import Enum
 from os.path import dirname, join
-from typing import Any, cast, Literal, NamedTuple, TYPE_CHECKING
+from typing import (
+    Any,
+    cast,
+    get_args,
+    Literal,
+    NamedTuple,
+    ParamSpec,
+    Protocol,
+    TYPE_CHECKING,
+    TypeVar,
+)
 from unittest.mock import patch
 
 import sympy
 
 import torch
 import torch.fx
+import torch.fx.traceback as fx_traceback  # noqa: F401 (used by _DISABLE_WRAPPER_TEMPLATE)
 import torch.utils._pytree as pytree
 import torch.utils.checkpoint
 from torch import _guards
 
 # see discussion at https://github.com/pytorch/pytorch/issues/120699
 from torch._C._dynamo.eval_frame import (  # noqa: F401
+    _call_disabled,
+    _get_disabled_region_run_only,
+    _set_disabled_region_run_only,
     get_eval_frame_isolate_recompiles_id,
     reset_code,
     set_code_exec_strategy,
@@ -92,7 +106,7 @@ from torch.export.dynamic_shapes import (
     _RelaxedConstraint,
     Constraint,
 )
-from torch.fx import GraphModule, traceback as fx_traceback
+from torch.fx import GraphModule
 from torch.fx.experimental._dynamism import (
     clone_and_convert_to_meta,
     track_dynamism_across_examples,
@@ -108,15 +122,9 @@ from torch.fx.experimental.symbolic_shapes import (
     DimDynamic,
     ShapeEnv,
 )
-from torch.fx.graph import _PyTreeCodeGen, _PyTreeInfo
 
 from . import config, convert_frame, distributed, external_utils, trace_rules, utils
-from ._export_signature import (
-    argument_names,
-    check_signature_rewritable,
-    check_user_input_output,
-    FlattenInputOutputSignature,
-)
+from ._export_signature import check_signature_rewritable, rewrite_signature
 from ._torch_patcher import TorchPatcher
 from .backends.registry import CompilerFn, lookup_backend
 from .code_context import code_context
@@ -130,12 +138,7 @@ from .exc import (
 )
 from .hooks import Hooks
 from .mutation_guard import GenerationTracker, install_generation_tagging_init
-from .utils import (
-    _get_error_on_graph_break,
-    _set_error_on_graph_break,
-    common_constant_types,
-    compile_times,
-)
+from .utils import _get_error_on_graph_break, _set_error_on_graph_break, compile_times
 
 
 if TYPE_CHECKING:
@@ -143,7 +146,6 @@ if TYPE_CHECKING:
 
     from torch._dynamo.package import CompilePackage
     from torch._dynamo.repro.after_dynamo import WrapBackendDebug
-    from torch._subclasses import fake_tensor
     from torch.export._trace import _DynamicShapesInput
     from torch.fx.node import Target
 
@@ -204,6 +206,7 @@ StanceStr = Literal[
     "eager_on_recompile",
     "fail_on_recompile",
 ]
+_VALID_STANCES: tuple[str, ...] = get_args(StanceStr)
 
 
 @dataclass
@@ -214,6 +217,12 @@ class DynamoStance:
 
 
 _stance = DynamoStance()
+# _callback_from_stance(None) for _stance, kept up to date by _set_stance. It's
+# what a disabled function installs while it runs.
+_disable_callback: DynamoCallback = None
+# Keeps _stance, _disable_callback and eval_frame.c's copy of the run-only flag
+# (for _call_disabled) in step when threads set the stance.
+_stance_lock = threading.Lock()
 _force_eager_nested_compile = threading.local()
 
 
@@ -233,7 +242,7 @@ def _is_eager_on_nested_compile() -> bool:
 
 
 def _set_stance(stance: DynamoStance) -> DynamoStance:
-    global _stance
+    global _stance, _disable_callback
 
     from torch._C._dynamo.eval_frame import get_eval_frame_callback
 
@@ -242,8 +251,16 @@ def _set_stance(stance: DynamoStance) -> DynamoStance:
     if callback is not False and callback is not None:
         raise RuntimeError("attempted to set_stance in a torch.compile region")
 
-    prior = _stance
-    _stance = stance
+    if stance.stance not in _VALID_STANCES:
+        valid = ", ".join(_VALID_STANCES)
+        raise RuntimeError(
+            f"invalid torch.compile stance '{stance.stance}', expected one of {valid}"
+        )
+    with _stance_lock:
+        prior = _stance
+        _stance = stance
+        _disable_callback = _callback_from_stance(None)
+        _set_disabled_region_run_only(stance.stance == "eager_on_recompile")
     return prior
 
 
@@ -346,7 +363,9 @@ class _FailOnRecompileCallback:
             _debug_get_cache_entry_list,
             _debug_get_precompile_entries,
         )
-        from torch._dynamo.guards import get_and_maybe_log_recompilation_reasons
+        from torch._dynamo._recompile_reasons import (
+            get_and_maybe_log_recompilation_reasons,
+        )
 
         message = (
             self._message_prefix
@@ -1633,63 +1652,235 @@ class DisableContext(_TorchDynamoContext):
                 f"A callable function is expected, but {type(fn)} is provided."
             )
 
-        def _fn(*args: Any, **kwargs: Any) -> Any:
-            # Hot path (e.g. around custom operators); keep it minimal.
-            prior = set_eval_frame(None)
-            try:
-                # disable => self.callback is None; _callback_from_stance(None) is
-                # None ("off") for most stances but False (run-only) for
-                # eager_on_recompile. Install only when non-None (skips the
-                # justknob-guarded _maybe_set_eval_frame on the common path).
-                callback = _callback_from_stance(self.callback)
-                if callback is not None:
-                    _maybe_set_eval_frame(callback)
-                try:
-                    # Only export needs the annotation work.
-                    if torch.compiler.is_exporting():
-                        fn_name = getattr(fn, "__name__", type(fn).__name__)
-                        # Skip annotation for __torch_dispatch__ (internal detail).
-                        if fn_name != "__torch_dispatch__":
-                            with fx_traceback.annotate(
-                                {
-                                    "_torchdynamo_disable": True,
-                                    "_torchdynamo_disable_recursive": True,
-                                    "_torchdynamo_disable_method": fn_name,
-                                }
-                            ):
-                                return fn(*args, **kwargs)
-                    return fn(*args, **kwargs)
-                finally:
-                    if callback is not None:
-                        set_eval_frame(None)
-            finally:
-                # Restore via _maybe_set_eval_frame so re-installing honors the
-                # enable_compiler_set_eval_frame killswitch; skip when prior None.
-                if prior is not None:
-                    _maybe_set_eval_frame(prior)
-
-        # Under some circumstances (e.g. precompile) we can end up calling @disable
-        # decorator in generated bytecode and trigger recompile. This is due to the
-        # fact that the old callback from torch.compile() is still active and under
-        # this circumstance we will trigger a failure with set_stance("fail_on_recompile").
-        # Therefore we want to skip calling into any frame in this case.
-        if self.wrapping:
-            _fn = functools.wraps(fn)(_fn)
-
-        _fn._torchdynamo_disable = True  # type: ignore[attr-defined]
-        _fn._torchdynamo_disable_msg = self.msg  # type: ignore[attr-defined]
-
-        # Save the function pointer to find the original callable while nesting
-        # of decorators.
-        _fn._torchdynamo_orig_callable = fn  # type: ignore[attr-defined]
-        _fn._torchdynamo_wrapper_id = id(_fn)  # type: ignore[attr-defined]
-
-        _fn._torchdynamo_disable_recursive = True  # type: ignore[attr-defined]
-
-        return _fn
+        return _disabled_wrapper(fn, msg=self.msg, wrapping=self.wrapping)
 
     def __reduce__(self) -> tuple[type[DisableContext], tuple[Any, ...]]:
         return (self.__class__, ())
+
+
+# The wrapper that runs fn with Dynamo disabled. It's generated from source so
+# that a hot callee such as a custom op kernel can get one that takes fn's own
+# parameters instead of forwarding *args, **kwargs (see _disabled_wrapper).
+# Internal names are prefixed so they can't collide with fn's parameters.
+# The generated code is compiled as this file at the template's line, so its
+# frames look like the rest of this module's: Dynamo skips them (code from
+# "<string>" is user code, which Dynamo would try to compile), stack-trace
+# filters that drop this module's frames drop them too, and tracebacks show the
+# template's lines.
+_DISABLE_WRAPPER_TEMPLATE_LINE = sys._getframe().f_lineno + 2
+_DISABLE_WRAPPER_TEMPLATE = """\
+def _make(_dynamo_fn, _dynamo_fn_name{default_params}):
+    def _fn({params}):
+        # Hot path (e.g. around custom operators); keep it minimal.
+        _dynamo_prior = set_eval_frame(None)
+        try:
+            # disable => no callback; _callback_from_stance(None) is None ("off")
+            # for most stances but False (run-only) for eager_on_recompile.
+            # Install only when non-None (skips the justknob-guarded
+            # _maybe_set_eval_frame on the common path).
+            _dynamo_callback = _disable_callback
+            if _dynamo_callback is not None:
+                _maybe_set_eval_frame(_dynamo_callback)
+            try:
+                # Only export needs the annotation work. Skip annotation for
+                # __torch_dispatch__ (internal detail). With no torch.compile or
+                # torch.export session running, _SESSIONS_ACTIVE skips the
+                # is_exporting() call.
+                if (
+                    torch.compiler._SESSIONS_ACTIVE
+                    and torch.compiler.is_exporting()
+                    and _dynamo_fn_name != "__torch_dispatch__"
+                ):
+                    with fx_traceback.annotate(
+                        {{
+                            "_torchdynamo_disable": True,
+                            "_torchdynamo_disable_recursive": True,
+                            "_torchdynamo_disable_method": _dynamo_fn_name,
+                        }}
+                    ):
+                        return _dynamo_fn({call_args})
+                return _dynamo_fn({call_args})
+            finally:
+                if _dynamo_callback is not None:
+                    set_eval_frame(None)
+        finally:
+            # Restore via _maybe_set_eval_frame so re-installing honors the
+            # enable_compiler_set_eval_frame killswitch; skip when prior None.
+            if _dynamo_prior is not None:
+                _maybe_set_eval_frame(_dynamo_prior)
+
+    return _fn
+"""
+
+
+def _function_forwarding_code(
+    fn: types.FunctionType, prefix: str, forbidden: frozenset[str]
+) -> tuple[str, str, dict[str, object]] | None:
+    """Source for a function that takes fn's parameters and passes them on,
+    avoiding the cost of forwarding ``*args, **kwargs``.
+
+    Reads ``fn.__code__`` and ``fn.__defaults__`` / ``fn.__kwdefaults__``
+    directly so annotations are never evaluated.
+
+    Returns ``(params, call_args, env)``: ``params`` declares fn's parameters,
+    with defaults bound to names in ``env``, and ``call_args`` passes them on,
+    positionally except for keyword-only ones. Names starting with ``prefix``
+    are left to the caller, except ``{prefix}default_*``, which ``env`` uses.
+    Returns None if fn has ``*args``, ``**kwargs``, positional-only
+    parameters, or a parameter named with ``prefix`` or in ``forbidden``.
+    """
+    co = fn.__code__
+    if co.co_posonlyargcount or (
+        co.co_flags & (inspect.CO_VARARGS | inspect.CO_VARKEYWORDS)
+    ):
+        return None
+    pos_names = co.co_varnames[: co.co_argcount]
+    kw_names = co.co_varnames[co.co_argcount : co.co_argcount + co.co_kwonlyargcount]
+    all_names = pos_names + kw_names
+    if any(
+        name.startswith(prefix) or name in forbidden or not name.isidentifier()
+        for name in all_names
+    ):
+        return None
+    pos_defaults = fn.__defaults__ or ()
+    if len(pos_defaults) > len(pos_names):
+        return None
+    kw_defaults = fn.__kwdefaults__ or {}
+    first_default = len(pos_names) - len(pos_defaults)
+    params: list[str] = []
+    call_args: list[str] = []
+    env: dict[str, object] = {}
+    for i, name in enumerate(pos_names):
+        if i < first_default:
+            params.append(name)
+        else:
+            env[f"{prefix}default_{name}"] = pos_defaults[i - first_default]
+            params.append(f"{name}={prefix}default_{name}")
+        call_args.append(name)
+    if kw_names:
+        params.append("*")
+        for name in kw_names:
+            if name in kw_defaults:
+                env[f"{prefix}default_{name}"] = kw_defaults[name]
+                params.append(f"{name}={prefix}default_{name}")
+            else:
+                params.append(name)
+            call_args.append(f"{name}={name}")
+    return ", ".join(params), ", ".join(call_args), env
+
+
+_P = ParamSpec("_P")
+_R = TypeVar("_R")
+
+
+class _DisableWrapperMaker(Protocol):
+    """The template's _make: returns a wrapper with fn's calling contract."""
+
+    def __call__(
+        self, fn: Callable[_P, _R], fn_name: str, /, *defaults: object
+    ) -> Callable[_P, _R]: ...
+
+
+@functools.cache
+def _disable_wrapper_factory(
+    params: str, call_args: str, default_names: tuple[str, ...]
+) -> _DisableWrapperMaker:
+    src = _DISABLE_WRAPPER_TEMPLATE.format(
+        params=params,
+        call_args=call_args,
+        default_params="".join(f", {name}" for name in default_names),
+    )
+    padded = "\n" * (_DISABLE_WRAPPER_TEMPLATE_LINE - 1) + src
+    namespace: dict[str, object] = {}
+    exec(compile(padded, __file__, "exec", dont_inherit=True), globals(), namespace)
+    return cast(_DisableWrapperMaker, namespace["_make"])
+
+
+@functools.cache
+def _disable_wrapper_names() -> frozenset[str]:
+    """The names the template's wrapper looks up, which fn's parameters can't
+    shadow: this module's globals (looked up at call time, so they can be
+    patched) and attribute names, which are harmless to include."""
+    make = _disable_wrapper_factory("*args, **kwargs", "*args, **kwargs", ())
+    consts = cast(types.FunctionType, make).__code__.co_consts
+    (code,) = [c for c in consts if isinstance(c, types.CodeType)]
+    return frozenset(code.co_names)
+
+
+def _disabled_wrapper(
+    fn: Callable[_P, _R],
+    *,
+    msg: str | None = None,
+    wrapping: bool = True,
+    explicit_signature: bool = False,
+) -> Callable[_P, _R]:
+    """Returns a wrapper that runs fn with Dynamo disabled (see DisableContext,
+    which unwraps fn first; this doesn't). With explicit_signature, the wrapper
+    takes fn's own parameters when it can instead of forwarding
+    ``*args, **kwargs``, which saves ~100ns per call on a hot callee.
+    """
+    params = call_args = "*args, **kwargs"
+    defaults: dict[str, object] = {}
+    explicit = False
+    # Only a plain function's signature is what it accepts, rather than what it
+    # wraps (__wrapped__) or claims (__signature__).
+    if (
+        explicit_signature
+        and isinstance(fn, types.FunctionType)
+        and not hasattr(fn, "__signature__")
+    ):
+        code = _function_forwarding_code(fn, "_dynamo_", _disable_wrapper_names())
+        if code is not None:
+            params, call_args, defaults = code
+            explicit = True
+    make = _disable_wrapper_factory(params, call_args, tuple(defaults))
+    fn_name = getattr(fn, "__name__", type(fn).__name__)
+    _fn = make(fn, fn_name, *defaults.values())
+
+    # Under some circumstances (e.g. precompile) we can end up calling @disable
+    # decorator in generated bytecode and trigger recompile. This is due to the
+    # fact that the old callback from torch.compile() is still active and under
+    # this circumstance we will trigger a failure with set_stance("fail_on_recompile").
+    # Therefore we want to skip calling into any frame in this case.
+    if wrapping:
+        _fn = functools.wraps(fn)(_fn)
+    elif explicit:
+        # Argument errors are raised by the wrapper, so it needs fn's name.
+        _fn.__name__ = fn_name
+        _fn.__qualname__ = getattr(fn, "__qualname__", fn_name)
+
+    _fn._torchdynamo_disable = True  # type: ignore[attr-defined]
+    _fn._torchdynamo_disable_msg = msg  # type: ignore[attr-defined]
+
+    # Save the function pointer to find the original callable while nesting
+    # of decorators.
+    _fn._torchdynamo_orig_callable = fn  # type: ignore[attr-defined]
+    _fn._torchdynamo_wrapper_id = id(_fn)  # type: ignore[attr-defined]
+
+    _fn._torchdynamo_disable_recursive = True  # type: ignore[attr-defined]
+
+    return _fn
+
+
+def _disable_compiled_graph(fn: Callable[..., Any], reason: str) -> Callable[..., Any]:
+    """
+    disable() for Dynamo-compiled graphs, which are called on every compiled
+    frame, using a cheaper C wrapper with simplifications. It never needs to
+    bind as a method, since graphs are only called as plain functions (by
+    Dynamo-generated bytecode and specialized_dispatch). Unlike disable(), the
+    wrapper bypasses the enable_compiler_set_eval_frame killswitch, both when
+    disabling and when restoring the eval frame. Export is checked once, when
+    the graph is wrapped. Export and nn.Module graphs (which must go through
+    Module.__call__) keep the Python wrapper.
+    """
+    disabled = DisableContext(msg=reason)(fn)
+    if torch.compiler.is_exporting() or isinstance(disabled, torch.nn.Module):
+        return disabled
+
+    wrapper = functools.partial(_call_disabled, innermost_fn(disabled))
+    functools.update_wrapper(wrapper, disabled)
+    wrapper._torchdynamo_wrapper_id = id(wrapper)  # type: ignore[attr-defined]
+    return wrapper
 
 
 def _optimize_catch_errors(
@@ -2034,100 +2225,6 @@ class ExportResult(NamedTuple):
     guards: _guards.GuardsSet
     # NB: Do not add new fields without overriding __iter__; people are
     # destructuring so it is BC-breaking
-
-
-def rewrite_signature(
-    f_sig: inspect.Signature,
-    graph: torch.fx.GraphModule,
-    fake_mode: fake_tensor.FakeTensorMode | fake_tensor.CppFakeTensorMode | None,
-    flat_args: list[Any],
-    in_spec: pytree.TreeSpec,
-    example_fake_inputs: list[Any],
-    graph_captured_input: Iterable[Any],
-    graph_captured_output: Iterable[Any] | None,
-    dynamo_traced_result: Any,
-    flat_args_dynamic_dims: list[set[int]],
-) -> torch.fx.GraphModule:
-    orig_args, orig_kwargs = pytree.tree_unflatten(flat_args, in_spec)
-
-    check_user_input_output(flat_args, UserErrorType.INVALID_INPUT)
-    flat_results_traced, out_spec_traced = pytree.tree_flatten(dynamo_traced_result)
-    check_user_input_output(flat_results_traced, UserErrorType.INVALID_OUTPUT)
-
-    def check_optional_input_and_error(f_sig: inspect.Signature) -> None:
-        # Check if function has optional input.
-        for name, param in f_sig.parameters.items():
-            if param.default is not inspect.Parameter.empty:
-                import torch._dynamo.graph_break_hints as graph_break_hints
-                from torch._dynamo.exc import unimplemented
-
-                log.error(
-                    "Parameter %s is optional with a default value of %s",
-                    name,
-                    param.default,
-                )
-                unimplemented(
-                    gb_type="rewrite_signature: cannot trace optional function input",
-                    context="",
-                    explanation=f"Parameter {name} is optional with a default value of {param.default}. This is not supported yet.",
-                    hints=[
-                        *graph_break_hints.SUPPORTABLE,
-                    ],
-                )
-
-    def produce_matching(
-        debug_type: str, sources: Iterable[Any], candidates: Iterable[Any]
-    ) -> list[int | None]:
-        matched_elements_positions: list[int | None] = []
-        dict_of_source_vals = {}
-        for i, val in enumerate(sources):
-            dict_of_source_vals[id(val)] = i
-
-        for val in candidates:
-            if isinstance(val, tuple(common_constant_types)):
-                matched_elements_positions.append(None)
-            elif id(val) not in dict_of_source_vals:
-                if debug_type == "inputs":
-                    check_optional_input_and_error(f_sig)
-                raise AssertionError(
-                    f"Unexpectedly found a {type(val)} in the {debug_type}.\n"
-                    'Please file an issue along with a paste of the logs from TORCH_LOGS="+export"',
-                )
-            else:
-                matched_elements_positions.append(dict_of_source_vals[id(val)])
-
-        return matched_elements_positions
-
-    matched_input_elements_positions = produce_matching(
-        "inputs", flat_args, graph_captured_input
-    )
-
-    if graph_captured_output is None:
-        raise AssertionError("graph_captured_output must not be None")
-    matched_output_elements_positions = produce_matching(
-        "outputs", list(graph_captured_output) + flat_args, flat_results_traced
-    )
-
-    new_graph = FlattenInputOutputSignature(
-        graph,
-        flat_args,
-        matched_input_elements_positions,  # type: ignore[arg-type]
-        flat_results_traced,
-        matched_output_elements_positions,  # type: ignore[arg-type]
-        example_fake_inputs,
-        flat_args_dynamic_dims,
-        fake_mode,
-    ).transform()
-
-    new_graph.graph._codegen = _PyTreeCodeGen(
-        _PyTreeInfo(
-            argument_names(f_sig, orig_args, orig_kwargs),
-            in_spec,
-            out_spec_traced,
-        )
-    )
-    new_graph.recompile()
-    return new_graph
 
 
 def export(

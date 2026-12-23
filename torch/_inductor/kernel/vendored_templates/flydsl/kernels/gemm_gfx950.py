@@ -1,6 +1,9 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2024-2026, Advanced Micro Devices, Inc. All rights reserved.
 
+import hashlib
+import inspect
+import sys
 from dataclasses import dataclass
 from typing import Any
 
@@ -498,10 +501,13 @@ def swizzled_contiguous_idx(idx0, idx1, layout, extent):
 
 # TODO: Move common ROCm synchronization and buffer-load helpers to FlyDSL.
 def __barrier(vmcnt=0):
+    # s_barrier does not wait for LDS reads. Wait for this wave's reads
+    # (lgkmcnt(0)) first, or a refill issued after the barrier can overwrite
+    # data that a queued read has not returned yet.
     llvm.InlineAsmOp(
         None,
         [],
-        f"s_waitcnt vmcnt({vmcnt})\n\ts_barrier",
+        f"s_waitcnt vmcnt({vmcnt}) lgkmcnt(0)\n\ts_barrier",
         "",
         has_side_effects=True,
     )
@@ -1668,6 +1674,10 @@ def gemm_hti_gfx950_kernel(
         b0 = load_b_fragment(0, 0, k_tile)
         a0 = load_a_fragment(0, 0, k_tile)
         async_load_a_to_lds(1, k_tile + 1, 1)
+        # The second group runs one barrier behind the first, so this barrier
+        # lets the first group refill B half 0 below. Finish the b0 reads
+        # first; s_barrier does not wait for LDS reads.
+        rocdl.s_waitcnt(lgkmcnt=0)
         rocdl.s_barrier()
         consume(k_tile, c00, a0, b0)
         rocdl.s_barrier()
@@ -1696,7 +1706,12 @@ def gemm_hti_gfx950_kernel(
             async_load_b_to_lds(1, next_k_tile, 0)
             __barrier(2 * half_ldg_b_iters + half_ldg_a_iters)
         consume(k_tile, c11, a1, b1)
-        if const_expr(not prefetch_next):
+        if const_expr(prefetch_next):
+            # Same for stage 1: the second group's barrier after this one lets
+            # the first group refill B half 0 of stage 1 below. Finish the b0
+            # reads here; they have had all of consume() to complete.
+            rocdl.s_waitcnt(lgkmcnt=0)
+        else:
             __waitcnt(0)
         rocdl.s_barrier()
 
@@ -1822,6 +1837,17 @@ def make_gemm_param_and_validate(m, n, k, kwargs):
     return result
 
 
+# FlyDSL 0.3.4.1 keys its disk cache for a launcher on the source that its
+# dependency scan reaches, and the scan skips helpers that are called only from
+# nested functions (buffer_load_lds_inline here, __barrier in the grouped
+# kernels). The launchers read this hash of the file, which FlyDSL adds to the
+# key, so an edit to any helper recompiles them instead of reusing old binaries.
+# Remove once PyTorch uses FlyDSL 0.5+, which keys its cache on the traced MLIR.
+_KERNEL_SOURCE_KEY = hashlib.sha256(
+    inspect.getsource(sys.modules[__name__]).encode()
+).hexdigest()
+
+
 @flyc.jit
 def gemm_gfx950(
     out: fx.Tensor,
@@ -1831,6 +1857,7 @@ def gemm_gfx950(
     stream: fx.Stream = fx.Stream(None),
 ):
     """Compute out[M, N] = a[M, K] @ b[K, N] with dynamic tensor layouts."""
+    _ = _KERNEL_SOURCE_KEY  # in the JIT cache key, see above
     _launch_gemm(out, a, b, out, param, stream)
 
 
@@ -1845,4 +1872,5 @@ def gemm_mxfp_gfx950(
     param: GemmGfx950Param,
     stream: fx.Stream = fx.Stream(None),
 ):
+    _ = _KERNEL_SOURCE_KEY  # in the JIT cache key, see above
     _launch_gemm(out, a, b, bias, param, stream, scale_a, scale_b)

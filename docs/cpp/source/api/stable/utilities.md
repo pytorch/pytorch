@@ -44,6 +44,27 @@ in PyTorch 2.16+ headers). `torch/csrc/stable/ops.h` also includes this header.
 :members:
 ```
 
+## SymInt Class
+
+```{doxygenclass} torch::stable::SymInt
+:members:
+```
+
+## Gradient Mode
+
+```{doxygenstruct} torch::stable::GradMode
+:members:
+```
+
+```{doxygenstruct} torch::stable::AutoGradMode
+```
+
+```{doxygenstruct} torch::stable::NoGradGuard
+```
+
+```{doxygenstruct} torch::stable::AutoFwGradMode
+```
+
 ## InferenceMode Class
 
 ```{doxygenclass} torch::stable::InferenceMode
