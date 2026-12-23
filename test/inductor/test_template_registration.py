@@ -1,6 +1,7 @@
 # Owner(s): ["module: inductor"]
 import torch._inductor.select_algorithm as select_algorithm
 from torch._inductor.codegen.cutedsl.cutedsl_template import CuteDSLTemplate
+from torch._inductor.codegen.gluon.gluon_template import GluonTemplate
 from torch._inductor.select_algorithm import ExternKernelChoice, TritonTemplate
 from torch._inductor.test_case import run_tests, TestCase
 
@@ -46,6 +47,23 @@ class TestRegistrationIdempotency(TestCase):
         CuteDSLTemplate(name=name, source="source A")
         with self.assertRaisesRegex(AssertionError, "duplicate template name"):
             CuteDSLTemplate(name=name, source="source B")
+
+    def test_gluon_template_reregistration_same_source(self):
+        name = "test_idempotent_gluon_template"
+        self.addCleanup(GluonTemplate.all_templates.pop, name, None)
+        self.addCleanup(TritonTemplate.all_templates.pop, name, None)
+        source = "placeholder gluon source"
+        GluonTemplate(name=name, grid=self._grid, source=source)
+        second = GluonTemplate(name=name, grid=self._grid, source=source)
+        self.assertIs(GluonTemplate.all_templates[name], second)
+
+    def test_gluon_template_reregistration_different_source_raises(self):
+        name = "test_conflicting_gluon_template"
+        self.addCleanup(GluonTemplate.all_templates.pop, name, None)
+        self.addCleanup(TritonTemplate.all_templates.pop, name, None)
+        GluonTemplate(name=name, grid=self._grid, source="source A")
+        with self.assertRaisesRegex(AssertionError, "duplicate template name"):
+            GluonTemplate(name=name, grid=self._grid, source="source B")
 
     def test_extern_kernel_reregistration_same_callable(self):
         name = "test_idempotent_extern_kernel"

@@ -1794,16 +1794,10 @@ class CachingAutotuner(KernelInterface):
 
         # Gluon needs its own ASTSource for the extended IR builder.
         ast_source_class = ASTSource
-        try:
-            from triton.experimental.gluon._runtime import (
-                GluonASTSource,
-                GluonJITFunction,
-            )
-        except ImportError:
-            pass
-        else:
-            if isinstance(self.fn, GluonJITFunction):
-                ast_source_class = GluonASTSource
+        if kernel_dsl_name(self.fn) == "gluon":
+            from triton.experimental.gluon._runtime import GluonASTSource
+
+            ast_source_class = GluonASTSource
 
         compile_args = (
             ast_source_class(
@@ -4178,6 +4172,8 @@ def hash_configs(configs: list[Config]):
             hasher.update(f"maxnreg={maxnreg}\n".encode())
         if (ctas_per_cga := config_ctas_per_cga(cfg)) is not None:
             hasher.update(f"ctas_per_cga={ctas_per_cga}\n".encode())
+        if (num_ctas := getattr(cfg, "num_ctas", 1)) != 1:
+            hasher.update(f"num_ctas={num_ctas}\n".encode())
         if num_cpu_threads := getattr(cfg, "num_cpu_threads", None):
             hasher.update(f"num_cpu_threads={num_cpu_threads}\n".encode())
         if extra_options := getattr(cfg, "extra_options", None):

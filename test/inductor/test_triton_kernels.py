@@ -3659,6 +3659,23 @@ def forward(self, x_1, output_1):
             self.assertEqual(config.ctas_per_cga, (2, 1, 1))
             self.assertEqual(config.kwargs, {"BLOCK": 64})
 
+    @unittest.skipIf(not has_triton_package(), "requires triton")
+    def test_config_to_dict_keeps_num_ctas(self):
+        import triton
+
+        from torch._inductor.runtime.triton_heuristics import (
+            config_from_dict,
+            config_to_dict,
+        )
+
+        self.assertNotIn("num_ctas", config_to_dict(triton.Config({"BLOCK": 64})))
+        cfg_dict = config_to_dict(triton.Config({"BLOCK": 64}, num_ctas=2))
+        self.assertEqual(cfg_dict["num_ctas"], 2)
+        for d in (cfg_dict, json.loads(json.dumps(cfg_dict))):
+            config = config_from_dict(d)
+            self.assertEqual(config.num_ctas, 2)
+            self.assertEqual(config.kwargs, {"BLOCK": 64})
+
     @requires_gpu
     def test_triton_kernel_strided_input_nonzero_offset(self):
         def f(inp):
