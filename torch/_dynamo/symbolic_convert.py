@@ -228,6 +228,7 @@ from .variables.object_protocol import (
     generic_getiter,
     generic_is_true,
     generic_setitem,
+    generic_size,
     mro_attr_source,
     mro_lookup,
     Py_TPFLAGS_MAPPING,
@@ -1342,6 +1343,9 @@ class InstructionTranslatorBase(
     # Does this tx currently have a child tx tracing?
     # Used to correctly implement should_compile_partial_graph
     is_child_tracer_active: bool
+    generated_items: list[VariableTracker] | None
+    generator_reconstruction_return_value: VariableTracker | None
+    is_inlining_dynamo_polyfill: bool
     debug_locals: list[tuple[VariableTracker, list[VariableTracker]]]
     package: CompilePackage | None
     latest_bytecode_queue: deque[str]
@@ -2214,7 +2218,14 @@ class InstructionTranslatorBase(
             raise AssertionError(
                 "expected inst.argval in self.cell_and_freevars() to be true"
             )
-        cell = self._cellvar(inst.argval)
+        name = inst.argval
+        cell = self._cellvar(name)
+        if self.output.side_effects.is_deleted_cell(cell):
+            # _PyEval_FormatExcUnbound
+            if name not in self.freevars():
+                self._raise_unbound_local_error(name)
+            msg = f"cannot access free variable '{name}' where it is not associated with a value in enclosing scope"
+            raise_observed_exception(NameError, self, args=[msg])
         contents_var = self.output.side_effects.load_cell(cell)
         self.push(contents_var)
 
@@ -3357,7 +3368,8 @@ class InstructionTranslatorBase(
         # side effects. We intentionally avoid tp_getattro_impl here because it
         # can trigger __getattr__, add graph nodes, or cause graph breaks.
         if self.output.side_effects.has_pending_mutation_of_attr(obj, name):
-            attr_var = self.output.side_effects.load_attr(obj, name)
+            # A pending delete is left for delattr to report as AttributeError.
+            attr_var = self.output.side_effects.load_attr(obj, name, deleted_ok=True)
             if isinstance(attr_var, TensorVariable):
                 self._maybe_emit_sync_dealloc(attr_var)
 
@@ -3738,7 +3750,8 @@ class InstructionTranslatorBase(
             # Frame N is returning. Let frame k be the deepest non-returning frame.
             # Add frame N's TOS to frame k's stack.
             # pop frame N stack except TOS
-            cg.extend_output(create_swap(current_num_stack))
+            if current_num_stack > 1:
+                cg.extend_output(create_swap(current_num_stack))
             for _ in range(current_num_stack - 1):
                 cg.append_output(create_instruction("POP_TOP"))
             cg.append_output(create_instruction("BUILD_LIST", arg=1))
@@ -4173,6 +4186,7 @@ class InstructionTranslatorBase(
                 kwdefaults,
                 closure,
                 ann,
+                is_dynamo_polyfill_function=self.is_inlining_dynamo_polyfill,
             )
         )
 
@@ -4548,11 +4562,8 @@ class InstructionTranslatorBase(
         )
 
     def GET_LEN(self, inst: Instruction) -> None:
-        tos = self.stack[-1]
-        if tos.is_python_constant():
-            self.push(VariableTracker.build(self, len(tos.as_python_constant())))
-        else:
-            self.push(tos.call_method(self, "__len__", [], {}))
+        # https://github.com/python/cpython/blob/v3.13.0/Python/bytecodes.c (GET_LEN)
+        self.push(generic_size(self, self.stack[-1]))
 
     # CPython tests these tp_flags bits, not isinstance. A type inherits only
     # one of them, from the first base in its MRO that has one.
@@ -5534,6 +5545,9 @@ class InstructionTranslatorBase(
         self.has_no_inlined_calls = True
         self.parent = None
         self.is_child_tracer_active = False
+        self.generated_items = None
+        self.generator_reconstruction_return_value = None
+        self.is_inlining_dynamo_polyfill = False
         self.debug_locals = []
 
         self.package = package
@@ -5847,13 +5861,27 @@ class InstructionTranslator(InstructionTranslatorBase):
             and (tos := self.stack[-1])
             and isinstance(tos, LocalGeneratorObjectVariable)
         ):
+            from torch._dynamo.side_effects import (
+                disallow_side_effects_in_generator,
+                GeneratorReconstructionMode,
+            )
+
+            mode = (
+                GeneratorReconstructionMode.TENSOR_ONLY
+                if tos.is_dynamo_polyfill()
+                else GeneratorReconstructionMode.STRICT
+            )
+            with disallow_side_effects_in_generator(self, mode=mode):
+                remaining_items = unpack_iterable(self, tos)
             self.stack[-1] = ListIteratorVariable(
-                unpack_iterable(self, tos),
+                remaining_items,
                 mutation_type=ValueMutationNew(),
             )
 
     def _return(self, inst: Instruction) -> None:
         self.replace_tos_if_return_is_generator()
+        if inst.opname == "RETURN_VALUE":
+            self.generator_reconstruction_return_value = self.stack[-1]
         if self.instruction_pointer is None:
             raise AssertionError(
                 "expected self.instruction_pointer is not None to be true"
@@ -6295,6 +6323,7 @@ class InliningInstructionTranslator(InstructionTranslatorBase):
             indexof=indexof,
         )
         self.funcvar = funcvar
+        self.is_inlining_dynamo_polyfill = funcvar.is_dynamo_polyfill()
         self.parent = parent
         self.num_calls = parent.num_calls
         self.symbolic_result = None
@@ -6504,6 +6533,7 @@ class InliningInstructionTranslator(InstructionTranslatorBase):
 
 
 class InliningGeneratorInstructionTranslator(InliningInstructionTranslator):
+    # pyrefly: ignore [bad-override]
     generated_items: list[VariableTracker]
 
     def __init__(self, *args: Any, **kwargs: Any) -> None:

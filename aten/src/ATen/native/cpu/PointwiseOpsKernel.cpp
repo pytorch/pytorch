@@ -1,5 +1,7 @@
 // Ternary and higher-order pointwise operations
 #define TORCH_ASSERT_NO_OPERATORS
+#include <cmath>
+
 #include <ATen/Dispatch.h>
 #include <ATen/native/PointwiseOps.h>
 #include <ATen/native/TensorIterator.h>
@@ -9,23 +11,78 @@
 namespace at::native {
 namespace {
 
-// `Vectorized` operator* followed by operator+ is two roundings and can never
-// be contracted, so the vectorized lambdas below have to match however the
-// compiler treated the scalar ones. clang and gcc contract into an FMA; MSVC
-// does not, because these kernels are built with /fp:strict (see
-// cmake/Codegen.cmake). This has to be a function rather than an `#if` in the
-// lambdas themselves: those are AT_DISPATCH macro arguments, and a preprocessor
-// directive inside a macro argument is undefined -- MSVC rejects it outright.
+// Match the CUDA kernel's rounding for real floating-point types: one FMA
+// for value=1 and value=-1, and otherwise round tensor1 * tensor2 before
+// scaling it. Both forms ask for the FMA explicitly, rather than relying
+// on the compiler to contract a multiply and an add.
 template <typename T>
-inline Vectorized<T> mul_add(
+inline T addcmul_scalar(T self, T tensor1, T tensor2, T value) {
+  if constexpr (std::is_floating_point_v<T>) {
+    if (value == T(1)) {
+      return std::fma(tensor1, tensor2, self);
+    }
+    if (value == T(-1)) {
+      return std::fma(-tensor1, tensor2, self);
+    }
+    return std::fma(value, tensor1 * tensor2, self);
+  } else {
+    return self + value * tensor1 * tensor2;
+  }
+}
+
+template <typename T>
+constexpr bool kHasVecFma =
+#if defined(CPU_CAPABILITY_AVX2) || defined(CPU_CAPABILITY_AVX512) || \
+    defined(CPU_CAPABILITY_ZVECTOR) || defined(__aarch64__)
+    true;
+#elif defined(CPU_CAPABILITY_VSX)
+    std::is_same_v<T, double>;
+#else
+    false;
+#endif
+
+// Generic vec::fmadd falls back to unfused a * b + c on targets without a
+// specialization (x86 DEFAULT, VSX float), which would disagree with
+// addcmul_scalar's std::fma and with compiled Inductor CPU code.
+template <typename T>
+inline Vectorized<T> fused_mul_add(
     const Vectorized<T>& a,
     const Vectorized<T>& b,
-    const Vectorized<T>& acc) {
-#if defined(_MSC_VER)
-  return a * b + acc;
-#else
-  return vec::fmadd(a, b, acc);
-#endif
+    const Vectorized<T>& c) {
+  if constexpr (!std::is_floating_point_v<T> || kHasVecFma<T>) {
+    return vec::fmadd(a, b, c);
+  } else {
+    __at_align__ T va[Vectorized<T>::size()];
+    __at_align__ T vb[Vectorized<T>::size()];
+    __at_align__ T vc[Vectorized<T>::size()];
+    a.store(va);
+    b.store(vb);
+    c.store(vc);
+    for (int i = 0; i != Vectorized<T>::size(); i++) {
+      va[i] = std::fma(va[i], vb[i], vc[i]);
+    }
+    return Vectorized<T>::loadu(va);
+  }
+}
+
+template <typename T>
+inline Vectorized<T> addcmul_vec(
+    const Vectorized<T>& self,
+    const Vectorized<T>& tensor1,
+    const Vectorized<T>& tensor2,
+    const Vectorized<T>& value_vec,
+    T value) {
+  if constexpr (std::is_floating_point_v<T>) {
+    if (value == T(1)) {
+      return fused_mul_add(tensor1, tensor2, self);
+    }
+    if (value == T(-1)) {
+      return fused_mul_add(tensor1.neg(), tensor2, self);
+    }
+    return fused_mul_add(value_vec, tensor1 * tensor2, self);
+  } else {
+    return fused_mul_add(value_vec * tensor1, tensor2, self);
+  }
 }
 
 void addcmul_cpu_kernel(TensorIteratorBase& iter, const Scalar& value) {
@@ -37,7 +94,8 @@ void addcmul_cpu_kernel(TensorIteratorBase& iter, const Scalar& value) {
       cpu_kernel_vec(
           iter,
           [=](scalar_t self_val, scalar_t t1_val, scalar_t t2_val) -> scalar_t {
-            return float(self_val) + float_val * float(t1_val) * float(t2_val);
+            return addcmul_scalar<float>(
+                float(self_val), float(t1_val), float(t2_val), float_val);
           },
           [=](Vectorized<scalar_t> self_vec,
             Vectorized<scalar_t> t1_vec,
@@ -45,8 +103,8 @@ void addcmul_cpu_kernel(TensorIteratorBase& iter, const Scalar& value) {
             auto [self_vec0, self_vec1] = convert_to_float<scalar_t>(self_vec);
             auto [t1_vec0, t1_vec1] = convert_to_float<scalar_t>(t1_vec);
             auto [t2_vec0, t2_vec1] = convert_to_float<scalar_t>(t2_vec);
-            self_vec0 = mul_add(float_vec * t1_vec0, t2_vec0, self_vec0);
-            self_vec1 = mul_add(float_vec * t1_vec1, t2_vec1, self_vec1);
+            self_vec0 = addcmul_vec(self_vec0, t1_vec0, t2_vec0, float_vec, float_val);
+            self_vec1 = addcmul_vec(self_vec1, t1_vec1, t2_vec1, float_vec, float_val);
             return convert_from_float<scalar_t>(self_vec0, self_vec1);
           });
     });
@@ -58,12 +116,12 @@ void addcmul_cpu_kernel(TensorIteratorBase& iter, const Scalar& value) {
       cpu_kernel_vec(
           iter,
           [=](scalar_t self_val, scalar_t t1_val, scalar_t t2_val) -> scalar_t {
-            return self_val + scalar_val * t1_val * t2_val;
+            return addcmul_scalar(self_val, t1_val, t2_val, scalar_val);
           },
           [=](Vectorized<scalar_t> self_vec,
               Vectorized<scalar_t> t1_vec,
               Vectorized<scalar_t> t2_vec) {
-            return mul_add(scalar_vec * t1_vec, t2_vec, self_vec);
+            return addcmul_vec(self_vec, t1_vec, t2_vec, scalar_vec, scalar_val);
           });
     });
   }

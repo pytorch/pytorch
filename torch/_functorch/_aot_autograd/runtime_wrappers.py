@@ -2851,18 +2851,12 @@ class _AutogradForwardEpilogue:
                 if info.mutates_metadata and not info.mutates_data:
                     raw_returns[i] = TensorAlias(raw_returns[i])
 
-            if config.debug_assert:
-                user_mutated_inputs_raw = raw_returns[0:num_mutated_runtime_inps]
-                mut_inp_infos = [
-                    x
-                    for x in self.metadata.input_info
-                    if x.mutates_data or x.mutates_metadata
-                ]
-                if len(user_mutated_inputs_raw) != len(mut_inp_infos):
-                    raise AssertionError(
-                        "expected len(user_mutated_inputs_raw) == len(mut_inp_infos), "
-                        f"got {len(user_mutated_inputs_raw)} != {len(mut_inp_infos)}"
-                    )
+        # detach() removes view metadata while sharing the version counter
+        # with tensors saved for backward. _unsafe_view would lose that check.
+        # The custom Function attaches its backward edge after forward returns.
+        for idx in self.metadata.detach_in_forward_indices:
+            ri = num_mutated_runtime_inps + idx
+            raw_returns[ri] = raw_returns[ri].detach()
 
         if self.metadata.num_unsafe_view_outputs > 0:
             for idx in self.metadata.unsafe_view_out_indices:
@@ -3661,6 +3655,10 @@ class _AOTDispatchAutogradFunctionFactory:
                 if info.mutates_metadata and not info.mutates_data:
                     buf.writeline(f"raw_returns[{i}] = TensorAlias(raw_returns[{i}])")
 
+            for idx in fw_metadata.detach_in_forward_indices:
+                ri = num_mutated_runtime_inps + idx
+                buf.writeline(f"raw_returns[{ri}] = raw_returns[{ri}].detach()")
+
             if fw_metadata.num_unsafe_view_outputs > 0:
                 for idx in fw_metadata.unsafe_view_out_indices:
                     ri = num_mutated_runtime_inps + idx
@@ -3708,18 +3706,6 @@ class _AOTDispatchAutogradFunctionFactory:
             raw_returns = list(fw_outs[:num_forward_returns])
             fw_outs_not_requiring_grad = _codegen_transform_raw_returns(raw_returns)
             if do_debug_assert:
-                if num_mutated_runtime_inps > 0:
-                    user_mutated_inputs_raw = raw_returns[0:num_mutated_runtime_inps]
-                    mut_inp_infos = [
-                        x
-                        for x in fw_metadata.input_info
-                        if x.mutates_data or x.mutates_metadata
-                    ]
-                    if len(user_mutated_inputs_raw) != len(mut_inp_infos):
-                        raise AssertionError(
-                            f"expected len(user_mutated_inputs_raw) == len(mut_inp_infos), "
-                            f"got {len(user_mutated_inputs_raw)} != {len(mut_inp_infos)}"
-                        )
                 if num_outputs_aliased > 0:
                     intermediates_raw = raw_returns[
                         num_mutated_runtime_inps + num_outputs :
@@ -3830,10 +3816,11 @@ class _AOTDispatchAutogradFunctionFactory:
                 )
                 CompiledFunction.compiled_bw = compiled_bw
 
+                # Reading a config is slow for a per-call path, so do it last.
                 if (
-                    torch._functorch.config.donated_buffer
-                    and not saved_tensors_use_once
+                    not saved_tensors_use_once
                     and fw_metadata.bw_donated_idxs != []
+                    and torch._functorch.config.donated_buffer
                 ):
                     torch._check(
                         False,
