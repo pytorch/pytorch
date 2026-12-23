@@ -765,7 +765,7 @@ class TestCKBackend(TestCase):
 
     @unittest.skipIf(not torch.version.hip, "ROCM only")
     @unittest.mock.patch.dict(os.environ, _test_env)
-    @parametrize("case", ("sliced_a", "sliced_b", "padded"))
+    @parametrize("case", ("sliced_a", "sliced_b", "padded", "bmm_output"))
     def test_bmm_non_dense_batch_stride(self, case):
         """CK bmm whose operands' batch stride is not M*K / N*K"""
         opts = {"device": "cuda", "dtype": torch.bfloat16}
@@ -782,7 +782,10 @@ class TestCKBackend(TestCase):
             # comprehensive padding widens the K=1100 row stride of both operands
             x = (a[:, :M] * 2).relu()
             w = (b[:, :N] - 1).sigmoid().transpose(1, 2)
-            return torch.bmm(x, w)
+            out = torch.bmm(x, w)
+            # nodes returned from the graph opt out of padding, so CK is built for
+            # dense operands; with no ATen fallback they must not be padded later
+            return out if case == "bmm_output" else out.relu().amax(-1)
 
         with (
             config.patch(
@@ -792,7 +795,7 @@ class TestCKBackend(TestCase):
                     "compile_threads": 2,
                     "rocm.ck_max_profiling_configs": 2,
                     "rocm.ck_dir": self.ck_dir,
-                    "comprehensive_padding": case == "padded",
+                    "comprehensive_padding": case in ("padded", "bmm_output"),
                     "padding_alignment_bytes": 128,
                 }
             ),

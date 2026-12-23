@@ -4903,6 +4903,16 @@ class AlgorithmSelectorCache(PersistentCache):
         for preprocessing_fn in self.preprocessing_fns:
             choices = preprocessing_fn(choices)
 
+        choices = [choice for choice in choices if choice.is_layout_compatible()]
+        if not any(isinstance(choice, ExternKernelCaller) for choice in choices):
+            # With no extern fallback, a later freeze that disagrees with a
+            # snapshot (e.g. finalize() padding an input) would leave no valid
+            # choice, so commit still-flexible inputs to the snapshot now.
+            for choice in choices:
+                if choice.is_layout_compatible():
+                    choice.freeze_inputs_to_snapshot()
+            choices = [choice for choice in choices if choice.is_layout_compatible()]
+
         # Apply benchmark_with_cudagraphs to all choices
         if benchmark_with_cudagraphs:
             for choice in choices:
@@ -5102,6 +5112,14 @@ class AlgorithmSelectorCache(PersistentCache):
             best_config_future=best_config_future,
             is_collective=is_collective,
         )
+        choices = [choice for choice in choices if choice.is_layout_compatible()]
+        if not choices:
+            raise self.create_no_valid_choices(
+                name, "Input layouts changed during autotuning."
+            )
+        timings = {
+            choice: time for choice, time in timings.items() if choice in choices
+        }
         # if timings is empty, we really have no choice but to return a semi-random
         # choice. returning the first `ExternKernelCaller` is probably the safest bet
         # in this case, since it will generally be the ATen kernel. if there are no
@@ -7171,7 +7189,8 @@ def should_use_layout_constraints(node):
 def get_strides_with_layout_constraints(node):
     if should_use_layout_constraints(node):
         return V.graph.buffer_layout_constraints[node.get_name()].stride
-    return node.get_stride()
+    # only used for benchmark input generation and logging, so a hint is fine
+    return node.get_stride_hint()
 
 
 class SymbolicGridFn:
