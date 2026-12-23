@@ -22828,7 +22828,7 @@ class _ScalarAddSubPrecisionTestBase(TorchTestCase):
                 check()
 
 
-if RUN_CPU or (RUN_GPU and GPU_TYPE == "cuda") or HAS_MPS:
+if RUN_CPU or RUN_GPU or HAS_MPS:
 
     class ScalarAddSubPrecisionTest(_ScalarAddSubPrecisionTestBase):
         hw_classification = HardwareClassification.ACCELERATOR
@@ -22839,6 +22839,12 @@ if RUN_CPU or (RUN_GPU and GPU_TYPE == "cuda") or HAS_MPS:
         @parametrize("op", (operator.add, operator.sub), name_fn=lambda op: op.__name__)
         def test_literal(self, device, dtype, emulate, strict, op):
             self._check_supported_dtype(device, dtype)
+            if (
+                torch.device(device).type == "xpu"
+                and emulate
+                and dtype in (torch.bfloat16, torch.float16)
+            ):
+                self.skipTest("https://github.com/intel/torch-xpu-ops/issues/6971")
             x = torch.tensor(
                 [-2048, -256, -0.01, -0.009, 0, 0.009, 0.01, 0.1, 256, 2048],
                 device=device,
@@ -22867,6 +22873,7 @@ if RUN_CPU or (RUN_GPU and GPU_TYPE == "cuda") or HAS_MPS:
                     torch.compile(fn, fullgraph=True)(x), fn(x), atol=0, rtol=0
                 )
 
+        @skipIfXpu(msg="https://github.com/intel/torch-xpu-ops/issues/6971")
         @dtypes(torch.bfloat16, torch.float16)
         @parametrize("op", (operator.add, operator.sub), name_fn=lambda op: op.__name__)
         def test_rounding_and_tensor_constants(self, device, dtype, op):
@@ -22905,6 +22912,7 @@ if RUN_CPU or (RUN_GPU and GPU_TYPE == "cuda") or HAS_MPS:
 
             self._check_precision_configs(device, check)
 
+        @skipIfXpu(msg="https://github.com/intel/torch-xpu-ops/issues/6971")
         @dtypes(torch.bfloat16, torch.float16)
         @parametrize("op", (operator.add, operator.sub), name_fn=lambda op: op.__name__)
         def test_gradients(self, device, dtype, op):
@@ -22931,24 +22939,21 @@ if RUN_CPU or (RUN_GPU and GPU_TYPE == "cuda") or HAS_MPS:
 
             self._check_precision_configs(device, check)
 
-    _scalar_add_sub_devices = (
-        (("cpu",) if RUN_CPU else ())
-        + ((GPU_TYPE,) if RUN_GPU and GPU_TYPE == "cuda" else ())
-        + (("mps",) if HAS_MPS else ())
-    )
     instantiate_device_type_tests(
         ScalarAddSubPrecisionTest,
         globals(),
-        only_for=_scalar_add_sub_devices,
+        except_for=() if RUN_CPU else ("cpu",),
         allow_mps=True,
+        allow_xpu=True,
     )
 
 
-if RUN_GPU and GPU_TYPE == "cuda":
+if RUN_GPU:
 
     class CudaScalarAddSubPrecisionTest(_ScalarAddSubPrecisionTestBase):
-        hw_classification = HardwareClassification.CUDA
+        hw_classification = HardwareClassification.ACCELERATOR
 
+        @skipIfXpu(msg="https://github.com/intel/torch-xpu-ops/issues/6971")
         @dtypes(torch.bfloat16, torch.float16)
         def test_add_alpha(self, device, dtype):
             x = torch.linspace(-0.1, 0.1, 1024, device=device).to(dtype)
@@ -22977,6 +22982,7 @@ if RUN_GPU and GPU_TYPE == "cuda":
 
             self._check_precision_configs(device, check)
 
+        @skipIfXpu(msg="https://github.com/intel/torch-xpu-ops/issues/6971")
         @dtypes(torch.bfloat16, torch.float16)
         @parametrize("op", (operator.add, operator.sub), name_fn=lambda op: op.__name__)
         def test_symbolic(self, device, dtype, op):
@@ -22995,7 +23001,10 @@ if RUN_GPU and GPU_TYPE == "cuda":
             self._check_precision_configs(device, check)
 
     instantiate_device_type_tests(
-        CudaScalarAddSubPrecisionTest, globals(), only_for="cuda"
+        CudaScalarAddSubPrecisionTest,
+        globals(),
+        except_for=("cpu", "mps"),
+        allow_xpu=True,
     )
 
 
@@ -25446,10 +25455,10 @@ if RUN_GPU:
             self.assertEqual(result, fn(y, x), atol=1e-4, rtol=1e-4)
             self.assertIn("reduction_hint=ReductionHint.OUTER", " ".join(code))
 
-        @unittest.skipIf(
-            GPU_TYPE != "cuda" or torch.version.hip is not None,
-            "the small-k topk decomposition is CUDA-only",
-        )
+        @unittest.skipIf(GPU_TYPE not in ("cuda", "xpu"), "needs CUDA or XPU")
+        @skipIfRocm(msg="the small-k topk decomposition is not measured on ROCm")
+        # https://github.com/intel/torch-xpu-ops/issues/6848
+        @(unittest.expectedFailure if GPU_TYPE == "xpu" else lambda fn: fn)
         def test_topk_small_k(self):
             def reference(x, k, dim):
                 # Stable descending order; as in ATen, NaN ranks highest and
