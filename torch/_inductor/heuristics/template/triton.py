@@ -25,6 +25,7 @@ from torch.utils._triton import has_triton_stable_tma_api
 
 from ... import config
 from ...autows_utils import has_two_ctas, meta_ws_enabled
+from ...ir import fixed_layout_snapshot
 from ...kernel.bmm import bmm_template
 from ...kernel.mm import (
     blackwell_ws_persistent_tma_mm_template,
@@ -3688,7 +3689,7 @@ class TMATemplateConfigMixin(TMAWorkspaceMixin, MMTemplateConfigMixin):
             # outer stride whose hint is 1 as unaligned.
             stride = [
                 V.graph.sizevars.replace_backed_symbols_with_hints(st)
-                for st in node.get_stride_hint()
+                for st in fixed_layout_snapshot(node).stride
             ]
             inner = tma_inner_dim(stride)
             if inner is None:

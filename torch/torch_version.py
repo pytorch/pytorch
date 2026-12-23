@@ -52,8 +52,9 @@ class TorchVersion(str):
             if not isinstance(e, InvalidVersion):
                 raise
             # Fall back to regular string comparison if dealing with an invalid
-            # version like 'parrot'
-            return getattr(super(), method)(cmp)
+            # version like 'parrot'. Names str instead of calling super() because
+            # Dynamo cannot trace a bare super() call on Python 3.12+.
+            return getattr(str, method)(self, cmp)
 
 
 for cmp_method in ["__gt__", "__lt__", "__eq__", "__ge__", "__le__"]:

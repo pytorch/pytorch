@@ -24,6 +24,10 @@ from torch.utils._triton import has_triton
 
 logger = logging.getLogger(__name__)
 
+_ROCM_VERSION = tuple(int(v) for v in (torch.version.rocm or "0.0").split(".")[:2])
+# ROCm >= 10.4 rocSHMEM reduce, alltoall and broadcast take no team and use the world team.
+_ROCSHMEM_IMPLICIT_TEAM = _ROCM_VERSION >= (10, 4)
+
 
 class RocshmemLibFinder:
     """
@@ -111,8 +115,8 @@ class RocshmemLibFinder:
 # like the rocSHMEM reduce wrappers do. Triton links this textual IR before the
 # device bitcode and sets its target and datalayout. The wrapper names must contain
 # "rocshmem", or Triton will not link the device bitcode (see requires_rocshmem).
-# TODO: Temporary. Remove once rocSHMEM exports extern "C" alltoall/broadcast APIs
-# that use the default ctx and team, like its reduce wrappers (WRAP_REDUCE_OP).
+# TODO: ROCm >= 10.4 rocSHMEM exports alltoall/broadcast APIs that use the default
+# ctx and team, so remove these wrappers once ROCm < 10.4 is no longer supported.
 _TEAM_WORLD_WRAPPERS_LL = r"""
 @ROCSHMEM_CTX_DEFAULT = external addrspace(1) global { ptr, ptr }
 @ROCSHMEM_TEAM_WORLD = external addrspace(4) constant ptr
@@ -230,9 +234,10 @@ def requires_rocshmem(  # type: ignore[no-untyped-def]
         registry=RocshmemKernelRegistry,
         init_hook=_rocshmem_init_hook,
         error_prefix="@requires_rocshmem",
-        # The device library is linked only because "rocshmem" is a substring of
-        # the torch_rocshmem_* wrapper names; see build_requires_shmem_decorator.
-        extra_extern_libs={"torch_rocshmem": _get_team_world_wrappers_path()},
+        # Before ROCm 10.4, the device library is linked only because the wrapper names contain "rocshmem".
+        extra_extern_libs=None
+        if _ROCSHMEM_IMPLICIT_TEAM
+        else {"torch_rocshmem": _get_team_world_wrappers_path()},
     )
 
 
@@ -241,10 +246,10 @@ if has_triton():
     import triton.language as tl
     from triton.language import core
 
-    _ROCM_VERSION = tuple(int(v) for v in (torch.version.rocm or "0.0").split(".")[:2])
     # ROCm < 10.1 ships rocSHMEM < 3.7.0, whose device reduce breaks when n_pes * nreduce > 1024.
     _ROCSHMEM_REDUCE_SIZE_LIMITED = tl.constexpr(_ROCM_VERSION < (10, 1))
     _ROCSHMEM_HAS_ALLTOALL_BROADCAST = tl.constexpr(_ROCM_VERSION >= (10, 2))
+    _ROCSHMEM_IMPLICIT_TEAM_C = tl.constexpr(_ROCSHMEM_IMPLICIT_TEAM)
 
     # -----------------------------------------------------------------------
     # rocSHMEM device API — Triton-callable device functions.
@@ -533,13 +538,17 @@ if has_triton():
             )
         return core.cast(team, core.int32, _semantic=_semantic)
 
+    @core.extern
+    def _world_team(team, op_name, _semantic=None):  # type: ignore[no-untyped-def]
+        return _check_world_team(team, core._unwrap_if_constexpr(op_name), _semantic)
+
     @triton.jit
     def alltoall(team, dest, source, nelems_per_pe):  # type: ignore[no-untyped-def]
         """
         All-to-all exchange between all PEs.
 
-        Calls the work-group scoped ``rocshmem_ctx_alltoallmem_wg`` on the default
-        context. Requires ROCm >= 10.2.
+        Calls the work-group scoped rocSHMEM alltoallmem on the default context.
+        Requires ROCm >= 10.2.
 
         Args:
             team: The team handle. Only 0 (all PEs) is supported. A compile-time
@@ -568,6 +577,9 @@ if has_triton():
         )
         tl.static_assert(dest.type == source.type)
         nbytes_per_pe = nelems_per_pe * dest.type.element_ty.itemsize
+        if _ROCSHMEM_IMPLICIT_TEAM_C:
+            if _world_team(team, "alltoall") != 0:
+                return -1
         return _alltoallmem_wg(
             team,
             tl.cast(dest, tl.int64),
@@ -577,6 +589,23 @@ if has_triton():
 
     @core.extern
     def _alltoallmem_wg(team, dest, source, nbytes_per_pe, _semantic=None):  # type: ignore[no-untyped-def]
+        if _ROCSHMEM_IMPLICIT_TEAM:
+            # The caller checks the team; return 0 like the pre-10.4 wrapper.
+            core.extern_elementwise(
+                "",
+                "",
+                [dest, source, nbytes_per_pe],
+                {
+                    (
+                        core.dtype("int64"),  # dest ptr
+                        core.dtype("int64"),  # source ptr
+                        core.dtype("int32"),  # bytes per PE
+                    ): ("rocshmem_alltoallmem_wg", core.dtype("int32"))
+                },
+                is_pure=False,
+                _semantic=_semantic,
+            )
+            return core.to_tensor(0, _semantic=_semantic)
         team = _check_world_team(team, "alltoall", _semantic)
         return core.extern_elementwise(
             "",
@@ -599,8 +628,8 @@ if has_triton():
         """
         Broadcast data from a root PE to all PEs.
 
-        Calls the work-group scoped ``rocshmem_ctx_broadcastmem_wg`` on the default
-        context. Requires ROCm >= 10.2.
+        Calls the work-group scoped rocSHMEM broadcastmem on the default context.
+        Requires ROCm >= 10.2.
 
         Args:
             team: The team handle. Only 0 (all PEs) is supported. A compile-time
@@ -628,6 +657,9 @@ if has_triton():
         )
         tl.static_assert(dest.type == source.type)
         nbytes = nelems * dest.type.element_ty.itemsize
+        if _ROCSHMEM_IMPLICIT_TEAM_C:
+            if _world_team(team, "broadcast") != 0:
+                return -1
         return _broadcastmem_wg(
             team,
             tl.cast(dest, tl.int64),
@@ -638,6 +670,24 @@ if has_triton():
 
     @core.extern
     def _broadcastmem_wg(team, dest, source, nbytes, pe_root, _semantic=None):  # type: ignore[no-untyped-def]
+        if _ROCSHMEM_IMPLICIT_TEAM:
+            # The caller checks the team; return 0 like the pre-10.4 wrapper.
+            core.extern_elementwise(
+                "",
+                "",
+                [dest, source, nbytes, pe_root],
+                {
+                    (
+                        core.dtype("int64"),  # dest ptr
+                        core.dtype("int64"),  # source ptr
+                        core.dtype("int32"),  # size in bytes
+                        core.dtype("int32"),  # pe_root
+                    ): ("rocshmem_broadcastmem_wg", core.dtype("int32"))
+                },
+                is_pure=False,
+                _semantic=_semantic,
+            )
+            return core.to_tensor(0, _semantic=_semantic)
         team = _check_world_team(team, "broadcast", _semantic)
         return core.extern_elementwise(
             "",
@@ -687,10 +737,12 @@ if has_triton():
         """
         tl.static_assert(dest.type == source.type)
         dtype = dest.type.element_ty
-        # team and nreduce are int32: the rocSHMEM reduce API takes C `int` for both.
-        # team is cast in _reduce_wg, after its compile-time check.
+        # nreduce is int32 because the rocSHMEM reduce API takes a C `int`.
         if _ROCSHMEM_REDUCE_SIZE_LIMITED:
             if n_pes().to(tl.int64) * nreduce > 1024:
+                return -1
+        if _ROCSHMEM_IMPLICIT_TEAM_C:
+            if _world_team(team, "reduction") != 0:
                 return -1
         return _reduce_wg(
             team,
@@ -724,8 +776,24 @@ if has_triton():
                 f"Unsupported reduction operation: '{op_name}'. "
                 f"Supported ops are {supported_ops}"
             )
-        team = _check_world_team(team, "reduction", _semantic)
         func = f"rocshmem_{dtype_to_rocshmem[dtype_name]}_{op_name}_reduce_wg"
+        if _ROCSHMEM_IMPLICIT_TEAM:
+            # The caller checks the team.
+            return core.extern_elementwise(
+                "",
+                "",
+                [dest, source, nreduce],
+                {
+                    (
+                        core.dtype("int64"),  # dest ptr
+                        core.dtype("int64"),  # source ptr
+                        core.dtype("int32"),  # nreduce
+                    ): (func, core.dtype("int32"))
+                },
+                is_pure=False,
+                _semantic=_semantic,
+            )
+        team = _check_world_team(team, "reduction", _semantic)
         return core.extern_elementwise(
             "",
             "",
