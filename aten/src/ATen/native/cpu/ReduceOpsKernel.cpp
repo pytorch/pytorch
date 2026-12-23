@@ -17,6 +17,7 @@
 #include <ATen/native/cpu/Reduce.h>
 #include <ATen/native/cpu/LogAddExp.h>
 #include <ATen/native/cpu/SumKernel.h>
+#include <ATen/native/cpu/moments_utils.h>
 
 #ifndef AT_PER_OPERATOR_HEADERS
 #include <ATen/Functions.h>
@@ -203,8 +204,98 @@ void logcumsumexp_cpu_kernel(Tensor& result, const Tensor& self, int64_t dim) {
   });
 }
 
+template <typename scalar_t>
+using std_var_acc_t = std::conditional_t<
+    std::is_same_v<scalar_t, BFloat16>, double, at::acc_type<scalar_t, /*is_cuda=*/false>>;
+
+// Each output reduces one contiguous row, which RowwiseMeanM2 takes whole.
+template <typename scalar_t>
+void std_var_lastdim_kernel(TensorIteratorBase& iter, double correction, bool take_sqrt) {
+  using acc_t = std_var_acc_t<scalar_t>;
+
+  const int64_t N{iter.shape()[0]};
+  const double nf{static_cast<double>(N)};
+  const double divisor{nf > correction ? nf - correction : 0};  // as in WelfordOps::project
+  const int ntensors{iter.ntensors()};
+  const int in{iter.noutputs()};
+  const bool has_mean{iter.noutputs() == 2};
+
+  TensorIterator sub_iter(iter);
+  sub_iter.narrow(0, 0, 1);  // one element per output; the row is read through iter's dim 0
+  const int64_t grain_size{std::max<int64_t>(1, at::internal::GRAIN_SIZE / N)};
+
+  // Operand data is scalar_t storage, so the casts are well-defined.
+  sub_iter.for_each([&](char** data, const int64_t* strides, int64_t /*size0 == 1*/, int64_t size1) {
+    for (const auto j : c10::irange(size1)) {
+      const auto* x{reinterpret_cast<const scalar_t*>(data[in] + j * strides[ntensors + in])};
+      const auto [mean, m2]{RowwiseMeanM2<scalar_t, acc_t>(x, N)};
+      const double var{static_cast<double>(m2) / divisor};
+
+      *reinterpret_cast<scalar_t*>(data[0] + j * strides[ntensors]) =
+          static_cast<scalar_t>(take_sqrt ? std::sqrt(var) : var);
+      if (has_mean) {
+        *reinterpret_cast<scalar_t*>(data[1] + j * strides[ntensors + 1]) = static_cast<scalar_t>(mean);
+      }
+    }
+  }, grain_size);
+}
+
+// A column is never split across threads, so results do not depend on the thread count.
+template <typename scalar_t>
+void std_var_outer_dim_kernel(TensorIteratorBase& iter, double correction, bool take_sqrt) {
+  using acc_t = std_var_acc_t<scalar_t>;
+
+  const int64_t N{iter.shape()[0]};
+  const double nf{static_cast<double>(N)};
+  const double divisor{nf > correction ? nf - correction : 0};
+  const int ntensors{iter.ntensors()};
+  const int in{iter.noutputs()};
+  const bool has_mean{iter.noutputs() == 2};
+
+  TensorIterator sub_iter(iter);
+  sub_iter.narrow(0, 0, 1);
+
+  // A task narrower than a vector group would pad it and stream its neighbors' cache lines.
+  const int64_t grain_size{std::max<int64_t>(kParityVecSize<scalar_t>, at::internal::GRAIN_SIZE / N)};
+
+  // Operand data is scalar_t storage, so the casts are well-defined.
+  sub_iter.for_each([&](char** data, const int64_t* strides, int64_t /*size0 == 1*/, int64_t size1) {
+    const auto* x{reinterpret_cast<const scalar_t*>(data[in])};
+    const int64_t row_stride{strides[in] / static_cast<int64_t>(sizeof(scalar_t))};
+
+    for (int64_t c0{0}; c0 < size1; c0 += kColumnBlock) {
+      const int64_t cols{std::min(kColumnBlock, size1 - c0)};
+      const auto [mean, m2]{ColumnwiseMeanM2<scalar_t, acc_t>(x + c0, N, cols, row_stride)};
+
+      for (const auto j : c10::irange(cols)) {
+        const int64_t c{c0 + j};
+        const double var{static_cast<double>(m2[j]) / divisor};
+        *reinterpret_cast<scalar_t*>(data[0] + c * strides[ntensors]) =
+            static_cast<scalar_t>(take_sqrt ? std::sqrt(var) : var);
+        if (has_mean) {
+          *reinterpret_cast<scalar_t*>(data[1] + c * strides[ntensors + 1]) = static_cast<scalar_t>(mean[j]);
+        }
+      }
+    }
+  }, grain_size);
+}
+
 void std_var_kernel_impl(TensorIterator& iter, double correction, bool take_sqrt) {
+  const int in{iter.noutputs()};
+  const bool reduce_outer_contiguous{iter.ndim() >= 2 && iter.num_reduce_dims() == 1 && iter.is_dim_reduced(0)
+      && iter.ninputs() == 1 && iter.strides(in)[1] == iter.element_size(in)};
+
   AT_DISPATCH_FLOATING_TYPES_AND2(kHalf, kBFloat16, iter.dtype(), "std_cpu", [&] {
+    // One output element is the all-reduce, which binary_kernel_reduce splits across threads.
+    if (iter.num_output_elements() > 1 && is_reduce_lastdim(iter)) {
+      std_var_lastdim_kernel<scalar_t>(iter, correction, take_sqrt);
+      return;
+    }
+    if (iter.num_output_elements() > 1 && reduce_outer_contiguous) {
+      std_var_outer_dim_kernel<scalar_t>(iter, correction, take_sqrt);
+      return;
+    }
+
     binary_kernel_reduce(
         iter,
         WelfordOps<
