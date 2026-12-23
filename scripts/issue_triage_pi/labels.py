@@ -56,6 +56,17 @@ FORBIDDEN_EXACT = {
     "needs research",
     "oncall: releng",  # Not a triage redirect target; use module: ci instead
 }
+# Modules that skip discretionary escalation to the general triage review meeting.
+NO_TRIAGE_REVIEW_MODULES = frozenset(
+    {
+        "module: flop counter",
+        "module: lazy",
+        "module: masked operators",
+        "module: nestedtensor",
+        "module: onnx",
+        "module: sparse",
+    }
+)
 # (specific, general): drop the general label when both are requested.
 REDUNDANT_PAIRS = [
     ("module: rnn", "module: nn"),
