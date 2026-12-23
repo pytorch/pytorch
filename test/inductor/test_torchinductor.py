@@ -22844,21 +22844,19 @@ def forward(self, arg0_1: "Sym(s77)", arg1_1: "Sym(s27)", arg2_1: "Sym(s53)", ar
         expected = aliasing(eager_input, eager_outputs)
         self.assertEqual(aliasing(compiled_input, compiled_outputs), expected)
 
-    # AOTAutograd flattens a jagged NestedTensor into its inner tensors, so the
-    # aliases recorded on the Dynamo graph don't index the forward graph.
+    # With static shapes, AOTAutograd returns (sin, offsets, cos, offsets,
+    # exp, offsets). Applying Dynamo output indices here would copy offsets.
     def test_preserve_output_aliasing_nested_tensor(self):
-        def fn(a):
+        def fn(values, offsets):
+            a = torch.nested.nested_tensor_from_jagged(values, offsets)
             return a.sin(), a.cos(), a.exp()
 
-        a = torch.nested.nested_tensor(
-            [torch.randn(2, 3), torch.randn(3, 3)],
-            layout=torch.jagged,
-            device=self.device,
-        )
-        compiled_outputs = torch.compile(fn, fullgraph=True)(a)
-        for eager, compiled in zip(fn(a), compiled_outputs):
-            # Fails on mismatched nested ints if the offsets were copied.
-            self.assertEqual((compiled + a).values(), (eager + a).values())
+        values = torch.randn(5, 3, device=self.device)
+        offsets = torch.tensor([0, 2, 5], device=self.device)
+        compiled_outputs = torch.compile(fn, fullgraph=True)(values, offsets)
+        for eager, compiled in zip(fn(values, offsets), compiled_outputs):
+            self.assertIs(compiled.offsets(), offsets)
+            self.assertEqual(compiled.values(), eager.values())
 
     # AOTAutograd flattens a TwoTensor into its two inner tensors.
     def test_preserve_output_aliasing_two_tensor(self):
