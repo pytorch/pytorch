@@ -15,11 +15,13 @@ import torch
 from torch import nn
 from torch._dynamo.utils import counters
 from torch._inductor import config
+from torch._inductor.freezing_utils import is_frozen_param
 from torch._inductor.test_case import TestCase as InductorTestCase
 from torch._inductor.utils import (
     override_lowering,
     run_and_get_code,
     run_and_get_cpp_code,
+    run_and_get_graph_lowering,
 )
 from torch.testing import FileCheck
 from torch.testing._internal.common_cuda import PLATFORM_SUPPORTS_BF16, tf32_on_and_off
@@ -403,6 +405,34 @@ class OptimizeForInferenceTemplate(TestCase):
                 ).run(code[0])
                 self.assertEqual(out_eager, out)
 
+    @config.patch({"cpp.enable_concat_linear": True, "force_disable_caches": True})
+    def test_mm_concat_shared_weights_no_duplicated_constants(self):
+        class MM(torch.nn.Module):
+            def __init__(self) -> None:
+                super().__init__()
+                self.lin1 = torch.nn.Linear(16, 16, bias=False)
+                self.lin2 = torch.nn.Linear(16, 16, bias=False)
+
+            def forward(self, *inps):
+                return [lin(inp) for inp in inps for lin in (self.lin1, self.lin2)]
+
+        def validate_compile_and_get_num_frozen_params(*inps):
+            model = MM().to(self.device)
+            expected = model(*inps)
+            compiled = torch.compile(model)
+            actual, (graph,) = run_and_get_graph_lowering(compiled, *inps)
+            self.assertEqual(expected, actual)
+            return sum(map(is_frozen_param, graph.constants.values()))
+
+        inp1 = torch.rand(8, 16, device=self.device)
+        inp2 = torch.rand(8, 16, device=self.device)
+
+        with torch.no_grad():
+            num_one_input = validate_compile_and_get_num_frozen_params(inp1)
+            num_two_inputs = validate_compile_and_get_num_frozen_params(inp1, inp2)
+            # An extra usage of the weights must not add any copies of them.
+            self.assertEqual(num_one_input, num_two_inputs)
+
     def test_static_indices_cudagraph(self):
         if self.device != "cuda":
             return
@@ -544,7 +574,9 @@ class OptimizeForInferenceTemplate(TestCase):
             if self.device == "cuda":
                 FileCheck().check_not(".run(").check("conv").check(".run(").check_same(
                     "frozen_param"
-                ).check_not("frozen_param").check_next("return").run(code[0])
+                ).check_not("frozen_param").check_not(".run(").check("return").run(
+                    code[0]
+                )
 
             self.assertEqual(
                 out_optimized_for_infernece, out_eager, atol=1e-2, rtol=1e-2
@@ -593,7 +625,9 @@ class OptimizeForInferenceTemplate(TestCase):
             if self.device == "cuda":
                 FileCheck().check_not(".run(").check("conv").check(".run(").check_same(
                     "frozen_param"
-                ).check_not("frozen_param").check_next("return").run(code[0])
+                ).check_not("frozen_param").check_not(".run(").check("return").run(
+                    code[0]
+                )
 
             self.assertEqual(
                 out_optimized_for_infernece, out_eager, atol=1e-2, rtol=1e-2
