@@ -3728,6 +3728,21 @@ class TestLinalgDevice(_TestLinalgMixin, TestCase):
     @skipCUDAIfNoCusolver
     @skipCPUIfNoLapack
     @dtypes(torch.double)
+    @parametrize("upper", [False, True])
+    def test_cholesky_solve_backward_rhs_only(self, device, dtype, upper):
+        # The RHS gradient depends on the factor, but not on the solution.
+        factor = torch.eye(3, dtype=dtype, device=device) * 2
+        rhs = torch.randn(3, 2, dtype=dtype, device=device, requires_grad=True)
+        solution = torch.cholesky_solve(rhs, factor, upper=upper)
+        loss = solution.sum()
+        with torch.no_grad():
+            solution.add_(1)
+        loss.backward()
+        self.assertEqual(rhs.grad, torch.full_like(rhs, 0.25))
+
+    @skipCUDAIfNoCusolver
+    @skipCPUIfNoLapack
+    @dtypes(torch.double)
     def test_cholesky_solve_forward_ad(self, device, dtype):
         # Regression test for https://github.com/pytorch/pytorch/issues/196694:
         # b has the shape of L.shape[:-1], and the JVP read it as a batch of vectors
