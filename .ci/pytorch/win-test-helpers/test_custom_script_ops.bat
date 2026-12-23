@@ -1,5 +1,10 @@
+:: Passing a Torch directory skips setup: initialize MSVC and put CMake, Ninja and Git on PATH.
+:: The active Python must import Torch from that directory and have pytest for CI XML reports.
 set "TORCH_DIR=%~1"
-if not defined TORCH_DIR (
+if defined TORCH_DIR (
+    set "TEST_ARGS=--use-pytest"
+) else (
+    set "TEST_ARGS="
     call %SCRIPT_HELPERS_DIR%\setup_pytorch_env.bat
     if errorlevel 1 exit /b 1
     set "TORCH_DIR=%TMP_DIR_WIN%\build\torch"
@@ -28,7 +33,7 @@ echo "Ninja succeeded for custom_operator test."
 popd
 
 :: Run tests Python-side and export a script module.
-python test_custom_ops.py -v
+python test_custom_ops.py -v %TEST_ARGS%
 if ERRORLEVEL 1 exit /b 1
 
 python model.py --export-script-module="build/model.pt"
