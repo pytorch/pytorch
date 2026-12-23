@@ -367,6 +367,7 @@ class InductorMeta(typing.TypedDict, total=False):
     coordinate_descent_tuning: bool
     coordinate_descent_search_radius: int
     coordinate_descent_check_all_directions: bool
+    coordinate_descent_compile_ahead: bool
     # Config-derived: reductions read the module's REDUCTION_ORDER global.
     per_kernel_reduction_order: bool
 
