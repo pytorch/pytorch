@@ -24,7 +24,7 @@ from io import BytesIO, StringIO
 from itertools import pairwise
 from types import MethodType
 from typing import Any, TYPE_CHECKING
-from unittest import main, mock, skip, TestCase
+from unittest import main, mock, TestCase
 from urllib.error import HTTPError, URLError
 
 from github_utils import gh_fetch_url, gh_graphql, GHGraphQLError, GitHubComment
@@ -92,6 +92,7 @@ from trymerge import (
     get_topmost_docker_pr,
     gh_get_pr_info,
     gh_get_team_members,
+    GH_PR_REVIEWS_FRAGMENT,
     GitHubPR,
     HAS_NO_CONNECTED_DIFF_TITLE,
     IGNORABLE_FAILED_CHECKS_THESHOLD,
@@ -803,7 +804,8 @@ class TestTryMerge(TestCase):
         comment = pr.get_last_comment()
         self.assertEqual(comment.author_login, "github-actions")
         self.assertIsNone(comment.editor_login)
-        self.assertTrue("You've committed this PR" in comment.body_text)
+        self.assertIsNotNone(comment.body_text)
+        self.assertIn("You've committed this PR", comment.body_text or "")
 
     def test_get_author_null(self, *args: Any) -> None:
         """Tests that PR author can be computed
@@ -847,7 +849,7 @@ class TestTryMerge(TestCase):
 
     def test_gql_complexity(self, *args: Any) -> None:
         "Fetch comments and conclusions for PR with 60 commits"
-        # Previous version of GrapQL query used to cause HTTP/502 error
+        # Previous version of GraphQL query used to cause HTTP/502 error
         # see https://gist.github.com/malfet/9b93bc7eeddeaf1d84546efc4f0c577f
         pr = GitHubPR("pytorch", "pytorch", 68111)
         self.assertGreater(len(pr.get_comments()), 20)
@@ -855,12 +857,6 @@ class TestTryMerge(TestCase):
         # https://github.com/pytorch/pytorch/pull/68111/checks shows 0 runs
         # self.assertGreater(len(pr.get_checkrun_conclusions()), 3)
         self.assertGreater(pr.get_commit_count(), 60)
-
-    @skip("GitHub doesn't keep this data anymore")
-    def test_gql_retrieve_checksuites(self, *args: Any) -> None:
-        "Fetch comments and conclusions for PR with 60 commits"
-        pr = GitHubPR("pytorch", "pytorch", 94787)
-        self.assertEqual(len(pr.get_checkrun_conclusions()), 182)
 
     def test_team_members(self, *args: Any) -> None:
         "Test fetching team members works"
@@ -927,7 +923,19 @@ class TestTryMerge(TestCase):
         pr = GitHubPR("pytorch", "pytorch", 107070)
         review_comment_id = 1582767635
         comment = pr.get_comment_by_id(review_comment_id)
-        self.assertIsNotNone(comment)
+        self.assertEqual(
+            comment,
+            GitHubComment(
+                body_text=None,
+                created_at="2023-08-17T14:31:22Z",
+                author_login="ZainRizvi",
+                author_url=None,
+                author_association="MEMBER",
+                editor_login=None,
+                database_id=review_comment_id,
+                url="https://github.com/pytorch/pytorch/pull/107070#pullrequestreview-1582767635",
+            ),
+        )
 
     @mock.patch("trymerge.gh_get_pr_info", return_value=mock_gh_get_info())
     @mock.patch("trymerge.parse_args", return_value=mock_parse_args(True, False))
@@ -1548,17 +1556,28 @@ class TestGitHubPRGhstackDependencies(TestCase):
             "ghstack dependencies: #106032, #106033, #106034\n",
         )
 
-    @skip(
-        reason="This test is run against a mutable PR that has changed, so it no longer works. The test should be changed"
+    # Pin the stack's state: the two bottom PRs merged, the top two open. The
+    # merge-rule check and the lower PR's checks are mocked; the tests below cover
+    # how their errors and waivers are handled.
+    @mock.patch.object(GitHubPR, "get_checkrun_conclusions", return_value={})
+    @mock.patch.object(
+        GitHubPR,
+        "is_closed",
+        autospec=True,
+        side_effect=lambda pr: pr.pr_num in (106032, 106033),
     )
-    @mock.patch("trymerge.read_merge_rules")
+    @mock.patch("trymerge.can_skip_internal_checks", return_value=True)
+    @mock.patch("trymerge.find_matching_merge_rule")
     @mock.patch("trymerge.GitRepo")
     @mock.patch("trymerge.get_ghstack_prs")
     def test_merge_ghstack_into(
         self,
         mock_get_ghstack_prs: mock.MagicMock,
         mock_repo: mock.MagicMock,
-        mock_merge_rules: mock.MagicMock,
+        mock_find_matching_merge_rule: mock.MagicMock,
+        mock_can_skip_internal_checks: mock.MagicMock,
+        _mock_is_closed: mock.MagicMock,
+        _mock_get_checkrun_conclusions: mock.MagicMock,
         *args: Any,
     ) -> None:
         """
@@ -1577,24 +1596,37 @@ class TestGitHubPRGhstackDependencies(TestCase):
             (pr, "rev123"),
         ]
 
-        mock_merge_rules.return_value = [
-            MergeRule(
-                "Mock title", patterns=["*"], approved_by=[], mandatory_checks_name=None
-            )
-        ]
-
         mock_repo.cherry_pick.return_value = None
         mock_repo.amend_commit_message.return_value = None
+        mock_find_matching_merge_rule.return_value = (None, [], [], {})
 
         # Call the method under test
-        res = pr.merge_ghstack_into(mock_repo, True)
+        res = pr.merge_ghstack_into(mock_repo, False, comment_id=7)
 
         self.assertEqual(res, [pr2, pr])
+        mock_get_ghstack_prs.assert_called_once_with(mock_repo, pr, open_only=False)
 
-        mock_repo.cherry_pick.assert_any_call("rev2")
-        mock_repo.cherry_pick.assert_any_call("rev123")
+        self.assertEqual(
+            mock_repo.cherry_pick.call_args_list,
+            [mock.call("rev2"), mock.call("rev123")],
+        )
 
-        self.assertTrue(mock.call("rev1") not in mock_repo.cherry_pick.call_args_list)
+        # Only the open PR below the one being merged gets the stacked rule check
+        mock_find_matching_merge_rule.assert_called_once_with(
+            pr2,
+            mock_repo,
+            skip_mandatory_checks=False,
+            skip_internal_checks=True,
+            ignore_current_checks=None,
+            classification_wait=None,
+        )
+        mock_can_skip_internal_checks.assert_called_once_with(pr, 7)
+
+        # Each cherry-pick is followed by the amend of its own message
+        self.assertEqual(
+            [name for name, _, _ in mock_repo.method_calls],
+            ["cherry_pick", "amend_commit_message"] * 2,
+        )
 
         # Verify the first call
         message = mock_repo.amend_commit_message.call_args_list[0].args[0]
@@ -1603,22 +1635,21 @@ class TestGitHubPRGhstackDependencies(TestCase):
             "### Background: Gradient Pre-Divide"
         )
         suffix = (
-            "\nPull Request resolved: https://github.com/pytorch/pytorch/pull/106034\nApproved by: \nghstack "
-            "dependencies: #106032, #106033\n"
+            "\nPull Request resolved: https://github.com/pytorch/pytorch/pull/106034\n"
+            "Approved by: https://github.com/rohan-varma\n"
+            "ghstack dependencies: #106032, #106033\n"
         )
 
         self.assertTrue(message.startswith(prefix))
         self.assertTrue(message.endswith(suffix))
 
         # Verify the second call
-        mock_repo.amend_commit_message.assert_any_call(
-            "[FSDP] Break up `_post_backward_hook` into smaller funcs (#106068)\n\n\n"
-            "Differential Revision: ["
-            "D47852461](https://our.internmc.facebook.com/intern/diff/D47852461)\n"
-            "Pull Request resolved: "
-            "https://github.com/pytorch/pytorch/pull/106068\n"
-            "Approved by: \n"
-            "ghstack dependencies: #106032, #106033, #106034\n"
+        self.assertEqual(
+            mock_repo.amend_commit_message.call_args_list[1].args[0],
+            f"{pr.get_title()} (#106068)\n\n{RE_GHSTACK_DESC.sub('', pr.get_body())}\n"
+            "Pull Request resolved: https://github.com/pytorch/pytorch/pull/106068\n"
+            "Approved by: https://github.com/ezyang, https://github.com/fegin\n"
+            "ghstack dependencies: #106032, #106033, #106034\n",
         )
 
     @mock.patch.object(GitHubPR, "is_closed", return_value=False)
@@ -1699,7 +1730,8 @@ class TestGitHubPRGhstackDependencies(TestCase):
         _mock_is_closed: mock.MagicMock,
         *args: Any,
     ) -> None:
-        """The per-stacked-PR gate, which `merge -i` never used to reach at all."""
+        """merge_ghstack_into's own gate on lower PRs. merge_into gates them itself
+        and skips this one (TestNativeStackMergeInto covers that gate)."""
         parent_pr = GitHubPR("pytorch", "pytorch", 106034)
         top_pr = GitHubPR("pytorch", "pytorch", 106068)
         waivers = {(parent_pr.pr_num, "parent-red"), (top_pr.pr_num, "top-red")}
@@ -1711,10 +1743,13 @@ class TestGitHubPRGhstackDependencies(TestCase):
 
         top_pr.merge_ghstack_into(mock_repo, True, ignore_current_checks=waivers)
 
-        mock_find_matching_merge_rule.assert_called_once()
-        self.assertEqual(
-            mock_find_matching_merge_rule.call_args.kwargs["ignore_current_checks"],
-            waivers,
+        mock_find_matching_merge_rule.assert_called_once_with(
+            parent_pr,
+            mock_repo,
+            skip_mandatory_checks=True,
+            skip_internal_checks=False,
+            ignore_current_checks=waivers,
+            classification_wait=None,
         )
 
     @mock.patch.object(GitHubPR, "get_checkrun_conclusions", return_value={})
@@ -2451,6 +2486,123 @@ class TestApprovedByOverride(TestCase):
                 pr, repo, approved_by_override={"a-random-stranger"}
             ),
         )
+
+
+def review_node(
+    database_id: int,
+    login: str = "a-reviewer",
+    state: str = "COMMENTED",
+    editor: str | None = None,
+) -> dict[str, Any]:
+    return {
+        "author": {"login": login},
+        "createdAt": "2026-12-04T00:00:00Z",
+        "authorAssociation": "MEMBER",
+        "editor": {"login": editor} if editor else None,
+        "databaseId": database_id,
+        "url": f"https://github.com/pytorch/pytorch/pull/1#pullrequestreview-{database_id}",
+        "state": state,
+    }
+
+
+def reviews_page(
+    nodes: list[dict[str, Any]], cursor: str | None = None
+) -> dict[str, Any]:
+    return {
+        "nodes": nodes,
+        "pageInfo": {"startCursor": cursor, "hasPreviousPage": cursor is not None},
+    }
+
+
+def pr_with_reviews(
+    reviews: dict[str, Any], comments: list[dict[str, Any]] | None = None
+) -> GitHubPR:
+    info = {
+        "reviews": reviews,
+        "comments": {
+            "nodes": comments or [],
+            "pageInfo": {"startCursor": None, "hasPreviousPage": False},
+        },
+    }
+    with mock.patch("trymerge.gh_get_pr_info", return_value=info):
+        return GitHubPR("pytorch", "pytorch", 1)
+
+
+class TestReviewQueries(TestCase):
+    """Review reads carry metadata only; review comments come from that metadata."""
+
+    def test_review_reads_do_not_render_bodies(self) -> None:
+        self.assertNotIn("bodyText", GH_PR_REVIEWS_FRAGMENT)
+
+    def test_review_comment_comes_from_the_loaded_review(self) -> None:
+        node = review_node(7, login="someone", editor="someone-else")
+        pr = pr_with_reviews(reviews_page([review_node(6), node]))
+        with mock.patch("trymerge.gh_graphql") as gql:
+            comment = pr.get_comment_by_id(7)
+        gql.assert_not_called()
+        self.assertEqual(
+            comment,
+            GitHubComment(
+                body_text=None,
+                created_at="2026-12-04T00:00:00Z",
+                author_login="someone",
+                author_url=None,
+                author_association="MEMBER",
+                editor_login="someone-else",
+                database_id=7,
+                url=node["url"],
+            ),
+        )
+
+    def test_regular_comment_keeps_its_body(self) -> None:
+        comment = {
+            "bodyText": "@pytorchbot merge",
+            "createdAt": "2026-12-04T00:00:00Z",
+            "author": {"login": "someone", "url": "https://github.com/someone"},
+            "authorAssociation": "MEMBER",
+            "editor": None,
+            "databaseId": 7,
+            "url": "https://github.com/pytorch/pytorch/pull/1#issuecomment-7",
+        }
+        pr = pr_with_reviews(reviews_page([review_node(8)]), comments=[comment])
+        found = pr.get_comment_by_id(7)
+        self.assertEqual(found.body_text, "@pytorchbot merge")
+        self.assertEqual(found.author_url, "https://github.com/someone")
+
+    def test_unknown_id_is_not_found(self) -> None:
+        for reviews in (reviews_page([review_node(8)]), reviews_page([])):
+            pr = pr_with_reviews(reviews)
+            with self.assertRaisesRegex(RuntimeError, "Comment with id 7 not found"):
+                pr.get_comment_by_id(7)
+
+    def test_review_states_across_pages(self) -> None:
+        newer = reviews_page(
+            [
+                review_node(3, login="flip", state="CHANGES_REQUESTED"),
+                review_node(4, login="keep", state="COMMENTED"),
+            ],
+            cursor="c1",
+        )
+        older = reviews_page(
+            [
+                review_node(1, login="flip", state="APPROVED"),
+                review_node(2, login="keep", state="APPROVED"),
+            ]
+        )
+        pr = pr_with_reviews(newer)
+        with mock.patch(
+            "trymerge.gh_graphql",
+            return_value={"data": {"repository": {"pullRequest": {"reviews": older}}}},
+        ) as gql:
+            self.assertEqual(pr.get_approved_by(), ["keep"])
+            self.assertEqual(pr.get_changes_requested_by(), ["flip"])
+        gql.assert_called_once()
+        self.assertEqual(gql.call_args.kwargs["cursor"], "c1")
+
+    def test_no_reviews(self) -> None:
+        pr = pr_with_reviews(reviews_page([]))
+        self.assertEqual(pr.get_approved_by(), [])
+        self.assertEqual(pr.get_changes_requested_by(), [])
 
 
 @mock.patch("trymerge.gh_graphql", side_effect=mocked_gh_graphql)
@@ -3873,7 +4025,9 @@ class TestNativeStackMergeInto(NoNetworkTestCase):
         self.rule = self.patch(
             "trymerge.find_matching_merge_rule", return_value=(None, [], [], {})
         )
-        self.patch("trymerge.can_skip_internal_checks", return_value=False)
+        self.skip_internal = self.patch(
+            "trymerge.can_skip_internal_checks", return_value=False
+        )
         self.greenlight = self.patch("trymerge.check_greenlight_reviewed_head_sha")
         self.docker = self.patch("trymerge.check_docker_builds_ready")
         self.record = self.patch("trymerge.save_merge_record")
@@ -3956,6 +4110,20 @@ class TestNativeStackMergeInto(NoNetworkTestCase):
             False,
         )
         self.assertEqual(self.repo.mock_calls, [])
+
+    def test_lower_prs_skip_the_same_checks_as_the_top_pr(self) -> None:
+        for mandatory, internal in ((True, False), (False, True), (True, True)):
+            with self.subTest(mandatory=mandatory, internal=internal):
+                self.rule.reset_mock()
+                self.skip_internal.reset_mock()
+                self.skip_internal.return_value = internal
+                self.assertStopsBeforeLanding(skip_mandatory_checks=mandatory)
+                self.skip_internal.assert_called_once_with(self.top, 1)
+                gated = [call.args[0] for call in self.rule.call_args_list]
+                self.assertEqual(gated, [self.top, self.lower])
+                for call in self.rule.call_args_list:
+                    self.assertIs(call.kwargs["skip_mandatory_checks"], mandatory)
+                    self.assertIs(call.kwargs["skip_internal_checks"], internal)
 
     def test_reads_the_stack_again_for_every_attempt(self) -> None:
         current = replace(NATIVE_STACK)

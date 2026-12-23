@@ -1,6 +1,7 @@
 # Owner(s): ["module: dynamo"]
 
 import importlib.util
+import subprocess
 import sys
 import tempfile
 
@@ -16,6 +17,7 @@ from torch.testing._internal.common_utils import (
     instantiate_parametrized_tests,
     parametrize,
 )
+from torch.utils._config_module import _UNSET_SENTINEL
 
 
 # NB: do NOT include this test class in test_dynamic_shapes.py
@@ -24,6 +26,26 @@ from torch.testing._internal.common_utils import (
 @instantiate_parametrized_tests
 class ConfigTests(torch._dynamo.test_case.TestCase):
     hw_classification = HardwareClassification.GENERIC
+
+    def test_nested_graph_breaks_default(self):
+        script = """
+import importlib
+import sys
+
+import torch._dynamo
+import torch._environment
+
+for fbcode in (False, True):
+    sys.modules.pop("torch._dynamo.config")
+    torch._environment.is_fbcode = lambda fbcode=fbcode: fbcode
+    config = importlib.import_module("torch._dynamo.config")
+    print(config.nested_graph_breaks)
+"""
+        result = subprocess.run(
+            [sys.executable, "-c", script], capture_output=True, text=True
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout.splitlines(), ["True", "False"])
 
     def _make_config_module(self, name: str):
         tmpdir = tempfile.TemporaryDirectory()
@@ -192,7 +214,20 @@ class ConfigTests(torch._dynamo.test_case.TestCase):
             self.assertEqual(cnt.frame_count, 2)
 
         self.assertEqual(fn(x), x + 2)
-        self.assertGreaterEqual(cnt.frame_count, 2)
+        self.assertEqual(cnt.frame_count, 2)
+
+    def test_traced_patch_dynamo_config_restores_unset_override(self):
+        entry = torch._dynamo.config._config["verbose"]
+        self.assertIs(entry.user_override.get(), _UNSET_SENTINEL)
+
+        @torch.compile(backend="eager", fullgraph=True)
+        def fn(x):
+            with torch._dynamo.patch_dynamo_config(verbose=True):
+                x = x + 1
+            return x
+
+        fn(torch.randn(4))
+        self.assertIs(entry.user_override.get(), _UNSET_SENTINEL)
 
     def test_custom_config_module_setattr_updates_value(self):
         config = self._make_config_module(f"{__name__}.test_setattr_config")

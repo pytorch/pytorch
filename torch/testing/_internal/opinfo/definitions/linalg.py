@@ -21,7 +21,6 @@ from torch.testing._internal.common_device_type import (
     has_cusolver,
     skipCPUIfNoLapack,
     skipCUDAIfNoCusolver,
-    skipXPU,
     tol,
     toleranceOverride,
 )
@@ -33,6 +32,7 @@ from torch.testing._internal.common_dtype import (
     floating_types,
 )
 from torch.testing._internal.common_utils import (
+    getRocmVersion,
     GRADCHECK_NONDET_TOL,
     IS_ARM64,
     IS_LINUX,
@@ -1193,6 +1193,17 @@ def sample_inputs_linalg_lu(op_info, device, dtype, requires_grad=False, **kwarg
         else:
             return output
 
+    def make_col_diagonally_dominant(A):
+        # Unpivoted LU is only stable for special inputs. Column diagonal dominance
+        # gives |L| <= 1 and growth factor <= 2, as in
+        # test_linalg_batched_lu_stability_large_inputs. The 1.25 margin makes it
+        # strict, otherwise small matrices can be exactly singular.
+        k = min(A.shape[-2:])
+        with torch.no_grad():
+            diag = A.diagonal(dim1=-2, dim2=-1).zero_()
+            diag.copy_(1.25 * A.abs().sum(-2)[..., :k])
+        return A
+
     batch_shapes = ((), (3,), (3, 3), (0,))
     # pivot=False only supported in CUDA
     pivots = (True, False) if torch.device(device).type == "cuda" else (True,)
@@ -1201,6 +1212,8 @@ def sample_inputs_linalg_lu(op_info, device, dtype, requires_grad=False, **kwarg
         shape = batch_shape + (S + delta, S)
         # Insanely annoying that make_fullrank_blablabla accepts a *shape and not a tuple!
         A = make_arg(shape) if not full_rank else make_arg(*shape)
+        if not pivot:
+            A = make_col_diagonally_dominant(A)
         yield SampleInput(A, kwargs={"pivot": pivot}, output_process_fn_grad=out_fn)
 
 
@@ -1353,8 +1366,6 @@ op_db: list[OpInfo] = [
         # autogen .out exists but is not exercised here (mirrors linalg.matrix_exp).
         supports_out=False,
         decorators=[
-            # torch-xpu-ops/issues/4169
-            skipXPU,
             skipCPUIfNoLapack,
             with_tf32_off,
         ],
@@ -1646,13 +1657,6 @@ op_db: list[OpInfo] = [
                 "TestConsistency",
                 device_type="mps",
                 dtypes=(torch.bfloat16, torch.float16),
-            ),
-            # regression in ROCm 6.4; f32, f64 re-enabled to validate fix
-            DecorateInfo(
-                unittest.skip("Skipped on ROCm (regression in ROCm 6.4)"),
-                device_type="cuda",
-                dtypes=(torch.complex64, torch.complex128),
-                active_if=TEST_WITH_ROCM,
             ),
             # ROCm: second-order autograd through vmap (vmap(vjp(vjp(...)))) on
             # linalg.householder_product accumulates an f32 precision difference
@@ -2006,8 +2010,6 @@ op_db: list[OpInfo] = [
         supports_fwgrad_bwgrad=True,
         sample_inputs_func=sample_inputs_linalg_polar,
         decorators=[
-            # torch-xpu-ops/issues/4162
-            skipXPU,
             skipCUDAIfNoCusolver,
             skipCPUIfNoLapack,
             # On CUDA the cuSOLVER QDWH override is the path under test; without
@@ -2336,14 +2338,14 @@ op_db: list[OpInfo] = [
         supports_fwgrad_bwgrad=True,
         skips=(
             skipCPUIfNoLapack,
-            # ROCm returns incorrect complex results for the 64 x 64 batched samples.
+            # rocBLAS before ROCm 10.4 returns incorrect complex results for the 64 x 64 batched samples.
             DecorateInfo(
                 unittest.expectedFailure,
                 "TestCommon",
                 "test_noncontiguous_samples",
                 device_type="cuda",
                 dtypes=[torch.complex64],
-                active_if=TEST_WITH_ROCM,
+                active_if=TEST_WITH_ROCM and getRocmVersion() < (10, 4),
             ),
             DecorateInfo(
                 unittest.expectedFailure,
@@ -2351,7 +2353,7 @@ op_db: list[OpInfo] = [
                 "test_conj_view",
                 device_type="cuda",
                 dtypes=[torch.complex64],
-                active_if=TEST_WITH_ROCM,
+                active_if=TEST_WITH_ROCM and getRocmVersion() < (10, 4),
             ),
             DecorateInfo(
                 unittest.expectedFailure,
@@ -2359,7 +2361,7 @@ op_db: list[OpInfo] = [
                 "test_fn_grad",
                 device_type="cuda",
                 dtypes=[torch.complex128],
-                active_if=TEST_WITH_ROCM,
+                active_if=TEST_WITH_ROCM and getRocmVersion() < (10, 4),
             ),
             DecorateInfo(
                 unittest.expectedFailure,
@@ -2367,7 +2369,7 @@ op_db: list[OpInfo] = [
                 "test_fn_gradgrad",
                 device_type="cuda",
                 dtypes=[torch.complex128],
-                active_if=TEST_WITH_ROCM,
+                active_if=TEST_WITH_ROCM and getRocmVersion() < (10, 4),
             ),
             DecorateInfo(
                 unittest.expectedFailure,
@@ -2375,7 +2377,7 @@ op_db: list[OpInfo] = [
                 "test_fn_fwgrad_bwgrad",
                 device_type="cuda",
                 dtypes=[torch.complex128],
-                active_if=TEST_WITH_ROCM,
+                active_if=TEST_WITH_ROCM and getRocmVersion() < (10, 4),
             ),
         ),
         # linalg.solve_triangular cannot be batched over because of a call to out.copy_(result);

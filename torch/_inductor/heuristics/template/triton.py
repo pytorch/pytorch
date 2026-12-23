@@ -6,7 +6,8 @@ import itertools
 import logging
 import math
 import os
-from functools import partial
+import sys
+from functools import cache, partial
 from threading import Lock
 from typing import Any, cast, TYPE_CHECKING
 
@@ -18,7 +19,8 @@ from torch._dynamo.utils import counters
 from torch._inductor.heuristics.registry import register_template_heuristic
 from torch._vendor.packaging.version import InvalidVersion, Version
 from torch.utils._ordered_set import OrderedSet
-from torch.utils._sympy.functions import Min, Mod
+from torch.utils._sympy.functions import CeilDiv, Mod
+from torch.utils._sympy.numbers import int_oo
 from torch.utils._triton import has_triton_stable_tma_api
 
 from ... import config
@@ -32,41 +34,54 @@ from ...kernel.mm import (
     persistent_tma_mm_template,
     scaled_mm_device_tma_epilogue_scaling_template,
     scaled_mm_device_tma_main_loop_scaling_template,
+    xpu_non_persistent_mm_template,
+    xpu_persistent_mm_template,
 )
 from ...kernel.mm_plus_mm import mm_plus_mm_template
 from ...kernel_inputs import KernelInputs, MMKernelInputs
 from ...runtime.hints import DeviceProperties
+from ...runtime.runtime_utils import next_power_of_2
 from ...utils import (
     _rocm_version_tuple,
     _TDM_DIRECT_PATH_RELATIVE_POLICY_BYTES,
     _TDM_MIN_INNERMOST_REQUEST_BYTES,
+    clear_on_fresh_cache,
     commit_tdm_operand_layout,
     get_backend_num_stages,
     get_default_kpack,
     get_num_sms,
     get_tma_workspace_arg,
+    has_free_symbols,
+    is_gfx1250_arch,
     kpack_supported,
     mfma_kdim,
+    mfma_supported,
     rocm_gfx_arch,
+    strict_constraint_symbols,
     tdm_descriptor_row_major,
+    TMA_ALIGNMENT,
     TMA_DESCRIPTOR_SIZE,
     tma_inner_dim,
     triton_type,
+    use_triton_xpu_template,
     using_b200,
     using_rocm_rdna3,
+    xpu_descriptor_store_compatible,
 )
 from ...virtualized import V
 from .gemm import GemmMaxAutotuneTemplateConfigHeuristics
+from .params import DictKernelTemplateParams
 from .triton_addmm import AddMMConfigMixin
 
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Generator, Sequence
+    from collections.abc import Callable, Generator, Mapping, Sequence
 
     from triton import Config as TritonConfig
 
     from ...ir import IRNode
     from ...utils import _IntLike
+    from .params import KernelTemplateParams
 
 else:
     from torch._inductor.runtime.triton_compat import Config as TritonConfig
@@ -87,7 +102,7 @@ IS_ROCM = torch.version.hip is not None
 
 
 def _origami_enabled() -> bool:
-    """Check if origami GEMM optimization is enabled."""
+    """Check if Origami template config selection is enabled."""
     return config.rocm.origami
 
 
@@ -118,9 +133,11 @@ def _log_origami_fallback(err: Exception) -> None:
     log.debug("Origami selection error: %s", err)
 
 
-def _origami_config_key(cfg: BaseConfig) -> tuple[int, int, int]:
-    """Tile dimensions; _filter_configs may change num_stages/num_warps but not these."""
-    return (cfg.block_m, cfg.block_n, cfg.block_k)
+def _origami_config_key(cfg: BaseConfig) -> tuple[int, int, int, int]:
+    """Tile dims plus Origami's occupancy (waves_per_eu); _filter_configs may
+    change num_stages/num_warps but not these. Configs without the attribute
+    (only reachable defensively) key at 0."""
+    return (cfg.block_m, cfg.block_n, cfg.block_k, int(getattr(cfg, "waves_per_eu", 0)))
 
 
 def _tdm_descriptor_orientation(kwargs: dict[str, Any]) -> tuple[bool, bool]:
@@ -173,12 +190,26 @@ def _tdm_descriptor_blocks_aligned(
     *,
     a_row_major: bool,
     b_row_major: bool,
+    block_ok: Callable[[int, int], bool] = _tdm_block_aligned,
 ) -> bool:
     a_contiguous_block = block_k if a_row_major else block_m
     b_contiguous_block = block_n if b_row_major else block_k
-    return _tdm_block_aligned(a_contiguous_block, dtype_size) and _tdm_block_aligned(
+    return block_ok(a_contiguous_block, dtype_size) and block_ok(
         b_contiguous_block, dtype_size
     )
+
+
+def _tdm_descriptor_block_fits_k(k: Any, block_k: int) -> bool:
+    """Whether a ``BLOCK_K``-wide descriptor block fits inside the K extent.
+
+    A descriptor load bound-checks against ``shape`` and zero-fills, so a block
+    wider than K is correct but mostly padding, and cannot win autotuning; this
+    only trims such blocks from the pool. A last block overhanging K
+    (``K % BLOCK_K != 0``) is the same bound-checked load and is kept.
+
+    Only blocks provably wider than K are dropped, so a symbolic K keeps the full pool.
+    """
+    return not V.graph.sizevars.statically_known_lt(k, block_k)
 
 
 def _filter_tdm_descriptor_block_configs(
@@ -202,37 +233,82 @@ def _filter_tdm_descriptor_block_configs(
     ]
 
 
-# rocm-origami pip pkg is only available on ROCm builds and is only used when
-# both max_autotune and config.rocm.origami are enabled (env-var driven, set once
-# at config import). Cache the import here so the hot path never pays an exception
-# and CUDA/CPU/origami-disabled processes never attempt the import.
-if IS_ROCM and config.max_autotune and config.rocm.origami:
-    try:
-        import origami  # type: ignore[import-not-found]
+# rocm-origami pip pkg is only available on ROCm builds. The import itself is
+# deferred to first use in _get_origami(), which runs only after the caller's
+# max-autotune gates and its call-time _origami_enabled() check, so that
+# max-autotune or the rocm.origami knob enabled later by config.patch /
+# torch.compile(mode="max-autotune") still gets Origami, and processes that
+# never autotune -- or run with the knob off -- never import it.
 
-        try:
-            _origami_version = importlib.metadata.version("rocm-origami")
-        except importlib.metadata.PackageNotFoundError:
-            _origami_version = None
-        _rocm_version = _rocm_version_tuple()
-        if _origami_version is not None and not _origami_package_supported(
-            _rocm_version, _origami_version
-        ):
-            log.warning(
-                "rocm-origami %s is not compatible with ROCm %d.%d; upgrade to "
-                "rocm-origami>=0.0.3 or set TORCHINDUCTOR_ORIGAMI=0. Origami disabled.",
-                _origami_version,
-                *_rocm_version,
-            )
-            origami = None
-    except ImportError:
-        origami = None
+
+def _load_origami() -> Any:
+    """Import rocm-origami; return None if missing, broken or incompatible."""
+    try:
+        import origami as origami_module  # type: ignore[import-not-found]
+    except ModuleNotFoundError:
         log.info(
-            "rocm-origami not installed; ROCm origami GEMM selection disabled. "
+            "rocm-origami not installed; ROCm Origami config selection disabled. "
             "Install via pip install rocm-origami to enable."
         )
-else:
-    origami = None
+        return None
+    except Exception as err:
+        # Installed but broken: an undefined symbol or missing dependency in
+        # the native extension surfaces as an ImportError at dlopen time, so
+        # only ModuleNotFoundError above means "not installed". Cache the
+        # failure instead of failing (and retrying) every max-autotune compile.
+        log.warning(
+            "rocm-origami failed to import (%s: %s); Origami disabled.",
+            type(err).__name__,
+            err,
+        )
+        return None
+    try:
+        origami_version = importlib.metadata.version("rocm-origami")
+    except Exception:
+        # Missing or malformed metadata: skip the version check.
+        origami_version = None
+    rocm_version = _rocm_version_tuple()
+    if origami_version is not None and not _origami_package_supported(
+        rocm_version, origami_version
+    ):
+        log.warning(
+            "rocm-origami %s is not compatible with ROCm %d.%d; upgrade to "
+            "rocm-origami>=0.0.3 or set TORCHINDUCTOR_ORIGAMI=0. Origami disabled.",
+            origami_version,
+            *rocm_version,
+        )
+        return None
+    return origami_module
+
+
+@cache
+def _get_origami() -> Any:
+    """Return the rocm-origami module, or None on non-ROCm builds or if the
+    package is missing, broken or incompatible. Imports at most once per
+    process. This does NOT read config.rocm.origami: every call site checks
+    _origami_enabled() at call time first. Tests may mock.patch this getter or
+    call _get_origami.cache_clear()."""
+    if not IS_ROCM:
+        return None
+    return _load_origami()
+
+
+@cache
+def _log_origami_exhaustive_notice() -> None:
+    """Notice that EXHAUSTIVE bypasses Origami; the @cache guard keeps it to
+    one line per process. Info level, and gated by the caller on IS_ROCM and
+    the config knob only: the notice never triggers the lazy import itself, so
+    a process without a usable rocm-origami still gets the one-line message
+    without paying for the import, and non-ROCm builds -- which cannot have
+    Origami at all -- never see the message."""
+    log.info(
+        "Origami is enabled in config but not used: search space is set to "
+        "EXHAUSTIVE. Origami only operates with the DEFAULT search space and "
+        "when the rocm-origami package is installed and compatible. "
+        'Set max_autotune_gemm_search_space="DEFAULT" to enable origami optimization, '
+        "or silence this message with TORCHINDUCTOR_ORIGAMI=0 or "
+        'config.patch({"rocm.origami": False}).'
+    )
 
 
 # TODO(rocm-origami): replace these wrappers with public accessors when the
@@ -249,6 +325,182 @@ def _origami_hardware(selector):  # type: ignore[no-untyped-def]
 
 def _origami_configs(selector):  # type: ignore[no-untyped-def]
     return selector._configs
+
+
+@dataclasses.dataclass(frozen=True)
+class _OrigamiFlexTarget:
+    """Origami FlexAttention selection parameters measured on one gfx target."""
+
+    # Shortest Q and KV length for each supported head dim.
+    min_sequence_length: Mapping[int, int]
+    # Smallest B * Hq; fewer batch-heads underfill the GPU.
+    min_batch_heads: int
+    # Tiles kept from Origami's separate QK and PV rankings.
+    qk_topk: int
+    pv_topk: int
+    # Variants of each selected tile kept from the exhaustive space.
+    num_stages: int
+    mha_num_warps: tuple[int, ...]
+    gqa_num_warps: tuple[int, ...]
+
+
+# Only these targets use Origami for FlexAttention, each with its own measured
+# values; every other target keeps the stock pool.
+_ORIGAMI_FLEX_TARGETS: dict[str, _OrigamiFlexTarget] = {
+    "gfx950": _OrigamiFlexTarget(
+        # At 512 tokens the selected pool lost 5-13% to exhaustive tuning. At
+        # 1024, D128 ran ~3% slower than stock and D256 gained nothing.
+        min_sequence_length={32: 1024, 64: 1024, 128: 2048, 256: 2048},
+        # Below 16, the selected pool missed the best tile or lost 6-52%.
+        min_batch_heads=16,
+        # PV top-2 kept the best tile in all 17 exhaustive sweeps. QK top-1
+        # covers shapes where the rankings disagree; in those sweeps it was
+        # already in PV's top 2.
+        qk_topk=1,
+        pv_topk=2,
+        num_stages=2,
+        mha_num_warps=(4,),
+        gqa_num_warps=(2, 4),
+    ),
+}
+
+
+def _origami_flex_problem(
+    origami_module: Any,
+    m: int,
+    n: int,
+    k: int,
+    *,
+    batch: int,
+    dtype: Any,
+    a_transpose: Any,
+    b_transpose: Any,
+) -> Any:
+    problem = origami_module.problem_t()
+    problem.size = origami_module.dim3_t(m, n, k)
+    problem.batch = batch
+    problem.a_transpose = a_transpose
+    problem.b_transpose = b_transpose
+    problem.a_dtype = dtype
+    problem.b_dtype = dtype
+    problem.c_dtype = dtype
+    problem.d_dtype = dtype
+    problem.mi_dtype = dtype
+    return problem
+
+
+def _origami_flex_config(
+    origami_module: Any,
+    hardware: Any,
+    dtype: Any,
+    block_m: int,
+    block_n: int,
+    block_k: int,
+) -> Any:
+    cfg = origami_module.config_t()
+    cfg.mt = origami_module.dim3_t(block_m, block_n, block_k)
+    cfg.mi = hardware.get_recommended_matrix_instruction(dtype)
+    # Mirrors the retained variants' waves_per_eu=0; Origami's latency model
+    # evaluates occupancy below 1 as 1.
+    cfg.occupancy = 0
+    return cfg
+
+
+@clear_on_fresh_cache
+@cache
+def _origami_flex_attention_tiles(
+    batch_heads: int,
+    seq_len_q: int,
+    seq_len_kv: int,
+    head_dim: int,
+    head_dim_rounded: int,
+    dtype: torch.dtype,
+    device_index: int,
+    candidate_tiles: tuple[tuple[int, int], ...],
+    qk_topk: int,
+    pv_topk: int,
+) -> tuple[tuple[int, int], ...]:
+    """Select FlexAttention tiles from Origami's two standalone GEMM rankings.
+
+    FlexAttention does not materialize QK/P, so adding standalone GEMM latencies
+    would pretend both intermediates went through HBM. Keep the union of each
+    sub-GEMM's best tiles instead, then let measured autotuning choose among their
+    backend variants.
+    """
+    origami_module = _get_origami()
+    if origami_module is None:
+        return ()
+
+    dtype_name = {
+        torch.float16: "f16",
+        torch.bfloat16: "bf16",
+    }.get(dtype)
+    if dtype_name is None:
+        return ()
+
+    origami_dtype = origami_module.string_to_datatype(dtype_name)
+    hardware = origami_module.get_hardware_for_device(device_index)
+    qk_problem = _origami_flex_problem(
+        origami_module,
+        seq_len_q,
+        seq_len_kv,
+        head_dim,
+        batch=batch_heads,
+        dtype=origami_dtype,
+        a_transpose=origami_module.transpose_t.N,
+        b_transpose=origami_module.transpose_t.T,
+    )
+    pv_problem = _origami_flex_problem(
+        origami_module,
+        seq_len_q,
+        head_dim,
+        seq_len_kv,
+        batch=batch_heads,
+        dtype=origami_dtype,
+        a_transpose=origami_module.transpose_t.N,
+        b_transpose=origami_module.transpose_t.N,
+    )
+
+    # Only tiles both sub-GEMMs can run are ranked. Origami reports a config it
+    # rejects as the largest double; the comparison also drops inf and NaN.
+    qk_scores: dict[tuple[int, int], float] = {}
+    pv_scores: dict[tuple[int, int], float] = {}
+    for block_m, block_n in candidate_tiles:
+        qk_config = _origami_flex_config(
+            origami_module,
+            hardware,
+            origami_dtype,
+            block_m,
+            block_n,
+            head_dim_rounded,
+        )
+        pv_config = _origami_flex_config(
+            origami_module,
+            hardware,
+            origami_dtype,
+            block_m,
+            head_dim_rounded,
+            block_n,
+        )
+        qk_latency = origami_module.compute_total_latency(
+            qk_problem, hardware, qk_config, hardware.N_CU
+        )
+        pv_latency = origami_module.compute_total_latency(
+            pv_problem, hardware, pv_config, hardware.N_CU
+        )
+        if qk_latency < sys.float_info.max and pv_latency < sys.float_info.max:
+            qk_scores[block_m, block_n] = qk_latency
+            pv_scores[block_m, block_n] = pv_latency
+
+    if not qk_scores:
+        return ()
+    qk_ranked = sorted(qk_scores, key=lambda tile: (qk_scores[tile], tile))
+    pv_ranked = sorted(pv_scores, key=lambda tile: (pv_scores[tile], tile))
+    selected = []
+    for tile in (*qk_ranked[:qk_topk], *pv_ranked[:pv_topk]):
+        if tile not in selected:
+            selected.append(tile)
+    return tuple(selected)
 
 
 # Gemm Configs
@@ -276,6 +528,14 @@ class GemmConfig(BaseConfig):
 
 
 ConvConfig = BaseConfig
+
+
+@dataclasses.dataclass
+class XPUGemmConfig(GemmConfig):
+    """Gemm configuration for the XPU descriptor templates."""
+
+    # K-slices per output tile, reduced in-kernel through a workspace; 1 = off.
+    split_k: int = dataclasses.field(kw_only=True, default=1)
 
 
 @dataclasses.dataclass
@@ -428,6 +688,33 @@ class ROCmFlexDecodeConfig(FlexDecodeConfig):
     matrix_instr_nonkdim: int = 0
     waves_per_eu: int = 0
     kpack: int = 1
+
+
+@dataclasses.dataclass(frozen=True)
+class FlexAttentionConfigContext:
+    """Shape and layout facts needed to refine a forward config list.
+
+    ``dtype`` is the query's; ``key_dtype`` and ``value_dtype`` may differ.
+    """
+
+    batch_size: int | sympy.Expr
+    kv_batch_size: int | sympy.Expr
+    num_heads: int | sympy.Expr
+    num_kv_heads: int | sympy.Expr
+    seq_len_q: int | sympy.Expr
+    seq_len_kv: int | sympy.Expr
+    qk_head_dim: int | sympy.Expr
+    v_head_dim: int | sympy.Expr
+    qk_head_dim_rounded: int
+    v_head_dim_rounded: int
+    dtype: torch.dtype
+    key_dtype: torch.dtype
+    value_dtype: torch.dtype
+    device: torch.device
+    inputs_contiguous: bool
+    is_noop_block_mask: bool
+    score_mod_reads_buffers: bool
+    kernel_options: Mapping[str, Any] = dataclasses.field(hash=False)
 
 
 class BaseHeuristicSingleton(type):
@@ -1377,6 +1664,19 @@ class BaseConfigHeuristic(metaclass=BaseHeuristicSingleton):
 
         return flex_attn_fwd_configs
 
+    def refine_flex_attn_fwd_configs(
+        self,
+        configs: list[FlexConfig],
+        context: FlexAttentionConfigContext,
+    ) -> list[FlexConfig]:
+        """Return the forward configs to autotune, given the full attention context.
+
+        The result may replace ``configs`` rather than subset it and must be
+        non-empty unless ``configs`` is; a single config takes the lowering's
+        one-config path.
+        """
+        return configs
+
     def get_flex_attn_bwd_configs(
         self, head_dim: int, dtype: Any, v_head_dim: int | None = None
     ) -> list[FlexBwDConfig]:
@@ -1755,6 +2055,7 @@ class ROCmConfigHeuristic(BaseConfigHeuristic):
         self.default_num_stages = get_backend_num_stages()
 
         kpack_choices = [1, 2] if kpack_supported() else [1]
+        nonkdim_choices = [0, 16] if mfma_supported() else [0]
 
         self.mm_configs: list[BaseConfig] = [
             ROCmGemmConfig(
@@ -1833,7 +2134,7 @@ class ROCmConfigHeuristic(BaseConfigHeuristic):
             )
             for num_warps in [4, 8]
             for group_m in [4, 8, 16]
-            for matrix_instr_nonkdim in [0, 16]
+            for matrix_instr_nonkdim in nonkdim_choices
             for waves_per_eu in [0, 2]
             for kpack in kpack_choices
         ]
@@ -1934,7 +2235,7 @@ class ROCmConfigHeuristic(BaseConfigHeuristic):
             for BLOCK1 in [16, 32, 64]
             for BLOCK2 in [32, 64, 128]
             for w in ([4, 8] if BLOCK1 >= 128 or BLOCK2 >= 128 else [4])
-            for mfma in [0, 16]
+            for mfma in nonkdim_choices
             if BLOCK2 % BLOCK1 == 0
         ]
 
@@ -1953,7 +2254,7 @@ class ROCmConfigHeuristic(BaseConfigHeuristic):
             for BLOCK_N in [32, 64, 128]
             for num_stages in [1, 2]
             for num_warps in [2, 4, 8]
-            for mfma in [0, 16]
+            for mfma in nonkdim_choices
             for wpeu in [0, int(8 // num_warps)]
             for kpack in kpack_choices
         ]
@@ -1977,7 +2278,7 @@ class ROCmConfigHeuristic(BaseConfigHeuristic):
             for BLOCK_N2 in [16, 32, 64, 128]
             for num_stages in [1, 2]
             for num_warps in [2, 4, 8]
-            for mfma in [0, 16]
+            for mfma in nonkdim_choices
             for wpeu in [0, int(8 // num_warps)]
             for kpack in kpack_choices
             if BLOCK_N1 % BLOCK_M1 == 0
@@ -1991,9 +2292,9 @@ class ROCmConfigHeuristic(BaseConfigHeuristic):
             for block_n in [16, 32, 64, 128]
             for num_stages in [1, 2]
             for num_warps in [2, 4, 8]
-            for mfma in [0, 16]
+            for mfma in nonkdim_choices
             for wpeu in [0, int(8 // num_warps)]
-            for kpack in [1, 2]
+            for kpack in kpack_choices
         ]
 
     def preprocess_mm_configs(
@@ -2216,10 +2517,7 @@ class ROCmConfigHeuristic(BaseConfigHeuristic):
         default_kpack = get_default_kpack()
 
         if head_dim <= 256:
-            if dtype == torch.float32:
-                default_config = ROCmFlexConfig(64, 64, 1, 4, kpack=default_kpack)
-            else:
-                default_config = ROCmFlexConfig(128, 64, 1, 4, kpack=default_kpack)
+            default_config = self._generic_flex_attn_fwd_config(dtype)
             if using_rocm_rdna3():
                 sizevars = V.graph.sizevars
                 if sizevars.statically_known_lt(seq_len, 128):
@@ -2248,6 +2546,168 @@ class ROCmConfigHeuristic(BaseConfigHeuristic):
             flex_attn_fwd_configs.append(default_config)
 
         return flex_attn_fwd_configs
+
+    def _generic_flex_attn_fwd_config(self, dtype: Any) -> ROCmFlexConfig:
+        """Forward default for head_dim <= 256 when the target has no table entry."""
+        if dtype == torch.float32:
+            return ROCmFlexConfig(64, 64, 1, 4, kpack=get_default_kpack())
+        return ROCmFlexConfig(128, 64, 1, 4, kpack=get_default_kpack())
+
+    def _origami_may_select_flex_attn(self) -> bool:
+        """Origami replaces the DEFAULT pool, so use it only for in-tree
+        heuristics. Customize configs by subclassing; changing
+        flex_attn_fwd_autotune_configs or get_flex_attn_fwd_configs on an in-tree
+        heuristic has no effect on problems Origami refines (patch rocm.origami
+        to False instead)."""
+        return type(self).__module__ == __name__
+
+    def refine_flex_attn_fwd_configs(
+        self,
+        configs: list[FlexConfig],
+        context: FlexAttentionConfigContext,
+    ) -> list[FlexConfig]:
+        """Use Origami to replace the dense DEFAULT pool on measured targets."""
+        if (
+            not _origami_enabled()
+            or not config.max_autotune
+            or config.max_autotune_flex_search_space != "DEFAULT"
+            or not context.is_noop_block_mask
+            or context.dtype not in (torch.float16, torch.bfloat16)
+            or context.key_dtype != context.dtype
+            or context.value_dtype != context.dtype
+        ):
+            return configs
+        if not self._origami_may_select_flex_attn():
+            return configs
+        # Origami models the two GEMMs; score_mods that stream captured buffers
+        # add memory traffic outside that model and are unmeasured.
+        if context.score_mod_reads_buffers:
+            return configs
+
+        # Origami models dense row/column-major GEMMs, not padding or overlap.
+        if not context.inputs_contiguous:
+            return configs
+
+        # The lowering always takes kpack, matrix_instr_nonkdim and waves_per_eu
+        # from the config, so only these pins are honored.
+        tuning_keys = ("BLOCK_M", "BLOCK_N", "num_stages", "num_warps")
+        if any(
+            key in context.kernel_options or f"fwd_{key}" in context.kernel_options
+            for key in tuning_keys
+        ):
+            return configs
+
+        raw_dims = (
+            context.batch_size,
+            context.kv_batch_size,
+            context.num_heads,
+            context.num_kv_heads,
+            context.seq_len_q,
+            context.seq_len_kv,
+            context.qk_head_dim,
+            context.v_head_dim,
+        )
+        if any(getattr(dim, "free_symbols", None) for dim in raw_dims):
+            return configs
+        (
+            batch_size,
+            kv_batch_size,
+            num_heads,
+            num_kv_heads,
+            seq_len_q,
+            seq_len_kv,
+            qk_head_dim,
+            v_head_dim,
+        ) = (int(dim) for dim in raw_dims)
+        device_index = (
+            context.device.index
+            if context.device.index is not None
+            else torch.cuda.current_device()
+        )
+        properties = torch.cuda.get_device_properties(device_index)
+        arch = properties.gcnArchName.split(":", 1)[0]
+        target = _ORIGAMI_FLEX_TARGETS.get(arch)
+        if target is None:
+            return configs
+        min_sequence_length = target.min_sequence_length.get(qk_head_dim)
+        if (
+            min_sequence_length is None
+            or min(seq_len_q, seq_len_kv) < min_sequence_length
+            or batch_size * num_heads < target.min_batch_heads
+            or batch_size != kv_batch_size
+            or qk_head_dim != v_head_dim
+        ):
+            return configs
+
+        if _get_origami() is None:
+            return configs
+
+        candidate_tiles = tuple(
+            dict.fromkeys(
+                (candidate.block_m, candidate.block_n)
+                for candidate in self.exhaustive_flex_attn_fwd_configs
+            )
+        )
+        try:
+            selected_tiles = _origami_flex_attention_tiles(
+                batch_size * num_heads,
+                seq_len_q,
+                seq_len_kv,
+                qk_head_dim,
+                context.qk_head_dim_rounded,
+                context.dtype,
+                device_index,
+                candidate_tiles,
+                target.qk_topk,
+                target.pv_topk,
+            )
+        except _ORIGAMI_ERRORS as err:
+            _log_origami_fallback(err)
+            counters["inductor"]["origami_fallback"] += 1
+            return configs
+        if not selected_tiles:
+            counters["inductor"]["origami_fallback"] += 1
+            torch._logging.warning_once(
+                log,
+                "No valid Origami FlexAttention tiles remain, falling back to the "
+                "stock configs",
+            )
+            return configs
+
+        # Build the safety config from the target's default table instead of
+        # recovering it from `configs`: for D=32 the generic default is also
+        # present in the autotune list.
+        stock_default = self.flex_fwd_config_by_arch.get(arch, {}).get(
+            (context.dtype, qk_head_dim)
+        )
+        if stock_default is None:
+            stock_default = self._generic_flex_attn_fwd_config(context.dtype)
+        # Origami has no stage/warp/MFMA/kpack model for this fused kernel, so
+        # selected tiles take the target's measured stages and warps with
+        # unconstrained occupancy. The autotuner keeps the exhaustive space's
+        # MFMA and kpack variants.
+        allowed_warps = (
+            target.gqa_num_warps if num_heads != num_kv_heads else target.mha_num_warps
+        )
+        selected: list[FlexConfig] = [
+            candidate
+            for candidate in self.exhaustive_flex_attn_fwd_configs
+            if isinstance(candidate, ROCmFlexConfig)
+            and (candidate.block_m, candidate.block_n) in selected_tiles
+            and candidate.num_stages == target.num_stages
+            and candidate.num_warps in allowed_warps
+            and candidate.waves_per_eu == 0
+        ]
+        # Keep the stock architecture default even when Origami did not select
+        # its tile (or when its generic D=32 form uses a different stage count).
+        if stock_default not in selected:
+            selected.append(stock_default)
+        log.debug(
+            "Origami selected FlexAttention tiles %s (%d configs)",
+            selected_tiles,
+            len(selected),
+        )
+        return selected
 
     def get_flex_attn_bwd_configs(
         self, head_dim: int, dtype: Any, v_head_dim: int | None = None
@@ -2321,6 +2781,46 @@ class XPUConfigHeuristic(BaseConfigHeuristic):
         self.mm_configs = self.mm_configs + [
             GemmConfig(32, 64, 128, 2, 2),
             GemmConfig(64, 64, 32, 2, 8),
+        ]
+        # Xe2 (BMG) tile pools of the XPU descriptor mm templates.
+        self.xpu_persistent_configs: list[BaseConfig] = [
+            GemmConfig(16, 512, 64, 2, 8),
+            GemmConfig(32, 256, 32, 2, 16),
+            GemmConfig(32, 256, 128, 3, 32),
+            GemmConfig(128, 128, 64, 2, 16),
+            GemmConfig(128, 128, 64, 3, 16),
+            GemmConfig(128, 128, 64, 3, 32),
+            GemmConfig(128, 128, 128, 2, 16),
+            GemmConfig(128, 256, 16, 4, 32),
+            GemmConfig(128, 256, 32, 3, 32),
+            GemmConfig(128, 256, 64, 2, 32),
+            GemmConfig(128, 512, 32, 2, 32),
+            GemmConfig(128, 512, 32, 3, 32),
+            GemmConfig(128, 512, 32, 4, 32),
+            GemmConfig(256, 128, 64, 2, 32),
+            GemmConfig(256, 256, 32, 5, 32),
+            GemmConfig(512, 128, 32, 1, 32),
+        ]
+        self.xpu_non_persistent_configs: list[BaseConfig] = [
+            GemmConfig(4, 512, 256, 1, 8),
+            GemmConfig(8, 128, 32, 2, 4),
+            GemmConfig(8, 256, 128, 3, 8),
+            GemmConfig(16, 64, 64, 4, 4),
+            GemmConfig(16, 128, 64, 4, 8),
+            GemmConfig(32, 128, 64, 3, 16),
+            GemmConfig(32, 256, 64, 1, 8),
+            GemmConfig(32, 512, 128, 1, 16),
+            GemmConfig(64, 64, 64, 2, 16),
+        ]
+        # For small M*N with a long K, where the tiles alone cannot fill the Xe
+        # cores: each tile is split across `split_k` work-groups and the partials
+        # are reduced in-kernel through a workspace.
+        self.xpu_non_persistent_split_k_configs: list[BaseConfig] = [
+            XPUGemmConfig(16, 128, 64, 2, 8, split_k=2),
+            XPUGemmConfig(64, 64, 32, 2, 8, split_k=4),
+            XPUGemmConfig(64, 128, 64, 2, 8, split_k=4),
+            XPUGemmConfig(128, 64, 64, 2, 8, split_k=4),
+            XPUGemmConfig(128, 64, 64, 2, 16, split_k=2),
         ]
         self.xpu_default_flex_config = {
             (torch.float32, 64): FlexConfig(128, 32, 1, 16),
@@ -2452,8 +2952,47 @@ class MTIAConfigHeuristic(BaseConfigHeuristic):
 
 
 # Template-specific mixin classes
-def mm_allow_tf32(m: Any, n: Any, k: Any, device_type: str | None) -> bool:
+def _bounded_range_spans(dim: Any, threshold: int) -> bool:
+    """Whether dim has a finite upper bound and its range spans threshold."""
+    vr = V.graph.sizevars.shape_env.bound_sympy(sympy.sympify(dim))
+    return vr.upper not in (int_oo, sympy.oo) and vr.lower < threshold <= vr.upper
+
+
+def _has_strict_constraint(dims: Sequence[Any]) -> bool:
+    """Whether any of dims depends on an input dim under a user min/max."""
+    shape_env = V.graph.sizevars.shape_env
+    free = OrderedSet(
+        s for d in dims for s in shape_env.replace(sympy.sympify(d)).free_symbols
+    )
+    return bool(free) and any(s in free for s in strict_constraint_symbols(shape_env))
+
+
+def _cuda_tf32_major(device: torch.device) -> int | None:
+    """Compute capability major of device if it supports TF32, else None.
+
+    Reads the GEMM's device; torch.cuda.is_tf32_supported() reads the current one.
+    """
+    if not torch.cuda.is_available():
+        return None
+    props = torch.cuda.get_device_properties(device)
+    if torch.version.hip:
+        supported = any(arch in props.gcnArchName for arch in ("gfx94", "gfx95"))
+    else:
+        supported = props.major >= 8
+    return props.major if supported else None
+
+
+def mm_allow_tf32(
+    m: Any,
+    n: Any,
+    k: Any,
+    device: torch.device | str | None,
+    dtype: torch.dtype | None = None,
+) -> bool:
     """Whether a Triton GEMM template should use TF32, matching eager matmul."""
+    if isinstance(device, str):
+        device = torch.device(device)
+    device_type = device.type if device is not None else None
     allow_tf32 = False
     if isinstance(device_type, str):
         try:
@@ -2462,13 +3001,27 @@ def mm_allow_tf32(m: Any, n: Any, k: Any, device_type: str | None) -> bool:
             iface = None
         else:
             allow_tf32 = bool(iface.allow_tf32())
-    if device_type == "cuda":
-        # CUDA applies a shape threshold on top of the backend flag.
-        # Based on reverse engineering H100 CUDA 12.8 behavior.
-        size_threshold = V.graph.sizevars.statically_known_true(
-            sympy.And(sympy.Ge(m, 16), sympy.Ge(Min(n, k), 512))
+    if device_type == "cuda" and allow_tf32:
+        # Match when cuBLAS uses TF32 (reverse engineered on H100, CUDA 12.8).
+        # Only fp32 dots read ALLOW_TF32. Backed dynamic dims follow their hint
+        # and get a guard; unbacked dims, AOT mode (no runtime guard check),
+        # dims whose bounded range spans a threshold, and dims under a user
+        # min/max (a guard would narrow the user's range) need a proof.
+        thresholds = [(m, 16), (n, 512), (k, 512)]
+        size_threshold = sympy.And(*(sympy.Ge(d, t) for d, t in thresholds))
+        fp32_tf32 = (
+            dtype == torch.float32
+            and device is not None
+            and _cuda_tf32_major(device) is not None
         )
-        return allow_tf32 and size_threshold
+        if (
+            not fp32_tf32
+            or V.graph.aot_mode
+            or any(_bounded_range_spans(d, t) for d, t in thresholds)
+            or _has_strict_constraint([d for d, _ in thresholds])
+        ):
+            return V.graph.sizevars.statically_known_true(size_threshold)
+        return bool(V.graph.sizevars.guard_or_false(size_threshold))
     return allow_tf32
 
 
@@ -2529,7 +3082,11 @@ class MMTemplateConfigMixin(GemmMaxAutotuneTemplateConfigHeuristics):
         if not isinstance(kernel_inputs, MMKernelInputs):
             raise AssertionError(f"Expected MMKernelInputs, got {type(kernel_inputs)}")
         m, n, k = kernel_inputs.mnk_symbolic()
-        return mm_allow_tf32(m, n, k, kernel_inputs.device_type)
+        dtype = kernel_inputs.mat1mat2()[0].get_dtype()
+        # Skip the gate (and its guard) when this template yields no configs.
+        return self.should_run(kernel_inputs) and mm_allow_tf32(
+            m, n, k, kernel_inputs.device(), dtype
+        )
 
     def get_extra_kwargs(
         self,
@@ -2566,10 +3123,12 @@ class MMTemplateConfigMixin(GemmMaxAutotuneTemplateConfigHeuristics):
         """Origami replaces the regular configs, so use it only for in-tree
         heuristics and not when max_mm_configs is set. Customize configs by
         subclassing; setting mm_configs on an in-tree instance has no effect while
-        Origami is on (patch rocm.origami to False instead)."""
+        Origami is on (patch rocm.origami to False instead). Origami configs carry
+        no hint_override, so multi_kernel_hints also uses the regular configs."""
         return (
             type(self).__module__ == __name__
             and config.test_configs.max_mm_configs is None
+            and not config.multi_kernel_hints
         )
 
     def _origami_select_configs(
@@ -2583,8 +3142,8 @@ class MMTemplateConfigMixin(GemmMaxAutotuneTemplateConfigHeuristics):
         device: Any,
         a_stride: Any,
         b_stride: Any,
-    ) -> tuple[list[BaseConfig], dict[tuple[int, int, int], tuple[Any, Any]]]:
-        """Origami's picks for one problem, plus (occupancy, group_m) per tile key.
+    ) -> tuple[list[BaseConfig], dict[tuple[int, int, int, int], tuple[Any, Any]]]:
+        """Origami's picks, plus (occupancy, group_m) per (tile, occupancy) key.
 
         Raises whatever Origami raises; the caller falls back on _ORIGAMI_ERRORS.
         """
@@ -2604,17 +3163,43 @@ class MMTemplateConfigMixin(GemmMaxAutotuneTemplateConfigHeuristics):
         # see TODO at top of file for the upstream-API migration plan.
         problem = _origami_problem(selector)
         hardware = _origami_hardware(selector)
+        # The generated pool carries several entries per (tile, occupancy)
+        # that differ only in fields the perf model does not read, so they
+        # score identically and a raw top-K spends most of its budget
+        # re-returning the same configs (#208663). select_topk_configs ranks
+        # the list it is given, so dedup the pool by (tile, occupancy) first.
+        # Dropping the repeats discards their other config_t fields; that is
+        # lossless for the model's ranking while equal (tile, occupancy)
+        # entries score equally, which test_origami_topk_dedups_duplicate_
+        # pool_entries pins (grid/workgroup mapping on the survivor is not
+        # pinned; it only affects performance).
+        unique_cfgs: list[Any] = []
+        pool_seen: OrderedSet[tuple[int, int, int, int]] = OrderedSet()
+        for cfg in _origami_configs(selector):
+            pool_key = (cfg.mt.m, cfg.mt.n, cfg.mt.k, cfg.occupancy)
+            if pool_key not in pool_seen:
+                pool_seen.add(pool_key)
+                unique_cfgs.append(cfg)
         topk_results = origami_module.select_topk_configs(
             problem,
             hardware,
-            _origami_configs(selector),
+            unique_cfgs,
             config.rocm.origami_topk,
         )
 
+        # Each distinct (tile, occupancy) pick becomes its own autotune
+        # choice: occupancy (waves_per_eu) variants of one tile measure
+        # differently (#208663's wins come from benchmarking them), so
+        # autotune must see all of them. The occupancy rides on the config
+        # as waves_per_eu, which keys origami_params below and survives
+        # _filter_configs (in-tree filters rewrite num_stages in place or
+        # drop whole configs, never rebuild). The seen
+        # guard keeps duplicate top-K entries from emitting the same kernel
+        # twice.
         seen: OrderedSet[tuple[int, int, int, int]] = OrderedSet()
         origami_configs: list[BaseConfig] = []
-        # Tile key -> (occupancy, group_m) for converting the filtered configs.
-        origami_params: dict[tuple[int, int, int], tuple[Any, Any]] = {}
+        # (tile, occupancy) key -> (occupancy, group_m) for filtered configs.
+        origami_params: dict[tuple[int, int, int, int], tuple[Any, Any]] = {}
         try:
             warp_size = DeviceProperties.create(device).warp_size or 64
         except (RuntimeError, AttributeError) as e:
@@ -2651,13 +3236,14 @@ class MMTemplateConfigMixin(GemmMaxAutotuneTemplateConfigHeuristics):
             # ROCmConfigHeuristic._filter_configs normalizes num_stages to
             # self.default_num_stages, so seed with that value to keep the
             # in-flight GemmConfig consistent with the post-filter state.
-            base_config = GemmConfig(
+            base_config = ROCmGemmConfig(
                 block_m=cfg.mt.m,
                 block_n=cfg.mt.n,
                 block_k=cfg.mt.k,
                 num_stages=self.default_num_stages,
                 num_warps=num_warps,
                 group_m=wgm_result.wgm,
+                waves_per_eu=cfg.occupancy,
             )
             origami_configs.append(base_config)
             origami_params[_origami_config_key(base_config)] = (
@@ -2696,33 +3282,37 @@ class MMTemplateConfigMixin(GemmMaxAutotuneTemplateConfigHeuristics):
         # usable selection, so restrict origami to fully static problems and let
         # symbolic shapes fall through to the regular config generator below.
         mnk_static = all(not getattr(x, "free_symbols", None) for x in (m, n, k))
+        # Debug-only logs: check the log level first so they import origami only
+        # when debug logging is on.
+        log_origami_skip = log.isEnabledFor(logging.DEBUG) and _origami_enabled()
         if (
-            origami is not None
-            and _origami_enabled()
+            log_origami_skip
             and not mnk_static
             and config.max_autotune_gemm_search_space == "DEFAULT"
+            and _get_origami() is not None
         ):
             log.debug("Origami skipped: symbolic m/n/k, using regular config generator")
         if (
-            origami is not None
-            and _origami_enabled()
+            log_origami_skip
             and config.max_autotune_gemm_search_space == "DEFAULT"
             and not self._origami_may_select()
+            and _get_origami() is not None
         ):
             log.debug(
-                "Origami skipped: %s is not an in-tree heuristic or max_mm_configs is set",
+                "Origami skipped: %s is not an in-tree heuristic, or max_mm_configs "
+                "or multi_kernel_hints is set",
                 type(self).__name__,
             )
-        # `origami is not None` is the module-load gate (set at import time);
+        # `_get_origami()` imports rocm-origami on first use (None if unusable);
         # `_origami_enabled()` checks config.rocm.origami at call time so that
         # config.patch({"rocm.origami": False}) disables the origami path even
         # after the module has been imported.
         if (
-            origami is not None
-            and _origami_enabled()
+            _origami_enabled()
             and self._origami_may_select()
             and config.max_autotune_gemm_search_space == "DEFAULT"
             and mnk_static
+            and _get_origami() is not None
         ):
             # Extract device and strides for origami GEMM
             device = kernel_inputs.device()
@@ -2766,7 +3356,15 @@ class MMTemplateConfigMixin(GemmMaxAutotuneTemplateConfigHeuristics):
             )
             try:
                 origami_configs, origami_triton_configs = self._origami_select_configs(
-                    origami, allcfgs, m, n, k, dtype, device, a_stride, b_stride
+                    _get_origami(),
+                    allcfgs,
+                    m,
+                    n,
+                    k,
+                    dtype,
+                    device,
+                    a_stride,
+                    b_stride,
                 )
                 origami_error = False
             except _ORIGAMI_ERRORS as err:
@@ -2778,7 +3376,7 @@ class MMTemplateConfigMixin(GemmMaxAutotuneTemplateConfigHeuristics):
                 origami_configs, origami_triton_configs = [], {}
 
             # Revalidate the reconstructed Origami tiles. The candidate pool was
-            # filtered above, but selected results are rebuilt as GemmConfig objects.
+            # filtered above, but selected results are rebuilt as ROCmGemmConfig objects.
             if self.uses_tdm_configs:
                 a_row_major, b_row_major = _tdm_descriptor_orientation(kwargs)
                 origami_config_count = len(origami_configs)
@@ -2866,17 +3464,14 @@ class MMTemplateConfigMixin(GemmMaxAutotuneTemplateConfigHeuristics):
                     yield template_kwargs
 
         else:
-            # Warn if origami was enabled but not used due to EXHAUSTIVE search space.
+            # Notice that origami is idle under the EXHAUSTIVE search space
+            # (info level, once per process; see _log_origami_exhaustive_notice).
             if (
-                origami is not None
+                IS_ROCM
                 and _origami_enabled()
                 and config.max_autotune_gemm_search_space == "EXHAUSTIVE"
             ):
-                log.warning(
-                    "Origami is enabled but not used: search space is set to EXHAUSTIVE. "
-                    "Origami only operates with DEFAULT search space. "
-                    "Set max_autotune_gemm_search_space='DEFAULT' to enable origami optimization."
-                )
+                _log_origami_exhaustive_notice()
             for c in configs(
                 m,
                 n,
@@ -3177,6 +3772,8 @@ class BlackwellTMATemplateConfigMixin(TMATemplateConfigMixin):
                 template_kwargs, element_size=element_size
             ):
                 continue
+            if not self._epilogue_tma_box_ok(template_kwargs):
+                continue
             # Some Triton versions requires num_warps >= 4 for WS
             # to avoid compilation issues. Triton disables WS if num_warps < 4
             # or num_stages < 2. Similar issues have been seen with num_stages=1
@@ -3206,6 +3803,21 @@ class BlackwellTMATemplateConfigMixin(TMATemplateConfigMixin):
             if two_ctas:
                 out["ctas_per_cga"] = (2, 1, 1)
             yield out
+
+    @staticmethod
+    def _epilogue_tma_box_ok(template_kwargs: dict[str, Any]) -> bool:
+        """TMA epilogue stores and loads use boxes BLOCK_N // EPILOGUE_SUBTILE
+        wide, and a TMA box needs at least TMA_ALIGNMENT bytes in its last
+        dimension. Fused epilogue buffers can be narrower than the GEMM output
+        (e.g. an fp8 cast), so check the width at a 1-byte element size."""
+        if not (
+            template_kwargs.get("tma_store")
+            or template_kwargs.get("tma_load_for_template_epilogue")
+        ):
+            return True
+        subtile = template_kwargs.get("EPILOGUE_SUBTILE", 1)
+        min_itemsize = 1
+        return template_kwargs["BLOCK_N"] // subtile * min_itemsize >= TMA_ALIGNMENT
 
     @staticmethod
     def _autows_constraints_ok(
@@ -3540,6 +4152,13 @@ class ScaledBlackwellTMAConfigMixin(
         return super()._filter_configs(configs)
 
 
+# Size bounds for the small-matrix bmm config, measured on B200 (see PR #207890).
+# Each batch entry moves at most 12 KiB. Below 1 MiB in total, benchmarking cannot
+# reliably tell the template and cuBLAS apart.
+_SMALL_BMM_MAX_ENTRY_BYTES = 12 * 1024
+_SMALL_BMM_MIN_TOTAL_BYTES = 1024 * 1024
+
+
 # Template-specific heuristic classes using multiple inheritance
 
 
@@ -3555,6 +4174,86 @@ class ScaledBlackwellTMAConfigMixin(
 )
 class CUDAMMTemplateConfigHeuristic(MMTemplateConfigMixin, CUDAConfigHeuristic):
     """Standard MM template heuristic for CUDA"""
+
+    def get_template_configs(
+        self,
+        kernel_inputs: KernelInputs,
+        op_name: str,
+    ) -> Generator[KernelTemplateParams, None, None]:
+        """
+        Outside max-autotune, with config.bmm_small_template, bmm gets one config
+        sized to small matrices such as [B, 128, 16] @ [B, 16, 8], where cuBLAS
+        reaches only a fraction of memory bandwidth. Default-mode autotuning
+        benchmarks it against aten.
+        """
+        # This overrides get_template_configs because should_run is False outside
+        # max-autotune. Max-autotune, or a subclass whose should_run enables the
+        # stock configs, keeps the stock path.
+        if (
+            op_name != "bmm"
+            or not config.bmm_small_template
+            or config.max_autotune
+            or config.max_autotune_gemm
+            or self.should_run(kernel_inputs)
+        ):
+            yield from super().get_template_configs(kernel_inputs, op_name)
+            return
+        if not isinstance(kernel_inputs, MMKernelInputs):
+            raise AssertionError(f"{self.__class__.__name__} requires MMKernelInputs")
+        # Deterministic mode does not benchmark, and batch invariance forbids picks
+        # that depend on the batch size.
+        if config.deterministic or config.batch_invariant:
+            return
+        cc = DeviceProperties.create(kernel_inputs.device()).cc
+        if cc != 100:
+            log.debug(
+                "bmm_small_template skipped, compute capability %s is not 10.0", cc
+            )
+            return
+        mat1, _ = kernel_inputs.mat1mat2()
+        dtype = mat1.get_dtype()
+        if (
+            dtype not in (torch.float16, torch.bfloat16)
+            or kernel_inputs.out_dtype() != dtype
+        ):
+            return
+        # M, N and K size the tile, so they must be static. The batch may be dynamic.
+        mnk = kernel_inputs.mnk_symbolic()
+        if has_free_symbols(mnk):
+            return
+        m, n, k = map(int, mnk)
+        if m == 0 or n == 0:
+            return
+        # K up to 64 when M <= 32 and N <= 64, else up to 32. With a wider tile
+        # (N > 64) or several tiles along M (M > 32), the template often measured
+        # slower than cuBLAS above K = 32.
+        entry_bytes = (m * k + k * n + m * n) * dtype.itemsize
+        if (
+            k > (64 if m <= 32 and n <= 64 else 32)
+            or entry_bytes > _SMALL_BMM_MAX_ENTRY_BYTES
+        ):
+            return
+        # A dynamic batch is offered unless it is known to be small, because its
+        # size hint need not match the batches it runs at.
+        total_bytes = mat1.get_size()[0] * entry_bytes
+        if V.graph.sizevars.statically_known_lt(
+            total_bytes, _SMALL_BMM_MIN_TOTAL_BYTES
+        ):
+            return
+        # Tiles sized to the matrices, with one K block.
+        block_m = min(max(next_power_of_2(m), 16), 32)
+        block_n = min(max(next_power_of_2(n), 16), 128)
+        block_k = max(next_power_of_2(k), 16)
+        tile = self.triton_config(
+            num_stages=2,
+            num_warps=2 if block_m * block_n <= 512 else 4,
+            BLOCK_M=block_m,
+            BLOCK_N=block_n,
+            BLOCK_K=block_k,
+        )
+        yield DictKernelTemplateParams(
+            self._convert_config_to_template_kwargs(tile, m, n, k, dtype)
+        )
 
 
 @register_template_heuristic(
@@ -3727,6 +4426,23 @@ class CUDABlackwellPersistentTMATemplateConfigHeuristic(
         super().__init__()
         self.mm_configs = self.blackwell_persistent_mm_configs
         self.exhaustive_configs = self._generate_exhaustive_configs()
+
+    def _get_template_configs_impl(
+        self,
+        kernel_inputs: KernelInputs,
+        op_name: str,
+        **kwargs,
+    ) -> Generator[dict[str, Any], None, None]:
+        for template_kwargs in super()._get_template_configs_impl(
+            kernel_inputs, op_name, **kwargs
+        ):
+            if template_kwargs.get("TWO_CTAS"):
+                m, n, k = cast(MMKernelInputs, kernel_inputs).mnk_hinted()
+                if (m + n) * k * kernel_inputs.dtype().itemsize > 64 * 2**20:
+                    # Once A and B exceed 64 MiB, 2-CTA tiles re-read B from
+                    # DRAM at GROUP_M=8 and run faster with 16.
+                    template_kwargs["GROUP_M"] = 16
+            yield template_kwargs
 
     def _generate_autows_configs(self) -> list[BaseConfig]:
         return [
@@ -4082,7 +4798,7 @@ class ROCmScaledMMTemplateConfigHeuristic(ScaledMMConfigMixin, ROCmConfigHeurist
     # pyrefly: ignore [bad-override]
     def _filter_configs(self, configs: list[BaseConfig]) -> list[BaseConfig]:
         configs = [c for c in configs if c.block_k >= 32]
-        if rocm_gfx_arch() in ("gfx950", "gfx1250"):
+        if rocm_gfx_arch() == "gfx950" or is_gfx1250_arch(rocm_gfx_arch()):
             configs = [c for c in configs if c.block_k > 64]
         return super()._filter_configs(configs)
 
@@ -4196,6 +4912,20 @@ class CPUMMPlusMMTemplateConfigHeuristic(
 # XPU template-specific classes
 
 
+def _xpu_descriptor_row_major(kernel_inputs: KernelInputs) -> dict[str, bool] | None:
+    """A_ROW_MAJOR / B_ROW_MAJOR for the XPU mm templates, or None when they do
+    not take this mm."""
+    if not isinstance(kernel_inputs, MMKernelInputs):
+        return None
+    mat1, mat2 = kernel_inputs.mat1mat2()
+    if not use_triton_xpu_template(mat1, mat2, layout=kernel_inputs.output_layout()):
+        return None
+    return {
+        "A_ROW_MAJOR": bool(tdm_descriptor_row_major(mat1)),
+        "B_ROW_MAJOR": bool(tdm_descriptor_row_major(mat2)),
+    }
+
+
 @register_template_heuristic(mm_template.uid, "xpu")
 @register_template_heuristic(bmm_template.uid, "xpu")
 class XPUMMTemplateConfigHeuristic(MMTemplateConfigMixin, XPUConfigHeuristic):
@@ -4205,11 +4935,38 @@ class XPUMMTemplateConfigHeuristic(MMTemplateConfigMixin, XPUConfigHeuristic):
     # (also used by baddbmm via XPUAddmmTemplateConfigHeuristic).
     ascending_k = True
 
+    # Used instead of mm_configs when the XPU mm templates take the mm: the
+    # only triton_mm configs that still win next to them on BMG (Xe2).
+    xpu_template_companion_configs = [
+        GemmConfig(64, 32, 32, 5, 8),
+        GemmConfig(64, 64, 16, 2, 4),
+        GemmConfig(64, 64, 32, 2, 4),
+        GemmConfig(64, 64, 32, 2, 8),
+        GemmConfig(64, 128, 32, 4, 8),
+        GemmConfig(128, 64, 32, 3, 4),
+        GemmConfig(128, 128, 32, 2, 8),
+    ]
+
     def __init__(self) -> None:
         super().__init__()
 
         # TODO(etaf): Design proper exhaustive search space for XPU.
         self.exhaustive_configs = self.mm_configs
+
+    def _get_template_configs_impl(
+        self,
+        kernel_inputs: KernelInputs,
+        op_name: str,
+        **kwargs,
+    ) -> Generator[dict[str, Any], None, None]:
+        if (
+            op_name in ("mm", "addmm")
+            and config.max_autotune_gemm_search_space != "EXHAUSTIVE"
+            and _xpu_descriptor_row_major(kernel_inputs) is not None
+        ):
+            # A call-time keyword overrides the partial's configs=self.mm_configs.
+            kwargs["configs"] = self.xpu_template_companion_configs
+        yield from super()._get_template_configs_impl(kernel_inputs, op_name, **kwargs)
 
 
 @register_template_heuristic(mm_template.uid, "xpu", op_name="addmm")
@@ -4231,6 +4988,17 @@ class XPUPersistentTMATemplateConfigHeuristic(
         super().__init__()
         # Override mm_configs to use persistent_mm_configs
         self.mm_configs = self.persistent_mm_configs
+
+    def _get_template_configs_impl(
+        self,
+        kernel_inputs: KernelInputs,
+        op_name: str,
+        **kwargs,
+    ) -> Generator[dict[str, Any], None, None]:
+        for template_kwargs in super()._get_template_configs_impl(
+            kernel_inputs, op_name, **kwargs
+        ):
+            yield {**template_kwargs, "K_LOOP_OVER_TILES": True}
 
 
 @register_template_heuristic(persistent_tma_mm_template.uid, "xpu", op_name="addmm")
@@ -4268,6 +5036,198 @@ class XPUInt8MMTemplateConfigHeuristic(INT8MMTemplateConfigMixin, XPUConfigHeuri
         # TODO(coconutruben): remove this once we have validated exhaustive support
         # for scaled_mm
         self.exhaustive_configs = self.int8_mm_configs
+
+
+class XPUDescriptorMMTemplateConfigMixin(MMTemplateConfigMixin):
+    """Shared logic for the XPU mm templates, which drive the persistent descriptor
+    template (stable descriptor API) with their own Xe2-tuned pools."""
+
+    # Store the output tile through a tensor descriptor when its layout allows it.
+    descriptor_store = False
+
+    # Size of the fixed split-K counter region, and so the largest tile count that
+    # may split K. Past ~8 work-groups per Xe core the tiles already fill the GPU.
+    SPLIT_K_MAX_TILES = 256
+
+    def __init__(self) -> None:
+        super().__init__()
+        # Configs were tuned as exact tiles; do not rescale them per shape.
+        self.should_scale_configs = False
+
+    def _num_sms(self) -> int:
+        return get_num_sms()
+
+    def _get_extra_config_key_and_kwargs(
+        self, conf: BaseConfig
+    ) -> tuple[tuple[int | None, ...], dict[str, Any]]:
+        # Configs that differ only in split_k must not be deduplicated.
+        split_k = getattr(conf, "split_k", 1)
+        return (split_k,), {"SPLIT_K": split_k}
+
+    def _split_k_applies(
+        self, kernel_inputs: MMKernelInputs, template_kwargs: dict[str, Any]
+    ) -> bool:
+        """Whether a split-K config fits the counter region and K_MAIN has >= split_k tiles."""
+        split_k = template_kwargs["SPLIT_K"]
+        if split_k <= 1:
+            return True
+        m, n, k = kernel_inputs.mnk_symbolic()
+        bm, bn, bk = (template_kwargs[key] for key in ("BLOCK_M", "BLOCK_N", "BLOCK_K"))
+        num_tiles = CeilDiv(m, bm) * CeilDiv(n, bn)
+        # Correctness: a tile id past the counter region would land in the partials.
+        if not V.graph.sizevars.statically_known_leq(num_tiles, self.SPLIT_K_MAX_TILES):
+            return False
+        k_main = V.graph.sizevars.optimization_hint(k, fallback=0) // 2 * 2
+        return (k_main + bk - 1) // bk >= split_k
+
+    def _split_k_kwargs(
+        self, kernel_inputs: MMKernelInputs, template_kwargs: dict[str, Any]
+    ) -> dict[str, Any]:
+        from ...codegen.common import WorkspaceArg, WorkspaceZeroMode
+
+        split_k = template_kwargs["SPLIT_K"]
+        if split_k <= 1:
+            return {}
+        m, n, _ = kernel_inputs.mnk_symbolic()
+        bm, bn = template_kwargs["BLOCK_M"], template_kwargs["BLOCK_N"]
+        num_tiles = CeilDiv(m, bm) * CeilDiv(n, bn)
+        device = kernel_inputs.device()
+        # Keep arrival counters and partial tiles in separate workspaces:
+        # - counters (fixed 1 KiB): ZERO_PER_GRAPH and shared across every
+        #   split-K kernel in the graph, so the wrapper zero-fills only 1 KiB
+        #   once per graph call and each kernel re-zeroes its counters on exit.
+        # - partials: UNINITIALIZED (written before read), so no memset runs
+        #   and the buffer is freed right after the kernel instead of staying
+        #   live across the whole graph (and unbacked symbols in num_tiles are
+        #   allocated at the call site where they are already defined).
+        counters = WorkspaceArg(
+            count=sympy.Integer(self.SPLIT_K_MAX_TILES),
+            zero_mode=WorkspaceZeroMode.ZERO_PER_GRAPH,
+            device=device,
+            outer_name=WorkspaceArg.shared_name("splitk", device),
+            inner_name="ws_ptr",
+            dtype=torch.int32,
+        )
+        partials = WorkspaceArg(
+            count=num_tiles * split_k * bm * bn,
+            zero_mode=WorkspaceZeroMode.UNINITIALIZED,
+            device=device,
+            outer_name=WorkspaceArg.unique_name(),
+            inner_name="partials_ptr",
+            dtype=torch.float32,
+        )
+        return {"workspace_args": (counters, partials)}
+
+    def _get_template_configs_impl(
+        self,
+        kernel_inputs: KernelInputs,
+        op_name: str,
+        **kwargs,
+    ) -> Generator[dict[str, Any], None, None]:
+        if not isinstance(kernel_inputs, MMKernelInputs):
+            return
+        flags = _xpu_descriptor_row_major(kernel_inputs)
+        if flags is None:
+            return
+        dtype_size = kernel_inputs.dtype().itemsize
+        _m, _n, k = kernel_inputs.mnk_symbolic()
+        store_through_descriptor = (
+            self.descriptor_store
+            and xpu_descriptor_store_compatible(kernel_inputs.output_layout())
+        )
+        for template_kwargs in super()._get_template_configs_impl(
+            kernel_inputs, op_name, **kwargs
+        ):
+            if not _tdm_descriptor_blocks_aligned(
+                template_kwargs["BLOCK_M"],
+                template_kwargs["BLOCK_N"],
+                template_kwargs["BLOCK_K"],
+                dtype_size,
+                a_row_major=flags["A_ROW_MAJOR"],
+                b_row_major=flags["B_ROW_MAJOR"],
+                block_ok=_tdm_block_legal,
+            ):
+                continue
+            if not _tdm_descriptor_block_fits_k(k, template_kwargs["BLOCK_K"]):
+                continue
+            if not self._split_k_applies(kernel_inputs, template_kwargs):
+                continue
+            yield {
+                **template_kwargs,
+                **flags,
+                "NUM_SMS": self._num_sms(),
+                # A pointer store of an addmm epilogue goes through an SLM layout conversion.
+                # A split-K reduction is the opposite: its descriptor store needs one.
+                "tma_store": store_through_descriptor
+                and template_kwargs["SPLIT_K"] == 1,
+                **self._split_k_kwargs(kernel_inputs, template_kwargs),
+            }
+
+
+@register_template_heuristic(xpu_persistent_mm_template.uid, "xpu")
+class XPUPersistentMMTemplateConfigHeuristic(
+    XPUDescriptorMMTemplateConfigMixin, XPUConfigHeuristic
+):
+    """Persistent MM template heuristic for XPU; configs are tuned on Xe2 (BMG)."""
+
+    descriptor_store = True
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.mm_configs = list(self.xpu_persistent_configs)
+        self.exhaustive_configs = self.mm_configs
+
+    # A work-group walking at least this many K steps gets a barrier after each tile.
+    TILE_BARRIER_MIN_K_STEPS = 1024
+
+    def _get_template_configs_impl(
+        self,
+        kernel_inputs: KernelInputs,
+        op_name: str,
+        **kwargs,
+    ) -> Generator[dict[str, Any], None, None]:
+        for template_kwargs in super()._get_template_configs_impl(
+            kernel_inputs, op_name, **kwargs
+        ):
+            yield {
+                **template_kwargs,
+                "TILE_BARRIER_MIN_K_STEPS": self.TILE_BARRIER_MIN_K_STEPS,
+            }
+
+
+@register_template_heuristic(xpu_non_persistent_mm_template.uid, "xpu")
+class XPUNonPersistentMMTemplateConfigHeuristic(
+    XPUDescriptorMMTemplateConfigMixin, XPUConfigHeuristic
+):
+    """Non-persistent MM template heuristic for XPU (small M); configs are tuned on Xe2 (BMG)."""
+
+    # TODO: set descriptor_store = True once the Triton pin includes
+    # intel/intel-xpu-backend-for-triton#9015 (fixes 1-D addmm bias loads, #8829).
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.mm_configs = list(self.xpu_non_persistent_configs) + list(
+            self.xpu_non_persistent_split_k_configs
+        )
+        self.exhaustive_configs = self.mm_configs
+
+    def _num_sms(self) -> int:
+        # Above any reachable work-item count: one work-group per tile (or K-slice).
+        return 2**30
+
+
+@register_template_heuristic(xpu_persistent_mm_template.uid, "xpu", op_name="addmm")
+class XPUAddmmPersistentMMTemplateConfigHeuristic(
+    AddMMConfigMixin, XPUPersistentMMTemplateConfigHeuristic
+):
+    """Addmm specific mixin for the XPU persistent mm template"""
+
+
+@register_template_heuristic(xpu_non_persistent_mm_template.uid, "xpu", op_name="addmm")
+class XPUAddmmNonPersistentMMTemplateConfigHeuristic(
+    AddMMConfigMixin, XPUNonPersistentMMTemplateConfigHeuristic
+):
+    """Addmm specific mixin for the XPU non-persistent mm template"""
 
 
 @register_template_heuristic(mm_plus_mm_template.uid, "xpu")

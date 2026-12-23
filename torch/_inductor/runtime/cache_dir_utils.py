@@ -12,13 +12,27 @@ from torch._environment import is_fbcode
 
 
 def cache_dir() -> str:
-    cache_dir = os.environ.get("TORCHINDUCTOR_CACHE_DIR")
+    env_cache_dir = os.environ.get("TORCHINDUCTOR_CACHE_DIR")
+    cache_dir = env_cache_dir
     if cache_dir is None:
         cache_dir = default_cache_dir()
     cache_dir = os.path.abspath(cache_dir)
-    os.environ["TORCHINDUCTOR_CACHE_DIR"] = cache_dir
+    # This runs on every compile, from any thread, and setting the variable
+    # races getenv() in other threads, so only set it when it changes.
+    if cache_dir != env_cache_dir:
+        os.environ["TORCHINDUCTOR_CACHE_DIR"] = cache_dir
     os.makedirs(cache_dir, exist_ok=True)
     return cache_dir
+
+
+def relocate_to_cache_dir(path: str) -> str:
+    """
+    Map a file at <subdir>/<name> under some process's cache_dir() to the same
+    file under this process's cache_dir(). A path pickled on one host, e.g. in
+    a kernel that another host loads from the FX graph cache, points into the
+    cache_dir() of the host that pickled it.
+    """
+    return os.path.join(cache_dir(), *path.split(os.sep)[-2:])
 
 
 def default_cache_dir() -> str:

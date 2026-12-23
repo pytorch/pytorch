@@ -402,6 +402,8 @@ class TestGpuWrapper(InductorTestCase):
                 self.assertTrue(
                     any("*" in entry[1] for entry in torch.cuda.tunable.get_results())
                 )
+                # Close the results file; Windows cannot delete an open file.
+                torch.cuda.tunable._clear_all()
         finally:
             torch.cuda.tunable._clear_all()
             torch.cuda.tunable.set_filename(previous_filename, False)
@@ -531,9 +533,9 @@ class TestGpuWrapper(InductorTestCase):
         elif IS_MACOS:
             self.skipTest("non-portable load_library call used in test")
         else:
-            lib_path = find_library_location("libaoti_custom_ops.so")
-            if IS_WINDOWS:
-                lib_path = find_library_location("aoti_custom_ops.dll")
+            lib_path = find_library_location(
+                "aoti_custom_ops.dll" if IS_WINDOWS else "libaoti_custom_ops.so"
+            )
             if not os.path.exists(lib_path):
                 self.skipTest("libaoti_custom_ops not built")
             torch.ops.load_library(str(lib_path))
@@ -1062,7 +1064,10 @@ class TestLazyCompileKernelCollision(InductorTestCase):
         if not RUN_GPU:
             self.skipTest("GPU not available")
 
-        with tempfile.TemporaryDirectory() as cache_dir:
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            # Keep the cache off the subprocess's sys.path: `python -c` puts its
+            # cwd first, and a cache subdir such as "z3/" would shadow that module.
+            cache_dir = os.path.join(tmp_dir, "inductor_cache")
             env = {
                 **os.environ,
                 "TORCHINDUCTOR_CACHE_DIR": cache_dir,
@@ -1072,7 +1077,7 @@ class TestLazyCompileKernelCollision(InductorTestCase):
             r1 = subprocess.run(
                 [sys.executable, "-c", _LAZY_COMPILE_COLLISION_SCRIPT],
                 capture_output=True,
-                cwd=cache_dir,
+                cwd=tmp_dir,
                 text=True,
                 env=env,
             )
@@ -1085,7 +1090,7 @@ class TestLazyCompileKernelCollision(InductorTestCase):
             r2 = subprocess.run(
                 [sys.executable, "-c", _LAZY_COMPILE_COLLISION_SCRIPT],
                 capture_output=True,
-                cwd=cache_dir,
+                cwd=tmp_dir,
                 text=True,
                 env=env,
             )
@@ -1132,7 +1137,9 @@ class TestCppWrapperStaticInitDeadlock(InductorTestCase):
         if not RUN_GPU:
             self.skipTest("GPU not available")
 
-        with tempfile.TemporaryDirectory() as cache_dir:
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            # Keep the cache off sys.path; see the collision test above.
+            cache_dir = os.path.join(tmp_dir, "inductor_cache")
             env = {
                 **os.environ,
                 "TORCHINDUCTOR_CACHE_DIR": cache_dir,
@@ -1141,7 +1148,7 @@ class TestCppWrapperStaticInitDeadlock(InductorTestCase):
                 r = subprocess.run(
                     [sys.executable, "-c", _STATIC_INIT_DEADLOCK_SCRIPT],
                     capture_output=True,
-                    cwd=cache_dir,
+                    cwd=tmp_dir,
                     text=True,
                     env=env,
                     timeout=60,
@@ -1276,8 +1283,11 @@ class TestLazyTmaGlobalScratch(InductorTestCase):
         if not has_triton_tensor_descriptor_host_tma():
             self.skipTest("requires Triton TensorDescriptor TMA support")
 
-        with tempfile.TemporaryDirectory() as cache_dir:
-            script_path = Path(cache_dir) / "lazy_tma_global_scratch_repro.py"
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            # The script's directory is first on sys.path, so keep the cache in a
+            # subdir; see TestLazyCompileKernelCollision.
+            cache_dir = os.path.join(tmp_dir, "inductor_cache")
+            script_path = Path(tmp_dir) / "lazy_tma_global_scratch_repro.py"
             script_path.write_text(_LAZY_TMA_GLOBAL_SCRATCH_SCRIPT, encoding="utf-8")
             env = {
                 **os.environ,
@@ -1287,7 +1297,7 @@ class TestLazyTmaGlobalScratch(InductorTestCase):
             result = subprocess.run(
                 [sys.executable, str(script_path)],
                 capture_output=True,
-                cwd=cache_dir,
+                cwd=tmp_dir,
                 text=True,
                 env=env,
                 timeout=180,
@@ -1419,6 +1429,7 @@ if RUN_GPU:
         BaseTest("test_bmm1"),
         BaseTest("test_bmm2"),
         BaseTest("test_buffer_use_after_remove"),
+        BaseTest("test_call_from_new_thread"),
         BaseTest("test_cat"),  # alias
         BaseTest("test_convolution1"),
         BaseTest("test_conv_backward"),
