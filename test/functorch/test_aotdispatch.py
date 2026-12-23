@@ -88,6 +88,7 @@ from torch.amp.autocast_mode import (
     _restore_autocast_state,
     _snapshot_autocast_state,
 )
+from torch.fx._lazy_graph_module import _LazyGraphModule, _use_lazy_graph_module
 from torch.fx.experimental.proxy_tensor import (
     _FAKE_TENSOR_ID_TO_PROXY_MAP_FOR_EXPORT,
     _ModuleStackTracer,
@@ -8702,6 +8703,78 @@ class TestPartitioning(AOTTestCase):
             raise AssertionError("ref_a.grad and res_a.grad not allclose")
         if not torch.allclose(ref_b.grad, res_b.grad, atol=1e-3, rtol=1e-3):
             raise AssertionError("ref_b.grad and res_b.grad not allclose")
+
+    def test_training_graphs_only_formatted_when_logged(self):
+        def compile_and_count_prints():
+            x = torch.randn(4, requires_grad=True)
+            with patch.object(
+                torch.fx.GraphModule,
+                "print_readable",
+                autospec=True,
+                side_effect=torch.fx.GraphModule.print_readable,
+            ) as print_readable:
+                aot_function(lambda x: x.sin().exp(), nop)(x).sum().backward()
+            self.assertEqual(x.grad, x.cos() * x.sin().exp())
+            return print_readable.call_count
+
+        with patch.object(trace_log, "handlers", []):
+            self.assertEqual(compile_and_count_prints(), 0)
+
+        with self.assertLogs(trace_log, level=logging.DEBUG) as logs:
+            self.assertGreater(compile_and_count_prints(), 0)
+        for name in ("aot_joint_graph", "aot_forward_graph", "aot_backward_graph"):
+            (payload,) = (r.payload for r in logs.records if name in r.metadata)
+            self.assertIn("def forward(", payload)
+
+    @unittest.skipIf(not USE_NETWORKX, "networkx not available")
+    def test_partitioned_modules_are_lazy(self):
+        modules = []
+
+        def partition_fn(joint_module, joint_inputs, **kwargs):
+            with _use_lazy_graph_module(True):
+                modules.extend(
+                    min_cut_rematerialization_partition(
+                        joint_module, joint_inputs, **kwargs
+                    )
+                )
+            for module in modules:
+                self.assertIsInstance(module, _LazyGraphModule)
+                self.assertTrue(module._needs_recompile())
+            return tuple(modules)
+
+        x = torch.randn(4, requires_grad=True)
+        fn = aot_function(lambda x: x.sin().exp(), nop, partition_fn=partition_fn)
+        fn(x).sum().backward()
+        self.assertEqual(len(modules), 2)
+        self.assertEqual(x.grad, x.cos() * x.sin().exp())
+
+    @unittest.skipIf(not USE_NETWORKX, "networkx not available")
+    @parametrize(
+        "partition_fn,num_backward_extractions",
+        [
+            (min_cut_rematerialization_partition, 1),
+            # Saves the output of exp, which the backward then turns out not to use.
+            (default_partition, 2),
+        ],
+        name_fn=lambda partition_fn, _: partition_fn.__name__,
+    )
+    def test_backward_extracted_again_only_if_inputs_change(
+        self, partition_fn, num_backward_extractions
+    ):
+        from torch._functorch import partitioners
+
+        x = torch.randn(4, requires_grad=True)
+        with patch.object(
+            partitioners,
+            "_extract_graph_with_inputs_outputs",
+            side_effect=partitioners._extract_graph_with_inputs_outputs,
+        ) as extract:
+            fn = aot_function(lambda x: x.sin().exp(), nop, partition_fn=partition_fn)
+            out = fn(x)
+        subgraphs = [call.args[4] for call in extract.call_args_list]
+        self.assertEqual(subgraphs.count("backward"), num_backward_extractions)
+        out.sum().backward()
+        self.assertEqual(x.grad, x.cos() * x.sin().exp())
 
     @unittest.skipIf(not USE_NETWORKX, "networkx not available")
     def test_partitioned_backward_nodes_are_backward_tagged(self):
