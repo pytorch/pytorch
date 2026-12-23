@@ -14,7 +14,10 @@ from torch.distributed.tensor.parallel import (
     parallelize_module,
     RowwiseParallel,
 )
-from torch.testing._internal.common_device_type import instantiate_device_type_tests
+from torch.testing._internal.common_device_type import (
+    instantiate_device_type_tests,
+    onlyAccelerator,
+)
 from torch.testing._internal.common_distributed import skip_if_lt_x_gpu
 from torch.testing._internal.common_fsdp import (
     FSDPTestContinuous,
@@ -34,11 +37,12 @@ class TestFullyShardStateDictMultiProcess(FSDPTestContinuous):
 
     @property
     def world_size(self) -> int:
-        return min(8, torch.get_device_module(self.device_type).device_count())
+        return min(8, torch.accelerator.device_count())
 
     @skip_if_lt_x_gpu(2)
     def test_dp_state_dict_save_load(self, device):
-        fsdp_mesh = init_device_mesh(self.device_type, (self.world_size,))
+        device_type = torch.device(device).type
+        fsdp_mesh = init_device_mesh(device_type, (self.world_size,))
         self.run_subtests(
             {"mlp_dim": [2, 3, 4, 5], "mesh": [fsdp_mesh]},
             self._test_dp_state_dict_save_load,
@@ -57,7 +61,7 @@ class TestFullyShardStateDictMultiProcess(FSDPTestContinuous):
         if self.world_size % 2 != 0:
             return
         hsdp_mesh = init_device_mesh(
-            self.device_type,
+            device_type,
             (self.world_size // 2, 2),
             mesh_dim_names=("dp_replicate", "dp_shard"),
         )
@@ -107,7 +111,7 @@ class TestFullyShardStateDictMultiProcess(FSDPTestContinuous):
         fully_shard_fn(model2, reshard_after_forward=False)
         self._test_state_dict_save_load(model2)
         ref_sharded_sd = model2.state_dict()
-        inp = torch.randn((2, mlp_dim), device=self.device_type)
+        inp = torch.randn((2, mlp_dim), device=mesh.device_type)
         model2(inp)  # parameters are not resharded after this forward
         # Check that state dict hooks reshard
         sharded_sd = model2.state_dict()
@@ -120,9 +124,12 @@ class TestFullyShardStateDictMultiProcess(FSDPTestContinuous):
         self.run_subtests(
             {"mlp_dim": [2, 3, 4, 5], "mutate_after_state_dict": [True, False]},
             self._test_cached_state_dict,
+            device_type=torch.device(device).type,
         )
 
-    def _test_cached_state_dict(self, mlp_dim: int, mutate_after_state_dict: bool):
+    def _test_cached_state_dict(
+        self, device_type: str, mlp_dim: int, mutate_after_state_dict: bool
+    ):
         torch.manual_seed(42)
         model = nn.Linear(mlp_dim, mlp_dim, bias=False)
         fully_shard(model, reshard_after_forward=True)
@@ -140,14 +147,14 @@ class TestFullyShardStateDictMultiProcess(FSDPTestContinuous):
             )
         else:
             model = model.cpu()
-            model = model.to(self.device_type)
+            model = model.to(device_type)
             self.assertTrue(
                 sd["weight"]._local_tensor.untyped_storage().data_ptr()
                 != model.weight._local_tensor.untyped_storage().data_ptr()
             )
 
         torch.manual_seed(42 + self.rank)
-        inp = torch.rand(mlp_dim, mlp_dim, device=self.device_type)
+        inp = torch.rand(mlp_dim, mlp_dim, device=device_type)
         for _ in range(5):
             optim.zero_grad()
             loss = model(inp).sum()
@@ -170,10 +177,11 @@ class TestFullyShardStateDictMultiProcess(FSDPTestContinuous):
                 "cpu_state_dict": [True, False],
             },
             self._test_dp_state_dict_cpu_offload,
+            device_type=torch.device(device).type,
         )
 
     def _test_dp_state_dict_cpu_offload(
-        self, offload_policy: CPUOffloadPolicy, cpu_state_dict: bool
+        self, device_type: str, offload_policy: CPUOffloadPolicy, cpu_state_dict: bool
     ):
         mlp_dim = 4
         torch.manual_seed(42)
@@ -203,12 +211,12 @@ class TestFullyShardStateDictMultiProcess(FSDPTestContinuous):
             model.load_state_dict(sd, assign=True, strict=False)
 
         # lazy init without error
-        inp = torch.rand((mlp_dim, mlp_dim), device=self.device_type)
+        inp = torch.rand((mlp_dim, mlp_dim), device=device_type)
 
         context = (
             self.assertRaisesRegex(
                 RuntimeError,
-                rf"Found following parameters on non-CPU device: \[\('0.weight', device\(type='{self.device_type}'",
+                rf"Found following parameters on non-CPU device: \[\('0.weight', device\(type='{device_type}'",
             )
             if not cpu_state_dict
             else nullcontext()
@@ -223,7 +231,7 @@ class TestFullyShardStateDictMultiProcess(FSDPTestContinuous):
     def test_2d_state_dict_correctness(self, device):
         dp_size = 2
         global_mesh = init_device_mesh(
-            self.device_type,
+            torch.device(device).type,
             (dp_size, self.world_size // dp_size),
             mesh_dim_names=("dp", "tp"),
         )
@@ -265,7 +273,7 @@ class TestFullyShardStateDictMultiProcess(FSDPTestContinuous):
     def test_dp_tp_state_dict_save_load(self, device):
         dp_size = 2
         global_mesh = init_device_mesh(
-            self.device_type,
+            torch.device(device).type,
             (dp_size, self.world_size // dp_size),
             mesh_dim_names=("dp", "tp"),
         )
@@ -298,7 +306,7 @@ class TestFullyShardStateDictMultiProcess(FSDPTestContinuous):
     @skip_if_lt_x_gpu(4)
     def test_hsdp_tp_state_dict_save_load(self, device):
         global_mesh = init_device_mesh(
-            self.device_type,
+            torch.device(device).type,
             (2, 2, self.world_size // 4),
             mesh_dim_names=("dp_replicate", "dp_shard", "tp"),
         )
@@ -403,7 +411,7 @@ class TestFullyShardStateDictMultiThread(FSDPTestMultiThread):
     @skip_if_lt_x_gpu(2, allow_cpu=True)
     def test_set_keep_unsharded_storage(self, device):
         """Tests storage retention and recursion across state-dict resharding."""
-        device = torch.device(self.device_type, 0)
+        device = torch.device(torch.device(device).type, 0)
         model = nn.Sequential(nn.Linear(8, 8, device=device))
         fully_shard(model[0], reshard_after_forward=False)
         fully_shard(model, reshard_after_forward=False)
@@ -435,11 +443,12 @@ class TestFullyShardStateDictMultiThread(FSDPTestMultiThread):
             model(torch.randn(2, 8, device=device))
         self.assertEqual(get_data_ptrs(), data_ptrs)
 
+    @onlyAccelerator
     def test_rank0_offload_full_state_dict(self, device):
         # Construct a reference unsharded model on all ranks
         model_args = ModelArgs(dropout_p=0.0)
         torch.manual_seed(42)
-        ref_model = Transformer(model_args).to(self.device_type)
+        ref_model = Transformer(model_args).to(torch.device(device).type)
         for param in ref_model.parameters():
             torch.distributed.broadcast(param.detach(), src=0)
 
@@ -492,7 +501,6 @@ instantiate_device_type_tests(
 instantiate_device_type_tests(
     TestFullyShardStateDictMultiThread,
     globals(),
-    except_for=["cpu"],
     allow_xpu=True,
 )
 
