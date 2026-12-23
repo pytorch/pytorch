@@ -585,7 +585,7 @@ def _try_extract_host_scalar(
     extractor = _HostScalarExtractor()
     try:
         with (
-            patch.object(ir.FlexibleLayout, "allow_indexing", True),
+            ir.allow_accessing_flexible_strides(),
             V.graph.set_current_device(device),
             V.set_ops_handler(extractor),
         ):
