@@ -9044,6 +9044,33 @@ for dtype in (torch.int32, torch.int64):
                 msg=lambda msg: f"{msg}\nunexpected fold decision for dtype={dtype}",
             )
 
+    def test_uniform_value_type_promotion(self):
+        # A 0-d tensor doesn't raise the dtype of a tensor with dimensions of the
+        # same category, so the folder has to know which values are 0-d.
+        def int8_full(x, value):
+            return torch.full_like(x, value, dtype=torch.int8)
+
+        def expanded(x):
+            c = torch.tensor(300, device=x.device).expand(x.shape)
+            return c + int8_full(x, 1), x + 1
+
+        def unsqueezed(x):
+            c = torch.tensor(300, device=x.device).unsqueeze(0)
+            return x + (c > int8_full(x, 100))
+
+        def zero_dim(x):
+            c = torch.full((), 300, device=x.device)
+            return x * (c + int8_full(x, 1) > 100)
+
+        def squeezed(x):
+            c = torch.full((1,), 300, device=x.device).squeeze(0)
+            return x * (c + int8_full(x, 1) > 100)
+
+        x = torch.arange(1.0, 5.0)
+        for fn in (expanded, unsqueezed, zero_dim, squeezed):
+            with self.subTest(fn.__name__):
+                self.common(fn, (x,))
+
     def test_mul_by_zero_extremal(self):
         # End-to-end: x * 0 must preserve NaN/Inf to match eager (nan*0=nan,
         # inf*0=nan); folding x * 0 -> 0 would drop them. Via CommonTemplate this
