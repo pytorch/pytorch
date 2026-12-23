@@ -28,6 +28,9 @@ typedef struct {
   atomic_int disabled_region_run_only;
 } ModuleState;
 
+// Set once, when the module is created.
+static ModuleState* module_state = NULL;
+
 static Py_tss_t eval_frame_callback_key = Py_tss_NEEDS_INIT;
 
 // The flags below all describe "the Dynamo region this thread is currently
@@ -604,6 +607,31 @@ void clear_old_frame_if_python_312_plus(
 
 #endif // !IS_PYTHON_3_13_PLUS
 
+static void remove_active_thread(ModuleState* state) {
+  int active = atomic_load(&state->active_dynamo_threads);
+  // Decrement only while positive (clear_state may have reset the count).
+  while (active > 0 &&
+         !atomic_compare_exchange_weak(
+             &state->active_dynamo_threads, &active, active - 1)) {
+  }
+  if (active == 1) {
+    enable_eval_frame_default(PyThreadState_GET());
+  }
+}
+
+static void add_active_thread(ModuleState* state) {
+  atomic_fetch_add(&state->active_dynamo_threads, 1);
+  enable_eval_frame_shim(PyThreadState_GET());
+}
+
+void dynamo_suspend_eval_frame(void) {
+  remove_active_thread(module_state);
+}
+
+void dynamo_resume_eval_frame(void) {
+  add_active_thread(module_state);
+}
+
 static PyObject* set_eval_frame(PyObject* new_callback, ModuleState* state) {
   // Change the eval frame callback and return the old one
   //  - None: disables TorchDynamo
@@ -617,18 +645,9 @@ static PyObject* set_eval_frame(PyObject* new_callback, ModuleState* state) {
   // reference counts.
   if (old_callback != new_callback) {
     if (Py_IsNone(new_callback)) {
-      int active = atomic_load(&state->active_dynamo_threads);
-      // Decrement only while positive (clear_state may have reset the count).
-      while (active > 0 &&
-             !atomic_compare_exchange_weak(
-                 &state->active_dynamo_threads, &active, active - 1)) {
-      }
-      if (active == 1) {
-        enable_eval_frame_default(PyThreadState_GET());
-      }
+      remove_active_thread(state);
     } else {
-      atomic_fetch_add(&state->active_dynamo_threads, 1);
-      enable_eval_frame_shim(PyThreadState_GET());
+      add_active_thread(state);
     }
 
     Py_INCREF(new_callback);
@@ -918,6 +937,7 @@ PyObject* torch_c_dynamo_eval_frame_init(void) {
   if (module == NULL) {
     return NULL;
   }
+  module_state = PyModule_GetState(module);
 
   Py_tss_t* keys[] = {
       &isolate_recompiles_key,

@@ -257,6 +257,22 @@ class PreserveGlobalState {
   }
 };
 
+// Compiling is mostly Python code, none of which gets compiled itself. The eval
+// frame hook only makes the calls in it more expensive, so remove it.
+class SuspendEvalFrame {
+ public:
+  SuspendEvalFrame() {
+    dynamo_suspend_eval_frame();
+  }
+  SuspendEvalFrame(const SuspendEvalFrame&) = delete;
+  SuspendEvalFrame(SuspendEvalFrame&&) = delete;
+  SuspendEvalFrame& operator=(const SuspendEvalFrame&) = delete;
+  SuspendEvalFrame& operator=(SuspendEvalFrame&&) = delete;
+  ~SuspendEvalFrame() {
+    dynamo_resume_eval_frame();
+  }
+};
+
 // Remember to update the type signature for DynamoCallbackFn.__call__ in
 // torch/_dynamo/types.py if this function's signature changes.
 static py::object dynamo_call_callback(
@@ -634,6 +650,10 @@ PyObject* dynamo__custom_eval_frame(
       return eval_result;
     }
     PreserveGlobalState preserve_global_state;
+#ifndef Py_GIL_DISABLED
+    // Without the GIL, another thread could change the hook at the same time.
+    SuspendEvalFrame suspend_eval_frame;
+#endif
     // Scoped to the callback, so its copy of the entry is not held while the
     // frame runs.
     CompileInputs inputs = get_compile_inputs(code, isolate_recompiles_id);
