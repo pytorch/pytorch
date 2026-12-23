@@ -5481,6 +5481,83 @@ def forward(self, arg0_1: "i64[2][1]cpu", arg1_1: "Sym(u2)", arg2_1: "Sym(u3)", 
 
     @fresh_cache()
     @torch._dynamo.config.patch("capture_scalar_outputs", True)
+    def test_unbacked_slice_empty_tensor(self):
+        # https://github.com/pytorch/pytorch/issues/210878
+        def slice_end(x, m):
+            return x[: m.sum().item()]
+
+        for dynamic in (False, True):
+            torch._dynamo.reset()
+            x_empty = torch.ones(0, 4)
+            m_empty = torch.ones(0, dtype=torch.bool)
+            fn = torch.compile(
+                slice_end, fullgraph=True, dynamic=dynamic, backend="inductor"
+            )
+            self.assertEqual(fn(x_empty, m_empty), slice_end(x_empty, m_empty))
+
+        def slice_variants(x, a, b):
+            s = a.item()
+            e = b.item()
+            return x[s:], x[s:e], x[s:e:2]
+
+        x_empty = torch.ones(0, 4)
+        a = torch.tensor(-3)
+        b = torch.tensor(5)
+        fn_var = torch.compile(slice_variants, fullgraph=True, backend="inductor")
+        self.assertEqual(fn_var(x_empty, a, b), slice_variants(x_empty, a, b))
+
+        def slice_dim1(x, m):
+            return x[:, : m.sum().item()]
+
+        x_dim1 = torch.ones(4, 0)
+        m_empty = torch.ones(0, dtype=torch.bool)
+        fn_dim1 = torch.compile(slice_dim1, fullgraph=True, backend="inductor")
+        self.assertEqual(fn_dim1(x_dim1, m_empty), slice_dim1(x_dim1, m_empty))
+
+        # Megatron-LM dropless MoE permute pattern on zero tokens
+        def permute(tokens, routing_map):
+            num_tokens = tokens.shape[0]
+            num_out_tokens = routing_map.sum().item()
+            flat_sorted = (
+                routing_map.bool()
+                .T.contiguous()
+                .reshape(-1)
+                .argsort(descending=True, stable=True)
+            )
+            flat_sorted = flat_sorted[:num_out_tokens]
+            sorted_indices = flat_sorted % num_tokens
+            return tokens.index_select(0, sorted_indices), sorted_indices
+
+        tokens_empty = torch.randn(0, 4)
+        routing_empty = torch.zeros(0, 4, dtype=torch.bool)
+        fn_perm = torch.compile(permute, fullgraph=True, backend="inductor")
+        self.assertEqual(
+            fn_perm(tokens_empty, routing_empty),
+            permute(tokens_empty, routing_empty),
+        )
+
+        # Under backed_size_oblivious, a dynamic dim with hint 0 is not
+        # statically zero and must not be guarded to 0.
+        torch._dynamo.reset()
+        with torch.fx.experimental._config.patch(backed_size_oblivious=True):
+            cnts = CompileCounterWithBackend("inductor")
+            fn_dyn = torch.compile(
+                slice_end, fullgraph=True, dynamic=True, backend=cnts
+            )
+            x0, m0 = torch.ones(0, 4), torch.ones(0, dtype=torch.bool)
+            x5, m5 = torch.ones(5, 4), torch.tensor([1, 0, 1, 0, 1], dtype=torch.bool)
+            self.assertEqual(fn_dyn(x0, m0), slice_end(x0, m0))
+            self.assertEqual(fn_dyn(x5, m5), slice_end(x5, m5))
+            self.assertEqual(cnts.frame_count, 1)
+
+    @fresh_cache()
+    @torch._dynamo.config.patch("capture_scalar_outputs", True)
+    @torch._inductor.config.patch("cpp_wrapper", True)
+    def test_unbacked_slice_empty_tensor_cpp_wrapper(self):
+        self.test_unbacked_slice_empty_tensor()
+
+    @fresh_cache()
+    @torch._dynamo.config.patch("capture_scalar_outputs", True)
     def test_slice_with_tensor_indices(self):
         for d in [True, False]:
             # Test slicing with tensor start/stop/step on RHS (reading)

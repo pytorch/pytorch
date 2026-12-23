@@ -2015,6 +2015,46 @@ class TestFakeTensor(_TestFakeTensorHelpers, TestCase):
         self.assertEqual(out.shape, (4 * 2 * (seq // 2), 256))
         self.assertTrue(free_unbacked_symbols(out.shape[0]))
 
+    def test_slice_empty_dim_unbacked_index(self):
+        from torch.fx.experimental.symbolic_shapes import compute_unbacked_bindings
+
+        shape_env = ShapeEnv()
+        with FakeTensorMode(shape_env=shape_env) as fake_mode:
+            u0 = shape_env.create_unbacked_symint()
+            u1 = shape_env.create_unbacked_symint()
+            z = shape_env.create_unbacked_symint()
+            torch._check(z == 0)
+            shape_env.pending_fresh_unbacked_symbols.clear()
+
+            empty0 = fake_mode.from_tensor(torch.empty(0, 4), static_shapes=True)
+            for out in (
+                empty0[:u0],
+                empty0[u0:],
+                empty0[u0:u1],
+                empty0[u0:u1:2],
+            ):
+                self.assertIsNone(compute_unbacked_bindings(shape_env, out))
+                self.assertEqual(out.shape, (0, 4))
+                self.assertEqual(out.storage_offset(), 0)
+
+            empty1 = fake_mode.from_tensor(torch.empty(4, 0), static_shapes=True)
+            out1 = empty1[:, :u0]
+            self.assertIsNone(compute_unbacked_bindings(shape_env, out1))
+            self.assertEqual(out1.shape, (4, 0))
+
+            base_4x4 = fake_mode.from_tensor(torch.empty(4, 4), static_shapes=True)
+            offset_empty = base_4x4[2:2]
+            out_offset = offset_empty[u0:u1]
+            self.assertIsNone(compute_unbacked_bindings(shape_env, out_offset))
+            self.assertEqual(out_offset.shape, (0, 4))
+            self.assertEqual(out_offset.storage_offset(), 8)
+
+            sym_empty = torch.empty(z, 4)
+            out_sym = sym_empty[u0:u1]
+            self.assertIsNone(compute_unbacked_bindings(shape_env, out_sym))
+            self.assertEqual(out_sym.shape, (0, 4))
+            self.assertEqual(out_sym.storage_offset(), 0)
+
     def test_meta_storage_trace_uses_hint_for_symbolic_size(self):
         from torch._subclasses.meta_utils import MetaStorageDesc, MetaStorageId
 

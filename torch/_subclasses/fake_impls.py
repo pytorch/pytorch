@@ -1668,8 +1668,14 @@ def _padded_dense_to_jagged_forward(
 
 
 def _compute_slice_index(size: IntLikeType, index: IntLikeType) -> IntLikeType | None:
-    from torch.fx.experimental.symbolic_shapes import guard_or_false, sym_and
+    from torch.fx.experimental.symbolic_shapes import (
+        guard_or_false,
+        statically_known_true,
+        sym_and,
+    )
 
+    if statically_known_true(size == 0):
+        return 0
     if guard_or_false(sym_and(index >= 0, index <= size)):
         return index
     elif guard_or_false(sym_and(index < 0, index >= -size)):

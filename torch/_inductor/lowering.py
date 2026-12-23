@@ -1839,6 +1839,8 @@ def _compute_slice_index(index, size, default=None):
     guard = V.graph.sizevars.guard_or_false
     index = sympy.expand(index)
     size = sympy.expand(size)
+    if V.graph.sizevars.statically_known_equals(size, 0):
+        return 0
     if guard(sympy.And(sympy.Ge(index, 0), sympy.Le(index, size))):
         return index
     elif guard(sympy.And(sympy.Lt(index, 0), sympy.Ge(index, -size))):
