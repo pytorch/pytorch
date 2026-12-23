@@ -6888,6 +6888,15 @@ class TestProxy(JitTestCase):
         self.assertIsInstance(result[0], int)
         self.assertIsInstance(result[1], float)
 
+    def test_floor_ceil_tracing(self):
+        def f(x):
+            n = x.shape[0] / 3
+            return math.floor(n), math.ceil(n)
+
+        traced = symbolic_trace(f)
+        self.assertEqual(traced(torch.empty(5)), (1, 2))
+        self.assertEqual(traced(torch.empty(7)), (2, 3))
+
 
 # This is failing on Python 3.12 : https://github.com/pytorch/pytorch/issues/119454
 @unittest.skipIf(sys.version_info >= (3, 12), "Failing on python 3.12+")

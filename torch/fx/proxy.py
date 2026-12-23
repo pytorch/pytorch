@@ -4,6 +4,7 @@ import dis
 import enum
 import inspect
 import logging
+import math
 import operator
 import traceback
 import types
@@ -707,6 +708,12 @@ class Proxy:
     def __round__(self, ndigits: int | None = None) -> "Proxy":
         args = (self,) if ndigits is None else (self, ndigits)
         return self.tracer.create_proxy("call_function", round, args, {})
+
+    def __floor__(self) -> "Proxy":
+        return self.tracer.create_proxy("call_function", math.floor, (self,), {})
+
+    def __ceil__(self) -> "Proxy":
+        return self.tracer.create_proxy("call_function", math.ceil, (self,), {})
 
     def __bool__(self) -> bool:
         if self.tracer.trace_asserts:
