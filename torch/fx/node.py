@@ -899,6 +899,14 @@ class Node(_NodeBase):
                 for user in self.users:
                     for replace_hook in m._replace_hooks:
                         replace_hook(old=self, new=value, user=user)
+        if name not in ("op", "target", "graph"):
+            # The node keeps its key in the lookup table, so only the order changes.
+            # There is no graph yet when __setstate__ adds the first attributes.
+            existed = hasattr(self, name)
+            object.__setattr__(self, name, value)
+            if existed and hasattr(self.graph, "_find_nodes_lookup_table"):
+                self.graph._find_nodes_lookup_table.move_to_end(self)
+            return
         update = False
         if (
             hasattr(self, name)
