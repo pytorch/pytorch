@@ -1601,6 +1601,136 @@ class AOTAutogradCacheTests(CacheKeyEquivalenceMixin, InductorTestCase):
         self.assertEqual(counters["aot_autograd"]["autograd_cache_miss"], 1)
         self.assertEqual(fn(a3), result)
 
+    @inductor_config.patch("fx_graph_remote_cache", False)
+    @inductor_config.patch("fx_graph_cache", True)
+    @functorch_config.patch({"enable_autograd_cache": True})
+    @parametrize("packet", (False, True))
+    def test_custom_op_fake_change_misses(self, packet):
+        """
+        A custom op's fake decides the strides the rest of the graph is compiled
+        against, so a new fake must miss instead of reusing stale code. Calling
+        the packet (torch.ops.ns.op) leaves an OpOverloadPacket in Dynamo's graph.
+        """
+        keep_strides = False
+        name = f"aot_fake_change_{int(packet)}"
+
+        @torch.library.custom_op(f"mylib::{name}", mutates_args=())
+        def op(x: torch.Tensor) -> torch.Tensor:
+            if keep_strides:
+                return x.clone()
+            return x.clone(memory_format=torch.contiguous_format)
+
+        call = getattr(torch.ops.mylib, name)
+        if not packet:
+            call = call.default
+
+        def fn(x):
+            return call(x * 2) + 1
+
+        x = torch.randn(64, 32).t()
+        op.register_fake(lambda x: x.new_empty(x.shape))
+        self.assertEqual(torch.compile(fn, backend="inductor")(x), fn(x))
+        self.assertEqual(counters["aot_autograd"]["autograd_cache_miss"], 1)
+
+        # The same fake hits.
+        self._clear_dynamo_and_codecache()
+        self.assertEqual(torch.compile(fn, backend="inductor")(x), fn(x))
+        self.assertEqual(counters["aot_autograd"]["autograd_cache_hit"], 1)
+
+        # A fake that keeps the input's strides misses.
+        self._clear_dynamo_and_codecache()
+        keep_strides = True
+        op.register_fake(lambda x: torch.empty_like(x))
+        self.assertEqual(torch.compile(fn, backend="inductor")(x), fn(x))
+        self.assertEqual(counters["aot_autograd"]["autograd_cache_miss"], 2)
+        self.assertEqual(counters["aot_autograd"]["autograd_cache_hit"], 1)
+
+        # Adding a layout-constraint tag misses for both packet and overload calls.
+        self._clear_dynamo_and_codecache()
+        op._opoverload.tags.append(torch.Tag.needs_contiguous_strides)
+        self.addCleanup(op._opoverload.tags.remove, torch.Tag.needs_contiguous_strides)
+        self.assertEqual(torch.compile(fn, backend="inductor")(x), fn(x))
+        self.assertEqual(counters["aot_autograd"]["autograd_cache_miss"], 3)
+        self.assertEqual(counters["aot_autograd"]["autograd_cache_hit"], 1)
+
+    @inductor_config.patch("fx_graph_remote_cache", False)
+    @inductor_config.patch("fx_graph_cache", True)
+    @functorch_config.patch(
+        {"enable_autograd_cache": True, "strict_autograd_cache": True}
+    )
+    def test_custom_op_subclass_dynamic_cache_hit(self):
+        """Custom ops returning traceable wrapper subclasses must cache under dynamic=True."""
+        from torch.testing._internal.two_tensor import TwoTensor
+
+        with torch.library._scoped_library("mylib_sub_dyn", "DEF") as lib:
+            lib.define("make_two(Tensor x) -> Tensor")
+            lib.define("sum_two(Tensor x) -> Tensor")
+
+            @torch.library.impl(lib, "make_two", "CompositeImplicitAutograd")
+            def make_two_impl(x):
+                return TwoTensor(x * 2, x * 3)
+
+            @torch.library.impl(lib, "sum_two", "CompositeImplicitAutograd")
+            def sum_two_impl(x):
+                return x.a + x.b
+
+            def fn(x):
+                return torch.ops.mylib_sub_dyn.sum_two(
+                    torch.ops.mylib_sub_dyn.make_two(x)
+                )
+
+            x1 = torch.randn(4, 4)
+            self.assertEqual(
+                torch.compile(fn, backend="inductor", dynamic=True)(x1), fn(x1)
+            )
+            self.assertEqual(counters["aot_autograd"]["autograd_cache_miss"], 1)
+
+            self._clear_dynamo_and_codecache()
+            x2 = torch.randn(6, 6)
+            self.assertEqual(
+                torch.compile(fn, backend="inductor", dynamic=True)(x2), fn(x2)
+            )
+            self.assertEqual(counters["aot_autograd"]["autograd_cache_hit"], 1)
+
+    @inductor_config.patch("fx_graph_remote_cache", False)
+    @inductor_config.patch("fx_graph_cache", True)
+    @functorch_config.patch(
+        {"enable_autograd_cache": True, "strict_autograd_cache": True}
+    )
+    def test_custom_op_symfloat_change_misses(self):
+        """Changing a custom op's SymFloat fake expression must miss AOTAutogradCache."""
+        divisor = 2.0
+
+        @torch.library.custom_op("mylib::symfloat_scale", mutates_args=())
+        def op(x: torch.Tensor) -> torch.types.Number:
+            return x.shape[0] / divisor
+
+        def fn(x):
+            return x + op(x)
+
+        op.register_fake(lambda x: x.shape[0] / 2.0)
+        x1 = torch.randn(4, 4)
+        self.assertEqual(
+            torch.compile(fn, backend="inductor", dynamic=True)(x1), fn(x1)
+        )
+        self.assertEqual(counters["aot_autograd"]["autograd_cache_miss"], 1)
+
+        self._clear_dynamo_and_codecache()
+        x2 = torch.randn(6, 6)
+        self.assertEqual(
+            torch.compile(fn, backend="inductor", dynamic=True)(x2), fn(x2)
+        )
+        self.assertEqual(counters["aot_autograd"]["autograd_cache_hit"], 1)
+
+        self._clear_dynamo_and_codecache()
+        divisor = 4.0
+        op.register_fake(lambda x: x.shape[0] / 4.0)
+        self.assertEqual(
+            torch.compile(fn, backend="inductor", dynamic=True)(x2), fn(x2)
+        )
+        self.assertEqual(counters["aot_autograd"]["autograd_cache_miss"], 2)
+        self.assertEqual(counters["aot_autograd"]["autograd_cache_hit"], 1)
+
     @requires_gpu_and_triton
     @inductor_config.patch("fx_graph_remote_cache", False)
     @inductor_config.patch("fx_graph_cache", True)
@@ -5505,12 +5635,12 @@ class AOTAutogradCachePicklerTests(torch._dynamo.test_case.TestCase):
         pickler = AOTAutogradCachePickler(gm)
         t = WeakRefMetaTensor(torch.randn(4, 4), weak_meta=weak_meta)
 
-        hash_val = pickler._default_stable_hash_for_caching(t)
+        hash_val = pickler.get_hash(t)
         self.assertIsInstance(hash_val, str)
         self.assertTrue(len(hash_val) > 0)
 
         # Same tensor should produce the same hash
-        hash_val2 = pickler._default_stable_hash_for_caching(t)
+        hash_val2 = pickler.get_hash(t)
         self.assertEqual(hash_val, hash_val2)
 
 
