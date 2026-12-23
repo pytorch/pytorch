@@ -33,7 +33,6 @@ if(NOT __NCCL_EP_INCLUDED)
   # EP sources are needed with both source and system NCCL.
   set(__NCCL_EP_SOURCE_DIR "${PROJECT_SOURCE_DIR}/third_party/nccl-extensions")
   if(NOT EXISTS "${__NCCL_EP_SOURCE_DIR}")
-    # Keep the bundled notices in third_party/nccl_ep in sync with this pin.
     file(READ "${PROJECT_SOURCE_DIR}/third_party/nccl_ep/pin.txt" __NCCL_EP_PIN)
     string(STRIP "${__NCCL_EP_PIN}" __NCCL_EP_PIN)
     include(FetchContent)
@@ -45,6 +44,15 @@ if(NOT __NCCL_EP_INCLUDED)
       SOURCE_DIR "${__NCCL_EP_SOURCE_DIR}"
     )
     FetchContent_Populate(nccl_extensions)
+  endif()
+
+  if(SKBUILD)
+    # nccl-extensions is fetched at configure time, so its notices cannot be
+    # listed in pyproject.toml license-files (every entry must exist up front).
+    install(FILES
+      "${__NCCL_EP_SOURCE_DIR}/nccl_ep/LICENSE.txt"
+      "${__NCCL_EP_SOURCE_DIR}/nccl_ep/ThirdPartyNotices.txt"
+      DESTINATION "${SKBUILD_METADATA_DIR}/licenses/third_party/nccl-extensions/nccl_ep")
   endif()
 
   # NCCL is built (Makefile) into this tree by cmake/External/nccl.cmake.
