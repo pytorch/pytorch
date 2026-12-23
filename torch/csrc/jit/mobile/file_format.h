@@ -132,8 +132,8 @@ static inline void file_not_found_error() {
   TORCH_CHECK(false, std::move(message).str());
 }
 
-// NOLINTNEXTLINE(facebook-hte-NamespaceScopedStaticDeclaration)
 template <typename Char>
+// NOLINTNEXTLINE(facebook-hte-NamespaceScopedStaticDeclaration)
 static inline std::tuple<std::shared_ptr<char>, size_t> get_file_content(
     const Char* filename) {
 #if defined(HAVE_MMAP)

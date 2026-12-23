@@ -1246,7 +1246,7 @@ class TestSerialization(TestCase, SerializationMixin):
             with self.assertRaisesRegex(RuntimeError, re.escape(filename)):
                 torch._C._save_jit_module(Model()._c, path, {})
 
-    @unittest.skipUnless(IS_WINDOWS, "Windows wide paths")
+    @unittest.skipIf(not IS_FILESYSTEM_UTF8_ENCODING, "requires UTF-8 filesystem encoding")
     def test_non_ascii_path_errors(self):
         with TemporaryDirectoryName(suffix="\u76ee\u5f55") as dname:
             filename = os.path.join(dname, ".pt")

@@ -127,11 +127,9 @@ TORCH_API Module load(
     ExtraFilesMap& extra_files,
     bool load_debug_files = true);
 
-// Accept native paths without changing how string literals and argv resolve.
-template <typename Path>
-  requires std::is_same_v<Path, std::filesystem::path>
-Module load(
-    const Path& filename,
+/// Loads a serialized `Module` and requested extra files from a native path.
+inline Module load(
+    const std::filesystem::path& filename,
     std::optional<c10::Device> device,
     ExtraFilesMap& extra_files,
     bool load_debug_files = true) {
@@ -143,14 +141,30 @@ Module load(
       load_debug_files);
 }
 
-template <typename Path>
-  requires std::is_same_v<Path, std::filesystem::path>
-Module load(
-    const Path& filename,
+/// Loads a serialized `Module` from a native path. On Windows, use a wide
+/// string or a `char8_t` string for Unicode filenames.
+inline Module load(
+    const std::filesystem::path& filename,
     std::optional<c10::Device> device = std::nullopt,
     bool load_debug_files = true) {
   ExtraFilesMap extra_files;
   return load(filename, device, extra_files, load_debug_files);
+}
+
+// Keep string literals and argv on the narrow overload without ambiguity.
+inline Module load(
+    const char* filename,
+    std::optional<c10::Device> device = std::nullopt,
+    bool load_debug_files = true) {
+  return load(std::string(filename), device, load_debug_files);
+}
+
+inline Module load(
+    const char* filename,
+    std::optional<c10::Device> device,
+    ExtraFilesMap& extra_files,
+    bool load_debug_files = true) {
+  return load(std::string(filename), device, extra_files, load_debug_files);
 }
 
 /// Loads a serialized `Module` from the given shared_ptr `rai`.

@@ -376,6 +376,13 @@ TEST(SerializationTest, NativeFilesystemPath) {
   auto zip = torch::jit::load(path, std::nullopt, files);
   EXPECT_EQ(files.at("metadata"), "zip");
   EXPECT_EQ(zip.forward({1}).toInt(), 2);
+  EXPECT_EQ(torch::jit::load(path.u8string()).forward({1}).toInt(), 2);
+#ifdef _WIN32
+  files.at("metadata").clear();
+  torch::jit::load(path.native(), std::nullopt, files);
+  EXPECT_EQ(files.at("metadata"), "zip");
+  EXPECT_EQ(torch::jit::load(path.c_str()).forward({1}).toInt(), 2);
+#endif
 
   ExportModule(module, path, {}, true, false, true);
   checkFile(FileFormat::FlatbufferFileFormat);
