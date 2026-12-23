@@ -306,7 +306,7 @@ class FrozenDictTests(torch._dynamo.test_case.TestCase):
         x = torch.ones(1)
         self.assertEqual(torch.compile(fn, backend="eager")(x), fn(x))
 
-    @parametrize("target", ["constructor", "call", "nested", "copy"])
+    @parametrize("target", ["constructor", "call", "nested", "copy", "fromkeys"])
     def test_partial_call_override(self, target):
         class Factory(partial):
             def __call__(self):
@@ -320,7 +320,18 @@ class FrozenDictTests(torch._dynamo.test_case.TestCase):
             "call": Factory(frozendict.__call__, a=1),
             "nested": Factory(frozendict.__call__.__call__, a=1),
             "copy": Factory(frozendict(a=1).copy),
+            "fromkeys": Factory(frozendict.fromkeys, ["a"], 1),
         }[target]
+        self.assert_fallback(fn, torch.ones(1), make)
+
+    def test_fromkeys_partial_placeholder(self):
+        def fn(x, make):
+            try:
+                return x + make(["a"])["a"]
+            except TypeError:
+                return x - 1
+
+        make = partial(frozendict.fromkeys, Placeholder, 1)
         self.assert_fallback(fn, torch.ones(1), make)
 
     @parametrize("wrapped", [False, True])
@@ -354,6 +365,51 @@ class FrozenDictTests(torch._dynamo.test_case.TestCase):
         x = torch.ones(1)
         mapping = frozendict if make is dict else dict
         self.assert_fallback(fn, x, mapping(a=x))
+
+    @parametrize(
+        "factory",
+        [
+            list,
+            tuple,
+            subtest(lambda keys: {key: [] for key in keys}, name="dict"),
+            subtest(lambda keys: frozendict.fromkeys(keys), name="frozendict"),
+        ],
+        name_fn=lambda factory: factory.__name__,
+    )
+    def test_fromkeys(self, factory):
+        def fn(x, keys):
+            d = frozendict.fromkeys(keys, x + 1)
+            bound_fromkeys = d.fromkeys
+            return d, bound_fromkeys(d.keys())
+
+        counter = CompileCounter()
+        compiled = torch.compile(fn, backend=counter, fullgraph=True)
+        for _ in range(2):
+            key = "".join(["first", "key"])
+            keys = factory([key, 3, "".join(["first", "key"])])
+            x = torch.randn(2)
+            result, default = compiled(x, keys)
+            self.assert_frozen_items(result, [(key, x + 1), (3, x + 1)])
+            self.assertIs(next(iter(result)), key)
+            self.assertIs(result[key], result[3])
+            self.assert_frozen_items(default, [(key, None), (3, None)])
+        self.assertEqual(counter.frame_count, 1)
+
+    def test_fromkeys_fallback(self):
+        def fn(x, keys):
+            return frozendict.fromkeys(keys, x + 1)
+
+        x = torch.ones(1)
+        compiled = torch.compile(fn, backend="eager")
+        # Non-Latin-1 characters are allocated afresh on each iteration.
+        first = compiled(x, "\u03a9")
+        second = compiled(x, "\u03a9")
+        self.assertIsNot(next(iter(first)), next(iter(second)))
+        self.assert_fallback(fn, x, [("tuple",)])
+        keys = iter(["b", "a", "b"])
+        actual = compiled(x, keys)
+        self.assert_frozen_items(actual, [("b", x + 1), ("a", x + 1)])
+        self.assertEqual(list(keys), [])
 
     def test_views(self):
         @torch.compile(backend="eager", fullgraph=True)
@@ -651,9 +707,14 @@ class FrozenDictTests(torch._dynamo.test_case.TestCase):
 
         x, key = torch.ones(1), Key()
         mapping = frozendict({key: 1})
+        keys = frozenset([key])
         key.calls = 0
         self.assert_fallback(lambda x, d: x + len(d), x, mapping)
         self.assertEqual(key.calls, 0)
+
+        for arg in (keys, [keys]):
+            self.assert_fallback(lambda x, k: x + len(frozendict.fromkeys(k)), x, arg)
+            self.assertEqual(key.calls, 0)
 
     def test_mutable_alias(self):
         def fn(x, d):

@@ -1527,8 +1527,8 @@ class VariableBuilder:
                 # For DBR quantization, we could get a frozenset of torch funcs.
                 (type(x) is types.BuiltinMethodType and x.__module__ == "torch")
                 or
-                # Another commonly used frozenset of types.
-                x in torch.utils._pytree.BUILTIN_TYPES
+                # Identify pytree types without calling user __hash__ or __eq__.
+                any(x is t for t in torch.utils._pytree.BUILTIN_TYPES)
                 or
                 # For activation checkpointing, we could get a frozenset of torch ops.
                 isinstance(x, (OpOverload, OpOverloadPacket))
