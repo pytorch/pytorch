@@ -2254,6 +2254,13 @@ def _sink_waits_iterative_internal(
         )
         for snode in snodes
     }
+    reduce_scatter_outputs = OrderedSet(
+        name
+        for snode in snodes
+        if getattr(getattr(snode, "node", None), "op_overload", None)
+        is torch.ops._c10d_functional.reduce_scatter_tensor.default
+        for name in node_output_sets[snode]
+    )
 
     curr: BaseSchedulerNode | None = snodes[-1]
 
@@ -2309,9 +2316,17 @@ def _sink_waits_iterative_internal(
         group_contains_collective = contains_collective(curr)
 
         while candidate is not None:
-            if config_comms.sink_iterative_use_runtime_estimations and (
-                info.final_exposed
-                < -config_comms.sink_iterative_extra_comm_comp_overlap * info.comm_time
+            if (
+                config_comms.sink_iterative_use_runtime_estimations
+                and not (
+                    config_comms.sink_iterative_reduce_scatter_ignore_exposure
+                    and node_dep_sets[curr] & reduce_scatter_outputs
+                )
+                and (
+                    info.final_exposed
+                    < -config_comms.sink_iterative_extra_comm_comp_overlap
+                    * info.comm_time
+                )
             ):
                 info.limiting_factor = "unexposed by runtime estimations"
                 break
@@ -2431,7 +2446,7 @@ def _sink_waits_iterative_internal(
                 # Check if candidate has sync runtime
                 if not contains_async_collective(candidate):
                     # If candidate has sync runtime,
-                    # Waits of gorup_colls are on the right from group.
+                    # Waits of group_colls are on the right from group.
                     # Swap can increase their exposed time.
                     c_runtime = runtimes[candidate]
 

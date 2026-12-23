@@ -18,12 +18,23 @@ inputs:
   DOCKER_ID:
     description: Docker ID for authentication
     required: true
+  HF_TOKEN:
+    description: Hugging Face token to also push the image to cr.hf.co (experimental)
+    required: false
+
+outputs:
+  image:
+    description: Image reference without the content hash (ECR on ciflow/docker, Docker Hub otherwise); append -<ci-folder-sha> for the content-addressed tag
+    value: ${{ steps.build.outputs.image }}
+  ci-folder-sha:
+    description: Git tree SHA of .ci/docker
+    value: ${{ steps.meta.outputs.ci-folder-sha }}
 
 runs:
   using: composite
   steps:
     - name: Checkout PyTorch
-      uses: pytorch/pytorch/.github/actions/checkout-pytorch@main
+      uses: pytorch/test-infra/.github/actions/checkout-pytorch@main
 
     # ciflow/docker publishes to ECR via OIDC (works for fork SHAs too); other refs use Docker Hub
     - name: Login to ECR
@@ -32,11 +43,23 @@ runs:
       with:
         aws-role-to-assume: arn:aws:iam::308535385114:role/arc
 
+    # Shared by the build and the Hugging Face push below
+    - name: Compute the image tag
+      id: meta
+      shell: bash
+      run: |
+        # checkout-pytorch may leave the tree owned by a different uid than the
+        # step user on ARC; avoid git's "dubious ownership" error for rev-parse.
+        git config --global --add safe.directory "${GITHUB_WORKSPACE}"
+        echo "ci-folder-sha=$(git rev-parse HEAD:.ci/docker)" >> "${GITHUB_OUTPUT}"
+
     # OSDC/ARC has no host docker daemon; build_with_remote_buildkit.sh
     # registers the remote builder and runs build.sh (which honors
     # REMOTE_BUILDKIT, see .ci/docker/build.sh) with the cold-pool retry.
     - name: Build (and, on push, publish) via remote BuildKit
+      id: build
       env:
+        CI_FOLDER_SHA: ${{ steps.meta.outputs.ci-folder-sha }}
         REMOTE_BUILDKIT: "1"
         DOCKER_TOKEN: ${{ inputs.DOCKER_TOKEN }}
         DOCKER_ID: ${{ inputs.DOCKER_ID }}
@@ -47,14 +70,9 @@ runs:
       run: |
         set -euxo pipefail
 
-        # checkout-pytorch may leave the tree owned by a different uid than the
-        # step user on ARC; avoid git's "dubious ownership" error for rev-parse.
-        git config --global --add safe.directory "${GITHUB_WORKSPACE}"
-
         GITHUB_REF=${GITHUB_REF:-$(git symbolic-ref -q HEAD || git describe --tags --exact-match)}
         GIT_BRANCH_NAME=${GITHUB_REF##*/}
         GIT_COMMIT_SHA=${GITHUB_SHA:-$(git rev-parse HEAD)}
-        CI_FOLDER_SHA=$(git rev-parse HEAD:.ci/docker)
 
         # ciflow/docker -> ECR content-addressed tag (<variant>-<.ci/docker hash>); else Docker Hub branch/commit/hash tags (+ floating from main)
         if [[ "${GITHUB_REF:-}" == refs/tags/ciflow/docker/* ]]; then
@@ -79,5 +97,41 @@ runs:
           set -x
         fi
 
+        # main, nightly, release and v* builds share the BuildKit pods with PR
+        # builds, so they build without any cache a PR build could have written
+        case "${GITHUB_REF}" in
+          refs/heads/main|refs/heads/nightly|refs/heads/release/*|refs/tags/v*) TAGS+=(--no-cache) ;;
+        esac
+
         bash .github/scripts/build_with_remote_buildkit.sh \
           ".ci/docker/${DOCKER_BUILD_DIR}/build.sh" "${DOCKER_IMAGE_NAME}:${DOCKER_IMAGE_PREFIX}" "${TAGS[@]}"
+
+        echo "image=${PREFIX}" >> "${GITHUB_OUTPUT}"
+
+    # Experimental: the Hugging Face registry is Xet-backed, and uncompressed
+    # layers let it deduplicate what an image shares with its previous builds.
+    - name: Login to Hugging Face Container Registry
+      if: github.event_name == 'push' && github.ref == 'refs/heads/main' && inputs.HF_TOKEN != ''
+      continue-on-error: true
+      uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3.7.0
+      with:
+        registry: cr.hf.co
+        # Ignored by cr.hf.co, the token identifies the user
+        username: pytorch
+        password: ${{ inputs.HF_TOKEN }}
+
+    - name: Push image to Hugging Face (experimental)
+      if: github.event_name == 'push' && github.ref == 'refs/heads/main' && inputs.HF_TOKEN != ''
+      continue-on-error: true
+      env:
+        HF_TOKEN: ${{ inputs.HF_TOKEN }}
+        DOCKER_IMAGE_NAME: ${{ inputs.docker-image-name }}
+        DOCKER_IMAGE_PREFIX: ${{ inputs.custom-tag-prefix }}
+        CI_FOLDER_SHA: ${{ steps.meta.outputs.ci-folder-sha }}
+      shell: bash
+      # Composite steps have no timeout-minutes, so bound it here (KILL 2 min after TERM)
+      run: |
+        timeout -k 2m 60m bash .github/scripts/push_to_hf_registry.sh \
+          "docker.io/pytorch/${DOCKER_IMAGE_NAME}:${DOCKER_IMAGE_PREFIX}-${CI_FOLDER_SHA}" \
+          "cr.hf.co/pytorch/${DOCKER_IMAGE_NAME}:${DOCKER_IMAGE_PREFIX}-${CI_FOLDER_SHA}" \
+          "${DOCKER_IMAGE_PREFIX}"

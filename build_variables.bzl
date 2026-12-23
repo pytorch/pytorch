@@ -576,6 +576,8 @@ libtorch_distributed_extra_sources = [
     "torch/csrc/distributed/autograd/rpc_messages/rref_backward_req.cpp",
     "torch/csrc/distributed/autograd/rpc_messages/rref_backward_resp.cpp",
     "torch/csrc/distributed/c10d/HashStore.cpp",
+    "torch/csrc/distributed/ibverbs/IbVerbs.cpp",
+    "torch/csrc/distributed/ibverbs/mlx5/Mlx5.cpp",
     "torch/csrc/distributed/rpc/agent_utils.cpp",
     "torch/csrc/distributed/rpc/message.cpp",
     "torch/csrc/distributed/rpc/profiler/remote_profiler_manager.cpp",
@@ -753,7 +755,6 @@ def libtorch_sources(gencode_pattern = ":generate-code[{}]"):
     )
 
 libtorch_cuda_core_sources = [
-    "torch/csrc/CudaIPCTypes.cpp",
     "torch/csrc/cuda/comm.cpp",
     "torch/csrc/cuda/memory_snapshot.cpp",
     "torch/csrc/cuda/CUDAPluggableAllocator.cpp",
@@ -771,6 +772,7 @@ libtorch_cuda_core_sources = [
 
 # These files are the only ones that are supported on Windows.
 libtorch_cuda_distributed_base_sources = [
+    "torch/csrc/distributed/c10d/gloo/ProcessGroupGlooCuda.cpp",
     "torch/csrc/distributed/c10d/reducer_cuda.cpp",
 ]
 
@@ -779,7 +781,6 @@ libtorch_cuda_distributed_extra_sources = [
     "torch/csrc/distributed/c10d/FlightRecorderCuda.cpp",
     "torch/csrc/distributed/c10d/NCCLUtils.cpp",
     "torch/csrc/distributed/c10d/NanCheck.cu",
-    "torch/csrc/distributed/c10d/gloo/ProcessGroupGlooCuda.cpp",
     "torch/csrc/distributed/c10d/NCCLCommon.cpp",
     "torch/csrc/distributed/c10d/nccl2/TracingGuard.cpp",
     "torch/csrc/distributed/c10d/nccl2/Utils.cpp",
@@ -980,6 +981,7 @@ libtorch_python_core_sources = [
     "torch/csrc/PyObjectConversionPythonImpl.cpp",
     "torch/csrc/distributed/python_placement.cpp",
     "torch/csrc/dynamo/python_compiled_autograd.cpp",
+    "torch/csrc/dynamo/bytecode_tracing_timed.cpp",
     "torch/csrc/dynamo/cache_entry.cpp",
     "torch/csrc/dynamo/cpp_shim.cpp",
     "torch/csrc/dynamo/cpython_defs.c",
@@ -1094,6 +1096,7 @@ libtorch_python_distributed_core_sources = [
 
 libtorch_python_distributed_sources = libtorch_python_distributed_core_sources + [
     "torch/csrc/distributed/autograd/init.cpp",
+    "torch/csrc/distributed/ibverbs/init.cpp",
     "torch/csrc/distributed/rpc/init.cpp",
     "torch/csrc/distributed/rpc/py_rref.cpp",
     "torch/csrc/distributed/rpc/python_functions.cpp",
@@ -1200,6 +1203,7 @@ aten_cpu_source_non_codegen_list = [
     "aten/src/ATen/TensorMeta.cpp",
     "aten/src/ATen/TensorUtils.cpp",
     "aten/src/ATen/ThreadLocalState.cpp",
+    "aten/src/ATen/TunableOpExecution.cpp",
     "aten/src/ATen/FuncTorchTLS.cpp",
     "aten/src/ATen/Utils.cpp",
     "aten/src/ATen/Version.cpp",
@@ -1533,6 +1537,8 @@ aten_native_source_non_codegen_list = [
     "aten/src/ATen/native/Repeat.cpp",
     "aten/src/ATen/native/ReplicationPadding.cpp",
     "aten/src/ATen/native/Resize.cpp",
+    "aten/src/ATen/native/RoundedConversion.cpp",
+    "aten/src/ATen/native/RoundedConversionKernel.cpp",
     "aten/src/ATen/native/RowwisePrune.cpp",
     "aten/src/ATen/native/SegmentReduce.cpp",
     "aten/src/ATen/native/Scalar.cpp",

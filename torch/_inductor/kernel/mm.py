@@ -62,6 +62,7 @@ from ..utils import (
     _use_autotune_backend,
     _use_cutlass_for_op,
     ceildiv,
+    flydsl_xcc_count,
     FOLDED_SCALED_MM_OUTPUT_SCALE,
     GPU_ALIGN_BYTES,
     is_bf16x9_matmul,
@@ -147,18 +148,21 @@ persistent_mm_template = TritonTemplate(
     source=load_kernel_template("triton_persistent_mm"),
 )
 
-# Intel XPU: the persistent descriptor template above with Xe2-tuned configs from
-# its own heuristics; mm_xpu_non_persistent runs it with one tile per work-group.
+# Intel XPU: a Xe2-specific copy of the persistent descriptor template above,
+# carrying the 2D block IO fixes XPU needs (an even-K descriptor prefix plus an
+# odd-K tail, and split-K over the persistent tile loop) with Xe2-tuned configs
+# from its own heuristics. Kept separate so the shared template stays free of
+# Xe2-only paths; mm_xpu_non_persistent runs one work-group per tile (or K-slice).
 xpu_persistent_mm_template = TritonTemplate(
     name="mm_xpu_persistent",
     grid=persistent_mm_grid,
-    source=load_kernel_template("triton_persistent_tma_mm"),
+    source=load_kernel_template("triton_xpu_persistent_tma_mm"),
 )
 
 xpu_non_persistent_mm_template = TritonTemplate(
     name="mm_xpu_non_persistent",
     grid=persistent_mm_grid,
-    source=load_kernel_template("triton_persistent_tma_mm"),
+    source=load_kernel_template("triton_xpu_persistent_tma_mm"),
 )
 
 
@@ -470,6 +474,7 @@ def get_flydsl_mm_template_kwargs(
         extra["OUT_DTYPE_ID"] = out_dtype_id
         validity["out_dtype_id"] = out_dtype_id
         validity["has_bias"] = has_bias
+    num_xccs = flydsl_xcc_count(layout.device)
     # Filter shape-incompatible configs before autotuning.
     return [
         {
@@ -481,6 +486,7 @@ def get_flydsl_mm_template_kwargs(
             "GEMM_K": k_static,
             "A_IS_TRANSPOSED": a_is_transposed,
             "B_IS_TRANSPOSED": b_is_transposed,
+            "NUM_XCCS": num_xccs,
         }
         for gemm_config in get_gemm_configs(m_static, n_static, k_static, mxfp_format)
         if is_gemm_config_valid_for_shape(
@@ -1080,6 +1086,10 @@ def tuned_addmm(inp, mat1, mat2, out_dtype=None, *, alpha=1, beta=1, layout=None
 
     if is_nonzero and use_triton_template(layout, check_max_autotune=False):
         templates_to_use.append(mm_template)
+
+        if use_triton_xpu_template(mat1, mat2, layout=layout):
+            templates_to_use.append(xpu_persistent_mm_template)
+            templates_to_use.append(xpu_non_persistent_mm_template)
 
         if use_triton_blackwell_tma_template(
             mat1, mat2, output_layout=layout, add_guards=True

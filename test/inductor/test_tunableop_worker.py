@@ -13,6 +13,8 @@ from torch._inductor import config as inductor_config, tunableop
 from torch._inductor.autotune_process import _TestBenchmarkRequest, _TestTunableOpJob
 from torch.testing._internal.common_utils import (
     HardwareClassification,
+    instantiate_parametrized_tests,
+    parametrize,
     run_tests,
     skipIfWindows,
     TestCase,
@@ -560,14 +562,23 @@ class BenchmarkJobCallTest(TestCase):
             _CallFakeBmreq(calls, 1.5), tuning=True, nearest_match=True
         )
         self.assertEqual(self._run(job, calls, device=3, filename="w.csv"), 1.5)
-        # Device first, then filename, then flags; cudagraphs cleared.
+        # Device first, then filename, then flags; warm benchmark, then tuning
+        # AND borrowing off, then the measured benchmark; cudagraphs cleared.
         self.assertEqual(
             " ".join(c[0] for c in calls),
             "set_device set_filename enable tuning_enable "
-            "_nearest_match_enable benchmark",
+            "_nearest_match_enable _record_borrowed_enable benchmark "
+            "tuning_enable _nearest_match_enable benchmark",
         )
         self.assertEqual(calls[0], ("set_device", 3))
         self.assertEqual(calls[1], ("set_filename", "w.csv", False))
+        # The values, not just the order: the job's flags are what gets
+        # applied, and both are turned off again for the measured call.
+        self.assertIn(("tuning_enable", True), calls)
+        self.assertIn(("_nearest_match_enable", True), calls)
+        self.assertIn(("_record_borrowed_enable", False), calls)
+        self.assertEqual(calls[-3], ("tuning_enable", False))
+        self.assertEqual(calls[-2], ("_nearest_match_enable", False))
         # benchmark_run_fn captures if either is set, so both must be cleared.
         self.assertFalse(job.bmreq.benchmark_with_cudagraphs)
         self.assertFalse(job.bmreq.config_cudagraph_benchmarking)
@@ -607,8 +618,11 @@ class BenchmarkJobCallTest(TestCase):
         kinds = [c[0] for c in calls]
         entered, exited = kinds.index("enter"), kinds.index("exit")
         self.assertEqual(calls[entered], ("enter", (True, False, True, False)))
-        # Every benchmark must fall inside the scope, however many there are.
-        self.assertTrue(entered < kinds.index("benchmark") < exited)
+        # Every benchmark must fall inside the scope, however many there are:
+        # the warm call and the measured call both run under the mask.
+        benchmarks = [i for i, k in enumerate(kinds) if k == "benchmark"]
+        self.assertEqual(len(benchmarks), 2, kinds)
+        self.assertTrue(all(entered < i < exited for i in benchmarks), kinds)
 
     def test_call_skips_the_mask_when_it_would_select_nothing(self):
         for name, mask in (("unset", None), ("all false", (False,) * 4)):
@@ -672,6 +686,9 @@ class TunableopModeValidationTest(TestCase):
                     expect = self.assertLogs if warn_now else self.assertNoLogs
                     with (
                         inductor_config.patch({"cuda.autotune_tunableop_mode": mode}),
+                        # Caches off: a live one warns on its own account, which
+                        # the assertNoLogs rows would read as an env warning.
+                        torch.compiler.config.patch({"force_disable_caches": True}),
                         mock.patch("torch.cuda.is_available", return_value=True),
                         mock.patch.dict(os.environ, {**env, var: value}, clear=True),
                         expect(tunableop.log, level="WARNING") as logs,
@@ -684,8 +701,11 @@ class TunableopModeValidationTest(TestCase):
         # Without this "Tune" turns both passes off behind a one-time warning.
         tunableop._mode_warned = False
         self.addCleanup(setattr, tunableop, "_mode_warned", False)
+        # Caches off so the only warning left to catch is the mode one: a live
+        # cache is its own warning, and this test is not about that.
         with (
             inductor_config.patch({"cuda.autotune_tunableop_mode": "Tune"}),
+            torch.compiler.config.patch({"force_disable_caches": True}),
             mock.patch("torch.cuda.is_available", return_value=True),
             self.assertNoLogs(tunableop.log, level="WARNING"),
         ):
@@ -697,7 +717,12 @@ class TunableopModeValidationTest(TestCase):
         self.addCleanup(setattr, tunableop, "_mode_warned", False)
         for mode in ("off", "tune", "reuse"):
             with self.subTest(mode=mode):
-                with inductor_config.patch({"cuda.autotune_tunableop_mode": mode}):
+                with (
+                    inductor_config.patch({"cuda.autotune_tunableop_mode": mode}),
+                    # As above: a live cache warns on its own account, which
+                    # would otherwise make this pass or fail on test order.
+                    torch.compiler.config.patch({"force_disable_caches": True}),
+                ):
                     with self.assertNoLogs(tunableop.log, level="WARNING"):
                         tunableop.is_enabled()
 
@@ -883,6 +908,400 @@ class TunableOpRealGpuWorkerTest(TestCase):
             with open(results_file) as f:
                 content = f.read()
             self.assertIn("GemmTunableOp", content)
+
+
+def _extern_caller(choice_name="mm", cuda_out=True, metas=True):
+    """An ExternKernelCaller stand-in for routing tests (no GPU, no bmreq build)."""
+    from types import SimpleNamespace
+
+    from torch._inductor import select_algorithm as sa
+    from torch._inductor.autotune_process import TensorMeta
+
+    caller = mock.Mock(spec=sa.ExternKernelCaller)
+    caller.name = choice_name
+    caller.choice = SimpleNamespace(name=choice_name)
+    caller.bmreq = mock.Mock()
+    # A real TensorMeta, because routing checks the type: [] is what
+    # ExternKernelCaller.__init__ leaves behind when from_irnodes raises.
+    caller.bmreq.output_tensor_meta = (
+        TensorMeta(
+            device=torch.device("cuda", 0),
+            dtype=torch.float32,
+            sizes=[32, 32],
+            strides=[32, 1],
+            offset=0,
+        )
+        if metas
+        else []
+    )
+    caller.bmreq.benchmark_with_cudagraphs = False
+    caller.bmreq.config_cudagraph_benchmarking = False
+    caller.bmreq.benchmark.return_value = 2.0
+    caller.tunable_dyn_dims_mask = None
+    caller._benchmark_with_cudagraphs = False
+    # spec autospecs the new _benchmark_inline helper as a Mock; make it run
+    # the real inline body so routing tests observe real return values.
+    caller._benchmark_inline = (
+        lambda args, out: sa.ExternKernelCaller._benchmark_inline(caller, args, out)
+    )
+    out = mock.Mock()
+    out.is_cuda = cuda_out
+    return caller, out
+
+
+class ExternRoutingTest(TestCase):
+    """ExternKernelCaller.benchmark routes only tunable GEMMs to the worker."""
+
+    hw_classification = HardwareClassification.GENERIC
+
+    def setUp(self):
+        super().setUp()
+        # A test that installs a fake worker must not leave it behind for the
+        # next one, including when it fails part way through.
+        self.addCleanup(setattr, tunableop, "_worker", None)
+        self.addCleanup(setattr, tunableop, "_worker_key", None)
+        # The breaker is process-global and these tests are not under
+        # fresh_cache(), so a tripped one would silently stop every later
+        # routing test from routing at all.
+        tunableop._routing_breaker.cache_clear()
+        self.addCleanup(tunableop._routing_breaker.cache_clear)
+
+    def _benchmark(self, caller, out):
+        from torch._inductor import select_algorithm as sa
+
+        return sa.ExternKernelCaller.benchmark(caller, out=out)
+
+    def _assert_inline_ran_with_tuning_off(self, order, timings=1):
+        # The gates below decide only whether the worker is used. Whatever
+        # they decide, an inline timing taken while a mode is set must happen
+        # with tuning off -- or hipBLASLt tunes in the compiling process, the
+        # abort or hang routing exists to contain -- and the caller's settings
+        # must come back afterwards.
+        #
+        # The whole sequence, not just the calls: asserting only that
+        # enable(False) happened would pass even if the benchmark ran after
+        # the restore, and _live_tunable's two getters differ so a finally
+        # that restored a hard-coded True/True cannot pass either.
+        self.assertEqual(
+            order,
+            [
+                ("enable", False),
+                ("tuning", False),
+                "benchmark",
+                ("enable", False),
+                ("tuning", True),
+            ]
+            * timings,
+        )
+
+    @staticmethod
+    def _live_tunable(caller, order):
+        tunable = mock.Mock()
+        # Deliberately different from each other and from the off values.
+        tunable.is_enabled.return_value = False
+        tunable.tuning_is_enabled.return_value = True
+        tunable.enable.side_effect = lambda v: order.append(("enable", v))
+        tunable.tuning_enable.side_effect = lambda v: order.append(("tuning", v))
+
+        def _bench(*args, **kwargs):
+            order.append("benchmark")
+            return 2.0
+
+        caller.bmreq.benchmark.side_effect = _bench
+        return tunable
+
+    def test_gemm_candidate_is_submitted_with_flags(self):
+        from torch._inductor import tunableop as _top
+
+        caller, out = _extern_caller("mm")
+        caller.tunable_dyn_dims_mask = (True, False, False, False)
+        seen = {}
+
+        def _fake_submit(job, timeout=None):
+            seen["job"] = job
+            return _top.Outcome(1.5, "ok")
+
+        with (
+            mock.patch("torch._inductor.tunableop.is_enabled", return_value=True),
+            mock.patch("torch._inductor.tunableop.is_tune_mode", return_value=True),
+            mock.patch("torch._inductor.tunableop.is_reuse_mode", return_value=False),
+            mock.patch("torch._inductor.tunableop.submit", side_effect=_fake_submit),
+        ):
+            self.assertEqual(self._benchmark(caller, out), 1.5)
+        job = seen["job"]
+        self.assertTrue(job.tuning)
+        self.assertFalse(job.nearest_match)
+        self.assertFalse(job.record_borrowed)
+        self.assertTrue(job.measure)
+        self.assertEqual(job.dyn_dims_mask, (True, False, False, False))
+
+    def test_reuse_mode_candidate_borrows_and_records(self):
+        # The other half of the mode split: tune mode above tunes and does not
+        # borrow, reuse mode borrows and records without tuning. Both must
+        # measure, since the returned time ranks aten against the templates.
+        from torch._inductor import tunableop as _top
+
+        caller, out = _extern_caller("mm")
+        seen = {}
+
+        def _fake_submit(job, timeout=None):
+            seen["job"] = job
+            return _top.Outcome(1.5, "ok")
+
+        with (
+            mock.patch("torch._inductor.tunableop.is_enabled", return_value=True),
+            mock.patch("torch._inductor.tunableop.is_tune_mode", return_value=False),
+            mock.patch("torch._inductor.tunableop.is_reuse_mode", return_value=True),
+            mock.patch("torch._inductor.tunableop.submit", side_effect=_fake_submit),
+        ):
+            self.assertEqual(self._benchmark(caller, out), 1.5)
+        job = seen["job"]
+        self.assertFalse(job.tuning)
+        self.assertTrue(job.nearest_match)
+        self.assertTrue(job.record_borrowed)
+        self.assertTrue(job.measure)
+
+    def test_broken_metas_stay_inline(self):
+        # __init__ warns and leaves the metas [] when TensorMeta.from_irnodes
+        # raises. The worker calls benchmark() with no args, which asserts on
+        # exactly that -- a guaranteed kill for a candidate the inline path
+        # handles, since inline passes a real out.
+        caller, out = _extern_caller("mm", metas=False)
+        order: list = []
+        tunable = self._live_tunable(caller, order)
+        with (
+            mock.patch("torch._inductor.tunableop.is_enabled", return_value=True),
+            mock.patch(
+                "torch._inductor.tunableop.submit",
+                side_effect=AssertionError("must not submit"),
+            ),
+            mock.patch("torch.cuda.tunable", tunable),
+        ):
+            self.assertEqual(self._benchmark(caller, out), 2.0)
+        self._assert_inline_ran_with_tuning_off(order)
+
+    def test_verify_mode_stays_inline(self):
+        # VERIFY benchmarks choices[0] for its output, not its time. The
+        # routed path builds its tensors in the worker and never writes out,
+        # so expected would be a clone of an untouched buffer.
+        from torch._inductor import select_algorithm as sa
+
+        caller, out = _extern_caller("mm")
+        order: list = []
+        tunable = self._live_tunable(caller, order)
+        with (
+            mock.patch.object(sa, "VERIFY", {"atol": 1e-2}),
+            mock.patch("torch._inductor.tunableop.is_enabled", return_value=True),
+            mock.patch(
+                "torch._inductor.tunableop.submit",
+                side_effect=AssertionError("must not submit"),
+            ),
+            mock.patch("torch.cuda.tunable", tunable),
+        ):
+            self.assertEqual(self._benchmark(caller, out), 2.0)
+        self._assert_inline_ran_with_tuning_off(order)
+
+    def test_routing_gives_up_after_three_consecutive_faults(self):
+        from torch._inductor import tunableop as _top
+
+        calls = []
+
+        def _fake_submit(job, timeout=None):
+            calls.append(job)
+            return _top.Outcome(None, "crash")
+
+        order: list = []
+        callers = [_extern_caller("mm") for _ in range(5)]
+        tunable = self._live_tunable(callers[0][0], order)
+        for caller, _ in callers[1:]:
+            self._live_tunable(caller, order)
+        with (
+            mock.patch("torch._inductor.tunableop.is_enabled", return_value=True),
+            mock.patch("torch._inductor.tunableop.submit", side_effect=_fake_submit),
+            mock.patch("torch.cuda.tunable", tunable),
+        ):
+            for caller, out in callers:
+                self.assertEqual(self._benchmark(caller, out), 2.0)
+        # Three faults trip it; the fourth and fifth never reach the worker.
+        self.assertEqual(len(calls), _top._TUNABLEOP_MAX_ROUTING_FAULTS)
+        self.assertFalse(_top.routing_is_open())
+        # Five inline timings, every one inside its own tuning-off window.
+        # The two after the trip are the regression: giving up on the worker
+        # must not also give up on keeping hipBLASLt out of this process.
+        self._assert_inline_ran_with_tuning_off(order, timings=5)
+
+    def test_a_routing_success_clears_the_fault_count(self):
+        # Consecutive, not cumulative: an isolated fault between successes
+        # must not creep the breaker shut over a long compile.
+        from torch._inductor import tunableop as _top
+
+        statuses = ["crash", "crash", "ok", "crash", "crash"]
+        calls = []
+
+        def _fake_submit(job, timeout=None):
+            status = statuses[len(calls)]
+            calls.append(job)
+            return _top.Outcome(1.5 if status == "ok" else None, status)
+
+        with (
+            mock.patch("torch._inductor.tunableop.is_enabled", return_value=True),
+            mock.patch("torch._inductor.tunableop.submit", side_effect=_fake_submit),
+            mock.patch("torch.cuda.tunable", mock.Mock()),
+        ):
+            for _ in statuses:
+                caller, out = _extern_caller("mm")
+                self._benchmark(caller, out)
+        self.assertEqual(len(calls), len(statuses))
+        self.assertTrue(_top.routing_is_open())
+
+    def test_non_gemm_candidate_stays_inline(self):
+        caller, out = _extern_caller("convolution")
+        with (
+            mock.patch("torch._inductor.tunableop.is_enabled", return_value=True),
+            mock.patch(
+                "torch._inductor.tunableop.submit",
+                side_effect=AssertionError("must not submit"),
+            ),
+        ):
+            self.assertEqual(self._benchmark(caller, out), 2.0)
+        caller.bmreq.benchmark.assert_called_once()
+
+    def test_cpu_out_never_submitted(self):
+        caller, out = _extern_caller("mm", cuda_out=False)
+        with (
+            mock.patch("torch._inductor.tunableop.is_enabled", return_value=True),
+            mock.patch(
+                "torch._inductor.tunableop.submit",
+                side_effect=AssertionError("must not submit"),
+            ),
+        ):
+            self.assertEqual(self._benchmark(caller, out), 2.0)
+
+    def test_non_ok_falls_through_with_tunableop_off(self):
+        from torch._inductor import tunableop as _top
+
+        caller, out = _extern_caller("mm")
+        tunable = mock.Mock()
+        tunable.is_enabled.return_value = True
+        tunable.tuning_is_enabled.return_value = True
+        with (
+            mock.patch("torch._inductor.tunableop.is_enabled", return_value=True),
+            mock.patch(
+                "torch._inductor.tunableop.submit",
+                return_value=_top.Outcome(None, "timeout"),
+            ),
+            mock.patch("torch.cuda.tunable", tunable),
+        ):
+            self.assertEqual(self._benchmark(caller, out), 2.0)
+        # TunableOp disabled around the inline fallback, restored after.
+        self.assertEqual(
+            [c.args for c in tunable.enable.call_args_list], [(False,), (True,)]
+        )
+        self.assertEqual(
+            [c.args for c in tunable.tuning_enable.call_args_list],
+            [(False,), (True,)],
+        )
+
+    def test_nonfinite_worker_time_is_error(self):
+        for bad in (float("inf"), float("nan"), 0.0, -1.0):
+            tunableop._worker = None
+            tunableop._worker_key = None
+            proc = _FakeProcess(device=None)
+            proc.result = bad
+            with (
+                mock.patch("torch.cuda.current_device", return_value=0),
+                mock.patch("torch.cuda.tunable.get_filename", return_value="t.csv"),
+                mock.patch(
+                    "torch._inductor.autotune_process.TuningProcess",
+                    return_value=proc,
+                ),
+            ):
+                outcome = tunableop.submit(tunableop.BenchmarkJob(None, tuning=False))
+            self.assertEqual(outcome.status, "error", f"value={bad!r}")
+            self.assertIsNone(outcome.time)
+
+
+@instantiate_parametrized_tests
+class WarmMeasureTest(TestCase):
+    """_warm_then_measure pays tuning work outside the measured average."""
+
+    hw_classification = HardwareClassification.GENERIC
+
+    def _job(self, **kwargs):
+        bmreq = mock.Mock()
+        bmreq.benchmark_with_cudagraphs = True
+        bmreq.config_cudagraph_benchmarking = True
+        # Distinct per call: with one value, returning the warm time instead of
+        # the measured one would pass, which is the whole point of the split.
+        bmreq.benchmark.side_effect = [10.0, 3.0]
+        return tunableop.BenchmarkJob(bmreq, tuning=True, **kwargs)
+
+    def test_measure_runs_warm_then_measured(self):
+        job = self._job()
+        with (
+            mock.patch("torch.cuda.set_device"),
+            mock.patch("torch.cuda.tunable", mock.Mock()),
+        ):
+            # The second call's time, not the warm 10.0.
+            self.assertEqual(job(0, "", {}), 3.0)
+        # Warm + measured: two full benchmarks.
+        self.assertEqual(job.bmreq.benchmark.call_count, 2)
+        self.assertFalse(job.bmreq.benchmark_with_cudagraphs)
+        self.assertFalse(job.bmreq.config_cudagraph_benchmarking)
+
+    def test_measured_call_runs_with_both_flags_off(self):
+        # The donor search is compile-time-only work, like tuning, and cannot
+        # change the kernel: a borrow that happened was recorded, so the
+        # measured call is an exact hit. Only the warm-succeeded path reaches
+        # here -- a failed warm raises before any measurement.
+        job = self._job(nearest_match=True, record_borrowed=True)
+        order: list = []
+        tunable = mock.Mock()
+        tunable.tuning_enable.side_effect = lambda v: order.append(("tuning", v))
+        tunable._nearest_match_enable.side_effect = lambda v: order.append(
+            ("nearest", v)
+        )
+
+        def _benchmark():
+            order.append("benchmark")
+            return 3.0
+
+        job.bmreq.benchmark.side_effect = _benchmark
+        with (
+            mock.patch("torch.cuda.set_device"),
+            mock.patch("torch.cuda.tunable", tunable),
+        ):
+            self.assertEqual(job(0, "", {}), 3.0)
+        self.assertEqual(order[-1], "benchmark", order)
+        self.assertIn(("tuning", False), order[:-1])
+        self.assertIn(("nearest", False), order[:-1])
+
+    @parametrize("measure", (True, False))
+    def test_failed_warm_raises_rather_than_timing_anything(self, measure):
+        # A failed warm tuned and validated nothing, so a second benchmark
+        # would report a time for a kernel that was never validated -- and
+        # submit() would file it as "ok". Re-raised instead, so the caller
+        # times the candidate inline and the worker restarts.
+        job = self._job(measure=measure)
+        job.bmreq.benchmark.side_effect = [RuntimeError("boom"), 4.0]
+        with (
+            mock.patch("torch.cuda.set_device"),
+            mock.patch("torch.cuda.tunable", mock.Mock()),
+        ):
+            with self.assertRaisesRegex(RuntimeError, "boom"):
+                job(0, "", {})
+        self.assertEqual(job.bmreq.benchmark.call_count, 1, "must not measure")
+
+    def test_tune_only_skips_second_benchmark(self):
+        job = self._job(measure=False)
+        with (
+            mock.patch("torch.cuda.set_device"),
+            mock.patch("torch.cuda.tunable", mock.Mock()),
+        ):
+            # The warm call's own time: the caller discards it, and there is
+            # no second benchmark to take a time from.
+            self.assertEqual(job(0, "", {}), 10.0)
+        self.assertEqual(job.bmreq.benchmark.call_count, 1)
 
 
 if __name__ == "__main__":
