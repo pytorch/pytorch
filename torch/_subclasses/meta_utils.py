@@ -2317,9 +2317,15 @@ class MetaConverter(Generic[_TensorT]):
                 torch._C._set_conj(r, t.is_conj)
                 # pyrefly: ignore [unbound-name]
                 torch._C._set_neg(r, t.is_neg)
-            # This can be skipped if necessary for performance reasons
+            # This can be skipped if necessary for performance reasons.
+            # For traceable wrapper subclasses (e.g. DTensor), _backward_error
+            # uses tensor_data() which strips the Python subclass wrapper, so
+            # we skip it above and must also skip the is_leaf assertion here.
+            # The inner tensors' is_leaf is still checked in their own
+            # meta_tensor calls. See gh-210161.
             skip_leaf = (
-                t.is_gradtrackingtensor and t.level == GRAD_TENSOR_SENTINEL_VALUE
+                (t.is_gradtrackingtensor and t.level == GRAD_TENSOR_SENTINEL_VALUE)
+                or t.is_traceable_wrapper_subclass
             )
             # pyrefly: ignore [unbound-name]
             assert_metadata_eq(assert_eq, t, r, skip_symbolic=True, skip_leaf=skip_leaf)
