@@ -105,6 +105,8 @@ def triton_config_to_hashable(cfg: Config) -> Hashable:
         items.append(("maxnreg", cfg.maxnreg))
     if (ctas_per_cga := config_ctas_per_cga(cfg)) is not None:
         items.append(("ctas_per_cga", ctas_per_cga))
+    if (num_ctas := getattr(cfg, "num_ctas", 1)) != 1:
+        items.append(("num_ctas", num_ctas))
     if num_cpu_threads := getattr(cfg, "num_cpu_threads", None):
         items.append(("num_cpu_threads", num_cpu_threads))
     if extra_options := getattr(cfg, "extra_options", None):

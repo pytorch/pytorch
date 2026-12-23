@@ -1255,7 +1255,9 @@ class DeferredTritonCallWrapper:
             if num_ctas != 1:
                 launch_kernel_args.append(str(num_ctas))
         elif num_ctas != 1:
-            raise NotImplementedError("num_ctas > 1 needs a cluster launch")
+            raise NotImplementedError(
+                f"num_ctas={num_ctas} needs a cluster launch, unsupported by this device's cpp_wrapper"
+            )
 
         enable_kernel_profile = config.cpp.enable_kernel_profile and sys.platform in [
             "linux",
