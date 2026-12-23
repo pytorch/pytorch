@@ -7,10 +7,16 @@ from torch import distributed as dist
 from torch.distributed.fsdp import FullyShardedDataParallel as FSDP
 from torch.nn import Linear
 from torch.optim import SGD
-from torch.testing._internal.common_device_type import instantiate_device_type_tests
-from torch.testing._internal.common_distributed import skip_if_lt_x_gpu
-from torch.testing._internal.common_fsdp import FSDPTestContinuous, get_devtype
-from torch.testing._internal.common_utils import run_tests, TEST_WITH_DEV_DBG_ASAN
+from torch.testing._internal.common_device_type import (
+    deviceCountAtLeast,
+    instantiate_device_type_tests,
+)
+from torch.testing._internal.common_fsdp import FSDPTestContinuous
+from torch.testing._internal.common_utils import (
+    HardwareClassification,
+    run_tests,
+    TEST_WITH_DEV_DBG_ASAN,
+)
 
 
 if not dist.is_available():
@@ -24,11 +30,15 @@ if TEST_WITH_DEV_DBG_ASAN:
     )
     sys.exit(0)
 
-device_type = torch.device(get_devtype())
-
 
 class TestUnevenParamShard(FSDPTestContinuous):
-    def _get_ref_results(self, device, model, input, my_lr):
+    hw_classification = HardwareClassification.ACCELERATOR
+
+    @classmethod
+    def backend_str(cls, device=None):
+        return dist.get_default_backend_for_device(device or cls.device_type)
+
+    def _get_ref_results(self, device_type, model, input, my_lr):
         with torch.no_grad():
             # Compute one iteration local output.
             weight = model.weight.T.clone().to(device_type)
@@ -41,15 +51,16 @@ class TestUnevenParamShard(FSDPTestContinuous):
 
         return ref_forward_output_my_rank, ref_weight_out
 
-    @skip_if_lt_x_gpu(2)
+    @deviceCountAtLeast(2)
     def test_one_iteration(self, device):
         """Test FSDP with uneven divide of parameter shards."""
+        device_type = torch.device(device[0]).type
         model = Linear(3, 3, bias=False)
         input = torch.rand(self.world_size, 3)
         my_lr = 0.1
 
         ref_forward_output_my_rank, ref_weight_out = self._get_ref_results(
-            device, model, input, my_lr
+            device_type, model, input, my_lr
         )
 
         model.to(device_type)
@@ -68,9 +79,11 @@ class TestUnevenParamShard(FSDPTestContinuous):
             self.assertEqual(ref_weight_out, weight_out)
 
 
-devices = ("cuda", "hpu", "xpu")
 instantiate_device_type_tests(
-    TestUnevenParamShard, globals(), only_for=devices, allow_xpu=True
+    TestUnevenParamShard,
+    globals(),
+    except_for=["cpu"],
+    allow_xpu=True,
 )
 if __name__ == "__main__":
     run_tests()

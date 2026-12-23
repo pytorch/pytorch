@@ -3816,10 +3816,11 @@ class _AOTDispatchAutogradFunctionFactory:
                 )
                 CompiledFunction.compiled_bw = compiled_bw
 
+                # Reading a config is slow for a per-call path, so do it last.
                 if (
-                    torch._functorch.config.donated_buffer
-                    and not saved_tensors_use_once
+                    not saved_tensors_use_once
                     and fw_metadata.bw_donated_idxs != []
+                    and torch._functorch.config.donated_buffer
                 ):
                     torch._check(
                         False,
