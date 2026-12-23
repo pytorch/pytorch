@@ -577,12 +577,13 @@ class ConfigModule(ModuleType):
             if config.hide:
                 raise AttributeError(f"{self.__name__}.{name} does not exist")
 
-            # Issue deprecation warning on read (once per config)
-            self._warn_if_deprecated(name, config)
+            # Reads are hot, and few configs are deprecated or an alias.
+            if config.deprecated:
+                # Issue deprecation warning on read (once per config)
+                self._warn_if_deprecated(name, config)
 
-            alias_val = self._get_alias_val(config)
-            if alias_val is not _UNSET_SENTINEL:
-                return alias_val
+            if config.alias is not None:
+                return self._get_alias_val(config)
 
             if config.env_value_force is not _UNSET_SENTINEL:
                 return config.env_value_force
@@ -1358,6 +1359,10 @@ class ConfigModule(ModuleType):
 
         """
         config = self._config
+        # A function compiled with torch.compile(dynamic=...) applies and reverts
+        # its patch on every call, and looking these up is much of the cost.
+        hash_dirty_var = self._hash_dirty_var
+        mark_get_dict_dirty = self._mark_get_dict_dirty
 
         def change() -> Callable[[], None]:
             prior = {k: config[k].user_override.get() for k in changes}
@@ -1365,14 +1370,14 @@ class ConfigModule(ModuleType):
                 if k == "_custom_ops_profile":
                     self._enable_cpp_fake_custom_op_profiles(v)
                 config[k].user_override.set(v)
-                self._hash_dirty_var.set(True)
-                self._mark_get_dict_dirty(k)
+                hash_dirty_var.set(True)
+                mark_get_dict_dirty(k)
 
             def revert() -> None:
                 for k, v in prior.items():
                     config[k].user_override.set(v)
-                    self._hash_dirty_var.set(True)
-                    self._mark_get_dict_dirty(k)
+                    hash_dirty_var.set(True)
+                    mark_get_dict_dirty(k)
 
             return revert
 

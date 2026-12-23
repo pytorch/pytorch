@@ -23,6 +23,7 @@ from typing import Any, cast, TYPE_CHECKING
 from .bytecode_transformation import (
     add_push_null,
     bytecode_from_template,
+    cleaned_instructions,
     create_binary_subscr,
     create_call_function,
     create_call_function_ex,
@@ -30,6 +31,7 @@ from .bytecode_transformation import (
     create_jump_absolute,
     create_load_const,
     Instruction,
+    instruction_size,
     overwrite_instruction,
     transform_code_object,
     unique_id,
@@ -272,7 +274,9 @@ class ReenterWith:
 @dataclasses.dataclass
 class ResumeFunctionMetadata:
     code: types.CodeType
+    resume_offset: int
     instructions: list[Instruction] = dataclasses.field(default_factory=list)
+    nested_resume_call_offset: int | None = None
     # Python 3.11+ fields
     # NOTE: Python 3.11 removed blocks, but for our purposes, a "block" consists
     # of instructions of all exception table entries that have the same target.
@@ -351,7 +355,7 @@ class ContinueExecutionCache:
         null_idxes: tuple[int, ...],
         # mainly used to ensure distinct code objects per stack trace,
         # which prevents excessive recompilation of inner frames
-        nested_code_objs: tuple[types.CodeType],
+        nested_code_objs: tuple[types.CodeType, ...],
         # Are we currently graph breaking on an instruction that doesn't push
         # its result to the stack? If so, and we are not the leaf resume, then we need to pop
         # the result of calling the next resume function.
@@ -386,7 +390,7 @@ class ContinueExecutionCache:
                 pop_nested_resume_result,
             )
 
-        meta = ResumeFunctionMetadata(code)
+        meta = ResumeFunctionMetadata(code, resume_offset)
 
         def update(
             instructions: list[Instruction], code_options: dict[str, Any]
@@ -581,6 +585,10 @@ class ContinueExecutionCache:
                         *create_call_function_ex(False, False),
                     ]
                 )
+                # The tracer recomputes offsets after stripping EXTENDED_ARG.
+                meta.nested_resume_call_offset = sum(
+                    instruction_size(inst) for inst in prefix[:-1]
+                )
                 if pop_nested_resume_result:
                     # pop the result of calling the nested resume function
                     prefix.append(create_instruction("POP_TOP"))
@@ -625,6 +633,14 @@ class ContinueExecutionCache:
             instructions[:] = prefix + instructions
 
         new_code, _ = transform_code_object(code, update)
+        if nested_code_objs:
+            from .pgo import _nested_resume_name
+
+            # Package restores lose live resume metadata, and equal code objects
+            # share a package entry. A trailing constant survives both and leaves
+            # operand indices unchanged when added after assembly.
+            name = _nested_resume_name(new_code, resume_offset, nested_code_objs)
+            new_code = new_code.replace(co_consts=(*new_code.co_consts, name))
         ContinueExecutionCache.generated_code_metadata[new_code] = meta
         return new_code
 
@@ -658,46 +674,28 @@ class ContinueExecutionCache:
             code
         ]
 
+        # Both offset lookups and the block remap only inspect the normalized
+        # instructions. Reuse one list without assembling a discarded code object.
+        instructions = cleaned_instructions(code)
+
         def find_orig_offset(cur_offset: int) -> int:
-            orig_offset = -1
-
-            def find_orig_offset_transform(
-                instructions: list[Instruction], code_options: dict[str, Any]
-            ) -> None:
-                nonlocal orig_offset
-                (target,) = (i for i in instructions if i.offset == cur_offset)
-                # match the functions starting at the last instruction as we have added a prefix
-                new_target_tuple = tuple(
-                    i2
-                    for i1, i2 in zip(
-                        reversed(instructions), reversed(meta.instructions)
-                    )
-                    if i1 is target
-                )
-
-                if not new_target_tuple:
-                    # Instruction with cur_offset in instructions was not found
-                    # in the original code - orig_offset left as -1.
-                    # Caller expected to handle this case.
-                    return
-
-                if len(new_target_tuple) != 1:
-                    raise AssertionError(
-                        f"Expected exactly 1 matching target, got {len(new_target_tuple)}"
-                    )
-                new_target = new_target_tuple[0]
-
-                if target.opcode != new_target.opcode:
+            (target,) = (inst for inst in instructions if inst.offset == cur_offset)
+            # Resume code adds a prefix, so match the original code from the end.
+            for current, original in zip(
+                reversed(instructions), reversed(meta.instructions)
+            ):
+                if current is not target:
+                    continue
+                if target.opcode != original.opcode:
                     raise AssertionError(
                         f"Opcode mismatch: target has {target.opcode}, "
-                        f"new_target has {new_target.opcode}"
+                        f"original has {original.opcode}"
                     )
-                if new_target.offset is None:
-                    raise AssertionError("new_target.offset must not be None")
-                orig_offset = new_target.offset
-
-            transform_code_object(code, find_orig_offset_transform)
-            return orig_offset
+                if original.offset is None:
+                    raise AssertionError("original.offset must not be None")
+                return original.offset
+            # An offset in the added prefix has no corresponding original instruction.
+            return -1
 
         orig_init_offset = find_orig_offset(init_offset)
         # It is fine if the initial instruction is not found in the original code;
@@ -725,9 +723,7 @@ class ContinueExecutionCache:
                 # pyrefly: ignore [implicit-any]
             ] = {}
 
-            def remap_block_offsets(
-                instructions: list[Instruction], code_options: dict[str, Any]
-            ) -> None:
+            def remap_block_offsets() -> None:
                 # NOTE: each prefix block generates exactly one PUSH_EXC_INFO,
                 # so we can tell which block a prefix PUSH_EXC_INFO belongs to,
                 # by counting. Then we can use meta.prefix_block_target_offset_remap
@@ -774,7 +770,7 @@ class ContinueExecutionCache:
                 for orig, cur in zip(orig_targets, targets):
                     block_target_offset_remap[cur.offset] = orig[1].offset
 
-            transform_code_object(code, remap_block_offsets)
+            remap_block_offsets()
 
         # if offset_key or offset is not in setup_fn_target_offsets, it is an error
         # that needs to be fixed

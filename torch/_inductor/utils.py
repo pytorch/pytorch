@@ -91,6 +91,7 @@ from torch.fx.experimental.symbolic_shapes import (
     free_symbols,
     free_unbacked_symbols,
     GuardOnDataDependentSymNode,
+    has_free_unbacked_symbols,
     IterateExprs,
     ShapeEnv,
 )
@@ -1077,6 +1078,7 @@ def _type_of(key: torch.dtype | None) -> str:
         # TODO: remove when support is added in triton
         # https://github.com/triton-lang/triton/issues/6054
         "float8_e8m0fnu": "u8",
+        "float8_e5m3fnu": "u8",
         "float4_e2m1fn_x2": "u8",
         "float16": "fp16",
         "bfloat16": "bf16",
@@ -1575,7 +1577,7 @@ def get_kernel_metadata(
                 if layout is None:
                     return ""
                 shape_annotation = f"{stringify_shape(layout.size)}"
-                stride_annotation = f"{stringify_shape(layout.stride)}"
+                stride_annotation = f"{stringify_shape(layout.stride_hint())}"
                 # Under compile-on-one-rank, render the bare device type so this kernel
                 # provenance comment is byte-identical across ranks.
                 from torch.fx.experimental.proxy_tensor import _coor_enabled
@@ -2320,7 +2322,7 @@ def _is_big_gpu(device: torch.device, min_sms_override: int | None) -> bool:
 @functools.lru_cache
 def get_max_num_sms() -> int:
     if torch.xpu.is_available():
-        return torch.xpu.get_device_properties().gpu_subslice_count
+        return torch.xpu.get_device_properties().xe_core_count
     return torch.cuda.get_device_properties("cuda").multi_processor_count
 
 
@@ -2384,6 +2386,18 @@ def kpack_supported() -> bool:
     (triton/backends/amd/compiler.py), so a kpack > 1 default is a no-op.
     """
     return rocm_gfx_arch() in ("gfx908", "gfx90a", "gfx942")
+
+
+def mfma_supported() -> bool:
+    """Whether the current ROCm arch has MFMA, so matrix_instr_nonkdim matters.
+
+    Enabled on gfx908 (CDNA1), gfx90a (CDNA2), gfx942 (CDNA3) and gfx950 (CDNA4).
+    On archs without MFMA (gfx906, and the WMMA archs gfx11/gfx12 incl. gfx1250)
+    Triton builds the same kernel for nonkdim 0 and 16, so sweeping it only
+    duplicates autotune candidates. A new MFMA arch must be added here to keep its
+    nonkdim=16 candidates.
+    """
+    return rocm_gfx_arch() in ("gfx908", "gfx90a", "gfx942", "gfx950")
 
 
 def get_default_kpack(block_k: int = 16) -> int:
@@ -3173,11 +3187,9 @@ def _xpu_descriptor_operands_compatible(matrices: Sequence[IRNode]) -> bool:
     return not aot_mode and sizevars.guard_or_false(condition)
 
 
-def use_triton_xpu_template(*matrices: IRNode, layout: Layout) -> bool:
-    """Whether the XPU mm templates may take this BF16/FP16 mm.
-    Gated to Xe2 or later by the device-ID table in torch.xpu._utils (currently
-    BMG only, where the configs were tuned); other devices keep the default templates."""
-    if not matrices or not config.triton.enable_xpu_mm_templates:
+def _use_xpu_descriptor_template_for_layout(layout: Layout) -> bool:
+    """Config, device, dtype and arch gate shared by the XPU descriptor templates."""
+    if not config.triton.enable_xpu_mm_templates:
         return False
     if layout.device.type != "xpu" or layout.dtype not in (
         torch.bfloat16,
@@ -3187,9 +3199,46 @@ def use_triton_xpu_template(*matrices: IRNode, layout: Layout) -> bool:
     from torch.utils._triton import has_triton_stable_tma_api
     from torch.xpu._utils import get_xpu_arch, XPUArch
 
-    if not has_triton_stable_tma_api() or get_xpu_arch(layout.device) < XPUArch.Xe2:
+    arch = get_xpu_arch(layout.device)
+    return has_triton_stable_tma_api() and arch >= XPUArch.Xe2
+
+
+def use_triton_xpu_template(*matrices: IRNode, layout: Layout) -> bool:
+    """Whether the XPU mm templates may take this BF16/FP16 mm.
+    Gated to Xe2 or later by the device-ID table in torch.xpu._utils (currently
+    BMG only, where the configs were tuned); other devices keep the default templates."""
+    if not matrices or not _use_xpu_descriptor_template_for_layout(layout):
         return False
     return _xpu_descriptor_operands_compatible(matrices)
+
+
+def xpu_descriptor_store_compatible(layout: Layout) -> bool:
+    """Whether the XPU mm templates can write this 2D output through a tensor
+    descriptor (unit inner stride, 16-byte aligned row stride and offset).
+
+    Operand admission does not imply this: with a column-major mat2 nothing
+    constrains N, so the output row pitch can be unaligned.
+    """
+    from .virtualized import V
+
+    sizevars = V.graph.sizevars
+    aot_mode = V.graph.aot_mode
+    strides = layout.stride
+    if len(strides) != 2 or sizevars.replace_backed_symbols_with_hints(strides[1]) != 1:
+        return False
+    itemsize = layout.dtype.itemsize
+    conditions = [sympy.Eq(strides[1], 1)]
+    for nbytes in (strides[0] * itemsize, layout.offset * itemsize):
+        if not _bytes_aligned(sizevars.replace_backed_symbols_with_hints(nbytes)):
+            return False
+        conditions.append(sympy.Eq(Mod(nbytes, TMA_ALIGNMENT), 0))
+    if not _descriptor_shapes_fit_in_int32([layout.size], add_guards=not aot_mode):
+        return False
+    condition = sympy.And(*conditions)
+    if sizevars.statically_known_true(condition):
+        return True
+    # AOTI does not check Inductor's guards at runtime.
+    return not aot_mode and sizevars.guard_or_false(condition)
 
 
 def use_triton_tma_template(
@@ -3333,6 +3382,20 @@ def use_flydsl_gemm_template(layout: Layout) -> bool:
     if _get_flydsl_device_arch(device_index) != "gfx950":
         return False
     return True
+
+
+def flydsl_device_properties(device: torch.device) -> DeviceProperties:
+    # An index-less device resolves to 0, as in use_flydsl_gemm_template.
+    index = device.index if device.index is not None else 0
+    return DeviceProperties.create(torch.device(device.type, index))
+
+
+def flydsl_xcc_count(device: torch.device) -> int:
+    """XCCs the FlyDSL gfx950 kernels swizzle tiles across. A compute partition
+    enumerates as its own device with its own XCC count. Without a reported
+    count (torch not built with ROCm 7.0+), assume gfx950's 32 CUs per XCC."""
+    props = flydsl_device_properties(device)
+    return props.xcc_count or max(1, props.multi_processor_count // 32)
 
 
 def use_blackwell_cutedsl_grouped_mm(
@@ -3537,10 +3600,8 @@ def use_decompose_k_choice(
     # threshold needs no guard and no leftover MM.
     if divisible and sizevars.statically_known_true(large_k):
         return True
-    # Otherwise an opt-in backed dynamic K is guarded on the threshold, so a K
-    # on the other side recompiles instead of reusing this graph. The opt-in
-    # checks also apply to a statically large K without a dividing split, which
-    # needs decomposeK's leftover MM.
+    # The opt-in checks also apply to a statically large K without a dividing
+    # split, which needs decomposeK's leftover MM.
     aten_bmm = "ATEN" in (
         b.strip().upper() for b in config.triton.decompose_k_bmm_backends.split(",")
     )
@@ -3548,17 +3609,25 @@ def use_decompose_k_choice(
         not config.triton.decompose_k_dynamic_k
         or not aten_bmm
         or threshold_multiple != 1
-        or free_unbacked_symbols(large_k)
+        or has_free_unbacked_symbols(large_k)
         or has_strict_constraint((m, n, k))
     ):
         return False
-    # Without a dividing split, decomposeK runs the leftover K rows as an extra
-    # MM, which only beat mm on B200 from M * N * K ~ 2**33. That is decided on
-    # the hints without a guard, so the first K decides for later ones.
+    # Decided on the hints, like other max-autotune choices: decomposeK is correct
+    # for any K, and a per-mm threshold guard recompiled the graph each time K
+    # crossed one mm's threshold.
     m_hint, n_hint, k_hint = (sizevars.optimization_hint(x) for x in (m, n, k))
-    if not (divisible or m_hint * n_hint * k_hint >= 2**33):
+    if k_hint < decompose_k_threshold * max(m_hint, n_hint):
         return False
-    return sizevars.guard_or_false(large_k)
+    if divisible:
+        return True
+    # Without a dividing split, decomposeK runs the leftover K rows as an extra
+    # MM, which only beat mm on B200 from M * N * K ~ 2**33.
+    if m_hint * n_hint * k_hint < 2**33:
+        return False
+    # The leftover MM takes k_split to 2 * k_split - 1 rows, so K needs at least
+    # 2 * k_split; this guard depends only on K, so mms sharing K agree on it.
+    return sizevars.guard_or_false(sympy.Ge(k, 2 * max(get_k_splits(m, n, k))))
 
 
 @functools.cache
@@ -3808,6 +3877,7 @@ def use_cpp_gemm_template(
     from .codegen.cpp_micro_gemm import create_micro_gemm
     from .codegen.cpp_utils import get_gemm_template_output_and_compute_dtype
     from .kernel.mm_common import mm_args
+    from .virtualized import V
 
     if not _use_template_for_cpu(layout) or not _use_autotune_backend("CPP"):
         return False
@@ -3856,6 +3926,9 @@ def use_cpp_gemm_template(
         and is_last_dim_stride1(mat1)  # TODO(jgong5): support transposed input
         and isinstance(mat2, ir.StorageBox)
         and (mat2.is_module_buffer() or not require_constant_mat2)
+        # Runtime constant folding computes these at model load; packing one
+        # here would bake in its compile-time value.
+        and mat2.get_name() not in V.graph.folded_constants
     )
 
 
@@ -3927,7 +4000,7 @@ def run_and_get_kernels(
 
     def load(key: str, *load_args: Any, **load_kwargs: Any) -> Any:
         if kernel_sources := load_kwargs.get("kernel_sources"):
-            module_level[key] = [src.strip() for _, src in kernel_sources.values()]
+            module_level[key] = [entry[1].strip() for entry in kernel_sources.values()]
         return orig_load(key, *load_args, **load_kwargs)
 
     with mock.patch.object(PyCodeCache, "load_by_key_path", load):
@@ -4416,7 +4489,7 @@ def is_dynamic(*args: object) -> bool:
             t, (ir.TensorBox, ir.StorageBox, ir.BaseView, ir.ComputedBuffer, ir.Buffer)
         ):
             if has_free_symbols(t.maybe_get_size() or ()) or has_free_symbols(
-                t.maybe_get_stride() or ()
+                t.maybe_get_stride_hint() or ()
             ):
                 return True
         elif not isinstance(t, ir.IRNode):
@@ -5277,6 +5350,7 @@ _triton_type_mapping = {
     # TODO: remove when support is added in triton
     # https://github.com/triton-lang/triton/issues/6054
     "tl.float8_e8m0fnu": "tl.uint8",
+    "tl.float8_e5m3fnu": "tl.uint8",
     "tl.float4_e2m1fn_x2": "tl.uint8",
 }
 _torch_triton_mapping = {v: k for k, v in _triton_type_mapping.items()}
@@ -6213,9 +6287,11 @@ def forwarded_cuda_compile_options() -> list[str]:
     """CUDA Triton compile options forwarded from kernel configs.
 
     ``ctas_per_cga`` is also set by Meta autoWS 2CTA templates, so it must be
-    forwarded even when TLX is off.
+    forwarded even when TLX is off. ``maxnreg`` lets template kernel_options
+    cap registers, as a user triton.Config can. Templates forward these keys on
+    every device; backends without the option drop it in ``parse_options``.
     """
-    return list(dict.fromkeys(["ctas_per_cga", *tlx_only_cuda_options()]))
+    return list(dict.fromkeys(["ctas_per_cga", "maxnreg", *tlx_only_cuda_options()]))
 
 
 def tlx_only_hip_options() -> list[str]:

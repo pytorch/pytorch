@@ -9,7 +9,6 @@ from a different process or host.
 """
 
 import abc
-import ast
 import contextlib
 import dataclasses
 import functools
@@ -17,7 +16,6 @@ import hashlib
 import importlib
 import inspect
 import io
-import itertools
 import json
 import logging
 import os
@@ -28,13 +26,15 @@ import sys
 import types
 from collections.abc import Callable, Generator, Iterator
 from contextlib import nullcontext
-from typing import Any, IO, Never, NewType, TYPE_CHECKING, Union
+from typing import Any, IO, NewType, TYPE_CHECKING, Union
 
 import torch
 from torch._dynamo.exc import PackageError
 from torch._dynamo.graph_utils import _graph_device_types
 from torch.utils.weak import WeakIdKeyDictionary
 
+from ._code_source import _get_code_source, _globals_module, _lookup_code
+from ._package_install import _Installation
 from .bytecode_transformation import (
     COMPILED_FN_PREFIX,
     get_code_keys,
@@ -47,9 +47,8 @@ logger = logging.getLogger(__name__)
 
 
 if TYPE_CHECKING:
-    from torch._guards import Source
-
-    from .guards import GuardManagerWrapper, GuardsState
+    from ._guard_manager_wrapper import GuardManagerWrapper
+    from .guards import GuardsState
 
 
 _CODE_CACHE = WeakIdKeyDictionary()
@@ -135,358 +134,6 @@ class _Missing:
 _PRUNED_VALUE_PID = "pruned"
 
 
-class FunctionPicklerBase(pickle.Pickler):
-    """Reducers for objects pickle cannot rebuild by reference: code objects,
-    closure cells, python modules, bound methods, and functions rebuilt from
-    their code object.
-
-    GuardsStatePickler and AOTCompilePickler each keep their own dispatch and
-    decide what a rebuilt function carries; this class fixes HOW it is rebuilt,
-    so a fix here cannot be missed in one pickler.
-
-    Defaults, kwdefaults, __doc__, __dict__, __annotations__ and __type_params__
-    travel as pickle STATE, applied after memoization, so `wrapper.me = wrapper`
-    cycles end. A closure cell and the globals snapshot are reduce ARGUMENTS: a
-    function closing over itself, or stored in its own module snapshot, is
-    reduced twice, and save_reduce's recursive-object fallback (present in both
-    the C and the pure-Python pickler) drops the outer copy.
-    """
-
-    # The reducers stay classmethods: pickle reduces a bound classmethod to
-    # getattr(owner, name), so an artifact names the subclass and resolves the
-    # reducer through its MRO. A staticmethod would pickle by __qualname__ and
-    # change the artifact.
-    @classmethod
-    def _unpickle_code(cls, serialized_code: SerializedCode) -> types.CodeType:
-        return SerializedCode.to_code_object(serialized_code)
-
-    @classmethod
-    def _unpickle_python_module(cls, name: str) -> types.ModuleType:
-        return importlib.import_module(name)
-
-    @classmethod
-    def _unpickle_bound_method(cls, func: Any, base: Any) -> types.MethodType:
-        return types.MethodType(func, base)
-
-    @classmethod
-    def _unpickle_empty_cell(cls) -> types.CellType:
-        return types.CellType()
-
-    @classmethod
-    def _set_cell_contents(cls, cell: types.CellType, state: tuple[Any]) -> None:
-        # The contents travel wrapped in a 1-tuple: pickle skips the state step
-        # entirely when the state object is None, and None is an ordinary cell
-        # value that must not come back as an empty cell.
-        cell.cell_contents = state[0]
-
-    @classmethod
-    def _build_function(
-        cls,
-        f_globals: dict[str, object],
-        module: Any,
-        code: types.CodeType,
-        qualname: str,
-        name: str,
-        closure: tuple[types.CellType, ...] | None,
-    ) -> types.FunctionType:
-        fn = types.FunctionType(code, f_globals, name, None, closure)
-        # FunctionType derives __module__ from f_globals["__name__"], which is
-        # not what the live function had (functools.wraps copied it, a decorator
-        # set it, or it is None), so restore the recorded value unconditionally
-        # rather than relying on the scope. Only the stub objects to a non-str;
-        # the runtime setter accepts any object.
-        fn.__module__ = module  # type: ignore[assignment]
-        fn.__qualname__ = qualname
-        return fn
-
-    @classmethod
-    def _unpickle_fn_from_module(
-        cls,
-        scope: Any,
-        module: Any,
-        code: types.CodeType,
-        qualname: str,
-        name: str,
-        closure: tuple[types.CellType, ...] | None,
-    ) -> types.FunctionType:
-        # `scope` is the __name__ of the module dict the code was compiled
-        # against (fn.__globals__), which is what the body reads at call time;
-        # `module` is fn.__module__, restored as an attribute. functools.wraps
-        # copies __module__ from the wrappee, so the two differ for a wrapper
-        # defined in another file, and a function whose __module__ is None still
-        # has a scope. A pickler that guards __globals__ sends the snapshot
-        # variant instead. Importing here runs that module's top-level code at
-        # load if it is not loaded yet; for a wraps wrapper that is the
-        # decorator's module, almost always already imported. A scope that only
-        # existed in sys.modules at save (exec-created, transformers_modules.*)
-        # comes back empty: safe on the guard-serialization path, which reads
-        # attributes off the rebuilt function without calling it; a pickler
-        # whose functions are CALLED after load (AOTCompilePickler) sees an
-        # empty scope as a NameError at first call, not a load error. "__main__"
-        # imports the LOADING process's __main__, as pickle's own by-reference
-        # path does; a module that swapped a proxy into sys.modules
-        # (torch.backends.cudnn) imports as that proxy, as the old import of
-        # __module__ did.
-        # Not every __name__ is importable: a <locals>/exec function can carry
-        # None or "" (bare globals with no __name__), and a relative name
-        # (".rel") or a module whose body raises fails import with something
-        # other than ImportError. None of those should fail the load, so require
-        # a non-empty str and swallow any Exception from the import into the
-        # empty scope (a SystemExit or KeyboardInterrupt still propagates).
-        f_globals: dict[str, object] = {}
-        why: str | Exception = f"scope {scope!r} is not an importable name"
-        if isinstance(scope, str) and scope:
-            try:
-                f_globals = importlib.import_module(scope).__dict__
-            except Exception as e:
-                why = e
-        if not f_globals:
-            logger.debug("rebuilding %s with an empty scope: %s", qualname, why)
-        return cls._build_function(f_globals, module, code, qualname, name, closure)
-
-    @classmethod
-    def _unpickle_fn_from_snapshot(
-        cls,
-        scope: dict[str, object],
-        module: Any,
-        code: types.CodeType,
-        qualname: str,
-        name: str,
-        closure: tuple[types.CellType, ...] | None,
-    ) -> types.FunctionType:
-        # The scope is a reduce ARGUMENT: every function rebuilt against one
-        # module dict shares this one object, which pickle fills in as its items
-        # load, so a function reached while the dict is still loading (a
-        # module-scope wrapper is itself an item of its own snapshot) still sees
-        # the complete scope once the load finishes. Applied as pickle STATE it
-        # would have been a copy of whatever had loaded by then.
-        return cls._build_function(scope, module, code, qualname, name, closure)
-
-    @classmethod
-    def _apply_function_state(
-        cls, fn: types.FunctionType, state: tuple[Any, ...]
-    ) -> None:
-        # Every write here must stay idempotent: for a function that is an item
-        # of its own globals snapshot (or closes over itself) the pure-Python
-        # pickler applies the state on both save_reduce passes; the C pickler
-        # drops the outer pass after the memo fetch, so it runs once there.
-        defaults, kwdefaults, attributes, doc, annotations, type_params = state
-        fn.__defaults__ = defaults
-        fn.__kwdefaults__ = kwdefaults
-        # FunctionType() takes __doc__ from the code object and leaves
-        # __annotations__/__type_params__ empty (the compiler sets them on the
-        # function after creating it);
-        # functools.wraps overwrote them on the live function and a guard rooted
-        # there rebakes, so restore what the reducer captured.
-        fn.__doc__ = doc
-        fn.__annotations__ = annotations
-        # On Python < 3.12 there is no __type_params__ slot, so both a live
-        # function's __type_params__ and the write below land in __dict__.
-        # Assign __dict__ first so the reducer's (possibly pruned) type_params
-        # wins over whatever the carried __dict__ holds under that key.
-        fn.__dict__ = attributes
-        if type_params is not None:
-            fn.__type_params__ = type_params
-
-    @staticmethod
-    def _is_literal(value: object) -> bool:
-        # An always-picklable constant: the singletons and scalars dynamo treats
-        # as constants, NOT every common_constant_type (torch.finfo/iinfo do not
-        # pickle). The guard pickler carries these whether or not a guard reads
-        # them: pruning buys nothing and, since _keep matches by id, would make
-        # the rebuilt state depend on whether some unrelated guard happened to
-        # register the interned value. The AOT pickler skips probing them.
-        if value is None or value is Ellipsis or value is NotImplemented:
-            return True
-        return type(value) in (
-            bool,
-            int,
-            float,
-            complex,
-            str,
-            bytes,
-            torch.dtype,
-            torch.device,
-            torch.layout,
-            torch.memory_format,
-        )
-
-    @staticmethod
-    def _fqn_resolves(fn: types.FunctionType | type) -> bool:
-        """Whether pickling fn (a function or a class) by reference (import
-        __module__, walk __qualname__) lands back on fn. False for a <locals> one, a functools.wraps
-        wrapper (it carries the wrappee's names), an exec-created function, or
-        a module absent from sys.modules; pickling those by reference fails at
-        dump with PicklingError (a bare AttributeError from the C pickler for a
-        <locals> name below 3.14), so the caller rebuilds them from the code
-        object (or prunes them). Conservative on purpose: pickle would import a
-        module that is not in sys.modules yet, this reports False for it
-        (guards.py explains why on its caller), and a "<locals>" qualname
-        component is refused like pickle refuses it. GuardsStatePickler handles
-        <locals> on its own branch before asking; AOTCompilePickler dispatches
-        on this alone."""
-        if "<locals>" in fn.__qualname__.split("."):
-            return False
-        return FunctionPicklerBase._lookup(fn.__module__, fn.__qualname__) is fn
-
-    @staticmethod
-    def _lookup(module_name: object, dotted_name: str) -> object:
-        """What pickle's by-reference lookup of ``module_name.dotted_name``
-        finds among the imported modules, or None."""
-        # __module__ need not be a str (a decorator can set anything); an
-        # unhashable one must not TypeError out of the reducer.
-        module = sys.modules.get(module_name) if isinstance(module_name, str) else None
-        if module is None:
-            return None
-        resolved: object = module
-        for name in dotted_name.split("."):
-            resolved = getattr(resolved, name, None)
-        return resolved
-
-    @staticmethod
-    def _read_raw_annotations(obj: Any, *, evaluate: bool = False) -> dict[str, Any]:
-        # Reading obj.__annotations__ directly forces PEP 649 lazy evaluation on
-        # 3.14+, raising NameError for a TYPE_CHECKING-only name. Ask for the
-        # FORWARDREF format instead: it evaluates what it can and falls back to
-        # proxies only for names that do not resolve, returning a COPY either
-        # way. A ForwardRef proxy carries its owner and may not pickle (it does
-        # not for a local function), so the caller prunes any it does not need.
-        # `evaluate` asks for the VALUE format instead, for a caller that has to
-        # serialize the values and cannot carry a proxy; that read raises for a
-        # name that does not resolve. Either format can raise -- FORWARDREF only
-        # when the annotation does real work outside a name lookup (formatting a
-        # proxy in an f-string, `()[0]`), which the guards.py caller explains --
-        # and both are left raising here: whether the set can be dropped is the
-        # caller's question, and each caller logs the drop it takes.
-        if sys.version_info >= (3, 14):
-            import annotationlib
-
-            fmt = annotationlib.Format
-            return annotationlib.get_annotations(
-                obj, format=fmt.VALUE if evaluate else fmt.FORWARDREF
-            )
-        return obj.__annotations__
-
-    def _reduce_cell(self, cell: types.CellType) -> tuple[Any, ...]:
-        try:
-            contents = cell.cell_contents
-        except ValueError:
-            # A free variable only assigned on a path that did not run.
-            return type(self)._unpickle_empty_cell, ()
-        return (
-            type(self)._unpickle_empty_cell,
-            (),
-            (contents,),
-            None,
-            None,
-            type(self)._set_cell_contents,
-        )
-
-    def _reduce_bound_method(
-        self, method: types.MethodType, *, receiver_is_live: bool = False
-    ) -> tuple[Callable[..., Any], tuple[Any, ...]] | None:
-        # pickle rebuilds a bound method by getattr() on self at load, which is
-        # wrong when that does not resolve back to the same bound method; those
-        # carry the function and self explicitly. `receiver_is_live` says
-        # getattr() on the load-time receiver serves names as it does here (it
-        # is handed over as external data, a persistent_id reference), so only
-        # the probe below decides; the per-instance and __getattr__ gates exist
-        # for a receiver that is rebuilt, possibly as a different type.
-        receiver = method.__self__
-        cls = type(receiver)
-        func = method.__func__
-        # A name served PER-INSTANCE (an instance __dict__ monkeypatch such as
-        # obj.f = MethodType(f, obj), or a __slots__ member) is carried as
-        # func+self explicitly: getattr() at load hands back whatever the dict
-        # or slot holds, a raw function or a method bound elsewhere, never a
-        # method over this pair, and in the self-cycle case the slot is not even
-        # restored yet. The __dict__ clause only sees a receiver that HAS an
-        # instance dict, so a pure-slots receiver falls through it to the slot
-        # check (a slotted subclass of a non-slotted base has both, and either
-        # clause gives the same answer). A class defining __getattr__ (nn.Module
-        # included) takes the pair before either gate, without probing.
-        # Probing would run that user code, and a subclass may rebuild such a
-        # receiver as a DIFFERENT type at load
-        # (GuardsStatePickler._unpickle_module turns a non-referenceable module
-        # into a bare torch.nn.Module), on which getattr() would not resolve
-        # the method. Both gates are skipped for a type receiver (a classmethod;
-        # its namespace is restored with the class) and for a live receiver,
-        # whose names getattr() serves at load exactly as it does now; those
-        # are probed. issubclass(cls, ...) rather than isinstance so a raising
-        # __getattribute__ cannot escape before the try below.
-        explicit = (type(self)._unpickle_bound_method, (func, receiver))
-        exempt = issubclass(cls, type) or receiver_is_live
-        try:
-            if not exempt and hasattr(cls, "__getattr__"):
-                return explicit
-            # __name__ is not guaranteed: MethodType accepts any callable, so
-            # func may be a functools.partial with no __name__, or a proxy whose
-            # __getattr__ raises something other than AttributeError; both fall
-            # through to the explicit reduce rather than out of the reducer. Read
-            # after the gate above, which takes the pair without probing func.
-            name = getattr(func, "__name__", None)
-            self_dict = getattr(receiver, "__dict__", None)
-            if not exempt and (
-                (isinstance(self_dict, dict) and name in self_dict)
-                or (
-                    name is not None
-                    and isinstance(
-                        inspect.getattr_static(cls, name, None),
-                        types.MemberDescriptorType,
-                    )
-                )
-            ):
-                return explicit
-            inner = getattr(receiver, name, None) if name is not None else None
-        except Exception:
-            # A probe that raises anything -- a __getattribute__ override, a
-            # metaclass __getattr__ (which hasattr(cls, ...) also reaches), a
-            # property -- falls back to the explicit reduce, which is always
-            # correct.
-            return explicit
-        # Only a method BOUND to this receiver over this function proves the
-        # class MRO resolves back to it. getattr can also hand back the raw
-        # function (a staticmethod under that name), and pickle's default
-        # getattr() reconstruction would then load a function where a method was.
-        if (
-            inspect.ismethod(inner)
-            and inner.__func__ is func
-            and inner.__self__ is receiver
-        ):
-            return None
-        return explicit
-
-    def _reduce_function(
-        self,
-        fn: types.FunctionType,
-        *,
-        defaults: tuple[Any, ...] | None,
-        kwdefaults: dict[str, Any] | None,
-        closure: tuple[types.CellType, ...] | None,
-        attributes: dict[str, Any],
-        doc: Any,
-        annotations: dict[str, Any],
-        type_params: tuple[Any, ...] | None,
-        globals_snapshot: dict[str, Any] | None,
-    ) -> tuple[Any, ...]:
-        # Everything is passed in rather than read off fn: the subclass decides
-        # what the rebuilt function carries, and the guard pickler prunes what
-        # no guard reads so an unpicklable local class in an annotation -- or a
-        # __doc__ reassigned to an unpicklable object -- cannot fail the whole
-        # dump (a failure there silently bypasses the package).
-        # Both unpicklers take (scope, module, code, qualname, name, closure):
-        # the scope is the module NAME to import or the snapshot dict itself.
-        args = (fn.__module__, fn.__code__, fn.__qualname__, fn.__name__, closure)
-        if globals_snapshot is None:
-            unpickle = type(self)._unpickle_fn_from_module
-            args = (fn.__globals__.get("__name__"), *args)
-        else:
-            unpickle = type(self)._unpickle_fn_from_snapshot
-            args = (globals_snapshot, *args)
-        state = (defaults, kwdefaults, attributes, doc, annotations, type_params)
-        return unpickle, args, state, None, None, type(self)._apply_function_state
-
-
 @dataclasses.dataclass
 class _GuardedCodeCacheEntry:
     """
@@ -498,6 +145,9 @@ class _GuardedCodeCacheEntry:
 
     guards_state: bytes
     dynamo_code: SerializedCode
+    # OutputGraph.compile_on_one_rank of the trace. With it off the graph bakes
+    # in values of the rank that traced it.
+    compile_on_one_rank: bool = False
 
 
 class _GuardsStateUnpickler(pickle.Unpickler):
@@ -689,239 +339,6 @@ class _DynamoCodeCacheEntry:
             function_names=list(self.function_names),
             import_sources=dict(self.import_sources),
         )
-
-
-def _globals_module(namespace: dict[str, object]) -> types.ModuleType | None:
-    name = namespace.get("__name__")
-    if not isinstance(name, str):
-        return None
-    module = sys.modules.get(name)
-    if isinstance(module, types.ModuleType) and vars(module) is namespace:
-        return module
-    return None
-
-
-def _lookup_code(entry: _DynamoCodeCacheEntry) -> types.CodeType:
-    if len(entry.function_names) != 1:
-        raise AssertionError(
-            f"Expected exactly one function name, got {len(entry.function_names)}"
-        )
-    fn: Any = sys.modules[entry.python_module]
-    for part in entry.function_names[0].split("."):
-        fn = getattr(fn, part)
-    if not entry.code_source:
-        raise PackageError(f"Cannot find source for code entry {entry}")
-    for part in entry.code_source.split("."):
-        if not part.endswith("]"):
-            fn = getattr(fn, part)
-            continue
-        index_begin = part.rfind("[")
-        if index_begin < 0:
-            raise AssertionError(
-                f"Expected non-negative index_begin, got {index_begin}"
-            )
-        attr = getattr(fn, part[:index_begin], None)
-        if attr is None:
-            raise PackageError(f"Cannot find source for code entry {entry}")
-        fn = attr[ast.literal_eval(part[index_begin + 1 : -1])]
-    if not isinstance(fn, types.CodeType):
-        raise AssertionError(
-            f"Expected CodeType, got {type(fn)} for code entry {entry}"
-        )
-    return fn
-
-
-def _descriptor_functions(obj: Any) -> list[tuple[str, Any]]:
-    """The functions a descriptor wraps, as (attribute name, function) pairs.
-
-    ``getattr`` on the CLASS returns the descriptor itself, not the function
-    inside it, so a code object defined under ``@property`` resolves to a
-    ``property`` object that nothing downstream can descend into. The attribute
-    name is what makes the path round-trip: the loader replays it with plain
-    ``getattr``, and ``property.fget`` is an ordinary attribute.
-    """
-    if isinstance(obj, property):
-        return [
-            (name, fn)
-            for name, fn in (
-                ("fget", obj.fget),
-                ("fset", obj.fset),
-                ("fdel", obj.fdel),
-            )
-            if fn is not None
-        ]
-    if isinstance(obj, functools.cached_property):
-        return [("func", obj.func)]
-    return []
-
-
-def _raise_resolution_error(code: types.CodeType, scope: Any) -> Never:
-    raise PackageError(
-        f"Cannot resolve a fully qualified name for {code}. Lookup scope: {scope}"
-    )
-
-
-class _CodeSourceFinder:
-    """
-    Searches the objects reachable from a lookup scope for the attribute path
-    that leads to ``code``. ``toplevel`` starts as the scope and moves to the
-    innermost function or bound method the found path passes through: the
-    loader looks that up by ``__qualname__`` and replays the rest of the path
-    from it.
-    """
-
-    def __init__(
-        self, code: types.CodeType, toplevel: Any, search_module_tree: bool
-    ) -> None:
-        self.code = code
-        self.toplevel = toplevel
-        self.search_module_tree = search_module_tree
-        self.seen: set[Any] = set()
-
-    def find(self, obj: Any) -> str | None:
-        if obj in self.seen:
-            return None
-        self.seen.add(obj)
-
-        if inspect.iscode(obj):
-            return self._find_in_code(obj)
-        for attr, wrapped in _descriptor_functions(obj):
-            if (res := self.find(wrapped)) is not None:
-                # No `self.toplevel = obj` here: the recursive call sets it to
-                # the wrapped function, whose __qualname__ is the descriptor's
-                # own dotted name, which is what the loader walks to.
-                return f".{attr}{res}"
-        if inspect.ismethod(obj):
-            if (res := self.find(obj.__func__)) is not None:
-                self.toplevel = obj
-                return f".__func__{res}"
-            return None
-        if inspect.isfunction(obj):
-            return self._find_in_function(obj)
-        if inspect.ismodule(obj):
-            return self._find_in_module(obj) if self.search_module_tree else None
-        if inspect.isclass(obj):
-            return self._find_in_class(obj)
-        return None
-
-    def _find_in_code(self, obj: types.CodeType) -> str | None:
-        if obj is self.code:
-            return ""
-        # Only a code constant can hold `code`. Adding the others to `seen`
-        # compares b"" with 0 (equal hashes), an error under python -bb.
-        for i, const in enumerate(obj.co_consts):
-            if not inspect.iscode(const):
-                continue
-            if (res := self.find(const)) is not None:
-                return f".co_consts[{i}]{res}"
-        return None
-
-    def _find_in_function(self, obj: types.FunctionType) -> str | None:
-        if (res := self.find(obj.__code__)) is not None:
-            self.toplevel = obj
-            return f".__code__{res}"
-        if obj.__closure__ is None:
-            return None
-        for i, cell in enumerate(obj.__closure__):
-            try:
-                cell_contents = cell.cell_contents
-            except ValueError:
-                continue
-            if not (
-                inspect.isfunction(cell_contents)
-                or inspect.iscode(cell_contents)
-                or inspect.ismethod(cell_contents)
-            ):
-                continue
-            if (res := self.find(cell_contents)) is not None:
-                self.toplevel = obj
-                return f".__closure__[{i}].cell_contents{res}"
-        return None
-
-    def _find_in_module(self, obj: types.ModuleType) -> str | None:
-        for value in obj.__dict__.values():
-            if not (
-                inspect.isfunction(value)
-                or inspect.isclass(value)
-                or inspect.ismethod(value)
-            ):
-                continue
-            if (res := self.find(value)) is not None:
-                return res
-        return None
-
-    def _find_in_class(self, obj: type) -> str | None:
-        for name in itertools.chain(obj.__dict__.keys(), dir(obj)):
-            try:
-                value = getattr(obj, name)
-            except Exception:
-                # Class-level descriptors and metaclass __getattr__ may
-                # raise anything, and the module search visits every class.
-                continue
-            # A descriptor is what getattr on the CLASS returns for anything
-            # defined under @property or @cached_property, so excluding it
-            # here hides every code object inside one.
-            wrapped = _descriptor_functions(value)
-            if not (
-                inspect.isfunction(value)
-                or inspect.isclass(value)
-                or inspect.ismethod(value)
-                or wrapped
-            ):
-                continue
-            if (res := self.find(value)) is not None:
-                # A descriptor has no __name__; the functions it wraps carry
-                # the attribute's name instead.
-                actual = wrapped[0][1].__name__ if wrapped else value.__name__
-                if actual != name:
-                    _raise_resolution_error(self.code, self.toplevel)
-                return res
-        return None
-
-
-def _get_code_source(
-    code: types.CodeType, module_hint: types.ModuleType | None = None
-) -> tuple[str, str]:
-    """
-    Given a code object, return a fully qualified name which will be used as
-    a serialized handle to access the code object from the new process.
-    This is normally a straightforward process, but there are some corner cases:
-    1. When a function is defined with decorator, then this function will be captured
-       inside a closure with the wrapper object.
-    2. When a function is defined as a nested function, then the code object will be
-       stored on the co_consts field of the parent code object by Python compiler.
-    This function handles all of the corner cases above.
-    """
-
-    code_module = inspect.getmodule(code)
-    module = code_module or module_hint
-    if module is None:
-        raise PackageError(f"Cannot find module for code {code}")
-
-    toplevel: Any = module
-    search_module_tree = code_module is None
-    if not search_module_tree:
-        parts = code.co_qualname.split(".")
-
-        for part in parts:
-            if not hasattr(toplevel, part):
-                _raise_resolution_error(code, toplevel)
-            toplevel = getattr(toplevel, part)
-            if (
-                inspect.isfunction(toplevel)
-                or inspect.ismethod(toplevel)
-                or _descriptor_functions(toplevel)
-            ):
-                # Stop at a descriptor too, and let the finder unwrap it. The
-                # remaining parts of a qualname like "C.prop.<locals>.inner"
-                # are not attributes of the property object.
-                break
-
-    finder = _CodeSourceFinder(code, toplevel, search_module_tree)
-    code_source = finder.find(toplevel)
-    if code_source is None:
-        _raise_resolution_error(code, finder.toplevel)
-    return finder.toplevel.__qualname__, code_source.strip(".")
 
 
 @dataclasses.dataclass(frozen=True)
@@ -1204,33 +621,6 @@ def _compile_frame_context(code: types.CodeType) -> Iterator[None]:
         yield
 
 
-# The skips installed packages hold on each code object, one per package, True
-# for a skip of everything the code calls. A strategy is process-global, so a
-# code keeps the widest skip still held and goes back to the default only when
-# the last holder uninstalls. A strategy set before install() (e.g. by
-# torch._dynamo.skip) is not restored: there is no getter for it.
-_SKIP_HOLDS: WeakIdKeyDictionary = WeakIdKeyDictionary()
-
-
-def _update_skip_hold(code: types.CodeType, recursive: bool, hold: bool) -> None:
-    from torch._C._dynamo.eval_frame import set_code_exec_strategy
-
-    from .types import FrameAction, FrameExecStrategy
-
-    holds = _SKIP_HOLDS.setdefault(code, [])
-    if hold:
-        holds.append(recursive)
-    else:
-        holds.remove(recursive)
-    if not holds:
-        del _SKIP_HOLDS[code]
-        strategy = FrameExecStrategy(FrameAction.DEFAULT, FrameAction.DEFAULT)
-    else:
-        callees = FrameAction.SKIP if any(holds) else FrameAction.DEFAULT
-        strategy = FrameExecStrategy(FrameAction.SKIP, callees)
-    set_code_exec_strategy(code, strategy)
-
-
 def _seed_builtins_dict(global_scope: dict[str, Any], name: str) -> None:
     """The installed builtins dict might be absent from the runtime while
     loading guards. Populate it if it's missing."""
@@ -1246,145 +636,6 @@ def _seed_builtins_dict(global_scope: dict[str, Any], name: str) -> None:
             raise AssertionError(f"Builtins dict mismatch for key '{name}'")
     else:
         global_scope[name] = builtins_dict
-
-
-class _Installation:
-    """
-    What CompilePackage.install() put in place, so uninstall() takes exactly
-    that back out: the globals it bound in each module and the skips it holds
-    in _SKIP_HOLDS.
-    """
-
-    def __init__(self) -> None:
-        self.globals: dict[types.ModuleType, list[str]] = {}
-        # (code, whether its callees are skipped too)
-        self.skipped_codes: list[tuple[types.CodeType, bool]] = []
-
-    def bind(
-        self,
-        module: types.ModuleType,
-        name: str,
-        value: object,
-        *,
-        record_only_if_new: bool = False,
-    ) -> None:
-        # A pre-reset compile in this process may still own `name` via a
-        # CleanupHook that hasn't fired yet. We're taking over the binding now,
-        # so that hook must not delete it once its code object is collected.
-        owned = CleanupHook.disown(module.__dict__, name)
-        record = owned or not (record_only_if_new and name in module.__dict__)
-        module.__dict__[name] = value
-        if record:
-            self.globals.setdefault(module, []).append(name)
-
-    def bind_import_sources(
-        self, module: types.ModuleType, import_sources: dict[str, str]
-    ) -> None:
-        # An __import_* alias someone else bound first may be held BY REFERENCE
-        # by a loaded artifact's guards -- AOTCompiledFunction._seed_guard_scope
-        # seeds those aliases into a live module scope and nothing re-seeds them
-        # -- so uninstall() must leave a binding this package did not create
-        # alone. The aliases and the ___unnamed_scope keys bind_unnamed_scopes
-        # binds are the only names install() records that are ever seeded that
-        # way.
-        for alias, module_name in import_sources.items():
-            module_obj = importlib.import_module(module_name)
-            self.bind(module, alias, module_obj, record_only_if_new=True)
-
-    def bind_resume_functions(
-        self,
-        module: types.ModuleType,
-        code: types.CodeType,
-        function_names: list[_FunctionId],
-    ) -> None:
-        for function_name in function_names:
-            if code.co_freevars:
-                # Resume functions with freevars need a factory that takes a
-                # closure tuple, matching install_resume_function_global in
-                # output_graph.py.
-                def _make_fn(
-                    closure: tuple[types.CellType, ...],
-                    _code: types.CodeType = code,
-                    _globals: dict[str, Any] = module.__dict__,
-                    _name: str = function_name,
-                ) -> types.FunctionType:
-                    return types.FunctionType(_code, _globals, _name, None, closure)
-
-                self.bind(module, function_name, _make_fn)
-            else:
-                fn = types.FunctionType(code, module.__dict__, function_name)
-                self.bind(module, function_name, fn)
-
-    def bind_backends(
-        self,
-        module: types.ModuleType,
-        backend_ids: list[_BackendId],
-        backends: dict[_BackendId, Any],
-    ) -> None:
-        import torch._inductor.config as inductor_config
-
-        for backend_id in backend_ids:
-            if backend_id not in backends:
-                raise RuntimeError(
-                    f"Backend {backend_id} is not found in the given backends"
-                )
-            # AutotuneCacheBundler keeps one bundle per compile context, left
-            # open on a remote-cache miss until the first compiled call. A
-            # backend with a backward post-compiles both in one
-            # after_deserialization(), and a frame can have several backends, so
-            # a second bundle would fail to open. With the flag off these
-            # kernels' first-call autotune results are not uploaded as a bundle;
-            # the per-kernel autotune caches still apply.
-            with (
-                dynamo_timed("after_deserialization", phase_name="backend_compile"),
-                inductor_config.patch(bundled_autotune_remote_cache=False),
-            ):
-                backend = backends[backend_id].after_deserialization()
-                self.bind(module, backend_id, torch._dynamo.disable(backend))
-
-    def bind_unnamed_scopes(
-        self,
-        module: types.ModuleType,
-        global_scope: dict[str, Any],
-        sources: dict[str, "Source"],
-    ) -> None:
-        # The ___unnamed_scope_<id>_c<n> key embeds id() of a dict in the
-        # tracing process, so a fresh process has no binding for it. Bind it to
-        # the live namespace, found again through the inlined function's
-        # source, so the guards and the bytecode see what they saw while
-        # tracing; the artifact's copy of the dict is frozen and has its tensors
-        # faked. A key whose source does not resolve here (one rooted at a frame
-        # local, or a chain through user objects that raises against this
-        # process's state) stays unbound and misses as before. A binding already
-        # here is kept; a live compile's is taken over from its CleanupHook, so
-        # uninstall() drops it, and anyone else's is left alone.
-        closure_vars = torch._dynamo.guards._get_closure_vars()
-        for name, source in sources.items():
-            try:
-                namespace = source.get_value({"G": global_scope}, closure_vars, {})
-            except Exception as e:
-                logger.debug("leaving %s unbound, %s raised: %r", name, source.name, e)
-                continue
-            if isinstance(namespace, dict):
-                self.bind(
-                    module,
-                    name,
-                    global_scope.get(name, namespace),
-                    record_only_if_new=True,
-                )
-
-    def hold_skip(self, code: types.CodeType, recursive: bool) -> None:
-        _update_skip_hold(code, recursive, hold=True)
-        self.skipped_codes.append((code, recursive))
-
-    def release(self) -> None:
-        for module, names in self.globals.items():
-            for name in names:
-                module.__dict__.pop(name, None)
-        self.globals = {}
-        for code, recursive in self.skipped_codes:
-            _update_skip_hold(code, recursive, hold=False)
-        self.skipped_codes = []
 
 
 class CompilePackage:
@@ -1423,6 +674,7 @@ class CompilePackage:
         # For debugging/testing purpose only.
         self._cached_backends: dict[_BackendId, Any] = {}
         self._source_info: SourceInfo = SourceInfo(inlined_sources=set())
+        self._recorded_inlined_codes: dict[int, types.CodeType] = {}
         self._resume_codes: set[types.CodeType] = set()
         self._initialized = False
         if fn is not None:
@@ -1444,6 +696,7 @@ class CompilePackage:
         if self._initialized:
             raise AssertionError("CompilePackage is already initialized")
         self._source_info = SourceInfo(inlined_sources=set())
+        self._recorded_inlined_codes = {}
         self._innermost_fn = innermost_fn(fn)  # type: ignore[assignment]
         if self._innermost_fn is None:
             raise AssertionError("innermost_fn returned None")
@@ -1614,12 +867,14 @@ class CompilePackage:
         self,
         guards_state: bytes,
         dynamo_code: types.CodeType,
+        compile_on_one_rank: bool = False,
     ) -> None:
         if self._current_entry is None:
             raise AssertionError("_current_entry is not set in add_guarded_code")
         guarded_code_entry = _GuardedCodeCacheEntry(
             guards_state=guards_state,
             dynamo_code=SerializedCode.from_code_object(dynamo_code),
+            compile_on_one_rank=compile_on_one_rank,
         )
         self._current_entry.guarded_codes.append(guarded_code_entry)
         self._current_entry.bypassed = False
@@ -1637,9 +892,12 @@ class CompilePackage:
         if self._current_entry is None:
             raise AssertionError("_current_entry is not set in add_inlined_source")
         for code in sources:
+            if id(code) in self._recorded_inlined_codes:
+                continue
             if code in self._resume_codes:
                 continue
             self._source_info.add_code(code)
+            self._recorded_inlined_codes[id(code)] = code
 
     def update_device_type(self, graph: torch.fx.Graph | None) -> None:
         # One call per compiled frame, and a package spans frames (a graph
@@ -2052,8 +1310,11 @@ class DiskDynamoCache(DiskDynamoStore):
     def load(self, fn: Callable[..., Any]) -> PrecompileCacheEntry | None:
         """
         Loads the cache entry saved under fn's source id, or returns None if there
-        is none or it fails to load
+        is none, it holds code traced under the other compile_on_one_rank setting,
+        or it fails to load
         """
+        from torch._dynamo.precompile_context import PrecompileContext
+
         key = CompilePackage.source_id_from_fn(fn)
         logger.info("Loading CompilePackage for %s", key)
         path = self._entry_dir(key)
@@ -2062,7 +1323,19 @@ class DiskDynamoCache(DiskDynamoStore):
             counters["dynamo_cache"]["dynamo_cache_miss"] += 1
             return None
         try:
-            result = self.load_cache_entry(key)
+            result = self.read(key)
+            # FxGraphCache and AOTAutogradCache key on compile_on_one_rank. This
+            # cache keys on the function alone, so a mismatch is a miss here.
+            # The setting is read when torch.compile wraps the function, which
+            # is when this runs; a later change to it is not seen.
+            current = torch.compiler.config.compile_on_one_rank
+            variants = [g for c in result.dynamo.codes for g in c.guarded_codes]
+            if any(g.compile_on_one_rank != current for g in variants):
+                msg = "Package for %s has code traced with compile_on_one_rank=%s"
+                logger.info(msg, key, not current)
+                counters["dynamo_cache"]["dynamo_cache_miss"] += 1
+                return None
+            PrecompileContext.record_artifacts(result.backends.values())
         except Exception:
             counters["dynamo_cache"]["dynamo_cache_error"] += 1
             logger.warning("Failed to load package from path %s", path, exc_info=True)
