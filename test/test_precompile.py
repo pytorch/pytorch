@@ -34,6 +34,10 @@ from unittest import mock
 
 import torch
 import torch.utils._pytree as _pytree
+from torch._dynamo.aot_compile_types import (
+    BundledAOTAutogradSerializableCallable,
+    GraphModuleSerializableCallable,
+)
 from torch._dynamo.decorators import mark_dynamic, mark_unbacked
 from torch._dynamo.exc import BackendCompilerFailed, InvalidBackend
 from torch._dynamo.symbolic_convert import UNNAMED_SCOPE_PREFIX
@@ -6671,13 +6675,28 @@ class TestPrecompileDynamoCapture(TestCase):
 
     def test_inductor_graphs_are_saved_only_for_the_inductor_backend(self):
         single = self.mod.single
-        # A backend that lowers with Inductor after work of its own.
-        with self.assertRaisesRegex(PrecompileError, "with Inductor, which precompile"):
-            with self._capture(
-                single, backend=lambda gm, xs: compile_fx(gm, xs)
-            ) as cap:
-                cap(self.model, self.x2)
-        self.assertFalse(os.path.exists(self.artifact))
+        bundled = BundledAOTAutogradSerializableCallable
+
+        def returns_another(gm, xs):
+            compile_fx(gm, xs)
+            return GraphModuleSerializableCallable(gm)
+
+        # Backends that lower with Inductor after work of their own. The last
+        # three return a SerializableCallable: Inductor's graph, the same over
+        # a copy of the graph that AOTAutograd files under no backend id, and
+        # another callable.
+        for backend in (
+            lambda gm, xs: compile_fx(gm, xs),
+            lambda gm, xs: bundled(compile_fx(gm, xs)),
+            lambda gm, xs: bundled(compile_fx(torch.fx.GraphModule(gm, gm.graph), xs)),
+            returns_another,
+        ):
+            with self.assertRaisesRegex(
+                PrecompileError, "with Inductor, which precompile"
+            ):
+                with self._capture(single, backend=backend) as cap:
+                    cap(self.model, self.x2)
+            self.assertFalse(os.path.exists(self.artifact))
 
     def test_a_dynamo_capture_validates_backend_like_torch_compile(self):
         single = self.mod.single

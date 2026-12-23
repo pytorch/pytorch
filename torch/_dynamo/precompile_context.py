@@ -115,8 +115,10 @@ class SerializableCallableCacheArtifact(BackendCacheArtifact[Any]):
     """
 
     def __init__(self, key: str, compiled_fn: SerializableCallable) -> None:
-        data = compiled_fn.serialize_compile_artifacts(compiled_fn)
-        super().__init__(key, (type(compiled_fn), data))
+        cls = type(compiled_fn)
+        # pyrefly: ignore [abstract-method-call]
+        data = cls.serialize_compile_artifacts(compiled_fn)
+        super().__init__(key, (cls, data))
 
     def after_deserialization(self) -> Any:
         cls, data = self.content
@@ -131,10 +133,9 @@ class PrecompileContext:
     """
     Process-global record of what precompile compiled: the dynamo cache entries,
     keyed by their CompilePackage's source id, and the backend artifacts they
-    name (BundledAOTAutogradCacheArtifact, EagerCacheArtifact,
-    SerializableCallableCacheArtifact), keyed by backend id.
-    create_cache_entries() stitches each dynamo cache entry together with its
-    backend artifacts into a PrecompileCacheEntry, and save_to_dynamo_cache()
+    name (BundledAOTAutogradCacheArtifact, EagerCacheArtifact), keyed by backend
+    id. create_cache_entries() stitches each dynamo cache entry together with
+    its backend artifacts into a PrecompileCacheEntry, and save_to_dynamo_cache()
     writes those to DynamoCache.
     """
 
