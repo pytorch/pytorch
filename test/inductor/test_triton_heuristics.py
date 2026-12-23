@@ -151,6 +151,21 @@ class TestTritonHeuristics(TestCase):
         cfg.extra_options = extra_options
         return cfg
 
+    def test_hip_cooperative_launch_options(self):
+        autotuner = object.__new__(CachingAutotuner)
+        autotuner.device_props = types.SimpleNamespace(type="hip")
+        autotuner.inductor_meta = {}
+        meta = {
+            "num_warps": 4,
+            "num_stages": 1,
+            "debug": False,
+            "launch_cooperative_grid": True,
+        }
+        cfg = self._config_with_extra_options({})
+        options = autotuner._create_compile_options(cfg, meta)
+        self.assertTrue(options["launch_cooperative_grid"])
+        self.assertNotIn("launch_pdl", options)
+
     def test_extra_options_distinguish_configs(self):
         from torch._inductor.runtime.autotune_cache import _load_cached_autotuning
         from torch._inductor.runtime.runtime_utils import triton_config_to_hashable

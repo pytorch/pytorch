@@ -311,7 +311,13 @@ class CooperativeReductionTests(TestCase):
                 x = x + torch.softmax(x, 1)
             return x
 
-        args = [torch.randn(4, 100000, device=GPU_TYPE)]
+        # Multi-kernel benchmarks both variants. On small ROCm devices the
+        # larger kernel can exceed cooperative launch capacity (gfx1150).
+        rnumel = 100000
+        if torch.version.hip and config.triton.multi_kernel:
+            sm_count = DeviceProperties.create(torch.device(GPU_TYPE)).multi_processor_count
+            rnumel = min(rnumel, 2048 * sm_count)
+        args = [torch.randn(4, rnumel, device=GPU_TYPE)]
         source_code = self.run_and_check(fn, args)
         if "async_compile.multi_kernel" in source_code:
             return
@@ -400,7 +406,10 @@ class TestFixedConfigs(TestCase):
         def fn(x):
             return torch.softmax(x + 1, dim=-1) + x
 
-        args = [torch.randn(8, 8000, device=GPU_TYPE)]
+        xnumel = 8
+        if cooperative:
+            self._skip_if_too_few_sms(cfg, xnumel)
+        args = [torch.randn(xnumel, 8000, device=GPU_TYPE)]
         self._check(fn, args, persistent=persistent, cooperative=cooperative, cfg=cfg)
 
     @parametrize(

@@ -1851,15 +1851,12 @@ class CachingAutotuner(KernelInterface):
                     ),
                 }
             )
-        if self.device_props.type == "cuda":
-            options.update(
-                {
-                    "launch_cooperative_grid": compile_meta.get(
-                        "launch_cooperative_grid", False
-                    ),
-                    "launch_pdl": compile_meta.get("launch_pdl", False),  # True
-                }
+        if self.device_props.type in ("cuda", "hip"):
+            options["launch_cooperative_grid"] = compile_meta.get(
+                "launch_cooperative_grid", False
             )
+        if self.device_props.type == "cuda":
+            options["launch_pdl"] = compile_meta.get("launch_pdl", False)
             if compile_meta.get("disable_ftz", False):
                 options["enable_reflect_ftz"] = False
             for k in forwarded_cuda_compile_options():
