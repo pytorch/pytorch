@@ -41,9 +41,6 @@ L1:
   - NVIDIA-dev/pytorch-oot-internal
   - RBLN-SW/torch-rbln
   - Cambricon/torch_mlu_ci
-  - versi379/pytorch-tccl-ci:
-      events:
-        - nightly
 
 L2:
   - ROCm/pytorch-windows-ci:
@@ -55,6 +52,7 @@ L2:
   - TorchedHat/pytorch-redhat-ci:
       events:
         - nightly
+        - release
   - torch-spyre/torch-spyre:
       events:
         - pull_request
@@ -71,6 +69,9 @@ L2:
         - pull_request
         - nightly
   - aws-neuron/private-torch-neuronx:
+      events:
+        - nightly
+  - versi379/pytorch-tccl-ci:
       events:
         - nightly
 

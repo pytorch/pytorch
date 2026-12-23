@@ -57,6 +57,12 @@ class ActivityProfilerController : public ConfigLoader::ConfigHandler {
       ActivityLoggerFactory::FactoryFunc factory,
       bool warnOnOverwrite = true);
 
+  static void addLoggerFactory(
+      const std::string& protocol,
+      TraceFormat format,
+      ActivityLoggerFactory::FactoryFunc factory,
+      bool warnOnOverwrite = true);
+
   static void setInvariantViolationsLoggerFactory(
       const std::function<std::unique_ptr<InvariantViolationsLogger>()>&
           factory);
