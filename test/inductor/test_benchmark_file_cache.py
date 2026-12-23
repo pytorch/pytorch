@@ -1,20 +1,27 @@
 # Owner(s): ["module: inductor"]
 
+import base64
+import errno
+import json
 import os
 import tempfile
+import unittest
 from pathlib import Path
 from unittest.mock import patch
 
 import torch
+from torch._inductor import config
 from torch._inductor.runtime import benchmark_file_cache as bundle
-from torch._inductor.runtime.autotune_cache import AutotuneCacheArtifact
+from torch._inductor.runtime.autotune_cache import AutotuneCache, AutotuneCacheArtifact
 from torch._inductor.runtime.cache_dir_utils import temporary_cache_dir
 from torch.compiler._cache import CacheArtifactManager
 from torch.testing._internal.common_utils import (
     HardwareClassification,
+    IS_WINDOWS,
     run_tests,
     TestCase,
 )
+from torch.testing._internal.triton_utils import requires_cuda_and_triton
 from torch.utils._appending_byte_serializer import (
     AppendingByteSerializer,
     BytesReader,
@@ -26,6 +33,41 @@ PERF = "ab/c" + "b" * 51 + ".kernel_perf"
 WINNER = "ab/" + "a" * 64 + ".best_config"
 WINNER_DATA = b'{"configs_hash":"candidates","num_stages":1,"num_warps":4}'
 SOURCE = b"source and input contract"
+COMPATIBILITY = {"compiler": "test", "device": "test"}
+
+
+class BenchmarkFileCacheCudaTest(TestCase):
+    hw_classification = HardwareClassification.CUDA
+
+    @requires_cuda_and_triton
+    @config.patch(
+        {
+            "fx_graph_cache": False,
+            "fx_graph_remote_cache": False,
+            "autotune_local_cache": True,
+            "autotune_remote_cache": False,
+            "triton.autotune_pointwise": True,
+            "benchmark_fusion": True,
+        }
+    )
+    def test_compile_restore_recompile(self):
+        def model(x):
+            return x.sin() + x.cos()
+
+        x = torch.randn(4096, 1024, device="cuda")
+        self.addCleanup(torch._dynamo.reset)
+        with bundle.recording(COMPATIBILITY) as source:
+            self.assertEqual(torch.compile(model)(x), model(x))
+        self.assertEqual(source.rejected, {})
+        torch._dynamo.reset()
+        with bundle.recording(COMPATIBILITY) as replay:
+            root = replay.root
+            bundle.restore_bundle(source.data, root, COMPATIBILITY)
+            self.assertEqual(torch.compile(model)(x), model(x))
+            self.assertIn(
+                "winner_accepted",
+                [e["outcome"] for e in bundle.read_events(root) if e.get("imported")],
+            )
 
 
 class BenchmarkFileCacheTest(TestCase):
@@ -33,32 +75,148 @@ class BenchmarkFileCacheTest(TestCase):
 
     def setUp(self):
         super().setUp()
+        self.enterContext(CacheArtifactManager.with_fresh_cache())
         directory = self.enterContext(tempfile.TemporaryDirectory())
         self.root = Path(directory).resolve()
 
+    def seed(self):
+        source = self.root / "source"
+        bundle.atomic_write(source / PERF, b"0.01 0.002")
+        bundle.atomic_write((source / PERF).with_suffix(".py"), SOURCE)
+        bundle.atomic_write(source / WINNER, WINNER_DATA)
+        return self.export(source)
+
+    def export(self, root, *, policy=None):
+        data, rejected = bundle.make_bundle(
+            root, COMPATIBILITY, performance_policy=policy
+        )
+        self.assertEqual(rejected, {})
+        return data
+
+    def restore(self, data):
+        destination = self.root / "restored"
+        entries = bundle.validate_bundle(data, COMPATIBILITY)
+        self.assertEqual(
+            bundle.restore_bundle(data, destination, COMPATIBILITY), len(entries)
+        )
+        bundle.begin_recording(destination, entries)
+        return destination
+
+    def test_restore_retry_and_environment(self):
+        data = self.seed()
+        destination = self.root / "restored"
+        bundle.atomic_write(destination / WINNER, WINNER_DATA)
+        self.assertEqual(bundle.restore_bundle(data, destination, COMPATIBILITY), 1)
+        self.assertEqual(bundle.restore_bundle(data, destination, COMPATIBILITY), 0)
+        bundle.atomic_write(destination / WINNER, b"changed")
+        with self.assertRaisesRegex(ValueError, "occupied"):
+            bundle.restore_bundle(data, destination, COMPATIBILITY)
+        with patch.object(bundle, "_timing_environment", return_value="other"):
+            with self.assertRaisesRegex(ValueError, "environment"):
+                bundle.restore_bundle(data, self.root, COMPATIBILITY)
+        self.assertFalse((self.root / WINNER).exists())
+
+    def test_recording_cleanup_on_failure(self):
+        with self.assertRaisesRegex(RuntimeError, "compile failed"):
+            with bundle.recording(COMPATIBILITY) as attempt:
+                root = attempt.root
+                raise RuntimeError("compile failed")
+        self.assertFalse(attempt.data)
+        self.assertFalse(root.exists())
+        with self.assertRaises(FileNotFoundError):
+            bundle.make_bundle(root, COMPATIBILITY)
+
+    def test_compatibility_survives_json_round_trip(self):
+        compatibility = {"device": {"capability": (9, 0)}}
+        data, rejected = bundle.make_bundle(self.root, compatibility)
+        self.assertEqual(rejected, {})
+        self.assertEqual(bundle.validate_bundle(data, compatibility), {})
+        with self.assertRaisesRegex(ValueError, "incompatible"):
+            bundle.validate_bundle(data, {"device": {"capability": (8, 0)}})
+
+    def test_restore_validates_contract_paths_and_digests(self):
+        data = self.seed()
+        destination = self.root / "target"
+        for field in COMPATIBILITY:
+            incompatible = {**COMPATIBILITY, field: "other"}
+            with self.assertRaisesRegex(ValueError, "incompatible"):
+                bundle.restore_bundle(data, destination, incompatible)
+        for path in ("../escape.best_config", "/absolute.best_config", "ab/module.py"):
+            modified = json.loads(data)
+            modified["entries"][path] = modified["entries"].pop(WINNER)
+            with self.subTest(path=path), self.assertRaisesRegex(ValueError, "unsafe"):
+                bundle.restore_bundle(
+                    bundle.encode(modified), destination, COMPATIBILITY
+                )
+        modified = json.loads(data)
+        modified["entries"][WINNER] = "0" * 64
+        with self.assertRaisesRegex(ValueError, "digest"):
+            bundle.restore_bundle(bundle.encode(modified), destination, COMPATIBILITY)
+        del modified["entries"][WINNER]
+        with self.assertRaisesRegex(ValueError, "unexpected"):
+            bundle.restore_bundle(bundle.encode(modified), destination, COMPATIBILITY)
+        self.assertFalse(destination.exists())
+
+    def save_native(self):
+        saved = torch.compiler.save_cache_artifacts()
+        self.assertIsNotNone(saved)
+        return saved
+
+    def test_snapshot_uses_megacache_and_isolates_other_compilations(self):
+        other_key = "ab/" + "f" * 64 + ".best_config"
+        CacheArtifactManager.record_artifact(
+            AutotuneCacheArtifact.type(), other_key, json.loads(WINNER_DATA)
+        )
+        stream = base64.b64decode(json.loads(self.seed())["artifacts"])
+        _, other_info = self.save_native()
+        self.assertEqual(other_info.autotune_artifacts, [other_key])
+
+        destination = self.root / "native"
+        with temporary_cache_dir(str(destination)):
+            info = torch.compiler.load_cache_artifacts(stream)
+            if info is None:
+                raise AssertionError("expected valid MegaCache artifacts")
+            self.assertEqual(info.autotune_artifacts, [WINNER])
+            self.assertEqual(info.artifacts["kernel_perf"], [PERF])
+            self.assertEqual((destination / WINNER).read_bytes(), WINNER_DATA)
+            path = destination / PERF
+            bundle.atomic_write(path.with_suffix(".py"), SOURCE)
+            self.assertEqual(bundle.load_performance(str(path), 2), (0.01, 0.002))
+            bundle.atomic_write(path.with_suffix(".py"), b"changed")
+            self.assertIsNone(bundle.load_performance(str(path), 2))
+            self.assertEqual(bundle.read_events(destination), [])
+
+    def timing_artifact(self, key=PERF, timing=b"1"):
+        path = self.root / key
+        bundle.atomic_write(path.with_suffix(".py"), SOURCE)
+        return bundle.timing_artifact(path, key, timing)
+
+    def stream_with_winner(self, *timings):
+        return CacheArtifactManager.serialize_artifacts(
+            [*timings, AutotuneCacheArtifact(WINNER, WINNER_DATA)]
+        )
+
     def test_source_bound_timing_round_trip(self):
-        source = self.root / "producer" / PERF
+        source = self.root / PERF
         bundle.atomic_write(source.with_suffix(".py"), SOURCE)
-        artifact = bundle.timing_artifact(source, PERF, b"0.25")
-        stream = CacheArtifactManager.serialize_artifacts([artifact])
+        bundle.atomic_write(source, b"0.25")
+        self.assertEqual(bundle.load_performance(str(source), 1), (0.25,))
+        stream, _ = self.save_native()
         destination = self.root / "native"
         path = destination / PERF
         with temporary_cache_dir(str(destination)):
             torch.compiler.load_cache_artifacts(stream)
             bundle.atomic_write(path.with_suffix(".py"), SOURCE)
-            self.assertEqual(bundle.load_performance(str(path), 1), (0.25,))
-            bundle.atomic_write(path.with_suffix(".py"), b"other")
-            self.assertIsNone(bundle.load_performance(str(path), 1))
-
-    def timing_content(self, timing):
-        path = self.root / "producer" / PERF
-        bundle.atomic_write(path.with_suffix(".py"), SOURCE)
-        return bundle.timing_artifact(path, PERF, timing).content
+            with CacheArtifactManager.with_fresh_cache():
+                self.assertEqual(bundle.load_performance(str(path), 1), (0.25,))
+                self.assertTrue(CacheArtifactManager.need_serialize())
+            bundle.atomic_write(path, b"2")
+            bundle.record_write(str(path))
+            self.assertTrue(CacheArtifactManager.need_serialize())
 
     def test_native_timing_requires_matching_environment(self):
         path = self.root / PERF
-        bundle.atomic_write(path.with_suffix(".py"), SOURCE)
-        artifact = bundle.timing_artifact(path, PERF, b"1")
+        artifact = self.timing_artifact()
         with (
             temporary_cache_dir(str(self.root)),
             patch("torch._inductor.codecache.torch_key", return_value=b"other"),
@@ -71,8 +229,7 @@ class BenchmarkFileCacheTest(TestCase):
 
     def test_interrupted_import_keeps_source_validation(self):
         path = self.root / PERF
-        bundle.atomic_write(path.with_suffix(".py"), SOURCE)
-        artifact = bundle.timing_artifact(path, PERF, b"1")
+        artifact = self.timing_artifact()
         link = os.link
 
         def interrupt_after_payload(source, target):
@@ -96,23 +253,16 @@ class BenchmarkFileCacheTest(TestCase):
             link.symlink_to(self.root, target_is_directory=True)
         except OSError as error:
             self.skipTest(str(error))
-        path = self.root / PERF
-        bundle.atomic_write(path.with_suffix(".py"), SOURCE)
-        artifact = bundle.timing_artifact(path, PERF, b"1")
-        with patch.object(bundle, "cache_dir", return_value=str(link)):
-            artifact.populate_cache()
-        self.assertEqual(bundle.load_performance(str(path), 1), (1.0,))
+        with temporary_cache_dir(str(link)):
+            self.timing_artifact().populate_cache()
+            self.assertEqual(bundle.load_performance(str(link / PERF), 1), (1.0,))
 
     def test_native_megacache_skips_invalid_timing_and_loads_later_groups(self):
         destination = self.root / "native"
         valid = "ab/" + "d" * 52 + ".kernel_perf"
-        content = self.timing_content(b"1")
-        stream = CacheArtifactManager.serialize_artifacts(
-            [
-                bundle.KernelPerformanceCacheArtifact(PERF, b"{}"),
-                bundle.KernelPerformanceCacheArtifact(valid, content),
-                AutotuneCacheArtifact(WINNER, WINNER_DATA),
-            ]
+        stream = self.stream_with_winner(
+            bundle.KernelPerformanceCacheArtifact(PERF, b"{}"),
+            self.timing_artifact(valid),
         )
         with temporary_cache_dir(str(destination)):
             info = torch.compiler.load_cache_artifacts(stream)
@@ -125,13 +275,7 @@ class BenchmarkFileCacheTest(TestCase):
 
     def test_native_megacache_skips_unavailable_timing_store(self):
         destination = self.root / "native"
-        content = self.timing_content(b"1")
-        stream = CacheArtifactManager.serialize_artifacts(
-            [
-                bundle.KernelPerformanceCacheArtifact(PERF, content),
-                AutotuneCacheArtifact(WINNER, WINNER_DATA),
-            ]
-        )
+        stream = self.stream_with_winner(self.timing_artifact())
         with (
             temporary_cache_dir(str(destination)),
             patch.object(bundle, "_install", side_effect=OSError("read-only cache")),
@@ -147,14 +291,10 @@ class BenchmarkFileCacheTest(TestCase):
         local = destination / PERF
         other = "ab/" + "d" * 52 + ".kernel_perf"
         third = "ab/" + "e" * 52 + ".kernel_perf"
-        content = self.timing_content(b"0.01 0.002")
-        stream = CacheArtifactManager.serialize_artifacts(
-            [
-                bundle.KernelPerformanceCacheArtifact(PERF, content),
-                bundle.KernelPerformanceCacheArtifact(other, content),
-                bundle.KernelPerformanceCacheArtifact(third, content),
-                AutotuneCacheArtifact(WINNER, WINNER_DATA),
-            ]
+        stream = self.stream_with_winner(
+            self.timing_artifact(PERF, b"0.01 0.002"),
+            self.timing_artifact(other, b"0.01 0.002"),
+            self.timing_artifact(third, b"0.01 0.002"),
         )
         bundle.atomic_write(local, b"1 2")
         with (
@@ -178,8 +318,7 @@ class BenchmarkFileCacheTest(TestCase):
 
     def test_import_preserves_concurrent_local_write(self):
         path = self.root / PERF
-        bundle.atomic_write(path.with_suffix(".py"), SOURCE)
-        artifact = bundle.timing_artifact(path, PERF, b"1")
+        artifact = self.timing_artifact()
         write = bundle.atomic_write
 
         def write_before_manifest(target, data):
@@ -196,25 +335,6 @@ class BenchmarkFileCacheTest(TestCase):
         self.assertEqual(bundle.load_performance(str(path), 1), (2.0,))
         self.assertEqual(installed, [])
 
-    def test_import_during_read_checks_policy(self):
-        path = self.root / PERF
-        bundle.atomic_write(path.with_suffix(".py"), SOURCE)
-        artifact = bundle.timing_artifact(path, PERF, b"1", performance_policy="other")
-        bundle.atomic_write(self.root / bundle._MARKER, b"{}")
-        read = Path.read_bytes
-
-        def import_before_read(file):
-            if file == path:
-                artifact.populate_cache()
-            return read(file)
-
-        with (
-            temporary_cache_dir(str(self.root)),
-            patch.object(Path, "read_bytes", import_before_read),
-        ):
-            self.assertIsNone(bundle.load_performance(str(path), 1))
-            self.assertTrue(path.exists())
-
     def test_corrupt_manifest_requires_fresh_local_measurement(self):
         path = self.root / PERF
         bundle.atomic_write(path, b"1")
@@ -224,6 +344,10 @@ class BenchmarkFileCacheTest(TestCase):
         self.assertIsNone(bundle.load_performance(str(path), 1))
         bundle.atomic_write(marker, b"{")
         self.assertIsNone(bundle.load_performance(str(path), 1))
+        bundle.atomic_write(self.root / WINNER, WINNER_DATA)
+        data, rejected = bundle.make_bundle(self.root, COMPATIBILITY)
+        self.assertEqual(list(rejected), [PERF])
+        self.assertIn(WINNER, bundle.validate_bundle(data, COMPATIBILITY))
         bundle.atomic_write(path, b"2")
         bundle.record_write(str(path))
         self.assertEqual(bundle.load_performance(str(path), 1), (2.0,))
@@ -231,8 +355,18 @@ class BenchmarkFileCacheTest(TestCase):
     def test_timing_removed_during_read_is_a_miss(self):
         path = self.root / PERF
         bundle.atomic_write(path, b"1")
-        with patch.object(Path, "read_text", side_effect=FileNotFoundError):
+        with patch.object(Path, "read_bytes", side_effect=FileNotFoundError):
             self.assertIsNone(bundle.load_performance(str(path), 1))
+
+    def test_reject_oversized_content_before_serialization(self):
+        bundle.atomic_write(self.root / WINNER, WINNER_DATA)
+        with (
+            patch.object(bundle, "MAX_BUNDLE_BYTES", len(WINNER_DATA)),
+            patch.object(CacheArtifactManager, "serialize_artifacts") as serialize,
+            self.assertRaisesRegex(ValueError, "benchmark bundle size"),
+        ):
+            bundle.make_bundle(self.root, COMPATIBILITY)
+        serialize.assert_not_called()
 
     def test_truncated_megacache_fields_fail_at_eof(self):
         writer = BytesWriter()
@@ -251,6 +385,190 @@ class BenchmarkFileCacheTest(TestCase):
                 writer.to_bytes(), deserialize_fn=BytesReader.read_bytes
             )
 
+    def test_legacy_snapshot_migrates_with_original_policy(self):
+        entries = {
+            path: {
+                "payload": base64.b64encode(payload).decode(),
+                "sha256": bundle.digest(payload),
+            }
+            for path, payload in ((PERF, b"0.01 0.002"), (WINNER, WINNER_DATA))
+        }
+        entries[PERF].update(
+            module_sha256=bundle.digest(SOURCE), benchmark_policy="old"
+        )
+        legacy = {"schema": 1, "compatibility": COMPATIBILITY, "entries": entries}
+        with bundle.recording(COMPATIBILITY, performance_policy="old") as attempt:
+            bundle.restore_bundle(bundle.encode(legacy), attempt.root, COMPATIBILITY)
+            path = attempt.root / PERF
+            bundle.atomic_write(path.with_suffix(".py"), SOURCE)
+            self.assertEqual(bundle.load_performance(str(path), 2), (0.01, 0.002))
+        data = self.export(self.restore(attempt.data), policy="new")
+        migrated = bundle.validate_bundle(data, COMPATIBILITY)
+        self.assertEqual(migrated[PERF]["benchmark_policy"], "old")
+        self.assertEqual(migrated[WINNER]["payload"], WINNER_DATA)
+        native = self.root / "native"
+        with temporary_cache_dir(str(native)):
+            stream = base64.b64decode(json.loads(data)["artifacts"])
+            torch.compiler.load_cache_artifacts(stream)
+            self.assertFalse((native / PERF).exists())
+            self.assertEqual((native / WINNER).read_bytes(), WINNER_DATA)
+        entries[PERF]["module_sha256"] = "invalid"
+        with self.assertRaisesRegex(ValueError, "source identity"):
+            bundle.validate_bundle(bundle.encode(legacy), COMPATIBILITY)
+
+    def test_scoped_restore_validates_all_megacache_artifacts_before_writing(self):
+        snapshot = json.loads(self.seed())
+        destination = self.root / "target"
+        winner = AutotuneCacheArtifact(WINNER, WINNER_DATA)
+        timing = bundle.KernelPerformanceCacheArtifact(
+            PERF, bundle.encode({"timing": "0.01 0.002", "module_sha256": "invalid"})
+        )
+        for artifacts, reason in (
+            ([winner, winner], "duplicate"),
+            ([winner], "missing"),
+            ([winner, timing], "source identity"),
+            ([winner, AutotuneCacheArtifact(PERF, b"0.01 0.002")], "artifact type"),
+        ):
+            stream = CacheArtifactManager.serialize_artifacts(artifacts)
+            snapshot["artifacts"] = base64.b64encode(stream).decode()
+            data = bundle.encode(snapshot)
+            with self.assertRaisesRegex(ValueError, reason):
+                bundle.restore_bundle(data, destination, COMPATIBILITY)
+            self.assertFalse(destination.exists())
+
+    def test_short_write_preserves_following_event(self):
+        bundle.begin_recording(self.root, {})
+        log = self.root / f".benchmark_events_{os.getpid()}.jsonl"
+        log.write_bytes(b'{"truncated":')
+        write = os.write
+
+        def short_write(fd, data):
+            return write(fd, data[:16])
+
+        with patch.object(os, "write", side_effect=short_write):
+            bundle.record_winner(str(self.root / WINNER), False, "first")
+        bundle.record_winner(str(self.root / WINNER), False, "second")
+        self.assertEqual(
+            [event["reason"] for event in bundle.read_events(self.root)],
+            ["first", "second"],
+        )
+
+    def test_read_events_skips_broken_records_across_workers(self):
+        first = {"timestamp_ns": 1, "outcome": "write"}
+        middle = {"timestamp_ns": 2, "outcome": "performance_miss"}
+        last = {"timestamp_ns": 3, "outcome": "write"}
+        (self.root / ".benchmark_events_1.jsonl").write_bytes(
+            bundle.encode(first) + b"\n" + bundle.encode(last) + b'\n{"timestamp_ns":'
+        )
+        (self.root / ".benchmark_events_2.jsonl").write_bytes(
+            b'{}\n{"timestamp_ns":"bad"}\n\xff\n' + bundle.encode(middle) + b"\n"
+        )
+        self.assertEqual(bundle.read_events(self.root), [first, middle, last])
+
+    def test_partial_miss_and_export_end_observation(self):
+        destination = self.restore(self.seed())
+        path = destination / PERF
+        bundle.atomic_write(path.with_suffix(".py"), SOURCE)
+        missing = path.with_name("c" + "e" * 51 + ".kernel_perf")
+        self.assertIsNone(bundle.load_performance(str(missing), 2))
+        self.assertEqual(bundle.load_performance(str(path), 2), (0.01, 0.002))
+        self.assertIsNone(bundle.load_performance(str(path), 2, bypass=True))
+        bundle.atomic_write(path.with_suffix(".py"), b"changed")
+        self.assertIsNone(bundle.load_performance(str(path), 2))
+        events = bundle.read_events(destination)
+        self.assertTrue(events[1]["imported"])
+        self.assertEqual(
+            [event["outcome"] for event in events],
+            [
+                "performance_miss",
+                "performance_accepted",
+                "performance_bypass",
+                "performance_rejected",
+            ],
+        )
+        bundle.atomic_write(path.with_suffix(".py"), SOURCE)
+        self.assertEqual(self.export(destination), self.seed())
+        bundle.atomic_write(path.with_suffix(".py"), b"changed")
+        self.assertIsNone(bundle.load_performance(str(path), 2))
+        self.assertEqual(bundle.read_events(destination), events)
+
+    @unittest.skipIf(IS_WINDOWS, "creating symlinks may require elevated privileges")
+    def test_restore_refuses_symlink_destination(self):
+        data = self.seed()
+        destination = self.root / "target"
+        destination.mkdir()
+        link_target = self.root / "outside"
+        link_target.mkdir()
+        (destination / "ab").symlink_to(link_target, target_is_directory=True)
+        with self.assertRaisesRegex(ValueError, "occupied"):
+            bundle.restore_bundle(data, destination, COMPATIBILITY)
+        self.assertEqual(list(link_target.iterdir()), [])
+
+    def test_restore_rolls_back_and_can_retry(self):
+        data = self.seed()
+        destination = self.root / "target"
+        write = bundle.atomic_write
+
+        def fail_on_performance(path, payload):
+            if path == destination / PERF:
+                self.assertTrue((destination / WINNER).is_file())
+                raise OSError(errno.ENOSPC, "out of space")
+            write(path, payload)
+
+        with patch.object(bundle, "atomic_write", side_effect=fail_on_performance):
+            with self.assertRaisesRegex(OSError, "out of space"):
+                bundle.restore_bundle(data, destination, COMPATIBILITY)
+        self.assertFalse((destination / PERF).exists())
+        self.assertFalse((destination / WINNER).exists())
+        self.assertFalse((destination / ".benchmark_file_cache.json").exists())
+        self.assertEqual(bundle.restore_bundle(data, destination, COMPATIBILITY), 2)
+
+    def test_restore_refuses_occupied_destination(self):
+        data = self.seed()
+        destination = self.root / "target"
+        bundle.atomic_write(destination / PERF, b"1 2")
+        with self.assertRaisesRegex(ValueError, "occupied"):
+            bundle.restore_bundle(data, destination, COMPATIBILITY)
+        self.assertEqual((destination / PERF).read_bytes(), b"1 2")
+        self.assertFalse((destination / WINNER).exists())
+        perf_path = destination / PERF
+        perf_path.unlink()
+        perf_path.with_name(f".{perf_path.name}.written").touch()
+        with self.assertRaisesRegex(ValueError, "occupied"):
+            bundle.restore_bundle(data, destination, COMPATIBILITY)
+
+    def test_validate_rejects_malformed_and_nonfinite_payloads(self):
+        for data in (b"inf", b"nan", b"-0.5 0.1", b"0.1 -0.5", b"1 2 3"):
+            with self.assertRaisesRegex(ValueError, "invalid performance measurement"):
+                bundle.validate_payload(PERF, data)
+        with self.assertRaisesRegex(ValueError, "entry size"):
+            bundle.validate_payload(PERF, b"")
+        with self.assertRaisesRegex(ValueError, "convert string to float"):
+            bundle.validate_payload(PERF, b"failure")
+        for data, reason in (
+            (b"[]", "missing winner"),
+            (b"{}", "missing winner"),
+            (b"{", "property name"),
+            (WINNER_DATA[:-1] + b',"time_taken_ms":NaN}', "nonfinite"),
+        ):
+            with self.subTest(data=data), self.assertRaisesRegex(ValueError, reason):
+                bundle.validate_payload(WINNER, data)
+        with self.assertRaisesRegex(ValueError, "failed winner measurement"):
+            bundle.validate_payload(WINNER, WINNER_DATA[:-1] + b',"time_taken_ms":"1"}')
+        with patch.object(bundle.json, "loads", side_effect=RecursionError):
+            with self.assertRaisesRegex(ValueError, "nesting is too deep"):
+                bundle.validate_bundle(b"{}", COMPATIBILITY)
+
+    def test_reexport_skips_timing_with_missing_manifest_digest(self):
+        self.seed()
+        source = self.root / "source"
+        bundle.begin_recording(source, {PERF: {"module_sha256": bundle.digest(SOURCE)}})
+        data, rejected = bundle.make_bundle(source, COMPATIBILITY)
+        self.assertEqual(list(rejected), [PERF])
+        entries = bundle.validate_bundle(data, COMPATIBILITY)
+        self.assertNotIn(PERF, entries)
+        self.assertEqual(entries[WINNER]["payload"], WINNER_DATA)
+
     def test_unrecorded_performance_uses_stock_parsing(self):
         path = self.root / PERF
         self.assertIsNone(bundle.load_performance(str(path), 1))
@@ -262,6 +580,92 @@ class BenchmarkFileCacheTest(TestCase):
             bundle.load_performance(str(path), 1)
         self.assertIsNone(bundle.load_performance(str(path), 1, bypass=True))
         bundle.record_write(str(path))
+        self.assertEqual(bundle.read_events(self.root), [])
+
+    def test_negative_fused_timing_can_be_reused_locally_and_imported(self):
+        path = self.root / PERF
+        bundle.begin_recording(self.root, {})
+        bundle.atomic_write(path, b"-0.5")
+        bundle.atomic_write(path.with_suffix(".py"), SOURCE)
+        bundle.record_write(str(path))
+        self.assertEqual(bundle.load_performance(str(path), 1), (-0.5,))
+        self.assertFalse(bundle.read_events(self.root)[-1]["imported"])
+
+        data = self.export(self.root)
+        destination = self.restore(data)
+        path = destination / PERF
+        bundle.atomic_write(path.with_suffix(".py"), SOURCE)
+        self.assertEqual(bundle.load_performance(str(path), 1), (-0.5,))
+        self.assertTrue(bundle.read_events(destination)[-1]["imported"])
+
+        bundle.atomic_write(path, b"inf")
+        bundle.record_write(str(path))
+        self.assertEqual(bundle.load_performance(str(path), 1), (float("inf"),))
+        self.assertFalse(bundle.read_events(destination)[-1]["imported"])
+        _, rejected = bundle.make_bundle(destination, COMPATIBILITY)
+        self.assertIn(PERF, rejected)
+
+    class Candidate:
+        def __init__(self):
+            self.kwargs = {"XBLOCK": 128}
+            self.num_warps = 4
+            self.num_stages = 1
+            self.maxnreg = 64
+            self.extra_options = {"waves_per_eu": 2}
+
+    def autotune_cache(self, root):
+        cache = AutotuneCache.create(
+            {"autotune_local_cache": True, "autotune_remote_cache": False},
+            str((root / PERF).with_suffix(".py")),
+            "candidates",
+        )
+        if cache is None or cache.local_cache is None:
+            raise AssertionError("expected a stock local autotune cache")
+        return cache, Path(cache.local_cache[1])
+
+    def test_record_remote_winner(self):
+        candidate = self.Candidate()
+        remote, source = self.autotune_cache(self.root)
+        remote.save(candidate, 3_000_000)
+        for local in (True, False):
+            with self.subTest(local=local), bundle.recording(COMPATIBILITY) as attempt:
+                cache, path = self.autotune_cache(attempt.root)
+                cache.remote_cache = remote.local_cache
+                if not local:
+                    cache.local_cache = None
+                self.assertEqual(cache.read_best({}, [candidate]), candidate)
+                self.assertEqual(
+                    bundle.read_events(attempt.root)[-1]["outcome"], "winner_accepted"
+                )
+                self.assertEqual(path.read_bytes(), source.read_bytes())
+            entries = bundle.validate_bundle(attempt.data, COMPATIBILITY)
+            self.assertIn(path.relative_to(attempt.root).as_posix(), entries)
+
+    def test_winner_uses_stock_admission_with_and_without_restore(self):
+        candidate = self.Candidate()
+        cache, path = self.autotune_cache(self.root)
+        cache.save(candidate, 3_000_000)
+        self.assertEqual(cache.read_best({}, [candidate]), candidate)
+        self.assertEqual(
+            json.loads(path.read_bytes())["extra_options"], {"waves_per_eu": 2}
+        )
+        self.assertEqual(bundle.read_events(self.root), [])
+
+        data = self.export(self.root)
+        destination = self.restore(data)
+        restored, restored_path = self.autotune_cache(destination)
+        self.assertEqual(
+            restored_path.relative_to(destination), path.relative_to(self.root)
+        )
+        self.assertEqual(restored.read_best({}, [candidate]), candidate)
+        event = bundle.read_events(destination)[-1]
+        self.assertEqual(event["outcome"], "winner_accepted")
+        self.assertTrue(event["imported"])
+        restored.configs_hash = "changed_candidates"
+        self.assertIsNone(restored.read_best({}, [candidate]))
+        self.assertEqual(
+            bundle.read_events(destination)[-1]["outcome"], "winner_rejected"
+        )
 
 
 if __name__ == "__main__":

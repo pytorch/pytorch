@@ -5625,7 +5625,12 @@ class TestAutotuneCache(TestCase):
         self.assertEqual(cache_info.autotune_artifacts, [expected_artifact_key])
 
         CacheArtifactManager.clear()
-        self.assertIsNotNone(autotune_cache._read())
+        cached = autotune_cache._read()
+        if cached is None:
+            raise AssertionError("expected a remote cache hit")
+        best, path = cached
+        self.assertIsNotNone(best)
+        self.assertIsNone(path)
         artifacts = torch.compiler.save_cache_artifacts()
         self.assertIsNotNone(artifacts)
         artifacts = cast(tuple[bytes, CacheInfo], artifacts)
@@ -5684,10 +5689,16 @@ class TestAutotuneCache(TestCase):
         cache = AutotuneCache(
             "test_hash", remote_cache=(self._failing_remote_cache(), "test_key")
         )
-        with self.assertLogs(
-            "torch._inductor.runtime.autotune_cache", level="WARNING"
-        ) as logs:
-            self.assertIsNone(cache._read())
+        with (
+            self.assertLogs(
+                "torch._inductor.runtime.autotune_cache", level="WARNING"
+            ) as logs,
+            mock.patch(
+                "torch._inductor.runtime.autotune_cache._load_cached_autotuning"
+            ) as load_candidate,
+        ):
+            self.assertIsNone(cache.read_best({}, []))
+        load_candidate.assert_not_called()
         [record] = logs.records
         self.assertIsNone(record.exc_info)
         self.assertIn("RuntimeError: remote cache unavailable", record.getMessage())
